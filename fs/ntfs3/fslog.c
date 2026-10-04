@@ -3058,10 +3058,10 @@ static inline bool calc_log_buffer_size(u32 min_bytes, u64 data_bytes,
 
 static inline bool check_if_bitmap_range(u64 bytes, u32 off, u32 bits)
 {
-	u64 start = ((u64)off + 7) / 8;
-	u64 end = ((u64)off + bits + 7) / 8;
+	u64 rounded_end = (u64)off + bits + 7;
 
-	return bits <= S32_MAX && start <= bytes && end <= bytes;
+	return bits <= S32_MAX && rounded_end <= U32_MAX &&
+	       rounded_end / 8 <= bytes;
 }
 
 static inline void change_attr_size(struct MFT_REC *rec, struct ATTRIB *attr,
