@@ -10148,6 +10148,25 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 			 dcp_notch_dynamic(dcp) ? "" : " for this boot");
 }
 
+/*
+ * J313 BrightnessLCD::nitsToDBV rejects 395 nits and above.  iDAC 1956 is
+ * accepted and 1957 is not, so 394 is the brightest level that applies.
+ * apple,max-brightness on this panel is 420; 100% must land on 394.
+ */
+#define DCP_J313_MAX_NITS 394U
+
+static bool dcp_panel_is_j313(const struct apple_dcp *dcp,
+			      const struct device_node *panel_np)
+{
+	if (panel_np && of_device_is_compatible(panel_np, "apple,panel-j313"))
+		return true;
+	if (dcp->panel_identity &&
+	    (!strcmp(dcp->panel_identity->metadata.name, "J313") ||
+	     !strcmp(dcp->panel_identity->adt.name, "J313")))
+		return true;
+	return false;
+}
+
 static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *data)
 {
 	struct device_node *panel_np;
@@ -10304,6 +10323,18 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		}
 
 		dcp_panel_read_dimensions(dcp, panel_np);
+		/*
+		 * Only this panel.  The backlight device's maximum is this
+		 * value, so 100% asks the firmware for DCP_J313_MAX_NITS.
+		 */
+		if (dcp_panel_is_j313(dcp, panel_np) &&
+		    dcp->brightness.maximum > DCP_J313_MAX_NITS) {
+			dcp->brightness.maximum = DCP_J313_MAX_NITS;
+			if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
+				dcp->brightness.nits = DCP_J313_MAX_NITS;
+			dev_info(dev, "capping panel backlight at %u nits\n",
+				 DCP_J313_MAX_NITS);
+		}
 		of_node_put(panel_np);
 		/* Read target metadata for H17P and desktop firmware alike. */
 		dcp_panel_read_adt(dcp);
