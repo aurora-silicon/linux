@@ -1804,6 +1804,9 @@ struct apple_dcp {
 	 */
 	atomic_t boot_scanout_state;
 
+	/* J313: the first dcp_poweron() cycles the panel handed over lit */
+	bool panel_cold_poweron;
+
 	/* enable CRC calculation */
 	bool crc_enabled;
 
