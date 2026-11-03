@@ -1381,6 +1381,36 @@ struct apple_dcp {
 	unsigned int tb_hpd_count;
 	ktime_t tb_irq_hpd_last;
 
+	/*
+	 * Resume from disk (desktop 26.x panel and dcpext), see
+	 * dcp_platform_restore():
+	 * the IOMFB shared-memory iova, given again to the restarted firmware;
+	 * the restore phase; RTKit receive held since freeze; the
+	 * PM_POST_HIBERNATION notifier and the work that restarts the firmware.
+	 */
+	dma_addr_t shmem_iova;
+	int hib_phase;
+	bool hib_rx_held;
+	bool hib_poweroff_entered;
+	bool hib_nb_registered;
+	/*
+	 * External processors (dcpext): link work and the HDMI HPD interrupt
+	 * stopped, the link and DP PHYs released, from hibernation prepare
+	 * until PM_POST_HIBERNATION replays the link; this
+	 * processor still counted in the restart's firmware-start and
+	 * idle-pipe barriers (see dcp_hib_ext_restore()).
+	 */
+	bool hib_typec_disabled;
+	bool hib_irq_disabled;
+	/* The fixed (HDMI) DP PHY given back at prepare, see dcp.c. */
+	bool hib_fixed_phy_off;
+	/* Link work stopped and the link released at hibernation prepare. */
+	bool hib_link_released;
+	bool hib_ext_start_pending;
+	bool hib_ext_idle_pending;
+	struct notifier_block hib_nb;
+	struct work_struct hib_restore_work;
+
 	/* Kept last: the template instances share the layout above. */
 	struct dcp_desktop_state *desktop;
 	/* Internal panel identity; NULL without an internal panel. */
@@ -1400,6 +1430,44 @@ int dcp_rtk_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr);
 void dcp_rtk_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr);
 /* Keep a session that cannot be stopped, its DMA and this driver until reboot. */
 int dcp_retain_live_session(struct apple_dcp *dcp);
+
+/*
+ * Resume-from-disk restart of the desktop 26.x panel's firmware.
+ * QUIESCED: the old session is dropped on the host side, nothing goes to the
+ * firmware; RESTARTING: the restart work talks to the new firmware, the DRM
+ * entry points still do not; FAILED: as QUIESCED, until the reboot.
+ */
+enum dcp_hib_phase {
+	DCP_HIB_NONE = 0,
+	DCP_HIB_QUIESCED,
+	DCP_HIB_RESTARTING,
+	DCP_HIB_FAILED,
+};
+
+/* The DRM and backlight entry points leave the firmware alone. */
+static inline bool dcp_hib_gated(const struct apple_dcp *dcp)
+{
+	return IS_ENABLED(CONFIG_HIBERNATION) &&
+	       READ_ONCE(dcp->hib_phase) != DCP_HIB_NONE;
+}
+
+/* No message goes to or comes from the firmware at all. */
+static inline bool dcp_hib_tx_gated(const struct apple_dcp *dcp)
+{
+	int phase = READ_ONCE(dcp->hib_phase);
+
+	return IS_ENABLED(CONFIG_HIBERNATION) &&
+	       (phase == DCP_HIB_QUIESCED || phase == DCP_HIB_FAILED);
+}
+
+/* The restart of the last resume from disk has not finished yet. */
+static inline bool dcp_hib_busy(const struct apple_dcp *dcp)
+{
+	int phase = READ_ONCE(dcp->hib_phase);
+
+	return IS_ENABLED(CONFIG_HIBERNATION) &&
+	       (phase == DCP_HIB_QUIESCED || phase == DCP_HIB_RESTARTING);
+}
 
 /* T8132 firmware uses its own wire codec, with the common DRM/KMS owner. */
 /* The display's own timings: the catalogue less the notch-free twins. */
