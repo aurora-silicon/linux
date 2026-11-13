@@ -8,15 +8,71 @@
 #include <linux/init.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/minmax.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/smp.h>
+#include <linux/soc/apple/cpuidle.h>
+#include <linux/srcu.h>
 #include <asm/cpuidle.h>
 
 enum idle_state {
 	STATE_WFI,
 	STATE_PWRDOWN,
+	STATE_PWRDOWN_PARK,
 	STATE_COUNT
 };
+
+/*
+ * Cluster parking, see <linux/soc/apple/cpuidle.h>.
+ *
+ * The parking states call the hooks inside an SRCU read-side section that
+ * also covers the time the CPU spends idle, unlike RCU, which does not watch
+ * an idle CPU: apple_cpuidle_clear_park_ops() waits with it for every CPU
+ * that entered with the old hooks to have left with them. apple_park_lock
+ * serialises the hooks with the probe and the parking state's numbers.
+ */
+DEFINE_STATIC_SRCU(apple_park_srcu);
+static const struct apple_cpuidle_park_ops __rcu *apple_park_ops;
+static u32 apple_park_latency_ns;
+static DEFINE_MUTEX(apple_park_lock);
+/* The parking state, once the probe has picked the table; 0 until then. */
+static int apple_park_index;
+static bool apple_idle_registered;
+
+/*
+ * Parking costs two cluster transitions. Below a millisecond of idle the
+ * saving at the slowest state is small against them, so the parking states
+ * ask for at least that much: a policy choice, like the governors' other
+ * thresholds, not a measured break-even.
+ */
+#define APPLE_PARK_MIN_RESIDENCY_US	1000
+
+static __always_inline int apple_park_begin(unsigned int cpu,
+					    const struct apple_cpuidle_park_ops **ops)
+{
+	int srcu;
+
+	instrumentation_begin();
+	srcu = srcu_read_lock(&apple_park_srcu);
+	*ops = srcu_dereference(apple_park_ops, &apple_park_srcu);
+	if (*ops)
+		(*ops)->enter(cpu);
+	instrumentation_end();
+	return srcu;
+}
+
+static __always_inline void apple_park_end(unsigned int cpu,
+					   const struct apple_cpuidle_park_ops *ops,
+					   int srcu)
+{
+	instrumentation_begin();
+	if (ops)
+		ops->exit(cpu);
+	srcu_read_unlock(&apple_park_srcu, srcu);
+	instrumentation_end();
+}
 
 asm(
 	".pushsection .cpuidle.text, \"ax\"\n"
@@ -65,8 +121,26 @@ static __cpuidle int apple_enter_wfi(struct cpuidle_device *dev, struct cpuidle_
 	return index;
 }
 
+/* WFI; the cluster is parked once all of its CPUs idle in a parking state. */
+static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
+					  struct cpuidle_driver *drv, int index)
+{
+	const struct apple_cpuidle_park_ops *ops;
+	int srcu = apple_park_begin(dev->cpu, &ops);
+
+	ct_cpuidle_enter();
+	cpu_do_idle();
+	ct_cpuidle_exit();
+
+	apple_park_end(dev->cpu, ops, srcu);
+	return index;
+}
+
 static __cpuidle int apple_enter_idle(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
+	const struct apple_cpuidle_park_ops *ops = NULL;
+	int srcu = 0;
+
 	/*
 	 * Deep WFI will clobber FP state, among other things.
 	 * The CPU PM notifier will take care of saving that and anything else
@@ -75,10 +149,14 @@ static __cpuidle int apple_enter_idle(struct cpuidle_device *dev, struct cpuidle
 	if (cpu_pm_enter())
 		return -1;
 
+	if (index == STATE_PWRDOWN_PARK)
+		srcu = apple_park_begin(dev->cpu, &ops);
+
 	ct_cpuidle_enter();
 
 	switch(index) {
 	case STATE_PWRDOWN:
+	case STATE_PWRDOWN_PARK:
 		apple_cpu_deep_wfi();
 		break;
 	default:
@@ -87,6 +165,9 @@ static __cpuidle int apple_enter_idle(struct cpuidle_device *dev, struct cpuidle
 	}
 
 	ct_cpuidle_exit();
+
+	if (index == STATE_PWRDOWN_PARK)
+		apple_park_end(dev->cpu, ops, srcu);
 
 	cpu_pm_exit();
 
@@ -132,10 +213,154 @@ static struct cpuidle_driver apple_idle_driver = {
 			.desc			= "CPU/cluster powered down",
 			.flags			= CPUIDLE_FLAG_RCU_IDLE,
 		},
+		/*
+		 * CPU PD with the cluster parked, see apple_cpuidle_park_update(),
+		 * which sets its numbers. Of no use without the hooks, so it
+		 * stays disabled until they are set.
+		 */
+		[STATE_PWRDOWN_PARK] = {
+			.enter			= apple_enter_idle,
+			.enter_s2idle		= apple_enter_idle,
+			.exit_latency		= 30,
+			.target_residency	= 100,
+			.power_usage            = 0,
+			.name			= "CPU PD-park",
+			.desc			= "CPU PD, cluster at its slowest",
+			.flags			= CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_UNUSABLE,
+		},
 	},
 	.safe_state_index = STATE_WFI,
 	.state_count = STATE_COUNT,
 };
+
+/*
+ * The second state from M4 on: WFI, parking the cluster once the hooks are
+ * set, see apple_cpuidle_park_update(). Without them it is WFI again.
+ */
+static const struct cpuidle_state apple_wfi_park_state = {
+	.enter			= apple_enter_wfi_park,
+	.enter_s2idle		= apple_enter_wfi_park,
+	.exit_latency		= 1,
+	.target_residency	= 1,
+	.power_usage            = UINT_MAX,
+	.name			= "WFI-park",
+	.desc			= "WFI, cluster at its slowest",
+	.flags			= CPUIDLE_FLAG_RCU_IDLE,
+};
+
+/*
+ * Sets the numbers of the parking state from those of the state below it,
+ * which it idles like. With the hooks, its exit latency adds the cluster's
+ * return to its requested state, see <linux/soc/apple/cpuidle.h>, and its
+ * target residency is at least APPLE_PARK_MIN_RESIDENCY_US and that exit
+ * latency. Without them, it is the state below it again. Keeping the
+ * latencies and residencies rising with the index keeps both the
+ * governors' search and the s2idle selector, find_deepest_state(), from
+ * stopping at the parking state before a deeper state that would fit.
+ *
+ * Before registration it also sets whether the CPU PD-park state is usable;
+ * apple_cpuidle_park_apply() switches it later. Called with apple_park_lock
+ * held and, once the driver is registered, cpuidle paused.
+ */
+static void apple_cpuidle_park_update(void)
+{
+	struct cpuidle_state *park, *base;
+	bool hooks = rcu_access_pointer(apple_park_ops);
+
+	if (!apple_park_index)
+		return;
+
+	park = &apple_idle_driver.states[apple_park_index];
+	base = &apple_idle_driver.states[apple_park_index - 1];
+	park->exit_latency = base->exit_latency;
+	park->target_residency = base->target_residency;
+	if (hooks) {
+		park->exit_latency += DIV_ROUND_UP(apple_park_latency_ns, NSEC_PER_USEC);
+		park->target_residency = max3(park->target_residency,
+					      (unsigned int)APPLE_PARK_MIN_RESIDENCY_US,
+					      park->exit_latency);
+	}
+	park->exit_latency_ns = (u64)park->exit_latency * NSEC_PER_USEC;
+	park->target_residency_ns = (u64)park->target_residency * NSEC_PER_USEC;
+
+	if (apple_park_index == STATE_PWRDOWN_PARK && !apple_idle_registered) {
+		if (hooks)
+			park->flags &= ~CPUIDLE_FLAG_UNUSABLE;
+		else
+			park->flags |= CPUIDLE_FLAG_UNUSABLE;
+	}
+}
+
+/* Installs @ops, or none, and the parking state to match. */
+static void apple_cpuidle_park_apply(const struct apple_cpuidle_park_ops *ops,
+				     u32 latency_ns)
+{
+	bool registered = apple_idle_registered;
+	bool optional = apple_park_index == STATE_PWRDOWN_PARK;
+
+	lockdep_assert_held(&apple_park_lock);
+
+	if (registered && optional && !ops)
+		cpuidle_driver_state_disabled(&apple_idle_driver, apple_park_index, true);
+	if (registered)
+		cpuidle_pause_and_lock();
+	rcu_assign_pointer(apple_park_ops, ops);
+	apple_park_latency_ns = latency_ns;
+	apple_cpuidle_park_update();
+	if (registered)
+		cpuidle_resume_and_unlock();
+	if (registered && optional && ops)
+		cpuidle_driver_state_disabled(&apple_idle_driver, apple_park_index, false);
+}
+
+/**
+ * apple_cpuidle_set_park_ops - set the cluster parking hooks
+ * @ops: the hooks, see <linux/soc/apple/cpuidle.h>
+ * @latency_ns: the longest a cluster takes to return to its requested state
+ *	after the first CPU has woken
+ *
+ * Return: 0, or -EBUSY if hooks are set already.
+ */
+int apple_cpuidle_set_park_ops(const struct apple_cpuidle_park_ops *ops,
+			       u32 latency_ns)
+{
+	int ret = 0;
+
+	mutex_lock(&apple_park_lock);
+	if (rcu_access_pointer(apple_park_ops))
+		ret = -EBUSY;
+	else
+		apple_cpuidle_park_apply(ops, latency_ns);
+	mutex_unlock(&apple_park_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_cpuidle_set_park_ops);
+
+/**
+ * apple_cpuidle_clear_park_ops - clear the cluster parking hooks
+ * @ops: the hooks given to apple_cpuidle_set_park_ops()
+ *
+ * Returns once no CPU is between the two hooks of @ops, and none calls them
+ * again.
+ */
+void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_ops *ops)
+{
+	mutex_lock(&apple_park_lock);
+	if (rcu_access_pointer(apple_park_ops) != ops) {
+		mutex_unlock(&apple_park_lock);
+		return;
+	}
+	apple_cpuidle_park_apply(NULL, 0);
+	mutex_unlock(&apple_park_lock);
+
+	/*
+	 * A CPU that read @ops wakes from its WFI, or finds the interrupt
+	 * pending before it, and calls the exit hook.
+	 */
+	wake_up_all_idle_cpus();
+	synchronize_srcu(&apple_park_srcu);
+}
+EXPORT_SYMBOL_GPL(apple_cpuidle_clear_park_ops);
 
 /* SoCs whose CYC_OVRD the OS can write: M1 to M3. */
 static const char *const apple_cyc_ovrd_machines[] = {
@@ -148,17 +373,30 @@ static const char *const apple_cyc_ovrd_machines[] = {
 
 static int apple_cpuidle_probe(struct platform_device *pdev)
 {
+	int ret;
+
+	mutex_lock(&apple_park_lock);
 	/*
 	 * CPU PD writes CYC_OVRD, which only M1 to M3 let the OS write. From
 	 * M4 on it is locked and the write is undefined, and WFI already
-	 * power-gates an idle core, so both entries use WFI. Keep index 1:
-	 * the generic s2idle selector skips fallback index 0, otherwise
-	 * tick_freeze() and timekeeping suspension are never reached.
+	 * power-gates an idle core, so the second entry is WFI too, parking
+	 * the cluster. Keep index 1: the generic s2idle selector skips
+	 * fallback index 0, otherwise tick_freeze() and timekeeping
+	 * suspension are never reached.
 	 */
-	if (!of_machine_compatible_match(apple_cyc_ovrd_machines))
-		apple_idle_driver.states[STATE_PWRDOWN] = apple_idle_driver.states[STATE_WFI];
+	if (of_machine_compatible_match(apple_cyc_ovrd_machines)) {
+		apple_park_index = STATE_PWRDOWN_PARK;
+	} else {
+		apple_idle_driver.states[STATE_PWRDOWN] = apple_wfi_park_state;
+		apple_idle_driver.state_count = STATE_PWRDOWN + 1;
+		apple_park_index = STATE_PWRDOWN;
+	}
+	apple_cpuidle_park_update();
 
-	return cpuidle_register(&apple_idle_driver, NULL);
+	ret = cpuidle_register(&apple_idle_driver, NULL);
+	apple_idle_registered = !ret;
+	mutex_unlock(&apple_park_lock);
+	return ret;
 }
 
 static const struct of_device_id apple_cpuidle_of_match[] = {
