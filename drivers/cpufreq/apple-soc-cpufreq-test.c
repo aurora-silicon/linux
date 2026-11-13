@@ -1056,6 +1056,170 @@ static void cft_test_park_siblings(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cpumask_empty(&priv->park_idle));
 }
 
+/*
+ * A lazy_verify SoC: the park request verifies the one before it and the
+ * restore verifies the park request; requests and limits while parked move
+ * the state the cluster returns to, not the cluster.
+ */
+static void cft_test_park_lazy(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8140_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	unsigned int freq;
+	bool queued;
+	int moved;
+
+	cft_park_setup(ctx, cpumask_of(cpu));
+
+	/* Waited-for requests own the cluster, as after init: no parking. */
+	KUNIT_EXPECT_FALSE(test, cft_park_enter(ctx, cpu));
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	cft_park_exit(ctx, cpu);
+
+	cft_lazy_request(ctx, 3, &freq);
+	KUNIT_ASSERT_EQ(test, priv->expected_pstate, 10);
+
+	/* The timer is not armed for the park request. */
+	queued = cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, queued);
+	KUNIT_EXPECT_TRUE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 1);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 1);
+	KUNIT_EXPECT_EQ(test, priv->park_wanted, 10);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
+
+	/* A fast switch while parked is recorded. */
+	queued = cft_lazy_request(ctx, 2, &freq);
+	KUNIT_EXPECT_FALSE(test, queued);
+	KUNIT_EXPECT_EQ(test, freq, 1800000);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 1);
+	KUNIT_EXPECT_EQ(test, priv->park_wanted, 7);
+	KUNIT_EXPECT_EQ(test, priv->asked_pstate, 7);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
+
+	/* A new limit moves the state it returns to, not the cluster. */
+	queued = cft_lazy_cap(ctx, 4, 1200000, &moved);
+	KUNIT_EXPECT_FALSE(test, queued);
+	KUNIT_EXPECT_EQ(test, moved, 4);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 1);
+	KUNIT_EXPECT_EQ(test, priv->park_wanted, 4);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1200000);
+	cft_lazy_cap(ctx, 4, 1200000, &moved);
+	KUNIT_EXPECT_EQ(test, moved, -1);
+	/* And back up to what the scheduler asked for when it rises. */
+	cft_lazy_cap(ctx, 31, 3000000, &moved);
+	KUNIT_EXPECT_EQ(test, moved, 7);
+	KUNIT_EXPECT_EQ(test, priv->park_wanted, 7);
+
+	/* The first CPU to wake verifies the park request and restores. */
+	queued = cft_park_exit(ctx, cpu);
+	KUNIT_EXPECT_TRUE(test, queued);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 7);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+
+	/* The restore is clamped to the limit in force when it wakes. */
+	cft_park_enter(ctx, cpu);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+	priv->cap_pstate = 4;
+	priv->cap_freq = 1200000;
+	cft_park_exit(ctx, cpu);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 4);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1200000);
+	priv->cap_pstate = soc_t8140_info.max_pstate;
+
+	/* A restore finding the park transition still busy is kept pending. */
+	cft_lazy_request(ctx, 3, &freq);
+	cft_park_enter(ctx, cpu);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+	KUNIT_EXPECT_TRUE(test, cft_park_exit(ctx, cpu));
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, 10);
+	/* No parking while a request is pending. */
+	cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	cft_park_exit(ctx, cpu);
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_verify(ctx));
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 10);
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+
+	/* Parking finds a state nobody asked for: requests stop, the timer reports. */
+	cft_set_cmd(ctx->regs, 7);
+	KUNIT_EXPECT_TRUE(test, cft_park_enter(ctx, cpu));
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
+	KUNIT_EXPECT_TRUE(test, priv->failure_unreported);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 7);
+	cft_park_exit(ctx, cpu);
+}
+
+/* A failure found while parked stops requests as it would otherwise. */
+static void cft_test_park_lazy_failed(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8140_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	unsigned int freq;
+	int moved;
+
+	cft_park_setup(ctx, cpumask_of(cpu));
+	cft_lazy_request(ctx, 3, &freq);
+	cft_park_enter(ctx, cpu);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+
+	/* The verify timer, armed before, finds the park request refused. */
+	cft_set_cmd(ctx->regs, 10);
+	cft_verify(ctx);
+	KUNIT_ASSERT_TRUE(test, priv->transition_failed);
+
+	cft_lazy_request(ctx, 2, &freq);
+	KUNIT_EXPECT_EQ(test, freq, 0);
+	cft_lazy_cap(ctx, 4, 1200000, &moved);
+	KUNIT_EXPECT_EQ(test, moved, -1);
+	cft_park_exit(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
+}
+
+/*
+ * A waited-for request unparks a lazy_verify cluster and stops it parking;
+ * the cluster is where the park request left it, and policy->cur says so
+ * until the request moves it.
+ */
+static void cft_test_park_lazy_drain(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8140_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	unsigned int freq;
+
+	cft_park_setup(ctx, cpumask_of(cpu));
+	cft_lazy_request(ctx, 3, &freq);
+	cft_park_enter(ctx, cpu);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_drain(priv), -1);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_TRUE(test, priv->waited);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000);
+
+	/* The idle CPU's wakeup has nothing to restore. */
+	cft_park_exit(ctx, cpu);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 1);
+	cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	cft_park_exit(ctx, cpu);
+
+	/* The waited-for request verifies the park request and moves on. */
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_set_target(ctx->policy, 2), 0);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 7);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+}
+
 static void cft_test_fast_die_fit(struct kunit *test)
 {
 	struct cft_ctx *ctx = cft_setup(test, &soc_t8112_info, 4);
@@ -1538,6 +1702,9 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_unmanaged_max),
 	KUNIT_CASE(cft_test_park),
 	KUNIT_CASE(cft_test_park_siblings),
+	KUNIT_CASE(cft_test_park_lazy),
+	KUNIT_CASE(cft_test_park_lazy_failed),
+	KUNIT_CASE(cft_test_park_lazy_drain),
 	KUNIT_CASE(cft_test_fast_die_fit),
 	KUNIT_CASE(cft_test_fast_die_limit),
 	KUNIT_CASE(cft_test_fast_die_interval),
