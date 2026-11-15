@@ -620,3 +620,15 @@
 		};
 	};
 };
+
+/*
+ * ProRes: the engine and its DART. The driver binds the T8132 engine only on request,
+ * with apple/prores-t8132-init.bin installed.
+ */
+&dart_apr0 {
+	status = "okay";
+};
+
+&apr {
+	status = "okay";
+};
