@@ -5825,6 +5825,23 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 			return DCP_FIRMWARE_V_27_0;
 	}
 
+	/*
+	 * T8132 (M4) internal panel on macOS 27.2: its M4 IOMFB instance was
+	 * written for the 26.6.2 firmware only. Like the T8142, try the 27.2
+	 * firmware through the T6050's firmware-27 generation, with the 27.2
+	 * method table, and only when every method has an ID.
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t8132-dcp")) {
+		ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
+		if (ret >= 0 && !strcmp(compat_str, "27.2.0") &&
+		    iomfb_v27_methods(compat_str) &&
+		    !iomfb_v27_missing_method(iomfb_v27_methods(compat_str),
+					      &num_missing)) {
+			dev_info(dev, "T8132 DCP firmware-compat 27.2.0: firmware-27 path\n");
+			return DCP_FIRMWARE_V_27_0;
+		}
+	}
+
 	if (hw->firmware_compat == DCP_FIRMWARE_V_27_0) {
 		ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
 		if (ret < 0 || !iomfb_v27_methods(compat_str)) {
