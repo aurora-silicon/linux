@@ -1995,15 +1995,8 @@ static noinline_for_stack int extent_writepage_io(struct btrfs_inode *inode,
 			 * there must be an ordered extent.
 			 */
 			ASSERT(ordered != NULL);
-			{
-				unsigned long irq_flags;
-
-				spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
-				set_bit(BTRFS_ORDERED_TRUNCATED, &ordered->flags);
-				ordered->truncated_len = min(ordered->truncated_len,
-							     cur - ordered->file_offset);
-				spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
-			}
+			btrfs_mark_ordered_extent_truncated(ordered,
+							    cur - ordered->file_offset);
 			btrfs_put_ordered_extent(ordered);
 
 			btrfs_mark_ordered_io_finished(inode, cur, sectorsize, true);
