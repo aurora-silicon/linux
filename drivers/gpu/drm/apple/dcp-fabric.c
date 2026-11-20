@@ -1596,6 +1596,85 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 
 static void dcp_hybrid_work(struct work_struct *work);
 
+/*
+ * The DP-to-HDMI converter draws about 0.6 W whenever it is powered, with or
+ * without a display. The connector's HPD reaches the SoC without it, so it is
+ * powered only while an HDMI display is attached, as macOS does.
+ */
+#define DCP_HDMI_CONVERTER_OFF_MS	10000
+
+/* A converter whose power this driver holds, on a connector with its own HPD line. */
+static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
+{
+	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native;
+}
+
+/* True if the converter's power changed. */
+static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
+{
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	if (dcp->hdmi_converter_on == on)
+		return false;
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, on);
+	dcp->hdmi_converter_on = on;
+	return true;
+}
+
+/*
+ * An HDMI display is about to be connected: power its converter if it was
+ * down. It needs a little over two seconds to boot, so the connect's wait
+ * for the link configuration runs out first. On this connector that is not
+ * an error: the port stays connected, and the firmware raises HPD once the
+ * converter answers.
+ */
+void dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
+{
+	if (!dcp->dp2hdmi_pwren)
+		return;
+	if (dcp_hdmi_converter_set(dcp, true))
+		dev_info(dcp->dev, "HDMI: display attached, converter powered up\n");
+	/* A connect with no display there does not keep it powered. */
+	dcp_fabric_hdmi_converter_idle(dcp);
+}
+
+/* HPD was sampled: no display starts the power-down delay, a display ends it. */
+void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
+{
+	if (!dcp_hdmi_converter_managed(dcp))
+		return;
+	/* A failed GPIO read cannot establish absence. */
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		cancel_delayed_work(&dcp->hdmi_converter_off_wq);
+	else if (READ_ONCE(dcp->hdmi_converter_on))
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+}
+
+static void dcp_hdmi_converter_off_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_converter_off_wq);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp_hdmi_converter_managed(dcp) ||
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return;
+	/*
+	 * The display has been gone for a while and the firmware has dropped
+	 * its link, which it learns of through the converter. With the CRTC
+	 * off nothing released the port then: do it now, and try again later
+	 * if the firmware does not let go of it.
+	 */
+	if (!dcp->active_typec_route && dcp->dptxport[0].connected &&
+	    dcp_dptx_disconnect(dcp, 0)) {
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+		return;
+	}
+	if (dcp_hdmi_converter_set(dcp, false))
+		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+}
+
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
 	spin_lock_init(&dcp->hdmi_presence_lock);
@@ -1603,9 +1682,12 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
+	mutex_init(&dcp->hdmi_converter_lock);
+	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
+	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 }
 
@@ -6578,6 +6660,7 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 		dcp_hdmi_sample(dcp, generation, level);
 	}
 	dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
+	dcp_fabric_hdmi_converter_idle(dcp);
 }
 
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
