@@ -161,3 +161,13 @@
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j615.bin";
 };
+
+/* LAB TRIAL ONLY (J615-S2R): enable the T8122 sleep controller for entry qualification. */
+&sleep {
+	status = "okay";
+	apple,display-coprocessors = <&dcp>;
+};
+
+&sep {
+	power-domains = <&ps_sep>;
+};
