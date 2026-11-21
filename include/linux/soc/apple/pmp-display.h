@@ -20,6 +20,12 @@ static inline bool apple_pmp_j713_board(void)
 	return match;
 }
 
+/* The same DT test under the G16 glue's name. */
+static inline bool apple_pmp_t8132_retained_board(void)
+{
+	return apple_pmp_j713_board();
+}
+
 struct device;
 struct apple_pmp_display;
 
