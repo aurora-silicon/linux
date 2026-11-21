@@ -41,6 +41,9 @@ def main():
     fixture = fixture.replace('/* ACTUAL_PCIE */', sources[paths[0]])
     fixture = fixture.replace('/* ACTUAL_NHI */', methods)
     mutations = {
+        'no-host-check-at-complete': ('\t/* Also after a sleep refused by a later device: the released host\'s link may be gone. */\n\tapple_cio_sleep_hosts_wanted(', '\tif (0) apple_cio_sleep_hosts_wanted('),
+        'no-host-check-on-refusal': ('\t/* A released host whose link went down meanwhile needs the port restarted. */\n\tapple_cio_sleep_hosts_wanted(', '\tif (0) apple_cio_sleep_hosts_wanted('),
+        'host-count-ignored': ('\tanhi->cio_hosts_released = tb_cio_sleep_hosts_released(anhi->tb);\n', ''),
         'forget-local-perst-loss': ('\t\tgoto unwind;\n\tpcie->cio_port_reset = true;',
                                     '\t\tgoto unwind;\n\tpcie->cio_port_reset = false;'),
         'inverted-t8132-reset-ack': ('stat & PORT_TUNSTAT_PERST_ACK_PEND,',

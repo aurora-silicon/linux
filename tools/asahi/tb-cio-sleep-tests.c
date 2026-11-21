@@ -149,6 +149,7 @@ struct tb_cm {
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
 	bool cio_dp_released, dp_tunnel_pending;
+	unsigned int cio_hosts_released;
 	struct tb_tunnel *tunnel_list;
 	struct group groups[2];
 };
@@ -928,6 +929,8 @@ int main(void)
 		assert(!tb_cio_sleep_prepare(&tb));
 		check_released(0);
 		assert(xd_unconfigured == 1);
+		/* Counted for the port's driver, which restarts the port if it is not back. */
+		assert(tb_cio_sleep_hosts_released(&tb) == 1);
 		clients_awake = false;
 		assert(!tb_cio_sleep(&tb));
 		poweroff();
@@ -946,6 +949,7 @@ int main(void)
 	assert(!tb_cio_sleep_prepare(&tb));
 	check_released(1);
 	assert(xd_unconfigured == 1);
+	assert(tb_cio_sleep_hosts_released(&tb) == 1);
 	complete();
 	cases++;
 	/* Both at once. */
@@ -956,7 +960,21 @@ int main(void)
 	check_released(0);
 	check_released(1);
 	assert(xd_unconfigured == 2);
+	assert(tb_cio_sleep_hosts_released(&tb) == 2);
 	complete();
+	cases++;
+	/*
+	 * A later sleep refused before its release (a link that does not take its PM roles)
+	 * counts none, not the last sleep's: the port's driver must not restart the port then.
+	 */
+	setup();
+	add_xdomain(0);
+	assert(!tb_cio_sleep_prepare(&tb));
+	assert(tb_cio_sleep_hosts_released(&tb) == 1);
+	complete();
+	inject(11, 1);
+	assert(tb_cio_sleep_prepare(&tb) == -EIO);
+	assert(tb_cio_sleep_hosts_released(&tb) == 0);
 	cases++;
 	/* A tunnel's prepare refused after the release: the release stands. */
 	for (int n = 1; n <= 2; n++) {
@@ -967,6 +985,7 @@ int main(void)
 		assert(!allocated && !cm.cio_prepared && cm.hotplug_active);
 		/* Past the release: the peer is gone as after an unplug, its services unbound. */
 		check_released(0);
+		assert(tb_cio_sleep_hosts_released(&tb) == 1);
 		cases++;
 	}
 	/* One refused before the release (hotplug already stopped) leaves the peer alone. */

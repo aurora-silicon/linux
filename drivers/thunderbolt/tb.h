@@ -803,6 +803,7 @@ int tb_domain_suspend_noirq(struct tb *tb);
 int tb_domain_resume_noirq(struct tb *tb);
 int tb_domain_suspend(struct tb *tb);
 int tb_cio_sleep_prepare(struct tb *tb);
+unsigned int tb_cio_sleep_hosts_released(struct tb *tb);
 int tb_cio_sleep(struct tb *tb);
 int tb_cio_wake(struct tb *tb, bool *host_pci_lost);
 void tb_cio_sleep_complete(struct tb *tb);

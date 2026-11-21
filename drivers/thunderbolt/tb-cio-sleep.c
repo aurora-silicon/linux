@@ -29,12 +29,14 @@ static int tb_cio_check_topology(struct tb_switch *sw, bool wake)
 /*
  * A host at the other end of a link (an XDomain, such as a host-to-host cable to another
  * Mac) owns its half of it, which the router's power cycle cannot keep: release it as an
- * unplug does, its service drivers and paths with it. Nothing finds it again after the
- * wake: the link does not train back without a plug event (both routers stay in lane
- * init), so the peer returns only with a replug or a reboot.
+ * unplug does, its service drivers and paths with it. Its link does not train back by
+ * itself after the wake: this router's lane init then resumes from the sleep, which a
+ * host that never slept with it does not answer. The port's driver restarts the port
+ * when no peer is back (tb_cio_sleep_hosts_released()). Returns how many it released.
  */
-static void tb_cio_release_xdomains(struct tb *tb, struct tb_switch *sw)
+static unsigned int tb_cio_release_xdomains(struct tb *tb, struct tb_switch *sw)
 {
+	unsigned int released = 0;
 	struct tb_port *port;
 
 	tb_switch_for_each_port(sw, port) {
@@ -43,7 +45,7 @@ static void tb_cio_release_xdomains(struct tb *tb, struct tb_switch *sw)
 		if (!tb_port_is_null(port) || tb_is_upstream_port(port))
 			continue;
 		if (tb_port_has_remote(port)) {
-			tb_cio_release_xdomains(tb, port->remote->sw);
+			released += tb_cio_release_xdomains(tb, port->remote->sw);
 			continue;
 		}
 		/*
@@ -64,7 +66,9 @@ static void tb_cio_release_xdomains(struct tb *tb, struct tb_switch *sw)
 		__tb_disconnect_xdomain_paths(tb, xd, -1, -1, -1, -1);
 		tb_xdomain_put(xd);
 		tb_port_unconfigure_xdomain(port);
+		released++;
 	}
+	return released;
 }
 
 int tb_cio_sleep_prepare(struct tb *tb)
@@ -82,6 +86,7 @@ int tb_cio_sleep_prepare(struct tb *tb)
 		ret = -EBUSY;
 		goto out;
 	}
+	tcm->cio_hosts_released = 0;
 	ret = tb_cio_check_topology(tb->root_switch, false);
 	if (ret)
 		goto out;
@@ -102,7 +107,7 @@ int tb_cio_sleep_prepare(struct tb *tb)
 	 * Past the last refusal here. A tunnel's prepare can still fail below: the peers stay
 	 * released then too, as after an unplug.
 	 */
-	tb_cio_release_xdomains(tb, tb->root_switch);
+	tcm->cio_hosts_released = tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
 	tcm->cio_prepared = true;
 	/*
@@ -140,6 +145,19 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_prepare, "thunderbolt_apple");
+
+/*
+ * How many hosts at the other end of a link the last tb_cio_sleep_prepare() released.
+ * Their links come back only with a restart of the port: see tb_cio_release_xdomains().
+ */
+unsigned int tb_cio_sleep_hosts_released(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	guard(mutex)(&tb->lock);
+	return tcm->cio_hosts_released;
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_hosts_released, "thunderbolt_apple");
 
 /*
  * The restarted host router trains its links again once it has the cable word.
