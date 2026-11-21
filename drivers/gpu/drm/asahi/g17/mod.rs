@@ -1012,6 +1012,17 @@ impl Firmware {
         // The performance-controller demand follows the requested effort; the firmware is
         // given, and the state records, the published value (InitData::submission_effort).
         let published = init.submission_effort(effort, state.waited(), state.bound());
+        unsafe extern "C" {
+            fn asahi_g17_dev_effort_mode() -> u32;
+            fn asahi_g17_dev_effort_value() -> u32;
+        }
+        // SAFETY: plain reads of module parameters (DEV ONLY).
+        let published = match unsafe { asahi_g17_dev_effort_mode() } {
+            1 => effort,
+            2 => 0,
+            3 => if effort == power::FULL_EFFORT { unsafe { asahi_g17_dev_effort_value() } } else { 0 },
+            _ => published,
+        };
         port.set_effort_full(effort == power::FULL_EFFORT);
         if state.applied() == published {
             // M5 maps region C read-only to the firmware: once confirmed, the word holds

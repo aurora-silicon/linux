@@ -155,6 +155,12 @@ impl Effort {
     }
 }
 
+unsafe extern "C" {
+    fn asahi_g17_dev_effort_mode() -> u32;
+}
+// SAFETY: DEV ONLY switch (dev_effort.c): mode 4 = the linux#2607 head's single run, no liveness.
+fn dev_pr_head() -> bool { (unsafe { asahi_g17_dev_effort_mode() }) == 4 }
+
 /// How long each client's commands have kept the GPU running without going idle, from the start
 /// and end timestamps the firmware writes for every command it executes.
 ///
@@ -224,6 +230,7 @@ impl BusyRuns {
         if start == 0 || end <= start {
             return;
         }
+        let client = if dev_pr_head() { 0 } else { client };
         let index = self
             .runs
             .iter()
@@ -256,7 +263,8 @@ impl BusyRuns {
         self.runs.iter().any(|run| {
             run.used
                 && run.last_end.saturating_sub(run.start) >= hold_ticks
-                && now.saturating_sub(run.last_end) < run.last_busy.saturating_add(idle_ticks)
+                && (dev_pr_head()
+                    || now.saturating_sub(run.last_end) < run.last_busy.saturating_add(idle_ticks))
         })
     }
 
