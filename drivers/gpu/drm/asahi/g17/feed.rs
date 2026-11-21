@@ -31,8 +31,9 @@ use core::ptr;
 use kernel::{bindings, new_mutex, sync::Mutex, types::Opaque};
 
 unsafe extern "C" {
-    /// The system counter: the clock the firmware stamps command execution with.
-    fn asahi_g17_firmware_clock() -> u64;
+    /// The system time base in ticks of `hz`, the clock the firmware stamps command execution
+    /// with.
+    fn asahi_g17_firmware_clock(hz: u64) -> u64;
 }
 
 const MAX_REFILL_TICKS: u64 = CLOCK_HZ / 500;
@@ -467,8 +468,8 @@ impl Feed {
     pub(crate) fn busy_run(&self) -> bool {
         let hold_ticks = super::power::IDLE_HOLD_NS * CLOCK_HZ / 1_000_000_000;
         let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (CLOCK_HZ / 1000);
-        // SAFETY: Reads the system counter; no arguments.
-        let now = unsafe { asahi_g17_firmware_clock() };
+        // SAFETY: Reads the system counter; plain value in and out.
+        let now = unsafe { asahi_g17_firmware_clock(CLOCK_HZ) };
         self.runs.lock().bound(now, hold_ticks, idle_ticks)
     }
 
