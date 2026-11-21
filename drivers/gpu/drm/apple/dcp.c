@@ -9660,8 +9660,9 @@ static void dcp_dpms_power_off(struct apple_dcp *dcp)
  */
 static bool dcp_sleep_owned(struct apple_dcp *dcp)
 {
-	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && dcp->fw_compat == DCP_FIRMWARE_V_26_6 &&
-	       !dcp->external &&
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && !dcp->external &&
+	       (dcp->fw_compat == DCP_FIRMWARE_V_26_6 ||
+		apple_t8122_dcp_v27_2(dcp->dev->of_node)) &&
 	       apple_sleep_commit_stops_coprocs() && !apple_sleep_dry_run();
 }
 
