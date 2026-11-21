@@ -52,7 +52,12 @@ static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
 	if (err)
 		return err;
 
-	if (sn->polled || sn->select_polled) {
+	/*
+	 * In system sleep the select interrupt is suspended like the wake one
+	 * (see sn201202x_wake_poll()), and a sleep event has no clock to time
+	 * out by: poll for the selection then, even where it has an interrupt.
+	 */
+	if (sn->polled || sn->select_polled || sn->atomic) {
 		int poll_err;
 
 		if (sn->atomic)
