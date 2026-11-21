@@ -1420,6 +1420,7 @@
 
 			mboxes = <&ans_mbox>;
 			apple,sart = <&sart>;
+			dma-coherent;
 
 			#if defined(APPLE_USE_PMP)
 			power-domains = <&pmp_report_ans>, <&ps_apcie_st>;
