@@ -49,6 +49,10 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/suspend.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <linux/of_address.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
@@ -266,6 +270,7 @@ struct t6040_usb2_phy {
 	void __iomem *pipehandler;
 	struct reset_controller_dev rcdev;
 	struct notifier_block pm_nb;
+	u32 dev_no_keep;	/* DEV ONLY */
 	struct mutex lock;
 	enum phy_mode mode;
 	bool powered;
@@ -819,6 +824,150 @@ static int t6040_common_dp_force_resume(struct t6040_usb2_phy *tphy)
 	return 0;
 }
 
+/* ---- DEV ONLY: pmgr PS access for the wedge experiment ---- */
+static int t6040_dev_ps(struct t6040_usb2_phy *tphy, int which, struct regmap **rm, u32 *off)
+{
+	struct device_node *dp, *mx, *n, *par;
+	int ret;
+
+	dp = of_parse_phandle(tphy->dev->of_node, "power-domains", 0);
+	if (!dp)
+		return -ENODEV;
+	if (which) {
+		mx = of_parse_phandle(dp, "power-domains", 0);
+		of_node_put(dp);
+		n = mx;
+		if (n && which == 2) {	/* phymxwrap's first parent: atcN_common */
+			n = of_parse_phandle(mx, "power-domains", 0);
+			of_node_put(mx);
+		}
+	} else {
+		n = dp;
+	}
+	if (!n)
+		return -ENODEV;
+	ret = of_property_read_u32(n, "reg", off);
+	par = of_get_parent(n);
+	of_node_put(n);
+	if (ret) {
+		of_node_put(par);
+		return ret;
+	}
+	*rm = syscon_node_to_regmap(par);
+	of_node_put(par);
+	return PTR_ERR_OR_ZERO(*rm);
+}
+
+static void t6040_dev_log(struct t6040_usb2_phy *tphy, const char *what, bool cpu_ok)
+{
+	struct regmap *rm;
+	u32 off, v0 = 0, v1 = 0;
+
+	if (!t6040_dev_ps(tphy, 0, &rm, &off))
+		regmap_read(rm, off, &v0);
+	if (!t6040_dev_ps(tphy, 1, &rm, &off))
+		regmap_read(rm, off, &v1);
+	if (cpu_ok)
+		dev_info(tphy->dev, "DEV %s: ps common_dp %#x phymxwrap %#x; cpu run %#x idle %#x status %#x\n",
+			 what, v0, v1, readl(t6040_cpu(tphy) + T6040_CPU_RUN),
+			 readl(t6040_cpu(tphy) + T6040_CPU_IDLE_CTRL),
+			 readl(t6040_cpu(tphy) + T6040_CPU_STATUS));
+	else
+		dev_info(tphy->dev, "DEV %s: ps common_dp %#x phymxwrap %#x\n", what, v0, v1);
+}
+
+#define DEV_PMGR_RESET		BIT(31)
+#define DEV_PMGR_DEV_DISABLE	BIT(10)
+#define DEV_PMGR_FLAGS		(BIT(8) | BIT(9))
+
+static void t6040_dev_ps_bits(struct t6040_usb2_phy *tphy, int which, u32 mask, u32 val)
+{
+	struct regmap *rm;
+	u32 off;
+
+	if (!t6040_dev_ps(tphy, which, &rm, &off))
+		regmap_update_bits(rm, off, DEV_PMGR_FLAGS | mask, val);
+}
+
+static ssize_t t6040_dev_ps_reset_write(struct file *file, const char __user *ubuf,
+					size_t count, loff_t *ppos)
+{
+	struct t6040_usb2_phy *tphy = file->private_data;
+	bool common;
+	u32 mode;
+	int ret;
+
+	ret = kstrtou32_from_user(ubuf, count, 0, &mode);
+	if (ret)
+		return ret;
+	common = mode == 2;
+	guard(mutex)(&tphy->lock);
+	if (tphy->rtk)
+		return -EBUSY;
+	ret = pm_runtime_resume_and_get(tphy->mbox_dev);
+	if (ret < 0)
+		return ret;
+	ret = pm_runtime_resume_and_get(tphy->dev);
+	if (ret < 0) {
+		pm_runtime_put(tphy->mbox_dev);
+		return ret;
+	}
+	t6040_dev_log(tphy, "before ps reset", true);
+	t6040_dev_ps_bits(tphy, 0, DEV_PMGR_DEV_DISABLE, DEV_PMGR_DEV_DISABLE);
+	t6040_dev_ps_bits(tphy, 1, DEV_PMGR_DEV_DISABLE, DEV_PMGR_DEV_DISABLE);
+	if (common)
+		t6040_dev_ps_bits(tphy, 2, DEV_PMGR_DEV_DISABLE, DEV_PMGR_DEV_DISABLE);
+	t6040_dev_ps_bits(tphy, 0, DEV_PMGR_RESET, DEV_PMGR_RESET);
+	t6040_dev_ps_bits(tphy, 1, DEV_PMGR_RESET, DEV_PMGR_RESET);
+	if (common)
+		t6040_dev_ps_bits(tphy, 2, DEV_PMGR_RESET, DEV_PMGR_RESET);
+	t6040_dev_log(tphy, common ? "in ps reset (+common)" : "in ps reset", false);
+	fsleep(1000);
+	if (common) {
+		t6040_dev_ps_bits(tphy, 2, DEV_PMGR_RESET, 0);
+		t6040_dev_ps_bits(tphy, 2, DEV_PMGR_DEV_DISABLE, 0);
+	}
+	t6040_dev_ps_bits(tphy, 1, DEV_PMGR_RESET, 0);
+	t6040_dev_ps_bits(tphy, 1, DEV_PMGR_DEV_DISABLE, 0);
+	t6040_dev_ps_bits(tphy, 0, DEV_PMGR_RESET, 0);
+	t6040_dev_ps_bits(tphy, 0, DEV_PMGR_DEV_DISABLE, 0);
+	fsleep(100);
+	t6040_dev_log(tphy, "after ps reset", true);
+	pm_runtime_put(tphy->dev);
+	pm_runtime_put(tphy->mbox_dev);
+	return count;
+}
+
+static const struct file_operations t6040_dev_ps_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = t6040_dev_ps_reset_write,
+	.llseek = noop_llseek,
+};
+
+static int t6040_dev_regs_show(struct seq_file *m, void *unused)
+{
+	struct t6040_usb2_phy *tphy = m->private;
+	struct regmap *rm;
+	u32 off, v0 = 0, v1 = 0;
+
+	if (!t6040_dev_ps(tphy, 0, &rm, &off))
+		regmap_read(rm, off, &v0);
+	if (!t6040_dev_ps(tphy, 1, &rm, &off))
+		regmap_read(rm, off, &v1);
+	seq_printf(m, "ps common_dp %#x phymxwrap %#x rtk %d cio_up %d usb3_up %d no_keep %u\n",
+		   v0, v1, !!tphy->rtk, tphy->cio_up, tphy->usb3_up, tphy->dev_no_keep);
+	if (pm_runtime_get_if_active(tphy->dev) > 0) {
+		seq_printf(m, "cpu run %#x idle %#x status %#x\n",
+			   readl(t6040_cpu(tphy) + T6040_CPU_RUN),
+			   readl(t6040_cpu(tphy) + T6040_CPU_IDLE_CTRL),
+			   readl(t6040_cpu(tphy) + T6040_CPU_STATUS));
+		pm_runtime_put(tphy->dev);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(t6040_dev_regs);
+
 /*
  * Drop both domains with RTKit fully detached. phymxwrap is the mailbox
  * provider's runtime domain; common_dp is this device's runtime domain. Force
@@ -850,7 +999,9 @@ static int t6040_usb3_hard_recover(struct t6040_usb2_phy *tphy)
 		goto resume_phy;
 	}
 
+	t6040_dev_log(tphy, "recovery dwell start", false);
 	msleep(dwell);
+	t6040_dev_log(tphy, "recovery dwell end", false);
 	ret = t6040_rtkit_start_transport(tphy);
 	if (ret) {
 		dev_err(tphy->dev, "USB3: RTKit transport restart failed: %d\n", ret);
@@ -2178,6 +2329,9 @@ static int t6040_debugfs_init(struct t6040_usb2_phy *tphy)
 	}
 	debugfs_create_atomic_t("drop_next_power_down_ack", 0600, tphy->debugfs,
 				&tphy->drop_next_power_down_ack);
+	debugfs_create_u32("dev_no_keep", 0600, tphy->debugfs, &tphy->dev_no_keep);
+	debugfs_create_file("dev_ps_reset", 0200, tphy->debugfs, tphy, &t6040_dev_ps_reset_fops);
+	debugfs_create_file("dev_regs", 0400, tphy->debugfs, tphy, &t6040_dev_regs_fops);
 	ret = devm_add_action_or_reset(tphy->dev, t6040_debugfs_remove, tphy->debugfs);
 	if (ret)
 		tphy->debugfs = NULL;
@@ -2425,8 +2579,10 @@ static int t6040_usb2_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		dev_pm_syscore_device(tphy->dev,
-				      pm_suspend_default_s2idle() || pm_suspend_no_platform());
+		dev_pm_syscore_device(tphy->dev, !READ_ONCE(tphy->dev_no_keep) &&
+				      (pm_suspend_default_s2idle() || pm_suspend_no_platform()));
+		dev_info(tphy->dev, "DEV: sleep prepare: syscore %d, rtk %d\n",
+			 tphy->dev->power.syscore, !!tphy->rtk);
 		break;
 	case PM_POST_SUSPEND:
 		dev_pm_syscore_device(tphy->dev, false);
