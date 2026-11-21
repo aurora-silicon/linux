@@ -48,6 +48,7 @@
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/tunable.h>
+#include <linux/suspend.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
@@ -264,6 +265,7 @@ struct t6040_usb2_phy {
 	struct phy *phy;
 	void __iomem *pipehandler;
 	struct reset_controller_dev rcdev;
+	struct notifier_block pm_nb;
 	struct mutex lock;
 	enum phy_mode mode;
 	bool powered;
@@ -2399,6 +2401,48 @@ static struct phy *t6040_usb2_xlate(struct device *dev,
 	}
 }
 
+/*
+ * A system sleep counts this device as suspended like any other, and genpd
+ * then powers common_dp, and phymxwrap above it, off at noirq: the PHY is
+ * common_dp's only device, and phymxwrap's other one is the coprocessor's
+ * mailbox. A coprocessor that runs loses its power that way without a Power
+ * Down or a STOP, while the driver still holds its RTKit session: the next
+ * detach finds it dead ("AP idle not acknowledged"), and from then on it
+ * does not boot again (no HELLO; STATUS stays 0x6c) until the next boot, as
+ * neither a STOP/START nor powering the domains off and on clears it.
+ *
+ * In a sleep where the USB host stays up, which is the case for every sleep
+ * without the platform (dwc3-apple keeps xHCI running through
+ * suspend-to-idle), the PHY must stay up with it. Leave this device out of
+ * such a sleep, so its domains keep the state runtime PM gave them: on while
+ * a link runs on the port, off while the port is idle. A sleep with the
+ * platform, or hibernation, is left as it was.
+ */
+static int t6040_usb2_pm_notify(struct notifier_block *nb, unsigned long action,
+				void *unused)
+{
+	struct t6040_usb2_phy *tphy = container_of(nb, struct t6040_usb2_phy, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		dev_pm_syscore_device(tphy->dev,
+				      pm_suspend_default_s2idle() || pm_suspend_no_platform());
+		break;
+	case PM_POST_SUSPEND:
+		dev_pm_syscore_device(tphy->dev, false);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static void t6040_usb2_pm_notifier_remove(void *data)
+{
+	struct t6040_usb2_phy *tphy = data;
+
+	unregister_pm_notifier(&tphy->pm_nb);
+	dev_pm_syscore_device(tphy->dev, false);
+}
+
 static int t6040_usb2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2478,6 +2522,15 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
+
+	/* Before the sub-probes register the Type-C switch and mux that start the coprocessor. */
+	tphy->pm_nb.notifier_call = t6040_usb2_pm_notify;
+	ret = register_pm_notifier(&tphy->pm_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, t6040_usb2_pm_notifier_remove, tphy);
+	if (ret)
+		return ret;
 
 	/* Map the core/cfg (and USB3) windows once; both sub-probes share them. */
 	t6040_map_regions(tphy, pdev);
