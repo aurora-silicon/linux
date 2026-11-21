@@ -367,7 +367,7 @@ pub(crate) const V26B123: Layout = Layout {
     // 0xa4 selects the powered-up state; leaving 0 there keeps the GPU unpowered and triggers an
     // SError on power-up. The low-peak (PPM) limiter words at +0xa80..+0xae0 are computed from
     // the machine's ADT in `power_limiter`.
-    power_policy: &[(0xa4, 1)],
+    power_policy: &[(0x9c, 1), (0xa0, 1), (0xa4, 1), (0xa8, 1)],
     // Exact power sample period (from `gpu-pwr-sample-period-aic-clks`, in us) and the
     // average-power IIR filter over the ADT's `cpu-avg-limiter-input-tc`.
     power_sampling: Some(PowerSampling {
