@@ -178,3 +178,22 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 }
+
+/// LAB TRIAL (J615-S2R): the value of an integer record, if the block has it.
+pub(super) fn lab_value(bytes: &[u8], want: u32) -> Option<u64> {
+    let mut remaining: &[u8] = bytes;
+    while !remaining.is_empty() {
+        let (key, size) = header(remaining)?;
+        let body = remaining.get(8..)?;
+        if size > body.len() {
+            return None;
+        }
+        if key == want && (1..=8).contains(&size) {
+            let mut v = [0u8; 8];
+            v[..size].copy_from_slice(&body[..size]);
+            return Some(u64::from_le_bytes(v));
+        }
+        remaining = &body[size..];
+    }
+    None
+}

@@ -267,6 +267,15 @@ impl PmpData {
         for (idx, byte) in arg_bytes.iter().enumerate() {
             io.try_write8(*byte, offset + idx)?;
         }
+        // LAB TRIAL (J615-S2R): read the block back and report PMCM.
+        let mut back = kvec![0u8; size]?;
+        for (idx, byte) in back.iter_mut().enumerate() {
+            *byte = io.try_read8(offset + idx)?;
+        }
+        match pmp_bootargs::lab_value(&back, from_fourcc(b"PMCM")) {
+            Some(v) => dev_info!(self.dev, "LAB: boot argument PMCM reads {:#x} after the patch\n", v),
+            None => dev_info!(self.dev, "LAB: boot argument PMCM absent from the block\n"),
+        }
         Ok(())
     }
     fn get_iova_table(&self) -> Result<u64> {
