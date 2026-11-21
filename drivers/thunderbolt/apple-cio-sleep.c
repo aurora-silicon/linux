@@ -515,6 +515,7 @@ static int apple_nhi_cio_prepare(struct apple_nhi *anhi)
 	}
 	/* No new rings or topology may appear after the connection manager closes. */
 	ret = tb_cio_sleep_prepare(anhi->tb);
+	anhi->cio_hosts_released = tb_cio_sleep_hosts_released(anhi->tb);
 	if (ret)
 		goto release_cm;
 	/* The released displays' routes go down on this queue: wait for them. */
@@ -569,6 +570,9 @@ release_phy:
 release_cm:
 	/* No complete follows a refused prepare: this one finds released peers again. */
 	tb_cio_sleep_refused(anhi->tb);
+	/* A released host whose link went down meanwhile needs the port restarted. */
+	apple_cio_sleep_hosts_wanted(acio, anhi->cio_hosts_released,
+				     atomic64_read(&anhi->tb->remote_activity));
 	if (pcie)
 		put_device(&pcie->dev);
 release_cable:
@@ -1151,6 +1155,9 @@ static void apple_nhi_cio_complete(struct apple_nhi *anhi)
 		if (acio->target_cable_info != acio->current_cable_info)
 			dev_warn(acio->dev, "cable changed during native sleep; revalidation required\n");
 	}
+	/* Also after a sleep refused by a later device: the released host's link may be gone. */
+	apple_cio_sleep_hosts_wanted(acio, anhi->cio_hosts_released,
+				     atomic64_read(&anhi->tb->remote_activity));
 	if (anhi->dp_aux_armed)
 		mod_delayed_work(system_dfl_wq, &anhi->dp_aux_work, 0);
 }

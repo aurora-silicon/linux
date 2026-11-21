@@ -96,6 +96,7 @@ struct tb_cm {
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
 	bool cio_dp_released;
+	unsigned int cio_hosts_released;
 	struct delayed_work remove_work;
 	struct work_struct dp_tunnel_work;
 	bool dp_tunnel_pending;

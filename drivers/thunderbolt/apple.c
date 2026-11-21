@@ -510,6 +510,11 @@ struct apple_cio {
 	struct work_struct sleep_dp_undo_work;
 	/* A dock or host was on this port when it was powered off for a sleep: expected back. */
 	bool sleep_peer_wanted;
+	/*
+	 * A host at the other end was released for a sleep its router took in place, and is
+	 * expected back (apple_cio_sleep_hosts_wanted()). Protected by lock.
+	 */
+	bool sleep_host_wanted;
 	bool sleep_dp_paused;
 	unsigned int sleep_dp_released;
 	bool sleep_dp_undo;
@@ -1455,6 +1460,8 @@ struct apple_nhi {
 	struct device *cio_pcie;
 	u8 cio_pd_suspended;
 	bool cio_prepared, cio_rtk_off, cio_cycled;
+	/* Hosts the connection manager released for this sleep (tb_cio_sleep_hosts_released()). */
+	unsigned int cio_hosts_released;
 	/* ATC2_CIO is down for a router's sleep in place, until the PHY's CIO mode is up again */
 	bool cio_router_pd_down;
 	void __iomem *pdf_base;
@@ -3744,7 +3751,11 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 			if (acio->sleep_peer_wanted)
 				dev_info(acio->dev, "T6050 sleep: the dock is back after the port's restart (%u more restart(s))\n",
 					 acio->link_lost_cycles);
+			if (acio->sleep_host_wanted)
+				dev_info(acio->dev, "the host released for the sleep is back (%u check(s))\n",
+					 acio->link_lost_cycles);
 			acio->sleep_peer_wanted = false;
+			acio->sleep_host_wanted = false;
 			return;
 		}
 		if (acio->sleep_peer_wanted)
@@ -3755,6 +3766,19 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 				 "peer link still down after %u port restarts, leaving the port alone\n",
 				 acio->link_lost_cycles);
 			acio->sleep_peer_wanted = false;
+			acio->sleep_host_wanted = false;
+			return;
+		}
+		/*
+		 * The hosts exchanged something since the last check: the link trained and the
+		 * other host's discovery is under way. Give it another period, not a restart.
+		 */
+		if (acio->sleep_host_wanted &&
+		    activity != READ_ONCE(acio->link_lost_cycle_activity)) {
+			acio->link_lost_cycles++;
+			WRITE_ONCE(acio->link_lost_cycle_activity, activity);
+			mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+					 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 			return;
 		}
 		acio->link_lost_cycles++;
@@ -3769,6 +3793,32 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 	/* CD321x may tear down the NHI: never notify under either driver lock. */
 	if (notify)
 		typec_thunderbolt_switch_notify(acio->tbt_switch);
+}
+
+/*
+ * The connection manager released @released hosts at the other end of this port's links for
+ * a sleep the router took in place (tb_cio_sleep_hosts_released()). Such a link does not
+ * come back by itself: after a real sleep the router resumes its lane init from the sleep,
+ * which a host that never slept with it does not answer, and both stay in lane init. A fresh
+ * start of the port trains it. So check for the host once the port has settled, and restart
+ * the port as after a lost link if it is not back. @activity: the domain's remote activity
+ * now. Called from the NHI's PM callbacks, with link_lost_work frozen until they are done:
+ * must not take the NHI's device lock (apple_cio_has_peer() does).
+ */
+static void apple_cio_sleep_hosts_wanted(struct apple_cio *acio, unsigned int released,
+					 u64 activity)
+{
+	if (!released)
+		return;
+	guard(mutex)(&acio->lock);
+	if (acio->removing || !acio->current_cable_info)
+		return;
+	acio->sleep_host_wanted = true;
+	acio->link_lost_cycles = 0;
+	WRITE_ONCE(acio->link_lost_cycle_activity, activity);
+	WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
+	mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+			 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 }
 
 static void apple_cio_resume_link_work(struct work_struct *work)
@@ -3820,6 +3870,8 @@ static int apple_cio_prepare(struct device *dev)
 	scoped_guard(mutex, &acio->lock) {
 		WRITE_ONCE(acio->resume_link_pending, false);
 		acio->resume_link_failed = false;
+		/* A host not found again after the last sleep is not looked for across this one. */
+		acio->sleep_host_wanted = false;
 		/* A cycle CD321x did not take up is not carried into this sleep. */
 		acio->resume_recovery_active = false;
 	}
@@ -3971,7 +4023,7 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 		 * The port had a dock before its power-off for the sleep: one that is not
 		 * found again gets the port restarted, as a peer lost with the cable in.
 		 */
-		if (!ret && acio->sleep_peer_wanted) {
+		if (!ret && (acio->sleep_peer_wanted || acio->sleep_host_wanted)) {
 			WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
 			mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 					 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));

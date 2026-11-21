@@ -134,6 +134,9 @@ struct rtkit {
 struct tb {
 	bool prepared, stopped, lost, restarted;
 	int prepares, refusals;
+	/* Hosts at the other end the CM releases at its prepare, and its remote activity. */
+	unsigned int hosts;
+	long long remote_activity;
 };
 struct apple_cio {
 	atomic_t fw_at_answers, fw_at_timeouts, fw_wake_seen, fw_lane_action;
@@ -164,6 +167,7 @@ struct apple_nhi {
 	struct ring_nhi nhi;
 	unsigned int n_rings, cio_pd_suspended;
 	bool cio_prepared, cio_rtk_off, cio_cycled, dp_aux_armed;
+	unsigned int cio_hosts_released;
 	int dp_aux_work;
 	void *nhi_base, *nhi_tunable;
 };
@@ -522,6 +526,25 @@ static int tb_cio_sleep_prepare(struct tb *t)
 	t->prepared = true;
 	return 0;
 }
+
+#define atomic64_read(v) (*(v))
+/* The CM's count for its last prepare: none when it refused before releasing anything. */
+static unsigned int tb_cio_sleep_hosts_released(struct tb *t)
+{
+	return t->prepared ? t->hosts : 0;
+}
+
+/* The port driver's restart check, armed with what the CM released (none: nothing). */
+static int hosts_wanted, hosts_wanted_calls;
+static long long hosts_wanted_activity;
+static void apple_cio_sleep_hosts_wanted(struct apple_cio *a, unsigned int released,
+					 long long activity)
+{
+	assert(a == &cio && !tb.prepared);
+	hosts_wanted_calls++;
+	hosts_wanted += released;
+	hosts_wanted_activity = activity;
+}
 static int tb_cio_sleep(struct tb *t)
 {
 	/* The PCIe port behind the router is down first, if there is one. */
@@ -651,6 +674,9 @@ static void setup(void)
 	memset(&phy, 0, sizeof(phy));
 	memset(reg, 0, sizeof(reg));
 	memset(&tb, 0, sizeof(tb));
+	hosts_wanted = 0;
+	hosts_wanted_calls = 0;
+	hosts_wanted_activity = 0;
 	memset(&rtk, 0, sizeof(rtk));
 	memset(balances, 0, sizeof(balances));
 	memset(rid, 0, sizeof(rid));
@@ -770,6 +796,54 @@ int main(void)
 	inject(4);
 	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
 	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/*
+	 * A host at the other end released for the sleep: after the wake, and after a sleep a
+	 * later device refused, complete arms the port's restart check once, with the activity
+	 * the CM has seen by then.
+	 */
+	for (int real = 0; real < 2; real++) {
+		setup();
+		inject(4);
+		tb.hosts = 1;
+		assert(!apple_nhi_cio_prepare(&nhi) && nhi.cio_hosts_released == 1);
+		assert(!hosts_wanted_calls);
+		if (real) {
+			assert(!apple_nhi_cio_suspend(&nhi));
+			assert(!apple_nhi_cio_resume(&nhi));
+		}
+		tb.remote_activity = 7;
+		apple_nhi_cio_complete(&nhi);
+		assert(hosts_wanted_calls == 1 && hosts_wanted == 1 && hosts_wanted_activity == 7);
+		clean();
+		cases++;
+	}
+	/* None released (a dock, or nothing): complete asks for nothing. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	apple_nhi_cio_complete(&nhi);
+	assert(!hosts_wanted);
+	clean();
+	cases++;
+	/* Refused on the NHI side after the CM released a host: the refusal arms it too. */
+	for (int point = 1; point <= 5; point++) {
+		if (point == 4)
+			continue;
+		setup();
+		tb.hosts = 1;
+		inject(point);
+		assert(apple_nhi_cio_prepare(&nhi) < 0);
+		assert(hosts_wanted_calls == 1 && hosts_wanted == 1);
+		clean();
+		cases++;
+	}
+	/* Refused by the CM before its release: nothing released, nothing armed. */
+	setup();
+	tb.hosts = 1;
+	inject(6);
+	assert(apple_nhi_cio_prepare(&nhi) == -EBUSY);
+	assert(!hosts_wanted);
 	clean();
 	cases++;
 	setup();
