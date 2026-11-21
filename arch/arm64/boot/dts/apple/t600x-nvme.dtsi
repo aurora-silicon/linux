@@ -35,6 +35,7 @@
 		interrupts = <AIC_IRQ 0 1613 IRQ_TYPE_LEVEL_HIGH>;
 		mboxes = <&DIE_NODE(ans_mbox)>;
 		apple,sart = <&DIE_NODE(sart)>;
+		dma-coherent;
 		power-domains = <&DIE_NODE(ps_ans2)>,
 			<&DIE_NODE(ps_apcie_st_sys)>,
 			<&DIE_NODE(ps_apcie_st1_sys)>;
