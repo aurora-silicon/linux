@@ -97,12 +97,14 @@ const fn from_fourcc(b: &[u8; 4]) -> u32 {
 
 /// Boot arguments set from an optional property when it is present; the
 /// firmware's default for each is 0.
-const OPTIONAL_BOOTARGS: [(&[u8; 4], &CStr); 5] = [
+const OPTIONAL_BOOTARGS: [(&[u8; 4], &CStr); 6] = [
     (b"DCAP", c"apple,dram-capacity"),
     (b"DCHD", c"apple,dram-channel-disable"),
     (b"PMC_", c"apple,pmc"),
     (b"PMCX", c"apple,pmc-msg-disabled"),
     (b"CVAR", c"apple,soc-chip-variant"),
+    // LAB TRIAL (J615-S2R): PMCM, 0 unless the tree sets it.
+    (b"PMCM", c"apple,pmcm"),
 ];
 
 struct PmpAllocation {
