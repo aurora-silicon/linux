@@ -103,3 +103,9 @@ void asahi_g17_trace_schedule(u8 engine, u32 ctx, u64 seq, u8 phase, s32 detail)
 	trace_asahi_g17_schedule(engine, ctx, seq, phase, detail,
 				__arch_counter_get_cntvct());
 }
+
+/* The system counter, which the firmware also stamps command execution with. */
+u64 asahi_g17_firmware_clock(void)
+{
+	return __arch_counter_get_cntvct();
+}
