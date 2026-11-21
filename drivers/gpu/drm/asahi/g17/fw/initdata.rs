@@ -1441,6 +1441,14 @@ impl RegionC {
         self.unk_9a4 = 1;
         self.unk_9b8 = 2;
         self.idle_power_off_delay = 40;
+        unsafe extern "C" {
+            fn asahi_g17_dev_rc_idle_off() -> u32;
+        }
+        // SAFETY: DEV ONLY module parameter read.
+        let dev = unsafe { asahi_g17_dev_rc_idle_off() };
+        if dev != 0 {
+            self.idle_power_off_delay = dev;
+        }
         self.unk_9c0 = 5;
         self.unk_9c8 = 0x28;
         self.compute_watchdog = 50;
