@@ -94,6 +94,8 @@ properties:
   interrupts:
     maxItems: 1
 
+  dma-coherent: true
+
   apple,sart:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |
