@@ -1,3 +1,6 @@
+/* LAB ONLY (J713-S2R row I): CIO sleep panics become warnings so the system resumes with logs. */
+#include <linux/soc/apple/sleep.h>
+#define panic(fmt, ...) WARN(1, "LAB no-panic: " fmt, ##__VA_ARGS__)
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by apple.c: one owner for the bound host's complete power cycle. */
 static int apple_nhi_cio_router_sleep(struct tb_nhi *nhi)
@@ -710,8 +713,12 @@ static int apple_nhi_cio_domains_off(struct apple_nhi *anhi)
 			dev_pm_genpd_suspend(pd);
 		}
 		ret = dev_pm_genpd_is_on(pd) ? -EBUSY : apple_pmgr_ps_verify_state(pd, false);
-		if (ret)
+		if (ret) {
+			dev_err(anhi->dev, "LAB: CIO domain %u (%s) not off for the sleep: %d (genpd on %d)\n",
+				n, dev_name(pd), ret, dev_pm_genpd_is_on(pd));
+			apple_sleep_note_sub(0xd0 | n);
 			return ret;
+		}
 	}
 	anhi->cio_cycled = true;
 	return 0;
@@ -1089,6 +1096,7 @@ static int apple_nhi_cio_suspend(struct apple_nhi *anhi)
 		return 0;
 unwind:
 	apple_sleep_note_sub(0xee);
+	dev_err(anhi->dev, "LAB: CIO suspend failed at %d, unwinding\n", ret);
 	dev_warn(anhi->dev, "CIO suspend failed %d; restarting the controller\n", ret);
 	/*
 	 * The host router took the vendor sleep: only a controller restart wakes
@@ -1161,3 +1169,5 @@ static void apple_nhi_cio_complete(struct apple_nhi *anhi)
 	if (anhi->dp_aux_armed)
 		mod_delayed_work(system_dfl_wq, &anhi->dp_aux_work, 0);
 }
+
+#undef panic
