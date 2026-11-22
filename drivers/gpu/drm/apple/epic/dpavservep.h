@@ -62,6 +62,7 @@ struct dcpavserv {
 
 /* The 14.7 external role: close the AV client before the sink is released. */
 void dcpavserv_v14_close(struct apple_dcp *dcp);
+void dcpavserv_link_up(struct apple_dcp *dcp);
 /* Its Terminate work; set up once with the DCP (dcp_platform_probe_pipe()). */
 void dcpavserv_close_work(struct work_struct *work);
 

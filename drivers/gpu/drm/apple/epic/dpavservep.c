@@ -34,6 +34,22 @@ static void dcpavserv_notify_edid(struct apple_epic_service *service)
 	schedule_work(&connector->hotplug_wq);
 }
 
+/*
+ * A DPTX display was requested again: an AFKV2 AV service published while
+ * none was held has not been asked for the EDID yet.
+ */
+void dcpavserv_link_up(struct apple_dcp *dcp)
+{
+	struct apple_epic_service *service;
+
+	scoped_guard(mutex, &dcp->dcpavserv.lock)
+		service = dcp->dcpavserv.enabled ? afk_service_get(dcp->dcpavserv.service) : NULL;
+	if (!service)
+		return;
+	dcpavserv_notify_edid(service);
+	afk_service_put(service);
+}
+
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,
 			       const char *class, s64 unit)
 {
@@ -679,6 +695,16 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (!dcpavserv_edid_current(dcp, generation))
 			return ERR_PTR(-ESTALE);
+		/*
+		 * The firmware reads the sink's EDID over the link it drives.
+		 * Once the display is released (a DPMS off, an unplug) it powers
+		 * the display blocks down, and a request through the AV service
+		 * then resets the SoC (M4 MacBook Air). There is no EDID source
+		 * until a display is requested again, which probes again
+		 * (dcpavserv_link_up()).
+		 */
+		if (dcp->dptx_display_released)
+			return ERR_PTR(-ENODEV);
 	}
 	mutex_lock(&dcp->dcpavserv.lock);
 	service = dcp->dcpavserv.enabled ? afk_service_get(dcp->dcpavserv.service) : NULL;

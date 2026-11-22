@@ -965,6 +965,11 @@ struct apple_dcp {
 	bool dpav_ctrl_open;
 
 	struct dptx_port dptxport[2];
+	/*
+	 * The last DPTX display this driver requested has been released, and
+	 * none requested since (dcp_dptx_release_locked()). Under hpd_mutex.
+	 */
+	bool dptx_display_released;
 	/* The last link report, and the connection it was for; DSC as the firmware last named it */
 	char link_line[120];
 	u64 link_line_generation;

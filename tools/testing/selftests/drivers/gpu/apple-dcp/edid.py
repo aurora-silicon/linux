@@ -99,7 +99,7 @@ struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct wor
 struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep;struct apple_connector *connector;
-    bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
+    bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;bool dptx_display_released;u64 typec_generation;unsigned int nr_modes;
     struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints; unsigned int num_dptx_ports; } hw; bool ext_dead,external_native;
     struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service,*opened;
              u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening;struct work_struct close_wq; } dcpavserv;
@@ -648,6 +648,7 @@ struct apple_dcp {
     struct apple_connector *connector; unsigned int nr_modes;
     struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
     bool external_physically_absent,hpd_mutex, typec_cable_connected, quiescing;
+    bool dptx_display_released;
     u64 typec_generation;
     int fw_compat;
     void *dev;
@@ -691,6 +692,7 @@ static int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
 '''
     parts = [function('epic/dpavservep.c', 'static void dcpavserv_notify_edid('),
              function('epic/dpavservep.c', 'static void dcpavserv_invalidate_edid('),
+             function('epic/dpavservep.c', 'void dcpavserv_link_up('),
              function('epic/dpavservep.c', 'static void dcpavserv_teardown('),
              function('dcp.c', 'static struct apple_dcp_afkep *dcp_afkep('),
              function('dcp.c', 'static void dcp_recv_msg('),
@@ -759,7 +761,16 @@ int main(void)
     s.enabled=false; dcpavserv_teardown(&s); s.enabled=true; assert(!dcpavserv_prepare(&s,name,class,1)); dcpavserv_init(&s,name,class,1);
     mutex_lock(&d.dcpavserv.lock); assert(!dcpavserv_edid_service_current(&d,epoch)); mutex_unlock(&d.dcpavserv.lock);
     drm_edid_free(e); assert(d.typec_generation==3 && d.dcpavserv.epoch==5 && s.users==1);
+    /* With its display released, the processor is not asked for the EDID. */
+    d.dptx_display_released=true; reads=0;
+    assert(PTR_ERR(dcpavserv_copy_edid(&d,3,&epoch))==-ENODEV && !reads && s.users==1 && !allocations);
+    /* A display requested again probes again, for an AFKV2 service only. */
+    connector.hotplug_wq=0; d.dptx_display_released=false; dcpavserv_link_up(&d); assert(connector.hotplug_wq==1);
+    d.quiescing=true; dcpavserv_link_up(&d); assert(connector.hotplug_wq==1); d.quiescing=false;
+    av.wire_v2=false; dcpavserv_link_up(&d); assert(connector.hotplug_wq==1); av.wire_v2=true;
+    e=dcpavserv_copy_edid(&d,3,&epoch); assert(!IS_ERR(e) && reads==1); drm_edid_free(e);
     s.enabled=false; dcpavserv_teardown(&s);
+    connector.hotplug_wq=0; dcpavserv_link_up(&d); assert(!connector.hotplug_wq);
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);
@@ -770,7 +781,7 @@ int main(void)
     d.hw.iomfb_method_profile=0;av.wire_v2=false;d.external_physically_absent=true;
     mutex_lock(&d.hpd_mutex);assert(dcpavserv_edid_current(&d,0));mutex_unlock(&d.hpd_mutex);
     assert(!allocations && !d.hpd_mutex && !d.dcpavserv.lock);
-    puts("PASS: production old/new lookup and receive, exact service admission before OPEN, delayed disconnect/replug, service detach pins, legacy transport");
+    puts("PASS: production old/new lookup and receive, exact service admission before OPEN, delayed disconnect/replug, service detach pins, no EDID request while the display is released, re-probe when one is requested, legacy transport");
 }
 '''
     return prefix + '\n'.join(parts) + suffix

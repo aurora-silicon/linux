@@ -2448,6 +2448,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_release;
 	}
 	dcp->dptxport[port].connected = true;
+	dcp->dptx_display_released = false;
 	if (dcp_is_typec_output(dcp) && !late_hpd) {
 		if (dcp_uses_t6020_tunnel_flow(dcp))
 			ret = dptxport_set_hpd_timeout(dcp->dptxport[port].service,
@@ -2548,6 +2549,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		mutex_unlock(&dcp->hpd_mutex);
 	}
 
+	/* An AV service published while no display was held was not asked yet. */
+	dcpavserv_link_up(dcp);
 	if (dcp->avep)
 		av_service_connect(dcp);
 
@@ -3830,6 +3833,15 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 		dcpext_scanout_invalidate(dcp);
 	}
 	if (dptx_service_available(&dcp->dptxport[port]) && dcp->dptxport[port].connected) {
+		/*
+		 * The firmware powers the display blocks down on the release:
+		 * from here on there is no sink to ask for its EDID
+		 * (dcpavserv_copy_edid()), unless another port keeps one.
+		 */
+		dcp->dptx_display_released = true;
+		for (u32 i = 0; i < ARRAY_SIZE(dcp->dptxport); i++)
+			if (i != port && dcp->dptxport[i].connected)
+				dcp->dptx_display_released = false;
 		/*
 		 * A T8132 dcpext's DRM swaps stop with the route, before
 		 * the release, which can take the firmware a while to answer.

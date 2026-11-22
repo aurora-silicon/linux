@@ -595,7 +595,7 @@ def bounce(root):
          ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; } dptxport[1];\n'
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
-         ' bool external, external_link_ready, crashed;\n'
+         ' bool external, external_link_ready, crashed, dptx_display_released;\n'
          ' bool typec_work_enabled;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
@@ -654,6 +654,7 @@ static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { return dcp_is_usb4
 #define smp_store_release(p, v) (*(p) = (v))
 static bool dcpext_scanout_terminal(struct apple_dcp *d) { (void)d; return false; }
 static void dcpext_scanout_link_restored(struct apple_dcp *d) { (void)d; assert(!"T6030 dcpext path in an H17P scenario"); }
+static void dcpavserv_link_up(struct apple_dcp *d) { (void)d; }
 static bool iomfb_v14_7_external_ready(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return false; }
 static int iomfb_v14_7_external_open(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return -ENODEV; }
 '''
@@ -841,6 +842,7 @@ struct apple_dcp {
  struct delayed_work typec_reconnect_wq, placeholder_edid_wq, swap_watchdog_wq;
  struct completion typec_iomfb_hpd_ready;
  struct dptx_port dptxport[2];
+ bool dptx_display_released;
  struct apple_connector *connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output;
