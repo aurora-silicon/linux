@@ -319,7 +319,7 @@ impl Contents {
         let dev = pdev.as_ref();
         if firmware.profile().extended() {
             if experiment.is_some() { return Err(EINVAL); }
-            return Self::extended(dev, soc);
+            return Self::extended(dev, soc, firmware.profile().v26b123());
         }
         let param = m3_params::initdata_param();
         check_version(dev, firmware, experiment)?;
@@ -390,7 +390,7 @@ impl Contents {
         Ok(Contents { extended: None, images, pstates, iomaps, table, read_only_slots, hwdata_object })
     }
 
-    fn extended(dev: &device::Device, soc: &Soc) -> Result<Self> {
+    fn extended(dev: &device::Device, soc: &Soc, v26b123: bool) -> Result<Self> {
         let cfg = soc.hwcfg.ok_or(ENODEV)?;
         if soc.chip_id != 0x8122 || cfg.chip_id != 0x8122 { return Err(ENODEV); }
         let power = hw::PwrConfig::load(dev, cfg)?;
@@ -429,6 +429,25 @@ impl Contents {
         for _ in 0..super::m3_init_26::COUNT { images.push(None, GFP_KERNEL)?; }
         let crash_copy_bytes = node.get_property::<u32>(c_str!("apple,coredump-copy-buffer")).ok();
         let fast_die_target_c = node.get_property::<u32>(c_str!("apple,fast-die0-target")).ok();
+        if v26b123 {
+            // The 27.2 firmware takes these from the boot loader; refuse here, before the
+            // once-per-boot start is claimed and the coprocessor runs, not after it has booted.
+            use super::m3_power_26::{Abi26B123, MachineRefusal};
+            Abi26B123::check(crash_copy_bytes, fast_die_target_c, power.fast_die0_release_temp)
+                .map_err(|refusal| {
+                    match refusal {
+                        MachineRefusal::Missing(name) => dev_err!(dev,
+                            "M3: the boot loader gives no {} (one u32); 27.2 GPU not started\n", name),
+                        MachineRefusal::CrashCopySize(bytes) => dev_err!(dev,
+                            "M3: apple,coredump-copy-buffer {:#x} is not a whole number of pages in range; 27.2 GPU not started\n",
+                            bytes),
+                        MachineRefusal::Target { target_c, release_c } => dev_err!(dev,
+                            "M3: apple,fast-die0-target {} C is not above the release temperature {} C; 27.2 GPU not started\n",
+                            target_c, release_c),
+                    }
+                    refusal.error()
+                })?;
+        }
         Ok(Self { extended: Some(ExtendedInputs { power, sram_uv, bases, crash_copy_bytes,
             fast_die_target_c }),
             images, pstates, iomaps: &[], table: (8, 1338), read_only_slots: 0, hwdata_object: None })

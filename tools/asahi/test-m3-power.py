@@ -37,6 +37,7 @@ pub type Result<T = ()> = core::result::Result<T, Error>;
 pub const EINVAL: Error = 22;
 pub const EOVERFLOW: Error = 75;
 pub const ERANGE: Error = 34;
+pub const ENODEV: Error = 19;
 pub const GFP_KERNEL: () = ();
 pub unsafe trait Zeroable {}
 #[derive(Debug)]
@@ -50,7 +51,7 @@ impl<T> KVec<T> {
 }
 impl<T> core::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
 impl<T> core::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
-pub mod prelude { pub use crate::{Error,Result,EINVAL,EOVERFLOW,ERANGE,GFP_KERNEL,KVec,Zeroable}; }
+pub mod prelude { pub use crate::{Error,Result,EINVAL,ENODEV,EOVERFLOW,ERANGE,GFP_KERNEL,KVec,Zeroable}; }
 pub mod of {
     pub struct Property<'a>(pub &'a [u8]);
     pub trait PropertyUnit: Sized { const UNIT_SIZE: usize; fn from_bytes(data: &[u8]) -> crate::Result<Self>; }

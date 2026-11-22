@@ -55,6 +55,55 @@ pub(crate) struct Abi26B123 {
     pub(crate) fast_die_target_c: u32,
 }
 
+/// Why the boot loader's 27.2 machine values can't start the 27.2 firmware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MachineRefusal {
+    /// The named property is missing (or not one u32).
+    Missing(&'static str),
+    /// `apple,coredump-copy-buffer` is zero, not whole pages, or above 1 MiB.
+    CrashCopySize(u32),
+    /// `apple,fast-die0-target` is not above `apple,fast-die0-release-temp` (degrees C).
+    Target { target_c: u32, release_c: u32 },
+}
+
+impl MachineRefusal {
+    /// The probe error: ENODEV for a missing value, EINVAL for a malformed one.
+    pub(crate) fn error(self) -> Error {
+        match self {
+            Self::Missing(_) => ENODEV,
+            _ => EINVAL,
+        }
+    }
+}
+
+impl Abi26B123 {
+    /// Check the boot loader's values, given the FastDie release temperature in degrees C.
+    /// Called before the GPU coprocessor starts, and again by the image builder.
+    pub(crate) fn check(
+        crash_copy_bytes: Option<u32>,
+        fast_die_target_c: Option<u32>,
+        release_c: u32,
+    ) -> core::result::Result<Self, MachineRefusal> {
+        let crash_copy_bytes =
+            crash_copy_bytes.ok_or(MachineRefusal::Missing("apple,coredump-copy-buffer"))?;
+        let fast_die_target_c =
+            fast_die_target_c.ok_or(MachineRefusal::Missing("apple,fast-die0-target"))?;
+        if crash_copy_bytes == 0 || crash_copy_bytes & 0xfff != 0
+            || crash_copy_bytes > 0x10_0000
+        {
+            return Err(MachineRefusal::CrashCopySize(crash_copy_bytes));
+        }
+        let above = match (fast_die_target_c.checked_mul(100), release_c.checked_mul(100)) {
+            (Some(target), Some(release)) => target > release,
+            _ => false,
+        };
+        if !above {
+            return Err(MachineRefusal::Target { target_c: fast_die_target_c, release_c });
+        }
+        Ok(Self { crash_copy_bytes, fast_die_target_c })
+    }
+}
+
 pub(crate) struct PowerImages {
     pub(crate) hardware: KVec<u8>,
     pub(crate) performance: KVec<u8>,
@@ -459,13 +508,12 @@ impl PowerImages {
             }
             Ok(out)
         }
+        // Checked before the coprocessor starts (m3_adt_config); again here, as the values land.
+        let abi = Abi26B123::check(Some(abi.crash_copy_bytes), Some(abi.fast_die_target_c),
+            pwr.fast_die0_release_temp).map_err(MachineRefusal::error)?;
         let release_cc = pwr.fast_die0_release_temp.checked_mul(100).ok_or(EOVERFLOW)?;
         let target_cc = abi.fast_die_target_c.checked_mul(100).ok_or(EOVERFLOW)?;
-        if abi.crash_copy_bytes == 0 || abi.crash_copy_bytes & 0xfff != 0
-            || abi.crash_copy_bytes > 0x10_0000
-            || target_cc <= release_cc
-            || io_records.len() != SLOTS * RECORD_BYTES
-        {
+        if io_records.len() != SLOTS * RECORD_BYTES {
             return Err(EINVAL);
         }
         let mut hardware = reloc(&main.0, &[(0, TABLE_OFFSET, 0), (0xe90, 0xebc, 0x120),
