@@ -1342,8 +1342,7 @@ impl Runtime {
         use crate::m3::t8122_start::BootStep;
         // The firmware copies the register map itself; DATA has no host descriptor slot.
         let (logbuf, bytes) = self.inner.config.log_buffer().ok_or(EINVAL)?;
-        let pages = u64::from(bytes) >> 12;
-        let message = (0x9u64 << 52) | (pages << 44) | (logbuf & ((1u64 << 44) - 1));
+        let message = crate::m3::m3_power_26::crash_log_message(logbuf, bytes).ok_or(EINVAL)?;
         Pin::new(&mut self.inner.transport).send_message(1, message)?;
         fsleep(Delta::from_millis(2));
         if !self.inner.state.healthy() { return Err(EIO); }

@@ -60,7 +60,8 @@ pub(crate) struct Abi26B123 {
 pub(crate) enum MachineRefusal {
     /// The named property is missing (or not one u32).
     Missing(&'static str),
-    /// `apple,coredump-copy-buffer` is zero, not whole pages, or above 1 MiB.
+    /// `apple,coredump-copy-buffer` is zero, not whole pages, or more pages than the crash-log
+    /// message's size field carries.
     CrashCopySize(u32),
     /// `apple,fast-die0-target` is not above `apple,fast-die0-release-temp` (degrees C).
     Target { target_c: u32, release_c: u32 },
@@ -89,7 +90,7 @@ impl Abi26B123 {
         let fast_die_target_c =
             fast_die_target_c.ok_or(MachineRefusal::Missing("apple,fast-die0-target"))?;
         if crash_copy_bytes == 0 || crash_copy_bytes & 0xfff != 0
-            || crash_copy_bytes > 0x10_0000
+            || crash_copy_bytes >> 12 > CRASH_LOG_MAX_PAGES
         {
             return Err(MachineRefusal::CrashCopySize(crash_copy_bytes));
         }
@@ -102,6 +103,20 @@ impl Abi26B123 {
         }
         Ok(Self { crash_copy_bytes, fast_die_target_c })
     }
+}
+
+/// The most pages the crash-log endpoint's log-buffer message names: its size field is bits
+/// 44..51, below the message type in bits 52..63.
+pub(crate) const CRASH_LOG_MAX_PAGES: u32 = 0xff;
+
+/// The crash-log endpoint's log-buffer message (type 0x9) for `bytes` at `address` (its low 44
+/// bits), or None when `bytes` is not 1..=CRASH_LOG_MAX_PAGES whole pages.
+pub(crate) fn crash_log_message(address: u64, bytes: u32) -> Option<u64> {
+    let pages = bytes >> 12;
+    if bytes & 0xfff != 0 || pages == 0 || pages > CRASH_LOG_MAX_PAGES {
+        return None;
+    }
+    Some((0x9u64 << 52) | (u64::from(pages) << 44) | (address & ((1u64 << 44) - 1)))
 }
 
 pub(crate) struct PowerImages {
