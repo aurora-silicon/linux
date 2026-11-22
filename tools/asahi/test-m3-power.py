@@ -168,6 +168,56 @@ fixture = r'''
                 "bytes {:#x} target {}", bytes, target);
         }
     }
+    #[test] fn the_27_2_machine_values_are_refused_by_name_before_any_image() {
+        use m3_power_26::{Abi26B123, MachineRefusal};
+        let release = input().fast_die0_release_temp;
+        let missing = [(None, Some(88), "apple,coredump-copy-buffer"),
+            (Some(0x8000), None, "apple,fast-die0-target"), (None, None, "apple,coredump-copy-buffer")];
+        for (bytes, target, name) in missing {
+            let refusal = Abi26B123::check(bytes, target, release).unwrap_err();
+            assert_eq!(refusal, MachineRefusal::Missing(name));
+            assert_eq!(refusal.error(), ENODEV);
+        }
+        for (bytes, target) in [(0, 88), (0x8001, 88), (0x8000, 0), (0x8000, release),
+            (0x8000, u32::MAX)] {
+            assert_eq!(Abi26B123::check(Some(bytes), Some(target), release).unwrap_err().error(),
+                EINVAL, "bytes {:#x} target {}", bytes, target);
+        }
+        let abi = Abi26B123::check(Some(0x8000), Some(88), release).unwrap();
+        assert_eq!((abi.crash_copy_bytes, abi.fast_die_target_c), (0x8000, 88));
+    }
+    #[test] fn the_crash_copy_size_fits_the_crash_log_message() {
+        use m3_power_26::{crash_log_message, Abi26B123, MachineRefusal, CRASH_LOG_MAX_PAGES};
+        let release = input().fast_die0_release_temp;
+        assert_eq!(CRASH_LOG_MAX_PAGES, 0xff);
+        // Every accepted size keeps the type 0x9 and carries its page count in bits 44..51.
+        let address = 0xffff_fc21_0440_0000u64;
+        for pages in 1..=CRASH_LOG_MAX_PAGES {
+            let bytes = pages << 12;
+            assert!(Abi26B123::check(Some(bytes), Some(88), release).is_ok(), "{:#x}", bytes);
+            let message = crash_log_message(address, bytes).unwrap();
+            assert_eq!(message >> 52, 0x9, "{:#x}", bytes);
+            assert_eq!((message >> 44) & 0xff, u64::from(pages));
+            assert_eq!(message & ((1 << 44) - 1), address & ((1 << 44) - 1));
+        }
+        assert_eq!(crash_log_message(address, 0x8000), Some(0x9u64 << 52 | 8 << 44 | 0xc21_0440_0000));
+        // 256 pages would carry into the type field: refused at the check and by the message.
+        for bytes in [0x10_0000, 0x10_1000, 0xffff_f000] {
+            assert_eq!(Abi26B123::check(Some(bytes), Some(88), release).err(),
+                Some(MachineRefusal::CrashCopySize(bytes)));
+            assert_eq!(crash_log_message(address, bytes), None, "{:#x}", bytes);
+        }
+        for bytes in [0, 0x8001, 0xfff] { assert_eq!(crash_log_message(address, bytes), None); }
+        // The image builder applies the same bound.
+        let p = input();
+        let records = [0u8; 53 * 40];
+        for (bytes, ok) in [(0xff000, true), (0x10_0000, false)] {
+            assert_eq!(m3_power_26::PowerImages::new(&p, &[950_001; 9], 0xffff_fc21_0340_0000,
+                0xffff_fc21_0350_0000, 0xffff_fc2f_fc00_0000, &records,
+                Some(m3_power_26::Abi26B123 { crash_copy_bytes: bytes, fast_die_target_c: 88 })).is_ok(),
+                ok, "bytes {:#x}", bytes);
+        }
+    }
     fn word(b: &[u8], at: usize) -> u32 { u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) }
     #[test] fn native_controller_bounds_are_distinct_from_outputs_and_hardware_state() {
         let image = build(&input(), &[950_001; 9]).unwrap();
@@ -214,7 +264,35 @@ fixture = r'''
 '''
 
 
+def check_refusal_order():
+    """The 27.2 machine values are refused before the once-per-boot start and the ASC start.
+
+    Contents::extended (m3_adt_config, from Contents::select) runs Abi26B123::check() for the
+    27.2 profile; probe (m3_drm) builds the contents before the device and the runtime, and
+    Runtime::new is where the start is claimed and ASC is started.
+    """
+    adt = (M3 / "m3_adt_config.rs").read_text()
+    drm = (M3 / "m3_drm.rs").read_text()
+    runtime = (M3 / "m3_runtime.rs").read_text()
+    select = item(adt, "pub(crate) fn select(")
+    assert "Self::extended(dev, soc, firmware.profile().v26b123())" in select, "select: 27.2 flag"
+    extended = item(adt, "fn extended(dev: &device::Device, soc: &Soc, v26b123: bool)")
+    check = extended.find("Abi26B123::check(crash_copy_bytes, fast_die_target_c")
+    assert 0 <= extended.find("if v26b123 {") < check < extended.find("Ok(Self { extended: Some("), \
+        "extended: the 27.2 check of the read values comes before the contents"
+    assert "refusal.error()" in extended[check:], "extended: the refusal is returned"
+    order = [drm.find(x) for x in ["Contents::select(pdev, &firmware, soc, experiment)",
+                                    "m3_device::Device::new(pdev, firmware, soc, experiment)",
+                                    "m3_runtime::Runtime::new(pdev, drm, device, contents)?"]]
+    assert -1 not in order and order == sorted(order), "probe: contents before the device and the runtime"
+    new = item(runtime, "pub(crate) fn new(pdev: &platform::Device<Core<'_>>, drm: &driver::AsahiDrmDevice, device: Device, contents:")
+    assert "policy::claim_start(&FIRMWARE_START" in new and "device.start_asc(pdev)?" in new, \
+        "runtime: the start is claimed in Runtime::new"
+    print("ok refusal order: Abi26B123::check in Contents::extended, before Device::new and Runtime::new (claim_start, start_asc)", flush=True)
+
+
 def main():
+    check_refusal_order()
     hw = (M3 / "hw.rs").read_text()
     init = (M3 / "initdata.rs").read_text()
     code = shim
