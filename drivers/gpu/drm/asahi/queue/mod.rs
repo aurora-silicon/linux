@@ -873,7 +873,7 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
         // bounds [1, 6]? We don't know what this is exactly yet.
         let unk_e = 1;
 
-        let cache_lines = (att.size + 127) >> 7;
+        let cache_lines = att.size.div_ceil(128);
         attachments.list[i] = microseq::Attachment {
             address: U64(att.pointer),
             size: cache_lines.try_into()?,
@@ -1478,10 +1478,36 @@ impl Queue for Queue::ver {
 
 #[kunit_tests(asahi_legacy_inline_queue)]
 mod tests {
-    use super::{can_submit_inline, init_was_lost, prune_tvb_uses, TvbUse};
+    use super::{build_attachments, can_submit_inline, init_was_lost, prune_tvb_uses, TvbUse};
+    use crate::util::Reader;
     use kernel::prelude::*;
 
     use TvbUse::{Done, FailedPublished as FailPub, FailedUnpublished as FailUnpub, Pending};
+
+    /// One `drm_asahi_attachment` record, as userspace lays it out.
+    fn attachment(pointer: u64, size: u64) -> [u8; 24] {
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&pointer.to_ne_bytes());
+        raw[8..16].copy_from_slice(&size.to_ne_bytes());
+        raw
+    }
+
+    #[test]
+    fn attachment_size_rounds_to_cache_lines_without_overflow() {
+        let lines = |size: u64| {
+            let raw = attachment(0x1_0000, size);
+            build_attachments(&mut Reader::new(&raw), raw.len()).map(|a| a.list[0].size)
+        };
+        assert_eq!(lines(1), Ok(1));
+        assert_eq!(lines(128), Ok(1));
+        assert_eq!(lines(129), Ok(2));
+        assert_eq!(lines(u64::from(u32::MAX) * 128), Ok(u32::MAX));
+        // Too many cache lines for the firmware's 32-bit count.
+        assert_eq!(lines(u64::from(u32::MAX) * 128 + 1), Err(EINVAL));
+        // `size + 127` used to overflow here, a BUG with Rust overflow checks.
+        assert_eq!(lines(u64::MAX), Err(EINVAL));
+        assert_eq!(lines(u64::MAX - 126), Err(EINVAL));
+    }
 
     fn pruned(uses: &[TvbUse]) -> KVec<TvbUse> {
         let mut v = KVec::new();
