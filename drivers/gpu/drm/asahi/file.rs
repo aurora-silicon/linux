@@ -145,6 +145,19 @@ const DEBUG_CLASS: DebugFlags = DebugFlags::File;
 
 pub(crate) const MAX_COMMANDS_PER_SUBMISSION: u32 = 64;
 
+/// Flags for kernel buffers whose size an ioctl argument sets. A request the page allocator cannot
+/// satisfy fails with ENOMEM without a warning, as memdup_user() does.
+pub(crate) fn gfp_user_sized() -> kernel::alloc::Flags {
+    GFP_KERNEL | kernel::alloc::flags::__GFP_NOWARN
+}
+
+/// Copies `size` bytes from the userspace array at `ptr` into `bytes`.
+fn copy_user_array(ptr: u64, size: usize, bytes: &mut KVec<u8>) -> Result {
+    UserSlice::new(UserPtr::from_addr(ptr as usize), size)
+        .reader()
+        .read_all(bytes, gfp_user_sized())
+}
+
 /// A client instance of an `mmu::Vm` address space.
 struct Vm {
     shrinker: Option<KBox<mmu::VmShrinker>>,
@@ -295,7 +308,7 @@ impl SyncItem {
 
         const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_sync>();
         let size = STRIDE.checked_mul(count as usize).ok_or(EOVERFLOW)?;
-        let mut vec = KVec::with_capacity(count as usize, GFP_KERNEL)?;
+        let mut vec = KVec::with_capacity(count as usize, gfp_user_sized())?;
         let mut anchor = None;
 
         // Read each record once so validation and use see the same retained bytes.
@@ -1135,8 +1148,7 @@ impl File {
         let size = usize::try_from(data.stride)?
             .checked_mul(usize::try_from(data.num_binds)?)
             .ok_or(EOVERFLOW)?;
-        let reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
-        reader.read_all(&mut vec, GFP_KERNEL)?;
+        copy_user_array(data.userptr, size, &mut vec)?;
         let mut reader = Reader::new(&vec);
 
         for _i in 0..data.num_binds {
@@ -1153,9 +1165,7 @@ impl File {
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
         let mut bytes = KVec::new();
-        UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
-            .reader()
-            .read_all(&mut bytes, GFP_KERNEL)?;
+        copy_user_array(data.userptr, size, &mut bytes)?;
         let (vm, user_range, kernel_range) = {
             let vms = file.inner().vms();
             let guard = vms.lock();
@@ -1821,14 +1831,8 @@ impl File {
             id
         );
         let mut vec = KVec::new();
-        let copy_commands = |bytes: &mut KVec<u8>| {
-            UserSlice::new(
-                UserPtr::from_addr(data.cmdbuf as usize),
-                data.cmdbuf_size as usize,
-            )
-            .reader()
-            .read_all(bytes, GFP_KERNEL)
-        };
+        let copy_commands =
+            |bytes: &mut KVec<u8>| copy_user_array(data.cmdbuf, data.cmdbuf_size as usize, bytes);
         let guarded = gpu.as_any().is::<crate::g17::Gpu>() || gpu.tracked_submission();
         // Once G17 output syncobjs are resolved, its queue must install a fence
         // on every failure. Take the fallible userspace snapshot before that point.
@@ -1936,5 +1940,28 @@ impl Drop for File {
         // SAFETY: `drop` runs on the pinned file in place, and nothing here moves it.
         let this = unsafe { Pin::new_unchecked(&*self) };
         Self::mark_clients_closed(this, |_| true);
+    }
+}
+
+#[kunit_tests(asahi_user_sized_copies)]
+mod tests {
+    use super::copy_user_array;
+    use kernel::prelude::*;
+
+    #[test]
+    fn an_empty_user_array_copies_nothing() {
+        let mut bytes = KVec::new();
+        assert_eq!(copy_user_array(0, 0, &mut bytes), Ok(()));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_user_array_fails_without_a_warning() {
+        // Above the largest buddy allocation (MAX_PAGE_ORDER), which a plain GFP_KERNEL request
+        // reports with WARN_ON_ONCE before failing. The size is checked before the pointer.
+        assert!(super::gfp_user_sized().contains(kernel::alloc::flags::__GFP_NOWARN));
+        let mut bytes = KVec::new();
+        assert_eq!(copy_user_array(0, 1 << 30, &mut bytes), Err(ENOMEM));
+        assert!(bytes.is_empty());
     }
 }

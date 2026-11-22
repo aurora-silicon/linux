@@ -45,7 +45,7 @@ pub(crate) struct PreparedUserBindBatch {
 impl PreparedUserBindBatch {
     pub(crate) fn new(capacity: usize) -> Result<Self> {
         Ok(Self {
-            ops: KVec::with_capacity(capacity, GFP_KERNEL)?,
+            ops: KVec::with_capacity(capacity, crate::file::gfp_user_sized())?,
         })
     }
     pub(crate) fn push_map(&mut self, map: PreparedUserMap) -> Result {
