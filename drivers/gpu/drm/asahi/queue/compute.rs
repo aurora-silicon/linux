@@ -32,6 +32,11 @@ use kernel::xarray;
 
 const DEBUG_CLASS: DebugFlags = DebugFlags::Compute;
 
+/// The firmware's sampler bound for a heap of `count` samplers, EINVAL if it does not fit.
+fn sampler_max(count: u32) -> Result<u32> {
+    count.checked_add(1).ok_or(EINVAL)
+}
+
 #[versions(AGX)]
 impl super::QueueInner::ver {
     /// Submit work to a compute queue.
@@ -57,6 +62,7 @@ impl super::QueueInner::ver {
         if cmdbuf.flags != 0 {
             return Err(EINVAL);
         }
+        let sampler_max = sampler_max(cmdbuf.sampler_count)?;
 
         let user_timestamps = fw::job::UserTimestamps {
             start: common::get_timestamp_object(objects, cmdbuf.ts.start)?,
@@ -322,7 +328,7 @@ impl super::QueueInner::ver {
                         unk_mask: 0xffffffff,
                         sampler_array: U64(cmdbuf.sampler_heap),
                         sampler_count: cmdbuf.sampler_count,
-                        sampler_max: cmdbuf.sampler_count + 1,
+                        sampler_max,
                     }),
                     meta <- try_init!(fw::job::raw::JobMeta {
                         unk_0: 0,
@@ -384,5 +390,24 @@ impl super::QueueInner::ver {
         comp_job.next_seq();
 
         Ok(())
+    }
+}
+
+#[kunit_tests(asahi_compute_params)]
+mod tests {
+    use super::sampler_max;
+    use kernel::prelude::*;
+
+    #[test]
+    fn sampler_max_is_one_past_the_heap() {
+        assert_eq!(sampler_max(0), Ok(1));
+        assert_eq!(sampler_max(16), Ok(17));
+        assert_eq!(sampler_max(u32::MAX - 1), Ok(u32::MAX));
+    }
+
+    #[test]
+    fn sampler_max_refuses_a_heap_that_overflows() {
+        // `sampler_count + 1` used to overflow here, a BUG with Rust overflow checks.
+        assert_eq!(sampler_max(u32::MAX), Err(EINVAL));
     }
 }
