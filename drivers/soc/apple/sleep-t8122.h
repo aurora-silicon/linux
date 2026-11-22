@@ -125,6 +125,20 @@ module_param(t8122_quiet, bool, 0600);
 MODULE_PARM_DESC(t8122_quiet,
 		 "J613 trial: mask the EL1 timers and stop the core PMU before each core's last WFI, as T8142 does");
 
+/*
+ * J613 trial: each core's last WFI as macOS takes it (HV capture run 50): S3_5_C15_C1_3 reads
+ * 0xf there under macOS and 0xc under Linux (t8122_c1_3 sets its two low bits), and the WFI is
+ * at EL1 (t8122_el1_wfi: 2 = every core but the boot core, through t8142_el1_wfi()).
+ */
+static bool t8122_c1_3;
+module_param(t8122_c1_3, bool, 0600);
+MODULE_PARM_DESC(t8122_c1_3, "J613 trial: S3_5_C15_C1_3 |= 0x3 before each core's last WFI (macOS reads 0xf, Linux 0xc)");
+static unsigned int t8122_el1_wfi;
+module_param(t8122_el1_wfi, uint, 0600);
+MODULE_PARM_DESC(t8122_el1_wfi, "J613 trial: the other cores take their last WFI at EL1, as macOS (2), or at EL2 (0)");
+/* Which cores armed their last WFI, by E 0-3 / P 4-7, cleaned to memory for the boot core's probe */
+static u8 t8122_wfi_seen __aligned(64);
+
 static unsigned int t8122_post_ms;
 module_param(t8122_post_ms, uint, 0600);
 MODULE_PARM_DESC(t8122_post_ms,
@@ -904,6 +918,8 @@ static void t8122_sleep_stopped(struct apple_sleep *s)
 static void t8122_sleep_prepare_regs(struct apple_sleep *s)
 {
 	sleep_note(s, 0x70);
+	WRITE_ONCE(t8122_wfi_seen, 0);
+	dcache_clean_inval_poc((unsigned long)&t8122_wfi_seen, (unsigned long)&t8122_wfi_seen + 1);
 	/* The driver's own arm, where the working SoCs run it: after the first stops. */
 	if (t8122_wake_mask && s->wake && s->wake_enable_count) {
 		sleep_wake_arm(s);
@@ -939,9 +955,27 @@ static void t8122_sleep_undo_regs(struct apple_sleep *s)
 
 static void t8122_deep_wfi_arm(void)
 {
+	u64 mpidr = read_cpuid_mpidr();
+	bool boot = apple_sleep && (mpidr & MPIDR_HWID_BITMASK) == apple_sleep->mbox->boot_mpidr;
+
 	if (t8122_quiet)
 		sleep_core_fiq_quiet();
 	sysreg_clear_set_s(SYS_APL_DEEP_SLEEP, 0, DEEP_SLEEP_ENABLE);
+	if (READ_ONCE(t8122_c1_3)) {
+		sysreg_clear_set_s(sys_reg(3, 5, 15, 1, 3), 0, 0x3);
+		isb();
+	}
+	if (!boot) {
+		u8 bit = BIT((MPIDR_AFFINITY_LEVEL(mpidr, 2) & 1) * 4 + (MPIDR_AFFINITY_LEVEL(mpidr, 0) & 3));
+
+		__atomic_fetch_or(&t8122_wfi_seen, bit, __ATOMIC_SEQ_CST);
+		dcache_clean_inval_poc((unsigned long)&t8122_wfi_seen,
+				       (unsigned long)&t8122_wfi_seen + 1);
+		if (READ_ONCE(t8122_el1_wfi) >= 2 && is_kernel_in_hyp_mode()) {
+			dsb(sy);
+			t8142_el1_wfi();
+		}
+	}
 	/* The boot core's, last: 'Z' going in. */
 	if (apple_sleep && (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) == apple_sleep->mbox->boot_mpidr)
 		t8122_dc_putc('Z');
@@ -1075,11 +1109,12 @@ static void t8122_sleep_pre_commit(struct apple_sleep *s)
 
 /*
  * apple_sleep.t8122_post_ms: with the other cores in their deep WFI, what the engine did by
- * then, at +16 (needs a 32-byte notes cell): 0x7c, then per sample the commit word, both
- * clusters' control words (bits 7:0 and 15:8), both power gates (bits 31:24) and the first
- * wake word with an armed source pending (0xff none); the second sample 4x later, 0x7d last.
+ * then, at +16 (needs a 32-byte notes cell): 0x7c; +17 the cores that armed their last WFI
+ * (E 0-3, P 4-7); +18 the commit word, both clusters' control words (bits 15:0), both power
+ * gates (bits 31:24), the first wake word with an armed source pending (0xff none); +26 the
+ * same 4x later without the high bytes and the wake; +31 0x7d.
  */
-static void t8122_post_sample(struct apple_sleep *s, u8 at)
+static void t8122_post_sample(struct apple_sleep *s, u8 at, bool full)
 {
 	u32 e = readl(s->cluster + T8122_CLUSTER_E), p = readl(s->cluster + T8122_CLUSTER_P);
 	u8 wake = 0xff;
@@ -1090,14 +1125,17 @@ static void t8122_post_sample(struct apple_sleep *s, u8 at)
 			wake = i;
 			break;
 		}
-	sleep_note_at(s, at, readl(s->commit));
-	sleep_note_at(s, at + 1, e);
-	sleep_note_at(s, at + 2, e >> 8);
-	sleep_note_at(s, at + 3, p);
-	sleep_note_at(s, at + 4, p >> 8);
-	sleep_note_at(s, at + 5, readl(s->pwrgate + T8122_PWRGATE_E) >> 24);
-	sleep_note_at(s, at + 6, readl(s->pwrgate + T8122_PWRGATE_P) >> 24);
-	sleep_note_at(s, at + 7, wake);
+	sleep_note_at(s, at++, readl(s->commit));
+	sleep_note_at(s, at++, e);
+	if (full)
+		sleep_note_at(s, at++, e >> 8);
+	sleep_note_at(s, at++, p);
+	if (full)
+		sleep_note_at(s, at++, p >> 8);
+	sleep_note_at(s, at++, readl(s->pwrgate + T8122_PWRGATE_E) >> 24);
+	sleep_note_at(s, at++, readl(s->pwrgate + T8122_PWRGATE_P) >> 24);
+	if (full)
+		sleep_note_at(s, at, wake);
 }
 
 static void t8122_sleep_post_release(struct apple_sleep *s)
@@ -1108,9 +1146,11 @@ static void t8122_sleep_post_release(struct apple_sleep *s)
 		return;
 	mdelay(ms);
 	sleep_note_at(s, 16, 0x7c);
-	t8122_post_sample(s, 17);
+	dcache_inval_poc((unsigned long)&t8122_wfi_seen, (unsigned long)&t8122_wfi_seen + 1);
+	sleep_note_at(s, 17, READ_ONCE(t8122_wfi_seen));
+	t8122_post_sample(s, 18, true);
 	mdelay(3 * ms);
-	t8122_post_sample(s, 25);
+	t8122_post_sample(s, 26, false);
 	sleep_note_at(s, 31, 0x7d);
 }
 
