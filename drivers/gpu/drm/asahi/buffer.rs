@@ -732,7 +732,7 @@ impl Buffer::ver {
             // sequence Rust produces confuses the hypervisor.
             // We have inner locked anyway, so this is not racy.
             let v = raw.count.load(Ordering::Relaxed);
-            raw.count.store(v + 1, Ordering::Relaxed);
+            raw.count.store(next_count(v), Ordering::Relaxed);
         });
     }
 
@@ -817,5 +817,24 @@ impl BufferManager::ver {
 impl Clone for BufferManager::ver {
     fn clone(&self) -> Self {
         BufferManager::ver(self.0.clone())
+    }
+}
+
+/// The buffer manager usage count after one more scene. The count is a 32-bit firmware word that
+/// every render submission advances, so it wraps like the other firmware sequence counters.
+fn next_count(count: u32) -> u32 {
+    count.wrapping_add(1)
+}
+
+#[kunit_tests(asahi_buffer_usage_count)]
+mod tests {
+    use super::next_count;
+
+    #[test]
+    fn the_usage_count_wraps_instead_of_overflowing() {
+        assert_eq!(next_count(0), 1);
+        assert_eq!(next_count(0xfffe), 0xffff);
+        // `count + 1` used to overflow here, a BUG with Rust overflow checks.
+        assert_eq!(next_count(u32::MAX), 0);
     }
 }
