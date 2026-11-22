@@ -6,10 +6,13 @@
 #include <linux/string.h>
 #include <drm/drm_modes.h>
 
+/* Pixel clock (kHz) of the 1920x1080@180 exception mode. */
+#define DCP_180HZ_EXCEPTION_CLOCK	414090
+
 /* Only this verified uncompressed configuration is admitted. */
 static inline bool dcp_180hz_payload(u32 rate, u32 lanes, u32 clock)
 {
-	return rate == 0x1e && lanes == 2 && clock == 414090 &&
+	return rate == 0x1e && lanes == 2 && clock == DCP_180HZ_EXCEPTION_CLOCK &&
 		(u64)clock * 24 <= (u64)8100000 * lanes * 8 / 10;
 }
 

@@ -138,7 +138,8 @@ void dcp_180hz_notify(struct apple_dcp *dcp)
 		dcp_180hz_direct_port(dcp->dptxport[0].service) &&
 		dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate) &&
 		dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes) &&
-		dcp_180hz_payload(dcp->rate_proof.rate.value, dcp->rate_proof.lanes.value, 414090);
+		dcp_180hz_payload(dcp->rate_proof.rate.value, dcp->rate_proof.lanes.value,
+				  DCP_180HZ_EXCEPTION_CLOCK);
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (ready && con && READ_ONCE(con->connected) && READ_ONCE(dcp->dptxport[0].connected) &&
 	    READ_ONCE(con->dcp) == to_platform_device(dcp->dev) &&
@@ -296,7 +297,7 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 
 void dcp_180hz_retry(struct apple_dcp *dcp)
 {
-	bool retry = false, gave_up = false, rate = false, lanes = false;
+	bool retry = false, gave_up = false, rate, lanes, refused;
 	unsigned long flags;
 
 	if (!dcp->rate_retry_initialized || READ_ONCE(dcp->quiescing))
@@ -306,13 +307,21 @@ void dcp_180hz_retry(struct apple_dcp *dcp)
 		dcp->rate_proof.retry_generation = READ_ONCE(dcp->typec_generation);
 		dcp->rate_proof.retries = 0;
 	}
-	if (READ_ONCE(dcp->typec_cable_connected) &&
+	rate = dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate);
+	lanes = dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes);
+	/*
+	 * Both link facts are in and the trained link cannot carry the
+	 * exception mode (a lower-rate cable or sink): the proof has finished
+	 * and the answer is no, so neither probe again nor warn.
+	 */
+	refused = rate && lanes &&
+		  !dcp_180hz_payload(dcp->rate_proof.rate.value, dcp->rate_proof.lanes.value,
+				     DCP_180HZ_EXCEPTION_CLOCK);
+	if (!refused && READ_ONCE(dcp->typec_cable_connected) &&
 	    dcp->rate_proof.retries <= DCP_180HZ_PROBE_RETRIES) {
 		/* Past the last re-probe: said once, until the proof starts over. */
 		gave_up = dcp->rate_proof.retries++ == DCP_180HZ_PROBE_RETRIES;
 		retry = !gave_up;
-		rate = dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate);
-		lanes = dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes);
 	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (retry)

@@ -1508,7 +1508,7 @@ struct apple_connector { void *dcp; struct work_struct hotplug_wq; };
 struct apple_dcp {
     bool hpd_mutex, typec_cable_connected, quiescing, rate_retry_initialized;
     struct { bool lock; } metadata;
-    struct { u64 retry_generation; unsigned retries; struct { bool valid; } rate, lanes; } rate_proof;
+    struct { u64 retry_generation; unsigned retries; struct { bool valid; unsigned value; } rate, lanes; } rate_proof;
     u64 typec_generation;
     struct apple_connector *connector;
     void *dev;
@@ -1519,6 +1519,9 @@ static unsigned submissions, cancellations, warnings;
 static void dev_warn(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; warnings++; }
 static bool dcp_180hz_fact_current(struct apple_dcp *d, const void *f)
 { (void)d; return ((const bool *)f)[0]; }
+#define DCP_180HZ_EXCEPTION_CLOCK 414090
+static bool dcp_180hz_payload(unsigned rate, unsigned lanes, unsigned clock)
+{ return rate == 0x1e && lanes == 2 && clock == DCP_180HZ_EXCEPTION_CLOCK; }
 static void schedule_work(struct work_struct *w) { w->scheduled++; }
 static void mod_delayed_work(int q,struct delayed_work *w,unsigned delay)
 { (void)q; submissions++; w->pending=true; w->delay=delay; }
@@ -1549,7 +1552,21 @@ int main(void)
     dcp_180hz_cancel(&d); assert(!d.rate_retry_initialized && !d.rate_retry_wq.pending && cancellations==1);
     dcp_180hz_retry(&d); assert(submissions==9);
     assert(warnings==1);
-    puts("PASS: actual eight-retry bound, one warning when it runs out, 300ms delay, stale-generation/disconnect/quiesce/ownership gates and cancellation");
+    /* Proven but too slow (HBR2 x2 here): the answer is no, so no re-probe and no warning. */
+    d.rate_retry_initialized=true; d.typec_generation++;
+    d.rate_proof.rate.valid=d.rate_proof.lanes.valid=true;
+    d.rate_proof.rate.value=0x14; d.rate_proof.lanes.value=2;
+    for(unsigned i=0;i<100;i++) dcp_180hz_retry(&d);
+    assert(submissions==9 && warnings==1);
+    /* Proven and fast enough but the mode is still pending: retries as before. */
+    d.rate_proof.rate.value=0x1e; d.typec_generation++;
+    for(unsigned i=0;i<100;i++) dcp_180hz_retry(&d);
+    assert(submissions==17 && warnings==2);
+    /* One fact missing: still retries and warns once with what is missing. */
+    d.rate_proof.lanes.valid=false; d.typec_generation++;
+    for(unsigned i=0;i<100;i++) dcp_180hz_retry(&d);
+    assert(submissions==25 && warnings==3);
+    puts("PASS: actual eight-retry bound, one warning when it runs out, 300ms delay, stale-generation/disconnect/quiesce/ownership gates, cancellation, and no retry or warning once a proven link is too slow");
 }
 """
     return prefix + production + controls
