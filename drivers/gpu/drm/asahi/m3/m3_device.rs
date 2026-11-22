@@ -56,15 +56,17 @@ impl Device {
             .iomap()?
             .into_devres()?;
         dev_info!(pdev.as_ref(), "M3: SGX aperture mapped\n");
-        let pmp = crate::m3::m3_board::has_pmp_link(pdev);
+        // The 26.6.2 start needs the GPU's PMP supplier; the 27.2 (26B123) start takes no PMP
+        // link or vote (GPU power through its power domain), as on G16 27.2, even where the DT
+        // names one.
+        let v26b123 = firmware.profile().v26b123();
+        let pmp = crate::m3::m3_board::has_pmp_link(pdev) && !v26b123;
         let t8122 = crate::m3::t8122_start::is_t8122(soc);
         if pmp && !t8122 {
             dev_err!(pdev.as_ref(), "M3: optional apple,pmp GPU link is unsupported\n");
             return Err(ENOTSUPP);
         }
-        // The 26.6.2 start needs the GPU's PMP supplier; the 27.2 (26B123) start takes no PMP
-        // link or vote (GPU power through its power domain), as on G16 27.2.
-        if t8122 && !pmp && !firmware.profile().v26b123() {
+        if t8122 && !pmp && !v26b123 {
             dev_err!(pdev.as_ref(), "M3 G15G: current14 GPU requires its PMP supplier link\n");
             return Err(ENODEV);
         }
