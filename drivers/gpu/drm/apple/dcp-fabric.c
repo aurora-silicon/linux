@@ -2178,7 +2178,6 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			 * A T8132 dcpext has no connector of its own: it connects
 			 * from the Type-C reconnect work, as for a tunnel.
 			 */
-			dcp->typec_reconnect_tries = 0;
 			dcp_queue_typec_reconnect(dcp, 0);
 		}
 	} else if (hpd && dp_data && (dp_data->status & DP_STATUS_IRQ_HPD)) {
@@ -3044,7 +3043,6 @@ static void dcp_tb_queue_reconnect(void *data)
 	struct dcp_tb_attach_context *ctx = data;
 	struct apple_dcp *dcp = ctx->best->dcp;
 
-	dcp->typec_reconnect_tries = 0;
 	dcp_queue_typec_reconnect(dcp, 0);
 }
 
