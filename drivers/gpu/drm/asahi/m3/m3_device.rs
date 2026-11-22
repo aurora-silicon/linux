@@ -62,7 +62,9 @@ impl Device {
             dev_err!(pdev.as_ref(), "M3: optional apple,pmp GPU link is unsupported\n");
             return Err(ENOTSUPP);
         }
-        if t8122 && !pmp {
+        // The 26.6.2 start needs the GPU's PMP supplier; the 27.2 (26B123) start takes no PMP
+        // link or vote (GPU power through its power domain), as on G16 27.2.
+        if t8122 && !pmp && !firmware.profile().v26b123() {
             dev_err!(pdev.as_ref(), "M3 G15G: current14 GPU requires its PMP supplier link\n");
             return Err(ENODEV);
         }
