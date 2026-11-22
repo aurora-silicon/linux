@@ -253,6 +253,9 @@ pub(crate) struct ExtendedInputs {
     pub(crate) power: hw::PwrConfig,
     pub(crate) sram_uv: KVec<u32>,
     pub(crate) bases: super::m3_mmio_26::RegisterBases,
+    /// The boot loader's `apple,coredump-copy-buffer` (bytes), from the machine's ADT
+    /// (gfx-asc `coredump-copy-buffer`); the 27.2 firmware needs it, absent = not started.
+    pub(crate) crash_copy_bytes: Option<u32>,
 }
 
 pub(crate) struct Contents {
@@ -300,7 +303,7 @@ impl Contents {
         experiment: Option<&Experiment>,
     ) -> Result<Self> {
         let dev = pdev.as_ref();
-        if firmware.profile() == super::m3_profile::Profile::Extended {
+        if firmware.profile().extended() {
             if experiment.is_some() { return Err(EINVAL); }
             return Self::extended(dev, soc);
         }
@@ -430,7 +433,8 @@ impl Contents {
             boot_mhz: freqs[1], freqs, thermal: ThermalMode::Off };
         let mut images = KVec::new();
         for _ in 0..super::m3_init_26::COUNT { images.push(None, GFP_KERNEL)?; }
-        Ok(Self { extended: Some(ExtendedInputs { power, sram_uv, bases }),
+        let crash_copy_bytes = node.get_property::<u32>(c_str!("apple,coredump-copy-buffer")).ok();
+        Ok(Self { extended: Some(ExtendedInputs { power, sram_uv, bases, crash_copy_bytes }),
             images, pstates, iomaps: &[], table: (8, 1338), read_only_slots: 0, hwdata_object: None })
     }
 

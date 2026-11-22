@@ -128,7 +128,7 @@ impl Device {
                 }
                 e.sgx_setup()
             }
-            None if device.firmware.profile() == super::m3_profile::Profile::Extended => None,
+            None if device.firmware.profile().extended() => None,
             None => Some(soc.sgx_setup.ok_or(ENODEV)?),
         };
         if let Some((setup_offset, setup_value)) = setup {
@@ -136,6 +136,33 @@ impl Device {
         }
         device.core_mask = core_mask;
         Ok(device)
+    }
+
+    /// The 26B123 (27.2) host block at SGX+0xd60000 (the Runtime+0x18 scratch): zeroed in the
+    /// order macOS 27.2 writes it, then its ready word +0x60 raised, before the endpoints start.
+    pub(crate) fn publish_host_block_26b123(&self) -> Result {
+        const ORDER: [usize; 13] = [0x00, 0x20, 0x40, 0x08, 0x28, 0x48, 0x10, 0x30, 0x50, 0x18, 0x38, 0x58, 0x60];
+        let guard = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = guard.as_view();
+        for o in ORDER {
+            sgx.try_write32(0, 0xd60000 + o)?;
+        }
+        let _ = sgx.try_read32(0xd640c0)?;
+        let _ = sgx.try_read32(0xd60060)?;
+        sgx.try_write32(1, 0xd60060)?;
+        Ok(())
+    }
+
+    /// The 26B123 device-control generation at SGX+0xd60000 +0: the ring's next write index,
+    /// published before the ring's write index moves and the 0x0084 doorbell. Read back.
+    pub(crate) fn set_control_generation_26b123(&self, value: u32) -> Result {
+        let guard = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = guard.as_view();
+        sgx.try_write32(value, 0xd60000)?;
+        if sgx.try_read32(0xd60000)? != value {
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     pub(crate) fn core_mask(&self) -> u64 { self.core_mask }
@@ -176,7 +203,7 @@ impl Device {
     /// Read-only snapshot. Do not select or acknowledge fault banks here;
     /// the firmware owns those registers until recovery is ported.
     pub(crate) fn log_engine_state(&self, vm: &crate::mmu::Vm) -> Result {
-        if self.firmware.profile() == super::m3_profile::Profile::Extended {
+        if self.firmware.profile().extended() {
             // Adaptive clock gating can leave individual engine banks inaccessible
             // even while the GPU performance-state register says powered up.
             return Ok(());
