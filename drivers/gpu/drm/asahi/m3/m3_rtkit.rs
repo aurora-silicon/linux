@@ -263,7 +263,7 @@ macro_rules! m3_rtkit_operations {
 
             type Data = Arc<State>;
             type Buffer = FirmwareBuffer;
-        
+
             fn crashed(state: ArcBorrow<'_, State>, crashlog: Option<&[u8]>) {
                 state.health.crashed.store(true, Ordering::Release);
                 // Wake the serialized worker even if the firmware can no longer send
@@ -276,7 +276,7 @@ macro_rules! m3_rtkit_operations {
                     crashlog.map_or(0, |b| b.len())
                 );
             }
-        
+
             fn shmem_map(
                 state: ArcBorrow<'_, State>,
                 physical: usize,
@@ -321,7 +321,7 @@ macro_rules! m3_rtkit_operations {
                     size,
                 })
             }
-        
+
             fn recv_message(state: ArcBorrow<'_, State>, endpoint: u8, message: u64) {
                 // Firmware retries its event notification until the shared rings are
                 // drained, including after the final userspace job. Never take the
