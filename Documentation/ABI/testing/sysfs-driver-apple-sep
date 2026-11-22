@@ -585,8 +585,8 @@ Contact:	Ryan Murray <ryan@aurorasilicon.org>
 Description:
 		(RO) How many Touch ID sensor bring-up attempts have failed
 		since probe, as an unsigned decimal: attach-time, late,
-		verify-time and restore attempts alike, whether or not a
-		later attempt brought the sensor up. Each failure is logged
+		verify-time, restore and enrolment attempts alike, whether
+		or not a later attempt brought the sensor up. Each failure is logged
 		with the step that failed. sensor_attach says whether the
 		sensor came up in the end; this says how often it took more
 		than one attempt. Normally 0.

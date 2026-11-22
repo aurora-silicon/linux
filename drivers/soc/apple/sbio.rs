@@ -2065,9 +2065,28 @@ impl SepData {
 
     /// One attach-time bring-up. A profile without a nonce session only
     /// wakes and patches the sensor here; its first verify calibrates it.
+    /// A failed attempt is counted, as in [`Self::bring_sensor_online`].
     fn attach_bring_sensor_online(&self) -> bool {
+        Self::counted_bringup(self.attach_sensor_bringup_attempt())
+    }
+
+    /// Counts a failed sensor bring-up attempt in
+    /// `diag/sensor_bringup_failures`. Every attempt, retried or not, at
+    /// attach, late, before a verify, for a restore or for an enrolment,
+    /// passes through here exactly once. Each failure is logged at the step
+    /// that failed; the count shows how often the sensor needs another
+    /// attempt (#2322).
+    fn counted_bringup(online: bool) -> bool {
+        if !online {
+            diag::sensor_bringup_failed();
+        }
+        online
+    }
+
+    /// The attempt behind [`Self::attach_bring_sensor_online`], not counted.
+    fn attach_sensor_bringup_attempt(&self) -> bool {
         if self.profile.nonce_session {
-            return self.bring_sensor_online();
+            return self.sensor_bringup_attempt();
         }
         let bind = diag::sensor_bind();
         let Some(patch) = self.wake_sensor() else {
@@ -2237,7 +2256,14 @@ impl SepData {
         self.late_attach_wanted.xchg(false, Relaxed)
     }
 
+    /// One full sensor bring-up. A failed attempt is counted in
+    /// `diag/sensor_bringup_failures`, whichever caller made it.
     fn bring_sensor_online(&self) -> bool {
+        Self::counted_bringup(self.sensor_bringup_attempt())
+    }
+
+    /// The attempt behind [`Self::bring_sensor_online`], not counted.
+    fn sensor_bringup_attempt(&self) -> bool {
         let bind = diag::sensor_bind();
         let Some(mut patch) = self.wake_sensor() else {
             diag::sensor_brought_up(bind, false);
@@ -6419,17 +6445,12 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             self.sep.bringup.store(stage, Relaxed);
         }
         self.retry += 1;
-        let online = if self.attach {
+        // Both count a failed attempt themselves.
+        if self.attach {
             self.sep.attach_bring_sensor_online()
         } else {
             self.sep.bring_sensor_online()
-        };
-        if !online {
-            // Each failure is logged at the step that failed; the count
-            // shows how often the sensor needs another attempt (#2322).
-            diag::sensor_bringup_failed();
         }
-        online
     }
 
     fn wanted(&self) -> bool {
