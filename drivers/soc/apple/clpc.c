@@ -1284,8 +1284,9 @@ static void apple_clpc_policy_nb_register(struct apple_clpc *clpc)
  * The CPU whose frequency the ANE engine speed follows and the floor to hold
  * it at while ANE work is in flight, from the CLPC node's apple,ane-cpu-opp:
  * an OPP of that CPU cluster's table. A CPU that uses the OPP's table, or
- * -ENOENT without the property, -ENODEV when no CPU uses it or it gives no
- * frequency a frequency QoS request can hold (1 kHz to S32_MAX kHz).
+ * -ENOENT without the property, -EINVAL when it is not a phandle of a node,
+ * -ENODEV when no CPU uses it or it gives no frequency a frequency QoS request
+ * can hold (1 kHz to S32_MAX kHz).
  */
 static int apple_clpc_ane_cpu_opp(const struct device_node *np, unsigned int *khz)
 {
@@ -1293,9 +1294,11 @@ static int apple_clpc_ane_cpu_opp(const struct device_node *np, unsigned int *kh
 	int cpu, found = -ENODEV;
 	u64 hz;
 
+	if (!of_property_present(np, "apple,ane-cpu-opp"))
+		return -ENOENT;
 	opp = of_parse_phandle(np, "apple,ane-cpu-opp", 0);
 	if (!opp)
-		return -ENOENT;
+		return -EINVAL;
 	table = of_get_parent(opp);
 	if (!table || of_property_read_u64(opp, "opp-hz", &hz) || hz < 1000 ||
 	    div_u64(hz, 1000) > S32_MAX)
@@ -1479,6 +1482,13 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	if (clpc->ane) {
 		/* The node names the cluster and its floor; else the table's. */
 		clpc->ane_cpu = apple_clpc_ane_cpu_opp(dev->of_node, &ane_khz);
+		/*
+		 * The property is optional, so a broken one costs only the
+		 * cluster floor. It does not fall back to the table either.
+		 */
+		if (clpc->ane_cpu < 0 && clpc->ane_cpu != -ENOENT)
+			dev_warn(dev, "unusable apple,ane-cpu-opp (%pe), no ANE cluster floor\n",
+				 ERR_PTR(clpc->ane_cpu));
 		if (clpc->ane_cpu == -ENOENT && clpc->hw->ane_cluster_khz &&
 		    of_machine_is_compatible(clpc->hw->ane_cluster_machine)) {
 			clpc->ane_cpu = apple_clpc_cluster_cpu(clpc->hw->ane_cluster);

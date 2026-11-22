@@ -5,9 +5,10 @@
 The CLPC node's apple,ane-cpu-opp names an OPP of the CPU cluster whose
 frequency sets the Neural Engine's speed. The parser must return a CPU that
 uses the OPP's table and the OPP's frequency in kHz, -ENOENT without the
-property, -ENODEV for an OPP no CPU uses, one outside a table or one without
-an opp-hz a frequency QoS request can hold (1 kHz to S32_MAX kHz), and put
-every node it got.
+property, -EINVAL for a property that names no node (so a SoC with a table
+fallback does not take it), -ENODEV for an OPP no CPU uses, one outside a
+table or one without an opp-hz a frequency QoS request can hold (1 kHz to
+S32_MAX kHz), and put every node it got.
 
 --mutation names a change to the production source that the matrix must kill.
 """
@@ -31,6 +32,10 @@ MUTATIONS = {
     'u32': ('div_u64(hz, 1000) > S32_MAX', 'div_u64(hz, 1000) > UINT_MAX'),
     # Accept an OPP outside any table.
     'no-parent': ('if (!table || of_property_read_u64', 'if (of_property_read_u64'),
+    # Report a property that names no node as absent.
+    'broken-enoent': ('\t\treturn -EINVAL;\n', '\t\treturn -ENOENT;\n'),
+    # Tell absence from a broken phandle by the lookup alone.
+    'no-present': ('\tif (!of_property_present(np, "apple,ane-cpu-opp"))\n\t\treturn -ENOENT;\n', ''),
 }
 
 
@@ -53,12 +58,13 @@ HARNESS = r'''
 typedef uint64_t u64;
 #define ENOENT 2
 #define ENODEV 19
+#define EINVAL 22
 #define UINT_MAX 0xffffffffu
 #define S32_MAX 0x7fffffff
 #define NR_CPUS 11
 static u64 div_u64(u64 a, unsigned int b) { return a / b; }
 struct device_node { const char *name; struct device_node *parent, *opp_ref, *table_ref;
-	int has_hz; u64 hz; int refs; };
+	int has_hz; u64 hz; int refs; int bad_opp_ref; };
 static int n_get, n_put;
 static struct device_node *get(struct device_node *np) { if (np) { np->refs++; n_get++; } return np; }
 static void of_node_put(struct device_node *np) { if (np) { np->refs--; n_put++; } }
@@ -68,6 +74,12 @@ static struct device_node *of_parse_phandle(const struct device_node *np, const 
 	if (!strcmp(prop, "apple,ane-cpu-opp")) return get(np->opp_ref);
 	if (!strcmp(prop, "operating-points-v2")) return get(np->table_ref);
 	assert(0); return 0;
+}
+/* A broken phandle: the property is there, but names no node. */
+static inline bool of_property_present(const struct device_node *np, const char *prop)
+{
+	assert(!strcmp(prop, "apple,ane-cpu-opp"));
+	return np->opp_ref || np->bad_opp_ref;
 }
 static struct device_node *of_get_parent(const struct device_node *np) { return get(np->parent); }
 static int of_property_read_u64(const struct device_node *np, const char *prop, u64 *v)
@@ -111,6 +123,11 @@ int main(void)
 
 	khz = 7; r = apple_clpc_ane_cpu_opp(&clpc, &khz);
 	assert(r == -ENOENT && khz == 7);
+
+	/* Present but naming no node: malformed, not absent. */
+	clpc.bad_opp_ref = 1; khz = 7; r = apple_clpc_ane_cpu_opp(&clpc, &khz);
+	assert(r == -EINVAL && khz == 7);
+	clpc.bad_opp_ref = 0;
 
 	clpc.opp_ref = &popp; khz = 0; r = apple_clpc_ane_cpu_opp(&clpc, &khz);
 	assert(r >= 6 && r != 7 && cpu[r].table_ref == &ptab);
