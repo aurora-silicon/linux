@@ -398,42 +398,30 @@ unsafe fn add_u32(
     }
 }
 
-// The public J700 DTS enables SPI2. A disabled controller at handoff is a
-// firmware hardware-presence decision; older platforms still need activation.
-fn sensor_controller_refused(controller: &DtNode) -> bool {
-    crate::profile::machine_has(b"apple,j700") && !controller.is_available()
+/// Whether the device tree describes a built-in fingerprint reader.
+///
+/// The SoC trees carry the sensor node (compatible apple,mesa-fingerprint)
+/// and its SPI controller disabled; a board with a reader enables both, and
+/// a board without one (the desktops) leaves them disabled. The bootloader
+/// may disable the controller on a variant whose firmware omits it from the
+/// ADT. So both nodes being available is the hardware description of a
+/// reader, on every machine. Returns None when the tree has no sensor node
+/// at all (an older tree), where the caller keeps its own fallback.
+pub(crate) fn sensor_described() -> Option<bool> {
+    let sensor = DtNode::find_compatible(SENSOR_COMPATIBLE)?;
+    let controller_ok = sensor.parent().is_some_and(|c| c.is_available());
+    Some(controller_ok && sensor.is_available())
 }
 
-/// Returns false when the bootloader explicitly withheld J700's controller.
+/// Returns false when the device tree describes no built-in reader.
 pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
-    // A machine that describes the sensor in its own device tree (compatible
-    // apple,mesa-fingerprint) is handled machine-agnostically: enable that node
-    // and its SPI controller wherever they sit, with the power/IRQ GPIOs coming
-    // from the node itself. Only when no such node exists do we fall back to
-    // creating one at the caller's fixed controller address.
-    if let Some(sensor) = DtNode::find_compatible(SENSOR_COMPATIBLE) {
-        let controller = sensor.parent().ok_or_else(|| {
-            pr_err!("apple_sep: sensor node has no parent SPI controller\n");
-            ENODEV
-        })?;
-        if sensor_controller_refused(&controller) {
-            return Ok(false);
-        }
-        pr_info!(
-            "apple_sep: sensor node present in the device tree; enabling it and its SPI bus\n"
-        );
-        return with_changeset(|cs_handle| {
-            let mut queued = false;
-            if !controller.is_available() {
-                queue_status_okay(cs_handle, &controller)?;
-                queued = true;
-            }
-            if !sensor.is_available() {
-                queue_status_okay(cs_handle, &sensor)?;
-                queued = true;
-            }
-            Ok(queued)
-        }).map(|()| true);
+    // A tree that has the sensor node (compatible apple,mesa-fingerprint)
+    // says by its status whether the board has a reader; the power/IRQ GPIOs
+    // come from the node itself. Never enable a node the board left disabled.
+    // Only when no such node exists do we fall back to creating one at the
+    // caller's fixed controller address.
+    if let Some(described) = sensor_described() {
+        return Ok(described);
     }
 
     let controller = node_at_address(base).ok_or_else(|| {
@@ -444,9 +432,6 @@ pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
         ENODEV
     })?;
 
-    if sensor_controller_refused(&controller) {
-        return Ok(false);
-    }
     let controller_ok = controller.is_available();
     let existing = controller.child_with_reg(cs);
     pr_info!(

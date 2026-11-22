@@ -775,6 +775,8 @@ struct SepData {
     bringup_started: Atomic<bool>,
     touchid_started: Atomic<bool>,
     touchid_failed: Atomic<bool>,
+    /// The no-reader line was logged; it is printed once per boot.
+    no_reader_reported: Atomic<bool>,
 
     bringup: Atomic<u32>,
     // The enclave accepted an identification of the sensor since it booted,
@@ -1204,6 +1206,7 @@ impl SepData {
                 bringup_started: Atomic::new(false),
                 touchid_started: Atomic::new(false),
                 touchid_failed: Atomic::new(false),
+                no_reader_reported: Atomic::new(false),
                 enrol_open: Atomic::new(false),
                 xart_refusal_logged: Atomic::new(false),
                 capture_refusal_logged: Atomic::new(false),

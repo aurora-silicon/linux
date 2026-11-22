@@ -210,6 +210,17 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(rc, 0, report)
         self.assertEqual((v["keybag"], v["touchid"]), ("WARN", "WARN"))
 
+    def test_a_mac_without_a_reader_passes(self):
+        self.set("touchid", "no-reader")
+        self.set("sensor", "unbound")
+        self.set("sensor_attach", "unknown")
+        self.set("restore", "unknown")
+        rc, report, v = self.run_status()
+        self.assertEqual(rc, 0, report)
+        self.assertEqual((v["touchid"], v["sensor"]), ("PASS", "PASS"))
+        self.assertNotIn("sensor-attach", v)
+        self.assertNotIn("restore", v)
+
     def test_blocked_matching_fails(self):
         self.set("matching", "blocked")
         rc, _, v = self.run_status()

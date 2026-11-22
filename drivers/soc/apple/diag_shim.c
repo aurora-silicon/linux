@@ -61,6 +61,8 @@
 #define SEP_DIAG_TOUCHID_UNAVAILABLE	2
 #define SEP_DIAG_TOUCHID_STARTED	3
 #define SEP_DIAG_TOUCHID_FAILED		4
+/* Final for the boot: the device tree describes no built-in reader. */
+#define SEP_DIAG_TOUCHID_NO_READER	5
 
 /* The SEP's endpoint numbers are one byte. */
 #define SEP_DIAG_MAX_EP			256
@@ -324,6 +326,9 @@ static ssize_t touchid_show(struct device *dev, struct device_attribute *attr,
 	case SEP_DIAG_TOUCHID_UNAVAILABLE:
 	case SEP_DIAG_TOUCHID_FAILED:
 		state = "failed";
+		break;
+	case SEP_DIAG_TOUCHID_NO_READER:
+		state = "no-reader";
 		break;
 	default:
 		state = "unknown";
@@ -933,6 +938,11 @@ void sep_diag_set_touchid(bool started)
 {
 	atomic_set(&sep_diag.touchid,
 		   started ? SEP_DIAG_TOUCHID_STARTED : SEP_DIAG_TOUCHID_FAILED);
+}
+
+void sep_diag_set_touchid_no_reader(void)
+{
+	atomic_set(&sep_diag.touchid, SEP_DIAG_TOUCHID_NO_READER);
 }
 
 void sep_diag_set_sensor_attach(int state)
