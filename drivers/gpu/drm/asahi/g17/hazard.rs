@@ -30,12 +30,15 @@ struct Span {
     end: u64,
 }
 
-/// Up to sixteen attachment ranges and eight shared-object ranges.
+/// Up to [`MAX_SPANS`] attachment and shared-object ranges. A render with more is `saturated`
+/// and overlaps every render it could conflict with.
 pub(crate) struct Footprint {
     vm: u64,
     spans: [Span; MAX_SPANS],
     count: usize,
     shared: bool,
+    /// Spans were dropped for want of room.
+    saturated: bool,
     /// The render writes whole attachments: its tile stores reach no pixel
     /// outside its own render area.
     whole: bool,
@@ -52,15 +55,23 @@ impl Footprint {
             }; MAX_SPANS],
             count: 0,
             shared: false,
+            saturated: false,
             whole,
         }
     }
 
     fn push(&mut self, key: u64, start: u64, end: u64) {
-        if start < end && self.count < MAX_SPANS {
+        if start >= end {
+            return;
+        }
+        if self.count < MAX_SPANS {
             self.spans[self.count] = Span { key, start, end };
             self.count += 1;
+        } else {
+            self.saturated = true;
         }
+        // A shared-object span counts even when it was dropped.
+        self.shared |= key & 1 != 0;
     }
 
     pub(crate) fn push_vm(&mut self, start: u64, end: u64) {
@@ -69,9 +80,7 @@ impl Footprint {
 
     /// An aligned GEM object address is an identity, never dereferenced here.
     pub(crate) fn push_object(&mut self, object: usize, start: u64, end: u64) {
-        let before = self.count;
         self.push(object as u64 | 1, start, end);
-        self.shared |= self.count != before;
     }
 
     /// Whether a publication orders an overlap with `other` in firmware.
@@ -88,6 +97,10 @@ impl Footprint {
         // asked.
         if self.whole && other.whole {
             return false;
+        }
+        // A dropped span might have overlapped.
+        if self.saturated || other.saturated {
+            return true;
         }
         self.spans[..self.count].iter().any(|a| {
             other.spans[..other.count]
@@ -220,6 +233,46 @@ mod plan_tests {
 
     fn live(owner: u64, sequence: u64, slot: u8, footprint: &Footprint) -> Live<'_> {
         Live { owner, sequence, slot: Some(slot), ticket: 0, footprint, quarantined: false }
+    }
+
+    /// A render whose attachments each cover one shared object: one VM span and one object span
+    /// per attachment, as `Vm::render_footprint` builds them.
+    fn shared_attachments(vm: u64, objects: usize) -> Footprint {
+        let mut footprint = Footprint::new(vm, false);
+        for object in 0..objects {
+            let va = 0x10_0000 * (object as u64 + 1);
+            footprint.push_vm(va, va + 0x4000);
+            footprint.push_object(0x1000 * (object + 1), 0, 0x4000);
+        }
+        footprint
+    }
+
+    fn shared_object(vm: u64, object: usize) -> Footprint {
+        let mut footprint = Footprint::new(vm, false);
+        footprint.push_vm(0x7000_0000, 0x7000_4000);
+        footprint.push_object(0x1000 * (object + 1), 0, 0x4000);
+        footprint
+    }
+
+    #[test]
+    fn a_saturated_footprint_still_orders_a_shared_object_it_dropped() {
+        // Sixteen shared attachments need 32 spans: the last four objects do not fit.
+        let a = shared_attachments(1, 16);
+        assert!(a.overlaps(&shared_object(2, 0)));
+        assert!(a.overlaps(&shared_object(2, 15)));
+        assert!(shared_object(2, 15).overlaps(&a));
+        let other = shared_object(2, 15);
+        assert!(plan(7, None, None, &other, [live(3, 1, 0, &a)]) == Plan::Wait);
+    }
+
+    #[test]
+    fn a_saturated_footprint_stays_apart_from_unshared_vms() {
+        let a = shared_attachments(1, 16);
+        assert!(!a.overlaps(&footprint(2, 0x10_0000)));
+        // Unsaturated footprints keep their exact spans.
+        let b = shared_attachments(1, 8);
+        assert!(b.overlaps(&shared_object(2, 7)));
+        assert!(!b.overlaps(&shared_object(2, 8)));
     }
 
     #[test]
