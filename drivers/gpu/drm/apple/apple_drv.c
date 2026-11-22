@@ -8,6 +8,7 @@
  */
 
 #include <linux/soc/apple/j613-display.h>
+#include <kunit/visibility.h>
 #include <linux/aperture.h>
 #include <linux/component.h>
 #include <linux/completion.h>
@@ -1269,9 +1270,10 @@ static int apple_probe_per_dcp(struct device *dev,
  * Type-C connector any of whose pipelines is native26 offers no BT.2020/PQ
  * output contract. Every other pipeline has a 10-bit primary.
  */
-static bool apple_typec_port_rgb8_only(struct platform_device **dcp, int num_dcp,
-				       struct platform_device *pipeline,
-				       unsigned int port_idx)
+VISIBLE_IF_KUNIT bool apple_typec_port_rgb8_only(struct platform_device **dcp,
+						 int num_dcp,
+						 struct platform_device *pipeline,
+						 unsigned int port_idx)
 {
 	int i;
 
@@ -1946,7 +1948,7 @@ static void apple_drm_unbind(struct device *dev)
 	apple_drm_uninit(dev);
 }
 
-const struct component_master_ops apple_drm_ops = {
+static const struct component_master_ops apple_drm_ops = {
 	.bind	= apple_drm_bind,
 	.unbind	= apple_drm_unbind,
 };
