@@ -73,7 +73,7 @@ impl Config {
         if let Some(inputs) = &contents.extended {
             if !firmware.profile().extended() { return Err(EINVAL); }
             let owners = ExtendedStorage::new(dev, uat, &inputs.power, &inputs.sram_uv, inputs.bases,
-                firmware.profile(), inputs.crash_copy_bytes)?;
+                firmware.profile(), inputs.crash_copy_bytes, inputs.fast_die_target_c)?;
             let thermal = crate::m3::m3_thermal::Governor::new(dev.as_ref().as_ref(), &contents.pstates)?;
             return Ok(Self { objects: owners.objects, _iomaps: owners.iomaps,
                 profile: firmware.profile(), control_generation: 0, completed_events: 0,
@@ -646,13 +646,19 @@ impl ExtendedStorage {
         bases: super::m3_mmio_26::RegisterBases,
         profile: super::m3_profile::Profile,
         crash_copy_bytes: Option<u32>,
+        fast_die_target_c: Option<u32>,
     ) -> Result<Self> {
         use super::{m3_init_26 as plan, m3_mmio_26 as io};
         let v26b123 = profile.v26b123();
         // 26B123 names the host crash copy buffer's size in HW data and takes a host log buffer of
-        // that size on its crash-log endpoint; the boot loader gives the size from the machine.
+        // that size on its crash-log endpoint, and reads its FastDie target directly; the boot
+        // loader gives both from the machine. Without them the 27.2 firmware is not started.
         let abi = if v26b123 {
-            Some(super::m3_power_26::Abi26B123 { crash_copy_bytes: crash_copy_bytes.ok_or(EINVAL)? })
+            let (Some(crash_copy_bytes), Some(fast_die_target_c)) = (crash_copy_bytes, fast_die_target_c) else {
+                dev_err!(dev.as_ref(), "M3: the boot loader gives no apple,coredump-copy-buffer / apple,fast-die0-target; 27.2 GPU not started\n");
+                return Err(ENODEV);
+            };
+            Some(super::m3_power_26::Abi26B123 { crash_copy_bytes, fast_die_target_c })
         } else {
             None
         };
