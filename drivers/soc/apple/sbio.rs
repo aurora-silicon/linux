@@ -1130,7 +1130,7 @@ impl SepData {
             Ok(false) => {
                 dev_info_ratelimited!(
                     self.dev,
-                    "sensor: SPI controller withheld by the J700 firmware handoff; Touch ID unavailable\n"
+                    "sensor: the device tree describes no built-in reader; Touch ID unavailable\n"
                 );
                 return;
             }
@@ -2380,6 +2380,21 @@ impl SepData {
         }
         if self.touchid_failed.load(Relaxed) {
             return Err(EIO);
+        }
+        // A machine without a built-in reader (the desktops, or a variant
+        // whose firmware omits the sensor's SPI controller) has nothing to
+        // activate: no SPI bus to power, and no keybag, match credential or
+        // Catacomb state to load into the enclave for it. /dev/sep-bio stays
+        // usable and GET_INFO reports no sensor.
+        if dt::sensor_described() == Some(false) {
+            diag::touchid_no_reader();
+            if !self.no_reader_reported.xchg(true, Relaxed) {
+                dev_info!(
+                    self.dev,
+                    "Touch ID: the device tree describes no built-in reader; not activating\n"
+                );
+            }
+            return Ok(());
         }
 
         let mut store = store::Store::open().inspect_err(|e| {

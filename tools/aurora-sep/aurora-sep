@@ -301,18 +301,24 @@ def status(live=True):
     match = d("matching")
     if tid == "ready":
         r.add(PASS, "touchid", tid, "Touch ID activated and the sensor online")
+    elif tid == "no-reader":
+        r.add(PASS, "touchid", tid, "this Mac has no built-in fingerprint reader")
     elif tid == "unknown":
         r.add(WARN, "touchid", tid, "not activated yet (aurora-sep-ready.service opens /dev/sep-bio at boot)")
     elif tid == "failed" and kb == "missing":
         r.add(WARN, "touchid", tid, "not provisioned (no identity keybag)")
     else:
         r.add(FAIL, "touchid", tid, "Touch ID cannot work this boot")
-    r.add(PASS if sensor == "online" else (WARN if sensor in ("bound", "unbound") and tid != "ready" else FAIL),
-          "sensor", sensor, "fingerprint sensor on SPI")
-    if sattach is not None:
+    if tid == "no-reader":
+        # Nothing to attach or restore: the sensor and restore states stay at their boot values.
+        r.add(PASS, "sensor", sensor, "no fingerprint sensor on this Mac")
+    else:
+        r.add(PASS if sensor == "online" else (WARN if sensor in ("bound", "unbound") and tid != "ready" else FAIL),
+              "sensor", sensor, "fingerprint sensor on SPI")
+    if sattach is not None and tid != "no-reader":
         r.add(PASS if sattach == "attached" else (WARN if sattach in ("unknown", "retrying") else FAIL),
               "sensor-attach", sattach, "")
-    if restore is not None:
+    if restore is not None and tid != "no-reader":
         r.add(PASS if restore in ("restored", "empty") else (WARN if restore == "unknown" else FAIL),
               "restore", restore, {"restored": "enrolled fingerprints restored",
                                    "empty": "no fingerprint enrolled",

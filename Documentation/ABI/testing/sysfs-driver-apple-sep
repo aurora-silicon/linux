@@ -229,6 +229,11 @@ Description:
 				ended without publishing /dev/sep-bio, or
 				activation failed. Neither is retried before
 				the next boot.
+		no-reader	The device tree describes no built-in reader
+				(its sensor node or that node's SPI controller
+				is disabled, as on the desktops), so opening
+				/dev/sep-bio does not activate Touch ID and
+				GET_INFO reports no sensor. Final for the boot.
 		=========	============================================
 
 		There is no read-only install: the xart_writes and
