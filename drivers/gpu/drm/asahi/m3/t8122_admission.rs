@@ -40,7 +40,7 @@ pub(crate) fn validate_identity_for(
     let variant = (id_version >> 16) & 0xff;
     let revision = (id_version >> 8) & 0xff;
     let active_cores = masks[0].count_ones();
-    if firmware_compat != profile.loaded_compat()
+    if firmware_compat != profile.firmware_compat()
         || schema != 1
         || result != 1
         || family != 7
@@ -64,11 +64,7 @@ pub(crate) fn profile_for(compat:&[u32],j613:bool)->Option<Profile> {
     match compat {
         [14,8,3]=>Some(Profile::Legacy),
         [26,6,2] if j613=>Some(Profile::Extended),
-        // LAB ONLY (J615-GPU2 T1): run 27.2.0 on the Extended path with the lab records.
-        [27,2,0]=>{
-            super::m3_profile::LAB_V27.store(true, core::sync::atomic::Ordering::Relaxed);
-            Some(Profile::Extended)
-        }
+        [27,2,0]=>Some(Profile::Extended27),
         _=>None,
     }
 }

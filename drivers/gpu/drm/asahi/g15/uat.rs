@@ -295,12 +295,13 @@ impl Window {
     /// The PPL exchange and the exclusive startup epoch: host window and TTBAT context 0 (step 3
     /// above).
     pub(crate) fn bootstrap(&mut self, dev: &device::Device, uat: &mmu::Uat) -> Result {
+        self.bootstrap_with(dev, uat, hw::PPL_MAGIC)
+    }
+
+    /// [`Self::bootstrap`] with the PPL magic version the admitted firmware exchanges
+    /// ([`hw::PPL_MAGIC`] up to 26.6.2, [`hw::PPL_MAGIC_V3`] on 27.2).
+    pub(crate) fn bootstrap_with(&mut self, dev: &device::Device, uat: &mmu::Uat, ppl: u64) -> Result {
         let h = self.handoff.io();
-        // LAB ONLY (J615-GPU2 T1c): firmware 27.2 exchanges PPL magic version 3 (as G14/G16 27.2).
-        let ppl = match LAB_PPL_MAGIC.load(core::sync::atomic::Ordering::Relaxed) {
-            0 => hw::PPL_MAGIC,
-            v => v,
-        };
         // AP side of the PPL exchange; never overwrite firmware interest/magic.
         h.try_write64(ppl, 0x00)?;
         h.try_write32(0xffffffff, 0x18)?;
@@ -439,6 +440,3 @@ impl Window {
         self.image.iter().filter(|&&e| e != 0).count()
     }
 }
-
-/// LAB ONLY (J615-GPU2 T1c): PPL magic override for the lab firmware-27.2 trial (0 = the default).
-pub(crate) static LAB_PPL_MAGIC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

@@ -4,67 +4,48 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
+    /// Firmware 14.8.3 (the Legacy G15 interface).
     Legacy,
+    /// Firmware 26.6.2 (ABI 25G83): the Extended G15 interface.
     Extended,
+    /// Firmware 27.2 (ABI 26B123): the Extended interface with the 26B123 object sizes,
+    /// InitData positions, start sequence and work records. Chosen by the admitted image
+    /// (`Firmware::profile`), never by a board or a parameter.
+    Extended27,
 }
 
 pub(crate) const PARAMS_REQUIRED: u64 = 600;
 
-/// LAB ONLY (J615-GPU2 trial T1, never upstream): set when the loaded firmware is 27.2.0 and the
-/// lab build runs it on the Extended path with the t-6637 relocations and zero-safe records.
-pub(crate) static LAB_V27: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Whether the LAB 27.2 trial is active (see [`LAB_V27`]).
-pub(crate) fn lab_v27() -> bool {
-    LAB_V27.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// LAB ONLY (J615-GPU-USER U1, never upstream as a knob): the 26B123 queue-info and work record
-/// layouts (djdev/g16-272 V26B123: qinfo header 0x80 + scheduling context 0x78; the TA/FS/compute
-/// binding generation a u64, so the completion, auxiliary and target fields move +7). The G15
-/// Extended (26.6.2) records are byte-identical to G16's V25G83 ones. m3_lab272 bit 0x40000000.
-pub(crate) fn lab_records26() -> bool {
-    lab_v27() && LAB_U1.load(core::sync::atomic::Ordering::Relaxed) & 0x4000_0000 != 0
-}
-
-/// LAB ONLY (J615-GPU-USER U1): the m3_lab272 mode as probe saw it (host tests set it directly).
-pub(crate) static LAB_U1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// LAB ONLY (J615-GPU-USER U1): 26B123 device-control numbering by analogy with G16
-/// (25G83 0x0f removed => 0x10..0x1b move down by one). m3_lab272 bit 0x80000000.
-pub(crate) fn lab_opcodes26() -> bool {
-    lab_v27() && LAB_U1.load(core::sync::atomic::Ordering::Relaxed) & 0x8000_0000 != 0
-}
-
-/// A 25G83/26.6.2 device-control opcode in the 26B123 numbering when [`lab_opcodes26`] is set.
-pub(crate) fn devctl_opcode(op: u32) -> u32 {
-    if lab_opcodes26() && (0x10..=0x1b).contains(&op) { op - 1 } else { op }
-}
-
 impl Profile {
+    /// Whether the firmware speaks the Extended interface (26.6.2 or 27.2).
+    pub(crate) const fn extended(self) -> bool {
+        matches!(self, Self::Extended | Self::Extended27)
+    }
+
+    /// Whether the firmware uses the 26B123 (27.2) layouts on top of the Extended interface.
+    pub(crate) const fn v26b123(self) -> bool {
+        matches!(self, Self::Extended27)
+    }
+
     pub(crate) const fn firmware_compat(self) -> [u32; 3] {
         match self {
             Self::Legacy => [14, 8, 3],
             Self::Extended => [26, 6, 2],
+            Self::Extended27 => [27, 2, 0],
         }
-    }
-
-    /// The firmware-compat the loaded image must report (LAB: 27.2.0 in the trial).
-    pub(crate) fn loaded_compat(self) -> [u32; 3] {
-        if self == Self::Extended && lab_v27() { [27, 2, 0] } else { self.firmware_compat() }
     }
 
     pub(crate) const fn hal(self) -> u32 {
         match self {
             Self::Legacy => 0,
-            Self::Extended => 200,
+            Self::Extended | Self::Extended27 => 200,
         }
     }
 
     pub(crate) const fn user_end(self) -> u64 {
         match self {
             Self::Legacy => 0x2ff_ffff_8000,
-            Self::Extended => (1 << 42) - 2 * 0x4000,
+            Self::Extended | Self::Extended27 => (1 << 42) - 2 * 0x4000,
         }
     }
 
@@ -73,14 +54,14 @@ impl Profile {
     pub(crate) const fn profiler_ticks(self, timestamp: u64) -> u64 {
         match self {
             Self::Legacy => timestamp,
-            Self::Extended => (timestamp / 1000) * 24 + (timestamp % 1000) * 24 / 1000,
+            Self::Extended | Self::Extended27 => (timestamp / 1000) * 24 + (timestamp % 1000) * 24 / 1000,
         }
     }
 
     pub(crate) fn gpu_duration_ns(self, elapsed: u64) -> Option<u64> {
         match self {
             Self::Legacy => elapsed.checked_mul(1000).map(|value| value / 24),
-            Self::Extended => Some(elapsed),
+            Self::Extended | Self::Extended27 => Some(elapsed),
         }
     }
 
@@ -143,14 +124,4 @@ mod tests {
         assert_eq!(Profile::Extended.gpu_duration_ns(u64::MAX), Some(u64::MAX));
         assert_eq!(Profile::Legacy.gpu_duration_ns(u64::MAX), None);
     }
-}
-
-/// LAB ONLY (J615-GPU-USER U1 host tests): turn the 26B123 switches on; returns false (test skips)
-/// unless M3_U1=1, so the shared suite never sees the globals change. Run with --test-threads=1.
-#[cfg(test)]
-pub(crate) fn u1_test_enable(bits: u64) -> bool {
-    if std::env::var("M3_U1").is_err() { return false; }
-    LAB_V27.store(true, core::sync::atomic::Ordering::Relaxed);
-    LAB_U1.store(bits, core::sync::atomic::Ordering::Relaxed);
-    true
 }

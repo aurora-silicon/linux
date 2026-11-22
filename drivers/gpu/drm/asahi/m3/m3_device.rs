@@ -56,25 +56,13 @@ impl Device {
             .iomap()?
             .into_devres()?;
         dev_info!(pdev.as_ref(), "M3: SGX aperture mapped\n");
-        // LAB ONLY (J615-GPU2 T1b): the T8122 PMP is not running on 27.2 boots; run without it
-        // (GPU power through its power domain, nothing can change GPU voltages).
-        let lab = super::m3_profile::lab_v27();
-        // LAB U1 (J615-GPU-USER): latch the mode for the 26B123 record/opcode switches.
-        super::m3_profile::LAB_U1.store(super::m3_params::lab272(), core::sync::atomic::Ordering::Relaxed);
-        // LAB T3 (ORCH5 14:44): m3_lab272 bit 0x2000000 takes the PMP link in the lab too.
-        let lab_pmp = lab && super::m3_params::lab272() & 0x200_0000 != 0;
-        let pmp = crate::m3::m3_board::has_pmp_link(pdev) && (!lab || lab_pmp);
-        if lab {
-            dev_info!(pdev.as_ref(), "M3 LAB T3: PMP link {} (apple,pmp {})\n",
-                if pmp { "TAKEN" } else { "bypassed" },
-                if crate::m3::m3_board::has_pmp_link(pdev) { "present" } else { "absent" });
-        }
+        let pmp = crate::m3::m3_board::has_pmp_link(pdev);
         let t8122 = crate::m3::t8122_start::is_t8122(soc);
         if pmp && !t8122 {
             dev_err!(pdev.as_ref(), "M3: optional apple,pmp GPU link is unsupported\n");
             return Err(ENOTSUPP);
         }
-        if t8122 && !pmp && !lab {
+        if t8122 && !pmp {
             dev_err!(pdev.as_ref(), "M3 G15G: current14 GPU requires its PMP supplier link\n");
             return Err(ENODEV);
         }
@@ -113,20 +101,6 @@ impl Device {
         }
 
         let registers = device.sgx.access(pdev.as_ref())?.as_view();
-        // LAB ONLY (J615-GPU-DIFF T6c, m3_lab272 bit 0x100_0000_0000): macOS 27.2's G16 start sets
-        // bit 0 of GFXCAXI2AF (SGX+0x1000000) +0x104 and +0x108, each read first, before RUN and
-        // ahead of the identification reads (djdev/g16-272 08ff1f67).
-        if super::m3_profile::lab_v27() && super::m3_params::lab272() & 0x100_0000_0000 != 0 {
-            let mut seen = [0u32; 4];
-            for (i, offset) in [0x100_0104usize, 0x100_0108].iter().enumerate() {
-                let v = registers.try_read32(*offset)?;
-                registers.try_write32(v | 1, *offset)?;
-                seen[i * 2] = v;
-                seen[i * 2 + 1] = registers.try_read32(*offset)?;
-            }
-            dev_info!(pdev.as_ref(), "M3 LAB T6c: GFXCAXI2AF +0x104 {:#x} -> {:#x}, +0x108 {:#x} -> {:#x}\n",
-                seen[0], seen[1], seen[2], seen[3]);
-        }
         let version = registers.try_read32(0xd04000)?;
         let counts = registers.try_read32(0xd04010)?;
         // The core-enable words: the second only on a SoC with more than 32 core slots.
@@ -154,7 +128,7 @@ impl Device {
                 }
                 e.sgx_setup()
             }
-            None if device.firmware.profile() == super::m3_profile::Profile::Extended => None,
+            None if device.firmware.profile().extended() => None,
             None => Some(soc.sgx_setup.ok_or(ENODEV)?),
         };
         if let Some((setup_offset, setup_value)) = setup {
@@ -164,79 +138,31 @@ impl Device {
         Ok(device)
     }
 
-    /// LAB ONLY (J615-GPU3 T2e): the SGX+0xd60000 host block (= Runtime+0x18 scratch). Logs
-    /// it; with `write`, zeroes it in macOS 27.2's order and raises the ready word +0x60
-    /// (djdev/g16-272-wip g16/regs.rs publish_host_block).
-    pub(crate) fn lab_host_block(&self, pdev: &platform::Device<Core<'_>>, write: bool) -> Result {
+    /// The 26B123 (27.2) host block at SGX+0xd60000 (the Runtime+0x18 scratch): zeroed in the
+    /// order macOS 27.2 writes it, then its ready word +0x60 raised, before the endpoints start.
+    pub(crate) fn publish_host_block_26b123(&self) -> Result {
         const ORDER: [usize; 13] = [0x00, 0x20, 0x40, 0x08, 0x28, 0x48, 0x10, 0x30, 0x50, 0x18, 0x38, 0x58, 0x60];
         let guard = self.sgx.try_access().ok_or(ENODEV)?;
         let sgx = guard.as_view();
-        let mut before = [0u32; 26];
-        for (i, w) in before.iter_mut().enumerate() { *w = sgx.try_read32(0xd60000 + i * 4)?; }
-        let probe = sgx.try_read32(0xd640c0)?;
-        dev_info!(pdev.as_ref(), "M3 LAB T2: host block SGX+0xd60000 before {:x?} scratch+0x40c0={:#x}\n", before, probe);
-        if write {
-            for o in ORDER { sgx.try_write32(0, 0xd60000 + o)?; }
-            let _ = sgx.try_read32(0xd640c0)?;
-            let _ = sgx.try_read32(0xd60060)?;
-            sgx.try_write32(1, 0xd60060)?;
-            let after = sgx.try_read32(0xd60060)?;
-            dev_info!(pdev.as_ref(), "M3 LAB T2: host block zeroed in macOS order, ready +0x60 = {}\n", after);
+        for o in ORDER {
+            sgx.try_write32(0, 0xd60000 + o)?;
         }
+        let _ = sgx.try_read32(0xd640c0)?;
+        let _ = sgx.try_read32(0xd60060)?;
+        sgx.try_write32(1, 0xd60060)?;
         Ok(())
     }
 
-    /// LAB ONLY (J615-GPU4 T3c): publish the host-owned device-control generation at
-    /// SGX+0xd60000 +0 (djdev/g16-272-wip-s1 g16/regs.rs set_generation: the ring's next write
-    /// index, written before the ring's write index and the 0x0084 doorbell) and read it back.
-    pub(crate) fn lab_set_generation(&self, value: u32) -> Result<u32> {
+    /// The 26B123 device-control generation at SGX+0xd60000 +0: the ring's next write index,
+    /// published before the ring's write index moves and the 0x0084 doorbell. Read back.
+    pub(crate) fn set_control_generation_26b123(&self, value: u32) -> Result {
         let guard = self.sgx.try_access().ok_or(ENODEV)?;
         let sgx = guard.as_view();
-        let old = sgx.try_read32(0xd60000)?;
         sgx.try_write32(value, 0xd60000)?;
-        let back = sgx.try_read32(0xd60000)?;
-        if back != value { return Err(EIO); }
-        Ok(old)
-    }
-
-    /// LAB ONLY (J615-GPU4 T3): SGX+0xd60000 +0 as the GPU sees it.
-    /// LAB ONLY (J615-GPU-PWR3 T7h): read-only SGX words the 27.2 cold power-up completion waits
-    /// on (27.2 register-map positions): [pos40 +0x1000 (SGX+0xe01000) transition status,
-    /// pos40 +0x1014, pos32 +0x90 (SGX+0xd0d090), pos33 +0x3c40 (SGX+0xd53c40), pos34 +0x10
-    /// (SGX+0xd10010), pos31 +0x10 (SGX+0xd04010), pos34 +0x1008/+0x100c counter pair].
-    /// 0xdeadbeef = read refused. Never writes.
-    pub(crate) fn lab_t7h_regs(&self) -> [u32; 8] {
-        const OFF: [usize; 8] = [0xe01000, 0xe01014, 0xd0d090, 0xd53c40, 0xd10010, 0xd04010, 0xd11008, 0xd1100c];
-        let mut v = [0xdead_beefu32; 8];
-        if let Some(guard) = self.sgx.try_access() {
-            let sgx = guard.as_view();
-            for (w, o) in v.iter_mut().zip(OFF) { if let Ok(x) = sgx.try_read32(o) { *w = x; } }
+        if sgx.try_read32(0xd60000)? != value {
+            return Err(EIO);
         }
-        v
-    }
-
-    /// LAB ONLY (J615-GPU-PWR3 T7h2): read-only dump of `n` u32 at SGX + `base`.
-    pub(crate) fn lab_t7h_dump(&self, base: usize, out: &mut [u32]) {
-        out.fill(0xdead_beef);
-        if let Some(guard) = self.sgx.try_access() {
-            let sgx = guard.as_view();
-            for (i, w) in out.iter_mut().enumerate() { if let Ok(x) = sgx.try_read32(base + i * 4) { *w = x; } }
-        }
-    }
-
-    /// LAB ONLY (J615-GPU-PWR3 T7i, diagnostic): position 34 +0x00 (SGX+0xd10000) |= 1, the
-    /// pre-root value of the counter-enable control word. Returns (old, readback).
-    pub(crate) fn lab_t7i_enable(&self) -> Result<(u32, u32)> {
-        let guard = self.sgx.try_access().ok_or(ENODEV)?;
-        let sgx = guard.as_view();
-        let old = sgx.try_read32(0xd10000)?;
-        sgx.try_write32(old | 1, 0xd10000)?;
-        Ok((old, sgx.try_read32(0xd10000)?))
-    }
-
-    pub(crate) fn lab_read_generation(&self) -> Result<u32> {
-        let guard = self.sgx.try_access().ok_or(ENODEV)?;
-        guard.as_view().try_read32(0xd60000)
+        Ok(())
     }
 
     pub(crate) fn core_mask(&self) -> u64 { self.core_mask }
@@ -277,7 +203,7 @@ impl Device {
     /// Read-only snapshot. Do not select or acknowledge fault banks here;
     /// the firmware owns those registers until recovery is ported.
     pub(crate) fn log_engine_state(&self, vm: &crate::mmu::Vm) -> Result {
-        if self.firmware.profile() == super::m3_profile::Profile::Extended {
+        if self.firmware.profile().extended() {
             // Adaptive clock gating can leave individual engine banks inaccessible
             // even while the GPU performance-state register says powered up.
             return Ok(());

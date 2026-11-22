@@ -208,8 +208,8 @@ impl Command {
             pointer(bytes,0xc46,self.pool.get());
             bytes[0xc4e]=1;
             pointer(bytes,0xc57,native.firmware_aux.get());
-            if super::m3_profile::lab_records26() {
-                // LAB U1: 26B123 u64 binding generation; the host flag moves +7 with it.
+            if native.v26b123 {
+                // 26B123: a u64 binding generation; the host flag moves +7 with it.
                 bytes[0xc5f..0xc67].copy_from_slice(&u64::from(native.incarnation).to_le_bytes());
                 bytes[0xc8b]=1;
             } else {
@@ -258,7 +258,7 @@ mod extended_tests {
                 stencil_compression:surface,zls_control:0,depth_dimensions:0,depth_clear:0,stencil_clear:0,
                 sample_size:4,process_empty_tiles:false}};
         let dispatch=||super::super::m3_tiler_command::Dispatch26 {incarnation:9,serial:1,peer_stamp:0,
-            usc_window:1<<32,firmware_aux:fw(12),scene_scratch:gpu(4)};
+            usc_window:1<<32,firmware_aux:fw(12),scene_scratch:gpu(4),v26b123:false};
         let mut bytes=[0xa5;EXTENDED_SIZE+8];
         command.encode_extended(dispatch(),&mut bytes).unwrap();
         let word=|at|u32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
@@ -274,7 +274,6 @@ mod extended_tests {
         assert!(short.iter().all(|b|*b==0xa5));
     }
     #[test] fn u1_fs_generation_is_a_u64_and_the_flag_moves_on_26b123() {
-        if !super::super::m3_profile::u1_test_enable(0x4000_0000) { return; }
         let fw=|n:u64|FirmwareVa::new(0xffff_fc25_3000_0000+n*0x4000).unwrap();
         let gpu=|n:u64|GpuVa::new(0x10_0300_0000+n*0x4000).unwrap();
         let program=|n:u64|Program{address:0x1_0000_0000+n*0x1000,resources:n};
@@ -292,12 +291,11 @@ mod extended_tests {
                 stencil_compression:surface,zls_control:0,depth_dimensions:0,depth_clear:0,stencil_clear:0,
                 sample_size:4,process_empty_tiles:false}};
         let dispatch=||super::super::m3_tiler_command::Dispatch26 {incarnation:9,serial:1,peer_stamp:0,
-            usc_window:1<<32,firmware_aux:fw(12),scene_scratch:gpu(4)};
+            usc_window:1<<32,firmware_aux:fw(12),scene_scratch:gpu(4),v26b123:true};
         let mut bytes=[0xa5;EXTENDED_SIZE+8];
         command.encode_extended(dispatch(),&mut bytes).unwrap();
         assert_eq!(u64::from_le_bytes(bytes[0xc5f..0xc67].try_into().unwrap()),9);
         assert_eq!((bytes[0xc8b],bytes[0xc84]),(1,0));
         assert_eq!(&bytes[EXTENDED_SIZE..],&[0xa5;8]);
-        super::super::m3_profile::u1_test_enable(0);
     }
 }
