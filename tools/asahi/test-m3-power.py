@@ -130,31 +130,32 @@ fixture = r'''
             for &at in words { b[at..at + 4].fill(0); }
             b
         };
-        let perf = masked(&new.performance, &[0x44, 0x84]);
-        let old_perf = masked(&old.performance, &[0x44, 0x84]);
-        let globals = masked(&new.globals, &[0x7f0, 0x9dc, 0xe0c]);
-        // Performance: the runs, the power-up words, and the alarm floor at the DT state count.
-        assert!(perf[..0x9c] == old_perf[..0x9c]);
+        let perf = masked(&new.performance, &[0x2f34, 0x6ac8]);
+        // Performance: the runs, the power-up words, the two added words and the shared3 state
+        // word above every state.
+        assert!(perf[..0x9c] == old.performance[..0x9c]);
         assert!(perf[0xac..0x28c0] == old.performance[0x9c..0x28b0]);
-        for (at, value) in [(0x44, 12), (0x84, 1)] {
-            let was = word(&old.performance, at);
-            assert_eq!(word(&new.performance, at), if was == 0 { value } else { was });
+        // (26.6.2 source of each: +0x2f14 by the 0x2f08.. run, +0x6420 by the 0x63cc.. run)
+        for (at, from) in [(0x2f34, 0x2f14), (0x6ac8, 0x6420)] {
+            let was = word(&old.performance, from);
+            assert_eq!(word(&new.performance, at), if was == 0 { 1 } else { was }, "perf +{:#x}", at);
         }
         for at in [0x9c, 0xa0, 0xa4, 0xa8] { assert_eq!(word(&new.performance, at), 1); }
         assert_eq!(word(&new.performance, 0x62b4), p.perf_states.len() as u32);
-        // Globals: one u32 inserted at 0x38, and the 27.2 policy words.
-        assert!(globals[..0x38] == old.globals[..0x38]);
-        assert!(globals[0x3c..0xe4c] == old.globals[0x38..0xe48]);
-        for (at, value) in [(0x38, 1), (0x7f0, 1), (0x9dc, 50), (0xe0c, 250)] {
-            assert_eq!(word(&new.globals, at), value, "globals +{:#x}", at);
-        }
-        // Power: the front block keeps its 26.6.2 positions, FastDie from the machine, floor.
+        // The rest of the block is only what the 26.6.2 build wrote there, moved by the run.
+        assert!(new.performance[0x62ac..0x62b4] == old.performance[0x6264..0x626c]);
+        assert!(new.performance[0x62b8..0x62fc] == old.performance[0x6270..0x62b4]);
+        // Globals: one u32 inserted at 0x38, nothing else added.
+        assert!(new.globals[..0x38] == old.globals[..0x38]);
+        assert_eq!(word(&new.globals, 0x38), 0);
+        assert!(new.globals[0x3c..0xe4c] == old.globals[0x38..0xe48]);
+        // Power: the 26.6.2 words keep their positions, FastDie from the machine, nothing after.
         assert!(new.power[..0xc8] == old.power[..0xc8]);
-        assert!(new.power[0xd0..0x1b0] == old.power[0xd0..0x1b0]);
+        assert!(new.power[0xd0..0x150] == old.power[0xd0..0x150]);
+        assert!(old.power[0x150..].iter().all(|&b| b == 0));
         assert_eq!(word(&new.power, 0xc8), 8800);
         assert_eq!(word(&new.power, 0xcc), 100 * p.fast_die0_release_temp);
-        assert_eq!(word(&new.power, 0x4f8), p.perf_states.len() as u32);
-        assert!(new.power[0x1b0..0x4f8].iter().all(|&b| b == 0));
+        assert!(new.power[0x150..].iter().all(|&b| b == 0));
     }
     #[test] fn the_26b123_images_refuse_missing_or_inverted_machine_values() {
         let p = input();

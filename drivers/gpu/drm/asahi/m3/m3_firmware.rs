@@ -87,6 +87,10 @@ pub(crate) static T8122_IMAGES_27: [KnownImage; 1] = [KnownImage {
         0x9d, 0x3e, 0x08, 0x8c, 0x4b, 0x78, 0xd7, 0x83,
         0xe2, 0xdc, 0xad, 0x76, 0x71, 0x6f, 0x16, 0xf5,
     ]),
+    // Measured on the J615: with this InitData version the image comes up; with the G16
+    // 26B123 version (0x0c8a_836f_0392_04b8), with 0x0391/0x0393/0x0395 in that field, or with
+    // the 26.6.2 version, the firmware faults right after the root is sent and never reports
+    // ready.
     initdata_magic: Some(0x0c8a_836f_0394_04b8),
 }];
 

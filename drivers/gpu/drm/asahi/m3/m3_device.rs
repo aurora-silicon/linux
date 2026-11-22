@@ -143,7 +143,8 @@ impl Device {
     }
 
     /// The 26B123 (27.2) host block at SGX+0xd60000 (the Runtime+0x18 scratch): zeroed in the
-    /// order macOS 27.2 writes it, then its ready word +0x60 raised, before the endpoints start.
+    /// order the G16 26B123 start uses, then its ready word +0x60 raised, before the endpoints
+    /// start.
     pub(crate) fn publish_host_block_26b123(&self) -> Result {
         const ORDER: [usize; 13] = [0x00, 0x20, 0x40, 0x08, 0x28, 0x48, 0x10, 0x30, 0x50, 0x18, 0x38, 0x58, 0x60];
         let guard = self.sgx.try_access().ok_or(ENODEV)?;

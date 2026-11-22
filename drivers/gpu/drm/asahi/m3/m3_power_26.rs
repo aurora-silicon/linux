@@ -435,9 +435,10 @@ impl PowerImages {
     /// - main +0xfa0 empty and +0xfa8 the host crash copy buffer size (the retention table moves
     ///   to the runtime pointers, see `m3_config`);
     /// - the four power-up words at the performance object +0x9c..+0xa8;
-    /// - the power-control image (root +0xb8) grown to 0x698 bytes: its average-power, FastDie,
-    ///   PPM and SE-enable inputs keep their 26.6.2 positions, so the built words carry over;
-    /// - the DPE temperature alarm kept off (see below).
+    /// - the power-control image (root +0xb8) grown to 0x698 bytes: the words the 26.6.2 build
+    ///   writes there (+0x10..+0x14c: average power, FastDie, PPM, SE enable) keep their
+    ///   positions, so they carry over;
+    /// - the state word of the performance object's shared3 block (see below).
     #[allow(clippy::too_many_arguments)]
     fn relocate_26b123(
         abi: Abi26B123,
@@ -479,37 +480,35 @@ impl PowerImages {
         let mut performance = reloc(&performance.0, &[(0, 0x9c, 0), (0x9c, 0x28b0, 0x10),
             (0x28b0, 0x2d08, 0x28), (0x2f08, 0x3b50, 0x20), (0x3b50, 0x62c4, 0x48),
             (0x6318, 0x63cc, 0x28), (0x63cc, 0x6578, 0x6a8)], 0x6c48)?;
-        // Power-up target words, 1 as macOS 27.2 writes them: with 0 the power-up returns at once
-        // and the register restore runs on an unpowered GPU.
+        // Power-up target words, 1 each as the G16 26B123 path sets them: with 0 the power-up
+        // returns at once and the register restore runs on an unpowered GPU.
         for at in [0x9c, 0xa0, 0xa4, 0xa8] {
             performance.word(at, 1)?;
         }
-        let mut globals = reloc(&globals.0, &[(0, 0x38, 0), (0x38, 0xe48, 4)], 0xe4c)?;
-        // The Globals and performance-object words macOS 27.2 sets in this InitData family that
-        // no 26.6.2 word carries; a performance word the 26.6.2 build already fills keeps its
-        // value.
-        for (at, value) in [(0x38, 1), (0x7f0, 1), (0x9dc, 50), (0xe0c, 250)] {
-            globals.word(at, value)?;
-        }
-        for (at, value) in [(0x44, 12), (0x84, 1), (0x2b74, 50), (0x2f34, 1), (0x6ac8, 1)] {
+        let globals = reloc(&globals.0, &[(0, 0x38, 0), (0x38, 0xe48, 4)], 0xe4c)?;
+        // Two performance-object words this InitData family adds, 1 each as the G14 27.2 path
+        // sets them in the same 0x6c48-byte object; a word the 26.6.2 build already fills keeps
+        // its value.
+        for at in [0x2f34, 0x6ac8] {
             if performance.0[at..at + 4] == [0; 4] {
-                performance.word(at, value)?;
+                performance.word(at, 1)?;
             }
         }
-        let mut power = reloc(&power.0, &[(0, 0x1b0, 0)], 0x698)?;
+        // Every word the 26.6.2 build writes in the power-control image lies below +0x150.
+        let mut power = reloc(&power.0, &[(0, 0x150, 0)], 0x698)?;
         // The FastDie limiter's target and release temperatures (centi-degrees C) come from the
         // machine: the target from its ADT, the release from the device tree's
         // apple,fast-die0-release-temp as for every G15 part.
         power.word(0xc8, target_cc)?;
         power.word(0xcc, release_cc)?;
-        // The DPE temperature alarm has no machine-provided policy (no DT/ADT thresholds,
-        // hysteresis or retry interval), so it stays off: its service floor is a
-        // performance-state index, and the DT state count lies above every state, so the alarm
-        // is never armed. Both the published power image and the performance object's cached
-        // copy carry the floor.
-        let floor = u32::try_from(pwr.perf_states.len()).map_err(|_| EINVAL)?;
-        power.word(0x4f8, floor)?;
-        performance.word(0x62b4, floor)?;
+        // The performance object carries a shared3 block (`fw::initdata::raw::HwDataShared3`)
+        // at +0x62ac; the G14 27.2 path fills its table at +0x62b8. Its state word (`unk_8`,
+        // `HwConfig::shared3_unk`, a performance-state index) must not stay 0: with the block
+        // all zero the firmware never takes the first device-control records. T8122 has no
+        // shared3 table (`shared3_tab` is empty, as upstream), so the table stays empty and the
+        // state word lies above every state: the DT state count.
+        let above_top = u32::try_from(pwr.perf_states.len()).map_err(|_| EINVAL)?;
+        performance.word(0x62ac + 8, above_top)?;
         Ok(Self {
             hardware: hardware.0,
             performance: performance.0,
