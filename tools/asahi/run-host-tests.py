@@ -181,7 +181,8 @@ ASAHI_TESTS = {
     'clpc-gpu-demand-tests.py': [([], PASS)],
     'clpc-ane-cpu-opp-tests.py': [([], PASS)] + mutations('--mutation', ('any-cpu', 'hz', 'leak', 'u32', 'no-parent'), []),
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
-        (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS)],
+        (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS),
+        (out() + ['--old-halt-ref', 'a3ff20338afe6fd8190de3151a6569a468c20b96'], PASS)],
     # The old policy always disabled compute preemption.
     'compute-preempt-tests.py': [(out(), PASS),
                                  (out() + ['--old-ref', '6dbfbcb21eb09d07ae59037a1ceca8cc3500841f'], PASS)],

@@ -4,7 +4,8 @@
 
 The SMC and kernel services are mocked, but stop, halt, profile_set and the
 zETM writer are extracted unchanged. --old-ref must compile and fail the
-specific missing-off assertion, rather than merely failing to build.
+specific missing-off assertion, rather than merely failing to build;
+--old-halt-ref the same for the unlocked ANE cluster floor release in halt.
 """
 import argparse
 import os
@@ -80,7 +81,7 @@ static struct mutex apple_clpc_clients_lock;
 static unsigned long jiffies = 123;
 static int system_freezable_power_efficient_wq;
 static struct apple_clpc *active;
-static unsigned cancels, smc_writes, warnings, queued, qos_removed;
+static unsigned cancels, smc_writes, warnings, queued, qos_removed, qos_updates, qos_unlocked;
 static bool detached, debug_removed, floor_restored, notifier_removed, node_put, freed;
 static bool cleanup;
 static int smc_result;
@@ -108,9 +109,16 @@ static void apple_pmc_floor_update(void *p, unsigned a, unsigned mask, unsigned 
     assert(cancels == 4 && !active->work.pending && !active->idle_work.pending);
     floor_restored = true;
 }
+/*
+ * A CPUFREQ_REMOVE_POLICY notifier withdraws ane_qos under sample_lock, so
+ * halt must update it under that lock and only while it is still active
+ * (the kernel WARNs on an inactive request).
+ */
 static int freq_qos_update_request(struct freq_qos_request *q, int value) {
     assert(q == &active->ane_qos && value == FREQ_QOS_MIN_DEFAULT_VALUE);
-    return 0;
+    qos_updates++;
+    if (!active->sample_lock.held) qos_unlocked++;
+    return q->active ? 0 : -EINVAL;
 }
 static bool freq_qos_request_active(struct freq_qos_request *q) { return q->active; }
 static void freq_qos_remove_request(struct freq_qos_request *q) {
@@ -163,7 +171,7 @@ static void reset(void) {
     c.nr_clusters = 2; c.clusters[0].max_qos.active = c.clusters[1].max_qos.active = true;
     c.ane_qos_khz = 1000; c.vote[0].state = c.vote[1].state = 3;
     c.high_power = true; c.profile = PLATFORM_PROFILE_BALANCED;
-    cancels = smc_writes = warnings = queued = qos_removed = 0;
+    cancels = smc_writes = warnings = queued = qos_removed = qos_updates = qos_unlocked = 0;
     detached = debug_removed = floor_restored = notifier_removed = node_put = freed = cleanup = false;
     smc_result = 0; memset(last_record, 0xff, sizeof(last_record));
 }
@@ -218,6 +226,15 @@ int main(void) {
     /* The record sequence is an eight-bit counter, including during cleanup. */
     reset(); c.high_power_sent = true; c.high_power_seq = 255;
     stop(); record(false, 0); assert(!c.high_power_sent);
+
+    /* Halt gives the ANE cluster floor back under sample_lock. */
+    reset(); c.high_power = false; stop();
+    assert(qos_updates == 1 && !qos_unlocked);
+    /* A policy removal already withdrew the request: nothing is held. */
+    reset(); c.high_power = false; c.ane_qos.active = false;
+    detached = debug_removed = true; /* the suspend path: halt alone */
+    apple_clpc_halt(&c);
+    assert(!qos_updates && c.ane_qos_khz == 0 && !c.sample_lock.held);
     puts("CLPC High Power: profile state, cleanup ordering, zETM off and SMC failures passed");
     return 0;
 }
@@ -228,7 +245,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--old-ref', help='compile a pre-fix driver and require the missing-off assertion')
+    parser.add_argument('--old-halt-ref',
+                        help='compile a driver whose halt updates ane_qos unlocked and require that assertion')
     args = parser.parse_args()
+    expect = None
+    if args.old_ref:
+        expect = 'smc_writes == 2', 'missing-off'
+    elif args.old_halt_ref:
+        args.old_ref, expect = args.old_halt_ref, ('!qos_unlocked', 'unlocked halt floor release')
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     source = (subprocess.check_output(['git', 'show', args.old_ref + ':' + DRIVER],
                                      cwd=ROOT, text=True) if args.old_ref else (ROOT / DRIVER).read_text())
@@ -247,11 +271,11 @@ def main():
                         str(c), '-o', str(exe)], check=True)
         result = subprocess.run([str(exe)], capture_output=True, text=True)
         (out / 'run.log').write_text(result.stdout + result.stderr)
-        if args.old_ref:
-            if result.returncode != -signal.SIGABRT or 'smc_writes == 2' not in result.stderr:
-                raise SystemExit('old source did not fail the missing-off runtime assertion:\n' +
+        if expect:
+            if result.returncode != -signal.SIGABRT or expect[0] not in result.stderr:
+                raise SystemExit('old source did not fail the %s runtime assertion:\n' % expect[1] +
                                  result.stdout + result.stderr)
-            print('CLPC High Power: pre-fix source compiled and failed the missing-off assertion')
+            print('CLPC High Power: pre-fix source compiled and failed the %s assertion' % expect[1])
         elif result.returncode:
             raise SystemExit(result.stdout + result.stderr)
         else:

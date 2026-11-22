@@ -1189,14 +1189,22 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 		cancel_delayed_work_sync(&clpc->work);
 		cancel_delayed_work_sync(&clpc->idle_work);
 	}
+	/*
+	 * A cpufreq policy removal withdraws ane_qos under sample_lock, and can
+	 * run while this halts the CLPC for suspend or removal. A request that
+	 * is gone holds no floor.
+	 */
+	mutex_lock(&clpc->sample_lock);
 	apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask,
 			       clpc->saved_floor);
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 		clpc->vote[rail].state = 0;
 	if (clpc->ane_qos_khz &&
-	    freq_qos_update_request(&clpc->ane_qos, FREQ_QOS_MIN_DEFAULT_VALUE) >= 0)
+	    (!freq_qos_request_active(&clpc->ane_qos) ||
+	     freq_qos_update_request(&clpc->ane_qos, FREQ_QOS_MIN_DEFAULT_VALUE) >= 0))
 		clpc->ane_qos_khz = 0;
 	clpc->ane_until = jiffies;
+	mutex_unlock(&clpc->sample_lock);
 }
 
 static int apple_clpc_send_high_power(struct apple_clpc *clpc, bool on);
@@ -2166,12 +2174,31 @@ static void apple_clpc_ane_wake_removal_test(struct kunit *test)
 	apple_clpc_ane_put(ane);
 }
 
+/* A policy removal that withdrew ane_qos leaves halt nothing to give back. */
+static void apple_clpc_halt_removed_policy_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	mutex_init(&clpc->sample_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_work);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_idle_work);
+	clpc->ane_qos_khz = 2616000;
+	KUNIT_ASSERT_FALSE(test, freq_qos_request_active(&clpc->ane_qos));
+	apple_clpc_halt(clpc);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(clpc->stopped));
+	KUNIT_EXPECT_EQ(test, clpc->ane_qos_khz, 0u);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&clpc->sample_lock));
+	mutex_destroy(&clpc->sample_lock);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
 	KUNIT_CASE(apple_clpc_ane_states_test),
 	KUNIT_CASE(apple_clpc_ane_cluster_test),
 	KUNIT_CASE(apple_clpc_ane_no_provider_test),
 	KUNIT_CASE(apple_clpc_ane_wake_removal_test),
+	KUNIT_CASE(apple_clpc_halt_removed_policy_test),
 	KUNIT_CASE(apple_clpc_t8132_gpu_input_test),
 	KUNIT_CASE(apple_clpc_t6041_policy_test),
 	KUNIT_CASE(apple_clpc_gpu_dense_test),
