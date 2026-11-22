@@ -60,7 +60,8 @@ impl Device {
         // link or vote (GPU power through its power domain), as on G16 27.2, even where the DT
         // names one.
         let v26b123 = firmware.profile().v26b123();
-        let pmp = crate::m3::m3_board::has_pmp_link(pdev) && !v26b123;
+        let named = crate::m3::m3_board::has_pmp_link(pdev);
+        let pmp = named && !v26b123;
         let t8122 = crate::m3::t8122_start::is_t8122(soc);
         if pmp && !t8122 {
             dev_err!(pdev.as_ref(), "M3: optional apple,pmp GPU link is unsupported\n");
@@ -73,6 +74,8 @@ impl Device {
         if pmp {
             // SAFETY: the consumer is live; the managed link pins its declared PMP supplier.
             to_result(unsafe { bindings::apple_pmp_link_device(pdev.as_ref().as_raw()) })?;
+        } else if named {
+            dev_info!(pdev.as_ref(), "M3: the device tree names an apple,pmp link; the 27.2 start does not use it, GPU power is left to its power domain\n");
         } else {
             dev_info!(pdev.as_ref(), "M3: no apple,pmp link; GPU power is left to its power domain\n");
         }
