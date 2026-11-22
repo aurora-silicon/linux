@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'tools/asahi'
 GPU = ROOT / 'tools/testing/selftests/drivers/gpu'
 APPLE = ROOT / 'tools/testing/selftests/drivers/apple'
+AVE_TESTS = ROOT / 'drivers/media/platform/apple/ave/tests'
 
 PASS = 'pass'
 KILL = 'kill'
@@ -78,6 +79,8 @@ ASAHI_TESTS = {
 
     'dcpext26-startup-tests.py': [([], PASS)],
     'iomfb-startup-tests.py': [([], PASS)],
+    'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext'], []),
     'dcpext26-wire-tests.py': [([], PASS)],
     'pmp-native26-tests.py': [([], PASS)],
 
@@ -174,6 +177,7 @@ ASAHI_TESTS = {
                                    'missing-control-firmware', 'missing-control-descriptor',
                                    'missing-owner-ipc', 'missing-owner-firmware',
                                    'missing-owner-descriptor', 'missing-owner-arena'), out()),
+    'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
         (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS)],
@@ -299,6 +303,7 @@ ASAHI_TESTS = {
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
+    't6050-combo-join-tests.py': [([], PASS)],
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
@@ -327,6 +332,10 @@ SUITES = [
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('apple-afkv2-clang', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('t8140-external-bw', GPU, ['python3', '-I', '-B', 'test_t8140_external_bw.py']),
+    # The AVE encoder's own harnesses: the production command, session and
+    # recovery code built against host boundaries.
+    ('ave-host', AVE_TESTS, ['python3', '-I', '-B', 'run.py', '--build', '{out}']),
+    ('ave-recovery', AVE_TESTS, ['python3', '-I', '-B', 'run-recovery.py']),
 ]
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
