@@ -656,6 +656,10 @@ impl Pair {
     }
 }
 
+/// Fragment kick barriers: the own tiling kick, the render dependencies, a compute dependency
+/// and the publication barriers.
+const FRAGMENT_BARRIERS: usize = 4 + crate::g17::hazard::PUBLICATION_BARRIERS;
+
 /// Kick barriers of one render. The fragment kick always waits for its own tiling kick;
 /// with the fragment-barriers flag the resolved prefix orders the fragment kick too and the
 /// tiling kick preserves the TA prefix across physical pairs. Otherwise the render prefix
@@ -666,10 +670,10 @@ impl Pair {
 struct RenderBarriers {
     tiling: [KickDependency; 5],
     tiling_count: usize,
-    fragment: [KickDependency; 4 + crate::g17::hazard::PUBLICATION_BARRIERS],
+    fragment: [KickDependency; FRAGMENT_BARRIERS],
     fragment_count: usize,
     tiling_types: [u8; 6],
-    fragment_types: [u8; 5 + crate::g17::hazard::PUBLICATION_BARRIERS],
+    fragment_types: [u8; FRAGMENT_BARRIERS + 1],
 }
 
 /// The last fragment kick published on any pair, and the last one of a render with an API task
@@ -728,6 +732,23 @@ impl CrossPairOrder {
     }
 }
 
+/// Fragment dependency classes of a kick: one per fragment barrier, then the implicit parent's
+/// and the ancestor's.
+const FRAGMENT_TYPES: usize = FRAGMENT_BARRIERS + 2;
+
+/// The fragment kick's dependency classes and how many of them it names: the barriers' classes
+/// and the implicit parent's, then the ancestor's class 1 (written even without an ancestor).
+fn fragment_dependency_types(
+    barriers: &RenderBarriers,
+    ancestor: bool,
+) -> ([u8; FRAGMENT_TYPES], usize) {
+    let count = barriers.fragment_count;
+    let mut types = [0u8; FRAGMENT_TYPES];
+    types[..count + 1].copy_from_slice(&barriers.fragment_types[..count + 1]);
+    types[count + 1] = 1;
+    (types, count + 1 + usize::from(ancestor))
+}
+
 fn render_barriers(
     fragment_stage: bool,
     stage_prefixes: bool,
@@ -738,10 +759,10 @@ fn render_barriers(
     let fragment_stage = fragment_stage || stage_prefixes;
     let mut tiling_barriers = [KickDependency::ZERO; 5];
     let mut tiling_count = 0;
-    let mut fragment_barriers = [own_tiling; 4 + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut fragment_barriers = [own_tiling; FRAGMENT_BARRIERS];
     let mut fragment_count = 1;
     let mut tiling_types = [1; 6];
-    let mut fragment_types = [3; 5 + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut fragment_types = [3; FRAGMENT_BARRIERS + 1];
     fragment_types[0] = 1;
     for dependency in &dependencies.render_tiling[..dependencies.render_tiling_count] {
         tiling_barriers[tiling_count] = *dependency;
@@ -1062,11 +1083,8 @@ impl Pair {
         } else {
             None
         };
-        let mut fragment_types = [0u8; 5 + crate::g17::hazard::PUBLICATION_BARRIERS];
-        fragment_types[..barriers.fragment_count + 1]
-            .copy_from_slice(&barriers.fragment_types[..barriers.fragment_count + 1]);
-        fragment_types[barriers.fragment_count + 1] = 1;
-        let fragment_typed = barriers.fragment_count + 1 + usize::from(ancestor.is_some());
+        let (fragment_types, fragment_typed) =
+            fragment_dependency_types(&barriers, ancestor.is_some());
         let barrier_types = [
             &barriers.tiling_types[..barriers.tiling_count + 1],
             &fragment_types[..fragment_typed],
@@ -3384,6 +3402,45 @@ impl Pair {
 pub(crate) fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
     let fragment = usize::from(qids[1]);
     masks[fragment / 64] & (1u64 << (fragment % 64)) != 0
+}
+
+#[kunit_tests(asahi_g17_render_barrier_types)]
+mod barrier_type_tests {
+    use super::*;
+
+    fn barriers(fragment_count: usize) -> RenderBarriers {
+        let mut fragment_types = [3; FRAGMENT_BARRIERS + 1];
+        fragment_types[0] = 1;
+        RenderBarriers {
+            tiling: [KickDependency::ZERO; 5],
+            tiling_count: 0,
+            fragment: [KickDependency::ZERO; FRAGMENT_BARRIERS],
+            fragment_count,
+            tiling_types: [1; 6],
+            fragment_types,
+        }
+    }
+
+    #[test]
+    fn a_lone_pass_names_its_parent_and_ancestor() {
+        let (types, typed) = fragment_dependency_types(&barriers(1), true);
+        assert_eq!(&types[..typed], &[1, 3, 1]);
+        let (types, typed) = fragment_dependency_types(&barriers(1), false);
+        assert_eq!(&types[..typed], &[1, 3]);
+    }
+
+    #[test]
+    fn a_full_barrier_list_keeps_room_for_parent_and_ancestor() {
+        // Own tiling, two renders, a compute completion and every publication hazard: the most
+        // `render_barriers` can name. The parent and ancestor classes used to overrun here.
+        let full = barriers(4 + crate::g17::hazard::PUBLICATION_BARRIERS);
+        let (types, typed) = fragment_dependency_types(&full, true);
+        assert_eq!(typed, full.fragment.len() + 2);
+        assert_eq!(types[typed - 2], 3);
+        assert_eq!(types[typed - 1], 1);
+        let (_, typed) = fragment_dependency_types(&full, false);
+        assert_eq!(typed, full.fragment.len() + 1);
+    }
 }
 
 #[kunit_tests(asahi_g17_render_cross_pair_order)]
