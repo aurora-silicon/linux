@@ -125,6 +125,10 @@ module_param(t8122_quiet, bool, 0600);
 MODULE_PARM_DESC(t8122_quiet,
 		 "J613 trial: mask the EL1 timers and stop the core PMU before each core's last WFI, as T8142 does");
 
+static unsigned int t8122_post_ms;
+module_param(t8122_post_ms, uint, 0600);
+MODULE_PARM_DESC(t8122_post_ms,
+		 "J613 trial DIAGNOSTIC: the boot core notes the sleep engine's state this many ms after the commit (and 4x later), then takes its WFI (0 = off)");
 static bool t8122_dry_regs;
 module_param(t8122_dry_regs, bool, 0600);
 MODULE_PARM_DESC(t8122_dry_regs,
@@ -1069,6 +1073,47 @@ static void t8122_sleep_pre_commit(struct apple_sleep *s)
 		t8122_dc_puts(" HOLD before commit\n");
 }
 
+/*
+ * apple_sleep.t8122_post_ms: with the other cores in their deep WFI, what the engine did by
+ * then, at +16 (needs a 32-byte notes cell): 0x7c, then per sample the commit word, both
+ * clusters' control words (bits 7:0 and 15:8), both power gates (bits 31:24) and the first
+ * wake word with an armed source pending (0xff none); the second sample 4x later, 0x7d last.
+ */
+static void t8122_post_sample(struct apple_sleep *s, u8 at)
+{
+	u32 e = readl(s->cluster + T8122_CLUSTER_E), p = readl(s->cluster + T8122_CLUSTER_P);
+	u8 wake = 0xff;
+	unsigned int i;
+
+	for (i = 0; s->wake && i < s->soc->wake_words; i++)
+		if (readl(s->wake + s->soc->wake_status + 4 * i) & s->wake_armed[i]) {
+			wake = i;
+			break;
+		}
+	sleep_note_at(s, at, readl(s->commit));
+	sleep_note_at(s, at + 1, e);
+	sleep_note_at(s, at + 2, e >> 8);
+	sleep_note_at(s, at + 3, p);
+	sleep_note_at(s, at + 4, p >> 8);
+	sleep_note_at(s, at + 5, readl(s->pwrgate + T8122_PWRGATE_E) >> 24);
+	sleep_note_at(s, at + 6, readl(s->pwrgate + T8122_PWRGATE_P) >> 24);
+	sleep_note_at(s, at + 7, wake);
+}
+
+static void t8122_sleep_post_release(struct apple_sleep *s)
+{
+	unsigned int ms = READ_ONCE(t8122_post_ms);
+
+	if (!ms)
+		return;
+	mdelay(ms);
+	sleep_note_at(s, 16, 0x7c);
+	t8122_post_sample(s, 17);
+	mdelay(3 * ms);
+	t8122_post_sample(s, 25);
+	sleep_note_at(s, 31, 0x7d);
+}
+
 static void t8122_sleep_post_timer(struct apple_sleep *s)
 {
 	t8122_dc_putc('C');
@@ -1161,6 +1206,7 @@ static const struct apple_sleep_ops t8122_sleep_ops = {
 	.commit_regs = t8122_sleep_commit_regs,
 	.pre_commit = t8122_sleep_pre_commit,
 	.post_timer = t8122_sleep_post_timer,
+	.post_release = t8122_sleep_post_release,
 	.wake = t8122_sleep_wake,
 	.finish = t8122_sleep_finish,
 	.cpu_prepare = t8122_sleep_cpu_prepare,
