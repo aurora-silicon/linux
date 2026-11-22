@@ -356,7 +356,8 @@ impl Config {
     pub(crate) fn log_ready(&mut self, dev: &driver::AsahiDrmDevice) -> Result {
         if self.profile.extended() {
             let ready = self.objects[RUNTIME_FLAGS].read_u32(0x14)?;
-            let consumed = self.objects[CONTROL_REGION].read_u32(self.control_consumed())?;
+            let consumed_at = self.control_consumed();
+            let consumed = self.objects[CONTROL_REGION].read_u32(consumed_at)?;
             dev_info!(dev.as_ref(), "M3: extended firmware ready={} control-generation={}/{}\n",
                 ready, consumed, self.control_generation);
             return Ok(());
@@ -461,7 +462,8 @@ impl Config {
         let cursor = format::idle_cursor(cursors).map_err(|error| {
             if error == init::Error::Bounds { EIO } else { EBUSY }
         })?;
-        let consumed = self.objects[CONTROL_REGION].read_u32(self.control_consumed())?;
+        let consumed_at = self.control_consumed();
+            let consumed = self.objects[CONTROL_REGION].read_u32(consumed_at)?;
         let generation = action.generation(self.control_generation, consumed).map_err(|_| EOVERFLOW)?;
         let mut record = [0; format::CONTROL_BYTES];
         action.encode(&mut record).map_err(|_| EINVAL)?;

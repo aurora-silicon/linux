@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 use core::{mem::ManuallyDrop, sync::atomic::Ordering};
-use kernel::{device::Core, platform, prelude::*, soc::apple::rtkit, sync::Arc,
+use kernel::{device::Core, platform, prelude::*, sync::Arc,
     time::{Instant, Monotonic, Delta, delay::{fsleep, udelay}}};
 use crate::{driver, mmu, m3::m3_device::Device, m3::m3_config::Config, m3::m3_rtkit};
 
