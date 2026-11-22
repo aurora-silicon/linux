@@ -50,6 +50,9 @@ impl Image {
 pub(crate) struct Abi26B123 {
     /// Size of the host crash copy buffer (the boot loader's `apple,coredump-copy-buffer`).
     pub(crate) crash_copy_bytes: u32,
+    /// The FastDie temperature target in degrees C (the boot loader's `apple,fast-die0-target`,
+    /// the machine ADT's `gpu-fast-die0-target`).
+    pub(crate) fast_die_target_c: u32,
 }
 
 pub(crate) struct PowerImages {
@@ -455,8 +458,11 @@ impl PowerImages {
             }
             Ok(out)
         }
+        let release_cc = pwr.fast_die0_release_temp.checked_mul(100).ok_or(EOVERFLOW)?;
+        let target_cc = abi.fast_die_target_c.checked_mul(100).ok_or(EOVERFLOW)?;
         if abi.crash_copy_bytes == 0 || abi.crash_copy_bytes & 0xfff != 0
             || abi.crash_copy_bytes > 0x10_0000
+            || target_cc <= release_cc
             || io_records.len() != SLOTS * RECORD_BYTES
         {
             return Err(EINVAL);
@@ -478,14 +484,30 @@ impl PowerImages {
         for at in [0x9c, 0xa0, 0xa4, 0xa8] {
             performance.word(at, 1)?;
         }
-        let globals = reloc(&globals.0, &[(0, 0x38, 0), (0x38, 0xe48, 4)], 0xe4c)?;
+        let mut globals = reloc(&globals.0, &[(0, 0x38, 0), (0x38, 0xe48, 4)], 0xe4c)?;
+        // The Globals and performance-object words macOS 27.2 sets in this InitData family that
+        // no 26.6.2 word carries; a performance word the 26.6.2 build already fills keeps its
+        // value.
+        for (at, value) in [(0x38, 1), (0x7f0, 1), (0x9dc, 50), (0xe0c, 250)] {
+            globals.word(at, value)?;
+        }
+        for (at, value) in [(0x44, 12), (0x84, 1), (0x2b74, 50), (0x2f34, 1), (0x6ac8, 1)] {
+            if performance.0[at..at + 4] == [0; 4] {
+                performance.word(at, value)?;
+            }
+        }
         let mut power = reloc(&power.0, &[(0, 0x1b0, 0)], 0x698)?;
+        // The FastDie limiter's target and release temperatures (centi-degrees C) come from the
+        // machine: the target from its ADT, the release from the device tree's
+        // apple,fast-die0-release-temp as for every G15 part.
+        power.word(0xc8, target_cc)?;
+        power.word(0xcc, release_cc)?;
         // The DPE temperature alarm has no machine-provided policy (no DT/ADT thresholds,
         // hysteresis or retry interval), so it stays off: its service floor is a
         // performance-state index, and the DT state count lies above every state, so the alarm
         // is never armed. Both the published power image and the performance object's cached
         // copy carry the floor.
-        let floor: u32 = pwr.perf_states.len().try_into()?;
+        let floor = u32::try_from(pwr.perf_states.len()).map_err(|_| EINVAL)?;
         power.word(0x4f8, floor)?;
         performance.word(0x62b4, floor)?;
         Ok(Self {
