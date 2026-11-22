@@ -1855,6 +1855,8 @@ static void __init gate_describe(void)
  * alone. apple_t8122_display.dcpext=0 keeps them disabled too.
  */
 static bool gate_t8122_dcpext_requested __initdata = true;
+/* The changeset that enabled the dcpext; only the KUnit test reverts it. */
+static struct of_changeset *gate_t8122_dcpext_cs __initdata;
 
 static int __init gate_t8122_dcpext_setup(char *arg)
 {
@@ -1930,7 +1932,8 @@ static int __init gate_t8122_dcpext_alias(struct of_changeset *cs,
 	panel_dart = dcp ? of_parse_phandle(dcp, "iommus", 0) : NULL;
 	of_node_put(dcp);
 	window = panel_dart ? of_find_property(panel_dart, "apple,dma-range", NULL) : NULL;
-	if (!window || !window->length) {
+	/* One window: its start and its size, as the DART driver reads it. */
+	if (!window || window->length != 2 * sizeof(u64)) {
 		of_node_put(panel_dart);
 		return -ENODEV;
 	}
@@ -1950,6 +1953,10 @@ static int __init gate_t8122_dcpext_alias(struct of_changeset *cs,
 		prop->length = window->length;
 		prop->value = value;
 		ret = of_changeset_update_property(cs, targets[i], prop);
+		if (ret) {
+			kfree(prop);
+			kfree(value);
+		}
 	}
 	of_node_put(panel_dart);
 	return ret;
@@ -2089,6 +2096,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 		gate_ext_refuse(np, "the gate could not enable it");
 		goto put;
 	}
+	gate_t8122_dcpext_cs = cs;
 	gate_info("enabled %pOF with its Type-C routes, DARTs, mailbox, %d display crossbar(s) with ATC common power kept on, display DART %pOF in the display subsystem, CPU power floor and PMP DISPEXT request; started by the display driver\n",
 		  np, nxbar, disp_dart);
 put:
