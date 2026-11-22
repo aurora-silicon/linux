@@ -38,12 +38,14 @@ use kernel::{
     bindings, device,
     io::Io,
     prelude::*,
-    sync::Arc,
     time::{delay::fsleep, Delta, Instant, Monotonic},
 };
+#[cfg(CONFIG_DRM_ASAHI_G15)]
+use kernel::sync::Arc;
 
 use super::hw;
 use super::regs::{mb, rmb, wmb, Mapping};
+#[cfg(CONFIG_DRM_ASAHI_G15)]
 use crate::driver::AsahiDrmDevice as AsahiDevice;
 use crate::{mmu, pgtable};
 
@@ -69,6 +71,7 @@ const fn indices(va: u64) -> [usize; 3] {
 }
 
 /// Creates the adopted UAT over the ADT regions (step 2 above).
+#[cfg(CONFIG_DRM_ASAHI_G15)]
 pub(crate) fn adopt(
     dev: &AsahiDevice,
     cfg: &'static super::Config,
@@ -201,6 +204,7 @@ pub(crate) struct Window {
 
 impl Window {
     /// Maps the UAT handoff regions ([`Mapping::region`]).
+    #[cfg(CONFIG_DRM_ASAHI_G15)]
     pub(crate) fn new(adt: &super::adt::GpuAdt) -> Result<Self> {
         Self::from_regions(adt.handoff.start, adt.ttbs.start, adt.tables.start, adt.shared_l2.start)
     }
@@ -291,9 +295,15 @@ impl Window {
     /// The PPL exchange and the exclusive startup epoch: host window and TTBAT context 0 (step 3
     /// above).
     pub(crate) fn bootstrap(&mut self, dev: &device::Device, uat: &mmu::Uat) -> Result {
+        self.bootstrap_with(dev, uat, hw::PPL_MAGIC)
+    }
+
+    /// [`Self::bootstrap`] with the PPL magic version the admitted firmware exchanges
+    /// ([`hw::PPL_MAGIC`] up to 26.6.2, [`hw::PPL_MAGIC_V3`] on 27.2).
+    pub(crate) fn bootstrap_with(&mut self, dev: &device::Device, uat: &mmu::Uat, ppl: u64) -> Result {
         let h = self.handoff.io();
         // AP side of the PPL exchange; never overwrite firmware interest/magic.
-        h.try_write64(hw::PPL_MAGIC, 0x00)?;
+        h.try_write64(ppl, 0x00)?;
         h.try_write32(0xffffffff, 0x18)?;
         for i in 0..=64 {
             for w in 0..3 {
@@ -306,12 +316,12 @@ impl Window {
         let start = Instant::<Monotonic>::now();
         loop {
             let magic = h.try_read64(0x08)?;
-            if magic == hw::PPL_MAGIC {
+            if magic == ppl {
                 break;
             }
             if start.elapsed() > Delta::from_millis(1000) {
                 let magic = h.try_read64(0x08)?;
-                if magic == hw::PPL_MAGIC {
+                if magic == ppl {
                     break;
                 }
                 dev_err!(dev, "PPL firmware magic missing: {:#x}\n", magic);
