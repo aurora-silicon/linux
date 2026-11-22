@@ -57,17 +57,6 @@ unsafe extern "C" fn diag_get(buf: *mut core::ffi::c_char,
     let bytes = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), 512) };
     let mut out = Output { bytes: &mut bytes[..], used: 0 };
     let _ = writeln!(out, "{:#x}", DIAG_KNOBS.load(Ordering::Relaxed));
-    // Firmware DATA power bookkeeping (RAM, not MMIO; bounded single loads):
-    // 124ba0 power-up count, 1771f8 power state (2 on, 4 stage-1 idle),
-    // 177838 idle-off policy (RegionC+0x30 copy), 128a68 keep-on bits.
-    for (name, link) in [("powerups", 0xffff_fc00_0012_4ba0u64), ("state", 0xffff_fc00_0017_71f8),
-        ("idleoff", 0xffff_fc00_0017_7838), ("keepon", 0xffff_fc00_0012_8a68)] {
-        let value = crate::g18::compat::g17p::LiveFirmwareU64Probe::new(
-            crate::g18::compat::g17p::g17p_gfx_link_to_physical(link))
-            .and_then(|probe| probe.observe_mask(u64::MAX, 1))
-            .map(|sample| sample.first);
-        let _ = writeln!(out, "{} {:x?}", name, value);
-    }
     out.used as core::ffi::c_int
 }
 static DIAG_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {

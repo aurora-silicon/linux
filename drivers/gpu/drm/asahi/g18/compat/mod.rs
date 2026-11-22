@@ -7,5 +7,4 @@
 
 pub(crate) mod host_path;
 pub(crate) mod timing_buffer;
-#[allow(dead_code)]
 pub(crate) mod g17p;
