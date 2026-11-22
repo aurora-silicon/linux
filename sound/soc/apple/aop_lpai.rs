@@ -407,16 +407,35 @@ pub(crate) fn parse_ring_report(report: &[u8], frame_bytes: usize) -> Option<(u6
 pub(crate) enum RingStep {
     /// The first report after a start: take the position without copying.
     Start,
-    /// The producer stepped back or lapped the consumer: samples are lost.
+    /// The producer stepped back, lapped the consumer, or announced at least
+    /// a whole ALSA buffer at once: samples are lost.
     Lost,
     Copy(usize),
 }
 
-pub(crate) fn ring_step(copied: Option<u64>, absolute: u64, ring_bytes: usize) -> RingStep {
+/// Whether `len` new bytes can be delivered into an ALSA buffer of
+/// `buffer_bytes` without overwriting bytes of the same delivery.  A whole
+/// buffer or more cannot: the pointer would wrap and the core would never
+/// see the lost periods.
+pub(crate) fn fits_buffer(len: usize, buffer_bytes: usize) -> bool {
+    len < buffer_bytes
+}
+
+pub(crate) fn ring_step(
+    copied: Option<u64>,
+    absolute: u64,
+    ring_bytes: usize,
+    buffer_bytes: usize,
+) -> RingStep {
     match copied {
         None => RingStep::Start,
         Some(c) if absolute >= c && ((absolute - c) as usize) < ring_bytes => {
-            RingStep::Copy((absolute - c) as usize)
+            let len = (absolute - c) as usize;
+            if fits_buffer(len, buffer_bytes) {
+                RingStep::Copy(len)
+            } else {
+                RingStep::Lost
+            }
         }
         Some(_) => RingStep::Lost,
     }
@@ -828,7 +847,7 @@ impl LpaiCapture {
         if !self.running.load(Relaxed) || st.substream.is_null() || st.buffer_bytes == 0 {
             return Ok(());
         }
-        let len = match ring_step(st.copied, absolute, ring_bytes) {
+        let len = match ring_step(st.copied, absolute, ring_bytes, st.buffer_bytes) {
             RingStep::Start => {
                 st.copied = Some(absolute);
                 return Ok(());
@@ -839,10 +858,11 @@ impl LpaiCapture {
                 if self.warn_once(class) {
                     dev_warn!(
                         self.dev,
-                        "lpai ring producer at {} with {} copied (ring {} bytes): overrun\n",
+                        "lpai ring producer at {} with {} copied (ring {}, buffer {} bytes): overrun\n",
                         absolute,
                         c,
-                        ring_bytes
+                        ring_bytes,
+                        st.buffer_bytes
                     );
                 }
                 Self::overrun(&st);
@@ -936,7 +956,7 @@ impl ReportListener for LpaiCapture {
             Continuity::Copy { skip } => skip,
         };
         let samples = &report[span.offset + skip..span.offset + span.len];
-        if samples.len() >= st.buffer_bytes {
+        if !fits_buffer(samples.len(), st.buffer_bytes) {
             if self.warn_once(WARN_LOST) {
                 dev_warn!(self.dev, "lpai report larger than the ALSA buffer: overrun\n");
             }
@@ -1197,11 +1217,24 @@ mod tests {
 
     #[test]
     fn the_ring_consumer_starts_at_the_producer_and_reports_loss() {
-        assert_eq!(ring_step(None, 38400, 768000), RingStep::Start);
-        assert_eq!(ring_step(Some(38400), 76800, 768000), RingStep::Copy(38400));
-        assert_eq!(ring_step(Some(76800), 38400, 768000), RingStep::Lost);
-        assert_eq!(ring_step(Some(0), 768000, 768000), RingStep::Lost);
-        assert_eq!(ring_step(Some(0), 767988, 768000), RingStep::Copy(767988));
+        let buf = 768000;
+        assert_eq!(ring_step(None, 38400, 768000, buf), RingStep::Start);
+        assert_eq!(ring_step(Some(38400), 76800, 768000, buf), RingStep::Copy(38400));
+        assert_eq!(ring_step(Some(76800), 38400, 768000, buf), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 768000, 768000, buf), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 767988, 768000, buf), RingStep::Copy(767988));
+    }
+
+    #[test]
+    fn a_ring_report_of_a_whole_alsa_buffer_is_an_overrun() {
+        // A 20 ms buffer at 16 kHz, 12-byte frames, against the 768000-byte ring.
+        let buf = 3840;
+        assert_eq!(ring_step(Some(0), 3828, 768000, buf), RingStep::Copy(3828));
+        assert_eq!(ring_step(Some(0), 3840, 768000, buf), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 38400, 768000, buf), RingStep::Lost);
+        assert_eq!(ring_step(None, 38400, 768000, buf), RingStep::Start);
+        assert!(fits_buffer(buf - 1, buf));
+        assert!(!fits_buffer(buf, buf));
     }
 
     #[test]
