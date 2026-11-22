@@ -186,6 +186,52 @@ static M3_GLOBALS_DEBUG_OFF: AtomicU64 = AtomicU64::new(0);
 m3_param!("m3_globals_debug_off",M3_GLOBALS_DEBUG_OFF,parse_render_stamp_coalesce);
 pub(crate) fn globals_debug_off()->bool {M3_GLOBALS_DEBUG_OFF.load(Ordering::Relaxed)==1}
 
+/// LAB ONLY (J615-GPU3 T2, never upstream): G15G firmware-27.2 start variants (bit mask).
+/// 0x1 stage nothing on device control before the InitData doorbell (macOS 27.2 / G14 + G16 27.2);
+/// 0x2 pre-encode the two idle-policy records, publish keep-powered after READY;
+/// 0x4 the boot compute queue (timestamp queue at +0x10) named by compute ring entry 0;
+/// 0x8 poison every all-zero Runtime qword with a unique unmapped VA (FAR names the field);
+/// 0x10 poison every all-zero root qword the same way.
+static M3_LAB272: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272", M3_LAB272, parse_u64);
+pub(crate) fn lab272() -> u64 { M3_LAB272.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU3 T2c): `(tag << 16) | offset`: point that qword (tag 1 Runtime, 2 root) at a
+/// zeroed 0x4000 decoy object (mode bit 0x40 poisons the decoy's qwords with tag 3).
+static M3_LAB272_DECOY: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272_decoy", M3_LAB272_DECOY, parse_u64);
+pub(crate) fn lab272_decoy() -> u64 { M3_LAB272_DECOY.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU-DIFF T6): the G16 26B123 boot pair's opcodes: bits 0..7 = first record
+/// (0 = 0x35, djdev/g16-272 V26B123 IMPORT_GLOBALS), bits 8..15 = second record (0 = 0x0a START),
+/// bit 16 = post only the second record.
+static M3_LAB272_OPS: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272_ops", M3_LAB272_OPS, parse_u64);
+pub(crate) fn lab272_ops() -> u64 { M3_LAB272_OPS.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU-DIFF T6g): PA of the T8122 AON PTD block (from this Mac's ADT) to map RO at
+/// 27.2 register-map position 15 with mode bit 0x400_0000_0000; bits 0..11 of the value are 0.
+static M3_LAB272_PTD: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272_ptd", M3_LAB272_PTD, parse_u64);
+pub(crate) fn lab272_ptd() -> u64 { M3_LAB272_PTD.load(Ordering::Relaxed) }
+static M3_LAB272_PTD_BYTES: AtomicU64 = AtomicU64::new(0x24000);
+m3_param!("m3_lab272_ptd_bytes", M3_LAB272_PTD_BYTES, parse_u64);
+pub(crate) fn lab272_ptd_bytes() -> u64 { M3_LAB272_PTD_BYTES.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU-PWR4 T7p): nonzero = after READY continue to device registration (as G16
+/// 27.2: no Register/Idle controls after the boot pair) instead of the T2/T7 observation + LAB STOP.
+static M3_LAB272_GO: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272_go", M3_LAB272_GO, parse_u64);
+pub(crate) fn lab272_go() -> u64 { M3_LAB272_GO.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU-PWR5 T7r): nonzero = set the DPE alarm service floor (P +0x62b4 / C +0x4f8,
+/// a performance-state index) to the DT perf-state count, so no state is at or above it.
+static M3_LAB272_FLOOR: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272_floor", M3_LAB272_FLOOR, parse_u64);
+pub(crate) fn lab272_floor() -> u64 { M3_LAB272_FLOOR.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU-PWR6 T7t): nonzero = the lab 27.2 image gets every running state's own DT
+/// values (DVFS) instead of the lowest state's values.
+static M3_LAB272_DVFS: AtomicU64 = AtomicU64::new(0);
+m3_param!("m3_lab272_dvfs", M3_LAB272_DVFS, parse_u64);
+pub(crate) fn lab272_dvfs() -> u64 { M3_LAB272_DVFS.load(Ordering::Relaxed) }
+/// LAB ONLY (J615-GPU3 T2e): firmware VA of the 0x8000 host log buffer (0 = none).
+pub(crate) static LAB_LOGBUF_VA: AtomicU64 = AtomicU64::new(0);
+
 /// T6030-only request while work is pending or active. Zero leaves firmware
 /// performance selection unchanged; three requests the top published state.
 static M3_CONSISTENT_PERF: AtomicU64 = AtomicU64::new(0);

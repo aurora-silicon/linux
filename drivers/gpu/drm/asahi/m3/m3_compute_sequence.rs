@@ -101,10 +101,12 @@ impl Sequence {
         let pairs = self.command.at(0x834, 16)?;
         let end_pair = self.command.at(0x83c, 8)?;
         let pool_pointer = self.command.at(0x86a, 8)?;
-        let status = self.command.at(0x8ac, 4)?;
-        let time_aux = self.command.at(0x89c, 8)?;
+        // LAB U1: 26B123 moves completion/aux/target +7 behind the u64 generation.
+        let d = if super::m3_profile::lab_records26() { 7 } else { 0 };
+        let status = self.command.at(0x8ac + d, 4)?;
+        let time_aux = self.command.at(0x89c + d, 8)?;
         let elapsed = self.command.at(0x7dc, 8)?;
-        let tail = self.command.at(0x88c, 8)?;
+        let tail = self.command.at(0x88c + d, 8)?;
         let activity = self.stats.at(0, 8)?;
         let bytes = output.get_mut(..STORAGE).ok_or(Error::Size)?;
         bytes.fill(0);
@@ -190,5 +192,22 @@ mod extended_tests {
                 super::super::m3_pool_layout::GpuRegion::new(0x6000_0000, 0x20000).unwrap(), 0, &mut output).is_err());
             assert_eq!(output, [0xa5; STORAGE]);
         }
+    }
+    #[test] fn u1_retirement_pointers_move_seven_bytes_on_26b123() {
+        if !super::super::m3_profile::u1_test_enable(0x4000_0000) { return; }
+        let mut s = fixture();
+        s.command = Region::new(s.command.at(0, 1).unwrap(), 0x8e0).unwrap();
+        let mut output = [0xa5; STORAGE + 8];
+        s.encode_extended(command::GpuVa::new(0x5000_0000).unwrap(),
+            super::super::m3_pool_layout::GpuRegion::new(0x6000_0000, 0x20000).unwrap(), 7, &mut output).unwrap();
+        let base = s.command.at(0, 1).unwrap();
+        assert_eq!(ptr(&output, 0x1a8), base + 0x8b3);
+        assert_eq!(ptr(&output, 0x1bc + 0x2c), base + 0x8a3);
+        assert_eq!(ptr(&output, 0x20c + 0x2c), base + 0x8a3);
+        assert_eq!(ptr(&output, 0x1bc + 0x34), base + 0x7dc);
+        let tail = (0..STORAGE - 8).filter(|&at| ptr(&output, at) == base + 0x893).count();
+        let old = (0..STORAGE - 8).filter(|&at| ptr(&output, at) == base + 0x88c).count();
+        assert!(tail >= 1 && old == 0, "completion pointer: {} at +0x893, {} at +0x88c", tail, old);
+        super::super::m3_profile::u1_test_enable(0);
     }
 }

@@ -75,6 +75,21 @@ pub(crate) static T8122_IMAGES_26: [KnownImage; 1] = [KnownImage {
     initdata_magic: Some(0x0c89_c357_8392_04b8),
 }];
 
+/// LAB ONLY (J615-GPU2 T1): the T8122 C0 image macOS 27.2 iBoot loads, measured on the J615
+/// (traces/gpu/20261121-j615-g15g-272-fw-identity: GKTS/ECAP-normalized TEXT, stable on 3 boots),
+/// with the 27.2 G15G root word (t-6637).
+pub(crate) static T8122_IMAGES_27: [KnownImage; 1] = [KnownImage {
+    name: "T8122 C0 firmware-compat 27.2 (LAB trial)",
+    uuid: None,
+    stkg_sha256: Some([
+        0x74, 0x06, 0xa5, 0x68, 0x34, 0x28, 0x37, 0xa7,
+        0x9f, 0x22, 0xc0, 0x3f, 0x7d, 0x45, 0x7f, 0x9f,
+        0x9d, 0x3e, 0x08, 0x8c, 0x4b, 0x78, 0xd7, 0x83,
+        0xe2, 0xdc, 0xad, 0x76, 0x71, 0x6f, 0x16, 0xf5,
+    ]),
+    initdata_magic: Some(0x0c8a_836f_0394_04b8),
+}];
+
 /// The same T8122 image for the start experiment (`t8122_start`, only with
 /// `asahi.t8122_start=1`), where `asahi.t8122_initdata_version` may replace the version.
 pub(crate) static KNOWN_IMAGES_T8122_EXPERIMENT: [KnownImage; 1] = [KnownImage {
@@ -176,6 +191,19 @@ pub(crate) static T8122_LAYOUT_26: Layout = Layout {
     version: "RTKit-3255.160.4.release",
 };
 
+/// LAB ONLY (J615-GPU2 T1): T8122 C0 firmware-compat 27.2 as iBoot loads it (three segments;
+/// fw-data = DATA 0xb4000 + DATA_SHARED_RO 0x8000), measured on the J615.
+pub(crate) static T8122_LAYOUT_27: Layout = Layout {
+    text_size: 0x64000,
+    data_size: 0xbc000,
+    vas: [0xffff_fc00_0000_0000, 0xffff_fc00_0006_4000],
+    entropy_tag_offset: 397152,
+    entropy_tag: *b"GKTS\x08\x00\x00\x00",
+    extra_boot_value: Some((397379, *b"ECAP\x08\x00\x00\x00")),
+    boot_table: Some((397152, 561)),
+    version: "RTKit-3514.41.1.release",
+};
+
 fn normalize_boot_entropy(layout: &Layout, text: &mut [u8]) -> bool {
     if text.len() != layout.text_size as usize {
         return false;
@@ -237,7 +265,7 @@ pub(crate) struct Firmware {
 
 impl Firmware {
     pub(crate) fn profile(&self) -> super::m3_profile::Profile {
-        if core::ptr::eq(self.layout, &T8122_LAYOUT_26) {
+        if core::ptr::eq(self.layout, &T8122_LAYOUT_26) || core::ptr::eq(self.layout, &T8122_LAYOUT_27) {
             super::m3_profile::Profile::Extended
         } else {
             super::m3_profile::Profile::Legacy
@@ -298,6 +326,28 @@ impl Firmware {
         crate::m3::agx_memory::publish();
         Ok(())
     }
+    /// LAB ONLY (J615-GPU-PWR T7): read-only u32 snapshot of the loaded firmware DATA (the
+    /// fw-data reservation, the same no-map region publish_io_table maps). Never writes.
+    pub(crate) fn lab_fwdata_snapshot(
+        &self,
+        pdev: &kernel::platform::Device<kernel::device::Core<'_>>,
+    ) -> kernel::error::Result<kernel::alloc::VVec<u32>> {
+        use kernel::{c_str, io::mem::{Mem, MemFlag}, prelude::*};
+        let data = self.resources.regions[5];
+        let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
+        let resource = agx_resources::reserved_resource(&node, c_str!("fw-data"))?;
+        if resource.start() != data.base || resource.size() != data.size { return Err(EINVAL); }
+        // SAFETY: the admitted no-map reservation stays firmware-owned; read-only volatile loads.
+        let mapping = unsafe { Mem::try_new(resource, MemFlag::WC.into()) }?;
+        let words = mapping.size() / 4;
+        let mut out = kernel::alloc::VVec::with_capacity(words, GFP_KERNEL)?;
+        for i in 0..words {
+            // SAFETY: i * 4 + 4 <= mapping.size().
+            let w = unsafe { mapping.ptr().add(i * 4).cast::<u32>().read_volatile() };
+            out.push(w, GFP_KERNEL)?;
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(not(test))]
@@ -316,7 +366,8 @@ pub(crate) fn identify_loaded(
     let extended=crate::m3::t8122_start::is_t8122(soc)
         && crate::m3::t8122_admission::loaded_profile(pdev)?==super::m3_profile::Profile::Extended;
     if extended && experiment.is_some() {return Err(EINVAL);}
-    let layout = if extended {&T8122_LAYOUT_26} else {soc.firmware.ok_or(ENODEV)?};
+    let lab27 = extended && super::m3_profile::lab_v27();
+    let layout = if lab27 {&T8122_LAYOUT_27} else if extended {&T8122_LAYOUT_26} else {soc.firmware.ok_or(ENODEV)?};
     if !Firmware::matching_layout(layout, &resources) {
         dev_err!(pdev.as_ref(), "M3 {}: unsupported firmware segment layout\n", soc.gpu_name);
         return Err(ENODEV);
@@ -340,6 +391,7 @@ pub(crate) fn identify_loaded(
     // The T8122 start experiment identifies the same image, with its own InitData version.
     let images = match experiment {
         Some(_) => &KNOWN_IMAGES_T8122_EXPERIMENT[..],
+        None if lab27 => &T8122_IMAGES_27[..],
         None if extended => &T8122_IMAGES_26[..],
         None => soc.images,
     };

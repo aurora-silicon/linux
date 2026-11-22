@@ -152,9 +152,12 @@ impl PowerImages {
         main.word(0xfc0, 10)?;
         main.word(0xfc4, 8)?;
         main.word(0x1cd8, 8)?;
+        // LAB ONLY (J615-GPU2 T1g): every running state takes the lowest running state's values.
+        let lab_low = super::m3_profile::lab_v27() && super::m3_params::lab272_dvfs() == 0;
         for state in 0..9 {
-            let primary = table.primary[state] as usize;
-            let secondary = second[state] as usize;
+            let source = if lab_low { if state == 0 { 0 } else { 1 } } else { state };
+            let primary = table.primary[source] as usize;
+            let secondary = second[source] as usize;
             let item = &pwr.perf_states[primary];
             let auxiliary = &pwr.perf_states[secondary];
             if item.volt_mv.len() != 1
@@ -403,6 +406,56 @@ impl PowerImages {
         performance.word(0x3b58, 0x4b48)?;
         performance.word(0x3b60, 1)?;
         performance.word(0x62a8, 1)?;
+        if super::m3_profile::lab_v27() {
+            // LAB ONLY (J615-GPU2 T1g, never upstream): the 26.6.2 images moved to the 27.2
+            // positions by the 25G83 -> 26B123 runs of djdev/g16-272-wip (g16/fw/initdata.rs
+            // V26B123; the same InitData family as the T8122 Extended profile). Bytes outside
+            // the runs stay zero. Every running state carries the lowest state's values (above),
+            // no MMIO is mapped (unique unmapped slot VAs) and no PMP runs.
+            fn reloc(src: &[u8], runs: &[(usize, usize, usize)], size: usize) -> Result<KVec<u8>> {
+                let mut out = Image::new(size)?;
+                for &(start, end, delta) in runs {
+                    out.0.get_mut(start + delta..end + delta).ok_or(ERANGE)?
+                        .copy_from_slice(src.get(start..end).ok_or(ERANGE)?);
+                }
+                Ok(out.0)
+            }
+            let mut hardware = reloc(&main.0, &[(0, 0x640, 0), (0xe88, 0xe90, 0x118),
+                (0xe90, 0xebc, 0x120), (0xec0, 0x25b4, 0x11c), (0x2600, 0x263c, 0x120),
+                (0x263c, 0x2658, 0x124)], 0x2788)?;
+            hardware[0x640..0xe88].copy_from_slice(io_records);
+            for slot in super::m3_mmio_26::SLOTS..60 {
+                let at = 0x640 + slot * super::m3_mmio_26::RECORD_BYTES;
+                hardware[at + 8..at + 16].copy_from_slice(&super::m3_mmio_26::lab_slot_va(slot).to_le_bytes());
+                hardware[at + 16..at + 20].copy_from_slice(&0x4000u32.to_le_bytes());
+                hardware[at + 20..at + 24].copy_from_slice(&0x4000u32.to_le_bytes());
+                hardware[at + 32..at + 40].copy_from_slice(&2u64.to_le_bytes());
+            }
+            let performance27 = reloc(&performance.0, &[(0, 0x9c, 0), (0x9c, 0x28b0, 0x10),
+                (0x28b0, 0x2d08, 0x28), (0x2f08, 0x3b50, 0x20), (0x3b50, 0x62c4, 0x48),
+                (0x6318, 0x63cc, 0x28), (0x63cc, 0x6578, 0x6a8)], 0x6c48)?;
+            let mut performance27 = performance27;
+            let globals27 = reloc(&globals.0, &[(0, 0x38, 0), (0x38, 0xe48, 4)], 0xe4c)?;
+            // The firmware's DPE temperature alarm has no machine-provided policy (no DT/ADT
+            // thresholds, hysteresis or retry interval for it), so keep it off: its service
+            // floor is a performance-state index, and a floor of the DT state count lies above
+            // every state, so the alarm is never armed. Both the published configuration and
+            // the performance object's cached copy are seeded.
+            // LAB T7s (J615-GPU-PWR6): the limiter inputs at the front of the power image
+            // (average power, FastDie, PPM, SE enable) keep their positions on 27.2, so carry
+            // the built image's words over unchanged; the firmware caches stay seeded in P.
+            let mut power27 = Image(reloc(&power.0, &[(0, 0x1b0, 0)], 0x698)?);
+            let floor: u32 = pwr.perf_states.len().try_into()?;
+            power27.word(0x4f8, floor)?;
+            performance27.get_mut(0x62b4..0x62b8).ok_or(ERANGE)?.copy_from_slice(&floor.to_le_bytes());
+            return Ok(Self {
+                hardware,
+                performance: performance27,
+                power: power27.0,
+                globals: globals27,
+                maximum_khz: top.freq_hz / 1000,
+            });
+        }
         Ok(Self {
             hardware: main.0,
             performance: performance.0,

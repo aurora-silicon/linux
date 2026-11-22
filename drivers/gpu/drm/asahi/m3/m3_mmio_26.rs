@@ -58,6 +58,42 @@ pub(crate) struct RegisterBases {
 
 /// Select the wire slot and map its logical hardware block independently of its VA.
 pub(crate) fn area(slot: usize, bases: RegisterBases) -> Result<Option<Area>, Error> {
+    // LAB ONLY (J615-GPU2 T1): the 27.2 slot identities are unknown (t-6637: +0x120 growth), so
+    // the trial maps NO firmware MMIO: a first register access faults with its VA in the crash log.
+    if super::m3_profile::lab_v27() && slot < SLOTS {
+        return Ok(None);
+    }
+    area_any(slot, bases)
+}
+
+/// LAB ONLY (J615-GPU3 T2f): the 26.6.2 logical slot at 27.2 register-map position `position`,
+/// by the 26B123 renumbering of djdev/g16-272-wip (g16/fw/initdata.rs slots_26b123: 0-7, 9-20
+/// and 22-24 keep their numbers, 26-43 move up by five; 8, 21 and 25 are empty).
+pub(crate) fn lab_logical_27(position: usize) -> Option<usize> {
+    match position {
+        0..=7 | 9..=20 | 22..=24 => Some(position),
+        31..=48 => Some(position - 5),
+        _ => None,
+    }
+}
+
+/// LAB ONLY (J615-GPU3 T2f): one mapped record, as `encode` writes it.
+pub(crate) fn lab_record(item: Area, page: u64, output: &mut [u8]) -> Result<(), Error> {
+    let va = page.checked_add(item.page_offset() as u64).ok_or(Error::Address)?;
+    let requested = if item.split { (item.bytes / 2) as u32 } else { item.bytes as u32 };
+    let bytes_out = output.get_mut(..RECORD_BYTES).ok_or(Error::Size)?;
+    bytes_out.fill(0);
+    bytes_out[0..8].copy_from_slice(&item.physical.to_le_bytes());
+    bytes_out[8..16].copy_from_slice(&va.to_le_bytes());
+    bytes_out[16..20].copy_from_slice(&(item.bytes as u32).to_le_bytes());
+    bytes_out[20..24].copy_from_slice(&requested.to_le_bytes());
+    bytes_out[24..32].copy_from_slice(&item.relative_register.to_le_bytes());
+    bytes_out[32..40].copy_from_slice(&(if item.writable { 2u64 } else { 0 }).to_le_bytes());
+    Ok(())
+}
+
+/// The 26.6.2 area of logical slot `slot` (no lab policy).
+pub(crate) fn area_any(slot: usize, bases: RegisterBases) -> Result<Option<Area>, Error> {
     let (base, offset, bytes, tagged, writable, split) = match slot {
         0 => (bases.interrupt, 0, 0x4000, false, true, false),
         3 => (bases.memory, 0, 0x30000, false, true, true),
@@ -101,6 +137,22 @@ pub(crate) fn area(slot: usize, bases: RegisterBases) -> Result<Option<Area>, Er
     }))
 }
 
+/// LAB ONLY (J615-GPU-DIFF T6b): an untagged rw SGX block G16's 25G83/26B123 register map
+/// names and the G15 26.6.2 map does not (GFXCAXI2AF SGX+0x1000000, SGX+0xe1f800).
+pub(crate) fn lab_sgx_area(bases: RegisterBases, offset: u64, bytes: usize) -> Area {
+    Area { physical: bases.gpu + offset, bytes, relative_register: 0, writable: true, split: false }
+}
+
+/// LAB ONLY (J615-GPU-DIFF T6g): an untagged block at an absolute PA (the AON PTD, G16 slot 15).
+pub(crate) fn lab_abs_area(physical: u64, bytes: usize, writable: bool) -> Area {
+    Area { physical, bytes, relative_register: 0, writable, split: false }
+}
+
+/// LAB ONLY (J615-GPU2 T1f): the unique unmapped VA of descriptor slot `slot`.
+pub(crate) fn lab_slot_va(slot: usize) -> u64 {
+    0xffff_fc23_0000_0000 + ((slot as u64) << 20)
+}
+
 fn empty_mode(slot: usize) -> u64 {
     if matches!(slot, 2 | 5..=8 | 30 | 33 | 34 | 37 | 38 | 41..=43 | 46..=49 | 52) {
         2
@@ -118,6 +170,9 @@ pub(crate) fn encode(
 ) -> Result<(), Error> {
     let descriptor = area(slot, bases)?;
     let (physical, va, bytes, requested, register, mode) = match (descriptor, mapping) {
+        // LAB ONLY (J615-GPU2 T1f): every slot names a unique UNMAPPED VA (no physical address),
+        // so a firmware access through slot N faults at 0xffff_fc23_0000_0000 + (N << 20) + offset.
+        (None, None) if super::m3_profile::lab_v27() => (0, lab_slot_va(slot), 0x4000, 0x4000, 0, 2),
         (None, None) => (0, 0, 0, 0, 0, empty_mode(slot)),
         (Some(item), Some(mapping)) => {
             let page = mapping.at(0, item.mapped_bytes())?;

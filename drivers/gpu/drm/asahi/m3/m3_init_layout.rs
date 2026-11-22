@@ -83,19 +83,22 @@ impl Root {
 
     /// Encode the extended root without admitting a firmware image or publishing it.
     pub(crate) fn encode_26(&self, out: &mut [u8], extra: Region) -> Result<(), Error> {
+        // LAB ONLY (J615-GPU2 T1): 27.2 G15G sizes (t-6637: Globals word +4, control +0x2e0).
+        let lab = super::m3_profile::lab_v27();
         let references = [
             (root::REGION_A, self.region_a.at(0, 0x4000)?),
             (root::RUNTIME, self.runtime.at(0, 0x4b8)?),
-            (root::GLOBALS, self.globals.at(0, 0xe48)?),
+            (root::GLOBALS, self.globals.at(0, if lab { 0xe4c } else { 0xe48 })?),
             (root::NEW_A, self.new_a.at(0, 0x20)?),
-            (root::CONTROL, self.control.at(0, 0xeaf0)?),
-            (root::POWER, self.power.at(0, 0x670)?),
+            (root::CONTROL, self.control.at(0, if lab { 0xedd0 } else { 0xeaf0 })?),
+            (root::POWER, self.power.at(0, if lab { 0x698 } else { 0x670 })?),
             (0xc0, extra.at(0, 0x4000)?),
         ];
         if references.iter().any(|(_, address)| address & 7 != 0) {
             return Err(Error::Address);
         }
-        Self::write_root(out, 0xc8, 0x0c89_c357_8392_04b8, &references)
+        let word = if lab { 0x0c8a_836f_0394_04b8 } else { 0x0c89_c357_8392_04b8 };
+        Self::write_root(out, 0xc8, word, &references)
     }
 
     fn write_root(

@@ -35,6 +35,13 @@ pub(crate) fn allocation(index: usize) -> Result<Allocation, Error> {
         36 => 0xc8,
         37 => 0x4000,
         38 => RUNTIME_SIZE,
+        // LAB ONLY (J615-GPU2 T1): 27.2 G15G objects over-allocated, zero-padded (t-6637: the
+        // main record is read past 0x277e, Globals and control grew, performance size unknown).
+        39 if super::m3_profile::lab_v27() => 0x2788,
+        45 if super::m3_profile::lab_v27() => 0xe4c,
+        46 if super::m3_profile::lab_v27() => 0x698,
+        47 if super::m3_profile::lab_v27() => 0xedd0,
+        PERFORMANCE_CONTROL if super::m3_profile::lab_v27() => 0x6c48,
         39 => 0x2658,
         40 => 0x88,
         41 => LOG_THREADS * 256 * LOG_PAYLOAD_BYTES,
@@ -170,10 +177,13 @@ impl PointerGraph<'_> {
             (0x26c, RECOVERY_ACTIVITY),
             (0x2d8, GLOBAL_PARAMETERS),
             (0x2e8, GLOBAL_POOL),
-            (0x469, PERFORMANCE_CONTROL),
         ] {
             pointer(bytes, offset, addresses[owner]);
         }
+        // LAB ONLY (J615-GPU2 T1g): 26B123 moves the performance-controller pointer 16 bytes
+        // later (djdev/g16-272-wip g16/fw/initdata.rs V26B123 power_config 0x479).
+        let perf_at = if super::m3_profile::lab_v27() { 0x479 } else { 0x469 };
+        pointer(bytes, perf_at, addresses[PERFORMANCE_CONTROL]);
         for channel in 0..13 {
             let offset = 0x20 + channel * 0x20;
             let state = addresses[channel * 2];
@@ -191,9 +201,11 @@ impl PointerGraph<'_> {
             .get_mut(..allocation(storage::CONTROL_REGION)?.size)
             .ok_or(Error::Size)?;
         bytes.fill(0);
-        bytes[0x4f88..0x4f90].copy_from_slice(&addresses[storage::FW_CONTROL_STATE].to_le_bytes());
-        bytes[0x4f90..0x4f98].copy_from_slice(&addresses[storage::FW_CONTROL_RING].to_le_bytes());
-        bytes[0x4fd4..0x4fd8].copy_from_slice(&1u32.to_le_bytes());
+        // LAB ONLY (J615-GPU2 T1): 27.2 G15G moves the three by +0x1e0 (t-6637).
+        let d = if super::m3_profile::lab_v27() { 0x1e0 } else { 0 };
+        bytes[0x4f88 + d..0x4f90 + d].copy_from_slice(&addresses[storage::FW_CONTROL_STATE].to_le_bytes());
+        bytes[0x4f90 + d..0x4f98 + d].copy_from_slice(&addresses[storage::FW_CONTROL_RING].to_le_bytes());
+        bytes[0x4fd4 + d..0x4fd8 + d].copy_from_slice(&1u32.to_le_bytes());
         Ok(())
     }
 }

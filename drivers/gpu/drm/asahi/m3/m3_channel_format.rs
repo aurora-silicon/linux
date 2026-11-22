@@ -44,12 +44,12 @@ impl Action {
         let mut words = [0u32; 3];
         let mut release = None;
         match self {
-            Self::Initialize => words[0] = 0x16,
+            Self::Initialize => words[0] = super::m3_profile::devctl_opcode(0x16),
             Self::Register { pipe, engine } => {
                 if pipe >= 3 || !(1..=2).contains(&engine) {
                     return Err(Error::Address);
                 }
-                words = [0x1b, pipe, engine];
+                words = [super::m3_profile::devctl_opcode(0x1b), pipe, engine];
             }
             Self::Idle { enabled } => words = [0x0a, enabled.into(), 0],
             Self::Release {
@@ -65,7 +65,7 @@ impl Action {
                 {
                     return Err(Error::Address);
                 }
-                words[0] = 0x14;
+                words[0] = super::m3_profile::devctl_opcode(0x14);
                 words[2] = u32::from_le_bytes([group, index, weight, 4]);
                 release = Some(address);
             }
@@ -178,5 +178,19 @@ mod tests {
             u64::from_le_bytes(output[12..20].try_into().unwrap()),
             0xffff_fc21_0400_0000
         );
+    }
+}
+
+#[cfg(test)]
+mod u1_tests {
+    use super::*;
+    fn op(a: Action) -> u32 { let mut b = [0u8; CONTROL_BYTES]; a.encode(&mut b).unwrap(); u32::from_le_bytes(b[..4].try_into().unwrap()) }
+    #[test] fn u1_opcodes_follow_the_26b123_renumbering_only_when_asked() {
+        if !super::super::m3_profile::u1_test_enable(0) { return; }
+        let rel = Action::Release { group: 1, index: 2, weight: 3, address: 0xffff_fc00_0000_1000 };
+        assert_eq!([op(Action::Initialize), op(Action::Register { pipe: 0, engine: 1 }), op(Action::Idle { enabled: true }), op(rel)], [0x16, 0x1b, 0x0a, 0x14]);
+        super::super::m3_profile::u1_test_enable(0x8000_0000);
+        assert_eq!([op(Action::Initialize), op(Action::Register { pipe: 0, engine: 1 }), op(Action::Idle { enabled: true }), op(rel)], [0x15, 0x1a, 0x0a, 0x13]);
+        super::super::m3_profile::u1_test_enable(0);
     }
 }

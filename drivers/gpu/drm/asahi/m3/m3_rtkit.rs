@@ -255,6 +255,9 @@ pub(crate) struct Operations;
 impl rtkit::Operations for Operations {
     type Data = Arc<State>;
     type Buffer = FirmwareBuffer;
+    // LAB ONLY (J615-GPU3 T2e build, never upstream): macOS 27.2 sends the firmware's own
+    // crash-buffer request back unchanged (djdev/g16-272-wip g16/boot.rs RTKIT_OPS_27_2).
+    const COPROC_PLACES_BUFFERS: bool = true;
 
     fn crashed(state: ArcBorrow<'_, State>, crashlog: Option<&[u8]>) {
         state.health.crashed.store(true, Ordering::Release);

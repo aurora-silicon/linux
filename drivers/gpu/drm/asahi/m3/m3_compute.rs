@@ -55,7 +55,8 @@ impl Compute {
         let mut client_command=None;
         let mut command_bytes = KVec::new();
         command_bytes.resize(if profile == super::m3_profile::Profile::Extended {
-            command::EXTENDED_SIZE
+            // LAB U1: 26B123 caches 0x8e0 bytes of the work (target u32 at 0x8b3).
+            if super::m3_profile::lab_records26() { 0x8e0 } else { command::EXTENDED_SIZE }
         } else { command::SIZE }, 0u8, GFP_KERNEL)?;
         let mut sequence_bytes = KVec::new();
         sequence_bytes.resize(microsequence::STORAGE, 0u8, GFP_KERNEL)?;

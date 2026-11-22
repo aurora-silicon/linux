@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 use core::{mem::ManuallyDrop, sync::atomic::Ordering};
 use kernel::{device::Core, platform, prelude::*, soc::apple::rtkit, sync::Arc,
-    time::{Instant, Monotonic, Delta, delay::fsleep}};
+    time::{Instant, Monotonic, Delta, delay::{fsleep, udelay}}};
 use crate::{driver, mmu, m3::m3_device::Device, m3::m3_config::Config, m3::m3_rtkit};
 
 #[path = "m3_batch_policy.rs"]
@@ -1097,9 +1097,29 @@ impl Runtime {
             device.start_asc(pdev)?;
             Pin::new(&mut transport).wake()?;
             if !state.healthy() || !Pin::new(&transport).is_running() {return Err(EIO);}
+            if super::m3_profile::lab_v27() {
+                device.lab_host_block(pdev, super::m3_params::lab272() & 0x80000 != 0)?;
+            }
             for ep in [0x20,0x21] {
                 if !Pin::new(&mut transport).has_endpoint(ep) {return Err(ENODEV);}
                 Pin::new(&mut transport).start_endpoint(ep)?;
+            }
+            if super::m3_profile::lab_v27() && super::m3_params::lab272() & 0x400_0000_0000 != 0 {
+                // LAB T7f (J615-GPU-PWR): every endpoint the 27.2 firmware advertises; with bit
+                // 0x2000_0000_0000 also start the application endpoints beyond 0x21 (0x22..0xff).
+                let mut eps = [0u64; 4];
+                for ep in 0..=255u8 {
+                    if Pin::new(&mut transport).has_endpoint(ep) { eps[(ep / 64) as usize] |= 1u64 << (ep % 64); }
+                }
+                dev_info!(pdev.as_ref(), "M3 LAB T7f: advertised endpoints bitmap {:016x?}\n", eps);
+                if super::m3_params::lab272() & 0x2000_0000_0000 != 0 {
+                    for ep in 0x22..=255u8 {
+                        if Pin::new(&mut transport).has_endpoint(ep) {
+                            let r = Pin::new(&mut transport).start_endpoint(ep);
+                            dev_info!(pdev.as_ref(), "M3 LAB T7f: started extra endpoint {:#x}: {:?}\n", ep, r);
+                        }
+                    }
+                }
             }
             started=true;
             // The firmware's UAT, adopted as the G15 backend adopts it on 7.2: the handoff and
@@ -1299,19 +1319,127 @@ impl Runtime {
         use crate::m3::t8122_start::BootStep;
         // The first control is pending when the root becomes visible. Its
         // retirement comes from InitData consumption, without a work kick.
-        let first = self.inner.config.control_extended(Action::Initialize)?;
-        self.inner.config.publish_io_table(pdev, self.inner.device.firmware())?;
+        // LAB ONLY (J615-GPU3 T2, m3_lab272 bit 0): macOS 27.2 stages nothing on device control
+        // before the InitData doorbell (G14 + G16 27.2); the 26.6.2 Initialize record stays out.
+        let lab = if super::m3_profile::lab_v27() { super::m3_params::lab272() } else { 0 };
+        let first = if lab & 1 != 0 { 0 } else { self.inner.config.control_extended(Action::Initialize)? };
+        // LAB ONLY (J615-GPU2 T1): 27.2 has no 26.6.2 host descriptor slot in DATA (measured).
+        if !super::m3_profile::lab_v27() {
+            self.inner.config.publish_io_table(pdev, self.inner.device.firmware())?;
+        } else {
+            dev_info!(pdev.as_ref(), "M3 LAB 27.2: root 0x0c8a836f039404b8, no DATA descriptor slot, no MMIO mapped\n");
+        }
+        let logbuf = super::m3_params::LAB_LOGBUF_VA.load(Ordering::Relaxed);
+        if lab & 0x40000 != 0 && logbuf != 0 {
+            let message = (0x9u64 << 52) | ((0x8000u64 >> 12) << 44) | (logbuf & ((1u64 << 44) - 1));
+            Pin::new(&mut self.inner.transport).send_message(1, message)?;
+            fsleep(Delta::from_millis(2));
+            dev_info!(pdev.as_ref(), "M3 LAB T2: host log buffer message {:#018x} on EP 1; healthy {}\n",
+                message, self.inner.state.healthy());
+        }
+        if lab & 0x200_0000_0000 != 0 {
+            // LAB T6f (J615-GPU-DIFF): G15 26.6.2's own boot shape (its Initialize staged on device
+            // control BEFORE the root, retired by InitData; = G16 25G83's staged NOP) with the
+            // 26B123 renumbering: opcode 0x15 (m3_lab272_ops bits 8..15 override), no generation.
+            let o = super::m3_params::lab272_ops();
+            let op = if (o >> 8) & 0xff == 0 { 0x15 } else { ((o >> 8) & 0xff) as u32 };
+            let w = self.inner.config.lab_boot_pair(&[op], false)?;
+            dev_info!(pdev.as_ref(), "M3 LAB T6f: record {:#x} staged on device control before the root (write {})\n", op, w);
+        }
+        // LAB T7 (J615-GPU-PWR): read-only snapshots of the firmware's own DATA.
+        let mut t7: KVec<kernel::alloc::VVec<u32>> = KVec::new();
+        if lab & 0x400_0000_0000 != 0 { self.lab_t7_snap(pdev, "S0-before-root", &mut t7); }
         let root = self.inner.config.root();
         Pin::new(&mut self.inner.transport).send_message(0x20,
             0x0081_0000_0000_0000 | (root & ((1u64 << 44) - 1)))?;
+        if lab & 0x1000_0000 != 0 {
+            // LAB T3e: the device-control doorbell right after the InitData root, as
+            // djdev/g16-272-wip-s1 boot.rs sends it on both 25G83 and 27.2.
+            Pin::new(&mut self.inner.transport).send_message(0x21, 0x0083_0000_0000_0011)?;
+            if lab & 0x1_0000_0000 == 0 {
+                dev_info!(pdev.as_ref(), "M3 LAB T3e: 0x0083000000000011 on EP 0x21 right after the root\n");
+            }
+        }
+        if lab & 0x1_0000_0000 != 0 && lab & 0x2_0000_0000_0000 == 0 {
+            self.lab_t6_pair(pdev)?;
+            if lab & 0x1000_0000 != 0 {
+                dev_info!(pdev.as_ref(), "M3 LAB T6: (0x0083000000000011 was sent right after the root, before the pair)\n");
+            }
+        }
         self.inner.boot_step = BootStep::AwaitReady;
         let deadline = Instant::<Monotonic>::now();
+        let mut t7h: KVec<[u32; 10]> = KVec::new();
         while !self.inner.config.ready()? {
+            self.lab_t7h_sample(&deadline, &mut t7h);
             let inner: &mut Inner = &mut *self.inner;
             inner.config.drain(&inner.drm)?;
             if !inner.state.healthy() { return Err(EIO); }
             if deadline.elapsed() >= Delta::from_secs(2) { return Err(ETIMEDOUT); }
             fsleep(Delta::from_millis(1));
+        }
+        if lab & 0x4000_0000_0000 != 0 {
+            // T7h: keep sampling 300 ms after READY (the CRE power-up ran ~27 ms after READY in
+            // T7a); 100 us steps, no drain, no doorbell. Printed after the loop.
+            let t1 = Instant::<Monotonic>::now();
+            while t1.elapsed() < Delta::from_millis(300) {
+                self.lab_t7h_sample(&deadline, &mut t7h);
+                if lab & 0x1_0000_0000_0000 != 0 {
+                    // T7l: keep the trace ring drained (512 slots) through the window.
+                    let inner: &mut Inner = &mut *self.inner;
+                    let _ = inner.config.drain(&inner.drm);
+                }
+                fsleep(Delta::from_micros(100));
+            }
+            self.lab_t7h_print(pdev, "root..READY+300ms", &t7h);
+            if lab & 0x8000_0000_0000 != 0 {
+                // LAB T7i (diagnostic): the AP restores position 34 +0x00 bit 0, then 50 ms of
+                // [t, +0x00, +0x10, +0x20, devctl read, completion, write] on change.
+                let r = self.inner.device.lab_t7i_enable();
+                let t2 = Instant::<Monotonic>::now();
+                let mut tl: KVec<[u32; 7]> = KVec::new();
+                while t2.elapsed() < Delta::from_millis(50) {
+                    let mut d = [0u32; 9];
+                    self.inner.device.lab_t7h_dump(0xd10000, &mut d);
+                    let c = self.inner.config.lab_devctl_cursors().unwrap_or([0xdead; 3]);
+                    let e = [(t2.elapsed().as_nanos() / 1000) as u32, d[0], d[4], d[8], c[0], c[1], c[2]];
+                    if tl.last().map_or(true, |l| l[1..] != e[1..]) && tl.len() < 64 { let _ = tl.push(e, GFP_KERNEL); }
+                    udelay(Delta::from_micros(20));
+                }
+                dev_info!(pdev.as_ref(), "M3 LAB T7i: pos34 +0x00 |= 1 -> (old, readback) {:x?}; healthy {}\n", r, self.inner.state.healthy());
+                for e in tl.iter() {
+                    dev_info!(pdev.as_ref(), "M3 LAB T7i t={} us: pos34 +0x00={:#x} +0x10={:#x} +0x20={:#x} devctl [{}, {}, {}]\n", e[0], e[1], e[2], e[3], e[4], e[5], e[6]);
+                }
+            }
+        }
+        if lab & 0x3_0000_0000_0000 == 0x3_0000_0000_0000 && lab & 0x1_0000_0000 != 0 {
+            // LAB T7m (J615-GPU-PWR3): the same G16 boot pair, posted only after READY (+300 ms
+            // with T7h) instead of right after the root; trace drained before and after.
+            {
+                let inner: &mut Inner = &mut *self.inner;
+                let _ = inner.config.drain(&inner.drm);
+            }
+            dev_info!(pdev.as_ref(), "M3 LAB T7m: posting the boot pair AFTER READY\n");
+            let r = self.lab_t6_pair(pdev);
+            dev_info!(pdev.as_ref(), "M3 LAB T7m: pair after READY -> {:?}; devctl {:?}; healthy {}\n",
+                r.is_ok(), self.inner.config.lab_devctl_cursors(), self.inner.state.healthy());
+            let inner: &mut Inner = &mut *self.inner;
+            let _ = inner.config.drain(&inner.drm);
+        }
+        if lab != 0 && super::m3_params::lab272_go() != 0 && lab & 1 != 0 {
+            // LAB T7p (J615-GPU-PWR4): the boot pair retired; continue to registration the way the
+            // G16 27.2 boot does (no Register / Idle controls after IMPORT_GLOBALS + START).
+            let cur = self.inner.config.lab_devctl_cursors();
+            dev_info!(pdev.as_ref(), "M3 LAB T7p: continuing past READY to device registration; devctl {:?} healthy {}\n",
+                cur, self.inner.state.healthy());
+            if !matches!(cur, Ok([a, b, c]) if a == c && b == c && c != 0) { return Err(ETIMEDOUT); }
+            self.inner.boot_step = BootStep::PostReady;
+            let inner: &mut Inner = &mut *self.inner;
+            let _ = inner.config.log_ready(&inner.drm);
+            inner.state.health.set_gpu_pending(false);
+            return Ok(());
+        }
+        if lab != 0 {
+            return self.lab272_after_ready(pdev, lab, first, &mut t7);
         }
         self.retire_extended_control(first)?;
         self.inner.boot_step = BootStep::DeviceControl;
@@ -1330,7 +1458,419 @@ impl Runtime {
         Ok(())
     }
 
+    /// LAB ONLY (J615-GPU-DIFF T6): the G16 26B123 boot (djdev/g16-272 boot.rs run(), 923d1ec2)
+    /// right after the InitData root, BEFORE the firmware idles: scheduler request pending (set
+    /// to 1 if 0), IMPORT_GLOBALS + START behind ONE generation/write update and ONE
+    /// 0x0084000000000011 doorbell, retirement polled every 5 us for 20 ms without draining,
+    /// then 0x0083000000000010. Logs the index timeline; never fails the boot on a timeout.
+    fn lab_t6_pair(&mut self, pdev: &platform::Device<Core<'_>>) -> Result {
+        let lab = super::m3_params::lab272();
+        let o = super::m3_params::lab272_ops();
+        let first = if o & 0xff == 0 { 0x35 } else { (o & 0xff) as u32 };
+        let second = if (o >> 8) & 0xff == 0 { 0x0a } else { ((o >> 8) & 0xff) as u32 };
+        let mut ops = KVec::new();
+        if o & 0x1_0000 == 0 { ops.push(first, GFP_KERNEL)?; }
+        ops.push(second, GFP_KERNEL)?;
+        let t0 = Instant::<Monotonic>::now();
+        let pending = self.inner.config.lab272_request()?;
+        if pending == 0 { self.inner.config.lab_set_request(1)?; }
+        let tp = self.inner.config.lab_tally_phase()?;
+        let globals = lab & 0x10_0000_0000 == 0;
+        let next = self.inner.config.lab_boot_pair(&ops, globals)?;
+        let old = self.inner.device.lab_set_generation(next)?;
+        Pin::new(&mut self.inner.transport).send_message(0x21, 0x0084_0000_0000_0011)?;
+        let posted = t0.elapsed().as_nanos() / 1000;
+        // Timeline kept in memory, printed after 0x0083..10 (no console I/O while the firmware runs).
+        let mut tl = [[0u32; 7]; 24];
+        let mut n = 0usize;
+        let mut last = [u32::MAX; 5];
+        let mut retired = false;
+        loop {
+            let c = self.inner.config.lab_devctl_cursors()?;
+            let tp = self.inner.config.lab_tally_phase().unwrap_or([0xdead; 2]);
+            let r = self.inner.config.ready().map(|b| b as u32).unwrap_or(0xdead);
+            let now = [c[0], c[1], r, tp[0], tp[1]];
+            if now != last && n < 24 {
+                tl[n] = [(t0.elapsed().as_nanos() / 1000) as u32, c[0], c[1], c[2], r, tp[0], tp[1]];
+                n += 1;
+                last = now;
+            }
+            if c[0] == next && c[1] == next { retired = true; break; }
+            if !self.inner.state.healthy() { break; }
+            if t0.elapsed() > Delta::from_millis(20) { break; }
+            udelay(Delta::from_micros(5));
+        }
+        let us = t0.elapsed().as_nanos() / 1000;
+        Pin::new(&mut self.inner.transport).send_message(0x21, 0x0083_0000_0000_0010)?;
+        dev_info!(pdev.as_ref(), "M3 LAB T6: boot pair {:#x?} posted {} us after the root doorbell: scheduler request was {}, tally/phase {:?}, write -> {}, SGX+0xd60000 {} -> {}, Globals gen {}\n",
+            &ops[..], posted, pending, tp, next, old, next, globals);
+        for e in &tl[..n] {
+            dev_info!(pdev.as_ref(), "M3 LAB T6 t={} us: devctl read/completion/write [{}, {}, {}] ready {} tally {} phase {}\n",
+                e[0], e[1], e[2], e[3], e[4], e[5], e[6]);
+        }
+        let tp = self.inner.config.lab_tally_phase()?;
+        dev_info!(pdev.as_ref(), "M3 LAB T6: >>> boot pair retired: {} ({} us); cursors {:?} tally/phase {:?} ready {} +0x51b4={} healthy {}; 0x0083000000000010 sent\n",
+            retired, us, self.inner.config.lab_devctl_cursors()?, tp, self.inner.config.ready().unwrap_or(false),
+            self.inner.config.lab272_request().unwrap_or(0xdead), self.inner.state.healthy());
+        Ok(())
+    }
+
+    /// LAB ONLY (J615-GPU3 T2): after READY, Satya's G14 27.2 order up to the boot job, then a
+    /// deliberate stop (no Register controls, no compute, no MMIO): keep-powered record +
+    /// DEVICE_CONTROL_KICK, then the command-handler installation request (+0x51b4) clearing.
+    /// LAB ONLY (J615-GPU-PWR T7): snapshot the firmware DATA (fw-data, read-only), log the
+    /// t-6750 rendezvous words (scheduler state DATA +0xa9e98, completion event DATA +0xa9c30),
+    /// the host-visible power words and the u32 diff against the previous snapshot.
+    fn lab_t7_snap(&mut self, pdev: &platform::Device<Core<'_>>, tag: &str, t7: &mut KVec<kernel::alloc::VVec<u32>>) {
+        let t0 = Instant::<Monotonic>::now();
+        let snap = match self.inner.device.firmware().lab_fwdata_snapshot(pdev) {
+            Ok(v) => v,
+            Err(e) => { dev_info!(pdev.as_ref(), "M3 LAB T7 {}: fw-data snapshot failed {:?}\n", tag, e); return; }
+        };
+        let us = t0.elapsed().as_nanos() / 1000;
+        let pw = self.inner.config.lab_pwr_words();
+        let cur = self.inner.config.lab_devctl_cursors();
+        let ready = self.inner.config.ready().unwrap_or(false);
+        dev_info!(pdev.as_ref(), "M3 LAB T7 {}: {} words in {} us; devctl {:?} ready {} healthy {}; [Globals+0xe45, fwdata+0xedc8, perf+0x10, perf+0x38, perf+0xa4, rt+0x479 lo/hi, +0x51b4] = {:x?}\n",
+            tag, snap.len(), us, cur, ready, self.inner.state.healthy(), pw);
+        for (name, base, n) in [("sched-state", 0xa9e80usize, 16usize), ("pwr-event", 0xa9c00, 32)] {
+            let i = base / 4;
+            if i + n > snap.len() { continue; }
+            for k in (0..n).step_by(8) {
+                dev_info!(pdev.as_ref(), "M3 LAB T7 {} {} DATA+{:#x}: {:08x?}\n", tag, name, base + k * 4, &snap[i + k..i + k + 8]);
+            }
+        }
+        if super::m3_params::lab272() & 0x1_0000_0000_0000 != 0 {
+            let inner: &mut Inner = &mut *self.inner;
+            inner.config.lab_t7l_words(&inner.drm, tag);
+            let d = inner.config.drain(&inner.drm);
+            if d.is_err() { dev_info!(pdev.as_ref(), "M3 LAB T7l {}: drain {:?}\n", tag, d); }
+        }
+        if super::m3_params::lab272() & 0x4000_0000_0000 != 0 {
+            let r = self.inner.device.lab_t7h_regs();
+            let w = self.inner.config.lab_t7h_words();
+            // T7h2: the position-34 (SGX+0xd10000) and position-31 (SGX+0xd04000) blocks
+            // around the counter-enable word, read-only.
+            for base in [0xd10000usize, 0xd10040, 0xd11000, 0xd04000, 0xd04040, 0xe01000] {
+                let mut d = [0u32; 16];
+                self.inner.device.lab_t7h_dump(base, &mut d);
+                dev_info!(pdev.as_ref(), "M3 LAB T7h {} dump SGX+{:#x}: {:08x?}\n", tag, base, d);
+            }
+            dev_info!(pdev.as_ref(), "M3 LAB T7h {} SGX [e01000, e01014, d0d090, d53c40, d10010, d04010, d11008, d1100c] = {:08x?}; host [H+0xfc0, H+0x1054, rt+0 lo/hi, H va lo/hi, P+0, P+4, P+0x10, P+0x38, P+0xa4, rt+0x324] = {:x?}\n", tag, r, w);
+        }
+        // T7e: the PMP PTD read window the GPU firmware gets at register-map position 10
+        // (pmp_report 0x2d03c0000, entry e at +16*e; LAB constant, read-only): PMP-STATUS 1,
+        // DVFS-STATE 8, SOC-DEV-PS-REQ 0x100, SOC-DEV-PS-ACK 0x108, SOC-DEV-DVFS 0x110,
+        // GFX-TO-SMC 0x172..0x179, LTS-TO-GFX 0x1b8, PMU-TO-GFX 0x1b9 (J615 ADT ptd-range).
+        // SAFETY: device memory, 0x2000 bytes, volatile 8-byte loads only, unmapped below.
+        let ptd = unsafe { kernel::bindings::ioremap_np(0x2_d03c_0000, 0x2000) } as *const u64;
+        if !ptd.is_null() {
+            let mut v = [0u64; 16];
+            for (slot, e) in v.iter_mut().zip([1usize, 8, 0x100, 0x101, 0x108, 0x109, 0x110, 0x111,
+                0x172, 0x173, 0x174, 0x175, 0x176, 0x177, 0x1b8, 0x1b9]) {
+                // SAFETY: e * 16 + 8 <= 0x2000.
+                *slot = unsafe { ptd.add(e * 2).read_volatile() };
+            }
+            // SAFETY: mapped above.
+            unsafe { kernel::bindings::iounmap(ptd as *mut core::ffi::c_void) };
+            dev_info!(pdev.as_ref(), "M3 LAB T7e {} PTD [status, dvfs, ps-req x2, ps-ack x2, soc-dvfs x2, gfx-to-smc x6, lts-to-gfx, pmu-to-gfx] = {:x?}\n", tag, v);
+        }
+        if let Some(prev) = t7.last() {
+            let mut changed = 0usize;
+            for (i, (&a, &b)) in prev.iter().zip(snap.iter()).enumerate() {
+                if a != b {
+                    if changed < 200 {
+                        dev_info!(pdev.as_ref(), "M3 LAB T7 diff {} DATA+{:#x}: {:#x} -> {:#x}\n", tag, i * 4, a, b);
+                    }
+                    changed += 1;
+                }
+            }
+            dev_info!(pdev.as_ref(), "M3 LAB T7 diff {}: {} words changed of {}\n", tag, changed, snap.len());
+        }
+        let _ = t7.push(snap, GFP_KERNEL);
+    }
+
+    /// LAB ONLY (J615-GPU-PWR3 T7h): one timeline sample of the SGX completion inputs and the
+    /// perf phase words; kept only when a status word changed (counters excluded).
+    fn lab_t7h_sample(&mut self, t0: &Instant<Monotonic>, tl: &mut KVec<[u32; 10]>) {
+        if super::m3_params::lab272() & 0x4000_0000_0000 == 0 || tl.len() >= 64 { return; }
+        let r = self.inner.device.lab_t7h_regs();
+        let w = self.inner.config.lab_t7h_words().unwrap_or([0xdead; 12]);
+        let e = [(t0.elapsed().as_nanos() / 1000) as u32, r[0], r[1], r[2], r[3], r[4], r[5], w[6], w[8], w[9]];
+        if let Some(l) = tl.last() { if l[1..] == e[1..] { return; } }
+        let _ = tl.push(e, GFP_KERNEL);
+    }
+
+    fn lab_t7h_print(&self, pdev: &platform::Device<Core<'_>>, tag: &str, tl: &KVec<[u32; 10]>) {
+        for e in tl.iter() {
+            dev_info!(pdev.as_ref(), "M3 LAB T7h tl {} t={} us: e01000={:#x} e01014={:#x} d0d090={:#x} d53c40={:#x} d10010={:#x} d04010={:#x} P+0={} P+0x10={} P+0x38={}\n",
+                tag, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9]);
+        }
+        dev_info!(pdev.as_ref(), "M3 LAB T7h tl {}: {} distinct samples\n", tag, tl.len());
+    }
+
+    /// LAB ONLY (J615-GPU-PWR T7d): changed ranges S4 -> S5 (gap <= 4 words merged) and a
+    /// dump of DATA +0xa9800..+0xaa000 and every changed word at DATA >= +0xa0000 in S5.
+    fn lab_t7_ranges(&mut self, pdev: &platform::Device<Core<'_>>, t7: &KVec<kernel::alloc::VVec<u32>>) {
+        let n = t7.len();
+        if n < 2 { return; }
+        let (a, b) = (&t7[n - 2], &t7[n - 1]);
+        let mut ranges = 0usize;
+        let mut i = 0usize;
+        while i < b.len() {
+            if a[i] == b[i] { i += 1; continue; }
+            let start = i;
+            let mut end = i;
+            let mut j = i + 1;
+            while j < b.len() && j <= end + 4 { if a[j] != b[j] { end = j; } j += 1; }
+            if ranges < 400 {
+                dev_info!(pdev.as_ref(), "M3 LAB T7d range DATA+{:#x}..+{:#x} ({} words)\n", start * 4, end * 4 + 4, end - start + 1);
+            }
+            ranges += 1;
+            i = end + 1;
+        }
+        dev_info!(pdev.as_ref(), "M3 LAB T7d: {} changed ranges S4 -> S5\n", ranges);
+        for k in (0xa9800 / 4..0xaa000 / 4).step_by(8) {
+            if k + 8 > b.len() { break; }
+            dev_info!(pdev.as_ref(), "M3 LAB T7d dump DATA+{:#x}: {:08x?}\n", k * 4, &b[k..k + 8]);
+        }
+        let mut shown = 0usize;
+        for k in 0xa0000 / 4..b.len() {
+            if a[k] != b[k] && shown < 600 {
+                dev_info!(pdev.as_ref(), "M3 LAB T7d hi DATA+{:#x}: {:#x} -> {:#x}\n", k * 4, a[k], b[k]);
+                shown += 1;
+            }
+        }
+    }
+
+    fn lab272_after_ready(&mut self, pdev: &platform::Device<Core<'_>>, lab: u64, first: u32, t7: &mut KVec<kernel::alloc::VVec<u32>>) -> Result {
+        if lab & 0x400_0000_0000 != 0 { self.lab_t7_snap(pdev, "S1-ready", t7); }
+        use super::m3_channel_format::Action;
+        let t0 = Instant::<Monotonic>::now();
+        {
+            let inner: &mut Inner = &mut *self.inner;
+            let _ = inner.config.log_ready(&inner.drm);
+            let _ = inner.config.lab272_words(&inner.drm, "READY");
+        }
+        dev_info!(pdev.as_ref(), "M3 LAB T2 mode={:#x}: >>> firmware READY (runtime flags +0x14 = 1)\n", lab);
+        if lab & 1 == 0 {
+            let r = self.retire_extended_control(first);
+            dev_info!(pdev.as_ref(), "M3 LAB T2: staged Initialize retired: {:?}\n", r.is_ok());
+            let cur = self.inner.config.lab_devctl_cursors();
+            dev_info!(pdev.as_ref(), "M3 LAB T3d: after the staged Initialize: cursors read/completion/write {:?} (expected {})\n", cur, first);
+            // T3d goes on to its observation steps either way.
+            if lab & 0x800_0000 == 0 { r?; }
+        }
+        let snap = self.inner.config.lab_snapshot();
+        if let Ok(snap) = snap.as_ref() {
+            fsleep(Delta::from_millis(20));
+            let inner: &mut Inner = &mut *self.inner;
+            let _ = inner.config.lab_diff(&inner.drm, snap, "idle-20ms");
+        }
+        if lab & 0x400_0000_0000 != 0 { self.lab_t7_snap(pdev, "S2-idle20ms", t7); }
+        if lab & 0x2000_0000 != 0 && lab & 2 != 0 {
+            return self.lab_locate(pdev, t0);
+        }
+        if lab & 0x800_0000 != 0 && lab & 2 != 0 {
+            return self.lab_t3d(pdev, t0);
+        }
+        let snap = self.inner.config.lab_snapshot();
+        if lab & 2 != 0 {
+            let r = self.send_extended_control(Action::Idle { enabled: false });
+            if let Ok(snap) = snap.as_ref() {
+                let inner: &mut Inner = &mut *self.inner;
+                let _ = inner.config.lab_diff(&inner.drm, snap, "after-job");
+            }
+            dev_info!(pdev.as_ref(), "M3 LAB T2: keep-powered + DEVICE_CONTROL_KICK acknowledged: {:?} ({} us)\n",
+                r.is_ok(), t0.elapsed().as_nanos() / 1000);
+            let cur = self.inner.config.lab_devctl_cursors();
+            let gen = self.inner.device.lab_read_generation();
+            dev_info!(pdev.as_ref(), "M3 LAB T3: device-control cursors read/completion/write {:?}, SGX+0xd60000 = {:?}, healthy {}\n",
+                cur, gen, self.inner.state.healthy());
+            r?;
+        }
+        let deadline = Instant::<Monotonic>::now();
+        loop {
+            let inner: &mut Inner = &mut *self.inner;
+            inner.config.drain(&inner.drm)?;
+            if !inner.state.healthy() { return Err(EIO); }
+            if inner.config.lab272_request()? == 0 {
+                dev_info!(pdev.as_ref(), "M3 LAB T2: >>> command-handler request +0x51b4 cleared ({} us after READY)\n",
+                    t0.elapsed().as_nanos() / 1000);
+                break;
+            }
+            if deadline.elapsed() >= Delta::from_secs(2) {
+                dev_info!(pdev.as_ref(), "M3 LAB T2: +0x51b4 still set after 2 s\n");
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        {
+            let inner: &mut Inner = &mut *self.inner;
+            let _ = inner.config.lab272_words(&inner.drm, "END");
+        }
+        fsleep(Delta::from_millis(200));
+        if lab & 0x400_0000_0000 != 0 {
+            self.lab_t7_snap(pdev, "S3-end", t7);
+            fsleep(Delta::from_millis(100));
+            self.lab_t7_snap(pdev, "S3b-end+100ms-nodoorbell", t7);
+            // One more device-control doorbell with the record still pending: does the
+            // scheduler's private state change (work queued for a parked scheduler)?
+            let _ = Pin::new(&mut self.inner.transport).send_message(0x21, 0x0084_0000_0000_0011);
+            fsleep(Delta::from_millis(50));
+            self.lab_t7_snap(pdev, "S4-after-0x0084..11", t7);
+            if lab & 0x1000_0000_0000 != 0 {
+                // LAB T7d: the GFX ASC keeps DATA in a write-back cache (T7a: 0 DATA words moved
+                // in 370 ms while the perf object moved). RTKit idle (AP, then IOP 0x201 = sleep,
+                // retain state) makes the firmware write it back before powering down.
+                let t = Instant::<Monotonic>::now();
+                let r = Pin::new(&mut self.inner.transport).idle();
+                dev_info!(pdev.as_ref(), "M3 LAB T7d: RTKit idle -> {:?} in {} us; healthy {} crashed {}\n",
+                    r, t.elapsed().as_nanos() / 1000, self.inner.state.healthy(), self.inner.transport.is_crashed());
+                fsleep(Delta::from_millis(20));
+                self.lab_t7_snap(pdev, "S5-after-rtkit-idle", t7);
+                self.lab_t7_ranges(pdev, t7);
+            }
+        }
+        fsleep(Delta::from_millis(200));
+        let healthy = self.inner.state.healthy();
+        dev_info!(pdev.as_ref(), "M3 LAB T2: firmware healthy 200 ms later: {}; LAB STOP (no Register, no compute, no MMIO)\n", healthy);
+        Err(ECANCELED)
+    }
+
+    /// LAB ONLY (J615-GPU4 T3d): the first job, then 27.2 doorbell variants and generation = tally,
+    /// each step followed by a diff of every InitData object. Observation only; then LAB STOP.
+    fn lab_t3d(&mut self, pdev: &platform::Device<Core<'_>>, t0: Instant<Monotonic>) -> Result {
+        use super::m3_channel_format::Action;
+        let snap = self.inner.config.lab_snapshot_all()?;
+        let r = self.send_extended_control(Action::Idle { enabled: false });
+        dev_info!(pdev.as_ref(), "M3 LAB T3d: step job (keep-powered + 0x0084000000000011): acknowledged {:?} ({} us)\n",
+            r.is_ok(), t0.elapsed().as_nanos() / 1000);
+        self.lab_t3d_after(pdev, &snap, "job")?;
+        for (tag, message, gen0) in [("k83-11", 0x0083_0000_0000_0011u64, false),
+                                      ("k83-10", 0x0083_0000_0000_0010, false),
+                                      ("gen0-k84", 0x0084_0000_0000_0011, true)] {
+            let snap = self.inner.config.lab_snapshot_all()?;
+            if gen0 {
+                self.inner.config.lab_set_globals_generation(0)?;
+                dev_info!(pdev.as_ref(), "M3 LAB T3d: Globals +0xe45 generation -> 0 (= tally)\n");
+            }
+            Pin::new(&mut self.inner.transport).send_message(0x21, message)?;
+            dev_info!(pdev.as_ref(), "M3 LAB T3d: step {}: sent {:#018x} on EP 0x21\n", tag, message);
+            self.lab_t3d_after(pdev, &snap, tag)?;
+            if !self.inner.state.healthy() { break; }
+        }
+        fsleep(Delta::from_millis(200));
+        dev_info!(pdev.as_ref(), "M3 LAB T3d: firmware healthy at the end: {}; LAB STOP\n", self.inner.state.healthy());
+        Err(ECANCELED)
+    }
+
+    /// LAB ONLY (J615-GPU5 T5): black-box ring locate. The device-control record is published
+    /// (as T3c), then: doorbell sweeps, the record in the firmware-control ring, the write
+    /// index in every word of both control states, then the record in all 12 submit rings
+    /// (submit doorbells are never rung with a record pending). After each step every
+    /// host->firmware read/completion/write word is compared. Observation only; LAB STOP.
+    fn lab_locate(&mut self, pdev: &platform::Device<Core<'_>>, t0: Instant<Monotonic>) -> Result {
+        use super::m3_channel_format::Action;
+        let snap = self.inner.config.lab_snapshot_all()?;
+        let r = self.send_extended_control(Action::Idle { enabled: false });
+        dev_info!(pdev.as_ref(), "M3 LAB T5: job (keep-powered + 0x0084000000000011): acknowledged {:?} ({} us)\n",
+            r.is_ok(), t0.elapsed().as_nanos() / 1000);
+        self.lab_t3d_after(pdev, &snap, "t5-job")?;
+        let mut base = self.inner.config.lab_host_cursors()?;
+        dev_info!(pdev.as_ref(), "M3 LAB T5 base cursors (states 0..22 submit, 24 devctl, 34 fwctl) {:?}\n", base);
+        let mut record = [0u8; 64];
+        Action::Idle { enabled: false }.encode(&mut record).map_err(|_| EINVAL)?;
+        // 1: doorbell sweep, only the device-control record pending (submit rings empty).
+        let mut doorbells = KVec::new();
+        for n in 0..0x20u64 { doorbells.push(0x0083_0000_0000_0000u64 | n, GFP_KERNEL)?; }
+        for n in [0x10u64, 0x12, 0x13, 0x00, 0x01, 0x02, 0x0f, 0x14, 0x15, 0x16, 0x17, 0x18, 0x1f] {
+            doorbells.push(0x0084_0000_0000_0000u64 | n, GFP_KERNEL)?;
+        }
+        if !self.lab_locate_ring(pdev, &doorbells, &mut base, "sweep")? { return self.lab_locate_end(pdev); }
+        // 2: the record in the firmware-control ring (FirmwareData channel) too.
+        let w = self.inner.config.lab_publish_record(crate::m3::m3_init_storage::FW_CONTROL_STATE, &record)?;
+        dev_info!(pdev.as_ref(), "M3 LAB T5 step fwctl: record in the firmware-control ring, write -> {}\n", w);
+        let k = [0x0084_0000_0000_0010u64, 0x0083_0000_0000_0010, 0x0084_0000_0000_0011, 0x0083_0000_0000_0011];
+        if !self.lab_locate_ring(pdev, &k, &mut base, "fwctl")? { return self.lab_locate_end(pdev); }
+        // 3: the write index in every word of both control states (a moved write word).
+        let dc = self.inner.config.lab_host_cursors()?;
+        self.inner.config.lab_fill_state(crate::m3::m3_init_storage::DEVICE_CONTROL * 2, dc[12][2])?;
+        self.inner.config.lab_fill_state(crate::m3::m3_init_storage::FW_CONTROL_STATE, dc[13][2])?;
+        dev_info!(pdev.as_ref(), "M3 LAB T5 step fill: devctl state words = {}, fwctl state words = {}\n", dc[12][2], dc[13][2]);
+        if !self.lab_locate_ring(pdev, &k, &mut base, "fill")? { return self.lab_locate_end(pdev); }
+        // 4: the record in all 12 submit rings; only the control doorbells are rung.
+        for n in 0..12usize {
+            let _ = self.inner.config.lab_publish_record(n * 2, &record)?;
+        }
+        dev_info!(pdev.as_ref(), "M3 LAB T5 step submit: record + write 1 in all 12 submit states\n");
+        if !self.lab_locate_ring(pdev, &k, &mut base, "submit")? { return self.lab_locate_end(pdev); }
+        self.lab_locate_end(pdev)
+    }
+
+    fn lab_locate_end(&mut self, pdev: &platform::Device<Core<'_>>) -> Result {
+        fsleep(Delta::from_millis(200));
+        let cur = self.inner.config.lab_host_cursors();
+        dev_info!(pdev.as_ref(), "M3 LAB T5 end: cursors {:?}, healthy {}; LAB STOP\n", cur, self.inner.state.healthy());
+        Err(ECANCELED)
+    }
+
+    /// Ring each doorbell, wait 60 ms draining, report any host-state word that moved.
+    /// Returns false once the firmware is unhealthy.
+    fn lab_locate_ring(&mut self, pdev: &platform::Device<Core<'_>>, doorbells: &[u64],
+                       base: &mut [[u32; 3]; 14], tag: &str) -> Result<bool> {
+        let snap = self.inner.config.lab_snapshot_all()?;
+        for &message in doorbells {
+            Pin::new(&mut self.inner.transport).send_message(0x21, message)?;
+            for _ in 0..60 {
+                let inner: &mut Inner = &mut *self.inner;
+                let _ = inner.config.drain(&inner.drm);
+                if !inner.state.healthy() { break; }
+                fsleep(Delta::from_millis(1));
+            }
+            let now = self.inner.config.lab_host_cursors()?;
+            let healthy = self.inner.state.healthy();
+            let mut moved = 0;
+            for (n, st) in Config::LAB_HOST_STATES.iter().enumerate() {
+                if now[n] != base[n] {
+                    dev_info!(pdev.as_ref(), "M3 LAB T5 >>> {} {:#018x}: state obj{} r/c/w {:?} -> {:?}\n",
+                        tag, message, st, base[n], now[n]);
+                    moved += 1;
+                }
+            }
+            dev_info!(pdev.as_ref(), "M3 LAB T5 {} {:#018x}: {} states moved, healthy {}\n", tag, message, moved, healthy);
+            *base = now;
+            if !healthy { return Ok(false); }
+        }
+        let inner: &mut Inner = &mut *self.inner;
+        let _ = inner.config.lab_diff_all(&inner.drm, &snap, tag);
+        Ok(true)
+    }
+
+    fn lab_t3d_after(&mut self, pdev: &platform::Device<Core<'_>>, snap: &KVec<KVec<u32>>, tag: &str) -> Result {
+        for _ in 0..500 {
+            let inner: &mut Inner = &mut *self.inner;
+            let _ = inner.config.drain(&inner.drm);
+            if !inner.state.healthy() { break; }
+            fsleep(Delta::from_millis(1));
+        }
+        let cur = self.inner.config.lab_devctl_cursors();
+        let gen = self.inner.device.lab_read_generation();
+        let req = self.inner.config.lab272_request();
+        dev_info!(pdev.as_ref(), "M3 LAB T3d {}: cursors read/completion/write {:?}, SGX+0xd60000 {:?}, +0x51b4 {:?}, healthy {}\n",
+            tag, cur, gen, req, self.inner.state.healthy());
+        let inner: &mut Inner = &mut *self.inner;
+        inner.config.lab_diff_all(&inner.drm, snap, tag)
+    }
+
     fn send_extended_control(&mut self, action: super::m3_channel_format::Action) -> Result {
+        if super::m3_params::lab272() & 0x400_0000 != 0 {
+            // LAB T3c: publish the host-owned device-control generation (SGX+0xd60000 +0)
+            // before the write index and the doorbell, as djdev/g16-272-wip-s1 does.
+            let next = self.inner.config.lab_next_write()?;
+            let old = self.inner.device.lab_set_generation(next)?;
+            dev_info!(self.inner.drm.as_ref(), "M3 LAB T3c: device-control generation SGX+0xd60000 {} -> {} (read back)\n", old, next);
+        }
         let cursor = self.inner.config.control_extended(action)?;
         Pin::new(&mut self.inner.transport).send_message(0x21, 0x0084_0000_0000_0011)?;
         self.retire_extended_control(cursor)
@@ -1426,6 +1966,9 @@ fn adopt_uat(drm: &driver::AsahiDrmDevice, soc: &'static crate::m3::m3_soc::Soc,
     let uat = mmu::Uat::new_adopted_ram_with_user_upper(drm, geometry, &regions,
         profile == super::m3_profile::Profile::Legacy)?;
     let mut window = crate::g15::uat::Window::from_regions(handoff.base, ttbs.base, tables.base, shared_l2.base)?;
+    if super::m3_profile::lab_v27() {
+        crate::g15::uat::LAB_PPL_MAGIC.store(0x4b1d_0000_0000_0003, core::sync::atomic::Ordering::Relaxed);
+    }
     window.bootstrap(drm.as_ref().as_ref(), &uat)?;
     // 7.1.12 cleaned every reserved-table write to the point of coherency; these regions may be
     // reserved System RAM mapped cacheable.
