@@ -9,6 +9,7 @@
 //! that manager's own root.
 
 use super::*;
+use kernel::device;
 use crate::g14_v27_2_abi::{self, GrowRequest, QueueError};
 use crate::g17::fw::m5::initdata as abi;
 use crate::hw::{RegisterBaseV27_2, RegisterV27_2};
