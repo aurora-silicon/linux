@@ -5,8 +5,8 @@
 //! [`start`] builds the 27.2 root (`gpu/v27_2.rs`) on the records of a 13.5 G14 manager,
 //! installs the driver's kernel window in the loader's UAT regions, starts the ASC, holds the
 //! GPU powered and retires one kernel-owned compute job. [`Backend`] then serves clients
-//! through the common submission front end (`m3_submit`). Compute uses the bootstrap
-//! queue. A render owns a separate tiler and fragment submission and their parameter buffer
+//! through the common submission front end (`m3_submit`). Compute clients use a queue
+//! separate from the bootstrap dispatch. A render owns its tiler and fragment pair
 //! until both data masters have retired.
 //!
 //! The runtime is driven by the firmware's endpoint-0x20 notifications, which it sends after
@@ -952,7 +952,8 @@ impl Backend {
         };
         *runtime.state.lock() = Some(State {
             peer, root, pool, asc, queue, last,
-            sequence: u64::from(head),
+            // The boot dispatch used sequence zero on its own queue.
+            sequence: 1,
             next_slot: 0,
             waiting_unlink: false,
             published: 0,

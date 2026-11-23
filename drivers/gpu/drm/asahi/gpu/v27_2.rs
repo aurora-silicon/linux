@@ -504,6 +504,7 @@ pub(crate) struct RootV27_2 {
     graph: Arc<GpuManagerG14V13_5>,
     boot: BootJob,
     compute_state: u64,
+    client_compute: DmQueue,
     render_states: [u64; 2],
     render_queues: [DmQueue; 2],
     channels: KVec<fw::types::GpuArray<u8>>,
@@ -537,20 +538,20 @@ impl RootV27_2 {
 
     /// The queue's identity for client commands, and the stamp value it last reached.
     pub(crate) fn queue(&self) -> (QueueInfo, event::EventValue) {
-        (self.boot.info(self.compute_state), self.boot.event.current())
+        (self.client_compute.info(self.compute_state), self.client_compute.event.current())
     }
 
     /// The queue's capacity (position block +0x50).
     pub(crate) fn capacity(&self) -> Result<u32> {
-        Self::word(&self.boot.positions, 0x50)
+        Self::word(&self.client_compute.positions, 0x50)
     }
 
     /// The queue head and the firmware's retired position, which it advances in order.
     pub(crate) fn progress(&self) -> Result<(u32, u32)> {
-        let positions = self.boot.positions.as_slice();
+        let positions = self.client_compute.positions.as_slice();
         crate::pgtable::clean_invalidate_poc(positions.as_ptr(), 0x60);
         crate::pgtable::poc_barrier();
-        Ok((Self::word(&self.boot.positions, 0x40)?, Self::word(&self.boot.positions, 0)?))
+        Ok((Self::word(&self.client_compute.positions, 0x40)?, Self::word(&self.client_compute.positions, 0)?))
     }
 
     pub(crate) fn render_queue(&self, dm: usize) -> (QueueInfo, event::EventValue) {
@@ -576,8 +577,9 @@ impl RootV27_2 {
     }
 
     pub(crate) fn stage_compute(&self, command: u64) -> Result<Submission<'_>> {
-        self.stage_work(&self.boot.positions, &self.boot.pointers, self.boot.info(self.compute_state),
-                        None, PRIORITY_GROUP, COMPUTE, &[command])
+        let queue = &self.client_compute;
+        self.stage_work(&queue.positions, &queue.pointers, queue.info(self.compute_state),
+                        Some(&queue.announced), PRIORITY_GROUP, COMPUTE, &[command])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1080,6 +1082,8 @@ impl RootV27_2 {
             crate::pgtable::clean_poc(data.as_ptr(), data.len());
         }
 
+        let client_compute =
+            DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, PRIORITY_ROW)?;
         let render_queues = [
             DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, RENDER_GROUP)?,
             DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, RENDER_GROUP)?,
@@ -1091,7 +1095,8 @@ impl RootV27_2 {
         core::mem::drop(alloc);
         let root = fw::types::GpuObject::<Self>::new_init_prealloc(root,
             |_| try_init!(Self {
-                graph: graph.clone(), boot, compute_state, render_states, render_queues, channels, _owners: owners,
+                graph: graph.clone(), boot, compute_state, client_compute, render_states, render_queues,
+                channels, _owners: owners,
                 _register_mappings: register_mappings, _controller: controller, _directory: directory,
                 boot_page, globals, status, control, power, extra,
             }),
