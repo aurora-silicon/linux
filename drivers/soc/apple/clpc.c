@@ -1267,6 +1267,48 @@ static const struct file_operations apple_clpc_ane_states_fops = {
 	.release = single_release,
 };
 
+/*
+ * A cluster floor a frequency QoS request can hold (an s32 in kHz) and that
+ * the cluster can reach, @max_khz, where its policy is known (non-zero).
+ */
+static bool apple_clpc_ane_khz_valid(u64 khz, unsigned int max_khz)
+{
+	return khz <= S32_MAX && (!max_khz || khz <= max_khz);
+}
+
+static int apple_clpc_ane_cluster_khz_get(void *data, u64 *val)
+{
+	struct apple_clpc *clpc = data;
+
+	guard(mutex)(&clpc->sample_lock);
+	*val = clpc->ane_cluster_khz;
+	return 0;
+}
+
+/* Writes above the cluster's cpuinfo maximum (or S32_MAX kHz) are refused. */
+static int apple_clpc_ane_cluster_khz_set(void *data, u64 val)
+{
+	struct apple_clpc *clpc = data;
+	struct cpufreq_policy *policy = NULL;
+	unsigned int max_khz = 0;
+
+	if (clpc->ane_cpu >= 0)
+		policy = cpufreq_cpu_get(clpc->ane_cpu);
+	if (policy) {
+		max_khz = policy->cpuinfo.max_freq;
+		cpufreq_cpu_put(policy);
+	}
+	if (!apple_clpc_ane_khz_valid(val, max_khz))
+		return -EINVAL;
+	guard(mutex)(&clpc->sample_lock);
+	clpc->ane_cluster_khz = val;
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(apple_clpc_ane_cluster_khz_fops,
+			 apple_clpc_ane_cluster_khz_get,
+			 apple_clpc_ane_cluster_khz_set, "%llu\n");
+
 static void apple_clpc_free_clusters(struct apple_clpc *clpc)
 {
 	unsigned int i;
@@ -1760,8 +1802,9 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		apple_clpc_policy_nb_register(clpc);
 		if (clpc->policy_nb_added) {
 			clpc->ane_cluster_khz = ane_khz;
-			debugfs_create_u32("ane_cluster_khz", 0600, clpc->debugfs,
-					   &clpc->ane_cluster_khz);
+			debugfs_create_file_unsafe("ane_cluster_khz", 0600,
+						   clpc->debugfs, clpc,
+						   &apple_clpc_ane_cluster_khz_fops);
 		}
 	}
 	if (clpc->ane && !clpc->ane_cluster_khz)
@@ -2421,12 +2464,45 @@ static void apple_clpc_ane_cpu_opp_broken_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, khz, 7u);
 }
 
+/* The ane_cluster_khz knob holds no more than the cluster or a QoS request can. */
+static void apple_clpc_ane_cluster_khz_set_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	u64 val;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_khz_valid(0, 3756000));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_khz_valid(3756000, 3756000));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_khz_valid(3756001, 3756000));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_khz_valid(S32_MAX, 0));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_khz_valid((u64)S32_MAX + 1, 0));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_khz_valid(U64_MAX, UINT_MAX));
+
+	/* Without a cpufreq policy only the QoS bound applies. */
+	mutex_init(&clpc->sample_lock);
+	clpc->ane_cpu = -ENODEV;
+	clpc->ane_cluster_khz = 2616000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cluster_khz_set(clpc, (u64)S32_MAX + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cluster_khz_set(clpc, (u64)U32_MAX + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, clpc->ane_cluster_khz, 2616000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cluster_khz_set(clpc, 3756000), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cluster_khz_get(clpc, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 3756000ull);
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cluster_khz_set(clpc, 0), 0);
+	KUNIT_EXPECT_EQ(test, clpc->ane_cluster_khz, 0u);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&clpc->sample_lock));
+	mutex_destroy(&clpc->sample_lock);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
 	KUNIT_CASE(apple_clpc_ane_states_test),
 	KUNIT_CASE(apple_clpc_ane_cluster_test),
 	KUNIT_CASE(apple_clpc_ane_no_provider_test),
 	KUNIT_CASE(apple_clpc_ane_cpu_opp_broken_test),
+	KUNIT_CASE(apple_clpc_ane_cluster_khz_set_test),
 	KUNIT_CASE(apple_clpc_ane_wake_removal_test),
 	KUNIT_CASE(apple_clpc_halt_removed_policy_test),
 	KUNIT_CASE(apple_clpc_t8132_gpu_input_test),
