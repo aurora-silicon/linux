@@ -2446,11 +2446,35 @@ static void apple_clpc_halt_removed_policy_test(struct kunit *test)
 	mutex_destroy(&clpc->sample_lock);
 }
 
+/*
+ * A node without apple,ane-cpu-opp has no cluster floor (-ENOENT, which lets
+ * a SoC table apply), but one whose property names no node is broken
+ * (-EINVAL), so that it is reported and no table replaces it.
+ */
+static void apple_clpc_ane_cpu_opp_broken_test(struct kunit *test)
+{
+	static const __be32 null_phandle = cpu_to_be32(0);
+	struct property prop = { .name = "apple,ane-cpu-opp" };
+	struct device_node np = {};
+	unsigned int khz = 7;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cpu_opp(&np, &khz), -ENOENT);
+	np.properties = &prop;
+	/* An empty property, as "apple,ane-cpu-opp;" gives. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cpu_opp(&np, &khz), -EINVAL);
+	/* A zero phandle names no node either. */
+	prop.value = (void *)&null_phandle;
+	prop.length = sizeof(null_phandle);
+	KUNIT_EXPECT_EQ(test, apple_clpc_ane_cpu_opp(&np, &khz), -EINVAL);
+	KUNIT_EXPECT_EQ(test, khz, 7u);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
 	KUNIT_CASE(apple_clpc_ane_states_test),
 	KUNIT_CASE(apple_clpc_ane_cluster_test),
 	KUNIT_CASE(apple_clpc_ane_no_provider_test),
+	KUNIT_CASE(apple_clpc_ane_cpu_opp_broken_test),
 	KUNIT_CASE(apple_clpc_ane_wake_removal_test),
 	KUNIT_CASE(apple_clpc_halt_removed_policy_test),
 	KUNIT_CASE(apple_clpc_t8132_gpu_input_test),
