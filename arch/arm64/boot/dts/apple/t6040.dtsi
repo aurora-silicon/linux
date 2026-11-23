@@ -171,7 +171,7 @@
 			opp-level = <11>;
 			opp-microwatt = <4129900>;
 		};
-		opp12 {
+		opp_p1_3756: opp12 {
 			opp-hz = /bits/ 64 <3756000000>;
 			opp-level = <12>;
 			opp-microwatt = <4666300>;
@@ -626,6 +626,14 @@
 
 &{/cpus/cpu-map/cluster2} {
 	/delete-node/ core5;
+};
+
+/*
+ * The ANE engine speed follows the second P cluster (cpu-map cluster2, the
+ * opp_p1 CPUs), with no gain above 3.756 GHz.
+ */
+&clpc {
+	apple,ane-cpu-opp = <&opp_p1_3756>;
 };
 
 /*
