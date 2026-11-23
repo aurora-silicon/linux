@@ -132,7 +132,7 @@ fn encode_compute(
     put64(stream, 0x14, q.compute_state);
     put64(stream, 0x1c, q.queue);
     put32(stream, 0x24, job.context);
-    put32(stream, 0x34, q.slot);
+    // Keep the optional event sequence clear, as on the bootstrap queue.
     put64(stream, 0x3c, cmd_va + 0x1f4);
     put64(stream, 0x158, cmd_va + 0x340);
     for (at, op, selected) in [(0x16c, 0x8000_0003u32, 0x2ccu64), (0x1bc, 3, 0x2d4)] {
