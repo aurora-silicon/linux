@@ -97,12 +97,6 @@ enum apple_clpc_rail {
  * @gpu_dense: submissions per sampling period that make light GPU work
  *	dense, see apple_clpc_gpu_dense(); 0 for none
  * @ane: state of each rail while ANE work is in flight; all zero disables input
- * @ane_cluster: the /cpus/cpu-map cluster whose CPUs' frequency the ANE
- *	engine speed follows, used only without the node's apple,ane-cpu-opp
- * @ane_cluster_khz: minimum frequency of that cluster while ANE work is in
- *	flight; 0 for none
- * @ane_cluster_machine: the machine compatible the cluster floor was
- *	measured on; SoCs sharing this CLPC without it get no cluster floor
  * @gpu_input: the GPU driver reports its work in flight through
  *	apple_clpc_gpu_get(); while there is some, both rails go to the top
  *	of @map (or @gpu where higher), or to @gpu_busy if enabled from the DT
@@ -145,9 +139,6 @@ struct apple_clpc_hw {
 	unsigned int gpu_busy_high;
 	unsigned int gpu_busy_top;
 	u8 ane[APPLE_CLPC_RAILS];
-	unsigned int ane_cluster;
-	unsigned int ane_cluster_khz;
-	const char *ane_cluster_machine;
 	bool idle_on_time;
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
@@ -225,7 +216,10 @@ struct apple_clpc {
 	struct apple_clpc_gpu *gpu;
 	struct apple_clpc_ane *ane;
 	unsigned int ane_states[APPLE_CLPC_RAILS];
-	/* Minimum frequency of hw->ane_cluster while ANE work is in flight. */
+	/*
+	 * Minimum frequency of the cluster of ane_cpu while ANE work is in
+	 * flight, from apple,ane-cpu-opp.
+	 */
 	u32 ane_cluster_khz;
 	int ane_cpu;
 	struct freq_qos_request ane_qos;
@@ -1434,34 +1428,6 @@ out:
 	return found;
 }
 
-/* The first CPU of /cpus/cpu-map/cluster@index, or -ENODEV. */
-static int apple_clpc_cluster_cpu(unsigned int index)
-{
-	struct device_node *map, *cluster, *core, *cpu;
-	char name[16];
-	int id = -ENODEV;
-
-	map = of_find_node_by_path("/cpus/cpu-map");
-	if (!map)
-		return id;
-	snprintf(name, sizeof(name), "cluster%u", index);
-	cluster = of_get_child_by_name(map, name);
-	of_node_put(map);
-	if (!cluster)
-		return id;
-	core = of_get_child_by_name(cluster, "core0");
-	of_node_put(cluster);
-	if (!core)
-		return id;
-	cpu = of_parse_phandle(core, "cpu", 0);
-	of_node_put(core);
-	if (cpu) {
-		id = of_cpu_node_to_id(cpu);
-		of_node_put(cpu);
-	}
-	return id;
-}
-
 /*
  * macOS tells the SMC its power mode through thermalmonitord's 120-byte zETM
  * record, written at every mode change: a record type (0x1d), a version (1), a
@@ -1699,20 +1665,12 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	clpc->ane_cpu = -ENODEV;
 	clpc->ane_until = jiffies;
 	if (clpc->ane) {
-		/* The node names the cluster and its floor; else the table's. */
+		/* The node names the cluster and its floor. */
 		clpc->ane_cpu = apple_clpc_ane_cpu_opp(dev->of_node, &ane_khz);
-		/*
-		 * The property is optional, so a broken one costs only the
-		 * cluster floor. It does not fall back to the table either.
-		 */
+		/* The property is optional, so a broken one costs only the floor. */
 		if (clpc->ane_cpu < 0 && clpc->ane_cpu != -ENOENT)
 			dev_warn(dev, "unusable apple,ane-cpu-opp (%pe), no ANE cluster floor\n",
 				 ERR_PTR(clpc->ane_cpu));
-		if (clpc->ane_cpu == -ENOENT && clpc->hw->ane_cluster_khz &&
-		    of_machine_is_compatible(clpc->hw->ane_cluster_machine)) {
-			clpc->ane_cpu = apple_clpc_cluster_cpu(clpc->hw->ane_cluster);
-			ane_khz = clpc->hw->ane_cluster_khz;
-		}
 	}
 	/* The property is optional: without it, CPU demand alone sets the floors. */
 	if (clpc->hw->gpu_demand)
@@ -2005,12 +1963,11 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 	 * runs on it: MobileNetV1 takes 65-375 us of engine time (mean 165)
 	 * with that cluster at its idle frequency and 88-91 us with it at
 	 * 3.3 GHz or above (no gain above 3.756 GHz, measured at 1.8 to 4.5);
-	 * the first P cluster and the E cluster make no difference.
+	 * the first P cluster and the E cluster make no difference. The
+	 * device tree's apple,ane-cpu-opp names that cluster's 3.756 GHz OPP
+	 * as the floor.
 	 */
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 2 },
-	.ane_cluster = 2,
-	.ane_cluster_khz = 3756000,
-	.ane_cluster_machine = "apple,t6040",
 };
 
 /*
@@ -2317,12 +2274,10 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane.sequence, 4ull);
 	/*
 	 * T8132 holds its top qualified DCS and fabric states for the ANE; its
-	 * cluster floor comes from the device tree only.
+	 * cluster floor comes from the device tree.
 	 */
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane[APPLE_CLPC_DCS], 5);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane[APPLE_CLPC_SOC], 3);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane_cluster_khz, 0u);
-	KUNIT_EXPECT_NULL(test, apple_clpc_hw_t8132.ane_cluster_machine);
 	/* T6040 holds its top qualified DCS and fabric states for the ANE. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.ane[APPLE_CLPC_DCS], 5);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.ane[APPLE_CLPC_SOC], 2);
@@ -2348,7 +2303,7 @@ static void apple_clpc_ane_cluster_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	/* No CPU for the cluster: the floor is never requested. */
 	clpc->ane_cpu = -ENODEV;
-	clpc->ane_cluster_khz = apple_clpc_hw_t6040.ane_cluster_khz;
+	clpc->ane_cluster_khz = 3756000;
 	apple_clpc_ane_cluster(clpc, true, now);
 	KUNIT_EXPECT_FALSE(test, freq_qos_request_active(&clpc->ane_qos));
 	KUNIT_EXPECT_EQ(test, clpc->ane_qos_khz, 0u);
@@ -2356,8 +2311,6 @@ static void apple_clpc_ane_cluster_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, time_before(now, clpc->ane_until));
 	KUNIT_EXPECT_FALSE(test, time_before(now + msecs_to_jiffies(APPLE_CLPC_HOLD_MS),
 					     clpc->ane_until));
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.ane_cluster, 2u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8140.ane_cluster_khz, 0u);
 }
 
 static void apple_clpc_ane_states_test(struct kunit *test)
@@ -2447,9 +2400,8 @@ static void apple_clpc_halt_removed_policy_test(struct kunit *test)
 }
 
 /*
- * A node without apple,ane-cpu-opp has no cluster floor (-ENOENT, which lets
- * a SoC table apply), but one whose property names no node is broken
- * (-EINVAL), so that it is reported and no table replaces it.
+ * A node without apple,ane-cpu-opp simply has no cluster floor (-ENOENT), but
+ * one whose property names no node is broken (-EINVAL), and probe reports it.
  */
 static void apple_clpc_ane_cpu_opp_broken_test(struct kunit *test)
 {

@@ -5,10 +5,10 @@
 The CLPC node's apple,ane-cpu-opp names an OPP of the CPU cluster whose
 frequency sets the Neural Engine's speed. The parser must return a CPU that
 uses the OPP's table and the OPP's frequency in kHz, -ENOENT without the
-property, -EINVAL for a property that names no node (so a SoC with a table
-fallback does not take it), -ENODEV for an OPP no CPU uses, one outside a
-table or one without an opp-hz a frequency QoS request can hold (1 kHz to
-S32_MAX kHz), and put every node it got.
+property, -EINVAL for a property that names no node (which probe reports),
+-ENODEV for an OPP no CPU uses, one outside a table or one without an opp-hz
+a frequency QoS request can hold (1 kHz to S32_MAX kHz), and put every node
+it got.
 
 --mutation names a change to the production source that the matrix must kill.
 """

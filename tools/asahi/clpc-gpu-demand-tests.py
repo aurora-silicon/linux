@@ -448,8 +448,8 @@ static void check_t6040_ane(void) {
  struct apple_clpc c={.hw=&apple_clpc_hw_t6040,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
- c.ane_cpu=9; c.ane_cluster_khz=c.hw->ane_cluster_khz;
- assert(c.hw->ane_cluster==2 && c.ane_cluster_khz==3756000);
+ /* t6040.dtsi apple,ane-cpu-opp: opp_p1 (cluster2) opp12, 3.756 GHz. */
+ c.ane_cpu=9; c.ane_cluster_khz=3756000;
  read_error=vote_error=0; pmgr_status=0; pmp_floor=0; jiffies=2000; published=~0u; qos_min=-1; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && qos_adds==0 && queued_idle);
  ane.active=true; jiffies=2004; apple_clpc_sample(&c);
