@@ -1074,7 +1074,11 @@ impl Backend {
         let mut pages = Some(super::freelist::Pages::for_compute(&alloc, required,
             self.context.vm().memory_client())?);
         let mut alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
-        let mut deferred = DeferredBatch::publication()?;
+        // The scan below retires every queue of every client, not only this owner's: it needs the
+        // collector sized for the whole physical namespace, as the watchdog and cancel paths use.
+        // The per-publication collector (2 * DEPTH events) overflows with EIO once other clients
+        // have more than that to retire, and that EIO fails this client's VM.
+        let mut deferred = DeferredBatch::worker()?;
         let mut growth = None;
         let result = (|| loop {
             // Growth waits for this queue's retirement and for firmware to consume the pool

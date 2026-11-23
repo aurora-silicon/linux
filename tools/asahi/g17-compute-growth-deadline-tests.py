@@ -94,7 +94,7 @@ impl Registry{
 struct Primary;impl Primary{fn notify(&self,_:u32)->Result{Ok(())}}
 struct Firmware{queues:Registry,uat:(),init:(),primary:Primary}
 impl Firmware{fn scan_compute(&mut self,_:Option<()>,_:&mut DeferredBatch)->Result{Ok(())}}
-struct DeferredBatch;impl DeferredBatch{fn publication()->Result<Self>{Ok(Self)}fn finish(&mut self){}}
+struct DeferredBatch;impl DeferredBatch{fn publication()->Result<Self>{Ok(Self)}fn worker()->Result<Self>{Ok(Self)}fn finish(&mut self){}}
 impl Backend{
  fn wait_release(&self,_:&Available,_:u64,admission:&Admission<'_>)->Result{
   let _=admission.slice_ms()?;
