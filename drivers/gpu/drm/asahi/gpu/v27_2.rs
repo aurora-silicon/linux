@@ -114,7 +114,8 @@ fn encode_compute(
     put64(cmd, 0x298, q.stamp);
     put64(cmd, 0x2a0, q.fw_stamp);
     put32(cmd, 0x2a8, stamp_value);
-    put32(cmd, 0x2b0, q.slot);
+    put32(cmd, 0x2ac, q.slot);
+    // Event-control index is zero for the default event-control record. It is not a stamp slot.
     put64(cmd, 0x2cc, timestamps);
     put64(cmd, 0x2d4, timestamps + 8);
     // Command-local dependency latch, enabled with seed 0; the firmware clears 0x10 bytes
