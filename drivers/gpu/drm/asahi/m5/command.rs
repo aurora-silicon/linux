@@ -849,6 +849,18 @@ pub(crate) fn validate_m5_reference_depth<A: GpuAddressSpace>(
     Ok(())
 }
 
+/// The TA register carries the VDM stream as an offset in the window above
+/// the user base, and the user range reaches past that window. Refuse here
+/// what the register encoder would refuse after the job is committed to the
+/// firmware.
+fn check_vdm_stream(vdm_base: u64) -> Result<(), UapiTranslateError> {
+    if vdm_base == 0 || vdm_base & 3 != 0 {
+        return Err(UapiTranslateError::AddressAlignment);
+    }
+    render_desc::vdm_user_offset(vdm_base).map_err(|_| UapiTranslateError::AddressRange)?;
+    Ok(())
+}
+
 pub(crate) fn translate_render_command<A: GpuAddressSpace>(
     command: UapiRenderCommand,
     vertex_attachments: UapiAttachmentList,
@@ -931,9 +943,7 @@ fn translate_render_command_with_capacity<A: GpuAddressSpace>(
     }
     let blocks_per_utile = utile_bytes.div_ceil(2048);
 
-    if command.vdm_base == 0 || command.vdm_base & 3 != 0 {
-        return Err(UapiTranslateError::AddressAlignment);
-    }
+    check_vdm_stream(command.vdm_base)?;
     require_range(address_space, command.vdm_base, 4, GpuAccess::Read)?;
 
     if command.scissor_base == 0 || command.scissor_base & 7 != 0 {
@@ -1213,4 +1223,33 @@ pub(crate) fn translate_compute_command<A: GpuAddressSpace>(
 
 impl TranslatedComputeCommand {
 
+}
+
+#[kernel::macros::kunit_tests(asahi_m5_vdm_window)]
+mod vdm_window_tests {
+    use super::*;
+
+    #[test]
+    fn admission_refuses_what_the_encoder_refuses() {
+        const BASE: u64 = 0x10_0000_0000;
+        let cases = [
+            BASE - 4,
+            BASE,
+            BASE + 0x1000,
+            BASE + (1 << 39) - 4,
+            BASE + (1 << 39),
+            0x90_0000_0000,
+            0x90_0000_1000,
+            (1 << 42) - 4,
+        ];
+        for vdm in cases {
+            let admitted = check_vdm_stream(vdm).is_ok();
+            let encoded = render_desc::vdm_user_offset(vdm).is_ok();
+            assert_eq!(admitted, encoded);
+        }
+        assert_eq!(check_vdm_stream(0x90_0000_0000), Err(UapiTranslateError::AddressRange));
+        assert_eq!(check_vdm_stream(BASE + 2), Err(UapiTranslateError::AddressAlignment));
+        assert_eq!(check_vdm_stream(0), Err(UapiTranslateError::AddressAlignment));
+        assert_eq!(check_vdm_stream(BASE + 0x1000), Ok(()));
+    }
 }

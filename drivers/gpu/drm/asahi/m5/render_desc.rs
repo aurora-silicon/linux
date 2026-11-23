@@ -457,7 +457,7 @@ fn ta_user_offset(address: u64) -> Result<u64, RenderBuildError> {
     Ok(offset)
 }
 
-fn vdm_user_offset(address: u64) -> Result<u64, RenderBuildError> {
+pub(crate) fn vdm_user_offset(address: u64) -> Result<u64, RenderBuildError> {
     let offset = address
         .checked_sub(G17P_USER_BASE)
         .ok_or(RenderBuildError::VdmAddressOutOfRange)?;
