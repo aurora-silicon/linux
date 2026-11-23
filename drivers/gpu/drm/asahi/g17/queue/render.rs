@@ -1990,7 +1990,7 @@ impl Pair {
             active.packet.completion.note_interrupted();
             return recovery::Interrupted::Exact;
         }
-        match self.active.iter().find(|active| active.outer_published) {
+        match self.active.iter().find(|active| active.outer_published && !active.stamps_owed) {
             Some(active) => {
                 active.packet.completion.note_interrupted();
                 recovery::Interrupted::Oldest

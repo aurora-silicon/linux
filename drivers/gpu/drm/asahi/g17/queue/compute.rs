@@ -975,7 +975,7 @@ impl Queue {
             active.packet.completion.note_interrupted();
             return recovery::Interrupted::Exact;
         }
-        match self.active.iter().find(|active| active.ticket.is_some()) {
+        match self.active.iter().find(|active| active.ticket.is_some() && !active.stamps_owed) {
             Some(active) => {
                 active.packet.completion.note_interrupted();
                 recovery::Interrupted::Oldest
