@@ -94,9 +94,13 @@ struct apple_pmgr_ps {
 	 * consumer (apple_pmgr_ps_consumer_off()). The state word before
 	 * power-off, and the retention workaround registers with their values
 	 * before power-off. A failed transition leaves it failed until reboot.
+	 * @consumer_lost: off, but powered off by another writer (the sleep
+	 * driver's display power-down, or the deep sleep itself): its power-on
+	 * starts from what the state word reads then, not from @consumer_saved.
 	 */
 	bool consumer_switched;
 	bool consumer_off;
+	bool consumer_lost;
 	bool consumer_failed;
 	u32 consumer_saved;
 	unsigned int nr_retention;
@@ -929,6 +933,14 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 				return dev_err_probe(dev, -EINVAL, "bad retention workaround\n");
 		}
 		ps->nr_retention = n > 0 ? n / 3 : 0;
+		/*
+		 * Its state and retention words as its firmware runs with them: what a
+		 * power-on after a power-off by another writer (consumer_lost) restores,
+		 * until the consumer's own first power-off saves them again. Reads only.
+		 */
+		regmap_read(regmap, ps->offset, &ps->consumer_saved);
+		for (int i = 0; i < ps->nr_retention; i++)
+			regmap_read(regmap, ps->retention[i].offset, &ps->retention[i].saved);
 	} else if (of_property_present(node, "apple,retention-workaround")) {
 		return dev_err_probe(dev, -EINVAL,
 				     "retention workaround needs a consumer switch\n");
@@ -1167,6 +1179,20 @@ static int apple_pmgr_ps_consumer_state_off(struct apple_pmgr_ps *ps)
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (ret)
 		goto fail;
+	/*
+	 * Lowered by another writer: the sleep driver powers the display domains
+	 * down itself before a sleep that may then be refused. Off once it reads
+	 * off, with nothing written; its power-on starts from the word as it is.
+	 */
+	if (FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_PWRGATE) {
+		if (apple_pmgr_ps_wait(ps, APPLE_PMGR_PS_LEVELS, 0, &cur))
+			return -EBUSY;	/* Not touched: not a failure of this state. */
+		ps->consumer_off = true;
+		ps->consumer_lost = true;
+		dev_dbg(ps->dev, "PS %s: consumer power-off: lowered already: %#x\n",
+			ps->genpd.name, cur);
+		return 0;
+	}
 	if (!apple_pmgr_ps_consumer_ready(reg))
 		return -EBUSY;	/* Not touched: not a failure of this state. */
 	for (unsigned int i = 0; i < ps->nr_retention; i++) {
@@ -1214,7 +1240,9 @@ fail:
  * The native power-on: power on with automatic power management disabled,
  * give the retention registers' workaround bits back the values they had
  * (only those: power-off changed no other), then automatic power management
- * as it was.
+ * as it was. A state another writer powered off (consumer_lost) is powered on
+ * from what its word reads now, which a deep sleep may have reset, with the
+ * workaround bits and automatic power management as last saved.
  */
 static int apple_pmgr_ps_consumer_state_on(struct apple_pmgr_ps *ps)
 {
@@ -1225,8 +1253,14 @@ static int apple_pmgr_ps_consumer_state_on(struct apple_pmgr_ps *ps)
 		return -EIO;
 	if (!ps->consumer_off)
 		return -EALREADY;
-	reg = (ps->consumer_saved & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
-				      APPLE_PMGR_BUSY | APPLE_PMGR_PS_ACTUAL)) |
+	reg = ps->consumer_saved;
+	if (ps->consumer_lost) {
+		ret = regmap_read(ps->regmap, ps->offset, &reg);
+		if (ret)
+			goto fail;
+	}
+	reg = (reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY |
+		       APPLE_PMGR_PS_ACTUAL)) |
 	      FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE);
 	ret = regmap_write(ps->regmap, ps->offset, reg);
 	if (!ret)
@@ -1253,6 +1287,7 @@ static int apple_pmgr_ps_consumer_state_on(struct apple_pmgr_ps *ps)
 			goto fail;
 	}
 	ps->consumer_off = false;
+	ps->consumer_lost = false;
 	dev_dbg(ps->dev, "PS %s: consumer power-on: %#x\n", ps->genpd.name, cur);
 	return 0;
 fail:
@@ -1361,6 +1396,41 @@ int apple_pmgr_ps_consumer_on(struct device *consumer)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_consumer_on);
+
+/* See apple_pmgr_ps_consumer_lost(). */
+static void apple_pmgr_ps_consumer_state_lost(struct apple_pmgr_ps *ps)
+{
+	if (ps->consumer_failed)
+		return;
+	ps->consumer_off = true;
+	ps->consumer_lost = true;
+	dev_dbg(ps->dev, "PS %s: consumer power-off by the sleep\n", ps->genpd.name);
+}
+
+/*
+ * A deep sleep powered @consumer's chain off, whatever the consumer had done
+ * before it: the sleep driver lowers the display domains itself, and the wake
+ * leaves their words as the sleep's power cycle left them. Each state is taken
+ * as off, with nothing written, and the next apple_pmgr_ps_consumer_on()
+ * powers it on from what its word reads then.
+ */
+int apple_pmgr_ps_consumer_lost(struct device *consumer)
+{
+	struct apple_pmgr_ps *chain[APPLE_PMGR_PS_MAX_CHAIN];
+	int n = apple_pmgr_ps_consumer_chain(consumer, chain);
+
+	if (n < 0)
+		return n;
+	for (int i = 0; i < n; i++) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&chain[i]->genpd.slock, flags);
+		apple_pmgr_ps_consumer_state_lost(chain[i]);
+		spin_unlock_irqrestore(&chain[i]->genpd.slock, flags);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_consumer_lost);
 
 /*
  * Whether @consumer's own state, the first of its chain, is powered off: after

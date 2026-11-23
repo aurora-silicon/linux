@@ -15,11 +15,14 @@ int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on);
  * apple,consumer-switched power states that starts at @consumer's power
  * domain. The consumer has stopped its coprocessor before power-off and
  * starts it again after power-on. The check says, changing nothing, whether
- * the power-off can run now.
+ * the power-off can run now. A state another writer has lowered already is
+ * taken as off; after a deep sleep that powered the chain off, lost takes it
+ * as off, so that the next power-on starts from what the words read then.
  */
 int apple_pmgr_ps_consumer_check(struct device *consumer);
 int apple_pmgr_ps_consumer_off(struct device *consumer);
 int apple_pmgr_ps_consumer_on(struct device *consumer);
+int apple_pmgr_ps_consumer_lost(struct device *consumer);
 bool apple_pmgr_ps_consumer_is_off(struct device *consumer);
 #else
 static inline int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on)
@@ -30,6 +33,7 @@ static inline int apple_pmgr_ps_cycle(struct device_node *np) { return -EOPNOTSU
 static inline int apple_pmgr_ps_consumer_check(struct device *consumer) { return -EOPNOTSUPP; }
 static inline int apple_pmgr_ps_consumer_off(struct device *consumer) { return -EOPNOTSUPP; }
 static inline int apple_pmgr_ps_consumer_on(struct device *consumer) { return -EOPNOTSUPP; }
+static inline int apple_pmgr_ps_consumer_lost(struct device *consumer) { return -EOPNOTSUPP; }
 static inline bool apple_pmgr_ps_consumer_is_off(struct device *consumer) { return false; }
 #endif
 

@@ -544,6 +544,81 @@ static void pmgr_ps_consumer_refused_test(struct kunit *test)
 			APPLE_PMGR_PS_ACTIVE);
 }
 
+/*
+ * Lowered already by another writer, the sleep driver's display power-down
+ * before a refused sleep: off with nothing written, and on again from the word
+ * as it reads, with the workaround bits and AUTO as saved (here at probe).
+ */
+static void pmgr_ps_consumer_lowered_test(struct kunit *test)
+{
+	static const u32 on[][2] = {
+		{ 0, 0x0f00000f }, { 0x2504c, 0 }, { 0x25070, 1 }, { 0, 0x1f00000f },
+	};
+	struct pmgr_ps_test_bank *b;
+	struct apple_pmgr_ps *ps = pmgr_ps_test_consumer(test, 0x0f000300, &b);
+
+	ps->consumer_saved = 0x1f0003ff;
+	ps->retention[0].saved = 0;
+	ps->retention[1].saved = 1;
+	b->word[0x2504c / 4] = 3;
+	b->word[0x25070 / 4] = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_consumer_state_off(ps), 0);
+	KUNIT_EXPECT_EQ(test, b->nr_log, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->consumer_off);
+	KUNIT_EXPECT_TRUE(test, ps->consumer_lost);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_state_off(ps), -EALREADY);
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_consumer_state_on(ps), 0);
+	pmgr_ps_test_expect_log(test, b, on, ARRAY_SIZE(on));
+	KUNIT_EXPECT_FALSE(test, ps->consumer_lost);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_state_on(ps), -EALREADY);
+}
+
+/* Lowered but not yet off: left alone, and not failed. */
+static void pmgr_ps_consumer_lowering_test(struct kunit *test)
+{
+	struct pmgr_ps_test_bank *b;
+	struct apple_pmgr_ps *ps = pmgr_ps_test_consumer(test, 0x0f0000f0, &b);
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_state_off(ps), -EBUSY);
+	KUNIT_EXPECT_EQ(test, b->nr_log, 0U);
+	KUNIT_EXPECT_FALSE(test, ps->consumer_off);
+	KUNIT_EXPECT_FALSE(test, ps->consumer_failed);
+}
+
+/*
+ * Powered off by a deep sleep with the consumer's chain on: taken as off with
+ * nothing written, then on from the word the wake left, not the saved one.
+ */
+static void pmgr_ps_consumer_lost_test(struct kunit *test)
+{
+	static const u32 on[][2] = {
+		{ 0, 0x0000000f }, { 0x2504c, 0 }, { 0x25070, 1 }, { 0, 0x1000000f },
+	};
+	struct pmgr_ps_test_bank *b;
+	struct apple_pmgr_ps *ps = pmgr_ps_test_consumer(test, 0x1f0003ff, &b);
+
+	ps->consumer_saved = 0x1f0003ff;
+	ps->retention[0].saved = 0;
+	ps->retention[1].saved = 1;
+	apple_pmgr_ps_consumer_state_lost(ps);
+	KUNIT_EXPECT_EQ(test, b->nr_log, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->consumer_off);
+	/* What the wake left: reset, with the retention words as the sleep wrote them. */
+	b->word[0] = 0x00000300;
+	b->word[0x2504c / 4] = 3;
+	b->word[0x25070 / 4] = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_consumer_state_on(ps), 0);
+	pmgr_ps_test_expect_log(test, b, on, ARRAY_SIZE(on));
+
+	/* A failed state stays failed. */
+	ps = pmgr_ps_test_consumer(test, 0x1f0003ff, &b);
+	ps->consumer_failed = true;
+	apple_pmgr_ps_consumer_state_lost(ps);
+	KUNIT_EXPECT_FALSE(test, ps->consumer_off);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_state_on(ps), -EIO);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -563,6 +638,9 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_consumer_retention_mask_test),
 	KUNIT_CASE(pmgr_ps_consumer_plain_test),
 	KUNIT_CASE(pmgr_ps_consumer_refused_test),
+	KUNIT_CASE(pmgr_ps_consumer_lowered_test),
+	KUNIT_CASE(pmgr_ps_consumer_lowering_test),
+	KUNIT_CASE(pmgr_ps_consumer_lost_test),
 	{}
 };
 
