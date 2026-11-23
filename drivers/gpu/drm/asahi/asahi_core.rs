@@ -27,6 +27,8 @@ mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
 mod gpu;
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+mod g14_v27_2;
 mod hw;
 mod initdata;
 mod m3;
