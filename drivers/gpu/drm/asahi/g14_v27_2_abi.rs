@@ -2,6 +2,9 @@
 
 //! G14 firmware queue and event records with no kernel or MMIO dependencies.
 
+#[cfg(not(test))]
+use kernel::prelude::kunit_tests;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueueError {
     Geometry,
@@ -50,7 +53,7 @@ impl GrowRequest {
     }
 }
 
-#[cfg_attr(not(test), kernel::kunit_tests(asahi_g14_fw_queues))]
+#[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
     use super::*;
