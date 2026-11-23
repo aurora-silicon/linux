@@ -1284,6 +1284,9 @@ impl GpuManagerG14V13_5 {
     pub(crate) fn new_render_buffer(&self, ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>) -> Result<buffer::BufferG14V13_5> {
         let mut alloc = self.alloc();
-        buffer::BufferG14V13_5::new(self, &mut alloc, ualloc, ualloc_priv, &self.buffer_mgr)
+        buffer::BufferG14V13_5::new(
+            self, &mut alloc, ualloc, ualloc_priv, &self.buffer_mgr,
+            buffer::ParameterListPlacement::KernelGpuRead,
+        )
     }
 }
