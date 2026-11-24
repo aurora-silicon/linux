@@ -63,6 +63,9 @@ def fixture():
         item(control, 'fn kill_route('),
         item(control, 'fn hold_owner('),
         item(control, 'fn waits_as_failed('),
+        line(control, 'const KILL_WAIT_LIMIT_NS:'),
+        line(control, 'const KILL_RETRY_NS:'),
+        item(control, 'fn kill_beside('),
         '#[cfg(test)]\n' + item(control, 'mod render_kill_target_tests {'),
     ])
     firmware = '\n'.join(item(control, signature) for signature in [
