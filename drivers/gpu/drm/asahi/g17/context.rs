@@ -1302,6 +1302,13 @@ impl WorkStateLease {
         let [completed, counted] = self.context.work.lock().progress(word)?;
         Ok([word, completed, counted])
     }
+
+    /// The firmware owes this node's stamps now: every kick counted on it completed, and no
+    /// older node of the context is live. Until an older node drains the firmware withholds them
+    /// ([`Self::older_node`]).
+    pub(crate) fn stamps_due(&self) -> Result<bool> {
+        Ok(self.older_node().is_none() && self.drained()?)
+    }
     pub(crate) fn add_submitted_kicks(&self, kicks: u32) -> Result<u32> {
         self.context
             .work

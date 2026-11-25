@@ -2469,6 +2469,11 @@ impl Pair {
     /// Work no other owner can bind this pair past: a quarantine, or a group whose stamps are
     /// owed. Only the firmware draining the pair (the stamps, or a kill of its context) or a
     /// processor stop ends either, so admission holds the slot from every other owner meanwhile.
+    /// A group of this pair retired without its stamps, which the firmware still owes.
+    pub(crate) fn owes_stamps(&self) -> bool {
+        self.active.iter().any(|active| active.stamps_owed)
+    }
+
     pub(crate) fn unreusable_work(&self) -> bool {
         self.quarantined || self.active.iter().any(|active| active.stamps_owed)
     }

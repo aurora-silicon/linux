@@ -277,6 +277,9 @@ pub(super) struct Registry {
     /// Control word of each completion-ring slot as of the last scan that read it.
     completion_seen: KVVec<u64>,
     teardown: super::teardown::Pending,
+    /// Vacated compute descriptor rings the firmware may still store through
+    /// (`compute::ParkedRing`), at most `compute::MAX_PARKED`.
+    parked: KVec<compute::ParkedRing>,
 }
 
 impl Registry {
@@ -340,6 +343,7 @@ impl Registry {
                 seen
             },
             teardown: super::teardown::Pending::new()?,
+            parked: KVec::with_capacity(compute::MAX_PARKED, GFP_KERNEL)?,
         })
     }
 
@@ -1098,7 +1102,26 @@ impl Registry {
         let consumer = init.control_consumer()?.load(Ordering::Relaxed);
         let producer = init.control_producer()?.load(Ordering::Relaxed);
         super::channel::observe_control(consumer, producer);
+        // Work retired without its stamps is still in the firmware, which stores the stamps it
+        // withheld behind it only when it drains it (`compute::ring_owed`).
+        let withheld = self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.owes_stamps())
+            || self.render_owes_stamps();
         let mut freed = 0;
+        let mut index = 0;
+        while index < self.parked.len() {
+            if !deferred.vacated_room() { break; }
+            let qid = self.parked[index].qid();
+            let stamp = self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+                .find(|queue| queue.qid() == qid)
+                .map(|queue| queue.stamp());
+            if self.parked[index].releasable(stamp, withheld) {
+                deferred.defer_vacated(compute::Vacated::parked(self.parked.swap_remove(index)));
+                freed += 1;
+            } else {
+                index += 1;
+            }
+        }
         for mut queue in self
             .compute
             .iter_mut()
@@ -1106,7 +1129,12 @@ impl Registry {
             .filter_map(|entry| entry.queue.as_deref_mut())
         {
             if !deferred.vacated_room() { break; }
-            if let Some(vacated) = queue.observe_vacancy(consumer, producer)? {
+            let park_room = self.parked.len() < compute::MAX_PARKED;
+            if let Some(mut vacated) = queue.observe_vacancy(consumer, producer, withheld, park_room)? {
+                if let Some(ring) = vacated.take_park() {
+                    // `park_room` checked the capacity, reserved at probe.
+                    self.parked.push_within_capacity(ring).map_err(|_| EIO)?;
+                }
                 deferred.defer_vacated(vacated);
                 freed += 1;
             }

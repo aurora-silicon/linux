@@ -81,6 +81,77 @@ pub(crate) struct Vacated {
     _pages: Option<crate::g17::freelist::Pages>,
     _descriptors: Option<mmu::KernelMapping>,
     _ring: Option<DescriptorRing>,
+    /// The ring, when the firmware may still store through it: the caller parks it.
+    park: Option<ParkedRing>,
+}
+
+impl Vacated {
+    /// A parked ring the firmware is done with, to be dropped off-lock like any vacated backing.
+    pub(crate) fn parked(ring: ParkedRing) -> Self {
+        Self { _alias: None, _pages: None, _descriptors: None, _ring: None, park: Some(ring) }
+    }
+    pub(crate) fn take_park(&mut self) -> Option<ParkedRing> {
+        self.park.take()
+    }
+}
+
+/// Vacated descriptor rings kept out of the pool at once, at most (`ParkedRing`): 16 MiB.
+pub(crate) const MAX_PARKED: usize = 32;
+
+/// The firmware may still store a stamp through a vacated ring: kicks were published into it
+/// (`newest`), and the queue's `stamp` does not cover the newest (or cannot be read), or the
+/// stamps of the newest kick's work-state node are not due (`stores_due`; None without a node).
+///
+/// The firmware stores an ioctl's stamps through each kick's own descriptor only once its node
+/// drained and no older node of its context is live (`WorkStateLease::stamps_due`), and every
+/// descriptor's stamp_va names the queue's one stamp word: a later kick can move the word past an
+/// older kick whose store is still to come. Stamps of a context come due in node order.
+fn stamp_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>) -> bool {
+    newest.is_some_and(|kick| {
+        !stamp.is_some_and(|stamp| retirement::stamp_covers(stamp, kick)) || stores_due == Some(false)
+    })
+}
+
+/// As `stamp_owed`, or kicks were published into the ring while the device holds work retired
+/// without its stamps (`withheld`): the firmware flushes the stamps it withheld behind such work
+/// only when it drains it, and the kick's own stamp and node may look settled before that
+/// (2026-11-24, m4.184 and m4.185: the crash stored a withheld stamp through a vacated ring
+/// that the pool had reused zero-filled, 5-16 ms after the vacancy, 60-140 ms after a render
+/// watchdog gave up).
+fn ring_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>, withheld: bool) -> bool {
+    stamp_owed(stamp, newest, stores_due) || (newest.is_some() && withheld)
+}
+
+/// A vacated descriptor ring the firmware may still store through. It stays mapped and keeps
+/// its content (the pool zero-fills an object only when it reuses it) until `releasable`. No
+/// VM has a view of it: the owner's client alias went at the vacancy, and the queue rearms a
+/// fresh ring for its next owner.
+pub(crate) struct ParkedRing {
+    _ring: DescriptorRing,
+    qid: u8,
+    newest_kick: u64,
+    work: Option<Arc<WorkStateLease>>,
+}
+
+impl ParkedRing {
+    pub(crate) fn qid(&self) -> u8 {
+        self.qid
+    }
+    /// Whether the firmware is done with it, given its QID's queue `stamp` now (None without a
+    /// queue for the QID any more: nothing reads that word then, and only the node and the
+    /// device decide) and whether the device still holds work retired without its stamps. A
+    /// node whose stamps came due is let go: a held node counts as live ahead of every newer node
+    /// of its context.
+    pub(crate) fn releasable(&mut self, stamp: Option<Option<u32>>, withheld: bool) -> bool {
+        let due = self.work.as_ref().map(|work| work.stamps_due().unwrap_or(false));
+        if due == Some(true) {
+            self.work = None;
+        }
+        match stamp {
+            Some(stamp) => !ring_owed(stamp, Some(self.newest_kick), due, withheld),
+            None => due != Some(false) && !withheld,
+        }
+    }
 }
 
 pub(crate) struct Binding {
@@ -708,6 +779,11 @@ pub(crate) struct Queue {
     pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
     replay_retirement: bool,
     replay_error: Option<Error>,
+    /// The newest kick published into the current descriptor ring, and its ioctl's work-state
+    /// node: until both are settled the firmware may still store through the ring (`ring_owed`).
+    /// The lease goes at the first retirement pass that finds its stamps due.
+    newest_kick: Option<u64>,
+    newest_work: Option<Arc<WorkStateLease>>,
     replay_prepared: bool,
     /// Since when the replay front waits for its render consumers (see compute_replay).
     consumer_wait_since: Option<u64>,
@@ -842,6 +918,8 @@ impl Queue {
             pending_failed,
             replay_retirement: false,
             replay_error: None,
+            newest_kick: None,
+            newest_work: None,
             replay_prepared: false,
             consumer_wait_since: None,
             exit: None,
@@ -1338,6 +1416,9 @@ impl Queue {
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result {
         if recovery_state == 0 { self.retire_configuration(epoch)?; }
+        if self.stores_due() == Some(true) {
+            self.newest_work = None;
+        }
         if self.quarantined || !self.selected(masks) {
             return Ok(());
         }
@@ -1831,6 +1912,42 @@ fn release_pending(released: bool, quarantined: bool, active: usize, retiring: b
     released && !quarantined && (active != 0 || retiring)
 }
 
+#[kunit_tests(asahi_g17_compute_parked_rings)]
+mod parked_ring_tests {
+    use super::{ring_owed, stamp_owed};
+
+    #[test]
+    fn a_ring_is_owed_until_its_stamp_covers_the_newest_kick() {
+        let due = Some(true);
+        // Nothing published; kicks 0x4e..=0x50 not stamped; covered, also by a newer stamp; an
+        // unreadable stamp keeps it.
+        assert!(!stamp_owed(Some(0), None, None));
+        assert!(stamp_owed(Some(0x4d00), Some(0x50), due));
+        assert!(!stamp_owed(Some(0x5000), Some(0x50), due));
+        assert!(!stamp_owed(Some(0x5100), Some(0x50), due));
+        assert!(stamp_owed(None, Some(0x50), due));
+    }
+
+    #[test]
+    fn a_ring_is_owed_while_its_newest_kicks_stamps_are_withheld() {
+        // 2026-11-24 05:05 UTC (m4.184): q70 vacated its ring with the stamp at its newest kick
+        // 681 (0x2a9); the firmware stored a withheld stamp through slot 1 of the reused ring.
+        assert!(stamp_owed(Some(0x2a900), Some(0x2a9), Some(false)));
+        assert!(!stamp_owed(Some(0x2a900), Some(0x2a9), Some(true)));
+    }
+
+    #[test]
+    fn a_ring_is_owed_while_the_device_holds_owed_stamps() {
+        // 2026-11-24 16:01 UTC (m4.185): q114 vacated with its stamp at its newest kick 440
+        // (0x1b8) and that kick's node stamps due; kick 439's stamp came through the reused ring
+        // 5 ms later, 62 ms after a render watchdog give-up left a render's stamps owed.
+        assert!(ring_owed(Some(0x1b800), Some(0x1b8), Some(true), true));
+        assert!(!ring_owed(Some(0x1b800), Some(0x1b8), Some(true), false));
+        // Nothing published into the ring: nothing to store through it.
+        assert!(!ring_owed(Some(0x1b800), None, None, true));
+    }
+}
+
 #[kunit_tests(asahi_g17_compute_admission)]
 mod admission_tests {
     use super::*;
@@ -2278,6 +2395,7 @@ impl Queue {
             _pages: None,
             _descriptors: descriptors,
             _ring: ring,
+            park: None,
         })
     }
     /// An idle retained queue whose USC backing may be given back.
@@ -2440,10 +2558,26 @@ impl Queue {
     /// Detaches the USC backing once the firmware's control consumer passed the
     /// release. The caller frees the returned backing after releasing the
     /// device mutex.
+    /// The stamps of `newest_work`'s node are due; an unreadable node counts as not due.
+    fn stores_due(&self) -> Option<bool> {
+        self.newest_work.as_ref().map(|work| work.stamps_due().unwrap_or(false))
+    }
+    /// A command of this queue retired without its stamp, which the firmware still owes.
+    pub(crate) fn owes_stamps(&self) -> bool {
+        self.active.iter().any(|active| active.stamps_owed)
+    }
+    pub(crate) fn stamp(&self) -> Option<u32> {
+        self.graph.stamp().ok()
+    }
+    /// `withheld`: the device holds work retired without its stamps. A ring the firmware may
+    /// still store through (`ring_owed`) comes back as `Vacated::take_park`, and needs a free
+    /// parking place (`park_room`); without one the vacancy waits for the next pass.
     pub(crate) fn observe_vacancy(
         &mut self,
         consumer: u32,
         producer: u32,
+        withheld: bool,
+        park_room: bool,
     ) -> Result<Option<Vacated>> {
         if self.growing {
             return Ok(None);
@@ -2452,6 +2586,10 @@ impl Queue {
             return Ok(None);
         };
         if !crate::g17::freelist::control_consumed(consumer, producer, cursor)? {
+            return Ok(None);
+        }
+        let owed = ring_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due(), withheld);
+        if owed && !park_room {
             return Ok(None);
         }
         // The retained owner binding's client alias pins the backing: detach it
@@ -2466,6 +2604,14 @@ impl Queue {
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
         let ring = self.graph.vacate_ring();
+        let newest_kick = self.newest_kick.take();
+        let work = self.newest_work.take();
+        let (ring, park) = match (ring, newest_kick) {
+            (Some(ring), Some(newest_kick)) if owed => {
+                (None, Some(ParkedRing { _ring: ring, qid: self.qid(), newest_kick, work }))
+            }
+            (ring, _) => (ring, None),
+        };
         self.pool_phase = PoolPhase::Vacant;
         self.release_sent_ns = None;
         Ok(Some(Vacated {
@@ -2473,6 +2619,7 @@ impl Queue {
             _pages: pages,
             _descriptors: descriptors,
             _ring: ring,
+            park,
         }))
     }
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
@@ -2508,6 +2655,7 @@ impl Queue {
             _pages: None,
             _descriptors: descriptors,
             _ring: old_ring,
+            park: None,
         });
         Ok((self.pool.descriptor()?, vacated))
     }
@@ -2588,6 +2736,7 @@ impl Queue {
             _pages: pages.take(),
             _descriptors: None,
             _ring: None,
+            park: None,
         })
     }
 
@@ -3298,6 +3447,9 @@ impl Queue {
                     descriptor.write_mcache(mcache_writes, mcache_context)
                 })?;
             }
+            // From here the firmware may store through this descriptor (`ring_owed`).
+            self.newest_kick = Some(kick_timestamp.get());
+            self.newest_work = Some(work.clone());
             if !self.graph.m5 && first {
                 self.graph.context_high.as_mut().ok_or(EINVAL)?.write(
                     0x200,

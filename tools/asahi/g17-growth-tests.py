@@ -39,13 +39,13 @@ struct Queue {
  pool_phase:PoolPhase,release_sent_ns:Option<u64>,pool:Pool,binding:Option<Binding>,previous:Option<Previous>,graph:Graph,
  active:Fifo,replays:Fifo,quarantined:bool,released:bool,retirement_ready:bool,
  retired_by_teardown:bool,released_at:u64,exit:Option<()>,needs_fresh_backing:bool,
- source_hint:ReaderHint,source_readers:AtomicU32,
+ source_hint:ReaderHint,source_readers:AtomicU32,newest_kick:Option<u64>,newest_work:Option<Arc<WorkStateLease>>,
 }
 fn idle(live:&Arc<AtomicUsize>)->Queue{Queue{owner:Some(1),channel_index:0,binding_noted:false,installed:true,growing:false,channel_error:false,growth:None,
  free_list_generation:0,configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21)),fail:false},
  binding:Some(Binding{context:Context::new(live),pool_alias:Some(1),descriptors:Some(2)}),previous:None,graph:Graph,
  active:Fifo{len:0},replays:Fifo{len:0},quarantined:false,released:false,retirement_ready:true,
- retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0)}}
+ retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0),newest_kick:None,newest_work:None}}
 impl Queue {
  fn kill_unfinished(&self)->bool{false}
  fn clear_binding_note(&mut self){if self.binding_noted{if let Some(binding)=&self.binding{binding.context.note_compute_binding(false);}self.binding_noted=false;}}
@@ -93,21 +93,45 @@ impl Pool {
 enum ControlRecord {FreeListRelease(u64)}
 struct Rings;
 impl Rings {fn publish_control(_:&initdata::InitData,_:&ControlRecord)->Result<u32>{Ok(3)}}
-struct Vacated {_alias:Option<u64>,_pages:Option<Pages>,_descriptors:Option<u64>,_ring:Option<u64>}
-impl Graph {fn vacate_ring(&mut self)->Option<u64>{Some(1)}}
+struct Vacated {_alias:Option<u64>,_pages:Option<Pages>,_descriptors:Option<u64>,_ring:Option<u64>,park:Option<ParkedRing>}
+impl Vacated {
+ fn parked(ring:ParkedRing)->Self{Self{_alias:None,_pages:None,_descriptors:None,_ring:None,park:Some(ring)}}
+ fn take_park(&mut self)->Option<ParkedRing>{self.park.take()}
+}
+thread_local!{static STAMP:std::cell::Cell<u32>=std::cell::Cell::new(0);}
+impl Graph {fn vacate_ring(&mut self)->Option<u64>{Some(1)} fn stamp(&self)->Result<u32>{Ok(STAMP.with(|s|s.get()))}}
+mod retirement {
+ pub fn stamp_covers(word:u32,kick:u64)->bool{let d=word.wrapping_sub((kick as u32).wrapping_shl(8));d&0xff==0&&d<0x8000_0000}
+}
+struct WorkStateLease; impl WorkStateLease {fn stamps_due(&self)->Result<bool>{Ok(true)}}
+struct ParkedRing {_ring:u64,qid:u8,newest_kick:u64,work:Option<Arc<WorkStateLease>>}
+''' + item(source,'fn stamp_owed(') + '\n' + item(source,'fn ring_owed(') + '\nimpl ParkedRing {\n' + item(source,'pub(crate) fn qid(&self) -> u8 {\n        self.qid') + '\n' + item(source,'pub(crate) fn releasable(') + '\n}\n' + r'''
 ''' + '#[derive(Clone, Copy)]\n' + item(source, 'pub(crate) struct Growth') + r'''
 impl Queue {
  fn qid(&self)->u8{7}
+ fn stores_due(&self)->Option<bool>{None}
+ fn owes_stamps(&self)->bool{false}
+ fn stamp(&self)->Option<u32>{self.graph.stamp().ok()}
 ''' + methods + r'''
 }
 struct Entry {queue:Option<Box<Queue>>}
-struct Registry {compute:Vec<Option<Entry>>}
+struct Parked(Vec<ParkedRing>);
+impl Parked {
+ fn len(&self)->usize{self.0.len()}
+ fn swap_remove(&mut self,i:usize)->ParkedRing{self.0.swap_remove(i)}
+ fn push_within_capacity(&mut self,r:ParkedRing)->std::result::Result<(),ParkedRing>{if self.0.len()<compute::MAX_PARKED{self.0.push(r);Ok(())}else{Err(r)}}
+}
+impl std::ops::Index<usize> for Parked {type Output=ParkedRing; fn index(&self,i:usize)->&ParkedRing{&self.0[i]}}
+impl std::ops::IndexMut<usize> for Parked {fn index_mut(&mut self,i:usize)->&mut ParkedRing{&mut self.0[i]}}
+mod compute {pub(crate) use super::{ParkedRing,Vacated}; pub const MAX_PARKED:usize=1;}
+struct Registry {compute:Vec<Option<Entry>>,parked:Parked}
 struct DeferredBatch {vacated:Vec<Vacated>,capacity:usize}
 impl DeferredBatch {
  fn vacated_room(&self)->bool{self.vacated.len()<self.capacity}
  fn defer_vacated(&mut self,v:Vacated){assert!(self.vacated_room());self.vacated.push(v)}
 }
 impl Registry {
+ fn render_owes_stamps(&self)->bool{false}
 ''' + observe + r'''
 }
 fn main(){
@@ -123,7 +147,7 @@ fn main(){
   assert!(q.begin_growth(&init,ComputeCapacity::Blocks(40)).is_err(),"another builder cannot steal growth");
   if close_first {q.release_owner().unwrap();}
   CONSUMER.store(if consumed_first{3}else{2},Ordering::SeqCst);
-  assert!(q.observe_vacancy(CONSUMER.load(Ordering::SeqCst),3).unwrap().is_none(),"live builder owns growth");
+  assert!(q.observe_vacancy(CONSUMER.load(Ordering::SeqCst),3,false,true).unwrap().is_none(),"live builder owns growth");
   // Timeout, epoch invalidation, notify/MMIO error all run this same abort.
   assert_eq!(q.abort_growth(token).unwrap(),Some(false));
   assert!(!q.growing);assert!(q.owner.is_none());assert_eq!(q.growth,None);
@@ -131,7 +155,7 @@ fn main(){
   assert!(q.pool.pages.is_some(),"abort must retain backing");
   assert_eq!(q.release_sent_ns,Some(now_ns()),"abort must not refresh or discard an owned deadline");
   assert!(!q.reusable(),"published release still owns backing");
-  let mut registry=Registry{compute:vec![Some(Entry{queue:Some(Box::new(q))})]};
+  let mut registry=Registry{compute:vec![Some(Entry{queue:Some(Box::new(q))})],parked:Parked(vec![])};
   let mut deferred=DeferredBatch{vacated:vec![],capacity:0};
   assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),0,"collector pressure retains mappings");
   deferred.capacity=1;
@@ -154,7 +178,7 @@ fn main(){
   assert_eq!(pages.as_ref().unwrap().0,20,"failed rearm preserves tentative pages");
   assert_eq!(q.pool.pages.as_ref().unwrap().0,10,"failed rearm preserves old pages");
   assert_eq!(alias,Some(30));assert_eq!(q.binding.as_ref().unwrap().pool_alias,Some(1));
-  q.abort_growth(token).unwrap();assert!(q.observe_vacancy(3,3).unwrap().is_some());
+  q.abort_growth(token).unwrap();assert!(q.observe_vacancy(3,3,false,true).unwrap().is_some());
  }
  let mut q=idle(&live);q.retirement_ready=true;q.begin_growth(&init,ComputeCapacity::Blocks(40)).unwrap();
  let token=q.growth_token().unwrap();let mut pages=Some(Pages(20,39));let mut alias=Some(30);
@@ -166,7 +190,21 @@ fn main(){
  assert_eq!(q.release_sent_ns,None,"committed replacement clears the witnessed release deadline");
  assert_eq!(old._pages.unwrap().0,10);assert_eq!(old._alias,Some(1));assert!(pages.is_none());assert!(alias.is_none());
  assert_eq!(q.pool.pages.as_ref().unwrap().0,20);assert_eq!(q.abort_growth(token).unwrap(),None,"committed growth cannot be aborted");
- println!("PASS production growth: abort before/after consumption and close; stale witness/collector preserve backing; failed row/header rearm preserves both owners; commit invalidates abort token");
+ // A ring the firmware may still store through is parked, and the queue is vacant at once.
+ STAMP.with(|s|s.set(0x4d00));
+ let mut q2=idle(&live);q2.retirement_ready=true;q2.newest_kick=Some(0x50);q2.release_owner().unwrap();
+ q2.pool_phase=PoolPhase::ReleaseSent(3);CONSUMER.store(3,Ordering::SeqCst);
+ let mut registry=Registry{compute:vec![Some(Entry{queue:Some(Box::new(q2))})],parked:Parked(vec![])};
+ let mut deferred=DeferredBatch{vacated:vec![],capacity:4};
+ assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),1);
+ assert_eq!(registry.parked.len(),1,"an owed ring is parked, not returned");
+ assert!(deferred.vacated[0]._ring.is_none(),"the parked ring is not dropped");
+ {let q=registry.compute[0].as_ref().unwrap().queue.as_ref().unwrap();assert!(q.pool_phase==PoolPhase::Vacant);assert!(q.newest_kick.is_none());}
+ assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),0,"still owed");
+ STAMP.with(|s|s.set(0x5000));
+ assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),1,"released once the stamp covers it");
+ assert_eq!(registry.parked.len(),0);assert!(deferred.vacated.last().unwrap().park.is_some());
+ println!("PASS production growth: abort before/after consumption and close; stale witness/collector preserve backing; failed row/header rearm preserves both owners; commit invalidates abort token; an owed ring is parked with the queue vacant, released once covered");
 }
 '''
 
@@ -179,7 +217,8 @@ def main():
              ('missing-abort-transfer', source.replace('self.growing = false;\n        self.growth = None;\n        self.release_owner().map(Some)', 'self.release_owner().map(Some)')),
              ('ignore-growth-target', source.replace('if !pages.as_ref().ok_or(EINVAL)?.fits_capacity(target) {', 'if false {')),
              ('ignore-consumption', source.replace('if !crate::g17::freelist::control_consumed(consumer, producer, cursor)? {', 'if false {')),
-             ('ignore-collector-pressure', source.replace('if !deferred.vacated_room() { break; }', ''))]
+             ('ignore-collector-pressure', source.replace('if !deferred.vacated_room() { break; }', '')),
+             ('park-nothing', source.replace('if owed && !park_room {', 'if false {').replace('(Some(ring), Some(newest_kick)) if owed =>', '(Some(ring), Some(newest_kick)) if false =>'))]
     with tempfile.TemporaryDirectory(prefix='g17-growth-') as tmp:
         for name, code in cases:
             path=Path(tmp)/(name+'.rs');path.write_text(code);binary=path.with_suffix('')
