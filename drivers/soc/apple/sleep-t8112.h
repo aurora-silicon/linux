@@ -9,17 +9,28 @@
  * entry/wake sequences are verified.
  */
 
+#define T8112_PS_SBR		0x100
+#define T8112_PS_AIC		0x108
+#define T8112_PS_DWI		0x110
 #define T8112_PS_GPIO		0x120
 #define T8112_PS_SIO_CPU	0x1c0
+#define T8112_PS_APCIE		0x348
 #define T8112_PS_DISP0_SYS	0x370
 #define T8112_PS_DISP0_FE	0x378
 #define T8112_PS_APCIE_GP	0x400
 #define T8112_PS_ANS		0x428
 #define T8112_PS_GFX		0x430
 #define T8112_PS_APCIE_ST	0x450
+#define T8112_PS_ATC0_COMMON	0x458
+#define T8112_PS_ATC1_COMMON	0x480
 #define T8112_PS_SEP		0xc00
 #define T8112_PS_DISP0_CPU0	0x10000
 
+#define T8112_AON_ATC0_USB_AON	0x88
+#define T8112_AON_ATC1_USB_AON	0x90
+#define T8112_AON_ATC0_USB	0x98
+#define T8112_AON_ATC1_USB	0xa0
+#define T8112_AON_NUB_FABRIC	0xa8
 #define T8112_AON_DEBUG_SWITCH	0xb8
 
 /* Every PMGR power-state word in the T8112 device tree (t8112-pmgr.dtsi). */
@@ -44,6 +55,17 @@ static const u32 t8112_ps_all[] = {
 static const u32 t8112_ps_aon_all[] = {
 	0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0,
 	0xb8,
+};
+
+/* Parent-first wake order for core, PCIe/ANS, and ATC domains (t8112-pmgr.dtsi). */
+static const u32 t8112_ps_wake_order[] = {
+	T8112_PS_SEP, T8112_PS_SBR, T8112_PS_AIC, T8112_PS_DWI, T8112_PS_GPIO,
+	T8112_PS_APCIE, T8112_PS_ANS, T8112_PS_APCIE_GP, T8112_PS_APCIE_ST,
+	T8112_PS_ATC0_COMMON, T8112_PS_ATC1_COMMON,
+};
+
+static const u32 t8112_ps_aon_wake_order[] = {
+	T8112_AON_NUB_FABRIC, T8112_AON_ATC0_USB_AON, T8112_AON_ATC1_USB_AON,
 };
 
 static struct {
@@ -200,6 +222,10 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.ndisp = 1,
 	.nmcc = 4,
 	.pmu_usid = 0xe,
+	/* Stowe PMU on nub-spmi0:0e (info-leg_scrpad = 0xf700, boot-stage = 0xf701). */
+	.pmu_sleep_reg = 0xf701,
+	.pmu_sleep_val = 0x50,
+	.spmi_notify_sleep = 0x2000001,
 	.wake_mask = 0x08,
 	.wake_status = 0x24,
 	.wake_words = 7,
@@ -216,6 +242,8 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	},
 	.ps_all = SLEEP_WORDS(t8112_ps_all),
 	.ps_aon_all = SLEEP_WORDS(t8112_ps_aon_all),
+	.ps_wake_order = SLEEP_WORDS(t8112_ps_wake_order),
+	.ps_aon_wake_order = SLEEP_WORDS(t8112_ps_aon_wake_order),
 	.gate_coprocs = t8112_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t8112_gate_coprocs),
 };
