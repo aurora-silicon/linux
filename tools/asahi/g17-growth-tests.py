@@ -51,7 +51,7 @@ impl Queue {
  fn clear_binding_note(&mut self){if self.binding_noted{if let Some(binding)=&self.binding{binding.context.note_compute_binding(false);}self.binding_noted=false;}}
  fn clear_owner(&mut self,stamp:bool){self.clear_binding_note();self.owner=None;self.channel_index=0;if stamp{self.released_at=now_ns();}}
 ''' + item(source,'pub(crate) fn release_owner(') + item(source,'pub(crate) fn reusable(') + '\n}\n'
-    methods = '\n'.join(item(source, sig) for sig in ['pub(crate) fn begin_growth(', 'pub(crate) fn finish_growth(', 'pub(crate) fn growth_token(', 'pub(crate) fn abort_growth(', 'pub(crate) fn observe_vacancy('])
+    methods = '\n'.join(item(source, sig) for sig in ['pub(crate) fn begin_growth(', 'pub(crate) fn finish_growth(', 'pub(crate) fn growth_token(', 'pub(crate) fn abort_growth(', 'pub(crate) fn observe_vacancy(', 'fn park_if_owed(']) 
     replace = item((ROOT / 'freelist.rs').read_text(), 'pub(crate) fn replace_pages(')
     observe = item((ROOT / 'runtime.rs').read_text(), 'pub(super) fn observe_pool_releases(').replace('pub(super) ', '').replace('super::initdata::', 'initdata::').replace('super::channel::', 'g17::channel::')
     return text + r'''
@@ -104,6 +104,7 @@ mod retirement {
  pub fn stamp_covers(word:u32,kick:u64)->bool{let d=word.wrapping_sub((kick as u32).wrapping_shl(8));d&0xff==0&&d<0x8000_0000}
 }
 struct WorkStateLease; impl WorkStateLease {fn stamps_due(&self)->Result<bool>{Ok(true)}}
+type DescriptorRing=u64;
 struct ParkedRing {_ring:u64,qid:u8,newest_kick:u64,work:Option<Arc<WorkStateLease>>}
 ''' + item(source,'fn stamp_owed(') + '\n' + item(source,'fn ring_owed(') + '\nimpl ParkedRing {\n' + item(source,'pub(crate) fn qid(&self) -> u8 {\n        self.qid') + '\n' + item(source,'pub(crate) fn releasable(') + '\n}\n' + r'''
 ''' + '#[derive(Clone, Copy)]\n' + item(source, 'pub(crate) struct Growth') + r'''
@@ -132,6 +133,7 @@ impl DeferredBatch {
 }
 impl Registry {
  fn render_owes_stamps(&self)->bool{false}
+ fn withheld(&self)->bool{self.compute.iter().flatten().filter_map(|e|e.queue.as_deref()).any(|q|q.owes_stamps())||self.render_owes_stamps()}
 ''' + observe + r'''
 }
 fn main(){

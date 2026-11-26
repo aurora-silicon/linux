@@ -175,7 +175,7 @@ def build(mutation=None):
         'pub(crate) fn needs_fresh_backing(', 'pub(crate) fn pool_vacant(', 'pub(crate) fn pool_serves(',
         'pub(crate) fn pool_fits(', 'pub(crate) fn recycled_pending(', 'pub(crate) fn vacancy_pending(',
         'pub(crate) fn pool_release_pending(', 'pub(crate) fn vacate_candidate(', 'pub(crate) fn released_at(',
-        'pub(crate) fn has_ring(', 'pub(crate) fn rearm(\n', 'pub(crate) fn vacate(&mut self',
+        'pub(crate) fn has_ring(', 'fn park_if_owed(', 'pub(crate) fn rearm(\n', 'pub(crate) fn vacate(&mut self',
         'pub(crate) fn observe_vacancy(', 'pub(crate) fn shareable(', 'pub(crate) fn owner(&self)',
         'pub(crate) fn channel_index(&self)', 'pub(crate) fn is_primary(&self)', 'pub(crate) fn active_len(&self)',
         'pub(crate) fn has_replays(&self)', 'pub(crate) fn configuring(&self)', 'pub(crate) fn context(&self)',
@@ -195,7 +195,7 @@ def build(mutation=None):
     registry_fns = registry_fns.replace('pub(super) ', '').replace('super::freelist::ComputeCapacity', 'ComputeCapacity') \
         .replace('super::pairs::', '').replace('super::initdata::InitData', 'InitData') \
         .replace('crate::g17::freelist::Pages', 'Pages').replace('compute::DescriptorRing', 'DescriptorRing') \
-        .replace('super::freelist::PoolDescriptor', 'PoolDescriptor').replace('compute::Vacated', 'Vacated')
+        .replace('super::freelist::PoolDescriptor', 'PoolDescriptor').replace('compute::Vacated', 'Vacated').replace('compute::MAX_PARKED', 'MAX_PARKED')
     enum = item(runtime, 'pub(super) enum SiblingSource').replace('pub(super) ', '')
     pairs_fns = '\n'.join([
         'const SIBLING_MIN_IN_FLIGHT: usize = '
@@ -233,7 +233,8 @@ def build(mutation=None):
             'if let Some(qid) = foreign {', 'self.give_back_foreign(qid)?;', 'return Err(ENOSPC);'),
     }
     checks = '\n'.join(f'    assert!({str(ok).lower()}, "structure: {name}");' for name, ok in structure.items())
-    return (TEMPLATE.replace('@@ENUM@@', enum).replace('@@PAIRS@@', pairs_fns).replace('@@QUEUE@@', queue_fns)
+    owed = item(queue, 'fn stamp_owed(') + '\n' + item(queue, 'fn ring_owed(')
+    return (TEMPLATE.replace('@@OWED@@', owed).replace('@@ENUM@@', enum).replace('@@PAIRS@@', pairs_fns).replace('@@QUEUE@@', queue_fns)
             .replace('@@POOL@@', pool_fns).replace('@@REGISTRY@@', registry_fns).replace('@@STRUCTURE@@', checks))
 
 
@@ -288,7 +289,14 @@ pub struct DescriptorRing;
 pub struct PoolDescriptor(u32);
 pub struct InitData { control_cursor: std::cell::Cell<u32> }
 pub struct KernelMapping;
-pub struct Vacated { _alias: Option<KernelMapping>, _pages: Option<Pages>, _descriptors: Option<KernelMapping>, _ring: Option<DescriptorRing> }
+pub struct Vacated { _alias: Option<KernelMapping>, _pages: Option<Pages>, _descriptors: Option<KernelMapping>, _ring: Option<DescriptorRing>, park: Option<ParkedRing> }
+impl Vacated { fn take_park(&mut self) -> Option<ParkedRing> { self.park.take() } }
+pub struct ParkedRing { _ring: DescriptorRing, qid: u8, newest_kick: u64, work: Option<()> }
+const MAX_PARKED: usize = 2;
+mod retirement {
+    pub fn stamp_covers(word: u32, kick: u64) -> bool { let d = word.wrapping_sub((kick as u32).wrapping_shl(8)); d & 0xff == 0 && d < 0x8000_0000 }
+}
+@@OWED@@
 pub struct FreeListRelease;
 enum ControlRecord { FreeListRelease(FreeListRelease) }
 struct Rings;
@@ -311,6 +319,7 @@ pub struct Graph { ring: Option<DescriptorRing>, m5: bool }
 impl Graph {
     fn rearm_ring(&mut self, ring: DescriptorRing) -> Option<DescriptorRing> { self.ring.replace(ring) }
     fn vacate_ring(&mut self) -> Option<DescriptorRing> { self.ring.take() }
+    fn stamp(&self) -> Result<u32> { Ok(0) }
 }
 pub struct Binding { context: Arc<Context>, pool_alias: Option<KernelMapping>, descriptors: Option<KernelMapping> }
 pub struct Pool { id: u16, client_vm: u32, pages: Option<Pages>, cap: u32 }
@@ -330,13 +339,14 @@ pub struct Queue {
     previous: Option<()>, source_hint: SourceHint, source_readers: AtomicU32, rearm_for: Option<u64>,
     pool: Pool, graph: Graph, binding: Option<Binding>, release_sent_ns: Option<u64>,
     free_list_generation: u64, released_at: u64, claims: u32, awaiting_witness: bool,
-    channel_index: u8, sustained: bool, retained_owner: Option<FirmwarePages>,
+    channel_index: u8, sustained: bool, retained_owner: Option<FirmwarePages>, newest_kick: Option<u64>, newest_work: Option<()>,
 }
 impl Queue {
 @@QUEUE@@
     // No context of these cases has a kill pending (`Queue::kill_unfinished`).
     fn kill_unfinished(&self) -> bool { false }
     fn qid(&self) -> u8 { self.qid }
+    fn stores_due(&self) -> Option<bool> { None }
     fn sustained(&self) -> bool { self.sustained }
     /// The production entry check of bind_owner_channel(); the views of the new VM are not modelled.
     fn bind_owner_channel(&mut self, owner: u64, context: Arc<Context>, channel_index: u8) -> Result {
@@ -373,8 +383,10 @@ impl Admission {
 }
 struct Teardown { releasing: Vec<u32> }
 impl Teardown { fn releasing(&self, context: &Arc<Context>) -> bool { self.releasing.contains(&context.id) } }
-struct Registry { compute: Vec<Option<Entry>>, qids: Qids, admission: Admission, teardown: Teardown }
+struct Registry { compute: Vec<Option<Entry>>, qids: Qids, admission: Admission, teardown: Teardown, parked: Vec<ParkedRing> }
 impl Registry {
+    fn withheld(&self) -> bool { false }
+    fn park(&mut self, vacated: Option<&mut Vacated>) -> Result { if let Some(ring) = vacated.and_then(|v| v.take_park()) { self.parked.push(ring); } Ok(()) }
     const POOL_RETRY_NS: u64 = 100_000_000;
 @@REGISTRY@@
     fn queue(&self, qid: u8) -> std::cell::Ref<'_, Queue> {
@@ -390,7 +402,7 @@ impl Registry {
         let consumer = init.control_cursor.get();
         for entry in self.compute.iter_mut().flatten() {
             let mut queue = entry.queue.0.borrow_mut();
-            let _ = queue.observe_vacancy(consumer, consumer).unwrap();
+            let _ = queue.observe_vacancy(consumer, consumer, false, true).unwrap();
         }
     }
     fn push(&mut self, queue: Queue) { self.compute.push(Some(Entry { queue: Slot(RefCell::new(queue)) })); }
@@ -411,7 +423,7 @@ fn bound(qid: u8, owner: u64, context: &Arc<Context>, active: usize) -> Queue {
         graph: Graph { ring: Some(DescriptorRing), m5: true },
         binding: Some(Binding { context: context.clone(), pool_alias: None, descriptors: None }),
         release_sent_ns: None, free_list_generation: 1, released_at: 0, claims: 0, awaiting_witness: false,
-        channel_index: 0, sustained: true, retained_owner: None,
+        channel_index: 0, sustained: true, retained_owner: None, newest_kick: None, newest_work: None,
     }
 }
 /// An idle queue whose owner released it at `released_at`; its pool still serves `vm`.
@@ -467,7 +479,7 @@ fn add_sibling(reg: &mut Registry, init: &InitData, owner: u64, context: &Arc<Co
 }
 
 fn registry() -> Registry {
-    Registry { compute: Vec::new(), qids: Qids { fit: false }, admission: Admission, teardown: Teardown { releasing: Vec::new() } }
+    Registry { compute: Vec::new(), qids: Qids { fit: false }, admission: Admission, teardown: Teardown { releasing: Vec::new() }, parked: Vec::new() }
 }
 
 const B: u64 = 2;

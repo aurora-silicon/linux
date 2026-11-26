@@ -2377,12 +2377,17 @@ impl Queue {
         Some(binding)
     }
     /// A recycled vacant sibling queue whose descriptor ring still awaits off-lock release
-    /// before re-arming with fresh backing.
-    pub(crate) fn take_recycled_ring(&mut self) -> Option<Vacated> {
+    /// before re-arming with fresh backing. A ring the firmware may still store through is
+    /// parked as at a vacancy (`observe_vacancy`, with `withheld` and `park_room` as there).
+    pub(crate) fn take_recycled_ring(&mut self, withheld: bool, park_room: bool) -> Option<Vacated> {
         if !self.recycled_pending()
             || self.pool_phase != PoolPhase::Vacant
             || self.graph.ring.is_none()
         {
+            return None;
+        }
+        let owed = ring_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due(), withheld);
+        if owed && !park_room {
             return None;
         }
         let descriptors = self
@@ -2390,13 +2395,26 @@ impl Queue {
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
         let ring = self.graph.vacate_ring();
+        let (ring, park) = self.park_if_owed(ring, owed);
         Some(Vacated {
             _alias: None,
             _pages: None,
             _descriptors: descriptors,
             _ring: ring,
-            park: None,
+            park,
         })
+    }
+    /// The ring that leaves this queue, parked when `owed`. Its kicks go with it: the next ring
+    /// starts without any (`newest_kick`, `newest_work`).
+    fn park_if_owed(&mut self, ring: Option<DescriptorRing>, owed: bool) -> (Option<DescriptorRing>, Option<ParkedRing>) {
+        let newest_kick = self.newest_kick.take();
+        let work = self.newest_work.take();
+        match (ring, newest_kick) {
+            (Some(ring), Some(newest_kick)) if owed => {
+                (None, Some(ParkedRing { _ring: ring, qid: self.qid(), newest_kick, work }))
+            }
+            (ring, _) => (ring, None),
+        }
     }
     /// An idle retained queue whose USC backing may be given back.
     ///
@@ -2604,14 +2622,7 @@ impl Queue {
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
         let ring = self.graph.vacate_ring();
-        let newest_kick = self.newest_kick.take();
-        let work = self.newest_work.take();
-        let (ring, park) = match (ring, newest_kick) {
-            (Some(ring), Some(newest_kick)) if owed => {
-                (None, Some(ParkedRing { _ring: ring, qid: self.qid(), newest_kick, work }))
-            }
-            (ring, _) => (ring, None),
-        };
+        let (ring, park) = self.park_if_owed(ring, owed);
         self.pool_phase = PoolPhase::Vacant;
         self.release_sent_ns = None;
         Ok(Some(Vacated {
@@ -2625,12 +2636,23 @@ impl Queue {
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
     /// the caller writes before binding an owner, plus any previous sibling descriptor
     /// ring to drop off-lock.
+    ///
+    /// A sibling's previous ring the firmware may still store through is parked as at a vacancy
+    /// (`observe_vacancy`, with `withheld` and `park_room` as there); without room the rearm
+    /// waits (EAGAIN) rather than drop it.
     pub(crate) fn rearm(
         &mut self,
         pages: crate::g17::freelist::Pages,
         ring: DescriptorRing,
+        withheld: bool,
+        park_room: bool,
     ) -> Result<(PoolDescriptor, Option<Vacated>)> {
         if !self.can_rearm() {
+            return Err(EAGAIN);
+        }
+        let owed = self.graph.ring.is_some()
+            && ring_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due(), withheld);
+        if owed && !park_room {
             return Err(EAGAIN);
         }
         let descriptors = self
@@ -2650,12 +2672,13 @@ impl Queue {
         self.pool_phase = PoolPhase::Populated;
         self.release_sent_ns = None;
         self.needs_fresh_backing = false;
-        let vacated = (old_ring.is_some() || descriptors.is_some()).then_some(Vacated {
+        let (old_ring, park) = self.park_if_owed(old_ring, owed);
+        let vacated = (old_ring.is_some() || park.is_some() || descriptors.is_some()).then_some(Vacated {
             _alias: None,
             _pages: None,
             _descriptors: descriptors,
             _ring: old_ring,
-            park: None,
+            park,
         });
         Ok((self.pool.descriptor()?, vacated))
     }

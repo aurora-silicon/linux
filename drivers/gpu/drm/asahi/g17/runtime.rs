@@ -963,14 +963,36 @@ impl Registry {
         pages: crate::g17::freelist::Pages,
         ring: compute::DescriptorRing,
     ) -> Result<(super::freelist::PoolDescriptor, Option<compute::Vacated>)> {
-        let mut queue = self
-            .compute
-            .iter_mut()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref_mut())
-            .find(|queue| queue.qid() == qid)
-            .ok_or(EAGAIN)?;
-        queue.rearm(pages, ring)
+        let withheld = self.withheld();
+        let park_room = self.parked.len() < compute::MAX_PARKED;
+        let (descriptor, mut vacated) = {
+            let mut queue = self
+                .compute
+                .iter_mut()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref_mut())
+                .find(|queue| queue.qid() == qid)
+                .ok_or(EAGAIN)?;
+            queue.rearm(pages, ring, withheld, park_room)?
+        };
+        self.park(vacated.as_mut())?;
+        Ok((descriptor, vacated))
+    }
+
+    /// Work retired without its stamps is still in the firmware, which stores the stamps it
+    /// withheld behind it only when it drains it (`compute::ring_owed`).
+    fn withheld(&self) -> bool {
+        self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref()).any(|queue| queue.owes_stamps())
+            || self.render_owes_stamps()
+    }
+
+    /// Takes a ring the firmware may still store through out of `vacated` and parks it. The
+    /// caller checked the room (`park_room`), reserved at probe.
+    fn park(&mut self, vacated: Option<&mut compute::Vacated>) -> Result {
+        if let Some(ring) = vacated.and_then(|vacated| vacated.take_park()) {
+            self.parked.push_within_capacity(ring).map_err(|_| EIO)?;
+        }
+        Ok(())
     }
 
     /// Reserves the vacant queue `qid` for `owner`'s re-arm, as [`Self::bind_reusable`] does for a
@@ -1104,9 +1126,7 @@ impl Registry {
         super::channel::observe_control(consumer, producer);
         // Work retired without its stamps is still in the firmware, which stores the stamps it
         // withheld behind it only when it drains it (`compute::ring_owed`).
-        let withheld = self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
-            .any(|queue| queue.owes_stamps())
-            || self.render_owes_stamps();
+        let withheld = self.withheld();
         let mut freed = 0;
         let mut index = 0;
         while index < self.parked.len() {
@@ -5226,6 +5246,7 @@ impl super::Firmware {
     ) -> Result<Option<u64>> {
         let mut freed = false;
         let mut releasing = false;
+        let withheld = self.queues.withheld();
         for mut queue in self
             .queues
             .compute
@@ -5237,7 +5258,12 @@ impl super::Firmware {
             queue.recycle_killed()?;
             queue.recycle_quarantined_idle()?;
             if deferred.vacated_room() {
-                if let Some(vacated) = queue.take_recycled_ring() {
+                let park_room = self.queues.parked.len() < compute::MAX_PARKED;
+                if let Some(mut vacated) = queue.take_recycled_ring(withheld, park_room) {
+                    if let Some(ring) = vacated.take_park() {
+                        // `park_room` checked the capacity, reserved at probe.
+                        self.queues.parked.push_within_capacity(ring).map_err(|_| EIO)?;
+                    }
                     deferred.defer_vacated(vacated);
                     freed = true;
                 }
