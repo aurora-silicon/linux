@@ -1886,6 +1886,7 @@
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
 			iommus = <&sep_dart 0>;
+			power-domains = <&ps_sep>, <&ps_gpio>;
 			status = "disabled";
 		};
 
