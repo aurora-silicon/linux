@@ -1311,6 +1311,22 @@
 			/* child nodes are added in t8103-pmgr.dtsi */
 		};
 
+		sleep: sleep@23b700000 {
+			compatible = "apple,t8112-sleep";
+			reg = <0x2 0x3b700000 0x0 0xcc000>,
+			      <0x2 0x3d280000 0x0 0x7c000>,
+			      <0x2 0x3b000000 0x0 0x70000>,
+			      <0x2 0x3d004000 0x0 0x48>,
+			      <0x2 0x3b734000 0x0 0x10>,
+			      <0x2 0x3d2b0000 0x0 0x30>,
+			      <0x2 0x3d714000 0x0 0x100>;
+			reg-names = "ps", "ps-aon", "clk-mux", "wake",
+				    "cpu-start", "wdt", "spmi";
+			apple,display-coprocessors = <&dcp>;
+			apple,pinctrl = <&pinctrl_ap>;
+			status = "disabled";
+		};
+
 		cio_reset: reset-controller@23b790000 {
 			compatible = "apple,t8112-cio-reset", "apple,t8103-cio-reset";
 			reg = <0x2 0x3b790000 0x0 0x8000>;
