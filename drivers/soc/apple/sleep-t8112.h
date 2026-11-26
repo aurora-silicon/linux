@@ -33,6 +33,16 @@
 #define T8112_AON_NUB_FABRIC	0xa8
 #define T8112_AON_DEBUG_SWITCH	0xb8
 
+#define T8112_SYS_HID4			sys_reg(3, 0, 15, 4, 0)
+#define T8112_SYS_EHID4			sys_reg(3, 0, 15, 4, 1)
+#define T8112_HID4_DISABLE_DC_MVA	BIT_ULL(11)
+#define T8112_HID4_DISABLE_DC_SW_L2	BIT_ULL(44)
+#define T8112_HID4_DC_MASK		(T8112_HID4_DISABLE_DC_MVA | T8112_HID4_DISABLE_DC_SW_L2)
+#define T8112_MPIDR_P_CORE		BIT_ULL(16)
+
+#define T8112_SYS_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
+#define T8112_CYC_WFI_MODE		GENMASK_ULL(25, 24)
+
 /* Every PMGR power-state word in the T8112 device tree (t8112-pmgr.dtsi). */
 static const u32 t8112_ps_all[] = {
 	0x100, 0x108, 0x110, 0x118, 0x120, 0x128, 0x130, 0x160, 0x168, 0x170,
@@ -166,8 +176,120 @@ static void t8112_aic_mask_noop(void)
 {
 }
 
+static __always_inline bool t8112_is_pcore(void)
+{
+	return !!(read_sysreg(mpidr_el1) & T8112_MPIDR_P_CORE);
+}
+
+static __always_inline u64 t8112_read_hid4(bool pcore)
+{
+	return pcore ? read_sysreg_s(T8112_SYS_HID4)
+		     : read_sysreg_s(T8112_SYS_EHID4);
+}
+
+static __always_inline void t8112_write_hid4(bool pcore, u64 val)
+{
+	if (pcore)
+		write_sysreg_s(val, T8112_SYS_HID4);
+	else
+		write_sysreg_s(val, T8112_SYS_EHID4);
+	isb();
+}
+
+/*
+ * Register-only dc csw across all implemented data/unified cache levels
+ * (L1 + L2 on T8112). Must run with HID4/EHID4 DISABLE_DC_SW_L2 cleared so
+ * set/way L2 maintenance instructions are not ignored as NOPs.
+ */
+static __always_inline void t8112_dcache_clean_all_levels(void)
+{
+	u64 r_clidr, r_ccidx, r_lvl, r_ctype, r_ccsidr, r_lshift;
+	u64 r_way, r_mset, r_wshift, r_set, r_tmp;
+
+	asm volatile(
+		"dsb sy\n\t"
+		"mrs %[clidr], clidr_el1\n\t"
+		"mrs %[ccidx], id_aa64mmfr2_el1\n\t"
+		"ubfx %[ccidx], %[ccidx], #20, #4\n\t"
+		"mov %[lvl], #0\n\t"
+		"1:\n\t"
+		"cmp %[lvl], #7\n\t"
+		"b.hs 5f\n\t"
+		"add %[tmp], %[lvl], %[lvl], lsl #1\n\t"
+		"lsr %[ctype], %[clidr], %[tmp]\n\t"
+		"and %[ctype], %[ctype], #7\n\t"
+		"cbz %[ctype], 5f\n\t"
+		"cmp %[ctype], #2\n\t"
+		"b.lo 4f\n\t"
+		"cmp %[ctype], #4\n\t"
+		"b.hi 4f\n\t"
+		"lsl %[tmp], %[lvl], #1\n\t"
+		"msr csselr_el1, %[tmp]\n\t"
+		"isb\n\t"
+		"mrs %[ccsidr], ccsidr_el1\n\t"
+		"and %[lshift], %[ccsidr], #7\n\t"
+		"add %[lshift], %[lshift], #4\n\t"
+		"cbnz %[ccidx], 20f\n\t"
+		"ubfx %[way], %[ccsidr], #3, #10\n\t"
+		"ubfx %[mset], %[ccsidr], #13, #15\n\t"
+		"b 21f\n\t"
+		"20:\n\t"
+		"ubfx %[way], %[ccsidr], #3, #21\n\t"
+		"ubfx %[mset], %[ccsidr], #32, #24\n\t"
+		"21:\n\t"
+		"clz %w[wshift], %w[way]\n\t"
+		"2:\n\t"
+		"mov %[set], %[mset]\n\t"
+		"lsl %[ctype], %[way], %[wshift]\n\t"
+		"orr %[ctype], %[ctype], %[lvl], lsl #1\n\t"
+		"3:\n\t"
+		"lsl %[tmp], %[set], %[lshift]\n\t"
+		"orr %[tmp], %[ctype], %[tmp]\n\t"
+		"dc csw, %[tmp]\n\t"
+		"subs %[set], %[set], #1\n\t"
+		"b.ge 3b\n\t"
+		"subs %[way], %[way], #1\n\t"
+		"b.ge 2b\n\t"
+		"dsb sy\n\t"
+		"4:\n\t"
+		"add %[lvl], %[lvl], #1\n\t"
+		"b 1b\n\t"
+		"5:\n\t"
+		"msr csselr_el1, xzr\n\t"
+		"dsb sy\n\t"
+		"isb\n\t"
+		: [clidr] "=&r"(r_clidr),
+		  [ccidx] "=&r"(r_ccidx),
+		  [lvl] "=&r"(r_lvl),
+		  [ctype] "=&r"(r_ctype),
+		  [ccsidr] "=&r"(r_ccsidr),
+		  [lshift] "=&r"(r_lshift),
+		  [way] "=&r"(r_way),
+		  [mset] "=&r"(r_mset),
+		  [wshift] "=&r"(r_wshift),
+		  [set] "=&r"(r_set),
+		  [tmp] "=&r"(r_tmp)
+		:
+		: "cc", "memory");
+}
+
 static void t8112_deep_wfi_arm(void)
 {
+	bool pcore = t8112_is_pcore();
+	u64 hid4 = t8112_read_hid4(pcore);
+
+	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DC_MASK);
+	t8112_dcache_clean_all_levels();
+	t8112_write_hid4(pcore, hid4);
+
+	sysreg_clear_set_s(T8112_SYS_CYC_OVRD, 0, T8112_CYC_WFI_MODE);
+	isb();
+	sysreg_clear_set_s(SYS_APL_DEEP_SLEEP, 0, DEEP_SLEEP_ENABLE);
+	isb();
+	if (is_kernel_in_hyp_mode()) {
+		dsb(sy);
+		t8142_el1_wfi();
+	}
 }
 
 static int t8112_sleep_cpu_prepare(u64 mpidr)
