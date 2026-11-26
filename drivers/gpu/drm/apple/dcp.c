@@ -79,6 +79,7 @@
 #include <linux/sizes.h>
 #include "dcp-fabric-effects.h"
 #include "dcp-fabric.h"
+#include "dcp-hdcp-drv.h"
 #include "dcp-hdmi.h"
 #include "dcp-syslog.h"
 #include "dcp-refresh.h"
@@ -1943,6 +1944,9 @@ static struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
 		if (ep)
 			return ep;
 	}
+	/* The DP device endpoint HDCP started. */
+	if (dcp_hdcp_route(dcp, endpoint))
+		return dcp_hdcp_route(dcp, endpoint);
 	/* DPAV 0x2a on H17P overlaps the legacy DPTX endpoint number. */
 	if (dcp->dcpavservep && endpoint == dcp->dcpavservep->endpoint)
 		return dcp->dcpavservep;
@@ -1960,6 +1964,12 @@ static struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
 	default:
 		return NULL;
 	}
+}
+
+/* Whether something already drives @endpoint (HDCP starts only idle ones). */
+bool dcp_endpoint_routed(struct apple_dcp *dcp, u8 endpoint)
+{
+	return !!dcp_afkep(dcp, endpoint);
 }
 
 /* RX and the watchdog may race to finish one present, never both. */
@@ -5606,6 +5616,9 @@ int dcp_start(struct platform_device *pdev)
 	}
 
 
+	/* Before any endpoint announces its services: they are matched by name. */
+	dcp_hdcp_init(dcp);
+
 	/* Even if nothing starts, dcp_wait_ready() must find it initialised. */
 	init_completion(&dcp->start_done);
 	mutex_init(&dcp->s2r_dart_lock);
@@ -5756,6 +5769,7 @@ int dcp_start(struct platform_device *pdev)
 		dcp_cec_register(dcp);
 	}
 #endif
+	dcp_hdcp_start_endpoints(dcp);
 
 	return ret;
 }
@@ -6146,6 +6160,9 @@ void dcp_poweron(struct platform_device *pdev)
 	unsigned long remaining;
 	int ret;
 
+	/* A new link: DCP opens a new HDCP session once it is up. */
+	dcp_hdcp_link_changed(dcp);
+
 	/* T6040 S2R: powered once the link is back (dcp_t6040_ext_link_down()). */
 	if (READ_ONCE(dcp->t6040_relinking))
 		return;
@@ -6468,6 +6485,9 @@ void dcp_poweroff(struct platform_device *pdev)
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	bool display_gone = false;
 	int ret;
+
+	/* DPMS off ends any HDCP session; the next power-on starts another. */
+	dcp_hdcp_link_changed(dcp);
 
 	/* T6040 S2R: this pipe is off until its link work is through. */
 	if (READ_ONCE(dcp->t6040_relinking))
@@ -8602,6 +8622,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	if (dcp->notch_rows)
 		apple_panel_notch_publish(0, 0);
 	dcp_ext_idle_close(dcp, true);
+	dcp_hdcp_fini(dcp);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		apple_sleep_v27_unregister(dev);
 	/* Restore a soft-off panel while the IOMFB queue is still active. */
@@ -11804,6 +11825,7 @@ static int dcp_s2r_suspend(struct apple_dcp *dcp)
 	int ret;
 
 	iomfb_v27_idle_cache_cancel(dcp);
+	dcp_hdcp_link_changed(dcp);
 
 	/*
 	 * Not bound into the display subsystem (a component unbind released the RTKit
