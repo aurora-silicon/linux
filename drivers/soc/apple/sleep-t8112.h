@@ -182,6 +182,13 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		}
 	}
 
+	{
+		int ret = apple_sleep_read_wake_sources(s);
+
+		if (ret)
+			return ret;
+	}
+
 	s->driver_down = devm_bitmap_zalloc(s->dev, resource_size(&s->ps_res) / 4, GFP_KERNEL);
 	if (!s->driver_down)
 		return -ENOMEM;
@@ -631,6 +638,17 @@ static const struct apple_sleep_gate_coproc t8112_gate_coprocs[] = {
 	{ "/soc/smc@23e400000" },
 };
 
+static const struct apple_sleep_wake_name t8112_wake_names[] = {
+	{ 14, "AOP.GPIO.IRQ6" },
+	{ 54, "NUB.SPMI0Sw3IRQ" },
+	{ 76, "SMC.CPUWakeupAP" },
+	{ 81, "SMC.OutboxNotEmpty" },
+	{ 133, "ATC0.USBWakeup" },
+	{ 134, "ATC1.USBWakeup" },
+};
+
+static const u32 t8112_wake_required[] = { 54 };
+
 static const struct apple_sleep_ops t8112_sleep_ops = {
 	.deep_wfi_arm = t8112_deep_wfi_arm,
 	.resume = cpu_resume,
@@ -677,16 +695,19 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.pmu_sleep_val = 0x50,
 	.spmi_notify_sleep = 0x2000001,
 	.wake_mask = 0x08,
-	.wake_status = 0x24,
-	.wake_words = 7,
-	.wake_last_word = GENMASK(16, 0),
+	.wake_status = 0x1c,
+	.wake_words = 5,
+	.wake_last_word = 0x03ffffff,
+	.wake_names = t8112_wake_names,
+	.nwake_names = ARRAY_SIZE(t8112_wake_names),
+	.wake_required = t8112_wake_required,
+	.nwake_required = ARRAY_SIZE(t8112_wake_required),
 	.ps_aon_debug_switch = T8112_AON_DEBUG_SWITCH,
 	.ps = {
 		.disp = { { T8112_PS_DISP0_CPU0, T8112_PS_DISP0_FE, T8112_PS_DISP0_SYS } },
 		.sio_cpu = T8112_PS_SIO_CPU,
 		.sep = T8112_PS_SEP,
 		.gpio = T8112_PS_GPIO,
-		.ans = T8112_PS_ANS,
 		.apcie_gp = T8112_PS_APCIE_GP,
 		.apcie_st = T8112_PS_APCIE_ST,
 	},
