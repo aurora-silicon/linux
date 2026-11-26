@@ -1052,6 +1052,14 @@ const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     confirm_ioreg_len: false,
 };
 
+/// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
+/// (the ADT's second segment, offset 0x2f000, size 0x46000 on J413) has to be kept. When the
+/// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
+const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
+    sram_backup: Some((0x2f000, 0x46000)),
+    ..HW_CFG_DEFAULT
+};
+
 /// T8122: the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
 /// (the ADT's second segment, offset 0x36000, size 0x47000) has to be kept. When the
 /// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
@@ -1085,6 +1093,7 @@ kernel::of_device_table!(
     OF_TABLE,
     <PmpDriver as platform::Driver>::IdInfo,
     [
+        (of::DeviceId::new(c"apple,t8112-pmp-v2"), &HW_CFG_T8112),
         (of::DeviceId::new(c"apple,t8122-pmp-v2"), &HW_CFG_T8122),
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &HW_CFG_T8132),
         (of::DeviceId::new(c"apple,t8140-pmp-v2"), &HW_CFG_T8140),
