@@ -10162,8 +10162,8 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 };
 
 #include "sleep-t8103.h"
-#include "sleep-t8112.h"
 #include "sleep-t8122.h"
+#include "sleep-t8112.h"
 
 /*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a

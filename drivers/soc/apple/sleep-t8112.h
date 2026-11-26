@@ -189,6 +189,17 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 			return ret;
 	}
 
+	/* Ensure the EL1 deep-WFI stub is clean in DRAM before cores jump to it. */
+	{
+		bool pcore = t8122_is_pcore();
+		u64 hid4_orig = t8122_read_hid4(pcore);
+
+		t8122_write_hid4(pcore, hid4_orig & ~T8112_HID4_DISABLE_DC_MVA);
+		t8122_clean_range_slc((unsigned long)t8142_el1_wfi_stub,
+				      (unsigned long)t8142_el1_wfi_stub_end);
+		t8122_write_hid4(pcore, hid4_orig);
+	}
+
 	s->driver_down = devm_bitmap_zalloc(s->dev, resource_size(&s->ps_res) / 4, GFP_KERNEL);
 	if (!s->driver_down)
 		return -ENOMEM;
@@ -490,11 +501,17 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	pcore = t8112_is_pcore();
 	hid4_orig = t8112_read_hid4(pcore);
 	t8112_write_hid4(pcore, hid4_orig & ~T8112_HID4_DC_MASK);
+	t8122_clean_used_ram();
+	t8122_clean_kernel_image();
+	t8122_clean_percpu_slc();
+	t8122_clean_all_kptables();
+	t8122_clean_state_poc(s);
 	t8112_dcache_clean_all_levels();
 	if (s->mbox)
 		t8112_clean_range_slc((unsigned long)s->mbox,
 				      (unsigned long)(s->mbox + 1));
 	t8112_clean_range_slc((unsigned long)s, (unsigned long)(s + 1));
+	t8112_clean_range_slc((unsigned long)&t8112, (unsigned long)(&t8112 + 1));
 	t8112_clean_range_slc((unsigned long)current,
 			      (unsigned long)current + sizeof(*current));
 	t8112_clean_range_slc((unsigned long)task_stack_page(current),
