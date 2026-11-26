@@ -140,17 +140,21 @@ allOf:
         - apple,pinctrl
       properties:
         reg:
-          minItems: 7
-          maxItems: 7
+          minItems: 11
+          maxItems: 11
         reg-names:
           items:
             - const: ps
-            - const: ps-aon
-            - const: clk-mux
-            - const: wake
+            - const: pwrgate
             - const: cpu-start
+            - const: cllt
+            - const: cluster
+            - const: commit
             - const: wdt
             - const: spmi
+            - const: wake
+            - const: ps-aon
+            - const: clk-mux
   - if:
       properties:
         compatible:

@@ -33,6 +33,11 @@
 #define T8112_AON_NUB_FABRIC	0xa8
 #define T8112_AON_DEBUG_SWITCH	0xb8
 
+#define T8112_PWRGATE_E		0x80
+#define T8112_PWRGATE_P		0x88
+#define T8112_CLUSTER_E		0x0
+#define T8112_CLUSTER_P		0x4
+
 #define T8112_SYS_HID4			sys_reg(3, 0, 15, 4, 0)
 #define T8112_SYS_EHID4			sys_reg(3, 0, 15, 4, 1)
 #define T8112_HID4_DISABLE_DC_MVA	BIT_ULL(11)
@@ -109,11 +114,15 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		const char *name;
 		size_t offset;
 	} regs[] = {
-		{ "ps-aon", offsetof(struct apple_sleep, ps_aon) },
-		{ "wake", offsetof(struct apple_sleep, wake) },
+		{ "pwrgate", offsetof(struct apple_sleep, pwrgate) },
 		{ "cpu-start", offsetof(struct apple_sleep, cpu_start) },
+		{ "cllt", offsetof(struct apple_sleep, cllt) },
+		{ "cluster", offsetof(struct apple_sleep, cluster) },
+		{ "commit", offsetof(struct apple_sleep, commit) },
 		{ "wdt", offsetof(struct apple_sleep, wdt) },
 		{ "spmi", offsetof(struct apple_sleep, spmi) },
+		{ "wake", offsetof(struct apple_sleep, wake) },
+		{ "ps-aon", offsetof(struct apple_sleep, ps_aon) },
 	};
 	unsigned int i;
 
@@ -339,8 +348,10 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.cpu_clusters = 2,
 	.cpu_cores_per_cluster = 4,
 	.cpu_start_stride = 4,
-	.cluster_cpu = { 0x0, 0x4 },
+	.cluster_cpu = { T8112_CLUSTER_E, T8112_CLUSTER_P },
 	.ncluster_cpu = 2,
+	.pwrgate_wake = { 0x000, 0x040 },
+	.pwrgate_cpm = { T8112_PWRGATE_E, T8112_PWRGATE_P },
 	.ndisp = 1,
 	.nmcc = 4,
 	.pmu_usid = 0xe,
