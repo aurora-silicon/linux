@@ -126,8 +126,16 @@ fn ring_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>, 
 /// its content (the pool zero-fills an object only when it reuses it) until `releasable`. No
 /// VM has a view of it: the owner's client alias went at the vacancy, and the queue rearms a
 /// fresh ring for its next owner.
+///
+/// The late completion of an owed kick runs in the context that published it, so the ring also
+/// keeps that context's firmware pages (scheduler page, work storage, execution identity and
+/// QoS row), as a parked render pair keeps its scheduler page. The queue gives them up at its
+/// next owner's bind, and the newest kick's lease goes once its stamps come due. (On m4.197,
+/// 2026-11-27, the firmware's completion path cleaned 0x68 bytes of an unmapped kernel object
+/// 24 ms after a ring was parked.) The pages are kernel-only, as the ring is, and go with it.
 pub(crate) struct ParkedRing {
     _ring: DescriptorRing,
+    _owner: Option<crate::g17::context::FirmwarePages>,
     qid: u8,
     newest_kick: u64,
     work: Option<Arc<WorkStateLease>>,
@@ -2411,7 +2419,11 @@ impl Queue {
         let work = self.newest_work.take();
         match (ring, newest_kick) {
             (Some(ring), Some(newest_kick)) if owed => {
-                (None, Some(ParkedRing { _ring: ring, qid: self.qid(), newest_kick, work }))
+                // The owner whose kicks the ring holds: bound, or exited and retained.
+                let owner = self.binding.as_ref()
+                    .map(|binding| binding.context.retain_firmware_pages())
+                    .or_else(|| self.retained_owner.clone());
+                (None, Some(ParkedRing { _ring: ring, _owner: owner, qid: self.qid(), newest_kick, work }))
             }
             (ring, _) => (ring, None),
         }

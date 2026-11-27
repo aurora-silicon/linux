@@ -250,7 +250,9 @@ impl core::ops::DerefMut for SchedulerStorage {
 }
 
 /// Firmware-visible pages of a context, retained by an installed queue whose
-/// last owner has exited (see [`Context::retain_firmware_pages`]).
+/// last owner has exited (see [`Context::retain_firmware_pages`]), and by a parked
+/// compute descriptor ring whose kicks may still complete in that context.
+#[derive(Clone)]
 pub(crate) struct FirmwarePages {
     _scheduler: Arc<SchedulerStorage>,
     _work: Arc<Mutex<WorkStorage>>,

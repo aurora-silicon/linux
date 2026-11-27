@@ -277,8 +277,10 @@ impl Context {
     fn vm(&self) -> &Vm { &self.vm }
     fn is_current(&self) -> bool { self.current }
     fn kill_unfinished(&self) -> bool { false }
+    fn retain_firmware_pages(&self) -> FirmwarePages { FirmwarePages }
 }
 /// The pages an exited owner leaves with its detached queue.
+#[derive(Clone)]
 pub struct FirmwarePages;
 impl FirmwarePages { fn kill_unfinished(&self) -> bool { false } }
 
@@ -291,7 +293,7 @@ pub struct InitData { control_cursor: std::cell::Cell<u32> }
 pub struct KernelMapping;
 pub struct Vacated { _alias: Option<KernelMapping>, _pages: Option<Pages>, _descriptors: Option<KernelMapping>, _ring: Option<DescriptorRing>, park: Option<ParkedRing> }
 impl Vacated { fn take_park(&mut self) -> Option<ParkedRing> { self.park.take() } }
-pub struct ParkedRing { _ring: DescriptorRing, qid: u8, newest_kick: u64, work: Option<()> }
+pub struct ParkedRing { _ring: DescriptorRing, _owner: Option<FirmwarePages>, qid: u8, newest_kick: u64, work: Option<()> }
 const MAX_PARKED: usize = 2;
 mod retirement {
     pub fn stamp_covers(word: u32, kick: u64) -> bool { let d = word.wrapping_sub((kick as u32).wrapping_shl(8)); d & 0xff == 0 && d < 0x8000_0000 }

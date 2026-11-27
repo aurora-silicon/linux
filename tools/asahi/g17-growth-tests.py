@@ -23,7 +23,12 @@ type Result<T=()> = std::result::Result<T,i32>;
 const EIO:i32=-5;const EBUSY:i32=-16;const EINVAL:i32=-22;
 fn now_ns()->u64{123}
 struct Context {live:Arc<AtomicUsize>}
-impl Context {fn note_compute_binding(&self,_:bool){} fn retain_firmware_pages(&self){} fn new(live:&Arc<AtomicUsize>)->Arc<Self>{live.fetch_add(1,Ordering::SeqCst);Arc::new(Self{live:live.clone()})}}
+// Live firmware-page sets: a parked ring's owner pages are freed exactly once.
+static PAGES:AtomicUsize=AtomicUsize::new(0);
+struct FirmwarePages;
+impl Clone for FirmwarePages {fn clone(&self)->Self{PAGES.fetch_add(1,Ordering::SeqCst);FirmwarePages}}
+impl Drop for FirmwarePages {fn drop(&mut self){assert!(PAGES.fetch_sub(1,Ordering::SeqCst)>0,"pages freed twice");}}
+impl Context {fn note_compute_binding(&self,_:bool){} fn retain_firmware_pages(&self)->FirmwarePages{PAGES.fetch_add(1,Ordering::SeqCst);FirmwarePages} fn new(live:&Arc<AtomicUsize>)->Arc<Self>{live.fetch_add(1,Ordering::SeqCst);Arc::new(Self{live:live.clone()})}}
 impl Drop for Context {fn drop(&mut self){self.live.fetch_sub(1,Ordering::SeqCst);}}
 struct Binding {context:Arc<Context>,pool_alias:Option<u64>,descriptors:Option<u64>}
 struct Previous {context:Arc<Context>,binding:Option<Binding>,publication:Option<(u64,u64)>,moved:bool}
@@ -35,7 +40,7 @@ struct Graph;
 impl Graph {fn set_owner(&mut self,_:&Context)->Result{Ok(())}}
 struct ReaderHint; impl ReaderHint {fn has_readers(&self,count:&AtomicU32)->bool{count.load(Ordering::Acquire)!=0}}
 struct Queue {
- owner:Option<u64>,channel_index:u8,binding_noted:bool,installed:bool,growing:bool,channel_error:bool,growth:Option<ComputeCapacity>,free_list_generation:u64,configuration:Option<()>,retained_owner:Option<()>,
+ owner:Option<u64>,channel_index:u8,binding_noted:bool,installed:bool,growing:bool,channel_error:bool,growth:Option<ComputeCapacity>,free_list_generation:u64,configuration:Option<()>,retained_owner:Option<FirmwarePages>,
  pool_phase:PoolPhase,release_sent_ns:Option<u64>,pool:Pool,binding:Option<Binding>,previous:Option<Previous>,graph:Graph,
  active:Fifo,replays:Fifo,quarantined:bool,released:bool,retirement_ready:bool,
  retired_by_teardown:bool,released_at:u64,exit:Option<()>,needs_fresh_backing:bool,
@@ -105,7 +110,7 @@ mod retirement {
 }
 struct WorkStateLease; impl WorkStateLease {fn stamps_due(&self)->Result<bool>{Ok(true)}}
 type DescriptorRing=u64;
-struct ParkedRing {_ring:u64,qid:u8,newest_kick:u64,work:Option<Arc<WorkStateLease>>}
+struct ParkedRing {_ring:u64,_owner:Option<FirmwarePages>,qid:u8,newest_kick:u64,work:Option<Arc<WorkStateLease>>}
 ''' + item(source,'fn stamp_owed(') + '\n' + item(source,'fn ring_owed(') + '\nimpl ParkedRing {\n' + item(source,'pub(crate) fn qid(&self) -> u8 {\n        self.qid') + '\n' + item(source,'pub(crate) fn releasable(') + '\n}\n' + r'''
 ''' + '#[derive(Clone, Copy)]\n' + item(source, 'pub(crate) struct Growth') + r'''
 impl Queue {
@@ -201,12 +206,29 @@ fn main(){
  assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),1);
  assert_eq!(registry.parked.len(),1,"an owed ring is parked, not returned");
  assert!(deferred.vacated[0]._ring.is_none(),"the parked ring is not dropped");
- {let q=registry.compute[0].as_ref().unwrap().queue.as_ref().unwrap();assert!(q.pool_phase==PoolPhase::Vacant);assert!(q.newest_kick.is_none());}
+ {let q=registry.compute[0].as_mut().unwrap().queue.as_mut().unwrap();assert!(q.pool_phase==PoolPhase::Vacant);assert!(q.newest_kick.is_none());
+  // The next owner's bind drops the exited owner's binding and retained pages: the parked ring
+  // still keeps the pages its late completions run in.
+  drop(q.binding.take());drop(q.retained_owner.take());}
+ assert_eq!(PAGES.load(Ordering::SeqCst),1,"a parked ring keeps its owner's firmware pages");
  assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),0,"still owed");
  STAMP.with(|s|s.set(0x5000));
  assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),1,"released once the stamp covers it");
  assert_eq!(registry.parked.len(),0);assert!(deferred.vacated.last().unwrap().park.is_some());
- println!("PASS production growth: abort before/after consumption and close; stale witness/collector preserve backing; failed row/header rearm preserves both owners; commit invalidates abort token; an owed ring is parked with the queue vacant, released once covered");
+ assert_eq!(PAGES.load(Ordering::SeqCst),1,"kept until the released ring is dropped off-lock");
+ drop(deferred);assert_eq!(PAGES.load(Ordering::SeqCst),0,"freed once with the released ring");
+ // An exited owner's queue (binding detached) parks with its retained pages.
+ STAMP.with(|s|s.set(0x4d00));
+ let mut q3=idle(&live);q3.retirement_ready=true;q3.newest_kick=Some(0x50);q3.release_owner().unwrap();
+ q3.binding=None;q3.retained_owner=Some(FirmwarePages);PAGES.fetch_add(1,Ordering::SeqCst);
+ q3.pool_phase=PoolPhase::ReleaseSent(3);
+ let mut registry=Registry{compute:vec![Some(Entry{queue:Some(Box::new(q3))})],parked:Parked(vec![])};
+ let mut deferred=DeferredBatch{vacated:vec![],capacity:4};
+ assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),1);
+ drop(registry.compute[0].as_mut().unwrap().queue.as_mut().unwrap().retained_owner.take());
+ assert_eq!(PAGES.load(Ordering::SeqCst),1,"an exited owner's retained pages stay with its parked ring");
+ drop(registry);drop(deferred);assert_eq!(PAGES.load(Ordering::SeqCst),0);
+ println!("PASS production growth: abort before/after consumption and close; stale witness/collector preserve backing; failed row/header rearm preserves both owners; commit invalidates abort token; an owed ring is parked with the queue vacant and its owner's firmware pages, released once covered");
 }
 '''
 
@@ -220,6 +242,7 @@ def main():
              ('ignore-growth-target', source.replace('if !pages.as_ref().ok_or(EINVAL)?.fits_capacity(target) {', 'if false {')),
              ('ignore-consumption', source.replace('if !crate::g17::freelist::control_consumed(consumer, producer, cursor)? {', 'if false {')),
              ('ignore-collector-pressure', source.replace('if !deferred.vacated_room() { break; }', '')),
+             ('park-without-owner', source.replace('let owner = self.binding.as_ref()', 'let owner: Option<FirmwarePages> = None; let _ = self.binding.as_ref()')),
              ('park-nothing', source.replace('if owed && !park_room {', 'if false {').replace('(Some(ring), Some(newest_kick)) if owed =>', '(Some(ring), Some(newest_kick)) if false =>'))]
     with tempfile.TemporaryDirectory(prefix='g17-growth-') as tmp:
         for name, code in cases:
