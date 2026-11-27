@@ -792,6 +792,7 @@
 
 		dcp: dcp@231c00000 {
 			compatible = "apple,t8112-dcp", "apple,dcp";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 5 0x8 0x00000000 0x7 0xffff0000>;
@@ -1309,6 +1310,12 @@
 			#size-cells = <1>;
 			reg = <0x2 0x3b700000 0 0x14000>;
 			/* child nodes are added in t8103-pmgr.dtsi */
+		};
+
+		dcp_power: display-power@23b700000 {
+			compatible = "apple,t8112-display-power", "apple,t8103-display-power";
+			reg = <0x2 0x3b700000 0x0 0x14000>;
+			reg-names = "ps";
 		};
 
 		sleep: sleep@23b700000 {
@@ -2036,6 +2043,7 @@
 
 		dcpext: dcp@271c00000 {
 			compatible = "apple,t8112-dcpext", "apple,dcpext";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 5 0x8 0x00000000 0x7 0xffff0000>;

@@ -9039,6 +9039,48 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_keep);
 
+static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams,
+					    bool on, bool flush)
+{
+	unsigned long bits = streams;
+	unsigned int sid;
+	u32 status;
+	int ret;
+
+	/* T8112 display DARTs map a 0x4000-byte MMIO window; stay within it. */
+	if (on) {
+		struct apple_dart_stream_map all = { .dart = dart };
+
+		dart->sleep_flushed = false;
+		WRITE_ONCE(dart->display_tlb_stale, false);
+		WRITE_ONCE(dart->display_dark, false);
+		writel(streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+		bitmap_fill(all.sidmap, dart->num_streams);
+		dart->hw->invalidate_tlb(&all);
+		return 0;
+	}
+
+	if (flush && dart->sleep_flushed)
+		return 0;
+
+	for_each_set_bit(sid, &bits, BITS_PER_TYPE(streams))
+		writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+	if (!flush)
+		return 0;
+
+	writel(0xa000, dart->regs + DART_T8110_TLB_CMD);
+	ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
+					!(status & DART_T8110_TLB_CMD_BUSY), 1,
+					DART_T8110_FLUSH_BUSY_TIMEOUT);
+	if (ret) {
+		dev_err(dart->dev, "flush for a power-down didn't finish: %#x\n", status);
+		return ret;
+	}
+	dart->sleep_flushed = true;
+
+	return 0;
+}
+
 int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool flush)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -9049,6 +9091,8 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 
 	if (dart->hw->type == DART_T8020)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
+	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
+		return apple_dart_t8112_display_streams(dart, streams, on, flush);
 
 	if (on) {
 		apple_dart_gapf_protect(dart);
