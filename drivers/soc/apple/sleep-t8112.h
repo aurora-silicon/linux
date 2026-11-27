@@ -46,6 +46,9 @@
 #define T8112_TVM_BUSY		BIT(1)
 #define T8112_TVM_TIMEOUT_US	10000
 
+#define T8112_MUX_SOC		0x40000
+#define T8112_MUX_SOC_WORDS	64
+
 static const u32 t8112_mux_park[] = { 0x40040, 0x40048, 0x40044, 0x40038, 0x40034 };
 static const u32 t8112_tvm[] = { 0x400, 0x800, 0xc00, 0x000 };
 static const u32 t8112_auto_off[] = { 0x1b0, 0x1a8, 0x1b8 };
@@ -95,12 +98,67 @@ static const u32 t8112_ps_aon_wake_order[] = {
 	T8112_AON_NUB_FABRIC, T8112_AON_ATC0_USB_AON, T8112_AON_ATC1_USB_AON,
 };
 
+#define T8112_PS_PCIE_REF	0x198
+#define T8112_PS_RMX0		0x350
+#define T8112_PS_RMX1		0x358
+#define T8112_PS_DISPEXT_SYS	0x380
+#define T8112_PS_DISPEXT_FE	0x388
+#define T8112_PS_DISPEXT_CPU0	0x3c8
+#define T8112_PS_PMP		0x410
+#define T8112_PS_ISP_SYS	0x438
+#define T8112_PS_ATC0_PCIE	0x460
+#define T8112_PS_ATC1_PCIE	0x488
+
+/* Domains lowered children-before-parents at commit (GFX first while PMP is running). */
+static const u32 t8112_commit_off[] = {
+	T8112_PS_GFX,		/* 0: lowered before PMP stop */
+	T8112_PS_DISP0_CPU0,
+	T8112_PS_DISP0_FE,
+	T8112_PS_DISP0_SYS,
+	T8112_PS_DISPEXT_CPU0,
+	T8112_PS_DISPEXT_FE,
+	T8112_PS_DISPEXT_SYS,
+	T8112_PS_ISP_SYS,
+	T8112_PS_ATC1_PCIE,
+	T8112_PS_ATC1_COMMON,
+	T8112_PS_ATC0_PCIE,
+	T8112_PS_ATC0_COMMON,
+	T8112_PS_RMX0,
+	T8112_PS_RMX1,
+	T8112_PS_PMP,
+	T8112_PS_APCIE_ST,
+	T8112_PS_APCIE_GP,
+	T8112_PS_APCIE,
+	T8112_PS_PCIE_REF,
+	T8112_PS_GPIO,
+};
+
+static const u32 t8112_aon_commit_off[] = {
+	T8112_AON_ATC0_USB,
+	T8112_AON_ATC1_USB,
+	T8112_AON_ATC0_USB_AON,
+	T8112_AON_ATC1_USB_AON,
+	T8112_AON_DEBUG_SWITCH,
+	0x58, /* debug_gated */
+	0x78, /* msg */
+};
+
 static struct {
 	void __iomem *clk_mux;
 	void __iomem *mcc_ctl;
 	void __iomem *mcc[5];
+	void __iomem *pmp_asc;
+	void __iomem *pmp_mbox;
+	void __iomem *nco;
+	void __iomem *ed[2][4];
 	u32 notify_saved;
 	bool notify_staged;
+	u32 spmi_vec_saved;
+	u32 nco_forced;
+	u32 commit_saved_ps[ARRAY_SIZE(t8112_commit_off)];
+	u32 commit_lowered;
+	u32 aon_lowered;
+	u32 mux_snap[T8112_MUX_SOC_WORDS];
 	u32 mux_saved[ARRAY_SIZE(t8112_mux_park)];
 	u32 tvm_saved[ARRAY_SIZE(t8112_tvm)];
 	u32 auto_saved[ARRAY_SIZE(t8112_auto_off)];
@@ -198,6 +256,17 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		t8122_clean_range_slc((unsigned long)t8142_el1_wfi_stub,
 				      (unsigned long)t8142_el1_wfi_stub_end);
 		t8122_write_hid4(pcore, hid4_orig);
+	}
+
+	t8112.pmp_asc = t8103_ioremap(s, T8103_PMP_ASC, 0x100);
+	t8112.pmp_mbox = t8103_ioremap(s, T8103_PMP_MBOX, 0x1000);
+	t8112.nco = t8103_ioremap(s, T8103_NCO, T8103_NCO_CHANS * T8103_NCO_STRIDE);
+	for (i = 0; i < 2; i++) {
+		unsigned int c;
+
+		for (c = 0; c < 4; c++)
+			t8112.ed[i][c] = t8103_ioremap(s, T8103_ED + i * T8103_ED_CLUSTER +
+						       c * T8103_ED_CORE, 0x1000);
 	}
 
 	s->driver_down = devm_bitmap_zalloc(s->dev, resource_size(&s->ps_res) / 4, GFP_KERNEL);
@@ -396,26 +465,6 @@ static void t8112_aon_lower(struct apple_sleep *s, u32 off)
 	writel((val & ~PS_TARGET) | PS_FLAGS, s->ps_aon + off);
 }
 
-static void t8112_sleep_atc_off(struct apple_sleep *s)
-{
-	static const struct {
-		u32 usb, usb_aon, common;
-	} port[] = {
-		{ T8112_AON_ATC0_USB, T8112_AON_ATC0_USB_AON, T8112_PS_ATC0_COMMON },
-		{ T8112_AON_ATC1_USB, T8112_AON_ATC1_USB_AON, T8112_PS_ATC1_COMMON },
-	};
-	unsigned int i;
-
-	if (!s->ps_aon)
-		return;
-	for (i = 0; i < ARRAY_SIZE(port); i++) {
-		t8112_aon_lower(s, port[i].usb);
-		t8112_aon_lower(s, port[i].usb_aon);
-		sleep_ps_lower(s, port[i].common);
-		sleep_ps_wait_off(s, port[i].common);
-	}
-}
-
 static void t8112_mcc_clear_bits64(void __iomem *reg)
 {
 	u64 q = readq(reg);
@@ -487,16 +536,97 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	unsigned int i;
 	u32 val;
 
+	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
+
 	sleep_ps_save(s);
-	t8112_sleep_atc_off(s);
+
+	/* Wait for SEP to gate after its sleep message, as on T8103. */
+	if (apple_sleep_enclave.stop) {
+		val = readl(s->ps + T8112_PS_SEP);
+		writel((val & ~0x0f000700U) | BIT(10), s->ps + T8112_PS_SEP);
+		readl_poll_timeout_atomic(s->ps + T8112_PS_SEP, val,
+					  !FIELD_GET(PS_ACTUAL, val), 10,
+					  T8103_SEP_GATE_US);
+	}
+
+	/* Lower GFX while PMP is still running, then stop PMP. */
+	t8112.commit_lowered = 0;
+	if (sleep_ps_on(s, t8112_commit_off[0])) {
+		t8112.commit_saved_ps[0] = readl(s->ps + t8112_commit_off[0]);
+		t8112.commit_lowered |= BIT(0);
+		sleep_ps_lower(s, t8112_commit_off[0]);
+		sleep_ps_wait_off(s, t8112_commit_off[0]);
+	}
+	t8103_asc_stop(t8112.pmp_asc, t8112.pmp_mbox);
+
+	/* Lower pmgr_mini (ps_aon) domains left on by USB/debug/msg. */
+	t8112.aon_lowered = 0;
+	if (s->ps_aon) {
+		for (i = 0; i < ARRAY_SIZE(t8112_aon_commit_off); i++) {
+			void __iomem *reg = s->ps_aon + t8112_aon_commit_off[i];
+			u32 av = readl(reg);
+
+			if (!FIELD_GET(PS_ACTUAL, av))
+				continue;
+			t8112_aon_lower(s, t8112_aon_commit_off[i]);
+			if (!readl_poll_timeout_atomic(reg, av, !FIELD_GET(PS_ACTUAL, av), 1, 10000))
+				t8112.aon_lowered |= BIT(i);
+		}
+	}
+
+	/* Lower remaining leftover ps domains children-before-parents. */
+	for (i = 1; i < ARRAY_SIZE(t8112_commit_off); i++) {
+		if (!sleep_ps_on(s, t8112_commit_off[i]))
+			continue;
+		t8112.commit_saved_ps[i] = readl(s->ps + t8112_commit_off[i]);
+		t8112.commit_lowered |= BIT(i);
+		sleep_ps_lower(s, t8112_commit_off[i]);
+		sleep_ps_wait_off(s, t8112_commit_off[i]);
+	}
+
+	/* Enable disabled NCO channels so externally-clocked ps_mca0..5 don't hang BUSY. */
+	t8112.nco_forced = 0;
+	if (t8112.nco) {
+		for (i = 0; i < T8103_NCO_CHANS; i++) {
+			void __iomem *reg = t8112.nco + i * T8103_NCO_STRIDE;
+
+			val = readl(reg);
+			if (!(val & T8103_NCO_CTRL_EN)) {
+				writel(val | T8103_NCO_CTRL_EN, reg);
+				t8112.nco_forced |= BIT(i);
+			}
+		}
+	}
+
 	writel(0, s->wdt + WDT_WD0_CTL);
 
+	/*
+	 * Snapshot all wake-restore state AND mask AIC BEFORE cleaning RAM past SLC
+	 * and stopping MCC channels, so ic->sleep_masks and t8112.* are guaranteed
+	 * to survive deep sleep in DRAM!
+	 */
+	for (i = 0; i < ARRAY_SIZE(t8112.mux_snap); i++)
+		t8112.mux_snap[i] = readl(t8112.clk_mux + T8112_MUX_SOC + i * 4);
+	for (i = 0; i < ARRAY_SIZE(t8112_mux_park); i++)
+		t8112.mux_saved[i] = readl(t8112.clk_mux + t8112_mux_park[i]);
+	for (i = 0; i < ARRAY_SIZE(t8112_tvm); i++)
+		t8112.tvm_saved[i] = readl(s->cllt + t8112_tvm[i]);
+	t8112.dcs_saved = readl(t8112.clk_mux + T8112_DCS_PERF_OFF);
+	for (i = 0; i < ARRAY_SIZE(t8112_auto_off); i++)
+		t8112.auto_saved[i] = readl(s->ps + t8112_auto_off[i]);
+	t8112.spmi_vec_saved = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
+	t8112.commit_saved = true;
+
 	aic_sleep_mask_all();
+	aic_sleep_ack();
 
 	if (s->mbox) {
 		s->resumes_before = READ_ONCE(s->mbox->resumes);
 		WRITE_ONCE(s->mbox->resume_pa, __pa_symbol(s->soc->ops->resume));
 	}
+	t8103_pac_saved[0] = read_sysreg_s(sys_reg(3, 4, 15, 0, 4));
+	t8103_pac_saved[1] = read_sysreg_s(sys_reg(3, 6, 15, 12, 2));
+	t8103_pac_saved[2] = 1;
 
 	pcore = t8112_is_pcore();
 	hid4_orig = t8112_read_hid4(pcore);
@@ -507,6 +637,8 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	t8122_clean_all_kptables();
 	t8122_clean_state_poc(s);
 	t8112_dcache_clean_all_levels();
+	t8112_clean_range_slc((unsigned long)t8103_pac_saved,
+			      (unsigned long)(t8103_pac_saved + ARRAY_SIZE(t8103_pac_saved)));
 	if (s->mbox)
 		t8112_clean_range_slc((unsigned long)s->mbox,
 				      (unsigned long)(s->mbox + 1));
@@ -521,20 +653,16 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 
 	t8112_mcc_channel_stop();
 
-	for (i = 0; i < ARRAY_SIZE(t8112_mux_park); i++) {
-		t8112.mux_saved[i] = readl(t8112.clk_mux + t8112_mux_park[i]);
+	for (i = 0; i < ARRAY_SIZE(t8112_mux_park); i++)
 		writel(T8112_MUX_PARK_VAL, t8112.clk_mux + t8112_mux_park[i]);
-	}
 
 	for (i = 0; i < ARRAY_SIZE(t8112_tvm); i++) {
-		t8112.tvm_saved[i] = readl(s->cllt + t8112_tvm[i]);
 		writel(0, s->cllt + t8112_tvm[i]);
 		readl_poll_timeout_atomic(s->cllt + t8112_tvm[i] + T8112_TVM_IDLE_OFF,
 					  val, !(val & T8112_TVM_BUSY), 1,
 					  T8112_TVM_TIMEOUT_US);
 	}
 
-	t8112.dcs_saved = readl(t8112.clk_mux + T8112_DCS_PERF_OFF);
 	t8112_dcs_write(0x335);
 	t8112_dcs_write(0x553);
 
@@ -543,16 +671,26 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	writel(0, s->cluster + T8112_CLUSTER_E);
 	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
 	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
-	sysreg_clear_set_s(SYS_APL_DEEP_SLEEP, 0, DEEP_SLEEP_ENABLE);
 	writel(0, s->cluster + T8112_CLUSTER_P);
 
 	for (i = 0; i < ARRAY_SIZE(t8112_auto_off); i++) {
-		val = readl(s->ps + t8112_auto_off[i]);
-		t8112.auto_saved[i] = val;
+		val = t8112.auto_saved[i];
 		if (val & PS_AUTO_ENABLE)
 			writel(val & ~PS_AUTO_ENABLE, s->ps + t8112_auto_off[i]);
 	}
-	t8112.commit_saved = true;
+
+	/* Ack and enable PMU RTC alarm SPMI vector so rtcwake reaches wake source 54. */
+	writel(T8103_SPMI_VEC_RTC, s->spmi + T8103_SPMI_VEC_ACK);
+	writel(t8112.spmi_vec_saved | T8103_SPMI_VEC_RTC, s->spmi + T8103_SPMI_VEC_ENABLE);
+
+	aic_sleep_ack();
+	dsb(sy);
+}
+
+static void t8112_post_timer(struct apple_sleep *s)
+{
+	dsb(sy);
+	writel(1, s->commit);
 }
 
 static void t8112_sleep_pre_commit(struct apple_sleep *s)
@@ -560,7 +698,13 @@ static void t8112_sleep_pre_commit(struct apple_sleep *s)
 	bool pcore = t8112_is_pcore();
 	u64 hid4_orig = t8112_read_hid4(pcore);
 
+	t8103_pac_saved[0] = read_sysreg_s(sys_reg(3, 4, 15, 0, 4));
+	t8103_pac_saved[1] = read_sysreg_s(sys_reg(3, 6, 15, 12, 2));
+	t8103_pac_saved[2] = 1;
+
 	t8112_write_hid4(pcore, hid4_orig & ~T8112_HID4_DISABLE_DC_MVA);
+	t8112_clean_range_slc((unsigned long)t8103_pac_saved,
+			      (unsigned long)(t8103_pac_saved + ARRAY_SIZE(t8103_pac_saved)));
 	if (s->mbox)
 		t8112_clean_range_slc((unsigned long)s->mbox,
 				      (unsigned long)(s->mbox + 1));
@@ -577,7 +721,7 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 
 	writel(CLUSTER_ON, s->cluster + T8112_CLUSTER_E);
 	s->cluster_e_ret = readl_poll_timeout_atomic(s->cluster + T8112_CLUSTER_E, val,
-						     val & CLUSTER_E_READY, 1,
+						     !(val & T8103_CLUSTER_BUSY), 1,
 						     CLUSTER_TIMEOUT_US);
 	writel(CLUSTER_ON, s->cluster + T8112_CLUSTER_P);
 
@@ -589,14 +733,70 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 			if (t8112.auto_saved[i] & PS_AUTO_ENABLE)
 				writel(t8112.auto_saved[i], s->ps + t8112_auto_off[i]);
 
-		if (t8112.dcs_saved)
-			t8112_dcs_write(t8112.dcs_saved & ~T8112_DCS_BUSY);
-
 		for (i = ARRAY_SIZE(t8112_tvm) - 1; i >= 0; i--)
 			writel(t8112.tvm_saved[i], s->cllt + t8112_tvm[i]);
 
-		for (i = ARRAY_SIZE(t8112_mux_park) - 1; i >= 0; i--)
-			writel(t8112.mux_saved[i], t8112.clk_mux + t8112_mux_park[i]);
+		/* Restore any SoC clock mux that the sleep engine parked or turned off. */
+		for (i = 0; i < ARRAY_SIZE(t8112.mux_snap); i++) {
+			void __iomem *reg = t8112.clk_mux + T8112_MUX_SOC + i * 4;
+
+			if (readl(reg) == t8112.mux_snap[i] || !(t8112.mux_snap[i] & BIT(31)))
+				continue;
+			writel(t8112.mux_snap[i], reg);
+			readl_poll_timeout_atomic(reg, val, !(val & T8103_MUX_BUSY), 1,
+						  T8103_MUX_TIMEOUT_US);
+		}
+		for (i = ARRAY_SIZE(t8112_mux_park) - 1; i >= 0; i--) {
+			void __iomem *reg = t8112.clk_mux + t8112_mux_park[i];
+
+			writel(t8112.mux_saved[i], reg);
+			readl_poll_timeout_atomic(reg, val, !(val & T8103_MUX_BUSY), 1,
+						  T8103_MUX_TIMEOUT_US);
+		}
+
+		if (t8112.nco) {
+			for (i = 0; i < T8103_NCO_CHANS; i++) {
+				if (t8112.nco_forced & BIT(i)) {
+					void __iomem *reg = t8112.nco + i * T8103_NCO_STRIDE;
+
+					writel(readl(reg) & ~T8103_NCO_CTRL_EN, reg);
+				}
+			}
+			t8112.nco_forced = 0;
+		}
+
+		writel(t8112.spmi_vec_saved, s->spmi + T8103_SPMI_VEC_ENABLE);
+
+		if (apple_sleep_enclave.stop) {
+			val = readl(s->ps + T8112_PS_SEP);
+			writel((val & ~0x0f000700U) | (0xfU << 24) | BIT(9), s->ps + T8112_PS_SEP);
+		}
+
+		/*
+		 * Restore parent domains (GPIO, APCIE, PMP, RMX, ATC, GFX) parents-first;
+		 * leave DISP0/DISPEXT/ISP to their own drivers' resume paths.
+		 */
+		for (i = ARRAY_SIZE(t8112_commit_off) - 1; i >= 0; i--) {
+			u32 off = t8112_commit_off[i];
+
+			if (!(t8112.commit_lowered & BIT(i)))
+				continue;
+			if (off == T8112_PS_DISP0_CPU0 || off == T8112_PS_DISP0_FE ||
+			    off == T8112_PS_DISP0_SYS || off == T8112_PS_DISPEXT_CPU0 ||
+			    off == T8112_PS_DISPEXT_FE || off == T8112_PS_DISPEXT_SYS ||
+			    off == T8112_PS_ISP_SYS)
+				continue;
+			sleep_ps_restore(s->ps + off, t8112.commit_saved_ps[i]);
+		}
+		t8112.commit_lowered = 0;
+
+		if (s->ps_aon) {
+			for (i = ARRAY_SIZE(t8112_aon_commit_off) - 1; i >= 0; i--) {
+				if (t8112.aon_lowered & BIT(i))
+					sleep_ps_restore(s->ps_aon + t8112_aon_commit_off[i], 0xf);
+			}
+			t8112.aon_lowered = 0;
+		}
 
 		t8112.commit_saved = false;
 	}
@@ -605,6 +805,7 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 		sleep_ps_rewake(s);
 	sleep_ps_raise(s, T8112_PS_GPIO);
 	s->pins_lost = s->pins_saved_valid;
+	apple_sleep_restore_pins();
 
 	val = readl(s->ps + T8112_PS_SEP);
 	if (val & PS_DEV_DISABLE)
@@ -612,6 +813,8 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_E);
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_P);
+
+	apple_sleep_set_wd2(s, T8103_WDT_RESUME_SECS);
 }
 
 static void t8112_aic_mask_noop(void)
@@ -620,21 +823,36 @@ static void t8112_aic_mask_noop(void)
 
 static void t8112_deep_wfi_arm(void)
 {
+	u64 mpidr = read_cpuid_mpidr();
+	unsigned int cluster = MPIDR_AFFINITY_LEVEL(mpidr, 1);
+	unsigned int core = MPIDR_AFFINITY_LEVEL(mpidr, 0);
 	bool pcore = t8112_is_pcore();
 	u64 hid4 = t8112_read_hid4(pcore);
+	u64 cyc = read_sysreg_s(T8103_CYC_OVRD);
+	u64 acc = read_sysreg_s(T8103_ACC_OVRD);
+
+	if (cluster < 2 && core < 4 && t8112.ed[cluster][core]) {
+		writel_relaxed(0xc5acce55U, t8112.ed[cluster][core] + 0xfb0);
+		writel_relaxed(0, t8112.ed[cluster][core] + 0x310);
+		dsb(sy);
+	}
 
 	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DC_MASK);
 	t8112_dcache_clean_all_levels();
 	t8112_write_hid4(pcore, hid4);
 
-	sysreg_clear_set_s(T8112_SYS_CYC_OVRD, 0, T8112_CYC_WFI_MODE);
-	isb();
-	sysreg_clear_set_s(SYS_APL_DEEP_SLEEP, 0, DEEP_SLEEP_ENABLE);
-	isb();
-	if (is_kernel_in_hyp_mode()) {
-		dsb(sy);
-		t8142_el1_wfi();
-	}
+	cyc &= ~(T8103_CYC_WFI_MODE | T8103_CYC_IRQ_MODE | T8103_CYC_FIQ_MODE);
+	cyc |= FIELD_PREP(T8103_CYC_WFI_MODE, 3) | T8103_CYC_DISABLE_WFI_RET;
+	write_sysreg_s(0, T8103_PMCR0);
+	acc &= ~(T8103_ACC_PWR_DN_SRM | T8103_ACC_DIS_L2_FLUSH |
+		 T8103_ACC_TRAIN_DOWN_LINK | T8103_ACC_POWER_DOWN_CPM);
+	acc |= FIELD_PREP(T8103_ACC_PWR_DN_SRM, 3) |
+	       FIELD_PREP(T8103_ACC_DIS_L2_FLUSH, 2) |
+	       FIELD_PREP(T8103_ACC_TRAIN_DOWN_LINK, 3) |
+	       FIELD_PREP(T8103_ACC_POWER_DOWN_CPM, 3) |
+	       T8103_ACC_DISABLE_PIO_ON_WFI | T8103_ACC_DEEP_SLEEP;
+	t8103_cpu_off(cyc, acc);
+	unreachable();
 }
 
 static int t8112_sleep_cpu_prepare(u64 mpidr)
@@ -656,19 +874,24 @@ static const struct apple_sleep_gate_coproc t8112_gate_coprocs[] = {
 };
 
 static const struct apple_sleep_wake_name t8112_wake_names[] = {
+	{ 3, "AOP.CPUWakeupAP" },
+	{ 12, "AOP.GPIO.IRQ4" },
 	{ 14, "AOP.GPIO.IRQ6" },
 	{ 54, "NUB.SPMI0Sw3IRQ" },
 	{ 76, "SMC.CPUWakeupAP" },
 	{ 81, "SMC.OutboxNotEmpty" },
 	{ 133, "ATC0.USBWakeup" },
 	{ 134, "ATC1.USBWakeup" },
+	{ 155, "NUB.SPMI0.SW3" },
+	{ 184, "SMC.CPUWakeupAP.M3" },
+	{ 208, "SMC.OutboxNotEmpty.M3" },
 };
 
 static const u32 t8112_wake_required[] = { 54 };
 
 static const struct apple_sleep_ops t8112_sleep_ops = {
 	.deep_wfi_arm = t8112_deep_wfi_arm,
-	.resume = cpu_resume,
+	.resume = t8103_resume_stub,
 	.aic_mask_all = t8112_aic_mask_noop,
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,
@@ -679,6 +902,7 @@ static const struct apple_sleep_ops t8112_sleep_ops = {
 	.undo_regs = t8112_sleep_undo_regs,
 	.commit_regs = t8112_sleep_commit_regs,
 	.pre_commit = t8112_sleep_pre_commit,
+	.post_timer = t8112_post_timer,
 	.wake = t8112_sleep_wake,
 	.cpu_prepare = t8112_sleep_cpu_prepare,
 	.cpu_restore = t8112_sleep_cpu_restore,
@@ -687,14 +911,12 @@ static const struct apple_sleep_ops t8112_sleep_ops = {
 static const struct apple_sleep_soc t8112_sleep_soc = {
 	.ops = &t8112_sleep_ops,
 	.untested = true,
-	.pen_deep = true,
-	.el1_wfi = true,
 	.early_context = true,
 	.early_cpu_wfi = true,
 	.boot_wfi_delay_ms = 2,
 	.no_pmu_notes = true,
-	.no_wd2 = true,
-	.display_no_restart = true,
+	.wdt_wd1 = true,
+	.smc_gen1_keys = true,
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	.cpu_clusters = 2,
@@ -712,9 +934,9 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.pmu_sleep_val = 0x50,
 	.spmi_notify_sleep = 0x2000001,
 	.wake_mask = 0x08,
-	.wake_status = 0x1c,
-	.wake_words = 5,
-	.wake_last_word = 0x03ffffff,
+	.wake_status = 0x24,
+	.wake_words = 7,
+	.wake_last_word = GENMASK(16, 0),
 	.wake_names = t8112_wake_names,
 	.nwake_names = ARRAY_SIZE(t8112_wake_names),
 	.wake_required = t8112_wake_required,

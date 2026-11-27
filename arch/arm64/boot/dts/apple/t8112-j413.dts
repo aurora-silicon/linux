@@ -598,6 +598,6 @@
 };
 
 &sleep {
-	apple,wake-enable = <14 54 76 81 133 134>;
+	apple,wake-enable = <3 12 14 54 76 81 133 134 155 184 208>;
 	status = "okay";
 };
