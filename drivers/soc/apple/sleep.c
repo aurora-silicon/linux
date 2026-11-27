@@ -32,6 +32,7 @@
  * T8140's at the same offsets from a SoC base 0x80000000 higher unless noted.
  */
 
+#include <linux/kmsg_dump.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/bits.h>
@@ -1703,6 +1704,18 @@ bool apple_sleep_commit_stops_coprocs(void)
 	       pm_suspend_via_firmware();
 }
 EXPORT_SYMBOL_GPL(apple_sleep_commit_stops_coprocs);
+
+/*
+ * Whether this firmware sleep's commit powers the internal display coprocessor down with no
+ * restart after the wake (the SoC's sleep data says so): its driver then stops it cold itself.
+ */
+bool apple_sleep_display_no_restart(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && s->soc->display_no_restart && pm_suspend_via_firmware();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_display_no_restart);
 
 /* This firmware sleep stops before its commit: a driver must stop nothing it can't restart. */
 bool apple_sleep_dry_run(void)
@@ -10008,3 +10021,44 @@ builtin_platform_driver(apple_sleep_driver);
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP_KUNIT_TEST)
 #include "sleep-test.c"
 #endif
+
+/*
+ * DEV ONLY (lane M3-DEEPSLEEP, never for a PR): with apple_sleep.pmu_notes set, a panic or oops
+ * copies the newest ~2 KiB of the kernel log into PMU scratch at 0x8400 ("KMSG", u16 length,
+ * text), which survives the reset on J615, so a resume that panics can be read on the next boot.
+ */
+#define DEV_KMSG_BASE	0x8400
+#define DEV_KMSG_MAX	2040
+static char dev_kmsg_buf[DEV_KMSG_MAX];
+
+static void dev_kmsg_dump(struct kmsg_dumper *d, struct kmsg_dump_detail *detail)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct kmsg_dump_iter iter;
+	size_t len = 0, i;
+
+	if (detail->reason != KMSG_DUMP_PANIC && detail->reason != KMSG_DUMP_OOPS)
+		return;
+	if (!s || !s->spmi || !READ_ONCE(sleep_pmu_notes))
+		return;
+	kmsg_dump_rewind(&iter);
+	kmsg_dump_get_buffer(&iter, false, dev_kmsg_buf, sizeof(dev_kmsg_buf), &len);
+	for (i = 0; i < len; i++)
+		apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, DEV_KMSG_BASE + 6 + i,
+				      dev_kmsg_buf[i]);
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, DEV_KMSG_BASE + 4, len & 0xff);
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, DEV_KMSG_BASE + 5, len >> 8);
+	for (i = 0; i < 4; i++)
+		apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, DEV_KMSG_BASE + i, "KMSG"[i]);
+}
+
+static struct kmsg_dumper dev_kmsg_dumper = {
+	.dump = dev_kmsg_dump,
+	.max_reason = KMSG_DUMP_OOPS,
+};
+
+static int __init dev_kmsg_init(void)
+{
+	return kmsg_dump_register(&dev_kmsg_dumper);
+}
+late_initcall(dev_kmsg_init);

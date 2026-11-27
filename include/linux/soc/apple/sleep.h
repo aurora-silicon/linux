@@ -150,6 +150,9 @@ bool apple_sleep_coproc_stopped(struct device *dev);
  */
 bool apple_sleep_commit_stops_coprocs(void);
 
+/* This firmware sleep's commit stops the internal display coprocessor for good: see sleep.c. */
+bool apple_sleep_display_no_restart(void);
+
 /* This firmware sleep stops before its commit: a driver must stop nothing it can't restart. */
 bool apple_sleep_dry_run(void);
 
@@ -406,6 +409,11 @@ static inline bool apple_sleep_commit_stops_coprocs(void)
 }
 
 static inline bool apple_sleep_dry_run(void)
+{
+	return false;
+}
+
+static inline bool apple_sleep_display_no_restart(void)
 {
 	return false;
 }
