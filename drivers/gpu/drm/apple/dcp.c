@@ -6486,8 +6486,8 @@ void dcp_poweroff(struct platform_device *pdev)
 	bool display_gone = false;
 	int ret;
 
-	/* DPMS off ends any HDCP session; the next power-on starts another. */
-	dcp_hdcp_link_changed(dcp);
+	/* DPMS off ends any HDCP session before the pipe goes down; the next power-on starts another. */
+	dcp_hdcp_quiesce(dcp);
 
 	/* T6040 S2R: this pipe is off until its link work is through. */
 	if (READ_ONCE(dcp->t6040_relinking))
@@ -11825,7 +11825,8 @@ static int dcp_s2r_suspend(struct apple_dcp *dcp)
 	int ret;
 
 	iomfb_v27_idle_cache_cancel(dcp);
-	dcp_hdcp_link_changed(dcp);
+	/* Encryption off and the HDCP session ended while DCP still runs. */
+	dcp_hdcp_quiesce(dcp);
 
 	/*
 	 * Not bound into the display subsystem (a component unbind released the RTKit
