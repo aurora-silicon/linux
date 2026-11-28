@@ -298,6 +298,7 @@ bool centauri_wifi_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
 int centauri_awdl_register(struct centauri_wifi *wifi, struct centauri_awdl **out);
 void centauri_awdl_unregister(struct centauri_awdl *awdl);
 void centauri_awdl_suspend(struct centauri_awdl *awdl);
+void centauri_awdl_resume(struct centauri_awdl *awdl);
 bool centauri_awdl_is_active(const struct centauri_awdl *awdl);
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length);

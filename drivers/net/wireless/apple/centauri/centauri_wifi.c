@@ -5142,6 +5142,8 @@ int centauri_wifi_resume(struct centauri *c)
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
 	mutex_unlock(&wifi->lock);
+	if (!ret)
+		centauri_awdl_resume(wifi->awdl);
 	return ret;
 }
 
@@ -5307,6 +5309,7 @@ int centauri_wifi_suspend(struct centauri *c)
 	if (wifi->transport_paused || wifi->connected || wifi->connecting || wifi->scan_request ||
 	    READ_ONCE(wifi->stopping)) {
 		mutex_unlock(&wifi->lock);
+		centauri_awdl_resume(wifi->awdl);
 		return -EBUSY;
 	}
 	mutex_lock(&wifi->fwlog_lock);
@@ -5333,6 +5336,8 @@ int centauri_wifi_suspend(struct centauri *c)
 				restore);
 	}
 	mutex_unlock(&wifi->lock);
+	if (ret)
+		centauri_awdl_resume(wifi->awdl);
 	return ret;
 }
 

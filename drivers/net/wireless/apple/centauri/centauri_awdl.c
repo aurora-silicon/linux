@@ -17,6 +17,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
@@ -86,6 +87,8 @@ struct centauri_awdl {
 	struct delayed_work refresh_work;
 	u32 refreshes;
 	int refresh_rc;
+	u32 resumes;
+	int resume_rc;
 	bool following;
 	unsigned long parent_seen;
 	unsigned long follow_retry_at;
@@ -2189,8 +2192,9 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->follow_rc, awdl->adopt_bad_sync,
 		   awdl->adopt_no_time, awdl->rx_root_us, awdl->rx_timed,
 		   awdl->rtap_len, awdl->rtap_present, awdl->rtap_fallbacks);
-	seq_printf(s, "refreshes=%u refresh_rc=%d\n", awdl->refreshes,
-		   awdl->refresh_rc);
+	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d\n",
+		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
+		   awdl->resume_rc);
 	seq_printf(s, "master_channel=%u sync_state=%u max_peers=%u fw_llc_encap=%u extra_tlvs=%u arpa=%s mif_tlvs=%u svc_tlvs=%u vht_ie=%u tlv_pushes=%u\n",
 		   awdl->master_channel, awdl->sync_state, awdl->max_peers,
 		   awdl->general_cfg.fw_llc_encap, awdl->extra_tlvs_len,
@@ -2575,6 +2579,47 @@ void centauri_awdl_suspend(struct centauri_awdl *awdl)
 	cancel_work_sync(&awdl->peer_work);
 	cancel_delayed_work_sync(&awdl->follow_work);
 	cancel_delayed_work_sync(&awdl->refresh_work);
+}
+
+/*
+ * Undo centauri_awdl_suspend() for an interface that is still up: after the
+ * wake, or when the suspend was refused (no resume callback follows then).
+ * The stored hostname, service TLVs and a debugfs channel sequence are pushed
+ * again by the start.
+ */
+void centauri_awdl_resume(struct centauri_awdl *awdl)
+{
+	struct net_device *netdev;
+	int ret;
+
+	if (!awdl || !awdl->netdev)
+		return;
+	netdev = awdl->netdev;
+	rtnl_lock();
+	if (netdev->reg_state != NETREG_REGISTERED || !netif_running(netdev)) {
+		rtnl_unlock();
+		return;
+	}
+	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
+	if (awdl->active) {
+		mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
+		rtnl_unlock();
+		return;
+	}
+	ret = cen_awdl_start_locked(awdl);
+	awdl->resumes++;
+	awdl->resume_rc = ret;
+	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
+	if (ret) {
+		netif_carrier_off(netdev);
+		dev_warn(centauri_wifi_dev(awdl->wifi),
+			 "AWDL interface %s did not restart after the sleep: %d\n",
+			 netdev->name, ret);
+	} else {
+		netif_carrier_on(netdev);
+		netif_tx_wake_all_queues(netdev);
+	}
+	rtnl_unlock();
 }
 
 void centauri_awdl_unregister(struct centauri_awdl *awdl)
