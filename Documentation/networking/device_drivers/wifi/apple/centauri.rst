@@ -126,7 +126,8 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   peer is on those channels in some of those slots); otherwise
   channels 6 and 149. 5 GHz slots use the
   80 MHz operating class 128. Writing ``awdl_chanseq`` in debugfs
-  replaces it until the module is reloaded.
+  (``ch0[,ch1[,ch2]]``, 4-slot blocks) replaces it until the module is
+  reloaded or ``station`` is written.
 
   The firmware writes the sync, channel-sequence and election TLVs of
   each action frame itself; the host appends the rest through

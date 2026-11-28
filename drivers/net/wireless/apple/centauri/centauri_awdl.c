@@ -21,6 +21,7 @@
 #include <linux/seq_file.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <net/ieee80211_radiotap.h>
@@ -2502,9 +2503,14 @@ static ssize_t cen_awdl_chanseq_write(struct file *file,
 		return -EFAULT;
 	buf[count] = '\0';
 
-	parsed = sscanf(buf, "%u,%u,%u", &ch0, &ch1, &ch2);
-	if (parsed < 1 || ch0 > 196 || ch1 > 196 || ch2 > 196)
-		return -EINVAL;
+	/* "station": back to the sequence that follows the station */
+	if (sysfs_streq(buf, "station")) {
+		parsed = 0;
+	} else {
+		parsed = sscanf(buf, "%u,%u,%u", &ch0, &ch1, &ch2);
+		if (parsed < 1 || ch0 > 196 || ch1 > 196 || ch2 > 196)
+			return -EINVAL;
+	}
 	if (parsed == 1) {
 		ch1 = 0;
 		ch2 = 0;
@@ -2513,9 +2519,14 @@ static ssize_t cen_awdl_chanseq_write(struct file *file,
 	}
 
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
-	cen_awdl_build_default_chanseq(&awdl->chanseq, ch0, ch1, ch2);
-	awdl->chanseq_written = true;
-	awdl->master_channel = ch0 ?: 6;
+	if (parsed) {
+		cen_awdl_build_default_chanseq(&awdl->chanseq, ch0, ch1, ch2);
+		awdl->chanseq_written = true;
+		awdl->master_channel = ch0 ?: 6;
+	} else {
+		awdl->chanseq_written = false;
+		cen_awdl_follow_station_chanseq(awdl);
+	}
 	if (awdl->sync_params_len >= 4)
 		awdl->sync_params[3] = awdl->master_channel;
 	if (awdl->active) {
