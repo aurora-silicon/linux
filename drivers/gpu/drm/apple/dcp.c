@@ -2093,6 +2093,24 @@ static void dcp_rtkit_live_unmap(struct dcp_rtkit_live *live)
 }
 
 /*
+ * Validate one apple,rtkit-buffers tuple before translating it through the DART.
+ * Firmware-placed buffers (is_mapped == 1) use RTKit's 4 KiB granularity inside
+ * a pre-mapped firmware carveout (for example T8103's crashlog at 0x276000 on a
+ * 16 KiB host kernel); loader-allocated buffers (is_mapped == 0) sit in no-map
+ * reserved-memory regions and must be host page-aligned.
+ */
+static bool dcp_rtkit_live_buf_valid(u32 ep, u64 iova, u64 size, u32 is_mapped)
+{
+	if ((ep != 1 && ep != 2 && ep != 4 && ep != 8) || is_mapped > 1)
+		return false;
+	if (!size || size > SZ_16M || iova + size < iova)
+		return false;
+	if (is_mapped)
+		return IS_ALIGNED(iova, SZ_4K) && IS_ALIGNED(size, SZ_4K);
+	return PAGE_ALIGNED(iova) && PAGE_ALIGNED(size);
+}
+
+/*
  * A boot stage that negotiated RTKit with this DCP and handed it over running
  * describes the session on the node, with the RTKit handoff properties of other
  * co-processors handed over running: apple,rtkit-handoff ("dcp-live-v1") and
@@ -2167,9 +2185,7 @@ static int dcp_rtkit_live_parse(struct apple_dcp *dcp, struct dcp_rtkit_live *li
 		phys_addr_t phys;
 
 		/* The system endpoints with shared buffers, as for other handoffs. */
-		if ((t[0] != 1 && t[0] != 2 && t[0] != 4 && t[0] != 8) ||
-		    t[4] > 1 || !size || size > SZ_16M || !PAGE_ALIGNED(iova) ||
-		    !PAGE_ALIGNED(size) || iova + size < iova) {
+		if (!dcp_rtkit_live_buf_valid(t[0], iova, size, t[4])) {
 			ret = -EINVAL;
 			goto fail;
 		}
