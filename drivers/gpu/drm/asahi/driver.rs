@@ -342,7 +342,10 @@ unsafe extern "C" fn sleep_suspend(dev: *mut bindings::device) -> core::ffi::c_i
     let data = unsafe { sleep_data(dev) };
     match legacy_sleep(data) {
         Some((gpu, control)) => {
-            kernel::error::from_result(|| gpu.sleep_suspend(control).map(|_| 0))
+            let ret = kernel::error::from_result(|| gpu.sleep_suspend(control).map(|_| 0));
+            // SAFETY: Probe attached the hold state to this device.
+            unsafe { asahi_sleep_pd_hold_deep(dev.cast(), ret == 0 && gpu.sleep_commit_pending()) };
+            ret
         }
         None => 0,
     }
@@ -354,6 +357,8 @@ unsafe extern "C" fn sleep_resume(dev: *mut bindings::device) -> core::ffi::c_in
     let data = unsafe { sleep_data(dev) };
     if let Some((gpu, control)) = legacy_sleep(data) {
         gpu.sleep_resume(control);
+        // SAFETY: As in `sleep_suspend()`.
+        unsafe { asahi_sleep_pd_hold_deep(dev.cast(), false) };
     }
     0
 }
@@ -362,6 +367,7 @@ extern "C" {
     fn asahi_sleep_pd_init(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_sleep_pd_suspend_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_sleep_pd_resume_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_sleep_pd_hold_deep(dev: *mut core::ffi::c_void, hold: bool);
 }
 
 /// Allocates per-device suspend-to-idle power-domain hold state tied to `dev`'s binding.

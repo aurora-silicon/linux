@@ -6438,13 +6438,14 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	/* SEP success belongs to irreversible commitment, never cancellation. */
 	s->entry_committed = true;
 	/* No returning error path below this point. */
+	if (!s->soc->ops->display_stop)
+		apple_sleep_coprocs_stop(s, true);
+	/* After the first stops: T6000's takes the GPU's domain down with the display's. */
 	if (s->soc->enclave_first) {
 		ret = s->soc->ops->display_off(s);
 		if (ret)
 			panic("Apple display power-down after the SEP stop failed: %d", ret);
 	}
-	if (!s->soc->ops->display_stop)
-		apple_sleep_coprocs_stop(s, true);
 	if (!s->soc->own_wake) {
 		sleep_wake_arm(s);
 		s->wake_masks_saved = true;

@@ -8,5 +8,6 @@ struct device;
 int asahi_sleep_pd_init(struct device *dev);
 int asahi_sleep_pd_suspend_noirq(struct device *dev);
 int asahi_sleep_pd_resume_noirq(struct device *dev);
+void asahi_sleep_pd_hold_deep(struct device *dev, bool hold);
 
 #endif
