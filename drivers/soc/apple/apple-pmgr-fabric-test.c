@@ -27,6 +27,8 @@ struct pf_test {
 	bool sample_primed;
 	bool gpu_edge_on_sample;
 	bool gpu_edge_on_step;
+	bool step_saw_unconfirmed;
+	int step_gpu_busy_ret;
 	unsigned int saved_idle_pstate;
 	bool saved_idle_pstate_explicit;
 };
@@ -72,6 +74,17 @@ static void pf_gpu_reset(void)
 	apple_pmgr_gpu.rails_unconfirmed = false;
 	apple_pmgr_gpu.wake = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+}
+
+static bool pf_gpu_rails_unconfirmed(void)
+{
+	unsigned long flags;
+	bool unconfirmed;
+
+	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
+	unconfirmed = apple_pmgr_gpu.rails_unconfirmed;
+	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+	return unconfirmed;
 }
 
 static int pf_test_init(struct kunit *test)
@@ -558,7 +571,8 @@ static u32 pf_fake_perf_step(void __iomem *reg, u32 state)
 	writel_relaxed(val, reg);
 	if (f->gpu_edge_on_step) {
 		f->gpu_edge_on_step = false;
-		apple_pmgr_gpu_busy_get();
+		f->step_saw_unconfirmed = pf_gpu_rails_unconfirmed();
+		f->step_gpu_busy_ret = apple_pmgr_gpu_busy_get();
 	}
 	return val;
 }
@@ -757,6 +771,55 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	misc->tiered_scaling = false;
 	misc->devices[DEV_FABRIC].suspend_state = 1;
 	WRITE_ONCE(idle_fabric_pstate, 1);
+
+	/*
+	 * Fast-path admission gate closes before starting a rail transition and
+	 * stays closed after a failing step or partial two-rail raise until both
+	 * host-managed rails confirm.
+	 */
+	misc->devices[DEV_DCS].suspend_state = 4;
+	misc->idle_dcs_pstate = 4;
+	misc->dcs_valid_states = BIT(4) | BIT(5) | BIT(6);
+	misc->fabric_now = 1;
+	misc->dcs_now = 4;
+	writel(0x00000111, f->fabric);
+	writel(0x00000444, f->dcs);
+	apple_pmgr_gpu_sleep_set(misc, false);
+	KUNIT_EXPECT_FALSE(test, pf_gpu_rails_unconfirmed());
+
+	pf_step_inject_busy = true;
+	f->gpu_edge_on_step = true;
+	f->step_saw_unconfirmed = false;
+	f->step_gpu_busy_ret = 0;
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_rails(misc), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, f->step_saw_unconfirmed);
+	KUNIT_EXPECT_EQ(test, f->step_gpu_busy_ret, -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, pf_gpu_rails_unconfirmed());
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	KUNIT_EXPECT_TRUE(test, pf_gpu_rails_unconfirmed());
+
+	pf_step_inject_busy = false;
+	misc->fabric_now = 1;
+	writel(0x00000111, f->fabric);
+	writel(APPLE_CLKGEN_PSTATE_BUSY | 0x00000444, f->dcs);
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_rails(misc), -EBUSY);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, U32_MAX);
+	KUNIT_EXPECT_TRUE(test, pf_gpu_rails_unconfirmed());
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+
+	writel(0x00000444, f->dcs);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	KUNIT_EXPECT_FALSE(test, pf_gpu_rails_unconfirmed());
+	apple_pmgr_gpu_busy_put();
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
 	/*
 	 * With a board floor of 4 and GPU tracking active, an always-on gfx
@@ -1308,14 +1371,43 @@ static void pf_tiered_gpu_edge_mid_eval_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_LIGHT);
 
 	/*
-	 * A 0 -> 1 GPU edge firing between snapshot and queue update during
-	 * LIGHT -> IDLE demotion must keep idle_work_prompt immediate (0 delay)
-	 * rather than pushing it back to the 250 ms IDLE poll.
+	 * During a LIGHT -> IDLE rail step, the fast-path gate is closed so a
+	 * concurrent GPU busy check defers (-EAGAIN) and only reopens once the
+	 * transition confirms.
 	 */
 	scoped_guard(mutex, &misc->lock) {
 		apple_pmgr_gpu_sleep_set(misc, false);
 		f->gpu_edge_on_step = true;
+		f->step_saw_unconfirmed = false;
+		f->step_gpu_busy_ret = 0;
 		apple_pmgr_tiered_eval_locked(misc, PF_MS(1000));
+		KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+		KUNIT_EXPECT_TRUE(test, f->step_saw_unconfirmed);
+		KUNIT_EXPECT_EQ(test, f->step_gpu_busy_ret, -EAGAIN);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+		KUNIT_EXPECT_FALSE(test, pf_gpu_rails_unconfirmed());
+		apple_pmgr_gpu_sleep_set(NULL, false);
+		misc->sleeping = true;
+	}
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+	misc->sleeping = false;
+
+	/* Re-promote to LIGHT, then demote with a 0 -> 1 edge after snapshot. */
+	f->sample = (struct apple_pmgr_gov_sample){ .e_max = 20 };
+	apple_pmgr_tiered_eval(misc, PF_MS(1200));
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_LIGHT);
+
+	/*
+	 * A 0 -> 1 GPU edge firing between snapshot and queue update during
+	 * LIGHT -> IDLE demotion must keep idle_work_prompt immediate (0 delay)
+	 * rather than pushing it back to the 250 ms IDLE poll.
+	 */
+	f->sample = (struct apple_pmgr_gov_sample){};
+	scoped_guard(mutex, &misc->lock) {
+		apple_pmgr_gpu_sleep_set(misc, false);
+		f->gpu_edge_on_sample = true;
+		apple_pmgr_tiered_eval_locked(misc, PF_MS(1700));
 		KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
 		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
@@ -1333,7 +1425,7 @@ static void pf_tiered_gpu_edge_mid_eval_test(struct kunit *test)
 		.gpu_inflight_ms = 1,
 		.gpu_pct = 10,
 	};
-	apple_pmgr_tiered_eval(misc, PF_MS(1040));
+	apple_pmgr_tiered_eval(misc, PF_MS(1740));
 	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
 	KUNIT_EXPECT_TRUE(test, timer_pending(&misc->idle_work_prompt.timer));
@@ -1351,7 +1443,7 @@ static void pf_tiered_gpu_edge_mid_eval_test(struct kunit *test)
 	scoped_guard(mutex, &misc->lock) {
 		apple_pmgr_gpu_sleep_set(misc, false);
 		f->gpu_edge_on_sample = true;
-		apple_pmgr_tiered_eval_locked(misc, PF_MS(1080));
+		apple_pmgr_tiered_eval_locked(misc, PF_MS(1780));
 		KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
 		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
