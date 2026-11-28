@@ -1666,26 +1666,27 @@ int main(void)
     assert(submissions==107 && d.rate_proof.retries==9 && warnings==1);
     for(unsigned i=0;i<10;i++) dcp_180hz_retry(&d);
     assert(submissions==107 && warnings==1);
-    dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==9);
+    /* A timer still pending once the budget is spent queues nothing more. */
+    dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==8 && d.rate_proof.retries==9);
     hotplug_ran(&c);
     /* A timer of the old generation neither probes nor charges the new proof. */
     d.typec_generation++; dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==9);
+    assert(c.hotplug_wq.scheduled==8 && d.rate_proof.retries==9);
     d.typec_cable_connected=false; dcp_180hz_retry(&d); assert(submissions==107);
     d.typec_cable_connected=true; dcp_180hz_retry(&d); assert(submissions==108 && d.rate_proof.retries==0);
     d.typec_generation++; dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
+    assert(c.hotplug_wq.scheduled==8 && d.rate_proof.retries==0);
     dcp_180hz_retry(&d); assert(submissions==109 && d.rate_proof.retries==0);
     assert(warnings==1);
     d.quiescing=true; dcp_180hz_retry(&d); dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(submissions==109 && c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
+    assert(submissions==109 && c.hotplug_wq.scheduled==8 && d.rate_proof.retries==0);
     d.quiescing=false; c.dcp=NULL; dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
-    c.dcp=&d; dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==10 && d.rate_proof.retries==1);
+    assert(c.hotplug_wq.scheduled==8 && d.rate_proof.retries==0);
+    c.dcp=&d; dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==1);
     dcp_180hz_cancel(&d); assert(!d.rate_retry_initialized && !d.rate_retry_wq.pending && cancellations==1);
     dcp_180hz_retry(&d); assert(submissions==109);
     assert(warnings==1);
-    puts("PASS: budget counts re-probes the timer queued (none for requests before it fires, none while hotplug is pending, none for an old generation), one warning when it runs out, 300ms delay, disconnect/quiesce/ownership gates and cancellation");
+    puts("PASS: budget counts re-probes the timer queued (none for requests before it fires, none while hotplug is pending, none for an old generation, none once spent), one warning when it runs out, 300ms delay, disconnect/quiesce/ownership gates and cancellation");
 }
 """
     return prefix + production + controls

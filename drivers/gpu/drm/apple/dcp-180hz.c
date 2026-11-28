@@ -293,13 +293,13 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 	 * One section for the generation check, the re-probe and its count, so
 	 * a proof that starts over in between is never charged for this timer.
 	 * The budget counts re-probes this queued: none when the hotplug work
-	 * was already pending.
+	 * was already pending, and none at all once it is spent.
 	 */
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
 	if (owner && dcp->typec_cable_connected && !dcp->quiescing &&
 	    dcp->rate_proof.retry_generation == dcp->typec_generation &&
-	    schedule_work(&dcp->connector->hotplug_wq) &&
-	    dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES)
+	    dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES &&
+	    schedule_work(&dcp->connector->hotplug_wq))
 		dcp->rate_proof.retries++;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 }
