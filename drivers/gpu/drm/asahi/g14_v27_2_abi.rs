@@ -426,6 +426,45 @@ pub(crate) const fn startup_idle_policy(
     }
 }
 
+/// Tracks PMGR `ps_gfx` hardware automatic PM state independently from firmware `idle_off_allowed`,
+/// so startup, deep-sleep prepare, rollback/wake, and teardown stay exact on partial failures.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AutoPmState {
+    enabled: bool,
+}
+
+impl AutoPmState {
+    pub(crate) const fn is_enabled(self) -> bool {
+        self.enabled
+    }
+
+    /// Enables PMGR auto-PM only when `idle_off_allowed` is set and it is not already enabled,
+    /// updating state only if `set_auto_pm(true)` succeeds.
+    pub(crate) fn ensure_enabled<E>(
+        &mut self,
+        idle_off_allowed: bool,
+        set_auto_pm: impl FnOnce() -> Result<(), E>,
+    ) {
+        if idle_off_allowed && !self.enabled && set_auto_pm().is_ok() {
+            self.enabled = true;
+        }
+    }
+
+    /// Clears PMGR auto-PM before deep-sleep commit or hardware teardown. Keeps `enabled` true and
+    /// propagates `Err(e)` if `set_auto_pm(false)` fails so callers refuse commit/teardown.
+    pub(crate) fn clear_for_transition<E>(
+        &mut self,
+        set_auto_pm: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !self.enabled {
+            return Ok(());
+        }
+        set_auto_pm()?;
+        self.enabled = false;
+        Ok(())
+    }
+}
+
 #[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
@@ -840,5 +879,48 @@ mod tests {
             startup_idle_policy(true, Err(true)),
             StartupIdlePolicy::FailUncertain
         );
+    }
+
+    #[test]
+    fn auto_pm_state_tracks_failures_and_transitions_independently() {
+        let mut auto_pm = AutoPmState::default();
+        assert!(!auto_pm.is_enabled());
+
+        // Startup failure keeps PMGR auto-PM false even when firmware allow-off is active.
+        auto_pm.ensure_enabled(true, || Err(-5));
+        assert!(!auto_pm.is_enabled());
+
+        // Clearing when already false does not invoke hardware PMGR transition.
+        let mut called = false;
+        assert_eq!(
+            auto_pm.clear_for_transition(|| {
+                called = true;
+                Err(-5)
+            }),
+            Ok(())
+        );
+        assert!(!called);
+
+        // Successful startup enablement sets enabled = true.
+        auto_pm.ensure_enabled(true, || Ok::<(), i32>(()));
+        assert!(auto_pm.is_enabled());
+
+        // PMGR register write failure (-EIO) refuses transition and preserves enabled = true.
+        assert_eq!(auto_pm.clear_for_transition(|| Err(-5)), Err(-5));
+        assert!(auto_pm.is_enabled());
+
+        // PMGR ACTIVE transition timeout (-ETIMEDOUT) refuses transition and preserves enabled.
+        assert_eq!(auto_pm.clear_for_transition(|| Err(-110)), Err(-110));
+        assert!(auto_pm.is_enabled());
+
+        // Successful clear drops enabled = false, and rollback/wake restores it only if allowed.
+        assert_eq!(auto_pm.clear_for_transition(|| Ok::<(), i32>(())), Ok(()));
+        assert!(!auto_pm.is_enabled());
+
+        auto_pm.ensure_enabled(false, || Ok::<(), i32>(()));
+        assert!(!auto_pm.is_enabled());
+
+        auto_pm.ensure_enabled(true, || Ok::<(), i32>(()));
+        assert!(auto_pm.is_enabled());
     }
 }

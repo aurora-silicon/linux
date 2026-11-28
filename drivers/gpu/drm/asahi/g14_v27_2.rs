@@ -66,7 +66,7 @@ unsafe extern "C" {
     ) -> core::ffi::c_int;
 }
 
-fn set_gpu_auto_pm(dev: &device::Device, enable: bool) {
+fn set_gpu_auto_pm(dev: &device::Device, enable: bool) -> Result {
     #[cfg(CONFIG_APPLE_PMGR_PWRSTATE)]
     {
         // SAFETY: `dev` is a live bound GPU platform device.
@@ -78,10 +78,12 @@ fn set_gpu_auto_pm(dev: &device::Device, enable: bool) {
                 enable,
                 ret
             );
+            return Err(Error::from_errno(ret));
         }
     }
     #[cfg(not(CONFIG_APPLE_PMGR_PWRSTATE))]
     let _ = (dev, enable);
+    Ok(())
 }
 
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
@@ -571,12 +573,7 @@ pub(crate) fn start<'a>(
         peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
         wait(&root, 3000, || root.boot_job_complete())?;
         step = "idle power-off policy";
-        let allowed =
-            enable_optional_idle_off(dev, &root, &mut peer, root.has_pwr_controller(), "startup")?;
-        if allowed {
-            set_gpu_auto_pm(dev, true);
-        }
-        Ok(allowed)
+        enable_optional_idle_off(dev, &root, &mut peer, root.has_pwr_controller(), "startup")
     })();
     let idle_off_allowed = match result {
         Ok(allowed) => allowed,
@@ -686,6 +683,10 @@ struct State {
     /// Set when the DT power-controller calibration is present and runtime idle power-off is
     /// permitted (firmware powers the GPU off after `fender_idle_off_delay_ms` of inactivity).
     idle_off_allowed: bool,
+    /// Set while PMGR `ps_gfx` hardware automatic PM has been enabled via `set_gpu_auto_pm(true)`
+    /// and not yet cleared. Tracked separately from `idle_off_allowed` so startup/sleep/teardown
+    /// unwinds stay exact on partial failures.
+    auto_pm: g14_v27_2_abi::AutoPmState,
     /// A fault or timeout the firmware reported (error, named slot), answered by `recover`.
     firmware_error: Option<(Error, i32)>,
     recoveries: u64,
@@ -1651,9 +1652,9 @@ impl Runtime {
                 return err;
             }
         }
-        if state.idle_off_allowed {
-            set_gpu_auto_pm(self.dev.as_ref(), true);
-        }
+        state.auto_pm.ensure_enabled(state.idle_off_allowed, || {
+            set_gpu_auto_pm(self.dev.as_ref(), true)
+        });
         self.notify.set_deep_sleeping(self, false);
         self.asleep.store(false, Ordering::Release);
         if self.healthy() {
@@ -1774,8 +1775,16 @@ impl Runtime {
                 );
                 return Err(self.abort_deep_prepare(state, policy_published, err));
             }
-            if state.idle_off_allowed {
-                set_gpu_auto_pm(self.dev.as_ref(), false);
+            if let Err(err) = state
+                .auto_pm
+                .clear_for_transition(|| set_gpu_auto_pm(self.dev.as_ref(), false))
+            {
+                dev_err!(
+                    self.dev,
+                    "GPU: deep sleep refused, failed to clear ps_gfx auto-PM: {:?}\n",
+                    err
+                );
+                return Err(self.abort_deep_prepare(state, policy_published, err));
             }
             // SAFETY: `ASC_CPU_CONTROL` lies within the mapped ASC page.
             let asc_ctl = unsafe { state.asc.0.add(ASC_CPU_CONTROL) };
@@ -1844,7 +1853,9 @@ impl Runtime {
                     }
                 } else {
                     dev_info!(self.dev, "GPU: deep sleep refused before commit\n");
-                    set_gpu_auto_pm(self.dev.as_ref(), true);
+                    state.auto_pm.ensure_enabled(state.idle_off_allowed, || {
+                        set_gpu_auto_pm(self.dev.as_ref(), true)
+                    });
                 }
                 self.notify.set_deep_sleeping(self, false);
                 self.asleep.store(false, Ordering::Release);
@@ -1903,9 +1914,9 @@ impl Runtime {
             match restart {
                 Ok(idle_off_allowed) => {
                     state.idle_off_allowed = idle_off_allowed;
-                    if idle_off_allowed {
-                        set_gpu_auto_pm(self.dev.as_ref(), true);
-                    }
+                    state.auto_pm.ensure_enabled(idle_off_allowed, || {
+                        set_gpu_auto_pm(self.dev.as_ref(), true)
+                    });
                     // No round crosses a sleep (sleep_prepare refuses one), and the restarted
                     // firmware may count generations again from its start: forget old rounds.
                     state.ledger = g14_v27_2_abi::RecoveryLedger::default();
@@ -1977,10 +1988,18 @@ impl Runtime {
                 state.retired,
                 self.notify.messages.load(Ordering::Relaxed)
             );
+        } else if let Err(err) = state
+            .auto_pm
+            .clear_for_transition(|| set_gpu_auto_pm(self.dev.as_ref(), false))
+        {
+            dev_err!(
+                self.dev,
+                "GPU stopped: skip teardown after auto-PM clear fail: {:?} (sub={} done={})\n",
+                err,
+                state.submitted,
+                state.retired
+            );
         } else {
-            if state.idle_off_allowed {
-                set_gpu_auto_pm(self.dev.as_ref(), false);
-            }
             let allowed = if state.idle_off_allowed {
                 Ok(())
             } else {
@@ -2105,6 +2124,7 @@ impl Backend {
             submitted: 0,
             retired: 0,
             idle_off_allowed,
+            auto_pm: g14_v27_2_abi::AutoPmState::default(),
             firmware_error: None,
             recoveries: 0,
             recovery_window: 0,
@@ -2133,11 +2153,34 @@ impl Backend {
             }
         };
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
-        match Arc::new(Self { graph, runtime: runtime.clone(), scheduler, ids: gpu::SequenceIDs::default(), preempt_bytes },
-                       GFP_KERNEL) {
-            Ok(backend) => Ok(backend),
-            Err(e) => { runtime.stop(); Err(e.into()) }
+        let backend = match Arc::new(
+            Self {
+                graph,
+                runtime: runtime.clone(),
+                scheduler,
+                ids: gpu::SequenceIDs::default(),
+                preempt_bytes,
+            },
+            GFP_KERNEL,
+        ) {
+            Ok(backend) => backend,
+            Err(e) => {
+                runtime.stop();
+                return Err(e.into());
+            }
+        };
+        // Defer PMGR auto-PM until teardown owns every failure path.
+        {
+            let mut guard = backend.runtime.state.lock();
+            if let Some(state) = Option::as_mut(&mut *guard) {
+                if backend.runtime.healthy() {
+                    state.auto_pm.ensure_enabled(state.idle_off_allowed, || {
+                        set_gpu_auto_pm(dev, true)
+                    });
+                }
+            }
         }
+        Ok(backend)
     }
 
     pub(crate) fn stop(&self) { self.runtime.stop(); }
