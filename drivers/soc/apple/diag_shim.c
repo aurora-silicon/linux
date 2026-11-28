@@ -67,23 +67,6 @@
 /* The SEP's endpoint numbers are one byte. */
 #define SEP_DIAG_MAX_EP			256
 
-/* Failure counts that cover one bind: they start at 0 when it registers. */
-struct sep_diag_bind_counts {
-	atomic_t sensor_bringup_failures;
-	atomic_t capture_frame_errors;
-};
-
-static void sep_diag_bind_counts_reset(struct sep_diag_bind_counts *counts)
-{
-	atomic_set(&counts->sensor_bringup_failures, 0);
-	atomic_set(&counts->capture_frame_errors, 0);
-}
-
-static ssize_t sep_diag_count_emit(char *buf, const atomic_t *count)
-{
-	return sysfs_emit(buf, "%u\n", (unsigned int)atomic_read(count));
-}
-
 static struct {
 	/* Set at probe, before the group is added. */
 	char profile[32];
@@ -135,7 +118,11 @@ static struct {
 	atomic_t skdl;
 	atomic_t xarm_failures;
 	atomic_t unhandled;
-	struct sep_diag_bind_counts bind;
+	/* Failure counts that cover one bind: they start at 0 when it registers. */
+	struct sep_diag_bind_counts {
+		atomic_t sensor_bringup_failures;
+		atomic_t capture_frame_errors;
+	} bind;
 	atomic_t sleeps;
 	atomic_t sleeping;
 	/* SEP_DIAG_TRUSTED_*, with the refusal status above it. */
@@ -144,6 +131,17 @@ static struct {
 	struct kernfs_node *keystore_kn;
 	struct kernfs_node *touchid_kn;
 } sep_diag;
+
+static void sep_diag_bind_counts_reset(struct sep_diag_bind_counts *counts)
+{
+	atomic_set(&counts->sensor_bringup_failures, 0);
+	atomic_set(&counts->capture_frame_errors, 0);
+}
+
+static ssize_t sep_diag_count_emit(char *buf, const atomic_t *count)
+{
+	return sysfs_emit(buf, "%u\n", (unsigned int)atomic_read(count));
+}
 
 static DEFINE_SPINLOCK(sep_diag_kn_lock);
 
@@ -1156,6 +1154,7 @@ void sep_diag_bringup_ended(void)
 		sep_diag_notify_kn(&sep_diag.touchid_kn);
 }
 
-#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+/* CONFIG_KUNIT=y and the (bool) SEP test option; plain defined() so host tests can build the file. */
+#if defined(CONFIG_KUNIT) && defined(CONFIG_APPLE_SEP_KUNIT_TEST)
 #include "diag_shim_test.c"
 #endif
