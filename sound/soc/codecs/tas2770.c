@@ -176,10 +176,10 @@ static int sense_event(struct snd_soc_dapm_widget *w,
 	 * we might end up with non-functional IVSENSE if playback started earlier,
 	 * which would break software speaker protection.
 	 *
-	 * Per the TAS2770 datasheet, software shutdown turn-off takes up to
-	 * 5.9 ms and turn-on from software shutdown takes up to 5.3 ms with
-	 * volume ramping enabled. Wait for each state transition to settle so
-	 * ISNS_PD/VSNS_PD updates take effect across back-to-back toggles.
+	 * The TAS2770 datasheet lists 4.7 ms typical shutdown-to-Hi-Z and
+	 * 5.3 ms typical turn-on times with volume ramping enabled. Match the
+	 * 6-7 ms settle delay already used in tas2770_codec_suspend(), which
+	 * makes back-to-back sense-switch toggles apply reliably on J313.
 	 */
 	switch (event) {
 	case SND_SOC_DAPM_PRE_REG:
