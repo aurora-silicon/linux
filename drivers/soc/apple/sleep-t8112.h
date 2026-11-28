@@ -49,6 +49,16 @@
 #define T8112_MUX_SOC		0x40000
 #define T8112_MUX_SOC_WORDS	64
 
+#define T8112_MCC_PLANES_BASE	0x200000000ULL
+#define T8112_MCC_PLANE_STRIDE	0x40000
+#define T8112_MCC_NPLANES	4
+#define T8112_MCC_CACHE_DISABLE	0x424
+#define T8112_MCC_WAYS		0x1c00
+#define T8112_MCC_WAYS_STATUS	0x1c04
+#define T8112_MCC_WAYS_DATA	GENMASK(14, 10)
+#define T8112_MCC_WAYS_TAG	GENMASK(9, 5)
+#define T8112_MCC_TIMEOUT_US	100000
+
 static const u32 t8112_mux_park[] = { 0x40040, 0x40048, 0x40044, 0x40038, 0x40034 };
 static const u32 t8112_tvm[] = { 0x400, 0x800, 0xc00, 0x000 };
 static const u32 t8112_auto_off[] = { 0x1b0, 0x1a8, 0x1b8 };
@@ -147,6 +157,11 @@ static struct {
 	void __iomem *clk_mux;
 	void __iomem *mcc_ctl;
 	void __iomem *mcc[5];
+	void __iomem *mcc_planes;
+	u32 slc_ways;
+	u32 slc_off_bad;
+	u32 slc_on_bad;
+	bool slc_disabled;
 	void __iomem *pmp_asc;
 	void __iomem *pmp_mbox;
 	void __iomem *nco;
@@ -258,6 +273,8 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		t8122_write_hid4(pcore, hid4_orig);
 	}
 
+	t8112.mcc_planes = t8103_ioremap(s, T8112_MCC_PLANES_BASE,
+					 T8112_MCC_NPLANES * T8112_MCC_PLANE_STRIDE);
 	t8112.pmp_asc = t8103_ioremap(s, T8103_PMP_ASC, 0x100);
 	t8112.pmp_mbox = t8103_ioremap(s, T8103_PMP_MBOX, 0x1000);
 	t8112.nco = t8103_ioremap(s, T8103_NCO, T8103_NCO_CHANS * T8103_NCO_STRIDE);
@@ -465,6 +482,89 @@ static void t8112_aon_lower(struct apple_sleep *s, u32 off)
 	writel((val & ~PS_TARGET) | PS_FLAGS, s->ps_aon + off);
 }
 
+/*
+ * Stop SLC allocation and power down all 4 MCC planes so every dirty SLC line
+ * is written back to DRAM before deep sleep loses MCC power.
+ */
+static void t8112_slc_off(void)
+{
+	unsigned int p;
+	u32 v, ways;
+
+	t8112.slc_disabled = false;
+	t8112.slc_off_bad = 0;
+	if (!t8112.mcc_planes)
+		return;
+
+	v = readl(t8112.mcc_planes + T8112_MCC_WAYS_STATUS);
+	ways = FIELD_GET(T8112_MCC_WAYS_DATA, v);
+	if (!ways)
+		ways = FIELD_GET(T8112_MCC_WAYS_TAG, v);
+	if (!ways)
+		return;
+
+	t8112.slc_ways = ways;
+	for (p = 0; p < T8112_MCC_NPLANES; p++) {
+		void __iomem *base = t8112.mcc_planes + p * T8112_MCC_PLANE_STRIDE;
+
+		writel(1, base + T8112_MCC_CACHE_DISABLE);
+	}
+	dsb(sy);
+
+	for (p = 0; p < T8112_MCC_NPLANES; p++) {
+		void __iomem *base = t8112.mcc_planes + p * T8112_MCC_PLANE_STRIDE;
+
+		writel(0, base + T8112_MCC_WAYS);
+	}
+	dsb(sy);
+
+	for (p = 0; p < T8112_MCC_NPLANES; p++) {
+		void __iomem *reg = t8112.mcc_planes + p * T8112_MCC_PLANE_STRIDE +
+				    T8112_MCC_WAYS_STATUS;
+
+		if (readl_poll_timeout_atomic(reg, v,
+					      !FIELD_GET(T8112_MCC_WAYS_DATA, v) &&
+					      !FIELD_GET(T8112_MCC_WAYS_TAG, v),
+					      1, T8112_MCC_TIMEOUT_US))
+			t8112.slc_off_bad |= BIT(p);
+	}
+	dsb(sy);
+	t8112.slc_disabled = true;
+}
+
+static void t8112_slc_on(void)
+{
+	unsigned int p;
+	u32 v, ways;
+
+	t8112.slc_on_bad = 0;
+	if (!t8112.mcc_planes || !t8112.slc_disabled)
+		return;
+
+	t8112.slc_disabled = false;
+	ways = t8112.slc_ways;
+
+	for (p = 0; p < T8112_MCC_NPLANES; p++) {
+		void __iomem *base = t8112.mcc_planes + p * T8112_MCC_PLANE_STRIDE;
+
+		writel(ways, base + T8112_MCC_WAYS);
+	}
+	dsb(sy);
+
+	for (p = 0; p < T8112_MCC_NPLANES; p++) {
+		void __iomem *base = t8112.mcc_planes + p * T8112_MCC_PLANE_STRIDE;
+
+		if (readl_poll_timeout_atomic(base + T8112_MCC_WAYS_STATUS, v,
+					      FIELD_GET(T8112_MCC_WAYS_DATA, v) == ways &&
+					      FIELD_GET(T8112_MCC_WAYS_TAG, v) == ways,
+					      1, T8112_MCC_TIMEOUT_US))
+			t8112.slc_on_bad |= BIT(p);
+		else
+			writel(0, base + T8112_MCC_CACHE_DISABLE);
+	}
+	dsb(sy);
+}
+
 static void t8112_mcc_clear_bits64(void __iomem *reg)
 {
 	u64 q = readq(reg);
@@ -631,12 +731,9 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	pcore = t8112_is_pcore();
 	hid4_orig = t8112_read_hid4(pcore);
 	t8112_write_hid4(pcore, hid4_orig & ~T8112_HID4_DC_MASK);
-	t8122_clean_used_ram();
-	t8122_clean_kernel_image();
-	t8122_clean_percpu_slc();
-	t8122_clean_all_kptables();
-	t8122_clean_state_poc(s);
 	t8112_dcache_clean_all_levels();
+	dsb(sy);
+	t8112_slc_off();
 	t8112_clean_range_slc((unsigned long)t8103_pac_saved,
 			      (unsigned long)(t8103_pac_saved + ARRAY_SIZE(t8103_pac_saved)));
 	if (s->mbox)
@@ -648,6 +745,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 			      (unsigned long)current + sizeof(*current));
 	t8112_clean_range_slc((unsigned long)task_stack_page(current),
 			      (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	t8112_dcache_clean_all_levels();
 	dsb(sy);
 	t8112_write_hid4(pcore, hid4_orig);
 
@@ -710,6 +808,8 @@ static void t8112_sleep_pre_commit(struct apple_sleep *s)
 				      (unsigned long)(s->mbox + 1));
 	t8112_clean_range_slc((unsigned long)s, (unsigned long)(s + 1));
 	t8112_clean_range_slc((unsigned long)&t8112, (unsigned long)(&t8112 + 1));
+	t8112_clean_range_slc((unsigned long)task_stack_page(current),
+			      (unsigned long)task_stack_page(current) + THREAD_SIZE);
 	dsb(sy);
 	t8112_write_hid4(pcore, hid4_orig);
 }
@@ -753,6 +853,8 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 			readl_poll_timeout_atomic(reg, val, !(val & T8103_MUX_BUSY), 1,
 						  T8103_MUX_TIMEOUT_US);
 		}
+
+		t8112_slc_on();
 
 		if (t8112.nco) {
 			for (i = 0; i < T8103_NCO_CHANS; i++) {
@@ -821,6 +923,89 @@ static void t8112_aic_mask_noop(void)
 {
 }
 
+/*
+ * void t8112_cpu_off(u64 cyc_ovrd, u64 acc_ovrd): CCIDX-aware version of
+ * t8103_cpu_off(). Must be called with HID4/EHID4 DISABLE_DC_SW_L2 cleared so
+ * L2 set/way cleans are not dropped as NOPs, and turns SCTLR_EL1.C off before
+ * cleaning+invalidating L1 and cleaning L2+ with zero stack accesses.
+ */
+asm(
+"	.pushsection .text, \"ax\"\n"
+"	.type	t8112_cpu_off, %function\n"
+"t8112_cpu_off:\n"
+"	msr	daifset, #0xf\n"
+"	mrs	x3, sctlr_el1\n"
+"	bic	x3, x3, #(1 << 2)\n"
+"	msr	sctlr_el1, x3\n"
+"	isb\n"
+"	dsb	sy\n"
+"	mrs	x3, clidr_el1\n"
+"	mrs	x4, id_aa64mmfr2_el1\n"
+"	ubfx	x4, x4, #20, #4\n"
+"	mov	x5, #0\n"
+"1:	cmp	x5, #7\n"
+"	b.hs	5f\n"
+"	add	x6, x5, x5, lsl #1\n"
+"	lsr	x7, x3, x6\n"
+"	and	x7, x7, #7\n"
+"	cbz	x7, 5f\n"
+"	cmp	x7, #2\n"
+"	b.lo	4f\n"
+"	cmp	x7, #4\n"
+"	b.hi	4f\n"
+"	lsl	x6, x5, #1\n"
+"	msr	csselr_el1, x6\n"
+"	isb\n"
+"	mrs	x8, ccsidr_el1\n"
+"	and	x9, x8, #7\n"
+"	add	x9, x9, #4\n"
+"	cbnz	x4, 20f\n"
+"	ubfx	x10, x8, #3, #10\n"
+"	ubfx	x11, x8, #13, #15\n"
+"	b	21f\n"
+"20:	ubfx	x10, x8, #3, #21\n"
+"	ubfx	x11, x8, #32, #24\n"
+"21:	clz	w12, w10\n"
+"2:	mov	x13, x11\n"
+"	lsl	x14, x10, x12\n"
+"	orr	x14, x14, x5, lsl #1\n"
+"3:	lsl	x15, x13, x9\n"
+"	orr	x15, x14, x15\n"
+"	cbnz	x5, 30f\n"
+"	dc	cisw, x15\n"
+"	b	31f\n"
+"30:	dc	csw, x15\n"
+"31:	subs	x13, x13, #1\n"
+"	b.ge	3b\n"
+"	subs	x10, x10, #1\n"
+"	b.ge	2b\n"
+"	dsb	sy\n"
+"4:	add	x5, x5, #1\n"
+"	b	1b\n"
+"5:	msr	csselr_el1, xzr\n"
+"	dsb	sy\n"
+"	isb\n"
+"	msr	cntp_ctl_el0, xzr\n"
+"	msr	cntv_ctl_el0, xzr\n"
+"	mrs	x3, CurrentEL\n"
+"	cmp	x3, #(2 << 2)\n"
+"	b.ne	6f\n"
+"	msr	s3_5_c14_c2_1, xzr\n"
+"	msr	s3_5_c14_c3_1, xzr\n"
+"6:	msr	s3_5_c15_c6_0, x1\n"
+"	msr	s3_5_c15_c5_0, x0\n"
+"	isb\n"
+"	mov	x9, #1\n"
+"7:	msr	s3_5_c15_c1_1, x9\n"
+"	dsb	sy\n"
+"	isb\n"
+"	wfi\n"
+"	b	7b\n"
+"	.size	t8112_cpu_off, . - t8112_cpu_off\n"
+"	.popsection\n"
+);
+void t8112_cpu_off(u64 cyc_ovrd, u64 acc_ovrd);
+
 static void t8112_deep_wfi_arm(void)
 {
 	u64 mpidr = read_cpuid_mpidr();
@@ -837,10 +1022,6 @@ static void t8112_deep_wfi_arm(void)
 		dsb(sy);
 	}
 
-	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DC_MASK);
-	t8112_dcache_clean_all_levels();
-	t8112_write_hid4(pcore, hid4);
-
 	cyc &= ~(T8103_CYC_WFI_MODE | T8103_CYC_IRQ_MODE | T8103_CYC_FIQ_MODE);
 	cyc |= FIELD_PREP(T8103_CYC_WFI_MODE, 3) | T8103_CYC_DISABLE_WFI_RET;
 	write_sysreg_s(0, T8103_PMCR0);
@@ -851,8 +1032,25 @@ static void t8112_deep_wfi_arm(void)
 	       FIELD_PREP(T8103_ACC_TRAIN_DOWN_LINK, 3) |
 	       FIELD_PREP(T8103_ACC_POWER_DOWN_CPM, 3) |
 	       T8103_ACC_DISABLE_PIO_ON_WFI | T8103_ACC_DEEP_SLEEP;
-	t8103_cpu_off(cyc, acc);
+
+	/* Leave DISABLE_DC_SW_L2 cleared across t8112_cpu_off() so L2 cleans take effect. */
+	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DC_MASK);
+	t8112_cpu_off(cyc, acc);
 	unreachable();
+}
+
+static void t8112_sleep_finish(struct apple_sleep *s)
+{
+	if (t8112.slc_off_bad) {
+		dev_warn(s->dev, "SLC write-back timed out on planes %#x\n",
+			 t8112.slc_off_bad);
+		t8112.slc_off_bad = 0;
+	}
+	if (t8112.slc_on_bad) {
+		dev_warn(s->dev, "SLC restore timed out on planes %#x\n",
+			 t8112.slc_on_bad);
+		t8112.slc_on_bad = 0;
+	}
 }
 
 static int t8112_sleep_cpu_prepare(u64 mpidr)
@@ -904,6 +1102,7 @@ static const struct apple_sleep_ops t8112_sleep_ops = {
 	.pre_commit = t8112_sleep_pre_commit,
 	.post_timer = t8112_post_timer,
 	.wake = t8112_sleep_wake,
+	.finish = t8112_sleep_finish,
 	.cpu_prepare = t8112_sleep_cpu_prepare,
 	.cpu_restore = t8112_sleep_cpu_restore,
 };
