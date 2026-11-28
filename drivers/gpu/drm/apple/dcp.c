@@ -5173,24 +5173,6 @@ int dcp_start(struct platform_device *pdev)
 		if (ret) {
 			dev_warn(dcp->dev, "Failed to start DPTX endpoint: %d\n",
 				 ret);
-		} else if (dcp->rtkit_adopted &&
-			   dptx_service_available(&dcp->dptxport[0])) {
-			/*
-			 * The boot stage that handed this DCP over left the
-			 * port's display up on a link it trained. Release it,
-			 * so that the next connect trains the link and reads
-			 * the sink again: until then the firmware only has its
-			 * default modes and no EDID. Its HPD goes low as well;
-			 * dcp_dptx_connect() raises it again after the link wait,
-			 * so that the firmware sees the display plugged.
-			 */
-			ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
-			if (!ret)
-				ret = dptxport_release_display(dcp->dptxport[0].service);
-			if (ret)
-				dev_warn(dcp->dev, "adopted DPTX display not released: %d\n",
-					 ret);
-			ret = 0;
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
 		 * This disconnect / connect cycle on init is only necessary
@@ -5198,7 +5180,8 @@ int dcp_start(struct platform_device *pdev)
 		 * Since dcp0 is not used at the moment let's avoid this
 		 * since it is possibly the cause for startup issues.
 		 */
-		} else if (dptx_service_available(&dcp->dptxport[0])) {
+		} else if (!dcp->rtkit_adopted &&
+			   dptx_service_available(&dcp->dptxport[0])) {
 			bool connected;
 			/* force disconnect on start - necessary if the display
 			 * is already up from m1n1
@@ -5222,6 +5205,25 @@ int dcp_start(struct platform_device *pdev)
 	if (ret) {
 		dev_err(dcp->dev, "Failed to start IOMFB endpoint: %d\n", ret);
 		return ret;
+	}
+
+	if (dcp->rtkit_adopted && dptx_service_available(&dcp->dptxport[0])) {
+		/*
+		 * The boot stage that handed this DCP over left the port's
+		 * display up on a link it trained. Release it after IOMFB is
+		 * up so firmware observes the disconnect and delivers the
+		 * connect hotplug on the next connect, which trains the link
+		 * and reads the sink again. Its HPD goes low as well;
+		 * dcp_dptx_connect() raises it again, so that the firmware
+		 * sees the display plugged.
+		 */
+		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
+		if (!ret)
+			ret = dptxport_release_display(dcp->dptxport[0].service);
+		if (ret)
+			dev_warn(dcp->dev, "adopted DPTX display not released: %d\n",
+				 ret);
+		ret = 0;
 	}
 
 	/* On the board they have run on; elsewhere these endpoints are not started, as before. */
