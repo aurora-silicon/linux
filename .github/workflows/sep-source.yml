@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   source:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,7 +87,7 @@ jobs:
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_root_staging.py -v
 
   rust-build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +124,7 @@ jobs:
           make -j2 LLVM=1 ARCH=arm64 drivers/soc/apple/apple-sep.o
 
   kunit:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -167,7 +167,7 @@ jobs:
 
   dwc3-atc-compile:
     name: DWC3/ATC ${{ matrix.profile }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
       contents: read
