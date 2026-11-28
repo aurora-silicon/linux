@@ -703,7 +703,7 @@ struct apple_dcp {
     u64 typec_generation; unsigned int nr_modes;
     struct dcp_display_mode *modes;
     struct { bool holding, stopped; } announce;
-    bool ext_backlight, has_panel, iomfb_template_pq;
+    bool ext_backlight, has_panel, iomfb_template_pq, vrr_capable;
     /* External pipes carry no internal panel identity. */
     void *panel_identity;
 };
