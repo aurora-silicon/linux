@@ -482,9 +482,6 @@ static const struct {
 	{ T6000_PS_EAST, T6000_PS_EAST_ANS2,       T6000_PS_WORD(true,  0xf, PS_FLAGS, 0xf) },
 };
 
-/* How long the late commit writes get to take effect before the timer is written */
-#define T6000_LATE_SETTLE_MS	200
-
 /*
  * Every PMGR power domain of the device tree: the sleep cuts their power while genpd counts
  * them on, so each is raised again at the wake, parents first. Not SEP's, afc or afi.
@@ -503,6 +500,7 @@ static const struct {
 #define T6000_INCOMPLETE_DCS_KEPT	BIT(3)
 #define T6000_INCOMPLETE_DCS_BUSY	BIT(4)
 #define T6000_INCOMPLETE_PLL_KEPT	BIT(5)
+#define T6000_INCOMPLETE_LATE_MUX	BIT(6)
 
 static const char *const t6000_incomplete_names[] = {
 	"SEP not power-gated",
@@ -511,6 +509,7 @@ static const char *const t6000_incomplete_names[] = {
 	"memory clock state not lowered",
 	"memory clock state not reached",
 	"clock mux busy and PLL0 left on",
+	"late clock mux busy",
 };
 
 static struct t6000_domain {
@@ -1417,7 +1416,6 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 
 	writel(T6000_PS_WORD(true, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_AFNC2_LW1);
 	writel(T6000_PS_WORD(true, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_SIO);
-	udelay(2000);
 
 	for (i = 0; i < ARRAY_SIZE(t6000_aon_commit_off); i++)
 		writel(t6000_aon_commit_off[i].value,
@@ -1441,7 +1439,6 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 		writel(SOC_SLEEP_STATE, t->fabric_ps);
 		sleep_perf_wait(t->fabric_ps, SOC_SLEEP_STATE);
 	}
-	udelay(2000);
 
 	writel(T6000_PS_WORD(false, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_SIO_CPU);
 	if (!readl_poll_timeout_atomic(t->ps_east + T6000_PS_EAST_SIO_CPU, val,
@@ -1454,9 +1451,13 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 	writel(0, s->ps + T6000_PS_PCIE0_REF);
 	writel(0, s->ps + T6000_PS_APCIE_GP_SYS);
 
-	for (i = 0; i < ARRAY_SIZE(t6000_clkgen_off_mux); i++)
-		writel(0, t->clkgen + t6000_clkgen_off_mux[i]);
-	udelay(100);
+	for (i = 0; i < ARRAY_SIZE(t6000_clkgen_off_mux); i++) {
+		void __iomem *reg = t->clkgen + t6000_clkgen_off_mux[i];
+
+		writel(0, reg);
+		if (readl_poll_timeout_atomic(reg, val, !(val & T6000_CLKGEN_MUX_BUSY), 1, 100))
+			t->incomplete |= T6000_INCOMPLETE_LATE_MUX;
+	}
 }
 
 static void t6000_sleep_commit_regs(struct apple_sleep *s)
@@ -1631,7 +1632,6 @@ skip_pll:
 	/* 10. Final PMGR, clock, fabric p-state and SIO state for the S2R sequencer */
 	t6000_commit_late_state(s);
 	dsb(sy);
-	mdelay(T6000_LATE_SETTLE_MS);
 
 	/* 11. The PMU RTC alarm's SPMI vector: its latched status cleared, then enabled */
 	for (i = 0; i < T6000_SPMI_VEC_WORDS; i++)
