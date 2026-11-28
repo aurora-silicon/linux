@@ -214,8 +214,10 @@ int main(void) {
  /* A held intermediate slice returns only OUTPUT and keeps CAPTURE. */
  src[3].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
  m[0].src=&src[3];m[0].dst=&dst[3];submit(&c[0]);
+ avd_retire(&d);
  assert(!d.inflight&&!running&&src[3].done&&!dst[3].done&&dst[3].is_held);
  src[13].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;m[0].src=&src[13];submit(&c[0]);
+ avd_retire(&d);
  assert(!d.inflight&&!running&&src[13].done&&!dst[3].done&&dst[3].is_held);
  m[0].src=&src[4];submit(&c[0]);
  assert(!running&&!src[4].done&&!dst[3].done&&!dst[3].is_held);
@@ -252,6 +254,26 @@ int main(void) {
  assert(d.inflight==2&&!running&&!src[9].done&&!dst[9].done&&!src[10].done&&!dst[10].done);
  complete(&d,&c[0],0);assert(src[9].done&&dst[9].done&&!src[10].done&&!dst[10].done);
  complete(&d,&c[0],0);assert(src[10].done&&dst[10].done&&!d.inflight&&!pm_refs&&!raw_finishes);
+ /* The first slice of the next picture cannot pass the previous final slice. */
+ {
+  struct vb2_v4l2_buffer previous_src={},previous_dst={},next_dst={};
+  struct vb2_v4l2_buffer next_src={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF},last_src={};
+  unsigned int sent_before=send_count;
+
+  m[0].src=&previous_src;m[0].dst=&previous_dst;submit(&c[0]);
+  struct avd_frame *previous=owned(&d,&c[0]);assert(previous);
+  m[0].src=&next_src;m[0].dst=&next_dst;submit(&c[0]);
+  avd_retire(&d);
+  assert(!next_src.done);
+  assert(running==&c[0]&&d.inflight==2&&send_count==sent_before+1);
+  assert(!previous_src.done&&!previous_dst.done&&!next_src.done&&!next_dst.done);
+  previous->state=AVD_FRAME_DONE;avd_retire(&d);
+  assert(previous_src.done&&previous_dst.done&&next_src.done&&!next_dst.done);
+  assert(next_dst.is_held&&!running&&!d.inflight&&!pm_refs);
+  m[0].src=&last_src;submit(&c[0]);complete(&d,&c[0],0);
+  assert(last_src.done&&next_dst.done&&!d.inflight&&!pm_refs);
+  puts("PASS: held OUTPUT waits for the previous picture in the same stream");
+ }
  /* Each probed multislice picture submits exactly once after its last slice. */
  const unsigned int pictures[] = {1,3,4,9,10,12,20};
  for(unsigned int p=0;p<sizeof(pictures)/sizeof(pictures[0]);p++) {
@@ -262,6 +284,7 @@ int main(void) {
    bool last=slice+1==pictures[p];
    picture_src[slice].flags=last?0:V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
    m[0].src=&picture_src[slice];submit(&c[0]);
+   avd_retire(&d);
    assert(!running&&!picture_dst.done);
    if(!last) assert(picture_src[slice].done&&picture_dst.is_held&&send_count==sent_before);
    else assert(!picture_src[slice].done&&!picture_dst.is_held&&send_count==sent_before+1);
@@ -319,6 +342,7 @@ int main(void) {
   complete(&d,&c[1],0);assert(perf_idles==old_idles+1&&!d.inflight&&!pm_refs);
   perf_src[2].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
   m[0].src=&perf_src[2];m[0].dst=&perf_dst[2];submit(&c[0]);
+  avd_retire(&d);
   assert(perf_starts==2&&perf_idles==old_idles+2&&!d.inflight&&!pm_refs);
   m[0].dst=NULL;
   d.pm.perf_ops=NULL;
