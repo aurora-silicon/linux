@@ -964,6 +964,10 @@ impl Runtime {
             match result {
                 Ok(()) if paired || !self.healthy() => return,
                 Ok(()) => {}
+                Err(EAGAIN) => {
+                    self.notify.retry();
+                    return;
+                }
                 Err(EBUSY) if state.running() => return,
                 Err(err) => {
                     dev_err!(self.dev, "GPU: command publication failed {:?}\n", err);
@@ -1004,8 +1008,11 @@ impl Runtime {
         };
         let ordinal = state.published + 1;
         // Commit ownership before the firmware can see the new work.
-        if let Err(err) = state.inflight.push(Inflight { packet: packet.clone(), last, stamp, slot, ordinal,
-            publication_error: None, started: Instant::now(), doomed: None, _bind: bind }, GFP_KERNEL) {
+        let flight = Inflight {
+            packet: packet.clone(), last, stamp, slot, ordinal,
+            publication_error: None, started: Instant::now(), doomed: None, _bind: bind,
+        };
+        if let Err(err) = state.inflight.push(flight, GFP_KERNEL) {
             drop(submission);
             state.release_gpu_busy_if_idle();
             return Err(err.into());
