@@ -643,6 +643,16 @@ static const struct sio_hw_data sio_hw_generic = {
 	.cfg_word4 = 0x800,
 };
 
+/*
+ * The generic words, and stopped by the sleep's commit where the board has a sleep
+ * controller: idled any earlier, a sleep refused after that would leave it stopped.
+ */
+static const struct sio_hw_data sio_hw_t6000 = {
+	.stop_at_commit = true,
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+};
+
 static const struct sio_hw_data sio_hw_t6030 = {
 	.fifo_threshold = 0x600,
 	.cfg_word4 = 0x800,
@@ -719,6 +729,7 @@ static const struct of_device_id sio_of_match[] = {
 	 */
 	{ .compatible = "apple,t8132-sio", .data = &sio_hw_t8140 },
 	{ .compatible = "apple,t6030-sio", .data = &sio_hw_t6030 },
+	{ .compatible = "apple,t6000-sio", .data = &sio_hw_t6000 },
 	{ .compatible = "apple,sio", .data = &sio_hw_generic },
 	{ }
 };
