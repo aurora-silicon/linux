@@ -11015,15 +11015,9 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 	return 0;
 }
 
-/*
- * Pipelines whose display DART shares the coprocessor's power domain need
- * dark-DART state save and wake ordering support before runtime idle-off can
- * safely power-cycle the display DART.
- */
 static bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 {
 	return dcp_s2r_ext_capable(dcp) &&
-	       !dcp->hw.s2r_disp_dart_with_dcp &&
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->fixed_connector_type == DRM_MODE_CONNECTOR_USB &&
 	       !dcp->hdmi_hpd;
