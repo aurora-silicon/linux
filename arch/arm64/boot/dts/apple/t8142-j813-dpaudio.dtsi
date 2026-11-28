@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0+ OR MIT
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * J813 DisplayPort audio: each external display engine's dp-audio takes its
  * samples from that engine's own ADMAC (admac-dispextN, behind
