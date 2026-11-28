@@ -745,12 +745,16 @@ static void t6000_domain_on(unsigned int i, unsigned int depth, unsigned long *s
 	u32 saved = d->saved, cur;
 	unsigned int n;
 	int err, parent;
+	bool followed;
 
 	if (test_and_set_bit(i, seen) || depth > 8)
 		return;
 	if (d->always_on)
 		return;
 	if (!FIELD_GET(PS_ACTUAL, saved))
+		return;
+	/* On with no target: not this word's to ask for, as a core's, which its complex powers. */
+	if (!FIELD_GET(PS_TARGET, saved))
 		return;
 	of_for_each_phandle(&it, err, d->np, "power-domains", "#power-domain-cells", 0) {
 		parent = t6000_domain_find(it.node);
@@ -776,7 +780,10 @@ static void t6000_domain_on(unsigned int i, unsigned int depth, unsigned long *s
 	for (n = 0; n < 2000 && FIELD_GET(PS_ACTUAL, readl(d->reg)) <
 				FIELD_GET(PS_ACTUAL, saved); n++)
 		udelay(10);
-	cur = readl(d->reg) & ~(T6000_PS_LATCHES | PS_ACTUAL);
+	/* Judged before AUTO_ENABLE goes back: with it, an idle domain gates itself at once. */
+	cur = readl(d->reg);
+	followed = FIELD_GET(PS_ACTUAL, cur) >= FIELD_GET(PS_ACTUAL, saved);
+	cur &= ~(T6000_PS_LATCHES | PS_ACTUAL);
 	if ((saved & PS_AUTO_ENABLE) && !t->domain_pass)
 		writel(cur | PS_AUTO_ENABLE, d->reg);
 	cur = readl(d->reg);
@@ -785,7 +792,7 @@ static void t6000_domain_on(unsigned int i, unsigned int depth, unsigned long *s
 		udelay(1);
 		cur = readl(d->reg);
 	}
-	if (FIELD_GET(PS_ACTUAL, cur) < FIELD_GET(PS_ACTUAL, saved))
+	if (!followed)
 		t->domains_stuck++;
 }
 
