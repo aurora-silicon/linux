@@ -41,6 +41,10 @@
 #define DCHID_RING_SIZE SZ_2M
 #define DCHID_RING_HEADER_SIZE 8
 
+/* LAB ONLY (INPUT-LAG): treat the node as apple,t6050-dockchannel-hid without a DT change. */
+static bool lab_t6050_ring;
+module_param(lab_t6050_ring, bool, 0444);
+
 #define DCHID_CHANNEL_NOTIFY 0x00
 #define DCHID_CHANNEL_CMD 0x11
 #define DCHID_CHANNEL_REPORT 0x12
@@ -1979,10 +1983,13 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	 * The ring needs MTP DART streams 0 and 1. T6041 keeps its 2 MiB ring.
 	 * If T6050 firmware refuses the ring, fall back to the MMIO FIFO.
 	 */
-	dchid->use_rx_ring = dchid->use_ring ||
+	dchid->use_rx_ring = dchid->use_ring || lab_t6050_ring ||
 			     of_device_is_compatible(dev->of_node, "apple,t6050-dockchannel-hid");
-	dchid->ring_size = of_device_is_compatible(dev->of_node, "apple,t6050-dockchannel-hid") ?
+	dchid->ring_size = (lab_t6050_ring ||
+			    of_device_is_compatible(dev->of_node, "apple,t6050-dockchannel-hid")) ?
 		20 * SZ_1M : DCHID_RING_SIZE;
+	if (lab_t6050_ring)
+		dev_warn(dev, "LAB: lab_t6050_ring forces the T6050 receive ring\n");
 
 	ret = dchid_bind_afe_smc(dchid);
 	if (ret)
