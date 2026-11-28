@@ -72,18 +72,24 @@ fn set_gpu_auto_pm(dev: &device::Device, enable: bool) -> Result {
         // SAFETY: `dev` is a live bound GPU platform device.
         let ret = unsafe { apple_pmgr_ps_set_auto_pm(dev.as_raw(), enable) };
         if ret != 0 {
-            dev_warn!(
-                dev,
-                "GPU: apple_pmgr_ps_set_auto_pm({}) failed: {}\n",
-                enable,
-                ret
-            );
-            return Err(Error::from_errno(ret));
+            let err = Error::from_errno(ret);
+            if err != EOPNOTSUPP {
+                dev_warn!(
+                    dev,
+                    "GPU: apple_pmgr_ps_set_auto_pm({}) failed: {}\n",
+                    enable,
+                    ret
+                );
+            }
+            return Err(err);
         }
+        Ok(())
     }
     #[cfg(not(CONFIG_APPLE_PMGR_PWRSTATE))]
-    let _ = (dev, enable);
-    Ok(())
+    {
+        let _ = (dev, enable);
+        Err(EOPNOTSUPP)
+    }
 }
 
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
@@ -508,7 +514,12 @@ pub(crate) fn start<'a>(
     let dev: &device::Device = pdev.as_ref();
     // Confirm PMGR auto-PM is cleared and ps_gfx is ACTIVE before any GPU MMIO or firmware
     // bring-up, even if a prior unbind skipped teardown with `no_auto_pm = false`.
-    set_gpu_auto_pm(dev, false)?;
+    // Unsupported provider topologies (e.g. T8112 `pmp_report_gfx` or PMGR disabled) return
+    // `EOPNOTSUPP` and keep PMGR auto-PM unavailable without failing probe.
+    let auto_pm = g14_v27_2_abi::AutoPmState::probe_clear(
+        set_gpu_auto_pm(dev, false),
+        EOPNOTSUPP,
+    )?;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias, oas: cfg.uat_oas };
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
@@ -594,7 +605,7 @@ pub(crate) fn start<'a>(
     // retains `graph` for the life of the boot).
     graph.kernel_uat().attach_firmware_window(window);
     let backend = Backend::start(
-        &drm, dev, notify, peer, root, graph, pool, asc, fault, cfg, idle_off_allowed,
+        &drm, dev, notify, peer, root, graph, pool, asc, fault, cfg, idle_off_allowed, auto_pm,
     )?;
     Ok(Started { backend, drm, binding, resources })
 }
@@ -2068,6 +2079,7 @@ impl Backend {
         fault: FaultStatus,
         cfg: &'static hw::HwConfig,
         idle_off_allowed: bool,
+        auto_pm: g14_v27_2_abi::AutoPmState,
     ) -> Result<Arc<Self>> {
         // The runtime is created empty first, so no allocation failure can drop firmware-visible
         // state. Every failure after the state is moved in goes through Runtime::stop, which
@@ -2134,7 +2146,7 @@ impl Backend {
             submitted: 0,
             retired: 0,
             idle_off_allowed,
-            auto_pm: g14_v27_2_abi::AutoPmState::default(),
+            auto_pm,
             firmware_error: None,
             recoveries: 0,
             recovery_window: 0,

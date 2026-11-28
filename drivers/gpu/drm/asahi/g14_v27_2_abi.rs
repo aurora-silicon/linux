@@ -432,6 +432,8 @@ pub(crate) enum AutoPmMode {
     #[default]
     Disabled,
     Enabled,
+    /// Consumer is not attached through a supported PMGR auto-PM domain (`-EOPNOTSUPP`).
+    Unsupported,
     /// Clear failed or timed out after register mutation; hardware state is unconfirmed.
     Uncertain,
 }
@@ -439,7 +441,7 @@ pub(crate) enum AutoPmMode {
 /// Deep-sleep abort action after `AutoPmState` tracking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DeepAbortAction {
-    /// PMGR state is known (`Disabled` or `Enabled`): restore auto-PM if allowed and reopen.
+    /// PMGR state is known (`Disabled`, `Enabled`, or `Unsupported`): restore and reopen.
     Reopen,
     /// PMGR state is unconfirmed (`Uncertain`): fail-stop without reopening submissions.
     FailStop,
@@ -453,8 +455,26 @@ pub(crate) struct AutoPmState {
 }
 
 impl AutoPmState {
+    /// Probes initial PMGR auto-PM support by clearing auto-PM before MMIO/firmware bring-up.
+    /// An `unsupported_err` (`-EOPNOTSUPP`) records `Unsupported` and allows probe to proceed;
+    /// any other error refuses bring-up.
+    pub(crate) fn probe_clear<E: Copy + PartialEq>(
+        probe_res: Result<(), E>,
+        unsupported_err: E,
+    ) -> Result<Self, E> {
+        match probe_res {
+            Ok(()) => Ok(Self { mode: AutoPmMode::Disabled }),
+            Err(err) if err == unsupported_err => Ok(Self { mode: AutoPmMode::Unsupported }),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self.mode, AutoPmMode::Enabled)
+    }
+
+    pub(crate) const fn is_unsupported(self) -> bool {
+        matches!(self.mode, AutoPmMode::Unsupported)
     }
 
     pub(crate) const fn is_uncertain(self) -> bool {
@@ -463,13 +483,16 @@ impl AutoPmState {
 
     pub(crate) const fn abort_action(self) -> DeepAbortAction {
         match self.mode {
-            AutoPmMode::Disabled | AutoPmMode::Enabled => DeepAbortAction::Reopen,
+            AutoPmMode::Disabled | AutoPmMode::Enabled | AutoPmMode::Unsupported => {
+                DeepAbortAction::Reopen
+            }
             AutoPmMode::Uncertain => DeepAbortAction::FailStop,
         }
     }
 
     /// Enables PMGR auto-PM only when `idle_off_allowed` is set and state is `Disabled`,
-    /// updating state only if `set_auto_pm(true)` succeeds. Refuses while `Uncertain`.
+    /// updating state only if `set_auto_pm(true)` succeeds. Refuses while `Unsupported` or
+    /// `Uncertain`.
     pub(crate) fn ensure_enabled<E>(
         &mut self,
         idle_off_allowed: bool,
@@ -487,7 +510,7 @@ impl AutoPmState {
         &mut self,
         set_auto_pm: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.mode == AutoPmMode::Disabled {
+        if matches!(self.mode, AutoPmMode::Disabled | AutoPmMode::Unsupported) {
             return Ok(());
         }
         match set_auto_pm() {
@@ -921,8 +944,37 @@ mod tests {
 
     #[test]
     fn auto_pm_state_tracks_failures_and_transitions_independently() {
-        let mut auto_pm = AutoPmState::default();
+        const EOPNOTSUPP_ERR: i32 = -95;
+
+        // Unsupported provider topology (-EOPNOTSUPP) proceeds with probe, never enables PMGR
+        // auto-PM later, and leaves deep-sleep prepare/abort/stop as clean no-ops.
+        let mut unsupported = AutoPmState::probe_clear(Err(EOPNOTSUPP_ERR), EOPNOTSUPP_ERR)
+            .expect("unsupported provider topology must not fail probe");
+        assert!(unsupported.is_unsupported());
+        assert!(!unsupported.is_enabled());
+        assert_eq!(unsupported.abort_action(), DeepAbortAction::Reopen);
+        let mut unsupported_calls = 0usize;
+        unsupported.ensure_enabled(true, || {
+            unsupported_calls += 1;
+            Ok::<(), i32>(())
+        });
+        assert_eq!(
+            unsupported.clear_for_transition(|| {
+                unsupported_calls += 1;
+                Err(-5)
+            }),
+            Ok(())
+        );
+        assert_eq!(unsupported_calls, 0);
+
+        // Managed-domain transition failures on probe (-EIO, -EBUSY, -ETIMEDOUT) refuse probe.
+        assert_eq!(AutoPmState::probe_clear(Err(-5), EOPNOTSUPP_ERR), Err(-5));
+        assert_eq!(AutoPmState::probe_clear(Err(-16), EOPNOTSUPP_ERR), Err(-16));
+        assert_eq!(AutoPmState::probe_clear(Err(-110), EOPNOTSUPP_ERR), Err(-110));
+
+        let mut auto_pm = AutoPmState::probe_clear(Ok(()), EOPNOTSUPP_ERR).unwrap();
         assert!(!auto_pm.is_enabled());
+        assert!(!auto_pm.is_unsupported());
         assert!(!auto_pm.is_uncertain());
         assert_eq!(auto_pm.abort_action(), DeepAbortAction::Reopen);
 
