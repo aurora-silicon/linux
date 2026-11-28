@@ -1645,24 +1645,33 @@ int main(void)
     struct apple_connector c={.dcp=&d}; d.connector=&c; d.dev=&d;
     dcp_180hz_retry(&d); assert(!submissions);
     d.rate_retry_initialized=true;
+    /* Requests before the first timer fires only move it: no probe ran, nothing is spent. */
     for(unsigned i=0;i<100;i++) dcp_180hz_retry(&d);
-    assert(submissions==8 && d.rate_proof.retries==9 && d.rate_retry_wq.delay==300);
-    assert(warnings==1);
-    dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==1);
+    assert(submissions==100 && d.rate_proof.retries==0 && d.rate_retry_wq.delay==300 && !warnings);
+    /* Each probe that runs spends one; the request after the eighth says so, once. */
+    for(unsigned i=1;i<=8;i++) {
+        dcp_180hz_retry_work(&d.rate_retry_wq.work);
+        assert(c.hotplug_wq.scheduled==i && d.rate_proof.retries==i);
+        dcp_180hz_retry(&d);
+    }
+    assert(submissions==107 && d.rate_proof.retries==9 && warnings==1);
+    for(unsigned i=0;i<10;i++) dcp_180hz_retry(&d);
+    assert(submissions==107 && warnings==1);
+    dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==9);
     d.typec_generation++; dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(c.hotplug_wq.scheduled==1);
-    d.typec_cable_connected=false; dcp_180hz_retry(&d); assert(submissions==8);
-    d.typec_cable_connected=true; dcp_180hz_retry(&d); assert(submissions==9 && d.rate_proof.retries==1);
+    assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==9);
+    d.typec_cable_connected=false; dcp_180hz_retry(&d); assert(submissions==107);
+    d.typec_cable_connected=true; dcp_180hz_retry(&d); assert(submissions==108 && d.rate_proof.retries==0);
     assert(warnings==1);
     d.quiescing=true; dcp_180hz_retry(&d); dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(submissions==9 && c.hotplug_wq.scheduled==1);
+    assert(submissions==108 && c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
     d.quiescing=false; c.dcp=NULL; dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(c.hotplug_wq.scheduled==1);
-    c.dcp=&d; dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==2);
+    assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
+    c.dcp=&d; dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==10 && d.rate_proof.retries==1);
     dcp_180hz_cancel(&d); assert(!d.rate_retry_initialized && !d.rate_retry_wq.pending && cancellations==1);
-    dcp_180hz_retry(&d); assert(submissions==9);
+    dcp_180hz_retry(&d); assert(submissions==108);
     assert(warnings==1);
-    puts("PASS: actual eight-retry bound, one warning when it runs out, 300ms delay, stale-generation/disconnect/quiesce/ownership gates and cancellation");
+    puts("PASS: budget of eight re-probes that ran (requests before the timer fires spend none), one warning when it runs out, 300ms delay, stale-generation/disconnect/quiesce/ownership gates and cancellation");
 }
 """
     return prefix + production + controls

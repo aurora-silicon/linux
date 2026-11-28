@@ -266,6 +266,20 @@ bool dcp_180hz_pending(struct apple_dcp *dcp, const struct dcp_display_mode *mod
 	return raw && raw->extensions == 1 && dcp_180hz_edid((const u8 *)raw, 256, &mode->mode);
 }
 
+/*
+ * Probes again while an exception mode waits for the rest of its proof.
+ * Each input already has an event that probes again (the link facts and
+ * the announcement through dcp_180hz_notify(), the AV service through its
+ * publication, a new catalog through dcp_180hz_catalog_changed()); this
+ * bounded re-probe is kept until every one of them is shown to cover all
+ * orders of arrival, and says so when it runs out. The budget counts the
+ * re-probes that ran: a request while one is pending only moves its timer.
+ * See
+ * https://github.com/aurora-silicon/linux/issues/2346
+ */
+#define DCP_180HZ_PROBE_RETRIES		8
+#define DCP_180HZ_PROBE_DELAY_MS	300
+
 static void dcp_180hz_retry_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp, rate_retry_wq);
@@ -278,21 +292,16 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 		dcp->rate_proof.retry_generation == dcp->typec_generation;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (current_generation && dcp->connector &&
-	    READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev))
+	    READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev)) {
+		/* A re-probe runs now: this is what the budget counts. */
+		spin_lock_irqsave(&dcp->metadata.lock, flags);
+		if (dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES)
+			dcp->rate_proof.retries++;
+		spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 		schedule_work(&dcp->connector->hotplug_wq);
+	}
 }
 
-/*
- * Probes again while an exception mode waits for the rest of its proof.
- * Each input already has an event that probes again (the link facts and
- * the announcement through dcp_180hz_notify(), the AV service through its
- * publication, a new catalog through dcp_180hz_catalog_changed()); this
- * bounded re-probe is kept until every one of them is shown to cover all
- * orders of arrival, and says so when it runs out; see
- * https://github.com/aurora-silicon/linux/issues/2346
- */
-#define DCP_180HZ_PROBE_RETRIES		8
-#define DCP_180HZ_PROBE_DELAY_MS	300
 
 void dcp_180hz_retry(struct apple_dcp *dcp)
 {
@@ -308,8 +317,13 @@ void dcp_180hz_retry(struct apple_dcp *dcp)
 	}
 	if (READ_ONCE(dcp->typec_cable_connected) &&
 	    dcp->rate_proof.retries <= DCP_180HZ_PROBE_RETRIES) {
-		/* Past the last re-probe: said once, until the proof starts over. */
-		gave_up = dcp->rate_proof.retries++ == DCP_180HZ_PROBE_RETRIES;
+		/*
+		 * Every re-probe of the budget ran and the mode is still not
+		 * offered: said once, until the proof starts over.
+		 */
+		gave_up = dcp->rate_proof.retries == DCP_180HZ_PROBE_RETRIES;
+		if (gave_up)
+			dcp->rate_proof.retries++;
 		retry = !gave_up;
 		rate = dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate);
 		lanes = dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes);
