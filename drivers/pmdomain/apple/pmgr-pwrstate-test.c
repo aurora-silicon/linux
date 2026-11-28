@@ -899,16 +899,36 @@ static void pmgr_ps_set_auto_pm_fail_test(struct kunit *test)
 
 	/*
 	 * ACTIVE transition timeout while auto-gated must fail and keep
-	 * no_auto_pm false.
+	 * no_auto_pm false even though the write cleared AUTO_ENABLE.
 	 */
 	r->write_error = false;
 	r->val &= ~APPLE_PMGR_PS_ACTUAL;
 	r->stuck = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
 
-	/* Once the domain can reach ACTIVE again, retry succeeds and updates no_auto_pm. */
+	/*
+	 * Simulate unbind after failed teardown: genpd powers off and back on,
+	 * re-arming AUTO_ENABLE because no_auto_pm stayed false. Next probe
+	 * must still refuse if PMGR cannot clear auto-PM and reach ACTIVE, then
+	 * succeed once PMGR recovers.
+	 */
 	r->stuck = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	ps->genpd.status = GENPD_STATE_OFF;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -EIO);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/* Once the domain can reach ACTIVE again, reprobe succeeds and updates no_auto_pm. */
+	r->write_error = false;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), 0);
 	KUNIT_EXPECT_TRUE(test, ps->no_auto_pm);
 	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);

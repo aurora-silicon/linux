@@ -192,7 +192,8 @@ static int apple_pmgr_ps_clear_latch(struct apple_pmgr_ps *ps, u32 reg, u32 *cur
 					       APPLE_PMGR_PS_SET_TIMEOUT);
 }
 
-static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
+static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
+			       bool auto_enable, bool check_write)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -256,7 +257,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 	dev_dbg(ps->dev, "PS %s: pwrstate = 0x%x: 0x%x\n", genpd->name, pstate, reg);
 
 	ret = regmap_write(ps->regmap, ps->offset, reg);
-	if (ret)
+	if (ret && (ps->strict_state || check_write))
 		return ret;
 	cur = reg;
 
@@ -355,16 +356,19 @@ report:
 				    genpd->name, pstate, reg, cur);
 
 	if (auto_enable) {
-		int write_ret;
-
 		/* Not all devices implement this; this is a no-op where not implemented. */
 		reg |= APPLE_PMGR_AUTO_ENABLE;
-		write_ret = regmap_write(ps->regmap, ps->offset, reg);
-		if (ps->strict_state || !ret)
-			return write_ret;
+		if (ps->strict_state)
+			return regmap_write(ps->regmap, ps->offset, reg);
+		regmap_write(ps->regmap, ps->offset, reg);
 	}
 
 	return ret;
+}
+
+static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
+{
+	return __apple_pmgr_ps_set(genpd, pstate, auto_enable, false);
 }
 
 static int apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
@@ -507,7 +511,7 @@ static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enabl
 						 APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
 						 APPLE_PMGR_AUTO_ENABLE);
 		else
-			ret = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false);
+			ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true);
 		if (ret)
 			return ret;
 	}
