@@ -185,6 +185,14 @@
 #define T6040_CPU_EP_APP		32
 #define T6040_CPU_MSG_POWER_DOWN	0x0100000000000000ULL
 
+/*
+ * A coprocessor that did not acknowledge Power Down, did not stop cleanly or
+ * did not tune the PHY gets its domains power-cycled and one more complete
+ * bring-up. Why it gets into that state is not known yet, see
+ * https://github.com/aurora-silicon/linux/issues/2315: every step is logged,
+ * and debugfs counts the recoveries and the bring-ups that failed, so that the
+ * retry does not hide how often it happens or whether it worked.
+ */
 #define T6040_RECOVERY_RETRIES		1
 
 static unsigned int recovery_dwell_ms = 50;
@@ -192,9 +200,20 @@ module_param(recovery_dwell_ms, uint, 0644);
 MODULE_PARM_DESC(recovery_dwell_ms,
 		 "PHY coprocessor hard-recovery off dwell in milliseconds (minimum 1, default 50)");
 
+/*
+ * @hard_recoveries: domain power cycles started, @retried: bring-ups tried
+ * again, @exhausted: bring-ups that failed with no retry left, @failed: all
+ * bring-ups that failed, also by a power cycle, a wake that did not work or a
+ * runtime resume that did not. The counts are atomic: debugfs reads them
+ * without the PHY lock while a recovery updates them under it.
+ */
 struct t6040_recovery_state {
 	bool cycle_pending;
 	u8 retries;
+	atomic_t hard_recoveries;
+	atomic_t retried;
+	atomic_t exhausted;
+	atomic_t failed;
 };
 
 static void t6040_recovery_power_down(struct t6040_recovery_state *state,
@@ -213,10 +232,19 @@ static bool t6040_recovery_start(struct t6040_recovery_state *state)
 static bool t6040_recovery_retry(struct t6040_recovery_state *state)
 {
 	state->cycle_pending = true;
-	if (state->retries >= T6040_RECOVERY_RETRIES)
+	if (state->retries >= T6040_RECOVERY_RETRIES) {
+		atomic_inc(&state->exhausted);
 		return false;
+	}
 	state->retries++;
+	atomic_inc(&state->retried);
 	return true;
+}
+
+/* The bring-up gave up, on any path: the port has no USB3 or CIO until the next one. */
+static void t6040_recovery_failed(struct t6040_recovery_state *state)
+{
+	atomic_inc(&state->failed);
 }
 
 static void t6040_recovery_complete(struct t6040_recovery_state *state)
@@ -914,6 +942,7 @@ static int t6040_usb3_hard_recover(struct t6040_usb2_phy *tphy)
 
 	if (WARN_ON(tphy->rtk))
 		t6040_rtkit_stop_transport(tphy);
+	atomic_inc(&tphy->recovery.hard_recoveries);
 
 	ret = pm_runtime_force_suspend(tphy->dev);
 	if (ret < 0)
@@ -1211,6 +1240,7 @@ sleep:
 	t6040_usb3_sleep(tphy);
 
 failed:
+	t6040_recovery_failed(&tphy->recovery);
 	dev_warn(tphy->dev, "USB3 PHY bring-up failed (%d), USB2 only\n", ret);
 }
 
@@ -1821,8 +1851,11 @@ static int t6040_cio_up_locked(struct t6040_usb2_phy *tphy)
 	tphy->usb3_lent = tphy->usb3_on;
 
 	ret = pm_runtime_resume_and_get(tphy->dev);
-	if (ret)
+	if (ret) {
+		/* No reference was taken: count the failed bring-up and put nothing. */
+		t6040_recovery_failed(&tphy->recovery);
 		return ret;
+	}
 
 	cycle = t6040_recovery_start(&tphy->recovery);
 retry:
@@ -1859,6 +1892,7 @@ retry:
 sleep:
 	t6040_usb3_sleep(tphy);
 put:
+	t6040_recovery_failed(&tphy->recovery);
 	pm_runtime_put(tphy->dev);
 	dev_warn(tphy->dev, "CIO PHY bring-up failed: %d\n", ret);
 	return ret;
@@ -2634,6 +2668,12 @@ static int t6040_debugfs_init(struct t6040_usb2_phy *tphy)
 	}
 	debugfs_create_atomic_t("drop_next_power_down_ack", 0600, tphy->debugfs,
 				&tphy->drop_next_power_down_ack);
+	debugfs_create_atomic_t("hard_recoveries", 0400, tphy->debugfs,
+				&tphy->recovery.hard_recoveries);
+	debugfs_create_atomic_t("bringup_retries", 0400, tphy->debugfs, &tphy->recovery.retried);
+	debugfs_create_atomic_t("bringup_retries_exhausted", 0400, tphy->debugfs,
+				&tphy->recovery.exhausted);
+	debugfs_create_atomic_t("bringup_failures", 0400, tphy->debugfs, &tphy->recovery.failed);
 	ret = devm_add_action_or_reset(tphy->dev, t6040_debugfs_remove, tphy->debugfs);
 	if (ret)
 		tphy->debugfs = NULL;
