@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * J873g USB host bring-up: usb-drd0 (back-middle port, USB2), usb-drd1
- * (back-left port, USB2), usb-drd2 (front ports via the on-board hub, USB2
- * and USB3) and usb-drd3 (back-right port, USB2).
+ * J873g USB host bring-up: usb-drd0 (back-middle port, USB2 and USB3),
+ * usb-drd1 (back-left port, USB2 and USB3), usb-drd2 (front ports via the
+ * on-board hub, USB2 and USB3) and usb-drd3 (back-right port, USB2 and USB3).
  * The loader powers the controllers and sets up the USB2 side of their ATC
  * PHYs for host mode before Linux starts (there is no T8152 USB2 PHY or Type-C
- * support yet).
+ * role switch support yet).
  * The controllers are described by their DWC3 core region, as hosts behind
  * their two DARTs (apple,t8152-dwc3); their PHY reset, and on the Type-C ports
  * the role switch, exist but are left to the loader.
  * usb-drd2's hub is wired to ATC2's PHY without a Type-C mux, so Linux brings
  * that PHY up in USB3 mode (atc2_phy).
- * The rear ports' ATC PHYs (atc0_phy, atc1_phy, atc3_phy) run CIO mode for
- * USB4 alone: their DisplayPort alt mode is the display controllers', which
- * take a PHY through its DP PHY, and their USB2 side stays with the loader.
+ * The rear ports' ATC PHYs (atc0_phy, atc1_phy, atc3_phy) switch between USB3
+ * and CIO (USB4) modes by the Type-C mux and orientation: their DisplayPort
+ * alt mode stays with the display controllers, which take a PHY through its
+ * DP PHY, and their USB2 side stays with the loader.
  * Resources are from the 26A434 ADT: dart-usb0-3, usb-drd0-3 (on atc-phy0-3),
  * atc-phy0-3 and the pmgr devices ATCn_USB_AON, ATCn_USB and
  * ATCn_COMMON_DP_0/1.
@@ -75,7 +76,8 @@
 			reg = <0x4 0x02430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1621 IRQ_TYPE_LEVEL_HIGH>;
 			dr_mode = "host";
-			maximum-speed = "high-speed";
+			phys = <&atc0_phy PHY_TYPE_USB3>;
+			phy-names = "usb3-phy";
 			iommus = <&dwc3_0_dart 0>, <&dwc3_0_dart_1 1>;
 			power-domains = <&ps_atc0_usb>;
 			snps,dis_u2_susphy_quirk;
@@ -95,7 +97,8 @@
 			reg = <0x4 0x0a430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1692 IRQ_TYPE_LEVEL_HIGH>;
 			dr_mode = "host";
-			maximum-speed = "high-speed";
+			phys = <&atc1_phy PHY_TYPE_USB3>;
+			phy-names = "usb3-phy";
 			iommus = <&dwc3_1_dart 0>, <&dwc3_1_dart_1 1>;
 			power-domains = <&ps_atc1_usb>;
 			snps,dis_u2_susphy_quirk;
@@ -123,7 +126,8 @@
 			reg = <0x4 0x12430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
 			dr_mode = "host";
-			maximum-speed = "high-speed";
+			phys = <&atc3_phy PHY_TYPE_USB3>;
+			phy-names = "usb3-phy";
 			iommus = <&dwc3_3_dart 0>, <&dwc3_3_dart_1 1>;
 			power-domains = <&ps_atc3_usb>;
 			snps,dis_u2_susphy_quirk;
@@ -389,16 +393,17 @@
 		};
 
 		/*
-		 * USB-C Back-middle: ADT atc-phy0 in CIO mode, see atc2_phy for the
-		 * layout. The bootloader copies the atc-phy0 groups the CIO mode
-		 * applies, through the atcphy0 alias: the common and PLL defaults
-		 * as common-a, the fabric, PLL and the other common groups as
-		 * common-b, and each lane's groups.
+		 * USB-C Back-middle: ADT atc-phy0 in USB3 and CIO modes, see
+		 * atc2_phy for the layout. The bootloader copies the atc-phy0
+		 * groups through the atcphy0 alias: the common and PLL defaults
+		 * as common-a, the fabric, PLL and common groups as common-b,
+		 * and each lane's CIO and USB3 groups.
 		 */
 		atc0_phy: phy@403000000 {
 			compatible = "apple,t8152-atcphy";
-			reg = <0x4 0x03000000 0x0 0x84000>;
-			reg-names = "core";
+			reg = <0x4 0x03000000 0x0 0x84000>,
+			      <0x4 0x02414000 0x0 0x4000>;
+			reg-names = "core", "pipehandler";
 			#phy-cells = <1>;
 			orientation-switch;
 			mode-switch;
@@ -420,16 +425,17 @@
 		};
 
 		/*
-		 * USB-C Back-left: ADT atc-phy1 in CIO mode, see atc2_phy for the
-		 * layout. The bootloader copies the atc-phy1 groups the CIO mode
-		 * applies, through the atcphy1 alias: the common and PLL defaults
-		 * as common-a, the fabric, PLL and the other common groups as
-		 * common-b, and each lane's groups.
+		 * USB-C Back-left: ADT atc-phy1 in USB3 and CIO modes, see
+		 * atc2_phy for the layout. The bootloader copies the atc-phy1
+		 * groups through the atcphy1 alias: the common and PLL defaults
+		 * as common-a, the fabric, PLL and common groups as common-b,
+		 * and each lane's CIO and USB3 groups.
 		 */
 		atc1_phy: phy@40b000000 {
 			compatible = "apple,t8152-atcphy";
-			reg = <0x4 0x0b000000 0x0 0x84000>;
-			reg-names = "core";
+			reg = <0x4 0x0b000000 0x0 0x84000>,
+			      <0x4 0x0a414000 0x0 0x4000>;
+			reg-names = "core", "pipehandler";
 			#phy-cells = <1>;
 			orientation-switch;
 			mode-switch;
@@ -451,16 +457,17 @@
 		};
 
 		/*
-		 * USB-C Back-right: ADT atc-phy3 in CIO mode, see atc2_phy for the
-		 * layout. The bootloader copies the atc-phy3 groups the CIO mode
-		 * applies, through the atcphy3 alias: the common and PLL defaults
-		 * as common-a, the fabric, PLL and the other common groups as
-		 * common-b, and each lane's groups.
+		 * USB-C Back-right: ADT atc-phy3 in USB3 and CIO modes, see
+		 * atc2_phy for the layout. The bootloader copies the atc-phy3
+		 * groups through the atcphy3 alias: the common and PLL defaults
+		 * as common-a, the fabric, PLL and common groups as common-b,
+		 * and each lane's CIO and USB3 groups.
 		 */
 		atc3_phy: phy@413000000 {
 			compatible = "apple,t8152-atcphy";
-			reg = <0x4 0x13000000 0x0 0x84000>;
-			reg-names = "core";
+			reg = <0x4 0x13000000 0x0 0x84000>,
+			      <0x4 0x12414000 0x0 0x4000>;
+			reg-names = "core", "pipehandler";
 			#phy-cells = <1>;
 			orientation-switch;
 			mode-switch;
