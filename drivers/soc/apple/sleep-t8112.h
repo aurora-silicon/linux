@@ -1041,6 +1041,13 @@ static void t8112_deep_wfi_arm(void)
 
 static void t8112_sleep_finish(struct apple_sleep *s)
 {
+	dev_info(s->dev, "T8112: wake status %08x %08x %08x %08x %08x %08x %08x (armed %08x %08x %08x %08x %08x %08x %08x)\n",
+		 s->wake_status[0], s->wake_status[1], s->wake_status[2],
+		 s->wake_status[3], s->wake_status[4], s->wake_status[5],
+		 s->wake_status[6],
+		 s->wake_armed[0], s->wake_armed[1], s->wake_armed[2],
+		 s->wake_armed[3], s->wake_armed[4], s->wake_armed[5],
+		 s->wake_armed[6]);
 	if (t8112.slc_off_bad) {
 		dev_warn(s->dev, "SLC write-back timed out on planes %#x\n",
 			 t8112.slc_off_bad);
