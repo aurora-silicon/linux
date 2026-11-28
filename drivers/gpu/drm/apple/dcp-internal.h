@@ -428,15 +428,15 @@ struct apple_dcp_hw_data {
 	 */
 	bool s2r_disp_dart_with_dcp;
 	/*
-	 * Firmware 27 static-frame idle caching ("replay") is enabled by default
-	 * on firmware-27 internal panels. Set only where hardware testing proved
-	 * firmware accepts applyProperty(138, 2) and swap_intent = 8 into setup
-	 * state 2 with periodic refreshes and zero transitions to active replay
-	 * state 4 (T6050), because no narrower static DT or pre-submit query
-	 * distinguishes setup-only firmware before swap_submit allocates the
-	 * cache surface and commits live-session retention.
+	 * Firmware 27 static-frame idle caching ("replay"): enabled only on
+	 * shared hardware profiles where active replay (state 4) has been
+	 * verified. Firmware on other platforms (such as T6050) can accept
+	 * applyProperty(138, 2) and swap_intent = 8 into setup state 2 with
+	 * periodic refreshes and zero transitions to active replay state 4,
+	 * allocating a cache surface and retaining a live session without
+	 * obtaining replay.
 	 */
-	bool no_v27_idle_cache;
+	bool v27_idle_cache;
 };
 
 enum dcp_test_point {
@@ -1550,7 +1550,7 @@ static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       !dcp->hw.no_v27_idle_cache && dcp->main_display &&
+	       dcp->hw.v27_idle_cache && dcp->main_display &&
 	       dcp_has_panel(dcp);
 }
 

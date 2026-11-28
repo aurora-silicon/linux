@@ -171,6 +171,7 @@ static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_su
 	dcp = &t->dcp;
 	dcp->dev = dev;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_idle_cache = true;
 	dcp->v27_methods = iomfb_v27_methods("27.0.0");
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->main_display = true;
@@ -419,18 +420,22 @@ static int v27_idle_test_fb_dirty(struct drm_framebuffer *fb,
 }
 
 /*
- * Firmware-27 internal panels are eligible by default; profiles opted out via
- * hw.no_v27_idle_cache must never negotiate, allocate, or retain a session.
+ * Unverified firmware-27 profiles default to idle caching off (hw.v27_idle_cache
+ * false) and must never negotiate, allocate, or retain a session until enabled
+ * on a verified hardware profile.
  */
-static void v27_idle_profile_opt_out_test(struct kunit *test)
+static void v27_idle_profile_default_off_test(struct kunit *test)
 {
 	struct v27_idle_test *t = v27_idle_test_init(test, false);
 	struct apple_dcp *dcp = &t->dcp;
+	struct apple_dcp_hw_data unverified_hw = {
+		.firmware_compat = DCP_FIRMWARE_V_27_0,
+	};
 	unsigned int base_dev_refs = kref_read(&dcp->dev->kobj.kref);
 
 	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
 
-	dcp->hw.no_v27_idle_cache = true;
+	dcp->hw = unverified_hw;
 	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
 
 	v27_idle_test_present_static(t);
@@ -566,7 +571,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_idle_failed_submit_unwind_test),
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
-	KUNIT_CASE(v27_idle_profile_opt_out_test),
+	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	{}
 };

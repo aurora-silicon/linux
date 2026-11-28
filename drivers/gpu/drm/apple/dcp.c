@@ -8482,6 +8482,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext_v27 = {
  * - s2r: the firmware-27 stop (iomfb_v27.c) for DPMS off and deep sleep,
  *   with the 27.2 table's calls and the power words its device tree names
  *   (dcp_s2r_layout_from_dt()). It has no secure mailbox.
+ * - v27_idle_cache: static-frame idle caching reaches active state 4 with
+ *   measured display power savings on J713.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.firmware_dma_bits = 41,
@@ -8490,6 +8492,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.s2r = true,
 	.s2r_no_secure_port = true,
+	.v27_idle_cache = true,
 };
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
@@ -11780,12 +11783,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.only_120hz_modes = true,
 	/*
-	 * T6050 firmware accepts applyProperty(138, 2) and swap_intent = 8
-	 * into setup state 2 with zero transitions to active replay state 4;
-	 * gate off before swap_submit allocates a cache surface and retains
-	 * the live session for no power savings.
+	 * v27_idle_cache stays off: T6050 firmware accepts applyProperty(138, 2)
+	 * and swap_intent = 8 into setup state 2 with zero transitions to active
+	 * replay state 4.
 	 */
-	.no_v27_idle_cache = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
