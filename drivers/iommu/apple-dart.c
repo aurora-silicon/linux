@@ -9039,44 +9039,80 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_keep);
 
-static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams,
-					    bool on, bool flush)
+static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams, bool on,
+					    bool flush)
 {
+	struct apple_dart_stream_map map = { .dart = dart };
 	unsigned long bits = streams;
-	unsigned int sid;
-	u32 status;
-	int ret;
+	unsigned int sid, idx;
+	u32 error;
+	int ret = 0;
 
-	/* T8112 display DARTs map a 0x4000-byte MMIO window; stay within it. */
 	if (on) {
-		struct apple_dart_stream_map all = { .dart = dart };
-
+		if (!READ_ONCE(dart->host_off) && !READ_ONCE(dart->display_dark))
+			return 0;
+		if (dart->display_saved && !apple_dart_state_retained(dart)) {
+			if (apple_dart_is_locked(dart)) {
+				dev_err(dart->dev, "translations lost at the power-down, and locked\n");
+				return -EIO;
+			}
+			ret = apple_dart_hw_reset(dart);
+			if (ret && ret != -EBUSY)
+				dev_warn(dart->dev, "reset at power-on: %d\n", ret);
+			for_each_set_bit(sid, &bits, dart->num_streams)
+				writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+			for (sid = 0; sid < dart->num_streams; sid++) {
+				for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+					writel(dart->save_ttbr[sid][idx],
+					       dart->regs + DART_TTBR(dart, sid, idx));
+				writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
+			}
+			ret = 0;
+			dev_dbg(dart->dev, "translations put back at power-on\n");
+		}
+		error = readl(dart->regs + DART_T8110_ERROR);
+		if (error & DART_T8110_ERROR_FLAG)
+			writel(error, dart->regs + DART_T8110_ERROR);
+		scoped_guard(spinlock_irqsave, &dart->managed_lock)
+			WRITE_ONCE(dart->display_tlb_stale, true);
+		ret = apple_dart_display_dark_exit(dart);
+		if (ret)
+			return ret;
+		if (dart->display_saved)
+			writel(dart->display_enable & streams,
+			       dart->regs + DART_T8110_ENABLE_STREAMS);
+		else
+			writel(streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+		dart->host_off_slept = false;
+		dart->display_saved = false;
 		dart->sleep_flushed = false;
-		WRITE_ONCE(dart->display_tlb_stale, false);
-		WRITE_ONCE(dart->display_dark, false);
-		writel(streams, dart->regs + DART_T8110_ENABLE_STREAMS);
-		bitmap_fill(all.sidmap, dart->num_streams);
-		dart->hw->invalidate_tlb(&all);
+		WRITE_ONCE(dart->host_off, false);
 		return 0;
 	}
 
-	if (flush && dart->sleep_flushed)
+	if (READ_ONCE(dart->host_off))
 		return 0;
-
-	for_each_set_bit(sid, &bits, BITS_PER_TYPE(streams))
-		writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
-	if (!flush)
-		return 0;
-
-	writel(0xa000, dart->regs + DART_T8110_TLB_CMD);
-	ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
-					!(status & DART_T8110_TLB_CMD_BUSY), 1,
-					DART_T8110_FLUSH_BUSY_TIMEOUT);
-	if (ret) {
-		dev_err(dart->dev, "flush for a power-down didn't finish: %#x\n", status);
+	if (!READ_ONCE(dart->display_dark)) {
+		apple_dart_save_state(dart);
+		dart->display_enable = readl(dart->regs + DART_T8110_ENABLE_STREAMS);
+		dart->display_saved = true;
+	}
+	ret = apple_dart_display_dark_enter(dart);
+	if (ret)
 		return ret;
+	for_each_set_bit(sid, &bits, dart->num_streams)
+		writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+	if (flush) {
+		for_each_set_bit(sid, &bits, dart->num_streams)
+			set_bit(sid, map.sidmap);
+		ret = dart->hw->invalidate_tlb(&map);
+		if (ret) {
+			dev_err(dart->dev, "flush for a power-down failed: %d\n", ret);
+			return ret;
+		}
+		dart->sleep_flushed = true;
 	}
-	dart->sleep_flushed = true;
+	WRITE_ONCE(dart->host_off, true);
 
 	return 0;
 }
