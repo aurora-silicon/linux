@@ -483,6 +483,7 @@
 		status = "disabled";
 	};
 
+	/* Keep disabled until qualified on live T8103: apple-spmi clears IRQ masks on probe. */
 	nub_spmi1: spmi@23d0e1300 {
 		compatible = "apple,t8103-spmi", "apple,spmi";
 		reg = <0x2 0x3d0e1300 0x0 0x100>,
@@ -494,6 +495,7 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
+		status = "disabled";
 	};
 
 	/* Keep disabled: debug UART ownership hazard. */
@@ -511,6 +513,7 @@
 		status = "disabled";
 	};
 
+	/* Keep disabled until qualified on live T8103 (no power-domains; AOP off on J274). */
 	aop_spmi1: spmi@24a829300 {
 		compatible = "apple,t8103-spmi", "apple,spmi";
 		reg = <0x2 0x4a829300 0x0 0x100>,
@@ -522,6 +525,7 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
+		status = "disabled";
 	};
 
 	scaler0: scaler@263000000 {
@@ -785,6 +789,7 @@
 			     <164 IRQ_TYPE_NONE>,
 			     <165 IRQ_TYPE_NONE>,
 			     <166 IRQ_TYPE_NONE>;
+		status = "disabled";
 	};
 };
 

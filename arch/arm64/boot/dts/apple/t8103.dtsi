@@ -1535,7 +1535,7 @@
 				// intentionally empty
 			};
 
-			aop_las: las {
+			las {
 				compatible = "apple,t8103-aop-las", "apple,aop-las";
 			};
 		};
