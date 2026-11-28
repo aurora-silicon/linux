@@ -4665,15 +4665,18 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.surface_id = 0;
 #endif
 
-		/* Internal panels: tag untagged RGB with the panel's own
-		 * primaries (P3-D65, as its EDID reports), so the firmware
-		 * shows the compositor's values unconverted. External
-		 * displays keep the unspecified tag; user space reads their
-		 * colorimetry from the EDID.
+		/*
+		 * Internal panels: an SDR RGB surface carries sRGB primaries,
+		 * as a compositor's default output does, and the firmware maps
+		 * it into the panel's gamut.  macOS tags its SDR desktop on
+		 * these panels the same way (BT.709 primaries, sRGB transfer).
+		 * The HDR cases below re-tag what they encode for the sink.
 		 */
 		if (dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
-		    req->surf[l].base.colorspace == DCP_COLORSPACE_UNSPECIFIED)
-			req->surf[l].base.colorspace = DCP_COLORSPACE_P3_D65;
+		    !new_state->fb->format->is_yuv &&
+		    (req->surf[l].base.colorspace == DCP_COLORSPACE_UNSPECIFIED ||
+		     req->surf[l].base.colorspace == DCP_COLORSPACE_P3_D65))
+			req->surf[l].base.colorspace = DCP_COLORSPACE_BT709;
 
 		/*
 		 * On an HDR output the compositor has already encoded RGB
