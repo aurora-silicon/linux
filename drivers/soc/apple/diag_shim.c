@@ -67,6 +67,23 @@
 /* The SEP's endpoint numbers are one byte. */
 #define SEP_DIAG_MAX_EP			256
 
+/* Failure counts that cover one bind: they start at 0 when it registers. */
+struct sep_diag_bind_counts {
+	atomic_t sensor_bringup_failures;
+	atomic_t capture_frame_errors;
+};
+
+static void sep_diag_bind_counts_reset(struct sep_diag_bind_counts *counts)
+{
+	atomic_set(&counts->sensor_bringup_failures, 0);
+	atomic_set(&counts->capture_frame_errors, 0);
+}
+
+static ssize_t sep_diag_count_emit(char *buf, const atomic_t *count)
+{
+	return sysfs_emit(buf, "%u\n", (unsigned int)atomic_read(count));
+}
+
 static struct {
 	/* Set at probe, before the group is added. */
 	char profile[32];
@@ -118,8 +135,7 @@ static struct {
 	atomic_t skdl;
 	atomic_t xarm_failures;
 	atomic_t unhandled;
-	atomic_t sensor_bringup_failures;
-	atomic_t capture_frame_errors;
+	struct sep_diag_bind_counts bind;
 	atomic_t sleeps;
 	atomic_t sleeping;
 	/* SEP_DIAG_TRUSTED_*, with the refusal status above it. */
@@ -710,8 +726,7 @@ static ssize_t sensor_bringup_failures_show(struct device *dev,
 					    struct device_attribute *attr,
 					    char *buf)
 {
-	return sysfs_emit(buf, "%u\n",
-			  (unsigned int)atomic_read(&sep_diag.sensor_bringup_failures));
+	return sep_diag_count_emit(buf, &sep_diag.bind.sensor_bringup_failures);
 }
 static DEVICE_ATTR_RO(sensor_bringup_failures);
 
@@ -719,8 +734,7 @@ static ssize_t capture_frame_errors_show(struct device *dev,
 					 struct device_attribute *attr,
 					 char *buf)
 {
-	return sysfs_emit(buf, "%u\n",
-			  (unsigned int)atomic_read(&sep_diag.capture_frame_errors));
+	return sep_diag_count_emit(buf, &sep_diag.bind.capture_frame_errors);
 }
 static DEVICE_ATTR_RO(capture_frame_errors);
 
@@ -824,8 +838,7 @@ int sep_diag_register(struct device *dev, const char *profile,
 	/* A refusal belongs to the bind that saw it. */
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
 	/* So do the failure counts: they are documented as counts since probe. */
-	atomic_set(&sep_diag.sensor_bringup_failures, 0);
-	atomic_set(&sep_diag.capture_frame_errors, 0);
+	sep_diag_bind_counts_reset(&sep_diag.bind);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)
@@ -930,12 +943,12 @@ unsigned int sep_diag_unhandled(void)
 
 unsigned int sep_diag_sensor_bringup_failed(void)
 {
-	return (unsigned int)atomic_inc_return(&sep_diag.sensor_bringup_failures);
+	return (unsigned int)atomic_inc_return(&sep_diag.bind.sensor_bringup_failures);
 }
 
 unsigned int sep_diag_capture_frame_error(void)
 {
-	return (unsigned int)atomic_inc_return(&sep_diag.capture_frame_errors);
+	return (unsigned int)atomic_inc_return(&sep_diag.bind.capture_frame_errors);
 }
 
 /* From the PM notifier (pm_shim.c), which runs its calls one at a time. */
