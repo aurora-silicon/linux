@@ -78,6 +78,27 @@ static int dcp_v14_pmp_wait_ready(struct device_node *entry,
 	return ret;
 }
 #define DCP_V14_RTKIT_RETRIES	4
+
+/*
+ * Wake the coprocessor's RTKit session, retrying a handshake timeout with a
+ * fresh boot. Why the 14.7 firmware needs the retry is not known (#2461), so
+ * a timeout is always logged, with how it ended, to find out how often and
+ * on which machines it fires.
+ */
+static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
+			       const char *what)
+{
+	int ret, n;
+
+	ret = apple_rtkit_wake(rtk);
+	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
+		ret = apple_rtkit_boot(rtk);
+	if (n)
+		dev_warn(dev, "%s RTKit handshake timed out %d time(s); %s: %d\n",
+			 what, ret == -ETIME ? n + 1 : n,
+			 ret ? "gave up" : "the session started on a retry", ret);
+	return ret;
+}
 #define DCP_V14_MAX_PROPERTIES	256
 #define DCP_V14_MAX_RAW		32
 /*
@@ -2218,7 +2239,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 	struct resource *res;
 	struct apple_rtkit *rtk;
 	u32 control;
-	int ret, n;
+	int ret;
 
 	ret = dcpext_check_power(dcp);
 	if (ret) {
@@ -2289,9 +2310,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 		       dcp->coproc_reg + DCP_V14_CPU_CONTROL);
 		dev_info(dev, "dcpext CPU started\n");
 	}
-	ret = apple_rtkit_wake(rtk);
-	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
-		ret = apple_rtkit_boot(rtk);
+	ret = dcp_v14_rtkit_start(dev, rtk, "dcpext");
 	if (ret) {
 		dev_err(dev, "dcpext RTKit did not wake: %d\n", ret);
 		return ret;
@@ -2414,7 +2433,7 @@ int iomfb_v14_7_bind(struct apple_dcp *dcp)
 	struct apple_rtkit *rtk;
 	u32 control, status;
 	struct clk *clk;
-	int ret, n;
+	int ret;
 
 	/* Only an internal panel binds here, and it always has a board. */
 	if (!v14 || WARN_ON_ONCE(!v14->board))
@@ -2468,9 +2487,7 @@ int iomfb_v14_7_bind(struct apple_dcp *dcp)
 	dcp->rtk = rtk;
 	dcp_v14_panel_session = true;
 
-	ret = apple_rtkit_wake(rtk);
-	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
-		ret = apple_rtkit_boot(rtk);
+	ret = dcp_v14_rtkit_start(dev, rtk, "DCP");
 	if (ret) {
 		v14->failed = true;
 		return dev_err_probe(dev, ret,
