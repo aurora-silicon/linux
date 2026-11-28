@@ -360,6 +360,10 @@
 		status = "disabled";
 	};
 
+	/*
+	 * The AP takes none of the SMC bank's interrupts: SMC firmware owns
+	 * its interrupt groups, so expose GPIO pins without a chained handler.
+	 */
 	pinctrl_smc: pinctrl@50c824000 {
 		compatible = "apple,t6041-pinctrl", "apple,t8103-pinctrl";
 		reg = <0x5 0x0c824000 0x0 0x4000>;
@@ -368,18 +372,6 @@
 		#gpio-cells = <2>;
 		gpio-ranges = <&pinctrl_smc 0 0 24>;
 		apple,npins = <24>;
-		interrupt-controller;
-		#interrupt-cells = <2>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 985 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 986 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 987 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 988 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 989 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 990 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 991 IRQ_TYPE_LEVEL_HIGH>;
-		/* Coprocessor pins and interrupt groups need an ownership handoff. */
-		status = "disabled";
 	};
 
 	nub_spmi1: spmi@509054000 {
@@ -406,7 +398,6 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi3>;
-		status = "disabled";
 	};
 
 	nub_spmi4: spmi@509114000 {
@@ -415,7 +406,6 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi4>;
-		status = "disabled";
 	};
 
 	aop_spmi0: spmi@510914000 {
@@ -427,7 +417,6 @@
 		interrupt-controller;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 738 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	spi4: spi@429110000 {
@@ -581,7 +570,6 @@
 
 &serial0 {
 	power-domains = <&ps_uart0>;
-	status = "disabled";
 };
 
 &pmc {

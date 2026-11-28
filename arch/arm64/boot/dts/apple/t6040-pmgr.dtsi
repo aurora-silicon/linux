@@ -176,7 +176,6 @@
 		#reset-cells = <0>;
 		label = "uart0";
 		power-domains = <&ps_uart_p>;
-		status = "disabled";
 	};
 
 	ps_uart1: power-controller@200 {
@@ -1466,7 +1465,6 @@
 		label = "nub_spmi3";
 		power-domains = <&ps_nub_spmi_ahb>;
 		apple,always-on;
-		status = "disabled";
 	};
 
 	ps_nub_spmi4: power-controller@f8 {
@@ -1477,7 +1475,6 @@
 		label = "nub_spmi4";
 		power-domains = <&ps_nub_spmi_ahb>;
 		apple,always-on;
-		status = "disabled";
 	};
 
 	ps_nub_fabric: power-controller@100 {

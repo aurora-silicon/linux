@@ -439,7 +439,6 @@
 		interrupt-controller;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 738 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/aes */
@@ -452,7 +451,6 @@
 		interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart 1>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/aon-ptd */
@@ -498,7 +496,6 @@
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		#address-cells = <0>;
-		status = "disabled";
 	};
 
 	pmgr_disp: power-management@502290000 {
@@ -702,7 +699,6 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 };
 
@@ -953,7 +949,6 @@
 		#reset-cells = <0>;
 		label = "scodec";
 		power-domains = <&ps_fab1_soc>;
-		status = "disabled";
 	};
 
 	ps_scodec_streaming: power-controller@330 {
@@ -963,7 +958,6 @@
 		#reset-cells = <0>;
 		label = "scodec_streaming";
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 };
 
@@ -979,7 +973,6 @@
 		power-domains = <&ps_scodec_streaming>;
 		iommus = <&apr0_dart 1>;
 		resets = <&ps_scodec>;
-		status = "disabled";
 	};
 
 	apr0_dart: iommu@301020000 {
@@ -990,7 +983,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1959 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 };
 

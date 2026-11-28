@@ -106,7 +106,6 @@
 	sd_card_control: card-control@20 {
 		compatible = "apple,t6041-sd-card-control", "apple,sd-card-control";
 		reg = <0x20>;
-		status = "disabled";
 	};
 };
 
@@ -114,17 +113,16 @@
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6041-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
-		status = "disabled";
 	};
 };
 
 /*
  * Panel timing controller. Its chip select is AP GPIO 34.
  *
- * The downstream bus stays disabled: with the panel on, the controller
- * answers every access request with a refusal (acknowledgment 3), and
- * with the panel off its registers read back as zero, so the TMP103
- * panel sensors cannot be reached from the AP.
+ * The downstream read-only bus and TMP103 sensors match the ADT: neither the
+ * DP855 adapter nor read-only TMP103 touches the bus at probe time, and on
+ * demand reads return a normal transfer error if DP855 refuses AP access
+ * while the panel is on.
  */
 &ps_spi4 {
 	status = "okay";
@@ -144,13 +142,11 @@
 		i2c {
 			#address-cells = <1>;
 			#size-cells = <0>;
-			status = "disabled";
 
 			temperature-sensor@70 {
 				compatible = "ti,tmp103";
 				reg = <0x70>;
 				read-only;
-				status = "disabled";
 			};
 
 			/*
@@ -161,14 +157,12 @@
 				compatible = "ti,tmp103";
 				reg = <0x71>;
 				read-only;
-				status = "disabled";
 			};
 
 			temperature-sensor@72 {
 				compatible = "ti,tmp103";
 				reg = <0x72>;
 				read-only;
-				status = "disabled";
 			};
 		};
 	};
@@ -178,17 +172,14 @@
 	retimer@18 {
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x18>;
-		status = "disabled";
 	};
 	retimer@19 {
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x19>;
-		status = "disabled";
 	};
 	retimer@1a {
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x1a>;
-		status = "disabled";
 	};
 };
 

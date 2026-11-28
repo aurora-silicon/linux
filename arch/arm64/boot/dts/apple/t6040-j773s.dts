@@ -193,6 +193,11 @@
 	status = "okay";
 };
 
+/* Mac mini desktop has no battery. */
+&battery_monitor {
+	status = "disabled";
+};
+
 &pinctrl {
 	status = "okay";
 
