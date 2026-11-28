@@ -15,6 +15,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -51,6 +52,14 @@
 /* T6050: eight AMCCs of four planes on each die, 64 planes on two dies. */
 #define MCC_MAX_PLANES		64
 #define MCC_FLUSH_TIMEOUT_US	100000
+
+struct apple_mcc_match_data {
+	bool dcs_lp;
+};
+
+static const struct apple_mcc_match_data apple_mcc_t8103_data = {
+	.dcs_lp = true,
+};
 
 struct apple_mcc {
 	struct device *dev;
@@ -454,6 +463,7 @@ static int apple_mcc_probe_t8103(struct platform_device *pdev,
 static int apple_mcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct apple_mcc_match_data *match = of_device_get_match_data(dev);
 	struct apple_mcc *mcc;
 	int ret;
 
@@ -462,7 +472,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mcc->dev = dev;
-	if (of_device_is_compatible(dev->of_node, "apple,t8103-mcc"))
+	if (match && match->dcs_lp)
 		return apple_mcc_probe_t8103(pdev, mcc);
 
 	INIT_LIST_HEAD(&mcc->boot_dma.link);
@@ -645,7 +655,7 @@ static const struct dev_pm_ops apple_mcc_pm_ops = {
 };
 
 static const struct of_device_id apple_mcc_of_match[] = {
-	{ .compatible = "apple,t8103-mcc" },
+	{ .compatible = "apple,t8103-mcc", .data = &apple_mcc_t8103_data },
 	{ .compatible = "apple,t8122-mcc" },
 	{ .compatible = "apple,t8132-mcc" },
 	{ .compatible = "apple,t8140-mcc" },
