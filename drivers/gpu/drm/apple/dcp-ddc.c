@@ -57,7 +57,8 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 {
 	const struct i2c_msg *m = &msgs[0];
 
-	if (num < 1 || num > 2 || (m->flags & ~I2C_M_RD))
+	/* i2c-dev marks its buffers DMA-safe; no other flag is carried. */
+	if (num < 1 || num > 2 || (m->flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
 		return -EOPNOTSUPP;
 	if (m->addr != DDC_CI_ADDR && m->addr != DDC_EDID_ADDR)
 		return -EOPNOTSUPP;
@@ -65,7 +66,8 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 		const struct i2c_msg *r = &msgs[1];
 
 		if ((m->flags & I2C_M_RD) || m->len != 1 || r->addr != m->addr ||
-		    r->flags != I2C_M_RD || !r->len || r->len > DCPAV_I2C_MAX_DATA)
+		    (r->flags & ~I2C_M_DMA_SAFE) != I2C_M_RD || !r->len ||
+		    r->len > DCPAV_I2C_MAX_DATA)
 			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) {
 			.read = true, .chip = m->addr, .offset = m->buf[0],
@@ -107,8 +109,10 @@ static int apple_ddc_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int
 
 	guard(mutex)(&ddc->lock);
 	ret = apple_ddc_plan(msgs, num, ddc->edid_offset, &xfer);
-	if (ret)
+	if (ret) {
+		dev_dbg(&adapter->dev, "%d message(s) to %#x not supported\n", num, msgs[0].addr);
 		return ret;
+	}
 	if (xfer.none) {
 		ddc->edid_offset = xfer.offset;
 		return num;
@@ -118,6 +122,8 @@ static int apple_ddc_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int
 		return -ENODEV;
 	ret = dcpavserv_i2c(platform_get_drvdata(pdev), xfer.read, xfer.chip,
 			    xfer.offset, xfer.buf, xfer.len);
+	dev_dbg(&adapter->dev, "%s chip %#x offset %#x len %zu: %d\n",
+		xfer.read ? "read" : "write", xfer.chip, xfer.offset, xfer.len, ret);
 	if (ret)
 		return ret;
 	/* The EEPROM's counter moves past what was read. */

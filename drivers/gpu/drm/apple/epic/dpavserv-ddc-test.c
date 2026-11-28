@@ -122,6 +122,19 @@ static void dpavddc_plan(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, x.offset, 0x80);
 	KUNIT_EXPECT_EQ(test, x.len, 128);
 
+	/* i2c-dev's I2C_RDWR marks every buffer DMA-safe: still the same transfers. */
+	ddcci_w.flags = I2C_M_DMA_SAFE;
+	KUNIT_ASSERT_EQ(test, apple_ddc_plan(&ddcci_w, 1, 0, &x), 0);
+	KUNIT_EXPECT_EQ(test, x.len, 4);
+	ddcci_w.flags = 0;
+	edid[0].flags = I2C_M_DMA_SAFE;
+	edid[1].flags = I2C_M_RD | I2C_M_DMA_SAFE;
+	KUNIT_ASSERT_EQ(test, apple_ddc_plan(edid, 2, 0, &x), 0);
+	KUNIT_EXPECT_TRUE(test, x.read);
+	KUNIT_EXPECT_EQ(test, x.offset, 0x80);
+	edid[0].flags = 0;
+	edid[1].flags = I2C_M_RD;
+
 	/* What the service cannot carry. */
 	edid[0].addr = 0x30;		/* E-DDC segment pointer */
 	KUNIT_EXPECT_EQ(test, apple_ddc_plan(edid, 2, 0, &x), -EOPNOTSUPP);
