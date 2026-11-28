@@ -136,7 +136,10 @@ static int __regmap_sn201202x_read(void *context,
 	if (err)
 		return err;
 
-	if (sn->select_polled) {
+	if (sn->select_polled ||
+	    (sn->polled &&
+	     of_device_is_compatible(sdev->dev.of_node,
+				     "apple,t8132-sn201202x"))) {
 		u8 size;
 
 		/* Selection completion does not establish the payload's length. */
