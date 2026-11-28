@@ -172,10 +172,19 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 		ctx->session_started = false;
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
-		if (avd->frames[i].state == AVD_FRAME_FREE)
+		struct avd_frame *f = &avd->frames[i];
+
+		if (f->state == AVD_FRAME_FREE)
 			continue;
-		avd->frames[i].status = status;
-		avd->frames[i].state = AVD_FRAME_DONE;
+		/*
+		 * A copied partial slice has no firmware ownership. Keep its
+		 * successful completion and CAPTURE hold while the stream
+		 * handles any failure from the older picture.
+		 */
+		if (f->state == AVD_FRAME_DONE && f->scheduler_held && !f->status)
+			continue;
+		f->status = status;
+		f->state = AVD_FRAME_DONE;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	if (!ret)
