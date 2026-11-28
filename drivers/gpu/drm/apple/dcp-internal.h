@@ -1436,6 +1436,7 @@ struct dcp_s2r_test_ops {
 	int (*pmc_on)(struct apple_dcp *dcp);
 	int (*boot)(struct apple_dcp *dcp);
 	int (*display_on)(struct apple_dcp *dcp);
+	unsigned int d572_timeout_ms;
 };
 #endif
 

@@ -20,6 +20,7 @@ struct dcp_s2r_pmc_test_ctx {
 	unsigned int fail_pmc_until;
 	unsigned int fail_boot_until;
 	unsigned int fail_display_until;
+	unsigned int skip_d572_until;
 	u32 boot_cpu_control;
 	u32 display_cpu_control;
 };
@@ -95,6 +96,8 @@ static int dcp_s2r_pmc_test_display_on(struct apple_dcp *dcp)
 	ctx->display_cpu_control = ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / 4];
 	if (ctx->display_on_calls <= ctx->fail_display_until)
 		return -ETIMEDOUT;
+	if (ctx->display_on_calls > ctx->skip_d572_until)
+		dcp_s2r_dart_power(dcp, 1);
 	return 0;
 }
 
@@ -106,6 +109,7 @@ static const struct dcp_s2r_test_ops dcp_s2r_pmc_test_ops = {
 	.pmc_on = dcp_s2r_pmc_test_pmc_on,
 	.boot = dcp_s2r_pmc_test_boot,
 	.display_on = dcp_s2r_pmc_test_display_on,
+	.d572_timeout_ms = 20,
 };
 
 static void dcp_s2r_pmc_test_teardown(void *data)
@@ -119,7 +123,8 @@ static void dcp_s2r_pmc_test_teardown(void *data)
 
 static struct dcp_s2r_pmc_test_ctx *
 dcp_s2r_pmc_test_init(struct kunit *test, unsigned int fail_pmc_until,
-		      unsigned int fail_boot_until, unsigned int fail_display_until)
+		      unsigned int fail_boot_until, unsigned int fail_display_until,
+		      unsigned int skip_d572_until)
 {
 	struct dcp_s2r_pmc_test_ctx *ctx;
 	struct device *dev;
@@ -138,7 +143,9 @@ dcp_s2r_pmc_test_init(struct kunit *test, unsigned int fail_pmc_until,
 	ctx->fail_pmc_until = fail_pmc_until;
 	ctx->fail_boot_until = fail_boot_until;
 	ctx->fail_display_until = fail_display_until;
+	ctx->skip_d572_until = skip_d572_until;
 
+	init_completion(&ctx->dcp.s2r_dart_done);
 	iomfb_queue_init(&ctx->dcp);
 	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_s2r_pmc_test_noop);
 	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_s2r_pmc_test_noop);
@@ -150,7 +157,7 @@ dcp_s2r_pmc_test_init(struct kunit *test, unsigned int fail_pmc_until,
 
 static void dcp_s2r_pmc_dpms_retry_after_failure(struct kunit *test)
 {
-	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 1, 0, 0);
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 1, 0, 0, 0);
 	struct apple_dcp *dcp = &ctx->dcp;
 
 	dcp->dpms_powered_off = true;
@@ -199,7 +206,7 @@ static void dcp_s2r_pmc_dpms_retry_after_failure(struct kunit *test)
 
 static void dcp_s2r_pmc_dpms_retry_after_boot_failure(struct kunit *test)
 {
-	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 1, 0);
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 1, 0, 0);
 	struct apple_dcp *dcp = &ctx->dcp;
 
 	dcp->dpms_powered_off = true;
@@ -247,7 +254,7 @@ static void dcp_s2r_pmc_dpms_retry_after_boot_failure(struct kunit *test)
 
 static void dcp_s2r_pmc_dpms_retry_after_display_on_failure(struct kunit *test)
 {
-	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 1);
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 1, 0);
 	struct apple_dcp *dcp = &ctx->dcp;
 
 	dcp->dpms_powered_off = true;
@@ -286,9 +293,61 @@ static void dcp_s2r_pmc_dpms_retry_after_display_on_failure(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
 }
 
+static void dcp_s2r_pmc_dpms_retry_after_d572_timeout(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 1);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp->dpms_powered_off = true;
+	dcp->s2r_fw_down = true;
+	dcp->s2r_pmc_off = true;
+	dcp->iomfb.presentation_paused = true;
+
+	/*
+	 * First unblank: set_power_state(1) succeeds but D572 never arrives;
+	 * unwind and keep retry flags.
+	 */
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->display_cpu_control, (u32)APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / 4], 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_active);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4],
+			(u32)GENMASK(9, 8));
+
+	/* Second unblank: D572 arrives; starts cleanly from stopped/off state and succeeds. */
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / 4],
+			(u32)APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_active);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+}
+
 static void dcp_s2r_pmc_dpms_fw_already_up(struct kunit *test)
 {
-	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0);
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
 	struct apple_dcp *dcp = &ctx->dcp;
 
 	dcp->dpms_powered_off = true;
@@ -305,6 +364,7 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_display_on_failure),
+	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_d572_timeout),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_fw_already_up),
 	{}
 };

@@ -9586,9 +9586,22 @@ static bool dcp_s2r_capable(struct apple_dcp *dcp)
 /* The same calls on 27.0, under their own tags (A484, A500, ...): iomfb_v27.c. */
 static int dcp_s2r_power(struct apple_dcp *dcp, bool on, bool named_calls, bool oob)
 {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->s2r_test_ops && on)
+		return dcp->s2r_test_ops->display_on ? dcp->s2r_test_ops->display_on(dcp) : 0;
+#endif
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		return iomfb_s2r_power_v27(dcp, on, named_calls, oob);
 	return iomfb_s2r_power_h17p(dcp, on, named_calls, oob);
+}
+
+static unsigned int dcp_s2r_d572_timeout_ms(struct apple_dcp *dcp)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->s2r_test_ops && dcp->s2r_test_ops->d572_timeout_ms)
+		return dcp->s2r_test_ops->d572_timeout_ms;
+#endif
+	return DCP_S2R_D572_TIMEOUT_MS;
 }
 
 static int dcp_s2r_500(struct apple_dcp *dcp)
@@ -10744,14 +10757,6 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 		dcp_s2r_unwind_failed_start(dcp);
 		return ret;
 	}
-#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
-	if (dcp->s2r_test_ops) {
-		ret = dcp->s2r_test_ops->display_on ? dcp->s2r_test_ops->display_on(dcp) : 0;
-		if (ret)
-			dcp_s2r_unwind_failed_start(dcp);
-		return ret;
-	}
-#endif
 
 	reinit_completion(&dcp->s2r_dart_done);
 	WRITE_ONCE(dcp->s2r_active, true);
@@ -10763,8 +10768,11 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 		goto out;
 	}
 	if (!wait_for_completion_timeout(&dcp->s2r_dart_done,
-					 msecs_to_jiffies(DCP_S2R_D572_TIMEOUT_MS)))
+					 msecs_to_jiffies(dcp_s2r_d572_timeout_ms(dcp))) &&
+	    !completion_done(&dcp->s2r_dart_done)) {
 		dev_warn(dcp->dev, "no D572 after set_power_state(1), scanout DART left off\n");
+		ret = -ETIMEDOUT;
+	}
 out:
 	WRITE_ONCE(dcp->s2r_active, false);
 	if (ret)
