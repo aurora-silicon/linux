@@ -419,6 +419,7 @@ struct t6040_usb2_phy {
 	bool tun_pll;		/* AUSPLL programmed for DP tunnels */
 	bool router_running;	/* the USB4 router runs on this port's CIO link */
 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
+	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
 	bool sleep_armed;	/* taken on by the prepare, until the finish */
@@ -2888,6 +2889,7 @@ static void t6040_cio_remove(void *data)
 	if (tphy->router_running)
 		dev_warn(tphy->dev, "CIO: unbound under a running USB4 router\n");
 	tphy->router_running = false;
+	tphy->cio_sleep = false;
 	t6040_cio_down_locked(tphy);
 }
 
@@ -2946,6 +2948,8 @@ static int t6040_dp_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *s
 	bool cio = t6040_cio_requested(state);
 
 	guard(mutex)(&tphy->lock);
+	/* The Type-C controller has read the port again since a sleep took CIO down. */
+	tphy->cio_sleep = false;
 	/* USB4/TBT, only with the CIO tables; leaving it first takes the PHY out of CIO. */
 	if (tphy->cio_ok && (tphy->cio_up || t6040_cio_router_enabled(tphy))) {
 		if (tphy->cio_up && !cio) {
@@ -3447,6 +3451,17 @@ static int t6040_usb2_reset_assert(struct reset_controller_dev *rcdev,
 	return 0;
 }
 
+/*
+ * A port whose CIO went down for a system sleep has nothing under its
+ * controller until the Type-C controller sets the mux again after the wake
+ * and CIO is back: a core soft reset before that times out. -ENOLINK tells
+ * dwc3-apple to wait for the role switch that follows the mux set.
+ */
+static int t6040_dwc3_start_allowed(const struct t6040_usb2_phy *tphy)
+{
+	return tphy->cio_sleep ? -ENOLINK : 0;
+}
+
 static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 				     unsigned long id)
 {
@@ -3462,6 +3477,9 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 	guard(mutex)(&tphy->lock);
 	if (tphy->shutdown_failed)
 		return -EIO;
+	ret = t6040_dwc3_start_allowed(tphy);
+	if (ret)
+		return ret;
 	ret = t6040_dwc3_reset_release_locked(tphy);
 	if (ret)
 		return ret;
@@ -4082,6 +4100,7 @@ static int t6040_usb2_sleep(struct device *dev, const char *what)
 		return -EBUSY;
 	}
 	t6040_cio_down_locked(tphy);
+	tphy->cio_sleep = true;
 	dev_info(dev, "%s: CIO down for system sleep; the Type-C controller brings it back\n",
 		 what);
 	return 0;

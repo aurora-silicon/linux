@@ -150,6 +150,7 @@ struct dwc3_apple_hw {
 	bool usb3_pipe_reset;
 	bool ss_port;
 	bool shutdown_exit;
+	bool sleep_cio_wait;
 };
 
 /**
@@ -1365,11 +1366,12 @@ static int dwc3_apple_start_after_sleep(struct dwc3_apple *appledwc, enum dwc3_a
 	 * and the role switch that follows it starts the controller, as at a plug-in.
 	 * A sleep given up after the port controllers went to their sleep state leaves the PHY
 	 * stopped in the same way, so this doesn't ask whether the sleep was a real one: a PHY
-	 * that kept running never reports -ENOLINK. On the board that has run on; elsewhere
-	 * the error is an error, as before.
+	 * that kept running never reports -ENOLINK. On the board that has run on, and on a
+	 * T6040 Type-C port whose CIO went down for the sleep; elsewhere the error is an
+	 * error, as before.
 	 */
 	appledwc->sleep_phy_wait = !appledwc->fixed_hub && appledwc->role_sw &&
-				   dwc3_apple_sleep_board();
+				   (dwc3_apple_sleep_board() || appledwc->hw->sleep_cio_wait);
 	ret = dwc3_apple_init(appledwc, state);
 	if (ret == -ENOLINK && appledwc->sleep_phy_wait) {
 		appledwc->sleep_phy_wait = false;
@@ -2594,6 +2596,8 @@ static const struct dwc3_apple_hw dwc3_apple_t8142_hw = {
 
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.usb3_pipe_reset = true,
+	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
+	.sleep_cio_wait = true,
 };
 
 static const struct dwc3_apple_hw dwc3_apple_t6050_hw = {

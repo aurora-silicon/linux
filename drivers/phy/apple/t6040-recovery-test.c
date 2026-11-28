@@ -241,6 +241,21 @@ static void t6040_sleep_other_modes_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_can_sleep_in_place(tphy));
 }
 
+/*
+ * CIO taken down for a system sleep: the controller stays in reset (-ENOLINK)
+ * until the Type-C controller has set the mux again, whatever that set is.
+ */
+static void t6040_sleep_cio_wait_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+
+	KUNIT_EXPECT_EQ(test, t6040_dwc3_start_allowed(tphy), 0);
+	tphy->cio_sleep = true;
+	KUNIT_EXPECT_EQ(test, t6040_dwc3_start_allowed(tphy), -ENOLINK);
+	tphy->cio_sleep = false;
+	KUNIT_EXPECT_EQ(test, t6040_dwc3_start_allowed(tphy), 0);
+}
+
 /* A PHY that failed, is down for a sleep already, or didn't come back from one. */
 static void t6040_sleep_failed_test(struct kunit *test)
 {
@@ -443,6 +458,7 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_keep_failed_test),
 	KUNIT_CASE(t6040_sleep_wake_usb3_test),
 	KUNIT_CASE(t6040_sleep_power_lost_test),
+	KUNIT_CASE(t6040_sleep_cio_wait_test),
 	{}
 };
 
