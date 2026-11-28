@@ -624,6 +624,8 @@ struct apple_sleep_ops {
 	void (*prepare_regs)(struct apple_sleep *s);
 	void (*undo_regs)(struct apple_sleep *s);
 	int (*display_off)(struct apple_sleep *s);
+	/* Optional: apple_sleep_display_power_cycle() for display coprocessor @display */
+	int (*display_cycle)(struct apple_sleep *s, unsigned int display);
 	int (*display_stop)(struct apple_sleep *s);
 	/* After the always-on GPU stop, right before SEP's sleep request. */
 	void (*before_enclave)(struct apple_sleep *s);
@@ -2181,6 +2183,39 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 			WRITE_ONCE(s->display[i].quiesced, quiesced);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_display_quiesced);
+
+/**
+ * apple_sleep_display_power_cycle() - power a display coprocessor's CPU domain off and on again
+ * @dev: the coprocessor, one of the sleep controller's apple,display-coprocessors
+ *
+ * For its driver's resume after a refused sleep, when the firmware it stopped for the sleep
+ * only starts again from the power loss a real sleep gives it. The domain goes off as the
+ * sleep's entry takes it and comes back as it was. The caller has stopped the coprocessor's
+ * CPU and keeps the coprocessor's registers from being accessed until this returns.
+ *
+ * Context: process context, with the system's devices resuming or resumed.
+ * Return: 0 with the domain power-cycled and on. -ENODEV with no sleep controller, or for a
+ * device that is not one of its display coprocessors, and -EOPNOTSUPP where the SoC has no
+ * such sequence: nothing was written. -EIO if the domain is not on: the coprocessor's
+ * registers may have no power and must not be accessed. Any other error: the cycle did not
+ * complete, and the domain is on.
+ */
+int apple_sleep_display_power_cycle(struct device *dev)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+
+	if (!s)
+		return -ENODEV;
+	if (!s->soc->ops->display_cycle)
+		return -EOPNOTSUPP;
+	for (i = 0; i < s->soc->ndisp; i++)
+		if (s->display[i].np == dev->of_node)
+			return s->soc->ops->display_cycle(s, i);
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_display_power_cycle);
 
 /*
  * MPIDR's cluster is affinity 2, its core affinity 0, as 0.0.n and 1.1.n on T8140, unless the
