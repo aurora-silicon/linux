@@ -355,6 +355,18 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
 #define APPLE_CIO_LINK_LOST_MS 3000
 #define APPLE_CIO_LINK_LOST_CYCLES 3
 #define APPLE_CIO_LINK_LOST_RESTART_MS 30000
+/* Past the budget, a port with the cable still in is retried this often. */
+#define APPLE_CIO_LINK_LOST_SLOW_MS 120000
+
+/*
+ * A partner that is still rebooting (another Mac, a dock re-powering)
+ * answers after the fast restarts are spent, and the router firmware then
+ * keeps the port in its Dead End state until the cable is replugged.
+ */
+static bool link_slow_retry = true;
+module_param(link_slow_retry, bool, 0644);
+MODULE_PARM_DESC(link_slow_retry,
+		 "After the fast port restarts for a lost USB4 peer, keep restarting the port every 120 s while the cable stays attached (default Y)");
 
 static bool resume_recovery;
 module_param(resume_recovery, bool, 0644);
@@ -574,6 +586,8 @@ struct apple_cio {
 	bool link_lost_restart; /* protected by lock: cycle requested */
 	u32 link_lost_retry_cable; /* cable info before the requested cycle */
 	unsigned long link_lost_retry_until;
+	bool link_lost_slow; /* protected by lock: past the fast budget */
+	bool link_lost_slow_due; /* protected by lock: the slow wait is over */
 	struct notifier_block pm_notifier;
 	struct notifier_block reboot_notifier;
 	/*
@@ -3954,28 +3968,50 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 			if (acio->sleep_peer_wanted)
 				dev_info(acio->dev, "T6050 sleep: the dock is back after the port's restart (%u more restart(s))\n",
 					 acio->link_lost_cycles);
+			if (acio->link_lost_slow)
+				dev_info(acio->dev, "peer link back after a slow port restart\n");
 			acio->sleep_peer_wanted = false;
+			acio->link_lost_slow = false;
+			acio->link_lost_slow_due = false;
 			return;
 		}
 		if (acio->sleep_peer_wanted)
 			dev_warn(acio->dev, "T6050 sleep: no dock %d ms after the port's restart\n",
 				 APPLE_CIO_LINK_LOST_MS);
 		if (acio->link_lost_cycles >= APPLE_CIO_LINK_LOST_CYCLES) {
-			dev_warn(acio->dev,
-				 "peer link still down after %u port restarts, leaving the port alone\n",
-				 acio->link_lost_cycles);
 			acio->sleep_peer_wanted = false;
-			return;
+			if (!READ_ONCE(link_slow_retry)) {
+				dev_warn(acio->dev,
+					 "peer link still down after %u port restarts, leaving the port alone\n",
+					 acio->link_lost_cycles);
+				return;
+			}
+			if (!acio->link_lost_slow_due) {
+				if (!acio->link_lost_slow)
+					dev_warn(acio->dev,
+						 "peer link still down after %u port restarts, retrying every %u s while the cable is attached\n",
+						 acio->link_lost_cycles,
+						 APPLE_CIO_LINK_LOST_SLOW_MS / 1000);
+				acio->link_lost_slow = true;
+				acio->link_lost_slow_due = true;
+				mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+						 msecs_to_jiffies(APPLE_CIO_LINK_LOST_SLOW_MS));
+				return;
+			}
+			/* The slow wait is over: restart once more, outside the budget. */
+			acio->link_lost_slow_due = false;
+		} else {
+			acio->link_lost_cycles++;
 		}
-		acio->link_lost_cycles++;
 		WRITE_ONCE(acio->link_lost_cycle_activity, activity);
 		acio->link_lost_restart = true;
 		acio->link_lost_retry_cable = acio->current_cable_info;
 		acio->link_lost_retry_until = jiffies +
 			msecs_to_jiffies(APPLE_CIO_LINK_LOST_RESTART_MS);
-		dev_info(acio->dev,
-			 "peer link lost with the cable attached, restarting the port (%u/%u)\n",
-			 acio->link_lost_cycles, APPLE_CIO_LINK_LOST_CYCLES);
+		if (!acio->link_lost_slow)
+			dev_info(acio->dev,
+				 "peer link lost with the cable attached, restarting the port (%u/%u)\n",
+				 acio->link_lost_cycles, APPLE_CIO_LINK_LOST_CYCLES);
 		notify = true;
 	}
 
@@ -4036,6 +4072,9 @@ static int apple_cio_prepare(struct device *dev)
 		/* A cycle CD321x did not take up is not carried into this sleep. */
 		acio->resume_recovery_active = false;
 		acio->link_lost_retry_cable = 0;
+		/* The sleep cancelled the slow retry; the wake starts over. */
+		acio->link_lost_slow = false;
+		acio->link_lost_slow_due = false;
 	}
 	return 0;
 }
@@ -4093,6 +4132,10 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 	switch (data->state) {
 	case TYPEC_THUNDERBOLT_SWITCH_OFF:
 		acio->target_cable_info = 0;
+		/* A new cable gets a fresh restart budget. */
+		WRITE_ONCE(acio->link_lost_cycles, 0);
+		acio->link_lost_slow = false;
+		acio->link_lost_slow_due = false;
 		break;
 	case TYPEC_THUNDERBOLT_SWITCH_TBT:
 		acio->target_cable_info = TB_VSE_CAP_APPLE_CABLE_INFO_PRESENT;
