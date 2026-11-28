@@ -116,13 +116,15 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   PSF periods 110 and 0) and the sync parameters (``0xff04``, the
   firmware's 33-byte header followed by the channel sequence in a
   (flags, channel) pair per slot). It then sends the channel sequence
-  (``0xff12``, 38 bytes, 16 slots of four-slot dwell blocks), ``0xfe0a``
+  (``0xff12``, 38 bytes, 16 slots, step count 3), ``0xfe0a``
   and the frame templates, and opens the multicast TX ring 26
   (``tid=6``).
 
   The channel sequence follows the station: on a 2.4 GHz channel that
-  channel only; on the lower channel of a 5 GHz 40 MHz pair, channel 6
-  and that channel; otherwise channels 6 and 149. 5 GHz slots use the
+  channel only; on the lower channel of a 5 GHz 40 MHz pair, that
+  channel in every slot but slot 8, which is channel 6 (an idle Apple
+  peer is on those channels in some of those slots); otherwise
+  channels 6 and 149. 5 GHz slots use the
   80 MHz operating class 128. Writing ``awdl_chanseq`` in debugfs
   replaces it until the module is reloaded.
 

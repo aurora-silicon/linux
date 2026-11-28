@@ -293,7 +293,7 @@ int main(void)
 	assert(cen_rx_footer_if_id(0x00000180U) == CEN_IF_AWDL);
 	assert(cen_rx_footer_if_id(0x01002180U) == CEN_IF_AWDL);
 
-	/* 3. Channel encoding and 4-slot dwell sequence matching step_count=3. */
+	/* 3. Channel encoding and the default sequence (4-slot blocks, step_count=3). */
 	assert(cen_awdl_encode_channel(6) == ((81U << 8) | 6));
 	assert(cen_awdl_encode_channel(44) == ((128U << 8) | 44));
 	assert(cen_awdl_encode_channel(52) == ((128U << 8) | 52));
@@ -335,9 +335,10 @@ int main(void)
 		test_station_channel = 149;
 		cen_awdl_follow_station_chanseq(&st);
 		assert(st.master_channel == 6);
-		assert(le16_to_cpu(st.chanseq.channels[0]) == ((81U << 8) | 6));
-		assert(le16_to_cpu(st.chanseq.channels[4]) == ((128U << 8) | 149));
-		assert(le16_to_cpu(st.chanseq.channels[12]) == ((128U << 8) | 149));
+		for (unsigned int i = 0; i < 16; i++)	/* as traced: ch 6 in slot 8 only */
+			assert(le16_to_cpu(st.chanseq.channels[i]) ==
+			       (i == 8 ? ((81U << 8) | 6) : ((128U << 8) | 149)));
+		assert(st.chanseq.step_count == 3 && st.chanseq.encoding == 3);
 		test_station_channel = 11;
 		cen_awdl_follow_station_chanseq(&st);
 		assert(st.master_channel == 11);
@@ -955,6 +956,7 @@ def main():
             extract_fn(hdr_src, "cen_awdl_build_tr_close_msg"),
             extract_fn(c_src, "cen_awdl_encode_channel"),
             extract_fn(c_src, "cen_awdl_build_default_chanseq"),
+            extract_fn(c_src, "cen_awdl_build_station_chanseq"),
             extract_fn(c_src, "cen_awdl_follow_station_chanseq"),
             extract_fn(c_src, "cen_awdl_refollow_station"),
             extract_fn(c_src, "cen_awdl_sync_build"),
@@ -1075,9 +1077,15 @@ def main():
             ),
             (
                 "station-chanseq-ignored",
-                "\t\tcen_awdl_build_default_chanseq(&awdl->chanseq, 6, c, c);",
-                "\t\tcen_awdl_build_default_chanseq(&awdl->chanseq, 6, 0, 149);",
-                "st.chanseq.channels[4]",
+                "\t\tcen_awdl_build_station_chanseq(&awdl->chanseq, c);",
+                "\t\tcen_awdl_build_station_chanseq(&awdl->chanseq, 36);",
+                "st.chanseq.channels[i]",
+            ),
+            (
+                "station-chanseq-blocks",
+                "\t\tseq->channels[i] = cpu_to_le16(cen_awdl_encode_channel(i == 8 ? 6 : ch));",
+                "\t\tseq->channels[i] = cpu_to_le16(cen_awdl_encode_channel((i >> 2) == 2 ? 6 : ch));",
+                "i == 8 ?",
             ),
             (
                 "station-join-ignored",

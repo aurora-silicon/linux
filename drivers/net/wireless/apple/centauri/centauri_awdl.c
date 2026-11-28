@@ -1050,10 +1050,26 @@ static void cen_awdl_init_defaults(struct centauri_awdl *awdl)
 }
 
 /*
+ * The station's 5 GHz channel in every slot but slot 8, which is channel 6,
+ * as the traced host schedules AWDL with a station on such a channel. An Apple
+ * peer that is idle is on that channel in slots 0-2 and 9-10 and on channel 6
+ * in slot 8, so it can reach us in each of its own slots; with 4-slot blocks of
+ * 6 and that channel it could only in slot 8.
+ */
+static void cen_awdl_build_station_chanseq(struct cen_awdl_chanseq *seq, u8 ch)
+{
+	unsigned int i;
+
+	cen_awdl_build_default_chanseq(seq, 6, ch, ch);
+	for (i = 0; i < CEN_AWDL_CHANSEQ_SLOTS; i++)
+		seq->channels[i] = cpu_to_le16(cen_awdl_encode_channel(i == 8 ? 6 : ch));
+}
+
+/*
  * The channel sequence at start, unless one was written to debugfs: with the
- * station on the lower channel of a 5 GHz 40 MHz pair, 6 then that channel
- * (as traced, the host keeps its schedule on the station's channel but for
- * channel 6); on a 2.4 GHz station channel, that channel only; else 6 and 149.
+ * station on the lower channel of a 5 GHz 40 MHz pair, that channel but for
+ * channel 6 in slot 8 (as traced); on a 2.4 GHz station channel, that channel
+ * only; else 6 and 149.
  */
 static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl)
 {
@@ -1066,7 +1082,7 @@ static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl)
 		awdl->master_channel = c;
 	} else if ((c >= 36 && c <= 140 && !((c - 36) % 8)) || c == 149 ||
 		   c == 157) {
-		cen_awdl_build_default_chanseq(&awdl->chanseq, 6, c, c);
+		cen_awdl_build_station_chanseq(&awdl->chanseq, c);
 		awdl->master_channel = 6;
 	} else {
 		cen_awdl_build_default_chanseq(&awdl->chanseq, 6, 0, 149);
