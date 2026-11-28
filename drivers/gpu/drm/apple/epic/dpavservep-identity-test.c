@@ -62,8 +62,9 @@ static const struct dpavid_case dpavid_cases[] = {
 
 	/*
 	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx converters and the
-	 * M3/M4 Airs' generic DCPDP13Service, with EPICUnit 0 and a bounded
-	 * dynamic interface-id. AppleDCPDP2HDMI and the other classes stay refused.
+	 * generic external DP classes (DCPDP13Service, DCPDPService), with
+	 * EPICUnit 0 and a bounded dynamic interface-id. AppleDCPDP2HDMI and
+	 * other classes stay refused.
 	 */
 	{ "v2 ep 0x28: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP13Service", 0, 7, true },
@@ -87,8 +88,16 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "DCPDP13Service", 0, 0x10000, false },
 	{ "v2 ep 0x28: no class", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  NULL, 0, 7, false },
-	{ "v2 ep 0x28: DCPDPService class", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
-	  "DCPDPService", 0, 7, false },
+	{ "v2 ep 0x28: DCPDPService unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDPService", 0, 7, true },
+	{ "v2 ep 0x28: DCPDPService unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDPService", 1, 7, false },
+	{ "v2 ep 0x28: DCPDPService channel 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDPService", 0, 0, false },
+	{ "v2 ep 0x28: DCPDPService channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDPService", 0, 0x10000, false },
+	{ "v2 ep 0x28: unknown class", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPUnknownService", 0, 7, false },
 
 	/* AFKV2 on any other endpoint. */
 	{ "v2 other endpoint", DPAVID_V2, 0x29, DPAVID_NAME, "DCPDP13Service", 0, 7, false },
