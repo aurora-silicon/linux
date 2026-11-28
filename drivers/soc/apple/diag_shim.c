@@ -1142,3 +1142,7 @@ void sep_diag_bringup_ended(void)
 	    SEP_DIAG_TOUCHID_PENDING)
 		sep_diag_notify_kn(&sep_diag.touchid_kn);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include "diag_shim_test.c"
+#endif
