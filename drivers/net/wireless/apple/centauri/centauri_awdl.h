@@ -299,6 +299,7 @@ int centauri_awdl_register(struct centauri_wifi *wifi, struct centauri_awdl **ou
 void centauri_awdl_unregister(struct centauri_awdl *awdl);
 void centauri_awdl_suspend(struct centauri_awdl *awdl);
 void centauri_awdl_resume(struct centauri_awdl *awdl);
+void centauri_awdl_station_joined(struct centauri_awdl *awdl);
 bool centauri_awdl_is_active(const struct centauri_awdl *awdl);
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length);

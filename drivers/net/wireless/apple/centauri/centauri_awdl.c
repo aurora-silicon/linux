@@ -89,6 +89,7 @@ struct centauri_awdl {
 	int refresh_rc;
 	u32 resumes;
 	int resume_rc;
+	u32 station_follows;
 	bool following;
 	unsigned long parent_seen;
 	unsigned long follow_retry_at;
@@ -1016,6 +1017,17 @@ static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl)
 		cen_awdl_build_default_chanseq(&awdl->chanseq, 6, 0, 149);
 		awdl->master_channel = 6;
 	}
+}
+
+/* Follow the station again; true when the sequence or the master channel changed. */
+static bool cen_awdl_refollow_station(struct centauri_awdl *awdl)
+{
+	struct cen_awdl_chanseq old = awdl->chanseq;
+	u8 old_master = awdl->master_channel;
+
+	cen_awdl_follow_station_chanseq(awdl);
+	return memcmp(&old, &awdl->chanseq, sizeof(old)) ||
+	       old_master != awdl->master_channel;
 }
 
 static int cen_awdl_push_chanseq_locked(struct centauri_awdl *awdl)
@@ -2192,9 +2204,9 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->follow_rc, awdl->adopt_bad_sync,
 		   awdl->adopt_no_time, awdl->rx_root_us, awdl->rx_timed,
 		   awdl->rtap_len, awdl->rtap_present, awdl->rtap_fallbacks);
-	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d\n",
+	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u\n",
 		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
-		   awdl->resume_rc);
+		   awdl->resume_rc, awdl->station_follows);
 	seq_printf(s, "master_channel=%u sync_state=%u max_peers=%u fw_llc_encap=%u extra_tlvs=%u arpa=%s mif_tlvs=%u svc_tlvs=%u vht_ie=%u tlv_pushes=%u\n",
 		   awdl->master_channel, awdl->sync_state, awdl->max_peers,
 		   awdl->general_cfg.fw_llc_encap, awdl->extra_tlvs_len,
@@ -2620,6 +2632,27 @@ void centauri_awdl_resume(struct centauri_awdl *awdl)
 		netif_tx_wake_all_queues(netdev);
 	}
 	rtnl_unlock();
+}
+
+/*
+ * The station joined after AWDL started (after a wake AWDL comes back first):
+ * move the channel sequence to the station's channel so the radio does not
+ * split its time over a third one. Called with the Wi-Fi lock held.
+ */
+void centauri_awdl_station_joined(struct centauri_awdl *awdl)
+{
+	int ret;
+
+	if (!awdl)
+		return;
+	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	if (!awdl->active || !cen_awdl_refollow_station(awdl))
+		return;
+	ret = cen_awdl_push_chanseq_locked(awdl);
+	awdl->station_follows++;
+	dev_info(centauri_wifi_dev(awdl->wifi),
+		 "AWDL channel sequence follows the station to channel %u: %d\n",
+		 centauri_wifi_station_channel(awdl->wifi), ret);
 }
 
 void centauri_awdl_unregister(struct centauri_awdl *awdl)

@@ -357,6 +357,26 @@ int main(void)
 		test_station_channel = 0;
 	}
 
+	/* 3c. A station joining later moves the sequence; the same channel does not. */
+	{
+		struct centauri_awdl st;
+
+		memset(&st, 0, sizeof(st));
+		test_station_channel = 0;
+		cen_awdl_follow_station_chanseq(&st);
+		assert(!cen_awdl_refollow_station(&st));
+		test_station_channel = 36;
+		assert(cen_awdl_refollow_station(&st));
+		assert(le16_to_cpu(st.chanseq.channels[4]) == ((128U << 8) | 36));
+		assert(!cen_awdl_refollow_station(&st));
+		test_station_channel = 6;
+		assert(cen_awdl_refollow_station(&st) && st.master_channel == 6);
+		st.chanseq_written = true;
+		test_station_channel = 149;
+		assert(!cen_awdl_refollow_station(&st));
+		test_station_channel = 0;
+	}
+
 	/* 4. Host LLC/SNAP + AWDL data framing round-trip (TX encap / RX decap). */
 	u8 eth_in[32], wire[64], eth_out[64];
 	bool was_encap = false;
@@ -930,6 +950,7 @@ def main():
             extract_fn(c_src, "cen_awdl_encode_channel"),
             extract_fn(c_src, "cen_awdl_build_default_chanseq"),
             extract_fn(c_src, "cen_awdl_follow_station_chanseq"),
+            extract_fn(c_src, "cen_awdl_refollow_station"),
             extract_fn(c_src, "cen_awdl_sync_build"),
             extract_fn(c_src, "cen_awdl_encap_frame"),
             extract_fn(c_src, "cen_awdl_decap_frame"),
@@ -1037,6 +1058,12 @@ def main():
                 "\t\tcen_awdl_build_default_chanseq(&awdl->chanseq, 6, c, c);",
                 "\t\tcen_awdl_build_default_chanseq(&awdl->chanseq, 6, 0, 149);",
                 "st.chanseq.channels[4]",
+            ),
+            (
+                "station-join-ignored",
+                "\treturn memcmp(&old, &awdl->chanseq, sizeof(old)) ||\n\t       old_master != awdl->master_channel;",
+                "\treturn false && (memcmp(&old, &awdl->chanseq, sizeof(old)) ||\n\t       old_master != awdl->master_channel);",
+                "cen_awdl_refollow_station(&st)",
             ),
             (
                 "station-chanseq-overrides-debugfs",

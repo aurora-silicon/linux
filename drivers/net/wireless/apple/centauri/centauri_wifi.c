@@ -3091,6 +3091,7 @@ static void connect_worker(struct work_struct *work)
 			netif_wake_queue(wifi->netdev);
 		mod_delayed_work(system_percpu_wq, &wifi->link_work,
 				 msecs_to_jiffies(20));
+		centauri_awdl_station_joined(wifi->awdl);
 	}
 	mutex_unlock(&wifi->lock);
 }
