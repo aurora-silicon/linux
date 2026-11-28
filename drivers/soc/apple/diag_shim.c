@@ -823,6 +823,9 @@ int sep_diag_register(struct device *dev, const char *profile,
 	sep_diag.probe_ns = ktime_get_boottime_ns();
 	/* A refusal belongs to the bind that saw it. */
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
+	/* So do the failure counts: they are documented as counts since probe. */
+	atomic_set(&sep_diag.sensor_bringup_failures, 0);
+	atomic_set(&sep_diag.capture_frame_errors, 0);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)
