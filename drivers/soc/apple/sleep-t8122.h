@@ -1215,9 +1215,11 @@ static const struct apple_sleep_ops t8122_sleep_ops = {
 
 static const struct apple_sleep_soc t8122_sleep_soc = {
 	.ops = &t8122_sleep_ops,
+	.untested = true,
 	.pen_deep = true,
 	.el1_wfi = true,
 	.no_pmu_notes = true,
+	.display_no_restart = true,
 	.early_context = true,
 	.stray = t8122_stray,
 	.nstray = ARRAY_SIZE(t8122_stray),
