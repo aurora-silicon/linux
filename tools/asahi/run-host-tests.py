@@ -164,6 +164,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('round-up', 'cpu-unaligned', 'seg-cpu-unaligned',
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    # The old revision wraps the PP kick count of 256 and more tiles.
+    'avd-pp-count-tests.py': [([], PASS),
+                              (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
     'bcm4377-completion-tests.py': [([], PASS)],
     # The old revision is the one before the J493 hardware-table ID match.
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
@@ -251,6 +254,12 @@ ASAHI_TESTS = {
     'display26-tests.py': [([], PASS)],
     # The old revision publishes the fd before copy_to_user() succeeds.
     'dma-heap-fd-tests.py': [(out() + ['--old-ref', 'cb732d027aa18e1fcf9d2797f47d20b179ebc59c'], PASS)],
+    'g14-v27-2-fw-window-gc-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('boot-only-mirror', 'skip-l3-clean', 'skip-l3-barrier',
+                                   'skip-shared-l2-clean', 'skip-tlbi', 'skip-intact-check',
+                                   'skip-existing-shared-check',
+                                   'partial-publish-before-validate', 'info-in-private-leak',
+                                   'premature-free-in-flight'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -261,6 +270,7 @@ ASAHI_TESTS = {
     'g15-retention-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-stats-drain-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-zero-words-tests.py': [([], PASS), (['--mutations'], PASS)],
+    'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'm5-client-handoff-tests.py': [([], PASS), (['--mutations'], PASS)],
@@ -306,6 +316,9 @@ ASAHI_TESTS = {
     'g17-m5-idle-housekeeping-tests.py': [([], PASS)]
         + mutations('--mutation', ('idle-forces-housekeeping', 'no-deferred-timer',
                                    'hardcode-in-flight-true', 'skip-cadence-expiry'), []),
+    'g17-report-drain-tests.py': [([], PASS)]
+        + mutations('--mutation', ('per-record-store', 'always-read-full-trace',
+                                   'drop-partial-error-flush', 'keep-stale-render-masks'), []),
     'g17-m5-event-placement-tests.py': [([], PASS)]
         + mutations('--mutation', ('percpu-always', 'unbound-always', 'aim-local',
                                    'record-never', 'not-reclaim', 'split-flag'), []),
@@ -353,6 +366,9 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound',), []),
+    'g17-m5-governor-stop-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
+                                   'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
     'g17-firmware-selection-tests.py': [([], PASS)],
@@ -413,6 +429,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('sep-syscore', 'wake-irq', 'rx-suspend', 'stale-policy',
                                    'usb-rpm', 'usb-epoch-syscore', 'vlp-client', 'six-band'), out('--output'))
         + [(out('--output') + ['--old-usb'], KILL), (out('--output') + ['--old-regulatory'], KILL)],
+    'pcie-adopted-clkpm-tests.py': [([], PASS)],
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -505,7 +522,7 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
