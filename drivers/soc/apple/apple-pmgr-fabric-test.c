@@ -69,6 +69,7 @@ static void pf_gpu_reset(void)
 	apple_pmgr_gpu.busy_ns = 0;
 	apple_pmgr_gpu.wake_pending = false;
 	apple_pmgr_gpu.sleeping = false;
+	apple_pmgr_gpu.rails_unconfirmed = false;
 	apple_pmgr_gpu.wake = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
 }
@@ -612,14 +613,15 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	writel(0x00000656, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_verify_active(misc, DEV_DCS), U32_MAX);
 	misc->dcs_now = U32_MAX;
-	scoped_guard(mutex, &misc->lock)
-		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_dcs(misc), -ETIMEDOUT);
+	apple_pmgr_gpu_sleep_set(misc, false);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, U32_MAX);
 	writel(0x00000666, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_verify_active(misc, DEV_DCS), 6U);
-	scoped_guard(mutex, &misc->lock)
-		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_dcs(misc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	apple_pmgr_gpu_busy_put();
 	writel(APPLE_CLKGEN_PSTATE_BUSY | 0x00000666, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_verify_active(misc, DEV_DCS), U32_MAX);
 	writel(0x00000666, f->dcs);
@@ -641,17 +643,19 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pf_step_cnt, 3U);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
-	/* Prepare propagates a failed raise and clears sleeping before aborting sleep. */
+	/* Prepare propagates a failed raise and leaves unconfirmed fabric blocked for GPU. */
 	pf_step_inject_busy = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_misc_prepare(misc->dev), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
-	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
-	apple_pmgr_gpu_busy_put();
 	cancel_delayed_work_sync(&misc->idle_work);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 	pf_step_inject_busy = false;
 	writel(0x00000411, f->fabric);
 	misc->fabric_now = 1;
+	apple_pmgr_gpu_sleep_set(misc, false);
 
 	/* Restore fabric and verify s2idle with no DCS floor leaves dcs-ps untouched. */
 	scoped_guard(mutex, &misc->lock)
@@ -667,10 +671,13 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000444U);
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, U32_MAX);
+	apple_pmgr_gpu_sleep_set(misc, false);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
 	writel(0x00000666, f->dcs);
-	KUNIT_EXPECT_EQ(test, apple_pmgr_fabric_hold(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
-	apple_pmgr_fabric_release();
+	apple_pmgr_gpu_busy_put();
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
@@ -707,18 +714,49 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	apple_pmgr_gpu_sleep_set(NULL, true);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EAGAIN);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
-	/* Once complete clears sleeping, GPU acquisition succeeds and eval confirms fabric. */
+	/*
+	 * Once complete clears sleeping, GPU acquisition refuses to admit work
+	 * while fabric remains unconfirmed, and confirms fabric before returning 0.
+	 */
+	pf_step_inject_busy = true;
 	apple_pmgr_misc_complete(misc->dev);
 	cancel_delayed_work_sync(&misc->idle_work);
-	f->cpus_min = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+	pf_step_inject_busy = false;
+	writel(0x00000411, f->fabric);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
-	apple_pmgr_idle_eval(misc);
-	cancel_delayed_work_sync(&misc->idle_work);
-	cancel_delayed_work_sync(&misc->idle_work_prompt);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
 	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000444U);
 	apple_pmgr_gpu_busy_put();
-	f->cpus_min = true;
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+
+	/*
+	 * With both floors disabled and tiered scaling enabled, complete still
+	 * queues recovery and GPU acquisition blocks until the rail confirms.
+	 */
+	misc->tiered_scaling = true;
+	misc->devices[DEV_FABRIC].suspend_state = 4;
+	WRITE_ONCE(idle_fabric_pstate, 0);
+	writel(0x00000411, f->fabric);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_MEM), 0);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	writel(0x00000444, f->fabric);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	apple_pmgr_gpu_busy_put();
+	misc->tiered_scaling = false;
+	misc->devices[DEV_FABRIC].suspend_state = 1;
+	WRITE_ONCE(idle_fabric_pstate, 1);
 
 	/*
 	 * With a board floor of 4 and GPU tracking active, an always-on gfx
