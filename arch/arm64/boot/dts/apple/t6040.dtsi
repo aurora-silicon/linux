@@ -360,10 +360,6 @@
 		status = "disabled";
 	};
 
-	/*
-	 * The AP takes none of the SMC bank's interrupts: SMC firmware owns
-	 * its interrupt groups, so expose GPIO pins without a chained handler.
-	 */
 	pinctrl_smc: pinctrl@50c824000 {
 		compatible = "apple,t6041-pinctrl", "apple,t8103-pinctrl";
 		reg = <0x5 0x0c824000 0x0 0x4000>;
@@ -372,6 +368,18 @@
 		#gpio-cells = <2>;
 		gpio-ranges = <&pinctrl_smc 0 0 24>;
 		apple,npins = <24>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 985 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 986 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 987 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 988 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 989 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 990 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 991 IRQ_TYPE_LEVEL_HIGH>;
+		/* Coprocessor pins and interrupt groups need an ownership handoff. */
+		status = "disabled";
 	};
 
 	nub_spmi1: spmi@509054000 {

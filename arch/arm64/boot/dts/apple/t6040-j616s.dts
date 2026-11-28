@@ -119,10 +119,10 @@
 /*
  * Panel timing controller. Its chip select is AP GPIO 34.
  *
- * The downstream read-only bus and TMP103 sensors match the ADT: neither the
- * DP855 adapter nor read-only TMP103 touches the bus at probe time, and on
- * demand reads return a normal transfer error if DP855 refuses AP access
- * while the panel is on.
+ * The downstream bus stays disabled: with the panel on, the controller
+ * answers every access request with a refusal (acknowledgment 3), and
+ * with the panel off its registers read back as zero, so the TMP103
+ * panel sensors cannot be reached from the AP.
  */
 &ps_spi4 {
 	status = "okay";
@@ -142,11 +142,13 @@
 		i2c {
 			#address-cells = <1>;
 			#size-cells = <0>;
+			status = "disabled";
 
 			temperature-sensor@70 {
 				compatible = "ti,tmp103";
 				reg = <0x70>;
 				read-only;
+				status = "disabled";
 			};
 
 			/*
@@ -157,12 +159,14 @@
 				compatible = "ti,tmp103";
 				reg = <0x71>;
 				read-only;
+				status = "disabled";
 			};
 
 			temperature-sensor@72 {
 				compatible = "ti,tmp103";
 				reg = <0x72>;
 				read-only;
+				status = "disabled";
 			};
 		};
 	};
