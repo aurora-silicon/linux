@@ -1749,17 +1749,20 @@ static void atcphy_test_t8152_lanes_bus_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE0), ATCPHY_TEST_T8152_LANE0_UP);
 }
 
-/* Only USB4 in its own mode, and Thunderbolt, ask a CIO-only PHY for CIO */
+/* USB3, USB4 and Thunderbolt map to their modes; DP and SAFE leave the PHY off. */
 static void atcphy_test_cio_target_mode(struct kunit *test)
 {
 	struct typec_altmode dp = { .svid = USB_TYPEC_DP_SID };
 	struct typec_altmode tbt = { .svid = USB_TYPEC_TBT_SID };
 	struct enter_usb_data usb4 = { .eudo = FIELD_PREP(EUDO_USB_MODE_MASK, EUDO_USB_MODE_USB4) };
 	struct enter_usb_data usb3 = { .eudo = FIELD_PREP(EUDO_USB_MODE_MASK, EUDO_USB_MODE_USB3) };
+	struct enter_usb_data usb2 = { .eudo = FIELD_PREP(EUDO_USB_MODE_MASK, EUDO_USB_MODE_USB2) };
 	struct typec_mux_state state = { .mode = TYPEC_MODE_USB4, .data = &usb4 };
 
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_USB4);
 	state.data = &usb3;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_USB3);
+	state.data = &usb2;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
 	state.data = NULL;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
@@ -1771,9 +1774,52 @@ static void atcphy_test_cio_target_mode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
 	state.alt = NULL;
 	state.mode = TYPEC_STATE_USB;
-	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_USB3);
 	state.mode = TYPEC_STATE_SAFE;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
+}
+
+/* Reversed USB3 on a Type-C port powers up lane 1 alone with swapped crossbar and lane swap. */
+static void atcphy_test_t8152_usb3_reversed_lanes(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+	u32 misc = ATCPHY_T8152_CFG_OFFSET + ATCPHY_MISC;
+
+	atcphy->fixed_usb3 = false;
+	atcphy->cio_only = true;
+	atcphy->swap_lanes = true;
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(0));
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(1));
+	writel(ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN,
+	       core + ACIOPHY_T8152_AON_SLEEP_CTRL2);
+	writel(0, core + misc);
+
+	atcphy_lanes_up_t8152(atcphy, APPLE_ATCPHY_MODE_USB3);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_SLEEP_CTRL2),
+			ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN |
+			atcphy_test_t8152_lfps(1));
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_CROSSBAR_T8103), 0x111U);
+
+	KUNIT_EXPECT_EQ(test, atcphy_configure_lanes(atcphy, APPLE_ATCPHY_MODE_USB3), 0);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_CROSSBAR_T8103), 0x111U);
+	KUNIT_EXPECT_EQ(test, readl(core + misc), ATCPHY_T8152_MISC_LANE_SWAP);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	atcphy_lanes_down_t8152(atcphy);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_SLEEP_CTRL2),
+			ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN);
+	atcphy_test_t8152_untouched(test, atcphy);
 }
 
 /* The PHY is idle only as its power-up leaves it */
@@ -1805,6 +1851,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_cio_lanes),
 	KUNIT_CASE(atcphy_test_t8152_lanes_bus_reset),
 	KUNIT_CASE(atcphy_test_cio_target_mode),
+	KUNIT_CASE(atcphy_test_t8152_usb3_reversed_lanes),
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
 	{}
 };
