@@ -506,6 +506,9 @@ pub(crate) fn start<'a>(
 ) -> Result<Started<'a>> {
     use kernel::dma::{Device as _, DmaMask};
     let dev: &device::Device = pdev.as_ref();
+    // Confirm PMGR auto-PM is cleared and ps_gfx is ACTIVE before any GPU MMIO or firmware
+    // bring-up, even if a prior unbind skipped teardown with `no_auto_pm = false`.
+    set_gpu_auto_pm(dev, false)?;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias, oas: cfg.uat_oas };
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
@@ -1639,6 +1642,13 @@ impl Runtime {
     /// failed rather than resuming with an unconfirmed idle policy.
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
     fn abort_deep_prepare(&self, state: &mut State, policy_published: bool, err: Error) -> Error {
+        if state.auto_pm.abort_action() == g14_v27_2_abi::DeepAbortAction::FailStop {
+            state.hardware_unreachable = true;
+            self.fail_all(state, err);
+            self.notify.set_deep_sleeping(self, false);
+            self.asleep.store(false, Ordering::Release);
+            return err;
+        }
         if policy_published {
             if let Err(rb_err) = set_idle_policy(&state.root, &mut state.peer, false) {
                 dev_err!(

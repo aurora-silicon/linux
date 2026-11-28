@@ -426,42 +426,80 @@ pub(crate) const fn startup_idle_policy(
     }
 }
 
+/// Hardware PMGR `ps_gfx` auto-PM state tracked independently from firmware `idle_off_allowed`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AutoPmMode {
+    #[default]
+    Disabled,
+    Enabled,
+    /// Clear failed or timed out after register mutation; hardware state is unconfirmed.
+    Uncertain,
+}
+
+/// Deep-sleep abort action after `AutoPmState` tracking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeepAbortAction {
+    /// PMGR state is known (`Disabled` or `Enabled`): restore auto-PM if allowed and reopen.
+    Reopen,
+    /// PMGR state is unconfirmed (`Uncertain`): fail-stop without reopening submissions.
+    FailStop,
+}
+
 /// Tracks PMGR `ps_gfx` hardware automatic PM state independently from firmware `idle_off_allowed`,
 /// so startup, deep-sleep prepare, rollback/wake, and teardown stay exact on partial failures.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct AutoPmState {
-    enabled: bool,
+    mode: AutoPmMode,
 }
 
 impl AutoPmState {
     pub(crate) const fn is_enabled(self) -> bool {
-        self.enabled
+        matches!(self.mode, AutoPmMode::Enabled)
     }
 
-    /// Enables PMGR auto-PM only when `idle_off_allowed` is set and it is not already enabled,
-    /// updating state only if `set_auto_pm(true)` succeeds.
+    pub(crate) const fn is_uncertain(self) -> bool {
+        matches!(self.mode, AutoPmMode::Uncertain)
+    }
+
+    pub(crate) const fn abort_action(self) -> DeepAbortAction {
+        match self.mode {
+            AutoPmMode::Disabled | AutoPmMode::Enabled => DeepAbortAction::Reopen,
+            AutoPmMode::Uncertain => DeepAbortAction::FailStop,
+        }
+    }
+
+    /// Enables PMGR auto-PM only when `idle_off_allowed` is set and state is `Disabled`,
+    /// updating state only if `set_auto_pm(true)` succeeds. Refuses while `Uncertain`.
     pub(crate) fn ensure_enabled<E>(
         &mut self,
         idle_off_allowed: bool,
         set_auto_pm: impl FnOnce() -> Result<(), E>,
     ) {
-        if idle_off_allowed && !self.enabled && set_auto_pm().is_ok() {
-            self.enabled = true;
+        if idle_off_allowed && self.mode == AutoPmMode::Disabled && set_auto_pm().is_ok() {
+            self.mode = AutoPmMode::Enabled;
         }
     }
 
-    /// Clears PMGR auto-PM before deep-sleep commit or hardware teardown. Keeps `enabled` true and
-    /// propagates `Err(e)` if `set_auto_pm(false)` fails so callers refuse commit/teardown.
+    /// Clears PMGR auto-PM before deep-sleep commit or hardware teardown. Marks state `Uncertain`
+    /// and propagates `Err(e)` if `set_auto_pm(false)` fails so callers refuse commit/teardown and
+    /// fail-stop rather than reopening submissions without confirmed `ACTIVE` hardware state.
     pub(crate) fn clear_for_transition<E>(
         &mut self,
         set_auto_pm: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        if !self.enabled {
+        if self.mode == AutoPmMode::Disabled {
             return Ok(());
         }
-        set_auto_pm()?;
-        self.enabled = false;
-        Ok(())
+        match set_auto_pm() {
+            Ok(()) => {
+                self.mode = AutoPmMode::Disabled;
+                Ok(())
+            }
+            Err(err) => {
+                self.mode = AutoPmMode::Uncertain;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -885,12 +923,14 @@ mod tests {
     fn auto_pm_state_tracks_failures_and_transitions_independently() {
         let mut auto_pm = AutoPmState::default();
         assert!(!auto_pm.is_enabled());
+        assert!(!auto_pm.is_uncertain());
+        assert_eq!(auto_pm.abort_action(), DeepAbortAction::Reopen);
 
-        // Startup failure keeps PMGR auto-PM false even when firmware allow-off is active.
+        // Startup failure keeps PMGR auto-PM Disabled even when firmware allow-off is active.
         auto_pm.ensure_enabled(true, || Err(-5));
         assert!(!auto_pm.is_enabled());
 
-        // Clearing when already false does not invoke hardware PMGR transition.
+        // Clearing when already Disabled does not invoke hardware PMGR transition.
         let mut called = false;
         assert_eq!(
             auto_pm.clear_for_transition(|| {
@@ -901,21 +941,33 @@ mod tests {
         );
         assert!(!called);
 
-        // Successful startup enablement sets enabled = true.
+        // Successful startup enablement sets Enabled.
         auto_pm.ensure_enabled(true, || Ok::<(), i32>(()));
         assert!(auto_pm.is_enabled());
 
-        // PMGR register write failure (-EIO) refuses transition and preserves enabled = true.
-        assert_eq!(auto_pm.clear_for_transition(|| Err(-5)), Err(-5));
-        assert!(auto_pm.is_enabled());
-
-        // PMGR ACTIVE transition timeout (-ETIMEDOUT) refuses transition and preserves enabled.
+        // Partial PMGR clear (write cleared AUTO_ENABLE, ACTIVE timed out with -ETIMEDOUT)
+        // must transition to Uncertain, never falsely claim Enabled, refuse reopening submissions,
+        // and refuse re-enabling without reprobe/recovery.
         assert_eq!(auto_pm.clear_for_transition(|| Err(-110)), Err(-110));
-        assert!(auto_pm.is_enabled());
+        assert!(!auto_pm.is_enabled());
+        assert!(auto_pm.is_uncertain());
+        assert_eq!(auto_pm.abort_action(), DeepAbortAction::FailStop);
+        let mut reenable_called = false;
+        auto_pm.ensure_enabled(true, || {
+            reenable_called = true;
+            Ok::<(), i32>(())
+        });
+        assert!(!reenable_called);
+        assert!(auto_pm.is_uncertain());
 
-        // Successful clear drops enabled = false, and rollback/wake restores it only if allowed.
+        // Clearing from Uncertain still invokes hardware clear: a register write failure (-EIO)
+        // stays Uncertain and refuses teardown; a subsequent clean clear reaches Disabled.
+        assert_eq!(auto_pm.clear_for_transition(|| Err(-5)), Err(-5));
+        assert!(auto_pm.is_uncertain());
         assert_eq!(auto_pm.clear_for_transition(|| Ok::<(), i32>(())), Ok(()));
         assert!(!auto_pm.is_enabled());
+        assert!(!auto_pm.is_uncertain());
+        assert_eq!(auto_pm.abort_action(), DeepAbortAction::Reopen);
 
         auto_pm.ensure_enabled(false, || Ok::<(), i32>(()));
         assert!(!auto_pm.is_enabled());
