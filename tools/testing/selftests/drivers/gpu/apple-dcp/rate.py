@@ -1615,7 +1615,7 @@ typedef uint64_t u64;
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define to_platform_device(p) (p)
 #define msecs_to_jiffies(x) (x)
-struct work_struct { unsigned scheduled; };
+struct work_struct { unsigned scheduled; bool pending; };
 struct delayed_work { struct work_struct work; unsigned delay; bool pending; };
 struct apple_connector { void *dcp; struct work_struct hotplug_wq; };
 struct apple_dcp {
@@ -1632,46 +1632,60 @@ static unsigned submissions, cancellations, warnings;
 static void dev_warn(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; warnings++; }
 static bool dcp_180hz_fact_current(struct apple_dcp *d, const void *f)
 { (void)d; return ((const bool *)f)[0]; }
-static void schedule_work(struct work_struct *w) { w->scheduled++; }
+static struct apple_dcp *locked_dcp;
+static bool schedule_work(struct work_struct *w)
+{ if (locked_dcp) assert(locked_dcp->metadata.lock); if (w->pending) return false; w->pending=true; w->scheduled++; return true; }
 static void mod_delayed_work(int q,struct delayed_work *w,unsigned delay)
 { (void)q; submissions++; w->pending=true; w->delay=delay; }
 static void cancel_delayed_work_sync(struct delayed_work *w)
 { cancellations++; w->pending=false; }
 """
     controls = r"""
+static void hotplug_ran(struct apple_connector *c) { c->hotplug_wq.pending=false; }
 int main(void)
 {
     struct apple_dcp d={.typec_cable_connected=true,.typec_generation=7};
-    struct apple_connector c={.dcp=&d}; d.connector=&c; d.dev=&d;
+    struct apple_connector c={.dcp=&d}; d.connector=&c; d.dev=&d; locked_dcp=&d;
     dcp_180hz_retry(&d); assert(!submissions);
     d.rate_retry_initialized=true;
     /* Requests before the first timer fires only move it: no probe ran, nothing is spent. */
     for(unsigned i=0;i<100;i++) dcp_180hz_retry(&d);
     assert(submissions==100 && d.rate_proof.retries==0 && d.rate_retry_wq.delay==300 && !warnings);
-    /* Each probe that runs spends one; the request after the eighth says so, once. */
+    /* The hotplug work is still pending: the timer queues nothing and is not charged. */
+    c.hotplug_wq.pending=true;
+    dcp_180hz_retry_work(&d.rate_retry_wq.work);
+    assert(c.hotplug_wq.scheduled==0 && d.rate_proof.retries==0);
+    hotplug_ran(&c);
+    /* Each re-probe the timer queues spends one; the request after the eighth says so, once. */
     for(unsigned i=1;i<=8;i++) {
         dcp_180hz_retry_work(&d.rate_retry_wq.work);
         assert(c.hotplug_wq.scheduled==i && d.rate_proof.retries==i);
+        hotplug_ran(&c);
         dcp_180hz_retry(&d);
     }
     assert(submissions==107 && d.rate_proof.retries==9 && warnings==1);
     for(unsigned i=0;i<10;i++) dcp_180hz_retry(&d);
     assert(submissions==107 && warnings==1);
     dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==9);
+    hotplug_ran(&c);
+    /* A timer of the old generation neither probes nor charges the new proof. */
     d.typec_generation++; dcp_180hz_retry_work(&d.rate_retry_wq.work);
     assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==9);
     d.typec_cable_connected=false; dcp_180hz_retry(&d); assert(submissions==107);
     d.typec_cable_connected=true; dcp_180hz_retry(&d); assert(submissions==108 && d.rate_proof.retries==0);
+    d.typec_generation++; dcp_180hz_retry_work(&d.rate_retry_wq.work);
+    assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
+    dcp_180hz_retry(&d); assert(submissions==109 && d.rate_proof.retries==0);
     assert(warnings==1);
     d.quiescing=true; dcp_180hz_retry(&d); dcp_180hz_retry_work(&d.rate_retry_wq.work);
-    assert(submissions==108 && c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
+    assert(submissions==109 && c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
     d.quiescing=false; c.dcp=NULL; dcp_180hz_retry_work(&d.rate_retry_wq.work);
     assert(c.hotplug_wq.scheduled==9 && d.rate_proof.retries==0);
     c.dcp=&d; dcp_180hz_retry_work(&d.rate_retry_wq.work); assert(c.hotplug_wq.scheduled==10 && d.rate_proof.retries==1);
     dcp_180hz_cancel(&d); assert(!d.rate_retry_initialized && !d.rate_retry_wq.pending && cancellations==1);
-    dcp_180hz_retry(&d); assert(submissions==108);
+    dcp_180hz_retry(&d); assert(submissions==109);
     assert(warnings==1);
-    puts("PASS: budget of eight re-probes that ran (requests before the timer fires spend none), one warning when it runs out, 300ms delay, stale-generation/disconnect/quiesce/ownership gates and cancellation");
+    puts("PASS: budget counts re-probes the timer queued (none for requests before it fires, none while hotplug is pending, none for an old generation), one warning when it runs out, 300ms delay, disconnect/quiesce/ownership gates and cancellation");
 }
 """
     return prefix + production + controls

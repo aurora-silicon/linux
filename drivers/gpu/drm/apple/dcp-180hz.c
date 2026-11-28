@@ -284,22 +284,24 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp, rate_retry_wq);
 	unsigned long flags;
-	bool current_generation;
+	bool owner;
 
 	guard(mutex)(&dcp->hpd_mutex);
+	owner = dcp->connector &&
+		READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev);
+	/*
+	 * One section for the generation check, the re-probe and its count, so
+	 * a proof that starts over in between is never charged for this timer.
+	 * The budget counts re-probes this queued: none when the hotplug work
+	 * was already pending.
+	 */
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
-	current_generation = dcp->typec_cable_connected && !dcp->quiescing &&
-		dcp->rate_proof.retry_generation == dcp->typec_generation;
+	if (owner && dcp->typec_cable_connected && !dcp->quiescing &&
+	    dcp->rate_proof.retry_generation == dcp->typec_generation &&
+	    schedule_work(&dcp->connector->hotplug_wq) &&
+	    dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES)
+		dcp->rate_proof.retries++;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
-	if (current_generation && dcp->connector &&
-	    READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev)) {
-		/* A re-probe runs now: this is what the budget counts. */
-		spin_lock_irqsave(&dcp->metadata.lock, flags);
-		if (dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES)
-			dcp->rate_proof.retries++;
-		spin_unlock_irqrestore(&dcp->metadata.lock, flags);
-		schedule_work(&dcp->connector->hotplug_wq);
-	}
 }
 
 
