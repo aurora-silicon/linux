@@ -61,10 +61,10 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "DCPDPService", 3, 3, false },
 
 	/*
-	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx converters and the
-	 * generic external DP classes (DCPDP13Service, DCPDPService), with
-	 * EPICUnit 0 and a bounded dynamic interface-id. AppleDCPDP2HDMI and
-	 * other classes stay refused.
+	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx/PS186 converters
+	 * and the generic external DP classes (DCPDP13Service, DCPDPService),
+	 * with EPICUnit 0 and a bounded dynamic interface-id. AppleDCPDP2HDMI
+	 * and other classes stay refused.
 	 */
 	{ "v2 ep 0x28: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP13Service", 0, 7, true },
@@ -76,6 +76,10 @@ static const struct dpavid_case dpavid_cases[] = {
 	  "AppleDCPMCDP2900", 0, 1, true },
 	{ "v2 ep 0x28: MCDP2900 unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "AppleDCPMCDP2900", 1, 1, false },
+	{ "v2 ep 0x28: PS186 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS186", 0, 5, true },
+	{ "v2 ep 0x28: PS186 unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS186", 1, 5, false },
 	{ "v2 ep 0x28: other MCDP part", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "AppleDCPMCDP2800", 0, 1, false },
 	{ "v2 ep 0x28: unit 0, channel at u16 max", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,

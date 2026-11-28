@@ -43,7 +43,8 @@ static bool dcpavserv_hdr_class(const char *class)
 		 !strcmp(class, "DCPDPService") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
-		 !strcmp(class, "AppleDCPMCDP2900"));
+		 !strcmp(class, "AppleDCPMCDP2900") ||
+		 !strcmp(class, "AppleDCPPS186"));
 }
 
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,
@@ -63,16 +64,18 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 		return (!strcmp(class, "AppleDCPDP2HDMI") ||
 			!strcmp(class, "DCPDP13Service")) && unit == service->channel;
 	/*
-	 * Firmware 27 names an MCDP29xx DP-to-HDMI converter's AV service after
-	 * its part (the M2 Mac mini's HDMI port, USB-C to HDMI adapters) and
-	 * announces it on the classic DPAV endpoint with EPICUnit 0; its
-	 * interface-id (the channel) is dynamic across reconnects. External
-	 * display processors announce the generic DCPDP13Service (M3/M4 Air)
-	 * and DCPDPService (M1 dcpext) there the same way.
+	 * Firmware 27 names DP-to-HDMI converter AV services after their part
+	 * (MCDP29xx on M2 Mac mini HDMI and USB-C adapters, PS186 on USB-C to
+	 * HDMI docks) and announces them on the classic DPAV endpoint with
+	 * EPICUnit 0; the interface-id (the channel) is dynamic across
+	 * reconnects. External display processors announce the generic
+	 * DCPDP13Service (M3/M4 Air) and DCPDPService (M1 dcpext) there the
+	 * same way.
 	 */
 	return service->ep->endpoint == DPAVSERV_ENDPOINT && unit == 0 &&
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
+		 !strcmp(class, "AppleDCPPS186") ||
 		 !strcmp(class, "DCPDP13Service") ||
 		 !strcmp(class, "DCPDPService"));
 }
