@@ -22,6 +22,7 @@ properties:
     oneOf:
       - const: apple,t8103-usb4-nhi
       - const: apple,t8142-usb4-nhi
+      - const: apple,t8152-usb4-nhi
       - const: apple,t6040-usb4-nhi
       - const: apple,t6050-usb4-nhi
       - items:
@@ -52,10 +53,12 @@ properties:
   interrupts:
     description:
       One interrupt for each of the 12 transmit rings followed by one for each
-      of the 12 receive rings.
-    maxItems: 24
+      of the 12 receive rings. On T6050 an SRAM parity interrupt follows them.
+    minItems: 24
+    maxItems: 25
 
   interrupt-names:
+    minItems: 24
     items:
       - const: txring0
       - const: txring1
@@ -81,6 +84,7 @@ properties:
       - const: rxring9
       - const: rxring10
       - const: rxring11
+      - const: parity
 
   iommus:
     minItems: 1
@@ -128,6 +132,7 @@ allOf:
           contains:
             enum:
               - apple,t8142-usb4-nhi
+              - apple,t8152-usb4-nhi
               - apple,t6040-usb4-nhi
               - apple,t6050-usb4-nhi
     then:
@@ -152,6 +157,7 @@ allOf:
               - apple,t8122-usb4-nhi
               - apple,t8132-usb4-nhi
               - apple,t8142-usb4-nhi
+              - apple,t8152-usb4-nhi
               - apple,t6040-usb4-nhi
               - apple,t6050-usb4-nhi
     then:
@@ -176,5 +182,18 @@ allOf:
         properties:
           iommus:
             maxItems: 1
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t6050-usb4-nhi
+    then:
+      properties:
+        interrupts:
+          maxItems: 24
+        interrupt-names:
+          maxItems: 24
 
 additionalProperties: false

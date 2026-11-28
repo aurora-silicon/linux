@@ -25,6 +25,13 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
+	};
+
+	clpc: performance-controller {
+		compatible = "apple,t8112-clpc", "apple,clpc";
+		apple,smc = <&smc>;
 	};
 
 	cpus {
@@ -75,6 +82,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x20000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e1: cpu@1 {
@@ -89,6 +97,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x20000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e2: cpu@2 {
@@ -103,6 +112,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x20000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e3: cpu@3 {
@@ -117,6 +127,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x20000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p0: cpu@10100 {
@@ -131,6 +142,7 @@
 			next-level-cache = <&l2_cache_1>;
 			i-cache-size = <0x30000>;
 			d-cache-size = <0x20000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p1: cpu@10101 {
@@ -145,6 +157,7 @@
 			next-level-cache = <&l2_cache_1>;
 			i-cache-size = <0x30000>;
 			d-cache-size = <0x20000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p2: cpu@10102 {
@@ -159,6 +172,7 @@
 			next-level-cache = <&l2_cache_1>;
 			i-cache-size = <0x30000>;
 			d-cache-size = <0x20000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p3: cpu@10103 {
@@ -173,6 +187,7 @@
 			next-level-cache = <&l2_cache_1>;
 			i-cache-size = <0x30000>;
 			d-cache-size = <0x20000>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -512,7 +527,7 @@
 			interrupts = <AIC_IRQ 689 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_venc_sys>;
 			#iommu-cells = <1>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		ave_dart1: iommu@267040000 {
@@ -522,15 +537,17 @@
 			interrupts = <AIC_IRQ 689 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_venc_sys>;
 			#iommu-cells = <1>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		ave: video-codec@267100000 {
 			compatible = "apple,t8112-ave";
 			reg = <0x2 0x67100000 0 0x45c000>,
 			      <0x2 0x67050000 0 0x8000>,
-			      <0x2 0x67800000 0 0x800000>;
-			reg-names = "codec", "mailbox", "coproc";
+			      <0x2 0x67800000 0 0x800000>,
+			      <0x2 0x3b708000 0 0x4000>,
+			      <0x2 0x66000000 0 0x1000000>;
+			reg-names = "codec", "mailbox", "coproc", "pmgr", "pio";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 692 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 686 IRQ_TYPE_LEVEL_HIGH>,
@@ -541,7 +558,7 @@
 					<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
 			iommus = <&ave_dart0 0>, <&ave_dart1 0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		gpu: gpu@206400000 {
@@ -731,7 +748,9 @@
 				<&ps_isp_set4>, <&ps_isp_set5>, <&ps_isp_set6>,
 				<&ps_isp_set7>, <&ps_isp_set8>, <&ps_isp_set9>,
 				<&ps_isp_set10>, <&ps_isp_set11>,
-				<&ps_isp_set12>;
+				<&ps_isp_set12>, <&ps_ispsens0>,
+				<&ps_ispsens1>, <&ps_ispsens2>,
+				<&ps_ispsens3>;
 
 			apple,dart-vm-size = <0x0 0xa0000000>;
 			status = "disabled";
@@ -1047,7 +1066,6 @@
 			dmas = <&sio 0x64>;
 			dma-names = "tx";
 			power-domains = <&ps_dpa0>;
-			status = "disabled";
 
 			ports {
 				#address-cells = <1>;
@@ -1507,12 +1525,18 @@
 			};
 		};
 
+		/* ADT /arm-io/nub-spmi1: the auxiliary PMU (pmu-aux) at USID 0xe. */
 		nub_spmi1: spmi@23d794000 {
 			compatible = "apple,t8112-spmi", "apple,t8103-spmi";
 			reg = <0x2 0x3d794000 0x0 0x100>;
 			#address-cells = <2>;
 			#size-cells = <0>;
-			status = "disabled";
+
+			pmic@e {
+				compatible = "apple,vale-pmic", "apple,spmi-nvmem";
+				reg = <0xe SPMI_USID>;
+				read-only;
+			};
 		};
 
 		smc: smc@23e400000 {
@@ -1538,6 +1562,63 @@
 
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
+				#thermal-sensor-cells = <1>;
+				/*
+				 * The GPU keys, then the CPU die keys. The GPU keys
+				 * join the zone through their channels below, which
+				 * read no data while the GPU is off.
+				 */
+				apple,soc-die-keys = "Tg0f", "Tg0n", "Tg0r", "Te05",
+						     "Tp01", "Tp05", "Tp09", "Tp0D";
+
+				/* SoC die temperatures, first: thermal zones index them. */
+				temperature-TCMz {
+					apple,key-id = "TCMz";
+					label = "SoC Die Temperature";
+				};
+
+				temperature-Te05 {
+					apple,key-id = "Te05";
+					label = "E-cluster Temperature";
+				};
+
+				temperature-Tp01 {
+					apple,key-id = "Tp01";
+					label = "P-core 0 Temperature";
+				};
+
+				temperature-Tp05 {
+					apple,key-id = "Tp05";
+					label = "P-core 1 Temperature";
+				};
+
+				temperature-Tp09 {
+					apple,key-id = "Tp09";
+					label = "P-core 2 Temperature";
+				};
+
+				temperature-Tp0D {
+					apple,key-id = "Tp0D";
+					label = "P-core 3 Temperature";
+				};
+
+				temperature-Tg0f {
+					apple,key-id = "Tg0f";
+					label = "GPU Tg0f";
+					apple,no-data-below-millicelsius = <10000>;
+				};
+
+				temperature-Tg0n {
+					apple,key-id = "Tg0n";
+					label = "GPU Tg0n";
+					apple,no-data-below-millicelsius = <10000>;
+				};
+
+				temperature-Tg0r {
+					apple,key-id = "Tg0r";
+					label = "GPU Tg0r";
+					apple,no-data-below-millicelsius = <10000>;
+				};
 			};
 
 			smc_rtc: rtc {
@@ -1621,7 +1702,6 @@
 			interrupt-names = "send-empty", "send-not-empty",
 				"recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
-			status = "disabled";
 		};
 
 		aop_dart: iommu@24a808000 {
@@ -1630,7 +1710,6 @@
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 338 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
 		};
 
 		aop_spmi0: spmi@24a894000 {
@@ -1659,7 +1738,6 @@
 					      <&aic AIC_IRQ 359 IRQ_TYPE_LEVEL_HIGH>,
 					      <0>;
 			iommus = <&aop_dart 10>;
-			status = "disabled";
 		};
 
 		aop: aop@24ac00000 {
@@ -1669,8 +1747,6 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&aop_dart 0>;
-
-			status = "disabled";
 
 			aop_audio: audio {
 				compatible = "apple,t8112-aop-audio", "apple,aop-audio";
@@ -1683,7 +1759,7 @@
 				// intentionally empty
 			};
 
-			las {
+			aop_las: las {
 				compatible = "apple,t8112-aop-las", "apple,aop-las";
 			};
 		};
@@ -1778,6 +1854,16 @@
 			status = "disabled";
 		};
 
+		/*
+		 * Disabled here on every board by design. The SEP is already
+		 * running when Linux starts (warm attach: one shared-memory
+		 * registration, no cold boot), so apple_sep enables this node
+		 * and sep_dart with a changeset at module load, once it has
+		 * picked this SoC's profile and before the DART probes. A
+		 * board with the enclave only needs the sep alias, which the
+		 * boot loader uses to add the sepfw region and the boot
+		 * manifests.
+		 */
 		sep: sep@25e400000 {
 			compatible = "apple,sep";
 			reg = <0x2 0x5e400000 0x0 0x6C000>;
@@ -2042,6 +2128,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1065 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
+				power-domains = <&ps_atc0_cio>;
 			};
 
 			usb4_0_nhi: nhi@f00000 {
@@ -2101,6 +2188,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1025 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
+				power-domains = <&ps_atc0_pcie>;
 			};
 
 			apciec0: pcie@3b0000000 {
@@ -2156,6 +2244,17 @@
 							<0 0 0 3 &apciec0_port 0 0 0 2>,
 							<0 0 0 4 &apciec0_port 0 0 0 3>;
 				};
+			};
+
+			m2_apciec0_piodma: dma@3a2000000 {
+				compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
+				reg = <0x3 0xa2000000 0x0 0x4000>,
+					<0x3 0xa2004000 0x0 0x4000>,
+					<0x3 0xa2008000 0x0 0x4000>,
+					<0x3 0xa0008000 0x0 0x4000>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1026 IRQ_TYPE_LEVEL_HIGH>;
+				iommus = <&apciec0_dart 15>;
 			};
 		};
 
@@ -2263,6 +2362,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1146 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
+				power-domains = <&ps_atc1_cio>;
 			};
 
 			usb4_1_nhi: nhi@f00000 {
@@ -2322,6 +2422,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1025 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
+				power-domains = <&ps_atc1_pcie>;
 			};
 
 			apciec1: pcie@530000000 {
@@ -2377,6 +2478,17 @@
 							<0 0 0 3 &apciec1_port 0 0 0 2>,
 							<0 0 0 4 &apciec1_port 0 0 0 3>;
 				};
+			};
+
+			m2_apciec1_piodma: dma@522000000 {
+				compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
+				reg = <0x5 0x22000000 0x0 0x4000>,
+					<0x5 0x22004000 0x0 0x4000>,
+					<0x5 0x22008000 0x0 0x4000>,
+					<0x5 0x20008000 0x0 0x4000>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1107 IRQ_TYPE_LEVEL_HIGH>;
+				iommus = <&apciec1_dart 15>;
 			};
 		};
 
@@ -2512,7 +2624,7 @@
 			ranges = <0x43000000 0x6 0xa0000000 0x6 0xa0000000 0x0 0x20000000>,
 				 <0x02000000 0x0 0xc0000000 0x6 0xc0000000 0x0 0x40000000>;
 
-			power-domains = <&ps_apcie_gp>;
+			power-domains = <&ps_apcie_gp>, <&ps_apcie_st>;
 			pinctrl-0 = <&pcie_pins>;
 			pinctrl-names = "default";
 
@@ -2651,6 +2763,11 @@
 };
 
 #include "t8112-peripherals.dtsi"
+
+/* Event-log interrupt group (apple_soc_edac). */
+&m2_event_log_handler {
+	status = "okay";
+};
 
 /* Both JPEG encoders are SoC blocks with no board wiring. */
 &m2_dart_jpeg0 {

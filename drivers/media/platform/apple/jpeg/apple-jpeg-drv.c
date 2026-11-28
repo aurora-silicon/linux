@@ -2,7 +2,8 @@
 /*
  * Apple Silicon JPEG encoder, V4L2 memory-to-memory.
  *
- * Takes full-range YUV in one buffer (NV12 for 4:2:0, NV16 for 4:2:2) and
+ * Takes full-range YUV in one buffer (NV12 for 4:2:0, NV16 for 4:2:2; NV24
+ * for 4:4:4 and GREY where the engine's job layout has them) and
  * produces baseline JPEG with the standard Huffman tables. One job runs at
  * a time; the engine is reset before each job and the completion interrupt
  * ends it. Register layout: see apple-jpeg-hw.h.
@@ -30,6 +31,7 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "../apple-video-nr.h"
 #include "apple-jpeg-hw.h"
 
 #define AJ_NAME			"apple-jpeg"
@@ -42,6 +44,7 @@ struct apple_jpeg {
 	void __iomem *regs;
 	const struct apple_jpeg_variant *variant;
 	struct dev_pm_domain_list *pd_list;
+	u32 stream;		/* DART stream: picks the DMA identifiers */
 	struct mutex lock;	/* serialises ioctls and queue state */
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
@@ -52,6 +55,7 @@ struct apple_jpeg {
 	struct apple_jpeg_ctx *active;
 	bool broken;
 	u32 status, int_status, bytes;
+	unsigned long deadline;	/* when the active job times out, in jiffies */
 	struct delayed_work watchdog;
 	struct apple_jpeg_write writes[APPLE_JPEG_MAX_WRITES];
 };
@@ -120,6 +124,12 @@ static int aj_reset(struct apple_jpeg *jpeg)
 		return ret;
 	aj_write(jpeg, AJ_RST_INTERVAL, 0);
 	aj_write(jpeg, AJ_MODE, AJ_MODE_IDLE);
+	n = apple_jpeg_dma_ids(jpeg->variant->layout, jpeg->stream, jpeg->writes,
+			       ARRAY_SIZE(jpeg->writes));
+	if (n < 0)
+		return n;
+	for (int i = 0; i < n; i++)
+		aj_write(jpeg, jpeg->writes[i].offset, jpeg->writes[i].value);
 	return 0;
 }
 
@@ -206,7 +216,11 @@ static void aj_watchdog(struct work_struct *work)
 
 	spin_lock_irqsave(&jpeg->hw_lock, flags);
 	ctx = jpeg->active;
-	jpeg->active = NULL;
+	/* An expiry from an earlier job that was already running: not this job's. */
+	if (ctx && time_before(jiffies, jpeg->deadline))
+		ctx = NULL;
+	else
+		jpeg->active = NULL;
 	if (ctx) {
 		aj_write(jpeg, AJ_MAIN_RUN, 0);
 		aj_write(jpeg, AJ_IRQ_MASK, 0);
@@ -219,6 +233,21 @@ static void aj_watchdog(struct work_struct *work)
 	}
 }
 
+/* The raw formats, in apple_jpeg_subsampling order. */
+static const u32 aj_raw_fmts[] = {
+	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV16, V4L2_PIX_FMT_NV24, V4L2_PIX_FMT_GREY,
+};
+
+/* The subsampling of a raw format this engine takes; 4:2:0 for any other. */
+static enum apple_jpeg_subsampling aj_subsampling(const struct apple_jpeg *jpeg, u32 fourcc)
+{
+	for (unsigned int s = 0; s < ARRAY_SIZE(aj_raw_fmts); s++)
+		if (aj_raw_fmts[s] == fourcc &&
+		    apple_jpeg_has_subsampling(jpeg->variant->layout, s))
+			return s;
+	return AJ_SUBSAMPLING_420;
+}
+
 static void aj_device_run(void *priv)
 {
 	struct apple_jpeg_ctx *ctx = priv;
@@ -227,8 +256,8 @@ static void aj_device_run(void *priv)
 	struct apple_jpeg_layout layout;
 	struct apple_jpeg_job job;
 	unsigned long flags;
+	enum apple_jpeg_subsampling ss;
 	dma_addr_t y;
-	bool is422;
 	int n, ret;
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
@@ -241,16 +270,17 @@ static void aj_device_run(void *priv)
 	}
 
 	y = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
-	is422 = ctx->src.pixelformat == V4L2_PIX_FMT_NV16;
-	apple_jpeg_raw_layout(ctx->src.width, ctx->src.height, is422, &layout);
+	ss = aj_subsampling(jpeg, ctx->src.pixelformat);
+	apple_jpeg_raw_layout(ctx->src.width, ctx->src.height, ss, &layout);
 	job = (struct apple_jpeg_job){
 		.width = ctx->src.width,
 		.height = ctx->src.height,
-		.is422 = is422,
+		.subsampling = ss,
 		.luma_stride = layout.bytesperline,
-		.chroma_stride = layout.bytesperline,
+		.chroma_stride = layout.chroma_stride,
 		.luma = y,
-		.chroma = y + layout.chroma_offset,
+		/* GREY has no chroma plane: point plane 1 at the luma. */
+		.chroma = ss == AJ_SUBSAMPLING_GREY ? y : y + layout.chroma_offset,
 		/* The engine's single input bound: the end of the negotiated surface. */
 		.input_end = y + layout.sizeimage - 1,
 		.output = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0),
@@ -276,12 +306,19 @@ static void aj_device_run(void *priv)
 		return;
 	}
 	jpeg->active = ctx;
+	/*
+	 * Arm the watchdog before the start command, so that the completion
+	 * cannot precede it, and give this job its full timeout even if an
+	 * earlier job's expiry is still pending.
+	 */
+	jpeg->deadline = jiffies + msecs_to_jiffies(AJ_JOB_TIMEOUT_MS);
+	mod_delayed_work(system_percpu_wq, &jpeg->watchdog,
+			 msecs_to_jiffies(AJ_JOB_TIMEOUT_MS));
 	/* Buffers must be visible before the start command, the last write. */
 	dma_wmb();
 	for (int i = 0; i < n; i++)
 		writel(jpeg->writes[i].value, jpeg->regs + jpeg->writes[i].offset);
 	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
-	schedule_delayed_work(&jpeg->watchdog, msecs_to_jiffies(AJ_JOB_TIMEOUT_MS));
 }
 
 static const struct v4l2_m2m_ops aj_m2m_ops = {
@@ -290,16 +327,43 @@ static const struct v4l2_m2m_ops aj_m2m_ops = {
 
 /* ---- formats ---------------------------------------------------------- */
 
-/* Raw input: Y rows then interleaved CbCr rows in one buffer, full range. */
-static void aj_fill_raw(struct v4l2_pix_format_mplane *pix)
+/*
+ * The engine encodes the samples as they arrive: it converts neither range
+ * nor matrix, so the colorimetry of the raw input is the client's to state,
+ * as for any stateful encoder, and CAPTURE reports the same. A client that
+ * gives none gets what JPEG itself carries, full-range BT.601. Refusing
+ * every other description makes clients fail: GStreamer's v4l2jpegenc
+ * passes the camera's colorimetry through and gives up when S_FMT returns
+ * another one.
+ */
+static void aj_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
 {
-	bool is422 = pix->pixelformat == V4L2_PIX_FMT_NV16;
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT ||
+	    pix->colorspace > V4L2_COLORSPACE_DCI_P3) {
+		pix->colorspace = V4L2_COLORSPACE_SRGB;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		pix->xfer_func = V4L2_XFER_FUNC_SRGB;
+		return;
+	}
+	if (pix->ycbcr_enc > V4L2_YCBCR_ENC_SMPTE240M)
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	if (pix->quantization > V4L2_QUANTIZATION_LIM_RANGE)
+		pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+	if (pix->xfer_func > V4L2_XFER_FUNC_SMPTE2084)
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+}
+
+/* Raw input: Y rows then interleaved CbCr rows in one buffer. */
+static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mplane *pix)
+{
+	enum apple_jpeg_subsampling ss = aj_subsampling(jpeg, pix->pixelformat);
 	u32 w = clamp_t(u32, ALIGN(pix->width, 2), AJ_MIN_SIZE, AJ_MAX_SIZE);
 	u32 h = clamp_t(u32, pix->height, AJ_MIN_SIZE, AJ_MAX_SIZE);
 	struct apple_jpeg_layout layout;
 
-	apple_jpeg_raw_layout(w, h, is422, &layout);
-	pix->pixelformat = is422 ? V4L2_PIX_FMT_NV16 : V4L2_PIX_FMT_NV12;
+	apple_jpeg_raw_layout(w, h, ss, &layout);
+	pix->pixelformat = aj_raw_fmts[ss];
 	pix->width = w;
 	pix->height = h;
 	pix->field = V4L2_FIELD_NONE;
@@ -310,11 +374,7 @@ static void aj_fill_raw(struct v4l2_pix_format_mplane *pix)
 	/* Chroma follows the visible luma rows; the tail covers the MCU rows. */
 	pix->plane_fmt[0].bytesperline = layout.bytesperline;
 	pix->plane_fmt[0].sizeimage = layout.sizeimage;
-	/* JPEG carries full-range BT.601; the engine does no range conversion. */
-	pix->colorspace = V4L2_COLORSPACE_SRGB;
-	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
-	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
-	pix->xfer_func = V4L2_XFER_FUNC_SRGB;
+	aj_fill_colorimetry(pix);
 }
 
 /*
@@ -341,12 +401,18 @@ static int aj_querycap(struct file *file, void *priv, struct v4l2_capability *ca
 
 static int aj_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	static const u32 fmts[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV16 };
+	const struct apple_jpeg *jpeg = aj_file_to_ctx(file)->jpeg;
+	unsigned int n = 0;
 
-	if (f->index >= ARRAY_SIZE(fmts))
-		return -EINVAL;
-	f->pixelformat = fmts[f->index];
-	return 0;
+	for (unsigned int s = 0; s < ARRAY_SIZE(aj_raw_fmts); s++) {
+		if (!apple_jpeg_has_subsampling(jpeg->variant->layout, s))
+			continue;
+		if (n++ == f->index) {
+			f->pixelformat = aj_raw_fmts[s];
+			return 0;
+		}
+	}
+	return -EINVAL;
 }
 
 static int aj_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
@@ -360,9 +426,11 @@ static int aj_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f
 
 static int aj_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
-	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_JPEG &&
-			  fs->pixel_format != V4L2_PIX_FMT_NV12 &&
-			  fs->pixel_format != V4L2_PIX_FMT_NV16))
+	const struct apple_jpeg *jpeg = aj_file_to_ctx(file)->jpeg;
+	bool raw = aj_subsampling(jpeg, fs->pixel_format) != AJ_SUBSAMPLING_420 ||
+		   fs->pixel_format == V4L2_PIX_FMT_NV12;
+
+	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_JPEG && !raw))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
@@ -385,7 +453,7 @@ static int aj_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 static int aj_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	aj_fill_raw(&f->fmt.pix_mp);
+	aj_fill_raw(aj_file_to_ctx(file)->jpeg, &f->fmt.pix_mp);
 	return 0;
 }
 
@@ -403,7 +471,7 @@ static int aj_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	aj_fill_raw(&f->fmt.pix_mp);
+	aj_fill_raw(ctx->jpeg, &f->fmt.pix_mp);
 	ctx->src = f->fmt.pix_mp;
 	aj_fill_coded(&ctx->dst, &ctx->src, ctx->dst_keep);
 	return 0;
@@ -633,7 +701,7 @@ static int aj_open(struct file *file)
 	ctx->src.width = 1920;
 	ctx->src.height = 1080;
 	ctx->src.pixelformat = V4L2_PIX_FMT_NV12;
-	aj_fill_raw(&ctx->src);
+	aj_fill_raw(jpeg, &ctx->src);
 	aj_fill_coded(&ctx->dst, &ctx->src, 0);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 
@@ -777,6 +845,18 @@ static int aj_probe(struct platform_device *pdev)
 
 	if (!device_iommu_mapped(dev))
 		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
+	if (jpeg->variant->layout->num_dma_ids) {
+		struct of_phandle_args args;
+
+		ret = of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0,
+						 &args);
+		if (ret)
+			return ret;
+		of_node_put(args.np);
+		if (args.args_count != 1)
+			return -EINVAL;
+		jpeg->stream = args.args[0];
+	}
 	/*
 	 * A second power domain, "perf", is the SoC performance request the
 	 * engine needs for full speed; attach both with runtime PM links so it
@@ -844,7 +924,7 @@ static int aj_probe(struct platform_device *pdev)
 	vdev->vfl_dir = VFL_DIR_M2M;
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
 	video_set_drvdata(vdev, jpeg);
-	return video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	return video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 }
 
 static void aj_remove(struct platform_device *pdev)
@@ -857,7 +937,15 @@ static void aj_remove(struct platform_device *pdev)
 static const struct of_device_id aj_of_match[] = {
 	{ .compatible = "apple,t6000-jpeg", .data = &apple_jpeg_t6000 },
 	{ .compatible = "apple,t8112-jpeg", .data = &apple_jpeg_t8112 },
+	{ .compatible = "apple,t8122-jpeg", .data = &apple_jpeg_t8122 },
+	{ .compatible = "apple,t6030-jpeg", .data = &apple_jpeg_t8122 },
+	{ .compatible = "apple,t6031-jpeg", .data = &apple_jpeg_t8122 },
+	{ .compatible = "apple,t6032-jpeg", .data = &apple_jpeg_t8122 },
 	{ .compatible = "apple,t6041-jpeg", .data = &apple_jpeg_t6041 },
+	{ .compatible = "apple,t8132-jpeg", .data = &apple_jpeg_t6041 },
+	{ .compatible = "apple,t6050-jpeg", .data = &apple_jpeg_t6050 },
+	/* T6050's revision, reset image and job programming (traced on a J815). */
+	{ .compatible = "apple,t8142-jpeg", .data = &apple_jpeg_t6050 },
 	{ .compatible = "apple,t8140-jpeg", .data = &apple_jpeg_t8140 },
 	{ }
 };

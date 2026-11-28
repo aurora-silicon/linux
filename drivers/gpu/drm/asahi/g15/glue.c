@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * G15 (T6030/T6031, M3 Pro/Max) helpers that have no Rust bindings: static inlines,
- * macros and THIS_MODULE. Built only with CONFIG_DRM_ASAHI_G15.
+ * G15 (T6030/T6031, M3 Pro/Max) helpers that have no Rust bindings: static inlines
+ * and macros. The module pin is retain.c's. Built only with CONFIG_DRM_ASAHI_G15.
  */
 #include <crypto/sha2.h>
 #include <linux/device.h>
@@ -26,14 +26,9 @@ bool asahi_g15_board(void);
 bool asahi_g15_machine(const char *compatible);
 void asahi_g15_hold_power(struct device *dev);
 void asahi_g15_release_power(struct device *dev);
-bool asahi_g15_module_try_get(void);
-void asahi_g15_module_put(void);
 void asahi_g15_reprobe(void);
 void asahi_g15_report_loader_gpu(void);
 int asahi_g15_adt_phram(u64 *start, u64 *size);
-bool asahi_g15_ram_disjoint(u64 start, u64 size);
-bool asahi_g15_ram_within(u64 start, u64 size);
-unsigned int asahi_g15_memory_mode(u64 start, u64 size);
 void __iomem *asahi_g15_ioremap_wc(u64 start, size_t size);
 bool asahi_g15_dma_coherent(struct device *dev);
 int asahi_g15_pmp_prepare(struct device *dev);
@@ -248,22 +243,6 @@ void asahi_g15_release_power(struct device *dev)
 }
 
 /*
- * Pin this module until reboot, unless its removal has begun: a deferred or
- * asynchronous probe can run after an ordinary rmmod has passed its reference
- * check, which __module_get() would not stop.
- */
-bool asahi_g15_module_try_get(void)
-{
-	return try_module_get(THIS_MODULE);
-}
-
-/* Drop a reference asahi_g15_module_try_get() took. */
-void asahi_g15_module_put(void)
-{
-	module_put(THIS_MODULE);
-}
-
-/*
  * The boot loader's phram "adt" export: the first /reserved-memory child
  * compatible with "phram" and labelled "adt".
  */
@@ -293,13 +272,6 @@ int asahi_g15_adt_phram(u64 *start, u64 *size)
 	return 0;
 }
 
-/* The range is disjoint from System RAM (ADT region admission). */
-bool asahi_g15_ram_disjoint(u64 start, u64 size)
-{
-	return region_intersects(start, size, IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE) ==
-	       REGION_DISJOINT;
-}
-
 /*
  * Whether DMA mappings of the device skip cache maintenance. The G15 firmware
  * objects rely on the DMA mapping cleaning their pages to the point of
@@ -308,42 +280,6 @@ bool asahi_g15_ram_disjoint(u64 start, u64 size)
 bool asahi_g15_dma_coherent(struct device *dev)
 {
 	return dev_is_dma_coherent(dev);
-}
-
-/*
- * Every page must be valid, System RAM and still reserved from the allocator.
- * REGION_INTERSECTS alone also accepts RAM mixed with undefined memory holes.
- */
-bool asahi_g15_ram_within(u64 start, u64 size)
-{
-	u64 end, pa;
-
-	if (!size || !IS_ALIGNED(start, PAGE_SIZE) ||
-	    !IS_ALIGNED(size, PAGE_SIZE) || check_add_overflow(start, size, &end))
-		return false;
-	for (pa = start; pa < end; pa += PAGE_SIZE) {
-		unsigned long pfn = PHYS_PFN(pa);
-
-		if (!pfn_valid(pfn) || !page_is_ram(pfn) ||
-		    !PageReserved(pfn_to_page(pfn)))
-			return false;
-	}
-	return true;
-}
-
-/* One classification for every adopted-UAT and firmware-region CPU mapping. */
-unsigned int asahi_g15_memory_mode(u64 start, u64 size)
-{
-	u64 end;
-
-	if (!size || !IS_ALIGNED(start, PAGE_SIZE) ||
-	    !IS_ALIGNED(size, PAGE_SIZE) || check_add_overflow(start, size, &end))
-		return 0;
-	if (asahi_g15_ram_within(start, size))
-		return MEMREMAP_WB;
-	if (asahi_g15_ram_disjoint(start, size))
-		return MEMREMAP_WC;
-	return 0;
 }
 
 /* The inherited RTKit buffer inside firmware DATA. */

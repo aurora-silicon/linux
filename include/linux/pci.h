@@ -676,6 +676,8 @@ struct pci_host_bridge {
 	 * Immutable after probing; driver-coordinated resets remain permitted.
 	 */
 	unsigned int	reset_sensitive:1;
+	/* Keep firmware-assigned bus numbers on this host bridge hierarchy. */
+	unsigned int	no_reassign_bus:1;
 
 	/* Resource alignment requirements */
 	resource_size_t (*align_resource)(struct pci_dev *dev,
@@ -1559,6 +1561,7 @@ void set_pcie_hotplug_bridge(struct pci_dev *pdev);
 /* Functions for PCI Hotplug drivers to use */
 unsigned int pci_rescan_bus(struct pci_bus *bus);
 void pci_lock_rescan_remove(void);
+bool pci_trylock_rescan_remove(void);
 void pci_unlock_rescan_remove(void);
 
 /* Vital Product Data routines */

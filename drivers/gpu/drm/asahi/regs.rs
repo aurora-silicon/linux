@@ -80,6 +80,7 @@ const G17_BRIDGE_ENABLE: u32 = 0x1; // BIT(0)
 /// G17 dynamic power gating control. Clearing these bits enables gating of idle GPU cores.
 const G17_GATING_CONTROL: usize = 0xd06030;
 const G17_GATING_DISABLE: u32 = 0x6; // BIT(1) | BIT(2)
+const G17_GATING_HOLD: u32 = 0x4; // BIT(2)
 
 /// These performance selectors must be sampled before firmware can gate the core registers.
 const G17_PERF_CONTROL: usize = 0xe0141c;
@@ -281,6 +282,37 @@ impl CpuControl {
             }
         }
     }
+
+    /// The provider, for a system sleep's last step to stop the CPU with interrupts off.
+    pub(crate) fn as_raw(&self) -> *mut bindings::apple_mbox {
+        self.mbox
+    }
+
+    /// Settles the provider's books for a CPU that a system sleep's last step stopped.
+    pub(crate) fn stopped_elsewhere(&self) {
+        // SAFETY: The constructor established the live, role-checked provider.
+        let result = to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox) });
+        if let Err(error) = result {
+            if error != ENODEV {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "Could not settle a stopped GPU coprocessor: {:?}\n",
+                    error
+                );
+            }
+        }
+    }
+
+    /// The CPU's control and status words.
+    pub(crate) fn state(&self) -> Result<(u32, u32)> {
+        let (mut control, mut status) = (0, 0);
+        // SAFETY: The constructor established the live, role-checked provider, and both pointers
+        // are writable.
+        to_result(unsafe {
+            bindings::apple_mbox_ascwrap_v6_get_cpu_state(self.mbox, &mut control, &mut status)
+        })?;
+        Ok((control, status))
+    }
 }
 
 /// Device resources for this GPU instance.
@@ -315,6 +347,13 @@ impl Resources<'_> {
             .relaxed()
             .try_read64(OFF)
             .expect("64-bit read failed!")
+    }
+
+    /// The G14 Fender operating-point word: requested index in bits 3:0, request pending in
+    /// bit 4. Sampled while the firmware holds the GPU powered.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn operating_point(&self) -> u32 {
+        self.sgx_read32::<0xd01000>()
     }
 
     /// Initialize the MMIO registers for the GPU.
@@ -447,6 +486,16 @@ impl Resources<'_> {
             core_masks,
             core_masks_packed,
         })
+    }
+
+    /// The MMU fault status registers of this GPU core: the status word, the address register
+    /// (`None` where the address is part of the status word) and whether it uses the G14X layout.
+    pub(crate) fn fault_registers(cfg: &'static hw::HwConfig) -> (usize, Option<usize>, bool) {
+        if cfg.gpu_core as u32 >= hw::GpuCore::G14S as u32 {
+            (FAULT_INFO_G14X, Some(FAULT_ADDR_G14X), true)
+        } else {
+            (FAULT_INFO, None, false)
+        }
     }
 
     /// Get the fault information from the MMU status register, if one occurred.
@@ -623,6 +672,80 @@ impl G17Resources {
             sgx.try_write64(value, offset)?;
         }
         Ok(true)
+    }
+
+    /// Writes an M5 host command-port transaction to the SGX register block.
+    /// Only the first and last writes carry the write barrier of an ordered
+    /// MMIO write; interior writes to the same non-posted register block stay
+    /// in program order without stalling on intermediate GPU round trips.
+    fn write_m5_submission(
+        sgx: &IoMem<'_, SGX_SIZE>,
+        submission: &crate::g17::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let sgx = sgx.as_view();
+        let writes = submission.writes();
+        for (index, &(offset, value)) in writes.iter().enumerate() {
+            if index != 0 && index + 1 != writes.len() {
+                sgx.relaxed().try_write64(value, offset)?;
+            } else {
+                sgx.try_write64(value, offset)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes through the M5 host command port, including the kick that
+    /// makes an idle queue runnable. Core activity is not a prerequisite.
+    pub(crate) fn submit_m5_work(
+        &self,
+        submission: &crate::g17::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        Self::write_m5_submission(&*sgx, submission)
+    }
+
+    /// [`Self::submit_m5_work`] with core gating held off across the transaction, reading the
+    /// control back after each change, as macOS submits every M5 compute kick (hv2, hv12): the
+    /// advance then lands on cores that cannot be gated under it, and the doorbell that follows
+    /// finds it.
+    pub(crate) fn submit_m5_work_held(
+        &self,
+        submission: &crate::g17::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let view = (&*sgx).as_view();
+        let gating = view.try_read32(G17_GATING_CONTROL)?;
+        view.try_write32(gating | G17_GATING_HOLD, G17_GATING_CONTROL)?;
+        view.try_read32(G17_GATING_CONTROL)?;
+        let result = Self::write_m5_submission(&*sgx, submission);
+        let gating = view.try_read32(G17_GATING_CONTROL)?;
+        view.try_write32(gating & !G17_GATING_HOLD, G17_GATING_CONTROL)?;
+        view.try_read32(G17_GATING_CONTROL)?;
+        result
+    }
+
+    /// The M5 fault window, read for recovery evidence: the fault status, the MMU fault status
+    /// and address, and three further fault words. The selector is observed, never changed.
+    pub(crate) fn m5_fault_registers(&self) -> Result<[u64; 6]> {
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = (&*sgx).as_view();
+        if sgx.relaxed().read32(G17_HOST_IRQ_SUMMARY) & G17_HOST_POWERED == 0 {
+            return Err(EAGAIN);
+        }
+        Ok([
+            sgx.try_read64(0xd800)?,
+            sgx.try_read64(0xd8c0)?,
+            sgx.try_read64(0xd8c8)?,
+            sgx.try_read64(0xc078)?,
+            sgx.try_read64(0xc008)?,
+            sgx.try_read64(0xc028)?,
+        ])
     }
 
     /// Registers a queue KSM slot through the firmware mailbox.
@@ -819,13 +942,48 @@ impl G17Resources {
         Ok(())
     }
 
-    /// Enable dynamic power gating of idle G17 GPU cores. The firmware expects this before it is
-    /// initialized.
+    /// Sets bit 0 of the firmware start control, which reads 0x30000 or 0x30001 until then.
+    /// macOS writes it at platform init, long before the GPU's power-on and its coprocessors.
+    pub(crate) fn set_m5_start_control(&self) -> Result {
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = (&*sgx).as_view();
+        let value = sgx.try_read32(0xe90000)?;
+        if value != 0x30000 && value != 0x30001 {
+            return Err(EIO);
+        }
+        sgx.try_write32(value | 1, 0xe90000)
+    }
+
+    /// Prepares the GPU for the M5 firmware: the start control, then dynamic core power gating.
+    pub(crate) fn prepare_m5_firmware(&self) -> Result {
+        self.set_m5_start_control()?;
+        self.enable_g17_gating()
+    }
+
     pub(crate) fn enable_g17_gating(&self) -> Result {
         let sgx = self.sgx.try_access().ok_or(ENODEV)?;
         let sgx = (&*sgx).as_view();
         let val = sgx.try_read32(G17_GATING_CONTROL)?;
         sgx.try_write32(val & !G17_GATING_DISABLE, G17_GATING_CONTROL)
+    }
+
+    /// Hold part of the gating off, for a domain about to go off. The firmware must be idle.
+    pub(crate) fn hold_g17_gating(&self) -> Result {
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = (&*sgx).as_view();
+        let val = sgx.try_read32(G17_GATING_CONTROL)?;
+        sgx.try_write32(val | G17_GATING_HOLD, G17_GATING_CONTROL)
+    }
+
+    /// Both bridge words and the gating word.
+    pub(crate) fn g17_fabric_words(&self) -> Result<[u32; 3]> {
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = (&*sgx).as_view();
+        Ok([
+            sgx.try_read32(G17_BRIDGE_CONTROL[0])?,
+            sgx.try_read32(G17_BRIDGE_CONTROL[1])?,
+            sgx.try_read32(G17_GATING_CONTROL)?,
+        ])
     }
 }
 

@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* Disabled resource descriptions for T6000. */
+/* Additional T6000 hardware resources. Keep unqualified blocks disabled. */
 
 &{/soc} {
-	ane0_dma: dma-controller@285804000 {
+	ane0_dma: dma@285804000 {
 		compatible = "apple,t6000-ane-dma", "apple,ane-dma";
 		reg = <0x2 0x85804000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
 	};
 
 	aic_timebase: timer@28e148000 {
 		compatible = "apple,t6000-aic-timebase", "apple,aic-timebase";
 		reg = <0x2 0x8e148000 0x0 0x1000>;
-		status = "disabled";
 	};
 
 	dwi: bus-controller@28e208000 {
@@ -23,21 +21,18 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 22 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dwi>;
-		status = "disabled";
 	};
 
-	dockchannel_uart: fifo@29250c000 {
-		compatible = "apple,t6000-dockchannel", "apple,dockchannel";
-		reg = <0x2 0x9250c000 0x0 0x18>;
+	/* The DebugUSB DockChannel serial channel; RX is drained in software. */
+	dockchannel_uart: serial@29252c000 {
+		compatible = "apple,t6000-dockchannel-uart", "apple,dockchannel-uart";
+		reg = <0x2 0x9252c000 0x0 0x4000>,
+		      <0x2 0x92528000 0x0 0x4000>,
+		      <0x2 0x9250c000 0x0 0x18>;
+		reg-names = "data", "config", "irq";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
-		reg-names = "irq";
-		ranges = <0 0x2 0x92528000 0x10004>;
-		#address-cells = <1>;
-		#size-cells = <1>;
-		interrupt-controller;
-		#interrupt-cells = <2>;
-		status = "disabled";
+		apple,sw-drain;
 	};
 
 	apr0: video-codec@311000000 {
@@ -70,7 +65,6 @@
 		interrupts = <AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart_0 1>, <&sio_dart_1 1>;
-		status = "disabled";
 	};
 
 	jpeg0: jpeg@409000000 {
@@ -78,7 +72,11 @@
 		reg = <0x4 0x09000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1076 IRQ_TYPE_LEVEL_HIGH>;
+#ifdef APPLE_USE_PMP
+		power-domains = <&pmp_report_jpg>;
+#else
 		power-domains = <&ps_jpg>;
+#endif
 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
 		iommus = <&jpeg0_dart 0>;
 		status = "disabled";
@@ -99,7 +97,11 @@
 		reg = <0x4 0x09008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1081 IRQ_TYPE_LEVEL_HIGH>;
+#ifdef APPLE_USE_PMP
+		power-domains = <&pmp_report_jpg>;
+#else
 		power-domains = <&ps_jpg>;
+#endif
 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
 		iommus = <&jpeg1_dart 0>;
 		status = "disabled";
@@ -127,7 +129,6 @@
 		clocks = <&peripheral_clocks 356>;
 		iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
 		resets = <&ps_msr0>;
-		status = "disabled";
 	};
 
 	scaler0_dart: iommu@40b200000 {
@@ -137,17 +138,15 @@
 		interrupts = <AIC_IRQ 0 1086 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr0>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
-	ave0_dma: dma-controller@40d020000 {
+	ave0_dma: dma@40d020000 {
 		compatible = "apple,t6000-ave-dma", "apple,ave-dma";
 		reg = <0x4 0x0d020000 0x0 0x4000>,
 		      <0x4 0x0d044000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1028 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
-		status = "disabled";
 	};
 
 	atc0_dpin0: displayport@701e50000 {
@@ -155,7 +154,6 @@
 		reg = <0x7 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1306 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin1: displayport@701e58000 {
@@ -163,19 +161,6 @@
 		reg = <0x7 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1307 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	apciec0_piodma: dma-controller@722000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1199 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 15>;
-		status = "disabled";
 	};
 
 	atc1_dpin0: displayport@b01e50000 {
@@ -183,7 +168,6 @@
 		reg = <0xb 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1354 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin1: displayport@b01e58000 {
@@ -191,19 +175,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1355 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1216 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 15>;
-		status = "disabled";
 	};
 
 	atc2_dpin0: displayport@f01e50000 {
@@ -211,7 +182,6 @@
 		reg = <0xf 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1402 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin1: displayport@f01e58000 {
@@ -219,19 +189,6 @@
 		reg = <0xf 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1403 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1233 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart 15>;
-		status = "disabled";
 	};
 };
 
@@ -243,7 +200,6 @@
 		      <0x2 0x01000000 0x0 0x1000000>,
 		      <0x2 0x02000000 0x0 0x1000000>,
 		      <0x2 0x03000000 0x0 0x1000000>;
-		status = "disabled";
 	};
 
 	soc_events: event-log@28e080000 {
@@ -451,7 +407,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1128 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm1>;
-		status = "disabled";
 	};
 };
 

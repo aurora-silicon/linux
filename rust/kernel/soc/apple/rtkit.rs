@@ -225,6 +225,7 @@ impl<T: Operations> RtKit<T> {
         syslog_is_debug: None,
         crashed: Some(crashed_callback::<T>),
         recv_message: Some(recv_message_callback::<T>),
+        recv_message_timed: None,
         recv_message_early: Some(recv_message_early_callback::<T>),
         shmem_setup: if T::HAS_SHMEM_ALLOC || T::HAS_SHMEM_MAP {
             Some(shmem_setup_callback::<T>)
@@ -367,10 +368,31 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_wake(self.rtk) })
     }
 
+    /// Starts a coprocessor whose firmware may acknowledge IOP power on by itself once it has
+    /// reported in: takes that acknowledgment if it comes within `self_ack_ms`, and asks for IOP
+    /// power as [`Self::wake`] does otherwise.
+    pub fn boot_or_wake(self: Pin<&mut Self>, self_ack_ms: u32) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_boot_or_wake(self.rtk, self_ack_ms) })
+    }
+
     /// Waits for the RTKit coprocessor to finish booting.
     pub fn boot(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
         to_result(unsafe { bindings::apple_rtkit_boot(self.rtk) })
+    }
+
+    /// Asks the coprocessor to go idle, AP then IOP state, and waits for both acknowledgments.
+    pub fn idle(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_idle(self.rtk) })
+    }
+
+    /// Prepares for HELLO from firmware restarting warm, which keeps its buffers and rings. The
+    /// caller then sets the run bit and calls [`Self::boot`].
+    pub fn warm_restart(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_warm_restart(self.rtk) })
     }
 
     /// Starts a non-system endpoint.
@@ -385,6 +407,24 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe {
             bindings::apple_rtkit_send_message(self.rtk, endpoint, message, ptr::null_mut(), false)
         })
+    }
+
+    /// Returns whether the coprocessor is running (not crashed, IOP and AP power states on).
+    pub fn is_running(&self) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant. The call only reads state.
+        unsafe { bindings::apple_rtkit_is_running(self.rtk) }
+    }
+
+    /// Returns whether the coprocessor has reported a crash.
+    pub fn is_crashed(&self) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant. The call only reads state.
+        unsafe { bindings::apple_rtkit_is_crashed(self.rtk) }
+    }
+
+    /// Echoes the OSLOG counters the firmware sends, or drops them.
+    pub fn set_oslog_echo(&self, echo: bool) {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_set_oslog_echo(self.rtk, echo) };
     }
 
     /// Checks if an endpoint is present

@@ -4,6 +4,7 @@
 //! Larger targets replace only the objects that need more capacity. Every old
 //! backing keeps the exact commands that still reference it until retirement.
 
+use super::compact::PairObject;
 use super::compact_alias;
 use crate::g17::{
     fw::render::{RegisterPrograms, RenderPass},
@@ -35,10 +36,28 @@ const GTP_FIXED_SIZES: [usize; 4] = [0xc00, 0xa00, GTP6_SIZE, 0x80];
 const GTP_SLOTS: usize = 64;
 const GTP6_SIZE: usize = GTP_SLOTS
     * (((cfg::TVB_MAX_BLOCKS * cfg::TVB_BLOCK_SIZE).div_ceil(0x8000) + 0x17ff) / 24 * 8 + 8);
+/// Clustering metadata 2-4 (0x1c948, 0x1c888, 0x16c41/0x1ca40) on GPUs with more than two
+/// clusters, at the sizes the M2 Pro/Max path gives them (`hw/t602x.rs` clustering config).
+/// Metadata 1 (0x1c920) is sized per target there: [`META1_BLOCK_SIZE`] per block of tiles.
+///
+/// macOS 26.6.2 on the J616C spaces a clustered pass's metadata 2, 3 and 4 0x1180, 0x1400
+/// and 0x1600 apart: metadata 2 needs 0x1180, more than the M2 Pro/Max 0xc00.
+const GTP_MULTI_CLUSTER_SIZES: [usize; 3] = [0x1180, 0x280 * 16, 0x10 * 128];
+/// Floor for four-cluster metadata 1 (`0x1c920`, `gtp[7]`).
+///
+/// The M2 Pro/Max per-block formula yields 0x100 (32x32 utiles) or 0x180 (16x16) on a
+/// 3456x2234 Retina frame (Minecraft RD32) and 0x1100 on 10240x10240 (`point_size_10000`,
+/// 16x16 utiles). Because metadata 1 is the last sub-buffer in the TPC object, neither
+/// macOS's allocation size nor the hardware's written high-water mark was visible in the
+/// J616C 26.6.2 capture; keep a conservative 16 KiB floor until a capture or hardware
+/// high-water measurement shows the true upper bound.
+const META1_MIN_SIZE: usize = 0x4000;
+const META1_BLOCK_SIZE: usize = 0x44;
 
 /// Per-command geometry, independent of the capacity already allocated.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Layout {
+    pub(crate) tilemap_size: usize,
     pub(crate) layer_offset: usize,
     pub(crate) heap_offset: usize,
     pub(crate) used: usize,
@@ -49,6 +68,8 @@ pub(crate) struct Layout {
     gtp: [Option<usize>; 8],
     /// Bytes of the TPC object the command uses.
     tpc_end: usize,
+    /// The M5 tiler slices of the TPC object and their cluster controls.
+    m5: Option<(crate::g17::fw::m5::target::TargetSlices, [u64; 3])>,
 }
 impl Layout {
     pub(crate) fn new(
@@ -113,15 +134,38 @@ impl Layout {
         let mut gtp = [None; 8];
         let mut tpc_end = tpc_size;
         if programs == RegisterPrograms::V25G83 {
+            // The fixed sizes are the two-cluster M4 Pro's. With four clusters (M4 Max) clustered
+            // tiling outgrows them: the firmware then never starts a heavy render and kills it as
+            // no-progress (reason 0). Size them as the M2 Pro/Max path does.
+            let [meta2, meta3, meta4, meta1] = if clusters > 2 {
+                let meta1_blocks = aligned(tiles_x, 2)?
+                    .checked_mul(aligned(tiles_y, 4)?)
+                    .and_then(|v| v.checked_mul(utiles))
+                    .ok_or(EOVERFLOW)?
+                    .div_ceil(0x1980);
+                [
+                    GTP_MULTI_CLUSTER_SIZES[0],
+                    GTP_MULTI_CLUSTER_SIZES[1],
+                    // Partial renders need the larger size here too.
+                    GTP_MULTI_CLUSTER_SIZES[2].max(GTP6_SIZE),
+                    aligned(
+                        meta1_blocks.checked_mul(META1_BLOCK_SIZE).ok_or(EOVERFLOW)?,
+                        0x80,
+                    )?
+                    .max(META1_MIN_SIZE),
+                ]
+            } else {
+                GTP_FIXED_SIZES
+            };
             let sizes = [
                 tpc_size,
                 tilemap_size.checked_mul(64).ok_or(EOVERFLOW)?,
                 if layers > 1 { 0x4000 } else { 0 },
                 0,
-                GTP_FIXED_SIZES[0],
-                GTP_FIXED_SIZES[1],
-                GTP_FIXED_SIZES[2],
-                GTP_FIXED_SIZES[3],
+                meta2,
+                meta3,
+                meta4,
+                meta1,
             ];
             let mut position = 0;
             for ((offset, size), alignment) in gtp.iter_mut().zip(sizes).zip(GTP_ALIGNMENTS) {
@@ -134,6 +178,7 @@ impl Layout {
             tpc_end = position;
         }
         Ok(Self {
+            tilemap_size,
             layer_offset,
             heap_offset,
             used,
@@ -141,9 +186,34 @@ impl Layout {
             tvb_blocks,
             gtp,
             tpc_end,
+            m5: None,
         })
     }
+    pub(crate) fn with_m5_slices(mut self, pass: &RenderPass, clusters: u32, groups: u32,
+        segments: u32, parameter_bytes: usize) -> Result<Self> {
+        let slices = crate::g17::fw::m5::target::TargetSlices::new(
+            self.tilemap_size, self.tpc_size, pass.layers, groups, segments, parameter_bytes)
+            .ok_or(EINVAL)?;
+        // The last word is the part's minimum parameter-buffer size, whatever
+        // the group count.
+        let control = crate::g17::fw::m5::target::cluster_control(groups,
+            crate::g17::fw::m5::target::min_parameter_buffer_pages(clusters))
+            .ok_or(EINVAL)?;
+        self.m5 = Some((slices, control));
+        Ok(self)
+    }
+    pub(crate) fn is_m5(&self) -> bool { self.m5.is_some() }
+    fn check_capacity(&self, stride: usize) -> Result {
+        if self.m5.is_none() && stride > cfg::TARGET_RECORD_MAX {
+            return Err(ERANGE);
+        }
+        stride.checked_mul(DEPTH).ok_or(EOVERFLOW)?;
+        Ok(())
+    }
     pub(crate) fn tpc_capacity(&self) -> Result<usize> {
+        if let Some((slices, _)) = self.m5 {
+            return aligned(slices.bytes, mmu::UAT_PGSZ);
+        }
         // TPC_MAX bounds the tail-pointer cache itself. On 25G83 this object
         // also contains GTP sub-buffers, notably 64 times the tile map. Applying
         // the cache limit to their combined extent rejects valid large targets.
@@ -157,7 +227,8 @@ impl Layout {
         Ok(aligned(self.tpc_end, mmu::UAT_PGSZ)?.max(cfg::TPC_MIN))
     }
     pub(crate) fn record_stride(&self) -> Result<usize> {
-        Ok(aligned(self.used, mmu::UAT_PGSZ)?.max(cfg::TARGET_RECORD_MIN))
+        let bytes = aligned(self.used, mmu::UAT_PGSZ)?;
+        Ok(if self.m5.is_some() { bytes } else { bytes.max(cfg::TARGET_RECORD_MIN) })
     }
 }
 
@@ -167,10 +238,23 @@ struct Object {
     backing: KernelObject,
 }
 impl Object {
-    fn new(dev: &AsahiDrmDevice, vm: &mmu::Vm, size: usize) -> Result<Self> {
-        let backing = KernelObject::backing(dev, size, CpuMap::WriteCombined)?;
+    /// An object of `size` bytes, on M5 mapped in the client's compact window as `m5`.
+    fn new(dev: &AsahiDrmDevice, vm: &mmu::Vm, size: usize, m5: Option<PairObject>)
+        -> Result<Self> {
+        if let Some(object) = m5 {
+            object.check_room(vm, size, 1)?;
+        }
+        // An M5 target is sized by the client's pass: charge it to the client.
+        let backing = if m5.is_some() {
+            KernelObject::client_backing(dev, size, vm.memory_client())?
+        } else {
+            KernelObject::backing(dev, size, CpuMap::WriteCombined)?
+        };
         let prot = mmu::PROT_GPU_FW_SHARED_RW;
-        let mapping = compact_alias(&backing, vm, 0..size, cfg::TVB_PAGE, prot, mmu::UAT_PGSZ)?;
+        let mapping = match m5 {
+            Some(object) => object.map(&backing, vm, 0..size, prot)?,
+            None => compact_alias(&backing, vm, 0..size, cfg::TVB_PAGE, prot, mmu::UAT_PGSZ)?,
+        };
         Ok(Self {
             address: mapping.iova(),
             _mapping: mapping,
@@ -196,6 +280,7 @@ pub(crate) struct Target {
     stride: usize,
     slots: [Option<u64>; DEPTH],
     retired: KVec<Retired>,
+    m5: bool,
 }
 impl Target {
     /// Keep this allocation frame separate from the rest of the render graph.
@@ -203,11 +288,10 @@ impl Target {
     pub(crate) fn new(dev: &AsahiDrmDevice, vm: &mmu::Vm, layout: &Layout) -> Result<KBox<Self>> {
         let tpc = layout.tpc_capacity()?;
         let stride = layout.record_stride()?;
-        if stride > cfg::TARGET_RECORD_MAX {
-            return Err(ERANGE);
-        }
-        let records = Object::new(dev, vm, stride * DEPTH)?;
-        let tpc = Object::new(dev, vm, tpc)?;
+        layout.check_capacity(stride)?;
+        let m5 = layout.m5.is_some();
+        let records = Object::new(dev, vm, stride * DEPTH, m5.then_some(PairObject::Records))?;
+        let tpc = Object::new(dev, vm, tpc, m5.then_some(PairObject::Tpc))?;
         KBox::new(
             Self {
                 records,
@@ -215,6 +299,7 @@ impl Target {
                 stride,
                 slots: [None; DEPTH],
                 retired: KVec::new(),
+                m5,
             },
             GFP_KERNEL,
         )
@@ -222,6 +307,27 @@ impl Target {
     }
     pub(crate) fn tpc_va(&self) -> u64 {
         self.tpc.address
+    }
+
+    /// The M5 tiling words naming the TPC object's slices of `layout`.
+    pub(crate) fn m5_extra(&self, layout: &Layout)
+        -> Result<crate::g17::fw::m5::render_registers::TaExtra> {
+        if !self.m5 { return Err(EINVAL); }
+        let (slices, control) = layout.m5.ok_or(EINVAL)?;
+        if slices.bytes > self.tpc.backing.size() { return Err(ERANGE); }
+        let base = self.tpc.address.checked_sub(super::BlockGeometry::M5_COMPACT.start)
+            .ok_or(EINVAL)?;
+        let mut pointers = [0; 8];
+        for index in 0..8 {
+            if slices.sizes[index] != 0 {
+                pointers[index] = base.checked_add(slices.offsets[index] as u64).ok_or(EOVERFLOW)?;
+            }
+        }
+        Ok(crate::g17::fw::m5::render_registers::TaExtra {
+            gtp1: pointers[1], gtp2: pointers[2], gtp4: pointers[4], gtp5: pointers[5],
+            gtp6: pointers[6], gtp7: pointers[7], segment_control: control[0], segment_index: control[1],
+            min_free_tvb_pages: control[2], scs_bracket: 0, matrix_bracket: 0, j813: false,
+        })
     }
 
     /// GPU addresses of the tiler parameter sub-buffers of `layout` (25G83), zero for an empty
@@ -243,6 +349,7 @@ impl Target {
     /// not clear a previous large target's complete retained record capacity.
     pub(crate) fn prepare(&mut self, ordinal: u64, layout: &Layout) -> Result<Addresses> {
         let slot = ordinal as usize % DEPTH;
+        if self.m5 != layout.m5.is_some() { return Err(EINVAL); }
         if self.slots[slot].is_some_and(|owner| owner != ordinal) {
             return Err(EBUSY);
         }
@@ -285,15 +392,15 @@ impl Target {
     ) -> Result<bool> {
         let tpc = layout.tpc_capacity()?;
         let stride = layout.record_stride()?;
+        if self.m5 != layout.m5.is_some() { return Err(EINVAL); }
+        layout.check_capacity(stride)?;
         let mut grew = false;
         if tpc > self.tpc.backing.size() {
-            Self::replace(&mut self.retired, &mut self.tpc, dev, vm, tpc, owners)?;
+            Self::replace(&mut self.retired, &mut self.tpc, dev, vm, tpc, owners,
+                self.m5.then_some(PairObject::Tpc))?;
             grew = true;
         }
         if stride > self.stride {
-            if stride > cfg::TARGET_RECORD_MAX {
-                return Err(ERANGE);
-            }
             Self::replace(
                 &mut self.retired,
                 &mut self.records,
@@ -301,6 +408,7 @@ impl Target {
                 vm,
                 stride * DEPTH,
                 owners,
+                self.m5.then_some(PairObject::Records),
             )?;
             self.stride = stride;
             self.slots = [None; DEPTH];
@@ -315,12 +423,13 @@ impl Target {
         vm: &mmu::Vm,
         size: usize,
         owners: &[Option<u64>; DEPTH],
+        m5: Option<PairObject>,
     ) -> Result {
         let retain = owners.iter().any(Option::is_some);
         if retain {
             retired.reserve(1, GFP_KERNEL)?;
         }
-        let new = Object::new(dev, vm, size)?;
+        let new = Object::new(dev, vm, size, m5)?;
         let previous = core::mem::replace(old, new);
         if retain {
             super::append_reserved(
@@ -416,5 +525,29 @@ mod tests {
         layout.tpc_size = cfg::TPC_MAX + 1;
         layout.tpc_end = layout.tpc_size;
         assert_eq!(layout.tpc_capacity(), Err(ERANGE));
+    }
+
+    #[test]
+    fn four_cluster_v25g83_metadata_layout() {
+        let mut retina = pass(3456, 32);
+        retina.height = 2234;
+        for (target, utile) in [(retina, 32), (retina, 16), (pass(10240, 16), 16)] {
+            let mut p = target;
+            p.utile_width = utile;
+            p.utile_height = utile;
+            let layout = Layout::new(&p, 4, RegisterPrograms::V25G83).unwrap();
+            let gtp4 = layout.gtp[4].unwrap();
+            let gtp5 = layout.gtp[5].unwrap();
+            let gtp6 = layout.gtp[6].unwrap();
+            let gtp7 = layout.gtp[7].unwrap();
+            assert_eq!(gtp5 - gtp4, GTP_MULTI_CLUSTER_SIZES[0]);
+            assert!(gtp6 - gtp5 >= GTP_MULTI_CLUSTER_SIZES[1]);
+            assert!(gtp7 - gtp6 >= GTP_MULTI_CLUSTER_SIZES[2].max(GTP6_SIZE));
+            assert_eq!(layout.tpc_end - gtp7, META1_MIN_SIZE);
+        }
+        // Two-cluster V25G83 (M4 Pro) keeps its original fixed metadata sizes.
+        let two = Layout::new(&retina, 2, RegisterPrograms::V25G83).unwrap();
+        assert_eq!(two.gtp[5].unwrap() - two.gtp[4].unwrap(), GTP_FIXED_SIZES[0]);
+        assert_eq!(two.tpc_end - two.gtp[7].unwrap(), GTP_FIXED_SIZES[3]);
     }
 }

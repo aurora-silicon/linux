@@ -241,8 +241,19 @@ pub(crate) struct RenderPass {
     pub(crate) depth_bias_is_int: bool,
     /// At most four known primitives; sets the auxiliary framebuffer bit 0.
     pub(crate) few_primitives: bool,
+    /// Host-only: the render contains mesh shading (DRM_ASAHI_RENDER_MESH_OUTPUT).
+    pub(crate) mesh_output: bool,
     /// Host-only: the resolved barriers order the fragment kick, not the tiling kick.
     pub(crate) fragment_barriers: bool,
+    /// Host-only: the tiling kick waits on its own render and compute prefixes
+    /// (`Order::tiling_wait_through`), the fragment kick on the whole ones. M5 only.
+    pub(crate) stage_prefixes: bool,
+    /// Host-only: the render writes whole attachments: its tile stores reach no pixel
+    /// outside its own render area (hazard ordering). M5 only.
+    pub(crate) whole_attachments: bool,
+    /// A graphics program of the render writes external memory (buffer or image stores,
+    /// atomics); render-target outputs do not count. M5 only.
+    pub(crate) shader_writes_memory: bool,
     /// GPU address of the occlusion-query results, or zero.
     pub(crate) occlusion_query_va: u64,
     /// GPU address of the sampler heap, or zero.
@@ -326,6 +337,10 @@ pub(crate) struct RenderResources {
     pub(crate) deflake_va: u64,
     /// GPU address of the tiling status word.
     pub(crate) ta_status_va: u64,
+    /// The TA mesh rendering buffer word for mesh/object kicks: the context VA
+    /// of the queue's mesh rendering buffer in the low 48 bits and its
+    /// 64 KiB chunk count above. Zero leaves the register out of the program.
+    pub(crate) mesh_storage: u64,
     /// GPU address of the fragment status word, as seen by the pass's VM.
     pub(crate) fragment_status_va: u64,
     /// Firmware alias of the fragment status word.
@@ -334,6 +349,9 @@ pub(crate) struct RenderResources {
     pub(crate) aux_fb_va: u64,
     /// GPU address of the pass's start/end timestamp pair.
     pub(crate) timestamp_va: u64,
+    /// Firmware window addresses of the user's vertex and fragment start/end stamps
+    /// (the second pair at TA +0x90e and 3D +0x21a8), 0 for a stamp the firmware does not write.
+    pub(crate) timestamp_window: [u64; 4],
     /// Object IDs of the tiling stage.
     pub(crate) ta_ids: ObjectIds,
     /// Object IDs of the fragment stage.
@@ -370,6 +388,8 @@ pub(crate) struct RenderArgs<'a> {
     pub(crate) resources: &'a RenderResources,
     /// Submission ordinal of the render queue pair, from zero.
     pub(crate) ordinal: u64,
+    /// No earlier render of the queue pair is in flight at submit.
+    pub(crate) pair_idle: bool,
     /// Tiling stage.
     pub(crate) ta: RenderStage,
     /// Fragment stage.
@@ -378,6 +398,9 @@ pub(crate) struct RenderArgs<'a> {
     pub(crate) programs: RegisterPrograms,
     /// Device/build policy for registers 0x1c890 and 0x1c918 in V25G83-format arrays.
     pub(crate) ta_mode_1: bool,
+    /// Clusters of the GPU: above two, clustered tiling takes the segment words of
+    /// `fw::m5::target::cluster_control` instead of the two-cluster capture.
+    pub(crate) clusters: u32,
     /// Deflake-buffer layout of the GPU.
     pub(crate) deflake: Deflake,
 }
@@ -469,7 +492,11 @@ struct PassWords {
 
 impl PassWords {
     fn new(pass: &RenderPass) -> Result<Self> {
-        if pass.samples_log2 > SAMPLES_LOG2_MAX {
+        Self::with_sample_limit(pass, SAMPLES_LOG2_MAX)
+    }
+
+    fn with_sample_limit(pass: &RenderPass, max_samples_log2: u8) -> Result<Self> {
+        if pass.samples_log2 > max_samples_log2 {
             return Err(EINVAL);
         }
         let samples = 1u64 << pass.samples_log2;
@@ -673,6 +700,13 @@ const T6041_TA_MODE_1: u64 = 1;
 /// Pages the tiler keeps out of a partial render's segments: without them the pages a pass
 /// returns shrink to none and the tiler can't advance. Fifteen blocks, macOS's minimum heap.
 const MIN_FREE_TVB_PAGES: u64 = 0x3c;
+/// Free parameter-buffer pages (`0x1c9a8`) of a clustered V25G83 pass: `28 + 16 x clusters`
+/// (`0x3c` for two clusters on M4 Pro, `0x5c` for four clusters on M4 Max as macOS 26.6.2
+/// writes it, four pages less than M5's `32 + 16 x clusters`).
+const fn v25g83_clustered_free_pages(clusters: u32) -> u64 {
+    0x1c + 0x10 * clusters as u64
+}
+const _: () = assert!(v25g83_clustered_free_pages(2) == MIN_FREE_TVB_PAGES);
 
 /// The 25G83 tiling array: the A18 Pro's without 0x1748 and 0x1740 (and 0x17d9 unless the stage
 /// has SCS), with the tiler parameter sub-buffer registers and 0x10131 = 0x88, in the order the
@@ -724,10 +758,20 @@ fn ta_registers_25g83(
     push(find(0x1c880, 0)?);
     push(RegisterWrite::new(0x1c948, gtp(4)?));
     push(RegisterWrite::new(0x1c888, gtp(5)?));
-    let (segment_control, segment_index) = if args.ta_mode_1 {
-        (T6041_TA_MODE_1, 0)
-    } else {
-        (VDM_SEGMENT_CONTROL, VDM_SEGMENT_INDEX)
+    let multi = (!args.ta_mode_1 && args.clusters > 2)
+        .then(|| {
+            super::m5::target::cluster_control(
+                args.clusters,
+                v25g83_clustered_free_pages(args.clusters),
+            )
+        })
+        .flatten();
+    let (segment_control, segment_index, free_pages) = match (args.ta_mode_1, multi) {
+        (true, _) => (T6041_TA_MODE_1, 0, MIN_FREE_TVB_PAGES),
+        // Above two clusters (four-cluster M4 Max: 0x280540 / 4 / 0x5c): segment words from
+        // cluster_control() with the V25G83 free-page count (28 + 16 x clusters).
+        (false, Some([control, index, pages])) => (control, index, pages),
+        (false, None) => (VDM_SEGMENT_CONTROL, VDM_SEGMENT_INDEX, MIN_FREE_TVB_PAGES),
     };
     push(RegisterWrite::new(0x1c890, segment_control));
     push(RegisterWrite::new(0x1c918, segment_index));
@@ -737,7 +781,7 @@ fn ta_registers_25g83(
     push(RegisterWrite::new(0x1c9e0, gtp2));
     push(RegisterWrite::new(0x16c41, gtp6));
     push(RegisterWrite::new(0x1ca40, gtp6));
-    push(RegisterWrite::new(0x1c9a8, MIN_FREE_TVB_PAGES));
+    push(RegisterWrite::new(0x1c9a8, free_pages));
     push(RegisterWrite::new(0x1c920, gtp(7)?));
     for reg in [0x10151, 0x1c199, 0x1c1a1, 0x1c1a9, 0x1c1b1, 0x1c1b9, 0x1c8f8, 0x1c0b1, 0x1c850] {
         push(find(reg, 0)?);
@@ -998,6 +1042,97 @@ fn partial_load_registers(
     ]
 }
 
+/// The M5 render register storage, shared by its phases. Keep this in the caller's heap
+/// workspace when constructing descriptors.
+pub(crate) struct M5RegisterPrograms {
+    pub(crate) ta: [RegisterWrite; TA_REGISTERS],
+    pub(crate) fragment: [RegisterWrite; FRAGMENT_REGISTERS],
+    pub(crate) store: [RegisterWrite; PARTIAL_STORE_REGISTERS],
+    pub(crate) resume: [RegisterWrite; PARTIAL_RESUME_REGISTERS],
+    pub(crate) load: [RegisterWrite; PARTIAL_LOAD_REGISTERS],
+}
+// SAFETY: All members contain only integer register writes.
+unsafe impl Zeroable for M5RegisterPrograms {}
+impl M5RegisterPrograms {
+    /// M5 partial phases add only their own depth/stencil direction while
+    /// preserving the pass's existing operations and surface layout bits.
+    pub(crate) fn write_m5(&mut self, args: &RenderArgs<'_>) -> Result {
+        // The M5 forms of the shared lowering: the A18 Pro arrays without the SCS enable
+        // (the M5 adaptation brackets its own scratch and intersection words), the
+        // one-cluster deflake layout, and up to eight samples.
+        let none = super::render_rt::RayQueryStage {
+            intersection: super::compute::IntersectionTables::NONE,
+            scratch: super::compute::ScratchRequest::new(0)?,
+        };
+        let args = &RenderArgs {
+            programs: RegisterPrograms::G17P,
+            deflake: Deflake::ONE_CLUSTER,
+            ray_query: [none; 2],
+            ..*args
+        };
+        let g = Geometry::new(args.pass)?;
+        let w = PassWords::with_sample_limit(args.pass, 3)?;
+        without_scs_enable(&mut self.ta, &ta_registers(args, &g, &w)?, TA_SCS_ENABLE_INDEX)?;
+        without_scs_enable(
+            &mut self.fragment,
+            &fragment_registers(args, &g, &w),
+            FRAGMENT_SCS_ENABLE_INDEX,
+        )?;
+        self.store = partial_store_registers(args.pass, &w);
+        self.resume = partial_resume_registers(args.pass, &w);
+        self.load = partial_load_registers(args.pass, &w);
+        // The partial phases start from the pass's ZLS word with both directions of each
+        // present surface, as the M5 lowering always has.
+        let mut partial = args.pass.zls_control;
+        if args.pass.depth.va != 0 {
+            partial |= ZLS_LOAD_DEPTH | ZLS_STORE_DEPTH;
+        }
+        if args.pass.stencil.va != 0 {
+            partial |= ZLS_LOAD_STENCIL | ZLS_STORE_STENCIL;
+        }
+        for array in [&mut self.store[..], &mut self.resume[..], &mut self.load[..]] {
+            for register in array {
+                if register.reg == 0x15319 {
+                    register.value = partial;
+                }
+            }
+        }
+        const LOAD: u64 = (1 << 14) | (1 << 15);
+        const STORE: u64 = (1 << 18) | (1 << 19);
+        for register in &mut self.store {
+            if register.reg == 0x15319 {
+                register.value = (register.value & !LOAD) | (args.pass.zls_control & LOAD);
+            } else if register.reg == 0x10039
+                && (args.pass.depth.va != 0 || args.pass.stencil.va != 0)
+            {
+                // A partial store forces empty tiles when either stored ZLS
+                // address (depth or stencil) exists.
+                register.value |= TILE_CONFIG_PROCESS_EMPTY_TILES;
+            }
+        }
+        for register in &mut self.load {
+            if register.reg == 0x15319 {
+                register.value = (register.value & !STORE) | (args.pass.zls_control & STORE);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copies a lowered array without its SCS enable entry.
+fn without_scs_enable<const N: usize, const M: usize>(
+    out: &mut [RegisterWrite; N],
+    lowered: &[RegisterWrite; M],
+    index: usize,
+) -> Result {
+    if M != N + 1 || lowered.get(index).is_none_or(|write| write.reg != SCS_ENABLE) {
+        return Err(EINVAL);
+    }
+    out[..index].copy_from_slice(&lowered[..index]);
+    out[index..].copy_from_slice(&lowered[index + 1..]);
+    Ok(())
+}
+
 /// Tiling (TA) work descriptor (tag 0).
 #[repr(C, packed)]
 #[derive(Debug)]
@@ -1070,8 +1205,9 @@ pub(crate) struct TaDescriptor {
     pub(crate) unk_8be: u32,
     /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the
     /// same position. Set on every kick, the firmware also notifies the host of each pass's
-    /// tiling completion, which no retirement needs. The 25G83 firmware keeps it set on every
-    /// kick until this is measured there.
+    /// tiling completion, which no retirement needs. On 25G83 a render submitted to an idle
+    /// pair keeps it set: without the notification such a render completes later (render d1
+    /// +12%, two clients at depth 1 +18-24%), while queued renders gain 5-7% without it.
     pub(crate) first_kick: u32,
     /// Completion value of the tiling kick (see
     /// [`KickTimestamp::completion_value`]).
@@ -1112,6 +1248,8 @@ static_assert!(core::mem::offset_of!(TaDescriptor, predecessor_id) == 0x86e);
 static_assert!(core::mem::offset_of!(TaDescriptor, stamp_va) == 0x8a6);
 static_assert!(core::mem::offset_of!(TaDescriptor, completion) == 0x8c6);
 static_assert!(core::mem::offset_of!(TaDescriptor, timestamp_start_va) == 0x8fe);
+// The firmware-sampled vertex start/end pair (macOS fills it with timestamp-window addresses).
+static_assert!(core::mem::offset_of!(TaDescriptor, unk_90e) == 0x90e);
 static_assert!(core::mem::offset_of!(TaDescriptor, free_list_control_va) == 0x934);
 static_assert!(core::mem::offset_of!(TaDescriptor, status_va) == 0x945);
 
@@ -1170,19 +1308,21 @@ impl TaDescriptor {
         self.sampler_count = pass.sampler_count;
         self.sampler_max = sampler_max;
         // Asks the firmware to grow the heap. macOS keeps that for memoryless passes, which can't
-        // partial-render, and Honeykrisp has none. 26A428 keeps it: untested there.
+        // partial-render, and Borealis has none. 26A428 keeps it: untested there.
         self.unk_892 = u32::from(args.programs != RegisterPrograms::V25G83);
         self.stamp_va = args.ta.stamp_va;
         self.aux_stamp_va = args.ta.aux_stamp_va;
         self.stamp_value_2 = stamp_value;
         self.qid = args.ta.qid.into();
         self.first_kick = match args.programs == RegisterPrograms::V25G83 {
-            true => 1,
+            true => u32::from(args.ordinal == 0 || args.pair_idle),
             false => u32::from(args.ordinal == 0),
         };
         self.current_id = resources.ta_ids.current.into();
         self.ordinal = args.ordinal as u32;
         self.timestamp_start_va = resources.timestamp_va;
+        self.unk_90e[..8].copy_from_slice(&resources.timestamp_window[0].to_le_bytes());
+        self.unk_90e[8..16].copy_from_slice(&resources.timestamp_window[1].to_le_bytes());
         self.unk_932 = match args.programs == RegisterPrograms::V25G83 {
             true => TA_SLOT_INDEX_25G83 + u8::from(scs_register),
             false => Self::UNK_932,
@@ -1397,6 +1537,8 @@ static_assert!(core::mem::offset_of!(FragmentDescriptor, unk_2104) == 0x2104);
 static_assert!(core::mem::offset_of!(FragmentDescriptor, stamp_va) == 0x2140);
 static_assert!(core::mem::offset_of!(FragmentDescriptor, completion) == 0x2160);
 static_assert!(core::mem::offset_of!(FragmentDescriptor, timestamp_start_va) == 0x2198);
+// The firmware-sampled fragment start/end pair.
+static_assert!(core::mem::offset_of!(FragmentDescriptor, unk_21a8) == 0x21a8);
 static_assert!(core::mem::offset_of!(FragmentDescriptor, free_list_control_va) == 0x21ce);
 static_assert!(core::mem::offset_of!(FragmentDescriptor, status_va) == 0x21d7);
 static_assert!(core::mem::offset_of!(FragmentDescriptor, unk_222d) == 0x222d);
@@ -1545,6 +1687,8 @@ impl FragmentSlot {
         desc.ordinal = args.ordinal as u32;
         desc.timestamp_start_va = resources.timestamp_va;
         desc.timestamp_end_va = timestamp_end_va;
+        desc.unk_21a8[..8].copy_from_slice(&resources.timestamp_window[2].to_le_bytes());
+        desc.unk_21a8[8..16].copy_from_slice(&resources.timestamp_window[3].to_le_bytes());
         desc.unk_21cc = match args.programs == RegisterPrograms::V25G83 {
             true => FRAGMENT_SLOT_INDEX_25G83 + u8::from(args.ray_query[1].scratch.enabled()),
             false => Self::UNK_21CC,
@@ -1629,14 +1773,69 @@ mod ta_mode_tests {
         }
     }
 
+    /// The variants of the builds T6041 admits: 25F84, 40-core 25G83, 32-core 25G83, and 26B123.
+    fn t6041_variants() -> [&'static Variant; 4] {
+        let Firmware::Identified(builds) = crate::hw::t6041::CONFIG.firmware else {
+            panic!("T6041 must identify its loaded firmware");
+        };
+        assert_eq!(builds.len(), 5);
+        for (full, cut) in [(1, 2), (3, 4)] {
+            let (full, cut) = (builds[full].variant, builds[cut].variant);
+            assert_eq!(full.compute, cut.compute);
+            assert_eq!(full.programs, cut.programs);
+        }
+        assert_eq!(builds[3].variant.ta_mode_1, builds[4].variant.ta_mode_1);
+        [
+            builds[0].variant,
+            builds[1].variant,
+            builds[2].variant,
+            builds[3].variant,
+        ]
+    }
+
+    /// The TA mode of the non-clustered T6041 builds (25F84, 40-core 25G83, and 26B123).
+    fn t6041_ta_mode_1() -> bool {
+        let [f84, g83_40, _, b123] = t6041_variants();
+        assert_eq!(f84.ta_mode_1, g83_40.ta_mode_1);
+        assert_eq!(f84.ta_mode_1, b123.ta_mode_1);
+        f84.ta_mode_1
+    }
+
     #[test]
-    fn policy_is_local_to_the_admitted_t6041_build() {
-        let max = selected(&crate::hw::t6041::CONFIG.firmware);
+    fn policy_is_local_to_the_admitted_t6041_builds() {
+        let [f84, g83_40, g83_32, b123] = t6041_variants();
         let pro = selected(&crate::hw::t6040::CONFIG.firmware);
-        assert_eq!(max.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
-        assert!(max.split_firmware_area);
-        assert_eq!(max.programs, RegisterPrograms::V25G83);
-        assert!(max.ta_mode_1);
+        assert_eq!(f84.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
+        assert!(f84.split_firmware_area);
+        // 25G83 keeps the M4 Pro's queue and compute rules on the M4 Max.
+        for g83 in [g83_40, g83_32] {
+            assert_eq!(g83.compute, pro.compute);
+            assert_eq!(g83.split_firmware_area, pro.split_firmware_area);
+            assert_eq!(g83.opening_record, pro.opening_record);
+            assert_eq!(g83.qid_floor, pro.qid_floor);
+            assert_eq!(g83.registration, pro.registration);
+        }
+        // 26B123 runs 25F84's compute program with one firmware area.
+        assert_eq!(b123.compute, f84.compute);
+        assert!(!b123.split_firmware_area);
+        for max in [f84, g83_40, g83_32, b123] {
+            assert_eq!(max.programs, RegisterPrograms::V25G83);
+        }
+        // 25F84 and 40-core 25G83 keep TA mode 1; 32-core 25G83 tiles clustered with a heap that
+        // may fill the block table.
+        assert!(f84.ta_mode_1);
+        assert!(g83_40.ta_mode_1);
+        assert!(!g83_32.ta_mode_1);
+        assert_eq!(
+            g83_32.tvb_normal_blocks,
+            crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
+        );
+        assert_eq!(g83_40.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        assert_eq!(f84.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        assert_eq!(pro.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        // 26B123 keeps 25F84's TA mode 1 and heap maximum.
+        assert!(b123.ta_mode_1);
+        assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
         assert!(!V25F84.ta_mode_1);
         assert!(!V25G83.ta_mode_1);
@@ -1684,10 +1883,12 @@ mod ta_mode_tests {
             resources,
             ray_query: [ray; 2],
             ordinal: 0,
+            pair_idle: true,
             ta: stage,
             fragment: stage,
             programs: RegisterPrograms::V25G83,
             ta_mode_1: false,
+            clusters: 2,
             deflake: Deflake::FOUR_CLUSTERS,
         }
     }
@@ -1704,7 +1905,7 @@ mod ta_mode_tests {
             for scs in [false, true] {
                 let mut args = args(&pass, &resources, scs);
                 let (before, count) = ta_registers_25g83(&args, &geometry, &words).unwrap();
-                args.ta_mode_1 = selected(&crate::hw::t6041::CONFIG.firmware).ta_mode_1;
+                args.ta_mode_1 = t6041_ta_mode_1();
                 let (after, new_count) = ta_registers_25g83(&args, &geometry, &words).unwrap();
                 assert_eq!(count, 83 + usize::from(scs));
                 assert_eq!(new_count, count);
@@ -1730,6 +1931,38 @@ mod ta_mode_tests {
                 assert_eq!(changed, 2);
             }
         }
+    }
+
+    #[test]
+    fn four_clusters_take_the_four_cluster_segment_words() {
+        let (pass, resources) = fixture();
+        let geometry = Geometry::new(&pass).unwrap();
+        let words = PassWords::new(&pass).unwrap();
+        let find = |a: &[RegisterWrite], reg: u32| a.iter().find(|w| w.reg == reg).map(|w| w.value);
+        let mut args = args(&pass, &resources, false);
+        let (two, count) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(find(&two[..count], 0x1c890), Some(VDM_SEGMENT_CONTROL));
+        assert_eq!(find(&two[..count], 0x1c918), Some(VDM_SEGMENT_INDEX));
+        assert_eq!(find(&two[..count], 0x1c9a8), Some(MIN_FREE_TVB_PAGES));
+        args.clusters = 4;
+        let (four, count4) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(count4, count);
+        assert_eq!(find(&four[..count4], 0x1c890), Some(0x28_0540));
+        assert_eq!(find(&four[..count4], 0x1c918), Some(4));
+        assert_eq!(find(&four[..count4], 0x1c9a8), Some(0x5c));
+        args.clusters = 8;
+        let (eight, count8) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(count8, count);
+        assert_eq!(find(&eight[..count8], 0x1c890), Some(0x30_0640));
+        assert_eq!(find(&eight[..count8], 0x1c918), Some(4));
+        assert_eq!(find(&eight[..count8], 0x1c9a8), Some(0x9c));
+        // TA mode 1 is unaffected by the cluster count.
+        args.clusters = 4;
+        args.ta_mode_1 = true;
+        let (mode1, count1) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(count1, count);
+        assert_eq!(find(&mode1[..count1], 0x1c890), Some(T6041_TA_MODE_1));
+        assert_eq!(find(&mode1[..count1], 0x1c9a8), Some(MIN_FREE_TVB_PAGES));
     }
 
     #[test]

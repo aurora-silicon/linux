@@ -30,6 +30,7 @@ properties:
     oneOf:
       - const: apple,t8103-usb4-acio
       - const: apple,t8142-usb4-acio
+      - const: apple,t8152-usb4-acio
       - const: apple,t6040-usb4-acio
       - const: apple,t6050-usb4-acio
       - items:
@@ -52,7 +53,8 @@ properties:
           PCIe adapter configuration space of the USB4 router. Present where
           the root complex exposes the adapter separately, so that the tunnel
           can be configured before a PCIe-C link is brought up.
-      - description: MxWrap co-processor control registers
+      - description: MxWrap co-processor control registers, on T6030, T8122, T8132, T8142 and T6050
+      - description: PCIe router AP firmware registers, on T8142 and T6050
 
   reg-names:
     oneOf:
@@ -62,23 +64,44 @@ properties:
           - const: sram
           - const: pcie-adapter
           - const: cpu
+          - const: router-ap-fw
       - description: T6050, which has no separate PCIe adapter window
         items:
           - const: rc
           - const: sram
           - const: cpu
-
-  interrupts:
-    maxItems: 1
-    description: Type 7 SRAM parity interrupt
-
-  interrupt-names:
-    items:
-      - const: sram-parity
+      - description:
+          T8152, whose router CPU is started by a reconfiguration request
+          through its mailbox and has no window of its own
+        items:
+          - const: rc
+          - const: sram
+          - const: pcie-adapter
+          - const: router-ap-fw
 
   mboxes:
     maxItems: 1
     description: Mailbox used for RTKit communication with the co-processor
+
+  interrupts:
+    minItems: 1
+    maxItems: 4
+    description: |
+      Type 7 SRAM parity interrupt, or interrupts of the router's DP IN
+      adapter blocks, one per DP IN adapter:
+      a change of the HPD level the adapter receives over the tunnel, and
+      IRQ_HPD from the sink.
+
+  interrupt-names:
+    oneOf:
+      - items:
+          - const: sram-parity
+      - minItems: 1
+        items:
+          - const: dpin0
+          - const: dpin1
+          - const: dpin2
+          - const: dpin3
 
   resets:
     maxItems: 1
@@ -87,12 +110,20 @@ properties:
 
   power-domains:
     minItems: 3
-    maxItems: 4
+    maxItems: 5
     description: |
-      The first three domains power the ACIO co-processor complex. When
-      apple,pcie-tunnel is present, the fourth domain powers its PCIe-C
+      The first three domains (four on T6050, the fourth being the routers'
+      shared audio (AUSS) domain) power the ACIO co-processor complex. When
+      apple,pcie-tunnel is present, the domain after them powers its PCIe-C
       controller and is enabled only after the USB4 PCIe tunnel is active.
-      On T6050 the fourth domain is the routers' shared audio (AUSS) domain.
+
+  post-init-providers:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 4
+    description:
+      Power-domain suppliers managed explicitly by the router, rather than
+      required before it can probe, to break their initialization dependency
+      cycle. On J613 these are the four power domains listed above.
 
   thunderbolt-switch:
     type: boolean
@@ -104,6 +135,23 @@ properties:
     maxItems: 1
     description:
       GPIO on the pin that carries the router's LSTX sideband signal.
+
+  phys:
+    maxItems: 1
+    description:
+      The Type-C PHY whose lanes carry the router's CIO link. A host that
+      power-cycles the router for a deep sleep takes the PHY through the
+      sleep with it.
+
+  phy-names:
+    const: cio
+
+  apple,cio-phy:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The combo PHY whose CIO mode carries the router's link, for a router
+      that sleeps in place (T6050). Its host stops the PHY's CIO mode after
+      the router, and starts it again before the router at the wake.
 
   apple,pcie-tunnel:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -135,6 +183,18 @@ properties:
       named by the pcie-adapter reg entry. Only meaningful where that entry is
       present.
 
+  apple,tunable-router-ap-fw:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Register offset
+        - description: Mask of bits to clear
+        - description: Bits to set
+    description: |
+      As apple,tunable-rc, but applied to the PCIe router AP firmware
+      registers named by the router-ap-fw reg entry, with the other router
+      tunables once the co-processor firmware is ready.
+
   '#address-cells':
     const: 1
 
@@ -142,8 +202,12 @@ properties:
     const: 1
 
   ranges:
-    maxItems: 1
-    description: Single 16 MiB MMIO window containing all child registers
+    minItems: 1
+    maxItems: 2
+    description:
+      16 MiB MMIO window containing the child registers. On T8152 a second
+      range maps the shared Gen3 DART TLB invalidation aperture for the
+      router's DART.
 
   nonposted-mmio: true
 
@@ -210,12 +274,36 @@ allOf:
             enum:
               - apple,t6040-usb4-acio
               - apple,t8132-usb4-acio
+              - apple,t8142-usb4-acio
+              - apple,t8152-usb4-acio
     then:
       properties:
         reg:
           minItems: 4
         reg-names:
           minItems: 4
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8152-usb4-acio
+    then:
+      properties:
+        ranges:
+          maxItems: 1
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t6040-usb4-acio
+              - apple,t6050-usb4-acio
+              - apple,t8132-usb4-acio
+              - apple,t8142-usb4-acio
+              - apple,t8152-usb4-acio
+    then:
+      properties:
         pinctrl-names:
           items:
             - const: lstx
@@ -228,6 +316,12 @@ allOf:
           contains:
             const: apple,t6040-usb4-acio
     then:
+      properties:
+        interrupts:
+          maxItems: 1
+        interrupt-names:
+          items:
+            - const: sram-parity
       required:
         - iommu@1a80000
         - nhi@1f00000
@@ -237,6 +331,42 @@ allOf:
       required:
         - iommu@a80000
         - nhi@f00000
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6050-usb4-acio
+    then:
+      properties:
+        power-domains:
+          minItems: 4
+    else:
+      properties:
+        power-domains:
+          maxItems: 4
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - apple,t6050-usb4-acio
+                - apple,t8142-usb4-acio
+                - apple,t8152-usb4-acio
+    then:
+      properties:
+        apple,tunable-router-ap-fw: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8142-usb4-acio
+    then:
+      properties:
+        reg:
+          minItems: 5
+        reg-names:
+          minItems: 5
 
 additionalProperties: false
 

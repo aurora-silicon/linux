@@ -5,6 +5,10 @@
  * Copyright The Aurora Silicon Contributors
  */
 
+#if IS_ENABLED(CONFIG_EDAC_APPLE_SOC_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+#include <linux/bitops.h>
 #include <linux/edac.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
@@ -15,55 +19,14 @@
 
 #include "edac_module.h"
 
-#define APPLE_SOC_EDAC_NAME	"apple_soc_edac"
+#include "apple_soc_edac-internal.h"
 
-/*
- * The sources' status registers have no established acknowledge contract,
- * so a line is masked when it fires and unmasked again after a backoff.
- * A line still asserted after APPLE_SOC_EDAC_MAX_RETRIES backoffs stays
- * masked; its count keeps the record.
- */
-#define APPLE_SOC_EDAC_BACKOFF_MS	1000
-#define APPLE_SOC_EDAC_BACKOFF_MAX_MS	60000
-#define APPLE_SOC_EDAC_MAX_RETRIES	8
-
-#define T6041_NI_REGS		25
-#define T6041_NI_STATUS		0x416c
-
-struct apple_soc_edac_range {
-	u8 first;
-	u8 count;
-	const char *name;
-};
-
-struct apple_soc_edac_hw {
-	const struct apple_soc_edac_range *ranges;
-	size_t nranges;
-	unsigned int num_irqs;
-	unsigned int num_status_regs;
-	bool event_log;
-};
-
-struct apple_soc_edac;
-
-struct apple_soc_edac_irq {
-	struct apple_soc_edac *edac;
-	const char *source;
-	unsigned int index;
-	int irq;
-	unsigned int retries;
-	unsigned int backoff_ms;
-	unsigned long armed_jiffies;
-	struct delayed_work rearm;
-};
-
-struct apple_soc_edac {
-	struct device *dev;
-	struct edac_device_ctl_info *dci;
-	const struct apple_soc_edac_hw *hw;
-	struct apple_soc_edac_irq *irqs;
-	void __iomem **status_regs;
-};
+#if IS_ENABLED(CONFIG_EDAC_APPLE_SOC_KUNIT_TEST)
+#include <kunit/visibility.h>
+#else
+#define VISIBLE_IF_KUNIT static
+#define EXPORT_SYMBOL_IF_KUNIT(symbol)
+#endif
 
 /*
  * DCS IRQs drive a separate thermal loop and are intentionally omitted.
@@ -85,6 +48,34 @@ static const struct apple_soc_edac_range t6041_error_ranges[] = {
 	{ 68, 2, "ni6" },
 };
 
+/*
+ * T6000 follows the T6041 policy: the AMCC, DCS, NSC and NSI lines stay
+ * unclaimed. PMGR has no interrupt line on this SoC.
+ */
+static const struct apple_soc_edac_range t6000_error_ranges[] = {
+	{ 0, 8, "sep" },
+	{ 12, 4, "ioa" },
+	{ 32, 4, "ni0" },
+	{ 36, 3, "ni1" },
+	{ 39, 3, "ni2" },
+	{ 42, 2, "ni3" },
+	{ 44, 2, "ni4" },
+	{ 46, 4, "ni5" },
+	{ 50, 4, "ni6" },
+	{ 54, 4, "ni7" },
+	{ 58, 4, "ni8" },
+	{ 72, 4, "nsr" },
+};
+
+/*
+ * T8112: one AMCC aggregate line (0), two SEP lines (1-2) and sixteen DCS
+ * lines (3-18, eight channels plus their calibration partners). AMCC and
+ * DCS stay unclaimed, as on T6000 and T6041.
+ */
+static const struct apple_soc_edac_range t8112_error_ranges[] = {
+	{ 1, 2, "sep" },
+};
+
 static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 4, 1, "pmgr" },
 	{ 5, 9, "sep" },
@@ -98,6 +89,22 @@ static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 25, 1, "pio" },
 };
 
+/* From the ADT's niN-metadata and macOS's NI decoder tables */
+static const struct apple_soc_edac_ni t8140_ni[] = {
+	{ 18,  9, 0x1900, 0x1ffd7ff },	/* SoC NI 0 */
+	{ 19, 10, 0x1b00, 0x1ffd7ff },	/* SoC NI 1 */
+	{ 20, 11, 0x1500, 0x1ffd7ff },	/* SoC NI 2 */
+	{ 21, 12, 0x2500, 0x1ffd7ff },	/* MCC NI */
+	{ 22, 13, 0x2100, 0x7fefff },	/* AFC MCC NI */
+	{ 23, 14, 0x1d00, 0x3ff7ff },	/* GFX NI */
+};
+
+static const struct apple_soc_edac_hw t6000_error_hw = {
+	.ranges = t6000_error_ranges,
+	.nranges = ARRAY_SIZE(t6000_error_ranges),
+	.num_irqs = 76,
+};
+
 static const struct apple_soc_edac_hw t6041_error_hw = {
 	.ranges = t6041_error_ranges,
 	.nranges = ARRAY_SIZE(t6041_error_ranges),
@@ -105,10 +112,28 @@ static const struct apple_soc_edac_hw t6041_error_hw = {
 	.num_status_regs = T6041_NI_REGS,
 };
 
+static const struct apple_soc_edac_hw t8112_error_hw = {
+	.ranges = t8112_error_ranges,
+	.nranges = ARRAY_SIZE(t8112_error_ranges),
+	.num_irqs = 19,
+};
+
 static const struct apple_soc_edac_hw t8140_error_hw = {
 	.ranges = t8140_error_ranges,
 	.nranges = ARRAY_SIZE(t8140_error_ranges),
+	.ni = t8140_ni,
+	.nni = ARRAY_SIZE(t8140_ni),
 	.num_irqs = 26,
+};
+
+static const struct apple_soc_edac_hw t6000_event_hw = {
+	.num_irqs = 28,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8112_event_hw = {
+	.num_irqs = 16,
+	.event_log = true,
 };
 
 static const struct apple_soc_edac_hw t6041_event_hw = {
@@ -121,8 +146,8 @@ static const struct apple_soc_edac_hw t8140_event_hw = {
 	.event_log = true,
 };
 
-static const char *apple_soc_edac_source(const struct apple_soc_edac_hw *hw,
-					 unsigned int index)
+VISIBLE_IF_KUNIT const char *
+apple_soc_edac_source(const struct apple_soc_edac_hw *hw, unsigned int index)
 {
 	size_t i;
 
@@ -138,33 +163,101 @@ static const char *apple_soc_edac_source(const struct apple_soc_edac_hw *hw,
 
 	return NULL;
 }
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_source);
 
-static bool apple_soc_edac_t6041_status(struct apple_soc_edac_irq *irq_data,
-					bool *error)
+/* Status register accessors; KUnit redirects them to a fake register block. */
+VISIBLE_IF_KUNIT u32 apple_soc_edac_read(void __iomem *reg)
+{
+#if IS_ENABLED(CONFIG_EDAC_APPLE_SOC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_edac_read, reg);
+#endif
+	return readl(reg);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_read);
+
+VISIBLE_IF_KUNIT void apple_soc_edac_write(void __iomem *reg, u32 val)
+{
+#if IS_ENABLED(CONFIG_EDAC_APPLE_SOC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_edac_write, reg, val);
+#endif
+	writel(val, reg);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_write);
+
+/*
+ * Read and acknowledge a T6041 NI status word. Returns whether it was set;
+ * @error says whether a bit in the platform error policy was set and
+ * @cleared whether the word reads back clear after the acknowledge.
+ */
+VISIBLE_IF_KUNIT bool apple_soc_edac_t6041_status(struct apple_soc_edac_irq *irq_data,
+					bool *error, bool *cleared)
 {
 	struct apple_soc_edac *edac = irq_data->edac;
-	u32 status;
+	u32 status, left;
 
 	*error = false;
+	*cleared = true;
 
 	if (irq_data->index >= 45 && irq_data->index < 70) {
 		void __iomem *reg = edac->status_regs[irq_data->index - 45] +
 				    T6041_NI_STATUS;
 
-		status = readl(reg);
+		status = apple_soc_edac_read(reg);
 		if (!status)
 			return false;
 
 		/* Bit 3 is not part of the platform error policy. */
 		*error = status & 0xf7;
-		writel(status, reg);
+		apple_soc_edac_write(reg, status);
+		left = apple_soc_edac_read(reg);
+		if (left) {
+			*cleared = false;
+			dev_info_ratelimited(edac->dev,
+					     "%s source %u: status %#x, %#x after the acknowledge\n",
+					     irq_data->source, irq_data->index,
+					     status, left);
+		}
 		return true;
 	}
 
 	return false;
 }
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_t6041_status);
 
-static void apple_soc_edac_rearm(struct work_struct *work)
+/*
+ * Log and acknowledge an NI's set status words. Returns whether any was set;
+ * @cleared says whether all of them read back clear.
+ */
+VISIBLE_IF_KUNIT bool apple_soc_edac_ni_status(struct apple_soc_edac_irq *irq_data,
+				     bool *cleared)
+{
+	const struct apple_soc_edac_ni *ni = irq_data->ni;
+	unsigned long words = ni->words;
+	unsigned int bit, offset;
+	bool found = false;
+	u32 status, left;
+
+	*cleared = true;
+	for_each_set_bit(bit, &words, 32) {
+		offset = ni->status + 4 * bit;
+		status = apple_soc_edac_read(irq_data->ni_base + offset);
+		if (!status)
+			continue;
+		apple_soc_edac_write(irq_data->ni_base + offset, status);
+		left = apple_soc_edac_read(irq_data->ni_base + offset);
+		dev_err_ratelimited(irq_data->edac->dev,
+				    "%s: status %#x at %#x, %#x after the acknowledge\n",
+				    irq_data->source, status, offset, left);
+		found = true;
+		if (left)
+			*cleared = false;
+	}
+
+	return found;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_ni_status);
+
+VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 {
 	struct apple_soc_edac_irq *irq_data =
 		container_of(to_delayed_work(work), struct apple_soc_edac_irq,
@@ -173,33 +266,51 @@ static void apple_soc_edac_rearm(struct work_struct *work)
 	irq_data->armed_jiffies = jiffies;
 	enable_irq(irq_data->irq);
 }
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_rearm);
 
-static irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
+VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 {
 	struct apple_soc_edac_irq *irq_data = data;
 	struct apple_soc_edac *edac = irq_data->edac;
-	bool error;
+	bool error, cleared;
 	char msg[64];
 
-	if (edac->hw->num_status_regs &&
-	    apple_soc_edac_t6041_status(irq_data, &error)) {
-		if (!error)
-			return IRQ_HANDLED;
+	snprintf(msg, sizeof(msg), "%s source %u", irq_data->source,
+		 irq_data->index);
 
-		snprintf(msg, sizeof(msg), "%s source %u", irq_data->source,
-			 irq_data->index);
-		edac_device_handle_ue(edac->dci, 0, 0, msg);
-		dev_err_ratelimited(edac->dev, "hardware error: %s (IRQ %d)\n",
-				    msg, irq);
-		return IRQ_HANDLED;
+	if (edac->hw->num_status_regs &&
+	    apple_soc_edac_t6041_status(irq_data, &error, &cleared)) {
+		if (error) {
+			edac_device_handle_ue(edac->dci, 0, 0, msg);
+			dev_err_ratelimited(edac->dev,
+					    "hardware error: %s (IRQ %d)\n",
+					    msg, irq);
+		}
+		if (cleared)
+			return IRQ_HANDLED;
+		/*
+		 * The acknowledge did not take, so the level line would
+		 * fire again at once: mask it and back off instead.
+		 */
+	}
+
+	if (irq_data->ni) {
+		if (apple_soc_edac_ni_status(irq_data, &cleared)) {
+			edac_device_handle_ue(edac->dci, 0, 0, msg);
+			dev_err_ratelimited(edac->dev, "hardware error: %s (IRQ %d)\n",
+					    msg, irq);
+			if (cleared)
+				return IRQ_HANDLED;
+		} else {
+			dev_err_ratelimited(edac->dev, "%s asserted with no status set\n",
+					    msg);
+		}
 	}
 
 	/* No status was pending, or this source has no clear contract. */
 	disable_irq_nosync(irq);
 
-	snprintf(msg, sizeof(msg), "%s source %u", irq_data->source,
-		 irq_data->index);
-	if (!edac->hw->num_status_regs || irq_data->index < 45) {
+	if (!irq_data->ni && (!edac->hw->num_status_regs || irq_data->index < 45)) {
 		edac_device_handle_ue(edac->dci, 0, 0, msg);
 		dev_err_ratelimited(edac->dev,
 				    "hardware error: %s (IRQ %d)\n", msg, irq);
@@ -228,6 +339,25 @@ static irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 				   APPLE_SOC_EDAC_BACKOFF_MAX_MS);
 
 	return IRQ_HANDLED;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_irq_thread);
+
+static int apple_soc_edac_map_ni(struct platform_device *pdev,
+				 struct apple_soc_edac_irq *irq_data)
+{
+	const struct apple_soc_edac_hw *hw = irq_data->edac->hw;
+	size_t i;
+
+	for (i = 0; i < hw->nni; i++) {
+		if (hw->ni[i].index != irq_data->index)
+			continue;
+		irq_data->ni_base = devm_platform_ioremap_resource(pdev, hw->ni[i].reg);
+		if (IS_ERR(irq_data->ni_base))
+			return PTR_ERR(irq_data->ni_base);
+		irq_data->ni = &hw->ni[i];
+	}
+
+	return 0;
 }
 
 static int apple_soc_edac_probe(struct platform_device *pdev)
@@ -306,6 +436,9 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		irq_data->irq = irq;
 		irq_data->backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
 		irq_data->armed_jiffies = jiffies;
+		ret = apple_soc_edac_map_ni(pdev, irq_data);
+		if (ret)
+			goto err_del_device;
 		INIT_DELAYED_WORK(&irq_data->rearm, apple_soc_edac_rearm);
 
 		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
@@ -352,13 +485,18 @@ static void apple_soc_edac_remove(struct platform_device *pdev)
 	edac_device_free_ctl_info(edac->dci);
 }
 
-static const struct of_device_id apple_soc_edac_of_match[] = {
+VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
+	{ .compatible = "apple,t6000-error-handler", .data = &t6000_error_hw },
 	{ .compatible = "apple,t6041-error-handler", .data = &t6041_error_hw },
+	{ .compatible = "apple,t8112-error-handler", .data = &t8112_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
+	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
+	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
 	{ }
 };
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_of_match);
 MODULE_DEVICE_TABLE(of, apple_soc_edac_of_match);
 
 static struct platform_driver apple_soc_edac_driver = {
