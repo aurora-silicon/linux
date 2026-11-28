@@ -179,6 +179,40 @@ struct Active {
     stamps_owed: bool,
 }
 
+/// A kick's dependency list as its ring entry now holds it, for a timeout report: each valid
+/// word as `class:qid:timestamp`, with the named queue's completion stamp as it now reads.
+impl kernel::fmt::Display for DependencyList<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        const TIMESTAMP_MASK: u64 = (1 << 40) - 1;
+        let Some((control, words, types)) = self.entry else {
+            return write!(f, "?");
+        };
+        write!(f, "control {:#x} [", control)?;
+        let mut first = true;
+        for (index, word) in words.iter().enumerate() {
+            if control & (1 << index) == 0 {
+                continue;
+            }
+            let qid = ((word >> 40) & 0x7f) as u8;
+            if !first {
+                write!(f, ", ")?;
+            }
+            first = false;
+            write!(f, "{}:{}:{:#x}", (types >> (2 * index)) & 3, qid, word & TIMESTAMP_MASK)?;
+            match (self.stamp_of)(qid) {
+                Some(stamp) => write!(f, " stamp {:#x} (seq {:#x})", stamp, stamp >> 8)?,
+                None => write!(f, " stamp ?")?,
+            }
+        }
+        write!(f, "]")
+    }
+}
+
+struct DependencyList<'a> {
+    entry: Option<(u64, [u64; crate::g17::fw::kick::KICK_DEPENDENCIES], u64)>,
+    stamp_of: &'a dyn Fn(u8) -> Option<u32>,
+}
+
 /// A firmware-retired, unexecuted group must hold on two observations this far
 /// apart before it is republished; a single sample may straddle an update.
 const ABANDON_GRACE_NS: u64 = 2_000_000;
@@ -1769,16 +1803,20 @@ impl Pair {
     /// fragment processing write). It separates work the firmware never picked up from work it
     /// started and never finished, which the error alone does not say. The first few groups of a
     /// boot report; the rest would repeat them.
-    pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
+    pub(crate) fn report_timeout(
+        &self,
+        stamps: [u32; 2],
+        state: u32,
+        stamp_of: &dyn Fn(u8) -> Option<u32>,
+    ) -> Option<u32> {
         /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
         const REPORTS: u32 = 8;
         static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= REPORTS {
-            return;
+        let index = REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if index >= REPORTS {
+            return None;
         }
-        let Some(front) = self.active.front() else {
-            return;
-        };
+        let front = self.active.front()?;
         let ordinal = front.ticket.ordinal;
         // M5: tiling start and end, fragment start and end; which of them were written says
         // which half of the render stopped.
@@ -1789,7 +1827,7 @@ impl Pair {
                 self.slot,
                 ordinal
             );
-            return;
+            return None;
         };
         pr_warn!(
             "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
@@ -1809,6 +1847,94 @@ impl Pair {
             snapshot.cursors[1],
             if snapshot.job_list_empty { "empty" } else { "not empty" }
         );
+        self.report_timeout_publication(front, stamp_of);
+        Some(index)
+    }
+
+    /// The second line of a timeout report, and what a later sample repeats: what each kick
+    /// was published to wait for, each named queue's completion stamp now, the completion
+    /// links and configuration the pair published, and the ioctl's work-state node.
+    fn report_timeout_publication(&self, front: &Active, stamp_of: &dyn Fn(u8) -> Option<u32>) {
+        let ordinal = front.ticket.ordinal;
+        let deps = |stage: usize| DependencyList {
+            entry: self.kicks[stage].report_dependencies(front.kicks[stage]).ok(),
+            stamp_of,
+        };
+        let links = self.memory.m5_link_words(ordinal).ok();
+        let node = front
+            .packet
+            .completion
+            .work_state()
+            .ok()
+            .map(|work| (work.progress().ok(), work.older_node()));
+        // One line per kick and one for the rest: a long dependency list must not push the
+        // links and the node past the printk record limit.
+        for (stage, name) in [(0, "tiling"), (1, "fragment")] {
+            pr_warn!(
+                "G17: render timeout slot {} ordinal {} {} kick {:#x} waits {}\n",
+                self.slot,
+                ordinal,
+                name,
+                front.kicks[stage].get(),
+                deps(stage)
+            );
+        }
+        pr_warn!(
+            "G17: render timeout slot {} ordinal {}: pair now: context update {}, identity update {}; links (hex) {:x?}; node {:?}\n",
+            self.slot,
+            ordinal,
+            self.context_update,
+            self.identity_update,
+            links,
+            node
+        );
+    }
+
+    /// A later sample of a group a timeout report described: whether anything moved since.
+    pub(crate) fn report_timeout_resample(
+        &self,
+        ordinal: u64,
+        after_ms: u32,
+        stamps: [u32; 2],
+        stamp_of: &dyn Fn(u8) -> Option<u32>,
+    ) {
+        let Some(front) = self.active.front().filter(|front| front.ticket.ordinal == ordinal) else {
+            pr_warn!(
+                "G17: render timeout slot {} ordinal {} {} ms later: no longer the front\n",
+                self.slot,
+                ordinal,
+                after_ms
+            );
+            return;
+        };
+        let stages = self.memory.stage_timestamps(ordinal).unwrap_or_default();
+        let cursors = self.memory.graph.cursors().ok();
+        pr_warn!(
+            "G17: render timeout slot {} ordinal {} {} ms later: stamps [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], cursors {:?}\n",
+            self.slot,
+            ordinal,
+            after_ms,
+            stamps[0],
+            stamps[1],
+            stages[0],
+            stages[1],
+            stages[2],
+            stages[3],
+            cursors
+        );
+        self.report_timeout_publication(front, stamp_of);
+    }
+
+    /// The ordinal of the front group, for a timeout report's later sample.
+    /// Whether `packet`'s group heads the pair.
+    pub(crate) fn front_is(&self, packet: &Arc<Packet>) -> bool {
+        self.active
+            .front()
+            .is_some_and(|front| Arc::ptr_eq(&front.packet, packet))
+    }
+
+    pub(crate) fn front_ordinal(&self) -> Option<u64> {
+        self.active.front().map(|front| front.ticket.ordinal)
     }
 
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {
