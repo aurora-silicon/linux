@@ -11337,8 +11337,14 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 
 	if (!dcp->hw.sleep_13_5 || !pm_suspend_via_firmware() || apple_sleep_dry_run() ||
 	    dcp->external || dcp->fw_compat != DCP_FIRMWARE_V_13_5 ||
-	    IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg || READ_ONCE(dcp->crashed) ||
-	    !apple_rtkit_is_running(dcp->rtk))
+	    IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
+		return false;
+	/* Not started since an earlier sleep stopped it: a sleep that happens starts it. */
+	if (READ_ONCE(dcp->s2r_fw_down)) {
+		dcp->sleep_fw_runs = false;
+		return true;
+	}
+	if (READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
 		return false;
 
 	ret = iomfb_s2r_500_v13_3(dcp);
@@ -11570,30 +11576,66 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp)
 }
 
 /*
- * hw.sleep_13_5: a real sleep took the firmware's memory, so it boots from scratch. A
- * refused sleep left it parked with its power kept.
+ * hw.sleep_13_5: a real sleep took the firmware's power, and it starts as from a wake. A
+ * refused sleep left it parked with its power kept, after A500: it neither starts from that
+ * nor completes a page flip again. A panel's firmware is then given the power loss of a real
+ * sleep first, its CPU domain off and on again through the sleep driver. Its DARTs keep
+ * their registers across that, and nothing maps through them meanwhile: the display
+ * subsystem resumes after this device.
+ *
+ * A firmware that does not start is left stopped, as dcp_sleep_13_5_stop() left it, and
+ * marked crashed, so that nothing calls it: its display stays dark, and the next sleep that
+ * happens starts it again from here. Returns whether the firmware runs.
  */
-static void dcp_sleep_13_5_start(struct apple_dcp *dcp)
+static bool dcp_sleep_13_5_start(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	bool real = pm_resume_via_firmware();
 	int ret;
 
 	if (!dcp->hw.sleep_13_5 || dcp->external || dcp->fw_compat != DCP_FIRMWARE_V_13_5 ||
 	    !READ_ONCE(dcp->s2r_fw_down))
-		return;
+		return true;
 
-	WRITE_ONCE(dcp->s2r_fw_down, false);
-	if (pm_resume_via_firmware() && dcp_has_panel(dcp))
+	if (dcp_has_panel(dcp) && !real) {
+		ret = apple_sleep_display_power_cycle(dcp->dev);
+		/* Not started, so still stopped: after -EIO its registers may have no power. */
+		if (ret) {
+			dev_err(dcp->dev, "no power cycle after the refused sleep: %d; the display stays dark until %s\n",
+				ret, ret == -EIO ? "a reboot" : "a sleep that happens");
+			WRITE_ONCE(dcp->crashed, true);
+			return false;
+		}
+	}
+
+	/* No call of the last session is answered by this one. */
+	iomfb_channels_reset(dcp);
+	if (dcp_has_panel(dcp))
 		ret = apple_rtkit_sleep_return_with_init(dcp->rtk, control);
 	else
 		ret = apple_rtkit_sleep_return(dcp->rtk, control);
-	if (ret)
-		dev_err(dcp->dev, "firmware did not start after the sleep: %d\n", ret);
+	if (ret) {
+		dev_err(dcp->dev, "firmware did not start after the %s: %d; the display stays dark until a sleep that happens\n",
+			real ? "sleep" : "refused sleep", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		apple_rtkit_mailbox_off(dcp->rtk);
+		/* Twice, as apple_rtkit_sleep_stop() clears it. */
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		return false;
+	}
+	WRITE_ONCE(dcp->crashed, false);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	if (!real)
+		dev_info(dcp->dev, "sleep refused: firmware restarted after a power cycle\n");
+
+	return true;
 }
 
 static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	bool fw_runs;
 
 	dcp->sleep_fw_runs = false;
 	if (dcp_takeover_was_aborted(dcp))
@@ -11617,7 +11659,7 @@ static int dcp_platform_resume(struct device *dev)
 		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 	}
 
-	dcp_sleep_13_5_start(dcp);
+	fw_runs = dcp_sleep_13_5_start(dcp);
 
 	if (iomfb_is_m4(dcp)) {
 		int ret = iomfb_m4_resume(dcp);
@@ -11660,7 +11702,7 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
 
-	if (dcp->avep)
+	if (dcp->avep && fw_runs)
 		av_service_connect(dcp);
 
 	return 0;
