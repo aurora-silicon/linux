@@ -499,22 +499,23 @@ EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_state);
 
 static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enable)
 {
-	int ret = 0;
+	int ret;
 
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed ||
 	    ps->no_auto_enable)
 		return -EPERM;
 
-	if (ps->genpd.status == GENPD_STATE_ON) {
-		if (enable)
-			ret = regmap_update_bits(ps->regmap, ps->offset,
-						 APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
-						 APPLE_PMGR_AUTO_ENABLE);
-		else
-			ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true);
-		if (ret)
-			return ret;
-	}
+	if (ps->genpd.status != GENPD_STATE_ON)
+		return -EBUSY;
+
+	if (enable)
+		ret = regmap_update_bits(ps->regmap, ps->offset,
+					 APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
+					 APPLE_PMGR_AUTO_ENABLE);
+	else
+		ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true);
+	if (ret)
+		return ret == -EOPNOTSUPP ? -EIO : ret;
 
 	ps->no_auto_pm = !enable;
 	return 0;
@@ -540,9 +541,11 @@ int apple_pmgr_ps_set_auto_pm(struct device *consumer, bool enable)
 	unsigned long flags;
 	int ret;
 
-	if (!consumer || !consumer->pm_domain || !genpd_suspend ||
-	    consumer->pm_domain->ops.runtime_suspend != genpd_suspend)
+	if (!consumer)
 		return -EINVAL;
+	if (!consumer->pm_domain || !genpd_suspend ||
+	    consumer->pm_domain->ops.runtime_suspend != genpd_suspend)
+		return -EOPNOTSUPP;
 	genpd = pd_to_genpd(consumer->pm_domain);
 	if (genpd->power_on != apple_pmgr_ps_power_on ||
 	    !(genpd->flags & GENPD_FLAG_IRQ_SAFE))

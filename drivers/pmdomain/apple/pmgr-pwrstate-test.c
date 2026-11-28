@@ -862,15 +862,37 @@ static void pmgr_ps_set_auto_pm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EPERM);
 	ps->no_auto_enable = false;
 
-	/* NULL / unattached consumer returns -EINVAL. */
+	/* NULL consumer returns -EINVAL; missing or non-PMGR provider returns -EOPNOTSUPP. */
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(NULL, true), -EINVAL);
+	{
+		struct dev_pm_domain non_pmgr = {};
+		struct device *other_dev = kunit_device_register(test, "apple-pmgr-ps-non-pmgr");
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, other_dev);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(other_dev, false), -EOPNOTSUPP);
+		other_dev->pm_domain = &non_pmgr;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(other_dev, false), -EOPNOTSUPP);
+		other_dev->pm_domain = NULL;
+	}
 }
 
-/* Write failures and ACTIVE timeouts leave no_auto_pm unchanged and propagate the error. */
+/* Write failures, ACTIVE timeouts, and OFF domains leave no_auto_pm unchanged and fail. */
 static void pmgr_ps_set_auto_pm_fail_test(struct kunit *test)
 {
 	struct pmgr_ps_test_reg *r;
 	struct apple_pmgr_ps *ps;
+
+	/* Clearing or enabling auto-PM while genpd is OFF must fail without touching hardware. */
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-off",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 
 	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-fail",
 				       APPLE_PMGR_PS_ACTIVE, true, &r);
