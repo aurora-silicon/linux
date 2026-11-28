@@ -575,16 +575,14 @@ static void apple_pmp_poll_work(struct work_struct *work)
 static void apple_pmp_slow_poll_work(struct work_struct *work)
 {
 	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
-	if (!pmp_thermal.poll_armed)
+	if (!pmp_thermal.poll_armed || pmp_thermal.fast_timer_armed)
 		return;
 	queue_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work);
 	if (READ_ONCE(pmp_thermal.fast_poll)) {
-		if (!pmp_thermal.fast_timer_armed) {
-			pmp_thermal.fast_timer_armed = true;
-			hrtimer_start(&pmp_thermal.poll_timer,
-				      ms_to_ktime(APPLE_PMP_POLL_MS),
-				      HRTIMER_MODE_REL);
-		}
+		pmp_thermal.fast_timer_armed = true;
+		hrtimer_start(&pmp_thermal.poll_timer,
+			      ms_to_ktime(APPLE_PMP_POLL_MS),
+			      HRTIMER_MODE_REL);
 		return;
 	}
 	queue_delayed_work(system_unbound_wq, &pmp_thermal.slow_poll_work,
@@ -1059,14 +1057,13 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 }
 
 /*
- * A deep sleep stops the PMP: sampling on through it would read its sensors stopped and
- * restrict the CPUs and the GPU for seconds after the wake. Nothing runs to heat the die
- * from the first device callback to the last, so neither sampler runs in between.
+ * Deep sleep stops the PMP and s2idle parks all clusters in WFI: sampling on
+ * through either sleep would read stopped/dark sensors and restrict the CPUs
+ * and the GPU after wake. Nothing runs to heat the die from the first device
+ * callback to the last, so pause both samplers across every system sleep.
  */
 static int apple_pmp_thermal_prepare(struct device *dev)
 {
-	if (!pm_suspend_via_firmware())
-		return 0;
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
 	if (pmp_thermal.polling)
 		apple_pmp_poll_stop();
