@@ -9,6 +9,7 @@
 struct pmgr_ps_test_reg {
 	u32 val;
 	bool stuck;		/* the actual state no longer follows the target */
+	bool write_error;	/* regmap_write returns -EIO */
 	unsigned int active_reads;	/* reads before a delayed power-on ACK */
 	unsigned int parent_reads;	/* reads before the parent becomes available */
 	bool parent_stuck;
@@ -48,6 +49,9 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 	struct pmgr_ps_test_reg *r = ctx;
 	u32 parent = r->val & APPLE_PMGR_BUSY;
 	u32 actual;
+
+	if (r->write_error)
+		return -EIO;
 
 	if (r->nwrites < ARRAY_SIZE(r->writes))
 		r->writes[r->nwrites] = val;
@@ -381,6 +385,7 @@ static void pmgr_ps_power_on_no_reset_test(struct kunit *test)
 struct pmgr_ps_test_bank {
 	u32 word[0x30000 / 4];
 	bool stuck;		/* the actual state no longer follows the target */
+	bool write_error;	/* regmap_write returns -EIO */
 	bool ignore_retention;	/* retention writes are dropped */
 	unsigned int nr_log;
 	struct { u32 reg, val; } log[16];
@@ -861,6 +866,55 @@ static void pmgr_ps_set_auto_pm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(NULL, true), -EINVAL);
 }
 
+/* Write failures and ACTIVE timeouts leave no_auto_pm unchanged and propagate the error. */
+static void pmgr_ps_set_auto_pm_fail_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-fail",
+				       APPLE_PMGR_PS_ACTIVE, true, &r);
+	ps->genpd.status = GENPD_STATE_ON;
+
+	/* Register write failure on enable must not clear no_auto_pm. */
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/* Enabling succeeds once writes work again. */
+	r->write_error = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), 0);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/*
+	 * Register write failure on disable must fail and keep no_auto_pm false
+	 * even when ACTUAL already reads ACTIVE.
+	 */
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -EIO);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/*
+	 * ACTIVE transition timeout while auto-gated must fail and keep
+	 * no_auto_pm false.
+	 */
+	r->write_error = false;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	r->stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+
+	/* Once the domain can reach ACTIVE again, retry succeeds and updates no_auto_pm. */
+	r->stuck = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), 0);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -889,6 +943,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
+	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
 	{}
 };
 
