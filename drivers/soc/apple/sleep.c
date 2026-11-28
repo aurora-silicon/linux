@@ -846,8 +846,10 @@ struct apple_sleep_soc {
 	/* The SMC gets pmVC and WKTP before slpa (gen 1, as t6000 has them) */
 	bool smc_gen1_keys;
 	/*
-	 * SEP's sleep request first, right after the other cores are held: on T6000 the
-	 * display's lowering waits for SEP's power gate. ops->before_enclave runs before it.
+	 * SEP's sleep request before ops->display_off: on T6000 the display's lowering waits
+	 * for SEP's power gate. Neither can be taken back, so SEP's request is the last
+	 * refusal, after every other check, and ops->display_off runs past it.
+	 * ops->before_enclave runs before the request.
 	 */
 	bool enclave_first;
 	/* ops->commit_regs stops the parked cores itself, in place of the stop ahead of it. */
@@ -6380,13 +6382,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	if (apple_sleep_dry(s))
 		return apple_sleep_enter_dry(s);
 	ret = apple_sleep_cpus_hold(s);
-	if (!ret && s->soc->enclave_first) {
-		step = "enclave stop";
-		if (s->soc->ops->before_enclave)
-			s->soc->ops->before_enclave(s);
-		ret = apple_sleep_enclave_stop(s);
-	}
-	if (!ret) {
+	if (!ret && !s->soc->enclave_first) {
 		step = "display prepare";
 		if (s->soc->regions)
 			s->regs_staged = true;
@@ -6428,7 +6424,9 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = apple_sleep_enclave_stop(s);
 		if (ret)
 			panic("Apple SEP refused after the always-on GPU stop: %d", ret);
-	} else if (!ret && !s->soc->enclave_first) {
+	} else if (!ret) {
+		if (s->soc->enclave_first && s->soc->ops->before_enclave)
+			s->soc->ops->before_enclave(s);
 		ret = apple_sleep_enclave_stop(s);
 	}
 	if (ret) {
@@ -6440,6 +6438,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	/* SEP success belongs to irreversible commitment, never cancellation. */
 	s->entry_committed = true;
 	/* No returning error path below this point. */
+	if (s->soc->enclave_first) {
+		ret = s->soc->ops->display_off(s);
+		if (ret)
+			panic("Apple display power-down after the SEP stop failed: %d", ret);
+	}
 	if (!s->soc->ops->display_stop)
 		apple_sleep_coprocs_stop(s, true);
 	if (!s->soc->own_wake) {
