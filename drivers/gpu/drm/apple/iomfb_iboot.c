@@ -76,7 +76,8 @@ static void dcp_iboot_rtk_recv(void *cookie, u8 endpoint, u64 message)
 		ep = READ_ONCE(dcp->dptxep);
 		break;
 	case AV_ENDPOINT:
-		ep = READ_ONCE(dcp->avep);
+		/* Pairs with smp_store_release() in avep_init(). */
+		ep = smp_load_acquire(&dcp->avep);
 		break;
 	}
 	if (IS_ERR_OR_NULL(ep)) {
