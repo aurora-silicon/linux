@@ -251,8 +251,6 @@ struct apple_dcp {
 	struct dcp_present_state_h17p present_state_h17p;
 };
 
-static bool peer_scanout = true;
-
 static void (*g_quiesce_hook)(struct apple_dcp *dcp, struct apple_dcp *peer, int *ret);
 static int g_settle_ret;
 static atomic_uint g_quiesce_calls;

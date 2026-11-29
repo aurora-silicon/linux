@@ -3,6 +3,7 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
 struct apple_dart_test_window {
@@ -1481,7 +1482,326 @@ static void apple_dart_test_host_power_tables(struct kunit *test)
 }
 #endif
 
+/*
+ * The J313 encoder CPU DART's filter as its loader programs it: TEXT at its physical
+ * address (control 0x11) and the window into the DART (0x33). After a deep sleep the
+ * ranges read back unchanged and the control words as 0x10 and 0x30.
+ */
+static const struct apple_dart_dapf_entry apple_dart_test_m1_dapf[] = {
+	{ .ctrl = 0x11, .r4 = 1, .start = 0x800a20000ULL, .end = 0x800b33ffcULL },
+	{ .ctrl = 0x33, .r4 = 1, .start = 0xf00000000ULL, .end = 0xffffffffcULL },
+};
+
+static void apple_dart_test_dapf_t8020_used(struct kunit *test)
+{
+	struct apple_dart_dapf_entry e[DART_T8020_DAPF_ENTRIES] = {};
+
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 0U);
+	memcpy(e, apple_dart_test_m1_dapf, sizeof(apple_dart_test_m1_dapf));
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 2U);
+	/* A sleep's leftovers: ranges without enable bits keep nothing. */
+	e[0].ctrl = 0x10;
+	e[1].ctrl = 0x30;
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 0U);
+	/* A hole before the last enabled entry is kept, so slots stay where they were. */
+	e[3] = apple_dart_test_m1_dapf[1];
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 4U);
+}
+
+static void apple_dart_test_dapf_t8020_same(struct kunit *test)
+{
+	struct apple_dart_dapf_entry live[2];
+
+	memcpy(live, apple_dart_test_m1_dapf, sizeof(live));
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	/* Ends whose low two bits read back set are the same end. */
+	live[0].end |= 3;
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	/* Control bits above the low byte do not read back. */
+	live[1].ctrl |= 0x100;
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	/* After a sleep: the same ranges, the enable bits gone. Not the same filter. */
+	live[0].ctrl = 0x10;
+	KUNIT_EXPECT_FALSE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	memcpy(live, apple_dart_test_m1_dapf, sizeof(live));
+	live[1].start = 0;
+	KUNIT_EXPECT_FALSE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	memcpy(live, apple_dart_test_m1_dapf, sizeof(live));
+	live[0].r4 = 0;
+	KUNIT_EXPECT_FALSE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+}
+
+/* The write-back on a memory-backed filter window, as a sleep leaves it. */
+static void apple_dart_test_dapf_t8020_replay(struct kunit *test)
+{
+	struct apple_dart_dapf_entry live[2];
+	struct apple_dart *dart;
+	u8 *win;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	win = kunit_kzalloc(test, DART_T8020_DAPF_ENTRIES * DART_DAPF_STRIDE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	KUNIT_ASSERT_NOT_NULL(test, win);
+	dart->dev = kunit_device_register(test, "apple-dart-dapf-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dart->dapf = (__force void __iomem *)win;
+
+	for (unsigned int i = 0; i < 2; i++) {
+		u8 *entry = win + i * DART_DAPF_STRIDE;
+
+		put_unaligned_le32(apple_dart_test_m1_dapf[i].ctrl & 0xf0, entry + 0x00);
+		put_unaligned_le32(apple_dart_test_m1_dapf[i].r4, entry + 0x04);
+		put_unaligned_le64(apple_dart_test_m1_dapf[i].start, entry + 0x08);
+		put_unaligned_le64(apple_dart_test_m1_dapf[i].end, entry + 0x10);
+	}
+	/* Nothing kept: the filter stays as it is. */
+	apple_dart_dapf_replay(dart, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x10U);
+
+	dart->dapf_saved = kunit_kzalloc(test, sizeof(apple_dart_test_m1_dapf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->dapf_saved);
+	memcpy(dart->dapf_saved, apple_dart_test_m1_dapf, sizeof(apple_dart_test_m1_dapf));
+	dart->dapf_saved_count = ARRAY_SIZE(apple_dart_test_m1_dapf);
+	apple_dart_dapf_replay(dart, false);
+	apple_dart_dapf_t8020_read(dart, live, 2);
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x11U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win + DART_DAPF_STRIDE), 0x33U);
+
+	/*
+	 * An intact filter is left alone. Control bits above the low byte are not compared,
+	 * so a write would show as them gone.
+	 */
+	put_unaligned_le32(0x111, win);
+	apple_dart_dapf_replay(dart, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x111U);
+	/* Unless asked to always write it. */
+	apple_dart_dapf_replay(dart, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x11U);
+}
+
+/* A zeroed 16 KiB page marked reserved, as the firmware's tables are. */
+static void apple_dart_test_free_reserved(void *data)
+{
+	struct page *page = data;
+
+	ClearPageReserved(page);
+	__free_pages(page, get_order(SZ_16K));
+}
+
+static u64 *apple_dart_test_reserved_table(struct kunit *test)
+{
+	struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(SZ_16K));
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	SetPageReserved(page);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_free_reserved, page),
+			0);
+	return page_address(page);
+}
+
+/*
+ * fw_mirror from the DART's own state: a T8132 DART its handed-over internal
+ * DCP names mirrors when locked without reserved tables and not borrowed; any
+ * other locked T8132 DART (the PMP's) keeps the retained-root path.
+ */
+static void apple_dart_test_t8132_fw_mirror_selection(struct kunit *test)
+{
+	struct apple_dart dart = { .locked = true };
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	/* A locked T8132 DART no display processor names: the PMP's. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, false));
+
+	dart.locked = false;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	dart.locked = true;
+	dart.fw_handoff = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	dart.fw_handoff = false;
+	dart.preserve_display = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+}
+
+/*
+ * A fw_mirror DART (here a T8132 internal display DART's layout): re-exported
+ * firmware segments take the protection of the live leaves that map them
+ * (read-only text, cacheable data); a region whose leaf maps another page
+ * keeps what it asked for. Any DART that is not fw_mirror is left alone.
+ */
+static void apple_dart_test_fw_mirror_prot(struct kunit *test)
+{
+	const u64 fields = GENMASK_ULL(51, 40) | BIT_ULL(0);
+	const phys_addr_t text_pa = 0x80000000ULL, data_pa = 0x80100000ULL;
+	const u64 dva = 0x10000000000ULL + (3ULL << 25);
+	struct iommu_resv_region text = {}, data = {}, moved = {}, mixed = {}, outside = {};
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart *dart;
+	LIST_HEAD(head);
+	u64 *root, *leaf;
+	void *regs;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-fw-mirror-prot-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->pgsize = SZ_16K;
+	dart->num_streams = 32;
+	dart->oas = 42;
+	dart->locked = true;
+	dart->fw_mirror = true;
+	/* The display DARTs' window: 64 GiB at 1 TiB. */
+	dart->locked_window[23] = 0x10000000000ULL;
+	root = apple_dart_test_reserved_table(test);
+	leaf = apple_dart_test_reserved_table(test);
+	KUNIT_ASSERT_TRUE(test, IS_ALIGNED(virt_to_phys(root) | virt_to_phys(leaf), SZ_16K));
+	writel(((virt_to_phys(root) >> dart->hw->ttbr_shift) << dart->hw->ttbr_addr_field_shift) |
+	       dart->hw->ttbr_valid, dart->regs + DART_TTBR(dart, 23, 0));
+	root[3] = (virt_to_phys(leaf) >> 4) | BIT_ULL(0);
+	/* Text: two read-only pages; data: one read-write page; all cacheable. */
+	leaf[0] = fields | (text_pa >> 4) | BIT_ULL(2);
+	leaf[1] = fields | ((text_pa + SZ_16K) >> 4) | BIT_ULL(2);
+	leaf[2] = fields | (data_pa >> 4);
+	/* Two pages that disagree: one read-only, one read-write. */
+	leaf[4] = fields | ((data_pa + SZ_32K) >> 4) | BIT_ULL(2);
+	leaf[5] = fields | ((data_pa + SZ_32K + SZ_16K) >> 4);
+	text = (struct iommu_resv_region){ .start = text_pa, .dva = dva, .length = SZ_32K,
+		.prot = IOMMU_READ | IOMMU_WRITE, .type = IOMMU_RESV_TRANSLATED };
+	data = (struct iommu_resv_region){ .start = data_pa, .dva = dva + SZ_32K, .length = SZ_16K,
+		.prot = IOMMU_READ | IOMMU_WRITE, .type = IOMMU_RESV_TRANSLATED };
+	moved = (struct iommu_resv_region){ .start = data_pa + SZ_16K, .dva = dva + SZ_32K,
+		.length = SZ_16K, .prot = IOMMU_READ | IOMMU_WRITE, .type = IOMMU_RESV_TRANSLATED };
+	mixed = (struct iommu_resv_region){ .start = data_pa + SZ_32K, .dva = dva + SZ_64K,
+		.length = SZ_32K, .prot = IOMMU_READ | IOMMU_WRITE, .type = IOMMU_RESV_TRANSLATED };
+	/* 64 GiB higher: the same slot bits, outside the window. */
+	outside = (struct iommu_resv_region){ .start = text_pa, .dva = dva + SZ_64G,
+		.length = SZ_32K, .prot = IOMMU_READ | IOMMU_WRITE, .type = IOMMU_RESV_TRANSLATED };
+	list_add_tail(&text.list, &head);
+	list_add_tail(&data.list, &head);
+	list_add_tail(&moved.list, &head);
+	list_add_tail(&mixed.list, &head);
+	list_add_tail(&outside.list, &head);
+	master.stream_maps[0].dart = dart;
+	__set_bit(23, master.stream_maps[0].sidmap);
+	pm_runtime_set_active(dart->dev);
+	pm_runtime_enable(dart->dev);
+
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
+	KUNIT_EXPECT_EQ(test, data.prot, IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
+	KUNIT_EXPECT_EQ(test, moved.prot, IOMMU_READ | IOMMU_WRITE);
+	KUNIT_EXPECT_EQ(test, mixed.prot, IOMMU_READ | IOMMU_WRITE);
+	KUNIT_EXPECT_EQ(test, outside.prot, IOMMU_READ | IOMMU_WRITE);
+
+	/* A leaf table outside reserved RAM is never mapped: nothing changes. */
+	text.prot = IOMMU_READ | IOMMU_WRITE;
+	ClearPageReserved(virt_to_page(leaf));
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	SetPageReserved(virt_to_page(leaf));
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	/* A four-level root is not walked: nothing changes. */
+	text.prot = IOMMU_READ | IOMMU_WRITE;
+	writel(dart->hw->tcr_4level, dart->regs + DART_TCR(dart, 23));
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	writel(0, dart->regs + DART_TCR(dart, 23));
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	/*
+	 * Not fw_mirror (a locked DART on the retained-root path, such as the
+	 * T8132 PMP's), with reserved tables, or unlocked: nothing changes.
+	 */
+	text.prot = IOMMU_READ | IOMMU_WRITE;
+	dart->fw_mirror = false;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+	dart->fw_mirror = true;
+	dart->fw_handoff = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+	dart->fw_handoff = false;
+	dart->locked = false;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+	dart->locked = true;
+
+	/* The same DART back on fw_mirror takes the leaves' protection again. */
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
+	pm_runtime_disable(dart->dev);
+}
+
+static struct apple_dart *apple_dart_test_keep_dart(struct kunit *test, const char *name)
+{
+	struct apple_dart *dart;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dev_set_drvdata(dart->dev, dart);
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	dart->hw = &apple_dart_hw_t8110;
+	dart->num_streams = 2;
+	return dart;
+}
+
+static void apple_dart_test_display_keep(struct kunit *test)
+{
+	struct device *no_data;
+	struct apple_dart *unsaved;
+	struct apple_dart *darts[11];
+	char name[32];
+	unsigned int i;
+
+	no_data = kunit_device_register(test, "apple-dart-keep-none");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, no_data);
+	KUNIT_EXPECT_EQ(test, apple_dart_display_keep(no_data, BIT(1), true), -ENODEV);
+
+	unsaved = apple_dart_test_keep_dart(test, "apple-dart-keep-unsaved");
+	KUNIT_EXPECT_EQ(test, apple_dart_display_keep(unsaved->dev, BIT(1), false), -ENOENT);
+
+	for (i = 0; i < ARRAY_SIZE(darts); i++) {
+		snprintf(name, sizeof(name), "apple-dart-keep-%u", i);
+		darts[i] = apple_dart_test_keep_dart(test, name);
+		writel(DART_T8110_TCR_TRANSLATE_ENABLE,
+		       darts[i]->regs + DART_TCR(darts[i], 1));
+		writel(darts[i]->hw->ttbr_valid | (0x1000 + i),
+		       darts[i]->regs + DART_TTBR(darts[i], 1, 0));
+	}
+
+	/* All 10 display DARTs (5 display processors x 2 DARTs) fit in keep[]. */
+	for (i = 0; i < 10; i++)
+		KUNIT_ASSERT_EQ(test, apple_dart_display_keep(darts[i]->dev, BIT(1), true), 0);
+
+	/* An 11th DART exceeds the table. */
+	KUNIT_EXPECT_EQ(test, apple_dart_display_keep(darts[10]->dev, BIT(1), true), -ENOSPC);
+
+	/* Clobber saved words and confirm every slot restores them cleanly. */
+	for (i = 0; i < 10; i++) {
+		writel(0, darts[i]->regs + DART_TCR(darts[i], 1));
+		writel(0, darts[i]->regs + DART_TTBR(darts[i], 1, 0));
+		KUNIT_EXPECT_EQ(test, apple_dart_display_keep(darts[i]->dev, BIT(1), false), 2);
+		KUNIT_EXPECT_EQ(test, readl(darts[i]->regs + DART_TCR(darts[i], 1)),
+				DART_T8110_TCR_TRANSLATE_ENABLE);
+		KUNIT_EXPECT_EQ(test, readl(darts[i]->regs + DART_TTBR(darts[i], 1, 0)),
+				darts[i]->hw->ttbr_valid | (0x1000 + i));
+		KUNIT_EXPECT_EQ(test, apple_dart_display_keep(darts[i]->dev, BIT(1), false), 0);
+	}
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
+	KUNIT_CASE(apple_dart_test_dapf_t8020_same),
+	KUNIT_CASE(apple_dart_test_dapf_t8020_replay),
 	KUNIT_CASE(apple_dart_test_strict_engines),
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
@@ -1493,6 +1813,9 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_locked_handoff),
 	KUNIT_CASE(apple_dart_test_sync_unknown_roots),
 	KUNIT_CASE(apple_dart_test_firmware_roots),
+	KUNIT_CASE(apple_dart_test_t8132_fw_mirror_selection),
+	KUNIT_CASE(apple_dart_test_fw_mirror_prot),
+	KUNIT_CASE(apple_dart_test_display_keep),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),
 	KUNIT_CASE(apple_dart_test_gated_commands),
 	KUNIT_CASE(apple_dart_test_resume_commands_failure),
