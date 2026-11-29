@@ -320,6 +320,11 @@ struct dcp_t6041_chain {
 	unsigned int num_domains;
 	/* T6040: an external chain's child_saved holds what its stop found */
 	bool child_valid;
+	/*
+	 * T6041: the external DCP this chain powers (apple,dcp), restarted after the wake as
+	 * T6040's are; 0 if none, and that DCP stays off after the wake.
+	 */
+	phandle dcp;
 };
 
 /*
