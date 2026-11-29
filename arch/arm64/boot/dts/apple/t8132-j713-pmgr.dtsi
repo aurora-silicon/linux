@@ -441,10 +441,6 @@
 	status = "okay";
 };
 
-&ps_sep {
-	status = "disabled";
-};
-
 &ps_isp_cpu {
 	status = "okay";
 };
