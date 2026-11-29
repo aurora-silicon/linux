@@ -24,9 +24,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 FUNCTIONS = ('apple_dart_mod_streams', 'apple_dart_domain_add_streams',
              'apple_dart_attach_paging_undo', 'apple_dart_attach_paging_drop_streams',
+             'apple_dart_cfg_pm_get', 'apple_dart_cfg_pm_put',
              'apple_dart_attach_dev_paging_unguarded')
-# Revisions before the undo have only the attach and the stream helpers.
-OPTIONAL = {'apple_dart_attach_paging_undo', 'apple_dart_attach_paging_drop_streams'}
+# Revisions before the undo have only the attach and the stream helpers, and
+# older ones take the runtime PM references inline.
+OPTIONAL = {'apple_dart_attach_paging_undo', 'apple_dart_attach_paging_drop_streams',
+            'apple_dart_cfg_pm_get', 'apple_dart_cfg_pm_put'}
 
 PRELUDE = r'''
 #include <errno.h>
@@ -100,6 +103,7 @@ static int idx_of_dart(struct apple_dart *d)
 }
 static void *dev_iommu_priv_get(struct device *dev) { (void)dev; return &cfg; }
 static int pm_runtime_get_sync(struct device *dev) { (void)dev; pm_count++; return 0; }
+static int pm_runtime_resume_and_get(struct device *dev) { (void)dev; pm_count++; return 0; }
 static void pm_runtime_put(struct device *dev) { (void)dev; pm_count--; }
 static int apple_dart_finalize_domain(struct apple_dart_domain *d, struct apple_dart_master_cfg *c)
 { (void)c; if (!finalize_ret) d->finalized = true; return finalize_ret; }

@@ -115,6 +115,7 @@ struct apple_dart {
     bool four_level, per_stream, tunneled, fw_mirror, fw_handoff;
     bool pending, preserve_display;
     bool isp_host, cold_ane, live_mtp, display_dark, display_tlb_stale;
+    unsigned int display_writers, display_dark_writers;
     bool cold_gen3, cold_gen3_pcie;
     u32 cold_gen3_sids;
     void *tunables;
@@ -412,6 +413,8 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *p, unsigned o)
                  'apple_dart_setup_translation(',
                  'static void apple_dart_attach_paging_undo(',
                  'static void apple_dart_attach_paging_drop_streams(',
+                 'static int apple_dart_cfg_pm_get(',
+                 'static void apple_dart_cfg_pm_put(',
                  'static int apple_dart_attach_dev_paging_unguarded(',
                  'static int apple_dart_attach_dev_paging_v27(',
                  'static int apple_dart_attach_dev_paging(',
