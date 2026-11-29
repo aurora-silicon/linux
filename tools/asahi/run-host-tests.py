@@ -214,10 +214,12 @@ ASAHI_TESTS = {
                                    'console-buf', 'console-widx', 'console-reinit'), out()),
     'brcmf-sae-vendor-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '9260e1f021e075713931f3c23c0a5fa1da936b0b'], KILL)],
+    'brcmf-join-cancel-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-recheck', 'skip-retry-disassoc', 'retry-wedge', 'no-barrier-arm'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
-                                   'wowl-s2idle-only', 'restore-pm'), out()),
+                                   'wowl-s2idle-only', 'restore-pm', 'resume-join'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],

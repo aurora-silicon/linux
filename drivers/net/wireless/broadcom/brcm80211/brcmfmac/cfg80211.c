@@ -2500,6 +2500,11 @@ static void brcmf_set_join_canceling(struct brcmf_cfg80211_vif *vif,
  * A replacement must not inherit completion of the cancelled firmware join.
  * Keep the old profile until its terminal event. The callback signals this
  * waiter without taking the wiphy lock held by the connect operation.
+ *
+ * A first cancel that times out fails the old host request and returns -EBUSY,
+ * still ignoring the old join's events. The next connect cancels again; if that
+ * also sees no terminal event, the firmware has had two disassociations and no
+ * join event for two timeouts, and the join is taken as gone.
  */
 static int brcmf_cancel_pending_join(struct brcmf_if *ifp)
 {
@@ -2510,29 +2515,40 @@ static int brcmf_cancel_pending_join(struct brcmf_if *ifp)
 	struct cfg80211_connect_resp_params failed = {
 		.status = WLAN_STATUS_AUTH_TIMEOUT,
 	};
+	bool retry = brcmf_join_canceling(vif);
 	int err;
 
-	if (!brcmf_join_canceling(vif)) {
-		reinit_completion(&vif->join_cancel_done);
-		brcmf_set_join_canceling(vif, true);
-		memcpy(scb.ea, vif->profile.bssid, ETH_ALEN);
-		err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, &scb,
-					     sizeof(scb));
-		if (err) {
+	reinit_completion(&vif->join_cancel_done);
+	brcmf_set_join_canceling(vif, true);
+	/*
+	 * Order the flag before the CONNECTING test. brcmf_notify_connect_status()
+	 * tests the flag before it ends a join and clears CONNECTING, so one of
+	 * the two sees the other.
+	 */
+	smp_mb();
+	if (!retry && !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+		goto ended;
+	memcpy(scb.ea, vif->profile.bssid, ETH_ALEN);
+	err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, &scb, sizeof(scb));
+	if (err) {
+		if (!retry)
 			brcmf_set_join_canceling(vif, false);
-			return -EBUSY;
-		}
+		return -EBUSY;
 	}
 	if (!wait_for_completion_timeout(&vif->join_cancel_done,
 					 BRCMF_JOIN_CANCEL_TIMEOUT)) {
-		/*
-		 * Fail the old host request once, but keep ignoring its firmware
-		 * completions until its terminal event. Never admit a new join yet.
-		 */
-		if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
-				       &vif->sme_state))
-			cfg80211_connect_done(ifp->ndev, &failed, GFP_KERNEL);
-		return -EBUSY;
+		/* The old join ended through the normal path just before the flag. */
+		if (!retry &&
+		    !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+			goto ended;
+		if (!retry) {
+			/* Fail the old host request once; keep ignoring its events. */
+			if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+					       &vif->sme_state))
+				cfg80211_connect_done(ifp->ndev, &failed, GFP_KERNEL);
+			return -EBUSY;
+		}
+		brcmf_dbg(CONN, "cancelled join sent no terminal event twice: taking it as gone\n");
 	}
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state);
@@ -2540,6 +2556,11 @@ static int brcmf_cancel_pending_join(struct brcmf_if *ifp)
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &vif->sme_state);
 	brcmf_set_join_canceling(vif, false);
 	return 0;
+
+ended:
+	/* Nothing left to cancel; a join that succeeded keeps the link. */
+	brcmf_set_join_canceling(vif, false);
+	return test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ? -EBUSY : 0;
 }
 
 static s32
@@ -5190,6 +5211,16 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
 		if (err)
 			goto out;
+		/* DOWN ends any firmware join, a cancelled one included. */
+		if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+				       &ifp->vif->sme_state)) {
+			struct cfg80211_connect_resp_params failed = {
+				.status = WLAN_STATUS_AUTH_TIMEOUT,
+			};
+
+			cfg80211_connect_done(ifp->ndev, &failed, GFP_KERNEL);
+		}
+		brcmf_set_join_canceling(ifp->vif, false);
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
 		if (err)
 			goto out;

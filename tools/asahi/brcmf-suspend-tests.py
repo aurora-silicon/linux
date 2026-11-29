@@ -201,6 +201,13 @@ enum { BRCMF_C_GET_PM, BRCMF_C_DOWN, BRCMF_C_UP, BRCMF_C_SET_PM };
 #define BRCMF_VIF_STATUS_CONNECTED 3
 #define WLAN_REASON_UNSPECIFIED 1
 #define test_bit(i,p) ((*(p)&BIT(i))!=0)
+#define BRCMF_VIF_STATUS_CONNECTING 5
+#define WLAN_STATUS_AUTH_TIMEOUT 16
+static bool test_and_clear_bit(int i, unsigned long *p) {bool o=test_bit(i,p);*p&=~BIT(i);return o;}
+struct cfg80211_connect_resp_params {int status;};
+static unsigned connect_failures, cancel_releases;
+static void cfg80211_connect_done(struct net_device *n,struct cfg80211_connect_resp_params *r,int g) {(void)n;(void)g;assert(r->status==WLAN_STATUS_AUTH_TIMEOUT);connect_failures++;}
+static void brcmf_set_join_canceling(struct brcmf_cfg80211_vif *v,bool b) {(void)v;assert(!b);cancel_releases++;}
 #define list_for_each_entry(v,h,m) for ((v)=(h)->first;(v);(v)=(v)->next)
 struct cfg80211_wowlan {bool any, magic_pkt;};
 #define BRCMF_FEAT_WOWL 3
@@ -294,6 +301,23 @@ int main(void) {
   cfg.suspended = true;
   assert(brcmf_cfg80211_resume(&wiphy) == (fail ? -EIO : 0));
   assert(reinit_step == (fail ? fail : 4) && !cfg.suspended);
+  cases++;
+ }
+ /* The reinit's DOWN ends a pending (or cancelled) join: fail it once, release the cancel. */
+ for (int connecting = 0; connecting < 2; connecting++) {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY) | (connecting ? BIT(BRCMF_VIF_STATUS_CONNECTING) : 0),
+   .wdev.iftype = NL80211_IFTYPE_STATION,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  reinit_step = fail_step = 0;
+  configured_pm = 2;
+  connect_failures = cancel_releases = 0;
+  cfg.suspended = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == 0);
+  assert(connect_failures == (unsigned)connecting && cancel_releases == 1);
+  assert(!test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif.sme_state));
   cases++;
  }
  /* Non-station or not-ready VIF skips non-WoW resume reinitialization. */
@@ -463,7 +487,8 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutation', choices=['country-gate', 'queue-reasons', 'worker-gate',
                                               'resume-order', 'tx-drain', 'lpas-resume',
-                                              's2idle-d3', 'wowl-s2idle-only', 'restore-pm'])
+                                              's2idle-d3', 'wowl-s2idle-only', 'restore-pm',
+                                              'resume-join'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -496,6 +521,8 @@ def main():
                             'return brcmf_restore_lpas(cfg, ifp);')
     elif args.mutation == 'restore-pm':
         body = body.replace('BRCMF_C_SET_PM, pm_mode)', 'BRCMF_C_SET_PM, 0)')
+    elif args.mutation == 'resume-join':
+        body = body.replace('\t\tbrcmf_set_join_canceling(ifp->vif, false);\n', '')
     elif args.mutation == 's2idle-d3':
         body = body.replace('if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
                             'if (false)')
