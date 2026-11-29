@@ -279,8 +279,10 @@ impl State {
     }
 
     fn open_fastpath(&self) -> Result {
-        if self.opened.load(Acquire) {
-            return Ok(());
+        // A failed transition may leave the firmware using this DMA ring.
+        // Keep the mapping and refuse new starts on this driver instance.
+        if self.retain_ring.load(Acquire) {
+            return Err(EIO);
         }
         let id = self.next_client_id.fetch_add(1, Relaxed);
         let ring = self.ring.lock();
@@ -324,8 +326,7 @@ impl State {
         if !self.opened.load(Acquire) {
             return Ok(());
         }
-        let mut msg = KVec::new();
-        msg.resize(12, 0, GFP_KERNEL)?;
+        let mut msg = [0; 12];
         msg[4..12].copy_from_slice(&self.client_id.load(Relaxed).to_le_bytes());
         let status =
             match self
@@ -356,9 +357,7 @@ impl State {
         self.open_fastpath()?;
         let interval_us = 1_000_000 / self.hz.load(Relaxed);
         if let Err(e) = self.control.enable(interval_us) {
-            if self.close_fastpath().is_err() {
-                self.retain_ring.store(true, Release);
-            }
+            let _ = self.close_fastpath();
             return Err(e);
         }
         self.active.store(true, Release);
