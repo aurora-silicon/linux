@@ -1348,7 +1348,13 @@
 				    "mcc-d", "mcc-e";
 			apple,display-coprocessors = <&dcp>;
 			apple,pinctrl = <&pinctrl_ap>;
-			status = "disabled";
+			/*
+			 * The SoC's wake controller sources every T8112 board has: the AOP, NUB
+			 * (PMU RTC alarm 58), SMC and both ATC ports. Boards with an MTP add its
+			 * sources (229, 231, 248).
+			 */
+			apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147
+					     154 155 156 157>;
 		};
 
 		cio_reset: reset-controller@23b790000 {
