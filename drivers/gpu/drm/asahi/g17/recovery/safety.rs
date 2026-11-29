@@ -16,10 +16,30 @@ static RETIRED: AtomicU64 = AtomicU64::new(0);
 /// [`crate::g17::now_ns`] of the latest successful retirement, zero before the first.
 static LAST_RETIRED_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Called for every command that retires without error.
-pub(crate) fn note_retired() {
+/// The newest publication ordinal among the commands that retired without error, and
+/// [`crate::g17::now_ns`] of the retirement that raised it (zero before the first).
+static NEWEST_RETIRED: AtomicU64 = AtomicU64::new(0);
+static NEWEST_RETIRED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Called for every command that retires without error, with its publication ordinal.
+pub(crate) fn note_retired(published: u64) {
+    let now = crate::g17::now_ns();
     RETIRED.fetch_add(1, Ordering::Relaxed);
-    LAST_RETIRED_NS.store(crate::g17::now_ns(), Ordering::Relaxed);
+    LAST_RETIRED_NS.store(now, Ordering::Relaxed);
+    if NEWEST_RETIRED.fetch_max(published, Ordering::Relaxed) < published {
+        NEWEST_RETIRED_NS.store(now, Ordering::Relaxed);
+    }
+}
+
+/// The newest retired publication ordinal and the nanoseconds since a retirement last raised
+/// it, or `None` before the first. Work published later than a waiting command keeps raising
+/// it while that command is overtaken ([`crate::g17::timeout::overtaken`]).
+pub(crate) fn newest_retired(now: u64) -> (u64, Option<u64>) {
+    let newest = NEWEST_RETIRED.load(Ordering::Relaxed);
+    match NEWEST_RETIRED_NS.load(Ordering::Relaxed) {
+        0 => (newest, None),
+        at => (newest, Some(now.saturating_sub(at))),
+    }
 }
 
 pub(super) fn retired() -> u64 {
