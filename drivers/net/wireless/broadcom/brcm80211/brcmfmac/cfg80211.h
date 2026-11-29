@@ -373,16 +373,22 @@ struct brcmf_cfg80211_wowl {
  * struct brcmf_ps_nap - load-adaptive PM2 sleep return of the primary interface
  *
  * @work: deferrable sampler of the frame counters.
+ * @lock: serialises the fields below and the sampler's firmware writes with
+ *	power-save changes, interface up/down and resume.
  * @frames: rx + tx packets at the last sample.
  * @stamp: jiffies at the last sample.
- * @armed: power save is on with no user timeout, so the sampler runs.
+ * @armed: power save is on with no user timeout, so the sampler runs. Kept
+ *	while the primary interface is down.
+ * @up: the primary interface is up.
  * @busy: the firmware holds the long sleep return, not the nap.
  */
 struct brcmf_ps_nap {
 	struct delayed_work work;
+	struct mutex lock;
 	unsigned long frames;
 	unsigned long stamp;
 	bool armed;
+	bool up;
 	bool busy;
 };
 

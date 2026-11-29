@@ -3500,6 +3500,7 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return -ENOENT;
 }
 
+/* Call with ps_nap.lock held. */
 static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 {
 	struct net_device *ndev = cfg_to_ndev(cfg);
@@ -3510,10 +3511,42 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
 }
 
-static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg)
+/*
+ * Write the nap again and restart the sampler from the idle state. Used when
+ * the firmware may no longer hold what ps_nap.busy says: after the primary
+ * interface comes back up and after resume. Call with ps_nap.lock held.
+ */
+static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_if *ifp)
 {
+	if (!cfg->ps_nap.armed || !cfg->ps_nap.up)
+		return;
+
+	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+				    BRCMF_PS_NAP_TIMEOUT_MS)) {
+		/* Leave busy set so the next idle sample writes the nap. */
+		cfg->ps_nap.busy = true;
+	} else {
+		cfg->ps_nap.busy = false;
+	}
+	brcmf_ps_nap_start(cfg);
+}
+
+/*
+ * Stop the sampler. With @disarm the user's power-save setting changed and
+ * the nap is forgotten; without it the primary interface went down and the
+ * nap comes back with it. Must not be called with ps_nap.lock held.
+ */
+static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
+{
+	mutex_lock(&cfg->ps_nap.lock);
+	if (disarm)
+		cfg->ps_nap.armed = false;
+	else
+		cfg->ps_nap.up = false;
+	mutex_unlock(&cfg->ps_nap.lock);
+	/* The work rechecks armed and up under the lock and does not requeue. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
-	cfg->ps_nap.armed = false;
 }
 
 static void brcmf_ps_nap_work(struct work_struct *work)
@@ -3525,8 +3558,10 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 	unsigned long frames, now = jiffies;
 	bool busy;
 
-	if (!ifp || !check_vif_up(ifp->vif))
-		return;
+	mutex_lock(&cfg->ps_nap.lock);
+	if (!cfg->ps_nap.armed || !cfg->ps_nap.up || !ifp ||
+	    !check_vif_up(ifp->vif))
+		goto out;
 
 	frames = ifp->ndev->stats.rx_packets + ifp->ndev->stats.tx_packets;
 	busy = (frames - cfg->ps_nap.frames) * HZ >
@@ -3542,6 +3577,8 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 
 	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
+out:
+	mutex_unlock(&cfg->ps_nap.lock);
 }
 
 static s32
@@ -3566,7 +3603,7 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	 */
 	cfg->pwr_save = enabled;
 	if (ifp->bsscfgidx == 0)
-		brcmf_ps_nap_stop(cfg);
+		brcmf_ps_nap_stop(cfg, true);
 	if (!check_vif_up(ifp->vif)) {
 
 		brcmf_dbg(INFO, "Device is not ready, storing the value in cfg_info struct\n");
@@ -3597,9 +3634,13 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	if (err) {
 		bphy_err(drvr, "Unable to set pm timeout, (%d)\n", err);
 	} else if (nap) {
+		mutex_lock(&cfg->ps_nap.lock);
 		cfg->ps_nap.busy = false;
 		cfg->ps_nap.armed = true;
-		brcmf_ps_nap_start(cfg);
+		/* Going down already stopped the sampler: leave it to up. */
+		if (cfg->ps_nap.up)
+			brcmf_ps_nap_start(cfg);
+		mutex_unlock(&cfg->ps_nap.lock);
 	}
 
 done:
@@ -5179,8 +5220,10 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 	}
 out:
 	cfg->suspended = false;
-	if (cfg->ps_nap.armed)
-		brcmf_ps_nap_start(cfg);
+	/* LPAS or a firmware reset may have changed pm2_sleep_ret. */
+	mutex_lock(&cfg->ps_nap.lock);
+	brcmf_ps_nap_resync(cfg, ifp);
+	mutex_unlock(&cfg->ps_nap.lock);
 	brcmf_cfg80211_update_country(cfg);
 	return err;
 }
@@ -9393,6 +9436,13 @@ s32 brcmf_cfg80211_up(struct net_device *ndev)
 
 	mutex_lock(&cfg->usr_sync);
 	err = __brcmf_cfg80211_up(ifp);
+	if (!err && ifp->bsscfgidx == 0) {
+		/* Bring the nap back if power save kept it armed over down. */
+		mutex_lock(&cfg->ps_nap.lock);
+		cfg->ps_nap.up = true;
+		brcmf_ps_nap_resync(cfg, ifp);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
 	mutex_unlock(&cfg->usr_sync);
 
 	return err;
@@ -9404,12 +9454,13 @@ s32 brcmf_cfg80211_down(struct net_device *ndev)
 	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
 	s32 err = 0;
 
+	/* No sampler iovar may race the teardown below. */
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_stop(cfg, false);
+
 	mutex_lock(&cfg->usr_sync);
 	err = __brcmf_cfg80211_down(ifp);
 	mutex_unlock(&cfg->usr_sync);
-
-	if (ifp->bsscfgidx == 0)
-		brcmf_ps_nap_stop(cfg);
 
 	return err;
 }
@@ -9910,6 +9961,7 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 	wiphy_delayed_work_init(&cfg->awdl_timeout, brcmf_awdl_timeout);
 	wiphy_work_init(&cfg->awdl_cleanup, brcmf_awdl_cleanup);
 	INIT_DEFERRABLE_WORK(&cfg->ps_nap.work, brcmf_ps_nap_work);
+	mutex_init(&cfg->ps_nap.lock);
 	INIT_LIST_HEAD(&cfg->vif_list);
 	cfg->force_band_setup = true;
 

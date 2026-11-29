@@ -80,7 +80,8 @@ struct brcmf_cfg80211_info { struct brcmf_pub *pub;
  bool suspended, country_pending, force_band_setup; char country_alpha2[2];
 unsigned long scan_status; struct wiphy *wiphy;
 struct {struct brcmf_cfg80211_vif *first;} vif_list;
-struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl; };
+struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl;
+struct {int work, lock;} ps_nap; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct regulatory_request { char alpha2[2]; int initiator; };
 struct brcmf_fil_country_le { char alpha2[2]; __le32 rev; char ccode[4]; };
@@ -225,6 +226,11 @@ static void brcmf_delay(int t) {(void)t;}
 static void brcmf_set_mpc(struct brcmf_if *i,int v) {(void)i;(void)v;can_command();}
 static int brcmf_configure_wowl(struct brcmf_cfg80211_info *c,struct brcmf_if *i,struct cfg80211_wowlan *w) {(void)c;(void)i;(void)w;can_command();return 0;}
 static void brcmf_keepalive_start(struct brcmf_if *i,int n) {(void)i;(void)n;can_command();}
+/* The nap sampler itself is covered by brcmf-ps-nap-tests.py. */
+#define cancel_delayed_work_sync(w) ((void)(w))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *c,struct brcmf_if *i) {(void)c;(void)i;}
 '''
 
 MAIN = r'''
