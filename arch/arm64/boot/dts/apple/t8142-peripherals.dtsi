@@ -138,6 +138,34 @@
 		reg = <0x5 0x6180000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 895 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_dispext0_adma>;
+		status = "disabled";
+	};
+
+	/*
+	 * dispext0's own ADMAC, which feeds its DisplayPort audio (dp-audio1): one TX channel.
+	 * Its window is the DART's ADT vm-base and vm-size (1 TiB, 64 GiB). The boot loader
+	 * copies the control block's ADT tunables into admac_dispext0_ced_ssw (by a board's
+	 * admac-dispext0-control alias).
+	 */
+	admac_dispext0: dma-controller@506140000 {
+		compatible = "apple,t8142-display-admac", "apple,t6050-display-admac";
+		reg = <0x5 0x6140000 0x0 0x24000>;
+		dma-channels = <1>;
+		interrupts-extended = <&aic AIC_IRQ 894 IRQ_TYPE_LEVEL_HIGH>, <0>, <0>, <0>;
+		iommus = <&dispext0_isoc_dart 30>;
+		#dma-cells = <1>;
+		power-domains = <&ps_dispext0_adma>;
+		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+		apple,admac-control = <&admac_dispext0_ced_ssw>;
+		status = "disabled";
+	};
+
+	admac_dispext0_ced_ssw: dma-control@5062f4000 {
+		compatible = "apple,t8142-admac-control", "apple,admac-control";
+		reg = <0x5 0x62f4000 0x0 0x4000>,
+		      <0x5 0x61a0000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 896 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
 	};
 
@@ -163,6 +191,29 @@
 		reg = <0x3 0xaa180000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 970 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_dispext1_adma>;
+		status = "disabled";
+	};
+
+	/* dispext1's own ADMAC, which feeds its DisplayPort audio (dp-audio2): one TX channel. */
+	admac_dispext1: dma-controller@3aa140000 {
+		compatible = "apple,t8142-display-admac", "apple,t6050-display-admac";
+		reg = <0x3 0xaa140000 0x0 0x24000>;
+		dma-channels = <1>;
+		interrupts-extended = <&aic AIC_IRQ 969 IRQ_TYPE_LEVEL_HIGH>, <0>, <0>, <0>;
+		iommus = <&dispext1_isoc_dart 30>;
+		#dma-cells = <1>;
+		power-domains = <&ps_dispext1_adma>;
+		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+		apple,admac-control = <&admac_dispext1_ced_ssw>;
+		status = "disabled";
+	};
+
+	admac_dispext1_ced_ssw: dma-control@3aa2f4000 {
+		compatible = "apple,t8142-admac-control", "apple,admac-control";
+		reg = <0x3 0xaa2f4000 0x0 0x4000>,
+		      <0x3 0xaa1a0000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 971 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
 	};
 
@@ -630,6 +681,29 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
+		status = "disabled";
+	};
+
+	/*
+	 * ADT pmgr devices DISPEXT1_ADMA (id 98, +0x3b0) and DISPEXT0_ADMA (id 112, +0x420).
+	 * Their parents (DISPEXT{1,0}_FE) belong to the external display engines handed over
+	 * powered by the boot loader and stay undescribed.
+	 */
+	ps_dispext1_adma: power-controller@3b0 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3b0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext1_adma";
+		status = "disabled";
+	};
+
+	ps_dispext0_adma: power-controller@420 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x420 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext0_adma";
 		status = "disabled";
 	};
 
