@@ -1300,7 +1300,47 @@ fail:
 	return ret;
 }
 
-/* The consumer-switched states from @consumer's domain up, child first. */
+/* A power state node the DT marks consumer-switched, bound or not. */
+static bool apple_pmgr_ps_is_consumer_node(struct device_node *np)
+{
+	return of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np) &&
+	       of_property_read_bool(np, "apple,consumer-switched");
+}
+
+/*
+ * The bound state of the consumer-switched node @np. -EPROBE_DEFER while its
+ * driver has not finished binding, so no part of a chain is switched without
+ * the rest; -ENODEV if it or its PMGR is disabled and so never binds; -EINVAL
+ * for a policy probe refuses.
+ */
+static int apple_pmgr_ps_consumer_hop(struct device_node *np, struct apple_pmgr_ps **out)
+{
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps = NULL;
+
+	*out = NULL;
+	if (!of_device_is_available(np) || !np->parent || !of_device_is_available(np->parent))
+		return -ENODEV;
+	if (!of_property_read_bool(np, "apple,firmware-owned"))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+	if (pdev->dev.driver == &apple_pmgr_ps_driver.driver && device_is_bound(&pdev->dev))
+		ps = platform_get_drvdata(pdev);
+	put_device(&pdev->dev);
+	if (!ps)
+		return -EPROBE_DEFER;
+	if (!ps->consumer_switched)
+		return -EINVAL;
+	*out = ps;
+	return 0;
+}
+
+/*
+ * The consumer-switched states from @consumer's domain up, child first.
+ * -EPROBE_DEFER while any of them is not bound yet.
+ */
 static int apple_pmgr_ps_consumer_chain(struct device *consumer,
 					struct apple_pmgr_ps **chain)
 {
@@ -1337,7 +1377,6 @@ static int apple_pmgr_ps_consumer_chain(struct device *consumer,
 		}
 		of_for_each_phandle(&it, rc, seen[seen_nr - 1], "power-domains",
 				    "#power-domain-cells", -1) {
-			struct platform_device *pdev;
 			struct apple_pmgr_ps *ps = NULL;
 
 			if (!it.node)
@@ -1362,16 +1401,12 @@ static int apple_pmgr_ps_consumer_chain(struct device *consumer,
 				if (!hop_pmc)
 					hop_pmc = of_node_get(it.node);
 			}
-			pdev = of_find_device_by_node(it.node);
-			if (pdev && pdev->dev.driver == &apple_pmgr_ps_driver.driver)
-				ps = platform_get_drvdata(pdev);
-			if (pdev)
-				put_device(&pdev->dev);
-			if (!ps || !ps->consumer_switched)
+			/* Which hops belong to the chain is the DT's call, not probe order's. */
+			if (!apple_pmgr_ps_is_consumer_node(it.node))
 				continue;
-			if (next) {
+			err = next ? -EINVAL : apple_pmgr_ps_consumer_hop(it.node, &ps);
+			if (err) {
 				of_node_put(it.node);
-				err = -EINVAL;
 				goto out;
 			}
 			next = of_node_get(it.node);
