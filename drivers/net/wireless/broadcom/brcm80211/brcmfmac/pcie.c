@@ -3626,10 +3626,15 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	if (apple_radio_sleep_owned(dev)) {
 		brcmf_bus_cancel_reset_work(bus);
 		devinfo->sleep_reset_blocked = true;
-		/* A reset can have returned while firmware loading is still async. */
-		if (!smp_load_acquire(&devinfo->setup_complete))
-			return -EBUSY;
 	}
+	/*
+	 * A reset can have returned while firmware loading is still async, and so can the
+	 * probe of a resume that found the device without its firmware
+	 * (brcmf_pcie_pm_leave_D3()). The bus is attached only when that setup is done, and
+	 * the steps below need it.
+	 */
+	if (!smp_load_acquire(&devinfo->setup_complete))
+		return -EBUSY;
 
 	/* Stop new packets and drain ndo_start_xmit before taking the bus down.
 	 * The BUS reason prevents completion flow control from waking the queue.
