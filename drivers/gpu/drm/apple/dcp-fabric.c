@@ -168,15 +168,6 @@ struct apple_dcp_typec_port {
 	unsigned long tb_last_until[2];
 };
 
-/*
- * HDMI hotplug often blinks: a monitor waking up or switching inputs drops
- * HPD for a second or so.  A Thunderbolt tunnel never moves once it has a
- * pipeline, so without dual-stream docks one may not take the hybrid until
- * HDMI has been quiet for this long, or a tunnel waiting for a pipeline
- * would take it in the blink and keep the returning HDMI display dark.
- */
-#define DCP_HDMI_HOLD_MS	10000
-
 static DEFINE_MUTEX(dcp_typec_fabric_lock);
 
 static LIST_HEAD(dcp_typec_ports);
@@ -5435,6 +5426,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
+	dcp_hdmi_hpd_observed(dcp, high, debounced);
 }
 
 /* A failed HDMI connect that a retry may fix; see dcp_fabric_hdmi_retry(). */

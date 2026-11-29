@@ -32,6 +32,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "dcp-edr.h"
+#include "dcp-hdmi.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
 #include "iomfb-dfb.h"
@@ -3216,6 +3217,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	struct apple_connector *connector = dcp->connector;
 	/* sampled before complete_all() lets dcp_poweron() clear it */
 	bool poweron_hpd = READ_ONCE(dcp->typec_poweron_hpd);
+	bool hdmi_replug = false;
 	unsigned int action;
 
 	/* DCP issues hotplug_gated callbacks after SetPowerState() calls on
@@ -3265,6 +3267,18 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/*
+	 * DCP lost the fixed HDMI display after its converter's power-up HPD
+	 * blink: report the unplug only if HPD stays low, see struct
+	 * dcp_hdmi_blink. Its replug then retrains the mode.
+	 */
+	if (!(*connected) && dcp_hdmi_hold_unplug(dcp)) {
+		dcp_mode_invalidate(&dcp->mode_state);
+		schedule_work(&dcp->vblank_wq);
+		return;
+	}
+	if (*connected)
+		hdmi_replug = dcp_hdmi_replugged(dcp);
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
 		complete_all(&dcp->typec_iomfb_hpd_ready);
 
@@ -3298,6 +3312,9 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dcp->swap_watchdog_retrains = 0;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
+	/* The connector stayed connected through the held unplug. */
+	if (hdmi_replug)
+		action |= DCP_HOTPLUG_NOTIFY;
 	dcp_handle_hotplug_actions(dcp, action);
 	/* Fresh modes and positive firmware HPD, not lane-count negotiation,
 	 * make IOMFB ready for the resume modeset. */
