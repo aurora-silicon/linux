@@ -82,13 +82,14 @@ struct apple_atcphy { const struct hw *hw; void *dev; int mode; int lock; };
 struct phy { struct apple_atcphy *a; };
 static struct apple_atcphy *phy_get_drvdata(struct phy *p) { return p->a; }
 static bool dp_on;
-static int calls_rate, calls_other, last_rate = -1;
+static int calls_rate, calls_stop, calls_other, last_rate = -1;
 static bool atcphy_t8132_dp_on(struct apple_atcphy *a) { return dp_on; }
 static int j700_dp_configure(struct apple_atcphy *a, struct phy_configure_opts_dp *o) { calls_other++; return 0; }
 static int atcphy_dpphy_configure_t8122(struct apple_atcphy *a, struct phy_configure_opts_dp *o) { calls_other++; return 0; }
 static void atcphy_restore_after_pd_off(struct apple_atcphy *a) { }
 static int atcphy_dp_set_rate_t8122(struct apple_atcphy *a, u32 r) { calls_other++; return 0; }
 static int atcphy_dp_configure(struct apple_atcphy *a, enum atcphy_dp_link_rate lr) { calls_rate++; last_rate = lr; return 0; }
+static int atcphy_dp_stop(struct apple_atcphy *a) { calls_stop++; return 0; }
 #define guard(x) (void)
 #define dev_dbg(...) do { } while (0)
 #define dev_err(...) do { } while (0)
@@ -121,6 +122,10 @@ int main(void)
 			assert(ret == 0 && !calls_rate && !calls_other);
 		cases++;
 	}
+	/* Link rate 0 stops the active DP link without programming a new rate. */
+	calls_rate = calls_stop = calls_other = 0;
+	union phy_configure_opts stop = { .dp = { .set_rate = true, .link_rate = 0 } };
+	assert(atcphy_dpphy_configure(&p, &stop) == 0 && calls_stop == 1 && !calls_rate && !calls_other);
 	/* An unknown rate is still refused. */
 	union phy_configure_opts bad = { .dp = { .set_rate = true, .link_rate = 4321 } };
 	assert(atcphy_dpphy_configure(&p, &bad) == -EINVAL);
