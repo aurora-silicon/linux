@@ -154,7 +154,7 @@ static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
 struct apple_epic_service {bool torndown; unsigned pins;};
 struct apple_dcp_afkep {int endpoint;};
 struct audiosrv_data {
-    struct lock srv_rwsem, plug_lock;
+    struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
     struct apple_epic_service *srv;
     bool plugged, is_open;
     u64 gen, v27_boot_gen;
