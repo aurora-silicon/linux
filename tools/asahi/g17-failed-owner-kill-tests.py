@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+"""The kill gate for a closed VM that the host watchdog failed, with no GPU recovery.
+
+On 25G83 only a ContextKill (and the restart it raises) removes a closed context's published
+work: the host cannot take it back. Every kill route first needs the context's render pairs to
+count as idle for the kill decision (`teardown_idle`, `counts_idle`). The production
+`teardown_idle`, `idle_for` and `counts_idle` (runtime/render/teardown.rs), and the Pair
+predicates they read (queue/render.rs), are compiled against host stubs for the pair's memory,
+cursors and VM status. This is not GPU execution.
+
+Checks:
+- A closed VM that a GPU recovery found guilty, its pair quarantined with published work,
+  counts idle for the kill once a restart followed the close (as before).
+- A closed VM that the host watchdog failed as its own (M4 Pro, 2026-11-29: VM 43620, the
+  compute command hung at the head of its queue for 30.7 s, no recovery ran) counts idle for
+  the kill too. Before the fix it never does: its kill is never considered, its hung command
+  stays at the head of the GPU, and every later VM's watchdog defers behind it, then fails.
+- A pair whose owner is still open, or whose VM did not fail, never counts idle for the kill.
+
+Which rule releases such a pair after its kill, and whether later VMs are spared behind it,
+are owner decisions (PR design); this test asserts neither.
+"""
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi/g17'
+
+
+def item(source, signature):
+    start = source.index(signature)
+    # Doc comments and attributes directly above the item go with it.
+    begin = source.index('{', start)
+    depth, end = 1, begin + 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start:end]
+
+
+def fixture():
+    render = (ROOT / 'queue/render.rs').read_text()
+    teardown = (ROOT / 'runtime/render/teardown.rs').read_text()
+    pair = '\n'.join(item(render, name) for name in [
+        'pub(crate) fn idle_for_context(', 'pub(crate) fn executed_for_kill(',
+        'fn executed_unstamped(', 'fn holds_only_owed_stamps(', 'pub(crate) fn guilty_for_kill(',
+        'fn guilty_unretired(', 'pub(crate) fn guilty_released('])
+    gate = '\n'.join(item(teardown, name).replace('pub(in crate::g17::runtime) ', '')
+                     for name in ['pub(in crate::g17::runtime) fn teardown_idle(', 'fn idle_for('])
+    counts = item(teardown, 'fn counts_idle(')
+    return r'''
+#![allow(dead_code, unused_imports)]
+use std::sync::Arc;
+use std::cell::Cell;
+type Result<T = ()> = std::result::Result<T, i32>;
+const ETIMEDOUT: i32 = -110;
+
+pub struct VmStatus { error: Cell<i32>, recovery_guilty: Cell<bool> }
+impl VmStatus {
+    fn get(&self) -> i32 { self.error.get() }
+    fn recovery_guilty(&self) -> bool { self.recovery_guilty.get() }
+}
+pub struct Context { status: Arc<VmStatus>, closed_restarted: Cell<bool>, killed: Cell<bool> }
+impl Context {
+    fn status(&self) -> &Arc<VmStatus> { &self.status }
+    fn restarted_since_close(&self, _generation: u64) -> bool { self.closed_restarted.get() }
+    fn kill_published(&self) -> bool { self.killed.get() }
+    fn scheduler_va(&self) -> u64 { 0x1000 }
+}
+pub struct Cursors { done: u32, read: u32, write: u32 }
+pub struct Graph { m5: bool }
+impl Graph {
+    fn is_m5(&self) -> bool { self.m5 }
+    fn cursors(&self) -> Result<[Cursors; 2]> {
+        Ok([Cursors { done: 1, read: 2, write: 2 }, Cursors { done: 1, read: 2, write: 2 }])
+    }
+}
+pub struct Memory { context: Arc<Context>, graph: Graph }
+pub struct FreeList;
+impl FreeList { fn counters(&self) -> Result<[u64; 2]> { Ok([5, 3]) } }
+pub struct Ticket { ordinal: u64 }
+pub struct Active { outer_published: bool, stamps_owed: bool, ticket: Ticket }
+mod retirement {
+    pub struct Snapshot;
+    impl Snapshot { pub fn executed_and_consumed(self) -> bool { false } }
+}
+mod observation {
+    // The pair's groups never ran: the failed command ahead of them holds the GPU.
+    pub fn snapshot(_: &super::Memory, _: u64) -> super::Result<super::retirement::Snapshot> {
+        Ok(super::retirement::Snapshot)
+    }
+}
+pub struct Pair {
+    memory: Memory, quarantined: bool, owner: Option<u64>, prepared: Option<()>,
+    active: Vec<Active>, free_list: FreeList, ordinal: u64, guilty_released: bool,
+}
+impl Pair {
+    fn context(&self) -> &Arc<Context> { &self.memory.context }
+    fn in_flight(&self) -> bool { !self.active.is_empty() }
+    fn switch_in_flight(&self) -> Option<u64> { None }
+''' + pair + r'''
+}
+pub struct Entry {
+    context: Option<Arc<Context>>, pair: Option<Pair>, preparing: Option<()>, growing: bool,
+    borrowed_switch: Option<u64>,
+}
+pub struct RenderState { entries: Vec<Option<Entry>> }
+impl RenderState {
+''' + gate + r'''
+}
+''' + counts + r'''
+
+/// A closed owner's quarantined pair of `context` holding two published groups that never ran.
+fn state(context: &Arc<Context>, owner: Option<u64>) -> RenderState {
+    let active = (0..2).map(|ordinal| Active { outer_published: true, stamps_owed: false,
+        ticket: Ticket { ordinal } }).collect();
+    let pair = Pair { memory: Memory { context: context.clone(), graph: Graph { m5: false } },
+        quarantined: true, owner, prepared: None, active, free_list: FreeList, ordinal: 476396,
+        guilty_released: false };
+    RenderState { entries: vec![Some(Entry { context: Some(context.clone()), pair: Some(pair),
+        preparing: None, growing: false, borrowed_switch: None })] }
+}
+
+fn context(error: i32, recovery_guilty: bool, restarted: bool) -> Arc<Context> {
+    Arc::new(Context { status: Arc::new(VmStatus { error: Cell::new(error),
+        recovery_guilty: Cell::new(recovery_guilty) }), closed_restarted: Cell::new(restarted),
+        killed: Cell::new(false) })
+}
+
+fn main() {
+    // As before: a recovery found the VM guilty, and a restart followed its close.
+    let guilty = context(-5, true, true);
+    assert!(state(&guilty, None).teardown_idle(&guilty, 7).unwrap(), "a guilty closed VM's kill is considered");
+    // Never for an open owner, and never for a VM that did not fail.
+    let failed = context(ETIMEDOUT, false, false);
+    assert!(!state(&failed, Some(26302)).teardown_idle(&failed, 7).unwrap(), "an open owner's pair holds its kill");
+    let healthy = context(0, false, false);
+    assert!(!state(&healthy, None).teardown_idle(&healthy, 7).unwrap(), "a VM that did not fail waits for its work");
+    println!("PASS reference: a guilty closed VM is killable; an open owner or a healthy VM is not");
+    // The M4 Pro wedge of 2026-11-29: the host watchdog failed the VM as its own, no recovery ran, its owner
+    // closed. Its kill must be considered, or its hung command blocks every other VM for good.
+    assert!(state(&failed, None).teardown_idle(&failed, 7).unwrap(),
+        "a closed VM the watchdog failed (no recovery) never becomes killable");
+    println!("PASS watchdog-failed: a closed VM the host watchdog failed is killable without a recovery");
+}
+'''
+
+
+def main():
+    code = fixture()
+    with tempfile.TemporaryDirectory(prefix='g17-failed-owner-kill-') as tmp:
+        path = Path(tmp) / 'kill.rs'
+        path.write_text(code)
+        binary = path.with_suffix('')
+        built = subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Awarnings', str(path),
+                                '-o', str(binary)], capture_output=True, text=True)
+        if built.returncode:
+            print(built.stdout + built.stderr)
+            print('failed-owner-kill harness did not compile')
+            return 1
+        ran = subprocess.run([str(binary)], capture_output=True, text=True)
+        print(ran.stdout + ran.stderr, end='')
+        return ran.returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main())
