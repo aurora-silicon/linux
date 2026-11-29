@@ -2219,7 +2219,7 @@ static void pci_configure_mps(struct pci_dev *dev)
 	 * supported value unless limited by the PCIE_BUS_PEER2PEER case.
 	 */
 	if (pci_pcie_type(dev) == PCI_EXP_TYPE_RC_END) {
-		if (pcie_bus_config == PCIE_BUS_PEER2PEER)
+		if (pcie_bus_mps_policy(dev->bus) == PCIE_BUS_PEER2PEER)
 			mps = 128;
 		else
 			mps = 128 << dev->pcie_mpss;
@@ -2240,7 +2240,7 @@ static void pci_configure_mps(struct pci_dev *dev)
 	if (mps == p_mps)
 		return;
 
-	if (pcie_bus_config == PCIE_BUS_TUNE_OFF) {
+	if (pcie_bus_mps_policy(dev->bus) == PCIE_BUS_TUNE_OFF) {
 		pci_warn(dev, "Max Payload Size %d, but upstream %s set to %d; if necessary, use \"pci=pcie_bus_safe\" and report a bug\n",
 			 mps, pci_name(bridge), p_mps);
 		return;
@@ -2250,7 +2250,7 @@ static void pci_configure_mps(struct pci_dev *dev)
 	 * Fancier MPS configuration is done later by
 	 * pcie_bus_configure_settings()
 	 */
-	if (pcie_bus_config != PCIE_BUS_DEFAULT)
+	if (pcie_bus_mps_policy(dev->bus) != PCIE_BUS_DEFAULT)
 		return;
 
 	mpss = 128 << dev->pcie_mpss;
@@ -2938,7 +2938,7 @@ static void pcie_write_mps(struct pci_dev *dev, int mps)
 {
 	int rc;
 
-	if (pcie_bus_config == PCIE_BUS_PERFORMANCE) {
+	if (pcie_bus_mps_policy(dev->bus) == PCIE_BUS_PERFORMANCE) {
 		mps = 128 << dev->pcie_mpss;
 
 		if (pci_pcie_type(dev) != PCI_EXP_TYPE_ROOT_PORT &&
@@ -2973,7 +2973,7 @@ static void pcie_write_mrrs(struct pci_dev *dev)
 	 * In the "safe" case, do not configure the MRRS.  There appear to be
 	 * issues with setting MRRS to 0 on a number of devices.
 	 */
-	if (pcie_bus_config != PCIE_BUS_PERFORMANCE)
+	if (pcie_bus_mps_policy(dev->bus) != PCIE_BUS_PERFORMANCE)
 		return;
 
 	/*
@@ -3005,13 +3005,14 @@ static void pcie_write_mrrs(struct pci_dev *dev)
 
 static int pcie_bus_configure_set(struct pci_dev *dev, void *data)
 {
+	enum pcie_bus_config_types policy;
 	int mps, orig_mps;
 
 	if (!pci_is_pcie(dev))
 		return 0;
 
-	if (pcie_bus_config == PCIE_BUS_TUNE_OFF ||
-	    pcie_bus_config == PCIE_BUS_DEFAULT)
+	policy = pcie_bus_mps_policy(dev->bus);
+	if (policy == PCIE_BUS_TUNE_OFF || policy == PCIE_BUS_DEFAULT)
 		return 0;
 
 	mps = 128 << *(u8 *)data;
@@ -3034,6 +3035,7 @@ static int pcie_bus_configure_set(struct pci_dev *dev, void *data)
  */
 void pcie_bus_configure_settings(struct pci_bus *bus)
 {
+	enum pcie_bus_config_types policy;
 	u8 smpss = 0;
 
 	if (!bus->self)
@@ -3042,15 +3044,17 @@ void pcie_bus_configure_settings(struct pci_bus *bus)
 	if (!pci_is_pcie(bus->self))
 		return;
 
+	policy = pcie_bus_mps_policy(bus);
+
 	/*
 	 * FIXME - Peer to peer DMA is possible, though the endpoint would need
 	 * to be aware of the MPS of the destination.  To work around this,
 	 * simply force the MPS of the entire system to the smallest possible.
 	 */
-	if (pcie_bus_config == PCIE_BUS_PEER2PEER)
+	if (policy == PCIE_BUS_PEER2PEER)
 		smpss = 0;
 
-	if (pcie_bus_config == PCIE_BUS_SAFE) {
+	if (policy == PCIE_BUS_SAFE) {
 		smpss = bus->self->pcie_mpss;
 
 		pcie_find_smpss(bus->self, &smpss);
