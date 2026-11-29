@@ -717,9 +717,13 @@ register_kms:
 	ret = dcp_iboot_kms_init(ib);
 	if (ret)
 		return ret;
-	ret = avep_init(dcp);
-	if (ret)
-		dev_warn(dev, "DP/HDMI audio init failed: %d\n", ret);
+#if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
+	if (hdmi_audio) {
+		ret = avep_init(dcp);
+		if (ret)
+			dev_warn(dev, "DP/HDMI audio init failed: %d\n", ret);
+	}
+#endif
 	if (sink) {
 		ret = dcp_iboot_set_boot_mode(ib);
 		if (ret)
