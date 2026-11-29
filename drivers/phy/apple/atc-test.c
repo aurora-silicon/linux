@@ -2044,6 +2044,105 @@ static void atcphy_test_t8152_dp_usb3_stop_park_fail(struct kunit *test)
 			ATCPHY_TEST_T8152_LANE0_UP);
 }
 
+static int atcphy_test_t8152_pm_get_ok(struct apple_atcphy *atcphy,
+				       struct atcphy_usb3_pm *pm)
+{
+	return 0;
+}
+
+static int atcphy_test_t8152_port_off_fail(struct apple_atcphy *atcphy,
+					   struct atcphy_usb3_pm *pm)
+{
+	return -EIO;
+}
+
+static int atcphy_test_t8152_port_off_ok(struct apple_atcphy *atcphy,
+					 struct atcphy_usb3_pm *pm)
+{
+	return 1;
+}
+
+/* Failed SuperSpeed port-off in Pin D USB3 teardown must abort before parking or lane down. */
+static void atcphy_test_t8152_dp_usb3_stop_port_off_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->dp_usb3_lane = 1;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(1));
+
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get,
+				   atcphy_test_t8152_pm_get_ok);
+	kunit_activate_static_stub(test, atcphy_usb3_port_off,
+				   atcphy_test_t8152_port_off_fail);
+
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_stop(atcphy), -EIO);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+}
+
+/* A partially rolled-back Pin D USB3 route must retry rather than return false success. */
+static void atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->display_owned = true;
+	atcphy->dp_usb3_wanted = true;
+	atcphy->dp_lanes = 2;
+	atcphy->usb3_tunables = true;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->dp_usb3_lane = 1;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	atcphy->pipe_pending = true;
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(1));
+
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get,
+				   atcphy_test_t8152_pm_get_ok);
+	kunit_activate_static_stub(test, atcphy_usb3_port_off,
+				   atcphy_test_t8152_port_off_ok);
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock,
+				   atcphy_test_t8152_lock_fail);
+
+	/* Still failing lock must propagate error, never return 0. */
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_sync(atcphy), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
+
+	/* Once lock succeeds, retry completes the USB3 PIPE route cleanly. */
+	kunit_deactivate_static_stub(test, atcphy_pipehandler_lock);
+	writel(ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS,
+	       core + ACIOPHY_T8152_BIST_STATUS1);
+
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_sync(atcphy), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+}
+
 static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes),
 	KUNIT_CASE(atcphy_test_t8152_no_tunables),
@@ -2059,6 +2158,8 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_usb2_hotplug_reset),
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_port_off_fail),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry),
 	{}
 };
 

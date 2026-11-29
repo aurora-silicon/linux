@@ -55,7 +55,7 @@ struct t8152_phy_ops {
 	 * port it found is taken by select() in the plug path
 	 */
 	int (*detect)(struct t8152_display *disp, bool *flipped);
-	void (*select)(struct t8152_display *disp);
+	int (*select)(struct t8152_display *disp);
 	u32 max_link_rate;
 };
 

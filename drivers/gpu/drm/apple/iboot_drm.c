@@ -408,9 +408,20 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					dev_err(dcp->dev, "DPTX release failed\n");
 				pwret = ibootep_set_power(dcp, false);
 				if (!pwret || !hpd) {
+					int deact;
+
 					ib->powered = false;
 					ib->mode_set = false;
-					disp->phy->deactivate(disp);
+					deact = disp->phy->deactivate(disp);
+					if (deact) {
+						dev_err(dcp->dev,
+							"PHY deactivate failed: %d\n",
+							deact);
+						disp->hpd = hpd ? 0 : 1;
+						dcp_iboot_hpd_event(ib);
+						status = connector_status_disconnected;
+						goto out;
+					}
 				}
 			}
 			/*
@@ -418,29 +429,49 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			 * between two polls): start the PHY cold again, the
 			 * new plug may come the other way round.
 			 */
-			if (hpd)
-				disp->phy->deactivate(disp);
+			if (hpd) {
+				int deact = disp->phy->deactivate(disp);
+
+				if (deact) {
+					dev_err(dcp->dev,
+						"PHY deactivate before plug failed: %d\n",
+						deact);
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			/* The sink may be on another port now. */
-			if (hpd && disp->phy->select)
-				disp->phy->select(disp);
+			if (hpd && disp->phy->select) {
+				int sel = disp->phy->select(disp);
+
+				if (sel) {
+					dev_err(dcp->dev, "PHY select failed: %d\n", sel);
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			if (hpd && disp->phy->set_orientation)
 				disp->phy->set_orientation(disp, flipped);
 			/* The firmware talks AUX as soon as it sees HPD. */
 			if (hpd) {
 				int act = disp->phy->activate(disp);
 
-				if (act == -EBUSY) {
-					/*
-					 * The ATC PHY is still tearing down USB3/USB4/TBT:
-					 * retry shortly instead of connecting to an idle PHY.
-					 */
+				if (act) {
+					if (act != -EBUSY)
+						dev_err(dcp->dev,
+							"PHY activation failed: %d\n",
+							act);
 					disp->hpd = 0;
-					dcp_iboot_hpd_event(ib);
+					if (act == -EBUSY || act == -EAGAIN ||
+					    act == -ETIMEDOUT)
+						dcp_iboot_hpd_event(ib);
 					status = connector_status_disconnected;
 					goto out;
 				}
-				if (act)
-					dev_err(dcp->dev, "PHY activation failed: %d\n", act);
 			}
 			if (hpd && t8152_dptx_connect(disp, 0))
 				dev_err(dcp->dev, "DPTX connect failed\n");
@@ -969,8 +1000,16 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 		} else {
 			dev_info(ib->dcp->dev, "display off\n");
 			/* Nothing scans out: power the PHY down as well. */
-			if (!ib->disp.phy->deactivate(&ib->disp))
-				ib->disp.port[0].link_rate = 0;
+			{
+				int deact = ib->disp.phy->deactivate(&ib->disp);
+
+				if (deact)
+					dev_err(ib->dcp->dev,
+						"PHY deactivate failed: %d\n",
+						deact);
+				else
+					ib->disp.port[0].link_rate = 0;
+			}
 		}
 		ib->powered = !!ret;
 		ib->mode_set = false;
