@@ -126,7 +126,7 @@ mod g17 {
 ''' + timeout + r'''
     }
     pub(crate) mod recovery {
-        pub(crate) fn note_retired() {}
+        pub(crate) fn note_retired(_published: u64) {}
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Class { Spared, Guilty }
     }
