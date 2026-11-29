@@ -6343,12 +6343,21 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_remove_orderly);
 
 /*
  * Enumerate a tunnel hierarchy that was removed as a whole. As in
- * pci_host_probe(), payload sizes are set before any driver binds: nothing
- * below the root bus is left from before the removal.
+ * pci_host_probe(), payload sizes are set before any driver binds. Called
+ * with pci_lock_rescan_remove() held.
  */
 static void apple_pcie_tunnel_rescan(struct pci_host_bridge *bridge)
 {
 	struct pci_bus *child;
+
+	/*
+	 * A rescan from elsewhere (sysfs) may have enumerated the hierarchy
+	 * since the tunnel came back: its devices can have drivers by now.
+	 */
+	if (!list_empty(&bridge->bus->devices)) {
+		pci_rescan_bus(bridge->bus);
+		return;
+	}
 
 	pci_scan_child_bus(bridge->bus);
 	pci_assign_unassigned_bus_resources(bridge->bus);
