@@ -55,6 +55,16 @@ static inline bool apple_sleep_smc_policy_described(void)
 	return false;
 }
 
+/* A machine whose device tree enables the T6000 firmware-driven sleep. */
+static inline bool apple_t6000_sleep_described(void)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t6000-sleep");
+	bool ret = np && of_device_is_available(np);
+
+	of_node_put(np);
+	return ret;
+}
+
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
 struct apple_sleep_smc_policy {
 	u32 pmvc;
