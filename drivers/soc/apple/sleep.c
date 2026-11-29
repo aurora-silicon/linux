@@ -8108,13 +8108,14 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	struct device_node *host, *port, *radio = NULL;
 	unsigned int missing = 0;
 
-	/* apple_sleep_refuse() wants its driver bound. */
-	if (disp && !of_device_is_available(disp)) {
-		dev_warn(s->dev, "deep sleep: %pOF is disabled, no driver can stop the display coprocessor\n",
-			 disp);
-		missing++;
-	} else if (disp && s->soc->display_power_dt &&
-		   !of_property_present(disp, "apple,display-power")) {
+	/*
+	 * An internal display coprocessor that is available needs its driver bound and its
+	 * power described. A desktop that disables it (J773g, the external DCP drives the
+	 * display) has apple_sleep_refuse() wait for the external ones instead, which have
+	 * their own drivers: nothing is missing from the tree then.
+	 */
+	if (disp && of_device_is_available(disp) && s->soc->display_power_dt &&
+	    !of_property_present(disp, "apple,display-power")) {
 		dev_warn(s->dev, "deep sleep: %pOF has no apple,display-power, its firmware keeps running\n",
 			 disp);
 		missing++;
