@@ -534,6 +534,8 @@ ASAHI_RUST.append('pmp-alloc-tests.rs')
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
+     ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
