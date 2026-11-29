@@ -3826,7 +3826,7 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
  * a provider clock table, and internal panels, are not limited here.
  */
 /* LAB ONLY (M2MINI-DSC dsc2, not for merge): offer modes above the provider clock for clock-mux rows. */
-static bool lab_no_clock_cap;
+static bool lab_no_clock_cap = true;
 module_param(lab_no_clock_cap, bool, 0644);
 
 static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
