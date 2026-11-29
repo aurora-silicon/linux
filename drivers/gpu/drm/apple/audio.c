@@ -2094,6 +2094,8 @@ static int dcpaud_bind(struct device *dev)
 	dma_pdev = of_find_device_by_node(dma_spec.np);
 	of_node_put(dma_spec.np);
 	if (!dma_pdev) {
+		put_device(&dcp_pdev->dev);
+		dcpaud->dcp_dev = NULL;
 		dev_info(dev, "No DMA device\n");
 		ret = -EPROBE_DEFER;
 		goto rpm_put;
@@ -2124,9 +2126,15 @@ static int dcpaud_bind(struct device *dev)
 					DCPAUD_ELEMENTS_MAXSIZE);
 		dcpaud_expose_debugfs_blob(dcpaud, "product_attrs", dcpaud->productattrs,
 					DCPAUD_PRODUCTATTRS_MAXSIZE);
-	} else if (dcpaud->standalone && dcpaud->dma_link) {
-		device_link_del(dcpaud->dma_link);
-		dcpaud->dma_link = NULL;
+	} else if (dcpaud->standalone) {
+		if (dcpaud->dma_link) {
+			device_link_del(dcpaud->dma_link);
+			dcpaud->dma_link = NULL;
+		}
+		put_device(&dma_pdev->dev);
+		dcpaud->dma_dev = NULL;
+		put_device(&dcp_pdev->dev);
+		dcpaud->dcp_dev = NULL;
 	}
 
 rpm_put:
@@ -2182,8 +2190,20 @@ static void dcpaud_unbind(struct device *dev)
 	}
 #endif
 
-	if (dcpaud->dma_link)
+	if (dcpaud->dma_link) {
 		device_link_del(dcpaud->dma_link);
+		dcpaud->dma_link = NULL;
+	}
+	if (dcpaud->standalone) {
+		if (dcpaud->dma_dev) {
+			put_device(dcpaud->dma_dev);
+			dcpaud->dma_dev = NULL;
+		}
+		if (dcpaud->dcp_dev) {
+			put_device(dcpaud->dcp_dev);
+			dcpaud->dcp_dev = NULL;
+		}
+	}
 }
 
 static void dcpaud_comp_unbind(struct device *dev, struct device *main,
