@@ -569,14 +569,52 @@ enum pmgr_ps_test_parent {
 	PMGR_PS_TEST_PARENT_PLAIN,	/* not consumer-switched: not part of the chain */
 	PMGR_PS_TEST_PARENT_UNBOUND,	/* consumer-switched, not bound yet */
 	PMGR_PS_TEST_PARENT_DISABLED,	/* consumer-switched, disabled */
+	PMGR_PS_TEST_PARENT_INVALID,	/* consumer-switched, a policy probe refuses */
 };
 
-static void pmgr_ps_test_chain_revert(void *data)
-{
-	struct of_changeset *cs = data;
+/* A changeset that is destroyed, and first reverted if applied, when the test ends. */
+struct pmgr_ps_test_cs {
+	struct of_changeset cs;
+	bool applied;
+};
 
-	of_changeset_revert(cs);
-	of_changeset_destroy(cs);
+static void pmgr_ps_test_cs_release(void *data)
+{
+	struct pmgr_ps_test_cs *t = data;
+
+	if (t->applied)
+		of_changeset_revert(&t->cs);
+	of_changeset_destroy(&t->cs);
+}
+
+static struct of_changeset *pmgr_ps_test_cs(struct kunit *test, struct pmgr_ps_test_cs **out)
+{
+	struct pmgr_ps_test_cs *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	of_changeset_init(&t->cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_cs_release, t), 0);
+	*out = t;
+	return &t->cs;
+}
+
+static void pmgr_ps_test_cs_apply(struct kunit *test, struct pmgr_ps_test_cs *t)
+{
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	t->applied = true;
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(pmgr_ps_test_node_put, of_node_put, struct device_node *);
+
+/* A new node in @cs; the reference it comes with is dropped when the test ends. */
+static struct device_node *pmgr_ps_test_node(struct kunit *test, struct of_changeset *cs,
+					     struct device_node *parent, const char *name)
+{
+	struct device_node *np = of_changeset_create_node(cs, parent, name);
+
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_node_put, np), 0);
+	return np;
 }
 
 static void pmgr_ps_test_chain_unbind(void *data)
@@ -602,32 +640,28 @@ static phandle pmgr_ps_test_free_phandle(phandle from)
 static struct device *pmgr_ps_test_chain(struct kunit *test, struct apple_pmgr_ps *ps,
 					 enum pmgr_ps_test_parent kind)
 {
+	/* Outside its mask: probe refuses the retention workaround. */
+	static const u32 bad_retention[] = { 0, 0x1, 0x3 };
 	static atomic_t instance = ATOMIC_INIT(0);
 	struct device_node *box, *pmgr, *parent, *child, *consumer;
+	struct pmgr_ps_test_cs *tree, *links;
 	struct platform_device *pdev;
-	struct of_changeset *cs, *links;
+	struct of_changeset *cs;
 	struct device *dev;
 	char name[40];
 	int ret;
 
 	if (!of_root)
 		kunit_skip(test, "no device tree");
-	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, cs);
-	of_changeset_init(cs);
+	cs = pmgr_ps_test_cs(test, &tree);
 	snprintf(name, sizeof(name), "kunit-apple-pmgr-chain-%d", atomic_inc_return(&instance));
 	/* A disabled container: nothing below it is populated as a device. */
-	box = of_changeset_create_node(cs, of_root, name);
-	KUNIT_ASSERT_NOT_NULL(test, box);
+	box = pmgr_ps_test_node(test, cs, of_root, name);
 	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
-	pmgr = of_changeset_create_node(cs, box, "power-management");
-	parent = of_changeset_create_node(cs, pmgr, "power-controller@100");
-	child = of_changeset_create_node(cs, pmgr, "power-controller@108");
-	consumer = of_changeset_create_node(cs, box, "consumer");
-	KUNIT_ASSERT_NOT_NULL(test, pmgr);
-	KUNIT_ASSERT_NOT_NULL(test, parent);
-	KUNIT_ASSERT_NOT_NULL(test, child);
-	KUNIT_ASSERT_NOT_NULL(test, consumer);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+	parent = pmgr_ps_test_node(test, cs, pmgr, "power-controller@100");
+	child = pmgr_ps_test_node(test, cs, pmgr, "power-controller@108");
+	consumer = pmgr_ps_test_node(test, cs, box, "consumer");
 	for (int i = 0; i < 2; i++) {
 		struct device_node *np = i ? child : parent;
 
@@ -645,32 +679,28 @@ static struct device *pmgr_ps_test_chain(struct kunit *test, struct apple_pmgr_p
 	if (kind == PMGR_PS_TEST_PARENT_DISABLED)
 		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, parent, "status",
 								   "disabled"), 0);
-	ret = of_changeset_apply(cs);
-	if (ret)
-		of_changeset_destroy(cs);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_chain_revert, cs), 0);
+	if (kind == PMGR_PS_TEST_PARENT_INVALID)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, parent,
+								      "apple,retention-workaround",
+								      bad_retention,
+								      ARRAY_SIZE(bad_retention)),
+				0);
+	pmgr_ps_test_cs_apply(test, tree);
 
 	/* Nodes attached by a changeset get no phandle from a property: name them here. */
 	parent->phandle = pmgr_ps_test_free_phandle(0x7fff0000);
 	child->phandle = pmgr_ps_test_free_phandle(parent->phandle + 1);
-	links = kunit_kzalloc(test, sizeof(*links), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, links);
-	of_changeset_init(links);
-	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(links, child, "power-domains",
+	cs = pmgr_ps_test_cs(test, &links);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, child, "power-domains",
 							parent->phandle), 0);
-	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(links, consumer, "power-domains",
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, consumer, "power-domains",
 							child->phandle), 0);
-	ret = of_changeset_apply(links);
-	if (ret)
-		of_changeset_destroy(links);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_chain_revert, links), 0);
+	pmgr_ps_test_cs_apply(test, links);
 
 	/* The child's device, bound to this driver as probe would leave it. */
 	pdev = platform_device_alloc("kunit-apple-pmgr-chain", PLATFORM_DEVID_AUTO);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
-	pdev->dev.of_node = of_node_get(child);
+	platform_device_set_of_node(pdev, child);
 	/* Keep the real driver from probing it. */
 	ret = device_set_driver_override(&pdev->dev, "kunit-none");
 	ret = ret ?: platform_device_add(pdev);
@@ -732,6 +762,26 @@ static void pmgr_ps_consumer_chain_disabled_parent_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_check(dev), -ENODEV);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_off(dev), -ENODEV);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_on(dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, b->nr_log, 0U);
+	KUNIT_EXPECT_EQ(test, b->word[0], 0x20ffU);
+}
+
+/*
+ * A consumer-switched parent with a retention workaround probe refuses never
+ * binds: -EINVAL, not a deferral.
+ */
+static void pmgr_ps_consumer_chain_invalid_parent_test(struct kunit *test)
+{
+	struct pmgr_ps_test_bank *b;
+	struct apple_pmgr_ps *ps = pmgr_ps_test_consumer(test, 0x20ff, &b);
+	struct device *dev;
+
+	ps->nr_retention = 0;
+	spin_lock_init(&ps->genpd.slock);
+	dev = pmgr_ps_test_chain(test, ps, PMGR_PS_TEST_PARENT_INVALID);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_check(dev), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_off(dev), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_consumer_on(dev), -EINVAL);
 	KUNIT_EXPECT_EQ(test, b->nr_log, 0U);
 	KUNIT_EXPECT_EQ(test, b->word[0], 0x20ffU);
 }
@@ -1045,6 +1095,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 	KUNIT_CASE(pmgr_ps_consumer_chain_unbound_parent_test),
 	KUNIT_CASE(pmgr_ps_consumer_chain_disabled_parent_test),
+	KUNIT_CASE(pmgr_ps_consumer_chain_invalid_parent_test),
 	KUNIT_CASE(pmgr_ps_consumer_chain_plain_parent_test),
 #endif
 	KUNIT_CASE(pmgr_ps_reset_assert_deassert_test),
