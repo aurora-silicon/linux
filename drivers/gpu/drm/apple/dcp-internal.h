@@ -1039,6 +1039,19 @@ struct apple_dcp {
 	 * start (apple,pmp-report); it scales the display clock.
 	 */
 	bool pmp_display_acked;
+	/*
+	 * apple,pipe-clock-boost: the display pipe clock mux and the source
+	 * selector that runs the pipe above the provider clock. @reg is NULL
+	 * when the device tree describes none.
+	 */
+	struct {
+		struct mutex lock; /* Serializes the mux read-modify-write. */
+		void __iomem *reg;
+		u32 boot_sel;
+		u32 boost_sel;
+		/* The mode set last needs the boost; resume selects it again. */
+		bool wanted;
+	} pipe_clock;
 
 	/* clear all surfaces on init */
 	bool surfaces_cleared;
@@ -1653,5 +1666,10 @@ int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
 void dcp_indicator_display_resumed(struct apple_dcp *dcp);
 extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+
+void dcp_pipe_clock_boost_probe(struct apple_dcp *dcp);
+void dcp_pipe_clock_park(struct apple_dcp *dcp);
+void dcp_pipe_clock_unpark(struct apple_dcp *dcp);
+void dcp_pipe_clock_off(struct apple_dcp *dcp);
 
 #endif /* __APPLE_DCP_INTERNAL_H__ */

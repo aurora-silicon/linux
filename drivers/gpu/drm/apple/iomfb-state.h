@@ -2,6 +2,8 @@
 #ifndef __APPLE_IOMFB_STATE_H__
 #define __APPLE_IOMFB_STATE_H__
 
+#include <linux/bitfield.h>
+#include <linux/bits.h>
 #include <linux/spinlock.h>
 
 /* Shared by the atomic commit worker and the firmware callback thread. */
@@ -158,6 +160,27 @@ static inline bool dcp_provider_clock_limits(u32 mode_khz, unsigned long provide
 	if (!provider_hz || pmp_acked)
 		return false;
 	return (u64)mode_khz * 1000 > 2 * (u64)provider_hz;
+}
+
+/* The source selector of a display pipe clock mux (apple,pipe-clock-boost). */
+#define DCP_PIPE_CLOCK_SEL GENMASK(27, 24)
+
+/*
+ * Whether a mode needs the pipe clock raised above the provider clock: the
+ * same comparison as dcp_provider_clock_limits(), the mode's video clock (half
+ * its pixel clock) against the provider clock. @mode_khz: pixel clock in kHz.
+ * @provider_hz: the provider clock, 0 if the processor has none.
+ */
+static inline bool dcp_pipe_clock_boost_needed(u32 mode_khz,
+					       unsigned long provider_hz)
+{
+	return dcp_provider_clock_limits(mode_khz, provider_hz, false);
+}
+
+/* @mux with its source selector set to @sel, every other bit kept. */
+static inline u32 dcp_pipe_clock_mux_select(u32 mux, u32 sel)
+{
+	return (mux & ~DCP_PIPE_CLOCK_SEL) | FIELD_PREP(DCP_PIPE_CLOCK_SEL, sel);
 }
 
 #endif
