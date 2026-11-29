@@ -3184,6 +3184,7 @@ impl SepData {
             this.finalize_failed_bringup_endpoints();
             diag::bringup_ended();
             this.finish_bringup();
+            this.attach_idle_endpoints();
             return;
         }
         dev_info_ratelimited!(
@@ -3207,6 +3208,7 @@ impl SepData {
             this.finalize_failed_bringup_endpoints();
             diag::bringup_ended();
             this.finish_bringup();
+            this.attach_idle_endpoints();
             return;
         }
 
@@ -3259,6 +3261,12 @@ impl SepData {
         this.attach_idle_endpoints();
         diag::log_summary(&this.dev);
         this.finish_bringup();
+        // `on_discovery()` refreshes these only once it sees `PHASE_READY`,
+        // so an advertisement that landed between the check above and the
+        // store would stay "absent". Check again: anything earlier is in the
+        // table now and anything later takes the late-discovery refresh. The
+        // helpers only read state and send nothing.
+        this.attach_idle_endpoints();
         // As macOS does once the enclave is up.
         Self::queue_stac_online(this.clone());
         // The enclave's account of the LocalPolicy that admitted this boot.
