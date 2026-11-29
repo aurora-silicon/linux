@@ -691,6 +691,9 @@
 		apple,full-part-detect-domains = <&ps_amcc24>, <&ps_amcc28>;
 		status = "disabled";
 	};
+
+	/* The USB4 router CPUs' mailboxes, as on the M4 Pro (ADT acio-cpu0-2). */
+#include "t604x-usb4-mbox.dtsi"
 };
 
 &pmgr {
@@ -1072,3 +1075,7 @@
 &sio_mbox {
 	status = "okay";
 };
+
+/* The USB4 routers and their PCIe tunnels, as on the M4 Pro: the J614c and J616c ADTs have the J616s's acio0-2, acio-cpu0-2, dart-acio0-2, apciec0-2 and dart-apciec0-2 (registers, interrupts, LSTX pins). They stay disabled until a board enables them. */
+#include "t6040-usb4.dtsi"
+#include "t6040-pciec.dtsi"
