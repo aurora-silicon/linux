@@ -73,7 +73,7 @@ def fixture():
         'fn render_kill_candidate(', 'fn foreign_compute_running(', 'fn compute_exit_pending(',
         'fn compute_failed(', 'fn close_failed_owners(', 'fn close_for_open_client('])
     queue = '\n'.join([item(exit, signature) for signature in [
-        'fn active_traversal(', 'pub(crate) fn exit_candidate(', 'fn holds_only_owed_stamp(',
+        'fn active_traversal(', 'pub(crate) fn exit_candidate(', 'fn holds_only_owed_stamp(', 'fn firmware_published(',
         'pub(crate) fn running_commands(', 'pub(crate) fn timed_out(', 'pub(crate) fn exit_published(',
         'pub(crate) fn failed_open_owner(']]
         + [item(compute, signature) for signature in [
@@ -536,9 +536,7 @@ mod tests {
         command(&mut open, true);
         let fw = firmware(vec![owed(&c5), open]);
         assert!(fw.foreign_compute_running(&c5, now));
-        // A quarantined queue is not in flight; a stalled GPU and M5 wait for nothing.
-        let mut fw = firmware(vec![owed(&c5), timed_out(&live)]);
-        assert!(!fw.foreign_compute_running(&c5, now));
+        // A stalled GPU and M5 wait for nothing.
         let mut open = queue(&live);
         command(&mut open, false);
         let mut fw = firmware(vec![open]);
@@ -547,6 +545,27 @@ mod tests {
         assert!(!fw.foreign_compute_running(&c5, now));
         g17::recovery::SINCE_RETIRED.with(|since| since.set(Some(MS)));
         fw.init.m5 = true;
+        assert!(!fw.foreign_compute_running(&c5, now));
+    }
+
+    #[test]
+    fn a_quarantined_queue_with_published_commands_holds_the_kill() {
+        let (c5, failed) = (context(), context());
+        let now = 10_000 * MS;
+        // A restart failed another VM and quarantined its queue: the host cannot take its
+        // published commands back, and the firmware still runs and re-walks them.
+        let fw = firmware(vec![owed(&c5), timed_out(&failed)]);
+        assert!(fw.foreign_compute_running(&c5, now));
+        // A queue's own context's commands never hold its kill.
+        let fw = firmware(vec![timed_out(&c5)]);
+        assert!(!fw.foreign_compute_running(&c5, now));
+        // Quarantined with nothing published, or holding only owed stamps of a closed owner:
+        // nothing of it can still run.
+        let mut empty = queue(&failed);
+        empty.quarantined = true;
+        let mut owed_only = owed(&failed);
+        owed_only.quarantined = true;
+        let fw = firmware(vec![empty, owed_only]);
         assert!(!fw.foreign_compute_running(&c5, now));
     }
 }
@@ -579,8 +598,11 @@ MUTATIONS = {
                             '        if let Err(error) = self.queues.teardown.close(context, now) {\n            return Err(error);')],
     # A failed VM with compute queues only is left open: its open client is never closed.
     'close-pairs-only': [('            if let Some((owner, context)) = failed {\n                self.close_for_open_client(owner, &context, now)?;\n            }\n', '')],
-    'open-owed-skipped': [('self.in_flight() && !self.holds_only_owed_stamp()',
-                           'self.in_flight() && !self.active.iter().all(|active| active.stamps_owed)')],
+    'open-owed-skipped': [('self.firmware_published() && !self.holds_only_owed_stamp()',
+                           'self.firmware_published() && !self.active.iter().all(|active| active.stamps_owed)')],
+    # The gate before this change: a quarantined queue counted as idle.
+    'quarantined-idle': [('self.firmware_published() && !self.holds_only_owed_stamp()',
+                          'self.in_flight() && !self.holds_only_owed_stamp()')],
 }
 
 

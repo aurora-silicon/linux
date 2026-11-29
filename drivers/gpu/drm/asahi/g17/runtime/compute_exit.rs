@@ -693,7 +693,9 @@ impl Firmware {
     ///
     /// A closed owner's queue whose commands all retired without their stamps runs nothing and
     /// is itself waiting for a kill (`Queue::running_commands`). It is not waited for: two
-    /// closed contexts left that way would otherwise wait for each other's kill.
+    /// closed contexts left that way would otherwise wait for each other's kill. A quarantined
+    /// queue whose commands the firmware still holds is waited for; two failed contexts whose
+    /// commands never retire then wait for each other until `kill_beside` lets one go.
     fn foreign_compute_running(&self, context: &Arc<Context>, now: u64) -> bool {
         if self.init.is_m5() {
             return false;
