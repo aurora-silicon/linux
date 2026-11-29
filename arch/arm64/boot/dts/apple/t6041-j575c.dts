@@ -970,6 +970,8 @@
 };
 
 &smc {
+	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
+	apple,sleep-pmvc = <0x101>;
 	status = "okay";
 
 	smc_gpio_low: gpio-low {
