@@ -2231,6 +2231,27 @@ static void pci_configure_mps(struct pci_dev *dev)
 		return;
 	}
 
+	/*
+	 * A host bridge that asked for the "performance" policy gets it here,
+	 * as each device is added. Bridges are added before the devices below
+	 * them, so a Root Port runs its own maximum, every other device the
+	 * smaller of its maximum and its upstream port's MPS, and the MRRS is
+	 * clamped to the MPS (pcie_set_readrq() keeps it there).
+	 */
+	if (pci_host_mps_performance(dev->bus)) {
+		mps = 128 << dev->pcie_mpss;
+		if (bridge && pci_is_pcie(bridge) &&
+		    pci_pcie_type(dev) != PCI_EXP_TYPE_ROOT_PORT)
+			mps = min(mps, pcie_get_mps(bridge));
+		rc = pcie_set_mps(dev, mps);
+		if (rc) {
+			pci_warn(dev, "can't set Max Payload Size to %d\n", mps);
+			return;
+		}
+		pcie_set_readrq(dev, pcie_get_readrq(dev));
+		return;
+	}
+
 	if (!bridge || !pci_is_pcie(bridge))
 		return;
 
