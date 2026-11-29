@@ -95,6 +95,23 @@ static void macaudio_tas_level_from_row(struct kunit *test)
 		macaudio_level_test_node(test, "macaudio-kunit-tas-b")), 14);
 }
 
+/* A v2-only SN012776 machine also requires DC-blocker config from the boot loader */
+static void macaudio_levels_v2_only_requires_dcblocker(struct kunit *test)
+{
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_TRUE(test, macaudio_level_test_present(test, dev, &macaudio_j716_cfg,
+							    "macaudio-kunit-codec-v2-good"));
+	KUNIT_EXPECT_FALSE(test, macaudio_level_test_present(test, dev, &macaudio_j716_cfg,
+							     "macaudio-kunit-codec-v2-no-dcblk"));
+	KUNIT_EXPECT_FALSE(test, macaudio_level_test_present(test, dev, &macaudio_j716_cfg,
+							     "macaudio-kunit-codec-v2-short-dcblk"));
+	/* Non-v2-only boards keep compatibility with older boot loaders */
+	KUNIT_EXPECT_TRUE(test, macaudio_level_test_present(test, dev, &macaudio_j316_cfg,
+							    "macaudio-kunit-codec-v2-no-dcblk"));
+}
+
 static void macaudio_tas_level_rejects(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, macaudio_tas5770_level(
@@ -133,6 +150,7 @@ static struct kunit_case macaudio_level_cases[] = {
 	KUNIT_CASE(macaudio_tas_level_from_row),
 	KUNIT_CASE(macaudio_tas_level_rejects),
 	KUNIT_CASE(macaudio_tas_levels_every_amp),
+	KUNIT_CASE(macaudio_levels_v2_only_requires_dcblocker),
 	{}
 };
 
