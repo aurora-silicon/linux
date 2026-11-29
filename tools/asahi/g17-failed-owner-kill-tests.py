@@ -22,6 +22,7 @@ Which rule releases such a pair after its kill, and whether later VMs are spared
 are owner decisions (PR design); this test asserts neither.
 """
 from pathlib import Path
+import argparse
 import os
 import subprocess
 import sys
@@ -50,7 +51,7 @@ def fixture():
         'fn guilty_unretired(', 'pub(crate) fn guilty_released('])
     gate = '\n'.join(item(teardown, name).replace('pub(in crate::g17::runtime) ', '')
                      for name in ['pub(in crate::g17::runtime) fn teardown_idle(', 'fn idle_for('])
-    counts = item(teardown, 'fn counts_idle(')
+    counts = item(teardown, 'fn counts_idle(') + '\n' + item(render, 'fn kill_unretired(')
     return r'''
 #![allow(dead_code, unused_imports)]
 use std::sync::Arc;
@@ -149,8 +150,23 @@ fn main() {
 '''
 
 
+# Each restores the rule before the fix; the run must then fail.
+MUTATIONS = {
+    # Only a VM a recovery found guilty is killable, and only after a restart since its close.
+    'guilty-only': ('held && if recovery_guilty { restarted_since_close() } else { failed }',
+                    'held && recovery_guilty && restarted_since_close()'),
+}
+
+
 def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
+    ap.add_argument('--mutation', choices=sorted(MUTATIONS))
+    args = ap.parse_args()
     code = fixture()
+    if args.mutation:
+        old, new = MUTATIONS[args.mutation]
+        assert code.count(old) == 1, old
+        code = code.replace(old, new)
     with tempfile.TemporaryDirectory(prefix='g17-failed-owner-kill-') as tmp:
         path = Path(tmp) / 'kill.rs'
         path.write_text(code)
