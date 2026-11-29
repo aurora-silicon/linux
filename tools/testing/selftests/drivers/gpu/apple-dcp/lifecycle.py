@@ -2156,6 +2156,7 @@ def vrr_refusal(root):
 #include <errno.h>
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef unsigned long spinlock_t;
 #define BIT(n) (1U << (n))
 #define DCP_FW_VER 0x270200
@@ -2248,6 +2249,8 @@ static bool drm_mode_equal(const struct drm_display_mode *a, const struct drm_di
 { return a->hdisplay == b->hdisplay && a->vdisplay == b->vdisplay && a->id == b->id; }
 static int iomfb_m4_get_mode(struct apple_dcp *dcp, struct drm_display_mode *m)
 { (void)dcp; (void)m; assert(false); return -EINVAL; }
+static bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *m)
+{ (void)dcp; (void)m; assert(false); return false; }
 static void complete(struct completion *c) { c->done = true; }
 static void release_wait_cookie(struct kref *r) { (void)r; }
 static void kref_put(struct kref *r, void (*rel)(struct kref *)) { if (--r->refcount == 0) rel(r); }
