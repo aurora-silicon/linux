@@ -13,7 +13,7 @@ use kernel::{
     dma_fence::{Fence, RawDmaFence},
     drm::sched,
     prelude::*,
-    sync::Arc,
+    sync::{Arc, UniqueArc},
 };
 
 pub(super) const TIMEOUT_MS: kernel::time::Msecs = super::timeout::POLL_MS;
@@ -138,6 +138,10 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// The command's place in the order both engines publish in
+    /// ([`super::port::Port::next_publication`]), zero until it is published. The watchdog
+    /// compares it with the newest publication that retired ([`super::timeout::overtaken`]).
+    ordinal: AtomicU64,
 }
 
 impl Packet {
@@ -156,8 +160,10 @@ impl Packet {
             }
             Validated::Compute { .. } => None,
         };
-        Ok(Arc::new(
-            Self {
+        // Allocated first and written in place: built on the stack, the command (about 1.3 KB)
+        // was copied three more times.
+        let packet = UniqueArc::new_uninit(GFP_KERNEL)?;
+        let Ok(packet) = packet.init_with(init!(Self {
                 id,
                 context,
                 command,
@@ -171,9 +177,9 @@ impl Packet {
                 early: AtomicI32::new(0),
                 backlog: AtomicBool::new(false),
                 allowance_end: AtomicU64::new(0),
-            },
-            GFP_KERNEL,
-        )?)
+                ordinal: AtomicU64::new(0),
+            }));
+        Ok(packet.into())
     }
 
     /// Its own watchdog still renews the job for the allowance its queue asked for at `now`
@@ -260,6 +266,14 @@ impl Packet {
     }
     pub(crate) fn mark_published(&self) {
         self.publication.store(2, Ordering::Release);
+    }
+    /// Records the command's publication ordinal; a replay records its new one.
+    pub(crate) fn note_ordinal(&self, published: u64) {
+        self.ordinal.store(published, Ordering::Relaxed);
+    }
+    /// The command's publication ordinal, zero before its first publication.
+    pub(crate) fn ordinal(&self) -> u64 {
+        self.ordinal.load(Ordering::Relaxed)
     }
     pub(crate) fn is_published(&self) -> bool {
         self.publication.load(Ordering::Acquire) == 2
@@ -475,12 +489,19 @@ impl<B: Backend> sched::JobImpl for Job<B> {
             return true;
         }
         // Other work retiring means the GPU is shared, not hung. So does another long job
-        // running beside a long job, though neither retires until it ends.
+        // running beside a long job, though neither retires until it ends. M5 takes the
+        // narrower rule: only work published after this job and retiring while it waits
+        // (it is being overtaken, as lower-priority work is behind higher-priority work).
         let renews_shared = job.backend.renews_shared();
-        let since_retired = super::recovery::since_retired(super::now_ns());
-        let shared = renews_shared
-            && (super::timeout::retiring(since_retired)
-                || (job.packet.command.long_job() && job.backend.long_job_beside(&job.packet)));
+        let now = super::now_ns();
+        let since_retired = super::recovery::since_retired(now);
+        let shared = if renews_shared {
+            super::timeout::retiring(since_retired)
+                || (job.packet.command.long_job() && job.backend.long_job_beside(&job.packet))
+        } else {
+            let (newest, since_newest) = super::recovery::newest_retired(now);
+            super::timeout::overtaken(job.packet.ordinal(), newest, since_newest)
+        };
         if super::timeout::renew_shared(job.packet.is_published(), shared, &mut job.shared_renewals) {
             return true;
         }
@@ -499,7 +520,7 @@ impl<B: Backend> sched::JobImpl for Job<B> {
                 // The sharing inputs are the ones the renewal above was decided on.
                 job.backend.gave_up(&job.packet, &super::timeout::GaveUp::new(
                     &job.allowance, super::now_ns(), job.packet.command.long_job(),
-                    job.execution_renewals, renews_shared, job.shared_renewals, since_retired,
+                    job.execution_renewals, true, job.shared_renewals, since_retired,
                     job.victim_renewals, job.excused, decision,
                 ));
                 false
@@ -549,6 +570,11 @@ pub(crate) struct Fences {
     pub(crate) scheduled: Fence,
     pub(crate) completed: Fence,
     pub(crate) publication: Option<Arc<super::completion::Publication>>,
+    /// Pending host-timestamp writer completion fences inherited through
+    /// timestamp-free publication chaining. `None` for commands that write their
+    /// own timestamps (covered by `completed`) or have no pending timestamp
+    /// ancestors.
+    pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
     pub(crate) owner: Arc<Completion>,
 }
 
@@ -680,7 +706,14 @@ impl<B: Backend> Scheduler<B> {
             self.backend.count_backlog(&packet);
         }
         job.push();
-        Ok(Fences { ready, scheduled, completed, publication: host_publication, owner: packet.completion.clone() })
+        Ok(Fences {
+            ready,
+            scheduled,
+            completed,
+            publication: host_publication,
+            timestamp_waits: None,
+            owner: packet.completion.clone(),
+        })
     }
 }
 
