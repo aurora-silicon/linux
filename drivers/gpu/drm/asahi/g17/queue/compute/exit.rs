@@ -29,12 +29,7 @@ pub(crate) struct State {
 }
 impl State {
     pub(crate) fn read(context: &Context) -> Result<Self> {
-        Self::read_page(&context.scheduler_owner())
-    }
-    /// As [`Self::read`], from a context's scheduler page itself: a queue whose owner exited
-    /// keeps only the page (`context::FirmwarePages`).
-    pub(crate) fn read_page(page: &crate::g17::context::SchedulerStorage) -> Result<Self> {
-        let words = page.read_words::<14>(0)?;
+        let words = context.scheduler_owner().read_words::<14>(0)?;
         let mut bytes = [0u8; 0x38];
         for (destination, word) in bytes.chunks_exact_mut(4).zip(words) {
             destination.copy_from_slice(&word.to_le_bytes());
@@ -234,6 +229,17 @@ impl Queue {
             exit.phase == Phase::Published
                 && now.saturating_sub(exit.announced.unwrap_or(exit.published)) < POLL_NS
         })
+    }
+    /// The firmware acknowledged ContextKill `cookie`. If it is the kill of the context this
+    /// queue's record names, bound or retained after its owner exited, that kill is finished
+    /// (`Context::kill_unfinished`): every kill's acknowledgement passes every compute queue.
+    pub(crate) fn acknowledge_context_kill(&self, cookie: u64) {
+        if let Some(context) = self.context() {
+            context.acknowledge_kill(cookie);
+        }
+        if let Some(pages) = &self.retained_owner {
+            pages.acknowledge_kill(cookie);
+        }
     }
     /// Event consumption and record_exit are serialized by the device mutex.
     /// A kill pins this exact queue transaction through its final witness;

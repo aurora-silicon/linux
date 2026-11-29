@@ -330,9 +330,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('queue-under-lock', 'binding-under-lock', 'drain-under-lock',
                                    'drain-local-on-eagain', 'finish-stops-at-error',
                                    'early-return-skips-finish', 'overwrite-full'), []),
-    # Red until the gate waits for the kill's own acknowledgement, not the page's killed word: then PASS.
-    'g17-kill-vacate-tests.py': [([], KILL)]
-        + mutations('--mutation', ('bound-only', 'no-gate'), []),
+    'g17-kill-vacate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only'), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',

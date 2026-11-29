@@ -17,10 +17,13 @@ Checks:
   2026-11-29) the page's killed word read set 4 us after the kill was published, the firmware
   had not acknowledged that kill, the pool release went out and the firmware crashed 150 ms
   later. The page's word does not witness a particular kill.
-- Once the kill is acknowledged, or for a context never killed, it is vacated as before.
-- Source rule: every ContextKill the runtime publishes (compute exit, which carries exit,
+- Once the firmware acknowledged the kill's own cookie, or for a context never killed, it is
+  vacated as before. Another cookie's acknowledgement leaves it held. The acknowledgement
+  reaches a detached queue through the pages it retained.
+- Source rules: every ContextKill the runtime publishes (compute exit, which carries exit,
   guilty and compute-exit kills, and the render-only kill) marks its context's kill published
-  right after publication, so every kill route reaches this gate.
+  with its cookie right after publication, so every kill route reaches this gate; and the
+  kill acknowledgement (`acknowledge_compute_exit`) passes every compute queue's context.
 """
 from pathlib import Path
 import argparse
@@ -50,14 +53,16 @@ def fixture():
     compute = (ROOT / 'queue/compute.rs').read_text()
     runtime = (ROOT / 'runtime.rs').read_text()
     context = (ROOT / 'context.rs').read_text()
-    kill = '\n'.join(item(context, name) for name in ['impl FirmwarePages {', 'fn kill_unfinished(published'])
-    kill = kill.replace('super::queue::compute::exit::State::read_page', 'State::read_page')
+    exit = (ROOT / 'queue/compute/exit.rs').read_text()
+    kill = '\n'.join(item(context, name) for name in ['impl FirmwarePages {', 'pub(crate) struct Kill {',
+                                                       'impl Kill {'])
     methods = '\n'.join(item(context, name, after='impl Context {') for name in [
         'pub(crate) fn note_kill_published(', 'pub(crate) fn kill_published(&self)',
-        'pub(crate) fn kill_unfinished(&self)'])
+        'pub(crate) fn acknowledge_kill(', 'pub(crate) fn kill_unfinished(&self)'])
     queue = '\n'.join(item(compute, name) for name in [
         'pub(crate) fn reusable(&self)', 'pub(crate) fn vacate_candidate(', 'pub(crate) fn recycled_pending(',
         'pub(crate) fn needs_fresh_backing(', 'pub(crate) fn released_at(', 'pub(crate) fn vacate('])
+    queue += '\n' + item(exit, 'pub(crate) fn acknowledge_context_kill(')
     vacate = item(runtime, 'pub(super) fn vacate_idle_pools(').replace('pub(super) ', '') \
         .replace('super::initdata::', 'initdata::')
     retry = [line for line in runtime.splitlines() if 'const POOL_RETRY_NS: u64' in line]
@@ -84,35 +89,34 @@ mod crate_g17 { pub fn now_ns() -> u64 { 1 } }
 pub mod g17 { pub fn now_ns() -> u64 { 1 } pub use super::initdata; }
 macro_rules! crate_now { () => { 1 } }
 
-/// The scheduler page: only its killed word (State 0x34).
+/// The scheduler page: only its killed word (State 0x34), which the gate must not read.
 pub struct SchedulerStorage { killed: Cell<u32> }
-pub struct State { killed: u32 }
-impl State {
-    fn read_page(page: &SchedulerStorage) -> Result<Self> { Ok(Self { killed: page.killed.get() }) }
-}
-pub struct Context { kill_published: Arc<AtomicBool>, scheduler: Arc<SchedulerStorage> }
+pub struct Context { kill: Arc<Kill>, scheduler: Arc<SchedulerStorage> }
 impl Context {
 ''' + methods + r'''
 }
 pub struct Binding { context: Arc<Context> }
 /// The pages an exited owner leaves with its detached queue.
-pub struct FirmwarePages { _scheduler: Arc<SchedulerStorage>, kill_published: Arc<AtomicBool> }
+pub struct FirmwarePages { _scheduler: Arc<SchedulerStorage>, kill: Arc<Kill> }
 ''' + kill + r'''
-/// The firmware's side of the stub: its acknowledgement of the context's kill, and the page.
-struct Killed { context: Arc<Context>, acknowledged: bool }
+/// The cookie of the context's kill.
+const COOKIE: u64 = 7;
+/// The firmware's side of the stub: the context's kill and the page.
+struct Killed { context: Arc<Context> }
 impl Killed {
     /// The kill is published (`note_kill_published`), and, `acknowledged`, the firmware
-    /// acknowledged it and set the page's killed word.
+    /// acknowledged it (`acknowledge_kill`) and set the page's killed word.
     fn new(published: bool, acknowledged: bool) -> Self {
-        let context = Arc::new(Context { kill_published: Arc::new(AtomicBool::new(false)),
+        let context = Arc::new(Context { kill: Arc::new(Kill::new()),
             scheduler: Arc::new(SchedulerStorage { killed: Cell::new(0) }) });
         if published {
-            context.note_kill_published();
+            context.note_kill_published(COOKIE);
         }
         if acknowledged {
+            context.acknowledge_kill(COOKIE);
             context.scheduler.killed.set(1);
         }
-        Self { context, acknowledged }
+        Self { context }
     }
     /// The page shows the context killed, but not by this kill (set before it was published).
     fn page_already_killed(self) -> Self { self.context.scheduler.killed.set(1); self }
@@ -170,7 +174,7 @@ fn released_as(qid: u8, context: &Arc<Context>, detached: bool) -> Queue {
         binding: (!detached).then(|| Binding { context: context.clone() }),
         released_at: 0, free_list_generation: 0, release_sent_ns: None,
         retained_owner: detached.then(|| FirmwarePages { _scheduler: context.scheduler.clone(),
-            kill_published: context.kill_published.clone() }) }
+            kill: context.kill.clone() }) }
 }
 
 fn context(published: bool, acknowledged: bool) -> Arc<Context> {
@@ -211,6 +215,19 @@ fn main() {
         assert_eq!(published, 0, "a pool release went out on the page's killed word before the kill's acknowledgement (detached {detached})");
     }
     println!("PASS page already killed: the scheduler page's killed word does not stand in for the kill's acknowledgement");
+    // The acknowledgement reaches the queue (`acknowledge_compute_exit` passes every compute
+    // queue): another kill's cookie leaves the pool held, this kill's releases it.
+    for detached in [false, true] {
+        let killed = Killed::new(true, false).page_already_killed();
+        let mut registry = Registry { compute: vec![Some(Entry { queue: Some(Box::new(released_as(64, &killed.context, detached))) })] };
+        registry.compute[0].as_ref().unwrap().queue.as_ref().unwrap().acknowledge_context_kill(COOKIE + 1);
+        assert_eq!(registry.vacate_idle_pools(&init, 0, 10, 5).unwrap().0, 0,
+            "another kill's acknowledgement released the pool (detached {detached})");
+        registry.compute[0].as_ref().unwrap().queue.as_ref().unwrap().acknowledge_context_kill(COOKIE);
+        assert_eq!(registry.vacate_idle_pools(&init, 0, 10, 5).unwrap().0, 1,
+            "the kill's own acknowledgement did not release the pool (detached {detached})");
+    }
+    println!("PASS acknowledged: the kill's own acknowledgement releases the pool, bound or detached; another's does not");
 }
 '''
 
@@ -222,21 +239,29 @@ MUTATIONS = {
     # No kill holds the pool.
     'no-gate': ('            && !self.context().is_some_and(|context| context.kill_unfinished())\n'
                 '            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n', ''),
+    # Any kill's acknowledgement finishes the context's kill.
+    'any-cookie': ('if cookie != 0 && self.cookie.load(Ordering::Acquire) == cookie {', 'if cookie != 0 {'),
+    # The acknowledgement reaches only a bound queue's context, not a detached queue's pages.
+    'bound-ack-only': ('        if let Some(pages) = &self.retained_owner {\n            pages.acknowledge_kill(cookie);\n        }\n', ''),
 }
 
 
 def source_rules():
-    """Every ContextKill publication marks its context's kill published."""
+    """Every ContextKill publication marks its context's kill published with its cookie, and the
+    kill acknowledgement passes every compute queue's context before anything else."""
     control = (ROOT / 'runtime/compute_exit.rs').read_text()
     sites = [m.start() for m in re.finditer(r'ControlRecord::ContextKill\(', control)]
     assert len(sites) >= 2, sites
     for at in sites:
         rest = control[at:]
-        mark = rest.find('context.note_kill_published();')
+        mark = rest.find('context.note_kill_published(cookie);')
         # The next publication site, if any, must come after this one's mark.
         later = rest.find('ControlRecord::ContextKill(', 1)
         assert mark != -1 and (later == -1 or mark < later), control[at:at + 300]
-    print(f'PASS source: all {len(sites)} ContextKill publications mark the kill published')
+    ack = item(control, 'pub(super) fn acknowledge_compute_exit(')
+    loop = ack.index('for entry in self.compute.iter_mut().flatten() {')
+    assert ack.find('return') > ack.index('queue.acknowledge_context_kill(cookie);') > loop, ack
+    print(f'PASS source: all {len(sites)} ContextKill publications mark the kill published; every queue sees its acknowledgement')
 
 
 def main():
