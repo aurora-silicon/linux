@@ -573,9 +573,34 @@
 
 	};
 
+	/*
+	 * The address filter the loader programs from the ADT's dart-isp0
+	 * dapf-instance-0, the same on T6020 and T6021. It admits the ISP
+	 * firmware's MMIO, among it the ISP's PMU, the four AMCCs and the clock
+	 * and bandwidth scratch. A deep sleep clears it, and the firmware's
+	 * first access to its PMU then faults in this DART and the firmware
+	 * never starts. The third entry's config word is 0x33.
+	 */
 	isp_dart0: iommu@3860e8000 {
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x3 0x860e8000 0x0 0x4000>;
+		reg = <0x3 0x860e8000 0x0 0x4000>,
+		      <0x3 0x860ec000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
+		apple,dapf-ranges = /bits/ 64 <0x290284000 0x290284033
+					     0x28e0a0000 0x28e0a7fff
+					     0x000000000 0x0a0000000
+					     0x28ec3c000 0x28ec3c003
+					     0x2a642c000 0x2a642c003
+					     0x2a6448000 0x2a6448003
+					     0x285460000 0x285460003
+					     0x200004000 0x2000d62fc
+					     0x201004000 0x2010d62fc
+					     0x202004000 0x2020d62fc
+					     0x203004000 0x2030d62fc
+					     0x28e3d0000 0x28e3d3ffc
+					     0x28e3d0000 0x28e3d3ffc>;
+		apple,dapf-r0 = <0x31 0x31 0x33 0x31 0x31 0x31 0x31
+				 0x31 0x31 0x31 0x31 0x31 0x31>;
 		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 574 IRQ_TYPE_LEVEL_HIGH>;
