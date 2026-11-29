@@ -28,7 +28,7 @@ const COMPUTE_CREDITS: u32 = crate::hw::t8140::queues::COMPUTE_DEPTH as u32;
 /// behind a long frontier (about 120 of them under Astro Bot) made every submit
 /// quadratic, about 1 ms of CPU. Past this many, the scheduler waits on one
 /// merged fence instead: the same wait, while status checks keep each fence.
-const MERGED_DEPENDENCIES: usize = 8;
+pub(crate) const MERGED_DEPENDENCIES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Engine {
