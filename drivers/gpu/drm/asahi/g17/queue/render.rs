@@ -745,11 +745,13 @@ impl CrossPairOrder {
     }
 
     /// The dependency a tiling kick of the pair `qids` gets from the recorded fragment kick `last`:
-    /// none without one, nor, for the task-stage order, when it is the pair's own, because a pair's
-    /// tiling ring already runs its own kicks in order.
+    /// none without one, nor when it is the pair's own previous fragment kick (`qids[1]`), because
+    /// a pair's tiling ring already runs its own kicks in order in the same VM slot, while another
+    /// pair's fragment kick still orders cross-context tiling behind it.
     fn dependency(self, last: u64, qids: [u8; 2]) -> Option<KickDependency> {
-        let last = KickDependency::from_word(last).filter(|d| d.word() != 0 && d.qid() != qids[0])?;
-        (self != Self::TaskAfterTask || last.qid() != qids[1]).then_some(last)
+        let _ = self;
+        KickDependency::from_word(last)
+            .filter(|d| d.word() != 0 && d.qid() != qids[0] && d.qid() != qids[1])
     }
 }
 
@@ -1072,10 +1074,12 @@ impl Pair {
         // themselves: eight clients' task-stage renders run at once started tiling, consumed
         // their kicks and never ended, and none of them was ever stamped.
         let order = CrossPairOrder::of(j813);
+        let mut cross_pair_slot = None;
         if let Some(source) = order.source(task) {
             let last = order.dependency(source.load(core::sync::atomic::Ordering::Acquire), qids);
             if let Some(last) = last {
                 if barriers.tiling_count < barriers.tiling.len() {
+                    cross_pair_slot = Some(barriers.tiling_count);
                     barriers.tiling[barriers.tiling_count] = last;
                     barriers.tiling_types[barriers.tiling_count] = 2;
                     barriers.tiling_count += 1;
@@ -1096,6 +1100,16 @@ impl Pair {
             .copy_from_slice(&barriers.fragment_types[..barriers.fragment_count + 1]);
         fragment_types[barriers.fragment_count + 1] = 1;
         let fragment_typed = barriers.fragment_count + 1 + usize::from(ancestor.is_some());
+        if m5 && j813 {
+            // The J813 forms' firmware cross waits (Board::firmware_cross_waits): every TA and 3D
+            // dependency, explicit or the self-parent, takes the completion class (1), as macOS
+            // 27.0's own J813/J815 kicks do. The cross-client CrossPairOrder TA wait keeps class 2.
+            barriers.tiling_types[..=barriers.tiling_count].fill(1);
+            if let Some(slot) = cross_pair_slot {
+                barriers.tiling_types[slot] = 2;
+            }
+            fragment_types[..fragment_typed].fill(1);
+        }
         let barrier_types = [
             &barriers.tiling_types[..barriers.tiling_count + 1],
             &fragment_types[..fragment_typed],
@@ -3610,8 +3624,10 @@ mod cross_pair_order_tests {
         // Its own pair's previous fragment kick: the tiling ring already orders it.
         assert!(order.dependency(word(5), [4, 5]).is_none());
         assert!(order.dependency(0, [4, 5]).is_none());
-        // The J813 order keeps its own pair's kick, as before.
-        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).map(|d| d.word()) == Some(word(5)));
+        // The J813 order also waits only for another pair's fragment kick, skipping its own pair
+        // so same-context TA/3D can pipeline while preserving cross-context isolation.
+        assert!(CrossPairOrder::All.dependency(word(9), [4, 5]).map(|d| d.word()) == Some(word(9)));
+        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).is_none());
     }
 }
 
