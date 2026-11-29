@@ -88,9 +88,11 @@ struct apple_dcp {
  struct {int lock;bool stopped,backlight_queued;struct iomfb_transaction *active;
   struct delayed_work timeout,backlight_retry;struct work_struct work;
   struct list_head pending,dropped;int opaque_x_state,callback_count;
+  struct iomfb_scanout_h17p *scanout;
  } iomfb;
 };
 static unsigned delay,scheduled,released,discarded,warned;static bool idle=true;
+static unsigned retired_indicators;
 static void *system_dfl_wq;
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
@@ -103,6 +105,12 @@ static void mod_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
 }
 #define dev_warn_ratelimited(d,...) do { (void)(d);warned++; } while(0)
 static void iomfb_scanout_complete_h17p(struct apple_dcp *d) {(void)d;}
+static void iomfb_retire_indicator_h17p(struct apple_dcp *d,
+                                        struct iomfb_scanout_h17p *scanout)
+{
+ assert(scanout && scanout == d->iomfb.scanout);
+ retired_indicators++;
+}
 static void atomic_cmpxchg(int *p,int old,int value) {if(*p==old)*p=value;}
 static void release(struct iomfb_transaction *t) {(void)t;released++;}
 '''
@@ -117,6 +125,7 @@ static void init(struct apple_dcp *d) {
  assert(dcp_bl_seed(&d->backlight.state,36));assert(!dcp_bl_dpms(&d->backlight.state,true));
  assert(!dcp_bl_request(&d->backlight.state,140,false,false));
  delay=scheduled=released=discarded=warned=0;idle=true;
+ retired_indicators=0;
 }
 static void reserve(struct apple_dcp *d,struct iomfb_transaction *t) {
  memset(t,0,sizeof(*t));t->brightness_only=true;t->release=release;
@@ -129,13 +138,18 @@ static void reject(struct apple_dcp *d) {
 }
 int main(void) {
  struct apple_dcp d;struct iomfb_transaction t;
- init(&d);reserve(&d,&t);reject(&d);
+ struct iomfb_scanout_h17p scanout = {0};
+ init(&d);
+ d.iomfb.scanout = &scanout;
+ reserve(&d,&t);reject(&d);
  assert(delay==100&&!d.iomfb.active&&!d.iomfb.backlight_queued&&released==1);
  assert(d.backlight.state.actual==36&&d.backlight.state.dirty&&!t.completed);
+ assert(retired_indicators == 0);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
  reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d));iomfb_queue_advance(&d);
  assert(d.backlight.state.actual==140&&!d.backlight.state.dirty&&!d.backlight.state.retries);
+ assert(retired_indicators == 1);
  init(&d);
  for(unsigned i=0;i<4;i++) {
   reserve(&d,&t);delay=0;reject(&d);assert(delay==(i<3?(100U<<i):0));
