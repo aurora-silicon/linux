@@ -710,7 +710,7 @@ struct apple_dcp {
     struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service, *opened;
              u64 opened_epoch, close_gen, terminated_epoch; bool opening; } dcpavserv;
     struct apple_connector *connector; unsigned int nr_modes;
-    struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     bool external_physically_absent,hpd_mutex, typec_cable_connected, quiescing;
     u64 typec_generation;
     int fw_compat;
@@ -977,7 +977,7 @@ struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; struct mutex lock; 
 struct test_mode_ticket { u64 generation; bool associated; };
 struct apple_dcp {
     bool quiescing; int fw_compat; void *dev;
-    struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     struct { struct mutex lock; u64 epoch; bool enabled; void *service; } dcpavserv;
     struct test_mode_ticket dummy_ticket;
     struct { u64 connection_sequence; } rate_proof;
@@ -1192,7 +1192,7 @@ struct apple_dcp_afkep {
 };
 struct apple_dcp {
     void *dev;
-    struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     struct { unsigned enable_completion; bool enabled; } dcpavserv;
     struct apple_dcp_afkep *dcpavservep;
     int fw_compat;
@@ -1262,7 +1262,14 @@ int main(void)
     assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!debug);
     assert(v27.dcpavservep==&endpoint&&endpoint.wire_v2&&!endpoint.inline_v2);
     assert(endpoint.endpoint==DPAVSERV_ENDPOINT&&!v27.dcpavserv.enabled);
-    puts("PASS optional legacy discovery, AFKV2 early/absent service, firmware 27, endpoint failures");
+    /* A processor whose match data names the endpoint (T6050 dcpext0: 0x2a) uses it. */
+    struct apple_dcp t6050={.fw_compat=DCP_FIRMWARE_V_27_0,.hw={.dpavserv_endpoint=DPAVSERV_ENDPOINT_V2}};
+    waits=warnings=starts=shutdowns=detaches=debug=0;
+    assert(dpavservep_init(&t6050)==0);
+    assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!debug);
+    assert(t6050.dcpavservep==&endpoint&&endpoint.wire_v2&&!endpoint.inline_v2);
+    assert(endpoint.endpoint==DPAVSERV_ENDPOINT_V2&&!t6050.dcpavserv.enabled);
+    puts("PASS optional legacy discovery, AFKV2 early/absent service, firmware 27, match-data endpoint, endpoint failures");
     return 0;
 }
 '''

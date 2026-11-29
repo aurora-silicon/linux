@@ -375,6 +375,12 @@ struct apple_dcp_hw_data {
 	 */
 	u8 dptx_endpoint;
 	/*
+	 * The endpoint the sink's DCPAV service (dcpav-service-epic) is
+	 * announced on, where it is not the default: DPAVSERV_ENDPOINT_V2 on
+	 * H17P external processors, otherwise DPAVSERV_ENDPOINT.
+	 */
+	u8 dpavserv_endpoint;
+	/*
 	 * Open the DPTX controller endpoint before the ports, as for H17P
 	 * externals: the T8142 dcpext announces AppleDCPDPTXController there.
 	 * Also set by dcp_v27_dptx_layout().
