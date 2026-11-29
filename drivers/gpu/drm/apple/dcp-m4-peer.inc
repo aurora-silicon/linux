@@ -86,23 +86,19 @@ static void dcp_m4_peer_release(struct iomfb_m4 *dcp)
 
 static void dcp_m4_peer_schedule_stop(struct iomfb_m4 *dcp)
 {
-	bool need_quiesce = false;
-
 	mutex_lock(&dcp_m4_peer_lock);
-	if (dcp->peer_reserved) {
+	if (!dcp->peer_unbinding && dcp->peer_reserved) {
 		struct iomfb_m4 *peer = dcp->peer_reserved;
 
 		if (dcp->peer_tiling.vftg || dcp->peer_tiling.member || dcp->peer_active ||
 		    peer->peer_tiling.vftg || peer->peer_tiling.member) {
 			dcp->peer_active = false;
-			need_quiesce = true;
+			schedule_work(&dcp->peer_stop_work);
 		} else {
 			dcp_m4_peer_drop_locked(dcp, peer);
 		}
 	}
 	mutex_unlock(&dcp_m4_peer_lock);
-	if (need_quiesce)
-		schedule_work(&dcp->peer_stop_work);
 }
 
 static void dcp_m4_peer_forget(struct iomfb_m4 *dcp)
@@ -231,10 +227,24 @@ int iomfb_m4_peer_hints(struct apple_dcp *owner, unsigned int port_unit,
 
 /* ---- Paired modeset, OOB DSC copy, peer DART sharing, and swaps ---- */
 
+static void dcp_m4_peer_put_locked(struct iomfb_m4 *peer)
+{
+	struct device *dev = peer->dev;
+
+	mutex_unlock(&peer->lock);
+	put_device(dev);
+	iomfb_m4_put(peer);
+}
+
 /*
  * Lock ordering invariant: primary->lock (lower DCP index) is ALWAYS acquired
  * before peer->lock (higher DCP index), and dcp_m4_peer_lock is ALWAYS a leaf
  * lock (never held across RPCs or while acquiring dcp->lock).
+ *
+ * Returns @peer with &peer->lock held plus both an iomfb_m4 kref and a device
+ * reference pinned under dcp_m4_peer_lock, so @peer stays alive even if a
+ * caller temporarily drops &peer->lock (e.g. sleep settle waits). Callers
+ * release via dcp_m4_peer_put_locked().
  */
 static struct iomfb_m4 *dcp_m4_peer_get_locked(struct iomfb_m4 *dcp,
 					       struct dcp_m4_runtime **peer_r_out,
@@ -251,10 +261,13 @@ static struct iomfb_m4 *dcp_m4_peer_get_locked(struct iomfb_m4 *dcp,
 	    READ_ONCE(peer->error) ||
 	    (active_only && (!dcp->peer_active || dcp->peer_failed ||
 			     !dcp->peer_tiling.modeset_complete ||
-			     !peer->peer_tiling.modeset_complete || !dcp->peer_tiling.width)))
+			     !peer->peer_tiling.modeset_complete || !dcp->peer_tiling.width))) {
 		peer = NULL;
-	else
+	} else {
 		tile_w = dcp->peer_tiling.width;
+		iomfb_m4_get(peer);
+		get_device(peer->dev);
+	}
 	mutex_unlock(&dcp_m4_peer_lock);
 	if (!peer)
 		return NULL;
@@ -269,7 +282,7 @@ static struct iomfb_m4 *dcp_m4_peer_get_locked(struct iomfb_m4 *dcp,
 			     !dcp->peer_tiling.modeset_complete ||
 			     !peer->peer_tiling.modeset_complete || !dcp->peer_tiling.width))) {
 		mutex_unlock(&dcp_m4_peer_lock);
-		mutex_unlock(&peer->lock);
+		dcp_m4_peer_put_locked(peer);
 		return NULL;
 	}
 	tile_w = dcp->peer_tiling.width;
@@ -1089,18 +1102,20 @@ static void dcp_m4_peer_stop_work(struct work_struct *work)
 	mutex_lock(&dcp->lock);
 	r = dcp->runtime;
 	peer = dcp_m4_peer_get_locked(dcp, &peer_r, false, NULL);
-	if (r && peer && peer_r) {
-		dcp_m4_ext_settle(peer, peer_r, "peer-stop");
-		mutex_lock(&dcp_m4_peer_lock);
-		merged = dcp->peer_tiling.vftg || dcp->peer_tiling.member ||
-			 peer->peer_tiling.vftg || peer->peer_tiling.member;
-		mutex_unlock(&dcp_m4_peer_lock);
-		if (merged && !READ_ONCE(dcp->error) && !READ_ONCE(peer->error)) {
-			int ret = dcp_m4_peer_quiesce(r, peer_r);
+	if (peer) {
+		if (r && peer_r) {
+			dcp_m4_ext_settle(peer, peer_r, "peer-stop");
+			mutex_lock(&dcp_m4_peer_lock);
+			merged = dcp->peer_tiling.vftg || dcp->peer_tiling.member ||
+				 peer->peer_tiling.vftg || peer->peer_tiling.member;
+			mutex_unlock(&dcp_m4_peer_lock);
+			if (merged && !READ_ONCE(dcp->error) && !READ_ONCE(peer->error)) {
+				int ret = dcp_m4_peer_quiesce(r, peer_r);
 
-			dev_info(dcp->dev, "peer stop on disconnect: %d\n", ret);
+				dev_info(dcp->dev, "peer stop on disconnect: %d\n", ret);
+			}
 		}
-		mutex_unlock(&peer->lock);
+		dcp_m4_peer_put_locked(peer);
 	}
 	mutex_unlock(&dcp->lock);
 	dcp_m4_peer_release(dcp);

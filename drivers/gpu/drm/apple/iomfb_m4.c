@@ -22,6 +22,7 @@
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/minmax.h>
 #include <linux/unaligned.h>
@@ -302,6 +303,7 @@ struct iomfb_m4 {
 	unsigned int ext_logged_modes, ext_logged_link;
 	int ext_logged_pick;
 	/* Dual-pipe peer bonding (all under dcp_m4_peer_lock). */
+	struct kref refcount;
 	struct list_head ext_peer_node;
 	struct iomfb_m4 *peer_reserved;
 	struct iomfb_m4 *peer_owner;
@@ -324,6 +326,7 @@ static void dcp_m4_peer_release(struct iomfb_m4 *dcp);
 static void dcp_m4_peer_schedule_stop(struct iomfb_m4 *dcp);
 static void dcp_m4_peer_stop_work(struct work_struct *work);
 static void dcp_m4_peer_forget(struct iomfb_m4 *dcp);
+static void dcp_m4_peer_put_locked(struct iomfb_m4 *peer);
 
 static void dcp_m4_runtime_wake(struct iomfb_m4 *dcp);
 struct dcp_m4_runtime;
@@ -2665,6 +2668,23 @@ static void iomfb_m4_backlight_work(struct work_struct *work);
 static void iomfb_m4_idle_cache_work(struct work_struct *work);
 static void iomfb_m4_ext_put_work(struct work_struct *work);
 
+static void iomfb_m4_free(struct kref *ref)
+{
+	struct iomfb_m4 *dcp = container_of(ref, struct iomfb_m4, refcount);
+
+	kfree(dcp);
+}
+
+static inline void iomfb_m4_get(struct iomfb_m4 *dcp)
+{
+	kref_get(&dcp->refcount);
+}
+
+static inline void iomfb_m4_put(struct iomfb_m4 *dcp)
+{
+	kref_put(&dcp->refcount, iomfb_m4_free);
+}
+
 /* Once adopted, even driver unbind must preserve the callback cookie and DMA. */
 static void iomfb_m4_release(void *cookie)
 {
@@ -2678,7 +2698,7 @@ static void iomfb_m4_release(void *cookie)
 		iounmap(dcp->coproc);
 	if (dcp->coproc_size)
 		release_mem_region(dcp->coproc_phys, dcp->coproc_size);
-	kfree(dcp);
+	iomfb_m4_put(dcp);
 }
 
 /* A UUID identifies the image; both loader version claims must agree with it. */
@@ -2801,6 +2821,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	dcp = kzalloc(sizeof(*dcp), GFP_KERNEL);
 	if (!dcp)
 		return -ENOMEM;
+	kref_init(&dcp->refcount);
 	dcp->owner = owner;
 	dcp->dev = dev;
 	/*
@@ -3003,7 +3024,7 @@ int iomfb_m4_adopt_external(struct apple_dcp *owner)
 		dcp_m4_startup(dcp);
 		mutex_unlock(&dcp->lock);
 		mutex_lock(&dcp_m4_peer_lock);
-		if (list_empty(&dcp->ext_peer_node))
+		if (!dcp->peer_unbinding && list_empty(&dcp->ext_peer_node))
 			list_add_tail(&dcp->ext_peer_node, &dcp_m4_ext_list);
 		mutex_unlock(&dcp_m4_peer_lock);
 	}
@@ -4671,7 +4692,7 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 	}
 out:
 	if (peer)
-		mutex_unlock(&peer->lock);
+		dcp_m4_peer_put_locked(peer);
 	/*
 	 * DRM takes the mode as set whatever this returns: after a
 	 * failure no frame goes out (with the old mode) until an enable works.
@@ -4925,7 +4946,7 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 		WRITE_ONCE(r->ext_restore_frame, true);
 out:
 	if (peer)
-		mutex_unlock(&peer->lock);
+		dcp_m4_peer_put_locked(peer);
 	mutex_unlock(&dcp->lock);
 	return ret;
 }
@@ -5449,7 +5470,7 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 		ret = 1;
 out:
 	if (peer)
-		mutex_unlock(&peer->lock);
+		dcp_m4_peer_put_locked(peer);
 	mutex_unlock(&dcp->lock);
 	return ret;
 }
@@ -5528,7 +5549,7 @@ int iomfb_m4_ext_blank(struct apple_dcp *owner)
 		r->ext_buf_stale[1] = true;
 		dev_dbg(dcp->dev, "disable: surfaceless swap: %d\n", ret);
 		if (peer)
-			mutex_unlock(&peer->lock);
+			dcp_m4_peer_put_locked(peer);
 	}
 	mutex_unlock(&dcp->lock);
 	return ret;
@@ -5679,7 +5700,7 @@ void iomfb_m4_ext_sleep_down(struct apple_dcp *owner)
 	WRITE_ONCE(r->ext_powered, false);
 	WRITE_ONCE(r->ext_cur_timing, 0);
 	if (peer)
-		mutex_unlock(&peer->lock);
+		dcp_m4_peer_put_locked(peer);
 	mutex_unlock(&dcp->lock);
 	dcp_m4_peer_release(dcp);
 }
@@ -6380,6 +6401,7 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 	dcp_m4_peer_forget(dcp);
 	/* Wake any RPC waiter before waiting for workers; never recycle its DMA. */
 	dcp_m4_failed(dcp, -ENODEV);
+	disable_work_sync(&dcp->peer_stop_work);
 	cancel_work_sync(&dcp->backlight_work);
 	if (dcp->runtime)
 		flush_workqueue(dcp->runtime->wq);
