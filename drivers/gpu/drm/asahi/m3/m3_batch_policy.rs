@@ -81,6 +81,20 @@ pub(crate) fn admits(render:bool, joined:bool, explicit:bool, cost:Option<u64>, 
     budget.is_some() && within_budget(cost, budget, passes)
 }
 
+/// The compute batch limit. `size` is `m3_compute_batch_override` when set, else
+/// `m3_compute_batch_size`; 0 means the user set neither. The default joins compute commands
+/// only on the Legacy firmware interface, where it was measured: on the Extended interface (J613)
+/// the default stays one command per batch until a J613 row covers it. A user-set size applies
+/// on both interfaces.
+pub(crate) fn compute_batch_limit(size:u64, extended:bool, slots:usize) -> usize {
+    let size = match size {
+        0 if extended => 1,
+        0 => slots,
+        size => usize::try_from(size).unwrap_or(slots),
+    };
+    size.clamp(1, slots)
+}
+
 /// Seconds a published batch may run before it is failed: each command keeps the two seconds it
 /// had when it was published alone, so batching never shortens a command's deadline.
 pub(crate) const fn batch_deadline_secs(commands:usize) -> i64 {

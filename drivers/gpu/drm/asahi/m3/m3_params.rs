@@ -208,10 +208,12 @@ pub(crate) fn render_internal_timestamps()->bool {
 /// `asahi.m3_render_batch_size`: bounded ordered render batch size (1..16, default 2).
 static M3_RENDER_BATCH_SIZE: AtomicU64 = AtomicU64::new(2);
 m3_param!("m3_render_batch_size", M3_RENDER_BATCH_SIZE, parse_u64);
-/// `asahi.m3_compute_batch_size`: bounded ordered compute batch size (1..16). The default is the
-/// compute storage's slot count. A compute batch grows past one command only under the GPU-time
-/// budget (`m3_render_batch_budget_us`); without a budget each compute batch is one command.
-static M3_COMPUTE_BATCH_SIZE: AtomicU64 = AtomicU64::new(crate::m3::m3_compute_storage::SLOTS as u64);
+/// `asahi.m3_compute_batch_size`: bounded ordered compute batch size (1..16). 0 (the default)
+/// selects the firmware profile's default: the compute storage's slot count on the Legacy
+/// interface, and 1 on the Extended interface (J613), whose compute batching has no row yet.
+/// A compute batch grows past one command only under the GPU-time budget
+/// (`m3_render_batch_budget_us`); without a budget each compute batch is one command.
+static M3_COMPUTE_BATCH_SIZE: AtomicU64 = AtomicU64::new(0);
 m3_param!("m3_compute_batch_size", M3_COMPUTE_BATCH_SIZE, parse_u64);
 /// `asahi.m3_early_tiling`: opt-in fragment-only stage dependencies.
 static M3_EARLY_TILING: AtomicU64 = AtomicU64::new(0);
@@ -270,15 +272,17 @@ pub(crate) fn compute_batch_overridden() -> bool {
     M3_COMPUTE_BATCH_OVERRIDE.load(Ordering::Relaxed) != 0
 }
 
-/// Snapshot once per packet, so a live write never changes an in-flight batch.
-pub(crate) fn compute_batch_size() -> usize {
+/// Snapshot once per packet, so a live write never changes an in-flight batch. Without a
+/// user-set size or override the loaded firmware profile picks the default.
+pub(crate) fn compute_batch_size(profile: crate::m3::m3_profile::Profile) -> usize {
     let override_size = M3_COMPUTE_BATCH_OVERRIDE.load(Ordering::Relaxed);
     let size = if override_size == 0 {
-        M3_COMPUTE_BATCH_SIZE.load(Ordering::Relaxed) as usize
+        M3_COMPUTE_BATCH_SIZE.load(Ordering::Relaxed)
     } else {
-        override_size as usize
+        override_size
     };
-    size.clamp(1, crate::m3::m3_compute_storage::SLOTS)
+    crate::m3::m3_runtime::policy::compute_batch_limit(size,
+        profile == crate::m3::m3_profile::Profile::Extended, crate::m3::m3_compute_storage::SLOTS)
 }
 
 /// `asahi.g15_debug`: G15 bring-up bits, see [`G15Debug`].

@@ -43,11 +43,16 @@ impl<T> std::ops::Deref for KVec<T> {
     type Target = [T];
     fn deref(&self) -> &[T] { &self.0 }
 }
-static COMPUTE_BATCH: AtomicUsize = AtomicUsize::new(16);
+/// `m3_compute_batch_size` (or the override when set); 0 is the profile default.
+static COMPUTE_BATCH: AtomicUsize = AtomicUsize::new(0);
 static RENDER_BATCH: AtomicUsize = AtomicUsize::new(1);
 static OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 mod m3 {
     pub mod m3_compute_storage { pub const SLOTS: usize = 16; }
+    pub mod m3_profile {
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Profile { Legacy, Extended }
+    }
     pub mod m3_submit {
         #[derive(Clone, Copy)]
         pub enum Command { Render { command: u32, usc: u32 }, Compute(u32) }
@@ -62,15 +67,24 @@ mod m3 {
         use std::sync::atomic::Ordering;
         pub fn mixed_batch() -> bool { false }
         pub fn render_batch_size() -> usize { crate::RENDER_BATCH.load(Ordering::Relaxed) }
-        pub fn compute_batch_size() -> usize { crate::COMPUTE_BATCH.load(Ordering::Relaxed) }
+        pub fn compute_batch_size(profile: super::m3_profile::Profile) -> usize {
+            crate::policy::compute_batch_limit(crate::COMPUTE_BATCH.load(Ordering::Relaxed) as u64,
+                profile == super::m3_profile::Profile::Extended, super::m3_compute_storage::SLOTS)
+        }
         pub fn compute_batch_overridden() -> bool { crate::OVERRIDDEN.load(Ordering::Relaxed) }
         pub fn render_batch_budget_ns(soc: &crate::Soc) -> Option<u64> { soc.budget }
     }
 }
+use m3::m3_profile::Profile;
 use m3::m3_submit::{Command, Packet, Vm};
 struct Soc { chip_id: u32, budget: Option<u64> }
-struct Device(Soc);
-impl Device { fn soc(&self) -> &Soc { &self.0 } }
+struct Firmware(Profile);
+impl Firmware { fn profile(&self) -> Profile { self.0 } }
+struct Device(Soc, Firmware);
+impl Device {
+    fn soc(&self) -> &Soc { &self.0 }
+    fn firmware(&self) -> &Firmware { &self.1 }
+}
 struct Job(bool);
 impl Job { fn started(&self) -> bool { self.0 } }
 enum NativeJob { Render(Job), Compute(Job) }
@@ -90,8 +104,11 @@ fn compute(vm: u64, urgency: u8, commands: usize) -> (Arc<Packet>, usize) {
     (Arc::new(Packet { vm: Vm(vm), urgency, commands: vec![Command::Compute(0); commands] }), 0)
 }
 fn runtime(pending: Vec<(Arc<Packet>, usize)>, budget: Option<u64>) -> Inner {
+    runtime_for(Profile::Legacy, pending, budget)
+}
+fn runtime_for(profile: Profile, pending: Vec<(Arc<Packet>, usize)>, budget: Option<u64>) -> Inner {
     Inner { pending, active: Vec::new(), jobs: vec![NativeJob::Render(Job(true))],
-        device: Device(Soc { chip_id: 0x8122, budget }), render_initialized: true, solo_next: false,
+        device: Device(Soc { chip_id: 0x8122, budget }, Firmware(profile)), render_initialized: true, solo_next: false,
         pass_cost: policy::PassCosts::default(), compute_cost: policy::PassCosts::default() }
 }
 /// The batch as (pending position, command index) pairs.
@@ -142,7 +159,25 @@ fn main() {
     let mut inner = runtime(queued(8, 1), BUDGET);
     inner.compute_cost.record(1, 182);
     assert_eq!(count(&inner), 3);
-    COMPUTE_BATCH.store(SLOTS, Ordering::Relaxed);
+    COMPUTE_BATCH.store(0, Ordering::Relaxed);
+    // The default joins queued compute only on the Legacy firmware interface (J615). On the
+    // Extended interface (J613) it stays one command per batch, measured and budgeted or not.
+    let mut inner = runtime_for(Profile::Legacy, queued(8, 1), BUDGET);
+    inner.compute_cost.record(1, 182);
+    assert_eq!(count(&inner), 8);
+    for pending in [queued(8, 1), queued(1, SLOTS)] {
+        let mut inner = runtime_for(Profile::Extended, pending, BUDGET);
+        inner.compute_cost.record(1, 182);
+        assert_eq!(count(&inner), 1);
+    }
+    // A user-set size (or override) applies on the Extended interface too.
+    for size in [3, SLOTS, 64] {
+        COMPUTE_BATCH.store(size, Ordering::Relaxed);
+        let mut inner = runtime_for(Profile::Extended, queued(8, 1), BUDGET);
+        inner.compute_cost.record(1, 182);
+        assert_eq!(count(&inner), size.min(8));
+    }
+    COMPUTE_BATCH.store(0, Ordering::Relaxed);
     // Only packets of the batch's VM and urgency join, in queue order, from their first command.
     for (other, joins) in [(compute(1, 0, 1), true), (compute(2, 0, 1), false),
         (compute(1, 1, 1), false), ((compute(1, 0, 2).0, 1), false)] {

@@ -552,8 +552,7 @@ impl Inner {
             let started=self.jobs.iter().any(|job| matches!(job,NativeJob::Render(j) if j.started()));
             if started {crate::m3::m3_params::render_batch_size().min(max).max(1)} else {1}
         } else {
-            crate::m3::m3_params::compute_batch_size()
-                .clamp(1,crate::m3::m3_compute_storage::SLOTS)
+            crate::m3::m3_params::compute_batch_size(self.device.firmware().profile())
         };
         let same_engine=|c:&crate::m3::m3_submit::Command| render==matches!(c,crate::m3::m3_submit::Command::Render{..});
         let per_pass=if render {self.pass_cost.get(packet.vm.id())} else {self.compute_cost.get(packet.vm.id())};
