@@ -17,19 +17,16 @@ use kernel::{
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// The commands a queue may keep pending when they hold no references, a policy constant: about
-/// 2.3 times the deepest queue measured (Cyberpunk 2077, 874 commands pending on one queue on an
-/// M4 Pro; a Hearthstone session, 339). That is 32 times the queue's hardware credits there (32
-/// render and 32 compute); amdgpu's default software queue is 16 times its hardware depth.
-pub(crate) const COMMANDS: usize = 2048;
-
 /// One command's own state: its packet with the validated command, its completion and frontier
 /// entries, about 2.5 KB, or 80 publication links (32 bytes, the largest reference), rounded up.
 pub(crate) const COMMAND_UNITS: usize = 128;
 
-/// The whole budget of one queue: about 8 MB of what its pending commands hold however it is made
-/// up (as links), and one submission (sized by its own arguments) past it.
-pub(crate) const UNITS: usize = COMMANDS * COMMAND_UNITS;
+/// The whole budget of one queue, a policy constant: about 32 MB of what its pending commands hold
+/// however it is made up (as links), and one submission (sized by its own arguments) past it.
+/// Cyberpunk 2077's busiest queue (an M4 Pro, 555 commands pending, about 430 references each)
+/// peaked at about 311,000 units, so this leaves it more than 3 times that. A queue of commands
+/// holding no references may keep 8192 pending (64 hardware credits' worth 128 times over).
+pub(crate) const UNITS: usize = 1 << 20;
 
 #[pin_data]
 pub(crate) struct Budget {
