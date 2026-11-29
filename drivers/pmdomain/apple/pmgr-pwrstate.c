@@ -1074,6 +1074,28 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	}
 
+	/*
+	 * genpd registers a domain that is not on as off, and never powers off a domain it
+	 * holds off. A boot loader can leave one clock gated: still powered, and with no
+	 * consumer to raise it, nothing gates it, through system sleep too. Gate it now, so
+	 * the hardware matches what genpd holds. Only a domain settled there, both target
+	 * and actual clock gated and no transition pending: one on its way to another
+	 * state is left as it is.
+	 */
+	if (!active && !(ps->genpd.flags & GENPD_FLAG_ALWAYS_ON)) {
+		u32 reg;
+
+		if (!regmap_read(regmap, ps->offset, &reg) &&
+		    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
+		    FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
+		    !(reg & APPLE_PMGR_BUSY)) {
+			dev_dbg(dev, "PS %s: left clock gated by the boot loader, power gating it\n",
+				name);
+			if (apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false))
+				dev_warn(dev, "PS %s: cannot power gate it, left as it is\n", name);
+		}
+	}
+
 	/* Turn on auto-PM if the domain is already on, unless it must stay off */
 	if (active && !ps->firmware_owned && !ps->inherited_on &&
 	    !ps->no_auto_enable && !ps->auto_managed)
