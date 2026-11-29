@@ -5731,7 +5731,7 @@ void dcp_external_recover(struct platform_device *pdev)
 		dcp_poweron(pdev);
 }
 
-void dcp_poweroff(struct platform_device *pdev)
+static void dcp_poweroff_pipe(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	bool display_gone = false;
@@ -5864,6 +5864,13 @@ void dcp_poweroff(struct platform_device *pdev)
 			dcp_dptx_disconnect(dcp, 0);
 		}
 	}
+}
+
+/* The pipe clock goes back to the boot source once the pipe is off. */
+void dcp_poweroff(struct platform_device *pdev)
+{
+	dcp_poweroff_pipe(pdev);
+	dcp_pipe_clock_off(platform_get_drvdata(pdev));
 }
 
 /* Desktop 26.x: the DRM device exists now, register the panel backlight. */
@@ -7530,6 +7537,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		if (ret)
 			goto err_piodma;
 	}
+	dcp_pipe_clock_boost_probe(dcp);
 	/*
 	 * T6041: the device tree carries no DCP clock, and the boot loader
 	 * left the coprocessor clocked; D408 then reports 0 Hz, as the
@@ -8618,6 +8626,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		return ret;
 	mutex_init(&dcp->hpd_mutex);
 	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->pipe_clock.lock);
 	INIT_WORK(&dcp->external_stop_work, dcp_external_stop_work);
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dcp_external_stop_retry);
 	mutex_init(&dcp->tb_lock);
@@ -11363,7 +11372,7 @@ bool dcp_sleep_keeps_firmware(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
 
-static int dcp_platform_suspend(struct device *dev)
+static int dcp_platform_suspend_pipe(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
@@ -11572,7 +11581,7 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp)
 	dcp_dptx_disconnect(dcp, 0);
 }
 
-static int dcp_platform_resume(struct device *dev)
+static int dcp_platform_resume_pipe(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
@@ -11637,6 +11646,27 @@ static int dcp_platform_resume(struct device *dev)
 		av_service_connect(dcp);
 
 	return 0;
+}
+
+/*
+ * A pipe clock boost is not left selected across system sleep: the mux goes
+ * back to the boot source once the display has stopped, and the resume
+ * selects what the mode needs again before the firmware runs the pipe. A
+ * suspend that failed leaves the display running, and the boost with it.
+ */
+static int dcp_platform_suspend(struct device *dev)
+{
+	int ret = dcp_platform_suspend_pipe(dev);
+
+	if (!ret)
+		dcp_pipe_clock_park(dev_get_drvdata(dev));
+	return ret;
+}
+
+static int dcp_platform_resume(struct device *dev)
+{
+	dcp_pipe_clock_unpark(dev_get_drvdata(dev));
+	return dcp_platform_resume_pipe(dev);
 }
 
 /*

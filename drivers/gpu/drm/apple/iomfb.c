@@ -10,9 +10,11 @@
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/ratelimit.h>
@@ -3824,21 +3826,148 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
  * provider clock is the one the boot loader published for this processor
  * and that the driver already answers the firmware with; a processor without
  * a provider clock table, and internal panels, are not limited here.
+ *
+ * This limit is interim.  It steps aside on a processor whose device tree
+ * describes a pipe clock boost (apple,pipe-clock-boost): the driver then
+ * selects the faster pipe clock source itself before a mode set that needs
+ * it, as macOS does, see dcp_pipe_clock_for_mode().
  */
+static unsigned long dcp_provider_clock_rate(struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->num_firmware_clocks ||
+	    !dcp->firmware_clocks || !dcp->firmware_clocks[0].clk)
+		return 0;
+	return clk_get_rate(dcp->firmware_clocks[0].clk);
+}
+
 static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 					   struct drm_connector *connector,
 					   const struct drm_display_mode *mode)
 {
-	unsigned long rate;
-
-	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->num_firmware_clocks ||
-	    !dcp->firmware_clocks || !dcp->firmware_clocks[0].clk ||
-	    connector->connector_type == DRM_MODE_CONNECTOR_eDP)
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP ||
+	    dcp->pipe_clock.reg)
 		return false;
 
-	rate = clk_get_rate(dcp->firmware_clocks[0].clk);
-	return dcp_provider_clock_limits(mode->clock, rate,
+	return dcp_provider_clock_limits(mode->clock, dcp_provider_clock_rate(dcp),
 					 READ_ONCE(dcp->pmp_display_acked));
+}
+
+/*
+ * The pipe clock boost.  On T8112 the pipe clock of each display processor
+ * comes from a mux in the clock generator that the boot loader leaves at the
+ * provider clock's source.  macOS selects a faster source for an external
+ * display mode whose video clock is above the provider clock (2560x1440 at
+ * 240 and 280 Hz on an M2 mini) and the provider clock's source again below
+ * it, while the PMP's display state does not change.  The device tree gives
+ * the mux register and that faster source (apple,pipe-clock-boost); the
+ * boot loader's source is read from the mux at probe.
+ */
+static void dcp_pipe_clock_select(struct apple_dcp *dcp, bool boost)
+{
+	u32 old, new;
+
+	lockdep_assert_held(&dcp->pipe_clock.lock);
+	old = readl(dcp->pipe_clock.reg);
+	new = dcp_pipe_clock_mux_select(old, boost ? dcp->pipe_clock.boost_sel :
+						     dcp->pipe_clock.boot_sel);
+	if (new == old)
+		return;
+	writel(new, dcp->pipe_clock.reg);
+	dev_dbg(dcp->dev, "pipe clock mux %#010x -> %#010x (%s source)\n",
+		old, new, boost ? "boost" : "boot");
+}
+
+/* Before a mode set: the boost for a mode beyond the provider clock, else the boot source. */
+static void dcp_pipe_clock_for_mode(struct apple_dcp *dcp,
+				    const struct drm_display_mode *mode)
+{
+	bool boost;
+
+	if (!dcp->pipe_clock.reg)
+		return;
+	boost = dcp->connector &&
+		dcp->connector->base.connector_type != DRM_MODE_CONNECTOR_eDP &&
+		dcp_pipe_clock_boost_needed(mode->clock, dcp_provider_clock_rate(dcp));
+
+	guard(mutex)(&dcp->pipe_clock.lock);
+	dcp->pipe_clock.wanted = boost;
+	dcp_pipe_clock_select(dcp, boost);
+}
+
+/* System sleep: the boot source, keeping what the mode wants for the resume. */
+void dcp_pipe_clock_park(struct apple_dcp *dcp)
+{
+	if (!dcp->pipe_clock.reg)
+		return;
+	guard(mutex)(&dcp->pipe_clock.lock);
+	dcp_pipe_clock_select(dcp, false);
+}
+
+/* Resume: the source the current mode needs, before its firmware runs again. */
+void dcp_pipe_clock_unpark(struct apple_dcp *dcp)
+{
+	if (!dcp->pipe_clock.reg)
+		return;
+	guard(mutex)(&dcp->pipe_clock.lock);
+	dcp_pipe_clock_select(dcp, dcp->pipe_clock.wanted);
+}
+
+/* The CRTC is off: the boot source until the next mode set. */
+void dcp_pipe_clock_off(struct apple_dcp *dcp)
+{
+	if (!dcp->pipe_clock.reg)
+		return;
+	guard(mutex)(&dcp->pipe_clock.lock);
+	dcp->pipe_clock.wanted = false;
+	dcp_pipe_clock_select(dcp, false);
+}
+
+/*
+ * apple,pipe-clock-boost = <&provider offset selector>: the mux register at
+ * @offset in the provider's first register window, and the source selector
+ * for modes beyond the provider clock.  Only firmware 27 asks for a provider
+ * clock this way; without the property, or with one that does not parse, the
+ * pipe keeps the boot loader's clock and the provider clock limit applies.
+ */
+void dcp_pipe_clock_boost_probe(struct apple_dcp *dcp)
+{
+	struct device *dev = dcp->dev;
+	struct of_phandle_args args;
+	struct resource res;
+	u32 offset, sel, mux;
+	int ret;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !of_property_present(dev->of_node, "apple,pipe-clock-boost"))
+		return;
+
+	ret = of_parse_phandle_with_args(dev->of_node, "apple,pipe-clock-boost",
+					 "#apple,pipe-clock-boost-cells", 0, &args);
+	if (ret) {
+		dev_warn(dev, "apple,pipe-clock-boost: %d: no pipe clock boost\n", ret);
+		return;
+	}
+	ret = args.args_count == 2 ? of_address_to_resource(args.np, 0, &res) : -EINVAL;
+	of_node_put(args.np);
+	offset = args.args[0];
+	sel = args.args[1];
+	if (ret || !IS_ALIGNED(offset, 4) || resource_size(&res) < 4 ||
+	    offset > resource_size(&res) - 4 ||
+	    sel > FIELD_MAX(DCP_PIPE_CLOCK_SEL)) {
+		dev_warn(dev, "apple,pipe-clock-boost: bad mux or selector: no pipe clock boost\n");
+		return;
+	}
+	/* Only the register: the dcp and dcpext muxes share one window. */
+	dcp->pipe_clock.reg = devm_ioremap(dev, res.start + offset, 4);
+	if (!dcp->pipe_clock.reg) {
+		dev_warn(dev, "apple,pipe-clock-boost: cannot map the mux: no pipe clock boost\n");
+		return;
+	}
+	mux = readl(dcp->pipe_clock.reg);
+	dcp->pipe_clock.boot_sel = FIELD_GET(DCP_PIPE_CLOCK_SEL, mux);
+	dcp->pipe_clock.boost_sel = sel;
+	dev_info(dev, "pipe clock boost described: mux %#llx at %#010x, boot source %u, boost source %u\n",
+		 (u64)res.start + offset, mux, dcp->pipe_clock.boot_sel, sel);
 }
 
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
@@ -3976,6 +4105,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			drm_atomic_get_new_plane_state(commit, crtc->primary));
 		break;
 	case DCP_FIRMWARE_V_27_0:
+		dcp_pipe_clock_for_mode(dcp, &crtc_state->mode);
 		ret = iomfb_modeset_v27(dcp, crtc_state);
 		break;
 	default:

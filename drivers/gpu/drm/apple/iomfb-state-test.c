@@ -167,8 +167,44 @@ static void dcp_provider_clock_limits_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_provider_clock_limits(969400, 0, false));
 }
 
+/*
+ * The same J473 pipe: the boost is wanted exactly where the provider clock
+ * limit refuses a mode, so 165 Hz keeps the boot clock and 180 and 240 Hz
+ * take the boost.
+ */
+static void dcp_pipe_clock_boost_needed_test(struct kunit *test)
+{
+	const unsigned long provider = 360000000;
+
+	KUNIT_EXPECT_FALSE(test, dcp_pipe_clock_boost_needed(666460, provider));
+	KUNIT_EXPECT_FALSE(test, dcp_pipe_clock_boost_needed(720000, provider));
+	KUNIT_EXPECT_TRUE(test, dcp_pipe_clock_boost_needed(720001, provider));
+	KUNIT_EXPECT_TRUE(test, dcp_pipe_clock_boost_needed(727050, provider));
+	KUNIT_EXPECT_TRUE(test, dcp_pipe_clock_boost_needed(969400, provider));
+	KUNIT_EXPECT_FALSE(test, dcp_pipe_clock_boost_needed(969400, 0));
+}
+
+/*
+ * The mux as the boot loader leaves it (selector 7), with the selector macOS
+ * uses at 240 Hz (5), and back: only bits 27:24 change.
+ */
+static void dcp_pipe_clock_mux_select_test(struct kunit *test)
+{
+	u32 boot = 0x87100000;
+	u32 boot_sel = FIELD_GET(DCP_PIPE_CLOCK_SEL, boot);
+	u32 boosted = dcp_pipe_clock_mux_select(boot, 5);
+
+	KUNIT_EXPECT_EQ(test, boot_sel, 7U);
+	KUNIT_EXPECT_EQ(test, boosted, 0x85100000U);
+	KUNIT_EXPECT_EQ(test, dcp_pipe_clock_mux_select(boosted, boot_sel), boot);
+	KUNIT_EXPECT_EQ(test, dcp_pipe_clock_mux_select(0xffffffff, 0), 0xf0ffffffU);
+	KUNIT_EXPECT_EQ(test, dcp_pipe_clock_mux_select(0, 0xf), 0x0f000000U);
+}
+
 static struct kunit_case dcp_mode_cases[] = {
 	KUNIT_CASE(dcp_provider_clock_limits_test),
+	KUNIT_CASE(dcp_pipe_clock_boost_needed_test),
+	KUNIT_CASE(dcp_pipe_clock_mux_select_test),
 	KUNIT_CASE(dcp_mode_success_test),
 	KUNIT_CASE(dcp_mode_failure_test),
 	KUNIT_CASE(dcp_mode_deferred_disconnect_test),

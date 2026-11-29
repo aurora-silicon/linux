@@ -200,6 +200,28 @@ properties:
           - description: Index in the firmware display register table.
     description: Optional PMGR bandwidth doorbell resource and display index.
 
+  apple,pipe-clock-boost:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description:
+              Phandle of the clock generator register window that holds the
+              display pipe clock muxes (#apple,pipe-clock-boost-cells = <2>).
+          - description:
+              Byte offset of this coprocessor's pipe clock mux register in
+              the window's first reg entry.
+          - description:
+              Mux source selector, bits 27:24 of the register, that runs the
+              pipe for an external mode whose video clock (half the pixel
+              clock) is above the provider clock.
+            maximum: 15
+    description: |
+      The pipe clock mux of this display coprocessor and its high-rate
+      source. The boot loader leaves the mux at the provider clock's source;
+      the driver selects the high-rate source before a mode set that needs it
+      and the boot loader's source again for other modes and while the pipe
+      is off.
+
   apple,iomfb-surfaces:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     minItems: 1
