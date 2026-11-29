@@ -2850,7 +2850,7 @@ static void bcm4377_reset_work(struct work_struct *work)
 	 */
 	ret = device_reprobe(&rw->pdev->dev);
 	if (ret == -EPROBE_DEFER)
-		dev_info(&rw->pdev->dev, "reprobe after command timeout deferred\n");
+		dev_info(&rw->pdev->dev, "reprobe deferred until the resume completes\n");
 	else if (ret)
 		dev_err(&rw->pdev->dev, "reprobe after command timeout failed: %d\n", ret);
 
@@ -2865,7 +2865,7 @@ static void bcm4377_reset_work(struct work_struct *work)
  * same way, by rebinding the driver.
  */
 static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
-				 const char *why)
+				 const char *why, bool failure)
 {
 	struct hci_dev *hdev = bcm4377->hdev;
 	struct bcm4377_reset_work *rw;
@@ -2887,7 +2887,11 @@ static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
 		return;
 	}
 
-	bt_dev_err(hdev, "%s, rebinding the driver", why);
+	/* A restore from hibernation is no error: it always starts the controller over. */
+	if (failure)
+		bt_dev_err(hdev, "%s, rebinding the driver", why);
+	else
+		bt_dev_info(hdev, "%s, rebinding the driver", why);
 	rw->pdev = pci_dev_get(bcm4377->pdev);
 	INIT_WORK(&rw->work, bcm4377_reset_work);
 	queue_work(bcm4377_reset_wq, &rw->work);
@@ -2900,7 +2904,7 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 	/* A timeout while still setting up would only loop probe failures. */
 	if (hci_dev_test_flag(hdev, HCI_SETUP))
 		return;
-	bcm4377_queue_rebind(bcm4377, "controller not responding");
+	bcm4377_queue_rebind(bcm4377, "controller not responding", true);
 }
 
 /*
@@ -2932,7 +2936,7 @@ static void bcm4377_reset_done(struct pci_dev *pdev)
 	irq = pci_irq_vector(pdev, 0);
 	if (irq > 0)
 		enable_irq(irq);
-	bcm4377_queue_rebind(bcm4377, "function reset");
+	bcm4377_queue_rebind(bcm4377, "function reset", true);
 }
 
 static const struct pci_error_handlers bcm4377_err_handler = {
@@ -3326,7 +3330,7 @@ static int bcm4377_restore(struct device *dev)
 	/* The firmware's rings are not the image's: reset at the close. */
 	bcm4377->needs_reset = true;
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-	__bcm4377_queue_rebind(bcm4377, "restored from hibernation", true);
+	bcm4377_queue_rebind(bcm4377, "restored from hibernation", false);
 	return 0;
 }
 
