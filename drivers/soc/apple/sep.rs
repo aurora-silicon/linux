@@ -31,6 +31,7 @@ mod pm;
 mod pnon;
 mod profile;
 mod proto;
+mod ready;
 mod refkey;
 mod refkey_seal;
 mod registration;
@@ -52,6 +53,8 @@ mod xarm;
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
+
+use ready::Bringup as _;
 
 use kernel::{
     bindings,
@@ -3183,8 +3186,7 @@ impl SepData {
             diag::attach(false);
             this.finalize_failed_bringup_endpoints();
             diag::bringup_ended();
-            this.finish_bringup();
-            this.attach_idle_endpoints();
+            ready::publish(&**this, || {});
             return;
         }
         dev_info_ratelimited!(
@@ -3207,8 +3209,7 @@ impl SepData {
             );
             this.finalize_failed_bringup_endpoints();
             diag::bringup_ended();
-            this.finish_bringup();
-            this.attach_idle_endpoints();
+            ready::publish(&**this, || {});
             return;
         }
 
@@ -3256,17 +3257,9 @@ impl SepData {
         }
         // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
         // send nothing at boot on macOS; `skdl` has no Linux receipt or
-        // Apple Pay/FairPlay consumer). Finalize before publishing completion
-        // so readers observing `PHASE_READY` never see `"pending"`.
-        this.attach_idle_endpoints();
-        diag::log_summary(&this.dev);
-        this.finish_bringup();
-        // `on_discovery()` refreshes these only once it sees `PHASE_READY`,
-        // so an advertisement that landed between the check above and the
-        // store would stay "absent". Check again: anything earlier is in the
-        // table now and anything later takes the late-discovery refresh. The
-        // helpers only read state and send nothing.
-        this.attach_idle_endpoints();
+        // Apple Pay/FairPlay consumer). Reported before and after the
+        // `PHASE_READY` store, see `ready`.
+        ready::publish(&**this, || diag::log_summary(&this.dev));
         // As macOS does once the enclave is up.
         Self::queue_stac_online(this.clone());
         // The enclave's account of the LocalPolicy that admitted this boot.
@@ -3274,11 +3267,6 @@ impl SepData {
         Self::arm_settle(this);
     }
 
-    fn attach_idle_endpoints(&self) {
-        self.sse_attach();
-        self.hibe_attach();
-        self.skdl_attach();
-    }
 
     /// Finalizes per-endpoint diagnostics when bring-up ends early (no
     /// endpoints advertised or `xarm` OOL registration failed) so sysfs does
@@ -3298,14 +3286,6 @@ impl SepData {
             None,
         );
         self.attach_idle_endpoints();
-    }
-
-    // Publish completion under the same lock that trusted consumers wait on.
-    // PHASE_READY ends discovery/initialisation; it is not proof of success.
-    fn finish_bringup(&self) {
-        let _guard = self.endpoints.lock();
-        self.phase.store(PHASE_READY, Relaxed);
-        self.trusted_ready.notify_all();
     }
 
     /// Completes the original attach without sending a second registration.
@@ -3499,9 +3479,8 @@ impl SepData {
                     if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
                         diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
                     }
-                    if self.phase.load(Relaxed) == PHASE_READY {
-                        late_ep = Some(f.param);
-                    }
+                    late_ep =
+                        ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
                     // One summary line follows at the end of the bring-up, and
                     // diag/endpoint_names lists them; keep the per-message trace
                     // at debug level.
@@ -3736,6 +3715,22 @@ unsafe extern "C" fn hwrng_read_trampoline(
     // SAFETY: per the contract above.
     let this = unsafe { &*ctx.cast::<SepData>() };
     this.hwrng_fill(data.cast::<u8>(), max, wait)
+}
+
+impl ready::Bringup for SepData {
+    fn attach_idle_endpoints(&self) {
+        self.sse_attach();
+        self.hibe_attach();
+        self.skdl_attach();
+    }
+
+    // Publish completion under the same lock that trusted consumers wait on.
+    // PHASE_READY ends discovery/initialisation; it is not proof of success.
+    fn finish_bringup(&self) {
+        let _guard = self.endpoints.lock();
+        self.phase.store(PHASE_READY, Relaxed);
+        self.trusted_ready.notify_all();
+    }
 }
 
 impl MailCallback for SepData {
