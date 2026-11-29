@@ -100,6 +100,8 @@ struct audiosrv_data {
 	struct platform_device *audio_dev;
 	bool plugged;
 	struct mutex plug_lock;
+	/* Serializes callbacks made outside plug_lock against av_detach_audio_dev(). */
+	struct rw_semaphore audio_cb_rwsem;
 
 	struct apple_epic_service *srv;
 	struct rw_semaphore srv_rwsem;
@@ -1318,6 +1320,7 @@ void av_audio_before_modeset(struct apple_dcp *dcp)
 
 	if (!asrv || !dcp_audiosrv_native_link(dcp->dev))
 		return;
+	guard(rwsem_read)(&asrv->audio_cb_rwsem);
 	scoped_guard(mutex, &asrv->plug_lock) {
 		if (asrv->plugged)
 			audio_dev = asrv->audio_dev;
@@ -1358,29 +1361,33 @@ static void __av_service_disconnect(struct apple_dcp *dcp, const u64 *gen)
 		struct platform_device *audio_dev = NULL;
 		bool published = true;
 
-		/*
-		 * Each step acts on instance @gen only, checked as it is taken:
-		 * a successor may be published and opened in between.
-		 */
-		scoped_guard(mutex, &asrv->plug_lock) {
-			if (gen) {
-				scoped_guard(rwsem_read, &asrv->srv_rwsem)
-					published = asrv->gen == *gen;
+		scoped_guard(rwsem_read, &asrv->audio_cb_rwsem) {
+			/*
+			 * Each step acts on instance @gen only, checked as it is taken:
+			 * a successor may be published and opened in between.
+			 */
+			scoped_guard(mutex, &asrv->plug_lock) {
+				if (gen) {
+					scoped_guard(rwsem_read, &asrv->srv_rwsem)
+						published = asrv->gen == *gen;
+				}
+				if (published) {
+					audio_dev = asrv->audio_dev;
+					if (audio_dev)
+						dcpaud_disconnect(audio_dev);
+				}
 			}
-			if (published) {
-				audio_dev = asrv->audio_dev;
-				if (audio_dev)
-					dcpaud_disconnect(audio_dev);
+			if (published && audio_dev) {
+				/*
+				 * The open PCM's link ends on the service, before its
+				 * Close; outside plug_lock, which the endpoint's
+				 * receive path takes.
+				 */
+				dcpaud_release_link(audio_dev, gen);
 			}
 		}
 		if (!published)
 			goto out;
-		/*
-		 * The open PCM's link ends on the service, before its Close;
-		 * outside plug_lock, which the endpoint's receive path takes.
-		 */
-		if (audio_dev)
-			dcpaud_release_link(audio_dev, gen);
 		av_audiosrv_close(dcp, asrv, gen);
 		goto out;
 	}
@@ -1652,6 +1659,9 @@ void av_detach_audio_dev(struct device *dcp_dev, struct platform_device *audio_p
 		if (asrv->audio_dev == audio_pdev)
 			asrv->audio_dev = NULL;
 	}
+	/* Wait for any in-flight callback that snapshotted audio_dev before detach. */
+	scoped_guard(rwsem_write, &asrv->audio_cb_rwsem) {
+	}
 }
 
 int avep_init(struct apple_dcp *dcp)
@@ -1701,6 +1711,7 @@ int avep_init(struct apple_dcp *dcp)
 		return -ENOMEM;
 	}
 	init_rwsem(&audiosrv_data->srv_rwsem);
+	init_rwsem(&audiosrv_data->audio_cb_rwsem);
 	mutex_init(&audiosrv_data->plug_lock);
 
 	switch (dcp->fw_compat) {
