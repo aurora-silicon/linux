@@ -84,6 +84,69 @@ pub(crate) fn collect_coalesced(input: &Fence) -> Option<KVec<Leaf>> {
     collect_with(input, asahi_g17_collect_fences_coalesced)
 }
 
+/// A submission's input fences that had not signalled without error when it was accepted. Every
+/// command of the submission waits on all of them and consumes their status.
+pub(crate) struct Inputs {
+    fences: KVVec<Fence>,
+}
+
+impl Inputs {
+    /// `None` when there is nothing to wait for. Userspace sets the count, so the list is charged
+    /// to the caller and needs no contiguous pages.
+    pub(crate) fn new<'a>(inputs: impl IntoIterator<Item = &'a Fence>)
+        -> Result<Option<kernel::sync::Arc<Self>>>
+    {
+        let mut fences = KVVec::new();
+        for fence in inputs {
+            // An input that already signalled without error orders nothing and has no status left
+            // to consume. Keeping it would send a render through the scheduler thread instead of
+            // inline publication: most compositor and client renders carry such buffer fences.
+            if super::job::fence_status(fence) > 0 {
+                continue;
+            }
+            fences.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+        }
+        if fences.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(kernel::sync::Arc::new(Self { fences }, GFP_KERNEL_ACCOUNT)?))
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn fences(&self) -> &[Fence] {
+        &self.fences
+    }
+
+    /// The inputs as one command holds them.
+    pub(crate) fn for_command(self: &kernel::sync::Arc<Self>) -> Result<CommandInputs> {
+        let mut fences = KVec::with_capacity(self.fences.len(), GFP_KERNEL)?;
+        for fence in self.fences.iter() {
+            fences.push(fence.clone(), GFP_KERNEL)?;
+        }
+        Ok(CommandInputs(fences))
+    }
+}
+
+/// One command's share of its submission's [`Inputs`].
+pub(crate) struct CommandInputs(KVec<Fence>);
+
+impl CommandInputs {
+    /// Every input, for the status checks before publication.
+    pub(crate) fn fences(&self) -> &[Fence] {
+        &self.0
+    }
+
+    /// What the command's scheduler job waits on for its inputs.
+    pub(crate) fn dependencies(&self) -> &[Fence] {
+        &self.0
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        core::ptr::eq(self.0.as_ptr(), other.0.as_ptr())
+    }
+}
+
 
 use super::fence::Submission;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -152,6 +215,14 @@ impl Sources {
     }
     pub(super) fn contains_input(&self, input: &Fence) -> bool {
         self.inputs.iter().any(|fence| fence.raw() == input.raw())
+    }
+    /// Whether these sources take over all of a submission's `inputs` (as userspace passed them),
+    /// an input that has signalled since needing no wait either. A command they cover waits on
+    /// none of its inputs on the host.
+    pub(super) fn cover<'a>(&self, inputs: impl IntoIterator<Item = &'a Fence>) -> bool {
+        inputs
+            .into_iter()
+            .all(|fence| self.contains_input(fence) || super::job::fence_status(fence) > 0)
     }
     pub(super) fn publication_waits(&self) -> &[Fence] { &self.publication_waits }
     pub(super) fn check(&self) -> Result {

@@ -13,6 +13,7 @@ use super::{
     dependency::FailureRecord,
     fence::Outputs,
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
+    sync_input::Inputs,
     validation::Proof,
 };
 use crate::{
@@ -233,6 +234,7 @@ impl<B: Backend> Queue<B> {
         guard: mmu::VmJobGuard,
         aggregate: &super::fence::Aggregate,
         inputs: &[file::SyncItem],
+        shared_inputs: Option<&Arc<Inputs>>,
         destinations: Destinations,
     ) -> Result {
         let engine = Engine::of(&command);
@@ -352,9 +354,21 @@ impl<B: Backend> Queue<B> {
             });
         }
         let failure_count = failures.iter().flatten().count();
+        // Each command waits on every input, unless its compute sources take them all over in
+        // firmware.
+        let command_inputs = shared_inputs
+            .filter(|_| {
+                !sources.as_ref().is_some_and(|sources| {
+                    sources.cover(inputs.iter().filter_map(|sync| sync.fence.as_ref()))
+                })
+            })
+            .map(|shared| shared.for_command())
+            .transpose()?;
+        let input_dependencies =
+            command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
         let mut dependencies = KVec::with_capacity(
             // The firmware-ordered producers add one scheduled fence between them.
-            inputs.len()
+            input_dependencies.len()
                 + ordering_host_waits.len()
                 + usize::from(!ordering_firmware_waits.is_empty())
                 + failure_count,
@@ -362,7 +376,7 @@ impl<B: Backend> Queue<B> {
         )?;
         // Host-waited producers are checked on the host instead of in firmware.
         let mut checked_inputs = KVec::with_capacity(
-            inputs.len() + ordering_host_waits.len() + failure_count,
+            ordering_host_waits.len() + failure_count,
             GFP_KERNEL,
         )?;
         let mut firmware = KVec::with_capacity(ordering_firmware_waits.len(), GFP_KERNEL)?;
@@ -384,26 +398,10 @@ impl<B: Backend> Queue<B> {
             firmware.push(completed.clone(), GFP_KERNEL)?;
         }
         producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))?;
-        // Each command owns every input fence; independent engines may publish in
-        // either order and must each consume an input's error status before running.
-        for sync in inputs {
-            if let Some(fence) = &sync.fence {
-                // An input that already signalled without error orders nothing and has no status
-                // left to consume (like a completed frontier producer above). Keeping it would
-                // send the render through the scheduler thread instead of inline publication:
-                // most compositor and client renders carry such already-signalled buffer fences.
-                if job::fence_status(fence) > 0 {
-                    continue;
-                }
-                if sources
-                    .as_ref()
-                    .is_some_and(|sources| sources.contains_input(fence))
-                {
-                    continue;
-                }
-                dependencies.push(fence.clone(), GFP_KERNEL)?;
-                checked_inputs.push(fence.clone(), GFP_KERNEL)?;
-            }
+        // Independent engines may publish in either order and must each consume an input's error
+        // status before running, so every command keeps the inputs.
+        for fence in input_dependencies {
+            dependencies.push(fence.clone(), GFP_KERNEL)?;
         }
         if let Some(sources) = &sources {
             for ready in sources.publication_waits() {
@@ -422,6 +420,7 @@ impl<B: Backend> Queue<B> {
             order,
             completion,
             checked_inputs,
+            command_inputs,
             firmware,
         )?;
         let scheduler = match engine {
@@ -636,6 +635,8 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 0,
                 Some(&output_fence),
             );
+            let shared_inputs =
+                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()))?;
             for (command, order, destinations) in pending.drain_all() {
                 let guard = guards.next().ok_or(EIO)?;
                 self.enqueue(
@@ -645,6 +646,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     guard,
                     &aggregate,
                     outputs.inputs(),
+                    shared_inputs.as_ref(),
                     destinations,
                 )?;
             }

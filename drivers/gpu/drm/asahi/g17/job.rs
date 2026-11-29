@@ -130,6 +130,9 @@ pub(crate) struct Packet {
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
     inputs: KVec<Fence>,
+    /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
+    /// take them over in firmware.
+    shared_inputs: Option<super::sync_input::CommandInputs>,
     firmware: KVec<Fence>,
     publication: AtomicU8,
     cancelled: AtomicBool,
@@ -152,6 +155,7 @@ impl Packet {
         order: Order,
         completion: Arc<Completion>,
         inputs: KVec<Fence>,
+        shared_inputs: Option<super::sync_input::CommandInputs>,
         firmware: KVec<Fence>,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
@@ -171,6 +175,7 @@ impl Packet {
                 completion,
                 footprint,
                 inputs,
+                shared_inputs,
                 firmware,
                 publication: AtomicU8::new(0),
                 cancelled: AtomicBool::new(false),
@@ -195,7 +200,7 @@ impl Packet {
     /// Replay holds the device mutex. Its original inputs were satisfied before
     /// first publication; never sleep on a fence that needs event service here.
     pub(crate) fn check_replay_dependencies(&self) -> Result {
-        for fence in &self.inputs {
+        for fence in self.inputs() {
             super::dependency::replay_status(fence_status(fence))?;
         }
         for fence in &self.firmware { check_status(fence)?; }
@@ -208,7 +213,7 @@ impl Packet {
     pub(crate) fn check_dependencies(&self) -> Result {
         let polls = if self.command.long_job() { 5 } else { 1 };
         let deadline = super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * polls * 1_000_000);
-        for fence in &self.inputs {
+        for fence in self.inputs() {
             loop {
                 if self.cancel_requested() || self.completion.status().get() != 0 {
                     return Err(ECANCELED);
@@ -249,7 +254,14 @@ impl Packet {
 
     /// Dependency-bearing packets remain on the scheduler publication path.
     pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || !self.firmware.is_empty()
+        self.inputs().next().is_some() || !self.firmware.is_empty()
+    }
+
+    /// The fences checked on the host before publication: the command's own, then its
+    /// submission's inputs.
+    fn inputs(&self) -> impl Iterator<Item = &Fence> {
+        let shared = self.shared_inputs.as_ref().map_or(&[][..], |inputs| inputs.fences());
+        Iterator::chain(self.inputs.iter(), shared)
     }
 
     pub(crate) fn begin_publication(&self) -> bool {
