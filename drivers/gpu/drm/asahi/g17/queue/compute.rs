@@ -1401,7 +1401,7 @@ impl Queue {
                     // carries a synthesized envelope.
                     let execution = front.observed.map(|record| record.timestamps);
                     if let Some(ticket) = front.ticket {
-                        crate::g17::recovery::note_retired();
+                        crate::g17::recovery::note_retired(front.published);
                         crate::g17::trace::complete(
                             crate::g17::trace::COMPUTE,
                             ticket.qid,
@@ -3087,6 +3087,7 @@ impl Queue {
         };
         let published = host.next_compute_publication()?;
         self.last_published = published;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 packet: packet.clone(),

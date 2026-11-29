@@ -1267,6 +1267,7 @@ impl Pair {
         let flist_submission = self.free_list.prepare_submission(2)?;
         let pm_submission = memory.manager.prepare_submission()?;
         let published = host.next_publication()?;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 published,
@@ -2315,7 +2316,7 @@ impl Pair {
             front.qos_completed = true;
             front.flist_completed = true;
         }
-        crate::g17::recovery::note_retired();
+        crate::g17::recovery::note_retired(front.published);
         crate::g17::trace::complete(
             crate::g17::trace::RENDER,
             qids[1],
