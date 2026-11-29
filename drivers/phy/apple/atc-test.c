@@ -1901,6 +1901,55 @@ static void atcphy_test_t8152_cio_idle(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy_cio_idle(atcphy));
 }
 
+/*
+ * T8152 Type-C eUSB2 hotplug reset: leaves a live boot connection untouched,
+ * resets the eUSB2 PHY after a disconnect->reconnect cycle, and resets on
+ * initial attach when HOSTDISCONNECT is latched (port empty at boot).
+ */
+static void atcphy_test_t8152_usb2_hotplug_reset(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *usb2phy;
+	void __iomem *usb2evt;
+	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+		       USB2PHY_SIG_VBUSDET_FORCE_EN;
+
+	usb2phy = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	usb2evt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, usb2phy);
+	KUNIT_ASSERT_NOT_NULL(test, usb2evt);
+	atcphy->cio_only = true;
+	atcphy->regs.usb2phy = usb2phy;
+	atcphy->regs.usb2evt = usb2evt;
+	mutex_init(&atcphy->lock);
+
+	/* Live boot connection (HOSTDISCONNECT clear): no reset on initial orientation */
+	writel(USB2PHY_USBCTL_RUN, usb2phy + USB2PHY_USBCTL);
+	writel(sig_host, usb2phy + USB2PHY_SIG);
+	writel(1, usb2evt + USB2EVT_UTMI_CNT);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NORMAL), 0);
+	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL), 0U);
+
+	/* Unplug marks reset pending; replug re-initializes the eUSB2 PHY */
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->usb2_need_reset);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_REVERSE), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->usb2_need_reset);
+	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE,
+			(u32)USB2PHY_USBCTL_RUN);
+	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_CTL), (u32)USB2PHY_CTL_APB_RESET_N);
+	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_SIG) & sig_host, sig_host);
+	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL),
+			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
+
+	/* First hotplug into a port that was empty at boot (HOSTDISCONNECT latched) */
+	writel(0, usb2evt + ATCPHY_EVT_USB2_CTL);
+	writel(sig_host | USB2PHY_SIG_HOSTDISCONNECT, usb2phy + USB2PHY_SIG);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NORMAL), 0);
+	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL),
+			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
+}
+
 static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes),
 	KUNIT_CASE(atcphy_test_t8152_no_tunables),
@@ -1913,6 +1962,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_tbt_and_usb4_pipe),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_lane),
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
+	KUNIT_CASE(atcphy_test_t8152_usb2_hotplug_reset),
 	{}
 };
 

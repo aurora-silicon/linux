@@ -608,6 +608,13 @@ enum atcphy_lane_mode {
 #define USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
 #define USB2PHY_SIG_HOST (7 << 12)
 #define USB2PHY_SIG_HOST_T8132 GENMASK(6, 4)
+#define USB2PHY_SIG_HOSTDISCONNECT BIT(24)
+
+#define USB2PHY_CFG0 0x10
+#define USB2PHY_CFG1 0x14
+#define USB2PHY_CFG2 0x18
+
+#define USB2EVT_UTMI_CNT 0x20
 
 #define PIPEHANDLER_T8132_USB2_CONFIG 0x44
 #define PIPEHANDLER_T8132_USB2_CONFIG_EN BIT(2)
@@ -1068,6 +1075,7 @@ struct apple_atcphy {
 	bool t8103_dummy_pending;
 	bool t8103_usb3_retry;
 	bool t8103_usb3_workaround;
+	bool usb2_need_reset;
 
 	struct notifier_block pd_nb;
 	bool pd_was_off;
@@ -1098,6 +1106,7 @@ struct apple_atcphy {
 		void __iomem *axi2af;
 		void __iomem *usb2phy;
 		void __iomem *usb2phy_reg;
+		void __iomem *usb2evt;
 		void __iomem *pipehandler;
 		void __iomem *lpdptx;
 		void __iomem *pwrctl;
@@ -3016,6 +3025,48 @@ static void atcphy_usb2_power_off(struct apple_atcphy *atcphy)
 	udelay(10);
 	set32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
 	set32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+}
+
+/*
+ * Re-synchronize a T8152 Type-C port's eUSB2 PHY with its external repeater
+ * after a physical disconnect/reconnect. The PD controller resets the external
+ * repeater out-of-band on CC detach/attach, which leaves the SoC eUSB2 PHY
+ * stuck in HOSTDISCONNECT until the PHY is power-cycled back into host mode.
+ */
+static void atcphy_t8152_usb2_reset(struct apple_atcphy *atcphy)
+{
+	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+		       USB2PHY_SIG_VBUSDET_FORCE_EN;
+
+	if (!atcphy->regs.usb2phy || !atcphy->regs.usb2evt)
+		return;
+
+	atcphy_usb2_power_off(atcphy);
+
+	mask32(atcphy->regs.usb2phy + USB2PHY_SIG, sig_host,
+	       USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN);
+	mask32(atcphy->regs.usb2phy + USB2PHY_CFG0, 0x3, 0x1);
+	mask32(atcphy->regs.usb2phy + USB2PHY_CFG1, 0x7f000000, 0x23000000);
+	mask32(atcphy->regs.usb2phy + USB2PHY_CFG2, 0x703, 0x103);
+	mask32(atcphy->regs.usb2phy + USB2PHY_SIG, sig_host, sig_host);
+	fsleep(10000);
+
+	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	fsleep(1000);
+	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	set32(atcphy->regs.usb2evt + ATCPHY_EVT_USB2_CTL,
+	      ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
+	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	fsleep(1000);
+	if (!readl(atcphy->regs.usb2evt + USB2EVT_UTMI_CNT))
+		dev_warn(atcphy->dev, "eUSB2 PHY reset: no UTMI clock events\n");
+	fsleep(5000);
+	mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_RUN);
+	dev_dbg(atcphy->dev, "eUSB2 PHY reset for host hotplug\n");
 }
 
 static int atcphy_power_off(struct apple_atcphy *atcphy)
@@ -6112,6 +6163,8 @@ static int atcphy_set_orientation(struct apple_atcphy *atcphy, enum typec_orient
 
 	switch (orientation) {
 	case TYPEC_ORIENTATION_NONE:
+		if (atcphy->cio_only && atcphy->regs.usb2phy && atcphy->regs.usb2evt)
+			atcphy->usb2_need_reset = true;
 		return 0;
 	case TYPEC_ORIENTATION_NORMAL:
 		swap_lanes = false;
@@ -6128,6 +6181,12 @@ static int atcphy_set_orientation(struct apple_atcphy *atcphy, enum typec_orient
 	if (atcphy->swap_lanes != swap_lanes) {
 		atcphy->swap_lanes = swap_lanes;
 		atcphy->mode_dirty = true;
+	}
+	if (atcphy->cio_only && atcphy->regs.usb2phy && atcphy->regs.usb2evt &&
+	    (atcphy->usb2_need_reset ||
+	     (readl(atcphy->regs.usb2phy + USB2PHY_SIG) & USB2PHY_SIG_HOSTDISCONNECT))) {
+		atcphy_t8152_usb2_reset(atcphy);
+		atcphy->usb2_need_reset = false;
 	}
 	dev_dbg(atcphy->dev, "orientation=%u mode=%u dirty=%u pipe=%u host=%u\n",
 		orientation, atcphy->mode, atcphy->mode_dirty,
@@ -7704,13 +7763,29 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 		atcphy->res.core = res;
 		if (atcphy->cio_only) {
 			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pipehandler");
-			if (!res)
-				return 0;
-			addr = devm_ioremap_resource(&pdev->dev, res);
-			if (IS_ERR(addr))
-				return dev_err_probe(atcphy->dev, PTR_ERR(addr),
-						     "Unable to map pipehandler regs\n");
-			atcphy->regs.pipehandler = addr;
+			if (res) {
+				addr = devm_ioremap_resource(&pdev->dev, res);
+				if (IS_ERR(addr))
+					return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+							     "Unable to map pipehandler regs\n");
+				atcphy->regs.pipehandler = addr;
+			}
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2phy");
+			if (res) {
+				addr = devm_ioremap_resource(&pdev->dev, res);
+				if (IS_ERR(addr))
+					return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+							     "Unable to map usb2phy regs\n");
+				atcphy->regs.usb2phy = addr;
+			}
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2evt");
+			if (res) {
+				addr = devm_ioremap_resource(&pdev->dev, res);
+				if (IS_ERR(addr))
+					return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+							     "Unable to map usb2evt regs\n");
+				atcphy->regs.usb2evt = addr;
+			}
 			return 0;
 		}
 
