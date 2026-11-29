@@ -1005,24 +1005,29 @@ struct apple_sleep {
 	/* Per-attempt M5 ANS receipt; survives platform .wake reporting. */
 	int ans_m5_wake_error;
 	int pcie_ans_on_ret;
-	int apcie_port_clk_ret[2];
 	void __iomem *apcie_axi;
 	void __iomem *apcie_cio3pll;
 	void __iomem *apcie_clkgen;
 	void __iomem *apcie_phy;
 	void __iomem *apcie_rc;
+#define APCIE_SLEEP_PORTS_MAX 4
+
 	bool apcie_port_stopped;
-	bool apcie_port2_stopped;
-	/* A real sleep left the radio's port down, until its host sets it up again */
-	bool apcie_port_down;
-	void __iomem *apcie_port;
-	void __iomem *apcie_port_phy;
 	/* Ports no host sets up again after a real sleep: no managed radio contract */
 	bool apcie_ports_unowned;
-	/* The host has an available pci@2,0: the endpoint on port 2 is stopped at the commit */
-	bool apcie_port2_enabled;
-	void __iomem *apcie_port2;
-	void __iomem *apcie_port2_phy;
+	struct {
+		void __iomem *port;
+		void __iomem *phy;
+		int idx;
+		int perst;
+		bool perst_low;
+		/* The host describes and enables this port (an available pci@idx,0 child) */
+		bool enabled;
+		/* A real sleep left this port down until its host sets it up again */
+		bool down;
+		int clk_ret;
+	} apcie_ports[APCIE_SLEEP_PORTS_MAX];
+	unsigned int napcie_ports;
 	void __iomem *apcie_engine;
 	void __iomem *apcie_fabric;
 	struct apple_tunable *apcie_axi_tunable;
@@ -1060,9 +1065,6 @@ struct apple_sleep {
 	/* The radio port's PERST# among them, or -1 */
 	int radio_perst;
 	bool radio_perst_low;
-	/* The PERST# of the endpoint on port 2, or -1 */
-	int port2_perst;
-	bool port2_perst_low;
 	bool returned;
 	/* This wake came back down the deep path, not the DRAM-kept one. */
 	bool deep_ran;
@@ -1375,11 +1377,40 @@ bool apple_sleep_debug_link_cut_peek(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_cut_peek);
 
+/* Kept out of struct apple_sleep so pcie-apple and apple-sleep may probe in either order. */
+static bool apcie_ports_host_owned;
+
+void apple_sleep_apcie_ports_owned(bool owned)
+{
+	WRITE_ONCE(apcie_ports_host_owned, owned);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
+
+/* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
+void apple_sleep_apcie_port_up(unsigned int idx)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+
+	if (!s)
+		return;
+	for (i = 0; i < s->napcie_ports; i++) {
+		if (s->apcie_ports[i].idx == (int)idx)
+			WRITE_ONCE(s->apcie_ports[i].down, false);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_sleep_apcie_port_up);
+
 /* The radio's host set its port up again after a real sleep: the next commit may stop it. */
 void apple_sleep_radio_port_up(void)
 {
-	if (apple_sleep)
-		WRITE_ONCE(apple_sleep->apcie_port_down, false);
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+
+	if (!s)
+		return;
+	for (i = 0; i < s->napcie_ports; i++)
+		WRITE_ONCE(s->apcie_ports[i].down, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_port_up);
 
@@ -3599,10 +3630,27 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 		refused = true;
 	}
 
-	/* Only a driver takes the display to where its domain can be lowered. */
-	if (s->soc->ndisp && !s->display[0].bound) {
-		dev_err(s->dev, "refused: no driver bound to the display coprocessor\n");
-		refused = true;
+	/*
+	 * Only a driver takes each available display to where its domain can be lowered. A
+	 * profile without a display coprocessor (T6040) has none to wait for.
+	 */
+	if (s->soc->ndisp &&
+	    (!s->display[0].np || of_device_is_available(s->display[0].np))) {
+		if (!s->display[0].bound) {
+			dev_err(s->dev, "refused: no driver bound to the display coprocessor\n");
+			refused = true;
+		}
+	} else {
+		for (i = 1; i < s->soc->ndisp; i++) {
+			if (!s->display[i].np || !of_device_is_available(s->display[i].np))
+				continue;
+			if (!s->display[i].bound) {
+				dev_err(s->dev,
+					"refused: no driver bound to external display coprocessor %d\n",
+					i - 1);
+				refused = true;
+			}
+		}
 	}
 
 	/*
@@ -4224,37 +4272,47 @@ static void sleep_apcie_port_stop(struct apple_sleep *s, void __iomem *port,
 	writel(readl(port + APCIE_PORT_INTSTAT), port + APCIE_PORT_INTSTAT);
 }
 
-/*
- * The endpoint on port 2, stopped as the radio's port is, so that the block's power doesn't go
- * with its link up while the endpoint's own rail stays on. Its host trains it again after the
- * wake. Only a host that describes and enables port 2 has it stopped. A port with its link down
- * or never clocked is left as it is: the power going takes nothing from it.
- */
-static void sleep_apcie_port2_stop_once(struct apple_sleep *s)
+static void sleep_apcie_ports_mark_down(struct apple_sleep *s)
 {
-	void __iomem *port = s->apcie_port2;
+	unsigned int i;
 
-	if (s->apcie_port2_stopped || !s->apcie_port2_enabled || !port || !s->apcie_port2_phy)
-		return;
-	s->apcie_port2_stopped = true;
-	if (!(readl(port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN) ||
-	    !(readl(port + APCIE_PORT_LINKSTS) & APCIE_PORT_LINKSTS_UP))
-		return;
-	sleep_apcie_port_stop(s, port, s->apcie_port2_phy, s->port2_perst, s->port2_perst_low,
-			      false);
+	for (i = 0; i < s->napcie_ports; i++)
+		WRITE_ONCE(s->apcie_ports[i].down, true);
 }
 
 static void sleep_apcie_port_stop_once(struct apple_sleep *s)
 {
-	if (!sleep_ps_on(s, s->soc->ps.apcie_gp) || !sleep_ps_on(s, s->soc->ps.apcie_phy_sw))
-		return;
-	sleep_apcie_port2_stop_once(s);
-	/* Only with the port set up, by the loader or by its host after a wake, or it aborts. */
-	if (s->apcie_port_stopped || s->apcie_port_down || !s->apcie_port || !s->apcie_port_phy)
+	unsigned int i;
+
+	if (s->apcie_port_stopped || !s->napcie_ports ||
+	    !sleep_ps_on(s, s->soc->ps.apcie_gp) || !sleep_ps_on(s, s->soc->ps.apcie_phy_sw))
 		return;
 	s->apcie_port_stopped = true;
-	sleep_apcie_port_stop(s, s->apcie_port, s->apcie_port_phy, s->radio_perst,
-			      s->radio_perst_low, true);
+	/*
+	 * The endpoints on the other ports first, stopped as the radio's port is, so that the
+	 * block's power doesn't go with a link up while the endpoint's own rail stays on. Their
+	 * hosts train them again after the wake. Only a port its host describes and enables is
+	 * stopped, and one with its link down or never clocked is left as it is: the power going
+	 * takes nothing from it.
+	 */
+	for (i = 0; i < s->napcie_ports; i++) {
+		void __iomem *port = s->apcie_ports[i].port;
+
+		if (!s->apcie_ports[i].idx || !s->apcie_ports[i].enabled)
+			continue;
+		if (!(readl(port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN) ||
+		    !(readl(port + APCIE_PORT_LINKSTS) & APCIE_PORT_LINKSTS_UP))
+			continue;
+		sleep_apcie_port_stop(s, port, s->apcie_ports[i].phy, s->apcie_ports[i].perst,
+				      s->apcie_ports[i].perst_low, false);
+	}
+	/* The radio's port only once set up, by the loader or its host after a wake, or it aborts. */
+	for (i = 0; i < s->napcie_ports; i++) {
+		if (s->apcie_ports[i].idx || READ_ONCE(s->apcie_ports[i].down))
+			continue;
+		sleep_apcie_port_stop(s, s->apcie_ports[i].port, s->apcie_ports[i].phy,
+				      s->radio_perst, s->radio_perst_low, true);
+	}
 }
 
 /*
@@ -6209,7 +6267,7 @@ static void t8140_wake(struct apple_sleep *s)
 	 */
 	if (s->pcie_ans_stopped)
 		s->pcie_ans_on_ret = apple_sleep_raise_apcie(s);
-	s->apcie_port_down = true;
+	sleep_apcie_ports_mark_down(s);
 	s->pins_lost = s->pins_saved_valid;
 }
 
@@ -6245,7 +6303,7 @@ static void t8132_wake(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
 	u32 val;
-	int i;
+	unsigned int i;
 
 	writel(CLUSTER_ON, s->cluster + soc->cluster_cpu[0]);
 	s->cluster_e_ret = readl_poll_timeout_atomic(s->cluster + soc->cluster_cpu[0], val,
@@ -6279,15 +6337,15 @@ static void t8132_wake(struct apple_sleep *s)
 
 	if (s->pcie_ans_stopped)
 		s->pcie_ans_on_ret = apple_sleep_raise_apcie(s);
-	s->apcie_port_clk_ret[0] = 0;
-	s->apcie_port_clk_ret[1] = 0;
-	if (s->pcie_ans_stopped && !s->pcie_ans_on_ret && s->apcie_ports_unowned) {
-		s->apcie_port_clk_ret[0] = sleep_apcie_port_clock(s->apcie_port,
-								  s->apcie_port_phy);
-		s->apcie_port_clk_ret[1] = sleep_apcie_port_clock(s->apcie_port2,
-								  s->apcie_port2_phy);
+	for (i = 0; i < s->napcie_ports; i++) {
+		s->apcie_ports[i].clk_ret = 0;
+		if (s->pcie_ans_stopped && !s->pcie_ans_on_ret &&
+		    s->apcie_ports_unowned && !READ_ONCE(apcie_ports_host_owned))
+			s->apcie_ports[i].clk_ret =
+				sleep_apcie_port_clock(s->apcie_ports[i].port,
+						       s->apcie_ports[i].phy);
 	}
-	s->apcie_port_down = true;
+	sleep_apcie_ports_mark_down(s);
 	s->pins_lost = s->pins_saved_valid;
 }
 
@@ -6923,7 +6981,6 @@ static int apple_sleep_begin(suspend_state_t state)
 
 	if (apple_sleep) {
 		apple_sleep->apcie_port_stopped = false;
-		apple_sleep->apcie_port2_stopped = false;
 		apple_sleep->usb_down_ran = false;
 		apple_sleep->smc_woke_alone = false;
 		sleep_pins_save(apple_sleep);
@@ -7410,12 +7467,12 @@ static void apple_sleep_report(void)
 	if (s->pcie_ans_stopped && s->pcie_ans_on_ret)
 		dev_err(s->dev, "ANS's PCIe block did not come up after the wake: %d\n",
 			s->pcie_ans_on_ret);
-	if (s->apcie_port_clk_ret[0])
-		dev_err(s->dev, "PCIe port 0's PHY clocks did not ack after the wake: %d\n",
-			s->apcie_port_clk_ret[0]);
-	if (s->apcie_port_clk_ret[1])
-		dev_err(s->dev, "PCIe port 2's PHY clocks did not ack after the wake: %d\n",
-			s->apcie_port_clk_ret[1]);
+	for (i = 0; i < s->napcie_ports; i++) {
+		if (s->apcie_ports[i].clk_ret)
+			dev_err(s->dev,
+				"PCIe port %d's PHY clocks did not ack after the wake: %d\n",
+				s->apcie_ports[i].idx, s->apcie_ports[i].clk_ret);
+	}
 }
 
 static int apple_sleep_valid(suspend_state_t state)
@@ -7748,20 +7805,36 @@ static void __iomem *apple_sleep_apcie_block(struct apple_sleep *s, struct devic
 	return of_iomap(np, idx);
 }
 
-/* Whether the PCIe host @np describes and enables a port at device @slot (a pci@slot,0 child). */
-static bool apple_sleep_apcie_has_port(struct device_node *np, unsigned int slot)
+/*
+ * The port of a pci@slot,fn child of the PCIe host, from of_pci_get_devfn() as the PERST#
+ * lookup decodes it. Each port goes into the array once, however many functions its slot
+ * has, and only then counts against APCIE_SLEEP_PORTS_MAX. Returns the slot to map,
+ * -EEXIST if the port is in already, -ENOSPC if the array is full, or the devfn error.
+ */
+static int apple_sleep_apcie_slot(struct apple_sleep *s, int devfn)
 {
-	struct device_node *port;
-	int devfn;
+	unsigned int i;
 
-	for_each_available_child_of_node(np, port) {
-		devfn = of_pci_get_devfn(port);
-		if (devfn >= 0 && PCI_SLOT(devfn) == slot) {
-			of_node_put(port);
-			return true;
-		}
-	}
-	return false;
+	if (devfn < 0)
+		return devfn;
+	for (i = 0; i < s->napcie_ports; i++)
+		if (s->apcie_ports[i].idx == PCI_SLOT(devfn))
+			return -EEXIST;
+	if (s->napcie_ports >= APCIE_SLEEP_PORTS_MAX)
+		return -ENOSPC;
+
+	return PCI_SLOT(devfn);
+}
+
+static void apple_sleep_apcie_add_port(struct apple_sleep *s, unsigned int slot,
+				       void __iomem *port, void __iomem *phy, bool enabled)
+{
+	s->apcie_ports[s->napcie_ports].port = port;
+	s->apcie_ports[s->napcie_ports].phy = phy;
+	s->apcie_ports[s->napcie_ports].idx = slot;
+	s->apcie_ports[s->napcie_ports].perst = -1;
+	s->apcie_ports[s->napcie_ports].enabled = enabled;
+	s->napcie_ports++;
 }
 
 /*
@@ -7808,12 +7881,60 @@ static void apple_sleep_map_apcie(struct apple_sleep *s)
 		s->apcie_axi = NULL;
 	}
 
-	s->apcie_port = apple_sleep_apcie_block(s, np, "port0", NULL, NULL);
-	s->apcie_port_phy = apple_sleep_apcie_block(s, np, "phy0", NULL, NULL);
-	s->apcie_port2 = apple_sleep_apcie_block(s, np, "port2", NULL, NULL);
-	s->apcie_port2_phy = apple_sleep_apcie_block(s, np, "phy2", NULL, NULL);
 	s->apcie_ports_unowned = !of_property_present(np, "apple,managed-sids");
-	s->apcie_port2_enabled = of_device_is_available(np) && apple_sleep_apcie_has_port(np, 2);
+	if (of_device_is_available(np)) {
+		struct device_node *child;
+
+		for_each_available_child_of_node(np, child) {
+			char pname[16], phyname[16];
+			void __iomem *port, *phy;
+			int slot = apple_sleep_apcie_slot(s, of_pci_get_devfn(child));
+
+			if (slot < 0)
+				continue;
+			snprintf(pname, sizeof(pname), "port%d", slot);
+			snprintf(phyname, sizeof(phyname), "phy%d", slot);
+			port = apple_sleep_apcie_block(s, np, pname, NULL, NULL);
+			phy = apple_sleep_apcie_block(s, np, phyname, NULL, NULL);
+			if (!port || !phy) {
+				if (port)
+					iounmap(port);
+				if (phy)
+					iounmap(phy);
+				continue;
+			}
+			apple_sleep_apcie_add_port(s, slot, port, phy, true);
+		}
+	}
+	if (!s->napcie_ports) {
+		static const unsigned int fallback_ports[] = { 0, 2 };
+		unsigned int j;
+
+		for (j = 0; j < ARRAY_SIZE(fallback_ports); j++) {
+			unsigned int idx = fallback_ports[j];
+			char pname[16], phyname[16];
+			void __iomem *port, *phy;
+
+			if (idx && !s->apcie_ports_unowned)
+				continue;
+			snprintf(pname, sizeof(pname), "port%u", idx);
+			snprintf(phyname, sizeof(phyname), "phy%u", idx);
+			port = apple_sleep_apcie_block(s, np, pname, NULL, NULL);
+			phy = apple_sleep_apcie_block(s, np, phyname, NULL, NULL);
+			if (!port || !phy) {
+				if (port)
+					iounmap(port);
+				if (phy)
+					iounmap(phy);
+				continue;
+			}
+			s->apcie_ports[s->napcie_ports].port = port;
+			s->apcie_ports[s->napcie_ports].phy = phy;
+			s->apcie_ports[s->napcie_ports].idx = idx;
+			s->apcie_ports[s->napcie_ports].perst = -1;
+			s->napcie_ports++;
+		}
+	}
 	engine = of_parse_phandle(np, "apple,piodma", 0);
 	if (engine) {
 		s->apcie_engine = apple_sleep_apcie_block(s, engine, "engine", NULL, NULL);
@@ -7823,11 +7944,23 @@ static void apple_sleep_map_apcie(struct apple_sleep *s)
 	of_node_put(np);
 }
 
+static void apple_sleep_set_apcie_perst(struct apple_sleep *s, unsigned int slot, u32 pin,
+					bool active_low)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->napcie_ports; i++) {
+		if (s->apcie_ports[i].idx == (int)slot) {
+			s->apcie_ports[i].perst = pin;
+			s->apcie_ports[i].perst_low = active_low;
+		}
+	}
+}
+
 /*
- * The radio port's PERST# on the AP pins @np, from the radio's own port node (device 0) of the
- * SoC's enabled PCIe host, and the one of the endpoint on port 2 from that port's node. A port
- * without the line (released by the port's own PERST register) has none, whatever its sibling
- * ports carry.
+ * The ports' PERST# on the AP pins @np, each from its own port node (pci@slot,0) of the SoC's
+ * enabled PCIe host; the radio's is device 0's. A port without the line (released by the
+ * port's own PERST register) has none, whatever its sibling ports carry.
  */
 static void apple_sleep_find_radio_perst(struct apple_sleep *s, struct device_node *np)
 {
@@ -7847,12 +7980,13 @@ static void apple_sleep_find_radio_perst(struct apple_sleep *s, struct device_no
 			devfn = of_pci_get_devfn(port);
 			usable = args.np == np && args.args_count >= 2 && args.args[0] < s->npins &&
 				 !test_bit(args.args[0], s->pins_skip) && devfn >= 0;
-			if (usable && PCI_SLOT(devfn) == 0) {
-				s->radio_perst = args.args[0];
-				s->radio_perst_low = args.args[1] & GPIO_ACTIVE_LOW;
-			} else if (usable && PCI_SLOT(devfn) == 2) {
-				s->port2_perst = args.args[0];
-				s->port2_perst_low = args.args[1] & GPIO_ACTIVE_LOW;
+			if (usable) {
+				apple_sleep_set_apcie_perst(s, PCI_SLOT(devfn), args.args[0],
+							    args.args[1] & GPIO_ACTIVE_LOW);
+				if (PCI_SLOT(devfn) == 0) {
+					s->radio_perst = args.args[0];
+					s->radio_perst_low = args.args[1] & GPIO_ACTIVE_LOW;
+				}
 			}
 			of_node_put(args.np);
 		}
@@ -7868,7 +8002,6 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 	int i, n;
 
 	s->radio_perst = -1;
-	s->port2_perst = -1;
 	if (!np)
 		return;
 	if (!of_device_is_available(np) || of_property_read_u32(np, "apple,npins", &npins) ||
@@ -9900,7 +10033,7 @@ static void t8142_wake(struct apple_sleep *s)
 	if (s->radio_trainable)
 		s->radio_train_ret = s->pcie_ans_stopped && !s->pcie_ans_on_ret ?
 				     apple_sleep_radio_train(s) : -ENOLINK;
-	s->apcie_port_down = true;
+	sleep_apcie_ports_mark_down(s);
 	s->pins_lost = s->pins_saved_valid;
 }
 
