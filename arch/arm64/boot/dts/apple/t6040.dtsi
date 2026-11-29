@@ -406,7 +406,6 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi3>;
-		status = "disabled";
 	};
 
 	nub_spmi4: spmi@509114000 {
@@ -415,7 +414,6 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi4>;
-		status = "disabled";
 	};
 
 	aop_spmi0: spmi@510914000 {
@@ -427,7 +425,6 @@
 		interrupt-controller;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 738 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	spi4: spi@429110000 {
@@ -581,7 +578,6 @@
 
 &serial0 {
 	power-domains = <&ps_uart0>;
-	status = "disabled";
 };
 
 &pmc {
