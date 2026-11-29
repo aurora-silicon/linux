@@ -3176,9 +3176,11 @@ edid_done:
 		adaptive = modes[i].vrr;
 		low = modes[i].min_vrr;
 		high = modes[i].max_vrr;
+		/* @mode belongs to the connector now: use the driver's copy. */
 		if (!adaptive)
-			adaptive = dcp_refresh_swap_paced((u32)drm_mode_vrefresh(mode) << 16,
-							  false, fw27_panel, &low, &high);
+			adaptive = dcp_refresh_swap_paced(
+				(u32)drm_mode_vrefresh(&modes[i].mode) << 16,
+				false, fw27_panel, &low, &high);
 		if (adaptive) {
 			u16 lo = DIV_ROUND_UP(low, 1U << 16);
 			u16 hi = high >> 16;
