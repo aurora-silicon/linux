@@ -81,6 +81,7 @@ struct macaudio_snd_data {
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma) { return ma->spk_iface == 1; }
 #define GFP_KERNEL 0
 #define devm_kcalloc(d, n, s, g) calloc(n, s)
+#define devm_kfree(d, p) free(p)
 #define kzalloc_obj(o) calloc(1, sizeof(o))
 #define kfree free
 #define lockdep_assert_held(p) ((void)0)
@@ -285,7 +286,8 @@ static void hpf_scenario(void)
   check(regs[0].reg == 6 && regs[1].reg == 6, "safe 800 Hz", "HPF");
   check(macaudio_spk_set_hpf(&ma, true) == 0, "grant", "HPF");
   for (i = 0; i < 2; i++) check(regs[i].reg == (initial + i) % 7, "restore each amp DT corner", "HPF");
-  free(ma.spk_hpfs); free(ma.spk_hpf_granted);
+  macaudio_spk_drop_hpfs(&ma);
+  check(!ma.spk_hpfs && !ma.spk_hpf_granted && !ma.spk_nr_hpfs, "drop clears capture", "HPF");
  }
 }
 int main(void)
@@ -339,6 +341,7 @@ def main():
                 if "static int macaudio_route_write_check(" in ma else []),
               function(ma, "macaudio_protect_sense"),
               function(ma, "macaudio_enum_item"),
+              function(ma, "macaudio_spk_drop_hpfs"),
               function(ma, "macaudio_spk_take_hpfs"),
               function(ma, "macaudio_spk_set_hpf")]
     parts += [ma[ma.index("#define CHECK(call,"):ma.index("static int macaudio_set_speaker(")],
