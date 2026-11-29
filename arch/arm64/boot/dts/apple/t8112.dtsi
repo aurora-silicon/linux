@@ -804,6 +804,7 @@
 				<0x2 0x31344000 0x0 0x4000>,
 				<0x2 0x31800000 0x0 0x800000>;
 			apple,bw-scratch = <&pmgr_dcp 0 4 0x5d8>;
+			apple,pipe-clock-boost = <&dcp_clkmux 0x58 5>;
 			apple,iomfb-surfaces = <1 1 0 1>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_disp0>;
@@ -1131,6 +1132,15 @@
 				    "tx5a", "rx5a", "tx5b", "rx5b";
 
 			#sound-dai-cells = <1>;
+		};
+
+		/*
+		 * Clock generator window with the display pipe clock muxes:
+		 * dcp at 0x58, dcpext at 0x70 (apple,pipe-clock-boost).
+		 */
+		dcp_clkmux: clock-controller@23b040000 {
+			reg = <0x2 0x3b040000 0x0 0x4000>;
+			#apple,pipe-clock-boost-cells = <2>;
 		};
 
 		nco: clock-controller@23b044000 {
@@ -2019,6 +2029,7 @@
 			      <0x2 0x71344000 0x0 0x4000>,
 			      <0x2 0x71800000 0x0 0x800000>;
 			apple,bw-scratch = <&pmgr_dcp 0 4 0x5e0>;
+			apple,pipe-clock-boost = <&dcp_clkmux 0x70 5>;
 			apple,iomfb-surfaces = <1 1 0 1>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_dispext>;
