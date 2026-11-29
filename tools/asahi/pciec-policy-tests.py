@@ -1281,6 +1281,7 @@ struct apple_cio_hw {
     bool psd_power_cycle;
     bool stop_at_reboot;
     bool sleep_router_on_stop;
+    bool sleep_displays_first;
     const struct apple_dpin_policy *dp;
 };
 struct notifier_block { int (*notifier_call)(void); int priority; };
@@ -1362,29 +1363,36 @@ int main(void)
     assert(t8122->phy_shared_with_dwc3 && t8103->phy_shared_with_dwc3);
     assert(t8103->psd_power_cycle && t8103->stop_at_reboot && t8103->sleep_router_on_stop);
     assert(t8122->dp == &apple_dpin_m1 && t8103->dp == &apple_dpin_m1);
+    assert(!t8122->sleep_displays_first && !t8103->sleep_displays_first);
+    assert(t6020->sleep_removes_domains && t6020->restart_on_wake);
+    assert(t6020->phy_shared_with_dwc3 && t6020->stop_at_reboot && t6020->sleep_router_on_stop);
+    assert(t6020->sleep_displays_first && !t6020->psd_power_cycle);
+    assert(t6020->dp == &apple_dpin_m2);
 
     struct apple_cio acio_t8122 = { .hw = t8122 };
     struct apple_cio acio_t8103 = { .hw = t8103 };
     struct apple_cio acio_t6020 = { .hw = t6020 };
 
-    /* mem_sleep=deep + mem tears down T8103 and T8122 ACIO, leaves T6020 unchanged. */
+    /* mem_sleep=deep + mem tears down T8103, T8122 and T6020 ACIO. */
     default_s2idle = false;
     no_platform = false;
     assert(apple_cio_sleep_removes_domains(&acio_t8122));
     assert(apple_cio_sleep_removes_domains(&acio_t8103));
-    assert(!apple_cio_sleep_removes_domains(&acio_t6020));
+    assert(apple_cio_sleep_removes_domains(&acio_t6020));
 
     /* s2idle keeps the port up. */
     default_s2idle = true;
     no_platform = false;
     assert(!apple_cio_sleep_removes_domains(&acio_t8122));
     assert(!apple_cio_sleep_removes_domains(&acio_t8103));
+    assert(!apple_cio_sleep_removes_domains(&acio_t6020));
 
     /* freeze keeps the port up even when mem_sleep=deep is the default. */
     default_s2idle = false;
     no_platform = true;
     assert(!apple_cio_sleep_removes_domains(&acio_t8122));
     assert(!apple_cio_sleep_removes_domains(&acio_t8103));
+    assert(!apple_cio_sleep_removes_domains(&acio_t6020));
 
     /* Shared ATC PHY: ACIO PM notifier must run before DWC3's. */
     struct dwc3_apple dwc = { 0 };
@@ -1394,7 +1402,7 @@ int main(void)
         assert(!chain[i]->notifier_call());
     assert(pci_off && phy_off);
 
-    puts("PASS: T8103/T8122 ACIO deep-sleep teardown, freeze/s2idle preservation, and DWC3 PM order");
+    puts("PASS: T8103/T8122/T6020 ACIO deep-sleep teardown, freeze/s2idle preservation, and DWC3 PM order");
     return 0;
 }
 '''
@@ -1440,6 +1448,11 @@ def test_t8122_cio_sleep(out, acio):
             'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
             '\t.sleep_removes_domains = true,\n',
             'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'),
+        't6020-drop-sleep-removes-domains': (
+            'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'
+            '\t.sleep_removes_domains = true,\n',
+            'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'),
+        't6020-drop-displays-first': ('\t.sleep_displays_first = true,\n', ''),
         't8122-drop-phy-shared': (
             'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
             '\t.sleep_removes_domains = true,\n'
