@@ -129,10 +129,10 @@ impl job::Backend for Backend {
         self.shared.pin_scheduler_cluster()
     }
     fn host_producer_waits(&self) -> bool {
-        self.shared.m5_board.is_some_and(|board| !board.g17d_forms() && !board.completion_inputs())
+        self.shared.m5_board.is_some_and(|board| !board.g17d_forms() && !board.firmware_cross_waits())
     }
     fn firmware_sources_need_visible_completion(&self) -> bool {
-        self.shared.m5_board.is_some_and(|board| board.completion_inputs())
+        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
         self.shared.fence_queue()
@@ -434,8 +434,10 @@ impl job::Backend for Backend {
             self.owner, why);
     }
 
-    /// Not on M5: a job that does not finish within its watchdog interval fails then, however
-    /// recently other work retired. Its compute kill then follows the first expiry.
+    /// Not on M5: there a job that does not finish within its watchdog interval is renewed only
+    /// while work published after it keeps retiring ([`crate::g17::timeout::overtaken`]), not
+    /// because any other work retired recently; otherwise it fails then, and its compute kill
+    /// follows the first expiry.
     fn renews_shared(&self) -> bool {
         let state = self.shared.state.lock();
         (*state).as_deref().is_none_or(|firmware| !firmware.init.is_m5())
