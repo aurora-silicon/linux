@@ -378,10 +378,13 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 */
 		if (disp->usbc) {
 			if (!hpd || ib->powered) {
+				int pwret;
+
 				iboot_cancel_swap_locked(ib);
 				if (t8152_dptx_disconnect(disp, 0))
 					dev_err(dcp->dev, "DPTX release failed\n");
-				if (!ibootep_set_power(dcp, false)) {
+				pwret = ibootep_set_power(dcp, false);
+				if (!pwret || !hpd) {
 					ib->powered = false;
 					ib->mode_set = false;
 					disp->phy->deactivate(disp);
@@ -400,8 +403,22 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			if (hpd && disp->phy->set_orientation)
 				disp->phy->set_orientation(disp, flipped);
 			/* The firmware talks AUX as soon as it sees HPD. */
-			if (hpd && disp->phy->activate(disp))
-				dev_err(dcp->dev, "PHY activation failed\n");
+			if (hpd) {
+				int act = disp->phy->activate(disp);
+
+				if (act == -EBUSY) {
+					/*
+					 * The ATC PHY is still tearing down USB3/USB4/TBT:
+					 * retry shortly instead of connecting to an idle PHY.
+					 */
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+				if (act)
+					dev_err(dcp->dev, "PHY activation failed: %d\n", act);
+			}
 			if (hpd && t8152_dptx_connect(disp, 0))
 				dev_err(dcp->dev, "DPTX connect failed\n");
 			if (hpd && t8152_dptx_set_hpd(disp, 0, true))

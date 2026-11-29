@@ -461,7 +461,10 @@ static int atc_activate(struct t8152_display *disp)
 	 * the DP PLL and PMAs running (without them the firmware reports
 	 * DEVICE_NOT_RESPONDING); the firmware switches to its rate afterwards.
 	 */
-	return atc_dp_start(disp, atc, 1);
+	ret = atc_dp_start(disp, atc, 1);
+	if (!ret)
+		phy_set_mode_ext(atc->phy, PHY_MODE_DP, atc->lanes);
+	return ret;
 fail:
 	dev_err(disp->dev, "ATC%u: cold start failed (cfg %#x/%#x)\n",
 		atc->index, readl(cfg), readl(cfg + 4));
@@ -479,6 +482,8 @@ static int atc_deactivate(struct t8152_display *disp)
 
 	if (!atc->active)
 		return 0;
+	/* Park any Pin B/D/F USB3 lane before tearing down the common block. */
+	phy_set_mode_ext(atc->phy, PHY_MODE_INVALID, 0);
 	if (atc->link_rate && atc_dp_stop(disp, atc)) {
 		dev_err(disp->dev, "ATC%u: DP stop failed\n", atc->index);
 		return -EIO;
@@ -509,6 +514,17 @@ static int atc_deactivate(struct t8152_display *disp)
 	/* Then its power: the next activation starts it cold. */
 	if (phy_power_off(atc->phy))
 		ret = -ETIMEDOUT;
+	/* Release ownership immediately once the sink is actually unplugged. */
+	{
+		bool flipped;
+		u32 lanes;
+
+		if (!t8152_typec_sink(disp, atc->index, &flipped, &lanes)) {
+			guard(mutex)(&atc_owner_lock);
+			if (atc_owner[atc->index] == disp->dev)
+				atc_owner[atc->index] = NULL;
+		}
+	}
 	dev_info(disp->dev, "ATC%u: powered down: %d\n", atc->index, ret);
 	return ret;
 }
@@ -839,6 +855,8 @@ static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
 	if (port->active && (readl(port->base + 0x2040) & BIT(16)) &&
 	    r < ARRAY_SIZE(atc_rates))
 		port->link_rate = atc_rates[r];
+	if (port->active)
+		phy_set_mode_ext(port->phy, PHY_MODE_DP, port->lanes);
 	dev_info(disp->dev,
 		 "ATC%u: inherited state: active %d, rate %#x, route %d, reversed %d (cfg %#x)\n",
 		 port->index, port->active, port->link_rate, port->route_started,
