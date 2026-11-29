@@ -335,7 +335,6 @@ struct State {
     sample: SpinLock<Sample>,
     /// The polling work may run. Follows `Stream::active`; the work reads it
     /// without the stream lock.
-    active: Atomic<bool>,
     opened: Atomic<bool>,
     retain_ring: Atomic<bool>,
     client_id: Atomic<u64>,
@@ -462,13 +461,11 @@ impl State {
             let _ = self.close_fastpath();
             return Err(e);
         }
-        self.active.store(true, Release);
         self.queue_poll();
         Ok(())
     }
 
     fn stop(&self) -> Result {
-        self.active.store(false, Release);
         let interval = self.control.disable();
         let close = self.close_fastpath();
         // A later client must not be answered with this client's last sample.
@@ -669,7 +666,6 @@ impl State {
     }
 
     fn disable_poll(self: &Arc<Self>) {
-        self.active.store(false, Release);
         // SAFETY: `poll_work` is initialized and pinned in this `Arc`. The
         // call prevents requeue, cancels pending work and joins a callback.
         let cancelled = unsafe {
@@ -689,11 +685,11 @@ impl WorkItem for State {
     type Pointer = Arc<State>;
 
     fn run(this: Arc<State>) {
-        if !this.active.load(Acquire) {
-            return;
-        }
-        this.poll();
-        if this.active.load(Acquire) {
+        // A report copied before stop must finish publishing before stop
+        // invalidates the sample. Direct readers already hold this same lock.
+        let stream = this.stream.lock();
+        if stream.active {
+            this.poll();
             this.queue_poll();
         }
     }
@@ -950,7 +946,6 @@ impl MotionIio {
                 stride,
                 ring <- new_mutex!(Some(ring)),
                 sample <- new_spinlock!(Sample::default()),
-                active: Atomic::new(false),
                 opened: Atomic::new(false),
                 retain_ring: Atomic::new(false),
                 client_id: Atomic::new(0),

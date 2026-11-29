@@ -369,7 +369,6 @@ struct State {
     sample: Lock<Sample>,
     stream: Lock<Stream<Instant<Monotonic>>>,
     retain_ring: AtomicBool,
-    active: AtomicBool,
     opened: AtomicBool,
     client_id: AtomicU64,
     next_client_id: AtomicU64,
@@ -384,7 +383,6 @@ impl State {
             sample: Lock(RefCell::new(Sample { valid: false })),
             stream: Lock(RefCell::new(Stream::new())),
             retain_ring: false.into(),
-            active: false.into(),
             opened: false.into(),
             client_id: 0.into(),
             next_client_id: 1.into(),
@@ -394,10 +392,40 @@ impl State {
         })
     }
     fn queue_poll(&self) {}
+    fn poll(&self) {
+        assert!(self.stream.0.try_borrow_mut().is_err(),
+                "poll must hold the stream lock until publication completes");
+        self.sample.lock().valid = true;
+    }
 ''',
         *[block(devmotion, f"fn {name}(") for name in
           ("open_fastpath", "close_fastpath", "start", "stop", "sync_locked", "set_buffer")],
+        "}",
+        "trait WorkItem { type Pointer; fn run(this: Self::Pointer); }",
+        block(devmotion, "impl WorkItem for State"),
         r'''
+
+#[test]
+fn idle_close_excludes_stale_poll_publication() {
+    let state = State::new();
+    {
+        let mut stream = state.stream.lock();
+        stream.direct_until = Some(Instant::default());
+        state.sync_locked(&mut stream).unwrap();
+    }
+    State::run(state.clone());
+    assert!(state.sample.lock().valid);
+    {
+        let mut stream = state.stream.lock();
+        stream.check_idle(0);
+        state.sync_locked(&mut stream).unwrap();
+    }
+    State::run(state.clone());
+    assert!(!state.sample.lock().valid);
+    let mut stream = state.stream.lock();
+    stream.direct_until = Some(Instant::default());
+    state.sync_locked(&mut stream).unwrap();
+    assert!(!state.sample.lock().valid);
 }
 
 #[test]
