@@ -792,6 +792,7 @@ impl WorkStateLease {
             context,
             word: AtomicU32::new(FREE),
             engine: AtomicU8::new(0),
+            pinned: AtomicBool::new(false),
             ordinal,
         })
     }
