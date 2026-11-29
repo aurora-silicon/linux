@@ -5,6 +5,7 @@
 #define __APPLE_DCP_INTERNAL_H__
 
 #include "dcp-indicator.h"
+#include "dcp-notch.h"
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -14,6 +15,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
+#include <linux/xarray.h>
 #include <linux/spinlock.h>
 #include <linux/mux/consumer.h>
 #include <linux/phy/phy.h>
@@ -225,6 +227,8 @@ struct dcp_panel {
 	int width_mm;
 	/// panel height in millimeter
 	int height_mm;
+	/// height below the notch rows (adj-height-mm), 0 if not given
+	u32 adj_height_mm;
 	/// panel has a mini-LED backlight
 	bool has_mini_led;
 	/// peak panel luminance in nits, for EDR (0 if unknown or no EDR headroom)
@@ -251,6 +255,13 @@ struct dcp_s2r_layout {
 	u32 disp_streams;
 	/* "pmc-dcp" counts the powered DCPs: T8132 and T8140 only */
 	bool pmc_dcp;
+	/*
+	 * From the device tree (dcp_s2r_layout_from_dt()): only the @*_mask bits of a
+	 * retention word are written, @*_off while off and the value read at probe back on.
+	 * Zero masks: the whole words, as above.
+	 */
+	u32 ret_ff_mask, ret_ff_off, ret_ff_on;
+	u32 ret_mem_mask, ret_mem_off, ret_mem_on;
 };
 
 /*
@@ -409,6 +420,16 @@ struct apple_dcp_hw_data {
 	 * for one second.
 	 */
 	unsigned int afk_timeout_ms;
+	/*
+	 * Firmware 27 reaches its register windows through its DART here, so map_reg maps
+	 * them there (T8103: its power-down faults on an unmapped window otherwise).
+	 */
+	bool map_reg_dart;
+	/*
+	 * The display DART goes off and on with the coprocessor's own stop and start: no
+	 * D572 turns it off first, and the stop's power-down resets it (T8103).
+	 */
+	bool s2r_disp_dart_with_dcp;
 };
 
 enum dcp_test_point {
@@ -579,6 +600,18 @@ struct apple_dcp {
 	struct platform_device *piodma;
 	bool piodma_created;
 	struct iommu_domain *iommu_dom;
+	/*
+	 * J615 dcpext: a child device on the display DART stream the external
+	 * pipe scans framebuffers through. Framebuffers are mirrored into its
+	 * domain at the display subsystem's addresses. fb_mirrors holds the
+	 * mapped length of every mirrored GEM object, indexed by the object's
+	 * address, until the object is freed; fb_mirror_lock protects it and
+	 * fb_dom.
+	 */
+	struct platform_device *fbdma;
+	struct iommu_domain *fb_dom;
+	struct xarray fb_mirrors;
+	struct mutex fb_mirror_lock;
 	/* which of the nine cumulative A031 notify-client states to send next */
 	unsigned int a031_step;
 	struct apple_rtkit *rtk;
@@ -634,7 +667,11 @@ struct apple_dcp {
 	bool external;
 	/* Any external processor (apple,dcpext), whatever its SoC; set at probe. */
 	bool dcpext;
-	/* A desktop 26.x external processor (apple,t6041-dcpext) */
+	/*
+	 * A desktop external processor: apple,t6041-dcpext (26.x or 27.2), or
+	 * the J773g's apple,t8132-dcpext on 27.2 (apple_t8132_dcpext_v27_2()),
+	 * which drives the HDMI port the same way.
+	 */
 	bool desktop_external;
 	/*
 	 * A failsafe dcpext (dcp_ext_is_failsafe(): T8122's, T6041's, T6050's):
@@ -769,6 +806,8 @@ struct apple_dcp {
 
 	/* Display registers mappable to the DCP */
 	struct resource *disp_registers[MAX_DISP_REGISTERS];
+	/* Their DART mappings with hw.map_reg_dart, made at the firmware's first map_reg */
+	dma_addr_t map_reg_dva[MAX_DISP_REGISTERS];
 	unsigned int nr_disp_registers;
 
 	struct resource disp_bw_scratch_res;
@@ -928,6 +967,7 @@ struct apple_dcp {
 	bool sleep_v27_unhandled;
 	bool s2r_active;
 	bool s2r_stopped;
+	bool s2r_hdmi_irq_disabled;
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
 	/*
@@ -980,15 +1020,25 @@ struct apple_dcp {
 	bool s2r_power_on;
 	bool s2r_power_oob;
 	u8 s2r_step;
+	struct mutex s2r_dart_lock; /* serializes D572 DART callback with s2r_active */
 	struct completion s2r_dart_done;
+	int s2r_dart_err;
 	struct completion s2r_hpd_done;
 	bool sleep_host_stop;
 	struct dcp_t6041_power t6041_power;
 	struct device *s2r_disp_dart;
 	struct device *s2r_dcp_dart;
+	/* hw.s2r without a layout in its hw data: the device tree's, see dcp_s2r_layout_from_dt() */
+	struct dcp_s2r_layout s2r_dt_layout;
+	bool s2r_dt_layout_ok;
 
 	/* eDP display without DP-HDMI conversion */
 	bool main_display;
+	/*
+	 * A running PMP acknowledged this processor's display request at
+	 * start (apple,pmp-report); it scales the display clock.
+	 */
+	bool pmp_display_acked;
 
 	/* clear all surfaces on init */
 	bool surfaces_cleared;
@@ -1003,6 +1053,8 @@ struct apple_dcp {
 	struct mutex modes_lock;
 	struct dcp_display_mode *modes;
 	unsigned int nr_modes;
+	/* Of them, notch-free twins of the panel's timings (dcp-notch.h), last. */
+	unsigned int nr_notch_twins;
 	u64 modes_generation;
 	u64 dimensions_generation;
 	struct work_struct dimensions_wq;
@@ -1018,7 +1070,23 @@ struct apple_dcp {
 	/* an external display whose backlight DCP can drive */
 	bool ext_backlight;
 
+	/*
+	 * Rows hidden for the whole boot, on the pipes that keep one notch
+	 * geometry (firmware 14.7/26.6 standalone pipes); 0 elsewhere.
+	 */
 	unsigned notch_height;
+	/* The panel's notch rows (apple,notch-height), shown or not; 0: no notch. */
+	u32 notch_rows;
+	/* Active rows of the full panel, notch rows included (from its modes). */
+	u32 notch_panel_rows;
+	/* enum dcp_notch_policy: the geometry asked for while a client owns the panel. */
+	u8 notch_policy;
+	/* A DRM master owns the device (apple_drm_master_set/drop()). */
+	bool notch_owned;
+	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
+	u32 notch_scanout_y;
+	/* The notch-free geometry is what a compositor is offered now. */
+	bool notch_free_offered;
 
 	/* Workqueue for sending vblank events when a dcp swap is not possible */
 	struct work_struct vblank_wq;
@@ -1072,6 +1140,12 @@ struct apple_dcp {
 	char link_line[120];
 	u64 link_line_generation;
 	u8 link_dsc;
+	/*
+	 * hw.only_120hz_modes: the refresh rate iBoot left the panel at, from the
+	 * firmware's "update_rr_index syncrate N" line before our first mode set
+	 * (dcp_rtk_syslog_boot_rate()); 0 until seen.
+	 */
+	u32 boot_rate;
 
 	/* V27 sleep: the panel's next mode set is the mode it already has */
 	bool v27_keep_mode;
@@ -1303,6 +1377,23 @@ void dcp_rtk_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr);
 int dcp_retain_live_session(struct apple_dcp *dcp);
 
 /* T8132 firmware uses its own wire codec, with the common DRM/KMS owner. */
+/* The display's own timings: the catalogue less the notch-free twins. */
+static inline unsigned int dcp_nr_timings(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->nr_modes) - READ_ONCE(dcp->nr_notch_twins);
+}
+
+/*
+ * Pipes whose modes carry both notch geometries (dcp-notch.h).  The
+ * standalone firmware 14.7/26.6 pipes build one mode from the boot
+ * framebuffer and keep the boot loader's geometry for the boot.
+ */
+static inline bool dcp_notch_dynamic(const struct apple_dcp *dcp)
+{
+	return dcp->fw_compat != DCP_FIRMWARE_V_14_7 &&
+	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
+}
+
 static inline bool iomfb_is_m4(const struct apple_dcp *dcp)
 {
 	return IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132) &&
