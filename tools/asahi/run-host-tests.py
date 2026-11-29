@@ -425,8 +425,13 @@ ASAHI_TESTS = {
     'g17-object-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('overrun-full-family', 'unmap-uncached', 'reap-early', 'stop-keeps-deferred',
                                    'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
-                                   'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
-                                   'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
+                                   'reuse-killed-work-state', 'reuse-stampless-drained-work-state',
+                                   'reuse-failed-work-state', 'drop-stampless-work-lease',
+                                   'drop-stampless-drain-pin', 'same-context-reuse-pinned-slot',
+                                   'used-pin-first', 'used-pin-first-shared',
+                                   'reuse-recycled-descriptor-ring', 'uncached-nodes',
+                                   'm5-cached-descriptors', 'cached-queue-records', 'cached-scheduler',
+                                   'defer-unexposed', 'unexposed-head'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),
