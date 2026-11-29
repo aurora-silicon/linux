@@ -102,20 +102,46 @@ static void ane_h16_wake_work_cancel(struct drm_device *drm, void *res)
 }
 
 /*
- * Enter the session; when an O_NONBLOCK request sees a parked engine, trigger
- * an asynchronous wake so a subsequent retry can succeed without blocking here.
+ * Enter the session from under the file lock without waiting there for a
+ * wake: only try a->lock, and admit only an engine that is neither asleep nor
+ * parked. On 0,
+ * a->lock is held. When an O_NONBLOCK request sees a parked engine, trigger an
+ * asynchronous wake so a later retry can succeed, and return -EAGAIN. A
+ * blocking request gets -EINPROGRESS instead: it drops its own locks, waits in
+ * ane_h16_wait_awake(), retakes them, checks its request again and calls back
+ * with @woken set. Holding f->lock (or sync_rwsem) never waits for a wake or
+ * for system sleep, so O_NONBLOCK requests on the same file never wait behind
+ * one, and the freezer never finds a task waiting with them held.
+ *
+ * @woken admits as the blocking session enter does after its wait: it takes
+ * a->lock and admits once the engine is not asleep.
  */
-static int ane_h16_enter(struct ane_h16_accel *a, bool nonblock)
+static int ane_h16_enter(struct ane_h16_accel *a, bool nonblock, bool woken)
 {
 	struct ane_h16_session *s = a->session;
-	int ret = ane_h16_session_enter(s, nonblock);
+	int ret;
 
-	if (!ret) {
-		atomic_set(&a->wake_err, 0);
-		return 0;
+	if (woken) {
+		/*
+		 * Queue for the lock rather than try it, so two woken requests
+		 * cannot keep taking it from each other. Whoever holds it is
+		 * running a request or parking the engine, never waiting for
+		 * a wake or for system sleep.
+		 */
+		if (mutex_lock_interruptible(s->lock))
+			return -ERESTARTSYS;
+		if (!s->asleep)
+			goto entered;
+		mutex_unlock(s->lock);
+		return -EINPROGRESS;
 	}
-	if (ret == -EAGAIN && nonblock && READ_ONCE(a->wake_work_ready) &&
-	    READ_ONCE(s->parked) && !READ_ONCE(s->wake_blocked) && s->ops->wake) {
+	ret = ane_h16_session_enter(s, true);
+	if (!ret)
+		goto entered;
+	if (!nonblock)
+		return -EINPROGRESS;
+	if (READ_ONCE(a->wake_work_ready) && READ_ONCE(s->parked) &&
+	    !READ_ONCE(s->wake_blocked) && s->ops->wake) {
 		int err = atomic_xchg(&a->wake_err, 0);
 
 		if (err)
@@ -123,6 +149,62 @@ static int ane_h16_enter(struct ane_h16_accel *a, bool nonblock)
 		schedule_work(&a->wake_work);
 	}
 	return ret;
+
+entered:
+	atomic_set(&a->wake_err, 0);
+	return 0;
+}
+
+/*
+ * Wake a parked engine and wait out system sleep for a blocking request that
+ * ane_h16_enter() turned away, with none of the request's locks held.
+ */
+static int ane_h16_wait_awake(struct ane_h16_accel *a)
+{
+	int ret = ane_h16_session_enter(a->session, false);
+
+	if (ret)
+		return ret;
+	mutex_unlock(&a->lock);
+	return 0;
+}
+
+/*
+ * ane_h16_enter() for a request that holds only f->lock: f->lock is held on
+ * return, a->lock too on 0. A blocking request drops f->lock while it waits
+ * for the engine, so the caller reads the file's state only after this.
+ */
+static int ane_h16_enter_file(struct ane_h16_accel *a, struct ane_h16_accel_file *f,
+			      bool nonblock)
+{
+	bool woken = false;
+	int ret;
+
+	for (;;) {
+		ret = ane_h16_enter(a, nonblock, woken);
+		if (ret != -EINPROGRESS)
+			return ret;
+		mutex_unlock(&f->lock);
+		ret = ane_h16_wait_awake(a);
+		mutex_lock(&f->lock);
+		if (ret)
+			return ret;
+		woken = true;
+	}
+}
+
+/*
+ * Take the file lock for a request. O_NONBLOCK only tries it: the request
+ * holding it may be queued for a->lock behind a sleep or park step, or may be
+ * running on the engine, and O_NONBLOCK waits for neither.
+ */
+static int ane_h16_file_lock(struct ane_h16_accel_file *f, bool nonblock)
+{
+	if (!nonblock) {
+		mutex_lock(&f->lock);
+		return 0;
+	}
+	return mutex_trylock(&f->lock) ? 0 : -EAGAIN;
 }
 
 static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
@@ -232,14 +314,21 @@ static int ane_h16_load_admit(struct ane_h16_accel *a, struct ane_h16_accel_file
 {
 	int ret;
 
-	mutex_lock(&f->lock);
+	ret = ane_h16_file_lock(f, nonblock);
+	if (ret)
+		return ret;
 	if (f->loading || READ_ONCE(f->sync_inflight)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
-	ret = ane_h16_enter(a, nonblock);
+	ret = ane_h16_enter_file(a, f, nonblock);
 	if (ret)
 		goto unlock;
+	/* Waiting for the engine dropped f->lock: check again. */
+	if (f->loading || READ_ONCE(f->sync_inflight)) {
+		ret = -EBUSY;
+		goto unlock_session;
+	}
 	if (f->program && ane_h16_program_lost(a->session, f->program) &&
 	    !ane_h16_session_close(a->session, f->program)) {
 		ane_h16_session_put(a->session, f->program);
@@ -251,6 +340,7 @@ static int ane_h16_load_admit(struct ane_h16_accel *a, struct ane_h16_accel_file
 		f->loading = true;
 	if (!ret && a->drm.dev && pm_runtime_enabled(a->drm.dev))
 		pm_runtime_mark_last_busy(a->drm.dev);
+unlock_session:
 	mutex_unlock(&a->lock);
 unlock:
 	mutex_unlock(&f->lock);
@@ -267,7 +357,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	size_t aux_size[ANE_H16_AUX_COUNT] = {};
 	struct ane_h16_program *program = NULL;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
-	bool rpm_held = false;
+	bool rpm_held = false, woken = false;
 	unsigned int i;
 	int ret;
 
@@ -298,7 +388,17 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	 */
 	for (;;) {
 		mutex_lock(&f->lock);
-		ret = ane_h16_enter(a, nonblock);
+		ret = ane_h16_enter(a, nonblock, woken);
+		if (ret == -EINPROGRESS) {
+			mutex_unlock(&f->lock);
+			ret = ane_h16_wait_awake(a);
+			if (ret) {
+				mutex_lock(&f->lock);
+				goto unlock;
+			}
+			woken = true;
+			continue;
+		}
 		if (ret)
 			goto unlock;
 		ret = ane_h16_rpm_pin(a, nonblock);
@@ -515,6 +615,25 @@ static void ane_h16_user_copy(struct ane_h16_user_buffer *u, void *cpu, bool to_
 		u->dirty = true;
 }
 
+/* The loaded program still takes these buffers, as they were pinned. */
+static int ane_h16_exec_fits(struct ane_h16_accel_file *f, u32 count, bool in_place,
+			     const struct drm_ane_h16_buffer *buffers,
+			     const struct ane_h16_user_buffer *user)
+{
+	struct ane_h16_program *p = f->program;
+	unsigned int i;
+
+	if (!p || count != p->resource_count)
+		return -EINVAL;
+	for (i = 0; i < count && !in_place; i++) {
+		bool write = p->resources[i].permissions == 2;
+
+		if (buffers[i].size != p->resources[i].buffer.size || user[i].write != write)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
@@ -528,6 +647,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	int ret = 0;
 
 	const bool in_place = args->flags & DRM_ANE_H16_EXEC_IN_PLACE;
+	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
 
 	if ((args->flags & ~DRM_ANE_H16_EXEC_IN_PLACE) || !args->count ||
 	    args->count > ANE_H16_SURFACES || (in_place && args->buffers_ptr))
@@ -543,7 +663,9 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	 * checked against it again under the file lock, which then pins the
 	 * program through the request.
 	 */
-	mutex_lock(&f->lock);
+	ret = ane_h16_file_lock(f, nonblock);
+	if (ret)
+		return ret;
 	p = f->program;
 	if (!p || args->count != p->resource_count)
 		ret = -EINVAL;
@@ -561,25 +683,38 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		if (ret)
 			goto unpin;
 	}
-	mutex_lock(&f->lock);
-	p = f->program;
-	if (!p || args->count != p->resource_count)
-		ret = -EINVAL;
-	for (i = 0; i < args->count && !in_place && !ret; i++) {
-		bool write = p->resources[i].permissions == 2;
-
-		if (buffers[i].size != p->resources[i].buffer.size || user[i].write != write)
+	/*
+	 * Checked before entering, so a request the program no longer fits
+	 * never wakes the engine, and again after: entering may drop f->lock
+	 * to wait for it. A blocking acquire that meets system sleep drops
+	 * every lock to wait it out, then starts over.
+	 */
+	for (;;) {
+		ret = ane_h16_file_lock(f, nonblock);
+		if (ret)
+			goto unpin;
+		ret = ane_h16_exec_fits(f, args->count, in_place, buffers, user);
+		if (!ret)
+			ret = ane_h16_enter_file(a, f, nonblock);
+		if (ret)
+			goto unlock_file;
+		ret = ane_h16_exec_fits(f, args->count, in_place, buffers, user);
+		if (ret)
+			goto unlock;
+		p = f->program;
+		if (p->closed) {
 			ret = -EINVAL;
+			goto unlock;
+		}
+		ret = ane_h16_session_acquire(a->session, p, nonblock);
+		if (ret != -EINPROGRESS)
+			break;
+		mutex_unlock(&a->lock);
+		mutex_unlock(&f->lock);
+		ret = ane_h16_wait_awake(a);
+		if (ret)
+			goto unpin;
 	}
-	if (!ret)
-		ret = ane_h16_enter(a, file->filp->f_flags & O_NONBLOCK);
-	if (ret)
-		goto unlock_file;
-	if (p->closed) {
-		ret = -EINVAL;
-		goto unlock;
-	}
-	ret = ane_h16_session_acquire(a->session, p);
 	if (ret)
 		goto unlock;
 	locked = ktime_get_ns();
@@ -687,8 +822,12 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	pre = kzalloc_obj(*pre);
 	if (!pre)
 		return -ENOMEM;
-	mutex_lock(&f->lock);
-	ret = ane_h16_enter(a, filp->f_flags & O_NONBLOCK);
+	ret = ane_h16_file_lock(f, filp->f_flags & O_NONBLOCK);
+	if (ret) {
+		kfree(pre);
+		return ret;
+	}
+	ret = ane_h16_enter_file(a, f, filp->f_flags & O_NONBLOCK);
 	if (ret) {
 		mutex_unlock(&f->lock);
 		kfree(pre);
@@ -743,22 +882,36 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 	int ret = 0;
 
 	start = ktime_get_ns();
-	mutex_lock(&f->lock);
-	p = f->program;
-	if (!p || count != p->resource_count) {
+	for (;;) {
+		ret = ane_h16_file_lock(f, nonblock);
+		if (ret)
+			return ret;
+		p = f->program;
+		if (!p || count != p->resource_count) {
+			mutex_unlock(&f->lock);
+			return -EINVAL;
+		}
+		ret = ane_h16_enter_file(a, f, nonblock);
+		if (ret) {
+			mutex_unlock(&f->lock);
+			return ret;
+		}
+		/* Entering may drop f->lock to wait: check the program again. */
+		p = f->program;
+		if (!p || p->closed || count != p->resource_count) {
+			ret = -EINVAL;
+			goto unlock;
+		}
+		ret = ane_h16_session_acquire(a->session, p, nonblock);
+		if (ret != -EINPROGRESS)
+			break;
+		/* System sleep: wait it out with no lock held, then start over. */
+		mutex_unlock(&a->lock);
 		mutex_unlock(&f->lock);
-		return -EINVAL;
+		ret = ane_h16_wait_awake(a);
+		if (ret)
+			return ret;
 	}
-	ret = ane_h16_enter(a, nonblock);
-	if (ret) {
-		mutex_unlock(&f->lock);
-		return ret;
-	}
-	if (p->closed) {
-		ret = -EINVAL;
-		goto unlock;
-	}
-	ret = ane_h16_session_acquire(a->session, p);
 	if (ret)
 		goto unlock;
 	locked = ktime_get_ns();
@@ -964,8 +1117,12 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	pre = kzalloc_obj(*pre);
 	if (!pre)
 		return ERR_PTR(-ENOMEM);
-	mutex_lock(&f->lock);
-	ret = ane_h16_enter(a, nonblock);
+	ret = ane_h16_file_lock(f, nonblock);
+	if (ret) {
+		kfree(pre);
+		return ERR_PTR(ret);
+	}
+	ret = ane_h16_enter_file(a, f, nonblock);
 	if (ret) {
 		mutex_unlock(&f->lock);
 		kfree(pre);
@@ -1225,6 +1382,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	struct ane_h16_sync_job *job;
 	struct sync_file *sync_file = NULL;
 	unsigned long flags;
+	bool woken = false;
 	int ret;
 
 	if (!a->sync_wq)
@@ -1265,26 +1423,31 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	 * a blocking caller waits out system sleep with no RPM reference held.
 	 * Once admitted under a->lock, pin runtime PM so no idle park can start
 	 * between submit and the worker, which drops the reference. A blocking
-	 * request on the same file may hold f->lock across a synchronous wake,
-	 * so O_NONBLOCK only tries it.
+	 * request waits for the engine with no lock held and checks the file
+	 * again. O_NONBLOCK only tries f->lock.
 	 */
 	for (;;) {
 		down_read(&f->sync_rwsem);
-		if (nonblock) {
-			if (!mutex_trylock(&f->lock)) {
-				ret = -EAGAIN;
-				up_read(&f->sync_rwsem);
-				goto fail;
-			}
-		} else {
-			mutex_lock(&f->lock);
+		ret = ane_h16_file_lock(f, nonblock);
+		if (ret) {
+			up_read(&f->sync_rwsem);
+			goto fail;
 		}
 		if (f->closing || !f->program ||
 		    count != f->program->resource_count) {
 			ret = -EINVAL;
 			goto unlock;
 		}
-		ret = ane_h16_enter(a, nonblock);
+		ret = ane_h16_enter(a, nonblock, woken);
+		if (ret == -EINPROGRESS) {
+			mutex_unlock(&f->lock);
+			up_read(&f->sync_rwsem);
+			ret = ane_h16_wait_awake(a);
+			if (ret)
+				goto fail;
+			woken = true;
+			continue;
+		}
 		if (ret)
 			goto unlock;
 		if (f->program->closed)
@@ -1347,6 +1510,29 @@ fail:
 	return ret;
 }
 
+/*
+ * The input fence of a synchronous H16_EXEC_SYNC. O_NONBLOCK does not wait for
+ * one that is still pending: it may be another request's, on this file too.
+ * Signaling is enabled before the status is read, as a wait would: a fence
+ * array collects its children's errors only then.
+ */
+static int ane_h16_in_fence_wait(struct dma_fence *fence, bool nonblock)
+{
+	int ret;
+
+	if (nonblock) {
+		dma_fence_enable_signaling(fence);
+		ret = dma_fence_get_status(fence);
+		if (!ret)
+			return -EAGAIN;
+		return ret < 0 ? ret : 0;
+	}
+	ret = dma_fence_wait(fence, true);
+	if (!ret && fence->error < 0)
+		ret = fence->error;
+	return ret;
+}
+
 static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 				   struct drm_file *file)
 {
@@ -1374,9 +1560,7 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 	if (!(args->flags & DRM_ANE_H16_EXEC_SYNC_OUT_FENCE)) {
 		args->out_fence_fd = -1;
 		if (in_fence) {
-			ret = dma_fence_wait(in_fence, true);
-			if (!ret && in_fence->error < 0)
-				ret = in_fence->error;
+			ret = ane_h16_in_fence_wait(in_fence, file->filp->f_flags & O_NONBLOCK);
 			dma_fence_put(in_fence);
 			if (ret)
 				return ret;

@@ -3190,6 +3190,134 @@ static void program_pipeline_arena_pressure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->busy_off, 2U);
 }
 
+/* An acquire of a program's surfaces run from another task. */
+struct prog_acquirer {
+	struct ane_h16_session *s;
+	struct ane_h16_program *p;
+	struct completion done;
+	bool nonblock;
+	int ret;
+};
+
+static int prog_acquire_thread(void *data)
+{
+	struct prog_acquirer *t = data;
+
+	mutex_lock(t->s->lock);
+	t->ret = ane_h16_session_acquire(t->s, t->p, t->nonblock);
+	if (!t->ret)
+		ane_h16_session_release(t->s, t->p);
+	mutex_unlock(t->s->lock);
+	/* All: the test may wait for it more than once. */
+	complete_all(&t->done);
+	return 0;
+}
+
+/* Whether a task waits on the session's queue. */
+static bool prog_has_waiter(struct prog_fw *f)
+{
+	/* Unlocked peek: polled only until a worker has gone to sleep there. */
+	return waitqueue_active(&f->s.wake);
+}
+
+static bool prog_acquire_run(struct prog_acquirer *t, struct prog_fw *f,
+			     struct ane_h16_program *p, bool nonblock)
+{
+	t->s = &f->s;
+	t->p = p;
+	t->nonblock = nonblock;
+	init_completion(&t->done);
+	return !IS_ERR(kthread_run(prog_acquire_thread, t, "ane-h16-test-acquire"));
+}
+
+/* A system sleep closing the session, run from another task. */
+struct prog_sleeper {
+	struct ane_h16_session *s;
+	struct completion done;
+};
+
+static int prog_sleep_thread(void *data)
+{
+	struct prog_sleeper *z = data;
+
+	ane_h16_session_sleep(z->s, true);
+	complete_all(&z->done);
+	return 0;
+}
+
+/*
+ * A program's surfaces are owned. O_NONBLOCK acquire fails with -EAGAIN at
+ * once. A blocking acquire waits for them, but leaves with -EINPROGRESS when
+ * a system sleep closes the session, before the owner lets go, so its caller
+ * can wait out the sleep with no lock held.
+ */
+static void program_acquire_leaves_on_sleep_test(struct kunit *test)
+{
+	struct ane_h16_program *a, *b;
+	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
+	struct prog_acquirer *o = kunit_kzalloc(test, sizeof(*o), GFP_KERNEL);
+	struct prog_acquirer *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct prog_sleeper *z = kunit_kzalloc(test, sizeof(*z), GFP_KERNEL);
+	bool ran_o, ran_w, ran_z = false;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, o);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, z);
+	z->s = &f->s;
+	init_completion(&z->done);
+	mutex_lock(f->s.lock);
+	ret = ane_h16_session_acquire(&f->s, a, false);
+	mutex_unlock(f->s.lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* No assertion from here on: every task started is joined below. */
+	ran_o = prog_acquire_run(o, f, a, true);
+	KUNIT_EXPECT_TRUE(test, ran_o);
+	if (ran_o)
+		KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&o->done, HZ * 2), 0UL);
+
+	ran_w = prog_acquire_run(w, f, a, false);
+	KUNIT_EXPECT_TRUE(test, ran_w);
+	/* The only waiter on the session's queue: it waits for the owner. */
+	for (i = 0; ran_w && i < 2000 && !prog_has_waiter(f); i++)
+		usleep_range(1000, 2000);
+	KUNIT_EXPECT_TRUE(test, prog_has_waiter(f));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	/* The sleep closes the session, then waits for the owner to drain. */
+	if (ran_w && prog_has_waiter(f))
+		ran_z = !IS_ERR(kthread_run(prog_sleep_thread, z, "ane-h16-test-sleep"));
+	KUNIT_EXPECT_TRUE(test, ran_z);
+	if (ran_z) {
+		KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&w->done, HZ * 2), 0UL);
+		KUNIT_EXPECT_FALSE(test, completion_done(&z->done));
+	}
+
+	mutex_lock(f->s.lock);
+	ane_h16_session_release(&f->s, a);
+	mutex_unlock(f->s.lock);
+	if (ran_z) {
+		wait_for_completion(&z->done);
+		ane_h16_session_sleep(&f->s, false);
+	}
+	if (ran_o)
+		wait_for_completion(&o->done);
+	if (ran_w)
+		wait_for_completion(&w->done);
+	if (ran_o)
+		KUNIT_EXPECT_EQ(test, o->ret, -EAGAIN);
+	if (ran_z)
+		KUNIT_EXPECT_EQ(test, w->ret, -EINPROGRESS);
+	/* Nothing ran: no request owns anything, and the session is open. */
+	KUNIT_EXPECT_EQ(test, f->s.active, 0U);
+	KUNIT_EXPECT_EQ(test, f->s.running, 0U);
+	KUNIT_EXPECT_FALSE(test, a->executing);
+	KUNIT_EXPECT_FALSE(test, f->s.asleep);
+}
+
 /* Copy-out retains ownership after the terminal report and busy vote end. */
 static void program_pipeline_surface_owner_test(struct kunit *test)
 {
@@ -3201,7 +3329,7 @@ static void program_pipeline_surface_owner_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	/* Emulate the ioctl between its acquire and run, before copy-in. */
 	mutex_lock(f->s.lock);
-	ret = ane_h16_session_acquire(&f->s, a);
+	ret = ane_h16_session_acquire(&f->s, a, false);
 	mutex_unlock(f->s.lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	t = pipeline_start(test, f, a);
@@ -4364,6 +4492,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_pipeline_bound_test),
 	KUNIT_CASE(program_pipeline_arena_pressure_test),
 	KUNIT_CASE(program_pipeline_surface_owner_test),
+	KUNIT_CASE(program_acquire_leaves_on_sleep_test),
 	KUNIT_CASE(program_pipeline_timeout_test),
 	KUNIT_CASE(program_pipeline_quarantine_test),
 	KUNIT_CASE(program_pipeline_sleep_test),

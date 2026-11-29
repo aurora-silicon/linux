@@ -5,6 +5,7 @@
  */
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/dma-fence-array.h>
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/mman.h>
@@ -434,14 +435,23 @@ struct ane_h16_test_fence {
 	spinlock_t lock;
 };
 
-static struct dma_fence *ane_h16_test_fence_create(struct kunit *test, u64 ctx, u64 seq)
+static struct dma_fence *ane_h16_test_fence_try_create(u64 ctx, u64 seq)
 {
 	struct ane_h16_test_fence *tf = kzalloc_obj(*tf);
 
-	KUNIT_ASSERT_NOT_NULL(test, tf);
+	if (!tf)
+		return NULL;
 	spin_lock_init(&tf->lock);
 	dma_fence_init(&tf->base, &ane_h16_test_fence_ops, &tf->lock, ctx, seq);
 	return &tf->base;
+}
+
+static struct dma_fence *ane_h16_test_fence_create(struct kunit *test, u64 ctx, u64 seq)
+{
+	struct dma_fence *fence = ane_h16_test_fence_try_create(ctx, seq);
+
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	return fence;
 }
 
 static void ane_h16_test_vfree(void *ptr)
@@ -973,6 +983,222 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	n->s.quarantined = false;
 }
 
+/* A wake that holds until the test lets it finish. */
+struct ane_h16_test_slow_waker {
+	struct ane_h16_session *s;
+	struct completion entered;
+	struct completion release;
+	unsigned int wakes;
+};
+
+static int ane_h16_test_slow_wake(void *ctx)
+{
+	struct ane_h16_test_slow_waker *w = ctx;
+
+	WRITE_ONCE(w->wakes, w->wakes + 1);
+	complete(&w->entered);
+	if (!wait_for_completion_timeout(&w->release, HZ * 20))
+		return -ETIMEDOUT;
+	WRITE_ONCE(w->s->parked, false);
+	WRITE_ONCE(w->s->asleep, false);
+	wake_up_all(&w->s->wake);
+	return 0;
+}
+
+static const struct ane_h16_session_ops ane_h16_test_slow_wake_ops = {
+	.map = ane_h16_test_dummy_map,
+	.log = ane_h16_test_dummy_log,
+	.wake = ane_h16_test_slow_wake,
+};
+
+/* A LOAD admission run from another task. */
+struct ane_h16_test_admitter {
+	struct ane_h16_load_node *n;
+	struct completion done;
+	bool nonblock;
+	int ret;
+};
+
+static int ane_h16_test_admit_thread(void *data)
+{
+	struct ane_h16_test_admitter *t = data;
+
+	t->ret = ane_h16_load_admit(&t->n->a, &t->n->f, t->nonblock);
+	complete(&t->done);
+	return 0;
+}
+
+/*
+ * A blocking request wakes a parked engine with no lock of the file held, so
+ * an O_NONBLOCK request on the same file meanwhile fails with -EAGAIN at once
+ * instead of waiting behind the wake. The blocking request checks the file
+ * again once the engine is up: a LOAD admitted in the meantime makes it busy.
+ */
+static void ane_h16_enter_wakes_unlocked_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_test_slow_waker *w;
+	struct ane_h16_test_admitter *t;
+	struct task_struct *thread;
+	unsigned long waited;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	w->s = &n->s;
+	init_completion(&w->entered);
+	init_completion(&w->release);
+	t->n = n;
+	init_completion(&t->done);
+	n->s.ops = &ane_h16_test_slow_wake_ops;
+	n->s.ctx = w;
+	n->s.parked = true;
+
+	thread = kthread_run(ane_h16_test_admit_thread, t, "ane-h16-test-admit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+	/* The wake holds until released, so this window stays open. */
+	waited = wait_for_completion_timeout(&w->entered, HZ * 10);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	if (waited) {
+		/* Mid-wake: neither lock is held. */
+		KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
+		KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+		/* An O_NONBLOCK request on this file does not wait for the wake. */
+		if (!mutex_is_locked(&n->f.lock))
+			KUNIT_EXPECT_EQ(test, ane_h16_load_admit(&n->a, &n->f, true), -EAGAIN);
+		/*
+		 * Another LOAD is admitted on this file while the first one
+		 * waits. Only try the lock, so the old code (holding it across
+		 * the wake) fails here instead of waiting out the wake.
+		 */
+		if (mutex_trylock(&n->f.lock)) {
+			n->f.loading = true;
+			mutex_unlock(&n->f.lock);
+		}
+	}
+	complete(&w->release);
+	wait_for_completion(&t->done);
+	KUNIT_EXPECT_EQ(test, t->ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w->wakes), 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+
+	/* That LOAD is done: an awake engine admits at once, with no wake. */
+	n->f.loading = false;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_admit(&n->a, &n->f, false), 0);
+	KUNIT_EXPECT_TRUE(test, n->f.loading);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w->wakes), 1U);
+	n->f.loading = false;
+
+	/*
+	 * Another request holds the file lock (it may be queued behind a sleep
+	 * step): O_NONBLOCK from another task fails with -EAGAIN at once.
+	 */
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->n = n;
+	t->nonblock = true;
+	init_completion(&t->done);
+	mutex_lock(&n->f.lock);
+	thread = kthread_run(ane_h16_test_admit_thread, t, "ane-h16-test-admit");
+	if (IS_ERR(thread)) {
+		mutex_unlock(&n->f.lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&t->done, HZ * 2);
+	mutex_unlock(&n->f.lock);
+	if (!waited)
+		wait_for_completion(&t->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, t->ret, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, n->f.loading);
+}
+
+/* An O_NONBLOCK input-fence check run from another task. */
+struct ane_h16_test_fence_waiter {
+	struct dma_fence *fence;
+	struct completion done;
+	int ret;
+};
+
+static int ane_h16_test_fence_wait_thread(void *data)
+{
+	struct ane_h16_test_fence_waiter *t = data;
+
+	t->ret = ane_h16_in_fence_wait(t->fence, true);
+	complete(&t->done);
+	return 0;
+}
+
+/*
+ * A synchronous H16_EXEC_SYNC waits for its input fence, unless O_NONBLOCK:
+ * then a pending fence fails with -EAGAIN and a signaled one passes on its
+ * error, a merged one's included.
+ */
+static void ane_h16_in_fence_nonblock_test(struct kunit *test)
+{
+	struct ane_h16_test_fence_waiter *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	u64 ctx = dma_fence_context_alloc(1);
+	struct dma_fence_array *array;
+	struct dma_fence **kids;
+	struct dma_fence *in;
+	unsigned long waited;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	in = ane_h16_test_fence_create(test, ctx, 1);
+	t->fence = in;
+	init_completion(&t->done);
+	if (IS_ERR(kthread_run(ane_h16_test_fence_wait_thread, t, "ane-h16-test-fence"))) {
+		dma_fence_signal(in);
+		dma_fence_put(in);
+		KUNIT_FAIL(test, "kthread_run failed");
+		return;
+	}
+	/* Pending: the check returns at once; a regression waits for the signal. */
+	waited = wait_for_completion_timeout(&t->done, HZ * 2);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(in));
+	dma_fence_set_error(in, -EIO);
+	dma_fence_signal(in);
+	if (!waited)
+		wait_for_completion(&t->done);
+	KUNIT_EXPECT_EQ(test, t->ret, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ane_h16_in_fence_wait(in, true), -EIO);
+	KUNIT_EXPECT_EQ(test, ane_h16_in_fence_wait(in, false), -EIO);
+	dma_fence_put(in);
+	in = ane_h16_test_fence_create(test, ctx, 2);
+	dma_fence_signal(in);
+	KUNIT_EXPECT_EQ(test, ane_h16_in_fence_wait(in, true), 0);
+	dma_fence_put(in);
+
+	/* Merged, never waited on: one child failed, the other did not. */
+	kids = kmalloc_array(2, sizeof(*kids), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, kids);
+	kids[0] = ane_h16_test_fence_try_create(ctx, 3);
+	kids[1] = ane_h16_test_fence_try_create(ctx, 4);
+	array = kids[0] && kids[1] ?
+		dma_fence_array_create(2, kids, dma_fence_context_alloc(1), 1) : NULL;
+	if (!array) {
+		/* The array owns kids and its fences only once created. */
+		if (kids[0])
+			dma_fence_put(kids[0]);
+		if (kids[1])
+			dma_fence_put(kids[1]);
+		kfree(kids);
+		KUNIT_FAIL(test, "fence array not created");
+		return;
+	}
+	dma_fence_set_error(kids[0], -EIO);
+	dma_fence_signal(kids[0]);
+	dma_fence_signal(kids[1]);
+	KUNIT_EXPECT_EQ(test, ane_h16_in_fence_wait(&array->base, true), -EIO);
+	dma_fence_put(&array->base);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -986,6 +1212,8 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_exec_sync_uapi_test),
 	KUNIT_CASE(ane_h16_exec_sync_fence_test),
 	KUNIT_CASE(ane_h16_exec_sync_parked_nonblock_test),
+	KUNIT_CASE(ane_h16_enter_wakes_unlocked_test),
+	KUNIT_CASE(ane_h16_in_fence_nonblock_test),
 	{}
 };
 

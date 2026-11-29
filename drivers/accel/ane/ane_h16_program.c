@@ -2002,17 +2002,42 @@ static bool h16_available(struct ane_h16_session *s, struct ane_h16_program *p)
 	       !READ_ONCE(p->executing) && READ_ONCE(s->active) < s->depth;
 }
 
-/* Own one program's surfaces, and one bounded session slot, through copy-out. */
-int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p)
+enum h16_acquire_mode {
+	/* Wait for the surfaces, across system sleep too. */
+	H16_ACQUIRE_WAIT,
+	/* Wait for requests holding them, but leave once the session sleeps. */
+	H16_ACQUIRE_LEAVE_ASLEEP,
+	/* Never wait. */
+	H16_ACQUIRE_NONBLOCK,
+};
+
+static int h16_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
+		       enum h16_acquire_mode mode)
 {
+	const bool leave = mode == H16_ACQUIRE_LEAVE_ASLEEP;
 	int ret;
 
 	if (!s || !p || p->session != s)
 		return -EINVAL;
 	while (!s->quarantined && !h16_available(s, p)) {
+		if (mode == H16_ACQUIRE_NONBLOCK)
+			return -EAGAIN;
+		if (leave && s->asleep)
+			return -EINPROGRESS;
 		mutex_unlock(s->lock);
-		ret = wait_event_freezable(s->wake,
-					   READ_ONCE(s->quarantined) || h16_available(s, p));
+		/*
+		 * A caller that leaves for sleep holds its file lock here, so it
+		 * must not be frozen in this wait (a cgroup freezer can freeze it
+		 * without closing the session): the freezer's signal sends it
+		 * back with -ERESTARTSYS instead, and the ioctl restarts.
+		 */
+		if (leave)
+			ret = wait_event_interruptible(s->wake,
+						       READ_ONCE(s->quarantined) ||
+						       h16_available(s, p) || READ_ONCE(s->asleep));
+		else
+			ret = wait_event_freezable(s->wake, READ_ONCE(s->quarantined) ||
+						   h16_available(s, p));
 		mutex_lock(s->lock);
 		if (ret)
 			return ret;
@@ -2026,6 +2051,20 @@ int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p
 	p->executing = true;
 	s->active++;
 	return 0;
+}
+
+/*
+ * Own one program's surfaces, and one bounded session slot, through copy-out.
+ * A blocking caller waits for the requests holding them, which finish, but
+ * not for system sleep: once the session sleeps (which wakes this wait before
+ * any task is frozen) it gets -EINPROGRESS, so it can drop its own locks and
+ * wait in ane_h16_session_enter() with none held. O_NONBLOCK gets -EAGAIN
+ * rather than waiting: another request, a fenced one included, may hold them.
+ */
+int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
+			    bool nonblock)
+{
+	return h16_acquire(s, p, nonblock ? H16_ACQUIRE_NONBLOCK : H16_ACQUIRE_LEAVE_ASLEEP);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_acquire);
 
@@ -2118,7 +2157,7 @@ EXPORT_SYMBOL_GPL(ane_h16_session_run);
 
 int ane_h16_session_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
-	int ret = ane_h16_session_acquire(s, p);
+	int ret = h16_acquire(s, p, H16_ACQUIRE_WAIT);
 
 	if (ret)
 		return ret;

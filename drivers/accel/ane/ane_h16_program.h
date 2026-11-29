@@ -459,7 +459,8 @@ int ane_h16_session_load_unlocked(struct ane_h16_session *s,
 				  const size_t aux_size[ANE_H16_AUX_COUNT],
 				  struct ane_h16_program **program);
 /* Caller holds s->lock; acquire may drop it while waiting. */
-int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p);
+int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
+			    bool nonblock);
 int ane_h16_session_acquire_sync(struct ane_h16_session *s, struct ane_h16_program *p);
 void ane_h16_session_release(struct ane_h16_session *s, struct ane_h16_program *p);
 int ane_h16_session_run(struct ane_h16_session *s, struct ane_h16_program *p);
