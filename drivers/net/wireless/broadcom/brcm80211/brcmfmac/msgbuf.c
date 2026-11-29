@@ -350,11 +350,19 @@ struct brcmf_msgbuf {
  * are filled and only published (RESERVED -> READY, release) once they are.
  * A completion reads the fields only after it sees READY (acquire), and a
  * completion for a RESERVED slot is stray: it names a packet id the device
- * was not given yet, so the slot is left to its owner.
+ * was not given yet, so the slot is left to its owner. A TX slot stays
+ * RESERVED until its message has a place in the ring, so the TX worker can
+ * still take it back when the ring is full.
+ *
+ * A completion takes a READY slot over with READY -> CLAIMED (cmpxchg,
+ * acquire) before it reads the fields, so only one consumer ever gets the
+ * slot's skb and buffer; a second completion for the same id finds CLAIMED
+ * or FREE and does nothing.
  */
 #define BRCMF_MSGBUF_PKTID_FREE		0
 #define BRCMF_MSGBUF_PKTID_RESERVED	1
 #define BRCMF_MSGBUF_PKTID_READY	2
+#define BRCMF_MSGBUF_PKTID_CLAIMED	3
 
 struct brcmf_msgbuf_pktid {
 	atomic_t  allocated;
@@ -611,8 +619,11 @@ brcmf_msgbuf_alloc_rx_pktid(struct brcmf_msgbuf_pktids *pktids,
 
 
 /*
- * Post a frame to be sent: copy it, from data_offset on, into a buffer of the
- * pool. -EMSGSIZE if it does not fit one.
+ * Fill a slot for a frame to be sent: copy it, from data_offset on, into a
+ * buffer of the pool. -EMSGSIZE if it does not fit one. The slot is left
+ * RESERVED: the caller publishes it with brcmf_msgbuf_post_tx_pktid() once
+ * the message is in the ring, or gives it back with
+ * brcmf_msgbuf_unclaim_tx_pktid().
  */
 static int
 brcmf_msgbuf_alloc_tx_pktid(struct brcmf_msgbuf_pktids *pktids,
@@ -643,10 +654,35 @@ brcmf_msgbuf_alloc_tx_pktid(struct brcmf_msgbuf_pktids *pktids,
 	pktid->skb = skb;
 	pktid->pool = pool;
 	pktid->buf = buf;
-	/* Publish the filled slot: get_pktid() reads it after an acquire. */
-	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_READY);
 
 	return 0;
+}
+
+
+/*
+ * Publish a filled TX slot: from here on its skb belongs to the completion,
+ * which reads the slot after an acquire.
+ */
+static void
+brcmf_msgbuf_post_tx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
+{
+	atomic_set_release(&pktids->array[idx].allocated,
+			   BRCMF_MSGBUF_PKTID_READY);
+}
+
+
+/*
+ * Give back a TX slot that was never posted. It is still RESERVED, so no
+ * completion has touched it, and the caller keeps the skb.
+ */
+static void
+brcmf_msgbuf_unclaim_tx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
+{
+	struct brcmf_msgbuf_pktid *pktid = &pktids->array[idx];
+
+	pktid->skb = NULL;
+	brcmf_msgbuf_buf_put(pktid->pool, pktid->buf);
+	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_FREE);
 }
 
 
@@ -671,12 +707,17 @@ brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
 		return NULL;
 	}
 	pktid = &pktids->array[idx];
-	switch (atomic_read_acquire(&pktid->allocated)) {
+	switch (atomic_cmpxchg_acquire(&pktid->allocated,
+				       BRCMF_MSGBUF_PKTID_READY,
+				       BRCMF_MSGBUF_PKTID_CLAIMED)) {
 	case BRCMF_MSGBUF_PKTID_READY:
 		break;
 	case BRCMF_MSGBUF_PKTID_RESERVED:
 		brcmf_err("packet id %d: completion before the slot was posted\n",
 			  idx);
+		return NULL;
+	case BRCMF_MSGBUF_PKTID_CLAIMED:
+		brcmf_err("packet id %d: already being completed\n", idx);
 		return NULL;
 	default:
 		brcmf_err("Invalid packet id %d (not in use)\n", idx);
@@ -723,7 +764,9 @@ brcmf_msgbuf_get_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
 		return NULL;
 	}
 	pktid = &pktids->array[idx];
-	switch (atomic_read_acquire(&pktid->allocated)) {
+	switch (atomic_cmpxchg_acquire(&pktid->allocated,
+				       BRCMF_MSGBUF_PKTID_READY,
+				       BRCMF_MSGBUF_PKTID_CLAIMED)) {
 	case BRCMF_MSGBUF_PKTID_READY:
 		break;
 	case BRCMF_MSGBUF_PKTID_RESERVED:
@@ -736,14 +779,17 @@ brcmf_msgbuf_get_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
 		brcmf_err("packet id %d: completion before the slot was posted\n",
 			  idx);
 		return NULL;
+	case BRCMF_MSGBUF_PKTID_CLAIMED:
+		brcmf_err("packet id %d: already being completed\n", idx);
+		return NULL;
 	default:
 		brcmf_err("Invalid packet id %d (not in use)\n", idx);
 		return NULL;
 	}
 
 	/*
-	 * Read everything out of the slot before it is released: once
-	 * allocated drops to FREE the TX worker may claim the slot again and
+	 * The slot is ours now (CLAIMED). Read everything out of it before it
+	 * is released: once allocated drops to FREE the TX worker may claim the slot again and
 	 * overwrite it.
 	 */
 	skb = pktid->skb;
@@ -1195,7 +1241,8 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 		}
 		ret_ptr = brcmf_commonring_reserve_for_write(commonring);
 		if (!ret_ptr) {
-			brcmf_msgbuf_get_pktid(msgbuf->tx_pktids, pktid);
+			/* Not posted: the slot is still RESERVED, skb is ours. */
+			brcmf_msgbuf_unclaim_tx_pktid(msgbuf->tx_pktids, pktid);
 			brcmf_flowring_reinsert(flow, flowid, skb);
 			break;
 		}
@@ -1220,6 +1267,8 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 		tx_msghdr->metadata_buf_addr.high_addr = 0;
 		tx_msghdr->metadata_buf_addr.low_addr = 0;
 		atomic_inc(&commonring->outstanding_tx);
+		/* skb is not touched after this: a completion may free it. */
+		brcmf_msgbuf_post_tx_pktid(msgbuf->tx_pktids, pktid);
 		if (count >= BRCMF_MSGBUF_TX_FLUSH_CNT2) {
 			brcmf_commonring_write_complete(commonring);
 			count = 0;
