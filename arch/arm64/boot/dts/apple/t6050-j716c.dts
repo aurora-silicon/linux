@@ -544,3 +544,8 @@
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
+
+/* J716c can hang during early boot when AVE0 probes with PMGR4 enabled. */
+&ave0 {
+	status = "disabled";
+};
