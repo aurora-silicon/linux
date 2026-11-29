@@ -180,6 +180,48 @@ static int ane_h16_sections_copy(const struct drm_ane_h16_load *args,
 }
 
 /*
+ * Pin runtime PM awake for a request that ane_h16_enter() admitted; called
+ * with a->lock held. Never resumes the device itself, so it never waits for
+ * a parked engine to boot and blocking callers never carry an RPM reference
+ * into the freezable system-sleep wait in ane_h16_session_enter().
+ *
+ * Returns 1 with a reference held (drop it with pm_runtime_put_autosuspend()),
+ * 0 when runtime PM is not in use, -EAGAIN for O_NONBLOCK while a runtime PM
+ * transition is in progress, or -EINPROGRESS when a blocking caller must drop
+ * every driver lock, call ane_h16_rpm_settle() and enter again.
+ */
+static int ane_h16_rpm_pin(struct ane_h16_accel *a, bool nonblock)
+{
+	int rpm;
+
+	if (!a->drm.dev || !pm_runtime_enabled(a->drm.dev))
+		return 0;
+	rpm = pm_runtime_get_if_active(a->drm.dev);
+	if (rpm > 0) {
+		pm_runtime_mark_last_busy(a->drm.dev);
+		return 1;
+	}
+	if (rpm < 0 || pm_runtime_status_suspended(a->drm.dev))
+		return 0;
+	return nonblock ? -EAGAIN : -EINPROGRESS;
+}
+
+/*
+ * Wait out the runtime PM transition that ane_h16_rpm_pin() reported, with no
+ * driver lock held: runtime suspend drains admitted requests under them.
+ */
+static int ane_h16_rpm_settle(struct ane_h16_accel *a)
+{
+	pm_runtime_mark_last_busy(a->drm.dev);
+	pm_runtime_barrier(a->drm.dev);
+	if (signal_pending(current)) {
+		pm_request_autosuspend(a->drm.dev);
+		return -ERESTARTSYS;
+	}
+	return 0;
+}
+
+/*
  * Admit a LOAD before it copies anything: a refused LOAD allocates nothing.
  * A file loads one program, and has one LOAD in flight at a time, which then
  * reads its sections and HWX with no lock held. A program lost across system
@@ -255,38 +297,26 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	 * while validating and mapping the HWX.
 	 */
 	for (;;) {
-		int rpm;
-
 		mutex_lock(&f->lock);
 		ret = ane_h16_enter(a, nonblock);
 		if (ret)
 			goto unlock;
-		if (!a->drm.dev || !pm_runtime_enabled(a->drm.dev))
+		ret = ane_h16_rpm_pin(a, nonblock);
+		if (ret != -EINPROGRESS)
 			break;
-		rpm = pm_runtime_get_if_active(a->drm.dev);
-		if (rpm > 0) {
-			pm_runtime_mark_last_busy(a->drm.dev);
-			rpm_held = true;
-			break;
-		}
-		if (rpm < 0 || pm_runtime_status_suspended(a->drm.dev))
-			break;
-		if (nonblock) {
-			ret = -EAGAIN;
-			mutex_unlock(&a->lock);
-			goto unlock;
-		}
 		mutex_unlock(&a->lock);
 		mutex_unlock(&f->lock);
-		pm_runtime_mark_last_busy(a->drm.dev);
-		pm_runtime_barrier(a->drm.dev);
-		if (signal_pending(current)) {
-			pm_request_autosuspend(a->drm.dev);
-			ret = -ERESTARTSYS;
+		ret = ane_h16_rpm_settle(a);
+		if (ret) {
 			mutex_lock(&f->lock);
 			goto unlock;
 		}
 	}
+	if (ret < 0) {
+		mutex_unlock(&a->lock);
+		goto unlock;
+	}
+	rpm_held = ret > 0;
 	/* Only this LOAD sets the program while the file is loading. */
 	ret = ane_h16_session_load_unlocked(a->session, &snapshot,
 					    (const void *const *)aux, aux_size, &program);
@@ -1195,32 +1225,14 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	struct ane_h16_sync_job *job;
 	struct sync_file *sync_file = NULL;
 	unsigned long flags;
-	bool rpm_held = false;
-	int ret = 0;
+	int ret;
 
 	if (!a->sync_wq)
 		return -ENODEV;
 
-	/*
-	 * Resume and pin runtime PM before taking f->lock or exposing the
-	 * out-fence so an in-progress idle park finishes and no new park can
-	 * start between submit and worker execution.
-	 */
-	if (a->drm.dev && pm_runtime_enabled(a->drm.dev)) {
-		ret = pm_runtime_resume_and_get(a->drm.dev);
-		if (ret < 0)
-			return ret;
-		rpm_held = true;
-	}
-
 	job = kzalloc_obj(*job);
-	if (!job) {
-		if (rpm_held) {
-			pm_runtime_mark_last_busy(a->drm.dev);
-			pm_runtime_put_autosuspend(a->drm.dev);
-		}
+	if (!job)
 		return -ENOMEM;
-	}
 
 	/*
 	 * Each job may wait on an independent external in_fence and complete
@@ -1235,10 +1247,6 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	if (out_sync_file) {
 		sync_file = sync_file_create(&job->fence);
 		if (!sync_file) {
-			if (rpm_held) {
-				pm_runtime_mark_last_busy(a->drm.dev);
-				pm_runtime_put_autosuspend(a->drm.dev);
-			}
 			dma_fence_put(&job->fence);
 			return -ENOMEM;
 		}
@@ -1250,42 +1258,67 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	INIT_LIST_HEAD(&job->wait_node);
 	atomic_set(&job->dispatched, 0);
 
-	down_read(&f->sync_rwsem);
-	mutex_lock(&f->lock);
-	ret = ane_h16_enter(a, nonblock);
-	if (!ret) {
-		if (f->closing || !f->program || f->program->closed ||
+	/*
+	 * Refuse a file with nothing to run before entering, so a bad request
+	 * never wakes a parked engine. Then enter first, as LOAD does: O_NONBLOCK
+	 * sees -EAGAIN on a parked or sleeping engine (and queues its wake), and
+	 * a blocking caller waits out system sleep with no RPM reference held.
+	 * Once admitted under a->lock, pin runtime PM so no idle park can start
+	 * between submit and the worker, which drops the reference. A blocking
+	 * request on the same file may hold f->lock across a synchronous wake,
+	 * so O_NONBLOCK only tries it.
+	 */
+	for (;;) {
+		down_read(&f->sync_rwsem);
+		if (nonblock) {
+			if (!mutex_trylock(&f->lock)) {
+				ret = -EAGAIN;
+				up_read(&f->sync_rwsem);
+				goto fail;
+			}
+		} else {
+			mutex_lock(&f->lock);
+		}
+		if (f->closing || !f->program ||
 		    count != f->program->resource_count) {
 			ret = -EINVAL;
-		} else {
-			job->rpm_held = rpm_held;
-			rpm_held = false;
-			job->program = f->program;
-			spin_lock_irqsave(&f->sync_lock, flags);
-			f->sync_inflight++;
-			if (in_fence) {
-				job->in_fence = dma_fence_get(in_fence);
-				list_add_tail(&job->wait_node, &f->sync_jobs);
-				job->on_wait_list = true;
-			}
-			spin_unlock_irqrestore(&f->sync_lock, flags);
+			goto unlock;
 		}
+		ret = ane_h16_enter(a, nonblock);
+		if (ret)
+			goto unlock;
+		if (f->program->closed)
+			ret = -EINVAL;
+		else
+			ret = ane_h16_rpm_pin(a, nonblock);
+		if (ret != -EINPROGRESS)
+			break;
 		mutex_unlock(&a->lock);
+		mutex_unlock(&f->lock);
+		up_read(&f->sync_rwsem);
+		ret = ane_h16_rpm_settle(a);
+		if (ret)
+			goto fail;
 	}
+	if (ret >= 0) {
+		job->rpm_held = ret > 0;
+		ret = 0;
+		job->program = f->program;
+		spin_lock_irqsave(&f->sync_lock, flags);
+		f->sync_inflight++;
+		if (in_fence) {
+			job->in_fence = dma_fence_get(in_fence);
+			list_add_tail(&job->wait_node, &f->sync_jobs);
+			job->on_wait_list = true;
+		}
+		spin_unlock_irqrestore(&f->sync_lock, flags);
+	}
+	mutex_unlock(&a->lock);
+unlock:
 	mutex_unlock(&f->lock);
-
 	if (ret) {
 		up_read(&f->sync_rwsem);
-		if (rpm_held) {
-			pm_runtime_mark_last_busy(a->drm.dev);
-			pm_runtime_put_autosuspend(a->drm.dev);
-		}
-		if (sync_file)
-			fput(sync_file->file);
-		dma_fence_set_error(&job->fence, ret);
-		dma_fence_signal(&job->fence);
-		dma_fence_put(&job->fence);
-		return ret;
+		goto fail;
 	}
 
 	if (out_fence)
@@ -1304,6 +1337,14 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	}
 	up_read(&f->sync_rwsem);
 	return 0;
+
+fail:
+	if (sync_file)
+		fput(sync_file->file);
+	dma_fence_set_error(&job->fence, ret);
+	dma_fence_signal(&job->fence);
+	dma_fence_put(&job->fence);
+	return ret;
 }
 
 static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,

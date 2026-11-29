@@ -2796,11 +2796,32 @@ static void program_sleep_replay_preserves_exported_surface_test(struct kunit *t
 	ane_h16_session_flush_exports(&f->s);
 }
 
+/* An O_NONBLOCK session entry run from another task. */
+struct prog_nonblock_enter {
+	struct ane_h16_session *s;
+	struct completion done;
+	int ret;
+};
+
+static int prog_nonblock_enter_thread(void *data)
+{
+	struct prog_nonblock_enter *e = data;
+
+	e->ret = ane_h16_session_enter(e->s, true);
+	if (!e->ret)
+		mutex_unlock(e->s->lock);
+	complete(&e->done);
+	return 0;
+}
+
 /* Requests during the cycle wait at the gate; O_NONBLOCK gets -EAGAIN. */
 static void program_sleep_nonblock_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
 	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct prog_nonblock_enter *e;
+	struct task_struct *thread;
+	unsigned long waited;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_NOT_NULL(test, lock);
@@ -2810,7 +2831,26 @@ static void program_sleep_nonblock_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_session_enter(&f->s, true), -EAGAIN);
 	ane_h16_session_sleep(&f->s, false);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_enter(&f->s, true), 0);
+	/*
+	 * With the lock held (as a sleep holds it across gate release), an
+	 * O_NONBLOCK entry from another task fails at once.
+	 */
+	e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->s = &f->s;
+	init_completion(&e->done);
+	thread = kthread_run(prog_nonblock_enter_thread, e, "ane-prog-test-enter");
+	if (IS_ERR(thread)) {
+		mutex_unlock(lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&e->done, HZ * 2);
 	mutex_unlock(lock);
+	if (!waited)
+		wait_for_completion(&e->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, e->ret, -EAGAIN);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_enter(&f->s, false), 0);
 	mutex_unlock(lock);
 }

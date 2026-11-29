@@ -4,7 +4,9 @@
  * through its own file operations, as /dev/accel/accelN does.
  */
 #include <kunit/test.h>
+#include <linux/completion.h>
 #include <linux/fs.h>
+#include <linux/kthread.h>
 #include <linux/mman.h>
 #include <linux/module.h>
 
@@ -791,6 +793,186 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 	dma_fence_put(out4);
 }
 
+struct ane_h16_test_waker {
+	struct ane_h16_session *s;
+	struct task_struct *caller;
+	struct task_struct *woken_by;
+	unsigned int wakes;
+};
+
+static int ane_h16_test_wake(void *ctx)
+{
+	struct ane_h16_test_waker *w = ctx;
+
+	WRITE_ONCE(w->woken_by, current);
+	WRITE_ONCE(w->wakes, w->wakes + 1);
+	/* Booted: reopen the session, as the backend's unpark does. */
+	WRITE_ONCE(w->s->parked, false);
+	WRITE_ONCE(w->s->asleep, false);
+	wake_up_all(&w->s->wake);
+	return 0;
+}
+
+static const struct ane_h16_session_ops ane_h16_test_wake_ops = {
+	.map = ane_h16_test_dummy_map,
+	.log = ane_h16_test_dummy_log,
+	.wake = ane_h16_test_wake,
+};
+
+static void ane_h16_test_wake_work_cancel(void *work)
+{
+	cancel_work_sync(work);
+}
+
+/* An O_NONBLOCK fenced submit run from another task. */
+struct ane_h16_test_submitter {
+	struct ane_h16_load_node *n;
+	struct dma_fence *out;
+	struct completion done;
+	int ret;
+};
+
+/*
+ * Release what a submit that should have failed produced anyway, so a
+ * regression fails its expectations instead of leaking a pending job.
+ */
+static void ane_h16_test_drop(struct ane_h16_load_node *n, struct dma_fence **out,
+			      struct sync_file **sf)
+{
+	if (*out) {
+		dma_fence_wait_timeout(*out, false, HZ * 2);
+		dma_fence_put(*out);
+		*out = NULL;
+	}
+	if (sf && *sf) {
+		fput((*sf)->file);
+		*sf = NULL;
+	}
+	flush_workqueue(n->a.sync_wq);
+}
+
+static int ane_h16_test_submit_thread(void *data)
+{
+	struct ane_h16_test_submitter *t = data;
+
+	t->ret = ane_h16_exec_sync_submit(&t->n->a, &t->n->f, 2, true, NULL, &t->out, NULL);
+	complete(&t->done);
+	return 0;
+}
+
+/*
+ * Fenced EXEC_SYNC on a parked engine. A request the file cannot run fails
+ * with -EINVAL before entering, so it never wakes the engine, blocking or
+ * not. A valid O_NONBLOCK request fails with -EAGAIN without waking the
+ * engine itself, creates no out-fence and leaves nothing in flight; the wake
+ * runs asynchronously from wake_work, so a retry can succeed.
+ */
+static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_test_waker w = { .s = &n->s, .caller = current };
+	struct ane_h16_test_submitter *sub;
+	struct sync_file *sf = NULL;
+	struct dma_fence *out = NULL;
+	struct task_struct *thread;
+	unsigned long waited;
+	void *in_cpu, *out_cpu;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+	n->s.ops = &ane_h16_test_wake_ops;
+	n->s.ctx = &w;
+	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-sync", 0);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+							n->a.sync_wq), 0);
+	INIT_WORK(&n->a.wake_work, ane_h16_wake_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wake_work_cancel,
+							&n->a.wake_work), 0);
+	WRITE_ONCE(n->a.wake_work_ready, true);
+	/*
+	 * Quarantined throughout, so a job that is admitted (wrongly, or by the
+	 * final retry) never runs the mock engine: its out-fence signals -EIO.
+	 */
+	n->s.quarantined = true;
+	n->s.asleep = true;
+	n->s.parked = true;
+
+	/* Mismatched count: refused before entry, blocking or not. */
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, false, NULL, &out, NULL),
+			-EINVAL);
+	ane_h16_test_drop(n, &out, NULL);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, true, NULL, &out, NULL),
+			-EINVAL);
+	ane_h16_test_drop(n, &out, NULL);
+	/* No program: likewise. */
+	n->f.program = NULL;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, NULL, &out, NULL),
+			-EINVAL);
+	ane_h16_test_drop(n, &out, NULL);
+	n->f.program = &n->p;
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w.wakes), 0U);
+	/* Parked again, in case a regression woke it above. */
+	n->s.asleep = true;
+	n->s.parked = true;
+
+	/* Valid O_NONBLOCK request: -EAGAIN, no fence or sync_file, nothing in flight. */
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, true, NULL, &out, &sf),
+			-EAGAIN);
+	KUNIT_EXPECT_NULL(test, out);
+	KUNIT_EXPECT_NULL(test, sf);
+	ane_h16_test_drop(n, &out, &sf);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&n->f.sync_jobs));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, rwsem_is_locked(&n->f.sync_rwsem));
+
+	/* The wake ran from wake_work, never in the submitting task. */
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w.wakes), 1U);
+	KUNIT_EXPECT_PTR_NE(test, READ_ONCE(w.woken_by), w.caller);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
+
+	/*
+	 * Another request on this file holds f->lock (a blocking one may hold it
+	 * across a synchronous wake): an O_NONBLOCK submit from another task
+	 * returns -EAGAIN without waiting for it.
+	 */
+	sub = kunit_kzalloc(test, sizeof(*sub), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sub);
+	sub->n = n;
+	init_completion(&sub->done);
+	mutex_lock(&n->f.lock);
+	thread = kthread_run(ane_h16_test_submit_thread, sub, "ane-h16-test-submit");
+	if (IS_ERR(thread)) {
+		mutex_unlock(&n->f.lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&sub->done, HZ * 2);
+	mutex_unlock(&n->f.lock);
+	if (!waited)
+		wait_for_completion(&sub->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, sub->ret, -EAGAIN);
+	KUNIT_EXPECT_NULL(test, sub->out);
+	ane_h16_test_drop(n, &sub->out, NULL);
+	KUNIT_EXPECT_FALSE(test, rwsem_is_locked(&n->f.sync_rwsem));
+
+	/* Once awake, the retry is admitted and reaches the worker. */
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, true, NULL, &out, NULL),
+			0);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out, false, HZ * 2), 0L);
+	KUNIT_EXPECT_EQ(test, out->error, -EIO);
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), 0U);
+	dma_fence_put(out);
+	n->s.quarantined = false;
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -803,6 +985,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_dmabuf_sgt_lifetime_test),
 	KUNIT_CASE(ane_h16_exec_sync_uapi_test),
 	KUNIT_CASE(ane_h16_exec_sync_fence_test),
+	KUNIT_CASE(ane_h16_exec_sync_parked_nonblock_test),
 	{}
 };
 

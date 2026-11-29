@@ -2338,12 +2338,15 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 
 	/*
 	 * O_NONBLOCK never invokes synchronous wake or waits for sleep/park
-	 * transitions; verify both flags under s->lock before admitting.
+	 * transitions; verify both flags under s->lock before admitting. Only
+	 * try the lock: a sleep or runtime park holds it while the firmware
+	 * releases gating.
 	 */
 	if (nonblock) {
 		if (READ_ONCE(s->asleep) || READ_ONCE(s->parked))
 			return -EAGAIN;
-		mutex_lock(s->lock);
+		if (!mutex_trylock(s->lock))
+			return -EAGAIN;
 		if (!s->asleep && !s->parked)
 			return 0;
 		mutex_unlock(s->lock);
