@@ -1651,33 +1651,6 @@ static void apple_pcie_tunnel_link_up(struct apple_pcie *pcie)
 							  PCIEC_RP_DEVCTL)));
 }
 
-/*
- * A tunnel root port leaves reset with a 128-byte Max Payload Size, and the
- * PCI core sets each device below it to its upstream bridge's value, so a
- * whole tunnelled hierarchy runs 128-byte TLPs although every hop supports
- * more. Start the root port at its own maximum before the scan: when the
- * first device below it is added, pci_configure_mps() lowers the root port
- * to that device's maximum, and every hop further down follows.
- */
-static void apple_pcie_tunnel_root_mps(struct apple_pcie *pcie)
-{
-	void __iomem *rp = pcie->cfg->win;
-	u32 cap, ctl;
-
-	cap = FIELD_GET(PCI_EXP_DEVCAP_PAYLOAD,
-			apple_pcie_tunnel_readl(rp, PCIEC_RP_DEVCAP));
-	/* Device Status shares the dword: write its RW1C bits as zero. */
-	ctl = apple_pcie_tunnel_readl(rp, PCIEC_RP_DEVCTL) & 0xffff;
-	if (FIELD_GET(PCI_EXP_DEVCTL_PAYLOAD, ctl) >= cap)
-		return;
-	ctl &= ~PCI_EXP_DEVCTL_PAYLOAD;
-	ctl |= FIELD_PREP(PCI_EXP_DEVCTL_PAYLOAD, cap);
-	apple_pcie_tunnel_writel(rp, ctl, PCIEC_RP_DEVCTL);
-	if (pcie->hw->mps_timers)
-		apple_pcie_update_mps_timers(pcie, cap);
-	dev_dbg(pcie->dev, "tunnel root port Max Payload Size %u\n", 128 << cap);
-}
-
 /* Call before scanning the bus behind a tunnel; elapsed time counts. */
 static void apple_pcie_tunnel_wait_ready(struct apple_pcie *pcie)
 {
@@ -4074,8 +4047,6 @@ static int apple_pcie_init(struct pci_config_window *cfg)
 
 	/* The bus scan follows this callback. */
 	apple_pcie_tunnel_wait_ready(pcie);
-	if (pcie->hw->tunneled)
-		apple_pcie_tunnel_root_mps(pcie);
 
 	return 0;
 }
@@ -5909,6 +5880,15 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 
 	if (pcie->hw->adopt_link)
 		bridge->no_reassign_bus = true;
+	/*
+	 * A tunnel root port leaves reset with a 128-byte MPS and every device
+	 * behind it would copy that. Tunnelled devices do DMA to memory, not
+	 * peer to peer, so let each hop run the largest payload it and its
+	 * upstream port support; the T6050 root port's link timers follow its
+	 * MPS (apple_pcie_config_write()).
+	 */
+	if (pcie->hw->tunneled)
+		bridge->mps_performance = true;
 
 	ret = pci_host_common_init(pdev, bridge, &apple_pcie_cfg_ecam_ops);
 	if (!ret && pcie->hw->adopt_link)
