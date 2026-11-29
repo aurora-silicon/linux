@@ -171,6 +171,16 @@ fn main() {
 '''
 
 
+# Each drops part of the gate; the run must then fail.
+MUTATIONS = {
+    # Only a bound owner's kill holds the pool: a detached queue (its owner exited) is released.
+    'bound-only': ('            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n', ''),
+    # No kill holds the pool.
+    'no-gate': ('            && !self.context().is_some_and(|context| context.kill_unfinished())\n'
+                '            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n', ''),
+}
+
+
 def source_rules():
     """Every ContextKill publication marks its context's kill published."""
     control = (ROOT / 'runtime/compute_exit.rs').read_text()
@@ -187,9 +197,14 @@ def source_rules():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
-    ap.parse_args()
+    ap.add_argument('--mutation', choices=sorted(MUTATIONS))
+    args = ap.parse_args()
     source_rules()
     code = fixture()
+    if args.mutation:
+        old, new = MUTATIONS[args.mutation]
+        assert code.count(old) == 1, old
+        code = code.replace(old, new)
     with tempfile.TemporaryDirectory(prefix='g17-kill-vacate-') as tmp:
         path = Path(tmp) / 'vacate.rs'
         path.write_text(code)

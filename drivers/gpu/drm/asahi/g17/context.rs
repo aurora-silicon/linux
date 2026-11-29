@@ -199,6 +199,23 @@ pub(crate) struct FirmwarePages {
     /// The queue record still names the context's execution identity and QoS ID.
     _hold: Arc<mmu::ContextHold>,
     _qos: Arc<QosLease>,
+    /// The context's [`Context::kill_published`] flag, so that a queue it was detached from still
+    /// sees a kill of it that the firmware has not finished ([`Self::kill_unfinished`]).
+    kill_published: Arc<AtomicBool>,
+}
+
+impl FirmwarePages {
+    /// As [`Context::kill_unfinished`], for the context these pages belong to.
+    pub(crate) fn kill_unfinished(&self) -> bool {
+        kill_unfinished(&self.kill_published, &self._scheduler)
+    }
+}
+
+/// A kill was published (`published`) and the firmware has not finished it: the scheduler page
+/// (`page`) does not show it killed. An unreadable page counts as not finished.
+fn kill_unfinished(published: &AtomicBool, page: &SchedulerStorage) -> bool {
+    published.load(Ordering::Acquire)
+        && !super::queue::compute::exit::State::read_page(page).is_ok_and(|state| state.killed != 0)
 }
 
 pub(crate) struct Context {
@@ -212,8 +229,9 @@ pub(crate) struct Context {
     scheduler_generation: u32,
     published: AtomicBool,
     /// A kill of this context was published, through a compute queue or on its render pairs'
-    /// behalf. A context is killed at most once.
-    kill_published: AtomicBool,
+    /// behalf. A context is killed at most once. Shared with the [`FirmwarePages`] a queue keeps
+    /// after its owner exited.
+    kill_published: Arc<AtomicBool>,
     /// The host's recovery generation when it first saw the kill of this context done (its
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
@@ -365,6 +383,7 @@ impl Context {
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
             Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+        let kill_published = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,
@@ -373,7 +392,7 @@ impl Context {
             scheduler,
             scheduler_generation,
             published: AtomicBool::new(false),
-            kill_published: AtomicBool::new(false),
+            kill_published,
             kill_seen: AtomicU64::new(u64::MAX),
             closed_generation: AtomicU64::new(u64::MAX),
             closed_for_open_client: AtomicBool::new(false),
@@ -527,6 +546,7 @@ impl Context {
             _work: self.work.clone(),
             _hold: self.hold.clone(),
             _qos: self.qos.clone(),
+            kill_published: self.kill_published.clone(),
         }
     }
     /// Called once the firmware consumed this context's scheduler release. If its work list
@@ -594,6 +614,14 @@ impl Context {
     /// A kill of this context was published.
     pub(crate) fn kill_published(&self) -> bool {
         self.kill_published.load(Ordering::Acquire)
+    }
+
+    /// A kill of this context was published and the firmware has not finished it yet (its
+    /// scheduler page does not show it killed). The firmware handles a kill after its
+    /// publication and walks the context's queues meanwhile, so none of them may have its pool
+    /// released before then (`compute::Queue::vacate_candidate`).
+    pub(crate) fn kill_unfinished(&self) -> bool {
+        kill_unfinished(&self.kill_published, &self.scheduler)
     }
 
     /// This context's queue closed at the host's recovery `generation`, under the device mutex:

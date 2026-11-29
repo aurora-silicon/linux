@@ -2209,11 +2209,20 @@ impl Queue {
         })
     }
     /// An idle retained queue whose USC backing may be given back.
+    ///
+    /// Never while the context this queue's record names has a kill published that the firmware
+    /// has not finished, whether its owner is still bound or exited and left only its pages. The
+    /// firmware handles a kill after its publication and walks the context's queues meanwhile;
+    /// an idle one is no exit candidate, so no kill marks it. When its FreeListRelease went out
+    /// within about 2 ms of the kill, the M4 Pro firmware crashed in agx_scheduler handling the
+    /// kill (2026-11-29 and the earlier crashes on that path).
     pub(crate) fn vacate_candidate(&self) -> bool {
         self.pool_phase == PoolPhase::Populated
             && self.pool.populated()
             && (self.reusable() || self.recycled_pending())
             && !self.source_hint.has_readers(&self.source_readers)
+            && !self.context().is_some_and(|context| context.kill_unfinished())
+            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())
     }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {

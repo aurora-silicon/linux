@@ -330,8 +330,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('queue-under-lock', 'binding-under-lock', 'drain-under-lock',
                                    'drain-local-on-eagain', 'finish-stops-at-error',
                                    'early-return-skips-finish', 'overwrite-full'), []),
-    # Red until no compute pool release goes out while its context's kill is unacknowledged: then PASS.
-    'g17-kill-vacate-tests.py': [([], KILL)],
+    'g17-kill-vacate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('bound-only', 'no-gate'), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',

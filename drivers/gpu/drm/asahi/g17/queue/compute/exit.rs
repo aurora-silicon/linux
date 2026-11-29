@@ -29,7 +29,12 @@ pub(crate) struct State {
 }
 impl State {
     pub(crate) fn read(context: &Context) -> Result<Self> {
-        let words = context.scheduler_owner().read_words::<14>(0)?;
+        Self::read_page(&context.scheduler_owner())
+    }
+    /// As [`Self::read`], from a context's scheduler page itself: a queue whose owner exited
+    /// keeps only the page (`context::FirmwarePages`).
+    pub(crate) fn read_page(page: &crate::g17::context::SchedulerStorage) -> Result<Self> {
+        let words = page.read_words::<14>(0)?;
         let mut bytes = [0u8; 0x38];
         for (destination, word) in bytes.chunks_exact_mut(4).zip(words) {
             destination.copy_from_slice(&word.to_le_bytes());

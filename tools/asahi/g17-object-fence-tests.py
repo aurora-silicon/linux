@@ -783,6 +783,7 @@ pub mod now {
             scheduler: Arc<SchedulerStorage>,
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
+            kill_published: Arc<core::sync::atomic::AtomicBool>,
             /// The work-list head the firmware left.
             head: Cell<[u64; 2]>,
         }
@@ -803,7 +804,7 @@ pub mod now {
             let (id, work_base, work_mark) = (object.id, object.gpu_va(), object.return_mark());
             let context = Arc::new(Context {
                 work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
-                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease),
+                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease), kill_published: Arc::new(core::sync::atomic::AtomicBool::new(false)),
                 head: Cell::new([0, work_base + (UAT_PGSZ + 0x400) as u64]),
             });
             (context, id)
