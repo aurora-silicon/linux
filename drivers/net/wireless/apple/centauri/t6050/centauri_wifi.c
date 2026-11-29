@@ -166,7 +166,11 @@ static const u32 cipher_suites[] = {
 	 * Only as the group cipher of a WPA/WPA2 mixed-mode network (group
 	 * TKIP, pairwise CCMP): connect refuses TKIP as a pairwise cipher. The
 	 * firmware runs the 4-way handshake and installs every key itself;
-	 * there is no add_key here.
+	 * there is no add_key here. The driver reports no Michael MIC
+	 * failures, so TKIP countermeasures, if any, are the firmware's.
+	 * A WPA2-Personal join with a TKIP group and MFPC set in the
+	 * station's element (a WPA2/WPA3 transition network that kept TKIP
+	 * for old clients) is accepted on purpose; SAE never takes TKIP.
 	 */
 	WLAN_CIPHER_SUITE_TKIP,
 };
@@ -1590,6 +1594,14 @@ static int select_rsn(const u8 *body, size_t size, u32 akm, u8 *selected)
 	    get_unaligned_le16(body + 6) != 1 ||
 	    get_unaligned_be32(body + 8) != WLAN_CIPHER_SUITE_CCMP)
 		return -EOPNOTSUPP;
+	/*
+	 * The firmware associates with this element, so its group cipher is
+	 * the one joined with whatever the connect parameters said: SAE only
+	 * with a CCMP group.
+	 */
+	if (akm == WLAN_AKM_SUITE_SAE &&
+	    get_unaligned_be32(body + 2) != WLAN_CIPHER_SUITE_CCMP)
+		return -EOPNOTSUPP;
 	/* A PMKID names a PMKSA of the AKM the client chose, not of another. */
 	if (!rsn_lists_akm(body, size, akm) && tail + 4 <= size &&
 	    get_unaligned_le16(body + tail + 2))
@@ -1830,6 +1842,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	payload[0x46] = sae ? CONNECT_AUTH_SAE : CONNECT_AUTH_OPEN;
 	payload[0x47] = sae ? CONNECT_AKM_SAE : CONNECT_AKM_PSK;
 
+	/* 0x48: the pairwise cipher, CCMP (suite type 4). */
 	put_unaligned_le16(4, payload + 0x48);
 	if (!sae) {
 		put_unaligned_le16(32, payload + 0x4a);
