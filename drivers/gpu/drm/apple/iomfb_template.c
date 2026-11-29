@@ -541,7 +541,7 @@ static bool __maybe_unused DCP_FW_NAME(dcp_fw27_keep_panel_mode)(struct apple_dc
 
 	if (policy == 0 || !dcp->main_display || !dcp_has_panel(dcp))
 		return false;
-	return policy > 0 || READ_ONCE(dcp->nr_modes) == 1;
+	return policy > 0 || dcp_nr_timings(dcp) == 1;
 #else
 	return false;
 #endif
@@ -1514,8 +1514,7 @@ static u64 dcpep_cb_get_frequency(struct apple_dcp *dcp)
 	return clk_get_rate(dcp->clk);
 }
 
-#if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0) && !DCP_FW_H17(DCP_FW_VER) && \
-	!DCP_FW_DESKTOP_26(DCP_FW_VER)
+#if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0) && !DCP_FW_DESKTOP_26(DCP_FW_VER)
 /* The DVA that map_reg hands out for display register range @index. */
 static dma_addr_t dcpep_map_reg_dva(struct apple_dcp *dcp, u32 index,
 				    struct resource *rsrc)
@@ -1562,6 +1561,17 @@ static struct DCP_FW_NAME(dcp_map_reg_resp) dcpep_cb_map_reg(struct apple_dcp *d
 		 */
 		dma_addr_t dva = dcp->fw_compat == DCP_FIRMWARE_V_27_0 ?
 			dcp->disp_firmware_base[req->index] : rsrc->start;
+
+		/* Where firmware 27 goes through its DART: mapped there, once. */
+		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hw.map_reg_dart) {
+			if (!dcp->map_reg_dva[req->index]) {
+				dva = dcpep_map_reg_dva(dcp, req->index, rsrc);
+				if (WARN_ON(dva == DMA_MAPPING_ERROR))
+					return (struct DCP_FW_NAME(dcp_map_reg_resp)) { .ret = 1 };
+				dcp->map_reg_dva[req->index] = dva;
+			}
+			dva = dcp->map_reg_dva[req->index];
+		}
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
 		/*
 		 * The desktop 26.x firmware takes the register windows'
@@ -4110,7 +4120,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * single fixed timing it advertises, already matched above.
 	 */
 	if (dcp_has_panel(dcp) && dcp->main_display &&
-	    READ_ONCE(dcp->nr_modes) == 1 && !mode->vrr) {
+	    dcp_nr_timings(dcp) == 1 && !mode->vrr) {
 		dcp->desktop->mode_live = true;
 		return 0;
 	}
@@ -4437,7 +4447,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
 		dev_info(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
-			 READ_ONCE(dcp->nr_modes));
+			 dcp_nr_timings(dcp));
 		complete_set_digital_out_mode(dcp, NULL, cookie);
 	} else
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -4585,6 +4595,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
 	int plane_idx, l;
 	int has_surface = 0;
+	u32 notch_y;
 
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
 	bool update_brightness;
@@ -4631,9 +4642,11 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		l = apl_plane->iomfb_surf;
 		req->swap.swap_enabled |= BIT(l);
 
-		if (!new_state->fb || !new_state->visible) {
+		if (!new_state->fb || !new_state->visible)
 			continue;
-		}
+		/* Never submit a surface with no translation in the scanout DART. */
+		if (dcp_fb_mirror(dcp, new_state->fb))
+			continue;
 		req->surf_null[l] = false;
 		has_surface = 1;
 
@@ -4644,8 +4657,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.surf_ids[apl_plane->iomfb_surf] = plane->base.id;
 #endif
 
-		if (dcp->notch_height > 0)
-			req->swap.dst_rect[l].y += dcp->notch_height;
+		/* A notch-free mode is scanned out below the notch rows. */
+		notch_y = dcp_notch_offset(&crtc_state->mode,
+					   READ_ONCE(dcp->notch_panel_rows),
+					   dcp->notch_rows);
+		WRITE_ONCE(dcp->notch_scanout_y, notch_y);
+		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
 		req->surf_iova[l] = apple_state->iova;
 		req->surf[l].base = apple_state->surf;
