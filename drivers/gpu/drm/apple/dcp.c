@@ -13573,7 +13573,7 @@ static int dcp_platform_suspend(struct device *dev)
 		dcp_hdmi_suspend(dcp);
 	}
 	/* The converter draws power through a suspend-to-RAM; macOS has it off. */
-	if (dcp->dp2hdmi_pwren && pm_suspend_via_firmware()) {
+	if (dcp->hw.sleep_dp2hdmi_off && dcp->dp2hdmi_pwren && pm_suspend_via_firmware()) {
 		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 		dcp->dp2hdmi_sleep_off = true;
 	}
@@ -13944,6 +13944,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 	.num_dptx_ports = 2,
 };
 
+/* T6000's external DCP: as the generic one, with its HDMI converter off through a suspend-to-RAM */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
+	.num_dptx_ports = 2,
+	.sleep_dp2hdmi_off = true,
+};
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132 = {
 	.adopt_live_session = true,
@@ -14059,6 +14065,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6050-dcp", .data = &apple_dcp_hw_t6050 },
 	{ .compatible = "apple,t6050-dcpext", .data = &apple_dcp_hw_t6050_dcpext },
 	{ .compatible = "apple,t6000-dcp", .data = &apple_dcp_hw_t6000,  },
+	{ .compatible = "apple,t6000-dcpext", .data = &apple_dcp_hw_t6000_dcpext, },
 	{ .compatible = "apple,t6020-dcp", .data = &apple_dcp_hw_t6020,  },
 	{ .compatible = "apple,t6020-dcpext", .data = &apple_dcp_hw_t6020_dcpext, },
 	{ .compatible = "apple,t8103-dcp", .data = &apple_dcp_hw_t8103,  },
