@@ -10470,6 +10470,19 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 			on, READ_ONCE(dcp->s2r_active));
 
 	guard(mutex)(&dcp->s2r_dart_lock);
+
+	/*
+	 * With no display at start (no HPD: the J575c's internal DCP drives no
+	 * panel) the firmware takes its pipe down itself, before the start is
+	 * done, and Linux never powers it on. A sleep then has no power-off to
+	 * ask for: a second set_power_state(0) gets no D572.
+	 */
+	if (!dcp_desktop_external(dcp) && !dcp_has_panel(dcp) && !on &&
+	    !READ_ONCE(dcp->s2r_active) && !dcp->active) {
+		dev_dbg(dcp->dev, "display pipe off since start-up\n");
+		WRITE_ONCE(dcp->pipe_off, true);
+	}
+
 	if (!READ_ONCE(dcp->s2r_active))
 		return;
 
