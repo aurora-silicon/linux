@@ -794,7 +794,7 @@ impl File {
         let gpu = &reg_data.gpu;
         let file_id = file.inner().id;
         let vm = gpu
-            .new_vm_for_file(kernel_range.clone(), file_id)?
+            .new_vm_for_file(kernel_range.clone(), file_id, &file.inner().mem)?
             .with_memory_client(file.inner().mem.clone());
         // G16 registers a retained backend owner before returning this VM. Any later
         // allocation can fail before file::Vm exists to run its normal close path.
@@ -1247,7 +1247,7 @@ impl File {
                 entry.kernel_range.clone(),
             )
         };
-        let mut batch = mmu::PreparedUserBindBatch::new(count)?;
+        let mut batch = mmu::PreparedUserBindBatch::new(&vm, count)?;
         let mut unmaps = 0;
         // A fresh reader per declared stride also skips extension bytes in longer records.
         for bytes in bytes.chunks_exact(stride) {
@@ -1315,7 +1315,6 @@ impl File {
         }
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
-        vm.bo_deferred_cleanup();
         Ok(0)
     }
 
