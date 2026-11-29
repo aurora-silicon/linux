@@ -44,15 +44,18 @@ typedef uint8_t u8; typedef uint32_t __le32;
 #define WLAN_REASON_DEAUTH_LEAVING 3
 #define WLAN_STATUS_AUTH_TIMEOUT 16
 #define BRCMF_C_DISASSOC 52
+enum { BRCMF_C_GET_PM = 85, BRCMF_C_DOWN = 3, BRCMF_C_UP = 2, BRCMF_C_SET_PM = 86 };
+typedef uint32_t u32;
 #define BRCMF_JOIN_CANCEL_TIMEOUT 1000
 enum { BRCMF_VIF_STATUS_READY, BRCMF_VIF_STATUS_CONNECTING, BRCMF_VIF_STATUS_CONNECTED,
        BRCMF_VIF_STATUS_EAP_SUCCESS, BRCMF_VIF_STATUS_ASSOC_SUCCESS };
 struct completion { bool done; };
 struct brcmf_cfg80211_profile { u8 bssid[ETH_ALEN]; };
 struct brcmf_cfg80211_vif { unsigned long sme_state; struct brcmf_cfg80211_profile profile;
- struct completion join_cancel_done; bool join_canceling; };
+ struct completion join_cancel_done; bool join_canceling, join_reset; };
+struct brcmf_pub { int unused; };
 struct net_device { int unused; };
-struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct net_device *ndev; };
+struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct net_device *ndev; struct brcmf_pub *drvr; };
 struct brcmf_scb_val_le { __le32 val; u8 ea[ETH_ALEN]; };
 struct cfg80211_connect_resp_params { int status; };
 static bool test_bit(int i, unsigned long *p) { return *p & BIT(i); }
@@ -64,7 +67,7 @@ static void reinit_completion(struct completion *c) { c->done = false; }
 /* Scripted firmware: what the event path does while the DISASSOC is outstanding. */
 enum fw { FW_TERMINAL, FW_SILENT, FW_ENDED_NORMALLY, FW_CONNECTED_NORMALLY };
 static enum fw fw;
-static unsigned disassocs, connect_failures;
+static unsigned disassocs, connect_failures, resets, queued;
 static struct brcmf_if *cur;
 static int brcmf_fil_cmd_data_set(struct brcmf_if *ifp, int cmd, void *d, int len)
 {
@@ -84,6 +87,20 @@ static int brcmf_fil_cmd_data_set(struct brcmf_if *ifp, int cmd, void *d, int le
  }
  return 0;
 }
+/* Station reset: DOWN ends the firmware join. */
+static unsigned pm_now = 2;
+static int brcmf_fil_cmd_int_get(struct brcmf_if *ifp, int cmd, u32 *v)
+{ (void)ifp; assert(cmd == BRCMF_C_GET_PM); *v = pm_now; return 0; }
+static int brcmf_fil_cmd_int_set(struct brcmf_if *ifp, int cmd, u32 v)
+{
+ /* Old-join events are ignored throughout the reset. */
+ assert(ifp->vif->join_canceling);
+ if (cmd == BRCMF_C_DOWN) resets++;
+ if (cmd == BRCMF_C_SET_PM) assert(v == pm_now);
+ return 0;
+}
+/* Firmware events still queued for the event worker (a late event of the old join). */
+static bool brcmf_fweh_idle(struct brcmf_pub *d) { (void)d; return !queued; }
 static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
 { (void)t; return c->done; }
 static void cfg80211_connect_done(struct net_device *n, struct cfg80211_connect_resp_params *r, int g)
@@ -93,11 +110,12 @@ static void cfg80211_connect_done(struct net_device *n, struct cfg80211_connect_
 MAIN = r'''
 static struct brcmf_cfg80211_vif vif;
 static struct net_device nd;
-static struct brcmf_if ifp = { &vif, &nd };
+static struct brcmf_pub pub;
+static struct brcmf_if ifp = { &vif, &nd, &pub };
 static void reset(unsigned long state, bool canceling)
 {
  memset(&vif, 0, sizeof(vif)); vif.sme_state = state | BIT(BRCMF_VIF_STATUS_READY);
- vif.join_canceling = canceling; disassocs = connect_failures = 0;
+ vif.join_canceling = canceling; disassocs = connect_failures = resets = queued = 0;
 }
 #define CONNECTING BIT(BRCMF_VIF_STATUS_CONNECTING)
 int main(void)
@@ -128,9 +146,18 @@ int main(void)
  assert(brcmf_cancel_pending_join(&ifp) == -EBUSY);
  assert(vif.join_canceling && connect_failures == 1 && disassocs == 1);
  assert(!test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif.sme_state));
- /* The next connect cancels again; still silent: the join is taken as gone, not a permanent -EBUSY. */
+ /* The next connect cancels again; still silent: the station is reset, the flag kept, still refused. */
+ assert(brcmf_cancel_pending_join(&ifp) == -EBUSY);
+ assert(vif.join_canceling && vif.join_reset && disassocs == 2 && resets == 1 && connect_failures == 1);
+ /* A late old-join event is still queued: no replacement yet, and no further firmware commands. */
+ queued = 1;
+ assert(brcmf_cancel_pending_join(&ifp) == -EBUSY);
+ assert(vif.join_canceling && vif.join_reset && disassocs == 2 && resets == 1);
+ /* The queue drained (the event was ignored under the flag): the replacement is admitted. */
+ queued = 0;
  assert(brcmf_cancel_pending_join(&ifp) == 0);
- assert(!vif.join_canceling && disassocs == 2 && connect_failures == 1);
+ assert(!vif.join_canceling && !vif.join_reset && disassocs == 2 && resets == 1);
+ assert(!test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif.sme_state));
  cases++;
  /* A retry that gets the terminal event also ends the cancel. */
  reset(0, true); fw = FW_TERMINAL;
@@ -147,11 +174,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutation', choices=['no-recheck', 'skip-retry-disassoc', 'retry-wedge',
-                                              'no-barrier-arm'])
+                                              'no-barrier-arm', 'admit-unfenced', 'no-reset'])
     args = parser.parse_args()
     source = CFG.read_text()
     body = ''.join(function(source, name) for name in
-                   ('brcmf_join_canceling', 'brcmf_set_join_canceling', 'brcmf_cancel_pending_join'))
+                   ('brcmf_join_canceling', 'brcmf_set_join_canceling', 'brcmf_station_reset',
+                    'brcmf_cancel_pending_join'))
     if args.mutation == 'no-recheck':
         # The timeout path no longer sees a join that ended through the normal path.
         body = body.replace('if (!retry &&\n\t\t    !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))\n\t\t\tgoto ended;\n', '')
@@ -166,6 +194,13 @@ def main():
     elif args.mutation == 'no-barrier-arm':
         # Cancel even when the join already ended before the flag was armed.
         body = body.replace('\tif (!retry && !test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))\n\t\tgoto ended;\n', '')
+    elif args.mutation == 'admit-unfenced':
+        # Admit after the reset without waiting for queued events.
+        body = body.replace('\t\tif (!brcmf_fweh_idle(ifp->drvr))\n\t\t\treturn -EBUSY;\n', '')
+    elif args.mutation == 'no-reset':
+        # The d3b50118 behaviour: a second silent cancel admits at once.
+        body = body.replace('\t\tif (!brcmf_station_reset(ifp))\n\t\t\tvif->join_reset = true;\n\t\treturn -EBUSY;\n',
+                            '\t\tgoto cancelled;\n')
     code = PREFIX + body + MAIN
 
     def run(out):
