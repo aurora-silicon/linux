@@ -267,7 +267,7 @@ static int __init hibernation_platform_report(void)
 			"coprocessor firmware state is not restored from an image");
 	return 0;
 }
-late_initcall(hibernation_platform_report);
+late_initcall_sync(hibernation_platform_report);
 
 /**
  * hibernation_set_ops - Set the global hibernate operations.
