@@ -106,20 +106,24 @@ pub(crate) struct DescriptorRing {
 }
 
 impl DescriptorRing {
-    /// Keep compute descriptors uncached while retaining their VA and fence in
-    /// the pool: M5 common firmware clears the descriptor's accounting counter
-    /// at `+0xfac`, and the host rewrites each slot every 32 kicks, so a
-    /// firmware-cached mapping carries the same dirty-line writeback hazard.
-    /// The hardware reads the same pages through an uncached canonical low
-    /// alias; on M5 the kernel mapping, in the upper half every execution
-    /// context includes, is firmware-only.
+    /// Both firmware and host write compute descriptors: the firmware updates
+    /// an accounting word near the end of each descriptor (`+0xfac` on M5),
+    /// and the host rewrites each slot every 32 kicks. M5 keeps them uncached
+    /// against the dirty-line writeback hazard of linux#3170, while retaining
+    /// their VA and fence in the pool. G17P maps them firmware-cached, as it
+    /// does render descriptors: the host rewrites a slot only after the kick
+    /// that last used it retired (at most `DESCRIPTORS` kicks are in flight),
+    /// by when that kick's accounting store is in memory. The hardware reads
+    /// the same pages through an uncached canonical low alias; on M5 the
+    /// kernel mapping, in the upper half every execution context includes, is
+    /// firmware-only.
     pub(crate) fn new(alloc: &Allocator<'_>, objects: &Arc<Pool>) -> Result<Self> {
         let size = DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
         let object = objects.allocate(
             alloc,
             Family::Descriptor,
             size,
-            0,
+            if alloc.uat.is_m5() { 0 } else { size },
             if alloc.uat.is_m5() { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW },
             CpuMap::WriteCombined,
         )?;
@@ -1401,7 +1405,7 @@ impl Queue {
                     // carries a synthesized envelope.
                     let execution = front.observed.map(|record| record.timestamps);
                     if let Some(ticket) = front.ticket {
-                        crate::g17::recovery::note_retired();
+                        crate::g17::recovery::note_retired(front.published);
                         crate::g17::trace::complete(
                             crate::g17::trace::COMPUTE,
                             ticket.qid,
@@ -2873,8 +2877,8 @@ impl Queue {
         let ordinal = self.ordinal.checked_add(1).ok_or(EOVERFLOW)?;
         let (descriptor_high, descriptor_low) =
             self.graph.descriptor_vas(kick_timestamp.slot() as u8)?;
-        // The kick names the buffers the dispatch writes in an MCache table, as a fragment
-        // kick names its attachments.
+        // The kick names the buffers the dispatch writes in an MCache table, which speeds up
+        // fills. Render kicks name none (`render::Pair::publish`).
         let mcache_writes = if self.graph.mcache && !self.graph.m5 {
             attachments.as_slice()
         } else {
@@ -3027,8 +3031,15 @@ impl Queue {
             common26_tail: board.graph.is_common26(),
             descriptor_va: descriptor_low,
             // M5 Pro's descriptors carry the shared context ordinal as both submit_sequence and
-            // completion_ordinal.
-            submit_sequence: if board.completion_inputs() { u64::from(m5_ordinal) } else { 0 },
+            // completion_ordinal. The J813 forms carry the queue's ordinal one-based, never zero,
+            // for their firmware cross waits (Board::firmware_cross_waits).
+            submit_sequence: if board.completion_inputs() {
+                u64::from(m5_ordinal)
+            } else if board.j813_forms() {
+                u64::from(m5_ordinal) + 1
+            } else {
+                0
+            },
             work_state_va: work_node,
             cdm_end_va: *cdm_end_va, stamp_va: [args.stamp_va, args.aux_stamp_va],
             stamp_value: crate::g17::fw::stamp_value(kick_timestamp.get() as u32), qid: u32::from(qid),
@@ -3080,6 +3091,7 @@ impl Queue {
         };
         let published = host.next_compute_publication()?;
         self.last_published = published;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 packet: packet.clone(),
