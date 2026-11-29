@@ -59,6 +59,8 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
@@ -77,6 +79,7 @@ ASAHI_TESTS = {
     'rtkit-v27-late-tests.py': [(out(), PASS), (out() + ['--consume-committed'], KILL),
                                 (out() + ['--fail-foreign'], KILL)],
     'dcpext26-retrain-tests.py': [([], PASS), (['--negative-control'], KILL)],
+    'dcp-ext-repower-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'dcpext26-lifecycle-tests.py': [([], PASS)],
     'dcpext26-modeset-tests.py': [([], PASS)],
     'dcpext26-parity-tests.py': [([], PASS)],
@@ -105,6 +108,16 @@ ASAHI_TESTS = {
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
+    'legacy-wq-prepub-abort-tests.py': [([], PASS)]
+        + mutations('--mutation', ('old-job-drop-rollback',
+                                   'old-submission-drop-last-submitted',
+                                   'omit-submit-seq-advance',
+                                   'omit-barrier-invalidation',
+                                   'stale-event-info-tail',
+                                   'partial-take-in-run',
+                                   'omit-rebind-tvb-init',
+                                   'late-rebind-latch',
+                                   'record-intra-ioctl-barrier'), []),
     # 11eccbedc3ed writes frames without a transport-wide lock.
     'mtp-tx-frame-tests.py': [(out(), PASS),
                               (out() + ['--old-transport', '11eccbedc3ed'], PASS)],
@@ -146,6 +159,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan'), out()),
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
+    'apple-dart-dispext-window-tests.py': [([], PASS)]
+        + mutations('--mutation', ('single-slice-only', 'allow-second-slice-dva',
+                                   'skip-second-slice-unmap', 'claim-before-alloc'), []),
+    'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.
@@ -260,6 +277,11 @@ ASAHI_TESTS = {
                                    'skip-existing-shared-check',
                                    'partial-publish-before-validate', 'info-in-private-leak',
                                    'premature-free-in-flight'), out()),
+    'g14-v27-2-try-bind-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('blocking-bind', 'no-peer-try-bind', 'fail-when-running',
+                                   'no-retry-arm', 'no-bind-timeout', 'poison-vm-on-timeout',
+                                   'prepare-before-bind', 'keep-waiting-bind-on-withdraw',
+                                   'keep-waiting-bind-across-sleep'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -306,6 +328,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
                                    'open-owed-skipped', 'post-latch-swallowed', 'reserve-fails-pass'), []),
+    'g17-mcache-table-tests.py': [([], PASS)]
+        + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
+                                   'class', 'line-end', 'inline-bound', 'kick-bit'), []),
     'g17-m5-direct-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-pre-recovery-drain', 'direct-debits-published',
                                    'scope-allows-reserve'), []),
@@ -366,6 +391,11 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound',), []),
+    'g17-direct-stage-prefixes-tests.py': [([], PASS)]
+        + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
+                                   'skip-tiling-prefix', 'skip-compute-resolve',
+                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
@@ -378,10 +408,10 @@ ASAHI_TESTS = {
     'g17-growth-gate-tests.py': [([], PASS)],
     'g17-growth-tests.py': [([], PASS)],
     'g17-object-fence-tests.py': [([], PASS)]
-        + mutations('--mutation', ('overrun-work-states', 'unseen-strict', 'retain-not-sticky',
-                                   'node-unmarked', 'no-release', 'm5-cached-nodes',
-                                   'm5-cached-descriptors', 'cached-queue-records',
-                                   'uncached-g17p-nodes'), []),
+        + mutations('--mutation', ('overrun-full-family', 'unmap-uncached', 'reap-early', 'stop-keeps-deferred',
+                                   'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
+                                   'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
+                                   'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
     'g17-owner-release-order-tests.py': [([], PASS)],
     'g17-pool-release-tests.py': [([], PASS)],
     # no-drain-release is the old rule: only a lease ends a slot's quarantine.
@@ -479,6 +509,7 @@ ASAHI_TESTS = {
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
+    't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
@@ -489,6 +520,7 @@ ASAHI_TESTS = {
         + mutations('--mutant', ('refill-count', 'no-retry', 'no-cancel', 'worker-allocation'), out()),
     'tiled-split-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'tunnel-route-tests.py': [(out(), PASS)],
+    'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
 # Rust unit-test files built with `rustc --test`, and shell drivers.
@@ -507,6 +539,8 @@ ASAHI_RUST.append('pmp-alloc-tests.rs')
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
+     ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
@@ -684,6 +718,10 @@ def run_all(args, work):
     print(f'{len(todo) - len(failed)}/{len(todo)} passed in {time.monotonic() - start:.0f}s')
     for label, log in failed:
         text = log.read_text(errors='replace').splitlines()
+        not_ok = [line for line in text if line.startswith('not ok ')]
+        if not_ok:
+            print(f'\n=== {label}: failing TAP cases ({len(not_ok)})')
+            print('\n'.join(not_ok[:40]))
         print(f'\n=== {label}: last lines of {log}')
         print('\n'.join(text[-40:]))
     return failed

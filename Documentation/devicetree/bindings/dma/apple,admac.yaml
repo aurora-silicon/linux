@@ -62,9 +62,13 @@ properties:
       - description:
           A display engine's own ADMAC (ADT "self-actuated"), which
           feeds the engine's DisplayPort/HDMI audio.
-        enum:
-          - apple,t6050-display-admac
-          - apple,t8152-display-admac
+        oneOf:
+          - enum:
+              - apple,t6050-display-admac
+              - apple,t8152-display-admac
+          - items:
+              - const: apple,t8142-display-admac
+              - const: apple,t6050-display-admac
 
   reg:
     maxItems: 1

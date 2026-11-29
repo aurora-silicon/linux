@@ -10,7 +10,7 @@
 mod attribution;
 mod slot;
 mod safety;
-pub(crate) use safety::{note_retired, since_retired};
+pub(crate) use safety::{newest_retired, note_retired, since_retired};
 pub(crate) use attribution::{fault_qids, Record, Sources};
 pub(crate) use attribution::Attribution;
 

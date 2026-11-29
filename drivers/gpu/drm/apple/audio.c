@@ -2054,6 +2054,7 @@ static int dcpaud_bind(struct device *dev)
 	if (!dcp_node || !of_device_is_available(dcp_node)) {
 		of_node_put(dcp_node);
 		dev_info(dev, "No audio support\n");
+		ret = -ENODEV;
 		goto rpm_put;
 	}
 	dcpaud_port_names(dcpaud, dcp_node);
@@ -2061,19 +2062,25 @@ static int dcpaud_bind(struct device *dev)
 	index = of_property_match_string(dev->of_node, "dma-names", "tx");
 	if (index < 0) {
 		dev_err(dev, "No dma-names property\n");
+		of_node_put(dcp_node);
+		ret = index;
 		goto rpm_put;
 	}
 
 	if (of_parse_phandle_with_args(dev->of_node, "dmas", "#dma-cells", index,
 				       &dma_spec) || !dma_spec.np) {
 		dev_err(dev, "Failed to parse dmas property\n");
+		of_node_put(dcp_node);
+		ret = -ENODEV;
 		goto rpm_put;
 	}
 
 	dcp_pdev = of_find_device_by_node(dcp_node);
 	of_node_put(dcp_node);
 	if (!dcp_pdev) {
+		of_node_put(dma_spec.np);
 		dev_info(dev, "No DP/HDMI audio device, dcp not ready\n");
+		ret = -EPROBE_DEFER;
 		goto rpm_put;
 	}
 	dcpaud->dcp_dev = &dcp_pdev->dev;
@@ -2088,6 +2095,7 @@ static int dcpaud_bind(struct device *dev)
 	of_node_put(dma_spec.np);
 	if (!dma_pdev) {
 		dev_info(dev, "No DMA device\n");
+		ret = -EPROBE_DEFER;
 		goto rpm_put;
 	}
 	dcpaud->dma_dev = &dma_pdev->dev;
@@ -2097,7 +2105,11 @@ static int dcpaud_bind(struct device *dev)
 					   DL_FLAG_RPM_ACTIVE |
 					   DL_FLAG_STATELESS);
 
-	/* ignore errors to prevent audio issues affecting the display side */
+	/*
+	 * Component-bound audio ignores errors so audio issues do not fail
+	 * display bring-up; standalone audio propagates them (including
+	 * -EPROBE_DEFER when the display ADMAC has not probed yet).
+	 */
 	ret = dcpaud_init_snd_card(dcpaud);
 
 	if (!ret) {
@@ -2112,12 +2124,15 @@ static int dcpaud_bind(struct device *dev)
 					DCPAUD_ELEMENTS_MAXSIZE);
 		dcpaud_expose_debugfs_blob(dcpaud, "product_attrs", dcpaud->productattrs,
 					DCPAUD_PRODUCTATTRS_MAXSIZE);
+	} else if (dcpaud->standalone && dcpaud->dma_link) {
+		device_link_del(dcpaud->dma_link);
+		dcpaud->dma_link = NULL;
 	}
 
 rpm_put:
 	pm_runtime_put(dev);
 
-	return 0;
+	return dcpaud->standalone ? ret : 0;
 }
 
 static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
@@ -2229,20 +2244,32 @@ static int dcpaud_probe(struct platform_device *pdev)
 	}
 	if (dcp_node && of_device_is_compatible(dcp_node, "apple,t8152-dcp-iboot")) {
 		struct platform_device *dcp_pdev = of_find_device_by_node(dcp_node);
+		struct device_link *link;
 
 		of_node_put(dcp_node);
 		if (!dcp_pdev)
 			return -EPROBE_DEFER;
+		link = device_link_add(&pdev->dev, &dcp_pdev->dev,
+				       DL_FLAG_AUTOREMOVE_CONSUMER |
+				       DL_FLAG_PM_RUNTIME);
+		if (!link) {
+			put_device(&dcp_pdev->dev);
+			return -EPROBE_DEFER;
+		}
 		if (!av_audiosrv_ready(&dcp_pdev->dev)) {
 			put_device(&dcp_pdev->dev);
 			return -EPROBE_DEFER;
 		}
 		dcpaud->standalone = true;
 		ret = dcpaud_bind(&pdev->dev);
-		if (!ret)
-			av_attach_audio_dev(&dcp_pdev->dev, pdev);
+		if (ret) {
+			dcpaud->standalone = false;
+			put_device(&dcp_pdev->dev);
+			return ret;
+		}
+		av_attach_audio_dev(&dcp_pdev->dev, pdev);
 		put_device(&dcp_pdev->dev);
-		return ret;
+		return 0;
 	}
 	of_node_put(dcp_node);
 
