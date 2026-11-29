@@ -125,9 +125,8 @@ MUTATIONS = {
     # Work nodes lose their firmware-cached prefix (the linux#3170 light-submission cost).
     'uncached-nodes': ('policy-context', 'Family::WorkState,\n            2 * UAT_PGSZ,\n            UAT_PGSZ,',
                        'Family::WorkState,\n            2 * UAT_PGSZ,\n            0,'),
-    # Compute descriptors lose their firmware-cached prefix.
-    'uncached-descriptors': ('policy-compute', 'Family::Descriptor,\n            size,\n            size,',
-                             'Family::Descriptor,\n            size,\n            0,'),
+    # M5 compute descriptors are firmware-cached again (slower light compute at depth 4, linux#3389).
+    'm5-cached-descriptors': ('policy-compute', 'if alloc.uat.is_m5() { 0 } else { size }', 'size'),
     # Render queue records, which the host retargets in place, are firmware-cached again.
     'cached-queue-records': ('policy-memory', 'GRAPH_SIZE,\n            0,\n', 'GRAPH_SIZE,\n            0x8000,\n'),
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, are firmware-cached again.
@@ -1256,8 +1255,9 @@ def cache_policy(context, compute, memory, runtime, render):
          'work nodes: node page cached')
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, stay uncached.
     need(context, r'Family::Scheduler,\s*UAT_PGSZ,\s*0,', 'M5 scheduler pages uncached')
-    # Compute descriptors: cached on every G17.
-    need(compute, r'Family::Descriptor,\s*size,\s*size,', 'compute descriptors cached')
+    # Compute descriptors: uncached on M5, cached on G17P.
+    need(compute, r'Family::Descriptor,\s*size,\s*if alloc\.uat\.is_m5\(\) \{ 0 \} else \{ size \},',
+         'compute descriptors: M5 uncached, G17P cached')
     # A compute queue recycled after kill or quarantine retains its descriptor ring until stop.
     need(compute, r'pub\(crate\) fn retain_ring_until_stop\(&mut self, pool: &Arc<Pool>\) \{\s*'
          r'if let Some\(ring\) = self\.graph\.ring\.as_mut\(\) \{\s*'
@@ -1320,8 +1320,8 @@ def main():
         print(f'FAIL line 0: cache policy: {failure}')
     if failures:
         return 1
-    print('cache policy: in-place rewritten records uncached everywhere; work nodes and compute descriptors '
-          'cached on every G17')
+    print('cache policy: in-place rewritten records uncached everywhere; work nodes cached on every G17; '
+          'compute descriptors cached on G17P only')
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         return 0
 

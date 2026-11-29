@@ -421,7 +421,7 @@ ASAHI_TESTS = {
                                    'drop-stampless-drain-pin', 'same-context-reuse-pinned-slot',
                                    'used-pin-first', 'used-pin-first-shared',
                                    'reuse-recycled-descriptor-ring', 'uncached-nodes',
-                                   'uncached-descriptors', 'cached-queue-records', 'cached-scheduler',
+                                   'm5-cached-descriptors', 'cached-queue-records', 'cached-scheduler',
                                    'defer-unexposed', 'unexposed-head'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
