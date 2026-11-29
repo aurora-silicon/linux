@@ -235,16 +235,17 @@ impl Prepared {
         target: Arc<Publication>,
         predecessors: impl Iterator<Item = &'a Arc<Publication>> + Clone,
     ) -> Result<Self> {
-        // One per covered unfinished predecessor, which userspace sizes: charged to the caller.
-        let mut links = KVVec::with_capacity(predecessors.clone().count(), GFP_KERNEL_ACCOUNT)?;
+        // One per covered unfinished predecessor: no contiguous pages. Not charged: the links are
+        // transient, bounded by the frontier, and never outlive the predecessor's publication.
+        let mut links = KVVec::with_capacity(predecessors.clone().count(), GFP_KERNEL)?;
         for predecessor in predecessors {
             let link = KBox::new(Link {
                 target: target.clone(),
                 result: Ok(()),
                 next: None,
                 resume: None,
-            }, GFP_KERNEL_ACCOUNT)?;
-            links.push((predecessor.clone(), link), GFP_KERNEL_ACCOUNT)?;
+            }, GFP_KERNEL)?;
+            links.push((predecessor.clone(), link), GFP_KERNEL)?;
         }
         Ok(Self { target, links })
     }
