@@ -40,8 +40,7 @@
 
 #define T8112_MUX_PARK_VAL	0x80100000
 #define T8112_DCS_PERF_OFF	0x5c000
-#define T8112_DCS_BUSY		BIT(31)
-#define T8112_DCS_TIMEOUT_US	10000
+#define T8112_DCS_SLEEP		3
 #define T8112_TVM_IDLE_OFF	0x3e0
 #define T8112_TVM_BUSY		BIT(1)
 #define T8112_TVM_TIMEOUT_US	10000
@@ -58,6 +57,10 @@
 #define T8112_MCC_WAYS_DATA	GENMASK(14, 10)
 #define T8112_MCC_WAYS_TAG	GENMASK(9, 5)
 #define T8112_MCC_TIMEOUT_US	100000
+
+/* AGX fabric tunables programmed by the boot loader; lost when ps_gfx powers off. */
+#define T8112_AGX_FABRIC	0x205000000ULL
+static const u32 t8112_agx_regs[] = { 0x0, 0x34, 0x38, 0x400, 0x600, 0x738, 0x798, 0x800 };
 
 static const u32 t8112_mux_park[] = { 0x40040, 0x40048, 0x40044, 0x40038, 0x40034 };
 static const u32 t8112_tvm[] = { 0x400, 0x800, 0xc00, 0x000 };
@@ -165,6 +168,11 @@ static struct {
 	void __iomem *pmp_asc;
 	void __iomem *pmp_mbox;
 	void __iomem *nco;
+	void __iomem *agx_fabric;
+	struct platform_device *gpu;
+	u32 agx_saved[ARRAY_SIZE(t8112_agx_regs)];
+	bool agx_saved_valid;
+	int gfx_wake_err;
 	void __iomem *ed[2][4];
 	u32 notify_saved;
 	bool notify_staged;
@@ -178,7 +186,19 @@ static struct {
 	u32 tvm_saved[ARRAY_SIZE(t8112_tvm)];
 	u32 auto_saved[ARRAY_SIZE(t8112_auto_off)];
 	u32 dcs_saved;
+	u32 dcs_down_val;
+	u32 dcs_wake;
+	u32 dcs_up_val;
+	bool dcs_down_ok;
+	bool dcs_up_ok;
+	u32 wake_entry[8];
+	u32 spmi_vec_commit;
+	u32 spmi_ack_commit;
+	u32 spmi_notify_commit;
+	u32 spmi_vec_wake;
+	u32 spmi_ack_wake;
 	bool commit_saved;
+	bool committed;
 } t8112;
 
 static void __iomem *t8112_map(struct apple_sleep *s, const char *name, struct resource *out)
@@ -278,6 +298,17 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 	t8112.pmp_asc = t8103_ioremap(s, T8103_PMP_ASC, 0x100);
 	t8112.pmp_mbox = t8103_ioremap(s, T8103_PMP_MBOX, 0x1000);
 	t8112.nco = t8103_ioremap(s, T8103_NCO, T8103_NCO_CHANS * T8103_NCO_STRIDE);
+	t8112.agx_fabric = t8103_ioremap(s, T8112_AGX_FABRIC, 0x1000);
+	{
+		struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,agx-t8112");
+		if (np) {
+			t8112.gpu = of_find_device_by_node(np);
+			of_node_put(np);
+		}
+		if (t8112.gpu &&
+		    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t8112.gpu->dev))
+			return -ENOMEM;
+	}
 	for (i = 0; i < 2; i++) {
 		unsigned int c;
 
@@ -297,6 +328,16 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 
 static int t8112_sleep_check(struct apple_sleep *s)
 {
+	if (t8112.gpu && device_is_bound(&t8112.gpu->dev)) {
+		if (!apple_sleep_coproc_ready_node(t8112.gpu->dev.of_node)) {
+			dev_err(s->dev, "refused: the GPU's driver is bound\n");
+			return -EBUSY;
+		}
+		if (!t8112.agx_fabric) {
+			dev_err(s->dev, "refused: GPU fabric registers not mapped\n");
+			return -ENODEV;
+		}
+	}
 	return 0;
 }
 
@@ -456,19 +497,10 @@ static __always_inline void t8112_dcache_clean_all_levels(void)
 
 static void t8112_sleep_prepare_regs(struct apple_sleep *s)
 {
-	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid,
-			      s->soc->pmu_sleep_reg, s->soc->pmu_sleep_val);
-	t8112.notify_saved = readl(s->spmi + SPMI_NOTIFY_ENABLE);
-	t8112.notify_staged = true;
-	writel(s->soc->spmi_notify_sleep, s->spmi + SPMI_NOTIFY_ENABLE);
 }
 
 static void t8112_sleep_undo_regs(struct apple_sleep *s)
 {
-	if (!t8112.notify_staged)
-		return;
-	writel(t8112.notify_saved, s->spmi + SPMI_NOTIFY_ENABLE);
-	t8112.notify_staged = false;
 }
 
 static void t8112_aon_lower(struct apple_sleep *s, u32 off)
@@ -620,15 +652,6 @@ static void t8112_mcc_channel_stop(void)
 	t8112_mcc_clear_bits32(t8112.mcc[4] + 0x588);
 }
 
-static void t8112_dcs_write(u32 val)
-{
-	u32 cur;
-
-	writel(val, t8112.clk_mux + T8112_DCS_PERF_OFF);
-	readl_poll_timeout_atomic(t8112.clk_mux + T8112_DCS_PERF_OFF, cur,
-				  !(cur & T8112_DCS_BUSY), 1, T8112_DCS_TIMEOUT_US);
-}
-
 static void t8112_sleep_commit_regs(struct apple_sleep *s)
 {
 	bool pcore;
@@ -636,7 +659,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	unsigned int i;
 	u32 val;
 
-	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
+	apple_sleep_set_wd2(s, T8103_WDT_COMMIT_SECS);
 
 	sleep_ps_save(s);
 
@@ -649,13 +672,28 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 					  T8103_SEP_GATE_US);
 	}
 
-	/* Lower GFX while PMP is still running, then stop PMP. */
+	/* Check committed GPU stop, save AGX fabric tunables, and lower GFX before PMP stop. */
 	t8112.commit_lowered = 0;
+	t8112.agx_saved_valid = false;
+	t8112.gfx_wake_err = 0;
+	t8112.committed = true;
+	if (t8112.gpu && device_is_bound(&t8112.gpu->dev)) {
+		struct apple_sleep_coproc *gc = apple_sleep_coproc_find(&t8112.gpu->dev);
+
+		if (gc && gc->stop_ret)
+			panic("T8112 committed GPU stop failed: %d", gc->stop_ret);
+	}
 	if (sleep_ps_on(s, t8112_commit_off[0])) {
+		if (t8112.agx_fabric) {
+			for (i = 0; i < ARRAY_SIZE(t8112_agx_regs); i++)
+				t8112.agx_saved[i] = readl(t8112.agx_fabric + t8112_agx_regs[i]);
+			t8112.agx_saved_valid = true;
+		}
 		t8112.commit_saved_ps[0] = readl(s->ps + t8112_commit_off[0]);
 		t8112.commit_lowered |= BIT(0);
 		sleep_ps_lower(s, t8112_commit_off[0]);
-		sleep_ps_wait_off(s, t8112_commit_off[0]);
+		if (sleep_ps_wait_off(s, t8112_commit_off[0]))
+			panic("T8112 committed GFX power-off timed out");
 	}
 	t8103_asc_stop(t8112.pmp_asc, t8112.pmp_mbox);
 
@@ -761,8 +799,8 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 					  T8112_TVM_TIMEOUT_US);
 	}
 
-	t8112_dcs_write(0x335);
-	t8112_dcs_write(0x553);
+	t8112.dcs_down_ok = t8103_dcs_step_to(t8112.clk_mux + T8112_DCS_PERF_OFF,
+					      T8112_DCS_SLEEP, &t8112.dcs_down_val);
 
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_E);
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_P);
@@ -777,9 +815,19 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 			writel(val & ~PS_AUTO_ENABLE, s->ps + t8112_auto_off[i]);
 	}
 
-	/* Ack and enable PMU RTC alarm SPMI vector so rtcwake reaches wake source 54. */
+	/* Ack and enable PMU RTC alarm SPMI vector so rtcwake reaches wake source 58. */
 	writel(T8103_SPMI_VEC_RTC, s->spmi + T8103_SPMI_VEC_ACK);
 	writel(t8112.spmi_vec_saved | T8103_SPMI_VEC_RTC, s->spmi + T8103_SPMI_VEC_ENABLE);
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid,
+			      s->soc->pmu_sleep_reg, s->soc->pmu_sleep_val);
+
+	t8112.spmi_vec_commit = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
+	t8112.spmi_ack_commit = readl(s->spmi + T8103_SPMI_VEC_ACK);
+	t8112.spmi_notify_commit = readl(s->spmi + SPMI_NOTIFY_ENABLE);
+
+	/* Snapshot wake status before committing WFI (read-only). */
+	for (i = 0; i < s->soc->wake_words; i++)
+		t8112.wake_entry[i] = readl(s->wake + s->soc->wake_status + i * 4);
 
 	aic_sleep_ack();
 	dsb(sy);
@@ -817,7 +865,9 @@ static void t8112_sleep_pre_commit(struct apple_sleep *s)
 static void t8112_sleep_wake(struct apple_sleep *s)
 {
 	u32 val;
-	int i;
+	int i, pmp_ret = 0;
+
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x51);
 
 	writel(CLUSTER_ON, s->cluster + T8112_CLUSTER_E);
 	s->cluster_e_ret = readl_poll_timeout_atomic(s->cluster + T8112_CLUSTER_E, val,
@@ -855,6 +905,10 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 		}
 
 		t8112_slc_on();
+		t8112.dcs_wake = readl(t8112.clk_mux + T8112_DCS_PERF_OFF);
+		t8112.dcs_up_ok = t8103_dcs_step_to(t8112.clk_mux + T8112_DCS_PERF_OFF,
+						    t8112.dcs_saved & 0xf,
+						    &t8112.dcs_up_val);
 
 		if (t8112.nco) {
 			for (i = 0; i < T8103_NCO_CHANS; i++) {
@@ -867,6 +921,8 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 			t8112.nco_forced = 0;
 		}
 
+		t8112.spmi_vec_wake = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
+		t8112.spmi_ack_wake = readl(s->spmi + T8103_SPMI_VEC_ACK);
 		writel(t8112.spmi_vec_saved, s->spmi + T8103_SPMI_VEC_ENABLE);
 
 		if (apple_sleep_enclave.stop) {
@@ -888,7 +944,30 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 			    off == T8112_PS_DISPEXT_FE || off == T8112_PS_DISPEXT_SYS ||
 			    off == T8112_PS_ISP_SYS)
 				continue;
-			sleep_ps_restore(s->ps + off, t8112.commit_saved_ps[i]);
+			if (off == T8112_PS_PMP) {
+				pmp_ret = sleep_ps_restore(s->ps + off, t8112.commit_saved_ps[i]);
+			} else if (off == T8112_PS_GFX) {
+				int gfx_ret = pmp_ret ? pmp_ret :
+					sleep_ps_restore(s->ps + off, t8112.commit_saved_ps[i]);
+
+				if (!gfx_ret && t8112.agx_saved_valid && t8112.agx_fabric) {
+					unsigned int j;
+
+					for (j = 0; j < ARRAY_SIZE(t8112_agx_regs); j++)
+						writel(t8112.agx_saved[j],
+						       t8112.agx_fabric + t8112_agx_regs[j]);
+				}
+				t8112.gfx_wake_err = gfx_ret;
+				if (gfx_ret && t8112.gpu) {
+					struct apple_sleep_coproc *gc =
+						apple_sleep_coproc_find(&t8112.gpu->dev);
+
+					if (gc)
+						gc->wake_err = gfx_ret;
+				}
+			} else {
+				sleep_ps_restore(s->ps + off, t8112.commit_saved_ps[i]);
+			}
 		}
 		t8112.commit_lowered = 0;
 
@@ -916,6 +995,7 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_E);
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_P);
 
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x52);
 	apple_sleep_set_wd2(s, T8103_WDT_RESUME_SECS);
 }
 
@@ -1041,13 +1121,26 @@ static void t8112_deep_wfi_arm(void)
 
 static void t8112_sleep_finish(struct apple_sleep *s)
 {
-	dev_info(s->dev, "T8112: wake status %08x %08x %08x %08x %08x %08x %08x (armed %08x %08x %08x %08x %08x %08x %08x)\n",
+	if (!t8112.committed)
+		return;
+	t8112.committed = false;
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x30);
+	dev_info(s->dev, "T8112: wake status %08x %08x %08x %08x %08x %08x %08x %08x (armed %08x %08x %08x %08x %08x %08x %08x %08x, entry %08x %08x %08x %08x %08x %08x %08x %08x)\n",
 		 s->wake_status[0], s->wake_status[1], s->wake_status[2],
 		 s->wake_status[3], s->wake_status[4], s->wake_status[5],
-		 s->wake_status[6],
+		 s->wake_status[6], s->wake_status[7],
 		 s->wake_armed[0], s->wake_armed[1], s->wake_armed[2],
 		 s->wake_armed[3], s->wake_armed[4], s->wake_armed[5],
-		 s->wake_armed[6]);
+		 s->wake_armed[6], s->wake_armed[7],
+		 t8112.wake_entry[0], t8112.wake_entry[1], t8112.wake_entry[2],
+		 t8112.wake_entry[3], t8112.wake_entry[4], t8112.wake_entry[5],
+		 t8112.wake_entry[6], t8112.wake_entry[7]);
+	dev_info(s->dev, "T8112: spmi vec=%#x->%#x wake=%#x ack=%#x->%#x dcs=%#x->%#x(%s)->%#x->%#x(%s) agx=%u gfx_err=%d\n",
+		 t8112.spmi_vec_saved, t8112.spmi_vec_commit, t8112.spmi_vec_wake,
+		 t8112.spmi_ack_commit, t8112.spmi_ack_wake,
+		 t8112.dcs_saved, t8112.dcs_down_val, t8112.dcs_down_ok ? "ok" : "stuck",
+		 t8112.dcs_wake, t8112.dcs_up_val, t8112.dcs_up_ok ? "ok" : "stuck",
+		 t8112.agx_saved_valid, t8112.gfx_wake_err);
 	if (t8112.slc_off_bad) {
 		dev_warn(s->dev, "SLC write-back timed out on planes %#x\n",
 			 t8112.slc_off_bad);
@@ -1079,20 +1172,29 @@ static const struct apple_sleep_gate_coproc t8112_gate_coprocs[] = {
 };
 
 static const struct apple_sleep_wake_name t8112_wake_names[] = {
-	{ 3, "AOP.CPUWakeupAP" },
-	{ 12, "AOP.GPIO.IRQ4" },
 	{ 14, "AOP.GPIO.IRQ6" },
-	{ 54, "NUB.SPMI0Sw3IRQ" },
-	{ 76, "SMC.CPUWakeupAP" },
-	{ 81, "SMC.OutboxNotEmpty" },
-	{ 133, "ATC0.USBWakeup" },
-	{ 134, "ATC1.USBWakeup" },
-	{ 155, "NUB.SPMI0.SW3" },
-	{ 184, "SMC.CPUWakeupAP.M3" },
-	{ 208, "SMC.OutboxNotEmpty.M3" },
+	{ 26, "AOP.OutboxNotEmpty" },
+	{ 27, "AOP.CPUWakeupAP" },
+	{ 44, "NUB.WakeupAP" },
+	{ 51, "NUB.GPIO.IRQ6" },
+	{ 53, "NUB.APWatchdog" },
+	{ 54, "NUB.APWakeupTime" },
+	{ 58, "NUB.SPMI0.SW3" },
+	{ 69, "AOP.SPMI0.SW3" },
+	{ 73, "AOP.SPMI1.SW3" },
+	{ 81, "SMC.CPUWakeupAP" },
+	{ 86, "SMC.OutboxNotEmpty" },
+	{ 147, "NUB.SPMI1.SW3" },
+	{ 154, "ATC0.CIOWakeup" },
+	{ 155, "ATC1.CIOWakeup" },
+	{ 156, "ATC0.USBWakeup" },
+	{ 157, "ATC1.USBWakeup" },
+	{ 229, "MTP.GPIO.IRQ4" },
+	{ 231, "MTP.GPIO.IRQ6" },
+	{ 248, "MTP.DOCK.CHANNELS.AP0.IRQ" },
 };
 
-static const u32 t8112_wake_required[] = { 54 };
+static const u32 t8112_wake_required[] = { 58 };
 
 static const struct apple_sleep_ops t8112_sleep_ops = {
 	.deep_wfi_arm = t8112_deep_wfi_arm,
@@ -1140,9 +1242,9 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.pmu_sleep_val = 0x50,
 	.spmi_notify_sleep = 0x2000001,
 	.wake_mask = 0x08,
-	.wake_status = 0x24,
-	.wake_words = 7,
-	.wake_last_word = GENMASK(16, 0),
+	.wake_status = 0x28,
+	.wake_words = 8,
+	.wake_last_word = GENMASK(30, 0),
 	.wake_names = t8112_wake_names,
 	.nwake_names = ARRAY_SIZE(t8112_wake_names),
 	.wake_required = t8112_wake_required,

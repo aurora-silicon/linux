@@ -606,7 +606,11 @@
 			apple,ppm-filter-time-constant-ms = <34>;
 			apple,ppm-ki = <205.0>;
 			apple,ppm-kp = <0.75>;
+			apple,pwr-filter-time-constant = <313>;
+			apple,pwr-integral-gain = <0.0202129>;
+			apple,pwr-integral-min-clamp = <0>;
 			apple,pwr-min-duty-cycle = <40>;
+			apple,pwr-proportional-gain = <5.2831855>;
 			apple,core-leak-coef = <1920.0>;
 			apple,sram-leak-coef = <74.0>;
 		};
