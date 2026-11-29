@@ -485,7 +485,7 @@ ASAHI_TESTS = {
     'g17-kill-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
     'g17-failed-owner-kill-tests.py': [([], PASS)]
-        + mutations('--mutation', ('guilty-only',), []),
+        + mutations('--mutation', ('guilty-only', 'close-guilty-only'), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',

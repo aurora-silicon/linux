@@ -445,13 +445,15 @@ impl Firmware {
         !self.init.is_m5() && !context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0
     }
 
-    /// Closes, on its client's behalf, each queue whose VM a GPU recovery failed as guilty
-    /// (`Pair::failed_guilty`), as its client's close (`release_queue`) would. Nothing of that
-    /// VM can run again: its status refuses every later submission and publication. But a client
-    /// that keeps the queue open after the lost device (a process that ignores it, or waits in an
-    /// error dialog) would keep its guilty work published, and that work hangs the GPU again after
-    /// every restart until the storm limit stops the GPU for every client: a guilty pair is killed
-    /// only once its owner closed (`Pair::guilty_unretired`). Closed here, its context takes the
+    /// Closes, on its client's behalf, each queue whose VM failed as its own (`Pair::failed_vm`):
+    /// a GPU recovery found it guilty, or the host watchdog failed its command. This is what its
+    /// client's close (`release_queue`) would do. Nothing of that VM can run again: its status
+    /// refuses every later submission and publication. But a client that keeps the queue open
+    /// after the lost device (a process that ignores it, or waits in an error dialog) would keep
+    /// its failed work published. A guilty pair's work hangs the GPU again after every restart
+    /// until the storm limit stops the GPU for every client. A hung command the watchdog failed
+    /// holds the GPU with no restart at all, and every other VM's work waits behind it. Such a
+    /// pair is killed only once its owner closed (`Pair::guilty_unretired`). Closed here, its context takes the
     /// same kill, release and detach as an exited client's. The client's own close later finds the
     /// queue closed (`Context::note_closed`) and leaves the teardown entry alone; the scheduler
     /// release waits for that close (`Context::held_by_open_client`). Not on M5, which
@@ -484,7 +486,7 @@ impl Firmware {
             // As at a client's close: hold the owner's pairs before admission releases it.
             self.queues.sync_render_holds();
             self.queues.admission.release_owner(owner);
-            pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: a GPU recovery failed its VM as guilty\n",
+            pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: its VM failed as its own\n",
                 context.id(), generation);
         }
         Ok(())

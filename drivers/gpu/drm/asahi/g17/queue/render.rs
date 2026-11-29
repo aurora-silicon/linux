@@ -2948,11 +2948,12 @@ impl Pair {
         Arc::ptr_eq(context, &self.memory.context) && self.guilty_unretired(generation)
     }
 
-    /// A GPU recovery failed the pair's VM as guilty (its status records the failure, so every
-    /// later submission and publication of it is refused) and quarantined the pair. Not on M5.
-    pub(crate) fn failed_guilty(&self) -> bool {
-        let status = self.memory.context.status();
-        !self.memory.graph.is_m5() && self.quarantined && status.recovery_guilty() && status.get() != 0
+    /// The pair's VM failed as its own and the pair is quarantined. Its status records the
+    /// failure, so every later submission and publication of it is refused: a GPU recovery found
+    /// it guilty, or the host watchdog failed its command. A bystander a recovery spared, or blamed
+    /// only collaterally, keeps a clear status (`Completion::poisons`). Not on M5.
+    pub(crate) fn failed_vm(&self) -> bool {
+        !self.memory.graph.is_m5() && self.quarantined && self.memory.context.status().get() != 0
     }
 
     /// A closed owner's quarantined pair holding published work of a VM that a GPU recovery

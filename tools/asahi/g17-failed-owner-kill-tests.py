@@ -17,6 +17,9 @@ Checks:
   the kill too. Before the fix it never does: its kill is never considered, its hung command
   stays at the head of the GPU, and every later VM's watchdog defers behind it, then fails.
 - A pair whose owner is still open, or whose VM did not fail, never counts idle for the kill.
+- The open client of a VM that failed as its own (by a recovery or by the host watchdog) is
+  closed on its behalf (`failed_open_owner`), so that its kill can follow. A bystander a
+  restart only spared or blamed collaterally keeps a clear status and is never closed.
 
 Which rule releases such a pair after its kill, and whether later VMs are spared behind it,
 are owner decisions (PR design); this test asserts neither.
@@ -45,12 +48,15 @@ def item(source, signature):
 def fixture():
     render = (ROOT / 'queue/render.rs').read_text()
     teardown = (ROOT / 'runtime/render/teardown.rs').read_text()
+    exit = (ROOT / 'runtime/render/exit.rs').read_text()
     pair = '\n'.join(item(render, name) for name in [
         'pub(crate) fn idle_for_context(', 'pub(crate) fn executed_for_kill(',
         'fn executed_unstamped(', 'fn holds_only_owed_stamps(', 'pub(crate) fn guilty_for_kill(',
-        'fn guilty_unretired(', 'pub(crate) fn guilty_released('])
-    gate = '\n'.join(item(teardown, name).replace('pub(in crate::g17::runtime) ', '')
-                     for name in ['pub(in crate::g17::runtime) fn teardown_idle(', 'fn idle_for('])
+        'fn guilty_unretired(', 'pub(crate) fn guilty_released(', 'pub(crate) fn failed_vm('])
+    gate = '\n'.join(item(source, name).replace('pub(in crate::g17::runtime) ', '')
+                     for source, name in [(teardown, 'pub(in crate::g17::runtime) fn teardown_idle('),
+                                          (teardown, 'fn idle_for('),
+                                          (exit, 'pub(in crate::g17::runtime) fn failed_open_owner(')])
     counts = item(teardown, 'fn counts_idle(') + '\n' + item(render, 'fn kill_unretired(')
     return r'''
 #![allow(dead_code, unused_imports)]
@@ -100,13 +106,15 @@ pub struct Pair {
 }
 impl Pair {
     fn context(&self) -> &Arc<Context> { &self.memory.context }
+    fn owner(&self) -> Option<u64> { self.owner }
     fn in_flight(&self) -> bool { !self.active.is_empty() }
     fn switch_in_flight(&self) -> Option<u64> { None }
 ''' + pair + r'''
 }
+pub struct Reservation { owner: u64 }
 pub struct Entry {
-    context: Option<Arc<Context>>, pair: Option<Pair>, preparing: Option<()>, growing: bool,
-    borrowed_switch: Option<u64>,
+    context: Option<Arc<Context>>, pair: Option<Box<Pair>>, preparing: Option<()>, growing: bool,
+    borrowed_switch: Option<u64>, closed: bool, pending_owner: Option<u64>, reservation: Reservation,
 }
 pub struct RenderState { entries: Vec<Option<Entry>> }
 impl RenderState {
@@ -121,8 +129,9 @@ fn state(context: &Arc<Context>, owner: Option<u64>) -> RenderState {
     let pair = Pair { memory: Memory { context: context.clone(), graph: Graph { m5: false } },
         quarantined: true, owner, prepared: None, active, free_list: FreeList, ordinal: 476396,
         guilty_released: false };
-    RenderState { entries: vec![Some(Entry { context: Some(context.clone()), pair: Some(pair),
-        preparing: None, growing: false, borrowed_switch: None })] }
+    RenderState { entries: vec![Some(Entry { context: Some(context.clone()), pair: Some(Box::new(pair)),
+        preparing: None, growing: false, borrowed_switch: None, closed: owner.is_none(), pending_owner: None,
+        reservation: Reservation { owner: owner.unwrap_or(26302) } })] }
 }
 
 fn context(error: i32, recovery_guilty: bool, restarted: bool) -> Arc<Context> {
@@ -146,6 +155,18 @@ fn main() {
     assert!(state(&failed, None).teardown_idle(&failed, 7).unwrap(),
         "a closed VM the watchdog failed (no recovery) never becomes killable");
     println!("PASS watchdog-failed: a closed VM the host watchdog failed is killable without a recovery");
+    // Its client keeps the queue open after the lost device: the kernel closes it on the client's
+    // behalf, as for a VM a recovery found guilty, so that its kill can follow.
+    let open = 26302;
+    assert!(state(&guilty, Some(open)).failed_open_owner(0).is_some(), "a recovery-guilty open client is closed");
+    assert!(state(&failed, Some(open)).failed_open_owner(0).is_some(),
+        "an open client of a VM the watchdog failed is never closed for it");
+    // A bystander a restart blamed collaterally failed nothing of its own (spared, its status stays
+    // clear): its open queue is not closed. Neither is a healthy VM's.
+    let collateral = context(0, false, true);
+    assert!(state(&collateral, Some(open)).failed_open_owner(0).is_none(), "a collaterally blamed bystander was closed");
+    assert!(state(&healthy, Some(open)).failed_open_owner(0).is_none());
+    println!("PASS open client: a watchdog-failed VM's open client is closed for it; a spared bystander is not");
 }
 '''
 
@@ -155,6 +176,9 @@ MUTATIONS = {
     # Only a VM a recovery found guilty is killable, and only after a restart since its close.
     'guilty-only': ('held && if recovery_guilty { restarted_since_close() } else { failed }',
                     'held && recovery_guilty && restarted_since_close()'),
+    # Only a VM a recovery found guilty has its open client closed for it.
+    'close-guilty-only': ('self.quarantined && self.memory.context.status().get() != 0',
+                          'self.quarantined && self.memory.context.status().recovery_guilty()'),
 }
 
 
