@@ -16,17 +16,24 @@ pub(crate) trait Bringup {
     /// Reports the attach-only endpoints from what discovery recorded. Sends
     /// nothing to the SEP.
     fn attach_idle_endpoints(&self);
-    /// Stores `PHASE_READY` under the endpoint table lock and wakes waiters.
-    fn finish_bringup(&self);
+    /// Stores `PHASE_READY` under the endpoint table lock, ends the key-store
+    /// and bring-up diagnostics there and wakes waiters.
+    fn finish_bringup(&self, keystore_open: bool, keystore_only: bool);
 }
 
 /// Publishes `PHASE_READY`. `before_ready` runs after the first report and
-/// before the store (diagnostics and the summary line).
-pub(crate) fn publish<T: Bringup>(t: &T, before_ready: impl FnOnce()) {
+/// before the store. `keystore_open` and `keystore_only` go to
+/// [`Bringup::finish_bringup`].
+pub(crate) fn publish<T: Bringup>(
+    t: &T,
+    keystore_open: bool,
+    keystore_only: bool,
+    before_ready: impl FnOnce(),
+) {
     // Finalized first, so readers observing `PHASE_READY` never see "pending".
     t.attach_idle_endpoints();
     before_ready();
-    t.finish_bringup();
+    t.finish_bringup(keystore_open, keystore_only);
     // Anything discovered since the report above is in the table now.
     t.attach_idle_endpoints();
 }
@@ -61,6 +68,7 @@ mod tests {
         report_calls: Cell<u32>,
         last_report_saw_ready: Cell<bool>,
         hook: Cell<Option<u8>>,
+        finished: Cell<Option<(bool, bool)>>,
     }
 
     impl Fixture {
@@ -72,6 +80,7 @@ mod tests {
                 report_calls: Cell::new(0),
                 last_report_saw_ready: Cell::new(false),
                 hook: Cell::new(None),
+                finished: Cell::new(None),
             }
         }
 
@@ -120,7 +129,8 @@ mod tests {
             }
         }
 
-        fn finish_bringup(&self) {
+        fn finish_bringup(&self, keystore_open: bool, keystore_only: bool) {
+            self.finished.set(Some((keystore_open, keystore_only)));
             self.ready.set(true);
         }
     }
@@ -130,7 +140,7 @@ mod tests {
         for ep in ATTACH_ONLY {
             let fx = Fixture::new();
             fx.hook.set(Some(ep));
-            publish(&fx, || {});
+            publish(&fx, true, false, || {});
             assert!(fx.present(ep));
             assert_eq!(fx.report(ep), Offer::Idle);
             assert!(fx.last_report_saw_ready.get());
@@ -143,7 +153,7 @@ mod tests {
     #[test]
     fn a_discovery_in_before_ready_is_reported() {
         let fx = Fixture::new();
-        publish(&fx, || fx.discover(hibe::EP_HIBE));
+        publish(&fx, true, false, || fx.discover(hibe::EP_HIBE));
         assert_eq!(fx.report(hibe::EP_HIBE), Offer::Idle);
         assert_eq!(fx.report(sse::EP_SSE), Offer::Absent);
     }
@@ -151,7 +161,7 @@ mod tests {
     #[test]
     fn a_discovery_after_ready_takes_the_late_refresh() {
         let fx = Fixture::new();
-        publish(&fx, || {});
+        publish(&fx, true, false, || {});
         assert_eq!(fx.report(skdl::EP_SKDL), Offer::Absent);
         fx.discover(skdl::EP_SKDL);
         assert_eq!(fx.report(skdl::EP_SKDL), Offer::Idle);
@@ -166,5 +176,14 @@ mod tests {
         }
         assert_eq!(late_refresh(true, crate::stac::EP_STAC), None);
         assert_eq!(late_refresh(true, crate::proto::EP_SKS), None);
+    }
+
+    #[test]
+    fn the_key_store_outcome_reaches_finish_bringup() {
+        for outcome in [(true, false), (false, false), (true, true), (false, true)] {
+            let fx = Fixture::new();
+            publish(&fx, outcome.0, outcome.1, || {});
+            assert_eq!(fx.finished.get(), Some(outcome));
+        }
     }
 }
