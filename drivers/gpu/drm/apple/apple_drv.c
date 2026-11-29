@@ -38,6 +38,7 @@
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_file.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_print.h>
@@ -59,6 +60,7 @@
 #include "dcp-ddc.h"
 #include "plane.h"
 #include "iomfb_m4.h"
+#include "iomfb_v27.h"
 #include "t8132_ext_drm.h"
 
 #define DRIVER_NAME     "apple"
@@ -1143,6 +1145,16 @@ static int apple_atomic_check(struct drm_device *dev,
 }
 
 /*
+ * Distinct funcs for in-kernel client framebuffers (such as unshadowed
+ * fbdev / fbcon) that have no dirty callback and draw directly in place
+ * without KMS commits.
+ */
+const struct drm_framebuffer_funcs apple_drm_client_fb_funcs = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+};
+
+/*
  * A firmware interface that caches scanout (dcp_caches_scanout(): the M4 idle
  * cache) keeps presenting a copy of a frame that has stopped flipping, so a
  * client that draws into the scanout buffer without a flip (fbcon, a DIRTYFB
@@ -1165,6 +1177,16 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 		    dcp_caches_scanout(to_apple_crtc(crtc)->dcp))
 			return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
 	}
+
+	/*
+	 * In-kernel DRM clients allocate a headless drm_file (file->filp == NULL),
+	 * whereas userspace KMS opens always attach a struct file. Tag headless
+	 * client framebuffers with immutable framebuffer funcs so idle-cache
+	 * eligibility never dereferences dev->fb_helper during DRM unplug.
+	 */
+	if (!file || !file->filp)
+		return drm_gem_fb_create_with_funcs(dev, file, info, mode_cmd,
+						    &apple_drm_client_fb_funcs);
 
 	return drm_gem_fb_create(dev, file, info, mode_cmd);
 }
