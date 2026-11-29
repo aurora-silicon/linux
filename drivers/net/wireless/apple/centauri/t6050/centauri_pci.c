@@ -277,6 +277,26 @@ static void centauri_t6050_free_boot(struct centauri_t6050 *c)
 	c->descriptor = NULL;
 }
 
+/*
+ * True when no boot-time DMA can be in flight: every buffer the ROM boot or
+ * the IPC published is released (free_boot only releases them after a
+ * verified bus-master stop) and bus mastering is off.
+ */
+static bool centauri_t6050_boot_dma_idle(struct centauri_t6050 *c)
+{
+	u16 command;
+
+	lockdep_assert_held(&c->boot_lock);
+	if (c->ipc || c->firmware || c->descriptor)
+		return false;
+	if (pci_read_config_word(c->pdev, PCI_COMMAND, &command))
+		return false;
+	/* All ones: the function is off the bus and cannot master. */
+	if (command == (u16)~0)
+		return true;
+	return !(command & PCI_COMMAND_MASTER);
+}
+
 static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 {
 	const struct firmware *fw;
@@ -1135,7 +1155,7 @@ static int centauri_t6050_suspend(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri_t6050 *c = pci_get_drvdata(pdev);
 	struct pci_dev *fn1;
-	bool beta_fallback;
+	bool beta_fallback, idle;
 	int ret;
 
 	if (!apple_centauri_sleep_reboot(pdev)) {
@@ -1145,10 +1165,24 @@ static int centauri_t6050_suspend(struct device *dev)
 		case CEN_BOOT_FAILED:
 		case CEN_BOOT_STOPPED:
 			/*
-			 * The startup gave up (no firmware, say) or was stopped: nothing
-			 * runs on the N1 and nothing will, so it must not hold off a
-			 * system sleep. The PCI core saves the config space.
+			 * The startup gave up (no firmware, say) or was stopped, so
+			 * nothing will run on the N1 and it must not hold off a system
+			 * sleep. A ROM boot that timed out may still have bus mastering
+			 * on and its descriptor published, though, and a stopped startup
+			 * may not have fenced its DMA. Release the boot DMA the usual
+			 * verified way first; if that cannot be confirmed, keep the
+			 * function out of D3 by refusing the sleep.
 			 */
+			mutex_lock(&c->boot_lock);
+			if (!centauri_t6050_boot_dma_idle(c))
+				centauri_t6050_free_boot(c);
+			idle = centauri_t6050_boot_dma_idle(c);
+			mutex_unlock(&c->boot_lock);
+			if (!idle) {
+				dev_warn(dev, "N1 boot DMA still live after a failed startup: refusing sleep\n");
+				return -EBUSY;
+			}
+			/* The PCI core saves the config space. */
 			return 0;
 		default:
 			/* A startup in progress finishes first. */
