@@ -138,6 +138,8 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// Its queue's budget units for this state ([`super::queue::budget`]).
+    _charge: super::queue::budget::Charge,
     /// The command's place in the order both engines publish in
     /// ([`super::port::Port::next_publication`]), zero until it is published. The watchdog
     /// compares it with the newest publication that retired ([`super::timeout::overtaken`]).
@@ -153,6 +155,7 @@ impl Packet {
         completion: Arc<Completion>,
         inputs: KVec<Fence>,
         firmware: KVec<Fence>,
+        charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
             Validated::Render { attachments, pass, .. } => {
@@ -177,6 +180,7 @@ impl Packet {
                 early: AtomicI32::new(0),
                 backlog: AtomicBool::new(false),
                 allowance_end: AtomicU64::new(0),
+                _charge: charge,
                 ordinal: AtomicU64::new(0),
             }));
         Ok(packet.into())

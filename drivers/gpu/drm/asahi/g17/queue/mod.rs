@@ -31,6 +31,7 @@ use kernel::{
 static FENCE_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
 pub(crate) mod admission;
+pub(crate) mod budget;
 mod outstanding;
 
 use outstanding::Outstanding;
@@ -125,6 +126,8 @@ pub(crate) struct Queue<B: Backend> {
     /// The commands and VM pins of the ioctl being submitted, kept empty between
     /// ioctls so their room is allocated once ([`Self::prepare_submission`]).
     scratch: Scratch,
+    /// What this queue's pending commands may keep allocated.
+    budget: Arc<budget::Budget>,
     // Closing the userspace queue releases admission even if firmware still
     // retains one of its execution contexts or installed physical graphs.
     _slot: admission::QueueSlot,
@@ -184,6 +187,7 @@ impl<B: Backend> Queue<B> {
             finished: KVVec::new(),
             failures: [FailureRecord::new(), FailureRecord::new()],
             scratch: Scratch::default(),
+            budget: budget::Budget::new()?,
             _slot: slot,
         })
     }
@@ -411,6 +415,20 @@ impl<B: Backend> Queue<B> {
                 checked_inputs.push(ready.clone(), GFP_KERNEL)?;
             }
         }
+        // Charged until the memory goes: the packet's own state and vectors, its scheduler job's
+        // dependencies (held until the job runs, so no later than the packet), and the
+        // timestamp waits its frontier entries keep. Links go with the publication.
+        let charge = self.budget.charge(
+            budget::COMMAND_UNITS
+                + checked_inputs.len()
+                + firmware.len()
+                + dependencies.len()
+                + inherited_timestamp_waits.as_ref().map_or(0, |waits| waits.len()),
+        );
+        let publication = publication.map(|publication| {
+            let links = publication.links();
+            publication.with_charge(self.budget.charge(links))
+        });
         // Publish from the ioctl whenever nothing has to wait, at any depth.
         // The backend falls back to the scheduler behind any backlog or on any
         // capacity miss, so submission order is preserved.
@@ -423,6 +441,7 @@ impl<B: Backend> Queue<B> {
             completion,
             checked_inputs,
             firmware,
+            charge,
         )?;
         let scheduler = match engine {
             Engine::Render => &mut self.render,
@@ -527,7 +546,17 @@ impl<B: Backend> Queue<B> {
     }
 }
 
+/// A queue's [`crate::queue::Queue::room`]: none while its pending commands hold its whole budget.
+fn room(budget: &Arc<budget::Budget>) -> Option<Arc<dyn crate::queue::Room>> {
+    let _ = budget;
+    None
+}
+
 impl<B: Backend> crate::queue::Queue for Queue<B> {
+    fn room(&self) -> Option<Arc<dyn crate::queue::Room>> {
+        room(&self.budget)
+    }
+
     fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
         // The compute scheduler takes the allowance when the first compute command creates it.
         if self.compute.is_some() {

@@ -170,6 +170,12 @@ struct TvbUser {
     seen: TvbUse,
 }
 
+/// What a submission to a full queue sleeps on until the queue has room ([`Queue::room`]).
+pub(crate) trait Room: Send + Sync {
+    /// Sleeps, interruptibly, until the queue has room: ERESTARTSYS on a signal.
+    fn wait(&self) -> Result;
+}
+
 /// Trait implemented by all versioned queues.
 pub(crate) trait Queue: Send + Sync {
     /// Sets the watchdog allowance of the queue's compute commands to `requested_ms`
@@ -202,6 +208,12 @@ pub(crate) trait Queue: Send + Sync {
         cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
     ) -> Result;
+
+    /// What a submission must wait on, without the queue's lock, before the queue takes it:
+    /// `None` when it has room. Queues without a bound on pending work always have room.
+    fn room(&self) -> Option<Arc<dyn Room>> {
+        None
+    }
 
     /// Waits for the work submitted so far to finish, before the mappings of a closing
     /// client go. Queues whose VMs keep user mappings for accepted jobs need not wait.

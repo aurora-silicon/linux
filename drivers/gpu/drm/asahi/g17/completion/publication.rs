@@ -33,6 +33,10 @@ struct State {
     // still has no result of its own; successors have already been released.
     upstream_released: bool,
     successors: Links,
+    /// The queue budget units of this publication's links ([`Prepared::with_charge`]), given back
+    /// once every link has been delivered and freed. Not when the publication goes: its own
+    /// queue's frontier keeps it until the next submission, which may be waiting for these units.
+    links_charge: Option<crate::g17::queue::budget::Charge>,
 }
 
 impl State {
@@ -83,6 +87,7 @@ impl Publication {
                     published: None,
                     upstream_released: false,
                     successors: None,
+                    links_charge: None,
                 }, "G17 host timestamp publication"),
             }),
             GFP_KERNEL,
@@ -148,6 +153,7 @@ impl Publication {
     }
 
     fn predecessor_done(&self, result: Result) -> Links {
+        let mut delivered = None;
         let (ready, settled) = {
             let mut state = self.state.lock();
             debug_assert!(state.remaining != 0);
@@ -155,6 +161,10 @@ impl Publication {
                 state.predecessor_error = Some(PRODUCER_FAILED);
             }
             state.remaining -= 1;
+            if state.remaining == 0 {
+                // Every link to this publication has been delivered; the drain frees each.
+                delivered = state.links_charge.take();
+            }
             if let Some(ready) = state.claim() {
                 (Some(ready), None)
             } else if state.remaining == 0
@@ -172,6 +182,7 @@ impl Publication {
                 (None, None)
             }
         };
+        drop(delivered);
         if let Some(result) = ready {
             return self.publish(result);
         }
@@ -228,6 +239,7 @@ impl Publication {
 pub(crate) struct Prepared {
     target: Arc<Publication>,
     links: KVec<(Arc<Publication>, KBox<Link>)>,
+    charge: Option<crate::g17::queue::budget::Charge>,
 }
 
 impl Prepared {
@@ -245,7 +257,18 @@ impl Prepared {
             }, GFP_KERNEL)?;
             links.push((predecessor.clone(), link), GFP_KERNEL)?;
         }
-        Ok(Self { target, links })
+        Ok(Self { target, links, charge: None })
+    }
+
+    /// How many links activation installs.
+    pub(crate) fn links(&self) -> usize {
+        self.links.len()
+    }
+
+    /// Keeps `charge` for the links until the publication goes.
+    pub(crate) fn with_charge(mut self, charge: crate::g17::queue::budget::Charge) -> Self {
+        self.charge = Some(charge);
+        self
     }
 
     /// Called after all fallible scheduler setup and before any GPU publication.
@@ -255,6 +278,7 @@ impl Prepared {
             debug_assert!(state.remaining == 1 && !state.claimed);
             // The fully allocated link vector bounds this count below usize::MAX.
             state.remaining += self.links.len();
+            state.links_charge = self.charge;
         }
         for (predecessor, link) in self.links {
             predecessor.add_successor(link);
@@ -306,6 +330,26 @@ mod tests {
             destinations: Destinations::empty(),
         };
         (Publication::new(output, status.clone(), has_outputs).unwrap(), handle)
+    }
+
+    #[test]
+    fn link_units_come_back_once_the_links_are_delivered() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_pub_charge"), KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let budget = crate::g17::queue::budget::Budget::with_limit(1).unwrap();
+        let (producer, _producer_fence) = make_pub(&contexts, &status, true);
+        let (consumer, _consumer_fence) = make_pub(&contexts, &status, false);
+        Prepared::new(producer.clone(), core::iter::empty()).unwrap().activate();
+        let prepared = Prepared::new(consumer.clone(), core::iter::once(&producer)).unwrap();
+        assert_eq!(prepared.links(), 1);
+        prepared.with_charge(budget.charge(1)).activate();
+        // The link is pending in the producer's successor list.
+        assert!(budget.full());
+        producer.finish(Ok([1, 2, 0, 0]));
+        // Delivered: the units come back while `consumer` still holds the publication, as its
+        // queue's frontier does until the next submission.
+        assert_eq!(budget.used(), 0);
+        drop(consumer);
     }
 
     #[test]

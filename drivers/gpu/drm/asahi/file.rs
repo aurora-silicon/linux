@@ -1989,7 +1989,20 @@ impl File {
         };
 
         let objects = file.inner().objects();
-        let mut guard = queue.lock();
+        // A full queue takes the submission once it has room. Sleep without its lock, which
+        // nothing that frees the room takes, and check again under it. Nothing is published yet,
+        // so a signal restarts the ioctl.
+        let mut guard = loop {
+            let guard = queue.lock();
+            let Some(room) = guard.queue.room() else {
+                break guard;
+            };
+            drop(guard);
+            if let Err(error) = room.wait() {
+                queue.lock().return_cmdbuf(cmdbuf);
+                return Err(error);
+            }
+        };
         let ret = guard.queue.submit(
             reg_data,
             id,
