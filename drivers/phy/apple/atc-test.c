@@ -1769,6 +1769,8 @@ static void atcphy_test_cio_target_mode(struct kunit *test)
 	state.alt = &tbt;
 	state.mode = TYPEC_TBT_MODE;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_TBT);
+	state.mode = TYPEC_STATE_SAFE;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
 	state.alt = &dp;
 	state.mode = TYPEC_DP_STATE_D;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
@@ -2006,6 +2008,42 @@ static void atcphy_test_t8152_pipe_pending_rollback(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_OFF));
 }
 
+static int atcphy_test_t8152_lock_fail(struct apple_atcphy *atcphy)
+{
+	return -ETIMEDOUT;
+}
+
+/* Failed PIPE park in Pin D USB3 teardown must not power down the active USB3 lane. */
+static void atcphy_test_t8152_dp_usb3_stop_park_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->dp_usb3_lane = 1;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	atcphy->pipe_pending = true;
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(1));
+
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock,
+				   atcphy_test_t8152_lock_fail);
+
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_stop(atcphy), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+}
+
 static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes),
 	KUNIT_CASE(atcphy_test_t8152_no_tunables),
@@ -2020,6 +2058,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
 	KUNIT_CASE(atcphy_test_t8152_usb2_hotplug_reset),
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
 	{}
 };
 

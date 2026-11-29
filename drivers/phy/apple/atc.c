@@ -5995,6 +5995,8 @@ static enum atcphy_mode atcphy_cio_target_mode(const struct typec_mux_state *sta
 {
 	const struct enter_usb_data *data = state->data;
 
+	if (state->mode == TYPEC_STATE_SAFE)
+		return APPLE_ATCPHY_MODE_OFF;
 	if (state->alt && state->alt->svid == USB_TYPEC_TBT_SID)
 		return APPLE_ATCPHY_MODE_TBT;
 	if (!state->alt && state->mode == TYPEC_STATE_USB)
@@ -6075,7 +6077,7 @@ static const struct phy_ops apple_atc_cio_usb3_phy_ops = {
 };
 
 static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode);
-static void atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy);
+static int atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy);
 
 /* The display driver takes the PHY of a CIO-only port, see above. */
 static int atcphy_cio_dp_power_on(struct phy *phy)
@@ -6097,8 +6099,11 @@ static int atcphy_cio_dp_power_on(struct phy *phy)
 static int atcphy_cio_dp_power_off(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
 
-	atcphy_cio_dp_usb3_stop(atcphy);
+	ret = atcphy_cio_dp_usb3_stop(atcphy);
+	if (ret)
+		return ret;
 
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->display_owned)
@@ -7259,11 +7264,19 @@ static int atcphy_cio_dp_usb3_sync(struct apple_atcphy *atcphy)
 		if (atcphy->host_active) {
 			ret = atcphy_configure_pipehandler(atcphy, true);
 			if (ret) {
+				int park_ret;
+
 				dev_warn(atcphy->dev, "Pin D USB3 PIPE routing failed: %d\n", ret);
-				atcphy_park_pipehandler(atcphy, false);
-				atcphy_cio_dp_usb3_lane_down(atcphy, lane);
-				atcphy->dp_usb3_active = false;
-				atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+				park_ret = atcphy_park_pipehandler(atcphy, false);
+				if (park_ret) {
+					dev_err(atcphy->dev,
+						"Pin D USB3 rollback PIPE park failed: %d\n",
+						park_ret);
+				} else {
+					atcphy_cio_dp_usb3_lane_down(atcphy, lane);
+					atcphy->dp_usb3_active = false;
+					atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+				}
 				goto unlock;
 			}
 		}
@@ -7292,15 +7305,15 @@ unlock:
 }
 
 /* Park the PIPE and power down only the USB3 lane before DP tears down the common block. */
-static void atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
+static int atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
 {
 	struct atcphy_usb3_pm pm = {};
 	bool need_pm = false, port_was_off = false;
-	int ret;
+	int ret = 0;
 
 	scoped_guard(mutex, &atcphy->lock) {
 		if (!atcphy->dp_usb3_active)
-			return;
+			return 0;
 		need_pm = atcphy->regs.pipehandler && atcphy->host_active;
 	}
 
@@ -7312,6 +7325,7 @@ static void atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
 		} else {
 			need_pm = false;
 		}
+		ret = 0;
 	}
 
 	scoped_guard(mutex, &atcphy->lock) {
@@ -7321,15 +7335,21 @@ static void atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
 			if (atcphy->regs.pipehandler &&
 			    (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY ||
 			     atcphy->pipe_pending))
-				atcphy_park_pipehandler(atcphy, false);
-			atcphy_cio_dp_usb3_lane_down(atcphy, atcphy->dp_usb3_lane);
-			atcphy->dp_usb3_active = false;
-			atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+				ret = atcphy_park_pipehandler(atcphy, false);
+			if (ret) {
+				dev_err(atcphy->dev, "Pin D USB3 PIPE park failed: %d\n", ret);
+			} else {
+				atcphy_cio_dp_usb3_lane_down(atcphy, atcphy->dp_usb3_lane);
+				atcphy->dp_usb3_active = false;
+				atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+			}
 		}
 	}
 
 	if (need_pm)
 		atcphy_usb3_pm_put(&pm);
+
+	return ret;
 }
 
 static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode)
@@ -7340,17 +7360,14 @@ static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submo
 		scoped_guard(mutex, &atcphy->lock)
 			atcphy->dp_lanes = submode;
 		if (submode == 2)
-			atcphy_cio_dp_usb3_sync(atcphy);
-		else
-			atcphy_cio_dp_usb3_stop(atcphy);
-		return 0;
+			return atcphy_cio_dp_usb3_sync(atcphy);
+		return atcphy_cio_dp_usb3_stop(atcphy);
 	}
 
 	if (mode == PHY_MODE_INVALID) {
 		scoped_guard(mutex, &atcphy->lock)
 			atcphy->dp_lanes = 0;
-		atcphy_cio_dp_usb3_stop(atcphy);
-		return 0;
+		return atcphy_cio_dp_usb3_stop(atcphy);
 	}
 
 	return -EOPNOTSUPP;
@@ -7420,8 +7437,11 @@ static int atcphy_cio_mux_set(struct typec_mux_dev *mux, struct typec_mux_state 
 			    atcphy_cio_mode_uses_pipe(atcphy, atcphy->mode)));
 	}
 
-	if (stop_dp_usb3)
-		atcphy_cio_dp_usb3_stop(atcphy);
+	if (stop_dp_usb3) {
+		ret = atcphy_cio_dp_usb3_stop(atcphy);
+		if (ret)
+			return ret;
+	}
 
 	if (need_pm) {
 		ret = atcphy_usb3_pm_get(atcphy, &pm);
@@ -7472,8 +7492,11 @@ unlock:
 	return ret;
 
 dp_usb3_only:
-	if (stop_dp_usb3)
-		atcphy_cio_dp_usb3_stop(atcphy);
+	if (stop_dp_usb3) {
+		ret = atcphy_cio_dp_usb3_stop(atcphy);
+		if (ret)
+			return ret;
+	}
 	if (sync_dp_usb3) {
 		ret = atcphy_cio_dp_usb3_sync(atcphy);
 		if (ret == -EAGAIN)
