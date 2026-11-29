@@ -102,6 +102,11 @@ MUTATIONS = {
         '                }\n',
         '                active.packet.context.note_stampless_drain();\n',
     ),
+    # WorkStates::used reads the pin mask before the live words (or the shared claims), so a slot
+    # a concurrent pin just freed counts as free and may_take lets an engine take its peer's last
+    # node (linux#3389 review).
+    'used-pin-first': ('identity', '        let live = self\n            .live\n            .iter()\n            .enumerate()\n            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)\n            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));\n        let pinned = crate::race::pinned_load(&self.pinned) & !(1u64 << STATE_COUNT);\n', '        let pinned = crate::race::pinned_load(&self.pinned) & !(1u64 << STATE_COUNT);\n        let live = self\n            .live\n            .iter()\n            .enumerate()\n            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)\n            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));\n'),
+    'used-pin-first-shared': ('identity', '            let claimed = claims.load(Ordering::Acquire);\n            return (claimed | crate::race::pinned_load(&self.pinned)).count_ones() as usize;\n', '            let pinned = crate::race::pinned_load(&self.pinned);\n            return (claims.load(Ordering::Acquire) | pinned).count_ones() as usize;\n'),
     # WorkStates::pin forgets to record the pin bit, allowing same-context reuse after unstamped drain.
     'same-context-reuse-pinned-slot': (
         'identity',
@@ -180,7 +185,16 @@ def identity_source(text):
     struct = block(text, 'pub(super) struct WorkStates {')
     impl1 = block(text, 'impl WorkStates {')
     impl2 = block(text, 'impl WorkStates {', text.index('impl WorkStates {') + 1)
-    return '\n'.join([consts, may_take, struct, impl1, impl2])
+    return hook_used('\n'.join([consts, may_take, struct, impl1, impl2]))
+
+
+def hook_used(ident):
+    """Route used()'s pin-mask loads through crate::race, which can run a scheduled pin()
+    right after the load: a concurrent pin landing between used()'s reads."""
+    start = ident.index('    pub(super) fn used(&self) -> usize {')
+    end = ident.index('\n    }\n', start) + len('\n    }\n')
+    body = ident[start:end].replace('self.pinned.load(Ordering::Acquire)', 'crate::race::pinned_load(&self.pinned)')
+    return ident[:start] + body + ident[end:]
 
 
 PRELUDE = r'''
@@ -293,6 +307,22 @@ impl Allocator<'_> {
     }
 }
 
+pub mod race {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::cell::RefCell;
+    thread_local! { static AFTER: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    /// Runs `f` once, right after the next pin-mask load in `WorkStates::used`.
+    pub fn after_next_pin_load(f: impl FnOnce() + 'static) {
+        AFTER.with(|a| *a.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn pinned_load(pinned: &AtomicU64) -> u64 {
+        let value = pinned.load(Ordering::Acquire);
+        if let Some(f) = AFTER.with(|a| a.borrow_mut().take()) {
+            f();
+        }
+        value
+    }
+}
 pub mod identity {
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -1057,6 +1087,34 @@ pub mod now {
     }
 }
 
+/// A pin that lands between used()'s reads must not make its slot count as free: with
+/// one free slot and the requesting engine already holding a node, may_take must still
+/// refuse that engine the last node (the peer's), on a private and a shared context.
+fn work_states_used_sees_concurrent_pin() {
+    use crate::identity::{WorkStates, STATE_COUNT};
+    for shared in [false, true] {
+        let claims = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let states: &'static WorkStates =
+            Box::leak(Box::new(if shared { WorkStates::shared(claims) } else { WorkStates::new() }));
+        // Engine 0 holds its node and the fillers; engine 1 holds only the node it is about
+        // to pin. All slots but one are taken, so exactly one slot is free.
+        let mine = states.allocate(0).expect("engine 0 node");
+        let peer = states.allocate(1).expect("engine 1 node");
+        let mut rest = Vec::new();
+        for _ in 0..(STATE_COUNT - 3) {
+            rest.push(states.allocate(0).expect("filler"));
+        }
+        assert_eq!(states.used(), STATE_COUNT - 1, "one slot free (shared={shared})");
+        crate::race::after_next_pin_load(move || assert!(states.pin(peer, 1), "concurrent pin"));
+        assert!(states.allocate(0).is_none(),
+                "engine 0 must not take the last free node while holding one, even when a pin lands mid-count (shared={shared})");
+        assert_eq!(states.used(), STATE_COUNT - 1, "the pinned slot stays used (shared={shared})");
+        assert!(states.allocate(1).is_some(), "the peer can still take the last node (shared={shared})");
+        let _ = (mine, rest);
+    }
+    println!("WorkStates used(): a pin between its reads keeps the slot counted, so may_take still reserves the peer's node");
+}
+
 fn work_states_pin_prevents_same_context_reuse() {
     use crate::identity::{WorkStates, STATE_COUNT};
     let states = WorkStates::new();
@@ -1111,6 +1169,7 @@ fn work_states_pin_prevents_same_context_reuse() {
 
 fn main() {
     work_states_pin_prevents_same_context_reuse();
+    work_states_used_sees_concurrent_pin();
     now::uncached_pooled();
     now::return_classes();
     now::full_family();

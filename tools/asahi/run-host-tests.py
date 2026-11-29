@@ -407,6 +407,7 @@ ASAHI_TESTS = {
                                    'reuse-killed-work-state', 'reuse-stampless-drained-work-state',
                                    'reuse-failed-work-state', 'drop-stampless-work-lease',
                                    'drop-stampless-drain-pin', 'same-context-reuse-pinned-slot',
+                                   'used-pin-first', 'used-pin-first-shared',
                                    'reuse-recycled-descriptor-ring', 'uncached-nodes',
                                    'uncached-descriptors', 'cached-queue-records', 'cached-scheduler',
                                    'defer-unexposed', 'unexposed-head'), []),

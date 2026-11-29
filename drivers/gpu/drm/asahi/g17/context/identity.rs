@@ -327,19 +327,22 @@ impl WorkStates {
             .min_by_key(|&live| live.wrapping_sub(word) as i32)
     }
 
+    /// Slots in use, pinned ones included. The live words (or the shared claims) are read
+    /// before the pin mask: `pin` sets its bit before it clears the slot's live word and
+    /// claim, so a slot a concurrent `pin` has just freed is seen pinned here, never free.
     pub(super) fn used(&self) -> usize {
-        let pinned = self.pinned.load(Ordering::Acquire);
         if let Some(claims) = &self.claims {
-            return (claims.load(Ordering::Acquire) | pinned).count_ones() as usize;
+            let claimed = claims.load(Ordering::Acquire);
+            return (claimed | self.pinned.load(Ordering::Acquire)).count_ones() as usize;
         }
-        self.live
+        let live = self
+            .live
             .iter()
             .enumerate()
-            .filter(|&(i, word)| {
-                i != STATE_COUNT
-                    && (word.load(Ordering::Acquire) != FREE || (pinned & (1u64 << i)) != 0)
-            })
-            .count()
+            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)
+            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));
+        let pinned = self.pinned.load(Ordering::Acquire) & !(1u64 << STATE_COUNT);
+        (live | pinned).count_ones() as usize
     }
 }
 impl RenderSlots {
