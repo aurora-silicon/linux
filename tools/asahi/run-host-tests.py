@@ -95,7 +95,7 @@ ASAHI_TESTS = {
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
-                       'ignore-typec-routes'], []),
+                       'ignore-typec-routes', 'ignore-fixed-phy'], []),
     'dptx-set-active-lane-count-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-fixed-phy', 'skip-all-unexpected'], []),
     'dcpext26-wire-tests.py': [([], PASS)],
@@ -182,7 +182,8 @@ ASAHI_TESTS = {
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
         + mutations('--mutation', ('round-up', 'cpu-unaligned', 'seg-cpu-unaligned',
-                                   'seg-any-size', 'ref-index-upper', 'frame-width-unchecked'), out()),
+                                   'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
+                                   'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     # The old revision wraps the PP kick count of 256 and more tiles.
     'avd-pp-count-tests.py': [([], PASS),
@@ -314,13 +315,15 @@ ASAHI_TESTS = {
                                    'spare-detach-reassigns'), []),
     'g17-capacity-backoff-tests.py': [([], PASS)],
     'g17-capacity-fault-tests.py': [([], PASS)],
+    'g17-chunk-work-guard-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',
                                    'crossed-behind-owed', 'owed-classified', 'rebind-check-entry',
                                    'timeout-fails-retired', 'no-owed-poll', 'count-recordless',
-                                   'count-owed-twice'), []),
+                                   'count-owed-twice', 'forfeit-spared', 'forfeit-unclassified'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
     'g17-compute-retired-tests.py': [([], PASS)]
@@ -415,6 +418,9 @@ ASAHI_TESTS = {
                                    'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
                                    'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
                                    'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
+    'g17-output-fence-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
+                                   'check-outside-lock'), []),
     'g17-owner-release-order-tests.py': [([], PASS)],
     'g17-pool-release-tests.py': [([], PASS)],
     # no-drain-release is the old rule: only a lease ends a slot's quarantine.
@@ -476,6 +482,7 @@ ASAHI_TESTS = {
     'pmp-agx-vote-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'pmp-floor-tests.py': [([], PASS)] + mutations('--mutant', ['no-hold', 'no-rate', 'no-streak', 'bad-word', 'foreign-ok', 'no-names', 'no-sum', 'zero-ok', 'lane-wide', 'class-twice'], []),
     'pmp-j613-hwmon-tests.py': [([], PASS)],
+    'pmp-thermal-poll-tests.py': [([], PASS)],
     'pmu-rtc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
