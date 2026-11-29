@@ -156,6 +156,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan'), out()),
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
+    'apple-dart-dispext-window-tests.py': [([], PASS)]
+        + mutations('--mutation', ('single-slice-only', 'allow-second-slice-dva',
+                                   'skip-second-slice-unmap', 'claim-before-alloc'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
@@ -271,6 +274,11 @@ ASAHI_TESTS = {
                                    'skip-existing-shared-check',
                                    'partial-publish-before-validate', 'info-in-private-leak',
                                    'premature-free-in-flight'), out()),
+    'g14-v27-2-try-bind-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('blocking-bind', 'no-peer-try-bind', 'fail-when-running',
+                                   'no-retry-arm', 'no-bind-timeout', 'poison-vm-on-timeout',
+                                   'prepare-before-bind', 'keep-waiting-bind-on-withdraw',
+                                   'keep-waiting-bind-across-sleep'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -380,6 +388,11 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound',), []),
+    'g17-direct-stage-prefixes-tests.py': [([], PASS)]
+        + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
+                                   'skip-tiling-prefix', 'skip-compute-resolve',
+                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
@@ -521,6 +534,8 @@ ASAHI_RUST.append('pmp-alloc-tests.rs')
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
+     ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
