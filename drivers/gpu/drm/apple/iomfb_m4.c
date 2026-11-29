@@ -2208,7 +2208,7 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	     !r->power_done || !r->background_done || !dcp->scanout))
 		return -EINVAL;
 	if ((primary && frame && (check(frame) || frame->width != width ||
-				  frame->height != height)) ||
+				  frame->height + frame->dst_y != height)) ||
 	    (upper && dcp_m4_upper_check_on(upper, width, height)))
 		return -EINVAL;
 	/*
@@ -2725,7 +2725,12 @@ int iomfb_m4_init(struct apple_dcp *owner)
 		return -ENOMEM;
 	dcp->owner = owner;
 	dcp->dev = dev;
-	dcp->bw_mailbox = dcp_m4_bw_mailbox(dev);
+	/*
+	 * The 26.6.2 panel path runs without the realtime bandwidth mailbox;
+	 * the slot the DT gives the internal DCP is the firmware-27 backend's.
+	 */
+	if (external)
+		dcp->bw_mailbox = dcp_m4_bw_mailbox(dev);
 	mutex_init(&dcp->lock);
 	mutex_init(&dcp->ext_modes_lock);
 	spin_lock_init(&dcp->state_lock);
@@ -3564,8 +3569,9 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	return ret;
 }
 
-int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
-		     dma_addr_t dva, size_t mapped)
+/* As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. */
+int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+			dma_addr_t dva, size_t mapped, u32 dst_y)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	struct drm_framebuffer *retire = NULL;
@@ -3577,8 +3583,9 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
 	     fb->format->format != DRM_FORMAT_ARGB8888))
 		return -EINVAL;
-	ret = dcp_m4_direct_frame(&frame, dva, mapped, fb->width, fb->height,
-				  fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888);
+	ret = dcp_m4_direct_frame_at(&frame, dva, mapped, fb->width, fb->height,
+				     fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888,
+				     dst_y);
 	if (ret)
 		return ret;
 	/* A power-down not yet started is not needed; one under way finishes first. */
@@ -3624,6 +3631,12 @@ out:
 	if (retire)
 		drm_framebuffer_put(retire);
 	return ret;
+}
+
+int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+		     dma_addr_t dva, size_t mapped)
+{
+	return iomfb_m4_present_at(owner, fb, dva, mapped, 0);
 }
 
 int iomfb_m4_blank(struct apple_dcp *owner)
@@ -5832,6 +5845,23 @@ bool iomfb_m4_ext_stopped(struct apple_dcp *owner)
 		return false;
 	mutex_lock(&dcp->lock);
 	stopped = dcp->ext_stopped;
+	mutex_unlock(&dcp->lock);
+	return stopped;
+}
+
+/*
+ * Its CPU is down for the sleep: an external DCP stopped for a deep sleep, or
+ * an internal one powered down with its domains (iomfb_m4_power_gate()).
+ */
+bool iomfb_m4_sleep_stopped(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	bool stopped;
+
+	if (!dcp)
+		return false;
+	mutex_lock(&dcp->lock);
+	stopped = dcp->ext_stopped || dcp->gated;
 	mutex_unlock(&dcp->lock);
 	return stopped;
 }
