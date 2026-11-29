@@ -3142,10 +3142,14 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	ch->cookies[ch->depth] = NULL;
 	ch->output[ch->depth] = NULL;
 
-	/* dcp_push() saves a record's address with every command: this slot holds none. */
+	/*
+	 * dcp_push() saves a record's address with every command: this slot holds none.
+	 * A callback it still has is run without an output, as for a corrupt record below.
+	 */
 	if (!out) {
-		dev_warn(dcp->dev, "ignoring ack for an empty call slot on context %X\n",
-			 context);
+		dev_warn(dcp->dev, "ack for an empty call slot on context %X\n", context);
+		if (cb)
+			cb(dcp, NULL, cookie);
 		return;
 	}
 
