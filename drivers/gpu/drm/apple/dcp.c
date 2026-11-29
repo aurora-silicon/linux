@@ -4862,10 +4862,11 @@ static void dcp_dpavctrl_service_init(struct apple_epic_service *service,
 		d->dpavctrl_late_service = service;
 
 	/*
-	 * The internal panel announces only the AV controller on interface 5
-	 * and the deferred DP controller on interface 7.
+	 * The internal processor announces only the AV controller on
+	 * interface 5 and the deferred DP controller on interface 7, with a
+	 * panel or without one (the J575c).
 	 */
-	if (dcp_has_panel(dcp)) {
+	if (!dcp_desktop_external(dcp)) {
 		if (d->dpavctrl_av_controller[1] && d->dpavctrl_late_service)
 			complete_all(&d->dpavctrl_ready);
 	} else if (service->ep->num_channels >= 4) {
