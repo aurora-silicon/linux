@@ -2336,6 +2336,20 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 {
 	int ret;
 
+	/*
+	 * O_NONBLOCK never invokes synchronous wake or waits for sleep/park
+	 * transitions; verify both flags under s->lock before admitting.
+	 */
+	if (nonblock) {
+		if (READ_ONCE(s->asleep) || READ_ONCE(s->parked))
+			return -EAGAIN;
+		mutex_lock(s->lock);
+		if (!s->asleep && !s->parked)
+			return 0;
+		mutex_unlock(s->lock);
+		return -EAGAIN;
+	}
+
 	for (;;) {
 		/* A parked engine comes up for its first request. */
 		if (READ_ONCE(s->parked) && s->ops->wake) {
@@ -2343,9 +2357,6 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 			if (ret && ret != -EAGAIN)
 				return ret;
 		}
-		/* O_NONBLOCK: a clean -EAGAIN while the engine is cycled. */
-		if (nonblock && READ_ONCE(s->asleep))
-			return -EAGAIN;
 		ret = wait_event_freezable(s->wake, !READ_ONCE(s->asleep) ||
 					   (READ_ONCE(s->parked) && s->ops->wake &&
 					    !READ_ONCE(s->wake_blocked)));
