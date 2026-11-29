@@ -28,7 +28,7 @@
  * Scanout is one plane, XRGB8888 or ARGB8888, linear, exactly the mode size.
  * Each flush is one swap, completed when the firmware reports that swap id,
  * and then the page-flip event is sent. The notch rows (apple,notch-height,
- * unless appledrm.show_notch=1) are outside the mode and stay black.
+ * unless the boot loader kept them) are outside the mode and stay black.
  */
 
 #include <linux/backlight.h>
@@ -272,20 +272,10 @@ struct apple_dcp_v26 {
 /* One DCP session per boot: RTKit is never started twice. */
 static bool dcp_v26_session;
 
-static bool j613_25g83_swap_timestamps = true;
-module_param(j613_25g83_swap_timestamps, bool, 0644);
-MODULE_PARM_DESC(j613_25g83_swap_timestamps,
-		 "J613/25G83: time-stamp swaps on a 120 Hz variable-refresh panel so they are shown at 120 Hz, not 60 Hz (default: on)");
-
 static unsigned int j613_25g83_refresh = 120;
 module_param(j613_25g83_refresh, uint, 0444);
 MODULE_PARM_DESC(j613_25g83_refresh,
 		 "J613/25G83: preferred refresh of the built-in display: 120 (variable refresh, ProMotion) or 60 (locked); both modes stay available (default: 120)");
-
-static bool j613_25g83_flip_timestamp = true;
-module_param(j613_25g83_flip_timestamp, bool, 0644);
-MODULE_PARM_DESC(j613_25g83_flip_timestamp,
-		 "J613/25G83: stamp page-flip events with the arrival of the firmware's swap-complete message; off: when the flush ends, less 1 ms (default: on)");
 
 static int dcp_v26_callback(void *cookie, u32 tag, const void *input, u32 in_size,
 			    void *output, u32 out_size);
@@ -554,6 +544,24 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 	}
 	if (tag == D(576) && SHAPE(4, 0))
 		return 0;
+	/*
+	 * Callbacks the firmware sends when the display is powered down (A473, observed in
+	 * macOS's panel-off and in Linux's sleep calls), answered as the H17P and M4 drivers
+	 * answer them: a no-op (D2), swap_complete_intent_gated (D592, a no-op),
+	 * powerUpDART (D572, success) and get_calendar_time_ms (D209).
+	 */
+	if ((tag == D(2) && SHAPE(0, 0)) || (tag == D(592) && SHAPE(20, 0)))
+		return 0;
+	if (tag == D(572) && SHAPE(4, 4)) {
+		if (v26->dcp)
+			dcp_s2r_dart_power(v26->dcp, get_unaligned_le32(in));
+		memset(out, 0, 4);
+		return 0;
+	}
+	if (tag == D(209) && SHAPE(0, 8)) {
+		put_unaligned_le64(ktime_get_real_ns() / NSEC_PER_MSEC, out);
+		return 0;
+	}
 	if (tag == D(300) && SHAPE(16, 0)) {
 		dcp_v26_publish(v26, in);
 		return 0;
@@ -782,6 +790,8 @@ static void dcp_v26_idle(struct work_struct *work)
 	if (ret && ret != -ETIMEDOUT && ret != -EAGAIN) {
 		v26->failed = true;
 		dev_err(v26->dev, "DCP notification failed: %d; recovery requires a reboot\n", ret);
+		/* Nothing pumps the link again: stop it queueing events. */
+		dcp_v26_link_fail(&v26->link);
 	}
 	mutex_unlock(&v26->lock);
 }
@@ -1079,6 +1089,7 @@ int iomfb_v26_6_probe(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 	dcp->v26 = v26;
+	WRITE_ONCE(dcp->pmp_display_acked, true);
 	dev_info(dev, "PMP running with the display request acknowledged\n");
 	return 0;
 }
@@ -1282,9 +1293,9 @@ static int dcp_v26_present_show(struct seq_file *m, void *unused)
 	snap->vrr = v26->vrr;
 	mutex_unlock(&v26->lock);
 
-	seq_printf(m, "vrr %d\nrefresh %u\ntimed %d\ntimestamps %d\nflip_timestamp %d\nswaps %llu\n",
+	/* timestamps and flip_timestamp are always on; the lines stay for readers. */
+	seq_printf(m, "vrr %d\nrefresh %u\ntimed %d\ntimestamps 1\nflip_timestamp 1\nswaps %llu\n",
 		   snap->vrr, READ_ONCE(v26->refresh), READ_ONCE(v26->timed),
-		   READ_ONCE(j613_25g83_swap_timestamps), READ_ONCE(j613_25g83_flip_timestamp),
 		   snap->history_count);
 	seq_puts(m, "# id surface timed start_ns submitted_ns replied_ns completed_ns\n");
 	first = snap->history_count > DCP_V26_HISTORY ? snap->history_count - DCP_V26_HISTORY : 0;
@@ -1469,6 +1480,8 @@ fail:
 	dev_err(dcp->dev,
 		"%s display not started: %s failed: %d; the boot framebuffer stays (reboot to retry)\n",
 		v26->board->name, step, ret);
+	/* Nothing pumps a failed session: stop the link queueing events. */
+	dcp_v26_link_fail(&v26->link);
 	return ret;
 }
 
@@ -1602,7 +1615,7 @@ static int dcp_v26_swap(struct apple_dcp_v26 *v26, const u8 *surface, u64 iova,
 		dcp_v26_encode_swap(swap, id, DCP_V26_BLACK, surface, iova, width, height,
 				    dst_y, DCP_V26_LAYER);
 		/* A target long past: show it at the next refresh, as on M1/M2. */
-		if (surface && READ_ONCE(v26->timed) && READ_ONCE(j613_25g83_swap_timestamps)) {
+		if (surface && READ_ONCE(v26->timed)) {
 			dcp_v26_swap_set_timing(swap, 120);
 			rec.timed = 1;
 		}
@@ -1617,6 +1630,8 @@ static int dcp_v26_swap(struct apple_dcp_v26 *v26, const u8 *surface, u64 iova,
 	}
 	if (ret) {
 		v26->failed = true;
+		/* Nothing pumps a failed session: stop the link queueing events. */
+		dcp_v26_link_fail(&v26->link);
 	} else {
 		dcp_v26_brightness_done(v26, brightness);
 		rec.replied = v26->link.reply_time;
@@ -1774,21 +1789,18 @@ void iomfb_v26_6_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		p = crtc->primary->state;
 	fb = p && p->visible ? p->fb : NULL;
 	dcp->swap_start = ktime_get();
-	if (!dcp->v26 || !dcp_v26_present(dcp->v26, fb, dcp->notch_height, &presented, cs)) {
+	if (READ_ONCE(dcp->sleep_cold_stopped) || !dcp->v26 ||
+	    !dcp_v26_present(dcp->v26, fb, dcp->notch_height, &presented, cs)) {
 		dcp_v26_cancel_event(dcp);
 		return;
 	}
-	if (READ_ONCE(j613_25g83_flip_timestamp)) {
-		/*
-		 * The flip completed when the firmware's swap-complete message
-		 * came in, not when this worker got to run: stamp the event with
-		 * that time as it is (no swap_start correction).
-		 */
-		dcp->swap_start = KTIME_MIN;
-		dcp_drm_crtc_page_flip(dcp, presented);
-	} else {
-		dcp_drm_crtc_page_flip(dcp, ktime_get());
-	}
+	/*
+	 * The flip completed when the firmware's swap-complete message
+	 * came in, not when this worker got to run: stamp the event with
+	 * that time as it is (no swap_start correction).
+	 */
+	dcp->swap_start = KTIME_MIN;
+	dcp_drm_crtc_page_flip(dcp, presented);
 }
 
 /*
@@ -1927,4 +1939,82 @@ void iomfb_v26_6_poweroff(struct apple_dcp *dcp)
 		dcp_v26_brightness_power(dcp->v26, false);
 		dcp_v26_present(dcp->v26, NULL, 0, NULL, NULL);
 	}
+}
+
+/*
+ * Calls the 26.6 firmware receives from macOS before a system sleep, in the order and
+ * with the inputs observed on its mailbox and RPC memory.
+ * The panel-off group: A414 (8 zero bytes; reply 1), A478 (reply 1) twice, A476(1),
+ * A478, A412 (reply 1), A473 (16 zero bytes; reply 8 zero bytes), A500 (0, 0).
+ * The sleep-entry group: A478, A476(1), A473 (bytes 8, 11 and 12 set to 1), A115
+ * (reply 0), A500 (0, 1). @groups: 1 sends the sleep-entry group only, 2 sends the
+ * panel-off group first, then the sleep-entry group. Every reply is compared with
+ * the expected firmware reply; a mismatch returns -EPROTO.
+ */
+static int dcp_v26_sleep_call(struct apple_dcp_v26 *v26, u32 tag, const void *in, u32 in_size,
+			      const void *want, u32 want_size, bool *same)
+{
+	u8 out[8] = {};
+	int ret;
+
+	ret = dcp_v26_call(v26, tag, in, in_size, want_size ? out : NULL, want_size, 0);
+	if (!ret && want_size && memcmp(out, want, want_size)) {
+		dev_warn(v26->dev, "sleep call %#x reply %*ph, expected %*ph\n", tag, want_size,
+			 out, want_size, want);
+		*same = false;
+	}
+	return ret;
+}
+
+int dcp_v26_sleep_calls(struct apple_dcp *dcp, int groups)
+{
+	static const u8 zero16[16], one[4] = { 1 }, one8[8] = { 1 };
+	static const u8 a473_entry[16] = { [8] = 1, [11] = 1, [12] = 1 };
+	static const u8 a500_off[4] = { 0, 0 }, a500_entry[4] = { 0, 1 };
+	struct apple_dcp_v26 *v26 = dcp->v26;
+	bool same = true;
+	int ret = 0;
+
+	if (!v26 || !v26->started)
+		return -ENODEV;
+	mutex_lock(&v26->lock);
+	if (groups >= 2) {
+		ret = dcp_v26_sleep_call(v26, A(414), zero16, 8, one8, 8, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(478), NULL, 0, one, 4, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(478), NULL, 0, one, 4, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(476), one, 4, NULL, 0, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(478), NULL, 0, one, 4, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(412), NULL, 0, one, 4, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(473), zero16, 16, zero16, 8, &same);
+		if (!ret)
+			ret = dcp_v26_sleep_call(v26, A(500), a500_off, 4, NULL, 0, &same);
+		dev_dbg(v26->dev, "panel-off calls before sleep: %d\n", ret);
+	}
+	if (!ret)
+		ret = dcp_v26_sleep_call(v26, A(478), NULL, 0, one, 4, &same);
+	if (!ret)
+		ret = dcp_v26_sleep_call(v26, A(476), one, 4, NULL, 0, &same);
+	if (!ret)
+		ret = dcp_v26_sleep_call(v26, A(473), a473_entry, 16, zero16, 8, &same);
+	if (!ret)
+		ret = dcp_v26_sleep_call(v26, A(115), NULL, 0, zero16, 4, &same);
+	if (!ret)
+		ret = dcp_v26_sleep_call(v26, A(500), a500_entry, 4, NULL, 0, &same);
+	mutex_unlock(&v26->lock);
+	if (!ret && !same)
+		ret = -EPROTO;
+	dev_dbg(v26->dev, "sleep calls (groups %d): %d, replies %s expected\n", groups, ret,
+		same ? "matched" : "differed from");
+	return ret;
+}
+
+struct apple_rtkit *dcp_v26_rtkit(struct apple_dcp *dcp)
+{
+	return dcp->v26 ? dcp->v26->rtk : NULL;
 }

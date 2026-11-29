@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 /*
- * Apple T6040 Type-C PHY -- USB2 and USB3 host
+ * Apple T6040 Type-C PHY -- USB2 host and device, USB3 host
  *
  * This deliberately does not share the T8103/T8122 ATC PHY compatible. T6040
  * has CIO4/TB5-era resources and a different event-bank layout. The
- * implemented operations are the USB2 host sequence and the USB3 host attach
- * (mode 4) decoded from the paired AppleT6040TypeCPhy driver.
+ * implemented operations are the USB2 host and device sequences and the USB3
+ * host attach (mode 4).
+ *
+ * USB2 device: the same eUSB2 power-on as the host, with the device tunables
+ * from the boot loader instead of the host one (without them the port stays a
+ * host), the role signature cleared and
+ * VBUS forced valid (the Type-C port controller, not this PHY, sees VBUS: the
+ * controller only enters device mode once the port controller has reported a
+ * USB data connection from a host). The USB3 PHY has no device sequence, so a
+ * device port runs at high speed with its PIPE on the dummy PHY.
  *
  * USB3: the Type-C orientation switch records the plug orientation; power_on
  * of the USB3 PHY wakes the PHY, applies the tunables and the crossbar for
@@ -57,7 +65,7 @@
 
 #define T6040_USB2_USBCTL		0x00
 #define T6040_USB2_USBCTL_MODE		GENMASK(2, 0)
-#define T6040_USB2_USBCTL_MODE_HOST	2
+#define T6040_USB2_USBCTL_MODE_HOST	2	/* "run": host and device alike */
 
 #define T6040_USB2_CTL			0x04
 #define T6040_USB2_CTL_RESET		BIT(0)
@@ -68,6 +76,8 @@
 #define T6040_USB2_SIG			0x08
 #define T6040_USB2_SIG_VBUSDET_FORCE_VAL	BIT(0)
 #define T6040_USB2_SIG_VBUSDET_FORCE_EN	BIT(1)
+#define T6040_USB2_SIG_VBUSVLDEXT_FORCE_VAL	BIT(2)
+#define T6040_USB2_SIG_VBUSVLDEXT_FORCE_EN	BIT(3)
 #define T6040_USB2_SIG_HOST_0		BIT(12)
 #define T6040_USB2_SIG_HOST_1		BIT(13)
 #define T6040_USB2_SIG_HOST_2		BIT(14)
@@ -175,6 +185,14 @@
 #define T6040_CPU_EP_APP		32
 #define T6040_CPU_MSG_POWER_DOWN	0x0100000000000000ULL
 
+/*
+ * A coprocessor that did not acknowledge Power Down, did not stop cleanly or
+ * did not tune the PHY gets its domains power-cycled and one more complete
+ * bring-up. Why it gets into that state is not known yet, see
+ * https://github.com/aurora-silicon/linux/issues/2315: every step is logged,
+ * and debugfs counts the recoveries and the bring-ups that failed, so that the
+ * retry does not hide how often it happens or whether it worked.
+ */
 #define T6040_RECOVERY_RETRIES		1
 
 static unsigned int recovery_dwell_ms = 50;
@@ -182,9 +200,20 @@ module_param(recovery_dwell_ms, uint, 0644);
 MODULE_PARM_DESC(recovery_dwell_ms,
 		 "PHY coprocessor hard-recovery off dwell in milliseconds (minimum 1, default 50)");
 
+/*
+ * @hard_recoveries: domain power cycles started, @retried: bring-ups tried
+ * again, @exhausted: bring-ups that failed with no retry left, @failed: all
+ * bring-ups that failed, also by a power cycle, a wake that did not work or a
+ * runtime resume that did not. The counts are atomic: debugfs reads them
+ * without the PHY lock while a recovery updates them under it.
+ */
 struct t6040_recovery_state {
 	bool cycle_pending;
 	u8 retries;
+	atomic_t hard_recoveries;
+	atomic_t retried;
+	atomic_t exhausted;
+	atomic_t failed;
 };
 
 static void t6040_recovery_power_down(struct t6040_recovery_state *state,
@@ -203,10 +232,19 @@ static bool t6040_recovery_start(struct t6040_recovery_state *state)
 static bool t6040_recovery_retry(struct t6040_recovery_state *state)
 {
 	state->cycle_pending = true;
-	if (state->retries >= T6040_RECOVERY_RETRIES)
+	if (state->retries >= T6040_RECOVERY_RETRIES) {
+		atomic_inc(&state->exhausted);
 		return false;
+	}
 	state->retries++;
+	atomic_inc(&state->retried);
 	return true;
+}
+
+/* The bring-up gave up, on any path: the port has no USB3 or CIO until the next one. */
+static void t6040_recovery_failed(struct t6040_recovery_state *state)
+{
+	atomic_inc(&state->failed);
 }
 
 static void t6040_recovery_complete(struct t6040_recovery_state *state)
@@ -281,6 +319,9 @@ struct t6040_usb2_phy {
 	struct apple_tunable *tunable_pipehandler;
 	/* ADT tunable_USB2PHY_HOST, applied after the signal setup. */
 	struct apple_tunable *tunable_usb2_host;
+	/* ADT tunable_USB2PHY_DFLT and _DEV, applied in their place for device mode. */
+	struct apple_tunable *tunable_usb2_default;
+	struct apple_tunable *tunable_usb2_device;
 	struct apple_rtkit *rtk;
 	struct device *mbox_dev;
 	struct completion app_reply;
@@ -294,6 +335,9 @@ struct t6040_usb2_phy {
 	bool usb3_lent;		/* DP mode took the lanes of this Type-C port */
 	bool pipe_switched;	/* the controller's PIPE runs on this PHY */
 	bool cio_up;		/* the lanes run USB4/Thunderbolt */
+	u8 tun_rate[2];		/* DP tunnel link rate per DP IN adapter, 0 = off */
+	bool tun_pre;		/* switch 1 is held for DP IN 1 alone */
+	bool tun_pll;		/* AUSPLL programmed for DP tunnels */
 
 	/* DisplayPort; dp_ok is false when the DT lacks a DP route */
 	struct phy *dp;
@@ -327,11 +371,27 @@ static inline void t6040_usb2_clear32(void __iomem *reg, u32 clear)
 	t6040_usb2_mask32(reg, clear, 0);
 }
 
+static int t6040_usb2_validate(struct phy *phy, enum phy_mode mode, int submode,
+			       union phy_configure_opts *opts)
+{
+	struct t6040_usb2_phy *tphy = phy_get_drvdata(phy);
+
+	if (mode == PHY_MODE_USB_HOST)
+		return 0;
+	/*
+	 * Device mode runs on the boot loader's device tunables. Without them
+	 * the port stays a host rather than run an untuned device mode.
+	 */
+	if (mode == PHY_MODE_USB_DEVICE && tphy->tunable_usb2_device)
+		return 0;
+	return -EOPNOTSUPP;
+}
+
 static int t6040_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct t6040_usb2_phy *tphy = phy_get_drvdata(phy);
 
-	if (mode != PHY_MODE_USB_HOST)
+	if (t6040_usb2_validate(phy, mode, submode, NULL))
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&tphy->lock);
@@ -348,16 +408,37 @@ static int t6040_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 #define T6040_USB2_SIG_INIT	(T6040_USB2_SIG_HOST_0 | T6040_USB2_SIG_HOST_1 | \
 				 T6040_USB2_SIG_HOST_2 | T6040_USB2_SIG_VBUSDET_FORCE_VAL | \
 				 T6040_USB2_SIG_VBUSDET_FORCE_EN)
+#define T6040_USB2_SIG_ROLE	(T6040_USB2_SIG_HOST_0 | T6040_USB2_SIG_HOST_1 | \
+				 T6040_USB2_SIG_HOST_2)
+#define T6040_USB2_SIG_VBUSVLDEXT (T6040_USB2_SIG_VBUSVLDEXT_FORCE_VAL | \
+				   T6040_USB2_SIG_VBUSVLDEXT_FORCE_EN)
+/* The signal bits power_on programs and checks in both roles. */
+#define T6040_USB2_SIG_CHECKED	(T6040_USB2_SIG_INIT | T6040_USB2_SIG_VBUSVLDEXT)
 
-static u32 t6040_usb2_sig_want(struct t6040_usb2_phy *tphy)
+static u32 t6040_usb2_sig_tunable(u32 sig, const struct apple_tunable *t)
 {
-	struct apple_tunable *t = tphy->tunable_usb2_host;
-	u32 want = T6040_USB2_SIG_INIT;
 	size_t i;
 
 	for (i = 0; t && i < t->sz; i++)
 		if (t->values[i].offset == T6040_USB2_SIG)
-			want = (want & ~t->values[i].mask) | t->values[i].value;
+			sig = (sig & ~t->values[i].mask) | t->values[i].value;
+	return sig;
+}
+
+/* The checked signal bits as power_on leaves them in the current mode. */
+static u32 t6040_usb2_sig_want(struct t6040_usb2_phy *tphy)
+{
+	u32 want = T6040_USB2_SIG_INIT;
+
+	if (tphy->mode == PHY_MODE_USB_DEVICE) {
+		want = t6040_usb2_sig_tunable(want, tphy->tunable_usb2_default);
+		want = t6040_usb2_sig_tunable(want, tphy->tunable_usb2_device);
+		want = (want & ~T6040_USB2_SIG_ROLE) | T6040_USB2_SIG_VBUSVLDEXT;
+		return want & T6040_USB2_SIG_CHECKED;
+	}
+
+	want = t6040_usb2_sig_tunable(want, tphy->tunable_usb2_default);
+	want = t6040_usb2_sig_tunable(want, tphy->tunable_usb2_host);
 	return want & T6040_USB2_SIG_INIT;
 }
 
@@ -370,7 +451,7 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (tphy->shutdown_failed)
 		return -EIO;
 
-	if (tphy->mode != PHY_MODE_USB_HOST)
+	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
 	if (tphy->powered)
 		return 0;
@@ -391,13 +472,33 @@ static int t6040_usb2_power_on(struct phy *phy)
 	t6040_usb2_set32(tphy->usb2 + T6040_USB2_SIG,
 			 T6040_USB2_SIG_VBUSDET_FORCE_EN);
 
-	/*
-	 * The host tunable then sets the signal fields for host mode: on the
-	 * J616s it clears SIG[14:12] again (mask 0x7003, value 0x3). Left at
-	 * their init values, which are the device-mode ones, the USB2 port
-	 * never sees a connect.
-	 */
-	apple_tunable_apply(tphy->usb2, tphy->tunable_usb2_host);
+	if (tphy->mode == PHY_MODE_USB_DEVICE) {
+		/*
+		 * Device mode takes the default and device tunables instead. On
+		 * the J616s they leave SIG[14:12] set (SIG reads 0x01c0700f), and
+		 * with those set a host never sees the device connect: clear them,
+		 * as the host tunable does for host mode. VBUS is the port
+		 * controller's: force it valid, or the controller sees no session
+		 * (J616s USB2 device row, aura#245, 2026-11-19).
+		 */
+		apple_tunable_apply(tphy->usb2, tphy->tunable_usb2_default);
+		apple_tunable_apply(tphy->usb2, tphy->tunable_usb2_device);
+		t6040_usb2_clear32(tphy->usb2 + T6040_USB2_SIG, T6040_USB2_SIG_ROLE);
+		t6040_usb2_set32(tphy->usb2 + T6040_USB2_SIG, T6040_USB2_SIG_VBUSVLDEXT);
+	} else {
+		/*
+		 * The host tunable then sets the signal fields for host mode: it
+		 * clears SIG[14:12] again.
+		 * Left at their init values the USB2 port never sees a connect.
+		 * The default tunable, when the boot loader provides it, goes
+		 * first, as for a device: fields only the device tunable writes
+		 * do not carry over from a device session.
+		 */
+		apple_tunable_apply(tphy->usb2, tphy->tunable_usb2_default);
+		apple_tunable_apply(tphy->usb2, tphy->tunable_usb2_host);
+		/* Forced VBUS valid belongs only to the device role. */
+		t6040_usb2_clear32(tphy->usb2 + T6040_USB2_SIG, T6040_USB2_SIG_VBUSVLDEXT);
+	}
 
 	msleep(10);
 
@@ -431,7 +532,7 @@ static int t6040_usb2_power_on(struct phy *phy)
 			  T6040_USB2_USBCTL_MODE,
 			  T6040_USB2_USBCTL_MODE_HOST);
 
-	/* Confirm the programmed fields before the core can start the host. */
+	/* Confirm the programmed fields before the core can start. */
 	sig_want = t6040_usb2_sig_want(tphy);
 	ctl = readl(tphy->usb2 + T6040_USB2_CTL);
 	sig = readl(tphy->usb2 + T6040_USB2_SIG);
@@ -443,7 +544,7 @@ static int t6040_usb2_power_on(struct phy *phy)
 	    (ctl & (T6040_USB2_CTL_RESET | T6040_USB2_CTL_PORT_RESET |
 		    T6040_USB2_CTL_SIDDQ | T6040_USB2_CTL_APB_RESET_N)) !=
 		   T6040_USB2_CTL_APB_RESET_N ||
-	    (sig & T6040_USB2_SIG_INIT) != sig_want ||
+	    (sig & T6040_USB2_SIG_CHECKED) != sig_want ||
 	    (tune & (T6040_USB2_MISCTUNE_APBCLK_GATE_OFF |
 		     T6040_USB2_MISCTUNE_REFCLK_GATE_OFF)) ||
 	    (mode & T6040_USB2_USBCTL_MODE) != T6040_USB2_USBCTL_MODE_HOST ||
@@ -451,7 +552,8 @@ static int t6040_usb2_power_on(struct phy *phy)
 		goto failed;
 
 	tphy->powered = true;
-	dev_info(tphy->dev, "USB2 host sequence complete\n");
+	dev_info(tphy->dev, "USB2 %s sequence complete\n",
+		 tphy->mode == PHY_MODE_USB_DEVICE ? "device" : "host");
 	return 0;
 failed:
 	tphy->shutdown_failed = true;
@@ -513,11 +615,19 @@ static int t6040_usb2_power_off(struct phy *phy)
 		return -EIO;
 	tphy->shutdown_failed = false;
 	tphy->powered = false;
+	/*
+	 * dwc3-apple selects device mode before each device session; xHCI asks
+	 * for host mode only once the PHY is powered. Start the next session in
+	 * host mode, as at probe, or a host after a device session would power
+	 * on as a device and then fail xHCI's request.
+	 */
+	tphy->mode = PHY_MODE_USB_HOST;
 	return 0;
 }
 
 static const struct phy_ops t6040_usb2_phy_ops = {
 	.owner = THIS_MODULE,
+	.validate = t6040_usb2_validate,
 	.set_mode = t6040_usb2_set_mode,
 	.power_on = t6040_usb2_power_on,
 	.power_off = t6040_usb2_power_off,
@@ -832,6 +942,7 @@ static int t6040_usb3_hard_recover(struct t6040_usb2_phy *tphy)
 
 	if (WARN_ON(tphy->rtk))
 		t6040_rtkit_stop_transport(tphy);
+	atomic_inc(&tphy->recovery.hard_recoveries);
 
 	ret = pm_runtime_force_suspend(tphy->dev);
 	if (ret < 0)
@@ -1129,6 +1240,7 @@ sleep:
 	t6040_usb3_sleep(tphy);
 
 failed:
+	t6040_recovery_failed(&tphy->recovery);
 	dev_warn(tphy->dev, "USB3 PHY bring-up failed (%d), USB2 only\n", ret);
 }
 
@@ -1178,14 +1290,18 @@ static int t6040_usb3_power_off(struct phy *phy)
 }
 
 /*
- * Host only. dwc3-apple calls this after the core init and before xHCI
+ * dwc3-apple calls this after the core init and before xHCI or the gadget
  * starts; the xHCI root hub calls it again as it starts, also for a port
- * that stays at USB2, which must not fail.
+ * that stays at USB2, which must not fail. There is no SuperSpeed device
+ * sequence (t6040_usb3_validate()): a device role runs on USB2 and leaves
+ * the PIPE parked on its dummy producer, where power_off put it.
  */
 static int t6040_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct t6040_usb2_phy *tphy = phy_get_drvdata(phy);
 
+	if (mode == PHY_MODE_USB_DEVICE)
+		return 0;
 	if (mode != PHY_MODE_USB_HOST && mode != PHY_MODE_USB_HOST_SS)
 		return -EOPNOTSUPP;
 
@@ -1199,8 +1315,16 @@ static int t6040_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	return 0;
 }
 
+/* SuperSpeed host only: dwc3-apple runs a device role as a high-speed device. */
+static int t6040_usb3_validate(struct phy *phy, enum phy_mode mode, int submode,
+			       union phy_configure_opts *opts)
+{
+	return mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_HOST_SS ? 0 : -EOPNOTSUPP;
+}
+
 static const struct phy_ops t6040_usb3_phy_ops = {
 	.owner = THIS_MODULE,
+	.validate = t6040_usb3_validate,
 	.set_mode = t6040_usb3_set_mode,
 	.power_on = t6040_usb3_power_on,
 	.power_off = t6040_usb3_power_off,
@@ -1727,8 +1851,11 @@ static int t6040_cio_up_locked(struct t6040_usb2_phy *tphy)
 	tphy->usb3_lent = tphy->usb3_on;
 
 	ret = pm_runtime_resume_and_get(tphy->dev);
-	if (ret)
+	if (ret) {
+		/* No reference was taken: count the failed bring-up and put nothing. */
+		t6040_recovery_failed(&tphy->recovery);
 		return ret;
+	}
 
 	cycle = t6040_recovery_start(&tphy->recovery);
 retry:
@@ -1765,16 +1892,20 @@ retry:
 sleep:
 	t6040_usb3_sleep(tphy);
 put:
+	t6040_recovery_failed(&tphy->recovery);
 	pm_runtime_put(tphy->dev);
 	dev_warn(tphy->dev, "CIO PHY bring-up failed: %d\n", ret);
 	return ret;
 }
+
+static void t6040_tun_stop_all_locked(struct t6040_usb2_phy *tphy);
 
 static void t6040_cio_down_locked(struct t6040_usb2_phy *tphy)
 {
 	lockdep_assert_held(&tphy->lock);
 	if (!tphy->cio_up)
 		return;
+	t6040_tun_stop_all_locked(tphy);
 	t6040_phy_tx_cmn_down(tphy);
 	t6040_cio_rx_down(tphy);
 	fsleep(200);
@@ -1880,6 +2011,8 @@ static int t6040_dp_validate(struct phy *phy, enum phy_mode mode, int submode,
 	return 0;
 }
 
+static int t6040_tun_rate_locked(struct t6040_usb2_phy *tphy, unsigned int dpin, u8 rate);
+
 static int t6040_dp_configure(struct phy *phy, union phy_configure_opts *opts_)
 {
 	struct t6040_usb2_phy *tphy = phy_get_drvdata(phy);
@@ -1888,6 +2021,13 @@ static int t6040_dp_configure(struct phy *phy, union phy_configure_opts *opts_)
 	int ret;
 
 	guard(mutex)(&tphy->lock);
+	/* A DP tunnel's pixel clock, PHY in CIO: see "DP tunnels" below. */
+	if (opts->set_tunnel_rate) {
+		if (opts->set_rate || opts->set_lanes || opts->set_voltages ||
+		    opts->tunnel_dpin > 1)
+			return -EINVAL;
+		return t6040_tun_rate_locked(tphy, opts->tunnel_dpin, opts->tunnel_rate);
+	}
 	if (!tphy->dp_up)
 		return -EINVAL;
 	if ((opts->set_lanes || opts->set_voltages) &&
@@ -1949,6 +2089,298 @@ static const struct phy_ops t6040_dp_phy_ops = {
 	.validate = t6040_dp_validate,
 	.set_mode = t6040_dp_set_mode,
 };
+
+/* ---- DP tunnels: the pixel clocks of the router's DP IN adapters (PHY in CIO) ----
+ *
+ * The DP 1.4 tunnel's init, update and shutdown and the DP clock
+ * configuration: one fixed AUSPLL frequency feeds the DPTX pixel clocks,
+ * whose select field divides it per link rate. DP IN adapter 0 is taken to
+ * use PCLK1 and clock switch 1, adapter 1 PCLK2 and switch 2 (the PHY does
+ * not choose: the index is the display controller's). Driven only by
+ * appledrm, through phy_configure() with the DP options' set_tunnel_rate
+ * (t6040_dp_configure()), and only while the PHY is in CIO.
+ */
+#define T6040_CORE_RCAL1		0x804	/* AUS40CMN_DIG RCAL1 */
+#define T6040_CORE_RCAL1_DONE		BIT(0)
+#define T6040_CORE_AUSPLL_CMD		0x3000	/* AUSPLL_TOP_APB_CMD_CMDOVERRIDE */
+#define T6040_CORE_AUSPLL_CMD_REQ	BIT(0)
+#define T6040_CORE_AUSPLL_CMD_ACK	BIT(1)
+#define T6040_CORE_AUSPLL_FREQDESC_A	0x3080
+#define T6040_CORE_AUSPLL_FREQDESC_B	0x3084
+#define T6040_CORE_AUSPLL_FREQDESC_C	0x3088
+#define T6040_CORE_AUSPLL_CLKOUT_MASTER	0x3200
+#define T6040_CORE_AUSPLL_CLKOUT_DIV	0x3208
+#define T6040_CORE_AUSPLL_BGR		0x3218
+#define T6040_CORE_AUSPLL_FREQINIT_1	0x3234
+#define T6040_CORE_TX_DP_CTRL0		0x7000
+#define T6040_CORE_TX_DP_CTRL0_ENABLES	GENMASK(18, 16)
+#define T6040_CORE_DP_PCLK_STATUS	0x7034
+#define T6040_CORE_DP_PCLK_STATUS_LOCK	BIT(3)	/* AUSPLL_LOCK */
+
+static const struct t6040_tun_pclk {
+	u8 sel_shift;		/* TX_DP_CTRL0 select field */
+	u32 en;			/* TX_DP_CTRL0 enable */
+	u32 sw_mask, sw_gate, sw_on;	/* clock switch: cleared, set, status when on */
+	u32 req[2], req_stat[2], sw_off;	/* PMGR requests, their status, cleared at off */
+} t6040_tun_pclk[2] = {
+	{ 4, BIT(16), 0x473, 0x10, BIT(0), { 0x20, 0x40 }, { BIT(1), BIT(2) }, 0x403 },
+	{ 8, BIT(17), 0xb8c, 0x80, BIT(3), { 0x100, 0x200 }, { BIT(4), BIT(5) }, 0x80c },
+};
+
+/* The pixel clock select: RBR, HBR, HBR2, HBR3; UHBR is not tunnelled on this path. */
+static int t6040_tun_select(u8 rate)
+{
+	switch (rate) {
+	case 0x06:
+		return 4;
+	case 0x0a:
+		return 3;
+	case 0x14:
+		return 1;
+	case 0x1e:
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/* DP IN 1 runs on PCLK2 and needs PCLK1 as well: without it its video stops. */
+static u32 t6040_tun_enables(struct t6040_usb2_phy *tphy)
+{
+	return ((tphy->tun_rate[0] || tphy->tun_rate[1]) ? t6040_tun_pclk[0].en : 0) |
+	       (tphy->tun_rate[1] ? t6040_tun_pclk[1].en : 0);
+}
+
+/* AUSPLL_TOP command override: request @req with the toggle protocol, then wait for @ack. */
+static int t6040_tun_pll_cmd(struct t6040_usb2_phy *tphy, u32 val, bool ack_set)
+{
+	void __iomem *cmd = t6040_core(tphy) + T6040_CORE_AUSPLL_CMD;
+	u32 v;
+
+	writel((readl(cmd) & 0xe0000006) | val, cmd);
+	return readl_poll_timeout(cmd, v, !!(v & T6040_CORE_AUSPLL_CMD_ACK) == ack_set,
+				  10, 500 * USEC_PER_MSEC);
+}
+
+/* The DP 1.4 tunnel shutdown: pixel clocks off, AUSPLL released. */
+static void t6040_tun_pll_stop(struct t6040_usb2_phy *tphy)
+{
+	void __iomem *core = t6040_core(tphy);
+	bool ack = readl(core + T6040_CORE_AUSPLL_CMD) & T6040_CORE_AUSPLL_CMD_ACK;
+	u32 v;
+
+	t6040_usb2_clear32(core + T6040_CORE_TX_DP_CTRL0, T6040_CORE_TX_DP_CTRL0_ENABLES);
+	t6040_usb2_clear32(core + T6040_CORE_TX_DP_CTRL0, 0xc);
+	if (t6040_tun_pll_cmd(tphy, (ack ? 0 : T6040_CORE_AUSPLL_CMD_REQ) | 0x10000000, !ack) ||
+	    t6040_tun_pll_cmd(tphy, (ack ? T6040_CORE_AUSPLL_CMD_REQ : 0) | 0x10000018, ack) ||
+	    readl_poll_timeout(core + T6040_CORE_DP_PCLK_STATUS, v,
+			       !(v & T6040_CORE_DP_PCLK_STATUS_LOCK), 10, 500 * USEC_PER_MSEC))
+		dev_warn(tphy->dev, "DP tunnel: AUSPLL release timed out (cmd %#x, pclk status %#x)\n",
+			 readl(core + T6040_CORE_AUSPLL_CMD),
+			 readl(core + T6040_CORE_DP_PCLK_STATUS));
+	/* Both outputs the start set: a stale 0x800 reads as "in use" next time. */
+	t6040_usb2_clear32(core + T6040_CORE_AUSPLL_CLKOUT_MASTER, 0x808);
+	tphy->tun_pll = false;
+}
+
+/* The common block's init, then the fixed AUSPLL program of the DP 1.4 tunnel init. */
+static int t6040_tun_pll_start(struct t6040_usb2_phy *tphy)
+{
+	void __iomem *core = t6040_core(tphy);
+	bool ack;
+	u32 v;
+
+	if ((readl(core + T6040_CORE_AUSPLL_CLKOUT_MASTER) & 0x808) ||
+	    (readl(core + T6040_CORE_AUSPLL_CMD) & T6040_CORE_AUSPLL_CMD_REQ)) {
+		dev_warn(tphy->dev, "DP tunnel: AUSPLL already in use (master %#x, cmd %#x)\n",
+			 readl(core + T6040_CORE_AUSPLL_CLKOUT_MASTER),
+			 readl(core + T6040_CORE_AUSPLL_CMD));
+		return -EBUSY;
+	}
+	t6040_usb2_clear32(core + T6040_CORE_TX_DP_CTRL0, T6040_CORE_TX_DP_CTRL0_ENABLES);
+
+	t6040_usb2_set32(core + T6040_CORE_CMN_OVRD, 0x4);
+	t6040_usb2_set32(core + T6040_CORE_CMN_OVRD, 0x8);
+	udelay(1);
+	t6040_usb2_set32(core + T6040_CORE_CMN_OVRD, 0x1);
+	t6040_usb2_set32(core + T6040_CORE_CMN_OVRD, 0x2);
+	udelay(1);
+	t6040_usb2_clear32(core + T6040_CORE_CMN_OVRD, T6040_CORE_CMN_OVRD_CLAMP);
+	t6040_usb2_set32(core + T6040_CORE_CMN_OVRD, 0x20);
+	udelay(1);
+	t6040_usb2_set32(core + T6040_CORE_CMN_BIAS, T6040_CORE_CMN_BIAS_BGBIAS_EN_OV);
+	udelay(15);
+	if (readl_poll_timeout(core + T6040_CORE_RCAL1, v, v & T6040_CORE_RCAL1_DONE, 1, 100))
+		dev_dbg(tphy->dev, "DP tunnel: RCAL not done (%#x)\n", v);
+
+	t6040_usb2_clear32(core + T6040_CORE_AUSPLL_FREQINIT_1, 0x3);
+	writel(0x1e0e021c, core + T6040_CORE_AUSPLL_FREQDESC_A);
+	t6040_usb2_mask32(core + T6040_CORE_AUSPLL_FREQDESC_B, 0x0fffffff, 0);
+	t6040_usb2_mask32(core + T6040_CORE_AUSPLL_FREQDESC_C, 0x007fffff, 0x644a00);
+	t6040_usb2_mask32(core + T6040_CORE_AUSPLL_CLKOUT_DIV, 0x001f0000, 0x10000);
+	t6040_usb2_set32(core + T6040_CORE_AUSPLL_BGR, 0x1);
+	t6040_usb2_set32(core + T6040_CORE_AUSPLL_CLKOUT_MASTER, 0x808);
+	tphy->tun_pll = true;
+
+	/*
+	 * Toggle protocol, as in the stop: the request flips REQ and waits for
+	 * ACK to follow, whichever level a PHY reset left it at. The pixel
+	 * clock must lock either way.
+	 */
+	ack = readl(core + T6040_CORE_AUSPLL_CMD) & T6040_CORE_AUSPLL_CMD_ACK;
+	if (t6040_tun_pll_cmd(tphy, (ack ? 0 : T6040_CORE_AUSPLL_CMD_REQ) | 0x10000000, !ack) ||
+	    readl_poll_timeout(core + T6040_CORE_DP_PCLK_STATUS, v,
+			       v & T6040_CORE_DP_PCLK_STATUS_LOCK,
+			       10, 500 * USEC_PER_MSEC) ||
+	    t6040_tun_pll_cmd(tphy, (ack ? T6040_CORE_AUSPLL_CMD_REQ : 0) | 0x10010000, ack)) {
+		dev_err(tphy->dev, "DP tunnel: AUSPLL did not lock (cmd %#x, pclk status %#x)\n",
+			readl(core + T6040_CORE_AUSPLL_CMD),
+			readl(core + T6040_CORE_DP_PCLK_STATUS));
+		t6040_tun_pll_stop(tphy);
+		return -ETIMEDOUT;
+	}
+	t6040_usb2_set32(core + T6040_CORE_TX_DP_CTRL0, 0xc);
+	return 0;
+}
+
+static void t6040_tun_select_field(u32 *v, const struct t6040_tun_pclk *p, int sel, bool en)
+{
+	if (!!(*v & p->en) != en || ((*v >> p->sel_shift) & 0xf) != sel)
+		*v = (*v & ~(p->en | (0xf << p->sel_shift))) | (sel << p->sel_shift);
+}
+
+/* The DP 1.4 tunnel update for one pclk: select with its enable off, then the enables. */
+static void t6040_tun_select_write(struct t6040_usb2_phy *tphy, unsigned int dpin, int sel)
+{
+	void __iomem *ctrl0 = t6040_core(tphy) + T6040_CORE_TX_DP_CTRL0;
+	u32 v = readl(ctrl0);
+
+	t6040_tun_select_field(&v, &t6040_tun_pclk[dpin], sel, !!tphy->tun_rate[dpin]);
+	/* PCLK1 is DP IN 1's prerequisite at its own rate, unless DP IN 0 runs on it. */
+	if (dpin == 1 && !tphy->tun_rate[0])
+		t6040_tun_select_field(&v, &t6040_tun_pclk[0], sel, true);
+	/* Retuning DP IN 0 must not gate PCLK1 under a running DP IN 1. */
+	if (dpin == 0 && tphy->tun_rate[1])
+		v |= t6040_tun_pclk[0].en;
+	writel(v, ctrl0);
+	writel((v & ~T6040_CORE_TX_DP_CTRL0_ENABLES) | t6040_tun_enables(tphy), ctrl0);
+}
+
+/* The DP clock configuration for one DP 1.x switch: pixel-clock gate on, or off. */
+static int t6040_tun_switch(struct t6040_usb2_phy *tphy, unsigned int dpin, bool on)
+{
+	const struct t6040_tun_pclk *p = &t6040_tun_pclk[dpin];
+	void __iomem *cfg = t6040_cfg(tphy);
+	unsigned int i;
+	u32 s;
+
+	if (on) {
+		t6040_usb2_mask32(cfg + T6040_CFG_DP_CLKSWITCH_CTRL, p->sw_mask, p->sw_gate);
+		return readl_poll_timeout(cfg + T6040_CFG_DP_CLKSWITCH_STAT, s, s & p->sw_on,
+					  10, 5 * USEC_PER_MSEC);
+	}
+	t6040_usb2_set32(cfg + T6040_CFG_DP_CLKSWITCH_CTRL, p->sw_gate);
+	for (i = 0; i < 2; i++) {
+		if (!(readl(cfg + T6040_CFG_DP_CLKSWITCH_CTRL) & p->req[i]))
+			continue;
+		t6040_usb2_clear32(cfg + T6040_CFG_DP_CLKSWITCH_CTRL, p->req[i]);
+		if (readl_poll_timeout(cfg + T6040_CFG_DP_CLKSWITCH_STAT, s, !(s & p->req_stat[i]),
+				       10, 5 * USEC_PER_MSEC))
+			dev_dbg(tphy->dev, "DP tunnel %u: request %#x not released (%#x)\n",
+				dpin, p->req[i], s);
+	}
+	t6040_usb2_clear32(cfg + T6040_CFG_DP_CLKSWITCH_CTRL, p->sw_off);
+	return 0;
+}
+
+/* All tunnel clocks down, which the PHY's shutdown of mode 2 starts with. */
+static void t6040_tun_stop_all_locked(struct t6040_usb2_phy *tphy)
+{
+	unsigned int dpin;
+
+	lockdep_assert_held(&tphy->lock);
+	if (!tphy->tun_pll)
+		return;
+	for (dpin = 0; dpin < 2; dpin++) {
+		if (!tphy->tun_rate[dpin])
+			continue;
+		tphy->tun_rate[dpin] = 0;
+		t6040_tun_switch(tphy, dpin, false);
+	}
+	if (tphy->tun_pre) {
+		tphy->tun_pre = false;
+		t6040_tun_switch(tphy, 0, false);
+	}
+	t6040_tun_pll_stop(tphy);
+	dev_info(tphy->dev, "DP tunnel clocks off\n");
+}
+
+static int t6040_tun_rate_locked(struct t6040_usb2_phy *tphy, unsigned int dpin, u8 rate)
+{
+	int sel, ret;
+	u8 old = tphy->tun_rate[dpin];
+
+	lockdep_assert_held(&tphy->lock);
+	if (!rate) {
+		if (!old)
+			return 0;
+		tphy->tun_rate[dpin] = 0;
+		if (dpin == 0 && tphy->tun_rate[1]) {
+			/* DP IN 1 keeps PCLK1 and its switch, now at its own rate. */
+			tphy->tun_pre = true;
+			t6040_tun_select_write(tphy, 1, t6040_tun_select(tphy->tun_rate[1]));
+		} else {
+			t6040_tun_switch(tphy, dpin, false);
+			if (dpin == 1 && tphy->tun_pre) {
+				tphy->tun_pre = false;
+				t6040_tun_switch(tphy, 0, false);
+			}
+		}
+		t6040_usb2_mask32(t6040_core(tphy) + T6040_CORE_TX_DP_CTRL0,
+				  T6040_CORE_TX_DP_CTRL0_ENABLES, t6040_tun_enables(tphy));
+		if (!tphy->tun_rate[!dpin])
+			t6040_tun_pll_stop(tphy);
+		dev_dbg(tphy->dev, "DP tunnel %u off\n", dpin);
+		return 0;
+	}
+	sel = t6040_tun_select(rate);
+	if (sel < 0)
+		return sel;
+	if (!tphy->cio_up)
+		return -EBUSY;
+	if (old == rate)
+		return 0;
+	if (!tphy->tun_pll) {
+		ret = t6040_tun_pll_start(tphy);
+		if (ret)
+			return ret;
+	}
+	tphy->tun_rate[dpin] = rate;
+	t6040_tun_select_write(tphy, dpin, sel);
+	/* DP IN 1 alone: switch 1 passes PCLK1, its prerequisite. */
+	if (dpin == 1 && !tphy->tun_rate[0] && !tphy->tun_pre) {
+		/* Owned before it is gated on, so a timeout below also releases it. */
+		tphy->tun_pre = true;
+		ret = t6040_tun_switch(tphy, 0, true);
+		if (ret)
+			goto switch_failed;
+	} else if (dpin == 0) {
+		tphy->tun_pre = false;	/* DP IN 0 owns switch 1 again */
+	}
+	ret = t6040_tun_switch(tphy, dpin, true);
+switch_failed:
+	if (ret) {
+		dev_err(tphy->dev, "DP tunnel %u: clock switch timed out (ctrl %#x status %#x)\n",
+			dpin, readl(t6040_cfg(tphy) + T6040_CFG_DP_CLKSWITCH_CTRL),
+			readl(t6040_cfg(tphy) + T6040_CFG_DP_CLKSWITCH_STAT));
+		t6040_tun_rate_locked(tphy, dpin, 0);
+		return ret;
+	}
+	dev_info(tphy->dev, "DP tunnel %u: rate %#x, select %d (ctrl0 %#x, pclk status %#x)\n",
+		 dpin, rate, sel, readl(t6040_core(tphy) + T6040_CORE_TX_DP_CTRL0),
+		 readl(t6040_core(tphy) + T6040_CORE_DP_PCLK_STATUS));
+	return 0;
+}
 
 /* ---- Type-C mode switch: the Type-C controller asks for DP on a USB-C port ---- */
 
@@ -2236,6 +2668,12 @@ static int t6040_debugfs_init(struct t6040_usb2_phy *tphy)
 	}
 	debugfs_create_atomic_t("drop_next_power_down_ack", 0600, tphy->debugfs,
 				&tphy->drop_next_power_down_ack);
+	debugfs_create_atomic_t("hard_recoveries", 0400, tphy->debugfs,
+				&tphy->recovery.hard_recoveries);
+	debugfs_create_atomic_t("bringup_retries", 0400, tphy->debugfs, &tphy->recovery.retried);
+	debugfs_create_atomic_t("bringup_retries_exhausted", 0400, tphy->debugfs,
+				&tphy->recovery.exhausted);
+	debugfs_create_atomic_t("bringup_failures", 0400, tphy->debugfs, &tphy->recovery.failed);
 	ret = devm_add_action_or_reset(tphy->dev, t6040_debugfs_remove, tphy->debugfs);
 	if (ret)
 		tphy->debugfs = NULL;
@@ -2355,6 +2793,12 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 	ret = devm_add_action_or_reset(dev, t6040_rtkit_cleanup, tphy);
 	if (ret)
 		return ret;
+	/*
+	 * Stop the transport after verifying the mailbox so it drops its
+	 * runtime-PM reference while the port is idle; the first attach
+	 * starts it again in t6040_usb3_cpu_start().
+	 */
+	t6040_rtkit_stop_transport(tphy);
 
 	ret = t6040_debugfs_init(tphy);
 	if (ret)
@@ -2387,6 +2831,9 @@ static int t6040_usb2_reset_assert(struct reset_controller_dev *rcdev,
 			   T6040_PIPEHANDLER_AON_GEN_DWC3_RESET_N);
 	t6040_usb2_set32(tphy->pipehandler + T6040_PIPEHANDLER_AON_GEN,
 			 T6040_PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+	/* A device start that failed before power_on also ends here: back to host mode. */
+	if (!tphy->powered)
+		tphy->mode = PHY_MODE_USB_HOST;
 	if (tphy->dwc3_running) {
 		tphy->dwc3_running = false;
 		pm_runtime_put(tphy->dev);
@@ -2459,6 +2906,22 @@ static struct phy *t6040_usb2_xlate(struct device *dev,
 	}
 }
 
+/* An optional USB2 tunable from the boot loader, for the bank0 region. */
+static int t6040_usb2_tunable(struct platform_device *pdev, const char *name,
+			      struct apple_tunable **tunable)
+{
+	struct device *dev = &pdev->dev;
+
+	if (!of_property_present(dev->of_node, name))
+		return 0;
+	*tunable = devm_apple_tunable_parse(dev, dev->of_node, name,
+					    platform_get_resource_byname(pdev, IORESOURCE_MEM,
+									 "bank0"));
+	if (IS_ERR(*tunable))
+		return dev_err_probe(dev, PTR_ERR(*tunable), "invalid %s\n", name);
+	return 0;
+}
+
 static int t6040_usb2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2477,9 +2940,9 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 	 * to this phy. dwc3-apple's early phy_set_mode() call happens while
 	 * dwc.usb2_generic_phy[] is still unpopulated, so it is a silent no-op
 	 * on a NULL phy, and a PHY_MODE_INVALID default then fails power_on
-	 * with -EINVAL ("failed to initialize core", ticket 108). This
-	 * provider implements exactly one mode, so start in it; set_mode
-	 * still rejects every request that is not PHY_MODE_USB_HOST.
+	 * with -EINVAL ("failed to initialize core", ticket 108). Start in
+	 * host mode; dwc3-apple selects device mode before a device session,
+	 * and power_off returns to host mode.
 	 */
 	tphy->mode = PHY_MODE_USB_HOST;
 	mutex_init(&tphy->lock);
@@ -2491,15 +2954,15 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(tphy->usb2),
 				     "failed to map USB2 bank 0\n");
 
-	if (of_property_present(dev->of_node, "apple,tunable-usb2-host")) {
-		tphy->tunable_usb2_host =
-			devm_apple_tunable_parse(dev, dev->of_node, "apple,tunable-usb2-host",
-						 platform_get_resource_byname(pdev, IORESOURCE_MEM,
-									      "bank0"));
-		if (IS_ERR(tphy->tunable_usb2_host))
-			return dev_err_probe(dev, PTR_ERR(tphy->tunable_usb2_host),
-					     "invalid apple,tunable-usb2-host\n");
-	}
+	ret = t6040_usb2_tunable(pdev, "apple,tunable-usb2-host", &tphy->tunable_usb2_host);
+	if (!ret)
+		ret = t6040_usb2_tunable(pdev, "apple,tunable-usb2-default",
+					 &tphy->tunable_usb2_default);
+	if (!ret)
+		ret = t6040_usb2_tunable(pdev, "apple,tunable-usb2-device",
+					 &tphy->tunable_usb2_device);
+	if (ret)
+		return ret;
 
 	tphy->evt = devm_platform_ioremap_resource_byname(pdev, "bank1");
 	if (IS_ERR(tphy->evt))

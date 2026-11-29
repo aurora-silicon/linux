@@ -22,7 +22,7 @@ use crate::g17::{
     freelist::RenderPool,
     fw::{
         channels::WorkSlot,
-        kick::{KickDependency, KickTimestamp, McacheTable, RenderRegistration},
+        kick::{KickDependency, KickTimestamp, RenderRegistration},
         queue::DataMaster,
         render as abi,
     },
@@ -53,8 +53,10 @@ pub(crate) struct RenderDependencies {
     pub(crate) render_tiling_count: usize,
     pub(crate) tiling: [KickDependency; 2],
     pub(crate) tiling_count: usize,
-    pub(crate) compute: Option<KickDependency>,
-    pub(crate) fragment_compute: Option<KickDependency>,
+    pub(crate) compute: [KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    pub(crate) compute_count: usize,
+    pub(crate) fragment_compute: [KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    pub(crate) fragment_compute_count: usize,
     /// Fragment kicks of other pairs' overlapping same-VM renders.
     pub(crate) hazards: [KickDependency; crate::g17::hazard::PUBLICATION_BARRIERS],
     pub(crate) hazard_count: usize,
@@ -68,8 +70,10 @@ impl RenderDependencies {
         render_tiling_count: 0,
         tiling: [KickDependency::ZERO; 2],
         tiling_count: 0,
-        compute: None,
-        fragment_compute: None,
+        compute: [KickDependency::ZERO; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+        compute_count: 0,
+        fragment_compute: [KickDependency::ZERO; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+        fragment_compute_count: 0,
         hazards: [KickDependency::ZERO; crate::g17::hazard::PUBLICATION_BARRIERS],
         hazard_count: 0,
     };
@@ -148,7 +152,6 @@ pub(crate) trait Host {
 struct Prepared {
     packet: Arc<Packet>,
     ordinal: u64,
-    mcache: Option<McacheTable>,
     /// M5 kick register arrays and header flags, encoded with the commands.
     register_arrays: Option<[[Option<crate::g17::fw::kick::RegisterArrayBinding>; 4]; 2]>,
     kick_flags: Option<crate::g17::fw::kick::StageKickFlags>,
@@ -237,6 +240,14 @@ pub(crate) struct Pair {
     /// Bit `p` set once a work slot of priority class `p` named the pair.
     outer_started: u8,
     quarantined: bool,
+    /// Its groups were released on the guilty proof after its context's kill
+    /// (`Pair::guilty_killed`): the firmware may never consume the ring entries of the groups
+    /// the kill unlinked, so the pair is released and detached on that proof
+    /// (`counts_idle`, `Pair::can_keep`), never parked for reuse while those entries remain.
+    guilty_released: bool,
+    /// The recovery generation of the first restart that blamed this pair's spared work as
+    /// collateral, until a group of it retires (`recovery::Queues::note_collateral`).
+    collateral_at: Option<u64>,
     terminal: Option<(Arc<VmStatus>, Error)>,
     previous: Option<RetiredBinding>,
     displaced: Option<RetiredBinding>,
@@ -347,7 +358,8 @@ impl Pair {
         if word == u32::MAX {
             return Err(EINVAL);
         }
-        let layout = m5_render_submission::layout(&first.command, clusters, variant.programs)?;
+        let layout =
+            m5_render_submission::layout(&first.command, clusters, variant.programs, board)?;
         let storage = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let (tiling, ta_alias) = kick::Queue::render(alloc, ids[0], context.vm(), rings)?;
         let (fragment, fragment_alias) = kick::Queue::render(alloc, ids[1], context.vm(), rings)?;
@@ -392,6 +404,8 @@ impl Pair {
             registered: None,
             outer_started: 0,
             quarantined: false,
+            guilty_released: false,
+            collateral_at: None,
             terminal: None,
             previous: None,
             displaced: None,
@@ -512,7 +526,6 @@ impl Pair {
         }
         let Validated::Render {
             pass,
-            attachments,
             ray_query,
             resources: programs,
             plan,
@@ -539,7 +552,8 @@ impl Pair {
         let node = work.node_va()?;
         let word = work.word();
         let layout =
-            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs)?;
+            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
+                self.board)?;
         let deflake_layout = self.deflake;
         let owners = self.memory.owners();
         self.memory
@@ -622,11 +636,6 @@ impl Pair {
             deflake: deflake_layout,
         };
         self.memory.graph.claim(ordinal)?;
-        // Without an MCache table kick-entry bit 58 stays clear.
-        let attachments = match self.variant.mcache {
-            true => attachments[1].as_slice(),
-            false => &[][..],
-        };
         let result = if self.memory.graph.is_m5() {
             self.memory
                 .write_m5_commands(
@@ -635,13 +644,11 @@ impl Pair {
                     programs.as_ref().and(*plan),
                     programs.as_ref().map_or(0, |p| p.mesh_class()),
                 )
-                .map(|(arrays, flags)| (None, Some(arrays), Some(flags)))
+                .map(|(arrays, flags)| (Some(arrays), Some(flags)))
         } else {
-            self.memory
-                .write_descriptors(&args, attachments, packet.context.id().try_into()?)
-                .map(|mcache| (mcache, None, None))
+            self.memory.write_descriptors(&args).map(|()| (None, None))
         };
-        let (mcache, register_arrays, kick_flags) = match result {
+        let (register_arrays, kick_flags) = match result {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.memory.graph.release(ordinal)?;
@@ -655,7 +662,6 @@ impl Pair {
         self.prepared = Some(Prepared {
             packet: packet.clone(),
             ordinal,
-            mcache,
             register_arrays,
             kick_flags,
         });
@@ -671,12 +677,14 @@ impl Pair {
 /// 1 the tiling encoder, 2 a full channel or compute completion, 3 the
 /// fragment encoder; the last class is the implicit parent's.
 struct RenderBarriers {
-    tiling: [KickDependency; 5],
+    tiling: [KickDependency; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     tiling_count: usize,
-    fragment: [KickDependency; 4 + crate::g17::hazard::PUBLICATION_BARRIERS],
+    fragment: [KickDependency;
+        3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
     fragment_count: usize,
-    tiling_types: [u8; 6],
-    fragment_types: [u8; 5 + crate::g17::hazard::PUBLICATION_BARRIERS],
+    tiling_types: [u8; 5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    fragment_types: [u8;
+        4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
 }
 
 /// The last fragment kick published on any pair, and the last one of a render with an API task
@@ -727,11 +735,13 @@ impl CrossPairOrder {
     }
 
     /// The dependency a tiling kick of the pair `qids` gets from the recorded fragment kick `last`:
-    /// none without one, nor, for the task-stage order, when it is the pair's own, because a pair's
-    /// tiling ring already runs its own kicks in order.
+    /// none without one, nor when it is the pair's own previous fragment kick (`qids[1]`), because
+    /// a pair's tiling ring already runs its own kicks in order in the same VM slot, while another
+    /// pair's fragment kick still orders cross-context tiling behind it.
     fn dependency(self, last: u64, qids: [u8; 2]) -> Option<KickDependency> {
-        let last = KickDependency::from_word(last).filter(|d| d.word() != 0 && d.qid() != qids[0])?;
-        (self != Self::TaskAfterTask || last.qid() != qids[1]).then_some(last)
+        let _ = self;
+        KickDependency::from_word(last)
+            .filter(|d| d.word() != 0 && d.qid() != qids[0] && d.qid() != qids[1])
     }
 }
 
@@ -743,12 +753,14 @@ fn render_barriers(
     compute_class: u8,
 ) -> RenderBarriers {
     let fragment_stage = fragment_stage || stage_prefixes;
-    let mut tiling_barriers = [KickDependency::ZERO; 5];
+    let mut tiling_barriers = [KickDependency::ZERO; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX];
     let mut tiling_count = 0;
-    let mut fragment_barriers = [own_tiling; 4 + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut fragment_barriers = [own_tiling;
+        3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut fragment_count = 1;
-    let mut tiling_types = [1; 6];
-    let mut fragment_types = [3; 5 + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut tiling_types = [1; 5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX];
+    let mut fragment_types =
+        [3; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     fragment_types[0] = 1;
     for dependency in &dependencies.render_tiling[..dependencies.render_tiling_count] {
         tiling_barriers[tiling_count] = *dependency;
@@ -778,13 +790,13 @@ fn render_barriers(
             }
         }
     }
-    if let Some(compute) = dependencies.compute {
-        tiling_barriers[tiling_count] = compute;
+    for compute in &dependencies.compute[..dependencies.compute_count] {
+        tiling_barriers[tiling_count] = *compute;
         tiling_types[tiling_count] = compute_class;
         tiling_count += 1;
     }
-    if let Some(compute) = dependencies.fragment_compute {
-        fragment_barriers[fragment_count] = compute;
+    for compute in &dependencies.fragment_compute[..dependencies.fragment_compute_count] {
+        fragment_barriers[fragment_count] = *compute;
         fragment_types[fragment_count] = compute_class;
         fragment_count += 1;
     }
@@ -840,7 +852,7 @@ impl Pair {
             },
         };
         use core::sync::atomic::{fence, Ordering};
-        let (epoch, mcache, policy) = self.publication_preflight(&packet, host)?;
+        let (epoch, policy) = self.publication_preflight(&packet, host)?;
         let m5 = self.memory.graph.is_m5();
         let context_id = packet.context.id();
         let qos_slot = packet.context.qos_id();
@@ -1052,10 +1064,12 @@ impl Pair {
         // themselves: eight clients' task-stage renders run at once started tiling, consumed
         // their kicks and never ended, and none of them was ever stamped.
         let order = CrossPairOrder::of(j813);
+        let mut cross_pair_slot = None;
         if let Some(source) = order.source(task) {
             let last = order.dependency(source.load(core::sync::atomic::Ordering::Acquire), qids);
             if let Some(last) = last {
                 if barriers.tiling_count < barriers.tiling.len() {
+                    cross_pair_slot = Some(barriers.tiling_count);
                     barriers.tiling[barriers.tiling_count] = last;
                     barriers.tiling_types[barriers.tiling_count] = 2;
                     barriers.tiling_count += 1;
@@ -1076,6 +1090,16 @@ impl Pair {
             .copy_from_slice(&barriers.fragment_types[..barriers.fragment_count + 1]);
         fragment_types[barriers.fragment_count + 1] = 1;
         let fragment_typed = barriers.fragment_count + 1 + usize::from(ancestor.is_some());
+        if m5 && j813 {
+            // The J813 forms' firmware cross waits (Board::firmware_cross_waits): every TA and 3D
+            // dependency, explicit or the self-parent, takes the completion class (1), as macOS
+            // 27.0's own J813/J815 kicks do. The cross-client CrossPairOrder TA wait keeps class 2.
+            barriers.tiling_types[..=barriers.tiling_count].fill(1);
+            if let Some(slot) = cross_pair_slot {
+                barriers.tiling_types[slot] = 2;
+            }
+            fragment_types[..fragment_typed].fill(1);
+        }
         let barrier_types = [
             &barriers.tiling_types[..barriers.tiling_count + 1],
             &fragment_types[..fragment_typed],
@@ -1086,7 +1110,7 @@ impl Pair {
             (None, None) if !m5 => None,
             _ => return Err(EIO),
         };
-        let args = |stage: usize, barriers, arrays, mcache| KickArgs {
+        let args = |stage: usize, barriers, arrays| KickArgs {
             qid: qids[stage],
             timestamp: kicks[stage],
             parent: parents[stage],
@@ -1103,7 +1127,16 @@ impl Pair {
                     abi::FRAGMENT_QOS_CLASS
                 },
             },
-            mcache,
+            // Render kicks name no MCache table, so kick-entry bit 58 stays
+            // clear. The fragment attachments still order overlapping renders
+            // through their footprints (`Job::footprint`). On the A18 Pro,
+            // naming a pass's attachments made a 2048x2048 RGBA8 upload
+            // rewritten back to back cost 335 us per pass instead of 237 us,
+            // about 6 us per named MiB, while render rows that blend, resolve
+            // or sample their targets did not move. Compute kicks keep naming
+            // their write ranges (`ComputeDescriptor::write_mcache`), which
+            // speeds up fills.
+            mcache: None,
             // Common 26A428 and the host-only form use an empty tiling event mask.
             event_mask: if m5 && stage == 0 && !j813 && !host_only_render_kicks {
                 [0, 0, 0, 1u64 << 62]
@@ -1129,7 +1162,6 @@ impl Pair {
                     self.variant.programs,
                 )?,
             },
-            None,
         );
         let fragment_args = args(
             1,
@@ -1142,7 +1174,6 @@ impl Pair {
                     self.variant.programs,
                 )?,
             },
-            mcache,
         );
         let registration = if m5 {
             Registration::M5(crate::g17::fw::m5::queue::HardwareSubmission::new(
@@ -1236,6 +1267,7 @@ impl Pair {
         let flist_submission = self.free_list.prepare_submission(2)?;
         let pm_submission = memory.manager.prepare_submission()?;
         let published = host.next_publication()?;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 published,
@@ -1478,13 +1510,12 @@ impl Pair {
     /// Everything that must hold before a publication changes any state: no alias work
     /// pending, a healthy device epoch, room in the active ring, this slot's packet, the
     /// prepared descriptors for this ordinal, a clean completion status and a registration
-    /// class the pair can still take. Returns the epoch, the prepared memory-cache setting
-    /// and the owner's policy.
+    /// class the pair can still take. Returns the epoch and the owner's policy.
     fn publication_preflight(
         &self,
         packet: &Arc<Packet>,
         host: &mut impl Host,
-    ) -> Result<(u64, Option<McacheTable>, crate::g17::fw::queue::Policy)> {
+    ) -> Result<(u64, crate::g17::fw::queue::Policy)> {
         if self.pending_aliases.is_some() || self.kick_aliases.is_some() {
             return Err(EBUSY);
         }
@@ -1517,7 +1548,7 @@ impl Pair {
         {
             return Err(EIO);
         }
-        Ok((epoch, prepared.mcache, policy))
+        Ok((epoch, policy))
     }
 
     /// Records a failed publication on the retained active entry: the terminal status
@@ -1831,7 +1862,8 @@ impl Pair {
     /// keeps its current capacity and lets firmware request growth as needed.
     pub(crate) fn host_growth_target(&mut self, packet: &Packet) -> Result<Option<HostGrowth>> {
         let mut required =
-            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs)?
+            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
+                self.board)?
                 .tvb_blocks;
         // A mesh workgroup whose output is in flight when the tiler heap runs out loses part of
         // it, whether the firmware then grows the heap or partial-renders, and the tile-count
@@ -1975,6 +2007,14 @@ impl Pair {
         }
     }
 
+    /// A restart before `generation` blamed this pair's spared work as collateral, and none of
+    /// it retired since.
+    pub(crate) fn collateral_before(&self, generation: u64) -> bool {
+        self.collateral_at.is_some_and(|at| at < generation)
+    }
+    pub(crate) fn note_collateral(&mut self, generation: u64) {
+        self.collateral_at.get_or_insert(generation);
+    }
     pub(crate) fn oldest_spared(&self) -> Option<bool> {
         self.active
             .front()
@@ -2007,6 +2047,12 @@ impl Pair {
             visit(active.packet.completion.status());
         }
     }
+    /// The context ID (UAT slot) of every in-flight packet.
+    pub(crate) fn visit_contexts(&self, visit: &mut dyn FnMut(u32)) {
+        for active in self.active.iter() {
+            visit(active.packet.context.id());
+        }
+    }
     pub(crate) fn classify(&self, classify: &dyn Fn(&Arc<VmStatus>) -> recovery::Class) {
         for active in self.active.iter() {
             active
@@ -2032,10 +2078,10 @@ impl Pair {
         Some(observation::snapshot(&self.memory, front.ticket.ordinal).ok()?.untouched())
     }
 
-    /// The owner of a published group whose tiler started and whose fragment end is unwritten.
-    /// Groups an earlier recovery listed or blamed are skipped: a restart drops started groups,
-    /// so their records stay half-written without anything running.
-    pub(crate) fn running_owner(&self) -> Option<&Arc<VmStatus>> {
+    /// A published group whose tiler started and whose fragment end is unwritten, with its pass
+    /// record. Groups an earlier recovery listed or blamed are skipped: a restart drops started
+    /// groups, so their records stay half-written without anything running.
+    fn running(&self) -> Option<(&Active, [u64; 2])> {
         self.active
             .iter()
             .filter(|active| {
@@ -2043,11 +2089,15 @@ impl Pair {
                     && !active.packet.completion.interrupted()
                     && !active.packet.completion.blamed()
             })
-            .find(|active| {
-                observation::snapshot(&self.memory, active.ticket.ordinal)
-                    .is_ok_and(|snapshot| snapshot.pass[0] != 0 && snapshot.pass[1] == 0)
+            .find_map(|active| {
+                let pass = observation::snapshot(&self.memory, active.ticket.ordinal).ok()?.pass;
+                (pass[0] != 0 && pass[1] == 0).then_some((active, pass))
             })
-            .map(|active| active.packet.completion.status())
+    }
+
+    /// The owner of the `running` group and its tiler start, read while firmware is halted.
+    pub(crate) fn running_start(&self) -> Option<(&Arc<VmStatus>, u64)> {
+        self.running().map(|(active, pass)| (active.packet.completion.status(), pass[0]))
     }
 
     /// Firmware is halted and all graph borrowers have joined before this copy.
@@ -2081,6 +2131,11 @@ impl Pair {
         error: Error,
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result {
+        // A killed guilty pair released on its proof holds no groups and only waits for its
+        // detach: quarantined again (another queue of its VM failed), it could never park.
+        if self.guilty_released {
+            return Ok(());
+        }
         self.quarantined = true;
         // Its groups end here, without their own watchdogs: none of their fragment kicks may hold
         // the task-stage order of other clients.
@@ -2248,6 +2303,8 @@ impl Pair {
             retirement::note_stampless(u16::from(self.slot), ordinal);
         }
         self.note_retirement(ordinal, context_update);
+        // Work of this pair retires: a later blame on it is collateral again.
+        self.collateral_at = None;
         let front = self.active.front_mut().ok_or(EIO)?;
         if !front.flist_completed {
             host.complete_render(
@@ -2259,7 +2316,7 @@ impl Pair {
             front.qos_completed = true;
             front.flist_completed = true;
         }
-        crate::g17::recovery::note_retired();
+        crate::g17::recovery::note_retired(front.published);
         crate::g17::trace::complete(
             crate::g17::trace::RENDER,
             qids[1],
@@ -2657,9 +2714,22 @@ impl Pair {
         }
         let counters = self.free_list.counters()?;
         let stamps = host.stamps(self.qids())?;
-        let (_, state) = host.epoch()?;
+        let (generation, state) = host.epoch()?;
         Ok(retirement::drained(self.ordinal, stamps, counters, state)
-            || (state == 0 && self.executed_unstamped() && self.context_killed()))
+            || (state == 0 && self.executed_unstamped() && self.context_killed())
+            || self.guilty_killed(generation, state))
+    }
+
+    /// The pair's groups of a guilty context may go although they never retired: the firmware
+    /// finished the context's kill, and a GPU restart it raised after that has completed
+    /// (`state` 0). The kill unlinks the context's work list, but a group that was running at
+    /// the kill keeps running until a restart drops it, and only then is none of its memory
+    /// reachable. The pair itself, its ring and the context's work list stay held until the
+    /// context's scheduler release is consumed (detach, `release_killed_slots`).
+    fn guilty_killed(&self, generation: u64, state: u32) -> bool {
+        guilty_kill_done(self.guilty_unretired(generation), state, || {
+            self.memory.context.restarted_since_kill(self.context_killed(), generation)
+        })
     }
 
     /// The firmware acknowledged a kill of this pair's context (scheduler page): it no longer
@@ -2674,6 +2744,49 @@ impl Pair {
     /// Its memory stays until the kill is acknowledged.
     pub(crate) fn executed_for_kill(&self, context: &Arc<Context>) -> bool {
         Arc::ptr_eq(context, &self.memory.context) && self.executed_unstamped()
+    }
+
+    /// A kill of the pair's context releases it with work that never retired: its commands all
+    /// ran unstamped (`executed_unstamped`), or a recovery found its VM guilty
+    /// (`guilty_unretired`). Its memory stays until the kill is done (`firmware_drained`).
+    pub(crate) fn releasable_by_kill(&self, context: &Arc<Context>, generation: u64) -> bool {
+        self.executed_for_kill(context) || self.guilty_for_kill(context, generation)
+    }
+
+    /// The pair's context may be killed although its queued groups did not run: a recovery
+    /// found its VM guilty (`guilty_unretired`).
+    pub(crate) fn guilty_for_kill(&self, context: &Arc<Context>, generation: u64) -> bool {
+        Arc::ptr_eq(context, &self.memory.context) && self.guilty_unretired(generation)
+    }
+
+    /// A GPU recovery failed the pair's VM as guilty (its status records the failure, so every
+    /// later submission and publication of it is refused) and quarantined the pair. Not on M5.
+    pub(crate) fn failed_guilty(&self) -> bool {
+        let status = self.memory.context.status();
+        !self.memory.graph.is_m5() && self.quarantined && status.recovery_guilty() && status.get() != 0
+    }
+
+    /// A closed owner's quarantined pair holding published work of a VM that a GPU recovery
+    /// found guilty. Its started group hangs the GPU again after every restart, with its queued
+    /// groups behind it, so its work never retires like other work: on 25G83 the host cannot
+    /// take published groups back, and only a kill of the context unlinks them. Left alone,
+    /// the restarts reach the storm limit and every client loses the device (11-19 19:12 UTC).
+    ///
+    /// Only once the host accepted a restart (`generation`) since the context's first close:
+    /// the VM stays guilty, and a failed VM's pairs are all quarantined, but its groups queued
+    /// behind the one that hung may run and retire on their stamps. A kill then would unlink
+    /// those with nothing left to hang and so no restart to release them. A guilty group still
+    /// running hangs the GPU again within about 83 ms, which costs at most that one restart.
+    /// Not on M5, which takes published work back through its recovery target.
+    fn guilty_unretired(&self, generation: u64) -> bool {
+        !self.memory.graph.is_m5()
+            && self.memory.context.restarted_since_close(generation)
+            && self.quarantined
+            && self.owner.is_none()
+            && self.prepared.is_none()
+            && self.active.len() != 0
+            && self.active.iter().all(|active| active.outer_published)
+            && self.memory.context.status().recovery_guilty()
     }
 
     /// Every command of this quarantined pair ran, its ring entries were consumed and its
@@ -2715,7 +2828,8 @@ impl Pair {
         // Commands the firmware never unlinked are released only after it acknowledged the
         // kill of their context, on every path (see `firmware_drained`).
         let unstamped = self.executed_unstamped();
-        let killed = unstamped && self.context_killed();
+        let (generation, state) = host.epoch()?;
+        let killed = (unstamped && self.context_killed()) || self.guilty_killed(generation, state);
         let Some(active) = self.active.iter_mut().find(|a| !a.flist_completed) else {
             return Ok(false);
         };
@@ -2726,8 +2840,9 @@ impl Pair {
         };
         let result = match retirement::poll(&mut active.ticket, &mut observer)? {
             retirement::Poll::Complete(ticks) => Ok(ticks),
-            // Its commands ran without a stamp (see `executed_unstamped`): they already failed
-            // with the quarantine, and the client sees them cancelled.
+            // Its commands ran without a stamp (see `executed_unstamped`), or its guilty context
+            // was killed (`guilty_killed`): they already failed with the quarantine, and the
+            // client sees them cancelled.
             retirement::Poll::Pending | retirement::Poll::Retry if killed => {
                 crate::g17::trace::teardown(2, u64::from(self.slot), active.ticket.ordinal, 0);
                 Err(ECANCELED)
@@ -2774,6 +2889,12 @@ impl Pair {
         if self.active.iter().any(|a| !a.flist_completed) || !self.firmware_drained(host)? {
             return Ok(false);
         }
+        let (generation, state) = host.epoch()?;
+        let guilty = self.guilty_killed(generation, state);
+        if guilty {
+            pr_warn!("G17: render slot {}: {} groups of a killed guilty context released after a later restart (gen {})\n",
+                self.slot, self.active.len(), generation);
+        }
         while let Some(active) = self.active.front() {
             // A group retired on its pass record was reported then (`stamps_owed`): the pair-wide
             // proof above covers its stamps too (or the kill of its context), so only its
@@ -2787,10 +2908,25 @@ impl Pair {
             self.active.pop().ok_or(EIO)?;
         }
         self.quarantined = false;
+        self.guilty_released |= guilty;
         self.drain_failures = 0;
         self.drain_retry_at = 0;
         self.resync();
         Ok(true)
+    }
+
+    /// While the firmware is halted for a restart: a finished kill of this pair's context
+    /// counts as seen done at `generation`, the one before that restart, at the latest.
+    pub(crate) fn note_kill_sighting(&self, generation: u64) {
+        let context = &self.memory.context;
+        if context.kill_published() {
+            context.restarted_since_kill(self.context_killed(), generation);
+        }
+    }
+
+    /// See the `guilty_released` field.
+    pub(crate) fn guilty_released(&self) -> bool {
+        self.guilty_released
     }
 
     /// The registry first polls the completed prefix through this exact Arc.
@@ -3138,8 +3274,31 @@ impl Pair {
                 .ok_or(EOVERFLOW)? = *dependency;
             dependencies.render_count += 1;
         }
-        if dependencies.render_count != 0
-            && matches!(&packet.command, Validated::Render { pass, .. } if pass.fragment_barriers)
+        let staged =
+            matches!(&packet.command, Validated::Render { pass, .. } if pass.stage_prefixes);
+        if staged {
+            let mut render_tiling = crate::g17::dependency::Frontier::new();
+            self.collect_dependencies(
+                owner,
+                packet.completion.status(),
+                packet.order.tiling_wait_through[0],
+                &mut render_tiling,
+                false,
+            )?;
+            for dependency in render_tiling.as_slice() {
+                *dependencies
+                    .render_tiling
+                    .get_mut(dependencies.render_tiling_count)
+                    .ok_or(EOVERFLOW)? = *dependency;
+                dependencies.render_tiling_count += 1;
+            }
+        }
+        if staged
+            || (dependencies.render_count != 0
+                && matches!(
+                    &packet.command,
+                    Validated::Render { pass, .. } if pass.fragment_barriers
+                ))
         {
             let mut tiling = crate::g17::dependency::Frontier::new();
             self.collect_tiling_dependencies(
@@ -3288,7 +3447,8 @@ impl Pair {
             let buffer_id = buffer_id.ok_or(EINVAL)?;
             let pm_generation = pm_generation.ok_or(EINVAL)?;
             let layout =
-                m5_render_submission::layout(&first.command, self.clusters, self.variant.programs)?;
+                m5_render_submission::layout(&first.command, self.clusters, self.variant.programs,
+                    self.board)?;
             // A context of another VM gets the rings cleared before its VM is given its view,
             // so it cannot read the entries earlier owners' commands left, as for a parked pair.
             // The pair is bindable, hence idle: the firmware consumed every entry.
@@ -3424,6 +3584,9 @@ impl Pair {
             self.previous = Some(retired);
         }
         self.memory.context = binding.context.clone();
+        // The pair is reused in place: the collateral mark of a previous owner, which may have
+        // closed without retiring anything, must not make the next owner's first blame its second.
+        self.collateral_at = rebound_collateral(self.collateral_at, self.owner == Some(binding.owner));
         self.owner = Some(binding.owner);
         self.initial_packet = binding.initial_packet;
         if foreign {
@@ -3481,8 +3644,10 @@ mod cross_pair_order_tests {
         // Its own pair's previous fragment kick: the tiling ring already orders it.
         assert!(order.dependency(word(5), [4, 5]).is_none());
         assert!(order.dependency(0, [4, 5]).is_none());
-        // The J813 order keeps its own pair's kick, as before.
-        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).map(|d| d.word()) == Some(word(5)));
+        // The J813 order also waits only for another pair's fragment kick, skipping its own pair
+        // so same-context TA/3D can pipeline while preserving cross-context isolation.
+        assert!(CrossPairOrder::All.dependency(word(9), [4, 5]).map(|d| d.word()) == Some(word(9)));
+        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).is_none());
     }
 }
 
@@ -3516,6 +3681,39 @@ mod completion_noted_tests {
         let mut both = bit(3);
         both[1] |= bit(68)[1];
         assert!(completion_noted([3, 68], both));
+    }
+}
+
+/// A pair's collateral mark (`Pair::collateral_at`) when it is bound to an owner: kept for the
+/// same owner (a pool rebind), dropped for a new one. Not at the owner's close: an exited
+/// culprit's spared work stays published, and dropping its mark then would cost a restart.
+pub(crate) fn rebound_collateral(mark: Option<u64>, same_owner: bool) -> Option<u64> {
+    mark.filter(|_| same_owner)
+}
+
+/// See `Pair::guilty_killed`: a guilty pair (`guilty`) goes only with no restart in progress
+/// (`state` 0) and once `restarted` (`Context::restarted_since_kill`) holds. `restarted` is only
+/// asked of a guilty pair with no restart in progress, so that its first sighting of the kill
+/// is recorded at a settled generation.
+fn guilty_kill_done(guilty: bool, state: u32, restarted: impl FnOnce() -> bool) -> bool {
+    guilty && state == 0 && restarted()
+}
+
+#[kunit_tests(asahi_g17_render_guilty_kill)]
+mod guilty_kill_tests {
+    use super::guilty_kill_done;
+
+    #[test]
+    fn a_guilty_pair_goes_only_after_its_kill_and_a_later_restart() {
+        // Kill not acknowledged, or acknowledged with no restart since: held.
+        assert!(!guilty_kill_done(true, 0, || false));
+        // A restart in progress: held, and the kill's sighting is not recorded mid-restart.
+        assert!(!guilty_kill_done(true, 1, || panic!("asked during a restart")));
+        assert!(!guilty_kill_done(true, 3, || panic!("asked during a restart")));
+        // Acknowledged, restarted since, restart complete: released.
+        assert!(guilty_kill_done(true, 0, || true));
+        // Not a guilty pair: this proof never applies.
+        assert!(!guilty_kill_done(false, 0, || panic!("asked for an innocent pair")));
     }
 }
 
