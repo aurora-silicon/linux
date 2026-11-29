@@ -345,6 +345,17 @@ struct brcmf_msgbuf {
 	struct list_head work_queue;
 };
 
+/*
+ * pktid->allocated: a slot is claimed (FREE -> RESERVED) before its fields
+ * are filled and only published (RESERVED -> READY, release) once they are.
+ * A completion reads the fields only after it sees READY (acquire), and a
+ * completion for a RESERVED slot is stray: it names a packet id the device
+ * was not given yet, so the slot is left to its owner.
+ */
+#define BRCMF_MSGBUF_PKTID_FREE		0
+#define BRCMF_MSGBUF_PKTID_RESERVED	1
+#define BRCMF_MSGBUF_PKTID_READY	2
+
 struct brcmf_msgbuf_pktid {
 	atomic_t  allocated;
 	u16 data_offset;
@@ -430,9 +441,13 @@ brcmf_msgbuf_claim_pktid(struct brcmf_msgbuf_pktids *pktids, u32 *idx)
 		(*idx)++;
 		if (*idx == pktids->array_size)
 			*idx = 0;
-		if (array[*idx].allocated.counter == 0)
-			if (atomic_cmpxchg(&array[*idx].allocated, 0, 1) == 0)
-				break;
+		if (atomic_read(&array[*idx].allocated) ==
+		    BRCMF_MSGBUF_PKTID_FREE &&
+		    atomic_cmpxchg(&array[*idx].allocated,
+				   BRCMF_MSGBUF_PKTID_FREE,
+				   BRCMF_MSGBUF_PKTID_RESERVED) ==
+		    BRCMF_MSGBUF_PKTID_FREE)
+			break;
 		count++;
 	} while (count < pktids->array_size);
 
@@ -589,6 +604,7 @@ brcmf_msgbuf_alloc_rx_pktid(struct brcmf_msgbuf_pktids *pktids,
 	pktid->skb = NULL;
 	pktid->pool = pool;
 	pktid->buf = buf;
+	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_READY);
 
 	return 0;
 }
@@ -627,6 +643,8 @@ brcmf_msgbuf_alloc_tx_pktid(struct brcmf_msgbuf_pktids *pktids,
 	pktid->skb = skb;
 	pktid->pool = pool;
 	pktid->buf = buf;
+	/* Publish the filled slot: get_pktid() reads it after an acquire. */
+	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_READY);
 
 	return 0;
 }
@@ -653,7 +671,14 @@ brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
 		return NULL;
 	}
 	pktid = &pktids->array[idx];
-	if (!pktid->allocated.counter) {
+	switch (atomic_read_acquire(&pktid->allocated)) {
+	case BRCMF_MSGBUF_PKTID_READY:
+		break;
+	case BRCMF_MSGBUF_PKTID_RESERVED:
+		brcmf_err("packet id %d: completion before the slot was posted\n",
+			  idx);
+		return NULL;
+	default:
 		brcmf_err("Invalid packet id %d (not in use)\n", idx);
 		return NULL;
 	}
@@ -679,7 +704,7 @@ brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
 
 release:
 	brcmf_msgbuf_buf_put(pool, pktid->buf);
-	atomic_set_release(&pktid->allocated, 0);
+	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_FREE);
 	return skb;
 }
 
@@ -698,29 +723,35 @@ brcmf_msgbuf_get_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
 		return NULL;
 	}
 	pktid = &pktids->array[idx];
-	if (!atomic_read(&pktid->allocated)) {
+	switch (atomic_read_acquire(&pktid->allocated)) {
+	case BRCMF_MSGBUF_PKTID_READY:
+		break;
+	case BRCMF_MSGBUF_PKTID_RESERVED:
+		/*
+		 * Still being filled by brcmf_msgbuf_alloc_tx_pktid(): the
+		 * completion is stray. Leave the slot alone rather than free
+		 * the previous skb again.
+		 */
+		WARN_ON_ONCE(1);
+		brcmf_err("packet id %d: completion before the slot was posted\n",
+			  idx);
+		return NULL;
+	default:
 		brcmf_err("Invalid packet id %d (not in use)\n", idx);
 		return NULL;
 	}
 
 	/*
 	 * Read everything out of the slot before it is released: once
-	 * allocated drops to 0 the TX worker may claim the slot again and
-	 * overwrite it. A claimed slot with no skb is still being filled by
-	 * brcmf_msgbuf_alloc_tx_pktid(); a completion for it is stray, so
-	 * leave the slot alone rather than free the previous skb again.
+	 * allocated drops to FREE the TX worker may claim the slot again and
+	 * overwrite it.
 	 */
 	skb = pktid->skb;
-	if (WARN_ON_ONCE(!skb)) {
-		brcmf_err("packet id %d: completion before the slot was filled\n",
-			  idx);
-		return NULL;
-	}
 	pool = pktid->pool;
 	buf = pktid->buf;
 	pktid->skb = NULL;
 	brcmf_msgbuf_buf_put(pool, buf);
-	atomic_set_release(&pktid->allocated, 0);
+	atomic_set_release(&pktid->allocated, BRCMF_MSGBUF_PKTID_FREE);
 	return skb;
 }
 
@@ -735,7 +766,8 @@ brcmf_msgbuf_release_array(struct brcmf_msgbuf_pktids *pktids)
 	count = 0;
 	do {
 		/* The buffers go with their pools; a frame not sent is freed. */
-		if (array[count].allocated.counter)
+		if (atomic_read(&array[count].allocated) ==
+		    BRCMF_MSGBUF_PKTID_READY)
 			brcmu_pkt_buf_free_skb(array[count].skb);
 		count++;
 	} while (count < pktids->array_size);
