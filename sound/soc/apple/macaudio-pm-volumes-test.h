@@ -100,7 +100,9 @@ static void macaudio_pmt_pm_card(struct kunit *test, struct macaudio_pmt_pm *t)
 	};
 	struct macaudio_snd_data *ma;
 	struct snd_card *card;
+	static unsigned int seq;
 	struct device *dev;
+	char name[32];
 	unsigned int i;
 	int ret;
 
@@ -108,7 +110,9 @@ static void macaudio_pmt_pm_card(struct kunit *test, struct macaudio_pmt_pm *t)
 	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ma);
 	KUNIT_ASSERT_NOT_NULL(test, card);
-	dev = kunit_device_register(test, "macaudio-pmt-test");
+	/* Cases may build more than one card: each needs its own driver name */
+	snprintf(name, sizeof(name), "macaudio-pmt-test-%u", seq++);
+	dev = kunit_device_register(test, name);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
 
 	INIT_LIST_HEAD(&card->controls);
