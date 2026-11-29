@@ -863,6 +863,59 @@ static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
 		!strcmp(name, "pms_c1ppt"));
 }
 
+/*
+ * The consumer-switched policy of @np, fixed by the DT and checked the same
+ * way by probe and by the consumer chain lookup: apple,consumer-switched
+ * needs apple,firmware-owned, and only it may carry a retention workaround
+ * or a bridge link. With @ps, its retention workaround is filled in.
+ * *@bridge gets the bridge link words' address, or 0 for none.
+ *
+ * Return: 0, or -EINVAL for a policy probe refuses.
+ */
+static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pmgr_ps *ps,
+					 resource_size_t *bridge)
+{
+	static const char *const prop = "apple,retention-workaround";
+	int n = of_property_count_u32_elems(np, prop);
+	struct of_phandle_args link;
+	struct resource res;
+	int ret;
+
+	*bridge = 0;
+	if (!of_property_read_bool(np, "apple,consumer-switched"))
+		return of_property_present(np, prop) ||
+		       of_property_present(np, "apple,bridge-link") ? -EINVAL : 0;
+	if (!of_property_read_bool(np, "apple,firmware-owned") ||
+	    (n > 0 && (n % 3 || n / 3 > APPLE_PMGR_PS_MAX_RETENTION)))
+		return -EINVAL;
+	for (int i = 0; n > 0 && i < n / 3; i++) {
+		u32 offset = 0, mask = 0, value = 0;
+
+		of_property_read_u32_index(np, prop, 3 * i, &offset);
+		of_property_read_u32_index(np, prop, 3 * i + 1, &mask);
+		of_property_read_u32_index(np, prop, 3 * i + 2, &value);
+		if (value & ~mask)
+			return -EINVAL;
+		if (ps) {
+			ps->retention[i].offset = offset;
+			ps->retention[i].mask = mask;
+			ps->retention[i].value = value;
+		}
+	}
+	if (ps)
+		ps->nr_retention = n > 0 ? n / 3 : 0;
+	if (!of_property_present(np, "apple,bridge-link"))
+		return 0;
+	if (of_parse_phandle_with_fixed_args(np, "apple,bridge-link", 2, 0, &link))
+		return -EINVAL;
+	ret = of_address_to_resource(link.np, link.args[0], &res);
+	of_node_put(link.np);
+	if (ret)
+		return -EINVAL;
+	*bridge = res.start + link.args[1];
+	return 0;
+}
+
 static int apple_pmgr_ps_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -871,6 +924,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	struct regmap *regmap;
 	struct dev_pm_domain_list *parents = NULL;
 	struct of_phandle_iterator it;
+	resource_size_t bridge;
 	int ret;
 	const char *name;
 	bool active, t8132, strict_state = false;
@@ -935,39 +989,11 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	 */
 	ps->firmware_owned = of_property_read_bool(node, "apple,firmware-owned");
 	ps->consumer_switched = of_property_read_bool(node, "apple,consumer-switched");
-	if (ps->consumer_switched) {
-		int n = of_property_count_u32_elems(node, "apple,retention-workaround");
-
-		if (!ps->firmware_owned ||
-		    (n > 0 && (n % 3 || n / 3 > APPLE_PMGR_PS_MAX_RETENTION)))
-			return dev_err_probe(dev, -EINVAL, "bad consumer-switched policy\n");
-		for (int i = 0; n > 0 && i < n / 3; i++) {
-			of_property_read_u32_index(node, "apple,retention-workaround", 3 * i,
-						   &ps->retention[i].offset);
-			of_property_read_u32_index(node, "apple,retention-workaround", 3 * i + 1,
-						   &ps->retention[i].mask);
-			of_property_read_u32_index(node, "apple,retention-workaround", 3 * i + 2,
-						   &ps->retention[i].value);
-			if (ps->retention[i].value & ~ps->retention[i].mask)
-				return dev_err_probe(dev, -EINVAL, "bad retention workaround\n");
-		}
-		ps->nr_retention = n > 0 ? n / 3 : 0;
-	} else if (of_property_present(node, "apple,retention-workaround")) {
-		return dev_err_probe(dev, -EINVAL,
-				     "retention workaround needs a consumer switch\n");
-	}
-	if (of_property_present(node, "apple,bridge-link")) {
-		struct of_phandle_args link;
-		struct resource res;
-
-		if (!ps->consumer_switched ||
-		    of_parse_phandle_with_fixed_args(node, "apple,bridge-link", 2, 0, &link))
-			return dev_err_probe(dev, -EINVAL, "bad bridge link\n");
-		ret = of_address_to_resource(link.np, link.args[0], &res);
-		of_node_put(link.np);
-		if (ret)
-			return dev_err_probe(dev, ret, "bad bridge link block\n");
-		ps->bridge = devm_ioremap(dev, res.start + link.args[1], 8);
+	ret = apple_pmgr_ps_consumer_policy(node, ps, &bridge);
+	if (ret)
+		return dev_err_probe(dev, ret, "bad consumer-switched policy\n");
+	if (bridge) {
+		ps->bridge = devm_ioremap(dev, bridge, 8);
 		if (!ps->bridge)
 			return -ENOMEM;
 	}
@@ -1300,7 +1326,48 @@ fail:
 	return ret;
 }
 
-/* The consumer-switched states from @consumer's domain up, child first. */
+/* A power state node the DT marks consumer-switched, bound or not. */
+static bool apple_pmgr_ps_is_consumer_node(struct device_node *np)
+{
+	return of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np) &&
+	       of_property_read_bool(np, "apple,consumer-switched");
+}
+
+/*
+ * The bound state of the consumer-switched node @np. -EPROBE_DEFER while its
+ * driver has not finished binding, so no part of a chain is switched without
+ * the rest; -ENODEV if it or its PMGR is disabled, and -EINVAL if probe
+ * refuses its policy (apple_pmgr_ps_consumer_policy()): neither ever binds.
+ */
+static int apple_pmgr_ps_consumer_hop(struct device_node *np, struct apple_pmgr_ps **out)
+{
+	resource_size_t bridge;
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps = NULL;
+
+	*out = NULL;
+	if (!of_device_is_available(np) || !np->parent || !of_device_is_available(np->parent))
+		return -ENODEV;
+	if (apple_pmgr_ps_consumer_policy(np, NULL, &bridge))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+	if (pdev->dev.driver == &apple_pmgr_ps_driver.driver && device_is_bound(&pdev->dev))
+		ps = platform_get_drvdata(pdev);
+	put_device(&pdev->dev);
+	if (!ps)
+		return -EPROBE_DEFER;
+	if (!ps->consumer_switched)
+		return -EINVAL;
+	*out = ps;
+	return 0;
+}
+
+/*
+ * The consumer-switched states from @consumer's domain up, child first.
+ * -EPROBE_DEFER while any of them is not bound yet.
+ */
 static int apple_pmgr_ps_consumer_chain(struct device *consumer,
 					struct apple_pmgr_ps **chain)
 {
@@ -1337,7 +1404,6 @@ static int apple_pmgr_ps_consumer_chain(struct device *consumer,
 		}
 		of_for_each_phandle(&it, rc, seen[seen_nr - 1], "power-domains",
 				    "#power-domain-cells", -1) {
-			struct platform_device *pdev;
 			struct apple_pmgr_ps *ps = NULL;
 
 			if (!it.node)
@@ -1362,16 +1428,12 @@ static int apple_pmgr_ps_consumer_chain(struct device *consumer,
 				if (!hop_pmc)
 					hop_pmc = of_node_get(it.node);
 			}
-			pdev = of_find_device_by_node(it.node);
-			if (pdev && pdev->dev.driver == &apple_pmgr_ps_driver.driver)
-				ps = platform_get_drvdata(pdev);
-			if (pdev)
-				put_device(&pdev->dev);
-			if (!ps || !ps->consumer_switched)
+			/* Which hops belong to the chain is the DT's call, not probe order's. */
+			if (!apple_pmgr_ps_is_consumer_node(it.node))
 				continue;
-			if (next) {
+			err = next ? -EINVAL : apple_pmgr_ps_consumer_hop(it.node, &ps);
+			if (err) {
 				of_node_put(it.node);
-				err = -EINVAL;
 				goto out;
 			}
 			next = of_node_get(it.node);
