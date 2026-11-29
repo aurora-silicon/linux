@@ -11,22 +11,30 @@ on:
     paths:
       - 'drivers/gpu/drm/apple/**'
       - '.github/workflows/apple-drm-kunit.yml'
+  pull_request_target:
+    branches: [main]
+    paths:
+      - 'drivers/gpu/drm/apple/**'
+      - '.github/workflows/apple-drm-kunit.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: apple-drm-kunit-${{ github.event.pull_request.number || github.ref }}
+  group: apple-drm-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   kunit:
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
       - name: Install kernel build and QEMU dependencies
         run: |

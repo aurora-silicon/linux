@@ -38,6 +38,34 @@ on:
       - '**/Kconfig*'
       - '**/Makefile'
       - '.github/workflows/apple-build-kunit.yml'
+  pull_request_target:
+    branches: [main, integration/aurora, aurora-wip]
+    paths:
+      - 'arch/arm64/configs/**'
+      - 'drivers/accel/ane/**'
+      - 'drivers/gpu/drm/apple/**'
+      - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/hid/spi-hid/**'
+      - 'drivers/iommu/**'
+      - 'drivers/media/platform/apple/**'
+      - 'drivers/mfd/**'
+      - 'drivers/net/wireless/apple/**'
+      - 'drivers/nvme/host/**'
+      - 'drivers/nvmem/**'
+      - 'drivers/pci/controller/**'
+      - 'drivers/power/**'
+      - 'drivers/soc/apple/**'
+      - 'drivers/thunderbolt/**'
+      - 'fs/splice.c'
+      - 'include/**'
+      - 'kernel/sys.c'
+      - 'mm/**'
+      - 'rust/**'
+      - 'security/keys/**'
+      - 'tools/testing/selftests/drivers/ane/**'
+      - '**/Kconfig*'
+      - '**/Makefile'
+      - '.github/workflows/apple-build-kunit.yml'
   # Same paths as pull_request, so an unrelated merge does not start the jobs.
   push:
     branches: [main, integration/aurora]
@@ -73,7 +101,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: apple-build-kunit-${{ github.event.pull_request.number || github.ref }}
+  group: apple-build-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -82,11 +110,14 @@ env:
 
 jobs:
   apple-build:
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
       - name: Install kernel build dependencies
         run: |
@@ -138,7 +169,8 @@ jobs:
 
   kunit:
     name: KUnit ${{ matrix.suite }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.repository_owner == 'aurora-silicon' && !endsWith(github.actor, '[bot]') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -169,6 +201,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
       - name: Install kernel build and QEMU dependencies
         run: |
