@@ -462,33 +462,49 @@ impl Firmware {
         if self.init.is_m5() {
             return Ok(());
         }
-        let generation = self.recovery.generation();
         for slot in 0..crate::hw::t8140::queues::RENDER_SLOTS {
-            let Some((owner, context)) = self.queues.render.failed_open_owner(slot) else {
-                continue;
-            };
-            if context.is_closed() {
-                continue;
+            if let Some((owner, context)) = self.queues.render.failed_open_owner(slot) {
+                self.close_for_open_client(owner, &context, now)?;
             }
-            // In the order of the client's own close (`release_queue`): the context counts as
-            // closed only once its teardown entry is reserved. A close that could not reserve it
-            // closed nothing, and the next service pass retries it.
-            if let Err(error) = self.queues.teardown.close(&context, now) {
-                pr_err!("G17: scheduler {} close for its open client failed: {:?}\n", context.id(), error);
-                continue;
-            }
-            context.note_closed(generation);
-            context.note_open_client(true);
-            // Closed now, so no later close releases the owner: an error from here fails the
-            // event service, which stops the device, as the client's own close does.
-            self.queues.release_compute(owner)?;
-            self.queues.release_render(owner)?;
-            // As at a client's close: hold the owner's pairs before admission releases it.
-            self.queues.sync_render_holds();
-            self.queues.admission.release_owner(owner);
-            pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: its VM failed as its own\n",
-                context.id(), generation);
         }
+        // A failed VM with compute queues only has no pair to find it by.
+        for index in 0..self.queues.compute.len() {
+            let failed = self.queues.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+                .and_then(|queue| queue.failed_open_owner());
+            if let Some((owner, context)) = failed {
+                self.close_for_open_client(owner, &context, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One step of [`Self::close_failed_owners`]: closes `owner`'s queues of `context`, unless
+    /// that context is closed already (through another of its queues, or by its client).
+    fn close_for_open_client(&mut self, owner: u64, context: &Arc<Context>, now: u64) -> Result {
+        if context.is_closed() {
+            return Ok(());
+        }
+        let generation = self.recovery.generation();
+        // In the order of the client's own close (`release_queue`): the context counts as
+        // closed only once its teardown entry is reserved. A close that could not reserve it
+        // closed nothing, and the next service pass retries it.
+        if let Err(error) = self.queues.teardown.close(context, now) {
+            pr_err!("G17: scheduler {} close for its open client failed: {:?}\n", context.id(), error);
+            return Ok(());
+        }
+        context.note_closed(generation);
+        context.note_open_client(true);
+        // Closed now, so no later close releases the owner: an error from here fails the
+        // event service, which stops the device, as the client's own close does.
+        self.queues.release_compute(owner)?;
+        self.queues.release_render(owner)?;
+        // As at a client's close: hold the owner's pairs before admission releases it.
+        self.queues.sync_render_holds();
+        self.queues.admission.release_owner(owner);
+        pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: its VM failed as its own\n",
+            context.id(), generation);
         Ok(())
     }
 

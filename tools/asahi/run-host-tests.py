@@ -489,7 +489,7 @@ ASAHI_TESTS = {
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
-                                   'open-owed-skipped', 'post-latch-swallowed', 'reserve-fails-pass'), []),
+                                   'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
                                    'class', 'line-end', 'inline-bound', 'kick-bit'), []),
