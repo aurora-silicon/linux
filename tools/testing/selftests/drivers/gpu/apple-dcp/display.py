@@ -362,6 +362,268 @@ def modes(root):
     return prefix + parser + '\n'.join(blobs) + '\nint main(void){' + '\n'.join(checks) + 'return 0;}'
 
 
+def notch(root):
+    """Both notch geometries of a panel timing (dcp-notch.h), through the
+    production parser and catalogue code: the notch-free twin is exactly the
+    mode the boot-time hidden notch gave, and offer, offset and ownership
+    follow the policy."""
+    f = rate.parser_fixture(root)
+    iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
+    twins = (block(iomfb, 'static unsigned int dcp_notch_twin_count(') + '\n' +
+             block(iomfb, 'static int dcp_notch_add_twins('))
+    prefix = (f['prefix'] + f['epoch'] + f['metadata'] + f['header']).replace(
+        'static inline ', 'static inline __attribute__((unused)) ')
+    # The J615 panel timing as its DCP reports it (2880x1864 at 60 Hz, from our
+    # own boot log), with the 64 rows of its apple,notch-height.
+    m = copy.deepcopy(f['timing_fixture'][0])
+    m['HorizontalAttributes'].update(Active=2880, FrontPorch=8, SyncWidth=32, Total=2960)
+    m['VerticalAttributes'].update(Active=1864, FrontPorch=47, SyncWidth=8, Total=1961)
+    raw = bytearray(struct.pack('<I', 0xd3))
+    f['wire']([m], raw)
+    blob = 'static const unsigned char j615[]={%s};' % ','.join(map(str, raw))
+    return prefix + f['parser'] + twins + '\n' + blob + NOTCH_MAIN
+
+
+
+def notch_console(root):
+    """Who re-probes the console when a DRM master drops (apple_drv.c): only
+    the first drop after a console probe that a master's full-panel offer
+    left with full modes (a boot splash with the notch shown).  Other
+    handoffs (greeter to session, user switch) must not make the fbdev
+    client re-probe and commit in the gap."""
+    drv = (root / 'drivers/gpu/drm/apple/apple_drv.c').read_text()
+    return (NOTCH_CONSOLE_PREFIX +
+            block(drv, 'static int apple_drm_fbdev_probe(') + '\n' +
+            block(drv, 'static void apple_drm_notch_owner(') + '\n' +
+            block(drv, 'static void apple_drm_master_set(') + '\n' +
+            block(drv, 'static void apple_drm_master_drop(') + '\n' +
+            NOTCH_CONSOLE_MAIN)
+
+
+NOTCH_CONSOLE_PREFIX = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define xchg(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
+       DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
+struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; };
+struct drm_crtc { struct apple_dcp *dcp; bool ext; };
+struct drm_file { int unused; };
+struct work_struct { int scheduled; };
+struct drm_device { struct drm_crtc *crtcs; int n; bool unplugged; };
+struct apple_drm_private {
+    struct drm_device drm;
+    struct work_struct notch_console;
+    bool notch_console_stale;
+};
+struct drm_fb_helper { struct drm_device *dev; };
+struct drm_fb_helper_surface_size { u32 surface_width, surface_height, fb_width, fb_height,
+                                    surface_bpp, surface_depth; };
+static struct apple_drm_private apple;
+#define container_of(p, t, m) ((t *)((char *)(p) - __builtin_offsetof(t, m)))
+static struct apple_drm_private *to_apple_drm(struct drm_device *drm)
+{ return container_of(drm, struct apple_drm_private, drm); }
+#define drm_for_each_crtc(c, dev) \
+    for (int _i = 0; _i < (dev)->n && ((c) = &(dev)->crtcs[_i]); _i++)
+static bool t8132_ext_crtc(struct drm_crtc *c) { return c->ext; }
+static struct drm_crtc *to_apple_crtc(struct drm_crtc *c) { return c; }
+static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
+static bool dcp_notch_dynamic(const struct apple_dcp *dcp)
+{ return dcp->fw_compat != DCP_FIRMWARE_V_14_7 && dcp->fw_compat != DCP_FIRMWARE_V_26_6; }
+static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static int kicks;
+static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
+static int probes;
+static int drm_fbdev_dma_driver_fbdev_probe(struct drm_fb_helper *h,
+                                            struct drm_fb_helper_surface_size *s)
+{ (void)h; (void)s; probes++; return 0; }
+'''
+
+NOTCH_CONSOLE_MAIN = r'''
+static struct apple_dcp panel = { DCP_FIRMWARE_V_13_5, 64, 1864, false };
+static struct drm_crtc crtcs[2];
+static struct drm_file file;
+
+/* The console's first probe, at the height of the mode it picked. */
+static u32 first_probe(u32 rows)
+{
+    struct drm_fb_helper h = { &apple.drm };
+    struct drm_fb_helper_surface_size s = { 2880, rows, 2880, rows, 32, 24 };
+
+    assert(!apple_drm_fbdev_probe(&h, &s));
+    assert(s.fb_height <= s.surface_height);
+    return s.surface_height;
+}
+
+int main(void)
+{
+    crtcs[0].dcp = &panel;
+    crtcs[1].dcp = &panel; crtcs[1].ext = true;
+    apple.drm.crtcs = crtcs; apple.drm.n = 2;
+
+    /* A normal boot: the console probed with no master, notch-free already. */
+    assert(first_probe(1800) == 1800 && !apple.notch_console_stale);
+    /* Every handoff afterwards leaves the console alone. */
+    for (int i = 0; i < 4; i++) {
+        apple_drm_master_set(&apple.drm, &file, true);
+        assert(panel.notch_owned);
+        apple_drm_master_drop(&apple.drm, &file);
+        assert(!panel.notch_owned);
+    }
+    assert(kicks == 0);
+
+    /* A splash held master with the notch shown: the clamp fires... */
+    apple_drm_master_set(&apple.drm, &file, true);
+    assert(first_probe(1864) == 1800 && apple.notch_console_stale);
+    /* ...and only the first drop after it asks the console to re-probe. */
+    apple_drm_master_drop(&apple.drm, &file);
+    assert(kicks == 1 && apple.notch_console.scheduled == 1 && !apple.notch_console_stale);
+    apple_drm_master_set(&apple.drm, &file, false);
+    apple_drm_master_drop(&apple.drm, &file);
+    assert(kicks == 1);
+
+    /* An unplugged device schedules nothing. */
+    apple_drm_master_set(&apple.drm, &file, true);
+    assert(first_probe(1864) == 1800 && apple.notch_console_stale);
+    apple.drm.unplugged = true;
+    apple_drm_master_drop(&apple.drm, &file);
+    assert(kicks == 1);
+    apple.drm.unplugged = false;
+    apple.notch_console_stale = false;
+
+    /* Pipes that keep one geometry for the boot (14.7, 26.6): no clamp, no kick. */
+    panel.fw_compat = DCP_FIRMWARE_V_26_6;
+    apple_drm_master_set(&apple.drm, &file, true);
+    assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
+    apple_drm_master_drop(&apple.drm, &file);
+    assert(kicks == 1);
+
+    /* No notch rows: nothing. */
+    panel.fw_compat = DCP_FIRMWARE_V_13_5; panel.notch_rows = 0;
+    assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
+    apple_drm_master_drop(&apple.drm, &file);
+    assert(kicks == 1 && probes == 5);
+    puts("PASS: notch console re-probe only after a stale first probe");
+    return 0;
+}
+'''
+
+NOTCH_MAIN = r'''
+int main(void)
+{
+    struct dcp_parse_ctx c;
+    struct dcp_display_mode *m, *hidden;
+    unsigned n = 0, nh = 0;
+    u32 panel = 0;
+    bool pref;
+
+    /* What the boot-time hidden notch produced. */
+    assert(!parse(j615, sizeof(j615), &c));
+    hidden = enumerate_modes(&c, &nh, 327, 212, 64, true, false);
+    assert(!IS_ERR(hidden) && nh == 1 && hidden[0].mode.vdisplay == 1800);
+
+    assert(!parse(j615, sizeof(j615), &c));
+    m = enumerate_modes(&c, &n, 327, 212, 0, true, false);
+    assert(!IS_ERR(m) && n == 1 && m[0].mode.vdisplay == 1864);
+    assert(m[0].mode.vsync_start == 1911 && m[0].mode.vsync_end == 1919 && m[0].mode.vtotal == 1961);
+    assert(!dcp_notch_add_twins(&m, &n, 64, &panel));
+    assert(n == 2 && panel == 1864 && dcp_notch_twin_count(m, n) == 1);
+    assert(!m[0].notch_free && m[1].notch_free && m[0].notch_twin && !m[1].notch_twin);
+    /* get_modes() gives the twin its physical height: adj-height-mm, else scaled by rows. */
+    assert(m[0].mode.height_mm == 212 && m[1].mode.height_mm == 212);
+    assert(dcp_notch_free_mm(m[1].mode.height_mm, 0, 1864, m[1].mode.vdisplay) == 205);
+    assert(dcp_notch_free_mm(212, 199, 1864, 1800) == 199 && dcp_notch_free_mm(212, 0, 0, 1800) == 212);
+    /* The twin is that same mode: one timing, the notch rows folded into the sync. */
+    assert(m[1].mode.vdisplay == hidden[0].mode.vdisplay &&
+           m[1].mode.vsync_start == hidden[0].mode.vsync_start &&
+           m[1].mode.vsync_end == hidden[0].mode.vsync_end &&
+           m[1].mode.vtotal == hidden[0].mode.vtotal &&
+           m[1].mode.clock == hidden[0].mode.clock &&
+           m[1].mode.hdisplay == hidden[0].mode.hdisplay &&
+           m[1].mode.hsync_start == hidden[0].mode.hsync_start &&
+           m[1].mode.htotal == hidden[0].mode.htotal &&
+           m[1].mode.flags == hidden[0].mode.flags);
+    assert(m[1].mode.vdisplay == 1800 && m[1].mode.vsync_start == 1847);
+    assert(m[1].timing_mode_id == m[0].timing_mode_id && m[1].color_mode_id == m[0].color_mode_id);
+    assert((m[1].mode.type & DRM_MODE_TYPE_PREFERRED) == (m[0].mode.type & DRM_MODE_TYPE_PREFERRED));
+    assert(dcp_notch_twin_of(&m[0].mode, &m[1].mode, 64));
+    assert(!dcp_notch_twin_of(&m[1].mode, &m[0].mode, 64));
+    assert(dcp_notch_twins(&m[0].mode, &m[1].mode, 64) && dcp_notch_twins(&m[1].mode, &m[0].mode, 64));
+    assert(!dcp_notch_twins(&m[0].mode, &m[1].mode, 63) && !dcp_notch_twins(&m[0].mode, &m[0].mode, 64));
+    {
+        struct drm_display_mode other = m[1].mode;
+
+        other.clock++;
+        assert(!dcp_notch_twins(&m[0].mode, &other, 64));
+    }
+    /* Scan-out offset: below the notch for the twin only. */
+    assert(dcp_notch_offset(&m[1].mode, panel, 64) == 64);
+    assert(dcp_notch_offset(&m[0].mode, panel, 64) == 0);
+    assert(dcp_notch_offset(&m[1].mode, panel, 0) == 0 && dcp_notch_offset(&m[1].mode, 0, 64) == 0);
+    /* A twin gets no twin of its own. */
+    assert(!dcp_notch_add_twins(&m, &n, 64, &panel) && n == 3 && dcp_notch_twin_count(m, n) == 2);
+    assert(m[2].notch_free && m[2].mode.vdisplay == 1800);
+    /* A timing too short for the rows gets no twin and stays unmarked (offered as is). */
+    {
+        unsigned k = 1;
+        struct dcp_display_mode *one = calloc(1, sizeof(*one));
+
+        one[0] = hidden[0];
+        assert(!dcp_notch_add_twins(&one, &k, 1800, &panel) && k == 1 && !one[0].notch_twin);
+        free(one);
+    }
+    /* Nobody owns the display: the console gets the notch-free geometry. */
+    assert(dcp_notch_effective(DCP_NOTCH_SHOWN, false) == DCP_NOTCH_HIDDEN);
+    assert(dcp_notch_effective(DCP_NOTCH_HIDDEN, false) == DCP_NOTCH_HIDDEN);
+    assert(dcp_notch_effective(DCP_NOTCH_SHOWN, true) == DCP_NOTCH_SHOWN);
+    assert(dcp_notch_effective(DCP_NOTCH_HIDDEN, true) == DCP_NOTCH_HIDDEN);
+    /* Offered: the effective geometry only, so a compositor follows the policy... */
+    pref = true; assert(dcp_notch_offer(false, DCP_NOTCH_SHOWN, true, &pref) && pref);
+    pref = true; assert(!dcp_notch_offer(true, DCP_NOTCH_SHOWN, true, &pref) && !pref);
+    pref = true; assert(!dcp_notch_offer(false, DCP_NOTCH_HIDDEN, true, &pref) && !pref);
+    pref = true; assert(dcp_notch_offer(true, DCP_NOTCH_HIDDEN, true, &pref) && pref);
+    pref = false; assert(dcp_notch_offer(true, DCP_NOTCH_HIDDEN, true, &pref) && !pref);
+    /* ...and the notch-free one to the console re-probing within its surface. */
+    pref = true; assert(dcp_notch_offer(true, DCP_NOTCH_SHOWN, false, &pref) && pref);
+    pref = true; assert(!dcp_notch_offer(false, DCP_NOTCH_SHOWN, false, &pref));
+    pref = true; assert(dcp_notch_offer(true, DCP_NOTCH_HIDDEN, false, &pref) && pref);
+    assert(dcp_notch_full_fits(0, 1864) && dcp_notch_full_fits(1864, 1864));
+    assert(!dcp_notch_full_fits(1800, 1864) && dcp_notch_full_fits(1800, 0));
+    /*
+     * The reported physical height is the notch-free one exactly when the
+     * probe offers only the notch-free geometry, so the console's bounded
+     * re-probe keeps the size of its first probe whatever the policy.
+     */
+    for (int e = DCP_NOTCH_HIDDEN; e <= DCP_NOTCH_SHOWN; e++)
+        for (int ff = 0; ff <= 1; ff++) {
+            bool pf = true, pu = true;
+            bool f_off = dcp_notch_offer(true, e, ff, &pf);
+            bool u_off = dcp_notch_offer(false, e, ff, &pu);
+
+            assert(dcp_notch_free_only(e, ff) == (f_off && !u_off));
+        }
+    assert(dcp_notch_free_only(DCP_NOTCH_SHOWN, false));
+    assert(!dcp_notch_free_only(DCP_NOTCH_SHOWN, true));
+    /* No notch rows: no twins. */
+    {
+        unsigned k = 1;
+        u32 rows = 7;
+
+        assert(!dcp_notch_add_twins(&hidden, &k, 0, &rows) && k == 1 && rows == 0);
+    }
+    free(hidden);
+    free(m);
+    return 0;
+}
+'''
+
+
 def refresh(root):
     h=(root/'drivers/gpu/drm/apple/dcp-refresh.h').read_text().replace('#include <linux/types.h>','')
     return r'''
@@ -475,7 +737,7 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,typec;
+    int fw_compat;bool vrr_enabled,typec,panel;
     struct {u32 present_id;bool present_pending,vrr_failed,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;
@@ -494,12 +756,13 @@ static void dcp_mode_invalidate(__typeof__(((struct apple_dcp *)0)->mode_state) 
 static void dcp_drm_crtc_vblank(void *c) {vblanks++;}
 static void dcp_queue_hotplug(void *c) {hotplugs++;}
 static bool dcp_is_typec_output(struct apple_dcp *d) {return d->typec;}
+static bool dcp_has_panel(struct apple_dcp *d) {return d->panel;}
 static void mod_delayed_work(void *q,struct delayed_work *w,unsigned long delay)
 {assert(delay==1000);scheduled++;}
 static void cancel_delayed_work(struct delayed_work *w) {cancelled++;}
 ''' + definitions + '\n' + helpers + '\n' + production + r'''
 int main(void) {
-    struct apple_dcp d={.fw_compat=5,.vrr_enabled=true,.mode_state={true},.connector=(void *)1};
+    struct apple_dcp d={.fw_compat=5,.vrr_enabled=true,.panel=true,.mode_state={true},.connector=(void *)1};
     __typeof__(*d.desktop) state={.present_id=42,.present_pending=true};d.desktop=&state;
     dcp_swap_watchdog_arm(&d);assert(scheduled==1 && d.swap_watchdog_deadline==1000);
     jiffies=999;dcp_swap_watchdog(&d.swap_watchdog_wq.work);
@@ -535,6 +798,11 @@ int main(void) {
     jiffies=d.swap_watchdog_deadline;unsigned hp=hotplugs;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
     assert(!state.takeover_adopted && !state.mode_live && !d.mode_state.valid && hotplugs==hp+1);
+    /* Any external pipe is watched, not only Type-C: a fixed HDMI port
+     * (no panel, no Type-C route, no watched desktop swap) arms too. */
+    d.fw_compat=1;d.typec=false;d.vrr_enabled=false;state.takeover_adopted=false;
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    d.panel=false;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
     return 0;
 }
 '''
@@ -598,8 +866,10 @@ int main(void) {
 
 
 def hdr_metadata(root):
-    """HDR10 static metadata message for DCPAV selector 0x15, byte for byte."""
-    header = (root / 'drivers/gpu/drm/apple/dcp-hdr-metadata.h').read_text()
+    """HDR10 metadata wire encoding and caching over the AV service (legacy and AFKv2)."""
+    apple = root / 'drivers/gpu/drm/apple'
+    header = (apple / 'dcp-hdr-metadata.h').read_text()
+    iomfb = (apple / 'iomfb.c').read_text()
     header = '\n'.join(line for line in header.splitlines()
                        if not line.startswith('#include'))
     header = header.replace('static inline ', 'static inline __attribute__((unused)) ')
@@ -655,6 +925,161 @@ struct hdr_output_metadata {
     union { struct hdr_metadata_infoframe hdmi_metadata_type1; };
 };
 """ + header + r"""
+typedef uint64_t u64;
+#define HDMI_EOTF_TRADITIONAL_GAMMA_SDR 0
+#define HDMI_EOTF_SMPTE_ST2084 2
+#define EPIC_SUBTYPE_STD_SERVICE 0xc0
+#define READ_ONCE(x) (x)
+#define scoped_guard(kind, lock) for (bool held = true; held; held = false)
+#define lockdep_assert_held(lock) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+struct apple_dcp_afkep { bool wire_v2; };
+struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int refs; };
+struct drm_crtc { int dcp; };
+struct drm_atomic_commit { int unused; };
+struct drm_connector_state {
+    struct { size_t length; const void *data; } *hdr_output_metadata;
+};
+struct apple_dcp {
+    bool output_pq, output_hdr, crashed;
+    struct {
+        struct apple_epic_service *service;
+        u64 generation;
+        u8 sent[DCP_HDR_DATA_SIZE];
+        bool sent_valid, infoframe;
+    } hdr;
+};
+#define to_apple_crtc(crtc) (crtc)
+#define dcp_hdr_metadata_live(pdev) true
+static const struct drm_connector_state *test_connector;
+static int transport_result;
+static u32 dcp_status;
+static size_t reply_length;
+static unsigned int sends, v2_sends, legacy_sends, stop_sends;
+static bool reset_during_send;
+static struct apple_dcp test_dcp;
+static const struct drm_connector_state *dcp_crtc_connector_state(
+    struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+{
+    (void)dcp; (void)crtc; (void)commit;
+    return test_connector;
+}
+static struct apple_epic_service *afk_service_get(struct apple_epic_service *service)
+{
+    if (service)
+        service->refs++;
+    return service;
+}
+static void afk_service_put(struct apple_epic_service *service)
+{
+    assert(service->refs == 1);
+    service->refs--;
+}
+""" + block(iomfb, 'static void dcp_hdr_reset_locked(') + r"""
+static int mock_hdr_command(struct apple_epic_service *service, u8 type,
+    const void *msg, size_t msg_len, void *reply, size_t capacity, u32 *retcode, size_t *received)
+{
+    u32 selector = get_unaligned_le32((const u8 *)msg + 0x04);
+
+    assert(service->refs == 1 && type == EPIC_SUBTYPE_STD_SERVICE);
+    if (selector == DCP_HDR_SELECTOR_SET_STATIC) {
+        assert(msg_len == DCP_HDR_MSG_SIZE && capacity == DCP_HDR_MSG_SIZE);
+        sends++;
+    } else {
+        assert(selector == DCP_HDR_SELECTOR_STOP_INFOFRAME);
+        assert(msg_len == DCP_HDR_STOP_SIZE && capacity == DCP_HDR_STOP_SIZE);
+        stop_sends++;
+    }
+    if (reset_during_send)
+        dcp_hdr_reset_locked(&test_dcp);
+    if (transport_result)
+        return transport_result;
+    *retcode = 0;
+    *received = reply_length;
+    if (selector == DCP_HDR_SELECTOR_SET_STATIC)
+        put_unaligned_le32(dcp_status, (u8 *)reply + DCP_HDR_MSG_STATUS);
+    else
+        put_unaligned_le32(dcp_status, (u8 *)reply + DCP_HDR_STOP_STATUS);
+    return 0;
+}
+static int afk_send_command_len(struct apple_epic_service *service, u8 type,
+    const void *msg, size_t msg_len, void *reply, size_t capacity, u32 *retcode, size_t *received)
+{
+    assert(service->ep->wire_v2);
+    v2_sends++;
+    return mock_hdr_command(service, type, msg, msg_len, reply, capacity, retcode, received);
+}
+static int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
+    const void *msg, size_t msg_len, void *reply, size_t capacity, u32 *retcode, size_t *received)
+{
+    assert(!service->ep->wire_v2);
+    legacy_sends++;
+    return mock_hdr_command(service, type, msg, msg_len, reply, capacity, retcode, received);
+}
+""" + block(iomfb, 'static int dcp_hdr_send(') + block(iomfb, 'static void dcp_hdr_infoframe_stop(') + block(iomfb, 'static void dcp_hdr_metadata_sync(') + r"""
+static void test_metadata_cache(struct hdr_output_metadata hdr)
+{
+    struct apple_dcp_afkep ep = { .wire_v2 = false };
+    struct apple_epic_service service = { .ep = &ep };
+    struct drm_crtc crtc = {};
+    struct drm_atomic_commit commit = {};
+    struct drm_connector_state conn;
+    __typeof__(*conn.hdr_output_metadata) blob = { sizeof(hdr), &hdr };
+
+    conn.hdr_output_metadata = &blob;
+    test_connector = &conn;
+    test_dcp.output_pq = true;
+    test_dcp.output_hdr = true;
+    test_dcp.hdr.service = &service;
+    reply_length = DCP_HDR_MSG_SIZE;
+    transport_result = -EIO;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 1 && legacy_sends == 1 && !v2_sends && !test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    transport_result = 0;
+    reply_length = DCP_HDR_MSG_STATUS;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 2 && !test_dcp.hdr.sent_valid);
+
+    reply_length = DCP_HDR_MSG_SIZE;
+    reset_during_send = true;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 3 && !test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    reset_during_send = false;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 4 && test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
+
+    dcp_hdr_reset_locked(&test_dcp);
+    dcp_status = 1;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 5 && test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    hdr.hdmi_metadata_type1.max_cll--;
+    dcp_status = 0;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 6 && test_dcp.hdr.infoframe && !service.refs);
+    hdr.hdmi_metadata_type1.max_cll++;
+    transport_result = -ETIMEDOUT;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 7 && !test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
+    hdr.hdmi_metadata_type1.max_cll--;
+    transport_result = 0;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 8 && test_dcp.hdr.sent_valid && !service.refs);
+
+    /* AFKv2 transport (fw 27 / H17P) uses afk_send_command_len for 0x15 and 0x14. */
+    ep.wire_v2 = true;
+    dcp_hdr_reset_locked(&test_dcp);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 9 && v2_sends == 1 && test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
+    reply_length = DCP_HDR_STOP_SIZE;
+    dcp_hdr_infoframe_stop(&test_dcp);
+    assert(stop_sends == 1 && v2_sends == 2 && !test_dcp.hdr.infoframe && !service.refs);
+    puts("PASS: retry transport and short replies, discard stale replies, deduplicate completed commands, AFKv2 0x15/0x14");
+}
+
 static const u8 expected[] = {""" + expected + r"""};
 static const u8 expected_stop[] = {""" + expected_stop + r"""};
 int main(void)
@@ -675,6 +1100,7 @@ int main(void)
             fprintf(stderr, "byte %#zx: %#x, expected %#x\n", i, msg[i], expected[i]);
             return 1;
         }
+    test_metadata_cache(hdr);
     /* Only static metadata Type 1 is sent. */
     hdr.metadata_type = 1;
     assert(dcp_hdr_data(data, &hdr) == -EINVAL);
@@ -706,6 +1132,218 @@ int main(void)
         assert(dcp_hdr_stop_reply(0, 0, sreply, sizeof(sreply)) == -EIO);
     }
     printf("PASS: HDR10 static metadata message (%zu bytes), InfoFrame stop and reply checks\n", sizeof(msg));
+    return 0;
+}
+"""
+
+
+def color_selection(root):
+    """Full colour mode selection across RGB/YCbCr 444/422/420, 8/10/12 bpc, range, gamut, PQ/HLG."""
+    apple = root / 'drivers/gpu/drm/apple'
+    parser_h = (apple / 'parser.h').read_text()
+    color_h = (apple / 'dcp-color.h').read_text()
+    # Extract enum + struct definitions from parser.h
+    p_start = parser_h.index('enum dcp_color_eotf {')
+    p_end = parser_h.index('struct dimension {')
+    parser_defs = parser_h[p_start:p_end]
+    color_defs = '\n'.join(line for line in color_h.splitlines()
+                           if not line.startswith('#include'))
+    color_defs = color_defs.replace('static inline ', 'static inline __attribute__((unused)) ')
+    return r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
+typedef uint64_t u64; typedef int64_t s64;
+struct drm_display_mode { int unused; };
+struct dcp_metadata_ticket { int unused; };
+enum hdmi_eotf {
+    HDMI_EOTF_TRADITIONAL_GAMMA_SDR = 0,
+    HDMI_EOTF_TRADITIONAL_GAMMA_HDR = 1,
+    HDMI_EOTF_SMPTE_ST2084 = 2,
+    HDMI_EOTF_BT_2100_HLG = 3,
+};
+enum drm_colorspace {
+    DRM_MODE_COLORIMETRY_DEFAULT = 0,
+    DRM_MODE_COLORIMETRY_SMPTE_170M_YCC = 1,
+    DRM_MODE_COLORIMETRY_BT709_YCC = 2,
+    DRM_MODE_COLORIMETRY_XVYCC_601 = 3,
+    DRM_MODE_COLORIMETRY_XVYCC_709 = 4,
+    DRM_MODE_COLORIMETRY_SYCC_601 = 5,
+    DRM_MODE_COLORIMETRY_OPYCC_601 = 6,
+    DRM_MODE_COLORIMETRY_OPRGB = 7,
+    DRM_MODE_COLORIMETRY_BT2020_CYCC = 8,
+    DRM_MODE_COLORIMETRY_BT2020_RGB = 9,
+    DRM_MODE_COLORIMETRY_BT2020_YCC = 10,
+    DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65 = 11,
+    DRM_MODE_COLORIMETRY_DCI_P3_RGB_THEATER = 12,
+    DRM_MODE_COLORIMETRY_RGB_WIDE_FIXED = 13,
+    DRM_MODE_COLORIMETRY_RGB_WIDE_FLOAT = 14,
+    DRM_MODE_COLORIMETRY_BT601_YCC = 15,
+};
+enum drm_connector_color_format {
+    DRM_CONNECTOR_COLOR_FORMAT_AUTO = 0,
+    DRM_CONNECTOR_COLOR_FORMAT_RGB444 = 1,
+    DRM_CONNECTOR_COLOR_FORMAT_YCBCR444 = 2,
+    DRM_CONNECTOR_COLOR_FORMAT_YCBCR422 = 3,
+    DRM_CONNECTOR_COLOR_FORMAT_YCBCR420 = 4,
+};
+enum drm_hdmi_broadcast_rgb {
+    DRM_HDMI_BROADCAST_RGB_AUTO = 0,
+    DRM_HDMI_BROADCAST_RGB_FULL = 1,
+    DRM_HDMI_BROADCAST_RGB_LIMITED = 2,
+};
+""" + parser_defs + color_defs + r"""
+static void add_entry(struct dcp_display_mode *m, u32 id, u8 eotf, u8 fmt,
+                      u8 space, u8 range, u8 depth, u8 flags)
+{
+    assert(m->nr_colors < DCP_MAX_COLOR_ENTRIES);
+    m->colors[m->nr_colors++] = (struct dcp_color_entry) {
+        .id = id, .eotf = eotf, .format = fmt, .colorimetry = space,
+        .range = range, .depth = depth, .flags = flags,
+    };
+}
+
+int main(void)
+{
+    struct dcp_display_mode acer = { .sdr_rgb = { .score = 100, .id = 81, .eotf = DCP_EOTF_SDR_GAMMA,
+        .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+        .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 8 },
+        .pq = { .score = 200, .id = 113, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+        .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .color_mode_id = 81 };
+    struct dcp_color_request req;
+    struct dcp_color_mode out;
+
+    /* Populate Acer 1080p60-shaped catalog (enc 3 = YCbCr444, enc 2 = YCbCr422) */
+    add_entry(&acer, 81, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&acer, 82, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, 0);
+    add_entry(&acer, 86, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, 0);
+    add_entry(&acer, 85, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, 0);
+    add_entry(&acer, 84, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, 0);
+    add_entry(&acer, 83, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT601, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, 0);
+    add_entry(&acer, 90, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    add_entry(&acer, 108, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&acer, 110, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&acer, 113, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, 0);
+    add_entry(&acer, 114, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    add_entry(&acer, 116, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    add_entry(&acer, 117, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 12, 0);
+    add_entry(&acer, 120, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&acer, 121, DCP_EOTF_BT_2100, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    add_entry(&acer, 122, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR420, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, 0);
+
+    /* Default SDR fast path */
+    req = (struct dcp_color_request){ .allow_hdr = true, .allow_dsc = true, .max_bpc = 12 };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 81);
+
+    /* Default PQ fast path (Mutter sets BT2020_RGB + PQ) */
+    req.eotf = HDMI_EOTF_SMPTE_ST2084; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 113 && out.depth == 10);
+
+    /* Explicit 12 bpc PQ RGB vs 10 bpc PQ RGB vs Limited range */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444; req.max_bpc = 12;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 117 && out.depth == 12);
+    req.max_bpc = 10;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 113 && out.depth == 10);
+    req.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_LIMITED;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 114 && out.range == DCP_COLOR_YCBCR_RANGE_LIMITED);
+
+    /* Explicit YCbCr 4:4:4 (10b/12b) and 4:2:2 (plain outranks DP tunnel) PQ */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC,
+        .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR444, .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 116 && out.depth == 10);
+    req.max_bpc = 12;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 120 && out.depth == 12);
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.max_bpc = 12;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 108); /* plain 422 outranks 422_DP (110) */
+
+    /* HLG support */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_BT_2100_HLG, .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC,
+        .max_bpc = 12, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 121);
+
+    /* SDR: RGB 8b Limited, RGB 10b wide-gamut BT.2020, YCbCr 4:4:4 BT.709/BT.601, YCbCr 4:2:0 */
+    req = (struct dcp_color_request){ .broadcast_rgb = DRM_HDMI_BROADCAST_RGB_LIMITED, .max_bpc = 8 };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 82);
+    req = (struct dcp_color_request){ .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .max_bpc = 10 };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 85);
+    req = (struct dcp_color_request){ .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR444,
+        .colorspace = DRM_MODE_COLORIMETRY_BT709_YCC, .max_bpc = 10 };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 90);
+    req.colorspace = DRM_MODE_COLORIMETRY_SMPTE_170M_YCC; req.max_bpc = 8;
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 83);
+    req = (struct dcp_color_request){ .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420, .max_bpc = 8 };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 122);
+
+    /* MSI 1440p60-shaped timing: PQ RGB/444 unsafe, PQ 422 safe -> Mutter AUTO BT2020_RGB succeeds via 422 (105) */
+    struct dcp_display_mode msi = { .sdr_rgb = acer.sdr_rgb,
+        .pq = { .score = 10, .id = 105, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 },
+        .color_mode_id = 81 };
+    add_entry(&msi, 105, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&msi, 107, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&msi, 113, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_UNSAFE);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 12, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105);
+    /* Explicit PQ RGB on MSI 1440p60 MUST be rejected (only unsafe RGB exists) */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    /* Explicit PQ 4:2:2 on MSI 1440p60 picks plain 4:2:2 (105) over DP tunnel (107) */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+    assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105);
+
+    /* Unsafe-only >340 MHz HDMI 2.0 timing (e.g. 1080p180 / 1440p144): SDR already uses unsafe
+     * elements (sdr_usable=false, sdr_unsafe=true), so non-DSC unsafe PQ within sdr_unsafe_max_bpp
+     * is permitted, whereas safe timings (sdr_usable=true) strictly reject unsafe SDR and PQ. */
+    struct dcp_display_mode msi144 = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 80,
+        .sdr_usable = false, .sdr_unsafe = true, .sdr_unsafe_max_bpp = 24,
+        .pq = { .score = 10, .id = 105, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&msi144, 80, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&msi144, 113, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_UNSAFE | DCP_COLOR_FLAG_DSC);
+    add_entry(&msi144, 114, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&msi144, 105, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, DCP_COLOR_FLAG_UNSAFE);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC,
+        .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422, .max_bpc = 12,
+        .allow_hdr = true, .allow_dsc = true, .allow_unsafe_sdr = true };
+    assert(!dcp_select_color_mode(&msi144, &req, &out) && out.id == 105);
+    /* Non-DSC 30-bpp RGB PQ (114) exceeds 24-bpp unsafe SDR ceiling -> rejected; 30-bpp SDR admits it */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+    req.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+    assert(dcp_select_color_mode(&msi144, &req, &out) == -EINVAL);
+    msi144.sdr_unsafe_max_bpp = 30;
+    assert(!dcp_select_color_mode(&msi144, &req, &out) && out.id == 114);
+    msi144.sdr_unsafe_max_bpp = 24;
+    /* DSC-required unsafe PQ (113) MUST be rejected even with allow_dsc=true and 30-bpp SDR */
+    msi144.colors[2].flags |= DCP_COLOR_FLAG_DSC;
+    msi144.sdr_unsafe_max_bpp = 30;
+    assert(dcp_select_color_mode(&msi144, &req, &out) == -EINVAL);
+    /* Same unsafe entry on a timing with sdr_usable=true MUST be rejected (for both HDR and SDR) */
+    msi144.sdr_usable = true;
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+    req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+    assert(dcp_select_color_mode(&msi144, &req, &out) == -EINVAL);
+    /* Explicit SDR request on a safe timing (e.g. 4K60 where only 4:2:0 is safe) MUST NOT fall through to unsafe SDR */
+    struct dcp_display_mode k4 = { .color_mode_id = 119, .sdr_usable = true, .sdr_unsafe = true };
+    add_entry(&k4, 80, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&k4, 119, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    req = (struct dcp_color_request){ .color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444, .max_bpc = 8, .allow_unsafe_sdr = true };
+    assert(dcp_select_color_mode(&k4, &req, &out) == -EINVAL);
+    /* DownstreamFormat 4:2:0 matches YCBCR420 and reports wire YCbCr 4:2:0 while preserving upstream format */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420;
+    assert(!dcp_select_color_mode(&k4, &req, &out) && out.id == 119 && out.format == DCP_COLOR_FORMAT_YCBCR420);
+    assert(k4.colors[1].format == DCP_COLOR_FORMAT_YCBCR444);
+
+    puts("PASS: colour mode selection across RGB/YCbCr 444/422/420, 8/10/12 bpc, Full/Limited, wide gamut, PQ/HLG, and -EINVAL rejection");
     return 0;
 }
 """

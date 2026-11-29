@@ -61,6 +61,7 @@ def main():
         ('audio', 'cec-only-av-endpoint', audio.cec_only_endpoint, ((),), ()),
         ('display', 'desktop-gamma', desktop.gamma, ((),), ()),
         ('display', 'hdr-static-metadata', display.hdr_metadata, ((),), ()),
+        ('display', 'color-mode-selection', display.color_selection, ((),), ()),
         ('display', 'ctm-encoding', colorimetry.ctm, ((),), ()),
         ('lifecycle', 'desktop-modeset-unmap', desktop.modeset_unmap, ((),), ()),
         ('lifecycle', 'desktop-unknown-modeset-recovery', desktop.modeset_unknown, ((),), ()),
@@ -71,6 +72,8 @@ def main():
         ('display', 'camera-indicator-dpms', display.indicator_dpms, ((),), ()),
         ('display', 'panel-brightness-takeover', display.takeover, ((),), ()),
         ('display', 'panel-mode-catalog', display.modes, ((),), ()),
+        ('display', 'panel-notch-geometry', display.notch, ((),), ()),
+        ('display', 'panel-notch-console', display.notch_console, ((),), ()),
         ('display', 'desktop-brightness-notifications', desktop.brightness_notifications, ((),), ()),
         ('display', 'j616s-panel-identity', lambda r: j616s.identity(r, output), ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('display', 'desktop-adt-identity', desktop.adt_identity, ((),), ()),
@@ -84,6 +87,7 @@ def main():
         ('m4', 'm4-wire-golden', lambda r: m4.golden_check(r, output), (), ()),
         ('m4', 'm4-protocol', m4.protocol, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-common-plane', m4.plane, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
+        ('m4', 'm4-notch-frame', m4.notch, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-producer-retirement', m4.prepare, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-dpms-retirement', m4.blank, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-power-gate', m4.gate, ((),), ('-Wno-unused-function',)),
@@ -91,8 +95,10 @@ def main():
         ('m4', 'm4-panel-timing', m4.timing, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('boot', 'oslog-events', boot.oslog, ((),), ()),
         ('boot', 'syslog-policy', boot.syslog, ((),), ()),
+        ('boot', 'v27-panel-handoff', boot.v27_panel_handoff, ((),), ()),
         ('boot', 't6041-v27-admission', boot.t6041_v27_admission, ((),), ()),
-        ('boot', 't8122-dcpext-v27-admission', boot.t8122_dcpext_v27_admission, ((),), ('-Wno-unused-function',)),
+        ('boot', 't8122-dcpext-v27-admission', boot.t8122_dcpext_v27_admission, ((),), ()),
+        ('boot', 'v27-tag-translation', boot.v27_tag_translation, ((),), ()),
         ('edid', 'dpavserv-start', edid.startup, ((),), ()),
         ('edid', 'service-rebind', edid.rebind, ((),), ()),
         ('edid', 'provider-admission', edid.admission, ((),), ()),
@@ -176,6 +182,11 @@ def main():
                     # The T6050 PMP registry-v2 buffer shares endpoint 7.
                     prefix += ('#define apple_rtkit_pmp_aux_rx(...) '
                                'assert(!"The PMP auxiliary buffer is outside this ordered-display fixture")\n')
+                    # A display co-processor doesn't take CoreAnalytics buffers.
+                    prefix += '#define apple_rtkit_ep7_served(...) false\n'
+                    # Nor does it receive messages for endpoints it doesn't serve.
+                    prefix += ('#define apple_rtkit_unserved_ep_msg(...) '
+                               'assert(!"No unserved endpoint is in this ordered-display fixture")\n')
                 unit = prefix + unit
             if unit is not None:
                 result['translation_unit_sha256'] = run_unit(name, unit, output, cases, includes if name == 'service-rebind' else (), flags)
