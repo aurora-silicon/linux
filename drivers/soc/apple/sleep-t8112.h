@@ -677,7 +677,9 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	t8112.agx_saved_valid = false;
 	t8112.gfx_wake_err = 0;
 	t8112.committed = true;
-	if (t8112.gpu && device_is_bound(&t8112.gpu->dev)) {
+	bool gpu_bound = t8112.gpu && device_is_bound(&t8112.gpu->dev);
+
+	if (gpu_bound) {
 		struct apple_sleep_coproc *gc = apple_sleep_coproc_find(&t8112.gpu->dev);
 
 		if (gc && gc->stop_ret)
@@ -692,7 +694,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 		t8112.commit_saved_ps[0] = readl(s->ps + t8112_commit_off[0]);
 		t8112.commit_lowered |= BIT(0);
 		sleep_ps_lower(s, t8112_commit_off[0]);
-		if (sleep_ps_wait_off(s, t8112_commit_off[0]))
+		if (sleep_ps_wait_off(s, t8112_commit_off[0]) && gpu_bound)
 			panic("T8112 committed GFX power-off timed out");
 	}
 	t8103_asc_stop(t8112.pmp_asc, t8112.pmp_mbox);
