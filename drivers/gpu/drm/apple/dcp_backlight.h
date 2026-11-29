@@ -121,7 +121,7 @@ static inline int dcp_bl_set_minimum(struct dcp_backlight_state *state, u32 mini
 /* The level a request for @nits reaches on this panel. */
 static inline u32 dcp_bl_floor(const struct dcp_backlight_state *state, u32 nits)
 {
-	return max(nits, state->minimum);
+	return nits < state->minimum ? state->minimum : nits;
 }
 
 /*
