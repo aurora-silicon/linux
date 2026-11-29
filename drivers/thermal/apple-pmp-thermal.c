@@ -260,7 +260,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 	if (ret)
 		pr_warn_ratelimited("apple-pmp-thermal: power telemetry error %d, retaining minimum CPU/GPU ceilings\n",
 				    ret);
-	queue_delayed_work(system_unbound_wq, &pmp_thermal.power_work,
+	queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 			   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
 }
 
@@ -585,7 +585,7 @@ static void apple_pmp_slow_poll_work(struct work_struct *work)
 			      HRTIMER_MODE_REL);
 		return;
 	}
-	queue_delayed_work(system_unbound_wq, &pmp_thermal.slow_poll_work,
+	queue_delayed_work(system_dfl_wq, &pmp_thermal.slow_poll_work,
 			   msecs_to_jiffies(APPLE_PMP_SLOW_POLL_MS));
 }
 
@@ -606,7 +606,7 @@ static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
 		return HRTIMER_RESTART;
 	}
 	pmp_thermal.fast_timer_armed = false;
-	queue_delayed_work(system_unbound_wq, &pmp_thermal.slow_poll_work,
+	queue_delayed_work(system_dfl_wq, &pmp_thermal.slow_poll_work,
 			   msecs_to_jiffies(APPLE_PMP_SLOW_POLL_MS));
 	return HRTIMER_NORESTART;
 }
@@ -991,7 +991,7 @@ static int apple_pmp_thermal_setup(void)
 	pmp_thermal.polling = true;
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
 	if (!pmp_thermal.sleep_paused) {
-		queue_delayed_work(system_unbound_wq, &pmp_thermal.power_work,
+		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
 		scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock) {
 			pmp_thermal.poll_armed = true;
@@ -1092,7 +1092,7 @@ static void apple_pmp_thermal_complete(struct device *dev)
 					      p->level[2], p->last_ns);
 	}
 	if (pmp_thermal.power_polling)
-		queue_delayed_work(system_unbound_wq, &pmp_thermal.power_work,
+		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
 	if (pmp_thermal.polling) {
 		scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock) {

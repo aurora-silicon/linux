@@ -55,8 +55,8 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 
-static struct workqueue_struct mock_unbound_wq, mock_poll_wq;
-static struct workqueue_struct *system_unbound_wq = &mock_unbound_wq;
+static struct workqueue_struct mock_dfl_wq, mock_poll_wq;
+static struct workqueue_struct *system_dfl_wq = &mock_dfl_wq;
 
 static bool timer_active;
 static bool slow_work_pending;
@@ -128,7 +128,7 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
 static bool queue_delayed_work(struct workqueue_struct *wq,
 			       struct delayed_work *dw, unsigned long delay)
 {
-	assert(wq == system_unbound_wq);
+	assert(wq == system_dfl_wq);
 	(void)delay;
 	if (dw == &pmp_thermal.slow_poll_work)
 		slow_work_pending = true;
