@@ -97,8 +97,19 @@ impl WorkStates {
 }
 
 /// How far past the oldest waiting ioctl a new ioctl may be ordered: the ordinals past the
-/// turn remembered for ioctls that left early.
-pub(super) const ORDER_WINDOW: u64 = 1024;
+/// turn remembered for ioctls that left early. A submission past it is refused (EBUSY, a lost
+/// device to Vulkan), so it is kept above the most submissions the queue's budget lets wait
+/// ([`super::super::queue::budget`]): a full queue makes its submitter sleep first. 512 bytes of
+/// bits per context.
+pub(super) const ORDER_WINDOW: u64 = 4096;
+
+// Every waiting submission holds at least one command's units, and one submission is admitted
+// below the budget whatever its size.
+const _: () = assert!(
+    ORDER_WINDOW
+        > (super::super::queue::budget::UNITS / super::super::queue::budget::COMMAND_UNITS
+            + crate::file::MAX_COMMANDS_PER_SUBMISSION as usize) as u64
+);
 
 /// The order in which a context's ioctls take work-state nodes.
 ///
@@ -372,6 +383,26 @@ mod tests {
         assert!(order.admits(d));
         // An ordinal already passed leaves without effect.
         assert!(!order.leave(a));
+    }
+
+    #[test]
+    fn single_command_submissions_fill_the_budget_before_the_window() {
+        use crate::g17::queue::budget::{Budget, COMMAND_UNITS};
+        // Submissions of one dependency-free command each, queued behind an oldest one that never
+        // takes its node (a stalled producer): the queue's budget must make the submitter sleep
+        // before the order window would refuse a submission with EBUSY.
+        let budget = Budget::new().unwrap();
+        let mut order = Order::new();
+        let mut charges = KVec::new();
+        let mut submissions = 0;
+        while !budget.full() && order.assign().is_some() {
+            charges.push(budget.charge(COMMAND_UNITS), GFP_KERNEL).unwrap();
+            submissions += 1;
+        }
+        // The window never refused one: the budget filled first, past the old window of 1024.
+        assert!(budget.full());
+        assert!(order.assign().is_some());
+        assert!(submissions > 1024);
     }
 
     #[test]
