@@ -606,9 +606,13 @@ impl platform::Driver for AsahiPlatformDriver {
         gpu.init()?;
 
         let legacy_gpu = Some(gpu.clone());
-        let legacy_asc = pdev
-            .io_request_by_name(c"asc")
-            .and_then(|req| req.iomap_sized::<{ regs::ASC_CTL_SIZE }>().ok());
+        // Only the restart after a firmware-driven sleep writes to the coprocessor's control block.
+        let legacy_asc = if cfg.sleep_restart {
+            pdev.io_request_by_name(c"asc")
+                .and_then(|req| req.iomap_sized::<{ regs::ASC_CTL_SIZE }>().ok())
+        } else {
+            None
+        };
         let stats = gpu.stats_snapshot();
         let debug_stats = gpu.raw_stats_snapshot();
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
