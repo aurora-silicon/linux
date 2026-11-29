@@ -1264,6 +1264,8 @@ static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 	u64 generation;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+	/* The next display on the port gets its own retries. */
+	atomic_set(&dcp->hdmi_retries, 0);
 	generation = dcp_hdmi_edge(dcp);
 	if (!generation)
 		return;
@@ -1365,6 +1367,7 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 }
 
 static void dcp_hybrid_work(struct work_struct *work);
+static void dcp_hdmi_retry_work(struct work_struct *work);
 
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
@@ -1373,9 +1376,11 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_retry_wq, dcp_hdmi_retry_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
+	disable_delayed_work(&dcp->hdmi_retry_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 }
 
@@ -5351,6 +5356,9 @@ void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp)
 
 	WRITE_ONCE(dcp->hdmi_edge_jiffies, jiffies);
 	WRITE_ONCE(dcp->hdmi_edge_seen, true);
+	/* The edge connects (or disconnects) by itself; a converter that drops
+	 * HPD on a failed link keeps its retry count, so retries stay bounded. */
+	cancel_delayed_work(&dcp->hdmi_retry_wq);
 	dcp_hdmi_edge(dcp);
 }
 
@@ -5425,11 +5433,43 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 }
 
 /* A failed HDMI connect that a retry may fix; see dcp_fabric_hdmi_retry(). */
-static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
+void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 {
-	if (dcp->external_native && ret && ret != -EAGAIN && ret != -ESTALE &&
-	    ret != -ESHUTDOWN)
-		dcp_external_retry(dcp, "HDMI display link not set up", ret, 1000);
+	unsigned int n, delay;
+
+	if (dcp->external_native) {
+		if (ret && ret != -EAGAIN && ret != -ESTALE && ret != -ESHUTDOWN)
+			dcp_external_retry(dcp, "HDMI display link not set up", ret, 1000);
+		return;
+	}
+	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd)
+		return;
+	if (!ret) {
+		atomic_set(&dcp->hdmi_retries, 0);
+		return;
+	}
+	if (!dcp_fabric_hdmi_retry_delay(ret, 1))
+		return;
+	n = atomic_inc_return(&dcp->hdmi_retries);
+	delay = dcp_fabric_hdmi_retry_delay(ret, n);
+	if (!delay) {
+		atomic_set(&dcp->hdmi_retries, DCP_HDMI_RETRIES);
+		dev_warn(dcp->dev, "HDMI display link not set up (%d): no retry left after %u; replug the display\n",
+			 ret, DCP_HDMI_RETRIES);
+		return;
+	}
+	dev_info(dcp->dev, "HDMI display link not set up (%d): retry %u of %u in %u ms\n",
+		 ret, n, DCP_HDMI_RETRIES, delay);
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_retry_wq, msecs_to_jiffies(delay));
+}
+
+/* The retry dcp_hdmi_connect_failed() queued: as an HPD edge would. */
+static void dcp_hdmi_retry_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_retry_wq);
+
+	dcp_fabric_hdmi_retry(dcp);
 }
 
 static void dcp_hdmi_connect_fixed(void *ctx)

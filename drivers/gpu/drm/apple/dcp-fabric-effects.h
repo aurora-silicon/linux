@@ -2,6 +2,7 @@
 #ifndef __APPLE_DCP_FABRIC_EFFECTS_H__
 #define __APPLE_DCP_FABRIC_EFFECTS_H__
 
+#include <linux/errno.h>
 #include "dcp-fabric-core.h"
 
 /* Effect executors shared by the driver and KUnit's fake hardware. */
@@ -10,6 +11,25 @@ static inline void dcp_fabric_run_capacity(bool available, void (*notify)(void *
 {
 	if (available)
 		notify(ctx);
+}
+
+/*
+ * A fixed HDMI output whose display link did not come up (the converter or
+ * its PHY not ready yet) is connected again while its HPD stays high, at
+ * most DCP_HDMI_RETRIES times per attached display, DCP_HDMI_RETRY_BASE_MS
+ * apart and then twice as long each time.  The delay for retry @n (from 1)
+ * after @error, or 0 for none: no error, or one that a later event (a new
+ * attach, a stopped session) handles.
+ */
+#define DCP_HDMI_RETRIES	4
+#define DCP_HDMI_RETRY_BASE_MS	2000
+
+static inline unsigned int dcp_fabric_hdmi_retry_delay(int error, unsigned int n)
+{
+	if (!error || error == -EAGAIN || error == -ESTALE || error == -ESHUTDOWN ||
+	    !n || n > DCP_HDMI_RETRIES)
+		return 0;
+	return DCP_HDMI_RETRY_BASE_MS << (n - 1);
 }
 
 static inline bool dcp_fabric_hdmi_settle_enabled(bool fixed, unsigned int routes, bool dual)

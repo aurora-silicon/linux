@@ -1338,6 +1338,9 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	/* A fixed HDMI link that did not come up, connected again (dcp-fabric.c). */
+	struct delayed_work hdmi_retry_wq;
+	atomic_t hdmi_retries;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 

@@ -5399,6 +5399,7 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 		ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
+		dcp_hdmi_connect_failed(dcp, ret);
 	} else if (!connected) {
 		if (poweroff_unplugged)
 			_dcp_poweroff(dcp);
@@ -6932,6 +6933,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	dcp_hdmi_disable(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_settle_wq);
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+	disable_delayed_work_sync(&dcp->hdmi_retry_wq);
 	disable_delayed_work_sync(&dcp->link_recovery_wq);
 	disable_work_sync(&dcp->tb_event_work);
 	scoped_guard(mutex, &dcp->tb_event_lock) {
@@ -6952,6 +6954,7 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->announce_wq);
 	enable_delayed_work(&dcp->hdmi_settle_wq);
 	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	enable_delayed_work(&dcp->hdmi_retry_wq);
 	enable_delayed_work(&dcp->link_recovery_wq);
 	enable_work(&dcp->tb_event_work);
 	enable_delayed_work(&dcp->hybrid_wq);

@@ -2652,7 +2652,23 @@ static void fabric_t8132_clock_refused_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, refused);
 }
 
+/* A fixed HDMI link that did not come up: bounded, growing retries. */
+static void fabric_hdmi_retry_delay(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-ETIMEDOUT, 1), 2000U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-ETIMEDOUT, 2), 4000U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-EIO, 4), 16000U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-ETIMEDOUT, 5), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-ETIMEDOUT, 0), 0U);
+	/* Success, or what a later attach or a stopped session handles. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(0, 1), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-EAGAIN, 1), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-ESTALE, 1), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_retry_delay(-ESHUTDOWN, 1), 0U);
+}
+
 static struct kunit_case fabric_tests[] = {
+	KUNIT_CASE(fabric_hdmi_retry_delay),
 	KUNIT_CASE(fabric_t8132_clock_refused_test),
 	KUNIT_CASE(fabric_t6050_merged_limit_test),
 	KUNIT_CASE(relink_unplug_test),
