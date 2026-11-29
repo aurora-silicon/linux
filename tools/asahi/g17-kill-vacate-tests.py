@@ -58,7 +58,8 @@ def fixture():
                                                        'impl Kill {'])
     methods = '\n'.join(item(context, name, after='impl Context {') for name in [
         'pub(crate) fn note_kill_published(', 'pub(crate) fn kill_published(&self)',
-        'pub(crate) fn acknowledge_kill(', 'pub(crate) fn kill_unfinished(&self)'])
+        'pub(crate) fn acknowledge_kill(', 'pub(crate) fn kill_unfinished(&self)',
+        'pub(crate) fn kill_acknowledged('])
     queue = '\n'.join(item(compute, name) for name in [
         'pub(crate) fn reusable(&self)', 'pub(crate) fn vacate_candidate(', 'pub(crate) fn recycled_pending(',
         'pub(crate) fn needs_fresh_backing(', 'pub(crate) fn released_at(', 'pub(crate) fn vacate('])
@@ -228,6 +229,15 @@ fn main() {
             "the kill's own acknowledgement did not release the pool (detached {detached})");
     }
     println!("PASS acknowledged: the kill's own acknowledgement releases the pool, bound or detached; another's does not");
+    // `Context::kill_acknowledged`: only a published kill that its own cookie acknowledged.
+    assert!(!Killed::new(false, false).context.kill_acknowledged(), "no kill counts as acknowledged");
+    assert!(!Killed::new(true, false).page_already_killed().context.kill_acknowledged(),
+        "an unacknowledged kill counts as acknowledged on the page word");
+    let other = Killed::new(true, false);
+    other.context.acknowledge_kill(COOKIE + 1);
+    assert!(!other.context.kill_acknowledged(), "another kill's acknowledgement counts");
+    assert!(Killed::new(true, true).context.kill_acknowledged(), "an acknowledged kill does not count");
+    println!("PASS kill acknowledged: only the kill's own acknowledgement makes it acknowledged");
 }
 '''
 

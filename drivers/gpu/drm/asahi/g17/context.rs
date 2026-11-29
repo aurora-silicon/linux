@@ -245,6 +245,10 @@ impl Kill {
     fn unfinished(&self) -> bool {
         self.published() && !self.acknowledged.load(Ordering::Acquire)
     }
+    /// Published, and the firmware acknowledged it.
+    fn finished(&self) -> bool {
+        self.published() && self.acknowledged.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct Context {
@@ -655,6 +659,14 @@ impl Context {
     /// so none of them may have its pool released before then (`compute::Queue::vacate_candidate`).
     pub(crate) fn kill_unfinished(&self) -> bool {
         self.kill.unfinished()
+    }
+
+    /// A kill of this context was published and the firmware acknowledged it (its own
+    /// ContextKilled event). The scheduler page's killed word does not prove this kill finished.
+    // No caller yet: for ending a closed context's pending kill on its acknowledgement.
+    #[allow(dead_code)]
+    pub(crate) fn kill_acknowledged(&self) -> bool {
+        self.kill.finished()
     }
 
     /// This context's queue closed at the host's recovery `generation`, under the device mutex:
