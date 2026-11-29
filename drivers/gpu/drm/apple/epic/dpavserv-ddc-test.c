@@ -135,6 +135,16 @@ static void dpavddc_plan(struct kunit *test)
 	edid[0].flags = 0;
 	edid[1].flags = I2C_M_RD;
 
+	/* Never a write into the EDID EEPROM, only its address counter. */
+	{
+		u8 evil[3] = { 0x00, 0xde, 0xad };
+		struct i2c_msg w = { .addr = 0x50, .len = 3, .buf = evil };
+
+		KUNIT_EXPECT_EQ(test, apple_ddc_plan(&w, 1, 0, &x), -EOPNOTSUPP);
+		w.flags = I2C_M_DMA_SAFE;
+		KUNIT_EXPECT_EQ(test, apple_ddc_plan(&w, 1, 0, &x), -EOPNOTSUPP);
+	}
+
 	/* What the service cannot carry. */
 	edid[0].addr = 0x30;		/* E-DDC segment pointer */
 	KUNIT_EXPECT_EQ(test, apple_ddc_plan(edid, 2, 0, &x), -EOPNOTSUPP);

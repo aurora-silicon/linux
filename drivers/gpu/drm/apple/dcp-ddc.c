@@ -50,7 +50,9 @@ struct apple_ddc {
 /*
  * The transfer for @msgs, or -EOPNOTSUPP for a combination the service
  * cannot carry (an address-only probe, a repeated start to another chip,
- * more than two messages, the E-DDC segment pointer).
+ * more than two messages, a write into the EDID EEPROM, the E-DDC segment
+ * pointer: EDID data above 256 bytes is not read over I2C, DRM takes the
+ * EDID from the firmware anyway).
  */
 int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 		   struct apple_ddc_xfer *xfer)
@@ -88,7 +90,13 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 	}
 	if (!m->len || m->len - 1 > DCPAV_I2C_MAX_DATA)
 		return -EOPNOTSUPP;
-	if (m->addr == DDC_EDID_ADDR && m->len == 1) {
+	if (m->addr == DDC_EDID_ADDR) {
+		/*
+		 * Only the address counter is written.  Many monitors do not
+		 * write-protect the EDID EEPROM; no DDC user writes it.
+		 */
+		if (m->len != 1)
+			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) { .none = true, .chip = m->addr,
 						  .offset = m->buf[0] };
 		return 0;
@@ -157,7 +165,10 @@ struct i2c_adapter *apple_ddc_create(struct drm_device *drm,
 	ddc->adapter.owner = THIS_MODULE;
 	ddc->adapter.algo = &apple_ddc_algorithm;
 	ddc->adapter.dev.parent = drm->dev;
-	/* A DCPAV call that the sink does not answer takes about a second. */
+	/*
+	 * Informational for i2c-dev users: the DCPAV call has its own timeout
+	 * (a call the sink does not answer takes about a second).
+	 */
 	ddc->adapter.timeout = 2 * HZ;
 	ddc->adapter.retries = 0;
 	snprintf(ddc->adapter.name, sizeof(ddc->adapter.name), "apple-dcp DDC %s", port);
