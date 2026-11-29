@@ -837,11 +837,30 @@ void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause)
 	}
 }
 
+/*
+ * What a queue that did not settle waits for, for the refusal it causes. The
+ * channel depths, ACKs and callbacks change outside the IOMFB lock: they are
+ * samples from the settle's last pass.
+ */
+static void iomfb_queue_report_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	dev_info_ratelimited(dcp->dev,
+			     "IOMFB queue not settled: active %d, queued %u, pending %d, present %d/%d swap %u; sampled: channels cmd %u oobcmd %u cb %u oobcb %u async %u oobasync %u, acks %d, callbacks %u\n",
+			     !!dcp->iomfb.active, dcp->iomfb.queued, !list_empty(&dcp->iomfb.pending),
+			     dcp->present_state_h17p.pending, dcp->present_state_h17p.accepted,
+			     dcp->present_state_h17p.swap_id, READ_ONCE(dcp->ch_cmd.depth),
+			     READ_ONCE(dcp->ch_oobcmd.depth), READ_ONCE(dcp->ch_cb.depth),
+			     READ_ONCE(dcp->ch_oobcb.depth), READ_ONCE(dcp->ch_async.depth),
+			     READ_ONCE(dcp->ch_oobasync.depth), atomic_read(&dcp->pending_acks),
+			     READ_ONCE(dcp->iomfb.callback_count));
+}
+
 /* A dead transport is not proof that DMA or a pending present has stopped. */
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
-	bool idle;
+	bool idle, expired;
 
 	for (;;) {
 		mutex_lock(&dcp->iomfb.lock);
@@ -854,10 +873,13 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 		       !dcp->present_state_h17p.pending && iomfb_channels_idle(dcp) &&
 		       (!READ_ONCE(dcp->sleep_v27_closed) ||
 			!READ_ONCE(dcp->iomfb.callback_count));
+		expired = !idle && time_after_eq(jiffies, deadline);
+		if (expired)
+			iomfb_queue_report_locked(dcp);
 		mutex_unlock(&dcp->iomfb.lock);
 		if (idle)
 			return 0;
-		if (time_after_eq(jiffies, deadline))
+		if (expired)
 			return -ETIMEDOUT;
 		usleep_range(2000, 4000);
 	}
