@@ -421,6 +421,7 @@ struct t6040_usb2_phy {
 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
 	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
 	bool usb2_first;	/* USB2 went off in CIO: power it before the next reset release */
+	bool usb2_early;	/* reset_deassert powered USB2 and power_on has not taken it over */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
 	bool sleep_armed;	/* taken on by the prepare, until the finish */
@@ -645,8 +646,11 @@ static int t6040_usb2_power_on(struct phy *phy)
 
 	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
-	if (tphy->powered)
+	if (tphy->powered) {
+		/* USB2 the reset release powered early is the PHY core's from here. */
+		tphy->usb2_early = false;
 		return 0;
+	}
 
 	ret = t6040_usb2_on_locked(tphy);
 	if (ret)
@@ -722,6 +726,31 @@ static void t6040_sleep_back_done(struct t6040_usb2_phy *tphy)
 	wake_up_all(&tphy->sleep_wq);
 }
 
+/*
+ * Undo USB2 that the reset release powered for a start that then failed before
+ * dwc3_core_init() took it over with power_on: no power_off will come for it,
+ * and while it reads powered the role cannot go back to host. The controller
+ * reset must be held.
+ */
+static void t6040_usb2_early_undo_locked(struct t6040_usb2_phy *tphy)
+{
+	int ret;
+
+	lockdep_assert_held(&tphy->lock);
+	if (!tphy->usb2_early)
+		return;
+	tphy->usb2_early = false;
+	ret = t6040_usb2_off_locked(tphy);
+	if (ret) {
+		dev_warn(tphy->dev, "USB2 off after a failed controller start: %d\n", ret);
+		return;
+	}
+	tphy->powered = false;
+	/* The next start of the CIO port needs it powered first again. */
+	tphy->usb2_first = tphy->cio_up;
+	tphy->mode = PHY_MODE_USB_HOST;
+}
+
 static int t6040_usb2_power_off(struct phy *phy)
 {
 	struct t6040_usb2_phy *tphy = phy_get_drvdata(phy);
@@ -738,6 +767,7 @@ static int t6040_usb2_power_off(struct phy *phy)
 	if (ret)
 		return ret;
 	tphy->powered = false;
+	tphy->usb2_early = false;
 	/* A CIO port's next start needs USB2 running before its soft reset. */
 	if (tphy->cio_up)
 		tphy->usb2_first = true;
@@ -3446,6 +3476,8 @@ static int t6040_usb2_reset_assert(struct reset_controller_dev *rcdev,
 	t6040_dwc3_reset_hold_locked(tphy);
 	/* From here the reset is its consumer's again, whatever a sleep did with it. */
 	tphy->sleep_reset = false;
+	/* A start that failed between the release and power_on. */
+	t6040_usb2_early_undo_locked(tphy);
 	/* A device start that failed before power_on also ends here: back to host mode. */
 	if (!tphy->powered)
 		tphy->mode = PHY_MODE_USB_HOST;
@@ -3499,13 +3531,19 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 		if (ret)
 			return ret;
 		tphy->powered = true;
+		tphy->usb2_early = true;
 		tphy->sleep_no_keep = false;
 		dev_dbg(tphy->dev, "USB2 up before the controller's start on the CIO port\n");
 	}
 	tphy->usb2_first = false;
 	ret = t6040_dwc3_reset_release_locked(tphy);
-	if (ret)
+	if (ret) {
+		/* Hold the controller again and leave USB2 as it was before the start. */
+		t6040_dwc3_reset_hold_locked(tphy);
+		t6040_usb2_early_undo_locked(tphy);
+		tphy->usb2_first = tphy->cio_up && !tphy->powered;
 		return ret;
+	}
 	tphy->sleep_reset = false;
 	if (!tphy->dwc3_running) {
 		pm_runtime_get_noresume(tphy->dev);
