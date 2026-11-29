@@ -5,37 +5,72 @@
  */
 #include <kunit/test.h>
 
+/* A function as the fence sees it: MASTER and outstanding transactions. */
+struct cen_fake_fn {
+	bool master;
+	bool pending;
+	unsigned int fences;
+};
+
+/* Same contract as stop_dma(): clear MASTER, then report whether it drained. */
+static bool cen_fake_fence(void *ctx)
+{
+	struct cen_fake_fn *fn = ctx;
+
+	fn->fences++;
+	fn->master = false;
+	return !fn->pending;
+}
+
 static void centauri_t6050_sleep_nothing_live(struct kunit *test)
 {
-	/* Missing firmware: no DMA was ever started. */
-	KUNIT_EXPECT_TRUE(test, centauri_t6050_failed_sleep_ok(true, false, false));
+	/* Missing firmware: no DMA was ever started; the drain passes at once. */
+	struct cen_fake_fn fn = {};
+
+	KUNIT_EXPECT_TRUE(test, centauri_t6050_failed_sleep_ok(true, cen_fake_fence, &fn));
+	KUNIT_EXPECT_EQ(test, fn.fences, 1U);
 }
 
-static void centauri_t6050_sleep_released_and_fenced(struct kunit *test)
+static void centauri_t6050_sleep_released_and_drained(struct kunit *test)
 {
-	KUNIT_EXPECT_TRUE(test, centauri_t6050_failed_sleep_ok(false, true, true));
+	struct cen_fake_fn fn = { .master = true };
+
+	KUNIT_EXPECT_TRUE(test, centauri_t6050_failed_sleep_ok(true, cen_fake_fence, &fn));
+	KUNIT_EXPECT_FALSE(test, fn.master);
 }
 
-static void centauri_t6050_sleep_drain_timeout(struct kunit *test)
+static void centauri_t6050_sleep_drain_timeout_twice(struct kunit *test)
 {
 	/*
-	 * Buffers released and MASTER cleared, but the transaction drain timed
-	 * out: the fence is not verified, so the sleep must be refused.
+	 * Buffers released, MASTER set, a transaction stuck. The first attempt
+	 * clears MASTER and times out. The retry sees MASTER already clear with
+	 * the transaction still pending: it must drain again and still refuse.
 	 */
-	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(false, true, false));
+	struct cen_fake_fn fn = { .master = true, .pending = true };
+
+	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(true, cen_fake_fence, &fn));
+	KUNIT_EXPECT_FALSE(test, fn.master);
+	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(true, cen_fake_fence, &fn));
+	KUNIT_EXPECT_EQ(test, fn.fences, 2U);
+
+	/* Once the transaction completes, the next attempt verifies and sleeps. */
+	fn.pending = false;
+	KUNIT_EXPECT_TRUE(test, centauri_t6050_failed_sleep_ok(true, cen_fake_fence, &fn));
+	KUNIT_EXPECT_EQ(test, fn.fences, 3U);
 }
 
 static void centauri_t6050_sleep_buffers_retained(struct kunit *test)
 {
-	/* free_boot() kept the DMA buffers (failed link transition or fence). */
-	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(false, false, false));
-	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(false, false, true));
+	/* free_boot() kept the DMA buffers: never sleep, whatever the fence says. */
+	struct cen_fake_fn fn = {};
+
+	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(false, cen_fake_fence, &fn));
 }
 
 static struct kunit_case centauri_t6050_sleep_cases[] = {
 	KUNIT_CASE(centauri_t6050_sleep_nothing_live),
-	KUNIT_CASE(centauri_t6050_sleep_released_and_fenced),
-	KUNIT_CASE(centauri_t6050_sleep_drain_timeout),
+	KUNIT_CASE(centauri_t6050_sleep_released_and_drained),
+	KUNIT_CASE(centauri_t6050_sleep_drain_timeout_twice),
 	KUNIT_CASE(centauri_t6050_sleep_buffers_retained),
 	{}
 };

@@ -278,33 +278,26 @@ static void centauri_t6050_free_boot(struct centauri_t6050 *c)
 }
 
 /*
- * True when no boot-time DMA can be in flight: every buffer the ROM boot or
- * the IPC published is released (free_boot only releases them after a
- * verified bus-master stop) and bus mastering is off.
+ * A failed or stopped startup may sleep only with no boot DMA possible: every
+ * buffer released and a fence verified on THIS attempt. There is no fast path
+ * on a cleared MASTER bit: an earlier fence can clear MASTER and still time
+ * out draining, so each suspend attempt drains again.
  */
-static bool centauri_t6050_boot_dma_idle(struct centauri_t6050 *c)
+static bool centauri_t6050_failed_sleep_ok(bool released, bool (*fence)(void *ctx), void *ctx)
 {
-	u16 command;
-
-	lockdep_assert_held(&c->boot_lock);
-	if (c->ipc || c->firmware || c->descriptor)
-		return false;
-	if (pci_read_config_word(c->pdev, PCI_COMMAND, &command))
-		return false;
-	/* All ones: the function is off the bus and cannot master. */
-	if (command == (u16)~0)
-		return true;
-	return !(command & PCI_COMMAND_MASTER);
+	return released && fence(ctx);
 }
 
-/*
- * A failed or stopped startup may sleep only with no boot DMA possible:
- * either nothing was live to begin with, or every buffer was released and
- * a fresh bus-master fence (clear MASTER and drain) was verified.
- */
-static bool centauri_t6050_failed_sleep_ok(bool dma_idle, bool released, bool fenced)
+/* Fence for the failed-start sleep: clear MASTER and drain, on a live function. */
+static bool centauri_t6050_failed_sleep_fence(void *ctx)
 {
-	return dma_idle || (released && fenced);
+	struct pci_dev *pdev = ctx;
+	u16 command;
+
+	/* All ones: the function is off the bus and cannot master. */
+	if (!pci_read_config_word(pdev, PCI_COMMAND, &command) && command == (u16)~0)
+		return true;
+	return centauri_t6050_stop_dma(pdev);
 }
 
 static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
@@ -1180,25 +1173,17 @@ static int centauri_t6050_suspend(struct device *dev)
 			 * sleep. A ROM boot that timed out may still have bus mastering
 			 * on and its descriptor published, though, and a stopped startup
 			 * may not have fenced its DMA. Release the boot DMA the usual
-			 * verified way first; if that cannot be confirmed, keep the
-			 * function out of D3 by refusing the sleep.
+			 * verified way, then fence again on every attempt; if no fence
+			 * is verified now, keep the function out of D3 by refusing the
+			 * sleep (a retry drains again, it never trusts a cleared bit).
 			 */
 			mutex_lock(&c->boot_lock);
-			idle = centauri_t6050_boot_dma_idle(c);
-			if (!idle) {
-				/*
-				 * free_boot() returns void and keeps the buffers if
-				 * its fence fails, but it can clear MASTER and still
-				 * time out draining. Re-fence explicitly and only
-				 * accept a verified stop with nothing left published.
-				 */
-				bool released, fenced;
-
+			if (c->ipc || c->firmware || c->descriptor)
 				centauri_t6050_free_boot(c);
-				released = !c->ipc && !c->firmware && !c->descriptor;
-				fenced = released && centauri_t6050_stop_dma(c->pdev);
-				idle = centauri_t6050_failed_sleep_ok(false, released, fenced);
-			}
+			idle = centauri_t6050_failed_sleep_ok(!c->ipc && !c->firmware &&
+							      !c->descriptor,
+							      centauri_t6050_failed_sleep_fence,
+							      c->pdev);
 			mutex_unlock(&c->boot_lock);
 			if (!idle) {
 				dev_warn(dev, "N1 boot DMA still live after a failed startup: refusing sleep\n");
