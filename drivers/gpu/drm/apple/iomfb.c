@@ -3825,6 +3825,10 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
  * and that the driver already answers the firmware with; a processor without
  * a provider clock table, and internal panels, are not limited here.
  */
+/* LAB ONLY (M2MINI-DSC dsc2, not for merge): offer modes above the provider clock for clock-mux rows. */
+static bool lab_no_clock_cap;
+module_param(lab_no_clock_cap, bool, 0644);
+
 static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 					   struct drm_connector *connector,
 					   const struct drm_display_mode *mode)
@@ -3836,6 +3840,8 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 	    connector->connector_type == DRM_MODE_CONNECTOR_eDP)
 		return false;
 
+	if (READ_ONCE(lab_no_clock_cap))
+		return false;
 	rate = clk_get_rate(dcp->firmware_clocks[0].clk);
 	return dcp_provider_clock_limits(mode->clock, rate,
 					 READ_ONCE(dcp->pmp_display_acked));
