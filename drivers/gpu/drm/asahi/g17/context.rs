@@ -241,7 +241,7 @@ impl Kill {
     }
     /// Published, and the firmware has not acknowledged it. The scheduler page's killed word is
     /// no witness of this kill: on the M4 Pro (25G83) it read set 4 us after a kill was
-    /// published, long before the firmware acknowledged it.
+    /// published, in the same host pass, before the host could have seen its acknowledgement.
     fn unfinished(&self) -> bool {
         self.published() && !self.acknowledged.load(Ordering::Acquire)
     }
