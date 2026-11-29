@@ -115,6 +115,16 @@
 	status = "okay";
 };
 
+/*
+ * The router's LSTX pin, AOP GPIO 77. Nothing else enables the AOP GPIO controller on the K116
+ * boards, so this does, exposing only pin 77; t6050-k114-usb.dtsi (included later on the boards
+ * with the ATC1 and ATC2 routers) also exposes their pins 79 and 81.
+ */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 7>;
+	status = "okay";
+};
+
 #if defined(T6050_K116C) || defined(T6050_K116S)
 /*
  * The 16-inch boards' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0
