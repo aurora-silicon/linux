@@ -380,6 +380,11 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound',), []),
+    'g17-direct-stage-prefixes-tests.py': [([], PASS)]
+        + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
+                                   'skip-tiling-prefix', 'skip-compute-resolve',
+                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
