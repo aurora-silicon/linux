@@ -98,7 +98,7 @@
 #include "t6050-j714s-left-usb4.dtsi"
 #include "t6050-atc1-dp-tunnel.dtsi"
 
-/* The LSTX pins of both routers: 79 (acio1) and 81 (acio2) */
+/* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
