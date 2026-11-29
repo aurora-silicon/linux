@@ -1909,6 +1909,19 @@ int apple_sleep_coprocs_check_all(void)
 }
 
 /*
+ * For a SoC whose sleep has its own driver at EL2 (T6041): whether an enclave
+ * has a sleep request ready. Without one, the commit would go ahead with the
+ * SEP running. The enclave registers its request from its own suspend, so
+ * by the platform entry a bound SEP always has one.
+ */
+bool apple_sleep_enclave_registered(void)
+{
+	/* Called with interrupts off, as apple_sleep_enclave_stop_all() is. */
+	return !!READ_ONCE(apple_sleep_enclave.stop);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_registered);
+
+/*
  * For a SoC whose sleep has its own driver at EL2 (T6041): run the enclave's
  * irreversible sleep request with interrupts off. A nonzero return guarantees
  * no SLEEP request was sent.
