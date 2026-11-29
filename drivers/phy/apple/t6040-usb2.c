@@ -4089,11 +4089,11 @@ static int t6040_usb2_restore(struct device *dev)
 
 #ifdef CONFIG_PM_SLEEP
 /*
- * System sleep with the port in USB4/Thunderbolt: s2idle, a firmware-driven
- * suspend (pm_suspend_via_firmware(), which brings the PHY back like a cold
- * start) and the three phases of hibernation that leave the running system
- * (freeze before the image, poweroff after it). CIO is not kept across a
- * sleep: the ACIO sleep is a full PHY shutdown, and
+ * System sleep with the port in USB4/Thunderbolt: a firmware-driven suspend
+ * (pm_suspend_via_firmware(), which brings the PHY back like a cold start)
+ * and the three phases of hibernation that leave the running system (freeze
+ * before the image, poweroff after it); s2idle keeps the link up, see
+ * t6040_keep_running_cpu_awake(). CIO is not kept across such a sleep: the ACIO sleep is a full PHY shutdown, and
  * the ACIO wake a full PHY init for mode 2; the firmware-assisted S2R state
  * save is for the USB modes only. Here CIO is torn down the same way in each
  * of them, after the router has stopped (apple_t6040_cio_router_stopped(),
@@ -4170,7 +4170,18 @@ static void t6040_keep_running_cpu_awake(struct t6040_usb2_phy *tphy, bool noirq
 
 static int t6040_usb2_suspend(struct device *dev)
 {
-	int ret = t6040_usb2_sleep(dev, "suspend");
+	int ret;
+
+	/*
+	 * s2idle: the link stays up, as before the CIO teardown for a sleep.
+	 * Taking CIO down here left the system in its s2idle loop for good on
+	 * the J616s, with or without a USB4 partner, and no wake ever came.
+	 */
+	if (pm_suspend_no_platform()) {
+		t6040_keep_running_cpu_awake(dev_get_drvdata(dev), false);
+		return 0;
+	}
+	ret = t6040_usb2_sleep(dev, "suspend");
 
 	if (!ret)
 		t6040_keep_running_cpu_awake(dev_get_drvdata(dev), false);
