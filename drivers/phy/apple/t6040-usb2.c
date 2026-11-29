@@ -420,7 +420,7 @@ struct t6040_usb2_phy {
 	bool router_running;	/* the USB4 router runs on this port's CIO link */
 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
 	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
-	bool cio_sleep_usb2;	/* that sleep found USB2 off: power it before the next reset release */
+	bool usb2_first;	/* USB2 went off in CIO: power it before the next reset release */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
 	bool sleep_armed;	/* taken on by the prepare, until the finish */
@@ -738,6 +738,9 @@ static int t6040_usb2_power_off(struct phy *phy)
 	if (ret)
 		return ret;
 	tphy->powered = false;
+	/* A CIO port's next start needs USB2 running before its soft reset. */
+	if (tphy->cio_up)
+		tphy->usb2_first = true;
 	tphy->sleep_down = false;
 	t6040_sleep_back_done(tphy);
 	/*
@@ -2891,7 +2894,7 @@ static void t6040_cio_remove(void *data)
 		dev_warn(tphy->dev, "CIO: unbound under a running USB4 router\n");
 	tphy->router_running = false;
 	tphy->cio_sleep = false;
-	tphy->cio_sleep_usb2 = false;
+	tphy->usb2_first = false;
 	t6040_cio_down_locked(tphy);
 }
 
@@ -3483,22 +3486,23 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 	if (ret)
 		return ret;
 	/*
-	 * After CIO went down for a sleep with the controller stopped, the core's
-	 * soft reset times out unless the USB2 side runs, as the boot loader
-	 * leaves it at boot. Power it up in the mode dwc3-apple has selected
-	 * before the release; the power_on that dwc3_core_init() makes after its
-	 * soft reset then finds it powered.
+	 * On a port in CIO whose USB2 side was powered off (a stop of its
+	 * controller, or one before CIO went down for a sleep), the core's soft
+	 * reset times out unless USB2 runs, as the boot loader leaves it at boot.
+	 * Power it up in the mode dwc3-apple has selected before the release;
+	 * the power_on that dwc3_core_init() makes after its soft reset then
+	 * finds it powered.
 	 */
-	if (tphy->cio_sleep_usb2 && !tphy->powered &&
+	if (tphy->usb2_first && tphy->cio_up && !tphy->powered &&
 	    (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE)) {
 		ret = t6040_usb2_on_locked(tphy);
 		if (ret)
 			return ret;
 		tphy->powered = true;
 		tphy->sleep_no_keep = false;
-		dev_dbg(tphy->dev, "USB2 up before the controller's start after the CIO sleep\n");
+		dev_dbg(tphy->dev, "USB2 up before the controller's start on the CIO port\n");
 	}
-	tphy->cio_sleep_usb2 = false;
+	tphy->usb2_first = false;
 	ret = t6040_dwc3_reset_release_locked(tphy);
 	if (ret)
 		return ret;
@@ -4120,7 +4124,7 @@ static int t6040_usb2_sleep(struct device *dev, const char *what)
 	}
 	t6040_cio_down_locked(tphy);
 	tphy->cio_sleep = true;
-	tphy->cio_sleep_usb2 = !tphy->powered;
+	tphy->usb2_first |= !tphy->powered;
 	dev_info(dev, "%s: CIO down for system sleep; the Type-C controller brings it back\n",
 		 what);
 	return 0;
