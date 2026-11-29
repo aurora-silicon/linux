@@ -6342,6 +6342,22 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_remove_orderly);
 
 /*
+ * Enumerate a tunnel hierarchy that was removed as a whole. As in
+ * pci_host_probe(), payload sizes are set before any driver binds: nothing
+ * below the root bus is left from before the removal.
+ */
+static void apple_pcie_tunnel_rescan(struct pci_host_bridge *bridge)
+{
+	struct pci_bus *child;
+
+	pci_scan_child_bus(bridge->bus);
+	pci_assign_unassigned_bus_resources(bridge->bus);
+	list_for_each_entry(child, &bridge->bus->children, node)
+		pcie_bus_configure_settings(child);
+	pci_bus_add_devices(bridge->bus);
+}
+
+/*
  * Bring the tunneled host back after apple_pcie_tunnel_quiesce(). The ports
  * need the restart that resume performs, and the hierarchy below them has to be
  * enumerated again because quiescing removed it.
@@ -6389,7 +6405,7 @@ int apple_pcie_tunnel_restore(struct device *dev)
 	/* Rescan publishes endpoints and can probe interrupt-dependent drivers. */
 	list_for_each_entry(port, &pcie->ports, entry)
 		apple_pcie_port_enable_irq(port);
-	pci_rescan_bus(bridge->bus);
+	apple_pcie_tunnel_rescan(bridge);
 	pci_walk_bus(bridge->bus, apple_pcie_tunnel_keep_d0, NULL);
 	pcie->bus_stopped = false;
 	pci_unlock_rescan_remove();
