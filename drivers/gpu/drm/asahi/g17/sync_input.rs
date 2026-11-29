@@ -84,7 +84,8 @@ pub(crate) fn collect_coalesced(input: &Fence) -> Option<KVec<Leaf>> {
     collect_with(input, asahi_g17_collect_fences_coalesced)
 }
 
-/// A submission's input fences that had not signalled without error when it was accepted. Every
+/// A submission's input fences that had not signalled without error when it was accepted, as base
+/// fences, each kept once ([`dedup`]). Every
 /// command of the submission waits on all of them and consumes their status, so the commands
 /// share one list: a copy each made a 64-command submission hold every input 64 times, for as
 /// long as its commands stayed queued.
@@ -109,8 +110,20 @@ impl Inputs {
             if super::job::fence_status(fence) > 0 {
                 continue;
             }
-            fences.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+            // Keep a container's base fences (a timeline point's, an array's), so inputs that
+            // share them hold each once. Where collection fails the input itself is kept.
+            match collect_coalesced(fence) {
+                Some(leaves) => {
+                    for leaf in leaves {
+                        let leaf = core::mem::ManuallyDrop::new(leaf);
+                        // SAFETY: The leaf owns one reference, which the new `Fence` takes over.
+                        fences.push(unsafe { Fence::from_raw(leaf.fence) }, GFP_KERNEL_ACCOUNT)?;
+                    }
+                }
+                None => fences.push(fence.clone(), GFP_KERNEL_ACCOUNT)?,
+            }
         }
+        dedup(&mut fences);
         if fences.is_empty() {
             return Ok(None);
         }
@@ -131,6 +144,40 @@ impl Inputs {
     pub(crate) fn for_command(self: &kernel::sync::Arc<Self>) -> Result<CommandInputs> {
         Ok(CommandInputs(self.clone()))
     }
+}
+
+/// Keeps each fence once and, of the unsignalled healthy fences of one context, only the latest,
+/// which signals after every earlier one (as [`collect_coalesced`] does within one input). A failed
+/// fence is never folded into another, so every error is still consumed. Context 0 names no
+/// timeline.
+fn dedup(fences: &mut KVVec<Fence>) {
+    use super::dependency::{FenceOrder, FenceOrdering};
+    // SAFETY: Each fence is a live reference; a fence's context is fixed once it is published.
+    let key = |fence: &Fence| (unsafe { (*fence.raw()).context }, fence.raw() as usize);
+    fences.sort_unstable_by_key(key);
+    let mut kept = 0;
+    for index in 0..fences.len() {
+        if kept > 0 {
+            let (last, next) = (&fences[kept - 1], &fences[index]);
+            let ((context, address), (last_context, last_address)) = (key(next), key(last));
+            if address == last_address {
+                continue;
+            }
+            if context != 0
+                && context == last_context
+                && super::job::fence_status(last) == 0
+                && super::job::fence_status(next) == 0
+            {
+                if matches!(next.order(last), FenceOrdering::Later) {
+                    fences.swap(kept - 1, index);
+                }
+                continue;
+            }
+        }
+        fences.swap(kept, index);
+        kept += 1;
+    }
+    fences.truncate(kept);
 }
 
 /// One command's share of its submission's [`Inputs`].
@@ -363,7 +410,10 @@ mod tests {
 #[kernel::macros::kunit_tests(asahi_g17_inputs)]
 mod inputs_tests {
     use super::*;
-    use crate::g17::{fence::independent, job::MERGED_DEPENDENCIES};
+    use crate::g17::{
+        fence::{independent, CompletionFence},
+        job::MERGED_DEPENDENCIES,
+    };
     use kernel::{c_str, dma_fence::FenceContexts, sync::LockClassKey};
 
     static KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
@@ -406,6 +456,69 @@ mod inputs_tests {
         for (dependency, fence) in command.dependencies().iter().zip(fences.iter()) {
             assert_eq!(dependency.raw(), fence.raw());
         }
+    }
+
+    #[test]
+    fn a_repeated_input_is_kept_once() {
+        let contexts = contexts();
+        let fence = Fence::from_fence(&independent(&contexts).unwrap());
+        let inputs = Inputs::new(core::iter::repeat(&fence).take(100)).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 1);
+        assert_eq!(inputs.fences()[0].raw(), fence.raw());
+    }
+
+    #[test]
+    fn points_of_one_timeline_keep_the_latest() {
+        let contexts = contexts();
+        let earlier = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
+        let later = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
+        let other = Fence::from_fence(&independent(&contexts).unwrap());
+        let inputs = Inputs::new([&later, &other, &earlier]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 2);
+        assert!(inputs.fences().iter().any(|fence| fence.raw() == later.raw()));
+        assert!(inputs.fences().iter().any(|fence| fence.raw() == other.raw()));
+    }
+
+    #[test]
+    fn a_container_is_kept_as_its_base_fences() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 2);
+        let array = merge(&fences).unwrap();
+        let inputs = Inputs::new([&array, &fences[0], &fences[1]]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 2);
+        for fence in fences.iter() {
+            assert!(inputs.fences().iter().any(|kept| kept.raw() == fence.raw()));
+        }
+    }
+
+    #[test]
+    fn sources_cover_inputs_as_passed_not_their_base_fences() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 2);
+        let container = merge(&fences).unwrap();
+        let mut heads = KVec::new();
+        heads.push(container.clone(), GFP_KERNEL).unwrap();
+        let sources = Sources::new(heads, KVec::new(), KVec::new()).unwrap();
+        // The submission keeps the container's base fences, which the sources do not list.
+        let inputs = Inputs::new(core::iter::once(&container)).unwrap().unwrap();
+        assert!(inputs.fences().iter().all(|fence| !sources.contains_input(fence)));
+        // Coverage is decided on the inputs as passed, so the command still waits on none.
+        assert!(sources.cover(core::iter::once(&container)));
+        let other = Fence::from_fence(&independent(&contexts).unwrap());
+        assert!(!sources.cover([&container, &other]));
+    }
+
+    #[test]
+    fn a_failed_point_is_never_folded_into_a_later_one() {
+        let contexts = contexts();
+        let failed: kernel::dma_fence::UserFence<CompletionFence> =
+            contexts.new_fence(0, CompletionFence).unwrap().into();
+        let later = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
+        failed.set_error(EIO);
+        failed.signal();
+        let failed = Fence::from_fence(&failed);
+        let inputs = Inputs::new([&later, &failed]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 2);
     }
 
     #[test]
