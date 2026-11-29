@@ -92,7 +92,7 @@ ASAHI_TESTS = {
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
-                       'ignore-typec-routes'], []),
+                       'ignore-typec-routes', 'ignore-fixed-phy'], []),
     'dptx-set-active-lane-count-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-fixed-phy', 'skip-all-unexpected'], []),
     'dcpext26-wire-tests.py': [([], PASS)],
