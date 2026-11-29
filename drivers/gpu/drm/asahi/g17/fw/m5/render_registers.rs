@@ -382,6 +382,10 @@ pub(crate) fn tiling_with_scratch_into(common: &[RegisterWrite], e: TaExtra,
         if e.j813 {
             // 0x10141 (copied to 0x1ca60) keeps the one-layer 0x200, as macOS writes it.
             out.push(r.reg, r.value)?;
+            // A task-stage kick needs its mesh rendering buffer on these boards too.
+            if r.reg == 0x10799 && mesh_storage != 0 {
+                out.push(0x1ca48, mesh_storage)?;
+            }
             continue;
         }
         out.push(r.reg, r.value)?;
