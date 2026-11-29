@@ -35,6 +35,7 @@
 #include <drm/drm_probe_helper.h>
 
 #include "afk.h"
+#include "av.h"
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
@@ -73,6 +74,9 @@ static void dcp_iboot_rtk_recv(void *cookie, u8 endpoint, u64 message)
 		break;
 	case DPTX_ENDPOINT:
 		ep = READ_ONCE(dcp->dptxep);
+		break;
+	case AV_ENDPOINT:
+		ep = READ_ONCE(dcp->avep);
 		break;
 	}
 	if (IS_ERR_OR_NULL(ep)) {
@@ -610,6 +614,8 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	WRITE_ONCE(dcp->quiescing, true);
 	cancel_delayed_work_sync(&ib->av_work);
 	dcp_iboot_kms_stop(ib);
+	av_audiosrv_quiesce(dcp);
+	afk_quiesce(dcp->avep);
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
@@ -710,6 +716,9 @@ register_kms:
 	ret = dcp_iboot_kms_init(ib);
 	if (ret)
 		return ret;
+	ret = avep_init(dcp);
+	if (ret)
+		dev_warn(dev, "DP/HDMI audio init failed: %d\n", ret);
 	if (sink) {
 		ret = dcp_iboot_set_boot_mode(ib);
 		if (ret)

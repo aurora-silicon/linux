@@ -149,6 +149,8 @@ struct dcp_audio {
 #endif
 	/* Runtime PM was enabled at bind, see dcpaud_hold_link_locked() */
 	bool rpm_enabled;
+	/* Bound directly without a display-subsystem component master (T8152 iBoot) */
+	bool standalone;
 };
 
 /* Native external audio service (DRM_APPLE_DCP_T6030_AUDIO only). */
@@ -2026,7 +2028,7 @@ void dcpaud_disconnect(struct platform_device *pdev)
 #endif
 }
 
-static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
+static int dcpaud_bind(struct device *dev)
 {
 	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
 	struct device_node *endpoint, *dcp_node = NULL;
@@ -2118,8 +2120,12 @@ rpm_put:
 	return 0;
 }
 
-static void dcpaud_comp_unbind(struct device *dev, struct device *main,
-			       void *data)
+static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
+{
+	return dcpaud_bind(dev);
+}
+
+static void dcpaud_unbind(struct device *dev)
 {
 	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
 
@@ -2165,6 +2171,12 @@ static void dcpaud_comp_unbind(struct device *dev, struct device *main,
 		device_link_del(dcpaud->dma_link);
 }
 
+static void dcpaud_comp_unbind(struct device *dev, struct device *main,
+			       void *data)
+{
+	dcpaud_unbind(dev);
+}
+
 static const struct component_ops dcpaud_comp_ops = {
 	.bind	= dcpaud_comp_bind,
 	.unbind	= dcpaud_comp_unbind,
@@ -2177,6 +2189,7 @@ static void dcpaud_free_elements(void *elements)
 
 static int dcpaud_probe(struct platform_device *pdev)
 {
+	struct device_node *endpoint, *dcp_node = NULL;
 	struct dcp_audio *dcpaud;
 	int ret;
 
@@ -2209,16 +2222,58 @@ static int dcpaud_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	platform_set_drvdata(pdev, dcpaud);
 
+	endpoint = of_graph_get_endpoint_by_regs(pdev->dev.of_node, 0, 0);
+	if (endpoint) {
+		dcp_node = of_graph_get_remote_port_parent(endpoint);
+		of_node_put(endpoint);
+	}
+	if (dcp_node && of_device_is_compatible(dcp_node, "apple,t8152-dcp-iboot")) {
+		struct platform_device *dcp_pdev = of_find_device_by_node(dcp_node);
+
+		of_node_put(dcp_node);
+		if (!dcp_pdev)
+			return -EPROBE_DEFER;
+		if (!av_audiosrv_ready(&dcp_pdev->dev)) {
+			put_device(&dcp_pdev->dev);
+			return -EPROBE_DEFER;
+		}
+		dcpaud->standalone = true;
+		ret = dcpaud_bind(&pdev->dev);
+		if (!ret)
+			av_attach_audio_dev(&dcp_pdev->dev, pdev);
+		put_device(&dcp_pdev->dev);
+		return ret;
+	}
+	of_node_put(dcp_node);
+
 	return component_add(&pdev->dev, &dcpaud_comp_ops);
 }
 
 static void dcpaud_remove(struct platform_device *pdev)
 {
+	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
+
+	if (dcpaud->standalone) {
+		if (dcpaud->dcp_dev)
+			av_detach_audio_dev(dcpaud->dcp_dev, pdev);
+		dcpaud_unbind(&pdev->dev);
+		dcpaud->standalone = false;
+		return;
+	}
 	component_del(&pdev->dev, &dcpaud_comp_ops);
 }
 
 static void dcpaud_shutdown(struct platform_device *pdev)
 {
+	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
+
+	if (dcpaud->standalone) {
+		if (dcpaud->dcp_dev)
+			av_detach_audio_dev(dcpaud->dcp_dev, pdev);
+		dcpaud_unbind(&pdev->dev);
+		dcpaud->standalone = false;
+		return;
+	}
 	component_del(&pdev->dev, &dcpaud_comp_ops);
 }
 
