@@ -156,6 +156,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan'), out()),
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
+    'apple-dart-dispext-window-tests.py': [([], PASS)]
+        + mutations('--mutation', ('single-slice-only', 'allow-second-slice-dva',
+                                   'skip-second-slice-unmap', 'claim-before-alloc'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
@@ -271,6 +274,11 @@ ASAHI_TESTS = {
                                    'skip-existing-shared-check',
                                    'partial-publish-before-validate', 'info-in-private-leak',
                                    'premature-free-in-flight'), out()),
+    'g14-v27-2-try-bind-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('blocking-bind', 'no-peer-try-bind', 'fail-when-running',
+                                   'no-retry-arm', 'no-bind-timeout', 'poison-vm-on-timeout',
+                                   'prepare-before-bind', 'keep-waiting-bind-on-withdraw',
+                                   'keep-waiting-bind-across-sleep'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -317,6 +325,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
                                    'open-owed-skipped', 'post-latch-swallowed', 'reserve-fails-pass'), []),
+    'g17-mcache-table-tests.py': [([], PASS)]
+        + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
+                                   'class', 'line-end', 'inline-bound', 'kick-bit'), []),
     'g17-m5-direct-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-pre-recovery-drain', 'direct-debits-published',
                                    'scope-allows-reserve'), []),
@@ -377,6 +388,11 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound',), []),
+    'g17-direct-stage-prefixes-tests.py': [([], PASS)]
+        + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
+                                   'skip-tiling-prefix', 'skip-compute-resolve',
+                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
@@ -389,10 +405,10 @@ ASAHI_TESTS = {
     'g17-growth-gate-tests.py': [([], PASS)],
     'g17-growth-tests.py': [([], PASS)],
     'g17-object-fence-tests.py': [([], PASS)]
-        + mutations('--mutation', ('overrun-work-states', 'unseen-strict', 'retain-not-sticky',
-                                   'node-unmarked', 'no-release', 'm5-cached-nodes',
-                                   'm5-cached-descriptors', 'cached-queue-records',
-                                   'uncached-g17p-nodes'), []),
+        + mutations('--mutation', ('overrun-full-family', 'unmap-uncached', 'reap-early', 'stop-keeps-deferred',
+                                   'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
+                                   'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
+                                   'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
     'g17-owner-release-order-tests.py': [([], PASS)],
     'g17-pool-release-tests.py': [([], PASS)],
     # no-drain-release is the old rule: only a lease ends a slot's quarantine.
