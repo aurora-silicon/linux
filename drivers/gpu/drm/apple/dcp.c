@@ -10481,6 +10481,7 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 	    !READ_ONCE(dcp->s2r_active) && !dcp->active) {
 		dev_dbg(dcp->dev, "display pipe off since start-up\n");
 		WRITE_ONCE(dcp->pipe_off, true);
+		WRITE_ONCE(dcp->pipe_off_since_start, true);
 	}
 
 	if (!READ_ONCE(dcp->s2r_active))
@@ -13889,6 +13890,13 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
 {
 	ktime_t start = ktime_get();
 	int ret;
+
+	/*
+	 * A pipe the firmware took down at start, with no display, stays down: no power-on, so no
+	 * D575 to wait for, and no mode to set (the J575c's internal DCP, the sleep host).
+	 */
+	if (READ_ONCE(dcp->pipe_off_since_start))
+		return 0;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
 		WRITE_ONCE(dcp->pipe_off, false);
