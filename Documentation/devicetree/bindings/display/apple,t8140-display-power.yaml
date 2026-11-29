@@ -98,6 +98,14 @@ patternProperties:
           Byte offsets of the pair of power-gate retention words (A, then B)
           within the selected pwrgate window.
 
+      apple,dcp:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          Read on T6041 only, on an external display chain. The display coprocessor
+          this chain powers, which is then restarted after wake as on T6040.
+          Without it the coprocessor is shut down for suspend-to-RAM and stays
+          off after wake.
+
       apple,fabric-domain:
         $ref: /schemas/types.yaml#/definitions/phandle
         description:
