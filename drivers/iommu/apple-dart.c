@@ -6538,6 +6538,13 @@ static int apple_dart_probe(struct platform_device *pdev)
 		 * streams and four levels.  A T8020 PCIe-C DART is 16 KiB
 		 * pages, a 32-bit IOVA, a 36-bit PA and as many streams as its
 		 * register block describes.
+		 *
+		 * The T8110 PCIe-C DARTs of T8112 (M2) and T600x (M1 Pro/Max/
+		 * Ultra) are 32-bit IOVA spaces (vm-base 0, vm-size 4 GiB in
+		 * the ADT; the M3 and later ones start at 1 TiB + 2 MiB).  A
+		 * four-level, 42-bit table there leaves every upstream DMA
+		 * read to be Completer-Aborted without a DART fault.  Use the
+		 * three-level, 32-bit profile on those.
 		 */
 		if (dart->cold_gen3_pcie) {
 			dart->pgsize = SZ_16K;
@@ -6548,12 +6555,17 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->four_level = false;
 			dart->version = 0x300;
 		} else if (dart->hw->type == DART_T8110) {
+			bool iova32 = of_machine_is_compatible("apple,t8112") ||
+				      of_machine_is_compatible("apple,t6000") ||
+				      of_machine_is_compatible("apple,t6001") ||
+				      of_machine_is_compatible("apple,t6002");
+
 			dart->pgsize = 1 << DART_PCIEC_PAGE_SHIFT;
 			dart->supports_bypass = true;
-			dart->ias = DART_PCIEC_ADDR_WIDTH;
+			dart->ias = iova32 ? 32 : DART_PCIEC_ADDR_WIDTH;
 			dart->oas = DART_PCIEC_ADDR_WIDTH;
 			dart->num_streams = DART_PCIEC_STREAMS;
-			dart->four_level = true;
+			dart->four_level = !iova32;
 			/* T8132 PCIe-C DARTs keep per-stream exception records. */
 			if (of_device_is_compatible(dev->of_node, "apple,t8132-dart"))
 				dart->version = 0x0202;
@@ -6622,6 +6634,13 @@ params_done:
 	dart->dma_min = 0;
 	dart->dma_max = DMA_BIT_MASK(dart->ias);
 	dart->dma_offset = 0;
+	/*
+	 * A 32-bit PCIe-C DART shares bus space with the host bridge's MSI
+	 * doorbell at 0xfffff000: an endpoint write there is an MSI, not DMA.
+	 * Keep the last page out of the IOVA space, as the ADT does.
+	 */
+	if (tunneled && dart->ias == 32)
+		dart->dma_max = SZ_4G - dart->pgsize - 1;
 
 	ret = of_property_read_u64_array(dev->of_node, "apple,dma-range", dma_range, 2);
 	if (ret == -EINVAL) {
