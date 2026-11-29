@@ -182,6 +182,12 @@ enum ave_opcode {
  * this is the TEXT CRC with that word zeroed.
  */
 #define AVE_FW_TEXT_CRC_T6041_25G83 0x9a080cad
+/*
+ * The M4 Max build preloaded by the macOS 27.2 (26B123) stub: TEXT 0x154000,
+ * DATA 0x130000. The J616c's loader records this CRC, with the word at
+ * TEXT 0x4224 zero.
+ */
+#define AVE_FW_TEXT_CRC_T6041_26B123 0x05baded1
 #define AVE_FW_TEXT_CRC_T6050_26A428 0x87279429
 /* macOS 27.3 beta 1 (26C5035r) / T6050: TEXT 0x158000, DATA 0x134000. */
 #define AVE_FW_TEXT_CRC_T6050_26C5035 0xc25b4ddb
