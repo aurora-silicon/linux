@@ -126,7 +126,7 @@
 	status = "okay";
 };
 
-#if defined(T6050_K116C) || defined(T6050_K116S) || defined(T6050_J716S)
+#if defined(T6050_K116C) || defined(T6050_K116S)
 /*
  * The 16-inch boards' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0
  * tunable_LN0/LN1_RX_TOP_CIO_DFLT (as J716c's ports), not the 14-inch boards' 0x200.

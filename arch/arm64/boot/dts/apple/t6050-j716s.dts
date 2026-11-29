@@ -604,10 +604,21 @@
 #include "t6050-atc0-enable.dtsi"
 
 /*
+ * The J716s's atc-phy0 CIO RX_TOP value is not known here (the 14-inch boards have 0x200, the
+ * 16-inch K116s and J716c 0x0) and the boot loader does not export it, so it is left out: the PHY
+ * driver skips an absent CIO80 tunable, as for this board's ATC1 (#3281).
+ */
+&atc0_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+/*
  * The right port's USB4/Thunderbolt router (ADT acio2, acio-cpu2, dart-acio2, apciec2,
  * dart-apciec2) and its PCIe tunnel and DP tunnels, as on the K114 boards
- * (t6050-k114-usb.dtsi). The host DROM below is the K114sAP's and K116sAP's (the same
- * there); the boot loader replaces it.
+ * (t6050-k114-usb.dtsi). The host DROM below is the K114s's: its body (all but the CRC and
+ * router UID in bytes 0..8) is the same on K114s, K116s, J714s and J716c, for acio0 and acio2,
+ * so it is the T6050 laptops'. No boot loader replaces it on the laptops (no usb4-N-nhi alias).
  */
 #include "t6050-max-atc2-router.dtsi"
 #include "t6050-atc2-dp-tunnel.dtsi"
