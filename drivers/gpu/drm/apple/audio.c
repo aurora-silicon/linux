@@ -2358,6 +2358,15 @@ static void dcpaud_remove(struct platform_device *pdev)
 
 	if (dcpaud->standalone) {
 		dcpaud_quiesce_standalone(dcpaud, pdev, true);
+		if (dcpaud->chan) {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+			if (!dcpaud->idle_set)
+				dma_release_channel(dcpaud->chan);
+#else
+			dma_release_channel(dcpaud->chan);
+#endif
+			dcpaud->chan = NULL;
+		}
 		if (dcpaud->dma_link) {
 			device_link_del(dcpaud->dma_link);
 			dcpaud->dma_link = NULL;
