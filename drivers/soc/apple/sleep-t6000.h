@@ -1224,11 +1224,9 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 			stuck |= BIT(i);
 	}
 
+	/* Past the enclave's stop: the caller cannot refuse the sleep any more, and stops here. */
 	if (stuck) {
-		dev_err(s->dev, "T6000: display power words still on (mask %#x): refusing the sleep\n",
-			stuck);
-		t6000_domains_restore();
-		t6000_wdt_restore(s);
+		dev_err(s->dev, "T6000: display power words still on (mask %#x)\n", stuck);
 		return -EBUSY;
 	}
 	t6000_wdt_arm(s, 80);
@@ -1283,6 +1281,8 @@ static int t6000_display_cycle(struct apple_sleep *s, unsigned int display)
 	if (back) {
 		dev_err(s->dev, "T6000: display coprocessor power word not back on: %#x (was %#x)\n",
 			val, was);
+		if (request)
+			apple_pmp_report_entry_request(request, true);
 		return -EIO;
 	}
 	if (was & PS_AUTO_ENABLE)
