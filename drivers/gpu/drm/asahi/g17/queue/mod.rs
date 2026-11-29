@@ -548,8 +548,7 @@ impl<B: Backend> Queue<B> {
 
 /// A queue's [`crate::queue::Queue::room`]: none while its pending commands hold its whole budget.
 fn room(budget: &Arc<budget::Budget>) -> Option<Arc<dyn crate::queue::Room>> {
-    let _ = budget;
-    None
+    budget.full().then(|| budget.clone() as Arc<dyn crate::queue::Room>)
 }
 
 impl<B: Backend> crate::queue::Queue for Queue<B> {
@@ -1027,6 +1026,20 @@ mod tests {
                 None,
             )
         }
+    }
+
+    #[test]
+    fn a_queue_has_room_until_its_pending_commands_hold_the_budget() {
+        let budget = budget::Budget::with_limit(4).unwrap();
+        assert!(room(&budget).is_none());
+        let pending = budget.charge(3);
+        assert!(room(&budget).is_none());
+        let more = budget.charge(1);
+        // Full: the next submission sleeps on the budget without the queue's lock.
+        assert!(room(&budget).is_some());
+        drop(pending);
+        assert!(room(&budget).is_none());
+        drop(more);
     }
 
     #[test]
