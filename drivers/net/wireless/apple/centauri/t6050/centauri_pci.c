@@ -297,6 +297,16 @@ static bool centauri_t6050_boot_dma_idle(struct centauri_t6050 *c)
 	return !(command & PCI_COMMAND_MASTER);
 }
 
+/*
+ * A failed or stopped startup may sleep only with no boot DMA possible:
+ * either nothing was live to begin with, or every buffer was released and
+ * a fresh bus-master fence (clear MASTER and drain) was verified.
+ */
+static bool centauri_t6050_failed_sleep_ok(bool dma_idle, bool released, bool fenced)
+{
+	return dma_idle || (released && fenced);
+}
+
 static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 {
 	const struct firmware *fw;
@@ -1174,9 +1184,21 @@ static int centauri_t6050_suspend(struct device *dev)
 			 * function out of D3 by refusing the sleep.
 			 */
 			mutex_lock(&c->boot_lock);
-			if (!centauri_t6050_boot_dma_idle(c))
-				centauri_t6050_free_boot(c);
 			idle = centauri_t6050_boot_dma_idle(c);
+			if (!idle) {
+				/*
+				 * free_boot() returns void and keeps the buffers if
+				 * its fence fails, but it can clear MASTER and still
+				 * time out draining. Re-fence explicitly and only
+				 * accept a verified stop with nothing left published.
+				 */
+				bool released, fenced;
+
+				centauri_t6050_free_boot(c);
+				released = !c->ipc && !c->firmware && !c->descriptor;
+				fenced = released && centauri_t6050_stop_dma(c->pdev);
+				idle = centauri_t6050_failed_sleep_ok(false, released, fenced);
+			}
 			mutex_unlock(&c->boot_lock);
 			if (!idle) {
 				dev_warn(dev, "N1 boot DMA still live after a failed startup: refusing sleep\n");
@@ -1441,3 +1463,7 @@ static void __exit centauri_t6050_exit(void)
 module_exit(centauri_t6050_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Apple N1 Centauri PCI firmware and ACIPC transport");
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_T6050_KUNIT_TEST)
+#include "centauri_pci_test.c"
+#endif
