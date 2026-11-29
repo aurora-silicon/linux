@@ -369,6 +369,29 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		status = connector_status_unknown;
 		goto out;
 	}
+	if (!hpd)
+		ib->hpd_bounce_count = 0;
+	if (disp->hpd_bounced) {
+		disp->hpd_bounced = false;
+		/*
+		 * An asleep monitor waking up after we start driving video
+		 * can emit a long HPD low->high pulse that clears its DPCD
+		 * link state and expects retraining. Ignore pulses when idle
+		 * (!powered || !mode_set) and rate-limit retries so a flaky
+		 * sink cannot loop.
+		 */
+		if (hpd && disp->hpd && ib->powered && ib->mode_set) {
+			if (time_after(jiffies, ib->hpd_bounce_time + 30 * HZ))
+				ib->hpd_bounce_count = 0;
+			if (ib->hpd_bounce_count < 2) {
+				ib->hpd_bounce_count++;
+				ib->hpd_bounce_time = jiffies;
+				dev_info(dcp->dev,
+					 "sink bounced HPD while active, reconnecting\n");
+				disp->hpd = 0;
+			}
+		}
+	}
 	if (hpd != disp->hpd) {
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
@@ -459,7 +482,9 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				    candidate->height == ib->cur_mode.height &&
 				    candidate->fps == ib->cur_mode.fps) {
 					t = candidate;
-					break;
+					if (!memcmp(candidate->flags, ib->cur_mode.flags,
+						    sizeof(candidate->flags)))
+						break;
 				}
 			}
 			if (t && c && !ib->powered) {
@@ -902,8 +927,10 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	c = iboot_find_color(ib);
 	if (!t || !c)
 		goto out;
-	if (!iboot_set_mode_locked(ib, t, c))
+	if (!iboot_set_mode_locked(ib, t, c)) {
+		ib->hpd_bounce_count = 0;
 		connect_audio = true;
+	}
 out:
 	mutex_unlock(&ib->lock);
 	if (connect_audio)

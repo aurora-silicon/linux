@@ -76,6 +76,7 @@ struct t8152_atc_port {
 	bool route_started;
 	u32 link_rate;
 	u32 lanes, next_lanes;
+	u32 hpd_seq;
 };
 
 struct t8152_atc {
@@ -535,8 +536,12 @@ static int atc_set_link_rate(struct t8152_display *disp, u32 rate)
 	u32 r;
 	int ret;
 
-	/* The firmware drops the link (rate 0) before it retrains. */
-	if (!rate || rate == atc->link_rate)
+	/*
+	 * The firmware drops the link (rate 0) before it retrains. Force a
+	 * full lane restart when a prior crossbar borrow (e.g. EDID read)
+	 * interrupted the live link, even if the target rate is unchanged.
+	 */
+	if (!rate || (rate == atc->link_rate && !READ_ONCE(disp->port[0].needs_retrain)))
 		return 0;
 	for (r = 0; r < ARRAY_SIZE(atc_rates); r++)
 		if (atc_rates[r] == rate)
@@ -680,9 +685,18 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 		ret = t8152_typec_sink(disp, atc->cur->index, flipped,
 				       &atc->cur->next_lanes);
 		/* The plug changed: a new sink */
-		if (ret > 0 && (atc->cur->swap != *flipped ||
-				atc->cur->lanes != atc->cur->next_lanes))
-			disp->hpd = 0;
+		if (ret > 0) {
+			u32 seq = t8152_typec_hpd_seq(disp, atc->cur->index);
+
+			if (atc->cur->swap != *flipped ||
+			    atc->cur->lanes != atc->cur->next_lanes) {
+				disp->hpd = 0;
+				disp->hpd_bounced = false;
+			} else if (seq != atc->cur->hpd_seq) {
+				disp->hpd_bounced = true;
+			}
+			atc->cur->hpd_seq = seq;
+		}
 		if (ret)
 			goto out;
 		/* Unplug powers down in KMS; release on the next poll. */
@@ -696,8 +710,10 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 		    t8152_typec_sink(disp, port->index, flipped, &port->next_lanes) <= 0)
 			continue;
 		atc_owner[port->index] = disp->dev;
+		port->hpd_seq = t8152_typec_hpd_seq(disp, port->index);
 		atc->next = port;
 		disp->hpd = 0;
+		disp->hpd_bounced = false;
 		ret = 1;
 		break;
 	}
