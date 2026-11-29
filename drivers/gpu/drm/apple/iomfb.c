@@ -3889,6 +3889,9 @@ static void dcp_pipe_clock_for_mode(struct apple_dcp *dcp,
 		dcp->connector->base.connector_type != DRM_MODE_CONNECTOR_eDP &&
 		dcp_pipe_clock_boost_needed(mode->clock, dcp_provider_clock_rate(dcp));
 
+	dev_dbg(dcp->dev, "pipe clock for mode %u kHz: provider %lu Hz, connector %s, boost %d\n",
+		mode->clock, dcp_provider_clock_rate(dcp),
+		dcp->connector ? dcp->connector->base.name : "none", boost);
 	guard(mutex)(&dcp->pipe_clock.lock);
 	dcp->pipe_clock.wanted = boost;
 	dcp_pipe_clock_select(dcp, boost);
@@ -3917,6 +3920,7 @@ void dcp_pipe_clock_off(struct apple_dcp *dcp)
 {
 	if (!dcp->pipe_clock.reg)
 		return;
+	dev_dbg(dcp->dev, "pipe clock off from %pS\n", __builtin_return_address(0));
 	guard(mutex)(&dcp->pipe_clock.lock);
 	dcp->pipe_clock.wanted = false;
 	dcp_pipe_clock_select(dcp, false);
