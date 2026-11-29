@@ -16,6 +16,8 @@
 /dts-v1/;
 
 #include <dt-bindings/leds/common.h>
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router (t6050-max.dtsi) */
+#define T6050_ATC2_USB4_ROUTER
 #include "t6050-max.dtsi"
 
 / {
@@ -272,7 +274,7 @@
 
 /*
  * Type-C, from the ADT:
- *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the debug port, not described)
+ *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the debug port; t6050-atc0-enable.dtsi, end of file)
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c
  *   MagSafe                  hpm5 nub-spmi-a0 0x08 (not a USB-C connector)
@@ -586,8 +588,72 @@
 };
 
 #define T6050_J716S
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
 
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
 #include "t6050-isp.dtsi"
+
+/*
+ * The left-back port (ATC0): USB 2/3, hpm0, the USB4/Thunderbolt router and its PCIe and DP
+ * tunnels, as on the K boards. The J716s ADT has hpm0, atc-phy0, usb-drd0, acio0, acio-cpu0,
+ * dart-acio0, apciec0 and dart-apciec0 at the T6050 addresses (adt-coverage/t6050-j716s.txt).
+ */
+#include "t6050-atc0-enable.dtsi"
+
+/*
+ * The right port's USB4/Thunderbolt router (ADT acio2, acio-cpu2, dart-acio2, apciec2,
+ * dart-apciec2) and its PCIe tunnel and DP tunnels, as on the K114 boards
+ * (t6050-k114-usb.dtsi). The host DROM below is the K114sAP's and K116sAP's (the same
+ * there); the boot loader replaces it.
+ */
+#include "t6050-max-atc2-router.dtsi"
+#include "t6050-atc2-dp-tunnel.dtsi"
+
+&acio2_nhi {
+	apple,thunderbolt-drom = [fd 02 00 00 00 00 00 00 00 90 19 c3 8c 00 5c 00
+			00 00 00 00 00 00 08 81 82 02 82 00 00 00 08 82
+			92 01 82 00 00 00 03 83 20 08 84 00 00 00 00 00
+			00 08 85 00 00 00 00 00 00 05 86 09 01 00 08 87
+			00 00 00 00 00 00 05 88 09 01 00 05 89 09 01 00
+			05 8a 09 01 00 0e 01 41 70 70 6c 65 2c 20 49 6e
+			63 2e 00 06 02 69 4f 53 00 00 00 00];
+};
+
+&ps_atc2_cio {
+	status = "okay";
+};
+
+&ps_atc2_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio_usb {
+	status = "okay";
+};
+
+&ps_atc2_cio_auss {
+	status = "okay";
+};
+
+&ps_atc2_pcie {
+	status = "okay";
+};
+
+&acio2_mbox {
+	status = "okay";
+};
+
+&acio2 {
+	status = "okay";
+	power-domains = <&ps_atc2_cio>, <&ps_atc2_cio_pcie>,
+			<&ps_atc2_cio_usb>, <&ps_atc2_cio_auss>, <&ps_atc2_pcie>;
+	apple,pcie-tunnel = <&acio2_pcie_tunnel>;
+};
+
+/* The LSTX pins of the described routers: 77 (acio0) and 81 (acio2) */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 3>, <82 3>;
+};
