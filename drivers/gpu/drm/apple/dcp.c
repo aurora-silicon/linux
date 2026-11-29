@@ -13281,12 +13281,20 @@ int dcp_t6041_s2r_all(bool start)
 
 int __init dcp_register(void)
 {
-	return platform_driver_register(&apple_platform_driver);
+	int ret = dcp_panel_led_register();
+
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&apple_platform_driver);
+	if (ret)
+		dcp_panel_led_unregister();
+	return ret;
 }
 
 void dcp_unregister(void)
 {
 	platform_driver_unregister(&apple_platform_driver);
+	dcp_panel_led_unregister();
 	t8152_typec_unregister();
 }
 
