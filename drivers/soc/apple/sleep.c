@@ -7778,6 +7778,38 @@ static void __iomem *apple_sleep_apcie_block(struct apple_sleep *s, struct devic
 }
 
 /*
+ * The port of a pci@slot,fn child of the PCIe host, from of_pci_get_devfn() as the PERST#
+ * lookup decodes it. Each port goes into the array once, however many functions its slot
+ * has, and only then counts against APCIE_SLEEP_PORTS_MAX. Returns the slot to map,
+ * -EEXIST if the port is in already, -ENOSPC if the array is full, or the devfn error.
+ */
+static int apple_sleep_apcie_slot(struct apple_sleep *s, int devfn)
+{
+	unsigned int i;
+
+	if (devfn < 0)
+		return devfn;
+	for (i = 0; i < s->napcie_ports; i++)
+		if (s->apcie_ports[i].idx == PCI_SLOT(devfn))
+			return -EEXIST;
+	if (s->napcie_ports >= APCIE_SLEEP_PORTS_MAX)
+		return -ENOSPC;
+
+	return PCI_SLOT(devfn);
+}
+
+static void apple_sleep_apcie_add_port(struct apple_sleep *s, unsigned int slot,
+				       void __iomem *port, void __iomem *phy, bool enabled)
+{
+	s->apcie_ports[s->napcie_ports].port = port;
+	s->apcie_ports[s->napcie_ports].phy = phy;
+	s->apcie_ports[s->napcie_ports].idx = slot;
+	s->apcie_ports[s->napcie_ports].perst = -1;
+	s->apcie_ports[s->napcie_ports].enabled = enabled;
+	s->napcie_ports++;
+}
+
+/*
  * Its registers go with PCIe's node, which a test tree may have disabled, and a loader
  * publishes the tunables there. Missing ones only refuse a real sleep with ANS stopped.
  */
@@ -7828,16 +7860,12 @@ static void apple_sleep_map_apcie(struct apple_sleep *s)
 		for_each_available_child_of_node(np, child) {
 			char pname[16], phyname[16];
 			void __iomem *port, *phy;
-			u32 reg;
+			int slot = apple_sleep_apcie_slot(s, of_pci_get_devfn(child));
 
-			if (s->napcie_ports >= APCIE_SLEEP_PORTS_MAX) {
-				of_node_put(child);
-				break;
-			}
-			if (of_property_read_u32_index(child, "reg", 0, &reg))
+			if (slot < 0)
 				continue;
-			snprintf(pname, sizeof(pname), "port%u", reg >> 11);
-			snprintf(phyname, sizeof(phyname), "phy%u", reg >> 11);
+			snprintf(pname, sizeof(pname), "port%d", slot);
+			snprintf(phyname, sizeof(phyname), "phy%d", slot);
 			port = apple_sleep_apcie_block(s, np, pname, NULL, NULL);
 			phy = apple_sleep_apcie_block(s, np, phyname, NULL, NULL);
 			if (!port || !phy) {
@@ -7847,12 +7875,7 @@ static void apple_sleep_map_apcie(struct apple_sleep *s)
 					iounmap(phy);
 				continue;
 			}
-			s->apcie_ports[s->napcie_ports].port = port;
-			s->apcie_ports[s->napcie_ports].phy = phy;
-			s->apcie_ports[s->napcie_ports].idx = reg >> 11;
-			s->apcie_ports[s->napcie_ports].perst = -1;
-			s->apcie_ports[s->napcie_ports].enabled = true;
-			s->napcie_ports++;
+			apple_sleep_apcie_add_port(s, slot, port, phy, true);
 		}
 	}
 	if (!s->napcie_ports) {
