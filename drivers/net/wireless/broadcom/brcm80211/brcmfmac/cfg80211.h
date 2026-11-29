@@ -370,6 +370,23 @@ struct brcmf_cfg80211_wowl {
 };
 
 /**
+ * struct brcmf_ps_nap - load-adaptive PM2 sleep return of the primary interface
+ *
+ * @work: deferrable sampler of the frame counters.
+ * @frames: rx + tx packets at the last sample.
+ * @stamp: jiffies at the last sample.
+ * @armed: power save is on with no user timeout, so the sampler runs.
+ * @busy: the firmware holds the long sleep return, not the nap.
+ */
+struct brcmf_ps_nap {
+	struct delayed_work work;
+	unsigned long frames;
+	unsigned long stamp;
+	bool armed;
+	bool busy;
+};
+
+/**
  * struct brcmf_cfg80211_info - dongle private data of cfg80211 interface
  *
  * @wiphy: wiphy object for cfg80211 interface.
@@ -404,6 +421,7 @@ struct brcmf_cfg80211_wowl {
  * @vif_event: vif event signalling.
  * @wowl: wowl related information.
  * @pno: information of pno module.
+ * @ps_nap: load-adaptive PM2 sleep return.
  */
 struct brcmf_cfg80211_info {
 	struct wiphy *wiphy;
@@ -449,6 +467,7 @@ struct brcmf_cfg80211_info {
 	struct brcmf_assoclist_le assoclist;
 	struct brcmf_cfg80211_wowl wowl;
 	struct brcmf_pno_info *pno;
+	struct brcmf_ps_nap ps_nap;
 	u8 ac_priority[MAX_8021D_PRIO];
 };
 

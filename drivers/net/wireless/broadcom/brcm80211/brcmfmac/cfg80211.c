@@ -101,6 +101,21 @@
  * return, which is above the flat part.
  */
 #define BRCMF_PS_NAP_TIMEOUT_MS		20
+/*
+ * The nap only pays off on a quiet link. Under load the firmware sleeps
+ * in every gap longer than the nap: at 20 ms a BCM4387 (J316s) lost 13 %
+ * of its LAN bulk rate and gained 3.9 ms of RTT. So the primary interface
+ * naps only while it moves fewer than BRCMF_PS_NAP_BUSY_FPS frames a
+ * second, sampled every BRCMF_PS_NAP_SAMPLE_MS, and keeps the 2000 ms
+ * return it always had while it moves more. Idle chatter (ARP, mDNS, NTP,
+ * keepalives, a 1 Hz ping) is a few frames a second; a transfer that a
+ * nap slows down is hundreds to thousands (a TCP ACK clock alone is
+ * hundreds), so 50 is an order of magnitude from both. The sampler runs
+ * on a deferrable timer: it never wakes an idle CPU, and under traffic
+ * the interrupts keep the CPU awake, so it switches within one sample.
+ */
+#define BRCMF_PS_NAP_BUSY_FPS		50
+#define BRCMF_PS_NAP_SAMPLE_MS		1000
 
 #define BRCMF_LPAS_UNICAST_FILTER_ID	100
 #define BRCMF_LPAS_MAGIC_FILTER_ID	101
@@ -3485,12 +3500,57 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return -ENOENT;
 }
 
+static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
+{
+	struct net_device *ndev = cfg_to_ndev(cfg);
+
+	cfg->ps_nap.frames = ndev->stats.rx_packets + ndev->stats.tx_packets;
+	cfg->ps_nap.stamp = jiffies;
+	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
+			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
+}
+
+static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg)
+{
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
+	cfg->ps_nap.armed = false;
+}
+
+static void brcmf_ps_nap_work(struct work_struct *work)
+{
+	struct brcmf_cfg80211_info *cfg =
+		container_of(to_delayed_work(work), struct brcmf_cfg80211_info,
+			     ps_nap.work);
+	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+	unsigned long frames, now = jiffies;
+	bool busy;
+
+	if (!ifp || !check_vif_up(ifp->vif))
+		return;
+
+	frames = ifp->ndev->stats.rx_packets + ifp->ndev->stats.tx_packets;
+	busy = (frames - cfg->ps_nap.frames) * HZ >
+	       BRCMF_PS_NAP_BUSY_FPS * (now - cfg->ps_nap.stamp);
+	cfg->ps_nap.frames = frames;
+	cfg->ps_nap.stamp = now;
+
+	if (busy != cfg->ps_nap.busy &&
+	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+				     busy ? BRCMF_PS_MAX_TIMEOUT_MS :
+					    BRCMF_PS_NAP_TIMEOUT_MS))
+		cfg->ps_nap.busy = busy;
+
+	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
+			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
+}
+
 static s32
 brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			   bool enabled, s32 timeout)
 {
 	s32 pm;
 	s32 err = 0;
+	bool nap;
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct brcmf_pub *drvr = cfg->pub;
@@ -3505,6 +3565,8 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	 * FW later while initializing the dongle
 	 */
 	cfg->pwr_save = enabled;
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_stop(cfg);
 	if (!check_vif_up(ifp->vif)) {
 
 		brcmf_dbg(INFO, "Device is not ready, storing the value in cfg_info struct\n");
@@ -3527,11 +3589,18 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			bphy_err(drvr, "error (%d)\n", err);
 	}
 
+	/* Nap only where the load can be watched: see BRCMF_PS_NAP_BUSY_FPS. */
+	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0;
 	err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
-				timeout < 0 ? BRCMF_PS_NAP_TIMEOUT_MS :
+				nap ? BRCMF_PS_NAP_TIMEOUT_MS :
 				min_t(u32, timeout, BRCMF_PS_MAX_TIMEOUT_MS));
-	if (err)
+	if (err) {
 		bphy_err(drvr, "Unable to set pm timeout, (%d)\n", err);
+	} else if (nap) {
+		cfg->ps_nap.busy = false;
+		cfg->ps_nap.armed = true;
+		brcmf_ps_nap_start(cfg);
+	}
 
 done:
 	brcmf_dbg(TRACE, "Exit\n");
@@ -5110,6 +5179,8 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 	}
 out:
 	cfg->suspended = false;
+	if (cfg->ps_nap.armed)
+		brcmf_ps_nap_start(cfg);
 	brcmf_cfg80211_update_country(cfg);
 	return err;
 }
@@ -5261,6 +5332,9 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	int err;
 
 	brcmf_dbg(TRACE, "Enter\n");
+
+	/* LPAS owns pm2_sleep_ret until resume re-arms the nap sampler. */
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
 
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.
@@ -9334,6 +9408,9 @@ s32 brcmf_cfg80211_down(struct net_device *ndev)
 	err = __brcmf_cfg80211_down(ifp);
 	mutex_unlock(&cfg->usr_sync);
 
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_stop(cfg);
+
 	return err;
 }
 
@@ -9832,6 +9909,7 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 	init_vif_event(&cfg->vif_event);
 	wiphy_delayed_work_init(&cfg->awdl_timeout, brcmf_awdl_timeout);
 	wiphy_work_init(&cfg->awdl_cleanup, brcmf_awdl_cleanup);
+	INIT_DEFERRABLE_WORK(&cfg->ps_nap.work, brcmf_ps_nap_work);
 	INIT_LIST_HEAD(&cfg->vif_list);
 	cfg->force_band_setup = true;
 
@@ -9997,6 +10075,7 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
 	wiphy_unregister(cfg->wiphy);
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
 	wl_deinit_priv(cfg);
 	cancel_work_sync(&cfg->escan_timeout_work);
 	brcmf_free_wiphy(cfg->wiphy);
