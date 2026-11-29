@@ -42,7 +42,11 @@
 //! after a request is submitted is treated as indeterminate: the driver never
 //! retries blindly, never sends flush after an indeterminate unmount, keeps
 //! `xarm` servicing alive until ordinary teardown, logs the failure and allows
-//! shutdown to proceed within a bounded budget.
+//! shutdown to proceed within a bounded budget. The budget starts when the
+//! reboot notifier enters the barrier and bounds every later wait: the store
+//! lock for the precondition check, OOL registration, both replies and the
+//! final store close. If an `xarm` callback still holds the store (syncing a
+//! write) at the deadline, the store is left open and serviced.
 
 use super::*;
 use crate::proto::*;
@@ -77,6 +81,9 @@ const TAG_MAX: u8 = 0xfe;
 /// Per-operation reply bound and total reboot-notifier barrier budget.
 pub(crate) const OP_TIMEOUT_MS: u32 = 5_000;
 pub(crate) const BARRIER_BUDGET_MS: u32 = 10_000;
+
+/// Poll interval while the store lock is held by an `xarm` callback.
+const STORE_POLL_MS: i64 = 5;
 
 /// Non-forced flush payload: a single Boolean `false`. Forced flush (`true`) is
 /// reserved for destructive erase flows and is never transmitted here.
@@ -300,13 +307,18 @@ impl Exchange {
 
 /// Pure transport boundary for [`execute_barrier`], allowing KUnit tests to
 /// exercise every shutdown-barrier transition and fault path without hardware.
+///
+/// `deadline_ms` is the barrier's absolute deadline on the `now_ms` clock: a
+/// method given it must return by then (bar one poll interval).
 pub(crate) trait BarrierTransport {
     fn now_ms(&self) -> u64;
-    fn preconditions_met(&self) -> bool;
+    fn preconditions_met(&self, deadline_ms: u64) -> bool;
     fn begin_closing(&mut self);
-    fn register_ool(&mut self) -> Result<()>;
+    fn register_ool(&mut self, deadline_ms: u64) -> Result<()>;
     fn transact(&mut self, op: ShutdownOp, timeout_ms: u32) -> Result<Outcome>;
-    fn close_store(&mut self);
+    /// Detaches the host xART store; `false` (store left open) if it could not
+    /// be taken by the deadline.
+    fn close_store(&mut self, deadline_ms: u64) -> bool;
 }
 
 /// Final disposition returned by [`execute_barrier`].
@@ -329,8 +341,11 @@ pub(crate) enum BarrierResult {
     SendFailed {
         op: ShutdownOp,
     },
-    /// Total barrier budget expired before flush could be sent; store left open.
+    /// Total barrier budget expired before a request could be sent; store left open.
     BudgetExhausted,
+    /// Both operations succeeded, but an `xarm` callback still held the store
+    /// at the deadline; store left open.
+    CloseTimedOut,
 }
 
 /// Runs the orderly shutdown barrier once: `Idle -> Closing -> Completed`, or
@@ -342,14 +357,19 @@ pub(crate) enum BarrierResult {
 ///   [`Outcome::Accepted`].
 /// - Never retries an indeterminate operation.
 /// - Closes the host xART store only after both operations succeed.
+/// - Every wait ends by `start_ms + BARRIER_BUDGET_MS`, where `start_ms` is
+///   when the reboot notifier entered the barrier; `begin_closing` is bounded
+///   by its own drain limits, below the budget.
 pub(crate) fn execute_barrier(
     state: &mut BarrierState,
     transport: &mut impl BarrierTransport,
+    start_ms: u64,
 ) -> BarrierResult {
     if *state != BarrierState::Idle {
         return BarrierResult::AlreadyRan(*state);
     }
-    if !transport.preconditions_met() {
+    let deadline = start_ms.saturating_add(u64::from(BARRIER_BUDGET_MS));
+    if !transport.preconditions_met(deadline) {
         *state = BarrierState::Unavailable;
         return BarrierResult::Unavailable;
     }
@@ -357,12 +377,14 @@ pub(crate) fn execute_barrier(
     *state = BarrierState::Closing;
     transport.begin_closing();
 
-    if transport.register_ool().is_err() {
+    if transport.now_ms() >= deadline {
+        *state = BarrierState::Indeterminate;
+        return BarrierResult::BudgetExhausted;
+    }
+    if transport.register_ool(deadline).is_err() {
         *state = BarrierState::Indeterminate;
         return BarrierResult::OolFailed;
     }
-
-    let deadline = transport.now_ms().saturating_add(u64::from(BARRIER_BUDGET_MS));
 
     let unmount_timeout = remaining_op_ms(transport.now_ms(), deadline);
     if unmount_timeout == 0 {
@@ -408,7 +430,10 @@ pub(crate) fn execute_barrier(
         }
     }
 
-    transport.close_store();
+    if !transport.close_store(deadline) {
+        *state = BarrierState::Indeterminate;
+        return BarrierResult::CloseTimedOut;
+    }
     *state = BarrierState::Completed;
     BarrierResult::Completed
 }
@@ -425,12 +450,17 @@ impl BarrierTransport for LiveBarrier<'_> {
         boottime_ms()
     }
 
-    fn preconditions_met(&self) -> bool {
+    fn preconditions_met(&self, deadline_ms: u64) -> bool {
         !self.0.shutting_down.load(Relaxed)
             && self.0.phase.load(Relaxed) == PHASE_READY
             && self.0.sleep_gate() == pm::SleepGate::Open
             && self.0.xars_offered()
-            && self.0.xart_writable()
+            && self
+                .0
+                .xars_with_store_until(deadline_ms, |store| {
+                    store.as_ref().is_some_and(|s| s.writes_enabled())
+                })
+                .unwrap_or(false)
     }
 
     fn begin_closing(&mut self) {
@@ -441,22 +471,45 @@ impl BarrierTransport for LiveBarrier<'_> {
         self.0.sleep_prepare();
     }
 
-    fn register_ool(&mut self) -> Result<()> {
-        self.0.register_ool(&self.0.ool_xars)
+    fn register_ool(&mut self, deadline_ms: u64) -> Result<()> {
+        self.0.register_ool_by(&self.0.ool_xars, Some(deadline_ms))
     }
 
     fn transact(&mut self, op: ShutdownOp, timeout_ms: u32) -> Result<Outcome> {
         self.0.xars_transact(op, timeout_ms)
     }
 
-    fn close_store(&mut self) {
+    fn close_store(&mut self, deadline_ms: u64) -> bool {
         // Acquiring `store` also serialises behind any trailing xarm callback
-        // in `rx_work`, which fsyncs every accepted write before replying.
-        let _ = self.0.store.lock().take();
+        // in `rx_work`, which fsyncs every accepted write before replying. If
+        // that has not finished by the deadline, leave the store open so the
+        // callback (and any later one) can still complete.
+        self.0
+            .xars_with_store_until(deadline_ms, |store| drop(store.take()))
+            .is_some()
     }
 }
 
 impl SepData {
+    /// Runs `f` on the host xART store slot once its lock is free, waiting no
+    /// later than `deadline_ms` (boot time). `None` if the lock was still held,
+    /// e.g. by an `xarm` callback syncing a write.
+    fn xars_with_store_until<R>(
+        &self,
+        deadline_ms: u64,
+        f: impl FnOnce(&mut Option<xart_store::Store>) -> R,
+    ) -> Option<R> {
+        loop {
+            if let Some(mut guard) = self.store.try_lock() {
+                return Some(f(&mut *guard));
+            }
+            if boottime_ms() >= deadline_ms {
+                return None;
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(STORE_POLL_MS));
+        }
+    }
+
     /// Whether the enclave offers `xars` with the 2-page layout the driver knows.
     pub(crate) fn xars_offered(&self) -> bool {
         self.endpoint_present(EP_XARS)
@@ -507,12 +560,13 @@ impl SepData {
     /// both succeed). Called from the blocking reboot notifier before
     /// `device_shutdown()`.
     pub(crate) fn xars_shutdown_barrier(&self) {
-        let mut state_guard = self.xars_barrier_lock.lock();
+        // The budget starts here, at notifier entry.
         let start_ms = boottime_ms();
+        let mut state_guard = self.xars_barrier_lock.lock();
         self.xars_shutdown_writes.store(0, Relaxed);
 
         let mut transport = LiveBarrier(self);
-        let result = execute_barrier(&mut *state_guard, &mut transport);
+        let result = execute_barrier(&mut *state_guard, &mut transport, start_ms);
         self.xars_barrier_state.store(*state_guard as u32, Release);
         let elapsed_ms = boottime_ms().saturating_sub(start_ms);
         let writes = self.xars_shutdown_writes.load(Relaxed);
@@ -571,6 +625,15 @@ impl SepData {
                 dev_warn_ratelimited!(
                     self.dev,
                     "xars: shutdown barrier budget exhausted ({} xarm writes in {} ms)\n",
+                    writes,
+                    elapsed_ms
+                );
+            }
+            BarrierResult::CloseTimedOut => {
+                diag::xars(diag::Xars::Failed);
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "xars: shutdown barrier left the store open: an xarm write was still syncing at the deadline ({} xarm writes in {} ms)\n",
                     writes,
                     elapsed_ms
                 );
@@ -778,6 +841,9 @@ mod tests {
         now: u64,
         preconditions: bool,
         ool_ok: bool,
+        closing_step_ms: u64,
+        ool_step_ms: u64,
+        close_busy_ms: u64,
         unmount_step_ms: u64,
         flush_step_ms: u64,
         unmount_res: Result<Outcome>,
@@ -796,6 +862,9 @@ mod tests {
                 now: 1000,
                 preconditions: true,
                 ool_ok: true,
+                closing_step_ms: 0,
+                ool_step_ms: 0,
+                close_busy_ms: 0,
                 unmount_step_ms: 400,
                 flush_step_ms: 50,
                 unmount_res: Ok(Outcome::Accepted),
@@ -815,21 +884,23 @@ mod tests {
             self.now
         }
 
-        fn preconditions_met(&self) -> bool {
+        fn preconditions_met(&self, _deadline_ms: u64) -> bool {
             self.preconditions
         }
 
         fn begin_closing(&mut self) {
             self.closing_called = true;
+            self.now = self.now.saturating_add(self.closing_step_ms);
         }
 
-        fn register_ool(&mut self) -> Result<()> {
+        fn register_ool(&mut self, deadline_ms: u64) -> Result<()> {
             self.ool_called = true;
-            if self.ool_ok {
-                Ok(())
-            } else {
-                Err(ETIMEDOUT)
+            // Registration that cannot finish by the deadline is not started.
+            if !self.ool_ok || self.now.saturating_add(self.ool_step_ms) > deadline_ms {
+                return Err(ETIMEDOUT);
             }
+            self.now = self.now.saturating_add(self.ool_step_ms);
+            Ok(())
         }
 
         fn transact(&mut self, op: ShutdownOp, timeout_ms: u32) -> Result<Outcome> {
@@ -849,9 +920,24 @@ mod tests {
             }
         }
 
-        fn close_store(&mut self) {
+        /// The store lock is held for `close_busy_ms` more by a trailing
+        /// xarm write that is still being synced.
+        fn close_store(&mut self, deadline_ms: u64) -> bool {
+            let free_at = self.now.saturating_add(self.close_busy_ms);
+            if free_at > deadline_ms {
+                self.now = self.now.max(deadline_ms);
+                return false;
+            }
+            self.now = free_at;
             self.store_closed = true;
+            true
         }
+    }
+
+    /// Runs the barrier as the reboot notifier does, from its entry time.
+    fn run(state: &mut BarrierState, t: &mut MockTransport) -> BarrierResult {
+        let start = t.now;
+        execute_barrier(state, t, start)
     }
 
     #[test]
@@ -859,7 +945,7 @@ mod tests {
         let mut state = BarrierState::Idle;
         let mut t = MockTransport::healthy();
 
-        assert_eq!(execute_barrier(&mut state, &mut t), BarrierResult::Completed);
+        assert_eq!(run(&mut state, &mut t), BarrierResult::Completed);
         assert_eq!(state, BarrierState::Completed);
         assert!(t.closing_called);
         assert!(t.ool_called);
@@ -872,7 +958,7 @@ mod tests {
 
         // A second invocation (e.g. from device shutdown) sends nothing.
         assert_eq!(
-            execute_barrier(&mut state, &mut t),
+            run(&mut state, &mut t),
             BarrierResult::AlreadyRan(BarrierState::Completed)
         );
         assert_eq!(t.op_count, 2);
@@ -885,7 +971,7 @@ mod tests {
         t.preconditions = false;
 
         assert_eq!(
-            execute_barrier(&mut state, &mut t),
+            run(&mut state, &mut t),
             BarrierResult::Unavailable
         );
         assert_eq!(state, BarrierState::Unavailable);
@@ -901,7 +987,7 @@ mod tests {
         let mut t = MockTransport::healthy();
         t.ool_ok = false;
 
-        assert_eq!(execute_barrier(&mut state, &mut t), BarrierResult::OolFailed);
+        assert_eq!(run(&mut state, &mut t), BarrierResult::OolFailed);
         assert_eq!(state, BarrierState::Indeterminate);
         assert!(!t.store_closed);
         assert_eq!(t.op_count, 0);
@@ -915,7 +1001,7 @@ mod tests {
             t.unmount_res = Ok(bad);
 
             assert_eq!(
-                execute_barrier(&mut state, &mut t),
+                run(&mut state, &mut t),
                 BarrierResult::Indeterminate {
                     op: ShutdownOp::NotifyStorageUnmount,
                     outcome: bad,
@@ -935,7 +1021,7 @@ mod tests {
             t.flush_res = Ok(bad);
 
             assert_eq!(
-                execute_barrier(&mut state, &mut t),
+                run(&mut state, &mut t),
                 BarrierResult::Indeterminate {
                     op: ShutdownOp::FlushCachedState,
                     outcome: bad,
@@ -953,7 +1039,7 @@ mod tests {
         let mut state = BarrierState::Idle;
         let mut t = MockTransport::healthy();
         t.unmount_step_ms = 8_000;
-        assert_eq!(execute_barrier(&mut state, &mut t), BarrierResult::Completed);
+        assert_eq!(run(&mut state, &mut t), BarrierResult::Completed);
         assert_eq!(t.timeouts[1], 2_000);
 
         // 10 s unmount leaves 0 ms: flush is not sent and store stays open.
@@ -961,11 +1047,79 @@ mod tests {
         let mut t = MockTransport::healthy();
         t.unmount_step_ms = u64::from(BARRIER_BUDGET_MS);
         assert_eq!(
-            execute_barrier(&mut state, &mut t),
+            run(&mut state, &mut t),
             BarrierResult::BudgetExhausted
         );
         assert_eq!(state, BarrierState::Indeterminate);
         assert_eq!(t.op_count, 1);
         assert!(!t.store_closed);
+    }
+
+    #[test]
+    fn budget_starts_at_notifier_entry() {
+        // Closing and OOL registration spend the budget: 7 s + 2 s leave 1 s
+        // for the unmount reply.
+        let mut state = BarrierState::Idle;
+        let mut t = MockTransport::healthy();
+        t.closing_step_ms = 7_000;
+        t.ool_step_ms = 2_000;
+        t.unmount_step_ms = 100;
+        assert_eq!(run(&mut state, &mut t), BarrierResult::Completed);
+        assert_eq!(t.timeouts[0], 1_000);
+        assert_eq!(t.timeouts[1], 900);
+
+        // Registration that cannot finish by the deadline is not started.
+        let mut state = BarrierState::Idle;
+        let mut t = MockTransport::healthy();
+        let start = t.now;
+        t.closing_step_ms = 7_000;
+        t.ool_step_ms = 4_000;
+        assert_eq!(run(&mut state, &mut t), BarrierResult::OolFailed);
+        assert_eq!(state, BarrierState::Indeterminate);
+        assert_eq!(t.op_count, 0);
+        assert!(!t.store_closed);
+        assert!(t.now <= start + u64::from(BARRIER_BUDGET_MS));
+
+        // Closing that uses the whole budget sends nothing.
+        let mut state = BarrierState::Idle;
+        let mut t = MockTransport::healthy();
+        t.closing_step_ms = u64::from(BARRIER_BUDGET_MS);
+        assert_eq!(run(&mut state, &mut t), BarrierResult::BudgetExhausted);
+        assert_eq!(state, BarrierState::Indeterminate);
+        assert!(!t.ool_called);
+        assert_eq!(t.op_count, 0);
+        assert!(!t.store_closed);
+    }
+
+    #[test]
+    fn trailing_xarm_write_past_budget_leaves_store_open() {
+        // Both replies arrive, but an xarm callback is still syncing a write
+        // when the budget runs out: return by the deadline, store still open.
+        let mut state = BarrierState::Idle;
+        let mut t = MockTransport::healthy();
+        let start = t.now;
+        t.close_busy_ms = 60_000;
+        assert_eq!(run(&mut state, &mut t), BarrierResult::CloseTimedOut);
+        assert_eq!(state, BarrierState::Indeterminate);
+        assert_eq!(t.op_count, 2);
+        assert!(!t.store_closed);
+        assert!(t.now <= start + u64::from(BARRIER_BUDGET_MS));
+
+        // A trailing write that finishes within the budget is waited for.
+        let mut state = BarrierState::Idle;
+        let mut t = MockTransport::healthy();
+        t.close_busy_ms = 3_000;
+        assert_eq!(run(&mut state, &mut t), BarrierResult::Completed);
+        assert!(t.store_closed);
+
+        // Nothing runs a second time after the store was left open.
+        let mut state = BarrierState::Indeterminate;
+        let mut t = MockTransport::healthy();
+        assert_eq!(
+            run(&mut state, &mut t),
+            BarrierResult::AlreadyRan(BarrierState::Indeterminate)
+        );
+        assert!(!t.closing_called);
+        assert_eq!(t.op_count, 0);
     }
 }

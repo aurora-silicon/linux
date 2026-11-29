@@ -2333,6 +2333,13 @@ impl SepData {
     }
 
     fn register_ool(&self, slot: &Mutex<Option<OolPair>>) -> Result<()> {
+        self.register_ool_by(slot, None)
+    }
+
+    /// As [`Self::register_ool`]. With `deadline_ms` (boot time) each control
+    /// request is sent only while its whole reply timeout still ends by the
+    /// deadline, so the caller's budget bounds the registration.
+    fn register_ool_by(&self, slot: &Mutex<Option<OolPair>>, deadline_ms: Option<u64>) -> Result<()> {
         let guard = slot.lock();
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
@@ -2357,10 +2364,17 @@ impl SepData {
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
 
-        self.control_request_required(&proto::op_ool_inbound_size(endpoint, declared_in as u32))?;
-        self.control_request_required(&proto::op_ool_inbound_addr(endpoint, in_iova))?;
-        self.control_request_required(&proto::op_ool_outbound_size(endpoint, declared_out as u32))?;
-        self.control_request_required(&proto::op_ool_outbound_addr(endpoint, out_iova))?;
+        for op in [
+            proto::op_ool_inbound_size(endpoint, declared_in as u32),
+            proto::op_ool_inbound_addr(endpoint, in_iova),
+            proto::op_ool_outbound_size(endpoint, declared_out as u32),
+            proto::op_ool_outbound_addr(endpoint, out_iova),
+        ] {
+            if deadline_ms.is_some_and(|d| boottime_ms().saturating_add(u64::from(op.timeout_ms())) > d) {
+                return Err(ETIMEDOUT);
+            }
+            self.control_request_required(&op)?;
+        }
 
         {
             // deref first, or the guard's inherent as_mut wins over Option::as_mut
