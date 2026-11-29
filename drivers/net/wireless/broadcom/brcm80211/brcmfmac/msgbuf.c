@@ -679,7 +679,7 @@ brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
 
 release:
 	brcmf_msgbuf_buf_put(pool, pktid->buf);
-	atomic_set(&pktid->allocated, 0);
+	atomic_set_release(&pktid->allocated, 0);
 	return skb;
 }
 
@@ -688,24 +688,40 @@ static struct sk_buff *
 brcmf_msgbuf_get_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
 {
 	struct brcmf_msgbuf_pktid *pktid;
+	struct brcmf_msgbuf_pool *pool;
 	struct sk_buff *skb;
+	u32 buf;
 
 	if (idx >= pktids->array_size) {
 		brcmf_err("Invalid packet id %d (max %d)\n", idx,
 			  pktids->array_size);
 		return NULL;
 	}
-	if (pktids->array[idx].allocated.counter) {
-		pktid = &pktids->array[idx];
-		brcmf_msgbuf_buf_put(pktid->pool, pktid->buf);
-		skb = pktid->skb;
-		pktid->allocated.counter = 0;
-		return skb;
-	} else {
+	pktid = &pktids->array[idx];
+	if (!atomic_read(&pktid->allocated)) {
 		brcmf_err("Invalid packet id %d (not in use)\n", idx);
+		return NULL;
 	}
 
-	return NULL;
+	/*
+	 * Read everything out of the slot before it is released: once
+	 * allocated drops to 0 the TX worker may claim the slot again and
+	 * overwrite it. A claimed slot with no skb is still being filled by
+	 * brcmf_msgbuf_alloc_tx_pktid(); a completion for it is stray, so
+	 * leave the slot alone rather than free the previous skb again.
+	 */
+	skb = pktid->skb;
+	if (WARN_ON_ONCE(!skb)) {
+		brcmf_err("packet id %d: completion before the slot was filled\n",
+			  idx);
+		return NULL;
+	}
+	pool = pktid->pool;
+	buf = pktid->buf;
+	pktid->skb = NULL;
+	brcmf_msgbuf_buf_put(pool, buf);
+	atomic_set_release(&pktid->allocated, 0);
+	return skb;
 }
 
 
