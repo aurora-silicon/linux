@@ -93,6 +93,10 @@
 	apple,tunable = <0x140 0x1 0x1>,					\
 			<0x2a0 0x7e 0xa>,					\
 			<0x1090 0x1 0x0>;					\
+};										\
+										\
+&apciec##n##_piodma {								\
+	status = "okay";							\
 };
 
 T6040_PCIEC(0)
