@@ -4941,6 +4941,7 @@ static void tb_test_xdp_properties_progress(struct kunit *test)
 struct tb_test_hops {
 	unsigned int reads, count;
 	u8 out_port[4];
+	bool disabled[4];
 };
 
 static int tb_test_hops_cfg_read(struct tb_ctl *ctl, void *buffer, u64 route, u32 port,
@@ -4953,6 +4954,7 @@ static int tb_test_hops_cfg_read(struct tb_ctl *ctl, void *buffer, u64 route, u3
 	if (space != TB_CFG_HOPS || length * 4 > sizeof(hop))
 		return -EIO;
 	hop.out_port = hops->out_port[n];
+	hop.enable = !hops->disabled[n];
 	memcpy(buffer, &hop, length * 4);
 	return 0;
 }
@@ -4985,6 +4987,7 @@ static void tb_test_hops_set(struct tb_test_hops *hops, u8 first, u8 again)
 	hops->count = 2;
 	hops->out_port[0] = first;
 	hops->out_port[1] = again;
+	memset(hops->disabled, 0, sizeof(hops->disabled));
 }
 
 /*
@@ -5030,6 +5033,51 @@ static void tb_test_path_discover_out_port(struct kunit *test)
 	tb_path_free(path);
 
 	/* No HopID is left allocated by the refused paths */
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
+	tb_port_release_in_hopid(in, 8);
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(lane, 8, 8), 8);
+	tb_port_release_out_hopid(lane, 8);
+}
+
+/*
+ * Adapter 0 is the control adapter: a hop entry naming it is refused, on
+ * either read, and leaves no HopID allocated.
+ */
+static void tb_test_path_discover_out_port_zero(struct kunit *test)
+{
+	struct tb_switch *host;
+	struct tb_test_hops *hops = tb_test_hops_alloc(test, &host);
+	struct tb_port *in = &host->ports[5], *lane = &host->ports[1];
+
+	tb_test_hops_set(hops, 0, 0);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 1U);
+
+	tb_test_hops_set(hops, 1, 0);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 2U);
+
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
+	tb_port_release_in_hopid(in, 8);
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(lane, 8, 8), 8);
+	tb_port_release_out_hopid(lane, 8);
+}
+
+/*
+ * A hop enabled while the hops are counted but disabled when it is read
+ * again fails discovery instead of being used as a live hop.
+ */
+static void tb_test_path_discover_hop_disabled(struct kunit *test)
+{
+	struct tb_switch *host;
+	struct tb_test_hops *hops = tb_test_hops_alloc(test, &host);
+	struct tb_port *in = &host->ports[5], *lane = &host->ports[1];
+
+	tb_test_hops_set(hops, 1, 1);
+	hops->disabled[1] = true;
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 2U);
+
 	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
 	tb_port_release_in_hopid(in, 8);
 	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(lane, 8, 8), 8);
@@ -5162,6 +5210,8 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_xdp_properties_progress),
 	KUNIT_CASE(tb_test_path_discover_out_port),
 	KUNIT_CASE(tb_test_path_discover_shorter),
+	KUNIT_CASE(tb_test_path_discover_out_port_zero),
+	KUNIT_CASE(tb_test_path_discover_hop_disabled),
 	{ }
 };
 

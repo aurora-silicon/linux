@@ -40,8 +40,9 @@ static struct tb_port *tb_path_hop_out_port(struct tb_port *port,
 {
 	struct tb_switch *sw = port->sw;
 
-	if (hop->out_port > sw->config.max_port_number) {
-		tb_port_warn_ratelimited(port, "path goes out of non-existent adapter %u\n",
+	/* Adapter 0 is the control adapter: no tunnel path leaves through it */
+	if (!hop->out_port || hop->out_port > sw->config.max_port_number) {
+		tb_port_warn_ratelimited(port, "path goes out of invalid adapter %u\n",
 					 hop->out_port);
 		return NULL;
 	}
@@ -195,6 +196,10 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 			tb_port_warn(p, "failed to read path at %d\n", h);
 			goto err;
 		}
+
+		/* The hop may have been disabled since the first pass */
+		if (!hop.enable)
+			goto err;
 
 		/* Read again: the router may report another adapter this time */
 		out_port = tb_path_hop_out_port(p, &hop);
