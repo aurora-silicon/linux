@@ -21,7 +21,37 @@ on:
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
+      - 'drivers/net/wireless/apple/**'
       - 'drivers/nvme/host/**'
+      - 'drivers/nvmem/**'
+      - 'drivers/pci/controller/**'
+      - 'drivers/power/**'
+      - 'drivers/soc/apple/**'
+      - 'drivers/thunderbolt/**'
+      - 'fs/splice.c'
+      - 'include/**'
+      - 'kernel/sys.c'
+      - 'mm/**'
+      - 'rust/**'
+      - 'security/keys/**'
+      - 'tools/testing/selftests/drivers/ane/**'
+      - '**/Kconfig*'
+      - '**/Makefile'
+      - '.github/workflows/apple-build-kunit.yml'
+  pull_request_target:
+    branches: [main, integration/aurora, aurora-wip]
+    paths:
+      - 'arch/arm64/configs/**'
+      - 'drivers/accel/ane/**'
+      - 'drivers/gpu/drm/apple/**'
+      - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/hid/spi-hid/**'
+      - 'drivers/iommu/**'
+      - 'drivers/media/platform/apple/**'
+      - 'drivers/mfd/**'
+      - 'drivers/net/wireless/apple/**'
+      - 'drivers/nvme/host/**'
+      - 'drivers/nvmem/**'
       - 'drivers/pci/controller/**'
       - 'drivers/power/**'
       - 'drivers/soc/apple/**'
@@ -48,7 +78,9 @@ on:
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
+      - 'drivers/net/wireless/apple/**'
       - 'drivers/nvme/host/**'
+      - 'drivers/nvmem/**'
       - 'drivers/pci/controller/**'
       - 'drivers/power/**'
       - 'drivers/soc/apple/**'
@@ -69,7 +101,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: apple-build-kunit-${{ github.event.pull_request.number || github.ref }}
+  group: apple-build-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -78,12 +110,22 @@ env:
 
 jobs:
   apple-build:
-    runs-on: ubuntu-24.04
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install kernel build dependencies
         run: |
           # Avoid the hosted runner's Azure mirror after repeated DNS failures.
@@ -109,7 +151,7 @@ jobs:
           for opt in RUST=y DRM_ASAHI=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
-                     APPLE_SEP=m KSM=y MM_SUBPAGE=y; do
+                     APPLE_SEP=m KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -123,7 +165,9 @@ jobs:
             drivers/iommu/ \
             drivers/media/platform/apple/ \
             drivers/mfd/ \
+            drivers/net/wireless/apple/ \
             drivers/nvme/host/ \
+            drivers/nvmem/ \
             drivers/pci/controller/ \
             drivers/power/ \
             drivers/soc/apple/ \
@@ -132,7 +176,8 @@ jobs:
 
   kunit:
     name: KUnit ${{ matrix.suite }}
-    runs-on: ubuntu-24.04
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -159,11 +204,21 @@ jobs:
           - { suite: scaler, kunitconfig: drivers/media/platform/apple/scaler/.kunitconfig }
           - { suite: macsmc, kunitconfig: drivers/mfd/macsmc.kunitconfig }
           - { suite: clpc, kunitconfig: drivers/soc/apple/clpc.kunitconfig }
+          - { suite: apple-spmi-nvmem, kunitconfig: drivers/nvmem/apple-spmi-nvmem.kunitconfig }
           - { suite: trusted-keys, kunitconfig: security/keys/trusted-keys/tests/.kunitconfig }
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install kernel build and QEMU dependencies
         run: |
           # As sep-source.yml: avoid the hosted runner's Azure mirror.
