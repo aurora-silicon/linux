@@ -333,15 +333,14 @@ struct State {
     ring: Mutex<Option<Coherent<[u8]>>>,
     #[pin]
     sample: SpinLock<Sample>,
-    /// The polling work may run. Follows `Stream::active`; the work reads it
-    /// without the stream lock.
+    /// Firmware confirmed ClientOpen and has not confirmed ClientClose.
     opened: Atomic<bool>,
     retain_ring: Atomic<bool>,
     client_id: Atomic<u64>,
     next_client_id: Atomic<u64>,
     last_aop_timestamp: Atomic<u64>,
     hz: Atomic<u32>,
-    /// Serializes opening and closing the client.
+    /// Serializes client transitions and report publication.
     #[pin]
     stream: Mutex<Stream<Instant<Monotonic>>>,
     #[pin]
