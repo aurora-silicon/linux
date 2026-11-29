@@ -271,6 +271,11 @@ ASAHI_TESTS = {
                                    'skip-existing-shared-check',
                                    'partial-publish-before-validate', 'info-in-private-leak',
                                    'premature-free-in-flight'), out()),
+    'g14-v27-2-try-bind-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('blocking-bind', 'no-peer-try-bind', 'fail-when-running',
+                                   'no-retry-arm', 'no-bind-timeout', 'poison-vm-on-timeout',
+                                   'prepare-before-bind', 'keep-waiting-bind-on-withdraw',
+                                   'keep-waiting-bind-across-sleep'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
