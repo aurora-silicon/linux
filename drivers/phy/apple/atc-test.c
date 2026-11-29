@@ -1822,6 +1822,64 @@ static void atcphy_test_t8152_usb3_reversed_lanes(struct kunit *test)
 	atcphy_test_t8152_untouched(test, atcphy);
 }
 
+/* TBT uses both CIO lanes without a PIPE backend; USB4 and USB3 use PIPE. */
+static void atcphy_test_t8152_tbt_and_usb4_pipe(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+
+	atcphy->fixed_usb3 = false;
+	atcphy->cio_only = true;
+	KUNIT_EXPECT_TRUE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_USB3));
+	KUNIT_EXPECT_TRUE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_USB4));
+	KUNIT_EXPECT_FALSE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_TBT));
+	KUNIT_EXPECT_FALSE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_OFF));
+
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(0));
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(1));
+	writel(ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN,
+	       core + ACIOPHY_T8152_AON_SLEEP_CTRL2);
+	atcphy->swap_lanes = true;
+	atcphy_lanes_up_t8152(atcphy, APPLE_ATCPHY_MODE_TBT);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_CROSSBAR_T8103), 1U);
+}
+
+/* Pin D USB3 lane bring-up/teardown leaves the active DP lane and AUX bits intact. */
+static void atcphy_test_t8152_dp_usb3_lane(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+	u32 dp_aux_and_lane0 = ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_SMALL |
+			       ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_BIG |
+			       atcphy_test_t8152_lfps(0);
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(0));
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(1));
+	writel(dp_aux_and_lane0, core + ACIOPHY_T8152_AON_SLEEP_CTRL2);
+
+	atcphy_cio_dp_usb3_lane_up(atcphy, 1);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_SLEEP_CTRL2),
+			dp_aux_and_lane0 | atcphy_test_t8152_lfps(1));
+
+	atcphy_cio_dp_usb3_lane_down(atcphy, 1);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_SLEEP_CTRL2),
+			dp_aux_and_lane0);
+}
+
 /* The PHY is idle only as its power-up leaves it */
 static void atcphy_test_t8152_cio_idle(struct kunit *test)
 {
@@ -1852,6 +1910,8 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes_bus_reset),
 	KUNIT_CASE(atcphy_test_cio_target_mode),
 	KUNIT_CASE(atcphy_test_t8152_usb3_reversed_lanes),
+	KUNIT_CASE(atcphy_test_t8152_tbt_and_usb4_pipe),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_lane),
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
 	{}
 };
