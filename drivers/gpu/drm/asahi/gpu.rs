@@ -2020,6 +2020,8 @@ impl Gpu for GpuManager::ver {
                     "firmware did not restart after the sleep: {:?}\n",
                     e
                 );
+                // Nothing answers a job now: fail them as after a firmware crash.
+                self.crashed.store(true, Ordering::Relaxed);
             }
         }
     }
