@@ -70,6 +70,9 @@ unsafe impl Send for LinkBlock {}
 impl Drop for LinkBlock {
     fn drop(&mut self) {
         if self.0.capacity() != 0 {
+            // A large block may come from vmalloc, and vfree() may sleep: every place that can
+            // drop the last reference to a publication must be able to.
+            kernel::task::might_sleep();
             note_block(true);
         }
     }
