@@ -1950,6 +1950,62 @@ static void atcphy_test_t8152_usb2_hotplug_reset(struct kunit *test)
 			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
 }
 
+static int atcphy_test_t8152_lock_ok(struct apple_atcphy *atcphy)
+{
+	return 0;
+}
+
+static int atcphy_test_t8152_configure_checked(struct apple_atcphy *atcphy,
+					       enum atcphy_mode mode)
+{
+	if (atcphy->pipe_pending)
+		return -EBUSY;
+	atcphy->mode = mode;
+	atcphy->mode_dirty = false;
+	return 0;
+}
+
+/*
+ * A failed USB3 PIPE routing leaves pipe_state at DUMMY with pipe_pending set.
+ * atcphy_cio_in_mode() must reject pipe_pending, and atcphy_cio_stop() must
+ * still park the pipehandler so atcphy_configure(OFF) does not wedge at -EBUSY.
+ */
+static void atcphy_test_t8152_pipe_pending_rollback(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	struct dev_pm_domain_list empty_pds = { .num_pds = 0 };
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->cio_only = true;
+	atcphy->cio_pds = &empty_pds;
+	atcphy->usb3_tunables = true;
+	atcphy->host_active = true;
+	atcphy->cio_powered = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	atcphy->pipe_pending = true;
+
+	KUNIT_EXPECT_FALSE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_USB3));
+	KUNIT_EXPECT_FALSE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_OFF));
+
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock,
+				   atcphy_test_t8152_lock_ok);
+	kunit_activate_static_stub(test, atcphy_configure,
+				   atcphy_test_t8152_configure_checked);
+
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_cio_stop(atcphy), 0);
+
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_powered);
+	KUNIT_EXPECT_TRUE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_OFF));
+}
+
 static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes),
 	KUNIT_CASE(atcphy_test_t8152_no_tunables),
@@ -1963,6 +2019,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_lane),
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
 	KUNIT_CASE(atcphy_test_t8152_usb2_hotplug_reset),
+	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
 	{}
 };
 
