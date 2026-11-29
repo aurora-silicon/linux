@@ -2269,14 +2269,22 @@ static int dcpaud_probe(struct platform_device *pdev)
 		of_node_put(dcp_node);
 		if (!dcp_pdev)
 			return -EPROBE_DEFER;
-		link = device_link_add(&pdev->dev, &dcp_pdev->dev,
-				       DL_FLAG_AUTOREMOVE_CONSUMER |
-				       DL_FLAG_PM_RUNTIME);
-		if (!link) {
+		/*
+		 * Wait until the iBoot DCP is bound and its AV audio service
+		 * is live before upgrading the OF-graph fw_devlink cycle link;
+		 * calling device_link_add() while the supplier is unbound
+		 * clears DL_FLAG_SYNC_STATE_ONLY and triggers a WARN_ON in
+		 * __device_links_no_driver() when probe defers.
+		 */
+		if (!device_is_bound(&dcp_pdev->dev) ||
+		    !av_audiosrv_ready(&dcp_pdev->dev)) {
 			put_device(&dcp_pdev->dev);
 			return -EPROBE_DEFER;
 		}
-		if (!av_audiosrv_ready(&dcp_pdev->dev)) {
+		link = device_link_add(&pdev->dev, &dcp_pdev->dev,
+				       DL_FLAG_AUTOREMOVE_CONSUMER |
+				       DL_FLAG_PM_RUNTIME);
+		if (!link || !av_audiosrv_ready(&dcp_pdev->dev)) {
 			put_device(&dcp_pdev->dev);
 			return -EPROBE_DEFER;
 		}
