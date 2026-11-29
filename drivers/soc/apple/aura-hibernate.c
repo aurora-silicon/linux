@@ -30,6 +30,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/libfdt.h>
+#include <linux/memblock.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_fdt.h>
@@ -84,10 +85,15 @@ static bool aura_hibernate_pfn_nosave(unsigned long pfn)
 	return false;
 }
 
-/* Whether the ranges kept out of the image cover all of [start, end). */
+/*
+ * Whether no page of [start, end) can reach the image: each is in a range kept out of it, or in
+ * memory the kernel does not map (the boot loader's no-map carveouts and firmware ranges, which
+ * the kernel never saves), or in no memory at all.
+ */
 static bool aura_hibernate_range_nosave(u64 start, u64 end)
 {
-	unsigned long pfn = PFN_DOWN(start), last = PFN_UP(end);
+	unsigned long pfn = PFN_DOWN(start), last = PFN_UP(end), next, s, e;
+	struct memblock_region *r;
 	unsigned int i;
 	bool moved;
 
@@ -99,8 +105,23 @@ static bool aura_hibernate_range_nosave(u64 start, u64 end)
 				moved = true;
 			}
 		}
-		if (!moved)
-			return false;
+		if (moved)
+			continue;
+		/* Skip the unmapped memory or hole at @pfn; mapped memory is saved. */
+		next = last;
+		for_each_mem_region(r) {
+			s = PFN_DOWN(r->base);
+			e = PFN_UP(r->base + r->size);
+			if (pfn >= s && pfn < e) {
+				if (!(r->flags & MEMBLOCK_NOMAP))
+					return false;
+				next = e;
+				break;
+			}
+			if (s > pfn && s < next)
+				next = s;
+		}
+		pfn = next;
 	}
 	return true;
 }
