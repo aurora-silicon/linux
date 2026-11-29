@@ -174,6 +174,17 @@ pub(crate) fn retiring(since_retired: Option<u64>) -> bool {
     since_retired.is_some_and(|since| since < LIVENESS_NS)
 }
 
+/// Whether a waiting command (publication ordinal `own`, zero if never published) is being
+/// overtaken: a command published after it retired (`newest`, the newest retired ordinal), and
+/// such a retirement came within [`LIVENESS_NS`] (`since_newest`). On M5 this is the GPU being
+/// shared: the firmware runs higher-priority queues' later work ahead of it. A hung command
+/// started after the other clients finished is not overtaken, so it still fails at its first
+/// watchdog expiry; one that work published later keeps overtaking fails after
+/// [`SHARED_RENEWALS`].
+pub(crate) fn overtaken(own: u64, newest: u64, since_newest: Option<u64>) -> bool {
+    own != 0 && newest > own && retiring(since_newest)
+}
+
 /// Renews a published job's deadline while the GPU is `shared`, at most
 /// [`SHARED_RENEWALS`] times. It is shared while some command retires
 /// ([`retiring`]), or while a long job of another queue runs beside a long job:
@@ -614,6 +625,27 @@ mod tests {
             expiry += POLL_MS;
             assert!(expiry < 1_000_000);
         }
+    }
+    #[test]
+    fn overtaken_needs_later_work_retiring_recently() {
+        // Later work retired a moment ago: overtaken.
+        assert!(overtaken(100, 101, Some(0)));
+        assert!(overtaken(100, 5_000, Some(LIVENESS_NS - 1)));
+        // Nothing later than it retired, or not recently: a hung command started after the
+        // other clients finished fails at its first expiry.
+        assert!(!overtaken(100, 100, Some(0)));
+        assert!(!overtaken(100, 99, Some(0)));
+        assert!(!overtaken(100, 101, Some(LIVENESS_NS)));
+        assert!(!overtaken(100, 101, None));
+        // Never published: not overtaken.
+        assert!(!overtaken(0, 101, Some(0)));
+        // Bounded like any shared renewal: thirty seconds under the default allowance.
+        let mut renewals = 0;
+        let mut polls = 0;
+        while renew_shared(true, overtaken(100, 101, Some(0)), &mut renewals) {
+            polls += 1;
+        }
+        assert_eq!(polls, SHARED_RENEWALS);
     }
     #[test]
     fn an_allowance_and_the_shared_renewals_overlap() {

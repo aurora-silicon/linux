@@ -107,9 +107,9 @@
 #include "t6050-atc3-hdmi.dtsi"
 
 /*
- * The AOP GPIO pins in use: the HDMI converter's hotplug (14) and the LSTX pins of both
- * routers, 79 (acio1) and 81 (acio2).
+ * The AOP GPIO pins in use: the HDMI converter's hotplug (14) and the LSTX pins of the three
+ * routers, 77 (acio0), 79 (acio1) and 81 (acio2).
  */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 14>, <15 64>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
 };
