@@ -1944,6 +1944,7 @@ impl Pair {
                 finished: false,
                 failed: self.quarantined,
                 excused: active.packet.within_allowance(crate::g17::now_ns()),
+                kill_pending: self.quarantined && active.packet.context.kill_pending(),
             })
     }
 

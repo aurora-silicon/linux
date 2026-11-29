@@ -706,6 +706,14 @@ impl Context {
         self.closed_generation.load(Ordering::Acquire) != u64::MAX
     }
 
+    /// Its client closed it and the firmware has not finished its kill yet: the scheduler page
+    /// shows no kill (an unreadable page counts as none). Until then its published work stays
+    /// on the GPU (`timeout::Head::kill_pending`).
+    pub(crate) fn kill_pending(&self) -> bool {
+        self.is_closed()
+            && !super::queue::compute::exit::State::read(self).is_ok_and(|state| state.killed != 0)
+    }
+
     /// The kernel closed this context's queue for its still open client (`true`), or the client
     /// closed it (`false`, `release_queue`). Under the device mutex.
     pub(crate) fn note_open_client(&self, open: bool) {
