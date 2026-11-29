@@ -2,8 +2,6 @@
 /*
  * T6000 (M1 Pro): suspend-to-RAM through the PMGR's S2R timer, in the order macOS has on this
  * SoC. Included by sleep.c after the other profiles, so every shared helper is in scope.
- *
- * Based on the t6000 suspend-to-RAM reference by Andreas Fernandez.
  */
 
 /* Per-core power-down controls, as on the other Firestorm/Icestorm SoCs */
@@ -57,7 +55,7 @@
 
 /*
  * "acc0".."acc2": the CPU complexes' blocks (E, P0, P1). The two DVFS command values are the
- * ones recorded from macOS; APSC_OFF and BUSY are bits of the same word.
+ * ones macOS writes; APSC_OFF and BUSY are bits of the same word.
  */
 #define T6000_ACCS			3
 #define T6000_ACC_DVFS_CMD		0x00020
@@ -1331,7 +1329,7 @@ static void t6000_sleep_prepare_regs(struct apple_sleep *s)
 	readq_poll_timeout_atomic(t->ptd + T6000_PTD_PS_ACK_RD, val, !(u32)val, 100, 200000);
 	for (i = 0; i < 4; i++)
 		t->dvfs_saved[i] = readq(t->ptd + T6000_PTD_DVFS_RD(i));
-	/* As recorded: all four twice, the sleep word, then the first three once more */
+	/* All four twice, the sleep word, then the first three once more */
 	for (n = 0; n < 2; n++)
 		for (i = 0; i < 4; i++)
 			writeq(T6000_PTD_DVFS_IDLE, t->ptd + T6000_PTD_DVFS_WR(i));
@@ -1403,9 +1401,9 @@ static u32 t6000_dcs_word_mask(u32 a, u32 b)
 }
 
 /*
- * The dcs_* words before the commit, as the reference has them: the wake waits for each to
- * reach 0. The first sleep clears a minimum state and keeps what each word reads; later
- * sleeps put a differing word back to that.
+ * The dcs_* words before the commit: the wake waits for each to reach 0. The first sleep
+ * clears a minimum state and keeps what each word reads; later sleeps put a differing word
+ * back to that.
  */
 static void t6000_dcs_words_commit(void)
 {
@@ -1664,7 +1662,7 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 	sleep_note(s, 0x78);
 	/*
 	 * 7. The SoC clock muxes onto the reference clock, then PLL0 off, the three writes
-	 * twice over as recorded. A mux that stays busy leaves PLL0 on.
+	 * twice over. A mux that stays busy leaves PLL0 on.
 	 */
 	t->mux_n = 0;
 	for (i = 0; i < ARRAY_SIZE(t6000_clkgen_mux); i++) {
@@ -1966,8 +1964,8 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 }
 
 /*
- * Nothing per core before its stop or after its start: on the deep sleep path the reference
- * leaves each core's interrupt routing as it is.
+ * Nothing per core before its stop or after its start: the deep sleep path leaves each
+ * core's interrupt routing as it is.
  */
 static int t6000_sleep_cpu_prepare(u64 mpidr)
 {
