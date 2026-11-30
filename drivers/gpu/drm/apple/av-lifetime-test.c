@@ -157,6 +157,7 @@ static struct av_life_test *av_life_setup(struct kunit *test, work_func_t owner_
 	dev_set_drvdata(t->dev, t->dcp);
 	afk_ep_init_state(t->ep);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	init_waitqueue_head(&t->asrv->gen_wq);
 #endif
@@ -484,6 +485,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, fn);
 	INIT_WORK(&t->asrv->terminate_wq, fn);
 	t->asrv->works_live = true;
@@ -630,6 +632,7 @@ static void av_lifetime_devres_fresh_rebind(struct kunit *test)
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, av_life_owner_fn);
 	INIT_WORK(&t->asrv->terminate_wq, av_life_owner_fn);
 	t->asrv->works_live = true;
