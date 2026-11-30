@@ -9580,6 +9580,11 @@ static void dcp_hold_for_sleep(struct apple_dcp *dcp)
 		iomfb_pause_presentation(dcp, false);
 		return;
 	}
+	/*
+	 * Only after the settle: a tick in flight can queue a brightness
+	 * present that re-arms it, and nothing may kick once RX is held.
+	 */
+	dcp_edr_tick_stop(dcp);
 	apple_rtkit_hold_rx(dcp->rtk);
 	dcp->rx_held = true;
 }
@@ -11643,9 +11648,7 @@ static int dcp_platform_suspend(struct device *dev)
 	dcp->sleep_fw_runs = true;
 	device_set_wakeup_path(dev);
 	dcp_sleep_hold_phys(dcp);
-	/* Last: the steps above still talk to the coprocessor. A tick armed by a
-	 * present between the drain and here would kick after the hold. */
-	dcp_edr_tick_stop(dcp);
+	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
 
 	return 0;
