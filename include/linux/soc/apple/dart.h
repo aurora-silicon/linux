@@ -66,11 +66,12 @@ int apple_dart_dcp_power_off(struct device *dev);
 int apple_dart_dcp_power_on(struct device *dev);
 
 /*
- * Remappable host windows in SID0 of an external display DART: one
- * whole arena slice each, claimed until reboot, mapped and unmapped by the
- * host only (every change flushed and read back). Pages are the caller's.
+ * Remappable host windows in SID0 of an external display DART: one or two
+ * contiguous 32-MiB arena slices each (for @size up to 64 MiB), claimed until
+ * reboot, mapped and unmapped by the host only (every change flushed and read
+ * back). Pages are the caller's.
  */
-int apple_dart_dcp_dispext_window_claim(struct device *piodma, u64 *dva);
+int apple_dart_dcp_dispext_window_claim(struct device *piodma, size_t size, u64 *dva);
 int apple_dart_dcp_dispext_window_map(struct device *piodma, u64 dva, const phys_addr_t *phys,
 				      unsigned int count);
 int apple_dart_dcp_dispext_window_unmap(struct device *piodma, u64 dva);
@@ -121,7 +122,8 @@ static inline int apple_dart_dcp_dispext_state(struct device_node *consumer)
 	return -EOPNOTSUPP;
 }
 
-static inline int apple_dart_dcp_dispext_window_claim(struct device *piodma, u64 *dva)
+static inline int apple_dart_dcp_dispext_window_claim(struct device *piodma, size_t size,
+						      u64 *dva)
 {
 	return -EOPNOTSUPP;
 }
@@ -225,6 +227,8 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 u32 apple_dart_enabled_streams(struct device *dev);
 /* A locked display DART's TCR and TTBR words kept across a real sleep (T6041). */
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save);
+/* The display streams turned off read disabled and the DART has nothing in flight. */
+int apple_dart_display_streams_idle(struct device *dev, u32 streams);
 /* A GAPF slice released before its coprocessor's CPU domain comes up after a wake. */
 int apple_dart_gapf_ready(struct device *dev);
 /* A display DART whose domain goes off at runtime while others still map into it. */
@@ -265,6 +269,11 @@ static inline u32 apple_dart_enabled_streams(struct device *dev)
 }
 
 static inline int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
+{
+	return -ENODEV;
+}
+
+static inline int apple_dart_display_streams_idle(struct device *dev, u32 streams)
 {
 	return -ENODEV;
 }
