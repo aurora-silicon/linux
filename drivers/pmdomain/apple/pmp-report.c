@@ -143,6 +143,9 @@ struct apple_pmp_report {
 	bool defer;
 	/* The request word when a system sleep stopped the PMP. */
 	u64 sleep_request;
+	/* T600x: the DVFS entries apple_pmp_report_sleep_tail() idled, to put back at the wake. */
+	u64 tail_dvfs[4];
+	bool tail_done;
 	/* The last SOC-DEV-DVFS word written to each entry, 0 if none. */
 	u64 *dvfs_shadow;
 	unsigned int polls;
@@ -625,6 +628,69 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_sleep);
 
+/*
+ * T600x: the CPU and fabric DVFS entries (SOC-DEV-DVFS 0x108-0x10a and 0x10c), read at 16 bytes
+ * a record and written through the update aperture, the idle value of each and the report's
+ * sleep word, as the PMP's sleep action leaves them.
+ */
+static const u16 apple_pmp_t600x_sleep_dvfs[] = { 0x108, 0x109, 0x10a, 0x10c };
+#define PMP_T600X_DVFS_READ(id)		(0x10 * (id))
+#define PMP_T600X_DVFS_IDLE		BIT_ULL(61)
+#define PMP_T600X_SLEEP_WORD		0x18328
+
+static void apple_pmp_t600x_dvfs_idle(struct apple_pmp_report *rep, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		writeq(PMP_T600X_DVFS_IDLE,
+		       rep->base + rep->offsets->update + 8 * apple_pmp_t600x_sleep_dvfs[i]);
+}
+
+/**
+ * apple_pmp_report_sleep_tail() - a T600x PMP's last requests before a sleep stops it
+ * @pmp: the PMP device, still running
+ *
+ * Interrupts off, right before the PMP is idled at the sleep's commit, as macOS's sleep
+ * action does it: every request withdrawn, the CPU and fabric DVFS entries set to idle
+ * (twice, and the first three once more after the sleep word) and the sleep word to 1.
+ * The withdrawn requests come back from the word kept by apple_pmp_report_sleep(), the
+ * DVFS entries from what they read here.
+ */
+void apple_pmp_report_sleep_tail(struct device *pmp)
+{
+	const unsigned int n = ARRAY_SIZE(apple_pmp_t600x_sleep_dvfs);
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	unsigned int i;
+	u64 val;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		if (rep->offsets != &apple_pmp_offsets_t600x || !apple_pmp_report_of(rep, pmp))
+			continue;
+		spin_lock_irqsave(&rep->lock, flags);
+		writeq(0, rep->base + rep->offsets->tgt_write);
+		spin_unlock_irqrestore(&rep->lock, flags);
+		/* macOS waits for the low half alone: the high one may stay acknowledged. */
+		if (readq_poll_timeout_atomic(rep->base + rep->offsets->actual, val,
+					      !lower_32_bits(val), 1000, 200000))
+			dev_warn(rep->dev, "PMP still acknowledges %#llx at the sleep\n", val);
+		for (i = 0; i < n; i++) {
+			u32 reg = PMP_T600X_DVFS_READ(apple_pmp_t600x_sleep_dvfs[i]);
+
+			rep->tail_dvfs[i] = readq(rep->base + reg);
+		}
+		apple_pmp_t600x_dvfs_idle(rep, n);
+		apple_pmp_t600x_dvfs_idle(rep, n);
+		writel(1, rep->base + PMP_T600X_SLEEP_WORD);
+		apple_pmp_t600x_dvfs_idle(rep, n - 1);
+		rep->tail_done = true;
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_sleep_tail);
+
 /**
  * apple_pmp_report_wake() - hand the PMP every request after a system sleep
  * @pmp: the PMP device, running again
@@ -640,6 +706,7 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 	unsigned long flags;
 	unsigned int i;
 	u64 val, want;
+	bool tail;
 
 	mutex_lock(&apple_pmp_reports_lock);
 	list_for_each_entry(rep, &apple_pmp_reports, list) {
@@ -651,6 +718,12 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 		val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
 		writeq(apple_pmp_request_word(val, rep->known, rep->shadow),
 		       rep->base + offs->tgt_write);
+		/* Left at idle, the PMP keeps the fabric clocks at their idle source. */
+		tail = rep->tail_done;
+		for (i = 0; tail && i < ARRAY_SIZE(apple_pmp_t600x_sleep_dvfs); i++)
+			writeq(rep->tail_dvfs[i],
+			       rep->base + offs->update + 8 * apple_pmp_t600x_sleep_dvfs[i]);
+		rep->tail_done = false;
 		for (i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
 			if (rep->dvfs_shadow[i])
 				writeq(rep->dvfs_shadow[i],

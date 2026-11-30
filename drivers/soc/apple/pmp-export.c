@@ -206,6 +206,8 @@ static int apple_pmp_commit_stop_fn(void *unused)
 	size_t i;
 	int ret;
 
+	/* A T600x PMP's last requests: withdrawn, DVFS at idle (pmp-report.c) */
+	apple_pmp_report_sleep_tail(pmp_device);
 	ret = apple_rtkit_sleep_idle_polled(c->rtk, c->control, &us);
 	apple_rtkit_mailbox_recv_off(c->rtk);
 	if (!c->control)

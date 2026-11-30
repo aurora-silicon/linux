@@ -29,6 +29,7 @@ int apple_pmp_report_check_t6030_ack(const struct device_node *entry);
 int apple_pmp_report_fast_die_effort(const struct device_node *np,
 				     unsigned int lane, u8 *effort);
 void apple_pmp_report_sleep(struct device *pmp, bool at_commit);
+void apple_pmp_report_sleep_tail(struct device *pmp);
 void apple_pmp_report_wake(struct device *pmp, bool lost_power);
 int apple_pmp_report_entry_request(const struct device_node *entry, bool enable);
 int apple_pmp_report_entry_commit_owned(const struct device_node *entry, bool owned);
@@ -76,6 +77,10 @@ static inline int apple_pmp_report_entry_withdraw_polled(const struct device_nod
 }
 
 static inline void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
+{
+}
+
+static inline void apple_pmp_report_sleep_tail(struct device *pmp)
 {
 }
 
