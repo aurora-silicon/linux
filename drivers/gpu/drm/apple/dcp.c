@@ -10709,10 +10709,49 @@ out:
  * Exact mirror of the writes in macOS's power-off, measured 3 of 3. DISP_SYS and
  * DISP_FE first, then DISP_CPU with AUTO_ENABLE last.
  */
+/*
+ * Undo a power-on whose CPU domain never came up: the PMC word, CPU and FE
+ * down, then the PMC interface this power-on raised, then SYS, as
+ * dcp_s2r_domains_off() orders them. SYS stays up if the interface does not
+ * go off. Nonzero when something is left up.
+ */
+static int dcp_s2r_domains_on_rollback(struct apple_dcp *dcp, const struct dcp_s2r_layout *l,
+				       void __iomem *ps, void __iomem *pwrgate,
+				       void __iomem *pmc, bool pmc_raised)
+{
+	u32 val;
+	int ret;
+
+	if (pmc)
+		dcp_pmc_set(dcp, pmc, false);
+	val = readl(ps + l->disp_cpu);
+	writel(val & ~(BIT(28) | GENMASK(9, 8)), ps + l->disp_cpu);
+	if (l->ret_ff) {
+		dcp_s2r_ret_write(pwrgate + l->ret_ff, l->ret_ff_mask, l->ret_ff_off, 3);
+		dcp_s2r_ret_write(pwrgate + l->ret_mem, l->ret_mem_mask, l->ret_mem_off, 0);
+	}
+	dcp_s2r_ps_lower(dcp, ps + l->disp_cpu);
+	dcp_s2r_ps_lower(dcp, ps + l->disp_fe);
+	if (pmc_raised) {
+		ret = readl_poll_timeout(ps + l->disp_fe, val,
+					 !FIELD_GET(GENMASK(7, 4), val), 100, 50000);
+		if (ret)
+			return ret;
+		ret = dcp_s2r_pmc_off(dcp);
+		if (ret)
+			return ret;
+		dcp->s2r_pmc_off = true;
+	}
+	if (l->disp_sys)
+		dcp_s2r_ps_lower(dcp, ps + l->disp_sys);
+	return 0;
+}
+
 static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 {
 	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
 	void __iomem *ps, *pwrgate, *pmc;
+	bool pmc_raised = false;
 	u32 val;
 	int ret;
 
@@ -10744,6 +10783,7 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 			goto out;
 		}
 		dcp->s2r_pmc_off = false;
+		pmc_raised = true;
 	}
 	val = readl(ps + l->disp_fe) & ~(GENMASK(9, 8) | GENMASK(3, 0));
 	writel(val | 0xf, ps + l->disp_fe);
@@ -10766,10 +10806,19 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 
 	ret = readl_poll_timeout(ps + l->disp_cpu, val, FIELD_GET(GENMASK(7, 4), val) == 0xf,
 				 100, 50000);
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "DISP_CPU did not power on: %#x\n", val);
-	else
+		/*
+		 * s2r_domains_up stays clear, so no unwind lowers what came up
+		 * here: lower it now, or say the DCP is gone.
+		 */
+		if (dcp_s2r_domains_on_rollback(dcp, l, ps, pwrgate, pmc, pmc_raised)) {
+			dev_err(dcp->dev, "display domains left up after a failed power-on\n");
+			WRITE_ONCE(dcp->crashed, true);
+		}
+	} else {
 		dcp->s2r_domains_up = true;
+	}
 out:
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
 
