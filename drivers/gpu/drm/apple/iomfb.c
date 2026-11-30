@@ -3937,6 +3937,23 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 					 READ_ONCE(dcp->pmp_display_acked));
 }
 
+/*
+ * A T6050 external engine's firmware sizes a DSC stream from its provider clock 0
+ * ("using getClockFrequency(0)"). The J716s ADT gives the engines no clock-ids, so
+ * the driver has no clock to answer with, the firmware gives up on its frequencies
+ * and a DSC mode stays black (an uncompressed one runs). Until that clock is known,
+ * such an engine offers only the modes a 4-lane HBR3 link carries uncompressed at
+ * 10 bits per component: 25.92 Gb/s of payload.
+ */
+#define DCP_EXT_UNCOMPRESSED_PAYLOAD_BPS 25920000000ULL
+
+static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp, u32 clock_khz)
+{
+	return !dcp->num_firmware_clocks &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") &&
+	       (u64)clock_khz * 1000 * 30 > DCP_EXT_UNCOMPRESSED_PAYLOAD_BPS;
+}
+
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 				    const struct drm_display_mode *mode)
 {
@@ -3965,7 +3982,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	 */
 	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
 		return MODE_CLOCK_HIGH;
-	if (dcp_mode_beyond_provider_clock(dcp, connector, mode))
+	if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
+	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode->clock))
 		return MODE_CLOCK_HIGH;
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
