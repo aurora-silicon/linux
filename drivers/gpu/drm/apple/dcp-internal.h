@@ -77,6 +77,8 @@ struct iomfb_transaction {
 	bool brightness_only;
 	bool presentation;
 	bool completed;
+	/* A paced rate's frame time (dcp_paced_rates()); 0 sends at once. */
+	u32 pace_ns;
 };
 struct apple_dcp_typec_port;
 
@@ -1337,6 +1339,13 @@ struct apple_dcp {
 		struct delayed_work backlight_retry;
 		/* A firmware 27 panel's EDR ramp on a still frame (iomfb_edr_tick()) */
 		struct delayed_work edr_tick;
+		/*
+		 * A paced rate's timeline (iomfb_pace_hold()): when the next
+		 * swap is due to be shown, and when the last one was.
+		 */
+		struct hrtimer pace_timer;
+		ktime_t pace_next;
+		ktime_t last_complete;
 		unsigned long deadline;
 		unsigned int queued;
 		bool stopped;
@@ -1529,6 +1538,9 @@ int dcp_backlight_update(struct apple_dcp *dcp);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
+bool dcp_paced_rates(struct apple_dcp *dcp);
+bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
+		       const struct drm_display_mode *new);
 extern int fw27_panel_boot_mode;
 extern int notify_clients_form;
 
