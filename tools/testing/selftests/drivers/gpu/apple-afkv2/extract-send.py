@@ -49,8 +49,10 @@ prefix = r'''
 #define kfree(p) free(p)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
-#define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
-#define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
+#define spin_lock_irqsave(l,f) do { assert(!*(l)); *(l)=1; (f)=0; } while(0)
+#define spin_unlock_irqrestore(l,f) do { assert(*(l)); *(l)=0; (void)(f); } while(0)
+#define mutex_lock(m) do { assert(!*(m)); *(m)=1; } while(0)
+#define mutex_unlock(m) do { assert(*(m)); *(m)=0; } while(0)
 #define dma_rmb() do {} while(0)
 #define dev_warn(...) do {} while(0)
 #define dev_err(...) do {} while(0)
@@ -83,7 +85,7 @@ static bool dcp_is_ext26(const struct dcp *dcp) { return dcp->ext26; }
 struct afk_ringbuffer { bool ready; };
 struct work_struct { int queued; };
 #define schedule_work(w) ((w)->queued++)
-struct apple_dcp_afkep { struct dcp *dcp; bool wire_v2,inline_v2,compact; int endpoint,lock;u8 *command_tags;
+struct apple_dcp_afkep { struct dcp *dcp; bool wire_v2,inline_v2,compact; int endpoint,lock,tx_lock;u8 *command_tags;
  int compact_orphan_wq; struct work_struct *late_reply_work;
  struct afk_ringbuffer txbfr,rxbfr; size_t ext26_command_bytes; unsigned int ext26_command_count; };
 struct ops { const char *name; };
@@ -143,9 +145,14 @@ static int bitmap_find_free_region(unsigned long *map,unsigned int n,int order)
 { (void)n;(void)order;assert(!*map);*map=1;return 0; }
 static void bitmap_release_region(unsigned long *map,int i,int order)
 { (void)i;(void)order;*map=0; }
-static int afk_send_epic(struct apple_dcp_afkep *ep,u32 channel,u16 tag,int type,int category,u8 subtype,const void *payload,size_t length)
+/*
+ * The ring write, under tx_lock and the service lock (a CLOSE cannot
+ * retire the service before it); the reply comes after the doorbell.
+ */
+static int afk_epic_publish_locked(struct apple_dcp_afkep *ep,u32 channel,u16 tag,int type,int category,u8 subtype,const void *payload,size_t length,u64 token,u32 *wptr)
 {
- struct cmd_info *c=&active->cmds[0];struct afkv2_command parsed;
+ struct afkv2_command parsed;
+ assert(ep->tx_lock && active->lock && !ep->lock && !token);
  assert(channel==4 && type==3 && category==0x30 && subtype==0xc0);
  sends++;
  /* Gated, the command goes out under the gate, its reply waited for after. */
@@ -162,18 +169,25 @@ static int afk_send_epic(struct apple_dcp_afkep *ep,u32 channel,u16 tag,int type
   assert(length==sizeof(*legacy) && legacy->txlen==112 && legacy->rxlen==32888);
  }
  if(wire_fail)return -ENOSPC;
- if(timeout)return 0;
+ *wptr=tag;
+ return 0;
+}
+static void afk_epic_ring(struct apple_dcp_afkep *ep,u32 wptr)
+{
+ struct cmd_info *c=&active->cmds[0];u16 tag=wptr;u32 channel=active->channel;
+ /* The doorbell: tx_lock still held, the service lock dropped. */
+ assert(ep->tx_lock && !active->lock && !ep->lock);
+ if(timeout)return;
  if(real_reply) {
   struct epic_cmd reply={.retcode=reply_status,.rxlen=legacy_rxlen};
   assert(!ep->wire_v2);
   memset(c->rxbuf,0x77,legacy_rxlen<c->rxlen?legacy_rxlen:c->rxlen);
   afk_recv_handle_reply(ep,channel,tag,&reply,sizeof(reply));
   assert(c->done && c->reply_len_valid && c->reply_len==legacy_rxlen && *c->completion==1);
-  return 0;
+  return;
  }
  c->reply_length=ep->inline_v2?4:owned_reply_size;c->retcode=reply_status;
  memset(c->rxbuf,0x77,c->reply_length);c->done=true;*c->completion=1;
- return 0;
 }
 '''
 suffix = r'''
@@ -298,7 +312,7 @@ int main(void)
  assert(sends==gate_sends && frees==gate_frees+2 && !s.cmd_map[0] && s.users==1);
  gate_mode=2;
  assert(!afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received));
- assert(sends==gate_sends+1 && !s.cmd_map[0] && s.users==1 && !in_gate);
+ assert(sends==gate_sends+1 && !s.cmd_map[0] && s.users==1 && !in_gate && !ep.tx_lock);
  gate_mode=0;
  assert(!afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received));
  assert(!s.cmd_map[0] && s.users==1);

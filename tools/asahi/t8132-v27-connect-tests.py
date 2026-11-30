@@ -378,7 +378,7 @@ struct platform_device { struct device dev; };
 struct apple_dcp;
 struct apple_dcp_afkep {
 	int compact_orphan_wq; bool compact; struct apple_dcp *dcp;
-	struct mutex compact_tx_lock;
+	struct mutex tx_lock;
 };
 struct apple_epic_service { struct apple_dcp_afkep *ep; };
 struct dcp_fabric_session { u64 generation; u64 cookie; };

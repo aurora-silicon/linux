@@ -78,8 +78,10 @@ MUTATIONS = {
     'lost-retrains': ('dcp', '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n\t\tdcp_drm_crtc_vblank(dcp->crtc);\n\t\treturn;\n',
                       '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n'),
     # A present is the current display's once accepted (the loss judged at acceptance).
-    'identity-at-acceptance': ('dcp', '\tif (dcp_is_typec_output(dcp) || dcp_desktop_swap_watched(dcp)) {\n',
-                               '\tif (dcp_is_typec_output(dcp) || dcp_desktop_swap_watched(dcp)) {\n'
+    'identity-at-acceptance': ('dcp', '\tif (dcp_is_typec_output(dcp) || !dcp_has_panel(dcp) ||\n'
+                               '\t    dcp_desktop_swap_watched(dcp)) {\n',
+                               '\tif (dcp_is_typec_output(dcp) || !dcp_has_panel(dcp) ||\n'
+                               '\t    dcp_desktop_swap_watched(dcp)) {\n'
                                '\t\tdcp->present_state_h17p.attachment = READ_ONCE(dcp->typec_unplugs);\n'),
     # Nothing is ever taken as lost: the replacement is retrained.
     'never-lost': ('dcp', '\tif (attachment != dcp->typec_unplugs) {', '\tif (false) {'),
@@ -252,6 +254,7 @@ static bool dcp_uses_soft_dpms(struct apple_dcp *d) { (void)d; return panel; }
 static int dcp_backlight_dpms(struct apple_dcp *d, bool on) { (void)d; (void)on; return 0; }
 static void dcp_dpms_power_off(struct apple_dcp *d) { (void)d; poweroffs++; }
 static bool dcp_h17g_panel(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_has_panel(struct apple_dcp *d) { (void)d; return panel; }
 static void iomfb_blank_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static int iomfb_m4_blank(struct apple_dcp *d) { (void)d; abort(); }
 static void _dcp_poweroff(struct apple_dcp *d) { (void)d; poweroffs++; }
