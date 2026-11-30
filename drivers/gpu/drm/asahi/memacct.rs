@@ -191,12 +191,14 @@ impl Ledger {
     /// of RAM.
     pub(crate) fn configure(&self) {
         let total = total_ram_bytes();
-        let limits = limits_for(total, 0, module_parameters::client_mem_limit_pct.value());
+        let device_pct = module_parameters::mem_limit_pct.value();
+        let limits = limits_for(total, device_pct, module_parameters::client_mem_limit_pct.value());
         self.set_limits(limits);
-        let held = held_ceiling(total, module_parameters::mem_limit_pct.value());
+        let held = held_ceiling(total, device_pct);
         self.held_limit.store(held, Ordering::Relaxed);
         pr_info!(
-            "GPU memory: per-client limit {} MiB (0 = none), idle backing evicted past {} MiB held\n",
+            "GPU memory: device limit {} MiB, per-client limit {} MiB, idle reclaim above {} MiB held (0 = disabled)\n",
+            limits.device >> 20,
             limits.client >> 20,
             held >> 20
         );

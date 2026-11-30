@@ -42,7 +42,7 @@ pub(crate) unsafe fn init() {
 pub(crate) fn evict_idle(bytes: u64) {
     let mut target =
         usize::try_from(bytes.div_ceil(kernel::page::PAGE_SIZE as u64)).unwrap_or(usize::MAX);
-    let owners = IDLE_VMS.lock();
+    let Some(owners) = IDLE_VMS.try_lock() else { return };
     for &owner in owners.iter() {
         if target == 0 {
             break;

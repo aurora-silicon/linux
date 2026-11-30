@@ -68,6 +68,12 @@ def check(files):
     leave = drop.find('IDLE_VMS.lock().retain(|owner| *owner != this);')
     if leave < 0 or leave > drop.find('shrinker_free'):
         failures.append('FAIL line 3: a shrinker owner leaves the eviction list late or never')
+    config = item(files['memacct.rs'], 'pub(crate) fn configure(')
+    if ('let device_pct = module_parameters::mem_limit_pct.value();' not in config
+            or 'limits_for(total, device_pct,' not in config):
+        failures.append('FAIL: configured device cap is lost before admission')
+    if 'IDLE_VMS.try_lock()' not in item(res, 'pub(crate) fn evict_idle('):
+        failures.append('FAIL: bind waits behind another reclaim walk')
     populate = item(files['memacct.rs'], 'pub(crate) fn populate<T>(')
     body = populate[populate.index('{'):]
     if 'Err(' in body or '?' in body or not body.rstrip('}').rstrip().endswith('populate()'):

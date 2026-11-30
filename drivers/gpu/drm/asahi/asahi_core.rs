@@ -247,7 +247,7 @@ module! {
         },
         mem_limit_pct: u32 {
             default: 0,
-            description: "GPU-held memory in percent of RAM past which idle GPU backing is evicted first (0: half of RAM, >= 100: never)",
+            description: "Device GPU memory limit in percent of RAM (0 or >= 100: unlimited); idle reclaim above this percentage (0: half RAM, >= 100: disabled)",
         },
         client_mem_limit_pct: u32 {
             default: 0,

@@ -3017,6 +3017,9 @@ impl gpu::Gpu for Gpu {
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
+        if crate::memacct::LEDGER.held_limit.load(Ordering::Relaxed) != 0 {
+            params.features |= uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64;
+        }
         let variant = self.shared.variant;
         params.features |=
             ordered_partial_renders_feature(variant.fragment_busy, pairs::per_owner());
