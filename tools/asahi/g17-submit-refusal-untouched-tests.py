@@ -12,10 +12,16 @@ reach without DRM sync objects:
 - G17's submit reports no allocation_failure on a refusal, and passes its
   result through submit_result, so a late ENOMEM/ENOSPC is EIO;
 - drm_asahi_submit::flags stays MBZ;
-- only G17 reports DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED.
+- only G17 reports DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+- the submission's fence reaches the outputs only after the enqueue loop
+  (Outputs::install), and is left out only while no command was queued;
+- creating the submission stores nothing in an output: the cumulative signal
+  is prepared there and committed by install;
+- a failure after a command was queued is never ENOMEM.
 
 --mutation new-installs / drop-installs / no-errno-map / flags-accepted /
-not-reported inject each fault and must be caught.
+not-reported / install-early / ignore-queued / queued-enomem inject each fault
+and must be caught.
 """
 import argparse
 import sys
@@ -47,6 +53,17 @@ def sources(mutation):
             'let result = super::fence::submit_result(outputs.published(), result);', '', 1)
     elif mutation == 'flags-accepted':
         files['file.rs'] = files['file.rs'].replace('if data.flags != 0 || data.pad != 0 {', 'if data.pad != 0 {', 1)
+    elif mutation == 'install-early':
+        files['g17/fence.rs'] = files['g17/fence.rs'].replace(
+            'bundle.prepare(&submission.fence(), compute_only)?;\n        }\n        Ok(submission)',
+            'bundle.prepare(&submission.fence(), compute_only)?;\n        }\n        self.install();\n        Ok(submission)', 1)
+    elif mutation == 'ignore-queued':
+        files['g17/queue/mod.rs'] = files['g17/queue/mod.rs'].replace(
+            'untouched_refusal(enqueued != 0, &result)', 'untouched_refusal(false, &result)', 1)
+    elif mutation == 'queued-enomem':
+        files['g17/queue/mod.rs'] = files['g17/queue/mod.rs'].replace(
+            '.push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;',
+            '.push_within_capacity(order.sequence, fences)?;', 1)
     elif mutation == 'not-reported':
         files['g17/mod.rs'] = files['g17/mod.rs'].replace(
             '| uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64\n', '', 1)
@@ -74,13 +91,24 @@ def check(files):
         failures.append('FAIL line 5: drm_asahi_submit::flags is not MBZ')
     if 'DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED' not in item(files['g17/mod.rs'], 'fn get_params('):
         failures.append('FAIL line 6: G17 does not report the feature')
+    publish = '\n'.join(l.split('//')[0] for l in item(fence, 'fn publish_source(').split('\n'))
+    if 'install(' in publish or 'commit(' in publish:
+        failures.append('FAIL line 7: creating the submission stores it in the outputs')
+    loop_end = submit.find('enqueued += 1;')
+    gate = submit.find('if !super::fence::untouched_refusal(enqueued != 0, &result) {\n            outputs.install();')
+    if loop_end < 0 or gate < loop_end:
+        failures.append('FAIL line 8: the outputs are not installed after the loop, gated on queued commands')
+    enqueue = item(queue, 'fn enqueue(')
+    if enqueue.count('.map_err(|_| EIO)?;') < 2:
+        failures.append('FAIL line 9: a failure after a command was queued can read as ENOMEM')
     return failures
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['new-installs', 'drop-installs', 'no-errno-map',
-                                               'flags-accepted', 'not-reported'])
+                                               'flags-accepted', 'not-reported', 'install-early',
+                                               'ignore-queued', 'queued-enomem'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

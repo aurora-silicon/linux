@@ -453,10 +453,14 @@ impl<B: Backend> Queue<B> {
                 .enqueue(packet, dependencies, early, publication)?;
         fences.timestamp_waits = inherited_timestamp_waits;
         self.sequence[index] = order.sequence;
+        // The command is queued: from here on no failure may read as a refusal (the room was
+        // reserved before the first command, so these cannot fail).
         if fences.publishes() {
-            self.publishers[index].push_within_capacity(order.sequence, fences.clone())?;
+            self.publishers[index]
+                .push_within_capacity(order.sequence, fences.clone())
+                .map_err(|_| EIO)?;
         }
-        self.frontiers[index].push_within_capacity(order.sequence, fences)?;
+        self.frontiers[index].push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;
         Ok(())
     }
     /// Finish parsing, validation and VM pinning before entering publication, into the
@@ -602,6 +606,8 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
         };
         let mut scratch = core::mem::take(&mut self.scratch);
+        // Commands queued so far; until the first is, nothing of the submission is visible.
+        let mut enqueued = 0usize;
         let result = (|| {
             if !self.backend.supports_submission() {
                 return Err(ENOTSUPP);
@@ -709,9 +715,15 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     outputs.inputs(),
                     destinations,
                 )?;
+                enqueued += 1;
             }
             Ok(())
         })();
+        // Queued commands need their outputs to carry the submission's fence. A refusal before
+        // the first one was queued leaves them untouched.
+        if !super::fence::untouched_refusal(enqueued != 0, &result) {
+            outputs.install();
+        }
         // What an error left unsubmitted is released here, as before the scratch was kept.
         scratch.pending.clear();
         scratch.guards.clear();

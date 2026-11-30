@@ -734,6 +734,8 @@ pub(crate) struct Outputs {
     chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
+    /// The submission's fence is in the outputs ([`Self::install`]).
+    installed: bool,
 }
 impl Outputs {
     pub(crate) fn new(
@@ -768,11 +770,29 @@ impl Outputs {
             chunks: KVec::new(),
             result: Err(ECANCELED),
             cumulative,
+            installed: false,
         })
     }
     /// Whether the outputs carry this submission's fence already.
     pub(crate) fn published(&self) -> bool {
-        self.submission.is_some()
+        self.installed
+    }
+    /// Stores the submission's fence, created by [`Self::publish`] or
+    /// [`Self::publish_with_status`], in every output. Cannot fail.
+    pub(crate) fn install(&mut self) {
+        let Some(submission) = &self.submission else {
+            return;
+        };
+        if self.installed {
+            return;
+        }
+        self.installed = true;
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.commit();
+            self.syncs.truncate(self.input_count);
+        } else {
+            install(self.syncs.drain(self.input_count..), &submission.fence());
+        }
     }
     pub(crate) fn inputs(&self) -> &[SyncItem] {
         &self.syncs[..self.input_count]
@@ -810,11 +830,9 @@ impl Outputs {
         fence.compute_only = compute_only;
         let submission = Aggregate(fence.into());
         self.submission = Some(submission.clone());
+        // Outputs get the fence only at `install()`, once the commands are queued.
         if let Some(bundle) = &mut self.cumulative {
-            bundle.publish(&submission.fence(), compute_only)?;
-            self.syncs.truncate(self.input_count);
-        } else {
-            install(self.syncs.drain(self.input_count..), &submission.fence());
+            bundle.prepare(&submission.fence(), compute_only)?;
         }
         Ok(submission)
     }
@@ -828,9 +846,19 @@ impl Drop for Outputs {
         for chunk in &self.chunks {
             chunk.finish_enqueue(self.result);
         }
-        if let Some(submission) = self.submission.take() {
-            if let Some(bundle) = &mut self.cumulative {
-                bundle.fail(&submission.fence());
+        if self.submission.is_some() {
+            if !self.installed && !untouched_refusal(false, &self.result) {
+                self.install();
+            }
+            let Some(submission) = self.submission.take() else {
+                return;
+            };
+            // A prepared cumulative signal that could not be committed falls back to the
+            // submission's own fence; this does nothing once committed.
+            if self.installed {
+                if let Some(bundle) = &mut self.cumulative {
+                    bundle.fail(&submission.fence());
+                }
             }
             submission.finish_enqueue(self.result);
             return;
