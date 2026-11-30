@@ -903,6 +903,8 @@ struct apple_sleep_soc {
 	 * as macOS), in place of the stop ahead of it.
 	 */
 	bool commit_stops_cpus;
+	/* Deferred SMC notice runs before prepare_regs and the late coprocessor stops (PMP). */
+	bool smc_before_peers;
 };
 
 struct apple_sleep {
@@ -6981,6 +6983,12 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		sleep_wake_arm(s);
 		s->wake_masks_saved = true;
 	}
+	if (s->soc->smc_before_peers && !s->soc->ops->commit_notice &&
+	    apple_sleep_smc_defer_notice()) {
+		ret = apple_sleep_smc_late_notice(s);
+		if (ret)
+			panic("Apple SMC sleep notice failed before peer stop: %d", ret);
+	}
 	s->soc->ops->prepare_regs(s);
 	s->regs_staged = true;
 	apple_sleep_coprocs_stop(s, false);
@@ -6988,7 +6996,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = s->soc->ops->commit_notice(s);
 		if (ret)
 			panic("Apple committed SMC notice failed after peer stop: %d", ret);
-	} else if (apple_sleep_smc_defer_notice()) {
+	} else if (!s->soc->smc_before_peers && apple_sleep_smc_defer_notice()) {
 		/* Gen 1: the SMC hears last, after SEP and the other coprocessors stopped. */
 		ret = apple_sleep_smc_late_notice(s);
 		if (ret)

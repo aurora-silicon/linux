@@ -2064,6 +2064,7 @@ static const struct apple_sleep_soc t6000_sleep_soc = {
 	.no_wd2 = true,
 	.no_pmu_notes = true,
 	.smc_gen1_keys = true,
+	.smc_before_peers = true,
 	.enclave_first = true,
 	.commit_stops_cpus = true,
 	.pmu_usid = 0xf,
