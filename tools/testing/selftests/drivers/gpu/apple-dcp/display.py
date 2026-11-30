@@ -651,6 +651,14 @@ int main(void) {
     assert(!dcp_refresh_needs_deadline(60U<<16,false,false,true));
     assert(dcp_refresh_needs_deadline(120U<<16,false,true,false));
     assert(dcp_refresh_needs_deadline(48U<<16,true,false,false));
+    /* Firmware 27 ProMotion panel: fixed 120 Hz timing reported as 24-120. */
+    lo=hi=0;
+    assert(dcp_refresh_swap_paced(120U<<16,false,true,&lo,&hi));
+    assert(lo==24U<<16 && hi==120U<<16);
+    assert(!dcp_refresh_swap_paced(120U<<16,false,false,&lo,&hi));
+    assert(!dcp_refresh_swap_paced(60U<<16,false,true,&lo,&hi));
+    lo=48U<<16;
+    assert(!dcp_refresh_swap_paced(120U<<16,true,true,&lo,&hi) && lo==48U<<16);
     return 0;
 }
 '''
