@@ -2690,6 +2690,15 @@ impl Firmware {
         } {
             return Err(EIO);
         }
+        // An aborted flight never retires, so its commands stay counted in the compute UMA
+        // ledger of its quarantined slot, and the waits on that ledger in `prefix_compute`
+        // would never end. Fail before any of them.
+        if !render {
+            let uma_mask = job.resources.compute_uma_mask();
+            if self.slots.compute_uma_quarantined(uma_mask) {
+                return Err(EIO);
+            }
+        }
         let channels: &[Channel] = if render {
             &[Channel::Fs, Channel::Ta]
         } else {
@@ -3321,9 +3330,6 @@ impl Firmware {
         f.fs_head = prefix.fs_head;
         if self.recovery_pending()? {
             return Err(EAGAIN);
-        }
-        if !render && self.slots.compute_uma_quarantined(f.compute_uma_mask) {
-            return Err(EIO);
         }
         if render {
             f.pb.as_ref()

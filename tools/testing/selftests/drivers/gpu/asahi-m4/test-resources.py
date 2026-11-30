@@ -353,6 +353,7 @@ pub mod g16 {
             pub fn shared_compute_uma(&self)->Option<&crate::sync::Arc<SharedComputeUma>>{
                 self.shared_uma.as_ref()
             }
+            __COMPUTE_UMA_MASK__
             pub fn compute_uma_slot_for(&self,k:usize)->Option<usize>{
                 if let Some(u)=&self.shared_uma {
                     Some(u.uma_slot_idx)
@@ -4176,6 +4177,127 @@ pub mod g16 {
             assert_rebuilt(&c, fc.uma_rec as usize, 1);
         }
 
+        // The admission checks at the top of engine.rs `publish_prefix_body`, verbatim, over the
+        // real slot ledger: what a job meets before `prefix_compute` waits on that ledger.
+        struct GateStatus(u32);
+        impl GateStatus {
+            fn get(&self) -> u32 {
+                self.0
+            }
+        }
+        struct GateVm {
+            status: GateStatus,
+        }
+        struct GateJob<'a> {
+            vm: GateVm,
+            resources: &'a g16::resources::Prepared,
+        }
+        struct GatePools;
+        impl GatePools {
+            fn exhausted(&self) -> bool {
+                false
+            }
+        }
+        struct Gate<'a> {
+            slots: &'a Slots,
+            pools: GatePools,
+        }
+        impl Gate<'_> {
+            fn admit(&self, job: &GateJob<'_>, render: bool) -> Result {
+                __PREFIX_ADMISSION__
+                Ok(())
+            }
+        }
+        fn admit(s: &Slots, resources: &g16::resources::Prepared, render: bool) -> Result {
+            let job = GateJob { vm: GateVm { status: GateStatus(0) }, resources };
+            Gate { slots: s, pools: GatePools }.admit(&job, render)
+        }
+        fn scs_arena(o: &mut Objects, units: [usize; 2]) -> g16::resources::ComputeArena {
+            use g16::resources::ComputeArena;
+            let mut compute = KVec::new();
+            for k in units {
+                let cmds = g16::object::test_unit_cmds(k as u64);
+                compute.push(g16::slots::ComputeSlot::new(o, &g16::object::Factory, k as u64, &cmds).unwrap(), 0).unwrap();
+            }
+            ComputeArena { compute, render: None, hw_slots: Some(units), shared_uma: None }
+        }
+
+        // A recovery aborts a flight with a shared command in UMA slot 0 on compute unit 6 (poll.rs
+        // quarantines its claims; it never retires). Its command stays counted in slot 0 for
+        // good, so an SCS command there and a rebuild of the manager would each wait forever.
+        // Both fail with EIO before they wait; other slots and render work are admitted.
+        #[test]
+        fn aborted_shared_flight_fails_later_compute_in_its_slot() {
+            use g16::hw::sizes::{COMPUTE_UNITS, PIPE1_COMPUTE_START};
+            use g16::resources::ComputeArena;
+            let mut s = Slots::new().unwrap();
+            let mut o = Objects::new();
+            let (a, va, _ba, _la) = new_uma(3051, 0);
+            let mut units = KVec::new();
+            for k in 0..COMPUTE_UNITS {
+                let cmds = g16::object::test_unit_cmds(k as u64);
+                units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, k as u64, &cmds).unwrap(), 0).unwrap();
+            }
+            let prep_a = ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: Some(a.clone()) };
+            let scs01 = scs_arena(&mut o, [0, 1]);
+            let mut c = Claims::new();
+            let k = s.claim_compute_for_pipe(&prep_a, &mut c, Some(va.id), 1).unwrap().unwrap();
+            assert!(k >= PIPE1_COMPUTE_START);
+            s.hold_compute_slot(k, &va, &prep_a).unwrap();
+            s.publish(&mut c).unwrap();
+            let cu = publish(&mut s, &a, 1).unwrap();
+            c.uma_rec = cu.uma_rec;
+            c.uma_slot = cu.uma_slot;
+            assert_eq!(admit(&s, &prep_a, false), Ok(()));
+            assert_eq!(admit(&s, &scs01, false), Ok(()));
+            s.quarantine(&mut c);
+            s.invalidate_compute_uma();
+            assert!(s.compute_uma_quarantined(1u32 << 0));
+            assert!(!s.compute_exhausted_in_mask(0b11), "units 0 and 1 stay claimable");
+            assert_eq!(a.outstanding(), 1, "the aborted command stays counted");
+            assert!(!s.compute_uma_private_ready(0), "an SCS command in slot 0 would wait for good");
+            assert_eq!(s.bind_compute_uma(&a).unwrap(), None, "a rebuild of A would wait for good");
+            assert_eq!(admit(&s, &scs01, false), Err(EIO));
+            assert_eq!(admit(&s, &prep_a, false), Err(EIO), "A's jobs prepared for slot 0");
+            // Unchanged elsewhere: another VM's manager in slot 2, SCS units 2 and 3, render.
+            let (b, _vb, _bb, _lb) = new_uma(3052, 2);
+            let prep_b = ComputeArena { compute: KVec::new(), render: None, hw_slots: None, shared_uma: Some(b.clone()) };
+            assert_eq!(admit(&s, &prep_b, false), Ok(()));
+            assert!(publish(&mut s, &b, 1).is_some());
+            assert_eq!(admit(&s, &scs_arena(&mut o, [2, 3]), false), Ok(()));
+            assert_eq!(admit(&s, &prep_a, true), Ok(()));
+        }
+
+        // The same with an aborted SCS command in slot 4: a shared manager whose jobs were
+        // prepared for slot 4 before the abort would wait for good to rebuild there.
+        #[test]
+        fn aborted_private_flight_fails_later_shared_jobs_in_its_slot() {
+            use g16::resources::ComputeArena;
+            let mut s = Slots::new().unwrap();
+            let mut o = Objects::new();
+            let (b, _vb, _bb, _lb) = new_uma(3061, 4);
+            let prep_b = ComputeArena { compute: KVec::new(), render: None, hw_slots: None, shared_uma: Some(b.clone()) };
+            let cb = publish(&mut s, &b, 1).unwrap();
+            assert!(retire(&mut s, &b, &cb, 1));
+            let scs = scs_arena(&mut o, [4, 5]);
+            let v = vm(3062);
+            let mut c = Claims::new();
+            let k = s.claim_compute_for(&scs, &mut c, Some(v.id)).unwrap().unwrap();
+            assert_eq!(k, 4);
+            s.hold_compute_slot(k, &v, &scs).unwrap();
+            s.publish(&mut c).unwrap();
+            c.uma_private = 1u32 << 4;
+            s.note_private_uma_published(&c);
+            assert_eq!(admit(&s, &prep_b, false), Ok(()));
+            s.quarantine(&mut c);
+            s.invalidate_compute_uma();
+            assert!(s.compute_uma_quarantined(1u32 << 4));
+            assert_eq!(s.bind_compute_uma(&b).unwrap(), None, "a rebuild of B would wait for good");
+            assert_eq!(admit(&s, &prep_b, false), Err(EIO));
+            assert_eq!(admit(&s, &scs, false), Err(EIO));
+            assert_eq!(admit(&s, &scs_arena(&mut o, [2, 3]), false), Ok(()));
+        }
+
         #[test]
         fn closed_vms_release_admission_after_retirement() {
             use g16::hw::sizes::COMPUTE_UNITS;
@@ -4307,6 +4429,24 @@ prefix_compute_fn = item(engine_source, 'fn prefix_compute(')
 assert 'seq: s.seq.va,' in prefix_compute_fn, 'prefix_compute must point ComputeRefs::seq at firmware-cached s.seq'
 assert 's.seq.write(0, q)?;' in prefix_compute_fn, 'prefix_compute must write encoded sequence into s.seq'
 assert '&w[work::compute::BODY_ACTIVE_START..work::compute::SEQ_EMBEDDED]' in prefix_compute_fn, 'clean compute reuse must skip embedded sequence copy into WC work'
+# A job naming a quarantined compute UMA slot fails before any wait on that slot's ledger, where
+# an aborted flight's commands stay counted for good (`uma_residency` runs these checks).
+assert 'self.slots.bind_compute_uma(' in prefix_compute_fn
+assert 'self.slots.compute_uma_private_ready(' in prefix_compute_fn
+publish_prefix_body_fn = item(engine_source, 'fn publish_prefix_body(')
+admission_start = publish_prefix_body_fn.index('        if job.vm.status.get() != 0 {')
+admission_end = publish_prefix_body_fn.index('        let channels: &[Channel] = if render {')
+prefix_admission = publish_prefix_body_fn[admission_start:admission_end]
+assert 'let uma_mask = job.resources.compute_uma_mask();' in prefix_admission
+assert 'self.slots.compute_uma_quarantined(uma_mask)' in prefix_admission
+assert publish_prefix_body_fn.count('compute_uma_quarantined(') == 1
+for wait in ('self.wait_compute_stamps_for(', 'self.choose_compute_pipe(', 'self.prefix_compute('):
+    assert admission_end < publish_prefix_body_fn.index(wait), wait + ' must follow the quarantine check'
+compute_uma_mask_fn = item(resources_source, 'pub(crate) fn compute_uma_mask(')
+assert compute_uma_mask_fn.count('self.compute_uma') == 1, compute_uma_mask_fn
+source = (source
+    .replace('__PREFIX_ADMISSION__', prefix_admission)
+    .replace('__COMPUTE_UMA_MASK__', compute_uma_mask_fn.replace('self.compute_uma', 'self.shared_uma')))
 graphs_finish_fn = item(graph_source, 'pub(crate) fn finish(')
 assert 'core::mem::ManuallyDrop::new(factory.persistent_objects_probe())' in graphs_finish_fn, 'Graphs::finish must keep probe-time FwCoherent ring allocator in ManuallyDrop'
 assert 'ring_objects.finish_private()?;' in graphs_finish_fn, 'Graphs::finish must publish persistent ring mappings'
