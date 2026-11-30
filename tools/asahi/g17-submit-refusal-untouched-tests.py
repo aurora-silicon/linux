@@ -24,6 +24,7 @@ not-reported / install-early / ignore-queued / queued-enomem inject each fault
 and must be caught.
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -115,6 +116,12 @@ def check(files):
     gate = submit.find('if !super::fence::untouched_refusal(enqueued != 0, &result) {\n            outputs.install();')
     if loop_end < 0 or gate < loop_end:
         failures.append('FAIL line 8: the outputs are not installed after the loop, gated on queued commands')
+    install_trace = re.compile(r'super::trace::submit\(\s*1,')
+    trace_sites = list(install_trace.finditer(submit))
+    published = 'if outputs.published() {'
+    if (len(trace_sites) != 1 or gate < 0 or published not in submit[gate:]
+            or not install_trace.search(item(submit[gate:], published))):
+        failures.append('FAIL: the installation trace must follow publication')
     enqueue = item(queue, 'fn enqueue(')
     if enqueue.count('.map_err(|_| EIO)?;') < 2:
         failures.append('FAIL line 9: a failure after a command was queued can read as ENOMEM')

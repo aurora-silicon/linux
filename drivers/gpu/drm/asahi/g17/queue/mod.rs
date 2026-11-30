@@ -692,16 +692,6 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     && !self.has_pending_publication(&pending[0].1);
                 outputs.publish(self.context.clone(), firmware_source, compute_only)?
             };
-            let output_fence = aggregate.fence();
-            super::trace::submit(
-                1,
-                id,
-                self.context.id(),
-                input_count,
-                output_count,
-                0,
-                Some(&output_fence),
-            );
             let mut work_states = work_states.into_iter();
             for (command, order, destinations) in pending.drain_all() {
                 let guard = guards.next().ok_or(EIO)?;
@@ -723,6 +713,18 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         // the first one was queued leaves them untouched.
         if !super::fence::untouched_refusal(enqueued != 0, &result) {
             outputs.install();
+            if outputs.published() {
+                let output_fence = outputs.output_fence();
+                super::trace::submit(
+                    1,
+                    id,
+                    self.context.id(),
+                    input_count,
+                    output_count,
+                    0,
+                    output_fence.as_ref(),
+                );
+            }
         }
         // What an error left unsubmitted is released here, as before the scratch was kept.
         scratch.pending.clear();
