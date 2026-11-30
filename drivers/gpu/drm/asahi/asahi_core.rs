@@ -168,6 +168,10 @@ module! {
             // permissions: 0,
             description: "Fault control (0x0: hard faults, 0xb: macOS default)",
         },
+        m5_submit_effort_floor: u32 {
+            default: 0,
+            description: "Diagnostic: lowest effort (16.16 fraction of full) the M5 publishes for a submission with no recent waiter; 0 keeps today's 0",
+        },
         g17_free_list_linger_ms: u32 {
             default: 0,
             description: "Diagnostic: how long an idle G17 free-list registration lingers before its release, in ms; 0 keeps the built-in 16 ms",
