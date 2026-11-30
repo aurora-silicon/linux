@@ -441,6 +441,23 @@ static u32 apple_soc_cpufreq_timeout(const struct apple_soc_cpufreq_info *info)
 
 static int apple_soc_cpufreq_drop_pending(struct apple_cpu_priv *priv);
 
+/* The P-state the cluster's registers report. */
+static unsigned int apple_soc_cpufreq_read_pstate(struct apple_cpu_priv *priv)
+{
+	if (priv->info->cur_pstate_mask) {
+		u32 reg = readl_relaxed(priv->reg_base + APPLE_DVFS_STATUS);
+
+		return (reg & priv->info->cur_pstate_mask) >> priv->info->cur_pstate_shift;
+	}
+
+	/*
+	 * For the fallback case we might not know the layout of DVFS_STATUS,
+	 * so just use the command register value (which ignores boost limitations).
+	 */
+	return FIELD_GET(APPLE_DVFS_CMD_PS1,
+			 readq_relaxed(priv->reg_base + APPLE_DVFS_CMD));
+}
+
 static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 {
 	struct cpufreq_policy *policy;
@@ -465,32 +482,20 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 
 	if (priv->park) {
 		unsigned long flags;
-		bool parked;
 
-		/* A parked cluster reports the state it returns to, see "Idle parking". */
-		raw_spin_lock_irqsave(&priv->lock, flags);
-		parked = priv->parked;
-		pstate = priv->park_wanted;
-		raw_spin_unlock_irqrestore(&priv->lock, flags);
-		if (parked)
-			goto found;
-	}
-
-	if (priv->info->cur_pstate_mask) {
-		u32 reg = readl_relaxed(priv->reg_base + APPLE_DVFS_STATUS);
-
-		pstate = (reg & priv->info->cur_pstate_mask) >>  priv->info->cur_pstate_shift;
-	} else {
 		/*
-		 * For the fallback case we might not know the layout of DVFS_STATUS,
-		 * so just use the command register value (which ignores boost limitations).
+		 * A parked cluster reports the state it returns to, see "Idle
+		 * parking". Read the hardware under the same lock: a cluster
+		 * parking in between would read back at its slowest state.
 		 */
-		u64 reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
-
-		pstate = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
+		raw_spin_lock_irqsave(&priv->lock, flags);
+		pstate = priv->parked ? priv->park_wanted :
+					apple_soc_cpufreq_read_pstate(priv);
+		raw_spin_unlock_irqrestore(&priv->lock, flags);
+	} else {
+		pstate = apple_soc_cpufreq_read_pstate(priv);
 	}
 
-found:
 	cpufreq_for_each_valid_entry(p, policy->freq_table)
 		if (p->driver_data == pstate)
 			return p->frequency;

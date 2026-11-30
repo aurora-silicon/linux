@@ -26,6 +26,7 @@
 #include <linux/delay.h>
 #include <linux/irqflags.h>
 #include <linux/kernfs.h>
+#include <linux/kthread.h>
 #include <trace/events/power.h>
 
 #define CFT_REGS_SIZE	0x100
@@ -1832,6 +1833,8 @@ static void cft_live_test_exit(struct kunit *test)
 	cft_live_priv->failure_unreported = false;
 	cft_live_priv->park = false;
 	cft_live_priv->parked = false;
+	cpumask_clear(&cft_live_priv->park_cpus);
+	cpumask_clear(&cft_live_priv->park_idle);
 	cft_set_cmd(cft_live_regs, 4);
 	cft_set_status(cft_live_regs, 0);
 }
@@ -1905,6 +1908,83 @@ static void cft_test_get_parked(struct kunit *test)
 
 	cft_live_priv->parked = false;
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_get_rate(cpu), 600000);
+}
+
+struct cft_park_race {
+	unsigned int cpu;
+	unsigned long rounds;
+};
+
+/*
+ * Plays an idle cluster that parks and wakes over and over: the status
+ * register follows the park request and the restore at once, under the lock,
+ * as the hardware would between the driver's own register accesses.
+ */
+static int cft_park_race_thread(void *data)
+{
+	struct cft_park_race *race = data;
+	struct apple_cpu_priv *priv = cft_live_priv;
+	unsigned long flags;
+
+	while (!kthread_should_stop()) {
+		local_irq_save(flags);
+		apple_soc_cpufreq_park_enter_cpu(priv, race->cpu);
+		raw_spin_lock(&priv->lock);
+		cft_set_status(cft_live_regs, priv->park_pstate << 4);
+		raw_spin_unlock(&priv->lock);
+		raw_spin_lock(&priv->lock);
+		cft_set_status(cft_live_regs, priv->park_wanted << 4);
+		raw_spin_unlock(&priv->lock);
+		apple_soc_cpufreq_park_exit_cpu(priv, race->cpu);
+		local_irq_restore(flags);
+		race->rounds++;
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * A cluster that parks between ->get() seeing it awake and reading the
+ * hardware: ->get() never reports the slowest state, which would let the
+ * core take policy->cur down to it.
+ */
+static void cft_test_get_park_race(struct kunit *test)
+{
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	unsigned int other = cpumask_next(cpu, cpu_online_mask);
+	struct cft_park_race race = { .cpu = cpu };
+	unsigned long deadline, reads = 0, wrong = 0;
+	struct task_struct *task;
+
+	if (other >= nr_cpu_ids)
+		kunit_skip(test, "needs two online CPUs");
+
+	cft_live_priv->info = &soc_t8103_info;
+	cft_live_priv->park = true;
+	cft_live_priv->park_pstate = 1;
+	cft_live_priv->park_wanted = 10;
+	cpumask_copy(&cft_live_priv->park_cpus, cpumask_of(cpu));
+	cft_set_cmd(cft_live_regs, 10);
+	cft_set_status(cft_live_regs, 10 << 4);
+
+	task = kthread_create_on_cpu(cft_park_race_thread, &race, other,
+				     "cft-park-race/%u");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	wake_up_process(task);
+
+	deadline = jiffies + msecs_to_jiffies(500);
+	while (time_before(jiffies, deadline)) {
+		if (apple_soc_cpufreq_get_rate(cpu) != 2400000)
+			wrong++;
+		reads++;
+		cond_resched();
+	}
+	kthread_stop(task);
+
+	KUNIT_EXPECT_GT(test, race.rounds, 0UL);
+	KUNIT_EXPECT_GT(test, reads, 0UL);
+	KUNIT_EXPECT_EQ(test, wrong, 0UL);
+	KUNIT_EXPECT_FALSE(test, cft_live_priv->parked);
 }
 
 /* The thermal driver takes the higher states and gives them back. */
@@ -3218,6 +3298,7 @@ static void cft_test_stats_idle_mismatch_discard(struct kunit *test)
 static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE_PARAM(cft_test_get, cft_get_gen_params),
 	KUNIT_CASE(cft_test_get_parked),
+	KUNIT_CASE(cft_test_get_park_race),
 	KUNIT_CASE(cft_test_thermal_owner),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
