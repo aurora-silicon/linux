@@ -3836,10 +3836,14 @@ static int sleep_display_off(struct apple_sleep *s)
 		 * T8140's engine doesn't wait for its external display. On T8132 macOS has them
 		 * all off.
 		 */
-		if (i != 0 && !s->display[i].bound) {
-			if (!s->soc->lower_unbound_displays)
+		if (!s->display[i].bound) {
+			if (i != 0 && !s->soc->lower_unbound_displays)
 				continue;
-			/* Otherwise writing its CPU word faults. */
+			/*
+			 * Otherwise writing its CPU word faults: no driver released its slice.
+			 * That includes a desktop's internal display, disabled in its device
+			 * tree (J773g's DCP), whose domain the loader leaves on.
+			 */
 			if (s->ps_prot && soc->disp_prot_slice[i]) {
 				void __iomem *slice;
 
@@ -8966,7 +8970,8 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 	/* DCP, DISPEXT0, DISPEXT1, each with its own pwrgate pair, measured in macOS's trace. */
 	.ndisp = 3,
 	.lower_unbound_displays = true,
-	.disp_prot_slice = { 0, 5, 30 },
+	/* ADT dart-dcp, dart-dcpext0 and dart-dcpext1 clock-protection slices */
+	.disp_prot_slice = { 42, 5, 30 },
 	.display_order = { 1, 2, 0 },
 	/* E, P */
 	.cluster_cpu = { 0x0, 0x4 },
