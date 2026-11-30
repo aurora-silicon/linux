@@ -87,6 +87,8 @@ struct apple_rtkit {
 	bool polled_keep;
 	unsigned int polled_kept;
 	struct apple_mbox_msg polled_keep_buf[APPLE_RTKIT_POLLED_KEEP];
+	/* Every message the mailbox handed the receive path. */
+	unsigned int rx_count;
 	/* What apple_rtkit_polled_exchange() waits for. */
 	u8 polled_ep;
 	u64 polled_mask, polled_want;

@@ -4,6 +4,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
@@ -38,12 +39,24 @@
  * didn't read holds its ASC out of idle, and the SoC's sleep never completes with it: the
  * commit reads it all first, polled, and refuses the sleep if that doesn't leave both
  * mailbox FIFOs empty and the ASC idle.
- *
- * Policy, not hardware facts: how long both FIFOs and the ASC's IDLE must hold without a
- * break, and how long the commit may wait for that with interrupts off before it refuses.
  */
+/* Policy: how long both FIFOs and the ASC's IDLE must hold without a break. */
 #define APPLE_RTKIT_HELPER_DRAIN_QUIET_US	500
-#define APPLE_RTKIT_HELPER_DRAIN_TIMEOUT_US	(100 * USEC_PER_MSEC)
+
+static unsigned int drain_msgs;
+module_param(drain_msgs, uint, 0644);
+MODULE_PARM_DESC(drain_msgs,
+		 "Live session: messages to wait for after the AP idle notice before a firmware sleep goes on (0: none)");
+static unsigned int drain_ms = 8000;
+module_param(drain_ms, uint, 0644);
+MODULE_PARM_DESC(drain_ms, "Live session: how long to wait for those messages before refusing the sleep");
+static unsigned int drain_check_ms = 100;
+module_param(drain_check_ms, uint, 0644);
+MODULE_PARM_DESC(drain_check_ms,
+		 "Live session: how long the commit's drain may take before it refuses the sleep");
+static bool drain_idle = true;
+module_param(drain_idle, bool, 0644);
+MODULE_PARM_DESC(drain_idle, "Live session: the commit's drain also waits for the ASC to show IDLE");
 
 struct apple_rtkit_helper {
 	struct device *dev;
@@ -70,6 +83,8 @@ struct apple_rtkit_helper {
 	/* The sleep driver's answer to registering an adopted session, and whether it took. */
 	int sleep_reg;
 	bool sleep_registered;
+	/* The receive count when the AP idle notice was answered. */
+	unsigned int idle_rx;
 	/* The commit's drain ran this sleep, and what it found. */
 	bool drain_ran;
 	int drain_ret;
@@ -489,6 +504,7 @@ static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *helper)
 	if (ret)
 		return ret;
 	helper->ap_idle = true;
+	helper->idle_rx = apple_rtkit_rx_count(helper->rtk);
 	dev_dbg(helper->dev, "AP idle notice answered for a sleep\n");
 	return 0;
 }
@@ -534,8 +550,14 @@ static int apple_rtkit_helper_drain_check(void *data)
 	}
 	ret = apple_rtkit_polled_drain(helper->rtk, helper->asc_base + APPLE_ASC_CPU_CONTROL,
 				       APPLE_RTKIT_HELPER_DRAIN_QUIET_US,
-				       APPLE_RTKIT_HELPER_DRAIN_TIMEOUT_US, true, &helper->drain);
+				       READ_ONCE(drain_check_ms) * USEC_PER_MSEC,
+				       READ_ONCE(drain_idle), &helper->drain);
 	helper->drain_ret = ret;
+	/* DIAG: printed at the commit too, in case the sleep never comes back. */
+	dev_info(helper->dev, "DIAG commit drain: %d after %u us, %u read, %u kept, last ep %#x %#llx, CPU %#x/%#x, A2I %#x, I2A %#x\n",
+		 ret, helper->drain.us, helper->drain.seen, helper->drain.kept,
+		 helper->drain.last_ep, helper->drain.last_msg0, helper->drain.cpu_control,
+		 helper->drain.cpu_status, helper->drain.a2i_control, helper->drain.i2a_control);
 	if (!ret)
 		return 0;
 	dev_err(helper->dev,
@@ -573,11 +595,14 @@ static int apple_rtkit_helper_sleep_register(struct apple_rtkit_helper *helper)
 }
 
 /*
- * After the AP idle notice and everything the HID host sent: hand the session to the
- * commit's drain, without which it would hold the sleep up.
+ * After the AP idle notice and everything the HID host sent, with the receive interrupt
+ * still on: wait for the follow-ups asked for, then hand the session to the commit's drain.
  */
 static int apple_rtkit_helper_drain_late(struct apple_rtkit_helper *helper)
 {
+	unsigned int want = READ_ONCE(drain_msgs), got;
+	unsigned long deadline;
+
 	if (!helper->adopted || helper->sleep_reg == -ENODEV)
 		return 0;
 	if (!helper->sleep_registered) {
@@ -587,6 +612,23 @@ static int apple_rtkit_helper_drain_late(struct apple_rtkit_helper *helper)
 	}
 	if (!helper->ap_idle)
 		return -EBUSY;
+
+	deadline = jiffies + msecs_to_jiffies(READ_ONCE(drain_ms));
+	while ((got = apple_rtkit_rx_count(helper->rtk) - helper->idle_rx) < want) {
+		if (pm_wakeup_pending())
+			return -EBUSY;
+		if (time_after(jiffies, deadline)) {
+			dev_err(helper->dev,
+				"%u of %u messages after the AP idle notice in %u ms: no sleep\n",
+				got, want, READ_ONCE(drain_ms));
+			return -EBUSY;
+		}
+		msleep(20);
+	}
+	/* Their answers go out before the receive interrupt does. */
+	apple_rtkit_flush_rx(helper->rtk);
+	if (want)
+		dev_info(helper->dev, "%u messages after the AP idle notice\n", got);
 	apple_sleep_coproc_set_ready(helper->dev, true);
 	return 0;
 }

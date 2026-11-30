@@ -192,6 +192,10 @@ static struct {
 	bool dcs_down_ok;
 	bool dcs_up_ok;
 	u32 wake_entry[8];
+	/* DIAG: the live (adopted) RTKit helper's ASC and mailbox, read only. */
+	void __iomem *live_asc;
+	void __iomem *live_mbox;
+	u32 live_commit[4];
 	u32 spmi_vec_commit;
 	u32 spmi_ack_commit;
 	u32 spmi_notify_commit;
@@ -200,6 +204,42 @@ static struct {
 	bool commit_saved;
 	bool committed;
 } t8112;
+
+/* DIAG: CPU_CONTROL, CPU_STATUS, A2I and I2A control words of the live helper's ASC. */
+#define T8112_DIAG_ASC_CPU_CONTROL	0x44
+#define T8112_DIAG_ASC_CPU_STATUS	0x48
+#define T8112_DIAG_MBOX_A2I_CONTROL	0x110
+#define T8112_DIAG_MBOX_I2A_CONTROL	0x114
+
+static void t8112_diag_map_live(void)
+{
+	struct device_node *np, *mb;
+	int index;
+
+	for_each_node_with_property(np, "apple,rtkit-handoff") {
+		if (!of_device_is_compatible(np, "apple,rtk-helper-asc4") ||
+		    !of_device_is_available(np))
+			continue;
+		index = of_property_match_string(np, "reg-names", "asc");
+		if (index >= 0)
+			t8112.live_asc = of_iomap(np, index);
+		mb = of_parse_phandle(np, "mboxes", 0);
+		if (mb) {
+			t8112.live_mbox = of_iomap(mb, 0);
+			of_node_put(mb);
+		}
+		of_node_put(np);
+		break;
+	}
+}
+
+static void t8112_diag_read_live(u32 *v)
+{
+	v[0] = t8112.live_asc ? readl(t8112.live_asc + T8112_DIAG_ASC_CPU_CONTROL) : ~0U;
+	v[1] = t8112.live_asc ? readl(t8112.live_asc + T8112_DIAG_ASC_CPU_STATUS) : ~0U;
+	v[2] = t8112.live_mbox ? readl(t8112.live_mbox + T8112_DIAG_MBOX_A2I_CONTROL) : ~0U;
+	v[3] = t8112.live_mbox ? readl(t8112.live_mbox + T8112_DIAG_MBOX_I2A_CONTROL) : ~0U;
+}
 
 static void __iomem *t8112_map(struct apple_sleep *s, const char *name, struct resource *out)
 {
@@ -295,6 +335,7 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 
 	t8112.mcc_planes = t8103_ioremap(s, T8112_MCC_PLANES_BASE,
 					 T8112_MCC_NPLANES * T8112_MCC_PLANE_STRIDE);
+	t8112_diag_map_live();
 	t8112.pmp_asc = t8103_ioremap(s, T8103_PMP_ASC, 0x100);
 	t8112.pmp_mbox = t8103_ioremap(s, T8103_PMP_MBOX, 0x1000);
 	t8112.nco = t8103_ioremap(s, T8103_NCO, T8103_NCO_CHANS * T8103_NCO_STRIDE);
@@ -830,6 +871,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	/* Snapshot wake status before committing WFI (read-only). */
 	for (i = 0; i < s->soc->wake_words; i++)
 		t8112.wake_entry[i] = readl(s->wake + s->soc->wake_status + i * 4);
+	t8112_diag_read_live(t8112.live_commit);
 
 	aic_sleep_ack();
 	dsb(sy);
@@ -1143,6 +1185,15 @@ static void t8112_sleep_finish(struct apple_sleep *s)
 		 t8112.dcs_saved, t8112.dcs_down_val, t8112.dcs_down_ok ? "ok" : "stuck",
 		 t8112.dcs_wake, t8112.dcs_up_val, t8112.dcs_up_ok ? "ok" : "stuck",
 		 t8112.agx_saved_valid, t8112.gfx_wake_err);
+	{
+		u32 now[4];
+
+		t8112_diag_read_live(now);
+		dev_info(s->dev, "T8112 DIAG: live helper at the commit: CPU control %#x status %#x, A2I %#x (empty %d), I2A %#x (empty %d); after the wake: %#x %#x %#x %#x\n",
+			 t8112.live_commit[0], t8112.live_commit[1], t8112.live_commit[2],
+			 !!(t8112.live_commit[2] & BIT(17)), t8112.live_commit[3],
+			 !!(t8112.live_commit[3] & BIT(17)), now[0], now[1], now[2], now[3]);
+	}
 	if (t8112.slc_off_bad) {
 		dev_warn(s->dev, "SLC write-back timed out on planes %#x\n",
 			 t8112.slc_off_bad);

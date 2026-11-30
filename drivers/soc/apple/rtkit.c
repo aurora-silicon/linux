@@ -1691,6 +1691,7 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 
 	if (READ_ONCE(rtk->shutting_down))
 		return;
+	WRITE_ONCE(rtk->rx_count, rtk->rx_count + 1);
 
 	/*
 	 * The message was read from a MMIO FIFO and we have to make
@@ -3494,6 +3495,12 @@ void apple_rtkit_polled_replay(struct apple_rtkit *rtk)
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_replay);
+
+unsigned int apple_rtkit_rx_count(struct apple_rtkit *rtk)
+{
+	return READ_ONCE(rtk->rx_count);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_rx_count);
 
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us)
 {

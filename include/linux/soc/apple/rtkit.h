@@ -494,6 +494,9 @@ int apple_rtkit_polled_drain(struct apple_rtkit *rtk, void __iomem *cpu_control,
 			     struct apple_rtkit_drain *d);
 void apple_rtkit_polled_replay(struct apple_rtkit *rtk);
 
+/* How many messages the receive path has been handed: to see that one came. */
+unsigned int apple_rtkit_rx_count(struct apple_rtkit *rtk);
+
 /*
  * Send a message to the given endpoint.
  *
