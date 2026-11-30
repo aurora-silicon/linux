@@ -375,6 +375,12 @@ struct apple_dcp_hw_data {
 	 */
 	u8 dptx_endpoint;
 	/*
+	 * The endpoint the sink's DCPAV service (dcpav-service-epic) is
+	 * announced on, where it is not the default: DPAVSERV_ENDPOINT_V2 on
+	 * H17P external processors, otherwise DPAVSERV_ENDPOINT.
+	 */
+	u8 dpavserv_endpoint;
+	/*
 	 * Open the DPTX controller endpoint before the ports, as for H17P
 	 * externals: the T8142 dcpext announces AppleDCPDPTXController there.
 	 * Also set by dcp_v27_dptx_layout().
@@ -1612,6 +1618,16 @@ static inline bool dcp_is_v27_external(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hw.num_dptx_ports &&
 	       dcp->hw.dptx_endpoint == DPTX_ENDPOINT_V2;
+}
+
+/*
+ * A DCP that drives an external connector: an external processor, Type-C
+ * display routes, or a fixed DP/HDMI PHY in its device tree node (a primary
+ * DCP can own the fixed HDMI route, as on the M2 Mac mini).
+ */
+static inline bool dcp_has_external_output(const struct apple_dcp *dcp)
+{
+	return dcp->dcpext || dcp->nr_typec_routes || dcp->fixed_phy;
 }
 
 /* The 14.7 internal panel (J514S/J516S), presented through DCPLink. */

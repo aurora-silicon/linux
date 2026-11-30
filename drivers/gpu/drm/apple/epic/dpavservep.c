@@ -61,6 +61,15 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 		return unit == 0;
 	if (!class || !service->channel || service->channel > U16_MAX)
 		return false;
+	/*
+	 * Firmware 27 on the 14" and 16" MacBook Pro's external processor
+	 * (T6050 dcpext0) names its HDMI port's DCPAV service after the PS190
+	 * DP-to-HDMI converter and announces it here with EPICUnit 0 on a
+	 * dynamic interface-id, as macOS 27.2 binds it.
+	 */
+	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
+	    !strcmp(class, "AppleDCPPS190"))
+		return unit == 0;
 	/* H17P's lower-case interface-id is dynamic, not a physical-port unit. */
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
 		return (!strcmp(class, "AppleDCPDP2HDMI") ||
@@ -877,9 +886,10 @@ int dpavservep_init(struct apple_dcp *dcp)
 
 	init_completion(&dcp->dcpavserv.enable_completion);
 
-	ep = afk_init(dcp, dcp->hw.iomfb_method_profile ==
-		      DCP_IOMFB_METHODS_H17P_EXTERNAL ?
-		      DPAVSERV_ENDPOINT_V2 : DPAVSERV_ENDPOINT, dpavservep_ops);
+	ep = afk_init(dcp, dcp->hw.dpavserv_endpoint ?:
+		      (dcp->hw.iomfb_method_profile ==
+		       DCP_IOMFB_METHODS_H17P_EXTERNAL ?
+		       DPAVSERV_ENDPOINT_V2 : DPAVSERV_ENDPOINT), dpavservep_ops);
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
 	/* External H17P uses AFKV2 service calls with host-owned OOB buffers. */
