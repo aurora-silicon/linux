@@ -981,6 +981,21 @@ static int __init gate_gpu_pmp_link(struct of_changeset *cs, struct device_node 
 		ret = -EINVAL;
 	else if (!linked)
 		ret = of_changeset_add_prop_u32(cs, gpu, "apple,pmp", pmp->phandle);
+
+	/*
+	 * The G16 boot handoff removes the PMP link and forces GFX on for
+	 * cold start. When this changeset supplies the link, let PMGR
+	 * follow the running firmware's idle requests. Keep the policy of
+	 * a tree that already provided its own GPU supplier.
+	 */
+	if (!ret && !linked && of_property_present(gpu, "apple,g16-handoff-version")) {
+		struct device_node *domain = of_parse_phandle(gpu, "power-domains", 0);
+		struct property *hold = of_find_property(domain, "apple,no-auto-pm", NULL);
+
+		if (hold)
+			ret = of_changeset_remove_property(cs, domain, hold);
+		of_node_put(domain);
+	}
 	of_node_put(linked);
 out:
 	of_node_put(gpu);
