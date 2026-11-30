@@ -1,4 +1,5 @@
 name: Apple build and KUnit
+run-name: ${{ inputs.pr != '' && format('Apple KUnit full matrix for PR {0}', inputs.pr) || '' }}
 
 # Compiles every Apple driver directory with the configuration a Mac runs
 # (arm64 defconfig plus asahi.config, LLVM=1 and Rust), and runs each Apple
@@ -120,7 +121,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: apple-build-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'kunit-full') && format('-label-{0}', github.run_id) || '' }}
+  group: apple-build-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr || github.ref }}${{ ((github.event.action == 'labeled' && github.event.label.name != 'kunit-full') || github.event_name == 'pull_request_review') && format('-{0}', github.run_id) || (github.event.action == 'labeled' && '-full' || '') }}
   cancel-in-progress: true
 
 env:
@@ -256,6 +257,9 @@ jobs:
                       "drivers/power/", "drivers/soc/apple/", "drivers/thunderbolt/", "fs/splice.c", "include/",
                       "kernel/sys.c", "mm/", "rust/", "security/keys/", "tools/testing/selftests/drivers/ane/",
                       ".github/workflows/apple-build-kunit.yml"]
+          # Outside the trigger paths and unable to change these suites (DT, docs, other workflows' tests and tools).
+          UNRELATED = ["arch/arm64/boot/dts/", "Documentation/", "tools/testing/selftests/drivers/gpu/",
+                       "tools/aurora-sep/", "tools/aurora-diag/", "scripts/dtc/", "MAINTAINERS", ".github/"]
           # Compiled by the apple-build job; no KUnit suite lives there.
           BUILD_ONLY = ["drivers/nvme/host/", "drivers/thunderbolt/", "drivers/net/wireless/apple/"]
 
@@ -267,7 +271,10 @@ jobs:
                       full = True  # build configuration: every suite
                       break
                   if not any(f.startswith(t) for t in TRIGGERS):
-                      continue  # outside this workflow's paths
+                      if any(f.startswith(u) for u in UNRELATED):
+                          continue  # checked by other workflows; cannot change these suites
+                      full = True  # shared code outside the trigger paths (lib/, kernel/, drivers/base, kunit tooling, ...)
+                      break
                   hit = [s for s, _, _, pre in SUITES if any(f.startswith(p) for p in pre)]
                   if hit:
                       names.update(hit)
@@ -357,7 +364,7 @@ jobs:
             -d "{\"state\":\"$STATE\",\"context\":\"KUnit full matrix\",\"description\":\"$DESC\",\"target_url\":\"$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID\"}" >/dev/null
 
   kunit:
-    name: KUnit ${{ matrix.suite }}
+    name: ${{ inputs.pr != '' && format('PR {0} KUnit {1}', inputs.pr, matrix.suite) || format('KUnit {0}', matrix.suite) }}
     needs: plan
     if: ${{ needs.plan.outputs.count != '0' && github.event_name != 'pull_request_review' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
@@ -447,7 +454,7 @@ jobs:
     name: Request the full KUnit matrix
     # An approval of a same-repo PR dispatches this workflow from main for the PR (GITHUB_TOKEN
     # dispatches do start workflows). Forks always run the full matrix and need no request.
-    if: ${{ github.event_name == 'pull_request_review' && github.event.review.state == 'approved' && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name == 'pull_request_review' && github.event.review.state == 'approved' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
