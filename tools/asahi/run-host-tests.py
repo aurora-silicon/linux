@@ -445,6 +445,9 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
+    'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
+                       'not-reported'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
