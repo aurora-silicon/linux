@@ -458,10 +458,11 @@
 
 /*
  * Pin 112 takes an SError when read (as on the J716c), so only the pins a node
- * here names are exposed: 80 (PCIe port 0's PERST#).
+ * here names are exposed: 80 (PCIe port 0's PERST#) and 138 (the Touch ID
+ * sensor's data-ready line).
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 140>;
+	gpio-reserved-ranges = <0 80>, <81 57>, <139 82>;
 };
 
 /*
@@ -588,6 +589,10 @@
 #define T6050_J716S
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
+
+/* Touch ID: the SEP and the Mesa sensor, wired as on the J714s and the J716c */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j716s.bin", "apple/msrk-j716s.bin"
+#include "t6050-touchid.dtsi"
 
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
 #include "t6050-isp.dtsi"
