@@ -1711,7 +1711,8 @@ impl InitData {
         compute_waited: bool,
     ) -> u32 {
         if self.m5 {
-            return if waited || bound || compute_waited { effort } else { 0 };
+            let floor = crate::module_parameters::m5_submit_effort_floor.value().min(effort);
+            return if waited || bound || compute_waited { effort } else { floor };
         }
         if bound || compute_waited {
             effort
