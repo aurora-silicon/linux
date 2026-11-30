@@ -16,7 +16,7 @@
 
 	soc {
 		pinctrl_ap: pinctrl@31a000000 {
-			compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
+			compatible = "apple,t8152-pinctrl", "apple,t8140-pinctrl";
 			reg = <0x3 0x1a000000 0x0 0x100000>;
 			gpio-controller;
 			#gpio-cells = <2>;

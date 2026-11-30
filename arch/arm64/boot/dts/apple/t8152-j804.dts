@@ -34,15 +34,6 @@
 	};
 
 	/*
-	 * As on M4 and later, the OS cannot request core power-down: both idle
-	 * states are WFI. The driver must be bound for s2idle to freeze the
-	 * tick and suspend timekeeping.
-	 */
-	cpuidle {
-		compatible = "apple,t8152-cpuidle", "apple,t8140-cpuidle";
-	};
-
-	/*
 	 * The first two CPU performance states of each cluster, which the
 	 * driver may use without a thermal policy, as on J873.
 	 */
