@@ -748,13 +748,14 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
 	/*
-	 * With both floors disabled and tiered scaling enabled, complete still
-	 * queues recovery and GPU acquisition blocks until the rail confirms.
+	 * With both floors disabled and tiered scaling enabled, a rail still
+	 * moving after the wake stays unconfirmed and GPU acquisition blocks
+	 * until it settles at the active state.
 	 */
 	misc->tiered_scaling = true;
 	misc->devices[DEV_FABRIC].suspend_state = 4;
 	WRITE_ONCE(idle_fabric_pstate, 0);
-	writel(0x00000411, f->fabric);
+	writel(0x00000411 | APPLE_CLKGEN_PSTATE_BUSY, f->fabric);
 	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_MEM), 0);
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
 	apple_pmgr_misc_complete(misc->dev);
@@ -767,6 +768,24 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	apple_pmgr_gpu_busy_put();
+
+	/*
+	 * A rail the deep sleep left settled below active (J313: fabric at 3
+	 * of 4) never comes back by itself: GPU acquisition steps it up with
+	 * writes instead of waiting for the active state. (The recovery work
+	 * complete() queues takes the same raise path, but runs off the test
+	 * thread where the step stub does not redirect.)
+	 */
+	writel(0x00000411, f->fabric);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_MEM), 0);
+	apple_pmgr_gpu_sync_rails(misc);
+	pf_step_cnt = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000444U);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 3U);
 	apple_pmgr_gpu_busy_put();
 	misc->tiered_scaling = false;
 	misc->devices[DEV_FABRIC].suspend_state = 1;
