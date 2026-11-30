@@ -129,6 +129,7 @@ void asahi_g17_signals_commit(struct asahi_g17_signal_bundle *bundle)
 	if (bundle->published || !scope)
 		return;
 	bundle->scope = NULL;
+	asahi_g17_scope_arm(scope);
 	/* Only exported completion includes earlier work. GPU execution gets no new wait. */
 	asahi_g17_signal_install(&bundle->targets[bundle->anchor], scope);
 	previous = drm_syncobj_fence_get(bundle->targets[bundle->anchor].syncobj);

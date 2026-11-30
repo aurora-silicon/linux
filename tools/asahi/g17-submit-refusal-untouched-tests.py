@@ -41,7 +41,7 @@ def item(source, signature):
 
 
 def sources(mutation):
-    files = {n: (ASAHI / n).read_text() for n in ('g17/fence.rs', 'g17/queue/mod.rs', 'file.rs', 'g17/mod.rs')}
+    files = {n: (ASAHI / n).read_text() for n in ('g17/fence.rs', 'g17/queue/mod.rs', 'file.rs', 'g17/mod.rs', 'g17/sync_scope.c', 'g17/sync_output.c')}
     if mutation == 'new-installs':
         files['g17/fence.rs'] = files['g17/fence.rs'].replace(
             'if untouched_refusal(false, &Err(error)) {', 'if false {', 1)
@@ -94,6 +94,15 @@ def check(files):
         failures.append('FAIL: cumulative allocation failure publishes the private aggregate')
     if 'if super::fence::untouched_refusal(outputs.published(), &result)' not in submit:
         failures.append('FAIL: refusal trace exposes a private fence')
+    scope = files['g17/sync_scope.c']
+    create = item(scope, 'struct dma_fence *asahi_g17_scope_create(')
+    signals = files['g17/sync_output.c']
+    commit = item(signals, 'void asahi_g17_signals_commit(')
+    free = item(signals, 'void asahi_g17_signals_free(')
+    if ('dma_fence_add_callback' in create or 'asahi_g17_scope_arm(' in create
+            or not 0 <= commit.find('asahi_g17_scope_arm(scope)') < commit.find('asahi_g17_signal_install')
+            or 'dma_fence_put(bundle->scope)' not in free):
+        failures.append('FAIL: an abandoned scope keeps callback or child references')
     ioctl = item(files['file.rs'], 'pub(crate) fn submit(\n        device: &AsahiDrmDevice,')
     if 'if data.flags != 0 || data.pad != 0 {' not in ioctl:
         failures.append('FAIL line 5: drm_asahi_submit::flags is not MBZ')
