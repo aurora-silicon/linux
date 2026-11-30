@@ -10742,9 +10742,16 @@ static int dcp_s2r_domains_on_rollback(struct apple_dcp *dcp, const struct dcp_s
 			return ret;
 		dcp->s2r_pmc_off = true;
 	}
+	/* SYS only with the PMC interface off or absent, as dcp_s2r_domains_off(). */
+	if (!dcp->s2r_pmc_off) {
+		ret = dcp_s2r_pmc_check(dcp);
+		if (!dcp_pmc_interface_absent(dcp->dev, ret))
+			return ret ?: -EBUSY;
+	}
 	if (l->disp_sys)
 		dcp_s2r_ps_lower(dcp, ps + l->disp_sys);
-	return 0;
+	return readl_poll_timeout(ps + l->disp_cpu, val, !FIELD_GET(GENMASK(7, 4), val),
+				  100, 50000);
 }
 
 static int dcp_s2r_domains_on(struct apple_dcp *dcp)

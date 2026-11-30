@@ -27,6 +27,9 @@ struct dcp_s2r_pmc_test_ctx {
 	unsigned int disp_streams_off_calls;
 	/* DISP_CPU never reports the state it is asked for. */
 	bool cpu_stuck;
+	/* ... and reports this one instead (0: whatever it had). */
+	u32 cpu_stuck_state;
+	int pmc_check_ret;
 	bool fail_pmc_off;
 	unsigned int fail_disp_streams_off_until;
 	unsigned int map_power_calls;
@@ -66,8 +69,12 @@ static void dcp_s2r_pmc_test_ps_sync(struct apple_dcp *dcp, void __iomem *reg)
 	u32 val = readl(reg);
 
 	if (ctx->cpu_stuck &&
-	    reg == (void __iomem __force *)&ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4])
+	    reg == (void __iomem __force *)&ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4]) {
+		if (ctx->cpu_stuck_state)
+			writel((val & ~GENMASK(7, 4)) |
+			       FIELD_PREP(GENMASK(7, 4), ctx->cpu_stuck_state), reg);
 		return;
+	}
 
 	val = (val & ~GENMASK(7, 4)) | FIELD_PREP(GENMASK(7, 4), val & GENMASK(3, 0));
 	writel(val, reg);
@@ -75,7 +82,9 @@ static void dcp_s2r_pmc_test_ps_sync(struct apple_dcp *dcp, void __iomem *reg)
 
 static int dcp_s2r_pmc_test_pmc_check(struct apple_dcp *dcp)
 {
-	return 0;
+	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
+
+	return ctx->pmc_check_ret;
 }
 
 static int dcp_s2r_pmc_test_pmc_off(struct apple_dcp *dcp)
@@ -600,6 +609,50 @@ static void dcp_s2r_pmc_cpu_timeout_rollback_failure_crashes(struct kunit *test)
 			(u32)GENMASK(9, 8));
 }
 
+/* A PMC interface already on, not raised by this power-on: SYS stays up under it. */
+static void dcp_s2r_pmc_cpu_timeout_keeps_sys_under_pmc(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->cpu_stuck = true;
+	dcp->s2r_pmc_off = false;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+}
+
+/* Without a PMC interface, SYS goes down. */
+static void dcp_s2r_pmc_cpu_timeout_lowers_sys_without_pmc(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->cpu_stuck = true;
+	ctx->pmc_check_ret = -ENODEV;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+}
+
+/* A CPU stuck between states: the rollback cannot confirm it off. */
+static void dcp_s2r_pmc_cpu_timeout_stuck_cpu_crashes(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->cpu_stuck = true;
+	ctx->cpu_stuck_state = 0x5;
+	dcp->s2r_pmc_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+}
+
 static void dcp_s2r_pmc_dpms_fw_already_up(struct kunit *test)
 {
 	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
@@ -626,6 +679,9 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_no_retry_after_failed_drain),
 	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_rolls_back),
 	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_rollback_failure_crashes),
+	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_keeps_sys_under_pmc),
+	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_lowers_sys_without_pmc),
+	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_stuck_cpu_crashes),
 	KUNIT_CASE(dcp_s2r_pmc_prewarm_failure_unwinds),
 	KUNIT_CASE(dcp_s2r_pmc_prewarm_stream_stop_failure_crashes),
 	KUNIT_CASE(dcp_s2r_pmc_prewarm_power_off_failure_crashes),
