@@ -3048,7 +3048,6 @@ impl SksmComputeGraph {
         let fl_slot = qid + 1;
         let scheduler_va = ctx.scheduler_va();
         let work_head_va = ctx.work_head_va();
-        ctx.note_qid(qid);
         // SAFETY: `support` is 16 KiB (M5) or 48 KiB (G17P).
         unsafe {
             let ss = core::slice::from_raw_parts_mut(support.cpu, support.size);
@@ -3093,6 +3092,8 @@ impl SksmComputeGraph {
         });
         if let Err(e) = g.map_ranges(vm, true) { g.unbind_vm(vm); return Err(e); }
         g.mapped_vm_id = vm.id;
+        // Only a prepared graph can name this context in firmware.
+        ctx.note_qid(qid);
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
         g.fw.register_slot(
@@ -4139,8 +4140,6 @@ impl SksmRenderGraph {
                 ],
                 &[],
             );
-            ctx.note_qid(ta_qid);
-            ctx.note_qid(fs_qid);
             ta_support.clean_all();
             fs_support.clean_all();
             let [ta_qva, fs_qva] =
@@ -4183,6 +4182,9 @@ impl SksmRenderGraph {
         };
         if let Err(e) = g.map_ranges(vm, true) { g.unbind_vm(vm); return Err(e); }
         g.mapped_vm_id = vm.id;
+        // A failed mapping returns both QIDs without exposing this pair.
+        ctx.note_qid(ta_qid);
+        ctx.note_qid(fs_qid);
         let (tvb_blocks, tvb_blk_bytes, _) = g.layout().tvb_geometry();
         let tvb_pages_32k = (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32;
         fw.sksm_install_pb_desc(pb_slot, g.pb_page_list_client, tvb_pages_32k);
