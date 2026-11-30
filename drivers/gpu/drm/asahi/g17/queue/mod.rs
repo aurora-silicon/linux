@@ -672,7 +672,6 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     chunk_len += 1;
                     prev_has_outputs = destinations.has_outputs();
                 }
-                // The ordered leases are held: see Outputs::publish().
                 if has_render {
                     self.context.note_render();
                 }
@@ -690,7 +689,14 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                         if *visible_completion || !visible_required)
                     && !pending[0].2.has_outputs()
                     && !self.has_pending_publication(&pending[0].1);
-                outputs.publish(self.context.clone(), firmware_source, compute_only, has_render)?
+                let work = Arc::new(
+                    WorkStateLease::deferred(self.context.clone())?,
+                    GFP_KERNEL,
+                )?;
+                if has_render {
+                    self.context.note_render();
+                }
+                outputs.publish(work, firmware_source, compute_only)?
             };
             let output_fence = aggregate.fence();
             super::trace::submit(

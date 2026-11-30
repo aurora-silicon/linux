@@ -5,7 +5,7 @@
 //! These fences can complete out of order, so each has an independent timeline.
 //! Signalling belongs outside the device lock, after timestamp and VM-status writes.
 
-use super::context::{Context, WorkStateLease};
+use super::context::WorkStateLease;
 use crate::file::SyncItem;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel::{
@@ -273,10 +273,6 @@ pub(crate) struct Submission {
 impl Submission {
     fn encode_epoch(epoch: u64) -> u64 {
         epoch.wrapping_add(1)
-    }
-    fn new(context: Arc<Context>, firmware_source: bool) -> Result<Arc<Self>> {
-        let work = Arc::new(WorkStateLease::deferred(context)?, GFP_KERNEL)?;
-        Self::with_work(Some(work), firmware_source)
     }
     fn with_work(work: Option<Arc<WorkStateLease>>, firmware_source: bool) -> Result<Arc<Self>> {
         let vm_status = work.as_ref().map(|work| work.status().clone());
@@ -759,7 +755,7 @@ mod tests {
         let mut restart_syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
         restart_syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
         let mut restart_outputs = Outputs::new(&contexts, restart_syncs, 0, &allocation_failure)?;
-        let aggregate = restart_outputs.publish_source(Submission::with_work(None, false)?, false)?;
+        let aggregate = restart_outputs.publish_with(None, false, false)?;
         let member = aggregate.member();
         let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
         assert_eq!(super::super::job::fence_status(&point2), 0);
@@ -865,18 +861,11 @@ impl Outputs {
     }
     pub(crate) fn publish(
         &mut self,
-        context: Arc<Context>,
+        work: Arc<WorkStateLease>,
         firmware_source: bool,
         compute_only: bool,
-        render: bool,
     ) -> Result<Aggregate> {
-        let source = Submission::new(context.clone(), firmware_source)?;
-        // Only once the ordered lease is held: an ioctl interrupted while the order window is
-        // full queued nothing, so it must not mark the context as having seen a render.
-        if render {
-            context.note_render();
-        }
-        self.publish_source(source, compute_only)
+        self.publish_with(Some(work), firmware_source, compute_only)
     }
     pub(crate) fn publish_with_status(
         &mut self,
@@ -886,6 +875,15 @@ impl Outputs {
     ) -> Result<Aggregate> {
         self.chunks = chunks;
         let source = Submission::with_work_and_status(None, Some(vm_status), false)?;
+        self.publish_source(source, compute_only)
+    }
+    fn publish_with(
+        &mut self,
+        work: Option<Arc<WorkStateLease>>,
+        firmware_source: bool,
+        compute_only: bool,
+    ) -> Result<Aggregate> {
+        let source = Submission::with_work(work, firmware_source)?;
         self.publish_source(source, compute_only)
     }
     fn publish_source(&mut self, source: Arc<Submission>, compute_only: bool) -> Result<Aggregate> {
