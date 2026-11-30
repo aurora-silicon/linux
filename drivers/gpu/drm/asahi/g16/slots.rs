@@ -818,6 +818,10 @@ pub(crate) struct SlotStats {
     pub(crate) tpc_clear_bytes: u64,
     pub(crate) tilemap_clear_bytes: u64,
     pub(crate) pass_scrubs: u64,
+    /// Shared compute UMA manager records rebuilt (freelist reseeded) and residency
+    /// invalidations ([`Slots::bind_compute_uma`], [`Slots::invalidate_compute_uma`]).
+    pub(crate) uma_rebuilds: u64,
+    pub(crate) uma_invalidations: u64,
 }
 
 /// Displacement ledger and VM leases of the compute units (see [`Slots`]).
@@ -2034,6 +2038,7 @@ impl Slots {
             .find(|&r| c.uma_bound[slot] != UmaBound::Record(r as u8))
             .ok_or(EINVAL)?;
         shared.init_record(rec)?;
+        self.stats.uma_rebuilds = self.stats.uma_rebuilds.saturating_add(1);
         Ok(Some(rec))
     }
 
@@ -2129,6 +2134,7 @@ impl Slots {
         let c = &mut self.compute;
         c.uma_live_gen = c.uma_live_gen.wrapping_add(1);
         c.uma_held = false;
+        self.stats.uma_invalidations = self.stats.uma_invalidations.saturating_add(1);
     }
 
     /// Whether a shared manager may be bound with its cursors only in the hardware: one was

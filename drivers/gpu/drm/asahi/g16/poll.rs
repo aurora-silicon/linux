@@ -2251,6 +2251,13 @@ impl Firmware {
         )?;
         writeln!(
             f,
+            "compute_uma: rebuilds {} invalidations {} powered_flag {}",
+            slots.uma_rebuilds,
+            slots.uma_invalidations,
+            u8::from(self.engine.powered_flag_proven)
+        )?;
+        writeln!(
+            f,
             "recovery_receipts: affected_full {} aborted {}",
             self.recovery.affected_full_receipts, self.recovery.aborted_receipts
         )?;

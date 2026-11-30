@@ -3937,10 +3937,12 @@ pub mod g16 {
             assert!(retire(&mut s, &a, &ca, 1));
             assert!(retire(&mut s, &b, &cb, 1));
             assert!(s.compute_uma_held(), "drained managers stay bound");
+            assert_eq!((s.stats.uma_rebuilds, s.stats.uma_invalidations), (2, 0), "first records");
             // An idle power-down, a sleep or a recovery: no binding is trusted. Each rebuilds
             // in the record the slot table does not name.
             s.invalidate_compute_uma();
             assert!(!s.compute_uma_held());
+            assert_eq!(s.stats.uma_invalidations, 1);
             run_on_gpu(&a);
             run_on_gpu(&b);
             let (wa, wb) = (uma_writes(&a), uma_writes(&b));
@@ -3960,12 +3962,14 @@ pub mod g16 {
             let ca3 = publish(&mut s, &a, 1).unwrap();
             assert_ne!(ca3.uma_rec, ca2.uma_rec);
             assert_rebuilt(&a, ca3.uma_rec as usize, 1);
+            assert_eq!((s.stats.uma_rebuilds, s.stats.uma_invalidations), (5, 2));
             // The same generation again: back on the fast path.
             assert!(retire(&mut s, &a, &ca3, 1));
             let w = uma_writes(&a);
             let ca4 = publish(&mut s, &a, 1).unwrap();
             assert_eq!(ca4.uma_rec, ca3.uma_rec);
             assert_eq!(uma_writes(&a), w);
+            assert_eq!(s.stats.uma_rebuilds, 5, "the fast path rebuilds nothing");
         }
 
         #[test]

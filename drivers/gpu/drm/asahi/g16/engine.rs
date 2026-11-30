@@ -699,6 +699,9 @@ pub(crate) struct Engine {
     /// Absolute deadline (`ktime_get_ns`) for busy-state same-queue horizon micro-coalescing
     /// (0 when no batch is held).
     pub(crate) coalesce_deadline_ns: u64,
+    /// The firmware's powered flag read nonzero with nothing in flight on this boot, so it
+    /// tracks GPU power (`note_gpu_idle_if_any`).
+    pub(crate) powered_flag_proven: bool,
     /// Progress tracking of the oldest compute pipes `0..COMPUTE_PIPES` and render flights.
     pub(crate) progress_flight: [u64; sizes::COMPUTE_PIPES + 1],
     pub(crate) progress: [Option<u32>; sizes::COMPUTE_PIPES + 2],
@@ -749,6 +752,7 @@ impl Engine {
             housekeeping_owed: false,
             held_wait: false,
             coalesce_deadline_ns: 0,
+            powered_flag_proven: false,
             progress_flight: [0; sizes::COMPUTE_PIPES + 1],
             progress: [None; sizes::COMPUTE_PIPES + 2],
             stats: KBox::zeroed(GFP_KERNEL)?,
@@ -2125,18 +2129,26 @@ impl Firmware {
 
     /// Once per publication pass, before anything is posted. A firmware that powers the GPU
     /// down while idle drops the hardware allocator state of compute UMA managers left bound
-    /// under the hold; with the powered flag not showing the GPU powered, trust none of them.
-    /// The GPU powers up only for work this host publishes, so a powered GPU has not cycled
-    /// power since its last work. It powers down only after its idle delay, and every pass
-    /// first retires the flights whose receipts are visible, so with a flight still in flight
-    /// it has not powered down either. That keeps the flag read off passes with work in flight
-    /// and off every pass while no shared manager is held (render-only work).
+    /// under the hold; with the powered flag showing the GPU down, trust none of them. The GPU
+    /// powers up only for work this host publishes, so a powered GPU has not cycled power since
+    /// its last work. It powers down only after its idle delay, and every pass first retires
+    /// the flights whose receipts are visible, so with a flight still in flight it has not
+    /// powered down either. That keeps the flag read off passes with work in flight and off
+    /// every pass while no shared manager is held (render-only work).
+    ///
+    /// The flag is trusted only once it has read nonzero here, with nothing in flight: the GPU
+    /// is then idle and powered, which only a flag that tracks GPU power shows. Until then (a
+    /// flag that stays zero, or one set only while work runs) it invalidates nothing, as for a
+    /// firmware without the flag: such bindings rely on the GPU staying powered while the
+    /// firmware runs, and on the invalidation at system sleep and recovery.
     fn note_gpu_idle_if_any(&mut self) {
-        if self.engine.flights.is_empty()
-            && self.slots.compute_uma_held()
-            && self.session.may_be_powered_down()
-        {
-            self.slots.invalidate_compute_uma();
+        if !self.engine.flights.is_empty() || !self.slots.compute_uma_held() {
+            return;
+        }
+        match self.session.powered_flag() {
+            Some(true) => self.engine.powered_flag_proven = true,
+            Some(false) if self.engine.powered_flag_proven => self.slots.invalidate_compute_uma(),
+            _ => {}
         }
     }
 
