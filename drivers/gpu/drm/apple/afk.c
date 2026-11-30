@@ -99,7 +99,7 @@ static unsigned int afk_service_timeout_ms(struct apple_epic_service *service)
 static int afk_send(struct apple_dcp_afkep *ep, u64 message)
 {
 	KUNIT_STATIC_STUB_REDIRECT(afk_send, ep, message);
-	return dcp_send_message(ep->dcp, ep->endpoint, message);
+	return dcp_send_message_checked(ep->dcp, ep->endpoint, message);
 }
 
 static void afk_release_context(void *data)
@@ -1894,7 +1894,8 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		      ep->dcp->hw.firmware_compat == DCP_FIRMWARE_H17P) ||
 		     ep->dcp->v27_j714s ||
-		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 && ep->dcp->dcpext) ||
+		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		      dcp_has_external_output(ep->dcp)) ||
 		     (ep->dcp->v27_sleep_transport && !strcmp(name, "md-manager")))) {
 			/*
 			 * H17G and firmware-27 T8142 can omit EPIC identity

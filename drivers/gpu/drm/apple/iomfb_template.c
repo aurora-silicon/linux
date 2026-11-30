@@ -300,7 +300,6 @@ struct dcp_wait_cookie {
 	struct completion done;
 	u32 status;
 	bool replied;
-	bool vrr_refused;
 };
 
 static void release_wait_cookie(struct kref *ref)
@@ -542,7 +541,7 @@ static bool __maybe_unused DCP_FW_NAME(dcp_fw27_keep_panel_mode)(struct apple_dc
 
 	if (policy == 0 || !dcp->main_display || !dcp_has_panel(dcp))
 		return false;
-	return policy > 0 || READ_ONCE(dcp->nr_modes) == 1;
+	return policy > 0 || dcp_nr_timings(dcp) == 1;
 #else
 	return false;
 #endif
@@ -826,7 +825,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		dcp_release_retained_framebuffers(dcp, id);
 		dcp_drm_crtc_page_flip(dcp, now);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		if (shown && dcp->main_display && dcp_has_panel(dcp))
+		if (shown && dcp_v27_idle_cache_supported(dcp))
 			iomfb_v27_idle_cache_on_displayed(dcp);
 #endif
 	}
@@ -867,6 +866,7 @@ static void dcp_swap_complete_id(struct apple_dcp *dcp, u32 swap_id, bool shown)
 {
 	ktime_t now = dcp_is_ext26(dcp) ? ns_to_ktime(dcp->ext26_rx_ns) : ktime_get();
 	trace_iomfb_swap_complete(dcp, swap_id);
+	dcp_note_swap_complete(dcp, swap_id, shown);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (iomfb_v27_idle_cache_swap_complete(dcp, swap_id))
 		return;
@@ -2851,6 +2851,35 @@ int DCP_FW_NAME(iomfb_s2r_500)(struct apple_dcp *dcp)
 
 	return left ? 0 : -ETIMEDOUT;
 }
+
+/*
+ * The system's power state on the framebuffer: A473 with the first and the last
+ * transition flag and no result, as the firmware's own sleep sends it, 1 after
+ * the wake. The display's own power (dcp_poweron(), DPMS) sets no flag and only
+ * moves the soft power state.
+ */
+int DCP_FW_NAME(iomfb_system_power)(struct apple_dcp *dcp, bool on)
+{
+	struct DCP_FW_NAME(dcp_set_power_state_req) req =
+		dcp_power_state_req(on, DCP_POWER_TRANSITION_RESTARTABLE_SLEEP);
+	struct dcp_wait_cookie *cookie;
+	unsigned long left;
+
+	cookie = kzalloc_obj(*cookie);
+	if (!cookie)
+		return -ENOMEM;
+	cookie->status = ~0U;
+	init_completion(&cookie->done);
+	kref_init(&cookie->refcount);
+	kref_get(&cookie->refcount);
+
+	dcp_set_power_state(dcp, DCP_POWER_OOB, &req, complete_set_powerstate, cookie);
+
+	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
+	kref_put(&cookie->refcount, release_wait_cookie);
+
+	return left ? 0 : -ETIMEDOUT;
+}
 #endif
 
 static bool dcp_power_stop_confirmed(struct dcp_wait_cookie *cookie)
@@ -3226,6 +3255,19 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/*
+	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
+	 * the sleep. The display is still there, and the link work after the wake brings it
+	 * back (see dcp_t6040_ext_link_down()).
+	 */
+	if (!(*connected) && READ_ONCE(dcp->t6040_relinking)) {
+		dcp_mode_invalidate(&dcp->mode_state);
+		schedule_work(&dcp->vblank_wq);
+		return;
+	}
+	/* T6040 S2R: the display is back, which the link work waits for. */
+	if (*connected && READ_ONCE(dcp->t6040_plug_wait))
+		dcp_t6040_plug_done(dcp, true);
 	/* DCP lost a sink which is still attached, see dcp_typec_relink() */
 	if (!(*connected) && dcp_typec_relink(dcp)) {
 		dcp_mode_invalidate(&dcp->mode_state);
@@ -4134,7 +4176,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * single fixed timing it advertises, already matched above.
 	 */
 	if (dcp_has_panel(dcp) && dcp->main_display &&
-	    READ_ONCE(dcp->nr_modes) == 1 && !mode->vrr) {
+	    dcp_nr_timings(dcp) == 1 && !mode->vrr) {
 		dcp->desktop->mode_live = true;
 		return 0;
 	}
@@ -4258,20 +4300,13 @@ static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 				     void *cookie)
 {
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	struct dcp_wait_cookie *wait = cookie;
-	u32 st = out ? get_unaligned_le32(out) : ~0U;
+	if (!out || get_unaligned_le32(out)) {
+		struct dcp_wait_cookie *wait = cookie;
 
-	if (st) {
-		WRITE_ONCE(wait->vrr_refused, true);
-		if (!dcp_has_panel(dcp)) {
-			wait->status = -EOPNOTSUPP;
-			complete(&wait->done);
-			kref_put(&wait->refcount, release_wait_cookie);
-			return;
-		}
-		dev_warn_once(dcp->dev,
-			      "adaptive sync parameter refused (%#x); keeping fixed refresh\n",
-			      st);
+		wait->status = -EOPNOTSUPP;
+		complete(&wait->done);
+		kref_put(&wait->refcount, release_wait_cookie);
+		return;
 	}
 #endif
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
@@ -4404,8 +4439,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 */
 	keep_mode = dcp->v27_j714s && xchg(&dcp->v27_keep_mode, false) &&
 		    dcp->mode.color_mode_id == mode->color_mode_id &&
-		    dcp->mode.timing_mode_id == mode->timing_mode_id &&
-		    !(mode->vrr && crtc_state->vrr_enabled);
+		    dcp->mode.timing_mode_id == mode->timing_mode_id;
 	/*
 	 * Firmware 27.2: sent once the panel's video interface is open again and the firmware
 	 * has reported the panel, which it does after the open.
@@ -4463,15 +4497,13 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 	if (keep_mode) {
 		dev_info(dcp->dev, "keeping the panel's mode after the sleep\n");
-		WRITE_ONCE(cookie->vrr_refused, true);
 		complete_set_digital_out_mode(dcp, NULL, cookie);
 	} else if ((DCP_INHERIT_BOOT_MODE || DCP_FW_NAME(dcp_fw27_keep_panel_mode)(dcp)) &&
 	    !dcp_is_ext26(dcp) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
 		dev_info(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
-			 READ_ONCE(dcp->nr_modes));
-		WRITE_ONCE(cookie->vrr_refused, true);
+			 dcp_nr_timings(dcp));
 		complete_set_digital_out_mode(dcp, NULL, cookie);
 	} else
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -4560,16 +4592,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return ret;
 	}
 #endif
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if (!dcp_has_panel(dcp) && !paired && READ_ONCE(cookie->vrr_refused)) {
-		ret = (int)READ_ONCE(cookie->status);
-		kref_put(&cookie->refcount, release_wait_cookie);
-		return ret ?: -EOPNOTSUPP;
-	}
-#endif
-	dcp->vrr_enabled = mode->vrr && crtc_state->vrr_enabled &&
-			   !READ_ONCE(cookie->vrr_refused);
 	kref_put(&cookie->refcount, release_wait_cookie);
+	dcp->vrr_enabled = mode->vrr && crtc_state->vrr_enabled;
 	/* A firmware 27 pair took them on both engines (dcp_peer_finish_v27()). */
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
@@ -4623,10 +4647,14 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 {
 	struct drm_plane *plane;
 	struct drm_plane_state *new_state, *old_state;
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	struct drm_framebuffer *primary_fb = NULL;
+#endif
 	struct drm_crtc_state *crtc_state;
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
 	int plane_idx, l;
 	int has_surface = 0;
+	u32 notch_y;
 
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
 	bool update_brightness;
@@ -4679,6 +4707,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (dcp_fb_mirror(dcp, new_state->fb))
 			continue;
 		req->surf_null[l] = false;
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		if (!l)
+			primary_fb = new_state->fb;
+#endif
 		has_surface = 1;
 
 		req->swap.src_rect[l] = apple_state->src_rect;
@@ -4688,8 +4720,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.surf_ids[apl_plane->iomfb_surf] = plane->base.id;
 #endif
 
-		if (dcp->notch_height > 0)
-			req->swap.dst_rect[l].y += dcp->notch_height;
+		/* A notch-free mode is scanned out below the notch rows. */
+		notch_y = dcp_notch_offset(&crtc_state->mode,
+					   READ_ONCE(dcp->notch_panel_rows),
+					   dcp->notch_rows);
+		WRITE_ONCE(dcp->notch_scanout_y, notch_y);
+		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
 		req->surf_iova[l] = apple_state->iova;
 		req->surf[l].base = apple_state->surf;
@@ -4819,14 +4855,18 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if (dcp->main_display && dcp_has_panel(dcp)) {
-		if (req->swap.swap_enabled & BIT(0))
+	if (dcp_v27_idle_cache_supported(dcp)) {
+		if (req->swap.swap_enabled & BIT(0)) {
+			bool valid = !req->surf_null[0] &&
+				     iomfb_v27_idle_cache_fb_eligible(primary_fb);
+
 			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
 							&req->swap.src_rect[0],
 							&req->swap.dst_rect[0],
-							!req->surf_null[0]);
-		else
+							valid);
+		} else {
 			iomfb_v27_idle_cache_kick(dcp);
+		}
 	}
 #endif
 

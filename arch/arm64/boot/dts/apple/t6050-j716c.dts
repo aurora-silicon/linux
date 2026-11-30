@@ -14,6 +14,8 @@
 /dts-v1/;
 
 #define T6050_J716C
+/* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
+#include "t6050-soc-max.dtsi"
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
 #include "t6050-max.dtsi"
@@ -55,6 +57,18 @@
 			status = "disabled";
 		};
 	};
+};
+
+/*
+ * The shared T6050 inventory sits in die 0's soc node on this board (the unit-less /soc
+ * is not created here), so die 0's bus also needs the die's second MMIO window, which
+ * holds the media, JPEG and encoder blocks. Its physical base and size are those of ADT
+ * /arm-io ranges[1], mapped 1:1 like the first window. Without it their reg does not
+ * translate.
+ */
+&die0 {
+	ranges = <0x2 0x0 0x2 0x0 0x4 0x0>,
+		 <0x22 0x20000000 0x22 0x20000000 0x1 0xe0000000>;
 };
 
 /*
@@ -281,15 +295,6 @@
 	apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000 0x011c000000010000>;
 };
 
-&die0 {
-	/*
-	 * Cover both die 0's low (0x2..0x5_ffffffff) and upper media
-	 * (0x22..0x23_ffffffff) MMIO windows.
-	 */
-	ranges = <0x2 0x0 0x2 0x0 0x4 0x0>,
-		 <0x22 0x0 0x22 0x0 0x2 0x0>;
-};
-
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
 
@@ -306,49 +311,15 @@
 			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
-/*
- * Touch ID (ADT spi2/mesa), wired as on the J714s: the Mesa sensor (sensor-id
- * 0x3356) at 8 MHz on chip select 0, powered by NUB GPIO 21 (function-mesa_pwr),
- * data ready on AP GPIO 138. The controller's clock (ADT clock-ids 451) is the
- * 24 MHz reference.
- */
-&ps_nub_gpio {
-	status = "okay";
-};
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j716c.bin", "apple/msrk-j716c.bin"
+#include "t6050-touchid.dtsi"
 
-&nub_gpio0 {
-	status = "okay";
-};
-
-&ps_spi2 {
-	status = "okay";
-};
-
-&spi2 {
-	clocks = <&clkref>;
-	status = "okay";
-
-	mesa: fingerprint@0 {
-		compatible = "apple,mesa-fingerprint";
-		reg = <0>;
-		spi-max-frequency = <8000000>;
-		spi-cpol;
-		spi-cs-setup-delay-ns = <20>;
-		spi-cs-hold-delay-ns = <20>;
-		enable-gpios = <&nub_gpio0 21 GPIO_ACTIVE_HIGH>;
-		interrupt-parent = <&pinctrl_ap>;
-		interrupts = <138 IRQ_TYPE_EDGE_RISING>;
-		/* Per-device factory data from this Mac's own iBoot system container */
-		firmware-name = "apple/mesacal-j716c.bin", "apple/msrk-j716c.bin";
-	};
-};
-
-#include "t6050-j716c-isp.dtsi"
+#include "t6050-isp.dtsi"
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"
 #include "t6050-j716c-left-usb4.dtsi"
-#include "t6050-j716c-sep.dtsi"
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
@@ -360,32 +331,8 @@
  */
 #include "t6050-j714s-ane.dtsi"
 
-/*
- * Wire SPMI controller interrupts (with fault queue windows) and per-port
- * event/sleep/wake IRQs on the four USB-PD controllers so tipd uses
- * interrupt-driven handling and idle sleep instead of 500 ms polling.
- */
-&nub_spmi_a0 {
-	reg = <0x2 0x8a188000 0x0 0x4000>,
-	      <0x2 0x8a184000 0x0 0x4000>;
-	interrupt-controller;
-	#interrupt-cells = <2>;
-	interrupt-parent = <&aic>;
-	interrupts = <AIC_IRQ 0 761 IRQ_TYPE_LEVEL_HIGH>;
-};
-
-&nub_spmi_a1 {
-	reg = <0x2 0x8a1a8000 0x0 0x4000>,
-	      <0x2 0x8a1a4000 0x0 0x4000>;
-	interrupt-controller;
-	#interrupt-cells = <2>;
-	interrupt-parent = <&aic>;
-	interrupts = <AIC_IRQ 0 763 IRQ_TYPE_LEVEL_HIGH>;
-};
-
 /* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
-	compatible = "apple,t8132-sn201202x", "apple,sn201202x";
 	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
 		     <17 IRQ_TYPE_EDGE_RISING>,
 		     <19 IRQ_TYPE_EDGE_RISING>;
@@ -394,7 +341,6 @@
 };
 
 &hpm1 {
-	compatible = "apple,t8132-sn201202x", "apple,sn201202x";
 	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
 		     <43 IRQ_TYPE_EDGE_RISING>,
 		     <45 IRQ_TYPE_EDGE_RISING>;
@@ -403,7 +349,6 @@
 };
 
 &hpm2 {
-	compatible = "apple,t8132-sn201202x", "apple,sn201202x";
 	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
 		     <17 IRQ_TYPE_EDGE_RISING>,
 		     <19 IRQ_TYPE_EDGE_RISING>;
@@ -412,64 +357,11 @@
 };
 
 &hpm5 {
-	compatible = "apple,t8132-sn201202x", "apple,sn201202x";
 	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
 		     <69 IRQ_TYPE_EDGE_RISING>,
 		     <71 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
-};
-
-/*
- * The GPU's memory states by the busy share the GPU driver reports, split at
- * 160, 500 and 800 permille, with the top column matching apple_clpc_hw_t6050's
- * DCS 6 / fabric 2 floor so saturated GPU work keeps full memory bandwidth
- * while light compositor and video work drops to lower memory states.
- */
-&clpc {
-	apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 2>;
-	apple,gpu-busy-permille = <160 500 800>;
-};
-
-/*
- * The PMP (ADT pmp0): iBoot loads its firmware and the boot loader fills
- * apple,board-id, apple,dram-vendor-id, apple,pmc, apple,pmc-pmgr, and
- * apple,tunable-* from the running machine's ADT onto pmp0. The AOP's audio
- * firmware requires the PMP to bring up its LEAP power domains so the audio
- * controller reaches systemReady.
- */
-&ps_pms {
-	status = "okay";
-};
-
-&ps_pmp {
-	status = "okay";
-};
-
-&ps_pms_sram {
-	status = "okay";
-};
-
-&pmp0_dart {
-	status = "okay";
-};
-
-&pmp0_mbox {
-	status = "okay";
-};
-
-&pmp0 {
-	status = "okay";
-};
-
-&pmp0_report {
-	status = "okay";
-};
-
-&pmc {
-	/* PMP, CLPC and AP agents, once the PMP runs */
-	apple,static-voters = <0 1 3>;
-	apple,pmp = <&pmp0>;
 };
 
 /*

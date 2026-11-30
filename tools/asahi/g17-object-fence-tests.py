@@ -11,11 +11,18 @@ this is not GPU execution. Checks:
   with fence 0; one whose owner's release was consumed with an empty work list
   comes back with that witness; one a record or command may name, or that a
   retained queue record named, keeps `control_fence()`.
-- Firmware-cached families (`prefix != 0`, work states and descriptors on every
-  G17) never overrun a waiting pool fence when full: they hand out a fresh
-  unpooled/uncached object instead and count it.
-- Uncached pooled objects (`prefix == 0`) without `after_release` (M4, M5)
-  match the pool before linux#1978 (BASE) on the same random operations.
+- Every family on every GPU: a returned object is never reused before its
+  fence. A full family with only waiting entries hands out an uncached object
+  instead, and counts it. An uncached object stays mapped after its owner drops
+  it until the firmware has met `control_fence()`, and is unmapped after that
+  or at firmware stop, never earlier.
+- A context's uncached work state (and M5 scheduler page) whose address never
+  reached the firmware is unmapped at its drop: creating and closing queues
+  without submitting does not grow the deferred list, while one exposed by a
+  queue record, a command or publication still waits for its fence.
+- Without `after_release` (M4, M5) every decision, and the snapshot counts,
+  match the pool before linux#1978 (BASE) on the same random operations, with
+  BASE's reuse limited to met fences.
 - Source & recovery rules: every accessor that hands the address to the
   firmware marks it; only the clean release path of `retain_linked_work` marks
   it released; a killed context or failed VM retains its work state until
@@ -43,10 +50,23 @@ DRIVER = ROOT / 'drivers/gpu/drm/asahi'
 BASE = 'fc050503ffcd1032cd1590fb30252eb5a722a5a5'
 
 MUTATIONS = {
-    # Work states and cached objects may overrun a fence again when their family is full.
-    'overrun-work-states': ('object', 'if ready || (!room && !no_overrun) => {', 'if ready || !room => {'),
-    # Firmware-cached objects on non-after_release GPUs (M5) overrun their fence again.
-    'overrun-cached-prefix': ('object', 'let no_overrun = marked || prefix != 0;', 'let no_overrun = marked;'),
+    # A full family reuses its oldest waiting entry again.
+    'overrun-full-family': ('object', 'Some((index, _, true)) => inner.returned[index].take(),',
+                            'Some((index, _, _)) => inner.returned[index].take(),'),
+    # An uncached object is unmapped as soon as its owner drops it.
+    'unmap-uncached': ('object', '(None, Some(pool)) => pool.defer_object(object, self.exposure.take()),',
+                       '(None, Some(_)) => drop(object),'),
+    # An uncached object nobody exposed is deferred anyway (linux#2959 review: unbounded list).
+    'defer-unexposed': ('object', 'let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());',
+                        'let unexposed = false;'),
+    # Handing out the work-list head does not count as exposure.
+    'unexposed-head': ('context', '        self.exposure.expose();\n        if let Some(mark) = &self.work_mark {',
+                       '        if let Some(mark) = &self.work_mark {'),
+    # A deferred object is unmapped one control record early.
+    'reap-early': ('object', '.position(|(_, fence)| *fence <= witnessed)', '.position(|(_, fence)| *fence <= witnessed + 1)'),
+    # Firmware stop leaves deferred objects mapped.
+    'stop-keeps-deferred': ('object', '(core::mem::take(&mut inner.kept), core::mem::take(&mut inner.deferred))',
+                            '(core::mem::take(&mut inner.kept), KVec::<(KernelObject, u64)>::new())'),
     # An unseen work state keeps the strict fence.
     'unseen-strict': ('object', 'Self::UNSEEN => (RETURN_UNSEEN, 0),',
                       'Self::UNSEEN => (RETURN_UNSEEN, super::channel::control_fence()),'),
@@ -58,11 +78,41 @@ MUTATIONS = {
     # A consumed release with an empty list does not mark the work state.
     'no-release': ('context', 'mark.released(super::channel::control_witnessed());', 'let _ = mark;'),
     # A killed context with an empty list returns its cached work state to the pool.
-    'reuse-killed-work-state': ('context', 'if linked || self.kill_published() || self.status.get() != 0 {',
-                                'if linked || self.status.get() != 0 {'),
+    'reuse-killed-work-state': ('context',
+                                '            || self.kill_published()\n', ''),
+    # A stampless-drained context with an empty list returns its cached work state to the pool.
+    'reuse-stampless-drained-work-state': ('context',
+                                           '            || self.stampless_drained()\n', ''),
     # A failed VM with an empty list returns its cached work state to the pool.
-    'reuse-failed-work-state': ('context', 'if linked || self.kill_published() || self.status.get() != 0 {',
-                                'if linked || self.kill_published() {'),
+    'reuse-failed-work-state': ('context',
+                                '            || self.status.get() != 0\n', ''),
+    # Stampless render drops its WorkStateLease before completion stamps arrive.
+    'drop-stampless-work-lease': (
+        'policy-render',
+        '            front.stamps_owed_work = Some(front.packet.completion.work_state()?);\n',
+        '',
+    ),
+    # Pair-wide drain of a stampless render group fails to pin its work-state lease.
+    'drop-stampless-drain-pin': (
+        'policy-render',
+        '                if let Some(work) = &active.stamps_owed_work {\n'
+        '                    work.pin_until_stop();\n'
+        '                } else {\n'
+        '                    active.packet.context.note_stampless_drain();\n'
+        '                }\n',
+        '                active.packet.context.note_stampless_drain();\n',
+    ),
+    # WorkStates::used reads the pin mask before the live words (or the shared claims), so a slot
+    # a concurrent pin just freed counts as free and may_take lets an engine take its peer's last
+    # node (linux#3389 review).
+    'used-pin-first': ('identity', '        let live = self\n            .live\n            .iter()\n            .enumerate()\n            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)\n            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));\n        let pinned = crate::race::pinned_load(&self.pinned) & !(1u64 << STATE_COUNT);\n', '        let pinned = crate::race::pinned_load(&self.pinned) & !(1u64 << STATE_COUNT);\n        let live = self\n            .live\n            .iter()\n            .enumerate()\n            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)\n            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));\n'),
+    'used-pin-first-shared': ('identity', '            let claimed = claims.load(Ordering::Acquire);\n            return (claimed | crate::race::pinned_load(&self.pinned)).count_ones() as usize;\n', '            let pinned = crate::race::pinned_load(&self.pinned);\n            return (claims.load(Ordering::Acquire) | pinned).count_ones() as usize;\n'),
+    # WorkStates::pin forgets to record the pin bit, allowing same-context reuse after unstamped drain.
+    'same-context-reuse-pinned-slot': (
+        'identity',
+        '        self.pinned.fetch_or(mask, Ordering::AcqRel);\n',
+        '',
+    ),
     # A compute queue recycled after kill/quarantine returns its cached descriptor ring to the pool.
     'reuse-recycled-descriptor-ring': (
         'policy-runtime',
@@ -75,9 +125,8 @@ MUTATIONS = {
     # Work nodes lose their firmware-cached prefix (the linux#3170 light-submission cost).
     'uncached-nodes': ('policy-context', 'Family::WorkState,\n            2 * UAT_PGSZ,\n            UAT_PGSZ,',
                        'Family::WorkState,\n            2 * UAT_PGSZ,\n            0,'),
-    # Compute descriptors lose their firmware-cached prefix.
-    'uncached-descriptors': ('policy-compute', 'Family::Descriptor,\n            size,\n            size,',
-                             'Family::Descriptor,\n            size,\n            0,'),
+    # M5 compute descriptors are firmware-cached again (slower light compute at depth 4, linux#3389).
+    'm5-cached-descriptors': ('policy-compute', 'if alloc.uat.is_m5() { 0 } else { size }', 'size'),
     # Render queue records, which the host retargets in place, are firmware-cached again.
     'cached-queue-records': ('policy-memory', 'GRAPH_SIZE,\n            0,\n', 'GRAPH_SIZE,\n            0x8000,\n'),
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, are firmware-cached again.
@@ -127,6 +176,26 @@ def context_source(text):
     return pages, methods, node
 
 
+def identity_source(text):
+    """Extract the real WorkStates allocator, pin, older_live, used, and may_take from context/identity.rs."""
+    consts = '\n'.join(re.search(r'^pub\(super\) const ' + name + r': [^;]+;', text, re.M).group(0)
+                        for name in ['FREE', 'STATE_COUNT', 'ENGINES'])
+    may_take = block(text, 'pub(super) const fn may_take(')
+    struct = block(text, 'pub(super) struct WorkStates {')
+    impl1 = block(text, 'impl WorkStates {')
+    impl2 = block(text, 'impl WorkStates {', text.index('impl WorkStates {') + 1)
+    return hook_used('\n'.join([consts, may_take, struct, impl1, impl2]))
+
+
+def hook_used(ident):
+    """Route used()'s pin-mask loads through crate::race, which can run a scheduled pin()
+    right after the load: a concurrent pin landing between used()'s reads."""
+    start = ident.index('    pub(super) fn used(&self) -> usize {')
+    end = ident.index('\n    }\n', start) + len('\n    }\n')
+    body = ident[start:end].replace('self.pinned.load(Ordering::Acquire)', 'crate::race::pinned_load(&self.pinned)')
+    return ident[:start] + body + ident[end:]
+
+
 PRELUDE = r'''
 #![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_unsafe, unused_macros)]
 #![allow(private_interfaces, private_bounds)]
@@ -144,10 +213,12 @@ impl From<AllocError> for Error { fn from(_: AllocError) -> Error { ENOMEM } }
 pub const GFP_KERNEL: Flags = Flags;
 macro_rules! pr_err { ($($t:tt)*) => { eprintln!($($t)*) } }
 macro_rules! pr_warn { ($($t:tt)*) => { eprintln!($($t)*) } }
+macro_rules! pr_warn_once_stub { ($($t:tt)*) => { eprintln!($($t)*) } }
 macro_rules! new_mutex_stub { ($value:expr, $name:expr $(,)?) => { $crate::kernel::sync::Mutex::new($value) } }
 
 pub mod kernel {
     pub(crate) use new_mutex_stub as new_mutex;
+    pub(crate) use pr_warn_once_stub as pr_warn_once;
     pub mod sync {
         pub type Arc<T> = std::sync::Arc<T>;
         pub fn arc_new<T>(value: T, _: crate::Flags) -> core::result::Result<Arc<T>, crate::AllocError> {
@@ -200,6 +271,8 @@ pub mod mmu {
 thread_local! {
     /// Objects whose mapping was torn down, in order.
     pub static UNMAPPED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+    /// The control-ring witness when each object was unmapped, and whether the pool was stopped.
+    pub static UNMAPPED_AT: RefCell<std::collections::HashMap<u64, u64>> = RefCell::new(Default::default());
 }
 
 /// A firmware object: `id` is unique per allocation, the mapping is its address.
@@ -210,11 +283,19 @@ impl KernelObject {
     pub fn gpu_va(&self) -> u64 { self.mapping.as_ref().map_or(0, |m| m.iova) }
 }
 impl Drop for KernelObject {
-    fn drop(&mut self) { UNMAPPED.with(|u| u.borrow_mut().push(self.id)); }
+    fn drop(&mut self) {
+        UNMAPPED.with(|u| u.borrow_mut().push(self.id));
+        UNMAPPED_AT.with(|u| u.borrow_mut().insert(self.id, crate::channel::control_witnessed()));
+    }
 }
 pub fn unmapped(id: u64) -> bool { UNMAPPED.with(|u| u.borrow().contains(&id)) }
 /// Starts a scenario: objects of earlier ones, which reuse the same ids, no longer count.
-pub fn forget_unmapped() { UNMAPPED.with(|u| u.borrow_mut().clear()) }
+pub fn forget_unmapped() {
+    UNMAPPED.with(|u| u.borrow_mut().clear());
+    UNMAPPED_AT.with(|u| u.borrow_mut().clear());
+}
+/// The control-ring witness when `id` was unmapped.
+pub fn unmapped_at(id: u64) -> Option<u64> { UNMAPPED_AT.with(|u| u.borrow().get(&id).copied()) }
 
 pub struct Allocator<'a> { pub next: &'a Cell<u64> }
 impl Allocator<'_> {
@@ -225,7 +306,28 @@ impl Allocator<'_> {
     }
 }
 
-pub mod channel {
+pub mod race {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::cell::RefCell;
+    thread_local! { static AFTER: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    /// Runs `f` once, right after the next pin-mask load in `WorkStates::used`.
+    pub fn after_next_pin_load(f: impl FnOnce() + 'static) {
+        AFTER.with(|a| *a.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn pinned_load(pinned: &AtomicU64) -> u64 {
+        let value = pinned.load(Ordering::Acquire);
+        if let Some(f) = AFTER.with(|a| a.borrow_mut().take()) {
+            f();
+        }
+        value
+    }
+}
+pub mod identity {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+@IDENTITY@
+}
+mod channel {
     use core::sync::atomic::{AtomicU64, Ordering};
 @CHANNEL@
     /// Sets the published and consumed control-record counts.
@@ -373,7 +475,7 @@ pub mod base {
 
 pub mod now {
     use super::*;
-    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 @NOW@
     driver!(|after_release| Pool::new(after_release).unwrap(), |object: &PooledObject, op: &crate::Op| {
         // Without after_release there is no mark: the context's updates change nothing.
@@ -535,86 +637,112 @@ pub mod now {
         println!("return classes: unseen 0, released at its witness, exposed or retained control_fence()");
     }
 
-    /// A full cached work-state or descriptor family (`prefix > 0`) whose returned entries
-    /// all wait leaves a new one unpooled/uncached on every G17 (`after_release` true or false),
-    /// never overrunning a fence. Uncached pooled families (`prefix == 0`) still overrun without
-    /// `after_release`, matching BASE.
+    /// A full family whose returned entries all wait leaves a new object uncached instead of
+    /// reusing one, on every GPU. Its owner's drop keeps it mapped until `control_fence()`.
     pub fn full_family() {
         for after_release in [true, false] {
+            for family in [Family::WorkState, Family::Descriptor] {
+                let what = format!("{family:?}, after_release {after_release}");
+                let line = format!("cached_objects_{} ", family as usize);
+                let next = Cell::new(1);
+                let alloc = Allocator { next: &next };
+                let pool = Pool::new(after_release).unwrap();
+                let get = || match family {
+                    Family::WorkState => work_state(&pool, &alloc),
+                    _ => descriptor(&pool, &alloc),
+                };
+                crate::forget_unmapped();
+                crate::channel::set(10, 7);
+                let mut live: Vec<_> = (0..POOL_SLOTS).map(|_| get()).collect();
+                assert!(live.iter().all(|o| o.lease.is_some()));
+                for object in &live {
+                    if let Some(mark) = object.return_mark() { mark.expose(); }
+                }
+                let waiting: Vec<_> = live.drain(..POOL_SLOTS / 2).collect();
+                drop(waiting);
+                let s = snapshot(&pool);
+                assert_eq!(crate::count(&s, &line, "waiting="), 32, "{what}\n{s}");
+                assert_eq!(crate::count(&s, &line, "used="), 64, "{what}\n{s}");
+
+                // No room and no met fence: a fresh object, uncached, never an overrun.
+                let object = get();
+                let s = snapshot(&pool);
+                assert!(object.lease.is_none(), "{what}: a waiting entry was reused before its fence");
+                assert_eq!(object.id, 65, "{what}");
+                assert_eq!(crate::count(&s, &line, "overruns="), 0, "{what}\n{s}");
+                assert_eq!(crate::count(&s, &line, "uncached="), 1, "{what}\n{s}");
+                assert_eq!(crate::count(&s, &line, "returned="), 32, "{what}\n{s}");
+                assert!(object.return_mark().is_none(), "an uncached work state has no mark");
+                let (id, size) = (object.id, object.size());
+                drop(object);
+                assert!(!unmapped(id), "{what}: an uncached object was unmapped before its fence");
+                let s = snapshot(&pool);
+                assert_eq!(crate::count(&s, "uncached_objects_fenced", "waiting="), 1, "{what}\n{s}");
+                assert_eq!(crate::count(&s, "uncached_objects_fenced", "bytes="), size as u64, "{what}\n{s}");
+
+                // Still no progress: another uncached object, the first one stays mapped.
+                let second = get();
+                assert!(second.lease.is_none() && second.id == 66, "{what}");
+                assert!(!unmapped(id), "{what}: unmapped before its fence");
+                // Every record consumed but not the one after the drop: still mapped.
+                crate::channel::set(10, 10);
+                let third = get();
+                if family == Family::Descriptor && after_release {
+                    // A18 Pro descriptors wait for control_published() only: reused now.
+                    assert!(third.lease.is_some(), "{what}");
+                } else {
+                    assert!(third.lease.is_none(), "{what}");
+                }
+                drop(third);
+                assert!(!unmapped(id), "{what}: unmapped one record before its fence");
+                // The next record is consumed: the next allocation unmaps it, and reuses.
+                crate::channel::set(11, 11);
+                let reused = get();
+                assert!(reused.lease.is_some(), "{what}: a met fence is reused in a full family");
+                assert!(unmapped(id), "{what}: a met fence unmaps the uncached object");
+                assert!(crate::unmapped_at(id).unwrap() >= 11, "{what}: unmapped before its fence");
+                let s = snapshot(&pool);
+                assert_eq!(crate::count(&s, &line, "overruns="), 0, "{what}\n{s}");
+
+                // Firmware stop unmaps what still waits; later drops unmap at once.
+                let id = second.id;
+                drop(second);
+                assert!(!unmapped(id), "{what}");
+                pool.stop_after_firmware();
+                assert!(unmapped(id), "{what}: firmware stop releases deferred objects");
+                assert_eq!(crate::count(&snapshot(&pool), "uncached_objects_fenced", "waiting="), 0);
+                drop((reused, live));
+                if !after_release {
+                    assert_eq!(returns(&pool), [0, 0, 0], "work-state classes are counted on the A18 Pro only");
+                }
+            }
+
+            // An uncached object kept until stop leaves the deferred list alone.
             let next = Cell::new(1);
             let alloc = Allocator { next: &next };
             let pool = Pool::new(after_release).unwrap();
             crate::forget_unmapped();
             crate::channel::set(10, 7);
-            let mut live: Vec<_> = (0..POOL_SLOTS).map(|_| work_state(&pool, &alloc)).collect();
-            assert!(live.iter().all(|o| o.lease.is_some()));
-            for object in &live {
-                if let Some(mark) = object.return_mark() { mark.expose(); }
-            }
-            let waiting: Vec<_> = live.drain(..POOL_SLOTS / 2).collect();
-            drop(waiting);
+            let live: Vec<_> = (0..POOL_SLOTS).map(|_| descriptor(&pool, &alloc)).collect();
+            let mut kept = descriptor(&pool, &alloc);
+            let late = descriptor(&pool, &alloc);
+            assert!(kept.lease.is_none() && late.lease.is_none());
+            kept.retain_until_stop(&pool);
+            let id = kept.id;
+            drop(kept);
+            crate::channel::set(20, 20);
+            drop(descriptor(&pool, &alloc));
             let s = snapshot(&pool);
-            assert_eq!(crate::count(&s, "cached_objects_1 ", "waiting="), 32, "{s}");
-            assert_eq!(crate::count(&s, "cached_objects_1 ", "used="), 64, "{s}");
-            let object = work_state(&pool, &alloc);
-            let s = snapshot(&pool);
-            assert!(object.lease.is_none(),
-                    "a cached work state is never reused before its fence (after_release={after_release})");
-            assert_eq!(object.id, 65);
-            assert_eq!(crate::count(&s, "cached_objects_1 ", "overruns="), 0, "{s}");
-            assert_eq!(crate::count(&s, "cached_objects_1 ", "uncached="), 1, "{s}");
-            assert_eq!(crate::count(&s, "cached_objects_1 ", "returned="), 32, "{s}");
-            assert!(object.return_mark().is_none(), "an uncached work state has no mark");
-            let id = object.id;
-            drop(object);
-            assert!(unmapped(id), "an uncached object is unmapped when dropped");
-            assert_eq!(crate::count(&snapshot(&pool), "cached_objects_1 ", "returned="), 32);
-            if after_release {
-                // An entry whose fence is met is still reused when the family is full.
-                let ready = live.pop().unwrap();
-                ready.return_mark().unwrap().released(7);
-                let id = ready.id;
-                drop(ready);
-                assert_eq!(work_state(&pool, &alloc).id, id, "a met fence is reused in a full family");
-            } else {
-                assert_eq!(returns(&pool), [0, 0, 0], "work-state classes are counted on the A18 Pro only");
-                // Cached descriptors never overrun their fence either.
-                let mut desc_live: Vec<_> = (0..POOL_SLOTS).map(|_| descriptor(&pool, &alloc)).collect();
-                let desc_waiting: Vec<_> = desc_live.drain(..POOL_SLOTS / 2).collect();
-                drop(desc_waiting);
-                let fresh_desc = descriptor(&pool, &alloc);
-                let s = snapshot(&pool);
-                assert!(fresh_desc.lease.is_none(), "a cached descriptor is never reused before its fence");
-                assert_eq!(crate::count(&s, "cached_objects_0 ", "overruns="), 0, "{s}");
-                assert_eq!(crate::count(&s, "cached_objects_0 ", "uncached="), 1, "{s}");
-                // Uncached pooled objects (prefix == 0) still overrun when full without after_release.
-                let mut qs_live: Vec<_> = (0..POOL_SLOTS).map(|_| {
-                    pool.allocate(&alloc, Family::QueueState, mmu::UAT_PGSZ, 0, 0, CpuMap::WriteCombined).unwrap()
-                }).collect();
-                let qs_waiting: Vec<_> = qs_live.drain(..POOL_SLOTS / 2).collect();
-                let oldest = qs_waiting[0].id;
-                drop(qs_waiting);
-                let overrun = pool.allocate(&alloc, Family::QueueState, mmu::UAT_PGSZ, 0, 0, CpuMap::WriteCombined).unwrap();
-                assert!(overrun.lease.is_some());
-                assert_eq!(overrun.id, oldest, "uncached pooled objects still overrun when full without after_release");
-                let s = snapshot(&pool);
-                assert_eq!(crate::count(&s, "cached_objects_2 ", "overruns="), 1, "{s}");
-            }
+            assert!(!unmapped(id), "a kept object is unmapped only at stop");
+            assert_eq!(crate::count(&s, "firmware_linked_objects", "kept="), 1, "{s}");
+            pool.stop_after_firmware();
+            assert!(unmapped(id));
+            let id = late.id;
+            drop(late);
+            assert!(unmapped(id), "after firmware stop an uncached object is unmapped at once");
+            drop(live);
         }
-        // Cached descriptors on the A18 Pro never overrun in a full family either.
-        let next = Cell::new(1);
-        let alloc = Allocator { next: &next };
-        let pool = Pool::new(true).unwrap();
-        crate::channel::set(10, 7);
-        let mut live: Vec<_> = (0..POOL_SLOTS).map(|_| descriptor(&pool, &alloc)).collect();
-        let returned: Vec<_> = live.drain(..POOL_SLOTS / 2).collect();
-        drop(returned);
-        let fresh = descriptor(&pool, &alloc);
-        assert!(fresh.lease.is_none(), "a full cached descriptor family stays uncached instead of overrunning");
-        let s = snapshot(&pool);
-        assert_eq!(crate::count(&s, "cached_objects_0 ", "overruns="), 0, "{s}");
-        assert_eq!(crate::count(&s, "cached_objects_0 ", "uncached="), 1, "{s}");
-        println!("full family: firmware-cached work states and descriptors never overrun on any G17; uncached pooled unchanged");
+        println!("full family: no family reuses a waiting entry; uncached objects stay mapped until control_fence() or stop");
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -633,7 +761,17 @@ pub mod now {
         let mut expected = std::collections::HashMap::new();
         let mut classes = [0u64; 3];
         let mut uncached = 0;
+        // Uncached objects their owner dropped, with the fence they must stay mapped for.
+        let mut deferred: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        let mut reaped = 0;
         for _ in 0..steps {
+            for (id, fence) in deferred.clone() {
+                if let Some(at) = crate::unmapped_at(id) {
+                    assert!(at >= fence, "uncached object {id} unmapped at {at} before its fence {fence}");
+                    deferred.remove(&id);
+                    reaped += 1;
+                }
+            }
             let witnessed = crate::channel::control_witnessed();
             // Allocations outnumber drops below a full family and the reverse above it.
             let roll = rng.below(100);
@@ -674,7 +812,8 @@ pub mod now {
                         assert_eq!(self::fence(&pool, Family::WorkState, id), Some(fence), "{mark:?}");
                         expected.insert(id, fence);
                     } else {
-                        assert!(unmapped(id));
+                        assert!(!unmapped(id), "an uncached work state was unmapped before its fence");
+                        deferred.insert(id, published + 1);
                     }
                 }
                 55..=74 if !work.is_empty() => {
@@ -701,6 +840,9 @@ pub mod now {
                         drop(object);
                         if cached {
                             assert_eq!(fence(&pool, Family::Descriptor, id), Some(published));
+                        } else {
+                            assert!(!unmapped(id), "an uncached descriptor was unmapped before its fence");
+                            deferred.insert(id, published + 1);
                         }
                     }
                 }
@@ -712,7 +854,11 @@ pub mod now {
         assert_eq!(crate::count(&s, "cached_objects_1 ", "overruns="), 0, "{s}");
         assert_eq!(crate::count(&s, "cached_objects_1 ", "uncached="), uncached, "{s}");
         assert_eq!(returns(&pool), classes, "{s}");
-        println!("model seed {seed}: classes unseen/released/strict {classes:?}, uncached {uncached}, overruns 0");
+        assert_eq!(crate::count(&s, "uncached_objects_fenced", "waiting="), deferred.len() as u64, "{s}");
+        pool.stop_after_firmware();
+        assert!(deferred.keys().all(|&id| unmapped(id)), "firmware stop leaves deferred objects mapped");
+        println!("model seed {seed}: classes unseen/released/strict {classes:?}, uncached {uncached}, \
+                  reaped after fence {reaped}, overruns 0");
     }
 
     /// The context accessors, compiled from context.rs, against the pool above.
@@ -738,10 +884,12 @@ pub mod now {
             work: Arc<Mutex<WorkStorage>>,
             work_base: u64,
             work_mark: Option<Arc<ReturnMark>>,
+            exposure: Arc<Exposure>,
             scheduler: Arc<SchedulerStorage>,
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
             kill_published: core::sync::atomic::AtomicBool,
+            stampless_drained: core::sync::atomic::AtomicBool,
             status: Arc<VmStatus>,
             /// The work-list head the firmware left.
             head: Cell<[u64; 2]>,
@@ -749,6 +897,7 @@ pub mod now {
         impl Context {
             fn work_head(&self) -> Result<[u64; 2]> { Ok(self.head.get()) }
             fn kill_published(&self) -> bool { self.kill_published.load(Ordering::Acquire) }
+            fn stampless_drained(&self) -> bool { self.stampless_drained.load(Ordering::Acquire) }
 @METHODS@
         }
         pub struct WorkStateLease { context: Arc<Context>, word: core::sync::atomic::AtomicU32 }
@@ -758,12 +907,15 @@ pub mod now {
         }
 
         fn new_context(pool: &kernel::sync::Arc<Pool>, alloc: &Allocator<'_>) -> (Arc<Context>, u64) {
-            let object = super::work_state(pool, alloc);
+            let mut object = super::work_state(pool, alloc);
+            let exposure = Arc::new(Exposure::new());
+            object.defer_once_exposed(&exposure);
             let (id, work_base, work_mark) = (object.id, object.gpu_va(), object.return_mark());
             let context = Arc::new(Context {
-                work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark,
+                work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
                 scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease),
                 kill_published: core::sync::atomic::AtomicBool::new(false),
+                stampless_drained: core::sync::atomic::AtomicBool::new(false),
                 status: Arc::new(VmStatus::new()),
                 head: Cell::new([0, work_base + (UAT_PGSZ + 0x400) as u64]),
             });
@@ -838,6 +990,16 @@ pub mod now {
                            "a killed context's work state is kept out of reuse until stop");
                 assert!(!unmapped(killed_id));
 
+                // A stampless-drained render context with an empty list keeps its cached work state until stop.
+                let (context, stampless_id) = new_context(&pool, &alloc);
+                let _ = context.work_head_va();
+                context.stampless_drained.store(true, Ordering::Release);
+                assert!(!context.retain_linked_work(&pool));
+                drop(context);
+                assert_eq!(super::fence(&pool, Family::WorkState, stampless_id), None,
+                           "a stampless-drained context's work state is kept out of reuse until stop");
+                assert!(!unmapped(stampless_id));
+
                 // A failed VM (recovery/fault) with an empty list keeps its cached work state until stop.
                 let (context, failed_id) = new_context(&pool, &alloc);
                 let _ = context.work_head_va();
@@ -853,6 +1015,7 @@ pub mod now {
                 let next_ws = super::work_state(&pool, &alloc);
                 assert_ne!(next_ws.id, id);
                 assert_ne!(next_ws.id, killed_id);
+                assert_ne!(next_ws.id, stampless_id);
                 assert_ne!(next_ws.id, failed_id);
                 drop(next_ws);
 
@@ -862,10 +1025,150 @@ pub mod now {
             }
             println!("context: records, commands and retained records mark the work state; killed/failed/linked contexts retain until stop");
         }
+
+        /// Queues created and closed without work publish no control record, so the control
+        /// fence never moves. Once the work-state family is full of objects waiting for it,
+        /// each further context gets an uncached work state: one never exposed is unmapped at
+        /// once and the deferred list does not grow; one a record or a command exposed still
+        /// waits for the fence.
+        pub fn create_close_loop() {
+            for after_release in [true, false] {
+                let what = format!("after_release {after_release}");
+                let next = Cell::new(1);
+                let alloc = Allocator { next: &next };
+                let pool = Pool::new(after_release).unwrap();
+                crate::forget_unmapped();
+                crate::channel::set(10, 7);
+                // Fill the family with work states a queue record exposed and nothing released.
+                let exposed: Vec<_> = (0..POOL_SLOTS).map(|_| new_context(&pool, &alloc)).collect();
+                for (context, _) in &exposed {
+                    let _ = context.work_head_va();
+                }
+                drop(exposed);
+                let s = snapshot(&pool);
+                assert_eq!(crate::count(&s, "cached_objects_1 ", "waiting="), POOL_SLOTS as u64, "{what}\n{s}");
+
+                // The loop: create, compare the head (no exposure), close.
+                for round in 0..4096u64 {
+                    let (context, id) = new_context(&pool, &alloc);
+                    assert!(context.work.lock().object.lease.is_none(), "{what}: full family, uncached");
+                    assert_eq!(context.work_head_address(), context.work_base + 0x4400);
+                    drop(context);
+                    assert!(unmapped(id), "{what}: round {round}: an unexposed work state waits for a fence");
+                }
+                let s = snapshot(&pool);
+                assert_eq!(crate::count(&s, "uncached_objects_fenced", "waiting="), 0, "{what}\n{s}");
+                assert_eq!(crate::count(&s, "uncached_objects_fenced", "bytes="), 0, "{what}\n{s}");
+                assert_eq!(crate::count(&s, "uncached_objects_fenced", "unexposed_freed="), 4096, "{what}\n{s}");
+                assert_eq!(pool.inner.lock().deferred_reserved, 0, "{what}: no reservation is left behind");
+
+                // A queue record names the head: it waits for the fence like any uncached object.
+                let (context, id) = new_context(&pool, &alloc);
+                let _ = context.work_head_va();
+                drop(context);
+                assert!(!unmapped(id), "{what}: an exposed uncached work state was unmapped before its fence");
+                // A command names a node of another: the same.
+                let (context, node_id) = new_context(&pool, &alloc);
+                let lease = WorkStateLease { context: context.clone(), word: 5.into() };
+                let _ = lease.node_va().unwrap();
+                drop((lease, context));
+                assert!(!unmapped(node_id), "{what}: a command's uncached work state was unmapped early");
+                let s = snapshot(&pool);
+                assert_eq!(crate::count(&s, "uncached_objects_fenced", "waiting="), 2, "{what}\n{s}");
+                // The fence is met: the next allocation unmaps both.
+                crate::channel::set(11, 11);
+                drop(new_context(&pool, &alloc));
+                assert!(unmapped(id) && unmapped(node_id), "{what}: unmapped once the fence is met");
+                assert_eq!(crate::count(&snapshot(&pool), "uncached_objects_fenced", "waiting="), 0);
+            }
+            println!("context: 4096 queue create/close cycles without work leave no deferred object; exposed ones wait for the fence");
+        }
     }
 }
 
+/// A pin that lands between used()'s reads must not make its slot count as free: with
+/// one free slot and the requesting engine already holding a node, may_take must still
+/// refuse that engine the last node (the peer's), on a private and a shared context.
+fn work_states_used_sees_concurrent_pin() {
+    use crate::identity::{WorkStates, STATE_COUNT};
+    for shared in [false, true] {
+        let claims = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let states: &'static WorkStates =
+            Box::leak(Box::new(if shared { WorkStates::shared(claims) } else { WorkStates::new() }));
+        // Engine 0 holds its node and the fillers; engine 1 holds only the node it is about
+        // to pin. All slots but one are taken, so exactly one slot is free.
+        let mine = states.allocate(0).expect("engine 0 node");
+        let peer = states.allocate(1).expect("engine 1 node");
+        let mut rest = Vec::new();
+        for _ in 0..(STATE_COUNT - 3) {
+            rest.push(states.allocate(0).expect("filler"));
+        }
+        assert_eq!(states.used(), STATE_COUNT - 1, "one slot free (shared={shared})");
+        crate::race::after_next_pin_load(move || assert!(states.pin(peer, 1), "concurrent pin"));
+        assert!(states.allocate(0).is_none(),
+                "engine 0 must not take the last free node while holding one, even when a pin lands mid-count (shared={shared})");
+        assert_eq!(states.used(), STATE_COUNT - 1, "the pinned slot stays used (shared={shared})");
+        assert!(states.allocate(1).is_some(), "the peer can still take the last node (shared={shared})");
+        let _ = (mine, rest);
+    }
+    println!("WorkStates used(): a pin between its reads keeps the slot counted, so may_take still reserves the peer's node");
+}
+
+fn work_states_pin_prevents_same_context_reuse() {
+    use crate::identity::{WorkStates, STATE_COUNT};
+    let states = WorkStates::new();
+    let drained = states.allocate(0).expect("initial render slot");
+    let drained_slot = drained & 63;
+    let newer = states.allocate(0).expect("newer slot");
+    assert_eq!(states.older_live(newer), Some(drained));
+    assert!(states.pin(drained, 0), "pinning a live slot succeeds once");
+    assert!(!states.pin(drained, 0), "double pin is a no-op");
+    assert_eq!(states.older_live(newer), None, "pinned slot must not stall older_live");
+    assert_eq!(states.used(), 2, "pinned slot stays counted in used()");
+    assert!(states.release(newer, 0));
+    assert_eq!(states.used(), 1);
+    for _ in 0..(STATE_COUNT * 4) {
+        let w = states.allocate(0).expect("same-context submission");
+        assert_ne!(w & 63, drained_slot, "same-context submission re-acquired pinned slot");
+        assert!(states.release(w, 0));
+    }
+    for _ in 1..(STATE_COUNT - 2) {
+        let w = states.allocate(0).expect("slot to pin");
+        assert!(states.pin(w, 0));
+    }
+    let r = states.allocate(0).expect("render takes 1 of 2 remaining");
+    let c = states.allocate(1).expect("compute takes last remaining");
+    assert!(states.release(r, 0));
+    assert!(states.release(c, 1));
+    for _ in 0..2 {
+        let w = states.allocate(0).expect("final slot to pin");
+        assert!(states.pin(w, 0));
+    }
+    assert!(states.exhausted(), "all 63 slots pinned must report exhausted()");
+    assert!(states.allocate(0).is_none());
+    assert!(states.allocate(1).is_none());
+    let claims = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ctx_a = WorkStates::shared(claims.clone());
+    let ctx_b = WorkStates::shared(claims.clone());
+    let wa = ctx_a.allocate(0).expect("shared ctx_a slot");
+    let sa = wa & 63;
+    assert!(ctx_a.pin(wa, 0));
+    assert_eq!(claims.load(std::sync::atomic::Ordering::Acquire) & (1u64 << sa), 0,
+               "pinned slot releases shared work-key claim for sibling context");
+    assert_eq!(ctx_a.used(), 1, "pinning context still accounts for its pinned slot");
+    for _ in 0..(STATE_COUNT * 2) {
+        let w = ctx_a.allocate(0).expect("shared ctx_a retry");
+        assert_ne!(w & 63, sa, "shared context re-acquired its own pinned slot");
+        assert!(ctx_a.release(w, 0));
+    }
+    let wb = ctx_b.allocate(0).expect("sibling ctx_b slot");
+    assert!(ctx_b.release(wb, 0));
+    println!("same-context WorkStates pin: pinned slot never re-acquired, older_live unblocked, exhaustion clean");
+}
+
 fn main() {
+    work_states_pin_prevents_same_context_reuse();
+    work_states_used_sees_concurrent_pin();
     now::uncached_pooled();
     now::return_classes();
     now::full_family();
@@ -879,13 +1182,15 @@ fn main() {
         uncached += trace.iter().filter(|line| line.ends_with("cached=false")).count();
         overruns += count(trace.last().unwrap(), "cached_objects_fenced", "overruns=");
     }
-    assert!(uncached > 0 && overruns > 0, "the traces must fill families");
+    assert!(uncached > 0, "the traces must fill families");
+    assert_eq!(overruns, 0, "a reuse before its fence");
     println!("differential: without after_release, 24 random traces match the pool before linux#1978 \
-              ({allocations} allocations, {uncached} uncached, {overruns} overruns)");
+              with reuse limited to met fences ({allocations} allocations, {uncached} uncached, 0 overruns)");
     for seed in 1..=24u64 {
         now::model(seed.wrapping_mul(0x2545_f491_4f6c_dd1d), 6000);
     }
     now::context::accessors();
+    now::context::create_close_loop();
 }
 '''
 
@@ -907,7 +1212,7 @@ def source_rules(context, observation, tree):
     assert 'fw::WorkNode::new(self.object.gpu_va() + counter as u64, word)' in context
     # A release is marked only where retain_linked_work found a clean, unkilled, empty-list context.
     linked = block(context, '    pub(crate) fn retain_linked_work(')
-    assert re.search(r'if linked \|\| self\.kill_published\(\) \|\| self\.status\.get\(\) != 0 \{\n'
+    assert re.search(r'if linked\s+\|\| self\.kill_published\(\)\s+\|\| self\.stampless_drained\(\)\s+\|\| self\.status\.get\(\) != 0\s+\{\n'
                      r'\s+self\.work\.lock\(\)\.object\.retain_until_stop\(pool\);\n'
                      r'\s+\} else if let Some\(mark\) = &self\.work_mark \{\n'
                      r'\s+mark\.released\(super::channel::control_witnessed\(\)\);', linked), linked
@@ -923,11 +1228,21 @@ def source_rules(context, observation, tree):
         assert ('== [0, ' in line or '!= [0, ' in line or line.startswith('must_retain(')
                 or line == 'self.work_head_address()'), (name, line)
     assert len(users) == 4, users
+    # Whatever may hand an address of the context's pages to the firmware exposes them: the
+    # work storage's accessors (above), the scheduler page's only address reader, publication.
+    assert context.count('scheduler.gpu_va()') == 1, context.count('scheduler.gpu_va()')
+    assert 'self.exposure.expose();' in block(context, '    pub(crate) fn scheduler_va(')
+    assert 'self.exposure.expose();' in block(context, '    fn expose_work(')
+    assert 'self.exposure.expose();' in block(context, '    pub(crate) fn mark_published(')
+    assert context.count('object.defer_once_exposed(&exposure);') == 2
+    for path in sorted(tree.rglob('*.rs')):
+        text = path.read_text()
+        assert not re.search(r'scheduler_owner\(\)[^;]*gpu_va', text), path
     assert 'job_list_empty: head == [0, memory.context.work_head_address()],' in observation
     print('source: records and commands mark the work state; only a consumed empty-list release releases it')
 
 
-def cache_policy(context, compute, memory, runtime):
+def cache_policy(context, compute, memory, runtime, render):
     """The firmware-cached prefix and recovery retention policy each pooled G17 object family gets."""
     failures = []
 
@@ -940,8 +1255,9 @@ def cache_policy(context, compute, memory, runtime):
          'work nodes: node page cached')
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, stay uncached.
     need(context, r'Family::Scheduler,\s*UAT_PGSZ,\s*0,', 'M5 scheduler pages uncached')
-    # Compute descriptors: cached on every G17.
-    need(compute, r'Family::Descriptor,\s*size,\s*size,', 'compute descriptors cached')
+    # Compute descriptors: uncached on M5, cached on G17P.
+    need(compute, r'Family::Descriptor,\s*size,\s*if alloc\.uat\.is_m5\(\) \{ 0 \} else \{ size \},',
+         'compute descriptors: M5 uncached, G17P cached')
     # A compute queue recycled after kill or quarantine retains its descriptor ring until stop.
     need(compute, r'pub\(crate\) fn retain_ring_until_stop\(&mut self, pool: &Arc<Pool>\) \{\s*'
          r'if let Some\(ring\) = self\.graph\.ring\.as_mut\(\) \{\s*'
@@ -955,6 +1271,24 @@ def cache_policy(context, compute, memory, runtime):
         failures.append('compute graph not pooled')
     # Render queue records, retargeted and bound to work slots in place, stay uncached.
     need(memory, r'Family::QueueState,\s*GRAPH_SIZE,\s*0,\s*prot,', 'render queue records uncached')
+    # Stampless render retains its WorkStateLease until post-maintenance stamps arrive,
+    # and every unstamped drain path pins the slot via pin_until_stop() (same-context + cross-context).
+    need(render, r'if stampless \{[^}]*front\.stamps_owed_work = Some\(front\.packet\.completion\.work_state\(\)\?\);[^}]*\}\s*defer\(Deferred::Retired\(',
+         'stampless render retains WorkStateLease across stamps_owed')
+    need(render, r'if active\.stamps_owed \{\s*if let Some\(work\) = &active\.stamps_owed_work \{\s*work\.pin_until_stop\(\);',
+         'stampless render drain pins WorkStateLease until stop')
+    need(render, r'fn fail_dropped\([\s\S]*?work\.pin_until_stop\(\);',
+         'fail_dropped pins WorkStateLease until stop')
+    need(render, r'fn settle_interrupted_front\([\s\S]*?work\.pin_until_stop\(\);',
+         'settle_interrupted_front pins WorkStateLease until stop')
+    need(render, r'fn fail_after_observation\([\s\S]*?work\.pin_until_stop\(\);',
+         'fail_after_observation pins WorkStateLease until stop')
+    need(context, r'pub\(crate\) fn pin_until_stop\(&self\) \{\s*self\.pinned\.store\(true, Ordering::Release\);\s*self\.context\.note_stampless_drain\(\);\s*\}',
+         'WorkStateLease::pin_until_stop sets pinned and stampless_drained')
+    need(context, r'if self\.pinned\.load\(Ordering::Acquire\) \{\s*self\.context\.pin_state\(word, engine\);',
+         'WorkStateLease::drop pins slot on unstamped drain')
+    need(context, r'if self\.context\.states\.exhausted\(\) \{\s*return Err\(EIO\);\s*\}',
+         'WorkStateLease::acquire fails cleanly when all slots are pinned')
     return failures
 
 
@@ -967,39 +1301,46 @@ def main():
     ctx = (DRIVER / 'g17/context.rs').read_text()
     chan = (DRIVER / 'g17/channel.rs').read_text()
     observation = (DRIVER / 'g17/queue/render/observation.rs').read_text()
-    base = subprocess.run(['git', '-C', str(ROOT), 'show', f'{BASE}:drivers/gpu/drm/asahi/g17/object.rs'],
+    base_text = subprocess.run(['git', '-C', str(ROOT), 'show', f'{BASE}:drivers/gpu/drm/asahi/g17/object.rs'],
                           check=True, capture_output=True, text=True).stdout
+    # BASE's decisions with reuse limited to met fences: a full family never overruns.
+    base = replace(base_text, 'Some((index, _, ready)) if ready || !room => {', 'Some((index, _, ready)) if ready => {')
     source_rules(ctx, observation, DRIVER)
 
     policy = {'context': ctx, 'compute': (DRIVER / 'g17/queue/compute.rs').read_text(),
               'memory': (DRIVER / 'g17/queue/render/memory.rs').read_text(),
-              'runtime': (DRIVER / 'g17/runtime.rs').read_text()}
+              'runtime': (DRIVER / 'g17/runtime.rs').read_text(),
+              'render': (DRIVER / 'g17/queue/render.rs').read_text()}
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         where, old, new = MUTATIONS[args.mutation]
         policy[where[len('policy-'):]] = replace(policy[where[len('policy-'):]], old, new)
-    failures = cache_policy(policy['context'], policy['compute'], policy['memory'], policy['runtime'])
+    failures = cache_policy(policy['context'], policy['compute'], policy['memory'],
+                            policy['runtime'], policy['render'])
     for failure in failures:
         print(f'FAIL line 0: cache policy: {failure}')
     if failures:
         return 1
-    print('cache policy: in-place rewritten records uncached everywhere; work nodes and compute descriptors '
-          'cached on every G17')
+    print('cache policy: in-place rewritten records uncached everywhere; work nodes cached on every G17; '
+          'compute descriptors cached on G17P only')
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         return 0
 
     now = pool_source(obj)
     pages, methods, node = context_source(ctx)
+    ident = identity_source((DRIVER / 'g17/context/identity.rs').read_text())
     if args.mutation:
         where, old, new = MUTATIONS[args.mutation]
         if where == 'object':
             now = replace(now, old, new)
+        elif where == 'identity':
+            ident = replace(ident, old, new)
         else:
             methods, node = (replace(methods, old, new), node) if old in methods else (methods, replace(node, old, new))
     channel = '\n'.join(re.search(r'(?ms)^(?:///[^\n]*\n)*static ' + name + r': AtomicU64 = AtomicU64::new\(0\);', chan).group(0)
                         for name in ['CONTROL_PUBLISHED', 'CONTROL_CONSUMED'])
     channel += '\n' + '\n'.join(block(chan, 'pub(crate) fn ' + name + '()')
                                 for name in ['control_fence', 'control_published', 'control_witnessed'])
-    code = (PRELUDE.replace('@CHANNEL@', channel).replace('@BASE@', pool_source(base)).replace('@NOW@', now)
+    code = (PRELUDE.replace('@CHANNEL@', channel).replace('@IDENTITY@', ident).replace('@BASE@', pool_source(base)).replace('@NOW@', now)
             .replace('@PAGES@', pages).replace('@METHODS@', methods).replace('@NODE@', node))
 
     with tempfile.TemporaryDirectory() as work:

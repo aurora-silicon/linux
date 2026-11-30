@@ -10,6 +10,7 @@
 #include <media/v4l2-h264.h>
 
 #include "avd.h"
+#include "avd-h264-params.h"
 #include "avd-h264-parse.h"
 
 struct avd_slice_data_case {
@@ -310,6 +311,92 @@ static void avd_scaling_flat_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd_h264_scaling_is_flat(&pps, m));
 	m->scaling_list_4x4[5][15] = 6;
 	KUNIT_EXPECT_FALSE(test, avd_h264_scaling_is_flat(&pps, m));
+}
+
+struct avd_slice_start_case {
+	const char *desc;
+	u32 width_mbs;
+	u32 height_map_units;
+	u32 sps_flags;
+	u32 decode_flags;
+	u32 first_mb;
+	bool in_picture;
+};
+
+#define AVD_TEST_FRAME	V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY
+#define AVD_TEST_MBAFF	V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD
+#define AVD_TEST_FIELD	V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC
+
+static const struct avd_slice_start_case avd_slice_start_cases[] = {
+	{ "64x64, first macroblock", 4, 4, AVD_TEST_FRAME, 0, 0, true },
+	{ "64x64, last macroblock", 4, 4, AVD_TEST_FRAME, 0, 15, true },
+	{ "64x64, PicSizeInMbs", 4, 4, AVD_TEST_FRAME, 0, 16 },
+	{ "64x64, macroblock 16383", 4, 4, AVD_TEST_FRAME, 0, 16383 },
+	{ "64x64, U32_MAX", 4, 4, AVD_TEST_FRAME, 0, U32_MAX },
+	{ "1920x1088, last macroblock", 120, 68, AVD_TEST_FRAME, 0, 8159, true },
+	{ "1920x1088, PicSizeInMbs", 120, 68, AVD_TEST_FRAME, 0, 8160 },
+	{ "4096x4096, last macroblock", 256, 256, AVD_TEST_FRAME, 0, 65535, true },
+	{ "4096x4096, PicSizeInMbs", 256, 256, AVD_TEST_FRAME, 0, 65536 },
+	/* PicSizeInMbs is 2^32 here: no 32-bit wrap to zero */
+	{ "largest SPS size, U32_MAX", U16_MAX + 1, U16_MAX + 1, AVD_TEST_FRAME,
+	  0, U32_MAX, true },
+	{ "interlaced frame, last macroblock", 4, 4, 0, 0, 31, true },
+	{ "interlaced frame, PicSizeInMbs", 4, 4, 0, 0, 32 },
+	{ "field, last macroblock", 4, 4, 0, AVD_TEST_FIELD, 15, true },
+	{ "field, PicSizeInMbs", 4, 4, 0, AVD_TEST_FIELD, 16 },
+	{ "MBAFF frame, last pair", 4, 4, AVD_TEST_MBAFF, 0, 15, true },
+	{ "MBAFF frame, half PicSizeInMbs", 4, 4, AVD_TEST_MBAFF, 0, 16 },
+	{ "MBAFF SPS, field", 4, 4, AVD_TEST_MBAFF, AVD_TEST_FIELD, 15, true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_slice_start, avd_slice_start_cases, desc);
+
+/* H.264 7.4.3: a slice starts inside its picture. */
+static void avd_slice_start_test(struct kunit *test)
+{
+	const struct avd_slice_start_case *c = test->param_value;
+	struct v4l2_ctrl_h264_sps sps = {
+		.pic_width_in_mbs_minus1 = c->width_mbs - 1,
+		.pic_height_in_map_units_minus1 = c->height_map_units - 1,
+		.flags = c->sps_flags,
+	};
+	struct v4l2_ctrl_h264_decode_params decode = { .flags = c->decode_flags };
+	struct avd_h264_pic_size pic = avd_h264_pic_size(&sps, &decode);
+
+	KUNIT_EXPECT_EQ(test, avd_h264_slice_in_picture(&pic, &sps, &decode,
+							 c->first_mb),
+			c->in_picture);
+}
+
+/* A held picture's later slices keep the size its first slice set. */
+static void avd_slice_pic_size_test(struct kunit *test)
+{
+	struct v4l2_ctrl_h264_sps sps = {
+		.pic_width_in_mbs_minus1 = 3,
+		.pic_height_in_map_units_minus1 = 3,
+		.flags = V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY,
+	};
+	struct v4l2_ctrl_h264_decode_params decode = {};
+	struct avd_h264_pic_size first = avd_h264_pic_size(&sps, &decode);
+	struct avd_h264_pic_size pic;
+
+	KUNIT_EXPECT_EQ(test, first.width_mbs, 4U);
+	KUNIT_EXPECT_EQ(test, first.mbs, 16ULL);
+	pic = avd_h264_pic_size(&sps, &decode);
+	KUNIT_EXPECT_TRUE(test, avd_h264_same_pic_size(&first, &pic));
+
+	/* As many macroblocks in another shape */
+	sps.pic_width_in_mbs_minus1 = 1;
+	sps.pic_height_in_map_units_minus1 = 7;
+	pic = avd_h264_pic_size(&sps, &decode);
+	KUNIT_EXPECT_EQ(test, pic.mbs, 16ULL);
+	KUNIT_EXPECT_FALSE(test, avd_h264_same_pic_size(&first, &pic));
+
+	/* A taller picture of the same width */
+	sps.pic_width_in_mbs_minus1 = 3;
+	sps.pic_height_in_map_units_minus1 = 255;
+	pic = avd_h264_pic_size(&sps, &decode);
+	KUNIT_EXPECT_FALSE(test, avd_h264_same_pic_size(&first, &pic));
 }
 
 /* Simple bit writer for synthesizing H.264 slice header bitstreams in tests. */
@@ -1379,6 +1466,163 @@ static void avd_slice_hdr_real_annexb_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bit_off, 0);
 }
 
+static void avd_frame_mode_framing_test(struct kunit *test)
+{
+	/* Real libx264 CABAC IDR slice, unprefixed (7.3.1 NALU) and Annex-B. */
+	static const u8 raw_idr[] = {
+		0x65, 0x88, 0x84, 0x00, 0x87, 0x69, 0xd7, 0xdc, 0x00, 0x00,
+	};
+	static const u8 annexb_two_slice[] = {
+		0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x08, 0x7c, 0x42, 0x22, 0xb0,
+		0x00, 0x00, 0x01, 0x65, 0x12, 0x22, 0x10, 0x77, 0xf1, 0xff, 0x87,
+	};
+	static const u8 raw_with_embedded_sc[] = {
+		0x65, 0x88, 0x84, 0x00, 0x00, 0x01, 0x65, 0x12,
+	};
+	static const u8 bad_raw_hdrs[] = {
+		0x00, 0x06, 0x09, 0x67, 0x68, 0x22, 0x23, 0x24, 0x2e, 0x34, 0xe5,
+	};
+	static const u8 one_byte[] = { 0x65 };
+	static const u8 trunc_zeros[] = { 0x00, 0x00 };
+	struct avd_parse_test_ctx *t = avd_parse_test_alloc(test);
+	struct avd_h264_nalu nalu;
+	u32 cursor, data_off;
+	u8 bit_off;
+
+	/* Mode / start-code pairing matrix */
+	KUNIT_EXPECT_TRUE(test,
+			  avd_h264_mode_supported(V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
+						  V4L2_STATELESS_H264_START_CODE_NONE));
+	KUNIT_EXPECT_FALSE(test,
+			   avd_h264_mode_supported(V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
+						   V4L2_STATELESS_H264_START_CODE_ANNEX_B));
+	KUNIT_EXPECT_TRUE(test,
+			  avd_h264_mode_supported(V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
+						  V4L2_STATELESS_H264_START_CODE_ANNEX_B));
+	KUNIT_EXPECT_TRUE(test,
+			  avd_h264_mode_supported(V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
+						  V4L2_STATELESS_H264_START_CODE_NONE));
+	KUNIT_EXPECT_FALSE(test,
+			   avd_h264_mode_supported(-1, V4L2_STATELESS_H264_START_CODE_NONE));
+	KUNIT_EXPECT_FALSE(test,
+			   avd_h264_mode_supported(V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED, 2));
+
+	/* FRAME_BASED + START_CODE_ANNEX_B: accepts Annex-B, rejects raw NALU */
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(annexb_two_slice, sizeof(annexb_two_slice),
+						 V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+						 &cursor, &nalu),
+			1);
+	KUNIT_EXPECT_EQ(test, nalu.nal_unit_type, 5);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(annexb_two_slice, sizeof(annexb_two_slice),
+						 V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+						 &cursor, &nalu),
+			1);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(annexb_two_slice, sizeof(annexb_two_slice),
+						 V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+						 &cursor, &nalu),
+			0);
+
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(raw_idr, sizeof(raw_idr),
+						 V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+						 &cursor, &nalu),
+			-EINVAL);
+
+	/* FRAME_BASED + START_CODE_NONE: accepts unprefixed 7.3.1 VCL slice NALU */
+	t->sps.chroma_format_idc = 1;
+	t->sps.pic_order_cnt_type = 0;
+	t->pps.num_ref_idx_l0_default_active_minus1 = 1;
+	t->pps.flags = V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE |
+		       V4L2_H264_PPS_FLAG_WEIGHTED_PRED |
+		       V4L2_H264_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT;
+
+	cursor = 0;
+	KUNIT_ASSERT_EQ(test,
+			avd_h264_next_frame_nalu(raw_idr, sizeof(raw_idr),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			1);
+	KUNIT_EXPECT_EQ(test, nalu.off, 0);
+	KUNIT_EXPECT_EQ(test, nalu.len, sizeof(raw_idr) - 2);
+	KUNIT_EXPECT_EQ(test, nalu.nal_unit_type, 5);
+	KUNIT_EXPECT_EQ(test, nalu.nal_ref_idc, 3);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(raw_idr, sizeof(raw_idr),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			avd_h264_parse_slice_header(raw_idr + nalu.off, nalu.len,
+						    nalu.nal_ref_idc, nalu.nal_unit_type,
+						    &t->sps, &t->pps, &t->decode,
+						    0, NULL, NULL, NULL,
+						    &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			0);
+	KUNIT_EXPECT_EQ(test, t->sl.slice_type, V4L2_H264_SLICE_TYPE_I);
+	KUNIT_EXPECT_EQ(test, t->sl.slice_qp_delta, 8);
+	KUNIT_EXPECT_EQ(test, data_off, 5);
+	KUNIT_EXPECT_EQ(test, bit_off, 0);
+
+	/* FRAME_BASED + START_CODE_NONE: Chromium Annex-B compatibility path */
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(annexb_two_slice, sizeof(annexb_two_slice),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			1);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(annexb_two_slice, sizeof(annexb_two_slice),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			1);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(annexb_two_slice, sizeof(annexb_two_slice),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			0);
+
+	/* Error paths for FRAME_BASED + START_CODE_NONE and invalid start_code */
+	for (unsigned int i = 0; i < ARRAY_SIZE(bad_raw_hdrs); i++) {
+		u8 buf[] = { bad_raw_hdrs[i], 0x88, 0x84 };
+
+		cursor = 0;
+		KUNIT_EXPECT_EQ(test,
+				avd_h264_next_frame_nalu(buf, sizeof(buf),
+							 V4L2_STATELESS_H264_START_CODE_NONE,
+							 &cursor, &nalu),
+				-EINVAL);
+	}
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(one_byte, sizeof(one_byte),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			-EINVAL);
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(trunc_zeros, sizeof(trunc_zeros),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			-EINVAL);
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(raw_with_embedded_sc, sizeof(raw_with_embedded_sc),
+						 V4L2_STATELESS_H264_START_CODE_NONE,
+						 &cursor, &nalu),
+			-EINVAL);
+	cursor = 0;
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_next_frame_nalu(raw_idr, sizeof(raw_idr), 2,
+						 &cursor, &nalu),
+			-EINVAL);
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1387,7 +1631,10 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_sps_fmt_init_test),
 	KUNIT_CASE(avd_sps_range_test),
 	KUNIT_CASE(avd_start_slices_test),
+	KUNIT_CASE_PARAM(avd_slice_start_test, avd_slice_start_gen_params),
+	KUNIT_CASE(avd_slice_pic_size_test),
 	KUNIT_CASE(avd_annexb_scanner_test),
+	KUNIT_CASE(avd_frame_mode_framing_test),
 	KUNIT_CASE(avd_bitreader_epb_test),
 	KUNIT_CASE(avd_slice_hdr_epb_boundary_test),
 	KUNIT_CASE(avd_slice_hdr_fields_test),

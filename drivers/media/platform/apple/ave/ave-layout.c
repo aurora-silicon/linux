@@ -1001,15 +1001,19 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T8142_26A428)
 		return &ave_layout_26a428;
 	/*
-	 * T6050 builds 26B123 and 26C5035 speak the same 26A428 command layout:
-	 * H.264 and HEVC encode with 26B123 on J716c and 26C5035 on J714s.
+	 * T6050 builds 26B123, 26B8125, and 26C5035 speak the same 26A428
+	 * command layout: H.264 and HEVC encode with 26B123 on J716c and
+	 * 26C5035 on J714s.
 	 */
 	if (crc == AVE_FW_TEXT_CRC_T6050_26B123 ||
-	    crc == AVE_FW_TEXT_CRC_T6050_26C5035)
+	    crc == AVE_FW_TEXT_CRC_T6050_26C5035 ||
+	    crc == AVE_FW_TEXT_CRC_T6050_26B8125)
 		return &ave_layout_26a428;
 	if (crc == AVE_FW_TEXT_CRC_T8132_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6041_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8122_26B123 ||
-	    crc == AVE_FW_TEXT_CRC_T8112_26B123)
+	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8103_26B123)
 		return &ave_layout_26b123;
 	/*
 	 * The M5's macOS 27.2 build (9013.55.1), between 26A428 and the 27.3
