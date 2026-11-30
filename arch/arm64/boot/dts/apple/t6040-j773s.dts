@@ -191,6 +191,11 @@
 	status = "okay";
 };
 
+/* Mac mini desktop has no battery. */
+&battery_monitor {
+	status = "disabled";
+};
+
 &pinctrl {
 	status = "okay";
 
@@ -915,3 +920,7 @@
  * driver. The SEP stays off: its driver only runs on boards whose Touch ID
  * wiring was read.
  */
+
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
+};

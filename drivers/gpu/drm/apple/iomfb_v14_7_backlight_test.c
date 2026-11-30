@@ -343,6 +343,8 @@ static struct v14_bl_fixture v14_bl_fixture(struct kunit *test,
 	f.v14->dcp = f.dcp;
 	f.v14->started = true;
 	mutex_init(&f.v14->lock);
+	/* As at bind: the session's link, with no RTKit behind it. */
+	dcp_v14_link_init(&f.v14->link, dev, NULL);
 	INIT_DELAYED_WORK(&f.v14->backlight_work, dcp_v14_backlight_work);
 	spin_lock_init(&f.v14->bl_gate_lock);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v14_bl_fixture_stop, f.v14), 0);
