@@ -191,17 +191,6 @@ static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
  * get_color_remap_mode A477), and set_create_DFB and vi_set_temperature_hint
  * up by one. The UPPipe A0xx and A1xx IDs are unchanged. The firmware rejects
  * an unknown tag with a panic ("link_rpc_lookup callback not found").
- * dfb_ready_query is A385, one above its 27.0 ID: the 27.3 trace sends it
- * there, and the J813's DCP answers it at A385 on 27.2.
- *
- * A static read of the T6050 public 27.2.1 restore image confirms the
- * framebuffer and DCP method layout and the v27 swap shapes (0xff4 request,
- * 0x6e0 response). The pbl fence-notify and swap-complete methods and the
- * trace-source swap-wait parameter are new in 27.3. The kernelcache does not
- * confirm the tags that firmware registers.
- *
- * The 27.3 pbl fence-notify row has no 27.2 method. The 27.2 image has no
- * MemDescRelay thunk symbol, so that row remains based on its offset.
  */
 static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	IOMFB_METHOD("A000", dcpep_late_init_signal),
@@ -269,16 +258,11 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 };
 
 /*
- * Firmware 27.3 (macOS 27.3, DCP image mBoot-20457.60.65). Each ID is the tag
- * IOMobileFramebufferAP or UnifiedPipeline2 loads before the call in the 27.3
- * kernelcache. It is 27.2's table with eight IDs one higher, from 27.2's A525
- * on (set_display_refresh_properties A526, flush_supports_power A529,
- * abort_swaps_dcp A530, register_dfb_surface A534, set_power_state A535,
- * pipe_query_474 A536, pipe_set_476 A538, pipe_query_478 A540). A516
- * first_client_open and A464/A465 pipe_cfg were placed by the +50 rule and by
- * their request sizes. dfb_ready_query has no entry, as in the 27.2 table:
- * a 27.3 macOS trace shows A385 and a boot sent A384 without a crash, but
- * neither is shown to be that call, so boot_5() skips it.
+ * Firmware 27.3 (macOS 27.3). It is 27.2's table with eight IDs one higher,
+ * from 27.2's A525 on (set_display_refresh_properties A526,
+ * flush_supports_power A529, abort_swaps_dcp A530, register_dfb_surface A534,
+ * set_power_state A535, pipe_query_474 A536, pipe_set_476 A538,
+ * pipe_query_478 A540). dfb_ready_query has no entry, as in the 27.2 table.
  */
 static const struct dcp_method_entry dcp_methods_27_3[dcpep_num_methods] = {
 	IOMFB_METHOD("A000", dcpep_late_init_signal),
