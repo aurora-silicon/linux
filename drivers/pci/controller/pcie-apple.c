@@ -323,6 +323,11 @@ struct hw_info {
 	 */
 	bool s2r_noirq;
 	bool host_resumes_dart;
+	/*
+	 * ... and waits 100 ms after PERST# there too, as probe does, before the
+	 * PHY's ready bit is polled.
+	 */
+	bool s2r_perst_wait;
 };
 
 static const struct hw_info t8103_hw = {
@@ -334,6 +339,24 @@ static const struct hw_info t8103_hw = {
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= 0,
 	.max_rid2sid		= 64,
+};
+
+/*
+ * T6000 (M1 Pro): the T8103 layout. After a deep sleep the internal ports (Wi-Fi and
+ * Bluetooth, SD reader) come back in the noirq resume, before anything below them is
+ * touched, with probe's wait after PERST#.
+ */
+static const struct hw_info t6000_hw = {
+	.phy_lane_ctl		= PHY_LANE_CTL,
+	.port_msiaddr		= PORT_MSIADDR,
+	.port_msiaddr_hi	= 0,
+	.port_refclk		= PORT_REFCLK,
+	.port_perst		= PORT_PERST,
+	.port_rid2sid		= PORT_RID2SID,
+	.port_msimap		= 0,
+	.max_rid2sid		= 64,
+	.s2r_noirq		= true,
+	.s2r_perst_wait		= true,
 };
 
 static const struct hw_info t602x_hw = {
@@ -6729,6 +6752,12 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	hw = of_device_get_match_data(dev);
 	if (!hw)
 		return -ENODEV;
+	/*
+	 * The T6000 data is the T8103 data plus the deep sleep's steps. Where that sleep is
+	 * not described (T6001 and T6002 share the compatible), keep the T8103 path.
+	 */
+	if (hw == &t6000_hw && !apple_t6000_sleep_described())
+		hw = &t8103_hw;
 
 	/*
 	 * A tunneled PCIe-C port has no host GPIO for PERST#: the tunnel
@@ -10090,9 +10119,9 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		usleep_range(100, 200);
 
 	/*
-	 * No wait after PERST#: these root ports go beyond 5 GT/s, so configuration requests
-	 * wait for 100 ms after training instead (PCIe r5.0, 6.6.1), below. The PHY's ready bit
-	 * has no interrupt.
+	 * No wait after PERST# unless s2r_perst_wait: these root ports go beyond 5 GT/s, so
+	 * configuration requests wait for 100 ms after training instead (PCIe r5.0, 6.6.1),
+	 * below. The PHY's ready bit has no interrupt.
 	 */
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->hib_cold)
@@ -10102,6 +10131,9 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		if (ret)
 			apple_pcie_hib_port_failed(pcie, port, ret);
 	}
+	/* 100 ms after PERST# (PCIe r5.0, 6.6.1), once for all of them */
+	if (pcie->hw->s2r_perst_wait)
+		msleep(100);
 
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->hib_cold)
@@ -10521,6 +10553,7 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
+	{ .compatible = "apple,t6000-pcie",	.data = &t6000_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
 	{ }
 };
