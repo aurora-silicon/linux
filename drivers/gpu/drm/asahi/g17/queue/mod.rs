@@ -347,7 +347,11 @@ impl<B: Backend> Queue<B> {
             )?;
             let publication = completion
                 .publication()
-                .map(|target| PreparedPublication::new(target, ordering.predecessors.iter().copied()))
+                .map(|target| {
+                    // Before activation, under this queue's lock: later commands read it there.
+                    target.set_reach(ordering.reach);
+                    PreparedPublication::new(target, ordering.predecessors.iter().copied())
+                })
                 .transpose()?;
             let inherited_timestamp_waits =
                 if has_outputs || ordering.inherited_timestamp_waits.is_empty() {
@@ -847,6 +851,9 @@ fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVec<Fence>) -
 
 struct EnqueueOrdering<'a> {
     predecessors: KVec<&'a Arc<Publication>>,
+    /// How far the command's ancestors reach on each engine, for its publication
+    /// ([`Publication::set_reach`]).
+    reach: [u64; 2],
     host_waits: KVec<Fence>,
     firmware_waits: KVec<(Fence, Fence)>,
     inherited_timestamp_waits: KVec<Fence>,
@@ -881,12 +888,27 @@ impl<'a> EnqueueOrdering<'a> {
         let mut host = KVec::new();
         let mut firmware = KVec::new();
         let mut inherited_timestamp_waits = KVec::new();
+        // A covered publication some kept predecessor already has as an ancestor needs no link of
+        // its own: it fires before that predecessor, which fires before this command, and its
+        // error reaches this command through it. Newest first, so the kept ones reach furthest.
+        let mut covered = [0u64; 2];
+        let mut keep = |sequence: u64, engine_index: usize, publication: &'a Arc<Publication>|
+            -> Result
+        {
+            if sequence > covered[engine_index] {
+                predecessors.push(publication, GFP_KERNEL)?;
+                for (reach, slot) in covered.iter_mut().enumerate() {
+                    *slot = (*slot).max(publication.reach(reach));
+                }
+            }
+            Ok(())
+        };
         if same_chain {
-            for (_, entry) in same_covered.clone() {
+            for (sequence, entry) in same_covered.clone().rev() {
                 let status = entry.status();
                 if status <= 0 {
                     if let Some(publication) = entry.pending_publication() {
-                        predecessors.push(publication, GFP_KERNEL)?;
+                        keep(sequence, index, publication)?;
                         collect_timestamp_waits(entry, &mut inherited_timestamp_waits)?;
                     } else if status < 0 {
                         // Failed after `prune_frontier()` without an active
@@ -897,13 +919,22 @@ impl<'a> EnqueueOrdering<'a> {
             }
         }
         if cross_chain {
-            for (_, entry) in other_covered.clone() {
+            for (sequence, entry) in other_covered.clone().rev() {
                 if entry.status() <= 0 {
                     if let Some(publication) = entry.pending_publication() {
-                        predecessors.push(publication, GFP_KERNEL)?;
+                        keep(sequence, other, publication)?;
                         collect_timestamp_waits(entry, &mut inherited_timestamp_waits)?;
                     }
                 }
+            }
+        }
+        // Every covered candidate of an engine whose rule applies is now linked or an ancestor
+        // of a linked one, so the whole covered prefix of that engine is reached.
+        let mut reach = covered;
+        for (engine_index, rule) in [(index, same_chain), (other, cross_chain)] {
+            if rule {
+                reach[engine_index] =
+                    reach[engine_index].max(order.wait_through[engine_index].unwrap_or(0));
             }
         }
 
@@ -965,6 +996,7 @@ impl<'a> EnqueueOrdering<'a> {
 
         Ok(Self {
             predecessors,
+            reach,
             host_waits: host,
             firmware_waits: firmware,
             inherited_timestamp_waits,
@@ -1058,6 +1090,171 @@ mod tests {
                 None,
             )
         }
+    }
+
+    /// Plays one command's enqueue as `Queue::enqueue` orders it: its links are chosen against the
+    /// engines' publishers, its reach recorded, its publication activated, and it joins its
+    /// engine's list. Returns how many links it took, its publication and its output fence.
+    fn submit(
+        lists: &mut [Outstanding<TestEntry>; 2],
+        contexts: &FenceContexts,
+        status: &Arc<VmStatus>,
+        sequence: u64,
+        engine: Engine,
+        wait_through: [Option<u64>; 2],
+        query_access: bool,
+        outputs: bool,
+    ) -> (usize, Arc<Publication>, Fence) {
+        let index = engine.index();
+        let order = Order { sequence, wait_through, tiling_wait_through: wait_through };
+        let (entry, publication) = test_entry(contexts, status, Some(outputs));
+        let publication = publication.unwrap();
+        let fence = entry.completed.clone();
+        let links = {
+            let plan = EnqueueOrdering::build(
+                &lists[index], &lists[1 - index], order, engine, false, query_access,
+            )
+            .unwrap();
+            publication.set_reach(plan.reach);
+            PreparedPublication::new(publication.clone(), plan.predecessors.iter().copied())
+                .unwrap()
+                .activate();
+            plan.predecessors.len()
+        };
+        lists[index].reserve(1).unwrap();
+        lists[index].push_within_capacity(sequence, entry).unwrap();
+        (links, publication, fence)
+    }
+
+    fn lists() -> [Outstanding<TestEntry>; 2] {
+        [Outstanding::new(0), Outstanding::new(0)]
+    }
+
+    /// Renders that each wait for every earlier command, behind a compute timestamp writer
+    /// that stalls: one link each to the newest earlier render (and the first also to the
+    /// writer), instead of one to every pending publication.
+    fn chain_behind_a_stalled_writer(
+        contexts: &FenceContexts,
+        status: &Arc<VmStatus>,
+        renders: u64,
+    ) -> (KVec<usize>, Arc<Publication>, KVec<(Arc<Publication>, Fence)>) {
+        let mut lists = lists();
+        let (_, writer, _) =
+            submit(&mut lists, contexts, status, 1, Engine::Compute, [None, None], false, true);
+        let mut links = KVec::new();
+        let mut chain = KVec::new();
+        for sequence in 1..=renders {
+            let prior = (sequence > 1).then(|| sequence - 1);
+            let (count, publication, fence) = submit(
+                &mut lists, contexts, status, sequence, Engine::Render, [prior, Some(1)], true, false,
+            );
+            links.push(count, GFP_KERNEL).unwrap();
+            chain.push((publication, fence), GFP_KERNEL).unwrap();
+        }
+        (links, writer, chain)
+    }
+
+    #[test]
+    fn a_chain_behind_a_stalled_head_takes_one_link_per_command() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_count"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (links, _writer, _chain) = chain_behind_a_stalled_writer(&contexts, &status, 32);
+        // The first render links the writer; every later one only its predecessor, whose
+        // ancestors reach the writer and every earlier render. Linking all of them took
+        // 1 + 2 + ... + 32 links.
+        assert_eq!(links.iter().sum::<usize>(), 32);
+        assert!(links.iter().all(|&count| count == 1));
+    }
+
+    #[test]
+    fn a_reduced_chain_still_publishes_after_its_stalled_head() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_order"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
+        // Every render finishes first. None may publish, or release its successors early, while
+        // the writer is pending (the renders write no timestamps: upstream release).
+        for (publication, _) in chain.iter() {
+            publication.finish(Ok([1, 2, 3, 4]));
+        }
+        for (_, fence) in chain.iter() {
+            assert_eq!(fence_status(fence), 0);
+        }
+        writer.finish(Ok([5, 6, 0, 0]));
+        for (_, fence) in chain.iter() {
+            assert_eq!(fence_status(fence), 1);
+        }
+    }
+
+    #[test]
+    fn a_reduced_chain_still_fails_when_its_head_fails() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_error"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
+        for (publication, _) in chain.iter() {
+            publication.finish(Ok([1, 2, 3, 4]));
+        }
+        writer.finish(Err(EIO));
+        // The newest render links only its predecessor, and still inherits the writer's error.
+        for (_, fence) in chain.iter() {
+            assert_eq!(fence_status(fence), crate::g17::dependency::PRODUCER_FAILED.to_errno());
+        }
+    }
+
+    #[test]
+    fn a_newest_predecessor_that_does_not_reach_keeps_the_older_link() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_newest"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let mut lists = lists();
+        // A writes timestamps; B, newer, waits for nothing on the render queue (barrier NONE)
+        // and so has A as no ancestor. C covers both: linking only the newest, B, would let it
+        // publish before A.
+        let (_, a, _) = submit(&mut lists, &contexts, &status, 1, Engine::Render, [None, None], true, true);
+        let (b_links, _, _) =
+            submit(&mut lists, &contexts, &status, 2, Engine::Render, [None, None], true, true);
+        assert_eq!(b_links, 0);
+        let (c_links, c, c_fence) =
+            submit(&mut lists, &contexts, &status, 3, Engine::Render, [Some(2), None], true, false);
+        assert_eq!(c_links, 2);
+        c.finish(Ok([1, 2, 3, 4]));
+        assert_eq!(fence_status(&c_fence), 0);
+        drop(a);
+    }
+
+    #[test]
+    fn independent_producers_keep_one_link_each() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_mn"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let mut lists = lists();
+        // Compute timestamp writers independent of each other, and renders covering all of them
+        // but not each other: none is an ancestor of another, so nothing is cut.
+        for sequence in 1..=6 {
+            submit(&mut lists, &contexts, &status, sequence, Engine::Compute, [None, None], false, true);
+        }
+        for sequence in 1..=4 {
+            let (links, _, _) = submit(
+                &mut lists, &contexts, &status, sequence, Engine::Render, [None, Some(6)], true, false,
+            );
+            assert_eq!(links, 6);
+        }
+    }
+
+    #[test]
+    fn a_rule_that_links_nothing_reaches_nothing() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_rules"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let mut lists = lists();
+        // R1 writes timestamps. Query-accessing compute Q covers R1 but takes no cross-engine
+        // link (it waits for R1 on the host), so its reach stops short of R1. R2 covers R1 and
+        // Q: Q's reach must not let it drop R1.
+        let (_, r1, _) = submit(&mut lists, &contexts, &status, 1, Engine::Render, [None, None], true, true);
+        let (q_links, q, _) =
+            submit(&mut lists, &contexts, &status, 1, Engine::Compute, [Some(1), None], true, true);
+        assert_eq!(q_links, 0);
+        assert_eq!(q.reach(Engine::Render.index()), 0);
+        let (r2_links, _, _) =
+            submit(&mut lists, &contexts, &status, 2, Engine::Render, [Some(1), Some(1)], true, false);
+        assert_eq!(r2_links, 2);
+        drop(r1);
     }
 
     #[test]
