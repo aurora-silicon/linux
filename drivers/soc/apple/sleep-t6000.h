@@ -1054,12 +1054,20 @@ static void t6000_deep_wfi_arm(void)
 	unreachable();
 }
 
-/* Masked once, before the timer: the shared commit's call after it then changes nothing. */
+/*
+ * Masked and drained once, before the timer: the shared commit's call after it then changes
+ * nothing, and no IRQ latched before the mask stays asserted to break the final WFI loop.
+ */
 static void t6000_aic_mask_all(void)
 {
+	unsigned int i;
+
 	if (t6000_sleep.aic_masked)
 		return;
 	aic_sleep_mask_all();
+	for (i = 0; i < 64 && aic_sleep_ack(); i++)
+		;
+	write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
 	t6000_sleep.aic_masked = true;
 }
 
@@ -1317,6 +1325,13 @@ static int t6000_display_cycle(struct apple_sleep *s, unsigned int display)
 
 static int t6000_sleep_final_check(struct apple_sleep *s)
 {
+	/*
+	 * An armed IRQ or FIQ that arrived after local interrupts were disabled would
+	 * otherwise race the irreversible SEP/display/SMC/PMP stops and keep the final WFI
+	 * from powering the boot core down. Refuse while every step is still reversible.
+	 */
+	if (read_sysreg(isr_el1) & (PSR_I_BIT | PSR_F_BIT))
+		return -EBUSY;
 	t6000_wdt_arm(s, 90);
 	return 0;
 }
