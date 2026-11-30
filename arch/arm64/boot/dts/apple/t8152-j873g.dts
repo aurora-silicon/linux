@@ -505,12 +505,20 @@
 				compatible = "apple,smc-hwmon";
 				#thermal-sensor-cells = <1>;
 
+				/*
+				 * In automatic mode the SMC holds this fan at its F0Mn
+				 * minimum, even at 93 C under sustained full load
+				 * (t8152-j873-thermal.dtsi). It accepts a manual speed
+				 * from userspace and returns the fan to firmware control
+				 * when the request is dropped.
+				 */
 				fan-F0Ac {
 					apple,key-id = "F0Ac";
 					apple,fan-minimum = "F0Mn";
 					apple,fan-maximum = "F0Mx";
 					apple,fan-target = "F0Tg";
 					apple,fan-mode = "F0md";
+					apple,fan-manual-control;
 					label = "Fan";
 				};
 			};
@@ -660,6 +668,7 @@
 #include "t8152-j873-ethernet.dtsi"
 #include "t8152-j873-audio.dtsi"
 #include "t8152-j873-dcp.dtsi"
+#include "t8152-j873-dpaudio.dtsi"
 #include "t8152-j873-avd.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"
