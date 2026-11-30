@@ -40,6 +40,7 @@ PRELUDE = r'''
 #include <string.h>
 #include <linux/videodev2.h>
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef unsigned long resource_size_t;
@@ -54,6 +55,7 @@ struct device { int unused; };
 struct dev_pm_domain_list;
 struct reset_control { int unused; };
 struct v4l2_device { int unused; };
+struct v4l2_ctrl_handler { int unused; };
 struct video_device { int unused; };
 struct v4l2_m2m_dev { int unused; };
 struct v4l2_m2m_ctx { int unused; };
