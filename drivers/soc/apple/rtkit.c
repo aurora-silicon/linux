@@ -2724,7 +2724,12 @@ EXPORT_SYMBOL_GPL(apple_rtkit_port_restart);
  * Everything of a firmware session but the mailbox hardware and, with
  * @keep_buffers, the shared buffers and the syslog geometry.
  */
-static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers)
+/*
+ * @keep_started: the firmware resumes from its saved context, so the endpoints it
+ * had started stay started and what it announced once is not announced again.
+ */
+static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers,
+				      bool keep_started)
 {
 	unsigned long flags;
 
@@ -2755,11 +2760,14 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
-	bitmap_zero(rtk->started, APPLE_RTKIT_MAX_ENDPOINTS);
-	set_bit(APPLE_RTKIT_EP_MGMT, rtk->started);
+	if (!keep_started) {
+		bitmap_zero(rtk->started, APPLE_RTKIT_MAX_ENDPOINTS);
+		set_bit(APPLE_RTKIT_EP_MGMT, rtk->started);
+	}
 
 	reinit_completion(&rtk->epmap_completion);
-	reinit_completion(&rtk->coreanalytics_completion);
+	if (!keep_started)
+		reinit_completion(&rtk->coreanalytics_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
 
@@ -2780,7 +2788,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 {
 	int ret;
 
-	apple_rtkit_reset_session(rtk, false);
+	apple_rtkit_reset_session(rtk, false, false);
 	ret = apple_mbox_start(rtk->mbox);
 	if (ret) {
 		apple_rtkit_detach_rx(rtk);
@@ -2794,7 +2802,7 @@ int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
 {
 	int ret;
 
-	apple_rtkit_reset_session(rtk, true);
+	apple_rtkit_reset_session(rtk, true, false);
 	ret = apple_mbox_start(rtk->mbox);
 	if (ret) {
 		apple_rtkit_detach_rx(rtk);
@@ -2803,6 +2811,34 @@ int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_reinit_retaining_buffers);
+
+/*
+ * Like apple_rtkit_reinit(), for a co-processor that was idled with its buffers
+ * kept and lost its power: the firmware resumes from its saved context, so the
+ * shared buffers it was given stay mapped. Only the mailbox and the power
+ * handshake restart; the endpoint map is taken again as at a boot.
+ */
+int apple_rtkit_reinit_keep(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	apple_rtkit_reset_session(rtk, true, true);
+	ret = apple_mbox_start(rtk->mbox);
+	if (ret) {
+		apple_rtkit_detach_rx(rtk);
+		flush_workqueue(rtk->wq);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_reinit_keep);
+
+/* Stop receiving before an idled co-processor loses its power; its buffers stay put. */
+void apple_rtkit_detach_keep(struct apple_rtkit *rtk)
+{
+	apple_rtkit_detach_rx(rtk);
+	flush_workqueue(rtk->wq);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_detach_keep);
 
 static int apple_rtkit_set_ap_power_state(struct apple_rtkit *rtk,
 					  unsigned int state)
@@ -3141,13 +3177,50 @@ int apple_rtkit_ap_power_noirq(struct apple_rtkit *rtk, bool on)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_ap_power_noirq);
 
+/* The AP power state alone, IDLE or ON, waiting @ms for the acknowledgment. */
+int apple_rtkit_ap_power_timeout(struct apple_rtkit *rtk, bool on, unsigned int ms)
+{
+	unsigned int state = on ? APPLE_RTKIT_PWR_STATE_ON : APPLE_RTKIT_PWR_STATE_IDLE;
+	int ret;
+
+	reinit_completion(&rtk->ap_pwr_ack_completion);
+	ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE,
+					  FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, state));
+	if (ret)
+		return ret;
+	if (!wait_for_completion_timeout(&rtk->ap_pwr_ack_completion, msecs_to_jiffies(ms))) {
+		dev_warn(rtk->dev, "RTKit: AP power %#x not acknowledged within %u ms, state %#x\n",
+			 state, ms, rtk->ap_power_state);
+		return -ETIME;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_ap_power_timeout);
+
+/*
+ * The IOP power state IDLE alone, as macOS sends it after the AP's to a
+ * co-processor it is about to stop with its context kept.
+ */
+int apple_rtkit_idle_iop(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	if (ret)
+		return ret;
+
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_idle_iop);
+
 /* Power is back, the CPU is stopped, and poweroff() discarded the old session. */
 int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void *ctx)
 {
 	int ret;
 
 	/* A fresh boot: no warm or port-only restart may answer its endpoint map. */
-	apple_rtkit_reset_session(rtk, false);
+	apple_rtkit_reset_session(rtk, false, false);
 	rtk->warm_restart = false;
 	rtk->port_only = false;
 	rtk->warm_last_mask = U32_MAX;
@@ -3291,6 +3364,69 @@ int apple_rtkit_wake_early_ap(struct apple_rtkit *rtk)
 	return apple_rtkit_wake_common(rtk, true, true);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake_early_ap);
+
+/*
+ * Wake after apple_rtkit_reinit_keep(): INIT, then the endpoint map and the IOP
+ * acknowledgment, but no AP power message yet. The app endpoints are started
+ * again first (apple_rtkit_restart_started_eps()), and the AP state is set
+ * after them with apple_rtkit_ap_power_timeout().
+ */
+int apple_rtkit_wake_keep_ap(struct apple_rtkit *rtk)
+{
+	u64 msg;
+	int ret;
+
+	if (apple_rtkit_is_running(rtk))
+		return -EINVAL;
+
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	msg = FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_INIT);
+	ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE, msg);
+	if (ret)
+		return ret;
+
+	ret = apple_rtkit_wait(rtk, &rtk->epmap_completion);
+	if (ret) {
+		dev_err(rtk->dev, "RTKit: endpoint discovery failed: %d\n", ret);
+		return ret;
+	}
+	if (rtk->boot_result)
+		return rtk->boot_result;
+
+	ret = apple_rtkit_wait(rtk, &rtk->iop_pwr_ack_completion);
+	if (ret) {
+		dev_err(rtk->dev, "RTKit: IOP power acknowledgment failed: %d\n", ret);
+		return ret;
+	}
+	if (rtk->crashed)
+		return -EIO;
+
+	/* The app endpoints may be started again; the AP message follows them. */
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_wake_keep_ap);
+
+/* Start again, in ascending order, every app endpoint that was started before the idle. */
+int apple_rtkit_restart_started_eps(struct apple_rtkit *rtk)
+{
+	DECLARE_BITMAP(eps, APPLE_RTKIT_MAX_ENDPOINTS);
+	unsigned int ep;
+	int ret;
+
+	bitmap_copy(eps, rtk->started, APPLE_RTKIT_MAX_ENDPOINTS);
+	ep = APPLE_RTKIT_APP_ENDPOINT_START;
+	for_each_set_bit_from(ep, eps, APPLE_RTKIT_MAX_ENDPOINTS) {
+		ret = apple_rtkit_start_ep(rtk, ep);
+		if (ret) {
+			dev_err(rtk->dev, "RTKit: restarting endpoint 0x%02x failed: %d\n",
+				ep, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_restart_started_eps);
 
 static int apple_rtkit_sleep_idle(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {

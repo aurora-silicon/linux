@@ -241,6 +241,17 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk);
 int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk);
 
 /*
+ * A co-processor idled with its context and buffers kept, whose power was then
+ * cut: apple_rtkit_reinit() without freeing anything. Call it with the CPU
+ * stopped; then start the CPU, apple_rtkit_wake_keep_ap(),
+ * apple_rtkit_restart_started_eps() and apple_rtkit_ap_power_timeout(on).
+ */
+int apple_rtkit_reinit_keep(struct apple_rtkit *rtk);
+
+/* Stop receiving from an idled co-processor before its power goes, buffers kept. */
+void apple_rtkit_detach_keep(struct apple_rtkit *rtk);
+
+/*
  * Set how long each handshake step (power state and endpoint map replies)
  * waits for the co-processor, for one that is known to answer slowly. Call
  * before apple_rtkit_boot() or apple_rtkit_wake(). Zero restores the default
@@ -290,6 +301,14 @@ int apple_rtkit_boot_or_wake(struct apple_rtkit *rtk, unsigned int self_ack_ms);
 
 /* Wake helpers which require AP readiness before their IOP power acknowledgment. */
 int apple_rtkit_wake_early_ap(struct apple_rtkit *rtk);
+
+/*
+ * After apple_rtkit_reinit_keep() and the CPU started: INIT, endpoint map and
+ * IOP acknowledgment, with no AP message. Then apple_rtkit_restart_started_eps()
+ * starts the app endpoints the client had started, and the AP state follows.
+ */
+int apple_rtkit_wake_keep_ap(struct apple_rtkit *rtk);
+int apple_rtkit_restart_started_eps(struct apple_rtkit *rtk);
 
 /*
  * Wake a co-processor stopped after apple_rtkit_idle() with its firmware,
@@ -382,6 +401,12 @@ int apple_rtkit_ap_power(struct apple_rtkit *rtk, bool on);
 
 /* The same, for a noirq phase: device interrupts are off, so it polls. */
 int apple_rtkit_ap_power_noirq(struct apple_rtkit *rtk, bool on);
+
+/* The AP power state alone, waiting @ms for its acknowledgment (not the handshake timeout). */
+int apple_rtkit_ap_power_timeout(struct apple_rtkit *rtk, bool on, unsigned int ms);
+
+/* The IOP power state IDLE alone, after the AP's, for a co-processor stopped with its context. */
+int apple_rtkit_idle_iop(struct apple_rtkit *rtk);
 
 /* The M5 Pro's AP-only saved-context lane. begin/end run in process context,
  * with the consumer device locked throughout. Exclude every other RTKit user.
