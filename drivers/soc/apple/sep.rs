@@ -1892,13 +1892,16 @@ impl SepData {
     /// Stage without sending; the platform's commit owns SLEEP with IRQs off.
     fn sleep_leave_for_commit(&self) -> Result<()> {
         let request = proto::encode_control(&proto::op_sleep(), proto::TAG_SLEEP);
+        let sleep = &self.profile.sleep;
+        let mask = proto::SLEEP_REPLY_MASK;
         match self.mbox.lock().as_ref() {
             Some(mbox) => pm::leave_for_commit(
                 &self.dev,
                 mbox.as_raw(),
                 request,
-                proto::SLEEP_REPLY,
-                proto::SLEEP_REPLY_MASK,
+                proto::SLEEP_REPLY & mask,
+                mask,
+                sleep,
             ),
             None => Err(ENODEV),
         }?;

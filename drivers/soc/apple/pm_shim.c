@@ -214,6 +214,13 @@ void sep_pm_dart_restore(void *ptr)
 #define SEP_PM_TIMEOUT_US	(5000 * USEC_PER_MSEC)
 
 /*
+ * Only the answer ends the wait for it, and after it the domain counts as down only once its
+ * actual state reads 0: what macOS waits for on T6000. Without the flag, DEV_DISABLE ends
+ * either wait.
+ */
+#define SEP_PM_GATE_ACTUAL	BIT(0)
+
+/*
  * .suspend only stages this request and holds RX. The platform sends it after
  * the last legitimate refusal. Once sent, only physical sleep/wake is supported;
  * a failed/aborted SLEEP is fatal as on the native path, not an in-place restart.
@@ -225,6 +232,8 @@ static struct sep_pm_commit {
 	void __iomem *ps;
 	struct apple_mbox_msg request;
 	u64 reply, reply_mask;
+	unsigned int answer_max_us;
+	u32 flags;
 	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
 	void *cookie;
 	bool registered, sent, answered, gate_valid;
@@ -313,8 +322,9 @@ static int sep_pm_commit_stop(void *data)
 	if (ret)
 		goto out;
 	c->sent = true;
-	while (!c->answered && !((c->state = readl(c->ps)) & SEP_PS_DEV_DISABLE) &&
-	       c->answer_us < SEP_PM_TIMEOUT_US) {
+	while (!c->answered && c->answer_us < c->answer_max_us &&
+	       ((c->flags & SEP_PM_GATE_ACTUAL) ||
+		!((c->state = readl(c->ps)) & SEP_PS_DEV_DISABLE))) {
 		ret = apple_mbox_poll_one(c->mbox);
 		if (ret < 0)
 			break;
@@ -333,7 +343,8 @@ out:
 	}
 	/* Preserve the failure reason without another hardware query. */
 	if (ret >= 0 && !c->answered)
-		ret = c->state & SEP_PS_DEV_DISABLE ? -EHOSTDOWN : -ETIMEDOUT;
+		ret = !(c->flags & SEP_PM_GATE_ACTUAL) && (c->state & SEP_PS_DEV_DISABLE) ?
+		      -EHOSTDOWN : -ETIMEDOUT;
 	if (c->answered && c->reply_result)
 		ret = -EREMOTEIO;
 	/* Native cmsgSLEEP errors/abort/timeout are fatal, never cancellation. */
@@ -346,8 +357,13 @@ out:
 	 * the native contract, not proved atomic by the preceding PMGR sample.
 	 */
 	apple_mbox_set_recv_enabled(c->mbox, false);
-	c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state, sep_ps_down(c->state),
-						SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
+	if (c->flags & SEP_PM_GATE_ACTUAL)
+		c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state,
+							!FIELD_GET(SEP_PS_ACTUAL, c->state),
+							SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
+	else
+		c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state, sep_ps_down(c->state),
+							SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
 	c->gate_valid = true;
 	if (c->gate_ret)
 		panic("SEP SLEEP did not gate after send: %d state %#x", c->gate_ret, c->state);
@@ -358,9 +374,11 @@ out:
 /*
  * From .suspend, with the enclave drained and its receive interrupt held: leaves the
  * request in @msg0 and @msg1 to the irreversible commit. Its answer is the message
- * whose @mask bits read @reply. Unsupported paths must refuse without sending.
+ * whose @mask bits read @reply, waited for up to @answer_ms; @flags are SEP_PM_*.
+ * Unsupported paths must refuse without sending.
  */
-int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask)
+int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask,
+			  unsigned int answer_ms, u32 flags)
 {
 	struct sep_pm_commit *c = &sep_pm_commit;
 	struct device *dev = ptr;
@@ -406,6 +424,8 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 	c->request.msg1 = msg1;
 	c->reply = reply;
 	c->reply_mask = mask;
+	c->answer_max_us = answer_ms * USEC_PER_MSEC;
+	c->flags = flags;
 	c->sent = false;
 	/* Resume may follow a pre-tell abort: observations belong to this attempt. */
 	c->answered = false;

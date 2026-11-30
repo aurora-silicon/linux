@@ -157,6 +157,29 @@ const DART_T8112: DartWindow = DartWindow {
     range: [0x0, 0x4000, 0x0, 0xffff_0000],
 };
 
+/// How the enclave goes to sleep for a deep sleep, and how it comes back.
+#[derive(Clone, Copy)]
+pub(crate) struct SleepProfile {
+    /// How long the enclave gets to answer its sleep request.
+    pub(crate) answer_ms: u32,
+    /// Only the answer ends the wait for it, and after it the domain is down once its actual
+    /// state reads 0; otherwise DEV_DISABLE ends either wait.
+    pub(crate) gate_actual: bool,
+}
+
+/// Every SoC but T6000.
+const SLEEP_DEFAULT: SleepProfile = SleepProfile {
+    answer_ms: crate::proto::SLEEP_TIMEOUT_MS,
+    gate_actual: false,
+};
+
+/// What macOS does on T6000 (AppleSEPManager): it waits 15 s for the answer and matches it by
+/// its tag, and polls the actual state to 0 after it.
+const SLEEP_T6000: SleepProfile = SleepProfile {
+    answer_ms: 15000,
+    gate_actual: true,
+};
+
 pub(crate) struct PlatformProfile {
     pub(crate) name: &'static str,
     /// Capacity of the boot shared-memory window. The layout is still checked
@@ -188,6 +211,8 @@ pub(crate) struct PlatformProfile {
     /// The `xart_guard` level when the parameter is left at its default (see
     /// [`crate::xart_guard`]).
     pub(crate) xart_guard: u8,
+    /// The enclave's deep sleep (see [`SleepProfile`]).
+    pub(crate) sleep: SleepProfile,
 }
 
 pub(crate) const T8103: PlatformProfile = PlatformProfile {
@@ -226,6 +251,7 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
     // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
     // predates Linux, so the guard would only block it.
     xart_guard: 0,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// M1 Pro (J316s). The M1 family cold-boots its SEP like T8103, so the boot
@@ -267,6 +293,7 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     // As T8103. On J316s, creating the identity keybag also rewrites a
     // session record that predates Linux.
     xart_guard: 0,
+    sleep: SLEEP_T6000,
 };
 
 pub(crate) const T6020: PlatformProfile = PlatformProfile {
@@ -300,6 +327,7 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// M2 Pro/Max on system firmware before 26.3. Their enclave refuses the
@@ -356,6 +384,7 @@ pub(crate) const T8140: PlatformProfile = PlatformProfile {
     // Linux records from before the guard's list exist here, and Linux has
     // left the macOS records unchanged on this platform.
     xart_guard: 0,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// MacBook Air M2 (J413, J415). iBoot leaves the SEP running and the Mesa
@@ -401,6 +430,7 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // Guarded from its first Linux boot (2026-10-16): no record refused.
     xart_guard: 1,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// MacBook Air M3 (J613, J615). The J613 and J615 ADTs (26.6.2, 25G83) are

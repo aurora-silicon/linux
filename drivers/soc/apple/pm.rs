@@ -48,6 +48,8 @@ extern "C" {
         msg1: u32,
         reply: u64,
         mask: u64,
+        answer_ms: u32,
+        flags: u32,
     ) -> c_int;
     fn sep_pm_commit_finish(dev: *mut c_void) -> c_int;
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
@@ -90,15 +92,21 @@ impl SleepGate {
     }
 }
 
+/// `SEP_PM_GATE_ACTUAL` in `pm_shim.c`.
+const COMMIT_GATE_ACTUAL: u32 = 1 << 0;
+
 /// Stages `request` for the irreversible commit, with RX held until physical wake.
 /// Unsupported providers/transports refuse here; device suspend never sends SLEEP.
+/// `sleep` says how long its answer may take and when the enclave is down after it.
 pub(crate) fn leave_for_commit(
     dev: &kernel::device::Device,
     mbox: *mut kernel::bindings::apple_mbox,
     request: kernel::soc::apple::mailbox::Message,
     reply: u64,
     mask: u64,
+    sleep: &crate::profile::SleepProfile,
 ) -> Result<()> {
+    let flags = if sleep.gate_actual { COMMIT_GATE_ACTUAL } else { 0 };
     // SAFETY: `dev` is the bound SEP device and `mbox` its mailbox, which outlives the sleep:
     // `commit_finish` takes the request back at the resume.
     let rc = unsafe {
@@ -109,6 +117,8 @@ pub(crate) fn leave_for_commit(
             request.msg1,
             reply,
             mask,
+            sleep.answer_ms,
+            flags,
         )
     };
     if rc == 0 {
