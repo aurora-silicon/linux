@@ -127,6 +127,7 @@ struct Reply { status: Status, payload: Vec<u8> }
 mod sensor {
     pub struct Identifier;
     pub type SensorSerial = ();
+    pub fn session_nonce() -> Result<[u8; 32], ()> { Ok([1; 32]) }
     pub fn idle() -> Result<(), ()> { Ok(()) }
     pub fn power(on: bool) { assert!(!on); super::MOCK.with(|m| m.borrow_mut().off += 1); }
     pub fn is_bound() -> bool { true }
@@ -148,7 +149,7 @@ struct Driver {
     templates_restored: AtomicBool, cold_restore_candidate: AtomicBool,
     device_view_synced: AtomicBool, shutting_down: AtomicBool,
     suspending: AtomicBool, bringup: AtomicU32,
-    key_touch_active: AtomicBool, match_scope_gen: AtomicU64, bio_open_gen: AtomicU64,
+    serial_unfinished: AtomicBool, key_touch_active: AtomicBool, match_scope_gen: AtomicU64, bio_open_gen: AtomicU64,
     match_context: Lock<Option<u8>>, bio_session: Lock<()>, capture_epoch: AtomicU64,
     enrol_frames_accepted: AtomicU32,
 }
@@ -158,7 +159,7 @@ impl Driver {
             sensor_kept: false.into(), sensor_held: true.into(), templates_restored: false.into(),
             cold_restore_candidate: true.into(), device_view_synced: false.into(),
             shutting_down: false.into(), suspending: false.into(), bringup: BRINGUP_ESTABLISHED.into(),
-            key_touch_active: false.into(), match_scope_gen: 1.into(), bio_open_gen: 1.into(),
+            serial_unfinished: false.into(), key_touch_active: false.into(), match_scope_gen: 1.into(), bio_open_gen: 1.into(),
             match_context: Lock(RefCell::new(None)), bio_session: Lock(RefCell::new(())),
             capture_epoch: 1.into(), enrol_frames_accepted: 0.into() }
     }
@@ -205,9 +206,7 @@ impl Driver {
             Ok(Reply { status: Status(status), payload: Vec::new() })
         })
     }
-    fn authenticate_sensor(&self, _: &mut bool) -> bool {
-        MOCK.with(|m| m.borrow().errors.get(m.borrow().attempts - 1).copied().unwrap_or(0) == 0)
-    }
+    fn sensor_nonce_session(&self, _: &[u8; 32]) -> bool { true }
     fn wake_sensor(&self, retry: &mut bool) -> Option<PatchLoaded> {
         MOCK.with(|m| {
             let mut m = m.borrow_mut();
@@ -303,8 +302,20 @@ fn main() {
     reset(&[1], None);
     let driver = Driver::new(true);
     assert_eq!(driver.register_for_capture(c"verify", Bringup::Verify, || true), Online(2));
+    let enrol = || driver.register_for_capture(c"enrol", Bringup::Enrol, || true);
     reset(&[1], None);
-    assert_eq!(driver.register_for_capture(c"enrol", Bringup::Enrol, || true), GaveUp(1));
+    assert_eq!(enrol(), GaveUp(1));
+    reset(&[], None);
+    MOCK.with(|m| m.borrow_mut().serial_timeout = true);
+    assert_eq!(enrol(), Online(2));
+    reset(&[0x16], None);
+    assert_eq!(enrol(), Online(2));
+    reset(&[0x0001_0016], None);
+    assert_eq!(enrol(), GaveUp(1));
+    // An unfinished nonce session can resume on an exact 0x16 without another attempt.
+    driver.serial_unfinished.store(true, Relaxed);
+    reset(&[0x16], None);
+    assert_eq!(enrol(), Online(1));
     for nonce in [false, true] {
         reset(&[1, 1], None);
         let driver = Driver::new(nonce);
@@ -335,15 +346,17 @@ class VerifyBringupTest(unittest.TestCase):
         methods = [method(source, name) for name in (
             'prepare_verify_sensor', 'prepare_enrolment_sensor', 'register_for_capture',
             'release_capture_sensor', 'retry_restore_proof',
-            'register_sensor', 'send_sensor_serial', 'sensor_enclave_step', 'attach_bringup',
+            'register_sensor', 'authenticate_sensor', 'send_sensor_serial', 'sensor_enclave_step', 'attach_bringup',
             'bring_sensor_online_retrying', 'attach_bring_sensor_online',
             'attach_complete', 'bringup_may_continue', 'verify_wanted')]
         self.assertTrue(all(methods))
-        attempts = (item(source, '#[derive(Clone, Copy, PartialEq, Eq)]\nenum Bringup {')
+        adapters = (item(source, '#[derive(Clone, Copy, PartialEq, Eq)]\nenum Bringup {')
                     + '\n' + item(source, 'struct BringupAttempts<')
-                    + '\n' + item(source, 'impl<W: Fn() -> bool> registration::Attempts'))
+                    + '\n' + item(source, 'impl<W: Fn() -> bool> registration::Attempts')
+                    + '\n' + item(source, 'struct SensorAuthentication<')
+                    + '\n' + item(source, 'impl registration::Authentication for SensorAuthentication'))
         program = (PRELUDE + '\n'.join(methods) + MAIN
-                   + registration_module() + attempts)
+                   + registration_module() + adapters)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'test.rs').write_text(program)
