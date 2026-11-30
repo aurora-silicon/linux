@@ -121,8 +121,45 @@ static void admac_pos_wraps(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, admac_cyclic_pos_after(&tx, 0, 0));
 }
 
+/*
+ * A display ADMAC's report comes a FIFO's worth after the next descriptor
+ * loaded: the reads in between are a period behind and must not step back.
+ */
+static void admac_pos_display_report_lag(struct kunit *test)
+{
+	struct admac_tx tx = admac_test_tx(0, 0);
+
+	tx.submitted_pos = 3 * ADMAC_TEST_PERIOD;
+
+	/* Fetching the first period, no report yet */
+	tx.reported_pos = ADMAC_TEST_PERIOD - 512;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, ADMAC_TEST_PERIOD - 256),
+			ADMAC_TEST_PERIOD - 256);
+
+	/* The second descriptor loaded, the first period's report pending */
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, 0), ADMAC_TEST_PERIOD);
+	tx.reported_pos = ADMAC_TEST_PERIOD;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, 256), ADMAC_TEST_PERIOD + 256);
+
+	/* The report in: the read is right as it is */
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, ADMAC_TEST_PERIOD + 512),
+			ADMAC_TEST_PERIOD + 512);
+
+	/* Never past what was submitted: hold the last position */
+	tx.reported_pos = 3 * ADMAC_TEST_PERIOD - 128;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, 2 * ADMAC_TEST_PERIOD + 64),
+			3 * ADMAC_TEST_PERIOD - 128);
+
+	/* Across the wrap of the position space */
+	tx.submitted_pos = ADMAC_TEST_PERIOD;
+	tx.reported_pos = 2 * ADMAC_TEST_BUFFER - 256;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, 2 * ADMAC_TEST_BUFFER -
+					       ADMAC_TEST_PERIOD + 128), 128);
+}
+
 static struct kunit_case admac_pos_cases[] = {
 	KUNIT_CASE(admac_pos_mid_period),
+	KUNIT_CASE(admac_pos_display_report_lag),
 	KUNIT_CASE(admac_pos_report_before_load),
 	KUNIT_CASE(admac_pos_residue_out),
 	KUNIT_CASE(admac_pos_torn_read),
