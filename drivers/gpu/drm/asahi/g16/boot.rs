@@ -487,6 +487,9 @@ pub(crate) struct Session {
     handoff: Option<regs::Mapping>,
     /// True once cold boot (`START`) has completed and the firmware may idle-power-off the GPU.
     booted: bool,
+    /// The boot power policy sent in [`run`] lets the firmware power the GPU off on its own
+    /// while idle; false while it holds the GPU powered.
+    idle_power_off: bool,
 }
 
 impl Session {
@@ -536,16 +539,11 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
-    /// The firmware's powered flag, read without the PPL handoff lock as a hint that can change
-    /// right after: whether it reads nonzero (a failed read counts as zero), or `None` for a
-    /// firmware that records no flag because it keeps the GPU powered while it runs.
-    pub(crate) fn powered_flag(&self) -> Option<bool> {
-        let offset = self.adt.layout.powered?;
-        Some(self.handoff.as_ref().is_some_and(|page| {
-            page.io()
-                .try_read8(offset)
-                .is_ok_and(|powered| powered != 0)
-        }))
+    /// Whether the boot power policy lets the firmware power the GPU off on its own while
+    /// idle. False while the firmware holds the GPU powered, so it cannot cycle power between
+    /// commands.
+    pub(crate) fn idle_power_off(&self) -> bool {
+        self.idle_power_off
     }
 
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
@@ -916,6 +914,10 @@ fn run(
         scheduler.w32(scheduler_word, 1)?;
     }
     regs::wmb();
+    // START with a zero argument asks the firmware to wake the GPU and hold it powered, so it
+    // never powers the GPU off on its own while idle. Held compute UMA managers rely on that
+    // (`Firmware::note_gpu_idle_if_any`): a policy that releases the hold must say so here.
+    session.idle_power_off = false;
     devctl_op(session, channels, events, init, devctl.start)?;
     wait_boot_control(session, channels, events, init, base + 2, 2000)?;
     let receive_kick = if g15s_channels {
@@ -1107,6 +1109,7 @@ pub(crate) fn start(
         uat,
         handoff,
         booted: false,
+        idle_power_off: false,
     };
     let mut events = Events::new();
     let mut built = None;

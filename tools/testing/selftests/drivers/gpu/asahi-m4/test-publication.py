@@ -98,6 +98,19 @@ assert 'earliest_unfinished_ta_draw' not in source and 'rearm_ta_threshold' not 
 assert 'let pipe_fold_cap = if heavy_compute && c_waits == [None; sizes::COMPUTE_PIPES]' in publish_prefix_body_fn, 'pipe_fold_cap must only apply to heavy barrier-free compute'
 
 
+# The boot code records the GPU power policy it sends with the final boot control (`run` in
+# boot.rs), so held compute UMA managers are invalidated whenever that policy lets the firmware
+# power the GPU off on its own (`note_gpu_idle_if_any`).
+boot_run_fn = item_in((production.parent / 'boot.rs').read_text(), 'fn run(')
+assert boot_run_fn.count('session.idle_power_off = ') == 1, boot_run_fn
+assert (
+    boot_run_fn.index('session.idle_power_off = ')
+    < boot_run_fn.index('wait_boot_control(session, channels, events, init, base + 2')
+), 'the power policy flag must be set where the final boot control is sent'
+note_gpu_idle_fn = item('fn note_gpu_idle_if_any(')
+assert 'self.session.idle_power_off()' in note_gpu_idle_fn, note_gpu_idle_fn
+
+
 harness = r'''
 #![allow(dead_code, unused_variables)]
 #[path = "__USAGE__"]
@@ -154,14 +167,14 @@ fn complete(done:&mut Completions,job:&Arc<Job>,result:Result){done.push((job.id
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 __HOLD_CAUSE__
 __HOLD_CAUSE_IMPL__
-#[derive(Default)]struct Stats{hold:[u64;3],hold_causes:[u64;HoldCause::COUNT],grouped:u64}
+#[derive(Default)]struct Stats{hold:[u64;3],hold_causes:[u64;HoldCause::COUNT],grouped:u64,uma_idle_invalidations:u64}
 struct Claims;
 struct Flight{job:Arc<Job>,claims:Claims,group:Vec<Arc<Job>>,computes:u32,renders:u32,compute_pipe:u8,rt_compute:bool,compute_uma_mask:u32,doomed:bool,recovery_suspect:bool,initbm:bool}
 impl Flight{fn new(job:Arc<Job>)->Self{Self{job,claims:Claims,group:vec![],computes:0,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,doomed:false,recovery_suspect:false,initbm:false}}}
 __SCS_COMPUTE_CONFLICT__
 __COMPUTE_UMA_CONFLICT__
 __MSAA_RENDER_CONFLICT__
-struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,coalesce_deadline_ns:u64,powered_flag_proven:bool}
+struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,coalesce_deadline_ns:u64}
 impl Engine {
     __PICK__
     __UNPEND__
@@ -179,11 +192,12 @@ impl Session{
     }
 }
 struct Recovery{error:Option<Error>,publication_wait_deadline:Option<u64>}impl Recovery{fn failed(&self)->Option<Error>{self.error}}
-// Compute UMA idle check (engine.rs `note_gpu_idle_if_any`): whether a shared manager is held
-// (slots.rs residency, which test-resources.py covers), the powered-flag reads and invalidations.
-#[derive(Copy,Clone)]struct UmaIdle{held:bool,flag:Option<bool>,reads:u32,invalidations:u32}
-thread_local!{static UMA_IDLE:std::cell::Cell<UmaIdle>=const{std::cell::Cell::new(UmaIdle{held:false,flag:None,reads:0,invalidations:0})};}
-impl Session{fn powered_flag(&self)->Option<bool>{UMA_IDLE.with(|u|{let mut s=u.get();s.reads+=1;u.set(s);s.flag})}}
+// Compute UMA idle check (engine.rs `note_gpu_idle_if_any`): the boot power policy, whether a
+// shared manager is held (slots.rs residency, which test-resources.py covers), the invalidations
+// and how many of them preceded the last hardware publication.
+#[derive(Copy,Clone)]struct UmaIdle{power_off:bool,held:bool,invalidations:u32,before_post:u32}
+thread_local!{static UMA_IDLE:std::cell::Cell<UmaIdle>=const{std::cell::Cell::new(UmaIdle{power_off:false,held:false,invalidations:0,before_post:0})};}
+impl Session{fn idle_power_off(&self)->bool{UMA_IDLE.with(|u|u.get().power_off)}}
 struct Slots{compute_exhausted:bool,render_exhausted:bool,releases:u32,quarantines:u32}
 impl Slots{
     fn compute_uma_held(&self)->bool{UMA_IDLE.with(|u|u.get().held)}
@@ -293,6 +307,7 @@ impl Firmware {
     // dependency selection and error isolation execute verbatim above and below it.
     fn publish_prefix_into(&mut self,job:&Arc<Job>,_flight:&mut Flight,visible:&mut bool,pending_rings:&mut u8)->Result{
         self.attempted.push(job.id);
+        UMA_IDLE.with(|u|{let mut s=u.get();s.before_post=s.invalidations;u.set(s);});
         let stage=self.stages.pop_front().expect("unexpected hardware publication");
         *visible=stage.visible;
         if stage.result.is_ok(){
@@ -328,7 +343,7 @@ fn job(id:u32,render:bool,sent:u32,dependency:Result)->Arc<Job>{
 }
 fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     Firmware{session:Session{shared:Shared{sleeping:AtomicBool::new(false)},rings:vec![],ring_fail:false,checks:AtomicU32::new(0),transports:AtomicU32::new(0)},objects:Checks,recovery:Recovery{error:None,publication_wait_deadline:None},
-        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,coalesce_deadline_ns:0,powered_flag_proven:false},
+        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,coalesce_deadline_ns:0},
         slots:Slots{compute_exhausted:false,render_exhausted:false,releases:0,quarantines:0},pools:Pools{exhausted:false,exhausted_vm:None,block_pipeline_vm:None},power:Power::default(),
         unavailable:vec![],stages:stages.into_iter().map(|(result,visible)|Stage{result,visible}).collect(),
         retained:vec![],attempted:vec![],fail_stops:0,allow_behind:false,block_render_behind:false,block_compute_behind:false,
@@ -1290,9 +1305,10 @@ mod queue_behind_scope {
         assert_eq!(r2r, WaitTarget { stamp: 0x900, initbm: true });
         assert_eq!(cross_engine_barrier_type(r2r.initbm, false), BarrierType::Hold);
     }
-    fn uma_set(held:bool,flag:Option<bool>){UMA_IDLE.with(|u|u.set(UmaIdle{held,flag,reads:0,invalidations:0}));}
-    fn uma_flag(flag:Option<bool>){UMA_IDLE.with(|u|{let mut s=u.get();s.flag=flag;u.set(s);});}
-    fn uma_seen()->(u32,u32){UMA_IDLE.with(|u|{let s=u.get();(s.reads,s.invalidations)})}
+    fn uma_set(power_off:bool,held:bool){UMA_IDLE.with(|u|u.set(UmaIdle{power_off,held,invalidations:0,before_post:0}));}
+    fn uma_hold(){UMA_IDLE.with(|u|{let mut s=u.get();s.held=true;u.set(s);});}
+    fn uma_seen()->(u32,bool){UMA_IDLE.with(|u|{let s=u.get();(s.invalidations,s.held)})}
+    fn uma_before_post()->u32{UMA_IDLE.with(|u|u.get().before_post)}
     // One publication pass that publishes `job` from an idle engine, then its retirement.
     fn idle_pass(fw:&mut Firmware,id:u32,done:&mut Completions){
         fw.engine.pending.push(job(id,false,0,Ok(())));
@@ -1300,78 +1316,73 @@ mod queue_behind_scope {
         fw.publish_checked(done).unwrap();
         fw.engine.flights.clear();
     }
-    #[test]fn uma_idle_check_reads_the_powered_flag_only_for_a_held_manager_on_an_idle_engine(){
+    #[test]fn uma_held_managers_stay_bound_while_the_boot_policy_holds_power(){
         let mut done=vec![];
-        // No shared manager held (render-only work): no flag read on any pass.
-        uma_set(false,Some(false));
-        let mut fw=firmware(vec![job(1,true,0,Ok(()))],vec![(Ok(()),true)]);
-        fw.publish_checked(&mut done).unwrap();
-        assert_eq!(fw.engine.flights.len(),1);
-        fw.allow_behind=true;
-        fw.engine.pending.push(job(2,true,0,Ok(())));
-        fw.stages.push_back(Stage{result:Ok(()),visible:true});
-        fw.publish_checked(&mut done).unwrap();
-        assert_eq!(uma_seen(),(0,0));
-        // A held manager and a flight in flight: the GPU has not powered down, no read.
-        uma_set(true,Some(false));
-        fw.engine.pending.push(job(3,false,0,Ok(())));
-        fw.stages.push_back(Stage{result:Ok(()),visible:true});
-        fw.publish_checked(&mut done).unwrap();
-        assert_eq!(uma_seen(),(0,0));
-        // Nothing pending: no pass work at all.
-        let mut fw=firmware(vec![],vec![]);
-        fw.publish_checked(&mut done).unwrap();
-        assert_eq!(uma_seen(),(0,0));
-    }
-    #[test]fn uma_powered_flag_never_nonzero_at_idle_never_invalidates(){
-        let mut done=vec![];
-        // A flag that stays zero: read on every idle pass, never trusted, nothing invalidated.
-        uma_set(true,Some(false));
+        // The firmware holds the GPU powered: idle passes with a manager held invalidate nothing.
+        uma_set(false,true);
         let mut fw=firmware(vec![],vec![]);
         for id in 1..=4{idle_pass(&mut fw,id,&mut done);}
-        assert_eq!(uma_seen(),(4,0));
-        assert!(!fw.engine.powered_flag_proven);
-        // A flag set only while work runs: passes with work in flight never read it, and at idle
-        // it reads zero, so it is never trusted either.
-        fw.allow_behind=true;
-        fw.engine.pending.push(job(5,false,0,Ok(())));
-        fw.stages.push_back(Stage{result:Ok(()),visible:true});
-        fw.publish_checked(&mut done).unwrap();
-        uma_flag(Some(true));
-        fw.engine.pending.push(job(6,false,0,Ok(())));
-        fw.stages.push_back(Stage{result:Ok(()),visible:true});
-        fw.publish_checked(&mut done).unwrap();
-        fw.engine.flights.clear();
-        uma_flag(Some(false));
-        idle_pass(&mut fw,7,&mut done);
-        assert_eq!(uma_seen(),(6,0));
-        assert!(!fw.engine.powered_flag_proven);
-        // A firmware without the flag keeps the GPU powered: never trusted, nothing invalidated.
-        uma_set(true,None);
-        let mut fw=firmware(vec![],vec![]);
-        idle_pass(&mut fw,8,&mut done);
-        assert_eq!(uma_seen(),(1,0));
-        assert!(!fw.engine.powered_flag_proven);
+        assert_eq!(uma_seen(),(0,true));
+        assert_eq!(fw.engine.stats.uma_idle_invalidations,0);
+        assert_eq!(fw.attempted,[1,2,3,4]);
     }
-    #[test]fn uma_powered_flag_seen_nonzero_at_idle_invalidates_after_power_down(){
+    #[test]fn uma_idle_pass_invalidates_before_posting_when_the_gpu_may_power_off(){
         let mut done=vec![];
-        // Idle and powered: the flag reads nonzero, so it tracks GPU power from now on.
-        uma_set(true,Some(true));
+        // The firmware may power the GPU off: a pass with nothing in flight and a manager held
+        // invalidates, before it posts the pass's first command.
+        uma_set(true,true);
         let mut fw=firmware(vec![],vec![]);
         idle_pass(&mut fw,1,&mut done);
-        assert_eq!(uma_seen(),(1,0));
-        assert!(fw.engine.powered_flag_proven);
-        // Powered down at the next idle pass: every held binding is invalidated.
-        uma_flag(Some(false));
+        assert_eq!(uma_seen(),(1,false));
+        assert_eq!(uma_before_post(),1);
+        assert_eq!(fw.engine.stats.uma_idle_invalidations,1);
+        // Nothing held since: nothing to invalidate.
         idle_pass(&mut fw,2,&mut done);
-        assert_eq!(uma_seen(),(2,1));
-        // Invalidation drops the held state: no read until a shared manager is bound again.
-        idle_pass(&mut fw,3,&mut done);
-        assert_eq!(uma_seen(),(2,1));
-        UMA_IDLE.with(|u|{let mut s=u.get();s.held=true;u.set(s);});
+        assert_eq!(uma_seen(),(1,false));
+        // Every quiescent pass with a manager bound again invalidates again: no timing applies.
+        for id in 3..=5{uma_hold();idle_pass(&mut fw,id,&mut done);}
+        assert_eq!(uma_seen(),(4,false));
+        assert_eq!(fw.engine.stats.uma_idle_invalidations,4);
+        assert_eq!(fw.attempted,[1,2,3,4,5]);
+    }
+    #[test]fn uma_no_idle_invalidation_with_work_in_flight(){
+        let mut done=vec![];
+        // A flight in flight keeps the GPU busy, also when it may power off while idle.
+        uma_set(true,false);
+        let mut fw=firmware(vec![job(1,false,0,Ok(()))],vec![(Ok(()),true)]);
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(fw.engine.flights.len(),1);
+        uma_hold();
+        fw.allow_behind=true;
+        for id in 2..=3{
+            fw.engine.pending.push(job(id,false,0,Ok(())));
+            fw.stages.push_back(Stage{result:Ok(()),visible:true});
+            fw.publish_checked(&mut done).unwrap();
+        }
+        assert_eq!(fw.attempted,[1,2,3]);
+        assert_eq!(fw.engine.flights.len(),3);
+        assert_eq!(uma_seen(),(0,true));
+        assert_eq!(fw.engine.stats.uma_idle_invalidations,0);
+        // Once the flights retired, the next pass invalidates.
+        fw.engine.flights.clear();
         idle_pass(&mut fw,4,&mut done);
-        assert_eq!(uma_seen(),(3,2));
-        assert!(fw.engine.powered_flag_proven,"trust stays for the boot");
+        assert_eq!(uma_seen(),(1,false));
+    }
+    #[test]fn uma_no_idle_invalidation_without_a_held_shared_manager(){
+        let mut done=vec![];
+        // Render-only (or private-only) work holds no shared manager: nothing to invalidate.
+        uma_set(true,false);
+        let mut fw=firmware(vec![job(1,true,0,Ok(()))],vec![(Ok(()),true)]);
+        fw.publish_checked(&mut done).unwrap();
+        fw.engine.flights.clear();
+        for id in 2..=3{idle_pass(&mut fw,id,&mut done);}
+        assert_eq!(uma_seen(),(0,false));
+        assert_eq!(fw.engine.stats.uma_idle_invalidations,0);
+        // Nothing pending: no pass work at all, even with a manager held.
+        uma_set(true,true);
+        let mut fw=firmware(vec![],vec![]);
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(uma_seen(),(0,true));
     }
     #[test]fn publish_checked_uses_transport_without_repeating_session_check(){
         let mut fw=firmware(vec![job(1,false,0,Ok(()))],vec![(Ok(()),true)]);

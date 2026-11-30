@@ -551,6 +551,9 @@ pub(crate) struct Stats {
     pub(crate) behind: u64,
     /// Most flights in flight at once.
     pub(crate) max_flights: u64,
+    /// Publication passes that found the GPU quiescent with a compute UMA manager held while
+    /// the firmware may power the GPU off, and invalidated the held managers.
+    pub(crate) uma_idle_invalidations: u64,
 }
 
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
@@ -699,9 +702,6 @@ pub(crate) struct Engine {
     /// Absolute deadline (`ktime_get_ns`) for busy-state same-queue horizon micro-coalescing
     /// (0 when no batch is held).
     pub(crate) coalesce_deadline_ns: u64,
-    /// The firmware's powered flag read nonzero with nothing in flight on this boot, so it
-    /// tracks GPU power (`note_gpu_idle_if_any`).
-    pub(crate) powered_flag_proven: bool,
     /// Progress tracking of the oldest compute pipes `0..COMPUTE_PIPES` and render flights.
     pub(crate) progress_flight: [u64; sizes::COMPUTE_PIPES + 1],
     pub(crate) progress: [Option<u32>; sizes::COMPUTE_PIPES + 2],
@@ -752,7 +752,6 @@ impl Engine {
             housekeeping_owed: false,
             held_wait: false,
             coalesce_deadline_ns: 0,
-            powered_flag_proven: false,
             progress_flight: [0; sizes::COMPUTE_PIPES + 1],
             progress: [None; sizes::COMPUTE_PIPES + 2],
             stats: KBox::zeroed(GFP_KERNEL)?,
@@ -2127,29 +2126,29 @@ impl Firmware {
         Ok(waits)
     }
 
-    /// Once per publication pass, before anything is posted. A firmware that powers the GPU
-    /// down while idle drops the hardware allocator state of compute UMA managers left bound
-    /// under the hold; with the powered flag showing the GPU down, trust none of them. The GPU
-    /// powers up only for work this host publishes, so a powered GPU has not cycled power since
-    /// its last work. It powers down only after its idle delay, and every pass first retires
-    /// the flights whose receipts are visible, so with a flight still in flight it has not
-    /// powered down either. That keeps the flag read off passes with work in flight and off
-    /// every pass while no shared manager is held (render-only work).
+    /// Once per publication pass, before anything is posted. A compute UMA manager left bound
+    /// under the in-flight hold keeps its allocator cursors only in the hardware
+    /// (`Slots::bind_compute_uma`), so a GPU power-off drops them.
     ///
-    /// The flag is trusted only once it has read nonzero here, with nothing in flight: the GPU
-    /// is then idle and powered, which only a flag that tracks GPU power shows. Until then (a
-    /// flag that stays zero, or one set only while work runs) it invalidates nothing, as for a
-    /// firmware without the flag: such bindings rely on the GPU staying powered while the
-    /// firmware runs, and on the invalidation at system sleep and recovery.
+    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false),
+    /// the GPU cannot lose a bound manager while idle: nothing is invalidated here, and only a
+    /// system sleep or a recovery invalidates. When the firmware may power the GPU off on its
+    /// own, there is no qualified witness of a power loss yet (such as a firmware power-loss
+    /// generation, or a power hold spanning this check through the firmware's consumption of
+    /// the next kick). So every pass that finds nothing in flight, after retiring what it can,
+    /// with a shared manager held, invalidates them all, and their next commands rebuild their
+    /// records. A flight in flight keeps the GPU busy, so a pass with work in flight
+    /// invalidates nothing, nor does one while no shared manager is held (render-only work).
     fn note_gpu_idle_if_any(&mut self) {
-        if !self.engine.flights.is_empty() || !self.slots.compute_uma_held() {
+        if !self.session.idle_power_off()
+            || !self.engine.flights.is_empty()
+            || !self.slots.compute_uma_held()
+        {
             return;
         }
-        match self.session.powered_flag() {
-            Some(true) => self.engine.powered_flag_proven = true,
-            Some(false) if self.engine.powered_flag_proven => self.slots.invalidate_compute_uma(),
-            _ => {}
-        }
+        self.slots.invalidate_compute_uma();
+        let s = &mut self.engine.stats;
+        s.uma_idle_invalidations = s.uma_idle_invalidations.saturating_add(1);
     }
 
     /// Whether `queue`'s recent or active compute work is heavy enough to benefit from 2-pipe

@@ -2255,10 +2255,8 @@ impl Firmware {
         )?;
         writeln!(
             f,
-            "compute_uma: rebuilds {} invalidations {} powered_flag {}",
-            slots.uma_rebuilds,
-            slots.uma_invalidations,
-            u8::from(self.engine.powered_flag_proven)
+            "compute_uma: rebuilds {} invalidations {} idle_invalidations {}",
+            slots.uma_rebuilds, slots.uma_invalidations, s.uma_idle_invalidations
         )?;
         writeln!(
             f,
