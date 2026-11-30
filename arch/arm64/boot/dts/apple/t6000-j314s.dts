@@ -52,6 +52,32 @@
 };
 
 /*
+ * The port controllers' system power state: S3 before a firmware-driven sleep, S0 after it.
+ * Left in S0, a controller keeps raising events after its bus is down, and the SMC wakes the
+ * machine at once with acdetach. Under the sleep's rules a controller that does not take S3
+ * refuses the sleep, and one that does not take S0 again is set up again by the driver.
+ */
+&hpm0 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+/*
  * From the J314s platform device tree (/arm-io/spi2/mesa): the power line
  * is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready line
  * is pin 195, the same lines as J316s.
