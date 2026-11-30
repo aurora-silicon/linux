@@ -637,6 +637,13 @@ static const struct apple_smc_wake_reason apple_smc_t8132_wake_reasons[] = {
 	{ 44, "USB2_wake" }, { 45, "aupo" }, { 48, "rtc" }, { }
 };
 
+/* The T6000's (M1 Pro) */
+static const struct apple_smc_wake_reason apple_smc_t6000_wake_reasons[] = {
+	{ 0, "pwrbtn" }, { 8, "lid" }, { 9, "charger" }, { 10, "codec" }, { 11, "wifibt" },
+	{ 12, "trackpadkeyboard" }, { 14, "sdconn" }, { 40, "acattach" }, { 41, "acdetach" },
+	{ 42, "USB-C_plug" }, { 43, "USB2_plug" }, { 44, "USB2_wake" }, { 45, "aupo" },
+	{ 48, "rtc" }, { }
+};
 /*
  * The state the RTKit callbacks use. A message can arrive as soon as the
  * RTKit is initialised, so this is set up before that.
@@ -762,9 +769,14 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (!smc)
 		return -ENOMEM;
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
-	if (!smc->wake_reasons)
-		smc->wake_reasons = of_device_is_compatible(dev->of_node, "apple,t8132-smc") ?
-				    apple_smc_t8132_wake_reasons : apple_smc_t8140_wake_reasons;
+	if (!smc->wake_reasons) {
+		if (of_device_is_compatible(dev->of_node, "apple,t6000-smc"))
+			smc->wake_reasons = apple_smc_t6000_wake_reasons;
+		else if (of_device_is_compatible(dev->of_node, "apple,t8132-smc"))
+			smc->wake_reasons = apple_smc_t8132_wake_reasons;
+		else
+			smc->wake_reasons = apple_smc_t8140_wake_reasons;
+	}
 	smc->sleep_wake_type = of_property_read_bool(dev->of_node, "apple,sleep-wake-type");
 	smc->sleep_pmvc_set = !of_property_read_u32(dev->of_node, "apple,sleep-pmvc",
 						    &smc->sleep_pmvc);
