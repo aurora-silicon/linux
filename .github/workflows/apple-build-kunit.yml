@@ -338,15 +338,19 @@ jobs:
           GATE: ${{ steps.plan.outputs.gate }}
           HEAD: ${{ steps.plan.outputs.head }}
           STATE: pending
+          MODE: ${{ steps.plan.outputs.full == '1' && 'keep-success' || 'first' }}
           DESC: ${{ steps.plan.outputs.full == '1' && 'Full matrix running' || 'Narrow run; the full matrix runs on approval or kunit-full' }}
         run: |
           [ "$GATE" = 1 ] || exit 0
-          if [ "$STATE" = pending ]; then
-            # A narrow or late run never takes back a full pass already recorded for this head.
+          # One owner per head: full runs own the result (pending at start, then the outcome). A narrow run
+          # only marks a head that has no status yet; any status means a full run has started and owns it.
+          # A full run never takes back a pass for this head when it starts.
+          if [ "$MODE" != terminal ]; then
             last=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
               "$GITHUB_API_URL/repos/$REPO/commits/$HEAD/statuses?per_page=100" |
-              python3 -I -c 'import json,sys;print(next((x["state"] for x in json.load(sys.stdin) if x["context"]=="KUnit full matrix"),""))')
-            [ "$last" = success ] && { echo "full matrix already passed at $HEAD; keeping it"; exit 0; }
+              python3 -I -c 'import json,sys;print(next((x["state"] for x in json.load(sys.stdin) if x["context"]=="KUnit full matrix"),"none"))')
+            if [ "$MODE" = first ] && [ "$last" != none ]; then echo "a full run owns the status at $HEAD ($last)"; exit 0; fi
+            if [ "$last" = success ]; then echo "full matrix already passed at $HEAD; keeping it"; exit 0; fi
           fi
           curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$REPO/statuses/$HEAD" \
@@ -407,7 +411,7 @@ jobs:
     name: Record KUnit full matrix
     needs: [plan, kunit]
     # Records the result for the PR head; never runs PR code.
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.gate == '1' }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.gate == '1' && needs.plan.outputs.full == '1' }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
@@ -417,18 +421,23 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          GATE: '1'
+          # Narrow runs write nothing here; the full run that owns the head records its outcome.
+          GATE: ${{ needs.plan.outputs.full == '1' && '1' || '0' }}
+          MODE: terminal
           HEAD: ${{ needs.plan.outputs.head }}
-          STATE: ${{ needs.plan.outputs.full == '1' && (needs.kunit.result == 'success' && 'success' || (needs.kunit.result == 'failure' && 'failure' || 'pending')) || 'pending' }}
-          DESC: ${{ needs.plan.outputs.full == '1' && (needs.kunit.result == 'success' && 'All suites passed at this head' || (needs.kunit.result == 'failure' && 'A suite failed in the full run' || 'Full run did not finish; re-run it')) || 'Narrow run; the full matrix runs on approval or kunit-full' }}
+          STATE: ${{ needs.kunit.result == 'success' && 'success' || (needs.kunit.result == 'failure' && 'failure' || 'pending') }}
+          DESC: ${{ needs.kunit.result == 'success' && 'All suites passed at this head' || (needs.kunit.result == 'failure' && 'A suite failed in the full run' || 'Full run did not finish; re-run it') }}
         run: |
           [ "$GATE" = 1 ] || exit 0
-          if [ "$STATE" = pending ]; then
-            # A narrow or late run never takes back a full pass already recorded for this head.
+          # One owner per head: full runs own the result (pending at start, then the outcome). A narrow run
+          # only marks a head that has no status yet; any status means a full run has started and owns it.
+          # A full run never takes back a pass for this head when it starts.
+          if [ "$MODE" != terminal ]; then
             last=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
               "$GITHUB_API_URL/repos/$REPO/commits/$HEAD/statuses?per_page=100" |
-              python3 -I -c 'import json,sys;print(next((x["state"] for x in json.load(sys.stdin) if x["context"]=="KUnit full matrix"),""))')
-            [ "$last" = success ] && { echo "full matrix already passed at $HEAD; keeping it"; exit 0; }
+              python3 -I -c 'import json,sys;print(next((x["state"] for x in json.load(sys.stdin) if x["context"]=="KUnit full matrix"),"none"))')
+            if [ "$MODE" = first ] && [ "$last" != none ]; then echo "a full run owns the status at $HEAD ($last)"; exit 0; fi
+            if [ "$last" = success ]; then echo "full matrix already passed at $HEAD; keeping it"; exit 0; fi
           fi
           curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$REPO/statuses/$HEAD" \
