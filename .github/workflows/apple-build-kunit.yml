@@ -274,7 +274,10 @@ jobs:
               return {"include": [dict(suite=s, kunitconfig=k, **({"rust": True} if r else {})) for s, k, r, _ in pick]}
 
           if __name__ == "__main__":
-              files = [l.strip() for l in os.environ.get("FILES", "").splitlines() if l.strip()]
+              # The file list comes from a file, not the environment: a large PR would exceed the per-variable size limit.
+              src = os.environ.get("FILES_FILE")
+              text = open(src).read() if src else os.environ.get("FILES", "")
+              files = [l.strip() for l in text.splitlines() if l.strip()]
               full = os.environ.get("FULL") == "1" or not files
               print(json.dumps(plan(files, full), separators=(",", ":")))
           PLAN
@@ -312,7 +315,7 @@ jobs:
           open(t + "/files.txt", "w").write("\n".join(files))
           FILES
           python3 -I "$RUNNER_TEMP/files.py"
-          m=$(FULL=$(cat "$RUNNER_TEMP/full") FILES=$(cat "$RUNNER_TEMP/files.txt") python3 -I "$RUNNER_TEMP/plan.py")
+          m=$(FULL=$(cat "$RUNNER_TEMP/full") FILES_FILE="$RUNNER_TEMP/files.txt" python3 -I "$RUNNER_TEMP/plan.py")
           n=$(printf '%s' "$m" | python3 -I -c 'import json,sys;print(len(json.load(sys.stdin)["include"]))')
           { echo "matrix=$m"; echo "count=$n"; } >> "$GITHUB_OUTPUT"
           echo "### KUnit plan: $n of 16 suite(s)$( [ "$(cat "$RUNNER_TEMP/full")" = 1 ] && echo ' (full matrix)')" >> "$GITHUB_STEP_SUMMARY"
