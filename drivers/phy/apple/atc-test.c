@@ -1815,3 +1815,152 @@ static struct kunit_suite atcphy_t8152_test_suite = {
 };
 
 kunit_test_suite(atcphy_t8152_test_suite);
+
+static struct apple_atcphy *atcphy_test_alloc_t8103_dp(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_dev(test, false);
+	void *core = kunit_kzalloc(test, 0x15000, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.core = (__force void __iomem *)core;
+	atcphy->hw = &atcphy_hw_t8103;
+	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_HBR2;
+	return atcphy;
+}
+
+static void atcphy_test_t8103_dp_prime_lane(void __iomem *core, enum atcphy_lane lane)
+{
+	void __iomem *tx_shm = core + (lane == APPLE_ATCPHY_LANE_0 ?
+				       LN0_AUSPMA_TX_SHM : LN1_AUSPMA_TX_SHM);
+	void __iomem *rx_shm = core + (lane == APPLE_ATCPHY_LANE_0 ?
+				       LN0_AUSPMA_RX_SHM : LN1_AUSPMA_RX_SHM);
+	void __iomem *rx_top = core + (lane == APPLE_ATCPHY_LANE_0 ?
+				       LN0_AUSPMA_RX_TOP : LN1_AUSPMA_RX_TOP);
+
+	writel(LN_TXA_CLK_EN, tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1);
+	writel(LN_TX_EN, rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19);
+	writel(LN_RX_TXMODE, rx_top + LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE);
+}
+
+static void atcphy_test_t8103_dp_expect_stopped(struct kunit *test, void __iomem *core,
+						enum atcphy_lane lane, bool stopped)
+{
+	void __iomem *tx_shm = core + (lane == APPLE_ATCPHY_LANE_0 ?
+				       LN0_AUSPMA_TX_SHM : LN1_AUSPMA_TX_SHM);
+	void __iomem *rx_shm = core + (lane == APPLE_ATCPHY_LANE_0 ?
+				       LN0_AUSPMA_RX_SHM : LN1_AUSPMA_RX_SHM);
+	void __iomem *rx_top = core + (lane == APPLE_ATCPHY_LANE_0 ?
+				       LN0_AUSPMA_RX_TOP : LN1_AUSPMA_RX_TOP);
+
+	if (stopped) {
+		KUNIT_EXPECT_EQ(test, readl(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0),
+				(u32)(LN_TXA_HIZ | LN_TXA_HIZ_OV));
+		KUNIT_EXPECT_EQ(test, readl(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1) &
+				LN_TXA_CLK_EN, 0U);
+		KUNIT_EXPECT_EQ(test, readl(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19) &
+				LN_TX_EN, 0U);
+		KUNIT_EXPECT_EQ(test, readl(rx_top + LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE) &
+				LN_RX_TXMODE, 0U);
+	} else {
+		KUNIT_EXPECT_EQ(test, readl(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0), 0U);
+		KUNIT_EXPECT_EQ(test, readl(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1),
+				(u32)LN_TXA_CLK_EN);
+		KUNIT_EXPECT_EQ(test, readl(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19),
+				(u32)LN_TX_EN);
+		KUNIT_EXPECT_EQ(test, readl(rx_top + LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE),
+				(u32)LN_RX_TXMODE);
+	}
+}
+
+static void atcphy_test_t8103_dp_stop(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8103_dp(test);
+	void __iomem *core = atcphy->regs.core;
+	u32 apb;
+
+	/* USB3+DP normal orientation: only lane 1 carries DP; lane 0 stays untouched. */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->swap_lanes = false;
+	atcphy_test_t8103_dp_prime_lane(core, APPLE_ATCPHY_LANE_0);
+	atcphy_test_t8103_dp_prime_lane(core, APPLE_ATCPHY_LANE_1);
+	writel(AUSPLL_CLKOUT_MASTER_DRVR_EN, core + AUSPLL_CLKOUT_MASTER);
+	writel(AUSPLL_APB_CMD_OVERRIDE_ACK, core + AUSPLL_APB_CMD_OVERRIDE);
+
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_link_rate, -1);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0) &
+			DP_PMA_BYTECLK_RESET, (u32)DP_PMA_BYTECLK_RESET);
+	KUNIT_EXPECT_EQ(test, readl(core + AUSPLL_CLKOUT_MASTER), 0U);
+	apb = readl(core + AUSPLL_APB_CMD_OVERRIDE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(AUSPLL_APB_CMD_OVERRIDE_CMD, apb), 3U);
+	KUNIT_EXPECT_EQ(test, apb & AUSPLL_APB_CMD_OVERRIDE_REQ, 0U);
+	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_0, false);
+	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_1, true);
+
+	/* Repeated stop is a no-op once dp_link_rate is cleared. */
+	writel(AUSPLL_CLKOUT_MASTER_DRVR_EN, core + AUSPLL_CLKOUT_MASTER);
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, readl(core + AUSPLL_CLKOUT_MASTER),
+			(u32)AUSPLL_CLKOUT_MASTER_DRVR_EN);
+
+	/* 4-lane DP stops both lanes. */
+	atcphy->mode = APPLE_ATCPHY_MODE_DP;
+	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_HBR3;
+	atcphy_test_t8103_dp_prime_lane(core, APPLE_ATCPHY_LANE_0);
+	atcphy_test_t8103_dp_prime_lane(core, APPLE_ATCPHY_LANE_1);
+	writel(0, core + LN0_AUSPMA_TX_SHM + LN_AUSPMA_TX_SHM_TXA_IMP_REG0);
+	writel(0, core + LN1_AUSPMA_TX_SHM + LN_AUSPMA_TX_SHM_TXA_IMP_REG0);
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_link_rate, -1);
+	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_0, true);
+	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_1, true);
+}
+
+static void atcphy_test_t8103_dp_stop_guards(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8103_dp(test);
+	void __iomem *core = atcphy->regs.core;
+
+	writel(AUSPLL_CLKOUT_MASTER_DRVR_EN, core + AUSPLL_CLKOUT_MASTER);
+
+	atcphy->mode_dirty = true;
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), -EBUSY);
+	atcphy->mode_dirty = false;
+
+	atcphy->pipe_pending = true;
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), -EBUSY);
+	atcphy->pipe_pending = false;
+
+	atcphy->tunnel_clock_on = true;
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), -EBUSY);
+	atcphy->tunnel_clock_on = false;
+
+	atcphy->tunnel_saved = true;
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), -EBUSY);
+	atcphy->tunnel_saved = false;
+
+	KUNIT_EXPECT_EQ(test, atcphy->dp_link_rate, ATCPHY_DP_LINK_RATE_HBR2);
+	KUNIT_EXPECT_EQ(test, readl(core + AUSPLL_CLKOUT_MASTER),
+			(u32)AUSPLL_CLKOUT_MASTER_DRVR_EN);
+
+	/* Non-DP mode clears cached rate without touching DP registers. */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	KUNIT_EXPECT_EQ(test, atcphy_dp_stop(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_link_rate, -1);
+	KUNIT_EXPECT_EQ(test, readl(core + AUSPLL_CLKOUT_MASTER),
+			(u32)AUSPLL_CLKOUT_MASTER_DRVR_EN);
+}
+
+static struct kunit_case atcphy_t8103_dp_test_cases[] = {
+	KUNIT_CASE(atcphy_test_t8103_dp_stop),
+	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
+	{}
+};
+
+static struct kunit_suite atcphy_t8103_dp_test_suite = {
+	.name = "phy-apple-atc-t8103-dp",
+	.test_cases = atcphy_t8103_dp_test_cases,
+};
+
+kunit_test_suite(atcphy_t8103_dp_test_suite);

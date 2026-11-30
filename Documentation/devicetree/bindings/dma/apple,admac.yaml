@@ -58,9 +58,13 @@ properties:
           - const: apple,t6050-admac
           - const: apple,t8140-admac
       - description:
-          A T6050 display engine's own ADMAC (ADT "self-actuated"), which
-          feeds the engine's DisplayPort audio.
-        const: apple,t6050-display-admac
+          A T6050 or T8142 display engine's own ADMAC (ADT "self-actuated"),
+          which feeds the engine's DisplayPort audio.
+        oneOf:
+          - const: apple,t6050-display-admac
+          - items:
+              - const: apple,t8142-display-admac
+              - const: apple,t6050-display-admac
 
   reg:
     maxItems: 1
