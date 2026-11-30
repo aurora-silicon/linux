@@ -6614,7 +6614,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
-	if (!dart->dapf_count && dart->hw->type == DART_T8020 &&
+	if (!dart->dapf_count &&
+	    (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000) &&
 	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf")) {
 		/* Read back once the DART is powered, below. */
 		dart->dapf = devm_platform_ioremap_resource_byname(pdev, "dapf");
