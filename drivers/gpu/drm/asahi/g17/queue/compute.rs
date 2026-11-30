@@ -1045,6 +1045,20 @@ impl Queue {
         })
     }
 
+    /// Takes the rest of its allowance from the command at [`Self::timeout_head`] if that is
+    /// `head` ([`crate::g17::timeout::Verdict::forfeits`]). Returns whether it lost one. The
+    /// whole head is compared, so a command whose allowance ended since the verdict (its
+    /// `excused` changed) keeps nothing to lose and is skipped.
+    pub(crate) fn forfeit_head(&self, head: crate::g17::timeout::Head) -> bool {
+        if self.timeout_head() != Some(head) {
+            return false;
+        }
+        self.active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .is_some_and(|active| active.packet.forfeit_allowance())
+    }
+
     pub(crate) fn can_classify_timeout(&self, packet: &Arc<Packet>) -> bool {
         !self.quarantined && self.owns_packet(packet)
     }
@@ -1109,7 +1123,10 @@ impl Queue {
     /// A completion hint can require a second visibility/recordless pass even
     /// when firmware has no more events to send. Do not poll idle or failed queues.
     pub(crate) fn retirement_polling(&self) -> bool {
-        self.configuration.is_some() || (!self.quarantined && self.retire_pending)
+        self.configuration.is_some()
+            || (!self.quarantined
+                && (self.retire_pending
+                    || self.active.front().is_some_and(|a| a.observed.is_some())))
     }
 
     /// A release has no completion event: keep observing the control consumer
@@ -1140,6 +1157,7 @@ impl Queue {
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {
         self.retired_by_teardown
             || self.retire_pending
+            || self.active.front().is_some_and(|a| a.observed.is_some())
             || masks.is_none_or(|m| m[self.qid() as usize / 64] & (1 << (self.qid() % 64)) != 0)
     }
 
@@ -1487,7 +1505,11 @@ impl Queue {
         for active in self.active.iter_mut() {
             let completion = &active.packet.completion;
             // A command whose stamp is owed ran and has its result.
-            if active.stamps_owed || completion.spared() || completion.guilty() {
+            if active.stamps_owed
+                || completion.spared()
+                || completion.guilty()
+                || completion.forfeited()
+            {
                 continue;
             }
             if dropped {
