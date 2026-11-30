@@ -619,9 +619,6 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let has_render = pending
                 .iter()
                 .any(|(command, _, _)| matches!(command, Validated::Render { .. }));
-            if has_render {
-                self.context.note_render();
-            }
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(pending.iter().map(|(cmd, _, _)| cmd.long_job())) {
                 for (command, _, _) in pending.iter_mut() {
