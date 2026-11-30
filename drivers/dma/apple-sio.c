@@ -225,11 +225,23 @@ struct sio_hw_data {
 	bool commit_early;
 	/* Acknowledge OSLog counters so pending logs do not stall AP idle. */
 	bool oslog_echo;
+	/*
+	 * Idled late with its context and buffers kept, and restarted from there once
+	 * the sleep has cut its power: see sio_park_kept().
+	 */
+	bool park_kept;
 	/* DMA arrays owned by the driver, if not protocol 9's */
 	const struct sio_dma_arrays *arrays;
 	int (*check_boot_tables)(struct device *dev);
 	/* The boot loader's tables in this firmware's order, if not as listed */
 	int (*send_dt_params)(struct sio_data *sio);
+};
+
+/* The firmware of a park_kept SIO across a deep sleep */
+enum sio_fw_state {
+	SIO_FW_RUNNING,		/* zero, as after probe */
+	SIO_FW_PARKED,		/* idle and stopped for the sleep: nothing is sent */
+	SIO_FW_LOST,		/* did not go idle or start again: left alone until a reboot */
 };
 
 struct sio_data {
@@ -252,6 +264,7 @@ struct sio_data {
 	 * sio_synchronize() is bounded (sio_pm_prepare()).
 	 */
 	bool sleeping;
+	enum sio_fw_state fw_state;
 	bool firmware_only;
 	/* Protocol 10 firmware given the earlier boot tables: no DMA, which would crash it */
 	bool tables_mismatch;
@@ -729,6 +742,16 @@ static const struct sio_hw_data sio_hw_generic = {
 	.cfg_word4 = 0x800,
 };
 
+/*
+ * T6000 (M1 Pro): parked late for a deep sleep, as macOS does, and restarted with its
+ * context once the sleep has cut its power.
+ */
+static const struct sio_hw_data sio_hw_t6000 = {
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+	.park_kept = true,
+};
+
 static const struct sio_hw_data sio_hw_t6030 = {
 	.stop_at_commit = true,
 	.commit_no_cpu_down = true,
@@ -815,6 +838,7 @@ static const struct of_device_id sio_of_match[] = {
 	 */
 	{ .compatible = "apple,t8122-sio", .data = &sio_hw_t8140 },
 	{ .compatible = "apple,t6030-sio", .data = &sio_hw_t6030 },
+	{ .compatible = "apple,t6000-sio", .data = &sio_hw_t6000 },
 	{ .compatible = "apple,sio", .data = &sio_hw_generic },
 	{ }
 };
@@ -1399,11 +1423,11 @@ static bool sio_fill_in_old_locked(struct sio_chan *siochan)
 				     FIELD_PREP(SIOMSG_TYPE, MSG_ISSUE) |
 				     FIELD_PREP(SIOMSG_DATA, sio_coproc_desc_slot(sio, d)),
 				     sio_handle_issue_ack, (void *)(uintptr_t)tx->vd.tx.cookie);
-	if (ret < 0)
+	if (ret >= 0)
+		siochan->pending++;
+	else if (ret != -ESHUTDOWN)
 		dev_err_ratelimited(sio->dev, "can't issue on chan %d ninflight %d: %d\n",
 				    siochan->no, tx->ninflight, ret);
-	else
-		siochan->pending++;
 	return true;
 }
 
@@ -1425,8 +1449,9 @@ static bool sio_fill_in_ring_locked(struct sio_chan *siochan)
 				     FIELD_PREP(SIOMSG_DATA, sio_coproc_desc_slot(sio, d)),
 				     sio_handle_issue_ack, NULL);
 	if (ret < 0) {
-		dev_err_ratelimited(sio->dev, "can't issue on chan %d ninflight %d: %d\n",
-				    siochan->no, siochan->nissued, ret);
+		if (ret != -ESHUTDOWN)
+			dev_err_ratelimited(sio->dev, "can't issue on chan %d ninflight %d: %d\n",
+					    siochan->no, siochan->nissued, ret);
 		return false;
 	}
 	/* The ack takes the channel lock, held here. */
@@ -2399,6 +2424,10 @@ static int _sio_send_siomsg(struct sio_data *sio, u64 msg, bool atomic,
 	unsigned long generation;
 	int tag, ret;
 
+	/* Not to a firmware parked for a deep sleep, or one that did not start again */
+	if (READ_ONCE(sio->fw_state) != SIO_FW_RUNNING)
+		return -ESHUTDOWN;
+
 	tag = sio_alloc_tag(sio, msg, atomic, ack_callback, cookie, &generation);
 	if (tag < 0)
 		return tag;
@@ -2859,9 +2888,13 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
+/*
+ * A park_kept SIO is idled by its own late suspend for a deep sleep and needs a live
+ * firmware there: it stays runtime-active, as one stopped at the commit does.
+ */
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->stop_at_commit;
+	return !sio->hw->commit_stop && !sio->hw->stop_at_commit && !sio->hw->park_kept;
 }
 
 static int sio_probe(struct platform_device *pdev)
@@ -3255,6 +3288,83 @@ static __maybe_unused int sio_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * A deep sleep of a SoC whose SIO is parked late with its context kept. Not a dry run, which
+ * cuts no power: there the SIO stays as for s2idle, as a parked one would stay stopped.
+ */
+static __maybe_unused bool sio_park_kept(struct sio_data *sio)
+{
+	return sio->hw->park_kept && pm_suspend_target_state == PM_SUSPEND_MEM &&
+	       pm_suspend_via_firmware() && !apple_sleep_dry_run();
+}
+
+/*
+ * The deep sleep cuts the SIO's power. As macOS does before it, tell the firmware
+ * that the AP goes idle, idle it and stop its CPU, with its buffers and its state
+ * left where they are: after the power cut it carries on from there. In the late
+ * phase, once every device has suspended, as a stopped firmware only starts again
+ * after a power cut.
+ */
+static __maybe_unused int sio_park_kept_suspend_late(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	/* Still stopped from a sleep that was given up, or left alone */
+	if (sio->fw_state != SIO_FW_RUNNING)
+		return 0;
+
+	ret = apple_rtkit_ap_power_timeout(sio->rtk, false, 2000);
+	if (!ret)
+		ret = apple_rtkit_idle_iop(sio->rtk);
+	if (ret) {
+		dev_err(dev, "the firmware did not go idle (%d), no DisplayPort sound until a reboot\n",
+			ret);
+		WRITE_ONCE(sio->fw_state, SIO_FW_LOST);
+		return 0;
+	}
+	apple_rtkit_detach_keep(sio->rtk);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	WRITE_ONCE(sio->fw_state, SIO_FW_PARKED);
+
+	return 0;
+}
+
+static __maybe_unused int sio_park_kept_resume(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	/* This sleep's suspend_late did not park it (it gave up, or the firmware is lost) */
+	if (sio->fw_state != SIO_FW_PARKED)
+		return 0;
+
+	/* Given up on the way down: stopped it stays, until a sleep that cuts the power */
+	if (!pm_resume_via_firmware()) {
+		dev_warn(dev, "no DisplayPort sound until the next sleep: this one was given up\n");
+		return 0;
+	}
+
+	ret = apple_rtkit_reinit_keep(sio->rtk);
+	if (!ret) {
+		writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+		ret = apple_rtkit_wake_keep_ap(sio->rtk);
+	}
+	if (!ret)
+		ret = apple_rtkit_restart_started_eps(sio->rtk);
+	if (!ret)
+		ret = apple_rtkit_ap_power_timeout(sio->rtk, true, 2000);
+	if (ret) {
+		dev_err(dev, "the firmware did not start again (%d), no DisplayPort sound until a reboot\n",
+			ret);
+		WRITE_ONCE(sio->fw_state, SIO_FW_LOST);
+		return 0;
+	}
+	WRITE_ONCE(sio->fw_state, SIO_FW_RUNNING);
+
+	return 0;
+}
+
 /* One stopped at the sleep commit stays up through system suspend. */
 static __maybe_unused int sio_system_suspend(struct device *dev)
 {
@@ -3267,6 +3377,14 @@ static __maybe_unused int sio_system_resume(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
+	/*
+	 * As this sleep's late suspend went: sio_park_kept() holds for the whole suspend
+	 * cycle. A firmware still parked by an earlier, refused deep sleep stays stopped
+	 * through an s2idle or a dry run, sends nothing (-ESHUTDOWN) and starts again after
+	 * the next power cut.
+	 */
+	if (sio_park_kept(sio))
+		return sio_park_kept_resume(dev);
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
 }
 
@@ -3276,6 +3394,10 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	int i, ret;
 
 	if (!pm_suspend_via_firmware() || sio->asleep || sio->rpm_stopped)
+		return 0;
+	if (sio_park_kept(sio))
+		return sio_park_kept_suspend_late(dev);
+	if (sio->hw->park_kept)
 		return 0;
 
 	for (i = 0; i < sio->nchannels; i++) {
