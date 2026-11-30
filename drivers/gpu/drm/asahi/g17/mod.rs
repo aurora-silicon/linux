@@ -1293,6 +1293,8 @@ struct Shared {
     #[pin]
     feed_work: Work<Shared, FEED_WORK>,
     preparations: Arc<preparation::Gate>,
+    #[pin]
+    compute_provision: Mutex<()>,
     /// Compute admission waiting for a physical channel: signalled when a channel becomes
     /// reusable or shareable, a QID or slot is returned, or a pool vacancy is witnessed.
     channels: Arc<availability::Availability>,
@@ -2205,6 +2207,7 @@ impl Gpu {
                 reclaim <- new_mutex!(reclaim, "g17::Shared::reclaim"),
                 stop <- new_mutex!((), "g17::Shared::stop"),
                 state <- new_mutex!(None, "g17::Shared::state"),
+                compute_provision <- new_mutex!((), "g17 compute provisioning"),
                 actuators <- new_mutex!(thermal::Actuators::new(), "g17::Shared::actuators"),
                 port: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             }),

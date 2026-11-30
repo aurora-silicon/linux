@@ -408,8 +408,9 @@ impl Pages {
         let (backing, charge) = match client {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size as u64)?;
-                let backing = alloc.lower_user_charged(size, mmu::UAT_PGSZ as u64,
-                    mmu::PROT_GPU_SHARED_RW)?;
+                let backing = client.charging(|| alloc.lower_user_charged(
+                    size, mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW,
+                ))?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (backing, Some(charge))
@@ -1104,16 +1105,17 @@ impl ComputePool {
     }
 
     /// Binds `objects` and `pages` to the pool slot of `qid`: stores only.
-    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages) -> Result<Self> {
-        if qid > super::fw::kick::QID_MAX {
-            return Err(EINVAL);
-        }
-        let PoolObjects { mut control, state } = objects;
-        let id = Self::slot(qid);
-        let m5 = pages.is_m5();
-        Self::initialize_control(&mut control, &pages, id, state.gpu_va(), [0; 8])?;
+    pub(crate) fn prepare(objects: &mut PoolObjects, qid: u8, pages: &Pages) -> Result {
+        if qid > super::fw::kick::QID_MAX { return Err(EINVAL); }
+        Self::initialize_control(&mut objects.control, pages, Self::slot(qid), objects.state.gpu_va(), [0; 8])?;
         fence(Ordering::SeqCst);
-        Ok(Self { pages: Some(pages), client_vm: 0, control, state, id, m5 })
+        Ok(())
+    }
+
+    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages, client_vm: u64) -> Self {
+        let PoolObjects { control, state } = objects;
+        let m5 = pages.is_m5();
+        Self { pages: Some(pages), client_vm, control, state, id: Self::slot(qid), m5 }
     }
     /// The pool slot (buffer slot) of `qid`'s pool.
     pub(crate) fn slot(qid: u8) -> u16 {

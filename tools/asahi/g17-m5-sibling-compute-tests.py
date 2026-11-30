@@ -179,7 +179,8 @@ def build_harness(mutation=None):
         and 'PoolBorrow' not in queue_src
         and 'shared_pool' not in queue_src
         and 'self.install_fresh(firmware, reservation, required, channel_index)' in try_add_sib_fn
-        and 'compute::pool_descriptor(&pages, reservation.id.qid())?' in item(runtime_src, 'fn install_fresh(')
+        and '|row| firmware.init.install_compute_pool(row)' in item(runtime_src, 'fn install_fresh(')
+        and 'install_row(pool_descriptor(pages, id.qid())?)?' in item(queue_src, 'pub(crate) fn new_channel(')
         and ordered_ok(source_fn, 'if queue.pool_vacant() {',
                        '} else if queue.pool_serves(vm) && queue.backing_free_for(owner) {',
                        '!queue.pool_fits(required)', '&mut warm')

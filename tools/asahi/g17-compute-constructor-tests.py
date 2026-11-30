@@ -47,11 +47,14 @@ struct Admission<'a>(std::marker::PhantomData<&'a ()>);
 const ADMISSION: Admission<'static> = Admission(std::marker::PhantomData);
 impl Admission<'_>{fn check(&self)->Result{if CANCEL.load(Ordering::SeqCst){Err(ECANCELED)}else{Ok(())}}}
 struct Gate;struct Lease;
-impl Gate{fn enter_until(&self,a:&Admission<'_>)->Result<Lease>{a.check()?;Ok(Lease)}}
+impl Gate{fn enter(&self,_:bool)->Result<Lease>{Ok(Lease)} fn enter_until(&self,a:&Admission<'_>)->Result<Lease>{a.check()?;Ok(Lease)}}
 impl Lease{fn is_current(&self)->bool{CURRENT.load(Ordering::SeqCst)}}
 struct State(Mutex<Option<Box<Firmware>>>);
 impl State{fn lock(&self)->MutexGuard<'_,Option<Box<Firmware>>>{self.0.lock().unwrap()}}
-struct Shared{preparations:Gate,state:State,crashed:AtomicBool}
+struct Variant{compute:Layout}
+struct Layout(bool);impl Layout{fn needs_shared_aperture(&self)->bool{self.0}}
+struct Builder(Mutex<()>);impl Builder{fn lock(&self)->MutexGuard<'_,()>{self.0.lock().unwrap()}}
+struct Shared{variant:Variant,compute_provision:Builder,preparations:Gate,state:State,crashed:AtomicBool}
 impl Shared{fn drm(&self)->Result<()>{Ok(())}}
 struct Context{m5:bool}impl Context{fn vm(&self)->&(){&()} fn is_m5(&self)->bool{self.m5}}
 struct Backend{shared:Shared,context:Context}
@@ -79,14 +82,19 @@ impl Backend{
 ''' + methods + r'''
 }
 fn backend(m5:bool,shared:bool,scheduler:bool)->Backend{
- Backend{context:Context{m5},shared:Shared{preparations:Gate,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),
+ Backend{context:Context{m5},shared:Shared{variant:Variant{compute:Layout(!m5)},compute_provision:Builder(Mutex::new(())),preparations:Gate,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),
   init:Init{shared,scheduler,cached:0},queues:Queues{prepared_shared:None,prepared_scheduler:None}}))))}}
 }
 fn fw<'a>(b:&'a Backend)->MutexGuard<'a,Option<Box<Firmware>>>{b.shared.state.lock()}
 fn main(){
  // SUBMIT: allocates what is neither installed nor prepared, once.
  let b=backend(false,false,false);
- assert_eq!(b.provision_shared(),Ok(()));
+ let start=std::sync::Barrier::new(8);
+ std::thread::scope(|scope| {
+     for _ in 0..8 {
+         scope.spawn(|| { start.wait(); assert_eq!(b.provision_shared(),Ok(())); });
+     }
+ });
  assert_eq!(ALLOCATED.load(Ordering::SeqCst),2);
  assert!(fw(&b).as_ref().unwrap().queues.prepared_shared.is_some()&&fw(&b).as_ref().unwrap().queues.prepared_scheduler.is_some());
  assert_eq!(b.provision_shared(),Ok(()));

@@ -65,8 +65,8 @@ def sources(mutation):
               'queue/mod.rs', 'queue/compute/reserve.rs']}
     if mutation == 'allocating-bind':
         files['freelist.rs'] = files['freelist.rs'].replace(
-            '        let PoolObjects { mut control, state } = objects;',
-            '        let PoolObjects { mut control, state } = objects;\n'
+            '        let PoolObjects { control, state } = objects;',
+            '        let PoolObjects { control, state } = objects;\n'
             '        let _ = alloc.kernel(CONTROL_SIZE, 0, mmu::PROT_GPU_FW_SHARED_RW, CpuMap::WriteCombined);', 1)
     elif mutation == 'allocating-graph':
         files['queue/compute.rs'] = files['queue/compute.rs'].replace(
@@ -104,7 +104,8 @@ def sources(mutation):
 BINDS = [
     ('freelist.rs', 'pub(crate) fn bind(objects: PoolObjects', 'binding pool objects to a QID'),
     ('kick.rs', 'pub(crate) fn compute(ring: ComputeRing', 'binding a kick ring to a QID'),
-    ('queue/compute.rs', 'impl Graph {\n    /// Writes', "writing an owner's queue record"),
+    ('queue/compute.rs', 'fn initialize(graph: &mut KernelObject', "writing an owner's queue record"),
+    ('queue/compute.rs', 'fn new(\n        objects: GraphObjects', 'assembling a fresh graph'),
     ('queue/compute.rs', 'pub(crate) fn new_channel(', 'assembling a fresh queue'),
 ]
 
@@ -134,7 +135,18 @@ def structure(files):
                             f'publication {signature.strip()} allocates ({m.group(0)})')
     backend = files['runtime/backend.rs']
     provision = item(runtime, '    fn provision_backing(')
+    channel = item(files['queue/compute.rs'], 'pub(crate) fn new_channel(')
+    fresh = item(runtime, '    fn install_fresh(')
     checks = {
+        'failed channel construction returns the kit, pages and ring to their owner':
+            ordered(channel, 'KBox::<Self>::new_uninit', 'Graph::map_binding(', 'install_row(', 'backing.take()')
+            and '?' not in channel.split('backing.take()', 1)[1],
+        'a failed build restores the reservation':
+            ordered(fresh, 'Queue::new_channel(', 'cancel_compute(reservation)', 'put_back(self.owner, Some(pages), Some(ring), Some(kit))'),
+        'M5 pool population uses the DRM opener':
+            'client.charging(|| alloc.lower_user_charged(' in files['freelist.rs'],
+        'charged backing from a closed owner cannot be rebound to a different client':
+            'self.backing_owner == Some(owner)' in item(files['queue/compute.rs'], 'pub(crate) fn backing_free_for('),
         'SUBMIT provisions before validation returns': 'self.provision_compute(required)' in item(backend, '    fn ensure_compute('),
         'SUBMIT charges pages and ring to the client, the kit is device memory': ordered(
             provision, 'let charged = super::object::Allocator { dev: &dev, uat: &uat, client };',
@@ -307,8 +319,6 @@ def check(files):
             failures.append(f'FAIL line 0: {name}: {signature!r} is missing')
             continue
         body = item(text, signature)
-        if signature.startswith('impl Graph'):
-            body = item(body, 'fn new(')
         for m in ALLOCATING.finditer(code(body)):
             line = text.count('\n', 0, text.index(signature)) + code(body).count('\n', 0, m.start()) + 1
             failures.append(f'FAIL line {line}: {name}: {why} allocates ({m.group(0)})')

@@ -273,21 +273,7 @@ impl GraphObjects {
 
 impl Graph {
     /// Writes `context`'s queue record into `objects`: stores only.
-    fn new(
-        objects: GraphObjects,
-        ring: DescriptorRing,
-        context: &Context,
-        pointers: PointerLayout,
-        operand_state: &'static OperandState,
-        board: Option<&'static Board>,
-        program: ComputeProgram,
-        m5: bool,
-        mcache: bool,
-    ) -> Result<Self> {
-        let GraphObjects {
-            preempt, usage, operand, support, m5_timestamps, mut graph, context_low, context_high,
-            records, cached_records,
-        } = objects;
+    fn initialize(graph: &mut KernelObject, context: &Context, pointers: PointerLayout, m5: bool) -> Result {
         let graph_va = graph.gpu_va();
         graph.initialize::<GraphLayout>(0, |view| {
             view.pointers = PointerBlock::new(&pointers)?;
@@ -313,7 +299,24 @@ impl Graph {
         } else {
             graph.write(0, QueueRecord::new(&record))?;
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    fn new(
+        objects: GraphObjects,
+        ring: DescriptorRing,
+        pointers: PointerLayout,
+        operand_state: &'static OperandState,
+        board: Option<&'static Board>,
+        program: ComputeProgram,
+        m5: bool,
+        mcache: bool,
+    ) -> Self {
+        let GraphObjects {
+            preempt, usage, operand, support, m5_timestamps, graph, context_low, context_high,
+            records, cached_records,
+        } = objects;
+        Self {
             m5,
             ring: Some(ring),
             preempt,
@@ -333,7 +336,7 @@ impl Graph {
             board,
             program,
             mcache,
-        })
+        }
     }
 
     /// All fallible mapping work finishes before replacing a physical queue's logical owner.
@@ -343,23 +346,32 @@ impl Graph {
         kick_alias: mmu::KernelMapping,
         pool_alias: Option<mmu::KernelMapping>,
     ) -> Result<Binding> {
+        Self::map_binding(
+            self.m5, self.ring.as_ref().ok_or(EAGAIN)?, &self.preempt, &self.usage,
+            &self.operand, self.context_low.as_ref(), context, kick_alias, pool_alias,
+        )
+    }
+
+    fn map_binding(
+        m5: bool, ring: &DescriptorRing, preempt: &KernelObject, usage: &KernelObject,
+        operand: &KernelObject, context_low: Option<&KernelObject>, context: Arc<Context>,
+        kick_alias: mmu::KernelMapping, pool_alias: Option<mmu::KernelMapping>,
+    ) -> Result<Binding> {
         if !context.is_current() {
             return Err(EFAULT);
         }
         let vm = context.vm();
-        if !self.m5 { vm.install_job_context_aliases()?; }
-        let descriptors = self.descriptor_alias(vm)?;
-        let prot = if self.m5 { mmu::PROT_GPU_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
+        if !m5 { vm.install_job_context_aliases()?; }
+        let descriptors = ring.object.map_alias(vm, ring.low.iova(), mmu::PROT_GPU_SHARED_RO)?;
+        let prot = if m5 { mmu::PROT_GPU_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
         let page = mmu::UAT_PGSZ as u64;
         let private = vm.client_private_range();
-        let preempt = self
-            .preempt
+        let preempt = preempt
             .alias_in(vm, private.clone(), page, prot)?;
-        let usage = self.usage.alias_in(vm, private.clone(), page, prot)?;
-        let operand = self
-            .operand
+        let usage = usage.alias_in(vm, private.clone(), page, prot)?;
+        let operand = operand
             .alias_in(vm, private.clone(), page, prot)?;
-        let queue_context = self.context_low.as_ref()
+        let queue_context = context_low
             .map(|context| context.alias_in(vm, private.clone(), page, prot)).transpose()?;
         Ok(Binding {
             _kick_alias: kick_alias,
@@ -817,9 +829,7 @@ impl Queue {
                   identity."
     )]
     pub(crate) fn new_channel(
-        kit: Kit,
-        pages: crate::g17::freelist::Pages,
-        ring: DescriptorRing,
+        backing: &mut Option<(Kit, crate::g17::freelist::Pages, DescriptorRing)>,
         id: kick::Id,
         owner: u64,
         context: Arc<Context>,
@@ -830,20 +840,32 @@ impl Queue {
         m5: bool,
         mcache: bool,
         channel_index: u8,
-    ) -> Result<Self> {
-        let Kit { pool, kick, graph } = kit;
-        let mut pool = ComputePool::bind(pool, id.qid(), pages)?;
-        let mut kick = kick::Queue::compute(kick, id)?;
+        install_row: impl FnOnce(PoolDescriptor) -> Result,
+    ) -> Result<KBox<Self>> {
+        let (kit, pages, ring) = backing.as_mut().ok_or(ENOSPC)?;
+        if id.engine() != DataMaster::Compute { return Err(EINVAL); }
+        let boxed = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let (active, replays) = (Fifo::new()?, Fifo::new()?);
-        let mut graph =
-            Graph::new(graph, ring, &context, pointers, operand_state, board, program, m5, mcache)?;
-        let kick_alias = kick.map_client(context.vm())?;
-        let pool_alias = Some(pool.map_client(context.vm())?);
-        let binding = graph.bind(context.clone(), kick_alias, pool_alias)?;
+        let source_readers = Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?;
+        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;
+        Graph::initialize(&mut kit.graph.graph, &context, pointers, m5)?;
+        let kick_alias = kit.kick.map_client(context.vm())?;
+        let pool_alias = Some(pages.map_client(context.vm())?);
+        let binding = Graph::map_binding(
+            m5, ring, &kit.graph.preempt, &kit.graph.usage, &kit.graph.operand,
+            kit.graph.context_low.as_ref(), context.clone(), kick_alias, pool_alias,
+        )?;
+        // Until the row is visible a failure returns the original backing to
+        // its owner. Every remaining step is an infallible ownership transfer.
+        install_row(pool_descriptor(pages, id.qid())?)?;
+        let (kit, pages, ring) = backing.take().expect("borrowed fresh backing");
+        let pool = ComputePool::bind(kit.pool, id.qid(), pages, context.vm().id());
+        let kick = kick::Queue::compute(kit.kick, id);
+        let graph = Graph::new(kit.graph, ring, pointers, operand_state, board, program, m5, mcache);
         context.mark_published();
         context.note_compute_binding(true);
         crate::g17::trace::bind(crate::g17::trace::COMPUTE, kick.id().qid(), context.id(), 0);
-        Ok(Self {
+        Ok(boxed.write(Self {
             owner: Some(owner),
             channel_index,
             binding_noted: true,
@@ -898,9 +920,9 @@ impl Queue {
             quarantine_error: None,
             failure_status_pending: false,
             retirement_proved: false,
-            source_readers: Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?,
+            source_readers,
             source_hint: crate::g17::sync_input::ReaderHint::new(),
-        })
+        }))
     }
     /// The firmware failed the command whose completion stamp is `stamp`. It writes a
     /// zero-duration completion record for it, which quarantines the queue, but stores no
@@ -2054,10 +2076,9 @@ impl Queue {
     pub(crate) fn backing_owner(&self) -> Option<u64> {
         self.backing_owner
     }
-    /// Whether `owner` may be bound to the backing this queue holds: its own, or one whose owner
-    /// closed. Another open owner's backing goes back to it first.
+    /// Only the provisioning owner can retain the charged pages and ring across a rebind.
     pub(crate) fn backing_free_for(&self, owner: u64) -> bool {
-        self.backing_owner.is_none_or(|holder| holder == owner)
+        self.backing_owner == Some(owner)
     }
     /// Whether the pool pages this queue holds, given back or not, serve `required`.
     pub(crate) fn backing_fits(&self, required: ComputeCapacity) -> bool {

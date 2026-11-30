@@ -1353,22 +1353,6 @@ impl Registry {
         Ok(entry)
     }
 
-    /// The caller checked its preparation epoch and retained the same device
-    /// session before placing this graph where publication can find it.
-    pub(super) fn install_compute(
-        &mut self,
-        reservation: ComputeReservation,
-        queue: &mut Option<KBox<compute::Queue>>,
-    ) -> Result {
-        let built = queue.as_ref().ok_or(EINVAL)?;
-        if built.qid() != reservation.id.qid() || built.owner() != Some(reservation.owner) {
-            return Err(EIO);
-        }
-        let entry = self.reserved(reservation)?;
-        entry.queue.put(queue.take());
-        Ok(())
-    }
-
     pub(super) fn cancel_compute(&mut self, reservation: ComputeReservation) -> Result {
         self.reserved(reservation)?;
         self.qids.cancel_unpublished(reservation.id)?;
@@ -1816,7 +1800,7 @@ impl Backend {
     fn shared_compute(&self, admission: &Admission<'_>) -> Result {
         // The shared aperture is G17P compute state. M5 compute queues need only
         // their own pools, and the objects it would install are not M5's.
-        if self.context.is_m5() {
+        if !self.shared.variant.compute.needs_shared_aperture() {
             return Ok(());
         }
         admission.check()?;
@@ -1872,9 +1856,8 @@ impl Backend {
 
     /// Builds and installs a fresh compute queue for `reservation` as this owner's channel
     /// `channel_index`, from the kit and backing its SUBMIT provisioned: under the device mutex,
-    /// allocating no device memory. The pool row, and on G17P the global scheduler, are installed
-    /// first. On failure the reservation is cancelled, or the queue that was built comes back for
-    /// [`Self::finish_uninstalled_compute`]. Unused spares come back to be freed off the mutex.
+    /// allocating no device memory. Publish the pool row only after the channel and aliases
+    /// are ready. On failure, cancel the QID and restore all three spares to the owner.
     fn install_fresh(
         &self,
         firmware: &mut super::Firmware,
@@ -1883,55 +1866,39 @@ impl Backend {
         channel_index: u8,
     ) -> (Result, Option<Uninstalled>, compute::Vacated) {
         let none = || compute::Vacated::spares(None, None, None);
-        let Some((kit, pages, ring)) = firmware.queues.take_fresh(self.owner, required) else {
-            let _ = firmware.queues.cancel_compute(reservation);
-            return (Err(ENOSPC), None, none());
-        };
+        let mut backing = firmware.queues.take_fresh(self.owner, required);
         let installed = (|| {
-            firmware.queues.reserved(reservation)?;
-            firmware.init.install_compute_pool(
-                compute::pool_descriptor(&pages, reservation.id.qid())?)?;
-            // The global scheduler is retained even if this queue's graph fails.
-            // It is G17P compute state; M5 has none.
-            if !self.context.is_m5() && !firmware.init.has_compute_scheduler() {
+            if backing.is_none() { return Err(ENOSPC); }
+            if self.shared.variant.compute.needs_shared_aperture() && !firmware.init.has_compute_scheduler() {
                 let scheduler = firmware.queues.prepared_scheduler.take().ok_or(EIO)?;
                 firmware.init.install_compute_scheduler(scheduler)?;
             }
+            let entry = firmware.queues.reserved(reservation)?;
+            let queue = compute::Queue::new_channel(
+                &mut backing,
+                reservation.id,
+                self.owner,
+                self.context.clone(),
+                self.shared.variant.pointers,
+                self.shared.operand_state,
+                self.shared.m5_board,
+                self.shared.variant.compute,
+                self.context.is_m5(),
+                self.shared.variant.mcache,
+                channel_index,
+                |row| firmware.init.install_compute_pool(row),
+            )?;
+            entry.queue.put(Some(queue));
             Ok(())
         })();
-        if let Err(error) = installed {
-            let unused = firmware.queues.put_back(self.owner, Some(pages), Some(ring), Some(kit));
+        if installed.is_err() {
             let _ = firmware.queues.cancel_compute(reservation);
-            return (Err(error), None, unused);
-        }
-        // Fails only on a broken invariant, or a kernel allocation too small to fail.
-        let queue = compute::Queue::new_channel(
-            kit,
-            pages,
-            ring,
-            reservation.id,
-            self.owner,
-            self.context.clone(),
-            self.shared.variant.pointers,
-            self.shared.operand_state,
-            self.shared.m5_board,
-            self.shared.variant.compute,
-            self.context.is_m5(),
-            self.shared.variant.mcache,
-            channel_index,
-        )
-        .and_then(|queue| Ok(KBox::new(queue, GFP_KERNEL)?));
-        let mut built = match queue {
-            Ok(queue) => Some(queue),
-            Err(error) => {
-                let _ = firmware.queues.cancel_compute(reservation);
-                return (Err(error), None, none());
+            if let Some((kit, pages, ring)) = backing {
+                let unused = firmware.queues.put_back(self.owner, Some(pages), Some(ring), Some(kit));
+                return (installed, None, unused);
             }
-        };
-        match firmware.queues.install_compute(reservation, &mut built) {
-            Ok(()) => (Ok(()), None, none()),
-            Err(error) => (Err(error), built.map(|queue| (reservation, queue)), none()),
         }
+        (installed, None, none())
     }
 
     fn grow_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
@@ -3267,13 +3234,23 @@ impl Backend {
 
     /// G17P's device-wide compute aperture and scheduler, until installed.
     fn provision_shared(&self) -> Result {
-        if self.context.is_m5() {
+        if !self.shared.variant.compute.needs_shared_aperture() {
             return Ok(());
         }
         let needed = |firmware: &super::Firmware| (
             !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
             !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none(),
         );
+        {
+            let state = self.shared.state.lock();
+            if needed(state.as_deref().ok_or(ENODEV)?) == (false, false) {
+                return Ok(());
+            }
+        }
+        // No device mutex is held across allocation. Recovery joins this
+        // lease before replacing the firmware or tearing down its roots.
+        let _builder = self.shared.compute_provision.lock();
+        let lease = self.shared.preparations.enter(true)?;
         let (uat, (shared, scheduler)) = {
             let state = self.shared.state.lock();
             let firmware = state.as_deref().ok_or(ENODEV)?;
@@ -3291,6 +3268,7 @@ impl Backend {
         })?;
         let mut state = self.shared.state.lock();
         let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+        if !lease.is_current() { return Err(EAGAIN); }
         let (want_shared, want_scheduler) = needed(firmware);
         if want_shared {
             firmware.queues.prepared_shared = shared.take();
@@ -3299,7 +3277,7 @@ impl Backend {
             firmware.queues.prepared_scheduler = scheduler.take();
         }
         drop(state);
-        // Another SUBMIT prepared them first: these drop off the device mutex.
+        // Drop any unused allocation off the device mutex.
         drop((shared, scheduler));
         Ok(())
     }

@@ -612,9 +612,12 @@ fn main() {
     reg.push(bound(10, B, &b, 2));
     reg.push(released(12, 999, 6));
     assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Fresh));
-    // A warm same-VM queue comes before a vacant one.
+    // A closed owner's charge cannot follow the ring to another queue, even in the same VM.
     reg.push(vacant(11, 1));
     reg.push(released(18, 200, 9));
+    assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Vacant(11)));
+    // A warm same-VM queue retaining B's own backing comes before a vacant one.
+    reg.compute_queue_mut(18).unwrap().backing_owner = Some(B);
     assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Warm(18)));
     assert_eq!(reg.bind_reusable_sibling(B, &b, 3, req), Ok(Some(true)));
     assert_eq!(reg.queue(18).channel_index, 1);

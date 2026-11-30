@@ -646,21 +646,22 @@ impl ComputeRing {
         fence(Ordering::SeqCst);
         Ok(Self { high, low })
     }
+
+    pub(crate) fn map_client(&self, vm: &mmu::Vm) -> Result<mmu::KernelMapping> {
+        self.low.map_alias(vm, self.low.gpu_va(), CLIENT_KICK_PROT)
+    }
 }
 
 impl Queue {
     /// Binds `ring` to the QID of `id`: stores only.
-    pub(crate) fn compute(ring: ComputeRing, id: Id) -> Result<Self> {
-        if id.engine != DataMaster::Compute {
-            return Err(EINVAL);
-        }
+    pub(crate) fn compute(ring: ComputeRing, id: Id) -> Self {
         let ComputeRing { high, low } = ring;
-        Ok(Self {
+        Self {
             backing: Backing::Compute { high, low },
             id,
             timestamp: KickTimestamp::FIRST,
             previous: None,
-        })
+        }
     }
 
     /// Retired storage of a never-written ring is reused first. The returned view of the ring
