@@ -318,12 +318,78 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_has_available_typec_routes(&parent));
 }
 
+static void dcp_test_ext_idle_cleanup(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+}
+
+/*
+ * Runtime idle-off must stay disabled on s2r_disp_dart_with_dcp pipelines
+ * until the T8020 dark-DART save and wake ordering fixes are in place, while
+ * system sleep capability remains active and non-coupled pipelines still arm.
+ */
+static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
+{
+	static const char compat[] = "apple,t8103-dcpext";
+	struct property props[] = {
+		{ .name = "apple,display-power", .next = &props[1] },
+		{ .name = "compatible", .length = sizeof(compat),
+		  .value = (void *)compat },
+	};
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = props,
+	};
+	struct device dev = {
+		.init_name = "dcp-ext-idle-test",
+		.of_node = &node,
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8103_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp),
+			0);
+
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	dcp_ext_idle_open(dcp);
+	dcp_ext_idle_kick(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_idle_wq));
+
+	dcp->hw.s2r_disp_dart_with_dcp = false;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(dcp));
+	dcp_ext_idle_open(dcp);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_ON);
+	dcp_ext_idle_kick(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_idle_wq));
+	dcp_ext_idle_close(dcp, false);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_idle_wq));
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_typec_routes_available_children),
+	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	{}
 };
 
