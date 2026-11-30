@@ -23,8 +23,6 @@
 	aliases {
 		nvram = &nvram;
 		spi0 = &qspi;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		wifi0 = "/pcie@1cb0000000/pci@0,0/wifi@0,0";
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		ethernet0 = &ethernet0;
@@ -193,6 +191,11 @@
 	status = "okay";
 };
 
+/* Mac mini desktop has no battery. */
+&battery_monitor {
+	status = "disabled";
+};
+
 &pinctrl {
 	status = "okay";
 
@@ -262,6 +265,7 @@
 };
 
 &apcie2_dart {
+	power-domains = <&ps_apcie_sys_gp>;
 	status = "okay";
 };
 
@@ -321,6 +325,7 @@
 			/* ADT /amfm reg_on gP13 */
 			pwren-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
 			reset-gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
+			supports-clkreq;
 			device_type = "pci";
 
 			bluetooth0: bluetooth@0,1 {
@@ -915,3 +920,7 @@
  * driver. The SEP stays off: its driver only runs on boards whose Touch ID
  * wiring was read.
  */
+
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
+};
