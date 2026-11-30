@@ -282,7 +282,7 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
 { (void)p; assert(false); }
 
 
-static void atcphy_t8152_usb2_reset(struct apple_atcphy *p)
+static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p)
 {
 	(void)p;
 }
