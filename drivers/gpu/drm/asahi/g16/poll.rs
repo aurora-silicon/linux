@@ -1579,6 +1579,10 @@ impl Firmware {
                 if let Some(Err(error)) = released {
                     self.retain(&f.job);
                     complete(done, &f.job, Err(error));
+                    for j2 in f.group.iter() {
+                        self.retain(j2);
+                        complete(done, j2, Err(error));
+                    }
                     self.fail_stop(error, done);
                     core::mem::forget(f);
                     return;
