@@ -2057,8 +2057,8 @@ impl SepData {
             wanted,
             began_ns: shim::boottime_ns(),
             attach: kind == Bringup::Attach,
-            // The late round follows the failed attach-time one.
-            retry: u32::from(kind == Bringup::Late),
+            // The late and the restore rounds follow a failed attach-time one.
+            retry: u32::from(matches!(kind, Bringup::Late | Bringup::Restore)),
         };
         registration::bring_up(retry, &mut attempts)
     }
@@ -2296,14 +2296,15 @@ impl SepData {
         ok
     }
 
-    pub(crate) fn run_bringup(&self) {
+    pub(crate) fn run_bringup(&self) -> bool {
         if self.bringup_started.xchg(true, Relaxed) {
-            return;
+            return false;
         }
         if !self.run_keystore_bringup() {
-            return;
+            return false;
         }
         self.finish_keystore_bringup();
+        true
     }
 
     pub(crate) fn run_keystore_bringup(&self) -> bool {
@@ -2331,7 +2332,6 @@ impl SepData {
                 );
             }
         }
-        diag::keystore_open();
         true
     }
 
@@ -2523,6 +2523,12 @@ impl SepData {
     // undone and every verify refused until reboot. The restore itself is
     // still a valid candidate, so bring the sensor up once more and let
     // complete_bringup() finish the proof before refusing.
+    //
+    // After a failed first patch, the enclave can refuse the serial
+    // re-registration that follows CLEAR_STATE, while a reboot's fresh
+    // registration works: registration::RESTORE makes the second attempt
+    // from a fresh registration, as registration::retry_stage decides for
+    // every other round.
     fn retry_restore_proof(&self) {
         if self.templates_restored.load(Relaxed)
             || !self.cold_restore_candidate.load(Relaxed)
@@ -2534,29 +2540,25 @@ impl SepData {
             self.dev,
             "verify: attach-time bring-up left the device-view proof undone; retrying the sensor bring-up\n"
         );
-        if !self.bring_sensor_online() {
-            // After a failed first patch, the enclave can refuse the serial
-            // re-registration that follows CLEAR_STATE, while a reboot's
-            // fresh registration works. Retry once from the fresh stage.
-            dev_warn_ratelimited!(
-                self.dev,
-                "verify: retrying the sensor bring-up from a fresh registration\n"
-            );
-            self.bringup.store(BRINGUP_FRESH, Relaxed);
-            if !self.bring_sensor_online() {
-                dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
-            }
+        let outcome = self.bring_sensor_online_retrying(
+            c"restore",
+            Bringup::Restore,
+            &registration::RESTORE,
+            || self.verify_wanted(),
+        );
+        if !outcome.online() {
+            dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
         }
         let _ = sensor::idle();
         self.refresh_match_credential();
     }
 
     /// Whether the verify this work item runs is still wanted: not cancelled,
-    /// not ended by a suspend and not closed.
+    /// not ended by a suspend and not closed, and, for a touch-gated
+    /// `/dev/sep-key` call, not given up for `/dev/sep-bio` (see
+    /// [`Self::capture_live`]).
     fn verify_wanted(&self) -> bool {
-        !self.shutting_down.load(Relaxed)
-            && ((self.key_touch_active.load(Relaxed) && !self.key_touch_cancel.load(Relaxed))
-                || bio::verify_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed)))
+        !self.shutting_down.load(Relaxed) && self.capture_live()
     }
 
     // Every verify registers the sensor again. On a profile with a nonce
@@ -2819,12 +2821,14 @@ impl SepData {
                 VERIFY_RETRY_LIMIT
             );
         }
-        // macOS hands a no-match to LocalAuthentication as soon as the touch
-        // is finished (MATCH_POLICY and the image cleanup done), and saves the
+        // macOS hands a result to LocalAuthentication as soon as the touch is
+        // finished (MATCH_POLICY and the image cleanup done), and saves the
         // lockout record and collects the background result after it, while
         // the person lifts the finger. Do the same: the next verify waits for
         // this worker, so the bookkeeping below still precedes its capture.
-        let reported_early = matches!(outcome, bio::VerifyOutcome::NoMatch);
+        // A no-match has nothing to persist. A match is reported below, once
+        // MATCH_CANCEL and the unlock evaluation are done.
+        let mut reported_early = matches!(outcome, bio::VerifyOutcome::NoMatch);
         if reported_early {
             self.finish_verify(bio::VerifyOutcome::NoMatch, token_bytes);
         }
@@ -2864,9 +2868,23 @@ impl SepData {
                 Some(context) => drop(context),
                 None => self.close_unlock_evaluation(&evaluation),
             }
-            if key_mode && matched {
+            if key_mode && matched && !self.key_context_failed.load(Relaxed) {
                 self.key_touch_after_close(&evaluation);
             }
+        }
+        // A match is reported as soon as the enclave matched and the unlock
+        // evaluation is satisfied, before the lockout record and the template
+        // persistence, as macOS hands it to LocalAuthentication at that point.
+        // The worker still completes both below, and the next verify waits for
+        // it; a failure sets persistence_owed so it precedes the next capture.
+        // /dev/sep-key results stay with their job: its signature is not done.
+        if !key_mode && matches!(outcome, bio::VerifyOutcome::Matched(_)) {
+            dev_info_ratelimited!(
+                self.dev,
+                "verify: the match is reported before the post-result state is persisted\n"
+            );
+            reported_early = true;
+            self.finish_verify(outcome.clone(), token_bytes);
         }
         // macOS saves the enclave's lockout record once after every answered
         // result (SAVE_LOCKOUT, kept on disk for the boot's LOAD_LOCKOUT),
@@ -2888,12 +2906,21 @@ impl SepData {
             bio::VerifyOutcome::Matched(_) | bio::VerifyOutcome::NoMatch | bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT)
         ) {
             // A template update must be persisted (user, then master) before a
-            // match is reported.
+            // match is reported, unless the match has already been handed to
+            // userspace; then the next verify persists it before its capture.
             if !self.await_and_handle_bg_ops(c"after a match result", BG_OPS_WAIT_MS)
                 && matches!(outcome, bio::VerifyOutcome::Matched(_))
             {
-                dev_err_ratelimited!(self.dev, "verify: the background result was not handled; not reporting this verify as a match\n");
-                outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                if reported_early {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "verify: the background result after the reported match was not handled; the next verify persists it before the capture\n"
+                    );
+                    self.persistence_owed.store(true, Relaxed);
+                } else {
+                    dev_err_ratelimited!(self.dev, "verify: the background result was not handled; not reporting this verify as a match\n");
+                    outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                }
             }
         }
         // Keep the sensor up for the next verify unless the sensor itself
@@ -2969,7 +2996,7 @@ impl SepData {
                 if reported_early {
                     dev_err_ratelimited!(
                         self.dev,
-                        "verify: the state after the reported no-match was not persisted; the next verify persists it first\n"
+                        "verify: the state after the reported result was not persisted; the next verify persists it first\n"
                     );
                     self.persistence_owed.store(true, Relaxed);
                 } else {
@@ -3046,10 +3073,9 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
             }
             CaptureWait::Abandon => {
-                // A cancelled verify also abandons; only a live one is a fault.
-                if self.key_touch_active.load(Relaxed)
-                    || bio::verify_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
-                {
+                // A cancelled or given-up capture also abandons; only one
+                // still wanted is a fault.
+                if self.capture_live() {
                     dev_err_ratelimited!(
                         self.dev,
                         "verify: the sensor status became unreadable during the capture\n"
@@ -3065,6 +3091,7 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: frame checksum mismatch (sensor sent {:#06x}, computed {:#06x})\n",
@@ -3075,6 +3102,7 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: the sensor advertised an unusable frame length {}\n",
@@ -4271,9 +4299,10 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); retrying\n",
+                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); asking for another touch\n",
                     counter,
                     sent,
                     computed
@@ -4281,9 +4310,10 @@ impl SepData {
                 return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} advertised an unusable frame length {}; retrying\n",
+                    "enrol: capture {} advertised an unusable frame length {}; asking for another touch\n",
                     counter,
                     n
                 );
@@ -5471,7 +5501,13 @@ impl SepData {
             bio::IOC_LOCKOUT_STATE => self.write_lockout_state(arg),
             bio::IOC_REARM => {
                 bio::require_admin()?;
-                self.rearm_after_password(bio::read_rearm(arg)?)
+                let request = bio::read_rearm(arg)?;
+                if request.boot_wait_only {
+                    self.end_boot_wait_after_password(request.password);
+                    Ok(())
+                } else {
+                    self.rearm_after_password(request.password)
+                }
             }
             bio::IOC_REQUIRE_PASSWORD => {
                 bio::require_admin()?;
@@ -5486,6 +5522,28 @@ impl SepData {
             }
             _ => Err(ENOTTY),
         }
+    }
+
+    /// `REARM` with `REARM_FLAG_BOOT_WAIT_ONLY`: ends only the wait for the
+    /// first password since boot. Userspace asks for this after verifying the
+    /// password of an account that has not enrolled a finger yet, at this
+    /// machine's own login screen: the wait belongs to the machine, so that
+    /// password ends it, as on macOS, where the login password enables Touch
+    /// ID for fingers added later in that boot. It is no enrolled user's
+    /// password, though, so a lockout, the failed matches and the lockout
+    /// record are left as they are: the saved record is handed to the enclave
+    /// as after any first password, and whatever it holds still needs a
+    /// password through the plain `REARM`. The check and the change are this
+    /// one exchange, so nothing userspace read before can go stale.
+    fn end_boot_wait_after_password(&self, _password: crate::Secret) {
+        if self.bio_after_boot.xchg(false, Relaxed) {
+            self.bio_lockout_logged.store(false, Relaxed);
+            dev_info_ratelimited!(
+                self.dev,
+                "Touch ID: armed by the first password since this boot (an account with no fingerprints yet; a lockout, if any, stays)\n"
+            );
+        }
+        self.import_lockout_after_password();
     }
 
     /// Userspace calls this only after the user's password was verified. The
@@ -6476,6 +6534,9 @@ enum Bringup {
     Late,
     /// Before a verify.
     Verify,
+    /// Before a verify, when the attach left the restored enrolment
+    /// unproven.
+    Restore,
 }
 
 /// A sensor bring-up with retries, as [`registration::bring_up`] drives it.
@@ -6502,11 +6563,17 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             self.sep.bringup.store(stage, Relaxed);
         }
         self.retry += 1;
-        if self.attach {
+        let online = if self.attach {
             self.sep.attach_bring_sensor_online()
         } else {
             self.sep.bring_sensor_online()
+        };
+        if !online {
+            // Each failure is logged at the step that failed; the count
+            // shows how often the sensor needs another attempt (#2322).
+            diag::sensor_bringup_failed();
         }
+        online
     }
 
     fn wanted(&self) -> bool {
