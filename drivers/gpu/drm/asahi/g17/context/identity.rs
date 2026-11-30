@@ -104,6 +104,18 @@ pub(super) const ORDER_WINDOW: u64 = 2048;
 /// [`ORDER_WINDOW`] permanently reserved for new ioctls.
 pub(super) const ORDER_SPLIT_LIMIT: u64 = ORDER_WINDOW / 2;
 
+// A full queue makes its submitter sleep before the window can refuse it (EBUSY, a lost device
+// to Vulkan). Every ordinal ahead of the turn that has not left is the lease of at least one
+// pending command: a split is taken only for a following command. A submission is admitted only
+// while its queue holds less than its budget, and each pending command holds at least
+// COMMAND_UNITS of it (`queue::budget`). So an admitted submission finds fewer than
+// UNITS / COMMAND_UNITS such ordinals. Ordinals of submissions that left early (they failed
+// before their turn) still count until the turn passes them; the budget does not bound those.
+const _: () = assert!(
+    ORDER_WINDOW
+        >= (super::super::queue::budget::UNITS / super::super::queue::budget::COMMAND_UNITS) as u64
+);
+
 /// The order in which a context's ioctls take work-state nodes.
 ///
 /// Each engine admits a context's ioctls in submission order, but the engines advance
@@ -400,6 +412,37 @@ mod tests {
         assert!(order.admits(first));
         assert!(!order.admit(first));
         assert!(order.assign().is_some());
+    }
+
+    #[test]
+    fn an_admitted_submission_always_finds_room_in_the_window() {
+        use crate::g17::queue::budget::{Budget, COMMAND_UNITS};
+        // Behind an oldest ordinal that never takes its node, submissions arrive while the queue
+        // has budget left: first 64-command ones that split as often as they may (each split
+        // carries a command), then single-command ones, which take the most ordinals for their
+        // units. Each is admitted whole and charges its commands. The window must take every
+        // admitted one; the next sleeps on the budget.
+        let budget = Budget::new().unwrap();
+        let mut order = Order::new();
+        let mut charges = KVec::new();
+        let mut submissions = 0u32;
+        let mut refused = 0u32;
+        while !budget.full() {
+            if order.assign().is_none() {
+                refused += 1;
+                break;
+            }
+            let commands = if submissions < 8 { 64 } else { 1 };
+            for command in 0..commands {
+                if command > 0 {
+                    let _ = order.assign_split();
+                }
+                charges.push(budget.charge(COMMAND_UNITS), GFP_KERNEL).unwrap();
+            }
+            submissions += 1;
+        }
+        assert_eq!(refused, 0);
+        assert!(budget.full());
     }
 
     #[test]
