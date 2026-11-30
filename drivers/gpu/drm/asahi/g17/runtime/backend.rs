@@ -116,7 +116,10 @@ impl Backend {
             firmware.queues.sync_render_holds();
             firmware.queues.admission.release_owner(self.owner);
         }
+        // Its spare compute backing is freed; what its queues hold is no longer kept for it.
+        let reserve = firmware.queues.close_reserve(self.owner);
         drop(state);
+        drop(reserve);
         // Its idle channel, or its slot and never-published QID, is free.
         self.shared.channels.notify();
         self.shared.queue_events();

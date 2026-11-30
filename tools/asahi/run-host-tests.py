@@ -319,7 +319,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['allocating-bind', 'allocating-graph'], []),
+        '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
+                       'claim-after-provision', 'free-returned', 'bind-other-owner', 'kit-needs-qid',
+                       'keep-idle'], []),
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',
@@ -447,7 +449,8 @@ ASAHI_TESTS = {
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-client', 'uncharged-backing', 'none-client'], []),
+        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-compute',
+                       'charged-kit'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],

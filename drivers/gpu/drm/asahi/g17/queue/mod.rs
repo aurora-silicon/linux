@@ -262,6 +262,10 @@ impl<B: Backend> Queue<B> {
         }
         self.prune_frontier(index);
         self.prune_frontier(other);
+        // Claimed before the SUBMIT provisions this command's compute backing, so nothing it was
+        // given back for it is freed before the command is dropped.
+        let claim = (engine == Engine::Compute)
+            .then(|| super::context::ComputeClaim::new(&self.context));
         if engine == Engine::Compute {
             self.ensure_compute(&command)?;
         }
@@ -441,6 +445,7 @@ impl<B: Backend> Queue<B> {
             completion,
             checked_inputs,
             firmware,
+            claim,
         )?;
         let scheduler = match engine {
             Engine::Render => &mut self.render,

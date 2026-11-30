@@ -554,6 +554,7 @@ mod g17 {
         }
         impl Registry {
             pub fn release_compute(&mut self, _: u64) -> Result { Ok(()) }
+            pub fn close_reserve(&mut self, _: u64) -> Option<()> { None }
             pub fn note_build_room(&self) {}
 """ + item(render_teardown, 'pub(in crate::g17::runtime) fn release_render(') + '\n' + runtime + r"""
         }

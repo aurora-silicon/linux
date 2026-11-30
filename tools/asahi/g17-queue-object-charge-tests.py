@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Kernel objects a client's QUEUE_CREATE builds are charged to that client.
+"""Kernel objects a client's ioctls build for its queues are charged to that client.
 
 The G17 code builds per-queue firmware objects through an `Allocator` that
-names the client whose queue they are for. QUEUE_CREATE builds the context
-(scheduler storage, work state) in the client's ioctl, where a failure comes
-back from the ioctl, so that Allocator names the client and its objects are
-charged to it.
+names the client whose queue they are for. Two ioctls build them, where a
+failure comes back from the ioctl, so their Allocators name the client and
+their objects are charged to it:
+- QUEUE_CREATE builds the context (scheduler storage, work state) in
+  `Backend::new`;
+- a compute SUBMIT builds its queue's compute backing (pool pages, descriptor
+  ring) in `Backend::provision_backing`.
 
-Everything else is built at publication, after SUBMIT accepted the job: render
-pairs, rings, generations, tiler heaps, compute state, timestamps. A failure
-there would cost the client its device, so these stay uncharged (`client:
-None`, plain `KernelObject::backing`) until they are built at QUEUE_CREATE or
-SUBMIT. That work then charges them and empties PUBLICATION below. This test
-fails when the split moves:
+Everything else is built at publication, after SUBMIT accepted the job, or is
+device memory: render pairs, rings, generations, tiler heaps, timestamps, and
+the compute kit and shared compute objects, which outlive the client. A
+failure at publication would cost the client its device, so these stay
+uncharged (`client: None`, plain `KernelObject::backing`) until they are
+built at QUEUE_CREATE or SUBMIT. That work then charges them and empties
+PUBLICATION below. This test fails when the split moves:
 
-- every `Allocator { .. }` literal sets `client`, exactly one (QUEUE_CREATE's,
-  in `Backend::new`) names the client, and all others say None;
+- every `Allocator { .. }` literal sets `client`; exactly the two above name
+  the client, and all others say None;
 - `KernelObject::backing`, `KernelObject::new` and `gem::new_kernel_object*`
   appear only in object.rs, the global boot files and the PUBLICATION files.
 
---mutation drop-client / uncharged-backing / none-client inject each fault
-and must be caught.
+--mutation drop-client / uncharged-backing / none-client / uncharged-compute /
+charged-kit inject each fault and must be caught.
 """
 import argparse
 import re
@@ -48,6 +52,14 @@ def sources(mutation):
     elif mutation == 'none-client':
         k = 'runtime.rs'
         files[k] = files[k].replace('client: vm.memory_client(),', 'client: None,', 1)
+    elif mutation == 'uncharged-compute':
+        k = 'runtime.rs'
+        files[k] = files[k].replace('let charged = super::object::Allocator { dev: &dev, uat: &uat, client };',
+                                    'let charged = super::object::Allocator { dev: &dev, uat: &uat, client: None };', 1)
+    elif mutation == 'charged-kit':
+        k = 'runtime.rs'
+        files[k] = files[k].replace('let device = super::object::Allocator { dev: &dev, uat: &uat, client: None };',
+                                    'let device = super::object::Allocator { dev: &dev, uat: &uat, client };', 1)
     return files
 
 
@@ -71,15 +83,17 @@ def check(files):
             if 'client' not in body:
                 failures.append(f'FAIL line {line(code, m.start())}: {name}: Allocator without a client')
             elif not re.search(r'client:\s*None', body):
-                named.append((name, code[m.end():m.end() + 200]))
+                functions = re.findall(r'\bfn (\w+)\s*[<(]', code[:m.start()])
+                named.append((name, functions[-1] if functions else ''))
         if name not in GLOBAL | PUBLICATION:
             for m in UNCHARGED.finditer(code):
                 failures.append(f'FAIL line {line(code, m.start())}: {name}: uncharged kernel object '
                                 f'{m.group(0)} outside the global boot and publication files')
-    # QUEUE_CREATE's context is the only allocator that names a client.
-    if len(named) != 1 or named[0][0] != 'runtime.rs' or 'owner_pid' not in named[0][1]:
-        failures.append(f'FAIL line 0: allocators naming a client {[n for n, _ in named]}, '
-                        "expected only QUEUE_CREATE's context (Backend::new)")
+    # QUEUE_CREATE's context and a compute SUBMIT's backing are the allocators that name a client.
+    if sorted(named) != [('runtime.rs', 'new'), ('runtime.rs', 'provision_backing')]:
+        failures.append(f'FAIL line 0: allocators naming a client {named}, expected only '
+                        "QUEUE_CREATE's context (Backend::new) and SUBMIT's compute backing "
+                        '(Backend::provision_backing)')
     if literals < 10:
         failures.append(f'FAIL line 0: only {literals} Allocator literals found; the scan is broken')
     return failures
@@ -87,14 +101,16 @@ def check(files):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['drop-client', 'uncharged-backing', 'none-client'])
+    parser.add_argument('--mutation', choices=['drop-client', 'uncharged-backing', 'none-client',
+                                               'uncharged-compute', 'charged-kit'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:
         print(f)
     if failures:
         sys.exit(1)
-    print("ok: QUEUE_CREATE's context objects are charged to the client, publication's are not yet")
+    print("ok: QUEUE_CREATE's context and SUBMIT's compute backing are charged to the client, "
+          "publication's objects and device memory are not")
 
 
 if __name__ == '__main__':

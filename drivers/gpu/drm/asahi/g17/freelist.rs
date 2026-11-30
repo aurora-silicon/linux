@@ -334,6 +334,20 @@ impl Drop for Pages {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
 }
+impl super::queue::compute::reserve::Capacity for Pages {
+    fn fits(&self, required: ComputeCapacity) -> bool {
+        self.fits_capacity(required)
+    }
+    fn covers(&self, other: &Self) -> bool {
+        match (self.layout, other.layout) {
+            (PageLayout::Neo { blocks, .. }, PageLayout::Neo { blocks: other, .. }) => blocks >= other,
+            (PageLayout::M5(geometry), PageLayout::M5(other)) =>
+                geometry.block_bytes() == other.block_bytes() && geometry.blocks >= other.blocks,
+            _ => false,
+        }
+    }
+}
+
 impl Pages {
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
@@ -454,6 +468,19 @@ impl Pages {
             (PageLayout::M5(_), ComputeCapacity::M5(geometry)) => self.fits(geometry),
             _ => false,
         }
+    }
+    /// Writes the tables of fresh backing again, for reuse by the owner that gave this backing
+    /// back. The caller has seen the firmware consume the pool's release.
+    pub(crate) fn reset(&mut self) -> Result {
+        match self.layout {
+            PageLayout::Neo { blocks, runs } => {
+                let base = self.backing.gpu_va();
+                self.backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
+            }
+            PageLayout::M5(_) => self.populate_m5()?,
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
     }
     fn is_m5(&self) -> bool { matches!(self.layout, PageLayout::M5(_)) }
     pub(crate) fn page_list_va(&self) -> u64 { self.backing.gpu_va() }

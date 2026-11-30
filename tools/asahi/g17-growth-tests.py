@@ -39,13 +39,13 @@ struct Queue {
  pool_phase:PoolPhase,release_sent_ns:Option<u64>,pool:Pool,binding:Option<Binding>,previous:Option<Previous>,graph:Graph,
  active:Fifo,replays:Fifo,quarantined:bool,released:bool,retirement_ready:bool,
  retired_by_teardown:bool,released_at:u64,exit:Option<()>,needs_fresh_backing:bool,
- source_hint:ReaderHint,source_readers:AtomicU32,
+ source_hint:ReaderHint,source_readers:AtomicU32,backing_owner:Option<u64>,
 }
 fn idle(live:&Arc<AtomicUsize>)->Queue{Queue{owner:Some(1),channel_index:0,binding_noted:false,installed:true,growing:false,channel_error:false,growth:None,
  free_list_generation:0,configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21)),fail:false},
  binding:Some(Binding{context:Context::new(live),pool_alias:Some(1),descriptors:Some(2)}),previous:None,graph:Graph,
  active:Fifo{len:0},replays:Fifo{len:0},quarantined:false,released:false,retirement_ready:true,
- retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0)}}
+ retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0),backing_owner:Some(1)}}
 impl Queue {
  fn clear_binding_note(&mut self){if self.binding_noted{if let Some(binding)=&self.binding{binding.context.note_compute_binding(false);}self.binding_noted=false;}}
  fn clear_owner(&mut self,stamp:bool){self.clear_binding_note();self.owner=None;self.channel_index=0;if stamp{self.released_at=now_ns();}}
@@ -92,7 +92,9 @@ impl Pool {
 enum ControlRecord {FreeListRelease(u64)}
 struct Rings;
 impl Rings {fn publish_control(_:&initdata::InitData,_:&ControlRecord)->Result<u32>{Ok(3)}}
-struct Vacated {_alias:Option<u64>,_pages:Option<Pages>,_descriptors:Option<u64>,_ring:Option<u64>}
+struct Vacated {_alias:Option<u64>,pages:Option<Pages>,_descriptors:Option<u64>,ring:Option<u64>,_kit:Option<()>,owner:Option<u64>}
+// The owners' spare backing: what a queue gives back stays its owner's while it has commands.
+fn keep_backing(_:&mut (),_:&mut Vacated){}
 impl Graph {fn vacate_ring(&mut self)->Option<u64>{Some(1)}}
 ''' + '#[derive(Clone, Copy)]\n' + item(source, 'pub(crate) struct Growth') + r'''
 impl Queue {
@@ -100,7 +102,7 @@ impl Queue {
 ''' + methods + r'''
 }
 struct Entry {queue:Option<Box<Queue>>}
-struct Registry {compute:Vec<Option<Entry>>}
+struct Registry {compute:Vec<Option<Entry>>,reserves:()}
 struct DeferredBatch {vacated:Vec<Vacated>,capacity:usize}
 impl DeferredBatch {
  fn vacated_room(&self)->bool{self.vacated.len()<self.capacity}
@@ -130,7 +132,7 @@ fn main(){
   assert!(q.pool.pages.is_some(),"abort must retain backing");
   assert_eq!(q.release_sent_ns,Some(now_ns()),"abort must not refresh or discard an owned deadline");
   assert!(!q.reusable(),"published release still owns backing");
-  let mut registry=Registry{compute:vec![Some(Entry{queue:Some(Box::new(q))})]};
+  let mut registry=Registry{compute:vec![Some(Entry{queue:Some(Box::new(q))})],reserves:()};
   let mut deferred=DeferredBatch{vacated:vec![],capacity:0};
   assert_eq!(registry.observe_pool_releases(&init,&mut deferred).unwrap(),0,"collector pressure retains mappings");
   deferred.capacity=1;
@@ -141,7 +143,7 @@ fn main(){
   let q=registry.compute[0].as_ref().unwrap().queue.as_ref().unwrap();
   assert!(q.pool_phase==PoolPhase::Vacant);assert!(q.reusable());
   assert_eq!(q.release_sent_ns,None,"only the consumed release clears its deadline");
-  assert_eq!(deferred.vacated[0]._pages.as_ref().unwrap().0,10);
+  assert_eq!(deferred.vacated[0].pages.as_ref().unwrap().0,10);
   drop(registry);drop(deferred);assert_eq!(live.load(Ordering::SeqCst),0);
  }}
  for failure in 0..2 {
@@ -163,7 +165,7 @@ fn main(){
  let mut pages=Some(Pages(20,40));
  let old=q.finish_growth(&init,&mut pages,&mut alias).unwrap();
  assert_eq!(q.release_sent_ns,None,"committed replacement clears the witnessed release deadline");
- assert_eq!(old._pages.unwrap().0,10);assert_eq!(old._alias,Some(1));assert!(pages.is_none());assert!(alias.is_none());
+ assert_eq!(old.pages.unwrap().0,10);assert_eq!(old._alias,Some(1));assert!(pages.is_none());assert!(alias.is_none());
  assert_eq!(q.pool.pages.as_ref().unwrap().0,20);assert_eq!(q.abort_growth(token).unwrap(),None,"committed growth cannot be aborted");
  println!("PASS production growth: abort before/after consumption and close; stale witness/collector preserve backing; failed row/header rearm preserves both owners; commit invalidates abort token");
 }

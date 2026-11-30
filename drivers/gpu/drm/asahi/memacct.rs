@@ -32,12 +32,14 @@
 //!   out-of-device-memory, instead of pushing the machine into a global OOM.
 //!
 //! Imported dma-bufs are charged to their exporter and are not counted here.
-//! Kernel objects a client's queue creation builds (on G17, its context) are charged to
-//! that client as its held memory, whatever the limits, and their pages to its memory
-//! cgroup ([`Client::charging`]). Kernel objects built later, when a submission is
-//! published, and global kernel objects (firmware heaps and boot structures) count
-//! towards the device total and its limit, but are attributed to no process: a failure
-//! after a submission was accepted would lose the device.
+//! Kernel objects a client's ioctls build for its queues (on G17, its context at queue
+//! creation, and its compute pool pages and descriptor rings at a compute SUBMIT) are
+//! charged to that client as its held memory, whatever the limits, and their pages to its
+//! memory cgroup ([`Client::charging`]). Kernel objects built later, when a submission is
+//! published, and device memory (firmware heaps and boot structures, and objects that
+//! outlive the client that caused them, [`device_memory`]) count towards the device total
+//! and its limit, but are attributed to no process: a failure after a submission was
+//! accepted would lose the device.
 
 use core::sync::atomic::{
     AtomicBool,

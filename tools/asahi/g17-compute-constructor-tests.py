@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """G17P's device-wide compute objects are allocated in SUBMIT and installed at publication.
 
-Runs the production `Backend::provision_compute` (SUBMIT) and `Backend::shared_compute`
+Runs the production `Backend::provision_shared` (SUBMIT) and `Backend::shared_compute`
 (publication) against mocked firmware state, allocations and leases:
 
 - SUBMIT allocates the shared aperture and the scheduler while neither is installed nor
@@ -31,7 +31,7 @@ def item(text, signature):
 
 def fixture():
     runtime = (ROOT / 'runtime.rs').read_text()
-    methods = '\n'.join(item(runtime, sig) for sig in ['    pub(super) fn provision_compute(', '    fn shared_compute('])
+    methods = '\n'.join(item(runtime, sig) for sig in ['    fn provision_shared(', '    fn shared_compute('])
     methods = (methods.replace('super::object::Allocator', 'Allocator').replace('super::initdata::', '')
                .replace('super::freelist::ComputeCapacity', 'ComputeCapacity').replace('super::Firmware', 'Firmware')
                .replace('crate::memacct::device_memory', 'device_memory').replace('pub(super) ', ''))
@@ -86,10 +86,10 @@ fn fw<'a>(b:&'a Backend)->MutexGuard<'a,Option<Box<Firmware>>>{b.shared.state.lo
 fn main(){
  // SUBMIT: allocates what is neither installed nor prepared, once.
  let b=backend(false,false,false);
- assert_eq!(b.provision_compute(ComputeCapacity),Ok(()));
+ assert_eq!(b.provision_shared(),Ok(()));
  assert_eq!(ALLOCATED.load(Ordering::SeqCst),2);
  assert!(fw(&b).as_ref().unwrap().queues.prepared_shared.is_some()&&fw(&b).as_ref().unwrap().queues.prepared_scheduler.is_some());
- assert_eq!(b.provision_compute(ComputeCapacity),Ok(()));
+ assert_eq!(b.provision_shared(),Ok(()));
  assert_eq!(ALLOCATED.load(Ordering::SeqCst),2,"prepared objects must not be allocated again");
  // Publication installs the prepared aperture and allocates nothing.
  assert_eq!(b.shared_compute(&ADMISSION),Ok(()));
@@ -99,19 +99,19 @@ fn main(){
  assert_eq!(ALLOCATED.load(Ordering::SeqCst),2,"publication must not allocate");
  // Installed objects are not prepared again.
  let b=backend(false,true,true);
- assert_eq!(b.provision_compute(ComputeCapacity),Ok(()));
+ assert_eq!(b.provision_shared(),Ok(()));
  assert_eq!(ALLOCATED.load(Ordering::SeqCst),2);
  // A refused allocation is the SUBMIT's error and prepares nothing.
  let b=backend(false,false,false);
  REFUSE.store(true,Ordering::SeqCst);
- assert_eq!(b.provision_compute(ComputeCapacity),Err(ENOMEM),"a refused allocation must fail the SUBMIT");
+ assert_eq!(b.provision_shared(),Err(ENOMEM),"a refused allocation must fail the SUBMIT");
  REFUSE.store(false,Ordering::SeqCst);
  assert!(fw(&b).as_ref().unwrap().queues.prepared_shared.is_none());
  // Publication without a prepared aperture fails and installs nothing; it never builds one.
  assert_eq!(b.shared_compute(&ADMISSION),Err(EIO),"publication must not allocate an aperture SUBMIT did not prepare");
  assert!(!fw(&b).as_ref().unwrap().init.shared);
  // A cancelled admission, a stale lease or a crash installs nothing.
- assert_eq!(b.provision_compute(ComputeCapacity),Ok(()));
+ assert_eq!(b.provision_shared(),Ok(()));
  CANCEL.store(true,Ordering::SeqCst);
  assert_eq!(b.shared_compute(&ADMISSION),Err(ECANCELED));
  CANCEL.store(false,Ordering::SeqCst);
@@ -127,7 +127,7 @@ fn main(){
  // M5 has neither: nothing is allocated or installed.
  let before=ALLOCATED.load(Ordering::SeqCst);
  let b=backend(true,false,false);
- assert_eq!(b.provision_compute(ComputeCapacity),Ok(()));
+ assert_eq!(b.provision_shared(),Ok(()));
  assert_eq!(b.shared_compute(&ADMISSION),Ok(()));
  assert_eq!(ALLOCATED.load(Ordering::SeqCst),before);
  assert!(!fw(&b).as_ref().unwrap().init.shared);

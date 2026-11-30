@@ -6,6 +6,7 @@
 pub(crate) mod exit;
 mod activation;
 mod configuration;
+pub(crate) mod reserve;
 pub(crate) mod retirement;
 
 use crate::g17::{
@@ -77,9 +78,35 @@ static_assert!(core::mem::offset_of!(GraphLayout, items) == ITEMS);
 /// mutex. Field order drops each client alias before the storage it names.
 pub(crate) struct Vacated {
     _alias: Option<mmu::KernelMapping>,
-    _pages: Option<crate::g17::freelist::Pages>,
+    pages: Option<crate::g17::freelist::Pages>,
     _descriptors: Option<mmu::KernelMapping>,
-    _ring: Option<DescriptorRing>,
+    ring: Option<DescriptorRing>,
+    /// A spare kit freed with the rest.
+    _kit: Option<Kit>,
+    /// The owner whose backing the pages and ring are, which they go back to while it has
+    /// compute commands ([`reserve`]).
+    owner: Option<u64>,
+}
+
+impl Vacated {
+    /// Spare backing to free off the device mutex.
+    pub(crate) fn spares(pages: Option<crate::g17::freelist::Pages>, ring: Option<DescriptorRing>,
+        kit: Option<Kit>) -> Self {
+        Self { _alias: None, pages, _descriptors: None, ring, _kit: kit, owner: None }
+    }
+    /// The owner the pages and ring go back to.
+    pub(crate) fn returns_to(&self) -> Option<u64> {
+        self.owner
+    }
+    /// The pages and ring, to keep for their owner. Whatever is put back is freed with the rest.
+    pub(crate) fn backing(&mut self) -> (&mut Option<crate::g17::freelist::Pages>, &mut Option<DescriptorRing>) {
+        (&mut self.pages, &mut self.ring)
+    }
+    /// Drops the client views of the backing now.
+    pub(crate) fn drop_aliases(&mut self) {
+        drop(self._alias.take());
+        drop(self._descriptors.take());
+    }
 }
 
 pub(crate) struct Binding {
@@ -134,6 +161,13 @@ impl DescriptorRing {
             mmu::PROT_GPU_SHARED_RW,
         )?;
         Ok(Self { low, object })
+    }
+
+    /// Clears the ring for its owner's next queue, as the pool clears a reused object. The caller
+    /// has seen the firmware consume the release of the queue that held it.
+    pub(crate) fn clear(&mut self) {
+        self.object.bytes_mut().fill(0);
+        fence(Ordering::SeqCst);
     }
 }
 
@@ -735,6 +769,9 @@ pub(crate) struct Queue {
     /// The owner re-arming this vacant queue: only it builds the fresh backing, so concurrent
     /// waiters do not each build a pool for the same queue.
     rearm_for: Option<u64>,
+    /// The owner whose compute backing (pool pages, descriptor ring) this queue holds: it goes
+    /// back to that owner when the queue gives it back. None once the owner closed.
+    backing_owner: Option<u64>,
     configuration: Option<configuration::Configuration>,
     m5_install: Option<u32>,
     /// Bit `p` set once a work slot of priority class `p` named this queue.
@@ -774,37 +811,6 @@ pub(crate) struct Queue {
 impl Queue {
     /// The caller reserves a QID first, cancels it on construction failure, and retains every
     /// successfully installed queue until processor stop. Shared VM apertures precede this call.
-    pub(crate) fn new(
-        kit: Kit,
-        pages: crate::g17::freelist::Pages,
-        ring: DescriptorRing,
-        id: kick::Id,
-        owner: u64,
-        context: Arc<Context>,
-        pointers: PointerLayout,
-        operand_state: &'static OperandState,
-        board: Option<&'static Board>,
-        program: ComputeProgram,
-        m5: bool,
-        mcache: bool,
-    ) -> Result<Self> {
-        Self::new_channel(
-            kit,
-            pages,
-            ring,
-            id,
-            owner,
-            context,
-            pointers,
-            operand_state,
-            board,
-            program,
-            m5,
-            mcache,
-            0,
-        )
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "A sibling compute queue takes the same physical graph inputs plus its channel \
@@ -867,6 +873,7 @@ impl Queue {
             kill_wait: None,
             installed: false,
             rearm_for: None,
+            backing_owner: Some(owner),
             configuration: None,
             m5_install: None,
             outer_started: 0,
@@ -2043,6 +2050,42 @@ impl Queue {
     pub(crate) fn bind_owner(&mut self, owner: u64, context: Arc<Context>) -> Result {
         self.bind_owner_channel(owner, context, 0)
     }
+    /// The owner whose compute backing this queue holds.
+    pub(crate) fn backing_owner(&self) -> Option<u64> {
+        self.backing_owner
+    }
+    /// Whether `owner` may be bound to the backing this queue holds: its own, or one whose owner
+    /// closed. Another open owner's backing goes back to it first.
+    pub(crate) fn backing_free_for(&self, owner: u64) -> bool {
+        self.backing_owner.is_none_or(|holder| holder == owner)
+    }
+    /// Whether the pool pages this queue holds, given back or not, serve `required`.
+    pub(crate) fn backing_fits(&self, required: ComputeCapacity) -> bool {
+        self.pool.fits_capacity(required)
+    }
+    /// `owner` closed: its backing here is no longer kept for it.
+    pub(crate) fn untag_backing(&mut self, owner: u64) {
+        if self.backing_owner == Some(owner) {
+            self.backing_owner = None;
+        }
+    }
+    /// Takes the backing of a queue that was never published, before the queue is dropped, so
+    /// that it goes back to its owner.
+    pub(crate) fn take_backing(&mut self) -> Vacated {
+        let binding = self.binding.as_mut();
+        let (alias, descriptors) = match binding {
+            Some(binding) => (binding.pool_alias.take(), binding.descriptors.take()),
+            None => (None, None),
+        };
+        Vacated {
+            _alias: alias,
+            pages: self.pool.take_pages(),
+            _descriptors: descriptors,
+            ring: self.graph.vacate_ring(),
+            _kit: None,
+            owner: self.backing_owner.take(),
+        }
+    }
     /// Binds a reusable physical queue with its own dedicated compute pool as an additional
     /// compute channel of `owner`.
     pub(crate) fn bind_sibling(
@@ -2062,7 +2105,7 @@ impl Queue {
         context: Arc<Context>,
         channel_index: u8,
     ) -> Result {
-        if !self.reusable() {
+        if !self.reusable() || !self.backing_free_for(owner) {
             return Err(EBUSY);
         }
         self.source_hint.reset_for_owner(&self.source_readers)?;
@@ -2145,6 +2188,10 @@ impl Queue {
             if same_vm { 2 } else { 1 },
         );
         self.owner = Some(owner);
+        // A closed owner's backing is the binding owner's from now on.
+        if self.pool.populated() {
+            self.backing_owner.get_or_insert(owner);
+        }
         self.channel_index = channel_index;
         self.heavy_run = 0;
         self.rearm_for = None;
@@ -2236,9 +2283,11 @@ impl Queue {
         let ring = self.graph.vacate_ring();
         Some(Vacated {
             _alias: None,
-            _pages: None,
+            pages: None,
             _descriptors: descriptors,
-            _ring: ring,
+            ring,
+            _kit: None,
+            owner: self.backing_owner.take(),
         })
     }
     /// An idle retained queue whose USC backing may be given back.
@@ -2423,9 +2472,11 @@ impl Queue {
         self.release_sent_ns = None;
         Ok(Some(Vacated {
             _alias: alias,
-            _pages: pages,
+            pages,
             _descriptors: descriptors,
-            _ring: ring,
+            ring,
+            _kit: None,
+            owner: self.backing_owner.take(),
         }))
     }
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
@@ -2433,6 +2484,7 @@ impl Queue {
     /// ring to drop off-lock.
     pub(crate) fn rearm(
         &mut self,
+        owner: u64,
         pages: crate::g17::freelist::Pages,
         ring: DescriptorRing,
     ) -> Result<(PoolDescriptor, Option<Vacated>)> {
@@ -2458,10 +2510,13 @@ impl Queue {
         self.needs_fresh_backing = false;
         let vacated = (old_ring.is_some() || descriptors.is_some()).then_some(Vacated {
             _alias: None,
-            _pages: None,
+            pages: None,
             _descriptors: descriptors,
-            _ring: old_ring,
+            ring: old_ring,
+            _kit: None,
+            owner: self.backing_owner,
         });
+        self.backing_owner = Some(owner);
         Ok((self.pool.descriptor()?, vacated))
     }
     pub(crate) fn pool_fits(&self, required: ComputeCapacity) -> bool {
@@ -2536,11 +2591,15 @@ impl Queue {
         self.release_sent_ns = None;
         self.growing = false;
         self.growth = None;
+        let owner = self.backing_owner;
+        self.backing_owner = self.owner;
         Ok(Vacated {
             _alias: old_alias,
-            _pages: pages.take(),
+            pages: pages.take(),
             _descriptors: None,
-            _ring: None,
+            ring: None,
+            _kit: None,
+            owner,
         })
     }
 

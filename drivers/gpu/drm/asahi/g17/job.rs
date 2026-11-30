@@ -129,6 +129,8 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's hold on its owner's spare compute backing.
+    _claim: Option<super::context::ComputeClaim>,
     inputs: KVec<Fence>,
     firmware: KVec<Fence>,
     publication: AtomicU8,
@@ -159,6 +161,7 @@ impl Packet {
         completion: Arc<Completion>,
         inputs: KVec<Fence>,
         firmware: KVec<Fence>,
+        claim: Option<super::context::ComputeClaim>,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
             Validated::Render { attachments, pass, .. } => {
@@ -176,6 +179,7 @@ impl Packet {
                 order,
                 completion,
                 footprint,
+                _claim: claim,
                 inputs,
                 firmware,
                 publication: AtomicU8::new(0),
