@@ -396,7 +396,7 @@ ASAHI_TESTS = {
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m5-ignores-bound',), []),
+        + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
