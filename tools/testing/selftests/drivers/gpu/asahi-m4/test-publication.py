@@ -179,8 +179,15 @@ impl Session{
     }
 }
 struct Recovery{error:Option<Error>,publication_wait_deadline:Option<u64>}impl Recovery{fn failed(&self)->Option<Error>{self.error}}
+// Compute UMA idle check (engine.rs `note_gpu_idle_if_any`): whether a shared manager is held
+// (slots.rs residency, which test-resources.py covers), the powered-flag reads and invalidations.
+#[derive(Copy,Clone)]struct UmaIdle{held:bool,down:bool,reads:u32,invalidations:u32}
+thread_local!{static UMA_IDLE:std::cell::Cell<UmaIdle>=const{std::cell::Cell::new(UmaIdle{held:false,down:false,reads:0,invalidations:0})};}
+impl Session{fn may_be_powered_down(&self)->bool{UMA_IDLE.with(|u|{let mut s=u.get();s.reads+=1;u.set(s);s.down})}}
 struct Slots{compute_exhausted:bool,render_exhausted:bool,releases:u32,quarantines:u32}
 impl Slots{
+    fn compute_uma_held(&self)->bool{UMA_IDLE.with(|u|u.get().held)}
+    fn invalidate_compute_uma(&mut self){UMA_IDLE.with(|u|{let mut s=u.get();s.invalidations+=1;s.held=false;u.set(s);})}
     fn compute_exhausted(&self)->bool{self.compute_exhausted}
     fn render_exhausted(&self)->bool{self.render_exhausted}
     fn compute_exhausted_within(&self,_units:usize)->bool{self.compute_exhausted}fn compute_exhausted_in_mask(&self,_mask:u32)->bool{self.compute_exhausted}
@@ -271,6 +278,7 @@ impl Firmware {
         true
     }
     fn service_power(&self)->Result{Ok(())}
+    __NOTE_GPU_IDLE_IF_ANY__
     fn drain_rings(&mut self)->Result{Ok(())}
     fn check_hangs(&mut self,_done:&mut Completions)->Result{Ok(())}
     fn retain(&mut self,job:&Arc<Job>){self.retained.push(job.id);}
@@ -1281,6 +1289,41 @@ mod queue_behind_scope {
         let r2r = host.wait_stamp_for(&r_after_r, command::RENDER, Some(1)).unwrap().unwrap();
         assert_eq!(r2r, WaitTarget { stamp: 0x900, initbm: true });
         assert_eq!(cross_engine_barrier_type(r2r.initbm, false), BarrierType::Hold);
+    }
+    #[test]fn uma_idle_check_reads_the_powered_flag_only_for_a_held_manager_on_an_idle_engine(){
+        let set=|held,down|UMA_IDLE.with(|u|u.set(UmaIdle{held,down,reads:0,invalidations:0}));
+        let seen=||UMA_IDLE.with(|u|{let s=u.get();(s.reads,s.invalidations)});
+        let mut done=vec![];
+        // No shared manager held (render-only work): no flag read on any pass.
+        set(false,true);
+        let mut fw=firmware(vec![job(1,true,0,Ok(()))],vec![(Ok(()),true)]);
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(fw.engine.flights.len(),1);
+        fw.allow_behind=true;
+        fw.engine.pending.push(job(2,true,0,Ok(())));
+        fw.stages.push_back(Stage{result:Ok(()),visible:true});
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(seen(),(0,0));
+        // A held manager and a flight in flight: the GPU has not powered down, no read.
+        set(true,true);
+        fw.engine.pending.push(job(3,false,0,Ok(())));
+        fw.stages.push_back(Stage{result:Ok(()),visible:true});
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(seen(),(0,0));
+        // A held manager on an idle engine: one read; powered down invalidates, powered keeps.
+        set(true,true);
+        let mut fw=firmware(vec![job(4,false,0,Ok(()))],vec![(Ok(()),true)]);
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(seen(),(1,1));
+        set(true,false);
+        let mut fw=firmware(vec![job(5,false,0,Ok(()))],vec![(Ok(()),true)]);
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(seen(),(1,0));
+        // Nothing pending: no pass work at all.
+        set(true,true);
+        let mut fw=firmware(vec![],vec![]);
+        fw.publish_checked(&mut done).unwrap();
+        assert_eq!(seen(),(0,0));
     }
     #[test]fn publish_checked_uses_transport_without_repeating_session_check(){
         let mut fw=firmware(vec![job(1,false,0,Ok(()))],vec![(Ok(()),true)]);
@@ -3245,6 +3288,7 @@ for token, declaration in {
     '__PUBLISH_PREFIX__': 'fn publish_prefix(',
     '__PUBLISH__': 'pub(crate) fn publish(&mut self',
     '__PUBLISH_CHECKED__': 'pub(crate) fn publish_checked(&mut self',
+    '__NOTE_GPU_IDLE_IF_ANY__': 'fn note_gpu_idle_if_any(',
     '__NEEDS_ENGINE_DRAIN__': 'fn needs_engine_drain(',
     '__RENDER_CAN_PIPELINE__': 'fn render_can_pipeline(',
     '__HOLD_CAUSE__': 'enum HoldCause {',

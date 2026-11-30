@@ -1304,16 +1304,10 @@ impl Firmware {
             full &= count != 0 && count == f.computes as usize;
             if full {
                 if f.job.resources.has_shared_compute_uma() {
-                    let last_vm_flight = !self.engine.flights.iter().enumerate().any(|(idx, o)| {
-                        idx != index && o.computes != 0 && Arc::ptr_eq(&o.job.vm, &f.job.vm)
-                    });
-                    if !f
-                        .job
-                        .resources
-                        .compute_uma_retired(f.computes, last_vm_flight)?
-                    {
-                        full = false;
-                    }
+                    // The VM-shared manager record is ASC-cached: its COMPLETED word is not
+                    // host-readable. The service stamp above, stored after the firmware's last
+                    // access to the command's work, microsequence and manager, and the GPU's end
+                    // tick below are the receipt.
                     if full {
                         for m in 0..count {
                             let k = f.claims.slot[m] as usize;
@@ -1563,7 +1557,32 @@ impl Firmware {
                 return;
             }
             if f.computes != 0 {
-                f.job.resources.note_compute_uma_retired(f.computes);
+                // UMA residency: this manager's commands (or this flight's private units) are
+                // done. A drained manager drops `*counter` from the in-flight hold to its
+                // submissions, so an idle manager's counter equals COMPLETED; it stays bound
+                // until another record or descriptor takes the slot (`Slots::bind_compute_uma`).
+                let drained = f.job.resources.shared_compute_uma().is_some_and(|shared| {
+                    self.slots
+                        .retire_compute_uma(&timestamp_claims, shared, f.computes)
+                });
+                self.slots.retire_private_uma(&timestamp_claims);
+                let released = f
+                    .job
+                    .resources
+                    .shared_compute_uma()
+                    .filter(|_| drained)
+                    .map(|shared| {
+                        shared
+                            .counter
+                            .w64(0, shared.submitted.load(Ordering::Acquire))
+                    });
+                if let Some(Err(error)) = released {
+                    self.retain(&f.job);
+                    complete(done, &f.job, Err(error));
+                    self.fail_stop(error, done);
+                    core::mem::forget(f);
+                    return;
+                }
                 let p = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
                 for &stamp in &f.cstamp[..(f.computes as usize).min(f.cstamp.len())] {
                     self.recovery.last_retired.push(p, stamp);

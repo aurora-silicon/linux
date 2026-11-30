@@ -23,7 +23,6 @@ harness = r'''
 #![allow(dead_code)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 struct Arc;
 impl Arc { fn ptr_eq(a:&Vm,b:&Vm)->bool{a.slot==b.slot} }
 #[derive(Copy,Clone,Debug,PartialEq,Eq)]struct Error(i32);
@@ -44,12 +43,11 @@ impl Object {
 mod notifier_page {pub const TA_STAMP:usize=8;pub const FS_STAMP:usize=12;pub const FS_RECORD:usize=32;}
 mod notifier {pub const CONTEXT:usize=16;}
 pub mod manager {pub const COUNTER:usize=0x4c;pub const COMPLETED:usize=0x54;}
-mod fw { pub mod graph { pub use crate::manager; } }
 #[derive(Default)]struct CGraph{fw_stamp:Object,qstate:Object,qinfo:Object,notifier:Object,user_stamp:Object}
 struct RGraph{fw_stamp:[Object;2],qstate:[Object;2],qinfo:[Object;2],notifier:Object}
 struct Graph{compute:[CGraph;hw::sizes::COMPUTE_PIPES],render:RGraph}
 struct Vm{slot:u32}struct Job{vm:Vm,resources:Resources}
-struct SharedComputeUma{retired:AtomicU64,counter:Object,descriptor:Object}
+struct SharedComputeUma{counter:Object,descriptor:Object}
 struct Resources{compute:Vec<CUnit>,passes:Vec<RUnit>,pools:Pools,compute_uma:Option<SharedComputeUma>}
 impl Resources{
     fn compute(&self)->Result<&Self>{Ok(self)}
@@ -59,7 +57,6 @@ impl Resources{
     fn pb_retired(&self,k:usize)->Result<bool>{self.pools.retired(k)}
     fn pb_retired_at(&self,k:usize,target:u64)->Result<bool>{self.pools.retired_at(k,target)}
     fn has_shared_compute_uma(&self)->bool{self.compute_uma.is_some()}
-    __COMPUTE_UMA_RETIRED__
 }
 struct Claims{slot:[u32;16],slot_count:u32,pass:[u32;4]}
 struct Flight{computes:u32,renders:u32,compute_pipe:u8,target:u32,ta_target:u32,fs_target:u32,job:Job,claims:Claims,head:u32,ta_head:u32,fs_head:u32,rec:[u32;3],chan_settled:bool,pb_slot:u32,uma_submitted:u64,csubmitted:[u64;16],recovery_suspect:bool,recovery_started_ns:u64,gate_passed_ns:Option<u64>,unsettled_polls:u32,doomed:bool}
@@ -683,52 +680,60 @@ mod queue_proof {
     }
 }
 
-#[test]fn shared_compute_uma_retires_out_of_order_and_checks_idle_conservation(){
-    // Exercise production `Prepared::compute_uma_retired()` extracted from resources.rs.
-    let mk_uma=|retired:u64,ctr:u64,comp:u64|{
+#[test]fn shared_compute_uma_receipts_never_read_the_cached_manager(){
+    // The VM-shared manager is an ASC-cached slot record: its COMPLETED word and counter
+    // pointer are not host-readable, so production receipts rely on the service stamp, the
+    // queue/channel receipt and the GPU ticks alone.
+    let mk_uma=|ctr:u64,comp:u64|{
         let mut counter=Object::default();
         counter.set(0,ctr);
         let mut descriptor=Object::default();
         descriptor.set(manager::COMPLETED,comp);
         descriptor.set(manager::COUNTER,counter.va);
-        SharedComputeUma{retired:AtomicU64::new(retired),counter,descriptor}
+        SharedComputeUma{counter,descriptor}
     };
-    // Two flights of the same VM share one UMA descriptor across pipe 0 and pipe 1:
-    // counter == 2, COMPLETED == 1. Flight 1 (pipe 1) retires immediately while flight 0
-    // is still active (`last_vm_flight == false`).
+    // Two flights of one manager across pipes 0 and 1 (counter 3 under the hold, COMPLETED
+    // lagging at 1 as a cached record can): the pipe-1 flight retires Full while pipe 0 runs.
     let mut f=firmware(false,1);
-    f.engine.flights[0].job.resources.compute_uma=Some(mk_uma(0,2,1));
+    f.engine.flights[0].job.resources.compute_uma=Some(mk_uma(3,1));
     let mut second=firmware(false,2).engine.flights.pop().unwrap();
     second.compute_pipe=1;
-    second.job.resources.compute_uma=Some(mk_uma(0,2,1));
+    second.job.resources.compute_uma=Some(mk_uma(3,1));
     f.graph.compute[1].fw_stamp.set(0,u64::from(second.target));
     f.graph.compute[1].user_stamp.set(0,u64::from(second.target));
     f.engine.target[1]=second.target;
     f.engine.flights.push(second);
     assert_eq!(f.retired_at(1),Ok(Retirement::Full));
-    // With only flight 0 left (`last_vm_flight == true`), even when `needed == 1 <= COMPLETED`
-    // (retired == 0, count == 1, counter == 2, COMPLETED == 1), idle conservation MUST reject
-    // `COMPLETED != counter` so an unretired earlier command cannot be missed.
+    let reads=|f:&Firmware,i:usize|{let u=f.engine.flights[i].job.resources.compute_uma.as_ref().unwrap();u.counter.reads.get()+u.descriptor.reads.get()};
+    assert_eq!(reads(&f,1),0,"no CPU read of the cached manager or its counter");
+    // The manager's last flight: Full with COMPLETED lagging and with a changed COUNTER pointer.
     f.engine.flights.pop();
-    assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
-    // Advancing `retired == 1` (`needed == 2 > COMPLETED == 1`) also stays Pending.
-    f.engine.flights[0].job.resources.compute_uma.as_ref().unwrap().retired.store(1,Ordering::Release);
-    assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
-    // Matching `COMPLETED == counter == 2` retires Full.
-    f.engine.flights[0].job.resources.compute_uma.as_mut().unwrap().descriptor.set(manager::COMPLETED,2);
     assert_eq!(f.retired_at(0),Ok(Retirement::Full));
-    // Mismatched descriptor COUNTER pointer stays Pending.
     f.engine.flights[0].job.resources.compute_uma.as_mut().unwrap().descriptor.set(manager::COUNTER,0x9999);
+    assert_eq!(f.retired_at(0),Ok(Retirement::Full));
+    assert_eq!(reads(&f,0),0,"no CPU read of the cached manager or its counter");
+    // Missing service stamp, queue/channel receipt or valid ticks keep it Pending.
+    let target=f.engine.flights[0].target;
+    f.graph.compute[0].user_stamp.set(0,u64::from(target.wrapping_sub(0x100)));
     assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
+    f.graph.compute[0].user_stamp.set(0,u64::from(target));
+    f.queue_passed=false;
+    assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
+    f.queue_passed=true;
+    f.engine.flights[0].job.resources.compute[0].its.set(0,0);
+    assert_eq!(f.retired_at(0),Ok(Retirement::Pending));
+    f.engine.flights[0].job.resources.compute[0].its.set(0,102);
+    assert_eq!(f.retired_at(0),Ok(Retirement::Pending),"end before start");
+    f.engine.flights[0].job.resources.compute[0].its.set(0,100);
+    assert_eq!(f.retired_at(0),Ok(Retirement::Full));
+    assert_eq!(reads(&f,0),0);
 }
 
 '''.replace('__LOGIC__', str(backend/'recovery/logic.rs'))
-for token, path, name in [('__STAMP_SEED__','encode.rs','stamp_seed'),('__STAMP__','encode.rs','stamp'),('__RETIRED__','poll.rs','retired'),('__RETIRED_AT__','poll.rs','retired_at'),('__RETIRED_FLIGHT__','poll.rs','retired_flight'),('__RETIRED_FLIGHT_CLASSES__','poll.rs','retired_flight_classes'),('__RETIRED_SNAPSHOT__','poll.rs','retired_snapshot'),('__RETIRED_SNAPSHOT_AT__','poll.rs','retired_snapshot_at'),('__QUEUE_RING_RECEIPT__','poll.rs','queue_ring_receipt'),('__QUEUE_RING_PASSED__','poll.rs','queue_ring_passed'),('__CHANNEL_RECEIPT__','poll.rs','channel_receipt'),('__LATCH_COMPUTE_CHANNEL_RECEIPTS__','poll.rs','latch_compute_channel_receipts'),('__QUEUE_RECEIPT__','poll.rs','queue_receipt'),('__QUEUE_PASSED__','poll.rs','queue_passed'),('__GRAPH_FW__','graph.rs','graph_fw'),('__QINFO_CACHED__','graph.rs','qinfo_cached'),('__COMPUTE_UMA_RETIRED__','resources.rs','compute_uma_retired')]:
+for token, path, name in [('__STAMP_SEED__','encode.rs','stamp_seed'),('__STAMP__','encode.rs','stamp'),('__RETIRED__','poll.rs','retired'),('__RETIRED_AT__','poll.rs','retired_at'),('__RETIRED_FLIGHT__','poll.rs','retired_flight'),('__RETIRED_FLIGHT_CLASSES__','poll.rs','retired_flight_classes'),('__RETIRED_SNAPSHOT__','poll.rs','retired_snapshot'),('__RETIRED_SNAPSHOT_AT__','poll.rs','retired_snapshot_at'),('__QUEUE_RING_RECEIPT__','poll.rs','queue_ring_receipt'),('__QUEUE_RING_PASSED__','poll.rs','queue_ring_passed'),('__CHANNEL_RECEIPT__','poll.rs','channel_receipt'),('__LATCH_COMPUTE_CHANNEL_RECEIPTS__','poll.rs','latch_compute_channel_receipts'),('__QUEUE_RECEIPT__','poll.rs','queue_receipt'),('__QUEUE_PASSED__','poll.rs','queue_passed'),('__GRAPH_FW__','graph.rs','graph_fw'),('__QINFO_CACHED__','graph.rs','qinfo_cached')]:
     body = function((backend/path).read_text(),name)
     if token in ('__RETIRED_FLIGHT__', '__RETIRED_FLIGHT_CLASSES__', '__RETIRED_SNAPSHOT_AT__'):
         body = body.replace('super::hw::', 'hw::')
-    if token == '__COMPUTE_UMA_RETIRED__':
-        body = body.replace('super::fw::', 'fw::')
     harness=harness.replace(token, body)
 hw_text=(backend/'hw.rs').read_text()
 def mod_block(text, name):

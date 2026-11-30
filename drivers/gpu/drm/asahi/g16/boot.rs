@@ -536,6 +536,22 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the GPU may be powered down now: the firmware powers it down while idle and its
+    /// powered flag, read without the PPL handoff lock as a hint that can change right after,
+    /// does not show it powered. A firmware that records no flag keeps the GPU powered while it
+    /// runs.
+    pub(crate) fn may_be_powered_down(&self) -> bool {
+        let Some(offset) = self.adt.layout.powered else {
+            return false;
+        };
+        self.handoff.as_ref().is_none_or(|page| {
+            !page
+                .io()
+                .try_read8(offset)
+                .is_ok_and(|powered| powered != 0)
+        })
+    }
+
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
     pub(crate) fn engine_state(&self) -> Result<Option<regs::EngineState>> {
         self.while_powered(regs::Regs::engine_state)

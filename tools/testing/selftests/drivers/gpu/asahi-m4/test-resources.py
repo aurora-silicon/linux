@@ -136,6 +136,17 @@ pub mod g16 {
             pub fn fw_objects(&self)->Objects{Objects::new()}
             pub fn persistent_objects(&self)->Objects{Objects::persistent()}
             pub fn persistent_objects_probe(&self)->Objects{Objects::persistent()}
+            // resources::ComputeCmds::uma_records: two FwCoherent records per hardware UMA slot,
+            // allocated once per test thread from the never-dropped allocator.
+            pub fn compute_uma_records(&self,k:usize)->Result<[Arc<FwObject>;crate::g16::slots::UMA_RECORDS]>{
+                if let Some(r)=UMA_RECORD_SETS.with(|p|p.borrow().iter().find(|e|e.0==k).map(|e|e.1.clone())){return Ok(r);}
+                let r=PERSISTENT.with(|p|{
+                    let mut p=p.borrow_mut();let o=p.get_or_insert_with(Objects::persistent);
+                    let mut rec=||crate::g16::graph::alloc(o,crate::g16::fw::work::compute::DESCRIPTOR_SIZE,Class::FwCoherent,None,0,false);
+                    Ok::<_,crate::Error>([rec()?,rec()?])
+                })?;
+                UMA_RECORD_SETS.with(|p|p.borrow_mut().push((k,r.clone())));Ok(r)
+            }
         }
         pub static NEXT_VA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xfffffc2001000000);
         std::thread_local!{pub static ALL_OBJECTS:std::cell::RefCell<Vec<Arc<FwObject>>>=const{std::cell::RefCell::new(Vec::new())};}
@@ -172,6 +183,7 @@ pub mod g16 {
             pub static PERSISTENT:std::cell::RefCell<Option<Objects>>=const{std::cell::RefCell::new(None)};
             pub static PASS_CMDS:std::cell::RefCell<Vec<(u64,crate::g16::slots::PassCmds)>>=const{std::cell::RefCell::new(Vec::new())};
             pub static UNIT_CMDS:std::cell::RefCell<Vec<(u64,crate::g16::slots::UnitCmds)>>=const{std::cell::RefCell::new(Vec::new())};
+            pub static UMA_RECORD_SETS:std::cell::RefCell<Vec<(usize,[Arc<FwObject>;crate::g16::slots::UMA_RECORDS])>>=const{std::cell::RefCell::new(Vec::new())};
         }
         pub fn test_cmds(k:u64)->crate::g16::slots::PassCmds{
             if let Some(c)=PASS_CMDS.with(|p|p.borrow().iter().find(|e|e.0==k).map(|e|e.1.clone())){return c;}
@@ -255,6 +267,15 @@ pub mod g16 {
         pub struct Registry{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_file:u64,_process:usize){self.live.fetch_sub(1,Ordering::AcqRel);}}
         __LIVE_TOKEN__
         __LIVE_DROP__
+        // A VM's live token charged to one file's admission count `live`.
+        pub fn test_live_token_in(live: &std::sync::Arc<std::sync::atomic::AtomicU32>) -> (mmu::VmBind, Arc<LiveToken>, std::sync::Arc<AtomicBool>) {
+            live.fetch_add(1, Ordering::AcqRel);
+            let released = std::sync::Arc::new(AtomicBool::new(false));
+            let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
+            let bind = mmu::VmBind { live: live.clone(), released: released.clone() };
+            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), file_id: 0, process: 0 }, 0).unwrap();
+            (bind, token, released)
+        }
         pub fn test_live_token() -> (mmu::VmBind, Arc<LiveToken>, std::sync::Arc<AtomicBool>) {
             let live = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
             let released = std::sync::Arc::new(AtomicBool::new(false));
@@ -274,7 +295,7 @@ pub mod g16 {
         }
     }
     pub mod resources {
-        use core::sync::atomic::{AtomicU32,AtomicU64,Ordering};use crate::*;
+        use core::sync::atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering};use crate::*;
         use crate::sync::Arc;
         use super::object::{Factory,FwObject,Objects};
         use super::slots::Placement;
@@ -3414,17 +3435,20 @@ pub mod g16 {
             }
         }
         __PERSISTENT_UNIT_CMDS__
+        __PERSISTENT_UMA_RECORDS__
         __COMPUTE_CMDS_STRUCT__
         impl ComputeCmds {
             pub(crate) fn new() -> Result<Arc<Self>> {
                 Arc::new(
                     Self {
                         sets: Mutex::new([const { None }; hw::sizes::COMPUTE_UNITS]),
+                        uma: Mutex::new([const { None }; hw::sizes::COMPUTE_UMA_SLOTS]),
                     },
                     GFP_KERNEL,
                 )
             }
             __COMPUTE_CMDS_GET__
+            __COMPUTE_UMA_RECORDS_GET__
         }
         #[test]
         fn failed_finish_private_retries_sync_and_failed_kbox_skips_persistent_objects() {
@@ -3467,6 +3491,36 @@ pub mod g16 {
             assert!(Arc::ptr_eq(&first.work, &second.work));
             assert!(Arc::ptr_eq(&first.seq, &second.seq));
             assert!(Arc::ptr_eq(&first.barrier, &second.barrier));
+        }
+
+        #[test]
+        fn uma_records_allocate_once_per_slot_and_retry_a_failed_finish() {
+            let window = Arc::new(Mutex::new(Window::new()), GFP_KERNEL).unwrap();
+            window.lock().fail_once.store(true, Ordering::Release);
+            let factory = Factory { window: window.clone(), persistent_calls: AtomicUsize::new(0) };
+            let cmds = ComputeCmds::new().unwrap();
+            crate::FAIL_KBOX_UNINIT.with(|f| f.set(true));
+            assert_eq!(cmds.uma_records(&factory, 3).err(), Some(ENOMEM));
+            assert_eq!(factory.persistent_calls.load(Ordering::Relaxed), 0);
+            let before = crate::g16::object::ALL_OBJECTS.with(|a| a.borrow().len());
+            assert_eq!(cmds.uma_records(&factory, 3).err(), Some(EIO));
+            assert_eq!(crate::g16::object::ALL_OBJECTS.with(|a| a.borrow().len()) - before, 2);
+            let first = cmds.uma_records(&factory, 3).unwrap();
+            assert_eq!(crate::g16::object::ALL_OBJECTS.with(|a| a.borrow().len()) - before, 2, "retry maps nothing new");
+            assert_eq!(window.lock().calls.load(Ordering::Relaxed), 2);
+            let again = cmds.uma_records(&factory, 3).unwrap();
+            assert_eq!(window.lock().calls.load(Ordering::Relaxed), 2);
+            for (a, b) in first.iter().zip(again.iter()) { assert!(Arc::ptr_eq(a, b)); }
+            for r in &first {
+                assert_eq!(r.class, crate::g16::object::Class::FwCoherent);
+                assert_eq!(r.size, crate::g16::fw::work::compute::DESCRIPTOR_SIZE);
+                assert!(r.gva.is_none(), "firmware-only record");
+            }
+            assert_ne!(first[0].va & !0x3fff, first[1].va & !0x3fff, "each record alone on its page");
+            let other = cmds.uma_records(&factory, 4).unwrap();
+            assert!(!Arc::ptr_eq(&other[0], &first[0]));
+            assert_eq!(factory.persistent_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(cmds.uma_records(&factory, hw::sizes::COMPUTE_UMA_SLOTS).err(), Some(EINVAL));
         }
     }
 
@@ -3695,6 +3749,302 @@ pub mod g16 {
         drop(uma_a);
     }
 
+    // Compute UMA residency (slots.rs `bind_compute_uma`): the 26B123 firmware binds a manager by
+    // loading its record only, never writes a displaced binding back, and saves a manager (copying
+    // the hardware cursors into its record) only at a completion with COMPLETED == *counter, which
+    // the in-flight hold prevents for shared managers.
+    mod uma_residency {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use g16::fw::graph::manager;
+        use g16::resources::SharedComputeUma;
+        type Uma = sync::Arc<SharedComputeUma>;
+        pub(super) fn rd64(o: &g16::object::FwObject, off: usize) -> u64 {
+            let d = o.snapshot();
+            u64::from_le_bytes(d[o.offset + off..o.offset + off + 8].try_into().unwrap())
+        }
+        fn writes(o: &g16::object::FwObject) -> usize {
+            o.write_bytes.load(Ordering::Relaxed)
+        }
+        // Host writes to a manager's slot records, freelist and pool rows.
+        fn uma_writes(u: &SharedComputeUma) -> usize {
+            u.records.iter().map(|r| writes(r)).sum::<usize>() + writes(&u.pool_state) + writes(&u.page_list)
+        }
+        fn new_uma(id: u64, slot: usize) -> (Uma, sync::Arc<g16::vm::VmState>, crate::mmu::VmBind, sync::Arc<g16::vm::LiveToken>) {
+            let v = vm(id);
+            let (bind, live, _) = g16::vm::test_live_token();
+            let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, slot, 0).unwrap();
+            (u, v, bind, live)
+        }
+        // prefix_compute + the publication closure (counter under the in-flight hold) +
+        // note_compute_uma_published.
+        pub(super) fn publish(s: &mut Slots, u: &Uma, count: u32) -> Option<Claims> {
+            let rec = s.bind_compute_uma(u).unwrap()?;
+            let mut c = Claims::new();
+            c.uma_rec = rec as u8;
+            c.uma_slot = u.uma_slot_idx as u8;
+            let sub = u.submitted.load(Ordering::Acquire).checked_add(u64::from(count)).unwrap();
+            let held = sub.checked_add(1).unwrap();
+            u.submitted.store(sub, Ordering::Release);
+            u.counter.w64(0, held).unwrap();
+            s.note_compute_uma_published(&c, u, count);
+            Some(c)
+        }
+        // poll::retire_oldest: a drained manager drops its counter to its submissions.
+        pub(super) fn retire(s: &mut Slots, u: &SharedComputeUma, c: &Claims, count: u32) -> bool {
+            let drained = s.retire_compute_uma(c, u, count);
+            if drained {
+                u.counter.w64(0, u.submitted.load(Ordering::Acquire)).unwrap();
+            }
+            drained
+        }
+        // The record the host built for `u` before publishing `published` commands: the manager
+        // image with the cursors at their seed and COMPLETED at the earlier submissions.
+        fn assert_rebuilt(u: &SharedComputeUma, rec: usize, published: u64) {
+            let r = &u.records[rec];
+            let mut want = g16::fw::buffer::compute_uma_manager_image(
+                r.va, u.uma_slot, u.pool_state.gva.unwrap(), u.page_list.gva.unwrap(), u.counter.va,
+                u.seeds, g16::rt::freelist_records(u.seeds),
+            );
+            want[manager::COMPLETED..manager::COMPLETED + 8]
+                .copy_from_slice(&(u.submitted.load(Ordering::Acquire) - published).to_le_bytes());
+            let d = r.snapshot();
+            assert_eq!(&d[r.offset..r.offset + manager::SIZE], &want[..]);
+            let w = |o: usize| u32::from_le_bytes(d[r.offset + o..r.offset + o + 4].try_into().unwrap());
+            assert_eq!((w(0x20), w(0x24), w(0x28), w(0x2c)), (0, u.seeds, 0, u.seeds));
+        }
+        // Freelist seed pattern and pool rows as `init_uma_pool` writes them.
+        fn assert_seeded(u: &SharedComputeUma) {
+            let pool = u.pool.gva.unwrap();
+            for i in [0usize, 1, 63, 64, u.seeds as usize - 1] {
+                assert_eq!(rd64(&u.pool_state, i * 8), pool + i as u64 * 0x1000, "freelist seed {i}");
+            }
+            assert_eq!(rd64(&u.page_list, 0), (1u64 << 61) | pool);
+        }
+        // What the firmware leaves behind while it runs a manager: allocations moved its
+        // freelist, and its hardware cursors are ahead of its record.
+        fn run_on_gpu(u: &SharedComputeUma) {
+            u.pool_state.w64(0, 0xdead_0000).unwrap();
+            u.pool_state.w64(8 * 64, 0xdead_1000).unwrap();
+            u.page_list.w64(0, 0).unwrap();
+        }
+
+        #[test]
+        fn return_after_displacement_rebuilds_record_and_reseeds_freelist() {
+            let mut s = Slots::new().unwrap();
+            let (a, _va, _ba, _la) = new_uma(3001, 5);
+            let (b, _vb, _bb, _lb) = new_uma(3002, 5);
+            // A runs under the hold: the firmware keeps it bound and never saves it.
+            let ca = publish(&mut s, &a, 2).unwrap();
+            let ra = ca.uma_rec;
+            assert_rebuilt(&a, ra as usize, 2);
+            assert_eq!(rd64(&a.counter, 0), 3);
+            run_on_gpu(&a);
+            assert!(retire(&mut s, &a, &ca, 2), "drained");
+            assert_eq!(rd64(&a.counter, 0), 2, "counter back at the submissions");
+            // B (a 33rd VM sharing the slot) binds a record the slot table does not name,
+            // displacing A's binding: A's cursors are lost with it.
+            let cb = publish(&mut s, &b, 1).unwrap();
+            assert_ne!(cb.uma_rec, ra, "the record the slot table names is never rewritten");
+            assert_rebuilt(&b, cb.uma_rec as usize, 1);
+            assert!(retire(&mut s, &b, &cb, 1));
+            // A returns: its record and its whole freelist are rebuilt.
+            let before = (writes(&a.pool_state), writes(&a.page_list));
+            let ca2 = publish(&mut s, &a, 1).unwrap();
+            assert_ne!(ca2.uma_rec, cb.uma_rec, "B's binding keeps its record");
+            assert_rebuilt(&a, ca2.uma_rec as usize, 1);
+            assert_seeded(&a);
+            assert_eq!(writes(&a.pool_state) - before.0, a.seeds as usize * 8, "whole freelist reseeded");
+            assert_eq!(writes(&a.page_list) - before.1, (a.seeds / g16::rt::SEEDS_PER_ROW) as usize * 8, "every pool row");
+            assert_eq!(rd64(&a.counter, 0), 4);
+            assert!(retire(&mut s, &a, &ca2, 1));
+            // B returns after A: rebuilt as well.
+            run_on_gpu(&b);
+            let wb = uma_writes(&b);
+            let cb2 = publish(&mut s, &b, 1).unwrap();
+            assert_ne!(cb2.uma_rec, ca2.uma_rec);
+            assert!(uma_writes(&b) > wb);
+            assert_rebuilt(&b, cb2.uma_rec as usize, 1);
+            assert_seeded(&b);
+        }
+
+        #[test]
+        fn same_manager_returns_without_writes() {
+            let mut s = Slots::new().unwrap();
+            let (a, _v, _b, _l) = new_uma(3011, 2);
+            let c1 = publish(&mut s, &a, 1).unwrap();
+            // Overlapping jobs of the bound manager: same record, nothing written.
+            let w = uma_writes(&a);
+            let c2 = publish(&mut s, &a, 3).unwrap();
+            assert_eq!(c2.uma_rec, c1.uma_rec);
+            assert_eq!(uma_writes(&a), w);
+            assert_eq!(rd64(&a.counter, 0), 5);
+            assert!(!retire(&mut s, &a, &c1, 1));
+            assert_eq!(rd64(&a.counter, 0), 5, "still held while commands run");
+            assert!(retire(&mut s, &a, &c2, 3));
+            assert_eq!(rd64(&a.counter, 0), 4);
+            // Drained and still bound in this residency generation: one job at a time keeps
+            // the binding with no host write to the record, freelist or pool rows.
+            for n in 0..4u64 {
+                let c = publish(&mut s, &a, 1).unwrap();
+                assert_eq!(c.uma_rec, c1.uma_rec);
+                assert_eq!(rd64(&a.counter, 0), 6 + n);
+                assert!(retire(&mut s, &a, &c, 1));
+                assert_eq!(rd64(&a.counter, 0), 5 + n);
+            }
+            assert_eq!(uma_writes(&a), w);
+        }
+
+        #[test]
+        fn private_unit_displaces_shared_manager_and_waits_for_it() {
+            let mut s = Slots::new().unwrap();
+            let (a, _v, _b, _l) = new_uma(3021, 7);
+            let slot = a.uma_slot_idx;
+            let ca = publish(&mut s, &a, 1).unwrap();
+            assert!(!s.compute_uma_private_ready(slot), "SCS waits for shared commands in the slot");
+            assert!(s.compute_uma_private_ready(slot + 1));
+            assert!(retire(&mut s, &a, &ca, 1));
+            assert!(s.compute_uma_private_ready(slot));
+            // An SCS unit binds its own descriptor in the slot.
+            let mut p = Claims::new();
+            p.uma_private = 1u32 << slot;
+            s.note_private_uma_published(&p);
+            assert_eq!(s.bind_compute_uma(&a).unwrap(), None, "shared waits for the private unit");
+            s.retire_private_uma(&p);
+            run_on_gpu(&a);
+            let ca2 = publish(&mut s, &a, 1).unwrap();
+            assert_rebuilt(&a, ca2.uma_rec as usize, 1);
+            assert_seeded(&a);
+            assert!(retire(&mut s, &a, &ca2, 1));
+            // Every private unit in between costs the next shared job a rebuild.
+            s.note_private_uma_published(&p);
+            s.retire_private_uma(&p);
+            let w = uma_writes(&a);
+            let ca3 = publish(&mut s, &a, 1).unwrap();
+            assert!(uma_writes(&a) > w);
+            assert_rebuilt(&a, ca3.uma_rec as usize, 1);
+        }
+
+        #[test]
+        fn invalidation_rebuilds_once_own_commands_retire() {
+            let mut s = Slots::new().unwrap();
+            let (a, _v, _b, _l) = new_uma(3031, 3);
+            let (b, _vb, _bb, _lb) = new_uma(3032, 4);
+            assert!(!s.compute_uma_held(), "no idle check until a shared manager is bound");
+            let ca = publish(&mut s, &a, 1).unwrap();
+            assert!(s.compute_uma_held());
+            let cb = publish(&mut s, &b, 1).unwrap();
+            assert!(retire(&mut s, &a, &ca, 1));
+            assert!(retire(&mut s, &b, &cb, 1));
+            assert!(s.compute_uma_held(), "drained managers stay bound");
+            // An idle power-down, a sleep or a recovery: no binding is trusted. Each rebuilds
+            // in the record the slot table does not name.
+            s.invalidate_compute_uma();
+            assert!(!s.compute_uma_held());
+            run_on_gpu(&a);
+            run_on_gpu(&b);
+            let (wa, wb) = (uma_writes(&a), uma_writes(&b));
+            let ca2 = publish(&mut s, &a, 1).unwrap();
+            let cb2 = publish(&mut s, &b, 1).unwrap();
+            assert!(uma_writes(&a) > wa && uma_writes(&b) > wb);
+            assert_ne!(ca2.uma_rec, ca.uma_rec);
+            assert_ne!(cb2.uma_rec, cb.uma_rec);
+            assert_rebuilt(&a, ca2.uma_rec as usize, 1);
+            assert_rebuilt(&b, cb2.uma_rec as usize, 1);
+            assert_seeded(&a);
+            assert_seeded(&b);
+            // Invalidated while its own commands run: it waits for them, then rebuilds.
+            s.invalidate_compute_uma();
+            assert_eq!(s.bind_compute_uma(&a).unwrap(), None);
+            assert!(retire(&mut s, &a, &ca2, 1));
+            let ca3 = publish(&mut s, &a, 1).unwrap();
+            assert_ne!(ca3.uma_rec, ca2.uma_rec);
+            assert_rebuilt(&a, ca3.uma_rec as usize, 1);
+            // The same generation again: back on the fast path.
+            assert!(retire(&mut s, &a, &ca3, 1));
+            let w = uma_writes(&a);
+            let ca4 = publish(&mut s, &a, 1).unwrap();
+            assert_eq!(ca4.uma_rec, ca3.uma_rec);
+            assert_eq!(uma_writes(&a), w);
+        }
+
+        #[test]
+        fn mixed_shared_and_private_retirement() {
+            let mut s = Slots::new().unwrap();
+            let (a, _v, _b, _l) = new_uma(3041, 1);
+            let (c, _vc, _bc, _lc) = new_uma(3042, 6);
+            // Flight 1: one shared command of A in slot 1 and an SCS unit in slot 6.
+            let mut f1 = publish(&mut s, &a, 1).unwrap();
+            f1.uma_private = 1u32 << 6;
+            s.note_private_uma_published(&f1);
+            assert_eq!(rd64(&a.counter, 0), 2);
+            // Flight 2: one more shared command of A.
+            let f2 = publish(&mut s, &a, 1).unwrap();
+            assert_eq!(f2.uma_rec, f1.uma_rec);
+            assert_eq!(a.outstanding(), 2);
+            assert_eq!(rd64(&a.counter, 0), 3);
+            assert!(!s.compute_uma_private_ready(1), "A's commands are in flight in slot 1");
+            assert!(s.compute_uma_private_ready(6));
+            assert_eq!(s.bind_compute_uma(&c).unwrap(), None, "the SCS unit holds slot 6");
+            // Flight 2 retires first (another pipe): A is not drained, its counter stays.
+            assert!(!retire(&mut s, &a, &f2, 1));
+            assert_eq!((a.outstanding(), rd64(&a.counter, 0)), (1, 3));
+            assert!(!s.compute_uma_private_ready(1));
+            // Flight 1 retires: A drains, the SCS unit leaves slot 6.
+            assert!(retire(&mut s, &a, &f1, 1));
+            s.retire_private_uma(&f1);
+            assert_eq!((a.outstanding(), rd64(&a.counter, 0)), (0, 2));
+            assert!(s.compute_uma_private_ready(1));
+            let fc = publish(&mut s, &c, 1).unwrap();
+            assert_rebuilt(&c, fc.uma_rec as usize, 1);
+        }
+
+        #[test]
+        fn closed_vms_release_admission_after_retirement() {
+            use g16::hw::sizes::COMPUTE_UNITS;
+            use g16::resources::ComputeArena;
+            const MAX_VMS_PER_FILE: u32 = __MAX_VMS_PER_FILE__;
+            let mut s = Slots::new().unwrap();
+            let file = std::sync::Arc::new(AtomicU32::new(0));
+            let mut last_rec = None;
+            for i in 0..(MAX_VMS_PER_FILE as u64 + 4) {
+                assert!(file.load(Ordering::Acquire) < MAX_VMS_PER_FILE, "ENOSPC on create {}", i + 1);
+                let v = vm(3100 + i);
+                let (bind, live, released) = g16::vm::test_live_token_in(&file);
+                let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, 0, 0).unwrap();
+                let mut o = Objects::new();
+                let mut units = KVec::new();
+                for k in 0..COMPUTE_UNITS {
+                    units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, k as u64, &g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
+                }
+                let prep = ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: Some(u.clone()) };
+                let mut c = Claims::new();
+                let k = s.claim_compute_for(&prep, &mut c, Some(v.id)).unwrap().unwrap();
+                s.hold_compute_slot(k, &v, &prep).unwrap();
+                s.publish(&mut c).unwrap();
+                // Each VM is a new manager in the same slot: it never takes over the record
+                // the previous VM's binding holds.
+                let cu = publish(&mut s, &u, 1).unwrap();
+                if let Some(r) = last_rec { assert_ne!(cu.uma_rec, r); }
+                last_rec = Some(cu.uma_rec);
+                c.uma_rec = cu.uma_rec;
+                c.uma_slot = cu.uma_slot;
+                assert!(retire(&mut s, &u, &c, 1));
+                s.retire(&mut c).unwrap();
+                // Close: the residency ledger keeps no VM storage alive.
+                drop(prep);
+                assert_eq!(sync::Arc::strong_count(&u), 1, "nothing outside the VM holds its manager");
+                drop(u);
+                drop(o);
+                drop(bind);
+                v.vm.close();
+                drop(v);
+                drop(live);
+                assert!(released.load(Ordering::Acquire), "VM {} released its address space", i + 1);
+                assert_eq!(file.load(Ordering::Acquire), 0, "VM {} released its admission", i + 1);
+            }
+        }
+    }
 }
 '''
 poll_source = (production/'poll.rs').read_text()
@@ -3791,12 +4141,16 @@ assert alloc_private_in_fn.index('self.uat.kernel_lower_vm().map_in_range(') < a
 assert alloc_private_in_fn.index('self.uat.kernel_vm().map_in_range(') < alloc_private_in_fn.index('self.mappings.push_within_capacity(firmware)'), 'alloc_private_in must commit mappings infallibly after firmware map'
 shared_uma_code = (
     'pub(crate) struct SharedComputeUma(crate::cleanup::Deferred<SharedComputeUmaInner>);\n'
+    + next(line for line in resources_source.splitlines() if line.startswith('static NEXT_SHARED_UMA_ID:'))
+    + '\n'
     + item(resources_source, 'impl core::ops::Deref for SharedComputeUma {')
     + '\n'
     + item(resources_source, 'pub(crate) struct SharedComputeUmaInner {')
     + '\n'
     + item(resources_source, 'impl SharedComputeUma {')
     .replace('fn new(', 'pub(crate) fn new(')
+    + '\n'
+    + item(resources_source, 'impl SharedComputeUmaInner {')
 )
 occ_code = (
     'pub(crate) ' + item(resources_source, 'struct ComputeUmaOccupancy {')
@@ -3812,7 +4166,11 @@ source = (source
     .replace('__FINISH_PRIVATE__', item(object_source, 'pub(crate) fn finish_private('))
     .replace('__PERSISTENT_UNIT_CMDS__', item(resources_source, 'struct PersistentUnitCmds {'))
     .replace('__COMPUTE_CMDS_STRUCT__', item(resources_source, 'pub(crate) struct ComputeCmds {').replace('#[pin]\n', '').replace('super::hw::', 'hw::'))
-    .replace('__COMPUTE_CMDS_GET__', item(resources_source, 'pub(crate) fn get(&self, factory: &Factory, k: usize) -> Result<UnitCmds> {')))
+    .replace('__COMPUTE_CMDS_GET__', item(resources_source, 'pub(crate) fn get(&self, factory: &Factory, k: usize) -> Result<UnitCmds> {'))
+    .replace('__PERSISTENT_UMA_RECORDS__', item(resources_source, 'struct PersistentUmaRecords {').replace('super::slots::', 'crate::g16::slots::'))
+    .replace('__COMPUTE_UMA_RECORDS_GET__', item(resources_source, 'pub(crate) fn uma_records(')
+        .replace('super::slots::', 'crate::g16::slots::').replace('super::graph::', 'crate::g16::graph::')
+        .replace('super::fw::', 'crate::g16::fw::').replace('super::object::', 'crate::g16::object::')))
 ext_tiers_start = resources_source.index('pub(crate) const EXT_RENDER_TIERS:')
 ext_tiers_end = resources_source.index('];\n', ext_tiers_start) + 3
 render_burst_lines = (
@@ -3852,6 +4210,9 @@ graph_types = '\n'.join(
 source = source.replace('__GRAPH_TYPES__', graph_types)
 source = source.replace('__ALLOC__',item(graph_source,'pub(crate) fn alloc(')).replace('__ALLOC_WORK__',item(graph_source,'pub(crate) fn alloc_work('))
 source = source.replace('__HW__','\n'.join([module(hw,n) for n in ('client','sizes','engine','tuning','pte')] + [l for l in hw.splitlines() if l.startswith('pub(crate) const PAGE: u64')])).replace('__ROOT__',str(production)).replace('__PRIVATE_RW__',hex(private_rw)+'u64').replace('__CLIENT__', '#[derive(Copy,Clone)]\n'+item(graph_source, 'pub(crate) struct Client {')+'\n'+item(graph_source, 'impl Client {'))
+vm_rs = (production/'vm.rs').read_text()
+max_vms_per_file = next(line for line in vm_rs.splitlines() if line.startswith('const MAX_VMS_PER_FILE: u32 = ')).split('=')[1].strip().rstrip(';')
+source = source.replace('__MAX_VMS_PER_FILE__', max_vms_per_file)
 (out/'check-resources.rs').write_text(source)
 log = ''
 for command in [

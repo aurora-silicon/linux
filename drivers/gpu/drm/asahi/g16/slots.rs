@@ -716,6 +716,39 @@ impl PassSlot {
     }
 }
 
+/// Device-lifetime UMA manager records per hardware compute UMA slot. The firmware's slot
+/// table can still name one record (the shared manager it bound last); the host rewrites only
+/// a record the table does not name, which takes a second record ([`Slots::bind_compute_uma`]).
+pub(crate) const UMA_RECORDS: usize = 2;
+const _: () = assert!(UMA_RECORDS == 2);
+/// [`Claims::uma_rec`] of a flight that names no slot record.
+pub(crate) const NO_UMA_RECORD: u8 = UMA_RECORDS as u8;
+
+/// What the firmware's compute UMA slot table names for one hardware slot, as far as the host
+/// knows. The 26B123 firmware installs a manager there when a command naming it starts (bind
+/// loads the incoming record only and never saves the outgoing manager) and clears the entry
+/// when it saves a manager: after a command finishes with COMPLETED equal to `*counter`, it
+/// copies the hardware allocator cursors back into the record.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum UmaBound {
+    /// Nothing: never used, or the last private unit there was saved.
+    None,
+    /// Record `0..UMA_RECORDS` of the slot.
+    Record(u8),
+    /// A private (SCS) unit's own descriptor.
+    Private,
+}
+
+/// The shared manager bound in a slot. Its commands run under the in-flight hold, so the
+/// firmware never saves it: its allocator cursors are only in the hardware, never in its record.
+#[derive(Copy, Clone)]
+struct UmaLive {
+    id: u64,
+    rec: u8,
+    /// [`ComputeOwners::uma_live_gen`] when it was bound.
+    gen: u64,
+}
+
 #[derive(Copy, Clone)]
 pub(crate) struct Claims {
     pub(crate) slot: [u32; sizes::COMPUTE_SLOTS],
@@ -732,6 +765,12 @@ pub(crate) struct Claims {
     /// `Slots::scrub_gen` observed when these claims were published; a recovery invalidation
     /// advances `scrub_gen` so in-flight slots still force a full scrub after retiring.
     pub(crate) scrub_gen: u64,
+    /// The UMA manager record (`0..UMA_RECORDS`, else [`NO_UMA_RECORD`]) of hardware compute
+    /// UMA slot `uma_slot` the shared-UMA commands name, and the hardware compute UMA slots
+    /// whose own descriptors private (SCS) commands name.
+    pub(crate) uma_rec: u8,
+    pub(crate) uma_slot: u8,
+    pub(crate) uma_private: u32,
 }
 impl Claims {
     pub(crate) const fn new() -> Self {
@@ -746,6 +785,9 @@ impl Claims {
             ct_count: 0,
             rotating: true,
             scrub_gen: 0,
+            uma_rec: NO_UMA_RECORD,
+            uma_slot: 0,
+            uma_private: 0,
         }
     }
 }
@@ -788,10 +830,24 @@ pub(crate) struct ComputeOwners {
     /// descriptor when a later owner displaces it, after its VM's client closed.
     arena: [Option<Arc<super::resources::ComputeArena>>; sizes::COMPUTE_UNITS],
     pending_arena: [Option<Arc<super::resources::ComputeArena>>; sizes::COMPUTE_UNITS],
-    /// VM-free firmware leases keeping each hardware compute UMA slot's `descriptor` + `counter`
-    /// mapped in context-0 UAT across closed-VM reclaim until a later compute retirement
-    /// overwrites firmware `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
+    /// VM-free firmware leases keeping each hardware compute UMA slot's `counter` (and a private
+    /// unit's `descriptor`; a shared manager's record is device-lifetime) mapped in context-0 UAT
+    /// across closed-VM reclaim until a later compute retirement overwrites firmware
+    /// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
     retained_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UMA_SLOTS],
+    /// Compute UMA residency per hardware slot ([`Slots::bind_compute_uma`]): what the firmware
+    /// slot table names, the shared manager bound there with its cursors in the hardware, and
+    /// the shared and private (SCS) commands in flight there. Only identities and counts are
+    /// kept: no VM storage stays alive for the ledger.
+    uma_bound: [UmaBound; sizes::COMPUTE_UMA_SLOTS],
+    uma_live: [Option<UmaLive>; sizes::COMPUTE_UMA_SLOTS],
+    uma_shared_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
+    uma_private_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
+    /// Advanced whenever the hardware allocator state of bound managers may be gone
+    /// ([`Slots::invalidate_compute_uma`]).
+    uma_live_gen: u64,
+    /// A shared manager was bound since the last advance of [`Self::uma_live_gen`].
+    uma_held: bool,
     pending_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UNITS],
     pending_uma_slot: [usize; sizes::COMPUTE_UNITS],
     /// In-flight VM-shared compute UMA backing (`None` for private/SCS units). Dropped on clean
@@ -1086,6 +1142,12 @@ impl Slots {
                     arena: [const { None }; sizes::COMPUTE_UNITS],
                     pending_arena: [const { None }; sizes::COMPUTE_UNITS],
                     retained_uma: [const { None }; sizes::COMPUTE_UMA_SLOTS],
+                    uma_bound: [UmaBound::None; sizes::COMPUTE_UMA_SLOTS],
+                    uma_live: [None; sizes::COMPUTE_UMA_SLOTS],
+                    uma_shared_flights: [0; sizes::COMPUTE_UMA_SLOTS],
+                    uma_private_flights: [0; sizes::COMPUTE_UMA_SLOTS],
+                    uma_live_gen: 0,
+                    uma_held: false,
                     pending_uma: [const { None }; sizes::COMPUTE_UNITS],
                     pending_uma_slot: [sizes::COMPUTE_UMA_SLOTS; sizes::COMPUTE_UNITS],
                     pending_shared_uma: [const { None }; sizes::COMPUTE_UNITS],
@@ -1932,6 +1994,147 @@ impl Slots {
             old_generation: old.generation,
             new_generation: new.generation,
         })
+    }
+
+    /// The slot record `shared`'s next command names, or `None` while it has to wait (a
+    /// retirement on the slot repolls publication). [`Self::note_compute_uma_published`]
+    /// records the use once it is visible.
+    ///
+    /// Every shared command is published under the in-flight hold, so the firmware never saves a
+    /// shared manager: while it is bound its allocator cursors are only in the hardware, and
+    /// binding another record or descriptor in the slot drops them. So, in order:
+    /// - The manager is still bound in this residency generation (its own commands are in
+    ///   flight, or it drained and nothing since could have dropped the hardware state: see
+    ///   [`Self::invalidate_compute_uma`]): keep its record and write nothing.
+    /// - Commands of another user of the slot (a private SCS unit, or this manager while its
+    ///   binding is uncertain) are in flight: wait. Another VM's manager never runs in the slot
+    ///   at the same time (the engine's UMA conflict check).
+    /// - Otherwise its cursors are gone (displaced, or lost over an idle power-down, a sleep or
+    ///   a recovery): rebuild a record the slot table does not name
+    ///   ([`super::resources::SharedComputeUmaInner::init_record`] reseeds the drained freelist
+    ///   and pool rows and restarts the cursors and COMPLETED together).
+    pub(crate) fn bind_compute_uma(
+        &mut self,
+        shared: &Arc<super::resources::SharedComputeUma>,
+    ) -> Result<Option<usize>> {
+        let slot = shared.uma_slot_idx;
+        if slot >= sizes::COMPUTE_UMA_SLOTS {
+            return Err(EINVAL);
+        }
+        let c = &mut self.compute;
+        if let Some(live) = c.uma_live[slot] {
+            if live.id == shared.id && live.gen == c.uma_live_gen {
+                return Ok(Some(live.rec as usize));
+            }
+        }
+        if shared.outstanding() != 0 || c.uma_private_flights[slot] != 0 {
+            return Ok(None);
+        }
+        let rec = (0..UMA_RECORDS)
+            .find(|&r| c.uma_bound[slot] != UmaBound::Record(r as u8))
+            .ok_or(EINVAL)?;
+        shared.init_record(rec)?;
+        Ok(Some(rec))
+    }
+
+    /// Whether a private (SCS) command may bind its own descriptor in hardware compute UMA slot
+    /// `slot` now: no shared manager's commands are in flight there.
+    pub(crate) fn compute_uma_private_ready(&self, slot: usize) -> bool {
+        self.compute
+            .uma_shared_flights
+            .get(slot)
+            .is_some_and(|&flights| flights == 0)
+    }
+
+    /// Records a visible publication of `count` commands of `shared` naming slot record
+    /// `f.uma_rec`.
+    pub(crate) fn note_compute_uma_published(
+        &mut self,
+        f: &Claims,
+        shared: &super::resources::SharedComputeUma,
+        count: u32,
+    ) {
+        let (slot, rec) = (f.uma_slot as usize, f.uma_rec as usize);
+        if rec >= UMA_RECORDS || slot >= sizes::COMPUTE_UMA_SLOTS || slot != shared.uma_slot_idx {
+            return;
+        }
+        let c = &mut self.compute;
+        c.uma_bound[slot] = UmaBound::Record(rec as u8);
+        c.uma_live[slot] = Some(UmaLive {
+            id: shared.id,
+            rec: rec as u8,
+            gen: c.uma_live_gen,
+        });
+        c.uma_shared_flights[slot] = c.uma_shared_flights[slot].saturating_add(count);
+        c.uma_held = true;
+        shared.note_published(count);
+    }
+
+    /// Records a visible publication of private (SCS) commands in the slots `f.uma_private`:
+    /// each binds its own descriptor there, displacing the shared manager bound there.
+    pub(crate) fn note_private_uma_published(&mut self, f: &Claims) {
+        let c = &mut self.compute;
+        let mut mask = f.uma_private & COMPUTE_UMA_MASK;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            c.uma_private_flights[slot] = c.uma_private_flights[slot].saturating_add(1);
+            c.uma_bound[slot] = UmaBound::Private;
+            c.uma_live[slot] = None;
+        }
+    }
+
+    /// Records the clean retirement of a flight whose `count` commands used `shared`. Returns
+    /// whether that drained the manager, so its counter has to drop from the in-flight hold to
+    /// its submission count. The manager stays bound, with its cursors in the hardware, until
+    /// another record or descriptor takes the slot. Aborted flights never come here: their slot
+    /// stays quarantined with the manager, outside this accounting, and no shared or private
+    /// command publishes in a quarantined slot again.
+    pub(crate) fn retire_compute_uma(
+        &mut self,
+        f: &Claims,
+        shared: &super::resources::SharedComputeUma,
+        count: u32,
+    ) -> bool {
+        let (slot, rec) = (f.uma_slot as usize, f.uma_rec as usize);
+        if rec >= UMA_RECORDS || slot >= sizes::COMPUTE_UMA_SLOTS || slot != shared.uma_slot_idx {
+            return false;
+        }
+        let c = &mut self.compute;
+        c.uma_shared_flights[slot] = c.uma_shared_flights[slot].saturating_sub(count);
+        shared.note_retired(count)
+    }
+
+    /// Records the clean retirement of a flight with private (SCS) commands in the slots
+    /// `f.uma_private`. A private unit retires only once its counter and COMPLETED both equal
+    /// its submissions, so the firmware saved it and cleared the slot entry.
+    pub(crate) fn retire_private_uma(&mut self, f: &Claims) {
+        let c = &mut self.compute;
+        let mut mask = f.uma_private & COMPUTE_UMA_MASK;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            c.uma_private_flights[slot] = c.uma_private_flights[slot].saturating_sub(1);
+            if c.uma_private_flights[slot] == 0 && c.uma_bound[slot] == UmaBound::Private {
+                c.uma_bound[slot] = UmaBound::None;
+            }
+        }
+    }
+
+    /// The hardware allocator state of bound shared managers may be gone: the GPU powered down
+    /// while idle, a system sleep restarted the firmware, or a recovery reloaded or abandoned
+    /// slots. Trust none of them: each rebuilds a record the slot table does not name, with a
+    /// reseeded freelist, once its own commands have retired.
+    pub(crate) fn invalidate_compute_uma(&mut self) {
+        let c = &mut self.compute;
+        c.uma_live_gen = c.uma_live_gen.wrapping_add(1);
+        c.uma_held = false;
+    }
+
+    /// Whether a shared manager may be bound with its cursors only in the hardware: one was
+    /// bound since the last [`Self::invalidate_compute_uma`].
+    pub(crate) fn compute_uma_held(&self) -> bool {
+        self.compute.uma_held
     }
 
     /// Records a host transfer only after every queue producer and doorbell succeeded.

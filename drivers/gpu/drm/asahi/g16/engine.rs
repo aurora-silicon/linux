@@ -1095,6 +1095,9 @@ impl Firmware {
         self.engine.held_wait = false;
         self.engine.handoff_avoid_pipes = 0;
         self.engine.coalesce_deadline_ns = 0;
+        if !self.engine.pending.is_empty() {
+            self.note_gpu_idle_if_any();
+        }
         while self.recovery.failed().is_none()
             && !self.engine.frozen
             && !self.engine.pending.is_empty()
@@ -2118,6 +2121,23 @@ impl Firmware {
             }
         }
         Ok(waits)
+    }
+
+    /// Once per publication pass, before anything is posted. A firmware that powers the GPU
+    /// down while idle drops the hardware allocator state of compute UMA managers left bound
+    /// under the hold; with the powered flag not showing the GPU powered, trust none of them.
+    /// The GPU powers up only for work this host publishes, so a powered GPU has not cycled
+    /// power since its last work. It powers down only after its idle delay, and every pass
+    /// first retires the flights whose receipts are visible, so with a flight still in flight
+    /// it has not powered down either. That keeps the flag read off passes with work in flight
+    /// and off every pass while no shared manager is held (render-only work).
+    fn note_gpu_idle_if_any(&mut self) {
+        if self.engine.flights.is_empty()
+            && self.slots.compute_uma_held()
+            && self.session.may_be_powered_down()
+        {
+            self.slots.invalidate_compute_uma();
+        }
     }
 
     /// Whether `queue`'s recent or active compute work is heavy enough to benefit from 2-pipe
@@ -3337,7 +3357,15 @@ impl Firmware {
                     if f.claims.slot_count != 0 {
                         let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
                         shared.submitted.store(tail_sub, Ordering::Release);
-                        shared.counter.w64(0, tail_sub)?;
+                        // The in-flight hold keeps the manager bound between its jobs: *counter
+                        // stays one past the submissions, so the firmware does not save and
+                        // unbind the manager when this command finishes, and its next job finds
+                        // the cursors still in the hardware (`Slots::bind_compute_uma`).
+                        // `retire_oldest` writes the counter back once the manager drained, so
+                        // an idle manager's counter equals COMPLETED, as in the macOS 26B123
+                        // procs-d8 snapshot (all eight managers). `prefix_compute` reserved the
+                        // count.
+                        shared.counter.w64(0, tail_sub.saturating_add(1))?;
                     }
                 } else {
                     for m in 0..f.claims.slot_count as usize {
@@ -3411,6 +3439,11 @@ impl Firmware {
         })();
         if publication.is_ok() {
             self.slots.note_published(&f.claims);
+            if let Some(shared) = job.resources.shared_compute_uma() {
+                self.slots
+                    .note_compute_uma_published(&f.claims, shared, f.computes);
+            }
+            self.slots.note_private_uma_published(&f.claims);
         }
         // From the first counter/WRITE onward an error is uncertain. Keep the complete
         // retained flight even when a later channel store or doorbell fails.
@@ -3540,12 +3573,29 @@ impl Firmware {
             uma_slot,
             seeds,
         ) = if let Some(shared) = resources.shared_compute_uma() {
+            // The slot record this flight's commands name (`Slots::bind_compute_uma`, once per
+            // flight: every attempt starts from fresh claims); none yet: wait (a retirement on
+            // the slot repolls publication).
+            let rec = if f.claims.uma_rec != super::slots::NO_UMA_RECORD {
+                f.claims.uma_rec as usize
+            } else {
+                let Some(rec) = self.slots.bind_compute_uma(shared)? else {
+                    self.engine.slot_wait = true;
+                    return Err(EAGAIN);
+                };
+                rec
+            };
+            f.claims.uma_rec = rec as u8;
+            f.claims.uma_slot = shared.uma_slot_idx as u8;
             let base = shared.submitted.load(Ordering::Acquire);
             pf.uma_delta = pf.uma_delta.checked_add(1).ok_or(EOVERFLOW)?;
+            let submitted = base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?;
+            // Room for the in-flight hold on top of this submission (publication below).
+            submitted.checked_add(1).ok_or(EOVERFLOW)?;
             (
                 base,
-                base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?,
-                shared.descriptor.va,
+                submitted,
+                shared.records[rec].va,
                 shared.counter.va,
                 shared.pool_state.gva.ok_or(EINVAL)?,
                 shared.page_list.gva.ok_or(EINVAL)?,
@@ -3554,6 +3604,13 @@ impl Firmware {
             )
         } else {
             let u = s.private_uma()?;
+            // Its own descriptor replaces whatever the slot holds: never while a shared
+            // manager's commands run there.
+            if !self.slots.compute_uma_private_ready(u.uma_slot_idx()) {
+                self.engine.slot_wait = true;
+                return Err(EAGAIN);
+            }
+            f.claims.uma_private |= 1u32 << u.uma_slot_idx();
             let b = u.counter.r64(0)?;
             (
                 b,
@@ -3626,21 +3683,10 @@ impl Firmware {
         let full_work = self.slots.compute_needs_full_work(index) || before == 0;
         if full_work {
             if before != 0 {
-                if let Some(shared) = resources.shared_compute_uma() {
-                    // Validate the VM-shared UMA descriptor at idle boundaries (when no other
-                    // flight of this VM is mutating `COMPLETED`).
-                    if pf.uma_delta == 1 && before == shared.retired.load(Ordering::Acquire) {
-                        let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
-                        shared.descriptor.read(0, &mut descriptor)?;
-                        if encode::validate_shared_compute_descriptor(&refs, &descriptor, before)
-                            .is_err()
-                        {
-                            self.slots.quarantine(&mut f.claims);
-                            self.sync_quarantine_hints();
-                            return Err(EIO);
-                        }
-                    }
-                } else {
+                // A VM-shared manager is a slot record the host initialised itself
+                // (`Slots::bind_compute_uma`) whose firmware-owned words are ASC-cached and not
+                // host-readable: only per-unit descriptors are validated in place.
+                if resources.shared_compute_uma().is_none() {
                     // Slots::claim_compute proved a different fully retired unit displaced this
                     // descriptor in the same hardware slot. Validate it in place.
                     let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
