@@ -234,8 +234,9 @@ static struct cpuidle_driver apple_idle_driver = {
 };
 
 /*
- * The second state from M4 on: WFI, parking the cluster once the hooks are
- * set, see apple_cpuidle_park_update(). Without them it is WFI again.
+ * The parking state from M4 on, after the plain WFI copy: WFI, parking the
+ * cluster, see apple_cpuidle_park_update(). Disabled until the hooks are set,
+ * as CPU PD-park.
  */
 static const struct cpuidle_state apple_wfi_park_state = {
 	.enter			= apple_enter_wfi_park,
@@ -245,7 +246,7 @@ static const struct cpuidle_state apple_wfi_park_state = {
 	.power_usage            = UINT_MAX,
 	.name			= "WFI-park",
 	.desc			= "WFI, cluster at its slowest",
-	.flags			= CPUIDLE_FLAG_RCU_IDLE,
+	.flags			= CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_UNUSABLE,
 };
 
 /*
@@ -258,7 +259,7 @@ static const struct cpuidle_state apple_wfi_park_state = {
  * governors' search and the s2idle selector, find_deepest_state(), from
  * stopping at the parking state before a deeper state that would fit.
  *
- * Before registration it also sets whether the CPU PD-park state is usable;
+ * Before registration it also sets whether the parking state is usable;
  * apple_cpuidle_park_apply() switches it later. Called with apple_park_lock
  * held and, once the driver is registered, cpuidle paused.
  */
@@ -283,7 +284,7 @@ static void apple_cpuidle_park_update(void)
 	park->exit_latency_ns = (u64)park->exit_latency * NSEC_PER_USEC;
 	park->target_residency_ns = (u64)park->target_residency * NSEC_PER_USEC;
 
-	if (apple_park_index == STATE_PWRDOWN_PARK && !apple_idle_registered) {
+	if (!apple_idle_registered) {
 		if (hooks)
 			park->flags &= ~CPUIDLE_FLAG_UNUSABLE;
 		else
@@ -296,11 +297,10 @@ static void apple_cpuidle_park_apply(const struct apple_cpuidle_park_ops *ops,
 				     u32 latency_ns)
 {
 	bool registered = apple_idle_registered;
-	bool optional = apple_park_index == STATE_PWRDOWN_PARK;
 
 	lockdep_assert_held(&apple_park_lock);
 
-	if (registered && optional && !ops)
+	if (registered && !ops)
 		cpuidle_driver_state_disabled(&apple_idle_driver, apple_park_index, true);
 	if (registered)
 		cpuidle_pause_and_lock();
@@ -309,7 +309,7 @@ static void apple_cpuidle_park_apply(const struct apple_cpuidle_park_ops *ops,
 	apple_cpuidle_park_update();
 	if (registered)
 		cpuidle_resume_and_unlock();
-	if (registered && optional && ops)
+	if (registered && ops)
 		cpuidle_driver_state_disabled(&apple_idle_driver, apple_park_index, false);
 }
 
@@ -379,18 +379,18 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 	/*
 	 * CPU PD writes CYC_OVRD, which only M1 to M3 let the OS write. From
 	 * M4 on it is locked and the write is undefined, and WFI already
-	 * power-gates an idle core, so the second entry is WFI too, parking
-	 * the cluster. Keep index 1: the generic s2idle selector skips
-	 * fallback index 0, otherwise tick_freeze() and timekeeping
-	 * suspension are never reached.
+	 * power-gates an idle core, so the second entry is WFI too, and the
+	 * parking state after it is WFI-park. Keep a plain WFI at index 1:
+	 * the generic s2idle selector skips fallback index 0, otherwise
+	 * tick_freeze() and timekeeping suspension are never reached, and the
+	 * parking state's exit latency may be above a system wakeup latency
+	 * limit that plain WFI meets.
 	 */
-	if (of_machine_compatible_match(apple_cyc_ovrd_machines)) {
-		apple_park_index = STATE_PWRDOWN_PARK;
-	} else {
-		apple_idle_driver.states[STATE_PWRDOWN] = apple_wfi_park_state;
-		apple_idle_driver.state_count = STATE_PWRDOWN + 1;
-		apple_park_index = STATE_PWRDOWN;
+	if (!of_machine_compatible_match(apple_cyc_ovrd_machines)) {
+		apple_idle_driver.states[STATE_PWRDOWN] = apple_idle_driver.states[STATE_WFI];
+		apple_idle_driver.states[STATE_PWRDOWN_PARK] = apple_wfi_park_state;
 	}
+	apple_park_index = STATE_PWRDOWN_PARK;
 	apple_cpuidle_park_update();
 
 	ret = cpuidle_register(&apple_idle_driver, NULL);

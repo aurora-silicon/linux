@@ -158,19 +158,24 @@ int main(void){
     check(apple_idle_driver.cpumask==cpu_possible_mask);check(!apple_idle_driver.bctimer);
     for(int i=0;i<6;i++)check(registered[i]&&cpuidle_dev[i].cpu==i);
     int expected=EXPECT_FIXED?1:0;
-    check(apple_idle_driver.state_count==(EXPECT_FIXED?2:1));
+    check(apple_idle_driver.state_count==(EXPECT_FIXED?3:1));
     check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==expected);
     check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==expected);
     check(tick_freeze_depth==0&&!frozen);check(deep==0&&pm==0);
     check(local_suspend==expected&&local_resume==expected);
     if(EXPECT_FIXED){
-        /* From M4 on the second state is WFI-park, WFI itself without the hooks. */
-        check(apple_idle_driver.states[1].enter==apple_enter_wfi_park);
-        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_park);
-        check(apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
+        /* From M4 on the second state is a plain WFI; WFI-park follows it, off without the hooks. */
+        check(apple_idle_driver.states[1].enter==apple_enter_wfi);
+        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi);
+        check(apple_idle_driver.states[1].flags==0);
         check(apple_idle_driver.states[1].exit_latency_ns==1000);
         check(apple_idle_driver.states[1].target_residency_ns==1000);
         check(apple_idle_driver.states[1].power_usage==apple_idle_driver.states[0].power_usage);
+        check(apple_idle_driver.states[2].enter==apple_enter_wfi_park);
+        check(apple_idle_driver.states[2].enter_s2idle==apple_enter_wfi_park);
+        check(apple_idle_driver.states[2].flags==(CPUIDLE_FLAG_RCU_IDLE|CPUIDLE_FLAG_UNUSABLE));
+        check(apple_idle_driver.states[2].exit_latency_ns==1000);
+        for(int i=0;i<6;i++)check(cpuidle_dev[i].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
         reset("apple,t8140");apple_cpuidle_probe(&pdev);fanout=1;
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
         check(wfi==6&&deep==0&&pm==0);check(tk_suspend==1&&tk_resume==1);
@@ -191,9 +196,7 @@ int main(void){
         check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==0);
         reset("apple,t8140");apple_cpuidle_probe(&pdev);apple_idle_driver.states[1].flags=CPUIDLE_FLAG_TIMER_STOP;
         check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,CPUIDLE_FLAG_TIMER_STOP,false)==0);
-        /* A WFI state that leaves interrupts on: the core turns them off again. */
         reset("apple,t8140");apple_cpuidle_probe(&pdev);faulty_irq=1;
-        apple_idle_driver.states[1].enter_s2idle=apple_enter_wfi;apple_idle_driver.states[1].flags=0;
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
         check(warnings==1&&tick_freeze_depth==0&&rcu[0]==0&&stopped[0]==0);
     }
@@ -215,34 +218,49 @@ int main(void){
     {
         const char *m="apple,t6041";
         reset(m);check(!apple_cpuidle_probe(&pdev));
-        check(apple_idle_driver.state_count==2&&apple_idle_driver.states[1].enter==apple_enter_wfi_park);
-        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_park&&apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
+        check(apple_idle_driver.state_count==3&&apple_idle_driver.states[1].enter==apple_enter_wfi);
+        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi&&apple_idle_driver.states[1].flags==0);
+        check(apple_idle_driver.states[2].enter==apple_enter_wfi_park&&cpuidle_dev[0].states_usage[2].disable);
         check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==1);
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
         check(local_suspend==1&&local_resume==1&&deep==0&&pm==0&&tick_freeze_depth==0&&!frozen);
     }
     /* Parking hooks set before the probe, as the built-in cpufreq driver does. */
     reset("apple,t8140");check(!apple_cpuidle_set_park_ops(&park_ops,50000));check(!paused);
-    check(!apple_cpuidle_probe(&pdev)&&apple_idle_driver.state_count==2);
-    check(apple_idle_driver.states[1].exit_latency_ns==51000&&apple_idle_driver.states[1].target_residency_ns==1000000);
-    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==1);
-    check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
+    check(!apple_cpuidle_probe(&pdev)&&apple_idle_driver.state_count==3);
+    check(apple_idle_driver.states[1].exit_latency_ns==1000&&apple_idle_driver.states[1].enter==apple_enter_wfi);
+    check(apple_idle_driver.states[2].exit_latency_ns==51000&&apple_idle_driver.states[2].target_residency_ns==1000000);
+    check(!(apple_idle_driver.states[2].flags&CPUIDLE_FLAG_UNUSABLE)&&cpuidle_dev[0].states_usage[2].disable==0);
+    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==2);
+    check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==2);
     check(park_enters[0]==1&&park_exits[0]==1&&wfi==1&&srcu_readers==0&&rcu[0]==0);
+    check(local_suspend==1&&local_resume==1&&tick_freeze_depth==0&&!frozen);
     irq[0]=1;
     check(apple_idle_driver.states[0].enter(&cpuidle_dev[0],&apple_idle_driver,0)==0&&park_enters[0]==1);
-    check(apple_idle_driver.states[1].enter(&cpuidle_dev[2],&apple_idle_driver,1)==1&&park_enters[2]==1&&park_exits[2]==1);
+    check(apple_idle_driver.states[1].enter(&cpuidle_dev[2],&apple_idle_driver,1)==1&&park_enters[2]==0);
+    check(apple_idle_driver.states[2].enter(&cpuidle_dev[2],&apple_idle_driver,2)==2&&park_enters[2]==1&&park_exits[2]==1);
     check(apple_cpuidle_set_park_ops(&park_ops,50000)==-EBUSY_MOCK);
-    /* Cleared: the state is WFI again, once every CPU has left the hooks. */
+    /* Cleared: the state is WFI again and off, once every CPU has left the hooks. */
     apple_cpuidle_clear_park_ops(&park_ops);check(srcu_syncs==1&&woken>=1&&!paused);
-    check(apple_idle_driver.states[1].exit_latency_ns==1000&&apple_idle_driver.states[1].target_residency_ns==1000);
-    check(apple_idle_driver.states[1].enter(&cpuidle_dev[2],&apple_idle_driver,1)==1&&park_enters[2]==1);
+    check(apple_idle_driver.states[2].exit_latency_ns==1000&&apple_idle_driver.states[2].target_residency_ns==1000);
+    for(int i=0;i<6;i++)check(cpuidle_dev[i].states_usage[2].disable==CPUIDLE_STATE_DISABLED_BY_DRIVER);
+    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==1);
+    check(apple_idle_driver.states[2].enter(&cpuidle_dev[2],&apple_idle_driver,2)==2&&park_enters[2]==1);
     apple_cpuidle_clear_park_ops(&park_ops);check(srcu_syncs==1);
     /* A residency never below the exit latency; set after the probe. */
     reset("apple,t8140");check(!apple_cpuidle_probe(&pdev));
     check(!apple_cpuidle_set_park_ops(&park_ops,4000000)&&!paused);
-    check(apple_idle_driver.states[1].exit_latency_ns==4001000&&apple_idle_driver.states[1].target_residency_ns==4001000);
-    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],4000999,0,true)==0);
-    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],4001000,0,true)==1);
+    check(apple_idle_driver.states[2].exit_latency_ns==4001000&&apple_idle_driver.states[2].target_residency_ns==4001000);
+    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],4000999,0,true)==1);
+    check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],4001000,0,true)==2);
+    /*
+     * A system wakeup latency limit below the parking state's exit latency
+     * (1 ms against T6050's 4.001 ms): s2idle still finds the plain WFI at
+     * index 1 and freezes the tick.
+     */
+    check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],1000000)==1);
+    check(cpuidle_dev[0].states_usage[1].s2idle_usage==1&&park_enters[0]==0&&wfi==1);
+    check(local_suspend==1&&local_resume==1&&tick_freeze_depth==0&&!frozen);
     /* M1 to M3: CPU PD keeps its numbers, CPU PD-park comes after it. */
     reset("apple,t8103");check(!apple_cpuidle_set_park_ops(&park_ops,56000));check(!apple_cpuidle_probe(&pdev));
     check(apple_idle_driver.state_count==3);
