@@ -97,6 +97,9 @@ pub(crate) const DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: u64 =
 /// Render commands accept tile buffers of up to 48 KiB.
 pub(crate) const DRM_ASAHI_FEATURE_TILE_BUFFER_48K: u64 =
     uapi::DRM_ASAHI_FEATURE_TILE_BUFFER_48K as u64;
+/// The firmware takes the direct compute launch that carries thread-invariant spill in word 1.
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH: u64 =
+    uapi::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH as u64;
 /// Compute commands may declare a stream that ends with a memory-scoped flush
 /// (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
 pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION: u64 =
@@ -790,7 +793,7 @@ impl File {
         let gpu = &reg_data.gpu;
         let file_id = file.inner().id;
         let vm = gpu
-            .new_vm_for_file(kernel_range.clone(), file_id)?
+            .new_vm_for_file(kernel_range.clone(), file_id, &file.inner().mem)?
             .with_memory_client(file.inner().mem.clone())
             .with_job_lifetime()?;
         // G16 registers a retained backend owner before returning this VM. Any later

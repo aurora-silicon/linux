@@ -54,6 +54,11 @@ pub(crate) type Event = slotalloc::Guard<EventInner>;
 pub(crate) struct EventValue(u32);
 
 impl EventValue {
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        EventValue(raw)
+    }
+
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     pub(crate) fn raw(self) -> u32 {
         self.0
@@ -67,22 +72,6 @@ impl EventValue {
     /// Increments this `EventValue` in place.
     pub(crate) fn increment(&mut self) {
         self.0 = self.0.wrapping_add(0x100);
-    }
-
-    /* Not used
-    /// Increments this `EventValue` in place by a certain count.
-    pub(crate) fn add(&mut self, val: u32) {
-        self.0 = self
-            .0
-            .wrapping_add(val.checked_mul(0x100).expect("Adding too many events"));
-    }
-    */
-
-    /// Increments this `EventValue` in place by a certain count.
-    pub(crate) fn sub(&mut self, val: u32) {
-        self.0 = self
-            .0
-            .wrapping_sub(val.checked_mul(0x100).expect("Subtracting too many events"));
     }
 
     /// Computes the delta between this event and another event.
@@ -141,6 +130,12 @@ impl slotalloc::SlotItem for EventInner {
         mod_pr_debug!("EventManager: Released slot {}\n", slot);
         data.owners[slot as usize] = None;
     }
+}
+
+/// Returns the owner registered for `slot`. Slot numbers come from firmware messages, so one
+/// outside the table is treated like an empty slot instead of being trusted as an index.
+pub(crate) fn slot_owner<T: Clone>(owners: &[Option<T>], slot: u32) -> Option<T> {
+    owners.get(slot as usize).and_then(|owner| owner.as_ref().cloned())
 }
 
 /// Inner data for the event manager, to be protected by the SlotAllocator lock.
@@ -234,7 +229,7 @@ impl EventManager {
     pub(crate) fn signal(&self, slot: u32) {
         match self
             .alloc
-            .with_inner(|inner| inner.owners[slot as usize].as_ref().cloned())
+            .with_inner(|inner| slot_owner(&inner.owners, slot))
         {
             Some(owner) => {
                 owner.signal();
@@ -249,7 +244,7 @@ impl EventManager {
     pub(crate) fn mark_error(&self, slot: u32, wait_value: u32, error: workqueue::WorkError) {
         match self
             .alloc
-            .with_inner(|inner| inner.owners[slot as usize].as_ref().cloned())
+            .with_inner(|inner| slot_owner(&inner.owners, slot))
         {
             Some(owner) => {
                 owner.mark_error(EventValue(wait_value), error);
@@ -266,7 +261,7 @@ impl EventManager {
         slot: u32,
     ) -> Option<Arc<dyn workqueue::WorkQueue + Send + Sync>> {
         self.alloc
-            .with_inner(|inner| inner.owners[slot as usize].as_ref().cloned())
+            .with_inner(|inner| slot_owner(&inner.owners, slot))
     }
 
     /// Fail all commands, used when the GPU crashes.
@@ -288,5 +283,19 @@ impl EventManager {
                 core::mem::forget(wq);
             }
         }
+    }
+}
+
+#[kunit_tests(asahi_event_slot_owner)]
+mod tests {
+    use super::slot_owner;
+
+    #[test]
+    fn firmware_slot_outside_the_table_has_no_owner() {
+        let owners = [Some(7u32), None];
+        assert_eq!(slot_owner(&owners, 0), Some(7));
+        assert_eq!(slot_owner(&owners, 1), None);
+        assert_eq!(slot_owner(&owners, 2), None);
+        assert_eq!(slot_owner(&owners, u32::MAX), None);
     }
 }
