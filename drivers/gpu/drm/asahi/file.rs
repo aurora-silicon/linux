@@ -352,7 +352,7 @@ impl SyncItem {
     /// Returns the index of the cumulative `anchor` after the merge. The anchor never merges,
     /// so another output naming its syncobj is still refused.
     fn coalesce_outputs(
-        syncs: &mut KVec<SyncItem>,
+        syncs: &mut KVVec<SyncItem>,
         first: usize,
         anchor: Option<usize>,
     ) -> Result<Option<usize>> {
