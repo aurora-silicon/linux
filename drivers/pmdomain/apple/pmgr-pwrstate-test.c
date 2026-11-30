@@ -826,6 +826,47 @@ static void pmgr_ps_auto_enable_fail_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 }
 
+/*
+ * Hibernation restore: a domain the image has on but the loading boot left gated is
+ * brought up; one the image has off is not touched. A plain resume_noirq outside a
+ * firmware sleep leaves both alone.
+ */
+static void pmgr_ps_restore_noirq_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-restore-on",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-restore-off",
+				       APPLE_PMGR_PS_ACTIVE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_OFF;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-restore-fw",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->firmware_owned = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -853,6 +894,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
+	KUNIT_CASE(pmgr_ps_restore_noirq_test),
 	{}
 };
 
