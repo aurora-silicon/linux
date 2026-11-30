@@ -121,6 +121,7 @@ pub mod g16 {
             pub fn w32(&self,o:usize,v:u32)->Result{self.write(o,&v.to_le_bytes())}
             pub fn w64(&self,o:usize,v:u64)->Result{self.write(o,&v.to_le_bytes())}
             pub fn r32(&self,o:usize)->Result<u32>{let d=self.data.lock().unwrap();Ok(u32::from_le_bytes(d[self.offset+o..self.offset+o+4].try_into().unwrap()))}
+            pub fn r64(&self,o:usize)->Result<u64>{let d=self.data.lock().unwrap();Ok(u64::from_le_bytes(d[self.offset+o..self.offset+o+8].try_into().unwrap()))}
             pub fn snapshot(&self)->Vec<u8>{self.data.lock().unwrap().clone()}
         }
         pub struct FwLease(pub crate::cleanup::Deferred<Objects>);
@@ -3821,25 +3822,41 @@ pub mod g16 {
             }
             assert_eq!(rd64(&u.page_list, 0), (1u64 << 61) | pool);
         }
-        // What the firmware leaves behind while it runs a manager: allocations moved its
-        // freelist, and its hardware cursors are ahead of its record.
-        fn run_on_gpu(u: &SharedComputeUma) {
-            u.pool_state.w64(0, 0xdead_0000).unwrap();
-            u.pool_state.w64(8 * 64, 0xdead_1000).unwrap();
-            u.page_list.w64(0, 0).unwrap();
+        // What the hardware leaves in a manager's freelist ring after `returns` pages came back
+        // since its record was built (slots.rs `uma_seed_intact`): taking a page reads its
+        // record at the head; returning one writes the record at the tail, from record `seeds`
+        // upwards, wrapping at the record count into the seed. Pages come back in another order
+        // than they went out. Its hardware cursors are ahead of its record.
+        fn run_on_gpu(u: &SharedComputeUma, returns: usize) {
+            let records = g16::rt::freelist_records(u.seeds) as usize;
+            let pool = u.pool.gva.unwrap();
+            for i in 0..returns {
+                let page = (i * 7 + 3) % u.seeds as usize;
+                let at = (u.seeds as usize + i) % records;
+                u.pool_state.w64(at * 8, pool + page as u64 * 0x1000).unwrap();
+            }
+        }
+        // Returns past the end of the ring, `into` records into the seed.
+        fn wrap_on_gpu(u: &SharedComputeUma, into: usize) {
+            run_on_gpu(u, (g16::rt::freelist_records(u.seeds) - u.seeds) as usize + into);
+        }
+        fn record_writes(u: &SharedComputeUma) -> usize {
+            u.records.iter().map(|r| writes(r)).sum()
         }
 
         #[test]
-        fn return_after_displacement_rebuilds_record_and_reseeds_freelist() {
+        fn return_after_displacement_rebuilds_record() {
             let mut s = Slots::new().unwrap();
             let (a, _va, _ba, _la) = new_uma(3001, 5);
             let (b, _vb, _bb, _lb) = new_uma(3002, 5);
-            // A runs under the hold: the firmware keeps it bound and never saves it.
+            // A runs under the hold: the firmware keeps it bound and never saves it. Its
+            // returns wrap around the ring into the seed.
             let ca = publish(&mut s, &a, 2).unwrap();
             let ra = ca.uma_rec;
             assert_rebuilt(&a, ra as usize, 2);
             assert_eq!(rd64(&a.counter, 0), 3);
-            run_on_gpu(&a);
+            wrap_on_gpu(&a, 64);
+            a.page_list.w64(0, 0).unwrap();
             assert!(retire(&mut s, &a, &ca, 2), "drained");
             assert_eq!(rd64(&a.counter, 0), 2, "counter back at the submissions");
             // B (a 33rd VM sharing the slot) binds a record the slot table does not name,
@@ -3848,24 +3865,30 @@ pub mod g16 {
             assert_ne!(cb.uma_rec, ra, "the record the slot table names is never rewritten");
             assert_rebuilt(&b, cb.uma_rec as usize, 1);
             assert!(retire(&mut s, &b, &cb, 1));
-            // A returns: its record and its whole freelist are rebuilt.
+            // A returns: its record and its whole freelist are rebuilt, and the last record of
+            // its ring is cleared.
             let before = (writes(&a.pool_state), writes(&a.page_list));
             let ca2 = publish(&mut s, &a, 1).unwrap();
             assert_ne!(ca2.uma_rec, cb.uma_rec, "B's binding keeps its record");
             assert_rebuilt(&a, ca2.uma_rec as usize, 1);
             assert_seeded(&a);
-            assert_eq!(writes(&a.pool_state) - before.0, a.seeds as usize * 8, "whole freelist reseeded");
+            assert_eq!(writes(&a.pool_state) - before.0, a.seeds as usize * 8 + 8, "whole freelist reseeded");
             assert_eq!(writes(&a.page_list) - before.1, (a.seeds / g16::rt::SEEDS_PER_ROW) as usize * 8, "every pool row");
+            assert_eq!(rd64(&a.pool_state, (g16::rt::freelist_records(a.seeds) as usize - 1) * 8), 0);
             assert_eq!(rd64(&a.counter, 0), 4);
             assert!(retire(&mut s, &a, &ca2, 1));
-            // B returns after A: rebuilt as well.
-            run_on_gpu(&b);
-            let wb = uma_writes(&b);
+            // B returns after A: rebuilt as well. Its returns stayed short of the end of the
+            // ring, so its freelist still holds the seed and only its record and rows are
+            // written.
+            run_on_gpu(&b, 20);
+            let wb = (record_writes(&b), writes(&b.pool_state));
             let cb2 = publish(&mut s, &b, 1).unwrap();
             assert_ne!(cb2.uma_rec, ca2.uma_rec);
-            assert!(uma_writes(&b) > wb);
+            assert_eq!(record_writes(&b) - wb.0, manager::SIZE);
+            assert_eq!(writes(&b.pool_state), wb.1, "no freelist record written");
             assert_rebuilt(&b, cb2.uma_rec as usize, 1);
             assert_seeded(&b);
+            assert_eq!((s.stats.uma_rebuilds, s.stats.uma_reseeds), (4, 1));
         }
 
         #[test]
@@ -3911,7 +3934,7 @@ pub mod g16 {
             s.note_private_uma_published(&p);
             assert_eq!(s.bind_compute_uma(&a).unwrap(), None, "shared waits for the private unit");
             s.retire_private_uma(&p);
-            run_on_gpu(&a);
+            run_on_gpu(&a, 40);
             let ca2 = publish(&mut s, &a, 1).unwrap();
             assert_rebuilt(&a, ca2.uma_rec as usize, 1);
             assert_seeded(&a);
@@ -3938,13 +3961,13 @@ pub mod g16 {
             assert!(retire(&mut s, &b, &cb, 1));
             assert!(s.compute_uma_held(), "drained managers stay bound");
             assert_eq!((s.stats.uma_rebuilds, s.stats.uma_invalidations), (2, 0), "first records");
-            // An idle power-down, a sleep or a recovery: no binding is trusted. Each rebuilds
-            // in the record the slot table does not name.
+            // An idle power-down: no binding is trusted. Each rebuilds in the record the slot
+            // table does not name.
             s.invalidate_compute_uma();
             assert!(!s.compute_uma_held());
             assert_eq!(s.stats.uma_invalidations, 1);
-            run_on_gpu(&a);
-            run_on_gpu(&b);
+            run_on_gpu(&a, 100);
+            run_on_gpu(&b, 100);
             let (wa, wb) = (uma_writes(&a), uma_writes(&b));
             let ca2 = publish(&mut s, &a, 1).unwrap();
             let cb2 = publish(&mut s, &b, 1).unwrap();
@@ -3970,6 +3993,156 @@ pub mod g16 {
             assert_eq!(ca4.uma_rec, ca3.uma_rec);
             assert_eq!(uma_writes(&a), w);
             assert_eq!(s.stats.uma_rebuilds, 5, "the fast path rebuilds nothing");
+            assert_eq!(s.stats.uma_reseeds, 0, "no freelist ever wrapped");
+        }
+
+        // Each rebuild restarts the cursors at their seed, so the returns between two rebuilds
+        // fill the ring from record `seeds` again. As long as they stay short of its last
+        // record, a rebuild after an idle invalidation writes the record and the pool rows and
+        // no freelist record, however many returns there were in all.
+        #[test]
+        fn idle_rebuild_of_a_drained_manager_keeps_its_freelist() {
+            let mut s = Slots::new().unwrap();
+            let (a, _v, _b, _l) = new_uma(3051, 9);
+            let past_seed = (g16::rt::freelist_records(a.seeds) - a.seeds) as usize;
+            let rows = (a.seeds / g16::rt::SEEDS_PER_ROW) as usize * 8;
+            let mut c = publish(&mut s, &a, 1).unwrap();
+            for round in 0..4u64 {
+                run_on_gpu(&a, past_seed - 1);
+                a.page_list.w64(0, 0).unwrap();
+                assert!(retire(&mut s, &a, &c, 1));
+                s.invalidate_compute_uma();
+                let before = (record_writes(&a), writes(&a.pool_state), writes(&a.page_list));
+                c = publish(&mut s, &a, 1).unwrap();
+                assert_rebuilt(&a, c.uma_rec as usize, 1);
+                assert_eq!(record_writes(&a) - before.0, manager::SIZE, "the record");
+                assert_eq!(writes(&a.pool_state), before.1, "no freelist record");
+                assert_eq!(writes(&a.page_list) - before.2, rows, "the pool rows");
+                assert_seeded(&a);
+                assert_eq!((s.stats.uma_rebuilds, s.stats.uma_reseeds), (2 + round, 0));
+            }
+        }
+
+        // Returns that reached the last record of the ring may continue into the seed, and a
+        // take that wrote its record would show in the first: the next rebuild reseeds the
+        // freelist and clears the last record, and the one after trusts the seed again.
+        #[test]
+        fn rebuild_reseeds_a_freelist_that_may_have_left_its_seed() {
+            let mut s = Slots::new().unwrap();
+            let (a, _v, _b, _l) = new_uma(3061, 10);
+            let records = g16::rt::freelist_records(a.seeds) as usize;
+            let last = (records - 1) * 8;
+            let whole = a.seeds as usize * 8;
+            let mut c = publish(&mut s, &a, 1).unwrap();
+            let cases: [fn(&SharedComputeUma); 3] = [
+                // Up to the last record: no proof the next return stays out of the seed.
+                |u| run_on_gpu(u, (g16::rt::freelist_records(u.seeds) - u.seeds) as usize),
+                // Around the ring and 3 records into the seed.
+                |u| wrap_on_gpu(u, 3),
+                // A take that wrote the first record.
+                |u| u.pool_state.w64(0, 0).unwrap(),
+            ];
+            for (n, ran) in cases.into_iter().enumerate() {
+                ran(&a);
+                let cleared = if rd64(&a.pool_state, last) != 0 { 8 } else { 0 };
+                assert!(retire(&mut s, &a, &c, 1));
+                s.invalidate_compute_uma();
+                let w = writes(&a.pool_state);
+                c = publish(&mut s, &a, 1).unwrap();
+                assert_rebuilt(&a, c.uma_rec as usize, 1);
+                assert_eq!(writes(&a.pool_state) - w, whole + cleared, "case {n}");
+                assert_eq!(rd64(&a.pool_state, last), 0, "case {n}");
+                assert_seeded(&a);
+                assert_eq!(s.stats.uma_reseeds, n as u64 + 1);
+            }
+            run_on_gpu(&a, 5);
+            assert!(retire(&mut s, &a, &c, 1));
+            s.invalidate_compute_uma();
+            let w = writes(&a.pool_state);
+            publish(&mut s, &a, 1).unwrap();
+            assert_eq!(writes(&a.pool_state), w, "trusted again");
+            assert_eq!((s.stats.uma_rebuilds, s.stats.uma_reseeds), (5, 3));
+        }
+
+        // A system sleep or a recovery (`Slots::restart_compute_uma`): every manager's next
+        // rebuild reseeds its freelist, however intact it looks, once.
+        #[test]
+        fn rebuild_after_sleep_or_recovery_reseeds() {
+            let mut s = Slots::new().unwrap();
+            let (a, _va, _ba, _la) = new_uma(3071, 11);
+            let (b, _vb, _bb, _lb) = new_uma(3072, 12);
+            let whole = a.seeds as usize * 8;
+            let ca = publish(&mut s, &a, 1).unwrap();
+            let cb = publish(&mut s, &b, 1).unwrap();
+            run_on_gpu(&a, 10);
+            run_on_gpu(&b, 10);
+            assert!(retire(&mut s, &a, &ca, 1));
+            s.restart_compute_uma();
+            assert!(!s.compute_uma_held());
+            assert_eq!(s.stats.uma_invalidations, 1);
+            let w = writes(&a.pool_state);
+            let ca2 = publish(&mut s, &a, 1).unwrap();
+            assert_ne!(ca2.uma_rec, ca.uma_rec);
+            assert_rebuilt(&a, ca2.uma_rec as usize, 1);
+            assert_eq!(writes(&a.pool_state) - w, whole);
+            assert_seeded(&a);
+            // B's command was in flight: it waits for it, then reseeds as well.
+            assert_eq!(s.bind_compute_uma(&b).unwrap(), None);
+            assert!(retire(&mut s, &b, &cb, 1));
+            let w = writes(&b.pool_state);
+            let cb2 = publish(&mut s, &b, 1).unwrap();
+            assert_eq!(writes(&b.pool_state) - w, whole);
+            assert_eq!(s.stats.uma_reseeds, 2);
+            // An idle rebuild after it trusts the new seed.
+            run_on_gpu(&a, 10);
+            assert!(retire(&mut s, &a, &ca2, 1));
+            assert!(retire(&mut s, &b, &cb2, 1));
+            s.invalidate_compute_uma();
+            let w = (writes(&a.pool_state), writes(&b.pool_state));
+            publish(&mut s, &a, 1).unwrap();
+            publish(&mut s, &b, 1).unwrap();
+            assert_eq!((writes(&a.pool_state), writes(&b.pool_state)), w);
+            assert_eq!((s.stats.uma_rebuilds, s.stats.uma_reseeds), (6, 2));
+        }
+
+        // A shared command that failed with a full receipt (`Slots::mark_dirty`) or was aborted
+        // (`Slots::quarantine`): no rebuild after it trusts a seed. The aborted manager stays
+        // with its quarantined slot; the other managers reseed.
+        #[test]
+        fn failed_or_aborted_shared_command_forces_a_reseed() {
+            let mut s = Slots::new().unwrap();
+            let (a, _va, _ba, _la) = new_uma(3081, 13);
+            let (b, _vb, _bb, _lb) = new_uma(3082, 14);
+            let whole = a.seeds as usize * 8;
+            let cb = publish(&mut s, &b, 1).unwrap();
+            assert!(retire(&mut s, &b, &cb, 1));
+            let ca = publish(&mut s, &a, 1).unwrap();
+            assert!(retire(&mut s, &a, &ca, 1));
+            s.mark_dirty(&ca);
+            s.invalidate_compute_uma();
+            let w = (writes(&a.pool_state), writes(&b.pool_state));
+            let ca2 = publish(&mut s, &a, 1).unwrap();
+            let cb2 = publish(&mut s, &b, 1).unwrap();
+            assert_eq!((writes(&a.pool_state) - w.0, writes(&b.pool_state) - w.1), (whole, whole));
+            assert_eq!(s.stats.uma_reseeds, 2);
+            assert!(retire(&mut s, &b, &cb2, 1));
+            // A's next command is aborted.
+            let mut aborted = ca2;
+            s.quarantine(&mut aborted);
+            s.invalidate_compute_uma();
+            assert_eq!(s.bind_compute_uma(&a).unwrap(), None, "the aborted manager never rebuilds");
+            let w = writes(&b.pool_state);
+            let cb3 = publish(&mut s, &b, 1).unwrap();
+            assert_eq!(writes(&b.pool_state) - w, whole);
+            assert_eq!(s.stats.uma_reseeds, 3);
+            assert!(retire(&mut s, &b, &cb3, 1));
+            // A failed command that named no shared manager distrusts nothing.
+            s.mark_dirty(&Claims::new());
+            s.invalidate_compute_uma();
+            let w = writes(&b.pool_state);
+            publish(&mut s, &b, 1).unwrap();
+            assert_eq!(writes(&b.pool_state), w);
+            assert_eq!(s.stats.uma_reseeds, 3);
         }
 
         #[test]

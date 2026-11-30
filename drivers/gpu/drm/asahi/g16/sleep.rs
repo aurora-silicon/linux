@@ -63,7 +63,7 @@ impl Firmware {
         // Start the next render on each pass slot fresh after the firmware restarts, and the
         // next compute of every UMA manager left bound from a reloaded record.
         self.pools.invalidate();
-        self.slots.invalidate_compute_uma();
+        self.slots.restart_compute_uma();
         self.session.rtkit.warm_restart()?;
         let control = self.session.regs.asc_control()?;
         self.session.regs.set_asc_control(control | ASC_RUN)?;

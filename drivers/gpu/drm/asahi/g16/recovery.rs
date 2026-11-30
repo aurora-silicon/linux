@@ -597,7 +597,7 @@ impl Firmware {
                     // writes the fault-bank selector so it must not run against active FW).
                     self.pools.invalidate();
                     self.slots.invalidate_scrub();
-                    self.slots.invalidate_compute_uma();
+                    self.slots.restart_compute_uma();
                     self.events.grow.clear();
                     let stage = self.recovery_snapshot()?;
                     // Powered down, the GPU holds no fault to read.
