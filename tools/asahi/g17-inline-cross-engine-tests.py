@@ -36,6 +36,7 @@ MUTATIONS = [
     'skip-compute-producer-check',
     'skip-render-producer-check',
     'copy-try-early-bool',
+    'drop-producer-hint',
 ]
 
 
@@ -104,6 +105,16 @@ def build_harness(mutation=None):
     elif mutation == 'copy-try-early-bool':
         assert inline_pub_expr == 'inline && packet.is_published()', inline_pub_expr
         inline_pub_expr = 'inline'
+
+    # EnqueueOrdering::build() keeps firmware_published parallel to firmware_waits:
+    # every firmware-ordered producer it records carries its own published hint, or
+    # the consumer loop's zip pairs a producer with another producer's hint.
+    build_fn = item(queue_src, 'fn build<E: FrontierEntry>(')
+    hint = 'firmware_published.push(entry.inline_published(), GFP_KERNEL)?;'
+    if mutation == 'drop-producer-hint':
+        assert build_fn.count(hint) > 1, 'expected a hint per firmware producer'
+        build_fn = build_fn.replace(hint, '', 1)
+    hints_parallel = build_fn.count('firmware.push(') == build_fn.count(hint)
 
     # Verify structural pieces that feed into inline_published.
     fences_has_inline = (
@@ -263,6 +274,7 @@ fn pkt(inputs: Vec<Fence>, firmware: Vec<Fence>, producer_err: Option<i32>) -> P
 
 fn main() {{
     assert!({str(fences_has_inline).lower()}, "Fences::inline_published must flow into EnqueueOrdering");
+    assert!({str(hints_parallel).lower()}, "every firmware producer needs its own published hint");
 
     let sched_pending = Fence {{ id: 10, status: 0 }};
     let sched_done = Fence {{ id: 11, status: 1 }};
