@@ -16,6 +16,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
@@ -31,6 +32,18 @@
 #define APPLE_RTKIT_HELPER_HANDOFF	"mtp-live-v1"
 #define APPLE_RTKIT_HELPER_MAX_BUFFERS	4
 #define APPLE_RTKIT_HELPER_BUFFER_CELLS	5
+
+/*
+ * An adopted session runs through a firmware sleep. Whatever its firmware sent and the AP
+ * didn't read holds its ASC out of idle, and the SoC's sleep never completes with it: the
+ * commit reads it all first, polled, and refuses the sleep if that doesn't leave both
+ * mailbox FIFOs empty and the ASC idle.
+ *
+ * Policy, not hardware facts: how long both FIFOs and the ASC's IDLE must hold without a
+ * break, and how long the commit may wait for that with interrupts off before it refuses.
+ */
+#define APPLE_RTKIT_HELPER_DRAIN_QUIET_US	500
+#define APPLE_RTKIT_HELPER_DRAIN_TIMEOUT_US	(100 * USEC_PER_MSEC)
 
 struct apple_rtkit_helper {
 	struct device *dev;
@@ -54,6 +67,13 @@ struct apple_rtkit_helper {
 	bool idle_pending;
 	/* Ends a sleep whose .prepare failed, which gets no .complete. */
 	struct notifier_block pm_nb;
+	/* The sleep driver's answer to registering an adopted session, and whether it took. */
+	int sleep_reg;
+	bool sleep_registered;
+	/* The commit's drain ran this sleep, and what it found. */
+	bool drain_ran;
+	int drain_ret;
+	struct apple_rtkit_drain drain;
 
 	void __iomem *asc_base;
 
@@ -265,6 +285,7 @@ static int apple_rtkit_helper_inherit_buffers(
 }
 
 static int apple_rtkit_helper_pm_register(struct apple_rtkit_helper *helper);
+static int apple_rtkit_helper_sleep_register(struct apple_rtkit_helper *helper);
 
 static int apple_rtkit_helper_probe(struct platform_device *pdev)
 {
@@ -368,6 +389,9 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		ret = apple_rtkit_helper_pm_register(helper);
+		if (ret)
+			return ret;
+		ret = apple_rtkit_helper_sleep_register(helper);
 		if (ret)
 			return ret;
 
@@ -491,17 +515,117 @@ static int __maybe_unused apple_rtkit_helper_prepare(struct device *dev)
 	return apple_rtkit_helper_ap_idle(helper);
 }
 
+/*
+ * The commit's last check, with interrupts off and one CPU up: what the adopted session
+ * sent since its receive interrupt went off is read and answered, and the sleep goes on only
+ * once both mailbox FIFOs are empty and the ASC shows IDLE. Nothing is sent that changes
+ * the firmware's state, so a refusal leaves it as it was.
+ */
+static int apple_rtkit_helper_drain_check(void *data)
+{
+	struct apple_rtkit_helper *helper = data;
+	int ret;
+
+	helper->drain_ran = true;
+	if (apple_rtkit_is_crashed(helper->rtk)) {
+		helper->drain_ret = -EIO;
+		dev_err(helper->dev, "the live session crashed: no sleep\n");
+		return -EBUSY;
+	}
+	ret = apple_rtkit_polled_drain(helper->rtk, helper->asc_base + APPLE_ASC_CPU_CONTROL,
+				       APPLE_RTKIT_HELPER_DRAIN_QUIET_US,
+				       APPLE_RTKIT_HELPER_DRAIN_TIMEOUT_US, true, &helper->drain);
+	helper->drain_ret = ret;
+	if (!ret)
+		return 0;
+	dev_err(helper->dev,
+		"not drained at the commit (%d) after %u us: %u read, %u for the receive path, last ep %#x %#llx, CPU %#x/%#x, A2I %#x, I2A %#x: no sleep\n",
+		ret, helper->drain.us, helper->drain.seen, helper->drain.kept,
+		helper->drain.last_ep, helper->drain.last_msg0, helper->drain.cpu_control,
+		helper->drain.cpu_status, helper->drain.a2i_control, helper->drain.i2a_control);
+	return -EBUSY;
+}
+
+static void apple_rtkit_helper_sleep_unregister(void *dev)
+{
+	apple_sleep_coproc_unregister(dev);
+}
+
+/*
+ * An adopted session keeps running through a firmware sleep, so the sleep driver runs its
+ * drain at the commit. With no sleep driver at this level (-ENODEV) there is no such commit.
+ */
+static int apple_rtkit_helper_sleep_register(struct apple_rtkit_helper *helper)
+{
+	helper->sleep_reg = apple_sleep_coproc_register_running(helper->dev,
+							       apple_rtkit_helper_drain_check,
+							       helper);
+	if (helper->sleep_reg) {
+		if (helper->sleep_reg != -ENODEV)
+			dev_warn(helper->dev,
+				 "not registered with the sleep driver (%d): firmware sleeps are refused\n",
+				 helper->sleep_reg);
+		return 0;
+	}
+	helper->sleep_registered = true;
+	return devm_add_action_or_reset(helper->dev, apple_rtkit_helper_sleep_unregister,
+					helper->dev);
+}
+
+/*
+ * After the AP idle notice and everything the HID host sent: hand the session to the
+ * commit's drain, without which it would hold the sleep up.
+ */
+static int apple_rtkit_helper_drain_late(struct apple_rtkit_helper *helper)
+{
+	if (!helper->adopted || helper->sleep_reg == -ENODEV)
+		return 0;
+	if (!helper->sleep_registered) {
+		dev_err(helper->dev, "live session without the commit's drain (%d): no sleep\n",
+			helper->sleep_reg);
+		return -EBUSY;
+	}
+	if (!helper->ap_idle)
+		return -EBUSY;
+	apple_sleep_coproc_set_ready(helper->dev, true);
+	return 0;
+}
+
+/* The drain's report, and what it kept for the receive path, now that it runs again. */
+static void apple_rtkit_helper_drain_end(struct apple_rtkit_helper *helper)
+{
+	if (helper->sleep_registered)
+		apple_sleep_coproc_set_ready(helper->dev, false);
+	if (!helper->drain_ran)
+		return;
+	helper->drain_ran = false;
+	if (helper->drain.kept)
+		apple_rtkit_polled_replay(helper->rtk);
+	dev_info(helper->dev,
+		 "commit drain: %d after %u us, %u read, %u for the receive path, CPU %#x/%#x, A2I %#x, I2A %#x\n",
+		 helper->drain_ret, helper->drain.us, helper->drain.seen, helper->drain.kept,
+		 helper->drain.cpu_control, helper->drain.cpu_status, helper->drain.a2i_control,
+		 helper->drain.i2a_control);
+}
+
 static int __maybe_unused apple_rtkit_helper_suspend_late(struct device *dev)
 {
 	struct apple_rtkit_helper *helper = dev_get_drvdata(dev);
+	int ret;
 
-	if (!pm_suspend_via_firmware() || !helper->idle_late)
+	if (!pm_suspend_via_firmware())
 		return 0;
-	return apple_rtkit_helper_ap_idle(helper);
+	if (helper->idle_late) {
+		ret = apple_rtkit_helper_ap_idle(helper);
+		if (ret)
+			return ret;
+	}
+	return apple_rtkit_helper_drain_late(helper);
 }
 
 static void apple_rtkit_helper_sleep_end(struct apple_rtkit_helper *helper)
 {
+	apple_rtkit_helper_drain_end(helper);
 	if (helper->idle_unanswered) {
 		bool late = !apple_rtkit_is_running(helper->rtk);
 
@@ -584,6 +708,7 @@ static int __maybe_unused apple_rtkit_helper_resume(struct device *dev)
 	struct apple_rtkit_helper *helper = dev_get_drvdata(dev);
 
 	/* After a firmware-driven suspend's idle notice; nothing otherwise. */
+	apple_rtkit_helper_drain_end(helper);
 	apple_rtkit_helper_ap_on(helper);
 	if (!helper->adopted)
 		return 0;

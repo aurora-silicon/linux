@@ -621,6 +621,31 @@ static void rtkh_pm_idle_late(struct kunit *test)
 	rtkh_expect_calls(test, want, ARRAY_SIZE(want));
 }
 
+/* An adopted session the sleep driver couldn't take refuses every firmware sleep. */
+static void rtkh_pm_adopted_unregistered(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct device *dev = ctx->dev;
+
+	ctx->helper.adopted = true;
+	ctx->helper.sleep_reg = -ENOSPC;
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend_late(dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_resume(dev), 0);
+	apple_rtkit_helper_complete(dev);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.ap_idle);
+
+	/* With no sleep driver at this level there is no commit to drain at. */
+	ctx->helper.sleep_reg = -ENODEV;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend_late(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_resume(dev), 0);
+	apple_rtkit_helper_complete(dev);
+}
+
 /* A sleep the firmware does not finish tells the co-processor nothing. */
 static void rtkh_pm_no_fw_no_notice(struct kunit *test)
 {
@@ -904,6 +929,7 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_pm_ap_on_fails),
 	KUNIT_CASE(rtkh_pm_adopted_s2idle),
 	KUNIT_CASE(rtkh_pm_adopted_refuses),
+	KUNIT_CASE(rtkh_pm_adopted_unregistered),
 	KUNIT_CASE(rtkh_preserves_input),
 	KUNIT_CASE(rtkh_pm_register),
 	{}
