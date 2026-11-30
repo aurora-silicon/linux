@@ -470,6 +470,30 @@ void apple_rtkit_polled_end(struct apple_rtkit *rtk);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
 
+/* What apple_rtkit_polled_drain() found, for the log. */
+struct apple_rtkit_drain {
+	unsigned int us;
+	unsigned int seen;
+	unsigned int kept;
+	u64 last_msg0;
+	u8 last_ep;
+	u32 cpu_control, cpu_status;
+	u32 a2i_control, i2a_control;
+};
+
+/*
+ * Interrupts off, one CPU, for a co-processor that keeps running through a system sleep:
+ * read and answer what it sent, as the polled idle does, until both mailbox FIFOs are empty
+ * (and, with @want_idle, CPU_STATUS shows IDLE) for @quiet_us without a break. 0 once they
+ * are; -ETIMEDOUT if not within @timeout_us; -EBUSY if it sent something only the receive
+ * path can answer, which is kept for apple_rtkit_polled_replay() once interrupts are back.
+ * The firmware is left running and its power states as they were.
+ */
+int apple_rtkit_polled_drain(struct apple_rtkit *rtk, void __iomem *cpu_control,
+			     unsigned int quiet_us, unsigned int timeout_us, bool want_idle,
+			     struct apple_rtkit_drain *d);
+void apple_rtkit_polled_replay(struct apple_rtkit *rtk);
+
 /*
  * Send a message to the given endpoint.
  *

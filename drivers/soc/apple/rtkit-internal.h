@@ -23,6 +23,7 @@
 
 #define APPLE_RTKIT_APP_ENDPOINT_START 0x20
 #define APPLE_RTKIT_MAX_ENDPOINTS 0x100
+#define APPLE_RTKIT_POLLED_KEEP 8
 #define APPLE_RTKIT_CRASHLOG_HEADER_FOURCC 0x434c4845
 /* A container of crashlogs (one per task or core): 'CLGH'. */
 #define APPLE_RTKIT_CRASHLOG_CONTAINER_FOURCC 0x434c4748
@@ -79,6 +80,13 @@ struct apple_rtkit {
 	/* The polled idle's receipts: how many, and the last one. */
 	unsigned int polled_seen;
 	struct apple_mbox_msg polled_last;
+	/*
+	 * apple_rtkit_polled_drain(): messages the polled receive can't answer itself are
+	 * kept here for the receive path, not dropped. polled_kept counts every one.
+	 */
+	bool polled_keep;
+	unsigned int polled_kept;
+	struct apple_mbox_msg polled_keep_buf[APPLE_RTKIT_POLLED_KEEP];
 	/* What apple_rtkit_polled_exchange() waits for. */
 	u8 polled_ep;
 	u64 polled_mask, polled_want;

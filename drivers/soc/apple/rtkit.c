@@ -3290,6 +3290,14 @@ static bool apple_rtkit_polled_send(struct apple_rtkit *rtk, struct apple_mbox_m
 	return !apple_mbox_send(rtk->mbox, msg, true);
 }
 
+/* For the receive path, once interrupts are back: see apple_rtkit_polled_drain(). */
+static void apple_rtkit_polled_keep(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+{
+	if (rtk->polled_kept < APPLE_RTKIT_POLLED_KEEP)
+		rtk->polled_keep_buf[rtk->polled_kept] = msg;
+	rtk->polled_kept++;
+}
+
 /*
  * Only what an idle needs: the state acks, notifications answered as they come, and OSLOG
  * counters echoed, without which the firmware takes no AP power notice.
@@ -3317,8 +3325,12 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 			rtk->iop_power_state = state;
 		else if (type == APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK)
 			rtk->ap_power_state = state;
+		else if (rtk->polled_keep)
+			apple_rtkit_polled_keep(rtk, msg);
 	} else if (apple_rtkit_notification_msg(ep, msg.msg0) && apple_mbox_send_ready(mbox)) {
 		apple_mbox_send(mbox, msg, true);
+	} else if (rtk->polled_keep) {
+		apple_rtkit_polled_keep(rtk, msg);
 	}
 }
 
@@ -3410,6 +3422,78 @@ int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mas
 	return -ETIMEDOUT;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_exchange);
+
+int apple_rtkit_polled_drain(struct apple_rtkit *rtk, void __iomem *cpu_control,
+			     unsigned int quiet_us, unsigned int timeout_us, bool want_idle,
+			     struct apple_rtkit_drain *d)
+{
+	struct apple_mbox_fifo_state st = {};
+	unsigned int quiet = 0, t;
+	u32 status = 0;
+	int n, ret = -ETIMEDOUT;
+
+	memset(d, 0, sizeof(*d));
+	rtk->polled_kept = 0;
+	rtk->polled_keep = true;
+	/* What waits already is answered, and a counter owed to the receive work echoed. */
+	apple_rtkit_polled_begin(rtk);
+	for (t = 0; t <= timeout_us; t += APPLE_RTKIT_POLLED_STEP_US) {
+		n = apple_mbox_poll(rtk->mbox);
+		if (n < 0) {
+			ret = n;
+			break;
+		}
+		/* It wants more than the polled receive can give: not now. */
+		if (rtk->polled_kept) {
+			ret = -EBUSY;
+			break;
+		}
+		ret = apple_mbox_fifo_state(rtk->mbox, &st);
+		if (ret)
+			break;
+		status = readl(cpu_control + APPLE_ASC_CPU_STATUS);
+		if (!n && st.i2a_empty && st.a2i_empty &&
+		    (!want_idle || (status & APPLE_ASC_CPU_STATUS_IDLE))) {
+			quiet += APPLE_RTKIT_POLLED_STEP_US;
+			if (quiet >= quiet_us)
+				break;
+		} else {
+			quiet = 0;
+		}
+		ret = -ETIMEDOUT;
+		udelay(APPLE_RTKIT_POLLED_STEP_US);
+	}
+	d->us = t;
+	d->seen = rtk->polled_seen;
+	d->kept = rtk->polled_kept;
+	d->last_msg0 = rtk->polled_last.msg0;
+	d->last_ep = rtk->polled_last.msg1;
+	d->cpu_control = readl(cpu_control);
+	d->cpu_status = status;
+	d->a2i_control = st.a2i_control;
+	d->i2a_control = st.i2a_control;
+	rtk->polled_keep = false;
+	apple_rtkit_polled_end(rtk);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_drain);
+
+void apple_rtkit_polled_replay(struct apple_rtkit *rtk)
+{
+	unsigned int i, n = min(rtk->polled_kept, APPLE_RTKIT_POLLED_KEEP);
+	unsigned long flags;
+
+	if (rtk->polled_kept > n)
+		dev_err(rtk->dev, "RTKit: %u messages kept at the drain were lost\n",
+			rtk->polled_kept - n);
+	rtk->polled_kept = 0;
+	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
+	for (i = 0; i < n; i++)
+		apple_rtkit_rx(rtk->mbox, rtk->polled_keep_buf[i], rtk);
+	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_replay);
 
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us)
 {
