@@ -51,6 +51,15 @@ assert (
     prefix_render_fn.index('let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);')
     < prefix_render_fn.index('if plan.ta_prev_wait')
 ), 'render_bar must be hoisted ahead of barrier emission'
+# The ring-order decision needs every InitBM producer, this render's own InitBM included.
+assert (
+    prefix_render_fn.index('if init_buffer {')
+    < prefix_render_fn.index('let producer_initbm = pf.initbm')
+    < prefix_render_fn.index('let plan = plan_render_barriers(')
+    < prefix_render_fn.index('if plan.ta_prev_wait')
+), 'the barrier plan must follow every InitBM producer'
+assert prefix_render_fn.count('let plan = plan_render_barriers(') == 1
+assert 'cross_vm_prev,\n            producer_initbm,\n        );' in prefix_render_fn
 assert prefix_render_fn.count('render_bar,') == 5, prefix_render_fn
 assert 'p.prev_barrier.write(0, &prev)?;' in prefix_render_fn
 # The VM mark waits for visibility: an unpublished prefix never marks its VM.
@@ -1565,7 +1574,7 @@ mod queue_behind_scope {
         // 1. Cold InitBM / empty render pipe (`class_behind = false`): zero render barriers,
         //    compute->FS-only wait routes directly to fs_compute_barrier.
         assert_eq!(
-            plan_render_barriers(STAGED, false, true, 0, None, None, [NO_C1, c8(Some(0x700), None)], false),
+            plan_render_barriers(STAGED, false, true, 0, None, None, [NO_C1, c8(Some(0x700), None)], false, false),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1575,13 +1584,17 @@ mod queue_behind_scope {
                 fs_compute_wait: c8(Some(0x700), None),
             }
         );
+        // Cases 2-11 follow a render of the same VM with InitBM involved (`initbm = true`: an
+        // InitBM producer or a live InitBM flight), where the plan keeps every ring barrier it
+        // names. Cases 15-19 are the same shapes with no InitBM, where the TA and FS rings'
+        // own order replaces the TA->TA `prev_barrier` and the FS->FS `fs_dep`.
         // 2. Independent multi-pass render (`fs_wait_render = None`, e.g. compress.bw array /
         //    render.shadow or already-retired predecessor): overlaps early while keeping
         //    TA(N-1)->TA(N) `prev_barrier` on the shared PB/UMA epoch, with ZERO FS->TA and
         //    ZERO FS->FS barriers (only own_barrier on FS).
         for flags in [0u32, FRAG, STAGED] {
             assert_eq!(
-                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C, false),
+                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C, false, true),
                 RenderBarrierPlan {
                     early: true,
                     ta_prev_wait: true,
@@ -1604,6 +1617,7 @@ mod queue_behind_scope {
                 None,
                 [c8(Some(0x700), None), c8(Some(0x700), None)],
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: true,
@@ -1626,6 +1640,7 @@ mod queue_behind_scope {
                 None,
                 [c8(Some(0x600), None), c8(Some(0x700), None)],
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: true,
@@ -1648,6 +1663,7 @@ mod queue_behind_scope {
                 None,
                 [c8(Some(0x600), None), c8(Some(0x600), Some(0x700))],
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: true,
@@ -1670,6 +1686,7 @@ mod queue_behind_scope {
                 Some(0x100),
                 NO_C,
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: true,
@@ -1693,6 +1710,7 @@ mod queue_behind_scope {
                 Some(0x100),
                 NO_C,
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: true,
@@ -1716,6 +1734,7 @@ mod queue_behind_scope {
                 Some(0x200),
                 NO_C,
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: false,
@@ -1738,6 +1757,7 @@ mod queue_behind_scope {
                 None,
                 [c8(Some(0x700), None), c8(Some(0x700), None)],
                 false,
+                true,
             ),
             RenderBarrierPlan {
                 early: true,
@@ -1751,7 +1771,7 @@ mod queue_behind_scope {
         // 9. Legacy dependent render (flags = 0, fs_wait_render = Some(0x200)):
         //    TA waits on 0x200 (FS->TA, dominating prev_ta); prev_barrier and fs_dep omitted.
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x200), None, NO_C, false),
+            plan_render_barriers(0, true, true, 0x200, Some(0x200), None, NO_C, false, true),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1764,7 +1784,7 @@ mod queue_behind_scope {
         // 10. Legacy dependent render waiting on an older FS (0x100 != prev_fs 0x200):
         //     TA still needs prev_barrier on the shared PB in addition to ta_fs_wait(0x100).
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C, false),
+            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C, false, true),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: true,
@@ -1777,7 +1797,7 @@ mod queue_behind_scope {
         // 11. Conservative `early_tiling = false` serializes TA behind prev_fs even when
         //     fs_wait_render is None, dominating prev_ta and omitting fs_dep.
         assert_eq!(
-            plan_render_barriers(FRAG, true, false, 0x200, None, None, NO_C, false),
+            plan_render_barriers(FRAG, true, false, 0x200, None, None, NO_C, false, true),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1792,7 +1812,7 @@ mod queue_behind_scope {
         //     for all flag styles (legacy/FRAG/STAGED) while FS ALWAYS waits on prev_fs (0x200).
         for flags in [0u32, FRAG, STAGED] {
             assert_eq!(
-                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C, true),
+                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C, true, false),
                 RenderBarrierPlan {
                     early: true,
                     ta_prev_wait: true,
@@ -1807,7 +1827,7 @@ mod queue_behind_scope {
         //     TA waits on own older FS (0x100) and prev_ta, while FS still waits on cross-VM
         //     prev_fs (0x200) so two VMs' FS/PB teardowns never overlap.
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C, true),
+            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C, true, false),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: true,
@@ -1820,7 +1840,7 @@ mod queue_behind_scope {
         // 14. Cross-VM with `early_tiling = false`: TA already waits on prev_fs, so fs_dep
         //     is dominated and omitted.
         assert_eq!(
-            plan_render_barriers(STAGED, true, false, 0x200, None, None, NO_C, true),
+            plan_render_barriers(STAGED, true, false, 0x200, None, None, NO_C, true, false),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1830,6 +1850,99 @@ mod queue_behind_scope {
                 fs_compute_wait: NO_C1,
             }
         );
+        // 15. Independent render behind a same-VM render, no InitBM: the TA ring orders TA(N)
+        //     behind TA(N-1), so no `prev_barrier`; FS keeps only own_barrier.
+        for flags in [0u32, FRAG, STAGED] {
+            assert_eq!(
+                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C, false, false),
+                RenderBarrierPlan {
+                    early: true,
+                    ta_prev_wait: false,
+                    ta_fs_wait: None,
+                    fs_render_wait: None,
+                    ta_compute_wait: NO_C1,
+                    fs_compute_wait: NO_C1,
+                }
+            );
+        }
+        // 16. Dependent FRAGMENT_BARRIERS render (render.postfx) behind a same-VM render, no
+        //     InitBM: TA runs early with no barrier, FS(N) follows FS 0x200 by FS ring order
+        //     (no `fs_dep`); compute waits are unchanged.
+        assert_eq!(
+            plan_render_barriers(
+                FRAG,
+                true,
+                true,
+                0x200,
+                Some(0x200),
+                None,
+                [c8(Some(0x700), None), c8(Some(0x700), None)],
+                false,
+                false,
+            ),
+            RenderBarrierPlan {
+                early: true,
+                ta_prev_wait: false,
+                ta_fs_wait: None,
+                fs_render_wait: None,
+                ta_compute_wait: c8(Some(0x700), None),
+                fs_compute_wait: NO_C1,
+            }
+        );
+        // 17. Staged render whose vertex half names an older FS (0x100) and whose fragment half
+        //     names 0x200, no InitBM: the TA->FS wait on 0x100 stays (the TA ring does not order
+        //     TA after an earlier FS); `prev_barrier` and `fs_dep` go to ring order.
+        assert_eq!(
+            plan_render_barriers(
+                STAGED,
+                true,
+                true,
+                0x200,
+                Some(0x200),
+                Some(0x100),
+                [NO_C1, c8(None, Some(0x700))],
+                false,
+                false,
+            ),
+            RenderBarrierPlan {
+                early: true,
+                ta_prev_wait: false,
+                ta_fs_wait: Some(0x100),
+                fs_render_wait: None,
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: c8(None, Some(0x700)),
+            }
+        );
+        // 18. Legacy dependent renders, no InitBM: the vertex half still waits for the FS it
+        //     names (newest 0x200, or older 0x100), with no `prev_barrier` beside the older one.
+        for wait in [0x200, 0x100] {
+            assert_eq!(
+                plan_render_barriers(0, true, true, 0x200, Some(wait), None, NO_C, false, false),
+                RenderBarrierPlan {
+                    early: false,
+                    ta_prev_wait: false,
+                    ta_fs_wait: Some(wait),
+                    fs_render_wait: None,
+                    ta_compute_wait: NO_C1,
+                    fs_compute_wait: NO_C1,
+                }
+            );
+        }
+        // 19. InitBM never changes a cross-VM plan: both ring barriers stay behind another VM's
+        //     render whether or not InitBM is involved.
+        for initbm in [false, true] {
+            assert_eq!(
+                plan_render_barriers(FRAG, true, true, 0x200, None, None, NO_C, true, initbm),
+                RenderBarrierPlan {
+                    early: true,
+                    ta_prev_wait: true,
+                    ta_fs_wait: None,
+                    fs_render_wait: Some(0x200),
+                    ta_compute_wait: NO_C1,
+                    fs_compute_wait: NO_C1,
+                }
+            );
+        }
     }
     #[test]fn two_pipe_concurrent_compute_dispatch_and_fw_timestamp_safety(){
         let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
