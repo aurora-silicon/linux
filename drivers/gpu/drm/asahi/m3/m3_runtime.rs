@@ -67,7 +67,7 @@ struct Inner {
     packets: KVec<Arc<crate::m3::m3_submit::Packet>>,
     /// Packets not yet (fully) published: (packet, next command index), most urgent first.
     pending: KVec<(Arc<crate::m3::m3_submit::Packet>,usize)>,
-    /// Published batches, oldest first. More than one only with asahi.m3_pipeline_depth > 1.
+    /// Published batches, oldest first. More than one only with aurora.m3_pipeline_depth > 1.
     active: KVec<Batch>,
     /// Packets from firmware-aborted batches retained until teardown so their
     /// quarantined VM job guards remain pinned; bounded by `quarantine_budget`.
@@ -146,7 +146,7 @@ impl Inner {
             }
         }
     }
-    /// asahi.g15_debug bit 56. Wait up to 100 ms for the firmware to report
+    /// aurora.g15_debug bit 56. Wait up to 100 ms for the firmware to report
     /// that it halted, resume it, and log every change of the halt words,
     /// the engine state, the failed job's retirement, whether every queue
     /// message was consumed and the event count for about half a second,
@@ -611,7 +611,7 @@ impl Inner {
         Ok(true)
     }
     /// Publish pending batches while allowed: one when none is active, more behind it with
-    /// asahi.m3_pipeline_depth > 1. Returns whether anything was published or failed.
+    /// aurora.m3_pipeline_depth > 1. Returns whether anything was published or failed.
     fn publish_next(&mut self)->bool {
         let mut progress=false;
         while !self.pending.is_empty() && self.state.healthy() {
@@ -1734,7 +1734,7 @@ fn adopt_uat(drm: &driver::AsahiDrmDevice, soc: &'static crate::m3::m3_soc::Soc,
     let range = |r: crate::m3::agx_resources::Region| r.base..r.base + r.size;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias.into(), oas: cfg.uat_oas };
     let regions = mmu::AdoptedRegions { handoff: range(handoff), ttbs: range(ttbs), kernel_root: tables.base };
-    let uat = mmu::Uat::new_adopted_with_user_upper(drm, geometry, &regions,
+    let uat = mmu::Uat::new_adopted_ram_with_user_upper(drm, geometry, &regions,
         profile == super::m3_profile::Profile::Legacy)?;
     let mut window = crate::g15::uat::Window::from_regions(handoff.base, ttbs.base, tables.base, shared_l2.base)?;
     window.bootstrap(drm.as_ref().as_ref(), &uat)?;

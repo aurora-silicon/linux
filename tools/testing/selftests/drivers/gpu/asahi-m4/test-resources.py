@@ -41,13 +41,27 @@ extern crate self as kernel;
 #[derive(Copy,Clone,Debug,Eq,PartialEq)] pub struct Error(i32);
 pub const EINVAL:Error=Error(22); pub const EAGAIN:Error=Error(11); pub const E2BIG:Error=Error(7);
 pub const EBUSY:Error=Error(16); pub const EOVERFLOW:Error=Error(75); pub const EIO:Error=Error(5);
+pub const ENOMEM:Error=Error(12);
 pub const ETIMEDOUT:Error=Error(110);pub const ERESTARTSYS:Error=Error(512);
 pub const GFP_KERNEL:u32=0;
 pub type Result<T=()> = std::result::Result<T,Error>;
 macro_rules! init { ($($tt:tt)*) => { $($tt)* }; }
-pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ETIMEDOUT,ERESTARTSYS};}
+pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ETIMEDOUT,ERESTARTSYS};}
+std::thread_local!{pub static FAIL_KBOX_UNINIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub struct KBox<T>(Box<T>);
-impl<T>KBox<T>{pub fn new(x:T,_:u32)->Result<Self>{Ok(Self(Box::new(x)))} pub fn init(x:T,_:u32)->Result<Self>{Ok(Self(Box::new(x)))}}
+impl<T>KBox<T>{
+    pub fn new(x:T,_:u32)->Result<Self>{Ok(Self(Box::new(x)))}
+    pub fn init(x:T,_:u32)->Result<Self>{Ok(Self(Box::new(x)))}
+    pub fn new_uninit(_:u32)->Result<KBox<core::mem::MaybeUninit<T>>>{
+        if FAIL_KBOX_UNINIT.with(|f|f.replace(false)){return Err(ENOMEM);}
+        Ok(KBox(Box::new(core::mem::MaybeUninit::uninit())))
+    }
+    pub fn write(mut b:KBox<core::mem::MaybeUninit<T>>,x:T)->Self{
+        b.0.write(x);
+        // SAFETY: `write` just initialized `b.0`.
+        Self(unsafe{Box::from_raw(Box::into_raw(b.0).cast::<T>())})
+    }
+}
 impl<T>std::ops::Deref for KBox<T>{type Target=T;fn deref(&self)->&T{&self.0}}
 impl<T>std::ops::DerefMut for KBox<T>{fn deref_mut(&mut self)->&mut T{&mut self.0}}
 pub struct KVec<T>(Vec<T>);
@@ -79,6 +93,8 @@ pub mod sync {
     pub mod aref {pub struct ARef<T>(T);impl From<&crate::device::Device>for ARef<crate::device::Device>{fn from(v:&crate::device::Device)->Self{Self(v.clone())}}}
 }
 pub mod mmu {
+    pub type Vm = crate::g16::vm::MockVm;
+    #[derive(Clone)]
     pub struct VmBind{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>,pub released:std::sync::Arc<std::sync::atomic::AtomicBool>}
     impl Drop for VmBind{fn drop(&mut self){use std::sync::atomic::Ordering;assert_eq!(self.live.load(Ordering::Acquire),1);self.released.store(true,Ordering::Release);}}
 }
@@ -123,7 +139,32 @@ pub mod g16 {
         }
         pub static NEXT_VA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xfffffc2001000000);
         std::thread_local!{pub static ALL_OBJECTS:std::cell::RefCell<Vec<Arc<FwObject>>>=const{std::cell::RefCell::new(Vec::new())};}
-        pub struct Objects{pub objects:Vec<Arc<FwObject>>,pub persistent:bool}
+        pub struct Window {
+            pub fail_once: std::sync::atomic::AtomicBool,
+            pub calls: std::sync::atomic::AtomicUsize,
+            pub ranges: std::sync::Mutex<Vec<core::ops::Range<u64>>>,
+        }
+        impl Window {
+            pub fn new() -> Self {
+                Self {
+                    fail_once: std::sync::atomic::AtomicBool::new(false),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    ranges: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+            pub fn sync_range(&self, _uat: &(), range: core::ops::Range<u64>) -> Result {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.ranges.lock().unwrap().push(range);
+                if self.fail_once.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    return Err(EIO);
+                }
+                Ok(())
+            }
+        }
+        pub struct Private {
+            pub pending: Option<core::ops::Range<u64>>,
+        }
+        pub struct Objects{pub objects:Vec<Arc<FwObject>>,pub persistent:bool,pub uat:(),pub window:Arc<crate::sync::Mutex<Window>>,pub private:Option<Private>}
         // Device-lifetime render and compute command records, per test thread (the production
         // tables are resources::RenderCmds and resources::ComputeCmds): one never-dropped
         // allocator owns them.
@@ -139,15 +180,16 @@ pub mod g16 {
         }
         pub fn test_unit_cmds(k:u64)->crate::g16::slots::UnitCmds{
             if let Some(c)=UNIT_CMDS.with(|p|p.borrow().iter().find(|e|e.0==k).map(|e|e.1.clone())){return c;}
-            let c=PERSISTENT.with(|p|{let mut p=p.borrow_mut();crate::g16::slots::UnitCmds::new(p.get_or_insert_with(Objects::persistent)).unwrap()});
+            let c=PERSISTENT.with(|p|{let mut p=p.borrow_mut();crate::g16::slots::UnitCmds::new(p.get_or_insert_with(Objects::persistent),k).unwrap()});
             UNIT_CMDS.with(|p|p.borrow_mut().push((k,c.clone())));c
         }
         impl Objects{
-            pub fn new()->Self{Self{objects:vec![],persistent:false}}
-            pub fn persistent()->Self{Self{objects:vec![],persistent:true}}
-            pub fn finish_private(&mut self)->Result{Ok(())}
+            pub fn new()->Self{Self::with_window(false,Arc::new(crate::sync::Mutex::new(Window::new()),0).unwrap())}
+            pub fn persistent()->Self{Self::with_window(true,Arc::new(crate::sync::Mutex::new(Window::new()),0).unwrap())}
+            pub fn with_window(persistent:bool,window:Arc<crate::sync::Mutex<Window>>)->Self{Self{objects:vec![],persistent,uat:(),window,private:Some(Private{pending:None})}}
+            __FINISH_PRIVATE__
             pub fn alloc_dynamic_client(&mut self,size:usize)->Result<Arc<FwObject>>{self.alloc(Request{size,class:Class::Shared,placement:Placement::Anywhere,offset:0,client:Some((0x7040000000,super::hw::pte::LEAF_NC)),lower:None,cpu:true})}
-            pub fn alloc(&mut self,r:Request)->Result<Arc<FwObject>>{if r.class==Class::FwCoherent&&(!self.persistent||r.client.is_some()){return Err(EINVAL);}let bytes=(r.size+r.offset+0x3fff)&!0x3fff;let va=NEXT_VA.fetch_add(bytes as u64+0x4000,std::sync::atomic::Ordering::Relaxed);let x=Arc::new(FwObject{class:r.class,client_leaf:r.client.map(|c|c.1),va:va+r.offset as u64,gva:r.client.map(|c|c.0+r.offset as u64),lower_gva:r.lower.map(|g|g+r.offset as u64),lower_leaf:r.lower.map(|_|super::hw::pte::LOWER),size:r.size,mapped:bytes,offset:r.offset,data:std::sync::Arc::new(std::sync::Mutex::new(if r.cpu{vec![0;bytes]}else{vec![]})),fills:std::sync::Mutex::new(Vec::new()),fail_fill:std::sync::atomic::AtomicBool::new(false),write_bytes:std::sync::atomic::AtomicUsize::new(0)},0)?;self.objects.push(x.clone());ALL_OBJECTS.with(|a|a.borrow_mut().push(x.clone()));Ok(x)}
+            pub fn alloc(&mut self,r:Request)->Result<Arc<FwObject>>{if r.class==Class::FwCoherent&&(!self.persistent||r.client.is_some()){return Err(EINVAL);}let bytes=(r.size+r.offset+0x3fff)&!0x3fff;let va=NEXT_VA.fetch_add(bytes as u64+0x4000,std::sync::atomic::Ordering::Relaxed);let x=Arc::new(FwObject{class:r.class,client_leaf:r.client.map(|c|c.1),va:va+r.offset as u64,gva:r.client.map(|c|c.0+r.offset as u64),lower_gva:r.lower.map(|g|g+r.offset as u64),lower_leaf:r.lower.map(|_|super::hw::pte::LOWER),size:r.size,mapped:bytes,offset:r.offset,data:std::sync::Arc::new(std::sync::Mutex::new(if r.cpu{vec![0;bytes]}else{vec![]})),fills:std::sync::Mutex::new(Vec::new()),fail_fill:std::sync::atomic::AtomicBool::new(false),write_bytes:std::sync::atomic::AtomicUsize::new(0)},0)?;if let Some(p)=self.private.as_mut(){let end=va+bytes as u64;p.pending=Some(match p.pending.take(){Some(range)=>range.start.min(va)..range.end.max(end),None=>va..end});}self.objects.push(x.clone());ALL_OBJECTS.with(|a|a.borrow_mut().push(x.clone()));Ok(x)}
         }
     }
     pub mod graph {
@@ -195,7 +237,7 @@ pub mod g16 {
                 let released = std::sync::Arc::new(AtomicBool::new(false));
                 let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
                 let bind = mmu::VmBind { live, released: released.clone() };
-                let token = Arc::new(LiveToken { registry, bind: Some(bind), file_id: 0 }, 0).unwrap();
+                let token = Arc::new(LiveToken { registry, bind: Some(bind), file_id: 0, process: 0 }, 0).unwrap();
                 (Self { cache: Some(cache), _live: Some(token), ..Self::new() }, released)
             }
             pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
@@ -210,23 +252,36 @@ pub mod g16 {
                     || self.vm.cache.as_ref().is_some_and(|cache| cache.renders_unpublished())
             }
         }
-        struct Registry{live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_file:u64){self.live.fetch_sub(1,Ordering::AcqRel);}}
+        pub struct Registry{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_file:u64,_process:usize){self.live.fetch_sub(1,Ordering::AcqRel);}}
         __LIVE_TOKEN__
         __LIVE_DROP__
+        pub fn test_live_token() -> (mmu::VmBind, Arc<LiveToken>, std::sync::Arc<AtomicBool>) {
+            let live = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
+            let released = std::sync::Arc::new(AtomicBool::new(false));
+            let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
+            let bind = mmu::VmBind { live, released: released.clone() };
+            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), file_id: 0, process: 0 }, 0).unwrap();
+            (bind, token, released)
+        }
         #[test]fn accounting_outlives_deferred_arenas_and_releases_binding_first(){
             use std::sync::atomic::{AtomicU32,AtomicBool};
             let count=std::sync::Arc::new(AtomicU32::new(1));let released=std::sync::Arc::new(AtomicBool::new(false));
             let registry=Arc::new(Registry{live:count.clone()},0).unwrap();
-            let token=Arc::new(LiveToken{registry,file_id:0,bind:Some(mmu::VmBind{live:count.clone(),released:released.clone()})},0).unwrap();
+            let token=Arc::new(LiveToken{registry,file_id:0,process:0,bind:Some(mmu::VmBind{live:count.clone(),released:released.clone()})},0).unwrap();
             let deferred_arena=token.clone();drop(token);
             assert_eq!(count.load(Ordering::Acquire),1);assert!(!released.load(Ordering::Acquire));
             drop(deferred_arena);assert!(released.load(Ordering::Acquire));assert_eq!(count.load(Ordering::Acquire),0);
         }
     }
     pub mod resources {
-        use core::sync::atomic::{AtomicU64,Ordering};use crate::*;
+        use core::sync::atomic::{AtomicU32,AtomicU64,Ordering};use crate::*;
+        use crate::sync::Arc;
+        use super::object::{Factory,FwObject,Objects};
+        use super::slots::Placement;
+        __SHARED_COMPUTE_UMA__
+        __COMPUTE_UMA_OCCUPANCY__
         pub struct PassDirty<'a>{pub tpc:&'a AtomicU64,pub tilemap:&'a AtomicU64,pub tilemap_last:&'a AtomicU64,pub tilemap_clean:&'a AtomicU64,pub heap:&'a AtomicU64}
-        pub struct ComputeArena{pub compute:KVec<super::slots::ComputeSlot>,pub render:Option<crate::sync::Arc<RenderArena>>,pub hw_slots:Option<[usize;super::hw::sizes::SCS_COMPUTE_UNITS]>}
+        pub struct ComputeArena{pub compute:KVec<super::slots::ComputeSlot>,pub render:Option<crate::sync::Arc<RenderArena>>,pub hw_slots:Option<[usize;super::hw::sizes::SCS_COMPUTE_UNITS]>,pub shared_uma:Option<crate::sync::Arc<SharedComputeUma>>}
         // A job's compute units; here one arena.
         pub type Prepared=ComputeArena;
         #[derive(Clone)]
@@ -273,6 +328,19 @@ pub mod g16 {
                     .with(|a|a.borrow().as_ref().and_then(|v|v.get(idx).cloned()))
                     .or_else(||COMPUTE_OWNER_ARENA.with(|a|a.borrow().clone()))
             }
+            pub fn shared_compute_uma(&self)->Option<&crate::sync::Arc<SharedComputeUma>>{
+                self.shared_uma.as_ref()
+            }
+            pub fn compute_uma_slot_for(&self,k:usize)->Option<usize>{
+                if let Some(u)=&self.shared_uma {
+                    Some(u.uma_slot_idx)
+                } else {
+                    self.compute_unit(k)
+                        .ok()
+                        .and_then(|u|u.private_uma.as_ref())
+                        .map(|u|u.uma_slot_idx())
+                }
+            }
             pub fn render_arena(&self)->Option<crate::sync::Arc<RenderArena>>{self.render.clone()}
             pub fn render_passes(&self)->Result<usize>{self.render.as_deref().map(|r|r.passes.len()).ok_or(EINVAL)}
             pub fn render_pass(&self,k:usize)->Result<&super::slots::PassSlot>{self.render.as_deref().and_then(|r|r.passes.get(k)).ok_or(EINVAL)}
@@ -289,6 +357,7 @@ pub mod g16 {
 
         pub(crate) mod reservations {
             use super::{ComputeArena as ComputeUnitSet, PoolExtArena, RenderArena};
+            pub(crate) struct SharedComputeUma;
             use crate::{
                 device::Device,
                 driver::AsahiDrmDevice,
@@ -401,6 +470,7 @@ pub mod g16 {
                     cache: Some(cache.clone()),
                     compute: None,
                     compute_ext: None,
+                    compute_uma: None,
                     compute_scs: false,
                     render: None,
                     render_scs: false,
@@ -516,7 +586,7 @@ pub mod g16 {
         let mut compute=KVec::new();let mut passes=KVec::new();
         let f=g16::object::Factory;
         for k in 0..2{compute.push(g16::slots::ComputeSlot::new(o,&f,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();passes.push(g16::slots::PassSlot::new(o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();}
-        Arenas{compute:g16::resources::ComputeArena{compute,render:None,hw_slots:None},render:render_arena(passes)}
+        Arenas{compute:g16::resources::ComputeArena{compute,render:None,hw_slots:None,shared_uma:None},render:render_arena(passes)}
     }
     fn retire_render(s:&mut Slots,k:usize){let mut c=Claims::new();c.pass[0]=k as u32;c.pass_mask=1<<k;s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();}
     fn drain_scrubs(batch:g16::slots::ScrubBatch)->bool{let mut q=g16::slots::ScrubQueue::new();q.push_batch(batch);let mut wake=false;while let Some(mut item)=q.pop(){wake|=item.run_one();}wake}
@@ -569,7 +639,7 @@ pub mod g16 {
         for a in &o.objects{if let Some(g)=a.gva{assert_eq!(a.client_leaf,Some(__PRIVATE_RW__),"private GPU alias must match qualified J713 NC RW PTE");let base=g-a.offset as u64;assert_eq!(base&0x3fff,0);assert_eq!(a.mapped&0x3fff,0);assert!(base>=0x7000000000);assert!(base+a.mapped as u64<=0x7100000000);aliases.push((base,base+a.mapped as u64));}}
         aliases.push((0x1000000000,0x1000010000)); // Per-VM context store.
         aliases.sort();for a in aliases.windows(2){assert!(a[0].1<=a[1].0,"overlap {:x?} {:x?}",a[0],a[1]);}
-        for (k,s) in arena.compute.compute.iter().enumerate(){assert_eq!(s.work.lower_gva.unwrap()&0x3fff,0);assert_eq!(s.work.size,0x2000);assert_eq!(s.pool.size,0x2000000);assert_eq!(s.pool_state.size,0x20000);assert_eq!(s.page_list.size,0x4000);assert_eq!(s.context_store.size,0x40000);assert_eq!(s.pool_state.r32(0).unwrap()as u64 |((s.pool_state.r32(4).unwrap()as u64)<<32),s.pool.gva.unwrap());assert_eq!(pools.allocator_refs_for(k).unwrap().parameter_id,k as u32);}
+        for (k,s) in arena.compute.compute.iter().enumerate(){let u=s.private_uma().unwrap();assert_eq!(s.work.lower_gva.unwrap()&0x3fff,0);assert_eq!(s.work.size,0x2000);assert_eq!(u.pool.size,0x2000000);assert_eq!(u.pool_state.size,0x20000);assert_eq!(u.page_list.size,0x4000);assert_eq!(s.context_store.size,0x40000);assert_eq!(u.pool_state.r32(0).unwrap()as u64 |((u.pool_state.r32(4).unwrap()as u64)<<32),u.pool.gva.unwrap());assert_eq!(pools.allocator_refs_for(k).unwrap().parameter_id,k as u32);}
         // One PB heap per VM, shared by both render allocators.
         assert_eq!(aliases.len(),42);
     }
@@ -636,29 +706,33 @@ pub mod g16 {
         let mut vm_b = Objects::new();
         let f = g16::object::Factory;
         // Per-VM non-persistent allocator refuses UnitCmds (Class::FwCoherent).
-        assert!(matches!(UnitCmds::new(&mut vm_a), Err(EINVAL)));
+        assert!(matches!(UnitCmds::new(&mut vm_a, 3), Err(EINVAL)));
         // Normal VM unit 3 and an SCS VM local unit 0 bound to hardware slot 3 share slot 3's
-        // device-lifetime seq + barrier records; neither VM arena owns any FwCoherent object.
+        // device-lifetime work + seq + barrier records; neither VM arena owns any FwCoherent object.
         let ca = ComputeSlot::new(&mut vm_a, &f, 3, &g16::object::test_unit_cmds(3)).unwrap();
         let cb = ComputeSlot::new_in(
             &mut vm_b,
             &f,
             0,
+            3,
             SlotPlacement::Scs { seeds: 8192 },
             &g16::object::test_unit_cmds(3),
         )
         .unwrap();
-        let ra = [ca.seq.clone(), ca.barrier.clone()];
-        let rb = [cb.seq.clone(), cb.barrier.clone()];
-        for (x, y) in ra.iter().zip(rb.iter()) {
+        let ra = [ca.work.clone(), ca.seq.clone(), ca.barrier.clone()];
+        let rb = [cb.work.clone(), cb.seq.clone(), cb.barrier.clone()];
+        for (idx, (x, y)) in ra.iter().zip(rb.iter()).enumerate() {
             assert!(crate::sync::Arc::ptr_eq(x, y));
             assert_eq!(x.class, Class::FwCoherent);
-            assert_eq!((x.gva, x.client_leaf, x.lower_gva), (None, None, None));
+            assert_eq!((x.gva, x.client_leaf), (None, None));
+            assert_eq!(x.lower_gva.is_some(), idx == 0);
             assert_eq!(x.va & 0x3fff, 0);
         }
+        assert_ne!(ca.work.va, ca.seq.va);
         assert_ne!(ca.seq.va, ca.barrier.va);
-        assert_eq!(ca.work.class, Class::Shared);
-        assert!(ca.work.lower_gva.is_some());
+        assert_eq!(ca.private_uma().unwrap().descriptor.class, Class::Fw);
+        assert_eq!(cb.private_uma().unwrap().descriptor.class, Class::Fw);
+        assert_ne!(ca.private_uma().unwrap().descriptor.va, cb.private_uma().unwrap().descriptor.va);
         assert!(vm_a.objects.iter().chain(vm_b.objects.iter()).all(|o| o.class != Class::FwCoherent));
         assert!(vm_a
             .objects
@@ -667,19 +741,22 @@ pub mod g16 {
             .all(|o| ra.iter().all(|r| !crate::sync::Arc::ptr_eq(o, r))));
         // Distinct hardware slot gets distinct UnitCmds.
         let cc = ComputeSlot::new(&mut vm_b, &f, 4, &g16::object::test_unit_cmds(4)).unwrap();
+        assert!(!crate::sync::Arc::ptr_eq(&cc.work, &ca.work));
         assert!(!crate::sync::Arc::ptr_eq(&cc.seq, &ca.seq));
         assert!(!crate::sync::Arc::ptr_eq(&cc.barrier, &ca.barrier));
         // Closing VM a leaves slot 3's UnitCmds owned by the device-lifetime allocator.
         drop(ca);
         drop(vm_a);
         let again = g16::object::test_unit_cmds(3);
-        assert!(crate::sync::Arc::ptr_eq(&again.seq, &rb[0]));
-        assert!(crate::sync::Arc::ptr_eq(&again.barrier, &rb[1]));
+        assert!(crate::sync::Arc::ptr_eq(&again.work, &rb[0]));
+        assert!(crate::sync::Arc::ptr_eq(&again.seq, &rb[1]));
+        assert!(crate::sync::Arc::ptr_eq(&again.barrier, &rb[2]));
         g16::object::PERSISTENT.with(|p| {
             let p = p.borrow();
             let owned = &p.as_ref().unwrap().objects;
             assert!(owned.iter().any(|o| crate::sync::Arc::ptr_eq(o, &rb[0])));
             assert!(owned.iter().any(|o| crate::sync::Arc::ptr_eq(o, &rb[1])));
+            assert!(owned.iter().any(|o| crate::sync::Arc::ptr_eq(o, &rb[2])));
             assert!(owned.iter().all(|o| o.class == Class::FwCoherent));
         });
         // Work rings require a device-lifetime persistent allocator and never live in session o.
@@ -722,7 +799,7 @@ pub mod g16 {
     }
     #[test]fn work_has_kernel_lower_alias_without_application_alias(){
         let mut o=Objects::new();let slots=Slots::new().unwrap();let arena=arenas(&mut o);
-        assert!(arena.compute.compute.iter().all(|s|s.work.class==g16::object::Class::Shared));
+        assert!(arena.compute.compute.iter().all(|s|s.work.class==g16::object::Class::FwCoherent));
         assert!(arena.render.passes.iter().all(|s|s.ta_work.class==g16::object::Class::FwCoherent&&s.fs_work.class==g16::object::Class::FwCoherent));
         let work=arena.compute.compute.iter().map(|s|&s.work)
             .chain(arena.render.passes.iter().flat_map(|s|[&s.ta_work,&s.fs_work]));
@@ -742,7 +819,8 @@ pub mod g16 {
             }
         }
         for s in arena.compute.compute.iter() {
-            for object in [&s.preempt,&s.pool,&s.pool_state,&s.page_list,&s.context_store,&s.aux] {
+            let u = s.private_uma().unwrap();
+            for object in [&s.preempt,&u.pool,&u.pool_state,&u.page_list,&s.context_store,&s.aux] {
                 assert_eq!(object.client_leaf,Some(0x00c0000000000c8b));
                 assert!(object.gva.is_some());
             }
@@ -802,14 +880,15 @@ pub mod g16 {
     }
     #[test]fn reuse_preserves_pool_lists_counter_and_requires_full_displacement(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
-        arena.compute.compute[0].pool_state.w64(8,0xdeadbeef).unwrap();
-        arena.compute.compute[0].page_list.w64(0x1000,0xaabbccdd).unwrap();
-        let a=arena.compute.compute[0].pool_state.snapshot();let b=arena.compute.compute[0].page_list.snapshot();
+        let u0=arena.compute.compute[0].private_uma().unwrap();
+        u0.pool_state.w64(8,0xdeadbeef).unwrap();
+        u0.page_list.w64(0x1000,0xaabbccdd).unwrap();
+        let a=u0.pool_state.snapshot();let b=u0.page_list.snapshot();
         let mut c=Claims::new();assert_eq!(s.claim_compute(&arena.compute,&mut c,0).unwrap(),Some(0));s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();
         assert_eq!(s.free_compute(),1);assert_eq!(s.claim_compute(&arena.compute,&mut c,0).unwrap(),Some(1));s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();
-        arena.compute.compute[0].counter.w64(0,91).unwrap();
+        u0.counter.w64(0,91).unwrap();
         assert_eq!(s.claim_compute(&arena.compute,&mut c,0).unwrap(),Some(0));
-        assert_eq!(a,arena.compute.compute[0].pool_state.snapshot());assert_eq!(b,arena.compute.compute[0].page_list.snapshot());assert_eq!(arena.compute.compute[0].counter.r32(0).unwrap(),91);
+        assert_eq!(a,u0.pool_state.snapshot());assert_eq!(b,u0.page_list.snapshot());assert_eq!(u0.counter.r32(0).unwrap(),91);
         s.publish(&mut c).unwrap();s.quarantine(&mut c);assert!(s.compute_exhausted());
     }
     #[test]fn production_render_descriptors_preserve_firmware_bytes_and_exact_counter(){
@@ -1472,7 +1551,7 @@ pub mod g16 {
     #[test]fn offlock_scrub_cleans_displaced_slot_and_skips_sync_scrub_on_same_vm_claim(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
-        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None,shared_uma:None};
         let a=vm(1);
         let geo=g16::encode::Geometry{tpc_bytes:0x2000,tilemap_bytes:0x4000};
         // Publish and retire slot 0: not displaced yet, so nothing is staged.
@@ -1527,7 +1606,7 @@ pub mod g16 {
             passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes), 0).unwrap();
-        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
         let a=vm(1);
         // Publish and retire slots 0..20 in order so slots 0..19 are displaced dirty and
         // slot 19 is the undisplaced newest retired slot.
@@ -1565,7 +1644,7 @@ pub mod g16 {
     #[test]fn offlock_scrub_falls_back_on_error_drop_recovery_and_cross_vm(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
-        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None,shared_uma:None};
         let a=vm(1);let b=vm(2);
         // Prime and displace slot 0.
         let mut c0=Claims::new();c0.pass[0]=0;c0.pass_mask=1;
@@ -1616,7 +1695,7 @@ pub mod g16 {
     #[test]fn post_publish_scrub_staging_does_not_block_immediate_slot_reuse(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
-        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None,shared_uma:None};
         let a=vm(1);
         let geo=g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x2000};
         // Prime slot 0, then displace it by retiring slot 1; record retirement without staging yet.
@@ -1658,7 +1737,7 @@ pub mod g16 {
         for k in 0..hw::sizes::COMPUTE_UNITS {
             units.push(ComputeSlot::new(&mut o,&g16::object::Factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
         }
-        let prep=ComputeArena{compute:units,render:None,hw_slots:None};
+        let prep=ComputeArena{compute:units,render:None,hw_slots:None,shared_uma:None};
         let a=Arc::new(
             vm::VmState{id:1,slot:1,generation:1,vm:vm::MockVm::new()},0,
         ).unwrap();
@@ -1698,7 +1777,7 @@ pub mod g16 {
             passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
-        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render),hw_slots:None,shared_uma:None};
         let a=vm(1);
         // Wrapped submission order [46, 47, 0]: retiring in order leaves slot 0 as last_retired
         // while high slots 46 and 47 (bits above 31) are displaced and reusable immediately.
@@ -1760,7 +1839,7 @@ pub mod g16 {
             passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
-        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render),hw_slots:None,shared_uma:None};
         let a=vm(1);let b=vm(2);
 
         // Per-unit compute hold_compute_slot + verify_held + note_published.
@@ -1933,7 +2012,7 @@ pub mod g16 {
         for k in 0..4u64 {
             units.push(g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();
         }
-        let prep_full=g16::resources::ComputeArena{compute:units,render:None,hw_slots:None};
+        let prep_full=g16::resources::ComputeArena{compute:units,render:None,hw_slots:None,shared_uma:None};
         let a=vm(1);let b=vm(2);
         // Retire base unit 0, then hang and quarantine base unit 1 (or vice versa):
         // unit 0 is now retired-undisplaced and unit 1 is quarantined -> base [0..2] exhausted.
@@ -1960,7 +2039,7 @@ pub mod g16 {
         for k in 0..2u64 {
             base_units.push(g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();
         }
-        let prep_base=g16::resources::ComputeArena{compute:base_units,render:None,hw_slots:None};
+        let prep_base=g16::resources::ComputeArena{compute:base_units,render:None,hw_slots:None,shared_uma:None};
         assert_eq!(s.claim_compute_for(&prep_base,&mut c,Some(b.id)).unwrap(),Some(0));
         s.release(&mut c);
     }
@@ -1972,7 +2051,7 @@ pub mod g16 {
         for k in 0..(p1_start + 2) as u64 {
             units.push(g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();
         }
-        let prep=g16::resources::ComputeArena{compute:units,render:None,hw_slots:None};
+        let prep=g16::resources::ComputeArena{compute:units,render:None,hw_slots:None,shared_uma:None};
         let a=vm(1);let b=vm(2);
         // Pipe 0 claims unit 0; pipe 1 stays out of 0..PIPE1_COMPUTE_START and claims PIPE1_COMPUTE_START.
         let mut c0=Claims::new();
@@ -2009,7 +2088,7 @@ pub mod g16 {
         for k in 0..2u64 {
             base_units.push(g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();
         }
-        let prep_base=g16::resources::ComputeArena{compute:base_units,render:None,hw_slots:None};
+        let prep_base=g16::resources::ComputeArena{compute:base_units,render:None,hw_slots:None,shared_uma:None};
         let mut c0c=Claims::new();
         assert_eq!(s.claim_compute_for_pipe(&prep_base,&mut c0c,Some(b.id),0).unwrap(),Some(0));
         let mut c1c=Claims::new();
@@ -2026,7 +2105,7 @@ pub mod g16 {
         for k in 0..g16::hw::sizes::COMPUTE_UNITS as u64 {
             full_units.push(g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();
         }
-        let prep_full=g16::resources::ComputeArena{compute:full_units,render:None,hw_slots:None};
+        let prep_full=g16::resources::ComputeArena{compute:full_units,render:None,hw_slots:None,shared_uma:None};
         let bad=vm(1);let fresh=vm(2);let other=vm(3);
         // Exact dcp102b sequence: a prior process hangs and permanently quarantines compute unit 0.
         let mut c=Claims::new();
@@ -2044,7 +2123,7 @@ pub mod g16 {
         for (local, &hw_slot) in scs_slots.iter().enumerate() {
             scs_units.push(g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,local as u64,&crate::g16::object::test_unit_cmds(hw_slot as u64)).unwrap(),0).unwrap();
         }
-        let prep_scs=g16::resources::ComputeArena{compute:scs_units,render:None,hw_slots:Some(scs_slots)};
+        let prep_scs=g16::resources::ComputeArena{compute:scs_units,render:None,hw_slots:Some(scs_slots),shared_uma:None};
         let scs_mask = prep_scs.compute_slot_mask().unwrap();
         assert_eq!(scs_mask, (1u32 << 1) | (1u32 << 2));
         // Execute two back-to-back SCS compute commands (e.g. rt.scene p_rt + p_comp) repeatedly:
@@ -2121,7 +2200,7 @@ pub mod g16 {
             passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
-        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render),hw_slots:None,shared_uma:None};
         let a=vm(1);let b=vm(2);
         let geo=g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x1000};
         // Retire base pass slot 0, then hang and quarantine base pass slot 1 -> base [0..2] exhausted.
@@ -2153,7 +2232,7 @@ pub mod g16 {
         use crate::g16::slots::ScrubQueue;
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
-        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render.clone()),hw_slots:None,shared_uma:None};
         let a=vm(1);
         let geo=g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x2000};
         // Prime and displace slot 0.
@@ -2214,7 +2293,7 @@ pub mod g16 {
             passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
-        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None};
+        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
         let a=vm(1);let b=vm(2);
         let pub_retire=|s:&mut Slots,k:usize,vm:&sync::Arc<g16::vm::VmState>|{
             let mut c=Claims::new();c.pass[0]=k as u32;c.pass_mask=1u64<<k;
@@ -2311,7 +2390,7 @@ pub mod g16 {
         assert_eq!(c.job_list.class, Class::FwCached);
         assert_eq!(c.sched_ctx.class, Class::Fw);
         assert_eq!(c.qstate.class, Class::Fw);
-        assert_eq!(c.notifier.class, Class::Fw);
+        assert_eq!(c.notifier.class, Class::FwCached);
         assert_eq!(c.threshold.class, Class::Fw);
         assert_eq!(c.ring.class, Class::FwCoherent);
         assert_eq!(c.user_stamp.class, Class::Shared);
@@ -2402,7 +2481,7 @@ pub mod g16 {
         for k in 0..g16::hw::sizes::COMPUTE_UNITS as u64 {
             units.push(g16::slots::ComputeSlot::new(&mut o, &g16::object::Factory, k, &crate::g16::object::test_unit_cmds(k)).unwrap(), 0).unwrap();
         }
-        let prep = g16::resources::ComputeArena { compute: units, render: None, hw_slots: None };
+        let prep = g16::resources::ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: None };
         let vms = [vm(1), vm(2), vm(3), vm(4)];
         // Round 0 warms one unit per VM (4 units out of 24); VM2's retirement displaces VM1's
         // unit immediately so from round 1 onward every sequential interleaved claim is warm.
@@ -2565,6 +2644,7 @@ pub mod g16 {
             compute: KVec::new(),
             render: Some(render),
             hw_slots: None,
+            shared_uma: None,
         };
         let geo = g16::encode::Geometry { tpc_bytes: 0x1000, tilemap_bytes: 0x2000 };
         let vms: Vec<_> = (0..16u64).map(|i| vm(200 + i)).collect();
@@ -2654,7 +2734,7 @@ pub mod g16 {
         for k in 0..18 {
             passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
         }
-        let shared_prep_compute = ComputeArena { compute: compute_slots, render: None, hw_slots: None };
+        let shared_prep_compute = ComputeArena { compute: compute_slots, render: None, hw_slots: None, shared_uma: None };
         let geo = g16::encode::Geometry { tpc_bytes: 0x1000, tilemap_bytes: 0x2000 };
 
         let mut vms = Vec::new();
@@ -2672,9 +2752,9 @@ pub mod g16 {
                 r_passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
             }
             let r_arena = sync::Arc::new(render_arena(r_passes), 0).unwrap();
-            let r_prep = ComputeArena { compute: KVec::new(), render: Some(r_arena.clone()), hw_slots: None };
+            let r_prep = ComputeArena { compute: KVec::new(), render: Some(r_arena.clone()), hw_slots: None, shared_uma: None };
             let c_arena = sync::Arc::new(
-                ComputeArena { compute: KVec::new(), render: None, hw_slots: None }, 0,
+                ComputeArena { compute: KVec::new(), render: None, hw_slots: None, shared_uma: None }, 0,
             ).unwrap();
 
             // 1) PB warm slot i
@@ -2763,7 +2843,7 @@ pub mod g16 {
         // Live VM 17 runs 1 render + 1 compute, displacing slot 15 everywhere.
         let live = vm(500);
         let live_r_arena = sync::Arc::new(render_arena(passes), 0).unwrap();
-        let live_r_prep = ComputeArena { compute: KVec::new(), render: Some(live_r_arena.clone()), hw_slots: None };
+        let live_r_prep = ComputeArena { compute: KVec::new(), render: Some(live_r_arena.clone()), hw_slots: None, shared_uma: None };
         let live_slot = p
             .pick_slot_in_mask_blocks_mode(&live, false, 0b11, 0, 512, false)
             .unwrap();
@@ -2839,7 +2919,7 @@ pub mod g16 {
             sc_passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
         }
         let sc_arena = sync::Arc::new(render_arena(sc_passes), 0).unwrap();
-        let sc_prep = ComputeArena { compute: KVec::new(), render: Some(sc_arena.clone()), hw_slots: None };
+        let sc_prep = ComputeArena { compute: KVec::new(), render: Some(sc_arena.clone()), hw_slots: None, shared_uma: None };
         let va = vm(600);
         let vb = vm(601);
         for (k, owner) in [(0usize, &va), (1usize, &vb)] {
@@ -2899,7 +2979,7 @@ pub mod g16 {
         for k in 0..COMPUTE_UNITS {
             compute_slots.push(ComputeSlot::new(&mut o, &g16::object::Factory, k as u64, &crate::g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
         }
-        let prep = ComputeArena { compute: compute_slots, render: None, hw_slots: None };
+        let prep = ComputeArena { compute: compute_slots, render: None, hw_slots: None, shared_uma: None };
 
         // Simulate 8 compute VMs, each owning 24 independent per-unit ComputeArenas
         // (matching production ComputeUnitSet), running across BOTH CDM pipes (0 and 1).
@@ -2911,7 +2991,7 @@ pub mod g16 {
             for _ in 0..COMPUTE_UNITS {
                 per_unit.push(
                     sync::Arc::new(
-                        ComputeArena { compute: KVec::new(), render: None, hw_slots: None },
+                        ComputeArena { compute: KVec::new(), render: None, hw_slots: None, shared_uma: None },
                         0,
                     )
                     .unwrap(),
@@ -3029,10 +3109,10 @@ pub mod g16 {
         for k in 0..COMPUTE_UNITS {
             units1.push(ComputeSlot::new(&mut o, &factory, k as u64, &crate::g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
         }
-        let c_uma1 = units1[0].uma_lease();
-        let prep1 = ComputeArena { compute: units1, render: None, hw_slots: None };
+        let c_uma1 = units1[0].private_uma().unwrap().uma_lease();
+        let prep1 = ComputeArena { compute: units1, render: None, hw_slots: None, shared_uma: None };
         let c_arena1 = sync::Arc::new(
-            ComputeArena { compute: KVec::new(), render: None, hw_slots: None },
+            ComputeArena { compute: KVec::new(), render: None, hw_slots: None, shared_uma: None },
             0,
         )
         .unwrap();
@@ -3048,7 +3128,7 @@ pub mod g16 {
         for k in 0..COMPUTE_UNITS {
             units2.push(ComputeSlot::new(&mut o, &factory, k as u64, &crate::g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
         }
-        let prep2 = ComputeArena { compute: units2, render: None, hw_slots: None };
+        let prep2 = ComputeArena { compute: units2, render: None, hw_slots: None, shared_uma: None };
         let mut cc2 = Claims::new();
         assert_eq!(s.claim_compute_for(&prep2, &mut cc2, Some(vm2.id)).unwrap(), Some(1));
         s.hold_compute_slot(1, &vm2, &prep2).unwrap();
@@ -3057,8 +3137,8 @@ pub mod g16 {
 
         let mut units3 = KVec::new();
         units3.push(ComputeSlot::new(&mut o, &factory, 0, &crate::g16::object::test_unit_cmds(0)).unwrap(), 0).unwrap();
-        let c_uma3 = units3[0].uma_lease();
-        let prep3 = ComputeArena { compute: units3, render: None, hw_slots: None };
+        let c_uma3 = units3[0].private_uma().unwrap().uma_lease();
+        let prep3 = ComputeArena { compute: units3, render: None, hw_slots: None, shared_uma: None };
 
         // Drop local arena/epoch/pool handles for VM1 and close VM1.
         drop(e1);
@@ -3314,6 +3394,307 @@ pub mod g16 {
         assert!(!p.reclaim_closed());
     }
 
+    mod compute_cmds_retry {
+        use crate::*;
+        use crate::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use crate::g16::object::{FwObject, Objects, Window};
+        use crate::g16::slots::UnitCmds;
+        pub(super) mod hw {
+            pub(crate) use crate::g16::hw::sizes;
+        }
+        pub struct Factory {
+            window: Arc<Mutex<Window>>,
+            persistent_calls: AtomicUsize,
+        }
+        impl Factory {
+            pub fn persistent_objects(&self) -> Objects {
+                self.persistent_calls.fetch_add(1, Ordering::Relaxed);
+                Objects::with_window(true, self.window.clone())
+            }
+        }
+        __PERSISTENT_UNIT_CMDS__
+        __COMPUTE_CMDS_STRUCT__
+        impl ComputeCmds {
+            pub(crate) fn new() -> Result<Arc<Self>> {
+                Arc::new(
+                    Self {
+                        sets: Mutex::new([const { None }; hw::sizes::COMPUTE_UNITS]),
+                    },
+                    GFP_KERNEL,
+                )
+            }
+            __COMPUTE_CMDS_GET__
+        }
+        #[test]
+        fn failed_finish_private_retries_sync_and_failed_kbox_skips_persistent_objects() {
+            let window = Arc::new(Mutex::new(Window::new()), GFP_KERNEL).unwrap();
+            window.lock().fail_once.store(true, Ordering::Release);
+            let factory = Factory {
+                window: window.clone(),
+                persistent_calls: AtomicUsize::new(0),
+            };
+            let cmds = ComputeCmds::new().unwrap();
+
+            // KBox::new_uninit OOM must fail before calling factory.persistent_objects().
+            crate::FAIL_KBOX_UNINIT.with(|f| f.set(true));
+            assert_eq!(cmds.get(&factory, 0).err(), Some(ENOMEM));
+            assert_eq!(factory.persistent_calls.load(Ordering::Relaxed), 0);
+
+            // First real call allocates work/seq/barrier (3 objects) and fails sync_range once.
+            let before = crate::g16::object::ALL_OBJECTS.with(|a| a.borrow().len());
+            assert_eq!(cmds.get(&factory, 0).err(), Some(EIO));
+            assert_eq!(factory.persistent_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(crate::g16::object::ALL_OBJECTS.with(|a| a.borrow().len()) - before, 3);
+            assert_eq!(window.lock().calls.load(Ordering::Relaxed), 1);
+
+            // Retry must NOT re-allocate work/seq/barrier AND MUST retry sync_range on the
+            // preserved pending range before marking finished = true.
+            let first = cmds.get(&factory, 0).unwrap();
+            assert_eq!(factory.persistent_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(crate::g16::object::ALL_OBJECTS.with(|a| a.borrow().len()) - before, 3);
+            assert_eq!(window.lock().calls.load(Ordering::Relaxed), 2);
+            {
+                let w = window.lock();
+                let ranges = w.ranges.lock().unwrap();
+                assert_eq!(ranges.len(), 2);
+                assert_eq!(ranges[0], ranges[1]);
+            }
+
+            // Third call hits finished fast-path without calling sync_range again.
+            let second = cmds.get(&factory, 0).unwrap();
+            assert_eq!(window.lock().calls.load(Ordering::Relaxed), 2);
+            assert!(Arc::ptr_eq(&first.work, &second.work));
+            assert!(Arc::ptr_eq(&first.seq, &second.seq));
+            assert!(Arc::ptr_eq(&first.barrier, &second.barrier));
+        }
+    }
+
+    #[test]
+    fn compute_uma_slot_occupancy_avoids_live_collisions_and_shares_above_capacity() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use g16::hw::sizes::COMPUTE_UMA_SLOTS;
+        use g16::resources::{pick_compute_uma_slot, ComputeUmaOccupancy};
+
+        let users = sync::Arc::new(
+            [const { AtomicU32::new(0) }; COMPUTE_UMA_SLOTS],
+            0,
+        )
+        .unwrap();
+        let next = AtomicU32::new(0);
+
+        // Long-lived VM #0 (e.g. compositor) acquires slot 0.
+        let s0 = pick_compute_uma_slot(
+            next.fetch_add(1, Ordering::Relaxed) as usize,
+            0,
+            &users,
+        )
+        .unwrap();
+        assert_eq!(s0, 0);
+        let vm0_occ = ComputeUmaOccupancy::acquire(&users, s0);
+
+        // Churn 2 * COMPUTE_UMA_SLOTS short-lived VMs: none may collide with live VM #0
+        // because free unquarantined slots are always preferred over occupied slots.
+        for _ in 0..(2 * COMPUTE_UMA_SLOTS) {
+            let start = next.fetch_add(1, Ordering::Relaxed) as usize;
+            let slot = pick_compute_uma_slot(start, 0, &users).unwrap();
+            assert_ne!(slot, s0, "short-lived VM must not share with live VM #0");
+            let occ = ComputeUmaOccupancy::acquire(&users, slot);
+            assert_eq!(users[slot].load(Ordering::Acquire), 1);
+            drop(occ);
+            assert_eq!(users[slot].load(Ordering::Acquire), 0);
+        }
+
+        // Open COMPUTE_UMA_SLOTS - 1 more live VMs concurrently so all slots are held once.
+        let mut live_occs = vec![vm0_occ];
+        for _ in 1..COMPUTE_UMA_SLOTS {
+            let start = next.fetch_add(1, Ordering::Relaxed) as usize;
+            let slot = pick_compute_uma_slot(start, 0, &users).unwrap();
+            assert_eq!(users[slot].load(Ordering::Acquire), 0);
+            live_occs.push(ComputeUmaOccupancy::acquire(&users, slot));
+        }
+        assert!(users.iter().all(|u| u.load(Ordering::Acquire) == 1));
+
+        // 33rd and 34th concurrent live VMs share least-loaded healthy slots evenly (1 -> 2),
+        // never piling onto a slot with 2 users while any slot still has 1.
+        let s33 = pick_compute_uma_slot(
+            next.fetch_add(1, Ordering::Relaxed) as usize,
+            0,
+            &users,
+        )
+        .unwrap();
+        let occ33 = ComputeUmaOccupancy::acquire(&users, s33);
+        assert_eq!(users[s33].load(Ordering::Acquire), 2);
+        let s34 = pick_compute_uma_slot(s33, 0, &users).unwrap();
+        assert_ne!(s34, s33, "34th VM must pick a 1-user slot instead of 2-user slot");
+        let occ34 = ComputeUmaOccupancy::acquire(&users, s34);
+        assert_eq!(users[s34].load(Ordering::Acquire), 2);
+
+        // Quarantining all COMPUTE_UMA_SLOTS returns EIO.
+        let all_mask = u32::MAX >> (32 - COMPUTE_UMA_SLOTS);
+        assert_eq!(pick_compute_uma_slot(0, all_mask, &users), Err(EIO));
+
+        drop(occ34);
+        drop(occ33);
+        drop(live_occs);
+        assert!(users.iter().all(|u| u.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn shared_compute_uma_quarantine_pins_aborted_pool_and_migrates_sharing_vms() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use g16::hw::sizes::{COMPUTE_UMA_SLOTS, COMPUTE_UNITS};
+        use g16::resources::{
+            pick_compute_uma_slot, ComputeArena, ComputeUmaOccupancy, SharedComputeUma,
+        };
+        use g16::slots::ComputeSlot;
+
+        let factory = g16::object::Factory;
+        let users = sync::Arc::new(
+            [const { AtomicU32::new(0) }; COMPUTE_UMA_SLOTS],
+            0,
+        )
+        .unwrap();
+        let mut s = Slots::new().unwrap();
+
+        // Simulate 33+ concurrent VMs: VM A (slot 0) and innocent VM B both hold slot 0.
+        let vm_a = vm(2001);
+        let vm_b = vm(2002);
+        let (bind_a, live_a, _) = g16::vm::test_live_token();
+        let (bind_b, live_b, _) = g16::vm::test_live_token();
+        let occ_a = ComputeUmaOccupancy::acquire(&users, 0);
+        let occ_b = ComputeUmaOccupancy::acquire(&users, 0);
+        assert_eq!(users[0].load(Ordering::Acquire), 2);
+
+        let uma_a = SharedComputeUma::new(&factory, &bind_a, &vm_a.vm, &live_a, 0, 0).unwrap();
+        let uma_b0 = SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, 0, 0).unwrap();
+        let lease_a = uma_a.uma_lease.clone();
+        drop(bind_a);
+
+        let mut oa = Objects::new();
+        let mut units_a = KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            units_a
+                .push(
+                    ComputeSlot::new_shared_in(
+                        &mut oa,
+                        k as u64,
+                        &g16::object::test_unit_cmds(k as u64),
+                    )
+                    .unwrap(),
+                    0,
+                )
+                .unwrap();
+        }
+        let prep_a = ComputeArena {
+            compute: units_a,
+            render: None,
+            hw_slots: None,
+            shared_uma: Some(uma_a.clone()),
+        };
+
+        let mut ob = Objects::new();
+        let mut units_b = KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            units_b
+                .push(
+                    ComputeSlot::new_shared_in(
+                        &mut ob,
+                        k as u64,
+                        &g16::object::test_unit_cmds(k as u64),
+                    )
+                    .unwrap(),
+                    0,
+                )
+                .unwrap();
+        }
+        let mut prep_b = ComputeArena {
+            compute: units_b,
+            render: None,
+            hw_slots: None,
+            shared_uma: Some(uma_b0.clone()),
+        };
+
+        // Innocent VM B runs and retires cleanly on unit 1 using slot 0 first.
+        let mut cb0 = Claims::new();
+        let kb0 = s
+            .claim_compute_for(&prep_b, &mut cb0, Some(vm_b.id))
+            .unwrap()
+            .unwrap();
+        s.hold_compute_slot(kb0, &vm_b, &prep_b).unwrap();
+        s.publish(&mut cb0).unwrap();
+        s.retire(&mut cb0).unwrap();
+        // Normal retirement drops pending_shared_uma (prep_b + local uma_b0 = 2).
+        assert_eq!(sync::Arc::strong_count(&uma_b0), 2);
+
+        // VM A claims unit, publishes, and hangs -> quarantine kills slot 0.
+        let mut ca = Claims::new();
+        let ka = s
+            .claim_compute_for(&prep_a, &mut ca, Some(vm_a.id))
+            .unwrap()
+            .unwrap();
+        s.hold_compute_slot(ka, &vm_a, &prep_a).unwrap();
+        s.publish(&mut ca).unwrap();
+        s.quarantine(&mut ca);
+        let qmask = s.quarantined_compute_uma_mask();
+        assert_eq!(qmask, 1u32 << 0);
+        assert!(s.compute_uma_quarantined(1u32 << 0));
+        assert!(!s.compute_exhausted_in_mask(prep_b.compute_slot_mask().unwrap()));
+
+        // Aborted VM A closes: quarantine must pin both its SharedComputeUma pool and FwLease.
+        drop(prep_a);
+        drop(occ_a);
+        vm_a.vm.close();
+        let _ = s.reclaim_closed();
+        assert_eq!(sync::Arc::strong_count(&uma_a), 2, "quarantined pool stays mapped");
+        assert_eq!(sync::Arc::strong_count(&lease_a), 3, "quarantined FwLease stays mapped");
+
+        // Innocent VM B sees slot 0 quarantined, migrates to fresh unquarantined slot s2 at
+        // pool_va_idx = 1 (disjoint from pool_va_idx = 0 and from ComputeSlot records).
+        let s2 = pick_compute_uma_slot(0, qmask, &users).unwrap();
+        assert_ne!(s2, 0);
+        assert!(!s.compute_uma_quarantined(1u32 << s2));
+        let uma_b1 =
+            SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, s2, 1).unwrap();
+        assert_ne!(uma_b1.pool.gva, uma_b0.pool.gva);
+        assert_ne!(uma_b1.pool_state.gva, uma_b0.pool_state.gva);
+        assert_ne!(uma_b1.page_list.gva, uma_b0.page_list.gva);
+        let occ_b1 = ComputeUmaOccupancy::acquire(&users, s2);
+        drop(occ_b);
+        assert_eq!(users[0].load(Ordering::Acquire), 0);
+        assert_eq!(users[s2].load(Ordering::Acquire), 1);
+
+        // VM B swaps only its shared_uma (keeping existing ComputeSlots) and runs cleanly.
+        prep_b.shared_uma = Some(uma_b1.clone());
+        let mut cb1 = Claims::new();
+        let kb1 = s
+            .claim_compute_for(&prep_b, &mut cb1, Some(vm_b.id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            s.compute_needs_full_work(kb1),
+            "migrating to a fresh UMA slot must force a full work write"
+        );
+        s.hold_compute_slot(kb1, &vm_b, &prep_b).unwrap();
+        s.publish(&mut cb1).unwrap();
+        s.retire(&mut cb1).unwrap();
+        let lease_b1 = uma_b1.uma_lease.clone();
+        // Exhausting pool_va_idx >= COMPUTE_UNITS returns EIO.
+        assert!(
+            SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, s2, COMPUTE_UNITS)
+                .is_err()
+        );
+        drop(bind_b);
+        drop(prep_b);
+        drop(uma_b1);
+        drop(uma_b0);
+        drop(occ_b1);
+        assert_eq!(users[s2].load(Ordering::Acquire), 0);
+        assert_eq!(sync::Arc::strong_count(&lease_b1), 2, "retired FwLease retained");
+        drop(s);
+        drop(uma_a);
+    }
+
 }
 '''
 poll_source = (production/'poll.rs').read_text()
@@ -3389,7 +3770,8 @@ assert object_source.count('let clean = req.class == Class::FwCoherent && req.lo
 assert 'pub(crate) struct ComputeUnitSet {' in resources_source, 'resources.rs must split compute units into per-unit ComputeArenas'
 assert 'pub(crate) struct ComputeCmds {' in resources_source, 'resources.rs must retain device-lifetime ComputeCmds'
 assert 'let cmds = factory.compute_cmds(hw_slot)?;' in resources_source, 'ComputeArena::new must fetch hardware-slot UnitCmds'
-assert 'ComputeArena::new(factory, bind, vm, live, k, k, placement)?' in resources_source, 'ComputeUnitSet::new must allocate one ComputeArena per unit'
+assert 'pub(crate) struct SharedComputeUma(' in resources_source, 'resources.rs must share one compute UMA descriptor/pool per VM'
+assert 'ComputeArena::new(factory, bind, vm, live, k, k, placement, shared_uma)?' in resources_source, 'ComputeUnitSet::new must allocate one ComputeArena per unit'
 assert 'for (local, &hw_slot) in hw_slots.iter().enumerate()' in resources_source, 'ComputeUnitSet::new_scs must bind UnitCmds by hw_slot'
 assert 'compute_ext: Option<Arc<ComputeUnitSet>>' in resources_source, 'compute_ext must use ComputeUnitSet so undisplaced slots pin only one unit'
 assert 'base.arena(k)' in resources_source and 'ext.arena(k - base.len())' in resources_source, 'Prepared::compute_arena must return the per-unit ComputeArena'
@@ -3404,6 +3786,33 @@ assert 'ring_objects.finish_private()?;' in graphs_finish_fn, 'Graphs::finish mu
 alloc_private_in_fn = item(object_source, 'fn alloc_private_in(')
 assert 'pub(crate) fn persistent_objects_probe(&self) -> Objects' in object_source, 'Factory must expose persistent_objects_probe for probe-time work rings'
 assert 'if self.probe {' in alloc_private_in_fn and 'self.dev.registration_guard().ok_or(ENODEV)?' in alloc_private_in_fn, 'alloc_private_in must gate as_bound() on self.probe and keep registration_guard() otherwise'
+assert alloc_private_in_fn.index('UniqueArc::<FwObject>::new_uninit(GFP_KERNEL)?') < alloc_private_in_fn.index('self.uat.kernel_vm().map_in_range('), 'alloc_private_in must pre-allocate UniqueArc before mapping firmware aperture'
+assert alloc_private_in_fn.index('self.uat.kernel_lower_vm().map_in_range(') < alloc_private_in_fn.index('self.uat.kernel_vm().map_in_range('), 'alloc_private_in must map uncached aliases before firmware aperture'
+assert alloc_private_in_fn.index('self.uat.kernel_vm().map_in_range(') < alloc_private_in_fn.index('self.mappings.push_within_capacity(firmware)'), 'alloc_private_in must commit mappings infallibly after firmware map'
+shared_uma_code = (
+    'pub(crate) struct SharedComputeUma(crate::cleanup::Deferred<SharedComputeUmaInner>);\n'
+    + item(resources_source, 'impl core::ops::Deref for SharedComputeUma {')
+    + '\n'
+    + item(resources_source, 'pub(crate) struct SharedComputeUmaInner {')
+    + '\n'
+    + item(resources_source, 'impl SharedComputeUma {')
+    .replace('fn new(', 'pub(crate) fn new(')
+)
+occ_code = (
+    'pub(crate) ' + item(resources_source, 'struct ComputeUmaOccupancy {')
+    + '\n'
+    + item(resources_source, 'impl ComputeUmaOccupancy {')
+    .replace('fn acquire(', 'pub(crate) fn acquire(')
+    + '\n'
+    + item(resources_source, 'impl Drop for ComputeUmaOccupancy {')
+)
+source = (source
+    .replace('__SHARED_COMPUTE_UMA__', shared_uma_code)
+    .replace('__COMPUTE_UMA_OCCUPANCY__', occ_code)
+    .replace('__FINISH_PRIVATE__', item(object_source, 'pub(crate) fn finish_private('))
+    .replace('__PERSISTENT_UNIT_CMDS__', item(resources_source, 'struct PersistentUnitCmds {'))
+    .replace('__COMPUTE_CMDS_STRUCT__', item(resources_source, 'pub(crate) struct ComputeCmds {').replace('#[pin]\n', '').replace('super::hw::', 'hw::'))
+    .replace('__COMPUTE_CMDS_GET__', item(resources_source, 'pub(crate) fn get(&self, factory: &Factory, k: usize) -> Result<UnitCmds> {')))
 ext_tiers_start = resources_source.index('pub(crate) const EXT_RENDER_TIERS:')
 ext_tiers_end = resources_source.index('];\n', ext_tiers_start) + 3
 render_burst_lines = (
@@ -3413,6 +3822,7 @@ render_burst_lines = (
         line for line in resources_source.splitlines()
         if line.startswith(('const BURST_SUBMITS:', 'const BURST_GAP_NS:', 'const BURST_COMMANDS:', 'const RENDER_BURST_COMMANDS:'))
     )
+    + '\npub(crate) ' + item(resources_source, 'fn pick_compute_uma_slot(')
     + '\npub(crate) ' + item(resources_source, 'fn pick_scs_compute_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn pick_base_pb_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn should_expand_compute_ext(')

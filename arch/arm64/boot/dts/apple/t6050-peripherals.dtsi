@@ -1324,7 +1324,8 @@
 #else
 &{/soc} {
 #endif
-#if defined(T6050_J714C) || defined(T6050_J716C) || defined(T6050_J775C) || defined(T6050_J775D) || defined(T6050_K114C) || defined(T6050_K116C)
+/* nub-spmi1: an M5 Max bus (t6050-soc-max.dtsi) */
+#ifdef T6050_MAX_PMIC_BUSES
 	nub_spmi1: spmi@28a054000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x8a054000 0x0 0x4000>,
@@ -1337,7 +1338,8 @@
 	};
 #endif
 
-#if defined(T6050_J714C) || defined(T6050_J716C) || defined(T6050_J775C) || defined(T6050_J775D) || defined(T6050_K114C) || defined(T6050_K116C)
+/* nub-spmi4: the other bus of t6050-soc-max.dtsi */
+#ifdef T6050_MAX_PMIC_BUSES
 	nub_spmi4: spmi@28a114000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x8a114000 0x0 0x4000>,
@@ -1575,7 +1577,8 @@
 
 
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
 	apciec0_dart: iommu@2a4000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xa4000000 0x0 0x20000>;
@@ -1596,7 +1599,8 @@
 		status = "disabled";
 	};
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
 	apciec1_dart: iommu@2ac000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xac000000 0x0 0x20000>;
@@ -1617,7 +1621,8 @@
 		status = "disabled";
 	};
 
-#if !defined(T6050_J714C) && !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_K114C)
+/* With ATC2's USB4 router, t6050-max.dtsi describes this DART with the router instead. */
+#ifndef T6050_ATC2_USB4_ROUTER
 	apciec2_dart: iommu@384000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x3 0x84000000 0x0 0x20000>;
@@ -1642,6 +1647,8 @@
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xa324c000 0x0 0x4000>;
 		#mux-control-cells = <1>;
+		power-domains = <&ps_atc0_usb_aon>, <&ps_atc0_common>;
+		power-domain-names = "usb-aon", "common";
 		status = "disabled";
 	};
 
@@ -1677,6 +1684,8 @@
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xab24c000 0x0 0x4000>;
 		#mux-control-cells = <1>;
+		power-domains = <&ps_atc1_usb_aon>, <&ps_atc1_common>;
+		power-domain-names = "usb-aon", "common";
 		status = "disabled";
 	};
 
@@ -1742,6 +1751,8 @@
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x3 0x8b24c000 0x0 0x4000>;
 		#mux-control-cells = <1>;
+		power-domains = <&ps_atc3_usb_aon>, <&ps_atc3_common>;
+		power-domain-names = "usb-aon", "common";
 		status = "disabled";
 	};
 #endif
@@ -2849,6 +2860,9 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
+		apple,bw-scratch = <&dcpext0_pmc 0 5 0x30000>;
+		apple,dcp-index = <2>;
+		apple,clock-ids;
 		status = "disabled";
 
 		piodma {
@@ -2861,15 +2875,17 @@
 		reg = <0x3 0x92340000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 0 1142 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
 	dispext1_dart: iommu@392300000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x92300000 0x0 0xc000>,
-		      <0x3 0x92314000 0x0 0x4000>;
+		/* Scanout and PIODMA share the first register window, as on dart_dispext0 */
+		reg = <0x3 0x92300000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1142 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
@@ -2945,6 +2961,9 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
+		apple,bw-scratch = <&dcpext0_pmc 0 5 0x34000>;
+		apple,dcp-index = <3>;
+		apple,clock-ids;
 		status = "disabled";
 
 		piodma {
@@ -2957,15 +2976,17 @@
 		reg = <0x3 0x2340000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 0 1214 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
 	dispext2_dart: iommu@302300000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x2300000 0x0 0xc000>,
-		      <0x3 0x2314000 0x0 0x4000>;
+		/* Scanout and PIODMA share the first register window, as on dart_dispext0 */
+		reg = <0x3 0x2300000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1214 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
@@ -3041,6 +3062,9 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
+		apple,bw-scratch = <&dcpext0_pmc 0 5 0x38000>;
+		apple,dcp-index = <4>;
+		apple,clock-ids;
 		status = "disabled";
 
 		piodma {
@@ -3053,15 +3077,17 @@
 		reg = <0x3 0x6340000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 0 1286 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
 	dispext3_dart: iommu@306300000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x6300000 0x0 0xc000>,
-		      <0x3 0x6314000 0x0 0x4000>;
+		/* Scanout and PIODMA share the first register window, as on dart_dispext0 */
+		reg = <0x3 0x6300000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1286 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
@@ -3222,6 +3248,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x830a0000 0x0 0xc000>,
 		      <0x22 0x830b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3233,6 +3261,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x83080000 0x0 0xc000>,
 		      <0x22 0x83094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3342,6 +3371,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x81020000 0x0 0xc000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 1356 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		#iommu-cells = <1>;

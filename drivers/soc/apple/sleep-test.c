@@ -10,9 +10,21 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8140-sleep",
 	"apple,t8132-sleep",
 	"apple,t8142-sleep",
+	"apple,t6040-sleep",
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
+	"apple,t8103-sleep",
+	"apple,t8122-sleep",
 };
+
+/*
+ * Region-based profiles, and those whose operations drive every word themselves (T8103),
+ * keep their words in their own tables, not in the shared lists checked here.
+ */
+static bool apple_sleep_test_own_tables(const struct apple_sleep_soc *soc)
+{
+	return soc->regions || !soc->ps_all.count;
+}
 
 static bool apple_sleep_test_has(const struct apple_sleep_words *all, u32 offset)
 {
@@ -59,7 +71,8 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_EXPECT_NOT_NULL_MSG(test, id->data, "%s has no data", id->compatible);
 		KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
-		if (!strcmp(id->compatible, "apple,t8142-sleep")) {
+		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
+		    !strcmp(id->compatible, "apple,t8122-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
@@ -86,8 +99,7 @@ static void apple_sleep_test_words(struct kunit *test)
 		};
 		int i;
 
-		/* Region-based profiles keep their words in their own tables */
-		if (soc->regions)
+		if (apple_sleep_test_own_tables(soc))
 			continue;
 		apple_sleep_test_full(test, c, "ps_all", all);
 		apple_sleep_test_full(test, c, "ps_aon_all", aon);
@@ -176,7 +188,8 @@ static void apple_sleep_test_wake_names(struct kunit *test)
 		const struct apple_sleep_soc *soc = id->data;
 		int i, j;
 
-		if (soc->regions)
+		/* A profile without a "wake" block (T6040 arms its own) has no last word */
+		if (soc->regions || !soc->wake_words)
 			continue;
 		KUNIT_EXPECT_NE(test, soc->wake_last_word, 0);
 		for (i = 0; i < soc->nwake_names; i++) {
@@ -201,7 +214,8 @@ static void apple_sleep_test_layout(struct kunit *test)
 	for (id = apple_sleep_of_match; id->compatible[0]; id++) {
 		const struct apple_sleep_soc *soc = id->data;
 
-		if (soc->regions)
+		/* Its memory controller and NI words are its operations' own, too. */
+		if (apple_sleep_test_own_tables(soc))
 			continue;
 		KUNIT_EXPECT_GE(test, soc->ncluster_cpu, 1);
 		KUNIT_EXPECT_LE(test, soc->ncluster_cpu, SLEEP_CPU_CLUSTERS_MAX);
@@ -494,6 +508,23 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 	apple_sleep_wdt_unregister(&st->dev2);
 }
 
+static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
+{
+	struct resource full = DEFINE_RES_MEM(T6040_WDT_PA, 0x4000);
+	struct resource exact = DEFINE_RES_MEM(T6040_WDT_PA, T6040_WDT_SIZE);
+	struct resource short_wd2 = DEFINE_RES_MEM(T6040_WDT_PA, WDT_WD2_CTL);
+	struct resource wd0_only = DEFINE_RES_MEM(T6040_WDT_PA, 0x10);
+	struct resource elsewhere = DEFINE_RES_MEM(0x23d2b0000ULL, 0x4000);
+
+	KUNIT_EXPECT_EQ(test, T6040_WDT_SIZE, (size_t)0x30);
+	KUNIT_EXPECT_TRUE(test, t6040_wdt_resource_ok(&full));
+	KUNIT_EXPECT_TRUE(test, t6040_wdt_resource_ok(&exact));
+	/* At the right address but short of WD2_CTL: rejected. */
+	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&short_wd2));
+	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&wd0_only));
+	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&elsewhere));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -508,6 +539,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	{}
 };
 

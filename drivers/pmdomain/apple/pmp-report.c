@@ -111,7 +111,7 @@ struct apple_pmp_report {
 	struct device *ane_owner;
 	const struct apple_pmp_report_offsets *offsets;
 	void __iomem *base;
-	/* Protects the request word, @shadow, @known and @defer. */
+	/* Protects the request word, @shadow, @known, @always_on and @defer. */
 	spinlock_t lock;
 	struct list_head list;
 	struct dentry *debugfs;
@@ -122,6 +122,11 @@ struct apple_pmp_report {
 	u64 known;
 	/* Bits whose drivers withdraw them at the sleep's commit, with the PMP still running. */
 	u64 commit_owned;
+	/*
+	 * Bits of the always-on entries: their blocks, the CPU clusters among them, may run up
+	 * to the sleep's commit, so a sleep doesn't wait for their acknowledgment to go.
+	 */
+	u64 always_on;
 	/*
 	 * Requests are held in memory until the PMP runs (@defer_requests), and
 	 * while it's stopped for a system sleep.
@@ -596,6 +601,8 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 		rep->defer = true;
 		spin_unlock_irqrestore(&rep->lock, flags);
 
+		/* The boot CPU's own cluster stays acknowledged while it runs this. */
+		withdrawn &= ~rep->always_on;
 		if (withdrawn && readq_poll_timeout(rep->base + offs->actual, val,
 						    !(val & withdrawn), 100, 50000))
 			dev_warn(rep->dev, "PMP still acknowledges withdrawn requests %#llx (ack %#llx)\n",
@@ -701,6 +708,43 @@ static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int 
 	return ret;
 }
 
+/*
+ * A T8122 PMP (apple,t8122-pmp-v2, chosen by the dispatch below) behind the GPU
+ * on its 14.8.3 firmware, for the M3 runtime (APPLE_T8122_GPU_PMP_LINK): the
+ * unique T8122 report linked to this PMP, and
+ * its display request (DISP, reg 7) READY and acknowledged before AGX, as on
+ * the 7.1.12 kernel that runtime was qualified with.
+ */
+static int apple_pmp_report_wait_t8122_14(struct device *supplier, unsigned int timeout_ms)
+{
+	struct device_node *np, *report = NULL, *pmp, *entry;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T8122_GPU_PMP_LINK))
+		return -ENODEV;
+	for_each_compatible_node(np, NULL, "apple,t8122-pmp-v2-report") {
+		if (report) {
+			of_node_put(np);
+			of_node_put(report);
+			return -ENODEV;
+		}
+		report = of_node_get(np);
+	}
+	if (!report || !of_device_is_available(report) ||
+	    of_property_count_u32_elems(report, "apple,pmp") != 1) {
+		of_node_put(report);
+		return -ENODEV;
+	}
+	pmp = of_parse_phandle(report, "apple,pmp", 0);
+	entry = apple_pmp_report_t6030_entry(report);
+	ret = pmp == supplier->of_node && entry ?
+		apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms)) : -ENODEV;
+	of_node_put(entry);
+	of_node_put(pmp);
+	of_node_put(report);
+	return ret;
+}
+
 /* The native 25G83 PMP starts through its supplier topology, after requests
  * are seeded. Its report is pinned against removal while readiness is read.
  */
@@ -714,8 +758,11 @@ int apple_pmp_report_wait_supplier_ready(struct device *supplier, unsigned int t
 	int ret;
 
 	/* A declared report always takes the existing native25 path below. */
-	if (!np && !of_property_present(supplier->of_node, "apple,pmp-report"))
+	if (!np && !of_property_present(supplier->of_node, "apple,pmp-report")) {
+		if (of_device_is_compatible(supplier->of_node, "apple,t8122-pmp-v2"))
+			return apple_pmp_report_wait_t8122_14(supplier, timeout_ms);
 		return apple_pmp_report_wait_t6030_14(supplier, timeout_ms);
+	}
 	if (!np || !of_device_is_compatible(np, t8132 ?
 		"apple,t8132-pmp-v2-report" : "apple,j613-25g83-pmp-report")) {
 		of_node_put(np);
@@ -3502,6 +3549,13 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(node, "apple,always-on")) {
 		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+		if (rep) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rep->lock, flags);
+			rep->always_on |= BIT_ULL(ent->id);
+			spin_unlock_irqrestore(&rep->lock, flags);
+		}
 		ret = apple_pmp_report_entry_set_state(&ent->genpd, true);
 		if (ret && ent->native_owner)
 			goto err_free;

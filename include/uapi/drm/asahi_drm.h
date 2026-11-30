@@ -562,6 +562,15 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_COMPUTE_ONLY ((1ULL) << 41)
 
 /*
+ * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL: the kernel itself runs the
+ * independent compute commands of one queue on several firmware compute
+ * queues of its context, so that they overlap. Userspace needs no further
+ * queues of its own for that. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL ((1ULL) << 42)
+
+/*
  * DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK: DRM_IOCTL_ASAHI_GEM_USERPTR does not
  * charge its pins to the caller's RLIMIT_MEMLOCK; only the GPU memory limits
  * bound them (see struct drm_asahi_gem_userptr). Kernels that report
@@ -583,6 +592,38 @@ enum drm_asahi_feature {
  * those of enum drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS ((1ULL) << 44)
+
+/*
+ * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
+ * command, including partial renders the firmware runs when the tiler heap
+ * fills, starts only after the fragment work its fragment half is ordered
+ * after has completed: the earlier fragment work of its physical queue and
+ * the renders named by its fragment barriers. Userspace may then order a
+ * render's attachment loads and stores against an earlier render with
+ * fragment-stage ordering alone, without a tiling-half wait. A feature bit
+ * like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS ((1ULL) << 45)
+
+/*
+ * DRM_ASAHI_FEATURE_TILE_BUFFER_48K: render commands on this GPU accept tile
+ * buffers of up to 48 KiB (sample_size_B * utile_width_px * utile_height_px *
+ * samples <= 49152). Without it, 32 KiB is the portable limit. A feature bit
+ * like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_TILE_BUFFER_48K ((1ULL) << 46)
+
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH: the firmware parses the direct
+ * compute launch whose word 1 carries the program's thread-invariant spill
+ * reservation (and VA[47:38] in bits 22..31), with word 3 carrying
+ * 0x40000000 | VA[47:40]. Userspace may then launch native constant programs
+ * that reserve thread-invariant storage. Reported only where measured: G15
+ * (M3, T8122) on the 27.2 firmware. GPUs whose HAL generation already
+ * implies this layout (HAL200) do not report it. A feature bit like those of
+ * enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
 
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
@@ -1315,20 +1356,22 @@ struct drm_asahi_queue_create {
 	 *   run alongside the allowance, not after it: a command is renewed
 	 *   for the longer of the two.
 	 *
-	 * The allowance is per command, and nothing bounds the sum: a queue
-	 * that is kept full of long commands occupies the GPU for as long as
-	 * it is fed. The driver does not shield the other clients from such a
-	 * queue: they share the GPU with it as the firmware schedules them,
-	 * and a command of another client may have to wait until a long
-	 * command ends. The watchdog does not fail such a waiting command,
-	 * render or compute, while the earlier command it waits behind runs
-	 * inside its allowance; afterwards the usual deferrals apply. A
-	 * waiting command is excused this way for at most the longest
-	 * allowance the system permits in total, so a command that keeps
-	 * waiting behind other clients' work longer than that and its own
-	 * deferrals is still failed. Userspace should ask for an allowance
-	 * only for queues whose commands need one, and keep those commands as
-	 * short as it can.
+	 * The allowance is per command. Other clients share the GPU with a
+	 * queue that uses one as the firmware schedules them, and a command of
+	 * another client may have to wait until a long command ends. The
+	 * watchdog does not fail such a waiting command, render or compute,
+	 * while the earlier command it waits behind runs inside its allowance;
+	 * afterwards the usual deferrals apply. A waiting command is excused
+	 * this way for at most the longest allowance the system permits in
+	 * total, however many commands it waits behind in turn. Once that is
+	 * used up, a later command it waits behind (not the one it first
+	 * waited behind) loses what is left of its allowance and its other
+	 * renewals. The watchdog then settles that command like any command
+	 * past its allowance, normally failing it with -ETIMEDOUT as a lost
+	 * device, together with the commands queued behind it, so that the
+	 * waiting command can go on. Userspace should ask for an allowance only
+	 * for queues whose commands need one, and keep those commands as short
+	 * as it can.
 	 */
 	__u32 compute_timeout_ms;
 

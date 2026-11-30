@@ -45,7 +45,7 @@ assert 'const COMPUTE_SLOTS: usize = COMPUTE_UNITS;' in hw_src
 assert 'const HORIZON_JOBS: u32 = COMPUTE_UNITS as u32;' in hw_src
 prefix_render_fn = item('fn prefix_render(')
 prefix_compute_fn = item('fn prefix_compute(')
-can_queue_behind_fn = item('fn can_queue_behind_with_ta(')
+can_queue_behind_fn = item('fn can_queue_behind(')
 assert 'let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);' in prefix_render_fn
 assert (
     prefix_render_fn.index('let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);')
@@ -53,6 +53,9 @@ assert (
 ), 'render_bar must be hoisted ahead of barrier emission'
 assert prefix_render_fn.count('render_bar,') == 5, prefix_render_fn
 assert 'p.prev_barrier.write(0, &prev)?;' in prefix_render_fn
+# The VM mark waits for visibility: an unpublished prefix never marks its VM.
+assert 'note_msaa_render' not in prefix_render_fn
+assert 'f.msaa |= cmd.is_multisampled();' in prefix_render_fn
 assert 'p.ta_fs_barrier.write(0, &ta_fs)?;' in prefix_render_fn
 assert 'p.fs_dep.write(0, &dep)?;' in prefix_render_fn
 assert 'p.compute_barrier.write(off, &cbar)?;' in prefix_render_fn
@@ -78,6 +81,18 @@ assert 'let waits_for_timestamps = c.query_access' in can_queue_behind_fn
 assert 'DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2' in params_src
 publish_prefix_body_fn = item('fn publish_prefix_body(')
 assert 'self.graph.render.threshold.w32(0, prefix.draw as u32)?;' in publish_prefix_body_fn
+_visible = publish_prefix_body_fn.index('*visible = true;')
+assert publish_prefix_body_fn.count('job.vm.note_msaa_render();') == 1
+assert publish_prefix_body_fn.index('job.vm.note_msaa_render();') > _visible
+# Both render fold paths check each member before claiming its pass slot.
+_same = publish_prefix_body_fn.index('while more_renders > 0 && end < job.progress.count()')
+_horizon = publish_prefix_body_fn.index('// Cross-job render horizon')
+assert publish_prefix_body_fn.count('self.msaa_member_allowed(&job.vm, r2)') == 2
+_m1 = publish_prefix_body_fn.index('self.msaa_member_allowed(&job.vm, r2)', _same)
+assert _m1 < publish_prefix_body_fn.index('pick_pass_in_for(', _same) < _horizon
+_m2 = publish_prefix_body_fn.index('self.msaa_member_allowed(&job.vm, r2)', _horizon)
+assert _m2 < publish_prefix_body_fn.index('pick_pass_in_for(', _horizon)
+assert 'let msaa_conflict = !self.msaa_member_allowed(&job.vm, r);' in can_queue_behind_fn
 assert 'self.graph.render.threshold.w32(8, prefix.draw as u32)?;' in publish_prefix_body_fn
 assert 'earliest_unfinished_ta_draw' not in source and 'rearm_ta_threshold' not in source
 assert 'let pipe_fold_cap = if heavy_compute && c_waits == [None; sizes::COMPUTE_PIPES]' in publish_prefix_body_fn, 'pipe_fold_cap must only apply to heavy barrier-free compute'
@@ -97,13 +112,14 @@ __PUBLICATION_ERROR__
 #[derive(Copy,Clone,Debug,PartialEq,Eq)]enum Channel { Ta = 0, Fs = 1, Compute = 2 }
 #[derive(Copy,Clone)]struct ComputeCommand { query_access: bool, rt: bool }
 impl ComputeCommand { fn is_rt(&self) -> bool { self.rt } }
-#[derive(Copy,Clone)]struct RenderCommand { heavy_ta: bool }
-impl RenderCommand { fn is_heavy_ta(&self) -> bool { self.heavy_ta } }
-const R_LIGHT: RenderCommand = RenderCommand { heavy_ta: false };
-const R_HEAVY: RenderCommand = RenderCommand { heavy_ta: true };
+#[derive(Copy,Clone)]struct RenderCommand { msaa: bool }
+impl RenderCommand { fn is_multisampled(&self) -> bool { self.msaa } }
+const R_LIGHT: RenderCommand = RenderCommand { msaa: false };
+const R_MSAA: RenderCommand = RenderCommand { msaa: true };
 #[derive(Copy,Clone)]enum Command { Compute(ComputeCommand), Render(RenderCommand) }
 struct Status(AtomicU32);impl Status{fn get(&self)->u32{self.0.load(Ordering::Relaxed)}}
-struct Vm { status:Status, slot:u32 }
+struct Vm { id:u64, status:Status, slot:u32, msaa:AtomicBool }
+impl Vm { fn renders_msaa(&self)->bool{self.msaa.load(Ordering::Relaxed)} fn note_msaa_render(&self){self.msaa.store(true,Ordering::Relaxed)} }
 struct Queue { turn:AtomicU64, priority:u32, completed:[AtomicU64;2], compute_ooo:AtomicU64, compute_ewma_us:AtomicU32 }
 impl Queue {
     fn new(turn:u64, priority:u32)->Arc<Self>{
@@ -124,7 +140,9 @@ impl Progress {
     fn count(&self)->u32{self.count}
     fn set_pending(&self,v:bool){self.pending.store(v,Ordering::Relaxed)}
 }
-struct Resources;impl Resources{fn compute_units(&self)->Result<usize>{Ok(2)}fn compute_slot_mask(&self)->Result<u32>{Ok(0b11)}fn compute_scs(&self)->bool{false}fn render_passes(&self)->Result<usize>{Ok(8)}fn render_scs(&self)->bool{false}fn pb_slots(&self)->Result<usize>{Ok(2)}fn pb_slot_mask(&self)->Result<(u32,usize)>{Ok((0b11,0))}fn pb_heap_blocks(&self)->Result<u32>{Ok(512)}}
+#[derive(Copy,Clone)]struct Resources{uma_mask:u32}
+#[allow(non_upper_case_globals)]const Resources:Resources=Resources{uma_mask:1};
+impl Resources{fn compute_units(&self)->Result<usize>{Ok(24)}fn compute_slot_mask(&self)->Result<u32>{Ok((1u32 << 24) - 1)}fn compute_uma_mask(&self)->u32{self.uma_mask}fn compute_scs(&self)->bool{false}fn render_passes(&self)->Result<usize>{Ok(8)}fn render_scs(&self)->bool{false}fn pb_slots(&self)->Result<usize>{Ok(2)}fn pb_slot_mask(&self)->Result<(u32,usize)>{Ok((0b11,0))}fn pb_heap_blocks(&self)->Result<u32>{Ok(512)}}
 struct Job { id:u32,vm:Arc<Vm>,queue:Arc<Queue>,progress:Progress,commands:Vec<Command>,dependency:Result,terminal_marked:AtomicBool,resources:Resources }
 impl Job {
     fn check_command_dependencies(&self,_index:u32)->Result{self.dependency}
@@ -138,10 +156,12 @@ __HOLD_CAUSE__
 __HOLD_CAUSE_IMPL__
 #[derive(Default)]struct Stats{hold:[u64;3],hold_causes:[u64;HoldCause::COUNT],grouped:u64}
 struct Claims;
-struct Flight{job:Arc<Job>,claims:Claims,group:Vec<Arc<Job>>,computes:u32,renders:u32,compute_pipe:u8,rt_compute:bool,doomed:bool,recovery_suspect:bool,initbm:bool,heavy_render:bool}
-impl Flight{fn new(job:Arc<Job>)->Self{Self{job,claims:Claims,group:vec![],computes:0,renders:0,compute_pipe:0,rt_compute:false,doomed:false,recovery_suspect:false,initbm:false,heavy_render:false}}}
+struct Flight{job:Arc<Job>,claims:Claims,group:Vec<Arc<Job>>,computes:u32,renders:u32,compute_pipe:u8,rt_compute:bool,compute_uma_mask:u32,doomed:bool,recovery_suspect:bool,initbm:bool}
+impl Flight{fn new(job:Arc<Job>)->Self{Self{job,claims:Claims,group:vec![],computes:0,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,doomed:false,recovery_suspect:false,initbm:false}}}
 __SCS_COMPUTE_CONFLICT__
-struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,ta_wave_wait:bool,held_wait:bool,coalesce_deadline_ns:u64}
+__COMPUTE_UMA_CONFLICT__
+__MSAA_RENDER_CONFLICT__
+struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,coalesce_deadline_ns:u64}
 impl Engine {
     __PICK__
     __UNPEND__
@@ -164,6 +184,7 @@ impl Slots{
     fn compute_exhausted(&self)->bool{self.compute_exhausted}
     fn render_exhausted(&self)->bool{self.render_exhausted}
     fn compute_exhausted_within(&self,_units:usize)->bool{self.compute_exhausted}fn compute_exhausted_in_mask(&self,_mask:u32)->bool{self.compute_exhausted}
+    fn compute_uma_quarantined(&self,_mask:u32)->bool{false}
     fn render_exhausted_within(&self,_passes:usize)->bool{self.render_exhausted}
     fn release(&mut self,_claims:&mut Claims){self.releases+=1;}
     fn quarantine(&mut self,_claims:&mut Claims){self.quarantines+=1;}
@@ -185,9 +206,9 @@ mod encode {
     pub struct ComputeRefs{pub invalid:bool}
     // Fault injection replaces the descriptor reader, while the actual production
     // containment branch below decides whether the unit becomes claimable again.
-    pub fn preserve_compute_descriptor(refs:&ComputeRefs,_old:&[u8;160],_before:u64,_work:&mut[u8;8192])->Result<(),()>{if refs.invalid{Err(())}else{Ok(())}}
+    pub fn validate_compute_descriptor(refs:&ComputeRefs,_old:&[u8;160],_before:u64)->Result<(),()>{if refs.invalid{Err(())}else{Ok(())}}
 }
-mod hw { pub mod sizes { pub const FLIGHTS:usize=32; pub const TA_WAVE_PASSES:usize=4; pub const TA_WAVE_PASSES_LIGHT:usize=8; pub const TA_LIGHT_TILEMAP_BYTES:u64=64*1024; pub const TA_WAVE_REFILL_HEADROOM:usize=2; pub const COMPUTE_PIPES:usize=2; pub const COMPUTE_UNITS:usize=24; pub const PIPE1_COMPUTE_START:usize=6; pub const COMPUTE_SLOTS:usize=24; pub const RENDER_SLOTS:usize=48; pub const COALESCE_MAX_CMDS:usize=6; pub const COALESCE_WINDOW_US:u32=18; pub const COALESCE_WINDOW_NS:u64=18_000; pub const COMPUTE_HEAVY_EMA_US:u32=200; pub const COMPUTE_HEAVY_INFLIGHT_NS:u64=180_000; } }
+mod hw { pub mod sizes { pub const FLIGHTS:usize=32; pub const COMPUTE_PIPES:usize=8; pub const MAX_VM_COMPUTE_PIPES:usize=2; pub const COMPUTE_UNITS:usize=24; pub const PIPE1_COMPUTE_START:usize=6; pub const COMPUTE_SLOTS:usize=24; pub const RENDER_SLOTS:usize=48; pub const COALESCE_MAX_CMDS:usize=6; pub const COALESCE_WINDOW_US:u32=18; pub const COALESCE_WINDOW_NS:u64=18_000; pub const COMPUTE_HEAVY_EMA_US:u32=200; pub const COMPUTE_HEAVY_INFLIGHT_NS:u64=180_000; } }
 mod command {pub const RENDER:usize=0;pub const COMPUTE:usize=1;}
 thread_local!{static CLOCK:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 fn now_ns()->u64{CLOCK.with(|clock|clock.get())}
@@ -227,38 +248,25 @@ struct Firmware{
     session:Session,objects:Checks,recovery:Recovery,engine:Engine,slots:Slots,pools:Pools,power:Power,
     unavailable:Vec<(usize,Error)>,stages:VecDeque<Stage>,retained:Vec<u32>,attempted:Vec<u32>,fail_stops:u32,
     allow_behind:bool,block_render_behind:bool,block_compute_behind:bool,
-    ta_pending_calls:std::cell::Cell<u32>,
 }
 impl Firmware {
     fn mark_class_unavailable(&mut self,class:usize,error:Error){self.unavailable.push((class,error));}
     fn sync_quarantine_hints(&self){}
+    fn compute_handoff_pipe(&self,_job:&Arc<Job>)->Option<usize>{None}
     __NEEDS_ENGINE_DRAIN__
     __RENDER_CAN_PIPELINE__
     __HOLD_CAUSE_FN__
     __NOTE_HOLD__
-    __TA_WAVE_CAP_FOR__
-    __ACTIVE_TA_WAVE_CAP__
     fn blocked_on_slot_headroom(&self,job:&Arc<Job>)->bool{
         if self.engine.flights.is_empty()||self.needs_engine_drain(job){return false;}
         if job.check_command_dependencies(job.progress.sent()).is_err(){return false;}
         (self.block_render_behind&&matches!(command(job,job.progress.sent()),Some(Command::Render(_))))
             ||(self.block_compute_behind&&matches!(command(job,job.progress.sent()),Some(Command::Compute(_))))
     }
-    fn ta_pending_passes(&self)->usize{
-        self.ta_pending_calls.set(self.ta_pending_calls.get()+1);
-        self.engine.flights.iter().map(|f|f.renders as usize).sum()
-    }
     fn can_queue_behind(&self,job:&Arc<Job>)->bool{
-        let mut ta_pending=None;
-        self.can_queue_behind_with_ta(job,&mut ta_pending)
-    }
-    fn can_queue_behind_with_ta(&self,job:&Arc<Job>,ta_pending:&mut Option<usize>)->bool{
         if !self.allow_behind{return false;}
         if self.needs_engine_drain(job){return false;}
-        if let Some(Command::Render(r))=command(job,job.progress.sent()){
-            let cap=self.ta_wave_cap_for(r.is_heavy_ta());
-            if self.block_render_behind||*ta_pending.get_or_insert_with(||self.ta_pending_passes())>=cap{return false;}
-        }
+        if self.block_render_behind&&matches!(command(job,job.progress.sent()),Some(Command::Render(_))){return false;}
         if self.block_compute_behind&&matches!(command(job,job.progress.sent()),Some(Command::Compute(_))){return false;}
         true
     }
@@ -287,7 +295,6 @@ impl Firmware {
                 Some(Command::Render(r))=>{
                     *pending_rings|=(1<<(Channel::Fs as u8))|(1<<(Channel::Ta as u8));
                     fl.renders=1;
-                    fl.heavy_render=r.is_heavy_ta();
                     fl.initbm=!self.pools.can_pipeline(&job.vm);
                 }
                 _=>{*pending_rings|=1<<(Channel::Compute as u8);fl.computes=1;}
@@ -301,26 +308,23 @@ impl Firmware {
     __PUBLISH__
     __PUBLISH_CHECKED__
 }
-fn mk_vm(slot:u32)->Arc<Vm>{Arc::new(Vm{status:Status(AtomicU32::new(0)),slot})}
-fn job_on_vm_mode(id:u32,vm:Arc<Vm>,render:bool,heavy:bool,sent:u32,dependency:Result)->Arc<Job>{
+fn mk_vm(slot:u32)->Arc<Vm>{Arc::new(Vm{id:u64::from(slot),status:Status(AtomicU32::new(0)),slot,msaa:AtomicBool::new(false)})}
+fn job_on_vm(id:u32,vm:Arc<Vm>,render:bool,sent:u32,dependency:Result)->Arc<Job>{
     Arc::new(Job{id,vm,
         queue:Queue::new(0,0),
         progress:Progress{sent:AtomicU32::new(sent),count:sent+1,pending:AtomicBool::new(true)},
-        commands:vec![if render{Command::Render(RenderCommand{heavy_ta:heavy})}else{Command::Compute(ComputeCommand{query_access:true,rt:false})};sent as usize+1],dependency,terminal_marked:AtomicBool::new(false),resources:Resources})
-}
-fn job_on_vm(id:u32,vm:Arc<Vm>,render:bool,sent:u32,dependency:Result)->Arc<Job>{
-    job_on_vm_mode(id,vm,render,false,sent,dependency)
+        commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:true,rt:false})};sent as usize+1],dependency,terminal_marked:AtomicBool::new(false),resources:Resources})
 }
 fn job(id:u32,render:bool,sent:u32,dependency:Result)->Arc<Job>{
     job_on_vm(id,mk_vm(id),render,sent,dependency)
 }
 fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     Firmware{session:Session{shared:Shared{sleeping:AtomicBool::new(false)},rings:vec![],ring_fail:false,checks:AtomicU32::new(0),transports:AtomicU32::new(0)},objects:Checks,recovery:Recovery{error:None,publication_wait_deadline:None},
-        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,ta_wave_wait:false,held_wait:false,coalesce_deadline_ns:0},
+        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,coalesce_deadline_ns:0},
         slots:Slots{compute_exhausted:false,render_exhausted:false,releases:0,quarantines:0},pools:Pools{exhausted:false,exhausted_vm:None,block_pipeline_vm:None},power:Power::default(),
         unavailable:vec![],stages:stages.into_iter().map(|(result,visible)|Stage{result,visible}).collect(),
         retained:vec![],attempted:vec![],fail_stops:0,allow_behind:false,block_render_behind:false,block_compute_behind:false,
-        ta_pending_calls:std::cell::Cell::new(0)}
+}
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -464,7 +468,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
             id,vm:vm1.clone(),
             queue:Queue::new(0,priority),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
             dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
         });
         // Head render (prio 2) is blocked behind active render flight; alt-class fallback
@@ -541,8 +545,6 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         run(job_on_vm(1,vm2.clone(),false,0,Ok(())),0,false,false,r(2,&vm1,Ok(())),true,None,false,HoldCause::DrainCross,false);
         // A doomed flight drains first.
         run(r(1,&vm1,Ok(())),1,false,true,r(2,&vm1,Ok(())),true,None,false,HoldCause::DrainFailed,false);
-        // A full light TA wave (8 renders) pauses the next light render.
-        run(r(1,&vm1,Ok(())),8,false,false,r(2,&vm1,Ok(())),true,None,false,HoldCause::TaWave,true);
         // Pass, flight or unit headroom.
         run(r(1,&vm1,Ok(())),1,false,false,r(2,&vm1,Ok(())),true,None,true,HoldCause::Slot,true);
         // A failed dependency (pick() skips jobs still waiting for one).
@@ -589,7 +591,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert_eq!(fw.attempted,[11]);
         assert_eq!(fw.engine.stats.hold[0],0);
 
-        // Cross-VM compute drains behind another VM's active compute (no cross-VM C<->C overlap).
+        // Cross-VM non-SCS compute queues behind another VM's active compute on a disjoint pipe.
         let vm1_c=job_on_vm(12,vm1.clone(),false,0,Ok(()));
         let vm2_c=job_on_vm(13,vm2.clone(),false,0,Ok(()));
         let mut fc=firmware(vec![vm2_c],vec![(Ok(()),true)]);
@@ -598,8 +600,8 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         fc.engine.flights.push(flc);
         fc.allow_behind=true;
         assert_eq!(fc.publish_checked(&mut done),Ok(()));
-        assert!(fc.attempted.is_empty());
-        assert_eq!(fc.engine.stats.hold[0],1);
+        assert_eq!(fc.attempted,[13]);
+        assert_eq!(fc.engine.stats.hold[0],0);
 
         // Cross-VM compute drains behind another VM's active render (no cross-VM R<->C overlap).
         let vm1_r2=job_on_vm(14,vm1.clone(),true,0,Ok(()));
@@ -632,7 +634,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         let mk_q=|id:u32,q:Arc<Queue>,render:bool|Arc::new(Job{
             id,vm:vm1.clone(),queue:q,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
             dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
         });
         // q1 has blocked render job 1 followed by compute job 2 on the SAME queue q1;
@@ -694,125 +696,23 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert_eq!(f.attempted,[1,2]);
         assert_eq!(f.session.rings,[Channel::Compute,Channel::Fs,Channel::Ta]);
     }
-    #[test]fn ta_wave_pacing_flushes_doorbell_at_four_passes_and_arms_ta_wave_wait(){
-        // Heavy renders fill TA_WAVE_PASSES (4) and ring FS+TA immediately; pass 5 pauses.
-        let vm1=mk_vm(1);
-        let mut jobs:Vec<Arc<Job>>=(1..=5).map(|id|job_on_vm_mode(id,vm1.clone(),true,true,0,Ok(()))).collect();
-        jobs.push(job_on_vm(6,vm1.clone(),false,0,Ok(())));
-        let stages=vec![(Ok(()),true);5];
-        let mut f=firmware(jobs,stages);
-        f.allow_behind=true;
-        let mut done=vec![];
-        assert_eq!(f.publish_checked(&mut done),Ok(()));
-        assert_eq!(f.attempted,[1,2,3,4,6]);
-        assert_eq!(f.session.rings,[Channel::Fs,Channel::Ta,Channel::Compute]);
-        assert!(f.engine.ta_wave_wait);
-        assert!(!f.engine.slot_wait);
-        assert_eq!(f.engine.pending.len(),1);
-
-        // Light renders fill TA_WAVE_PASSES_LIGHT (8) and ring FS+TA immediately; pass 9 pauses.
-        let mut light_jobs:Vec<Arc<Job>>=(1..=9).map(|id|job_on_vm_mode(id,vm1.clone(),true,false,0,Ok(()))).collect();
-        light_jobs.push(job_on_vm(10,vm1,false,0,Ok(())));
-        let mut fl=firmware(light_jobs,vec![(Ok(()),true);9]);
-        fl.allow_behind=true;
-        assert_eq!(fl.publish_checked(&mut done),Ok(()));
-        assert_eq!(fl.attempted,[1,2,3,4,5,6,7,8,10]);
-        assert_eq!(fl.session.rings,[Channel::Fs,Channel::Ta,Channel::Compute]);
-        assert!(fl.engine.ta_wave_wait);
-        assert!(!fl.engine.slot_wait);
-        assert_eq!(fl.engine.pending.len(),1);
-    }
-    #[test]fn publish_checked_d64_blocked_single_queue_hoists_ta_pending_and_skips_same_queue_in_o1(){
-        let vm1=mk_vm(1);
-        let q1=Queue::new(0,0);
-        let mk=|id:u32|Arc::new(Job{
-            id,vm:vm1.clone(),queue:q1.clone(),
-            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
-            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+    #[test]
+    fn shared_compute_uma_conflict_serializes_cross_vm_slot_only() {
+        let vm_a = Arc::new(Vm { id: 1, status: Status(AtomicU32::new(0)), slot: 1, msaa: AtomicBool::new(false) });
+        let vm_b = Arc::new(Vm { id: 2, status: Status(AtomicU32::new(0)), slot: 2, msaa: AtomicBool::new(false) });
+        let qa = Queue::new(1, 0);
+        let ja = Arc::new(Job {
+            id: 1, vm: vm_a.clone(), queue: qa,
+            progress: Progress { sent: AtomicU32::new(0), count: 1, pending: AtomicBool::new(true) },
+            commands: vec![Command::Compute(ComputeCommand { query_access: false, rt: false })],
+            dependency: Ok(()), terminal_marked: AtomicBool::new(false), resources: Resources,
         });
-        let pending:Vec<Arc<Job>>=(9..=68).map(mk).collect();
-        let mut f=firmware(pending,vec![]);
-        for id in 1..=8 {
-            let mut fl=Flight::new(mk(id));
-            fl.renders=1;
-            f.engine.flights.push(fl);
-        }
-        f.allow_behind=true;
-        let mut done=vec![];
-        assert_eq!(f.publish_checked(&mut done),Ok(()));
-        assert!(f.attempted.is_empty());
-        assert!(f.engine.ta_wave_wait);
-        assert_eq!(f.engine.pending.len(),60);
-        // Hoisted ta_pending + O(1) same-queue skip reads TA stamp at most once across 60 jobs.
-        assert_eq!(f.ta_pending_calls.get(),1);
-    }
-    #[test]fn same_queue_independent_compute_bypasses_ta_wave_paused_render_only(){
-        let vm1=mk_vm(1);
-        let q1=Queue::new(0,0);
-        let mk=|id:u32,render:bool,query_access:bool,dep:Result|Arc::new(Job{
-            id,vm:vm1.clone(),queue:q1.clone(),
-            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_HEAVY)}else{Command::Compute(ComputeCommand{query_access,rt:false})}],
-            dependency:dep,terminal_marked:AtomicBool::new(false),resources:Resources,
-        });
-        // Seed 4 active heavy TA passes so TA wave pacing is active.
-        let mut active_flights=Vec::new();
-        for id in 1..=4 {
-            let mut fl=Flight::new(mk(id,true,false,Ok(())));
-            fl.renders=1;
-            fl.heavy_render=true;
-            active_flights.push(fl);
-        }
-        // On q1: render 9 is TA-wave paused; independent !query_access compute 10 bypasses it.
-        let r9=mk(9,true,false,Ok(()));
-        let c10=mk(10,false,false,Ok(()));
-        let mut f=firmware(vec![r9,c10],vec![(Ok(()),true)]);
-        f.engine.flights=active_flights;
-        f.allow_behind=true;
-        let mut done=vec![];
-        assert_eq!(f.publish_checked(&mut done),Ok(()));
-        assert_eq!(f.attempted,[10]);
-        assert_eq!(f.engine.pending.len(),1);
-        assert!(f.engine.ta_wave_wait);
-
-        // query_access compute on the same queue must NOT bypass TA-wave-paused render.
-        let mut f_q=firmware(vec![mk(11,true,false,Ok(())),mk(12,false,true,Ok(()))],vec![]);
-        for id in 1..=4 {
-            let mut fl=Flight::new(mk(id,true,false,Ok(())));
-            fl.renders=1;
-            f_q.engine.flights.push(fl);
-        }
-        f_q.allow_behind=true;
-        assert_eq!(f_q.publish_checked(&mut done),Ok(()));
-        assert!(f_q.attempted.is_empty());
-
-        // Dependent compute (dependency Err(EAGAIN)) must NOT bypass TA-wave-paused render.
-        let mut f_dep=firmware(vec![mk(13,true,false,Ok(())),mk(14,false,false,Err(EAGAIN))],vec![]);
-        for id in 1..=4 {
-            let mut fl=Flight::new(mk(id,true,false,Ok(())));
-            fl.renders=1;
-            f_dep.engine.flights.push(fl);
-        }
-        f_dep.allow_behind=true;
-        assert_eq!(f_dep.publish_checked(&mut done),Ok(()));
-        assert!(f_dep.attempted.is_empty());
-
-        // Later compute must NEVER jump an earlier pending compute on the same queue.
-        let mut f_cc=firmware(
-            vec![mk(15,true,false,Ok(())),mk(16,false,true,Ok(())),mk(17,false,false,Ok(()))],
-            vec![],
-        );
-        for id in 1..=4 {
-            let mut fl=Flight::new(mk(id,true,false,Ok(())));
-            fl.renders=1;
-            f_cc.engine.flights.push(fl);
-        }
-        f_cc.allow_behind=true;
-        f_cc.block_compute_behind=false;
-        // Job 16 is query_access (cannot bypass render 15); job 17 sits behind compute 16 so it must also wait.
-        assert_eq!(f_cc.publish_checked(&mut done),Ok(()));
-        assert!(f_cc.attempted.is_empty());
+        let mut fl = Flight::new(ja);
+        fl.computes = 1;
+        fl.compute_uma_mask = 1u32 << 5;
+        assert!(!compute_uma_conflict(&fl, &vm_a, 1u32 << 5));
+        assert!(!compute_uma_conflict(&fl, &vm_b, 1u32 << 6));
+        assert!(compute_uma_conflict(&fl, &vm_b, 1u32 << 5));
     }
 
 }
@@ -843,11 +743,13 @@ impl QueueBehindStamp{
 struct QueueBehindRenderGraph{fw_stamp:[QueueBehindStamp;2]}
 struct QueueBehindGraph{render:QueueBehindRenderGraph}
 impl QueueBehindGraph{fn new()->Self{Self{render:QueueBehindRenderGraph{fw_stamp:[QueueBehindStamp::new(0),QueueBehindStamp::new(0)]}}}}
-struct QueueBehindFlight{job:Arc<QueueBehindJob>,group:Vec<Arc<QueueBehindJob>>,first:usize,count:usize,computes:u32,renders:u32,compute_pipe:u8,rt_compute:bool,heavy_render:bool,published_ns:u64,target:u32,cstamp:[u32;16],r_ta_stamp:[u32;16],r_fs_stamp:[u32;16],fs_target:u32,initbm:bool,has_timestamps:bool,doomed:bool,recovery_suspect:bool}
-struct QueueBehindEngine{ordinal:u64,draw:u64,ta_target:u32,next_compute_pipe:u8,flights:Vec<QueueBehindFlight>}
-struct QueueBehindSlots{compute_exhausted:bool,render_exhausted:bool,compute_available:bool,pass_available:bool}
+struct QueueBehindFlight{job:Arc<QueueBehindJob>,group:Vec<Arc<QueueBehindJob>>,first:usize,count:usize,computes:u32,renders:u32,compute_pipe:u8,rt_compute:bool,compute_uma_mask:u32,published_ns:u64,target:u32,cstamp:[u32;16],r_ta_stamp:[u32;16],r_fs_stamp:[u32;16],fs_target:u32,initbm:bool,has_timestamps:bool,doomed:bool,recovery_suspect:bool}
+struct QueueBehindEngine{ordinal:u64,draw:u64,ta_target:u32,next_compute_pipe:u8,pipe_last_vm:[Option<u64>;hw::sizes::COMPUTE_PIPES],pipe_last_used:[u64;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:u32,flights:Vec<QueueBehindFlight>}
+struct QueueBehindSlots{compute_exhausted:bool,render_exhausted:bool,compute_available:bool,pass_available:bool,quarantined_uma_mask:u32}
 impl QueueBehindSlots{
     fn compute_exhausted(&self)->bool{self.compute_exhausted}
+    fn compute_exhausted_in_mask(&self,mask:u32)->bool{self.compute_exhausted||mask==0}
+    fn compute_uma_quarantined(&self,mask:u32)->bool{(self.quarantined_uma_mask&mask)!=0}
     fn render_exhausted(&self)->bool{self.render_exhausted}
     fn compute_available(&self,_n:usize)->bool{self.compute_available}
     fn compute_available_in_mask(&self,_mask:u32)->bool{self.compute_available}
@@ -902,28 +804,30 @@ mod queue_behind_scope {
     __RENDER_BARRIER_PLAN__
     __PLAN_RENDER_BARRIERS__
     __SCS_COMPUTE_CONFLICT__
+    __COMPUTE_UMA_CONFLICT__
+    __MSAA_RENDER_CONFLICT__
     impl QueueBehindHost {
         __NEEDS_ENGINE_DRAIN__
         __RENDER_CAN_PIPELINE__
         __BLOCKED_ON_SLOT_HEADROOM__
-        __TA_PENDING_PASSES__
-        __TA_WAVE_CAP_FOR__
         __CAN_QUEUE_BEHIND__
-        __CAN_QUEUE_BEHIND_WITH_TA__
+        __MSAA_MEMBER_ALLOWED__
         __WAIT_STAMP_FOR_WITH__
         __WAIT_STAMP_FOR__
         __CROSS_ENGINE_WAIT__
         __WAIT_COMPUTE_STAMPS_FOR__
         __COMPUTE_QUEUE_IS_HEAVY__
+        __COMPUTE_HANDOFF_PIPE__
+        __HAS_COMPUTE_PIPE_FOR_VM__
         __CHOOSE_COMPUTE_PIPE__
     }
     #[test]fn timed_compute_queues_behind_same_vm_and_coexists_with_render(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
-        let vm2=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:2});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:true,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:true,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -933,14 +837,14 @@ mod queue_behind_scope {
         let j_render=mk(4,vm1.clone(),q1.clone(),true);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{job:j1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{job:j1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert!(p.can_queue_behind(&j2));
-        // Cross-VM compute drains behind another VM's compute as behind its render.
-        assert!(!p.can_queue_behind(&j_other_vm));
-        assert!(p.needs_engine_drain(&j_other_vm));
+        // Cross-VM non-SCS compute queues on a disjoint compute pipe without draining.
+        assert!(p.can_queue_behind(&j_other_vm));
+        assert!(!p.needs_engine_drain(&j_other_vm));
         assert!(p.can_queue_behind(&j_render));
         p.engine.flights[0].doomed=true;
         assert!(!p.can_queue_behind(&j2));
@@ -960,12 +864,62 @@ mod queue_behind_scope {
         p.slots.compute_available=false;
         assert!(!p.can_queue_behind(&j2));
     }
+    #[test]fn cross_vm_compute_uma_conflict_and_quarantine_gate_can_queue_behind(){
+        let vm_a=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm_b=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
+        let q_a=Queue::new(0,0);
+        let q_b=Queue::new(0,0);
+        let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,uma_slot:u32|Arc::new(QueueBehindJob{
+            id,vm,queue,
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            order:Order{engine:command::COMPUTE,sequence:u64::from(id),wait_through:[None,None]},
+            extra_orders:vec![],dependency:Ok(()),
+            resources:Resources{uma_mask:1u32<<uma_slot},fw_waits:vec![],
+        });
+        let a_active=mk(1,vm_a.clone(),q_a.clone(),5);
+        let a_next=mk(2,vm_a.clone(),q_a,5);
+        let b_same=mk(3,vm_b.clone(),q_b.clone(),5);
+        let b_disjoint=mk(4,vm_b,q_b,6);
+        let mut p=QueueBehindHost{
+            graph:QueueBehindGraph::new(),
+            engine:QueueBehindEngine{
+                ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,
+                pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],
+                pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],
+                handoff_avoid_pipes:0,
+                flights:vec![QueueBehindFlight{
+                    job:a_active,group:vec![],first:0,count:1,computes:1,renders:0,
+                    compute_pipe:0,rt_compute:false,compute_uma_mask:1u32<<5,
+                    published_ns:0,target:0x100,cstamp:[0x100;16],
+                    r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,
+                    has_timestamps:false,doomed:false,recovery_suspect:false,
+                }],
+            },
+            slots:QueueBehindSlots{
+                compute_exhausted:false,render_exhausted:false,
+                compute_available:true,pass_available:true,quarantined_uma_mask:0,
+            },
+            pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
+        };
+        // Same VM shares its own UMA slot across pipes; disjoint cross-VM slot overlaps.
+        assert!(p.can_queue_behind(&a_next));
+        assert!(!p.needs_engine_drain(&a_next));
+        assert!(p.can_queue_behind(&b_disjoint));
+        assert!(!p.needs_engine_drain(&b_disjoint));
+        // Cross-VM compute sharing the same hardware UMA slot must serialize via drain.
+        assert!(!p.can_queue_behind(&b_same));
+        assert!(p.needs_engine_drain(&b_same));
+        // Quarantining slot 6 blocks b_disjoint from queueing behind.
+        p.slots.quarantined_uma_mask=1u32<<6;
+        assert!(!p.can_queue_behind(&b_disjoint));
+    }
     #[test]fn scs_compute_shares_the_compute_engine_only_with_scs_compute_of_its_vm(){
         // gpubench compute.long: a ray-query lane (vm1) beside a long-ALU lane (vm2). The
         // ray-query dispatch was reported complete with its results unwritten whenever the
         // other lane's compute ran with it, and its stores then faulted in its closed VM.
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
-        let vm2=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:2});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let q2=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,rt:bool|Arc::new(QueueBehindJob{
@@ -974,7 +928,7 @@ mod queue_behind_scope {
             order:Order{engine:command::COMPUTE,sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
-        let flight=|job:Arc<QueueBehindJob>,rt_compute:bool,compute_pipe:u8|QueueBehindFlight{job,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe,rt_compute,heavy_render:false,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false};
+        let flight=|job:Arc<QueueBehindJob>,rt_compute:bool,compute_pipe:u8|QueueBehindFlight{job,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe,rt_compute,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false};
         let rq=mk(1,vm1.clone(),q1.clone(),true);
         let rq_next=mk(2,vm1.clone(),q1.clone(),true);
         let rq_post=mk(3,vm1.clone(),q1.clone(),false);
@@ -982,8 +936,8 @@ mod queue_behind_scope {
         let rq_vm2=mk(5,vm2.clone(),q2.clone(),true);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![flight(rq.clone(),true,0)]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![flight(rq.clone(),true,0)]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Behind an SCS flight only SCS compute of its own VM queues, so one ray-query
@@ -994,14 +948,14 @@ mod queue_behind_scope {
             assert!(!p.can_queue_behind(j));
             assert!(p.needs_engine_drain(j));
         }
-        // SCS compute does not start beside non-SCS compute on either pipe, and no compute
-        // starts beside another VM's compute.
+        // SCS compute does not start beside non-SCS compute on any pipe; non-SCS cross-VM
+        // compute runs concurrently on disjoint compute pipes without draining.
         for pipe in [0u8,1] {
             p.engine.flights=vec![flight(alu.clone(),false,pipe)];
             assert!(!p.can_queue_behind(&rq));
             assert!(p.needs_engine_drain(&rq));
-            assert!(!p.can_queue_behind(&rq_post));
-            assert!(p.needs_engine_drain(&rq_post));
+            assert!(p.can_queue_behind(&rq_post));
+            assert!(!p.needs_engine_drain(&rq_post));
             p.engine.flights=vec![flight(rq_post.clone(),false,pipe)];
             assert!(!p.can_queue_behind(&rq));
             assert!(p.needs_engine_drain(&rq));
@@ -1017,11 +971,11 @@ mod queue_behind_scope {
         p.engine.flights=vec![flight(rq_post.clone(),false,0)];
         assert!(p.can_queue_behind(&rq_post));
         assert!(!p.needs_engine_drain(&rq_post));
-        assert!(!p.can_queue_behind(&alu));
-        assert!(p.needs_engine_drain(&alu));
+        assert!(p.can_queue_behind(&alu));
+        assert!(!p.needs_engine_drain(&alu));
     }
     #[test]fn compute_query_access_waits_for_timed_predecessor_unless_no_query_access(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let q2=Queue::new(0,0);
         let mk=|id:u32,queue:Arc<Queue>,query_access:bool,wait_vdm:Option<u64>,wait_cdm:Option<u64>|Arc::new(QueueBehindJob{
@@ -1038,8 +992,8 @@ mod queue_behind_scope {
         let other_queue=mk(2,q2.clone(),true,None,Some(1));
         let p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{job:timed,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{job:timed,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert!(!p.can_queue_behind(&query_copy));
@@ -1050,14 +1004,14 @@ mod queue_behind_scope {
         let timed_render=Arc::new(QueueBehindJob{
             id:1,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:1,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
         let pr=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{job:timed_render,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{job:timed_render,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false}]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert!(!pr.can_queue_behind(&mk(2,q1.clone(),true,Some(1),None)));
@@ -1065,12 +1019,12 @@ mod queue_behind_scope {
         assert!(pr.can_queue_behind(&mk(2,q1.clone(),true,None,None)));
     }
     #[test]fn render_queues_behind_same_vm_and_coexists_with_compute_while_blocking_initbm(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
-        let vm2=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:2});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue:q1.clone(),progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:true,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:true,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1080,8 +1034,8 @@ mod queue_behind_scope {
         let c1=mk(4,vm1.clone(),false);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false}]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert!(p.can_queue_behind(&r2));
@@ -1109,13 +1063,13 @@ mod queue_behind_scope {
         assert!(!p.can_queue_behind(&c1));
     }
     #[test]fn cross_vm_render_compute_overlap_matrix(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
-        let vm2=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:2});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let q2=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1124,14 +1078,14 @@ mod queue_behind_scope {
         let vm2_r=mk(3,vm2.clone(),q2.clone(),true);
         let vm2_c=mk(4,vm2.clone(),q2.clone(),false);
         let mk_flight=|job:Arc<QueueBehindJob>,c:u32,r:u32|QueueBehindFlight{
-            job,group:vec![],first:0,count:1,computes:c,renders:r,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,
+            job,group:vec![],first:0,count:1,computes:c,renders:r,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,
             target:if c!=0{0x100}else{0},cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},
             fs_target:if r!=0{0x200}else{0},initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
         };
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![mk_flight(vm1_r.clone(),0,1)]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![mk_flight(vm1_r.clone(),0,1)]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Active VM1 Render: same-VM R & C allowed; cross-VM R allowed; cross-VM C blocked + drains.
@@ -1139,25 +1093,100 @@ mod queue_behind_scope {
         assert!(p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
         assert!(p.can_queue_behind(&vm2_r) && !p.needs_engine_drain(&vm2_r));
         assert!(!p.can_queue_behind(&vm2_c) && p.needs_engine_drain(&vm2_c));
-        // Active VM1 Compute: same-VM R & C allowed; cross-VM C and R blocked + drain.
+        // Active VM1 Compute: same-VM R & C allowed; cross-VM non-SCS C allowed on a disjoint
+        // pipe; cross-VM R blocked + drains.
         p.engine.flights=vec![mk_flight(vm1_c.clone(),1,0)];
         assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
         assert!(p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
-        assert!(!p.can_queue_behind(&vm2_c) && p.needs_engine_drain(&vm2_c));
+        assert!(p.can_queue_behind(&vm2_c) && !p.needs_engine_drain(&vm2_c));
         assert!(!p.can_queue_behind(&vm2_r) && p.needs_engine_drain(&vm2_r));
         // Mixed active VM1 Render + VM1 Compute: both cross-VM R and cross-VM C blocked + drain.
         p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1),mk_flight(vm1_c.clone(),1,0)];
         assert!(!p.can_queue_behind(&vm2_r) && p.needs_engine_drain(&vm2_r));
         assert!(!p.can_queue_behind(&vm2_c) && p.needs_engine_drain(&vm2_c));
+        // Once a VM renders multisampled, none of its renders shares the TA/FS queues with
+        // another VM's render, in either order; its own renders still queue behind each other.
+        let mk_msaa=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>|Arc::new(QueueBehindJob{
+            id,vm,queue,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Render(R_MSAA)],
+            order:Order{engine:command::RENDER,sequence:u64::from(id),wait_through:[None,None]},
+            extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
+        });
+        let vm2_ms=mk_msaa(6,vm2.clone(),q2.clone());
+        // Neither VM has rendered multisampled: only a multisampled render is held.
+        p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1)];
+        assert!(p.can_queue_behind(&vm2_r) && !p.needs_engine_drain(&vm2_r));
+        assert!(!p.can_queue_behind(&vm2_ms) && p.needs_engine_drain(&vm2_ms));
+        // VM1 has rendered multisampled: VM2's single-sampled render is held behind any VM1
+        // render flight, VM1's own renders are not.
+        vm1.note_msaa_render();
+        let vm1_ms=mk_msaa(5,vm1.clone(),q1.clone());
+        assert!(p.can_queue_behind(&vm1_r) && !p.needs_engine_drain(&vm1_r));
+        assert!(p.can_queue_behind(&vm1_ms) && !p.needs_engine_drain(&vm1_ms));
+        assert!(!p.can_queue_behind(&vm2_r) && p.needs_engine_drain(&vm2_r));
+        assert!(!p.can_queue_behind(&vm2_ms) && p.needs_engine_drain(&vm2_ms));
+        // ...and VM1's single-sampled render is held behind any VM2 render flight.
+        p.engine.flights=vec![mk_flight(vm2_r.clone(),0,1)];
+        assert!(!p.can_queue_behind(&vm1_r) && p.needs_engine_drain(&vm1_r));
+        assert!(p.can_queue_behind(&vm2_r) && !p.needs_engine_drain(&vm2_r));
+        // Compute flights carry no render: the existing cross-VM compute rule applies.
+        p.engine.flights=vec![mk_flight(vm2_c.clone(),1,0)];
+        assert!(!p.can_queue_behind(&vm1_ms) && p.needs_engine_drain(&vm1_ms));
+        assert!(p.can_queue_behind(&vm2_r) && !p.needs_engine_drain(&vm2_r));
+        assert!(p.msaa_member_allowed(&vm1,&R_MSAA));
+    }
+    #[test]fn render_fold_members_obey_cross_vm_msaa_rule(){
+        // The same-submit fold and the cross-job horizon fold ask msaa_member_allowed() for
+        // every candidate member (source-order asserts above): a single-sampled lead of an
+        // unmarked VM may be admitted beside another VM's render, but a multisampled member
+        // after it splits the same-submit fold and declines the horizon fold.
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
+        let q2=Queue::new(0,0);
+        let lead=Arc::new(QueueBehindJob{
+            id:1,vm:vm1.clone(),queue:Queue::new(0,0),progress:Progress{sent:AtomicU32::new(0),count:2,pending:AtomicBool::new(true)},
+            commands:vec![Command::Render(R_LIGHT),Command::Render(R_MSAA)],
+            order:Order{engine:command::RENDER,sequence:1,wait_through:[None,None]},
+            extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
+        });
+        let other=Arc::new(QueueBehindJob{
+            id:2,vm:vm2.clone(),queue:q2,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![Command::Render(R_LIGHT)],
+            order:Order{engine:command::RENDER,sequence:2,wait_through:[None,None]},
+            extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
+        });
+        let in_flight=QueueBehindFlight{
+            job:other,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,
+            target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},
+            fs_target:0x200,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
+        };
+        let mut p=QueueBehindHost{
+            graph:QueueBehindGraph::new(),
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![in_flight]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
+            pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
+        };
+        // The lead (command 0) is admitted; the multisampled member (command 1) is refused.
+        assert!(p.can_queue_behind(&lead) && !p.needs_engine_drain(&lead));
+        assert!(p.msaa_member_allowed(&vm1,&R_LIGHT));
+        assert!(!p.msaa_member_allowed(&vm1,&R_MSAA));
+        // Once VM2 is marked, no member of VM1 may join beside it.
+        vm2.note_msaa_render();
+        assert!(!p.msaa_member_allowed(&vm1,&R_LIGHT));
+        assert!(!p.can_queue_behind(&lead) && p.needs_engine_drain(&lead));
+        // With nothing of another VM in flight every member may join.
+        p.engine.flights.clear();
+        assert!(p.msaa_member_allowed(&vm1,&R_MSAA));
+        assert!(!vm1.renders_msaa());
     }
     #[test]fn cross_engine_wait_resolves_barriers_and_skips_no_barrier_or_retired(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let q2=Queue::new(0,0);
         let mk=|id:u32,queue:Arc<Queue>,render:bool,seq:u64,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:seq,wait_through:wait},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1168,11 +1197,11 @@ mod queue_behind_scope {
         let c_other_q=mk(5,q2.clone(),false,1,[None,None]);
         let p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![
-                QueueBehindFlight{job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x500;a},fs_target:0x500,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
-                QueueBehindFlight{job:c1.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x700,cstamp:{let mut a=[0;16];a[0]=0x700;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![
+                QueueBehindFlight{job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x500;a},fs_target:0x500,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
+                QueueBehindFlight{job:c1.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x700,cstamp:{let mut a=[0;16];a[0]=0x700;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
             ]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Same-queue FS -> CDM barrier resolves render's fs_target; CDM -> TA resolves compute's target.
@@ -1205,10 +1234,10 @@ mod queue_behind_scope {
         cstamp[0]=0x100;cstamp[1]=0x200;cstamp[2]=0x300;
         let pm=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:3,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![
-                QueueBehindFlight{job:multi_c,group:vec![],first:0,count:3,computes:3,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x300,cstamp,r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
+            engine:QueueBehindEngine{ordinal:3,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![
+                QueueBehindFlight{job:multi_c,group:vec![],first:0,count:3,computes:3,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x300,cstamp,r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false},
             ]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert_eq!(pm.cross_engine_wait(&r_wait_c2,0,command::COMPUTE),Ok(Some(WaitTarget{stamp:0x200,initbm:false})));
@@ -1224,12 +1253,12 @@ mod queue_behind_scope {
         assert_eq!(cross_engine_barrier_type(true, true), BarrierType::Hold);
 
         // Verify wait_stamp_for_with / cross_engine_wait propagate producer flight.initbm.
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let mk=|id:u32,render:bool,seq:u64,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:seq,wait_through:wait},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1238,12 +1267,12 @@ mod queue_behind_scope {
         let r_after_r=mk(3,true,2,[Some(1),None]);
         let host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{
-                job:r_initbm,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{
+                job:r_initbm,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,
                 cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x900;a},fs_target:0x900,
                 initbm:true,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         let fs2c = host.cross_engine_wait(&c_after_r, 0, command::RENDER).unwrap().unwrap();
@@ -1265,7 +1294,7 @@ mod queue_behind_scope {
         assert_eq!(fw2.session.transports.load(Ordering::Relaxed),1);
     }
     #[test]fn multi_queue_concurrent_compute_and_render_on_same_vm(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q_comp=Queue::new(0,2);
         let q_rend=Queue::new(0,2);
         let c_job=Arc::new(QueueBehindJob{
@@ -1278,17 +1307,17 @@ mod queue_behind_scope {
         let r_job=Arc::new(QueueBehindJob{
             id:2,vm:vm1.clone(),queue:q_rend.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:1,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:0,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{
-                job:c_job.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
+            engine:QueueBehindEngine{ordinal:1,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{
+                job:c_job.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Queue 1 render queues directly behind Queue 0 compute on the same VM with no cross-engine barrier.
@@ -1296,19 +1325,19 @@ mod queue_behind_scope {
         assert_eq!(p.cross_engine_wait(&r_job,0,command::COMPUTE),Ok(None));
         // Symmetrically, Queue 0 compute queues directly behind Queue 1 render on the same VM.
         p.engine.flights[0]=QueueBehindFlight{
-            job:r_job,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,
+            job:r_job,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,
             initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
         };
         assert!(p.can_queue_behind(&c_job));
         assert_eq!(p.cross_engine_wait(&c_job,0,command::RENDER),Ok(None));
     }
     #[test]fn cross_engine_wait_and_compute_flight_cap_account_for_batched_horizon_members(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,2);
         let mk=|id:u32,render:bool,seq:u64,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:seq,wait_through:wait},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1322,11 +1351,11 @@ mod queue_behind_scope {
         cstamp[0]=0x100;cstamp[1]=0x200;cstamp[2]=0x300;
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:3,draw:0,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{
-                job:c1,group:vec![c2,c3],first:0,count:1,computes:3,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x300,cstamp,r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
+            engine:QueueBehindEngine{ordinal:3,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{
+                job:c1,group:vec![c2,c3],first:0,count:1,computes:3,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x300,cstamp,r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert_eq!(p.cross_engine_wait(&r_wait_c2,0,command::COMPUTE),Ok(Some(WaitTarget{stamp:0x200,initbm:false})));
@@ -1337,12 +1366,12 @@ mod queue_behind_scope {
         assert!(!p.can_queue_behind(&c4));
     }
     #[test]fn multi_pass_render_flight_wait_stamp_and_render_cap(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,2);
         let multi=Arc::new(QueueBehindJob{
             id:1,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:3,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT),Command::Render(R_LIGHT),Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false }),Command::Render(RenderCommand { msaa: false }),Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:1,wait_through:[None,None]},
             extra_orders:vec![
                 Order{engine:command::RENDER,sequence:1,wait_through:[None,None]},
@@ -1354,7 +1383,7 @@ mod queue_behind_scope {
         let next_r=Arc::new(QueueBehindJob{
             id:2,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:4,wait_through:[Some(3),None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1362,11 +1391,11 @@ mod queue_behind_scope {
         r_fs[0]=0x100;r_fs[1]=0x200;r_fs[2]=0x300;
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:0,draw:3,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{
-                job:multi.clone(),group:vec![],first:0,count:3,computes:0,renders:3,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:r_fs,fs_target:0x300,
+            engine:QueueBehindEngine{ordinal:0,draw:3,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{
+                job:multi.clone(),group:vec![],first:0,count:3,computes:0,renders:3,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:r_fs,fs_target:0x300,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Lookup into published multi-pass render flight resolves interior and tail passes.
@@ -1378,7 +1407,7 @@ mod queue_behind_scope {
         let mut cur_fs=[0u32;16];
         cur_fs[0]=0x400;
         let cur=QueueBehindFlight{
-            job:next_r.clone(),group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:cur_fs,fs_target:0x400,
+            job:next_r.clone(),group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:cur_fs,fs_target:0x400,
             initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
         };
         assert_eq!(p.wait_stamp_for_with(&next_r,command::RENDER,Some(4),Some(&cur)),Ok(Some(WaitTarget{stamp:0x400,initbm:false})));
@@ -1386,21 +1415,21 @@ mod queue_behind_scope {
         let r_fold_a=Arc::new(QueueBehindJob{
             id:10,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:5,wait_through:[Some(4),None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
         let r_fold_b=Arc::new(QueueBehindJob{
             id:11,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:6,wait_through:[Some(5),None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
         let mut grp_fs=[0u32;16];
         grp_fs[0]=0x400;grp_fs[1]=0x500;grp_fs[2]=0x600;
         let cur_grp=QueueBehindFlight{
-            job:next_r.clone(),group:vec![r_fold_a.clone(),r_fold_b.clone()],first:0,count:1,computes:0,renders:3,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:grp_fs,fs_target:0x600,
+            job:next_r.clone(),group:vec![r_fold_a.clone(),r_fold_b.clone()],first:0,count:1,computes:0,renders:3,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:grp_fs,fs_target:0x600,
             initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
         };
         assert_eq!(p.wait_stamp_for_with(&r_fold_b,command::RENDER,Some(4),Some(&cur_grp)),Ok(Some(WaitTarget{stamp:0x400,initbm:false})));
@@ -1414,71 +1443,52 @@ mod queue_behind_scope {
         p.engine.flights[0].renders=47;
         assert!(!p.can_queue_behind(&next_r));
     }
-    #[test]fn ta_pending_passes_paces_unfinished_ta_waves_without_throttling_finished_ta(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+    #[test]fn renders_queue_behind_unfinished_ta_passes_up_to_the_render_flight_bound(){
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,2);
-        let mk=|id:u32,heavy:bool|Arc::new(QueueBehindJob{
+        let mk=|id:u32|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(RenderCommand{heavy_ta:heavy})],
+            commands:vec![Command::Render(R_LIGHT)],
             order:Order{engine:command::RENDER,sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
-        let r_live=mk(1,false);
-        let next_light=mk(2,false);
-        let next_heavy=mk(3,true);
+        let r_live=mk(1);
+        let next_r=mk(2);
         let mut r_ta=[0u32;16];
-        for i in 0..8 {
+        for i in 0..16 {
             r_ta[i]=(i as u32 + 1)*0x100;
         }
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:0,draw:8,ta_target:0x800,next_compute_pipe:0,flights:vec![QueueBehindFlight{
-                job:r_live,group:vec![],first:0,count:8,computes:0,renders:3,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],
-                r_ta_stamp:r_ta,r_fs_stamp:r_ta,fs_target:0x800,
+            engine:QueueBehindEngine{ordinal:0,draw:16,ta_target:0x1000,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{
+                job:r_live,group:vec![],first:0,count:16,computes:0,renders:4,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],
+                r_ta_stamp:r_ta,r_fs_stamp:r_ta,fs_target:0x1000,
                 initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
             }]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
-        // Below TA_WAVE_PASSES (3 < 4): zero WC fw_stamp reads.
-        assert_eq!(p.ta_pending_passes(),3);
+        // No pass has finished TA (TA stamp 0). The M4 firmware starts a pass's TA only once the
+        // fragment stage of the pass before it has started, so these passes wait on FS, not on
+        // the tiler: a ready render keeps queueing behind them without reading the TA stamp.
+        for renders in [4u32,8,16,46] {
+            p.engine.flights[0].renders=renders;
+            assert!(p.can_queue_behind(&next_r),"{renders} unfinished TA passes");
+        }
         assert_eq!(p.graph.render.fw_stamp[0].reads.get(),0);
-        assert!(p.can_queue_behind(&next_light));
-        assert!(p.can_queue_behind(&next_heavy));
-        // 4 unfinished TA passes: heavy render pauses at 4, light render keeps pipelining up to 8.
-        p.engine.flights[0].renders=4;
-        assert_eq!(p.ta_pending_passes(),4);
-        assert!(p.graph.render.fw_stamp[0].reads.get()>0);
-        assert!(!p.can_queue_behind(&next_heavy));
-        assert!(p.can_queue_behind(&next_light));
-        // Heavy active flight also enforces conservative cap 4 on light followers.
-        p.engine.flights[0].heavy_render=true;
-        assert!(!p.can_queue_behind(&next_light));
-        p.engine.flights[0].heavy_render=false;
-        // 8 unfinished light TA passes pauses light renders until TA advances.
-        p.engine.flights[0].renders=8;
-        assert_eq!(p.ta_pending_passes(),8);
-        assert!(!p.can_queue_behind(&next_light));
-        // Once pass 0 finishes TA (obs=0x100) while FS is still running, ta_pending drops to 7.
-        p.graph.render.fw_stamp[0].val.set(0x100);
-        assert_eq!(p.ta_pending_passes(),7);
-        assert!(p.can_queue_behind(&next_light));
-        // Even with 16 active FS passes, finished TA (obs=0x800) leaves single-pass pipelining unthrottled.
-        p.graph.render.fw_stamp[0].val.set(0x800);
-        p.engine.flights[0].renders=16;
-        assert_eq!(p.ta_pending_passes(),0);
-        assert!(p.can_queue_behind(&next_light));
-        assert!(p.can_queue_behind(&next_heavy));
+        // The render flight bound still applies.
+        p.engine.flights[0].renders=47;
+        assert!(!p.can_queue_behind(&next_r));
     }
     #[test]fn slot_wait_arms_only_for_same_vm_slot_or_flight_headroom_blocks(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
-        let vm2=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:2});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,render:bool,dep:Result,query_access:bool,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm,queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(R_LIGHT)}else{Command::Compute(ComputeCommand{query_access,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand { msaa: false })}else{Command::Compute(ComputeCommand{query_access,rt:false})}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:wait},
             extra_orders:vec![],dependency:dep,resources:Resources,fw_waits:vec![],
         });
@@ -1489,12 +1499,12 @@ mod queue_behind_scope {
         let c_ts_wait=mk(5,vm1.clone(),false,Ok(()),true,[Some(1),None]);
         let mut p=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![QueueBehindFlight{
-                job:r_live,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,cstamp:[0;16],
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![QueueBehindFlight{
+                job:r_live,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,cstamp:[0;16],
                 r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x100;a},fs_target:0x100,
                 initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false,
             }]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Not blocked on slots when pass_available is true and render_flights has headroom.
@@ -1544,18 +1554,25 @@ mod queue_behind_scope {
     #[test]fn staged_render_barriers_split_ta_and_fs_compute_and_render_waits(){
         const FRAG: u32 = kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
         const STAGED: u32 = kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
-        const NO_C: [[Option<u32>; 2]; 2] = [[None; 2]; 2];
+        const NO_C1: [Option<u32>; sizes::COMPUTE_PIPES] = [None; sizes::COMPUTE_PIPES];
+        const NO_C: [[Option<u32>; sizes::COMPUTE_PIPES]; 2] = [NO_C1; 2];
+        let c8 = |a: Option<u32>, b: Option<u32>| -> [Option<u32>; sizes::COMPUTE_PIPES] {
+            let mut arr = [None; sizes::COMPUTE_PIPES];
+            arr[0] = a;
+            arr[1] = b;
+            arr
+        };
         // 1. Cold InitBM / empty render pipe (`class_behind = false`): zero render barriers,
         //    compute->FS-only wait routes directly to fs_compute_barrier.
         assert_eq!(
-            plan_render_barriers(STAGED, false, true, 0, None, None, [[None, None], [Some(0x700), None]], false),
+            plan_render_barriers(STAGED, false, true, 0, None, None, [NO_C1, c8(Some(0x700), None)], false),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
                 ta_fs_wait: None,
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [Some(0x700), None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: c8(Some(0x700), None),
             }
         );
         // 2. Independent multi-pass render (`fs_wait_render = None`, e.g. compress.bw array /
@@ -1570,8 +1587,8 @@ mod queue_behind_scope {
                     ta_prev_wait: true,
                     ta_fs_wait: None,
                     fs_render_wait: None,
-                    ta_compute_wait: [None, None],
-                    fs_compute_wait: [None, None],
+                    ta_compute_wait: NO_C1,
+                    fs_compute_wait: NO_C1,
                 }
             );
         }
@@ -1585,7 +1602,7 @@ mod queue_behind_scope {
                 0x200,
                 Some(0x200),
                 None,
-                [[Some(0x700), None], [Some(0x700), None]],
+                [c8(Some(0x700), None), c8(Some(0x700), None)],
                 false,
             ),
             RenderBarrierPlan {
@@ -1593,8 +1610,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: None,
                 fs_render_wait: Some(0x200),
-                ta_compute_wait: [Some(0x700), None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: c8(Some(0x700), None),
+                fs_compute_wait: NO_C1,
             }
         );
         // 4. Different compute targets on TA (0x600) vs FS (0x700) with no FS render dep:
@@ -1607,7 +1624,7 @@ mod queue_behind_scope {
                 0x200,
                 None,
                 None,
-                [[Some(0x600), None], [Some(0x700), None]],
+                [c8(Some(0x600), None), c8(Some(0x700), None)],
                 false,
             ),
             RenderBarrierPlan {
@@ -1615,8 +1632,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: None,
                 fs_render_wait: None,
-                ta_compute_wait: [Some(0x600), None],
-                fs_compute_wait: [Some(0x700), None],
+                ta_compute_wait: c8(Some(0x600), None),
+                fs_compute_wait: c8(Some(0x700), None),
             }
         );
         // 4b. Two-pipe compute waits deduplicate per pipe independently: pipe 0 shared by TA+FS
@@ -1629,7 +1646,7 @@ mod queue_behind_scope {
                 0x200,
                 None,
                 None,
-                [[Some(0x600), None], [Some(0x600), Some(0x700)]],
+                [c8(Some(0x600), None), c8(Some(0x600), Some(0x700))],
                 false,
             ),
             RenderBarrierPlan {
@@ -1637,8 +1654,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: None,
                 fs_render_wait: None,
-                ta_compute_wait: [Some(0x600), None],
-                fs_compute_wait: [None, Some(0x700)],
+                ta_compute_wait: c8(Some(0x600), None),
+                fs_compute_wait: c8(None, Some(0x700)),
             }
         );
         // 5. Staged render whose TA waits on an older in-flight FS (0x100 != prev_fs 0x200)
@@ -1659,8 +1676,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
                 fs_render_wait: Some(0x200),
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 6. Staged render where TA and FS wait on the same older in-flight FS (0x100):
@@ -1682,8 +1699,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 7. Staged render whose TA explicitly waits on the newest in-flight FS (0x200 == prev_fs):
@@ -1705,8 +1722,8 @@ mod queue_behind_scope {
                 ta_prev_wait: false,
                 ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 8. Dependent FRAGMENT_BARRIERS render (e.g. render.postfx): TA runs early with
@@ -1719,7 +1736,7 @@ mod queue_behind_scope {
                 0x200,
                 Some(0x200),
                 None,
-                [[Some(0x700), None], [Some(0x700), None]],
+                [c8(Some(0x700), None), c8(Some(0x700), None)],
                 false,
             ),
             RenderBarrierPlan {
@@ -1727,8 +1744,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: None,
                 fs_render_wait: Some(0x200),
-                ta_compute_wait: [Some(0x700), None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: c8(Some(0x700), None),
+                fs_compute_wait: NO_C1,
             }
         );
         // 9. Legacy dependent render (flags = 0, fs_wait_render = Some(0x200)):
@@ -1740,8 +1757,8 @@ mod queue_behind_scope {
                 ta_prev_wait: false,
                 ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 10. Legacy dependent render waiting on an older FS (0x100 != prev_fs 0x200):
@@ -1753,8 +1770,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 11. Conservative `early_tiling = false` serializes TA behind prev_fs even when
@@ -1766,8 +1783,8 @@ mod queue_behind_scope {
                 ta_prev_wait: false,
                 ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 12. Cross-VM warm render behind another VM's render (`cross_vm_prev = true`, no
@@ -1781,8 +1798,8 @@ mod queue_behind_scope {
                     ta_prev_wait: true,
                     ta_fs_wait: None,
                     fs_render_wait: Some(0x200),
-                    ta_compute_wait: [None, None],
-                    fs_compute_wait: [None, None],
+                    ta_compute_wait: NO_C1,
+                    fs_compute_wait: NO_C1,
                 }
             );
         }
@@ -1796,8 +1813,8 @@ mod queue_behind_scope {
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
                 fs_render_wait: Some(0x200),
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
         // 14. Cross-VM with `early_tiling = false`: TA already waits on prev_fs, so fs_dep
@@ -1809,14 +1826,14 @@ mod queue_behind_scope {
                 ta_prev_wait: false,
                 ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
-                ta_compute_wait: [None, None],
-                fs_compute_wait: [None, None],
+                ta_compute_wait: NO_C1,
+                fs_compute_wait: NO_C1,
             }
         );
     }
     #[test]fn two_pipe_concurrent_compute_dispatch_and_fw_timestamp_safety(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
-        let vm2=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:2});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
+        let vm2=Arc::new(Vm{id:2,status:Status(AtomicU32::new(0)),slot:2,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,2);
         let q2=Queue::new(0,2);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,seq:u64|Arc::new(QueueBehindJob{
@@ -1832,14 +1849,15 @@ mod queue_behind_scope {
         let q3=Queue::new(0,2);
         let mut host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:0,draw:0,ta_target:0,next_compute_pipe:0,flights:vec![]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            engine:QueueBehindEngine{ordinal:0,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![]},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
-        // Empty engine uses next_compute_pipe (0).
-        assert_eq!(host.choose_compute_pipe(&q1, [None, None], (1u32 << 24) - 1, false, false), 0);
+        // Empty engine starts on pipe 0.
+        let no_w = [None; sizes::COMPUTE_PIPES];
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, false), Some(0));
         host.engine.flights.push(QueueBehindFlight{
-            job:c1.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:1_000_000,target:0x100,
+            job:c1.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:1_000_000,target:0x100,
             cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,
             has_timestamps:false,doomed:false,recovery_suspect:false,
         });
@@ -1860,41 +1878,98 @@ mod queue_behind_scope {
         q1.compute_ewma_us.store(0, Ordering::Relaxed);
         // Light single-queue barrier-free compute stays affine to its active pipe (pipe 0),
         // while heavy single-queue compute and a second independent queue balance onto idle pipe 1.
-        assert_eq!(host.choose_compute_pipe(&q1, [None, None], (1u32 << 24) - 1, false, false), 0);
-        assert_eq!(host.choose_compute_pipe(&q1, [None, None], (1u32 << 24) - 1, false, true), 1);
-        assert_eq!(host.choose_compute_pipe(&q2, [None, None], (1u32 << 24) - 1, false, false), 1);
-        // RT/SCS compute stays pinned to pipe 0 even for another queue or heavy compute.
-        assert_eq!(host.choose_compute_pipe(&q2, [None, None], (1u32 << 24) - 1, true, true), 0);
-        // A 2-unit base-only or SCS VM (bits < PIPE1_COMPUTE_START) stays pinned to pipe 0.
-        assert_eq!(host.choose_compute_pipe(&q2, [None, None], 0b11, false, true), 0);
-        assert_eq!(host.choose_compute_pipe(&q2, [None, None], 0b110, false, true), 0);
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, false), Some(0));
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, true), Some(1));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, (1u32 << 24) - 1, false, false), Some(1));
+        // Cross-VM compute leases its own disjoint pipe (never shares VM1's active pipe 0).
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, (1u32 << 24) - 1, false, false), Some(1));
+        // Base-only VM2 (only units 0..2, cannot use secondary pipes) waits when pipe 0 is busy by VM1.
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, 0b11, false, false), None);
+        assert!(!host.has_compute_pipe_for_vm(&vm2, 0b11, false));
+        // RT/SCS compute on same VM stays pinned to pipe 0; other VM RT returns None while pipe 0 busy.
+        assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, (1u32 << 24) - 1, true, true), Some(0));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, (1u32 << 24) - 1, true, true), None);
+        // A 2-unit base-only or SCS same-VM stays pinned to pipe 0.
+        assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, 0b11, false, true), Some(0));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, 0b110, false, true), Some(0));
         assert!(host.can_queue_behind(&c2));
-        // Add second concurrent flight on pipe 1 from q2: both pipes active,
-        // q1 stays affine to pipe 0, q2 stays affine to pipe 1, and a third queue q3
-        // tie-breaks by next_compute_pipe.
+        // Add second concurrent flight on pipe 1 from VM2 (q2): VM1 stays on pipe 0 (or expands to
+        // pipe 2 for heavy compute, capped at MAX_VM_COMPUTE_PIPES=2), VM2 stays on pipe 1.
         host.engine.flights.push(QueueBehindFlight{
-            job:c_vm2.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:1,rt_compute:false,heavy_render:false,published_ns:1_000_000,target:0x100,
+            job:c_vm2.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:1,rt_compute:false,compute_uma_mask:0,published_ns:1_000_000,target:0x100,
             cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,
             has_timestamps:false,doomed:false,recovery_suspect:false,
         });
-        assert_eq!(host.choose_compute_pipe(&q1, [None, None], (1u32 << 24) - 1, false, false), 0);
-        assert_eq!(host.choose_compute_pipe(&q2, [None, None], (1u32 << 24) - 1, false, false), 1);
-        host.engine.next_compute_pipe=1;
-        assert_eq!(host.choose_compute_pipe(&q3, [None, None], (1u32 << 24) - 1, false, false), 1);
-        assert_eq!(host.choose_compute_pipe(&q1, [None, None], (1u32 << 24) - 1, false, true), 1);
-        host.engine.next_compute_pipe=0;
-        assert_eq!(host.choose_compute_pipe(&q3, [None, None], (1u32 << 24) - 1, false, false), 0);
-        assert_eq!(host.choose_compute_pipe(&q1, [None, None], (1u32 << 24) - 1, false, true), 0);
-        // No compute queues beside another VM's compute flight, on either pipe.
-        assert!(!host.can_queue_behind(&c_vm2));
-        assert!(!host.can_queue_behind(&c2));
-        // Same-VM compute still pipelines without draining.
-        host.engine.flights.pop();
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, false), Some(0));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, (1u32 << 24) - 1, false, false), Some(1));
+        // Heavy VM1 picks idle pipe 2 (never VM2's active pipe 1).
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, true), Some(2));
+        assert_eq!(host.choose_compute_pipe(&q3, &vm1, no_w, (1u32 << 24) - 1, false, false), Some(2));
+        // Once VM1 has 2 active pipes (0 and 2), MAX_VM_COMPUTE_PIPES=2 keeps VM1 on {0, 2}.
+        host.engine.flights.push(QueueBehindFlight{
+            job:c2.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:2,rt_compute:false,compute_uma_mask:0,published_ns:1_000_000,target:0x100,
+            cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,
+            has_timestamps:false,doomed:false,recovery_suspect:false,
+        });
+        host.engine.next_compute_pipe = 2;
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, true), Some(2));
+        host.engine.next_compute_pipe = 0;
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, true), Some(0));
+        // Cross-VM non-SCS compute queues on disjoint pipes without draining.
+        assert!(host.can_queue_behind(&c_vm2));
         assert!(host.can_queue_behind(&c2));
+        // When all COMPUTE_PIPES are occupied by distinct VMs, a 9th VM has no free pipe.
+        host.engine.flights.clear();
+        for p in 0..sizes::COMPUTE_PIPES {
+            let vp = mk_vm((p + 10) as u32);
+            let qp = Queue::new(0, 2);
+            let jp = mk((p + 10) as u32, vp, qp, 1);
+            host.engine.flights.push(QueueBehindFlight{
+                job:jp,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:p as u8,rt_compute:false,compute_uma_mask:0,published_ns:1_000_000,target:0x100,
+                cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,
+                has_timestamps:false,doomed:false,recovery_suspect:false,
+            });
+        }
         assert!(!host.can_queue_behind(&c_vm2));
+        assert!(host.blocked_on_slot_headroom(&c_vm2));
+        assert!(!host.needs_engine_drain(&c_vm2));
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, (1u32 << 24) - 1, false, false), None);
+        // Starvation handoff: when all 8 pipes are occupied by other VMs, compute_handoff_pipe
+        // picks one compatible pipe (0) to drain so the remaining 7 pipes keep dispatching while
+        // pipe 0 drains for the waiting 9th VM.
+        assert_eq!(host.compute_handoff_pipe(&c_vm2), Some(0));
+        host.engine.handoff_avoid_pipes = 1u32 << 0;
+        let vm10 = host.engine.flights[0].job.vm.clone();
+        let q10 = host.engine.flights[0].job.queue.clone();
+        let vm11 = host.engine.flights[1].job.vm.clone();
+        let q11 = host.engine.flights[1].job.queue.clone();
+        // Pipe 0 incumbent stops refilling pipe 0 while pipe 1 incumbent keeps dispatching on pipe 1.
+        assert_eq!(host.choose_compute_pipe(&q10, &vm10, no_w, (1u32 << 24) - 1, false, false), None);
+        assert_eq!(host.choose_compute_pipe(&q11, &vm11, no_w, (1u32 << 24) - 1, false, false), Some(1));
+        // Base-only VM2 (only units 0..2, limited to pipe 0) waiting while extension VM1 refills
+        // pipe 0: avoiding pipe 0 moves VM1 onto pipe 1 while pipe 0 drains, then VM2 gets pipe 0!
+        host.engine.handoff_avoid_pipes = 0;
+        host.engine.flights.clear();
+        host.engine.flights.push(QueueBehindFlight{
+            job:c1.clone(),group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:1_000_000,target:0x100,
+            cstamp:[0x100;16],r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,initbm:false,
+            has_timestamps:false,doomed:false,recovery_suspect:false,
+        });
+        // Base-only mask 0b11 cannot use pipes 1..7, so VM2 has no pipe while VM1 holds pipe 0.
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, 0b11, false, false), None);
+        host.engine.handoff_avoid_pipes = 1u32 << 0;
+        // Extension VM1 continues dispatching on secondary pipe 1 instead of refilling pipe 0.
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, (1u32 << 24) - 1, false, false), Some(1));
+        // A base-only VM1 incumbent stops refilling pipe 0 so pipe 0 drains for handoff.
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, no_w, 0b11, false, false), None);
+        assert!(!host.has_compute_pipe_for_vm(&vm1, 0b11, false));
+        // Once pipe 0 drains (VM1 moved to pipe 1), clearing handoff_avoid_pipes gives VM2 pipe 0.
+        host.engine.flights[0].compute_pipe = 1;
+        host.engine.handoff_avoid_pipes = 0;
+        assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, 0b11, false, false), Some(0));
     }
     #[test]fn two_pipe_compute_barriers_reuse_single_pipe_and_serialize_across_both_pipes(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,2);
         let mk=|id:u32,seq:u64,wait_c:Option<u64>|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
@@ -1909,33 +1984,37 @@ mod queue_behind_scope {
         let c4=mk(4,4,Some(2));
         let mut host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:2,draw:0,ta_target:0,next_compute_pipe:0,flights:vec![
+            engine:QueueBehindEngine{ordinal:2,draw:0,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![
                 QueueBehindFlight{
-                    job:c1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x100,
+                    job:c1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,
                     cstamp:{let mut a=[0;16];a[0]=0x100;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                     initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
                 },
                 QueueBehindFlight{
-                    job:c2,group:vec![],first:0,count:1,computes:2,renders:0,compute_pipe:1,rt_compute:false,heavy_render:false,published_ns:0,target:0x200,
+                    job:c2,group:vec![],first:0,count:1,computes:2,renders:0,compute_pipe:1,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x200,
                     cstamp:{let mut a=[0;16];a[0]=0x200;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                     initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
                 },
             ]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
-        // Barrier-free compute resolves [None, None].
-        assert_eq!(host.wait_compute_stamps_for(&c3, None), Ok([None, None]));
-        // Waiting on seq 1 (pipe 0 only) returns [Some(0x100), None] and reuses pipe 0 (zero c2c barrier).
+        // Barrier-free compute resolves all None.
+        let mut exp1 = [None; sizes::COMPUTE_PIPES];
+        exp1[0] = Some(WaitTarget{stamp:0x100,initbm:false});
+        let mut exp2 = exp1;
+        exp2[1] = Some(WaitTarget{stamp:0x200,initbm:false});
+        assert_eq!(host.wait_compute_stamps_for(&c3, None), Ok([None; sizes::COMPUTE_PIPES]));
+        // Waiting on seq 1 (pipe 0 only) returns [Some(0x100), None..] and reuses pipe 0 (zero c2c barrier).
         let w1 = host.wait_compute_stamps_for(&c3, Some(1)).unwrap();
-        assert_eq!(w1, [Some(WaitTarget{stamp:0x100,initbm:false}), None]);
-        assert_eq!(host.choose_compute_pipe(&q1, w1, (1u32 << 24) - 1, false, true), 0);
+        assert_eq!(w1, exp1);
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, w1, (1u32 << 24) - 1, false, true), Some(0));
         // Waiting on seq 2 (both pipe 0 seq 1 and pipe 1 seq 2 <= 2) returns both stamps and
         // selects the least-loaded pipe (pipe 0 has 1 active vs pipe 1 has 2 -> picks pipe 0,
         // so prefix_compute emits one cross-pipe c2c barrier on pipe 1's 0x200).
         let w2 = host.wait_compute_stamps_for(&c4, Some(2)).unwrap();
-        assert_eq!(w2, [Some(WaitTarget{stamp:0x100,initbm:false}), Some(WaitTarget{stamp:0x200,initbm:false})]);
-        assert_eq!(host.choose_compute_pipe(&q1, w2, (1u32 << 24) - 1, false, false), 0);
+        assert_eq!(w2, exp2);
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, w2, (1u32 << 24) - 1, false, false), Some(0));
         // Unpublished seq 3 returns Err(EAGAIN).
         assert_eq!(host.wait_compute_stamps_for(&c4, Some(3)), Err(EAGAIN));
         // If seq 2 retired out-of-order on pipe 1 while seq 1 is still active on pipe 0,
@@ -1945,15 +2024,15 @@ mod queue_behind_scope {
         q1.compute_ooo.store(1u64 << 0, Ordering::Release);
         assert!(q1.is_compute_retired(2));
         let w2_ooo = host.wait_compute_stamps_for(&c4, Some(2)).unwrap();
-        assert_eq!(w2_ooo, [Some(WaitTarget{stamp:0x100,initbm:false}), None]);
-        assert_eq!(host.choose_compute_pipe(&q1, w2_ooo, (1u32 << 24) - 1, false, true), 0);
-        // Once contiguous completed[COMPUTE] reaches 2, wait_compute_stamps_for returns [None, None].
+        assert_eq!(w2_ooo, exp1);
+        assert_eq!(host.choose_compute_pipe(&q1, &vm1, w2_ooo, (1u32 << 24) - 1, false, true), Some(0));
+        // Once contiguous completed[COMPUTE] reaches 2, wait_compute_stamps_for returns all None.
         q1.completed[command::COMPUTE].store(2, Ordering::Release);
         q1.compute_ooo.store(0, Ordering::Release);
-        assert_eq!(host.wait_compute_stamps_for(&c4, Some(2)), Ok([None, None]));
+        assert_eq!(host.wait_compute_stamps_for(&c4, Some(2)), Ok([None; sizes::COMPUTE_PIPES]));
     }
     #[test]fn cross_queue_fw_waits_resolve_stamps_reuse_compute_pipe_and_guard_timestamps(){
-        let vm1=Arc::new(Vm{status:Status(AtomicU32::new(0)),slot:1});
+        let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1,msaa:AtomicBool::new(false)});
         let q1=Queue::new(0,2);
         let q2=Queue::new(0,2);
         let c1=Arc::new(QueueBehindJob{
@@ -1966,7 +2045,7 @@ mod queue_behind_scope {
         let r1=Arc::new(QueueBehindJob{
             id:2,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Render(R_LIGHT)],
+            commands:vec![Command::Render(RenderCommand { msaa: false })],
             order:Order{engine:command::RENDER,sequence:1,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1988,25 +2067,27 @@ mod queue_behind_scope {
         });
         let host=QueueBehindHost{
             graph:QueueBehindGraph::new(),
-            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,flights:vec![
+            engine:QueueBehindEngine{ordinal:1,draw:1,ta_target:0,next_compute_pipe:0,pipe_last_vm:[None;hw::sizes::COMPUTE_PIPES],pipe_last_used:[0;hw::sizes::COMPUTE_PIPES],handoff_avoid_pipes:0,flights:vec![
                 QueueBehindFlight{
-                    job:c1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0x100,
+                    job:c1,group:vec![],first:0,count:1,computes:1,renders:0,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0x100,
                     cstamp:{let mut a=[0;16];a[0]=0x100;a},r_ta_stamp:[0;16],r_fs_stamp:[0;16],fs_target:0,
                     initbm:false,has_timestamps:true,doomed:false,recovery_suspect:false,
                 },
                 QueueBehindFlight{
-                    job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,heavy_render:false,published_ns:0,target:0,
+                    job:r1,group:vec![],first:0,count:1,computes:0,renders:1,compute_pipe:0,rt_compute:false,compute_uma_mask:0,published_ns:0,target:0,
                     cstamp:[0;16],r_ta_stamp:[0;16],r_fs_stamp:{let mut a=[0;16];a[0]=0x200;a},fs_target:0x200,
                     initbm:false,has_timestamps:false,doomed:false,recovery_suspect:false,
                 },
             ]},
-            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true},
+            slots:QueueBehindSlots{compute_exhausted:false,render_exhausted:false,compute_available:true,pass_available:true,quarantined_uma_mask:0},
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         // Cross-queue compute wait resolves pipe 0 stamp 0x100 and keeps q2 on pipe 0 (zero c2c).
+        let mut exp_cw = [None; sizes::COMPUTE_PIPES];
+        exp_cw[0] = Some(WaitTarget{stamp:0x100,initbm:false});
         let cw=host.wait_compute_stamps_for(&c2_wait_q1,None).unwrap();
-        assert_eq!(cw,[Some(WaitTarget{stamp:0x100,initbm:false}),None]);
-        assert_eq!(host.choose_compute_pipe(&q2,cw,(1u32<<24)-1,false,false),0);
+        assert_eq!(cw,exp_cw);
+        assert_eq!(host.choose_compute_pipe(&q2,&vm1,cw,(1u32<<24)-1,false,false),Some(0));
         // Cross-queue render wait resolves q1's FS stamp 0x200.
         assert_eq!(host.wait_stamp_for(&c2_wait_q1,command::RENDER,None),Ok(Some(WaitTarget{stamp:0x200,initbm:false})));
         // query_access compute waiting via fw_waits on a timestamped q1 flight must wait to retire;
@@ -2016,7 +2097,7 @@ mod queue_behind_scope {
         // Once q1 retires, fw_waits resolves to no barriers.
         q1.completed[command::COMPUTE].store(1,Ordering::Release);
         q1.completed[command::RENDER].store(1,Ordering::Release);
-        assert_eq!(host.wait_compute_stamps_for(&c2_wait_q1,None),Ok([None,None]));
+        assert_eq!(host.wait_compute_stamps_for(&c2_wait_q1,None),Ok([None;sizes::COMPUTE_PIPES]));
         assert_eq!(host.wait_stamp_for(&c2_wait_q1,command::RENDER,None),Ok(None));
     }
 }
@@ -2354,7 +2435,18 @@ mod compute_horizon_scope {
     mod poll {
         pub fn stamp_reached(obs: u32, own: u32, _tail: u32) -> bool { obs >= own }
     }
-    mod work { pub mod ta { pub const TPC_BYTES: usize = 0; } }
+    mod work {
+        pub mod ta { pub const TPC_BYTES: usize = 0; }
+        pub mod compute {
+            pub const fn pipe_of_event(event: u32) -> Option<usize> {
+                if event >= 15 && event < 15 + super::super::sizes::COMPUTE_PIPES as u32 {
+                    Some((event - 15) as usize)
+                } else {
+                    None
+                }
+            }
+        }
+    }
     fn wmb() {}
     struct PassBuf {
         size: usize,
@@ -2396,9 +2488,17 @@ mod compute_horizon_scope {
         gate_passed_ns: Option<u64>,
         unsettled_polls: u32,
     }
-    struct RecEngine { flights: Vec<RecFlight>, target: [u32; 2], ta_target: u32, fs_target: u32 }
+    struct RecEngine { flights: Vec<RecFlight>, target: [u32; sizes::COMPUTE_PIPES], ta_target: u32, fs_target: u32 }
     struct RecState { last_retired: recovery::logic::RetiredStamps }
     struct RecFirmware { engine: RecEngine, recovery: RecState }
+    fn st(ta: u32, fs: u32, c0: u32, c1: u32) -> [u32; 2 + sizes::COMPUTE_PIPES] {
+        let mut s = [0u32; 2 + sizes::COMPUTE_PIPES];
+        s[0] = ta;
+        s[1] = fs;
+        s[2] = c0;
+        s[3] = c1;
+        s
+    }
     impl RecFirmware {
         __RECOVERY_PREPARE__
         __RECOVERY_PREPARE_SUSPECTS__
@@ -2409,6 +2509,8 @@ mod compute_horizon_scope {
         cstamp[0] = 0x100;
         cstamp[1] = 0x200;
         cstamp[2] = 0x300;
+        let mut target = [0u32; sizes::COMPUTE_PIPES];
+        target[0] = 0x300;
         let mut fw = RecFirmware {
             engine: RecEngine {
                 flights: vec![RecFlight {
@@ -2429,16 +2531,16 @@ mod compute_horizon_scope {
                     gate_passed_ns: None,
                     unsettled_polls: 0,
                 }],
-                target: [0x300, 0],
+                target,
                 ta_target: 0,
                 fs_target: 0,
             },
             recovery: RecState { last_retired: recovery::logic::RetiredStamps::new() },
         };
-        assert_eq!(fw.recovery_prepare(1, 15, 0x200, [0, 0, 0x100, 0]), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 15, 0x200, st(0, 0, 0x100, 0)), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
-        assert_eq!(fw.recovery_prepare(1, 15, 0x400, [0, 0, 0x100, 0]), Err(ENOENT));
+        assert_eq!(fw.recovery_prepare(1, 15, 0x400, st(0, 0, 0x100, 0)), Err(ENOENT));
     }
     #[test]
     fn recovery_prepare_matches_interior_render_stamps_and_cleans_only_unfinished_tpc() {
@@ -2477,7 +2579,7 @@ mod compute_horizon_scope {
                     gate_passed_ns: None,
                     unsettled_polls: 0,
                 }],
-                target: [0, 0],
+                target: [0; sizes::COMPUTE_PIPES],
                 ta_target: 0x300,
                 fs_target: 0x300,
             },
@@ -2485,14 +2587,14 @@ mod compute_horizon_scope {
         };
         // Pass 0 TA finished (stage[0] == 0x100); interior TA target 0x200 matches and cleans
         // TPC only for unfinished passes 1 and 2.
-        assert_eq!(fw.recovery_prepare(9, 0x70, 0x200, [0x100, 0, 0, 0]), Ok(()));
+        assert_eq!(fw.recovery_prepare(9, 0x70, 0x200, st(0x100, 0, 0, 0)), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert_eq!(fw.engine.flights[0].job.resources.passes[0].tpc.cleared.get(), 0);
         assert_eq!(fw.engine.flights[0].job.resources.passes[1].tpc.cleared.get(), 0x2000);
         assert_eq!(fw.engine.flights[0].job.resources.passes[2].tpc.cleared.get(), 0x3000);
         // Interior FS target 0x200 also matches; unrelated target 0x400 returns ENOENT.
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x200, [0x300, 0x100, 0, 0]), Ok(()));
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x400, [0x300, 0x100, 0, 0]), Err(ENOENT));
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x200, st(0x300, 0x100, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x400, st(0x300, 0x100, 0, 0)), Err(ENOENT));
     }
     #[test]
     fn cross_vm_recovery_prepare_isolates_blame_to_faulting_vm() {
@@ -2501,6 +2603,8 @@ mod compute_horizon_scope {
         r_ta[0] = 0x100; r_fs[0] = 0x100;
         let mut cstamp = [0u32; 16];
         cstamp[0] = 0x500;
+        let mut target = [0u32; sizes::COMPUTE_PIPES];
+        target[0] = 0x500;
         let mut fw = RecFirmware {
             engine: RecEngine {
                 flights: vec![
@@ -2541,15 +2645,15 @@ mod compute_horizon_scope {
                         unsettled_polls: 0,
                     },
                 ],
-                target: [0x500, 0],
+                target,
                 ta_target: 0x100,
                 fs_target: 0x100,
             },
             recovery: RecState { last_retired: recovery::logic::RetiredStamps::new() },
         };
         // VM 1 (ASID 1) faults on FS 0x100 while VM 2 (ASID 2) has co-resident compute 0x500.
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, [0x100, 0, 0, 0]), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects([0x100, 0, 0, 0], 0x71, Some(1)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x100, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x100, 0, 0, 0), 0x71, Some(1)), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         // VM 2's co-resident compute is suspect-only (checked via hardware ITS ticks), NEVER doomed!
@@ -2582,8 +2686,8 @@ mod compute_horizon_scope {
         };
         fw.engine.ta_target = 0x200;
         fw.engine.fs_target = 0x200;
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, [0x200, 0, 0, 0]), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects([0x200, 0, 0, 0], 0x71, Some(1)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(!fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
@@ -2598,6 +2702,10 @@ mod compute_horizon_scope {
         let mut last_retired = recovery::logic::RetiredStamps::new();
         last_retired.push(0, 0x300);
         last_retired.push(1, 0x400);
+        last_retired.push(sizes::COMPUTE_PIPES - 1, 0x700);
+        let mut target = [0u32; sizes::COMPUTE_PIPES];
+        target[0] = 0x100;
+        target[1] = 0x100;
         let mut fw = RecFirmware {
             engine: RecEngine {
                 flights: vec![
@@ -2638,14 +2746,14 @@ mod compute_horizon_scope {
                         unsettled_polls: 0,
                     },
                 ],
-                target: [0x100, 0x100],
+                target,
                 ta_target: 0,
                 fs_target: 0,
             },
             recovery: RecState { last_retired },
         };
-        assert_eq!(fw.recovery_prepare(1, 16, 0x100, [0, 0, 0, 0]), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects([0, 0, 0, 0], 16, Some(2)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2)), Ok(()));
         assert!(!fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
@@ -2656,20 +2764,22 @@ mod compute_horizon_scope {
         fw.engine.flights[0].recovery_suspect = false;
         fw.engine.flights[1].recovery_suspect = false;
         fw.engine.flights[1].doomed = false;
-        assert_eq!(fw.recovery_prepare_suspects([0, 0, 0x100, 0], 16, Some(2)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0x100, 0), 16, Some(2)), Ok(()));
         assert!(!fw.engine.flights[0].recovery_suspect);
         assert!(fw.engine.flights[1].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
 
-        // last_retired_target distinguishes event 15 (slot 0) from event 16 (slot 1).
-        assert_eq!(fw.recovery_prepare(1, 15, 0x300, [0, 0, 0, 0]), Ok(()));
-        assert_eq!(fw.recovery_prepare(1, 16, 0x400, [0, 0, 0, 0]), Ok(()));
-        assert_eq!(fw.recovery_prepare(1, 15, 0x400, [0, 0, 0, 0]), Err(ENOENT));
-        assert_eq!(fw.recovery_prepare(1, 16, 0x300, [0, 0, 0, 0]), Err(ENOENT));
+        // last_retired_target distinguishes event 15 (slot 0), event 16 (slot 1), and event 22 (slot 7).
+        assert_eq!(fw.recovery_prepare(1, 15, 0x300, st(0, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 16, 0x400, st(0, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 15 + sizes::COMPUTE_PIPES as u32 - 1, 0x700, st(0, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare(1, 15, 0x400, st(0, 0, 0, 0)), Err(ENOENT));
+        assert_eq!(fw.recovery_prepare(1, 16, 0x300, st(0, 0, 0, 0)), Err(ENOENT));
     }
 }
 mod busy_coalesce_scope {
     use super::{Arc, AtomicBool, AtomicU32, Command, ComputeCommand, Order, Ordering, Progress, Queue, Recovery, RenderCommand, Result, Status, Vm};
+    use crate::hw::sizes;
     mod params {
         pub fn compute_flights() -> usize { 23 }
         pub fn render_flights() -> usize { 47 }
@@ -2723,7 +2833,6 @@ mod busy_coalesce_scope {
         doomed: bool,
         recovery_suspect: bool,
         initbm: bool,
-        heavy_render: bool,
     }
     struct Engine {
         flights: Vec<Flight>,
@@ -2731,7 +2840,6 @@ mod busy_coalesce_scope {
         frozen: bool,
         chan_wait: bool,
         slot_wait: bool,
-        ta_wave_wait: bool,
         held_wait: bool,
         coalesce_deadline_ns: u64,
     }
@@ -2744,23 +2852,20 @@ mod busy_coalesce_scope {
         engine: Engine,
         slots: Slots,
         allow_behind: bool,
-        ta_pending: usize,
     }
     impl Host {
         fn can_queue_behind(&self, _job: &Arc<Job>) -> bool { self.allow_behind }
-        fn choose_compute_pipe(&self, _q: &Arc<Queue>, _w: [Option<()>; 2], _m: u32, _rt: bool, _heavy: bool) -> usize { 0 }
-        fn ta_pending_passes(&self) -> usize { self.ta_pending }
+        fn choose_compute_pipe(&self, _q: &Arc<Queue>, _vm: &Arc<Vm>, _w: [Option<()>; crate::hw::sizes::COMPUTE_PIPES], _m: u32, _rt: bool, _heavy: bool) -> Option<usize> { Some(0) }
         __COMPUTE_QUEUE_IS_HEAVY__
-        __TA_WAVE_CAP_FOR__
         __CAN_DEFER_BUSY_COALESCE__
         __DEFER_BUSY_COALESCE__
     }
-    fn mk_job_mode(vm: &Arc<Vm>, q: &Arc<Queue>, render: bool, heavy: bool, seq: u64, wait: [Option<u64>; 2]) -> Arc<Job> {
+    fn mk_job(vm: &Arc<Vm>, q: &Arc<Queue>, render: bool, seq: u64, wait: [Option<u64>; 2]) -> Arc<Job> {
         Arc::new(Job {
             vm: vm.clone(),
             queue: q.clone(),
             progress: Progress { sent: AtomicU32::new(0), count: 1, pending: AtomicBool::new(true) },
-            commands: vec![if render { Command::Render(RenderCommand { heavy_ta: heavy }) } else { Command::Compute(ComputeCommand { query_access: false, rt: false }) }],
+            commands: vec![if render { Command::Render(RenderCommand { msaa: false }) } else { Command::Compute(ComputeCommand { query_access: false, rt: false }) }],
             orders: vec![Order { engine: if render { crate::command::RENDER } else { crate::command::COMPUTE }, sequence: seq, wait_through: wait }],
             fw_waits: vec![],
             resources: Resources { units: 24, scs: false },
@@ -2768,30 +2873,25 @@ mod busy_coalesce_scope {
             foldable: true,
         })
     }
-    fn mk_job(vm: &Arc<Vm>, q: &Arc<Queue>, render: bool, seq: u64, wait: [Option<u64>; 2]) -> Arc<Job> {
-        mk_job_mode(vm, q, render, false, seq, wait)
-    }
     #[test]
     fn busy_coalesce_holds_deep_single_queue_bursts_and_never_delays_shallow_or_other_queues() {
-        let vm1 = Arc::new(Vm { status: Status(AtomicU32::new(0)), slot: 1 });
+        let vm1 = Arc::new(Vm { id: 1, status: Status(AtomicU32::new(0)), slot: 1, msaa: AtomicBool::new(false) });
         let q1 = Queue::new(0, 2);
         let q2 = Queue::new(0, 2);
         let c1 = mk_job(&vm1, &q1, false, 1, [None, None]);
         let mut h = Host {
             recovery: Recovery { error: None, publication_wait_deadline: None },
             engine: Engine {
-                flights: vec![Flight { job: c1.clone(), computes: 1, renders: 0, compute_pipe: 0, published_ns: 90_000, doomed: false, recovery_suspect: false, initbm: false, heavy_render: false }],
+                flights: vec![Flight { job: c1.clone(), computes: 1, renders: 0, compute_pipe: 0, published_ns: 90_000, doomed: false, recovery_suspect: false, initbm: false }],
                 pending: vec![mk_job(&vm1, &q1, false, 2, [None, None])],
                 frozen: false,
                 chan_wait: false,
                 slot_wait: false,
-                ta_wave_wait: false,
                 held_wait: false,
                 coalesce_deadline_ns: 0,
             },
             slots: Slots { free_c: 20 },
             allow_behind: true,
-            ta_pending: 0,
         };
         // d=2 (queue_active == 1 < 2): ZERO coalescing delay.
         assert_eq!(h.defer_busy_coalesce(100_000), None);
@@ -2841,15 +2941,13 @@ mod busy_coalesce_scope {
 
         // Active flight from another queue bypasses busy coalescing immediately (multi-queue/async_cr).
         let r_other = mk_job(&vm1, &q2, true, 1, [None, None]);
-        h.engine.flights.push(Flight { job: r_other, computes: 0, renders: 1, compute_pipe: 0, published_ns: 410_000, doomed: false, recovery_suspect: false, initbm: false, heavy_render: false });
+        h.engine.flights.push(Flight { job: r_other, computes: 0, renders: 1, compute_pipe: 0, published_ns: 410_000, doomed: false, recovery_suspect: false, initbm: false });
         assert_eq!(h.defer_busy_coalesce(425_000), None);
         h.engine.flights.pop();
 
-        // Light render with queue_active == 2 and ta_pending == 2 (wave_cap 8 -> ta_room 6)
-        // coalesces up to K=6 passes before flushing.
+        // A render with queue_active == 2 coalesces up to K=6 passes before flushing.
         let r1 = mk_job(&vm1, &q1, true, 1, [None, None]);
-        h.engine.flights = vec![Flight { job: r1, computes: 0, renders: 2, compute_pipe: 0, published_ns: 490_000, doomed: false, recovery_suspect: false, initbm: false, heavy_render: false }];
-        h.ta_pending = 2;
+        h.engine.flights = vec![Flight { job: r1, computes: 0, renders: 2, compute_pipe: 0, published_ns: 490_000, doomed: false, recovery_suspect: false, initbm: false }];
         h.engine.pending = vec![mk_job(&vm1, &q1, true, 3, [Some(2), None])];
         assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
         for seq in 4..=7 {
@@ -2858,16 +2956,243 @@ mod busy_coalesce_scope {
         }
         h.engine.pending.push(mk_job(&vm1, &q1, true, 8, [Some(7), None]));
         assert_eq!(h.defer_busy_coalesce(505_000), None);
-
-        // Heavy render keeps conservative wave_cap 4 (ta_room == 2): holds 1 pass, flushes at 2.
-        h.engine.pending = vec![mk_job_mode(&vm1, &q1, true, true, 3, [Some(2), None])];
-        assert_eq!(h.defer_busy_coalesce(600_000), Some(18));
-        h.engine.pending.push(mk_job_mode(&vm1, &q1, true, true, 4, [Some(3), None]));
-        assert_eq!(h.defer_busy_coalesce(605_000), None);
     }
 }
+// Production fold loops and publication prologue of publish_prefix_body, verbatim, around mock
+// slots, waits and prefix_render: what they accept, refuse and mark is production behaviour.
+mod msaa_fold_scope {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[derive(Copy,Clone,Debug,PartialEq,Eq)] struct Error(i32);
+    const EINVAL: Error = Error(22); const EAGAIN: Error = Error(11); const EIO: Error = Error(5);
+    type Result<T = ()> = std::result::Result<T, Error>;
+    #[derive(Copy,Clone)] struct Gfp; const GFP_NOWAIT: Gfp = Gfp;
+    mod sizes {
+        pub const QUEUE_CAP: u32 = 256; pub const RENDER_SLOTS: usize = 48;
+        pub const HORIZON_JOBS: u32 = 8; pub const MAX_RENDER_RING_ENTRIES: usize = 5;
+    }
+    mod params { pub fn early_tiling() -> bool { true } }
+    #[allow(non_upper_case_globals)]
+    mod kernel { pub mod uapi { pub const drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES: u32 = 1 << 23; } }
+    mod super_vm { pub(super) type VmState = super::Vm; }
+    #[derive(Copy,Clone)] struct RenderCmd { flags: u32, samples: u16 }
+    #[derive(Copy,Clone)] struct RenderCommand { cmd: RenderCmd }
+    impl RenderCommand {
+        __IS_MULTISAMPLED__
+    }
+    const LIGHT: RenderCommand = RenderCommand { cmd: RenderCmd { flags: 0, samples: 1 } };
+    const MSAA: RenderCommand = RenderCommand { cmd: RenderCmd { flags: 0, samples: 4 } };
+    #[derive(Copy,Clone)] enum Command { Render(RenderCommand), #[allow(dead_code)] Compute }
+    struct Geometry;
+    impl Geometry { fn new_for(_c: &RenderCmd, _heap: u64, _clusters: u32, _generation: u32) -> Self { Geometry } }
+    struct Binding; impl Binding { fn mark_binding_published(&self) -> Result { Ok(()) } }
+    struct Vm { id: u64, renders_msaa: AtomicBool, vm: Binding }
+    impl Vm {
+        __RENDERS_MSAA__
+        __NOTE_MSAA_RENDER__
+    }
+    fn vm(id: u64) -> Arc<Vm> { Arc::new(Vm { id, renders_msaa: AtomicBool::new(false), vm: Binding }) }
+    struct Queue;
+    #[derive(Copy,Clone)] struct Order { sequence: u64, wait_through: [Option<u64>; 2], ta_wait_through: [Option<u64>; 2] }
+    struct Progress { count: u32 } impl Progress { fn count(&self) -> u32 { self.count } }
+    struct Resources;
+    impl Resources {
+        fn render_scs(&self) -> bool { false }
+        fn pb_owner_arena(&self, _k: usize) -> u32 { 0 }
+        fn pb_uma_lease(&self, _k: usize) -> u32 { 0 }
+    }
+    struct Job { id: u32, vm: Arc<Vm>, queue: Arc<Queue>, commands: Vec<Command>, first_seq: u64, progress: Progress, resources: Resources }
+    impl Job {
+        fn long(&self) -> bool { false }
+        fn command_order(&self, k: u32) -> Option<Order> {
+            Some(Order { sequence: self.first_seq + u64::from(k), wait_through: [None, None], ta_wait_through: [None, None] })
+        }
+        fn can_fold_render_cmd(&self, k: u32, seq: u64) -> bool { seq == self.first_seq + u64::from(k) }
+        fn can_fold_render_horizon_job(&self, first: u64) -> bool { first == self.first_seq }
+    }
+    fn job(id: u32, vm: &Arc<Vm>, queue: &Arc<Queue>, first_seq: u64, commands: &[RenderCommand]) -> Arc<Job> {
+        Arc::new(Job { id, vm: vm.clone(), queue: queue.clone(), commands: commands.iter().map(|r| Command::Render(*r)).collect(),
+            first_seq, progress: Progress { count: commands.len() as u32 }, resources: Resources })
+    }
+    fn command(job: &Job, k: u32) -> Option<&Command> { job.commands.get(k as usize) }
+    struct Claims { pass: [u32; 48], pass_count: u32, pass_mask: u64 }
+    struct Group(Vec<Arc<Job>>);
+    impl Group {
+        fn len(&self) -> usize { self.0.len() }
+        fn reserve(&mut self, n: usize, _g: Gfp) -> std::result::Result<(), ()> { self.0.reserve(n); Ok(()) }
+        fn push_within_capacity(&mut self, j: Arc<Job>) -> std::result::Result<(), Arc<Job>> { self.0.push(j); Ok(()) }
+    }
+    struct Pb; impl Pb { fn check_assignment(&self, _k: usize) -> Result { Ok(()) } }
+    struct Flight { job: Arc<Job>, renders: u32, claims: Claims, count: usize, group: Group, msaa: bool, compute_uma_mask: u32, pb: Option<Pb>, pb_slot: u32 }
+    fn flight(job: &Arc<Job>, renders: u32) -> Flight {
+        Flight { job: job.clone(), renders, claims: Claims { pass: [0; 48], pass_count: 1, pass_mask: 1 }, count: 1,
+            group: Group(vec![]), msaa: false, compute_uma_mask: 0, pb: Some(Pb), pb_slot: 0 }
+    }
+    __MSAA_RENDER_CONFLICT__
+    struct Prefix { draw: u64, ta_head: u32, fs_head: u32, renders: u32 }
+    struct Cfg { num_clusters: u32, gpu_generation: u32 }
+    struct Slots { pass_busy: u64, publish_fails: bool }
+    impl Slots {
+        fn pick_pass_in_for(&self, _r: &Resources, _g: &Geometry, picked: u64, _vm: Option<u64>) -> Option<usize> {
+            (0..48).find(|k| (self.pass_busy | picked) & (1u64 << k) == 0)
+        }
+        fn compute_uma_quarantined(&self, _mask: u32) -> bool { unreachable!("render-only fixture") }
+        fn verify_held(&self, _c: &Claims) -> Result { Ok(()) }
+        fn publish(&mut self, _c: &mut Claims) -> Result { if self.publish_fails { Err(EIO) } else { Ok(()) } }
+    }
+    struct Pools; impl Pools { fn hold_alloc(&mut self, _k: usize, _vm: &Arc<Vm>, _a: u32, _l: u32) -> Result { Ok(()) } }
+    struct Engine { flights: Vec<Flight>, pending: Vec<Arc<Job>> }
+    struct Host { cfg: Cfg, slots: Slots, pools: Pools, engine: Engine, prefixed: Vec<(u32, u32)> }
+    impl Host {
+        __MSAA_MEMBER_ALLOWED__
+        fn recovery_pending(&self) -> Result<bool> { Ok(false) }
+        fn wait_compute_stamps_for(&self, _j: &Arc<Job>, _t: Option<u64>) -> Result { Ok(()) }
+        fn wait_stamp_for_with(&self, _j: &Arc<Job>, _c: usize, _t: Option<u64>, _f: Option<&Flight>) -> Result { Ok(()) }
+        #[allow(clippy::too_many_arguments)]
+        fn prefix_render(&mut self, job: &Arc<Job>, _r: &Resources, k: u32, cmd: &RenderCommand, _g: Geometry,
+            prefix: &mut Prefix, f: &mut Flight, _behind: bool, _class_behind: bool) -> Result {
+            self.prefixed.push((job.id, k));
+            prefix.renders += 1;
+            prefix.draw += 1;
+            f.msaa |= cmd.is_multisampled();
+            Ok(())
+        }
+        /// The lead (command 0 of `job`) is already prefixed; returns the prefix's end command.
+        #[allow(unused_assignments, unused_variables, unused_mut)]
+        fn fold(&mut self, job: &Arc<Job>, f: &mut Flight, more: usize) -> Result<u32> {
+            let index = 0u32;
+            let mut end = 1u32;
+            let mut prefix = Prefix { draw: 1, ta_head: 0, fs_head: 0, renders: 1 };
+            let (ta_read, fs_read) = (0u32, 0u32);
+            let (behind, class_behind) = (true, true);
+            let stage_prefix = kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
+            let mut last_seq = job.command_order(index).map(|o| o.sequence);
+            let mut more_renders = more;
+            __SAME_SUBMIT_FOLD__
+            __HORIZON_FOLD__
+            f.renders = prefix.renders;
+            Ok(end)
+        }
+        fn publish_prologue(&mut self, job: &Arc<Job>, f: &mut Flight, visible: &mut bool, fail_after: bool) -> Result {
+            let render = true;
+            __PUBLICATION_PROLOGUE__
+            if fail_after { return Err(EIO); }
+            Ok(())
+        }
+    }
+    fn host(flights: Vec<Flight>, pending: Vec<Arc<Job>>) -> Host {
+        Host { cfg: Cfg { num_clusters: 1, gpu_generation: 16 }, slots: Slots { pass_busy: 1, publish_fails: false }, pools: Pools,
+            engine: Engine { flights, pending }, prefixed: vec![] }
+    }
+    #[test] fn same_submit_fold_splits_before_a_multisampled_member_beside_another_vm() {
+        let (vm1, vm2, q1, q2) = (vm(1), vm(2), Arc::new(Queue), Arc::new(Queue));
+        let lead = job(1, &vm1, &q1, 10, &[LIGHT, LIGHT, MSAA, LIGHT]);
+        let other = job(2, &vm2, &q2, 1, &[LIGHT]);
+        // Beside another VM's render: the single-sampled member joins, the prefix ends at the
+        // multisampled one (command 2), which waits for its own publication.
+        let mut h = host(vec![flight(&other, 1)], vec![]);
+        let mut f = flight(&lead, 1);
+        assert_eq!(h.fold(&lead, &mut f, 8), Ok(2));
+        assert_eq!(h.prefixed, [(1, 1)]);
+        assert!(!f.msaa);
+        // Nothing of another VM in flight: the whole submit folds.
+        let mut h = host(vec![], vec![]);
+        let mut f = flight(&lead, 1);
+        assert_eq!(h.fold(&lead, &mut f, 8), Ok(4));
+        assert_eq!(h.prefixed, [(1, 1), (1, 2), (1, 3)]);
+        assert!(f.msaa);
+    }
+    #[test] fn cross_job_fold_takes_a_whole_job_or_none_of_it_beside_another_vm() {
+        let (vm1, vm2, q1, q2) = (vm(1), vm(2), Arc::new(Queue), Arc::new(Queue));
+        let lead = job(1, &vm1, &q1, 10, &[LIGHT]);
+        let other = job(2, &vm2, &q2, 1, &[LIGHT]);
+        // A single-sampled job folds beside another VM's render.
+        let light = job(3, &vm1, &q1, 11, &[LIGHT, LIGHT]);
+        let mut h = host(vec![flight(&other, 1)], vec![lead.clone(), light.clone()]);
+        let mut f = flight(&lead, 1);
+        assert_eq!(h.fold(&lead, &mut f, 8), Ok(1));
+        assert_eq!(h.prefixed, [(3, 0), (3, 1)]);
+        assert_eq!(f.group.len(), 1);
+        assert_eq!(f.renders, 3);
+        // A job with a multisampled member is declined whole: none of its members is prefixed.
+        let mixed = job(4, &vm1, &q1, 11, &[LIGHT, MSAA]);
+        let mut h = host(vec![flight(&other, 1)], vec![lead.clone(), mixed.clone()]);
+        let mut f = flight(&lead, 1);
+        assert_eq!(h.fold(&lead, &mut f, 8), Ok(1));
+        assert!(h.prefixed.is_empty());
+        assert_eq!(f.group.len(), 0);
+        assert_eq!(f.renders, 1);
+        // Without another VM in flight the same job folds.
+        let mut h = host(vec![], vec![lead.clone(), mixed.clone()]);
+        let mut f = flight(&lead, 1);
+        assert_eq!(h.fold(&lead, &mut f, 8), Ok(1));
+        assert_eq!(h.prefixed, [(4, 0), (4, 1)]);
+        assert!(f.msaa);
+    }
+    #[test] fn only_a_visible_multisampled_prefix_marks_its_vm() {
+        let q = Arc::new(Queue);
+        // Refused before visibility: unpublished, the VM stays unmarked.
+        let v = vm(1);
+        let j = job(1, &v, &q, 1, &[MSAA]);
+        let mut h = host(vec![], vec![]);
+        h.slots.publish_fails = true;
+        let (mut f, mut visible) = (flight(&j, 1), false);
+        f.msaa = true;
+        assert_eq!(h.publish_prologue(&j, &mut f, &mut visible, false), Err(EIO));
+        assert!(!visible && !v.renders_msaa());
+        // Published: marked.
+        let mut h = host(vec![], vec![]);
+        let (mut f, mut visible) = (flight(&j, 1), false);
+        f.msaa = true;
+        assert_eq!(h.publish_prologue(&j, &mut f, &mut visible, false), Ok(()));
+        assert!(visible && v.renders_msaa());
+        // Visible, then failed (uncertain, may run): marked.
+        let v2 = vm(2);
+        let j2 = job(2, &v2, &q, 1, &[MSAA]);
+        let mut h = host(vec![], vec![]);
+        let (mut f, mut visible) = (flight(&j2, 1), false);
+        f.msaa = true;
+        assert_eq!(h.publish_prologue(&j2, &mut f, &mut visible, true), Err(EIO));
+        assert!(visible && v2.renders_msaa());
+        // A published single-sampled prefix does not mark.
+        let v3 = vm(3);
+        let j3 = job(3, &v3, &q, 1, &[LIGHT]);
+        let mut h = host(vec![], vec![]);
+        let (mut f, mut visible) = (flight(&j3, 1), false);
+        assert_eq!(h.publish_prologue(&j3, &mut f, &mut visible, false), Ok(()));
+        assert!(visible && !v3.renders_msaa());
+        let _ = (EAGAIN, EINVAL);
+    }
+}
+
 '''
 harness = harness.replace('__LOGIC__', str(production.parent / 'recovery/logic.rs'))
+
+vm_src = (production.parent / 'vm.rs').read_text()
+command_src = (production.parent / 'command.rs').read_text()
+_same_fold = item('while more_renders > 0 && end < job.progress.count() {')
+_horizon_fold = item('if end == job.progress.count() && more_renders > 0 {')
+_prologue_start = source.index('        if self.recovery_pending()? {', source.index('fn publish_prefix_body('))
+_prologue_end = source.index('        let publication = (|| -> Result {', _prologue_start)
+_prologue = source[_prologue_start:_prologue_end]
+assert '*visible = true;' in _prologue and 'job.vm.note_msaa_render();' in _prologue
+_scope_start = harness.index('mod msaa_fold_scope {')
+_scope = harness[_scope_start:]
+for token, text in {
+    '__SAME_SUBMIT_FOLD__': _same_fold,
+    '__HORIZON_FOLD__': _horizon_fold,
+    '__PUBLICATION_PROLOGUE__': _prologue,
+    '__IS_MULTISAMPLED__': item_in(command_src, 'pub(crate) fn is_multisampled('),
+    '__RENDERS_MSAA__': item_in(vm_src, 'pub(crate) fn renders_msaa('),
+    '__NOTE_MSAA_RENDER__': item_in(vm_src, 'pub(crate) fn note_msaa_render('),
+    '__MSAA_RENDER_CONFLICT__': item('fn msaa_render_conflict('),
+    '__MSAA_MEMBER_ALLOWED__': item('fn msaa_member_allowed('),
+}.items():
+    assert token in _scope, token
+    _scope = _scope.replace(token, text
+        .replace('super::recovery::', 'crate::recovery::')
+        .replace('super::command::', 'crate::command::')
+        .replace('super::vm::VmState', 'super_vm::VmState'))
+harness = harness[:_scope_start] + _scope
 harness = harness.replace('__USAGE__', str(production.parent.parent / 'usage.rs'))
 harness = harness.replace('__FLIGHTS_LINE__', flights_line.strip())
 harness = harness.replace('__MAX_QUEUES_LINE__', max_queues_line.strip())
@@ -2927,13 +3252,9 @@ for token, declaration in {
     '__HOLD_CAUSE_FN__': 'fn hold_cause(',
     '__NOTE_HOLD__': 'fn note_hold(',
     '__BLOCKED_ON_SLOT_HEADROOM__': 'fn blocked_on_slot_headroom(',
-    '__DESCRIPTOR_CONTAINMENT__': 'if encode::preserve_compute_descriptor(',
+    '__DESCRIPTOR_CONTAINMENT__': 'if encode::validate_compute_descriptor(',
     '__PUBLISH_PRODUCER__': 'fn publish_producer(',
-    '__TA_PENDING_PASSES__': 'pub(crate) fn ta_pending_passes(',
-    '__TA_WAVE_CAP_FOR__': 'fn ta_wave_cap_for(',
-    '__ACTIVE_TA_WAVE_CAP__': 'pub(crate) fn active_ta_wave_cap(',
     '__CAN_QUEUE_BEHIND__': 'fn can_queue_behind(',
-    '__CAN_QUEUE_BEHIND_WITH_TA__': 'fn can_queue_behind_with_ta(',
     '__CAN_DEFER_BUSY_COALESCE__': 'fn can_defer_busy_coalesce(',
     '__DEFER_BUSY_COALESCE__': 'pub(crate) fn defer_busy_coalesce(',
     '__WAIT_STAMP_FOR_WITH__': 'fn wait_stamp_for_with(',
@@ -2941,8 +3262,13 @@ for token, declaration in {
     '__CROSS_ENGINE_WAIT__': 'fn cross_engine_wait(',
     '__WAIT_COMPUTE_STAMPS_FOR__': 'fn wait_compute_stamps_for(',
     '__COMPUTE_QUEUE_IS_HEAVY__': 'fn compute_queue_is_heavy(',
+    '__COMPUTE_HANDOFF_PIPE__': 'fn compute_handoff_pipe(',
+    '__HAS_COMPUTE_PIPE_FOR_VM__': 'fn has_compute_pipe_for_vm(',
     '__CHOOSE_COMPUTE_PIPE__': 'fn choose_compute_pipe(',
     '__SCS_COMPUTE_CONFLICT__': 'fn scs_compute_conflict(',
+    '__COMPUTE_UMA_CONFLICT__': 'fn compute_uma_conflict(',
+    '__MSAA_RENDER_CONFLICT__': 'fn msaa_render_conflict(',
+    '__MSAA_MEMBER_ALLOWED__': 'fn msaa_member_allowed(',
     '__WAIT_TARGET__': 'struct WaitTarget {',
     '__CROSS_ENGINE_BARRIER_TYPE__': 'const fn cross_engine_barrier_type(',
     '__RENDER_BARRIER_PLAN__': 'struct RenderBarrierPlan {',
