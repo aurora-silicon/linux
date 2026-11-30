@@ -605,6 +605,25 @@
 #include "t6050-j714s-left-usb4.dtsi"
 
 /*
+ * The router's suppliers, which the J714s and K114s/K114c enable through their ATC2 router
+ * include and this board has no other user of: CIO_AUSS's other parent, the CIO reconfig reset
+ * (resets = <&cio_reconfig0 1>) and the AOP GPIO controller for the LSTX pin. Only pin 79 of the
+ * AOP GPIO controller is exposed.
+ */
+&ps_auss {
+	status = "okay";
+};
+
+&cio_reconfig0 {
+	status = "okay";
+};
+
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 79>, <80 5>;
+	status = "okay";
+};
+
+/*
  * The PHY's CIO RX_TOP tunables are this board's own, not the J714s's: leave them out. The
  * boot loader is to supply this board's; until it does, the PHY driver skips the RX_TOP CIO
  * step, as it does for any CIO tunable that is absent.
