@@ -1100,6 +1100,23 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_recv_enabled);
 
+/*
+ * Bit 0 of the send control word, the inbox enable (the ADT's inbox-ctrl-enable-mask). A
+ * client whose firmware lost its power with the mailbox sets it before the firmware starts
+ * again, as macOS does when it starts the processor. Written only if it reads otherwise.
+ */
+void apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled)
+{
+	u32 val = readl(mbox->regs + mbox->hw->a2i_control);
+
+	if (!!(val & APPLE_ASC_MBOX_CONTROL_RECV_ENABLE) == enabled)
+		return;
+	val = enabled ? val | APPLE_ASC_MBOX_CONTROL_RECV_ENABLE :
+			val & ~APPLE_ASC_MBOX_CONTROL_RECV_ENABLE;
+	writel(val, mbox->regs + mbox->hw->a2i_control);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_set_send_enabled);
+
 int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 {
 	if (!of_device_is_compatible(mbox->dev->of_node, "apple,t6050-asc-mailbox"))
