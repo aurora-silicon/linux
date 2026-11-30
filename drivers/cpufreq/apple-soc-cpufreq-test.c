@@ -939,6 +939,7 @@ static void cft_park_setup(struct cft_ctx *ctx, const struct cpumask *cpus)
 {
 	ctx->priv->park = true;
 	ctx->priv->park_pstate = ctx->table[0].driver_data;
+	ctx->priv->park_settle_us = 20;
 	cpumask_copy(&ctx->priv->park_cpus, cpus);
 }
 
@@ -1020,6 +1021,83 @@ static void cft_test_park(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, priv->parked);
 	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 1);
 	cft_park_exit(ctx, cpu);
+}
+
+/*
+ * A SoC that does not verify: a CPU waking while the park request still runs
+ * past its transition leaves the cluster where it is, and it parks no more.
+ */
+static void cft_test_park_restore_busy(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8103_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+
+	cft_park_setup(ctx, cpumask_of(cpu));
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_fast_switch(ctx->policy, 2400000),
+			2400000);
+	cft_park_enter(ctx, cpu);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
+
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+	cft_park_exit(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_TRUE(test, priv->park_failed);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000);
+
+	/* The cluster parks no more; requests go on as before. */
+	cft_set_cmd(ctx->regs, 1);
+	cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 1);
+	cft_park_exit(ctx, cpu);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_fast_switch(ctx->policy, 2400000),
+			2400000);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | (10 << 12) | 10);
+	cft_set_cmd(ctx->regs, 10);
+	cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
+	cft_park_exit(ctx, cpu);
+}
+
+/*
+ * A lazy_verify SoC: a park request that is still busy past its timeout when
+ * the restore waits for it is a failure; requests stop and nothing parks.
+ */
+static void cft_test_park_lazy_restore_timeout(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8140_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	unsigned int freq;
+
+	cft_park_setup(ctx, cpumask_of(cpu));
+	cft_lazy_request(ctx, 3, &freq);
+	cft_park_enter(ctx, cpu);
+	KUNIT_ASSERT_TRUE(test, priv->parked);
+
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+	KUNIT_EXPECT_TRUE(test, cft_park_exit(ctx, cpu));
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, 10);
+
+	priv->verify_deadline = ktime_sub_us(ktime_get(), 1);
+	cft_verify(ctx);
+	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
+
+	cft_set_cmd(ctx->regs, 1);
+	cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 1);
+	cft_park_exit(ctx, cpu);
+	cft_lazy_request(ctx, 2, &freq);
+	KUNIT_EXPECT_EQ(test, freq, 0);
 }
 
 /* A cluster parks only once all of its online CPUs idle. */
@@ -1183,6 +1261,12 @@ static void cft_test_park_lazy_failed(struct kunit *test)
 	cft_park_exit(ctx, cpu);
 	KUNIT_EXPECT_FALSE(test, priv->parked);
 	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
+	/* The restore fails as the request did: policy->cur at the accepted state. */
+	KUNIT_EXPECT_TRUE(test, priv->park_failed);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000);
+	cft_park_enter(ctx, cpu);
+	KUNIT_EXPECT_FALSE(test, priv->parked);
+	cft_park_exit(ctx, cpu);
 }
 
 /*
@@ -1702,9 +1786,11 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_resume),
 	KUNIT_CASE(cft_test_unmanaged_max),
 	KUNIT_CASE(cft_test_park),
+	KUNIT_CASE(cft_test_park_restore_busy),
 	KUNIT_CASE(cft_test_park_siblings),
 	KUNIT_CASE(cft_test_park_lazy),
 	KUNIT_CASE(cft_test_park_lazy_failed),
+	KUNIT_CASE(cft_test_park_lazy_restore_timeout),
 	KUNIT_CASE(cft_test_park_lazy_drain),
 	KUNIT_CASE(cft_test_fast_die_fit),
 	KUNIT_CASE(cft_test_fast_die_limit),
@@ -1833,6 +1919,7 @@ static void cft_live_test_exit(struct kunit *test)
 	cft_live_priv->failure_unreported = false;
 	cft_live_priv->park = false;
 	cft_live_priv->parked = false;
+	cft_live_priv->park_failed = false;
 	cpumask_clear(&cft_live_priv->park_cpus);
 	cpumask_clear(&cft_live_priv->park_idle);
 	cft_set_cmd(cft_live_regs, 4);
