@@ -469,7 +469,7 @@ impl Rtkit {
 
 /// The result of admission: everything probe-time checks established, nothing written.
 pub(crate) struct Admitted {
-    allow_idle: bool,
+    pub(super) allow_idle: bool,
     pub(crate) regs: regs::Regs,
     pub(crate) adt: KBox<GpuAdt>,
 }
