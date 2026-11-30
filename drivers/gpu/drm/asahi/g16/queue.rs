@@ -288,6 +288,7 @@ impl Queue {
                 usc_base: self.state.usc_base,
                 active_cores: self.active_cores,
                 render_scs: self.render_scs,
+                max_tile_buffer: self.cfg.max_tile_buffer,
             },
             &mut self.proof,
         )?;
@@ -307,6 +308,12 @@ impl Queue {
         let hints = super::resources::PrepareHints {
             expand_compute_ext: self.shared.base_compute_quarantined.load(Ordering::Acquire),
             quarantined_compute_mask: self.shared.quarantined_compute_mask.load(Ordering::Acquire),
+            quarantined_compute_uma_mask: self
+                .shared
+                .quarantined_compute_uma_mask
+                .load(Ordering::Acquire),
+            next_compute_uma_slot: &self.shared.next_compute_uma_slot,
+            compute_uma_slot_users: &self.shared.compute_uma_slot_users,
             expand_render_ext: self.shared.base_render_quarantined.load(Ordering::Acquire),
             quarantined_pb_mask: self.shared.quarantined_pb_mask.load(Ordering::Acquire),
             next_pb_slot: &self.shared.next_pb_slot,
@@ -390,7 +397,7 @@ impl crate::queue::Queue for Queue {
         &mut self,
         _reg_data: &crate::driver::AsahiRegData<'_>,
         id: u64,
-        syncs: KVec<file::SyncItem>,
+        syncs: KVVec<file::SyncItem>,
         in_sync_count: usize,
         cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
