@@ -12236,7 +12236,16 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 				reinit_completion(&dcp->s2r_dart_done);
 				WRITE_ONCE(dcp->s2r_active, true);
 			}
-			_dcp_poweroff(dcp);
+			if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+				ret = iomfb_s2r_power_v27(dcp, false, true, false);
+				if (ret) {
+					dcp_s2r_dart_end(dcp);
+					dev_err(dev, "no reply to set_power_state(0): %d\n", ret);
+					goto err_unwind;
+				}
+			} else {
+				_dcp_poweroff(dcp);
+			}
 			powered_off = true;
 			if (t6040) {
 				if (iomfb_wait_channels_idle(dcp, 200))
@@ -12292,7 +12301,16 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 			goto err_unwind;
 		}
 	}
-	ret = iomfb_s2r_500_v26_6_desktop(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		if (!dcp->v27_methods || !dcp->v27_methods[dcpep_unnamed_500].tag[0]) {
+			dev_err(dev, "no AP-link release tag in firmware 27 method table\n");
+			ret = -EOPNOTSUPP;
+			goto err_unwind;
+		}
+		ret = iomfb_s2r_500_v27(dcp);
+	} else {
+		ret = iomfb_s2r_500_v26_6_desktop(dcp);
+	}
 	if (ret) {
 		dev_err(dev, "no reply to A500: %d\n", ret);
 		goto err_unwind;
@@ -12623,20 +12641,39 @@ static int dcp_t6041_recommit(struct apple_dcp *dcp)
 	bool modeset;
 	int ret;
 
-	reinit_completion(&dcp->s2r_hpd_done);
-	iomfb_poweron_v26_6_desktop(dcp);
-	if (dcp->desktop && dcp->desktop->poweron_result) {
-		dev_err(dcp->dev, "display power-on after the sleep failed (%u)\n",
-			dcp->desktop->poweron_result);
-		return dcp->desktop->poweron_result == 1 ? -ETIMEDOUT : -EIO;
-	}
-	if (!wait_for_completion_timeout(&dcp->s2r_hpd_done, msecs_to_jiffies(1000))) {
-		dev_err(dcp->dev, "no D575 hotplug %lld ms after power-on\n",
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		WRITE_ONCE(dcp->pipe_off, false);
+		WRITE_ONCE(dcp->afk_power_gen, dcp->afk_power_gen + 1);
+		WRITE_ONCE(dcp->s2r_dart_err, 0);
+		reinit_completion(&dcp->s2r_dart_done);
+		WRITE_ONCE(dcp->s2r_active, true);
+		ret = iomfb_s2r_power_v27(dcp, true, true, true);
+		if (ret) {
+			dcp_s2r_dart_end(dcp);
+			dev_err(dcp->dev, "display power-on after the sleep failed (%d)\n", ret);
+			return ret;
+		}
+		if (!wait_for_completion_timeout(&dcp->s2r_dart_done,
+						 msecs_to_jiffies(DCP_S2R_D572_TIMEOUT_MS)))
+			dev_warn(dcp->dev, "no D572 %lld ms after power-on\n",
+				 ktime_ms_delta(ktime_get(), start));
+		dcp_s2r_dart_end(dcp);
+	} else {
+		reinit_completion(&dcp->s2r_hpd_done);
+		iomfb_poweron_v26_6_desktop(dcp);
+		if (dcp->desktop && dcp->desktop->poweron_result) {
+			dev_err(dcp->dev, "display power-on after the sleep failed (%u)\n",
+				dcp->desktop->poweron_result);
+			return dcp->desktop->poweron_result == 1 ? -ETIMEDOUT : -EIO;
+		}
+		if (!wait_for_completion_timeout(&dcp->s2r_hpd_done, msecs_to_jiffies(1000))) {
+			dev_err(dcp->dev, "no D575 hotplug %lld ms after power-on\n",
+				ktime_ms_delta(ktime_get(), start));
+			return -ETIMEDOUT;
+		}
+		dev_dbg(dcp->dev, "D575 hotplug ready %lld ms after power-on\n",
 			ktime_ms_delta(ktime_get(), start));
-		return -ETIMEDOUT;
 	}
-	dev_dbg(dcp->dev, "D575 hotplug ready %lld ms after power-on\n",
-		ktime_ms_delta(ktime_get(), start));
 	if (iomfb_wait_channels_idle(dcp, 200)) {
 		dev_err(dcp->dev, "display calls still in flight after D575\n");
 		return -ETIMEDOUT;
