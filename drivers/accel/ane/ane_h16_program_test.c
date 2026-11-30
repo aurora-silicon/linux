@@ -2742,11 +2742,86 @@ static void program_sleep_replay_test(struct kunit *test)
 	ane_h16_session_put(&f->s, p);
 }
 
+/*
+ * Exported surface regions (mmap or dma-buf) may hold live producer writes
+ * across runtime idle; cold replay must leave them untouched while restoring
+ * non-exported code, weight, and scratch regions from the snapshot.
+ */
+static void program_sleep_replay_preserves_exported_surface_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	struct ane_h16_export *exp = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	unsigned int replayed, i, exported_idx;
+	u64 first;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.lock = lock;
+	f->strict = true;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_export(&f->s, p, 0, &exp), 0);
+	exported_idx = p->surfaces[0] - p->regions;
+
+	for (i = 0; i < p->plan.count; i++)
+		memset(p->regions[i].cpu, i == exported_idx ? 0x5a : 0xa5, p->regions[i].size);
+
+	ane_h16_session_sleep(&f->s, true);
+	fw_cold_boot(f);
+	ane_h16_session_restart(&f->s);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_replay(&f->s, &replayed, &first), 0);
+	ane_h16_session_sleep(&f->s, false);
+	KUNIT_EXPECT_EQ(test, replayed, 1U);
+
+	for (i = 0; i < p->plan.count; i++) {
+		const struct ane_h16_hwx_region *r = &p->plan.regions[i];
+
+		if (i == exported_idx) {
+			KUNIT_EXPECT_FALSE(test, memchr_inv(p->regions[i].cpu, 0x5a,
+							    p->regions[i].size));
+		} else {
+			KUNIT_EXPECT_EQ(test, memcmp(p->regions[i].cpu,
+						     (const u8 *)p->snapshot.bytes + r->file_offset,
+						     r->file_size), 0);
+			KUNIT_EXPECT_FALSE(test, memchr_inv((u8 *)p->regions[i].cpu + r->file_size,
+							    0, p->regions[i].size - r->file_size));
+		}
+	}
+
+	ane_h16_export_put(exp);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+	ane_h16_session_flush_exports(&f->s);
+}
+
+/* An O_NONBLOCK session entry run from another task. */
+struct prog_nonblock_enter {
+	struct ane_h16_session *s;
+	struct completion done;
+	int ret;
+};
+
+static int prog_nonblock_enter_thread(void *data)
+{
+	struct prog_nonblock_enter *e = data;
+
+	e->ret = ane_h16_session_enter(e->s, true);
+	if (!e->ret)
+		mutex_unlock(e->s->lock);
+	complete(&e->done);
+	return 0;
+}
+
 /* Requests during the cycle wait at the gate; O_NONBLOCK gets -EAGAIN. */
 static void program_sleep_nonblock_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
 	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct prog_nonblock_enter *e;
+	struct task_struct *thread;
+	unsigned long waited;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_NOT_NULL(test, lock);
@@ -2756,7 +2831,26 @@ static void program_sleep_nonblock_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_session_enter(&f->s, true), -EAGAIN);
 	ane_h16_session_sleep(&f->s, false);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_enter(&f->s, true), 0);
+	/*
+	 * With the lock held (as a sleep holds it across gate release), an
+	 * O_NONBLOCK entry from another task fails at once.
+	 */
+	e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->s = &f->s;
+	init_completion(&e->done);
+	thread = kthread_run(prog_nonblock_enter_thread, e, "ane-prog-test-enter");
+	if (IS_ERR(thread)) {
+		mutex_unlock(lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&e->done, HZ * 2);
 	mutex_unlock(lock);
+	if (!waited)
+		wait_for_completion(&e->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, e->ret, -EAGAIN);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_enter(&f->s, false), 0);
 	mutex_unlock(lock);
 }
@@ -3096,6 +3190,134 @@ static void program_pipeline_arena_pressure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->busy_off, 2U);
 }
 
+/* An acquire of a program's surfaces run from another task. */
+struct prog_acquirer {
+	struct ane_h16_session *s;
+	struct ane_h16_program *p;
+	struct completion done;
+	bool nonblock;
+	int ret;
+};
+
+static int prog_acquire_thread(void *data)
+{
+	struct prog_acquirer *t = data;
+
+	mutex_lock(t->s->lock);
+	t->ret = ane_h16_session_acquire(t->s, t->p, t->nonblock);
+	if (!t->ret)
+		ane_h16_session_release(t->s, t->p);
+	mutex_unlock(t->s->lock);
+	/* All: the test may wait for it more than once. */
+	complete_all(&t->done);
+	return 0;
+}
+
+/* Whether a task waits on the session's queue. */
+static bool prog_has_waiter(struct prog_fw *f)
+{
+	/* Unlocked peek: polled only until a worker has gone to sleep there. */
+	return waitqueue_active(&f->s.wake);
+}
+
+static bool prog_acquire_run(struct prog_acquirer *t, struct prog_fw *f,
+			     struct ane_h16_program *p, bool nonblock)
+{
+	t->s = &f->s;
+	t->p = p;
+	t->nonblock = nonblock;
+	init_completion(&t->done);
+	return !IS_ERR(kthread_run(prog_acquire_thread, t, "ane-h16-test-acquire"));
+}
+
+/* A system sleep closing the session, run from another task. */
+struct prog_sleeper {
+	struct ane_h16_session *s;
+	struct completion done;
+};
+
+static int prog_sleep_thread(void *data)
+{
+	struct prog_sleeper *z = data;
+
+	ane_h16_session_sleep(z->s, true);
+	complete_all(&z->done);
+	return 0;
+}
+
+/*
+ * A program's surfaces are owned. O_NONBLOCK acquire fails with -EAGAIN at
+ * once. A blocking acquire waits for them, but leaves with -EINPROGRESS when
+ * a system sleep closes the session, before the owner lets go, so its caller
+ * can wait out the sleep with no lock held.
+ */
+static void program_acquire_leaves_on_sleep_test(struct kunit *test)
+{
+	struct ane_h16_program *a, *b;
+	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
+	struct prog_acquirer *o = kunit_kzalloc(test, sizeof(*o), GFP_KERNEL);
+	struct prog_acquirer *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct prog_sleeper *z = kunit_kzalloc(test, sizeof(*z), GFP_KERNEL);
+	bool ran_o, ran_w, ran_z = false;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, o);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, z);
+	z->s = &f->s;
+	init_completion(&z->done);
+	mutex_lock(f->s.lock);
+	ret = ane_h16_session_acquire(&f->s, a, false);
+	mutex_unlock(f->s.lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* No assertion from here on: every task started is joined below. */
+	ran_o = prog_acquire_run(o, f, a, true);
+	KUNIT_EXPECT_TRUE(test, ran_o);
+	if (ran_o)
+		KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&o->done, HZ * 2), 0UL);
+
+	ran_w = prog_acquire_run(w, f, a, false);
+	KUNIT_EXPECT_TRUE(test, ran_w);
+	/* The only waiter on the session's queue: it waits for the owner. */
+	for (i = 0; ran_w && i < 2000 && !prog_has_waiter(f); i++)
+		usleep_range(1000, 2000);
+	KUNIT_EXPECT_TRUE(test, prog_has_waiter(f));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	/* The sleep closes the session, then waits for the owner to drain. */
+	if (ran_w && prog_has_waiter(f))
+		ran_z = !IS_ERR(kthread_run(prog_sleep_thread, z, "ane-h16-test-sleep"));
+	KUNIT_EXPECT_TRUE(test, ran_z);
+	if (ran_z) {
+		KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&w->done, HZ * 2), 0UL);
+		KUNIT_EXPECT_FALSE(test, completion_done(&z->done));
+	}
+
+	mutex_lock(f->s.lock);
+	ane_h16_session_release(&f->s, a);
+	mutex_unlock(f->s.lock);
+	if (ran_z) {
+		wait_for_completion(&z->done);
+		ane_h16_session_sleep(&f->s, false);
+	}
+	if (ran_o)
+		wait_for_completion(&o->done);
+	if (ran_w)
+		wait_for_completion(&w->done);
+	if (ran_o)
+		KUNIT_EXPECT_EQ(test, o->ret, -EAGAIN);
+	if (ran_z)
+		KUNIT_EXPECT_EQ(test, w->ret, -EINPROGRESS);
+	/* Nothing ran: no request owns anything, and the session is open. */
+	KUNIT_EXPECT_EQ(test, f->s.active, 0U);
+	KUNIT_EXPECT_EQ(test, f->s.running, 0U);
+	KUNIT_EXPECT_FALSE(test, a->executing);
+	KUNIT_EXPECT_FALSE(test, f->s.asleep);
+}
+
 /* Copy-out retains ownership after the terminal report and busy vote end. */
 static void program_pipeline_surface_owner_test(struct kunit *test)
 {
@@ -3107,7 +3329,7 @@ static void program_pipeline_surface_owner_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	/* Emulate the ioctl between its acquire and run, before copy-in. */
 	mutex_lock(f->s.lock);
-	ret = ane_h16_session_acquire(&f->s, a);
+	ret = ane_h16_session_acquire(&f->s, a, false);
 	mutex_unlock(f->s.lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	t = pipeline_start(test, f, a);
@@ -3941,17 +4163,18 @@ static void fw_boot_allocations(struct kunit *test, struct prog_fw *f)
 
 /*
  * Every live program holds a 2 MiB EXPP process pool, which the firmware
- * asks for during CREATE and waits for. Six programs at once on the Neo
- * went past the 12 MiB shared quota: the pool was refused, the CREATE
- * stalled, and the quarantine took the five other programs with it. Now
- * the LOAD past the quota fails with -ENOSPC before any traffic, the
- * engine stays up, the other programs keep running, and a closed
- * program's pool serves the next LOAD.
+ * asks for during CREATE and waits for. Going past the shared quota used to
+ * refuse the pool, stall CREATE, and quarantine the other programs with it.
+ * Now the LOAD past the quota fails with -ENOSPC before any traffic, the
+ * engine stays up, the other programs keep running, and a closed program's
+ * pool serves the next LOAD. Prior shared usage is pre-charged near the
+ * quota because the fake firmware holds 32 programs at most.
  */
 static void program_process_pool_quota_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
-	struct ane_h16_program *p[ANE_FW_SHARED_TOTAL / SZ_2M + 1] = {}, *q = NULL;
+	const unsigned int room = 6;
+	struct ane_h16_program *p[7] = {}, *q = NULL;
 	unsigned int i, n = 0, count, allocs;
 	int ret;
 
@@ -3959,6 +4182,7 @@ static void program_process_pool_quota_test(struct kunit *test)
 	f->s.ops = &fw_session_ops_hung;
 	f->t.native_free = true;
 	f->expp = true;
+	f->t.shared_bytes = ANE_FW_SHARED_TOTAL - room * SZ_2M;
 	fw_boot_allocations(test, f);
 	while (n < ARRAY_SIZE(p)) {
 		count = f->count;
@@ -3968,8 +4192,8 @@ static void program_process_pool_quota_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, f->count, count + 2);
 		n++;
 	}
-	/* 16 KiB of the quota is the firmware's: room for one pool less. */
-	KUNIT_EXPECT_EQ(test, n, (unsigned int)(ANE_FW_SHARED_TOTAL / SZ_2M - 1));
+	/* 16 KiB of the remaining quota is the firmware's: room for one pool less. */
+	KUNIT_EXPECT_EQ(test, n, room - 1);
 	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
 	KUNIT_EXPECT_PTR_EQ(test, p[n], NULL);
 	KUNIT_EXPECT_EQ(test, f->count, count);
@@ -4033,13 +4257,15 @@ static void program_process_pool_nomem_test(struct kunit *test)
 static void program_process_pool_late_free_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
-	struct ane_h16_program *p[ANE_FW_SHARED_TOTAL / SZ_2M] = {}, *q = NULL;
+	const unsigned int room = 6;
+	struct ane_h16_program *p[6] = {}, *q = NULL;
 	unsigned int i, allocs;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->s.ops = &fw_session_ops_hung;
 	f->t.native_free = true;
 	f->expp = true;
+	f->t.shared_bytes = ANE_FW_SHARED_TOTAL - room * SZ_2M;
 	for (i = 0; i < ARRAY_SIZE(p); i++)
 		KUNIT_ASSERT_EQ(test, fw_load_program(f, &p[i]), 0);
 	KUNIT_EXPECT_EQ(test, f->t.shared_bytes, (size_t)ANE_FW_SHARED_TOTAL);
@@ -4266,10 +4492,12 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_pipeline_bound_test),
 	KUNIT_CASE(program_pipeline_arena_pressure_test),
 	KUNIT_CASE(program_pipeline_surface_owner_test),
+	KUNIT_CASE(program_acquire_leaves_on_sleep_test),
 	KUNIT_CASE(program_pipeline_timeout_test),
 	KUNIT_CASE(program_pipeline_quarantine_test),
 	KUNIT_CASE(program_pipeline_sleep_test),
 	KUNIT_CASE(program_sleep_replay_test),
+	KUNIT_CASE(program_sleep_replay_preserves_exported_surface_test),
 	KUNIT_CASE(program_sleep_nonblock_test),
 	KUNIT_CASE(program_sleep_replay_failure_test),
 	KUNIT_CASE(program_sleep_replay_deferred_test),

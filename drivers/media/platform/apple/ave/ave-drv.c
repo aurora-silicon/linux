@@ -156,6 +156,37 @@ const struct ave_variant ave_t8103 = {
 };
 
 /*
+ * The M4 Max with the macOS 27.2 (26B123) stub, as on the MacBook Pro
+ * (J616c): the bootloader preloads TEXT 0x154000 and DATA 0x130000 (ADT
+ * segment-ranges) and records TEXT CRC 05baded1. It is the M4 Max's build
+ * of the firmware version the M4 runs on 27.2, and it starts as the other
+ * 27.2 builds do: the boot configuration names the same device number as
+ * the handshake type, here 25, and it speaks the 26B123 command layout. The
+ * 25G83 start (device 27) does not apply to it. The coprocessor and its
+ * start are the M4 Pro's. The word at TEXT 0x4224 is left zero by the
+ * J616c's loader; a loader that sets it is retried with it zeroed. Both
+ * encoders take this build; only the first (ADT ave0) has run it, as the
+ * loader leaves the second disabled.
+ */
+static const struct ave_fw_build ave_t6041_26b123_builds[] = {
+	{ "26B123", 0x154000, 0x130000, AVE_FW_TEXT_CRC_T6041_26B123, 0x4224 },
+};
+
+static const struct ave_variant ave_t6041_26b123 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t6041_26b123_builds,
+	.build_count = ARRAY_SIZE(ave_t6041_26b123_builds),
+	.boot_device_id = 25,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 25,
+	.lfs_ref_scale = 2,
+	.boot_qualified = true,
+};
+
+/*
  * The M4 Pro (T6040 in the ADT, apple,t6041 in the DT) starts its encoder
  * like the A18 Pro: same coprocessor registers and boot sequence, its own
  * device ID and type. The M4 Max (J575c) runs its first encoder, ADT ave0
@@ -180,6 +211,7 @@ const struct ave_variant ave_t6041 = {
 	.device_type = 25,
 	.lfs_ref_scale = 2,
 	.boot_qualified = true,
+	.next_build = &ave_t6041_26b123,
 };
 
 /*
