@@ -1707,6 +1707,8 @@ static const struct apple_sleep_soc t6000_sleep_soc = {
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
 	.smc_keys_refuse = true,
+	/* slpa and the SMC's AP 0x201 before the PMP's stop, as macOS has them */
+	.smc_before_peers = true,
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	/*

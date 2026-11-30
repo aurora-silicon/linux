@@ -895,6 +895,11 @@ struct apple_sleep_soc {
 	bool sep_dev_disable;
 	/* ... before the point of no return, where a failed write still refuses the sleep */
 	bool smc_keys_refuse;
+	/*
+	 * Gen 1: the SMC hears slpa after SEP's stop but before the other coprocessors', the PMP
+	 * among them, as macOS orders them, instead of after every one of them.
+	 */
+	bool smc_before_peers;
 	/* Live coprocessors with DRAM buffers require WAKE_SLP_DDR across sleep. */
 	bool coproc_slp_ddr;
 	/*
@@ -6988,12 +6993,18 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	}
 	s->soc->ops->prepare_regs(s);
 	s->regs_staged = true;
+	if (s->soc->smc_before_peers && !s->soc->ops->commit_notice &&
+	    apple_sleep_smc_defer_notice()) {
+		ret = apple_sleep_smc_late_notice(s);
+		if (ret)
+			panic("Apple SMC sleep notice failed before peer stop: %d", ret);
+	}
 	apple_sleep_coprocs_stop(s, false);
 	if (s->soc->ops->commit_notice) {
 		ret = s->soc->ops->commit_notice(s);
 		if (ret)
 			panic("Apple committed SMC notice failed after peer stop: %d", ret);
-	} else if (apple_sleep_smc_defer_notice()) {
+	} else if (apple_sleep_smc_defer_notice() && !s->soc->smc_before_peers) {
 		/* Gen 1: the SMC hears last, after SEP and the other coprocessors stopped. */
 		ret = apple_sleep_smc_late_notice(s);
 		if (ret)
