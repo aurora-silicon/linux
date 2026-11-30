@@ -114,6 +114,17 @@ bool apple_mbox_send_ready(struct apple_mbox *mbox);
 int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status);
 int apple_mbox_restore(struct apple_mbox *mbox);
 int apple_mbox_poll(struct apple_mbox *mbox);
+
+/* Both FIFOs' control words, and whether each is empty: plain ASC mailboxes only. */
+struct apple_mbox_fifo_state {
+	u32 a2i_control;
+	u32 i2a_control;
+	bool a2i_empty;
+	bool i2a_empty;
+};
+
+/* Read-only, safe with interrupts off. -EOPNOTSUPP where the words aren't full/empty flags. */
+int apple_mbox_fifo_state(struct apple_mbox *mbox, struct apple_mbox_fifo_state *st);
 /* Narrow no-post-callback-MMIO receive; see provider's supported transport guard. */
 bool apple_mbox_poll_one_supported(struct apple_mbox *mbox);
 int apple_mbox_poll_one(struct apple_mbox *mbox);

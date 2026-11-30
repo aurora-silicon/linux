@@ -1040,6 +1040,18 @@ int apple_mbox_poll(struct apple_mbox *mbox)
 }
 EXPORT_SYMBOL(apple_mbox_poll);
 
+int apple_mbox_fifo_state(struct apple_mbox *mbox, struct apple_mbox_fifo_state *st)
+{
+	if (mbox->hw->is_ascwrap_v8 || mbox->hw->counted_fifo)
+		return -EOPNOTSUPP;
+	st->a2i_control = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+	st->i2a_control = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	st->a2i_empty = st->a2i_control & mbox->hw->control_empty;
+	st->i2a_empty = st->i2a_control & mbox->hw->control_empty;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_fifo_state);
+
 /* RAM-only capability check, before a client sends an irreversible request. */
 bool apple_mbox_poll_one_supported(struct apple_mbox *mbox)
 {
