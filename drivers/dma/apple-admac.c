@@ -616,12 +616,16 @@ static size_t admac_cyclic_pos_at_period_end(const struct admac_tx *adtx,
  * fetched one as in progress, so admac_cyclic_pos() reads a whole period
  * behind: at the period's end the position steps back to the period's
  * start, and the PCM core takes that for a wrap of the whole buffer and
- * stops the stream for an underrun (every period's end, on the J815 with
- * an HDMI TV and with a DisplayPort monitor alike). A position behind the
- * last one reported is such a read: the period whose report is pending is
- * done. Never past what was submitted, never behind the last position.
+ * stops the stream for an underrun (at every period's end; seen on the
+ * J815 with an HDMI TV). A position behind the last one reported is such
+ * a read: the period whose report is pending is done, provided the
+ * period after it was submitted. That is counted in descriptors, not
+ * compared with submitted_pos: with a buffer of a few periods the
+ * descriptors in flight can span more than a buffer, beyond what
+ * admac_cyclic_pos_after() can order. Never behind the last position.
  */
-static size_t admac_display_pos(const struct admac_tx *adtx, size_t pos)
+static size_t admac_display_pos(const struct admac_tx *adtx,
+				const struct admac_residue_read *r, size_t pos)
 {
 	size_t ahead;
 
@@ -629,11 +633,11 @@ static size_t admac_display_pos(const struct admac_tx *adtx, size_t pos)
 	    admac_cyclic_pos_after(adtx, adtx->reported_pos, pos))
 		return pos;
 
+	if (admac_read_reports(r) + 2 > adtx->nperiods_outstanding)
+		return adtx->reported_pos;
 	ahead = (pos + adtx->period_len) % (2 * adtx->buf_len);
-	if (admac_cyclic_pos_after(adtx, adtx->reported_pos, ahead) &&
-	    !admac_cyclic_pos_after(adtx, adtx->submitted_pos, ahead))
-		return ahead;
-	return adtx->reported_pos;
+	return admac_cyclic_pos_after(adtx, adtx->reported_pos, ahead) ?
+	       ahead : adtx->reported_pos;
 }
 
 /*
@@ -669,7 +673,7 @@ static u32 admac_cyclic_read_residue(struct admac_data *ad, int channo,
 	if (i == ADMAC_RESIDUE_READS)
 		pos = admac_cyclic_pos_at_period_end(adtx, &r);
 	else if (ad->display)
-		pos = admac_display_pos(adtx, pos);
+		pos = admac_display_pos(adtx, &r, pos);
 	adtx->reported_pos = pos;
 
 	return adtx->buf_len - pos % adtx->buf_len;
