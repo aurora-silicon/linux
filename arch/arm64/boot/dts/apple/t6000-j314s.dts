@@ -40,6 +40,18 @@
 };
 
 /*
+ * The SMC's sleep keys and wake record: pmVC is written 0x100 between slpw and slpa, as macOS
+ * does; the wake reasons are the ADT's smc-pmu event_name-bitN.
+ */
+&smc {
+	apple,sleep-pmvc = <0x100>;
+	apple,wake-reasons = <0 8 9 10 11 12 14 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "sdconn", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/*
  * From the J314s platform device tree (/arm-io/spi2/mesa): the power line
  * is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready line
  * is pin 195, the same lines as J316s.

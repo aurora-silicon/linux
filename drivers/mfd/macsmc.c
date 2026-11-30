@@ -774,6 +774,11 @@ static int apple_smc_probe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "apple,t8103-smc") ||
 	    of_device_is_compatible(dev->of_node, "apple,t8112-smc"))
 		smc->saved_enabled = true;
+	/* T6000 is told in the same place as T8103, after the other coprocessors stopped. */
+	smc->sleep_t6000 = apple_t6000_sleep_described() &&
+		of_device_is_compatible(dev->of_node, "apple,t6000-smc");
+	if (smc->sleep_t6000)
+		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
 		return dev_err_probe(dev, PTR_ERR(smc->sram_base), "Failed to map SRAM region");
@@ -1185,7 +1190,12 @@ static int apple_smc_notice_on(struct apple_smc *smc, bool *mbsw, bool later)
 	int ret, error = 0;
 
 	if (!smc->saved_wake) {
-		ret = apple_smc_ap_power(smc, true);
+		/* T6000: an idle AP gets every key refused, so AP ON gets three tries. */
+		unsigned int tries = smc->sleep_t6000 ? 3 : 1;
+
+		do {
+			ret = apple_smc_ap_power(smc, true);
+		} while (ret && --tries);
 		if (ret)
 			dev_err(smc->dev, "SMC did not take the wake notice: %d\n", ret);
 		apple_smc_set_ap_notified(smc, false);
@@ -1579,6 +1589,7 @@ static int apple_smc_sleep_saved_begin(void *data)
 	smc->saved_scope = true;
 	smc->saved_committed = false;
 	smc->saved_pmvc_sent = false;
+	smc->gen1_keys_sent = false;
 	/* Drain only a bounded prefix before reserving any ID. An old reply
 	 * cannot satisfy a fresh command or a stale AP completion a new post.
 	 */
@@ -1829,6 +1840,39 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
  * resume, except on gen 1, whose are drained once the AP's power-down is
  * answered.
  */
+/* Gen 1: pmVC (where the SMC has one), then WKTP, as macOS writes them before slpa. */
+static int apple_smc_sleep_gen1_keys(struct apple_smc *smc)
+{
+	u8 wktp = 2;
+	int ret;
+
+	if (smc->sleep_pmvc_set) {
+		ret = apple_smc_saved_write_u32(smc, SMC_KEY(pmVC), smc->sleep_pmvc);
+		if (ret)
+			return ret;
+	}
+	return apple_smc_saved_write(smc, SMC_KEY(WKTP), &wktp, sizeof(wktp));
+}
+
+/* The same, where the sleep driver asks for them while a failure still refuses the sleep */
+static int apple_smc_sleep_keys(void *data)
+{
+	struct apple_smc *smc = data;
+	int ret;
+
+	lockdep_assert_held(&smc->mutex);
+	if (!irqs_disabled() || !smc->saved_scope || !smc->sleep_warned ||
+	    smc->saved_committed || smc->ap_notified || !apple_sleep_smc_gen1_keys())
+		return -EINVAL;
+	ret = apple_smc_sleep_gen1_keys(smc);
+	if (ret) {
+		dev_err(smc->dev, "SMC sleep keys failed: %d\n", ret);
+		return ret;
+	}
+	smc->gen1_keys_sent = true;
+	return 0;
+}
+
 static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 {
 	struct apple_smc *smc = data;
@@ -1841,25 +1885,29 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		return -EINVAL;
 
 	smc->saved_committed = true;
-	/* Gen 1 (T8103): WKTP between slpw and slpa; this SMC has no pmVC. */
-	if (apple_sleep_smc_gen1_keys()) {
-		u8 wktp = 2;
-
-		ret = apple_smc_saved_write(smc, SMC_KEY(WKTP), &wktp, sizeof(wktp));
+	/*
+	 * Gen 1 (T8103): WKTP between slpw and slpa; this SMC has no pmVC. T6000's has: with
+	 * apple,sleep-pmvc, pmVC goes first, then WKTP, as macOS writes them there.
+	 */
+	if (apple_sleep_smc_gen1_keys() && !smc->gen1_keys_sent) {
+		ret = apple_smc_sleep_gen1_keys(smc);
 		if (ret)
 			goto out;
 	}
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
 	if (ret)
 		goto out;
-	mdelay(SMC_SLEEP_ARM_MS);
+	/* T6000: the AP idle notice right behind slpa's answer, with no gap after it either. */
+	if (!smc->sleep_t6000)
+		mdelay(SMC_SLEEP_ARM_MS);
 	smc->ap_notified = true;
 	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
 	if (!ret) {
 		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
 		if (apple_sleep_smc_gen1_keys())
 			apple_smc_saved_drain(smc);
-		mdelay(apple_sleep_smc_settle_ms() ?: SMC_SLEEP_IDLE_MS);
+		if (!smc->sleep_t6000)
+			mdelay(apple_sleep_smc_settle_ms() ?: SMC_SLEEP_IDLE_MS);
 	}
 out:
 	smc->saved_notice_error = ret;
@@ -1868,6 +1916,7 @@ out:
 
 static const struct apple_sleep_smc_saved_ops apple_smc_j813_saved_ops = {
 	.begin = apple_smc_sleep_saved_begin,
+	.keys = apple_smc_sleep_keys,
 	.late_notice = apple_smc_sleep_after_peers,
 	.end = apple_smc_j813_saved_end,
 };
@@ -1958,10 +2007,25 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 			smc->sleep_policy = NULL;
 		return ret;
 	}
-	if (apple_sleep_debug_link_up())
+	if (apple_sleep_debug_link_up()) {
 		smc->sleep_warn_late = true;
-	else
+	} else if (smc->sleep_t6000) {
+		int ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
+
+		if (ret) {
+			/*
+			 * No sleep without the warning. A write that timed out may still have
+			 * reached the SMC, and .complete is not called after a failed .prepare.
+			 */
+			dev_err(smc->dev, "Failed to issue MBSE = slpw: %d\n", ret);
+			if (ret == -ETIMEDOUT)
+				apple_smc_write_mbse(smc, SMC_KEY(waka));
+			return ret;
+		}
+		smc->sleep_warned = true;
+	} else {
 		apple_smc_sleep_warn(smc);
+	}
 
 	if (apple_sleep_smc_defer_notice())
 		return apple_sleep_smc_register_saved(smc->dev, &apple_smc_j813_saved_ops, smc);
