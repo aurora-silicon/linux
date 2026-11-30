@@ -32,7 +32,9 @@ this is not GPU execution. Checks:
   firmware-cached on G17P, where the host never stores to one after a kick
   named it: another context gets a new graph instead of a retargeted one, the
   work slot is written only before the graph's first kick, and the context's
-  render channel keeps that slot.
+  render channel keeps that slot. Cached queue-state backing stays mapped until
+  firmware stop under either release policy; a full family falls back to fresh
+  uncached allocations.
 
 `--mutation` applies one known-bad change to the compiled copy; the run must
 then fail.
@@ -301,6 +303,8 @@ pub fn geometry(family: usize, variant: usize) -> (usize, usize) {
     match family {
         0 if variant == 3 => (2 * page, page),
         1 => (2 * page, page),
+        // Compare reusable queue state with BASE. cached_queue_lifetimes covers cached records.
+        2 => (page, 0),
         _ => (page, page),
     }
 }
@@ -413,7 +417,8 @@ pub mod now {
     fn fence(pool: &Pool, family: Family, id: u64) -> Option<u64> {
         let inner = pool.inner.lock();
         let begin = family as usize * POOL_SLOTS;
-        inner.returned[begin..begin + POOL_SLOTS].iter().flatten().find(|e| e.object.id == id).map(|e| e.fence)
+        inner.returned[begin..begin + POOL_SLOTS].iter().flatten()
+            .find(|e| e.object.id == id).and_then(|e| e.fence)
     }
 
     fn returns(pool: &Pool) -> [u64; 3] {
@@ -467,6 +472,41 @@ pub mod now {
             assert!(unmapped(ws_id));
         }
         println!("uncached pooled: prefix == 0 skips firmware caching while keeping fencing, reuse and retention");
+    }
+
+    /// A new graph gets fresh backing even after the previous owner's control fence.
+    pub fn cached_queue_lifetimes() {
+        for after_release in [true, false] {
+            crate::forget_unmapped();
+            crate::channel::set(0, 0);
+            let next = Cell::new(1);
+            let alloc = Allocator { next: &next };
+            let pool = Pool::new(after_release).unwrap();
+            let mut cached = Vec::new();
+            let page = mmu::UAT_PGSZ;
+            for generation in 0..=POOL_SLOTS {
+                let queues = pool.allocate(&alloc, Family::QueueState, 2 * page, page,
+                                           0, CpuMap::WriteCombined).unwrap();
+                for &(id, va) in &cached {
+                    assert!(!unmapped(id), "cached queue unmapped before firmware stop");
+                    assert_ne!(id, queues.id,
+                               "cached queue backing reused, after_release={after_release}");
+                    assert_ne!(va, queues.gpu_va(), "cached queue address reused");
+                }
+                if generation < POOL_SLOTS {
+                    assert!(queues.lease.is_some());
+                    cached.push((queues.id, queues.gpu_va()));
+                } else {
+                    assert!(queues.lease.is_none(), "capacity must fall back to uncached queues");
+                }
+                drop(queues);
+                crate::channel::publish();
+                crate::channel::consume(1);
+            }
+            pool.stop_after_firmware();
+            assert!(cached.iter().all(|&(id, _)| unmapped(id)));
+        }
+        println!("cached queues: distinct backing until firmware stop under both fence policies");
     }
 
     /// Each return class decides the fence; reuse never waits on a met fence.
@@ -697,7 +737,7 @@ pub mod now {
                         let inner = pool.inner.lock();
                         let begin = Family::WorkState as usize * POOL_SLOTS;
                         (inner.reserved[1], inner.returned[begin..begin + POOL_SLOTS].iter().flatten()
-                            .any(|e| e.fence <= witnessed))
+                            .any(|e| e.ready(witnessed)))
                     };
                     let object = work_state(&pool, &alloc);
                     match expected.remove(&object.id) {
@@ -945,6 +985,7 @@ pub mod now {
 }
 
 fn main() {
+    now::cached_queue_lifetimes();
     now::uncached_pooled();
     now::return_classes();
     now::full_family();
@@ -1072,6 +1113,9 @@ def main():
                           check=True, capture_output=True, text=True).stdout
     # BASE's decisions with reuse limited to met fences: a full family never overruns.
     base = replace(base_text, 'Some((index, _, ready)) if ready || !room => {', 'Some((index, _, ready)) if ready => {')
+    # BASE predates uncached queue state. A zero prefix keeps its lease and needs no conversion.
+    base = replace(base, 'if !reserved {\n            return Ok(result);',
+                   'if !reserved || prefix == 0 {\n            return Ok(result);')
     source_rules(ctx, observation, DRIVER)
 
     policy = {'context': ctx, 'compute': (DRIVER / 'g17/queue/compute.rs').read_text(),
