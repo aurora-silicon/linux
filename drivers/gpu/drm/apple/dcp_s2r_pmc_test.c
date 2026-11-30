@@ -21,6 +21,12 @@ struct dcp_s2r_pmc_test_ctx {
 	unsigned int fail_boot_until;
 	unsigned int fail_display_until;
 	unsigned int skip_d572_until;
+	unsigned int stop_streams_calls;
+	unsigned int fail_stop_streams_until;
+	unsigned int mailbox_off_calls;
+	unsigned int map_power_calls;
+	/* The first map_power() call that fails, 0 for none. */
+	unsigned int fail_map_power_from;
 	u32 boot_cpu_control;
 	u32 display_cpu_control;
 };
@@ -40,6 +46,9 @@ static int dcp_s2r_pmc_test_map_power(struct apple_dcp *dcp, void __iomem **ps,
 {
 	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
 
+	ctx->map_power_calls++;
+	if (ctx->fail_map_power_from && ctx->map_power_calls >= ctx->fail_map_power_from)
+		return -ENOMEM;
 	*ps = (void __iomem __force *)ctx->ps_regs;
 	*pwrgate = NULL;
 	*pmc = NULL;
@@ -101,6 +110,24 @@ static int dcp_s2r_pmc_test_display_on(struct apple_dcp *dcp)
 	return 0;
 }
 
+/* The display DART streams: stopped, unless the test fails the stop. */
+static int dcp_s2r_pmc_test_stop_streams(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
+
+	ctx->stop_streams_calls++;
+	if (ctx->stop_streams_calls <= ctx->fail_stop_streams_until)
+		return -ETIMEDOUT;
+	return 0;
+}
+
+static void dcp_s2r_pmc_test_mailbox_off(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
+
+	ctx->mailbox_off_calls++;
+}
+
 static const struct dcp_s2r_test_ops dcp_s2r_pmc_test_ops = {
 	.map_power = dcp_s2r_pmc_test_map_power,
 	.ps_sync = dcp_s2r_pmc_test_ps_sync,
@@ -109,6 +136,8 @@ static const struct dcp_s2r_test_ops dcp_s2r_pmc_test_ops = {
 	.pmc_on = dcp_s2r_pmc_test_pmc_on,
 	.boot = dcp_s2r_pmc_test_boot,
 	.display_on = dcp_s2r_pmc_test_display_on,
+	.stop_streams = dcp_s2r_pmc_test_stop_streams,
+	.mailbox_off = dcp_s2r_pmc_test_mailbox_off,
 	.d572_timeout_ms = 20,
 };
 
@@ -146,6 +175,8 @@ dcp_s2r_pmc_test_init(struct kunit *test, unsigned int fail_pmc_until,
 	ctx->skip_d572_until = skip_d572_until;
 
 	init_completion(&ctx->dcp.s2r_dart_done);
+	mutex_init(&ctx->dcp.s2r_dart_lock);
+	init_waitqueue_head(&ctx->dcp.channels_idle_wq);
 	iomfb_queue_init(&ctx->dcp);
 	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_s2r_pmc_test_noop);
 	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_s2r_pmc_test_noop);
@@ -345,6 +376,99 @@ static void dcp_s2r_pmc_dpms_retry_after_d572_timeout(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
 }
 
+static void dcp_s2r_pmc_dpms_stream_stop_failure_keeps_domains(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 1, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->fail_stop_streams_until = 1;
+	dcp->dpms_powered_off = true;
+	dcp->s2r_fw_down = true;
+	dcp->s2r_pmc_off = true;
+	dcp->iomfb.presentation_paused = true;
+
+	/*
+	 * Display-on fails and the unwind cannot stop the display DART streams:
+	 * the CPU is stopped, but the domains and the PMC interface stay up and
+	 * the DCP is marked crashed.
+	 */
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->stop_streams_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / 4], 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
+			(u32)GENMASK(9, 8));
+}
+
+/*
+ * The resume's firmware start (dcp_s2r_prewarm_work()) fails its boot. The
+ * DCP is left as DPMS off left it, stopped and powered down, and not crashed,
+ * only when the unwind could stop the streams and lower the domains.
+ */
+static struct dcp_s2r_pmc_test_ctx *dcp_s2r_pmc_prewarm_failed_boot(struct kunit *test,
+								    unsigned int fail_streams,
+								    unsigned int fail_map_from)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 1, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->fail_stop_streams_until = fail_streams;
+	ctx->fail_map_power_from = fail_map_from;
+	/* Never dereferenced: the mailbox goes off through the test hook. */
+	dcp->rtk = (struct apple_rtkit *)ctx;
+	dcp->dpms_powered_off = true;
+	dcp->s2r_fw_down = true;
+	dcp->s2r_pmc_off = true;
+
+	dcp_s2r_prewarm_work(&dcp->s2r_prewarm_work);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->mailbox_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->stop_streams_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / 4], 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	return ctx;
+}
+
+static void dcp_s2r_pmc_prewarm_failure_unwinds(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_prewarm_failed_boot(test, 0, 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_pmc_off);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.crashed);
+}
+
+static void dcp_s2r_pmc_prewarm_stream_stop_failure_crashes(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_prewarm_failed_boot(test, 1, 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_pmc_off);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.crashed);
+}
+
+static void dcp_s2r_pmc_prewarm_power_off_failure_crashes(struct kunit *test)
+{
+	/* The domains' power-on maps them first; the unwind's power-off cannot. */
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_prewarm_failed_boot(test, 0, 2);
+
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.crashed);
+}
+
 static void dcp_s2r_pmc_dpms_fw_already_up(struct kunit *test)
 {
 	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
@@ -365,6 +489,10 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_display_on_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_d572_timeout),
+	KUNIT_CASE(dcp_s2r_pmc_dpms_stream_stop_failure_keeps_domains),
+	KUNIT_CASE(dcp_s2r_pmc_prewarm_failure_unwinds),
+	KUNIT_CASE(dcp_s2r_pmc_prewarm_stream_stop_failure_crashes),
+	KUNIT_CASE(dcp_s2r_pmc_prewarm_power_off_failure_crashes),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_fw_already_up),
 	{}
 };
