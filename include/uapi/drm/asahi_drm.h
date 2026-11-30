@@ -543,7 +543,7 @@ enum drm_asahi_feature {
  * Registration may still be refused. A feature bit like those of enum
  * drm_asahi_feature, defined here like bit 32.
  */
-#define DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT ((1ULL) << 39)
+#define DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT ((1ULL) << 50)
 
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
