@@ -22,6 +22,38 @@ static struct device *pmp_device;
 /* The firmware is stopped for a system sleep. */
 static bool pmp_asleep;
 
+/*
+ * The reset vector (DT reg "iorvbar"), where one is described: iBoot points it at the
+ * firmware SRAM and locks it, and a sleep that cuts the PMP's power resets it.
+ */
+#define PMP_IORVBAR_LOCK	BIT_ULL(0)
+static void __iomem *pmp_iorvbar;
+static u64 pmp_iorvbar_boot;
+
+static void apple_pmp_iorvbar_init(struct device *dev)
+{
+	int idx = of_property_match_string(dev->of_node, "reg-names", "iorvbar");
+
+	pmp_iorvbar = idx >= 0 ? of_iomap(dev->of_node, idx) : NULL;
+	if (pmp_iorvbar)
+		pmp_iorvbar_boot = readq(pmp_iorvbar);
+}
+
+/* Before the firmware starts again: what iBoot left, unless it is still there, locked. */
+static void apple_pmp_iorvbar_restore(struct device *dev)
+{
+	u64 now;
+
+	if (!pmp_iorvbar)
+		return;
+	now = readq(pmp_iorvbar);
+	if (now & PMP_IORVBAR_LOCK)
+		return;
+	writeq(pmp_iorvbar_boot, pmp_iorvbar);
+	dev_dbg(dev, "reset vector %#llx after the sleep, %#llx written back\n", now,
+		pmp_iorvbar_boot);
+}
+
 int apple_pmp_register(struct device *dev, const void *data)
 {
 	int ret = 0;
@@ -32,6 +64,7 @@ int apple_pmp_register(struct device *dev, const void *data)
 	else {
 		pmp_data = data;
 		pmp_device = dev;
+		apple_pmp_iorvbar_init(dev);
 	}
 	return ret;
 }
@@ -42,6 +75,9 @@ void apple_pmp_unregister(const void *data)
 	if (pmp_data == data) {
 		pmp_data = NULL;
 		pmp_device = NULL;
+		if (pmp_iorvbar)
+			iounmap(pmp_iorvbar);
+		pmp_iorvbar = NULL;
 	}
 }
 
@@ -409,6 +445,7 @@ static int apple_pmp_resume_early(struct device *dev)
 	}
 	pmp_asleep = false;
 	pmp_rx_held = false;
+	apple_pmp_iorvbar_restore(dev);
 	ret = apple_pmp_wake(pmp_data);
 	if (ret)
 		dev_err(dev, "firmware did not come back from sleep: %d\n", ret);
