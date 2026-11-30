@@ -10141,13 +10141,130 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
 	return NULL;
 }
 
+/*
+ * hw.s2r_park (T6000's internal DCP, 13.5 firmware): a deep sleep cuts the display block's
+ * power, and a firmware still running then does not start again. So it is parked after every
+ * device's suspend, as macOS does it: A500 puts the IOMFB link to sleep, the AP goes IDLE
+ * where it did, then the IOP, and the CPU stops with the RTKit buffers kept. Not in a dry
+ * run, which cuts no power.
+ */
+static bool dcp_s2r_park_selected(struct apple_dcp *dcp)
+{
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && dcp->hw.s2r_park && !dcp->external &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 && apple_sleep_commit_stops_coprocs() &&
+	       !apple_sleep_dry_run();
+}
+
+/* The IDLE acknowledgment comes through the mailbox that dcp_hold_for_sleep() held. */
+static void dcp_s2r_park_unhold(struct apple_dcp *dcp)
+{
+	if (!dcp->rx_held)
+		return;
+	apple_rtkit_resume_rx(dcp->rtk);
+	dcp->rx_held = false;
+	dcp->s2r_unheld = true;
+}
+
+static void dcp_s2r_park(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	u32 ctrl;
+	int ret;
+
+	if (dcp->hw.adopt_live_session || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg ||
+	    READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
+		return;
+
+	dcp_s2r_park_unhold(dcp);
+	ret = iomfb_s2r_link_sleep_v13_3(dcp);
+	dev_dbg(dcp->dev, "s2r: link sleep (A500): %d\n", ret);
+	if (!ret)
+		ret = apple_rtkit_ap_power_timeout(dcp->rtk, false, 2000);
+	dcp->s2r_ap_idle = !ret;
+	ret = apple_rtkit_idle_iop(dcp->rtk);
+	if (ret) {
+		dev_warn(dcp->dev, "s2r: IOP IDLE failed: %d, not parked\n", ret);
+		/*
+		 * Not parked, so dcp_s2r_unpark() does nothing: the AP goes back ON here, which
+		 * also makes A500's link active again. Before RX is held again: the answer comes
+		 * through the mailbox.
+		 */
+		if (dcp->s2r_ap_idle) {
+			ret = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
+			if (ret)
+				dev_err(dcp->dev, "s2r: AP not back ON after a failed park: %d\n", ret);
+			dcp->s2r_ap_idle = false;
+		}
+		if (dcp->s2r_unheld) {
+			apple_rtkit_hold_rx(dcp->rtk);
+			dcp->rx_held = true;
+			dcp->s2r_unheld = false;
+		}
+		return;
+	}
+	apple_rtkit_detach_keep(dcp->rtk);
+	ctrl = readl_relaxed(control);
+	writel_relaxed(ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	dcp->s2r_parked = true;
+	dcp->sleep_fw_runs = false;
+	apple_sleep_display_quiesced(dcp->dev, true);
+	dev_dbg(dcp->dev, "s2r: parked, cpu control %#x\n", ctrl);
+}
+
+/*
+ * The parked firmware restarts warm, from what IDLE saved: the CPU runs again with the RTKit
+ * buffers kept, INIT and the endpoint map, the started endpoints started again and the AP ON
+ * if the park set it IDLE. That needs its display block to have lost its power: a deep sleep
+ * did that, and after one given up the sleep driver powers the block down and up first. The
+ * panel comes back with the display's resume (poweron).
+ */
+static void dcp_s2r_unpark(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	struct device_node *ps;
+	u32 ctrl;
+	int ret;
+
+	dcp->s2r_park_due = false;
+	if (!dcp->s2r_parked)
+		return;
+	dcp->s2r_parked = false;
+	apple_sleep_display_quiesced(dcp->dev, false);
+	if (!pm_resume_via_firmware()) {
+		ps = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+		if (!apple_sleep_refusal_cycled(ps))
+			dev_warn(dcp->dev, "s2r: sleep given up and the display block not power-cycled: the restart may fail\n");
+		of_node_put(ps);
+	}
+
+	ctrl = readl_relaxed(control);
+	ret = apple_rtkit_reinit_keep(dcp->rtk);
+	if (!ret) {
+		writel_relaxed(ctrl | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		ret = apple_rtkit_wake_keep_ap(dcp->rtk);
+	}
+	if (!ret)
+		ret = apple_rtkit_restart_started_eps(dcp->rtk);
+	if (!ret && dcp->s2r_ap_idle)
+		ret = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
+	dcp->s2r_ap_idle = false;
+	if (ret)
+		dev_err(dcp->dev, "s2r: restart failed: %d (cpu control was %#x)\n", ret, ctrl);
+	else
+		dev_dbg(dcp->dev, "s2r: restarted (cpu control was %#x)\n", ctrl);
+	if (dcp->s2r_unheld) {
+		dcp->s2r_unheld = false;
+		iomfb_pause_presentation(dcp, false);
+	}
+}
+
+static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
+static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
+
 /* dpm_prepare completes for every device before any dpm_suspend callback.
  * Veto early so Thunderbolt cannot tear down a working tunnel first. The
  * same HPD lock serializes this gate against explicit firmware startup.
  */
-static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
-static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
-
 static int dcp_platform_prepare(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -10197,6 +10314,14 @@ static int dcp_platform_prepare(struct device *dev)
 			return -EBUSY;
 		}
 		return 0;
+	}
+	/*
+	 * A firmware that did not power its display on is stuck: parked for a deep sleep it
+	 * would not answer, and the sleep resets the SoC. Refused here, where the sleep is known.
+	 */
+	if (dcp_s2r_park_selected(dcp) && READ_ONCE(dcp->poweron_timed_out)) {
+		dev_err(dev, "display firmware did not power on, refusing deep sleep\n");
+		return -EBUSY;
 	}
 	if (!dcp->external)
 		return 0;
@@ -13218,6 +13343,7 @@ static int dcp_platform_suspend(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
 	dcp->sleep_fw_runs = false;
+	dcp->s2r_park_due = false;
 	/*
 	 * The display subsystem's suspend already stopped this DCP and lowered its power words:
 	 * its registers sit behind a powered-off block, and a read there stalls the CPU.
@@ -13454,10 +13580,34 @@ static int dcp_platform_suspend(struct device *dev)
 	 */
 	dcp->sleep_fw_runs = true;
 	device_set_wakeup_path(dev);
-	dcp_sleep_hold_phys(dcp);
+	/*
+	 * A firmware parked for the sleep drives no PHY, so the PHY's power domain is left to
+	 * genpd: off before the commit, on again after its parents at the wake. Held on, it
+	 * would keep its state while the commit lowers those parents under it.
+	 */
+	dcp->s2r_park_due = dcp_s2r_park_selected(dcp);
+	if (!dcp->s2r_park_due)
+		dcp_sleep_hold_phys(dcp);
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
-	dcp_commit_stop_arm(dcp);
+	/* hw.s2r_park: parked in the late suspend and restarted warm, never stopped cold. */
+	if (!dcp->hw.s2r_park)
+		dcp_commit_stop_arm(dcp);
+
+	return 0;
+}
+
+/*
+ * hw.s2r_park: a parked firmware only starts again once its block lost power. So it is parked
+ * after every device's suspend: when one of those refuses the sleep, nothing has stopped it.
+ */
+static int dcp_platform_suspend_late(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (dcp->s2r_park_due)
+		dcp_s2r_park(dcp);
+	dcp->s2r_park_due = false;
 
 	return 0;
 }
@@ -13516,6 +13666,7 @@ static int dcp_platform_resume(struct device *dev)
 	if (READ_ONCE(dcp->ext_dead))
 		return 0;
 
+	dcp_s2r_unpark(dcp);
 	dcp->link_recovery_tries = 0;
 	if (dcp_is_ext26(dcp)) {
 		if (!(readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) & APPLE_DCP_COPROC_CPU_CONTROL_RUN) ||
@@ -13572,6 +13723,7 @@ static const struct dev_pm_ops dcp_platform_pm_ops = {
 	.prepare = pm_sleep_ptr(dcp_platform_prepare),
 	.complete = pm_sleep_ptr(dcp_platform_complete),
 	.suspend = pm_sleep_ptr(dcp_platform_suspend),
+	.suspend_late = pm_sleep_ptr(dcp_platform_suspend_late),
 	.resume = pm_sleep_ptr(dcp_platform_resume),
 	.freeze = pm_sleep_ptr(dcp_platform_freeze),
 	.thaw = pm_sleep_ptr(dcp_platform_resume),
@@ -13689,6 +13841,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8103_dcpext = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_dcp = {
 	.num_dptx_ports = 0,
+};
+
+/* T6000's internal DCP: parked for a deep sleep, see dcp_s2r_park() */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
+	.num_dptx_ports = 0,
+	.s2r_park = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
@@ -13851,6 +14009,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6050-dcpext", .data = &apple_dcp_hw_t6050_dcpext },
 	{ .compatible = "apple,t6020-dcp", .data = &apple_dcp_hw_t6020,  },
 	{ .compatible = "apple,t6020-dcpext", .data = &apple_dcp_hw_t6020_dcpext, },
+	{ .compatible = "apple,t6000-dcp", .data = &apple_dcp_hw_t6000,  },
 	{ .compatible = "apple,t8103-dcp", .data = &apple_dcp_hw_t8103,  },
 	{ .compatible = "apple,t8103-dcpext", .data = &apple_dcp_hw_t8103_dcpext, },
 	{ .compatible = "apple,t8112-dcp", .data = &apple_dcp_hw_t8112,  },

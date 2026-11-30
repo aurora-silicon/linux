@@ -433,6 +433,12 @@ struct apple_dcp_hw_data {
 	bool s2r_ext;
 	/* An external display processor (a dcpext block), not the internal display's */
 	bool external_processor;
+	/*
+	 * With 13.5 firmware on the internal processor: a deep sleep, which cuts the display
+	 * block's power, parks the firmware (A500, IDLE, CPU stopped, RTKit buffers kept) in
+	 * the late suspend and restarts it warm, see dcp_s2r_park().
+	 */
+	bool s2r_park;
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
 	bool only_120hz_modes;
 	/* A firmware 27 sleep in progress, and how it ended */
@@ -1085,6 +1091,14 @@ struct apple_dcp {
 
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
+	/* hw.s2r_park: the suspend got as far as the park, which waits for the late suspend */
+	bool s2r_park_due;
+	/* hw.s2r_park: parked for the sleep (IDLE, CPU stopped), restarted by resume */
+	bool s2r_parked;
+	/* hw.s2r_park: the park set the AP to IDLE, the restart sets it ON again */
+	bool s2r_ap_idle;
+	/* The park released the mailbox hold: resume unpauses the presentation */
+	bool s2r_unheld;
 	/* The last poweron timed out ("connector will be broken"): no firmware sleep */
 	bool poweron_timed_out;
 
