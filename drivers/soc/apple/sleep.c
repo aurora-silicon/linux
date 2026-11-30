@@ -390,6 +390,8 @@ static struct apple_sleep_coproc {
 	bool first;
 	/* Between ANS and the others, whatever order they registered in. */
 	bool early;
+	/* It runs through the sleep: only its last check, nothing stops it. */
+	bool runs_through;
 	u32 ps;
 	struct device_node *domain;
 } apple_sleep_coprocs[SLEEP_COPROCS];
@@ -1338,7 +1340,12 @@ EXPORT_SYMBOL_GPL(apple_sleep_usb_slp_ddr);
  */
 void apple_sleep_coproc_crashed(struct device *dev)
 {
-	if (!apple_sleep || apple_sleep_coproc_find(dev))
+	struct apple_sleep_coproc *c;
+
+	if (!apple_sleep)
+		return;
+	c = apple_sleep_coproc_find(dev);
+	if (c && !c->runs_through)
 		return;
 	scoped_guard(spinlock_irqsave, &sleep_slp_ddr_lock) {
 		if (sleep_slp_ddr_crashed)
@@ -1580,6 +1587,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 	c->stopped = false;
 	c->first = false;
 	c->early = false;
+	c->runs_through = false;
 	c->ps = 0;
 	c->dev = dev;
 
@@ -1628,6 +1636,29 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
+
+int apple_sleep_coproc_register_running(struct device *dev, int (*last_check)(void *data),
+					void *data)
+{
+	struct apple_sleep_coproc *c;
+	int ret;
+
+	if (!last_check)
+		return -EINVAL;
+	ret = apple_sleep_coproc_register(dev, NULL, false, NULL, data);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	c = apple_sleep_coproc_find(dev);
+	if (c) {
+		c->runs_through = true;
+		c->last_check = last_check;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_running);
 
 int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void *data))
 {
@@ -1846,7 +1877,7 @@ static int apple_sleep_enclave_stop(struct apple_sleep *s)
 static void apple_sleep_coproc_stop(struct apple_sleep *s, struct apple_sleep_coproc *c)
 {
 	s->pcie_ans_stopped |= c->pcie_ans;
-	if (c->stopped)
+	if (c->stopped || c->runs_through)
 		return;
 	/* +2: the slot being stopped (1-based), +4: its own step (apple_sleep_note_sub). */
 	sleep_note_at(s, 2, c - apple_sleep_coprocs + 1);
@@ -1940,7 +1971,8 @@ int apple_sleep_coprocs_stop_all(void)
 		for (i = 0; i < SLEEP_COPROCS; i++) {
 			struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
 
-			if (!c->dev || !c->ready || c->first != pass || c->stopped)
+			if (!c->dev || !c->ready || c->first != pass || c->stopped ||
+			    c->runs_through)
 				continue;
 			if (c->last_stop) {
 				ret = c->last_stop(c->data);

@@ -130,6 +130,17 @@ bool apple_sleep_request_deep_once(void);
 int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void *data));
 
 /*
+ * A coprocessor that keeps running through a firmware sleep, which nothing may stop: its
+ * driver readies it once its part of the suspend is done, and the commit runs only
+ * @last_check, with interrupts off and one CPU up, among the other coprocessors'. A negative
+ * return refuses the sleep, and it must carry on as if none had been tried. Registered and
+ * not ready, it refuses every firmware sleep. A crash of its firmware is a crash of one that
+ * runs through the sleep (apple_sleep_coproc_crashed()).
+ */
+int apple_sleep_coproc_register_running(struct device *dev, int (*last_check)(void *data),
+					void *data);
+
+/*
  * The enclave's irreversible sleep request. @stop runs with interrupts off,
  * after every refusal and before other irreversible coprocessor stops. Nonzero
  * may refuse ONLY if no request was sent. Once sent, protocol failure is fatal;
@@ -349,6 +360,13 @@ static inline bool apple_sleep_request_deep_once(void)
 
 static inline void apple_sleep_coproc_unregister(struct device *dev)
 {
+}
+
+static inline int apple_sleep_coproc_register_running(struct device *dev,
+						      int (*last_check)(void *data),
+						      void *data)
+{
+	return -ENODEV;
 }
 
 static inline int apple_sleep_coproc_set_last_check(struct device *dev,
