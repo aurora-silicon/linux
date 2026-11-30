@@ -850,10 +850,12 @@ impl WorkStateLease {
     /// The render channel of `pair` for a publication. When both channels are bound to other
     /// pairs, the least recently used one whose every publication `retired(qids, ordinal)`
     /// moves to `pair`; otherwise [`RENDER_CHANNEL_PENDING`]: the caller waits for retirement
-    /// instead of failing the client.
+    /// instead of failing the client. `required`: the channel the pair's queue records already
+    /// carry, the only one it may take.
     pub(crate) fn render_channel(
         &self,
         pair: u8,
+        required: Option<u32>,
         retired: impl Fn([u8; 2], u64) -> bool,
     ) -> Result<u32> {
         let (index, previous) = self
@@ -861,7 +863,7 @@ impl WorkStateLease {
             .work
             .lock()
             .render
-            .bind(pair, retired)
+            .bind(pair, required, retired)
             .ok_or(RENDER_CHANNEL_PENDING)?;
         if let Some(previous) = previous {
             static REBINDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
