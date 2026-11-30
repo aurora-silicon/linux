@@ -24,10 +24,10 @@ pub(super) struct Pools {
     leases: KVec<Option<Lease>>,
 }
 
-/// Undo state cannot leave the device-locked publication transaction. Rollback
-/// is permitted only before the packet exposes its first firmware reference.
+/// Undo handle for one unpublished `prepare()` call. Rollback undoes only
+/// this preparation's references, preserving any sibling completions or
+/// control-ring release observations that occurred while lent.
 pub(super) struct Preparation {
-    previous: Option<Lease>,
     slot: usize,
     pub(super) generation: u64,
 }
@@ -96,11 +96,7 @@ impl Pools {
         }
         let generation = next.generation();
         self.leases[slot] = Some(next);
-        Ok(Preparation {
-            previous,
-            slot,
-            generation,
-        })
+        Ok(Preparation { slot, generation })
     }
 
     /// Warming validates the incoming owner and stages its descriptor without
@@ -122,7 +118,28 @@ impl Pools {
     }
 
     fn stage(&self, init: &InitData, pool: &RenderPool) -> Result {
-        let words = descriptor_words(init.page_pool_descriptor_table()?, pool.id())?;
+        if pool.is_m5() && crate::g17::fw::m5::pool::j813_pools() {
+            // The J813's rows are the descriptor's first four words, 0x20 apart.
+            let words = descriptor_words::<4>(init.page_pool_descriptor_table()?, pool.id())?;
+            pool.repopulate()?;
+            let descriptor = pool.m5_descriptor()?;
+            for (word, value) in words.into_iter().zip(descriptor) {
+                word.store(value, Ordering::Relaxed);
+            }
+            fence(Ordering::SeqCst);
+            return Ok(());
+        }
+        if pool.is_m5() {
+            let words = descriptor_words::<8>(init.page_pool_descriptor_table()?, pool.id())?;
+            pool.repopulate()?;
+            let descriptor = pool.m5_descriptor()?;
+            for (word, value) in words.into_iter().zip(descriptor) {
+                word.store(value, Ordering::Relaxed);
+            }
+            fence(Ordering::SeqCst);
+            return Ok(());
+        }
+        let words = descriptor_words::<4>(init.page_pool_descriptor_table()?, pool.id())?;
         pool.repopulate()?;
         let descriptor = pool
             .page_pool_state()?
@@ -149,8 +166,15 @@ impl Pools {
         lease.retire_prepare()
     }
 
-    pub(super) fn rollback(&mut self, preparation: Preparation) {
-        self.leases[preparation.slot] = preparation.previous;
+    /// Rolls back one unpublished preparation without disturbing sibling
+    /// completions or release observations that occurred while it was lent.
+    /// Returns whether a final release is now pending on this pool.
+    pub(super) fn rollback(&mut self, preparation: Preparation) -> Result<bool> {
+        let lease = self.leases[preparation.slot].as_mut().ok_or(EIO)?;
+        if lease.generation() != preparation.generation {
+            return Err(EIO);
+        }
+        Ok(lease.cancel_prepare()?.is_some())
     }
 
     /// Preflight a paired retirement before QoS or PB reference accounting.
@@ -209,6 +233,11 @@ impl Pools {
     }
 
     pub(super) fn observe(&mut self, init: &InitData) -> Result {
+        // Every render publication observes: with no release in flight there is nothing to
+        // witness, and no reason to read the control ring's cursors from shared memory.
+        if !self.leases[FIRST_RENDER_POOL..].iter().flatten().any(|lease| lease.awaits_release()) {
+            return Ok(());
+        }
         fence(Ordering::Acquire);
         let consumer = init.control_consumer()?.load(Ordering::Relaxed);
         let producer = init.control_producer()?.load(Ordering::Relaxed);
@@ -240,8 +269,23 @@ impl Pools {
     /// A detached pool may capture firmware counters only after its last pair
     /// stopped using this registration. Callers check all retained pair owners.
     pub(super) fn save(&self, init: &InitData, pool: &RenderPool) -> Result {
+        if pool.is_m5() && crate::g17::fw::m5::pool::j813_pools() {
+            let words = descriptor_words::<4>(init.page_pool_descriptor_table()?, pool.id())?;
+            fence(Ordering::Acquire);
+            // The row carries only the first four words; the rest are the pool's own.
+            let mut descriptor = pool.m5_descriptor()?;
+            for (value, word) in descriptor.iter_mut().zip(words) {
+                *value = word.load(Ordering::Relaxed);
+            }
+            return pool.store_m5_descriptor(descriptor);
+        }
+        if pool.is_m5() {
+            let words = descriptor_words::<8>(init.page_pool_descriptor_table()?, pool.id())?;
+            fence(Ordering::Acquire);
+            return pool.store_m5_descriptor(words.map(|word| word.load(Ordering::Relaxed)));
+        }
         let state = pool.page_pool_state()?;
-        let words = descriptor_words(init.page_pool_descriptor_table()?, pool.id())?;
+        let words = descriptor_words::<4>(init.page_pool_descriptor_table()?, pool.id())?;
         fence(Ordering::Acquire);
         let descriptor = PagePoolDescriptor {
             page_list: words[0].load(Ordering::Relaxed),
@@ -256,14 +300,12 @@ impl Pools {
     }
 }
 
-fn descriptor_words(table: &KernelObject, id: u16) -> Result<[&AtomicU64; 4]> {
-    let offset = Pools::slot(id)? * size_of::<PagePoolDescriptor>();
-    Ok([
-        table.dword(offset)?,
-        table.dword(offset + 8)?,
-        table.dword(offset + 16)?,
-        table.dword(offset + 24)?,
-    ])
+/// The `N` descriptor words of pool `id`: four on G17P, eight on M5.
+fn descriptor_words<const N: usize>(table: &KernelObject, id: u16) -> Result<[&AtomicU64; N]> {
+    let offset = Pools::slot(id)? * N * size_of::<u64>();
+    // Check the full row before constructing the infallible array of views.
+    table.pointer(offset, N * size_of::<u64>())?;
+    Ok(core::array::from_fn(|i| table.dword(offset + i * 8).unwrap()))
 }
 
 impl Pools {

@@ -26,27 +26,38 @@ properties:
   compatible:
     enum:
       - apple,t6041-pmc
+      - apple,t6050-pmc
       - apple,t8132-pmc
       - apple,t8140-pmc
+      - apple,t8142-pmc
+      - apple,t8152-pmc
 
   reg:
-    maxItems: 2
+    minItems: 2
+    maxItems: 3
     description: |
       The perf-state floor words of the voter agents ("voters"), and the
       per-agent words holding the floor the PMC honours for each agent with
-      the per-rail interface enable words ("rails").
+      the per-rail interface enable words ("rails"); on T8132 the rails
+      block also holds the bandwidth request and boost interface enable
+      words. Optionally, the cluster enable control word followed by its
+      status word ("clusters").
 
   reg-names:
     description: |
       The rails block may come first, so that the node's unit address does
       not collide with a node covering the voters block.
     oneOf:
-      - items:
+      - minItems: 2
+        items:
           - const: voters
           - const: rails
-      - items:
+          - const: clusters
+      - minItems: 2
+        items:
           - const: rails
           - const: voters
+          - const: clusters
 
   nonposted-mmio: true
 
@@ -112,6 +123,119 @@ patternProperties:
       - reg
       - '#power-domain-cells'
 
+  '^floor-[a-z0-9-]+$':
+    type: object
+    description: |
+      A rail floor, provided as a power domain. While the domain is powered,
+      the AP's voter agent holds the rail at least at the given performance
+      state. Floors on the same rail combine to the highest powered one. The
+      AP agent must be a static voter. A floor on the DCS rail shares the AP
+      agent's DCS vote with the DCS limit, which caps it.
+    additionalProperties: false
+
+    properties:
+      label:
+        description: Name of the power domain.
+
+      '#power-domain-cells':
+        const: 0
+
+      apple,rail:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Rail index.
+
+      apple,level:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        minimum: 1
+        maximum: 15
+        description: Performance state held while the domain is powered.
+
+    required:
+      - '#power-domain-cells'
+      - apple,rail
+      - apple,level
+
+  '^cluster-[a-z0-9-]+$':
+    type: object
+    description: |
+      A cluster enable bit in the "clusters" words, provided as a power
+      domain. The bit is set, and its status awaited, while the domain is
+      powered. The T8140 video encoder cluster must be enabled for the PMP to
+      raise the encoder's performance state.
+    additionalProperties: false
+
+    properties:
+      label:
+        description: Name of the power domain.
+
+      '#power-domain-cells':
+        const: 0
+
+      power-domains:
+        maxItems: 1
+
+      apple,cluster-bit:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 31
+        description: Bit of the cluster in the control and status words.
+
+    required:
+      - '#power-domain-cells'
+      - apple,cluster-bit
+
+  '^interface-[a-z0-9-]+$':
+    type: object
+    description: |
+      A display pipe's interface enables, provided as a power domain. The
+      bandwidth request (BWR) and boost interfaces each have an enable word
+      with one bit per agent, and the PMC ignores the pipe's bandwidth and
+      boost votes while its bits are clear. Both bits are set after the
+      parent domain powers on, and cleared before it powers off.
+    additionalProperties: false
+
+    properties:
+      label:
+        description: Name of the power domain.
+
+      '#power-domain-cells':
+        const: 0
+
+      power-domains:
+        maxItems: 1
+        description: Domain that must be powered while the enables are set.
+
+      apple,bwr-bit:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 31
+        description: Bit of the pipe in the BWR interface enable word.
+
+      apple,boost-bit:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 31
+        description: Bit of the pipe in the boost interface enable word.
+
+      apple,consumer-switched:
+        type: boolean
+        description: |
+          Not a power domain. The pipe's power is firmware-owned, and the
+          display coprocessor that refers to this node (apple,pmc-interface)
+          clears the bits before it powers the pipe down and gives them back
+          the values they had after it powers the pipe up again.
+
+    required:
+      - apple,bwr-bit
+      - apple,boost-bit
+
+    oneOf:
+      - required:
+          - '#power-domain-cells'
+          - power-domains
+      - required:
+          - apple,consumer-switched
+        properties:
+          '#power-domain-cells': false
+          power-domains: false
+
   '^performance-controller@[0-9a-f]+$':
     type: object
     description: The host performance controller's voter agent.
@@ -119,10 +243,18 @@ patternProperties:
 
     properties:
       compatible:
-        enum:
-          - apple,t6041-clpc
-          - apple,t8132-clpc
-          - apple,t8140-clpc
+        oneOf:
+          - items:
+              - enum:
+                  - apple,t6041-max-clpc
+                  - apple,t6050-clpc
+              - const: apple,t6041-clpc
+          - enum:
+              - apple,t6041-clpc
+              - apple,t8132-clpc
+              - apple,t8140-clpc
+              - apple,t8142-clpc
+              - apple,t8152-clpc
 
       reg:
         maxItems: 1
@@ -132,6 +264,82 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/phandle
         description: PMGR power state of the GPU, used as a demand input.
 
+      apple,smc:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          The SMC, whose package power reading the low-power platform profile
+          holds the CPU clusters to, and which the performance profile tells
+          about High Power mode on Macs that have it.
+
+      apple,high-power-mode:
+        type: boolean
+        description:
+          The machine has High Power mode, the fan and power headroom macOS
+          offers on some MacBook Pros. The performance platform profile then
+          tells the SMC (apple,smc) that it is on.
+
+      apple,low-power-frequency-max-mhz:
+        description:
+          The machine's CPU frequency ceiling in macOS's Low Power mode, in
+          MHz, as the ADT's cpu-low-power-frequency-max has it. The low-power
+          platform profile holds the CPU clusters to it, up to the next
+          frequency of their tables.
+
+      apple,gpu-busy-memory-states:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        description:
+          The DCS state (first row) and fabric state (second row) for GPU work
+          the GPU driver reports, by the busy share it reports, below each of
+          the three apple,gpu-busy-permille shares and at or above the last.
+          A non-zero top DCS state enables the busy-share ladder; without
+          these properties, reported GPU work gets the compatible's default
+          floor.
+        minItems: 2
+        maxItems: 2
+        items:
+          minItems: 4
+          maxItems: 4
+          items:
+            maximum: 15
+
+      apple,gpu-busy-permille:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description:
+          The GPU busy shares, in permille of the time the GPU spends
+          executing, from which reported GPU work gets the second, third and
+          top column of apple,gpu-busy-memory-states.
+        minItems: 3
+        maxItems: 3
+        items:
+          maximum: 1000
+
+      apple,cpu-busy-floor:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        items:
+          - description:
+              DCS state index on the CLPC's DCS rail, 0 for the lowest state
+            minimum: 0
+            maximum: 15
+          - description:
+              Fabric state index on the CLPC's fabric rail, 0 for the lowest
+              state
+            minimum: 0
+            maximum: 15
+        description:
+          The DCS and fabric state pair a CPU cluster busy in the top quarter
+          of its frequency range requests on this board outside the low-power
+          platform profile, taken from the CLPC floor residency macOS shows on
+          it in its default energy mode. Each index is a 4-bit PMC rail field;
+          an index above 15, or a cell count other than two, is rejected and
+          the SoC's table applies. Without the property, or while the
+          low-power platform profile is active, the SoC's table applies.
+
+    dependentRequired:
+      apple,gpu-busy-memory-states:
+        - apple,gpu-busy-permille
+      apple,gpu-busy-permille:
+        - apple,gpu-busy-memory-states
+
     required:
       - compatible
       - reg
@@ -140,6 +348,17 @@ required:
   - compatible
   - reg
   - reg-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8132-pmc
+    then:
+      patternProperties:
+        '^interface-[a-z0-9-]+$': false
 
 additionalProperties: false
 
@@ -169,6 +388,37 @@ examples:
                 reg = <2>;
                 label = "gfx";
                 #power-domain-cells = <0>;
+            };
+
+            floor-soc-max {
+                label = "soc-max";
+                #power-domain-cells = <0>;
+                apple,rail = <1>;
+                apple,level = <2>;
+            };
+        };
+    };
+
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        power-management@382800000 {
+            compatible = "apple,t8132-pmc";
+            reg = <0x3 0x82800000 0x0 0x10000>,
+                  <0x3 0x828aa000 0x0 0x3000>;
+            reg-names = "voters", "rails";
+            #address-cells = <1>;
+            #size-cells = <0>;
+            apple,static-voters = <3>;
+
+            interface-dispext0 {
+                label = "dispext0-interface";
+                #power-domain-cells = <0>;
+                power-domains = <&ps_dispext0_sys>;
+                apple,bwr-bit = <3>;
+                apple,boost-bit = <1>;
             };
         };
     };

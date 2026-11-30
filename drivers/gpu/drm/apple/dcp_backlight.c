@@ -7,6 +7,8 @@
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_print.h>
 
+#include <linux/moduleparam.h>
+#include <linux/suspend.h>
 #include <linux/backlight.h>
 #include <linux/math64.h>
 #include <linux/completion.h>
@@ -16,6 +18,11 @@
 #include "connector.h"
 #include "dcp.h"
 #include "dcp-internal.h"
+#include "iomfb_v14_7.h"
+
+static bool v27_keep_level = true;
+module_param(v27_keep_level, bool, 0644);
+MODULE_PARM_DESC(v27_keep_level, "Firmware 27: keep the panel's level through a sleep, as macOS");
 
 #define MIN_BRIGHTNESS_PART1	2U
 #define MAX_BRIGHTNESS_PART1	99U
@@ -93,12 +100,31 @@ static u32 brightness_part2[] = {
 #define DCP_BL_FADE_MS		250U
 #define DCP_BL_FADE_STEP_MS	16U
 
+static bool dcp_backlight_presents_nits(struct apple_dcp *dcp)
+{
+	return ((dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
+		dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) ||
+	       iomfb_v14_7_panel_nits(dcp);
+}
+
 bool dcp_backlight_active(struct apple_dcp *dcp)
 {
-	return ((dcp->fw_compat == DCP_FIRMWARE_H17P &&
-		 dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) ||
-		iomfb_is_m4(dcp)) &&
+	return (dcp_backlight_presents_nits(dcp) || iomfb_is_m4(dcp)) &&
 		READ_ONCE(dcp->backlight.state.ready);
+}
+
+bool dcp_backlight_level_known(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+	bool known;
+
+	/* Only a panel running the policy initialised its lock and state. */
+	if (!dcp_backlight_active(dcp))
+		return false;
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	known = dcp->backlight.state.ready && dcp->backlight.state.level_known;
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	return known;
 }
 
 static bool dcp_backlight_desktop(struct apple_dcp *dcp)
@@ -226,18 +252,44 @@ static int dcp_get_brightness(struct backlight_device *bd)
 
 	if (READ_ONCE(dcp->quiescing))
 		return -ENODEV;
+	/* Nothing is presented any more: there is no level to report. */
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	if (dcp_backlight_active(dcp) || dcp_backlight_desktop(dcp)) {
+		/*
+		 * The 14.7 panel reports no actual level until a present
+		 * carried one: before that it shows the boot loader's level,
+		 * which Linux does not know.
+		 */
 		spin_lock_irqsave(&dcp->backlight.lock, flags);
 		if (dcp_backlight_desktop(dcp))
 			actual = dcp_bl_actual(&dcp->backlight.state);
 		else
-			actual = dcp->backlight.state.actual;
+			actual = dcp_bl_reported_actual(&dcp->backlight.state,
+							iomfb_v14_7_panel_nits(dcp));
 		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 		return actual;
 	}
 
-	return dcp->brightness.nits;
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	actual = dcp_bl_presented_actual(&dcp->brightness.presented,
+					 READ_ONCE(dcp->brightness.nits));
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	return actual;
+}
+
+/*
+ * A present set the panel to @nits, outside the policy: every one that
+ * carries a level, and the power-off present, which carries 0.
+ */
+void dcp_backlight_presented(struct apple_dcp *dcp, u32 nits)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	dcp_bl_presented_set(&dcp->brightness.presented, nits);
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 }
 
 int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
@@ -248,8 +300,8 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 	unsigned long flags;
 	int ret;
 
-	if ((dcp->fw_compat != DCP_FIRMWARE_H17P &&
-	     !iomfb_is_m4(dcp)) ||
+	if ((dcp->fw_compat != DCP_FIRMWARE_H17P && dcp->fw_compat != DCP_FIRMWARE_V_27_0 &&
+	     !iomfb_is_m4(dcp) && !iomfb_v14_7_panel_nits(dcp)) ||
 	    !dcp_has_panel(dcp) || !dcp->crtc || !kick)
 		return -EINVAL;
 
@@ -269,7 +321,7 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 			dcp_bl_jump(&dcp->backlight.state);
 			dcp->backlight.kick = kick;
 		} else if (!ret) {
-			dcp->backlight.state.fade = true;
+			dcp->backlight.state.fade = !iomfb_v14_7_panel_nits(dcp);
 			dcp->backlight.kick = kick;
 		}
 	}
@@ -339,6 +391,7 @@ static void dcp_backlight_retry_work(struct work_struct *work)
 void dcp_backlight_stop(struct apple_dcp *dcp)
 {
 	cancel_delayed_work_sync(&dcp->backlight.fade_work);
+	cancel_delayed_work_sync(&dcp->brightness.fade_work);
 	cancel_delayed_work_sync(&dcp->backlight.retry_work);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		cancel_work_sync(&dcp->backlight.notify_work);
@@ -349,6 +402,8 @@ static void dcp_backlight_release(void *data)
 	dcp_backlight_stop(data);
 }
 
+static void dcp_dac_fade_work(struct work_struct *work);
+
 /*
  * The backlight device is a devres of @dev, registered after probe, so it is
  * unregistered before this action runs, and no request can start a fade
@@ -358,6 +413,7 @@ int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev)
 {
 	spin_lock_init(&dcp->backlight.lock);
 	INIT_DELAYED_WORK(&dcp->backlight.fade_work, dcp_backlight_fade_work);
+	INIT_DELAYED_WORK(&dcp->brightness.fade_work, dcp_dac_fade_work);
 	INIT_WORK(&dcp->backlight.notify_work, dcp_backlight_notify_work);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, dcp_backlight_retry_work);
 	return devm_add_action_or_reset(dev, dcp_backlight_release, dcp);
@@ -376,6 +432,34 @@ void dcp_backlight_finish_fade(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	if (kick)
 		dcp_backlight_kick(dcp);
+}
+
+/*
+ * After the S2R display restart: ask for the user's level again and send it, whatever the
+ * backlight core's flags say at that moment. The class device resumes on its own schedule:
+ * when it runs after the restart the panel stays dark until then (suspended and core_blank
+ * still set at the mode set, 11 Nov), and when it runs before, its request goes to a firmware
+ * that isn't up yet and nothing sends it again (the dark lid wakes).
+ */
+void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
+{
+	struct backlight_device *bd = READ_ONCE(dcp->brightness.bl_dev);
+	unsigned long flags;
+
+	if (!dcp_backlight_desktop(dcp) || !bd)
+		return;
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	/*
+	 * A level sent to the firmware that the stop then took down never gets its answer: the
+	 * state stayed in_flight for good and nothing was sent again (dark lid wake of 20:30,
+	 * "sent 0 ... dirty 1 in_flight 1"). The restarted firmware knows nothing of it.
+	 */
+	dcp->backlight.state.in_flight = false;
+	dcp->backlight.state.retries = 0;
+	dcp_bl_request(&dcp->backlight.state, bd->props.brightness, false, false);
+	dcp->backlight.state.dirty = true;
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	dcp_backlight_kick(dcp);
 }
 
 int dcp_backlight_dpms(struct apple_dcp *dcp, bool on)
@@ -399,9 +483,16 @@ int dcp_backlight_prepare(struct apple_dcp *dcp, bool have_surface,
 
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
 	ret = dcp_bl_prepare(&dcp->backlight.state, have_surface, present);
-	/* No reservation: carry the last completed level on an ordinary present. */
-	if (ret == -EALREADY)
+	/*
+	 * No reservation: carry the last completed level on an ordinary
+	 * present, and on one without a surface, which cannot apply a new
+	 * level. A pending level waits for the next present with a surface.
+	 */
+	if (ret == -EALREADY ||
+	    (ret == -ENODATA && !have_surface && dcp->backlight.state.ready)) {
 		present->nits = dcp->backlight.state.actual;
+		ret = -EALREADY;
+	}
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	return ret;
 }
@@ -429,6 +520,20 @@ bool dcp_backlight_pending(struct apple_dcp *dcp)
 	return pending;
 }
 
+/* The panel is showing a level now, so a pending change can be presented. */
+bool dcp_backlight_lit(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+	bool lit;
+
+	if (!dcp_backlight_active(dcp))
+		return false;
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	lit = dcp_bl_lit(&dcp->backlight.state);
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	return lit;
+}
+
 /*
  * Called from the receive path, which must not queue a transaction itself;
  * the caller schedules the update worker when this returns true.  Requests
@@ -453,13 +558,60 @@ bool dcp_backlight_resend(struct apple_dcp *dcp)
 	return resend;
 }
 
+/*
+ * For the first present after a firmware 27 power-on. That present comes before DRM's DPMS-on
+ * and the backlight core's resume, which clear the DPMS-off, suspend and blank marks only later
+ * (backlight_is_blank() counts the core's suspend too), so it would carry level 0. Clear the
+ * three marks now: the present carries the panel's level, and the DPMS-on and resume that
+ * follow change nothing. The level is marked for this present directly rather than through
+ * dcp_backlight_resend(), whose once-a-second budget stays for the firmware's own
+ * enable-backlight request after the power-on.
+ * Returns the level the present carries, or a negative error.
+ */
+int dcp_backlight_wake_lit(struct apple_dcp *dcp)
+{
+	struct dcp_backlight_state *state = &dcp->backlight.state;
+	unsigned long flags;
+	int ret = -ENODATA;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	if (state->ready) {
+		state->dpms_off = false;
+		state->suspended = false;
+		state->core_blank = false;
+		state->controlled = true;
+		state->retries = 0;
+		dcp_bl_jump(state);
+		ret = dcp_bl_effective(state);
+	}
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	return ret;
+}
+
+/*
+ * Called with the lock held; warns once when a refused level gets no more
+ * deferred presents.
+ */
+static unsigned int dcp_backlight_retry_delay_locked(struct apple_dcp *dcp)
+{
+	struct dcp_backlight_state *state = &dcp->backlight.state;
+
+	lockdep_assert_held(&dcp->backlight.lock);
+	if (dcp_bl_retry_exhausted_report(state))
+		dev_warn_ratelimited(dcp->dev,
+				     "backlight: %u nits refused %u times, %u presents refused in total; waiting for the next present\n",
+				     dcp_bl_effective(state), DCP_BL_RETRY_MAX + 1,
+				     state->refused);
+	return dcp_bl_retry_delay(state);
+}
+
 unsigned int dcp_backlight_retry_delay(struct apple_dcp *dcp)
 {
 	unsigned long flags;
 	unsigned int delay;
 
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	delay = dcp_bl_retry_delay(&dcp->backlight.state);
+	delay = dcp_backlight_retry_delay_locked(dcp);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	return delay;
 }
@@ -527,7 +679,7 @@ void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id,
 	finished = dcp_bl_swap_finish(&dcp->backlight.state,
 				      &dcp->desktop->backlight, id, reply, accepted);
 	changed = previous != dcp_bl_actual(&dcp->backlight.state);
-	delay = dcp_bl_retry_delay(&dcp->backlight.state);
+	delay = finished ? dcp_backlight_retry_delay_locked(dcp) : 0;
 	pending = dcp->backlight.state.dirty;
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	if (changed)
@@ -543,11 +695,18 @@ void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id,
 
 #define SCALE_FACTOR (1 << 10)
 
+/*
+ * Each table word holds two DAC values, one in each 16-bit half: the
+ * level's and the one half a step below it.  Interpolate the halves
+ * separately.  A blend of the whole word carries the upper half's fraction
+ * into the lower one: for 370 nits the lower half became 0x10a, a 4 to 5
+ * nit value, and for most levels it left the DAC range altogether.
+ */
 static u32 interpolate(int val, int min, int max, u32 *tbl, size_t tbl_size)
 {
-	u32 frac;
-	u64 low, high;
+	u32 frac, word = 0;
 	u32 interpolated = (tbl_size - 1) * ((val - min) * SCALE_FACTOR) / (max - min);
+	unsigned int shift;
 
 	size_t index = interpolated / SCALE_FACTOR;
 
@@ -555,10 +714,14 @@ static u32 interpolate(int val, int min, int max, u32 *tbl, size_t tbl_size)
 		return tbl[tbl_size / 2];
 
 	frac = interpolated & (SCALE_FACTOR - 1);
-	low = tbl[index];
-	high = tbl[index + 1];
+	for (shift = 0; shift < 32; shift += 16) {
+		u32 low = (tbl[index] >> shift) & 0xffff;
+		u32 high = (tbl[index + 1] >> shift) & 0xffff;
 
-	return ((frac * high) + ((SCALE_FACTOR - frac) * low)) / SCALE_FACTOR;
+		word |= ((frac * high + (SCALE_FACTOR - frac) * low) / SCALE_FACTOR) << shift;
+	}
+
+	return word;
 }
 
 static u32 calculate_dac(struct apple_dcp *dcp, int val)
@@ -572,7 +735,7 @@ static u32 calculate_dac(struct apple_dcp *dcp, int val)
 	else if (val == MIN_BRIGHTNESS_PART2)
 		return 16 * brightness_part2[0];
 	else if (val >= MAX_BRIGHTNESS_PART2)
-		return brightness_part2[ARRAY_SIZE(brightness_part2) - 1];
+		return 16 * brightness_part2[ARRAY_SIZE(brightness_part2) - 1];
 
 	if (val < MAX_BRIGHTNESS_PART1) {
 		dac = interpolate(val, MIN_BRIGHTNESS_PART1, MAX_BRIGHTNESS_PART1,
@@ -655,8 +818,7 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 		dcp_backlight_kick(dcp);
 		return 0;
 	}
-	if (dcp->fw_compat == DCP_FIRMWARE_H17P &&
-	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G)
+	if (dcp_backlight_presents_nits(dcp))
 		return -ENODATA;
 
 	/*
@@ -676,6 +838,64 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 	return drm_crtc_set_brightness(dcp);
 }
 
+/*
+ * The firmware shows a swap's DAC value at once, so a new level would be a
+ * visible jump.  Step from the level set last towards it instead.  Each step
+ * rides on the compositor's next swap, or is presented on its own if no swap
+ * took it within a step.
+ */
+static void dcp_dac_fade_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp, brightness.fade_work);
+	struct dcp_brightness *b = &dcp->brightness;
+	bool again;
+	u32 elapsed;
+
+	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed))
+		return;
+	if (READ_ONCE(b->update) && READ_ONCE(dcp->mode_state.valid))
+		drm_crtc_set_brightness(dcp);
+
+	if (drm_modeset_lock_single_interruptible(&dcp->crtc->base.mutex))
+		return;
+	if (b->fading) {
+		u32 level;
+
+		elapsed = jiffies_to_msecs(jiffies - b->fade_start);
+		if (elapsed >= DCP_BL_FADE_MS) {
+			level = b->fade_to;
+			b->fading = false;
+		} else if (b->fade_to >= b->fade_from) {
+			level = b->fade_from +
+				mult_frac(b->fade_to - b->fade_from, elapsed, DCP_BL_FADE_MS);
+		} else {
+			level = b->fade_from -
+				mult_frac(b->fade_from - b->fade_to, elapsed, DCP_BL_FADE_MS);
+		}
+		if (level != b->level) {
+			b->level = level;
+			b->dac = calculate_dac(dcp, level);
+			b->update = true;
+		}
+	}
+	/* With no mode set, the next enable swap carries the pending level. */
+	again = b->fading || (b->update && READ_ONCE(dcp->mode_state.valid));
+	drm_modeset_unlock(&dcp->crtc->base.mutex);
+	if (again)
+		queue_delayed_work(system_freezable_wq, &b->fade_work,
+				   msecs_to_jiffies(DCP_BL_FADE_STEP_MS));
+}
+
+/* A lit panel with a mode fades to a new lit level; anything else jumps. */
+static bool dcp_dac_fade_starts(struct apple_dcp *dcp, u32 nits)
+{
+	struct dcp_brightness *b = &dcp->brightness;
+
+	return dcp_has_panel(dcp) && READ_ONCE(dcp->mode_state.valid) &&
+	       b->level && nits && b->level != nits;
+}
+
 static int dcp_set_brightness(struct backlight_device *bd)
 {
 	int ret = 0;
@@ -685,18 +905,26 @@ static int dcp_set_brightness(struct backlight_device *bd)
 
 	if (READ_ONCE(dcp->quiescing))
 		return -ENODEV;
+	/* A crashed processor discards every present, the level with it. */
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	if (dcp_backlight_active(dcp) || dcp_backlight_desktop(dcp)) {
 		struct dcp_backlight_state *state = &dcp->backlight.state;
 		bool fade;
 		u32 old;
 
+		bool suspended = bd->props.state & BL_CORE_SUSPENDED;
+
+		/* macOS keeps the panel's level through a firmware 27 sleep. */
+		if (suspended && READ_ONCE(v27_keep_level) &&
+		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && pm_suspend_via_firmware())
+			suspended = false;
 		/* Preserve the requested level even while the core forces zero. */
 		spin_lock_irqsave(&dcp->backlight.lock, flags);
 		old = state->target;
 		ret = dcp_bl_request(state, bd->props.brightness,
-				     backlight_is_blank(bd),
-				     bd->props.state & BL_CORE_SUSPENDED);
+				     backlight_is_blank(bd), suspended);
 		/* A new level restarts the fade from the level presented last. */
 		fade = !ret && state->fading && state->target != old;
 		if (fade)
@@ -714,6 +942,18 @@ static int dcp_set_brightness(struct backlight_device *bd)
 	if (ret)
 		return ret;
 
+	/* A new level restarts the fade from the level set last. */
+	if (dcp_dac_fade_starts(dcp, brightness)) {
+		dcp->brightness.fade_from = dcp->brightness.level;
+		dcp->brightness.fade_to = brightness;
+		dcp->brightness.fade_start = jiffies;
+		dcp->brightness.fading = true;
+		drm_modeset_unlock(&dcp->crtc->base.mutex);
+		mod_delayed_work(system_freezable_wq, &dcp->brightness.fade_work, 0);
+		return 0;
+	}
+	dcp->brightness.fading = false;
+	dcp->brightness.level = brightness;
 	dcp->brightness.dac = calculate_dac(dcp, brightness);
 	dcp->brightness.update = true;
 
@@ -744,6 +984,22 @@ static const struct backlight_ops dcp_backlight_ops = {
 	.controls_device = dcp_backlight_controls_device,
 };
 
+static bool dcp_backlight_controls_device_v14(struct backlight_device *bd,
+					      struct device *display_dev)
+{
+	struct apple_dcp *dcp = bl_get_data(bd);
+
+	/* An fbdev unblank must not present the unrequested default level. */
+	return dcp_backlight_level_known(dcp) &&
+		dcp_backlight_controls_device(bd, display_dev);
+}
+
+static const struct backlight_ops dcp_backlight_ops_v14 = {
+	.get_brightness = dcp_get_brightness,
+	.update_status = dcp_set_brightness,
+	.controls_device = dcp_backlight_controls_device_v14,
+};
+
 int dcp_backlight_register(struct apple_dcp *dcp)
 {
 	struct device *dev = dcp->dev;
@@ -756,9 +1012,7 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 	props.max_brightness = min(dcp->brightness.maximum, MAX_BRIGHTNESS_PART2 - 1);
-	if (((dcp->fw_compat == DCP_FIRMWARE_H17P &&
-	      dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) ||
-	     iomfb_is_m4(dcp)) &&
+	if ((dcp_backlight_presents_nits(dcp) || iomfb_is_m4(dcp)) &&
 	    !dcp_backlight_active(dcp))
 		return -ENODATA;
 	if (dcp_backlight_active(dcp)) {
@@ -804,7 +1058,9 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 	}
 
 	bl_dev = devm_backlight_device_register(dev, "apple-panel-bl", dev, dcp,
-						&dcp_backlight_ops, &props);
+						iomfb_v14_7_panel_nits(dcp) ?
+						&dcp_backlight_ops_v14 : &dcp_backlight_ops,
+						&props);
 	if (IS_ERR(bl_dev))
 		return PTR_ERR(bl_dev);
 
@@ -819,8 +1075,10 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		dcp_backlight_sync_hint(dcp);
 	if (!dcp_backlight_active(dcp) &&
-	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP)
+	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		dcp->brightness.level = dcp->brightness.nits;
 		dcp->brightness.dac = calculate_dac(dcp, dcp->brightness.nits);
+	}
 
 	return 0;
 }

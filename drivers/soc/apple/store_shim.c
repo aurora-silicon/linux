@@ -17,6 +17,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/platform_device.h>
 #include <linux/sched.h>
 #include <linux/types.h>
 
@@ -50,9 +51,7 @@ static struct file *open_as_kernel(const char *path, int flags, umode_t mode)
 /* Opens the store, creating if absent. Mode 0600: the file is the driver's own. */
 void *sep_store_open(const char *path)
 {
-	struct file *f = open_as_kernel(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
-
-	return IS_ERR(f) ? NULL : f;
+	return open_as_kernel(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
 }
 
 /*
@@ -78,20 +77,24 @@ void *sep_store_open_host(const char *path, bool *created)
  */
 void *sep_store_open_trunc(const char *path)
 {
-	struct file *f = open_as_kernel(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
+	return open_as_kernel(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
+}
+
+/* Admission check only: never create or truncate an existing record. */
+void *sep_store_open_writable_existing(const char *path)
+{
+	struct file *f = open_as_kernel(path, O_WRONLY | O_LARGEFILE, 0);
 
 	return IS_ERR(f) ? NULL : f;
 }
 
 /*
- * Opens an existing file read-only, NULL if absent. O_RDONLY and no O_CREAT so
- * the seed cannot be created, truncated or written by mistake.
+ * Opens an existing file read-only, returning an error pointer on failure.
+ * O_RDONLY and no O_CREAT: the seed cannot be created, truncated or written.
  */
 void *sep_store_open_ro(const char *path)
 {
-	struct file *f = open_as_kernel(path, O_RDONLY | O_LARGEFILE, 0);
-
-	return IS_ERR(f) ? NULL : f;
+	return open_as_kernel(path, O_RDONLY | O_LARGEFILE, 0);
 }
 
 void *sep_store_open_block(const char *path, int writable)
@@ -104,6 +107,47 @@ void *sep_store_open_block(const char *path, int writable)
 		return NULL;
 	if (!S_ISBLK(file_inode(f)->i_mode) ||
 	    (writable && bdev_read_only(file_bdev(f)))) {
+		filp_close(f, NULL);
+		return NULL;
+	}
+	return f;
+}
+
+/* The platform driver of the SoC's embedded (ANS) NVMe controller. */
+#define SEP_STORE_ANS_DRIVER "nvme-apple"
+
+/*
+ * Whether @dev, a disk's device, sits below the embedded NVMe controller. The
+ * first platform-bus ancestor must be bound to the ANS driver: an NVMe
+ * namespace's parent is its controller, whose parent is the ANS platform
+ * device. A disk behind USB, PCIe/Thunderbolt or a loop device reaches a
+ * different platform device, or none, and is refused.
+ */
+static bool sep_store_dev_is_internal(const struct device *dev)
+{
+	for (dev = dev->parent; dev; dev = dev->parent) {
+		const struct device_driver *drv;
+
+		if (!dev_is_platform(dev))
+			continue;
+		drv = READ_ONCE(dev->driver);
+		return drv && !strcmp(drv->name, SEP_STORE_ANS_DRIVER);
+	}
+	return false;
+}
+
+/*
+ * As sep_store_open_block(), for the enclave's own store: the path is only a
+ * name for the partition, so the device it resolves to must also be on the
+ * internal NVMe disk.
+ */
+void *sep_store_open_internal_block(const char *path, int writable)
+{
+	struct file *f = sep_store_open_block(path, writable);
+
+	if (f && !sep_store_dev_is_internal(disk_to_dev(file_bdev(f)->bd_disk))) {
+		pr_warn_ratelimited("apple-sep: %s is not on the internal NVMe disk; not used\n",
+				    path);
 		filp_close(f, NULL);
 		return NULL;
 	}
@@ -178,3 +222,8 @@ int sep_store_sync_parent(void *handle)
 	fput(dir);
 	return ret;
 }
+
+/* Like the module's Rust tests, which need KUnit built in. */
+#if IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST) && IS_BUILTIN(CONFIG_KUNIT)
+#include "store_shim_test.c"
+#endif

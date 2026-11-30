@@ -112,6 +112,14 @@ struct typec_mux_desc {
 	 * it from typec_mux_timeout_transient().
 	 */
 	bool transient_timeouts;
+	/*
+	 * DisplayPort pin D comes beside a USB 3 link this provider already runs
+	 * without that link stopping: the lanes USB 3 runs on stay as they are,
+	 * so the USB role does not have to stop for the change. Only the
+	 * provider that owns the port's lanes may declare it, and its word holds
+	 * for the whole port (typec_mux_dp_joins_usb()).
+	 */
+	bool dp_joins_usb;
 };
 
 #if IS_ENABLED(CONFIG_TYPEC)
@@ -125,6 +133,7 @@ int typec_mux_begin(struct typec_mux *mux, struct typec_mux_state *state);
 int typec_mux_apply(struct typec_mux *mux);
 bool typec_mux_safe_after_role(struct typec_mux *mux);
 bool typec_mux_timeout_transient(struct typec_mux *mux);
+bool typec_mux_dp_joins_usb(struct typec_mux *mux);
 int typec_mux_end(struct typec_mux *mux);
 void typec_mux_abort(struct typec_mux *mux);
 int typec_mux_prepare(struct typec_mux *mux, struct typec_mux_state *state);
@@ -159,6 +168,11 @@ static inline bool typec_mux_safe_after_role(struct typec_mux *mux)
 }
 
 static inline bool typec_mux_timeout_transient(struct typec_mux *mux)
+{
+	return false;
+}
+
+static inline bool typec_mux_dp_joins_usb(struct typec_mux *mux)
 {
 	return false;
 }
@@ -205,6 +219,8 @@ struct typec_thunderbolt_switch_dev;
 #define TYPEC_THUNDERBOLT_SWITCH_READY 2
 /* The consumer powered down for system sleep and needs a fresh cable read. */
 #define TYPEC_THUNDERBOLT_SWITCH_RESTORE 3
+/* Sent to typec_thunderbolt_switch_watch() notifiers: a switch registered. */
+#define TYPEC_THUNDERBOLT_SWITCH_ADDED 4
 
 enum typec_thunderbolt_switch_state {
 	TYPEC_THUNDERBOLT_SWITCH_OFF,
@@ -251,6 +267,7 @@ struct typec_thunderbolt_switch_desc {
 struct typec_thunderbolt_switch *
 fwnode_typec_thunderbolt_switch_get(struct fwnode_handle *fwnode);
 void typec_thunderbolt_switch_put(struct typec_thunderbolt_switch *sw);
+bool typec_thunderbolt_switch_is_live(struct typec_thunderbolt_switch *sw);
 int typec_thunderbolt_switch_set(struct typec_thunderbolt_switch *sw,
 				 const struct typec_thunderbolt_switch_data *data);
 int typec_thunderbolt_switch_register_notifier(struct typec_thunderbolt_switch *sw,
@@ -260,6 +277,8 @@ void typec_thunderbolt_switch_unregister_notifier(struct typec_thunderbolt_switc
 void typec_thunderbolt_switch_notify(struct typec_thunderbolt_switch_dev *sw);
 void typec_thunderbolt_switch_notify_ready(struct typec_thunderbolt_switch_dev *sw);
 void typec_thunderbolt_switch_notify_restore(struct typec_thunderbolt_switch_dev *sw);
+int typec_thunderbolt_switch_watch(struct notifier_block *nb);
+void typec_thunderbolt_switch_unwatch(struct notifier_block *nb);
 
 struct typec_thunderbolt_switch_dev *
 typec_thunderbolt_switch_register(struct device *parent,
@@ -298,6 +317,12 @@ typec_thunderbolt_switch_register(struct device *parent,
 	return ERR_PTR(-EOPNOTSUPP);
 }
 
+static inline bool
+typec_thunderbolt_switch_is_live(struct typec_thunderbolt_switch *sw)
+{
+	return false;
+}
+
 static inline int
 typec_thunderbolt_switch_register_notifier(struct typec_thunderbolt_switch *sw,
 					   struct notifier_block *nb)
@@ -323,6 +348,15 @@ typec_thunderbolt_switch_notify_ready(struct typec_thunderbolt_switch_dev *sw)
 
 static inline void
 typec_thunderbolt_switch_notify_restore(struct typec_thunderbolt_switch_dev *sw)
+{
+}
+
+static inline int typec_thunderbolt_switch_watch(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline void typec_thunderbolt_switch_unwatch(struct notifier_block *nb)
 {
 }
 

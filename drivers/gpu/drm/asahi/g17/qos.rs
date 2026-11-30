@@ -6,13 +6,23 @@
 //! precedes submitted counters; retiring a final owner clears only its two row
 //! bytes. Cancellation balances host references without rewinding shared counts.
 
-use super::fw::{qos as fw, queue::Policy};
+use super::fw::{
+    qos as fw,
+    queue::{DataMaster, Policy},
+};
 use crate::hw::t8140::qos as cfg;
 use core::{
     mem::offset_of,
     sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 use kernel::prelude::*;
+
+const _: () = {
+    assert!(fw::QUEUES <= 128);
+    assert!(DataMaster::Tiling as usize == crate::usage::Engine::Vertex as usize);
+    assert!(DataMaster::Fragment as usize == crate::usage::Engine::Fragment as usize);
+    assert!(DataMaster::Compute as usize == crate::usage::Engine::Compute as usize);
+};
 
 /// Atomic views retain the allocation borrow and never borrow firmware words
 /// as ordinary mutable memory. The arrays are disjoint apart from the explicit
@@ -53,14 +63,6 @@ impl<'a> View<'a> {
     fn row(&self, qid: usize) -> [u8; 8] {
         core::array::from_fn(|index| self.rows[qid][index].load(Ordering::Relaxed))
     }
-    /// The complete row in one access. The table is uncached: a publication reads
-    /// each row once, before it stores anything.
-    fn row_word(&self, qid: usize) -> [u8; 8] {
-        let row = core::ptr::from_ref(&self.rows[qid]).cast::<AtomicU64>();
-        // SAFETY: Rows are eight bytes at eight-byte offsets of the eight-byte
-        // aligned table (checked in from_raw), so the row is one aligned word.
-        unsafe { (*row).load(Ordering::Relaxed) }.to_le_bytes()
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +97,18 @@ pub(crate) struct Accounting {
     in_flight: [u32; fw::QUEUES],
     dm_in_flight: [u64; fw::DATA_MASTERS],
     dm_by_qid: [u8; fw::QUEUES],
+    /// Bitmask of QIDs with `in_flight[qid] > 0`.
+    active_qids: u128,
+    /// Monotonic start timestamp (ns) of each active QID's oldest unretired command,
+    /// advanced when a command completes with more work still in flight on that QID.
+    qid_since_ns: [u64; fw::QUEUES],
+    /// The table's rows and counts as last stored, indexed as in [`View`]. Only the host
+    /// writes them, so a publication counts on from these instead of reading them back.
+    rows: [[u8; 8]; fw::QUEUES],
+    queue_submitted: [u32; fw::QUEUES],
+    owner_submitted: [u32; fw::QUEUES],
+    intervals: u64,
+    times_and_counts: [u64; 7],
 }
 impl Accounting {
     pub(crate) const fn new() -> Self {
@@ -102,6 +116,13 @@ impl Accounting {
             in_flight: [0; fw::QUEUES],
             dm_in_flight: [0; fw::DATA_MASTERS],
             dm_by_qid: [0; fw::QUEUES],
+            active_qids: 0,
+            qid_since_ns: [0; fw::QUEUES],
+            rows: [[0; 8]; fw::QUEUES],
+            queue_submitted: [0; fw::QUEUES],
+            owner_submitted: [0; fw::QUEUES],
+            intervals: 0,
+            times_and_counts: [0; 7],
         }
     }
 
@@ -115,16 +136,17 @@ impl Accounting {
         scheduler: u64,
         policy: Policy,
         clock: impl FnOnce() -> (u64, u64),
+        now_ns: u64,
     ) -> Result<Publication> {
-        let [publication] = self.publish_owners(view, [owner], scheduler, policy, clock)?;
+        let [publication] = self.publish_owners(view, [owner], scheduler, policy, clock, now_ns)?;
         Ok(publication)
     }
 
     /// Publishes the owners of one command's queues, in order, with the same
     /// firmware-visible values as one `publish` per owner. The owners use
     /// distinct queues and data masters. Every check precedes the first store,
-    /// so a refusal changes nothing; every table word is read before the first
-    /// store, so no uncached read waits for an earlier store to drain.
+    /// so a refusal changes nothing. The rows and counts come from the host's
+    /// copy: nothing is read back from the uncached table.
     pub(crate) fn publish_owners<const N: usize>(
         &mut self,
         view: &View<'_>,
@@ -132,6 +154,7 @@ impl Accounting {
         scheduler: u64,
         policy: Policy,
         clock: impl FnOnce() -> (u64, u64),
+        now_ns: u64,
     ) -> Result<[Publication; N]> {
         if scheduler == 0 {
             return Err(EINVAL);
@@ -149,13 +172,13 @@ impl Accounting {
             self.in_flight[qid].checked_add(1).ok_or(EOVERFLOW)?;
             self.dm_in_flight[dm].checked_add(1).ok_or(EOVERFLOW)?;
         }
-        let rows = indices.map(|(qid, _, _)| view.row_word(qid));
-        let queue_submitted = indices.map(|(qid, _, _)| view.queue_submitted[qid].load(Ordering::Relaxed));
-        let owner_submitted = indices.map(|(_, qos, _)| view.owner_submitted[qos].load(Ordering::Relaxed));
-        let dm_submitted = indices.map(|(_, _, dm)| view.times_and_counts[3 + dm].load(Ordering::Relaxed));
+        let rows = indices.map(|(qid, _, _)| self.rows[qid]);
+        let queue_submitted = indices.map(|(qid, _, _)| self.queue_submitted[qid]);
+        let owner_submitted = indices.map(|(_, qos, _)| self.owner_submitted[qos]);
+        let dm_submitted = indices.map(|(_, _, dm)| self.times_and_counts[3 + dm]);
         let starts_busy = indices.map(|(_, _, dm)| self.dm_in_flight[dm] == 0);
         let busy = starts_busy.iter().any(|&starts| starts);
-        let intervals = if busy { view.intervals.load(Ordering::Relaxed) } else { 0 };
+        let intervals = if busy { self.intervals } else { 0 };
         for (index, owner) in owners.iter().enumerate() {
             let (qid, _, _) = indices[index];
             if self.in_flight[qid] != 0
@@ -176,6 +199,7 @@ impl Accounting {
             let (qid, qos, _) = indices[index];
             view.rows[qid][0].store(owner.qos, Ordering::Relaxed);
             view.rows[qid][1].store(class, Ordering::Relaxed);
+            self.rows[qid][..2].copy_from_slice(&[owner.qos, class]);
             view.scheduler[qos].store(scheduler, Ordering::Relaxed);
             view.share[qos].store(policy.qos_share(), Ordering::Relaxed);
             first |= self.in_flight[qid] == 0;
@@ -191,25 +215,33 @@ impl Accounting {
         let mut intervals = intervals;
         for (index, owner) in owners.iter().enumerate() {
             let (qid, qos, dm) = indices[index];
-            view.queue_submitted[qid].store(queue_submitted[index].wrapping_add(1), Ordering::Relaxed);
+            let queued = queue_submitted[index].wrapping_add(1);
+            view.queue_submitted[qid].store(queued, Ordering::Relaxed);
+            self.queue_submitted[qid] = queued;
             // Owners of one logical queue share their submission count.
             let earlier = indices[..index].iter().filter(|&&(_, other, _)| other == qos).count();
-            view.owner_submitted[qos].store(
-                owner_submitted[index].wrapping_add(earlier as u32 + 1),
-                Ordering::Relaxed,
-            );
+            let owned = owner_submitted[index].wrapping_add(earlier as u32 + 1);
+            view.owner_submitted[qos].store(owned, Ordering::Relaxed);
+            self.owner_submitted[qos] = owned;
             if starts_busy[index] {
                 view.times_and_counts[dm].store(time, Ordering::Relaxed);
+                self.times_and_counts[dm] = time;
             }
             let submitted = dm_submitted[index].wrapping_add(1);
             view.times_and_counts[3 + dm].store(submitted, Ordering::Relaxed);
+            self.times_and_counts[3 + dm] = submitted;
             if starts_busy[index] {
                 intervals = intervals.wrapping_add(1);
                 view.intervals.store(intervals, Ordering::Relaxed);
+                self.intervals = intervals;
             }
             let mut record = rows[index];
             record[0] = owner.qos;
             record[1] = class;
+            if self.in_flight[qid] == 0 {
+                self.qid_since_ns[qid] = now_ns.max(1);
+                self.active_qids |= 1u128 << qid;
+            }
             self.in_flight[qid] += 1;
             self.dm_in_flight[dm] += 1;
             self.dm_by_qid[qid] = owner.data_master;
@@ -234,12 +266,45 @@ impl Accounting {
         {
             return Err(EIO);
         }
-        self.complete(view, &[ticket.owner])
+        self.complete_inner(view, &[ticket.owner], 0, true)
+    }
+
+    /// Clears the scheduler and share rows of the QoS IDs in `ids`, which no context holds: a
+    /// released context's row otherwise keeps naming its scheduler page, which the pool may
+    /// already have given to another process's context. Rows of IDs with work in flight are
+    /// left alone and returned, for a later call once that work completed.
+    pub(crate) fn forget(&self, view: &View<'_>, ids: u128) -> u128 {
+        let mut left = 0;
+        for qos in 0..fw::QUEUES.min(128) {
+            if ids & (1u128 << qos) == 0 {
+                continue;
+            }
+            if self.in_flight.iter().zip(self.rows.iter())
+                .any(|(&count, row)| count != 0 && usize::from(row[0]) == qos)
+            {
+                left |= 1u128 << qos;
+                continue;
+            }
+            view.scheduler[qos].store(0, Ordering::Relaxed);
+            view.share[qos].store(0, Ordering::Relaxed);
+        }
+        fence(Ordering::SeqCst);
+        left
     }
 
     /// Preflights the entire set before clearing any final row. QID membership,
     /// scheduler mappings and monotonically increasing counts remain intact.
-    pub(crate) fn complete(&mut self, view: &View<'_>, owners: &[Owner]) -> Result {
+    pub(crate) fn complete(&mut self, view: &View<'_>, owners: &[Owner], now_ns: u64) -> Result {
+        self.complete_inner(view, owners, now_ns, false)
+    }
+
+    fn complete_inner(
+        &mut self,
+        view: &View<'_>,
+        owners: &[Owner],
+        now_ns: u64,
+        cancelled: bool,
+    ) -> Result {
         let mut completed = [0u64; fw::DATA_MASTERS];
         for (index, owner) in owners.iter().copied().enumerate() {
             let (qid, _, dm) = owner.indices()?;
@@ -247,7 +312,7 @@ impl Accounting {
                 return Err(EINVAL);
             }
             if self.in_flight[qid] == 0
-                || view.rows[qid][0].load(Ordering::Relaxed) != owner.qos
+                || self.rows[qid][0] != owner.qos
                 || self.dm_by_qid[qid] != owner.data_master
             {
                 return Err(EIO);
@@ -264,16 +329,50 @@ impl Accounting {
             if self.in_flight[qid] == 1 {
                 view.rows[qid][0].store(0xff, Ordering::Relaxed);
                 view.rows[qid][1].store(0, Ordering::Relaxed);
+                self.rows[qid][..2].copy_from_slice(&[0xff, 0]);
             }
         }
         for owner in owners {
-            self.in_flight[usize::from(owner.qid)] -= 1;
+            let qid = usize::from(owner.qid);
+            self.in_flight[qid] -= 1;
+            if self.in_flight[qid] == 0 {
+                self.qid_since_ns[qid] = 0;
+                self.active_qids &= !(1u128 << qid);
+            } else if !cancelled {
+                self.qid_since_ns[qid] = now_ns.max(1);
+            }
         }
         for (dm, count) in completed.iter().enumerate() {
             self.dm_in_flight[dm] -= count;
         }
         fence(Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Oldest unretired command timestamp (monotonic ns) per engine
+    /// (vertex, fragment, compute), or 0 when that engine has none in flight.
+    pub(crate) fn oldest_in_flight(&self) -> [u64; crate::usage::NUM_ENGINES] {
+        let mut oldest = [0u64; crate::usage::NUM_ENGINES];
+        let mut mask = self.active_qids;
+        while mask != 0 {
+            let qid = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let dm = usize::from(self.dm_by_qid[qid]);
+            let since = self.qid_since_ns[qid];
+            if dm < oldest.len() && since != 0 && (oldest[dm] == 0 || since < oldest[dm]) {
+                oldest[dm] = since;
+            }
+        }
+        oldest
+    }
+
+    /// Oldest unretired command timestamp across all engines, or 0 if idle.
+    pub(crate) fn oldest_in_flight_any(&self) -> u64 {
+        self.oldest_in_flight()
+            .into_iter()
+            .filter(|&since| since != 0)
+            .min()
+            .unwrap_or(0)
     }
 }
 

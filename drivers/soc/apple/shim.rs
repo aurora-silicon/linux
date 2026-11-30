@@ -9,8 +9,10 @@ extern "C" {
     fn sep_store_open(path: *const c_char) -> *mut c_void;
     fn sep_store_open_host(path: *const c_char, created: *mut bool) -> *mut c_void;
     fn sep_store_open_trunc(path: *const c_char) -> *mut c_void;
+    fn sep_store_open_writable_existing(path: *const c_char) -> *mut c_void;
     fn sep_store_open_ro(path: *const c_char) -> *mut c_void;
     fn sep_store_open_block(path: *const c_char, writable: c_int) -> *mut c_void;
+    fn sep_store_open_internal_block(path: *const c_char, writable: c_int) -> *mut c_void;
     fn sep_store_close(handle: *mut c_void);
     fn sep_store_size(handle: *mut c_void) -> i64;
     fn sep_store_read(handle: *mut c_void, off: i64, buf: *mut c_void, len: usize) -> c_long;
@@ -50,11 +52,9 @@ fn result_of(ret: c_long) -> Result<usize> {
 
 impl StoreFile {
     pub(crate) fn open(path: &CStr) -> Result<StoreFile> {
-        // SAFETY: `path` is NUL-terminated; the shim returns NULL on failure.
-        let handle = unsafe { sep_store_open(path.as_char_ptr()) };
-        if handle.is_null() {
-            return Err(ENOENT);
-        }
+        // SAFETY: `path` is NUL-terminated; the shim returns a live file or
+        // an error pointer, as required by `from_err_ptr`.
+        let handle = unsafe { kernel::error::from_err_ptr(sep_store_open(path.as_char_ptr()))? };
         Ok(StoreFile { handle })
     }
 
@@ -72,20 +72,26 @@ impl StoreFile {
     }
 
     pub(crate) fn open_trunc(path: &CStr) -> Result<StoreFile> {
-        // SAFETY: `path` is NUL-terminated; the shim returns NULL on failure.
-        let handle = unsafe { sep_store_open_trunc(path.as_char_ptr()) };
+        // SAFETY: `path` is NUL-terminated; the shim returns a live file or
+        // an error pointer, as required by `from_err_ptr`.
+        let handle =
+            unsafe { kernel::error::from_err_ptr(sep_store_open_trunc(path.as_char_ptr()))? };
+        Ok(StoreFile { handle })
+    }
+
+    pub(crate) fn open_writable_existing(path: &CStr) -> Result<StoreFile> {
+        // SAFETY: `path` is NUL-terminated; this open cannot create or truncate.
+        let handle = unsafe { sep_store_open_writable_existing(path.as_char_ptr()) };
         if handle.is_null() {
-            return Err(ENOENT);
+            return Err(EROFS);
         }
         Ok(StoreFile { handle })
     }
 
     pub(crate) fn open_readonly(path: &CStr) -> Result<StoreFile> {
-        // SAFETY: `path` is NUL-terminated; the shim returns NULL on failure.
-        let handle = unsafe { sep_store_open_ro(path.as_char_ptr()) };
-        if handle.is_null() {
-            return Err(ENOENT);
-        }
+        // SAFETY: `path` is NUL-terminated; the shim returns a live file or
+        // an error pointer, as required by `from_err_ptr`.
+        let handle = unsafe { kernel::error::from_err_ptr(sep_store_open_ro(path.as_char_ptr()))? };
         Ok(StoreFile { handle })
     }
 
@@ -93,6 +99,19 @@ impl StoreFile {
         // SAFETY: `path` is NUL-terminated; the shim opens read-only unless
         // explicitly asked to write, and rejects writes to a read-only device.
         let handle = unsafe { sep_store_open_block(path.as_char_ptr(), c_int::from(writable)) };
+        if handle.is_null() {
+            return Err(ENODEV);
+        }
+        Ok(StoreFile { handle })
+    }
+
+    /// As [`Self::open_block`], and the device must be on the internal NVMe
+    /// disk: `path` names the partition but does not identify the disk.
+    pub(crate) fn open_internal_block(path: &CStr, writable: bool) -> Result<StoreFile> {
+        // SAFETY: `path` is NUL-terminated; as `open_block`, and the shim
+        // also rejects a device that is not below the embedded NVMe controller.
+        let handle =
+            unsafe { sep_store_open_internal_block(path.as_char_ptr(), c_int::from(writable)) };
         if handle.is_null() {
             return Err(ENODEV);
         }
@@ -211,9 +230,19 @@ extern "C" {
         f_ioctl: Option<unsafe extern "C" fn(*mut c_void, c_uint, c_ulong) -> c_long>,
         f_ready: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     ) -> *mut c_void;
+    fn sep_bio_register_concurrent(
+        name: *const c_char,
+        mode: u16,
+        ctx: *mut c_void,
+        f_open: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        f_release: Option<unsafe extern "C" fn(*mut c_void)>,
+        f_ioctl: Option<unsafe extern "C" fn(*mut c_void, c_uint, c_ulong) -> c_long>,
+        f_ready: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    ) -> *mut c_void;
     fn sep_bio_unregister(dev: *mut c_void);
     fn sep_bio_wake(dev: *mut c_void);
     fn sep_bio_capable_admin() -> c_int;
+    fn sep_bio_current_euid() -> u32;
     fn sep_bio_monotonic_ns() -> u64;
     fn sep_bio_boottime_ns() -> u64;
 }
@@ -221,6 +250,11 @@ extern "C" {
 pub(crate) fn capable_admin() -> bool {
     // SAFETY: no preconditions; reads the current task's credentials.
     unsafe { sep_bio_capable_admin() != 0 }
+}
+
+pub(crate) fn current_euid() -> u32 {
+    // SAFETY: no preconditions; reads the current task's credentials.
+    unsafe { sep_bio_current_euid() }
 }
 
 pub(crate) fn monotonic_ns() -> u64 {
@@ -266,6 +300,40 @@ impl BioChardev {
         // registration, and the caller guarantees the same of `ctx`.
         let dev = unsafe {
             sep_bio_register(
+                name.as_char_ptr(),
+                mode,
+                ctx,
+                Some(f_open),
+                Some(f_release),
+                Some(f_ioctl),
+                Some(f_ready),
+            )
+        };
+        if dev.is_null() {
+            return Err(ENODEV);
+        }
+        Ok(BioChardev { dev })
+    }
+
+    /// As [`BioChardev::register`], but ioctls run concurrently, without the
+    /// shim's device lock, so one that sleeps does not hold up `open()` or
+    /// another caller's ioctl. `f_ioctl` must do its own locking. Dropping
+    /// the registration waits for the ioctls that are running.
+    ///
+    /// # Safety
+    /// As for [`BioChardev::register`].
+    pub(crate) unsafe fn register_concurrent(
+        name: &'static CStr,
+        mode: u16,
+        ctx: *mut c_void,
+        f_open: unsafe extern "C" fn(*mut c_void) -> c_int,
+        f_release: unsafe extern "C" fn(*mut c_void),
+        f_ioctl: unsafe extern "C" fn(*mut c_void, c_uint, c_ulong) -> c_long,
+        f_ready: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ) -> Result<BioChardev> {
+        // SAFETY: as in `register`.
+        let dev = unsafe {
+            sep_bio_register_concurrent(
                 name.as_char_ptr(),
                 mode,
                 ctx,

@@ -788,6 +788,7 @@ struct arm64_ftr_override __read_mostly id_aa64mmfr2_override;
 struct arm64_ftr_override __read_mostly id_aa64mmfr4_override;
 struct arm64_ftr_override __read_mostly id_aa64pfr0_override;
 struct arm64_ftr_override __read_mostly id_aa64pfr1_override;
+struct arm64_ftr_override __read_mostly id_aa64pfr2_override;
 struct arm64_ftr_override __read_mostly id_aa64zfr0_override;
 struct arm64_ftr_override __read_mostly id_aa64smfr0_override;
 struct arm64_ftr_override __read_mostly id_aa64isar1_override;
@@ -832,7 +833,8 @@ static const struct __ftr_reg_entry {
 			       &id_aa64pfr0_override),
 	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64PFR1_EL1, ftr_id_aa64pfr1,
 			       &id_aa64pfr1_override),
-	ARM64_FTR_REG(SYS_ID_AA64PFR2_EL1, ftr_id_aa64pfr2),
+	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64PFR2_EL1, ftr_id_aa64pfr2,
+			       &id_aa64pfr2_override),
 	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64ZFR0_EL1, ftr_id_aa64zfr0,
 			       &id_aa64zfr0_override),
 	ARM64_FTR_REG_OVERRIDE(SYS_ID_AA64SMFR0_EL1, ftr_id_aa64smfr0,
@@ -1734,7 +1736,7 @@ early_param("arm64.user16k_deny_late_cpu", user16k_deny_late_cpu_setup);
 static bool has_user4k_granule(const struct arm64_cpu_capabilities *entry,
 			     int scope)
 {
-	/* Without user4k=on no alternative granule is offered or reported. */
+	/* With user4k=off no alternative granule is offered or reported. */
 	if (!user4k_enabled())
 		return false;
 #ifdef CONFIG_ARM64_USER4K_KUNIT_TEST

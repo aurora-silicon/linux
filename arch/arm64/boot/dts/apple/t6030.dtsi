@@ -836,6 +836,8 @@
 			#clock-cells = <1>;
 		};
 
+		/* The display handoff gate installs PMP unless explicitly static. */
+		#ifdef APPLE_USE_PMP
 		pmp_dart: iommu@350300000 {
 			compatible = "apple,t6030-dart", "apple,t8110-dart";
 			reg = <0x3 0x50300000 0x0 0x4000>;
@@ -985,6 +987,8 @@
 			power-domains = <&ps_pmp>, <&ps_pms_sram>;
 		};
 
+		#endif /* APPLE_USE_PMP */
+
 		aic: interrupt-controller@351000000 {
 			compatible = "apple,t6030-aic3", "apple,t8122-aic3";
 			#interrupt-cells = <3>;
@@ -1056,6 +1060,8 @@
 			#size-cells = <0>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
 
 			pmic1: pmic@b {
 				compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
@@ -1066,8 +1072,20 @@
 					#address-cells = <1>;
 					#size-cells = <1>;
 
+					rtc_ctrl: rtc-ctrl@2000 {
+						reg = <0x2000 0x1>;
+					};
+
 					pm_setting: pm-setting@2001 {
 						reg = <0x2001 0x1>;
+					};
+
+					rtc_alarm: rtc-alarm@2008 {
+						reg = <0x2008 0x4>;
+					};
+
+					rtc_alarm_mask: rtc-alarm-mask@200e {
+						reg = <0x200e 0x1>;
 					};
 
 					rtc_offset: rtc-offset@2100 {
@@ -1178,8 +1196,13 @@
 
 			rtc {
 				compatible = "apple,smc-rtc";
-				nvmem-cells = <&rtc_offset>;
-				nvmem-cell-names = "rtc_offset";
+				nvmem-cells = <&rtc_offset>, <&rtc_ctrl>, <&rtc_alarm>,
+					<&rtc_alarm_mask>;
+				nvmem-cell-names = "rtc_offset", "rtc_ctrl", "rtc_alarm",
+					"rtc_alarm_mask";
+				/* The PMIC's RTC alarm, peripheral interrupt 2 of nub-spmi0 */
+				interrupts-extended = <&nub_spmi 2 IRQ_TYPE_EDGE_RISING>;
+				wakeup-source;
 			};
 		};
 
@@ -1636,6 +1659,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1126 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <5>;
+				power-domains = <&ps_atc0_cio>;
 			};
 
 			usb4_0_nhi: nhi@f00000 {
@@ -1803,6 +1827,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1184 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <5>;
+				power-domains = <&ps_atc1_cio>;
 			};
 
 			usb4_1_nhi: nhi@f00000 {
@@ -1978,6 +2003,7 @@
 				interrupt-parent = <&aic>;
 				interrupts = <AIC_IRQ 1242 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <5>;
+				power-domains = <&ps_atc2_cio>;
 			};
 
 			usb4_2_nhi: nhi@f00000 {
@@ -2118,12 +2144,7 @@
 			power-domains = <&ps_atc2_usb>;
 		};
 
-		/*
-		 * ATC3 has no USB-C connector; boards use it as a four-lane
-		 * DisplayPort PHY for the HDMI port. Only its core window is
-		 * described, so the PHY driver runs it DisplayPort-only and never
-		 * touches the USB2 or PIPE blocks.
-		 */
+		/* No USB-C port: a DisplayPort-only PHY for HDMI (core window only). */
 		atcphy3: phy@1303000000 {
 			compatible = "apple,t6030-atcphy", "apple,t8122-atcphy";
 			reg = <0x13 0x03000000 0x0 0x4c000>;
@@ -2154,3 +2175,29 @@
 #include "t6030-gpu.dtsi"
 #include "t6030-usb4.dtsi"
 #include "t6030-dcp.dtsi"
+
+#include "t6030-peripherals.dtsi"
+
+#include "t6030-peripheral-buses.dtsi"
+
+#include "t6030-coprocessors.dtsi"
+
+#include "t6030-misc-interfaces.dtsi"
+
+&smc_hwmon {
+	/* Not yet checked on hardware; absent firmware keys are skipped. */
+	apple,soc-die-keys = "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D",
+			     "Tf0E", "Tf14", "Tf18", "Tf19", "Tf1A",
+			     "Tf24", "Tf25", "Tf2A", "Tf2B";
+	/*
+	 * SoC die limits from the ADT's /arm-io/pmp/iop-pmp-nub, the same in
+	 * the J514s and J516s device trees: the PMP's fast die control holds
+	 * the average die temperature at fast-die-ctrl-ts-avg-temp (100 C)
+	 * and the hottest die sensor at the fast-die-ctrl-loop target (110 C).
+	 * Power consumers shed performance from the first and hold their
+	 * lowest state at the second.
+	 */
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+	apple,thermal-pressure-key = "mTPL";
+};

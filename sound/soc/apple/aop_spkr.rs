@@ -62,7 +62,9 @@
 use core::{
     ffi::c_void,
     mem, ptr, slice,
-    sync::atomic::{fence, AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{
+        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering,
+    },
 };
 
 use kernel::{
@@ -76,7 +78,8 @@ use kernel::{
 };
 
 use super::{
-    AudioAttachDevice, AudioSetDeviceProp, PowerSetting, SndSocAopData, EPIC_SUBTYPE_WRAPPED_CALL,
+    AudioAttachDevice, AudioSetDeviceProp, PowerSetting, SndSocAopData, AUDIO_RET_BUSY,
+    EPIC_SUBTYPE_WRAPPED_CALL,
 };
 
 const CALLTYPE_AUDIO_GET_PROP: u32 = 0xc3000004;
@@ -93,8 +96,6 @@ const STATE_PWRD: u32 = from_fourcc(b"pwrd");
 const PWRD_OUTPUT: u32 = 2;
 /// The same for an input stream (the microphones' `pwrd` request uses 1).
 const PWRD_INPUT: u32 = 1;
-/// kIOReturnBusy: the firmware keeps an attachment for its lifetime, so a reload sees this.
-const AUDIO_RET_BUSY: u32 = 0xe00002d5;
 
 /// Property read (0xc3000004): the same header as the property write, with a trailing 1.
 #[repr(C, packed(4))]
@@ -146,6 +147,11 @@ pub(crate) struct Service {
     pwrd_param: u32,
     /// The speaker service's sense ring; `None` for the jack's services.
     ring: Option<SenseRing>,
+    /// The speaker playback channel a stop left running on silence (see `defer_tx_stop`), until
+    /// the serializer is down to `pw1 `.
+    deferred_tx: AtomicPtr<bindings::dma_chan>,
+    /// The speaker playback channel was started (a START succeeded) and not stopped since.
+    tx_started: AtomicBool,
     #[pin]
     state: Mutex<ServiceState>,
 }
@@ -165,6 +171,8 @@ impl Service {
                 tag,
                 pwrd_param,
                 ring: ring.then(SenseRing::new),
+                deferred_tx: AtomicPtr::new(ptr::null_mut()),
+                tx_started: AtomicBool::new(false),
                 state <- new_mutex!(ServiceState {
                     attached: false,
                     users: 0,
@@ -240,6 +248,71 @@ impl Service {
         Ok(())
     }
 
+    /// Playback stop for the speakers, from the trigger (atomic): the firmware crashes when its
+    /// serializer runs (`pwrd`) with the playback DMA stopped for a while
+    /// (aurora-silicon/linux#2188), and the serializer only goes down to `pw1 ` much later, after
+    /// the amps muted (or at the next prepare, after an xrun). So the channel keeps running, on
+    /// a buffer filled with silence, and `finish_tx_stop` stops it only after that `pw1 `: the
+    /// serializer never runs without host data. A stop just before the `pw1 ` is not enough:
+    /// the firmware still crashed when the `pw1 ` followed the DMA stop by about a millisecond.
+    /// The words the stopped serializer leaves in the channel's FIFO do not reach the next
+    /// stream: a channel start resets its FIFO (measured on J616C with the serializer down: a
+    /// channel restarted after such a stop takes in its full 256 bytes again, every time), so
+    /// the next start still meets an empty FIFO on a fresh serializer.
+    ///
+    /// # Safety
+    ///
+    /// `substream` is the live speaker playback front-end with a dmaengine runtime, under its
+    /// stream lock.
+    unsafe fn defer_tx_stop(&self, substream: *mut bindings::snd_pcm_substream) {
+        // SAFETY: by the caller's contract.
+        unsafe {
+            let rt = (*substream).runtime;
+            if !(*rt).dma_area.is_null() {
+                ptr::write_bytes((*rt).dma_area, 0, (*rt).dma_bytes);
+            }
+            fence(Ordering::SeqCst);
+            let chan = bindings::snd_dmaengine_pcm_get_chan(substream);
+            self.deferred_tx.store(chan, Ordering::Release);
+        }
+    }
+
+    /// Stops a playback channel `defer_tx_stop` left running. Process context, right after the
+    /// serializer went down to `pw1 ` (amps already muted).
+    fn finish_tx_stop(&self) {
+        let chan = self.deferred_tx.swap(ptr::null_mut(), Ordering::AcqRel);
+        if chan.is_null() {
+            return;
+        }
+        // SAFETY: the front-end's channel stays requested until its close, which finishes any
+        // deferred stop before it releases the channel.
+        unsafe {
+            let dma = (*chan).device;
+            if let Some(f) = (*dma).device_terminate_all {
+                f(chan);
+            }
+            if let Some(f) = (*dma).device_synchronize {
+                f(chan);
+            }
+        }
+    }
+
+    /// The front-end prepare, after the back-end's: a stop still deferred with the serializer
+    /// down ends here. The back-end's own prepare finishes it when the back-end is attached;
+    /// this covers a front-end whose back-end was stopped without it (a route change mid-stream),
+    /// whose next START would otherwise be refused.
+    fn finish_tx_stop_if_down(&self) {
+        let st = self.state.lock();
+        if !st.running {
+            self.finish_tx_stop();
+        }
+    }
+
+    /// Whether a stop of this channel is still deferred.
+    fn tx_stop_deferred(&self, chan: *mut bindings::dma_chan) -> bool {
+        !chan.is_null() && self.deferred_tx.load(Ordering::Acquire) == chan
+    }
+
     /// A user of the service: the first one attaches it (once per firmware lifetime) and raises
     /// `pw1 `.
     fn get(&self) -> Result<()> {
@@ -303,6 +376,8 @@ impl Service {
             }
             st.running = false;
         }
+        // A deferred playback channel stops once the serializer is down.
+        self.finish_tx_stop();
         // The channel goes while the fabric is still powered.
         if let Some(ring) = &self.ring {
             ring.release();
@@ -316,9 +391,9 @@ impl Service {
     ///
     /// The speaker service starts a fresh serializer every time: a running one goes down to
     /// `pw1 ` first (the sense ring sees a gap of the two firmware round trips; the playback DMA
-    /// is stopped, as prepare only runs on a stopped stream), then the sense ring is armed and
-    /// `pwrd` starts the serializer on it. The playback channel starts after this, in the
-    /// trigger, from the FIFO the stopped stream drained into the running serializer.
+    /// is stopped, or still runs on silence after a stop and stops after the `pw1 `), then the
+    /// sense ring is armed and `pwrd` starts the serializer on it. The playback channel starts
+    /// after this, in the trigger, on a freshly reset FIFO.
     /// `quiesce` runs before a running serializer stops: amps left unmuted (a re-prepare after a
     /// resume or an xrun) must not see their clocks stop.
     fn run(&self, quiesce: impl FnOnce()) -> Result<()> {
@@ -335,9 +410,12 @@ impl Service {
         };
         if st.running {
             quiesce();
-            self.set_power(&mut st, STATE_PW1, 0)?;
+            let pw1 = self.set_power(&mut st, STATE_PW1, 0);
             st.running = false;
+            self.finish_tx_stop();
+            pw1?;
         }
+        self.finish_tx_stop();
         self.start_with_ring(&mut st, ring)
     }
 
@@ -368,6 +446,7 @@ impl Service {
             }
             st.running = false;
         }
+        self.finish_tx_stop();
         if let Some(ring) = &self.ring {
             ring.stop();
         }
@@ -401,11 +480,30 @@ impl Service {
 }
 
 const SENSE_FRAME_BYTES: usize = SENSE_CHANNELS as usize * 2;
-/// 10 ms periods, eight of them: whole frames, so ring offsets on period edges stay on frames.
-const SENSE_RING_PERIOD_BYTES: usize = 480 * SENSE_FRAME_BYTES;
-const SENSE_RING_BYTES: usize = 8 * SENSE_RING_PERIOD_BYTES;
-/// SNDRV_PCM_STATE_RUNNING (a cast macro the bindings do not carry).
+/// 2.5 ms periods (120 frames at 48 kHz), 32 of them: the same 80 ms ring, delivered in chunks
+/// small enough that a 512-frame front-end period completes within 2.5 ms of its last frame.
+/// Whole frames, so ring offsets on period edges stay on frames.
+const SENSE_RING_PERIOD_BYTES: usize = 120 * SENSE_FRAME_BYTES;
+const SENSE_RING_BYTES: usize = 32 * SENSE_RING_PERIOD_BYTES;
+/// The sense rate (see the front-ends' `rate_min`/`rate_max`).
+const SENSE_RATE: u64 = 48000;
+const NSEC_PER_SEC: u64 = 1_000_000_000;
+/// The ring's and one ring period's length in time.
+const SENSE_RING_NS: u64 =
+    (SENSE_RING_BYTES / SENSE_FRAME_BYTES) as u64 * NSEC_PER_SEC / SENSE_RATE;
+const SENSE_RING_PERIOD_NS: u64 =
+    (SENSE_RING_PERIOD_BYTES / SENSE_FRAME_BYTES) as u64 * NSEC_PER_SEC / SENSE_RATE;
+/// SNDRV_PCM_STATE_RUNNING and _XRUN (cast macros the bindings do not carry).
 const PCM_STATE_RUNNING: bindings::snd_pcm_state_t = 3;
+const PCM_STATE_XRUN: bindings::snd_pcm_state_t = 4;
+
+/// The ring may have gone round once or more in `elapsed_ns` since the last callback: its
+/// position alone cannot tell a lap from no advance, or two laps from one. The DMA runs at the
+/// sense rate and its reported position lags it by less than a ring period, so a lap needs at
+/// least the ring's time less a period.
+fn sense_ring_may_lap(elapsed_ns: i64) -> bool {
+    elapsed_ns < 0 || elapsed_ns as u64 + SENSE_RING_PERIOD_NS >= SENSE_RING_NS
+}
 
 /// The driver-owned sense capture (base-ns ADMAC RX0): a cyclic ring armed before every `pwrd`,
 /// so ring offset 0 is slot 0 of a frame and every whole-frame offset is a frame start.
@@ -419,6 +517,8 @@ struct SenseRing {
     cookie: AtomicI32,
     /// Ring offset (a whole frame) up to which the callback has consumed the data.
     done: AtomicUsize,
+    /// When `done` was last moved (or the ring started), CLOCK_MONOTONIC ns.
+    done_at: AtomicI64,
     /// The attached sense front-end, or null; cleared under that front-end's stream lock, which
     /// the callback holds while it uses the front-end.
     sub: AtomicPtr<bindings::snd_pcm_substream>,
@@ -436,6 +536,7 @@ impl SenseRing {
             handle: AtomicU64::new(0),
             cookie: AtomicI32::new(0),
             done: AtomicUsize::new(0),
+            done_at: AtomicI64::new(0),
             sub: AtomicPtr::new(ptr::null_mut()),
             fe_pos: AtomicUsize::new(0),
             fe_running: AtomicBool::new(false),
@@ -504,6 +605,8 @@ impl SenseRing {
             (*desc).callback = Some(sense_ring_done);
             (*desc).callback_param = ptr::from_ref(self).cast_mut().cast();
             self.done.store(0, Ordering::Release);
+            // SAFETY: no preconditions.
+            self.done_at.store(bindings::ktime_get(), Ordering::Release);
             let cookie = ((*desc).tx_submit.ok_or(EIO)?)(desc);
             if cookie < 0 {
                 return Err(Error::from_errno(cookie));
@@ -635,10 +738,34 @@ impl SenseRing {
             // Once per completed period, as ALSA's interrupt accounting expects: it treats a call
             // that advanced less than a period, some jiffies after the last one, as a missed
             // buffer wrap (and the sense front-end's rate is 0 until a playback sets it, which
-            // makes that window two jiffies), so a period longer than the ring's 10 ms overran.
+            // makes that window two jiffies), so a period longer than one ring chunk overran.
             if first / period.max(1) != pos / period.max(1) {
                 // SAFETY: a running, attached front-end, under its stream lock.
                 unsafe { bindings::snd_pcm_period_elapsed_under_stream_lock(sub) };
+            }
+        }
+        // SAFETY: locked above.
+        unsafe { bindings::snd_pcm_stream_unlock_irqrestore(sub, flags) };
+    }
+
+    /// The ring may have lapped since the last callback: the frames since then are lost or
+    /// overwritten, and delivering what the position shows would shift the sense against the
+    /// playback without a sign. Stop a running front-end with an XRUN instead.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SenseRing::deliver`].
+    unsafe fn lost(&self, sub: *mut bindings::snd_pcm_substream) {
+        // SAFETY: as in `deliver`.
+        let flags = unsafe { bindings::_snd_pcm_stream_lock_irqsave(sub) };
+        if self.sub.load(Ordering::Acquire) == sub && self.fe_running.load(Ordering::Relaxed) {
+            // SAFETY: an attached front-end, under its stream lock; its runtime lives until
+            // after its close.
+            let rt = unsafe { (*sub).runtime };
+            // SAFETY: as above.
+            if !rt.is_null() && unsafe { (*rt).state } == PCM_STATE_RUNNING {
+                // SAFETY: a running front-end, under its stream lock.
+                unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
             }
         }
         // SAFETY: locked above.
@@ -673,6 +800,8 @@ unsafe extern "C" fn sense_ring_done(param: *mut c_void) {
             None => return,
         }
     };
+    // SAFETY: no preconditions.
+    let now_ns = unsafe { bindings::ktime_get() };
     let residue = state.residue as usize;
     if status == bindings::dma_status_DMA_ERROR || residue > SENSE_RING_BYTES {
         return;
@@ -682,11 +811,20 @@ unsafe extern "C" fn sense_ring_done(param: *mut c_void) {
     let now =
         (SENSE_RING_BYTES - residue) % SENSE_RING_BYTES / SENSE_FRAME_BYTES * SENSE_FRAME_BYTES;
     let from = ring.done.swap(now, Ordering::AcqRel);
+    let last_ns = ring.done_at.swap(now_ns, Ordering::AcqRel);
+    let sub = ring.sub.load(Ordering::Acquire);
+    // An exact lap shows no advance, and a longer one only the remainder.
+    if sense_ring_may_lap(now_ns - last_ns) {
+        if !sub.is_null() {
+            // SAFETY: a substream the ring had attached (`lost` re-checks under its lock).
+            unsafe { ring.lost(sub) };
+        }
+        return;
+    }
     let bytes = (now + SENSE_RING_BYTES - from) % SENSE_RING_BYTES;
     if bytes == 0 {
         return;
     }
-    let sub = ring.sub.load(Ordering::Acquire);
     if !sub.is_null() {
         // SAFETY: a substream the ring had attached (`deliver` re-checks under its lock).
         unsafe { ring.deliver(sub, from, bytes) };
@@ -705,7 +843,7 @@ const BE_DAI_ID_JACK: u32 = 11;
 /// DAIs by table index.
 const DT_DAI_JACK: u32 = 4;
 /// Which service's power a front-end stream needs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Svc {
     Spkr,
     Cout,
@@ -1048,7 +1186,10 @@ fn pcm_open_dmaengine(
                 substream,
                 bindings::SNDRV_DMA_TYPE_DEV as i32,
                 (*(*chan).device).dev,
-                0,
+                // Preallocated at the maximum, with no smaller fallback (max 0): a later
+                // hw_params never frees a buffer that a deferred stop's channel may still be
+                // reading.
+                PCM_BUFFER_MAX,
                 0,
             )
         };
@@ -1103,6 +1244,15 @@ unsafe extern "C" fn pcm_close(
         svc.put();
         return 0;
     }
+    // A stop still deferred (no hw_free ran) ends before the channel is released, after the
+    // serializer is down.
+    // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+    if stream.svc == Svc::Spkr
+        && !stream.ring
+        && svc.tx_stop_deferred(unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) })
+    {
+        svc.stop();
+    }
     // The channel goes first, with the fabric still powered by this front-end's reference. SAFETY:
     // the dmaengine runtime was set up by `pcm_open`.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
@@ -1148,6 +1298,26 @@ unsafe extern "C" fn pcm_hw_params(
     }
 }
 
+/// The speaker service behind the speaker playback front-end, `None` for every other stream.
+///
+/// # Safety
+///
+/// As for `fe_stream`, and `component` must be this module's registered component.
+unsafe fn speaker_tx<'a>(
+    component: *mut bindings::snd_soc_component,
+    substream: *mut bindings::snd_pcm_substream,
+) -> Option<&'a Service> {
+    // SAFETY: by the caller's contract.
+    let (ctx, rtd) = unsafe { (context(component), rtd_of(substream)) };
+    // SAFETY: as above.
+    if unsafe { is_be(rtd) || !is_playback(substream) } {
+        return None;
+    }
+    // SAFETY: as above.
+    let (_, stream) = unsafe { fe_stream(rtd, substream) }?;
+    (stream.svc == Svc::Spkr && !stream.ring).then(|| ctx.service(Svc::Spkr))
+}
+
 /// # Safety
 ///
 /// Called by ASoC on this module's registered component with live arguments.
@@ -1181,8 +1351,53 @@ unsafe extern "C" fn pcm_trigger(
         }
         return 0;
     }
+    // The speakers' playback channel stops only once the serializer is down (`defer_tx_stop`).
+    // SAFETY: as above.
+    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+        match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
+                // Only a channel that runs is left running (a START refused further up the
+                // chain is undone with a STOP of a channel that never started).
+                if svc.tx_started.swap(false, Ordering::AcqRel) {
+                    // SAFETY: the speaker playback front-end, under its stream lock.
+                    unsafe { svc.defer_tx_stop(substream) };
+                    return 0;
+                }
+            }
+            bindings::SNDRV_PCM_TRIGGER_START => {
+                // A start always follows a prepare, which finished any deferred stop (the
+                // back-end's, or `pcm_prepare` once the serializer is down).
+                // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+                let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+                if svc.tx_stop_deferred(chan) {
+                    return EBUSY.to_errno();
+                }
+                // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+                let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
+                if ret == 0 {
+                    svc.tx_started.store(true, Ordering::Release);
+                }
+                return ret;
+            }
+            _ => {}
+        }
+    }
     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
+}
+
+/// # Safety
+///
+/// Called by ASoC on this module's registered component with live arguments.
+unsafe extern "C" fn pcm_prepare(
+    component: *mut bindings::snd_soc_component,
+    substream: *mut bindings::snd_pcm_substream,
+) -> i32 {
+    // SAFETY: as for `pcm_open`.
+    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+        svc.finish_tx_stop_if_down();
+    }
+    0
 }
 
 /// # Safety
@@ -1195,6 +1410,15 @@ unsafe extern "C" fn pcm_sync_stop(
     // SAFETY: as for `pcm_open`.
     if unsafe { is_be(rtd_of(substream)) || sense_ring(component, substream).is_some() } {
         return 0;
+    }
+    // A deferred stop is still running its channel: the back-end's prepare or hw_free ends it.
+    // SAFETY: as above.
+    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+        // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+        let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+        if svc.tx_stop_deferred(chan) {
+            return 0;
+        }
     }
     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) }
@@ -1542,12 +1766,20 @@ fn to_kvec<const N: usize>(
     Ok(v)
 }
 
+/// The first PCM device number of the back-ends' internal PCMs, above every front-end's.
+const BE_PCM_BASE: i32 = 16;
+
 fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
     bindings::snd_soc_component_driver {
         name: name.as_char_ptr(),
+        // A front-end's PCM device is its link number, so a front-end that macaudio leaves
+        // unbound (one that only completes the fixed routes) does not renumber the others.
+        use_dai_pcm_id: true,
+        be_pcm_base: BE_PCM_BASE,
         open: Some(pcm_open),
         close: Some(pcm_close),
         hw_params: Some(pcm_hw_params),
+        prepare: Some(pcm_prepare),
         trigger: Some(pcm_trigger),
         sync_stop: Some(pcm_sync_stop),
         pointer: Some(pcm_pointer),
@@ -1604,9 +1836,9 @@ unsafe extern "C" fn jack_resume(component: *mut bindings::snd_soc_component) ->
     }
 }
 
-/// The speaker component, and the jack's where the audio node lists its DMA channels.
+/// The speaker and jack components, each where the audio node lists its DMA channels.
 pub(crate) struct SpeakerComponent {
-    _spkr: Registration,
+    _spkr: Option<Registration>,
     _jack: Option<Registration>,
 }
 
@@ -1641,19 +1873,29 @@ impl SpeakerComponent {
         } else {
             None
         };
-        let mut spkr_driver = component_driver(c_str!("t6040-aop-spkr"));
-        spkr_driver.suspend = Some(spkr_suspend);
-        spkr_driver.resume = Some(spkr_resume);
-        let spkr = Registration::new(&aop, services, spkr_driver, |ops| {
-            to_kvec(speaker_dais(ops))
-        })
-        .inspect_err(|e| {
-            dev_err!(
-                aop.dev,
-                "Unable to register the speaker ASoC component: {}\n",
-                e.to_errno()
+        let has_spkr = aop
+            .fwnode
+            .property_match_string(c_str!("dma-names"), c_str!("spkr"))
+            .is_ok();
+        let spkr = if has_spkr {
+            let mut spkr_driver = component_driver(c_str!("t6040-aop-spkr"));
+            spkr_driver.suspend = Some(spkr_suspend);
+            spkr_driver.resume = Some(spkr_resume);
+            Some(
+                Registration::new(&aop, services, spkr_driver, |ops| {
+                    to_kvec(speaker_dais(ops))
+                })
+                .inspect_err(|e| {
+                    dev_err!(
+                        aop.dev,
+                        "Unable to register the speaker ASoC component: {}\n",
+                        e.to_errno()
+                    )
+                })?,
             )
-        })?;
+        } else {
+            None
+        };
         Ok(Self {
             _spkr: spkr,
             _jack: jack,
@@ -1666,3 +1908,45 @@ impl SpeakerComponent {
 unsafe impl Send for SpeakerComponent {}
 // SAFETY: as above.
 unsafe impl Sync for SpeakerComponent {}
+
+#[kunit_tests(apple_aop_sense_ring)]
+mod tests {
+    use super::*;
+
+    const fn frames_ns(frames: u64) -> i64 {
+        (frames * NSEC_PER_SEC / SENSE_RATE) as i64
+    }
+
+    const RING_FRAMES: u64 = (SENSE_RING_BYTES / SENSE_FRAME_BYTES) as u64;
+    const PERIOD_FRAMES: u64 = (SENSE_RING_PERIOD_BYTES / SENSE_FRAME_BYTES) as u64;
+
+    #[test]
+    fn the_usual_cadence_is_no_lap() {
+        assert!(!sense_ring_may_lap(0));
+        assert!(!sense_ring_may_lap(frames_ns(PERIOD_FRAMES)));
+        // A tasklet tens of milliseconds late still reads every frame.
+        assert!(!sense_ring_may_lap(frames_ns(RING_FRAMES / 2)));
+        assert!(!sense_ring_may_lap(
+            frames_ns(RING_FRAMES - PERIOD_FRAMES) - 1
+        ));
+    }
+
+    #[test]
+    fn a_lap_or_more_is_caught() {
+        assert!(sense_ring_may_lap(frames_ns(RING_FRAMES - PERIOD_FRAMES)));
+        // Exactly one lap: the position has not moved.
+        assert!(sense_ring_may_lap(frames_ns(RING_FRAMES)));
+        // Two and a bit: the position shows only the bit.
+        assert!(sense_ring_may_lap(frames_ns(
+            2 * RING_FRAMES + PERIOD_FRAMES
+        )));
+        // A clock that went back: assume the worst.
+        assert!(sense_ring_may_lap(-1));
+    }
+
+    #[test]
+    fn the_ring_is_80_ms_of_2_5_ms_periods() {
+        assert_eq!(SENSE_RING_NS, 80_000_000);
+        assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+    }
+}

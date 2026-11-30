@@ -29,13 +29,19 @@ struct dcp_m4_frame {
 	u32 height;
 	u32 stride;
 	enum dcp_m4_frame_format format;
+	/* Panel rows above the frame: a notch-free frame starts below the notch. */
+	u32 dst_y;
 };
+
+/* Most notch rows a panel frame may start below (as MAX_NOTCH_HEIGHT). */
+#define DCP_M4_MAX_DST_Y	160U
 
 static inline int dcp_m4_frame_check(const struct dcp_m4_frame *frame)
 {
 	u64 size = (u64)frame->stride * frame->height;
 
-	if (frame->width != DCP_M4_PANEL_WIDTH || frame->height != DCP_M4_PANEL_HEIGHT ||
+	if (frame->width != DCP_M4_PANEL_WIDTH || frame->dst_y > DCP_M4_MAX_DST_Y ||
+	    frame->height + frame->dst_y != DCP_M4_PANEL_HEIGHT ||
 	    frame->stride < DCP_M4_PANEL_WIDTH * 4 || frame->stride % 64 ||
 	    !size || size > 0xffffffffULL || frame->backing_size < size ||
 	    !frame->dva || frame->dva % 0x4000 || frame->dva >= (1ULL << 42) ||
@@ -78,17 +84,29 @@ static inline int dcp_m4_direct_extent(u64 dva, u64 mapped, u64 needed)
 	return 0;
 }
 
-/* Describe a qualified client framebuffer at its SID0 DVA; no CPU access. */
-static inline int dcp_m4_direct_frame(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
-				      u32 width, u32 height, u32 pitch, bool alpha)
+/*
+ * Describe a qualified client framebuffer at its SID0 DVA, @dst_y rows down
+ * the panel; no CPU access.
+ */
+static inline int dcp_m4_direct_frame_at(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+					 u32 width, u32 height, u32 pitch, bool alpha,
+					 u32 dst_y)
 {
 	*frame = (struct dcp_m4_frame) {
 		.dva = dva, .backing_size = mapped, .width = width, .height = height,
 		.stride = pitch, .format = alpha ? DCP_M4_ARGB8888 : DCP_M4_XRGB8888,
+		.dst_y = dst_y,
 	};
 	if (dcp_m4_direct_extent(dva, mapped, (u64)pitch * height))
 		return -ERANGE;
 	return dcp_m4_frame_check(frame);
+}
+
+/* A full-panel client framebuffer. */
+static inline int dcp_m4_direct_frame(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+				      u32 width, u32 height, u32 pitch, bool alpha)
+{
+	return dcp_m4_direct_frame_at(frame, dva, mapped, width, height, pitch, alpha, 0);
 }
 
 /* Exact single-layer fixture, not an ABI for tiled or compressed surfaces. */
@@ -134,15 +152,21 @@ static inline u64 dcp_m4_nits_binary64(u32 nits)
 	return ((u64)(1023 + bit) << 52) | ((u64)(nits - (1U << bit)) << (52 - bit));
 }
 
+/* Largest external linear XRGB/ARGB scanout (5120x2880x4 = 56.25 MiB <= 64 MiB). */
+#define DCP_M4_EXT_MAX_WIDTH	5120U
+#define DCP_M4_EXT_MAX_HEIGHT	2880U
+
 /*
- * External outputs: any qualified size up to 3840x2160, same surface layout.
+ * External outputs: any qualified size up to 5120x2880, same surface layout.
  * The frame must already be described at its wire DVA in an owned mapping.
  */
 static inline int dcp_m4_frame_check_ext(const struct dcp_m4_frame *frame)
 {
 	u64 size = (u64)frame->stride * frame->height;
 
-	if (!frame->width || !frame->height || frame->width > 3840 || frame->height > 2160 ||
+	if (!frame->width || !frame->height ||
+	    frame->width > DCP_M4_EXT_MAX_WIDTH || frame->height > DCP_M4_EXT_MAX_HEIGHT ||
+	    frame->dst_y ||
 	    frame->stride < frame->width * 4 || frame->stride % 64 ||
 	    !size || size > 0xffffffffULL || frame->backing_size < size ||
 	    !frame->dva || frame->dva % 0x4000 || frame->dva >= (1ULL << 42) ||
@@ -163,7 +187,8 @@ struct dcp_m4_upper {
 	u32 id, flags;
 };
 
-static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
+/* As dcp_m4_upper_check(), on an output of @width x @height. */
+static inline int dcp_m4_upper_check_on(const struct dcp_m4_upper *u, u32 width, u32 height)
 {
 	const struct dcp_m4_frame *f = u->frame;
 	u64 size;
@@ -177,10 +202,15 @@ static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
 	if (f->width < 32 || f->height < 32 || f->width > 256 || f->height > 256 ||
 	    f->stride < f->width * 4 || f->stride % 64 || f->backing_size < size ||
 	    !f->dva || f->dva % 0x4000 || f->dva >= (1ULL << 42) ||
-	    f->format != DCP_M4_ARGB8888 ||
-	    u->x > DCP_M4_PANEL_WIDTH - f->width || u->y > DCP_M4_PANEL_HEIGHT - f->height)
+	    f->format != DCP_M4_ARGB8888 || f->width > width || f->height > height ||
+	    u->x > width - f->width || u->y > height - f->height)
 		return -EINVAL;
 	return 0;
+}
+
+static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
+{
+	return dcp_m4_upper_check_on(u, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
 }
 
 /*
@@ -189,12 +219,14 @@ static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
  * indices in keep while presenting (so a primary flip never removes a live
  * cursor), plus them when blanking. upper adds its own update bit: a swap
  * without primary leaves surface 0 untouched (bit 0 clear, null byte 1).
+ * An upper surface must lie on the @width x @height output.
  */
-static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_id,
-					  bool primary, const struct dcp_m4_frame *frame,
-					  const struct dcp_m4_upper *upper, u32 keep,
-					  bool brightness_change, u32 nits,
-					  int (*check)(const struct dcp_m4_frame *frame))
+static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id,
+					bool primary, const struct dcp_m4_frame *frame,
+					const struct dcp_m4_upper *upper, u32 keep,
+					bool brightness_change, u32 nits,
+					int (*check)(const struct dcp_m4_frame *frame),
+					u32 width, u32 height)
 {
 	u8 *data = output;
 	u32 mask = 0;
@@ -204,7 +236,7 @@ static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_
 		return -EINVAL;
 	if (primary && frame && check(frame))
 		return -EINVAL;
-	if (upper && dcp_m4_upper_check(upper))
+	if (upper && dcp_m4_upper_check_on(upper, width, height))
 		return -EINVAL;
 	if (primary)
 		mask = frame ? 0x80000007 & ~keep : 0x80000007 | keep;
@@ -227,6 +259,8 @@ static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_
 		put_unaligned_le32(1, data + 0x9c);
 		put_unaligned_le32(frame->width, data + 0xb4);
 		put_unaligned_le32(frame->height, data + 0xb8);
+		/* Destination x, y, w, h: below the notch for a notch-free frame. */
+		put_unaligned_le32(frame->dst_y, data + 0x110);
 		put_unaligned_le32(frame->width, data + 0x114);
 		put_unaligned_le32(frame->height, data + 0x118);
 		dcp_m4_surface_encode(data + dcp_m4_pf->swap_surface, frame);
@@ -251,6 +285,49 @@ static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_
 		data[dcp_m4_pf->swap_nullable + i] = 0;
 	}
 	return 0;
+}
+
+/* As dcp_m4_swap_encode_on(), on the panel. */
+static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_id,
+					  bool primary, const struct dcp_m4_frame *frame,
+					  const struct dcp_m4_upper *upper, u32 keep,
+					  bool brightness_change, u32 nits,
+					  int (*check)(const struct dcp_m4_frame *frame))
+{
+	return dcp_m4_swap_encode_on(output, length, swap_id, primary, frame, upper, keep,
+				     brightness_change, nits, check, DCP_M4_PANEL_WIDTH,
+				     DCP_M4_PANEL_HEIGHT);
+}
+
+/* Swap intent that registers surface 0 as the idle-cache surface. */
+#define DCP_M4_SWAP_INTENT_IDLE_CACHE	8
+
+/*
+ * Retarget an encoded present: the DCP registers rather than presents its
+ * sole surface, which must be a distinct object (surface_id other than
+ * the primary's 1) from every surface on screen.
+ */
+static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_id)
+{
+	u8 *data = output;
+
+	put_unaligned_le32(intent, data + dcp_m4_pf->swap_intent);
+	put_unaligned_le32(surface_id, data + 0x9c);
+}
+
+/*
+ * Set an encoded swap's presentation deadline: IOMobileFramebuffer timestamp
+ * types 1, 2 and 7 (+0x0, +0x8, +0x30), as the firmware 26 desktop path
+ * fills them (dcp_desktop_present_deadline()). Left 0 on a 120 Hz panel, the
+ * DCP completes a swap only every second vblank.
+ */
+static inline void dcp_m4_swap_set_deadline(void *output, u64 deadline)
+{
+	u8 *data = output;
+
+	put_unaligned_le64(deadline, data + 0x0);
+	put_unaligned_le64(deadline, data + 0x8);
+	put_unaligned_le64(deadline, data + 0x30);
 }
 
 static inline int dcp_m4_swap_encode_checked(void *output, size_t length, u32 swap_id,
@@ -366,6 +443,23 @@ static inline int dcp_m4_swap_take_completion(struct dcp_m4_swap_state *swap)
 		return 0;
 	swap->emitted = true;
 	return 1;
+}
+
+/*
+ * Hand a replied swap over to @to, which tracks it from then on (its D590 may
+ * be in already): @swap counts as taken, so that the next swap may begin.
+ */
+static inline int dcp_m4_swap_hand_off(struct dcp_m4_swap_state *swap,
+				       struct dcp_m4_swap_state *to)
+{
+	if (swap->error)
+		return swap->error;
+	if (!swap->id || !swap->replied || swap->emitted)
+		return dcp_m4_swap_fail(swap, -EPROTO);
+	*to = *swap;
+	swap->completed = true;
+	swap->emitted = true;
+	return 0;
 }
 
 #endif
