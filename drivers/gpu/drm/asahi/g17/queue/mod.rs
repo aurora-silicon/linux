@@ -319,6 +319,7 @@ impl<B: Backend> Queue<B> {
             ordering_host_waits,
             ordering_firmware_waits,
             inherited_timestamp_waits,
+            ordering_firmware_published,
         ) = {
             let ordering = EnqueueOrdering::build(
                 &self.publishers[index],
@@ -361,6 +362,7 @@ impl<B: Backend> Queue<B> {
                 ordering.host_waits,
                 ordering.firmware_waits,
                 inherited_timestamp_waits,
+                ordering.firmware_published,
             )
         };
         let mut failures: [Option<Fence>; 2] = [None, None];
@@ -393,12 +395,17 @@ impl<B: Backend> Queue<B> {
             checked_inputs.push(fence, GFP_KERNEL)?;
         }
         // Firmware orders execution after each producer; the scheduler needs only the latest
-        // scheduled fence of them (dependency::ProducerWaits).
+        // scheduled fence of producers that have not already been published into firmware.
         let mut producer_waits = super::dependency::ProducerWaits::new();
-        for (scheduled, completed) in &ordering_firmware_waits {
-            producer_waits.producer(scheduled, |fence| {
-                Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
-            })?;
+        for ((scheduled, completed), published) in ordering_firmware_waits
+            .iter()
+            .zip(ordering_firmware_published.iter())
+        {
+            if !*published && job::fence_status(scheduled) <= 0 {
+                producer_waits.producer(scheduled, |fence| {
+                    Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
+                })?;
+            }
             firmware.push(completed.clone(), GFP_KERNEL)?;
         }
         producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))?;
@@ -800,6 +807,9 @@ trait FrontierEntry: outstanding::Status {
     }
     fn completed(&self) -> &Fence;
     fn scheduled(&self) -> &Fence;
+    fn inline_published(&self) -> bool {
+        false
+    }
 }
 
 impl FrontierEntry for Fences {
@@ -821,6 +831,10 @@ impl FrontierEntry for Fences {
 
     fn scheduled(&self) -> &Fence {
         &self.scheduled
+    }
+
+    fn inline_published(&self) -> bool {
+        self.inline_published
     }
 }
 
@@ -855,6 +869,7 @@ struct EnqueueOrdering<'a> {
     host_waits: KVec<Fence>,
     firmware_waits: KVec<(Fence, Fence)>,
     inherited_timestamp_waits: KVec<Fence>,
+    firmware_published: KVec<bool>,
 }
 
 impl<'a> EnqueueOrdering<'a> {
@@ -886,6 +901,7 @@ impl<'a> EnqueueOrdering<'a> {
         let mut host = KVec::new();
         let mut firmware = KVec::new();
         let mut inherited_timestamp_waits = KVec::new();
+        let mut firmware_published = KVec::new();
         if same_chain {
             for (_, entry) in same_covered.clone() {
                 let status = entry.status();
@@ -959,12 +975,14 @@ impl<'a> EnqueueOrdering<'a> {
                         (entry.scheduled().clone(), entry.completed().clone()),
                         GFP_KERNEL,
                     )?;
+                    firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
                 }
             } else {
                 firmware.push(
                     (entry.scheduled().clone(), entry.completed().clone()),
                     GFP_KERNEL,
                 )?;
+                firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
             }
         }
 
@@ -973,6 +991,7 @@ impl<'a> EnqueueOrdering<'a> {
             host_waits: host,
             firmware_waits: firmware,
             inherited_timestamp_waits,
+            firmware_published,
         })
     }
 }

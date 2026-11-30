@@ -278,9 +278,10 @@ impl Packet {
         Ok(())
     }
 
-    /// Dependency-bearing packets remain on the scheduler publication path.
-    pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || !self.firmware.is_empty()
+    /// Host-waited inputs keep a packet on the scheduler publication path;
+    /// already-published cross-engine firmware producers do not.
+    pub(crate) fn has_host_dependencies(&self) -> bool {
+        !self.inputs.is_empty()
     }
 
     pub(crate) fn begin_publication(&self) -> bool {
@@ -622,6 +623,10 @@ pub(crate) struct Fences {
     /// ancestors.
     pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
     pub(crate) owner: Arc<Completion>,
+    /// True when `Scheduler::enqueue()` already published this command inline
+    /// before returning, so later cross-engine consumers can publish inline too
+    /// without waiting for `scheduled` to signal through `drm_sched`.
+    pub(crate) inline_published: bool,
 }
 
 impl super::dependency::Retention for Fences {
@@ -759,6 +764,7 @@ impl<B: Backend> Scheduler<B> {
             publication: host_publication,
             timestamp_waits: None,
             owner: packet.completion.clone(),
+            inline_published: inline && packet.is_published(),
         })
     }
 }
