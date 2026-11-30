@@ -208,6 +208,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          LABEL: ${{ github.event.action == 'labeled' && github.event.label.name || '' }}
         run: |
           cat > "$RUNNER_TEMP/plan.py" <<'PLAN'
           # KUnit tier planner for apple-build-kunit.yml (embedded in the workflow's plan job).
@@ -288,7 +289,8 @@ jobs:
                   return json.load(r)
           ev, repo, t = os.environ["EVENT"], os.environ["REPO"], os.environ["RUNNER_TEMP"]
           full, files = True, []
-          if ev == "pull_request_target":  # forks (pull_request), pushes and dispatches always run everything
+          if ev == "pull_request_target" and os.environ.get("LABEL") != "kunit-full":
+              # forks (pull_request), pushes, dispatches and the kunit-full label event always run everything
               try:
                   owner, name = repo.split("/")
                   pr, head = os.environ["PR"], os.environ["HEAD"]
