@@ -66,6 +66,8 @@ struct t8152_port {
 	/* the drive settings the firmware set last, for GET_DRIVE_SETTINGS */
 	struct t8152_drive_settings drive[4];
 	u32 drive_count;
+	/* crossbar was borrowed (e.g. for EDID) after link training; force retrain */
+	bool needs_retrain;
 };
 
 /* An AP DisplayPort AUX controller, and its output select */

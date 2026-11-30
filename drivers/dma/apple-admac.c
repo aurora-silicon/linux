@@ -1832,7 +1832,14 @@ static const struct admac_hw admac_t8152_hw = {
 	.t8152_layout = true,
 };
 
+/* The T8152 display ADMACs: T8152's 0x40000 channel layout with the display profile */
+static const struct admac_hw admac_t8152_display_hw = {
+	.t8152_layout = true,
+	.display = true,
+};
+
 static const struct of_device_id admac_of_match[] = {
+	{ .compatible = "apple,t8152-display-admac", .data = &admac_t8152_display_hw },
 	{ .compatible = "apple,t6050-display-admac", .data = &admac_t6050_display_hw },
 	{ .compatible = "apple,t8152-admac", .data = &admac_t8152_hw },
 	{ .compatible = "apple,t8140-admac", .data = &admac_t8140_hw },
