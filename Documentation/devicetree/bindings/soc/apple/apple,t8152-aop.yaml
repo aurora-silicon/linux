@@ -121,6 +121,7 @@ properties:
     type: object
     $ref: /schemas/iio/imu/apple,aop-devmotion.yaml#
     description: The device motion (orientation) service.
+    unevaluatedProperties: false
 
 allOf:
   - if:
