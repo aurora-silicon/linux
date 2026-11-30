@@ -2093,8 +2093,9 @@ impl Slots {
     /// whether that drained the manager, so its counter has to drop from the in-flight hold to
     /// its submission count. The manager stays bound, with its cursors in the hardware, until
     /// another record or descriptor takes the slot. Aborted flights never come here: their slot
-    /// stays quarantined with the manager, outside this accounting, and no shared or private
-    /// command publishes in a quarantined slot again.
+    /// stays quarantined with the manager and their commands stay counted for good, so
+    /// `publish_prefix_body` fails a job naming a quarantined slot before it waits on these
+    /// counts, and no shared or private command publishes there again.
     pub(crate) fn retire_compute_uma(
         &mut self,
         f: &Claims,

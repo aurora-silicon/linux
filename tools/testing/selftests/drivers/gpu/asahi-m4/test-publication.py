@@ -3137,7 +3137,6 @@ mod msaa_fold_scope {
         fn pick_pass_in_for(&self, _r: &Resources, _g: &Geometry, picked: u64, _vm: Option<u64>) -> Option<usize> {
             (0..48).find(|k| (self.pass_busy | picked) & (1u64 << k) == 0)
         }
-        fn compute_uma_quarantined(&self, _mask: u32) -> bool { unreachable!("render-only fixture") }
         fn verify_held(&self, _c: &Claims) -> Result { Ok(()) }
         fn publish(&mut self, _c: &mut Claims) -> Result { if self.publish_fails { Err(EIO) } else { Ok(()) } }
     }
