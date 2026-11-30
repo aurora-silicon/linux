@@ -1681,12 +1681,13 @@ static int brcmf_set_pmk(struct brcmf_if *ifp, const u8 *pmk_data, u16 pmk_len)
 	return brcmf_set_wsec(ifp, pmk_data, pmk_len, 0);
 }
 
-static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
+static bool brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 			    bool locally_generated)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(vif->wdev.wiphy);
 	struct brcmf_pub *drvr = cfg->pub;
 	bool bus_up = drvr->bus_if->state == BRCMF_BUS_UP;
+	bool disassoc_sent = false;
 	s32 err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -1699,6 +1700,8 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 			if (err)
 				bphy_err(drvr, "WLC_DISASSOC failed (%d)\n",
 					 err);
+			else
+				disassoc_sent = true;
 		}
 
 		if ((vif->wdev.iftype == NL80211_IFTYPE_STATION) ||
@@ -1717,6 +1720,7 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 		vif->profile.use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
 	}
 	brcmf_dbg(TRACE, "Exit\n");
+	return disassoc_sent;
 }
 
 static s32 brcmf_cfg80211_join_ibss(struct wiphy *wiphy,
@@ -5287,12 +5291,17 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 			 * disassociate from AP to save power while system is
 			 * in suspended state
 			 */
-			brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true);
+			reinit_completion(&vif->link_down);
 			/* Make sure WPA_Supplicant receives all the event
 			 * generated due to DISASSOC call to the fw to keep
-			 * the state fw and WPA_Supplicant state consistent
+			 * the state fw and WPA_Supplicant state consistent:
+			 * wait for the firmware's link down, at most 500 ms.
+			 * An interface that sent no DISASSOC has none coming.
 			 */
-			brcmf_delay(500);
+			if (brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true) &&
+			    !wait_for_completion_timeout(&vif->link_down,
+							 msecs_to_jiffies(500)))
+				brcmf_dbg(INFO, "no link down event after the DISASSOC\n");
 		}
 		/* Configure MPC */
 		brcmf_set_mpc(ifp, 1);
@@ -7115,6 +7124,7 @@ struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
 	vif->wdev.wiphy = cfg->wiphy;
 	vif->wdev.iftype = type;
 	init_completion(&vif->mgmt_tx);
+	init_completion(&vif->link_down);
 
 	brcmf_init_prof(&vif->profile);
 
@@ -7783,6 +7793,7 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 		brcmf_net_setcarrier(ifp, true);
 	} else if (brcmf_is_linkdown(ifp->vif, e)) {
 		brcmf_dbg(CONN, "Linkdown\n");
+		complete(&ifp->vif->link_down);
 		if (!brcmf_is_ibssmode(ifp->vif) &&
 		    (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			      &ifp->vif->sme_state) ||
@@ -9321,13 +9332,13 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 	 * from AP to save power
 	 */
 	if (check_vif_up(ifp->vif)) {
-		brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED, true);
-
-		/* Make sure WPA_Supplicant receives all the event
-		   generated due to DISASSOC call to the fw to keep
-		   the state fw and WPA_Supplicant state consistent
-		 */
-		brcmf_delay(500);
+		if (brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED, true)) {
+			/* Make sure WPA_Supplicant receives all the events
+			 * generated due to DISASSOC call to the fw to keep
+			 * the fw and WPA_Supplicant state consistent.
+			 */
+			brcmf_delay(500);
+		}
 	}
 
 	brcmf_abort_scanning(cfg);

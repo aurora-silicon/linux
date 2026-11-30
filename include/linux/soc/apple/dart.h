@@ -6,10 +6,25 @@
 #include <linux/kconfig.h>
 #include <linux/errno.h>
 #include <linux/err.h>
+#include <linux/of.h>
 #include <linux/types.h>
 
 struct device;
 struct device_node;
+
+/*
+ * Whether apple-dart keeps the firmware's root slots of a DART of @np's kind
+ * that the boot loader leaves locked (fw_mirror). Only then can a coprocessor
+ * the boot loader leaves running behind such a DART be adopted: on the plain
+ * locked path its firmware loses the mappings it runs on.
+ */
+static inline bool apple_dart_keeps_locked_roots(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t6041-dart") ||
+	       of_device_is_compatible(np, "apple,t6050-dart") ||
+	       of_device_is_compatible(np, "apple,t8140-dart") ||
+	       of_device_is_compatible(np, "apple,t8142-dart");
+}
 
 /* Retained internal-display ownership is qualified only with a built-in
  * DART provider. Other consumers, including modular DART, keep the APIs below.
@@ -51,11 +66,12 @@ int apple_dart_dcp_power_off(struct device *dev);
 int apple_dart_dcp_power_on(struct device *dev);
 
 /*
- * Remappable host windows in SID0 of an external display DART: one
- * whole arena slice each, claimed until reboot, mapped and unmapped by the
- * host only (every change flushed and read back). Pages are the caller's.
+ * Remappable host windows in SID0 of an external display DART: one or two
+ * contiguous 32-MiB arena slices each (for @size up to 64 MiB), claimed until
+ * reboot, mapped and unmapped by the host only (every change flushed and read
+ * back). Pages are the caller's.
  */
-int apple_dart_dcp_dispext_window_claim(struct device *piodma, u64 *dva);
+int apple_dart_dcp_dispext_window_claim(struct device *piodma, size_t size, u64 *dva);
 int apple_dart_dcp_dispext_window_map(struct device *piodma, u64 dva, const phys_addr_t *phys,
 				      unsigned int count);
 int apple_dart_dcp_dispext_window_unmap(struct device *piodma, u64 dva);
@@ -106,7 +122,8 @@ static inline int apple_dart_dcp_dispext_state(struct device_node *consumer)
 	return -EOPNOTSUPP;
 }
 
-static inline int apple_dart_dcp_dispext_window_claim(struct device *piodma, u64 *dva)
+static inline int apple_dart_dcp_dispext_window_claim(struct device *piodma, size_t size,
+						      u64 *dva)
 {
 	return -EOPNOTSUPP;
 }
@@ -206,12 +223,16 @@ int apple_dart_sleep_prepare(struct device *dev);
 void apple_dart_sleep_restore(struct device *dev);
 /* A display DART's streams around a display power cycle, see the DART driver. */
 int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool flush);
+/* The streams 0 to 31 a display DART has enabled; 0 if any stream above 31 is on. */
+u32 apple_dart_enabled_streams(struct device *dev);
 /* A locked display DART's TCR and TTBR words kept across a real sleep (T6041). */
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save);
+/* The display streams turned off read disabled and the DART has nothing in flight. */
+int apple_dart_display_streams_idle(struct device *dev, u32 streams);
 /* A GAPF slice released before its coprocessor's CPU domain comes up after a wake. */
 int apple_dart_gapf_ready(struct device *dev);
 /* A display DART whose domain goes off at runtime while others still map into it. */
-void apple_dart_power_dark(struct device *dev, bool dark);
+int apple_dart_power_dark(struct device *dev, bool dark);
 /* A DART's state kept across its consumer's own power cycle, outside a system sleep. */
 int apple_dart_m5_restore(struct device *dev, struct device *owner);
 /* T6050: a display coprocessor's DART around its restart, the display pipe's around its domain's. */
@@ -242,7 +263,17 @@ static inline int apple_dart_display_streams(struct device *dev, u32 streams, bo
 	return -ENODEV;
 }
 
+static inline u32 apple_dart_enabled_streams(struct device *dev)
+{
+	return 0;
+}
+
 static inline int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
+{
+	return -ENODEV;
+}
+
+static inline int apple_dart_display_streams_idle(struct device *dev, u32 streams)
 {
 	return -ENODEV;
 }
@@ -252,8 +283,9 @@ static inline int apple_dart_gapf_ready(struct device *dev)
 	return 0;
 }
 
-static inline void apple_dart_power_dark(struct device *dev, bool dark)
+static inline int apple_dart_power_dark(struct device *dev, bool dark)
 {
+	return 0;
 }
 
 static inline int apple_dart_m5_restore(struct device *dev, struct device *owner)
