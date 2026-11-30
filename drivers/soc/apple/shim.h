@@ -38,6 +38,9 @@ bool sep_pm_platform_commit(void);
 int sep_pm_commit_prepare(void *dev, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask,
 			  unsigned int answer_ms, u32 flags);
 int sep_pm_commit_finish(void *dev);
+int sep_pm_power_on(void *dev);
+void sep_pm_power_release(void *dev);
+int sep_pm_dart_gate(void *dev);
 extern const struct dev_pm_ops sep_pm_ops;
 
 /* -- hwrng_shim.c ------------------------------------------------------- */

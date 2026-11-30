@@ -52,6 +52,9 @@ extern "C" {
         flags: u32,
     ) -> c_int;
     fn sep_pm_commit_finish(dev: *mut c_void) -> c_int;
+    fn sep_pm_power_on(dev: *mut c_void) -> c_int;
+    fn sep_pm_power_release(dev: *mut c_void);
+    fn sep_pm_dart_gate(dev: *mut c_void) -> c_int;
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
 }
 
@@ -175,6 +178,33 @@ pub(crate) fn dart_restore(dev: &kernel::device::Device) {
 pub(crate) fn clear_dev_disable(dev: &kernel::device::Device) -> Result<()> {
     // SAFETY: `dev` is the bound SEP device.
     let rc = unsafe { sep_pm_clear_dev_disable(dev.as_raw().cast()) };
+    if rc != 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
+/// Powers the enclave's domain on after a deep sleep: its minimum state raised, DEV_DISABLE
+/// cleared. The minimum stays raised until [`power_release`], also on failure.
+pub(crate) fn power_on(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is the bound SEP device.
+    let rc = unsafe { sep_pm_power_on(dev.as_raw().cast()) };
+    if rc != 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
+/// Drops the minimum state [`power_on`] raised.
+pub(crate) fn power_release(dev: &kernel::device::Device) {
+    // SAFETY: `dev` is the bound SEP device.
+    unsafe { sep_pm_power_release(dev.as_raw().cast()) };
+}
+
+/// Keeps the DART driver off the enclave's DART after a wake that failed.
+pub(crate) fn dart_gate(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is the bound SEP device.
+    let rc = unsafe { sep_pm_dart_gate(dev.as_raw().cast()) };
     if rc != 0 {
         return Err(Error::from_errno(rc));
     }

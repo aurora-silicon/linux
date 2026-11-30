@@ -36,6 +36,8 @@
 /* The state word of a PMGR power domain, as pmgr-pwrstate has it. */
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
+#define SEP_PS_FLAGS		(BIT(8) | BIT(9))
+#define SEP_PS_MIN		GENMASK(19, 16)
 
 /*
  * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
@@ -538,6 +540,77 @@ const struct dev_pm_ops sep_pm_ops = {
 	.resume = pm_sleep_ptr(sep_pm_resume),
 	.suspend_noirq = pm_sleep_ptr(sep_pm_suspend_noirq),
 };
+
+/*
+ * macOS's wake raises the minimum state of the enclave's power state to on and
+ * waits up to 8 ms for the domain; the target is left as it is. A deep sleep also leaves
+ * DEV_DISABLE set, which is cleared as a reset deassert does, before anything reads the
+ * mailbox or the DART. The status bits 8 and 9 are written as 0, which leaves them as they
+ * are. The minimum stays raised until sep_pm_power_release().
+ */
+int sep_pm_power_on(void *ptr)
+{
+	struct device *dev = ptr;
+	struct regmap *map;
+	u32 off, val = 0, raised;
+	int ret;
+
+	ret = sep_pm_domain(dev, &map, &off);
+	if (ret)
+		return ret;
+
+	regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_MIN, SEP_PS_MIN);
+	ret = regmap_read_poll_timeout(map, off, val,
+				       FIELD_GET(SEP_PS_ACTUAL, val) == 0xf, 100, 20000);
+	raised = val;
+	if (ret && (val & SEP_PS_DEV_DISABLE)) {
+		regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_DEV_DISABLE, 0);
+		ret = regmap_read_poll_timeout(map, off, val,
+					       FIELD_GET(SEP_PS_ACTUAL, val) == 0xf, 100, 20000);
+	}
+	if (!ret && (val & SEP_PS_DEV_DISABLE)) {
+		regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_DEV_DISABLE, 0);
+		regmap_read(map, off, &val);
+	}
+	if (!ret && (FIELD_GET(SEP_PS_ACTUAL, val) != 0xf || (val & SEP_PS_DEV_DISABLE)))
+		ret = -EIO;
+	if (ret) {
+		/* The word with the minimum raised, and the last one read: which bits stayed */
+		dev_warn(dev, "the enclave's domain did not come on: state %#x, then %#x (%d)\n",
+			 raised, val, ret);
+		sep_pm_power_release(ptr);
+	}
+
+	return ret;
+}
+
+void sep_pm_power_release(void *ptr)
+{
+	struct device *dev = ptr;
+	struct regmap *map;
+	u32 off;
+
+	if (sep_pm_domain(dev, &map, &off))
+		return;
+	regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_MIN, 0);
+}
+
+/*
+ * Keeps the DART driver off a DART whose domain the enclave left off, as macOS takes the
+ * mapper inactive: after a wake that failed to start the enclave again.
+ */
+int sep_pm_dart_gate(void *ptr)
+{
+	struct device *dart = sep_pm_dart(ptr);
+	int ret;
+
+	if (!dart)
+		return -ENODEV;
+	ret = apple_dart_quiesce_commands(dart);
+	put_device(dart);
+
+	return ret;
+}
 
 int sep_pm_register(void *ptr, void (*event)(bool entering), int (*sleep)(void),
 		    void (*wake)(void), bool (*told)(void))

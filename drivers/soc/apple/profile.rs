@@ -165,19 +165,26 @@ pub(crate) struct SleepProfile {
     /// Only the answer ends the wait for it, and after it the domain is down once its actual
     /// state reads 0; otherwise DEV_DISABLE ends either wait.
     pub(crate) gate_actual: bool,
+    /// After the power cut the SEPROM resumes sepOS from RAM: the domain is powered on with
+    /// its minimum state raised, and the enclave is asked through its boot endpoint (TZ0,
+    /// then op 8, answered by 0x6c). Otherwise a doorbell wakes it.
+    pub(crate) seprom_resume: bool,
 }
 
 /// Every SoC but T6000.
 const SLEEP_DEFAULT: SleepProfile = SleepProfile {
     answer_ms: crate::proto::SLEEP_TIMEOUT_MS,
     gate_actual: false,
+    seprom_resume: false,
 };
 
-/// What macOS does on T6000 (AppleSEPManager): it waits 15 s for the answer and matches it by
-/// its tag, and polls the actual state to 0 after it.
+/// What macOS does on T6000 (AppleSEPManager, AppleSEPBooter, AppleT6000PMGR): it waits 15 s
+/// for the answer and matches it by its tag, polls the actual state to 0 after it, and resumes
+/// sepOS through the SEPROM after the wake.
 const SLEEP_T6000: SleepProfile = SleepProfile {
     answer_ms: 15000,
     gate_actual: true,
+    seprom_resume: true,
 };
 
 pub(crate) struct PlatformProfile {

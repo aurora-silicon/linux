@@ -747,6 +747,8 @@ struct SepData {
     /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
     /// reboot, as a commit over a running enclave resets the SoC.
     sleep_unanswered: Atomic<bool>,
+    /// Where the SEPROM resume after a deep sleep is (`RESUME_*`).
+    resume_state: Atomic<u32>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -1321,6 +1323,7 @@ impl SepData {
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
+                resume_state: Atomic::new(Self::RESUME_IDLE),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),
@@ -1486,6 +1489,10 @@ impl SepData {
     /// Handle a message from the boot endpoint during the cold-boot handshake.
     fn on_boot(&self, msg: Message) {
         let ty = (msg.msg0 >> proto::MSG_TYPE_SHIFT) & 0xff;
+        if self.resume_state.load(Relaxed) != Self::RESUME_IDLE {
+            self.on_boot_resume(msg, ty);
+            return;
+        }
         match ty {
             proto::MSG_BOOT_TZ0_ACK1 => {
                 dev_info_ratelimited!(self.dev, "boot: first TZ0 acknowledgement\n");
@@ -1973,7 +1980,7 @@ impl SepData {
             self.set_sleep_gate(pm::SleepGate::Lost);
             return false;
         }
-        let answered = self.sleep_kick();
+        let answered = self.sleep_wake();
         match answered {
             Ok(()) => {
                 self.set_sleep_gate(pm::SleepGate::Open);
@@ -1990,6 +1997,121 @@ impl SepData {
                 self.sleep_hold_rx();
                 self.set_sleep_gate(pm::SleepGate::Lost);
                 false
+            }
+        }
+    }
+
+    /// Starts the enclave after a real sleep, as the SoC's [`profile::SleepProfile`] says.
+    fn sleep_wake(&self) -> Result<()> {
+        if self.profile.sleep.seprom_resume {
+            self.sleep_resume()
+        } else {
+            self.sleep_kick()
+        }
+    }
+
+    const RESUME_IDLE: u32 = 0;
+    const RESUME_TZ0: u32 = 1;
+    const RESUME_SENT: u32 = 2;
+    const RESUME_DONE: u32 = 3;
+    const RESUME_FAILED: u32 = 4;
+
+    /// How long the SEPROM gets to resume sepOS, in 10 ms steps.
+    const RESUME_POLLS: u32 = 1000;
+
+    /// The enclave's wake from a deep sleep as macOS takes it (T6000). The domain is powered
+    /// on as macOS's wake does it and the DART restored, then the SEPROM resumes
+    /// sepOS from RAM: TZ0, and once the ROM reports its status, op 8 in place of the IMG4,
+    /// answered by 0x6c. On failure the enclave is left as asleep and its DART gated.
+    fn sleep_resume(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) {
+            return Err(ENODEV);
+        }
+        pm::power_on(&self.dev)?;
+        let ret = self.sleep_resume_handshake();
+        self.resume_state.store(Self::RESUME_IDLE, Relaxed);
+        if ret.is_err() {
+            if let Some(mbox) = self.mbox.lock().as_ref() {
+                mbox.set_recv_enabled(false);
+            }
+            self.sleep_hold_rx();
+            if let Err(e) = pm::dart_gate(&self.dev) {
+                dev_err_ratelimited!(self.dev, "could not gate the DART again ({:?})\n", e);
+            }
+        }
+        pm::power_release(&self.dev);
+        ret
+    }
+
+    fn sleep_resume_handshake(&self) -> Result<()> {
+        pm::dart_restore(&self.dev);
+        self.resume_state.store(Self::RESUME_TZ0, Relaxed);
+        self.sleep_release_rx();
+        // sepOS stays silent until the boot endpoint rings, and the ROM answers TZ0 within
+        // milliseconds: ring at once, as macOS's boot of the enclave does.
+        match self.mbox.lock().as_ref() {
+            Some(mbox) => {
+                mbox.set_recv_enabled(true);
+                let msg = Message {
+                    msg0: u64::from(proto::EP_BOOT)
+                        | (proto::MSG_BOOT_TZ0 << proto::MSG_TYPE_SHIFT),
+                    msg1: 0,
+                };
+                Self::ring(mbox, msg)?;
+            }
+            None => return Err(ENODEV),
+        }
+        for _ in 0..Self::RESUME_POLLS {
+            match self.resume_state.load(Relaxed) {
+                Self::RESUME_DONE => return Ok(()),
+                Self::RESUME_FAILED => return Err(EIO),
+                _ => kernel::time::delay::fsleep(kernel::time::Delta::from_millis(10)),
+            }
+        }
+        dev_err_ratelimited!(
+            self.dev,
+            "no answer from the SEPROM within 10 s (state {})\n",
+            self.resume_state.load(Relaxed)
+        );
+        Err(ETIMEDOUT)
+    }
+
+    /// A boot-endpoint message during [`Self::sleep_resume`], read as
+    /// macOS reads it: 0x69 accepts TZ0, 0xd2 carries the ROM status in
+    /// its data, 0x6c reports sepOS resumed from RAM.
+    fn on_boot_resume(&self, msg: Message, ty: u64) {
+        match ty {
+            proto::MSG_BOOT_TZ0_ACK1 => {}
+            proto::MSG_BOOT_TZ0_ACK2 => {
+                if self
+                    .resume_state
+                    .cmpxchg(Self::RESUME_TZ0, Self::RESUME_SENT, Relaxed)
+                    .is_err()
+                {
+                    return;
+                }
+                let resume = Message {
+                    msg0: u64::from(proto::EP_BOOT)
+                        | (proto::MSG_BOOT_RESUME << proto::MSG_TYPE_SHIFT),
+                    msg1: 0,
+                };
+                let sent = match self.mbox.lock().as_ref() {
+                    Some(mbox) => Self::ring(mbox, resume),
+                    None => Err(ENODEV),
+                };
+                if let Err(e) = sent {
+                    dev_err_ratelimited!(self.dev, "could not send the resume ({:?})\n", e);
+                    self.resume_state.store(Self::RESUME_FAILED, Relaxed);
+                }
+            }
+            proto::MSG_BOOT_RESUMED => self.resume_state.store(Self::RESUME_DONE, Relaxed),
+            _ => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "resume: boot message type {:#x} (msg0 {:#018x})\n",
+                    ty,
+                    msg.msg0
+                );
             }
         }
     }
@@ -3473,6 +3595,16 @@ impl SepData {
 
     fn dispatch(&self, msg: Message) {
         let f = proto::decode(&msg);
+        // The resumed enclave reports its OS running: the resume is over. While a resume
+        // runs nothing else waits for these, so they end here.
+        if f.ep == proto::EP_CONTROL
+            && f.tag == 0
+            && (f.ty == proto::CONTROL_OS_ACTIVE || f.ty == proto::CONTROL_OS_ACTIVE_2)
+            && self.resume_state.load(Relaxed) != Self::RESUME_IDLE
+        {
+            self.resume_state.store(Self::RESUME_DONE, Relaxed);
+            return;
+        }
 
         match f.ep {
             proto::EP_DISCOVER => self.on_discovery(msg, f),
