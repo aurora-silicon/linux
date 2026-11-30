@@ -109,12 +109,16 @@ static struct t6000_display {
 	struct device_node *pmp_report;
 	struct device_node *pmp_disp0;
 
-	/* What the last .display_off changed, for t6000_sleep_display_undo() */
-	bool afr_cluster_saved;
-	u32 afr_cluster_pre;
+	/*
+	 * What the last .display_off changed, for t6000_sleep_display_undo(). The AFR cluster
+	 * word as it was is the profile's t6000_sleep.afr_cl_pre: its quiesce restore after a
+	 * wake uses it too.
+	 */
 	bool agx_was_requested;
 	bool disp0_was_requested;
 	bool undo_due;
+	/* disp0's entry is dropped here, not by the PMP's own suspend */
+	bool disp0_owned;
 
 	/* For the report */
 	u32 gfx_stuck, disp_stuck;
@@ -175,15 +179,15 @@ static void t6000_sleep_gfx_down(struct apple_sleep *s)
 	u32 v;
 
 	d->gfx_stuck = 0;
-	d->afr_cluster_saved = false;
+	t6000_sleep.afr_cl_valid = false;
 	if (!d->gfx_blk || !d->afr_ps || !d->pmp_report)
 		return;
 	d->gfx_seen[0] = readl(gfx);
 	d->gfx_seen[1] = readl(d->afr_ps);
 	/* The AFR cluster up first: 0xf, it reads back 0x2f once up, then 0x2f */
 	if (d->afr_cluster) {
-		d->afr_cluster_pre = readl(d->afr_cluster);
-		d->afr_cluster_saved = true;
+		t6000_sleep.afr_cl_pre = readl(d->afr_cluster);
+		t6000_sleep.afr_cl_valid = true;
 		writel(0xf, d->afr_cluster);
 		if (readl_poll_timeout_atomic(d->afr_cluster, v, v & T6000_AFR_CLUSTER_UP, 1, 50000))
 			d->gfx_stuck |= BIT(6);
@@ -344,12 +348,33 @@ static void t6000_sleep_display_undo(struct apple_sleep *s)
 					   T6000_PMP_ACK_US, NULL))
 		dev_warn(s->dev, "T6000: PMP did not take the GFX request back\n");
 	d->agx_was_requested = false;
-	if (d->afr_cluster && d->afr_cluster_saved) {
-		if ((readl(d->afr_cluster) ^ d->afr_cluster_pre) & T6000_AFR_CLUSTER_TARGET)
-			writel(d->afr_cluster_pre, d->afr_cluster);
+	if (d->afr_cluster && t6000_sleep.afr_cl_valid) {
+		if ((readl(d->afr_cluster) ^ t6000_sleep.afr_cl_pre) & T6000_AFR_CLUSTER_TARGET)
+			writel(t6000_sleep.afr_cl_pre, d->afr_cluster);
 		readl_poll_timeout_atomic(d->afr_cluster, v, !(v & T6000_AFR_CLUSTER_BUSY), 1,
 					  10000);
-		d->afr_cluster_saved = false;
+		t6000_sleep.afr_cl_valid = false;
 	}
 	dev_info(s->dev, "sleep given up, powering the displays back up\n");
+}
+
+/*
+ * disp0's request is dropped by t6000_sleep_disp0_down(), in .enter: the PMP's own
+ * suspend_late must leave it, or disp0's request drops while its coprocessor still runs.
+ * From the profile's .begin to its .finish.
+ */
+static int t6000_display_own(struct apple_sleep *s, bool own)
+{
+	struct t6000_display *d = &t6000_display;
+	int ret;
+
+	if (!d->pmp_disp0 || d->disp0_owned == own)
+		return 0;
+	ret = apple_pmp_report_entry_commit_owned(d->pmp_disp0, own);
+	if (ret) {
+		dev_err(s->dev, "T6000: disp0's PMP report entry not held for the commit: %d\n", ret);
+		return ret;
+	}
+	d->disp0_owned = own;
+	return 0;
 }

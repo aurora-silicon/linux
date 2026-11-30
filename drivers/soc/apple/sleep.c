@@ -8503,6 +8503,9 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 	if (!of_device_is_available(np) || of_property_read_u32(np, "apple,npins", &npins) ||
 	    !npins || npins > 512)
 		goto out;
+	/* T6000's pin controller driver keeps its pins across the sleep itself. */
+	if (of_device_is_compatible(np, "apple,t6000-pinctrl"))
+		goto out;
 	/* Without the pins to leave alone none is saved: reading some of them faults. */
 	if (s->soc->regions && !of_property_present(s->dev->of_node, "apple,pinctrl-skip-pins"))
 		goto out;
@@ -10900,6 +10903,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8112.h"
 #include "sleep-t6030.h"
 #include "sleep-t6020.h"
+#include "sleep-t6000.h"
 
 /*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a
@@ -10918,6 +10922,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
 	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
 	{ .compatible = "apple,t6020-sleep", .data = &t6020_sleep_soc },
+	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ }
 };
 
