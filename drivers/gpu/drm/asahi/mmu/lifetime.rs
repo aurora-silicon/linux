@@ -467,7 +467,7 @@ impl Vm {
     }
 
     /// Acquires `count` additional job references under one residency and lifetime lock acquisition.
-    pub(crate) fn retain_jobs(&self, count: usize, out: &mut KVec<VmJobGuard>) -> Result {
+    pub(crate) fn retain_jobs(&self, count: usize, out: &mut KVVec<VmJobGuard>) -> Result {
         if count == 0 {
             return Ok(());
         }

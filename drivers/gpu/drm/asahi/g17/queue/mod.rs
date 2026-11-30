@@ -539,7 +539,7 @@ impl<B: Backend> Queue<B> {
         if pending.len() > 1 {
             self.context
                 .vm()
-                .retain_jobs(pending.len() - 1, &mut guards)?;
+                .retain_jobs(pending.len() - 1, guards)?;
         }
         Ok(())
     }
