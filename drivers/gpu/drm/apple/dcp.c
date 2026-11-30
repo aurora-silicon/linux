@@ -12555,6 +12555,43 @@ static void dcp_hib_ext_restore(struct apple_dcp *dcp)
 	dcp_hib_ext_link_up(dcp, "restore");
 }
 
+/*
+ * The DARTs of a DCP across a hibernation. The restoring boot's loader locks
+ * them again with fresh firmware roots and drives the display through them
+ * until this DCP starts its firmware again; their registers are not this
+ * kernel's to touch before that, and a display DART only needs programming
+ * at its display's power-up anyway. So their .restore is deferred at .freeze
+ * (apple_dart_display_unpowered()) and run where the firmware restarts
+ * (dcp_hib_restore_work()); a DCP whose display stays with the loader leaves
+ * them so. .thaw, the kernel that hibernated going on, only clears the mark.
+ */
+static void dcp_hib_darts(struct apple_dcp *dcp, bool defer)
+{
+	struct device_node *piodma;
+	struct device *darts[2];
+	int i, ret;
+
+	piodma = of_get_child_by_name(dcp->dev->of_node, "piodma");
+	darts[0] = piodma ? dcp_s2r_find_dart(piodma) : NULL;
+	of_node_put(piodma);
+	darts[1] = dcp_s2r_find_dart(dcp->dev->of_node);
+
+	for (i = 0; i < ARRAY_SIZE(darts); i++) {
+		if (!darts[i])
+			continue;
+		if (defer) {
+			apple_dart_display_unpowered(darts[i]);
+		} else {
+			ret = apple_dart_display_restore(darts[i]);
+			if (ret)
+				dev_warn(dcp->dev,
+					 "hibernation: restore of %s failed: %d\n",
+					 dev_name(darts[i]), ret);
+		}
+		put_device(darts[i]);
+	}
+}
+
 static void dcp_hib_restore_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(work, struct apple_dcp,
@@ -12575,6 +12612,8 @@ static void dcp_hib_restore_work(struct work_struct *work)
 	}
 
 	dcp_hib_log_coproc(dcp, "firmware restart");
+	/* Before the firmware's first DMA: the .restore deferred at .freeze. */
+	dcp_hib_darts(dcp, false);
 	cpu_ctrl = dcp_coproc_assert_run(dcp);
 	if (!(cpu_ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN))
 		dcp_hib_log_coproc(dcp, "CPU was halted, RUN asserted");
@@ -12764,6 +12803,7 @@ static int dcp_platform_freeze(struct device *dev)
 		apple_rtkit_flush_rx(dcp->rtk);
 		dcp->hib_rx_held = true;
 	}
+	dcp_hib_darts(dcp, true);
 	return 0;
 }
 
@@ -12785,6 +12825,7 @@ static int dcp_platform_thaw(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
 	/* The image is written, or hibernation failed: the firmware ran on. */
+	dcp_hib_darts(dcp, false);
 	if (dcp->hib_rx_held) {
 		dcp->hib_rx_held = false;
 		apple_rtkit_resume_rx(dcp->rtk);
