@@ -6,7 +6,7 @@
 
 use crate::g17::{
     channel::Rings,
-    freelist::{Lease, Owner, RenderPool, LINGER_NS},
+    freelist::{linger_ns, Lease, Owner, RenderPool},
     fw::{
         channels::{ControlRecord, FreeListCompletion},
         initdata::PagePoolDescriptor,
@@ -208,11 +208,12 @@ impl Pools {
                 continue;
             };
             let age = now.saturating_sub(since);
-            if age >= LINGER_NS || !keep(&lease.owner()) {
+            let linger = linger_ns();
+            if age >= linger || !keep(&lease.owner()) {
                 lease.end_linger();
                 ended = true;
             } else {
-                let delay = LINGER_NS - age;
+                let delay = linger - age;
                 next = Some(next.map_or(delay, |next| next.min(delay)));
             }
         }
