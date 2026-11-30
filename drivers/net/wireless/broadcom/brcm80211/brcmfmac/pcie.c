@@ -1417,7 +1417,8 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 		devinfo->wakeup_created = false;
 	}
 	devinfo->wowl_irq = false;
-	bus->wowl_s2idle_only = false;
+	if (bus)
+		bus->wowl_s2idle_only = false;
 	brcmf_pcie_intr_disable(devinfo);
 	free_irq(pdev->irq, devinfo);
 	pci_disable_msi(pdev);
@@ -1503,6 +1504,10 @@ static int brcmf_pcie_ring_mb_update_rptr(void *ctx)
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
 		return -EIO;
 
+	/* Flowrings are allocated before their depth is configured. */
+	if (!commonring->depth)
+		return -EIO;
+
 	/* The dongle's index is only used inside the ring; keep the last good one */
 	ptr = devinfo->read_ptr(devinfo, ring->r_idx_addr);
 	if (ptr >= commonring->depth) {
@@ -1528,6 +1533,10 @@ static int brcmf_pcie_ring_mb_update_wptr(void *ctx)
 	u16 ptr;
 
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
+		return -EIO;
+
+	/* Flowrings are allocated before their depth is configured. */
+	if (!commonring->depth)
 		return -EIO;
 
 	/* The dongle's index is only used inside the ring; keep the last good one */
@@ -3400,12 +3409,14 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
 
+	brcmf_pcie_release_irq(devinfo);
+
+	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->bus_priv.pcie);
 	kfree(bus->msgbuf->flowrings);
 	kfree(bus->msgbuf);
 	kfree(bus);
 
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	brcmf_pcie_release_resource(devinfo);
@@ -3418,7 +3429,6 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 		brcmf_release_module_param(devinfo->settings);
 
 	kfree(devinfo);
-	dev_set_drvdata(&pdev->dev, NULL);
 }
 
 

@@ -129,10 +129,10 @@ impl job::Backend for Backend {
         self.shared.pin_scheduler_cluster()
     }
     fn host_producer_waits(&self) -> bool {
-        self.shared.m5_board.is_some_and(|board| !board.g17d_forms() && !board.completion_inputs())
+        self.shared.m5_board.is_some_and(|board| !board.g17d_forms() && !board.firmware_cross_waits())
     }
     fn firmware_sources_need_visible_completion(&self) -> bool {
-        self.shared.m5_board.is_some_and(|board| board.completion_inputs())
+        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
         self.shared.fence_queue()
@@ -334,7 +334,7 @@ impl job::Backend for Backend {
         if let Some(result) = packet.early_result() {
             return result.map(|()| packet.completion.scheduler_fence());
         }
-        let mut deferred = match DeferredBatch::publication() {
+        let mut deferred = match self.publication_batch() {
             Ok(batch) => batch,
             Err(error) => {
                 self.release_backlog(&packet);
@@ -437,8 +437,10 @@ impl job::Backend for Backend {
             self.owner, why);
     }
 
-    /// Not on M5: a job that does not finish within its watchdog interval fails then, however
-    /// recently other work retired. Its compute kill then follows the first expiry.
+    /// Not on M5: there a job that does not finish within its watchdog interval is renewed only
+    /// while work published after it keeps retiring ([`crate::g17::timeout::overtaken`]), not
+    /// because any other work retired recently; otherwise it fails then, and its compute kill
+    /// follows the first expiry.
     fn renews_shared(&self) -> bool {
         let state = self.shared.state.lock();
         (*state).as_deref().is_none_or(|firmware| !firmware.init.is_m5())
@@ -508,6 +510,17 @@ impl job::Backend for Backend {
                         self.owner, verdict.own.vm, verdict.own.published, renewals, excused,
                         decision, blocker.vm, blocker.published, u8::from(blocker.failed),
                         u8::from(blocker.excused));
+                }
+                if let Some(published) = verdict.first_excuse(excuse) {
+                    packet.note_first_excuse(published);
+                }
+                if let Some(blocker) =
+                    firmware.queues.forfeit_blocker(&verdict, excuse, packet.first_excuse())
+                {
+                    dev_warn!(self.shared.dev.as_ref(),
+                        "Render watchdog owner={} vm={} publication={} excused for the longest allowance: blocker_vm={} blocker_publication={} loses its allowance\n",
+                        self.owner, verdict.own.vm, verdict.own.published, blocker.vm,
+                        blocker.published);
                 }
             }
             Ok(decision)
