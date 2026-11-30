@@ -40,6 +40,7 @@ static const u32 ave_known_text_crc[] = {
 	0x69c54454, /* encoder firmware 9003.78.0 (macOS 26.0.x) */
 	AVE_FW_TEXT_CRC_T6040_25G83, /* encoder firmware 9003.78.0 / T6040 */
 	AVE_FW_TEXT_CRC_T6041_25G83, /* encoder firmware 9003.78.0 / M4 Max */
+	AVE_FW_TEXT_CRC_T6041_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Max */
 	AVE_FW_TEXT_CRC_T6050_26A428, /* encoder firmware macOS 27.0 26A428 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26C5035, /* encoder firmware macOS 27.3 26C5035r / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26B8125, /* encoder firmware macOS 27.2 26B8125 / T6050 */
@@ -53,12 +54,19 @@ static const u32 ave_known_text_crc[] = {
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
 };
 
-static int ave_fw_chosen_crc(struct ave_dev *ave, const char *name, u32 *crc)
+static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
 {
-	struct device_node *chosen = of_find_node_by_path("/chosen");
+	struct device_node *chosen;
 	const char *str;
 	int ret;
 
+	ret = of_property_read_string(ave->dev->of_node, name, &str);
+	if (!ret)
+		return kstrtou32(str, 16, crc);
+	if (ret != -EINVAL)
+		return ret;
+
+	chosen = of_find_node_by_path("/chosen");
 	if (!chosen)
 		return -ENOENT;
 	ret = of_property_read_string(chosen, name, &str);
@@ -341,7 +349,7 @@ int ave_fw_probe(struct ave_dev *ave)
 	ret = ave_fw_crc(&ave->text, &text_crc, NULL);
 	if (ret)
 		return ret;
-	ret = ave_fw_chosen_crc(ave, "aurora,ave-text-crc32", &want);
+	ret = ave_fw_dt_crc(ave, "aurora,ave-text-crc32", &want);
 	if (ret || text_crc != want)
 		return dev_err_probe(dev, -ENODEV,
 				     "firmware text differs from loader CRC\n");
@@ -385,7 +393,7 @@ int ave_fw_probe(struct ave_dev *ave)
 	 * The loader records the DATA checksum before anything runs. If it
 	 * differs, the firmware already ran and there is no clean copy left.
 	 */
-	ret = ave_fw_chosen_crc(ave, "aurora,ave-data-crc32", &want);
+	ret = ave_fw_dt_crc(ave, "aurora,ave-data-crc32", &want);
 	if (ret || data_crc != want) {
 		ret = dev_err_probe(dev, -ENODEV,
 				    "firmware data is not in its boot state\n");
