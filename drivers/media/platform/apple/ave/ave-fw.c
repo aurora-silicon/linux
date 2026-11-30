@@ -218,6 +218,20 @@ static bool ave_fw_range_valid(u64 start, size_t size)
 	return start && size && start <= U64_MAX - (size - 1);
 }
 
+/*
+ * Whether the coprocessor's CPU reaches DATA through its DART's address
+ * filter, at the alias the loader writes into the TEXT link cell (the M1's
+ * encoder, behind the filter its DART names). Firmware without a link cell
+ * addresses DATA at its DART address, which the filter does not pass on:
+ * on the M5 Pro and Max the encoder DART's filter admits only register
+ * windows.
+ */
+bool ave_fw_needs_data_alias(const struct ave_dev *ave)
+{
+	return ave->variant->text_link_cell &&
+	       (ave->dapf || ave->variant->vcbar_text_phys);
+}
+
 static int ave_fw_text_id(struct ave_dev *ave, const struct ave_fw_build *build,
 			  u32 *crc)
 {
@@ -358,7 +372,7 @@ int ave_fw_probe(struct ave_dev *ave)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "firmware text link cell is not the DATA address\n");
-	if ((ave->dapf || ave->variant->vcbar_text_phys) &&
+	if (ave_fw_needs_data_alias(ave) &&
 	    !ave_fw_range_valid(ave->data_alias, ave->data.size))
 		return dev_err_probe(dev, -ENODEV,
 				     "firmware DATA alias is missing or invalid\n");
@@ -619,7 +633,8 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 	if (ave->variant->vcbar_text_phys &&
 	    !ave_fw_filter_admits(e, ave->text.phys, ave->text.size, first, last))
 		return "TEXT";
-	if (!ave_fw_filter_admits(e, ave->data_alias, ave->data.size, first, last))
+	if (ave_fw_needs_data_alias(ave) &&
+	    !ave_fw_filter_admits(e, ave->data_alias, ave->data.size, first, last))
 		return "DATA";
 	return NULL;
 }
@@ -631,7 +646,8 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
  * the DART. Only the bootloader programs that filter, from the ADT. A core
  * started behind a filter that does not admit its code cannot fetch its
  * first instruction. Check the filter, read-only, before anything is
- * written to start the coprocessor.
+ * written to start the coprocessor. Firmware that reaches neither TEXT nor
+ * DATA through the filter (ave_fw_needs_data_alias()) has nothing to check.
  */
 int ave_fw_check_filter(struct ave_dev *ave)
 {
@@ -843,7 +859,10 @@ void ave_dart_dump(struct ave_dev *ave, struct seq_file *m)
 
 		ave_fw_read_dapf(ave, e);
 		missing = ave_fw_filter_gap(ave, e, &first, &last);
-		if (missing)
+		if (!ave->variant->vcbar_text_phys && !ave_fw_needs_data_alias(ave))
+			seq_printf(m, "CPU DART filter %pa: the firmware's memory is not behind it\n",
+				   &ave->dapf_phys);
+		else if (missing)
 			seq_printf(m, "CPU DART filter %pa: does NOT admit the firmware's %s (%#llx-%#llx)\n",
 				   &ave->dapf_phys, missing, first, last);
 		else
