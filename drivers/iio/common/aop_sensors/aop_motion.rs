@@ -49,6 +49,34 @@ const MODE_ON: u32 = 2;
 const PROP_BATCH: u32 = 0x16;
 const PROP_RAW: u32 = 0x5c;
 
+/// A property write: the property and its value.
+type Write = (u32, u32);
+
+/// The M5's companion properties before the interval of a start, and before
+/// the zero interval of a stop.
+const START_COMPANIONS: [Write; 3] = [(PROP_MODE, MODE_ON), (PROP_BATCH, 1), (PROP_RAW, 0)];
+const STOP_COMPANIONS: [Write; 2] = [(PROP_BATCH, 0), (PROP_RAW, 0)];
+
+/// Makes the writes of a start with `set`: the companion properties, then
+/// the interval. A write that fails may still have been applied (a lost
+/// reply), and those before it were, so on the first failure `undo` stops
+/// the reports, best effort, and that error is returned.
+fn start_or_undo<E>(
+    companions: &[Write],
+    interval: Write,
+    mut set: impl FnMut(Write) -> Result<(), E>,
+    undo: impl FnOnce(),
+) -> Result<(), E> {
+    let ret = companions
+        .iter()
+        .try_for_each(|&w| set(w))
+        .and_then(|()| set(interval));
+    if ret.is_err() {
+        undo();
+    }
+    ret
+}
+
 /// How a service's reports are started, chosen by its compatible.
 struct Protocol {
     /// The report interval, in microseconds.
@@ -406,28 +434,48 @@ impl Control {
         Ok(())
     }
 
-    fn start_reports(&self) -> Result {
+    /// The companion properties this service takes around the interval.
+    fn companions(&self, writes: &'static [Write]) -> &'static [Write] {
         if self.protocol.companions {
-            // A refused companion property leaves the service silent, so it
-            // fails the start like a refused interval.
-            self.set(PROP_MODE, &MODE_ON.to_le_bytes())?;
-            self.set(PROP_BATCH, &1u32.to_le_bytes())?;
-            self.set(PROP_RAW, &0u32.to_le_bytes())?;
+            writes
+        } else {
+            &[]
         }
-        self.set(PROP_INTERVAL, &self.protocol.interval_us.to_le_bytes())
+    }
+
+    /// Starts the reports. A refused companion property leaves the service
+    /// silent, so it fails the start like a refused interval; a failed start
+    /// is undone (see start_or_undo()).
+    fn start_reports(&self) -> Result {
+        start_or_undo(
+            self.companions(&START_COMPANIONS),
+            (PROP_INTERVAL, self.protocol.interval_us),
+            |(prop, value)| self.set(prop, &value.to_le_bytes()),
+            || self.undo_start(),
+        )
     }
 
     fn stop_reports(&self) -> Result {
-        if self.protocol.companions {
-            self.companion(PROP_BATCH, 0);
-            self.companion(PROP_RAW, 0);
-        }
+        self.stop_companions();
         self.set(PROP_INTERVAL, &0u32.to_le_bytes())
     }
 
-    /// Writes one of the M5's companion properties on the way to a stop. Its
-    /// status is only logged: the zero interval that follows decides.
-    fn companion(&self, prop: u32, value: u32) {
+    /// Stops the reports after a failed start, best effort: the start's
+    /// error is the one returned.
+    fn undo_start(&self) {
+        self.stop_companions();
+        self.set_logged(PROP_INTERVAL, 0);
+    }
+
+    fn stop_companions(&self) {
+        for &(prop, value) in self.companions(&STOP_COMPANIONS) {
+            self.set_logged(prop, value);
+        }
+    }
+
+    /// Writes a property on the way to a stop. Its status is only logged: a
+    /// stop's zero interval, or a failed start's error, decides.
+    fn set_logged(&self, prop: u32, value: u32) {
         match self.write(prop, &value.to_le_bytes()) {
             Ok(0) => {}
             Ok(status) => dev_dbg!(
