@@ -278,9 +278,11 @@ impl Packet {
         Ok(())
     }
 
-    /// Dependency-bearing packets remain on the scheduler publication path.
+    /// Dependency-bearing packets remain on the scheduler publication path. Producers ordered in
+    /// firmware are not dependencies here: a packet is early only once every one of them is
+    /// published, and both paths check them before publication (`check_firmware_producers`).
     pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || !self.firmware.is_empty()
+        !self.inputs.is_empty()
     }
 
     pub(crate) fn begin_publication(&self) -> bool {
@@ -583,6 +585,9 @@ impl<B: Backend> sched::JobImpl for Job<B> {
     fn run(job: &mut Self) -> Result<Option<Fence>> {
         super::trace::schedule(&job.packet, 3, 0);
         let result = job.backend.publish(job.packet.clone()).map(Some);
+        if job.packet.is_published() {
+            job.packet.completion.note_published();
+        }
         super::trace::schedule(&job.packet, 4,
             result.as_ref().err().map_or(0, |error| error.to_errno()));
         result
@@ -736,6 +741,9 @@ impl<B: Backend> Scheduler<B> {
         // All fallible scheduler setup precedes early hardware publication. The
         // scheduler still owns watchdog, credits and cancellation after push.
         let inline = early && self.backend.try_early(&packet);
+        if inline && packet.is_published() {
+            packet.completion.note_published();
+        }
         // Why a command was queued instead of published inline (phase 2).
         let queued_reason = if dependency_count != 0 {
             2

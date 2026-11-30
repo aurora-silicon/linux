@@ -470,6 +470,8 @@ pub(crate) struct Completion {
     signalled: AtomicBool,
     retirement_queued: AtomicBool,
     accepted: AtomicBool,
+    /// The command's publication has returned ([`Self::is_published`]).
+    published: AtomicBool,
     timeout_error: AtomicI32,
     replays: AtomicU8,
     replay_timeout: AtomicBool,
@@ -546,6 +548,7 @@ impl Completion {
                 signalled: AtomicBool::new(false),
                 retirement_queued: AtomicBool::new(false),
                 accepted: AtomicBool::new(false),
+                published: AtomicBool::new(false),
                 timeout_error: AtomicI32::new(0),
                 replays: AtomicU8::new(0),
                 replay_timeout: AtomicBool::new(false),
@@ -581,6 +584,16 @@ impl Completion {
     /// must be visible through VM_STATUS before the accepted job's fence.
     pub(crate) fn mark_accepted(&self) {
         self.accepted.store(true, Ordering::Release);
+    }
+    pub(crate) fn note_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+    /// The command's publication has returned, from its ioctl or its scheduler: a later command's
+    /// publication finds it on its ring and orders behind it in firmware. Set only then, not at
+    /// `Packet::mark_published`: until a render publisher returns the pair it borrowed, later
+    /// publishers see only the pair's dependencies from before the loan, without this command.
+    pub(crate) fn is_published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
     }
     pub(crate) fn status(&self) -> &Arc<VmStatus> {
         &self.status

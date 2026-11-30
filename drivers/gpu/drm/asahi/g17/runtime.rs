@@ -3776,9 +3776,14 @@ impl Backend {
                 return true;
             }
         };
-        let result = match self.compute_direct_packet(packet, &mut deferred) {
-            Some(result) => result,
-            None => self.compute_inline(packet, &mut deferred),
+        // A failed firmware-ordered producer fails the command before publication, as on the
+        // scheduler's path (`check_dependencies`).
+        let result = match packet.check_firmware_producers() {
+            Err(error) => Err(error),
+            Ok(()) => match self.compute_direct_packet(packet, &mut deferred) {
+                Some(result) => result,
+                None => self.compute_inline(packet, &mut deferred),
+            },
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
             deferred.finish();

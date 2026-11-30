@@ -392,16 +392,7 @@ impl<B: Backend> Queue<B> {
             dependencies.push(fence.clone(), GFP_KERNEL)?;
             checked_inputs.push(fence, GFP_KERNEL)?;
         }
-        // Firmware orders execution after each producer; the scheduler needs only the latest
-        // scheduled fence of them (dependency::ProducerWaits).
-        let mut producer_waits = super::dependency::ProducerWaits::new();
-        for (scheduled, completed) in &ordering_firmware_waits {
-            producer_waits.producer(scheduled, |fence| {
-                Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
-            })?;
-            firmware.push(completed.clone(), GFP_KERNEL)?;
-        }
-        producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))?;
+        firmware_producer_waits(&ordering_firmware_waits, &mut dependencies, &mut firmware)?;
         // Each command owns every input fence; independent engines may publish in
         // either order and must each consume an input's error status before running.
         for sync in inputs {
@@ -795,6 +786,8 @@ trait FrontierEntry: outstanding::Status {
     }
     fn completed(&self) -> &Fence;
     fn scheduled(&self) -> &Fence;
+    /// The command is on its firmware ring.
+    fn published(&self) -> bool;
 }
 
 impl FrontierEntry for Fences {
@@ -817,6 +810,34 @@ impl FrontierEntry for Fences {
     fn scheduled(&self) -> &Fence {
         &self.scheduled
     }
+
+    fn published(&self) -> bool {
+        self.owner.is_published()
+    }
+}
+
+/// Adds the waits for a command's firmware-ordered producers (`EnqueueOrdering::firmware_waits`).
+/// Firmware orders execution after each producer, so the scheduler only has to wait until they
+/// are published: `dependencies` gets the latest scheduled fence of those not published yet
+/// (dependency::ProducerWaits). A published producer is on its firmware ring, where this command's
+/// publication finds it and orders behind it; its scheduled fence would only add a scheduler pass
+/// and keep the command from being published from its ioctl. `checked` gets every producer's
+/// completion fence, which the command checks before its publication and at its retirement.
+fn firmware_producer_waits(
+    waits: &[(Fence, Fence, bool)],
+    dependencies: &mut KVec<Fence>,
+    checked: &mut KVec<Fence>,
+) -> Result {
+    let mut producer_waits = super::dependency::ProducerWaits::new();
+    for (scheduled, completed, published) in waits {
+        if !published {
+            producer_waits.producer(scheduled, |fence| {
+                Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
+            })?;
+        }
+        checked.push(completed.clone(), GFP_KERNEL)?;
+    }
+    producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))
 }
 
 fn push_unique_fence(out: &mut KVec<Fence>, fence: &Fence) -> Result {
@@ -848,7 +869,8 @@ fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVec<Fence>) -
 struct EnqueueOrdering<'a> {
     predecessors: KVec<&'a Arc<Publication>>,
     host_waits: KVec<Fence>,
-    firmware_waits: KVec<(Fence, Fence)>,
+    /// Scheduled and completed fences of each producer, and whether it is published.
+    firmware_waits: KVec<(Fence, Fence, bool)>,
     inherited_timestamp_waits: KVec<Fence>,
 }
 
@@ -951,13 +973,13 @@ impl<'a> EnqueueOrdering<'a> {
                     // this producer in firmware so the GPU pipeline does not drain.
                     collect_timestamp_waits(entry, &mut host)?;
                     firmware.push(
-                        (entry.scheduled().clone(), entry.completed().clone()),
+                        (entry.scheduled().clone(), entry.completed().clone(), entry.published()),
                         GFP_KERNEL,
                     )?;
                 }
             } else {
                 firmware.push(
-                    (entry.scheduled().clone(), entry.completed().clone()),
+                    (entry.scheduled().clone(), entry.completed().clone(), entry.published()),
                     GFP_KERNEL,
                 )?;
             }
@@ -986,6 +1008,7 @@ mod tests {
         completed: Fence,
         publication: Option<Arc<Publication>>,
         timestamp_waits: KVec<Fence>,
+        published: bool,
     }
 
     impl outstanding::Status for TestEntry {
@@ -1013,6 +1036,10 @@ mod tests {
 
         fn scheduled(&self) -> &Fence {
             &self.scheduled
+        }
+
+        fn published(&self) -> bool {
+            self.published
         }
     }
 
@@ -1042,6 +1069,7 @@ mod tests {
                     completed,
                     publication: Some(publication.clone()),
                     timestamp_waits: KVec::new(),
+                    published: false,
                 },
                 Some(publication),
             )
@@ -1054,6 +1082,7 @@ mod tests {
                     completed,
                     publication: None,
                     timestamp_waits: KVec::new(),
+                    published: false,
                 },
                 None,
             )
@@ -1274,6 +1303,86 @@ mod tests {
 
         pub_ra.finish(Ok([1, 2, 0, 0]));
         pub_ca.finish(Ok([3, 4, 0, 0]));
+    }
+
+    /// A firmware-ordered producer adds a scheduled-fence wait only until it is published, after
+    /// a render and after a compute command alike, and stays checked either way.
+    #[test]
+    fn a_published_producer_adds_no_scheduler_wait_in_either_direction() {
+        let none = frontier([]);
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_pub_test"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        for consumer in [Engine::Compute, Engine::Render] {
+            for published in [false, true] {
+                let (mut producer, _) = test_entry(&contexts, &status, None);
+                producer.published = published;
+                let scheduled = producer.scheduled.raw();
+                let completed = producer.completed.raw();
+                let producers = frontier([(1, producer)]);
+                let wait_through = match consumer {
+                    Engine::Compute => [Some(1), None],
+                    Engine::Render => [None, Some(1)],
+                };
+                let plan = EnqueueOrdering::build(
+                    &none,
+                    &producers,
+                    Order { sequence: 1, wait_through, tiling_wait_through: [None, None] },
+                    consumer,
+                    false,
+                    false,
+                )
+                .unwrap();
+                assert!(plan.host_waits.is_empty());
+                assert_eq!(plan.firmware_waits.len(), 1);
+                assert_eq!(plan.firmware_waits[0].2, published);
+                let (mut dependencies, mut checked) = (KVec::new(), KVec::new());
+                firmware_producer_waits(&plan.firmware_waits, &mut dependencies, &mut checked)
+                    .unwrap();
+                if published {
+                    // Nothing to wait for: it may be published from its ioctl.
+                    assert!(dependencies.is_empty());
+                } else {
+                    assert_eq!(dependencies.len(), 1);
+                    assert_eq!(dependencies[0].raw(), scheduled);
+                }
+                assert_eq!(checked.len(), 1);
+                assert_eq!(checked[0].raw(), completed);
+            }
+        }
+    }
+
+    /// A consumer published behind a published producer keeps the producer's completion fence:
+    /// the producer failing after that publication fails the consumer's retirement check.
+    #[test]
+    fn a_producer_failing_after_its_consumer_published_is_still_checked() {
+        let none = frontier([]);
+        let contexts = FenceContexts::new(1, c_str!("asahi_q_late_test"), TEST_KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (mut render, publication) = test_entry(&contexts, &status, Some(false));
+        let publication = publication.unwrap();
+        PreparedPublication::new(publication.clone(), core::iter::empty())
+            .unwrap()
+            .activate();
+        render.published = true;
+        let renders = frontier([(1, render)]);
+        let plan = EnqueueOrdering::build(
+            &none,
+            &renders,
+            Order { sequence: 1, wait_through: [Some(1), None], tiling_wait_through: [None, None] },
+            Engine::Compute,
+            false,
+            false,
+        )
+        .unwrap();
+        let (mut dependencies, mut checked) = (KVec::new(), KVec::new());
+        firmware_producer_waits(&plan.firmware_waits, &mut dependencies, &mut checked).unwrap();
+        assert!(dependencies.is_empty());
+        assert_eq!(checked.len(), 1);
+        // Pending: the consumer may publish.
+        assert_eq!(fence_status(&checked[0]), 0);
+        publication.finish(Err(EIO));
+        // Failed after the consumer's publication: its retirement check fails it.
+        assert!(fence_status(&checked[0]) < 0);
     }
 
     #[test]
