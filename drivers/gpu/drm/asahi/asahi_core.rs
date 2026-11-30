@@ -168,6 +168,10 @@ module! {
             // permissions: 0,
             description: "Fault control (0x0: hard faults, 0xb: macOS default)",
         },
+        m5_effort_before_doorbell: u32 {
+            default: 0,
+            description: "Diagnostic: apply a render submission's effort before its doorbell instead of after (1 = on)",
+        },
         m5_submit_effort_floor: u32 {
             default: 0,
             description: "Diagnostic: lowest effort (16.16 fraction of full) the M5 publishes for a submission with no recent waiter; 0 keeps today's 0",

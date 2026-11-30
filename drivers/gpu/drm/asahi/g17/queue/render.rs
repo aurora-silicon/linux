@@ -1616,6 +1616,12 @@ impl Pair {
             host.activate_render_pool(self.free_list.id(), free_list_generation)?;
             host.publish_retained_pair(priority, fragment_slot, tiling_slot, outer_next)?;
             self.active.back_mut().ok_or(EIO)?.outer_published = true;
+            // LAB (K114S-GPU): m5_effort_before_doorbell applies the submission's effort before the
+            // doorbell, so the effort input does not change while the new pair runs.
+            let early = crate::module_parameters::m5_effort_before_doorbell.value() != 0;
+            if early {
+                host.note_submission()?;
+            }
             host.notify_render(priority)?;
             crate::g17::trace::publish(
                 crate::g17::trace::RENDER,
@@ -1623,7 +1629,7 @@ impl Pair {
                 self.ordinal as u32,
                 packet,
             );
-            host.note_submission()
+            if early { Ok(()) } else { host.note_submission() }
         })();
         if let Err(error) = publish {
             self.quarantined = true;
