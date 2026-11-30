@@ -50,23 +50,37 @@ impl StateFrequencies {
     }
 }
 
-/// The device's shared state, and the frequency of each performance state the firmware
-/// reports.
+/// The device's shared state, the frequency of each performance state the firmware
+/// reports, the cached hotspot reading and its time, and whether the firmware build's layout
+/// carries a readable GPU power word (`fw::m5::initdata::Graph::reports_gpu_power`).
 pub(crate) struct Reader(
     pub(super) Arc<Shared>,
     pub(super) Option<StateFrequencies>,
     AtomicI32,
     AtomicU64,
+    bool,
 );
 
 impl Reader {
-    pub(super) fn new(shared: Arc<Shared>, frequencies: Option<StateFrequencies>) -> Self {
+    /// `power`: the firmware build's layout carries a readable GPU power word. Without it
+    /// power is unsupported, so the hwmon power attributes stay hidden.
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        frequencies: Option<StateFrequencies>,
+        power: bool,
+    ) -> Self {
         Self(
             shared,
             frequencies,
             AtomicI32::new(HOTSPOT_NONE),
             AtomicU64::new(0),
+            power,
         )
+    }
+
+    /// Power is a static capability: only an M5 firmware whose layout carries the power word.
+    fn power_supported(&self) -> bool {
+        self.0.variant.m5_commands && self.4
     }
 
     fn cached_hotspot_mc(&self) -> Option<i32> {
@@ -92,6 +106,10 @@ impl Reader {
                 .and_then(|states| states.hz(view.pstate))
                 .unwrap_or(0);
         }
+        if !self.power_supported() {
+            view.power_status = super::telemetry::UNSUPPORTED;
+            view.power_mw = 0;
+        }
         if self.0.variant.m5_commands {
             if let Some(mc) = self.cached_hotspot_mc() {
                 view.temp_status = super::telemetry::VALID;
@@ -101,8 +119,6 @@ impl Reader {
                 view.temp_mc = 0;
             }
         } else {
-            view.power_status = super::telemetry::UNSUPPORTED;
-            view.power_mw = 0;
             view.temp_status = super::telemetry::UNSUPPORTED;
             view.temp_mc = 0;
         }
@@ -123,7 +139,7 @@ impl Reader {
 
     fn read_firmware(&self) -> Readout {
         let protocol = self.0.variant.telemetry_protocol;
-        let m5 = self.0.variant.m5_commands;
+        let power = self.power_supported();
         let mut state = self.0.state.lock();
         let Some(firmware) = state.as_deref_mut() else {
             return qualify(protocol, Readout::default());
@@ -146,7 +162,7 @@ impl Reader {
             firmware.observe_statistics_power();
         }
         let mut view = qualify(protocol, firmware.rings.read_statistics(super::now_ns()));
-        if m5 {
+        if power {
             if let Ok(mw) = firmware.init.m5_gpu_power_mw() {
                 view.power_status = super::telemetry::VALID;
                 view.power_mw = mw;

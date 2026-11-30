@@ -344,7 +344,7 @@ static int asahi_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		*val = snap.temp_mc;
 		return 0;
 	case hwmon_power:
-		if (attr != hwmon_power_input && attr != hwmon_power_average)
+		if (attr != hwmon_power_input)
 			return -EOPNOTSUPP;
 		if (snap.power_status != 1)
 			return -ENODATA;
@@ -373,7 +373,7 @@ static int asahi_hwmon_read_string(struct device *dev,
 
 static const struct hwmon_channel_info *const asahi_hwmon_info[] = {
 	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
-	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_AVERAGE | HWMON_P_LABEL),
+	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_LABEL),
 	NULL
 };
 
