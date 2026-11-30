@@ -73,14 +73,12 @@
 #define T6000_ACC_PPT_THRTL		0x28400
 
 /*
- * "clkgen": muxes parked onto the reference clock before PLL0 goes off, plus four muxes moved
- * to source 7 and four muxes disabled at commit. Select in bits 27:24, enable in bit 31, busy
- * in bit 30.
+ * "clkgen": muxes parked onto the reference clock before PLL0 goes off, plus late sleep muxes
+ * and four muxes disabled at commit. Select in bits 27:24, enable in bit 31, busy in bit 30.
  */
 #define T6000_CLKGEN_MUX_ON		BIT(31)
 #define T6000_CLKGEN_MUX_BUSY		BIT(30)
 #define T6000_CLKGEN_MUX_SEL		GENMASK(27, 24)
-#define T6000_CLKGEN_LATE_SEL		7
 
 /* "pll0": off in three writes, each waited for: off mode 3, off allowed, then the enable */
 #define T6000_PLL_ON			BIT(0)
@@ -257,6 +255,9 @@ static const u64 t6000_sio_stop_pa[] = {
 #define T6000_PMP_DAPF_IN_USE		GENMASK(1, 0)
 #define T6000_PMP_IORVBAR		0x28e850000ULL
 #define T6000_PMP_IORVBAR_VALID		BIT_ULL(0)
+/* Always-on NUB clock generator control, switched at commit and restored on wake */
+#define T6000_NUB_CLKGEN_PA		0x292240000ULL
+#define T6000_NUB_CLKGEN_SLEEP		0x80100010U
 
 /*
  * The NCO's channels, five words each as in clk-apple-nco. A channel is enabled across the
@@ -296,9 +297,20 @@ static const u64 t6000_acc_enable[T6000_ACCR_DVFS] = {
 	[T6000_ACCR_PPT]    = T6000_ACC_THRTL_EN,
 };
 
-/* In "clkgen": muxes parked onto refclk before PLL0 off, late source-7 muxes, and off muxes */
+/* In "clkgen": muxes parked onto refclk before PLL0 off, late sleep muxes, and off muxes */
 static const u16 t6000_clkgen_mux[] = { 0x164, 0x16c, 0x168, 0x15c, 0x170 };
-static const u16 t6000_clkgen_late_mux[] = { 0x180, 0x184, 0x188, 0x18c };
+static const struct {
+	u16 offset;
+	u32 value;
+} t6000_clkgen_late_mux[] = {
+	{ 0x104, 0x80100000 }, { 0x108, 0x80100000 }, { 0x10c, 0x80100000 },
+	{ 0x114, 0x8a100100 }, { 0x120, 0x85100100 }, { 0x124, 0x85100100 },
+	{ 0x128, 0x87100100 }, { 0x12c, 0x87100100 }, { 0x130, 0x87100100 },
+	{ 0x134, 0x87100100 }, { 0x138, 0x87100100 }, { 0x13c, 0x87100100 },
+	{ 0x148, 0x80100100 }, { 0x14c, 0x85100100 }, { 0x160, 0x85100100 },
+	{ 0x180, 0x87100000 }, { 0x184, 0x87100000 }, { 0x188, 0x87100000 },
+	{ 0x18c, 0x87100100 },
+};
 static const u16 t6000_clkgen_off_mux[] = { 0x98, 0x9c, 0xa0, 0xa4 };
 
 /*
@@ -493,6 +505,9 @@ static const struct {
 	{ T6000_PS_EAST, T6000_PS_EAST_ANS2,       T6000_PS_WORD(true,  0xf, PS_FLAGS, 0xf) },
 };
 
+/* How long the late commit writes get to take effect before the S2R timer is written */
+#define T6000_LATE_SETTLE_MS	200
+
 /*
  * Every PMGR power domain of the device tree: the sleep cuts their power while genpd counts
  * them on, so each is raised again at the wake, parents first. Not SEP's, afc or afi.
@@ -548,6 +563,7 @@ static struct t6000_sleep {
 	void __iomem *dcs_block[T6000_AMCCS][T6000_DCS_PER_AMCC];
 	void __iomem *disp_bridge[ARRAY_SIZE(t6000_disp_bridge_pa)];
 	void __iomem *gfx_bridge, *afr_gate, *pmp_dapf, *pmp_iorvbar, *nco, *fabric_ps;
+	void __iomem *nub_clkgen;
 	void __iomem *sio_stop[ARRAY_SIZE(t6000_sio_stop_pa)];
 	void __iomem *zero[ARRAY_SIZE(t6000_quiesce_zero_pa)];
 	/* Where "ps", "ps-east" and "ps-aon" start, by their enum */
@@ -593,6 +609,11 @@ static struct t6000_sleep {
 	u32 incomplete, clusters_kept;
 	u32 mux_saved[ARRAY_SIZE(t6000_clkgen_mux)];
 	u32 mux_n;
+	u32 late_mux_saved[ARRAY_SIZE(t6000_clkgen_late_mux)];
+	u32 off_mux_saved[ARRAY_SIZE(t6000_clkgen_off_mux)];
+	u32 nub_clkgen_saved;
+	u32 fabric_ps_saved;
+	bool late_state_saved;
 	u32 pll_saved;
 	bool pll_done, dcs_done, afr_done, mcc_done, zeros_done, apcie_done, acc_done, relock_done;
 
@@ -881,6 +902,7 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 		t->disp_bridge[i] = t6000_ioremap(s, t6000_disp_bridge_pa[i], T6000_BRIDGE_LEN);
 	t->gfx_bridge = t6000_ioremap(s, T6000_GFX_BRIDGE_PA, T6000_BRIDGE_LEN);
 	t->afr_gate = t6000_ioremap(s, T6000_AFR_GATE, 4);
+	t->nub_clkgen = t6000_ioremap(s, T6000_NUB_CLKGEN_PA, 4);
 	for (i = 0; i < ARRAY_SIZE(t6000_sio_stop_pa); i++)
 		t->sio_stop[i] = t6000_ioremap(s, t6000_sio_stop_pa[i], 4);
 	for (i = 0; i < ARRAY_SIZE(t6000_quiesce_zero_pa); i++)
@@ -1494,6 +1516,7 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 
 	writel(T6000_PS_WORD(true, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_AFNC2_LW1);
 	writel(T6000_PS_WORD(true, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_SIO);
+	udelay(2000);
 
 	for (i = 0; i < ARRAY_SIZE(t6000_aon_commit_off); i++)
 		writel(t6000_aon_commit_off[i].value,
@@ -1505,18 +1528,26 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 		       t6000_ps_commit_state[i].offset);
 
 	for (i = 0; i < ARRAY_SIZE(t6000_clkgen_late_mux); i++) {
-		void __iomem *reg = t->clkgen + t6000_clkgen_late_mux[i];
+		void __iomem *reg = t->clkgen + t6000_clkgen_late_mux[i].offset;
 
-		val = readl(reg);
-		writel((val & ~T6000_CLKGEN_MUX_SEL) |
-		       FIELD_PREP(T6000_CLKGEN_MUX_SEL, T6000_CLKGEN_LATE_SEL), reg);
+		t->late_mux_saved[i] = readl(reg);
+		writel(t6000_clkgen_late_mux[i].value, reg);
 		readl_poll_timeout_atomic(reg, val, !(val & T6000_CLKGEN_MUX_BUSY), 1, 8000);
 	}
 
+	if (t->nub_clkgen) {
+		t->nub_clkgen_saved = readl(t->nub_clkgen);
+		writel(T6000_NUB_CLKGEN_SLEEP, t->nub_clkgen);
+		readl_poll_timeout_atomic(t->nub_clkgen, val,
+					  !(val & T6000_CLKGEN_MUX_BUSY), 1, 8000);
+	}
+
 	if (t->fabric_ps) {
+		t->fabric_ps_saved = readl(t->fabric_ps);
 		writel(SOC_SLEEP_STATE, t->fabric_ps);
 		sleep_perf_wait(t->fabric_ps, SOC_SLEEP_STATE);
 	}
+	udelay(2000);
 
 	writel(T6000_PS_WORD(false, 0xf, 0, 0xf), t->ps_east + T6000_PS_EAST_SIO_CPU);
 	if (!readl_poll_timeout_atomic(t->ps_east + T6000_PS_EAST_SIO_CPU, val,
@@ -1532,10 +1563,13 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 	for (i = 0; i < ARRAY_SIZE(t6000_clkgen_off_mux); i++) {
 		void __iomem *reg = t->clkgen + t6000_clkgen_off_mux[i];
 
+		t->off_mux_saved[i] = readl(reg);
 		writel(0, reg);
 		if (readl_poll_timeout_atomic(reg, val, !(val & T6000_CLKGEN_MUX_BUSY), 1, 100))
 			t->incomplete |= T6000_INCOMPLETE_LATE_MUX;
 	}
+	udelay(100);
+	t->late_state_saved = true;
 }
 
 static void t6000_sleep_commit_regs(struct apple_sleep *s)
@@ -1710,6 +1744,7 @@ skip_pll:
 	/* 10. Final PMGR, clock, fabric p-state and SIO state for the S2R sequencer */
 	t6000_commit_late_state(s);
 	dsb(sy);
+	mdelay(T6000_LATE_SETTLE_MS);
 
 	/* 11. The PMU RTC alarm's SPMI vector: its latched status cleared, then enabled */
 	for (i = 0; i < T6000_SPMI_VEC_WORDS; i++)
@@ -1720,6 +1755,7 @@ skip_pll:
 
 	/* 12. Every interrupt line masked here, so the timer's is the last write */
 	t6000_aic_mask_all();
+	sleep_note(s, 0x7c);
 	t6000_wdt_arm(s, 150);
 }
 
@@ -1769,6 +1805,30 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 
 		writel(t->mux_saved[t->mux_n], reg);
 		readl_poll_timeout_atomic(reg, val, !(val & T6000_CLKGEN_MUX_BUSY), 1, 8000);
+	}
+	if (t->late_state_saved) {
+		for (i = ARRAY_SIZE(t6000_clkgen_off_mux); i-- > 0;) {
+			void __iomem *reg = t->clkgen + t6000_clkgen_off_mux[i];
+
+			writel(t->off_mux_saved[i], reg);
+			readl_poll_timeout_atomic(reg, val, !(val & T6000_CLKGEN_MUX_BUSY),
+						  1, 8000);
+		}
+		if (t->fabric_ps)
+			writel(t->fabric_ps_saved, t->fabric_ps);
+		if (t->nub_clkgen) {
+			writel(t->nub_clkgen_saved, t->nub_clkgen);
+			readl_poll_timeout_atomic(t->nub_clkgen, val,
+						  !(val & T6000_CLKGEN_MUX_BUSY), 1, 8000);
+		}
+		for (i = ARRAY_SIZE(t6000_clkgen_late_mux); i-- > 0;) {
+			void __iomem *reg = t->clkgen + t6000_clkgen_late_mux[i].offset;
+
+			writel(t->late_mux_saved[i], reg);
+			readl_poll_timeout_atomic(reg, val, !(val & T6000_CLKGEN_MUX_BUSY),
+						  1, 8000);
+		}
+		t->late_state_saved = false;
 	}
 
 	/*
