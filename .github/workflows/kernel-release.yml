@@ -128,7 +128,11 @@ jobs:
           fi
           case "$channel" in
           stable) lv="-aurora-${REF_NAME#v}"; pkg=linux-aurora-bin ;;
-          edge|nightly) lv="-aurora-$channel"; pkg="linux-aurora-$channel-bin" ;;
+          edge)
+            # Each build generates a new signing key, including a rerun.
+            lv="-${sha:0:12}-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT-aurora-edge"
+            pkg=linux-aurora-edge-bin ;;
+          nightly) lv=-aurora-nightly; pkg=linux-aurora-nightly-bin ;;
           *) lv=-aurora-ci; pkg=linux-aurora-ci-bin ;;
           esac
           {

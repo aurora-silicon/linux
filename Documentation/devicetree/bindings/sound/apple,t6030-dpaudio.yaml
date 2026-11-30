@@ -29,6 +29,7 @@ select:
           - apple,t6050-dpaudio
           - apple,t8140-dpaudio
           - apple,t8142-dpaudio
+          - apple,t8152-dpaudio
   required:
     - compatible
 
@@ -41,6 +42,7 @@ properties:
           - apple,t6050-dpaudio
           - apple,t8140-dpaudio
           - apple,t8142-dpaudio
+          - apple,t8152-dpaudio
       - const: apple,dpaudio
 
   dmas:

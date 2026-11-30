@@ -205,6 +205,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-target', 'zero-named', 'no-call', 'lost-bss-success'), out()),
     'brcmf-join-scan-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
+    'brcmf-msgbuf-pktid-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
+                                   'publish-before-skb', 'release-reserved',
+                                   'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
     'brcmf-recovery-tests.py': [(out(), PASS)]
@@ -231,6 +235,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('bound-guard-reverted', 'owner-guard-reverted',
@@ -407,6 +412,9 @@ ASAHI_TESTS = {
                                    'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
+    'g17-m5-loader-opps-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor',
+                                   'no-floor-check', 'aux-optional', 'placeholder-taken'), []),
     'g17-firmware-selection-tests.py': [([], PASS)],
     'g17-freelist-lease-direct-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-preparing-complete', 'snapshot-rollback',
