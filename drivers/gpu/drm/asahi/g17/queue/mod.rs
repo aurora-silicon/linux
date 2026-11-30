@@ -180,6 +180,7 @@ impl<B: Backend> Queue<B> {
             super::timeout::DEFAULT_ALLOWANCE_MS,
         )?);
         let failures = context.status().failures().finished;
+        let budget = budget::Budget::for_vm(context.status(), budget::UNITS)?;
         Ok(Self {
             dev: dev.into(),
             context,
@@ -200,7 +201,7 @@ impl<B: Backend> Queue<B> {
             finished: KVVec::new(),
             failures: [FailureRecord::new(), FailureRecord::new()],
             scratch: Scratch::default(),
-            budget: budget::Budget::new()?,
+            budget,
             _slot: slot,
         })
     }
@@ -564,14 +565,9 @@ impl<B: Backend> Queue<B> {
     }
 }
 
-/// A queue's [`crate::queue::Queue::room`]: none while its pending commands hold its whole budget.
-fn room(budget: &Arc<budget::Budget>) -> Option<Arc<dyn crate::queue::Room>> {
-    budget.full().then(|| budget.clone() as Arc<dyn crate::queue::Room>)
-}
-
 impl<B: Backend> crate::queue::Queue for Queue<B> {
-    fn room(&self) -> Option<Arc<dyn crate::queue::Room>> {
-        room(&self.budget)
+    fn admission(&self) -> Option<Arc<dyn crate::queue::Room>> {
+        Some(self.budget.clone())
     }
 
     fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
@@ -1091,14 +1087,14 @@ mod tests {
     #[test]
     fn a_queue_has_room_until_its_pending_commands_hold_the_budget() {
         let budget = budget::Budget::with_limit(4).unwrap();
-        assert!(room(&budget).is_none());
+        assert!(!crate::queue::Room::must_wait(&*budget));
         let pending = budget.charge(3);
-        assert!(room(&budget).is_none());
+        assert!(!crate::queue::Room::must_wait(&*budget));
         let more = budget.charge(1);
         // Full: the next submission sleeps on the budget without the queue's lock.
-        assert!(room(&budget).is_some());
+        assert!(crate::queue::Room::must_wait(&*budget));
         drop(pending);
-        assert!(room(&budget).is_none());
+        assert!(!crate::queue::Room::must_wait(&*budget));
         drop(more);
     }
 

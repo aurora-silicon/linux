@@ -170,8 +170,10 @@ struct TvbUser {
     seen: TvbUse,
 }
 
-/// What a submission to a full queue sleeps on until the queue has room ([`Queue::room`]).
+/// What a submission to a full queue sleeps on until the queue has room ([`Queue::admission`]).
 pub(crate) trait Room: Send + Sync {
+    fn must_wait(&self) -> bool;
+    fn close(&self);
     /// Sleeps, interruptibly, until the queue has room: ERESTARTSYS on a signal.
     fn wait(&self) -> Result;
 }
@@ -209,9 +211,8 @@ pub(crate) trait Queue: Send + Sync {
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
     ) -> Result;
 
-    /// What a submission must wait on, without the queue's lock, before the queue takes it:
-    /// `None` when it has room. Queues without a bound on pending work always have room.
-    fn room(&self) -> Option<Arc<dyn Room>> {
+    /// A handle shared by submitters and queue destruction. Unbounded queues do not need one.
+    fn admission(&self) -> Option<Arc<dyn Room>> {
         None
     }
 

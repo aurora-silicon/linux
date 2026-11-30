@@ -364,7 +364,7 @@ impl Context {
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
-            Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+            Arc::pin_init(new_mutex!(Order::new()?, "G17 context admission order"), GFP_KERNEL)?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,

@@ -10,12 +10,9 @@
 //! submission waits, interruptibly, while the queue has used the whole budget, and the units come
 //! back as that memory is freed ([`Charge`]).
 
-use kernel::{
-    new_condvar, new_mutex,
-    prelude::*,
-    sync::{Arc, CondVar, Mutex},
-};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use kernel::{prelude::*, sync::Arc};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::g17::status::VmStatus;
 
 /// The commands a queue may keep pending when they hold no references, a policy constant: about
 /// 2.3 times the deepest queue measured (Cyberpunk 2077, 874 commands pending on one queue on an
@@ -35,28 +32,35 @@ pub(crate) const UNITS: usize = COMMANDS * COMMAND_UNITS;
 pub(crate) struct Budget {
     used: AtomicUsize,
     limit: usize,
-    #[pin]
-    wait: Mutex<()>,
-    #[pin]
-    freed: CondVar,
+    status: Arc<VmStatus>,
+    closed: AtomicBool,
 }
 
 impl Budget {
+    pub(crate) fn for_vm(status: &Arc<VmStatus>, limit: usize) -> Result<Arc<Self>> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+            status: status.clone(),
+            closed: AtomicBool::new(false),
+        }, GFP_KERNEL).map_err(Into::into)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
         Self::with_limit(UNITS)
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn with_limit(limit: usize) -> Result<Arc<Self>> {
-        Arc::pin_init(
-            pin_init!(Self {
-                used: AtomicUsize::new(0),
-                limit,
-                wait <- new_mutex!((), "g17::Budget::wait"),
-                freed <- new_condvar!("g17::Budget::freed"),
-            }),
-            GFP_KERNEL,
-        )
+        Self::for_vm(&Arc::pin_init(VmStatus::new(), GFP_KERNEL)?, limit)
     }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.status.wake_budget_waiters();
+    }
+
 
     /// The queue has used its whole budget: a submission waits ([`Self::wait_for_room`]) before
     /// it is taken.
@@ -79,17 +83,19 @@ impl Budget {
     /// Sleeps, interruptibly, until the queue is below its budget. Called without the queue's
     /// lock: what frees the budget never takes it.
     pub(crate) fn wait_for_room(&self) -> Result {
-        let mut guard = self.wait.lock();
-        while self.full() {
-            if self.freed.wait_interruptible(&mut guard) {
-                return Err(ERESTARTSYS);
-            }
-        }
-        Ok(())
+        self.status.wait_for_budget(|| self.full(), || self.closed.load(Ordering::Acquire))
     }
 }
 
 impl crate::queue::Room for Budget {
+    fn must_wait(&self) -> bool {
+        self.full() || self.closed.load(Ordering::Acquire) || self.status.client_closed()
+    }
+
+    fn close(&self) {
+        Budget::close(self);
+    }
+
     fn wait(&self) -> Result {
         self.wait_for_room()
     }
@@ -108,8 +114,7 @@ impl Drop for Charge {
         // Only dropping below the budget can let a waiter in. Taking the lock orders this wake-up
         // after a waiter's check, so it cannot miss it.
         if before >= budget.limit && before - self.units < budget.limit {
-            let _guard = budget.wait.lock();
-            budget.freed.notify_all();
+            budget.status.wake_budget_waiters();
         }
     }
 }
@@ -134,6 +139,16 @@ mod tests {
         assert!(budget.full());
         drop(large);
         assert!(!budget.full());
+    }
+
+    #[test]
+    fn teardown_refuses_a_wait_without_a_charge_return() {
+        for vm in [false, true] {
+            let budget = Budget::with_limit(1).unwrap();
+            let _external = budget.charge(1);
+            if vm { budget.status.mark_client_closed(); } else { budget.close(); }
+            assert_eq!(budget.wait_for_room(), Err(ENOENT));
+        }
     }
 
     #[test]

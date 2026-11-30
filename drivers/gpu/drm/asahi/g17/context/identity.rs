@@ -96,8 +96,7 @@ impl WorkStates {
     }
 }
 
-/// How far past the oldest waiting ioctl a new ioctl may be ordered: the ordinals past the
-/// turn remembered for ioctls that left early.
+/// Maximum number of live ordinals waiting for a work-state node.
 pub(super) const ORDER_WINDOW: u64 = 2048;
 
 /// Cap for extra work-state splits inside multi-command ioctls, keeping the upper half of
@@ -109,8 +108,7 @@ pub(super) const ORDER_SPLIT_LIMIT: u64 = ORDER_WINDOW / 2;
 // pending command: a split is taken only for a following command. A submission is admitted only
 // while its queue holds less than its budget, and each pending command holds at least
 // COMMAND_UNITS of it (`queue::budget`). So an admitted submission finds fewer than
-// UNITS / COMMAND_UNITS such ordinals. Ordinals of submissions that left early (they failed
-// before their turn) still count until the turn passes them; the budget does not bound those.
+// UNITS / COMMAND_UNITS such ordinals. An early departure returns its slot immediately.
 const _: () = assert!(
     ORDER_WINDOW
         >= (super::super::queue::budget::UNITS / super::super::queue::budget::COMMAND_UNITS) as u64
@@ -137,81 +135,70 @@ const _: () = assert!(
 pub(super) struct Order {
     /// The next ordinal to hand out.
     next: u64,
-    /// The oldest ordinal that has neither taken a node nor left.
-    turn: u64,
-    /// Ordinals past the turn that left, as bits at ordinal % ORDER_WINDOW.
-    done: [u64; (ORDER_WINDOW / 64) as usize],
-    /// An ioctl was refused since the turn last moved: its publisher waits for the next move.
+    /// A FIFO of live tickets. Normal admission advances its head in constant time.
+    tickets: KVVec<u64>,
+    head: usize,
+    len: usize,
     refused: bool,
 }
 impl Order {
-    pub(super) const fn new() -> Self {
-        Self {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
             next: 0,
-            turn: 0,
-            done: [0; (ORDER_WINDOW / 64) as usize],
+            tickets: KVVec::from_elem(0, ORDER_WINDOW as usize, GFP_KERNEL)?,
+            head: 0,
+            len: 0,
             refused: false,
-        }
+        })
     }
-    /// The ordinal of a new ioctl, in submission order. None while [`ORDER_WINDOW`] ioctls of
-    /// the context are past the oldest one still waiting for its node.
+    fn slot(&self, offset: usize) -> usize {
+        (self.head + offset) % self.tickets.len()
+    }
     pub(super) fn assign(&mut self) -> Option<u64> {
-        if self.next - self.turn >= ORDER_WINDOW {
+        if self.len == self.tickets.len() {
             return None;
         }
         let ordinal = self.next;
         self.next += 1;
+        let tail = self.slot(self.len);
+        self.tickets[tail] = ordinal;
+        self.len += 1;
         Some(ordinal)
     }
-    /// The ordinal of an extra work-state split within a multi-command ioctl. None once
-    /// [`ORDER_SPLIT_LIMIT`] ordinals are ahead of the turn so new ioctls keep full headroom.
     pub(super) fn assign_split(&mut self) -> Option<u64> {
-        if self.next - self.turn >= ORDER_SPLIT_LIMIT {
-            return None;
-        }
+        if self.len >= ORDER_SPLIT_LIMIT as usize { return None }
         self.assign()
     }
-    /// Whether the ioctl `ordinal` may take its node now: only at its turn. A refusal is
-    /// remembered until the turn next moves, so that move wakes the refused publisher.
     pub(super) fn admits(&mut self, ordinal: u64) -> bool {
-        let admits = ordinal == self.turn;
+        let admits = self.len != 0 && self.tickets[self.head] == ordinal;
         self.refused |= !admits;
         admits
     }
-    /// The ioctl `ordinal` took its node at its turn. Returns whether a refused ioctl may now be
-    /// admitted.
     pub(super) fn admit(&mut self, ordinal: u64) -> bool {
-        self.finish(ordinal)
-    }
-    /// The ioctl `ordinal` left without taking a node (it failed or was cancelled first).
-    /// Returns whether a refused ioctl may now be admitted.
-    pub(super) fn leave(&mut self, ordinal: u64) -> bool {
-        self.finish(ordinal)
-    }
-    fn finish(&mut self, ordinal: u64) -> bool {
-        if ordinal < self.turn {
+        if self.len == 0 || self.tickets[self.head] != ordinal {
             return false;
         }
-        if ordinal == self.turn {
-            self.pass();
-            return core::mem::take(&mut self.refused);
-        }
-        // assign() keeps every ordinal within the window past the turn.
-        let bit = ordinal % ORDER_WINDOW;
-        self.done[(bit / 64) as usize] |= 1 << (bit % 64);
-        false
+        self.head = self.slot(1);
+        self.len -= 1;
+        core::mem::take(&mut self.refused)
     }
-    /// Moves the turn past the current ordinal and every following one already done.
-    fn pass(&mut self) {
-        loop {
-            self.turn += 1;
-            let bit = self.turn % ORDER_WINDOW;
-            let (word, mask) = ((bit / 64) as usize, 1u64 << (bit % 64));
-            if self.done[word] & mask == 0 {
+    pub(super) fn leave(&mut self, ordinal: u64) -> bool {
+        if self.len == 0 || ordinal < self.tickets[self.head] { return false }
+        if self.tickets[self.head] == ordinal { return self.admit(ordinal) }
+        // Cancellation can remove a ticket anywhere. Compact only its younger
+        // neighbors, preserving their admission order across ring wraparound.
+        for offset in (1..self.len).rev() {
+            let index = self.slot(offset);
+            if self.tickets[index] == ordinal {
+                for pos in offset..self.len - 1 {
+                    let dest = self.slot(pos);
+                    self.tickets[dest] = self.tickets[self.slot(pos + 1)];
+                }
+                self.len -= 1;
                 break;
             }
-            self.done[word] &= !mask;
         }
+        false
     }
 }
 
@@ -360,7 +347,7 @@ mod tests {
 
     #[test]
     fn ioctls_take_nodes_only_at_their_turn() {
-        let mut order = Order::new();
+        let mut order = Order::new().unwrap();
         let ordinals: [u64; 4] = core::array::from_fn(|_| order.assign().unwrap());
         // Only the oldest waiting ioctl may take its node; the others are refused.
         for &ordinal in &ordinals[1..] {
@@ -380,7 +367,7 @@ mod tests {
 
     #[test]
     fn ioctls_leaving_without_a_node_pass_the_turn() {
-        let mut order = Order::new();
+        let mut order = Order::new().unwrap();
         let (a, b, c, d) = (
             order.assign().unwrap(),
             order.assign().unwrap(),
@@ -400,15 +387,19 @@ mod tests {
 
     #[test]
     fn no_ioctl_is_ordered_past_the_window() {
-        let mut order = Order::new();
+        let mut order = Order::new().unwrap();
         let first = order.assign().unwrap();
         let mut last = first;
         for _ in 1..ORDER_WINDOW {
             last = order.assign().unwrap();
         }
         assert!(order.assign().is_none());
-        // An ioctl leaving far ahead is remembered within the window.
+        // Keep the oldest blocked while more than a whole window of younger ioctls leave.
         assert!(!order.leave(last));
+        for _ in 0..ORDER_WINDOW + 1 {
+            let replacement = order.assign().unwrap();
+            assert!(!order.leave(replacement));
+        }
         assert!(order.admits(first));
         assert!(!order.admit(first));
         assert!(order.assign().is_some());
@@ -423,7 +414,7 @@ mod tests {
         // units. Each is admitted whole and charges its commands. The window must take every
         // admitted one; the next sleeps on the budget.
         let budget = Budget::new().unwrap();
-        let mut order = Order::new();
+        let mut order = Order::new().unwrap();
         let mut charges = KVec::new();
         let mut submissions = 0u32;
         let mut refused = 0u32;
@@ -447,7 +438,7 @@ mod tests {
 
     #[test]
     fn split_ordinals_reserve_half_the_window_for_new_ioctls() {
-        let mut order = Order::new();
+        let mut order = Order::new().unwrap();
         for _ in 0..ORDER_SPLIT_LIMIT {
             assert!(order.assign_split().is_some());
         }
@@ -460,7 +451,7 @@ mod tests {
 
     #[test]
     fn single_engine_admission_wakes_nobody() {
-        let mut order = Order::new();
+        let mut order = Order::new().unwrap();
         for _ in 0..24 {
             let ordinal = order.assign().unwrap();
             assert!(order.admits(ordinal));
