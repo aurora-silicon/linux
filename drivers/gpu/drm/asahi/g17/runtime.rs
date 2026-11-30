@@ -2251,6 +2251,7 @@ impl Backend {
 /// The physical namespace bounds the batch independently of open logical queues.
 /// Collection failure leaves the engine's Active owner intact for a stopped retry.
 pub(super) struct DeferredBatch {
+    object_pool: Option<Arc<super::object::Pool>>,
     has_source_completions: bool,
     values: KVVec<super::completion::Deferred>,
     /// Exited owners detached from idle retained compute queues and the backing
@@ -2291,6 +2292,7 @@ impl DeferredBatch {
     /// No room at all: allocates nothing.
     fn empty() -> Self {
         Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::new(),
             bindings: KVVec::new(),
@@ -2301,7 +2303,8 @@ impl DeferredBatch {
     }
     /// Holds nothing: finished, or never used.
     fn is_idle(&self) -> bool {
-        !self.has_source_completions
+        self.object_pool.is_none()
+            && !self.has_source_completions
             && self.values.is_empty()
             && self.bindings.is_empty()
             && self.vacated.is_empty()
@@ -2315,6 +2318,7 @@ impl DeferredBatch {
             0
         };
         Ok(Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::with_capacity(capacity, GFP_KERNEL)?,
             bindings: KVVec::with_capacity(detached, GFP_KERNEL)?,
@@ -2440,6 +2444,9 @@ impl DeferredBatch {
         }
         for release in self.tvb.drain_all() {
             drop(release);
+        }
+        if let Some(pool) = self.object_pool.take() {
+            pool.reap_deferred(super::channel::control_witnessed());
         }
     }
 }
@@ -4345,6 +4352,7 @@ impl super::Firmware {
             freed |= busy && queue.channel_free();
             releasing |= queue.pool_release_pending();
         }
+        deferred.object_pool = Some(self.pool.clone());
         freed |= self.queues.observe_pool_releases(&self.init, deferred)? != 0;
         let shared = &self.primary.state.shared;
         // Edge notifications cover the transitions this driver makes; every

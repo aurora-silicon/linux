@@ -872,6 +872,8 @@ impl Pool {
             for (index, entry) in inner.returned[begin..begin + POOL_SLOTS].iter().enumerate() {
                 let Some(entry) = entry.as_ref().filter(|entry| {
                     !entry.poisoned
+                        && alloc.client.is_none()
+                        && entry.object.charge.is_none()
                         && entry.object.size() == size
                         && entry.prefix == prefix
                         && entry.cpu == cpu
@@ -942,7 +944,10 @@ impl Pool {
             result.defer = Some(self.clone());
             return Ok(result);
         }
-        if prefix == 0 {
+        // Converted mappings can retain firmware cache state until processor stop.
+        // Keep client pages uncached so a release witness suffices to unmap them
+        // and drop both their ledger charge and their physical memcg charge.
+        if prefix == 0 || alloc.client.is_some() {
             return Ok(result);
         }
         let (proof, mutated) = match result.mapping.as_ref() {
@@ -1016,6 +1021,8 @@ impl Pool {
                     order,
                     fence,
                 });
+                drop(inner);
+                self.reap_deferred(super::channel::control_witnessed());
                 return;
             }
         }
@@ -1086,7 +1093,18 @@ impl Pool {
     }
 
     /// Unmaps the deferred objects whose fence the firmware has met.
-    fn reap_deferred(&self, witnessed: u64) {
+    pub(super) fn reap_deferred(&self, witnessed: u64) {
+        loop {
+            let mut inner = self.inner.lock();
+            let Some(index) = inner.returned.iter().position(|slot| {
+                slot.as_ref().is_some_and(|entry| entry.object.charge.is_some() && entry.fence <= witnessed)
+            }) else { break };
+            let entry = inner.returned[index].take().unwrap();
+            inner.reserved[index / POOL_SLOTS] -= 1;
+            inner.bytes -= entry.object.size();
+            drop(inner);
+            drop(entry);
+        }
         loop {
             let entry = {
                 let mut inner = self.inner.lock();
