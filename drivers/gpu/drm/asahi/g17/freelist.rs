@@ -1242,6 +1242,14 @@ enum LeasePhase {
 /// firmware's effort idle hold.
 pub(crate) const LINGER_NS: u64 = 16_000_000;
 
+/// [`LINGER_NS`], or the `g17_free_list_linger_ms` diagnostic override when it is nonzero.
+pub(crate) fn linger_ns() -> u64 {
+    match crate::module_parameters::g17_free_list_linger_ms.value() {
+        0 => LINGER_NS,
+        ms => u64::from(ms) * 1_000_000,
+    }
+}
+
 /// References to one prepopulated owner: preparation and two engine commands
 /// per render. Published releases do not gate reacquisition; their consumption
 /// witnesses are carried into the successor.
