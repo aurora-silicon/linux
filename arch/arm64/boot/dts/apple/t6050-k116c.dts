@@ -24,6 +24,8 @@
 };
 
 #define T6050_K116C
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-k114-k116-atc0.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 /* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
 #include "t6050-soc-max.dtsi"
 #include "t6050-peripherals.dtsi"
