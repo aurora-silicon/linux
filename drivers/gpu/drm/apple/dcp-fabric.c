@@ -12,7 +12,9 @@
 #include <linux/phy/phy.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#include <linux/soc/apple/display.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/workqueue.h>
@@ -39,9 +41,6 @@ static bool tiled_split = true;
 module_param(tiled_split, bool, 0644);
 MODULE_PARM_DESC(tiled_split,
 		 "Drive both halves of a tiled Thunderbolt display (LG UltraFine 5K) on one pipeline, through its two DPTX ports (default: on)");
-
-static bool typec_follow_crtc = true;
-module_param(typec_follow_crtc, bool, 0444);
 
 /*
  * The hybrid pipeline (dcpext0: fixed HDMI PHY + Type-C routes) normally
@@ -89,8 +88,6 @@ static bool dcp_typec_hybrid_first(void)
 
 	return policy < 0 ? READ_ONCE(typec_hybrid_first_dt) : policy > 0;
 }
-MODULE_PARM_DESC(typec_follow_crtc,
-		 "Let direct DP-alt routes follow their selected CRTC (default: on)");
 
 /* J714s: how long a tunnel's last pipeline is held for its return, in running time */
 #define DCP_TB_STICKY_MS	20000
@@ -226,6 +223,17 @@ bool dcp_hdmi_port_attached(struct apple_dcp *dcp)
 	       gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
 }
 
+bool dcp_t8132_ext_m4_node(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t8132-dcpext") &&
+	       !apple_t8132_dcpext_v27_2(np);
+}
+
+bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
+{
+	return dcp_t8132_ext_m4_node(dcp->dev->of_node);
+}
+
 /*
  * A route of an adopted T8132 dcpext whose PHY has no DP alt mode: the
  * crossbar's DP PHY output has nothing behind it. The board marks the PHYs
@@ -234,15 +242,10 @@ bool dcp_hdmi_port_attached(struct apple_dcp *dcp)
  */
 static bool dcp_typec_route_no_dp_alt(const struct apple_dcp_typec_route *route)
 {
-	if (!of_device_is_compatible(route->dcp->dev->of_node, "apple,t8132-dcpext"))
+	if (!dcp_is_t8132_ext(route->dcp))
 		return false;
 	return IS_ERR_OR_NULL(route->phy) ||
 	       !of_property_read_bool(route->phy->dev.of_node, "apple,dp-alt-mode");
-}
-
-bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
-{
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcpext");
 }
 
 /*
@@ -360,7 +363,7 @@ bool dcp_typec_ordered_dual_stream(void)
  */
 bool dcp_typec_follows_crtc(struct apple_dcp *dcp)
 {
-	return typec_follow_crtc && dcp->nr_typec_routes &&
+	return dcp->nr_typec_routes &&
 	       !dcp->external && !dcp->external_native &&
 	       (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
 		dcp->fw_compat == DCP_FIRMWARE_V_13_5);
@@ -579,6 +582,7 @@ static int dcp_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 	return ret;
 }
 
+/* A desktop external processor on firmware 27: T6041's, or the J773g's T8132 one. */
 static bool dcp_t6041_ext_v27(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external;
@@ -652,6 +656,24 @@ static void dcp_typec_route_phy_off(struct apple_dcp_typec_route *route)
 	route->phy_powered = false;
 	phy_power_off(route->phy);
 	phy_exit(route->phy);
+}
+
+/*
+ * Give the active route's DP PHY back as a route deactivation does, with its link already
+ * down: the PHY is shut down to its boot state. The route, its crossbar selection and the
+ * cable stay; the next connect powers the PHY again through dcp_typec_phy_on(). Returns
+ * whether it was powered.
+ */
+bool dcp_typec_phy_release(struct apple_dcp *dcp)
+{
+	struct apple_dcp_typec_route *route;
+
+	guard(mutex)(&dcp->tb_lock);
+	route = READ_ONCE(dcp->active_typec_route);
+	if (!route || !route->phy_powered)
+		return false;
+	dcp_typec_route_phy_off(route);
+	return true;
 }
 
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
