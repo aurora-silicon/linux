@@ -60,6 +60,18 @@
 };
 
 /*
+ * The shared T6050 inventory sits in die 0's soc node on this board (the unit-less /soc
+ * is not created here), so die 0's bus also needs the die's second MMIO window, which
+ * holds the media, JPEG and encoder blocks. Its physical base and size are those of ADT
+ * /arm-io ranges[1], mapped 1:1 like the first window. Without it their reg does not
+ * translate.
+ */
+&die0 {
+	ranges = <0x2 0x0 0x2 0x0 0x4 0x0>,
+		 <0x22 0x20000000 0x22 0x20000000 0x1 0xe0000000>;
+};
+
+/*
  * PCIe port 0: the N1 (Wi-Fi and Bluetooth), the only GP port this board uses besides the SD
  * reader on port 1 (not yet described). The boot loader trains the link after the SMC releases
  * the N1's reset and keeps power, clocks, the PHY and PERST; Linux owns the routing, MSI and
