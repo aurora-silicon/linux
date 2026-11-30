@@ -129,3 +129,7 @@
 &apciec3_piodma {
 	status = "disabled";
 };
+
+&sleep {
+	status = "okay";
+};
