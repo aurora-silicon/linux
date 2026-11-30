@@ -32,6 +32,10 @@
 };
 
 &smc {
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
+	apple,sleep-pmvc = <0x101>;
+
 	smc_gpio_low: gpio-low {
 		compatible = "apple,smc-low-gpio";
 		gpio-controller;
@@ -109,7 +113,6 @@
 	sd_card_control: card-control@20 {
 		compatible = "apple,t6041-sd-card-control", "apple,sd-card-control";
 		reg = <0x20>;
-		status = "disabled";
 	};
 };
 
@@ -117,7 +120,6 @@
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6041-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
-		status = "disabled";
 	};
 };
 
@@ -181,25 +183,22 @@
 	retimer@18 {
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x18>;
-		status = "disabled";
 	};
 	retimer@19 {
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x19>;
-		status = "disabled";
 	};
 	retimer@1a {
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x1a>;
-		status = "disabled";
 	};
 };
 
 /*
  * USB4/Thunderbolt on all three Type-C ports: typec0 (left back, ACIO0),
  * typec1 (left front, ACIO1) and typec2 (right, ACIO2). The loader hands
- * each router its router, adapter and NHI tuning and its DROM over. No PCIe
- * tunnels yet: host-to-host (XDomain, thunderbolt-net) and USB4 links only.
+ * each router its router, adapter and NHI tuning and its DROM over. Each
+ * router carries its PCIe-C tunnel (t6040-pciec.dtsi).
  */
 &pmgr_cio {
 	status = "okay";
@@ -226,7 +225,6 @@
 };
 
 &usb4_0_acio {
-	/delete-property/ apple,pcie-tunnel;
 	status = "okay";
 };
 
@@ -262,7 +260,6 @@
 };
 
 &usb4_1_acio {
-	/delete-property/ apple,pcie-tunnel;
 	status = "okay";
 };
 
@@ -298,7 +295,6 @@
 };
 
 &usb4_2_acio {
-	/delete-property/ apple,pcie-tunnel;
 	status = "okay";
 };
 
@@ -347,4 +343,13 @@
 
 &ps_uart0 {
 	status = "okay";
+};
+
+&t6040_sleep {
+	status = "okay";
+};
+
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
 };
