@@ -22,7 +22,7 @@ use crate::g17::{
     freelist::RenderPool,
     fw::{
         channels::WorkSlot,
-        kick::{KickDependency, KickTimestamp, McacheTable, RenderRegistration},
+        kick::{KickDependency, KickTimestamp, RenderRegistration},
         queue::DataMaster,
         render as abi,
     },
@@ -152,7 +152,6 @@ pub(crate) trait Host {
 struct Prepared {
     packet: Arc<Packet>,
     ordinal: u64,
-    mcache: Option<McacheTable>,
     /// M5 kick register arrays and header flags, encoded with the commands.
     register_arrays: Option<[[Option<crate::g17::fw::kick::RegisterArrayBinding>; 4]; 2]>,
     kick_flags: Option<crate::g17::fw::kick::StageKickFlags>,
@@ -527,7 +526,6 @@ impl Pair {
         }
         let Validated::Render {
             pass,
-            attachments,
             ray_query,
             resources: programs,
             plan,
@@ -638,11 +636,6 @@ impl Pair {
             deflake: deflake_layout,
         };
         self.memory.graph.claim(ordinal)?;
-        // Without an MCache table kick-entry bit 58 stays clear.
-        let attachments = match self.variant.mcache {
-            true => attachments[1].as_slice(),
-            false => &[][..],
-        };
         let result = if self.memory.graph.is_m5() {
             self.memory
                 .write_m5_commands(
@@ -651,13 +644,11 @@ impl Pair {
                     programs.as_ref().and(*plan),
                     programs.as_ref().map_or(0, |p| p.mesh_class()),
                 )
-                .map(|(arrays, flags)| (None, Some(arrays), Some(flags)))
+                .map(|(arrays, flags)| (Some(arrays), Some(flags)))
         } else {
-            self.memory
-                .write_descriptors(&args, attachments, packet.context.id().try_into()?)
-                .map(|mcache| (mcache, None, None))
+            self.memory.write_descriptors(&args).map(|()| (None, None))
         };
-        let (mcache, register_arrays, kick_flags) = match result {
+        let (register_arrays, kick_flags) = match result {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.memory.graph.release(ordinal)?;
@@ -671,7 +662,6 @@ impl Pair {
         self.prepared = Some(Prepared {
             packet: packet.clone(),
             ordinal,
-            mcache,
             register_arrays,
             kick_flags,
         });
@@ -745,11 +735,13 @@ impl CrossPairOrder {
     }
 
     /// The dependency a tiling kick of the pair `qids` gets from the recorded fragment kick `last`:
-    /// none without one, nor, for the task-stage order, when it is the pair's own, because a pair's
-    /// tiling ring already runs its own kicks in order.
+    /// none without one, nor when it is the pair's own previous fragment kick (`qids[1]`), because
+    /// a pair's tiling ring already runs its own kicks in order in the same VM slot, while another
+    /// pair's fragment kick still orders cross-context tiling behind it.
     fn dependency(self, last: u64, qids: [u8; 2]) -> Option<KickDependency> {
-        let last = KickDependency::from_word(last).filter(|d| d.word() != 0 && d.qid() != qids[0])?;
-        (self != Self::TaskAfterTask || last.qid() != qids[1]).then_some(last)
+        let _ = self;
+        KickDependency::from_word(last)
+            .filter(|d| d.word() != 0 && d.qid() != qids[0] && d.qid() != qids[1])
     }
 }
 
@@ -860,7 +852,7 @@ impl Pair {
             },
         };
         use core::sync::atomic::{fence, Ordering};
-        let (epoch, mcache, policy) = self.publication_preflight(&packet, host)?;
+        let (epoch, policy) = self.publication_preflight(&packet, host)?;
         let m5 = self.memory.graph.is_m5();
         let context_id = packet.context.id();
         let qos_slot = packet.context.qos_id();
@@ -1072,10 +1064,12 @@ impl Pair {
         // themselves: eight clients' task-stage renders run at once started tiling, consumed
         // their kicks and never ended, and none of them was ever stamped.
         let order = CrossPairOrder::of(j813);
+        let mut cross_pair_slot = None;
         if let Some(source) = order.source(task) {
             let last = order.dependency(source.load(core::sync::atomic::Ordering::Acquire), qids);
             if let Some(last) = last {
                 if barriers.tiling_count < barriers.tiling.len() {
+                    cross_pair_slot = Some(barriers.tiling_count);
                     barriers.tiling[barriers.tiling_count] = last;
                     barriers.tiling_types[barriers.tiling_count] = 2;
                     barriers.tiling_count += 1;
@@ -1096,6 +1090,16 @@ impl Pair {
             .copy_from_slice(&barriers.fragment_types[..barriers.fragment_count + 1]);
         fragment_types[barriers.fragment_count + 1] = 1;
         let fragment_typed = barriers.fragment_count + 1 + usize::from(ancestor.is_some());
+        if m5 && j813 {
+            // The J813 forms' firmware cross waits (Board::firmware_cross_waits): every TA and 3D
+            // dependency, explicit or the self-parent, takes the completion class (1), as macOS
+            // 27.0's own J813/J815 kicks do. The cross-client CrossPairOrder TA wait keeps class 2.
+            barriers.tiling_types[..=barriers.tiling_count].fill(1);
+            if let Some(slot) = cross_pair_slot {
+                barriers.tiling_types[slot] = 2;
+            }
+            fragment_types[..fragment_typed].fill(1);
+        }
         let barrier_types = [
             &barriers.tiling_types[..barriers.tiling_count + 1],
             &fragment_types[..fragment_typed],
@@ -1106,7 +1110,7 @@ impl Pair {
             (None, None) if !m5 => None,
             _ => return Err(EIO),
         };
-        let args = |stage: usize, barriers, arrays, mcache| KickArgs {
+        let args = |stage: usize, barriers, arrays| KickArgs {
             qid: qids[stage],
             timestamp: kicks[stage],
             parent: parents[stage],
@@ -1123,7 +1127,16 @@ impl Pair {
                     abi::FRAGMENT_QOS_CLASS
                 },
             },
-            mcache,
+            // Render kicks name no MCache table, so kick-entry bit 58 stays
+            // clear. The fragment attachments still order overlapping renders
+            // through their footprints (`Job::footprint`). On the A18 Pro,
+            // naming a pass's attachments made a 2048x2048 RGBA8 upload
+            // rewritten back to back cost 335 us per pass instead of 237 us,
+            // about 6 us per named MiB, while render rows that blend, resolve
+            // or sample their targets did not move. Compute kicks keep naming
+            // their write ranges (`ComputeDescriptor::write_mcache`), which
+            // speeds up fills.
+            mcache: None,
             // Common 26A428 and the host-only form use an empty tiling event mask.
             event_mask: if m5 && stage == 0 && !j813 && !host_only_render_kicks {
                 [0, 0, 0, 1u64 << 62]
@@ -1149,7 +1162,6 @@ impl Pair {
                     self.variant.programs,
                 )?,
             },
-            None,
         );
         let fragment_args = args(
             1,
@@ -1162,7 +1174,6 @@ impl Pair {
                     self.variant.programs,
                 )?,
             },
-            mcache,
         );
         let registration = if m5 {
             Registration::M5(crate::g17::fw::m5::queue::HardwareSubmission::new(
@@ -1256,6 +1267,7 @@ impl Pair {
         let flist_submission = self.free_list.prepare_submission(2)?;
         let pm_submission = memory.manager.prepare_submission()?;
         let published = host.next_publication()?;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 published,
@@ -1498,13 +1510,12 @@ impl Pair {
     /// Everything that must hold before a publication changes any state: no alias work
     /// pending, a healthy device epoch, room in the active ring, this slot's packet, the
     /// prepared descriptors for this ordinal, a clean completion status and a registration
-    /// class the pair can still take. Returns the epoch, the prepared memory-cache setting
-    /// and the owner's policy.
+    /// class the pair can still take. Returns the epoch and the owner's policy.
     fn publication_preflight(
         &self,
         packet: &Arc<Packet>,
         host: &mut impl Host,
-    ) -> Result<(u64, Option<McacheTable>, crate::g17::fw::queue::Policy)> {
+    ) -> Result<(u64, crate::g17::fw::queue::Policy)> {
         if self.pending_aliases.is_some() || self.kick_aliases.is_some() {
             return Err(EBUSY);
         }
@@ -1537,7 +1548,7 @@ impl Pair {
         {
             return Err(EIO);
         }
-        Ok((epoch, prepared.mcache, policy))
+        Ok((epoch, policy))
     }
 
     /// Records a failed publication on the retained active entry: the terminal status
@@ -2305,7 +2316,7 @@ impl Pair {
             front.qos_completed = true;
             front.flist_completed = true;
         }
-        crate::g17::recovery::note_retired();
+        crate::g17::recovery::note_retired(front.published);
         crate::g17::trace::complete(
             crate::g17::trace::RENDER,
             qids[1],
@@ -3263,8 +3274,31 @@ impl Pair {
                 .ok_or(EOVERFLOW)? = *dependency;
             dependencies.render_count += 1;
         }
-        if dependencies.render_count != 0
-            && matches!(&packet.command, Validated::Render { pass, .. } if pass.fragment_barriers)
+        let staged =
+            matches!(&packet.command, Validated::Render { pass, .. } if pass.stage_prefixes);
+        if staged {
+            let mut render_tiling = crate::g17::dependency::Frontier::new();
+            self.collect_dependencies(
+                owner,
+                packet.completion.status(),
+                packet.order.tiling_wait_through[0],
+                &mut render_tiling,
+                false,
+            )?;
+            for dependency in render_tiling.as_slice() {
+                *dependencies
+                    .render_tiling
+                    .get_mut(dependencies.render_tiling_count)
+                    .ok_or(EOVERFLOW)? = *dependency;
+                dependencies.render_tiling_count += 1;
+            }
+        }
+        if staged
+            || (dependencies.render_count != 0
+                && matches!(
+                    &packet.command,
+                    Validated::Render { pass, .. } if pass.fragment_barriers
+                ))
         {
             let mut tiling = crate::g17::dependency::Frontier::new();
             self.collect_tiling_dependencies(
@@ -3610,8 +3644,10 @@ mod cross_pair_order_tests {
         // Its own pair's previous fragment kick: the tiling ring already orders it.
         assert!(order.dependency(word(5), [4, 5]).is_none());
         assert!(order.dependency(0, [4, 5]).is_none());
-        // The J813 order keeps its own pair's kick, as before.
-        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).map(|d| d.word()) == Some(word(5)));
+        // The J813 order also waits only for another pair's fragment kick, skipping its own pair
+        // so same-context TA/3D can pipeline while preserving cross-context isolation.
+        assert!(CrossPairOrder::All.dependency(word(9), [4, 5]).map(|d| d.word()) == Some(word(9)));
+        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).is_none());
     }
 }
 

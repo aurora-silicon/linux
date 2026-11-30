@@ -5,7 +5,7 @@
 //! These fences can complete out of order, so each has an independent timeline.
 //! Signalling belongs outside the device lock, after timestamp and VM-status writes.
 
-use super::context::WorkStateLease;
+use super::context::{Context, WorkStateLease};
 use crate::file::SyncItem;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel::{
@@ -20,13 +20,17 @@ use kernel::{
 pub(crate) struct CompletionFence;
 
 unsafe extern "C" {
-    fn asahi_g17_signal_fence(fence: *mut bindings::dma_fence);
+    fn asahi_g17_finish_fence(fence: *mut bindings::dma_fence, error: i32, scoped: bool) -> bool;
 }
 
-fn signal_exported(fence: &dyn RawDmaFence) {
+/// Sets `error` (if non-zero) and signals `fence` in one step under the fence's lock, unless it
+/// has already signalled: its waiters saw that result, and `dma_fence_set_error()` must neither
+/// follow nor race a signal. A scoped output drains the queue scopes it completes. Returns
+/// whether this call signalled the fence.
+fn finish_exported(fence: &dyn RawDmaFence, error: i32, scoped: bool) -> bool {
     // SAFETY: The borrowed fence remains owned throughout synchronous signaling.
     // Ready completion scopes are drained iteratively after its lock is released.
-    unsafe { asahi_g17_signal_fence(fence.raw()) };
+    unsafe { asahi_g17_finish_fence(fence.raw(), error, scoped) }
 }
 
 #[vtable]
@@ -270,8 +274,19 @@ impl Submission {
     fn encode_epoch(epoch: u64) -> u64 {
         epoch.wrapping_add(1)
     }
+    fn new(context: Arc<Context>, firmware_source: bool) -> Result<Arc<Self>> {
+        let work = Arc::new(WorkStateLease::deferred(context)?, GFP_KERNEL)?;
+        Self::with_work(Some(work), firmware_source)
+    }
     fn with_work(work: Option<Arc<WorkStateLease>>, firmware_source: bool) -> Result<Arc<Self>> {
         let vm_status = work.as_ref().map(|work| work.status().clone());
+        Self::with_work_and_status(work, vm_status, firmware_source)
+    }
+    fn with_work_and_status(
+        work: Option<Arc<WorkStateLease>>,
+        vm_status: Option<Arc<super::status::VmStatus>>,
+        firmware_source: bool,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 state <- new_mutex!(
@@ -385,20 +400,71 @@ impl Submission {
         }
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             let error = self.error.load(Ordering::Acquire);
-            if error != 0 {
-                fence.set_error(Error::from_errno(error));
-            } else {
+            if error == 0 {
                 self.release_state();
             }
             super::trace::output(fence, error);
-            if fence.scoped {
-                signal_exported(fence);
-            } else {
-                fence.signal();
-            }
+            // An early completion path may already have signalled the fence: its waiters keep
+            // the result they saw, even when this member was cancelled afterwards.
+            finish_exported(fence, error, fence.scoped);
             unwaited(&fence.waited);
             compute_unwaited(&fence.compute_waited);
         }
+    }
+}
+
+#[pin_data]
+pub(crate) struct ChunkWork {
+    #[pin]
+    work: Mutex<Option<Arc<WorkStateLease>>>,
+    remaining: AtomicU32,
+    owners: AtomicU32,
+    error: AtomicBool,
+}
+impl ChunkWork {
+    pub(crate) fn new(work: Arc<WorkStateLease>) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                work <- new_mutex!(Some(work), "G17 chunk work state"),
+                // Initial enqueue guard matching Submission's lifecycle so an
+                // early-retiring or dropped member cannot release the work
+                // state before later commands in the same chunk attach.
+                remaining: AtomicU32::new(1),
+                owners: AtomicU32::new(1),
+                error: AtomicBool::new(false),
+            }),
+            GFP_KERNEL,
+        )
+    }
+    fn attach(&self) {
+        self.remaining.fetch_add(1, Ordering::Relaxed);
+        self.owners.fetch_add(1, Ordering::Relaxed);
+    }
+    fn work_state(&self) -> Result<Arc<WorkStateLease>> {
+        self.work.lock().clone().ok_or(ECANCELED)
+    }
+    fn release(&self) {
+        let old = self.work.lock().take();
+        drop(old);
+    }
+    fn member_done(&self, result: Result) {
+        if result.is_err() {
+            self.error.store(true, Ordering::Release);
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.error.load(Ordering::Acquire)
+        {
+            self.release();
+        }
+    }
+    fn owner_done(&self) {
+        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.release();
+        }
+    }
+    pub(crate) fn finish_enqueue(&self, result: Result) {
+        self.member_done(result);
+        self.owner_done();
     }
 }
 
@@ -416,10 +482,18 @@ impl Aggregate {
         Fence::from_fence(&self.0)
     }
     pub(crate) fn member(&self) -> Member {
+        self.member_inner(None)
+    }
+    pub(crate) fn member_with_work(&self, work: Arc<ChunkWork>) -> Member {
+        work.attach();
+        self.member_inner(Some(work))
+    }
+    fn member_inner(&self, work: Option<Arc<ChunkWork>>) -> Member {
         self.source().remaining.fetch_add(1, Ordering::Relaxed);
         self.source().owners.fetch_add(1, Ordering::Relaxed);
         Member {
             aggregate: self.clone(),
+            work,
             complete: AtomicBool::new(false),
         }
     }
@@ -445,6 +519,7 @@ impl Aggregate {
 
 pub(crate) struct Member {
     aggregate: Aggregate,
+    work: Option<Arc<ChunkWork>>,
     complete: AtomicBool,
 }
 impl Member {
@@ -452,6 +527,9 @@ impl Member {
         self.aggregate.source().firmware_source
     }
     pub(crate) fn work_state(&self) -> Result<Arc<WorkStateLease>> {
+        if let Some(work) = &self.work {
+            return work.work_state();
+        }
         self.aggregate
             .source()
             .state
@@ -487,6 +565,9 @@ impl Member {
     }
     pub(crate) fn complete(&self, result: Result) {
         if !self.complete.swap(true, Ordering::AcqRel) {
+            if let Some(work) = &self.work {
+                work.member_done(result);
+            }
             self.aggregate
                 .source()
                 .member_done(&self.aggregate.0, result);
@@ -678,7 +759,7 @@ mod tests {
         let mut restart_syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
         restart_syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
         let mut restart_outputs = Outputs::new(&contexts, restart_syncs, 0, &allocation_failure)?;
-        let aggregate = restart_outputs.publish_with(None, false, false)?;
+        let aggregate = restart_outputs.publish_source(Submission::with_work(None, false)?, false)?;
         let member = aggregate.member();
         let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
         assert_eq!(super::super::job::fence_status(&point2), 0);
@@ -711,6 +792,9 @@ mod tests {
 impl Drop for Member {
     fn drop(&mut self) {
         self.complete(Err(ECANCELED));
+        if let Some(work) = &self.work {
+            work.owner_done();
+        }
         self.aggregate.source().owner_done();
     }
 }
@@ -730,6 +814,7 @@ pub(crate) struct Outputs {
     syncs: KVVec<SyncItem>,
     input_count: usize,
     submission: Option<Aggregate>,
+    chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
 }
@@ -760,6 +845,7 @@ impl Outputs {
             syncs,
             input_count,
             submission: None,
+            chunks: KVec::new(),
             result: Err(ECANCELED),
             cumulative,
         })
@@ -779,19 +865,24 @@ impl Outputs {
     }
     pub(crate) fn publish(
         &mut self,
-        work: Arc<WorkStateLease>,
+        context: Arc<Context>,
         firmware_source: bool,
         compute_only: bool,
     ) -> Result<Aggregate> {
-        self.publish_with(Some(work), firmware_source, compute_only)
+        let source = Submission::new(context, firmware_source)?;
+        self.publish_source(source, compute_only)
     }
-    fn publish_with(
+    pub(crate) fn publish_with_status(
         &mut self,
-        work: Option<Arc<WorkStateLease>>,
-        firmware_source: bool,
+        vm_status: Arc<super::status::VmStatus>,
+        chunks: KVec<Arc<ChunkWork>>,
         compute_only: bool,
     ) -> Result<Aggregate> {
-        let source = Submission::with_work(work, firmware_source)?;
+        self.chunks = chunks;
+        let source = Submission::with_work_and_status(None, Some(vm_status), false)?;
+        self.publish_source(source, compute_only)
+    }
+    fn publish_source(&mut self, source: Arc<Submission>, compute_only: bool) -> Result<Aggregate> {
         let mut fence = self.fallback.take().ok_or(EINVAL)?;
         fence.source = Some(source);
         fence.scoped = self.cumulative.is_some();
@@ -812,6 +903,9 @@ impl Outputs {
 }
 impl Drop for Outputs {
     fn drop(&mut self) {
+        for chunk in &self.chunks {
+            chunk.finish_enqueue(self.result);
+        }
         if let Some(submission) = self.submission.take() {
             if let Some(bundle) = &mut self.cumulative {
                 bundle.fail(&submission.fence());
