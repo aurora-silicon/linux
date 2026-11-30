@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Run production inherited PMGR admission against host register mocks."""
+"""Run production PMGR probe admission (inherited and boot-loader state) against host register mocks."""
 import os
 from pathlib import Path
 import re
@@ -62,6 +62,7 @@ typedef uint32_t u32;
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
 #define dev_err_probe(dev,err,...) (err)
 #define usleep_range(...) ((void)0)
@@ -253,11 +254,21 @@ int main(void)
     assert(!map.reads && !map.writes);
     free(driver_data); driver_data=NULL;
     puts("ok 4 - contradictory policy fails before MMIO; firmware policy remains unchanged");
+    struct device_node plain={ .name="power-controller@428", .status=true };
+    /* Settled clock gated (target and actual 4, not busy): gated once at probe. */
+    assert(!probe(&plain,0x44,0) && map.writes==1 && initialized_off);
+    /* On its way on, already gated, or mid-transition: left alone. */
+    const u32 untouched[]={0x4f,0x00,0x40,0x04,0x44|APPLE_PMGR_BUSY};
+    for(unsigned i=0;i<sizeof(untouched)/sizeof(*untouched);i++) {
+        assert(!probe(&plain,untouched[i],0) && !map.writes && initialized_off);
+    }
+    free(driver_data); driver_data=NULL;
+    puts("ok 5 - only a domain settled clock gated is power gated at probe");
     return 0;
 }
 '''
     program = preamble + definitions + fake_set + "\n".join(function(source,n) for n in names) + tests
-    print("TAP version 13\n1..5", flush=True)
+    print("TAP version 13\n1..6", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="apple-pmgr-inherited-") as temporary:
         tmp=Path(temporary)
@@ -280,7 +291,7 @@ int main(void)
             result = subprocess.run([str(tmp/"test")],capture_output=True)
             if result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-        print("ok 5 - unchecked admission and unowned reset negative controls are rejected")
+        print("ok 6 - unchecked admission and unowned reset negative controls are rejected")
     return 0
 
 
