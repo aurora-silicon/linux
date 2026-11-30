@@ -3257,6 +3257,55 @@ int apple_pmp_report_set_request(const struct device_node *report_np, unsigned i
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_set_request);
 
+/**
+ * apple_pmp_report_sleep_request() - set or clear a request bit for a sleep, interrupts off
+ * @report_np: the report's node
+ * @id: the request bit
+ * @enable: set it, or clear it
+ * @timeout_us: how long to wait for the acknowledge to follow
+ * @was: if not NULL, whether the bit was requested before
+ *
+ * For a sleep profile, at its own steps with interrupts off: the bit is written whoever owns
+ * it, the T600x AGX vote's bit 9 included, under the report's lock. The books (@shadow) are
+ * left alone, so the owners' requests are what the report hands the PMP again after the
+ * sleep; the profile itself puts back a bit it cleared when a sleep is given up. The
+ * acknowledge is polled in 10 us steps whatever the report says of the PMP: one that does not
+ * answer within @timeout_us fails, and the sleep is not entered over it.
+ *
+ * Return: 0, -ENODEV with no report bound to @report_np, -EINVAL for an @id over 63,
+ * -ETIMEDOUT when the bit was written and the acknowledge did not follow.
+ */
+int apple_pmp_report_sleep_request(const struct device_node *report_np, unsigned int id,
+				   bool enable, unsigned int timeout_us, bool *was)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	int ret = -ENODEV;
+	u64 bit, val;
+
+	if (id > 63)
+		return -EINVAL;
+	bit = BIT_ULL(id);
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		if (rep->dev->of_node != report_np)
+			continue;
+		spin_lock_irqsave(&rep->lock, flags);
+		val = readq(rep->base + rep->offsets->tgt_read);
+		if (was)
+			*was = val & bit;
+		writeq(enable ? val | bit : val & ~bit, rep->base + rep->offsets->tgt_write);
+		spin_unlock_irqrestore(&rep->lock, flags);
+		ret = readq_poll_timeout_atomic(rep->base + rep->offsets->actual, val,
+						!!(val & bit) == enable, 10, timeout_us);
+		break;
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_sleep_request);
+
 static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, bool enable)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
