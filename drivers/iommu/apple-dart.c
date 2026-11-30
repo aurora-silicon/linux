@@ -7674,13 +7674,22 @@ static void apple_dart_sleep_write_kept(struct apple_dart *dart,
 				  list->pairs[2 * i]);
 }
 
+/*
+ * The TLB command engine's busy flag. The T8020 layout (T8020 and T6000, such as the T6000
+ * SEP's DART) has it in STREAM_COMMAND; its register at the T8110 TLB_CMD offset is REMAP.
+ */
 static void apple_dart_sleep_wait_tlb(struct apple_dart *dart)
 {
+	u32 reg = DART_T8110_TLB_CMD, busy = DART_T8110_TLB_CMD_BUSY;
+	u32 timeout = DART_T8110_FLUSH_BUSY_TIMEOUT;
 	u32 status;
 
-	if (readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
-				      !(status & DART_T8110_TLB_CMD_BUSY), 1,
-				      DART_T8110_FLUSH_BUSY_TIMEOUT))
+	if (dart->hw->type != DART_T8110) {
+		reg = DART_T8020_STREAM_COMMAND;
+		busy = DART_T8020_STREAM_COMMAND_BUSY;
+		timeout = DART_STREAM_COMMAND_BUSY_TIMEOUT;
+	}
+	if (readl_poll_timeout_atomic(dart->regs + reg, status, !(status & busy), 1, timeout))
 		dev_err(dart->dev, "TLB command still busy around a sleep: %#x\n", status);
 }
 
