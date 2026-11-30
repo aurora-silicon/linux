@@ -737,7 +737,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
         }
         let result = super::fence::submit_result(outputs.published(), result);
-        let output_fence = outputs.output_fence();
+        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+            None
+        } else {
+            outputs.output_fence()
+        };
         super::trace::submit(
             2,
             id,
