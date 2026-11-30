@@ -28,6 +28,8 @@ select:
           - apple,t6041-dpaudio
           - apple,t6050-dpaudio
           - apple,t8140-dpaudio
+          - apple,t8142-dpaudio
+          - apple,t8152-dpaudio
   required:
     - compatible
 
@@ -39,6 +41,8 @@ properties:
           - apple,t6041-dpaudio
           - apple,t6050-dpaudio
           - apple,t8140-dpaudio
+          - apple,t8142-dpaudio
+          - apple,t8152-dpaudio
       - const: apple,dpaudio
 
   dmas:
@@ -63,7 +67,18 @@ required:
   - compatible
   - dmas
   - dma-names
-  - power-domains
   - ports
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6050-dpaudio
+    then:
+      description: The DCP service owns the power lifecycle on T6050.
+    else:
+      required:
+        - power-domains
 
 additionalProperties: false
