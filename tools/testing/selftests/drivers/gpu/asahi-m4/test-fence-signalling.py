@@ -888,10 +888,402 @@ with tempfile.TemporaryDirectory(prefix='m4-c-sync-input-') as directory:
         if result.returncode:
             raise SystemExit(result.returncode)
 
+# Compile the production g17/sync_scope.c unchanged against a single-CPU dma_fence, llist,
+# per-CPU and irq_work model, and run the real asahi_g17_barrier_create() callback path:
+# children already signalled at registration, the last child signalled inside the
+# asahi_g17_signal_fence() drain or by a foreign signaler (irq_work fallback), negative child
+# status, nesting in one drain and the SCOPE_ATOMIC_BATCH hand-off. Every case checks one
+# barrier completion, balanced child references and the barrier's release.
+sync_scope_c = root / 'drivers/gpu/drm/asahi/g17/sync_scope.c'
+barrier_harness = r"""
+#include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint64_t u64;
+typedef int64_t ktime_t;
+#define GFP_KERNEL 0
+#define GFP_ATOMIC 0
+#define __GFP_NOWARN 0
+#define ENOENT 2
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define rcu_access_pointer(p) (p)
+#define struct_size(p, member, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->member[0]))
+#define kzalloc(size, flags) calloc(1, (size))
+#define kzalloc_obj(x) calloc(1, sizeof(x))
+#define kmalloc_array(n, size, flags) calloc((n), (size))
+#define kfree(p) free(p)
+#define cmpxchg(ptr, old, new) __sync_val_compare_and_swap((ptr), (old), (new))
+
+/* One CPU. Tracks the preempt/irq state the production code relies on. */
+static int preempt_depth, irqs_off;
+#define preempt_disable() (++preempt_depth)
+#define preempt_enable() (assert(preempt_depth > 0), --preempt_depth)
+#define local_irq_save(f) ((f) = 0, ++irqs_off)
+#define local_irq_restore(f) ((void)(f), --irqs_off)
+#define DEFINE_PER_CPU(type, name) type name
+#define __this_cpu_read(x) (x)
+#define __this_cpu_write(x, v) ((x) = (v))
+
+typedef struct { int counter; } atomic_t;
+#define atomic_set(a, v) ((a)->counter = (v))
+#define atomic_read_acquire(a) ((a)->counter)
+#define atomic_dec_and_test(a) (--(a)->counter == 0)
+#define atomic_xchg(a, v) __sync_lock_test_and_set(&(a)->counter, (v))
+
+struct llist_node { struct llist_node *next; };
+struct llist_head { struct llist_node *first; };
+#define LLIST_HEAD_INIT(name) { NULL }
+static bool llist_add(struct llist_node *node, struct llist_head *head)
+{
+	node->next = head->first;
+	head->first = node;
+	return !node->next;
+}
+static struct llist_node *llist_del_all(struct llist_head *head)
+{
+	struct llist_node *first = head->first;
+	head->first = NULL;
+	return first;
+}
+#define llist_for_each_safe(pos, n, node) \
+	for ((pos) = (node); (pos) && ((n) = (pos)->next, true); (pos) = (n))
+
+struct irq_work { void (*func)(struct irq_work *); bool queued; };
+static struct irq_work *irq_queue[256];
+static unsigned int irq_queued, irq_queued_total;
+#define init_irq_work(w, f) ((w)->func = (f), (w)->queued = false)
+static bool irq_work_queue(struct irq_work *work)
+{
+	assert(!work->queued);
+	assert(irq_queued < ARRAY_SIZE(irq_queue));
+	work->queued = true;
+	irq_queue[irq_queued++] = work;
+	++irq_queued_total;
+	return true;
+}
+static void run_irq_work(void)
+{
+	while (irq_queued) {
+		struct irq_work *work = irq_queue[0];
+		memmove(irq_queue, irq_queue + 1, --irq_queued * sizeof(*irq_queue));
+		work->queued = false;
+		assert(!preempt_depth && !irqs_off);
+		work->func(work);
+	}
+}
+
+#define DMA_FENCE_FLAG_SIGNALED_BIT 0
+#define test_bit(bit, addr) ((*(addr) >> (bit)) & 1)
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+
+struct dma_fence;
+struct dma_fence_cb;
+typedef void (*dma_fence_func_t)(struct dma_fence *, struct dma_fence_cb *);
+struct dma_fence_cb { struct dma_fence_cb *next; dma_fence_func_t func; };
+struct dma_fence_ops {
+	const char *(*get_driver_name)(struct dma_fence *);
+	const char *(*get_timeline_name)(struct dma_fence *);
+	bool (*enable_signaling)(struct dma_fence *);
+	bool (*signaled)(struct dma_fence *);
+	void (*release)(struct dma_fence *);
+	void (*set_deadline)(struct dma_fence *, ktime_t);
+};
+struct dma_fence {
+	const struct dma_fence_ops *ops;
+	u64 context, seqno;
+	unsigned long flags;
+	int error;
+	int refcount;
+	int inline_lock;
+	unsigned int signals;
+	struct dma_fence_cb *callbacks;
+};
+
+static u64 next_context = 1000;
+static unsigned int released, deadlines;
+static struct dma_fence stub = { .flags = 1, .refcount = 1 };
+
+static u64 dma_fence_context_alloc(unsigned int n) { u64 c = next_context; next_context += n; return c; }
+static void dma_fence_init64(struct dma_fence *f, const struct dma_fence_ops *ops, void *lock,
+			     u64 context, u64 seqno)
+{
+	(void)lock;
+	memset(f, 0, sizeof(*f));
+	f->ops = ops;
+	f->context = context;
+	f->seqno = seqno;
+	f->refcount = 1;
+}
+static struct dma_fence *dma_fence_get(struct dma_fence *f)
+{
+	if (f) {
+		assert(f->refcount > 0);
+		++f->refcount;
+	}
+	return f;
+}
+static void dma_fence_put(struct dma_fence *f)
+{
+	if (!f)
+		return;
+	assert(f->refcount > 0);
+	if (--f->refcount)
+		return;
+	assert(f->ops && f->ops->release);
+	f->ops->release(f);
+}
+static void dma_fence_free(struct dma_fence *f) { ++released; free(f); }
+static bool dma_fence_test_signaled_flag(struct dma_fence *f) { return f->flags & 1; }
+static int dma_fence_signal(struct dma_fence *f)
+{
+	struct dma_fence_cb *cb, *next;
+
+	/* The production code must never signal a fence twice. */
+	assert(!(f->flags & 1));
+	assert(f->refcount > 0);
+	f->flags |= 1;
+	++f->signals;
+	if (f->error == 1)
+		f->error = 0;
+	cb = f->callbacks;
+	f->callbacks = NULL;
+	for (; cb; cb = next) {
+		next = cb->next;
+		cb->func(f, cb);
+	}
+	return 0;
+}
+static bool dma_fence_is_signaled(struct dma_fence *f)
+{
+	if (f->flags & 1)
+		return true;
+	if (f->ops && f->ops->signaled && f->ops->signaled(f)) {
+		dma_fence_signal(f);
+		return true;
+	}
+	return false;
+}
+static int dma_fence_get_status(struct dma_fence *f)
+{
+	if (!dma_fence_is_signaled(f))
+		return 0;
+	return f->error < 0 ? f->error : 1;
+}
+static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb, dma_fence_func_t func)
+{
+	if (f->flags & 1)
+		return -ENOENT;
+	cb->func = func;
+	cb->next = f->callbacks;
+	f->callbacks = cb;
+	return 0;
+}
+static void dma_fence_set_deadline(struct dma_fence *f, ktime_t deadline) { (void)f; (void)deadline; ++deadlines; }
+static struct dma_fence *dma_fence_get_stub(void) { return dma_fence_get(&stub); }
+static struct dma_fence *dma_fence_unwrap_merge(struct dma_fence *f) { return dma_fence_get(f); }
+static struct dma_fence *dma_fence_chain_contained(struct dma_fence *f) { return f; }
+
+#include "sync_scope.h"
+#include "sync_input.h"
+#include "sync_scope.c"
+
+void asahi_g17_note_compute_waiter(void) {}
+void asahi_g17_unnote_compute_waiter(void) {}
+int asahi_g17_collect_fences(struct dma_fence *head, struct asahi_g17_fence_leaf *out, size_t capacity)
+{
+	(void)head; (void)out; (void)capacity;
+	return 0;
+}
+
+/* Children are test-owned fences holding one reference of their own. */
+static void child_init(struct dma_fence *c, unsigned int n)
+{
+	for (unsigned int i = 0; i < n; ++i) {
+		memset(&c[i], 0, sizeof(c[i]));
+		c[i].context = 1 + i;
+		c[i].seqno = 1;
+		c[i].refcount = 1;
+	}
+}
+static void child_done(struct dma_fence *c, int error)
+{
+	c->error = error;
+	dma_fence_signal(c);
+}
+static void children_balanced(struct dma_fence *c, unsigned int n)
+{
+	for (unsigned int i = 0; i < n; ++i) {
+		assert(c[i].refcount == 1);
+		assert(!c[i].callbacks);
+	}
+}
+/* One completion, then the caller's reference is the last one and frees the barrier. */
+static void finish(struct dma_fence *b, int status, struct dma_fence *c, unsigned int n)
+{
+	unsigned int before = released;
+
+	assert(b->signals == 1 && (b->flags & 1));
+	assert(dma_fence_get_status(b) == status);
+	assert(!irq_queued && !preempt_depth && !irqs_off);
+	children_balanced(c, n);
+	assert(b->refcount == 1);
+	dma_fence_put(b);
+	assert(released == before + 1);
+}
+
+int main(void)
+{
+	struct dma_fence c[8], *in[8];
+	struct dma_fence *b, *b2, *many[70];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(in); ++i)
+		in[i] = &c[i];
+
+	/* 0 and 1 inputs never allocate. */
+	assert(asahi_g17_barrier_create(in, 0) == &stub && stub.refcount == 2);
+	dma_fence_put(&stub);
+	child_init(c, 1);
+	assert(asahi_g17_barrier_create(in, 1) == &c[0] && c[0].refcount == 2);
+	dma_fence_put(&c[0]);
+
+	/* All children already signalled at registration: signalled on return, no irq_work. */
+	child_init(c, 3);
+	for (i = 0; i < 3; ++i)
+		child_done(&c[i], 0);
+	b = asahi_g17_barrier_create(in, 3);
+	assert(b && irq_queued_total == 0);
+	finish(b, 1, c, 3);
+
+	/* One child already signalled at registration, the last one in the inline drain. */
+	child_init(c, 3);
+	child_done(&c[1], 0);
+	b = asahi_g17_barrier_create(in, 3);
+	assert(!(b->flags & 1) && c[0].refcount == 2 && c[1].refcount == 2);
+	asahi_g17_signal_fence(&c[0]);
+	assert(!(b->flags & 1));
+	asahi_g17_signal_fence(&c[2]);
+	assert(irq_queued_total == 0);
+	finish(b, 1, c, 3);
+
+	/* The last child signalled by a foreign signaler: completion moves to irq_work. */
+	child_init(c, 4);
+	b = asahi_g17_barrier_create(in, 4);
+	for (i = 0; i < 3; ++i)
+		asahi_g17_signal_fence(&c[i]);
+	child_done(&c[3], 0);
+	assert(!(b->flags & 1) && irq_queued == 1 && irq_queued_total == 1);
+	run_irq_work();
+	finish(b, 1, c, 4);
+
+	/* The caller may drop its reference before the barrier completes. */
+	child_init(c, 2);
+	b = asahi_g17_barrier_create(in, 2);
+	i = released;
+	dma_fence_put(b);
+	assert(released == i);
+	asahi_g17_signal_fence(&c[0]);
+	child_done(&c[1], 0);
+	run_irq_work();
+	assert(released == i + 1);
+	children_balanced(c, 2);
+
+	/* A negative child status reaches the barrier: signalled in the drain ... */
+	child_init(c, 3);
+	b = asahi_g17_barrier_create(in, 3);
+	c[0].error = -5;
+	asahi_g17_signal_fence(&c[0]);
+	asahi_g17_signal_fence(&c[1]);
+	asahi_g17_signal_fence(&c[2]);
+	finish(b, -5, c, 3);
+	/* ... already signalled at registration ... */
+	child_init(c, 2);
+	child_done(&c[1], -125);
+	b = asahi_g17_barrier_create(in, 2);
+	asahi_g17_signal_fence(&c[0]);
+	finish(b, -125, c, 2);
+	/* ... and from a foreign signaler. */
+	child_init(c, 2);
+	b = asahi_g17_barrier_create(in, 2);
+	asahi_g17_signal_fence(&c[0]);
+	child_done(&c[1], -5);
+	run_irq_work();
+	finish(b, -5, c, 2);
+
+	/* A barrier waiting on a barrier completes in the same drain pass. */
+	child_init(c, 4);
+	b = asahi_g17_barrier_create(in, 3);
+	in[3] = b;
+	in[4] = &c[3];
+	b2 = asahi_g17_barrier_create(in + 3, 2);
+	in[3] = &c[3];
+	in[4] = &c[4];
+	asahi_g17_signal_fence(&c[3]);
+	asahi_g17_signal_fence(&c[0]);
+	asahi_g17_signal_fence(&c[1]);
+	i = irq_queued_total;
+	asahi_g17_signal_fence(&c[2]);
+	assert(irq_queued_total == i && (b2->flags & 1) && b2->signals == 1);
+	assert(b->refcount == 1);
+	finish(b2, 1, c + 3, 1);
+	finish(b, 1, c, 3);
+
+	/* More ready barriers than SCOPE_ATOMIC_BATCH: the rest finish through irq_work. */
+	child_init(c, 2);
+	for (i = 0; i < ARRAY_SIZE(many); ++i)
+		assert((many[i] = asahi_g17_barrier_create(in, 2)));
+	asahi_g17_signal_fence(&c[1]);
+	i = irq_queued_total;
+	asahi_g17_signal_fence(&c[0]);
+	assert(irq_queued_total - i == ARRAY_SIZE(many) - SCOPE_ATOMIC_BATCH);
+	run_irq_work();
+	for (i = 0; i < ARRAY_SIZE(many); ++i)
+		finish(many[i], 1, c, 2);
+
+	printf("sync_scope barrier callback/refcount tests passed\n");
+	return 0;
+}
+"""
+
+with tempfile.TemporaryDirectory(prefix='m4-c-sync-scope-') as directory:
+    directory = pathlib.Path(directory)
+    (directory / 'linux').mkdir()
+    for hdr in ('dma-fence.h', 'dma-fence-chain.h', 'dma-fence-unwrap.h', 'irq_work.h',
+                'irqflags.h', 'llist.h', 'overflow.h', 'percpu.h', 'preempt.h', 'slab.h',
+                'types.h'):
+        (directory / 'linux' / hdr).write_text('/* host shim */\n')
+    c_unit = directory / 'test_sync_scope.c'
+    c_unit.write_text(barrier_harness)
+    c_bin = directory / 'test_sync_scope'
+    cc = shlex.split(os.environ.get('CC', 'cc'))
+    for command in [
+        cc + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function',
+              '-fsanitize=address,undefined', '-I', str(directory),
+              '-I', str(sync_scope_c.parent), str(c_unit), '-o', str(c_bin)],
+        [str(c_bin)],
+    ]:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        logs += result.stdout
+        print(result.stdout, end='')
+        (out / 'fence-signalling.log').write_text(logs)
+        if result.returncode:
+            raise SystemExit(result.returncode)
+
 (out / 'fence-signalling.json').write_text(json.dumps({
-    'passed': True, 'tests': 11, 'negative_compile_checks': 1, 'cpu_only': True,
-    'scope': 'Production RAII annotation compiled in both CONFIG_LOCKDEP variants, g16 Timeline::complete() off-pending FIFO batch signalling, FwWaits per-queue coalescing, and g17/sync_input.c chain coalescing.',
+    'passed': True, 'tests': 12, 'negative_compile_checks': 1, 'cpu_only': True,
+    'scope': 'Production RAII annotation compiled in both CONFIG_LOCKDEP variants, g16 Timeline::complete() off-pending FIFO batch signalling, FwWaits per-queue coalescing, g17/sync_input.c chain coalescing, and the g17/sync_scope.c dependency barrier callback/refcount path.',
     'source_sha256': sha(production),
     'timeline_source_sha256': sha(fence_source_path),
     'sync_input_source_sha256': sha(sync_input_c),
+    'sync_scope_source_sha256': sha(sync_scope_c),
 }, indent=2) + '\n')
