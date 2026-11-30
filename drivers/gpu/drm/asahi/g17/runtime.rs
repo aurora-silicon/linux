@@ -264,8 +264,11 @@ pub(super) struct Registry {
     render: render::RenderState,
     identities: queue::Identities,
     compute: KVec<Option<ComputeEntry>>,
-    pub(super) compute_building: bool,
-    compute_scheduler_building: bool,
+    /// G17P's device-wide compute aperture and scheduler, allocated by a compute SUBMIT while
+    /// not installed ([`Backend::provision_compute`]) and installed by the first publication that
+    /// needs them: a publication never allocates them.
+    prepared_shared: Option<super::initdata::ComputeShared>,
+    prepared_scheduler: Option<super::initdata::ComputeScheduler>,
     replay_outer_wait: Option<u64>,
     /// A compute replay waits for its owner's renders to park or idle (compute_replay).
     replay_consumer_wait: Option<u64>,
@@ -317,8 +320,8 @@ impl Registry {
                 }
                 compute
             },
-            compute_building: false,
-            compute_scheduler_building: false,
+            prepared_shared: None,
+            prepared_scheduler: None,
             replay_outer_wait: None,
             replay_consumer_wait: None,
             observations: compute::retirement::Batch::new()?,
@@ -1583,137 +1586,31 @@ impl Backend {
         Ok(PublicationBatch { batch, spare: &self.spare_batch })
     }
 
-    /// The shared aperture has exactly one builder. Other queues sleep without
-    /// holding the device mutex; recovery joins its lease before closing roots.
+    /// Installs the shared aperture this owner's SUBMIT prepared, if no publication did yet, and
+    /// maps it into the owner's VM. Recovery joins the lease before closing roots.
     fn shared_compute(&self, admission: &Admission<'_>) -> Result {
         // The shared aperture is G17P compute state. M5 compute queues need only
         // their own pools, and the objects it would install are not M5's.
         if self.context.is_m5() {
             return Ok(());
         }
-        loop {
-            admission.check()?;
-            let lease = self.shared.preparations.enter_until(admission)?;
-            let dev = self.shared.drm()?;
-            let uat = {
-                let mut state = self.shared.state.lock();
-                loop {
-                    admission.check()?;
-                    let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                    if self
-                        .shared
-                        .crashed
-                        .load(core::sync::atomic::Ordering::Acquire)
-                    {
-                        return Err(EIO);
-                    }
-                    if !lease.is_current() {
-                        return Err(EAGAIN);
-                    }
-                    if firmware.init.has_compute_shared() {
-                        return firmware.init.cache_compute_vm(self.context.vm());
-                    }
-                    if !firmware.queues.compute_building {
-                        firmware.queues.compute_building = true;
-                        break firmware.uat.clone();
-                    }
-                    let _ = self.shared.changed.wait_timeout(
-                        &mut state, kernel::time::msecs_to_jiffies(admission.slice_ms()?)
-                    );
-                }
-            };
-            let alloc = super::object::Allocator {
-                dev: &dev,
-                uat: &uat,
-                client: None,
-            };
-            let mut built = Some(super::initdata::ComputeShared::new(&alloc));
-            let result = {
-                let mut state = self.shared.state.lock();
-                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                if let Err(error) = admission.check() {
-                    Err(error)
-                } else if !lease.is_current() {
-                    Err(EAGAIN)
-                } else {
-                    built
-                        .take()
-                        .ok_or(EIO)?
-                        .and_then(|built| firmware.init.install_compute_shared(built))
-                        .and_then(|()| firmware.init.cache_compute_vm(self.context.vm()))
-                }
-            };
-            drop(built);
-            {
-                let mut state = self.shared.state.lock();
-                (*state)
-                    .as_deref_mut()
-                    .ok_or(ENODEV)?
-                    .queues
-                    .compute_building = false;
-            }
-            self.shared.note_changed();
-            drop(lease);
-            if result != Err(EAGAIN) {
-                return result;
-            }
+        admission.check()?;
+        let lease = self.shared.preparations.enter_until(admission)?;
+        let mut state = self.shared.state.lock();
+        admission.check()?;
+        let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
+        if self.shared.crashed.load(Ordering::Acquire) {
+            return Err(EIO);
         }
-    }
-
-    /// Uses the queue builder's existing lease. Entering another closed epoch
-    /// here would make recovery wait for the very builder blocked on reopening.
-    fn compute_scheduler(
-        &self,
-        alloc: &super::object::Allocator<'_>,
-        lease: &super::preparation::Lease,
-        admission: &Admission<'_>,
-    ) -> Result {
-        {
-            let mut state = self.shared.state.lock();
-            loop {
-                admission.check()?;
-                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                if !lease.is_current() {
-                    return Err(EAGAIN);
-                }
-                if firmware.init.has_compute_scheduler() {
-                    return Ok(());
-                }
-                if !firmware.queues.compute_scheduler_building {
-                    firmware.queues.compute_scheduler_building = true;
-                    break;
-                }
-                let _ = self.shared.changed.wait_timeout(
-                    &mut state, kernel::time::msecs_to_jiffies(admission.slice_ms()?)
-                );
-            }
+        if !lease.is_current() {
+            return Err(EAGAIN);
         }
-        let mut built = Some(super::initdata::ComputeScheduler::new(alloc));
-        let result = {
-            let mut state = self.shared.state.lock();
-            let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-            if let Err(error) = admission.check() {
-                Err(error)
-            } else if !lease.is_current() {
-                Err(EAGAIN)
-            } else {
-                built
-                    .take()
-                    .ok_or(EIO)?
-                    .and_then(|built| firmware.init.install_compute_scheduler(built))
-            }
-        };
-        drop(built);
-        {
-            let mut state = self.shared.state.lock();
-            (*state)
-                .as_deref_mut()
-                .ok_or(ENODEV)?
-                .queues
-                .compute_scheduler_building = false;
+        if !firmware.init.has_compute_shared() {
+            // This command's SUBMIT left it prepared; only an install takes it.
+            let shared = firmware.queues.prepared_shared.take().ok_or(EIO)?;
+            firmware.init.install_compute_shared(shared)?;
         }
-        self.shared.note_changed();
-        result
+        firmware.init.cache_compute_vm(self.context.vm())
     }
 
     /// The caller keeps its preparation lease through this two-phase rollback.
@@ -2018,11 +1915,12 @@ impl Backend {
                     firmware.queues.reserved(reservation)?;
                     firmware.init.install_compute_pool(
                         compute::pool_descriptor(&pages, reservation.id.qid())?)?;
-                }
-                // The global scheduler is retained even if this queue's graph fails.
-                // It is G17P compute state; M5 has none.
-                if !self.context.is_m5() {
-                    self.compute_scheduler(&alloc, &lease, admission)?;
+                    // The global scheduler is retained even if this queue's graph fails.
+                    // It is G17P compute state; M5 has none.
+                    if !self.context.is_m5() && !firmware.init.has_compute_scheduler() {
+                        let scheduler = firmware.queues.prepared_scheduler.take().ok_or(EIO)?;
+                        firmware.init.install_compute_scheduler(scheduler)?;
+                    }
                 }
                 let queue = compute::Queue::new(
                     kit,
@@ -3157,6 +3055,47 @@ impl Backend {
         }
         super::fw::compute_pool::required_blocks(self.shared.compute_blocks, self.shared.active_cores, scratch.pages())
             .map(ComputeCapacity::Blocks)
+    }
+
+    /// In the SUBMIT ioctl of a compute command: allocates what its publication will install
+    /// and must not allocate, so that a refusal is this ioctl's error (ENOMEM, or ENOSPC for
+    /// address space): G17P's device-wide compute aperture and scheduler, until installed.
+    pub(super) fn provision_compute(&self, _required: super::freelist::ComputeCapacity) -> Result {
+        if self.context.is_m5() {
+            return Ok(());
+        }
+        let needed = |firmware: &super::Firmware| (
+            !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
+            !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none(),
+        );
+        let (uat, (shared, scheduler)) = {
+            let state = self.shared.state.lock();
+            let firmware = state.as_deref().ok_or(ENODEV)?;
+            (firmware.uat.clone(), needed(firmware))
+        };
+        if !shared && !scheduler {
+            return Ok(());
+        }
+        let dev = self.shared.drm()?;
+        // Device memory: installed, they serve every client until processor stop.
+        let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
+        let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
+            Ok((shared.then(|| super::initdata::ComputeShared::new(&alloc)).transpose()?,
+                scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
+        })?;
+        let mut state = self.shared.state.lock();
+        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+        let (want_shared, want_scheduler) = needed(firmware);
+        if want_shared {
+            firmware.queues.prepared_shared = shared.take();
+        }
+        if want_scheduler {
+            firmware.queues.prepared_scheduler = scheduler.take();
+        }
+        drop(state);
+        // Another SUBMIT prepared them first: these drop off the device mutex.
+        drop((shared, scheduler));
+        Ok(())
     }
 
     fn ensure_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {

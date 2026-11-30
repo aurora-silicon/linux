@@ -278,7 +278,8 @@ impl job::Backend for Backend {
         // A reverse timeline chain must be submitted before the host signal.
         // Validate here, but do not consume physical capacity behind unsignalled
         // DRM dependencies. compute_packet admits it when the job can run.
-        self.compute_capacity(command).map(|_| ())
+        // What its publication would allocate is allocated now, so a refusal is this SUBMIT's.
+        self.compute_capacity(command).and_then(|required| self.provision_compute(required))
     }
 
     fn fail_vm(&self, error: Error) {

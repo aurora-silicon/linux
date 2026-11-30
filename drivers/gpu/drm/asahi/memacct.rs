@@ -59,6 +59,7 @@ use core::ffi::c_void;
 
 unsafe extern "C" {
     fn asahi_memcg_get() -> *mut c_void;
+    fn asahi_memcg_root() -> *mut c_void;
     fn asahi_memcg_put(memcg: *mut c_void);
     fn asahi_memcg_enter(memcg: *mut c_void) -> *mut c_void;
     fn asahi_memcg_leave(old: *mut c_void);
@@ -358,6 +359,19 @@ impl Drop for Client {
         // SAFETY: Drops the reference `asahi_memcg_get()` took in `Client::new()`.
         unsafe { asahi_memcg_put(self.memcg) };
     }
+}
+
+/// Runs `f` with the root memory cgroup as the one that pages populated in it are charged to:
+/// device memory a client's ioctl allocates (objects that outlive the client and serve others)
+/// is charged to no client's cgroup, as when a kernel thread allocates it.
+pub(crate) fn device_memory<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: The root memory cgroup is never freed, and the previous cgroup is restored before
+    // returning.
+    let old = unsafe { asahi_memcg_enter(asahi_memcg_root()) };
+    let result = f();
+    // SAFETY: Restores what `asahi_memcg_enter()` replaced.
+    unsafe { asahi_memcg_leave(old) };
+    result
 }
 
 impl Client {
@@ -719,6 +733,28 @@ mod tests {
         drop(b1);
         assert_eq!(QUEUE.user_committed.load(Ordering::Relaxed), 0);
         assert_eq!(QUEUE.user_resident.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn device_memory_is_charged_to_the_root_cgroup() -> Result {
+        let a = Client::new()?;
+        // Inside a client's scope too: device memory goes to the root cgroup, and both scopes
+        // are restored.
+        let active = a.charging(|| device_memory(|| {
+            // SAFETY: Reads the active memory cgroup by replacing it and at once restoring it.
+            let active = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+            // SAFETY: Restores it.
+            unsafe { asahi_memcg_leave(active) };
+            active
+        }));
+        // SAFETY: As above. Without memory cgroups the root, like the active one, is null.
+        assert_eq!(active, unsafe { asahi_memcg_root() });
+        // SAFETY: As above.
+        let old = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+        // SAFETY: Restores it.
+        unsafe { asahi_memcg_leave(old) };
+        assert!(old.is_null());
         Ok(())
     }
 
