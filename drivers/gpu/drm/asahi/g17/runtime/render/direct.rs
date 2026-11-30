@@ -479,6 +479,7 @@ impl Backend {
             let alloc = Allocator {
                 dev: &dev,
                 uat: &loan.uat,
+                client: None,
             };
             pair.prepare(&alloc, packet, loan.addresses)?;
             let render = port.render_lock();

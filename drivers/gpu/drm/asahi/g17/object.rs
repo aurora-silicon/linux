@@ -134,6 +134,42 @@ impl KernelObject {
         Ok(object)
     }
 
+    /// [`Self::backing`] that `client`'s queues need, charged to it whatever the limits: counted
+    /// as its held memory instead of kernel memory, and its pages charged to the client's memory
+    /// cgroup, until the object is dropped, also after the client is gone. Without a client it is
+    /// kernel memory, as [`Self::backing`].
+    pub(crate) fn queue_backing(
+        dev: &AsahiDrmDevice,
+        size: usize,
+        cpu: CpuMap,
+        client: Option<&kernel::sync::Arc<crate::memacct::Client>>,
+    ) -> Result<Self> {
+        let Some(client) = client else {
+            return Self::backing(dev, size, cpu);
+        };
+        let bytes = gem::checked_object_size(size)? as u64;
+        Self::charged(dev, size, cpu, client, crate::memacct::LEDGER.commit(client, bytes))
+    }
+
+    fn charged(
+        dev: &AsahiDrmDevice,
+        size: usize,
+        cpu: CpuMap,
+        client: &kernel::sync::Arc<crate::memacct::Client>,
+        commit: crate::memacct::Commit,
+    ) -> Result<Self> {
+        let obj = match cpu {
+            CpuMap::WriteBack => gem::new_kernel_object_user_charged(dev, size)?,
+            CpuMap::WriteCombined => gem::new_kernel_object_wc_user_charged(dev, size)?,
+        };
+        // `with_object()` populates the pages.
+        let mut object = client.charging(|| Self::with_object(obj, size))?;
+        let charge = crate::memacct::Charge::user(commit, None);
+        charge.set_held(true);
+        object.charge = Some(charge);
+        Ok(object)
+    }
+
     fn with_object(mut obj: gem::ObjectRef, size: usize) -> Result<Self> {
         let vmap = obj.vmap()?;
         let ptr = NonNull::new(vmap.addr.cast::<u8>()).ok_or(ENOMEM)?;
@@ -385,12 +421,32 @@ impl KernelObject {
 
 /// Allocation domains shared by the G17 resource builders. Dynamic objects
 /// retain a guard page; aliases keep the existing backing and its exact VA.
+/// `client`, if there is one, is the client whose queues the objects are for; they are charged
+/// to it ([`KernelObject::queue_backing`]).
 pub(crate) struct Allocator<'a> {
     pub(crate) dev: &'a AsahiDrmDevice,
     pub(crate) uat: &'a mmu::Uat,
+    pub(crate) client: Option<&'a kernel::sync::Arc<crate::memacct::Client>>,
 }
 
 impl Allocator<'_> {
+    /// Allocates fresh backing, charged to the allocator's client.
+    pub(crate) fn backing(&self, size: usize, cpu: CpuMap) -> Result<KernelObject> {
+        KernelObject::queue_backing(self.dev, size, cpu, self.client)
+    }
+
+    /// [`KernelObject::new`] with backing charged to the allocator's client.
+    pub(crate) fn object(
+        &self,
+        vm: &mmu::Vm,
+        placement: Placement,
+        size: usize,
+        prot: mmu::Prot,
+        cpu: CpuMap,
+    ) -> Result<KernelObject> {
+        self.backing(size, cpu)?.placed(vm, placement, prot)
+    }
+
     /// Allocates in the dynamic part of the firmware's upper address space.
     pub(crate) fn kernel(
         &self,
@@ -400,14 +456,7 @@ impl Allocator<'_> {
         cpu: CpuMap,
     ) -> Result<KernelObject> {
         let range = self.uat.kernel_dynamic_range();
-        KernelObject::new(
-            self.dev,
-            self.uat.kernel_vm(),
-            Placement::In(range, align),
-            size,
-            prot,
-            cpu,
-        )
+        self.object(self.uat.kernel_vm(), Placement::In(range, align), size, prot, cpu)
     }
 
     /// Allocates a canonical low mapping, which can be aliased at the same
@@ -419,8 +468,7 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
-        KernelObject::new(
-            self.dev,
+        self.object(
             self.uat.kernel_lower_vm(),
             Placement::In(self.uat.kernel_lower_dynamic_range(), align),
             size,
@@ -459,7 +507,7 @@ impl Allocator<'_> {
         if size == 0 || size % mmu::UAT_PGSZ != 0 {
             return Err(EINVAL);
         }
-        let mut object = KernelObject::backing(self.dev, size, cpu)?;
+        let mut object = self.backing(size, cpu)?;
         let mut range = self.uat.kernel_lower_dynamic_range();
         let mut searching = false;
         loop {
