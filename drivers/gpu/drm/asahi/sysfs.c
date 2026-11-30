@@ -46,6 +46,7 @@ struct asahi_gpu_memory {
 	u64 limit;
 	u64 client_limit;
 	u64 user_kept;
+	u64 held_limit;
 };
 
 struct asahi_stats_attribute {
@@ -243,6 +244,8 @@ static ssize_t gpu_memory_show(struct device *dev,
 		       (unsigned long long)READ_ONCE(mem->refused));
 	n += scnprintf(buf + n, PAGE_SIZE - n, "user_kept %llu\n",
 		       (unsigned long long)READ_ONCE(mem->user_kept));
+	n += scnprintf(buf + n, PAGE_SIZE - n, "held_limit %llu\n",
+		       (unsigned long long)READ_ONCE(mem->held_limit));
 
 	return n;
 }
@@ -298,7 +301,8 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, refused) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, client_limit) != 40);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, user_kept) != 48);
-	BUILD_BUG_ON(sizeof(struct asahi_gpu_memory) != 56);
+	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, held_limit) != 56);
+	BUILD_BUG_ON(sizeof(struct asahi_gpu_memory) != 64);
 
 	BUILD_BUG_ON(offsetof(struct asahi_stats_snapshot, pstate) != 16);
 	BUILD_BUG_ON(offsetof(struct asahi_stats_snapshot, busy_ns) != 40);

@@ -26,10 +26,16 @@
 //!   `gpu_memory` sysfs file next to `agx_stats`. The device also totals the bytes of
 //!   objects that userspace asked to keep resident (which idle reclaim releases after
 //!   the other objects of their VM), in `gpu_memory`.
-//! - A new user object is admitted only while its client stays within a per-client
-//!   limit and the device within a device-wide limit, both fractions of RAM.
-//!   A refused allocation fails with `ENOMEM`, which userspace reports as
-//!   out-of-device-memory, instead of pushing the machine into a global OOM.
+//! - When the GPU is to hold more pages than a device-wide ceiling, half of RAM by
+//!   default, user and kernel objects together, the idle backing of user VMs is
+//!   released first, as TTM swaps out buffer objects over its own limit
+//!   ([`Ledger::populate`]). The ceiling only starts eviction: like TTM's, it never
+//!   refuses. An allocation fails only where the page allocator or the memory cgroup
+//!   fails it: GEM pages are allocated with `__GFP_RETRY_MAYFAIL`, so either returns
+//!   `ENOMEM` instead of calling the OOM killer.
+//! - Opt-in limits (none by default) admit a new user object only while its client,
+//!   and the device, stay within a fraction of RAM. A refused allocation fails with
+//!   `ENOMEM`, which userspace reports as out-of-device-memory.
 //!
 //! Imported dma-bufs are charged to their exporter and are not counted here.
 //! Kernel objects (firmware structures, per-queue buffers and the global heaps)
@@ -72,6 +78,9 @@ pub(crate) struct Ledger {
     pub(crate) client_limit: AtomicU64,
     /// Size of the live user objects kept resident at userspace's request.
     pub(crate) user_kept: AtomicU64,
+    /// Held bytes, user and kernel resident together, past which idle backing is evicted
+    /// before more is populated (0: none).
+    pub(crate) held_limit: AtomicU64,
 }
 
 // Keep the Rust half of the C sysfs layout contract checked as well.
@@ -79,7 +88,8 @@ const _: () = {
     assert!(core::mem::offset_of!(Ledger, refused) == 24);
     assert!(core::mem::offset_of!(Ledger, client_limit) == 40);
     assert!(core::mem::offset_of!(Ledger, user_kept) == 48);
-    assert!(core::mem::size_of::<Ledger>() == 56);
+    assert!(core::mem::offset_of!(Ledger, held_limit) == 56);
+    assert!(core::mem::size_of::<Ledger>() == 64);
 };
 
 /// The ledger of the (single) AGX GPU.
@@ -173,22 +183,46 @@ impl Ledger {
             limit: AtomicU64::new(0),
             client_limit: AtomicU64::new(0),
             user_kept: AtomicU64::new(0),
+            held_limit: AtomicU64::new(0),
         }
     }
 
-    /// Sets the limits from the module parameters and the amount of RAM.
+    /// Sets the limits and the ceiling on held memory from the module parameters and the amount
+    /// of RAM.
     pub(crate) fn configure(&self) {
-        let limits = limits_for(
-            total_ram_bytes(),
-            module_parameters::mem_limit_pct.value(),
-            module_parameters::client_mem_limit_pct.value(),
-        );
+        let total = total_ram_bytes();
+        let limits = limits_for(total, 0, module_parameters::client_mem_limit_pct.value());
         self.set_limits(limits);
+        let held = held_ceiling(total, module_parameters::mem_limit_pct.value());
+        self.held_limit.store(held, Ordering::Relaxed);
         pr_info!(
-            "GPU memory limits: device {} MiB, per client {} MiB (0 = none)\n",
-            limits.device >> 20,
-            limits.client >> 20
+            "GPU memory: per-client limit {} MiB (0 = none), idle backing evicted past {} MiB held\n",
+            limits.client >> 20,
+            held >> 20
         );
+    }
+
+    /// Runs `populate`, which makes the GPU hold `bytes` more of a user object, after making
+    /// room for them under the ceiling on held memory: past it, `evict` is asked to release the
+    /// excess of idle backing first. Whatever it releases, `populate` runs; only its own error
+    /// fails this, as TTM populates a buffer object after swapping out what it could
+    /// (`ttm_tt_populate()`, `ttm_global_swapout()`).
+    pub(crate) fn populate<T>(
+        &self,
+        bytes: u64,
+        evict: impl FnOnce(u64),
+        populate: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let limit = self.held_limit.load(Ordering::Relaxed);
+        let held = self
+            .user_resident
+            .load(Ordering::Acquire)
+            .saturating_add(self.kernel_resident.load(Ordering::Acquire))
+            .saturating_add(bytes);
+        if limit != 0 && held > limit {
+            evict(held - limit);
+        }
+        populate()
     }
 
     /// Admission capacities exported in the optional GET_PARAMS tail.
@@ -370,6 +404,17 @@ impl Drop for WindowShare {
     }
 }
 
+/// The held bytes past which idle backing is evicted, for `total_ram` bytes of RAM and
+/// `asahi.mem_limit_pct`: by default (0) half of RAM, the limit TTM sets on the system pages GPU
+/// objects may hold before it swaps them out (`ttm_global_init()`, `ttm.pages_limit`); otherwise
+/// that percentage of RAM, and none from 100 up.
+pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
+    match pct {
+        0 => total_ram / 2,
+        pct => pct_of(total_ram, pct),
+    }
+}
+
 /// Bytes of a user object reserved against the limits.
 pub(crate) struct Commit {
     ledger: &'static Ledger,
@@ -453,6 +498,12 @@ impl Charge {
     pub(crate) fn user_current(commit: Commit) -> Self {
         let mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
         Self::user(commit, mm)
+    }
+
+    /// Whether populating the object for the GPU adds held memory: a user object whose pages are
+    /// not held yet. Imports and user-memory objects never add any.
+    pub(crate) fn adds_held(&self) -> bool {
+        matches!(self.kind, Kind::User { .. }) && !self.held.load(Ordering::Acquire)
     }
 
     fn pages(&self) -> isize {
@@ -560,8 +611,7 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
-    fn default_limits_follow_ram() {
-        // The module parameter defaults.
+    fn opt_in_limits_follow_ram() {
         let l = limits_for(8 * GIB, 67, 50);
         assert_eq!(l.device, 8 * GIB * 67 / 100);
         assert_eq!(l.client, 4 * GIB);
@@ -630,6 +680,63 @@ mod tests {
         assert_eq!(b.committed(), 0);
         assert_eq!(c.committed(), 0);
         assert_eq!(ADMIT.user_committed.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_held_ceiling_is_half_of_ram_by_default() {
+        for gib in [8u64, 16, 24, 48, 64] {
+            assert_eq!(held_ceiling(gib * GIB, 0), gib * GIB / 2);
+            assert_eq!(held_ceiling(gib * GIB, 25), gib * GIB / 4);
+            assert_eq!(held_ceiling(gib * GIB, 100), 0);
+        }
+    }
+
+    static CEILING: Ledger = Ledger::new();
+
+    #[test]
+    fn past_the_ceiling_idle_backing_is_evicted_and_population_proceeds() -> Result {
+        CEILING.held_limit.store(64 * MIB, Ordering::Relaxed);
+        let a = Client::new()?;
+        let idle = Charge::user(CEILING.admit(&a, 32 * MIB)?, None);
+        idle.set_held(true);
+        let kernel = Charge::kernel(&CEILING, 8 * MIB);
+        kernel.set_held(true);
+        // Within the ceiling: nothing is evicted.
+        assert_eq!(CEILING.populate(24 * MIB, |_| panic!("evicted within the ceiling"), || Ok(1))?, 1);
+        // Past it, the excess is asked of idle backing, which releases it, and population runs.
+        let mut idle = Some(idle);
+        let mut asked = 0;
+        CEILING.populate(40 * MIB, |over| {
+            asked = over;
+            drop(idle.take());
+        }, || Ok(()))?;
+        assert_eq!(asked, 16 * MIB);
+        assert!(idle.is_none());
+        // With nothing idle to evict, population still runs.
+        let mut ran = false;
+        CEILING.populate(128 * MIB, |_| {}, || { ran = true; Ok(()) })?;
+        assert!(ran);
+        // Only population's own failure (a mayfail ENOMEM) fails it, and it is not a refusal.
+        assert_eq!(CEILING.populate(128 * MIB, |_| {}, || Err::<(), _>(ENOMEM)), Err(ENOMEM));
+        assert_eq!(CEILING.populate(MIB, |_| panic!(), || Err::<(), _>(ENOMEM)), Err(ENOMEM));
+        assert_eq!(CEILING.refused.load(Ordering::Relaxed), 0);
+        // No ceiling: nothing is ever evicted.
+        CEILING.held_limit.store(0, Ordering::Relaxed);
+        CEILING.populate(u64::MAX, |_| panic!("evicted without a ceiling"), || Ok(()))?;
+        drop(kernel);
+        Ok(())
+    }
+
+    #[test]
+    fn only_unheld_user_objects_add_held_memory() -> Result {
+        let a = Client::new()?;
+        let user = Charge::user(CEILING.admit(&a, MIB)?, None);
+        assert!(user.adds_held());
+        user.set_held(true);
+        assert!(!user.adds_held());
+        assert!(!Charge::none().adds_held());
+        assert!(!Charge::kernel(&CEILING, MIB).adds_held());
         Ok(())
     }
 

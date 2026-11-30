@@ -20,6 +20,39 @@ const RESTORE_BACKOFF_FACTOR: u64 = 16;
 /// would restore whatever reclaim released, synchronously in its next job.
 const RECLAIM_QUIET_NS: u64 = 2000000000;
 
+kernel::sync::global_lock! {
+    // SAFETY: Module initialization initializes this lock before registering adapters.
+    unsafe(uninit) static IDLE_VMS: Mutex<KVec<usize>> = KVec::new();
+}
+
+/// Initializes the list of VMs whose idle backing [`evict_idle`] may release.
+///
+/// # Safety
+///
+/// Called exactly once per module instance, before any VM is created.
+pub(crate) unsafe fn init() {
+    // SAFETY: The module initializer establishes the single-call ordering above.
+    unsafe { IDLE_VMS.init() };
+}
+
+/// Releases up to `bytes` of the idle backing of every user VM, as the first of a VM's
+/// shrinkers would under memory pressure: for population past the ceiling on held memory
+/// (`memacct::Ledger::populate`). Objects userspace asked to keep resident stay: the ceiling
+/// only starts eviction, and only reclaim that nothing else relieves releases those.
+pub(crate) fn evict_idle(bytes: u64) {
+    let mut target =
+        usize::try_from(bytes.div_ceil(kernel::page::PAGE_SIZE as u64)).unwrap_or(usize::MAX);
+    let owners = IDLE_VMS.lock();
+    for &owner in owners.iter() {
+        if target == 0 {
+            break;
+        }
+        // SAFETY: A shrinker owner leaves the list, under this lock, before it is freed.
+        let owner = unsafe { &*(owner as *const VmShrinker) };
+        target = target.saturating_sub(owner.vm.reclaim_idle_pages(target, false));
+    }
+}
+
 fn now_ns() -> u64 {
     <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
 }
@@ -331,6 +364,9 @@ impl VmShrinker {
             kernel::bindings::shrinker_register(raw);
             kernel::bindings::shrinker_register(kept);
         }
+        IDLE_VMS
+            .lock()
+            .push(core::ptr::from_ref(&*owner) as usize, GFP_KERNEL)?;
         Ok(owner)
     }
 
@@ -400,6 +436,8 @@ impl VmShrinker {
 
 impl Drop for VmShrinker {
     fn drop(&mut self) {
+        let this = core::ptr::from_ref(&*self) as usize;
+        IDLE_VMS.lock().retain(|owner| *owner != this);
         for raw in [self.kept, self.raw] {
             if !raw.is_null() {
                 // SAFETY: This owns the sole registration; free drains callbacks
