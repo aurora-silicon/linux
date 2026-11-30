@@ -46,6 +46,17 @@
 	apple,sram-keep = <0x0 0x100000>;
 };
 
+/*
+ * The PMP's DART filters every access of the PMP (ADT dart-pmp reg[1]). A deep
+ * sleep clears it: the DART driver keeps what the loader programmed and writes
+ * it back after the sleep, before the PMP starts again.
+ */
+&pmp_dart {
+	reg = <0x2 0x8e300000 0x0 0x4000>,
+	      <0x2 0x8e304000 0x0 0x4000>;
+	reg-names = "dart", "dapf";
+};
+
 &gpu {
 	compatible = "apple,agx-t6000", "apple,agx-g13x";
 };
