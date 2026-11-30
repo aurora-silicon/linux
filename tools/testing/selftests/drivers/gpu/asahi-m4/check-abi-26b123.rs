@@ -523,8 +523,15 @@ fn catalog() {
     assert_eq!(FW_26B123.leaves.map(|l| l.len()), Some(0));
     // Device control.
     let (a, b) = (FwAbi::V25G83.devctl(), FwAbi::V26B123.devctl());
-    assert_eq!((a.import_globals, a.start, a.nop, a.grow_reply), (0x34, 0x0a, 0x1a, 7));
-    assert_eq!((b.import_globals, b.start, b.nop, b.grow_reply), (0x35, 0x0a, 0x19, 7));
+    assert_eq!((a.import_globals, a.nop, a.grow_reply), (0x34, 0x1a, 7));
+    assert_eq!((b.import_globals, b.nop, b.grow_reply), (0x35, 0x19, 7));
+    for layout in [&wire::V26B123, &wire::G15S_26B123] {
+        let mut globals = vec![0u8; layout.object_size[wire::id::GLOBALS]];
+        wire::set_runtime_idle_delays(layout, &mut globals).unwrap();
+        assert_eq!(&globals[0x9bc..0x9c0], &40u32.to_le_bytes());
+        assert_eq!(&globals[0x9c0..0x9c4], &2u32.to_le_bytes());
+        assert_eq!(&globals[0x30..0x34], &[0; 4]);
+    }
     // FirmwareData, selectors, register map.
     let (v25, v26) = (FW_25G83.initdata, FW_26B123.initdata);
     let (d25, d26) = (&v25.firmware_data, &v26.firmware_data);

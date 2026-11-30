@@ -7,7 +7,7 @@
 //! holds the PMP AGX vote (25G83; 26B123 sends none), prepares owned objects and publishes
 //! context0 while ASC RUN is clear.
 //! It negotiates RTKit protocol12, accepts only the inherited EP1 crash buffer, then submits
-//! initdata plus the consume-only NOP and policy (re-import Globals, start; 0x1a, 0x34 and
+//! initdata plus the consume-only NOP and policy (re-import Globals, idle power-off; 0x1a, 0x34 and
 //! 0x0a on 25G83, 0x19, 0x35 and 0x0a on 26B123). Control+0x14 and exact retired indices
 //! qualify READY; no M3 firmware constants or device-control sequence are reused.
 //! Firmware-reachable backing and the RTKit cookie remain retained until reboot.
@@ -469,6 +469,7 @@ impl Rtkit {
 
 /// The result of admission: everything probe-time checks established, nothing written.
 pub(crate) struct Admitted {
+    allow_idle: bool,
     pub(crate) regs: regs::Regs,
     pub(crate) adt: KBox<GpuAdt>,
 }
@@ -485,7 +486,7 @@ pub(crate) struct Session {
     /// The PPL handoff page, mapped here only to read the firmware's powered flag
     /// ([`hw::FwLayout::powered`]); `None` when the firmware keeps the GPU powered.
     handoff: Option<regs::Mapping>,
-    /// True once cold boot (`START`) has completed and the firmware may idle-power-off the GPU.
+    /// True once cold boot has completed and runtime device-control writes need the power guard.
     booted: bool,
 }
 
@@ -700,18 +701,11 @@ pub(crate) fn admit(
         cfg.chip_id,
         regs.asc_control()?
     );
-    Ok(KBox::init(init!(Admitted { regs, adt }), GFP_KERNEL)?)
-}
-
-/// Posts one device control with only the opcode and waits for it.
-fn devctl_op(
-    session: &mut Session,
-    channels: &mut Channels,
-    events: &mut Events,
-    init: &InitData,
-    opcode: u32,
-) -> Result {
-    channel::devctl_submit(session, channels, events, init, &DevCtl::op(opcode), true)
+    // A retained genpd vote keeps the target active. Automatic mode lets the
+    // firmware change the actual state behind that vote.
+    const PMGR_AUTO_ENABLE: u32 = 1 << 28;
+    let allow_idle = adt.layout.powered.is_some() && power_state & PMGR_AUTO_ENABLE != 0;
+    Ok(KBox::init(init!(Admitted { regs, adt, allow_idle }), GFP_KERNEL)?)
 }
 
 /// Wait for one boot control to retire, requiring stable consumer+completion indices.
@@ -878,13 +872,20 @@ fn run(
     let base = 1;
     let scheduler = init.control.as_ref().ok_or(EINVAL)?;
     let scheduler_word = init.firmware_data().scheduler;
-    devctl_op(session, channels, events, init, devctl.import_globals)?;
+    channel::devctl_submit(
+        session,
+        channels,
+        events,
+        init,
+        &DevCtl::op(devctl.import_globals),
+        true,
+    )?;
     wait_boot_control(session, channels, events, init, base + 1, 5000)?;
     let pending = scheduler.r32(scheduler_word)?;
     if kind == hw::Start::MacOs27_2 {
         // The InitData request (1) can still be pending here on 26B123: the firmware consumes it
         // when it powers the GPU up or recovers, and the boot records need not power it up. Post
-        // START with it pending; never stack a second request.
+        // the idle policy with it pending; never stack a second request.
         if pending > 1 {
             channels.log_stop(
                 session,
@@ -903,8 +904,23 @@ fn run(
         }
         scheduler.w32(scheduler_word, 1)?;
     }
+    // Bootstrap needs the GPU awake while the host publishes its channel indices.
+    // Release that hold only where the runtime guards powered-register accesses.
+    // Keep the backing policy in sync so a firmware re-import preserves idle gating.
+    let allow_idle = init.allow_idle;
+    init.globals.as_ref().ok_or(ENODEV)?.w32(
+        super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+        u32::from(allow_idle),
+    )?;
     regs::wmb();
-    devctl_op(session, channels, events, init, devctl.start)?;
+    channel::devctl_submit(
+        session,
+        channels,
+        events,
+        init,
+        &DevCtl::idle_power_off(allow_idle),
+        true,
+    )?;
     wait_boot_control(session, channels, events, init, base + 2, 2000)?;
     let receive_kick = if g15s_channels {
         hw::engine::G15S_RECEIVE_DOORBELL
@@ -925,7 +941,7 @@ fn run(
         || channels.devctl.write()? != base + 2
         || (kind == hw::Start::Wake25G83 && scheduler.r32(scheduler_word)? != 0)
     {
-        channels.log_stop(session, init, "boot controls not settled after START");
+        channels.log_stop(session, init, "boot controls not settled after idle policy");
         return Err(EBUSY);
     }
     dev_info!(
@@ -984,7 +1000,7 @@ pub(crate) fn start(
     cfg: &'static Config,
     shared: &Arc<Shared>,
 ) -> Result<KBox<Booted>> {
-    let Admitted { regs, adt } = KBox::into_inner(admitted);
+    let Admitted { regs, adt, allow_idle } = KBox::into_inner(admitted);
     let d: ARef<device::Device> = shared.dev.clone();
     // Cold ownership must hold before the PMP vote as well as immediately before RUN.
     if regs.asc_control()? & regs::ASC_RUN != 0 {
@@ -1107,6 +1123,7 @@ pub(crate) fn start(
             cfg,
             &session.regs,
             id.cores.count_ones(),
+            allow_idle,
             &mut objects,
         )?);
         if let Some((init, _, _)) = built.as_ref() {
