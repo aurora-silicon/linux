@@ -630,6 +630,11 @@ struct apple_sleep_ops {
 	void (*smc_warned)(struct apple_sleep *s);
 	/* Optional: at .end, last, once the watchdog is back as user space had it */
 	void (*end)(struct apple_sleep *s);
+	/*
+	 * Optional, for apple_sleep_refusal_cycled(): whether @pd's word was switched off and on
+	 * since a refused entry began, which the SoC may do on the asking driver's behalf.
+	 */
+	bool (*refusal_cycled)(struct apple_sleep *s, struct device_node *pd);
 
 	/* Pure bounded planning only; no register read/write or entry authorization. */
 	int (*plan_complex_request)(u32 observed, u32 *request);

@@ -119,6 +119,8 @@ static struct t6000_display {
 	bool undo_due;
 	/* disp0's entry is dropped here, not by the PMP's own suspend */
 	bool disp0_owned;
+	/* disp0 went down in this attempt: a sleep given up then raises it again */
+	bool disp0_cycled;
 
 	/* For the report */
 	u32 gfx_stuck, disp_stuck;
@@ -263,6 +265,7 @@ static void t6000_sleep_disp0_down(struct apple_sleep *s)
 
 	d->disp_stuck = 0;
 	d->disp0_was_requested = false;
+	d->disp0_cycled = true;
 
 	if (blk && !FIELD_GET(PS_ACTUAL, readl(fe)))
 		blk = NULL;
