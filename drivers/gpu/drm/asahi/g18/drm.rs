@@ -197,7 +197,7 @@ impl gpu::Gpu for G18DrmGpu {
         params.max_frequency_khz = 0;
         params.usc_generation = G18_USC_GENERATION;
         params.gpu_hal_generation = G18_UAPI_HAL_GENERATION;
-        params.max_commands_per_submission = 1;
+        params.max_commands_per_submission = file::MAX_COMMANDS_PER_SUBMISSION;
         if self.config.admit_graphics_scratch {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
@@ -286,7 +286,7 @@ impl FenceOps for G18SubmissionFence {
 /// Dropped unaccepted, it signals the fence with `result` and installs it.
 struct OutputPublication {
     fence: Option<UserFence<G18SubmissionFence>>,
-    syncs: KVec<file::SyncItem>,
+    syncs: KVVec<file::SyncItem>,
     input_count: usize,
     result: Result,
 }
@@ -707,7 +707,7 @@ impl queue::Queue for G18Queue {
     /// userspace nothing to wait on (Mesa's G18G split compute prepass reads
     /// GPU results after such submissions).
     fn submit(&mut self, _reg_data: &AsahiRegData<'_>, submission_id: u64,
-        syncs: KVec<file::SyncItem>,
+        syncs: KVVec<file::SyncItem>,
         in_sync_count: usize, cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>) -> Result {
         if in_sync_count > syncs.len() { return Err(EINVAL); }
