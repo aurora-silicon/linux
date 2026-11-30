@@ -59,6 +59,17 @@ static const struct dpavid_case dpavid_cases[] = {
 	  NULL, 3, 3, false },
 	{ "v2 ep 0x2a: DCPDPService class", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
 	  "DCPDPService", 3, 3, false },
+	/* T6050 dcpext0's HDMI converter: EPICUnit 0 on a dynamic interface. */
+	{ "v2 ep 0x2a: PS190 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "AppleDCPPS190", 0, 1, true },
+	{ "v2 ep 0x2a: PS190 unit 0, other interface", DPAVID_V2, DPAVSERV_ENDPOINT_V2,
+	  DPAVID_NAME, "AppleDCPPS190", 0, 5, true },
+	{ "v2 ep 0x2a: PS190 unit 1", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "AppleDCPPS190", 1, 1, false },
+	{ "v2 ep 0x2a: PS190 channel 0", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "AppleDCPPS190", 0, 0, false },
+	{ "v2 ep 0x28: PS190 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "AppleDCPPS190", 0, 1, false },
 
 	/*
 	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx converters and the
