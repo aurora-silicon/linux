@@ -18,8 +18,6 @@ use super::object::{Class, FwObject, Objects, Placement, Request};
 /// Firmware graph handles. The small root.Control and large FirmwareData are
 /// intentionally separate: only the former carries the READY acknowledgement.
 pub(crate) struct InitData {
-    /// The admitted power domain and handoff support firmware-managed idle.
-    pub(crate) allow_idle: bool,
     /// The firmware ABI these objects were encoded for.
     pub(crate) abi: FwAbi,
     pub(crate) layout: &'static wire::Layout,
@@ -331,7 +329,6 @@ pub(crate) fn build(
     );
     Ok((
         InitData {
-            allow_idle,
             abi,
             layout,
             globals: Some(graph[id::GLOBALS].clone()),

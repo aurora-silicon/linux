@@ -782,6 +782,7 @@ fn run(
     built: &mut (InitData, Channels, u32),
     cfg: &Config,
     log_buffer: Option<(u64, usize)>,
+    allow_idle: bool,
 ) -> Result {
     let dev = session.dev.clone();
     let (init, channels, _) = built;
@@ -907,7 +908,6 @@ fn run(
     // Bootstrap needs the GPU awake while the host publishes its channel indices.
     // Release that hold only where the runtime guards powered-register accesses.
     // Keep the backing policy in sync so a firmware re-import preserves idle gating.
-    let allow_idle = init.allow_idle;
     init.globals.as_ref().ok_or(ENODEV)?.w32(
         super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
         u32::from(allow_idle),
@@ -1166,6 +1166,7 @@ pub(crate) fn start(
             built.as_mut().ok_or(EINVAL)?,
             cfg,
             log_buffer,
+            allow_idle,
         )?;
         session.booted = true;
         Ok(())
