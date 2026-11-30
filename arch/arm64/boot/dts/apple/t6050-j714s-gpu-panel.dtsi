@@ -18,3 +18,5 @@
 		adj-height-mm = <189>;
 	};
 };
+
+#include "t6050-g17s-gpu-opp.dtsi"
