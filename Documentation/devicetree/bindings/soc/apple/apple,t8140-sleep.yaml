@@ -19,6 +19,7 @@ description: |
 properties:
   compatible:
     enum:
+      - apple,t6000-sleep
       - apple,t8103-sleep
       - apple,t8112-sleep
       - apple,t8122-sleep
@@ -101,6 +102,78 @@ properties:
       The DCP and the external DCPs, which must be off before a commit, in that
       order.
 
+  apple,pmgr-misc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      The PMGR misc node (apple,t6000-pmgr-misc), whose "dcs-ps" and "fabric-ps"
+      words the sleep sets: the memory clock's and the fabric's performance state.
+
+  apple,sio:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The SIO coprocessor. Its CPU (its first reg), its mailbox (mboxes) and
+      its DARTs (iommus) are stopped in the late steps while its CPU power word
+      (power-domains) is on.
+
+  apple,sleep-late-domains:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      items:
+        - description: a PMGR power-state node
+        - description: the word written to it
+    description:
+      T6000. The PMGR power-state words the late steps write right before the
+      S2R timer, in that order, each with the value written; a node may appear
+      more than once. Restored on wake.
+
+  apple,tunable-gfx-fabric:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Offset in the gfx-fabric reg.
+        - description: Bits to replace, always the whole word.
+          const: 0xffffffff
+        - description: Their value.
+    description:
+      The setup of the GPU's fabric port, applied in this order before its
+      power goes for a deep sleep, each word written as listed.
+
+  apple,tunable-disp0-fabric:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Offset in the disp0-fabric reg.
+        - description: Bits to replace, always the whole word.
+          const: 0xffffffff
+        - description: Their value.
+    description:
+      The setup of the internal display block's fabric port, applied in this order before its
+      power goes for a deep sleep, each word written as listed.
+
+  apple,tunable-dispext0-fabric:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Offset in the dispext0-fabric reg.
+        - description: Bits to replace, always the whole word.
+          const: 0xffffffff
+        - description: Their value.
+    description:
+      The setup of the first external display block's fabric port, applied in this order before its
+      power goes for a deep sleep, each word written as listed.
+
+  apple,tunable-dispext1-fabric:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Offset in the dispext1-fabric reg.
+        - description: Bits to replace, always the whole word.
+          const: 0xffffffff
+        - description: Their value.
+    description:
+      The setup of the second external display block's fabric port, applied in this order before its
+      power goes for a deep sleep, each word written as listed.
+
   apple,nco:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
@@ -125,6 +198,47 @@ required:
   - apple,display-coprocessors
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6000-sleep
+    then:
+      required:
+        - apple,wake-enable
+        - apple,pmgr-misc
+        - apple,sio
+        - apple,sleep-late-domains
+        - apple,nco
+        - apple,tunable-gfx-fabric
+        - apple,tunable-disp0-fabric
+        - apple,tunable-dispext0-fabric
+        - apple,tunable-dispext1-fabric
+      properties:
+        reg:
+          minItems: 13
+          maxItems: 13
+        reg-names:
+          items:
+            - const: wake
+            - const: ps
+            - const: ps-east
+            - const: cpu-start
+            - const: wdt
+            - const: commit
+            - const: spmi-irq
+            - const: ptd
+            - const: clk-gen
+            - const: gfx-fabric
+            - const: disp0-fabric
+            - const: dispext0-fabric
+            - const: dispext1-fabric
+    else:
+      properties:
+        apple,tunable-gfx-fabric: false
+        apple,tunable-disp0-fabric: false
+        apple,tunable-dispext0-fabric: false
+        apple,tunable-dispext1-fabric: false
   - if:
       properties:
         compatible:
