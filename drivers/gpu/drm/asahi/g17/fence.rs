@@ -868,8 +868,14 @@ impl Outputs {
         context: Arc<Context>,
         firmware_source: bool,
         compute_only: bool,
+        render: bool,
     ) -> Result<Aggregate> {
-        let source = Submission::new(context, firmware_source)?;
+        let source = Submission::new(context.clone(), firmware_source)?;
+        // Only once the ordered lease is held: an ioctl interrupted while the order window is
+        // full queued nothing, so it must not mark the context as having seen a render.
+        if render {
+            context.note_render();
+        }
         self.publish_source(source, compute_only)
     }
     pub(crate) fn publish_with_status(

@@ -612,9 +612,6 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let has_render = pending
                 .iter()
                 .any(|(command, _, _)| matches!(command, Validated::Render { .. }));
-            if has_render {
-                self.context.note_render();
-            }
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(pending.iter().map(|(cmd, _, _)| cmd.long_job())) {
                 for (command, _, _) in pending.iter_mut() {
@@ -668,6 +665,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     chunk_len += 1;
                     prev_has_outputs = destinations.has_outputs();
                 }
+                // The ordered leases are held: see Outputs::publish().
+                if has_render {
+                    self.context.note_render();
+                }
                 outputs.publish_with_status(
                     self.context.status().clone(),
                     chunks,
@@ -682,7 +683,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                         if *visible_completion || !visible_required)
                     && !pending[0].2.has_outputs()
                     && !self.has_pending_publication(&pending[0].1);
-                outputs.publish(self.context.clone(), firmware_source, compute_only)?
+                outputs.publish(self.context.clone(), firmware_source, compute_only, has_render)?
             };
             let output_fence = aggregate.fence();
             super::trace::submit(
