@@ -1,5 +1,4 @@
 name: Apple build and KUnit
-run-name: ${{ inputs.pr != '' && format('Apple KUnit full matrix for PR {0}', inputs.pr) || '' }}
 
 # Compiles every Apple driver directory with the configuration a Mac runs
 # (arm64 defconfig plus asahi.config, LLVM=1 and Rust), and runs each Apple
@@ -12,12 +11,11 @@ run-name: ${{ inputs.pr != '' && format('Apple KUnit full matrix for PR {0}', in
 #
 # KUnit tiering (same-repo PRs): the plan job picks only the suites whose
 # directories the PR changes; shared code (include/, rust/, mm/, configs,
-# Kconfig/Makefile, iommu, soc/apple, this workflow) or any doubt selects all
-# of them. The commit status "KUnit full matrix" on the PR head stays pending
-# until a full-matrix run passes for that exact head. A full run happens when
-# the PR is approved (the review starts a dispatch of this workflow for the
-# PR), on a push to an approved PR, or when the kunit-full label is added.
-# Fork PRs, pushes and plain dispatches always run the full matrix.
+# Kconfig/Makefile, iommu, soc/apple, lib/, kernel/, this workflow) or any
+# doubt selects all of them. The full matrix runs on pushes, dispatches and
+# fork PRs, on a push to an approved PR, and when the kunit-full label is
+# added. The merge train adds kunit-full (with a maintainer token, so the
+# label event starts this workflow) and waits for it to pass before merging.
 
 on:
   pull_request:
@@ -107,21 +105,13 @@ on:
       - '**/Kconfig*'
       - '**/Makefile'
       - '.github/workflows/apple-build-kunit.yml'
-  # An approval asks for the full matrix of a same-repo PR (request-full job).
-  pull_request_review:
-    types: [submitted]
   workflow_dispatch:
-    inputs:
-      pr:
-        description: Same-repo pull request to run the full KUnit matrix for (empty = this branch)
-        required: false
-        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: apple-build-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr || github.ref }}${{ ((github.event.action == 'labeled' && github.event.label.name != 'kunit-full') || github.event_name == 'pull_request_review') && format('-{0}', github.run_id) || (github.event.action == 'labeled' && '-full' || '') }}
+  group: apple-build-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && (github.event.label.name == 'kunit-full' && '-full' || format('-{0}', github.run_id)) || '' }}
   cancel-in-progress: true
 
 env:
@@ -130,7 +120,7 @@ env:
 
 jobs:
   apple-build:
-    if: ${{ github.event_name != 'pull_request_review' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && (github.event_name != 'workflow_dispatch' || inputs.pr == '') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
+    if: ${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
@@ -199,20 +189,15 @@ jobs:
 
   plan:
     name: KUnit plan
-    if: ${{ github.event_name != 'pull_request_review' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
+    if: ${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
-      statuses: write
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
-      full: ${{ steps.plan.outputs.full }}
-      pr: ${{ steps.plan.outputs.pr }}
-      head: ${{ steps.plan.outputs.head }}
-      gate: ${{ steps.plan.outputs.gate }}
     steps:
       # Reads the PR through the API only; no checkout, no PR code runs in this job.
       - name: Pick the KUnit suites for this change
@@ -223,7 +208,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          INPUT_PR: ${{ inputs.pr }}
         run: |
           cat > "$RUNNER_TEMP/plan.py" <<'PLAN'
           # KUnit tier planner for apple-build-kunit.yml (embedded in the workflow's plan job).
@@ -294,7 +278,7 @@ jobs:
               print(json.dumps(plan(files, full), separators=(",", ":")))
           PLAN
           cat > "$RUNNER_TEMP/files.py" <<'FILES'
-          # Mode, PR head and changed files, through the API. Any doubt selects the full matrix.
+          # Changed files and approval state of a same-repo PR, through the API. Any doubt selects the full matrix.
           import json, os, urllib.request
           api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
           def get(url, body=None):
@@ -303,11 +287,11 @@ jobs:
               with urllib.request.urlopen(req, timeout=60) as r:
                   return json.load(r)
           ev, repo, t = os.environ["EVENT"], os.environ["REPO"], os.environ["RUNNER_TEMP"]
-          owner, name = repo.split("/")
-          full, files, pr, head, gate = True, [], "", "", "0"
-          if ev == "pull_request_target":
-              pr, head, gate = os.environ["PR"], os.environ["HEAD"], "1"
+          full, files = True, []
+          if ev == "pull_request_target":  # forks (pull_request), pushes and dispatches always run everything
               try:
+                  owner, name = repo.split("/")
+                  pr, head = os.environ["PR"], os.environ["HEAD"]
                   q = ("query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){"
                        "reviewDecision labels(first:100){nodes{name}} reviews(last:50){nodes{state commit{oid}}}}}}")
                   d = get(api + "/graphql", {"query": q, "variables": {"o": owner, "n": name, "p": int(pr)}})["data"]["repository"]["pullRequest"]
@@ -322,51 +306,20 @@ jobs:
               except Exception as e:
                   print(f"::warning::KUnit plan: {e}; running the full matrix")
                   full, files = True, []
-          elif ev == "workflow_dispatch" and os.environ.get("INPUT_PR"):
-              # A full run for a same-repo PR (requested by an approval or by hand); forks are refused.
-              p = get(f"{api}/repos/{repo}/pulls/{int(os.environ['INPUT_PR'])}")
-              if p["state"] != "open" or (p["head"]["repo"] or {}).get("full_name") != repo:
-                  raise SystemExit(f"::error::PR {p['number']} is not an open same-repo pull request")
-              pr, head, gate = str(p["number"]), p["head"]["sha"], "1"
-          for k, v in (("full", "1" if full else "0"), ("files.txt", "\n".join(files)), ("pr", pr), ("head", head), ("gate", gate)):
-              open(f"{t}/{k}", "w").write(v)
+          open(t + "/full", "w").write("1" if full else "0")
+          open(t + "/files.txt", "w").write("\n".join(files))
           FILES
           python3 -I "$RUNNER_TEMP/files.py"
           m=$(FULL=$(cat "$RUNNER_TEMP/full") FILES=$(cat "$RUNNER_TEMP/files.txt") python3 -I "$RUNNER_TEMP/plan.py")
           n=$(printf '%s' "$m" | python3 -I -c 'import json,sys;print(len(json.load(sys.stdin)["include"]))')
-          { echo "matrix=$m"; echo "count=$n"; echo "full=$(cat "$RUNNER_TEMP/full")"
-            echo "pr=$(cat "$RUNNER_TEMP/pr")"; echo "head=$(cat "$RUNNER_TEMP/head")"; echo "gate=$(cat "$RUNNER_TEMP/gate")"; } >> "$GITHUB_OUTPUT"
-          echo "### KUnit plan: $n suite(s)" >> "$GITHUB_STEP_SUMMARY"
+          { echo "matrix=$m"; echo "count=$n"; } >> "$GITHUB_OUTPUT"
+          echo "### KUnit plan: $n of 16 suite(s)$( [ "$(cat "$RUNNER_TEMP/full")" = 1 ] && echo ' (full matrix)')" >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$m" | python3 -I -c 'import json,sys;[print("- "+x["suite"]) for x in json.load(sys.stdin)["include"]]' >> "$GITHUB_STEP_SUMMARY"
-      - name: Mark the full matrix pending for this head
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          GATE: ${{ steps.plan.outputs.gate }}
-          HEAD: ${{ steps.plan.outputs.head }}
-          STATE: pending
-          MODE: ${{ steps.plan.outputs.full == '1' && 'keep-success' || 'first' }}
-          DESC: ${{ steps.plan.outputs.full == '1' && 'Full matrix running' || 'Narrow run; the full matrix runs on approval or kunit-full' }}
-        run: |
-          [ "$GATE" = 1 ] || exit 0
-          # One owner per head: full runs own the result (pending at start, then the outcome). A narrow run
-          # only marks a head that has no status yet; any status means a full run has started and owns it.
-          # A full run never takes back a pass for this head when it starts.
-          if [ "$MODE" != terminal ]; then
-            last=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/repos/$REPO/commits/$HEAD/statuses?per_page=100" |
-              python3 -I -c 'import json,sys;print(next((x["state"] for x in json.load(sys.stdin) if x["context"]=="KUnit full matrix"),"none"))')
-            if [ "$MODE" = first ] && [ "$last" != none ]; then echo "a full run owns the status at $HEAD ($last)"; exit 0; fi
-            if [ "$last" = success ]; then echo "full matrix already passed at $HEAD; keeping it"; exit 0; fi
-          fi
-          curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-            "$GITHUB_API_URL/repos/$REPO/statuses/$HEAD" \
-            -d "{\"state\":\"$STATE\",\"context\":\"KUnit full matrix\",\"description\":\"$DESC\",\"target_url\":\"$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID\"}" >/dev/null
 
   kunit:
-    name: ${{ inputs.pr != '' && format('PR {0} KUnit {1}', inputs.pr, matrix.suite) || format('KUnit {0}', matrix.suite) }}
+    name: KUnit ${{ matrix.suite }}
     needs: plan
-    if: ${{ needs.plan.outputs.count != '0' && github.event_name != 'pull_request_review' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
+    if: ${{ needs.plan.outputs.count != '0' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
@@ -376,16 +329,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.plan.outputs.pr != '' && format('refs/pull/{0}/merge', needs.plan.outputs.pr) || '' }}
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
           persist-credentials: false
           fetch-depth: 1
       - name: Verify the PR merge ref matches this event
-        if: needs.plan.outputs.pr != ''
+        if: github.event_name == 'pull_request_target'
         env:
-          WANT: ${{ needs.plan.outputs.head }}
+          WANT: ${{ github.event.pull_request.head.sha }}
         run: |
           got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
-          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this run is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install kernel build and QEMU dependencies
         run: |
           # As sep-source.yml: avoid the hosted runner's Azure mirror.
@@ -413,59 +366,3 @@ jobs:
             --make_options LLVM=1 \
             --kunitconfig="$KUNITCONFIG" \
             --jobs="$(nproc)" --timeout=900
-
-  kunit-full:
-    name: Record KUnit full matrix
-    needs: [plan, kunit]
-    # Records the result for the PR head; never runs PR code.
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.gate == '1' && needs.plan.outputs.full == '1' }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 10
-    permissions:
-      statuses: write
-    steps:
-      - name: Record the KUnit result for this head
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          # Narrow runs write nothing here; the full run that owns the head records its outcome.
-          GATE: ${{ needs.plan.outputs.full == '1' && '1' || '0' }}
-          MODE: terminal
-          HEAD: ${{ needs.plan.outputs.head }}
-          STATE: ${{ needs.kunit.result == 'success' && 'success' || (needs.kunit.result == 'failure' && 'failure' || 'pending') }}
-          DESC: ${{ needs.kunit.result == 'success' && 'All suites passed at this head' || (needs.kunit.result == 'failure' && 'A suite failed in the full run' || 'Full run did not finish; re-run it') }}
-        run: |
-          [ "$GATE" = 1 ] || exit 0
-          # One owner per head: full runs own the result (pending at start, then the outcome). A narrow run
-          # only marks a head that has no status yet; any status means a full run has started and owns it.
-          # A full run never takes back a pass for this head when it starts.
-          if [ "$MODE" != terminal ]; then
-            last=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/repos/$REPO/commits/$HEAD/statuses?per_page=100" |
-              python3 -I -c 'import json,sys;print(next((x["state"] for x in json.load(sys.stdin) if x["context"]=="KUnit full matrix"),"none"))')
-            if [ "$MODE" = first ] && [ "$last" != none ]; then echo "a full run owns the status at $HEAD ($last)"; exit 0; fi
-            if [ "$last" = success ]; then echo "full matrix already passed at $HEAD; keeping it"; exit 0; fi
-          fi
-          curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-            "$GITHUB_API_URL/repos/$REPO/statuses/$HEAD" \
-            -d "{\"state\":\"$STATE\",\"context\":\"KUnit full matrix\",\"description\":\"$DESC\",\"target_url\":\"$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID\"}" >/dev/null
-
-  request-full:
-    name: Request the full KUnit matrix
-    # An approval of a same-repo PR dispatches this workflow from main for the PR (GITHUB_TOKEN
-    # dispatches do start workflows). Forks always run the full matrix and need no request.
-    if: ${{ github.event_name == 'pull_request_review' && github.event.review.state == 'approved' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-    steps:
-      - env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-            "$GITHUB_API_URL/repos/$REPO/actions/workflows/apple-build-kunit.yml/dispatches" \
-            -d "{\"ref\":\"$BRANCH\",\"inputs\":{\"pr\":\"$PR\"}}"
