@@ -6,6 +6,7 @@
 #include <linux/time64.h>
 #include <linux/types.h>
 
+struct apple_connector;
 struct apple_dcp;
 
 /*
@@ -91,12 +92,25 @@ dcp_hdmi_classify_edge(u64 *falling_ns, bool *late_rising, u64 *claimed_ns,
  * interval, or once the firmware has not plugged the display again within
  * DCP_HDMI_HOLD_MS.  Any other unplug is reported at once, as before.
  *
+ * A hold belongs to the attachment it was taken on: the HDMI display's
+ * connector on the DCP's attachment generation.  Once the DCP drives
+ * anything else (the HDMI display yielded, a Type-C display took the
+ * pipeline, any new attachment), the hold is dropped: neither its report
+ * nor a later replug may act on the new sink.  The yield already reported
+ * the HDMI display gone.
+ *
  * The caller serializes these with the HDMI port's lock; times are jiffies.
  */
+struct dcp_hdmi_attachment {
+	struct apple_connector *sink;	/* the HDMI connector driven, NULL: none */
+	u64 generation;		/* the DCP's attachment generation */
+};
+
 struct dcp_hdmi_blink {
 	unsigned long poweron;	/* when dcp_poweron() last lit the display, 0: never */
 	unsigned long until;	/* a firmware unplug is held before this, 0: none */
 	unsigned long held;	/* when a firmware unplug was held, 0: none is */
+	struct dcp_hdmi_attachment attachment;	/* what the held unplug is for */
 	bool low;		/* HPD fell within DCP_HDMI_HOLD_MS of the power-on */
 };
 
@@ -143,45 +157,85 @@ static inline void dcp_hdmi_blink_hpd(struct dcp_hdmi_blink *b, bool high,
 	b->low = false;
 }
 
+/* Drop a hold and the window: the DCP left the attachment. True: one was held. */
+static inline bool dcp_hdmi_blink_drop(struct dcp_hdmi_blink *b)
+{
+	bool held = b->held;
+
+	b->held = 0;
+	b->until = 0;
+	b->low = false;
+	b->attachment = (struct dcp_hdmi_attachment){};
+	return held;
+}
+
 /*
- * The firmware reports the display unplugged, @now. True: hold the unplug
- * (it is already held, or HPD blinked after a power-on and is high again).
- * False: report it, as before.
+ * A hold taken on another attachment than @cur, the one the DCP drives now,
+ * is dropped. True: no hold is left, or the one left belongs to @cur.
+ */
+static inline bool dcp_hdmi_blink_current(struct dcp_hdmi_blink *b,
+					  const struct dcp_hdmi_attachment *cur)
+{
+	if (!b->held)
+		return true;
+	if (cur->sink && b->attachment.sink == cur->sink &&
+	    b->attachment.generation == cur->generation)
+		return true;
+	dcp_hdmi_blink_drop(b);
+	return false;
+}
+
+/*
+ * The firmware reports the display of @cur unplugged, @now. True: hold the
+ * unplug (it is already held, or HPD blinked after a power-on and is high
+ * again). False: report it, as before.
  */
 static inline bool dcp_hdmi_blink_unplug(struct dcp_hdmi_blink *b,
-					 unsigned long now)
+					 unsigned long now,
+					 const struct dcp_hdmi_attachment *cur)
 {
+	if (!cur->sink || !dcp_hdmi_blink_current(b, cur))
+		return false;
 	if (b->held)
 		return true;
 	if (!b->until || !time_before(now, b->until))
 		return false;
 	b->until = 0;
 	b->held = dcp_hdmi_blink_stamp(now);
+	b->attachment = *cur;
 	return true;
 }
 
-/* The firmware plugs the display again. True: that ends a held unplug. */
-static inline bool dcp_hdmi_blink_replug(struct dcp_hdmi_blink *b)
+/*
+ * The firmware plugs a display again, on @cur. True: that ends a held
+ * unplug of the same attachment.
+ */
+static inline bool dcp_hdmi_blink_replug(struct dcp_hdmi_blink *b,
+					 const struct dcp_hdmi_attachment *cur)
 {
-	bool held = b->held;
-
+	if (!dcp_hdmi_blink_current(b, cur) || !b->held)
+		return false;
 	b->held = 0;
-	return held;
+	b->attachment = (struct dcp_hdmi_attachment){};
+	return true;
 }
 
 /*
  * A held unplug, the debounce interval after it was held or last checked,
- * with HPD read as @level (negative: the read failed), @now.
+ * with HPD read as @level (negative: the read failed), @now, while the DCP
+ * drives @cur.
  */
 static inline enum dcp_hdmi_blink_action
-dcp_hdmi_blink_check(struct dcp_hdmi_blink *b, int level, unsigned long now)
+dcp_hdmi_blink_check(struct dcp_hdmi_blink *b, int level, unsigned long now,
+		     const struct dcp_hdmi_attachment *cur)
 {
-	if (!b->held)
+	if (!dcp_hdmi_blink_current(b, cur) || !b->held)
 		return DCP_HDMI_BLINK_NONE;
 	if (level > 0 &&
 	    time_before(now, b->held + msecs_to_jiffies(DCP_HDMI_HOLD_MS)))
 		return DCP_HDMI_BLINK_WAIT;
 	b->held = 0;
+	b->attachment = (struct dcp_hdmi_attachment){};
 	return DCP_HDMI_BLINK_REPORT;
 }
 
@@ -204,5 +258,6 @@ void dcp_hdmi_powered_on(struct apple_dcp *dcp);
 void dcp_hdmi_hpd_observed(struct apple_dcp *dcp, bool high, bool debounced);
 bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp);
 bool dcp_hdmi_replugged(struct apple_dcp *dcp);
+void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why);
 
 #endif /* __APPLE_DCP_HDMI_H__ */

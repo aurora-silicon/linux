@@ -3507,6 +3507,8 @@ void dcp_hdmi_yield_link(struct apple_dcp *dcp)
 {
 	int tries = 5, ret;
 
+	/* The yield reports the display gone: an unplug held for it is moot. */
+	dcp_hdmi_drop_hold(dcp, "the HDMI display yields");
 	disconnected_hpd_event(dcp->connector);
 	/* A link the firmware keeps retrying is released between attempts. */
 	while ((ret = dcp_dptx_disconnect(dcp, 0)) && --tries)

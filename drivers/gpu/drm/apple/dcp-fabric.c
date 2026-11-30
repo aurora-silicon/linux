@@ -756,6 +756,8 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
+	/* Nothing held for the HDMI display may reach the Type-C sink. */
+	dcp_hdmi_drop_hold(dcp, "a Type-C display takes the pipeline");
 	dcp_modes_begin_attachment(dcp);
 	apple_connector_edid_set_live(dcp->connector, false);
 	dcp->phy = route->phy;
