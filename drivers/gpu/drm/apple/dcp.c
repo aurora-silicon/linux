@@ -5116,7 +5116,7 @@ static int dcp_ext26_start_services(struct apple_dcp *dcp)
 static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
 {
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
-	    (!dcp->dcpext && !dcp->nr_typec_routes) || dcp->hw.dptx_endpoint)
+	    !dcp_has_external_output(dcp) || dcp->hw.dptx_endpoint)
 		return;
 	if (!apple_rtkit_has_endpoint(dcp->rtk, DPTX_CONTROLLER_ENDPOINT) ||
 	    !apple_rtkit_has_endpoint(dcp->rtk, DPTX_ENDPOINT))
@@ -11895,6 +11895,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
 	.link_report = true,
 	/* Its ports are announced on firmware 27's default endpoint. */
 	.dptx_endpoint = DPTX_ENDPOINT_V2,
+	/* The HDMI port's DCPAV service (AppleDCPPS190): see dcpavserv_identity(). */
+	.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2,
 };
 
 /*

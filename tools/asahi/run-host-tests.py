@@ -95,7 +95,7 @@ ASAHI_TESTS = {
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
-                       'ignore-typec-routes'], []),
+                       'ignore-typec-routes', 'ignore-fixed-phy'], []),
     'dptx-set-active-lane-count-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-fixed-phy', 'skip-all-unexpected'], []),
     'dcpext26-wire-tests.py': [([], PASS)],
@@ -418,6 +418,9 @@ ASAHI_TESTS = {
                                    'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
                                    'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
                                    'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
+    'g17-output-fence-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
+                                   'check-outside-lock'), []),
     'g17-owner-release-order-tests.py': [([], PASS)],
     'g17-pool-release-tests.py': [([], PASS)],
     # no-drain-release is the old rule: only a lease ends a slot's quarantine.
@@ -479,6 +482,7 @@ ASAHI_TESTS = {
     'pmp-agx-vote-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'pmp-floor-tests.py': [([], PASS)] + mutations('--mutant', ['no-hold', 'no-rate', 'no-streak', 'bad-word', 'foreign-ok', 'no-names', 'no-sum', 'zero-ok', 'lane-wide', 'class-twice'], []),
     'pmp-j613-hwmon-tests.py': [([], PASS)],
+    'pmp-thermal-poll-tests.py': [([], PASS)],
     'pmu-rtc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
@@ -562,7 +566,7 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-als.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
