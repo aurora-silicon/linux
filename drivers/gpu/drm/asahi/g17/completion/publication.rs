@@ -293,6 +293,8 @@ impl Publication {
         let handle = kernel::dma_fence::Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (crate::g17::dependency::FailureLog::new()?, 1),
+            open_failure: AtomicU64::new(0),
             member: crate::g17::fence::Aggregate::test_member(contexts)?,
             destinations: super::Destinations::empty(),
         };
@@ -321,6 +323,8 @@ mod tests {
         let handle = Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (crate::g17::dependency::FailureLog::new().unwrap(), 1),
+            open_failure: AtomicU64::new(0),
             member: Aggregate::test_member(contexts).unwrap(),
             destinations: Destinations::empty(),
         };
@@ -347,7 +351,12 @@ mod tests {
         assert_eq!(fence_status(&cons_fence), 0);
         assert_eq!(fence_status(&down_fence), 0);
 
+        let (log, sequence) = &consumer.output.failure_log;
+        let since = log.since();
+        assert!(!log.failed(since, Some(*sequence)));
         producer.finish(Err(EIO));
+        assert!(log.failed(since, Some(*sequence)));
+        assert_eq!(log.since(), since + 1);
         assert_eq!(fence_status(&prod_fence), EIO.to_errno());
         assert_eq!(fence_status(&cons_fence), PRODUCER_FAILED.to_errno());
         assert_eq!(fence_status(&down_fence), PRODUCER_FAILED.to_errno());

@@ -216,14 +216,26 @@ impl Destinations {
 
 /// Public outputs do not own physical command resources or a scheduler job.
 struct Output {
+    failure_log: (Arc<super::dependency::FailureLog>, u64),
+    // A raw failure may signal the scheduler fence before public output is ready.
+    open_failure: AtomicU64,
     fence: UserFence<CompletionFence>,
     member: Member,
     destinations: Destinations,
 }
 
 impl Output {
+    fn begin_failure(&self) {
+        let count = self.failure_log.0.begin(self.failure_log.1);
+        self.open_failure.store(count, Ordering::Release);
+    }
+
     /// `status` is the command's VM status.
     fn publish(&self, result: Result<[u64; 4]>, status: &VmStatus) {
+        let entry = result.is_err().then(|| {
+            let open = self.open_failure.swap(0, Ordering::AcqRel);
+            if open == 0 { self.failure_log.0.begin(self.failure_log.1) } else { open }
+        });
         match result {
             Ok(ticks) => {
                 self.destinations.write(ticks);
@@ -235,6 +247,18 @@ impl Output {
             }),
         }
         self.member.complete(result.map(|_| ()));
+        if let Some(entry) = entry {
+            self.failure_log.0.end(entry);
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let entry = *self.open_failure.get_mut();
+        if entry != 0 {
+            self.failure_log.0.end(entry);
+        }
     }
 }
 
@@ -300,6 +324,8 @@ impl HostOutput {
         let handle = Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (super::dependency::FailureLog::new()?, 1),
+            open_failure: AtomicU64::new(0),
             member: fence::Aggregate::test_member(contexts)?,
             destinations: Destinations::empty(),
         };
@@ -451,9 +477,6 @@ pub(crate) struct Completion {
     // Present only when this command's public result may wait for a
     // predecessor's host writes. DRM credits must follow the terminal result.
     terminal: Option<UserFence<CompletionFence>>,
-    /// The failure log of this command's engine and its sequence there: a failure is noted before
-    /// the command's fence signals ([`super::dependency::FailureLog`]).
-    failure_log: (Arc<super::dependency::FailureLog>, u64),
     compute: Option<PooledTimestamps>,
     #[pin]
     m5_compute: Mutex<Option<M5ComputeTimestamps>>,
@@ -519,6 +542,8 @@ impl Completion {
             fence,
             member,
             destinations,
+            failure_log,
+            open_failure: AtomicU64::new(0),
         };
         let output = HostOutput::new(
             output,
@@ -538,7 +563,6 @@ impl Completion {
                 status: context.status().clone(),
                 output,
                 terminal,
-                failure_log,
                 compute,
                 m5_compute <- new_mutex!(None, "M5 queue timestamps"),
                 is_compute,
@@ -586,13 +610,11 @@ impl Completion {
     /// its engine's failure log before either signals and done after both, so a consumer finds
     /// it either through this command's fence status or through the log (`FailureLog`).
     fn signal_result(&self, result: Result<[u64; 4]>) {
-        let (log, sequence) = &self.failure_log;
-        let entered = result.is_err().then(|| log.begin(*sequence));
+        if result.is_err() {
+            self.output.output().begin_failure();
+        }
         self.signal_terminal(result);
         self.output.finish(result, &self.status);
-        if let Some(entered) = entered {
-            log.end(entered);
-        }
     }
     /// All fallible scheduler setup has succeeded. Failures from this point
     /// must be visible through VM_STATUS before the accepted job's fence.
