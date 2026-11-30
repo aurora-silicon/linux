@@ -605,6 +605,14 @@ struct apple_dart {
 
 	u32 save_tcr[DART_MAX_STREAMS];
 	u32 save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
+	/*
+	 * A locked DART that the T6000 firmware-driven sleep resets: its lock word and stream
+	 * enables, saved with the streams, and whether they were.
+	 */
+	bool locked_sleep;
+	bool locked_saved;
+	u32 save_config;
+	u32 save_enable[BITS_TO_U32(DART_MAX_STREAMS)];
 
 	u64 *locked_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
 	/* Values published by this driver into initially vacant root slots. */
@@ -7009,6 +7017,7 @@ params_done:
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
 	/* Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait() waits out. */
 	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node);
+	dart->locked_sleep = dart->locked && apple_t6000_sleep_described();
 	/*
 	 * Preserve our retained-root path when no reserved-table handoff exists.
 	 * T6050's boot loader leaves every display DART locked on four-level
@@ -7904,9 +7913,24 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	if (dart->power_retained || dart->retained_mtp)
 		return 0;
 
-	/* Locked DARTs can't be restored so skip saving their registers. */
-	if (dart->locked)
+	/*
+	 * Locked DARTs can't be restored so skip saving their registers, unless the T6000 sleep
+	 * resets them: the firmware's page tables stay in memory. A runtime suspend saves them
+	 * too, as it may be the last one before the sleep. Resume writes them back only when the
+	 * DART really lost its state.
+	 */
+	if (dart->locked && !dart->locked_sleep)
 		return 0;
+
+	if (dart->locked) {
+		unsigned int idx;
+
+		dart->save_config = apple_dart_readl(dart, dart->hw->lock);
+		for (idx = 0; idx < BITS_TO_U32(dart->num_streams); idx++)
+			dart->save_enable[idx] =
+				apple_dart_readl(dart, dart->hw->enable_streams + 4 * idx);
+		dart->locked_saved = true;
+	}
 
 	apple_dart_save_state(dart);
 	return 0;
@@ -8286,8 +8310,27 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		return 0;
 
 	/* Locked DARTs can't be restored, and they should not need it */
-	if (dart->locked)
+	if (dart->locked && (!dart->locked_saved || apple_dart_state_retained(dart)))
 		return 0;
+
+	/*
+	 * The T6000 sleep reset it: put back what the boot loader set up, then the lock, then
+	 * drop whatever the TLBs picked up meanwhile.
+	 */
+	if (dart->locked) {
+		for (sid = 0; sid < dart->num_streams; sid++) {
+			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+				apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+						  DART_TTBR(dart, sid, idx));
+			apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+		}
+		for (idx = 0; idx < BITS_TO_U32(dart->num_streams); idx++)
+			apple_dart_writel(dart, dart->save_enable[idx],
+					  dart->hw->enable_streams + 4 * idx);
+		apple_dart_writel(dart, dart->save_config, dart->hw->lock);
+		apple_dart_invalidate_each_stream(dart);
+		return 0;
+	}
 
 	/*
 	 * Not for a DART restored at every power-up, as macOS's SPTM does (its
