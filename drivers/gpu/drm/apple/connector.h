@@ -38,6 +38,9 @@ struct apple_connector {
 	/* The pipeline currently driving this connector, NULL if unrouted. */
 	struct platform_device *dcp;
 
+	/* An external display's DDC bus (dcp-ddc.c), NULL for a panel. */
+	struct i2c_adapter *ddc;
+
 	/*
 	 * A Type-C connector has one encoder covering its allowed pipelines.
 	 * T6050 has a connector per port/pipeline pair with a single CRTC;
@@ -59,6 +62,9 @@ struct apple_connector {
 	bool edid_live;
 	u64 drm_edid_generation;
 	u64 drm_edid_service_epoch;
+	/* The published EDID's identity, for the link report: maker, product, block 0's CRC */
+	u16 edid_maker, edid_product;
+	u32 edid_crc;
 
 	/* Workqueue for sending hotplug events to the associated device */
 	struct work_struct hotplug_wq;
@@ -86,6 +92,12 @@ struct apple_connector {
 	 * chosen one; -1 until then, and nothing is sent.
 	 */
 	int bl_level;
+	/*
+	 * The height limit of the probe in progress (fill_modes(), under
+	 * mode_config.mutex): a client whose surface is shorter than the panel,
+	 * the console's, is offered the notch-free modes (dcp-notch.h).
+	 */
+	u32 probe_max_y;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)
