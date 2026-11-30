@@ -821,7 +821,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c6: i2c@429028000 {
@@ -835,7 +834,6 @@
 		power-domains = <&ps_i2c6>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c8: i2c@429030000 {
@@ -849,7 +847,6 @@
 		power-domains = <&ps_i2c8>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	fpwm0: pwm@429040000 {
