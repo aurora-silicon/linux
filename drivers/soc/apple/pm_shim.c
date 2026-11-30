@@ -595,6 +595,12 @@ void sep_pm_power_release(void *ptr)
 	regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_MIN, 0);
 }
 
+/* The enclave's inbox after a deep sleep, enabled as macOS does if it reads off. */
+void sep_pm_inbox_on(void *mbox)
+{
+	apple_mbox_set_send_enabled(mbox, true);
+}
+
 /*
  * Keeps the DART driver off a DART whose domain the enclave left off, as macOS takes the
  * mapper inactive: after a wake that failed to start the enclave again.

@@ -55,6 +55,7 @@ extern "C" {
     fn sep_pm_power_on(dev: *mut c_void) -> c_int;
     fn sep_pm_power_release(dev: *mut c_void);
     fn sep_pm_dart_gate(dev: *mut c_void) -> c_int;
+    fn sep_pm_inbox_on(mbox: *mut c_void);
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
 }
 
@@ -199,6 +200,12 @@ pub(crate) fn power_on(dev: &kernel::device::Device) -> Result<()> {
 pub(crate) fn power_release(dev: &kernel::device::Device) {
     // SAFETY: `dev` is the bound SEP device.
     unsafe { sep_pm_power_release(dev.as_raw().cast()) };
+}
+
+/// Enables the enclave's inbox after a deep sleep, if it reads off.
+pub(crate) fn inbox_on(mbox: *mut kernel::bindings::apple_mbox) {
+    // SAFETY: `mbox` is the enclave's live mailbox.
+    unsafe { sep_pm_inbox_on(mbox.cast()) };
 }
 
 /// Keeps the DART driver off the enclave's DART after a wake that failed.

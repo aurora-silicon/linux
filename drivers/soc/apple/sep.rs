@@ -2046,12 +2046,19 @@ impl SepData {
     fn sleep_resume_handshake(&self) -> Result<()> {
         pm::dart_restore(&self.dev);
         self.resume_state.store(Self::RESUME_TZ0, Relaxed);
+        // As macOS starts the enclave: the inbox, the outbox, then the receive interrupt.
+        match self.mbox.lock().as_ref() {
+            Some(mbox) => {
+                pm::inbox_on(mbox.as_raw());
+                mbox.set_recv_enabled(true);
+            }
+            None => return Err(ENODEV),
+        }
         self.sleep_release_rx();
         // sepOS stays silent until the boot endpoint rings, and the ROM answers TZ0 within
         // milliseconds: ring at once, as macOS's boot of the enclave does.
         match self.mbox.lock().as_ref() {
             Some(mbox) => {
-                mbox.set_recv_enabled(true);
                 let msg = Message {
                     msg0: u64::from(proto::EP_BOOT)
                         | (proto::MSG_BOOT_TZ0 << proto::MSG_TYPE_SHIFT),
