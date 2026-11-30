@@ -14,6 +14,14 @@ on:
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
       - '.github/workflows/dt-checks.yml'
+  pull_request_target:
+    branches: [main]
+    paths:
+      - 'arch/arm64/boot/dts/apple/**'
+      - 'Documentation/devicetree/bindings/**'
+      - 'include/dt-bindings/**'
+      - 'scripts/dtc/**'
+      - '.github/workflows/dt-checks.yml'
   push:
     branches: [main]
     paths:
@@ -28,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dt-checks-${{ github.event.pull_request.number || github.ref }}
+  group: dt-checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -36,28 +44,42 @@ env:
 
 jobs:
   dt-checks:
-    runs-on: ubuntu-24.04
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 0
           filter: tree:0
 
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install the tools
         run: |
-          # Avoid the hosted runner's Azure mirror after repeated DNS failures.
-          # Keep signed Ubuntu archive/security suites and fail on update errors.
+          # Avoid the hosted runner's Azure mirror after repeated DNS failures,
+          # and drop third-party apt sources (e.g. packages.microsoft.com) so
+          # their transient 403/5xx errors do not abort APT::Update::Error-Mode=any.
           if [ -f /etc/apt/apt-mirrors.txt ]; then
             printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
               sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
-          sudo apt-get update -q -o APT::Update::Error-Mode=any
-          sudo apt-get install -y -q flex bison bc libyaml-dev clang-$CLANG_VERSION lld-$CLANG_VERSION llvm-$CLANG_VERSION swig device-tree-compiler
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -q -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 flex bison bc libyaml-dev clang-$CLANG_VERSION lld-$CLANG_VERSION llvm-$CLANG_VERSION swig device-tree-compiler
           echo "/usr/lib/llvm-$CLANG_VERSION/bin" >> "$GITHUB_PATH"
           pip install --quiet dtschema yamllint pylibfdt
 
@@ -67,7 +89,7 @@ jobs:
       - name: CHECK_DTBS and dt_binding_check, base vs head
         id: dt
         env:
-          EVENT: ${{ github.event_name }}
+          EVENT: ${{ github.event_name == 'pull_request_target' && 'pull_request' || github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: |
           head=$(git rev-parse HEAD)
