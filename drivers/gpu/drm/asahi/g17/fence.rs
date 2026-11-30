@@ -734,6 +734,7 @@ pub(crate) struct Outputs {
     chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
+    installed: bool,
 }
 impl Outputs {
     pub(crate) fn new(
@@ -768,11 +769,12 @@ impl Outputs {
             chunks: KVec::new(),
             result: Err(ECANCELED),
             cumulative,
+            installed: false,
         })
     }
     /// Whether the outputs carry this submission's fence already.
     pub(crate) fn published(&self) -> bool {
-        self.submission.is_some()
+        self.installed
     }
     pub(crate) fn inputs(&self) -> &[SyncItem] {
         &self.syncs[..self.input_count]
@@ -816,6 +818,7 @@ impl Outputs {
         } else {
             install(self.syncs.drain(self.input_count..), &submission.fence());
         }
+        self.installed = true;
         Ok(submission)
     }
     pub(crate) fn finish(mut self, result: Result) -> Result {
@@ -829,8 +832,10 @@ impl Drop for Outputs {
             chunk.finish_enqueue(self.result);
         }
         if let Some(submission) = self.submission.take() {
-            if let Some(bundle) = &mut self.cumulative {
-                bundle.fail(&submission.fence());
+            if !untouched_refusal(self.installed, &self.result) {
+                if let Some(bundle) = &mut self.cumulative {
+                    bundle.fail(&submission.fence());
+                }
             }
             submission.finish_enqueue(self.result);
             return;

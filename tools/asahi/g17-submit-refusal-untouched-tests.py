@@ -69,6 +69,14 @@ def check(files):
         failures.append('FAIL line 3: submit reports allocation_failure on a refusal')
     if 'super::fence::submit_result(outputs.published(), result)' not in submit:
         failures.append('FAIL line 4: a late ENOMEM/ENOSPC is not returned as EIO')
+    publish = item(fence, 'fn publish_source(')
+    state = item(fence, 'pub(crate) fn published(')
+    if ('self.installed' not in state
+            or not 0 <= publish.find('bundle.publish(') < publish.find('self.installed = true;')
+            or 'if !untouched_refusal(self.installed, &self.result)' not in drop):
+        failures.append('FAIL: cumulative allocation failure publishes the private aggregate')
+    if 'if super::fence::untouched_refusal(outputs.published(), &result)' not in submit:
+        failures.append('FAIL: refusal trace exposes a private fence')
     ioctl = item(files['file.rs'], 'pub(crate) fn submit(\n        device: &AsahiDrmDevice,')
     if 'if data.flags != 0 || data.pad != 0 {' not in ioctl:
         failures.append('FAIL line 5: drm_asahi_submit::flags is not MBZ')
