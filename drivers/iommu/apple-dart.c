@@ -2979,11 +2979,27 @@ static int __apple_dart_dcp_domain_flush(struct apple_dart_domain *domain);
  * hold the stream's lock, which the power-up takes; apple_dart_host_lock()).
  * A power-up that completed meanwhile confirmed the power in the same step.
  */
+/*
+ * A hibernation .restore deferred to its display's power-up
+ * (apple_dart_restore()): the restoring boot's loader locked the DART again
+ * with roots of its own, which hold none of this kernel's tables, and its
+ * block may not answer. Until apple_dart_display_restore() nothing reads or
+ * writes its registers: a flush has nothing of ours to drop, and a map that
+ * would need its live roots fails instead.
+ */
+static bool apple_dart_restore_deferred(struct apple_dart *dart)
+{
+	return IS_ENABLED(CONFIG_HIBERNATION) && READ_ONCE(dart->restore_pending);
+}
+
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *domain)
 {
 	struct apple_dart *dart = domain->dcp->dart;
 	int ret;
 
+	/* See apple_dart_restore_deferred(): no register of it is touched. */
+	if (apple_dart_restore_deferred(dart))
+		return 0;
 	if (!apple_dart_pm_get(dart)) {
 		if (READ_ONCE(dart->host_off))
 			return 0;
@@ -3048,6 +3064,8 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 		for (j = 0; j < BITS_TO_LONGS(stream.dart->num_streams); j++)
 			stream.sidmap[j] = atomic_long_read(&map->sidmap[j]);
 		if (bitmap_empty(stream.sidmap, stream.dart->num_streams))
+			continue;
+		if (apple_dart_restore_deferred(stream.dart))
 			continue;
 		/*
 		 * Its display is powered off: publish to memory only. With its streams off
@@ -3207,6 +3225,9 @@ static int apple_dart_check_fw_map(struct apple_dart_domain *domain, u64 dva,
 
 		if (!dart->fw_handoff && !dart->fw_mirror)
 			continue;
+		/* Its live roots are the loader's until the deferred restore. */
+		if (apple_dart_restore_deferred(dart))
+			return -EBUSY;
 		spin_lock_irqsave(&dart->lock, flags);
 		for (off = 0; off < size; off += dart->pgsize) {
 			u64 addr = dva + off;
@@ -8469,7 +8490,7 @@ static int apple_dart_restore(struct device *dev)
 
 	/* No register of a block its display consumer took down can be read before it is up. */
 	if (READ_ONCE(dart->display_unpowered)) {
-		dart->restore_pending = true;
+		WRITE_ONCE(dart->restore_pending, true);
 		dev_dbg(dev, "hibernation restore deferred to its display's power-up\n");
 		return 0;
 	}
@@ -8511,7 +8532,7 @@ int apple_dart_display_restore(struct device *dev)
 #ifdef CONFIG_HIBERNATION
 	if (!dart->restore_pending)
 		return 0;
-	dart->restore_pending = false;
+	WRITE_ONCE(dart->restore_pending, false);
 	ret = apple_dart_system_resume(dev);
 	if (ret || !dart->locked) {
 		if (ret)

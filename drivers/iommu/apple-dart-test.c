@@ -481,6 +481,59 @@ static void apple_dart_test_unmap_flush_after_publish_failure(struct kunit *test
 	pm_runtime_disable(other->dev);
 }
 
+/*
+ * A display DART whose hibernation .restore waits for its display's power-up:
+ * its registers aren't touched, while the domain's other DARTs still flush.
+ */
+static void apple_dart_test_restore_deferred(struct kunit *test)
+{
+	struct iommu_iotlb_gather gather = { .start = 0, .end = SZ_16K - 1 };
+	struct apple_dart_domain *domain;
+	struct apple_dart *pending, *other;
+	struct io_pgtable *iop;
+	u64 ours[] = { 0x3001, 0, 0, 0 };
+	u32 sentinel = 0x40;
+
+	if (!IS_ENABLED(CONFIG_HIBERNATION))
+		kunit_skip(test, "needs CONFIG_HIBERNATION");
+	pending = apple_dart_test_t8110(test, "apple-dart-restore-pending");
+	pending->pgsize = SZ_16K;
+	pending->restore_pending = true;
+	other = apple_dart_test_t8110(test, "apple-dart-restore-other");
+	other->pgsize = SZ_16K;
+
+	iop = kunit_kzalloc(test, sizeof(*iop), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iop);
+	iop->cfg.apple_dart_cfg.n_ttbrs = 1;
+	iop->cfg.apple_dart_cfg.ttbr[0] = ours;
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	domain->pgtbl_ops = &iop->ops;
+	domain->stream_maps[0].dart = pending;
+	atomic_long_set(&domain->stream_maps[0].sidmap[0], 1);
+	domain->stream_maps[1].dart = other;
+	atomic_long_set(&domain->stream_maps[1].sidmap[0], 1);
+
+	writel(sentinel, pending->regs + DART_T8110_TLB_CMD);
+	writel(sentinel, other->regs + DART_T8110_TLB_CMD);
+	apple_dart_iotlb_sync(&domain->domain, &gather);
+	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
+	KUNIT_EXPECT_NE(test, readl(other->regs + DART_T8110_TLB_CMD), sentinel);
+
+	/* A map that would need the loader's live roots fails without a read. */
+	pending->fw_mirror = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_check_fw_map(domain, 0, 0x80000000ULL,
+						      SZ_16K, IOMMU_READ),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&pending->dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&other->dev->power.usage_count), 0);
+	pending->restore_pending = false;
+	pm_runtime_disable(pending->dev);
+	pm_runtime_disable(other->dev);
+}
+
 static void apple_dart_test_gated_commands(struct kunit *test)
 {
 	struct apple_dart_stream_map stream = {};
@@ -1817,6 +1870,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_fw_mirror_prot),
 	KUNIT_CASE(apple_dart_test_display_keep),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),
+	KUNIT_CASE(apple_dart_test_restore_deferred),
 	KUNIT_CASE(apple_dart_test_gated_commands),
 	KUNIT_CASE(apple_dart_test_resume_commands_failure),
 	KUNIT_CASE(apple_dart_test_tunnel_restore),
