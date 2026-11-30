@@ -5,6 +5,7 @@
 #include "isp-ipc-layout.h"
 
 #include <asm/io.h>
+#include <linux/cacheflush.h>
 #include <linux/delay.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
@@ -356,9 +357,15 @@ static int isp_check_coproc_t6040(struct apple_isp *isp)
 	u32 control = isp_coproc_read32(isp, isp_coproc_control(isp));
 	u64 rvbar = readq(isp->coproc + ISP_COPROC_RVBAR);
 
-	if (control) {
+	/*
+	 * Our own power-down leaves the start word where the domain kept
+	 * it; the boot writes 0 then the start word as for a fresh start.
+	 */
+	if (control &&
+	    !(isp->coproc_left && control == ISP_COPROC_CONTROL_START)) {
 		isp_err(isp, "coprocessor already started (control 0x%x)\n",
 			control);
+		isp->coproc_left = false;
 		return -EBUSY;
 	}
 
@@ -371,11 +378,35 @@ static int isp_check_coproc_t6040(struct apple_isp *isp)
 	return 0;
 }
 
+/*
+ * The reset of the ISPs before T8140 and T6040 reads two words until they are
+ * 0, at most this many times each with no wait between reads, and goes on
+ * whatever they read. A word that is still set after the last read is not a
+ * fault: on M1 Pro the first word and on M2 the second one stays set on every
+ * boot and the camera works. The WFI poll that follows is the check that
+ * fails the reset. The reads, their offsets and this bound come from the
+ * original driver and have no known source (aurora-silicon/linux#2318), so
+ * each word's last value and number of reads are reported at debug level.
+ */
+#define ISP_COPROC_DRAIN_READS 128
+
+static void isp_drain_coproc_word(struct apple_isp *isp, u32 reg)
+{
+	unsigned int reads = 0;
+	u32 val;
+
+	do {
+		val = isp_coproc_read32(isp, reg);
+		reads++;
+	} while (val && reads < ISP_COPROC_DRAIN_READS);
+
+	isp_dbg(isp, "coprocessor word %#x read %#x after %u reads\n", reg, val,
+		reads);
+}
+
 static int isp_reset_coproc(struct apple_isp *isp)
 {
-	int retries;
 	u32 status;
-	u32 val;
 
 	if (isp->hw->gen == ISP_GEN_T8140)
 		return isp_reset_coproc_t8140(isp);
@@ -396,17 +427,8 @@ static int isp_reset_coproc(struct apple_isp *isp)
 	isp_coproc_write32(isp, ISP_COPROC_IRQ_MASK_4, 0xffffffff);
 	isp_coproc_write32(isp, ISP_COPROC_IRQ_MASK_5, 0xffffffff);
 
-	for (retries = 0; retries < 128; retries++) {
-		val = isp_coproc_read32(isp, 0x818);
-		if (val == 0)
-			break;
-	}
-
-	for (retries = 0; retries < 128; retries++) {
-		val = isp_coproc_read32(isp, 0x81c);
-		if (val == 0)
-			break;
-	}
+	isp_drain_coproc_word(isp, ISP_COPROC_DRAIN_0);
+	isp_drain_coproc_word(isp, ISP_COPROC_DRAIN_1);
 
 	if (readl_poll_timeout(isp->coproc + ISP_COPROC_STATUS, status,
 			       status & ISP_COPROC_IN_WFI,
@@ -419,10 +441,19 @@ static int isp_reset_coproc(struct apple_isp *isp)
 	return 0;
 }
 
+/* Write CPU stores out to memory, for a coprocessor that might not snoop them. */
+static void isp_clean_to_poc(void *addr, size_t size)
+{
+#ifdef CONFIG_ARM64
+	dcache_clean_poc((unsigned long)addr, (unsigned long)addr + size);
+#endif
+}
+
 /*
  * With hw->fw_restore, put the firmware memory back as the boot loader left
  * it: the data segment, and a heap the boot loader provides, from their
- * copies, and the host-backed main memory above the data cleared.
+ * copies, and the host-backed main memory above the data cleared. All of it
+ * is cleaned to the point of coherency before the coprocessor starts.
  */
 static void isp_restore_fw_memory(struct apple_isp *isp)
 {
@@ -432,11 +463,16 @@ static void isp_restore_fw_memory(struct apple_isp *isp)
 		return;
 
 	memcpy(isp->fw_data, isp->fw_data_copy, isp->fw_data_size);
-	if (isp->fw_heap)
+	isp_clean_to_poc(isp->fw_data, isp->fw_data_size);
+	if (isp->fw_heap) {
 		memcpy(isp->fw_heap, isp->fw_heap_copy, isp->fw_heap_size);
+		isp_clean_to_poc(isp->fw_heap, isp->fw_heap_size);
+	}
 	if (tail)
-		for (u32 i = 0; i < tail->num_pages; i++)
+		for (u32 i = 0; i < tail->num_pages; i++) {
 			clear_highpage(tail->pages[i]);
+			isp_clean_to_poc(page_address(tail->pages[i]), PAGE_SIZE);
+		}
 }
 
 /*
@@ -487,12 +523,12 @@ static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
 			 val);
 
 	/*
-	 * macOS powers T8140's ISP off from WFI with the run bit still set. The sleep
-	 * engine's own restore of the ISP in a wake that kept DRAM up depends on it:
-	 * with the bit cleared that wake stalls until the SoC's watchdog resets it.
+	 * Leave the coprocessor control word as it is, on every generation.
+	 * macOS powers the T8132 ISP down without writing it, and T8140's ISP
+	 * off from WFI with the run bit still set. On T8140 the sleep engine's
+	 * own restore of the ISP in a wake that kept DRAM up depends on it: with
+	 * the bit cleared that wake stalls until the SoC's watchdog resets it.
 	 */
-	if (isp->hw->gen != ISP_GEN_T8140)
-		isp_coproc_write32(isp, isp_coproc_control(isp), 0x0);
 
 	if (started) {
 		/* The request bit alone asks for it, and reads back once done */
@@ -558,8 +594,11 @@ static int isp_firmware_boot_stage1(struct apple_isp *isp)
 	isp_mbox_write32(isp, isp->hw->mbox_irq_enable, 0x0);
 
 	isp_coproc_write32(isp, isp_coproc_control(isp), 0x0);
-	isp_coproc_write32(isp, isp_coproc_control(isp), 0x10);
+	isp_coproc_write32(isp, isp_coproc_control(isp),
+			   ISP_COPROC_CONTROL_START);
 	isp->fw.started = true;
+	/* Power-down leaves the start word, for the next boot's check */
+	isp->coproc_left = true;
 
 	/* Wait for ISP_GPIO_7 to 0x0 -> 0x8042006 */
 	if (isp_gpio_wait(isp, ISP_GPIO_7, 0x8042006)) {

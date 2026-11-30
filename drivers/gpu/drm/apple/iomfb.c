@@ -27,6 +27,7 @@
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
+#include "dcp-sdr-edid.h"
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -36,13 +37,17 @@
 #include <drm/drm_print.h>
 #include <drm/drm_vblank.h>
 
+#include "av.h"
+#include "cec.h"
 #include "dcp.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
 #include "iomfb_m4.h"
+#include "dcpext26-lifecycle.h"
 #include "parser.h"
+#include "dcp-refresh.h"
 #include "trace.h"
 
 struct dcp_identity_trace {
@@ -346,20 +351,27 @@ static u16 dcp_packet_start(struct dcp_channel *ch, u8 depth)
 /* Pushes and pops the depth of the call stack with safety checks */
 static u8 dcp_push_depth(u8 *depth)
 {
-	u8 ret = (*depth)++;
+	u8 ret = *depth;
 
 	WARN_ON(ret >= DCP_MAX_CALL_DEPTH);
+	WRITE_ONCE(*depth, ret + 1);
 	return ret;
 }
 
 static u8 dcp_pop_depth(u8 *depth)
 {
-	WARN_ON((*depth) == 0);
+	u8 val = *depth;
 
-	return --(*depth);
+	WARN_ON(val == 0);
+	val--;
+	/* Pair with iomfb_channels_idle() so callers observe prior ACK sends. */
+	smp_store_release(depth, val);
+	return val;
 }
 
 /* Older firmware and the H17G method profile retain their existing transport. */
+static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout);
+
 static bool iomfb_uses_queue(struct apple_dcp *dcp)
 {
 	return (dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
@@ -368,9 +380,30 @@ static bool iomfb_uses_queue(struct apple_dcp *dcp)
 
 bool iomfb_channels_idle(struct apple_dcp *dcp)
 {
-	return !dcp->ch_cmd.depth && !dcp->ch_cb.depth &&
-	       !dcp->ch_oobcmd.depth && !dcp->ch_oobcb.depth &&
-	       !dcp->ch_async.depth && !dcp->ch_oobasync.depth;
+	/* Pair with dcp_pop_depth() / dcp_ack() pending_acks ordering. */
+	return !smp_load_acquire(&dcp->ch_cmd.depth) &&
+	       !smp_load_acquire(&dcp->ch_cb.depth) &&
+	       !smp_load_acquire(&dcp->ch_oobcmd.depth) &&
+	       !smp_load_acquire(&dcp->ch_oobcb.depth) &&
+	       !smp_load_acquire(&dcp->ch_async.depth) &&
+	       !smp_load_acquire(&dcp->ch_oobasync.depth) &&
+	       !atomic_read_acquire(&dcp->pending_acks);
+}
+
+static void iomfb_channels_idle_wake(struct apple_dcp *dcp)
+{
+	/* The barrier in wq_has_sleeper() orders the depth and ACK updates before the check. */
+	if (wq_has_sleeper(&dcp->channels_idle_wq))
+		wake_up_all(&dcp->channels_idle_wq);
+}
+
+/* 0 once every channel is idle, -ETIMEDOUT if one is still busy after @timeout_ms. */
+int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int timeout_ms)
+{
+	if (!wait_event_timeout(dcp->channels_idle_wq, iomfb_channels_idle(dcp),
+				msecs_to_jiffies(timeout_ms)))
+		return -ETIMEDOUT;
+	return 0;
 }
 
 enum iomfb_opaque_x_state {
@@ -393,9 +426,15 @@ static int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
 	struct iomfb_opaque_x_transaction *opaque;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
-	/* DCPEXT rejects enableGPAlphaDiv; retain the panel-only workaround. */
+	/*
+	 * H17P blends the X byte of an XRGB surface as alpha; this property
+	 * makes the panel pipe take it as opaque. It is sent to panels only:
+	 * the H17P external controller answers it with status 4, which
+	 * iomfb_opaque_x_complete() treats as fatal, and native26 external
+	 * pipes keep their own presentation path.
+	 */
 	if (dcp->hw.iomfb_method_profile ==
-	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
+	    DCP_IOMFB_METHODS_H17P_EXTERNAL || dcp_is_ext26(dcp))
 		return 0;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 	    atomic_read(&dcp->iomfb.opaque_x_state) != IOMFB_OPAQUE_X_NEEDED)
@@ -443,6 +482,7 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		return;
 	}
 	if (!iomfb_channels_idle(dcp) || dcp->present_state_h17p.pending ||
+	    dcp->ext26_control_pending ||
 	    READ_ONCE(dcp->iomfb.callback_count))
 		return;
 
@@ -461,9 +501,6 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 				if (delay)
 					mod_delayed_work(system_dfl_wq, &dcp->iomfb.backlight_retry,
 							 msecs_to_jiffies(delay));
-				else
-					dev_warn_ratelimited(dcp->dev,
-							     "backlight retry limit reached\n");
 			}
 		}
 		transaction->release(transaction);
@@ -707,6 +744,7 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	dcp->present_state_h17p.pending = false;
 	dcp->present_state_h17p.accepted = false;
 	mutex_unlock(&dcp->iomfb.lock);
+	iomfb_channels_idle_wake(dcp);
 }
 
 void iomfb_queue_stop(struct apple_dcp *dcp)
@@ -887,10 +925,13 @@ static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 		 rpc->data, iomfb_v27_sleep_done, rpc);
 	dcp->push_out_prefill = NULL;
 	if ((rpc->a442 || rpc->a442_key) && !rpc->oob) {
-		static const struct dcp_method_entry a442 = {
-			.name = "v27_a442", .tag = { 'A', '4', '4', '2' },
-		};
+		struct dcp_method_entry a442 = { .name = "v27_a442" };
 		u8 in[92];
+
+		if (iomfb_v27_tag(dcp->v27_methods, "A442", a442.tag)) {
+			dev_warn_once(dcp->dev, "skipping v27 wake A442: unmapped method tag\n");
+			return;
+		}
 
 		memset(in, 0xaa, sizeof(in));
 		memset(in, 0, 16);
@@ -899,6 +940,9 @@ static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 		if (rpc->a442_key) {
 			memset(in + 80, 0, 12);
 			in[84] = 0x20;
+		} else if (iomfb_v27_methods_renumbered(dcp->v27_methods)) {
+			/* 27.2 reads the filler as an index count and a block size. */
+			memset(in + 16, 0, sizeof(in) - 16);
 		}
 		dcp_push(dcp, true, &a442, sizeof(in), 4100, in, iomfb_v27_a442_done, NULL);
 	}
@@ -976,6 +1020,9 @@ int iomfb_v27_sleep_plain(struct apple_dcp *dcp, bool on)
 
 static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 {
+	struct dcp_method_entry method = {
+		.name = a500 ? "v27_sleep_500" : "v27_sleep_power",
+	};
 	struct iomfb_v27_sleep_rpc *rpc;
 	u8 args[IOMFB_V27_SLEEP_ARGS];
 	int ret;
@@ -986,6 +1033,9 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 	    (a500 || flags ? iomfb_v27_sleep_args(dcp, a500, args) :
 			     iomfb_v27_display_args(dcp, false, args)))
 		return -EOPNOTSUPP;
+	ret = iomfb_v27_tag(dcp->v27_methods, a500 ? "A500" : "A484", method.tag);
+	if (ret)
+		return ret;
 	rpc = kzalloc_obj(*rpc);
 	if (!rpc)
 		return -ENOMEM;
@@ -994,10 +1044,7 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 	rpc->status = ~0U;
 	rpc->transaction.start = iomfb_v27_sleep_start;
 	rpc->transaction.release = iomfb_v27_sleep_release;
-	rpc->method = (struct dcp_method_entry) {
-		.name = a500 ? "v27_sleep_500" : "v27_sleep_power",
-	};
-	memcpy(rpc->method.tag, a500 ? "A500" : "A484", 4);
+	rpc->method = method;
 	/*
 	 * Off, before each DCP's and DCPEXT's sleep idle: A484 with the sleep's flags, then
 	 * A500's sleep form. On, after the wake: A500's wake form, then A484 with the flags.
@@ -1069,6 +1116,7 @@ int iomfb_v27_sleep_a115(struct apple_dcp *dcp, bool awake)
 static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in,
 			  u32 in_len, u32 out_len, bool inout, u8 a442_key)
 {
+	struct dcp_method_entry method = { .name = "v27_display_stage" };
 	struct iomfb_v27_sleep_rpc *rpc;
 	int ret;
 
@@ -1076,6 +1124,9 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || in_len > sizeof(rpc->data) ||
 	    (inout && out_len > sizeof(rpc->data)))
 		return -EOPNOTSUPP;
+	ret = iomfb_v27_tag(dcp->v27_methods, tag, method.tag);
+	if (ret)
+		return ret;
 	rpc = kzalloc_obj(*rpc);
 	if (!rpc)
 		return -ENOMEM;
@@ -1085,8 +1136,7 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 	rpc->any_reply = true;
 	rpc->transaction.start = iomfb_v27_sleep_start;
 	rpc->transaction.release = iomfb_v27_sleep_release;
-	rpc->method = (struct dcp_method_entry) { .name = "v27_display_stage" };
-	memcpy(rpc->method.tag, tag, 4);
+	rpc->method = method;
 	rpc->input = in_len;
 	rpc->output = out_len;
 	rpc->inout = inout;
@@ -1247,6 +1297,8 @@ static void dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
 	    call->tag_h17g[0])
 		memcpy(resolved.tag, call->tag_h17g, sizeof(resolved.tag));
+	if (dcp_is_ext26(dcp) && call->tag_ext26[0])
+		memcpy(resolved.tag, call->tag_ext26, sizeof(resolved.tag));
 	call = &resolved;
 
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
@@ -1290,7 +1342,7 @@ static void dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	if (out_len && dcp->push_out_prefill)
 		memcpy(out_data + in_len, dcp->push_out_prefill, out_len);
 	else if (out_len)
-		memset(out_data + in_len, 0xff, out_len);
+		memset(out_data + in_len, dcp_is_ext26(dcp) ? 0 : 0xff, out_len);
 
 	trace_iomfb_push(dcp, call, context, offset, depth);
 
@@ -1300,8 +1352,19 @@ static void dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	ch->header[depth] = header;
 	ch->end[depth] = offset + ALIGN(data_len, DCP_PACKET_ALIGNMENT);
 
+	if (dcp_is_ext26(dcp))
+		dma_wmb();
 	dcp_send_message(dcp, IOMFB_ENDPOINT,
 			 dcpep_msg(context, data_len, offset));
+	/* Only a successful transport send can establish the readiness boundary. */
+	if (dcp_is_ext26(dcp) && !memcmp(call->tag, "A473", 4) && in_len == 16 &&
+	    get_unaligned_le64(data) == 1) {
+		bool sent = !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->quiescing) &&
+			    !READ_ONCE(dcp->ext26_blocked);
+
+		WRITE_ONCE(dcp->ext26_power_ns, sent ? ktime_get_ns() : 0);
+		WRITE_ONCE(dcp->ext26_power_sent, sent);
+	}
 }
 
 void dcp_push(struct apple_dcp *dcp, bool oob,
@@ -1404,9 +1467,22 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 {
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
 
+	/*
+	 * Track the in-flight ACK before popping ch->depth so a concurrent
+	 * iomfb_channels_idle() poll cannot see idle before the ACK is queued
+	 * to RTKit, while popping ch->depth before sending so DCP's next
+	 * callback cannot race ch->depth.
+	 */
+	atomic_inc(&dcp->pending_acks);
 	dcp_pop_depth(&ch->depth);
+	if (dcp_is_ext26(dcp))
+		dma_wmb();
 	dcp_send_message(dcp, IOMFB_ENDPOINT,
 			 dcpep_ack(context));
+	/* Order dcp_send_message() before publishing pending_acks == 0. */
+	smp_mb__before_atomic();
+	atomic_dec(&dcp->pending_acks);
+	iomfb_channels_idle_wake(dcp);
 }
 
 /*
@@ -1469,6 +1545,9 @@ static int dcp_set_crtc_active(struct drm_crtc *crtc,
 	return ret;
 }
 
+static bool dcp_mode_settable(struct apple_dcp *dcp,
+			      const struct drm_display_mode *mode);
+
 /*
  * @power_cycle: the firmware powered the pipe down with the lost link, so a
  * modeset alone cannot bring it back. Turn the CRTC off and on instead, which
@@ -1484,6 +1563,14 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 
+	/*
+	 * A queued READY can wait here behind a layout-changing commit. That
+	 * commit withdraws the native26 catalogue and queues rediscovery; the
+	 * reconnect can already have cleared external_stopped again. Recheck
+	 * catalogue admission under the modeset locks, before resetting a CRTC
+	 * against a mode that mode_fixup must reject. A completed modeset also
+	 * needs no replay. Rediscovery's READY will retry when modes are admitted.
+	 */
 	crtc = connector->base.state ? connector->base.state->crtc : NULL;
 	if (crtc && crtc->state && crtc->state->active &&
 	    dcp_crtc_lost_route(crtc, connector)) {
@@ -1498,6 +1585,19 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		struct drm_mode_set set = { .crtc = crtc };
 
 		ret = drm_atomic_helper_set_config(&set, &ctx);
+	} else if (dcp_is_ext26(dcp) && crtc && crtc->state &&
+		   (READ_ONCE(dcp->mode_state.valid) ||
+		    !dcp_has_mode(dcp, &crtc->state->mode))) {
+		ret = 0;
+	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
+		   !dcp_mode_settable(dcp, &crtc->state->mode) &&
+		   !dcp_typec_follows_crtc(dcp)) {
+		/*
+		 * The display's mode list lacks the CRTC's mode: a sink just woken
+		 * lists its base modes first. Its own HPD pulse or the link recovery
+		 * reads the full list; until then a reset is refused by mode_fixup.
+		 */
+		ret = -ENOENT;
 	} else if (crtc && crtc->state && crtc->state->active &&
 		   dcp_crtc_can_retrain(crtc, connector) && power_cycle) {
 		/* A commit that held the locks first may have set the mode. */
@@ -1920,6 +2020,13 @@ void dcp_hotplug(struct work_struct *work)
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
 		dcp->tunnel_power_cycles = 0;
+	/*
+	 * T604x: HPD went low, as when a sink just woken asserts it again with its full
+	 * mode list: the plug that follows reads that list, so a link recovery
+	 * pending for the old one would only take the new link down.
+	 */
+	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks())
+		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
 		if (READ_ONCE(connector->dcp) == pdev)
@@ -1964,6 +2071,17 @@ void dcp_hotplug(struct work_struct *work)
 		    * again, and that wake does the same, forever.
 		    */
 		   !READ_ONCE(dcp->typec_crtc_off) &&
+		   /*
+		    * Nor while a Type-C CRTC enable runs: dcp_poweron() reconnects
+		    * the link, and the HPD that answers it comes before the mode
+		    * set of that enable, not after a failed one. A bad link there
+		    * makes wlroots destroy the output it is enabling, which
+		    * disables the CRTC, and the next enable does the same, forever.
+		    */
+		   !READ_ONCE(dcp->typec_enable_pending) &&
+		   !READ_ONCE(dcp->mode_state.changing) &&
+		   /* T6040 S2R: applied again once the link work is through. */
+		   !READ_ONCE(dcp->t6040_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
 		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
 		bool power_cycle = dcp_uses_t6020_tunnel_flow(dcp);
@@ -1986,7 +2104,10 @@ void dcp_hotplug(struct work_struct *work)
 		 * callback has completed.
 		 */
 		ret = dcp_retrain_active_crtc(connector, dcp, power_cycle);
-		if (ret) {
+		if (ret == -ENOENT) {
+			dev_dbg(dcp->dev, "active CRTC mode not listed yet, retrain deferred\n");
+			dcp_link_recovery_schedule(dcp);
+		} else if (ret) {
 			dev_warn(dcp->dev,
 				 "failed to retrain active CRTC after hotplug: %d\n",
 				 ret);
@@ -1995,6 +2116,8 @@ void dcp_hotplug(struct work_struct *work)
 	}
 
 	dcp_test_point(dcp, DCP_TEST_HOTPLUG_EVENT);
+	if (connected && connector == dcp->fixed_connector)
+		dcp_cec_poll_edid(dcp);
 	/* The announcement already decided what an H17P external reports. */
 	if (gated)
 		drm_kms_helper_connector_hotplug_event(&connector->base);
@@ -2007,9 +2130,12 @@ void dcp_hotplug(struct work_struct *work)
 }
 
 /*
- * J700/25G83 asks D134 after publishing its external video interface.
- * The observed async record has no input and a four-byte result. Use the
- * existing zero reply for this record only; its feature remains unsupported.
+ * The H17P external firmware (26.6.2) asks D134 after publishing its
+ * external video interface. The observed async record has no input and a
+ * four-byte result. Use the existing zero reply for this record only; its
+ * feature remains unsupported. The record belongs to the firmware ABI: the
+ * method profile is only set for that firmware, which probe has already
+ * checked against apple,firmware-version (dcp_h17p_external_supported()).
  */
 static bool dcp_external_zero_reply(struct apple_dcp *dcp, int tag,
 				    enum dcp_context_id context,
@@ -2018,9 +2144,7 @@ static bool dcp_external_zero_reply(struct apple_dcp *dcp, int tag,
 	return tag == 134 && context == DCP_CONTEXT_ASYNC &&
 	       in_len == 0 && out_len == sizeof(u32) &&
 	       dcp->hw.iomfb_method_profile ==
-	       DCP_IOMFB_METHODS_H17P_EXTERNAL &&
-	       of_machine_is_compatible("apple,j700") &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t8140-dcpext");
+	       DCP_IOMFB_METHODS_H17P_EXTERNAL;
 }
 
 static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
@@ -2093,6 +2217,13 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 	dcp_trace_panel_setter(dcp, tag, in, hdr->in_len);
 
 	if (!handled) {
+		if (dcp_is_ext26(dcp)) {
+			dev_err(dev, "native26 unsupported callback D%03d (%u/%u); session retained\n",
+				tag, hdr->in_len, hdr->out_len);
+			WRITE_ONCE(dcp->crashed, true);
+			complete(&dcp->start_done);
+			return;
+		}
 		zero_reply = dcp_external_zero_reply(dcp, tag, context,
 						     hdr->in_len, hdr->out_len);
 		if (!zero_reply &&
@@ -2161,6 +2292,7 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	}
 
 	dcp_pop_depth(&ch->depth);
+	iomfb_channels_idle_wake(dcp);
 
 	cb = ch->callbacks[ch->depth];
 	cookie = ch->cookies[ch->depth];
@@ -2179,15 +2311,17 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	 * acked on the callback context, whose receive area holds the callback
 	 * record rather than the reply, so the ack cannot be used to find it.
 	 *
-	 * On older firmware the lengths in the record header must still be
-	 * the ones that were sent; otherwise the record was overwritten and
-	 * its output cannot be trusted.  The tag is left out of the check: it
-	 * has only been seen preserved on 13.5 firmware.
+	 * Native26 preserves the command header, including its tag. Validate it
+	 * before using the reply. Older firmware keeps its length-only check;
+	 * other H17 profiles retain their existing admission policy.
 	 */
-	if ((dcp->fw_compat != DCP_FIRMWARE_H17P && dcp->fw_compat != DCP_FIRMWARE_V_27_0)) {
+	if ((dcp->fw_compat != DCP_FIRMWARE_H17P &&
+	     dcp->fw_compat != DCP_FIRMWARE_V_27_0) || dcp_is_ext26(dcp)) {
 		record = out - sent->in_len - sizeof(*record);
 		if (record->in_len != sent->in_len ||
-		    record->out_len != sent->out_len) {
+		    record->out_len != sent->out_len ||
+		    (dcp_is_ext26(dcp) &&
+		     memcmp(record->tag, sent->tag, sizeof(record->tag)))) {
 			dev_err(dcp->dev,
 				"corrupt %c%c%c%c command record on context %X\n",
 				sent->tag[3], sent->tag[2], sent->tag[1],
@@ -2226,6 +2360,8 @@ static void dcpep_got_msg(struct apple_dcp *dcp, u64 message)
 	}
 
 	data = dcp->shmem + channel_offset + offset;
+	if (dcp_is_ext26(dcp))
+		dma_rmb();
 
 	if (FIELD_GET(IOMFB_MSG_ACK, message))
 		dcpep_handle_ack(dcp, ctx_id);
@@ -2327,6 +2463,55 @@ struct dcp_display_mode *dcp_modes_dup(struct apple_dcp *dcp,
 	return modes;
 }
 
+/* Notch-free twins in a catalogue; dcp_notch_add_twins() puts them last. */
+static unsigned int dcp_notch_twin_count(const struct dcp_display_mode *modes,
+					 unsigned int count)
+{
+	unsigned int i, twins = 0;
+
+	for (i = 0; modes && i < count; i++)
+		twins += modes[i].notch_free;
+	return twins;
+}
+
+/*
+ * Give every full-panel timing of a panel with @rows notch rows its
+ * notch-free twin (dcp-notch.h), after the full ones, and report the full
+ * panel's active rows in @panel_rows.  The automatic 180 Hz exception is an
+ * external display's and gets none.
+ */
+static int dcp_notch_add_twins(struct dcp_display_mode **modes, unsigned int *count,
+			       u32 rows, u32 *panel_rows)
+{
+	struct dcp_display_mode *all;
+	unsigned int i, n = *count, twins = 0;
+
+	*panel_rows = 0;
+	if (!rows || !n)
+		return 0;
+	all = krealloc_array(*modes, 2 * n, sizeof(**modes), GFP_KERNEL | __GFP_NOWARN);
+	if (!all)
+		return -ENOMEM;
+	*modes = all;
+	for (i = 0; i < n; i++) {
+		struct dcp_display_mode *twin = &all[n + twins];
+
+		if (all[i].notch_free || all[i].automatic_rgb8_quirk)
+			continue;
+		if (all[i].mode.vdisplay > *panel_rows)
+			*panel_rows = all[i].mode.vdisplay;
+		*twin = all[i];
+		if (!dcp_notch_free_mode(&twin->mode, rows))
+			continue;
+		twin->notch_free = true;
+		drm_mode_set_name(&twin->mode);
+		all[i].notch_twin = true;
+		twins++;
+	}
+	*count = n + twins;
+	return 0;
+}
+
 /*
  * A display came to @dcp from another pipeline without being unplugged:
  * offer the modes it had there until the firmware here describes it.
@@ -2351,6 +2536,7 @@ void dcp_modes_adopt(struct apple_dcp *dcp, struct apple_connector *connector,
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
 	dcp->modes = modes;
 	dcp->nr_modes = count;
+	dcp->nr_notch_twins = dcp_notch_twin_count(modes, count);
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	dcp->modes_admitted = true;
 	dcp->modes_provisional = true;
@@ -2368,6 +2554,14 @@ u64 dcp_modes_transfer_begin(struct apple_dcp *dcp)
  * catalog, except on H17P external, which publishes an empty one. A
  * transfer started before the current attachment is never published.
  */
+static bool dcp_sdr_default_rgb(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp);
+}
+
+static const struct dcp_display_mode *
+dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode);
+
 int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		      u64 generation)
 {
@@ -2380,7 +2574,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	unsigned int nr_modes = 0, i;
 	unsigned long flags;
 	bool provisional;
-	u32 entries = 0;
+	u32 entries = 0, panel_rows = 0;
 	int ret = 0;
 
 	/* A stale transfer is refused before it is parsed, as it is published. */
@@ -2400,9 +2594,14 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		if (ret)
 			return ret;
 		ctx->metadata_timing = dcp_firmware_metadata_enabled(dcp);
-		ctx->sdr_default_rgb = dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-				       !dcp_has_panel(dcp);
-		ctx->pq_dsc = dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+		ctx->sdr_default_rgb = dcp_sdr_default_rgb(dcp);
+		/*
+		 * The template sends a timing and colour ID to DCP. It can
+		 * select an entry the timing lists as needing DSC, just as
+		 * for SDR. The parser still rejects unsafe PQ entries.
+		 */
+		ctx->pq_dsc = READ_ONCE(dcp->iomfb_template_pq) &&
+			      !dcp_has_panel(dcp);
 	}
 	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
 	ctx->internal_present_deadline = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
@@ -2426,6 +2625,16 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		kfree(modes);
 		return -EINVAL;
 	} else {
+		/* A notched panel offers both geometries of its timings. */
+		if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
+		    dcp->notch_rows && dcp_notch_dynamic(dcp)) {
+			ret = dcp_notch_add_twins(&modes, &nr_modes, dcp->notch_rows,
+						  &panel_rows);
+			if (ret) {
+				kfree(modes);
+				return ret;
+			}
+		}
 		for (i = 0; i < nr_modes; i++)
 			if (modes[i].automatic_rgb8_quirk) {
 				modes[i].unsafe_rgb8_ticket = rate_ticket;
@@ -2450,6 +2659,9 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 			modes[i].automatic_catalog_sequence = dcp->rate_proof.catalog_sequence;
 	dcp->modes = modes;
 	dcp->nr_modes = nr_modes;
+	dcp->nr_notch_twins = dcp_notch_twin_count(modes, nr_modes);
+	if (panel_rows)
+		WRITE_ONCE(dcp->notch_panel_rows, panel_rows);
 	/* Only a complete receipt for a current cable is that cable's catalogue. */
 	dcp->metadata.catalog_ticket = rate_ticket;
 	dcp->metadata.catalog_ticket.associated &= nr_modes > 0;
@@ -2583,6 +2795,7 @@ void dcp_modes_release(void *data)
 	kfree(dcp->modes);
 	dcp->modes = NULL;
 	dcp->nr_modes = 0;
+	dcp->nr_notch_twins = 0;
 }
 /* Under mode_config.mutex, in get_modes: the identity of the EDID being published. */
 static void dcp_note_edid(struct apple_connector *connector, const struct drm_edid *drm_edid)
@@ -2659,9 +2872,12 @@ int dcp_get_modes(struct drm_connector *connector)
 	struct dcp_display_mode *modes;
 	unsigned int nr_modes, published = 0;
 	u16 min_vfreq = 0, max_vfreq = 0;
-	bool vrr_capable = false;
+	bool vrr_capable = false, adaptive, fw27_panel;
+	u32 low, high;
 	bool physical_edid;
 	bool pending_180hz = false, published_180hz = false;
+	enum dcp_notch_policy effective;
+	bool full_fits;
 	u64 edid_generation = 0;
 	u64 service_epoch = 0;
 	unsigned int i;
@@ -2677,24 +2893,61 @@ int dcp_get_modes(struct drm_connector *connector)
 		return 0;
 	}
 	dcp = platform_get_drvdata(pdev);
+	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_has_panel(dcp);
 	if (iomfb_is_m4(dcp)) {
-		struct drm_display_mode fixed;
+		struct drm_display_mode fixed, free;
+		bool preferred;
+		int n = 0;
 
 		if (iomfb_m4_get_mode(dcp, &fixed))
 			return 0;
-		mode = drm_mode_duplicate(dev, &fixed);
-		if (!mode)
-			return 0;
-		drm_mode_probed_add(connector, mode);
+		/* Its panel timing, in both notch geometries (dcp-notch.h). */
+		free = fixed;
+		if (dcp->notch_rows && dcp_notch_free_mode(&free, dcp->notch_rows)) {
+			WRITE_ONCE(dcp->notch_panel_rows, fixed.vdisplay);
+			drm_mode_set_name(&free);
+			effective = dcp_notch_effective(READ_ONCE(dcp->notch_policy),
+							READ_ONCE(dcp->notch_owned));
+			full_fits = dcp_notch_full_fits(apple_connector->probe_max_y,
+							fixed.vdisplay);
+			preferred = true;
+			if (dcp_notch_offer(false, effective, full_fits, &preferred)) {
+				mode = drm_mode_duplicate(dev, &fixed);
+				if (mode) {
+					drm_mode_probed_add(connector, mode);
+					n++;
+				}
+			}
+			preferred = true;
+			mode = NULL;
+			if (dcp_notch_offer(true, effective, full_fits, &preferred)) {
+				if (!preferred)
+					free.type &= ~DRM_MODE_TYPE_PREFERRED;
+				mode = drm_mode_duplicate(dev, &free);
+			}
+		} else {
+			mode = drm_mode_duplicate(dev, &fixed);
+		}
+		if (mode) {
+			drm_mode_probed_add(connector, mode);
+			n++;
+		}
 		of_property_read_u32(dcp->dev->of_node, "apple,panel-width-mm",
 				     &connector->display_info.width_mm);
 		of_property_read_u32(dcp->dev->of_node, "apple,panel-height-mm",
 				     &connector->display_info.height_mm);
-		return 1;
+		/* The physical size follows the geometry this probe offers. */
+		if (free.vdisplay < fixed.vdisplay &&
+		    dcp_notch_free_only(effective, full_fits))
+			connector->display_info.height_mm =
+				dcp_notch_free_mm(connector->display_info.height_mm,
+						  dcp->panel.adj_height_mm, fixed.vdisplay,
+						  free.vdisplay);
+		return n;
 	}
 	modes = dcp_modes_snapshot(dcp, apple_connector, &nr_modes);
 
-	physical_edid = dcp->hw.iomfb_method_profile ==
+	physical_edid = dcp_is_ext26(dcp) || dcp->hw.iomfb_method_profile ==
 		DCP_IOMFB_METHODS_H17P_EXTERNAL;
 	/* get_modes holds mode_config.mutex; HPD paths never acquire it. */
 	if (physical_edid) {
@@ -2717,6 +2970,8 @@ int dcp_get_modes(struct drm_connector *connector)
 
 	/* Internal H17P still has no supported EDID command transport. */
 	if (nr_modes && !apple_connector->drm_edid &&
+	    (!dcp_is_ext26(dcp) || !dcp->ext26_edid_tried ||
+	     dcp->ext26_edid_generation != edid_generation) &&
 	    (dcp->fw_compat != DCP_FIRMWARE_H17P ||
 	     (dcp->dcpavservep && dcp->dcpavservep->wire_v2))) {
 		const struct drm_edid *edid;
@@ -2724,6 +2979,10 @@ int dcp_get_modes(struct drm_connector *connector)
 		mutex_unlock(&dcp->dcpavserv.lock);
 		if (physical_edid)
 			mutex_unlock(&dcp->hpd_mutex);
+		if (dcp_is_ext26(dcp)) {
+			dcp->ext26_edid_tried = true;
+			dcp->ext26_edid_generation = edid_generation;
+		}
 		edid = dcpavserv_copy_edid(dcp, edid_generation, &service_epoch);
 		if (physical_edid)
 			mutex_lock(&dcp->hpd_mutex);
@@ -2746,6 +3005,15 @@ int dcp_get_modes(struct drm_connector *connector)
 		/* Retirement may have queued cleanup while this request waited. */
 		dcp_consume_edid_invalidation(apple_connector);
 		if (IS_ERR_OR_NULL(edid)) {
+			if (dcp_is_ext26(dcp) && IS_ERR(edid) &&
+			    PTR_ERR(edid) != -ENODEV && PTR_ERR(edid) != -ESTALE) {
+				WRITE_ONCE(dcp->ext26_blocked, true);
+				WRITE_ONCE(dcp->crashed, true);
+				apple_connector->connected = false;
+				nr_modes = 0;
+				dev_err(dcp->dev, "native26 initial EDID discovery failed: %pe; session retained\n", edid);
+				goto edid_done;
+			}
 			/*
 			 * There is no AV service for an internal panel, nor
 			 * for an external display while its link is down;
@@ -2775,7 +3043,31 @@ int dcp_get_modes(struct drm_connector *connector)
 		}
 	}
 	if (nr_modes && apple_connector->drm_edid) {
-		int update = drm_edid_connector_update(connector, apple_connector->drm_edid);
+		const struct drm_edid *published = apple_connector->drm_edid;
+		const struct drm_edid *sdr = NULL;
+		int update;
+
+		if (dcp_is_ext26(dcp)) {
+			const struct edid *raw = drm_edid_raw(published);
+			size_t size = (raw->extensions + 1) * EDID_LENGTH;
+			u8 *copy = kmemdup(raw, size, GFP_KERNEL);
+
+			if (!copy) {
+				drm_edid_connector_update(connector, NULL);
+				goto edid_done;
+			}
+			size = dcp_edid_sdr(copy, size);
+			if (size)
+				sdr = drm_edid_alloc(copy, size);
+			kfree(copy);
+			if (!sdr) {
+				drm_edid_connector_update(connector, NULL);
+				goto edid_done;
+			}
+			published = sdr;
+		}
+		update = drm_edid_connector_update(connector, published);
+		drm_edid_free(sdr);
 
 		if (update) {
 			dev_warn(dcp->dev, "raw EDID publication failed: %d\n", update);
@@ -2790,7 +3082,10 @@ int dcp_get_modes(struct drm_connector *connector)
 		u32 defaults = 0;
 		bool panel = dcp->panel_identity && dcp_has_panel(dcp);
 		const struct drm_edid *derived = nr_modes ?
-			(panel ? dcp_panel_edid_snapshot(dcp, modes, nr_modes, &generation) :
+			/* The panel's EDID lists its timings, not their notch-free twins. */
+			(panel ? dcp_panel_edid_snapshot(dcp, modes, nr_modes -
+							 dcp_notch_twin_count(modes, nr_modes),
+							 &generation) :
 			 dcp_firmware_edid(dcp, &generation, &defaults)) : ERR_PTR(-ENODATA);
 
 		if (!IS_ERR(derived)) {
@@ -2829,30 +3124,73 @@ int dcp_get_modes(struct drm_connector *connector)
 	}
 
 edid_done:
+	/*
+	 * The connector's ELD follows its EDID: a card connected before this
+	 * EDID was published (a Type-C route's service opens first) takes it now.
+	 */
+	av_audio_sink_changed(dcp);
+	/* Discovery can replace the catalogue while the OOB read waits. */
+	if (dcp_is_ext26(dcp)) {
+		if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->ext26_blocked))
+			nr_modes = 0;
+		else
+			modes = dcp_modes_snapshot(dcp, apple_connector, &nr_modes);
+	}
 	/* Publish after a possibly delayed raw read, under its physical generation. */
+	effective = dcp_notch_effective(READ_ONCE(dcp->notch_policy),
+					READ_ONCE(dcp->notch_owned));
+	full_fits = dcp_notch_full_fits(apple_connector->probe_max_y,
+					READ_ONCE(dcp->notch_panel_rows));
+	/* What this probe offers sets the reported physical size. */
+	if (dcp->notch_rows && dcp_notch_dynamic(dcp))
+		WRITE_ONCE(dcp->notch_free_offered,
+			   dcp_notch_free_only(effective, full_fits));
 	for (i = 0; i < nr_modes; ++i) {
+		bool preferred = modes[i].mode.type & DRM_MODE_TYPE_PREFERRED;
+
+		/* A timing without a twin is offered as it is. */
+		if ((modes[i].notch_free || modes[i].notch_twin) &&
+		    !dcp_notch_offer(modes[i].notch_free, effective, full_fits, &preferred))
+			continue;
+
 		mode = drm_mode_duplicate(dev, &modes[i].mode);
 		if (!mode) {
 			dev_err(dev->dev, "Failed to duplicate display mode\n");
 			published = 0;
 			goto modes_done;
 		}
+		if (!preferred)
+			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+		/* The notch-free geometry is physically shorter too. */
+		if (modes[i].notch_free)
+			mode->height_mm = dcp_notch_free_mm(mode->height_mm,
+							    dcp->panel.adj_height_mm,
+							    READ_ONCE(dcp->notch_panel_rows),
+							    mode->vdisplay);
 		pending_180hz |= modes[i].automatic_rgb8_quirk &&
 			dcp_180hz_pending(dcp, &modes[i]);
 		if (!dcp_publish_mode(dcp, connector, &modes[i], mode))
 			continue;
 		published_180hz |= modes[i].automatic_rgb8_quirk;
 		published++;
-		if (modes[i].vrr) {
-			u16 lo = DIV_ROUND_UP(modes[i].min_vrr, 1U << 16);
-			u16 hi = modes[i].max_vrr >> 16;
+		adaptive = modes[i].vrr;
+		low = modes[i].min_vrr;
+		high = modes[i].max_vrr;
+		/* @mode belongs to the connector now: use the driver's copy. */
+		if (!adaptive)
+			adaptive = dcp_refresh_swap_paced(
+				(u32)drm_mode_vrefresh(&modes[i].mode) << 16,
+				false, fw27_panel, &low, &high);
+		if (adaptive) {
+			u16 lo = DIV_ROUND_UP(low, 1U << 16);
+			u16 hi = high >> 16;
 
 			if (!min_vfreq || lo < min_vfreq)
 				min_vfreq = lo;
 			if (hi > max_vfreq)
 				max_vfreq = hi;
 		}
-		vrr_capable |= modes[i].vrr;
+		vrr_capable |= adaptive;
 	}
 	drm_connector_set_vrr_capable_property(connector, vrr_capable);
 modes_done:
@@ -2896,15 +3234,15 @@ static int dcp_desktop_modeset(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state)
 {
 	struct dcp_desktop_state *d = dcp->desktop;
-	struct dcp_display_mode matched;
+	const struct dcp_display_mode *matched;
 
 	if (d->trial_modeset_ok) {
 		d->trial_modeset_ok = false;
 		/* The trial installed a VRR timing variable too (see the mode set). */
 		if (d->mode_live &&
-		    lookup_mode(dcp, &crtc_state->mode, &matched) &&
-		    matched.timing_mode_id == d->trial_timing_mode_id &&
-		    matched.color_mode_id == d->trial_color_mode_id) {
+		    (matched = dcp_find_mode(dcp, &crtc_state->mode)) &&
+		    matched->timing_mode_id == d->trial_timing_mode_id &&
+		    matched->color_mode_id == d->trial_color_mode_id) {
 			dev_dbg(dcp->dev, "keeping the takeover mode " DRM_MODE_FMT "\n",
 				DRM_MODE_ARG(&crtc_state->mode));
 			return 0;
@@ -2912,11 +3250,6 @@ static int dcp_desktop_modeset(struct apple_dcp *dcp,
 	}
 	return iomfb_modeset_v26_6_desktop(dcp, crtc_state);
 }
-
-static bool takeover_adopt = true;
-module_param(takeover_adopt, bool, 0444);
-MODULE_PARM_DESC(takeover_adopt,
-		 "Desktop 26.x panel takeover: present on the loader's live mode instead of setting it again (default: on)");
 
 /*
  * The loader leaves the panel running, and the firmware keeps that pipe when
@@ -2929,20 +3262,26 @@ MODULE_PARM_DESC(takeover_adopt,
 static int dcp_takeover_adopt(struct apple_dcp *dcp, const struct drm_display_mode *m)
 {
 	struct dcp_desktop_state *d = dcp->desktop;
-	struct dcp_display_mode sel;
+	const struct dcp_display_mode *sel = dcp_find_mode(dcp, m);
 
-	if (!lookup_mode(dcp, m, &sel))
+	if (!sel)
 		return -ENOENT;
-	dcp->mode = (struct dcp_set_digital_out_mode_req) {
-		.color_mode_id = sel.color_mode_id,
-		.timing_mode_id = sel.timing_mode_id,
-	};
-	dcp->use_timestamps = sel.needs_timestamps;
-	dcp->vrr_enabled = false;
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		dcp->mode = (struct dcp_set_digital_out_mode_req) {
+			.color_mode_id = sel->color_mode_id,
+			.timing_mode_id = sel->timing_mode_id,
+		};
+		if (dcp_default_sdr_color(sel, &dcp->active_color))
+			dcp->active_color.score = -1;
+		dcp->output_pq = false;
+		dcp->output_hdr = false;
+		dcp->vrr_enabled = false;
+	}
+	dcp->use_timestamps = sel->needs_timestamps;
 	d->mode_live = true;
 	d->takeover_adopted = true;
 	dev_info(dcp->dev, "takeover: adopting the live mode (color:%u timing:%u) " DRM_MODE_FMT "\n",
-		 sel.color_mode_id, sel.timing_mode_id, DRM_MODE_ARG(m));
+		 sel->color_mode_id, sel->timing_mode_id, DRM_MODE_ARG(m));
 	return 0;
 }
 
@@ -3027,7 +3366,7 @@ int dcp_takeover_trial(struct platform_device *pdev, const char **reason)
 		goto out;
 	}
 
-	for (k = 0; takeover_adopt && k < n; k++) {
+	for (k = 0; k < n; k++) {
 		if (!dcp_takeover_adopt(dcp, &cand[k])) {
 			win = k;
 			break;
@@ -3078,29 +3417,25 @@ out:
 }
 
 /*
- * PQ output goes through the IOMFB template's mode set, which picks the
- * timing's PQ element (see dcp_display_mode.pq): the desktop 26.x firmware,
- * the external H17P processor and the firmware 27 external processors.  The
- * other processors, and the firmware 27 panel, keep SDR.
+ * The template chooses a PQ colour ID and tags the surfaces. The caller
+ * checks for that ID in the current timing catalogue. Panels keep their
+ * existing SDR/EDR path, with the desktop template retaining PQ support.
  */
 static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
 {
-	if (iomfb_is_m4(dcp))
-		return false;
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	       dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
-	       (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp));
+	return READ_ONCE(dcp->iomfb_template_pq) &&
+	       (!dcp_has_panel(dcp) || dcp->desktop);
 }
 
 /*
- * A desktop 26.x or firmware 27 panel keeps its SDR link and shows PQ
- * content as EDR, given the panel's peak (see res_max_panel_brightness()).
+ * A desktop 26.x or firmware 27 panel with EDR headroom (dcp_panel_edr())
+ * keeps its SDR link and shows PQ content as EDR, given the panel's peak
+ * (see res_max_panel_brightness()).
  */
 static bool dcp_panel_edr_supported(struct apple_dcp *dcp)
 {
-	return (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-		dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
-	       dcp_has_panel(dcp) && READ_ONCE(dcp->panel.peak_nits);
+	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+	       dcp->panel.edr_ceiling && READ_ONCE(dcp->panel.peak_nits);
 }
 
 /* The state of the connector on @crtc that @commit sets up. */
@@ -3152,20 +3487,66 @@ static bool dcp_crtc_bt2020(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	return conn_state && conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
 }
 
-/*
- * HDR10 static metadata is link state on the external processors: a link
- * set up again (mode set, power off) starts without it.
- */
+static void dcp_hdr_reset_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->hdr.lock);
+	dcp->hdr.generation++;
+	dcp->hdr.sent_valid = false;
+	dcp->hdr.infoframe = false;
+}
+
+void dcp_hdr_service_bind(struct apple_epic_service *service)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct apple_epic_service *old;
+
+	service = afk_service_get(service);
+	if (!service)
+		return;
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		old = dcp->hdr.service;
+		WRITE_ONCE(dcp->hdr.service, service);
+		dcp_hdr_reset_locked(dcp);
+	}
+	if (old)
+		afk_service_put(old);
+}
+
+void dcp_hdr_service_unbind(struct apple_epic_service *service)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+	bool owned;
+
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		owned = dcp->hdr.service == service;
+		if (owned) {
+			WRITE_ONCE(dcp->hdr.service, NULL);
+			dcp_hdr_reset_locked(dcp);
+		}
+	}
+	if (owned)
+		afk_service_put(service);
+}
+
+/* A link set up again starts without the previous HDR10 metadata. */
 void dcp_hdr_metadata_forget(struct apple_dcp *dcp)
 {
-	struct dcp_desktop_state *d = dcp->desktop;
+	guard(spinlock_irqsave)(&dcp->hdr.lock);
+	dcp_hdr_reset_locked(dcp);
+}
 
-	if (!d)
-		return;
-	scoped_guard(spinlock_irqsave, &d->hdr_lock) {
-		d->hdr_sent_valid = false;
-		d->hdr_infoframe = false;
-	}
+static int dcp_hdr_send(struct apple_epic_service *service,
+			const void *msg, size_t msg_len,
+			void *reply, size_t reply_len,
+			u32 *retcode, size_t *received)
+{
+	if (service->ep->wire_v2)
+		return afk_send_command_len(service, EPIC_SUBTYPE_STD_SERVICE,
+					    msg, msg_len, reply, reply_len,
+					    retcode, received);
+	return afk_send_command_with_reply_len(service, EPIC_SUBTYPE_STD_SERVICE,
+					       msg, msg_len, reply, reply_len,
+					       retcode, received);
 }
 
 /*
@@ -3176,33 +3557,34 @@ void dcp_hdr_metadata_forget(struct apple_dcp *dcp)
  */
 static void dcp_hdr_infoframe_stop(struct apple_dcp *dcp)
 {
-	struct dcp_desktop_state *d = dcp->desktop;
 	struct apple_epic_service *service = NULL;
 	u8 msg[DCP_HDR_STOP_SIZE], reply[DCP_HDR_STOP_SIZE] = {};
 	size_t received = 0;
+	u64 generation;
 	u32 retcode = 0;
 	int ret;
 
-	if (!d || READ_ONCE(dcp->crashed))
+	if (READ_ONCE(dcp->crashed))
 		return;
-	scoped_guard(spinlock_irqsave, &d->hdr_lock)
-		if (d->hdr_infoframe)
-			service = afk_service_get(d->av_service);
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		generation = dcp->hdr.generation;
+		if (dcp->hdr.infoframe)
+			service = afk_service_get(dcp->hdr.service);
+	}
 	if (!service)
 		return;
 
 	dcp_hdr_stop_message(msg);
-	ret = afk_send_command_with_reply_len(service, EPIC_SUBTYPE_STD_SERVICE,
-					      msg, sizeof(msg), reply, sizeof(reply),
-					      &retcode, &received);
+	ret = dcp_hdr_send(service, msg, sizeof(msg), reply, sizeof(reply),
+			   &retcode, &received);
 	ret = dcp_hdr_stop_reply(ret, retcode, reply, received);
 	if (ret)
 		dev_warn(dcp->dev, "HDR InfoFrame not stopped: %d\n", ret);
 	else
 		dev_dbg(dcp->dev, "HDR InfoFrame stopped\n");
-	scoped_guard(spinlock_irqsave, &d->hdr_lock)
-		if (d->av_service == service)
-			d->hdr_infoframe = false;
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock)
+		if (dcp->hdr.service == service && dcp->hdr.generation == generation)
+			dcp->hdr.infoframe = false;
 	afk_service_put(service);
 }
 
@@ -3211,8 +3593,8 @@ bool dcp_hdr_metadata_live(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	       !dcp_has_panel(dcp);
+	return READ_ONCE(dcp->iomfb_template_pq) && !dcp_has_panel(dcp) &&
+	       (dcp->desktop || READ_ONCE(dcp->hdr.service));
 }
 
 /*
@@ -3253,98 +3635,153 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				  struct drm_atomic_commit *commit)
 {
-	struct dcp_desktop_state *d = dcp->desktop;
-	const struct drm_connector_state *conn_state = NULL;
-	struct drm_connector_state *state;
-	struct drm_connector *connector;
+	const struct drm_connector_state *conn_state;
 	struct apple_epic_service *service;
 	u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE];
 	u8 reply[DCP_HDR_MSG_SIZE] = {};
 	size_t received = 0;
+	u64 generation;
 	u32 retcode = 0;
 	bool same;
-	int i, ret;
+	int transport, ret;
 
-	if (!d || !dcp->output_pq || READ_ONCE(dcp->crashed) ||
+	if (!dcp->output_hdr || READ_ONCE(dcp->crashed) ||
 	    !dcp_hdr_metadata_live(to_apple_crtc(crtc)->dcp))
 		return;
-	for_each_new_connector_in_state(commit, connector, state, i)
-		if (state->crtc == crtc)
-			conn_state = state;
-	if (!conn_state && dcp->connector && dcp->connector->base.state &&
-	    dcp->connector->base.state->crtc == crtc)
-		conn_state = dcp->connector->base.state;
+	conn_state = dcp_crtc_connector_state(dcp, crtc, commit);
 	if (!conn_state || !conn_state->hdr_output_metadata ||
 	    conn_state->hdr_output_metadata->length != sizeof(struct hdr_output_metadata))
 		return;
 	if (((const struct hdr_output_metadata *)conn_state->hdr_output_metadata->data)
-		    ->hdmi_metadata_type1.eotf != HDMI_EOTF_SMPTE_ST2084 ||
+		    ->hdmi_metadata_type1.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
 	    dcp_hdr_data(data, conn_state->hdr_output_metadata->data))
 		return;
 
 	/* Most frames change nothing: compare before pinning the service. */
-	scoped_guard(spinlock_irqsave, &d->hdr_lock) {
-		same = d->hdr_sent_valid && !memcmp(d->hdr_sent, data, sizeof(data));
-		service = same ? NULL : afk_service_get(d->av_service);
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		generation = dcp->hdr.generation;
+		same = dcp->hdr.sent_valid && !memcmp(dcp->hdr.sent, data, sizeof(data));
+		service = same ? NULL : afk_service_get(dcp->hdr.service);
 	}
 	if (!service)
 		return;
 
 	dcp_hdr_message(msg, data);
-	ret = afk_send_command_with_reply_len(service, EPIC_SUBTYPE_STD_SERVICE,
-					      msg, sizeof(msg), reply, sizeof(reply),
-					      &retcode, &received);
-	ret = dcp_hdr_reply(ret, retcode, reply, received);
-	/*
-	 * A block the firmware refused is not sent again on every frame (the
-	 * command is synchronous): only a new block, a new mode set or a new
-	 * service instance retries.
-	 */
+	transport = dcp_hdr_send(service, msg, sizeof(msg), reply, sizeof(reply),
+				 &retcode, &received);
+	ret = dcp_hdr_reply(transport, retcode, reply, received);
 	if (ret)
 		dev_warn_ratelimited(dcp->dev, "HDR static metadata not taken: %d\n", ret);
 	else
 		dev_dbg(dcp->dev, "HDR static metadata: MaxCLL %u MaxFALL %u mastering %u/%u\n",
 			get_unaligned_le16(data + 20), get_unaligned_le16(data + 22),
 			get_unaligned_le16(data + 16), get_unaligned_le16(data + 18));
-	scoped_guard(spinlock_irqsave, &d->hdr_lock) {
-		if (d->av_service == service) {
-			memcpy(d->hdr_sent, data, sizeof(data));
-			d->hdr_sent_valid = true;
+	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
+		if (dcp->hdr.service == service && dcp->hdr.generation == generation) {
+			/* Without a valid reply, the previous block may no longer be active. */
+			dcp->hdr.sent_valid = !transport && ret != -EPROTO;
+			if (dcp->hdr.sent_valid)
+				memcpy(dcp->hdr.sent, data, sizeof(data));
 			if (!ret)
-				d->hdr_infoframe = true;
+				dcp->hdr.infoframe = true;
 		}
 	}
 	afk_service_put(service);
 }
 
-/* Only an SDR or a PQ signal, and PQ only where the timing has an element. */
+static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				   struct drm_atomic_commit *commit,
+				   struct dcp_color_request *req)
+{
+	const struct drm_connector_state *conn_state =
+		dcp_crtc_connector_state(dcp, crtc, commit);
+
+	*req = (struct dcp_color_request) {
+		.eotf = dcp_crtc_eotf(dcp, crtc, commit),
+		.colorspace = conn_state ? conn_state->colorspace :
+					   DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = conn_state ? conn_state->color_format :
+					     DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = conn_state ? conn_state->hdmi.broadcast_rgb :
+					      DRM_HDMI_BROADCAST_RGB_AUTO,
+		.max_bpc = conn_state ? conn_state->max_requested_bpc : 0,
+		.allow_hdr = dcp_hdr_output_supported(dcp),
+		.allow_dsc = READ_ONCE(dcp->iomfb_template_pq) && !dcp_has_panel(dcp),
+		.allow_unsafe_sdr = dcp->hw.iomfb_method_profile !=
+				    DCP_IOMFB_METHODS_H17P_EXTERNAL,
+		.default_rgb = dcp_sdr_default_rgb(dcp),
+	};
+}
+
+/* Validate requested EOTF, colorspace, format, range and bpc against the timing. */
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit)
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
-	struct dcp_display_mode mode;
+	struct dcp_color_request req;
+	struct dcp_color_mode selected;
+	const struct dcp_display_mode *mode;
 
 	if (!crtc_state || !crtc_state->enable ||
 	    !drm_atomic_crtc_needs_modeset(crtc_state))
 		return 0;
-	switch (dcp_crtc_eotf(dcp, crtc, commit)) {
-	case HDMI_EOTF_TRADITIONAL_GAMMA_SDR:
-		return 0;
-	case HDMI_EOTF_SMPTE_ST2084:
-		if (dcp_panel_edr_supported(dcp))
+	dcp_crtc_color_request(dcp, crtc, commit, &req);
+	if (dcp_panel_edr_supported(dcp)) {
+		if (req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+		    req.eotf == HDMI_EOTF_SMPTE_ST2084)
 			return 0;
-		if (dcp_hdr_output_supported(dcp) &&
-		    lookup_mode(dcp, &crtc_state->mode, &mode) && mode.pq.score >= 0)
-			return 0;
-		fallthrough;
-	default:
 		return -EINVAL;
 	}
+	if (dcp_color_request_is_default(&req) &&
+	    req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
+	    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
+		return 0;
+	if (!READ_ONCE(dcp->iomfb_template_pq) || dcp_is_ext26(dcp)) {
+		/* Fixed 8-bit SDR pipes satisfy any default SDR request with max_bpc >= 8. */
+		if (req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
+		    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    req.color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
+		    req.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
+		    (!req.max_bpc || req.max_bpc >= 8))
+			return 0;
+		return -EINVAL;
+	}
+	mode = dcp_find_mode(dcp, &crtc_state->mode);
+	if (!mode)
+		return -EINVAL;
+	return dcp_select_color_mode(mode, &req, &selected);
 }
 
-/* The user may own drm_display_mode, so we need to search for our copy */
-bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
-		 struct dcp_display_mode *out)
+/*
+ * Panel rows above a frame of @mode on the M4 pipe: the notch rows for the
+ * notch-free twin of the panel timing, else 0.  From the timing the firmware
+ * reports, as iomfb_m4_plane_frame() checks the frame against.
+ */
+static u32 dcp_m4_notch_y(struct apple_dcp *dcp, const struct drm_display_mode *mode)
+{
+	struct drm_display_mode fixed;
+
+	if (!dcp->notch_rows || iomfb_m4_get_mode(dcp, &fixed))
+		return 0;
+	WRITE_ONCE(dcp->notch_panel_rows, fixed.vdisplay);
+	return dcp_notch_twin_of(&fixed, mode, dcp->notch_rows) ? dcp->notch_rows : 0;
+}
+
+/* @mode is one of the panel's own, in either notch geometry (dcp-notch.h). */
+bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode)
+{
+	struct drm_display_mode fixed;
+
+	if (!iomfb_is_m4(dcp))
+		return lookup_mode(dcp, mode, NULL);
+	if (iomfb_m4_get_mode(dcp, &fixed))
+		return false;
+	return drm_mode_match(mode, &fixed, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK) ||
+	       dcp_notch_twin_of(&fixed, mode, dcp->notch_rows);
+}
+
+static const struct dcp_display_mode *
+dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
 	struct dcp_display_mode *modes;
 	unsigned int count, i;
@@ -3357,7 +3794,7 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 				   DRM_MODE_MATCH_TIMINGS |
 					   DRM_MODE_MATCH_CLOCK)) {
 			if (!modes[i].automatic_rgb8_quirk)
-				goto found;
+				return &modes[i];
 			mutex_lock(&dcp->hpd_mutex);
 			mutex_lock(&dcp->dcpavserv.lock);
 			spin_lock_irqsave(&dcp->metadata.lock, flags);
@@ -3366,16 +3803,24 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 			mutex_unlock(&dcp->dcpavserv.lock);
 			mutex_unlock(&dcp->hpd_mutex);
 			if (eligible)
-				goto found;
+				return &modes[i];
 		}
 	}
 
-	return false;
+	return NULL;
+}
 
-found:
+/* The user may own drm_display_mode, so we need to search for our copy */
+bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
+		 struct dcp_display_mode *out)
+{
+	const struct dcp_display_mode *found = dcp_find_mode(dcp, mode);
+
+	if (!found)
+		return false;
 	/* Callers keep a copy, never a pointer into the catalog. */
 	if (out)
-		*out = modes[i];
+		*out = *found;
 	return true;
 }
 
@@ -3389,25 +3834,65 @@ found:
 static bool dcp_mode_settable(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode)
 {
-	struct dcp_display_mode dcp_mode;
+	const struct dcp_display_mode *dcp_mode = dcp_find_mode(dcp, mode);
 
-	if (!lookup_mode(dcp, mode, &dcp_mode))
+	if (!dcp_mode)
 		return false;
 
-	if (dcp->fw_compat == DCP_FIRMWARE_H17P &&
+	if (dcp->fw_compat == DCP_FIRMWARE_H17P && !dcp_is_ext26(dcp) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
-		return dcp_mode.mode.type & DRM_MODE_TYPE_PREFERRED;
+		return dcp_mode->mode.type & DRM_MODE_TYPE_PREFERRED;
 
 	/*
-	 * The T6050 internal DCP (M5 Max) crashes on 3024x1986@60 and the
-	 * other 60 Hz timings it lists.  Only the 120 Hz timing is known to
-	 * survive a modeset, so refuse the rest until they are understood.
+	 * The T6050 internal DCP (M5 Max, K114s) crashes on a mode set away
+	 * from the timing iBoot left the panel at: 120 -> 60 Hz, and 60 ->
+	 * 120 Hz when macOS left it at 60 Hz.  Offer only the rate the
+	 * firmware reported at start (dcp_rtk_syslog_boot_rate()), 120 Hz
+	 * when it reported none.
 	 */
-	if (dcp->hw.only_120hz_modes && drm_mode_vrefresh(mode) != 120)
+	if (dcp->hw.only_120hz_modes &&
+	    drm_mode_vrefresh(mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
 	return true;
+}
+
+/*
+ * Firmware 27 compares a mode's video clock, half its pixel clock (it logs
+ * "getClockFrequency(0) (C) < videoClock V" with V = pixel clock / 2 at every
+ * rate), with the provider clock it asks for by index 0.  When the clock is
+ * below the video clock it gives up scaling ("Giving up on frequencies") and
+ * relies on the SoC's power manager to raise the display clock from the
+ * pipe's bandwidth vote.  Linux runs no power manager that acts on that vote,
+ * so the pipe stays at the provider clock.  On an M2 mini (T8112) an external
+ * 2560x1440 display then shows only a strip at the top of the frame at 240 and
+ * 280 Hz (video clock 485/565 MHz, provider clock 360 MHz), while 144 Hz
+ * (292 MHz) is whole.
+ *
+ * Offer an external display only the modes the provider clock scans, unless
+ * a running PMP acknowledged this processor's display request when it
+ * started (pmp_display_acked, set by the start paths that verify it): the
+ * PMP then scales the clock.  This reads only that recorded state, so a mode
+ * query never starts or waits on the PMP.  The
+ * provider clock is the one the boot loader published for this processor
+ * and that the driver already answers the firmware with; a processor without
+ * a provider clock table, and internal panels, are not limited here.
+ */
+static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
+					   struct drm_connector *connector,
+					   const struct drm_display_mode *mode)
+{
+	unsigned long rate;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->num_firmware_clocks ||
+	    !dcp->firmware_clocks || !dcp->firmware_clocks[0].clk ||
+	    connector->connector_type == DRM_MODE_CONNECTOR_eDP)
+		return false;
+
+	rate = clk_get_rate(dcp->firmware_clocks[0].clk);
+	return dcp_provider_clock_limits(mode->clock, rate,
+					 READ_ONCE(dcp->pmp_display_acked));
 }
 
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
@@ -3423,7 +3908,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
 
-		return !iomfb_m4_get_mode(dcp, &fixed) && drm_mode_equal(mode, &fixed) ?
+		/* The panel's timing, full or notch-free (dcp-notch.h). */
+		return !iomfb_m4_get_mode(dcp, &fixed) && dcp_notch_mode_known(dcp, mode) ?
 			MODE_OK : MODE_BAD;
 	}
 
@@ -3436,6 +3922,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	 * connector probed again when that changes.
 	 */
 	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
+		return MODE_CLOCK_HIGH;
+	if (dcp_mode_beyond_provider_clock(dcp, connector, mode))
 		return MODE_CLOCK_HIGH;
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
@@ -3457,12 +3945,22 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		if (!crtc_state || !crtc_state->active)
 			return 0;
 		ret = iomfb_m4_get_mode(dcp, &fixed);
-		return ret ? ret : drm_mode_equal(&crtc_state->mode, &fixed) ? 0 : -EINVAL;
+		return ret ? ret : dcp_notch_mode_known(dcp, &crtc_state->mode) ? 0 : -EINVAL;
 	}
+
+	/*
+	 * T6040 S2R: the external link is not back yet, and a mode set now
+	 * leaves the pipe off ("Modeset done, but pipe not enabled") and
+	 * fails.  dcp_poweron() and the flips leave the firmware alone until
+	 * then too; the hotplug worker sets the mode of the CRTC that is
+	 * still active once the link work is through (dcp_t6040_plug_done()).
+	 */
+	if (READ_ONCE(dcp->t6040_relinking))
+		return 0;
 
 	/* Disconnect cannot pass the admission check before these RPCs finish. */
 	guard(mutex)(&dcp->external_lock);
-	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL &&
+	if (dcp_is_retained_external(dcp) &&
 	    (!dcp->external_running || dcp->external_error || READ_ONCE(dcp->quiescing) ||
 	     READ_ONCE(dcp->crashed) || READ_ONCE(dcp->iomfb.presentation_paused))) {
 		/*
@@ -3492,11 +3990,29 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (crtc_state->mode.hdisplay == 0 && crtc_state->mode.vdisplay == 0)
 		return 0;
 
-	dcp->pq_requested = dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084;
+	/*
+	 * The DCP of an HDMI output plugs the display in only some time after
+	 * its link came up (dcp_poweron() connects it): a second or more after
+	 * a system resume, as the converter and the display wake up. A mode set
+	 * before that fails in the firmware ("setmode failed", the pipe not
+	 * enabled) after a 200 ms wait. Leave the mode unset instead: the
+	 * hotplug that connects the display finds the mode invalid with the
+	 * CRTC active, and sets it again (dcp_hotplug()).
+	 */
+	if (dcp->hdmi_hpd && !dcp_is_typec_output(dcp) && dcp->connector &&
+	    !READ_ONCE(dcp->connector->connected)) {
+		dev_dbg(dcp->dev, "HDMI display not plugged in yet: mode set deferred to its hotplug\n");
+		dcp_mode_set_valid(&dcp->mode_state, false);
+		return -EAGAIN;
+	}
+
+	dcp_crtc_color_request(dcp, crtc, commit, &dcp->color_req);
+	dcp->pq_requested = dcp->color_req.eotf == HDMI_EOTF_SMPTE_ST2084;
 	dcp->output_edr = dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
 			  dcp_crtc_bt2020(dcp, crtc, commit);
 	dcp->pq_requested &= dcp_hdr_output_supported(dcp);
-	if (!dcp->pq_requested)
+	if (dcp->color_req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+	    !dcp_hdr_output_supported(dcp))
 		dcp_hdr_infoframe_stop(dcp);
 	dcp_hdr_metadata_forget(dcp);
 	dcp_mode_begin(&dcp->mode_state);
@@ -3520,7 +4036,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		ret = iomfb_v14_7_modeset(dcp, crtc_state);
 		break;
 	case DCP_FIRMWARE_H17P:
-		ret = iomfb_modeset_h17p(dcp, crtc_state);
+		ret = iomfb_modeset_h17p(dcp, crtc_state,
+			drm_atomic_get_new_plane_state(commit, crtc->primary));
 		break;
 	case DCP_FIRMWARE_V_27_0:
 		ret = iomfb_modeset_v27(dcp, crtc_state);
@@ -3631,7 +4148,7 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
 
-		return !iomfb_m4_get_mode(dcp, &fixed) && drm_mode_equal(mode, &fixed);
+		return !iomfb_m4_get_mode(dcp, &fixed) && dcp_notch_mode_known(dcp, mode);
 	}
 
 	/*
@@ -3644,6 +4161,41 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 	return dcp_mode_settable(dcp, mode) || dcp_typec_follows_crtc(dcp);
 }
 
+
+/*
+ * Desktop 26.x external display replugged while the compositor kept its CRTC
+ * active: no atomic enable follows, and the firmware, which powered the pipe
+ * off with the unplug, swallows every swap.  Run the power-on and mode set the
+ * enable would have run, once.
+ *
+ * Only for a mode the display lists again: a mode whose link has to be proven
+ * first, such as the 180 Hz exception mode, is missing from the list for a
+ * while after the link comes back, and setting it then fails with no match.
+ * The hotplug that lists it sets it (dcp_retrain_active_crtc()), and
+ * userspace may pick another mode meanwhile.
+ */
+static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				    struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *cs;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
+	    !dcp->desktop->ext_pipe_off || dcp->main_display ||
+	    READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
+	    !READ_ONCE(dcp->connector->connected))
+		return;
+	cs = drm_atomic_get_new_crtc_state(commit, crtc);
+	if (!cs || !cs->active || !cs->mode.hdisplay)
+		return;
+	if (!dcp_mode_settable(dcp, &cs->mode)) {
+		dev_dbg(dcp->dev, "external pipe stays off until " DRM_MODE_FMT " is listed\n",
+			DRM_MODE_ARG(&cs->mode));
+		return;
+	}
+	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
+	dcp_poweron(to_apple_crtc(crtc)->dcp);
+	dcp_crtc_atomic_modeset(crtc, commit);
+}
 
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
 {
@@ -3697,7 +4249,94 @@ iomfb_scanout_prepare_h17p(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			drm_framebuffer_get(new_state->fb);
 		}
 	}
+	if (dcp->boot_surface_pending && scanout->fb[0]) {
+		struct drm_plane_state *primary = crtc->primary ?
+			drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+
+		/*
+		 * Match the explicit slot-zero clear in iomfb_flush() when the
+		 * primary plane is disabled; dcp->iomfb.scanout keeps its own
+		 * reference pinned until completion replaces it.
+		 */
+		if (!primary || primary->crtc != crtc || !primary->visible || !primary->fb) {
+			drm_framebuffer_put(scanout->fb[0]);
+			scanout->fb[0] = NULL;
+		}
+	}
+	if (dcp_is_ext26(dcp)) {
+		struct iomfb_scanout_h17p *dropped;
+		u64 bytes = ext26_scanout_bytes(scanout);
+
+		/* Reserve every exposed object, including an unsuccessful present. */
+		if (dcp->iomfb.scanout)
+			bytes = dcpext26_backing_add(bytes,
+						   ext26_scanout_bytes(dcp->iomfb.scanout));
+		list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
+			bytes = dcpext26_backing_add(bytes, ext26_scanout_bytes(dropped));
+		if (!dcpext26_backing_fits(dcp->ext26_retained_bytes, bytes)) {
+			dev_warn_ratelimited(dcp->dev,
+				"native26 backing budget exhausted; new present refused\n");
+			/* This scanout has not been exposed to firmware. */
+			iomfb_scanout_release_h17p(scanout);
+			return NULL;
+		}
+	}
 	return scanout;
+}
+
+static void iomfb_null_surface_h17p(struct dcp_swap_submit_req_h17p *request,
+				   unsigned int slot)
+{
+	request->surf_null[slot] = true;
+	request->surf_iova[slot] = 0;
+	memset(&request->surf[slot], 0, sizeof(request->surf[slot]));
+	memset(&request->swap.src_rect[slot], 0, sizeof(request->swap.src_rect[slot]));
+	memset(&request->swap.dst_rect[slot], 0, sizeof(request->swap.dst_rect[slot]));
+	request->swap.surf_ids[slot] = 0;
+	request->swap.surf_flags[slot] = 0;
+	request->swap.surf_unk[slot] = 0;
+}
+
+/* DPMS-off commits can detach the plane without flushing its retained surface. */
+void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_swap_submit_req_h17p *request = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
+	unsigned int slot;
+
+	if (!ci->has_surf)
+		return;
+	lockdep_assert_held(&dcp->iomfb.lock);
+	slot = ci->surf;
+	if (request->surf_null[slot] && (!scanout || !scanout->fb[slot]))
+		return;
+	scoped_guard(spinlock_irqsave, &ci->lock) {
+		if (ci->state.wanted)
+			return;
+	}
+
+	iomfb_null_surface_h17p(request, slot);
+	request->swap.swap_enabled |= BIT(slot);
+	request->swap.swap_completed |= BIT(slot);
+}
+
+/* Only a completed null-layer update retires the retained indicator. */
+static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
+				      struct iomfb_scanout_h17p *scanout)
+{
+	const struct dcp_swap_submit_req_h17p *sent = &dcp->swap.h17p;
+	unsigned int slot = dcp->camera_ind.surf;
+
+	if (!dcp->camera_ind.has_surf || !scanout || !scanout->fb[slot] ||
+	    !(sent->swap.swap_enabled & BIT(slot)) || !sent->surf_null[slot])
+		return;
+
+	drm_framebuffer_put(scanout->fb[slot]);
+	scanout->fb[slot] = NULL;
+	iomfb_null_surface_h17p(&scanout->request, slot);
+	scanout->request.swap.swap_enabled &= ~BIT(slot);
+	scanout->request.swap.swap_completed &= ~BIT(slot);
 }
 
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
@@ -3713,6 +4352,7 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
 
 	/* Keep common present arguments, including the null output pointers. */
 	scanout->request = *request;
+	iomfb_retire_indicator_h17p(dcp, scanout);
 	/* Preserve unchanged planes when only a subset was presented. */
 	for (i = 0; i < SWAP_SURFACES; i++) {
 		if (!(request->swap.swap_enabled & BIT(i)) && previous) {
@@ -3741,6 +4381,8 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
 		scanout->request.swap.bg_color = previous->request.swap.bg_color;
 	dcp->iomfb.scanout = scanout;
 	dcp->iomfb.next_scanout = NULL;
+	if (dcp->camera_ind.has_surf)
+		dcp_indicator_swap_done(dcp, scanout->fb[dcp->camera_ind.surf]);
 	iomfb_scanout_release_h17p(previous);
 }
 
@@ -3841,8 +4483,10 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 			dcp_backlight_complete(dcp, transaction->backlight.sequence, true);
 			transaction->backlight_reserved = false;
 		}
-		if (transaction->brightness_only)
+		if (transaction->brightness_only) {
+			iomfb_retire_indicator_h17p(dcp, dcp->iomfb.scanout);
 			return false;
+		}
 	}
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
@@ -3907,6 +4551,13 @@ VISIBLE_IF_KUNIT void iomfb_scanout_put_h17p(struct apple_dcp *dcp,
 		return;
 	if (dcp->iomfb.next_scanout == scanout)
 		dcp->iomfb.next_scanout = NULL;
+	if (dcp_is_ext26(dcp)) {
+		/* An unsuccessful present can still have exposed its IOVAs. */
+		list_add_tail(&scanout->link, &dcp->ext26_retained);
+		dcp->ext26_retained_bytes = dcpext26_backing_add(
+			dcp->ext26_retained_bytes, ext26_scanout_bytes(scanout));
+		return;
+	}
 	iomfb_scanout_release_h17p(scanout);
 }
 
@@ -4062,7 +4713,9 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 	}
 	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, atomic->crtc, atomic->state);
 	if (!atomic->scanout) {
-		WRITE_ONCE(dcp->crashed, true);
+		/* Only native26 admission refuses unexposed backing nonfatally. */
+		if (!dcp_is_ext26(dcp))
+			WRITE_ONCE(dcp->crashed, true);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -4125,6 +4778,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	bool route_ready;
 
 	if (iomfb_is_m4(dcp)) {
 		struct drm_plane_state *plane = drm_atomic_get_new_plane_state(commit,
@@ -4138,9 +4792,14 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		ret = iomfb_m4_error(dcp);
 		/* A CRTC-only commit publishes no new framebuffer. */
 		if (!ret && plane) {
+			/* A notch-free mode is scanned out below the notch rows. */
+			u32 dst_y = dcp_m4_notch_y(dcp, &new->mode);
+
 			obj = plane->fb ? drm_fb_dma_get_gem_obj(plane->fb, 0) : NULL;
-			ret = obj ? iomfb_m4_present(dcp, plane->fb, obj->dma_addr,
-						       obj->base.size) : -EINVAL;
+			ret = obj ? iomfb_m4_present_at(dcp, plane->fb, obj->dma_addr,
+							obj->base.size, dst_y) : -EINVAL;
+			if (!ret)
+				WRITE_ONCE(dcp->notch_scanout_y, dst_y);
 		}
 		if (ret)
 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);
@@ -4154,36 +4813,25 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
-	/*
-	 * Desktop 26.x external display replugged while the compositor kept
-	 * its CRTC active: no atomic enable follows, and the firmware, which
-	 * powered the pipe off with the unplug, swallows every swap.  Run the
-	 * power-on and mode set the enable would have run, once.
-	 */
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    dcp->desktop->ext_pipe_off && !dcp->main_display &&
-	    !READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
-	    READ_ONCE(dcp->connector->connected)) {
-		struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(commit, crtc);
-
-		if (cs && cs->active && cs->mode.hdisplay) {
-			dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
-			dcp_poweron(pdev);
-			dcp_crtc_atomic_modeset(crtc, commit);
-		}
+	/* T6040 S2R: no swap until the external link work is through. */
+	if (READ_ONCE(dcp->t6040_relinking)) {
+		schedule_work(&dcp->vblank_wq);
+		return;
 	}
+
+	dcp_desktop_ext_repower(dcp, crtc, commit);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_14_7) {
 		iomfb_v14_7_flush(dcp, crtc, commit);
 		return;
 	}
 
-	if ((dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	     dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
-	    READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
-	    READ_ONCE(dcp->connector->connected)) {
+	route_ready = dcp_crtc_route_ready(crtc, commit, true);
+	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
+	    READ_ONCE(dcp->connector->connected) &&
+	    !(to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc))) {
 		/* A panel's EDR switches without a mode set (dcp_edr_live()). */
 		dcp_edr_sync(dcp, crtc, commit);
-		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+		if (route_ready)
 			dcp_hdr_metadata_sync(dcp, crtc, commit);
 	}
 
@@ -4202,7 +4850,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	 * firmware has reported the display back.
 	 */
 	if ((to_apple_atomic_state(commit)->failed_routes & drm_crtc_mask(crtc)) ||
-	    !dcp_crtc_route_ready(crtc, commit, true) ||
+	    !route_ready ||
 	    !READ_ONCE(dcp->mode_state.valid) || !dcp->connector || !dcp->connector->connected) {
 		schedule_work(&dcp->vblank_wq);
 		return;
@@ -4275,6 +4923,13 @@ static void iomfb_start(struct apple_dcp *dcp)
 	}
 }
 
+bool dcp_boot_surface_pending(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	return dcp && READ_ONCE(dcp->boot_surface_pending);
+}
+
 bool dcp_is_initialized(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -4300,7 +4955,12 @@ static void iomfb_recv_message(struct apple_dcp *dcp, u64 message)
 				 "IOMFB: init complete %#llx (version %llu)\n",
 				 message,
 				 FIELD_GET(GENMASK_ULL(63, 48), message));
-		iomfb_start(dcp);
+		if (dcp_is_ext26(dcp)) {
+			dev_dbg(dcp->dev, "native26 DCPLink ready before AFK startup\n");
+			complete_all(&dcp->ext26_link_ready);
+		} else {
+			iomfb_start(dcp);
+		}
 	} else if (type == IOMFB_MESSAGE_TYPE_MSG)
 		dcpep_got_msg(dcp, message);
 	else
@@ -4321,6 +4981,15 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
+}
+
+void iomfb_ext26_start(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp->iomfb.lock);
+	WRITE_ONCE(dcp->iomfb.owner, current);
+	iomfb_start(dcp);
+	WRITE_ONCE(dcp->iomfb.owner, NULL);
+	iomfb_queue_advance(dcp);
 }
 
 int iomfb_start_rtkit(struct apple_dcp *dcp)
@@ -4344,11 +5013,24 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 	 * has nothing answering it on the AP side, and without this one the
 	 * display DART faults.
 	 */
-	if ((dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
-	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL) {
-		ret = apple_rtkit_start_ep(dcp->rtk, REMOTE_ALLOC_ENDPOINT);
-		if (ret)
-			return ret;
+	if ((dcp->fw_compat == DCP_FIRMWARE_H17P ||
+	     dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
+	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL &&
+	    !dcp_is_ext26(dcp)) {
+		/*
+		 * Firmware 27 lists the endpoints its application uses. Some
+		 * builds (T8112's 27.2 DCP) have no remote allocator there, and
+		 * starting an endpoint the firmware does not advertise fails.
+		 */
+		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		    !apple_rtkit_has_endpoint(dcp->rtk, REMOTE_ALLOC_ENDPOINT)) {
+			dev_info(dcp->dev, "remote allocator not advertised; IOMFB endpoint %sadvertised\n",
+				 apple_rtkit_has_endpoint(dcp->rtk, IOMFB_ENDPOINT) ? "" : "not ");
+		} else {
+			ret = apple_rtkit_start_ep(dcp->rtk, REMOTE_ALLOC_ENDPOINT);
+			if (ret)
+				return ret;
+		}
 	}
 	/* Desktop 26.x started the transport with its auxiliary endpoints. */
 	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
@@ -4414,3 +5096,64 @@ void iomfb_external_hdr_hint_values(bool pq, struct iomfb_property out[2])
 #if IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
 #include "iomfb-parser-test.c"
 #endif
+
+static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout)
+{
+	u64 bytes = 0;
+	unsigned int i;
+
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if (scanout->fb[i] && scanout->fb[i]->obj[0])
+			bytes = dcpext26_backing_add(bytes, scanout->fb[i]->obj[0]->size);
+	return bytes;
+}
+
+/* A release/transport boundary is not a backing-retirement witness. */
+int iomfb_ext26_retain_epoch(struct apple_dcp *dcp)
+{
+	struct iomfb_scanout_h17p *scanout;
+	u64 bytes = 0;
+
+	guard(mutex)(&dcp->iomfb.lock);
+	if (!iomfb_channels_idle(dcp) || dcp->present_state_h17p.pending ||
+	    dcp->iomfb.active || dcp->iomfb.next_scanout || dcp->chunks.data ||
+	    dcp->ext26_control_pending)
+		return -EBUSY;
+	if (dcp->iomfb.scanout)
+		bytes = dcpext26_backing_add(bytes, ext26_scanout_bytes(dcp->iomfb.scanout));
+	list_for_each_entry(scanout, &dcp->iomfb.dropped, link)
+		bytes = dcpext26_backing_add(bytes, ext26_scanout_bytes(scanout));
+	/*
+	 * Admission reserved this backing before exposure. Retaining it here
+	 * allocates nothing: a quota refusal after power/link withdrawal would
+	 * incorrectly latch external_error and strand the shared Type-C route.
+	 */
+	if (dcp->iomfb.scanout) {
+		list_add_tail(&dcp->iomfb.scanout->link, &dcp->ext26_retained);
+		dcp->iomfb.scanout = NULL;
+	}
+	list_splice_tail_init(&dcp->iomfb.dropped, &dcp->ext26_retained);
+	dcp->ext26_retained_bytes = dcpext26_backing_add(dcp->ext26_retained_bytes, bytes);
+	if (bytes)
+		dcp->ext26_epochs++;
+	dcp->ext26_blanked = false;
+	dcp->ext26_normal = false;
+	dcp->ext26_early_complete = false;
+	dev_dbg(dcp->dev, "native26 retained epoch %u: %llu backing bytes; remote/DMA fence unproved\n",
+		 dcp->ext26_epochs, dcp->ext26_retained_bytes);
+	return 0;
+}
+
+/* A retained old attachment may still address this GEM object. */
+bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb)
+{
+	struct iomfb_scanout_h17p *scanout;
+	unsigned int i;
+
+	guard(mutex)(&dcp->iomfb.lock);
+	list_for_each_entry(scanout, &dcp->ext26_retained, link)
+		for (i = 0; i < SWAP_SURFACES; i++)
+			if (scanout->fb[i] && scanout->fb[i]->obj[0] == fb->obj[0])
+				return false;
+	return true;
+}

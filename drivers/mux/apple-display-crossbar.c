@@ -106,6 +106,8 @@ struct apple_dpxbar_hw {
 	bool t6030_flow;
 	/* no UNK_TUNABLE write at probe */
 	bool no_tunable;
+	/* DP IN tunnels enable the ATC at 0x38; 0x34 selects UHBR (T604X) */
+	bool t604x_dpin_atc;
 	/* power domain held only while an output is selected */
 	bool runtime_pm;
 	/* T8142 layout: a connection status still busy after its poll is only logged */
@@ -116,6 +118,7 @@ struct apple_dpxbar {
 	struct device *dev;
 	const struct apple_dpxbar_hw *hw;
 	void __iomem *regs;
+	struct device *common_pd;
 	int selected_dispext[T8142_MUX_MAX];
 	/* T6030 programs all its outputs itself, see apple_dpxbar_t6030_link() */
 	bool t6030_dpin;
@@ -236,6 +239,14 @@ static void t602x_dump(struct apple_dpxbar *xbar, const char *tag)
 #define T602X_DISPEXT_ENABLE 0x02c
 #define T602X_MUX_SELECT 0x030
 #define T602X_ATC_ENABLE 0x034
+/*
+ * T604X, when a connection comes up: 0x34 holds a per-clock UHBR select
+ * (bit n set when the link rate is UHBR, cleared when it is not) and the ATC
+ * is enabled at 0x38 (its bit ORed in); neither is cleared at teardown. Used
+ * for DP IN tunnels only: the DP alt mode output keeps the T6030 write.
+ */
+#define T604X_ATC_UHBR_SELECT 0x034
+#define T604X_ATC_ENABLE 0x038
 
 /*
  * Field of a T6030 output in the gate, select and enable registers. DP IN 0,
@@ -285,7 +296,13 @@ static void apple_dpxbar_t6030_link(struct apple_dpxbar *xbar,
 		dpxbar_set32(xbar, T602X_FIFO_WR_DPTX_CLK_EN, u);
 		dpxbar_set32(xbar, rd, u);
 		dpxbar_set32(xbar, out, d);
-		dpxbar_set32(xbar, T602X_ATC_ENABLE, d);
+		if (xbar->hw->t604x_dpin_atc && index != MUX_DPPHY) {
+			/* DP IN tunnels carry DP 1.x rates only: no UHBR select. */
+			dpxbar_clear32(xbar, T604X_ATC_UHBR_SELECT, d);
+			dpxbar_set32(xbar, T604X_ATC_ENABLE, d);
+		} else {
+			dpxbar_set32(xbar, T602X_ATC_ENABLE, d);
+		}
 		dpxbar_set32(xbar, T602X_DISPEXT_ENABLE, u);
 	} else {
 		dpxbar_clear32(xbar, T602X_DISPEXT_ENABLE, u);
@@ -1014,12 +1031,20 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 	struct apple_dpxbar *xbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
 	unsigned long flags;
+	bool put_rpm;
 	u32 mask, value;
 	int ret = 0;
 
 	if (state != MUX_IDLE_DISCONNECT &&
 	    (state < 0 || state >= 8 || (index == MUX_DPPHY && (state & 1))))
 		return -EINVAL;
+
+	if (xbar->common_pd && state >= 0 && !test_bit(index, &xbar->rpm_held)) {
+		ret = pm_runtime_resume_and_get(xbar->common_pd);
+		if (ret < 0)
+			return ret;
+		set_bit(index, &xbar->rpm_held);
+	}
 
 	spin_lock_irqsave(&xbar->lock, flags);
 	if (xbar->faulted) {
@@ -1029,8 +1054,8 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 	if (state >= 0) {
 		for (unsigned int i = 0; i < T8142_MUX_MAX; i++) {
 			if (i != index && xbar->selected_dispext[i] == state) {
-				spin_unlock_irqrestore(&xbar->lock, flags);
-				return -EBUSY;
+				ret = -EBUSY;
+				goto out;
 			}
 		}
 	}
@@ -1054,7 +1079,10 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 		dpxbar_mask32(xbar, index == 4 ? 0x40 : 0x44, mask, value);
 	}
 out:
+	put_rpm = xbar->selected_dispext[index] < 0;
 	spin_unlock_irqrestore(&xbar->lock, flags);
+	if (xbar->common_pd && put_rpm && test_and_clear_bit(index, &xbar->rpm_held))
+		pm_runtime_put_sync_suspend(xbar->common_pd);
 	return ret;
 }
 
@@ -1269,29 +1297,49 @@ static void apple_dpxbar_domain_release(void *data)
 	dev_pm_domain_detach(pd, true);
 }
 
-static int apple_dpxbar_domains(struct device *dev)
+static void apple_dpxbar_common_domain_release(void *data)
 {
-	static const char * const names[] = { "usb-aon", "common" };
+	struct apple_dpxbar *xbar = data;
+	unsigned int i;
+
+	for (i = 0; i < T8142_MUX_MAX; i++) {
+		if (test_and_clear_bit(i, &xbar->rpm_held))
+			pm_runtime_put_sync_suspend(xbar->common_pd);
+	}
+	dev_pm_domain_detach(xbar->common_pd, true);
+	xbar->common_pd = NULL;
+}
+
+static int apple_dpxbar_domains(struct device *dev, struct apple_dpxbar *xbar)
+{
+	struct device *pd;
 	int ret;
 
 	/* Older handoff-only trees have no Linux-managed domains. */
 	if (!of_property_present(dev->of_node, "power-domain-names"))
 		return 0;
-	for (unsigned int i = 0; i < ARRAY_SIZE(names); i++) {
-		struct device *pd = dev_pm_domain_attach_by_name(dev, names[i]);
 
-		if (IS_ERR_OR_NULL(pd))
-			return pd ? PTR_ERR(pd) : -ENODEV;
-		ret = pm_runtime_resume_and_get(pd);
-		if (ret < 0) {
-			dev_pm_domain_detach(pd, true);
-			return ret;
-		}
-		ret = devm_add_action_or_reset(dev, apple_dpxbar_domain_release, pd);
-		if (ret)
-			return ret;
+	pd = dev_pm_domain_attach_by_name(dev, "usb-aon");
+	if (IS_ERR_OR_NULL(pd))
+		return pd ? PTR_ERR(pd) : -ENODEV;
+	ret = pm_runtime_resume_and_get(pd);
+	if (ret < 0) {
+		dev_pm_domain_detach(pd, true);
+		return ret;
 	}
-	return 0;
+	ret = devm_add_action_or_reset(dev, apple_dpxbar_domain_release, pd);
+	if (ret)
+		return ret;
+
+	/*
+	 * Hold the ATC common power domain only while an output is selected,
+	 * so idle USB-C/Thunderbolt ports can power-gate their ATC common rail.
+	 */
+	pd = dev_pm_domain_attach_by_name(dev, "common");
+	if (IS_ERR_OR_NULL(pd))
+		return pd ? PTR_ERR(pd) : -ENODEV;
+	xbar->common_pd = pd;
+	return devm_add_action_or_reset(dev, apple_dpxbar_common_domain_release, xbar);
 }
 
 static int apple_dpxbar_probe(struct platform_device *pdev)
@@ -1308,9 +1356,6 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 
 		if (!res || resource_size(res) < 0x830)
 			return -EINVAL;
-		ret = apple_dpxbar_domains(dev);
-		if (ret)
-			return dev_err_probe(dev, ret, "cannot power crossbar controls\n");
 	}
 	mux_chip = devm_mux_chip_alloc(dev, hw->n_mux, sizeof(*dpxbar));
 	if (IS_ERR(mux_chip))
@@ -1322,6 +1367,11 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	spin_lock_init(&dpxbar->lock);
 
 	dpxbar->dev = dev;
+	if (hw->ops == &apple_dpxbar_t8142_ops) {
+		ret = apple_dpxbar_domains(dev, dpxbar);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot power crossbar controls\n");
+	}
 	dpxbar->t6030_dpin = hw->t6030_flow || of_machine_is_compatible("apple,t6030");
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dpxbar->regs))
@@ -1380,6 +1430,9 @@ static int apple_dpxbar_resume(struct device *dev)
 		u32 shift = apple_dpxbar_t6030_shift(i);
 		u32 mask = (0xfU << shift) | (0xfU << (shift + 12));
 		u32 route = (state << shift) | (state << (shift + 12));
+		/* Where apple_dpxbar_t6030_link() set the ATC enable of this output. */
+		u32 atc_enable_reg = xbar->hw->t604x_dpin_atc && i != MUX_DPPHY ?
+				     T604X_ATC_ENABLE : T602X_ATC_ENABLE;
 
 		if (state < 0)
 			continue;
@@ -1388,7 +1441,7 @@ static int apple_dpxbar_resume(struct device *dev)
 			restored |= BIT(i);
 		}
 		if (xbar->tunnel_link_up[i] &&
-		    (!(readl(xbar->regs + T602X_ATC_ENABLE) & BIT(shift)) ||
+		    (!(readl(xbar->regs + atc_enable_reg) & BIT(shift)) ||
 		     !(readl(xbar->regs + T602X_DISPEXT_ENABLE) & BIT(state)))) {
 			xbar->tunnel_link_up[i] = false;
 			restored |= BIT(i);
@@ -1438,6 +1491,8 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
  * compact register map and flow: the status mirrors at 0x804/0x810/0x81c
  * follow 0x004/0x014/0x024 and 0x808/0x818 follow 0x00c/0x020, as on T6030.
  * The ADT lists nine UFP endpoints (dispext0-3, scodec0 and the DP IN ports).
+ * The ATC USB domain switches off at runtime, so it is only held while an
+ * output is selected; probe touches no register.
  */
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6041 = {
 	.n_mux = MUX_MAX,
@@ -1445,6 +1500,8 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6041 = {
 	.ops = &apple_dpxbar_t602x_ops,
 	.t6030_flow = true,
 	.no_tunable = true,
+	.t604x_dpin_atc = true,
+	.runtime_pm = true,
 };
 
 /*
