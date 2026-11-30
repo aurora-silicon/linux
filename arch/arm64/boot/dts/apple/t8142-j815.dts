@@ -173,6 +173,7 @@
 	 */
 	aop_accel: accel {
 		compatible = "apple,t8142-aop-accel", "apple,aop-accel";
+		label = "accel-base";
 	};
 
 	aop_gyro: gyro {
