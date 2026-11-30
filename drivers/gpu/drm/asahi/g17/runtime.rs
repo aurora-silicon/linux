@@ -2002,8 +2002,11 @@ impl Backend {
                 }
             };
             let built = (|| {
-                let pool = compute::PoolBacking::new(&alloc, reservation.id, required,
+                let pages = super::freelist::Pages::for_compute(&alloc, required,
                     self.context.vm().memory_client())?;
+                let ring = compute::DescriptorRing::new(&alloc, &objects)?;
+                let kit = compute::Kit::new(&alloc, &objects, self.shared.operand_state,
+                    alloc.uat.is_m5())?;
                 {
                     let mut state = self.shared.state.lock();
                     admission.check()?;
@@ -2013,19 +2016,19 @@ impl Backend {
                     }
                     self.admission_open()?;
                     firmware.queues.reserved(reservation)?;
-                    firmware.init.install_compute_pool(pool.pool_descriptor()?)?;
+                    firmware.init.install_compute_pool(
+                        compute::pool_descriptor(&pages, reservation.id.qid())?)?;
                 }
-                let backing = compute::Backing::new(&alloc, pool)?;
-                // The global scheduler is created after pool/kick backing and
-                // retained even if this queue's later descriptor graph fails.
+                // The global scheduler is retained even if this queue's graph fails.
                 // It is G17P compute state; M5 has none.
                 if !self.context.is_m5() {
                     self.compute_scheduler(&alloc, &lease, admission)?;
                 }
                 let queue = compute::Queue::new(
-                    &alloc,
-                    &objects,
-                    backing,
+                    kit,
+                    pages,
+                    ring,
+                    reservation.id,
                     self.owner,
                     self.context.clone(),
                     self.shared.variant.pointers,
@@ -2184,12 +2187,10 @@ impl Backend {
             }
         };
         let built = (|| {
-            let pool = compute::PoolBacking::new(
-                &alloc,
-                reservation.id,
-                required,
-                self.context.vm().memory_client(),
-            )?;
+            let pages = super::freelist::Pages::for_compute(&alloc, required,
+                self.context.vm().memory_client())?;
+            let ring = compute::DescriptorRing::new(&alloc, &objects)?;
+            let kit = compute::Kit::new(&alloc, &objects, self.shared.operand_state, true)?;
             {
                 let mut state = self.shared.state.lock();
                 admission.check()?;
@@ -2199,13 +2200,14 @@ impl Backend {
                 }
                 self.admission_open()?;
                 firmware.queues.reserved(reservation)?;
-                firmware.init.install_compute_pool(pool.pool_descriptor()?)?;
+                firmware.init.install_compute_pool(
+                    compute::pool_descriptor(&pages, reservation.id.qid())?)?;
             }
-            let backing = compute::Backing::new(&alloc, pool)?;
             let queue = compute::Queue::new_channel(
-                &alloc,
-                &objects,
-                backing,
+                kit,
+                pages,
+                ring,
+                reservation.id,
                 self.owner,
                 self.context.clone(),
                 self.shared.variant.pointers,

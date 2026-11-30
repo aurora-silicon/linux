@@ -318,6 +318,8 @@ ASAHI_TESTS = {
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
+    'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['allocating-bind', 'allocating-graph'], []),
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',

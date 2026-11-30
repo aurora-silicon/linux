@@ -13,7 +13,7 @@ primary-first `compute_direct()` routing, and recovery/quarantine interaction:
 2. Dedicated per-sibling `ComputePool` (no `PoolBorrow`, no shared `0x7c/0x80`
    pool control contention): a warm reusable sibling requires a same-VM
    populated fitting pool, a vacant or other-VM idle queue is re-armed with
-   fresh backing, and a fresh sibling allocates its own `PoolBacking::new` +
+   fresh backing, and a fresh sibling allocates its own `Kit::new` +
    pool descriptor (g17-m5-sibling-rearm-tests.py runs the re-arm path).
 3. Lock-free `ComputeCell` atomic `(configuring, active_len, last_published)`
    mirror updated via `QueueGuard::drop()`, with primary-first routing in
@@ -178,8 +178,8 @@ def build_harness(mutation=None):
         'PoolBorrow' not in freelist_src
         and 'PoolBorrow' not in queue_src
         and 'shared_pool' not in queue_src
-        and 'PoolBacking::new(' in try_add_sib_fn
-        and 'install_compute_pool(pool.pool_descriptor()?)' in try_add_sib_fn
+        and 'compute::Kit::new(' in try_add_sib_fn
+        and 'compute::pool_descriptor(&pages, reservation.id.qid())?' in try_add_sib_fn
         and ordered_ok(source_fn, 'if queue.pool_vacant() {', '} else if queue.pool_serves(vm) {',
                        '!queue.pool_fits(required)', '&mut warm')
         and 'let Some(SiblingSource::Warm(qid)) = self.sibling_source(owner, context, required) else' in bind_sib_fn

@@ -218,7 +218,7 @@ def build(mutation=None):
             'Some(SiblingSource::Fresh) =>', 'reserve_compute_channel(self.owner, self.compute_channels)',
             'Err(qid) => {', 'self.rearm_vacant(\n                    qid,\n                    channel_index,\n                    required,',
             'if !bound {', 'firmware.queues.release_rearm(qid, self.owner);', 'admission.check()?;',
-            'return Ok(bound);', 'compute::PoolBacking::new('),
+            'return Ok(bound);', 'compute::Kit::new('),
         'a re-arm binds the channel it was reserved for, through the primary path': ordered_ok(
             rearm_vacant, 'crate::g17::freelist::Pages::for_compute(', 'compute::DescriptorRing::new(',
             'let mut state = self.shared.state.lock();', 'if !lease.is_current()', 'self.admission_open()',

@@ -168,22 +168,31 @@ struct Graph {
     mcache: bool,
 }
 
-impl Graph {
+/// The firmware-shared objects of one compute QID but its descriptor ring, allocated before a
+/// QID is reserved for them. None names an owner yet.
+pub(crate) struct GraphObjects {
+    preempt: KernelObject,
+    usage: KernelObject,
+    operand: KernelObject,
+    support: KernelObject,
+    m5_timestamps: Option<Arc<KernelObject>>,
+    graph: KernelObject,
+    context_low: Option<KernelObject>,
+    context_high: Option<KernelObject>,
+    records: KernelObject,
+    cached_records: PooledObject,
+}
+
+impl GraphObjects {
     fn new(
         alloc: &Allocator<'_>,
         objects: &Arc<Pool>,
-        context: &Context,
-        pointers: PointerLayout,
         operand_state: &'static OperandState,
-        board: Option<&'static Board>,
-        program: ComputeProgram,
         m5: bool,
-        mcache: bool,
     ) -> Result<Self> {
         let page = mmu::UAT_PGSZ as u64;
         let prot = mmu::PROT_GPU_FW_SHARED_RW;
         let cpu = CpuMap::WriteCombined;
-        let ring = DescriptorRing::new(alloc, objects)?;
         let preempt = alloc.kernel(0x4000, page, prot, cpu)?;
         let usage = alloc.kernel(mmu::UAT_PGSZ, page, prot, cpu)?;
         let operand = alloc.lower(operand_state.size, page, prot, cpu)?;
@@ -204,7 +213,47 @@ impl Graph {
         // so dirty firmware lines would revert host updates. An installed
         // compute graph lives until firmware stop and does not need the reuse
         // pool.
-        let mut graph = alloc.kernel(GRAPH_SIZE + mmu::UAT_PGSZ, page, prot, cpu)?;
+        let graph = alloc.kernel(GRAPH_SIZE + mmu::UAT_PGSZ, page, prot, cpu)?;
+        let (context_low, context_high) = if m5 { (None, None) } else {
+            (Some(alloc.lower(CONTEXT_SIZE, page, prot, cpu)?),
+             Some(alloc.kernel(CONTEXT_SIZE, page, prot, cpu)?))
+        };
+        let records = alloc.kernel(RECORD_SLOTS * RECORD_STRIDE, page, prot, cpu)?;
+        let m5_timestamps = if m5 {
+            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, prot, cpu)?, GFP_KERNEL)?)
+        } else { None };
+        let cached_records = objects.allocate(
+            alloc,
+            Family::QueueConfig,
+            RECORD_SLOTS * CACHED_RECORD_STRIDE,
+            RECORD_SLOTS * CACHED_RECORD_STRIDE,
+            prot,
+            cpu,
+        )?;
+        Ok(Self {
+            preempt, usage, operand, support, m5_timestamps, graph, context_low, context_high,
+            records, cached_records,
+        })
+    }
+}
+
+impl Graph {
+    /// Writes `context`'s queue record into `objects`: stores only.
+    fn new(
+        objects: GraphObjects,
+        ring: DescriptorRing,
+        context: &Context,
+        pointers: PointerLayout,
+        operand_state: &'static OperandState,
+        board: Option<&'static Board>,
+        program: ComputeProgram,
+        m5: bool,
+        mcache: bool,
+    ) -> Result<Self> {
+        let GraphObjects {
+            preempt, usage, operand, support, m5_timestamps, mut graph, context_low, context_high,
+            records, cached_records,
+        } = objects;
         let graph_va = graph.gpu_va();
         graph.initialize::<GraphLayout>(0, |view| {
             view.pointers = PointerBlock::new(&pointers)?;
@@ -230,22 +279,6 @@ impl Graph {
         } else {
             graph.write(0, QueueRecord::new(&record))?;
         }
-        let (context_low, context_high) = if m5 { (None, None) } else {
-            (Some(alloc.lower(CONTEXT_SIZE, page, prot, cpu)?),
-             Some(alloc.kernel(CONTEXT_SIZE, page, prot, cpu)?))
-        };
-        let records = alloc.kernel(RECORD_SLOTS * RECORD_STRIDE, page, prot, cpu)?;
-        let m5_timestamps = if m5 {
-            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, prot, cpu)?, GFP_KERNEL)?)
-        } else { None };
-        let cached_records = objects.allocate(
-            alloc,
-            Family::QueueConfig,
-            RECORD_SLOTS * CACHED_RECORD_STRIDE,
-            RECORD_SLOTS * CACHED_RECORD_STRIDE,
-            prot,
-            cpu,
-        )?;
         Ok(Self {
             m5,
             ring: Some(ring),
@@ -590,39 +623,34 @@ struct ConfigIdentity {
     context: u32,
 }
 
-/// A private physical pool whose descriptor row is installed before allocating its kick ring.
-/// The QID remains unpublished throughout construction.
-pub(crate) struct PoolBacking {
-    pool: ComputePool,
-    id: kick::Id,
+/// Everything a fresh compute queue needs but its pool pages and descriptor ring: the pool's
+/// control and state, the kick ring and the graph's objects. Allocated before a QID is reserved
+/// for it; [`Queue::new_channel`] binds it to one with stores only. Device memory: an installed
+/// queue keeps it until processor stop, past its first owner.
+pub(crate) struct Kit {
+    pool: crate::g17::freelist::PoolObjects,
+    kick: kick::ComputeRing,
+    graph: GraphObjects,
 }
 
-impl PoolBacking {
-    pub(crate) fn new(alloc: &Allocator<'_>, id: kick::Id, required: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
-        let pool = ComputePool::new(alloc, id.qid(), required, client)?;
-        Ok(Self { pool, id })
-    }
-
-    /// Fresh page-pool row data, installed once while the QID is still unpublished.
-    pub(crate) fn pool_descriptor(&self) -> Result<PoolDescriptor> {
-        self.pool.descriptor()
+impl Kit {
+    pub(crate) fn new(
+        alloc: &Allocator<'_>,
+        objects: &Arc<Pool>,
+        operand_state: &'static OperandState,
+        m5: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            pool: crate::g17::freelist::PoolObjects::new(alloc)?,
+            kick: kick::ComputeRing::new(alloc)?,
+            graph: GraphObjects::new(alloc, objects, operand_state, m5)?,
+        })
     }
 }
 
-/// A physical pool and kick ring prepared before the device-global compute scheduler and
-/// descriptor graph. No logical VM aliases or firmware publication exist at this stage.
-pub(crate) struct Backing {
-    pool: ComputePool,
-    kick: kick::Queue,
-}
-
-impl Backing {
-    pub(crate) fn new(alloc: &Allocator<'_>, backing: PoolBacking) -> Result<Self> {
-        let PoolBacking { pool, id } = backing;
-        let kick = kick::Queue::compute(alloc, id)?;
-        Ok(Self { pool, kick })
-    }
+/// The page-pool row of a fresh queue's pool at QID `qid`, installed before the queue is built.
+pub(crate) fn pool_descriptor(pages: &crate::g17::freelist::Pages, qid: u8) -> Result<PoolDescriptor> {
+    pages.descriptor(ComputePool::slot(qid))
 }
 
 /// Installed graph and its exact logical owner. A released idle graph may change owners only
@@ -747,9 +775,10 @@ impl Queue {
     /// The caller reserves a QID first, cancels it on construction failure, and retains every
     /// successfully installed queue until processor stop. Shared VM apertures precede this call.
     pub(crate) fn new(
-        alloc: &Allocator<'_>,
-        objects: &Arc<Pool>,
-        backing: Backing,
+        kit: Kit,
+        pages: crate::g17::freelist::Pages,
+        ring: DescriptorRing,
+        id: kick::Id,
         owner: u64,
         context: Arc<Context>,
         pointers: PointerLayout,
@@ -760,9 +789,10 @@ impl Queue {
         mcache: bool,
     ) -> Result<Self> {
         Self::new_channel(
-            alloc,
-            objects,
-            backing,
+            kit,
+            pages,
+            ring,
+            id,
             owner,
             context,
             pointers,
@@ -781,9 +811,10 @@ impl Queue {
                   identity."
     )]
     pub(crate) fn new_channel(
-        alloc: &Allocator<'_>,
-        objects: &Arc<Pool>,
-        backing: Backing,
+        kit: Kit,
+        pages: crate::g17::freelist::Pages,
+        ring: DescriptorRing,
+        id: kick::Id,
         owner: u64,
         context: Arc<Context>,
         pointers: PointerLayout,
@@ -794,10 +825,12 @@ impl Queue {
         mcache: bool,
         channel_index: u8,
     ) -> Result<Self> {
-        let Backing { mut pool, mut kick } = backing;
+        let Kit { pool, kick, graph } = kit;
+        let mut pool = ComputePool::bind(pool, id.qid(), pages)?;
+        let mut kick = kick::Queue::compute(kick, id)?;
         let (active, replays) = (Fifo::new()?, Fifo::new()?);
         let mut graph =
-            Graph::new(alloc, objects, &context, pointers, operand_state, board, program, m5, mcache)?;
+            Graph::new(graph, ring, &context, pointers, operand_state, board, program, m5, mcache)?;
         let kick_alias = kick.map_client(context.vm())?;
         let pool_alias = Some(pool.map_client(context.vm())?);
         let binding = graph.bind(context.clone(), kick_alias, pool_alias)?;

@@ -1043,6 +1043,23 @@ impl Submitted<'_> {
 /// that VM's work, so a view of it in another VM is refused
 /// ([`Self::map_client`]). Another VM gets the queue only after the backing
 /// was given back and fresh, zeroed backing installed ([`Self::rearm`]).
+/// The control and state objects of a compute pool, allocated before a QID is reserved for it.
+pub(crate) struct PoolObjects {
+    control: KernelObject,
+    state: KernelObject,
+}
+impl PoolObjects {
+    pub(crate) fn new(alloc: &Allocator<'_>) -> Result<Self> {
+        let object = || alloc.kernel(
+            CONTROL_SIZE,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_FW_SHARED_RW,
+            CpuMap::WriteCombined,
+        );
+        Ok(Self { control: object()?, state: object()? })
+    }
+}
+
 pub(crate) struct ComputePool {
     pages: Option<Pages>,
     /// The VM (`mmu::Vm::id`) the backing serves, from its first client view
@@ -1059,33 +1076,21 @@ impl ComputePool {
         self.pages.as_ref().is_some_and(|pages| pages.fits_capacity(required))
     }
 
-    /// A pool at the admitted capacity, in the capacity's family format.
-    pub(crate) fn new(alloc: &Allocator<'_>, qid: u8, required: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
+    /// Binds `objects` and `pages` to the pool slot of `qid`: stores only.
+    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages) -> Result<Self> {
         if qid > super::fw::kick::QID_MAX {
             return Err(EINVAL);
         }
-        let pages = Pages::for_compute(alloc, required, client)?;
+        let PoolObjects { mut control, state } = objects;
+        let id = Self::slot(qid);
         let m5 = pages.is_m5();
-        Self::with_pages(alloc, qid, m5, pages)
-    }
-    fn with_pages(alloc: &Allocator<'_>, qid: u8, m5: bool, pages: Pages) -> Result<Self> {
-        let id = u16::from(qid) + 1;
-        let mut control = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        let state = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
         Self::initialize_control(&mut control, &pages, id, state.gpu_va(), [0; 8])?;
         fence(Ordering::SeqCst);
         Ok(Self { pages: Some(pages), client_vm: 0, control, state, id, m5 })
+    }
+    /// The pool slot (buffer slot) of `qid`'s pool.
+    pub(crate) fn slot(qid: u8) -> u16 {
+        u16::from(qid) + 1
     }
     fn initialize_control(control: &mut KernelObject, pages: &Pages, id: u16,
         submitted: u64, completed: [u8; 8]) -> Result {
