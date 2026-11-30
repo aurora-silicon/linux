@@ -24,6 +24,8 @@
 };
 
 #define T6050_K116S
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-k114-k116-atc0.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
 

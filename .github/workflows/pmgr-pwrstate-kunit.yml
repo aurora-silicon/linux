@@ -11,23 +11,39 @@ on:
       - 'drivers/pmdomain/apple/**'
       - 'include/linux/soc/apple/**'
       - '.github/workflows/pmgr-pwrstate-kunit.yml'
+  pull_request_target:
+    branches: [main]
+    paths:
+      - 'drivers/pmdomain/apple/**'
+      - 'include/linux/soc/apple/**'
+      - '.github/workflows/pmgr-pwrstate-kunit.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pmgr-pwrstate-kunit-${{ github.event.pull_request.number || github.ref }}
+  group: pmgr-pwrstate-kunit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   kunit:
-    runs-on: ubuntu-24.04
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install kernel build and QEMU dependencies
         run: |
           # As sep-source.yml: avoid the hosted runner's Azure mirror.
@@ -35,8 +51,11 @@ jobs:
             printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
               sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y clang lld llvm libelf-dev libssl-dev \
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libelf-dev libssl-dev \
             flex bison bc pkg-config make perl qemu-system-arm
       - name: Run the PMGR power state KUnit suite on arm64 QEMU
         run: |
