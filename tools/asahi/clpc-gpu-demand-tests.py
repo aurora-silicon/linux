@@ -258,8 +258,8 @@ def main():
         'struct apple_clpc_hw {', 'struct apple_clpc_vote {'])
     tables = '\n'.join(item(source, 'static const struct apple_clpc_hw ' + n + ' =') + ';'
                        for n in ['apple_clpc_hw_t8132', 'apple_clpc_hw_t8140',
-                                 'apple_clpc_hw_t6040', 'apple_clpc_hw_t6041',
-                                 'apple_clpc_hw_t6050'])
+                                 'apple_clpc_hw_t8142', 'apple_clpc_hw_t6040',
+                                 'apple_clpc_hw_t6041', 'apple_clpc_hw_t6050'])
 
     # When t6041.dtsi supplies the GPU busy-share properties, parse and test them directly;
     # otherwise exercise the DT parsers and ladder against the reference values.
@@ -734,6 +734,24 @@ static void check_t8132(void) {
  jiffies=132; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }
 
+static void check_t8142(void) {
+ struct apple_clpc_gpu gpu={0};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8142,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu};
+ assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
+ assert(c.hw->low_power_khz==2220000);
+ assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==3 &&
+        c.hw->map[APPLE_CLPC_DCS][2]==6 && c.hw->map[APPLE_CLPC_DCS][3]==7);
+ assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
+        c.hw->map[APPLE_CLPC_SOC][2]==3 && c.hw->map[APPLE_CLPC_SOC][3]==4);
+ read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=0; published=~0u;
+ apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
+ gpu.active=true; jiffies=100;
+ apple_clpc_sample(&c); assert(published==0x47 && c.last_reason==2);
+ gpu.active=false; jiffies=131; apple_clpc_sample(&c);
+ assert(published==0x47 && c.last_reason==16);
+ jiffies=132; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+}
+
 // T6041 (M4 Max) votes DCS 5 / fabric 3 for CPU and host GPU demand without a
 // streak, samples on time while idle, preserves T6041's DCS 5 / fabric 2 ANE
 // floor, and carries the 2808 MHz Low Power ceiling.
@@ -870,6 +888,7 @@ int main(void) {
  check_t6041_long_in_flight();
  check_t6041_idle_burst();
  check_t8132();
+ check_t8142();
  check_t6041(&apple_clpc_hw_t6041);
  check_t6041(&t6041_dt_hw);
  check_read_error();
