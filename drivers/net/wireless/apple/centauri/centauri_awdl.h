@@ -63,6 +63,7 @@ struct centauri_awdl;
 #define CEN_AWDL_OTA_TLV_ELECTION		0x05U
 #define CEN_AWDL_OTA_TLV_DATA_PATH_STATE	0x0cU
 #define CEN_AWDL_OTA_TLV_ARPA			0x10U
+#define CEN_AWDL_OTA_TLV_CHANSEQ		0x12U
 #define CEN_AWDL_OTA_TLV_VERSION		0x15U
 #define CEN_AWDL_OTA_TLV_ELECTION_V2		0x18U
 
@@ -234,6 +235,9 @@ struct cen_awdl_rx_peer_info {
 	u8 presence;
 	u16 aw_seq;
 	u32 tx_delay;
+	/* The sender's own channel sequence (TLV 0x12, channel/opclass pairs). */
+	bool has_chanseq;
+	struct cen_awdl_chanseq chanseq;
 };
 
 /* Radiotap fields of a received management frame used for AWDL. */

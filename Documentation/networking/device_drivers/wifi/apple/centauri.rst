@@ -156,8 +156,13 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
 
   Every peer heard in an action frame or on received data, reported by
   the peer state event (``0x2c``) or addressed by unicast TX is added to
-  the firmware peer cache with the host channel sequence; a peer is not
-  given to the firmware again within 5 s. Unicast TX (or an ``add``
+  the firmware peer cache with the channel sequence that peer advertises
+  in its action frames (TLV ``0x12``, channel and operating class per
+  slot, idle slots allowed; the last 16 peers are kept), or with the host
+  sequence when none was heard yet; a peer is not given to the firmware
+  again within 5 s. ``awdl_peers`` lists each advertised sequence
+  (``seq`` rows) and ``awdl_status`` counts the peers added with their
+  own sequence and how many of those differ from ours. Unicast TX (or an ``add``
   written to ``awdl_peers``) opens the one per-peer TX ring (27, sharing
   completion ring 76); opening a second unicast ring faulted the
   firmware about 1.5 s later on the J815. The ring is handed to another

@@ -50,6 +50,14 @@ static const u8 cen_awdl_rfc1042_llc[6] = {
 	0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00,
 };
 
+#define CEN_AWDL_PEER_SEQS	16
+
+struct cen_awdl_peer_seq {
+	u8 mac[ETH_ALEN];
+	struct cen_awdl_chanseq seq;
+	unsigned long seen;
+};
+
 struct cen_awdl_tx_ring {
 	u16 tr_id;
 	u32 ring_offset;
@@ -77,8 +85,11 @@ struct centauri_awdl {
 	struct sk_buff_head tx_queue;
 	struct cen_awdl_tx_ring rings[CEN_AWDL_TOTAL_TX_RINGS];
 	struct work_struct peer_work;
-	/* protects pending_peers, pending_election, active_ring_macs */
+	/* protects pending_peers, pending_election, active_ring_macs, peer_seqs */
 	spinlock_t peer_lock;
+	struct cen_awdl_peer_seq peer_seqs[CEN_AWDL_PEER_SEQS];
+	u32 peer_seq_adds;	/* PEER_ADDs that carried the peer's own sequence */
+	u32 peer_seq_differs;	/* ... of them, a sequence other than ours */
 	struct cen_awdl_pending_peer pending_peers[CEN_AWDL_PENDING_PEERS_MAX];
 	u8 pending_peer_count;
 	bool pending_election;
@@ -548,6 +559,47 @@ static void cen_awdl_build_tx_clientdata(struct cen_awdl_tx_clientdata *cd,
 	}
 }
 
+static bool cen_awdl_chanseq_entry_valid(u16 ent)
+{
+	u8 ch = ent & 0xff, opclass = ent >> 8;
+
+	if (!ent)
+		return true;	/* an idle slot */
+	return opclass && ((ch >= 1 && ch <= 14) || (ch >= 32 && ch <= 177));
+}
+
+/*
+ * TLV 0x12: count - 1, encoding, duplicate count, step count, le16 fill
+ * channel, then one entry per slot. Only encoding 3 (channel, opclass
+ * pairs), the form the PEER_ADD sequence takes, is kept; a shorter
+ * sequence repeats to fill the 16 slots.
+ */
+static void cen_awdl_parse_peer_chanseq(const u8 *val, u16 tlen,
+					struct cen_awdl_rx_peer_info *info)
+{
+	unsigned int slots, i;
+
+	if (tlen < 6 || val[1] != 3)
+		return;
+	slots = val[0] + 1U;
+	if (slots > CEN_AWDL_CHANSEQ_SLOTS || tlen < 6 + slots * 2U)
+		return;
+	for (i = 0; i < slots; i++) {
+		if (!cen_awdl_chanseq_entry_valid(get_unaligned_le16(val + 6 + i * 2U)))
+			return;
+	}
+	memset(&info->chanseq, 0, sizeof(info->chanseq));
+	info->chanseq.count_minus_1 = CEN_AWDL_CHANSEQ_SLOTS - 1;
+	info->chanseq.encoding = 3;
+	info->chanseq.dup_count = val[2];
+	info->chanseq.step_count = val[3];
+	info->chanseq.fill_channel = cpu_to_le16(get_unaligned_le16(val + 4));
+	for (i = 0; i < CEN_AWDL_CHANSEQ_SLOTS; i++)
+		info->chanseq.channels[i] =
+			cpu_to_le16(get_unaligned_le16(val + 6 + (i % slots) * 2U));
+	info->has_chanseq = true;
+}
+
 static bool cen_awdl_parse_action_frame(const u8 *frame, size_t frame_len,
 					struct cen_awdl_rx_peer_info *info)
 {
@@ -632,6 +684,9 @@ static bool cen_awdl_parse_action_frame(const u8 *frame, size_t frame_len,
 					get_unaligned_le32(val + 24);
 				info->has_election = true;
 			}
+			break;
+		case CEN_AWDL_OTA_TLV_CHANSEQ:
+			cen_awdl_parse_peer_chanseq(val, tlen, info);
 			break;
 		case CEN_AWDL_OTA_TLV_ARPA:
 			if (tlen >= 3) {
@@ -1562,6 +1617,63 @@ cen_awdl_find_peer_ring(struct centauri_awdl *awdl, const u8 *mac)
 	return NULL;
 }
 
+static bool cen_awdl_seq_channels_differ(const struct cen_awdl_chanseq *a,
+					 const struct cen_awdl_chanseq *b)
+{
+	return memcmp(a->channels, b->channels, sizeof(a->channels));
+}
+
+/* Remember the sequence @info's sender advertises; a free slot, else the oldest. */
+static void cen_awdl_note_peer_seq(struct centauri_awdl *awdl,
+				   const struct cen_awdl_rx_peer_info *info)
+{
+	struct cen_awdl_peer_seq *slot = &awdl->peer_seqs[0];
+	unsigned long flags;
+	unsigned int i;
+
+	if (!info->has_chanseq)
+		return;
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	for (i = 0; i < CEN_AWDL_PEER_SEQS; i++) {
+		struct cen_awdl_peer_seq *p = &awdl->peer_seqs[i];
+
+		if (ether_addr_equal(p->mac, info->mac)) {
+			slot = p;
+			break;
+		}
+		if (is_zero_ether_addr(p->mac)) {
+			slot = p;
+			break;
+		}
+		if (time_before(p->seen, slot->seen))
+			slot = p;
+	}
+	ether_addr_copy(slot->mac, info->mac);
+	slot->seq = info->chanseq;
+	slot->seen = jiffies;
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+}
+
+/* The sequence to register @mac with: its own when it advertised one. */
+static bool cen_awdl_peer_seq_of(struct centauri_awdl *awdl, const u8 *mac,
+				 struct cen_awdl_chanseq *seq)
+{
+	unsigned long flags;
+	bool found = false;
+	unsigned int i;
+
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	for (i = 0; i < CEN_AWDL_PEER_SEQS; i++) {
+		if (ether_addr_equal(awdl->peer_seqs[i].mac, mac)) {
+			*seq = awdl->peer_seqs[i].seq;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	return found;
+}
+
 static struct cen_awdl_tx_ring *
 cen_awdl_pick_peer_ring_locked(struct centauri_awdl *awdl, bool *reused)
 {
@@ -1615,8 +1727,17 @@ static int cen_awdl_add_peer_locked(struct centauri_awdl *awdl, const u8 *mac,
 		return -EINVAL;
 
 	if (!known) {
-		/* Our own channel sequence stands in for the peer's. */
-		cen_awdl_build_peer_add(&req, mac, &awdl->chanseq);
+		struct cen_awdl_chanseq seq;
+
+		/* The peer's own sequence, else ours stands in for it. */
+		if (cen_awdl_peer_seq_of(awdl, mac, &seq)) {
+			awdl->peer_seq_adds++;
+			if (cen_awdl_seq_channels_differ(&seq, &awdl->chanseq))
+				awdl->peer_seq_differs++;
+		} else {
+			seq = awdl->chanseq;
+		}
+		cen_awdl_build_peer_add(&req, mac, &seq);
 		ret = cen_awdl_cmd(awdl,
 				   CEN_AWDL_CMD_PEER_ADD,
 				   &req, sizeof(req), NULL, NULL);
@@ -1963,6 +2084,7 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 	    ether_addr_equal(info.mac, awdl->sync_addr))
 		WRITE_ONCE(awdl->parent_seen, jiffies);
 
+	cen_awdl_note_peer_seq(awdl, &info);
 	/* Every peer heard in a sync or master indication frame is registered. */
 	cen_awdl_queue_peer(awdl, info.mac, false);
 
@@ -2207,6 +2329,8 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u\n",
 		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
 		   awdl->resume_rc, awdl->station_follows);
+	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
+		   awdl->peer_seq_adds, awdl->peer_seq_differs);
 	seq_printf(s, "master_channel=%u sync_state=%u max_peers=%u fw_llc_encap=%u extra_tlvs=%u arpa=%s mif_tlvs=%u svc_tlvs=%u vht_ie=%u tlv_pushes=%u\n",
 		   awdl->master_channel, awdl->sync_state, awdl->max_peers,
 		   awdl->general_cfg.fw_llc_encap, awdl->extra_tlvs_len,
@@ -2251,6 +2375,28 @@ static int cen_awdl_peers_show(struct seq_file *s, void *unused)
 			seq_printf(s, "%pM ring=%u sub=%u comp=%u\n",
 				   r->peer_mac, r->tr_id, r->submitted,
 				   r->completed);
+	}
+	/* What each peer advertises, against ours ("seq" rows: not peers with a ring). */
+	for (i = 0; i < CEN_AWDL_PEER_SEQS; i++) {
+		struct cen_awdl_peer_seq p;
+		unsigned long flags;
+		unsigned int j;
+
+		spin_lock_irqsave(&awdl->peer_lock, flags);
+		p = awdl->peer_seqs[i];
+		spin_unlock_irqrestore(&awdl->peer_lock, flags);
+		if (is_zero_ether_addr(p.mac))
+			continue;
+		seq_printf(s, "seq %pM age_ms=%u %s", p.mac,
+			   jiffies_to_msecs(jiffies - p.seen),
+			   cen_awdl_seq_channels_differ(&p.seq, &awdl->chanseq) ?
+			   "differs" : "same");
+		for (j = 0; j < CEN_AWDL_CHANSEQ_SLOTS; j++) {
+			u16 e = le16_to_cpu(p.seq.channels[j]);
+
+			seq_printf(s, "%c%u/%u", j ? ',' : ' ', e & 0xff, e >> 8);
+		}
+		seq_putc(s, '\n');
 	}
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
 	return 0;

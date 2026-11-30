@@ -721,6 +721,12 @@ int main(void)
 					 tree, sizeof(tree));
 	assert(cen_awdl_parse_action_frame(af, af_len, &pinfo));
 	assert(pinfo.subtype == 0 && pinfo.master_channel == 6);
+	/* The peer's own sequence, idle slots included, for its PEER_ADD. */
+	assert(pinfo.has_chanseq && pinfo.chanseq.encoding == 3);
+	assert(pinfo.chanseq.count_minus_1 == 15 && pinfo.chanseq.step_count == 3);
+	assert(le16_to_cpu(pinfo.chanseq.channels[0]) == (149 | 0x80 << 8));
+	assert(le16_to_cpu(pinfo.chanseq.channels[3]) == 0);
+	assert(le16_to_cpu(pinfo.chanseq.channels[8]) == (6 | 0x51 << 8));
 	assert(pinfo.has_election);
 	assert(pinfo.distance_from_top == 2);
 	assert(pinfo.top_master_metric == 521 && pinfo.self_metric == 300);
@@ -962,6 +968,8 @@ def main():
             extract_fn(c_src, "cen_awdl_append_election_tree"),
             extract_fn(c_src, "cen_awdl_build_template"),
             extract_fn(c_src, "cen_awdl_build_tx_clientdata"),
+            extract_fn(c_src, "cen_awdl_chanseq_entry_valid"),
+            extract_fn(c_src, "cen_awdl_parse_peer_chanseq"),
             extract_fn(c_src, "cen_awdl_parse_action_frame"),
             extract_fn(c_src, "cen_awdl_peer_wins_election"),
             re.search(r"^static const u8 cen_awdl_rtap_fields\[\]\[2\] = \{.*?^\};", c_src, re.S | re.M).group(0),
@@ -999,6 +1007,18 @@ def main():
     variants = [("awdl-production", prelude + prod + TESTS, 0, None)]
     if args.negative_controls:
         controls = [
+            (
+                "peer-chanseq-ignored",
+                "\tinfo->has_chanseq = true;\n}",
+                "\tinfo->has_chanseq = false;\n}",
+                "pinfo.has_chanseq",
+            ),
+            (
+                "peer-chanseq-idle-rejected",
+                "\tif (!ent)\n\t\treturn true;\t/* an idle slot */\n",
+                "",
+                "pinfo.has_chanseq",
+            ),
             (
                 "wrong-rx-ifid-shift",
                 "return (footer >> 8) & 0x7;",
