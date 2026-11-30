@@ -1530,6 +1530,8 @@ struct dcp_s2r_test_ops {
 	int (*display_on)(struct apple_dcp *dcp);
 	/* The display DART stream stop (dcp_s2r_stop_streams()). */
 	int (*stop_streams)(struct apple_dcp *dcp);
+	/* The display DART's own drain in a failed start's unwind. */
+	int (*disp_streams_off)(struct apple_dcp *dcp);
 	/* The mailbox off of a failed start's unwind. */
 	void (*mailbox_off)(struct apple_dcp *dcp);
 	unsigned int d572_timeout_ms;

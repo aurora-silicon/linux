@@ -11024,6 +11024,23 @@ static void dcp_s2r_mailbox_off(struct apple_dcp *dcp)
 		apple_rtkit_mailbox_off(dcp->rtk);
 }
 
+/*
+ * The display DART's streams off where dcp_s2r_stop_streams() leaves them to the
+ * firmware's D572: a start that failed after D572 turned them on has no firmware
+ * left to turn them off.
+ */
+static int dcp_s2r_disp_streams_off(struct apple_dcp *dcp)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->s2r_test_ops && dcp->s2r_test_ops->disp_streams_off)
+		return dcp->s2r_test_ops->disp_streams_off(dcp);
+#endif
+	if (dcp->hw.s2r_disp_dart_with_dcp || !dcp->s2r_disp_dart)
+		return 0;
+	return apple_dart_display_streams(dcp->s2r_disp_dart, dcp_s2r_layout(dcp)->disp_streams,
+					  false, true);
+}
+
 static void dcp_s2r_unwind_failed_start(struct apple_dcp *dcp)
 {
 	if (!dcp->s2r_domains_up)
@@ -11033,10 +11050,12 @@ static void dcp_s2r_unwind_failed_start(struct apple_dcp *dcp)
 	dcp_s2r_mailbox_off(dcp);
 	dcp_s2r_stop_failed_start(dcp);
 	/*
-	 * A display DART still streaming must not lose its power: leave it up. Either
-	 * way, domains left up are a DCP nothing restarts cleanly.
+	 * A display DART still streaming must not lose its power: both are drained
+	 * first, or the domains stay up. Either way, domains left up are a DCP
+	 * nothing restarts cleanly.
 	 */
-	if (dcp_s2r_stop_streams(dcp) || dcp_s2r_domains_off(dcp))
+	if (dcp_s2r_disp_streams_off(dcp) || dcp_s2r_stop_streams(dcp) ||
+	    dcp_s2r_domains_off(dcp))
 		WRITE_ONCE(dcp->crashed, true);
 }
 
