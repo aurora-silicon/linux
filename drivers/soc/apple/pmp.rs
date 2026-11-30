@@ -147,6 +147,13 @@ struct PmpState {
     ioreg_ids: KVec<u32>,
     /// Held from a system sleep's start until its end.
     sram: Option<SramCopy>,
+    /// The firmware was started again after a system sleep took its power.
+    restarted: bool,
+    /// After such a restart it asked for its IOVA table again: it sets itself up from the
+    /// start, its buffer included.
+    setup_again: bool,
+    /// ... and its first REGISTER_IOREG from then on begins a new list.
+    ioreg_new_list: bool,
 }
 
 impl PmpState {
@@ -159,6 +166,9 @@ impl PmpState {
             ioreg_entries: KVec::with_capacity(340, GFP_KERNEL)?,
             ioreg_ids: KVec::with_capacity(340, GFP_KERNEL)?,
             sram: None,
+            restarted: false,
+            setup_again: false,
+            ioreg_new_list: false,
         })
     }
     fn find_alloc(&self, addr: u64) -> Option<usize> {
@@ -302,7 +312,15 @@ impl PmpData {
     }
     fn get_iova_table(&self) -> Result<u64> {
         let mut state = self.state.lock();
-        if state.iova_table.is_some() {
+        if let Some(table) = &state.iova_table {
+            // A firmware restarted from its kept SRAM can set itself up again: the PIO
+            // ranges are still mapped from the first time.
+            if state.restarted {
+                let msg = (OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address();
+                state.setup_again = true;
+                state.ioreg_new_list = true;
+                return Ok(msg);
+            }
             dev_err!(self.dev, "Asked for iova table with existing buffer");
             return Err(EIO);
         }
@@ -401,7 +419,7 @@ impl PmpData {
     }
     fn set_buf(&self, addr: u64) -> Result<u64> {
         let mut state = self.state.lock();
-        if state.value_buf.is_some() {
+        if state.value_buf.is_some() && !state.setup_again {
             dev_err!(self.dev, "Setting a buffer when one exists");
             return Err(EIO);
         }
@@ -422,6 +440,11 @@ impl PmpData {
     }
     fn register_ioreg(&self, addr: u64) -> Result<u64> {
         let mut state = self.state.lock();
+        if state.ioreg_new_list {
+            state.ioreg_new_list = false;
+            state.ioreg_entries.clear();
+            state.ioreg_ids.clear();
+        }
         if !pmp_alloc::ioreg_fits(state.ioreg_entries.len()) {
             dev_err!(
                 self.dev,
