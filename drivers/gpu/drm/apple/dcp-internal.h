@@ -1031,6 +1031,8 @@ struct apple_dcp {
 	bool s2r_domains_up;
 	/* This driver cleared the pipe's PMC interface enables in dcp_s2r_domains_off(). */
 	bool s2r_pmc_off;
+	/* A failed start left domains up undrained: no restart until the driver binds again. */
+	bool s2r_start_stuck;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
 #endif

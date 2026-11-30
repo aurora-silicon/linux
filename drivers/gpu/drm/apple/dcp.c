@@ -11090,9 +11090,19 @@ static int dcp_s2r_disp_streams_off(struct apple_dcp *dcp)
 					  false, true);
 }
 
+/*
+ * Domains a failed start could not drain and lower: nothing powers them on or
+ * off again, and the DCP stays crashed, until the driver is bound again.
+ */
+static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
+{
+	dcp->s2r_start_stuck = true;
+	WRITE_ONCE(dcp->crashed, true);
+}
+
 static void dcp_s2r_unwind_failed_start(struct apple_dcp *dcp)
 {
-	if (!dcp->s2r_domains_up)
+	if (!dcp->s2r_domains_up || dcp->s2r_start_stuck)
 		return;
 	if (dcp->secure_rtk)
 		dcp_secure_poll_stop(dcp);
@@ -11105,12 +11115,16 @@ static void dcp_s2r_unwind_failed_start(struct apple_dcp *dcp)
 	 */
 	if (dcp_s2r_disp_streams_off(dcp) || dcp_s2r_stop_streams(dcp) ||
 	    dcp_s2r_domains_off(dcp))
-		WRITE_ONCE(dcp->crashed, true);
+		dcp_s2r_start_stuck(dcp);
 }
 
 static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 {
 	int ret;
+
+	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+	if (dcp->s2r_start_stuck)
+		return -EIO;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops) {

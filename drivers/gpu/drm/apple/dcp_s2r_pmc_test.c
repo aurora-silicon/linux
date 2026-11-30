@@ -533,6 +533,32 @@ static void dcp_s2r_pmc_dpms_disp_drain_failure_keeps_domains(struct kunit *test
  * DISP_CPU never comes up: the power-on lowers CPU, FE, the PMC interface it
  * raised and SYS again, since s2r_domains_up stays clear and no unwind would.
  */
+/* Domains a failed start left up undrained are not started over by the next unblank. */
+static void dcp_s2r_pmc_dpms_no_retry_after_failed_drain(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 1, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->fail_disp_streams_off_until = 1;
+	dcp->dpms_powered_off = true;
+	dcp->s2r_fw_down = true;
+	dcp->s2r_pmc_off = true;
+
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_start_stuck);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->disp_streams_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+}
+
 static void dcp_s2r_pmc_cpu_timeout_rolls_back(struct kunit *test)
 {
 	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
@@ -597,6 +623,7 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_stream_stop_failure_keeps_domains),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_disp_drain_before_power_off),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_disp_drain_failure_keeps_domains),
+	KUNIT_CASE(dcp_s2r_pmc_dpms_no_retry_after_failed_drain),
 	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_rolls_back),
 	KUNIT_CASE(dcp_s2r_pmc_cpu_timeout_rollback_failure_crashes),
 	KUNIT_CASE(dcp_s2r_pmc_prewarm_failure_unwinds),
