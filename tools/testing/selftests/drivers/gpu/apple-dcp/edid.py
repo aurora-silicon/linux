@@ -107,8 +107,8 @@ struct apple_dcp {
              u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening,late_notify;struct work_struct close_wq; } dcpavserv;
     /* A J714s firmware 27 processor's: this one is not. */
     bool v27_j714s, v27_sleep_transport; struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
-    /* Not a dcpext: none of these scenarios is an external processor. */
-    bool dcpext;
+    /* Not a dcpext and no external output: none of these scenarios is an external processor. */
+    bool dcpext; unsigned int nr_typec_routes; void *fixed_phy;
 };
 #define DPTX_ENDPOINT_V2 0x2c
 '''+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_is_v14_7_external')+internal_inline(root,'dcp_is_v27_external')+r'''struct epic_cmd { u32 retcode;u64 rxbuf,txbuf;u32 rxlen,txlen; };
@@ -184,7 +184,7 @@ static int skip(struct dcp_parse_ctx *h) { assert(!h->key);h->index++;h->key=tru
            function('afk.c','static const struct apple_epic_service_ops *\nafk_match_service('),
            function('afk.c','static struct apple_epic_service *afk_epic_find_service('),
            function('afk.h','static inline bool afk_service_retired('),function('afk.h','static inline bool afk_service_supersede('),function('afk.c','static bool afk_epic_channel_retired('),
-           function('afk.c','static void afk_discard_pending_open('),function('afk.c','static void afk_retry_service_init('),function('afk.c','static void afk_service_worker('),function('afk.c','static void afk_recv_handle_init('),
+           function('afk.c','static void afk_discard_pending_open('),function('afk.c','static void afk_retry_service_init('),function('afk.c','static void afk_service_worker('),function('dcp-internal.h','static inline bool dcp_has_external_output('),function('afk.c','static void afk_recv_handle_init('),
            function('epic/dpavservep.c','static int dcpdpserv_prepare('),
            function('epic/dpavservep.c','static void dcpdpserv_teardown('),function('afk.c','static void afk_recv_handle_teardown('),
            function('afk.c','static void afk_recv_handle_reply(')]
@@ -718,7 +718,7 @@ struct apple_dcp {
     struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service, *opened;
              u64 opened_epoch, close_gen, terminated_epoch; bool opening, late_notify; } dcpavserv;
     struct apple_connector *connector; unsigned int nr_modes;
-    struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     bool external_physically_absent,hpd_mutex, typec_cable_connected, quiescing;
     u64 typec_generation;
     int fw_compat;
@@ -985,7 +985,7 @@ struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; struct mutex lock; 
 struct test_mode_ticket { u64 generation; bool associated; };
 struct apple_dcp {
     bool quiescing; int fw_compat; void *dev;
-    struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     struct { struct mutex lock; u64 epoch; bool enabled; void *service; } dcpavserv;
     struct test_mode_ticket dummy_ticket;
     struct { u64 connection_sequence; } rate_proof;
@@ -1203,7 +1203,7 @@ struct apple_dcp_afkep {
 };
 struct apple_dcp {
     void *dev;
-    struct { int iomfb_method_profile; bool fw_14_7_endpoints; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile; bool fw_14_7_endpoints; unsigned dpavserv_endpoint; } hw; bool ext_dead,external_native;
     struct { struct mutex lock; unsigned enable_completion; bool enabled, late_notify; } dcpavserv;
     struct apple_dcp_afkep *dcpavservep;
     int fw_compat;
@@ -1289,7 +1289,14 @@ int main(void)
     assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!debug);
     assert(v27.dcpavservep==&endpoint&&endpoint.wire_v2&&!endpoint.inline_v2);
     assert(endpoint.endpoint==DPAVSERV_ENDPOINT&&!v27.dcpavserv.enabled);
-    puts("PASS optional legacy discovery with a sink, no wait and late re-probe without one, AFKV2 early/absent service, firmware 27, endpoint failures");
+    /* A processor whose match data names the endpoint (T6050 dcpext0: 0x2a) uses it. */
+    struct apple_dcp t6050={.fw_compat=DCP_FIRMWARE_V_27_0,.hw={.dpavserv_endpoint=DPAVSERV_ENDPOINT_V2}};
+    waits=warnings=starts=shutdowns=detaches=debug=0;
+    assert(dpavservep_init(&t6050)==0);
+    assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!debug);
+    assert(t6050.dcpavservep==&endpoint&&endpoint.wire_v2&&!endpoint.inline_v2);
+    assert(endpoint.endpoint==DPAVSERV_ENDPOINT_V2&&!t6050.dcpavserv.enabled);
+    puts("PASS optional legacy discovery with a sink, no wait and late re-probe without one, AFKV2 early/absent service, firmware 27, match-data endpoint, endpoint failures");
     return 0;
 }
 '''
