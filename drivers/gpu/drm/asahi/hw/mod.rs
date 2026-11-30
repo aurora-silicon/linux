@@ -342,6 +342,9 @@ pub(crate) struct HwConfig {
     /// What firmware 27.2 needs, on the SoCs the driver starts it on.
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     pub(crate) v27_2: Option<HwConfigV27_2>,
+    /// For a sleep that cuts the SoC's power, the firmware is stopped at the sleep's commit and
+    /// started again at its .finish, its RTKit kept: T6000 (G13S).
+    pub(crate) fw_park_for_sleep: bool,
 }
 
 /// Dynamic (fetched from hardware/DT) configuration.
