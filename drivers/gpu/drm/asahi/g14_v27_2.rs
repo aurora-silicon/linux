@@ -506,8 +506,8 @@ pub(crate) fn start<'a>(
                                                 gpu::GraphProfile::G14V27_2)?;
     let root = RootV27_2::build(&graph, &board)?;
     let pool = CommandPool::new(&mut gpu::GpuManager::alloc(&*graph), cfg)?;
-    // Timestamp buffers are bound in the timestamp aperture while the firmware runs, and the
-    // window only carries the tables that exist now: link the aperture's tables first.
+    // Pre-link the timestamp aperture's tables before the initial boot-time mirror; once
+    // attached below, later kernel-window mappings mirror new L2 tables dynamically.
     graph.kernel_uat().prepare_kernel_tables(&[graph.timestamp_range()])?;
     window.mirror(graph.kernel_uat())?;
     window.install()?;
@@ -553,8 +553,10 @@ pub(crate) fn start<'a>(
         core::mem::forget(graph);
         return Err(e);
     }
-    // The firmware keeps using the window until it is stopped; it stays for the life of the boot.
-    core::mem::forget(window);
+    // Retain the firmware window on the kernel UAT so dynamic kernel-window mappings past
+    // the boot-time L2 tables mirror new L2 entries into `shared_l2` (and `Runtime::stop()`
+    // retains `graph` for the life of the boot).
+    graph.kernel_uat().attach_firmware_window(window);
     let backend = Backend::start(&drm, dev, notify, peer, root, graph, pool, asc, fault, cfg)?;
     Ok(Started { backend, drm, binding, resources })
 }
@@ -609,6 +611,26 @@ struct Blamed {
     stopped: Option<u64>,
 }
 
+/// Outcome of a failed command publication before the firmware sees the work.
+enum PublishError {
+    /// All UAT context slots are currently held; retry without blocking under `Runtime::state`.
+    BindBusy,
+    /// Any other publication failure.
+    Error(Error),
+}
+
+impl From<Error> for PublishError {
+    fn from(err: Error) -> Self {
+        Self::Error(err)
+    }
+}
+
+impl From<kernel::alloc::AllocError> for PublishError {
+    fn from(err: kernel::alloc::AllocError) -> Self {
+        Self::Error(err.into())
+    }
+}
+
 struct State {
     peer: Peer,
     root: crate::fw::types::GpuObject<RootV27_2>,
@@ -621,6 +643,7 @@ struct State {
     next_slot: usize,
     waiting_unlink: Option<FirmwareWait>,
     waiting_control: Option<FirmwareWait>,
+    waiting_bind: Option<Instant<Monotonic>>,
     /// Publications and retirements counted on the queue's position block.
     published: u64,
     /// Completion stamps seen before the retired position they precede.
@@ -696,6 +719,24 @@ impl State {
             *kind = self.events[at as usize];
         }
         (out, count)
+    }
+
+    /// Track a bounded wait when all UAT context slots are held externally while idle.
+    fn bind_wait_expired(&mut self) -> bool {
+        let now = Instant::<Monotonic>::now();
+        let since = *self.waiting_bind.get_or_insert(now);
+        now - since >= Delta::from_millis(COMMAND_TIMEOUT_MS)
+    }
+
+    /// Fail an unpublished front packet after idle UAT context-slot retries expire without
+    /// poisoning its VM status or the runtime.
+    fn fail_bind_wait(&mut self, packet: &Arc<Packet>) {
+        let _ = self.pending.remove(0);
+        self.waiting_bind = None;
+        if g14_v27_2_abi::guard_releasable(false, self.kept(packet)) {
+            packet.release_guard();
+        }
+        packet.fail_packet(ENOSPC);
     }
 
     fn running(&self) -> bool {
@@ -834,14 +875,25 @@ impl Runtime {
     pub(crate) fn withdraw(&self, packet: &Arc<Packet>) {
         let mut guard = self.state.lock();
         if let Some(state) = Option::as_mut(&mut *guard) {
+            let mut front_removed = false;
             if let Some(i) = state.pending.iter().position(|(p, _)| Arc::ptr_eq(p, packet)) {
                 let _ = state.pending.remove(i);
+                front_removed = i == 0;
             }
             if !state.owns(packet) {
                 packet.release_guard();
             }
+            if front_removed {
+                state.waiting_bind = None;
+            }
             if state.pending.is_empty() {
                 state.waiting_unlink = None;
+                state.waiting_bind = None;
+                if !state.running() {
+                    self.idle.notify_all();
+                }
+            } else if front_removed && self.healthy() {
+                self.notify.wake();
             }
         }
     }
@@ -849,6 +901,7 @@ impl Runtime {
     fn fail_all(&self, state: &mut State, error: Error) {
         self.healthy.store(false, Ordering::Release);
         self.idle.notify_all();
+        state.waiting_bind = None;
         while let Some((packet, _)) = state.pending.pop() {
             if !state.owns(&packet) {
                 packet.release_guard();
@@ -918,6 +971,34 @@ impl Runtime {
         Ok(None)
     }
 
+    fn try_bind_vm(&self, vm: &mmu::Vm) -> core::result::Result<mmu::VmBind, PublishError> {
+        match self.graph.kernel_uat().try_bind(vm) {
+            Ok(bind) => Ok(bind),
+            Err(err) if err == ENOSPC => Err(PublishError::BindBusy),
+            Err(err) => Err(PublishError::Error(err)),
+        }
+    }
+
+    /// Handle `ENOSPC` from non-blocking UAT context binding without blocking under `state`.
+    /// Returns `true` when the front packet was retired with failure and `pump()` can continue.
+    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {
+        if state.running() {
+            state.waiting_bind = None;
+            return false;
+        }
+        if state.bind_wait_expired() {
+            dev_err!(
+                self.dev,
+                "GPU: UAT context slot unavailable for {} ms\n",
+                COMMAND_TIMEOUT_MS
+            );
+            state.fail_bind_wait(packet);
+            return true;
+        }
+        self.notify.retry();
+        false
+    }
+
     /// Compute commands may pipeline. A render pair is a scheduling boundary so its buffer,
     /// timestamps and dependencies remain owned until both data masters retire.
     fn pump(&self, state: &mut State) {
@@ -929,6 +1010,7 @@ impl Runtime {
             let (packet, index) = (state.pending[0].0.clone(), state.pending[0].1);
             if vm_failed(&packet) {
                 // Queued before its VM failed: none of it is published from now on.
+                state.waiting_bind = None;
                 state.fail_publication(&packet, EIO);
                 continue;
             }
@@ -938,7 +1020,10 @@ impl Runtime {
             let count = if paired { 2 } else { 1 };
             let slots = match self.free_slots(state, count) {
                 Ok(Some(slots)) => slots,
-                Ok(None) => return,
+                Ok(None) => {
+                    state.waiting_bind = None;
+                    return;
+                }
                 Err(err) => {
                     dev_err!(self.dev, "GPU: command pool stalled: {:?} busy={:#x} unacked={:#x} inflight={} rendering={}\n",
                              err, state.busy, state.unacked, state.inflight.len(), state.rendering.is_some());
@@ -962,14 +1047,26 @@ impl Runtime {
                     self.publish_render(state, &packet, index, &command, usc, last, slots),
             };
             match result {
-                Ok(()) if paired || !self.healthy() => return,
-                Ok(()) => {}
-                Err(EAGAIN) => {
+                Ok(()) => {
+                    state.waiting_bind = None;
+                    if paired || !self.healthy() { return; }
+                }
+                Err(PublishError::BindBusy) => {
+                    if !self.handle_bind_busy(state, &packet) {
+                        return;
+                    }
+                }
+                Err(PublishError::Error(EAGAIN)) => {
+                    state.waiting_bind = None;
                     self.notify.retry();
                     return;
                 }
-                Err(EBUSY) if state.running() => return,
-                Err(err) => {
+                Err(PublishError::Error(EBUSY)) if state.running() => {
+                    state.waiting_bind = None;
+                    return;
+                }
+                Err(PublishError::Error(err)) => {
+                    state.waiting_bind = None;
                     dev_err!(self.dev, "GPU: command publication failed {:?}\n", err);
                     state.fail_publication(&packet, err);
                 }
@@ -980,9 +1077,9 @@ impl Runtime {
     fn publish_compute(
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         control: crate::m3::agx_compute::Control, last: bool, slot: usize,
-    ) -> Result {
-        let bind = self.graph.kernel_uat().bind(&packet.vm)?;
+    ) -> core::result::Result<(), PublishError> {
         let preempt = packet.preempt.as_ref().ok_or(EINVAL)?.gpu_va().get();
+        let bind = self.try_bind_vm(&packet.vm)?;
         let stamp = state.last.next();
         let job = ComputeJob {
             context: bind.slot(),
@@ -1003,7 +1100,7 @@ impl Runtime {
             Ok(s) => s,
             Err(err) => {
                 state.release_gpu_busy_if_idle();
-                return Err(err);
+                return Err(err.into());
             }
         };
         let ordinal = state.published + 1;
@@ -1038,10 +1135,10 @@ impl Runtime {
     fn publish_render(
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         command: &crate::m3::agx_uapi::UapiRenderCommand, usc: u64, last: bool, slots: [usize; 2],
-    ) -> Result {
+    ) -> core::result::Result<(), PublishError> {
         let queue = packet.render_queue.as_ref().ok_or(EINVAL)?;
+        let bind = self.try_bind_vm(&packet.vm)?;
         let scene = queue.prepare(command, usc)?;
-        let bind = self.graph.kernel_uat().bind(&packet.vm)?;
         let context = bind.slot();
         let (tiler, tiler_stamp) = state.root.render_queue(TILER);
         let (fragment, fragment_stamp) = state.root.render_queue(FRAGMENT);
@@ -1075,7 +1172,7 @@ impl Runtime {
             Ok(p) => p,
             Err(err) => {
                 state.release_gpu_busy_if_idle();
-                return Err(err);
+                return Err(err.into());
             }
         };
         let fs_post = match state.root.stage_render(FRAGMENT, &fs_work) {
@@ -1083,7 +1180,7 @@ impl Runtime {
             Err(err) => {
                 drop(ta_post);
                 state.release_gpu_busy_if_idle();
-                return Err(err);
+                return Err(err.into());
             }
         };
         state.rendering = Some(RenderFlight {
@@ -1199,6 +1296,9 @@ impl Runtime {
         if state.live(packet) { return; }
         if let Some(i) = state.pending.iter().position(|(p, _)| Arc::ptr_eq(p, packet)) {
             let _ = state.pending.remove(i);
+            if i == 0 {
+                state.waiting_bind = None;
+            }
         }
         // Record it even if a racing scheduler timeout already claimed the fence (as fail_all).
         if let Some(status) = packet.vm.status() { status.record(err); }
@@ -1434,6 +1534,7 @@ impl Runtime {
                     state.recoveries += 1;
                     // Work behind the stopped command waited out the recovery: restart its clocks.
                     let now = Instant::now();
+                    state.waiting_bind = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
                     if let Some(flight) = state.rendering.as_mut() { flight.started = now; }
                     dev_err!(self.dev,
@@ -1687,6 +1788,9 @@ impl Runtime {
         // Hold publications first, then let what is published retire. User space is frozen by
         // now; only the scheduler's queued jobs can still arrive, and they wait in `pending`.
         self.asleep.store(true, Ordering::Release);
+        if let Some(state) = Option::as_mut(&mut *guard) {
+            state.waiting_bind = None;
+        }
         let mut remaining = msecs_to_jiffies(STOP_DRAIN_MS);
         loop {
             let Some(state) = Option::as_mut(&mut *guard) else { return Ok(()); };
@@ -1843,6 +1947,7 @@ impl Runtime {
                 self.notify.set_deep_sleeping(self, false);
                 self.asleep.store(false, Ordering::Release);
                 state.waiting_unlink = None;
+                state.waiting_bind = None;
                 if self.healthy() {
                     self.pump(state);
                     self.notify.wake();
@@ -1886,6 +1991,7 @@ impl Runtime {
             self.asleep.store(false, Ordering::Release);
             state.waiting_unlink = None;
             state.waiting_control = None;
+            state.waiting_bind = None;
             match restart {
                 Ok(()) => {
                     // No round crosses a sleep (sleep_prepare refuses one), and the restarted
@@ -1911,6 +2017,7 @@ impl Runtime {
         dev_info!(self.dev, "GPU released after sleep: running={:?} pending={}\n",
                   state.root.firmware_running(), state.pending.len());
         state.waiting_unlink = None;
+        state.waiting_bind = None;
         if self.healthy() { self.pump(state); }
     }
 
@@ -2069,6 +2176,7 @@ impl Backend {
             next_slot: 0,
             waiting_unlink: None,
             waiting_control: None,
+            waiting_bind: None,
             published: 0,
             late: 0,
             busy: 0,
@@ -2171,7 +2279,8 @@ impl gpu::Gpu for Backend {
         range: Range<usize>,
         window: crate::timestamp::WindowPermit,
     ) -> Result<crate::timestamp::Buffer> {
-        // The aperture's tables were linked before the firmware window was mirrored (start()).
+        // Initial tables were mirrored at start(), and any newly allocated L2 tables are
+        // mirrored dynamically by the kernel UAT's attached firmware window.
         <GpuManagerG14V13_5 as gpu::Gpu>::map_timestamp_buffer(&self.graph, bo, range, window)
     }
 }
