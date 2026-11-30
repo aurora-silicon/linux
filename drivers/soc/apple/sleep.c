@@ -624,6 +624,10 @@ struct apple_sleep_ops {
 	void (*wfi_again)(struct apple_sleep *s);
 	/* Optional: power domain kept across sleep by the SoC provider */
 	bool (*domain_kept)(struct apple_sleep *s, int off);
+	/* Optional: at .prepare, every device suspended and the SMC told the sleep is coming */
+	void (*prepare)(struct apple_sleep *s);
+	/* Optional: at .end, last, once the watchdog is back as user space had it */
+	void (*end)(struct apple_sleep *s);
 
 	/* Pure bounded planning only; no register read/write or entry authorization. */
 	int (*plan_complex_request)(u32 observed, u32 *request);
@@ -7471,6 +7475,8 @@ static void apple_sleep_end(void)
 	} else if (pm_suspend_via_firmware() && !apple_sleep->soc->no_wd2) {
 		apple_sleep_wdt_end(apple_sleep->wdt);
 	}
+	if (pm_suspend_via_firmware() && apple_sleep->soc->ops->end)
+		apple_sleep->soc->ops->end(apple_sleep);
 }
 
 /*
@@ -7796,6 +7802,8 @@ static int apple_sleep_prepare(void)
 		}
 	}
 	apple_sleep_gate_prepare(s);
+	if (s->soc->ops->prepare && pm_suspend_via_firmware())
+		s->soc->ops->prepare(s);
 
 	return 0;
 }
