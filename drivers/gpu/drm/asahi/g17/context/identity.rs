@@ -99,9 +99,9 @@ impl WorkStates {
 /// How far past the oldest waiting ioctl a new ioctl may be ordered: the ordinals past the
 /// turn remembered for ioctls that left early. A submission past it is refused (EBUSY, a lost
 /// device to Vulkan), so it is kept above the most submissions the queue's budget lets wait
-/// ([`super::super::queue::budget`]): a full queue makes its submitter sleep first. 2 KB of bits
-/// per context.
-pub(super) const ORDER_WINDOW: u64 = 16384;
+/// ([`super::super::queue::budget`]): a full queue makes its submitter sleep first. 512 bytes of
+/// bits per context.
+pub(super) const ORDER_WINDOW: u64 = 4096;
 
 // Every waiting submission holds at least one command's units, and one submission is admitted
 // below the budget whatever its size.

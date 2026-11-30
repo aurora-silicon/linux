@@ -659,9 +659,8 @@ struct drm_asahi_vm_status {
  * @max_in_flight_per_queue: Hardware scheduler credits per queue. Software
  * may enqueue additional jobs, which wait behind preceding work/dependencies.
  * SUBMIT sleeps, interruptibly, while the queue's pending jobs already hold
- * the state the kernel allows one queue (8192 jobs that wait on nothing,
- * fewer when each waits on many others), and takes the submission once
- * earlier jobs have finished.
+ * the state the kernel allows one queue (about 2048 jobs), and takes the
+ * submission once earlier jobs have finished.
  * @flags: Reserved, zero.
  * @pad: Reserved, zero.
  *
