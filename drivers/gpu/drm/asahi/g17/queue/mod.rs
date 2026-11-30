@@ -10,7 +10,7 @@ use super::{
     command::{Parser, UscWindow, Validated},
     completion::{Completion, Destinations, PreparedPublication, Publication},
     context::{Context, WorkStateLease},
-    dependency::FailureRecord,
+    dependency::{FailureLog, FailureRecord},
     fence::{ChunkWork, Outputs},
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
     validation::Proof,
@@ -135,6 +135,9 @@ pub(crate) struct Queue<B: Backend> {
     /// a submit on fragmentation.
     finished: KVVec<Fences>,
     failures: [FailureRecord<Fences>; 2],
+    /// Each engine's failures that a consumer of the other engine may still check
+    /// ([`job::Producers`]).
+    failure_logs: [Arc<FailureLog>; 2],
     /// The commands and VM pins of the ioctl being submitted, kept empty between
     /// ioctls so their room is allocated once ([`Self::prepare_submission`]).
     scratch: Scratch,
@@ -196,6 +199,7 @@ impl<B: Backend> Queue<B> {
             publishers: [Outstanding::new(failures), Outstanding::new(failures)],
             finished: KVVec::new(),
             failures: [FailureRecord::new(), FailureRecord::new()],
+            failure_logs: [FailureLog::new()?, FailureLog::new()?],
             scratch: Scratch::default(),
             _slot: slot,
         })
@@ -313,6 +317,16 @@ impl<B: Backend> Queue<B> {
         // since the prune above without a publication is not among them, so prune again: any
         // failure now visible makes it a full scan, and the failure record below has it.
         self.prune_frontier(index);
+        // Read before `build()` reads the producers' statuses: a producer whose failure is not
+        // past `since` has signalled it by then, so `build()` finds it failed.
+        let since = self.failure_logs[other].since();
+        // Failures no unfinished consumer of the other engine can still check go, before this
+        // command adds itself as one.
+        for engine_index in [index, other] {
+            self.failure_logs[1 - engine_index].trim(
+                self.frontiers[engine_index].iter().filter_map(|(_, fences)| fences.producers),
+            );
+        }
         let (
             completion,
             publication,
@@ -344,6 +358,7 @@ impl<B: Backend> Queue<B> {
                 self.backend.feed(),
                 sources.clone(),
                 self.usage.clone(),
+                (self.failure_logs[index].clone(), order.sequence),
             )?;
             let publication = completion
                 .publication()
@@ -387,7 +402,6 @@ impl<B: Backend> Queue<B> {
             inputs.len() + ordering_host_waits.len() + failure_count,
             GFP_KERNEL,
         )?;
-        let mut firmware = KVec::with_capacity(ordering_firmware_waits.len(), GFP_KERNEL)?;
         for fence in failures.into_iter().flatten() {
             checked_inputs.push(fence.clone(), GFP_KERNEL)?;
             dependencies.push(fence.clone(), GFP_KERNEL)?;
@@ -399,12 +413,20 @@ impl<B: Backend> Queue<B> {
         // Firmware orders execution after each producer; the scheduler needs only the latest
         // scheduled fence of them (dependency::ProducerWaits).
         let mut producer_waits = super::dependency::ProducerWaits::new();
-        for (scheduled, completed) in &ordering_firmware_waits {
+        for (scheduled, _) in &ordering_firmware_waits {
             producer_waits.producer(scheduled, |fence| {
                 Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
             })?;
-            firmware.push(completed.clone(), GFP_KERNEL)?;
         }
+        // Their failures are checked through the other engine's failure log: one reference
+        // instead of a completed fence per producer.
+        let producer_check = (!ordering_firmware_waits.is_empty())
+            .then_some((since, order.wait_through[other]));
+        let producers = producer_check.map(|(since, prefix)| job::Producers {
+            log: self.failure_logs[other].clone(),
+            since,
+            prefix,
+        });
         producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))?;
         // Each command owns every input fence; independent engines may publish in
         // either order and must each consume an input's error status before running.
@@ -444,7 +466,7 @@ impl<B: Backend> Queue<B> {
             order,
             completion,
             checked_inputs,
-            firmware,
+            producers,
         )?;
         let scheduler = match engine {
             Engine::Render => &mut self.render,
@@ -456,6 +478,7 @@ impl<B: Backend> Queue<B> {
                 .ok_or(ENODEV)?
                 .enqueue(packet, dependencies, early, publication)?;
         fences.timestamp_waits = inherited_timestamp_waits;
+        fences.producers = producer_check;
         self.sequence[index] = order.sequence;
         if fences.publishes() {
             self.publishers[index].push_within_capacity(order.sequence, fences.clone())?;

@@ -451,6 +451,9 @@ pub(crate) struct Completion {
     // Present only when this command's public result may wait for a
     // predecessor's host writes. DRM credits must follow the terminal result.
     terminal: Option<UserFence<CompletionFence>>,
+    /// The failure log of this command's engine and its sequence there: a failure is noted before
+    /// the command's fence signals ([`super::dependency::FailureLog`]).
+    failure_log: (Arc<super::dependency::FailureLog>, u64),
     compute: Option<PooledTimestamps>,
     #[pin]
     m5_compute: Mutex<Option<M5ComputeTimestamps>>,
@@ -500,6 +503,7 @@ impl Completion {
         feed: Option<Arc<super::feed::Feed>>,
         sources: Option<Arc<super::sync_input::Sources>>,
         usage: Arc<crate::usage::Lane<Arc<crate::usage::Client>>>,
+        failure_log: (Arc<super::dependency::FailureLog>, u64),
     ) -> Result<Arc<Self>> {
         let fence = fence::independent(contexts)?;
         let has_outputs = destinations.has_outputs();
@@ -534,6 +538,7 @@ impl Completion {
                 status: context.status().clone(),
                 output,
                 terminal,
+                failure_log,
                 compute,
                 m5_compute <- new_mutex!(None, "M5 queue timestamps"),
                 is_compute,
@@ -575,6 +580,18 @@ impl Completion {
                 fence.set_error(error);
             }
             fence.signal();
+        }
+    }
+    /// Signals the result: the terminal fence, then the public output. A failure is entered in
+    /// its engine's failure log before either signals and done after both, so a consumer finds
+    /// it either through this command's fence status or through the log (`FailureLog`).
+    fn signal_result(&self, result: Result<[u64; 4]>) {
+        let (log, sequence) = &self.failure_log;
+        let entered = result.is_err().then(|| log.begin(*sequence));
+        self.signal_terminal(result);
+        self.output.finish(result, &self.status);
+        if let Some(entered) = entered {
+            log.end(entered);
         }
     }
     /// All fallible scheduler setup has succeeded. Failures from this point
@@ -961,8 +978,7 @@ impl Completion {
             self.report(error);
         }
         self.release_healthy();
-        self.signal_terminal(result);
-        self.output.finish(result, &self.status);
+        self.signal_result(result);
         // Feed detector and busy-run tracking are internal host heuristics: update them
         // after signalling the fence so their spinlocks stay off the wakeup critical path.
         if let (Some(feed), Ok(ticks)) = (&self.feed, &result) {
@@ -996,8 +1012,7 @@ impl Completion {
             self.status.report_failure(error);
         }
         self.release_healthy();
-        self.signal_terminal(Err(error));
-        self.output.finish(Err(error), &self.status);
+        self.signal_result(Err(error));
     }
 
     /// The physical queue must already be quarantined. Keep mappings pinned while
@@ -1017,8 +1032,7 @@ impl Completion {
         } else {
             self.report(error);
         }
-        self.signal_terminal(Err(error));
-        self.output.finish(Err(error), &self.status);
+        self.signal_result(Err(error));
     }
 }
 
