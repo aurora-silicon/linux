@@ -57,7 +57,12 @@ def build_harness(mutation=None):
     submit_src = (G17 / 'runtime/render/submit.rs').read_text()
 
     has_host_fn = item(job_src, 'pub(crate) fn has_host_dependencies(')
-    has_deps_fn = item(job_src, 'pub(crate) fn has_dependencies(')
+    # The gate before inline cross-engine publication: every firmware-ordered
+    # producer kept a packet off the inline path. The block-firmware-early
+    # mutation restores it.
+    has_deps_fn = ('fn has_dependencies(&self) -> bool {\n'
+                   '        !self.inputs.is_empty() || !self.firmware.is_empty()\n'
+                   '    }')
     comp_early_fn = item(runtime_src, 'pub(super) fn try_compute_early(')
     rend_early_fn = item(submit_src, 'pub(in crate::g17) fn try_render_early(')
 

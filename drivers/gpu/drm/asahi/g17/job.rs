@@ -278,11 +278,6 @@ impl Packet {
         Ok(())
     }
 
-    /// Dependency-bearing packets remain on the scheduler publication path.
-    pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || !self.firmware.is_empty()
-    }
-
     /// Host-waited inputs keep a packet on the scheduler publication path;
     /// already-published cross-engine firmware producers do not.
     pub(crate) fn has_host_dependencies(&self) -> bool {
