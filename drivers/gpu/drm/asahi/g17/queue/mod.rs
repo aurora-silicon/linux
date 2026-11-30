@@ -722,6 +722,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 self.backend.fail_vm(error);
             }
         }
+        outputs.set_result(result);
         let output_fence = outputs.output_fence();
         super::trace::submit(
             2,
@@ -732,7 +733,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             result.as_ref().err().map_or(0, |error| error.to_errno()),
             output_fence.as_ref(),
         );
-        outputs.finish(result)
+        result
     }
 }
 
