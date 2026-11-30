@@ -361,6 +361,9 @@ struct tps6598x {
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
+	/* The unlock key of a replug queued for a kept attach (cd321x_replug_kept_attach()). */
+	u8 kept_attach_key[4];
+	bool kept_attach_replug;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
@@ -619,7 +622,6 @@ void cd321x_stop_work(struct cd321x *cd321x);
 int cd321x_reboot_close(struct cd321x *cd321x);
 int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
-bool cd321x_tbt_switch_keep_waiting(struct device *dev);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
