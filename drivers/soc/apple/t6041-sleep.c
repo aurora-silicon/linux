@@ -100,6 +100,7 @@
 #define APCIE_PORT_PERST_GUARD	0x13c
 #define APCIE_PORT_LINKSTS	0x208
 #define APCIE_PORT_LINKSTS_UP	BIT(0)
+#define APCIE_PORT_LINKSTS_L2	BIT(6)
 #define APCIE_PORT_APPCLK	0x800
 #define APCIE_PORT_APPCLK_EN	BIT(0)
 #define APCIE_PORT_APPCLK_CGDIS	BIT(8)
@@ -113,8 +114,9 @@
 #define APCIE_PHY_RESET		BIT(4)
 #define APCIE_PHY_EN0		BIT(9)
 #define APCIE_PHY_EN1		BIT(10)
-#define APCIE_PHY_LINK		BIT(31)
+#define APCIE_PHY_REFCLKCGEN	(BIT(30) | BIT(31))
 #define APCIE_PORT_STOP_US	5000
+#define APCIE_PORT_L2_WAIT_US	50000
 #define APCIE_PERST_HOLD_US	1000
 #define GPIO_PIN_DATA		BIT(0)
 
@@ -745,6 +747,10 @@ static void t6041_gp_ports_stop(struct t6041_sleep *s)
 						!(v & APCIE_PORT_L2_BUSY),
 						APCIE_PORT_STOP_US))
 				s->gp_stop_late |= BIT(i);
+			if (t6041_poll_until_us(port + APCIE_PORT_LINKSTS, v,
+						v & APCIE_PORT_LINKSTS_L2,
+						APCIE_PORT_L2_WAIT_US))
+				s->gp_stop_late |= BIT(i);
 		}
 		if (s->gp_perst[i] >= 0) {
 			void __iomem *reg = s->gpio + 4 * s->gp_perst[i];
@@ -756,7 +762,7 @@ static void t6041_gp_ports_stop(struct t6041_sleep *s)
 			if (!test_bit(s->gp_perst[i], s->gpio_skip))
 				s->gpio_pre[s->gp_perst[i]] = v;
 		}
-		writel(readl(phy) & ~APCIE_PHY_LINK, phy);
+		writel(readl(phy) & ~APCIE_PHY_REFCLKCGEN, phy);
 		t6041_spin_us(APCIE_PERST_HOLD_US);
 		writel(readl(port + APCIE_PORT_PERST_GUARD) | BIT(8),
 		       port + APCIE_PORT_PERST_GUARD);
