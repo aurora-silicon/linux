@@ -434,6 +434,12 @@ struct apple_dcp_hw_data {
 	 * D572 turns it off first, and the stop's power-down resets it (T8103).
 	 */
 	bool s2r_disp_dart_with_dcp;
+	/*
+	 * How long apple_drm_start waits for this processor to become ready after
+	 * start (0: 3 s). The T6041 panel runs its client-open, main-display and
+	 * power chain inside the start, so its wait has to cover that.
+	 */
+	unsigned int ready_timeout_ms;
 };
 
 enum dcp_test_point {

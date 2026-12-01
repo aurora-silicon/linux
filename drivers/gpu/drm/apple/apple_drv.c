@@ -2361,6 +2361,7 @@ static int apple_drm_init_dcp(struct device *dev)
 	bool ready[MAX_COPROCESSORS] = {};
 	struct device_node *np;
 	u64 timeout;
+	unsigned int ready_ms;
 	int i, ret, num_dcp = 0;
 
 	for_each_matching_node(np, apple_dcp_id_tbl) {
@@ -2439,14 +2440,20 @@ static int apple_drm_init_dcp(struct device *dev)
 	}
 
 	/*
-	 * Starting DPTX might take some time.  The T6041 panel runs its
-	 * client-open, main-display and power chain inside the start: give it
-	 * as long as that takes.
+	 * Starting DPTX might take some time. A processor whose match data names
+	 * a longer ready wait is given that long (the T6041 panel runs its
+	 * client-open, main-display and power chain inside the start).
 	 */
-	timeout = get_jiffies_64() + msecs_to_jiffies(3000);
-	for (i = 0; i < num_dcp; i++)
-		if (of_device_is_compatible(dcp[i]->dev.of_node, "apple,t6041-dcp"))
-			timeout = get_jiffies_64() + msecs_to_jiffies(10000);
+	ready_ms = 3000;
+	for (i = 0; i < num_dcp; i++) {
+		struct apple_dcp *adcp = platform_get_drvdata(dcp[i]);
+		unsigned int ms = adcp && adcp->hw.ready_timeout_ms ?
+				  adcp->hw.ready_timeout_ms : 3000;
+
+		if (ms > ready_ms)
+			ready_ms = ms;
+	}
+	timeout = get_jiffies_64() + msecs_to_jiffies(ready_ms);
 
 	for (i = 0; i < num_dcp; ++i) {
 		u64 jiffies = get_jiffies_64();
