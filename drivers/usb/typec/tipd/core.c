@@ -483,11 +483,10 @@ static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 	int ret;
 
 	/*
-	 * On the J613 SN201202x, SWDF/SWUF can stay busy forever. Keep the
-	 * negotiated data role rather than wedge the command mailbox.
+	 * On some controllers (the J613's) SWDF/SWUF can stay busy forever.
+	 * Keep the negotiated data role rather than wedge the command mailbox.
 	 */
-	if (of_machine_is_compatible("apple,j613") &&
-	    device_is_compatible(tps->dev, "apple,sn201202x"))
+	if (device_property_read_bool(tps->dev, "apple,no-data-role-swap"))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&tps->lock);
