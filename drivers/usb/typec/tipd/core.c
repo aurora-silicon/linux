@@ -926,9 +926,10 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		 * state looks unchanged, so the display side would never hear of
 		 * it: report the pulse as IRQ_HPD. A port with a displayport
 		 * reference reports the pulse out of band instead, as a
-		 * disconnect and a connect (see cd321x_update_work()).
+		 * disconnect and a connect (see cd321x_update_work()). A port
+		 * whose DT gives apple,no-hpd-synthesis reports none.
 		 */
-		hpd_pulse = !tps->h17_display &&
+		hpd_pulse = !tps->no_hpd_synthesis &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
 			    (st->data_status_changed & CD321X_DATA_STATUS_HPD_LEVEL) &&
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
@@ -1468,11 +1469,13 @@ static void cd321x_update_work(struct work_struct *work)
 		goto retry;
 	tipd_boot_host_started(tps, new_role);
 
-	/* A new USB4 route can disturb another port on the shared fabric. */
+	/*
+	 * A new USB4 route can disturb another port on the shared fabric: have
+	 * the display side probe this one again, unless its DT says the display
+	 * side takes only the controller's own HPD reports.
+	 */
 	if (IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode &&
-	    !of_machine_is_compatible("apple,t8140") &&
-	    !of_machine_is_compatible("apple,t8142") &&
-	    usb4_started && !cd321x->display_route_active)
+	    !tps->no_hpd_synthesis && usb4_started && !cd321x->display_route_active)
 		drm_connector_oob_hotplug_event(cd321x->connector_fwnode,
 						connector_status_unknown);
 
@@ -4258,6 +4261,7 @@ int tipd_init(struct tps6598x *tps)
 	}
 
 	tps->wakeup = device_property_read_bool(tps->dev, "wakeup-source");
+	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	if (tps->irq) {
 		/*
 		 * A variant that filters its events in system sleep keeps the
@@ -4466,9 +4470,6 @@ EXPORT_SYMBOL_GPL(tipd_suspend);
 int tipd_resume(struct tps6598x *tps)
 {
 	int ret;
-
-	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
-			   of_machine_is_compatible("apple,t8142");
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)
