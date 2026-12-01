@@ -720,6 +720,10 @@ def blank(root):
                      '{ (void)dcp; return false; }\n' +
                      block(backlight, 'static bool dcp_backlight_presents_nits(') +
                      '\n' + functions)
+    # The panel LED trigger (apple::logo) is not part of the blank path under test.
+    if 'static void dcp_panel_led_update(' in backlight:
+        functions = ('static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit) '
+                     '{ (void)dcp; (void)lit; }\n' + functions)
     return production(root) + r'''
 #define min(x,y) ((x)<(y)?(x):(y))
 static u64 div_u64(u64 x,u32 y) { return x/y; }

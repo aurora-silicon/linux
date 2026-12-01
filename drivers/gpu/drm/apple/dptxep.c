@@ -1489,7 +1489,6 @@ static int dptxport_compact_call(struct apple_epic_service *service, u16 group,
 static const struct apple_epic_service_ops dptxep_compact_ops[] = {
 	{
 		.name = "dcpdptx-port-epic",
-		.start_before_init = true,
 		.prepare = dptxport_prepare,
 		.teardown = dptxport_teardown,
 		.init = dptxport_init,
