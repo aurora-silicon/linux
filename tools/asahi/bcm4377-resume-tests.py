@@ -22,7 +22,8 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime',
                                       'early-post-notifier', 'reopen-after-power-off',
                                       'accept-power-during-reset', 'send-to-rom',
-                                      'discover-while-suspended', 'lose-setup-retry'])
+                                      'discover-while-suspended', 'lose-setup-retry',
+                                      'pause-pending-start', 'consume-contended-retry'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -121,6 +122,9 @@ mutations={
                              (88, 89, 90, 91)),
  'lose-setup-retry': ('bcm4377_recover_power_lost', 'bcm4377_queue_setup_retry(bcm4377);',
                       '(void)0;', (92, 93)),
+ 'pause-pending-start': ('hci_pause_discovery_sync', '!hci_discovery_active(hdev)',
+                         'hdev->discovery.state == DISCOVERY_STOPPED', (94, 95, 96)),
+ 'consume-contended-retry': ('bcm4377_hci_open', 'ret == -EAGAIN &&', 'false &&', (100, 101, 104)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
                  'if (false)', (84, 85, 86, 87)),
  'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
@@ -129,11 +133,12 @@ core_bodies = {n: extract(core, n) for n in (
     'hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state', 'hci_dev_close_sync',
     'hci_reset_dev_sync', 'hci_inquiry_sync', 'hci_start_scan_sync',
     'hci_active_scan_sync', 'hci_start_discovery_sync',
-    'hci_resume_discovery_sync', 'hci_disable_ext_adv_instance_sync',
+    'hci_pause_discovery_sync', 'hci_resume_discovery_sync', 'hci_disable_ext_adv_instance_sync',
     'hci_clear_adv_sets_sync', 'hci_clear_adv_sync', 'hci_power_off_sync',
     'hci_set_powered_sync')}
 core_bodies.update({n: extract(core_hci, n) for n in (
     'hci_send_cmd_sync', 'hci_cmd_work', 'hci_cmd_timeout', 'hci_cancel_cmd_sync',
+    'hci_discovery_active', 'hci_dev_do_open', 'hci_power_on',
     'hci_suspend_dev', 'hci_resume_dev', 'hci_suspend_notifier', 'hci_register_suspend_notifier')})
 core_bodies.update({n: extract(mgmt, n) for n in
                     ('settings_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
@@ -207,7 +212,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(94)
+    cases = (0, 1, 2, 28) if a.old_ref else range(106)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

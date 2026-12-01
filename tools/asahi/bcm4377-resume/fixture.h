@@ -80,7 +80,7 @@ struct hci_dev {
 	struct notifier_block suspend_notifier;
 	bool no_suspend_notifier, ext_adv;
 	struct list_head adv_instances;
-	struct {
+	struct discovery_state {
 		int state, type;
 		bool report_invalid_rssi, limited, result_filtering;
 	} discovery;
@@ -106,7 +106,7 @@ struct hci_dev {
 	int req_status, req_result, req_wait_q;
 	struct sk_buff *cmd_q;
 	void (*reset)(struct hci_dev *h);
-	bdaddr_t setup_addr, public_addr, bdaddr;
+	bdaddr_t setup_addr, public_addr, bdaddr, static_addr;
 };
 
 struct ring { bool enabled; };
@@ -169,8 +169,12 @@ static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0;
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
+static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked);
+
 static int bcm4377_pci_reset(struct bcm4377_data *b)
 {
+	if (!b->rom_ready && pci_device_locked && !b->reset_with_pci_lock)
+		return bcm4377_reset_function(b, false);
 	if (!b->rom_ready)
 		assert(pci_device_locked == b->reset_with_pci_lock);
 	reset_count++;
@@ -225,7 +229,7 @@ static void cancel_delayed_work(struct delayed_work *work)
 
 static void queue_delayed_work(void *queue, struct delayed_work *work, int delay)
 {
-	if (work == &active->hdev->le_scan_disable) {
+	if (work == &active->hdev->le_scan_disable || work == &active->hdev->power_off) {
 		assert(queue == active->hdev->req_workqueue && delay > 0);
 	} else {
 		assert(queue == active->hdev->workqueue && work == &active->hdev->cmd_timer);
@@ -264,9 +268,14 @@ static int run_request(struct hci_dev *h)
 	return err;
 }
 
+static void hci_power_on(struct work_struct *work);
+
 static void flush_work(struct work_struct *w)
 {
-	if (w == &active->hdev->cmd_sync_work) {
+	if (w == &active->hdev->power_on && w->queued) {
+		w->queued = 0;
+		hci_power_on(w);
+	} else if (w == &active->hdev->cmd_sync_work) {
 		if (active_running) {
 			pthread_barrier_wait(&active_release);
 			pthread_join(active_thread, NULL);
@@ -452,7 +461,13 @@ static void hci_req_sync_unlock(struct hci_dev *h)
 	}
 }
 
-enum { DISCOVERY_STOPPED, DISCOVERY_STARTING, DISCOVERY_FINDING };
+enum {
+	DISCOVERY_STOPPED, DISCOVERY_STARTING, DISCOVERY_FINDING,
+	DISCOVERY_RESOLVING, DISCOVERY_STOPPING,
+};
+
+bool hci_discovery_active(struct hci_dev *hdev);
+static int hci_pause_discovery_sync(struct hci_dev *hdev);
 
 static int hci_suspend_sync(struct hci_dev *h)
 {
@@ -462,8 +477,7 @@ static int hci_suspend_sync(struct hci_dev *h)
 		h->scanning_paused = true;
 		h->advertising_paused = true;
 		h->advertising_old_state = 1;
-		h->discovery_paused = h->discovery.state != DISCOVERY_STOPPED;
-		h->discovery.state = DISCOVERY_STOPPED;
+		hci_pause_discovery_sync(h);
 	}
 	return suspend_error;
 }
@@ -709,7 +723,52 @@ static unsigned int rom_commands, inquiry_commands, disable_commands, clear_comm
 #define atomic_dec(p) (--*(p))
 #define bcm4377_transfer_ring ring
 #define kfree_skb(skb) ((void)(skb))
-#define hci_stop_discovery_sync(h) 0
+
+static int hci_stop_discovery_sync(struct hci_dev *h)
+{
+	cancel_delayed_work(&h->le_scan_disable);
+	return 0;
+}
+
+static unsigned int index_events;
+static int power_on_error;
+
+#define HCI_CONFIG BIT(29)
+#define HCI_UNCONFIGURED BIT(28)
+#define HCI_AUTO_OFF_TIMEOUT 1
+#define HCI_RAW 30
+#define mgmt_power_on unsupported_command
+#define hci_powered_update_sync unsupported_command
+#define hci_dev_do_close unsupported_command
+
+static void set_bit(int bit, unsigned int *flags)
+{
+	*flags |= BIT(bit);
+}
+
+static void clear_bit(int bit, unsigned int *flags)
+{
+	*flags &= ~BIT(bit);
+}
+
+static void mgmt_set_powered_failed(struct hci_dev *h, int err)
+{
+	power_on_error = err;
+}
+
+static void mgmt_index_added(struct hci_dev *h)
+{
+	assert(!hci_dev_test_flag(h, HCI_SETUP));
+	index_events++;
+}
+
+static bool hci_dev_test_and_clear_flag(struct hci_dev *h, unsigned int flag)
+{
+	bool old = hci_dev_test_flag(h, flag);
+
+	hci_dev_clear_flag(h, flag);
+	return old;
+}
 
 static struct sk_buff *skb_clone(struct sk_buff *skb, int flags)
 {

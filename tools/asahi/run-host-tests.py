@@ -208,7 +208,8 @@ ASAHI_TESTS = {
                                    'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime',
                                    'early-post-notifier', 'reopen-after-power-off',
                                    'accept-power-during-reset', 'send-to-rom',
-                                   'discover-while-suspended', 'lose-setup-retry'), out(), PASS),
+                                   'discover-while-suspended', 'lose-setup-retry',
+                                   'pause-pending-start', 'consume-contended-retry'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),

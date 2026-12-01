@@ -6479,12 +6479,10 @@ static void hci_suspend_monitor_sync(struct hci_dev *hdev)
 /* This function disables discovery and mark it as paused */
 static int hci_pause_discovery_sync(struct hci_dev *hdev)
 {
-	int old_state = hdev->discovery.state;
 	int err;
 
-	/* If discovery already stopped/stopping/paused there nothing to do */
-	if (old_state == DISCOVERY_STOPPED || old_state == DISCOVERY_STOPPING ||
-	    hdev->discovery_paused)
+	/* A queued start still belongs to its management request. */
+	if (!hci_discovery_active(hdev) || hdev->discovery_paused)
 		return 0;
 
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPING);

@@ -1837,8 +1837,13 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 		dev_info(&bcm4377->pdev->dev,
 			 "device marked for reset, reinitializing hardware before open\n");
 		ret = bcm4377_pci_reset(bcm4377);
-		if (ret)
+		if (ret) {
+			/* PM can hold the PCI lock while draining power_on. */
+			if (ret == -EAGAIN && bcm4377->setup_retry_used &&
+			    bcm4377_setup_retry_allowed(bcm4377))
+				WRITE_ONCE(bcm4377->setup_retry_pending, true);
 			return ret;
+		}
 		bcm4377->cal_needed = true;
 		bcm4377->cal_loaded = false;
 	}

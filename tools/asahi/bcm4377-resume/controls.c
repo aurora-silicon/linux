@@ -52,6 +52,21 @@ static void try_discovery_after_reopen(struct hci_dev *h)
 	try_discovery(h);
 }
 
+static void reject_queued_start(struct hci_dev *h)
+{
+	assert(h->suspended && run_request(h) == -EBUSY);
+	assert(!pending && mgmt_client.replies == 1 && mgmt_client.status == MGMT_STATUS_BUSY);
+	assert(!scan_enables && !h->le_scan_disable.work.queued);
+}
+
+static void hand_off_setup_retry(struct bcm4377_data *b)
+{
+	assert(b->setup_retry_work.work.queued);
+	b->setup_retry_work.work.queued = 0;
+	bcm4377_setup_retry_work(&b->setup_retry_work.work);
+	assert(b->hdev->power_on.queued && !b->setup_retry_pending);
+}
+
 static void post_sleep(unsigned long action)
 {
 	if (registered_notifier)
@@ -124,6 +139,14 @@ static int hci_dev_open_sync(struct hci_dev *h)
 
 	assert(req_locked);
 	ret = bcm4377_hci_open(h);
+	if (hci_dev_test_flag(h, HCI_SETUP)) {
+		if (ret)
+			return -EIO;
+		ret = bcm4377_hci_setup(h);
+		if (ret)
+			return ret;
+		h->bdaddr = h->setup_addr;
+	}
 	if (!ret)
 		ret = bcm4377_hci_post_init(h);
 	if (!ret)
@@ -824,6 +847,104 @@ int main(int argc,char **argv) {
 		b.setup_retry_work.work.queued = 0;
 		bcm4377_setup_retry_work(&b.setup_retry_work.work);
 		assert(!b.setup_retry_pending && h.power_on.queued);
+		break;
+	case 94: /* Start queued before suspend, rejected before thaw. */
+	case 95: /* Cold resume. */
+	case 96: /* Image restore. */
+	case 97: /* Acknowledged before suspend, restarted at thaw. */
+	case 98: /* Cold resume. */
+	case 99: { /* Image restore. */
+		struct mgmt_cp_start_discovery cp = { .type = DISCOV_TYPE_LE };
+		bool established = control >= 97;
+
+		board_j493 = false;
+		h.reset = bcm4377_hci_reset;
+		h.flags |= HCI_MGMT;
+		h.discovery.state = DISCOVERY_STOPPED;
+		assert(!start_discovery(&mgmt_client, &h, &cp, sizeof(cp)));
+		assert(!mgmt_client.replies && h.discovery.state == DISCOVERY_STARTING);
+		if (established)
+			assert(!run_request(&h));
+		else
+			after_req_unlock = reject_queued_start;
+
+		switch ((control - 94) % 3) {
+		case 0:
+			assert(!bcm4377_ops.freeze(&dev));
+			assert(!bcm4377_ops.thaw(&dev));
+			break;
+		case 1:
+			firmware_resume = true;
+			resume_cycle(&dev);
+			run_firmware_worker(&b);
+			break;
+		case 2:
+			restore_image(&dev);
+			run_firmware_worker(&b);
+			break;
+		}
+
+		assert(!h.discovery_paused && mgmt_client.replies == 1);
+		if (established) {
+			assert(!mgmt_client.status && scan_enables == 2);
+			assert(h.discovery.state == DISCOVERY_FINDING);
+			assert(h.le_scan_disable.work.queued);
+			assert(!start_discovery(&mgmt_client, &h, &cp, sizeof(cp)));
+			assert(mgmt_client.status == MGMT_STATUS_BUSY && mgmt_client.replies == 2);
+		} else {
+			assert(!scan_enables && !h.le_scan_disable.work.queued);
+			assert(h.discovery.state == DISCOVERY_STOPPED);
+			discovery_type = DISCOV_TYPE_LE;
+			try_discovery(&h);
+		}
+		break;
+	}
+	case 100: /* Freeze drains a queued retry under the PCI lock. */
+	case 101: /* Retained thaw after the same contention. */
+	case 102: /* Power-on wins the lock before freeze. */
+	case 103: /* Retry is still on the freezable queue. */
+	case 104: /* Power-on sees the PCI lock before freeze blocks retries. */
+	case 105: /* A hardware error consumes the one setup retry. */
+		board_j493 = false;
+		h.flags = HCI_SETUP | HCI_AUTO_OFF;
+		cal_failures = 1;
+		assert(bcm4377_hci_setup(&h) == -ETIMEDOUT);
+		assert(!bcm4377_hci_close(&h));
+		if (control != 103)
+			hand_off_setup_retry(&b);
+		if (control == 104)
+			pci_device_locked = true;
+		if (control == 105)
+			reset_error = -EIO;
+		if (control == 102 || control >= 104)
+			flush_work(&h.power_on);
+
+		if (control == 101) {
+			pci_device_locked = true;
+			assert(!bcm4377_ops.freeze(&dev));
+			assert(!bcm4377_ops.thaw(&dev));
+			pci_device_locked = false;
+			bcm4377_ops.complete(&dev);
+		} else {
+			restore_image(&dev);
+			run_firmware_worker(&b);
+		}
+
+		if (control == 105) {
+			assert(power_on_error == -EIO && !index_events && (h.flags & HCI_SETUP));
+			assert(!b.setup_retry_pending && !b.setup_retry_work.work.queued);
+			assert(!h.power_on.queued);
+			break;
+		}
+		assert(power_on_error == (control <= 101 || control == 104 ? -EIO : 0));
+		if (control != 102) {
+			assert(!index_events && (h.flags & HCI_SETUP));
+			hand_off_setup_retry(&b);
+			flush_work(&h.power_on);
+		}
+		assert(index_events == 1 && !(h.flags & HCI_SETUP));
+		assert(!b.setup_retry_pending && !b.setup_retry_work.work.queued);
+		assert(!h.power_on.queued);
 		break;
  default:abort();
  }
