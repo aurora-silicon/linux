@@ -10430,6 +10430,85 @@ static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
+ * sink was not reported or its pipe is already off; share the 15 s bound with
+ * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
+ */
+#define DCP_V27_EXT_WITHDRAW_MS	15000
+
+static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
+{
+	struct apple_epic_service *service;
+	unsigned int hpd_ms = dcp->fw_compat == DCP_FIRMWARE_V_27_0 ?
+			      DCP_V27_EXT_WITHDRAW_MS : MSEC_PER_SEC;
+	int hpd_ret, ret;
+
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (!dptx_service_available(&dcp->dptxport[port]) ||
+		    !dcp->dptxport[port].connected)
+			return 0;
+		service = dcp->dptxport[port].service;
+	}
+
+	hpd_ret = dptxport_set_hpd_timeout(service, false, hpd_ms);
+	if (hpd_ret)
+		dev_warn(dcp->dev,
+			 "DPTX port %u HPD low failed before sleep (%u ms): %d\n",
+			 port, hpd_ms, hpd_ret);
+
+	ret = dcp_dptx_disconnect(dcp, port);
+	if (ret)
+		dev_warn(dcp->dev,
+			 "DPTX port %u display release failed before sleep: %d\n",
+			 port, ret);
+	return ret;
+}
+
+/*
+ * Withdraw an attached display's DPTX link before stopping the firmware for
+ * deep sleep. Retained-external (H17P/ext26) pipes keep their own stop path
+ * (dcp_external_disconnect()). Non-retained firmware-27 external pipes do not
+ * hold a retained epoch: give HPD-low the firmware-27 withdrawal bound, still
+ * attempt display release if HPD-low fails (matching dcp_poweroff()), and never
+ * latch dcp->external_error on a suspend-time failure so later suspends can
+ * retry cleanly.
+ */
+static int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
+{
+	bool set_crtc_off = false;
+	bool prev_crtc_off = false;
+	int ret;
+
+	if (dcp_is_retained_external(dcp))
+		return dcp_external_disconnect(dcp, false);
+
+	if (dcp->avep)
+		av_service_disconnect(dcp);
+
+	if (dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected)) {
+		prev_crtc_off = READ_ONCE(dcp->typec_crtc_off);
+		WRITE_ONCE(dcp->typec_crtc_off, true);
+		set_crtc_off = true;
+	}
+
+	if (READ_ONCE(dcp->split.active)) {
+		ret = dcp_s2r_ext_withdraw_port(dcp, 1);
+		if (ret)
+			goto err_restore;
+	}
+	ret = dcp_s2r_ext_withdraw_port(dcp, 0);
+	if (ret)
+		goto err_restore;
+
+	return 0;
+
+err_restore:
+	if (set_crtc_off)
+		WRITE_ONCE(dcp->typec_crtc_off, prev_crtc_off);
+	return ret;
+}
+
 static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 {
 	int ret;
@@ -10470,7 +10549,7 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 
 	dcp_disable_typec_work(dcp, false);
 	dcp_s2r_hdmi_irq_disable(dcp);
-	ret = dcp_external_disconnect(dcp, false);
+	ret = dcp_s2r_ext_disconnect(dcp);
 	if (ret) {
 		dcp_enable_typec_work(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);

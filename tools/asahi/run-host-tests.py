@@ -267,6 +267,10 @@ ASAHI_TESTS = {
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed', 'no-fabric',
                                      'no-fabric-lock', 'no-resume-check'), []),
+    # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
+    'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
+                                     'no-restore-crtc-off', 'skip-retained', 'skip-split'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
