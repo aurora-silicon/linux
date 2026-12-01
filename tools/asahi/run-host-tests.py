@@ -205,7 +205,9 @@ ASAHI_TESTS = {
                                    'flush-frozen-firmware', 'cancel-firmware-recovery',
                                    'close-keeps-suspend-state', 'reset-after-reopen', 'suspend-after-close',
                                    'reset-without-pci-trylock', 'ignore-pending-recovery-error',
-                                   'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime'), out(), PASS),
+                                   'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime',
+                                   'early-post-notifier', 'reopen-after-power-off',
+                                   'accept-power-during-reset'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),

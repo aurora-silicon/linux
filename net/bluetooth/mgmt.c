@@ -1415,7 +1415,8 @@ static int set_powered(struct sock *sk, struct hci_dev *hdev, void *data,
 		}
 	}
 
-	if (pending_find(MGMT_OP_SET_POWERED, hdev)) {
+	if (hci_dev_test_flag(hdev, HCI_POWER_RESET) ||
+	    pending_find(MGMT_OP_SET_POWERED, hdev)) {
 		err = mgmt_cmd_status(sk, hdev->id, MGMT_OP_SET_POWERED,
 				      MGMT_STATUS_BUSY);
 		goto failed;

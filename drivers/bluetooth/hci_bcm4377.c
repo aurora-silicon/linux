@@ -3242,6 +3242,9 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "RTI handshake failed\n");
 
+	/* PCI resume boots the firmware before HCI can restart discovery. */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+
 	/* Returns the new index on success: hci1 when an earlier hci0 is still held. */
 	ret = hci_register_dev(hdev);
 	if (ret < 0)

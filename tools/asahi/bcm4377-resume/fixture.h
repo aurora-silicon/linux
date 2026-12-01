@@ -66,7 +66,21 @@ static int bacmp(const bdaddr_t *a,const bdaddr_t *b) { return memcmp(a,b,6); }
 struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
 struct sk_buff { int opcode; };
+enum {
+	PM_SUSPEND_PREPARE, PM_POST_SUSPEND, PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION,
+};
+
+struct notifier_block {
+	int (*notifier_call)(struct notifier_block *nb, unsigned long action, void *data);
+};
+
 struct hci_dev {
+	struct notifier_block suspend_notifier;
+	bool no_suspend_notifier;
+	int discovery_state;
+	int id;
+	pthread_mutex_t lock, mgmt_pending_lock;
+	unsigned char dev_class[3];
 	struct bcm4377_data *data;
 	unsigned int flags;
 	unsigned short acl_mtu, le_mtu;
@@ -227,7 +241,23 @@ struct queued {int (*fn)(struct hci_dev*,void*);void (*destroy)(struct hci_dev*,
 static struct queued request;
 static int hci_cmd_sync_queue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void (*destroy)(struct hci_dev*,void*,int)) {if(producer_pause){pthread_barrier_wait(&producer_captured);pthread_barrier_wait(&producer_release);}if(submit_error)return submit_error;assert(!request.fn);request=(struct queued){fn,destroy,data};h->cmd_sync_work.queued=1;return 0;}
 static int hci_cmd_sync_dequeue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void *destroy) {if(request.fn==fn){request.destroy(h,request.data,-ECANCELED);request=(struct queued){};h->cmd_sync_work.queued=0;return 1;}return 0;}
-static void run_request(struct hci_dev *h) {if(!request.fn)return;struct queued r=request;request=(struct queued){};h->cmd_sync_work.queued=0;req_locked=true;int e=r.fn(h,r.data);r.destroy(h,r.data,e);req_locked=false;}
+static int run_request(struct hci_dev *h)
+{
+	struct queued r = request;
+	int err;
+
+	if (!r.fn)
+		return 0;
+
+	request = (struct queued){};
+	h->cmd_sync_work.queued = 0;
+	req_locked = true;
+	err = r.fn(h, r.data);
+	r.destroy(h, r.data, err);
+	req_locked = false;
+	return err;
+}
+
 static void flush_work(struct work_struct *w)
 {
 	if (w == &active->hdev->cmd_sync_work) {
@@ -389,12 +419,8 @@ int hci_reset_dev_sync(struct hci_dev *h);
 
 static void atomic_set(int *v,int n) {*v=n;}
 static int hci_skb_opcode(int *p) {return *p;}
-static bool close_before_req_lock, pending_power_off;
-static bool mgmt_powering_down(struct hci_dev *h)
-{
-	return (h->flags & HCI_POWERING_DOWN) || pending_power_off;
-}
-
+static bool close_before_req_lock;
+static bool mgmt_powering_down(struct hci_dev *h);
 static void hci_req_sync_lock(struct hci_dev *h)
 {
 	assert(!req_locked);
@@ -425,3 +451,182 @@ static void mgmt_resuming(struct hci_dev *h,int reason,bdaddr_t *addr,int type) 
 static void hci_sock_dev_event(struct hci_dev *h,int event) {}
 
 static bool test_bit(int bit,unsigned int *flags) {return *flags&(1U<<bit);}
+
+#define HCI_QUIRK_NO_SUSPEND_NOTIFIER 1
+#define NOTIFY_DONE 0
+#define hci_dev_hold(h) ((void)(h))
+#define hci_dev_put(h) ((void)(h))
+#define dev_err_probe(dev, err, ...) ((void)(dev), (err))
+#define bcm4377_setup_rti(b) 0
+#define hci_register_dev(h) hci_register_suspend_notifier(h)
+#define hci_dev_lock(h) pthread_mutex_lock(&(h)->lock)
+#define hci_dev_unlock(h) pthread_mutex_unlock(&(h)->lock)
+#define hci_dev_set_flag(h, flag) ((h)->flags |= (flag))
+#define hci_dev_clear_flag(h, flag) ((h)->flags &= ~(flag))
+#define HCI_POWER_RESET 512
+#define HCI_MGMT 1024
+
+static void hci_set_quirk(struct hci_dev *h, int quirk)
+{
+	assert(quirk == HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+	h->no_suspend_notifier = true;
+}
+
+static bool hci_test_quirk(struct hci_dev *h, int quirk)
+{
+	assert(quirk == HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+	return h->no_suspend_notifier;
+}
+
+static struct notifier_block *registered_notifier;
+
+static int register_pm_notifier(struct notifier_block *nb)
+{
+	assert(!registered_notifier);
+	registered_notifier = nb;
+	return 0;
+}
+
+enum { DISCOVERY_STOPPED, DISCOVERY_STARTING, DISCOVERY_FINDING };
+
+static void hci_discovery_set_state(struct hci_dev *h, int state)
+{
+	h->discovery_state = state;
+}
+
+static int hci_start_discovery_sync(struct hci_dev *h);
+
+/* Single management socket and pending-command list for the power controls. */
+typedef unsigned char u8;
+struct sock {
+	unsigned int replies;
+	int status;
+	bool powered;
+};
+
+struct mgmt_mode {
+	u8 val;
+};
+
+struct mgmt_pending_cmd {
+	struct sock *sk;
+	void *param;
+	u16 opcode;
+};
+
+struct cmd_lookup {
+	struct sock *sk;
+	struct hci_dev *hdev;
+	u8 mgmt_status;
+};
+
+enum {
+	MGMT_OP_SET_POWERED = 1,
+	MGMT_STATUS_BUSY,
+	MGMT_STATUS_FAILED,
+	MGMT_STATUS_INVALID_PARAMS,
+	MGMT_STATUS_INVALID_INDEX,
+	MGMT_STATUS_NOT_POWERED,
+};
+
+#define mutex_lock pthread_mutex_lock
+#define mutex_unlock pthread_mutex_unlock
+#define hci_cmd_sync_submit hci_cmd_sync_queue
+#define restart_le_actions(h) ((void)(h))
+#define hci_update_passive_scan(h) ((void)(h))
+#define new_settings(h, sk) ((void)(h), (void)(sk))
+#define sock_hold(sk) ((void)(sk))
+#define sock_put(sk) ((void)(sk))
+#define mgmt_limited_event(...) ((void)0)
+#define ext_info_changed(...) ((void)0)
+
+static u8 mgmt_status(int err)
+{
+	assert(err == -EIO);
+	return MGMT_STATUS_FAILED;
+}
+
+static struct mgmt_pending_cmd *pending;
+
+static struct mgmt_pending_cmd *pending_find(u16 opcode, struct hci_dev *h)
+{
+	return pending && pending->opcode == opcode ? pending : NULL;
+}
+
+static struct mgmt_pending_cmd *mgmt_pending_add(struct sock *sk, u16 opcode,
+						 struct hci_dev *h, void *param, u16 len)
+{
+	assert(!pending && len == sizeof(struct mgmt_mode));
+	pending = malloc(sizeof(*pending) + len);
+	assert(pending);
+	pending->sk = sk;
+	pending->opcode = opcode;
+	pending->param = memcpy(pending + 1, param, len);
+	return pending;
+}
+
+static bool __mgmt_pending_listed(struct hci_dev *h, struct mgmt_pending_cmd *cmd)
+{
+	return cmd && cmd == pending;
+}
+
+static bool mgmt_pending_valid(struct hci_dev *h, struct mgmt_pending_cmd *cmd)
+{
+	if (!__mgmt_pending_listed(h, cmd))
+		return false;
+	pending = NULL;
+	return true;
+}
+
+static void mgmt_pending_remove(struct mgmt_pending_cmd *cmd)
+{
+	assert(cmd == pending);
+	pending = NULL;
+	free(cmd);
+}
+
+#define mgmt_pending_free free
+
+static void mgmt_pending_foreach(u16 opcode, struct hci_dev *h, bool remove,
+				 void (*cb)(struct mgmt_pending_cmd *, void *), void *data)
+{
+	struct mgmt_pending_cmd *cmd = pending;
+
+	if (cmd && (!opcode || opcode == cmd->opcode)) {
+		assert(remove);
+		pending = NULL;
+		cb(cmd, data);
+		free(cmd);
+	}
+}
+
+static int send_settings_rsp(struct sock *sk, u16 opcode, struct hci_dev *h)
+{
+	assert(opcode == MGMT_OP_SET_POWERED);
+	sk->replies++;
+	sk->powered = hdev_is_powered(h);
+	sk->status = 0;
+	return 0;
+}
+
+static int mgmt_cmd_status(struct sock *sk, int id, u16 opcode, int status)
+{
+	assert(opcode == MGMT_OP_SET_POWERED);
+	sk->replies++;
+	sk->status = status;
+	return 0;
+}
+
+static void cmd_complete_rsp(struct mgmt_pending_cmd *cmd, void *data)
+{
+	/* A power command must have used settings_rsp before this sweep. */
+	abort();
+}
+
+static int power_off_error;
+
+static int hci_set_powered_sync(struct hci_dev *h, u8 val)
+{
+	assert(req_locked && !val);
+	return power_off_error ?: hci_dev_close_sync(h);
+}

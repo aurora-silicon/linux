@@ -6095,15 +6095,22 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 	return 0;
 }
 
-/* Caller holds req_lock so a power change cannot interleave close and reopen. */
 int hci_reset_dev_sync(struct hci_dev *hdev)
 {
 	bool reopen;
 	int ret;
 
 	lockdep_assert_held(&hdev->req_lock);
-	/* Close cancels the power-off timer and clears HCI_AUTO_OFF. */
-	reopen = hdev_is_powered(hdev);
+
+	/* Close completes pending power requests and clears HCI_AUTO_OFF.
+	 * Honor an accepted power-off and keep Set Powered from reporting
+	 * the temporary down state while the controller is reopening.
+	 */
+	hci_dev_lock(hdev);
+	hci_dev_set_flag(hdev, HCI_POWER_RESET);
+	reopen = hdev_is_powered(hdev) && !mgmt_powering_down(hdev);
+	hci_dev_unlock(hdev);
+
 	/* Preserve the paused activities for resume if the controller reopens. */
 	ret = __hci_dev_close_sync(hdev);
 	if (!ret && reopen)
@@ -6111,6 +6118,10 @@ int hci_reset_dev_sync(struct hci_dev *hdev)
 	/* A later open of a closed controller starts with fresh HCI state. */
 	if (!test_bit(HCI_UP, &hdev->flags))
 		hci_clear_suspend_state(hdev);
+
+	hci_dev_lock(hdev);
+	hci_dev_clear_flag(hdev, HCI_POWER_RESET);
+	hci_dev_unlock(hdev);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(hci_reset_dev_sync);

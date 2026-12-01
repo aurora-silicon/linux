@@ -3,6 +3,22 @@ static bool timeout_during_resume;
 static bool requeue_during_thaw;
 static unsigned int hci_resumes;
 static int powered_update_error;
+static struct sock power_client;
+static bool request_during_close, track_discovery;
+static unsigned int discovery_before_boot, discovery_after_boot;
+
+static void request_power_off(struct hci_dev *h)
+{
+	struct mgmt_mode off = { .val = 0 };
+
+	assert(!set_powered(&power_client, h, &off, sizeof(off)));
+}
+
+static void post_sleep(unsigned long action)
+{
+	if (registered_notifier)
+		registered_notifier->notifier_call(registered_notifier, action, NULL);
+}
 
 static void queue_thaw_command(struct hci_dev *h)
 {
@@ -23,6 +39,19 @@ static void queue_thaw_command(struct hci_dev *h)
 	h->req_status = 0;
 }
 
+static int hci_start_discovery_sync(struct hci_dev *h)
+{
+	if (track_discovery) {
+		if (h->data->needs_reset) {
+			discovery_before_boot++;
+			hci_cmd_timeout(&h->cmd_timer.work);
+			return -ETIMEDOUT;
+		}
+		discovery_after_boot++;
+	}
+	return 0;
+}
+
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
@@ -31,7 +60,7 @@ static int hci_resume_sync(struct hci_dev *h)
 	h->scanning_paused = false;
 	h->advertising_paused = false;
 	h->advertising_old_state = 0;
-	h->discovery_paused = false;
+	hci_resume_discovery_sync(h);
 	if (timeout_during_resume)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	if (requeue_during_thaw)
@@ -41,11 +70,23 @@ static int hci_resume_sync(struct hci_dev *h)
 
 static int __hci_dev_close_sync(struct hci_dev *h)
 {
+	bool managed = (h->flags & HCI_MGMT) && !(h->flags & (HCI_AUTO_OFF | HCI_USER_CHANNEL));
+
 	assert(req_locked);
 	cancel_delayed_work(&h->power_off);
 	if (!(h->flags & HCI_UP))
 		return 0;
+
 	h->flags &= ~(HCI_UP | HCI_AUTO_OFF | HCI_RUNNING);
+	if (request_during_close) {
+		request_during_close = false;
+		request_power_off(h);
+	}
+	if (managed) {
+		hci_dev_lock(h);
+		__mgmt_power_off(h);
+		hci_dev_unlock(h);
+	}
 	return bcm4377_hci_close(h);
 }
 
@@ -132,6 +173,8 @@ int main(int argc,char **argv) {
 	active = &b;
 	pci.data = &b;
 	pthread_mutex_init(&b.resume_lock, NULL);
+	pthread_mutex_init(&h.lock, NULL);
+	pthread_mutex_init(&h.mgmt_pending_lock, NULL);
 	if (bcm4377_resume_recovery_supported(&b))
 		h.reset = bcm4377_hci_timeout;
  bdaddr_t own={{2,3,4,5,6,7}},setup={{8,9,10,11,12,13}},pub={{14,15,16,17,18,19}};b.bdaddr=own;h.setup_addr=setup;h.public_addr=pub;
@@ -599,11 +642,65 @@ int main(int argc,char **argv) {
 		assert_hci_running_state(&h);
 		break;
 	case 77:
-		/* A pending power-off command may fail and leave HCI up. */
+	case 78:
+		h.flags |= HCI_MGMT;
 		restore_image(&dev);
-		pending_power_off = true;
+		request_power_off(&h);
+		assert(request.fn && pending && !power_client.replies);
+		if (control == 78)
+			assert(!run_request(&h));
 		run_firmware_worker(&b);
-		pending_power_off = false;
+		assert(!pending && power_client.replies == 1);
+		assert(!power_client.status && !power_client.powered);
+		if (control == 77)
+			assert(run_request(&h) == -ECANCELED);
+		assert(power_client.replies == 1 && !hdev_is_powered(&h));
+		assert(!open_count && !hci_resumes);
+		assert_hci_running_state(&h);
+		break;
+	case 79:
+	case 80:
+	case 81:
+		assert(!register_controller(&b));
+		track_discovery = true;
+		h.reset = bcm4377_hci_reset;
+		if (control == 80) {
+			restore_image(&dev);
+		} else {
+			firmware_resume = true;
+			resume_cycle(&dev);
+		}
+		assert(h.discovery_paused && b.rom_ready);
+		workqueues_frozen = false;
+		if (control == 81)
+			run_firmware_worker(&b);
+		post_sleep(control == 80 ? PM_POST_HIBERNATION : PM_POST_SUSPEND);
+		if (control != 81)
+			run_firmware_worker(&b);
+		assert(!discovery_before_boot && discovery_after_boot == 1);
+		assert(hci_resumes == 1 && h.discovery_state == DISCOVERY_FINDING);
+		break;
+	case 82:
+		h.flags |= HCI_MGMT;
+		restore_image(&dev);
+		request_during_close = true;
+		run_firmware_worker(&b);
+		assert(power_client.replies == 1 && power_client.status == MGMT_STATUS_BUSY);
+		assert(!pending && !request.fn && open_count == 1);
+		request_power_off(&h);
+		run_request(&h);
+		assert(power_client.replies == 2 && !power_client.status);
+		assert(!power_client.powered && !hdev_is_powered(&h));
+		break;
+	case 83:
+		/* A request accepted before retained resume may still fail. */
+		h.flags |= HCI_MGMT;
+		assert(!bcm4377_ops.suspend(&dev));
+		request_power_off(&h);
+		power_off_error = -EIO;
+		assert(!bcm4377_ops.resume(&dev));
+		assert(run_request(&h) == -EIO);
+		assert(power_client.replies == 1 && power_client.status == MGMT_STATUS_FAILED);
 		assert(hdev_is_powered(&h) && hci_resumes == 1);
 		assert_hci_running_state(&h);
 		break;

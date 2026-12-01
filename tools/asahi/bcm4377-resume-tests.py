@@ -19,7 +19,9 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'cancel-firmware-recovery', 'close-keeps-suspend-state',
                                       'reset-after-reopen', 'suspend-after-close',
                                       'reset-without-pci-trylock', 'ignore-pending-recovery-error',
-                                      'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime'])
+                                      'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime',
+                                      'early-post-notifier', 'reopen-after-power-off',
+                                      'accept-power-during-reset'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -29,6 +31,7 @@ def extract(s,n):
  while depth:depth+=(s[b]=='{')-(s[b]=='}');b+=1
  return s[m.start():b]+'\n'
 s=(r/'drivers/bluetooth/hci_bcm4377.c').read_text();core=(r/'net/bluetooth/hci_sync.c').read_text();core_hci=(r/'net/bluetooth/hci_core.c').read_text()
+mgmt = (r / 'net/bluetooth/mgmt.c').read_text()
 hibernate = (r / 'kernel/power/hibernate.c').read_text()
 names = [
     'bcm4377_reset_function', 'bcm4377_setup_retry_allowed', 'bcm4377_queue_setup_retry',
@@ -82,7 +85,7 @@ mutations={
                          'bcm4377_resume_recovery_start(bcm4377);\n'
                          '\tbcm4377_recover_power_lost(bcm4377, false);', 61),
  'no-image-timeout-fence': ('bcm4377_power_lost_work', 'flush_work(&bcm4377->hdev->cmd_timer.work);', '', 61),
- 'reopen-auto-off': ('hci_reset_dev_sync', 'reopen = hdev_is_powered(hdev);', 'reopen = true;', 63),
+ 'reopen-auto-off': ('hci_reset_dev_sync', 'reopen = hdev_is_powered(hdev)', 'reopen = true', 63),
  'leave-hci-suspended': ('hci_reset_dev_sync', 'hci_clear_suspend_state(hdev);', 'return ret;', 65),
  'cold-device-test': ('bcm4377_restore', 'if (pm_hibernation_image_restored())', 'if (true)', 67),
  'guard-pre-image-abort': ('bcm4377_restore_noirq', 'bcm4377->powering_off ||',
@@ -106,13 +109,34 @@ mutations={
  'reset-without-pci-trylock': ('bcm4377_reset_function', '!pci_dev_trylock(pdev)', 'false', 75),
  'ignore-pending-recovery-error': ('bcm4377_suspend', 'if (ret)\n\t\t\treturn ret;', '', 76),
  'skip-resume-on-pending-power-off': ('hci_resume_dev', 'if (!hdev->suspended ||',
-                                     'if (mgmt_powering_down(hdev) || !hdev->suspended ||', 77),
+                                     'if (mgmt_powering_down(hdev) || !hdev->suspended ||', 83),
+ 'early-post-notifier': ('register_controller', 'hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);',
+                         '', (79, 80)),
+ 'reopen-after-power-off': ('hci_reset_dev_sync', ' && !mgmt_powering_down(hdev)', '', 77),
+ 'accept-power-during-reset': ('set_powered', 'hci_dev_test_flag(hdev, HCI_POWER_RESET) ||',
+                               '', 82),
  'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
 }
 core_bodies = {n: extract(core, n) for n in ('hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state',
-                                          'hci_dev_close_sync', 'hci_reset_dev_sync')}
+                                          'hci_dev_close_sync', 'hci_reset_dev_sync',
+                                          'hci_resume_discovery_sync')}
 core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_timeout',
-                   'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev')})
+                   'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev',
+                   'hci_suspend_notifier', 'hci_register_suspend_notifier')})
+core_bodies.update({n: extract(mgmt, n) for n in
+                    ('settings_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
+                     'set_powered_sync', 'set_powered', 'mgmt_powering_down')})
+# Run the final probe steps against the real notifier registration decision.
+probe = extract(s, 'bcm4377_probe')
+start = probe.index('ret = bcm4377_setup_rti(bcm4377);')
+end = probe.index('if (ret < 0)', start)
+core_bodies['register_controller'] = ('''static int register_controller(struct bcm4377_data *bcm4377)
+{
+	struct hci_dev *hdev = bcm4377->hdev;
+	struct pci_dev *pdev = bcm4377->pdev;
+	int ret;
+
+''' + probe[start:end] + 'return ret;\n}\n')
 if a.mutation:
     name, old, new, cases = mutations[a.mutation]
     functions = core_bodies if name in core_bodies else bodies
@@ -165,7 +189,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(78)
+    cases = (0, 1, 2, 28) if a.old_ref else range(84)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
