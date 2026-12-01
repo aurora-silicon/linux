@@ -976,9 +976,10 @@ impl WorkQueue::ver {
         let ring = alloc.shared.array_empty(size as usize)?;
         let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;
 
-        #[ver(G == G14X)]
-        let preempt_auto = cfg.chip_id == 0x6021;
-        #[ver(G != G14X)]
+        // The C variant identifies Max. M1 Ultra shares the G13C core but is variant D.
+        #[ver(G == G13 || G == G14X)]
+        let preempt_auto = cfg.gpu_variant == crate::hw::GpuVariant::C;
+        #[ver(G != G13 && G != G14X)]
         let preempt_auto = {
             let _ = cfg;
             false

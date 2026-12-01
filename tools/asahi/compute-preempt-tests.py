@@ -54,7 +54,11 @@ mod module_parameters {
 }
 #[derive(Clone, Copy, Debug, PartialEq)] struct U64(u64);
 #[derive(Clone, Copy, Debug, PartialEq)] enum PipeType { Vertex, Fragment, Compute }
-struct Config { chip_id: u32 }
+mod hw {
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum GpuVariant { G, S, C, D, P }
+}
+struct Config { chip_id: u32, gpu_variant: hw::GpuVariant }
 const EINVAL: i32 = 22;
 mod raw {
     use super::U64;
@@ -70,17 +74,21 @@ mod raw {
         Ok(prio)
     }
 }
-fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>, g14x: bool) -> usize {
+fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>,
+         max_backend: bool) -> usize {
+    use hw::GpuVariant::*;
     let mut cases=0;
-    for chip in [0x8103,0x6000,0x6001,0x6002,0x8112,0x6020,0x6021,0x6022,0x8122,0x6030,0x6031,0x8140] {
+    for (chip, gpu_variant) in [(0x8103,G),(0x6000,S),(0x6001,C),(0x6002,D),
+                                (0x8112,G),(0x6020,S),(0x6021,C),(0x6022,D),
+                                (0x8122,G),(0x6030,S),(0x6031,C),(0x8140,P)] {
         for param in [-1,0,1,2,-2] {
             unsafe { module_parameters::PARAM=param; }
             for debug in [false,true] {
                 DEBUG.store(debug,Ordering::Relaxed);
-                let preempt=if param == -1 { (g14x && chip==0x6021)||debug } else { param!=0 };
+                let preempt=if param == -1 { (max_backend && gpu_variant == C)||debug } else { param!=0 };
                 for pipe in [PipeType::Vertex,PipeType::Fragment,PipeType::Compute] {
                     for priority in [0,1,2,3,4,u32::MAX] {
-                        let actual=select(&Config{chip_id:chip},pipe,priority);
+                        let actual=select(&Config{chip_id:chip, gpu_variant},pipe,priority);
                         if priority>=4 { assert_eq!(actual,Err(EINVAL)); }
                         else {
                             let mut expected=raw::PRIORITY[priority as usize];
@@ -97,9 +105,9 @@ fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>, g14x: bo
 }
 fn main() {
     let mut cases=0;
-    cases+=check(PolicyG13V12_3::select,false);
+    cases+=check(PolicyG13V12_3::select,true);
     cases+=check(PolicyG14V12_4::select,false);
-    cases+=check(PolicyG13V13_5::select,false);
+    cases+=check(PolicyG13V13_5::select,true);
     cases+=check(PolicyG14V13_5::select,false);
     cases+=check(PolicyG14XV13_5::select,true);
     cases+=check(PolicyG15V14_8_3::select,false);
@@ -114,7 +122,7 @@ fn main() {
     if args.old_ref:
         sources['original'] = policy(read('drivers/gpu/drm/asahi/workqueue.rs', args.old_ref))
     changes = {
-        'all-g14x-auto': ('cfg.chip_id == 0x6021', 'true'),
+        'all-variants-auto': ('cfg.gpu_variant == crate::hw::GpuVariant::C', 'true'),
         'ignore-debug': ('preempt_auto || debug_enabled(DebugFlags::Debug0)', 'preempt_auto'),
         'debug-overrides-zero': ('value => value != 0,', 'value => value != 0 || debug_enabled(DebugFlags::Debug0),'),
         'fragment-priority': ('pipe_type == PipeType::Compute && !preempt', 'pipe_type != PipeType::Vertex && !preempt'),
