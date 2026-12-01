@@ -552,6 +552,8 @@ struct SepData {
     gate: Cell<pm::SleepGate>, sleep_rx_held: Flag, endpoint: Cell<bool>, control_wq: Wq,
     // T6041's suspend-time path (no sleep core commit); never taken here.
     sleep_at_suspend: AtomicBool,
+    sleep_only: bool,
+    sleep_ready: AtomicBool,
 }
 impl SepData {
     fn new() -> Self {
@@ -559,7 +561,8 @@ impl SepData {
             control: Lock(RefCell::new(Control { busy: false, wake_ok: true })),
             mbox: Lock(RefCell::new(Some(Mbox))), gate: Cell::new(pm::SleepGate::Open),
             sleep_rx_held: Flag(Cell::new(false)), endpoint: Cell::new(true), control_wq: Wq,
-            sleep_at_suspend: AtomicBool::new(false) }
+            sleep_at_suspend: AtomicBool::new(false),
+            sleep_only: false, sleep_ready: AtomicBool::new(false) }
     }
     fn endpoint_present(&self, _: u32) -> bool { self.endpoint.get() }
     fn sleep_gate(&self) -> pm::SleepGate { self.gate.get() }
