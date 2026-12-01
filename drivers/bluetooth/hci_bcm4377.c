@@ -1876,6 +1876,8 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 	}
 
 	if (!ret) {
+		/* A new HCI session starts with fresh command credits. */
+		hci_resume_cmd_timers(hdev, false);
 		/* Publish the initialized rings to bcm4377_hci_send_frame(). */
 		smp_store_release(&bcm4377->tx_blocked, false);
 	}
@@ -3408,7 +3410,7 @@ static int bcm4377_suspend(struct device *dev)
 	synchronize_rcu();
 	/* An admitted cmd_work can still be arming its timeout after send. */
 	flush_work(&bcm4377->hdev->cmd_work);
-	cancel_delayed_work_sync(&bcm4377->hdev->cmd_timer);
+	hci_pause_cmd_timers(bcm4377->hdev);
 
 	if (device_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);
@@ -3530,6 +3532,9 @@ static void bcm4377_resume_transport(struct bcm4377_data *bcm4377)
 		bcm4377_hci_close_rings(bcm4377);
 		bcm4377->close_pending = false;
 		WRITE_ONCE(bcm4377->tx_blocked, true);
+	} else if (!bcm4377->needs_reset) {
+		/* A cold transport waits for the next successful open. */
+		hci_resume_cmd_timers(bcm4377->hdev, true);
 	}
 	/* Publish the ring state before senders can observe a live transport. */
 	smp_store_release(&bcm4377->transport_suspended, false);

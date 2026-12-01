@@ -1887,7 +1887,7 @@ static int set_link_security_sync(struct hci_dev *hdev, void *data)
 	memcpy(&cp, cmd->param, sizeof(cp));
 	mutex_unlock(&hdev->mgmt_pending_lock);
 
-	err = __hci_cmd_sync_status(hdev, HCI_OP_WRITE_AUTH_ENABLE,
+	err = __hci_cmd_sync_result(hdev, HCI_OP_WRITE_AUTH_ENABLE,
 				    sizeof(cp.val), &cp.val, HCI_CMD_TIMEOUT);
 
 	hci_dev_lock(hdev);

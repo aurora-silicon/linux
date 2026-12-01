@@ -155,12 +155,11 @@ static void hci_request_init(struct hci_request *req, struct hci_dev *hdev)
 }
 
 /* This function requires the caller holds hdev->req_lock. */
-struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
-				  const void *param, u8 event, u32 timeout,
-				  struct sock *sk)
+static int hci_cmd_sync_wait(struct hci_dev *hdev, u16 opcode, u32 plen,
+			     const void *param, u8 event, u32 timeout,
+			     struct sock *sk, struct sk_buff **rsp)
 {
 	struct hci_request req;
-	struct sk_buff *skb;
 	int err = 0;
 
 	bt_dev_dbg(hdev, "Opcode 0x%4.4x", opcode);
@@ -173,18 +172,18 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 
 	err = hci_req_sync_run(&req);
 	if (err < 0)
-		return ERR_PTR(err);
+		return err;
 
 	err = wait_event_interruptible_timeout(hdev->req_wait_q,
 					       READ_ONCE(hdev->req_status) != HCI_REQ_PEND,
 					       timeout);
 
 	if (err == -ERESTARTSYS)
-		return ERR_PTR(-EINTR);
+		return -EINTR;
 
 	switch (READ_ONCE(hdev->req_status)) {
 	case HCI_REQ_DONE:
-		err = -bt_to_errno(hdev->req_result);
+		err = hdev->req_result;
 		break;
 
 	case HCI_REQ_CANCELED:
@@ -198,12 +197,37 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 
 	WRITE_ONCE(hdev->req_status, 0);
 	hdev->req_result = 0;
-	skb = hdev->req_rsp;
+	*rsp = hdev->req_rsp;
 	hdev->req_rsp = NULL;
 
 	bt_dev_dbg(hdev, "end: err %d", err);
 
-	if (err < 0) {
+	return err;
+}
+
+/* Return the controller status byte or the negative host error. */
+int __hci_cmd_sync_result(struct hci_dev *hdev, u16 opcode, u32 plen,
+			  const void *param, u32 timeout)
+{
+	struct sk_buff *skb = NULL;
+	int err;
+
+	err = hci_cmd_sync_wait(hdev, opcode, plen, param, 0, timeout, NULL, &skb);
+	kfree_skb(skb);
+	return err;
+}
+
+struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
+				  const void *param, u8 event, u32 timeout,
+				  struct sock *sk)
+{
+	struct sk_buff *skb = NULL;
+	int err;
+
+	err = hci_cmd_sync_wait(hdev, opcode, plen, param, event, timeout, sk, &skb);
+	if (err) {
+		if (err > 0)
+			err = -bt_to_errno(err);
 		kfree_skb(skb);
 		return ERR_PTR(err);
 	}

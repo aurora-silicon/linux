@@ -183,6 +183,7 @@ static int hci_dev_open_sync(struct hci_dev *h)
 	int ret;
 
 	assert(req_locked);
+	h->cmd_cnt = 1;
 	ret = bcm4377_hci_open(h);
 	if (hci_dev_test_flag(h, HCI_SETUP)) {
 		if (ret)
@@ -457,6 +458,107 @@ static void test_command_sleep(struct device *dev, struct hci_dev *h, bool image
 		assert(retry.replies == 1 && !retry.status && !pending);
 		assert(hci_dev_test_flag(h, HCI_LINK_SECURITY) && auth_commands);
 	}
+}
+
+static int hci_reset_dev(struct hci_dev *h)
+{
+	struct hci_ev_hardware_error ev = {};
+
+	assert(h->flags & HCI_UP);
+	hci_hardware_error_evt(h, &ev, NULL);
+	return 0;
+}
+
+static int sleep_ncmd;
+static struct sk_buff inquiry = {
+	.opcode = HCI_OP_INQUIRY, .pkt_type = HCI_COMMAND_PKT,
+	.data = &inquiry.opcode, .len = sizeof(inquiry.opcode),
+};
+
+static void send_before_transport_close(struct hci_dev *h)
+{
+	h->cmd_q = &inquiry;
+	hci_cmd_work(&h->cmd_work);
+	assert(!h->cmd_cnt && h->cmd_timer.work.queued);
+	if (sleep_ncmd >= 0)
+		handle_cmd_cnt_and_timer(h, sleep_ncmd);
+}
+
+static void test_sleep_credits(struct device *dev, struct hci_dev *h, int control)
+{
+	bool cold = control == 150 || control == 151;
+	bool image = control == 151;
+
+	sleep_ncmd = control == 148 || control == 152 ? -1 : 0;
+	h->discovery.state = DISCOVERY_STOPPED;
+	h->reset = NULL;
+	board_j493 = false;
+	suspend_command = send_before_transport_close;
+	fixture_wakeup = !cold;
+	workqueues_frozen = true;
+	pci_device_locked = true;
+	assert(!(image ? bcm4377_ops.freeze(dev) : bcm4377_ops.suspend(dev)));
+	if (control >= 152)
+		handle_cmd_cnt_and_timer(h, control == 153);
+	assert(!h->cmd_timer.work.queued && !h->ncmd_timer.work.queued);
+	controller_in_rom = cold;
+	firmware_resume = cold && !image;
+	hibernation_image_restored = image;
+	assert(!(image ? bcm4377_ops.restore_noirq(dev) : bcm4377_ops.resume_noirq(dev)));
+	assert(!(image ? bcm4377_ops.restore(dev) : bcm4377_ops.resume(dev)));
+	pci_device_locked = false;
+	if (cold) {
+		/* An old completion can run before the firmware worker. */
+		handle_cmd_cnt_and_timer(h, 0);
+		assert(!h->cmd_timer.work.queued && !h->ncmd_timer.work.queued);
+		run_firmware_worker(h->data);
+	}
+	bcm4377_ops.complete(dev);
+	assert(h->cmd_timer.work.queued == (control == 148));
+	assert(h->ncmd_timer.work.queued == (control == 149 || control == 152));
+	if (cancel_delayed_work(&h->cmd_timer)) {
+		h->cmd_q = &inquiry;
+		hci_cmd_work(&h->cmd_work);
+		assert(h->cmd_q && !h->cmd_cnt);
+		h->cmd_work.queued = false;
+		hci_cmd_timeout(&h->cmd_timer.work);
+		assert(h->cmd_work.queued);
+	}
+	if (cancel_delayed_work(&h->ncmd_timer)) {
+		hci_ncmd_timeout(&h->ncmd_timer.work);
+		assert(h->error_reset.queued);
+		h->error_reset.queued = false;
+		hci_error_reset(&h->error_reset);
+	}
+	assert(h->flags & HCI_UP);
+	assert(!h->cmd_timers_paused);
+	h->cmd_q = &inquiry;
+	hci_cmd_work(&h->cmd_work);
+	assert(!h->cmd_q && inquiry_commands == 2 && !rom_commands);
+}
+
+static void check_link_security_reply(struct hci_dev *h, int result)
+{
+	struct mgmt_mode on = { .val = 1 };
+	struct sock sk = {};
+
+	auth_result = result;
+	assert(!set_link_security(&sk, h, &on, sizeof(on)));
+	assert(pending && request.fn);
+	assert(run_request(h) == result);
+	assert(!pending && sk.replies == 1 && sk.status == mgmt_status(result));
+}
+
+static void test_link_security_status(struct hci_dev *h)
+{
+	const int errors[] = { -ECANCELED, -ETIMEDOUT, -EBUSY, -ENOMEM, -ENODATA };
+
+	h->flags |= HCI_MGMT | HCI_BREDR_ENABLED;
+	for (int status = 1; status <= 0xff; status++)
+		check_link_security_reply(h, status);
+	for (size_t i = 0; i < ARRAY_SIZE(errors); i++)
+		check_link_security_reply(h, errors[i]);
+	check_link_security_reply(h, 0);
 }
 
 int main(int argc,char **argv) {
@@ -1277,6 +1379,12 @@ int main(int argc,char **argv) {
 	case 132 ... 147:
 		test_command_sleep(&dev, &h, control % 2, (control - 132) % 4 >= 2,
 				   (control - 132) / 4);
+		break;
+	case 148 ... 153:
+		test_sleep_credits(&dev, &h, control);
+		break;
+	case 154:
+		test_link_security_status(&h);
 		break;
  default:abort();
  }

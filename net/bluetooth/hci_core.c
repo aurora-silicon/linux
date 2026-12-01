@@ -2805,6 +2805,41 @@ static void hci_cancel_cmd_sync(struct hci_dev *hdev, int err)
 	hci_cmd_sync_cancel_sync(hdev, err);
 }
 
+/* The transport must stop submissions and drain cmd_work before pausing.
+ * Serialize the handoff with Command Complete/Status on the RX workqueue.
+ */
+void hci_pause_cmd_timers(struct hci_dev *hdev)
+{
+	hci_dev_lock(hdev);
+	hdev->cmd_timers_paused = true;
+	if (cancel_delayed_work(&hdev->cmd_timer))
+		hdev->paused_cmd_timer = &hdev->cmd_timer;
+	if (cancel_delayed_work(&hdev->ncmd_timer))
+		hdev->paused_cmd_timer = &hdev->ncmd_timer;
+	hci_dev_unlock(hdev);
+
+	/* Join any timeout that was already executing. */
+	flush_work(&hdev->cmd_timer.work);
+	flush_work(&hdev->ncmd_timer.work);
+}
+EXPORT_SYMBOL_GPL(hci_pause_cmd_timers);
+
+void hci_resume_cmd_timers(struct hci_dev *hdev, bool retained)
+{
+	struct delayed_work *timer;
+
+	hci_dev_lock(hdev);
+	timer = hdev->paused_cmd_timer;
+	if (retained && timer == &hdev->ncmd_timer)
+		queue_delayed_work(hdev->workqueue, timer, HCI_NCMD_TIMEOUT);
+	else if (retained && timer == &hdev->cmd_timer && !atomic_read(&hdev->cmd_cnt))
+		queue_delayed_work(hdev->workqueue, timer, HCI_CMD_TIMEOUT);
+	hdev->paused_cmd_timer = NULL;
+	hdev->cmd_timers_paused = false;
+	hci_dev_unlock(hdev);
+}
+EXPORT_SYMBOL_GPL(hci_resume_cmd_timers);
+
 /* Suspend HCI device */
 int hci_suspend_dev(struct hci_dev *hdev)
 {

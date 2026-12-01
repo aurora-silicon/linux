@@ -213,7 +213,10 @@ ASAHI_TESTS = {
                                    'late-tx-fence', 'late-start-publication',
                                    'leave-starting-on-error', 'drop-prepare-retry',
                                    'skip-tx-drain', 'close-suspended-rings',
-                                   'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer'),
+                                   'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer',
+                                   'drop-retained-watchdog', 'keep-ncmd-timer',
+                                   'rearm-cold-watchdog', 'arm-paused-ncmd', 'translate-wire-status',
+                                   'lose-transport-errno'),
                     out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]

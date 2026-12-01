@@ -27,11 +27,14 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'late-tx-fence', 'late-start-publication',
                                       'leave-starting-on-error', 'drop-prepare-retry',
                                       'skip-tx-drain', 'close-suspended-rings',
-                                      'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer'])
+                                      'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer',
+                                      'drop-retained-watchdog', 'keep-ncmd-timer',
+                                      'rearm-cold-watchdog', 'arm-paused-ncmd', 'translate-wire-status',
+                                      'lose-transport-errno'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
- m=re.search(r'^(?:static )?(?:int|void|bool|u8) '+n+r'\([^;]*?\)\n\{',s,re.M|re.S)
+ m=re.search(r'^(?:static )?(?:inline )?(?:int|void|bool|u8) '+n+r'\([^;]*?\)\n\{',s,re.M|re.S)
  if not m:raise ValueError(n)
  b=s.index('{',m.start())+1;depth=1
  while depth:depth+=(s[b]=='{')-(s[b]=='}');b+=1
@@ -145,8 +148,18 @@ mutations={
  'lose-link-security-reply': ('set_link_security_sync', 'if (mgmt_pending_valid(hdev, cmd))',
                               'if (!err && mgmt_pending_valid(hdev, cmd))', (132, 133, 134, 135)),
  'skip-cmd-flush': ('bcm4377_suspend', 'flush_work(&bcm4377->hdev->cmd_work);', '', (142, 143)),
- 'keep-cmd-timer': ('bcm4377_suspend', 'cancel_delayed_work_sync(&bcm4377->hdev->cmd_timer);',
-                    '', (142, 143)),
+ 'keep-cmd-timer': ('hci_pause_cmd_timers', 'cancel_delayed_work(&hdev->cmd_timer)', 'false', (142, 143)),
+ 'keep-ncmd-timer': ('hci_pause_cmd_timers', 'cancel_delayed_work(&hdev->ncmd_timer)',
+                     'false', (149, 150, 151)),
+ 'drop-retained-watchdog': ('bcm4377_resume_transport', 'hci_resume_cmd_timers(bcm4377->hdev, true);',
+                            'hci_resume_cmd_timers(bcm4377->hdev, false);', (148, 149)),
+ 'rearm-cold-watchdog': ('bcm4377_resume_transport', '!bcm4377->needs_reset',
+                         'true', (150, 151)),
+ 'arm-paused-ncmd': ('handle_cmd_cnt_and_timer', 'if (hdev->cmd_timers_paused)', 'if (false)', 152),
+ 'translate-wire-status': ('hci_cmd_sync_wait', 'err = hdev->req_result;',
+                           'err = -bt_to_errno(hdev->req_result);', 154),
+ 'lose-transport-errno': ('hci_cmd_sync_wait', 'err = -hdev->req_result;',
+                          'err = hdev->req_result;', 154),
  'drop-prepare-retry': ('bcm4377_hci_open', 'bcm4377_queue_setup_retry(bcm4377, HZ);',
                         '', (120, 121)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
@@ -154,17 +167,19 @@ mutations={
  'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
 }
 core_bodies = {n: extract(core, n) for n in (
-    'hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state', 'hci_dev_close_sync',
+    'hci_cmd_sync_complete', 'hci_cmd_sync_wait', '__hci_cmd_sync_result', 'hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state', 'hci_dev_close_sync',
     'hci_reset_dev_sync', 'hci_inquiry_sync', 'hci_start_scan_sync',
     'hci_active_scan_sync', 'hci_start_discovery_sync',
     'hci_pause_discovery_sync', 'hci_resume_discovery_sync', 'hci_disable_ext_adv_instance_sync',
     'hci_clear_adv_sets_sync', 'hci_clear_adv_sync', 'hci_power_off_sync',
     'hci_set_powered_sync')}
 core_bodies.update({n: extract(core_hci, n) for n in (
-    'hci_send_cmd_sync', 'hci_cmd_work', 'hci_cmd_timeout', 'hci_cancel_cmd_sync',
+    'hci_pause_cmd_timers', 'hci_resume_cmd_timers', 'hci_send_cmd_sync', 'hci_cmd_work', 'hci_cmd_timeout', 'hci_ncmd_timeout', 'hci_cancel_cmd_sync',
     'hci_discovery_active', 'hci_discovery_set_state', 'hci_dev_do_open', 'hci_power_on',
-    'hci_dev_do_close', 'hci_power_off', 'hci_suspend_dev', 'hci_resume_dev',
+    'hci_dev_do_close', 'hci_error_reset', 'hci_power_off', 'hci_suspend_dev', 'hci_resume_dev',
     'hci_suspend_notifier', 'hci_register_suspend_notifier')})
+events = (r / 'net/bluetooth/hci_event.c').read_text()
+core_bodies.update({n: extract(events, n) for n in ('handle_cmd_cnt_and_timer', 'hci_hardware_error_evt')})
 core_bodies.update({n: extract(mgmt, n) for n in
                     ('settings_rsp', 'cmd_status_rsp', 'cmd_complete_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
                      'set_powered_sync', 'set_powered', 'mgmt_powering_down', 'mgmt_bredr_support',
@@ -193,6 +208,12 @@ core_bodies={n:v.replace('test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,') for n,v i
 bodies['bcm4377_recover_power_lost'] = bodies['bcm4377_recover_power_lost'].replace(
     'test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,')
 fixture=(r/'tools/asahi/bcm4377-resume/fixture.h').read_text()
+mgmt_header = (r / 'include/net/bluetooth/mgmt.h').read_text()
+mgmt_constants = re.findall(r'^#define MGMT_STATUS_.*$', mgmt_header, re.M)
+mgmt_table = re.search(r'^static const u8 mgmt_status_table\[\] = \{.*?^\};', mgmt, re.M | re.S).group()
+mapping = [*mgmt_constants, mgmt_table, extract(mgmt, 'mgmt_errno_status'), extract(mgmt, 'mgmt_status')]
+fixture = fixture.replace('/* MGMT STATUS MAPPING */', '\n'.join(mapping))
+fixture += extract((r / 'net/bluetooth/lib.c').read_text(), 'bt_to_errno')
 messages = [re.search(r'^enum bcm4377_control_message_type \{.*?^\};', s, re.M | re.S).group()]
 for kind in ('transfer', 'completion'):
     pattern = rf'^struct bcm4377_destroy_{kind}_ring_msg \{{.*?^\}} __packed;'
@@ -244,7 +265,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(148)
+    cases = (0, 1, 2, 28) if a.old_ref else range(155)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

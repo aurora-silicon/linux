@@ -35,6 +35,10 @@ enum suspended_state { BT_RUNNING, BT_SUSPEND_DISCONNECT };
 #define HCI_CMD_DRAIN_WORKQUEUE 256
 #define HCI_RESET 12
 #define HCI_CMD_TIMEOUT 2
+#define HCI_NCMD_TIMEOUT 4
+#define HCI_INIT 31
+#define HCI_REQ_DONE 3
+#define ERESTARTSYS 512
 #define HCI_REQ_PEND 1
 #define HCI_REQ_CANCELED 2
 #define BT_DBG(...) ((void)0)
@@ -124,7 +128,12 @@ struct hci_dev {
 	unsigned int discov_interleaved_timeout, le_scan_int_discovery, le_scan_window_discovery;
 	int advertising_old_state;
 	bdaddr_t wake_addr;
-	struct sk_buff *req_skb, *sent_cmd;
+	struct sk_buff *req_skb, *sent_cmd, *req_rsp;
+	struct delayed_work *paused_cmd_timer;
+	bool cmd_timers_paused;
+	struct work_struct error_reset;
+	void (*hw_error)(struct hci_dev *h, u8 code);
+	u8 hw_error_code;
 	int req_status, req_result, req_wait_q;
 	struct sk_buff *cmd_q;
 	void (*reset)(struct hci_dev *h);
@@ -248,14 +257,19 @@ static struct sk_buff *skb_dequeue(struct sk_buff **queue)
 	return skb;
 }
 
-static void cancel_delayed_work(struct delayed_work *work)
+static bool cancel_delayed_work(struct delayed_work *work)
 {
+	bool pending = work->work.queued;
+
 	work->work.queued = 0;
+	return pending;
 }
 
 static void queue_delayed_work(void *queue, struct delayed_work *work, int delay)
 {
-	if (work == &active->hdev->le_scan_disable || work == &active->hdev->power_off) {
+	if (work == &active->hdev->ncmd_timer) {
+		assert(queue == active->hdev->workqueue && delay == HCI_NCMD_TIMEOUT);
+	} else if (work == &active->hdev->le_scan_disable || work == &active->hdev->power_off) {
 		assert(queue == active->hdev->req_workqueue && delay > 0);
 	} else {
 		assert(queue == active->hdev->workqueue && work == &active->hdev->cmd_timer);
@@ -347,10 +361,14 @@ static void flush_work(struct work_struct *w)
 		} else {
 			run_request(active->hdev);
 		}
-	} else if (w == &active->hdev->cmd_timer.work && late_thaw_timeout) {
+	} else if (w == &active->hdev->cmd_timer.work && late_thaw_timeout &&
+		   !active->transport_suspended) {
 		late_thaw_timeout = false;
 		hci_cmd_timeout(w);
 	} else {
+		/* A timer still on the timer wheel has no work to flush. */
+		if (w == &active->hdev->cmd_timer.work || w == &active->hdev->ncmd_timer.work)
+			return;
 		/* A flush cannot start the freezable firmware worker. */
 		assert(w != &active->power_lost_work || !w->queued || !workqueues_frozen);
 		w->queued = 0;
@@ -374,6 +392,8 @@ static void flush_delayed_work(struct delayed_work *w)
 {
 	assert(w == &active->hdev->cmd_timer);
 	flush_work(&w->work);
+	if (cancel_delayed_work(w))
+		hci_cmd_timeout(&w->work);
 }
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
@@ -503,6 +523,8 @@ static u32 ioread32(void *addr)
 }
 static int hci_suspend_dev(struct hci_dev *h);
 static int hci_resume_dev(struct hci_dev *h);
+void hci_pause_cmd_timers(struct hci_dev *h);
+void hci_resume_cmd_timers(struct hci_dev *h, bool retained);
 static void hci_unregister_dev(struct hci_dev *h) {assert(!request.fn&&!active->resume_work.queued&&!active_running);h->flags|=HCI_UNREGISTER;unregistered++;}
 static int __hci_dev_close_sync(struct hci_dev *h);
 int hci_dev_close_sync(struct hci_dev *h);
@@ -560,7 +582,12 @@ static int hci_suspend_sync(struct hci_dev *h)
 }
 static int hci_resume_sync(struct hci_dev *h);
 static void hci_clear_wake_reason(struct hci_dev *h) {}
-static void mgmt_suspending(struct hci_dev *h,int state) {}
+static void (*suspend_command)(struct hci_dev *h);
+static void mgmt_suspending(struct hci_dev *h, int state)
+{
+	if (suspend_command)
+		suspend_command(h);
+}
 static void mgmt_resuming(struct hci_dev *h,int reason,bdaddr_t *addr,int type) {}
 static void hci_sock_dev_event(struct hci_dev *h,int event) {}
 
@@ -642,19 +669,10 @@ struct cmd_lookup {
 
 enum {
 	MGMT_OP_SET_POWERED = 1,
-	MGMT_STATUS_BUSY,
-	MGMT_STATUS_FAILED,
-	MGMT_STATUS_INVALID_PARAMS,
-	MGMT_STATUS_INVALID_INDEX,
-	MGMT_STATUS_NOT_POWERED,
-	MGMT_STATUS_AUTH_FAILED,
 	MGMT_OP_START_DISCOVERY,
 	MGMT_OP_START_LIMITED_DISCOVERY,
 	MGMT_OP_START_SERVICE_DISCOVERY,
 	MGMT_OP_SET_LINK_SECURITY,
-	MGMT_STATUS_NOT_SUPPORTED,
-	MGMT_STATUS_REJECTED,
-	MGMT_STATUS_SUCCESS = 0,
 };
 
 #define mutex_lock pthread_mutex_lock
@@ -671,18 +689,7 @@ static int new_settings(struct hci_dev *h, struct sock *skip)
 #define mgmt_limited_event(...) ((void)0)
 #define ext_info_changed(...) ((void)0)
 
-static u8 mgmt_status(int err)
-{
-	if (!err)
-		return 0;
-	if (err == -EBUSY)
-		return MGMT_STATUS_BUSY;
-	if (err == -ETIMEDOUT)
-		return MGMT_STATUS_AUTH_FAILED;
-	assert(err == -EIO);
-	return MGMT_STATUS_FAILED;
-}
-
+/* MGMT STATUS MAPPING */
 static struct mgmt_pending_cmd *pending;
 
 static struct mgmt_pending_cmd *pending_find(u16 opcode, struct hci_dev *h)
@@ -845,6 +852,8 @@ static int hci_stop_discovery_sync(struct hci_dev *h)
 	return 0;
 }
 
+struct hci_ev_hardware_error { u8 code; };
+static int hci_reset_dev(struct hci_dev *h);
 static unsigned int index_events;
 static int power_on_error;
 
@@ -1017,42 +1026,86 @@ static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 
 void mgmt_auth_enable_complete(struct hci_dev *hdev, u8 status);
 
-/* Successful submissions to the ROM never receive a Command Complete. */
-static int __hci_cmd_sync_status(struct hci_dev *h, u16 opcode, u8 len,
-				 const void *param, int timeout)
-{
-	struct sk_buff skb = {
-		.pkt_type = HCI_COMMAND_PKT, .opcode = opcode,
-		.data = &opcode, .len = sizeof(opcode),
-	};
-	int err = 0;
+static int auth_result;
 
-	assert(req_locked && timeout == HCI_CMD_TIMEOUT && h->cmd_cnt == 1);
-	h->req_status = HCI_REQ_PEND;
+/* Drive the synchronous request to the selected completion or cancellation. */
+struct hci_request {
+	struct hci_dev *hdev;
+	u16 opcode;
+	u32 len;
+	const void *param;
+};
+
+#define hci_request_init(req, h) ((req)->hdev = (h))
+static void hci_cmd_sync_add(struct hci_request *req, u16 opcode, u32 len,
+			     const void *param, u8 event, struct sock *sk)
+{
+	assert(!event && !sk);
+	req->opcode = opcode;
+	req->len = len;
+	req->param = param;
+}
+
+static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
+				  struct sk_buff *skb);
+void hci_cmd_sync_cancel_sync(struct hci_dev *hdev, int err);
+static struct sock *hci_skb_sk(struct sk_buff *skb)
+{
+	return NULL;
+}
+
+static int hci_req_sync_run(struct hci_request *req)
+{
+	struct hci_dev *h = req->hdev;
+	struct sk_buff skb = {
+		.pkt_type = HCI_COMMAND_PKT, .opcode = req->opcode,
+		.data = &req->opcode, .len = sizeof(req->opcode),
+	};
+	int result = req->opcode == HCI_OP_WRITE_AUTH_ENABLE ? auth_result : 0;
+
+	assert(req_locked && h->cmd_cnt == 1 && h->req_status == HCI_REQ_PEND);
 	h->cmd_q = &skb;
 	hci_cmd_work(&h->cmd_work);
 	assert(!h->cmd_q);
-	if (h->cmd_timer.work.queued) {
-		h->cmd_timer.work.queued = 0;
+	if (cancel_delayed_work(&h->cmd_timer)) {
 		if (controller_in_rom || h->data->needs_reset) {
 			hci_cmd_timeout(&h->cmd_timer.work);
 		} else {
 			h->cmd_cnt = 1;
-			if (opcode == HCI_OP_WRITE_AUTH_ENABLE) {
-				assert(len == 1 && *(const u8 *)param == 1);
-				set_bit(HCI_AUTH, &h->flags);
-				mgmt_auth_enable_complete(h, 0);
+			if (req->opcode == HCI_OP_WRITE_AUTH_ENABLE && result >= 0) {
+				assert(req->len == 1 && *(const u8 *)req->param == 1);
+				if (!result)
+					set_bit(HCI_AUTH, &h->flags);
+				mgmt_auth_enable_complete(h, result);
 			}
+			if (result < 0)
+				hci_cmd_sync_cancel_sync(h, result);
+			else
+				hci_cmd_sync_complete(h, result, req->opcode, NULL);
 		}
 	}
-	if (h->req_status == HCI_REQ_CANCELED)
-		err = -h->req_result;
-	h->req_status = 0;
-	h->req_result = 0;
 	h->req_skb = NULL;
 	h->sent_cmd = NULL;
 	hci_dev_clear_flag(h, HCI_CMD_PENDING);
-	return err;
+	return 0;
+}
+
+static int wait_event_interruptible_timeout(int q, bool condition, int delay)
+{
+	assert(delay == HCI_CMD_TIMEOUT);
+	return condition;
+}
+
+int __hci_cmd_sync_result(struct hci_dev *hdev, u16 opcode, u32 len,
+			  const void *param, u32 timeout);
+int bt_to_errno(u16 code);
+
+static int __hci_cmd_sync_status(struct hci_dev *h, u16 opcode, u8 len,
+				 const void *param, int timeout)
+{
+	int result = __hci_cmd_sync_result(h, opcode, len, param, timeout);
+
+	return result > 0 ? -bt_to_errno(result) : result;
 }
 
 static int __hci_cmd_sync_status_sk(struct hci_dev *h, u16 opcode, u8 len,
