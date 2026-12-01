@@ -4704,7 +4704,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		notch_y = dcp_notch_offset(&crtc_state->mode,
 					   READ_ONCE(dcp->notch_panel_rows),
 					   dcp->notch_rows);
-		WRITE_ONCE(dcp->notch_scanout_y, notch_y);
+		dcp_notch_scanned_out(dcp, notch_y);
 		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
 		req->surf_iova[l] = apple_state->iova;
