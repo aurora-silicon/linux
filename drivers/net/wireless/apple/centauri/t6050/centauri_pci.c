@@ -277,6 +277,29 @@ static void centauri_t6050_free_boot(struct centauri_t6050 *c)
 	c->descriptor = NULL;
 }
 
+/*
+ * A failed or stopped startup may sleep only with no boot DMA possible: every
+ * buffer released and a fence verified on THIS attempt. There is no fast path
+ * on a cleared MASTER bit: an earlier fence can clear MASTER and still time
+ * out draining, so each suspend attempt drains again.
+ */
+static bool centauri_t6050_failed_sleep_ok(bool released, bool (*fence)(void *ctx), void *ctx)
+{
+	return released && fence(ctx);
+}
+
+/* Fence for the failed-start sleep: clear MASTER and drain, on a live function. */
+static bool centauri_t6050_failed_sleep_fence(void *ctx)
+{
+	struct pci_dev *pdev = ctx;
+	u16 command;
+
+	/* All ones: the function is off the bus and cannot master. */
+	if (!pci_read_config_word(pdev, PCI_COMMAND, &command) && command == (u16)~0)
+		return true;
+	return centauri_t6050_stop_dma(pdev);
+}
+
 static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 {
 	const struct firmware *fw;
@@ -1135,11 +1158,44 @@ static int centauri_t6050_suspend(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri_t6050 *c = pci_get_drvdata(pdev);
 	struct pci_dev *fn1;
-	bool beta_fallback;
+	bool beta_fallback, idle;
 	int ret;
 
-	if (!apple_centauri_sleep_reboot(pdev))
-		return c->boot_phase == CEN_BOOT_READY ? pci_save_state(pdev) : -EBUSY;
+	if (!apple_centauri_sleep_reboot(pdev)) {
+		switch (READ_ONCE(c->boot_phase)) {
+		case CEN_BOOT_READY:
+			return pci_save_state(pdev);
+		case CEN_BOOT_FAILED:
+		case CEN_BOOT_STOPPED:
+			/*
+			 * The startup gave up (no firmware, say) or was stopped, so
+			 * nothing will run on the N1 and it must not hold off a system
+			 * sleep. A ROM boot that timed out may still have bus mastering
+			 * on and its descriptor published, though, and a stopped startup
+			 * may not have fenced its DMA. Release the boot DMA the usual
+			 * verified way, then fence again on every attempt; if no fence
+			 * is verified now, keep the function out of D3 by refusing the
+			 * sleep (a retry drains again, it never trusts a cleared bit).
+			 */
+			mutex_lock(&c->boot_lock);
+			if (c->ipc || c->firmware || c->descriptor)
+				centauri_t6050_free_boot(c);
+			idle = centauri_t6050_failed_sleep_ok(!c->ipc && !c->firmware &&
+							      !c->descriptor,
+							      centauri_t6050_failed_sleep_fence,
+							      c->pdev);
+			mutex_unlock(&c->boot_lock);
+			if (!idle) {
+				dev_warn(dev, "N1 boot DMA still live after a failed startup: refusing sleep\n");
+				return -EBUSY;
+			}
+			/* The PCI core saves the config space. */
+			return 0;
+		default:
+			/* A startup in progress finishes first. */
+			return -EBUSY;
+		}
+	}
 
 	mutex_lock(&cen_recovery_lock);
 	beta_fallback = c->recovery && c->recovery->beta_fallback;
@@ -1148,9 +1204,15 @@ static int centauri_t6050_suspend(struct device *dev)
 	c->firmware_kept = false;
 	c->control_sleep_sent = false;
 	c->keep_alive_pme = false;
+	/*
+	 * The N1 stays up only for a WoWLAN-armed sleep, which cfg80211 arms only while
+	 * associated. Kept up without an association it has nothing to keep, and can wake
+	 * the AP about half a second into the sleep and again after every re-entry.
+	 */
 	if (!beta_fallback && c->boot_phase == CEN_BOOT_READY && c->ipc && c->wifi &&
 	    !centauri_t6050_wifi_pm_error(c) &&
 	    !centauri_t6050_wifi_pm_disconnected(c) &&
+	    centauri_t6050_wifi_wowlan_armed(c) &&
 	    readl(c->bar + 0x8000) == 2 && readl(c->bar + 0x8050) == 2) {
 		bool wifi_sleep_sent = false;
 		int unwind_err = 0, wake_ret;
@@ -1182,7 +1244,7 @@ static int centauri_t6050_suspend(struct device *dev)
 			centauri_t6050_save_memswap(pdev, c->saved_memswap[0]);
 			centauri_t6050_save_memswap(fn1, c->saved_memswap[1]);
 			apple_pcie_t6050_sleep_keep_alive(pdev->bus->self);
-			c->keep_alive_pme = centauri_t6050_wifi_wowlan_armed(c);
+			c->keep_alive_pme = true;
 			c->firmware_kept = true;
 			dev_dbg(dev, "N1 kept alive for firmware sleep\n");
 			return 0;
@@ -1392,3 +1454,7 @@ static void __exit centauri_t6050_exit(void)
 module_exit(centauri_t6050_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Apple N1 Centauri PCI firmware and ACIPC transport");
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_T6050_KUNIT_TEST)
+#include "centauri_pci_test.c"
+#endif

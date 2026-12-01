@@ -22,7 +22,7 @@ use super::channel::Channel;
 use super::command::{Command, ComputeCommand, RenderCommand};
 use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt};
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
-use super::fw::graph::{notifier_page, qstate};
+use super::fw::graph::{notifier_page, qstate, sched_ctx};
 use super::fw::work::{self, BarrierType};
 use super::hw::{engine as engine_ids, sizes};
 use super::job::{Completions, Job};
@@ -175,6 +175,13 @@ fn scs_compute_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, scs: bool) -> 
     f.computes != 0 && (f.rt_compute != scs || (scs && !Arc::ptr_eq(&f.job.vm, vm)))
 }
 
+/// Whether a compute command of `vm` using hardware compute UMA slots `uma_mask` must wait
+/// for active compute flight `f` to retire because another VM currently owns a conflicting
+/// hardware compute UMA slot (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`).
+fn compute_uma_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, uma_mask: u32) -> bool {
+    f.computes != 0 && !Arc::ptr_eq(&f.job.vm, vm) && (f.compute_uma_mask & uma_mask) != 0
+}
+
 /// Whether a render of `vm`, multisampled when `msaa`, must wait for render flight `f` to
 /// retire before it is published.
 ///
@@ -287,6 +294,18 @@ fn plan_render_barriers(
     }
 }
 
+/// Whether the FS ring's own order already holds FS(N) behind FS(N-1), so that the FS->FS
+/// `fs_dep` barrier of [`plan_render_barriers`] would only re-check a stamp the ring implies.
+///
+/// Every render's FS work goes on the one firmware FS queue, whose works the firmware runs in
+/// ring order: on Metal's FS ring, which carries only each pass's own TA barrier ahead of its
+/// FS work, consecutive passes serialize in ring order without self-event FS->FS barriers. A
+/// predecessor of another VM (`cross_vm_prev`) and any InitBM producer or consumer
+/// (`producer_initbm || init_buffer`) keep the barrier.
+fn fs_ring_orders_prev(cross_vm_prev: bool, producer_initbm: bool, init_buffer: bool) -> bool {
+    !cross_vm_prev && !producer_initbm && !init_buffer
+}
+
 /// Engine of the previous member.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Prev {
@@ -363,8 +382,8 @@ pub(crate) struct Flight {
     pub(crate) has_timestamps: bool,
     /// Whether this flight runs ray-tracing or SCS-scratch compute (pinned to compute pipe 0).
     pub(crate) rt_compute: bool,
-    /// Whether this flight includes any heavy-TA render pass (multi-layer or large tilemap).
-    pub(crate) heavy_render: bool,
+    /// Bitmask of hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`) active in this flight.
+    pub(crate) compute_uma_mask: u32,
     /// Whether this flight includes a multisampled render pass; its VM is marked
     /// (`VmStateInner::note_msaa_render`) once the flight becomes visible.
     pub(crate) msaa: bool,
@@ -411,7 +430,7 @@ impl Flight {
             initbm: false,
             has_timestamps: false,
             rt_compute: false,
-            heavy_render: false,
+            compute_uma_mask: 0,
             msaa: false,
         }
     }
@@ -438,6 +457,11 @@ struct Prefix {
     last_ct: u32,
     last_ta: u32,
     last_fs: u32,
+    /// Compute commands staged onto the VM's shared compute UMA descriptor in this prefix.
+    uma_delta: u64,
+    /// Staged FS->FS barrier counts committed only after TA producer publication.
+    fs_dep: u64,
+    fs_order: u64,
 }
 
 /// Error provenance must remain independent of errno: EIO can be an ordinary failed VM
@@ -464,8 +488,6 @@ pub(crate) enum HoldCause {
     DrainCross,
     /// No warm PB/UMA allocator slot of the VM can take the render behind active flights.
     DrainPb,
-    /// The TA wave window is full.
-    TaWave,
     /// Flight, render pass or compute unit headroom.
     Slot,
     /// The job's dependency check failed: it fails once it reaches publication.
@@ -476,13 +498,12 @@ pub(crate) enum HoldCause {
 }
 
 impl HoldCause {
-    pub(crate) const COUNT: usize = 8;
+    pub(crate) const COUNT: usize = 7;
     pub(crate) const NAMES: [&'static str; Self::COUNT] = [
         "drain_failed",
         "drain_initbm",
         "drain_cross",
         "drain_pb",
-        "ta_wave",
         "slot",
         "dependency",
         "other",
@@ -523,6 +544,9 @@ pub(crate) struct Stats {
     pub(crate) job_cmds: u64,
     pub(crate) job_max: u64,
     pub(crate) early: u64,
+    /// FS->FS barriers posted, and those the FS ring's order made unnecessary.
+    pub(crate) fs_dep: u64,
+    pub(crate) fs_order: u64,
     /// Type-0 FS->compute / compute->TA waits.
     pub(crate) fs2c0: u64,
     pub(crate) c2ta0: u64,
@@ -681,8 +705,6 @@ pub(crate) struct Engine {
     /// headroom (not cross-VM/InitBM drain, external fences, or CPU timestamp waits): repoll
     /// sooner to refill freed slots promptly.
     pub(crate) slot_wait: bool,
-    /// A ready same-VM render job is paused by `TA_WAVE_PASSES` pacing until TA advances.
-    pub(crate) ta_wave_wait: bool,
     /// An EP 0x20 event arrived with a flight still settling its final receipt: repoll sooner.
     pub(crate) short_repoll: bool,
     /// An idle poll pass inside the housekeeping cadence skipped housekeeping: queue a backup
@@ -741,7 +763,6 @@ impl Engine {
             ta_registered: false,
             chan_wait: false,
             slot_wait: false,
-            ta_wave_wait: false,
             short_repoll: false,
             housekeeping_owed: false,
             held_wait: false,
@@ -835,6 +856,7 @@ impl Firmware {
         bytes[12..20].copy_from_slice(&zero.to_le_bytes());
         bytes[0x20..0x24].copy_from_slice(&0x80u32.to_le_bytes());
         barrier.write(0, &bytes)?;
+        r.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
         if r.qstate[0].r32(qstate::READ)? != 0
             || r.qstate[0].r32(qstate::WRITE)? != 0
             || r.sched_ctx.r32(0)? & 0xffffff != 0x00ffff
@@ -867,6 +889,7 @@ impl Firmware {
             if now >= deadline {
                 return Err(ETIMEDOUT);
             }
+            self.graph.render.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
             let context = self.graph.render.sched_ctx.r32(0)?;
             let registered = context & 0xff != 0xff
                 && (context >> 8) & 0xff != 0xff
@@ -906,7 +929,7 @@ impl Firmware {
     pub(crate) fn recovery_snapshot(&self) -> Result<[u32; 2 + sizes::COMPUTE_PIPES]> {
         let mut stage = [0u32; 2 + sizes::COMPUTE_PIPES];
         stage[0] = self.graph.render.fw_stamp[0].r32(0)?;
-        stage[1] = self.graph.render.fw_stamp[1].r32(0)?;
+        stage[1] = self.graph.render.notifier.r32(notifier_page::FS_STAMP)?;
         for (p, compute) in self.graph.compute.iter().enumerate() {
             stage[2 + p] = compute.fw_stamp.r32(0)?;
         }
@@ -1089,7 +1112,6 @@ impl Firmware {
 
         self.engine.chan_wait = false;
         self.engine.slot_wait = false;
-        self.engine.ta_wave_wait = false;
         self.engine.held_wait = false;
         self.engine.handoff_avoid_pipes = 0;
         self.engine.coalesce_deadline_ns = 0;
@@ -1110,12 +1132,9 @@ impl Firmware {
             // while preserving per-queue FIFO, unless the head job itself requires
             // `flights` to drain to empty first (unprimed cold InitBM render, failed
             // VM, or recovery/InitBM in flight).
-            let mut ta_pending: Option<usize> = None;
-            if !self.engine.flights.is_empty()
-                && !self.can_queue_behind_with_ta(&job, &mut ta_pending)
-            {
+            if !self.engine.flights.is_empty() && !self.can_queue_behind(&job) {
                 if self.needs_engine_drain(&job) {
-                    self.note_hold(&job, true, 0);
+                    self.note_hold(&job, true);
                     break;
                 }
                 // If the selected head waiter has no eligible compute pipe (e.g. a base-only
@@ -1125,56 +1144,22 @@ impl Firmware {
                 self.engine.handoff_avoid_pipes = self
                     .compute_handoff_pipe(&job)
                     .map_or(0, |pipe| 1u32 << pipe);
-                let ta_val = *ta_pending.get_or_insert_with(|| self.ta_pending_passes());
-                let ta_wave_paused = ta_val >= self.active_ta_wave_cap();
                 let mut alt: Option<usize> = None;
                 for (i, cand) in self.engine.pending.iter().enumerate() {
-                    if i == index {
+                    // `Engine::pick` chose the earliest pending job of `job.queue`, so later
+                    // jobs of that queue are FIFO-blocked behind it.
+                    if i == index || (i > index && Arc::ptr_eq(&cand.queue, &job.queue)) {
                         continue;
                     }
-                    // Fast O(1) skip for blocked head-queue followers: `Engine::pick` chose the
-                    // earliest pending job of `job.queue`, so later jobs of the same queue are
-                    // FIFO-blocked unless an independent non-query compute may bypass TA-wave
-                    // paused renders.
-                    if i > index
-                        && Arc::ptr_eq(&cand.queue, &job.queue)
-                        && !(ta_wave_paused
-                            && matches!(
-                                command(cand, cand.progress.sent()),
-                                Some(Command::Compute(c)) if !c.query_access
-                            ))
+                    if !self.can_queue_behind(cand) {
+                        continue;
+                    }
+                    // Preserve per-queue FIFO: never jump a later job of a queue ahead of
+                    // an earlier pending job of the same queue.
+                    if self.engine.pending[..i]
+                        .iter()
+                        .any(|earlier| Arc::ptr_eq(&earlier.queue, &cand.queue))
                     {
-                        continue;
-                    }
-                    if !self.can_queue_behind_with_ta(cand, &mut ta_pending) {
-                        continue;
-                    }
-                    // Preserve per-queue FIFO: never jump a later job of a queue ahead
-                    // of an earlier pending job of the same queue, except when TA wave
-                    // pacing pauses earlier ready renders and an independent non-query
-                    // compute (such as pre-gfx culling) has all dependencies published
-                    // (`can_queue_behind` already checked `check_command_dependencies`).
-                    let same_queue_blocked = self.engine.pending[..i].iter().any(|earlier| {
-                        if !Arc::ptr_eq(&earlier.queue, &cand.queue) {
-                            return false;
-                        }
-                        let allow_pre_gfx = ta_wave_paused
-                            && matches!(
-                                command(cand, cand.progress.sent()),
-                                Some(Command::Compute(c)) if !c.query_access
-                            )
-                            && matches!(
-                                command(earlier, earlier.progress.sent()),
-                                Some(Command::Render(r))
-                                    if ta_val >= self.ta_wave_cap_for(r.is_heavy_ta())
-                            )
-                            && !self.needs_engine_drain(earlier)
-                            && earlier
-                                .check_command_dependencies(earlier.progress.sent())
-                                .is_ok();
-                        !allow_pre_gfx
-                    });
-                    if same_queue_blocked {
                         continue;
                     }
                     let better = match alt {
@@ -1200,17 +1185,7 @@ impl Firmware {
                             .pending
                             .iter()
                             .any(|cand| self.blocked_on_slot_headroom(cand));
-                        self.engine.ta_wave_wait = self.engine.pending.iter().any(|cand| {
-                            matches!(
-                                command(cand, cand.progress.sent()),
-                                Some(Command::Render(r))
-                                    if ta_val >= self.ta_wave_cap_for(r.is_heavy_ta())
-                            ) && !self.needs_engine_drain(cand)
-                                && cand
-                                    .check_command_dependencies(cand.progress.sent())
-                                    .is_ok()
-                        });
-                        self.note_hold(&job, false, ta_val);
+                        self.note_hold(&job, false);
                         break;
                     }
                 }
@@ -1313,24 +1288,6 @@ impl Firmware {
                     self.recovery.publication_wait_deadline = None;
                     if job.progress.sent() == job.progress.count() {
                         self.engine.unpend(&job); // fully published
-                    }
-                    // Ring TA/FS immediately once a render wave fills the active TA wave window so
-                    // the GPU starts tiling right away instead of waiting behind another loop
-                    // iteration or an alt-class compute publication.
-                    if pending_rings & ((1u8 << (Channel::Fs as u8)) | (1u8 << (Channel::Ta as u8)))
-                        != 0
-                        && self.ta_pending_passes() >= self.active_ta_wave_cap()
-                    {
-                        if let Err(e) = self.flush_doorbells(&mut pending_rings) {
-                            dev_err!(
-                                self.graph.dev.as_ref(),
-                                "G16: render wave doorbell ring failed after visibility began ({:?})\n",
-                                e
-                            );
-                            self.fail_stop(EIO, done);
-                            result = Err(EIO);
-                            break;
-                        }
                     }
                     continue;
                 }
@@ -1454,6 +1411,11 @@ impl Firmware {
         let is_rt_compute = is_compute
             && (job.resources.compute_scs()
                 || matches!(cmd, Some(Command::Compute(c)) if c.is_rt()));
+        let uma_mask = if is_compute {
+            job.resources.compute_uma_mask()
+        } else {
+            0
+        };
         let is_msaa_render = matches!(cmd, Some(Command::Render(r)) if r.is_multisampled());
         job.vm.status.get() != 0
             || self.engine.flights.iter().any(|f| {
@@ -1461,6 +1423,7 @@ impl Firmware {
                     || f.recovery_suspect
                     || f.initbm
                     || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
+                    || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
                     || (is_render && msaa_render_conflict(f, &job.vm, is_msaa_render))
                     || (((is_compute && f.renders != 0) || (is_render && f.computes != 0))
                         && !Arc::ptr_eq(&f.job.vm, &job.vm))
@@ -1486,11 +1449,10 @@ impl Firmware {
     }
 
     /// Why a publication pass stopped at `job`: `drain` when [`Self::needs_engine_drain`]
-    /// held it, otherwise the first refusal of [`Self::can_queue_behind_with_ta`] that
-    /// applies, with `ta_pending` from that check. Of the drain causes, a failure, an `InitBM`
-    /// flight and the PB check are tested directly; what remains of `needs_engine_drain()` is a
-    /// cross-VM or SCS overlap.
-    fn hold_cause(&self, job: &Arc<Job>, drain: bool, ta_pending: usize) -> HoldCause {
+    /// held it, otherwise the first refusal of [`Self::can_queue_behind`] that applies. Of the
+    /// drain causes, a failure, an `InitBM` flight and the PB check are tested directly; what
+    /// remains of `needs_engine_drain()` is a cross-VM or SCS overlap.
+    fn hold_cause(&self, job: &Arc<Job>, drain: bool) -> HoldCause {
         let render = command(job, job.progress.sent());
         if drain {
             if job.vm.status.get() != 0
@@ -1510,10 +1472,6 @@ impl Firmware {
             }
         } else if job.check_command_dependencies(job.progress.sent()).is_err() {
             HoldCause::Dependency
-        } else if matches!(render, Some(Command::Render(r))
-            if ta_pending >= self.ta_wave_cap_for(r.is_heavy_ta()))
-        {
-            HoldCause::TaWave
         } else if self.blocked_on_slot_headroom(job) {
             HoldCause::Slot
         } else {
@@ -1523,8 +1481,8 @@ impl Firmware {
 
     /// Counts a publication pass that stopped at the ready `job` behind in-flight work, and
     /// marks it [`Engine::held_wait`] when only its own VM's flights hold it.
-    fn note_hold(&mut self, job: &Arc<Job>, drain: bool, ta_pending: usize) {
-        let cause = self.hold_cause(job, drain, ta_pending);
+    fn note_hold(&mut self, job: &Arc<Job>, drain: bool) {
+        let cause = self.hold_cause(job, drain);
         let s = &mut self.engine.stats;
         s.hold[0] += 1;
         s.hold_causes[cause as usize] += 1;
@@ -1583,72 +1541,6 @@ impl Firmware {
         }
     }
 
-    /// Unfinished TA passes across active render flights. Returns immediately without reading
-    /// WC memory when total active render passes are already below `TA_WAVE_PASSES`.
-    pub(crate) fn ta_pending_passes(&self) -> usize {
-        let active_renders: usize = self
-            .engine
-            .flights
-            .iter()
-            .map(|f| f.renders as usize)
-            .sum();
-        if active_renders < super::hw::sizes::TA_WAVE_PASSES {
-            return active_renders;
-        }
-        let Ok(obs) = self.graph.render.fw_stamp[0].r32(0) else {
-            return active_renders;
-        };
-        let tail = self.engine.ta_target;
-        let mut pending = 0usize;
-        for f in &self.engine.flights {
-            for &stamp in &f.r_ta_stamp[..(f.renders as usize).min(f.r_ta_stamp.len())] {
-                if !super::recovery::logic::stamp_reached(obs, stamp, tail) {
-                    pending += 1;
-                }
-            }
-        }
-        pending
-    }
-
-    /// Adaptive TA wave window for a candidate render pass: conservative `TA_WAVE_PASSES` (4)
-    /// when either the candidate or any active render flight is heavy (multi-layer or tilemap
-    /// above `TA_LIGHT_TILEMAP_BYTES`), and `TA_WAVE_PASSES_LIGHT` (8) for light single-layer
-    /// render bursts.
-    fn ta_wave_cap_for(&self, cand_heavy: bool) -> usize {
-        if cand_heavy
-            || self
-                .engine
-                .flights
-                .iter()
-                .any(|fl| fl.renders != 0 && fl.heavy_render)
-        {
-            super::hw::sizes::TA_WAVE_PASSES
-        } else {
-            super::hw::sizes::TA_WAVE_PASSES_LIGHT
-        }
-    }
-
-    /// Active TA wave window across in-flight renders and pending render heads, used for
-    /// immediate wave doorbell flushes and `ta_wave_ready()` hysteresis.
-    pub(crate) fn active_ta_wave_cap(&self) -> usize {
-        if self
-            .engine
-            .flights
-            .iter()
-            .any(|fl| fl.renders != 0 && fl.heavy_render)
-            || self.engine.pending.iter().any(|cand| {
-                matches!(
-                    command(cand, cand.progress.sent()),
-                    Some(Command::Render(r)) if r.is_heavy_ta()
-                )
-            })
-        {
-            super::hw::sizes::TA_WAVE_PASSES
-        } else {
-            super::hw::sizes::TA_WAVE_PASSES_LIGHT
-        }
-    }
-
     /// Whether `job`'s next command may be published behind the flights in flight:
     ///
     /// - Compute queues behind healthy non-InitBM compute and render flights of its own VM
@@ -1673,14 +1565,6 @@ impl Firmware {
     ///   same in-flight `qinfo`, avoiding cross-VM engine drains without sharing an active
     ///   workqueue ring. SCS/RT compute still drains against non-SCS or other-VM compute.
     fn can_queue_behind(&self, job: &Arc<Job>) -> bool {
-        let mut ta_pending = None;
-        self.can_queue_behind_with_ta(job, &mut ta_pending)
-    }
-
-    /// [`Self::can_queue_behind`] with an optional caller-hoisted cache of
-    /// [`Self::ta_pending_passes`] so scanning many pending jobs performs at most one WC stamp
-    /// read per pass.
-    fn can_queue_behind_with_ta(&self, job: &Arc<Job>, ta_pending: &mut Option<usize>) -> bool {
         let e = &self.engine;
         let sent = job.progress.sent();
         if job.vm.status.get() != 0
@@ -1743,13 +1627,20 @@ impl Firmware {
                     .iter()
                     .any(|f| f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
                 let scs = job.resources.compute_scs() || c.is_rt();
+                let uma_mask = job.resources.compute_uma_mask();
                 let scs_conflict = e
                     .flights
                     .iter()
                     .any(|f| scs_compute_conflict(f, &job.vm, scs));
+                let uma_conflict = e
+                    .flights
+                    .iter()
+                    .any(|f| compute_uma_conflict(f, &job.vm, uma_mask));
                 let compute_count: usize = e.flights.iter().map(|f| f.computes as usize).sum();
                 !cross_vm_render
                     && !scs_conflict
+                    && !uma_conflict
+                    && !self.slots.compute_uma_quarantined(uma_mask)
                     && !waits_for_timestamps
                     && compute_count < params::compute_flights()
                     && !self.slots.compute_exhausted()
@@ -1766,11 +1657,9 @@ impl Firmware {
                     .any(|f| f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
                 let msaa_conflict = !self.msaa_member_allowed(&job.vm, r);
                 let render_count: usize = e.flights.iter().map(|f| f.renders as usize).sum();
-                let ta_cap = self.ta_wave_cap_for(r.is_heavy_ta());
                 !cross_vm_compute
                     && !msaa_conflict
                     && render_count < params::render_flights()
-                    && *ta_pending.get_or_insert_with(|| self.ta_pending_passes()) < ta_cap
                     && !self.slots.render_exhausted()
                     && !self.pools.exhausted()
                     && super::recovery::logic::next_ordinal(e.draw).is_some()
@@ -1794,7 +1683,6 @@ impl Firmware {
             || self.engine.flights.len() >= super::hw::sizes::FLIGHTS
             || self.engine.chan_wait
             || self.engine.slot_wait
-            || self.engine.ta_wave_wait
             || self.engine.held_wait
             || self
                 .engine
@@ -1905,7 +1793,7 @@ impl Firmware {
                     .min(super::hw::sizes::COMPUTE_SLOTS);
                 cap > 1 && pending_cmds < cap
             }
-            Some(Command::Render(r)) => {
+            Some(Command::Render(_)) => {
                 if head.resources.render_scs() || !head.fw_waits.is_empty() {
                     return false;
                 }
@@ -1922,14 +1810,10 @@ impl Firmware {
                 let Some(mut next_seq) = head_order.sequence.checked_add(1) else {
                     return false;
                 };
-                let mut wave_heavy = r.is_heavy_ta();
                 let mut pending_cmds = 1usize;
                 for k in (head_sent + 1)..head.progress.count() {
                     if !head.can_fold_render_cmd(k, next_seq) {
                         return false;
-                    }
-                    if matches!(command(head, k), Some(Command::Render(r2)) if r2.is_heavy_ta()) {
-                        wave_heavy = true;
                     }
                     let Some(s) = next_seq.checked_add(1) else {
                         return false;
@@ -1945,11 +1829,6 @@ impl Firmware {
                     {
                         return false;
                     }
-                    if (0..n).any(|k| {
-                        matches!(command(j, k), Some(Command::Render(r2)) if r2.is_heavy_ta())
-                    }) {
-                        wave_heavy = true;
-                    }
                     let Some(s) = next_seq.checked_add(u64::from(n)) else {
                         return false;
                     };
@@ -1962,11 +1841,8 @@ impl Firmware {
                     .iter()
                     .map(|fl| fl.renders as usize)
                     .sum();
-                let wave_cap = self.ta_wave_cap_for(wave_heavy);
-                let ta_room = wave_cap.saturating_sub(self.ta_pending_passes());
                 let cap = super::hw::sizes::COALESCE_MAX_CMDS
                     .min(params::render_flights().saturating_sub(active_renders))
-                    .min(ta_room)
                     .min(super::hw::sizes::RENDER_SLOTS);
                 cap > 1 && pending_cmds < cap
             }
@@ -2635,7 +2511,7 @@ impl Firmware {
                 if engine_behind {
                     return Err(EAGAIN);
                 }
-                let e = job.resources.take_pb()?;
+                let e = job.resources.take_pb_for(heap_blocks)?;
                 if let Err(err) = e.prepare_with_scs_for(
                     self.init.abi.pb_manager(),
                     alloc_slot,
@@ -2651,7 +2527,7 @@ impl Firmware {
             }
         };
         let binding = self.pools.bind(alloc_slot, reused);
-        a.pb_mgr = epoch.manager.va;
+        a.pb_mgr = epoch.manager_va()?;
         a.mgr_misc = epoch.misc.va;
         let r = &self.graph.render;
         let stage = draw.checked_mul(2).ok_or(EOVERFLOW)?;
@@ -2712,7 +2588,7 @@ impl Firmware {
             uma_mgr: a.uma_mgr,
             uma_aux: a.uma_aux,
             uma_gpu: a.uma_gpu,
-            pb_mgr: epoch.manager.va,
+            pb_mgr: epoch.manager_va()?,
             scene_list: 0,
             mgr_misc: epoch.misc.va,
             pb_init_blocks: epoch.heap_blocks(),
@@ -3146,18 +3022,16 @@ impl Firmware {
                         .iter()
                         .map(|fl| fl.renders as usize)
                         .sum();
-                    let ta_pending_before = self.ta_pending_passes();
-                    let mut wave_heavy =
-                        self.ta_wave_cap_for(r.is_heavy_ta()) == sizes::TA_WAVE_PASSES;
-                    let wave_cap = if wave_heavy {
-                        sizes::TA_WAVE_PASSES
+                    // On an idle GPU the firmware starts a record later the more passes it
+                    // holds, so a job published onto an idle engine starts with its first pass
+                    // alone; the rest of the job follows right behind it in the next record.
+                    let mut more_renders = if behind {
+                        params::render_flights()
+                            .saturating_sub(active_renders + 1)
+                            .min(sizes::RENDER_SLOTS.saturating_sub(1))
                     } else {
-                        sizes::TA_WAVE_PASSES_LIGHT
+                        0
                     };
-                    let mut more_renders = params::render_flights()
-                        .saturating_sub(active_renders + 1)
-                        .min(sizes::RENDER_SLOTS.saturating_sub(1))
-                        .min(wave_cap.saturating_sub(ta_pending_before + 1));
                     while more_renders > 0 && end < job.progress.count() {
                         let Some(next_seq) = last_seq.and_then(|s| s.checked_add(1)) else {
                             break;
@@ -3172,18 +3046,6 @@ impl Firmware {
                         };
                         if !self.msaa_member_allowed(&job.vm, r2) {
                             break;
-                        }
-                        if r2.is_heavy_ta() && !wave_heavy {
-                            if ta_pending_before + prefix.renders as usize + 1
-                                > sizes::TA_WAVE_PASSES
-                            {
-                                break;
-                            }
-                            wave_heavy = true;
-                            more_renders = more_renders.min(
-                                sizes::TA_WAVE_PASSES
-                                    .saturating_sub(ta_pending_before + prefix.renders as usize),
-                            );
                         }
                         let Some(o2) = job.command_order(end) else {
                             break;
@@ -3265,7 +3127,7 @@ impl Firmware {
                         more_renders -= 1;
                     }
                     // Cross-job render horizon: fold subsequent ready render-only jobs of
-                    // the same queue and VM into the same adaptive TA wave flight, sharing
+                    // the same queue and VM into the same render flight, sharing
                     // one TA/FS producer advance, one UMA submitted update, and one doorbell.
                     // Any non-qualifying job of this queue ends the scan so no later job
                     // overtakes it.
@@ -3318,10 +3180,9 @@ impl Firmware {
                             {
                                 break;
                             }
-                            let mut picked = [0usize; sizes::TA_WAVE_PASSES_LIGHT];
+                            let mut picked = [0usize; sizes::RENDER_SLOTS];
                             let mut picked_mask = f.claims.pass_mask;
                             let mut precheck_ok = true;
-                            let mut job_heavy = false;
                             for k in 0..n2 {
                                 let Some(Command::Render(r2)) = command(&j2, k) else {
                                     precheck_ok = false;
@@ -3330,9 +3191,6 @@ impl Firmware {
                                 if !self.msaa_member_allowed(&job.vm, r2) {
                                     precheck_ok = false;
                                     break;
-                                }
-                                if r2.is_heavy_ta() {
-                                    job_heavy = true;
                                 }
                                 let Some(o2) = j2.command_order(k) else {
                                     precheck_ok = false;
@@ -3395,12 +3253,7 @@ impl Firmware {
                                 picked[k as usize] = slot;
                                 picked_mask |= 1u64 << slot;
                             }
-                            if !precheck_ok
-                                || (job_heavy
-                                    && !wave_heavy
-                                    && ta_pending_before + prefix.renders as usize + n2_usize
-                                        > sizes::TA_WAVE_PASSES)
-                                || f.group.reserve(1, GFP_NOWAIT).is_err()
+                            if !precheck_ok || f.group.reserve(1, GFP_NOWAIT).is_err()
                             {
                                 break;
                             }
@@ -3435,12 +3288,6 @@ impl Firmware {
                             }
                             last_seq = Some(first_seq + u64::from(n2 - 1));
                             more_renders -= n2_usize;
-                            if job_heavy && !wave_heavy {
-                                wave_heavy = true;
-                                let ta_in_wave = ta_pending_before + prefix.renders as usize;
-                                more_renders = more_renders
-                                    .min(sizes::TA_WAVE_PASSES.saturating_sub(ta_in_wave));
-                            }
                         }
                     }
                 }
@@ -3450,6 +3297,11 @@ impl Firmware {
         f.count = (end - index) as usize;
         f.computes = prefix.computes;
         f.renders = prefix.renders;
+        f.compute_uma_mask = if render {
+            0
+        } else {
+            job.resources.compute_uma_mask()
+        };
         f.target = prefix.last_ct;
         f.ta_target = if render { prefix.last_ta } else { 0 };
         f.fs_target = prefix.last_fs;
@@ -3458,6 +3310,9 @@ impl Firmware {
         f.fs_head = prefix.fs_head;
         if self.recovery_pending()? {
             return Err(EAGAIN);
+        }
+        if !render && self.slots.compute_uma_quarantined(f.compute_uma_mask) {
+            return Err(EIO);
         }
         if render {
             f.pb.as_ref()
@@ -3483,7 +3338,9 @@ impl Firmware {
         let publication = (|| -> Result {
             if render {
                 let a = f.pb_slot as usize;
-                f.pb.as_ref().ok_or(EINVAL)?.expose();
+                let pb = f.pb.as_ref().ok_or(EINVAL)?;
+                pb.expose();
+                pb.publish_flight();
                 job.resources.commit_render(f.count as u32);
                 for j2 in f.group.iter() {
                     j2.resources.commit_render(j2.progress.count());
@@ -3498,12 +3355,21 @@ impl Firmware {
                 self.graph.render.threshold.w32(0, prefix.draw as u32)?;
                 self.graph.render.threshold.w32(8, prefix.draw as u32)?;
             } else {
-                for m in 0..f.claims.slot_count as usize {
-                    let k = f.claims.slot[m] as usize;
-                    job.resources
-                        .compute_unit(k)?
-                        .counter
-                        .w64(0, f.csubmitted[m])?;
+                if let Some(shared) = job.resources.shared_compute_uma() {
+                    if f.claims.slot_count != 0 {
+                        let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
+                        shared.submitted.store(tail_sub, Ordering::Release);
+                        shared.counter.w64(0, tail_sub)?;
+                    }
+                } else {
+                    for m in 0..f.claims.slot_count as usize {
+                        let k = f.claims.slot[m] as usize;
+                        job.resources
+                            .compute_unit(k)?
+                            .private_uma()?
+                            .counter
+                            .w64(0, f.csubmitted[m])?;
+                    }
                 }
                 self.graph.compute[compute_pipe]
                     .threshold
@@ -3516,6 +3382,9 @@ impl Firmware {
                     prefix.ta_head,
                     &mut self.engine.stats.publications[1],
                 )?;
+                self.engine.stats.fs_dep = self.engine.stats.fs_dep.saturating_add(prefix.fs_dep);
+                self.engine.stats.fs_order =
+                    self.engine.stats.fs_order.saturating_add(prefix.fs_order);
                 self.graph.render.qstate[1].w32(qstate::WRITE, prefix.fs_head)?;
             } else {
                 publish_producer(
@@ -3686,8 +3555,42 @@ impl Firmware {
         self.slots.hold_compute_slot(index, &job.vm, resources)?;
         let s = resources.compute_unit(index)?;
         let g = &self.graph.compute[pipe];
-        let before = s.counter.r64(0)?;
-        let submitted = before.checked_add(1).ok_or(EOVERFLOW)?;
+        let (
+            before,
+            submitted,
+            descriptor_fw,
+            counter_fw,
+            pool_state_gva,
+            page_list_gva,
+            uma_slot,
+            seeds,
+        ) = if let Some(shared) = resources.shared_compute_uma() {
+            let base = shared.submitted.load(Ordering::Acquire);
+            pf.uma_delta = pf.uma_delta.checked_add(1).ok_or(EOVERFLOW)?;
+            (
+                base,
+                base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?,
+                shared.descriptor.va,
+                shared.counter.va,
+                shared.pool_state.gva.ok_or(EINVAL)?,
+                shared.page_list.gva.ok_or(EINVAL)?,
+                shared.uma_slot,
+                shared.seeds,
+            )
+        } else {
+            let u = s.private_uma()?;
+            let b = u.counter.r64(0)?;
+            (
+                b,
+                b.checked_add(1).ok_or(EOVERFLOW)?,
+                u.descriptor.va,
+                u.counter.va,
+                u.pool_state.gva.ok_or(EINVAL)?,
+                u.page_list.gva.ok_or(EINVAL)?,
+                u.uma_slot,
+                u.seeds,
+            )
+        };
         let refs = ComputeRefs {
             notifier: g.notifier.va + notifier_page::COMPUTE_RECORD as u64,
             qinfo: g.qinfo.va,
@@ -3697,23 +3600,23 @@ impl Firmware {
             work_gva: s.work.lower_gva.ok_or(EINVAL)?,
             // Separate device-lifetime firmware-cached microsequence record for this unit index.
             seq: s.seq.va,
-            // Separate per-VM uncached UMA manager descriptor inside `s.uma_lease`.
-            descriptor_fw: s.descriptor.va,
+            // Separate per-VM uncached UMA manager descriptor inside `uma_lease`.
+            descriptor_fw,
             preempt_gva: s.preempt.gva.ok_or(EINVAL)?,
             its: s.its.va,
             stats_fw: self.init.compute_activity.va,
             auxiliary_fw: s.aux.va,
             auxiliary_gva: s.aux.gva.ok_or(EINVAL)?,
             context_store_gva: s.context_store.gva.ok_or(EINVAL)?,
-            counter_fw: s.counter.va,
-            pool_state_gva: s.pool_state.gva.ok_or(EINVAL)?,
-            page_list_gva: s.page_list.gva.ok_or(EINVAL)?,
+            counter_fw,
+            pool_state_gva,
+            page_list_gva,
             usc_base: job.queue.usc_base,
             record_fw: g.notifier.va + notifier_page::COMPUTE_RECORD as u64,
             binding_generation: generation,
-            // Each unit owns its UMA slot: the firmware starts a queued command while the
-            // one before it still runs, and two owners of one slot then corrupt each other.
-            uma_slot: engine_ids::COMPUTE_UMA_SLOT + index as u32,
+            // Non-SCS units share one hardware UMA slot per VM (serialized across VMs by
+            // `compute_uma_conflict`); SCS units retain per-unit slots.
+            uma_slot,
             event: work::compute::EVENTS[pipe],
             // Preserve the already qualified packet bytes while expressing the native
             // fields separately. This compatibility identifier is not proof of native
@@ -3724,7 +3627,7 @@ impl Firmware {
             target_stamp: target,
             submitted,
         };
-        let rt = compute_rt(&cmd.ray, s.seeds);
+        let rt = compute_rt(&cmd.ray, seeds);
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let w = image(&mut scratch.cw)?;
         let q = image(&mut scratch.cq)?;
@@ -3748,17 +3651,33 @@ impl Firmware {
         let full_work = self.slots.compute_needs_full_work(index) || before == 0;
         if full_work {
             if before != 0 {
-                // Slots::claim_compute proved a different fully retired unit displaced this
-                // descriptor in the same hardware slot. Validate the retained descriptor in place.
-                let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
-                s.descriptor.read(0, &mut descriptor)?;
-                if encode::validate_compute_descriptor(&refs, &descriptor, before).is_err() {
-                    // This is retained allocator identity/completion corruption, not a client
-                    // refusal. Keep the unit and its previous VM lease mapped forever; cancelling
-                    // preparation would make the corrupt descriptor available to another job.
-                    self.slots.quarantine(&mut f.claims);
-                    self.sync_quarantine_hints();
-                    return Err(EIO);
+                if let Some(shared) = resources.shared_compute_uma() {
+                    // Validate the VM-shared UMA descriptor at idle boundaries (when no other
+                    // flight of this VM is mutating `COMPLETED`).
+                    if pf.uma_delta == 1 && before == shared.retired.load(Ordering::Acquire) {
+                        let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
+                        shared.descriptor.read(0, &mut descriptor)?;
+                        if encode::validate_shared_compute_descriptor(&refs, &descriptor, before)
+                            .is_err()
+                        {
+                            self.slots.quarantine(&mut f.claims);
+                            self.sync_quarantine_hints();
+                            return Err(EIO);
+                        }
+                    }
+                } else {
+                    // Slots::claim_compute proved a different fully retired unit displaced this
+                    // descriptor in the same hardware slot. Validate it in place.
+                    let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
+                    s.private_uma()?.descriptor.read(0, &mut descriptor)?;
+                    if encode::validate_compute_descriptor(&refs, &descriptor, before).is_err() {
+                        // Retained allocator identity/completion corruption, not a client refusal.
+                        // Keep the unit and its previous VM lease mapped forever; cancelling
+                        // preparation would make the corrupt descriptor available to another job.
+                        self.slots.quarantine(&mut f.claims);
+                        self.sync_quarantine_hints();
+                        return Err(EIO);
+                    }
                 }
             }
             s.work.write(0, &w[..work::compute::BODY_ACTIVE_END])?;
@@ -4004,7 +3923,6 @@ impl Firmware {
             (refs, false)
         };
         f.has_timestamps |= !cmd.timestamp_outputs.is_empty();
-        f.heavy_render |= cmd.is_heavy_ta();
         f.msaa |= cmd.is_multisampled();
         let p = resources.render_pass(k)?;
         let pass = p.refs();
@@ -4149,18 +4067,24 @@ impl Firmware {
             r.ring[0].w64(8 * pf.ta_head as usize, p.ta_fs_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
         }
+        let fs_ordered = fs_ring_orders_prev(cross_vm_prev, producer_initbm, init_buffer);
         if let Some(wait_fs) = plan.fs_render_wait {
-            let dep = encode::barrier(
-                r.fw_stamp[1].va,
-                wait_fs,
-                0x71,
-                target,
-                work::barrier::RENDER_WAIT_UUID,
-                render_bar,
-            );
-            p.fs_dep.write(0, &dep)?;
-            r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
-            pf.fs_head = (pf.fs_head + 1) % cap;
+            if fs_ordered {
+                pf.fs_order += 1;
+            } else {
+                let dep = encode::barrier(
+                    r.fw_stamp[1].va,
+                    wait_fs,
+                    0x71,
+                    target,
+                    work::barrier::RENDER_WAIT_UUID,
+                    render_bar,
+                );
+                p.fs_dep.write(0, &dep)?;
+                r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
+                pf.fs_head = (pf.fs_head + 1) % cap;
+                pf.fs_dep += 1;
+            }
         }
         if plan.early {
             self.engine.stats.early += 1;

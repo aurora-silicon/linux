@@ -1359,6 +1359,9 @@ pub(crate) struct Vm {
     private_bytes: Arc<AtomicU64>,
     /// [`UatQuirks::narrow_pool_window`].
     narrow_pool_window: bool,
+    /// The UAT this VM was created on, the same one [`VmInner`] holds. Kept here so that
+    /// [`Vm::mark_binding_published`] reaches it without the VM reservation.
+    uat_inner: Arc<UatInner>,
 }
 no_debug!(Vm);
 
@@ -2667,7 +2670,7 @@ impl Vm {
                 bind_sequence: bind_sequence.clone(),
                 epoch: mapping_epoch.is_some().then_some(0),
                 mm,
-                uat_inner,
+                uat_inner: uat_inner.clone(),
                 binding: binding.clone(),
                 id,
                 sparse_tiles: [None, None],
@@ -2697,6 +2700,7 @@ impl Vm {
             binding,
             private_bytes: Arc::new(AtomicU64::new(0), GFP_KERNEL)?,
             narrow_pool_window,
+            uat_inner,
         })
     }
 
@@ -3258,8 +3262,11 @@ impl Vm {
     }
 
     /// Spend the binding generation only for an incarnation exposed to firmware.
+    ///
+    /// G16 publishes jobs inside a `SignallingGuard` section, so this must not take the VM
+    /// reservation: a thread holding it may wait for a fence that this publication signals.
     pub(crate) fn mark_binding_published(&self) -> Result {
-        let uat = self.gpuvm.lock_inner().uat_inner.clone();
+        let uat = &self.uat_inner;
         let binding = self.binding.lock();
         let slot = binding.binding.as_ref().ok_or(EIO)?.slot() as usize + UAT_USER_CTX_START;
         let mut shared = uat.lock();
@@ -3962,21 +3969,21 @@ impl Uat {
 
     /// Binds a `Vm` to a slot, preferring the last used one.
     pub(crate) fn bind(&self, vm: &Vm) -> Result<VmBind> {
-        // T8152 uses the module-1134 M5 execution-context leases (`mmu::t8152`); the slot
-        // allocator would claim contexts the leases own.
-        if self.inner.firmware.is_no_peer() {
-            return Err(ENOTSUPP);
-        }
         self.bind_inner(vm, true)
     }
 
     /// Binds a VM without waiting for another slot owner to retire.
-    #[cfg(CONFIG_DRM_ASAHI_G15)]
+    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G14_V27_2))]
     pub(crate) fn try_bind(&self, vm: &Vm) -> Result<VmBind> {
         self.bind_inner(vm, false)
     }
 
     fn bind_inner(&self, vm: &Vm, wait: bool) -> Result<VmBind> {
+        // T8152 uses the module-1134 M5 execution-context leases (`mmu::t8152`); the slot
+        // allocator would claim contexts the leases own.
+        if self.inner.firmware.is_no_peer() {
+            return Err(ENOTSUPP);
+        }
         self.inner.check_m4()?;
         let mut binding = vm.binding.lock();
         self.inner.check_m4()?;

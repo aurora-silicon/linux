@@ -635,8 +635,14 @@ static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 	if (!ret)
 		ret = t8152_aux_read_edid(disp, atc->aux, buf, size);
 	atc_route_stop(disp, atc);
-	if (was_started)
+	if (was_started) {
 		atc_route_start(disp, atc);
+		/*
+		 * Switching the crossbar to AUX0 interrupted the live main
+		 * link: ask the firmware to retrain it on the next link check.
+		 */
+		WRITE_ONCE(disp->port[0].needs_retrain, true);
+	}
 out:
 	mutex_unlock(&atc_aux_lock);
 	return ret;

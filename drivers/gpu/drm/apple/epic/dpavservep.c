@@ -3,6 +3,7 @@
 
 #include "dpavservep.h"
 #include "dpavserv-edid.h"
+#include "dpavserv-ddc.h"
 
 #define EDID_EXT_BLOCK_COUNT_OFFSET 0x7E
 
@@ -10,7 +11,9 @@
 #include <kunit/static_stub.h>
 
 #include <linux/completion.h>
+#include <linux/cleanup.h>
 #include <linux/device.h>
+#include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
@@ -43,7 +46,8 @@ static bool dcpavserv_hdr_class(const char *class)
 		 !strcmp(class, "DCPDPService") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
-		 !strcmp(class, "AppleDCPMCDP2900"));
+		 !strcmp(class, "AppleDCPMCDP2900") ||
+		 !strcmp(class, "AppleDCPPS186"));
 }
 
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,
@@ -58,22 +62,34 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 		return unit == 0;
 	if (!class || !service->channel || service->channel > U16_MAX)
 		return false;
+	/*
+	 * Firmware 27 on the 14" and 16" MacBook Pro's external processor
+	 * (T6050 dcpext0) names its HDMI port's DCPAV service after the PS190
+	 * DP-to-HDMI converter and announces it here with EPICUnit 0 on a
+	 * dynamic interface-id, as macOS 27.2 binds it.
+	 */
+	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
+	    !strcmp(class, "AppleDCPPS190"))
+		return unit == 0;
 	/* H17P's lower-case interface-id is dynamic, not a physical-port unit. */
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
 		return (!strcmp(class, "AppleDCPDP2HDMI") ||
 			!strcmp(class, "DCPDP13Service")) && unit == service->channel;
 	/*
-	 * Firmware 27 names an MCDP29xx DP-to-HDMI converter's AV service after
-	 * its part (the M2 Mac mini's HDMI port, USB-C to HDMI adapters) and
-	 * announces it on the classic DPAV endpoint with EPICUnit 0; its
-	 * interface-id (the channel) is dynamic across reconnects. The M3 and
-	 * M4 Airs' external processors announce the generic DCPDP13Service
-	 * there the same way.
+	 * Firmware 27 names DP-to-HDMI converter AV services after their part
+	 * (MCDP29xx on M2 Mac mini HDMI and USB-C adapters, PS186 on USB-C to
+	 * HDMI docks) and announces them on the classic DPAV endpoint with
+	 * EPICUnit 0; the interface-id (the channel) is dynamic across
+	 * reconnects. External display processors announce the generic
+	 * DCPDP13Service (M3/M4 Air) and DCPDPService (M1 dcpext) there the
+	 * same way.
 	 */
 	return service->ep->endpoint == DPAVSERV_ENDPOINT && unit == 0 &&
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
-		 !strcmp(class, "DCPDP13Service"));
+		 !strcmp(class, "AppleDCPPS186") ||
+		 !strcmp(class, "DCPDP13Service") ||
+		 !strcmp(class, "DCPDPService"));
 }
 
 static bool dcpavserv_admission_current(struct apple_dcp *dcp, u64 generation)
@@ -785,6 +801,66 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 	return edid;
 }
 
+/*
+ * One I2C transfer on the sink's DDC bus (dpavserv-ddc.h).  Only through an
+ * instance that is live and, on the 14.7 external processor, already opened
+ * by the EDID read: a DDC transfer never opens one itself.
+ */
+int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
+		  u8 *data, size_t len)
+{
+	struct apple_epic_service *service = NULL;
+	u8 *msg __free(kfree) = kzalloc(DCPAV_I2C_MSG_MAX, GFP_KERNEL);
+	u8 *reply __free(kfree) = kzalloc(DCPAV_I2C_MSG_MAX, GFP_KERNEL);
+	size_t received = 0;
+	u32 retcode = 0;
+	u64 epoch;
+	int size, transport, ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcpavserv_i2c, dcp, read, chip, offset, data, len);
+
+	if (!msg || !reply)
+		return -ENOMEM;
+	size = dcpav_i2c_message(msg, read, chip, offset, data, len);
+	if (size < 0)
+		return size;
+	if (READ_ONCE(dcp->crashed))
+		return -ENODEV;
+
+	scoped_guard(mutex, &dcp->dcpavserv.lock) {
+		epoch = dcp->dcpavserv.epoch;
+		if (!dcpavserv_edid_service_current(dcp, epoch))
+			return -ENODEV;
+		if (dcp_is_v14_7_external(dcp) &&
+		    (dcp->dcpavserv.terminated_epoch == epoch ||
+		     dcp->dcpavserv.opened_epoch != epoch))
+			return -EAGAIN;
+		service = afk_service_get(dcp->dcpavserv.service);
+	}
+	if (!service)
+		return -ENODEV;
+
+	if (service->ep->wire_v2)
+		transport = afk_send_command_len(service, EPIC_SUBTYPE_STD_SERVICE,
+						 msg, size, reply, size, &retcode,
+						 &received);
+	else
+		transport = afk_send_command_with_reply_len(service,
+							    EPIC_SUBTYPE_STD_SERVICE,
+							    msg, size, reply, size,
+							    &retcode, &received);
+	ret = dcpav_i2c_result(transport, retcode, reply, received, read, data, len);
+
+	scoped_guard(mutex, &dcp->dcpavserv.lock) {
+		/* An answer from a retired instance is no answer of this sink. */
+		if (!ret && (dcp->dcpavserv.service != service ||
+			     !dcpavserv_edid_service_current(dcp, epoch)))
+			ret = -ENODEV;
+	}
+	afk_service_put(service);
+	return ret;
+}
+
 static const struct apple_epic_service_ops dpavservep_ops[] = {
 	{
 		.name = "dcpav-service-epic",
@@ -814,9 +890,10 @@ int dpavservep_init(struct apple_dcp *dcp)
 
 	init_completion(&dcp->dcpavserv.enable_completion);
 
-	ep = afk_init(dcp, dcp->hw.iomfb_method_profile ==
-		      DCP_IOMFB_METHODS_H17P_EXTERNAL ?
-		      DPAVSERV_ENDPOINT_V2 : DPAVSERV_ENDPOINT, dpavservep_ops);
+	ep = afk_init(dcp, dcp->hw.dpavserv_endpoint ?:
+		      (dcp->hw.iomfb_method_profile ==
+		       DCP_IOMFB_METHODS_H17P_EXTERNAL ?
+		       DPAVSERV_ENDPOINT_V2 : DPAVSERV_ENDPOINT), dpavservep_ops);
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
 	/* External H17P uses AFKV2 service calls with host-owned OOB buffers. */
@@ -856,4 +933,5 @@ int dpavservep_init(struct apple_dcp *dcp)
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 #include "dpavservep-v14-test.c"
 #include "dpavservep-identity-test.c"
+#include "dpavserv-ddc-test.c"
 #endif
