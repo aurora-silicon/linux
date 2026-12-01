@@ -436,7 +436,7 @@ static int cd321x_reset_inherited_connection(struct tps6598x *t,u32 *s) { (void)
 static bool __attribute__((unused)) tipd_boot_power_kept(struct tps6598x *t) { (void)t;return false; }
 static int __attribute__((unused)) tipd_boot_power_on(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
 """
-    helpers += '\n#define of_machine_is_compatible(name) (!strcmp((name), \"apple,t8140\"))\n#define BIT_ULL(n) (1ULL << (n))\n#define SN201202X_INT_DP_SID_UPDATE BIT_ULL(37)\n'
+    helpers += '\n#define BIT_ULL(n) (1ULL << (n))\n#define SN201202X_INT_DP_SID_UPDATE BIT_ULL(37)\n'
     helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'static u64 cd321x_irq_mask(') + '\n'
     unit += helpers + block(core, 'int tipd_init(') + r"""
 static void probe_initial(struct cd321x *c) {

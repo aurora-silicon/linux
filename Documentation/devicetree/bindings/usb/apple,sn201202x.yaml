@@ -103,6 +103,15 @@ properties:
       This controller serves the USB controller's root port, and watches its
       USB2 lines for a remote wakeup during a firmware-driven system sleep.
 
+  apple,no-dp-sid-update:
+    type: boolean
+    description:
+      Take the HPD level of a DisplayPort partner from the controller's data
+      status alone, not from the DP status updates the partner sends (the
+      DP_SID_UPDATE event and its status). The external display pipe behind
+      the port is kept across a hot plug, as on the J700, and does not retrain
+      on an HPD change replayed from those updates.
+
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
 
