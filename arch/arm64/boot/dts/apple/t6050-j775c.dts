@@ -3205,7 +3205,8 @@
 				#reset-cells = <0x00>;
 				label = "fab2-soc";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1a0}>;
-				status = "disabled";
+				apple,always-on;
+				status = "okay";
 			};
 
 			power-controller@1c0 {
@@ -3260,7 +3261,7 @@
 				#reset-cells = <0x00>;
 				label = "venc1-sys";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1b8}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@1f8 {
@@ -3359,7 +3360,7 @@
 				#reset-cells = <0x00>;
 				label = "venc1-dma";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1f0}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8030 {
@@ -3370,7 +3371,7 @@
 				#reset-cells = <0x00>;
 				label = "venc1-pipe4";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8028}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8038 {
@@ -3381,7 +3382,7 @@
 				#reset-cells = <0x00>;
 				label = "venc1-pipe5";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8028}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8040 {
@@ -3392,7 +3393,7 @@
 				#reset-cells = <0x00>;
 				label = "venc1-me0";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8028}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8048 {
@@ -3403,7 +3404,7 @@
 				#reset-cells = <0x00>;
 				label = "venc1-me1";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8040}>;
-				status = "disabled";
+				status = "okay";
 			};
 		};
 
@@ -5376,7 +5377,9 @@
 			             <0x00 0x00 0xaec 0x04>,
 			             <0x00 0x00 0xaeb 0x04>;
 			iommus = <&{/soc/iommu@23a30a0000} 0x00>,
-			         <&{/soc/iommu@23a3080000} 0x00>;
+			         <&{/soc/iommu@23a30a0000} 0x0c>,
+			         <&{/soc/iommu@23a3080000} 0x00>,
+			         <&{/soc/iommu@23a3080000} 0x0c>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@8028}>,
 			                <&{/soc/power-management@2380600000/power-controller@8030}>,
 			                <&{/soc/power-management@2380600000/power-controller@8038}>,
@@ -5384,25 +5387,32 @@
 			                <&{/soc/power-management@2380600000/power-controller@8048}>;
 			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
 			clocks = <&{/soc/clock-controller@280600000} 0x1f8>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		iommu@23a30a0000 {
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0x23 0xa30a0000 0x00 0xc000 0x23 0xa30b0000 0x00 0x4000>;
+			reg = <0x23 0xa30a0000 0x00 0xc000>,
+			      <0x23 0xa30b0000 0x00 0x4000>;
+			/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+			reg-names = "dart", "dapf";
 			interrupts = <0x00 0x00 0x988 0x04>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@1f0}>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+			status = "okay";
 		};
 
 		iommu@23a3080000 {
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0x23 0xa3080000 0x00 0xc000 0x23 0xa3094000 0x00 0x4000>;
+			reg = <0x23 0xa3080000 0x00 0xc000>,
+			      <0x23 0xa3094000 0x00 0x4000>;
+			reg-names = "dart", "auxiliary";
 			interrupts = <0x00 0x00 0x988 0x04>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@1f0}>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+			status = "okay";
 		};
 
 		prores@48d000000 {
