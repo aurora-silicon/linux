@@ -1287,7 +1287,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext;
+    bool s2r,s2r_ext,external_processor;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -1646,7 +1646,11 @@ static bool of_device_is_compatible(struct device_node *n, const char *s)
     return n->external && (!strcmp(s, "apple,t8140-dcpext") || !strcmp(s, "apple,dcpext"));
 }
 static bool of_property_present(struct device_node *n, const char *s)
-{ assert(!strcmp(s, "phys")); return n->phys; }
+{
+    if (!strcmp(s, "hdmi-hpd-gpios"))
+        return false; /* No pipeline here has a fixed HDMI output. */
+    assert(!strcmp(s, "phys")); return n->phys;
+}
 #define for_each_matching_node(np, table) \
     for (unsigned int node_i = 0; node_i < 2 && ((np) = &nodes[node_i]); node_i++)
 #define for_each_endpoint_of_node(np, endpoint) \

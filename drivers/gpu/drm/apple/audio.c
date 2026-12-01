@@ -404,9 +404,10 @@ static int dcpaud_init_dma(struct dcp_audio *dcpaud)
 	}
 	dcpaud->chan = chan;
 
-	snd_pcm_set_managed_buffer(dcpaud->substream, SNDRV_DMA_TYPE_DEV_IRAM,
-				   dcpaud->chan->device->dev, 1024 * 1024,
-				   SIZE_MAX);
+	if (!dcpaud->substream->dma_buffer.dev.dev)
+		snd_pcm_set_managed_buffer(dcpaud->substream, SNDRV_DMA_TYPE_DEV_IRAM,
+					   dcpaud->chan->device->dev, 1024 * 1024,
+					   SIZE_MAX);
 
 silence:
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -417,6 +418,50 @@ silence:
 						     &dcpaud->silence_addr, GFP_KERNEL);
 #endif
 	return 0;
+}
+
+static void dcpaud_release_dma_locked(struct dcp_audio *dcpaud)
+{
+	struct dma_chan *chan;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	void *silence = NULL;
+	dma_addr_t silence_addr = 0;
+
+	lockdep_assert_held(&dcpaud->link_lock);
+	if (dcpaud->silence_running || dcpaud->idle_set ||
+	    dcpaud->link_prepared || dcpaud->link_started ||
+	    READ_ONCE(dcpaud->stream_dma))
+		return;
+#endif
+
+	mutex_lock(&dcpaud->data_lock);
+	chan = dcpaud->chan;
+	if (!chan) {
+		mutex_unlock(&dcpaud->data_lock);
+		return;
+	}
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	silence = dcpaud->silence;
+	silence_addr = dcpaud->silence_addr;
+	dcpaud->silence = NULL;
+#endif
+	dcpaud->chan = NULL;
+	mutex_unlock(&dcpaud->data_lock);
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	if (silence)
+		dma_free_coherent(chan->device->dev, DCPAUD_SILENCE_BYTES,
+				  silence, silence_addr);
+#endif
+	dma_release_channel(chan);
+}
+
+static void dcpaud_release_dma(struct dcp_audio *dcpaud)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	guard(mutex)(&dcpaud->link_lock);
+#endif
+	dcpaud_release_dma_locked(dcpaud);
 }
 
 static int dcp_pcm_open(struct snd_pcm_substream *substream)
@@ -490,7 +535,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto refine;
 	}
 	if (ret < 0)
-		return ret;
+		goto err_release_dma;
 
 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_FORMAT,
 			    dcpaud_rule_format, dcpaud,
@@ -515,7 +560,7 @@ refine:
 	ret = snd_dmaengine_pcm_refine_runtime_hwparams(substream, &dma_data,
 							&hw, dcpaud->chan);
 	if (ret)
-		return ret;
+		goto err_release_dma;
 	/*
 	 * A system sleep ends the stream's link and DMA (dcpaud_sleep_quiesce()):
 	 * a suspended stream is prepared again, it cannot resume where it was.
@@ -523,17 +568,30 @@ refine:
 	hw.info &= ~SNDRV_PCM_INFO_RESUME;
 	substream->runtime->hw = hw;
 
-	return snd_dmaengine_pcm_open(substream, dcpaud->chan);
+	ret = snd_dmaengine_pcm_open(substream, dcpaud->chan);
+	if (ret)
+		goto err_release_dma;
+	return 0;
+
+err_release_dma:
+	dcpaud_release_dma(dcpaud);
+	return ret;
 }
 
 static int dcp_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	int ret;
+
 	dcpaud->selected_chmap.channels = 0;
 	dcpaud->open_unplugged = false;
 	WRITE_ONCE(dcpaud->kept, false);
 
-	return snd_dmaengine_pcm_close(substream);
+	ret = snd_dmaengine_pcm_close(substream);
+	if (!dcpaud_native_link(dcpaud))
+		dcpaud_release_dma(dcpaud);
+
+	return ret;
 }
 
 static int dcpaud_connection_up(struct dcp_audio *dcpaud)
@@ -1106,6 +1164,8 @@ static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
 	scoped_guard(mutex, &dcpaud->link_lock) {
 		dcpaud_drop_stale(dcpaud);
 		held = dcpaud->silence_running;
+		if (!held)
+			dcpaud_release_dma_locked(dcpaud);
 	}
 	if (!held)
 		dcp_audiosrv_close(dcpaud->dcp_dev);
@@ -1367,28 +1427,38 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
-	int ret;
+	int ret = 0;
 
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {
-		guard(mutex)(&dcpaud->link_lock);
-		WRITE_ONCE(dcpaud->dma_cleared, false);
-		/*
-		 * The silence set first, the channel hands over to it in
-		 * descriptor order when the stream's DMA ends; synchronize
-		 * returns once the stream's issued periods have played.
-		 */
-		if (dcpaud->silence_running || !dcpaud->link_started ||
-		    !dcp_audiosrv_link_live(dcpaud->dcp_dev) || dcpaud_silence_start(dcpaud)) {
-			dmaengine_terminate_async(dcpaud->chan);
-			dmaengine_synchronize(dcpaud->chan);
-			dcpaud_link_teardown(dcpaud);
-			pm_runtime_mark_last_busy(dcpaud->dev);
-			pm_runtime_put_autosuspend(dcpaud->dev);
-			return 0;
+		scoped_guard(mutex, &dcpaud->link_lock) {
+			WRITE_ONCE(dcpaud->dma_cleared, false);
+			/*
+			 * The silence set first, the channel hands over to it
+			 * in descriptor order when the stream's DMA ends;
+			 * synchronize returns once the stream's issued periods
+			 * have played. Bounded under the lock the display's
+			 * unplug takes.
+			 */
+			if (dcpaud->silence_running || !dcpaud->link_started ||
+			    !dcp_audiosrv_link_live(dcpaud->dcp_dev) ||
+			    dcpaud_silence_start(dcpaud)) {
+				dmaengine_terminate_async(dcpaud->chan);
+				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+				dcpaud_link_teardown(dcpaud);
+				pm_runtime_mark_last_busy(dcpaud->dev);
+				pm_runtime_put_autosuspend(dcpaud->dev);
+			} else {
+				dmaengine_terminate_async(dcpaud->chan);
+				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+			}
 		}
-		dmaengine_terminate_async(dcpaud->chan);
-		dmaengine_synchronize(dcpaud->chan);
+		/*
+		 * The buffer may be freed next: a stream's DMA the firmware has
+		 * not stopped yet is waited for here, without the link lock.
+		 */
+		if (ret)
+			dmaengine_synchronize(dcpaud->chan);
 		return 0;
 	}
 
@@ -1540,10 +1610,6 @@ void dcpaud_before_modeset(struct platform_device *pdev)
 			return;
 	}
 
-	scoped_guard(mutex, &dcpaud->substream->pcm->open_mutex)
-		ret = dcpaud_init_dma(dcpaud);
-	if (ret)
-		goto out;
 	ret = dcp_audiosrv_open(dcpaud->dcp_dev);
 	if (ret)
 		goto out;
@@ -1552,23 +1618,35 @@ void dcpaud_before_modeset(struct platform_device *pdev)
 		ret = dcpaud_read_remote_info(dcpaud);
 	held = false;
 	if (!ret) {
+		guard(mutex)(&dcpaud->substream->pcm->open_mutex);
 		guard(mutex)(&dcpaud->link_lock);
 		if (dcpaud_link_busy_locked(dcpaud)) {
 			ret = -EBUSY;
 		} else {
-			scoped_guard(mutex, &dcpaud->data_lock)
-				ret = dcpaud->connected && dcpaud->connection_cookie == cookie ?
-					dcpaud_select_default_cookie(dcpaud) : -ENODEV;
+			scoped_guard(mutex, &dcpaud->data_lock) {
+				ret = dcpaud_init_dma(dcpaud);
+				if (!ret)
+					ret = dcpaud->connected &&
+					      dcpaud->connection_cookie == cookie ?
+						dcpaud_select_default_cookie(dcpaud) : -ENODEV;
+			}
 			if (ret > 0)
 				ret = dcpaud_hold_link_locked(dcpaud);
 			else if (!ret)
 				ret = -ENOENT;
 			held = !ret;
+			if (!held && !dcpaud->substream->ref_count)
+				dcpaud_release_dma_locked(dcpaud);
 		}
 	}
 	/* A held link keeps its service open, as one a stream left. */
-	if (!held)
+	if (!held) {
+		scoped_guard(mutex, &dcpaud->substream->pcm->open_mutex) {
+			if (!dcpaud->substream->ref_count)
+				dcpaud_release_dma(dcpaud);
+		}
 		dcp_audiosrv_close(dcpaud->dcp_dev);
+	}
 out:
 	if (ret && ret != -EBUSY)
 		dev_dbg(dcpaud->dev, "no link held before the mode set: %d\n", ret);
@@ -1602,8 +1680,13 @@ void dcpaud_release_link(struct platform_device *pdev, const u64 *gen)
 	/* A stopped stream still playing its cleared buffer: sync_stop finishes it. */
 	if (dcpaud->chan && READ_ONCE(dcpaud->dma_cleared))
 		dmaengine_terminate_async(dcpaud->chan);
+	/*
+	 * Bounded: this runs under the link lock, from the display's unplug and
+	 * the sleep, and frees no buffer. A DMA the firmware did not stop stays
+	 * with the channel, and the stream's sync_stop waits for it.
+	 */
 	if (dcpaud->chan)
-		dmaengine_synchronize(dcpaud->chan);
+		apple_sio_synchronize_bounded(dcpaud->chan);
 	dcpaud_link_teardown(dcpaud);
 }
 

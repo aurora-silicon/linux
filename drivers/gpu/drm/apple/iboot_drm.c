@@ -44,14 +44,6 @@
 #include "iomfb_iboot.h"
 #include "t8152_display.h"
 
-/*
- * Swap between the scanout buffers per frame. Off: frames are copied into
- * the buffer on screen, which tears during motion.
- */
-static bool buffered = true;
-module_param_named(iboot_buffered, buffered, bool, 0444);
-MODULE_PARM_DESC(iboot_buffered, "iBoot interface displays: copy each frame into a scanout buffer that is not on screen (default: on)");
-
 DEFINE_DRM_GEM_DMA_FOPS(dcp_iboot_fops);
 
 /*
@@ -624,10 +616,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	if (!iboot_scanning_locked(ib))
 		goto out;
 	period = iboot_period_ns(ib);
-	if (!READ_ONCE(buffered)) {
-		/* Into the buffer on screen (tears during motion). */
-		back = ib->front;
-	} else if (ib->pending >= 0) {
+	if (ib->pending >= 0) {
 		back = ib->pending;
 	} else {
 		/* The other buffer that left the screen first. */
