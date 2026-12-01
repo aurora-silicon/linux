@@ -2946,7 +2946,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	 * does not use H17G's single-pipe methods, so stop an active pair
 	 * before applying the guard for the single-pipe path below.
 	 */
-	ret = dcp_peer_stop_v27(dcp);
+	ret = dcp_peer_stop_wait_v27(dcp, 1000);
 	if (ret < 0) {
 		dev_err(dcp->dev, "paired power-off failed: %d\n", ret);
 		return;
@@ -3616,6 +3616,8 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		}
 		return;
 	}
+	/* A rejected swap above keeps the previous frame's notch geometry. */
+	dcp_notch_scanned_out(dcp, READ_ONCE(dcp->notch_swap_y));
 	if (dcp_is_ext26(dcp) && dcp->ext26_early_complete && dcp->ext26_early_id == swap_id) {
 		u64 received = dcp->ext26_rx_ns;
 
@@ -4704,7 +4706,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		notch_y = dcp_notch_offset(&crtc_state->mode,
 					   READ_ONCE(dcp->notch_panel_rows),
 					   dcp->notch_rows);
-		WRITE_ONCE(dcp->notch_scanout_y, notch_y);
+		/* Published once the firmware takes the swap (dcp_swapped()). */
+		WRITE_ONCE(dcp->notch_swap_y, notch_y);
 		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
 		req->surf_iova[l] = apple_state->iova;
@@ -4713,15 +4716,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.surface_id = 0;
 #endif
 
-		/* Internal panels: tag untagged RGB with the panel's own
-		 * primaries (P3-D65, as its EDID reports), so the firmware
-		 * shows the compositor's values unconverted. External
+		/* Internal panels: see dcp_panel_sdr_colorspace(). External
 		 * displays keep the unspecified tag; user space reads their
 		 * colorimetry from the EDID.
 		 */
-		if (dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
-		    req->surf[l].base.colorspace == DCP_COLORSPACE_UNSPECIFIED)
-			req->surf[l].base.colorspace = DCP_COLORSPACE_P3_D65;
+		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
+			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
+			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
+			new_state->fb->format->is_yuv,
+			req->surf[l].base.colorspace);
 
 		/*
 		 * On an HDR output the compositor has already encoded RGB

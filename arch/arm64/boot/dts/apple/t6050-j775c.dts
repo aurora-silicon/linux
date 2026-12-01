@@ -3216,7 +3216,7 @@
 				#reset-cells = <0x00>;
 				label = "venc0-sys";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1a8}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@1c8 {
@@ -3304,7 +3304,7 @@
 				#reset-cells = <0x00>;
 				label = "venc0-dma";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1c0}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8008 {
@@ -3315,7 +3315,7 @@
 				#reset-cells = <0x00>;
 				label = "venc0-pipe4";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8000}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8010 {
@@ -3326,7 +3326,7 @@
 				#reset-cells = <0x00>;
 				label = "venc0-pipe5";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8000}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8018 {
@@ -3337,7 +3337,7 @@
 				#reset-cells = <0x00>;
 				label = "venc0-me0";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8000}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8020 {
@@ -3348,7 +3348,7 @@
 				#reset-cells = <0x00>;
 				label = "venc0-me1";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@8018}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8028 {
@@ -5336,25 +5336,32 @@
 			                <&{/soc/power-management@2380600000/power-controller@8020}>;
 			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
 			clocks = <&{/soc/clock-controller@280600000} 0x1f7>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		iommu@22830a0000 {
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0x22 0x830a0000 0x00 0xc000 0x22 0x830b0000 0x00 0x4000>;
+			reg = <0x22 0x830a0000 0x00 0xc000>,
+			      <0x22 0x830b0000 0x00 0x4000>;
+			/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+			reg-names = "dart", "dapf";
 			interrupts = <0x00 0x00 0x980 0x04>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@1c0}>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+			status = "okay";
 		};
 
 		iommu@2283080000 {
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0x22 0x83080000 0x00 0xc000 0x22 0x83094000 0x00 0x4000>;
+			reg = <0x22 0x83080000 0x00 0xc000>,
+			      <0x22 0x83094000 0x00 0x4000>;
+			reg-names = "dart", "auxiliary";
 			interrupts = <0x00 0x00 0x980 0x04>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@1c0}>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+			status = "okay";
 		};
 
 		video-encoder@23a3100000 {

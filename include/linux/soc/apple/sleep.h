@@ -16,17 +16,16 @@ struct device;
 struct resource;
 
 /*
- * A T6050 machine whose device tree describes the firmware-driven sleep. What a
- * driver does for that sleep follows the description, not a list of boards.
- * With @prop: the description also has that property.
+ * A device tree that describes the T6050 firmware-driven sleep: an available
+ * "apple,t6050-sleep" node. What a driver does for that sleep follows the
+ * description, not a list of boards or SoCs. With @prop: the description also
+ * has that property.
  */
 static inline bool apple_t6050_sleep_property(const char *prop)
 {
 	struct device_node *np;
 	bool ret;
 
-	if (!of_machine_is_compatible("apple,t6050"))
-		return false;
 	np = of_find_compatible_node(NULL, NULL, "apple,t6050-sleep");
 	ret = np && of_device_is_available(np) && (!prop || of_property_read_bool(np, prop));
 	of_node_put(np);
@@ -105,6 +104,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 void apple_sleep_set_commit_stops_coprocs(bool enable);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
+bool apple_sleep_enclave_registered(void);
 int apple_sleep_coprocs_stop_all(void);
 bool apple_sleep_coprocs_ans_stopped(void);
 
@@ -190,6 +190,12 @@ void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb);
 void apple_sleep_usb_slp_ddr(bool up);
 
 /*
+ * A coprocessor that stays live through a sleep with retained DRAM buffers
+ * votes to keep DRAM powered across sleep on SoCs whose sleep engine drops it.
+ */
+void apple_sleep_coproc_slp_ddr(bool up);
+
+/*
  * A Type-C port in use asks for its always-on USB domain to stay up through the next sleep,
  * and takes the request back after it. Returns whether the domain will be kept.
  */
@@ -271,6 +277,18 @@ void apple_sleep_debug_link_cut_wake(void);
 
 /* The radio's host has its port back after a real sleep, so the next commit may stop it. */
 void apple_sleep_radio_port_up(void);
+
+/* T6050: whether the sleep driver can take the radio port down for a runtime recycle. */
+bool apple_sleep_radio_port_ready(void);
+
+/*
+ * A PCIe host owns its APCIe ports across real sleep (re-clocking and retraining them itself),
+ * so apple-sleep skips its fallback unowned-port clocking on wake.
+ */
+void apple_sleep_apcie_ports_owned(bool owned);
+
+/* One APCIe port's host has that port back after a real sleep, so the next commit may stop it. */
+void apple_sleep_apcie_port_up(unsigned int idx);
 
 /*
  * T6050: from the radio host's noirq suspend, with its DART saved and gated: the port's link
@@ -404,6 +422,11 @@ static inline int apple_sleep_enclave_stop_all(void)
 	return 0;
 }
 
+static inline bool apple_sleep_enclave_registered(void)
+{
+	return false;
+}
+
 static inline int apple_sleep_coprocs_stop_all(void)
 {
 	return 0;
@@ -444,6 +467,10 @@ static inline void apple_sleep_usb_asleep_notifier_unregister(struct notifier_bl
 }
 
 static inline void apple_sleep_usb_slp_ddr(bool up)
+{
+}
+
+static inline void apple_sleep_coproc_slp_ddr(bool up)
 {
 }
 
@@ -528,6 +555,19 @@ static inline void apple_sleep_debug_link_cut_wake(void)
 
 static inline void apple_sleep_radio_port_up(void)
 {
+}
+
+static inline void apple_sleep_apcie_ports_owned(bool owned)
+{
+}
+
+static inline void apple_sleep_apcie_port_up(unsigned int idx)
+{
+}
+
+static inline bool apple_sleep_radio_port_ready(void)
+{
+	return false;
 }
 
 static inline int apple_sleep_radio_port_down(void)

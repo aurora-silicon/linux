@@ -34,7 +34,9 @@ export KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-$(git -C "$S" log -1 --f
 REVISION=${KBUILD_BUILD_VERSION:-$(git -C "$S" log -1 --format=%ct HEAD)}
 export KBUILD_BUILD_VERSION=$REVISION
 
-mk() { make -C "$S" O="$O" LOCALVERSION="$LV" -j"$JOBS" "$@"; }
+make_compiler=()
+if [[ -n "${KBUILD_CC:-}" ]]; then make_compiler=("CC=$KBUILD_CC"); fi
+mk() { make -C "$S" O="$O" LOCALVERSION="$LV" -j"$JOBS" "${make_compiler[@]}" "$@"; }
 
 mkdir -p "$O" "$D"
 rm -f "$O/.config"

@@ -165,7 +165,7 @@ def held_fixture():
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
         'fn claim_sibling(', 'fn can_reassign_unused_spare(', 'fn reassign_unused_spare(',
-        'fn cancel_empty_slot(', 'fn can_pick(', 'fn can_pick_for(',
+        'fn release_unused_sibling(', 'fn cancel_empty_slot(', 'fn can_pick(', 'fn can_pick_for(',
         'fn wide(', 'fn mark_wide(', 'fn can_pick_render(', 'fn can_pick_render_for(',
         'fn pick(', 'fn pick_for(', 'fn usable(', 'fn join(', 'fn join_for(',
         'fn release(', 'fn set_held(', 'fn retained(', 'fn used('])
@@ -283,8 +283,17 @@ fn own_owner() {
     state.refs[12] = 1;
     assert!(!state.cancel_empty_slot(12, 7), "a held slot is not given back as unowned");
     state.refs[12] = 0;
+    // Detaching an idle installed sibling keeps owners[13] == 7 and sets released/detached
+    // for QID reuse, without marking the live owner closed.
+    let _ = state.set_held(12, false);
+    assert!(state.release_unused_sibling(13, Some(7), true), "an idle sibling detaches when the owner keeps another usable pair");
+    assert!(!state.owner_released(7), "a detached sibling must not mark its live owner released");
+    assert_eq!(state.acquire(7, 1), Some(12), "the live owner keeps using its remaining pair");
+    state.release(12);
+    state.set_held(12, true);
     // Once the owner closes, its held pair goes to no other owner.
     state.released |= bit(12) | bit(13);
+    state.detached &= !(bit(12) | bit(13));
     assert_eq!(state.acquire(8, 1), Some(13));
     assert_eq!(state.refusal(9), Err(ENOSPC));
     assert_eq!(state.acquire(9, 1), None, "a closed owner's held pair goes to no other owner");
@@ -338,8 +347,10 @@ HELD_MUTATIONS = {
     'no-held-wake': ('if cleared {\n            self.returned();', 'if false {\n            self.returned();'),
     'wake-on-every-clear': ('was && !held', '!held'),
     'no-held-stop': ('state.held = 0;', ''),
-    'released-owner-retakes': ('.any(|slot| self.owners[slot] == owner && self.released & (1u64 << slot) != 0)',
+    'released-owner-retakes': ('.any(|slot| self.owners[slot] == owner && closed & (1u64 << slot) != 0)',
                                '.any(|_| false)'),
+    'detached-sibling-cancels-owner': ('let closed = self.released & !self.detached;',
+                                       'let closed = self.released;'),
     'held-blocks-owner': ('&& (self.quarantined | self.kill_hold) & (1u64 << slot) == 0\n            && self.refs[slot] < cfg::RENDER_DEPTH',
                           '&& (self.quarantined | self.kill_hold | self.held) & (1u64 << slot) == 0\n            && self.refs[slot] < cfg::RENDER_DEPTH'),
 }
@@ -377,7 +388,7 @@ def release_fixture():
     at = pairs.index('const SIBLING_BACKLOG')
     backlog = pairs[at:pairs.index('\n}\n', pairs.index('fn sibling_backlog', at)) + 3]
     state = '\n'.join(item(source, name) for name in [
-        'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn refusal(', 'fn advance(',
+        'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn owner_released(', 'fn refusal(', 'fn advance(',
         'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn live_owners(', 'fn live_siblings(',
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
@@ -889,7 +900,9 @@ fn spare_detach_keeps_exit_kill_ownership() {
     let state = admission(&shared);
     assert_eq!(state.owners[2], old_owner);
     assert_ne!(state.released & bit(2), 0);
+    assert_ne!(state.detached & bit(2), 0);
     assert_eq!(state.published & bit(2), 0);
+    assert!(!state.owner_released(old_owner), "detaching an idle sibling must not mark its live owner released");
     with(&shared, |firmware| {
         {
             let mut state = firmware.queues.admission.state.lock();
@@ -905,6 +918,7 @@ fn spare_detach_keeps_exit_kill_ownership() {
                 && firmware.queues.render.qids_for_slot(*slot) & qids != 0)
             .fold(0u64, |acc, slot| acc | bit(usize::from(slot)));
         firmware.queues.admission.release_owner(old_owner);
+        assert!(firmware.queues.admission.state.lock().owner_released(old_owner));
         assert!(firmware.queues.admission.hold_render_slots_for_exit_kill(old_owner, hold, 0));
     });
 }
