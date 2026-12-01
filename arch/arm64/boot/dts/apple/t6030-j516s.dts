@@ -19,6 +19,10 @@
 	compatible = "apple,j516s", "apple,t6030", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Pro, Nov 2023)";
 
+	aliases {
+		sep = &sep;
+	};
+
 	chosen {
 		asahi,t6030-dispext = "1";
 	};
