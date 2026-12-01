@@ -61,6 +61,7 @@ struct cs42l84_private {
 	unsigned int remote_btn1_prev;
 	unsigned int remote_short_prev;
 	struct delayed_work remote_poll_work;
+	bool hp_adc_up_pending;
 	bool sleep_reset;
 };
 
@@ -248,10 +249,47 @@ static const struct snd_kcontrol_new cs42l84_dacb_mux_ctrl =
 static const struct snd_kcontrol_new cs42l84_sdout1_mux_ctrl =
 	SOC_DAPM_ENUM("SDOUT1 Select", cs42l84_sdout1_mux_enum);
 
+static void cs42l84_hp_adc_settle_event(struct cs42l84_private *cs42l84, int event)
+{
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		cs42l84->hp_adc_up_pending = true;
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		/*
+		 * Wait once for HP/ADC midrail supply stabilization before the
+		 * subsequent stream unmute starts the PLL and unmutes the DAC,
+		 * matching CS42L42_HP_ADC_EN_TIME_US.
+		 */
+		if (cs42l84->hp_adc_up_pending) {
+			usleep_range(CS42L84_HP_ADC_EN_TIME_US,
+				     CS42L84_HP_ADC_EN_TIME_US + 1000);
+			cs42l84->hp_adc_up_pending = false;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static int cs42l84_hp_adc_ev(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+
+	cs42l84_hp_adc_settle_event(cs42l84, event);
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 	/* Playback Path */
 	SND_SOC_DAPM_OUTPUT("HP"),
-	SND_SOC_DAPM_DAC("DAC", NULL, CS42L84_MSM_BLOCK_EN2, CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0),
+	SND_SOC_DAPM_DAC_E("DAC", NULL, CS42L84_MSM_BLOCK_EN2,
+			   CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0,
+			   cs42l84_hp_adc_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("DACA Select", SND_SOC_NOPM, 0, 0, &cs42l84_daca_mux_ctrl),
 	SND_SOC_DAPM_MUX("DACB Select", SND_SOC_NOPM, 0, 0, &cs42l84_dacb_mux_ctrl),
 	SND_SOC_DAPM_AIF_IN("SDIN1", NULL, 0, CS42L84_ASP_RX_EN, CS42L84_ASP_RX_EN_CH1_SHIFT, 0),
@@ -259,7 +297,10 @@ static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 
 	/* Capture Path */
 	SND_SOC_DAPM_INPUT("HS"),
-	SND_SOC_DAPM_ADC("ADC", NULL, CS42L84_MSM_BLOCK_EN2, CS42L84_MSM_BLOCK_EN2_ADC_SHIFT, 0),
+	SND_SOC_DAPM_ADC_E("ADC", NULL, CS42L84_MSM_BLOCK_EN2,
+			   CS42L84_MSM_BLOCK_EN2_ADC_SHIFT, 0,
+			   cs42l84_hp_adc_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("SDOUT1 Select", SND_SOC_NOPM, 0, 0, &cs42l84_sdout1_mux_ctrl),
 	SND_SOC_DAPM_AIF_OUT("SDOUT1", NULL, 0, CS42L84_ASP_TX_EN, CS42L84_ASP_TX_EN_CH1_SHIFT, 0),
 
@@ -319,7 +360,7 @@ static int cs42l84_component_probe(struct snd_soc_component *component)
 			CS42L84_ASP_CTL_TDM_MODE, 0);
 	snd_soc_component_update_bits(component, CS42L84_HP_VOL_CTL,
 			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS,
-			CS42L84_HP_VOL_CTL_ZERO_CROSS);
+			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS);
 
 	/* TDM settings */
 	snd_soc_component_update_bits(component, CS42L84_ASP_RX_CH1_CTL1,
@@ -648,10 +689,17 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	int ret;
 
 	if (mute) {
-		/* Mute the headphone */
-		if (stream == SNDRV_PCM_STREAM_PLAYBACK)
+		bool playback_active = (stream == SNDRV_PCM_STREAM_PLAYBACK) &&
+			(cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_PLAYBACK));
+
+		/* Mute the headphone and let the soft ramp settle while clocked */
+		if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			snd_soc_component_update_bits(component, CS42L84_DAC_CTL1,
 						      CS42L84_DAC_CTL1_UNMUTE, 0);
+			if (playback_active)
+				usleep_range(CS42L84_MUTE_RAMP_TIME_US,
+					     CS42L84_MUTE_RAMP_TIME_US + 5000);
+		}
 		cs42l84->stream_use &= ~(1 << stream);
 		if (!cs42l84->stream_use) {
 			/* Must disconnect PLL before stopping it */
@@ -1526,6 +1574,7 @@ static int cs42l84_resume(struct device *dev)
 	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
 			   CS42L84_DAC_CTL1_UNMUTE, 0);
 	cs42l84->stream_use = 0;
+	cs42l84->hp_adc_up_pending = false;
 
 	/* Out of reset, as in probe */
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 1);

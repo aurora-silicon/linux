@@ -81,6 +81,7 @@ struct iomfb_transaction {
 struct apple_dcp_typec_port;
 
 void dcp_swap_watchdog_arm(struct apple_dcp *dcp);
+void dcp_swap_watchdog_cancel(struct apple_dcp *dcp);
 void dcp_swap_watchdog_complete(struct apple_dcp *dcp);
 bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id);
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
@@ -195,6 +196,8 @@ struct dcp_fb_reference {
 struct dcp_brightness {
 	struct backlight_device *bl_dev;
 	u32 maximum;
+	/* apple,min-brightness: lowest level a request reaches, 0 for none. */
+	u32 minimum;
 	u32 dac;
 	int nits;
 	int scale;
@@ -375,6 +378,12 @@ struct apple_dcp_hw_data {
 	 */
 	u8 dptx_endpoint;
 	/*
+	 * The endpoint the sink's DCPAV service (dcpav-service-epic) is
+	 * announced on, where it is not the default: DPAVSERV_ENDPOINT_V2 on
+	 * H17P external processors, otherwise DPAVSERV_ENDPOINT.
+	 */
+	u8 dpavserv_endpoint;
+	/*
 	 * Open the DPTX controller endpoint before the ports, as for H17P
 	 * externals: the T8142 dcpext announces AppleDCPDPTXController there.
 	 * Also set by dcp_v27_dptx_layout().
@@ -387,6 +396,8 @@ struct apple_dcp_hw_data {
 	 */
 	bool s2r;
 	bool s2r_ext;
+	/* An external display processor (a dcpext block), not the internal display's */
+	bool external_processor;
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
 	bool only_120hz_modes;
 	/* A firmware 27 sleep in progress, and how it ended */
@@ -394,7 +405,7 @@ struct apple_dcp_hw_data {
 	bool v27_sleep_recovery;
 	/* Required with @s2r */
 	const struct dcp_s2r_layout *s2r_layout;
-	/* @s2r with derived power words: off unless appledrm.s2r_untested is set */
+	/* @s2r with derived power words: firmware 27.0 only, off with appledrm.s2r_untested=0 */
 	bool s2r_untested;
 	/*
 	 * @s2r without a secure mailbox: the SoC's ADT has no dcp-exclave-mailbox (T8142, on
@@ -515,7 +526,6 @@ struct dcp_desktop_state {
 };
 
 /* TODO: move IOMFB members to its own struct */
-struct dcpext_scanout;
 struct t8152_display;
 struct dcp_iboot;
 struct dcp_hdmi;
@@ -592,6 +602,9 @@ struct apple_dcp {
 	 * dcp_peer_lock.
 	 */
 	bool peer_limited;
+	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
+	bool peer_transition_active;
+	u32 peer_transition_seq;
 	/* Firmware display endpoint (its Disp_Index), apple,dcp-endpoint;
 	 * separate from index, which also selects the doorbell and PHY mode. */
 	u32 peer_endpoint;
@@ -669,7 +682,10 @@ struct apple_dcp {
 	/* Firmware 27.x: the method IDs of this build (iomfb_v27_methods()). */
 	const struct dcp_method_entry *v27_methods;
 	bool external;
-	/* Any external processor (apple,dcpext), whatever its SoC; set at probe. */
+	/*
+	 * Any external processor, whatever its SoC; set at probe: apple,dcpext,
+	 * or an apple,t8132-dcpext running firmware 27 (no apple,dcpext fallback).
+	 */
 	bool dcpext;
 	/*
 	 * A desktop external processor: apple,t6041-dcpext (26.x or 27.2), or
@@ -707,10 +723,9 @@ struct apple_dcp {
 	/*
 	 * A T6030 external processor in the main DRM device: the kernel starts
 	 * its firmware on first use, its modes come from the attached display.
-	 * Clear for the manual diagnostic path (separate scanout, explicit start).
+	 * Clear for the manual diagnostic path (explicit start).
 	 */
 	bool external_native;
-	struct dcpext_scanout *dcpext_scanout;
 	bool external_link_ready; /* Full connect/HPD handshake completed. */
 	bool external_suspended; /* hpd_mutex serializes PM against explicit start */
 	struct work_struct external_work;
@@ -990,6 +1005,14 @@ struct apple_dcp {
 	bool s2r_hdmi_irq_disabled;
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
+	/* Firmware-27 internal panel soft-powered off on DPMS off via plain A484(0). */
+	bool v27_dpms_soft_off;
+	/* Firmware-27 DPMS off timed out: firmware state uncertain until A484(1) recovers it. */
+	bool v27_dpms_uncertain;
+	/* System PM transition in flight (prepare..complete): skip runtime DPMS soft-off. */
+	bool v27_dpms_pm_suspend;
+	/* Panel was soft-powered off before PM prepare; return to soft-off on complete. */
+	bool v27_dpms_was_soft_off;
 	/*
 	 * The firmware confirmed the scanout stop of a set_power_state(0) and no power-on has
 	 * started since: its D572(0) has come and gone, and a second set_power_state(0) gets none.
@@ -1246,9 +1269,11 @@ struct apple_dcp {
 		bool active;
 		bool ready; /* admitted second-stream setup */
 		struct mux_control *xbar;	/* the port's dpin1 crossbar control */
+		struct phy *phy;		/* the split route's PHY */
 		int mux_state;			/* dispextN, DPTX port 1 */
 		bool xbar_up;
 		bool clock_ok;
+		bool clock_held;		/* dpin1 pixel clock started */
 		u64 generation;			/* the Thunderbolt binding's */
 		int (*set_active)(void *binding, bool active);
 		void *binding;
@@ -1335,6 +1360,7 @@ struct apple_dcp {
 		unsigned int queued;
 		bool stopped;
 		bool presentation_paused;
+		bool peer_paused;
 		bool backlight_queued;
 		atomic_t opaque_x_state;
 		struct iomfb_scanout_h17p *scanout;
@@ -1462,6 +1488,7 @@ bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
 bool iomfb_present_complete_h17p(struct apple_dcp *dcp);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp);
+bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *request);
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,
@@ -1480,6 +1507,7 @@ void iomfb_reset_transport(struct apple_dcp *dcp);
 bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout);
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout);
 void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause);
+void iomfb_pause_peer(struct apple_dcp *dcp, bool pause);
 int iomfb_external_power_h17p(struct apple_dcp *dcp, bool on);
 int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
@@ -1512,6 +1540,7 @@ void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
+void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 #endif
 
@@ -1589,8 +1618,8 @@ static inline bool dcp_is_ext26(const struct apple_dcp *dcp)
  * The T6030 external processor (the J514S/J516S built-in HDMI port and
  * USB-C displays) driven natively through Aurora's DCPLink session: DCP
  * firmware 14.7's external role, whose DP/HDMI audio service differs from
- * the M1/M2 one (see av.c). The manual diagnostic pipe (dcpext_scanout) and
- * the T8122 template path are not this.
+ * the M1/M2 one (see av.c). The manual explicit-start path and the T8122
+ * template path are not this.
  */
 static inline bool dcp_is_v14_7_external(const struct apple_dcp *dcp)
 {
@@ -1612,6 +1641,16 @@ static inline bool dcp_is_v27_external(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hw.num_dptx_ports &&
 	       dcp->hw.dptx_endpoint == DPTX_ENDPOINT_V2;
+}
+
+/*
+ * A DCP that drives an external connector: an external processor, Type-C
+ * display routes, or a fixed DP/HDMI PHY in its device tree node (a primary
+ * DCP can own the fixed HDMI route, as on the M2 Mac mini).
+ */
+static inline bool dcp_has_external_output(const struct apple_dcp *dcp)
+{
+	return dcp->dcpext || dcp->nr_typec_routes || dcp->fixed_phy;
 }
 
 /* The 14.7 internal panel (J514S/J516S), presented through DCPLink. */

@@ -651,6 +651,14 @@ int main(void) {
     assert(!dcp_refresh_needs_deadline(60U<<16,false,false,true));
     assert(dcp_refresh_needs_deadline(120U<<16,false,true,false));
     assert(dcp_refresh_needs_deadline(48U<<16,true,false,false));
+    /* Firmware 27 ProMotion panel: fixed 120 Hz timing reported as 24-120. */
+    lo=hi=0;
+    assert(dcp_refresh_swap_paced(120U<<16,false,true,&lo,&hi));
+    assert(lo==24U<<16 && hi==120U<<16);
+    assert(!dcp_refresh_swap_paced(120U<<16,false,false,&lo,&hi));
+    assert(!dcp_refresh_swap_paced(60U<<16,false,true,&lo,&hi));
+    lo=48U<<16;
+    assert(!dcp_refresh_swap_paced(120U<<16,true,true,&lo,&hi) && lo==48U<<16);
     return 0;
 }
 '''
@@ -709,6 +717,7 @@ def watchdog(root):
         'bool dcp_desktop_present_complete(',
         'VISIBLE_IF_KUNIT void dcp_swap_watchdog(',
         'void dcp_swap_watchdog_arm(',
+        'void dcp_swap_watchdog_cancel(',
         'void dcp_swap_watchdog_complete('))
     internal=(root/'drivers/gpu/drm/apple/dcp-internal.h').read_text()
     helpers='\n'.join(block(internal, marker) for marker in (
@@ -792,7 +801,11 @@ int main(void) {
     allow_retire=true;d.fw_compat=5;d.typec=false;d.vrr_enabled=false;
     state.takeover_adopted=true;state.mode_live=true;
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before+1);
-    dcp_swap_watchdog_complete(&d);assert(!state.takeover_adopted);
+    d.swap_watchdog_retrains=2;
+    dcp_swap_watchdog_cancel(&d);
+    assert(cancelled==2 && d.swap_watchdog_retrains==2 && state.takeover_adopted);
+    dcp_swap_watchdog_complete(&d);
+    assert(cancelled==3 && !d.swap_watchdog_retrains && !state.takeover_adopted);
     before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     state.takeover_adopted=true;state.present_id=45;state.present_pending=true;
     jiffies=d.swap_watchdog_deadline;unsigned hp=hotplugs;

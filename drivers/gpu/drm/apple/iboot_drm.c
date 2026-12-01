@@ -38,18 +38,11 @@
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
 
+#include "av.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
 #include "t8152_display.h"
-
-/*
- * Swap between the scanout buffers per frame. Off: frames are copied into
- * the buffer on screen, which tears during motion.
- */
-static bool buffered = true;
-module_param_named(iboot_buffered, buffered, bool, 0444);
-MODULE_PARM_DESC(iboot_buffered, "iBoot interface displays: copy each frame into a scanout buffer that is not on screen (default: on)");
 
 DEFINE_DRM_GEM_DMA_FOPS(dcp_iboot_fops);
 
@@ -262,6 +255,7 @@ static int iboot_connector_get_modes(struct drm_connector *connector)
 	int count = 0;
 
 	drm_edid_connector_update(connector, ib->edid);
+	av_audio_sink_changed(ib->dcp);
 	if (ib->edid)
 		return iboot_edid_get_modes(connector);
 
@@ -460,6 +454,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					connector_status_disconnected;
 out:
 	mutex_unlock(&ib->lock);
+	if (status == connector_status_disconnected)
+		av_service_disconnect(dcp);
 	return status;
 }
 
@@ -620,10 +616,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	if (!iboot_scanning_locked(ib))
 		goto out;
 	period = iboot_period_ns(ib);
-	if (!READ_ONCE(buffered)) {
-		/* Into the buffer on screen (tears during motion). */
-		back = ib->front;
-	} else if (ib->pending >= 0) {
+	if (ib->pending >= 0) {
 		back = ib->pending;
 	} else {
 		/* The other buffer that left the screen first. */
@@ -827,6 +820,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct apple_dcp *dcp = ib->dcp;
 	const struct iboot_timing_mode *t;
 	const struct iboot_color_mode *c;
+	bool connect_audio = false;
 	int ret;
 
 	mutex_lock(&ib->lock);
@@ -857,8 +851,10 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		}
 		ib->powered = true;
 	}
-	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t)))
+	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t))) {
+		connect_audio = true;
 		goto out;
+	}
 	dev_info(dcp->dev, "modeset %ux%u@%d\n", le32_to_cpu(t->width),
 		 le32_to_cpu(t->height), iboot_refresh(t));
 	/*
@@ -878,9 +874,12 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	c = iboot_find_color(ib);
 	if (!t || !c)
 		goto out;
-	iboot_set_mode_locked(ib, t, c);
+	if (!iboot_set_mode_locked(ib, t, c))
+		connect_audio = true;
 out:
 	mutex_unlock(&ib->lock);
+	if (connect_audio)
+		av_service_connect(dcp);
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -922,6 +921,7 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 		ib->mode_set = false;
 	}
 	mutex_unlock(&ib->lock);
+	av_service_disconnect(ib->dcp);
 	drm_dev_exit(idx);
 }
 
