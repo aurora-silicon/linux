@@ -1592,7 +1592,9 @@ impl Runtime {
         self.inner.transport.as_raw()
     }
 
-    pub(crate) fn sleep_suspend(&mut self) -> Result {
+    /// Idles RTKit and runs the tracked firmware stop. Each completed step is recorded in
+    /// `steps`, so an error part-way leaves `.complete()` the exact steps to undo.
+    pub(crate) fn sleep_suspend(&mut self, steps: &crate::m3::m3_sleep_steps::Steps) -> Result {
         let inner: &mut Inner = &mut *self.inner;
         let started = Instant::<Monotonic>::now();
         let _ = inner.config.performance_request(inner.device.soc().chip_id, false);
@@ -1615,12 +1617,13 @@ impl Runtime {
                 status
             );
         }
-        // SAFETY: `transport` is live; detaches RX and drains its workqueue before stopping ASC.
-        unsafe { kernel::bindings::apple_rtkit_mailbox_off(inner.transport.as_raw()) };
-        inner.device.stop_asc()?;
-        // SAFETY: PMP is still live during `.suspend()` because probe linked PMP as supplier.
-        kernel::error::to_result(unsafe {
-            kernel::bindings::apple_pmp_set_device_power(0x0f, 5, 0)
+        crate::m3::m3_sleep_steps::stop(&mut SleepStop(inner), steps).inspect_err(|e| {
+            dev_err!(
+                inner.drm.as_ref(),
+                "M3 GPU: sleep stop failed ({:?}) after steps {:#x}\n",
+                e,
+                steps.get()
+            );
         })?;
         dev_info!(
             inner.drm.as_ref(),
@@ -1630,6 +1633,9 @@ impl Runtime {
         Ok(())
     }
 
+    /// Brings firmware back after a stop. A stop that failed after detaching the mailbox
+    /// leaves RTKit's RX path down whether or not the ASC stopped, and the warm restart
+    /// re-attaches it.
     pub(crate) fn sleep_warm_restart(&mut self) -> Result {
         let inner: &mut Inner = &mut *self.inner;
         inner.device.restore_sgx_setup().inspect_err(|e| {
@@ -1887,4 +1893,27 @@ fn adopt_uat(drm: &driver::AsahiDrmDevice, soc: &'static crate::m3::m3_soc::Soc,
     // reserved System RAM mapped cacheable.
     window.clean_tables();
     Ok((uat, window))
+}
+
+/// The suspend-time firmware stop on a live runtime.
+struct SleepStop<'a>(&'a mut Inner);
+
+impl crate::m3::m3_sleep_steps::StopOps for SleepStop<'_> {
+    type Error = Error;
+
+    fn mailbox_off(&mut self) {
+        // SAFETY: `transport` is live; detaches RX and drains its workqueue before stopping ASC.
+        unsafe { kernel::bindings::apple_rtkit_mailbox_off(self.0.transport.as_raw()) };
+    }
+
+    fn stop_asc(&mut self) -> Result {
+        self.0.device.stop_asc()
+    }
+
+    fn release_pmp(&mut self) -> Result {
+        // SAFETY: PMP is still live during `.suspend()` because probe linked PMP as supplier.
+        kernel::error::to_result(unsafe {
+            kernel::bindings::apple_pmp_set_device_power(0x0f, 5, 0)
+        })
+    }
 }
