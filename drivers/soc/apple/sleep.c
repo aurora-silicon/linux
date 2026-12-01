@@ -925,6 +925,12 @@ struct apple_sleep_soc {
 	 * among them, as macOS orders them, instead of after every one of them.
 	 */
 	bool smc_before_peers;
+	/*
+	 * A coprocessor stopped at .prepare comes back only through the power cut, so from there
+	 * on a wakeup event is held for after the sleep (pm_wakeup_hold()) and the wake is a full
+	 * one, instead of a refusal that would leave it stopped.
+	 */
+	bool wakeup_hold;
 	/* Live coprocessors with DRAM buffers require WAKE_SLP_DDR across sleep. */
 	bool coproc_slp_ddr;
 	/*
@@ -1161,6 +1167,8 @@ struct apple_sleep {
 	} smc;
 	/* This sleep's wake came from the SMC's sources alone. */
 	bool smc_woke_alone;
+	/* Wakeup events are held (wakeup_hold) from .prepare until the entry returns. */
+	bool wakeups_held;
 	/* The commit gave up after the SMC had slpa: only a restart leads back. */
 	bool no_return;
 	/* A power word the DRAM-kept wake polls stayed latched: this sleep went deep. */
@@ -7094,6 +7102,21 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	return ret;
 }
 
+/*
+ * Wakeup events count again. One that came meanwhile stays pending, and the PM core then
+ * makes the wake a full one (pm_consume_dark_wake()), whatever the SMC calls it.
+ */
+static void apple_sleep_wakeups_release(struct apple_sleep *s)
+{
+	if (!s || !s->wakeups_held)
+		return;
+
+	s->wakeups_held = false;
+	pm_wakeup_hold(false);
+	if (pm_wakeup_pending())
+		dev_info(s->dev, "full wake: a wakeup event on the way down\n");
+}
+
 /* A SoC with early_context: the whole entry runs inside cpu_suspend(), on the saved context. */
 static int apple_sleep_enter_early(struct apple_sleep *s)
 {
@@ -7126,6 +7149,8 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 	if (s->entry_prepared)
 		apple_sleep_enter_cleanup(s);
 	s->soc->ops->cpu_restore(s->mbox->boot_mpidr);
+	/* Back up, or never down */
+	apple_sleep_wakeups_release(s);
 	return ret;
 }
 
@@ -7564,6 +7589,7 @@ static int apple_sleep_begin(suspend_state_t state)
 
 static void apple_sleep_end(void)
 {
+	apple_sleep_wakeups_release(apple_sleep);
 	WRITE_ONCE(sleep_deep_requested, false);
 	sleep_ans_late_release(true);
 	sleep_v27_scope_end();
@@ -7875,6 +7901,7 @@ static void apple_sleep_late_scope_finish(void)
 {
 	struct apple_sleep *s = apple_sleep;
 
+	apple_sleep_wakeups_release(s);
 	/* .finish also runs when noirq suspend fails before platform .wake. */
 	apple_sleep_smc_scope_end();
 	sleep_v27_scope_end();
@@ -7940,8 +7967,17 @@ static int apple_sleep_prepare(void)
 	if (s->soc->ops->prepare && pm_suspend_via_firmware())
 		s->soc->ops->prepare(s);
 	/*
-	 * Last: a coprocessor whose power domain goes off in the noirq phase, with its mailbox,
-	 * stops here, after every device's suspend and before any late one.
+	 * A coprocessor stopped from here on, by the chain below or in its late suspend, may not
+	 * start again without the power cut: a wakeup event from here on is kept for after the
+	 * sleep. Not in a dry run, which stops none of them.
+	 */
+	if (s->soc->wakeup_hold && pm_suspend_via_firmware() && !apple_sleep_dry(s)) {
+		s->wakeups_held = true;
+		pm_wakeup_hold(true);
+	}
+	/*
+	 * Last, after every device's suspend and before any late one: a coprocessor that stops
+	 * here, or registers its stop for the commit.
 	 */
 	if (pm_suspend_via_firmware())
 		blocking_notifier_call_chain(&sleep_prepare_chain, 0, NULL);

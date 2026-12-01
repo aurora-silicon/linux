@@ -1827,6 +1827,11 @@ static const struct apple_sleep_soc t6000_sleep_soc = {
 	.smc_keys_refuse = true,
 	/* slpa and the SMC's AP 0x201 before the PMP's stop, as macOS has them */
 	.smc_before_peers = true,
+	/*
+	 * The display coprocessors and the SIO park in suspend_late; the enclave and the GPU
+	 * firmware stop only at the commit, past the last refusal.
+	 */
+	.wakeup_hold = true,
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	/*
