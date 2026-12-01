@@ -635,6 +635,11 @@ struct apple_sleep_ops {
 	 * since a refused entry began, which the SoC may do on the asking driver's behalf.
 	 */
 	bool (*refusal_cycled)(struct apple_sleep *s, struct device_node *pd);
+	/*
+	 * Optional: a display coprocessor's driver parked its firmware for the sleep (@parked),
+	 * or started it again, as it tells apple_sleep_display_quiesced().
+	 */
+	void (*display_parked)(struct apple_sleep *s, struct device *dev, bool parked);
 
 	/* Pure bounded planning only; no register read/write or entry authorization. */
 	int (*plan_complex_request)(u32 observed, u32 *request);
@@ -2415,7 +2420,11 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 	struct apple_sleep *s = apple_sleep;
 	unsigned int i;
 
-	if (!s || !s->soc->regions)
+	if (!s)
+		return;
+	if (s->soc->ops->display_parked)
+		s->soc->ops->display_parked(s, dev, quiesced);
+	if (!s->soc->regions)
 		return;
 	for (i = 0; i < s->soc->ndisp; i++)
 		if (s->display[i].np == dev->of_node)

@@ -1,26 +1,29 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * T6000 (M1 Pro): the internal display block and the GPU's fabric port taken down for a deep
- * sleep, in the order macOS 13.7.8 takes them down at sleep entry, while the PMP still runs.
+ * T6000 (M1 Pro): the display blocks and the GPU's fabric port taken down for a deep sleep, in
+ * the order macOS 13.7.8 takes them down at sleep entry, while the PMP still runs.
  * Included by the T6000 profile, which calls t6000_display_map() from its .map_regs,
  * t6000_sleep_display_off() as its .display_off and t6000_sleep_display_undo() when an entry
  * that ran .display_off is given up before the SoC went down.
  *
- * Its driver has stopped the display coprocessor (IDLE, CPU stopped) by then. Each block is
- * first dropped from the PMP's device requests and acknowledged, then its power states are
- * lowered. Before a power state goes, the fabric block behind it gets the setup macOS writes
- * when it powers the block up (Linux leaves it at reset values) and the fabric handshake. A
- * display block still up after its waits refuses the sleep, before SEP and the SMC are told.
+ * Their drivers have stopped the display coprocessors that ran (IDLE, CPU stopped) by then.
+ * Each block is first dropped from the PMP's device requests and acknowledged, then its power
+ * states are lowered. Before a power state goes, the fabric block behind it gets its setup
+ * and the fabric handshake. The setup is the device tree's apple,tunable-<block>-fabric list
+ * for the block's <block>-fabric reg, each word written whole in the list's order, as macOS
+ * writes it when it powers the block up. Linux leaves the blocks at reset values, so there
+ * is nothing of the boot loader's to save and write back instead. A display block still up
+ * after its waits refuses the sleep, before SEP and the SMC are told.
  *
- * Only disp0, the internal display. The external display blocks (dispext0, dispext1) are not
- * touched here.
+ * All three blocks go down on every sleep, a display attached or not: disp0 (the internal
+ * display) and the external ones, dispext0 and dispext1. The PMGR's sleep engine waits after
+ * the commit for what dispext0's fabric handshake sets (0x2922c0044 bit 2, hv trace).
  */
 
-/* Power state words, in the PMGR blocks at 0x28e080000 and 0x28e580000 */
+/* Power state words, in the PMGR blocks at 0x28e080000 and 0x28e580000 (east) */
+#define T6000_DISP_PS_PMGR		0x28e080000ULL
 #define T6000_DISP_PS_EAST		0x28e580000ULL
-#define T6000_DISP_PS_EAST_LEN		0x1000
-#define T6000_DISP0_CPU0_PS		0x350	/* east */
-#define T6000_DISP0_FE_PS		0x328	/* east */
+#define T6000_DISP_PS_LEN		0x1000
 #define T6000_GFX_PS			0x3c0	/* east */
 #define T6000_AFR_PS			0x28e0801e8ULL
 /* The AFR cluster's word (cluster 5) of the PMGR cluster power states */
@@ -29,102 +32,93 @@
 #define T6000_AFR_CLUSTER_UP		BIT(5)
 #define T6000_AFR_CLUSTER_BUSY		BIT(4)
 #define T6000_AFR_GATE			0x28e5e4000ULL
-/* The fabric blocks set up below: the GPU's and disp0's */
-#define T6000_GFX_BLK			0x405000000ULL
-#define T6000_DISP0_BLK			0x38c000000ULL
-#define T6000_FABRIC_BLK_LEN		0xc000
+#define T6000_AFR_GATE_EN		BIT(0)
 #define T6000_FABRIC_HS_8014		0x8014
 #define T6000_FABRIC_HS_82BC		0x82bc
 
-/* PMP device requests (bits of SOC-DEV-PS-REQ): the GPU and disp0 */
+/*
+ * A power-state word as these steps write it, field by field: auto-enable, the auto state, the
+ * minimum state, the two latched flags (written back to clear them), the actual state as read
+ * back (read-only), and the target. States: on, clock-gated, power-gated.
+ */
+#define T6000_PS_MIN			GENMASK(19, 16)
+#define T6000_PS_ON			0xf
+#define T6000_PS_CLKGATE		0x4
+#define T6000_PS_OFF			0x0
+#define T6000_PSW(en, autostate, min, flags, actual, target)				\
+	(((en) ? PS_AUTO_ENABLE : 0) | FIELD_PREP_CONST(PS_AUTO_STATE, autostate) |		\
+	 FIELD_PREP_CONST(T6000_PS_MIN, min) | FIELD_PREP_CONST(PS_FLAGS, flags) |		\
+	 FIELD_PREP_CONST(PS_ACTUAL, actual) | FIELD_PREP_CONST(PS_TARGET, target))
+
+/* PMP device requests (bits of SOC-DEV-PS-REQ): the GPU's; the displays' are below */
 #define T6000_PMP_AGX_ID		9
-#define T6000_PMP_DISP0_ID		12
 #define T6000_PMP_ACK_US		200000
 
-/* What .display_off found stuck: the bits macOS's order would give them, disp0 refuses */
-#define T6000_DISP0_STUCK_CPU0		BIT(2)
-#define T6000_DISP0_STUCK_FE		BIT(3)
-#define T6000_DISP0_STUCK_PMP		BIT(9)
-#define T6000_DISP0_STUCK		(T6000_DISP0_STUCK_CPU0 | T6000_DISP0_STUCK_FE | \
-					 T6000_DISP0_STUCK_PMP)
-
 /*
- * The disp0 fabric block's setup, as macOS writes it when it powers the block up (hv trace,
- * macOS 13.7.8 boot, 0x38c000000).
+ * The display blocks, numbered as the stuck bits count them: block b's CPU word is bit 2 * b,
+ * its front end's bit 2 * b + 1, its PMP request bit 8 + b.
  */
-static const u32 t6000_disp0_init[][2] = {
-	{ 0x00000, 0x11 }, { 0x00010, 0x610000 }, { 0x00014, 0x8 }, { 0x00018, 0x8 },
-	{ 0x0001c, 0x18 }, { 0x00020, 0x18 }, { 0x00024, 0x1 }, { 0x00028, 0x1 },
-	{ 0x0002c, 0x18 }, { 0x00030, 0x18 }, { 0x00034, 0x18 }, { 0x00400, 0x40a10001 },
-	{ 0x00600, 0xaab }, { 0x00700, 0x1ffffff }, { 0x008a8, 0x2000005 }, { 0x008ac, 0x14d004e },
-	{ 0x008b0, 0x14d004e }, { 0x008b4, 0x14d004e }, { 0x008b8, 0x14d004e },
-	{ 0x008bc, 0x14d004e }, { 0x008c0, 0x14d004e }, { 0x008c4, 0x14d004e },
-	{ 0x008c8, 0x14d004e }, { 0x00410, 0x1100 },
-	{ 0x00420, 0x1100 }, { 0x00430, 0x1100 }, { 0x08000, 0x9 }, { 0x00a20, 0x2 },
-	{ 0x08008, 0x7 }, { 0x08014, 0x1 }, { 0x08018, 0x1 }, { 0x00920, 0x3fff0001 },
-	{ 0x08208, 0x8 }, { 0x08280, 0x20 }, { 0x08288, 0x3 }, { 0x0828c, 0xc },
-	{ 0x08290, 0x18 }, { 0x08294, 0x30 }, { 0x08298, 0x78 }, { 0x0829c, 0xf0 },
-	{ 0x082b8, 0x1 }, { 0x082bc, 0x1 }, { 0x082c0, 0x1 }, { 0x00860, 0x1 },
-	{ 0x0820c, 0x5 }, { 0x08284, 0x20 }, { 0x082a0, 0x3 }, { 0x082a4, 0xc },
-	{ 0x082a8, 0x18 }, { 0x082ac, 0x30 }, { 0x082b0, 0x78 }, { 0x082b4, 0xf0 },
-	{ 0x082b8, 0x3 }, { 0x082bc, 0x2 }, { 0x082c0, 0x3 }, { 0x08210, 0x0 },
-	{ 0x08408, 0x3 }, { 0x08418, 0x3 }, { 0x0841c, 0x0 }, { 0x08420, 0xffffffff },
-	{ 0x08424, 0x0 }, { 0x08428, 0xfff }, { 0x082b8, 0x7 }, { 0x082bc, 0x4 },
-	{ 0x082c0, 0x7 },
+enum { T6000_DISPEXT0, T6000_DISP0, T6000_DISPEXT1, T6000_DISP_BLOCKS };
+#define T6000_DISP_ALL			GENMASK(T6000_DISP_BLOCKS - 1, 0)
+
+static const struct t6000_disp_block {
+	const char *name;
+	u64 cpu0, fe;
+	/* Its fabric block's reg-name, and its setup's apple,tunable-<fabric> */
+	const char *fabric;
+	/* Its PMP device request */
+	unsigned int pmp_id;
+} t6000_disp_blocks[T6000_DISP_BLOCKS] = {
+	[T6000_DISPEXT0] = { "dispext0", 0x28e080280, 0x28e080258, "dispext0-fabric", 13 },
+	[T6000_DISP0] = { "disp0", 0x28e580350, 0x28e580328, "disp0-fabric", 12 },
+	[T6000_DISPEXT1] = { "dispext1", 0x28e0802a8, 0x28e080260, "dispext1-fabric", 14 },
 };
 
-/* The GPU fabric block's setup, macOS 13.7.8 sleep entry, after the GFX power state is on */
-static const u32 t6000_gfx_init[][2] = {
-	{ 0x714, 0x2000000 }, { 0x718, 0x400080 }, { 0x71c, 0x400080 }, { 0x720, 0x400080 },
-	{ 0x724, 0x400080 }, { 0x728, 0x400080 }, { 0x72c, 0x400080 }, { 0x730, 0x400080 },
-	{ 0x734, 0x400080 }, { 0x00, 0x11 }, { 0x10, 0xd0000 }, { 0x14, 0x1 },
-	{ 0x18, 0x1 }, { 0x1c, 0x3 }, { 0x20, 0x3 }, { 0x24, 0x3 },
-	{ 0x28, 0x3 }, { 0x2c, 0x3 }, { 0x400, 0x40a10001 }, { 0x600, 0x1ffffff },
-	{ 0x800, 0x101 }, { 0x410, 0x1100 }, { 0x420, 0x1100 }, { 0x430, 0x1100 },
-	{ 0x8000, 0x9 }, { 0x820, 0x80 }, { 0x8008, 0x7 }, { 0x8014, 0x1 },
-	{ 0x8018, 0x1 }, { 0x748, 0x1 }, { 0x8208, 0x2 }, { 0x8280, 0x20 },
-	{ 0x8288, 0x3 }, { 0x828c, 0xc }, { 0x8290, 0x18 }, { 0x8294, 0x30 },
-	{ 0x8298, 0x78 }, { 0x829c, 0xf0 }, { 0x82b8, 0x7 }, { 0x82bc, 0x1 },
-	{ 0x82c0, 0x7 }, { 0x7a8, 0x1 }, { 0x820c, 0x5 }, { 0x8284, 0x20 },
-	{ 0x82a0, 0x3 }, { 0x82a4, 0xc }, { 0x82a8, 0x18 }, { 0x82ac, 0x30 },
-	{ 0x82b0, 0x78 }, { 0x82b4, 0xf0 }, { 0x82b8, 0x7 }, { 0x82bc, 0x2 },
-	{ 0x82c0, 0x7 }, { 0x8210, 0x0 }, { 0x8408, 0xd }, { 0x8418, 0x3 },
-	{ 0x841c, 0x0 }, { 0x8420, 0xffffffff }, { 0x8424, 0x0 }, { 0x8428, 0xfff },
-	{ 0x82b8, 0x7 }, { 0x82bc, 0x4 }, { 0x82c0, 0x7 },
-};
+/* macOS's order, disp0, dispext0, dispext1: its requests step 0x7000, 0x6000, 0x4000, 0 */
+static const u8 t6000_disp_order[] = { T6000_DISP0, T6000_DISPEXT0, T6000_DISPEXT1 };
 
 /* macOS's AFR power state writes after GFX goes down, in order */
 static const u32 t6000_gfx_afr_down[] = {
-	0x404004f, 0xf0403ff, 0x1f0400ff, 0x140f024f, 0xf0f02ff, 0x4040340,
+	T6000_PSW(0, T6000_PS_CLKGATE, T6000_PS_CLKGATE, 0, T6000_PS_CLKGATE, T6000_PS_ON),
+	T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 3, T6000_PS_ON, T6000_PS_ON),
+	T6000_PSW(1, T6000_PS_ON, T6000_PS_CLKGATE, 0, T6000_PS_ON, T6000_PS_ON),
+	T6000_PSW(1, T6000_PS_CLKGATE, T6000_PS_ON, 2, T6000_PS_CLKGATE, T6000_PS_ON),
+	T6000_PSW(0, T6000_PS_ON, T6000_PS_ON, 2, T6000_PS_ON, T6000_PS_ON),
+	T6000_PSW(0, T6000_PS_CLKGATE, T6000_PS_CLKGATE, 3, T6000_PS_CLKGATE, T6000_PS_OFF),
 };
 
 static struct t6000_display {
+	void __iomem *pmgr_ps;
 	void __iomem *east_ps;
 	void __iomem *afr_ps;
 	void __iomem *afr_cluster;
 	void __iomem *afr_gate;
 	void __iomem *gfx_blk;
-	void __iomem *disp0_blk;
-	/* The PMP report and disp0's entry in it */
+	void __iomem *disp_blk[T6000_DISP_BLOCKS];
+	/* Their setups, from the device tree */
+	struct apple_tunable *gfx_setup;
+	struct apple_tunable *disp_setup[T6000_DISP_BLOCKS];
+	/* The PMP report and each display block's entry in it */
 	struct device_node *pmp_report;
-	struct device_node *pmp_disp0;
+	struct device_node *pmp_entry[T6000_DISP_BLOCKS];
 
 	/*
-	 * What the last .display_off changed, for t6000_sleep_display_undo(). The AFR cluster
-	 * word as it was is the profile's t6000_sleep.afr_cl_pre: its quiesce restore after a
-	 * wake uses it too.
+	 * What the last lowering changed, for t6000_sleep_display_undo(): the PMP requests it
+	 * dropped that were up. The AFR cluster word as it was is the profile's
+	 * t6000_sleep.afr_cl_pre: its quiesce restore after a wake uses it too.
 	 */
-	bool agx_was_requested;
-	bool disp0_was_requested;
+	u64 ptd_dropped;
 	bool undo_due;
-	/* disp0's entry is dropped here, not by the PMP's own suspend */
-	bool disp0_owned;
-	/* disp0 went down in this attempt: a sleep given up then raises it again */
-	bool disp0_cycled;
+	/* The blocks whose entry is dropped here, not by the PMP's own suspend */
+	unsigned long owned;
+	/* The blocks that went down in this attempt: a sleep given up then raises them again */
+	unsigned long cycled;
+	/* The blocks whose display coprocessor its driver has parked, until it starts it again */
+	unsigned long parked;
 
 	/* For the report */
 	u32 gfx_stuck, disp_stuck;
-	u32 gfx_seen[4], disp_read[2];
+	u32 gfx_seen[4], disp_read[2 * T6000_DISP_BLOCKS];
 } t6000_display;
 
 static void __iomem *t6000_display_ioremap(struct apple_sleep *s, phys_addr_t pa, size_t len)
@@ -136,33 +130,123 @@ static void __iomem *t6000_display_ioremap(struct apple_sleep *s, phys_addr_t pa
 	return base;
 }
 
+/*
+ * A fabric block, the sleep node's reg @name, and its setup, apple,tunable-@name: bounded by
+ * that reg. Without either the profile does not probe, as no block is written without its
+ * setup.
+ */
+static void __iomem *t6000_fabric_map(struct apple_sleep *s, const char *name,
+				      struct apple_tunable **setup)
+{
+	struct resource *res;
+	char prop[40];
+	size_t i;
+
+	res = platform_get_resource_byname(to_platform_device(s->dev), IORESOURCE_MEM, name);
+	if (!res) {
+		dev_err(s->dev, "T6000: no %s reg\n", name);
+		return NULL;
+	}
+	snprintf(prop, sizeof(prop), "apple,tunable-%s", name);
+	*setup = devm_apple_tunable_parse(s->dev, s->dev->of_node, prop, res);
+	if (IS_ERR(*setup)) {
+		dev_err(s->dev, "T6000: %s: %pe\n", prop, *setup);
+		*setup = NULL;
+		return NULL;
+	}
+	for (i = 0; i < (*setup)->sz; i++) {
+		if ((*setup)->values[i].mask != U32_MAX) {
+			dev_err(s->dev, "T6000: %s: entry %zu is not a whole word\n", prop, i);
+			*setup = NULL;
+			return NULL;
+		}
+	}
+	return t6000_display_ioremap(s, res->start, resource_size(res));
+}
+
+/*
+ * A fabric block's setup, in the list's order, each word written as listed. Nothing in the
+ * block is read: it is at reset, and a read there is not part of the sequence that is known
+ * to work while the block powers down. apple_tunable_apply() would read each word first and
+ * skip the ones that already hold the value, among them the stage words written again.
+ */
+static void t6000_fabric_setup(void __iomem *blk, const struct apple_tunable *setup)
+{
+	size_t i;
+
+	for (i = 0; i < setup->sz; i++)
+		writel(setup->values[i].value, blk + setup->values[i].offset);
+}
+
 static int t6000_display_map(struct apple_sleep *s)
 {
 	struct t6000_display *d = &t6000_display;
 	struct device_node *np;
+	unsigned int b;
 	u32 id;
 
-	d->east_ps = t6000_display_ioremap(s, T6000_DISP_PS_EAST, T6000_DISP_PS_EAST_LEN);
-	d->afr_ps = t6000_display_ioremap(s, T6000_AFR_PS, 4);
-	d->afr_cluster = t6000_display_ioremap(s, T6000_AFR_CLUSTER_PS, 4);
+	/* Inside the sleep node's "ps" and "ps-east", mapped by the profile already */
+	d->pmgr_ps = s->ps + (T6000_DISP_PS_PMGR - T6000_PS_BASE);
+	d->east_ps = t6000_sleep.ps_east + (T6000_DISP_PS_EAST - T6000_PS_EAST_BASE);
+	d->afr_ps = s->ps + (T6000_AFR_PS - T6000_PS_BASE);
+	d->afr_cluster = s->ps + (T6000_AFR_CLUSTER_PS - T6000_PS_BASE);
 	d->afr_gate = t6000_display_ioremap(s, T6000_AFR_GATE, 4);
-	d->gfx_blk = t6000_display_ioremap(s, T6000_GFX_BLK, T6000_FABRIC_BLK_LEN);
-	d->disp0_blk = t6000_display_ioremap(s, T6000_DISP0_BLK, T6000_FABRIC_BLK_LEN);
-	if (!d->east_ps)
+	d->gfx_blk = t6000_fabric_map(s, "gfx-fabric", &d->gfx_setup);
+	if (!d->gfx_blk)
+		return -ENODEV;
+	for (b = 0; b < T6000_DISP_BLOCKS; b++) {
+		d->disp_blk[b] = t6000_fabric_map(s, t6000_disp_blocks[b].fabric,
+						  &d->disp_setup[b]);
+		if (!d->disp_blk[b])
+			return -ENODEV;
+	}
+	if (!d->pmgr_ps || !d->east_ps)
 		return -ENOMEM;
 
 	/* Kept for good, as the report is */
 	d->pmp_report = of_find_compatible_node(NULL, NULL, "apple,t6000-pmp-v2-report");
 	for_each_child_of_node(d->pmp_report, np) {
-		if (!of_property_read_u32(np, "reg", &id) && id == T6000_PMP_DISP0_ID) {
-			d->pmp_disp0 = np;
-			break;
-		}
+		if (of_property_read_u32(np, "reg", &id))
+			continue;
+		for (b = 0; b < T6000_DISP_BLOCKS; b++)
+			if (id == t6000_disp_blocks[b].pmp_id && !d->pmp_entry[b])
+				d->pmp_entry[b] = of_node_get(np);
 	}
-	if (!d->pmp_report || !d->pmp_disp0)
-		dev_warn(s->dev, "T6000: no PMP report entry for disp0, its request stays up\n");
+	for (b = 0; b < T6000_DISP_BLOCKS; b++)
+		if (!d->pmp_entry[b])
+			dev_warn(s->dev,
+				 "T6000: no PMP report entry for %s, not held for the commit\n",
+				 t6000_disp_blocks[b].name);
 
 	return 0;
+}
+
+/* A display block's power word, or NULL */
+static void __iomem *t6000_disp_ps(struct t6000_display *d, u64 pa)
+{
+	if (pa >= T6000_DISP_PS_PMGR && pa < T6000_DISP_PS_PMGR + T6000_DISP_PS_LEN)
+		return d->pmgr_ps ? d->pmgr_ps + (pa - T6000_DISP_PS_PMGR) : NULL;
+	if (pa >= T6000_DISP_PS_EAST && pa < T6000_DISP_PS_EAST + T6000_DISP_PS_LEN)
+		return d->east_ps ? d->east_ps + (pa - T6000_DISP_PS_EAST) : NULL;
+	return NULL;
+}
+
+/* The display block whose CPU power word is @pd (a PMGR power-state node), or -1 */
+static int t6000_disp_block_of(struct device_node *pd)
+{
+	struct device_node *parent = of_get_parent(pd);
+	struct resource res;
+	unsigned int b;
+	int found = -1;
+	u32 off;
+
+	if (parent && !of_address_to_resource(parent, 0, &res) &&
+	    !of_property_read_u32(pd, "reg", &off))
+		for (b = 0; b < T6000_DISP_BLOCKS; b++)
+			if (res.start + off == t6000_disp_blocks[b].cpu0)
+				found = b;
+	of_node_put(parent);
+	return found;
 }
 
 /*
@@ -190,33 +274,36 @@ static void t6000_sleep_gfx_down(struct apple_sleep *s)
 	if (d->afr_cluster) {
 		t6000_sleep.afr_cl_pre = readl(d->afr_cluster);
 		t6000_sleep.afr_cl_valid = true;
-		writel(0xf, d->afr_cluster);
+		writel(FIELD_PREP(T6000_AFR_CLUSTER_TARGET, T6000_PS_ON), d->afr_cluster);
 		if (readl_poll_timeout_atomic(d->afr_cluster, v, v & T6000_AFR_CLUSTER_UP, 1, 50000))
 			d->gfx_stuck |= BIT(6);
-		writel(0x2f, d->afr_cluster);
+		writel(T6000_AFR_CLUSTER_UP | FIELD_PREP(T6000_AFR_CLUSTER_TARGET, T6000_PS_ON),
+		       d->afr_cluster);
 	}
 	if (d->afr_gate)
-		writel(1, d->afr_gate);
-	writel(0xf040000, d->afr_ps);
-	writel(0xf04000f, d->afr_ps);
-	writel(0x1f04000f, d->afr_ps);
+		writel(T6000_AFR_GATE_EN, d->afr_gate);
+	/* AFR on, with clock gating as its floor, then auto */
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_OFF), d->afr_ps);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_ON), d->afr_ps);
+	writel(T6000_PSW(1, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_ON), d->afr_ps);
 	if (readl_poll_timeout_atomic(d->afr_ps, v, FIELD_GET(PS_ACTUAL, v), 1, 50000))
 		d->gfx_stuck |= BIT(0);
-	writel(0xf000000, gfx);
-	writel(0xf00000f, gfx);
-	writel(0x1f00000f, gfx);
+	/* GFX on, then auto */
+	writel(T6000_PSW(0, T6000_PS_ON, 0, 0, 0, T6000_PS_OFF), gfx);
+	writel(T6000_PSW(0, T6000_PS_ON, 0, 0, 0, T6000_PS_ON), gfx);
+	writel(T6000_PSW(1, T6000_PS_ON, 0, 0, 0, T6000_PS_ON), gfx);
 	/* GFX reaches 4, and the PMP drops it again unless its request is up: raise that first. */
 	ret = apple_pmp_report_sleep_request(d->pmp_report, T6000_PMP_AGX_ID, true,
 					     T6000_PMP_ACK_US, &was);
-	d->agx_was_requested = !ret && was;
+	if (was)
+		d->ptd_dropped |= BIT_ULL(T6000_PMP_AGX_ID);
 	if (ret)
 		d->gfx_stuck |= BIT(2);
 	/* The fabric block is in the GFX domain: never write it unpowered. */
 	if (readl_poll_timeout_atomic(gfx, v, FIELD_GET(PS_ACTUAL, v), 1, 50000)) {
 		d->gfx_stuck |= BIT(1);
 	} else {
-		for (j = 0; j < ARRAY_SIZE(t6000_gfx_init); j++)
-			writel(t6000_gfx_init[j][1], d->gfx_blk + t6000_gfx_init[j][0]);
+		t6000_fabric_setup(d->gfx_blk, d->gfx_setup);
 	}
 	if (apple_pmp_report_sleep_request(d->pmp_report, T6000_PMP_AGX_ID, false,
 					   T6000_PMP_ACK_US, NULL))
@@ -229,8 +316,9 @@ static void t6000_sleep_gfx_down(struct apple_sleep *s)
 	} else {
 		d->gfx_stuck |= BIT(7);
 	}
-	writel(0xf0000ff, gfx);
-	writel(0xf0003f0, gfx);
+	/* GFX off: auto off, then power-gated with the latched flags cleared */
+	writel(T6000_PSW(0, T6000_PS_ON, 0, 0, T6000_PS_ON, T6000_PS_ON), gfx);
+	writel(T6000_PSW(0, T6000_PS_ON, 0, 3, T6000_PS_ON, T6000_PS_OFF), gfx);
 	if (readl_poll_timeout_atomic(gfx, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
 		d->gfx_stuck |= BIT(4);
 	d->gfx_seen[2] = v;
@@ -242,85 +330,106 @@ static void t6000_sleep_gfx_down(struct apple_sleep *s)
 	if (d->afr_gate)
 		writel(0, d->afr_gate);
 	if (d->afr_cluster)
-		writel(0, d->afr_cluster);
+		writel(FIELD_PREP(T6000_AFR_CLUSTER_TARGET, T6000_PS_OFF), d->afr_cluster);
 	dev_dbg(s->dev, "T6000: GFX down: stuck %#x, gfx %#x -> %#x, afr %#x -> %#x\n",
 		d->gfx_stuck, d->gfx_seen[0], d->gfx_seen[2], d->gfx_seen[1], d->gfx_seen[3]);
 }
 
 /*
- * disp0 in macOS's order: its CPU's power state, then its front end's (hv trace, macOS 13.7.8
- * sleep entry). Before the CPU's: the fabric block's setup and the PMP's disp0 request dropped
- * and acknowledged. Before the front end's: the fabric handshake, +0x8014 = 1, +0x82bc = 1, 2,
- * 4. The fabric block only answers while the front end has power: a write to it otherwise is
- * an SError.
+ * The display blocks in @blocks, in macOS's order, the GPU's port first if @gfx (hv trace,
+ * macOS 13.7.8 sleep entry). Per block: the fabric block's setup, the PMP's request for the
+ * block dropped and acknowledged within 200 ms, as macOS waits, the CPU's power state, the
+ * fabric handshake (+0x8014 = 1, +0x82bc = 1, 2, 4), then the front end's power state. The
+ * fabric block only answers while the front end has power: a write to it otherwise is an
+ * SError. The request word only: the report's books keep the block on, as the PMP's wake
+ * rewrites them.
  */
-static void t6000_sleep_disp0_down(struct apple_sleep *s)
+static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks, bool gfx)
 {
 	struct t6000_display *d = &t6000_display;
-	void __iomem *cpu0 = d->east_ps + T6000_DISP0_CPU0_PS;
-	void __iomem *fe = d->east_ps + T6000_DISP0_FE_PS;
-	void __iomem *blk = d->disp0_blk;
-	unsigned int j;
+	unsigned int k, b;
 	u32 v;
 
+	d->ptd_dropped = 0;
+	d->cycled |= blocks;
+	if (gfx)
+		t6000_sleep_gfx_down(s);
 	d->disp_stuck = 0;
-	d->disp0_was_requested = false;
-	d->disp0_cycled = true;
+	for (k = 0; k < ARRAY_SIZE(t6000_disp_order); k++) {
+		const struct t6000_disp_block *db;
+		void __iomem *cpu0, *fe, *blk;
 
-	if (blk && !FIELD_GET(PS_ACTUAL, readl(fe)))
-		blk = NULL;
-	if (blk)
-		for (j = 0; j < ARRAY_SIZE(t6000_disp0_init); j++)
-			writel(t6000_disp0_init[j][1], blk + t6000_disp0_init[j][0]);
-	/*
-	 * The request word only: the report's books keep disp0 on, as the PMP's wake rewrites
-	 * them. Acknowledged within 200 ms, as macOS waits.
-	 */
-	if (d->pmp_disp0) {
-		bool was = false;
+		b = t6000_disp_order[k];
+		if (!(blocks & BIT(b)))
+			continue;
+		db = &t6000_disp_blocks[b];
+		cpu0 = t6000_disp_ps(d, db->cpu0);
+		fe = t6000_disp_ps(d, db->fe);
+		if (!cpu0 || !fe)
+			continue;
 
-		if (apple_pmp_report_sleep_request(d->pmp_report, T6000_PMP_DISP0_ID, false,
-						   T6000_PMP_ACK_US, &was))
-			d->disp_stuck |= T6000_DISP0_STUCK_PMP;
-		d->disp0_was_requested = was;
+		blk = d->disp_blk[b];
+		if (blk && !FIELD_GET(PS_ACTUAL, readl(fe)))
+			blk = NULL;
+		if (blk)
+			t6000_fabric_setup(blk, d->disp_setup[b]);
+		if (d->pmp_report) {
+			bool was = false;
+
+			if (apple_pmp_report_sleep_request(d->pmp_report, db->pmp_id, false,
+							   T6000_PMP_ACK_US, &was))
+				d->disp_stuck |= BIT(8 + b);
+			if (was)
+				d->ptd_dropped |= BIT_ULL(db->pmp_id);
+		}
+		/* The CPU off: auto off, then power-gated with the latched flags cleared */
+		writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, T6000_PS_ON, T6000_PS_ON),
+		       cpu0);
+		writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 3, T6000_PS_ON, T6000_PS_OFF),
+		       cpu0);
+		if (readl_poll_timeout_atomic(cpu0, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+			d->disp_stuck |= BIT(2 * b);
+		d->disp_read[2 * b] = readl(cpu0);
+
+		blk = d->disp_blk[b];
+		if (blk && !FIELD_GET(PS_ACTUAL, readl(fe)))
+			blk = NULL;
+		if (blk) {
+			writel(1, blk + T6000_FABRIC_HS_8014);
+			writel(1, blk + T6000_FABRIC_HS_82BC);
+			writel(2, blk + T6000_FABRIC_HS_82BC);
+			writel(4, blk + T6000_FABRIC_HS_82BC);
+		}
+		/* The front end power-gated, the latched flags cleared */
+		writel(T6000_PSW(0, 0, 0, 3, T6000_PS_ON, T6000_PS_OFF), fe);
+		if (readl_poll_timeout_atomic(fe, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+			d->disp_stuck |= BIT(2 * b + 1);
+		d->disp_read[2 * b + 1] = readl(fe);
 	}
-	writel(0xf0400ff, cpu0);
-	writel(0xf0403f0, cpu0);
-	if (readl_poll_timeout_atomic(cpu0, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
-		d->disp_stuck |= T6000_DISP0_STUCK_CPU0;
-	d->disp_read[0] = readl(cpu0);
-
-	if (blk && !FIELD_GET(PS_ACTUAL, readl(fe)))
-		blk = NULL;
-	if (blk) {
-		writel(1, blk + T6000_FABRIC_HS_8014);
-		writel(1, blk + T6000_FABRIC_HS_82BC);
-		writel(2, blk + T6000_FABRIC_HS_82BC);
-		writel(4, blk + T6000_FABRIC_HS_82BC);
-	}
-	writel(0x3f0, fe);
-	if (readl_poll_timeout_atomic(fe, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
-		d->disp_stuck |= T6000_DISP0_STUCK_FE;
-	d->disp_read[1] = readl(fe);
-	dev_dbg(s->dev, "T6000: disp0 down: stuck %#x, cpu0 %#x, fe %#x\n", d->disp_stuck,
-		d->disp_read[0], d->disp_read[1]);
+	dev_dbg(s->dev, "T6000: displays down: stuck %#x, ps %#x %#x %#x %#x %#x %#x\n",
+		d->disp_stuck, d->disp_read[0], d->disp_read[1], d->disp_read[2], d->disp_read[3],
+		d->disp_read[4], d->disp_read[5]);
 }
 
 /*
- * The GPU's fabric port, then disp0, before SEP and the SMC are told. A display block that
- * stays up refuses the sleep: the SoC must never go down around it.
+ * The GPU's fabric port, then every display block, before SEP and the SMC are told. A display
+ * block that stays up refuses the sleep: the SoC must never go down around it.
  */
 static int t6000_sleep_display_off(struct apple_sleep *s)
 {
 	struct t6000_display *d = &t6000_display;
+	unsigned int b;
 
-	if (!d->east_ps)
+	if (!d->pmgr_ps || !d->east_ps)
 		return -ENODEV;
 	d->undo_due = true;
-	t6000_sleep_gfx_down(s);
-	t6000_sleep_disp0_down(s);
-	if (d->disp_stuck & T6000_DISP0_STUCK) {
-		dev_err(s->dev, "disp0 did not power down (%#x), not sleeping\n", d->disp_stuck);
+	t6000_sleep_disp_down(s, T6000_DISP_ALL, true);
+	if (d->disp_stuck) {
+		for (b = 0; b < T6000_DISP_BLOCKS - 1; b++)
+			if (d->disp_stuck & (BIT(2 * b) | BIT(2 * b + 1) | BIT(8 + b)))
+				break;
+		dev_err(s->dev, "%s did not power down (%#x), not sleeping\n",
+			t6000_disp_blocks[b].name, d->disp_stuck);
 		return -EBUSY;
 	}
 
@@ -336,21 +445,20 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 static void t6000_sleep_display_undo(struct apple_sleep *s)
 {
 	struct t6000_display *d = &t6000_display;
+	unsigned long dropped = d->ptd_dropped;
+	u64 failed = 0;
+	unsigned int id;
 	u32 v;
 
 	if (!d->undo_due)
 		return;
 	d->undo_due = false;
-	if (d->disp0_was_requested &&
-	    apple_pmp_report_sleep_request(d->pmp_report, T6000_PMP_DISP0_ID, true,
-					   T6000_PMP_ACK_US, NULL))
-		dev_warn(s->dev, "T6000: PMP did not take the disp0 request back\n");
-	d->disp0_was_requested = false;
-	if (d->agx_was_requested &&
-	    apple_pmp_report_sleep_request(d->pmp_report, T6000_PMP_AGX_ID, true,
-					   T6000_PMP_ACK_US, NULL))
-		dev_warn(s->dev, "T6000: PMP did not take the GFX request back\n");
-	d->agx_was_requested = false;
+	d->ptd_dropped = 0;
+	for_each_set_bit(id, &dropped, BITS_PER_LONG)
+		if (apple_pmp_report_sleep_request(d->pmp_report, id, true, T6000_PMP_ACK_US, NULL))
+			failed |= BIT_ULL(id);
+	if (failed)
+		dev_warn(s->dev, "T6000: PMP did not take device requests %#llx back\n", failed);
 	if (d->afr_cluster && t6000_sleep.afr_cl_valid) {
 		if ((readl(d->afr_cluster) ^ t6000_sleep.afr_cl_pre) & T6000_AFR_CLUSTER_TARGET)
 			writel(t6000_sleep.afr_cl_pre, d->afr_cluster);
@@ -362,22 +470,32 @@ static void t6000_sleep_display_undo(struct apple_sleep *s)
 }
 
 /*
- * disp0's request is dropped by t6000_sleep_disp0_down(), in .enter: the PMP's own
- * suspend_late must leave it, or disp0's request drops while its coprocessor still runs.
- * From the profile's .begin to its .finish.
+ * The display blocks' requests are dropped by t6000_sleep_disp_down(), in .enter: the PMP's
+ * own suspend_late must leave them, or a block's request drops while its coprocessor still
+ * runs. From the profile's .begin to its .finish; a failure leaves none held.
  */
 static int t6000_display_own(struct apple_sleep *s, bool own)
 {
 	struct t6000_display *d = &t6000_display;
+	unsigned int b;
 	int ret;
 
-	if (!d->pmp_disp0 || d->disp0_owned == own)
-		return 0;
-	ret = apple_pmp_report_entry_commit_owned(d->pmp_disp0, own);
-	if (ret) {
-		dev_err(s->dev, "T6000: disp0's PMP report entry not held for the commit: %d\n", ret);
-		return ret;
+	for (b = 0; b < T6000_DISP_BLOCKS; b++) {
+		if (!d->pmp_entry[b] || test_bit(b, &d->owned) == own)
+			continue;
+		ret = apple_pmp_report_entry_commit_owned(d->pmp_entry[b], own);
+		if (ret) {
+			dev_err(s->dev,
+				"T6000: %s's PMP report entry not held for the commit: %d\n",
+				t6000_disp_blocks[b].name, ret);
+			if (own)
+				t6000_display_own(s, false);
+			return ret;
+		}
+		if (own)
+			__set_bit(b, &d->owned);
+		else
+			__clear_bit(b, &d->owned);
 	}
-	d->disp0_owned = own;
 	return 0;
 }

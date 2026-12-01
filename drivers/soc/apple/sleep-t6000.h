@@ -796,7 +796,7 @@ static int t6000_sleep_begin(struct apple_sleep *s)
 	t->cluster_written = 0;
 	t->disp_undo_due = false;
 	t->afr_cl_valid = false;
-	t6000_display.disp0_cycled = false;
+	t6000_display.cycled = 0;
 	t6000_ps_late_save(t);
 	t6000_psall_save(t);
 	return t6000_display_own(s, true);
@@ -1624,8 +1624,54 @@ static void t6000_psall_restore(struct apple_sleep *s, struct t6000_sleep *t)
 }
 
 /*
+ * Display blocks whose coprocessor its driver parked, and that no .display_off took down, down
+ * and up: the lowering without the GPU's port, the PMP requests back, then the blocks' CPU and
+ * front-end words raised to what they were at .begin, block by block.
+ */
+static void t6000_sleep_display_cycle(struct apple_sleep *s, unsigned long blocks)
+{
+	struct t6000_display *d = &t6000_display;
+	struct t6000_sleep *t = &t6000_sleep;
+	DECLARE_BITMAP(seen, T6000_PSALL_MAX);
+	unsigned int b, i;
+
+	t6000_sleep_disp_down(s, blocks, false);
+	d->undo_due = true;
+	t6000_sleep_display_undo(s);
+	t->psall_pass = 0;
+	bitmap_zero(seen, T6000_PSALL_MAX);
+	for_each_set_bit(b, &blocks, T6000_DISP_BLOCKS) {
+		const struct t6000_disp_block *db = &t6000_disp_blocks[b];
+
+		for (i = 0; i < t->psall_n; i++)
+			if (t->psall[i].pa == db->cpu0)
+				t6000_psall_on(s, t, i, 0, seen);
+		for (i = 0; i < t->psall_n; i++)
+			if (t->psall[i].pa == db->fe)
+				t6000_psall_on(s, t, i, 0, seen);
+	}
+}
+
+/*
+ * A sleep given up after a display coprocessor was parked and before .display_off took its
+ * block down: the parked firmware starts again only once its block lost power. Done here, at
+ * .wake, ahead of resume_noirq, which writes the blocks' DARTs back: a block cycled after that
+ * loses them again under the restarting firmware.
+ */
+static void t6000_sleep_restart_displays(struct apple_sleep *s)
+{
+	struct t6000_display *d = &t6000_display;
+	unsigned long blocks = d->parked & ~d->cycled;
+
+	if (t6000_sleep.committed || !blocks || !d->pmgr_ps || !d->east_ps)
+		return;
+	t6000_sleep_display_cycle(s, blocks);
+}
+
+/*
  * At .wake (and again at .end, when each step has already run): the late image put back, the
- * display blocks back after a sleep that was given up, then every domain that was on.
+ * display blocks back after a sleep that was given up, then every domain that was on, then the
+ * blocks of the parked display coprocessors that the entry did not take down.
  */
 static void t6000_sleep_finish(struct apple_sleep *s)
 {
@@ -1637,52 +1683,52 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 		t6000_sleep_display_undo(s);
 	}
 	t6000_psall_restore(s, t);
+	t6000_sleep_restart_displays(s);
 	t6000_display_own(s, false);
 }
 
+/* The display coprocessor of a block parked, or started again, by its driver */
+static void t6000_sleep_display_parked(struct apple_sleep *s, struct device *dev, bool parked)
+{
+	struct device_node *pd = of_parse_phandle(dev->of_node, "resets", 0);
+	int b = pd ? t6000_disp_block_of(pd) : -1;
+
+	of_node_put(pd);
+	if (b < 0)
+		return;
+	if (parked)
+		set_bit(b, &t6000_display.parked);
+	else
+		clear_bit(b, &t6000_display.parked);
+}
+
 /*
- * The internal DCP's driver parks its firmware for a sleep that commits, and a parked firmware
- * starts again only once disp0 lost its power. Asked by that driver's resume after a sleep
- * that was given up: if .display_off took disp0 down, .finish has raised it again. If not,
- * disp0 goes down and up now, as macOS's order takes it down without the GPU's port, with its
- * request back and its power words as they were at .begin.
+ * A display coprocessor's driver parks its firmware for a sleep that commits, and a parked
+ * firmware starts again only once its display block lost its power. Asked by that driver's
+ * resume after a sleep that was given up: if .display_off or .wake took the block down, it is
+ * up again. If not (the sleep was given up in suspend_late or suspend_noirq, where .wake does
+ * not run), the block goes down and up now.
  */
 static bool t6000_sleep_refusal_cycled(struct apple_sleep *s, struct device_node *pd)
 {
 	struct t6000_display *d = &t6000_display;
 	struct t6000_sleep *t = &t6000_sleep;
-	DECLARE_BITMAP(seen, T6000_PSALL_MAX);
-	static const u32 disp0_ps[] = { T6000_DISP0_CPU0_PS, T6000_DISP0_FE_PS };
-	struct device_node *parent;
-	struct resource res;
-	unsigned int k, i;
-	bool disp0;
-	u32 off;
+	const struct t6000_disp_block *db;
+	int b;
 
-	if (!pd || t->committed || !d->east_ps)
+	if (!pd || t->committed || !d->pmgr_ps || !d->east_ps)
 		return false;
-	parent = of_get_parent(pd);
-	disp0 = parent && !of_address_to_resource(parent, 0, &res) &&
-		res.start == T6000_DISP_PS_EAST && !of_property_read_u32(pd, "reg", &off) &&
-		off == T6000_DISP0_CPU0_PS;
-	of_node_put(parent);
-	if (!disp0)
+	b = t6000_disp_block_of(pd);
+	if (b < 0)
 		return false;
-	if (d->disp0_cycled)
+	if (test_bit(b, &d->cycled))
 		return true;
 
-	t6000_sleep_disp0_down(s);
-	d->undo_due = true;
-	t6000_sleep_display_undo(s);
-	t->psall_pass = 0;
-	bitmap_zero(seen, T6000_PSALL_MAX);
-	for (k = 0; k < ARRAY_SIZE(disp0_ps); k++)
-		for (i = 0; i < t->psall_n; i++)
-			if (t->psall[i].pa == T6000_DISP_PS_EAST + disp0_ps[k])
-				t6000_psall_on(s, t, i, 0, seen);
+	db = &t6000_disp_blocks[b];
+	t6000_sleep_display_cycle(s, BIT(b));
 
-	return !(d->disp_stuck & T6000_DISP0_STUCK_CPU0) &&
-	       FIELD_GET(PS_ACTUAL, readl(d->east_ps + T6000_DISP0_CPU0_PS));
+	return !(d->disp_stuck & BIT(2 * b)) &&
+	       FIELD_GET(PS_ACTUAL, readl(t6000_disp_ps(d, db->cpu0)));
 }
 
 /* At .end: the PTD sleep word back */
@@ -1735,6 +1781,7 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 	.finish = t6000_sleep_finish,
 	.end = t6000_sleep_end,
 	.refusal_cycled = t6000_sleep_refusal_cycled,
+	.display_parked = t6000_sleep_display_parked,
 	.cpu_prepare = t6000_sleep_cpu_prepare,
 	.cpu_restore = t6000_sleep_cpu_restore,
 };
