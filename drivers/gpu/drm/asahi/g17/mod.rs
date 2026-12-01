@@ -1096,7 +1096,7 @@ impl Firmware {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
-        let effort = match self.effort.idle(now_ns, in_flight || submitted) {
+        let effort = match self.effort.idle(now_ns, in_flight) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
                 self.port.set_effort_full(false);
@@ -1117,7 +1117,7 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, in_flight || submitted);
+        let hold = self.idle_hold(now_ns, in_flight);
         Ok([effort, hold, busy_recheck].into_iter().flatten().min())
     }
 
@@ -3049,7 +3049,7 @@ impl gpu::Gpu for Gpu {
             }
             // Only where firmware waits need it (runtime::backend's
             // firmware_sources_need_visible_completion), so userspace adds the flush only there.
-            if self.shared.m5_board.is_some_and(|board| board.completion_inputs()) {
+            if self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits()) {
                 features |= crate::file::DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
             }
             params.features |= features;

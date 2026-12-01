@@ -34,7 +34,9 @@ export KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-$(git -C "$S" log -1 --f
 REVISION=${KBUILD_BUILD_VERSION:-$(git -C "$S" log -1 --format=%ct HEAD)}
 export KBUILD_BUILD_VERSION=$REVISION
 
-mk() { make -C "$S" O="$O" LOCALVERSION="$LV" -j"$JOBS" "$@"; }
+make_compiler=()
+if [[ -n "${KBUILD_CC:-}" ]]; then make_compiler=("CC=$KBUILD_CC"); fi
+mk() { make -C "$S" O="$O" LOCALVERSION="$LV" -j"$JOBS" "${make_compiler[@]}" "$@"; }
 
 mkdir -p "$O" "$D"
 rm -f "$O/.config"
@@ -84,6 +86,17 @@ echo "::group::build"
 mk Image.gz modules dtbs
 echo "::endgroup::"
 
+KREL=$(cat "$O/include/config/kernel.release")
+# Keep the Edge package version ordered by the commit timestamp in pkgrel.
+# The build identifier belongs in the installed module path, not pkgver.
+if [[ $PKGBASE == linux-aurora-edge-bin ]]; then
+	if [[ $KREL != *"$LV" ]]; then
+		echo "::error::unexpected Edge kernel release $KREL"
+		exit 1
+	fi
+	export PACMAN_KERNEL_VERSION="${KREL%"$LV"}-aurora-edge"
+fi
+
 ARCH_RUNTIME=
 echo "::group::pacman-pkg"
 if command -v makepkg >/dev/null; then
@@ -111,7 +124,6 @@ else
 fi
 echo "::endgroup::"
 
-KREL=$(cat "$O/include/config/kernel.release")
 if [[ -n $ARCH_RUNTIME ]]; then
 	member="usr/lib/modules/$KREL/build"
 	tar --zstd -xOf "$ARCH_HEADERS" "$member/.config" > "$D/config-$KREL"
