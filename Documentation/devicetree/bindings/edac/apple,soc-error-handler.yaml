@@ -59,6 +59,13 @@ select:
 properties:
   compatible: true
 
+  apple,wake-latched-sources:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Interrupt indices of the sources that a wake from system sleep latches. Such a line is
+      raised once by the wake and stays asserted until the next sleep. The assertion after a
+      wake is counted rather than reported, until the line is seen to clear.
+
 allOf:
   - if:
       properties:
@@ -158,6 +165,8 @@ allOf:
                     - apple,t8142-event-log
                     - apple,t8152-event-log
                 - const: apple,soc-event-log
+
+        apple,wake-latched-sources: true
 
         power-domains:
           maxItems: 1

@@ -618,8 +618,8 @@ enum drm_asahi_feature {
  * compute launch whose word 1 carries the program's thread-invariant spill
  * reservation (and VA[47:38] in bits 22..31), with word 3 carrying
  * 0x40000000 | VA[47:40]. Userspace may then launch native constant programs
- * that reserve thread-invariant storage. Reported only where measured: G15
- * (M3, T8122) on the 27.2 firmware. GPUs whose HAL generation already
+ * that reserve thread-invariant storage. Reported by G15 GPUs on the 27.2
+ * firmware (measured on T8122). GPUs whose HAL generation already
  * implies this layout (HAL200) do not report it. A feature bit like those of
  * enum drm_asahi_feature, defined here like bit 32.
  */

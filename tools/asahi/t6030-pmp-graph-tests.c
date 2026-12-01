@@ -53,6 +53,7 @@ static void host_log(const char *format, ...)
 struct device_node {
 	const char *name, *compatible;
 	bool available, always_on, no_ack, deferred, irq_safe, uuid, soc_record, release_sleep;
+	bool has_board_id, has_dram_vendor_id;
 	u32 reg;
 	int refs;
 	struct device_node *parent, *child, *sibling, *pmp;
@@ -501,6 +502,14 @@ static bool of_property_present(const struct device_node *n, const char *p)
 static int of_property_read_u32(const struct device_node *n, const char *p,
 				u32 *v)
 {
+	if (!strcmp(p, "apple,board-id") || !strcmp(p, "apple,dram-vendor-id")) {
+		bool present = !strcmp(p, "apple,board-id") ? n->has_board_id : n->has_dram_vendor_id;
+
+		if (!present)
+			return -EINVAL;
+		*v = 0;
+		return 0;
+	}
 	assert(!strcmp(p, "reg"));
 	*v = n->reg;
 	return 0;
@@ -911,8 +920,35 @@ static int g15_vote(void)
 		commands++;
 	return ret;
 }
+#if HOST_HAS_PMP_HANDOFF
+static void test_pmp_handoff(void)
+{
+	struct device_node pmp = {};
+	struct device_node report = {};
+	struct device dev = { .of_node = &report };
+	struct apple_pmp_report rep = { .dev = &dev };
+
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	report.pmp = &pmp;
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	pmp.available = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = false;
+	pmp.has_dram_vendor_id = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = true;
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	assert(pmp.refs == 0);
+}
+#endif
+
 int main(void)
 {
+#if HOST_HAS_PMP_HANDOFF
+	test_pmp_handoff();
+#endif
 	unsigned int cases = 0;
 	(void)apple_pmp_start_init;
 	(void)apple_pmp_report_wait_t6030_14;

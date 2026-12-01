@@ -851,7 +851,7 @@ impl Drop for Firmware {
             secondary.stop();
         }
         self.primary.stop();
-        self.port.set_effort_full(false);
+        self.port.clear_effort_and_busy();
         self.primary.state.shared.set_full_effort_published(false);
         self.pool.stop_after_firmware();
         // RTKit destruction releases the mailbox power references. Clear the bridge while
@@ -1096,7 +1096,7 @@ impl Firmware {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
-        let effort = match self.effort.idle(now_ns, in_flight || submitted) {
+        let effort = match self.effort.idle(now_ns, in_flight) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
                 self.port.set_effort_full(false);
@@ -1117,7 +1117,7 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, in_flight || submitted);
+        let hold = self.idle_hold(now_ns, in_flight);
         Ok([effort, hold, busy_recheck].into_iter().flatten().min())
     }
 

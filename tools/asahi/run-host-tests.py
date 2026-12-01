@@ -205,6 +205,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-target', 'zero-named', 'no-call', 'lost-bss-success'), out()),
     'brcmf-join-scan-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
+    'brcmf-msgbuf-pktid-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
+                                   'publish-before-skb', 'release-reserved',
+                                   'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
     'brcmf-recovery-tests.py': [(out(), PASS)]
@@ -231,6 +235,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('bound-guard-reverted', 'owner-guard-reverted',
@@ -396,7 +401,7 @@ ASAHI_TESTS = {
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m5-ignores-bound',), []),
+        + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',

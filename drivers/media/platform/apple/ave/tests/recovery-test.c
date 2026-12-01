@@ -583,6 +583,13 @@ static void cpu_dart_filter(void)
 		.vcbar_mask = GENMASK_ULL(41, 11),
 		.vcbar_flags = AVE_COPROC_VCBAR_VALID | AVE_COPROC_VCBAR_M1_LOADER,
 		.vcbar_text_phys = true,
+		.text_link_cell = 0x423c,
+	};
+	/* The M5 Pro/Max: no link cell, a filter of register windows only. */
+	static const struct ave_variant t6050_v = {
+		.regs = &regs,
+		.vcbar_mask = U64_MAX,
+		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
 	};
 	const u64 text = 0x800a20000ULL, text_last = text + 0x114000 - 1;
 	const u64 alias = 0xf00114000ULL;
@@ -654,6 +661,22 @@ static void cpu_dart_filter(void)
 	ave_fw_read_dapf(&ave, e);
 	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "TEXT"));
 	assert(ave_fw_check_filter(&ave) == -ENODEV);
+
+	/* No DATA alias is demanded where the firmware has none, filter named or not. */
+	ave.variant = &t6050_v;
+	ave.data_alias = 0;
+	memset(dapf_regs, 0, sizeof(dapf_regs));
+	set_dapf(dapf_regs, 0, 0x31, 0x23a3e0c110ULL, 0x23a3e2881fULL);
+	set_dapf(dapf_regs, 1, 0x31, 0x23a3e58000ULL, 0x23a3e58003ULL);
+	ave_fw_read_dapf(&ave, e);
+	assert(!ave_fw_needs_data_alias(&ave));
+	assert(!ave_fw_filter_gap(&ave, e, &first, &last));
+	assert(ave_fw_check_filter(&ave) == 0);
+	ave.dapf = NULL;
+	assert(!ave_fw_needs_data_alias(&ave));
+	assert(ave_fw_check_filter(&ave) == 0);
+	ave.variant = &t8103_v;
+	assert(ave_fw_needs_data_alias(&ave));
 }
 
 int main(void)
