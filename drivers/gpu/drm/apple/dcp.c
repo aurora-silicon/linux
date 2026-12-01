@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/suspend.h>
 #include <linux/align.h>
@@ -63,6 +64,7 @@
 #include <drm/drm_vblank.h>
 
 #include "afk.h"
+#include "audio.h"
 #include "av.h"
 #include "cec.h"
 #include "dcp.h"
@@ -608,6 +610,7 @@ MODULE_PARM_DESC(t6041_dcpext,
 		 "T6041: drive the external display processors (default 1; 0 leaves them alone)");
 
 #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
+static struct platform_driver apple_platform_driver;
 static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
 static bool dcp_ext_idle_capable(struct apple_dcp *dcp);
 static void dcp_ext_idle_off_work(struct work_struct *work);
@@ -11243,6 +11246,7 @@ static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 	       !READ_ONCE(dcp->typec_cable_connected) &&
 	       !READ_ONCE(dcp->external_cable) &&
 	       !READ_ONCE(dcp->external_running) &&
+	       !dcp->ext_idle_audio_users &&
 	       !(dcp->connector && READ_ONCE(dcp->connector->connected));
 }
 
@@ -11522,21 +11526,64 @@ err_latch_fail:
 	WRITE_ONCE(dcp->crashed, true);
 }
 
-int dcp_ext_idle_wake(struct apple_dcp *dcp)
+static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 {
+	int ret;
+
 	if (!dcp || !dcp->ext_idle_initialized || !dcp_ext_idle_capable(dcp))
 		return 0;
 	guard(mutex)(&dcp->ext_idle_lock);
 	dcp->ext_idle_armed = false;
 	cancel_delayed_work(&dcp->ext_idle_wq);
-	if (dcp->ext_idle_state == DCP_EXT_IDLE_ON)
-		return 0;
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_CLOSED)
 		return -ENODEV;
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
+	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
+		ret = dcp_ext_idle_wake_locked(dcp);
+		if (ret)
+			return ret;
+	}
+	if (pin_audio)
+		dcp->ext_idle_audio_users++;
+	return 0;
+}
 
-	return dcp_ext_idle_wake_locked(dcp);
+int dcp_ext_idle_wake(struct apple_dcp *dcp)
+{
+	return dcp_ext_idle_wake_internal(dcp, false);
+}
+
+/*
+ * Keep an idle-capable external DCP powered while its DP audio device holds
+ * an ADMA TX channel open (ps_dispext*_adma sits under DISPEXT*_SYS).
+ */
+int dcp_audio_dma_get(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audio_dma_get, dev);
+	if (!dev || dev->driver != &apple_platform_driver.driver)
+		return 0;
+	return dcp_ext_idle_wake_internal(dev_get_drvdata(dev), true);
+}
+
+void dcp_audio_dma_put(struct device *dev)
+{
+	struct apple_dcp *dcp;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audio_dma_put, dev);
+	if (!dev || dev->driver != &apple_platform_driver.driver)
+		return;
+	dcp = dev_get_drvdata(dev);
+	if (!dcp || !dcp->ext_idle_initialized || !dcp_ext_idle_capable(dcp))
+		return;
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		if (WARN_ON(!dcp->ext_idle_audio_users))
+			return;
+		dcp->ext_idle_audio_users--;
+		if (dcp->ext_idle_audio_users)
+			return;
+	}
+	dcp_ext_idle_kick(dcp);
 }
 
 /*

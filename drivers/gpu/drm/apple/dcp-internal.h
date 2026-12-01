@@ -985,6 +985,7 @@ struct apple_dcp {
 		DCP_EXT_IDLE_CLOSED,
 	} ext_idle_state;
 	int ext_idle_err;
+	unsigned int ext_idle_audio_users;
 	bool ext_idle_armed;
 	bool ext_idle_paused;
 	bool ext_idle_domains_off;
