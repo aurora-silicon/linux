@@ -73,6 +73,7 @@ struct tas2764_priv {
 
 	bool dac_powered;
 	bool unmuted;
+	bool sdz_reg_disabled;
 	struct tas2764_sdz_group *sdz_group;
 
 	struct {
@@ -396,6 +397,8 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	 * cache is live again; disable_irq() nests across the amps sharing it.
 	 * ASoC resumes every suspended component, even after a failed suspend.
 	 */
+	tas2764->sdz_reg_disabled = false;
+
 	if (tas2764->irq_requested)
 		disable_irq(tas2764->irq);
 
@@ -415,8 +418,10 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 		if (tas2764->sdz_gpio)
 			gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
 
-		if (tas2764->sdz_reg)
+		if (tas2764->sdz_reg) {
 			regulator_disable(tas2764->sdz_reg);
+			tas2764->sdz_reg_disabled = true;
+		}
 	}
 
 cache_only:
@@ -474,10 +479,13 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	int ret;
 
 	if (!tas2764->sdz_group) {
-		ret = tas2764->sdz_reg ? regulator_enable(tas2764->sdz_reg) : 0;
-		if (ret) {
-			dev_err(tas2764->dev, "Failed to enable regulator\n");
-			goto out_irq;
+		if (tas2764->sdz_reg_disabled) {
+			ret = regulator_enable(tas2764->sdz_reg);
+			if (ret) {
+				dev_err(tas2764->dev, "Failed to enable regulator\n");
+				goto out_irq;
+			}
+			tas2764->sdz_reg_disabled = false;
 		}
 
 		if (tas2764->sdz_gpio)

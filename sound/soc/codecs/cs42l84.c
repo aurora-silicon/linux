@@ -1514,9 +1514,19 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 }
 
 /*
+ * Analog HSBIAS ramp-down / discharge settle time after writing
+ * CS42L84_MISC_DET_CTL (0x1474) = 0x03 (HSBIAS_CTL = 0.0 V,
+ * PDN_MIC_LVL_DET = 1). The codec exposes no digital completion bit for
+ * HSBIAS discharge; this mirrors the 10 ms CS42L83 bias settle floor with
+ * margin before masking detect interrupts and powering down MSM_BLOCK_EN1.
+ */
+#define CS42L84_SLEEP_HSBIAS_SETTLE_US		12000
+
+/*
  * Quiesce the codec before asserting reset. Bypass the cache so resume
- * restores the operating values. A value of -1 is a read and -2 is the
- * delay between disabling the codec paths and changing their state.
+ * restores the operating values. A value of -1 is a read and -2 waits
+ * CS42L84_SLEEP_HSBIAS_SETTLE_US for HSBIAS discharge after writing
+ * CS42L84_MISC_DET_CTL.
  */
 static const struct {
 	u16 reg;
@@ -1543,7 +1553,8 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
 		int val = cs42l84_sleep_seq[i].val;
 
 		if (val == -2) {
-			usleep_range(12000, 13000);
+			usleep_range(CS42L84_SLEEP_HSBIAS_SETTLE_US,
+				     CS42L84_SLEEP_HSBIAS_SETTLE_US + 1000);
 			continue;
 		}
 		if (val >= 0) {
