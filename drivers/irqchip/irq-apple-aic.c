@@ -1259,6 +1259,11 @@ static void build_fiq_affinity(struct aic_irq_chip *ic, struct device_node *aff)
  * mask everything before the commit, so that no line can end the final WFI, and
  * put it all back after. Linux never writes IRQ_CFG or these global registers
  * outside of config's enable bit, so they hold what the bootloader set.
+ *
+ * A hibernation image is restored after a reboot, with the masks and the IRQ
+ * configuration as the kernel that loaded the image left them: a line that
+ * kernel had no driver for stays masked. The image keeps what it saved when
+ * it was made, and puts it back the same way.
  */
 static struct {
 	u32 config;
@@ -1266,6 +1271,7 @@ static struct {
 	u32 cluster_prio;
 	u32 *irq_cfg;
 	bool saved;
+	bool hibernation;
 } aic_sleep;
 
 static int aic_syscore_suspend(void *data)
@@ -1273,7 +1279,7 @@ static int aic_syscore_suspend(void *data)
 	struct aic_irq_chip *ic = aic_irqc;
 	u32 die, i, off = 0;
 
-	if (!pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() && !aic_sleep.hibernation)
 		return 0;
 
 	aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
@@ -1353,6 +1359,19 @@ static void aic_syscore_resume(void *data)
 	}
 }
 
+static int aic_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	if (action == PM_HIBERNATION_PREPARE)
+		WRITE_ONCE(aic_sleep.hibernation, true);
+	else if (action == PM_POST_HIBERNATION)
+		WRITE_ONCE(aic_sleep.hibernation, false);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block aic_pm_nb = {
+	.notifier_call = aic_pm_notify,
+};
+
 static const struct syscore_ops aic_syscore_ops = {
 	.suspend = aic_syscore_suspend,
 	.resume = aic_syscore_resume,
@@ -1373,6 +1392,7 @@ static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 		return;
 
 	register_syscore(&aic_syscore);
+	register_pm_notifier(&aic_pm_nb);
 }
 #else
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
