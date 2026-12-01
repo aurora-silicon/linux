@@ -1790,6 +1790,21 @@ static void bcm4377_resume_recovery_stop(struct bcm4377_data *bcm4377)
 	flush_work(&bcm4377->hdev->cmd_sync_work);
 }
 
+static void bcm4377_resume_recovery_start(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	if (!bcm4377_resume_recovery_supported(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->resume_lock, flags);
+	bcm4377->resume_blocked = false;
+	bcm4377->resume_armed = bcm4377->resume_powered &&
+		bcm4377_resume_recovery_allowed(bcm4377->hdev);
+	bcm4377->resume_guarded = bcm4377->resume_armed;
+	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
+}
+
 static int bcm4377_hci_open(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
@@ -3246,7 +3261,8 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
 		return ret;
 	}
-	bt_dev_info(hdev, "firmware booted again after the sleep");
+	if (hdev_is_powered(hdev))
+		bt_dev_info(hdev, "firmware booted again after the sleep");
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
@@ -3259,6 +3275,10 @@ static void bcm4377_power_lost_work(struct work_struct *work)
 						 power_lost_work);
 
 	bcm4377_recover_power_lost(bcm4377, false);
+	/* A timeout that woke the last resume waiter may still be running. */
+	flush_work(&bcm4377->hdev->cmd_timer.work);
+	/* Even a failed recovery can be followed by a later successful open. */
+	bcm4377_resume_recovery_start(bcm4377);
 }
 
 static int bcm4377_suspend(struct device *dev)
@@ -3405,21 +3425,6 @@ out:
 		WRITE_ONCE(bcm4377->irq_blocked, false);
 	enable_irq(irq);
 	return ret;
-}
-
-static void bcm4377_resume_recovery_start(struct bcm4377_data *bcm4377)
-{
-	unsigned long flags;
-
-	if (!bcm4377_resume_recovery_supported(bcm4377))
-		return;
-
-	spin_lock_irqsave(&bcm4377->resume_lock, flags);
-	bcm4377->resume_blocked = false;
-	bcm4377->resume_armed = bcm4377->resume_powered &&
-		bcm4377_resume_recovery_allowed(bcm4377->hdev);
-	bcm4377->resume_guarded = bcm4377->resume_armed;
-	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
 static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)

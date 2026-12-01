@@ -32,8 +32,30 @@ static int hci_resume_sync(struct hci_dev *h)
 		queue_thaw_command(h);
 	return resume_error;
 }
-static int hci_dev_close_sync(struct hci_dev *h) {assert(req_locked);h->flags&=~HCI_UP;return bcm4377_hci_close(h);}
-static int hci_dev_open_sync(struct hci_dev *h) {assert(req_locked);int e=bcm4377_hci_open(h);if(!e)e=bcm4377_hci_post_init(h);if(!e)h->flags|=HCI_UP;return e;}
+
+static int hci_dev_close_sync(struct hci_dev *h)
+{
+	assert(req_locked);
+	cancel_delayed_work(&h->power_off);
+	if (!(h->flags & HCI_UP))
+		return 0;
+	h->flags &= ~(HCI_UP | HCI_AUTO_OFF | HCI_RUNNING);
+	return bcm4377_hci_close(h);
+}
+
+static int hci_dev_open_sync(struct hci_dev *h)
+{
+	int ret;
+
+	assert(req_locked);
+	ret = bcm4377_hci_open(h);
+	if (!ret)
+		ret = bcm4377_hci_post_init(h);
+	if (!ret)
+		h->flags |= HCI_UP | HCI_RUNNING;
+	return ret;
+}
+
 static void deliver_work(struct bcm4377_data *b) {if(b->resume_work.queued){b->resume_work.queued=0;bcm4377_resume_recovery_work(&b->resume_work);}}
 static void resume_cycle(struct device *dev) {assert(!bcm4377_suspend(dev));assert(!bcm4377_resume(dev));}
 static void recover(struct bcm4377_data *b) {hci_cmd_timeout(&b->hdev->cmd_timer.work);deliver_work(b);run_request(b->hdev);}
@@ -344,6 +366,8 @@ int main(int argc,char **argv) {
 		assert(reset_count == 1 && open_count == 1 && hci_resumes == 2);
 		assert(!hci_suspended && (h.flags & HCI_UP));
 		assert(bcm4377_timeout_blocked(&b) && !rebind_count);
+		recover(&b);
+		assert(reset_count == 1 && !rebind_count);
 
 		/* snapshot_release clears the image state and thaws workqueues. */
 		hibernation_clear_image_pending();
@@ -352,6 +376,11 @@ int main(int argc,char **argv) {
 		recover(&b);
 		break;
 	case 61:
+	case 64:
+	case 65:
+	case 66:
+		if (control == 64)
+			h.flags = 0;
 		/* The loaded image contains the state at .freeze with no .poweroff. */
 		workqueues_frozen = true;
 		rom_stage = 2;
@@ -366,20 +395,53 @@ int main(int argc,char **argv) {
 		bcm4377_ops.complete(&dev);
 		assert(!firmware_resume && !b.irq_blocked && b.rom_ready);
 		assert(rom_reads == 4 && flr_count == 1 && !reset_count && !hci_resumes);
-		assert(b.power_lost_work.queued && hci_suspended);
+		assert(b.power_lost_work.queued && hci_suspended == (control != 64));
+		recover(&b);
+		assert(!reset_count && !rebind_count);
 
+		if (control == 65)
+			reset_error = -EIO;
+		if (control == 66)
+			resume_error = -EIO;
+		timeout_during_resume = true;
+		late_thaw_timeout = true;
 		workqueues_frozen = false;
 		b.power_lost_work.queued = 0;
 		bcm4377_power_lost_work(&b.power_lost_work);
-		assert(!b.needs_reset && !b.rom_ready && !hci_suspended);
-		assert(reset_count == 1 && open_count == 1 && hci_resumes == 1);
-		assert((h.flags & HCI_UP) && !bcm4377_timeout_blocked(&b));
+		assert(!late_thaw_timeout && !rebind_count);
+		if (control == 64 || control == 65) {
+			assert(!hdev_is_powered(&h) && b.needs_reset && !open_count);
+			assert(reset_count == (control == 65) && !hci_resumes);
+			reset_error = 0;
+			hci_req_sync_lock(&h);
+			assert(!hci_dev_open_sync(&h));
+			hci_req_sync_unlock(&h);
+		} else {
+			assert(!hci_suspended && hci_resumes == 1);
+		}
+		assert(hdev_is_powered(&h) && !b.needs_reset && !b.rom_ready);
+		assert(reset_count == 1 + (control == 65) && open_count == 1);
+
+		/* The first runtime timeout must recover on the restored binding. */
+		recover(&b);
+		assert(reset_count == 1 + (control == 65) && rebind_count == 1);
+		break;
+	case 63:
+		h.flags |= HCI_AUTO_OFF;
+		h.power_off.work.queued = 1;
+		create_snapshot(&dev);
+		abort_poweroff(&dev, true);
+		assert(workqueues_frozen && pm_hibernation_image_pending());
+		assert(!hdev_is_powered(&h) && !(h.flags & (HCI_UP | HCI_RUNNING | HCI_AUTO_OFF)));
+		assert(!h.power_off.work.queued && !b.power_lost_work.queued);
+		assert(!reset_count && !open_count && !hci_resumes && b.needs_reset);
 		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 54 || control == 55 ||
-	    control == 58 || control == 60 || control == 62)
+	    control == 58 || (control >= 60 && control <= 62) ||
+	    (control >= 64 && control <= 66))
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

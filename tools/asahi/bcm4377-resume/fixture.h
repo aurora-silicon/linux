@@ -71,7 +71,7 @@ struct hci_dev {
 	unsigned short acl_mtu, le_mtu;
 	void *req_workqueue, *workqueue;
 	struct work_struct power_on, cmd_sync_work, cmd_work;
-	struct delayed_work cmd_timer, ncmd_timer;
+	struct delayed_work cmd_timer, ncmd_timer, power_off;
 	int req_lock, cmd_cnt, suspend_state, wake_reason, wake_addr_type;
 	bdaddr_t wake_addr;
 	int *req_skb;
@@ -235,6 +235,9 @@ static void flush_work(struct work_struct *w)
 		} else {
 			run_request(active->hdev);
 		}
+	} else if (w == &active->hdev->cmd_timer.work && late_thaw_timeout) {
+		late_thaw_timeout = false;
+		hci_cmd_timeout(w);
 	} else {
 		/* A flush cannot start the freezable firmware worker. */
 		assert(w != &active->power_lost_work || !w->queued || !workqueues_frozen);
@@ -246,10 +249,7 @@ static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hde
 static void flush_delayed_work(struct delayed_work *w)
 {
 	assert(w == &active->hdev->cmd_timer);
-	if (late_thaw_timeout) {
-		late_thaw_timeout = false;
-		hci_cmd_timeout(&w->work);
-	}
+	flush_work(&w->work);
 }
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}

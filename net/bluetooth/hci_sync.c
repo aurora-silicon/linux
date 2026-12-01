@@ -6076,11 +6076,14 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 /* Caller holds req_lock so a power change cannot interleave close and reopen. */
 int hci_reset_dev_sync(struct hci_dev *hdev)
 {
+	bool reopen;
 	int ret;
 
 	lockdep_assert_held(&hdev->req_lock);
+	/* Close cancels the power-off timer and clears HCI_AUTO_OFF. */
+	reopen = hdev_is_powered(hdev);
 	ret = hci_dev_close_sync(hdev);
-	if (!ret)
+	if (!ret && reopen)
 		ret = hci_dev_open_sync(hdev);
 	return ret;
 }

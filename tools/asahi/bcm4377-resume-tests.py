@@ -11,7 +11,9 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'endpoint-unwind', 'missed-snapshot-prepare',
                                       'latch-snapshot-prepare', 'frozen-poweroff-rollback',
                                       'skip-poweroff-resume', 'leak-poweroff-guard',
-                                      'block-poweroff-runtime', 'sync-image-restore'])
+                                      'block-poweroff-runtime', 'sync-image-restore',
+                                      'block-image-runtime', 'early-image-runtime', 'no-image-timeout-fence',
+                                      'reopen-auto-off'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -28,11 +30,12 @@ names = [
     'bcm4377_resume_recovery_invalidate', 'bcm4377_resume_recovery_sync',
     'bcm4377_resume_recovery_destroy', 'bcm4377_resume_recovery_work', 'bcm4377_timeout_blocked',
     'bcm4377_hci_reset', 'bcm4377_hci_timeout', 'bcm4377_resume_recovery_stop',
+    'bcm4377_resume_recovery_start',
     'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_setup_once', 'bcm4377_hci_setup',
     'bcm4377_clamp_acl_mtu', 'bcm4377_hci_post_init', 'bcm4377_hci_unregister_dev',
     'bcm4377_sleep_finish', 'bcm4377_recover_power_lost', 'bcm4377_power_lost_work',
     'bcm4377_suspend', 'bcm4377_poweroff', 'bcm4377_read_rom_ready', 'bcm4377_prepare_sleep_boot',
-    'bcm4377_resume_recovery_start', 'bcm4377_resume_common', 'bcm4377_resume',
+    'bcm4377_resume_common', 'bcm4377_resume',
     'bcm4377_restore', 'bcm4377_thaw', 'bcm4377_complete',
     'bcm4377_resume_noirq_common', 'bcm4377_resume_noirq', 'bcm4377_restore_noirq',
 ]
@@ -66,10 +69,19 @@ mutations={
                             '\n\t\t\telse\n\t\t\t\tbcm4377_resume_recovery_start(bcm4377);', '', 62),
  'sync-image-restore': ('bcm4377_resume_common', 'if (bcm4377->powering_off) {',
                         'if (true) {', 61),
+ 'block-image-runtime': ('bcm4377_power_lost_work', 'bcm4377_resume_recovery_start(bcm4377);', '', 61),
+ 'early-image-runtime': ('bcm4377_power_lost_work', 'bcm4377_recover_power_lost(bcm4377, false);',
+                         'bcm4377_resume_recovery_start(bcm4377);\n'
+                         '\tbcm4377_recover_power_lost(bcm4377, false);', 61),
+ 'no-image-timeout-fence': ('bcm4377_power_lost_work', 'flush_work(&bcm4377->hdev->cmd_timer.work);', '', 61),
+ 'reopen-auto-off': ('hci_reset_dev_sync', 'reopen = hdev_is_powered(hdev);', 'reopen = true;', 63),
 }
+core_bodies = {n: extract(core, n) for n in ('hci_cmd_sync_cancel_sync', 'hci_reset_dev_sync')}
 if a.mutation:
- n,old,new,case=mutations[a.mutation];assert old in bodies[n];bodies[n]=bodies[n].replace(old,new,1)
-core_bodies = {'hci_cmd_sync_cancel_sync': extract(core, 'hci_cmd_sync_cancel_sync')}
+    name, old, new, case = mutations[a.mutation]
+    functions = core_bodies if name in core_bodies else bodies
+    assert old in functions[name]
+    functions[name] = functions[name].replace(old, new, 1)
 core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_timeout',
                    'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev')})
 # The fixture models UP as a mask; the core uses a bit index.
@@ -108,14 +120,14 @@ static int send_ptb(struct bcm4377_data *,const struct firmware *);
 '''
 code = (rom_macros + '\n' + fixture + hw_enum + hibernation_state + hw_macros
         + table_callbacks + hw_table + resume_decls + '\n'.join(bodies.values()) + pm_ops + '\n'
-        + '\n'.join(core_bodies.values()) + extract(core, 'hci_reset_dev_sync')
+        + '\n'.join(core_bodies.values())
         + (r / 'tools/asahi/bcm4377-resume/controls.c').read_text())
 (o/'production.c').write_text(code);env=dict(os.environ,TMPDIR=str(o/'tmp'))
 c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-function','-Wno-unused-parameter','-fsanitize=address,undefined','-fno-pie','-no-pie',str(o/'production.c'),'-o',str(o/'controls')],env=env,capture_output=True,text=True)
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
-for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(63)):
+for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(67)):
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
 expected=-6 if a.old_ref or a.mutation else 0
