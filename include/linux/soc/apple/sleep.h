@@ -104,6 +104,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 void apple_sleep_set_commit_stops_coprocs(bool enable);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
+bool apple_sleep_enclave_registered(void);
 int apple_sleep_coprocs_stop_all(void);
 bool apple_sleep_coprocs_ans_stopped(void);
 
@@ -268,6 +269,9 @@ void apple_sleep_debug_link_cut_wake(void);
 /* The radio's host has its port back after a real sleep, so the next commit may stop it. */
 void apple_sleep_radio_port_up(void);
 
+/* T6050: whether the sleep driver can take the radio port down for a runtime recycle. */
+bool apple_sleep_radio_port_ready(void);
+
 /*
  * T6050: from the radio host's noirq suspend, with its DART saved and gated: the port's link
  * shutdown. An error means nothing was written and the sleep must be refused.
@@ -400,6 +404,11 @@ static inline int apple_sleep_enclave_stop_all(void)
 	return 0;
 }
 
+static inline bool apple_sleep_enclave_registered(void)
+{
+	return false;
+}
+
 static inline int apple_sleep_coprocs_stop_all(void)
 {
 	return 0;
@@ -519,6 +528,11 @@ static inline void apple_sleep_debug_link_cut_wake(void)
 
 static inline void apple_sleep_radio_port_up(void)
 {
+}
+
+static inline bool apple_sleep_radio_port_ready(void)
+{
+	return false;
 }
 
 static inline int apple_sleep_radio_port_down(void)

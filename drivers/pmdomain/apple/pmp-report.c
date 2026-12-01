@@ -46,6 +46,7 @@
 #include "pmp-dram.h"
 #include "pmp-ane.h"
 #include "pmp-floor-gov.h"
+#include "pmp-handoff.h"
 
 #define PMP_REPORT_READY 0x1
 
@@ -2474,6 +2475,23 @@ static int apple_pmp_report_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops, apple_pmp_report_suspend,
 				apple_pmp_report_resume);
 
+/*
+ * Whether to wait for the PMP to run. A report that names an enabled PMP in
+ * apple,pmp whose board values the boot loader did not fill in keeps its
+ * requests to itself: that PMP never starts. Any other report waits for it.
+ */
+static bool apple_pmp_report_pmp_handed_over(struct apple_pmp_report *rep)
+{
+	struct device_node *pmp = of_parse_phandle(rep->dev->of_node, "apple,pmp", 0);
+	bool wait = !pmp || !of_device_is_available(pmp) ||
+		    apple_pmp_has_board_values(pmp);
+
+	if (!wait)
+		dev_info(rep->dev, "%pOF was not handed over; not waiting for it\n", pmp);
+	of_node_put(pmp);
+	return wait;
+}
+
 static int apple_pmp_report_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2565,7 +2583,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create child devices\n");
 
-	if (rep->defer)
+	if (rep->defer && apple_pmp_report_pmp_handed_over(rep))
 		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &rep->ready_work, 0);
 

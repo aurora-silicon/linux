@@ -206,6 +206,7 @@
 
 	ecluster_opp: opp-table-0 {
 		compatible = "operating-points-v2";
+		opp-shared;
 
 		opp01 {
 			opp-hz = /bits/ 64 <600000000>;
@@ -241,6 +242,7 @@
 
 	pcluster_opp: opp-table-1 {
 		compatible = "operating-points-v2";
+		opp-shared;
 
 		opp01 {
 			opp-hz = /bits/ 64 <600000000>;
@@ -1501,7 +1503,6 @@
 			interrupt-names = "send-empty", "send-not-empty",
 				"recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
-			status = "disabled";
 		};
 
 		aop_dart: iommu@24a808000 {
@@ -1510,7 +1511,6 @@
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 300 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
 		};
 
 		aop_admac: dma-controller@24a980000 {
@@ -1523,7 +1523,6 @@
 					      <&aic AIC_IRQ 321 IRQ_TYPE_LEVEL_HIGH>,
 					      <0>;
 			iommus = <&aop_dart 7>;
-			status = "disabled";
 		};
 
 		aop: aop@24ac00000 {
@@ -1533,8 +1532,6 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&aop_dart 0>;
-
-			status = "disabled";
 
 			aop_audio: audio {
 				compatible = "apple,t8103-aop-audio", "apple,aop-audio";
@@ -1958,6 +1955,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -2191,6 +2189,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 
