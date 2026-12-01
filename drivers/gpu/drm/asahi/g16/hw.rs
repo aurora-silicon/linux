@@ -546,7 +546,8 @@ pub(crate) mod t8122 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: false,
-        supports_render_scs: false,
+        // EXPERIMENT (RT-HVTRACE): admit render ray-query scratch on G15G (T8122, J615); unmeasured.
+        supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
