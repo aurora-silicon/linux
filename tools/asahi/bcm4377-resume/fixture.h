@@ -14,8 +14,7 @@
 #define bt_dev_info(...) ((void)0)
 #define HCI_DEV_SUSPEND 1
 #define HCI_DEV_RESUME 2
-#define BT_RUNNING 0
-#define BT_SUSPEND_DISCONNECT 1
+enum suspended_state { BT_RUNNING, BT_SUSPEND_DISCONNECT };
 #define HCI_UP_INDEX 5
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
@@ -248,7 +247,19 @@ static void flush_work(struct work_struct *w)
 		w->queued = 0;
 	}
 }
-static void cancel_work_sync(struct work_struct *w) {if(producer_pause){pthread_barrier_wait(&producer_release);pthread_join(producer_thread,NULL);producer_pause=false;}w->queued=0;}
+
+static bool cancel_work_sync(struct work_struct *w)
+{
+	bool pending = w->queued;
+
+	if (w == &active->resume_work && producer_pause) {
+		pthread_barrier_wait(&producer_release);
+		pthread_join(producer_thread, NULL);
+		producer_pause = false;
+	}
+	w->queued = 0;
+	return pending;
+}
 static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hdev->cmd_timer){timer_fences++;if(old_timeout_at_fence){old_timeout_at_fence=false;hci_cmd_timeout(&w->work);}}w->work.queued=0;}
 static void flush_delayed_work(struct delayed_work *w)
 {
@@ -323,6 +334,27 @@ static int pci_read_config_dword(struct pci_dev *p, int where, u32 *value)
 #define panic(...) abort()
 static int pcibios_err_to_errno(int err) { return -EIO; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) {}
+static struct pci_dev *pci_upstream_bridge(struct pci_dev *p)
+{
+	assert(p == active->pdev);
+	return NULL;
+}
+
+static bool pci_dev_trylock(struct pci_dev *p)
+{
+	assert(p == active->pdev);
+	if (pci_device_locked)
+		return false;
+	pci_device_locked = true;
+	return true;
+}
+
+static void pci_dev_unlock(struct pci_dev *p)
+{
+	assert(p == active->pdev && pci_device_locked);
+	pci_device_locked = false;
+}
+
 static int pci_reset_function_locked(struct pci_dev *p)
 {
 	assert(p == active->pdev && active->own_reset && active->irq_blocked);
@@ -350,14 +382,29 @@ static u32 ioread32(void *addr)
 static int hci_suspend_dev(struct hci_dev *h);
 static int hci_resume_dev(struct hci_dev *h);
 static void hci_unregister_dev(struct hci_dev *h) {assert(!request.fn&&!active->resume_work.queued&&!active_running);h->flags|=HCI_UNREGISTER;unregistered++;}
-static int hci_dev_close_sync(struct hci_dev *h);
+static int __hci_dev_close_sync(struct hci_dev *h);
+int hci_dev_close_sync(struct hci_dev *h);
 static int hci_dev_open_sync(struct hci_dev *h);
 int hci_reset_dev_sync(struct hci_dev *h);
 
 static void atomic_set(int *v,int n) {*v=n;}
 static int hci_skb_opcode(int *p) {return *p;}
-static bool mgmt_powering_down(struct hci_dev *h) {return h->flags&HCI_POWERING_DOWN;}
-static void hci_req_sync_lock(struct hci_dev *h) {assert(!req_locked);req_locked=true;}
+static bool close_before_req_lock, pending_power_off;
+static bool mgmt_powering_down(struct hci_dev *h)
+{
+	return (h->flags & HCI_POWERING_DOWN) || pending_power_off;
+}
+
+static void hci_req_sync_lock(struct hci_dev *h)
+{
+	assert(!req_locked);
+	req_locked = true;
+	/* Run a competing close before handing req_lock to the caller. */
+	if (close_before_req_lock) {
+		close_before_req_lock = false;
+		assert(!hci_dev_close_sync(h));
+	}
+}
 static void hci_req_sync_unlock(struct hci_dev *h) {assert(req_locked);req_locked=false;}
 static int hci_suspend_sync(struct hci_dev *h)
 {

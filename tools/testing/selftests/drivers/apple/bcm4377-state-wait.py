@@ -17,7 +17,7 @@ def recovery_program(source):
 #include <stdbool.h>
 #include <string.h>
 #include <errno.h>
-struct pci_dev { unsigned refs; };
+struct pci_dev { unsigned refs; bool locked; struct pci_dev *bridge; };
 struct work_struct { unsigned unused; };
 struct bcm4377_hw { bool disable_aspm; };
 struct ring_state { unsigned value; };
@@ -37,7 +37,6 @@ struct bcm4377_data {
 };
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots;
-static bool pci_device_locked;
 static int reset_error;
 static void *bcm4377_reset_wq = (void *)1;
 static struct bcm4377_reset_work rebind;
@@ -71,14 +70,25 @@ static int reset_function(struct pci_dev *p)
     pci_resets++;
     return reset_error;
 }
-static int pci_reset_function(struct pci_dev *p)
+static struct pci_dev *pci_upstream_bridge(struct pci_dev *p)
 {
-    assert(!pci_device_locked);
-    return reset_function(p);
+    return p->bridge;
+}
+static bool pci_dev_trylock(struct pci_dev *p)
+{
+    if (p->locked)
+        return false;
+    p->locked = true;
+    return true;
+}
+static void pci_dev_unlock(struct pci_dev *p)
+{
+    assert(p->locked);
+    p->locked = false;
 }
 static int pci_reset_function_locked(struct pci_dev *p)
 {
-    assert(pci_device_locked);
+    assert(p->locked && (!p->bridge || p->bridge->locked || resetting->reset_with_pci_lock));
     return reset_function(p);
 }
 static void msleep(unsigned ms) { assert(ms==100); }
@@ -91,11 +101,13 @@ static bool pm_hibernation_image_pending(void) { return false; }
     body = definition(source, 'static bool bcm4377_timeout_blocked(')
     body += definition(source, 'static void bcm4377_queue_rebind(')
     body += definition(source, 'static void bcm4377_hci_reset(struct hci_dev *hdev)\n{')
+    body += definition(source, 'static int bcm4377_reset_function(')
     body += definition(source, 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')
     tests = r'''
 int main(void)
 {
-    struct pci_dev pci={0};struct bcm4377_data b={.pdev=&pci,.rebind_work=&rebind};
+    struct pci_dev bridge={0},pci={.bridge=&bridge};
+    struct bcm4377_data b={.pdev=&pci,.rebind_work=&rebind};
     struct hci_dev h={.data=&b};b.hdev=&h;resetting=&b;
     b.dma_window_base=0x10000100000UL;
     bcm4377_hci_reset(&h);
@@ -133,9 +145,15 @@ int main(void)
     assert(!b.rom_ready && !b.needs_reset && !b.own_reset);
     assert(!bcm4377_pci_reset(&b) && pci_resets == 3 && boots == 3);
     assert(irq_disables == 4 && irq_enables == 4);
-    pci_device_locked = b.reset_with_pci_lock = true;
+    pci.locked = b.reset_with_pci_lock = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 4 && boots == 4);
     assert(irq_disables == 5 && irq_enables == 5);
+    b.reset_with_pci_lock = false;
+    assert(bcm4377_pci_reset(&b) == -EAGAIN && pci.locked && !bridge.locked);
+    pci.locked = false;
+    bridge.locked = true;
+    assert(bcm4377_pci_reset(&b) == -EAGAIN && !pci.locked && bridge.locked);
+    assert(pci_resets == 4 && boots == 4 && !b.own_reset);
     return 0;
 }
 '''

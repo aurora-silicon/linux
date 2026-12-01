@@ -15,7 +15,11 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'block-image-runtime', 'early-image-runtime', 'no-image-timeout-fence',
                                       'reopen-auto-off', 'leave-hci-suspended',
                                       'cold-device-test', 'guard-pre-image-abort',
-                                      'skip-resume-on-power-update-error'])
+                                      'skip-resume-on-power-update-error', 'flush-frozen-firmware',
+                                      'cancel-firmware-recovery', 'close-keeps-suspend-state',
+                                      'reset-after-reopen', 'suspend-after-close',
+                                      'reset-without-pci-trylock', 'ignore-pending-recovery-error',
+                                      'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -27,7 +31,8 @@ def extract(s,n):
 s=(r/'drivers/bluetooth/hci_bcm4377.c').read_text();core=(r/'net/bluetooth/hci_sync.c').read_text();core_hci=(r/'net/bluetooth/hci_core.c').read_text()
 hibernate = (r / 'kernel/power/hibernate.c').read_text()
 names = [
-    'bcm4377_setup_retry_allowed', 'bcm4377_queue_setup_retry', 'bcm4377_setup_retry_work',
+    'bcm4377_reset_function', 'bcm4377_setup_retry_allowed', 'bcm4377_queue_setup_retry',
+    'bcm4377_setup_retry_work',
     'bcm4377_resume_recovery_supported', 'bcm4377_resume_recovery_allowed',
     'bcm4377_resume_recovery_invalidate', 'bcm4377_resume_recovery_sync',
     'bcm4377_resume_recovery_destroy', 'bcm4377_resume_recovery_work', 'bcm4377_timeout_blocked',
@@ -36,6 +41,7 @@ names = [
     'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_setup_once', 'bcm4377_hci_setup',
     'bcm4377_clamp_acl_mtu', 'bcm4377_hci_post_init', 'bcm4377_hci_unregister_dev',
     'bcm4377_sleep_finish', 'bcm4377_recover_power_lost', 'bcm4377_power_lost_work',
+    'bcm4377_finish_power_lost_locked',
     'bcm4377_suspend', 'bcm4377_poweroff', 'bcm4377_read_rom_ready', 'bcm4377_prepare_sleep_boot',
     'bcm4377_resume_common', 'bcm4377_resume',
     'bcm4377_restore', 'bcm4377_thaw', 'bcm4377_complete',
@@ -67,8 +73,8 @@ mutations={
  'skip-poweroff-resume': ('bcm4377_recover_power_lost', 'ret = hci_resume_dev(hdev);',
                           'ret = pci_locked ? 0 : hci_resume_dev(hdev);', 60),
  'leak-poweroff-guard': ('bcm4377_restore', 'WRITE_ONCE(bcm4377->thawing, false);', '', 60),
- 'block-poweroff-runtime': ('bcm4377_resume_common',
-                            '\n\t\t\telse\n\t\t\t\tbcm4377_resume_recovery_start(bcm4377);', '', 62),
+ 'block-poweroff-runtime': ('bcm4377_finish_power_lost_locked',
+                            'bcm4377_resume_recovery_start(bcm4377);', '', 62),
  'sync-image-restore': ('bcm4377_resume_common', 'if (bcm4377->powering_off) {',
                         'if (true) {', 61),
  'block-image-runtime': ('bcm4377_power_lost_work', 'bcm4377_resume_recovery_start(bcm4377);', '', 61),
@@ -77,22 +83,41 @@ mutations={
                          '\tbcm4377_recover_power_lost(bcm4377, false);', 61),
  'no-image-timeout-fence': ('bcm4377_power_lost_work', 'flush_work(&bcm4377->hdev->cmd_timer.work);', '', 61),
  'reopen-auto-off': ('hci_reset_dev_sync', 'reopen = hdev_is_powered(hdev);', 'reopen = true;', 63),
- 'leave-hci-suspended': ('hci_reset_dev_sync', 'hdev->suspended = false;', '', 65),
+ 'leave-hci-suspended': ('hci_reset_dev_sync', 'hci_clear_suspend_state(hdev);', 'return ret;', 65),
  'cold-device-test': ('bcm4377_restore', 'if (pm_hibernation_image_restored())', 'if (true)', 67),
  'guard-pre-image-abort': ('bcm4377_restore_noirq', 'bcm4377->powering_off ||',
                            'true || bcm4377->powering_off ||', 68),
  'skip-resume-on-power-update-error': ('bcm4377_recover_power_lost', 'ret = hci_resume_dev(hdev);',
                                        'if (reset_ret)\n\t\treturn reset_ret;\n'
                                        '\tret = hci_resume_dev(hdev);', 69),
+ 'flush-frozen-firmware': ('bcm4377_suspend', 'if (cancel_work_sync(&bcm4377->power_lost_work)) {',
+                           'flush_work(&bcm4377->power_lost_work);\n\tif (false) {', (70, 71)),
+ 'cancel-firmware-recovery': ('bcm4377_suspend', 'ret = bcm4377_finish_power_lost_locked(bcm4377);',
+                              'ret = 0;', 70),
+ 'close-keeps-suspend-state': ('hci_dev_close_sync', 'hci_clear_suspend_state(hdev);', '', 72),
+ 'reset-after-reopen': ('bcm4377_recover_power_lost', 'bcm4377->needs_reset && ', '', 73),
+ 'suspend-after-close': ('hci_suspend_dev',
+                         'hci_req_sync_lock(hdev);\n'
+                         '\t/* Close may have won the request lock after command cancellation. */\n'
+                         '\tif (!hdev_is_powered(hdev) ||\n'
+                         '\t    hci_dev_test_flag(hdev, HCI_UNREGISTER)) {\n'
+                         '\t\thci_req_sync_unlock(hdev);\n\t\treturn 0;\n\t}',
+                         'hci_req_sync_lock(hdev);', 74),
+ 'reset-without-pci-trylock': ('bcm4377_reset_function', '!pci_dev_trylock(pdev)', 'false', 75),
+ 'ignore-pending-recovery-error': ('bcm4377_suspend', 'if (ret)\n\t\t\treturn ret;', '', 76),
+ 'skip-resume-on-pending-power-off': ('hci_resume_dev', 'if (!hdev->suspended ||',
+                                     'if (mgmt_powering_down(hdev) || !hdev->suspended ||', 77),
+ 'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
 }
-core_bodies = {n: extract(core, n) for n in ('hci_cmd_sync_cancel_sync', 'hci_reset_dev_sync')}
+core_bodies = {n: extract(core, n) for n in ('hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state',
+                                          'hci_dev_close_sync', 'hci_reset_dev_sync')}
+core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_timeout',
+                   'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev')})
 if a.mutation:
-    name, old, new, case = mutations[a.mutation]
+    name, old, new, cases = mutations[a.mutation]
     functions = core_bodies if name in core_bodies else bodies
     assert old in functions[name]
     functions[name] = functions[name].replace(old, new, 1)
-core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_timeout',
-                   'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev')})
 # The fixture models UP as a mask; the core uses a bit index.
 core_bodies={n:v.replace('test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,') for n,v in core_bodies.items()}
 bodies['bcm4377_recover_power_lost'] = bodies['bcm4377_recover_power_lost'].replace(
@@ -137,7 +162,11 @@ c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-fu
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
-for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(70)):
+if a.mutation:
+    cases = (cases,) if isinstance(cases, int) else cases
+else:
+    cases = (0, 1, 2, 28) if a.old_ref else range(78)
+for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
 expected=-6 if a.old_ref or a.mutation else 0

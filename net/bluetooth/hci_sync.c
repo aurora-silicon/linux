@@ -5550,7 +5550,7 @@ static int hci_dev_shutdown(struct hci_dev *hdev)
 	return err;
 }
 
-int hci_dev_close_sync(struct hci_dev *hdev)
+static int __hci_dev_close_sync(struct hci_dev *hdev)
 {
 	bool auto_off;
 	int err = 0;
@@ -5702,6 +5702,28 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 
 	hci_dev_put(hdev);
 	return err;
+}
+
+static void hci_clear_suspend_state(struct hci_dev *hdev)
+{
+	lockdep_assert_held(&hdev->req_lock);
+
+	hdev->suspended = false;
+	hdev->suspend_state = BT_RUNNING;
+	hdev->scanning_paused = false;
+	hdev->advertising_paused = false;
+	hdev->advertising_old_state = 0;
+	hdev->discovery_paused = false;
+}
+
+int hci_dev_close_sync(struct hci_dev *hdev)
+{
+	int ret;
+
+	ret = __hci_dev_close_sync(hdev);
+	/* Powering off ends this suspend and any paused activities. */
+	hci_clear_suspend_state(hdev);
+	return ret;
 }
 
 /* This function perform power on HCI command sequence as follows:
@@ -6082,18 +6104,13 @@ int hci_reset_dev_sync(struct hci_dev *hdev)
 	lockdep_assert_held(&hdev->req_lock);
 	/* Close cancels the power-off timer and clears HCI_AUTO_OFF. */
 	reopen = hdev_is_powered(hdev);
-	ret = hci_dev_close_sync(hdev);
+	/* Preserve the paused activities for resume if the controller reopens. */
+	ret = __hci_dev_close_sync(hdev);
 	if (!ret && reopen)
 		ret = hci_dev_open_sync(hdev);
 	/* A later open of a closed controller starts with fresh HCI state. */
-	if (!test_bit(HCI_UP, &hdev->flags) && hdev->suspended) {
-		hdev->suspended = false;
-		hdev->suspend_state = BT_RUNNING;
-		hdev->scanning_paused = false;
-		hdev->advertising_paused = false;
-		hdev->advertising_old_state = 0;
-		hdev->discovery_paused = false;
-	}
+	if (!test_bit(HCI_UP, &hdev->flags))
+		hci_clear_suspend_state(hdev);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(hci_reset_dev_sync);
@@ -6694,6 +6711,7 @@ int hci_resume_sync(struct hci_dev *hdev)
 		return 0;
 
 	hdev->suspended = false;
+	hdev->suspend_state = BT_RUNNING;
 
 	/* Restore event mask */
 	hci_set_event_mask_sync(hdev);

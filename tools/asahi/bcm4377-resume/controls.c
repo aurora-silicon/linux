@@ -27,6 +27,7 @@ static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
 	h->suspended = false;
+	h->suspend_state = BT_RUNNING;
 	h->scanning_paused = false;
 	h->advertising_paused = false;
 	h->advertising_old_state = 0;
@@ -38,7 +39,7 @@ static int hci_resume_sync(struct hci_dev *h)
 	return resume_error;
 }
 
-static int hci_dev_close_sync(struct hci_dev *h)
+static int __hci_dev_close_sync(struct hci_dev *h)
 {
 	assert(req_locked);
 	cancel_delayed_work(&h->power_off);
@@ -86,6 +87,34 @@ static void abort_poweroff(struct device *dev, bool noirq)
 	assert(!bcm4377_ops.restore(dev));
 	pci_device_locked = false;
 	bcm4377_ops.complete(dev);
+}
+
+static void restore_image(struct device *dev)
+{
+	workqueues_frozen = true;
+	pci_device_locked = true;
+	assert(!bcm4377_ops.freeze(dev));
+	hibernation_image_restored = true;
+	assert(!bcm4377_ops.restore_noirq(dev));
+	assert(!bcm4377_ops.restore(dev));
+	hibernation_image_restored = false;
+	pci_device_locked = false;
+	bcm4377_ops.complete(dev);
+}
+
+static void run_firmware_worker(struct bcm4377_data *b)
+{
+	assert(b->power_lost_work.queued);
+	workqueues_frozen = false;
+	b->power_lost_work.queued = 0;
+	bcm4377_power_lost_work(&b->power_lost_work);
+}
+
+static void assert_hci_running_state(struct hci_dev *h)
+{
+	assert(!h->suspended && h->suspend_state == BT_RUNNING);
+	assert(!h->scanning_paused && !h->advertising_paused);
+	assert(!h->advertising_old_state && !h->discovery_paused);
 }
 
 int main(int argc,char **argv) {
@@ -152,7 +181,19 @@ int main(int argc,char **argv) {
  case 24: resume_cycle(&dev);bcm4377_hci_timeout(&h);deliver_work(&b);bcm4377_hci_unregister_dev(&h);assert(unregistered==1&&!reset_count&&!request.fn);break;
  case 25: resume_cycle(&dev);allocation_error=true;recover(&b);allocation_error=false;recover(&b);assert(!reset_count&&!request.fn);break;
  case 26: resume_cycle(&dev);submit_error=-ENODEV;recover(&b);submit_error=0;recover(&b);assert(!reset_count&&!request.fn);break;
- case 27: suspend_error=-EBUSY;assert(bcm4377_suspend(&dev)==-EBUSY);assert(!quiesces&&!b.resume_powered);recover(&b);assert(!reset_count&&(h.flags&HCI_UP));suspend_error=0;resume_cycle(&dev);recover(&b);assert(reset_count==1);break;
+	case 27:
+		suspend_error = -EBUSY;
+		late_thaw_timeout = true;
+		assert(bcm4377_suspend(&dev) == -EBUSY);
+		assert(!quiesces && !b.resume_powered && !late_thaw_timeout);
+		assert(!b.resume_blocked && !rebind_count);
+		recover(&b);
+		assert(!reset_count && (h.flags & HCI_UP) && rebind_count == 1);
+		suspend_error = 0;
+		resume_cycle(&dev);
+		recover(&b);
+		assert(reset_count == 1);
+		break;
  case 28: resume_cycle(&dev);recover(&b);resume_cycle(&dev);recover(&b);assert(reset_count==2&&cal_count==2&&addr_count==2);break;
  case 29: h.flags=HCI_SETUP|HCI_AUTO_OFF;cal_failures=1;assert(bcm4377_hci_setup(&h)==-ETIMEDOUT);bcm4377_hci_close(&h);assert(b.setup_retry_pending&&b.setup_retry_work.work.queued);assert(!reset_count&&!b.resume_work.queued);break;
  case 30: resume_cycle(&dev);b.bdaddr=zero;recover(&b);assert(!bacmp(&h.bdaddr,&setup));break;
@@ -478,9 +519,97 @@ int main(int argc,char **argv) {
 		assert(rom_stage == 2 && rom_rti == 2);
 		assert(hci_resumes == 1 && hdev_is_powered(&h) && !h.suspended);
 		break;
+	case 70:
+		/* Dark wake starts another device suspend without thawing workqueues. */
+		workqueues_frozen = true;
+		pci_device_locked = true;
+		firmware_resume = true;
+		resume_cycle(&dev);
+		assert(b.power_lost_work.queued && h.suspended && !hci_resumes);
+		ring_open_failures = 1;
+		late_thaw_timeout = true;
+		assert(!bcm4377_ops.suspend(&dev));
+		assert(!b.power_lost_work.queued && !b.reset_with_pci_lock);
+		assert(!late_thaw_timeout && !b.thawing && !b.needs_reset);
+		assert(reset_count == 2 && open_count == 2 && hci_resumes == 1);
+		assert(h.suspended && b.quiesced && quiesces == 2);
+		assert(!bcm4377_ops.resume(&dev));
+		pci_device_locked = false;
+		run_firmware_worker(&b);
+		assert(reset_count == 3 && open_count == 3 && hci_resumes == 2);
+		assert_hci_running_state(&h);
+		break;
+	case 71:
+		/* SNAPSHOT_POWER_OFF can follow image restore before SNAPSHOT_FREE. */
+		restore_image(&dev);
+		assert(b.power_lost_work.queued && h.suspended && !hci_resumes);
+		abort_poweroff(&dev, true);
+		assert(workqueues_frozen && !b.power_lost_work.queued);
+		assert(!b.powering_off && !b.needs_reset && !b.quiesced);
+		assert(reset_count == 2 && open_count == 2 && hci_resumes == 2);
+		assert_hci_running_state(&h);
+		break;
+	case 72:
+	case 73:
+		restore_image(&dev);
+		assert(h.suspended);
+		hci_req_sync_lock(&h);
+		assert(!hci_dev_close_sync(&h));
+		assert_hci_running_state(&h);
+		if (control == 73)
+			assert(!hci_dev_open_sync(&h));
+		hci_req_sync_unlock(&h);
+		run_firmware_worker(&b);
+		assert(!hci_resumes && !b.resume_blocked);
+		if (control == 72) {
+			assert(!hdev_is_powered(&h) && !reset_count && !open_count);
+			hci_req_sync_lock(&h);
+			assert(!hci_dev_open_sync(&h));
+			hci_req_sync_unlock(&h);
+		}
+		assert(hdev_is_powered(&h) && reset_count == 1 && open_count == 1);
+		assert_hci_running_state(&h);
+		break;
+	case 74:
+		close_before_req_lock = true;
+		assert(!bcm4377_ops.suspend(&dev));
+		assert(!close_before_req_lock && !hdev_is_powered(&h));
+		assert(!bcm4377_ops.thaw(&dev));
+		hci_req_sync_lock(&h);
+		assert(!hci_dev_open_sync(&h));
+		hci_req_sync_unlock(&h);
+		assert_hci_running_state(&h);
+		break;
+	case 75:
+		/* A recovering HCI request cannot wait for PM or unbind. */
+		pci_device_locked = true;
+		hci_req_sync_lock(&h);
+		assert(bcm4377_reset_function(&b, false) == -EAGAIN);
+		hci_req_sync_unlock(&h);
+		assert(pci_device_locked && !b.own_reset && !flr_count);
+		break;
+	case 76:
+		restore_image(&dev);
+		reset_error = -EIO;
+		pci_device_locked = true;
+		assert(bcm4377_ops.poweroff(&dev) == -EIO);
+		pci_device_locked = false;
+		assert(!b.power_lost_work.queued && !b.powering_off && !b.thawing);
+		assert(!b.resume_blocked && b.needs_reset && !hdev_is_powered(&h));
+		assert_hci_running_state(&h);
+		break;
+	case 77:
+		/* A pending power-off command may fail and leave HCI up. */
+		restore_image(&dev);
+		pending_power_off = true;
+		run_firmware_worker(&b);
+		pending_power_off = false;
+		assert(hdev_is_powered(&h) && hci_resumes == 1);
+		assert_hci_running_state(&h);
+		break;
  default:abort();
  }
-	if (control == 6 || control == 44 || control == 45 ||
+	if (control == 6 || control == 27 || control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 54 || control == 55 ||
 	    control == 58 || (control >= 60 && control <= 62) ||
 	    (control >= 64 && control <= 66) || control == 69)

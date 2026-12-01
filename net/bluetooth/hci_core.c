@@ -2808,6 +2808,7 @@ static void hci_cancel_cmd_sync(struct hci_dev *hdev, int err)
 /* Suspend HCI device */
 int hci_suspend_dev(struct hci_dev *hdev)
 {
+	enum suspended_state state;
 	int ret;
 
 	bt_dev_dbg(hdev, "");
@@ -2825,11 +2826,18 @@ int hci_suspend_dev(struct hci_dev *hdev)
 	hci_cancel_cmd_sync(hdev, EHOSTDOWN);
 
 	hci_req_sync_lock(hdev);
+	/* Close may have won the request lock after command cancellation. */
+	if (!hdev_is_powered(hdev) ||
+	    hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
+		hci_req_sync_unlock(hdev);
+		return 0;
+	}
 	ret = hci_suspend_sync(hdev);
+	state = hdev->suspend_state;
 	hci_req_sync_unlock(hdev);
 
 	hci_clear_wake_reason(hdev);
-	mgmt_suspending(hdev, hdev->suspend_state);
+	mgmt_suspending(hdev, state);
 
 	hci_sock_dev_event(hdev, HCI_DEV_SUSPEND);
 	return ret;
@@ -2843,16 +2851,13 @@ int hci_resume_dev(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "");
 
-	/* Resume should only act on when powered. */
-	if (!hdev_is_powered(hdev) ||
-	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
-		return 0;
-
-	/* If powering down don't attempt to resume */
-	if (mgmt_powering_down(hdev))
-		return 0;
-
 	hci_req_sync_lock(hdev);
+	/* A completed close clears suspended. A pending power-off can still fail. */
+	if (!hdev->suspended || !hdev_is_powered(hdev) ||
+	    hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
+		hci_req_sync_unlock(hdev);
+		return 0;
+	}
 	ret = hci_resume_sync(hdev);
 	hci_req_sync_unlock(hdev);
 
