@@ -211,6 +211,9 @@ ASAHI_TESTS = {
                                    'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
+    'brcmf-ps-nap-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('down-disarms', 'work-unlocked-gate', 'resume-no-write',
+                                   'stop-after-teardown'), out()),
     'brcmf-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stall-limit', 'trap-flag', 'console', 'line-start', 'once',
                                    'rate-limit', 'stall-reset', 'ring-full', 'trap-bound'), out()),
