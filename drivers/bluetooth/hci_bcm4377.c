@@ -641,7 +641,6 @@ struct bcm4377_data {
 	bool quiesced;
 	bool wake_armed;
 	bool thawing;
-	struct notifier_block pm_notifier;
 
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
@@ -1731,13 +1730,25 @@ static void bcm4377_resume_recovery_work(struct work_struct *work)
 static void bcm4377_hci_reset(struct hci_dev *hdev);
 static void bcm4377_power_lost_work(struct work_struct *work);
 
+static enum {
+	BCM4377_HIBERNATION_IDLE,
+	BCM4377_HIBERNATION_PREPARED,
+	BCM4377_HIBERNATION_THAW,
+} bcm4377_hibernation;
+
+static bool bcm4377_timeout_blocked(struct bcm4377_data *bcm4377)
+{
+	return READ_ONCE(bcm4377->thawing) ||
+	       READ_ONCE(bcm4377_hibernation) == BCM4377_HIBERNATION_THAW;
+}
+
 static void bcm4377_hci_timeout(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	unsigned long flags;
 	bool rebind = false;
 
-	if (READ_ONCE(bcm4377->thawing) ||
+	if (bcm4377_timeout_blocked(bcm4377) ||
 	    !bcm4377_resume_recovery_supported(bcm4377))
 		return;
 
@@ -2907,8 +2918,7 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	/* Keep the firmware running until hibernation finishes. */
-	if (READ_ONCE(bcm4377->thawing))
+	if (bcm4377_timeout_blocked(bcm4377))
 		return;
 
 	/* A timeout while still setting up would only loop probe failures. */
@@ -3033,21 +3043,18 @@ static int bcm4377_setup_dma(struct bcm4377_data *bcm4377)
 static int bcm4377_pm_notify(struct notifier_block *nb,
 			     unsigned long action, void *unused)
 {
-	struct bcm4377_data *bcm4377 = container_of(nb, struct bcm4377_data,
-						    pm_notifier);
-
-	if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
-		WRITE_ONCE(bcm4377->thawing, false);
+	/* Unwinding a restore can thaw devices without writing an image. */
+	if (action == PM_HIBERNATION_PREPARE)
+		WRITE_ONCE(bcm4377_hibernation, BCM4377_HIBERNATION_PREPARED);
+	else if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
+		WRITE_ONCE(bcm4377_hibernation, BCM4377_HIBERNATION_IDLE);
 
 	return NOTIFY_DONE;
 }
 
-static void bcm4377_unregister_pm_notifier(void *data)
-{
-	struct bcm4377_data *bcm4377 = data;
-
-	unregister_pm_notifier(&bcm4377->pm_notifier);
-}
+static struct notifier_block bcm4377_pm_notifier = {
+	.notifier_call = bcm4377_pm_notify,
+};
 
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -3219,18 +3226,8 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = hci_register_dev(hdev);
 	if (ret < 0)
 		return ret;
-	ret = devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
-				       hdev);
-	if (ret || !IS_ENABLED(CONFIG_HIBERNATION))
-		return ret;
-
-	bcm4377->pm_notifier.notifier_call = bcm4377_pm_notify;
-	ret = register_pm_notifier(&bcm4377->pm_notifier);
-	if (ret)
-		return ret;
-
-	return devm_add_action_or_reset(&pdev->dev,
-					bcm4377_unregister_pm_notifier, bcm4377);
+	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
+					hdev);
 }
 
 /* Final release runs after every device resume, including reversible unwind. */
@@ -3425,7 +3422,6 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
-	bool thawing = READ_ONCE(bcm4377->thawing);
 	int ret;
 
 	ret = apple_radio_sleep_endpoint_resume(dev);
@@ -3468,15 +3464,12 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 	}
 	if (!thaw)
 		bcm4377_resume_recovery_start(bcm4377);
-	else
-		WRITE_ONCE(bcm4377->thawing, true);
 
 	ret = hci_resume_dev(bcm4377->hdev);
 	if (thaw) {
 		/* A timeout can outlive the command's synchronous waiter. */
 		flush_delayed_work(&bcm4377->hdev->cmd_timer);
 		bcm4377_resume_recovery_start(bcm4377);
-		WRITE_ONCE(bcm4377->thawing, thawing);
 	}
 	bcm4377->resume_powered = false;
 	apple_radio_sleep_endpoint_resumed(dev, ret);
@@ -3504,15 +3497,21 @@ static int bcm4377_restore(struct device *dev)
 static int bcm4377_thaw(struct device *dev)
 {
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
 
+	WRITE_ONCE(bcm4377->thawing, true);
 	/*
 	 * A queued HCI command can start a new timer after our timer flush.
-	 * Keep recovery fenced through image I/O, which follows .complete.
+	 * During hibernation, keep recovery fenced through image I/O and
+	 * platform poweroff, which can follow .complete.
 	 */
-	WRITE_ONCE(bcm4377->thawing, true);
+	if (READ_ONCE(bcm4377_hibernation) == BCM4377_HIBERNATION_PREPARED)
+		WRITE_ONCE(bcm4377_hibernation, BCM4377_HIBERNATION_THAW);
 
 	/* The platform may set the resume flag while taking the snapshot. */
-	return bcm4377_resume_common(dev, true, false);
+	ret = bcm4377_resume_common(dev, true, false);
+	WRITE_ONCE(bcm4377->thawing, false);
+	return ret;
 }
 
 static void bcm4377_complete(struct device *dev)
@@ -3699,10 +3698,21 @@ static int __init bcm4377_init(void)
 	if (!bcm4377_reset_wq)
 		return -ENOMEM;
 
-	ret = pci_register_driver(&bcm4377_pci_driver);
-	if (ret)
-		destroy_workqueue(bcm4377_reset_wq);
+	/* Probes can finish after the hibernation prepare notification. */
+	if (IS_ENABLED(CONFIG_HIBERNATION)) {
+		ret = register_pm_notifier(&bcm4377_pm_notifier);
+		if (ret)
+			goto destroy_workqueue;
+	}
 
+	ret = pci_register_driver(&bcm4377_pci_driver);
+	if (!ret)
+		return 0;
+
+	if (IS_ENABLED(CONFIG_HIBERNATION))
+		unregister_pm_notifier(&bcm4377_pm_notifier);
+destroy_workqueue:
+	destroy_workqueue(bcm4377_reset_wq);
 	return ret;
 }
 module_init(bcm4377_init);
@@ -3711,6 +3721,8 @@ static void __exit bcm4377_exit(void)
 {
 	/* Unregister HCI devices before draining the callbacks they queued. */
 	pci_unregister_driver(&bcm4377_pci_driver);
+	if (IS_ENABLED(CONFIG_HIBERNATION))
+		unregister_pm_notifier(&bcm4377_pm_notifier);
 	destroy_workqueue(bcm4377_reset_wq);
 }
 module_exit(bcm4377_exit);

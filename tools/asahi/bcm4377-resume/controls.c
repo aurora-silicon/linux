@@ -46,6 +46,10 @@ int main(int argc,char **argv) {
 	struct device dev = { .pci = &pci };
 	int control = atoi(argv[1]);
 
+	/* Model a binding that finishes after the prepare notification. */
+	if (control == 52)
+		bcm4377_pm_notify(NULL, PM_HIBERNATION_PREPARE, NULL);
+
 	b.hdev = &h;
 	active = &b;
 	pci.data = &b;
@@ -191,12 +195,14 @@ int main(int argc,char **argv) {
 		firmware_resume = true;
 		timeout_during_resume = true;
 		late_thaw_timeout = true;
+		bcm4377_pm_notify(NULL, PM_RESTORE_PREPARE, NULL);
 		assert(!bcm4377_suspend(&dev));
 		assert(!bcm4377_thaw(&dev));
-		assert(hci_resumes == 1 && !b.quiesced && b.thawing && !late_thaw_timeout);
+		assert(hci_resumes == 1 && !b.quiesced && !late_thaw_timeout);
 		assert(!b.needs_reset && !b.irq_blocked && !b.power_lost_work.queued);
 		assert(!rom_cfg_calls && !rebind_count);
-		bcm4377_pm_notify(&b.pm_notifier, PM_POST_RESTORE, NULL);
+		assert(!bcm4377_timeout_blocked(&b));
+		bcm4377_pm_notify(NULL, PM_POST_RESTORE, NULL);
 		recover(&b);
 		break;
 	case 51:
@@ -221,8 +227,11 @@ int main(int argc,char **argv) {
 		if (control == 52) {
 			hw = bcm4377_hw_variants[BCM4377];
 			h.reset = bcm4377_hci_reset;
+		} else {
+			bcm4377_pm_notify(NULL, PM_HIBERNATION_PREPARE, NULL);
 		}
 		requeue_during_thaw = true;
+		assert(!bcm4377_timeout_blocked(&b));
 		assert(!bcm4377_suspend(&dev));
 		assert(!bcm4377_thaw(&dev));
 		bcm4377_complete(&dev);
@@ -235,23 +244,38 @@ int main(int argc,char **argv) {
 		h.cmd_timer.work.queued = 0;
 		hci_cmd_timeout(&h.cmd_timer.work);
 		assert(!rebind_count && !b.resume_work.queued);
-		assert(b.thawing);
+		assert(bcm4377_timeout_blocked(&b));
 
 		if (control == 52) {
 			/* Platform poweroff reuses the suspend callback. */
 			assert(!bcm4377_suspend(&dev));
-			assert(b.thawing && b.quiesced);
+			assert(bcm4377_timeout_blocked(&b) && b.quiesced);
+			bcm4377_pm_notify(NULL, PM_POST_HIBERNATION, NULL);
+			assert(!bcm4377_timeout_blocked(&b));
 		} else {
 			/* If writing fails, the post notifier reopens recovery. */
-			bcm4377_pm_notify(&b.pm_notifier, PM_POST_HIBERNATION, NULL);
+			bcm4377_pm_notify(NULL, PM_POST_HIBERNATION, NULL);
 			recover(&b);
-			assert(!b.thawing && reset_count == 1);
+			assert(!bcm4377_timeout_blocked(&b) && reset_count == 1);
 		}
+		break;
+	case 54:
+	case 55:
+		hw = bcm4377_hw_variants[BCM4377];
+		h.reset = bcm4377_hci_reset;
+		if (control == 54) {
+			/* Cancelled Xen suspend thaws without PM notifications. */
+			assert(!bcm4377_suspend(&dev));
+			assert(!bcm4377_thaw(&dev));
+			bcm4377_complete(&dev);
+		}
+		recover(&b);
+		assert(!bcm4377_timeout_blocked(&b));
 		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
-	    (control >= 48 && control <= 50))
+	    (control >= 48 && control <= 50) || control == 54 || control == 55)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

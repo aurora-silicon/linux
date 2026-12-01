@@ -34,7 +34,9 @@
 #define HCI_CMD_TIMEOUT 2
 #define HCI_REQ_PEND 1
 #define HCI_REQ_CANCELED 2
+#define PM_HIBERNATION_PREPARE 1
 #define PM_POST_HIBERNATION 2
+#define PM_RESTORE_PREPARE 5
 #define PM_POST_RESTORE 6
 #define NOTIFY_DONE 0
 #define BT_DBG(...) ((void)0)
@@ -95,7 +97,6 @@ struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, thawing;
-	struct notifier_block pm_notifier;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	bool setup_retry_after_thaw;
 	struct delayed_work setup_retry_work;
