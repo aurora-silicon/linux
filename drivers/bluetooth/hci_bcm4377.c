@@ -3406,6 +3406,9 @@ static int bcm4377_suspend(struct device *dev)
 	WRITE_ONCE(bcm4377->transport_suspended, true);
 	hci_req_sync_unlock(bcm4377->hdev);
 	synchronize_rcu();
+	/* An admitted cmd_work can still be arming its timeout after send. */
+	flush_work(&bcm4377->hdev->cmd_work);
+	cancel_delayed_work_sync(&bcm4377->hdev->cmd_timer);
 
 	if (device_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);

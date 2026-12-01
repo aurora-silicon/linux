@@ -212,7 +212,9 @@ ASAHI_TESTS = {
                                    'pause-pending-start', 'consume-contended-retry',
                                    'late-tx-fence', 'late-start-publication',
                                    'leave-starting-on-error', 'drop-prepare-retry',
-                                   'skip-tx-drain', 'close-suspended-rings'), out(), PASS),
+                                   'skip-tx-drain', 'close-suspended-rings',
+                                   'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer'),
+                    out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),

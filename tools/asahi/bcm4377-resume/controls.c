@@ -365,6 +365,100 @@ static void test_sleep_close(struct device *dev, struct hci_dev *h, bool image,
 	assert(!rom_ring_destroys && !rom_commands && !h->cmd_timer.work.queued && !rebind_count);
 }
 
+static void *run_cmd_worker(void *arg)
+{
+	struct hci_dev *h = arg;
+
+	hci_cmd_work(&h->cmd_work);
+	return NULL;
+}
+
+enum command_schedule {
+	RUN_DURING_SLEEP,
+	RUN_BEFORE_SLEEP,
+	ARM_TIMER_DURING_SUSPEND,
+	RUN_AFTER_WAKE,
+};
+
+static void test_command_sleep(struct device *dev, struct hci_dev *h, bool image,
+			       bool cold, enum command_schedule schedule)
+{
+	struct mgmt_mode on = { .val = 1 };
+	struct sk_buff skb = {
+		.opcode = HCI_OP_WRITE_AUTH_ENABLE, .pkt_type = HCI_COMMAND_PKT,
+		.data = &skb.opcode, .len = sizeof(skb.opcode),
+	};
+	struct sock retry = {};
+
+	board_j493 = false;
+	h->reset = bcm4377_hci_reset;
+	h->flags |= HCI_MGMT | HCI_BREDR_ENABLED;
+	h->discovery.state = DISCOVERY_STOPPED;
+	fixture_wakeup = !cold;
+	if (schedule == ARM_TIMER_DURING_SUSPEND) {
+		/* Stop the worker after transport acceptance, before timer publication. */
+		h->cmd_q = &skb;
+		pause_cmd_worker = true;
+		pthread_barrier_init(&cmd_sent, NULL, 2);
+		pthread_barrier_init(&publish_timer, NULL, 2);
+		assert(!pthread_create(&cmd_worker, NULL, run_cmd_worker, h));
+		pthread_barrier_wait(&cmd_sent);
+		assert(auth_commands == 1 && !h->cmd_timer.work.queued);
+	} else {
+		assert(!set_link_security(&mgmt_client, h, &on, sizeof(on)));
+		assert(pending && request.fn && !mgmt_client.replies);
+		if (schedule == RUN_BEFORE_SLEEP)
+			assert(!run_request(h));
+	}
+
+	workqueues_frozen = true;
+	pci_device_locked = true;
+	assert(!(image ? bcm4377_ops.freeze(dev) : bcm4377_ops.suspend(dev)));
+	if (schedule == ARM_TIMER_DURING_SUSPEND) {
+		assert(!pause_cmd_worker && !h->cmd_timer.work.queued);
+		pthread_barrier_destroy(&cmd_sent);
+		pthread_barrier_destroy(&publish_timer);
+	} else if (schedule == RUN_DURING_SLEEP) {
+		assert(run_request(h) == -EBUSY);
+		assert(mgmt_client.status == MGMT_STATUS_BUSY && !auth_commands);
+	}
+
+	controller_in_rom = cold;
+	firmware_resume = cold && !image;
+	hibernation_image_restored = cold && image;
+	assert(!(image ? bcm4377_ops.restore_noirq(dev) : bcm4377_ops.resume_noirq(dev)));
+	assert(!h->cmd_timer.work.queued);
+	if (!image)
+		assert(!bcm4377_ops.resume(dev));
+	else if (cold)
+		assert(!bcm4377_ops.restore(dev));
+	else
+		assert(!bcm4377_ops.thaw(dev));
+	assert(!h->cmd_timer.work.queued);
+	pci_device_locked = false;
+	if (cold)
+		run_firmware_worker(h->data);
+	bcm4377_ops.complete(dev);
+	workqueues_frozen = false;
+	if (schedule == RUN_AFTER_WAKE) {
+		if (cold) {
+			assert(!request.fn && mgmt_client.status == MGMT_STATUS_NOT_POWERED);
+		} else {
+			assert(request.fn && !run_request(h));
+			assert(!mgmt_client.status);
+		}
+	}
+	assert(!rom_commands && !rebind_count && !pending && !h->suspended);
+	if (schedule != ARM_TIMER_DURING_SUSPEND) {
+		assert(mgmt_client.replies == 1);
+		assert(!set_link_security(&retry, h, &on, sizeof(on)));
+		if (request.fn)
+			assert(!run_request(h));
+		assert(retry.replies == 1 && !retry.status && !pending);
+		assert(hci_dev_test_flag(h, HCI_LINK_SECURITY) && auth_commands);
+	}
+}
+
 int main(int argc,char **argv) {
  struct bcm4377_hw hw=bcm4377_hw_variants[BCM4378];struct pci_dev pci={};
 	struct bcm4377_data b = { .hw = &hw, .pdev = &pci, .bar2 = rom_regs };
@@ -1179,6 +1273,10 @@ int main(int argc,char **argv) {
 		break;
 	case 124 ... 131:
 		test_sleep_close(&dev, &h, control % 2, (control - 124) / 2);
+		break;
+	case 132 ... 147:
+		test_command_sleep(&dev, &h, control % 2, (control - 132) % 4 >= 2,
+				   (control - 132) / 4);
 		break;
  default:abort();
  }

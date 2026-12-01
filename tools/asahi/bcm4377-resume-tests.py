@@ -26,11 +26,12 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'pause-pending-start', 'consume-contended-retry',
                                       'late-tx-fence', 'late-start-publication',
                                       'leave-starting-on-error', 'drop-prepare-retry',
-                                      'skip-tx-drain', 'close-suspended-rings'])
+                                      'skip-tx-drain', 'close-suspended-rings',
+                                      'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
- m=re.search(r'^(?:static )?(?:int|void|bool) '+n+r'\([^;]*?\)\n\{',s,re.M|re.S)
+ m=re.search(r'^(?:static )?(?:int|void|bool|u8) '+n+r'\([^;]*?\)\n\{',s,re.M|re.S)
  if not m:raise ValueError(n)
  b=s.index('{',m.start())+1;depth=1
  while depth:depth+=(s[b]=='{')-(s[b]=='}');b+=1
@@ -141,6 +142,11 @@ mutations={
  'skip-tx-drain': ('bcm4377_suspend', 'synchronize_rcu();', '', (122, 123)),
  'close-suspended-rings': ('bcm4377_hci_close', 'if (bcm4377->transport_suspended)',
                            'if (false)', (124, 125, 126, 127)),
+ 'lose-link-security-reply': ('set_link_security_sync', 'if (mgmt_pending_valid(hdev, cmd))',
+                              'if (!err && mgmt_pending_valid(hdev, cmd))', (132, 133, 134, 135)),
+ 'skip-cmd-flush': ('bcm4377_suspend', 'flush_work(&bcm4377->hdev->cmd_work);', '', (142, 143)),
+ 'keep-cmd-timer': ('bcm4377_suspend', 'cancel_delayed_work_sync(&bcm4377->hdev->cmd_timer);',
+                    '', (142, 143)),
  'drop-prepare-retry': ('bcm4377_hci_open', 'bcm4377_queue_setup_retry(bcm4377, HZ);',
                         '', (120, 121)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
@@ -160,8 +166,10 @@ core_bodies.update({n: extract(core_hci, n) for n in (
     'hci_dev_do_close', 'hci_power_off', 'hci_suspend_dev', 'hci_resume_dev',
     'hci_suspend_notifier', 'hci_register_suspend_notifier')})
 core_bodies.update({n: extract(mgmt, n) for n in
-                    ('settings_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
-                     'set_powered_sync', 'set_powered', 'mgmt_powering_down',
+                    ('settings_rsp', 'cmd_status_rsp', 'cmd_complete_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
+                     'set_powered_sync', 'set_powered', 'mgmt_powering_down', 'mgmt_bredr_support',
+                     'sk_lookup', 'mgmt_auth_enable_complete', 'set_link_security_sync',
+                     'set_link_security',
                      'start_discovery_sync', 'start_discovery_complete', 'queue_start_discovery',
                      'start_discovery_internal', 'start_discovery', 'start_service_discovery')})
 # Run the final probe steps against the real notifier registration decision.
@@ -236,7 +244,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(132)
+    cases = (0, 1, 2, 28) if a.old_ref else range(148)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

@@ -294,7 +294,18 @@ static int hci_cmd_sync_queue(struct hci_dev *h, int (*fn)(struct hci_dev *, voi
 	return 0;
 }
 
-static int hci_cmd_sync_dequeue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void *destroy) {if(request.fn==fn){request.destroy(h,request.data,-ECANCELED);request=(struct queued){};h->cmd_sync_work.queued=0;return 1;}return 0;}
+static int hci_cmd_sync_dequeue(struct hci_dev *h, int (*fn)(struct hci_dev *, void *),
+				void *data, void *destroy)
+{
+	if (!request.fn || (fn && request.fn != fn) || (data && request.data != data))
+		return 0;
+	if (request.destroy)
+		request.destroy(h, request.data, -ECANCELED);
+	request = (struct queued){};
+	h->cmd_sync_work.queued = 0;
+	return 1;
+}
+
 static int run_request(struct hci_dev *h)
 {
 	struct queued r = request;
@@ -307,18 +318,27 @@ static int run_request(struct hci_dev *h)
 	h->cmd_sync_work.queued = 0;
 	req_locked = true;
 	err = r.fn(h, r.data);
-	r.destroy(h, r.data, err);
+	if (r.destroy)
+		r.destroy(h, r.data, err);
 	req_locked = false;
 	return err;
 }
 
 static void hci_power_on(struct work_struct *work);
 
+static bool pause_cmd_worker;
+static pthread_t cmd_worker;
+static pthread_barrier_t cmd_sent, publish_timer;
+
 static void flush_work(struct work_struct *w)
 {
 	if (w == &active->hdev->power_on && w->queued) {
 		w->queued = 0;
 		hci_power_on(w);
+	} else if (w == &active->hdev->cmd_work && pause_cmd_worker) {
+		pthread_barrier_wait(&publish_timer);
+		assert(!pthread_join(cmd_worker, NULL));
+		pause_cmd_worker = false;
 	} else if (w == &active->hdev->cmd_sync_work) {
 		if (active_running) {
 			pthread_barrier_wait(&active_release);
@@ -359,13 +379,15 @@ static void flush_delayed_work(struct delayed_work *w)
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
 static int set_powered_sync(struct hci_dev *hdev, void *data);
+static int set_link_security_sync(struct hci_dev *hdev, void *data);
 
 static void iowrite32(int val, void *addr)
 {
 	if (val == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE) {
 		if (pause_tx)
 			assert(inquiry_commands == 1);
-		assert(!request.fn || (!board_j493 && request.fn == set_powered_sync));
+		assert(!request.fn || (!board_j493 && (request.fn == set_powered_sync ||
+						       request.fn == set_link_security_sync)));
 		assert(!active->resume_work.queued && !active_running);
 		quiesces++;
 	}
@@ -557,6 +579,15 @@ static bool test_bit(int bit,unsigned int *flags) {return *flags&(1U<<bit);}
 #define hci_dev_clear_flag(h, flag) ((h)->flags &= ~(flag))
 #define HCI_POWER_RESET 512
 #define HCI_MGMT 1024
+#define HCI_AUTH 27
+#define HCI_LINK_SECURITY BIT(26)
+#define HCI_BREDR_ENABLED BIT(25)
+static bool lmp_bredr_capable(struct hci_dev *h)
+{
+	return true;
+}
+
+#define hci_dev_change_flag(h, flag) ((h)->flags ^= (flag))
 
 static void hci_set_quirk(struct hci_dev *h, int quirk)
 {
@@ -596,6 +627,7 @@ struct mgmt_mode {
 };
 
 struct mgmt_pending_cmd {
+	int (*cmd_complete)(struct mgmt_pending_cmd *cmd, u8 status);
 	struct hci_dev *hdev;
 	struct sock *sk;
 	void *param;
@@ -619,6 +651,10 @@ enum {
 	MGMT_OP_START_DISCOVERY,
 	MGMT_OP_START_LIMITED_DISCOVERY,
 	MGMT_OP_START_SERVICE_DISCOVERY,
+	MGMT_OP_SET_LINK_SECURITY,
+	MGMT_STATUS_NOT_SUPPORTED,
+	MGMT_STATUS_REJECTED,
+	MGMT_STATUS_SUCCESS = 0,
 };
 
 #define mutex_lock pthread_mutex_lock
@@ -626,7 +662,10 @@ enum {
 #define hci_cmd_sync_submit hci_cmd_sync_queue
 #define restart_le_actions(h) ((void)(h))
 #define hci_update_passive_scan(h) ((void)(h))
-#define new_settings(h, sk) ((void)(h), (void)(sk))
+static int new_settings(struct hci_dev *h, struct sock *skip)
+{
+	return 0;
+}
 #define sock_hold(sk) ((void)(sk))
 #define sock_put(sk) ((void)(sk))
 #define mgmt_limited_event(...) ((void)0)
@@ -655,7 +694,7 @@ static struct mgmt_pending_cmd *mgmt_pending_add(struct sock *sk, u16 opcode,
 						 struct hci_dev *h, void *param, u16 len)
 {
 	assert(!pending && (len == 1 || opcode == MGMT_OP_START_SERVICE_DISCOVERY));
-	pending = malloc(sizeof(*pending) + len);
+	pending = calloc(1, sizeof(*pending) + len);
 	assert(pending);
 	pending->hdev = h;
 	pending->sk = sk;
@@ -692,16 +731,17 @@ static void mgmt_pending_foreach(u16 opcode, struct hci_dev *h, bool remove,
 	struct mgmt_pending_cmd *cmd = pending;
 
 	if (cmd && (!opcode || opcode == cmd->opcode)) {
-		assert(remove);
-		pending = NULL;
+		if (remove)
+			pending = NULL;
 		cb(cmd, data);
-		free(cmd);
+		if (remove)
+			free(cmd);
 	}
 }
 
 static int send_settings_rsp(struct sock *sk, u16 opcode, struct hci_dev *h)
 {
-	assert(opcode == MGMT_OP_SET_POWERED);
+	assert(opcode == MGMT_OP_SET_POWERED || opcode == MGMT_OP_SET_LINK_SECURITY);
 	sk->replies++;
 	sk->powered = hdev_is_powered(h);
 	sk->status = 0;
@@ -710,16 +750,10 @@ static int send_settings_rsp(struct sock *sk, u16 opcode, struct hci_dev *h)
 
 static int mgmt_cmd_status(struct sock *sk, int id, u16 opcode, int status)
 {
-	assert(opcode == MGMT_OP_SET_POWERED);
+	assert(opcode == MGMT_OP_SET_POWERED || opcode == MGMT_OP_SET_LINK_SECURITY);
 	sk->replies++;
 	sk->status = status;
 	return 0;
-}
-
-static void cmd_complete_rsp(struct mgmt_pending_cmd *cmd, void *data)
-{
-	/* A power command must have used settings_rsp before this sweep. */
-	abort();
 }
 
 /* Model a controller with BR/EDR inquiry and optional extended advertising. */
@@ -728,6 +762,7 @@ enum {
 	HCI_COMMAND_PKT = 1, HCI_ACLDATA_PKT, HCI_SCODATA_PKT,
 	HCI_ISCAN = 16, HCI_PSCAN, HCI_INQUIRY,
 	HCI_OP_INQUIRY = 0x0401,
+	HCI_OP_WRITE_AUTH_ENABLE = 0x0c20,
 	HCI_OP_LE_SET_RANDOM_ADDR = 0x2005,
 	HCI_OP_LE_SET_SCAN_PARAM = 0x200b,
 	HCI_OP_LE_SET_SCAN_ENABLE = 0x200c,
@@ -792,7 +827,14 @@ static unsigned int rom_commands, disable_commands, clear_commands;
 #define hci_skb_opcode(skb) ((skb)->opcode)
 #define skb_get(skb) (skb)
 #define skb_queue_head(head, skb) (*(head) = (skb))
-#define atomic_dec(p) (--*(p))
+static void atomic_dec(int *count)
+{
+	--*count;
+	if (pause_cmd_worker) {
+		pthread_barrier_wait(&cmd_sent);
+		pthread_barrier_wait(&publish_timer);
+	}
+}
 #define bcm4377_transfer_ring ring
 #define bcm4377_completion_ring ring
 #define kfree_skb(skb) ((void)(skb))
@@ -921,6 +963,8 @@ static void hci_cmd_work(struct work_struct *work);
 static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb);
 #define hci_send_frame bcm4377_hci_send_frame
 
+static unsigned int auth_commands;
+
 /* CONTROL MESSAGES */
 static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 			   void *data, size_t len, bool wait)
@@ -958,6 +1002,8 @@ static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 		scan_params++;
 	} else if (opcode == HCI_OP_LE_SET_SCAN_ENABLE) {
 		scan_enables++;
+	} else if (opcode == HCI_OP_WRITE_AUTH_ENABLE) {
+		auth_commands++;
 	} else if (opcode == HCI_OP_INQUIRY) {
 		inquiry_commands++;
 	} else if (opcode == HCI_OP_LE_SET_EXT_ADV_ENABLE) {
@@ -968,6 +1014,8 @@ static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 	}
 	return 0;
 }
+
+void mgmt_auth_enable_complete(struct hci_dev *hdev, u8 status);
 
 /* Successful submissions to the ROM never receive a Command Complete. */
 static int __hci_cmd_sync_status(struct hci_dev *h, u16 opcode, u8 len,
@@ -986,10 +1034,16 @@ static int __hci_cmd_sync_status(struct hci_dev *h, u16 opcode, u8 len,
 	assert(!h->cmd_q);
 	if (h->cmd_timer.work.queued) {
 		h->cmd_timer.work.queued = 0;
-		if (controller_in_rom || h->data->needs_reset)
+		if (controller_in_rom || h->data->needs_reset) {
 			hci_cmd_timeout(&h->cmd_timer.work);
-		else
+		} else {
 			h->cmd_cnt = 1;
+			if (opcode == HCI_OP_WRITE_AUTH_ENABLE) {
+				assert(len == 1 && *(const u8 *)param == 1);
+				set_bit(HCI_AUTH, &h->flags);
+				mgmt_auth_enable_complete(h, 0);
+			}
+		}
 	}
 	if (h->req_status == HCI_REQ_CANCELED)
 		err = -h->req_result;
