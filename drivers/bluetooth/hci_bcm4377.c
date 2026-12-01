@@ -3340,6 +3340,7 @@ static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377)
 	int irq, ret;
 
 	device_lock_assert(&pdev->dev);
+	WRITE_ONCE(bcm4377->irq_blocked, true);
 	irq = pci_irq_vector(pdev, 0);
 	if (irq < 0)
 		return irq;
@@ -3362,8 +3363,8 @@ static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377)
 	if (!ret && !ready)
 		ret = -EIO;
 out:
-	if (ret)
-		WRITE_ONCE(bcm4377->irq_blocked, true);
+	if (!ret)
+		WRITE_ONCE(bcm4377->irq_blocked, false);
 	enable_irq(irq);
 	return ret;
 }
@@ -3439,7 +3440,14 @@ static int bcm4377_resume_noirq(struct device *dev)
 	u32 before, after;
 	int ret;
 
-	if (!apple_radio_sleep_owned(dev) || !pm_resume_via_firmware())
+	if (!pm_resume_via_firmware())
+		return 0;
+
+	/* Keep pending MSIs out until normal resume verifies the ROM. */
+	if (!bcm4377->dma_window_base)
+		WRITE_ONCE(bcm4377->irq_blocked, true);
+
+	if (!apple_radio_sleep_owned(dev))
 		return 0;
 
 	/*
