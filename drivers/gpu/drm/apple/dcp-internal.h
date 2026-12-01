@@ -1117,6 +1117,8 @@ struct apple_dcp {
 	bool notch_owned;
 	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
 	u32 notch_scanout_y;
+	/* The same for the swap being submitted, until the firmware takes it. */
+	u32 notch_swap_y;
 	/* The notch-free geometry is what a compositor is offered now. */
 	bool notch_free_offered;
 
