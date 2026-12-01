@@ -7873,6 +7873,8 @@ static int apple_sleep_late_scope_begin(void)
 
 static void apple_sleep_late_scope_finish(void)
 {
+	struct apple_sleep *s = apple_sleep;
+
 	/* .finish also runs when noirq suspend fails before platform .wake. */
 	apple_sleep_smc_scope_end();
 	sleep_v27_scope_end();
@@ -7885,6 +7887,18 @@ static void apple_sleep_late_scope_finish(void)
 		blocking_notifier_call_chain(&sleep_finish_chain, 0, NULL);
 	/* After device early resume, which consumed the ANS receipt. */
 	sleep_ans_late_release(false);
+	/* Registered until the SMC's .complete: its wake commands, the coprocessors back */
+	scoped_guard(mutex, &apple_sleep_smc_lock) {
+		if (s && s->smc.saved_ops && s->smc.saved_ops->finish) {
+			s->smc.saved_ops->finish(s->smc.data);
+			/*
+			 * The SMC named the wake only now, after the PM core's own pass right after
+			 * the noirq resume: consume its IRQ here, or the wake can never stay dark.
+			 * Anything else pending still makes it a full one.
+			 */
+			pm_consume_dark_wake();
+		}
+	}
 }
 
 static int apple_sleep_prepare(void)

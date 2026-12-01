@@ -1178,6 +1178,20 @@ static int apple_smc_wake_reason_names(const struct apple_smc *smc, u64 record, 
 	return len;
 }
 
+static void apple_smc_wake_ap_on(struct apple_smc *smc)
+{
+	/* T6000: an idle AP gets every key refused, so AP ON gets three tries. */
+	unsigned int tries = smc->sleep_t6000 ? 3 : 1;
+	int ret;
+
+	do {
+		ret = apple_smc_ap_power(smc, true);
+	} while (ret && --tries);
+	if (ret)
+		dev_err(smc->dev, "SMC did not take the wake notice: %d\n", ret);
+	apple_smc_set_ap_notified(smc, false);
+}
+
 /*
  * Returns the first error reading the wake record; *mbsw: whether MBSW was read. With @later, a
  * failed read logs nothing; the noirq resume logs the record if it reads one.
@@ -1189,17 +1203,9 @@ static int apple_smc_notice_on(struct apple_smc *smc, bool *mbsw, bool later)
 	u32 event = 0;
 	int ret, error = 0;
 
-	if (!smc->saved_wake) {
-		/* T6000: an idle AP gets every key refused, so AP ON gets three tries. */
-		unsigned int tries = smc->sleep_t6000 ? 3 : 1;
-
-		do {
-			ret = apple_smc_ap_power(smc, true);
-		} while (ret && --tries);
-		if (ret)
-			dev_err(smc->dev, "SMC did not take the wake notice: %d\n", ret);
-		apple_smc_set_ap_notified(smc, false);
-	}
+	/* T6000: AP ON went out at the noirq resume already */
+	if (!smc->saved_wake && !smc->wake_at_finish)
+		apple_smc_wake_ap_on(smc);
 
 	ret = apple_smc_read_u32(smc, SMC_KEY(MBSE), &event);
 	if (ret) {
@@ -1699,6 +1705,21 @@ static int apple_smc_j813_saved_end(void *data)
 	return apple_smc_sleep_saved_release(data, false);
 }
 
+/*
+ * T6000, at the platform finish: the wake record and waka, and what follows them, once the PMP,
+ * the AOP and the other coprocessors are back, as the sequence that runs on the hardware has
+ * them. AP ON went out at the noirq resume, before any key.
+ */
+static void apple_smc_j813_saved_finish(void *data)
+{
+	struct apple_smc *smc = data;
+
+	if (!smc->wake_at_finish)
+		return;
+	apple_smc_sleep_wake(smc, false);
+	smc->wake_at_finish = false;
+}
+
 /* Readiness is a returning operation BEFORE SEP/ANS/PMP stop. A drained
  * notification remains retained and can cancel only on this side of the boundary.
  */
@@ -1919,6 +1940,7 @@ static const struct apple_sleep_smc_saved_ops apple_smc_j813_saved_ops = {
 	.keys = apple_smc_sleep_keys,
 	.late_notice = apple_smc_sleep_after_peers,
 	.end = apple_smc_j813_saved_end,
+	.finish = apple_smc_j813_saved_finish,
 };
 
 static int apple_smc_prepare_policy(struct apple_smc *smc)
@@ -2071,6 +2093,11 @@ static void apple_smc_complete(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
 	apple_sleep_smc_unregister(dev);
+	/* T6000: a platform finish that did not take the wake record leaves it here */
+	if (smc->wake_at_finish) {
+		apple_smc_sleep_wake(smc, false);
+		smc->wake_at_finish = false;
+	}
 	/* A full wake ends the run of dark ones. */
 	if (!pm_dark_wake())
 		smc->dark_wakes = smc->radio_dark_wakes = 0;
@@ -2220,7 +2247,13 @@ static int apple_smc_resume_noirq(struct device *dev)
 	}
 	if (smc->ap_notified) {
 		apple_smc_set_polled(smc, true);
-		apple_smc_sleep_wake(smc, false);
+		if (smc->sleep_t6000) {
+			/* AP ON before any key; the record at the platform finish */
+			apple_smc_wake_ap_on(smc);
+			smc->wake_at_finish = true;
+		} else {
+			apple_smc_sleep_wake(smc, false);
+		}
 		apple_smc_set_polled(smc, false);
 	}
 

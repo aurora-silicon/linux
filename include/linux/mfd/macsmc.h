@@ -162,6 +162,8 @@ struct apple_smc {
 	 * and the AP idle notice follow each other without gaps, and AP ON is tried three times.
 	 */
 	bool sleep_t6000;
+	/* T6000: AP ON went out at the noirq resume, the wake record waits for .finish */
+	bool wake_at_finish;
 	/* To be told at the noirq suspend, after the debug link's cut. */
 	bool sleep_warn_late;
 	/* In a noirq phase: replies are polled for. */

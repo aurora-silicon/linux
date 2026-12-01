@@ -93,6 +93,11 @@ struct apple_sleep_smc_saved_ops {
 	 * the SMC's first wake commands (its wake record, waka).
 	 */
 	void (*woken)(void *data);
+	/*
+	 * Optional, at the platform .finish, after every device's early resume (the coprocessors
+	 * back): the SMC's wake commands a SoC sends there rather than at the noirq resume.
+	 */
+	void (*finish)(void *data);
 	/* Optional, after the irreversible stops: pmVC alone, before late_notice (which then skips it). */
 	int (*pmvc)(void *data);
 	/*
