@@ -76,7 +76,9 @@ def find_device(explicit, chips=CHIPS, errors=None):
         try:
             fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
         except OSError as e:
-            if errors is not None:
+            # During discovery an unopenable node may belong to another
+            # accel driver; only report it when the caller named the node.
+            if explicit and errors is not None:
                 errors.append(f"open({path}): {e.strerror} (errno {e.errno})")
             continue
         caps = bytearray(GET_CAPS.size)
