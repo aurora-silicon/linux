@@ -276,23 +276,23 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 		cooling->pmp_node = NULL;
 	}
 	if (cooling->pmp_node) {
-		atomic_set(&cooling->state, 8);
 		cooling->pmp = apple_pmp_gpu_get(dev);
-		if (IS_ERR(cooling->pmp)) {
+		if (PTR_ERR(cooling->pmp) == -ENODEV) {
+			of_node_put(cooling->pmp_node);
+			cooling->pmp_node = NULL;
+			cooling->pmp = NULL;
+		} else if (IS_ERR(cooling->pmp)) {
 			ret = dev_err_probe(dev, PTR_ERR(cooling->pmp),
 					    "PMP telemetry from %pOF unavailable\n",
 					    cooling->pmp_node);
 			goto put_node;
 		}
-	} else {
-		/*
-		 * Without an available apple,pmp supplier, thermal-zone
-		 * telemetry drives the fail-closed backstop (starting at maximum
-		 * cooling) while the cooling device remains available to thermal
-		 * policy.
-		 */
-		atomic_set(&cooling->state, 0);
 	}
+	/*
+	 * Without PMP telemetry, thermal-zone telemetry drives the fail-closed
+	 * backstop while the cooling device remains available to thermal policy.
+	 */
+	atomic_set(&cooling->state, cooling->pmp ? 8 : 0);
 	cooling->cdev = thermal_of_cooling_device_register(dev->of_node, 0,
 							  "aurora-g16g", cooling,
 							  &asahi_g16_cooling_ops);
@@ -412,6 +412,9 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 /*
  * genpd never turned the GFX domain's TVM gate off, so a sleep that lost it goes
  * unnoticed: the domain then doesn't come on. Enabled here if it's found clear.
+ *
+ * Only a GFX domain whose parent is such a gate has one. T6030's GFX hangs off two
+ * PMGR words instead (GPX and AFR), which the sleep controller lowers and raises.
  */
 int asahi_g16_tvm_enable(struct device *dev);
 int asahi_g16_tvm_enable(struct device *dev)
@@ -428,6 +431,10 @@ int asahi_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return -EINVAL;
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+		of_node_put(tvm);
+		return 0;
+	}
 	reg = of_iomap(tvm, 0);
 	of_node_put(tvm);
 	if (!reg)
