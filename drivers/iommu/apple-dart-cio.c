@@ -111,14 +111,12 @@ int apple_dart_cio_check(struct apple_dart_cio *s, bool quiesced)
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_check);
 
-int apple_dart_cio_prepare(struct apple_dart_cio *s)
+static int apple_dart_cio_prepare_common(struct apple_dart_cio *s)
 {
 	struct apple_dart *dart;
 	unsigned long flags;
 	int ret;
 
-	if (!s || !s->owner || pm_suspend_target_state != PM_SUSPEND_MEM)
-		return -EINVAL;
 	dart = s->dart;
 	ret = pm_runtime_resume_and_get(dart->dev);
 	if (ret < 0)
@@ -153,7 +151,22 @@ int apple_dart_cio_prepare(struct apple_dart_cio *s)
 		pm_runtime_put(dart->dev);
 	return ret;
 }
+
+int apple_dart_cio_prepare(struct apple_dart_cio *s)
+{
+	if (!s || !s->owner || pm_suspend_target_state != PM_SUSPEND_MEM)
+		return -EINVAL;
+	return apple_dart_cio_prepare_common(s);
+}
 EXPORT_SYMBOL_GPL(apple_dart_cio_prepare);
+
+int apple_dart_cio_prepare_runtime(struct apple_dart_cio *s)
+{
+	if (!s || !s->owner)
+		return -EINVAL;
+	return apple_dart_cio_prepare_common(s);
+}
+EXPORT_SYMBOL_GPL(apple_dart_cio_prepare_runtime);
 
 static int apple_dart_cio_gapf(struct apple_dart_cio *s, bool on)
 {
@@ -397,7 +410,8 @@ static bool apple_dart_cio_atc_port(struct apple_dart *dart)
 {
 	struct device_node *parent = dart->dev->of_node->parent;
 
-	return parent && of_machine_is_compatible("apple,j714s") &&
+	return parent && (of_machine_is_compatible("apple,j714s") ||
+			  of_machine_is_compatible("apple,j716c")) &&
 	       (of_device_is_compatible(parent, "apple,t6050-usb4-acio") ||
 		of_node_name_prefix(parent, "pcie-tunnel-"));
 }
