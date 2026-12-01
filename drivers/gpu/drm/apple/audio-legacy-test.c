@@ -379,12 +379,208 @@ static void dcpaud_legacy_elements_capacity(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, elements[17312], 0);
 }
 
+static void dcpaud_legacy_prealloc_free(void *data)
+{
+	snd_pcm_lib_preallocate_free(data);
+}
+
+/*
+ * Unplugged opens allocate an uncounted vmalloc void buffer without
+ * snd_pcm_set_managed_buffer(): hw_params re-entry and hw_free must free it
+ * symmetrically without calling snd_pcm_lib_free_pages(), so card memory
+ * accounting does not underflow and subsequent plugged hw_params succeeds.
+ */
+static void dcpaud_legacy_unplugged_void_buffer(struct kunit *test)
+{
+	struct snd_card *card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	struct dcp_audio *dcpaud = kunit_kzalloc(test, sizeof(*dcpaud), GFP_KERNEL);
+	struct snd_pcm *pcm = kunit_kzalloc(test, sizeof(*pcm), GFP_KERNEL);
+	struct snd_pcm_substream *sub = kunit_kzalloc(test, sizeof(*sub), GFP_KERNEL);
+	struct snd_pcm_runtime *runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	struct snd_pcm_hw_params *params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	struct snd_interval *buf_bytes;
+
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud);
+	KUNIT_ASSERT_NOT_NULL(test, pcm);
+	KUNIT_ASSERT_NOT_NULL(test, sub);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+	KUNIT_ASSERT_NOT_NULL(test, params);
+
+	mutex_init(&card->memory_mutex);
+	pcm->card = card;
+	pcm->private_data = dcpaud;
+	sub->pcm = pcm;
+	sub->runtime = runtime;
+	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	dcpaud->substream = sub;
+	mutex_init(&dcpaud->data_lock);
+	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcpaud_legacy_prealloc_free, sub),
+			0);
+
+	/* Unplugged open: no managed buffer, no card allocation accounting. */
+	dcpaud->connected = false;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub), 0);
+	KUNIT_EXPECT_TRUE(test, dcpaud->open_unplugged);
+	KUNIT_EXPECT_EQ(test, (int)sub->managed_buffer_alloc, 0);
+
+	buf_bytes = hw_param_interval(params, SNDRV_PCM_HW_PARAM_BUFFER_BYTES);
+	buf_bytes->min = SZ_8K;
+	buf_bytes->max = SZ_8K;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub, params), 0);
+	KUNIT_EXPECT_NOT_NULL(test, runtime->dma_area);
+	KUNIT_EXPECT_NOT_NULL(test, runtime->dma_buffer_p);
+	KUNIT_EXPECT_EQ(test, runtime->dma_buffer_p->dev.type,
+			SNDRV_DMA_TYPE_VMALLOC);
+	KUNIT_EXPECT_PTR_EQ(test, runtime->dma_buffer_p, dcpaud->void_dmab);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+
+	/* Re-entering hw_params with a larger buffer frees the prior void buffer cleanly. */
+	buf_bytes->min = SZ_16K;
+	buf_bytes->max = SZ_16K;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub, params), 0);
+	KUNIT_EXPECT_NOT_NULL(test, runtime->dma_area);
+	KUNIT_EXPECT_EQ(test, runtime->dma_bytes, (size_t)SZ_16K);
+	KUNIT_EXPECT_PTR_EQ(test, runtime->dma_buffer_p, dcpaud->void_dmab);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_free(sub), 0);
+	KUNIT_EXPECT_NULL(test, runtime->dma_area);
+	KUNIT_EXPECT_NULL(test, runtime->dma_buffer_p);
+	KUNIT_EXPECT_NULL(test, dcpaud->void_dmab);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_close(sub), 0);
+
+	/* Subsequent plugged hw_params must succeed without underflow. */
+	dcpaud->connected = true;
+	dcpaud->open_unplugged = false;
+	KUNIT_ASSERT_EQ(test,
+			snd_pcm_set_managed_buffer(sub, SNDRV_DMA_TYPE_VMALLOC,
+						   NULL, SZ_1M, SIZE_MAX),
+			0);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)SZ_1M);
+	KUNIT_EXPECT_GE(test, snd_pcm_lib_malloc_pages(sub, SZ_64K), 0);
+	KUNIT_EXPECT_NOT_NULL(test, runtime->dma_area);
+	/* Keep managed buffer intact in dcpaud_alloc_void_buffer/dcp_pcm_hw_free. */
+	dcpaud->open_cookie = dcpaud->connection_cookie + 1;
+	KUNIT_ASSERT_EQ(test, dcpaud_alloc_void_buffer(sub, SZ_64K), 0);
+	KUNIT_EXPECT_NULL(test, dcpaud->void_dmab);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_free(sub), 0);
+	KUNIT_EXPECT_NOT_NULL(test, runtime->dma_area);
+	KUNIT_ASSERT_EQ(test, snd_pcm_lib_free_pages(sub), 0);
+	KUNIT_EXPECT_NULL(test, runtime->dma_area);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)SZ_1M);
+}
+
+/*
+ * Hotplugging a monitor (and running dcpaud_before_modeset -> dcpaud_init_dma)
+ * while an unplugged PCM is open with a void buffer must never arm managed
+ * buffers mid-open, and dcpaud_free_void_buffer() must only free void_dmab.
+ */
+static void dcpaud_legacy_unplugged_hotplug_managed_buffer(struct kunit *test)
+{
+	struct snd_card *card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	struct dcp_audio *dcpaud = kunit_kzalloc(test, sizeof(*dcpaud), GFP_KERNEL);
+	struct snd_pcm *pcm = kunit_kzalloc(test, sizeof(*pcm), GFP_KERNEL);
+	struct snd_pcm_substream *sub = kunit_kzalloc(test, sizeof(*sub), GFP_KERNEL);
+	struct snd_pcm_runtime *runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	struct snd_pcm_hw_params *params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	struct dma_device *dma = kunit_kzalloc(test, sizeof(*dma), GFP_KERNEL);
+	struct dma_chan *chan = kunit_kzalloc(test, sizeof(*chan), GFP_KERNEL);
+	struct device *dma_dev = kunit_kzalloc(test, sizeof(*dma_dev), GFP_KERNEL);
+	struct snd_interval *buf_bytes;
+
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud);
+	KUNIT_ASSERT_NOT_NULL(test, pcm);
+	KUNIT_ASSERT_NOT_NULL(test, sub);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	KUNIT_ASSERT_NOT_NULL(test, dma);
+	KUNIT_ASSERT_NOT_NULL(test, chan);
+	KUNIT_ASSERT_NOT_NULL(test, dma_dev);
+
+	mutex_init(&card->memory_mutex);
+	pcm->card = card;
+	pcm->private_data = dcpaud;
+	sub->pcm = pcm;
+	sub->runtime = runtime;
+	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	dcpaud->substream = sub;
+	mutex_init(&dcpaud->data_lock);
+	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
+	dma->dev = dma_dev;
+	chan->device = dma;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcpaud_legacy_prealloc_free, sub),
+			0);
+
+	/* 1. Unplugged open -> hw_params 8K. */
+	dcpaud->connected = false;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub), 0);
+	KUNIT_EXPECT_TRUE(test, dcpaud->open_unplugged);
+	KUNIT_EXPECT_EQ(test, (int)sub->managed_buffer_alloc, 0);
+
+	buf_bytes = hw_param_interval(params, SNDRV_PCM_HW_PARAM_BUFFER_BYTES);
+	buf_bytes->min = SZ_8K;
+	buf_bytes->max = SZ_8K;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub, params), 0);
+	KUNIT_EXPECT_NOT_NULL(test, dcpaud->void_dmab);
+	KUNIT_EXPECT_PTR_EQ(test, runtime->dma_buffer_p, dcpaud->void_dmab);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+
+	/* 2. Simulate hotplug + dcpaud_before_modeset() calling dcpaud_init_dma(). */
+	dcpaud->connected = true;
+	dcpaud->connection_cookie++;
+	dcpaud->chan = chan;
+	KUNIT_ASSERT_EQ(test, dcpaud_init_dma(dcpaud), 0);
+	KUNIT_EXPECT_EQ(test, (int)sub->managed_buffer_alloc, 0);
+	KUNIT_EXPECT_EQ(test, sub->dma_buffer.dev.type, SNDRV_DMA_TYPE_UNKNOWN);
+
+	/* 3. hw_params 16K -> hw_free -> close without underflow or freeing &sub->dma_buffer. */
+	buf_bytes->min = SZ_16K;
+	buf_bytes->max = SZ_16K;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub, params), 0);
+	KUNIT_EXPECT_NOT_NULL(test, dcpaud->void_dmab);
+	KUNIT_EXPECT_PTR_EQ(test, runtime->dma_buffer_p, dcpaud->void_dmab);
+	KUNIT_EXPECT_PTR_NE(test, runtime->dma_buffer_p, &sub->dma_buffer);
+	KUNIT_EXPECT_EQ(test, runtime->dma_bytes, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_free(sub), 0);
+	KUNIT_EXPECT_NULL(test, dcpaud->void_dmab);
+	KUNIT_EXPECT_NULL(test, runtime->dma_buffer_p);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_close(sub), 0);
+	KUNIT_EXPECT_EQ(test, card->total_pcm_alloc_bytes, (size_t)0);
+
+	/* 4. Structural guard: dcpaud_free_void_buffer() never frees &sub->dma_buffer. */
+	buf_bytes->min = SZ_8K;
+	buf_bytes->max = SZ_8K;
+	dcpaud->open_unplugged = true;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub, params), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->void_dmab);
+	runtime->dma_buffer_p = &sub->dma_buffer;
+	dcpaud_free_void_buffer(sub);
+	KUNIT_EXPECT_NULL(test, dcpaud->void_dmab);
+	KUNIT_EXPECT_PTR_EQ(test, runtime->dma_buffer_p, &sub->dma_buffer);
+	dcpaud_free_void_buffer(sub);
+	KUNIT_EXPECT_PTR_EQ(test, runtime->dma_buffer_p, &sub->dma_buffer);
+	runtime->dma_buffer_p = NULL;
+	runtime->dma_area = NULL;
+	runtime->dma_bytes = 0;
+}
+
 static struct kunit_case dcpaud_legacy_cases[] = {
 	KUNIT_CASE(dcpaud_legacy_stop_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_suspend_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_failed_start),
 	KUNIT_CASE(dcpaud_legacy_void_takes_no_reference),
 	KUNIT_CASE(dcpaud_legacy_elements_capacity),
+	KUNIT_CASE(dcpaud_legacy_unplugged_void_buffer),
+	KUNIT_CASE(dcpaud_legacy_unplugged_hotplug_managed_buffer),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(dcpaud_legacy_replaced_instance_ends_stream),
 	KUNIT_CASE(dcpaud_legacy_same_instance_keeps_stream),
