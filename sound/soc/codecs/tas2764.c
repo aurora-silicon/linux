@@ -20,6 +20,7 @@
 #include <linux/regmap.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <sound/soc.h>
@@ -358,6 +359,29 @@ static int tas2764_apply_init_quirks(struct tas2764_priv *tas2764);
  * Amps outside a group keep the earlier behaviour (SDZ low across sleep) until the change has run
  * on the machines that use them.
  */
+/* BOP_SRC plus software shutdown, leaving the SDZ line high. */
+#define TAS2764_SLEEP_PWR		0x82
+
+static bool tas2764_sleep_keep_sdz(struct tas2764_priv *tas2764)
+{
+	unsigned int v = 0xff;
+	int ret;
+
+	if (tas2764->sdz_group ||
+	    !device_property_read_bool(tas2764->dev, "ti,sleep-keep-sdz"))
+		return false;
+	regcache_cache_bypass(tas2764->regmap, true);
+	ret = regmap_write(tas2764->regmap, TAS2764_PWR_CTRL, TAS2764_SLEEP_PWR);
+	if (!ret)
+		ret = regmap_read(tas2764->regmap, TAS2764_PWR_CTRL, &v);
+	regcache_cache_bypass(tas2764->regmap, false);
+	if (ret || v != TAS2764_SLEEP_PWR) {
+		dev_warn(tas2764->dev, "sleep shutdown did not latch: %#x (%d)\n", v, ret);
+		return false;
+	}
+	return true;
+}
+
 static int tas2764_codec_suspend(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
@@ -377,6 +401,9 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 
 	tas2764_flush_shutdown(tas2764);
 
+	if (tas2764_sleep_keep_sdz(tas2764))
+		goto cache_only;
+
 	ret = snd_soc_component_update_bits(component, TAS2764_PWR_CTRL,
 					    TAS2764_PWR_CTRL_MASK,
 					    TAS2764_PWR_CTRL_SHUTDOWN);
@@ -392,6 +419,7 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 			regulator_disable(tas2764->sdz_reg);
 	}
 
+cache_only:
 	regcache_cache_only(tas2764->regmap, true);
 	regcache_mark_dirty(tas2764->regmap);
 
