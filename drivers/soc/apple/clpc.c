@@ -299,8 +299,12 @@ struct apple_clpc {
 	struct apple_smc *smc;
 	/* The performance profile is sent to the SMC as High Power mode */
 	bool high_power;
-	u8 high_power_seq;
+	/* apple,low-power-smc-notice: the low-power profile is sent to the SMC too */
+	bool low_power_notice;
+	/* zETM records written, and what the last one that the SMC took said */
+	u8 zetm_seq;
 	bool high_power_sent;
+	bool low_power_sent;
 	unsigned long power_next;
 	unsigned long power_reads, power_updates;
 	int power_mw;
@@ -1535,9 +1539,10 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   clpc->clusters[i].max_khz);
 		seq_puts(s, "\n");
 	}
-	if (clpc->high_power)
-		seq_printf(s, "smc high power: %s (%u records sent)\n",
-			   clpc->high_power_sent ? "on" : "off", clpc->high_power_seq);
+	if (clpc->high_power || clpc->low_power_notice)
+		seq_printf(s, "smc power mode: high power %s, low power %s (%u records sent)\n",
+			   clpc->high_power_sent ? "on" : "off",
+			   clpc->low_power_sent ? "on" : "off", clpc->zetm_seq);
 	if (clpc->gpu_pmgr) {
 		seq_printf(s, "gpu: powered %u for %u ms, pmp limited ", clpc->gpu_on,
 			   clpc->gpu_on ? jiffies_to_msecs(jiffies - clpc->gpu_on_since) : 0);
@@ -1670,7 +1675,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	clpc->ane_until = jiffies;
 }
 
-static int apple_clpc_send_high_power(struct apple_clpc *clpc, bool on);
+static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high);
 
 static void apple_clpc_stop(void *data)
 {
@@ -1699,8 +1704,9 @@ static void apple_clpc_stop(void *data)
 	apple_clpc_halt(clpc);
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
-	if (clpc->high_power && clpc->high_power_sent)
-		apple_clpc_send_high_power(clpc, false);
+	if ((clpc->high_power && clpc->high_power_sent) ||
+	    (clpc->low_power_notice && clpc->low_power_sent))
+		apple_clpc_send_mode(clpc, false, false);
 	mutex_unlock(&clpc->sample_lock);
 	if (clpc->policy_nb_added)
 		cpufreq_unregister_notifier(&clpc->policy_nb, CPUFREQ_POLICY_NOTIFIER);
@@ -1777,32 +1783,38 @@ static int apple_clpc_cluster_cpu(unsigned int index)
 /*
  * macOS tells the SMC its power mode through thermalmonitord's 120-byte zETM
  * record, written at every mode change: a record type (0x1d), a version (1), a
- * count of the writes, zeros, and at byte 112 a float that is 1.0 while High
- * Power mode is on and 0.0 otherwise. With it on, the SMC lets the fans run up
- * to their maximum under a sustained load; in Automatic they level off well
- * below it, whatever the temperature. No other SMC key changes with the mode.
+ * count of the writes, zeros, and two floats that are 1.0 while their mode is
+ * on and 0.0 otherwise: at byte 76 Low Power Mode, at byte 112 High Power
+ * mode. With High Power on, the SMC lets the fans run up to their maximum
+ * under a sustained load; in Automatic they level off well below it, whatever
+ * the temperature. Each record states the whole mode, so one write carries
+ * both. No other SMC key changes with the mode.
  */
 #define APPLE_CLPC_ZETM_SIZE		120
 #define APPLE_CLPC_ZETM_TYPE		0x1d
 #define APPLE_CLPC_ZETM_VERSION		1
+#define APPLE_CLPC_ZETM_LOW_POWER	76
 #define APPLE_CLPC_ZETM_HIGH_POWER	112
 #define APPLE_CLPC_FLOAT_ONE		0x3f800000
 
-static int apple_clpc_send_high_power(struct apple_clpc *clpc, bool on)
+static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high)
 {
 	u8 rec[APPLE_CLPC_ZETM_SIZE] = { APPLE_CLPC_ZETM_TYPE, APPLE_CLPC_ZETM_VERSION };
 	int ret;
 
 	if (!IS_ENABLED(CONFIG_MFD_MACSMC) || !apple_clpc_smc(clpc))
 		return -ENODEV;
-	rec[2] = ++clpc->high_power_seq;
-	put_unaligned_le32(on ? APPLE_CLPC_FLOAT_ONE : 0, rec + APPLE_CLPC_ZETM_HIGH_POWER);
+	rec[2] = ++clpc->zetm_seq;
+	put_unaligned_le32(low ? APPLE_CLPC_FLOAT_ONE : 0, rec + APPLE_CLPC_ZETM_LOW_POWER);
+	put_unaligned_le32(high ? APPLE_CLPC_FLOAT_ONE : 0, rec + APPLE_CLPC_ZETM_HIGH_POWER);
 	ret = apple_smc_write(clpc->smc, SMC_KEY(zETM), rec, sizeof(rec));
-	if (ret < 0)
-		dev_warn(clpc->dev, "High Power mode %s not sent to the SMC: %d\n",
-			 on ? "on" : "off", ret);
-	else
-		clpc->high_power_sent = on;
+	if (ret < 0) {
+		dev_warn(clpc->dev, "power mode (low power %s, High Power %s) not sent to the SMC: %d\n",
+			 low ? "on" : "off", high ? "on" : "off", ret);
+	} else {
+		clpc->low_power_sent = low;
+		clpc->high_power_sent = high;
+	}
 	return ret < 0 ? ret : 0;
 }
 
@@ -1825,15 +1837,21 @@ static int apple_clpc_profile_get(struct device *dev, enum platform_profile_opti
 static int apple_clpc_profile_set(struct device *dev, enum platform_profile_option profile)
 {
 	struct apple_clpc *clpc = dev_get_drvdata(dev);
-	bool high_power = profile == PLATFORM_PROFILE_PERFORMANCE;
+	bool high = clpc->high_power && profile == PLATFORM_PROFILE_PERFORMANCE;
+	bool low = clpc->low_power_notice && profile == PLATFORM_PROFILE_LOW_POWER;
 	bool need_work;
 
 	mutex_lock(&clpc->sample_lock);
-	/* Performance is macOS's High Power mode; the other two are its Automatic. */
-	if (clpc->high_power && high_power != clpc->high_power_sent) {
-		int ret = apple_clpc_send_high_power(clpc, high_power);
+	/*
+	 * Performance is macOS's High Power mode, low-power its Low Power Mode,
+	 * balanced its Automatic. High Power mode is the SMC's alone, so without
+	 * the write the profile change fails; the Low Power notice is advisory,
+	 * and the profile's ceilings and limit apply without it.
+	 */
+	if (high != clpc->high_power_sent || low != clpc->low_power_sent) {
+		int ret = apple_clpc_send_mode(clpc, low, high);
 
-		if (ret) {
+		if (ret && high != clpc->high_power_sent) {
 			mutex_unlock(&clpc->sample_lock);
 			return ret;
 		}
@@ -2047,6 +2065,8 @@ static int apple_clpc_probe(struct platform_device *pdev)
 			}
 		}
 		clpc->high_power = clpc->smc_np && high_power;
+		clpc->low_power_notice = clpc->smc_np && clpc->low_power_khz &&
+			of_property_read_bool(dev->of_node, "apple,low-power-smc-notice");
 	}
 	/* High Power mode alone needs the SMC; without it there is no profile. */
 	has_profile = (clpc->low_power_khz || clpc->high_power) &&
