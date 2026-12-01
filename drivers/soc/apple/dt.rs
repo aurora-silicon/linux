@@ -280,6 +280,32 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
     Ok(())
 }
 
+/// The firmware boot timeout the enclave needs, in milliseconds, from
+/// `apple,sep-boot-timeout-ms`. The time the host waits for the enclave to
+/// finish a (re-)boot is a property of the SoC and its firmware, not a number
+/// baked into the driver; absent, [`DEFAULT_BOOT_TIMEOUT_MS`] is used.
+pub(crate) const DEFAULT_BOOT_TIMEOUT_MS: u32 = 5000;
+
+pub(crate) fn boot_timeout_ms(sep: &DtNode) -> u32 {
+    let mut got: u32 = 0;
+    // SAFETY: `sep.0` is a live node and `got` is a valid out-parameter sized
+    // for the single cell the array reader is asked for.
+    let rc = unsafe {
+        bindings::of_property_read_variable_u32_array(
+            sep.0,
+            c"apple,sep-boot-timeout-ms".as_char_ptr(),
+            &mut got,
+            1,
+            1,
+        )
+    };
+    if rc >= 0 && got != 0 {
+        got
+    } else {
+        DEFAULT_BOOT_TIMEOUT_MS
+    }
+}
+
 pub(crate) fn registration_already_sent(sep: &DtNode) -> bool {
     sep.has_property(REGISTERED_PROP)
 }
