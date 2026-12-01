@@ -258,18 +258,41 @@ static void apple_pmp_test_gated_hold(struct kunit *test)
 						    &mc, -ENODATA, false),
 			-ENODATA);
 
-	/* Hot readings fail closed immediately on -ENODATA, even while idle. */
+	/*
+	 * A reading at APPLE_PMP_GATED_HOLD_MC is held only across one transient
+	 * refresh glitch (up to APPLE_PMP_TRANSIENT_HOLD_NS), even while idle.
+	 */
 	mc = APPLE_PMP_GATED_HOLD_MC;
 	KUNIT_EXPECT_EQ(test,
 			apple_pmp_gated_hold_sample(&hold, 60000000000ULL, &mc,
 						    0, true),
 			0);
+	mc = 0;
 	KUNIT_EXPECT_EQ(test,
-			apple_pmp_gated_hold_sample(&hold, 60100000000ULL, &mc,
-						    -ENODATA, true),
+			apple_pmp_gated_hold_sample(&hold, 60000000000ULL +
+						    APPLE_PMP_TRANSIENT_HOLD_NS,
+						    &mc, -ENODATA, true),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, (long)APPLE_PMP_GATED_HOLD_MC);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 60000000000ULL);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 60000000000ULL +
+						    APPLE_PMP_TRANSIENT_HOLD_NS + 1,
+						    &mc, -ENODATA, true),
 			-ENODATA);
 	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
 	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+
+	/* At or above passive throttling there is no transient hold either. */
+	mc = APPLE_PMP_PASSIVE_MC;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 62000000000ULL, &mc,
+						    0, true),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 62000000001ULL, &mc,
+						    -ENODATA, true),
+			-ENODATA);
 
 	/* Non-ENODATA errors always fail closed and invalidate the hold. */
 	mc = 50000;
@@ -284,21 +307,50 @@ static void apple_pmp_test_gated_hold(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
 	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
 
-	/* Sleep resume refreshes both timestamps only for a cool valid hold. */
+	/*
+	 * Sleep resume restarts the busy-hold clock for a cool valid hold, but
+	 * keeps the real-sample age: ktime does not count the suspended time.
+	 */
 	mc = 52000;
 	KUNIT_EXPECT_EQ(test,
 			apple_pmp_gated_hold_sample(&hold, 70000000000ULL, &mc,
 						    0, false),
 			0);
-	apple_pmp_gated_hold_resume(&hold, 150000000000ULL);
-	KUNIT_EXPECT_EQ(test, hold.valid_ns, 150000000000ULL);
-	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 150000000000ULL);
+	apple_pmp_gated_hold_resume(&hold, 71500000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 71500000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 70000000000ULL);
 	mc = 0;
 	KUNIT_EXPECT_EQ(test,
-			apple_pmp_gated_hold_sample(&hold, 151000000000ULL, &mc,
+			apple_pmp_gated_hold_sample(&hold, 73000000000ULL, &mc,
 						    -ENODATA, false),
 			0);
 	KUNIT_EXPECT_EQ(test, mc, 52000L);
+
+	/*
+	 * Aborted suspends run .complete without a new sample: however often it
+	 * runs, the absolute cap still counts from the last real read.
+	 */
+	apple_pmp_gated_hold_resume(&hold, 80000000000ULL);
+	apple_pmp_gated_hold_resume(&hold, 84900000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 70000000000ULL);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 70000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS - 1,
+						    &mc, -ENODATA, true),
+			0);
+	apple_pmp_gated_hold_resume(&hold, 70000000000ULL +
+				    APPLE_PMP_GATED_IDLE_CAP_NS - 1);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 70000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS,
+						    &mc, -ENODATA, true),
+			-ENODATA);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+	mc = 52000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 151000000000ULL, &mc,
+						    0, false),
+			0);
 
 	/* Resume must not grant a hold after a hot reading or fault. */
 	mc = APPLE_PMP_GATED_HOLD_MC;
@@ -493,6 +545,26 @@ static void apple_pmp_test_zone_notify(struct kunit *test)
 			APPLE_PMP_ZONE_UPDATE);
 }
 
+static void apple_pmp_test_fault_disable_origin(struct kunit *test)
+{
+	int core_task = 0, user_task = 0;
+
+	/* The core's broken-sensor disable runs in the task whose read failed. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_fault_disable(&core_task, &core_task,
+							-ENODATA));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_fault_disable(&core_task, &core_task,
+							-EIO));
+	/* A user space disable during the same fault comes from another task. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &user_task,
+							 -ENODATA));
+	/* No failed read, or a healthy or still-starting zone: never a fault disable. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(NULL, &user_task,
+							 -ENODATA));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task,
+							 -EAGAIN));
+}
+
 static void apple_pmp_test_unbudgeted(struct kunit *test)
 {
 	struct apple_pmp_power_policy state;
@@ -593,6 +665,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_gated_hold),
 	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
 	KUNIT_CASE(apple_pmp_test_zone_notify),
+	KUNIT_CASE(apple_pmp_test_fault_disable_origin),
 	KUNIT_CASE(apple_pmp_test_unbudgeted),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_dark),
 	{},
