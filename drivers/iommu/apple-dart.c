@@ -8377,10 +8377,10 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
  * DCP fail their buffer requests with -ENOMEM). .restore re-reads the live
  * roots whichever kernel loaded the image, re-imports them the way attach maps
  * them, and publishes the stream's page tables into them again, as attach
- * does. A root that did not move (the kernel that wrote the image loaded
- * it) is still the one the image describes and is kept. Firmware-owned
- * memory is never written: the old roots' published slots are forgotten, not
- * retired.
+ * does. A root at the address the image describes is re-read too: the boot
+ * loader places its roots the same way on every boot, and fills them afresh,
+ * without the slots the image published. Firmware-owned memory is never
+ * written: the old roots' published slots are forgotten, not retired.
  */
 static int apple_dart_reimport_locked(struct apple_dart *dart)
 {
@@ -8423,9 +8423,6 @@ static int apple_dart_reimport_locked(struct apple_dart *dart)
 				ret = ret ?: -EINVAL;
 				continue;
 			}
-			/* Not replaced (the loading kernel wrote the image): as described. */
-			if (phys == dart->locked_phys[sid][idx])
-				continue;
 			l1 = devm_memremap(dart->dev, phys, dart->pgsize, MEMREMAP_WB);
 			if (IS_ERR(l1)) {
 				ret = ret ?: PTR_ERR(l1);
