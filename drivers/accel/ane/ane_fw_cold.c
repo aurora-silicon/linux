@@ -41,6 +41,31 @@
 /* ane_fw_alloc_mem(): a DVA range from the window. */
 #define ANE_FW_WINDOW_ANY U64_MAX
 #define ANE_FW_TIMEOUT_NS (3ULL * NSEC_PER_SEC)
+/* Engine bridge words a power-up can record (T8142 updates 25). */
+#define ANE_FW_BRIDGE_MAX 32
+
+/*
+ * bridge_record: the engine bridge words of the reference table
+ * (ane_fw_bridge_reference()), read only at the one point a power-up has
+ * proven the engine readable: CE ready, before any bridge update (pre) and,
+ * where the engine's own table was applied, after it (post). Nothing else
+ * reads them; debugfs shows this copy.
+ */
+struct ane_fw_bridge_snap {
+	/* Power-up attempt this capture belongs to (1, 2, ...). */
+	u64 generation;
+	/* Boot time of the capture. */
+	u64 at_ns;
+	unsigned int count;
+	/* The attempt reached CE ready and both reads are complete. */
+	bool valid;
+	/* A cold power-up (boot), not a warm resume or a cold cycle. */
+	bool cold_request;
+	/* The engine read its reset values (else registers were retained). */
+	bool engine_reset;
+	u32 pre[ANE_FW_BRIDGE_MAX];
+	u32 post[ANE_FW_BRIDGE_MAX];
+};
 
 enum ane_fw_stage {
 	ANE_STAGE_UNVERIFIED,
@@ -166,6 +191,14 @@ struct ane_fw_backend {
 	/* A power-down outside a sleep: a stuck power word cannot wait for one. */
 	bool runtime_off;
 	u64 recoveries, recover_failures, recover_limited;
+	/*
+	 * bridge_record: power-up attempts so far, and the capture of the
+	 * latest, invalidated at the start of each attempt. bridge_lock keeps
+	 * a debugfs read from seeing half a capture.
+	 */
+	spinlock_t bridge_lock;
+	u64 bridge_attempts;
+	struct ane_fw_bridge_snap bridge;
 };
 
 /* One ANE per SoC. The observer exists before platform driver registration:
@@ -2194,6 +2227,61 @@ static int ane_fw_power(struct ane_fw_backend *b, bool raw_boot)
 	return ret;
 }
 
+/*
+ * Record, at each power-up, the engine bridge words of the reference table,
+ * read at the CE-ready point only; debugfs "bridge" shows the copy. Off by
+ * default: T6050 has no table of its own and is otherwise never read there.
+ * Read-only, and read once, so changing it needs a module reload.
+ */
+static bool bridge_record;
+module_param(bridge_record, bool, 0444);
+MODULE_PARM_DESC(bridge_record,
+		 "H17: record the engine bridge words at each power-up for debugfs (default off)");
+
+/*
+ * The table this engine's bridge is compared with: its own, else, on T6050
+ * only (the part being qualified), T8142's. The offsets lie in the mapped
+ * engine window; that they read without side effects on T6050 is what this
+ * opt-in recorder is for.
+ */
+static const struct ane_fw_platform *ane_fw_bridge_reference(const struct ane_fw_backend *b)
+{
+	if (b->soc->bridge_op_count)
+		return b->soc;
+	return b->soc->soc == 0x6050 && b->soc->chip_family == 17 ? &ane_t8142_platform : NULL;
+}
+
+/*
+ * Whether a word found at power-up has the bits the reference update
+ * changes in the state its trace saw before the update: every bit it
+ * clears set, none it sets. Other bits are not compared.
+ */
+static bool ane_fw_bridge_bits_match(u32 value, const struct ane_fw_bridge_op *op)
+{
+	return (value & op->clear) == op->clear && !(value & op->set);
+}
+
+/* A power-up attempt begins: whatever was recorded belongs to an older one. */
+static void ane_fw_bridge_invalidate(struct ane_fw_backend *b)
+{
+	if (!bridge_record || !ane_fw_bridge_reference(b))
+		return;
+	guard(spinlock)(&b->bridge_lock);
+	b->bridge_attempts++;
+	b->bridge.valid = false;
+}
+
+/*
+ * Read the reference words. Only from ane_fw_power_up(), under b->lock,
+ * once CE reads ready: the engine is powered and its registers answer.
+ */
+static void ane_fw_bridge_read(struct ane_fw_backend *b, const struct ane_fw_platform *ref,
+			       u32 *words, unsigned int n)
+{
+	for (unsigned int i = 0; i < n; i++)
+		words[i] = ane_rd32(b, b->engine + ref->bridge_ops[i].offset);
+}
+
 static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
 {
 	unsigned int i;
@@ -2214,10 +2302,14 @@ static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
 static int ane_fw_power_up(struct ane_fw_backend *b, bool raw_boot, bool cold_engine)
 {
 	void __iomem *cpu = b->pmgr + b->soc->pmgr_cpu, *sub = b->pmgr + b->soc->pmgr_subblock;
+	u32 pre[ANE_FW_BRIDGE_MAX], post[ANE_FW_BRIDGE_MAX];
 	struct device *dev = &b->pdev->dev;
+	const struct ane_fw_platform *ref;
+	unsigned int n = 0;
 	u64 ce;
 	int ret;
 
+	ane_fw_bridge_invalidate(b);
 	/* Taken once; a failed attempt keeps it for the retry or the quarantine. */
 	if (!b->power_ref && !b->in_rpm) {
 		ret = pm_runtime_resume_and_get(b->power);
@@ -2265,7 +2357,28 @@ static int ane_fw_power_up(struct ane_fw_backend *b, bool raw_boot, bool cold_en
 	if ((ane_rd64(b, b->engine + 0x18a4010) & 3) != 3 ||
 	    ane_rd64(b, b->engine + 0x18a4018))
 		return -EIO;
+	ref = bridge_record ? ane_fw_bridge_reference(b) : NULL;
+	if (ref) {
+		n = min_t(unsigned int, ref->bridge_op_count, ANE_FW_BRIDGE_MAX);
+		ane_fw_bridge_read(b, ref, pre, n);
+	}
 	ane_fw_apply_bridge_ops(b);
+	if (ref) {
+		if (b->soc->bridge_op_count)
+			ane_fw_bridge_read(b, ref, post, n);
+		else
+			memcpy(post, pre, n * sizeof(*pre));
+		scoped_guard(spinlock, &b->bridge_lock) {
+			b->bridge.generation = b->bridge_attempts;
+			b->bridge.at_ns = ktime_get_boottime_ns();
+			b->bridge.count = n;
+			b->bridge.cold_request = cold_engine;
+			b->bridge.engine_reset = ane_fw_cold_engine_valid(&b->cold, b->soc);
+			memcpy(b->bridge.pre, pre, n * sizeof(*pre));
+			memcpy(b->bridge.post, post, n * sizeof(*post));
+			b->bridge.valid = true;
+		}
+	}
 	dev_dbg(dev, "ANE power: ANE_SYS on, child/PWGATE/CE ready\n");
 	return 0;
 }
@@ -2803,6 +2916,54 @@ static const struct file_operations ane_fw_execute_fops = {
 	.release = single_release,
 };
 
+/*
+ * <debugfs>/ane-h17/<dev>/bridge, with bridge_record: the capture of the
+ * latest power-up attempt, never a live read. Per reference word: offset,
+ * the value at CE ready before any update, whether the bits the reference
+ * changes match its pre-update state, and the value after the update.
+ */
+static int ane_fw_bridge_show(struct seq_file *m, void *v)
+{
+	struct ane_fw_backend *b = m->private;
+	const struct ane_fw_platform *ref = ane_fw_bridge_reference(b);
+	struct ane_fw_bridge_snap *snap;
+	u64 attempts;
+
+	if (!ref) {
+		seq_puts(m, "no reference table\n");
+		return 0;
+	}
+	snap = kmalloc(sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
+	scoped_guard(spinlock, &b->bridge_lock) {
+		attempts = b->bridge_attempts;
+		*snap = b->bridge;
+	}
+	seq_printf(m, "reference %#x (%s), power-up attempts %llu\n", ref->soc,
+		   ref == b->soc ? "own table, applied" : "donor table, not applied", attempts);
+	if (!snap->valid) {
+		seq_printf(m, "no valid capture: attempt %llu did not reach CE ready\n", attempts);
+		kfree(snap);
+		return 0;
+	}
+	seq_printf(m, "capture of attempt %llu at %llu ns: %s power-up, engine %s, %u of %u words\n",
+		   snap->generation, snap->at_ns, snap->cold_request ? "cold" : "resume",
+		   snap->engine_reset ? "at reset values" : "with retained registers",
+		   snap->count, ref->bridge_op_count);
+	for (unsigned int i = 0; i < snap->count; i++) {
+		const struct ane_fw_bridge_op *op = &ref->bridge_ops[i];
+
+		seq_printf(m, "%#06x pre %#010x changed-bits %s post %#010x\n", op->offset,
+			   snap->pre[i],
+			   ane_fw_bridge_bits_match(snap->pre[i], op) ? "match" : "differ",
+			   snap->post[i]);
+	}
+	kfree(snap);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ane_fw_bridge);
+
 static void ane_fw_debugfs(struct ane_fw_backend *b)
 {
 	struct dentry *root = debugfs_lookup("ane-h17", NULL), *dir;
@@ -2812,6 +2973,8 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 		root = debugfs_create_dir("ane-h17", NULL);
 	dir = debugfs_create_dir(dev_name(&b->pdev->dev), root);
 	debugfs_create_file("execute", 0600, dir, &b->session, &ane_fw_execute_fops);
+	if (bridge_record)
+		debugfs_create_file("bridge", 0400, dir, b, &ane_fw_bridge_fops);
 	/* Hung-request recoveries (ane_fw_hung()), at runtime or by a sleep. */
 	debugfs_create_u64("recoveries", 0400, dir, &b->recoveries);
 	debugfs_create_u64("recover_failures", 0400, dir, &b->recover_failures);
@@ -3195,6 +3358,7 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	drm_mm_init(&b->dva_window, ANE_FW_ALLOC_DVA, ANE_FW_WINDOW);
 	mutex_init(&b->window_lock);
 	mutex_init(&b->lock);
+	spin_lock_init(&b->bridge_lock);
 	INIT_LIST_HEAD(&b->mappings);
 	if (of_property_count_strings(np, "reg-names") != soc->reg_count ||
 	    of_irq_count(np) != soc->interrupt_count ||
