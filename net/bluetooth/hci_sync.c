@@ -6085,6 +6085,15 @@ int hci_reset_dev_sync(struct hci_dev *hdev)
 	ret = hci_dev_close_sync(hdev);
 	if (!ret && reopen)
 		ret = hci_dev_open_sync(hdev);
+	/* A later open of a closed controller starts with fresh HCI state. */
+	if (!test_bit(HCI_UP, &hdev->flags) && hdev->suspended) {
+		hdev->suspended = false;
+		hdev->suspend_state = BT_RUNNING;
+		hdev->scanning_paused = false;
+		hdev->advertising_paused = false;
+		hdev->advertising_old_state = 0;
+		hdev->discovery_paused = false;
+	}
 	return ret;
 }
 EXPORT_SYMBOL_GPL(hci_reset_dev_sync);

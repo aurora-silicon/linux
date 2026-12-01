@@ -13,7 +13,9 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'skip-poweroff-resume', 'leak-poweroff-guard',
                                       'block-poweroff-runtime', 'sync-image-restore',
                                       'block-image-runtime', 'early-image-runtime', 'no-image-timeout-fence',
-                                      'reopen-auto-off'])
+                                      'reopen-auto-off', 'leave-hci-suspended',
+                                      'cold-device-test', 'guard-pre-image-abort',
+                                      'skip-resume-on-power-update-error'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -75,6 +77,13 @@ mutations={
                          '\tbcm4377_recover_power_lost(bcm4377, false);', 61),
  'no-image-timeout-fence': ('bcm4377_power_lost_work', 'flush_work(&bcm4377->hdev->cmd_timer.work);', '', 61),
  'reopen-auto-off': ('hci_reset_dev_sync', 'reopen = hdev_is_powered(hdev);', 'reopen = true;', 63),
+ 'leave-hci-suspended': ('hci_reset_dev_sync', 'hdev->suspended = false;', '', 65),
+ 'cold-device-test': ('bcm4377_restore', 'if (pm_hibernation_image_restored())', 'if (true)', 67),
+ 'guard-pre-image-abort': ('bcm4377_restore_noirq', 'bcm4377->powering_off ||',
+                           'true || bcm4377->powering_off ||', 68),
+ 'skip-resume-on-power-update-error': ('bcm4377_recover_power_lost', 'ret = hci_resume_dev(hdev);',
+                                       'if (reset_ret)\n\t\treturn reset_ret;\n'
+                                       '\tret = hci_resume_dev(hdev);', 69),
 }
 core_bodies = {n: extract(core, n) for n in ('hci_cmd_sync_cancel_sync', 'hci_reset_dev_sync')}
 if a.mutation:
@@ -91,9 +100,10 @@ bodies['bcm4377_recover_power_lost'] = bodies['bcm4377_recover_power_lost'].repl
 fixture=(r/'tools/asahi/bcm4377-resume/fixture.h').read_text()
 hw_struct=re.search(r'^struct bcm4377_hw \{.*?^\};',s,re.M|re.S).group()
 hw_enum=re.search(r'^enum bcm4377_chip \{.*?^\};',s,re.M|re.S).group()
-hibernation_state = re.search(r'^static bool hibernation_image_pending;$',
-                              hibernate, re.M).group() + '\n'
-for name in ('pm_hibernation_image_pending', 'hibernation_clear_image_pending'):
+hibernation_state = '\n'.join(re.findall(r'^static bool hibernation_image_(?:pending|restored);$',
+                                         hibernate, re.M)) + '\n'
+for name in ('pm_hibernation_image_pending', 'pm_hibernation_image_restored',
+             'hibernation_clear_image_pending'):
     hibernation_state += extract(hibernate, name)
 hw_table=re.search(r'^static const struct bcm4377_hw bcm4377_hw_variants\[\] = \{.*?^\};',s,re.M|re.S).group()
 fixture=re.sub(r'^struct bcm4377_hw \{.*?\};',hw_struct,fixture,count=1,flags=re.M)
@@ -127,7 +137,7 @@ c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-fu
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
-for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(67)):
+for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(70)):
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
 expected=-6 if a.old_ref or a.mutation else 0

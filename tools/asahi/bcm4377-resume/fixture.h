@@ -14,6 +14,8 @@
 #define bt_dev_info(...) ((void)0)
 #define HCI_DEV_SUSPEND 1
 #define HCI_DEV_RESUME 2
+#define BT_RUNNING 0
+#define BT_SUSPEND_DISCONNECT 1
 #define HCI_UP_INDEX 5
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
@@ -73,6 +75,8 @@ struct hci_dev {
 	struct work_struct power_on, cmd_sync_work, cmd_work;
 	struct delayed_work cmd_timer, ncmd_timer, power_off;
 	int req_lock, cmd_cnt, suspend_state, wake_reason, wake_addr_type;
+	bool suspended, scanning_paused, advertising_paused, discovery_paused;
+	int advertising_old_state;
 	bdaddr_t wake_addr;
 	int *req_skb;
 	int req_status, req_result, req_wait_q;
@@ -121,7 +125,7 @@ struct bcm4377_data {
 };
 static int cal_count,ptb_count,reset_count,open_count,queued_count,addr_count,cal_failures,ptb_error,addr_error,reset_error,rings_error,close_error;
 static int rebind_count;
-static bool pci_device_locked, workqueues_frozen, hci_suspended;
+static bool pci_device_locked, workqueues_frozen;
 static unsigned int ring_open_failures;
 
 static bool missing_blob;
@@ -357,8 +361,14 @@ static void hci_req_sync_lock(struct hci_dev *h) {assert(!req_locked);req_locked
 static void hci_req_sync_unlock(struct hci_dev *h) {assert(req_locked);req_locked=false;}
 static int hci_suspend_sync(struct hci_dev *h)
 {
-	if (!suspend_error)
-		hci_suspended = true;
+	if (!suspend_error) {
+		h->suspended = true;
+		h->suspend_state = BT_SUSPEND_DISCONNECT;
+		h->scanning_paused = true;
+		h->advertising_paused = true;
+		h->advertising_old_state = 1;
+		h->discovery_paused = true;
+	}
 	return suspend_error;
 }
 static int hci_resume_sync(struct hci_dev *h);

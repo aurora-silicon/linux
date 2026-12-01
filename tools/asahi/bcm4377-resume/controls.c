@@ -2,6 +2,7 @@
 static bool timeout_during_resume;
 static bool requeue_during_thaw;
 static unsigned int hci_resumes;
+static int powered_update_error;
 
 static void queue_thaw_command(struct hci_dev *h)
 {
@@ -25,7 +26,11 @@ static void queue_thaw_command(struct hci_dev *h)
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
-	hci_suspended = false;
+	h->suspended = false;
+	h->scanning_paused = false;
+	h->advertising_paused = false;
+	h->advertising_old_state = 0;
+	h->discovery_paused = false;
 	if (timeout_during_resume)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	if (requeue_during_thaw)
@@ -53,7 +58,7 @@ static int hci_dev_open_sync(struct hci_dev *h)
 		ret = bcm4377_hci_post_init(h);
 	if (!ret)
 		h->flags |= HCI_UP | HCI_RUNNING;
-	return ret;
+	return ret ?: powered_update_error;
 }
 
 static void deliver_work(struct bcm4377_data *b) {if(b->resume_work.queued){b->resume_work.queued=0;bcm4377_resume_recovery_work(&b->resume_work);}}
@@ -206,6 +211,7 @@ int main(int argc,char **argv) {
 		break;
 	case 47:
 		/* Hibernation restore with the CONFIG_SUSPEND=n firmware stub. */
+		hibernation_image_restored = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		assert(!bcm4377_suspend(&dev));
@@ -216,6 +222,7 @@ int main(int argc,char **argv) {
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		break;
 	case 48:
+		hibernation_image_restored = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		flr_error = -EIO;
@@ -226,6 +233,7 @@ int main(int argc,char **argv) {
 		assert(rom_reads == 2 && irq_disable_count == 1 && irq_enable_count == 1);
 		break;
 	case 49:
+		hibernation_image_restored = true;
 		pci_command = 0;
 		assert(!bcm4377_suspend(&dev));
 		assert(bcm4377_restore(&dev) == -EIO);
@@ -350,7 +358,7 @@ int main(int argc,char **argv) {
 		assert(workqueues_frozen && pm_hibernation_image_pending());
 		assert(!b.power_lost_work.queued && !b.powering_off && !b.reset_with_pci_lock);
 		assert(reset_count == 3 && open_count == 3 && hci_resumes == 3);
-		assert(!hci_suspended && (h.flags & HCI_UP));
+		assert(!h.suspended && (h.flags & HCI_UP));
 		break;
 	case 60:
 	case 62:
@@ -364,7 +372,7 @@ int main(int argc,char **argv) {
 		abort_poweroff(&dev, true);
 		assert(!b.power_lost_work.queued && !b.needs_reset && !late_thaw_timeout);
 		assert(reset_count == 1 && open_count == 1 && hci_resumes == 2);
-		assert(!hci_suspended && (h.flags & HCI_UP));
+		assert(!h.suspended && (h.flags & HCI_UP));
 		assert(bcm4377_timeout_blocked(&b) && !rebind_count);
 		recover(&b);
 		assert(reset_count == 1 && !rebind_count);
@@ -379,23 +387,29 @@ int main(int argc,char **argv) {
 	case 64:
 	case 65:
 	case 66:
-		if (control == 64)
+	case 69:
+		if (control == 64) {
 			h.flags = 0;
+		} else {
+			rom_stage = 2;
+			rom_rti = 2;
+		}
 		/* The loaded image contains the state at .freeze with no .poweroff. */
 		workqueues_frozen = true;
-		rom_stage = 2;
-		rom_rti = 2;
 		assert(!bcm4377_ops.freeze(&dev));
 		assert(!b.powering_off && !pm_hibernation_image_pending());
+		hibernation_image_restored = true;
 		pci_device_locked = true;
 		assert(!bcm4377_ops.restore_noirq(&dev));
 		assert(b.irq_blocked && !rom_reads);
 		assert(!bcm4377_ops.restore(&dev));
 		pci_device_locked = false;
 		bcm4377_ops.complete(&dev);
+		hibernation_image_restored = false;
 		assert(!firmware_resume && !b.irq_blocked && b.rom_ready);
-		assert(rom_reads == 4 && flr_count == 1 && !reset_count && !hci_resumes);
-		assert(b.power_lost_work.queued && hci_suspended == (control != 64));
+		assert(rom_reads == (control == 64 ? 2 : 4) && flr_count == (control != 64));
+		assert(!reset_count && !hci_resumes);
+		assert(b.power_lost_work.queued && h.suspended == (control != 64));
 		recover(&b);
 		assert(!reset_count && !rebind_count);
 
@@ -403,6 +417,8 @@ int main(int argc,char **argv) {
 			reset_error = -EIO;
 		if (control == 66)
 			resume_error = -EIO;
+		if (control == 69)
+			powered_update_error = -EIO;
 		timeout_during_resume = true;
 		late_thaw_timeout = true;
 		workqueues_frozen = false;
@@ -417,9 +433,13 @@ int main(int argc,char **argv) {
 			assert(!hci_dev_open_sync(&h));
 			hci_req_sync_unlock(&h);
 		} else {
-			assert(!hci_suspended && hci_resumes == 1);
+			assert(hci_resumes == 1);
 		}
 		assert(hdev_is_powered(&h) && !b.needs_reset && !b.rom_ready);
+		assert(!h.suspended && !h.scanning_paused && !h.advertising_paused);
+		assert(!h.advertising_old_state && !h.discovery_paused);
+		if (control == 65)
+			assert(h.suspend_state == BT_RUNNING);
 		assert(reset_count == 1 + (control == 65) && open_count == 1);
 
 		/* The first runtime timeout must recover on the restored binding. */
@@ -436,12 +456,34 @@ int main(int argc,char **argv) {
 		assert(!h.power_off.work.queued && !b.power_lost_work.queued);
 		assert(!reset_count && !open_count && !hci_resumes && b.needs_reset);
 		break;
+	case 67:
+	case 68:
+		/* pm_test=devices skips noirq. A later pre-image abort reaches it. */
+		workqueues_frozen = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_ops.freeze(&dev));
+		assert(b.quiesced && h.suspended);
+		pci_device_locked = true;
+		if (control == 68) {
+			assert(!bcm4377_ops.restore_noirq(&dev));
+			assert(!b.irq_blocked);
+		}
+		assert(!bcm4377_ops.restore(&dev));
+		pci_device_locked = false;
+		bcm4377_ops.complete(&dev);
+		assert(!b.quiesced && !b.irq_blocked && !b.needs_reset);
+		assert(!b.power_lost_work.queued && !bcm4377_timeout_blocked(&b));
+		assert(!flr_count && !reset_count && !rom_reads && !rom_cfg_calls);
+		assert(rom_stage == 2 && rom_rti == 2);
+		assert(hci_resumes == 1 && hdev_is_powered(&h) && !h.suspended);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 54 || control == 55 ||
 	    control == 58 || (control >= 60 && control <= 62) ||
-	    (control >= 64 && control <= 66))
+	    (control >= 64 && control <= 66) || control == 69)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

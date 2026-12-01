@@ -108,6 +108,7 @@ bool hibernation_in_progress(void)
 }
 
 static bool hibernation_image_pending;
+static bool hibernation_image_restored;
 
 /**
  * pm_hibernation_image_pending - Check if hibernation has created an image.
@@ -120,6 +121,18 @@ bool pm_hibernation_image_pending(void)
 	return READ_ONCE(hibernation_image_pending);
 }
 EXPORT_SYMBOL_GPL(pm_hibernation_image_pending);
+
+/**
+ * pm_hibernation_image_restored - Check if an image was loaded.
+ *
+ * True during device resume and completion after a successful image restore.
+ * Pre-image tests and aborts can also dispatch PMSG_RESTORE.
+ */
+bool pm_hibernation_image_restored(void)
+{
+	return READ_ONCE(hibernation_image_restored);
+}
+EXPORT_SYMBOL_GPL(pm_hibernation_image_restored);
 
 void hibernation_clear_image_pending(void)
 {
@@ -419,6 +432,7 @@ static int create_image(int platform_mode)
 		WRITE_ONCE(hibernation_image_pending, true);
 
 	if (!in_suspend) {
+		WRITE_ONCE(hibernation_image_restored, true);
 		events_check_enabled = false;
 		clear_or_poison_free_pages();
 	}
@@ -517,6 +531,7 @@ int hibernation_snapshot(int platform_mode)
 
 	console_resume_all();
 	dpm_complete(msg);
+	WRITE_ONCE(hibernation_image_restored, false);
 
  Close:
 	platform_end(platform_mode);

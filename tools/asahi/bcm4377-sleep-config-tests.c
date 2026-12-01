@@ -23,12 +23,12 @@ struct bcm4377_data {
 	struct pci_dev *pdev;
 	struct hardware *hw;
 	uint64_t dma_window_base;
-	bool irq_blocked;
+	bool irq_blocked, powering_off;
 };
 static struct pci_dev pci;
 static struct hardware hw = { 0x18002000, 0x18109000, 0x18106000, true, false };
 static struct bcm4377_data data = { .pdev = &pci, .hw = &hw };
-static bool owned, physical, ignore_window;
+static bool owned, physical, image_restored, ignore_window;
 static unsigned int ops, writes, fail;
 static u32 cfg[64];
 static jmp_buf fatal;
@@ -51,6 +51,12 @@ static bool pm_resume_via_firmware(void)
 {
 	return physical;
 }
+
+static bool pm_hibernation_image_restored(void)
+{
+	return image_restored;
+}
+
 static int pci_read_config_dword(struct pci_dev *d, unsigned int off, u32 *v)
 {
 	(void)d;
@@ -74,9 +80,11 @@ static int pci_write_config_dword(struct pci_dev *d, unsigned int off, u32 v)
 static void fresh(void)
 {
 	owned = physical = true;
+	image_restored = false;
 	ignore_window = false;
 	data.dma_window_base = 0;
 	data.irq_blocked = false;
+	data.powering_off = false;
 	ops = writes = fail = 0;
 	memset(cfg, 0, sizeof(cfg));
 	cfg[0x88 / 4] = BIT(19) | 0x80;
@@ -107,11 +115,15 @@ int main(void)
 	assert(!bcm4377_resume_noirq(&dev));
 	assert(!ops && !data.irq_blocked);
 	assert(!bcm4377_restore_noirq(&dev));
+	assert(!ops && !data.irq_blocked);
+	image_restored = true;
+	assert(!bcm4377_restore_noirq(&dev));
 	assert(data.irq_blocked && ops == count);
 	assert(cfg[0x80 / 4] == hw.bar0_window1);
 	fresh();
 	owned = false;
 	physical = false;
+	data.powering_off = true;
 	assert(!bcm4377_restore_noirq(&dev));
 	assert(!ops && data.irq_blocked);
 	fresh();

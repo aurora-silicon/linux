@@ -423,6 +423,7 @@ extern int hibernate(void);
 extern bool system_entering_hibernation(void);
 extern bool hibernation_available(void);
 bool pm_hibernation_image_pending(void);
+bool pm_hibernation_image_restored(void);
 asmlinkage int swsusp_save(void);
 extern struct pbe *restore_pblist;
 int pfn_is_nosave(unsigned long pfn);
@@ -443,6 +444,7 @@ static inline int hibernate(void) { return -ENOSYS; }
 static inline bool system_entering_hibernation(void) { return false; }
 static inline bool hibernation_available(void) { return false; }
 static inline bool pm_hibernation_image_pending(void) { return false; }
+static inline bool pm_hibernation_image_restored(void) { return false; }
 
 static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
 	return -ENOTSUPP;

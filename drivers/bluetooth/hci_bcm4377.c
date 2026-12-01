@@ -3249,24 +3249,22 @@ static int bcm4377_thaw(struct device *dev);
 static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_locked)
 {
 	struct hci_dev *hdev = bcm4377->hdev;
-	int ret = 0;
+	int reset_ret = 0, ret;
 
 	hci_req_sync_lock(hdev);
 	bcm4377->reset_with_pci_lock = pci_locked;
 	if (test_bit(HCI_UP, &hdev->flags))
-		ret = hci_reset_dev_sync(hdev);
+		reset_ret = hci_reset_dev_sync(hdev);
 	bcm4377->reset_with_pci_lock = false;
 	hci_req_sync_unlock(hdev);
-	if (ret) {
-		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
-		return ret;
-	}
-	if (hdev_is_powered(hdev))
+	if (reset_ret)
+		bt_dev_err(hdev, "firmware not back after the sleep: %d", reset_ret);
+	else if (hdev_is_powered(hdev))
 		bt_dev_info(hdev, "firmware booted again after the sleep");
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
-	return ret;
+	return reset_ret ?: ret;
 }
 
 static void bcm4377_power_lost_work(struct work_struct *work)
@@ -3512,9 +3510,11 @@ static int bcm4377_restore(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 	int ret;
 
-	/* The image can be restored even without firmware suspend support. */
-	if (!bcm4377->powering_off)
-		return bcm4377_resume_common(dev, false, true);
+	if (!bcm4377->powering_off) {
+		if (pm_hibernation_image_restored())
+			return bcm4377_resume_common(dev, false, true);
+		return bcm4377_thaw(dev);
+	}
 
 	WRITE_ONCE(bcm4377->thawing, true);
 	ret = bcm4377_resume_common(dev, true, true);
@@ -3587,7 +3587,10 @@ static int bcm4377_resume_noirq(struct device *dev)
 
 static int bcm4377_restore_noirq(struct device *dev)
 {
-	return bcm4377_resume_noirq_common(dev, true);
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	return bcm4377_resume_noirq_common(dev, bcm4377->powering_off ||
+					   pm_hibernation_image_restored());
 }
 
 static const struct dev_pm_ops bcm4377_ops = {
