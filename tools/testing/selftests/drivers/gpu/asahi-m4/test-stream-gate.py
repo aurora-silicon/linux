@@ -27,6 +27,7 @@ def extract_fn(text, marker):
         end += 1
     return text[line_start:end]
 
+pgtable = (MMU_SOURCE.parent / 'pgtable.rs').read_text()
 mmu = MMU_SOURCE.read_text()
 MMU_BATCH_FN = extract_fn(mmu, 'fn read_user_u32_batch_locked(')
 MMU_SINGLE_FN = extract_fn(mmu, 'fn read_user_locked(')
@@ -568,6 +569,7 @@ mod mmu_batch_poc_tests {
         static BARRIERS: Cell<usize> = const { Cell::new(0) };
         static OUTSTANDING: Cell<usize> = const { Cell::new(0) };
         static COPIES: Cell<usize> = const { Cell::new(0) };
+        static RAM_CHECKS: Cell<usize> = const { Cell::new(0) };
         static WALK_CALLS: Cell<usize> = const { Cell::new(0) };
         static MEM_PTR: Cell<usize> = const { Cell::new(0) };
         static MEM_PAGES: Cell<usize> = const { Cell::new(0) };
@@ -603,6 +605,7 @@ mod mmu_batch_poc_tests {
             static PAGES: [Page; 4] = [Page(0), Page(1), Page(2), Page(3)];
             impl Page {
                 pub unsafe fn borrow_phys(phys: &PhysicalAddr) -> Option<&'static Self> {
+                    RAM_CHECKS.with(|c| c.set(c.get() + 1));
                     let off = phys.checked_sub(PHYS_BASE)?;
                     if off & (UAT_PGMSK as u64) != 0 {
                         return None;
@@ -613,6 +616,11 @@ mod mmu_batch_poc_tests {
                     } else {
                         None
                     }
+                }
+                pub unsafe fn borrow_phys_unchecked(phys: &PhysicalAddr) -> &Self {
+                    let idx = ((phys - PHYS_BASE) / UAT_PGSZ as u64) as usize;
+                    assert!(idx < MEM_PAGES.with(Cell::get));
+                    &PAGES[idx]
                 }
                 pub fn with_pointer_into_page<F>(&self, within: usize, count: usize, f: F) -> Result
                 where
@@ -636,16 +644,17 @@ mod mmu_batch_poc_tests {
     }
 
     struct PageTable {
+        oas_mask: u64,
         pages: Vec<(u64, Option<PhysicalAddr>, u64)>,
     }
     impl PageTable {
         fn leaf_entry(&self, page: u64) -> Result<u64> {
             WALK_CALLS.with(|c| c.set(c.get() + 1));
-            self.pages.iter().find(|&&(va, _, _)| va == page).map(|&(_, _, pte)| pte).ok_or(EFAULT)
+            self.pages.iter().find(|&&(va, _, _)| va == page)
+                .and_then(|&(_, phys, flags)| phys.map(|pa| pa | flags | (1 << 55))).ok_or(EFAULT)
         }
-        fn translate_iova(&self, page: u64) -> Result<PhysicalAddr> {
-            self.pages.iter().find(|&&(va, _, _)| va == page).and_then(|&(_, phys, _)| phys).ok_or(EFAULT)
-        }
+        LEAF_PHYS_PRODUCTION
+        TRANSLATE_IOVA_PRODUCTION
     }
 
     #[repr(C, align(64))]
@@ -679,6 +688,7 @@ mod mmu_batch_poc_tests {
         COPIES.with(|c| c.set(0));
         assert_eq!(OUTSTANDING.with(Cell::get), 0);
         WALK_CALLS.with(|c| c.set(0));
+        RAM_CHECKS.with(|c| c.set(0));
     }
 
     #[test]
@@ -700,7 +710,7 @@ mod mmu_batch_poc_tests {
         let base = 0x200000000u64;
         let mut inner = VmInner {
             va_range: base..(base + 2 * UAT_PGSZ as u64),
-            page_table: PageTable {
+            page_table: PageTable { oas_mask: (1 << 42) - 1,
                 pages: vec![
                     (base, Some(PHYS_BASE), 1),
                     (base + UAT_PGSZ as u64, Some(PHYS_BASE + UAT_PGSZ as u64), 1),
@@ -727,7 +737,22 @@ mod mmu_batch_poc_tests {
         assert_eq!(CLEAN_CALLS.with(Cell::get), 5); // 0x20 deduped with 0x00
         assert_eq!(CLEAN_LINES.with(Cell::get), 5); // 1 cache line (64B) each, not 256B
         assert_eq!(WALK_CALLS.with(Cell::get), 2); // 1 walk for page 0 + 1 walk for page 1
+        assert_eq!(RAM_CHECKS.with(Cell::get), 2);
         assert_eq!(COPIES.with(Cell::get), vas.len());
+
+        // A second VA for the same physical page shares maintenance, never the VA permission.
+        let alias = base + UAT_PGSZ as u64;
+        inner.page_table.pages[1].1 = Some(PHYS_BASE);
+        reset_counters();
+        let mut aliases = [0; 2];
+        Vm::read_user_u32_batch_locked(&mut inner, &[base, alias + 0x20], &mut aliases).unwrap();
+        assert_eq!(aliases, [0x21000960, 0x21000968]);
+        assert_eq!(CLEAN_CALLS.with(Cell::get), 1);
+        assert_eq!(WALK_CALLS.with(Cell::get), 2);
+        inner.page_table.pages[1].2 = 0;
+        assert_eq!(Vm::read_user_u32_batch_locked(&mut inner, &[base, alias], &mut aliases),
+                   Err(EFAULT));
+        inner.page_table.pages[1] = (alias, Some(PHYS_BASE + UAT_PGSZ as u64), 1);
 
         // Unaligned intra-page word straddling a 64-byte cache-line boundary (0x3e..0x42):
         // cleans both lines with 1 barrier and returns the exact word.
@@ -771,7 +796,7 @@ mod mmu_batch_poc_tests {
         let bad = base + UAT_PGSZ as u64;
         let mut inner = VmInner {
             va_range: base..(bad + UAT_PGSZ as u64),
-            page_table: PageTable { pages: vec![(base, Some(PHYS_BASE), 1)] },
+            page_table: PageTable { oas_mask: (1 << 42) - 1, pages: vec![(base, Some(PHYS_BASE), 1)] },
             backing,
         };
 
@@ -802,12 +827,14 @@ mod mmu_batch_poc_tests {
         let base = 0x200000000u64;
         let mut inner = VmInner {
             va_range: base..(base + UAT_PGSZ as u64),
-            page_table: PageTable { pages: vec![(base, Some(PHYS_BASE), 1)] },
+            page_table: PageTable { oas_mask: (1 << 42) - 1, pages: vec![(base, Some(PHYS_BASE), 1)] },
             backing,
         };
 
         let mut bytes = [0u8; 8];
+        reset_counters();
         assert_eq!(Vm::read_user_locked(&mut inner, base + 1, &mut bytes[..7]), Ok(()));
+        assert_eq!(WALK_CALLS.with(Cell::get), 1);
         assert_eq!(bytes, [0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0]);
         assert_eq!(unsafe { test_read_counts() }, (1 << 16) | 3);
 
@@ -881,6 +908,8 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-gate-') as directory:
     test = directory / 'test.rs'
     test.write_text(
         harness.replace('PRODUCTION_SOURCE', str(SOURCE))
+               .replace('LEAF_PHYS_PRODUCTION', extract_fn(pgtable, 'fn leaf_phys('))
+               .replace('TRANSLATE_IOVA_PRODUCTION', extract_fn(pgtable, 'fn translate_iova('))
                .replace('MMU_BATCH_PRODUCTION_FN', MMU_BATCH_FN)
                .replace('MMU_SINGLE_PRODUCTION_FN', MMU_SINGLE_FN)
                .replace('SCOPE_GUARD_PRODUCTION', SCOPE_GUARD)

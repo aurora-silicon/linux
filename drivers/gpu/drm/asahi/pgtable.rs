@@ -966,10 +966,15 @@ impl UatPageTable {
         Ok(expected == visited && permitted)
     }
 
+    /// Physical page base from a resolved leaf, excluding attributes outside the output width.
+    pub(crate) fn leaf_phys(&self, entry: u64) -> PhysicalAddr {
+        entry & self.oas_mask & !(UAT_PGMSK as u64)
+    }
+
     /// Resolves an existing leaf without creating page tables.
     pub(crate) fn translate_iova(&mut self, iova: u64) -> Result<u64> {
         let entry = self.leaf_entry(iova & !(UAT_PGMSK as u64))?;
-        Ok((entry & self.oas_mask & !(UAT_PGMSK as u64)) | (iova & UAT_PGMSK as u64))
+        Ok(self.leaf_phys(entry) | (iova & UAT_PGMSK as u64))
     }
 
     /// The page frame of every page of the page-aligned `iova_range`, in one walk: what

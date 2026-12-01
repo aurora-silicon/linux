@@ -2798,7 +2798,7 @@ impl Vm {
             if !Prot::from_pte(leaf).allows_gpu(true, false) {
                 return Err(EFAULT);
             }
-            let phys = inner.page_table.translate_iova(page).map_err(|_| EFAULT)?;
+            let phys = inner.page_table.leaf_phys(leaf);
             // SAFETY: `phys` is checked to be a RAM page; it stays mapped (and its backing pinned)
             // while the VM reservation lock is held, and is only read here.
             let ram = unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
@@ -2858,10 +2858,9 @@ impl Vm {
                         if !Prot::from_pte(leaf).allows_gpu(true, false) {
                             return Err(EFAULT);
                         }
-                        let phys = inner.page_table.translate_iova(page).map_err(|_| EFAULT)?;
-                        if phys & page_mask != 0 {
-                            return Err(EFAULT);
-                        }
+                        let phys = inner.page_table.leaf_phys(leaf);
+                        // SAFETY: The VM reservation pins the backing through both passes.
+                        unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
                         cached_page = Some((page, phys));
                         phys
                     }
@@ -2875,9 +2874,8 @@ impl Vm {
                             && ((prev & !line_mask) == line0 || ((prev + 3) & !line_mask) == line0)
                     });
                 if !already_cleaned {
-                    // SAFETY: `phys` is checked to be a RAM page; it stays mapped (and its
-                    // backing pinned) while the VM reservation lock is held, and is only read.
-                    let ram = unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
+                    // SAFETY: Both the cache hit and miss yield a checked, pinned RAM page.
+                    let ram = unsafe { kernel::page::Page::borrow_phys_unchecked(&phys) };
                     ram.with_pointer_into_page(within, 4, |p| {
                         pgtable::clean_invalidate_poc(p, 4);
                         Ok(())
@@ -2894,8 +2892,9 @@ impl Vm {
                 } else {
                     let phys = phys_byte & !page_mask;
                     let within = (phys_byte & page_mask) as usize;
-                    // SAFETY: The VM reservation lock is still held.
-                    let ram = unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
+                    // SAFETY: Each non-sentinel entry records a checked RAM page and offset.
+                    // The VM reservation still pins that page.
+                    let ram = unsafe { kernel::page::Page::borrow_phys_unchecked(&phys) };
                     ram.with_pointer_into_page(within, 4, |p| {
                         // SAFETY: Both pointers cover four bytes and the destination is private.
                         // The helper permits concurrent writes to the mapped source.
