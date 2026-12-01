@@ -15,6 +15,7 @@
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/types.h>
+#include <linux/wordpart.h>
 
 /**
  * struct apple_panel_notch - what the built-in panel scans out
@@ -26,6 +27,24 @@ struct apple_panel_notch {
 	u32 panel_rows;
 	u32 top;
 };
+
+/*
+ * The record as one word, panel_rows high and top low, so that it is
+ * written and read whole.  A geometry without a picture packs as nothing
+ * published.
+ */
+static inline u64 apple_panel_notch_pack(u32 panel_rows, u32 top)
+{
+	return panel_rows && top < panel_rows ? (u64)panel_rows << 32 | top : 0;
+}
+
+static inline struct apple_panel_notch apple_panel_notch_unpack(u64 state)
+{
+	return (struct apple_panel_notch){
+		.panel_rows = upper_32_bits(state),
+		.top = lower_32_bits(state),
+	};
+}
 
 #if IS_ENABLED(CONFIG_APPLE_PANEL_NOTCH)
 void apple_panel_notch_publish(u32 panel_rows, u32 top);

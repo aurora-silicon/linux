@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * KUnit tests for the built-in panel's notch geometry (panel-notch.h): the
- * published state, and the translation of a whole-panel touch axis onto the
+ * record's packed form, and the translation of a whole-panel touch axis onto the
  * picture below a hidden notch.
  */
 #include <kunit/test.h>
@@ -11,35 +11,27 @@
 #define ROWS	1986
 #define NOTCH	74
 
+/* The record's word, on a value of the test's own: the live record is the display's. */
 static void panel_notch_state(struct kunit *test)
 {
-	struct apple_panel_notch saved = apple_panel_notch_get(), n;
+	struct apple_panel_notch n;
 
-	/* The record is the live one: leave it to a running display driver. */
-	if (saved.panel_rows)
-		kunit_skip(test, "a display driver publishes the notch geometry");
-
-	apple_panel_notch_publish(ROWS, NOTCH);
-	n = apple_panel_notch_get();
+	n = apple_panel_notch_unpack(apple_panel_notch_pack(ROWS, NOTCH));
 	KUNIT_EXPECT_EQ(test, n.panel_rows, ROWS);
 	KUNIT_EXPECT_EQ(test, n.top, NOTCH);
 
-	apple_panel_notch_publish(ROWS, 0);
-	n = apple_panel_notch_get();
+	n = apple_panel_notch_unpack(apple_panel_notch_pack(ROWS, 0));
 	KUNIT_EXPECT_EQ(test, n.panel_rows, ROWS);
 	KUNIT_EXPECT_EQ(test, n.top, 0);
 
 	/* Withdrawn, or no picture left: nothing published. */
-	apple_panel_notch_publish(0, NOTCH);
-	n = apple_panel_notch_get();
+	KUNIT_EXPECT_EQ(test, apple_panel_notch_pack(0, NOTCH), 0);
+	KUNIT_EXPECT_EQ(test, apple_panel_notch_pack(ROWS, ROWS), 0);
+	KUNIT_EXPECT_EQ(test, apple_panel_notch_pack(ROWS, U32_MAX), 0);
+	n = apple_panel_notch_unpack(0);
 	KUNIT_EXPECT_EQ(test, n.panel_rows, 0);
 	KUNIT_EXPECT_EQ(test, n.top, 0);
-	apple_panel_notch_publish(ROWS, ROWS);
-	n = apple_panel_notch_get();
-	KUNIT_EXPECT_EQ(test, n.panel_rows, 0);
-	KUNIT_EXPECT_EQ(test, n.top, 0);
-
-	apple_panel_notch_publish(0, 0);
+	KUNIT_EXPECT_EQ(test, apple_panel_notch_band(&n, ROWS), 0);
 }
 
 static void panel_notch_band(struct kunit *test)
