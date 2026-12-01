@@ -533,8 +533,16 @@ int suspend_devices_and_enter(suspend_state_t state)
 		error = suspend_enter(state, &wakeup);
 	} while (!error && !wakeup && platform_suspend_again(state));
 	/* Only a wake from the sleep state can be dark. */
-	if (error)
+	if (error) {
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	} else if (pm_dark_wake()) {
+		/*
+		 * Drop wakeup IRQs from the dark wake itself so re-entry after
+		 * device resume is not aborted by them; any new wakeup arriving
+		 * while devices resume still aborts the re-entry.
+		 */
+		pm_wakeup_clear(0);
+	}
 
  Resume_devices:
 	suspend_test_start();
