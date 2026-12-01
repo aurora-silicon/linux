@@ -32,9 +32,6 @@ if [[ ! "$MOD_TIMEOUT" =~ ^[0-9]+$ ]]; then
 	echo "MOD_TIMEOUT must be a whole number of seconds" >&2
 	exit 2
 fi
-# Most modules finish well under a second. Keep the watchdog's duration
-# in seconds while checking for completion at decisecond intervals.
-MOD_TIMEOUT_POLLS=$((10 * 10#$MOD_TIMEOUT))
 
 mkdir -p "$OUT"
 R=$(mktemp -d "$OUT/initramfs.XXXXXX")
@@ -67,11 +64,29 @@ while read -r path; do
 	m=\${path##*/}; m=\${m%%.ko*}
 	if grep -qxF "\$m" /etc/smoke-skip; then echo "SMOKE-SKIP \$m"; continue; fi
 	echo "smoke-load \$m" > /dev/kmsg
-	modprobe "\$m" > /tmp/out 2>&1 &
-	pid=\$!; t=0
-	while kill -0 \$pid 2>/dev/null && [ \$t -lt $MOD_TIMEOUT_POLLS ]; do sleep 0.1; t=\$((t + 1)); done
-	if kill -0 \$pid 2>/dev/null; then echo "SMOKE-HANG \$m"; continue; fi
-	if wait \$pid; then echo "SMOKE-OK \$m"
+	# Keep the completion channel private to this modprobe. A timed-out
+	# loader can never supply a result for a later module.
+	rm -f /tmp/out
+	mkfifo /tmp/result || exit 1
+	exec 3<>/tmp/result
+	rm /tmp/result
+	(
+		modprobe "\$m" > /tmp/out 2>&1 3>&- &
+		load_pid=\$!
+		trap 'kill -KILL "\$load_pid" 2>/dev/null; exit 1' TERM
+		wait "\$load_pid"
+		printf '%s\n' "\$?" >&3
+	) &
+	pid=\$!
+	if ! IFS= read -r -t "$MOD_TIMEOUT" status <&3; then
+		kill -TERM "\$pid" 2>/dev/null
+		exec 3>&-
+		echo "SMOKE-HANG \$m"
+		continue
+	fi
+	exec 3>&-
+	wait "\$pid"
+	if [ "\$status" -eq 0 ]; then echo "SMOKE-OK \$m"
 	elif grep -q "No such device" /tmp/out; then echo "SMOKE-NODEV \$m"
 	else echo "SMOKE-FAIL \$m \$(head -c 300 /tmp/out | tr '\n' ' ')"; fi
 done < /lib/modules/\$(uname -r)/modules.order
