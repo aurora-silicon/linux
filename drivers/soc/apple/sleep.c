@@ -887,6 +887,8 @@ struct apple_sleep_soc {
 	unsigned int smc_settle_ms;
 	/* SEP's word: DEV_DISABLE, and not an actual state of 0, says that it is down */
 	bool sep_dev_disable;
+	/* ... before the point of no return, where a failed write still refuses the sleep */
+	bool smc_keys_refuse;
 	/* Live coprocessors with DRAM buffers require WAKE_SLP_DDR across sleep. */
 	bool coproc_slp_ddr;
 	/*
@@ -6763,6 +6765,14 @@ static int apple_sleep_smc_pmvc(struct apple_sleep *s)
 	return s->smc.saved_ops->pmvc(s->smc.data);
 }
 
+/* Gen 1, where the SoC asks: the SMC's keys before slpa, while a failure still refuses. */
+static int apple_sleep_smc_keys(struct apple_sleep *s)
+{
+	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops || !s->smc.saved_ops->keys)
+		return -ENODEV;
+	return s->smc.saved_ops->keys(s->smc.data);
+}
+
 static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 {
 	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops ||
@@ -6905,11 +6915,15 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (ret)
 			panic("Apple SEP refused after the always-on GPU stop: %d", ret);
 	} else if (!ret) {
-		if (s->soc->ops->before_enclave) {
+		/* A failed key write is logged by the SMC's driver and refuses before SEP. */
+		if (s->soc->smc_keys_refuse && apple_sleep_smc_defer_notice())
+			ret = apple_sleep_smc_keys(s);
+		if (!ret && s->soc->ops->before_enclave) {
 			s->regs_staged = true;
 			s->soc->ops->before_enclave(s);
 		}
-		ret = apple_sleep_enclave_stop(s);
+		if (!ret)
+			ret = apple_sleep_enclave_stop(s);
 	}
 	if (ret) {
 		dev_dbg(s->dev, "refused before any commit coprocessor stop: %d\n", ret);

@@ -101,6 +101,12 @@ struct apple_sleep_smc_saved_ops {
 	 * be taken there too.
 	 */
 	void (*until_before_slpa)(void *data, u32 us);
+	/*
+	 * Optional, gen 1, for a SoC that asks: the keys macOS writes between slpw and slpa
+	 * (pmVC, WKTP), as the entry's last step that can still refuse. late_notice then
+	 * skips them.
+	 */
+	int (*keys)(void *data);
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
