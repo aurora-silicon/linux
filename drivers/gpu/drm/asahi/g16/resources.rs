@@ -156,7 +156,12 @@ impl ComputeCmds {
 /// With PB epoch reuse most renders never expose a fresh epoch; keeping a
 /// shared per-VM standby pool instead of attaching one epoch per queued job
 /// avoids allocating and mapping fresh epochs whenever submission depth rises.
-const SPARE_EPOCHS: usize = 32;
+/// Sized to 64 (1/4 of `budget::LIMIT`) so deep d=64 render pipelines retain
+/// their standby epochs in steady state without per-submit eviction and
+/// client-VA remap churn while shallow VMs still allocate only their actual
+/// depth and `Cache::close()` drains all surplus epochs immediately.
+const SPARE_EPOCHS: usize = 64;
+const _: () = assert!(SPARE_EPOCHS <= super::budget::LIMIT as usize);
 
 /// Per-VM shared compute UMA manager descriptor, submission counter, and 32 MiB backing pool.
 ///
