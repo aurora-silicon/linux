@@ -349,7 +349,15 @@ pub mod g17 {
     pub mod trace {
         pub fn output(_fence: &dyn crate::kernel::dma_fence::RawDmaFence, _result: i32) {}
     }
-    pub mod fw { pub mod kick { #[derive(Clone)] pub struct KickDependency; } }
+    pub mod fw {
+        pub mod kick {
+            #[derive(Clone, Copy)]
+            pub struct KickDependency { qid: u8 }
+            impl KickDependency {
+                pub fn qid(self) -> u8 { self.qid }
+            }
+        }
+    }
     pub mod context {
         use crate::kernel::sync::Arc;
         pub struct Context;

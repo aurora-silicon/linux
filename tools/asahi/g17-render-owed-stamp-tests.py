@@ -180,6 +180,7 @@ def fixture():
             'pub(in crate::g17) fn defer_render_timeout(',
             'pub(in crate::g17) fn render_timeout_heads(',
             'pub(in crate::g17) fn render_timeout_decision(',
+            'pub(in crate::g17) fn forfeit_blocker(',
         ]
     )
     defer_timeout_fn = item(backend_src, '    fn defer_timeout(')
@@ -242,7 +243,7 @@ mod g17 {
 ''' + timeout_src + r'''
     }
     pub(crate) mod recovery {
-        pub(crate) fn note_retired() {}
+        pub(crate) fn note_retired(_: u64) {}
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Class { Spared, Guilty }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,11 +398,16 @@ pub struct Packet {
     completion: Arc<Completion>,
     context: Arc<Context>,
     allowance: Cell<bool>,
+    first_excuse: Cell<u64>,
 }
 impl Packet {
     fn engine(&self) -> Engine { Engine::Render }
     fn check_firmware_producers(&self) -> Result { Ok(()) }
     fn within_allowance(&self, _: u64) -> bool { self.allowance.get() }
+    fn note_first_excuse(&self, published: u64) {
+        if self.first_excuse.get() == 0 { self.first_excuse.set(published); }
+    }
+    fn first_excuse(&self) -> u64 { self.first_excuse.get() }
     fn reset_publication_for_replay(&self) {}
 }
 
@@ -631,9 +637,15 @@ impl RenderRegistry {
             .ok_or(EIO)
     }
 }
-pub struct ComputeQueueStub { head: Option<g17::timeout::Head> }
+pub struct ComputeQueueStub { head: Cell<Option<g17::timeout::Head>> }
 impl ComputeQueueStub {
-    fn timeout_head(&self) -> Option<g17::timeout::Head> { self.head }
+    fn timeout_head(&self) -> Option<g17::timeout::Head> { self.head.get() }
+    fn forfeit_head(&self, mut head: g17::timeout::Head) -> bool {
+        if self.timeout_head() != Some(head) || !head.excused { return false; }
+        head.excused = false;
+        self.head.set(Some(head));
+        true
+    }
 }
 pub struct ComputeEntry { queue: Option<Box<ComputeQueueStub>> }
 pub struct Queues {
@@ -799,6 +811,7 @@ mod tests {
             completion: Completion::new(status.clone(), pair.slot, drained),
             context: ctx.clone(),
             allowance: Cell::new(false),
+            first_excuse: Cell::new(0),
         });
         let win = Window::new(base, 2, CAP).unwrap();
         let prev = Cursors { done: base, read: base, write: base };
@@ -1404,7 +1417,7 @@ mod tests {
         // Add an older live blocker of another VM (vm=99, published=150) between tp0 (100) and tp1 (200).
         fw.queues.compute.push(Some(ComputeEntry {
             queue: Some(Box::new(ComputeQueueStub {
-                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false }),
+                head: Cell::new(Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false })),
             })),
         }));
 
