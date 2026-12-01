@@ -166,10 +166,6 @@ struct apple_cio_hw {
 	bool run_store;
 	/* Hold LSTX low as a GPIO from probe until the router first takes it. */
 	bool lstx_hold_from_probe;
-	/* The router trains Gen4 only on a cable word that says Gen4. */
-	bool gen4_cable;
-	/* Run Gen4 links with link recovery enabled at both ends. */
-	bool gen4_link_recovery;
 	/* Leave the host router's TMU to its firmware; host TMU constants. */
 	bool host_tmu;
 	/* Drain PSD runtime power-off before the PHY is reset or reused. */
@@ -190,6 +186,11 @@ struct apple_cio_hw {
 	 * before DWC3's default-priority PM notifier queues its PHY shutdown.
 	 */
 	bool phy_shared_with_dwc3;
+	/*
+	 * Release the displays behind the port before its router is put to sleep for a deep
+	 * sleep, not from the router's teardown.
+	 */
+	bool sleep_displays_first;
 	const struct apple_dpin_policy *dp;
 };
 
@@ -224,7 +225,19 @@ static const struct apple_cio_hw apple_cio_t8122_hw = {
 	.dp = &apple_dpin_m1,
 };
 
+/*
+ * T6020 deep sleep removes the CIO power domains and shares the ATC PHY with DWC3, as on
+ * T8103. Release the displays behind a connected router first, then put the router into ACIO
+ * sleep and tear it down before tasks freeze (ahead of DWC3's PM notifier), and request fresh
+ * cable state immediately on wake. Stop a started router before reboot.
+ */
 static const struct apple_cio_hw apple_cio_t6020_hw = {
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.sleep_displays_first = true,
 	.dp = &apple_dpin_m2,
 };
 
@@ -291,6 +304,8 @@ static const struct apple_cio_hw apple_cio_t8142_hw = {
  * the M5 policy, see apple_dpin_m5. A Gen4 link times out CL training once CL
  * states are enabled, then drops; it also dropped in the middle of a
  * transition to an asymmetric width. Its links stay in CL0 and symmetric.
+ * Gen4 itself is not a property of this description: see
+ * apple_nhi_probe_host_gen4().
  */
 static const struct apple_cio_hw apple_cio_t6050_hw = {
 	.dpin_count = 4,
@@ -300,14 +315,19 @@ static const struct apple_cio_hw apple_cio_t6050_hw = {
 	.lstx_after_boot = true,
 	.lstx_hold_from_probe = true,
 	.strict_fw_ready = true,
-	.gen4_cable = true,
 	.no_host_clx = true,
 	.no_asym = true,
-	.gen4_link_recovery = true,
 	.host_tmu = true,
 	.dp = &apple_dpin_m5,
 };
 
+/*
+ * T6040 deep sleep (the sleep controller's, linux#2215) removes the CIO power
+ * domains, and the ATC PHY is shared with DWC3: tear a connected router down
+ * before tasks freeze (ahead of DWC3's PM notifier) and ask for fresh cable
+ * state at the wake, as on T8103/T8122/T8142. s2idle and freeze leave the
+ * port up.
+ */
 static const struct apple_cio_hw apple_cio_t6040_hw = {
 	.mxwrap = true,
 	.type7 = true,
@@ -316,6 +336,9 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
 	.lstx_after_boot = true,
 	.strict_fw_ready = true,
 	.no_host_clx = true,
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
 	/* The T8132 (M4) DP IN flow; the PHY's AUSPLL is the pixel clock. */
 	.dp = &apple_dpin_m4,
 };
@@ -601,6 +624,7 @@ struct apple_cio {
 	atomic_t fw_wake_seen;		/* "Waking up from sleep!" */
 	atomic_t fw_at_answers;		/* "Got AT register 12" */
 	atomic_t fw_at_timeouts;	/* "Timeout for at_rt command response" */
+	atomic_t fw_at_read_timeout_logged; /* suppress repeated Phase 3 AT read timeout spam */
 	bool sleep_aborted_early; /* protected by lock: devices never suspended */
 
 	u32 current_cable_info;
@@ -905,14 +929,13 @@ static void apple_dpin_poll_fn(struct work_struct *work)
 {
 	struct apple_dpin_ctx *c = container_of(to_delayed_work(work),
 						struct apple_dpin_ctx, poll);
-	bool mapped;
 
 	apple_dpin_irq_dispatch(c);
-	scoped_guard(mutex, &c->lock)
-		mapped = c->irq_enabled && c->regs;
-	if (mapped)
-		queue_delayed_work(system_dfl_wq, &c->poll,
-				   msecs_to_jiffies(APPLE_DPIN_POLL_MS));
+	scoped_guard(mutex, &c->lock) {
+		if (c->irq_enabled && c->regs)
+			queue_delayed_work(system_dfl_wq, &c->poll,
+					   msecs_to_jiffies(APPLE_DPIN_POLL_MS));
+	}
 }
 
 /* Start taking the interrupts of a mapped adapter. c->lock held. */
@@ -1242,6 +1265,11 @@ static void apple_dpin_down(struct apple_dpin_ctx *c)
 		c->dcp_active = false;
 		apple_dpin_step(&c->state, c->acio->dp, APPLE_DPIN_DROPPED, false, 0);
 	}
+	/* Drain any in-flight IRQ thread or poll before unmapping or cutting power. */
+	if (c->irq > 0)
+		synchronize_irq(c->irq);
+	else
+		cancel_delayed_work_sync(&c->poll);
 	if (regs)
 		iounmap(regs);
 }
@@ -1518,6 +1546,8 @@ struct apple_nhi {
 	struct tb *tb;
 	struct tb_nhi nhi;
 	struct tb_nhi_ops ops;
+	/* the host router's lane adapters report Gen4 (read once at probe) */
+	bool host_gen4;
 
 	void __iomem *nhi_base;
 	struct apple_tunable *nhi_tunable;
@@ -1613,14 +1643,28 @@ static int apple_cio_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
  * "Entering Phase 1. action=4", "ACIO SLEEP process completed" before the processor's
  * power-off; "Waking up from sleep!", "Entering Phase 1. action=5", "Got AT register 12"
  * after the restart). A router restarted without its sleep runs action 0 and the dock's
- * retimer never answers register 12. The records are only read here: every one is still
- * logged and acknowledged as before.
+ * retimer never answers register 12. Except for repeated Phase 3 AT register read timeouts
+ * (downgraded to debug), the records are only read here: every one is still logged and
+ * acknowledged as before.
  */
 static bool apple_cio_rtkit_syslog(void *cookie, const char *context, const char *message)
 {
 	struct apple_cio *acio = cookie;
 	unsigned int action, from, to;
 	const char *p;
+
+	/*
+	 * While waiting in Phase 3 for an answering peer, AppleCIOFirmware
+	 * retries reading the AT register every 100 ms indefinitely. Log the
+	 * first timeout at info per lane-init/connect cycle and downgrade
+	 * repeats to debug so an unanswered port cannot flood the log ring.
+	 */
+	if (!strcmp(message, "Timeout reading AT register"))
+		return atomic_xchg(&acio->fw_at_read_timeout_logged, 1) != 0;
+	if (strstr(message, "Entering Phase 1") ||
+	    strstr(message, "Got AT register 12") ||
+	    strstr(message, "Entering Connected"))
+		atomic_set(&acio->fw_at_read_timeout_logged, 0);
 
 	if (acio->hw != &apple_cio_t6050_hw)
 		return false;
@@ -2678,6 +2722,54 @@ static const struct tb_nhi_ring_layout apple_nhi_ring_layout = {
 	.options_stride = APPLE_CIO_NHI_RING_STRIDE,
 };
 
+/*
+ * A host router that can run USB4 Gen4 says so in the Supported Link Speeds
+ * field of its lane adapters (USB4 v2, LANE_ADP_CS_0). The field is the
+ * same on every Apple USB4 router, so this, not the SoC, decides whether a
+ * Gen4 cable word is handed to the router. It is a property of the router
+ * itself, so it is read once at probe and kept: a read that fails later
+ * (around a wake) must not turn a Gen4 router into a 20 Gb/s one.
+ */
+static bool apple_nhi_probe_host_gen4(struct apple_nhi *anhi)
+{
+	struct tb_port *port;
+	bool read_any = false;
+	u32 val;
+
+	tb_switch_for_each_port(anhi->tb->root_switch, port) {
+		if (!tb_port_is_null(port) || !port->cap_phy)
+			continue;
+		if (tb_port_read(port, &val, TB_CFG_PORT,
+				 port->cap_phy + LANE_ADP_CS_0, 1))
+			continue;
+		read_any = true;
+		if (FIELD_GET(LANE_ADP_CS_0_SUPPORTED_SPEED_MASK, val) &
+		    LANE_ADP_CS_0_SUPPORTED_SPEED_GEN4)
+			return true;
+	}
+	if (!read_any)
+		dev_warn(anhi->dev,
+			 "no host lane adapter readable, Gen4 cables get the 20 Gb/s word\n");
+	return false;
+}
+
+/*
+ * The cable word as the host router gets it: a Gen4 cable on a router
+ * without Gen4 is a 20 Gb/s cable to it.
+ */
+static u32 apple_nhi_cable_info(struct apple_nhi *anhi, u32 info)
+{
+	if (!(info & TB_VSE_CAP_APPLE_CABLE_INFO_GEN4))
+		return info;
+	if (anhi->host_gen4) {
+		dev_dbg(anhi->dev, "Gen4 cable, host router supports Gen4\n");
+		return info;
+	}
+	dev_dbg(anhi->dev, "Gen4 cable, host router is Gen3: 20 Gb/s cable word\n");
+	return (info & ~TB_VSE_CAP_APPLE_CABLE_INFO_GEN4) |
+	       TB_VSE_CAP_APPLE_CABLE_INFO_20_GBPS;
+}
+
 static int apple_nhi_probe(struct platform_device *pdev)
 {
 	struct apple_cio *acio = dev_get_drvdata(pdev->dev.parent);
@@ -2686,6 +2778,7 @@ static int apple_nhi_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct tb_port *port;
 	enum apple_dpin_flow dp_hooks;
+	u32 cable_info;
 	int cap_apple;
 	int ret = 0;
 
@@ -2798,15 +2891,20 @@ static int apple_nhi_probe(struct platform_device *pdev)
 	anhi->nhi.ring_layout = &apple_nhi_ring_layout;
 	anhi->nhi.iobase = anhi->nhi_base;
 	anhi->nhi.quirks = QUIRK_NO_DMA_PORT | QUIRK_NO_USB3_BW_ALLOC |
-			   QUIRK_TMU_HIFI_BI;
+			   QUIRK_TMU_HIFI_BI | QUIRK_NO_RETIMER_SCAN;
 	if (anhi->nhi.host_dp_policy)
 		anhi->nhi.quirks |= QUIRK_HOST_DP_NFC_CREDITS;
 	if (acio->hw->no_host_clx)
 		anhi->nhi.quirks |= QUIRK_NO_HOST_CLX;
 	if (acio->hw->no_asym)
 		anhi->nhi.quirks |= QUIRK_NO_ASYM;
-	if (acio->hw->gen4_link_recovery)
-		anhi->nhi.quirks |= QUIRK_GEN4_LINK_RECOVERY;
+	/*
+	 * The router firmware has no way back from a Gen4 link error but to
+	 * disconnect the link unless link recovery is on at both ends. The core
+	 * only touches links that trained at Gen4, so this is a no-op on routers
+	 * and cables without Gen4.
+	 */
+	anhi->nhi.quirks |= QUIRK_GEN4_LINK_RECOVERY;
 	if (acio->hw->host_tmu)
 		anhi->nhi.quirks |= QUIRK_HOST_TMU;
 
@@ -2901,7 +2999,9 @@ static int apple_nhi_probe(struct platform_device *pdev)
 				 port->port, ret);
 	}
 
-	ret = tb_sw_write(anhi->tb->root_switch, &acio->target_cable_info, TB_CFG_SWITCH,
+	anhi->host_gen4 = apple_nhi_probe_host_gen4(anhi);
+	cable_info = apple_nhi_cable_info(anhi, acio->target_cable_info);
+	ret = tb_sw_write(anhi->tb->root_switch, &cable_info, TB_CFG_SWITCH,
 			  cap_apple + TB_VSE_CAP_APPLE_CABLE_INFO, 1);
 	if (ret) {
 		dev_warn(anhi->dev, "Setting VSE Apple cable info failed: %d\n", ret);
@@ -3341,8 +3441,44 @@ static int apple_cio_remove_children(struct apple_cio *acio,
 	 * only the DP-IN lock on this controller. Keep that invariant for
 	 * future monitor/reconnect work; this drain holds acio->lock.
 	 */
-	if (acio->dp_wq)
+	if (acio->dp_wq) {
 		flush_workqueue(acio->dp_wq);
+		for (unsigned int i = 0; i < acio->dpin_count && i < APPLE_DPIN_MAX; i++) {
+			struct apple_dpin_ctx *c = &acio->dpin[i];
+			bool leaked = false;
+
+			scoped_guard(mutex, &c->lock) {
+				if (c->state.alive || c->regs || c->irq_enabled) {
+					u64 gen = c->tokens.requested;
+
+					leaked = true;
+					if (gen) {
+						apple_dpin_request(c, gen, false);
+					} else {
+						apple_dpin_irq_stop(c);
+						c->state.alive = false;
+					}
+				}
+			}
+			if (leaked) {
+				dev_warn(acio->dev,
+					 "dpin%u: still active during ACIO teardown; forcing down\n",
+					 i);
+				queue_work(acio->dp_wq, &c->work);
+			}
+		}
+		for (unsigned int i = 0; i < acio->dpin_count && i < APPLE_DPIN_MAX; i++)
+			cancel_delayed_work_sync(&acio->dpin[i].retry);
+		flush_workqueue(acio->dp_wq);
+		for (unsigned int i = 0; i < acio->dpin_count && i < APPLE_DPIN_MAX; i++) {
+			struct apple_dpin_ctx *c = &acio->dpin[i];
+
+			if (c->irq > 0)
+				synchronize_irq(c->irq);
+			else
+				cancel_delayed_work_sync(&c->poll);
+		}
+	}
 
 	of_platform_depopulate(acio->dev);
 	scoped_guard(mutex, &acio->pcie_tunnel_lock) {
@@ -3619,27 +3755,6 @@ static int apple_cio_start(struct apple_cio *acio)
 
 	lockdep_assert_held(&acio->lock);
 
-	/*
-	 * PCIe-C's power domain stays on across cable teardown, so apart from
-	 * this reset nothing returns the controller to a known state between
-	 * tunnels. After system sleep with a Thunderbolt 3 dock, state left in
-	 * it has kept every later link from training until reboot. Reset it
-	 * while its host and DART are unbound and before ACIO's domains come
-	 * up, in the same order as after boot.
-	 */
-	if (acio->pcie_reset) {
-		ret = reset_control_acquire(acio->pcie_reset);
-		if (ret)
-			return dev_err_probe(acio->dev, ret,
-					     "PCIe-C reset is still in use\n");
-		ret = reset_control_reset(acio->pcie_reset);
-		reset_control_release(acio->pcie_reset);
-		if (ret)
-			return dev_err_probe(acio->dev, ret,
-					     "failed to reset PCIe-C\n");
-		dev_info(acio->dev, "PCIe-C reset before ACIO start\n");
-	}
-
 	/* Create device links to the power domains in order to power them on */
 	for (i = 0; i < acio->pd_list->num_pds; i++) {
 		link = device_link_add(acio->dev, acio->pd_list->pd_devs[i],
@@ -3657,6 +3772,31 @@ static int apple_cio_start(struct apple_cio *acio)
 		 * removes the runtime-active links and gives system PM ownership back.
 		 */
 		dev_pm_syscore_device(acio->pd_list->pd_devs[i], true);
+	}
+
+	/*
+	 * Reset PCIe-C while its host and DART are unbound and its power domain
+	 * is on, before releasing ACIO's own reset. Where PCIe-C's domain stayed
+	 * on across cable teardown, this is the only step that returns the
+	 * controller to a known state between tunnels; where the domain was
+	 * power-gated while idle, powering it on first keeps the synchronous
+	 * PMGR reset clocked.
+	 */
+	if (acio->pcie_reset) {
+		ret = reset_control_acquire(acio->pcie_reset);
+		if (ret) {
+			ret = dev_err_probe(acio->dev, ret,
+					    "PCIe-C reset is still in use\n");
+			goto remove_links;
+		}
+		ret = reset_control_reset(acio->pcie_reset);
+		reset_control_release(acio->pcie_reset);
+		if (ret) {
+			ret = dev_err_probe(acio->dev, ret,
+					    "failed to reset PCIe-C\n");
+			goto remove_links;
+		}
+		dev_info(acio->dev, "PCIe-C reset before ACIO start\n");
 	}
 
 	/*
@@ -3721,6 +3861,7 @@ static int apple_cio_start(struct apple_cio *acio)
 		}
 	}
 
+	atomic_set(&acio->fw_at_read_timeout_logged, 0);
 	acio->rtk = apple_rtkit_init(acio->dev, acio, NULL, 0, &apple_cio_rtkit_ops);
 	if (IS_ERR(acio->rtk)) {
 		ret = PTR_ERR(acio->rtk);
@@ -4113,11 +4254,13 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 		if (FIELD_GET(EUDO_CABLE_TYPE_MASK, data->usb4.eudo) != EUDO_CABLE_TYPE_PASSIVE)
 			acio->target_cable_info |= TB_VSE_CAP_APPLE_CABLE_INFO_ACTIVE_CABLE;
 		/*
-		 * The T6050 router firmware trains Gen4 only on a Gen4 cable, and
-		 * takes Gen4 alone: no 20 Gb/s bit beside it.
+		 * The router firmware trains Gen4 only on a Gen4 cable, and takes
+		 * Gen4 alone: no 20 Gb/s bit beside it. Whether the host router
+		 * can run Gen4 at all is only known once its config space is up:
+		 * apple_nhi_cable_info() turns this into the 20 Gb/s word there
+		 * for a router without Gen4.
 		 */
-		if (acio->hw->gen4_cable &&
-		    FIELD_GET(EUDO_CABLE_SPEED_MASK, data->usb4.eudo) >=
+		if (FIELD_GET(EUDO_CABLE_SPEED_MASK, data->usb4.eudo) >=
 		    APPLE_EUDO_CABLE_SPEED_USB4_GEN4)
 			acio->target_cable_info |= TB_VSE_CAP_APPLE_CABLE_INFO_GEN4;
 		else if (FIELD_GET(EUDO_CABLE_SPEED_MASK, data->usb4.eudo) >=
@@ -4125,7 +4268,7 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 			acio->target_cable_info |= TB_VSE_CAP_APPLE_CABLE_INFO_20_GBPS;
 		if (data->orientation == TYPEC_ORIENTATION_REVERSE)
 			acio->target_cable_info |= TB_VSE_CAP_APPLE_CABLE_INFO_ORIENTATION_REVERSE;
-		dev_dbg(acio->dev, "USB4 cable: eudo 0x%x, orientation %d -> cable info 0x%x\n",
+		dev_dbg(acio->dev, "USB4 cable: eudo 0x%x, orientation %d -> requested cable info 0x%x\n",
 			data->usb4.eudo, data->orientation, acio->target_cable_info);
 		break;
 	}
@@ -4276,14 +4419,14 @@ static int apple_cio_sleep_release_displays(struct apple_cio *acio, bool pause)
 		if (!busy)
 			break;
 		if (ktime_after(ktime_get(), deadline)) {
-			dev_err(acio->dev, "T6050 sleep: the displays behind this port are not released after %lld ms (DP IN %#x still busy, %#x asked): the port stays up and the sleep is refused\n",
+			dev_err(acio->dev, "sleep: the displays behind this port are not released after %lld ms (DP IN %#x still busy, %#x asked): the port stays up and the sleep is refused\n",
 				ktime_ms_delta(ktime_get(), start), busy, asked);
 			return -EBUSY;
 		}
 		usleep_range(1000, 2000);
 	}
 	if (asked || pause)
-		dev_info(acio->dev, "T6050 sleep: %u display request(s) behind this port ended in %lld ms, before %s (DP IN %#x)%s\n",
+		dev_info(acio->dev, "sleep: %u display request(s) behind this port ended in %lld ms, before %s (DP IN %#x)%s\n",
 			 hweight32(asked), ktime_ms_delta(ktime_get(), start),
 			 pause ? "any port's power-off" : "the router", asked,
 			 pause && acio->sleep_dp_paused ? "; new tunnels wait for the end of the sleep" : "");
@@ -4303,7 +4446,8 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio)
 	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 
-	if (apple_cio_t6050_sleep(acio) && READ_ONCE(t6050_sleep_dp_first)) {
+	if (acio->hw->sleep_displays_first ||
+	    (apple_cio_t6050_sleep(acio) && READ_ONCE(t6050_sleep_dp_first))) {
 		released = apple_cio_sleep_release_displays(acio, false);
 		if (released < 0)
 			return released;

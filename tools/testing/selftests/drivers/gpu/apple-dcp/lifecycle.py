@@ -854,7 +854,7 @@ struct apple_dcp {
  struct apple_connector *connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output;
- bool typec_cable_connected, typec_crtc_off, external_native;
+ bool typec_cable_connected, typec_crtc_off, external_native, t6040_relinking;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };
@@ -1284,7 +1284,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext;
+    bool s2r,s2r_ext,external_processor;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -1643,7 +1643,11 @@ static bool of_device_is_compatible(struct device_node *n, const char *s)
     return n->external && (!strcmp(s, "apple,t8140-dcpext") || !strcmp(s, "apple,dcpext"));
 }
 static bool of_property_present(struct device_node *n, const char *s)
-{ assert(!strcmp(s, "phys")); return n->phys; }
+{
+    if (!strcmp(s, "hdmi-hpd-gpios"))
+        return false; /* No pipeline here has a fixed HDMI output. */
+    assert(!strcmp(s, "phys")); return n->phys;
+}
 #define for_each_matching_node(np, table) \
     for (unsigned int node_i = 0; node_i < 2 && ((np) = &nodes[node_i]); node_i++)
 #define for_each_endpoint_of_node(np, endpoint) \
@@ -1926,6 +1930,8 @@ static int dcp_crtc_check_hdr(struct apple_dcp *d, struct drm_crtc *c,
 static bool dcp_vrr_live(struct apple_dcp *d)
 { return d->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && d->main_display; }
 static bool iomfb_is_m4(struct apple_dcp *d) { (void)d; return false; }
+static bool __attribute__((unused)) dcp_notch_mode_known(struct apple_dcp *d,
+    const struct drm_display_mode *m) { (void)d; (void)m; assert(false); return false; }
 static bool dcp_has_panel(struct apple_dcp *d) { return d->panel; }
 /* The firmware 27 paired-timing check (dcp-peer-runtime-v27.inc) runs on firmware 27 only. */
 static unsigned int peer_checks;
@@ -1936,7 +1942,7 @@ static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return 
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
 { (void)d; (void)m; assert(false); return -ENODEV; }
 static unsigned drm_plane_mask(void *p) { (void)p; assert(false); return 0; }
-static bool drm_mode_equal(const struct drm_display_mode *a,const struct drm_display_mode *b)
+static bool __attribute__((unused)) drm_mode_equal(const struct drm_display_mode *a,const struct drm_display_mode *b)
 { (void)a; (void)b; assert(false); return false; }
 /* These commits change no colour management, so no gamma table is sized. */
 static int __attribute__((unused)) drm_color_lut_size(const void *blob)
