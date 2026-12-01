@@ -626,6 +626,8 @@ struct apple_sleep_ops {
 	bool (*domain_kept)(struct apple_sleep *s, int off);
 	/* Optional: at .prepare, every device suspended and the SMC told the sleep is coming */
 	void (*prepare)(struct apple_sleep *s);
+	/* Optional: right after the SMC's sleep warning (slpw), from the SMC's own .prepare */
+	void (*smc_warned)(struct apple_sleep *s);
 	/* Optional: at .end, last, once the watchdog is back as user space had it */
 	void (*end)(struct apple_sleep *s);
 
@@ -2258,6 +2260,9 @@ int apple_sleep_smc_register_saved(struct device *dev,
 	s->smc.saved_ops = ops;
 	s->smc.late_notice = ops->late_notice;
 	s->smc.data = data;
+	/* A gen-1 SMC registers right after slpw, unless a debug link holds slpw back. */
+	if (s->soc->ops->smc_warned && !apple_sleep_debug_link_up())
+		s->soc->ops->smc_warned(s);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_register_saved);
