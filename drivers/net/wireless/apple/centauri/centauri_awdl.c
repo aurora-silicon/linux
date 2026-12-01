@@ -86,9 +86,18 @@ struct centauri_awdl {
 	struct sk_buff_head tx_queue;
 	struct cen_awdl_tx_ring rings[CEN_AWDL_TOTAL_TX_RINGS];
 	struct work_struct peer_work;
-	/* protects pending_peers, pending_election, active_ring_macs, peer_seqs */
+	/*
+	 * protects pending_peers, pending_election, active_ring_macs,
+	 * peer_seqs, data_peers
+	 */
 	spinlock_t peer_lock;
 	struct cen_awdl_peer_seq peer_seqs[CEN_AWDL_PEER_SEQS];
+	struct cen_awdl_data_peer data_peers[CEN_AWDL_DATA_PEERS];
+	struct delayed_work idle_work;
+	u32 idle_resets;	/* idle peers given to the firmware afresh */
+	u32 idle_parent_resets;	/* ... of them, the peer we synchronize to */
+	int idle_del_rc;
+	int idle_add_rc;
 	u32 peer_seq_adds;	/* PEER_ADDs that carried the peer's own sequence */
 	u32 peer_seq_differs;	/* ... of them, a sequence other than ours */
 	struct cen_awdl_pending_peer pending_peers[CEN_AWDL_PENDING_PEERS_MAX];
@@ -1605,6 +1614,7 @@ static void cen_awdl_stop_locked(struct centauri_awdl *awdl)
 	awdl->pending_peer_count = 0;
 	awdl->pending_election = false;
 	memset(awdl->active_ring_valid, 0, sizeof(awdl->active_ring_valid));
+	memset(awdl->data_peers, 0, sizeof(awdl->data_peers));
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 	for (i = 0; i < CEN_AWDL_TOTAL_TX_RINGS; i++)
 		cen_awdl_close_ring_locked(awdl, &awdl->rings[i]);
@@ -1842,6 +1852,133 @@ static bool cen_awdl_peer_added_lately(struct cen_awdl_recent_peer *recent,
 	return false;
 }
 
+/*
+ * Note unicast data to or from @mac at @now in @peers: the peer's own entry,
+ * else a free one, else the one idle longest. True when @mac was not active,
+ * so the idle check has to run.
+ */
+static bool cen_awdl_note_data_peer(struct cen_awdl_data_peer *peers,
+				    const u8 *mac, unsigned long now)
+{
+	struct cen_awdl_data_peer *slot = NULL;
+	unsigned int i;
+	bool was_active;
+
+	for (i = 0; i < CEN_AWDL_DATA_PEERS; i++) {
+		struct cen_awdl_data_peer *p = &peers[i];
+
+		if (ether_addr_equal(p->mac, mac)) {
+			slot = p;
+			break;
+		}
+		if (!slot || (slot->active &&
+			      (!p->active || time_before(p->last, slot->last))))
+			slot = p;
+	}
+	if (!ether_addr_equal(slot->mac, mac)) {
+		ether_addr_copy(slot->mac, mac);
+		slot->active = false;
+	}
+	was_active = slot->active;
+	slot->active = true;
+	slot->last = now;
+	return !was_active;
+}
+
+/*
+ * Copy each active peer of @peers that has had no unicast data for
+ * CEN_AWDL_PEER_IDLE before @now to @due and mark it inactive, once per
+ * pause. Returns how many were copied; *@busy says whether a peer is still
+ * active.
+ */
+static u8 cen_awdl_idle_data_peers(struct cen_awdl_data_peer *peers,
+				   unsigned long now, u8 due[][ETH_ALEN],
+				   bool *busy)
+{
+	unsigned int i;
+	u8 n = 0;
+
+	*busy = false;
+	for (i = 0; i < CEN_AWDL_DATA_PEERS; i++) {
+		struct cen_awdl_data_peer *p = &peers[i];
+
+		if (!p->active)
+			continue;
+		if (time_before(now, p->last + CEN_AWDL_PEER_IDLE)) {
+			*busy = true;
+			continue;
+		}
+		p->active = false;
+		ether_addr_copy(due[n++], p->mac);
+	}
+	return n;
+}
+
+static void cen_awdl_data_seen(struct centauri_awdl *awdl, const u8 *mac)
+{
+	unsigned long flags;
+	bool start;
+
+	if (!is_valid_ether_addr(mac))
+		return;
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	start = cen_awdl_note_data_peer(awdl->data_peers, mac, jiffies);
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	if (start)
+		queue_delayed_work(system_percpu_wq, &awdl->idle_work,
+				   CEN_AWDL_IDLE_POLL);
+}
+
+/*
+ * The firmware keeps a peer's receive state for as long as the peer stays in
+ * its cache. After a pause in a peer's unicast traffic, the frames it sent
+ * next were acknowledged but counted as duplicates and not delivered, up to
+ * a dozen SYNs in a row from a Mac. macOS deletes an idle peer from its cache
+ * and adds it again for the next flow; here the peer leaves the cache after
+ * CEN_AWDL_PEER_IDLE and comes back at once, with its own sequence and a fresh
+ * entry. Its TX ring closes with it and opens again on the next unicast TX.
+ */
+static void cen_awdl_reset_peer_locked(struct centauri_awdl *awdl,
+				       const u8 *mac)
+{
+	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	awdl->idle_del_rc = cen_awdl_del_peer_locked(awdl, mac);
+	/* also when the firmware had dropped the peer by itself */
+	awdl->idle_add_rc = cen_awdl_add_peer_locked(awdl, mac, false, false);
+	awdl->idle_resets++;
+	if (awdl->following && ether_addr_equal(mac, awdl->sync_addr))
+		awdl->idle_parent_resets++;
+	dev_dbg(centauri_wifi_dev(awdl->wifi),
+		"AWDL idle peer %pM given to the firmware afresh: del %d, add %d\n",
+		mac, awdl->idle_del_rc, awdl->idle_add_rc);
+}
+
+static void cen_awdl_idle_work(struct work_struct *work)
+{
+	struct centauri_awdl *awdl = container_of(to_delayed_work(work),
+						  struct centauri_awdl,
+						  idle_work);
+	u8 due[CEN_AWDL_DATA_PEERS][ETH_ALEN];
+	unsigned long flags;
+	bool busy;
+	u8 n, i;
+
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	n = cen_awdl_idle_data_peers(awdl->data_peers, jiffies, due, &busy);
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	if (n) {
+		mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
+		if (awdl->active && !centauri_wifi_is_stopping(awdl->wifi) &&
+		    !centauri_wifi_is_paused(awdl->wifi))
+			for (i = 0; i < n; i++)
+				cen_awdl_reset_peer_locked(awdl, due[i]);
+		mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
+	}
+	if (busy)
+		queue_delayed_work(system_percpu_wq, &awdl->idle_work,
+				   CEN_AWDL_IDLE_POLL);
+}
+
 static void cen_awdl_peer_work(struct work_struct *work)
 {
 	struct centauri_awdl *awdl = container_of(work, struct centauri_awdl,
@@ -1924,6 +2061,7 @@ static int cen_awdl_net_stop(struct net_device *netdev)
 	cancel_work_sync(&awdl->peer_work);
 	cancel_delayed_work_sync(&awdl->follow_work);
 	cancel_delayed_work_sync(&awdl->refresh_work);
+	cancel_delayed_work_sync(&awdl->idle_work);
 	return 0;
 }
 
@@ -2036,6 +2174,8 @@ void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 	}
 	skb_put(skb, eth_len);
 	cen_awdl_queue_peer(awdl, frame + ETH_ALEN, false);
+	if (!is_multicast_ether_addr(frame))
+		cen_awdl_data_seen(awdl, frame + ETH_ALEN);
 	skb->protocol = eth_type_trans(skb, awdl->netdev);
 	skb->ip_summed = CHECKSUM_NONE;
 	awdl->rx_frames++;
@@ -2194,6 +2334,8 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 		    !is_multicast_ether_addr(dst)) {
 			struct cen_awdl_tx_ring *peer =
 				cen_awdl_find_peer_ring(awdl, dst);
+
+			cen_awdl_data_seen(awdl, dst);
 			if (peer)
 				ring = peer;
 			else
@@ -2348,6 +2490,9 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->resume_rc, awdl->station_follows);
 	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
 		   awdl->peer_seq_adds, awdl->peer_seq_differs);
+	seq_printf(s, "idle_resets=%u idle_parent_resets=%u idle_del_rc=%d idle_add_rc=%d\n",
+		   awdl->idle_resets, awdl->idle_parent_resets,
+		   awdl->idle_del_rc, awdl->idle_add_rc);
 	seq_printf(s, "master_channel=%u sync_state=%u max_peers=%u fw_llc_encap=%u extra_tlvs=%u arpa=%s mif_tlvs=%u svc_tlvs=%u vht_ie=%u tlv_pushes=%u\n",
 		   awdl->master_channel, awdl->sync_state, awdl->max_peers,
 		   awdl->general_cfg.fw_llc_encap, awdl->extra_tlvs_len,
@@ -2700,6 +2845,7 @@ int centauri_awdl_register(struct centauri_wifi *wifi,
 	INIT_WORK(&awdl->peer_work, cen_awdl_peer_work);
 	INIT_DELAYED_WORK(&awdl->follow_work, cen_awdl_follow_work);
 	INIT_DELAYED_WORK(&awdl->refresh_work, cen_awdl_refresh_work);
+	INIT_DELAYED_WORK(&awdl->idle_work, cen_awdl_idle_work);
 	cen_awdl_init_defaults(awdl);
 
 	for (i = 0; i < CEN_AWDL_TOTAL_TX_RINGS; i++) {
@@ -2764,6 +2910,7 @@ void centauri_awdl_suspend(struct centauri_awdl *awdl)
 	cancel_work_sync(&awdl->peer_work);
 	cancel_delayed_work_sync(&awdl->follow_work);
 	cancel_delayed_work_sync(&awdl->refresh_work);
+	cancel_delayed_work_sync(&awdl->idle_work);
 }
 
 /*
@@ -2845,6 +2992,7 @@ void centauri_awdl_unregister(struct centauri_awdl *awdl)
 	cancel_work_sync(&awdl->peer_work);
 	cancel_delayed_work_sync(&awdl->follow_work);
 	cancel_delayed_work_sync(&awdl->refresh_work);
+	cancel_delayed_work_sync(&awdl->idle_work);
 	skb_queue_purge(&awdl->tx_queue);
 	if (awdl->netdev && awdl->netdev->reg_state == NETREG_REGISTERED)
 		unregister_netdev(awdl->netdev);

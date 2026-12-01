@@ -57,6 +57,13 @@ struct centauri_awdl;
 #define CEN_AWDL_PEER_RETRY		(5 * HZ)
 /* A peer TX ring used this lately is not handed to another peer. */
 #define CEN_AWDL_RING_HOLD		(5 * HZ)
+#define CEN_AWDL_DATA_PEERS		8U
+/*
+ * A peer with no unicast data either way for this long leaves the firmware's
+ * cache and is added back at once, so its receive state starts fresh.
+ */
+#define CEN_AWDL_PEER_IDLE		(4 * HZ)
+#define CEN_AWDL_IDLE_POLL		(HZ / 2)
 
 /* Over-the-air AWDL action-frame TLV types (u8 type, le16 len, value). */
 #define CEN_AWDL_OTA_TLV_SYNC_PARAMS		0x04U
@@ -270,6 +277,13 @@ struct cen_awdl_parent {
 struct cen_awdl_recent_peer {
 	u8 mac[ETH_ALEN];
 	unsigned long added;
+};
+
+/* A peer that sent us or got from us unicast data, and when it last did. */
+struct cen_awdl_data_peer {
+	u8 mac[ETH_ALEN];
+	unsigned long last;
+	bool active;
 };
 
 /* Host/transport helpers exposed by centauri_wifi.c (called with wifi->lock held). */

@@ -930,6 +930,57 @@ int main(void)
 		assert(!cen_awdl_peer_added_lately(recent, m, t0 + 22));
 	}
 
+	{
+		/*
+		 * 14. Idle peers: a peer with no unicast data for
+		 * CEN_AWDL_PEER_IDLE is due once per pause (also across a
+		 * jiffies wrap), traffic before then keeps it, and a full
+		 * table takes a free or the longest idle entry.
+		 */
+		struct cen_awdl_data_peer dp[CEN_AWDL_DATA_PEERS];
+		u8 due[CEN_AWDL_DATA_PEERS][ETH_ALEN];
+		const unsigned long t0 = (unsigned long)-2 * HZ;
+		u8 a[ETH_ALEN] = { 0x02, 0, 0, 0, 0, 0xa1 };
+		u8 b[ETH_ALEN] = { 0x02, 0, 0, 0, 0, 0xb2 };
+		u8 m[ETH_ALEN] = { 0x02, 0, 0, 0, 1, 0 };
+		unsigned int k;
+		bool busy;
+
+		memset(dp, 0, sizeof(dp));
+		assert(cen_awdl_idle_data_peers(dp, t0, due, &busy) == 0 && !busy);
+		assert(cen_awdl_note_data_peer(dp, a, t0));
+		assert(!cen_awdl_note_data_peer(dp, a, t0 + 1));
+		assert(cen_awdl_idle_data_peers(dp, t0 + 1 + CEN_AWDL_PEER_IDLE - 1,
+						due, &busy) == 0 && busy);
+		/* traffic 3 s in moves the deadline (and wraps the counter) */
+		assert(!cen_awdl_note_data_peer(dp, a, t0 + 3 * HZ));
+		assert(cen_awdl_idle_data_peers(dp, t0 + 1 + CEN_AWDL_PEER_IDLE,
+						due, &busy) == 0 && busy);
+		assert(cen_awdl_idle_data_peers(dp, t0 + 3 * HZ + CEN_AWDL_PEER_IDLE,
+						due, &busy) == 1 && !busy);
+		assert(!memcmp(due[0], a, ETH_ALEN));
+		/* once per pause: not due again until it has traffic again */
+		assert(cen_awdl_idle_data_peers(dp, t0 + 60 * HZ, due, &busy) == 0 &&
+		       !busy);
+		assert(cen_awdl_note_data_peer(dp, a, t0 + 61 * HZ));
+		assert(cen_awdl_note_data_peer(dp, b, t0 + 62 * HZ));
+		assert(cen_awdl_idle_data_peers(dp, t0 + 61 * HZ + CEN_AWDL_PEER_IDLE,
+						due, &busy) == 1 && busy);
+		assert(!memcmp(due[0], a, ETH_ALEN));
+		/* a full table gives a free entry first, then the longest idle */
+		memset(dp, 0, sizeof(dp));
+		for (k = 0; k < CEN_AWDL_DATA_PEERS; k++) {
+			m[5] = k;
+			assert(cen_awdl_note_data_peer(dp, m, t0 + 10 - k));
+		}
+		m[5] = CEN_AWDL_DATA_PEERS;
+		assert(cen_awdl_note_data_peer(dp, m, t0 + 20));
+		m[5] = CEN_AWDL_DATA_PEERS - 1;	/* the oldest went */
+		assert(cen_awdl_note_data_peer(dp, m, t0 + 21));
+		m[5] = 0;			/* the newest stayed */
+		assert(!cen_awdl_note_data_peer(dp, m, t0 + 22));
+	}
+
 	puts("PASS: Centauri AWDL protocol helpers");
 	return 0;
 }
@@ -986,6 +1037,8 @@ def main():
             extract_fn(c_src, "cen_awdl_init_defaults"),
             extract_fn(c_src, "cen_awdl_parent_from_frame"),
             extract_fn(c_src, "cen_awdl_peer_added_lately"),
+            extract_fn(c_src, "cen_awdl_note_data_peer"),
+            extract_fn(c_src, "cen_awdl_idle_data_peers"),
         ]
     )
 
@@ -994,11 +1047,11 @@ def main():
         raise RuntimeError("struct cen_awdl_election_params not found")
     prelude = PRELUDE.replace("@ELECTION_PARAMS@", m.group(0))
     defines = re.findall(r"^#define CEN_AWDL_(?:SYNC_ROLE|XEL|AW_EXT)_\w+.*$", hdr_src, re.M)
-    defines += re.findall(r"^#define CEN_AWDL_(?:RECENT_PEERS|PEER_RETRY)\b.*$", hdr_src, re.M)
+    defines += re.findall(r"^#define CEN_AWDL_(?:RECENT_PEERS|PEER_RETRY|DATA_PEERS|PEER_IDLE)\b.*$", hdr_src, re.M)
     defines += re.findall(r"^#define CEN_AWDL_(?:RTAP_MAX|RX_HDR_LEN|EL_TX_LEN|XEL_TX_LEN|CS_TX_LEN|SYNC_HDR_LEN|SYNC_REF_LEN)\b.*$", c_src, re.M)
     structs = []
     for name in ("cen_awdl_rx_peer_info", "cen_awdl_rtap_info", "cen_awdl_parent",
-                 "cen_awdl_recent_peer"):
+                 "cen_awdl_recent_peer", "cen_awdl_data_peer"):
         sm = re.search(r"^struct " + name + r" \{.*?^\};", hdr_src, re.S | re.M)
         if not sm:
             raise RuntimeError(f"struct {name} not found")
@@ -1224,6 +1277,24 @@ def main():
                 "\t\tif (time_before(r->added, slot->added))\n",
                 "\t\tif (time_before(slot->added, r->added))\n",
                 "cen_awdl_peer_added_lately(recent, m,",
+            ),
+            (
+                "idle-peer-due-every-poll",
+                "\t\tp->active = false;\n\t\tether_addr_copy(due[n++], p->mac);",
+                "\t\tether_addr_copy(due[n++], p->mac);",
+                "cen_awdl_idle_data_peers(dp, t0 + 60 * HZ, due, &busy) == 0",
+            ),
+            (
+                "idle-peer-ignores-traffic",
+                "\tslot->active = true;\n\tslot->last = now;",
+                "\tif (!slot->active)\n\t\tslot->last = now;\n\tslot->active = true;",
+                "cen_awdl_idle_data_peers(dp, t0 + 1 + CEN_AWDL_PEER_IDLE",
+            ),
+            (
+                "idle-peer-evicts-active",
+                "\t\tif (!slot || (slot->active &&\n\t\t\t      (!p->active || time_before(p->last, slot->last))))",
+                "\t\tif (!slot || time_before(slot->last, p->last))",
+                "cen_awdl_idle_data_peers(dp, t0 + 61 * HZ + CEN_AWDL_PEER_IDLE",
             ),
         ]
         for name, old, new, expected_msg in controls:
