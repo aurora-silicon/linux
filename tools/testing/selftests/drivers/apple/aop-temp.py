@@ -29,6 +29,8 @@ def main():
     temp = (root / "drivers/iio/common/aop_sensors/aop_temp.rs").read_text()
     parts = [
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Error(i32);",
+        "type Result<T = ()> = std::result::Result<T, Error>;",
+        "const ETIMEDOUT: Error = Error(-110);",
         const(temp, "REPORT_LEN"),
         const(temp, "TEMP_OFFSET"),
         const(temp, "DIRECT_IDLE_MS"),
@@ -38,9 +40,59 @@ def main():
         block(temp, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum SyncAction"),
         block(temp, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum IdleStep"),
         block(temp, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum RunState"),
+        block(temp, "trait TempIo"),
         block(temp, "struct Stream<T>"),
         block(temp, "impl<T> Stream<T>"),
         r'''
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Calibrate,
+    Start,
+    Stop,
+}
+
+struct MockTempIo {
+    ops: RefCell<Vec<Op>>,
+    cal_results: RefCell<VecDeque<Result>>,
+    start_results: RefCell<VecDeque<Result>>,
+    stop_results: RefCell<VecDeque<Result>>,
+}
+
+impl MockTempIo {
+    fn new() -> Self {
+        Self {
+            ops: RefCell::new(Vec::new()),
+            cal_results: RefCell::new(VecDeque::new()),
+            start_results: RefCell::new(VecDeque::new()),
+            stop_results: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    fn take_ops(&self) -> Vec<Op> {
+        std::mem::take(&mut *self.ops.borrow_mut())
+    }
+}
+
+impl TempIo for MockTempIo {
+    fn calibrate(&self) -> Result {
+        self.ops.borrow_mut().push(Op::Calibrate);
+        self.cal_results.borrow_mut().pop_front().unwrap_or(Ok(()))
+    }
+
+    fn start_reports(&self) -> Result {
+        self.ops.borrow_mut().push(Op::Start);
+        self.start_results.borrow_mut().pop_front().unwrap_or(Ok(()))
+    }
+
+    fn stop_reports(&self) -> Result {
+        self.ops.borrow_mut().push(Op::Stop);
+        self.stop_results.borrow_mut().pop_front().unwrap_or(Ok(()))
+    }
+}
+
 fn report(q16_16: i32) -> Vec<u8> {
     let mut r = vec![0u8; REPORT_LEN];
     r[TEMP_OFFSET..TEMP_OFFSET + 4].copy_from_slice(&(q16_16 as u32).to_le_bytes());
@@ -116,36 +168,140 @@ fn calibrates_once_and_idle_stops_direct_reads() {
 
 #[test]
 fn buffer_and_sleep_transitions() {
+    let io = MockTempIo::new();
     let mut s = Stream::<u64>::new();
     s.calibrated = true;
     s.on_demand = true;
     s.buffer_on = true;
-    assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
-    s.run_state = RunState::Running;
+    let mut invalidated = 0;
+    assert_eq!(s.sync_with(&io, || invalidated += 1), Ok(()));
+    assert_eq!(invalidated, 1);
+    assert_eq!(io.take_ops(), vec![Op::Start]);
+    assert_eq!(s.run_state, RunState::Running);
 
     // Sleep parks active buffer stream.
-    s.parked = true;
-    s.direct_until = None;
-    assert_eq!(s.next_action(), SyncAction::Stop);
-    s.run_state = RunState::Stopped;
+    let (res, retry) = s.set_parked_with(&io, true, false, 5_000, || {});
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.run_state, RunState::Stopped);
 
-    // Firmware sleep clears calibration and run_state; resume re-calibrates and starts buffer.
-    s.parked = false;
-    s.calibrated = false;
-    s.run_state = RunState::Stopped;
-    assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
-    s.calibrated = true;
-    s.run_state = RunState::Running;
+    // Firmware sleep clears calibration and reconciles via Unknown; resume re-calibrates and starts buffer.
+    let (res, retry) = s.set_parked_with(&io, false, true, 5_000, || invalidated += 1);
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(invalidated, 2);
+    assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start]);
+    assert!(s.calibrated);
+    assert_eq!(s.run_state, RunState::Running);
 
     // Disabling buffer stops stream.
     s.buffer_on = false;
-    assert_eq!(s.next_action(), SyncAction::Stop);
-    s.run_state = RunState::Stopped;
-    assert_eq!(s.next_action(), SyncAction::None);
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.run_state, RunState::Stopped);
 
-    // Continuous fallback (stop refused at probe): stays on after wake without buffer.
+    // Idle firmware-sleep wake reconciles with Stop in case an AOP reset resumed default streaming.
+    let (res, retry) = s.set_parked_with(&io, true, false, 10_000, || {});
+    assert_eq!((res, retry), (Ok(()), false));
+    assert!(io.take_ops().is_empty());
+    let (res, retry) = s.set_parked_with(&io, false, true, 10_000, || {});
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert!(!s.calibrated);
+    assert_eq!(s.run_state, RunState::Stopped);
+
+    // Continuous fallback (stop refused at probe): stays on and re-calibrates after firmware sleep.
     s.on_demand = false;
-    assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
+    s.calibrated = true;
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    assert_eq!(io.take_ops(), vec![Op::Start]);
+    assert_eq!(s.run_state, RunState::Running);
+    let (res, retry) = s.set_parked_with(&io, true, false, 15_000, || {});
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    let (res, retry) = s.set_parked_with(&io, false, true, 15_000, || invalidated += 1);
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(invalidated, 3);
+    assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start]);
+    assert!(s.calibrated);
+    assert_eq!(s.run_state, RunState::Running);
+}
+
+#[test]
+fn failed_suspend_stop_reconciles_on_wake_including_fw_sleep_and_retries() {
+    let io = MockTempIo::new();
+    let mut s = Stream::<u64>::new();
+    s.calibrated = true;
+    s.on_demand = true;
+    s.direct_until = Some(5_000);
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    io.take_ops();
+
+    // Unacknowledged suspend stop leaves RunState::Unknown, then deep-suspend wake
+    // (reset_cal = true, e.g. pm_test=devices or firmware sleep) preserves Unknown and
+    // reconciles by issuing Stop rather than assuming Stopped.
+    io.stop_results.borrow_mut().push_back(Err(ETIMEDOUT));
+    let (res, retry) = s.set_parked_with(&io, true, false, 5_000, || {});
+    assert_eq!((res, retry), (Err(ETIMEDOUT), false));
+    assert_eq!(s.run_state, RunState::Unknown);
+    assert_eq!(s.direct_until, None);
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+
+    let (res, retry) = s.set_parked_with(&io, false, true, 10_000, || {});
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.run_state, RunState::Stopped);
+    assert!(!s.calibrated);
+
+    // Next direct read recalibrates before starting reports.
+    s.direct_readers = 1;
+    let mut invalidated = 0;
+    assert_eq!(s.sync_with(&io, || invalidated += 1), Ok(()));
+    assert_eq!(invalidated, 1);
+    assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start]);
+    assert!(s.calibrated);
+    assert_eq!(s.run_state, RunState::Running);
+
+    // If both suspend stop and deep-suspend wake stop fail, wake arms the 5 s idle retry
+    // and the expired idle timer finishes stopping the stream.
+    s.direct_readers = 0;
+    s.direct_until = Some(15_000);
+    io.stop_results
+        .borrow_mut()
+        .extend([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    let (res, retry) = s.set_parked_with(&io, true, false, 15_000, || {});
+    assert_eq!((res, retry), (Err(ETIMEDOUT), false));
+    assert_eq!(s.run_state, RunState::Unknown);
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+
+    let (res, retry) = s.set_parked_with(&io, false, true, 20_000, || {});
+    assert_eq!((res, retry), (Err(ETIMEDOUT), true));
+    assert_eq!(s.run_state, RunState::Unknown);
+    assert_eq!(s.direct_until, Some(20_000));
+    assert!(!s.calibrated);
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+
+    assert_eq!(s.check_idle(0), IdleStep::Expire);
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.run_state, RunState::Stopped);
+
+    // s2idle wake (reset_cal = false) after an unacknowledged suspend stop also
+    // reconciles Stop while preserving calibration.
+    s.calibrated = true;
+    s.direct_until = Some(25_000);
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    io.take_ops();
+    io.stop_results.borrow_mut().push_back(Err(ETIMEDOUT));
+    let (res, retry) = s.set_parked_with(&io, true, false, 25_000, || {});
+    assert_eq!((res, retry), (Err(ETIMEDOUT), false));
+    assert_eq!(s.run_state, RunState::Unknown);
+    io.take_ops();
+
+    let (res, retry) = s.set_parked_with(&io, false, false, 30_000, || {});
+    assert_eq!((res, retry), (Ok(()), false));
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.run_state, RunState::Stopped);
+    assert!(s.calibrated);
 }
 
 #[test]

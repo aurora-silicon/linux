@@ -121,6 +121,13 @@ enum RunState {
     Unknown,
 }
 
+/// Firmware property transport needed by stream lifecycle transitions.
+trait TempIo {
+    fn calibrate(&self) -> Result;
+    fn start_reports(&self) -> Result;
+    fn stop_reports(&self) -> Result;
+}
+
 /// Who wants the reports of the service and whether calibration has already
 /// been sent in this AOP boot.
 struct Stream<T> {
@@ -205,6 +212,77 @@ impl<T> Stream<T> {
         }
         self.failed_until.as_ref().map(|(_, e)| *e)
     }
+
+    /// Arms a rate-limited idle-stop retry whenever an unacknowledged start or
+    /// stop leaves an idle on-demand stream potentially running.
+    fn arm_stop_retry(&mut self, deadline: T) -> bool {
+        if self.on_demand && !self.want() && self.run_state != RunState::Stopped {
+            self.direct_until = Some(deadline);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts or stops the reports to match their users. `before_start` runs
+    /// right before enabling reports so any cached sample from an earlier run is
+    /// invalidated before new reports arrive.
+    fn sync_with(&mut self, io: &dyn TempIo, before_start: impl FnOnce()) -> Result {
+        match self.next_action() {
+            SyncAction::Start { calibrate } => {
+                if calibrate {
+                    io.calibrate()?;
+                    self.calibrated = true;
+                }
+                before_start();
+                match io.start_reports() {
+                    Ok(()) => {
+                        self.run_state = RunState::Running;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.run_state = RunState::Unknown;
+                        Err(e)
+                    }
+                }
+            }
+            SyncAction::Stop => match io.stop_reports() {
+                Ok(()) => {
+                    self.run_state = RunState::Stopped;
+                    Ok(())
+                }
+                Err(e) => {
+                    self.run_state = RunState::Unknown;
+                    Err(e)
+                }
+            },
+            SyncAction::None => Ok(()),
+        }
+    }
+
+    /// Parks reports across system sleep and reconciles stream state on wake.
+    fn set_parked_with(
+        &mut self,
+        io: &dyn TempIo,
+        parked: bool,
+        reset_cal: bool,
+        retry_deadline: T,
+        before_start: impl FnOnce(),
+    ) -> (Result, bool) {
+        self.parked = parked;
+        self.failed_until = None;
+        if parked {
+            self.direct_until = None;
+        } else if reset_cal {
+            // Firmware sleep or hibernation may restart the AOP or leave an
+            // unacknowledged suspend stop live; recalibrate and reconcile on wake.
+            self.calibrated = false;
+            self.run_state = RunState::Unknown;
+        }
+        let ret = self.sync_with(io, before_start);
+        let retry = !parked && ret.is_err() && self.arm_stop_retry(retry_deadline);
+        (ret, retry)
+    }
 }
 
 #[pin_data]
@@ -223,6 +301,52 @@ struct Control {
 
 impl_has_delayed_work! {
     impl HasDelayedWork<Self> for Control { self.idle_work }
+}
+
+impl TempIo for Control {
+    fn calibrate(&self) -> Result {
+        for (prop, packet) in &self.packets {
+            let status = self.write(*prop, packet)?;
+            if status != 0 && status != STATUS_UNSUPPORTED {
+                dev_err!(
+                    self.dev,
+                    "calibration property {} refused: status {:#x}\n",
+                    prop,
+                    status
+                );
+                return Err(EIO);
+            }
+        }
+        let calibration_state = if self.packets.is_empty() { 1u32 } else { 2u32 };
+        let status = self.write(PROP_CALIBRATION_STATE, &calibration_state.to_le_bytes())?;
+        if status != 0 {
+            dev_err!(
+                self.dev,
+                "calibration state refused: status {:#x}\n",
+                status
+            );
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    fn start_reports(&self) -> Result {
+        let status = self.write(PROP_INTERVAL, &INTERVAL_US.to_le_bytes())?;
+        if status != 0 {
+            dev_err!(self.dev, "interval refused: status {:#x}\n", status);
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    fn stop_reports(&self) -> Result {
+        let status = self.write(PROP_INTERVAL, &0u32.to_le_bytes())?;
+        if status != 0 {
+            dev_err!(self.dev, "stop refused: status {:#x}\n", status);
+            return Err(EIO);
+        }
+        Ok(())
+    }
 }
 
 impl Control {
@@ -274,50 +398,6 @@ impl Control {
         msg.extend_from_slice(value, GFP_KERNEL)?;
         self.aop
             .epic_call(&self.service, SUBTYPE_SET_PROPERTY, &msg)
-    }
-
-    fn calibrate(&self) -> Result {
-        for (prop, packet) in &self.packets {
-            let status = self.write(*prop, packet)?;
-            if status != 0 && status != STATUS_UNSUPPORTED {
-                dev_err!(
-                    self.dev,
-                    "calibration property {} refused: status {:#x}\n",
-                    prop,
-                    status
-                );
-                return Err(EIO);
-            }
-        }
-        let calibration_state = if self.packets.is_empty() { 1u32 } else { 2u32 };
-        let status = self.write(PROP_CALIBRATION_STATE, &calibration_state.to_le_bytes())?;
-        if status != 0 {
-            dev_err!(
-                self.dev,
-                "calibration state refused: status {:#x}\n",
-                status
-            );
-            return Err(EIO);
-        }
-        Ok(())
-    }
-
-    fn start_reports(&self) -> Result {
-        let status = self.write(PROP_INTERVAL, &INTERVAL_US.to_le_bytes())?;
-        if status != 0 {
-            dev_err!(self.dev, "interval refused: status {:#x}\n", status);
-            return Err(EIO);
-        }
-        Ok(())
-    }
-
-    fn stop_reports(&self) -> Result {
-        let status = self.write(PROP_INTERVAL, &0u32.to_le_bytes())?;
-        if status != 0 {
-            dev_err!(self.dev, "stop refused: status {:#x}\n", status);
-            return Err(EIO);
-        }
-        Ok(())
     }
 
     /// Checks once at probe that the service accepts calibration and the
@@ -382,47 +462,13 @@ impl Control {
         s: &mut Stream<Instant<Monotonic>>,
         before_start: impl FnOnce(),
     ) -> Result {
-        match s.next_action() {
-            SyncAction::Start { calibrate } => {
-                if calibrate {
-                    self.calibrate()?;
-                    s.calibrated = true;
-                }
-                before_start();
-                match self.start_reports() {
-                    Ok(()) => {
-                        s.run_state = RunState::Running;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        s.run_state = RunState::Unknown;
-                        Err(e)
-                    }
-                }
-            }
-            SyncAction::Stop => match self.stop_reports() {
-                Ok(()) => {
-                    s.run_state = RunState::Stopped;
-                    Ok(())
-                }
-                Err(e) => {
-                    s.run_state = RunState::Unknown;
-                    Err(e)
-                }
-            },
-            SyncAction::None => Ok(()),
-        }
+        s.sync_with(self, before_start)
     }
 
     /// Arms a rate-limited idle-stop retry whenever an unacknowledged start or
     /// stop leaves an idle on-demand stream potentially running.
     fn arm_stop_retry_locked(&self, s: &mut Stream<Instant<Monotonic>>) -> bool {
-        if s.on_demand && !s.want() && s.run_state != RunState::Stopped {
-            s.direct_until = Some(Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS));
-            true
-        } else {
-            false
-        }
+        s.arm_stop_retry(Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS))
     }
 
     fn schedule_idle(self: &Arc<Self>, delay_ms: u32) {
@@ -480,17 +526,14 @@ impl Control {
     ) -> Result {
         let (ret, retry) = {
             let mut s = self.stream.lock();
-            s.parked = parked;
-            s.failed_until = None;
-            if parked {
-                s.direct_until = None;
-            } else if reset_cal {
-                s.calibrated = false;
-                s.run_state = RunState::Stopped;
-            }
-            let ret = self.sync_locked(&mut s, before_start);
-            let retry = !parked && ret.is_err() && self.arm_stop_retry_locked(&mut s);
-            (ret, retry)
+            let retry_deadline = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
+            s.set_parked_with(
+                self.as_ref(),
+                parked,
+                reset_cal,
+                retry_deadline,
+                before_start,
+            )
         };
         if parked {
             self.stop_idle_sync(false);
