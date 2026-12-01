@@ -2237,6 +2237,11 @@
 				interrupts = <AIC_IRQ 1025 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
 				power-domains = <&ps_atc0_pcie>;
+				/*
+				 * 4 GiB IOVA space; its 32-bit MMIO window is the upper
+				 * 2 GiB of bus space.
+				 */
+				apple,dma-range = <0x0 0x4000 0x0 0x7fffc000>;
 			};
 
 			apciec0: pcie@3b0000000 {
@@ -2471,6 +2476,11 @@
 				interrupts = <AIC_IRQ 1025 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
 				power-domains = <&ps_atc1_pcie>;
+				/*
+				 * 4 GiB IOVA space; its 32-bit MMIO window is the lower
+				 * 2 GiB of bus space and the last page holds the MSI doorbell.
+				 */
+				apple,dma-range = <0x0 0x80000000 0x0 0x7fffc000>;
 			};
 
 			apciec1: pcie@530000000 {
