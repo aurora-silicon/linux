@@ -43,6 +43,7 @@
 };
 
 &jack_codec {
+	cirrus,sleep-quiesce;
 	reset-gpios = <&pinctrl_nub 21 GPIO_ACTIVE_HIGH>;
 	interrupts-extended = <&pinctrl_ap 196 IRQ_TYPE_LEVEL_LOW>;
 };
@@ -65,6 +66,30 @@
 &sound {
 	compatible = "apple,j516-macaudio", "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J516";
+};
+
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
 };
 
 &isp {
