@@ -3470,7 +3470,7 @@ static int bcm4377_resume_noirq(struct device *dev)
 
 static const struct dev_pm_ops bcm4377_ops = {
 	SYSTEM_SLEEP_PM_OPS(bcm4377_suspend, bcm4377_resume)
-	.resume_noirq = bcm4377_resume_noirq,
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, bcm4377_resume_noirq)
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
