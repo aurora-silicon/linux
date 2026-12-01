@@ -704,24 +704,15 @@ static unsigned int apple_clpc_busy_since(const struct apple_clpc_cluster *cl,
 	return busy;
 }
 
-static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
-				      struct apple_clpc_cluster *cl)
+static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
+				    struct apple_clpc_cluster *cl,
+				    unsigned int busy, unsigned int level)
 {
-	struct cpufreq_policy *policy;
-	unsigned int busy, q, rail;
+	unsigned int q, rail;
 
-	busy = apple_clpc_busy_since(cl, clpc->wall, clpc->idle);
 	cl->busy = busy;
-
-	cl->level = 0;
-	policy = cpufreq_cpu_get(cl->policy_cpu);
-	if (policy) {
-		if (policy->cpuinfo.max_freq)
-			cl->level = policy->cur * 100 / policy->cpuinfo.max_freq;
-		cpufreq_cpu_put(policy);
-	}
-
-	q = min_t(unsigned int, cl->level / (100 / APPLE_CLPC_LEVELS),
+	cl->level = level;
+	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
@@ -730,7 +721,25 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 		cl->request[rail] = busy >= APPLE_CLPC_BUSY_PCT &&
 				    cl->streak >= clpc->hw->sustain ?
-				   apple_clpc_cpu_state(clpc, rail, q) : 0;
+				    apple_clpc_cpu_state(clpc, rail, q) : 0;
+}
+
+static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
+				      struct apple_clpc_cluster *cl)
+{
+	struct cpufreq_policy *policy;
+	unsigned int busy, level = 0;
+
+	busy = apple_clpc_busy_since(cl, clpc->wall, clpc->idle);
+
+	policy = cpufreq_cpu_get(cl->policy_cpu);
+	if (policy) {
+		if (policy->cpuinfo.max_freq)
+			level = policy->cur * 100 / policy->cpuinfo.max_freq;
+		cpufreq_cpu_put(policy);
+	}
+
+	apple_clpc_cluster_step(clpc, cl, busy, level);
 }
 
 static unsigned int apple_clpc_vote(struct apple_clpc_vote *vote,
@@ -2405,28 +2414,31 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
  * Unlike M4 Pro (4 AMCCs, 256-bit LPDDR5X-8533, fabric states 0-2), M4 Max's
  * 6/8-AMCC 384/512-bit LPDDR5X-8533 memory subsystem adds fabric state 3
  * (VOVD; ADT clpc fabric-mem-separation-max = 3) to sustain full 410/546 GB/s
- * bandwidth, and macOS 27.2.1 votes DCS 5 and fabric 3 immediately for active
- * CPU demand without a busy-sample streak (as on T8132), raising 12-thread
- * CPU DRAM reads on J616c from ~256 GB/s at fabric 2 to ~297 GB/s.
+ * bandwidth, raising 12-thread CPU DRAM reads on J616c from ~256 GB/s at
+ * fabric 2 to ~297 GB/s. Step the CPU memory floor by frequency quartile and
+ * require three busy samples in a row (12 ms), matching T6040/T8132/T8142, so
+ * brief background wakeups and low-clocked E-core bursts do not lift DCS/SOC
+ * to their top states; top-quartile CPU work still requests DCS 5 / fabric 3.
  *
  * G17 GPU demand uses the same host publication/idle input as T6040 and
  * holds DCS 5 / fabric 3 while GPU work is in flight (~230 GB/s vs ~43 GB/s
- * at state 0 on J616c). ANE demand preserves T6041's DCS 5 / fabric 2 floor,
- * and the ADT's cpu-low-power-frequency-max = 2808 MHz supplies the Low
- * Power platform profile ceiling (package power target not yet measured).
+ * at state 0 on J616c), or the board DT busy-share ladder where present. ANE
+ * demand preserves T6041's DCS 5 / fabric 2 floor, and the ADT's
+ * cpu-low-power-frequency-max = 2808 MHz supplies the Low Power platform
+ * profile ceiling (low_power_mw stays 0 until J616c's package power target is
+ * measured directly).
  *
- * Sampling stays on time with no vote held, as on T6050: with a single busy
- * core and the remaining 15 CPUs idle on M4 Max, a deferrable timer waits on
- * an idle CPU and leaves single-threaded DRAM pointer chasing stuck at DCS
- * state 0 (~284 ns per load on J616c vs ~166-187 ns once sampled). Other SoCs
- * keep their deferrable idle timers.
+ * Idle sampling uses per-CPU deferrable timers (idle_on_time), matching
+ * T6050 and T8142, so idle NO_HZ CPUs take zero CLPC wakeups while active
+ * cores still sample on time without waiting on an idle CPU's timer.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
 	.map = {
-		[APPLE_CLPC_DCS] = { 5, 5, 5, 5 },
-		[APPLE_CLPC_SOC] = { 3, 3, 3, 3 },
+		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
+		[APPLE_CLPC_SOC] = { 0, 1, 2, 3 },
 	},
+	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 2 },
@@ -2662,9 +2674,9 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	struct apple_clpc_cluster cl = {};
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
 	struct apple_clpc_ane ane = {};
-	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
@@ -2672,22 +2684,68 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	spin_lock_init(&gpu->lock);
 	spin_lock_init(&ane.lock);
 
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.sustain, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.sustain, 3u);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6041.gpu_demand);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.gpu_input);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.idle_on_time);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6040.idle_on_time);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_khz, 2808000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_mw, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.low_power_khz, 0u);
-	for (i = 0; i < APPLE_CLPC_LEVELS; i++) {
-		KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][i], 5);
-		KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][i], 3);
-	}
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][0], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][1], 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][2], 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][3], 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][0], 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][1], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][2], 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][3], 3u);
 
 	clpc->hw = &apple_clpc_hw_t6041;
 	clpc->ane = &ane;
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
+
+	/* Brief bursts (< 3 consecutive busy samples) stay suppressed. */
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl.streak, 2u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
+
+	/* One quiet sample resets the streak. */
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT - 1, 80);
+	KUNIT_EXPECT_EQ(test, cl.streak, 0u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
+
+	/* Three consecutive busy samples step across the quartile ladder. */
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
+	KUNIT_EXPECT_EQ(test, cl.streak, 3u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
+
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 1u);
+
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 2u);
+
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 3u);
+
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT - 1, 80);
+	KUNIT_EXPECT_EQ(test, cl.streak, 0u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_ane_set_active(&ane, true);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
