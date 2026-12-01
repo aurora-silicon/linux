@@ -3,6 +3,7 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
 struct apple_dart_test_window {
@@ -1481,6 +1482,104 @@ static void apple_dart_test_host_power_tables(struct kunit *test)
 }
 #endif
 
+/*
+ * The J313 encoder CPU DART's filter as its loader programs it: TEXT at its physical
+ * address (control 0x11) and the window into the DART (0x33). After a deep sleep the
+ * ranges read back unchanged and the control words as 0x10 and 0x30.
+ */
+static const struct apple_dart_dapf_entry apple_dart_test_m1_dapf[] = {
+	{ .ctrl = 0x11, .r4 = 1, .start = 0x800a20000ULL, .end = 0x800b33ffcULL },
+	{ .ctrl = 0x33, .r4 = 1, .start = 0xf00000000ULL, .end = 0xffffffffcULL },
+};
+
+static void apple_dart_test_dapf_t8020_used(struct kunit *test)
+{
+	struct apple_dart_dapf_entry e[DART_T8020_DAPF_ENTRIES] = {};
+
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 0U);
+	memcpy(e, apple_dart_test_m1_dapf, sizeof(apple_dart_test_m1_dapf));
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 2U);
+	/* A sleep's leftovers: ranges without enable bits keep nothing. */
+	e[0].ctrl = 0x10;
+	e[1].ctrl = 0x30;
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 0U);
+	/* A hole before the last enabled entry is kept, so slots stay where they were. */
+	e[3] = apple_dart_test_m1_dapf[1];
+	KUNIT_EXPECT_EQ(test, apple_dart_dapf_t8020_used(e, ARRAY_SIZE(e)), 4U);
+}
+
+static void apple_dart_test_dapf_t8020_same(struct kunit *test)
+{
+	struct apple_dart_dapf_entry live[2];
+
+	memcpy(live, apple_dart_test_m1_dapf, sizeof(live));
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	/* Ends whose low two bits read back set are the same end. */
+	live[0].end |= 3;
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	/* Control bits above the low byte do not read back. */
+	live[1].ctrl |= 0x100;
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	/* After a sleep: the same ranges, the enable bits gone. Not the same filter. */
+	live[0].ctrl = 0x10;
+	KUNIT_EXPECT_FALSE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	memcpy(live, apple_dart_test_m1_dapf, sizeof(live));
+	live[1].start = 0;
+	KUNIT_EXPECT_FALSE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	memcpy(live, apple_dart_test_m1_dapf, sizeof(live));
+	live[0].r4 = 0;
+	KUNIT_EXPECT_FALSE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+}
+
+/* The write-back on a memory-backed filter window, as a sleep leaves it. */
+static void apple_dart_test_dapf_t8020_replay(struct kunit *test)
+{
+	struct apple_dart_dapf_entry live[2];
+	struct apple_dart *dart;
+	u8 *win;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	win = kunit_kzalloc(test, DART_T8020_DAPF_ENTRIES * DART_DAPF_STRIDE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	KUNIT_ASSERT_NOT_NULL(test, win);
+	dart->dev = kunit_device_register(test, "apple-dart-dapf-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dart->dapf = (__force void __iomem *)win;
+
+	for (unsigned int i = 0; i < 2; i++) {
+		u8 *entry = win + i * DART_DAPF_STRIDE;
+
+		put_unaligned_le32(apple_dart_test_m1_dapf[i].ctrl & 0xf0, entry + 0x00);
+		put_unaligned_le32(apple_dart_test_m1_dapf[i].r4, entry + 0x04);
+		put_unaligned_le64(apple_dart_test_m1_dapf[i].start, entry + 0x08);
+		put_unaligned_le64(apple_dart_test_m1_dapf[i].end, entry + 0x10);
+	}
+	/* Nothing kept: the filter stays as it is. */
+	apple_dart_dapf_replay(dart, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x10U);
+
+	dart->dapf_saved = kunit_kzalloc(test, sizeof(apple_dart_test_m1_dapf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->dapf_saved);
+	memcpy(dart->dapf_saved, apple_dart_test_m1_dapf, sizeof(apple_dart_test_m1_dapf));
+	dart->dapf_saved_count = ARRAY_SIZE(apple_dart_test_m1_dapf);
+	apple_dart_dapf_replay(dart, false);
+	apple_dart_dapf_t8020_read(dart, live, 2);
+	KUNIT_EXPECT_TRUE(test, apple_dart_dapf_t8020_same(apple_dart_test_m1_dapf, live, 2));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x11U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win + DART_DAPF_STRIDE), 0x33U);
+
+	/*
+	 * An intact filter is left alone. Control bits above the low byte are not compared,
+	 * so a write would show as them gone.
+	 */
+	put_unaligned_le32(0x111, win);
+	apple_dart_dapf_replay(dart, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x111U);
+	/* Unless asked to always write it. */
+	apple_dart_dapf_replay(dart, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(win), 0x11U);
+}
+
 /* A zeroed 16 KiB page marked reserved, as the firmware's tables are. */
 static void apple_dart_test_free_reserved(void *data)
 {
@@ -1639,7 +1738,210 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+/* A locked four-level stream with one firmware page, as a T6050 boot loader hands it over. */
+struct apple_dart_test_four {
+	struct apple_dart_master_cfg master;
+	struct apple_dart *dart;
+	u64 *root;
+};
+
+static const u64 apple_dart_test_four_dva = 0x10000000000ULL + SZ_16K;
+static const phys_addr_t apple_dart_test_four_pa = 0x80200000ULL;
+
+static void apple_dart_test_four_setup(struct kunit *test, struct apple_dart_test_four *four)
+{
+	const u64 fields = GENMASK_ULL(51, 40) | BIT_ULL(0);
+	struct apple_dart *dart;
+	u64 *mid, *leaf;
+	void *regs;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-four-level-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->version = 0x0204;
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->num_streams = 32;
+	dart->locked = true;
+	dart->fw_mirror = true;
+	dart->fw_tree = true;
+	spin_lock_init(&dart->lock);
+
+	/* Root entry 16 (1 TiB) -> table entry 0 -> page 1: the firmware's buffer. */
+	four->root = apple_dart_test_reserved_table(test);
+	mid = apple_dart_test_reserved_table(test);
+	leaf = apple_dart_test_reserved_table(test);
+	four->root[16] = (virt_to_phys(mid) >> 4) | BIT_ULL(0);
+	mid[0] = (virt_to_phys(leaf) >> 4) | BIT_ULL(0);
+	leaf[1] = fields | (apple_dart_test_four_pa >> 4);
+	writel(((virt_to_phys(four->root) >> dart->hw->ttbr_shift) <<
+		dart->hw->ttbr_addr_field_shift) | dart->hw->ttbr_valid,
+	       dart->regs + DART_TTBR(dart, 23, 0));
+	writel(dart->hw->tcr_4level, dart->regs + DART_TCR(dart, 23));
+
+	four->dart = dart;
+	four->master.stream_maps[0].dart = dart;
+	__set_bit(23, four->master.stream_maps[0].sidmap);
+	/* The display DCPs' window: 3 TiB at 1 TiB. */
+	four->master.dma_min = 0x10000000000ULL;
+	four->master.dma_max = 0x3ffffffffffULL;
+}
+
+static void apple_dart_test_four_teardown(struct apple_dart_test_four *four,
+					  struct apple_dart_domain *domain)
+{
+	apple_dart_free_fw_tree(four->dart, four->dart->locked_fw_tree[23]);
+	four->dart->locked_fw_tree[23] = NULL;
+	free_io_pgtable_ops(domain->pgtbl_ops);
+}
+
+/*
+ * A running co-processor handed over on a locked four-level stream (a T6050
+ * external DCP with its live RTKit session): the boot loader re-exports the
+ * firmware's buffers as iommu-addresses inside the root slot firmware holds.
+ * The domain imports that root when it is finalized, so the firmware's page
+ * already resolves and the core does not copy it into Linux's table, and the
+ * attach then publishes nothing into the firmware slot. A copy there is what
+ * the attach refuses with -EBUSY.
+ */
+static void apple_dart_test_four_level_live_import(struct kunit *test)
+{
+	struct apple_dart_test_four four = {};
+	struct apple_dart_domain *domain;
+	struct io_pgtable_cfg *cfg;
+	struct apple_dart_stream_map stream = {};
+	size_t mapped = 0;
+	u64 slot;
+	int ret;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+	apple_dart_test_four_setup(test, &four);
+	slot = four.root[16];
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	mutex_init(&domain->init_lock);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(domain, &four.master), 0);
+	cfg = &io_pgtable_ops_to_pgtable(domain->pgtbl_ops)->cfg;
+	KUNIT_EXPECT_EQ(test, cfg->apple_dart_cfg.n_levels, 4U);
+	KUNIT_EXPECT_NOT_NULL(test, four.dart->locked_ttbr[23][0]);
+	KUNIT_EXPECT_NOT_NULL(test, four.dart->locked_fw_tree[23]);
+	KUNIT_EXPECT_TRUE(test, test_bit(23, domain->fw_sidmap[0]));
+	/* What iommu_create_device_fw_mappings() asks before it maps a region. */
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&domain->domain, apple_dart_test_four_dva),
+			apple_dart_test_four_pa);
+
+	/* The attach publishes nothing into the slot firmware holds. */
+	stream.dart = four.dart;
+	__set_bit(23, stream.sidmap);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false), 0);
+	KUNIT_EXPECT_EQ(test, four.root[16], slot);
+
+	/* A Linux copy of the same page in that slot is refused, the slot kept. */
+	ret = domain->pgtbl_ops->map_pages(domain->pgtbl_ops, apple_dart_test_four_dva,
+					   apple_dart_test_four_pa, SZ_16K, 1,
+					   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, four.root[16], slot);
+
+	apple_dart_test_four_teardown(&four, domain);
+}
+
+/* A four-level stream whose firmware subtrees are not recorded keeps its root until attach. */
+static void apple_dart_test_four_level_no_tree(struct kunit *test)
+{
+	struct apple_dart_test_four four = {};
+	struct apple_dart_domain *domain;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+	apple_dart_test_four_setup(test, &four);
+	four.dart->fw_tree = false;
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	mutex_init(&domain->init_lock);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(domain, &four.master), 0);
+	KUNIT_EXPECT_NULL(test, four.dart->locked_ttbr[23][0]);
+	KUNIT_EXPECT_FALSE(test, test_bit(23, domain->fw_sidmap[0]));
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&domain->domain, apple_dart_test_four_dva),
+			(phys_addr_t)0);
+	apple_dart_test_four_teardown(&four, domain);
+}
+
+static struct apple_dart *apple_dart_test_keep_dart(struct kunit *test, const char *name)
+{
+	struct apple_dart *dart;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dev_set_drvdata(dart->dev, dart);
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	dart->hw = &apple_dart_hw_t8110;
+	dart->num_streams = 2;
+	return dart;
+}
+
+static void apple_dart_test_display_keep(struct kunit *test)
+{
+	struct device *no_data;
+	struct apple_dart *unsaved;
+	struct apple_dart *darts[11];
+	char name[32];
+	unsigned int i;
+
+	no_data = kunit_device_register(test, "apple-dart-keep-none");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, no_data);
+	KUNIT_EXPECT_EQ(test, apple_dart_display_keep(no_data, BIT(1), true), -ENODEV);
+
+	unsaved = apple_dart_test_keep_dart(test, "apple-dart-keep-unsaved");
+	KUNIT_EXPECT_EQ(test, apple_dart_display_keep(unsaved->dev, BIT(1), false), -ENOENT);
+
+	for (i = 0; i < ARRAY_SIZE(darts); i++) {
+		snprintf(name, sizeof(name), "apple-dart-keep-%u", i);
+		darts[i] = apple_dart_test_keep_dart(test, name);
+		writel(DART_T8110_TCR_TRANSLATE_ENABLE,
+		       darts[i]->regs + DART_TCR(darts[i], 1));
+		writel(darts[i]->hw->ttbr_valid | (0x1000 + i),
+		       darts[i]->regs + DART_TTBR(darts[i], 1, 0));
+	}
+
+	/* All 10 display DARTs (5 display processors x 2 DARTs) fit in keep[]. */
+	for (i = 0; i < 10; i++)
+		KUNIT_ASSERT_EQ(test, apple_dart_display_keep(darts[i]->dev, BIT(1), true), 0);
+
+	/* An 11th DART exceeds the table. */
+	KUNIT_EXPECT_EQ(test, apple_dart_display_keep(darts[10]->dev, BIT(1), true), -ENOSPC);
+
+	/* Clobber saved words and confirm every slot restores them cleanly. */
+	for (i = 0; i < 10; i++) {
+		writel(0, darts[i]->regs + DART_TCR(darts[i], 1));
+		writel(0, darts[i]->regs + DART_TTBR(darts[i], 1, 0));
+		KUNIT_EXPECT_EQ(test, apple_dart_display_keep(darts[i]->dev, BIT(1), false), 2);
+		KUNIT_EXPECT_EQ(test, readl(darts[i]->regs + DART_TCR(darts[i], 1)),
+				DART_T8110_TCR_TRANSLATE_ENABLE);
+		KUNIT_EXPECT_EQ(test, readl(darts[i]->regs + DART_TTBR(darts[i], 1, 0)),
+				darts[i]->hw->ttbr_valid | (0x1000 + i));
+		KUNIT_EXPECT_EQ(test, apple_dart_display_keep(darts[i]->dev, BIT(1), false), 0);
+	}
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
+	KUNIT_CASE(apple_dart_test_dapf_t8020_same),
+	KUNIT_CASE(apple_dart_test_dapf_t8020_replay),
 	KUNIT_CASE(apple_dart_test_strict_engines),
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
@@ -1653,6 +1955,9 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_firmware_roots),
 	KUNIT_CASE(apple_dart_test_t8132_fw_mirror_selection),
 	KUNIT_CASE(apple_dart_test_fw_mirror_prot),
+	KUNIT_CASE(apple_dart_test_four_level_live_import),
+	KUNIT_CASE(apple_dart_test_four_level_no_tree),
+	KUNIT_CASE(apple_dart_test_display_keep),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),
 	KUNIT_CASE(apple_dart_test_gated_commands),
 	KUNIT_CASE(apple_dart_test_resume_commands_failure),

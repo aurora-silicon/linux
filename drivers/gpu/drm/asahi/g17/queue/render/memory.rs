@@ -120,21 +120,22 @@ impl Graph {
         qids: [u8; 2],
         pointers: fw::variant::PointerLayout,
     ) -> Result<Self> {
-        let prot = mmu::PROT_GPU_FW_SHARED_RW;
+        // The kernel's mappings of a pair's command storage and queue records sit in the upper
+        // half, which every execution context includes: only the firmware reaches them there.
+        // The GPU reads command storage only through the read-only aliases below.
+        let prot = mmu::PROT_FW_SHARED_RW;
         let m5 = alloc.uat.is_m5();
         // M5 selects cached firmware attributes at initial mapping creation;
         // write-combined CPU stores also support the uncached capacity fallback.
         let cpu = if m5 { CpuMap::WriteCombined } else { CpuMap::WriteBack };
         let bytes = if m5 { RECORDS * fw::m5::render_assembly::COMMAND_STORAGE_BYTES }
             else { TA_BYTES + FRAGMENT_BYTES };
-        // The GPU reads command storage only through the read-only aliases below. On M5 the
-        // kernel mapping, in the upper half every execution context includes, is firmware-only.
         let descriptors = pool.allocate(
             alloc,
             Family::Descriptor,
             bytes,
             bytes,
-            if m5 { mmu::PROT_FW_SHARED_RW } else { prot },
+            prot,
             cpu,
         )?;
         let ta = Aliases::new(&descriptors, alloc, context.vm(),
@@ -819,12 +820,7 @@ impl Memory {
         Ok((encoded.rce, encoded.kick_flags))
     }
 
-    pub(super) fn write_descriptors(
-        &mut self,
-        args: &abi::RenderArgs<'_>,
-        attachments: &[fw::kick::WriteRange],
-        context: u8,
-    ) -> Result<Option<fw::kick::McacheTable>> {
+    pub(super) fn write_descriptors(&mut self, args: &abi::RenderArgs<'_>) -> Result {
         let tiling = self
             .graph
             .descriptors
@@ -858,13 +854,8 @@ impl Memory {
             for array in &fragment.descriptor.arrays {
                 array.entries.get(..(array.size & 0xffff) as usize).ok_or(EINVAL)?;
             }
-            fragment.set_mcache(
-                args.fragment.descriptor_va,
-                args.resources.aux_fb_va,
-                attachments,
-                context,
-            )
         }
+        Ok(())
     }
 }
 

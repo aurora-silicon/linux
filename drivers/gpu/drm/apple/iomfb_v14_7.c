@@ -77,7 +77,33 @@ static int dcp_v14_pmp_wait_ready(struct device_node *entry,
 	symbol_put(apple_pmp_report_wait_ready);
 	return ret;
 }
+/*
+ * Extra RTKit boots after a wake that timed out (-ETIME). Why the first
+ * handshake times out is not known (aurora-silicon/linux#2461); every retry
+ * that was needed is logged so the cause can be found and the loop dropped.
+ */
 #define DCP_V14_RTKIT_RETRIES	4
+
+/*
+ * Wake the coprocessor's RTKit session, retrying a handshake timeout with a
+ * fresh boot. Why the 14.7 firmware needs the retry is not known (#2461), so
+ * a timeout is always logged, with how it ended, to find out how often and
+ * on which machines it fires.
+ */
+static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
+			       const char *what)
+{
+	int ret, n;
+
+	ret = apple_rtkit_wake(rtk);
+	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
+		ret = apple_rtkit_boot(rtk);
+	if (n)
+		dev_warn(dev, "%s RTKit handshake timed out %d time(s); %s: %d\n",
+			 what, ret == -ETIME ? n + 1 : n,
+			 ret ? "gave up" : "the session started on a retry", ret);
+	return ret;
+}
 #define DCP_V14_MAX_PROPERTIES	256
 #define DCP_V14_MAX_RAW		32
 /*
@@ -104,6 +130,8 @@ static const struct dcp_v14_board dcp_v14_board_t6030 = {
 	.firmware_uuid = DCP_V14_FIRMWARE_UUID,
 	.handoff = "apple,t6030-handoff",
 	.promotion = true,
+	/* Without the swap timestamps this panel presents at 60 fps. */
+	.swap_timestamps = true,
 	.panel_nits = true,
 };
 
@@ -1485,6 +1513,8 @@ static void dcp_v14_idle(struct work_struct *work)
 	if (ret && ret != -ETIMEDOUT && ret != -EAGAIN) {
 		v14->failed = true;
 		dev_err(v14->dev, "DCP notification failed: %d; recovery requires a reboot\n", ret);
+		/* Nothing pumps the link again: stop it queueing events. */
+		dcp_v14_link_fail(&v14->link);
 		dcp_v14_external_stopped(v14);
 	}
 	mutex_unlock(&v14->lock);
@@ -1814,6 +1844,7 @@ int iomfb_v14_7_probe(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 	dcp->v14 = v14;
+	WRITE_ONCE(dcp->pmp_display_acked, true);
 	dev_info(dev, "PMP running with the display request acknowledged\n");
 	return 0;
 }
@@ -2217,7 +2248,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 	struct resource *res;
 	struct apple_rtkit *rtk;
 	u32 control;
-	int ret, n;
+	int ret;
 
 	ret = dcpext_check_power(dcp);
 	if (ret) {
@@ -2288,9 +2319,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 		       dcp->coproc_reg + DCP_V14_CPU_CONTROL);
 		dev_info(dev, "dcpext CPU started\n");
 	}
-	ret = apple_rtkit_wake(rtk);
-	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
-		ret = apple_rtkit_boot(rtk);
+	ret = dcp_v14_rtkit_start(dev, rtk, "dcpext");
 	if (ret) {
 		dev_err(dev, "dcpext RTKit did not wake: %d\n", ret);
 		return ret;
@@ -2390,6 +2419,11 @@ int iomfb_v14_7_external_open(struct apple_dcp *dcp)
 		v14->opened = true;
 	} else {
 		v14->failed = true;
+		/*
+		 * A refused open (-EPROTO) leaves the link running: nothing pumps
+		 * a failed session, so stop it queueing events.
+		 */
+		dcp_v14_link_fail(&v14->link);
 		dcp_v14_external_stopped(v14);
 	}
 	mutex_unlock(&v14->lock);
@@ -2413,7 +2447,7 @@ int iomfb_v14_7_bind(struct apple_dcp *dcp)
 	struct apple_rtkit *rtk;
 	u32 control, status;
 	struct clk *clk;
-	int ret, n;
+	int ret;
 
 	/* Only an internal panel binds here, and it always has a board. */
 	if (!v14 || WARN_ON_ONCE(!v14->board))
@@ -2467,9 +2501,7 @@ int iomfb_v14_7_bind(struct apple_dcp *dcp)
 	dcp->rtk = rtk;
 	dcp_v14_panel_session = true;
 
-	ret = apple_rtkit_wake(rtk);
-	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
-		ret = apple_rtkit_boot(rtk);
+	ret = dcp_v14_rtkit_start(dev, rtk, "DCP");
 	if (ret) {
 		v14->failed = true;
 		return dev_err_probe(dev, ret,
@@ -2719,6 +2751,8 @@ fail:
 	dev_err(dcp->dev,
 		"%s display not started: %s failed: %d; the boot framebuffer stays (reboot to retry)\n",
 		v14->board->name, step, ret);
+	/* Nothing pumps a failed session: stop the link queueing events. */
+	dcp_v14_link_fail(&v14->link);
 	return ret;
 }
 
@@ -2907,8 +2941,11 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 	 * refuses it, which ends nothing. Link failures stop the session in
 	 * dcp_v14_call() either way.
 	 */
-	if (ret && !v14->external)
+	if (ret && !v14->external) {
 		v14->failed = true;
+		/* Nothing pumps a failed session: stop the link queueing events. */
+		dcp_v14_link_fail(&v14->link);
+	}
 
 	kfree(swap);
 	return ret;

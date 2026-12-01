@@ -62,6 +62,11 @@ struct apple_soc_edac_irq {
 	unsigned int backoff_ms;
 	unsigned long armed_jiffies;
 	struct delayed_work rearm;
+	/* The DT lists this source as latched by a wake from system sleep. */
+	bool wake_latched;
+	/* Since the last wake, until the line is found to have cleared. */
+	bool wake_window;
+	unsigned int wake_events;
 };
 
 struct apple_soc_edac {
@@ -82,6 +87,7 @@ bool apple_soc_edac_t6041_status(struct apple_soc_edac_irq *irq_data,
 bool apple_soc_edac_ni_status(struct apple_soc_edac_irq *irq_data,
 			     bool *cleared);
 void apple_soc_edac_rearm(struct work_struct *work);
+void apple_soc_edac_open_wake_windows(struct apple_soc_edac *edac);
 irqreturn_t apple_soc_edac_irq_thread(int irq, void *data);
 extern const struct of_device_id apple_soc_edac_of_match[];
 #endif
