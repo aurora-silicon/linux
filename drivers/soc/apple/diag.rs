@@ -29,6 +29,7 @@ extern "C" {
         cold: bool,
         sepos13: bool,
         xart: bool,
+        sleep_only: bool,
     ) -> c_int;
     fn sep_diag_set_policy(
         trusted_keys: bool,
@@ -141,6 +142,7 @@ pub(crate) fn register(
     dev: &device::Device<device::Bound>,
     profile: &profile::PlatformProfile,
     xart_writable: bool,
+    sleep_only: bool,
     guard: Option<(u8, bool)>,
     policy: Policy,
 ) -> Result {
@@ -187,6 +189,7 @@ pub(crate) fn register(
             cold,
             sepos13,
             xart_writable,
+            sleep_only,
         )
     };
     kernel::error::to_result(ret)
