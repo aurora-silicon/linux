@@ -110,9 +110,17 @@ T6041_ITEMS = SOC_ITEMS + [
     "const MAX_POWER_MW",
     "const CHIP: ",
     "const CHIP_25G83: ",
+    "const CHIP_26B123: ",
     "const HW_DATA_WORDS: ",
     "const HW_DATA_WORDS_25G83: ",
-    "const POWER_CONFIG_WORDS",
+    "const POWER_CONFIG_WORDS: ",
+    "const POWER_CONFIG_WORDS_25G83: ",
+]
+
+V26B123_ITEMS = [
+    "pub(crate) struct Chip ",
+    "pub(crate) struct RelativeCalibration",
+    "pub(crate) struct AonSensor",
 ]
 
 J616C_ITEMS = [
@@ -226,7 +234,15 @@ fn main() {
     let (hw_g83, power_g83, region_g83) = build(t6041::CHIP_ID, &t6041::REGISTER_WINDOWS_25G83,
         &[], &t6041::PERF, &T6041_OPPS, &T6041_AUX, &t6041::CHIP_25G83, &t6041::REGION_C, 40);
     println!("T6041 25G83 initialization objects built");
-    assert_eq!(power_g83, power, "the register map changes only the hardware data");
+    // The power configuration keeps the 25G83 starting values of the performance limiter.
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let changed = (0..power.len() / 4).map(|i| 4 * i)
+        .filter(|&at| word(&power, at) != word(&power_g83, at)).collect::<Vec<_>>();
+    assert_eq!(changed, [0x0, 0x44, 0x9c], "25G83 power configuration: only the limiter start");
+    assert_eq!([word(&power, 0x0), word(&power, 0x44), word(&power, 0x9c)], [1, 0xc, 0x43a9_0000],
+               "25F84 limiter state");
+    assert_eq!([word(&power_g83, 0x0), word(&power_g83, 0x44), word(&power_g83, 0x9c)], [0, 1, 0],
+               "25G83 limiter start");
     assert_eq!(region_g83, region, "the register map changes only the hardware data");
     let map = 0x640..0x640 + REGISTER_MAP_SLOTS * core::mem::size_of::<RegisterMapEntry>();
     let outside = |a: &[u8], b: &[u8]| a.iter().zip(b).enumerate()
@@ -255,6 +271,17 @@ fn main() {
     println!("T6041 25G83 32-core objects match the J616C's");
     std::fs::write(format!("{}/t6041-25g83-32-hwdata.bin", out), &hw32).unwrap();
     std::fs::write(format!("{}/t6041-25g83-32-power-config.bin", out), &power32).unwrap();
+    // Both T6041 configurations the 26B123 build admits carry its values: four clusters' and
+    // the SoC's AON rows, and the calibration of the 40-core part only.
+    for chip in [&t6041::CHIP, &t6041_25g83::CHIP] {
+        let soc = chip.v26b123.expect("26B123 values");
+        assert_eq!(soc.clusters, 4);
+        let keys: Vec<[u8; 4]> = soc.aon_sensors.iter().map(|sensor| sensor.key).collect();
+        assert_eq!(keys, [*b"g0TR", *b"g1TR", *b"g2TR", *b"g3TR", *b"r0TR"]);
+        let relative = soc.relative.as_ref().expect("40-core calibration");
+        assert_eq!((relative.cores, relative.a[10], relative.b[10]), (40, 0x42c8_0000, 0x42c8_0000));
+    }
+    println!("T6041 26B123 values present");
 }
 """
 
@@ -272,6 +299,8 @@ def program():
     common = (DRIVER / "hw/t604x.rs").read_text().replace("use crate::g17::fw::initdata::RegisterWindow;", "use super::RegisterWindow;")
     code.append("mod t604x {\n%s\n}\n" % common)
     code.append("pub mod v25g83 {\n%s\n}\n" % v25g83)
+    v26b123 = (DRIVER / "g17/fw/initdata/v26b123.rs").read_text()
+    code.append("pub mod v26b123 {\n%s\n}\n" % "\n".join(item(v26b123, i) for i in V26B123_ITEMS))
     j616c = (DRIVER / "hw/t6041_25g83.rs").read_text()
     for name, source, items in (("t6041", t6041, T6041_ITEMS), ("t6041_25g83", j616c, J616C_ITEMS)):
         body = "\n".join(item(source, i) for i in items)

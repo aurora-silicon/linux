@@ -57,6 +57,10 @@
 	brcm,board-type = "apple,shikoku";
 };
 
+&port00 {
+	supports-clkreq;
+};
+
 &fpwm1 {
 	status = "okay";
 };
@@ -112,6 +116,9 @@
 &mesa {
 	status = "okay";
 	enable-gpios = <&pinctrl_ap 108 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 104 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <104 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/*
@@ -159,24 +166,40 @@
 	};
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &sep {
 	status = "okay";
+};
+
+&sleep {
+	status = "okay";
+};
+
+/*
+ * The J313 ADT does not describe fabric or display-scanout DCS floors. Visual
+ * testing on the internal 2560x1600@60Hz panel showed fabric=1 with DCS
+ * p-states 6, 5, and 4 keeps scanout clean while DCS p-state 3 starves and
+ * latches disp0 blank.
+ */
+&pmgr_misc {
+	apple,fabric-min-pstate = <1>;
+	apple,dcs-min-pstate = <4>;
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 11 12 21 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/* The port controllers' system power state: S3 before a firmware-driven sleep, S0 after it */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
 };
 
 &aop_audio {

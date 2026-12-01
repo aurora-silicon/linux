@@ -247,6 +247,10 @@ static int tb_enable_clx(struct tb_switch *sw)
 	if (tb_switch_depth(sw) != 1)
 		return 0;
 
+	/* Bi-directional HiFi (non-USB4 routers, see tb_enable_tmu()) does not support CL states. */
+	if ((sw->tb->nhi->quirks & QUIRK_TMU_HIFI_BI) && !tb_switch_is_usb4(sw))
+		return 0;
+
 	/*
 	 * If we are re-enabling then check if there is an active DMA
 	 * tunnel and in that case bail out.
@@ -363,6 +367,21 @@ static int tb_enable_tmu(struct tb_switch *sw)
 {
 	int ret;
 
+	/*
+	 * Not for USB4 routers: a host router whose firmware runs its TMU applies a mode only
+	 * on the enhanced uni-directional path below, and a dock's DP OUT has no clock without it.
+	 */
+	if ((sw->tb->nhi->quirks & QUIRK_TMU_HIFI_BI) && tb_route(sw) &&
+	    !tb_switch_is_usb4(sw)) {
+		ret = tb_switch_clx_disable(sw);
+		if (ret < 0)
+			return ret;
+		ret = tb_switch_tmu_configure(sw, TB_SWITCH_TMU_MODE_HIFI_BI);
+		if (ret)
+			return ret;
+		goto reenable;
+	}
+
 	/* The host router's firmware runs its TMU on these hosts. */
 	if (!tb_route(sw) && tb_switch_tmu_host_managed(sw))
 		return 0;
@@ -409,6 +428,7 @@ static int tb_enable_tmu(struct tb_switch *sw)
 	if (tb_switch_tmu_is_enabled(sw))
 		return 0;
 
+reenable:
 	ret = tb_switch_tmu_disable(sw);
 	if (ret)
 		return ret;
@@ -3641,6 +3661,12 @@ static void tb_handle_dp_bandwidth_request(struct work_struct *work)
 		goto unlock;
 	}
 
+	if (ev->port > sw->config.max_port_number) {
+		tb_warn(tb, "bandwidth request from non-existent adapter %llx:%u\n",
+			ev->route, ev->port);
+		goto put_sw;
+	}
+
 	in = &sw->ports[ev->port];
 	if (!tb_port_is_dpin(in)) {
 		tb_port_warn(in, "bandwidth request to non-DP IN adapter\n");
@@ -3853,6 +3879,14 @@ static void tb_stop(struct tb *tb)
 	/* tunnels are only present after everything has been initialized */
 	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
 		/*
+		 * Tell the host glue a DP tunnel is going away before its
+		 * adapters or domain stop, even while DPRX activation is still
+		 * in progress: tb_tunnel_dp() already announced it on
+		 * -EINPROGRESS.
+		 */
+		if (tb_tunnel_is_dp(tunnel))
+			tb_dp_tunnel_notify(tunnel, false);
+		/*
 		 * DMA tunnels and DP tunnels which are not yet active require
 		 * the driver to be functional so we tear them down.
 		 * Other protocol tunnels can be left intact.
@@ -3861,10 +3895,8 @@ static void tb_stop(struct tb *tb)
 		    (tb_tunnel_is_dp(tunnel) && !tb_tunnel_is_active(tunnel)))
 			tb_tunnel_deactivate(tunnel);
 		/* the host side of a DP tunnel goes away with us */
-		else if (tb_tunnel_is_dp(tunnel)) {
-			tb_dp_tunnel_notify(tunnel, false);
+		else if (tb_tunnel_is_dp(tunnel))
 			tb_dp_tunnel_deactivate_host(tunnel);
-		}
 		tb_tunnel_put(tunnel);
 	}
 	/*
@@ -4560,5 +4592,24 @@ void tb_test_cm_stop(struct tb *tb)
 		tb_domain_put(tb);
 	if (cancel_work_sync(&tcm->dp_relink_run))
 		tb_domain_put(tb);
+}
+
+/* Handle a DP bandwidth notification from @port of the router at @route, with no retry. */
+void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_hotplug_event *ev;
+
+	ev = kmalloc_obj(*ev);
+	if (!ev)
+		return;
+
+	tcm->hotplug_active = true;
+	ev->tb = tb;
+	ev->route = route;
+	ev->port = port;
+	ev->retry = TB_BW_ALLOC_RETRIES;
+	INIT_DELAYED_WORK(&ev->work, tb_handle_dp_bandwidth_request);
+	tb_handle_dp_bandwidth_request(&ev->work.work);
 }
 #endif

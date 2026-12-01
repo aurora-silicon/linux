@@ -792,6 +792,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "ane_sys";
+		apple,no-auto-pm;
 	};
 
 	ps_apcie_gp: power-controller@440 {
@@ -1119,7 +1120,6 @@
 		power-domains = <&ps_venc_me0>;
 	};
 
-	/* These states serve only the ANE. */
 	ps_ane_mpm: power-controller@c000 {
 		compatible = "apple,t8122-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xc000 4>;
@@ -1135,6 +1135,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "ane_cpu";
+		apple,no-auto-pm;
 		power-domains = <&ps_ane_sys>;
 	};
 

@@ -16,10 +16,7 @@ pub(crate) mod storage;
 
 use kernel::prelude::*;
 
-use super::kick::{
-    KickTimestamp, McacheClass, McacheRange, McacheTable, RegisterArray, RegisterArrayBinding,
-    RegisterWrite, WriteRange, MCACHE_INLINE_RANGES,
-};
+use super::kick::{KickTimestamp, RegisterArray, RegisterArrayBinding, RegisterWrite};
 use super::queue::CommandTag;
 use super::{
     clear, offset_va, sampler_max, stamp_value, timestamp_end_va, work_key, ObjectIds, UNK_0A599,
@@ -28,13 +25,8 @@ use super::{
 
 /// Size of a tiling descriptor.
 pub(crate) const TA_DESCRIPTOR_SIZE: usize = 0x9c0;
-/// Size of a [`FragmentSlot`]: the descriptor and its MCache spill table.
+/// Size of a [`FragmentSlot`], the stride of fragment descriptors.
 pub(crate) const FRAGMENT_SLOT_SIZE: usize = 0x2380;
-/// Write ranges of one fragment pass: its attachments and the auxiliary
-/// framebuffer.
-pub(crate) const MCACHE_RANGES_MAX: usize = 17;
-/// Size of the auxiliary framebuffer of a pass.
-pub(crate) const AUX_FB_SIZE: u64 = 0x8000;
 
 /// QoS class of tiling kicks.
 pub(crate) const TA_QOS_CLASS: u8 = 0x0c;
@@ -388,8 +380,9 @@ pub(crate) struct RenderArgs<'a> {
     pub(crate) resources: &'a RenderResources,
     /// Submission ordinal of the render queue pair, from zero.
     pub(crate) ordinal: u64,
-    /// No earlier render of the queue pair is in flight at submit.
-    pub(crate) pair_idle: bool,
+    /// Whether the tiling descriptor requests a firmware tiling-completion
+    /// notification ([`TaDescriptor::first_kick`]).
+    pub(crate) ta_notify: bool,
     /// Tiling stage.
     pub(crate) ta: RenderStage,
     /// Fragment stage.
@@ -398,6 +391,9 @@ pub(crate) struct RenderArgs<'a> {
     pub(crate) programs: RegisterPrograms,
     /// Device/build policy for registers 0x1c890 and 0x1c918 in V25G83-format arrays.
     pub(crate) ta_mode_1: bool,
+    /// Clusters of the GPU: above two, clustered tiling takes the segment words of
+    /// `fw::m5::target::cluster_control` instead of the two-cluster capture.
+    pub(crate) clusters: u32,
     /// Deflake-buffer layout of the GPU.
     pub(crate) deflake: Deflake,
 }
@@ -697,6 +693,13 @@ const T6041_TA_MODE_1: u64 = 1;
 /// Pages the tiler keeps out of a partial render's segments: without them the pages a pass
 /// returns shrink to none and the tiler can't advance. Fifteen blocks, macOS's minimum heap.
 const MIN_FREE_TVB_PAGES: u64 = 0x3c;
+/// Free parameter-buffer pages (`0x1c9a8`) of a clustered V25G83 pass: `28 + 16 x clusters`
+/// (`0x3c` for two clusters on M4 Pro, `0x5c` for four clusters on M4 Max as macOS 26.6.2
+/// writes it, four pages less than M5's `32 + 16 x clusters`).
+const fn v25g83_clustered_free_pages(clusters: u32) -> u64 {
+    0x1c + 0x10 * clusters as u64
+}
+const _: () = assert!(v25g83_clustered_free_pages(2) == MIN_FREE_TVB_PAGES);
 
 /// The 25G83 tiling array: the A18 Pro's without 0x1748 and 0x1740 (and 0x17d9 unless the stage
 /// has SCS), with the tiler parameter sub-buffer registers and 0x10131 = 0x88, in the order the
@@ -748,10 +751,20 @@ fn ta_registers_25g83(
     push(find(0x1c880, 0)?);
     push(RegisterWrite::new(0x1c948, gtp(4)?));
     push(RegisterWrite::new(0x1c888, gtp(5)?));
-    let (segment_control, segment_index) = if args.ta_mode_1 {
-        (T6041_TA_MODE_1, 0)
-    } else {
-        (VDM_SEGMENT_CONTROL, VDM_SEGMENT_INDEX)
+    let multi = (!args.ta_mode_1 && args.clusters > 2)
+        .then(|| {
+            super::m5::target::cluster_control(
+                args.clusters,
+                v25g83_clustered_free_pages(args.clusters),
+            )
+        })
+        .flatten();
+    let (segment_control, segment_index, free_pages) = match (args.ta_mode_1, multi) {
+        (true, _) => (T6041_TA_MODE_1, 0, MIN_FREE_TVB_PAGES),
+        // Above two clusters (four-cluster M4 Max: 0x280540 / 4 / 0x5c): segment words from
+        // cluster_control() with the V25G83 free-page count (28 + 16 x clusters).
+        (false, Some([control, index, pages])) => (control, index, pages),
+        (false, None) => (VDM_SEGMENT_CONTROL, VDM_SEGMENT_INDEX, MIN_FREE_TVB_PAGES),
     };
     push(RegisterWrite::new(0x1c890, segment_control));
     push(RegisterWrite::new(0x1c918, segment_index));
@@ -761,7 +774,7 @@ fn ta_registers_25g83(
     push(RegisterWrite::new(0x1c9e0, gtp2));
     push(RegisterWrite::new(0x16c41, gtp6));
     push(RegisterWrite::new(0x1ca40, gtp6));
-    push(RegisterWrite::new(0x1c9a8, MIN_FREE_TVB_PAGES));
+    push(RegisterWrite::new(0x1c9a8, free_pages));
     push(RegisterWrite::new(0x1c920, gtp(7)?));
     for reg in [0x10151, 0x1c199, 0x1c1a1, 0x1c1a9, 0x1c1b1, 0x1c1b9, 0x1c8f8, 0x1c0b1, 0x1c850] {
         push(find(reg, 0)?);
@@ -1183,11 +1196,24 @@ pub(crate) struct TaDescriptor {
     /// QID of the tiling queue.
     pub(crate) qid: u32,
     pub(crate) unk_8be: u32,
-    /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the
-    /// same position. Set on every kick, the firmware also notifies the host of each pass's
-    /// tiling completion, which no retirement needs. On 25G83 a render submitted to an idle
-    /// pair keeps it set: without the notification such a render completes later (render d1
-    /// +12%, two clients at depth 1 +18-24%), while queued renders gain 5-7% without it.
+    /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the same
+    /// position. When set on a subsequent kick, the firmware also notifies the host when that
+    /// pass's tiling stage completes. That is a retirement policy, not a descriptor layout, so
+    /// every firmware build that uses [`TaDescriptor::write`] (25G83, 25F84, 26B123, and 26A428;
+    /// M5 uses `write_m5_commands` and is unaffected) follows [`RenderArgs::ta_notify`]
+    /// (`crate::g17::queue::render::ta_notify`).
+    ///
+    /// Setting it on every kick eliminated multi-pass poll stalls past the 32-render in-flight
+    /// window (J616C HZ=250 100-pass 8.8 -> 1.6 ms; M4 Pro HZ=1000 32-200 passes -36 to -39%;
+    /// A18 Pro 26A428 HZ=1000 32-200 passes -13 to -24%), at the cost of extra firmware IRQs on
+    /// single-pass streams (M4 Pro +4-8%, A18 Pro +6-9% at d4-d64) and small multi-pass frames
+    /// (A18 Pro 16-pass mean +10.8%, p99 0.495 -> 1.378 ms, IRQs 14x). Setting it on an idle
+    /// pair keeps depth-1 latency (M4 Pro d1 +12% without it), while deep multi-pass batches
+    /// request strided notifications once the active ring is at least half full plus on the kick
+    /// that fills the window (J616C HZ=1000: 16-pass unchanged at 0.099 -> 0.096 ms and 1.00x
+    /// firmware IRQs, 24-200 passes -22% to -72%, render.light d16 +0.1%, d32 +0.5%). The render
+    /// kick entry's event mask ([`RENDER_KICK_EVENT_MASK`]) is no substitute: it lists events
+    /// the kick waits on ([`super::m5::compute::kick_event_mask`]), not one its completion raises.
     pub(crate) first_kick: u32,
     /// Completion value of the tiling kick (see
     /// [`KickTimestamp::completion_value`]).
@@ -1288,16 +1314,13 @@ impl TaDescriptor {
         self.sampler_count = pass.sampler_count;
         self.sampler_max = sampler_max;
         // Asks the firmware to grow the heap. macOS keeps that for memoryless passes, which can't
-        // partial-render, and Honeykrisp has none. 26A428 keeps it: untested there.
+        // partial-render, and Borealis has none. 26A428 keeps it: untested there.
         self.unk_892 = u32::from(args.programs != RegisterPrograms::V25G83);
         self.stamp_va = args.ta.stamp_va;
         self.aux_stamp_va = args.ta.aux_stamp_va;
         self.stamp_value_2 = stamp_value;
         self.qid = args.ta.qid.into();
-        self.first_kick = match args.programs == RegisterPrograms::V25G83 {
-            true => u32::from(args.ordinal == 0 || args.pair_idle),
-            false => u32::from(args.ordinal == 0),
-        };
+        self.first_kick = u32::from(args.ta_notify);
         self.current_id = resources.ta_ids.current.into();
         self.ordinal = args.ordinal as u32;
         self.timestamp_start_va = resources.timestamp_va;
@@ -1556,24 +1579,23 @@ impl FragmentDescriptor {
     }
 }
 
-/// A fragment descriptor followed by room for an MCache table that does not
-/// fit its first register array.
+/// A fragment descriptor in its slot.
+///
+/// Fragment kicks name no MCache table, so nothing follows the descriptor;
+/// the slot keeps the room an MCache table of more than
+/// [`super::kick::MCACHE_INLINE_RANGES`] ranges once took, leaving the slot
+/// stride unchanged.
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct FragmentSlot {
     /// The descriptor.
     pub(crate) descriptor: FragmentDescriptor,
-    /// MCache table of more than [`MCACHE_INLINE_RANGES`] ranges.
-    pub(crate) mcache: [McacheRange; MCACHE_RANGES_MAX],
-    pub(crate) pad_2350: [u8; 0x30],
+    pub(crate) pad: [u8; FRAGMENT_SLOT_SIZE - size_of::<FragmentDescriptor>()],
 }
 
 static_assert!(size_of::<FragmentSlot>() == FRAGMENT_SLOT_SIZE);
 
 impl FragmentSlot {
-    const INLINE_MCACHE_OFFSET: u64 =
-        FragmentDescriptor::array_offset(0) + core::mem::offset_of!(RegisterArray, mcache) as u64;
-    const SPILL_MCACHE_OFFSET: u64 = core::mem::offset_of!(Self, mcache) as u64;
     const UNK_2110: u32 = u32::MAX;
     const UNK_2124: [u32; 2] = [1, 1];
     const UNK_21CC: u8 = 0x53;
@@ -1584,11 +1606,8 @@ impl FragmentSlot {
     const UNK_1FAC_BASE: u64 = 0x300;
     const UNK_1FAC_TIB_SHIFT: u32 = 33;
 
-    /// Writes the complete descriptor except the completion link and the
-    /// MCache table.
-    ///
-    /// The spill table is left as it is: a kick entry names it only after
-    /// [`Self::set_mcache`] rewrote it, so stale bytes there are never read.
+    /// Writes the complete descriptor except the completion link. The padding
+    /// after it is never read.
     pub(crate) fn write(&mut self, args: &RenderArgs<'_>) -> Result {
         let pass = args.pass;
         let resources = args.resources;
@@ -1692,46 +1711,6 @@ impl FragmentSlot {
         self.descriptor.pass_seq = pass_seq;
         self.descriptor.completion = fragment.completion_value(pass_seq);
     }
-
-    /// Writes the MCache table of the pass: the auxiliary framebuffer at
-    /// `aux_fb_va`, then `attachments`, translated in UAT context `context`.
-    /// `slot_va` is the GPU address of this slot as seen by the pass's VM.
-    ///
-    /// Returns the table for the fragment kick entry, or `None` when the pass
-    /// has no attachments.
-    pub(crate) fn set_mcache(
-        &mut self,
-        slot_va: u64,
-        aux_fb_va: u64,
-        attachments: &[WriteRange],
-        context: u8,
-    ) -> Result<Option<McacheTable>> {
-        if attachments.is_empty() {
-            return Ok(None);
-        }
-        let count = attachments.len() + 1;
-        if count > MCACHE_RANGES_MAX {
-            return Err(EINVAL);
-        }
-        let (offset, ranges) = if count <= MCACHE_INLINE_RANGES {
-            (
-                Self::INLINE_MCACHE_OFFSET,
-                &mut self.descriptor.arrays[0].mcache[..count],
-            )
-        } else {
-            (Self::SPILL_MCACHE_OFFSET, &mut self.mcache[..count])
-        };
-        let table = McacheTable::new(offset_va(slot_va, offset)?, count)?;
-        let aux_fb = WriteRange {
-            va: aux_fb_va,
-            size: AUX_FB_SIZE,
-        };
-        ranges[0] = McacheRange::new(&aux_fb, McacheClass::AuxFramebuffer, context)?;
-        for (range, attachment) in ranges[1..].iter_mut().zip(attachments) {
-            *range = McacheRange::new(attachment, McacheClass::Attachment, context)?;
-        }
-        Ok(Some(table))
-    }
 }
 
 #[kunit_tests(asahi_g17_ta_mode)]
@@ -1753,43 +1732,69 @@ mod ta_mode_tests {
         }
     }
 
-    /// The variants of the builds T6041 admits: 25F84, then 25G83, which the 40- and the
-    /// 32-core configurations run with the same rules.
-    fn t6041_variants() -> [&'static Variant; 2] {
+    /// The variants of the builds T6041 admits: 25F84, 40-core 25G83, 32-core 25G83, and 26B123.
+    fn t6041_variants() -> [&'static Variant; 4] {
         let Firmware::Identified(builds) = crate::hw::t6041::CONFIG.firmware else {
             panic!("T6041 must identify its loaded firmware");
         };
-        assert_eq!(builds.len(), 3);
-        let (g83, g83_32) = (builds[1].variant, builds[2].variant);
-        assert_eq!(g83.ta_mode_1, g83_32.ta_mode_1);
-        assert_eq!(g83.compute, g83_32.compute);
-        assert_eq!(g83.programs, g83_32.programs);
-        [builds[0].variant, g83]
+        assert_eq!(builds.len(), 5);
+        for (full, cut) in [(1, 2), (3, 4)] {
+            let (full, cut) = (builds[full].variant, builds[cut].variant);
+            assert_eq!(full.compute, cut.compute);
+            assert_eq!(full.programs, cut.programs);
+        }
+        assert_eq!(builds[3].variant.ta_mode_1, builds[4].variant.ta_mode_1);
+        [
+            builds[0].variant,
+            builds[1].variant,
+            builds[2].variant,
+            builds[3].variant,
+        ]
     }
 
-    /// The TA mode of every admitted T6041 build.
+    /// The TA mode of the non-clustered T6041 builds (25F84, 40-core 25G83, and 26B123).
     fn t6041_ta_mode_1() -> bool {
-        let [f84, g83] = t6041_variants();
-        assert_eq!(f84.ta_mode_1, g83.ta_mode_1);
+        let [f84, g83_40, _, b123] = t6041_variants();
+        assert_eq!(f84.ta_mode_1, g83_40.ta_mode_1);
+        assert_eq!(f84.ta_mode_1, b123.ta_mode_1);
         f84.ta_mode_1
     }
 
     #[test]
     fn policy_is_local_to_the_admitted_t6041_builds() {
-        let [f84, g83] = t6041_variants();
+        let [f84, g83_40, g83_32, b123] = t6041_variants();
         let pro = selected(&crate::hw::t6040::CONFIG.firmware);
         assert_eq!(f84.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
         assert!(f84.split_firmware_area);
         // 25G83 keeps the M4 Pro's queue and compute rules on the M4 Max.
-        assert_eq!(g83.compute, pro.compute);
-        assert_eq!(g83.split_firmware_area, pro.split_firmware_area);
-        assert_eq!(g83.opening_record, pro.opening_record);
-        assert_eq!(g83.qid_floor, pro.qid_floor);
-        assert_eq!(g83.registration, pro.registration);
-        for max in [f84, g83] {
-            assert_eq!(max.programs, RegisterPrograms::V25G83);
-            assert!(max.ta_mode_1);
+        for g83 in [g83_40, g83_32] {
+            assert_eq!(g83.compute, pro.compute);
+            assert_eq!(g83.split_firmware_area, pro.split_firmware_area);
+            assert_eq!(g83.opening_record, pro.opening_record);
+            assert_eq!(g83.qid_floor, pro.qid_floor);
+            assert_eq!(g83.registration, pro.registration);
         }
+        // 26B123 runs 25F84's compute program with one firmware area.
+        assert_eq!(b123.compute, f84.compute);
+        assert!(!b123.split_firmware_area);
+        for max in [f84, g83_40, g83_32, b123] {
+            assert_eq!(max.programs, RegisterPrograms::V25G83);
+        }
+        // 25F84 and 40-core 25G83 keep TA mode 1; 32-core 25G83 tiles clustered with a heap that
+        // may fill the block table.
+        assert!(f84.ta_mode_1);
+        assert!(g83_40.ta_mode_1);
+        assert!(!g83_32.ta_mode_1);
+        assert_eq!(
+            g83_32.tvb_normal_blocks,
+            crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
+        );
+        assert_eq!(g83_40.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        assert_eq!(f84.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        assert_eq!(pro.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        // 26B123 keeps 25F84's TA mode 1 and heap maximum.
+        assert!(b123.ta_mode_1);
+        assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
         assert!(!V25F84.ta_mode_1);
         assert!(!V25G83.ta_mode_1);
@@ -1837,11 +1842,12 @@ mod ta_mode_tests {
             resources,
             ray_query: [ray; 2],
             ordinal: 0,
-            pair_idle: true,
+            ta_notify: true,
             ta: stage,
             fragment: stage,
             programs: RegisterPrograms::V25G83,
             ta_mode_1: false,
+            clusters: 2,
             deflake: Deflake::FOUR_CLUSTERS,
         }
     }
@@ -1887,6 +1893,38 @@ mod ta_mode_tests {
     }
 
     #[test]
+    fn four_clusters_take_the_four_cluster_segment_words() {
+        let (pass, resources) = fixture();
+        let geometry = Geometry::new(&pass).unwrap();
+        let words = PassWords::new(&pass).unwrap();
+        let find = |a: &[RegisterWrite], reg: u32| a.iter().find(|w| w.reg == reg).map(|w| w.value);
+        let mut args = args(&pass, &resources, false);
+        let (two, count) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(find(&two[..count], 0x1c890), Some(VDM_SEGMENT_CONTROL));
+        assert_eq!(find(&two[..count], 0x1c918), Some(VDM_SEGMENT_INDEX));
+        assert_eq!(find(&two[..count], 0x1c9a8), Some(MIN_FREE_TVB_PAGES));
+        args.clusters = 4;
+        let (four, count4) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(count4, count);
+        assert_eq!(find(&four[..count4], 0x1c890), Some(0x28_0540));
+        assert_eq!(find(&four[..count4], 0x1c918), Some(4));
+        assert_eq!(find(&four[..count4], 0x1c9a8), Some(0x5c));
+        args.clusters = 8;
+        let (eight, count8) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(count8, count);
+        assert_eq!(find(&eight[..count8], 0x1c890), Some(0x30_0640));
+        assert_eq!(find(&eight[..count8], 0x1c918), Some(4));
+        assert_eq!(find(&eight[..count8], 0x1c9a8), Some(0x9c));
+        // TA mode 1 is unaffected by the cluster count.
+        args.clusters = 4;
+        args.ta_mode_1 = true;
+        let (mode1, count1) = ta_registers_25g83(&args, &geometry, &words).unwrap();
+        assert_eq!(count1, count);
+        assert_eq!(find(&mode1[..count1], 0x1c890), Some(T6041_TA_MODE_1));
+        assert_eq!(find(&mode1[..count1], 0x1c9a8), Some(MIN_FREE_TVB_PAGES));
+    }
+
+    #[test]
     fn mode_does_not_change_fragment_or_g17p_arrays() {
         let (pass, resources) = fixture();
         let geometry = Geometry::new(&pass).unwrap();
@@ -1909,6 +1947,35 @@ mod ta_mode_tests {
             for (old, new) in before.iter().zip(&after) {
                 assert_eq!((old.reg, old.value), (new.reg, new.value));
                 assert_ne!({ new.reg }, 0x1c890);
+            }
+        }
+    }
+
+    #[test]
+    fn ta_descriptor_first_kick_follows_ta_notify_across_all_programs() {
+        let (pass, resources) = fixture();
+        let mut desc = KBox::<TaDescriptor>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: `TaDescriptor` implements `Zeroable` and is rewritten by `write()`.
+        unsafe {
+            core::ptr::write_bytes(desc.as_mut_ptr(), 0, 1);
+        }
+        // SAFETY: The descriptor was zero-initialized above.
+        let mut desc = unsafe { desc.assume_init() };
+        for programs in [RegisterPrograms::V25G83, RegisterPrograms::G17P] {
+            for (ordinal, ta_notify) in [(0, true), (1, false), (16, true), (31, false), (31, true)]
+            {
+                let mut args = args(&pass, &resources, false);
+                args.programs = programs;
+                args.ordinal = ordinal;
+                args.ta_notify = ta_notify;
+                desc.write(&args).unwrap();
+                assert_eq!({ desc.first_kick }, u32::from(ta_notify));
+                let expected_93e = if ordinal == 0 {
+                    TaDescriptor::UNK_93E_FIRST_KICK
+                } else {
+                    [0, 0]
+                };
+                assert_eq!({ desc.unk_93e }, expected_93e);
             }
         }
     }

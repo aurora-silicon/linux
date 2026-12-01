@@ -52,8 +52,14 @@ them; the mapping to the machine's axes is not established yet. A raw read
 before the first sample returns ``ENODATA``.
 
 Both devices have a buffer that takes X, Y and Z together, with an optional
-timestamp taken when the report arrives. The reports stop when the system
-goes to sleep and start again, with the calibration resent, when it wakes.
+timestamp taken when the report arrives. Reports stay off while nobody reads
+them: enabling the buffer starts them and disabling it stops them, while direct
+sysfs reads start them on demand and stop them again once reads go quiet. A
+failed direct-read start backs off for the same idle window so polling clients
+cannot hammer a failing service. The calibration packets are sent once at probe
+and conservatively again after firmware suspend, hibernation or restore, rather
+than on every start or s2idle resume. Around system sleep any active stream is
+stopped and restored on wake only if a buffer is still enabled.
 
 If both devices bind but every raw read returns ``ENODATA``, check the AOP
 core's ``nCal`` boot argument for the SoC. The T6040 firmware accepts the
@@ -89,13 +95,15 @@ holds, and keeps refreshing it until the client is closed. The driver
 therefore paces itself: ``sampling_frequency`` (default 50 Hz, 1 to 200 Hz)
 sets how often it polls the buffer, and the client is open only while samples
 are consumed. Enabling the buffer opens the client and disabling it closes it
-with command 26 after writing a zero interval. A direct read without an
-enabled buffer opens the client, waits up to 500 ms for the first sample and
-closes it again. After the AOP starts the fusion engine, the service publishes
-the exact identity quaternion until the filter has its first estimate (about
-140 ms on the M4 Pro); the driver does not report those placeholders. Around system sleep an open client is closed and reopened
-after resume. A failed or timed-out close retains the DMA mapping because the
-firmware may still hold its address. This fused stream needs no separate
+with command 26 after writing a zero interval. A direct read without an enabled
+buffer opens the client and waits up to 500 ms for the first sample. Later reads
+reuse the client, which closes after two seconds without reads unless the buffer
+takes it over. System sleep closes the client, and resume opens it only when the
+buffer remains enabled. After the AOP starts the fusion engine, the service
+publishes the exact identity quaternion until the filter has its first estimate
+(about 140 ms on the M4 Pro). The driver discards those placeholders. If
+a client open or close cannot be confirmed, the driver keeps the DMA mapping
+and refuses new starts on that binding. This fused stream needs no separate
 calibration blob.
 
 Board temperature
