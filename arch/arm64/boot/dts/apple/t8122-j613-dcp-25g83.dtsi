@@ -24,6 +24,11 @@
 	apple,pmp = <&pmp>;
 };
 
+/* Through full sleeps and wakes with the 26.6 firmware: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
+};
+
 &disp0_piodma {
 	status = "disabled";
 };
