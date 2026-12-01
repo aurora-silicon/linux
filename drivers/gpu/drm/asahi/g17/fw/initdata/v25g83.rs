@@ -424,6 +424,8 @@ pub(crate) struct Chip {
     pub(crate) power_config_words: Words,
     pub(crate) perf_a_replicate_lanes: bool,
     pub(crate) cs_perf_table: bool,
+    /// The SoC's values for the 26B123 graph; `None` where it does not run that build.
+    pub(crate) v26b123: Option<&'static super::v26b123::Chip>,
 }
 
 /// Offset of the per-chip leakage coefficients in the power configuration.
