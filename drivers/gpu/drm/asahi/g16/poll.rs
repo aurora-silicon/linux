@@ -261,7 +261,7 @@ impl Shared {
             } else {
                 HOUSEKEEPING_NS
             };
-            let housekeeping_due =
+            let mut housekeeping_due =
                 now.wrapping_sub(firmware.last_housekeeping_ns) >= housekeeping_interval;
             let was_evented = had_flights && self.evented.swap(false, Ordering::AcqRel);
             let recovery_pending = firmware.recovery_pending().unwrap_or(true);
@@ -324,6 +324,13 @@ impl Shared {
             if let Err(error) = pub_res {
                 firmware.fail_stop(error, done);
                 self.fail_stop(error);
+            }
+            if !had_flights && !firmware.engine.flights.is_empty() {
+                // On an idle-to-active transition, let the upcoming EP 0x20 completion (or the
+                // already-armed `resnap` hrtimer for long flights) drive deferred housekeeping
+                // after waking userspace instead of kicking an immediate `FAST_POLL_WORK` onto the
+                // submitter CPU that contends on `Shared::state` while the single flight runs.
+                housekeeping_due = false;
             }
             if !firmware.engine.flights.is_empty() || firmware.engine.chan_wait {
                 // If an EP 0x20 event retired an older flight while later flights remain active,
