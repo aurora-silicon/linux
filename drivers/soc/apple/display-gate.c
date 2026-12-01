@@ -53,19 +53,20 @@
  * option.
  *
  * On T6031 (M3 Max) the gate serves the same handoff, marked
- * apple,t6031-handoff. Its default is scoped to the J516C: there the native
- * display is on unless apple_t6031_display.enable=0; the other T6031 boards
- * need apple_t6031_display.enable=1. The T6031 GPU starts its firmware only
- * after this native display is up, so enable=0 (or a display that never
- * comes up) keeps the GPU off for that boot too: it is not a display-only
- * switch. The default changes no check of the
- * handoff or the PMP below. The PMP values must come from the boot loader, in
+ * apple,t6031-handoff, on every T6031 board whose boot loader marks it: the
+ * marker is what says the display can be taken over, not the board. There
+ * is no command-line switch: a boot loader that does not hand the display
+ * over (aura's chosen.asahi,t6031-dcp=0) leaves no marker, and the display
+ * stays on the boot framebuffer. The T6031 GPU starts its firmware only
+ * after this native display is up, so a display that is not handed over or
+ * never comes up keeps the GPU off for that boot too. The PMP values must
+ * come from the boot loader, in
  * /chosen/asahi,t6031-pmp; there is no fallback. Its PMP topology is
  * reused from the device tree, as on T8122. The T6031 display power
  * states nest the other way round (the DCP's DISP_FE under DISP_CPU under
  * DISP_SYS), and its PMP power states are in another PMGR block. On every
  * T6031 boot the gate also logs what the boot loader handed over, so that
- * a boot without the option already records what the next one needs.
+ * a boot whose handoff is refused still records what was missing.
  *
  * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) m1n1 hands
  * over the DCP that iBoot leaves running. It marks the DCP, the display
@@ -202,21 +203,6 @@ static const char gate_t6031_pmp_uuid[] __initconst = "07FF4C5B-CB2E-3DE6-95FF-3
  */
 static bool gate_requested __initdata = true;
 
-/*
- * apple_t6031_display.enable: -1 while it is not on the command line, else 0
- * or 1. Unset, the T6031 native display is on only on gate_t6031_board.
- */
-static int gate_t6031_switch __initdata = -1;
-static const char *gate_t6031_board __initdata = "apple,j516c";
-/* The resolved request, set by gate_run() on a T6031. */
-static bool gate_t6031_requested __initdata;
-
-/* Whether the T6031 native display is requested: an explicit 0 or 1 wins. */
-static bool __init gate_t6031_wanted(int sw, bool default_board)
-{
-	return sw < 0 ? default_board : sw;
-}
-
 /* One SoC's internal display handoff, as the gate checks and completes it */
 struct gate_soc {
 	const char *machine;		/* root compatible */
@@ -246,8 +232,7 @@ struct gate_soc {
 	bool records;			/* PTD bits are soc-device records (T8122) */
 	const char *fallback_board;	/* gets the fallback overlay without boot loader values */
 	const u8 *fallback_dtbo, *fallback_dtbo_end;
-	bool *requested;		/* the command line switch */
-	const char *opt_in;		/* set: off unless this is on the command line */
+	bool *requested;		/* the command line switch, or NULL: none */
 	/* The DCP's power state and its parents, nearest first, as PMP_PS_*. */
 	u8 ps_chain[3];
 	bool pmp_ps_any_pmgr;		/* PMP and PMS_SRAM are not beside the DCP's power state */
@@ -316,10 +301,9 @@ static const struct gate_soc gate_t8122 __initconst = {
 };
 
 /*
- * T6031 (M3 Max): the T6030 handoff at the T6031 addresses, on by default on
- * the J516C and off unless apple_t6031_display.enable=1 on the other boards;
- * apple_t6031_display.enable=0 keeps it, and with it the GPU, off everywhere.
- * The PMP values must come from the boot
+ * T6031 (M3 Max): the T6030 handoff at the T6031 addresses, on every board
+ * whose boot loader marks it, with no command-line switch. The PMP values
+ * must come from the boot
  * loader: there is no built-in fallback. The PMP image is T6031's own;
  * any other, the T6030 image included, is refused. The report driver checks
  * the image's SRAM layout before it starts the PMP. The internal display's
@@ -341,8 +325,6 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.reuse_pmp = true,
 	.pmp_compat = "apple,t6031-pmp-v2",
 	.ans_entry = "report@21",
-	.requested = &gate_t6031_requested,
-	.opt_in = "apple_t6031_display.enable=1",
 	.ps_chain = { PMP_PS_DISP_FE, PMP_PS_DISP_CPU, PMP_PS_DISP_SYS },
 	.pmp_ps_any_pmgr = true,
 	.describe = true,
@@ -461,21 +443,6 @@ static int __init gate_setup_t8122(char *arg)
 	return gate_setup(arg);
 }
 early_param("apple_t8122_display.enable", gate_setup_t8122);
-
-/*
- * Its own switch: the T6030 and T8122 options do not change it, nor it them.
- * A value kstrtobool() rejects sets nothing, so the board default stays.
- */
-static int __init gate_setup_t6031(char *arg)
-{
-	bool on;
-	int ret = kstrtobool(arg, &on);
-
-	if (!ret)
-		gate_t6031_switch = on;
-	return ret;
-}
-early_param("apple_t6031_display.enable", gate_setup_t6031);
 
 /* Returns the only node compatible with @compat, or NULL if there are none or several. */
 static struct device_node *__init gate_find_one(const char *compat)
@@ -2191,21 +2158,8 @@ static void __init gate_run(void)
 	if (gate_soc->describe)
 		gate_describe();
 
-	if (gate_soc == &gate_t6031) {
-		bool board = of_machine_is_compatible(gate_t6031_board);
-
-		gate_t6031_requested = gate_t6031_wanted(gate_t6031_switch, board);
-		if (gate_t6031_switch < 0 && board)
-			gate_info("native display on by default on %s; apple_t6031_display.enable=0 keeps the boot framebuffer\n",
-				  gate_t6031_board);
-	}
-
-	if (!*gate_soc->requested) {
-		if (gate_soc->opt_in && gate_t6031_switch < 0)
-			gate_info("native display not requested (%s is not on the command line), display stays on the boot framebuffer\n",
-				  gate_soc->opt_in);
-		else
-			gate_info("disabled on the command line, display stays on the boot framebuffer\n");
+	if (gate_soc->requested && !*gate_soc->requested) {
+		gate_info("disabled on the command line, display stays on the boot framebuffer\n");
 		if (gate_soc->dcpext)
 			gate_dcpext("the display gate is disabled");
 		return;
