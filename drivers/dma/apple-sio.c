@@ -209,6 +209,10 @@ struct sio_hw_data {
 	bool commit_stop;
 	/* At commit, stop in firmware and let the power domain stop the ASC. */
 	bool commit_no_cpu_down;
+	/* Order the commit stop ahead of suppliers such as PMP. */
+	bool commit_early;
+	/* Acknowledge OSLog counters so pending logs do not stall AP idle. */
+	bool oslog_echo;
 	/* DMA arrays owned by the driver, if not protocol 9's */
 	const struct sio_dma_arrays *arrays;
 	int (*check_boot_tables)(struct device *dev);
@@ -709,6 +713,8 @@ static const struct sio_hw_data sio_hw_generic = {
 static const struct sio_hw_data sio_hw_t6030 = {
 	.stop_at_commit = true,
 	.commit_no_cpu_down = true,
+	.commit_early = true,
+	.oslog_echo = true,
 	.fifo_threshold = 0x600,
 	.cfg_word4 = 0x800,
 	.clear_period_desc = true,
@@ -2570,6 +2576,8 @@ static int sio_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
 		goto rpm_put;
 	}
+	if (hw->oslog_echo)
+		apple_rtkit_set_oslog_echo(sio->rtk, true);
 	sio_init_tags(sio);
 
 	dma = &sio->dma;
@@ -2670,8 +2678,8 @@ rpm_put:
 								      base,
 								      false, sio_commit_stop, sio);
 	}
-	/* Stop SIO before its PMP supplier at sleep commit. */
-	if (sio->commit_registered)
+	/* Stop SIO before its PMP supplier at sleep commit when the profile requires it. */
+	if (sio->commit_registered && hw->commit_early)
 		apple_sleep_coproc_set_early(&pdev->dev);
 	/*
 	 * One stopped by the sleep's commit runs until then: a runtime suspend would let its domain

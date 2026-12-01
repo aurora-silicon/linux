@@ -815,9 +815,11 @@ def poweroff_replug(root):
     poweroff = apple_function(root, 'dcp_poweroff')
     assert poweroff, 'dcp_poweroff'
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
+    claim = apple_function(root, 'dcp_typec_claim')
+    assert claim and 'dcp->crtc_unplugs = dcp->typec_unplugs;' in claim
     iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
     modeset = block(iomfb, iomfb.index('int dcp_crtc_atomic_modeset('))
-    assert 'dcp->crtc_unplugs = dcp->typec_unplugs;' in modeset
+    assert 'dcp_typec_claim(dcp);' in modeset
 
     return r'''
 #include <assert.h>
@@ -878,7 +880,8 @@ static int dcp_backlight_dpms(struct apple_dcp *d, bool on)
 static void av_service_disconnect(struct apple_dcp *d)
 { (void)d; av_disconnects++; }
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec_output; }
-static void _dcp_poweroff(struct apple_dcp *d) { (void)d; poweroffs++; }
+static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
 static void reinit_completion(struct completion *c) { c->done = 0; }
 static bool dptx_service_available(struct dptx_port *p) { return p->available; }
 static int dptxport_set_hpd(void *service, bool on)

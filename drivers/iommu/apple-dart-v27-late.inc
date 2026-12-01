@@ -570,6 +570,9 @@ static int apple_dart_v27_cycle_flush(struct apple_dart *d)
 	u32 val;
 	int ret;
 
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_v27_cycle_flush, d);
+#endif
 	spin_lock_irqsave(&d->lock, flags);
 	writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
 	       d->regs + DART_T8110_TLB_CMD);
@@ -588,13 +591,30 @@ static int apple_dart_v27_cycle_flush(struct apple_dart *d)
 static int apple_dart_v27_cycle_release(struct apple_dart_v27_cycle *c)
 {
 	struct apple_dart *d = c->dart;
+	int ret;
 
 	scoped_guard(spinlock_irqsave, &d->lock)
 		WRITE_ONCE(d->commands_gated, false);
 	WRITE_ONCE(d->display_dark, false);
 	smp_mb();
 	WRITE_ONCE(d->display_tlb_stale, false);
-	return apple_dart_v27_cycle_flush(d);
+	ret = apple_dart_v27_cycle_flush(d);
+	if (ret) {
+		unsigned long flags;
+
+		/*
+		 * Flush failed: the TLB cannot be trusted, so keep the DART
+		 * dark and its commands gated.
+		 */
+		WRITE_ONCE(d->display_tlb_stale, true);
+		if (apple_dart_power_dark(d->dev, true)) {
+			spin_lock_irqsave(&d->managed_lock, flags);
+			WRITE_ONCE(d->display_dark, true);
+			spin_unlock_irqrestore(&d->managed_lock, flags);
+		}
+		apple_dart_quiesce_commands(d->dev);
+	}
+	return ret;
 }
 
 int apple_dart_v27_cycle_off(struct device *dev, struct device *owner,
@@ -623,7 +643,12 @@ int apple_dart_v27_cycle_off(struct device *dev, struct device *owner,
 		return -ENOMEM;
 	c->dart = d;
 	c->owner = owner;
-	apple_dart_power_dark(dev, true);
+	ret = apple_dart_power_dark(dev, true);
+	if (ret) {
+		dev_info(owner, "V27 DART cycle: %s dark entry failed: %d\n", dev_name(dev), ret);
+		kfree(c);
+		return ret;
+	}
 	apple_dart_quiesce_commands(dev);
 	/* Its masters stopped: nothing in flight, and no fault left behind. */
 	ret = read_poll_timeout_atomic(apple_dart_m5_idle, idle, idle != -EBUSY, 1,
@@ -632,6 +657,9 @@ int apple_dart_v27_cycle_off(struct device *dev, struct device *owner,
 	if (ret) {
 		dev_info(owner, "V27 DART cycle: %s not idle: %d\n", dev_name(dev), ret);
 		idle = apple_dart_v27_cycle_release(c);
+		if (idle)
+			dev_err(owner, "V27 DART cycle: %s rollback flush failed: %d\n",
+				dev_name(dev), idle);
 		kfree(c);
 		return idle ?: ret;
 	}
@@ -714,13 +742,9 @@ int apple_dart_v27_cycle_on(struct apple_dart_v27_cycle *c)
 		}
 	}
 	ret = apple_dart_v27_cycle_release(c);
-	if (ret) {
-		/* Not known to be clean: dark and gated again, as one that lost its state. */
+	if (ret)
 		dev_err(c->owner, "V27 DART cycle: %s flush once lit: %d\n", dev_name(d->dev),
 			ret);
-		apple_dart_power_dark(d->dev, true);
-		apple_dart_quiesce_commands(d->dev);
-	}
 out:
 	put_device(d->dev);
 	kfree(c);

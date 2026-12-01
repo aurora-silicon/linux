@@ -64,6 +64,10 @@ extern "C" {
     fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_g17_power_raise(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_power_auto_on(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
+    fn asahi_g16_register_pm_notify(
+        dev: *mut core::ffi::c_void,
+        post_suspend: unsafe extern "C" fn(*mut bindings::device),
+    ) -> core::ffi::c_int;
 }
 
 impl Firmware {
@@ -269,6 +273,16 @@ impl Shared {
         // The commit's G15S stop: the PMP's request goes in `.prepare`. The stop in `.prepare`
         // withdraws it itself, after the run bit, as macOS does.
         let early = quiet && stop == SleepStop::Commit;
+        if self.sleep_dark_held.load(Ordering::Acquire) {
+            // Still parked from a dark wake: firmware is stopped, SRAM is saved and
+            // `sleep_ps` holds the awake word. Keep GFX off without overwriting it.
+            // SAFETY: `dev` is the live GPU device.
+            let ret = unsafe { asahi_g17_power_lower(self.dev.as_raw().cast()) };
+            if ret != 0 {
+                dev_warn!(self.dev.as_ref(), "GPU domain slow to go off: {}\n", ret);
+            }
+            return Ok(());
+        }
         if self.sleeping.load(Ordering::Acquire) {
             // After a sleep refused past the stop, only the domain is left to lower.
             self.lower_domain();
@@ -409,11 +423,14 @@ impl Gpu {
         if !self.shared.sleeping.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: Reads a global flag word.
+        // SAFETY: Reads global flag words.
         let real = unsafe { bindings::pm_resume_via_firmware() };
+        // SAFETY: Reads global flag words.
+        let dark = unsafe { bindings::pm_dark_wake() };
         let stopped = self.shared.sleep_commit_finish();
         let held = self.cfg.sleep_stop == SleepStop::Prepare;
-        if stopped == Some(false) && !real {
+        let was_dark = self.shared.sleep_dark_held.load(Ordering::Acquire);
+        if stopped == Some(false) && !real && !was_dark {
             dev_info!(
                 self.shared.dev.as_ref(),
                 "sleep refused before the commit: GPU firmware never stopped\n"
@@ -426,12 +443,40 @@ impl Gpu {
             self.shared.poll_now();
             return;
         }
-        if !real && self.shared.sleep_hold() {
+        if dark && (real || was_dark) {
+            self.shared.sleep_dark_held.store(true, Ordering::Release);
+            dev_info!(
+                self.shared.dev.as_ref(),
+                "dark wake: GPU firmware stays stopped\n"
+            );
             return;
         }
-        let restore_sram = real
-            && (stopped == Some(true) || (stopped.is_none() && held))
+        self.shared.sleep_dark_held.store(false, Ordering::Release);
+        let woken = real || was_dark;
+        if !woken && self.shared.sleep_hold() {
+            return;
+        }
+        let restore_sram = woken
+            && (was_dark || stopped == Some(true) || (stopped.is_none() && held))
             && self.cfg.sleep_sram.is_some();
+        let _ = self.shared.sleep_up(held, restore_sram);
+    }
+
+    /// Runs at `PM_POST_SUSPEND` if a dark-wake re-entry failed before `.prepare` reached us.
+    fn sleep_dark_finish(&self) {
+        // SAFETY: Reads a global flag word.
+        if !self.shared.sleep_dark_held.load(Ordering::Acquire)
+            || unsafe { bindings::pm_dark_wake() }
+        {
+            return;
+        }
+        self.shared.sleep_dark_held.store(false, Ordering::Release);
+        let held = self.cfg.sleep_stop == SleepStop::Prepare;
+        let restore_sram = self.cfg.sleep_sram.is_some();
+        dev_info!(
+            self.shared.dev.as_ref(),
+            "dark wake over without a resume: restarting GPU firmware\n"
+        );
         let _ = self.shared.sleep_up(held, restore_sram);
     }
 }
@@ -477,6 +522,20 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });
+
+unsafe extern "C" fn sleep_post_suspend(dev: *mut bindings::device) {
+    // SAFETY: Called by the PM notifier while `dev` is bound.
+    if let Some(gpu) = unsafe { sleep_gpu(dev) } {
+        gpu.sleep_dark_finish();
+    }
+}
+
+pub(super) fn register_pm_notify(shared: &Shared) -> Result {
+    // SAFETY: `dev` is the live GPU device; devm unregisters on unbind.
+    kernel::error::to_result(unsafe {
+        asahi_g16_register_pm_notify(shared.dev.as_raw().cast(), sleep_post_suspend)
+    })
+}
 
 /// The G16 driver's sleep callbacks.
 pub(super) fn ops() -> &'static bindings::dev_pm_ops {

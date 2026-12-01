@@ -5425,7 +5425,14 @@ static void dcp_external_audio_init(struct apple_dcp *dcp)
 	disable_work(&dcp->external_audio_work);
 }
 
-static void _dcp_poweroff(struct apple_dcp *dcp)
+/*
+ * @pipe_unplugged: the firmware reported the unplug of the CRTC's display,
+ * and powered the pipe off with it (dcp_typec_fw_display()). On firmware with
+ * the IOMFB queue, the presents of the departing session end then, and the
+ * pipe is sent nothing unless another display is on it since
+ * (iomfb_end_unplugged_session_h17p()).
+ */
+static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 {
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
@@ -5449,10 +5456,12 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 		iomfb_v14_7_poweroff(dcp);
 		break;
 	case DCP_FIRMWARE_H17P:
-		iomfb_poweroff_h17p(dcp);
+		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp))
+			iomfb_poweroff_h17p(dcp);
 		break;
 	case DCP_FIRMWARE_V_27_0:
-		iomfb_poweroff_v27(dcp);
+		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp))
+			iomfb_poweroff_v27(dcp);
 		if (dcp->edr_hm)
 			dcp->edr_restart = true;
 		WRITE_ONCE(dcp->edr_ramping, false);
@@ -5512,7 +5521,7 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
 	} else if (!connected) {
 		if (poweroff_unplugged)
-			_dcp_poweroff(dcp);
+			_dcp_poweroff(dcp, false);
 		else if (dcp->connector)
 			disconnected_hpd_event(dcp->connector);
 	}
@@ -5730,8 +5739,7 @@ void dcp_poweron(struct platform_device *pdev)
 
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
-		scoped_guard(mutex, &dcp->hpd_mutex)
-			dcp->crtc_unplugs = dcp->typec_unplugs;
+		dcp_typec_claim(dcp);
 		wait_for_typec_hpd = READ_ONCE(dcp->typec_crtc_off) &&
 				    READ_ONCE(dcp->typec_cable_connected);
 		WRITE_ONCE(dcp->typec_crtc_off, false);
@@ -5850,6 +5858,113 @@ void dcp_external_recover(struct platform_device *pdev)
 		dcp_poweron(pdev);
 }
 
+#define DCP_TYPEC_FW_CONNECTED		BIT(0)
+#define DCP_TYPEC_FW_UNPLUGS(state)	((state) >> 1)
+
+/*
+ * How long the firmware may take to report the unplug of a display whose HPD
+ * low it was sent (dcp_dptx_disconnect_oob()), after the desktop, told of the
+ * unplug first, turned its CRTC off. Without the report by then, the CRTC
+ * powers the pipe off as for a display still there; the report, when it
+ * comes, still recovers a present the pipe swallowed.
+ */
+#define DCP_TYPEC_FW_UNPLUG_MS		500
+
+/*
+ * The firmware's report of the Type-C display, once the reports that are not
+ * a display change have been filtered out (dcpep_cb_hotplug()). It sends it
+ * after acting on the change: for an unplug, once it has powered the pipe
+ * off. Called on its receive path only, the one writer.
+ */
+void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected)
+{
+	u32 unplugs = DCP_TYPEC_FW_UNPLUGS(READ_ONCE(dcp->typec_fw_state)) + !connected;
+
+	WRITE_ONCE(dcp->typec_fw_state,
+		   unplugs << 1 | (connected ? DCP_TYPEC_FW_CONNECTED : 0));
+	wake_up_all(&dcp->typec_fw_wq);
+	if (!connected)
+		iomfb_watch_unplugged_present_h17p(dcp);
+}
+
+/*
+ * The CRTC claims the current Type-C display session: at its power-on
+ * (dcp_poweron()), and at a mode set that succeeds with the CRTC kept on
+ * (dcp_crtc_atomic_modeset()). Both the mux's and the firmware's unplugs are
+ * counted from here.
+ */
+void dcp_typec_claim(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->crtc_unplugs = dcp->typec_unplugs;
+	WRITE_ONCE(dcp->crtc_fw_unplugs, DCP_TYPEC_FW_UNPLUGS(READ_ONCE(dcp->typec_fw_state)));
+}
+
+/* The unplugs the firmware reported so far. */
+u32 dcp_typec_fw_unplugs(struct apple_dcp *dcp)
+{
+	return DCP_TYPEC_FW_UNPLUGS(READ_ONCE(dcp->typec_fw_state));
+}
+
+/*
+ * The display of the CRTC's session is gone, and its pipe with it, once both
+ * have happened since the CRTC claimed it (dcp_poweron()): the Type-C mux
+ * announced its unplug (dcp_dptx_disconnect_oob()), and the firmware reported
+ * an unplug. They come in either order: the USB4 port's teardown takes the
+ * display away before the mux announces it. An unplug of the previous
+ * display reported only after the claim would count for this session once
+ * this session's own mux unplug comes: its display is physically gone then,
+ * and its HPD low is sent or about to be; the pipe is sent nothing, and the
+ * framebuffers stay referenced until a later present completes.
+ */
+enum dcp_typec_fw_display dcp_typec_fw_display(struct apple_dcp *dcp)
+{
+	u32 state = READ_ONCE(dcp->typec_fw_state);
+
+	if (!dcp_is_typec_output(dcp) ||
+	    READ_ONCE(dcp->typec_unplugs) == READ_ONCE(dcp->crtc_unplugs) ||
+	    DCP_TYPEC_FW_UNPLUGS(state) == READ_ONCE(dcp->crtc_fw_unplugs))
+		return DCP_TYPEC_FW_SESSION;
+	return state & DCP_TYPEC_FW_CONNECTED ? DCP_TYPEC_FW_REPLACED :
+						DCP_TYPEC_FW_UNPLUGGED;
+}
+
+/*
+ * The CRTC of a display the Type-C mux announced unplugged turns off: the
+ * desktop heard of the unplug before the firmware was sent its HPD low. Wait
+ * for the firmware's report. True once it reported the unplug.
+ */
+static bool dcp_typec_fw_unplug_wait(struct apple_dcp *dcp)
+{
+	/* Only firmware with the IOMFB queue acts on it (_dcp_poweroff()). */
+	if (!iomfb_uses_queue(dcp))
+		return false;
+	return wait_event_timeout(dcp->typec_fw_wq,
+				  dcp_typec_fw_display(dcp) != DCP_TYPEC_FW_SESSION,
+				  msecs_to_jiffies(DCP_TYPEC_FW_UNPLUG_MS)) > 0;
+}
+
+/*
+ * A system sleep, with the display unplugged under a lit CRTC: its suspend
+ * cancelled the swap watchdog, and a present the pipe accepted would hold
+ * the queue's settle until it refuses the sleep. The mux announced the
+ * unplug at the sleep's start; the firmware's report may still be on its
+ * way, as at a CRTC's power-off.
+ */
+void dcp_typec_end_unplugged_for_sleep(struct apple_dcp *dcp)
+{
+	bool announced;
+
+	if (!dcp_is_typec_output(dcp))
+		return;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		announced = dcp->typec_unplugs != dcp->crtc_unplugs;
+	if (announced)
+		dcp_typec_fw_unplug_wait(dcp);
+	if (dcp_typec_fw_display(dcp) != DCP_TYPEC_FW_SESSION)
+		iomfb_end_unplugged_session_h17p(dcp);
+}
+
 void dcp_poweroff(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -5927,9 +6042,12 @@ void dcp_poweroff(struct platform_device *pdev)
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			display_gone = dcp->typec_unplugs != dcp->crtc_unplugs;
 		if (display_gone) {
+			bool pipe_unplugged = dcp_typec_fw_unplug_wait(dcp);
+
 			dev_dbg(dcp->dev,
-				"CRTC off after its display was unplugged: leaving the current connection alone\n");
-			_dcp_poweroff(dcp);
+				"CRTC off after its display was unplugged: leaving the current connection alone%s\n",
+				pipe_unplugged ? ", and the pipe the unplug powered off" : "");
+			_dcp_poweroff(dcp, pipe_unplugged);
 			return;
 		}
 	}
@@ -5951,7 +6069,7 @@ void dcp_poweroff(struct platform_device *pdev)
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 	}
 
-	_dcp_poweroff(dcp);
+	_dcp_poweroff(dcp, false);
 
 	if (dcp_is_typec_output(dcp)) {
 		ret = 0;
@@ -8993,6 +9111,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	init_completion(&dcp->s2r_dart_done);
 	init_completion(&dcp->s2r_hpd_done);
 	init_waitqueue_head(&dcp->channels_idle_wq);
+	init_waitqueue_head(&dcp->typec_fw_wq);
 	init_completion(&dcp->typec_iomfb_hpd_ready);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq,
 			  dcp_typec_reconnect_work);
@@ -10571,6 +10690,7 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	dcp_drain_for_sleep(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	iomfb_pause_presentation(dcp, true);
+	dcp_typec_end_unplugged_for_sleep(dcp);
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		iomfb_pause_presentation(dcp, false);
 		dcp_enable_typec_work(dcp);
@@ -11624,6 +11744,70 @@ static bool dcp_sleep_owned(struct apple_dcp *dcp)
 	       !dcp->external && apple_sleep_commit_stops_coprocs() && !apple_sleep_dry_run();
 }
 
+/* Interrupts off, one CPU, after the sleep's last refusal: the idle pair and receive off. */
+static int dcp_commit_stop(void *data)
+{
+	struct apple_dcp *dcp = data;
+	struct apple_rtkit *rtk = dcp->rtk ?: dcp_v26_rtkit(dcp);
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	unsigned int us;
+	int ret = -ENODEV;
+
+	if (!IS_ERR_OR_NULL(rtk)) {
+		ret = apple_rtkit_sleep_idle_polled(rtk, control, &us);
+		apple_rtkit_mailbox_recv_off(rtk);
+	}
+	/* Registered first, it clears its run bit itself, twice as the engine does. */
+	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+
+	return ret;
+}
+
+/*
+ * Any other internal DCP whose firmware a firmware-driven deep sleep's commit
+ * powers down for good, as the SoC's sleep data says
+ * (apple_sleep_display_no_restart(), the firmware-27 T8122 DCP for one): its
+ * suspend is the ordinary one, which leaves the firmware running, and the
+ * sleep engine idles and stops it after the sleep's last refusal
+ * (dcp_commit_stop()), in its first pass of coprocessor stops, before the
+ * wake is armed and macOS's off words drop, then powers the display down.
+ * A sleep refused before then resumes it as usual; one that got that far
+ * has stopped it, and it stays stopped until a reboot. If the stop can't be registered the
+ * firmware is left running and the engine refuses the sleep.
+ */
+static void dcp_commit_stop_arm(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) || dcp->external ||
+	    !apple_sleep_display_no_restart(dcp->dev) || !apple_sleep_commit_stops_coprocs() ||
+	    apple_sleep_dry_run())
+		return;
+	ret = apple_sleep_coproc_register_first(dcp->dev, dcp_commit_stop, dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "no stop registered for the sleep's commit (%d): the sleep is refused\n",
+			 ret);
+		return;
+	}
+	apple_sleep_coproc_set_ready(dcp->dev, true);
+	dcp->commit_stop_armed = true;
+}
+
+/* True when the sleep's commit stopped the firmware (dcp_commit_stop_arm()). */
+static bool dcp_commit_stop_disarm(struct apple_dcp *dcp)
+{
+	bool stopped;
+
+	if (!dcp->commit_stop_armed)
+		return false;
+	dcp->commit_stop_armed = false;
+	stopped = apple_sleep_coproc_stopped(dcp->dev);
+	apple_sleep_coproc_unregister(dcp->dev);
+
+	return stopped;
+}
+
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -11967,6 +12151,7 @@ static int dcp_platform_suspend(struct device *dev)
 	dcp_sleep_hold_phys(dcp);
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
+	dcp_commit_stop_arm(dcp);
 
 	return 0;
 }
@@ -11998,6 +12183,12 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_v27_sleep_resume(dcp);
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
+
+	if (dcp_commit_stop_disarm(dcp)) {
+		dev_warn(dev, "display coprocessor stopped by the sleep's commit; panel stays off until reboot\n");
+		WRITE_ONCE(dcp->quiescing, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+	}
 
 	if (dcp_v26_sleep_stopped(dcp))
 		return dcp_v26_sleep_resume(dcp);
@@ -12601,7 +12792,7 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 					goto err_unwind;
 				}
 			} else {
-				_dcp_poweroff(dcp);
+				_dcp_poweroff(dcp, false);
 			}
 			powered_off = true;
 			if (t6040) {

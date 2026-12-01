@@ -408,6 +408,108 @@ static unsigned int isp_dapf_mmio_windows(const struct isp_dapf_window *dapf,
 }
 
 /*
+ * Default DAPF control word for MMIO filter entries; broad non-MMIO ranges
+ * (such as the 0x0..0xa0000000 record on J516s) use a different control word.
+ */
+#define ISP_DART_DAPF_CTRL_MMIO		0x31
+
+/*
+ * Derive sorted, merged 16 KiB-aligned MMIO windows from a DART's
+ * apple,dapf-ranges (start/end pairs) and optional apple,dapf-ctrl words.
+ * Broad non-MMIO records are excluded. Returns the window count or -EINVAL.
+ */
+static int isp_dart_dapf_mmio_windows(const u64 *ranges, const u32 *ctrl,
+				      unsigned int num,
+				      struct isp_mmio_window *out)
+{
+	struct isp_dapf_window filtered[ISP_MAX_DT_DAPF];
+	unsigned int kept = 0;
+
+	if (!num || num > ISP_MAX_DT_DAPF)
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < num; i++) {
+		u64 start = ranges[2 * i];
+		u64 end = ranges[2 * i + 1];
+
+		if (end < start || end > U64_MAX - SZ_16K)
+			return -EINVAL;
+		if (ctrl ? ctrl[i] != ISP_DART_DAPF_CTRL_MMIO : start == 0)
+			continue;
+		filtered[kept].start = start;
+		filtered[kept].end = end;
+		kept++;
+	}
+
+	if (!kept)
+		return 0;
+
+	return isp_dapf_mmio_windows(filtered, kept, out);
+}
+
+/*
+ * Derive fw_mmio from the board's first ISP DART node when described in DT,
+ * so board-specific MMIO windows are never hardcoded per SoC compatible.
+ */
+static int apple_isp_of_dart_mmio(struct apple_isp *isp)
+{
+	struct device *dev = isp->dev;
+	struct apple_isp_hw *hw = &isp->hw_local;
+	struct device_node *dart __free(device_node) =
+		of_parse_phandle(dev->of_node, "iommus", 0);
+	struct isp_mmio_window *mmio;
+	u64 *ranges;
+	u32 *ctrl = NULL;
+	unsigned int num;
+	int n, nc, ret;
+
+	if (!hw->fw_mmio_from_dart_dapf || !dart ||
+	    !of_property_present(dart, "apple,dapf-ranges"))
+		return 0;
+
+	n = of_property_count_u64_elems(dart, "apple,dapf-ranges");
+	if (n <= 0 || (n % 2) || n / 2 > ISP_MAX_DT_DAPF)
+		return dev_err_probe(dev, -EINVAL,
+				     "ISP DART apple,dapf-ranges needs 1 to %d start and end pairs\n",
+				     ISP_MAX_DT_DAPF);
+	num = n / 2;
+
+	ranges = devm_kcalloc(dev, n, sizeof(*ranges), GFP_KERNEL);
+	mmio = devm_kcalloc(dev, num, sizeof(*mmio), GFP_KERNEL);
+	if (!ranges || !mmio)
+		return -ENOMEM;
+
+	ret = of_property_read_u64_array(dart, "apple,dapf-ranges", ranges, n);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read ISP DART apple,dapf-ranges\n");
+
+	if (of_property_present(dart, "apple,dapf-ctrl")) {
+		nc = of_property_count_u32_elems(dart, "apple,dapf-ctrl");
+		if (nc != num)
+			return dev_err_probe(dev, -EINVAL,
+					     "ISP DART apple,dapf-ctrl needs %u entries, got %d\n",
+					     num, nc);
+		ctrl = devm_kcalloc(dev, num, sizeof(*ctrl), GFP_KERNEL);
+		if (!ctrl)
+			return -ENOMEM;
+		ret = of_property_read_u32_array(dart, "apple,dapf-ctrl", ctrl, num);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read ISP DART apple,dapf-ctrl\n");
+	}
+
+	ret = isp_dart_dapf_mmio_windows(ranges, ctrl, num, mmio);
+	devm_kfree(dev, ranges);
+	if (ctrl)
+		devm_kfree(dev, ctrl);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "invalid ISP DART apple,dapf-ranges entry\n");
+
+	hw->fw_mmio = ret ? mmio : NULL;
+	hw->num_fw_mmio = ret;
+	return 0;
+}
+
+/*
  * With hw->dapf_from_dt, apple,dapf-ranges has the address filter windows of
  * the ADT's ISP DART, inclusive start and end pairs in record order, which
  * the boot loader copies. Without them the firmware cannot run again after
@@ -893,6 +995,10 @@ static int apple_isp_probe(struct platform_device *pdev)
 	if (err)
 		goto free_isp;
 
+	err = apple_isp_of_dart_mmio(isp);
+	if (err)
+		goto free_isp;
+
 	err = apple_isp_attach_genpd(isp);
 	if (err) {
 		dev_err(dev, "failed to attatch power domains\n");
@@ -1206,17 +1312,6 @@ static const struct apple_isp_hw apple_isp_hw_t8122 = {
 	.meta_exposure = true,
 };
 
-/* T6030 ISP MMIO windows from the ADT DART filter, rounded to 16 KiB pages. */
-static const struct isp_mmio_window apple_isp_fw_mmio_t6030[] = {
-	{ 0x309460000ULL, SZ_16K },
-	{ 0x3503c0000ULL, 0x24000 },	/* Both PMP_CTRL_SET scratch words */
-	{ 0x350704000ULL, SZ_16K },
-	{ 0x350730000ULL, SZ_16K },
-	{ 0x350c3c000ULL, SZ_16K },
-	{ 0x37442c000ULL, SZ_16K },
-	{ 0x374448000ULL, SZ_16K },
-};
-
 static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.gen = ISP_GEN_T6031,
 	.pmu_base = 0x350704000,
@@ -1235,8 +1330,7 @@ static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
-	.fw_mmio = apple_isp_fw_mmio_t6030,
-	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6030),
+	.fw_mmio_from_dart_dapf = true,
 
 	.scl1 = true,
 	.lpdp = false,

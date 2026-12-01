@@ -89,6 +89,22 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid);
 bool dcp_typec_relink(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
+void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
+void dcp_typec_claim(struct apple_dcp *dcp);
+u32 dcp_typec_fw_unplugs(struct apple_dcp *dcp);
+void dcp_typec_end_unplugged_for_sleep(struct apple_dcp *dcp);
+
+/* The Type-C display of the CRTC's session, as the firmware reported it. */
+enum dcp_typec_fw_display {
+	/* Its unplug not both announced by the Type-C mux and reported */
+	DCP_TYPEC_FW_SESSION,
+	/* Its unplug reported, and no display since */
+	DCP_TYPEC_FW_UNPLUGGED,
+	/* Its unplug reported, and another display since */
+	DCP_TYPEC_FW_REPLACED,
+};
+
+enum dcp_typec_fw_display dcp_typec_fw_display(struct apple_dcp *dcp);
 
 struct dcpav_service_epic;
 
@@ -929,6 +945,22 @@ struct apple_dcp {
 	u64 typec_unplugs;
 	/* typec_unplugs when the CRTC last claimed its display session */
 	u64 crtc_unplugs;
+	/*
+	 * The firmware's own reports of the Type-C display, written by its
+	 * receive path only (dcp_typec_fw_hotplug()), in one word so that it
+	 * is read whole: the unplugs it reported, and whether its last report
+	 * had a display (DCP_TYPEC_FW_CONNECTED).
+	 */
+	u32 typec_fw_state;
+	wait_queue_head_t typec_fw_wq;
+	/* The unplugs in typec_fw_state at the CRTC's claim (dcp_typec_claim()) */
+	u32 crtc_fw_unplugs;
+	/*
+	 * The unplugs in typec_fw_state when the present in flight was begun,
+	 * on the same receive path as the reports: a present begun before the
+	 * last unplug report belongs to a display that went.
+	 */
+	u32 present_fw_unplugs;
 	u64 placeholder_generation;
 	struct delayed_work placeholder_edid_wq;
 	/* replugs replayed for a Type-C sink that lost its link */
@@ -1051,6 +1083,8 @@ struct apple_dcp {
 	bool s2r_fw_down;
 	/* Stopped cold for firmware-driven sleep, with no restart until reboot. */
 	bool sleep_cold_stopped;
+	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
+	bool commit_stop_armed;
 	/*
 	 * Its last system suspend left the firmware running and its domains on
 	 * (wakeup path), see dcp_sleep_keeps_firmware(). Cleared by the next
@@ -1521,6 +1555,9 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
+bool iomfb_uses_queue(struct apple_dcp *dcp);
+bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp);
+void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp);
 bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *request);
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,

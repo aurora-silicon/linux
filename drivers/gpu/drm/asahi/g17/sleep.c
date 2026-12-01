@@ -21,6 +21,7 @@
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/suspend.h>
 
 #include "sleep.h"
 
@@ -948,4 +949,46 @@ bool asahi_g17_commit_finish(struct asahi_g17_commit *c, u32 *saved)
 	asahi_g17_commit_free(c);
 
 	return stopped;
+}
+
+struct asahi_g16_pm_notify {
+	struct notifier_block nb;
+	struct device *dev;
+	void (*post_suspend)(struct device *dev);
+};
+
+static int asahi_g16_pm_notify_cb(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct asahi_g16_pm_notify *n =
+		container_of(nb, struct asahi_g16_pm_notify, nb);
+
+	if (action == PM_POST_SUSPEND)
+		n->post_suspend(n->dev);
+	return NOTIFY_DONE;
+}
+
+static void asahi_g16_pm_unregister(void *data)
+{
+	struct asahi_g16_pm_notify *n = data;
+
+	unregister_pm_notifier(&n->nb);
+}
+
+int asahi_g16_register_pm_notify(struct device *dev,
+				 void (*post_suspend)(struct device *dev))
+{
+	struct asahi_g16_pm_notify *n;
+	int ret;
+
+	n = devm_kzalloc(dev, sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->dev = dev;
+	n->post_suspend = post_suspend;
+	n->nb.notifier_call = asahi_g16_pm_notify_cb;
+	ret = register_pm_notifier(&n->nb);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, asahi_g16_pm_unregister, n);
 }
