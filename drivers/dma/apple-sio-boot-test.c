@@ -264,6 +264,8 @@ static void sio_issue_pending_after_autosuspend_test(struct kunit *test)
 	INIT_LIST_HEAD(&chan->retired);
 	INIT_LIST_HEAD(&chan->dead);
 	init_waitqueue_head(&chan->drained);
+	mutex_init(&chan->sync_lock);
+	init_waitqueue_head(&chan->sync_wait);
 	vchan_init(&chan->vc, &sio->dma);
 
 	pm_runtime_set_suspended(dev);

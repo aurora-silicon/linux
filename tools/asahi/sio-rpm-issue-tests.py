@@ -47,10 +47,23 @@ FUNCTIONS = [
     "sio_issue_work",
     "sio_issue_pending",
     "sio_terminate_all",
+    "sio_tx_drained_locked",
+    "sio_tx_drained",
+    "sio_call_terminate",
+    "sio_stop_tx",
+    "sio_release_tx",
+    "sio_end_tx",
+    "sio_stop_held",
     "sio_terminate_work",
     "sio_drained",
     "sio_clear_idle",
     "sio_set_idle",
+    "sio_ring_empty",
+    "sio_wait_retired",
+    "sio_sync_lock",
+    "sio_sync_unlock",
+    "sio_sync",
+    "sio_synchronize_chan",
     "sio_synchronize",
     "sio_old_report_locked",
     "sio_ring_report_locked",
@@ -186,7 +199,11 @@ def main():
         )
 
     fwd = "static bool sio_fill_in_locked(struct sio_chan *siochan);\n"
-    code = (
+    # Revisions whose stop and synchronize take the TERMINATE to send.
+    prelude = ""
+    if "int (*terminate)(struct sio_chan *)" in sio_src:
+        prelude = "#define SIO_STOP_QUIET_TERMINATE\n"
+    code = prelude + (
         Path(__file__).with_suffix(".c")
         .read_text()
         .replace("/* EXTRA_CHAN_FIELDS */", extra_fields)

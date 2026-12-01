@@ -190,7 +190,21 @@ struct wait_queue_head {
 };
 #define wait_queue_head_t struct wait_queue_head
 static inline void wake_up(wait_queue_head_t *q) { q->wakes++; }
-#define wait_event_timeout(wq, cond, t) ((void)(wq), (void)(t), (cond) ? 1 : 0)
+#define wait_event_timeout(wq, cond, t) ({ (void)(wq); (void)(t); (cond) ? 1 : 0; })
+
+/* Single-threaded model: a mutex is a flag that must be free when taken. */
+struct mutex {
+	bool locked;
+};
+static inline void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
+static inline bool mutex_trylock(struct mutex *m)
+{
+	if (m->locked)
+		return false;
+	m->locked = true;
+	return true;
+}
+static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false; }
 
 struct work_struct {
 	void (*func)(struct work_struct *work);
@@ -421,6 +435,10 @@ static inline bool bitmap_empty(const unsigned long *src, unsigned int nbits)
 #define SIO_MAX_NINFLIGHT 4
 #define SIO_NTAGS 16
 #define SIO_MAX_ERROR_COOKIES 16
+#define SIO_TERMINATE_TRIES 2
+#define SIO_DRAIN_TIMEOUT_MS 500
+#define SIO_HELD_REPORT_ROUNDS 30
+#define SIO_SYNC_LOCK_TIMEOUT_MS 1700
 
 struct sio_error_cookie {
 	dma_cookie_t cookie;
@@ -477,7 +495,11 @@ struct sio_chan {
 	unsigned int nissued;
 	bool issuing;
 	bool stopping;
+	/* The current transfer ended but was not stopped: held with the channel */
+	bool quarantined;
 	struct list_head dead;
+	struct mutex sync_lock;
+	wait_queue_head_t sync_wait;
 };
 
 struct sio_data {
@@ -487,6 +509,7 @@ struct sio_data {
 	struct device *dev;
 	void *rtk;
 	bool asleep;
+	bool sleeping;
 	bool rpm_stopped;
 	bool removing;
 	bool rtk_stopped;
@@ -513,6 +536,8 @@ struct sio_tx {
 	size_t period_len;
 	int nperiods;
 	int ninflight;
+	/* The old accounting: ISSUEs acknowledged after the transfer ended */
+	int nlate;
 	int next;
 	struct sio_coproc_desc *siodesc[];
 };
@@ -801,10 +826,40 @@ static void sio_write_config(const struct sio_hw_data *hw, void *shmem,
 }
 
 static bool sio_chan_busy(struct sio_chan *siochan);
+#ifdef SIO_STOP_QUIET_TERMINATE
+static int sio_stop_quiet(struct sio_chan *siochan, int (*terminate)(struct sio_chan *),
+			  bool report)
+{
+	(void)siochan;
+	(void)terminate;
+	(void)report;
+	return 0;
+}
+#else
 static int sio_stop_quiet(struct sio_chan *siochan)
 {
 	(void)siochan;
 	return 0;
+}
+#endif
+
+static bool apple_rtkit_is_crashed(void *rtk)
+{
+	(void)rtk;
+	return false;
+}
+
+/* The model keeps no stale tags: every allocated tag waits for its reply. */
+static int g_release_stale_calls;
+static bool sio_tags_live(struct sio_data *sio)
+{
+	return !bitmap_empty(sio->tags.allocated, SIO_NTAGS);
+}
+
+static void sio_release_stale(struct sio_data *sio)
+{
+	(void)sio;
+	g_release_stale_calls++;
 }
 static void sio_free_dead(struct sio_chan *siochan)
 {

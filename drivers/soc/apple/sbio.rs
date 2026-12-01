@@ -2057,8 +2057,8 @@ impl SepData {
             wanted,
             began_ns: shim::boottime_ns(),
             attach: kind == Bringup::Attach,
-            // The late round follows the failed attach-time one.
-            retry: u32::from(kind == Bringup::Late),
+            // The late and the restore rounds follow a failed attach-time one.
+            retry: u32::from(matches!(kind, Bringup::Late | Bringup::Restore)),
         };
         registration::bring_up(retry, &mut attempts)
     }
@@ -2296,14 +2296,15 @@ impl SepData {
         ok
     }
 
-    pub(crate) fn run_bringup(&self) {
+    pub(crate) fn run_bringup(&self) -> bool {
         if self.bringup_started.xchg(true, Relaxed) {
-            return;
+            return false;
         }
         if !self.run_keystore_bringup() {
-            return;
+            return false;
         }
         self.finish_keystore_bringup();
+        true
     }
 
     pub(crate) fn run_keystore_bringup(&self) -> bool {
@@ -2331,7 +2332,6 @@ impl SepData {
                 );
             }
         }
-        diag::keystore_open();
         true
     }
 
@@ -2523,6 +2523,12 @@ impl SepData {
     // undone and every verify refused until reboot. The restore itself is
     // still a valid candidate, so bring the sensor up once more and let
     // complete_bringup() finish the proof before refusing.
+    //
+    // After a failed first patch, the enclave can refuse the serial
+    // re-registration that follows CLEAR_STATE, while a reboot's fresh
+    // registration works: registration::RESTORE makes the second attempt
+    // from a fresh registration, as registration::retry_stage decides for
+    // every other round.
     fn retry_restore_proof(&self) {
         if self.templates_restored.load(Relaxed)
             || !self.cold_restore_candidate.load(Relaxed)
@@ -2534,18 +2540,14 @@ impl SepData {
             self.dev,
             "verify: attach-time bring-up left the device-view proof undone; retrying the sensor bring-up\n"
         );
-        if !self.bring_sensor_online() {
-            // After a failed first patch, the enclave can refuse the serial
-            // re-registration that follows CLEAR_STATE, while a reboot's
-            // fresh registration works. Retry once from the fresh stage.
-            dev_warn_ratelimited!(
-                self.dev,
-                "verify: retrying the sensor bring-up from a fresh registration\n"
-            );
-            self.bringup.store(BRINGUP_FRESH, Relaxed);
-            if !self.bring_sensor_online() {
-                dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
-            }
+        let outcome = self.bring_sensor_online_retrying(
+            c"restore",
+            Bringup::Restore,
+            &registration::RESTORE,
+            || self.verify_wanted(),
+        );
+        if !outcome.online() {
+            dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
         }
         let _ = sensor::idle();
         self.refresh_match_credential();
@@ -3089,6 +3091,7 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: frame checksum mismatch (sensor sent {:#06x}, computed {:#06x})\n",
@@ -3099,6 +3102,7 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: the sensor advertised an unusable frame length {}\n",
@@ -4197,9 +4201,10 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); retrying\n",
+                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); asking for another touch\n",
                     counter,
                     sent,
                     computed
@@ -4207,9 +4212,10 @@ impl SepData {
                 return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} advertised an unusable frame length {}; retrying\n",
+                    "enrol: capture {} advertised an unusable frame length {}; asking for another touch\n",
                     counter,
                     n
                 );
@@ -5397,7 +5403,13 @@ impl SepData {
             bio::IOC_LOCKOUT_STATE => self.write_lockout_state(arg),
             bio::IOC_REARM => {
                 bio::require_admin()?;
-                self.rearm_after_password(bio::read_rearm(arg)?)
+                let request = bio::read_rearm(arg)?;
+                if request.boot_wait_only {
+                    self.end_boot_wait_after_password(request.password);
+                    Ok(())
+                } else {
+                    self.rearm_after_password(request.password)
+                }
             }
             bio::IOC_REQUIRE_PASSWORD => {
                 bio::require_admin()?;
@@ -5412,6 +5424,28 @@ impl SepData {
             }
             _ => Err(ENOTTY),
         }
+    }
+
+    /// `REARM` with `REARM_FLAG_BOOT_WAIT_ONLY`: ends only the wait for the
+    /// first password since boot. Userspace asks for this after verifying the
+    /// password of an account that has not enrolled a finger yet, at this
+    /// machine's own login screen: the wait belongs to the machine, so that
+    /// password ends it, as on macOS, where the login password enables Touch
+    /// ID for fingers added later in that boot. It is no enrolled user's
+    /// password, though, so a lockout, the failed matches and the lockout
+    /// record are left as they are: the saved record is handed to the enclave
+    /// as after any first password, and whatever it holds still needs a
+    /// password through the plain `REARM`. The check and the change are this
+    /// one exchange, so nothing userspace read before can go stale.
+    fn end_boot_wait_after_password(&self, _password: crate::Secret) {
+        if self.bio_after_boot.xchg(false, Relaxed) {
+            self.bio_lockout_logged.store(false, Relaxed);
+            dev_info_ratelimited!(
+                self.dev,
+                "Touch ID: armed by the first password since this boot (an account with no fingerprints yet; a lockout, if any, stays)\n"
+            );
+        }
+        self.import_lockout_after_password();
     }
 
     /// Userspace calls this only after the user's password was verified. The
@@ -6402,6 +6436,9 @@ enum Bringup {
     Late,
     /// Before a verify.
     Verify,
+    /// Before a verify, when the attach left the restored enrolment
+    /// unproven.
+    Restore,
 }
 
 /// A sensor bring-up with retries, as [`registration::bring_up`] drives it.
@@ -6428,11 +6465,17 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             self.sep.bringup.store(stage, Relaxed);
         }
         self.retry += 1;
-        if self.attach {
+        let online = if self.attach {
             self.sep.attach_bring_sensor_online()
         } else {
             self.sep.bring_sensor_online()
+        };
+        if !online {
+            // Each failure is logged at the step that failed; the count
+            // shows how often the sensor needs another attempt (#2322).
+            diag::sensor_bringup_failed();
         }
+        online
     }
 
     fn wanted(&self) -> bool {

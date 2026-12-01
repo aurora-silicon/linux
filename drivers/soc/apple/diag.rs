@@ -52,6 +52,16 @@ extern "C" {
     fn sep_diag_set_restore(state: c_int);
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
     fn sep_diag_xart_guard_refused(matching: c_int);
+    fn sep_diag_set_trusted(state: c_int, status: c_int);
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    fn sep_diag_set_trusted_atomic(
+        word: *mut kernel::bindings::atomic_t,
+        state: c_int,
+        status: c_int,
+    );
+    fn sep_diag_clear_trusted_refusal();
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    fn sep_diag_clear_trusted_refusal_atomic(word: *mut kernel::bindings::atomic_t);
     fn sep_diag_bringup_ended();
     fn sep_diag_set_endpoint(id: u8, name: u32);
     fn sep_diag_set_os_identity(source: c_int);
@@ -62,6 +72,8 @@ extern "C" {
     fn sep_diag_sse_event() -> c_uint;
     fn sep_diag_xarm_failed() -> c_uint;
     fn sep_diag_unhandled() -> c_uint;
+    fn sep_diag_sensor_bringup_failed() -> c_uint;
+    fn sep_diag_capture_frame_error() -> c_uint;
     fn sep_diag_log_summary(dev: *mut c_void);
 }
 
@@ -287,6 +299,59 @@ pub(crate) fn xart_guard_refused() {
     unsafe { sep_diag_xart_guard_refused(matching() as c_int) };
 }
 
+/// What the next trusted-key seal or unseal can expect, as
+/// `SEP_DIAG_TRUSTED_*` in `shim.h` spells it.
+#[derive(Clone, Copy)]
+pub(crate) enum Trusted {
+    /// A trusted-key unseal, on its own or as a seal's round trip, worked.
+    Ready,
+    /// The enclave answered the identity key-bag unlock that every seal and
+    /// unseal needs with this status.
+    Refused(i8),
+}
+
+impl Trusted {
+    fn raw(self) -> (c_int, c_int) {
+        match self {
+            Trusted::Ready => (1, 0),
+            Trusted::Refused(status) => (2, c_int::from(status)),
+        }
+    }
+}
+
+/// The latest trusted-key outcome; it replaces the one before.
+pub(crate) fn trusted(state: Trusted) {
+    let (state, status) = state.raw();
+    // SAFETY: no preconditions; stores one word.
+    unsafe { sep_diag_set_trusted(state, status) };
+}
+
+/// Clears a stale refusal after a validated identity unlock, leaving `Ready`
+/// tied to a working trusted-key unseal.
+pub(crate) fn clear_trusted_refusal() {
+    // SAFETY: no preconditions; updates one atomic word.
+    unsafe { sep_diag_clear_trusted_refusal() };
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn set_trusted_for_test(word: &Atomic<i32>, state: Trusted) {
+    kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
+    kernel::static_assert!(align_of::<Atomic<i32>>() == align_of::<kernel::bindings::atomic_t>());
+    let (state, status) = state.raw();
+    // SAFETY: `Atomic<i32>` matches `atomic_t` in size and alignment (asserted
+    // above) and `word` is valid for atomic writes.
+    unsafe { sep_diag_set_trusted_atomic(word.as_ptr().cast(), state, status) };
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn clear_trusted_refusal_for_test(word: &Atomic<i32>) {
+    kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
+    kernel::static_assert!(align_of::<Atomic<i32>>() == align_of::<kernel::bindings::atomic_t>());
+    // SAFETY: `Atomic<i32>` matches `atomic_t` in size and alignment (asserted
+    // above) and `word` is valid for atomic read-modify-write.
+    unsafe { sep_diag_clear_trusted_refusal_atomic(word.as_ptr().cast()) };
+}
+
 /// The boot-time bring-up is over, however far it got.
 pub(crate) fn bringup_ended() {
     // SAFETY: no preconditions; updates two words.
@@ -416,6 +481,21 @@ pub(crate) fn xarm_failed() -> u32 {
 pub(crate) fn unhandled() -> u32 {
     // SAFETY: no preconditions; updates one word.
     unsafe { sep_diag_unhandled() }
+}
+
+/// One sensor bring-up attempt failed, whether or not another follows.
+/// Returns how many have since probe, this one included.
+pub(crate) fn sensor_bringup_failed() -> u32 {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_sensor_bringup_failed() }
+}
+
+/// A capture's frame was refused for a bad checksum or an unusable length,
+/// and the user was asked to touch again. Returns how many have since
+/// probe, this one included.
+pub(crate) fn capture_frame_error() -> u32 {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_capture_frame_error() }
 }
 
 /// Logs the one-line summary of the boot-time bring-up. Call it after
