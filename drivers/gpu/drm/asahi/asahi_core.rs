@@ -168,6 +168,10 @@ module! {
             // permissions: 0,
             description: "Fault control (0x0: hard faults, 0xb: macOS default)",
         },
+        m5_timeout_nudge: u32 {
+            default: 0,
+            description: "Diagnostic: on a render timeout report, re-ring the render doorbells (1) and the control notify (2) before the 100 ms resample",
+        },
         m5_effort_before_doorbell: u32 {
             default: 0,
             description: "Diagnostic: apply a render submission's effort before its doorbell instead of after (1 = on)",

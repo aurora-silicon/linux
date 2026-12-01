@@ -229,6 +229,21 @@ impl crate::g17::Firmware {
         let Some(ordinal) = pair().and_then(|pair| pair.front_ordinal()) else {
             return true;
         };
+        // LAB (K114S-GPU): m5_timeout_nudge re-rings the render doorbell of every priority (2: and
+        // the control notify) before the resample, to learn whether a stalled dependency only
+        // missed a firmware re-scan.
+        let nudge = crate::module_parameters::m5_timeout_nudge.value();
+        if nudge != 0 {
+            let m5 = self.init.is_m5();
+            for priority in 0..crate::g17::fw::queue::Policy::PRIORITIES {
+                let r = self.primary.notify(super::render_doorbell_message(m5, priority as u8));
+                pr_warn!("G17: render timeout slot {} nudge: render doorbell priority {} -> {:?}\n", slot, priority, r);
+            }
+            if nudge >= 2 {
+                let r = self.primary.notify(crate::g17::MSG_CONTROL_NOTIFY);
+                pr_warn!("G17: render timeout slot {} nudge: control notify -> {:?}\n", slot, r);
+            }
+        }
         kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(
             TIMEOUT_RESAMPLE_MS,
         )));
