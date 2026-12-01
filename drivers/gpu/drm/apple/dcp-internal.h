@@ -689,21 +689,21 @@ struct apple_dcp {
 	/* T6041 S2R: this external DCP's firmware stop ran in a sleep of this boot */
 	bool t6041_ext_seen;
 	/* T6040 S2R: this external DCP's link set up again once its firmware is back */
-	struct work_struct t6040_link_work;
+	struct work_struct ext_link_work;
 	/*
 	 * T6040 S2R: an external display's link work is through once the firmware reports the
 	 * display plugged again; this bounds the wait for that.
 	 */
-	struct delayed_work t6040_plug_wq;
+	struct delayed_work ext_plug_wq;
 	/* T6040 S2R: the link work waits for the firmware's plug of the display. */
-	bool t6040_plug_wait;
+	bool ext_plug_wait;
 	/*
 	 * T6040 S2R: from this external DCP's stop until its link work is through, the DRM
-	 * entry points leave its firmware alone (see dcp_t6040_ext_link_down()).
+	 * entry points leave its firmware alone (see dcp_ext_link_down()).
 	 */
-	bool t6040_relinking;
+	bool ext_relinking;
 	/* T6040 S2R: the fixed HDMI output's DP PHY was given back for the sleep. */
-	bool t6040_fixed_phy_off;
+	bool fixed_phy_off;
 	/*
 	 * A T6030 external processor in the main DRM device: the kernel starts
 	 * its firmware on first use, its modes come from the attached display.

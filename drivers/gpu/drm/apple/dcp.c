@@ -5561,8 +5561,8 @@ static bool dcp_h17g_panel(struct apple_dcp *dcp)
 static void dcp_dpms_power_off(struct apple_dcp *dcp);
 static void dcp_dpms_power_on(struct apple_dcp *dcp);
 static void dcp_s2r_prewarm_work(struct work_struct *work);
-static void dcp_t6040_link_work(struct work_struct *work);
-static void dcp_t6040_plug_work(struct work_struct *work);
+static void dcp_ext_link_work(struct work_struct *work);
+static void dcp_ext_plug_work(struct work_struct *work);
 static void dcp_s2r_prewarm_off_work(struct work_struct *work);
 
 static bool dcp_uses_soft_dpms(struct apple_dcp *dcp)
@@ -5605,10 +5605,10 @@ void dcp_poweron(struct platform_device *pdev)
 
 	/*
 	 * Powered later: on T6040 S2R once the link is back
-	 * (dcp_t6040_ext_link_down()), after a resume from disk by the
+	 * (dcp_ext_link_down()), after a resume from disk by the
 	 * firmware restart (dcp_hib_recommit()).
 	 */
-	if (READ_ONCE(dcp->t6040_relinking) || dcp_hib_gated(dcp))
+	if (READ_ONCE(dcp->ext_relinking) || dcp_hib_gated(dcp))
 		return;
 
 	/* The takeover trial powered it on before the eviction. */
@@ -5815,7 +5815,7 @@ void dcp_poweroff(struct platform_device *pdev)
 	 * work is through, after a resume from disk there is no firmware
 	 * session yet.
 	 */
-	if (READ_ONCE(dcp->t6040_relinking) || dcp_hib_gated(dcp))
+	if (READ_ONCE(dcp->ext_relinking) || dcp_hib_gated(dcp))
 		return;
 
 	if (iomfb_is_m4(dcp)) {
@@ -8924,8 +8924,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 #endif
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
 	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_prewarm_work);
-	INIT_WORK(&dcp->t6040_link_work, dcp_t6040_link_work);
-	INIT_DELAYED_WORK(&dcp->t6040_plug_wq, dcp_t6040_plug_work);
+	INIT_WORK(&dcp->ext_link_work, dcp_ext_link_work);
+	INIT_DELAYED_WORK(&dcp->ext_plug_wq, dcp_ext_plug_work);
 	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_prewarm_off_work);
 	mutex_init(&dcp->s2r_prewarm_lock);
 	INIT_WORK(&dcp->bl_register_wq, dcp_work_register_backlight);
@@ -9499,8 +9499,8 @@ static void dcp_platform_remove(struct platform_device *pdev)
 	}
 	if (dcp) {
 		cancel_work_sync(&dcp->s2r_prewarm_work);
-		cancel_work_sync(&dcp->t6040_link_work);
-		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
+		cancel_work_sync(&dcp->ext_link_work);
+		cancel_delayed_work_sync(&dcp->ext_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 	}
 	/* Registration pins callback/provider lifetimes until same-task scope end. */
@@ -12503,8 +12503,8 @@ static bool dcp_hib_ext_has_display(struct apple_dcp *dcp)
  */
 #define DCP_S2R_PLUG_MS		10000
 
-static void dcp_t6040_fixed_phy_up(struct apple_dcp *dcp);
-static bool dcp_t6040_fixed_hdmi(struct apple_dcp *dcp);
+static void dcp_fixed_phy_up(struct apple_dcp *dcp);
+static bool dcp_fixed_hdmi(struct apple_dcp *dcp);
 
 static void dcp_hib_ext_relink(struct apple_dcp *dcp)
 {
@@ -12512,20 +12512,20 @@ static void dcp_hib_ext_relink(struct apple_dcp *dcp)
 
 	dcp->hib_link_released = false;
 	/*
-	 * Taken down at .freeze by the T6040 sleep's stop (dcp_t6040_ext_link_down()): the
+	 * Taken down at .freeze by the T6040 sleep's stop (dcp_ext_link_down()): the
 	 * fixed HDMI output's DP PHY and converter rail are off, and the output is held
 	 * relinking, which keeps every power-on away. Come back as after that sleep
-	 * (dcp_t6040_link_work()): the PHY and the converter up before the link, and the
+	 * (dcp_ext_link_work()): the PHY and the converter up before the link, and the
 	 * output released once the firmware reports the display plugged, or never does.
 	 */
-	if (READ_ONCE(dcp->t6040_relinking)) {
-		if (dcp->t6040_fixed_phy_off)
-			dcp_t6040_fixed_phy_up(dcp);
+	if (READ_ONCE(dcp->ext_relinking)) {
+		if (dcp->fixed_phy_off)
+			dcp_fixed_phy_up(dcp);
 		plug = dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected);
-		if (!plug && dcp_t6040_fixed_hdmi(dcp) && !READ_ONCE(dcp->hdmi_yielded) &&
+		if (!plug && dcp_fixed_hdmi(dcp) && !READ_ONCE(dcp->hdmi_yielded) &&
 		    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
 			plug = true;
-		WRITE_ONCE(dcp->t6040_plug_wait, plug);
+		WRITE_ONCE(dcp->ext_plug_wait, plug);
 		if (dcp->hib_typec_disabled) {
 			dcp->hib_typec_disabled = false;
 			dcp_enable_typec_work(dcp);
@@ -12536,10 +12536,10 @@ static void dcp_hib_ext_relink(struct apple_dcp *dcp)
 		dcp->hib_irq_disabled = false;
 		dcp_enable_dp2hdmi_hpd(dcp);
 		if (plug)
-			mod_delayed_work(system_dfl_wq, &dcp->t6040_plug_wq,
+			mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq,
 					 msecs_to_jiffies(DCP_S2R_PLUG_MS));
 		else
-			WRITE_ONCE(dcp->t6040_relinking, false);
+			WRITE_ONCE(dcp->ext_relinking, false);
 		return;
 	}
 	/*
@@ -12585,8 +12585,8 @@ static void dcp_hib_ext_link_up(struct apple_dcp *dcp, const char *when)
 	 * The HDMI port's converter, off since the T6040 sleep's stop at .freeze, shows its
 	 * sink on HPD only once powered: power it before asking whether a display is there.
 	 */
-	if (READ_ONCE(dcp->t6040_relinking) && dcp->t6040_fixed_phy_off)
-		dcp_t6040_fixed_phy_up(dcp);
+	if (READ_ONCE(dcp->ext_relinking) && dcp->fixed_phy_off)
+		dcp_fixed_phy_up(dcp);
 	display = dcp_hib_ext_has_display(dcp);
 
 	dcp_hib_ext_put(dcp, true, display);
@@ -13264,7 +13264,7 @@ static struct platform_driver apple_platform_driver = {
 /*
  * T6041 suspend-to-RAM: each display firmware is stopped from Linux before the sleep, from the
  * display subsystem's own suspend, and the internal one is restarted warm after the wake. On
- * T6040 the external ones are restarted too (dcp_t6040_ext_start_one()).
+ * T6040 the external ones are restarted too (dcp_ext_start_one()).
  */
 static int dcp_stop_poller(void *data)
 {
@@ -13281,14 +13281,14 @@ static int dcp_t6041_recommit(struct apple_dcp *dcp);
  * T6040: the most to wait for the firmware's D572(0) after the power-off. Its internal DCP
  * doesn't always send it, and its external ones' streams go off here as well.
  */
-#define DCP_T6040_D572_MS	100
+#define DCP_EXT_D572_MS	100
 
 /*
  * T6040 (apple,t6040-display-power): its sleep takes the external links down and back, its
- * external DCPs being restarted after the wake as the internal one (dcp_t6040_ext_start_one()).
+ * external DCPs being restarted after the wake as the internal one (dcp_ext_start_one()).
  * On T6041 they are shut down and stay off.
  */
-bool dcp_t6040_relinks(void)
+bool dcp_ext_relinks(void)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 
@@ -13296,7 +13296,7 @@ bool dcp_t6040_relinks(void)
 }
 
 /* The fixed HDMI output of a T6040 external DCP, not lent to a Type-C display. */
-static bool dcp_t6040_fixed_hdmi(struct apple_dcp *dcp)
+static bool dcp_fixed_hdmi(struct apple_dcp *dcp)
 {
 	return dcp_desktop_external(dcp) && dcp->fixed_phy && dcp->hdmi_hpd &&
 	       !dcp->active_typec_route;
@@ -13310,9 +13310,9 @@ static bool dcp_t6040_fixed_hdmi(struct apple_dcp *dcp)
  * alone; the firmware's hotplug once the link is back has the CRTC state that DRM kept active
  * applied again (dcp_hotplug()).
  */
-static void dcp_t6040_ext_link_down(struct apple_dcp *dcp)
+static void dcp_ext_link_down(struct apple_dcp *dcp)
 {
-	WRITE_ONCE(dcp->t6040_relinking, true);
+	WRITE_ONCE(dcp->ext_relinking, true);
 	dcp_disable_typec_work(dcp, false);
 	if (dcp->avep)
 		av_service_disconnect(dcp);
@@ -13325,7 +13325,7 @@ static void dcp_t6040_ext_link_down(struct apple_dcp *dcp)
 	if (dcp->hdmi_hpd_irq && dcp->active_typec_route)
 		return;
 	/* The fixed HDMI output: HPD dropped first, as at an unplug of the sink. */
-	if (dcp_t6040_fixed_hdmi(dcp)) {
+	if (dcp_fixed_hdmi(dcp)) {
 		int ret = 0;
 
 		scoped_guard(mutex, &dcp->hpd_mutex) {
@@ -13351,10 +13351,10 @@ static void dcp_t6040_ext_link_down(struct apple_dcp *dcp)
 	 */
 	if (dcp_is_typec_output(dcp) && dcp_typec_phy_release(dcp))
 		dev_dbg(dcp->dev, "Type-C DP PHY off for the sleep\n");
-	if (dcp_t6040_fixed_hdmi(dcp) && !dcp->t6040_fixed_phy_off) {
+	if (dcp_fixed_hdmi(dcp) && !dcp->fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
-		dcp->t6040_fixed_phy_off = true;
+		dcp->fixed_phy_off = true;
 		if (dcp->dp2hdmi_pwren)
 			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 	}
@@ -13370,23 +13370,23 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 	/* The display DART's streams turned off here, not by a D572(0). */
 	bool streams_off = false;
 	bool idle_attempted = false;
-	bool t6040 = dcp_t6040_relinks();
+	bool relink_ext = dcp_ext_relinks();
 	bool relink;
 	u32 ctrl, status;
 	int ret;
 
 	/* T6040: a link still being set up after the last wake finishes first. */
-	if (dcp && t6040) {
-		flush_work(&dcp->t6040_link_work);
-		/* The stop takes the link down again (dcp_t6040_ext_link_down()). */
-		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
-		WRITE_ONCE(dcp->t6040_plug_wait, false);
+	if (dcp && relink_ext) {
+		flush_work(&dcp->ext_link_work);
+		/* The stop takes the link down again (dcp_ext_link_down()). */
+		cancel_delayed_work_sync(&dcp->ext_plug_wq);
+		WRITE_ONCE(dcp->ext_plug_wait, false);
 	}
 	/* dcp->external is only set on T6030. */
 	if (!dcp || IS_ERR_OR_NULL(dcp->rtk) || dcp->sleep_host_stop == external)
 		return 0;
 	/* T6040's external DCPs come back after the wake: stopped as the internal one. */
-	relink = external && t6040;
+	relink = external && relink_ext;
 	/*
 	 * An external DCP stopped for an earlier sleep stays down, with its domains forced off by
 	 * the power word step: reading its registers again hung the second sleep of a boot (11 Nov).
@@ -13425,14 +13425,14 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 		dcp_s2r_put_darts(dcp);
 		return ret;
 	}
-	if (t6040) {
+	if (relink_ext) {
 		/* The firmware may send its D572(0) as early as during the drain. */
 		reinit_completion(&dcp->s2r_dart_done);
 		WRITE_ONCE(dcp->s2r_active, true);
 	}
 	dcp_drain_for_sleep(dcp);
 	if (relink)
-		dcp_t6040_ext_link_down(dcp);
+		dcp_ext_link_down(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	iomfb_pause_presentation(dcp, true);
 	iomfb_queue_settle(dcp, msecs_to_jiffies(500));
@@ -13466,7 +13466,7 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 		 * out. T6040 bounds its D572 wait and turns the streams off without it, so it
 		 * keeps its own path.
 		 */
-		if (!t6040 && READ_ONCE(dcp->pipe_off)) {
+		if (!relink_ext && READ_ONCE(dcp->pipe_off)) {
 			dev_info(dev, "display already off: no second power-off\n");
 			if (dcp->s2r_disp_dart) {
 				streams_off = true;
@@ -13477,17 +13477,17 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 					goto err_unwind;
 			}
 		} else {
-			unsigned long d572 = msecs_to_jiffies(t6040 ? DCP_T6040_D572_MS :
+			unsigned long d572 = msecs_to_jiffies(relink_ext ? DCP_EXT_D572_MS :
 							      DCP_S2R_D572_TIMEOUT_MS);
 
 			WRITE_ONCE(dcp->s2r_dart_err, 0);
-			if (!t6040) {
+			if (!relink_ext) {
 				reinit_completion(&dcp->s2r_dart_done);
 				WRITE_ONCE(dcp->s2r_active, true);
 			}
 			_dcp_poweroff(dcp);
 			powered_off = true;
-			if (t6040) {
+			if (relink_ext) {
 				if (iomfb_wait_channels_idle(dcp, 200))
 					dev_warn(dev,
 						 "display calls still in flight after the power-off\n");
@@ -13501,13 +13501,13 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 			}
 			if (!wait_for_completion_timeout(&dcp->s2r_dart_done, d572)) {
 				dcp_s2r_dart_end(dcp);
-				if (!t6040) {
+				if (!relink_ext) {
 					dev_err(dev, "no D572 after the power-off\n");
 					ret = -ETIMEDOUT;
 					goto err_unwind;
 				}
 				dev_dbg(dev, "no D572(0) %u ms after the power-off\n",
-					DCP_T6040_D572_MS);
+					DCP_EXT_D572_MS);
 			}
 			dcp_s2r_dart_end(dcp);
 			ret = READ_ONCE(dcp->s2r_dart_err);
@@ -13520,14 +13520,14 @@ static int dcp_t6041_stop_one(struct device *dev, void *data)
 			 * turns off only the layout's streams; an external DCP's are flushed as
 			 * well, as that DCP goes dark below.
 			 */
-			if (t6040 && dcp->s2r_disp_dart) {
+			if (relink_ext && dcp->s2r_disp_dart) {
 				apple_dart_display_streams(dcp->s2r_disp_dart, DCP_S2R_DISP_STREAMS,
 							   false, relink);
 				streams_off = true;
 			}
 		}
 		/* T6040: nothing may be in flight through them once their blocks go off. */
-		if (t6040 && dcp->s2r_disp_dart) {
+		if (relink_ext && dcp->s2r_disp_dart) {
 			ret = apple_dart_display_streams_idle(dcp->s2r_disp_dart,
 							      DCP_S2R_DISP_STREAMS);
 			if (ret) {
@@ -13669,7 +13669,7 @@ err_unwind:
 	if (relink) {
 		dcp->t6041_ext_seen = false;
 		/* Its link was taken down above: up again as after a wake. */
-		queue_work(system_dfl_wq, &dcp->t6040_link_work);
+		queue_work(system_dfl_wq, &dcp->ext_link_work);
 	}
 	if (!external && powered_off) {
 		if (dcp_t6041_recommit(dcp))
@@ -14242,7 +14242,7 @@ static int dcp_t6041_ext_darts_dark(void)
 }
 
 /* A power word to manual target on, as dcp_t6041_start_one() writes them; true once on. */
-static bool dcp_t6040_word_up(void __iomem *w)
+static bool dcp_ext_word_up(void __iomem *w)
 {
 	u32 v = readl(w) & ~(GENMASK(9, 8) | GENMASK(3, 0) | BIT(28)), cur;
 
@@ -14253,8 +14253,7 @@ static bool dcp_t6040_word_up(void __iomem *w)
 }
 
 /* T6040: the chain of an external DCP, by its label: apple,dcp-endpoint 1 is ext0. */
-static struct dcp_t6041_chain *dcp_t6040_ext_chain(struct apple_dcp *host,
-						   struct apple_dcp *dcp)
+static struct dcp_t6041_chain *dcp_ext_chain(struct apple_dcp *host, struct apple_dcp *dcp)
 {
 	struct dcp_t6041_power *pwr = &host->t6041_power;
 	char name[16];
@@ -14276,7 +14275,7 @@ static struct dcp_t6041_chain *dcp_t6040_ext_chain(struct apple_dcp *host,
  * the idled firmware restarted, then its link set up again as after any system sleep. A display
  * on it comes back through its hotplug. One that does not come back stays stopped, as before.
  */
-static int dcp_t6040_ext_start_one(struct device *dev, void *data)
+static int dcp_ext_start_one(struct device *dev, void *data)
 {
 	bool cold = data && *(bool *)data;
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -14290,18 +14289,18 @@ static int dcp_t6040_ext_start_one(struct device *dev, void *data)
 	if (!dcp || dcp == host || IS_ERR_OR_NULL(dcp->rtk) || !dcp->t6041_ext_seen ||
 	    !READ_ONCE(dcp->s2r_fw_down))
 		return 0;
-	chain = dcp_t6040_ext_chain(host, dcp);
+	chain = dcp_ext_chain(host, dcp);
 	if (!chain)
 		return 0;
 
-	if (!dcp_t6040_word_up(chain->domains[0]))
+	if (!dcp_ext_word_up(chain->domains[0]))
 		to |= BIT(0);
 	writel(0, chain->pg_a);
 	writel(1, chain->pg_b);
-	if (!dcp_t6040_word_up(chain->domains[1]))
+	if (!dcp_ext_word_up(chain->domains[1]))
 		to |= BIT(1);
 	writel(readl(chain->gapf) & ~BIT(4), chain->gapf);
-	if (!dcp_t6040_word_up(chain->domains[2]))
+	if (!dcp_ext_word_up(chain->domains[2]))
 		to |= BIT(2);
 	for (i = 3; i < chain->num_domains && chain->child_valid; i++) {
 		void __iomem *cw = chain->domains[i];
@@ -14349,7 +14348,7 @@ static int dcp_t6040_ext_start_one(struct device *dev, void *data)
 		dev_err(dev, "the firmware's warm restart after the sleep failed: %d\n", ret);
 		WRITE_ONCE(dcp->crashed, true);
 		WRITE_ONCE(dcp->ext_dead, true);
-		WRITE_ONCE(dcp->t6040_relinking, false);
+		WRITE_ONCE(dcp->ext_relinking, false);
 		return 0;
 	}
 	WRITE_ONCE(dcp->s2r_fw_down, false);
@@ -14360,19 +14359,19 @@ static int dcp_t6040_ext_start_one(struct device *dev, void *data)
 		dcp->desktop->ext_pipe_off = true;
 	iomfb_pause_presentation(dcp, false);
 	/* Its link takes a second or more: not in the resume. */
-	queue_work(system_dfl_wq, &dcp->t6040_link_work);
+	queue_work(system_dfl_wq, &dcp->ext_link_work);
 	return 0;
 }
 
 /* The most the converter's rails take to come up: probe's wait for them before the link. */
-#define DCP_T6040_RAILS_MS	100
+#define DCP_EXT_RAILS_MS	100
 
 /*
- * The fixed HDMI output given back before the sleep (dcp_t6040_ext_link_down()): the converter's
+ * The fixed HDMI output given back before the sleep (dcp_ext_link_down()): the converter's
  * rail on, its DP PHY set up from the start as probe does, then the converter up before the link
- * is requested: a sink behind it raises HPD once it is powered (dcp_t6040_link_work()).
+ * is requested: a sink behind it raises HPD once it is powered (dcp_ext_link_work()).
  */
-static void dcp_t6040_fixed_phy_up(struct apple_dcp *dcp)
+static void dcp_fixed_phy_up(struct apple_dcp *dcp)
 {
 	ktime_t t = ktime_get();
 	int ret, hpd;
@@ -14391,25 +14390,25 @@ static void dcp_t6040_fixed_phy_up(struct apple_dcp *dcp)
 		/*
 		 * The PHY stays off (the unbind action must not power off a PHY that is not on),
 		 * and so does the converter's rail. The +5 V rail stays on as the sleep left it
-		 * (dcp_t6040_ext_link_down()): without it HPD stays low.
+		 * (dcp_ext_link_down()): without it HPD stays low.
 		 */
 		dev_err(dcp->dev, "HDMI: DP PHY not powered again after the sleep: %d\n", ret);
 		if (dcp->dp2hdmi_pwren)
 			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 		return;
 	}
-	dcp->t6040_fixed_phy_off = false;
+	dcp->fixed_phy_off = false;
 	/*
 	 * Without an HPD line nothing reports the converter up: the same wait as probe's after
 	 * the rails.
 	 */
 	if (!dcp->hdmi_hpd) {
-		msleep(DCP_T6040_RAILS_MS);
+		msleep(DCP_EXT_RAILS_MS);
 		return;
 	}
 	/* A sink raises HPD once the converter is up; without one the whole wait. */
 	ret = read_poll_timeout(gpiod_get_value_cansleep, hpd, hpd, 1000,
-				DCP_T6040_RAILS_MS * USEC_PER_MSEC, false, dcp->hdmi_hpd);
+				DCP_EXT_RAILS_MS * USEC_PER_MSEC, false, dcp->hdmi_hpd);
 	if (hpd < 0)
 		dev_warn(dcp->dev, "HDMI: HPD not readable after the sleep: %d\n", hpd);
 	else if (!ret)
@@ -14423,9 +14422,9 @@ static void dcp_t6040_fixed_phy_up(struct apple_dcp *dcp)
  * firmware start at bind (dcp_wait_ready()): a Type-C cable or the HDMI port's HPD connects it
  * again, and the HPD interrupt is on again. The next sleep's stop waits for this.
  */
-static void dcp_t6040_link_work(struct work_struct *work)
+static void dcp_ext_link_work(struct work_struct *work)
 {
-	struct apple_dcp *dcp = container_of(work, struct apple_dcp, t6040_link_work);
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, ext_link_work);
 	bool plug;
 	int ret;
 
@@ -14439,25 +14438,25 @@ static void dcp_t6040_link_work(struct work_struct *work)
 	 * that the plug cannot come first.
 	 */
 	plug = dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected);
-	WRITE_ONCE(dcp->t6040_plug_wait, plug);
+	WRITE_ONCE(dcp->ext_plug_wait, plug);
 	dcp_enable_typec_work(dcp);
-	if (dcp->t6040_fixed_phy_off)
-		dcp_t6040_fixed_phy_up(dcp);
+	if (dcp->fixed_phy_off)
+		dcp_fixed_phy_up(dcp);
 	/* The HDMI port: a sink behind the converter, which its HPD shows once powered. */
-	if (!plug && dcp_t6040_fixed_hdmi(dcp) && !READ_ONCE(dcp->hdmi_yielded) &&
+	if (!plug && dcp_fixed_hdmi(dcp) && !READ_ONCE(dcp->hdmi_yielded) &&
 	    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0) {
 		plug = true;
-		WRITE_ONCE(dcp->t6040_plug_wait, true);
+		WRITE_ONCE(dcp->ext_plug_wait, true);
 	}
 	dcp_enable_dp2hdmi_hpd(dcp);
 	if (dcp->avep)
 		av_service_connect(dcp);
-	if (plug && READ_ONCE(dcp->t6040_plug_wait)) {
-		mod_delayed_work(system_dfl_wq, &dcp->t6040_plug_wq,
+	if (plug && READ_ONCE(dcp->ext_plug_wait)) {
+		mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq,
 				 msecs_to_jiffies(DCP_S2R_PLUG_MS));
 		return;
 	}
-	WRITE_ONCE(dcp->t6040_relinking, false);
+	WRITE_ONCE(dcp->ext_relinking, false);
 }
 
 /*
@@ -14465,13 +14464,13 @@ static void dcp_t6040_link_work(struct work_struct *work)
  * within DCP_S2R_PLUG_MS: either way the link work is through, and the hotplug worker applies
  * the CRTC state that DRM kept active, or the compositor learns that the display is gone.
  */
-void dcp_t6040_plug_done(struct apple_dcp *dcp, bool plug)
+void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug)
 {
-	if (!xchg(&dcp->t6040_plug_wait, false))
+	if (!xchg(&dcp->ext_plug_wait, false))
 		return;
 	if (!plug)
 		dev_info(dcp->dev, "display not reported back after the sleep\n");
-	WRITE_ONCE(dcp->t6040_relinking, false);
+	WRITE_ONCE(dcp->ext_relinking, false);
 	/*
 	 * The hotplug the plug itself queues may run first and skip this output while it is
 	 * relinking, and an unchanged connector queues none: queue one now.
@@ -14480,12 +14479,12 @@ void dcp_t6040_plug_done(struct apple_dcp *dcp, bool plug)
 		dcp_queue_hotplug(dcp->connector);
 }
 
-static void dcp_t6040_plug_work(struct work_struct *work)
+static void dcp_ext_plug_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     t6040_plug_wq);
+					     ext_plug_wq);
 
-	dcp_t6040_plug_done(dcp, false);
+	dcp_ext_plug_done(dcp, false);
 }
 
 enum dcp_t6041_step { DCP_S2R_FW_STOP, DCP_S2R_WORDS_DOWN, DCP_S2R_START };
@@ -14510,7 +14509,7 @@ static int dcp_t6041_start(bool cold)
 				     dcp_t6041_start_one);
 	if (!ret && host->t6041_power.relink_ext)
 		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
-					     dcp_t6040_ext_start_one);
+					     dcp_ext_start_one);
 	return ret;
 }
 

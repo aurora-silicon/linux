@@ -1591,7 +1591,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
-	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
+	} else if (dcp_ext_relinks() && crtc && crtc->state && crtc->state->active &&
 		   !dcp_mode_settable(dcp, &crtc->state->mode) &&
 		   !dcp_typec_follows_crtc(dcp)) {
 		/*
@@ -2095,7 +2095,7 @@ void dcp_hotplug(struct work_struct *work)
 	 * mode list: the plug that follows reads that list, so a link recovery
 	 * pending for the old one would only take the new link down.
 	 */
-	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks())
+	if (!READ_ONCE(connector->connected) && dcp_ext_relinks())
 		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
@@ -2152,7 +2152,7 @@ void dcp_hotplug(struct work_struct *work)
 		   !READ_ONCE(dcp->typec_enable_pending) &&
 		   !READ_ONCE(dcp->mode_state.changing) &&
 		   /* T6040 S2R: applied again once the link work is through. */
-		   !READ_ONCE(dcp->t6040_relinking) &&
+		   !READ_ONCE(dcp->ext_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
 		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
 		bool power_cycle = dcp_uses_t6020_tunnel_flow(dcp);
@@ -4015,9 +4015,9 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	 * leaves the pipe off ("Modeset done, but pipe not enabled") and
 	 * fails.  dcp_poweron() and the flips leave the firmware alone until
 	 * then too; the hotplug worker sets the mode of the CRTC that is
-	 * still active once the link work is through (dcp_t6040_plug_done()).
+	 * still active once the link work is through (dcp_ext_plug_done()).
 	 */
-	if (READ_ONCE(dcp->t6040_relinking))
+	if (READ_ONCE(dcp->ext_relinking))
 		return 0;
 
 	/* Resume from disk: the restart sets the mode (see dcp_hib_recommit()). */
@@ -4880,7 +4880,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 
 	/* T6040 S2R: no swap until the external link work is through. */
-	if (READ_ONCE(dcp->t6040_relinking)) {
+	if (READ_ONCE(dcp->ext_relinking)) {
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
