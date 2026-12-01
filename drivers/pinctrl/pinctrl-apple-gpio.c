@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 
@@ -56,6 +57,11 @@ struct apple_gpio_pinctrl {
 	unsigned long *saved_valid;
 	/* Pins this driver has written. Others belong to someone else. */
 	unsigned long *touched;
+	/* The pins' words across a deep sleep that cuts this block's power */
+	u32 *sleep_cfg;
+	unsigned long *sleep_skip;
+	u32 sleep_input_enable;
+	bool sleep_saved;
 	struct apple_gpio_irq_group irqgrps[];
 };
 
@@ -83,6 +89,12 @@ struct apple_gpio_pinctrl {
 #define REG_GPIOx_LOCK       BIT(21)
 #define REG_GPIOx_DRIVE_STRENGTH1 GENMASK(23, 22)
 #define REG_IRQ(g, x)        (0x800 + 0x40 * (g) + 4 * ((x) >> 5))
+/*
+ * Input receivers of the whole block. The boot firmware sets this, and it reads
+ * 0 once the block has lost power. While it is clear every input reads low, so
+ * a level-low IRQ fires forever although nothing drives the line.
+ */
+#define REG_INPUT_ENABLE     0xc48
 
 static const struct regmap_config regmap_config = {
 	.reg_bits = 32,
@@ -421,6 +433,27 @@ static const struct irq_chip apple_gpio_irqchip = {
 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
 
+/*
+ * The same for a block whose pins are saved for a deep sleep. Every pin shares
+ * the group IRQs, which stay open, so the pins that are not wake sources are
+ * masked as the sleep starts instead of at their first interrupt. The save then
+ * holds the modes the IRQ core unmasks again, through the regmap, on resume, and
+ * no pin is masked after it. Wake sources a driver disabled are enabled for the
+ * sleep.
+ */
+static const struct irq_chip apple_gpio_irqchip_sleep = {
+	.name			= "Apple-GPIO",
+	.irq_startup		= apple_gpio_irq_startup,
+	.irq_ack		= apple_gpio_irq_ack,
+	.irq_mask_ack		= apple_gpio_irq_mask_ack,
+	.irq_mask		= apple_gpio_irq_mask,
+	.irq_unmask		= apple_gpio_irq_unmask,
+	.irq_set_type		= apple_gpio_irq_set_type,
+	.flags			= IRQCHIP_IMMUTABLE | IRQCHIP_SKIP_SET_WAKE |
+				  IRQCHIP_MASK_ON_SUSPEND | IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
+	GPIOCHIP_IRQ_RESOURCE_HELPERS,
+};
+
 /* Probe & register */
 
 struct apple_gpio_hw {
@@ -430,11 +463,20 @@ struct apple_gpio_hw {
 	 * only within the valid GPIO registers minus gpio-reserved-ranges.
 	 */
 	bool no_regcache;
+	/*
+	 * The block a sleep controller names as the one whose pins a deep sleep
+	 * resets keeps them itself: saved and put back by this driver.
+	 */
+	bool sleep_save;
 };
 
 /* T8140 (A18 Pro) and T8132 (M4) both have faulting slots in this block. */
 static const struct apple_gpio_hw apple_gpio_uncached_hw = {
 	.no_regcache = true,
+};
+
+static const struct apple_gpio_hw apple_gpio_t6000_hw = {
+	.sleep_save = true,
 };
 
 static int apple_gpio_regmap_access(struct device *dev, unsigned int npins,
@@ -486,6 +528,70 @@ static int apple_gpio_regmap_access(struct device *dev, unsigned int npins,
 	return 0;
 }
 
+/*
+ * Only a block whose power domain can go down loses its pins in a deep sleep:
+ * on T6000 that is the AP block. The NUB block sits in an always-on domain, and
+ * the SMC and AOP blocks have no domain at all.
+ */
+static bool apple_gpio_domain_can_power_down(struct device *dev)
+{
+	struct device_node *pd;
+	bool ret;
+
+	pd = of_parse_phandle(dev->of_node, "power-domains", 0);
+	if (!pd)
+		return false;
+
+	ret = !of_property_read_bool(pd, "apple,always-on");
+	of_node_put(pd);
+
+	return ret;
+}
+
+/*
+ * A T6000 deep sleep cuts the AP block's power with the SoC, and the block comes
+ * back with every pin reset. The sleep controller names that block
+ * ("apple,pinctrl") and the pins to leave alone ("apple,pinctrl-skip-pins", the
+ * ADT's no-restore-gpio-pins, which macOS does not put back either).
+ */
+static int apple_gpio_sleep_init(struct apple_gpio_pinctrl *pctl, unsigned int npins)
+{
+	struct device *dev = pctl->dev;
+	struct device_node *np, *pins;
+	u32 pin;
+	int i, n;
+
+	if (!apple_gpio_domain_can_power_down(dev))
+		return 0;
+
+	for_each_node_with_property(np, "apple,pinctrl") {
+		if (!of_device_is_available(np))
+			continue;
+		pins = of_parse_phandle(np, "apple,pinctrl", 0);
+		of_node_put(pins);
+		if (pins == dev->of_node)
+			break;
+	}
+	if (!np)
+		return 0;
+
+	pctl->sleep_cfg = devm_kcalloc(dev, npins, sizeof(*pctl->sleep_cfg), GFP_KERNEL);
+	pctl->sleep_skip = devm_bitmap_zalloc(dev, npins, GFP_KERNEL);
+	if (!pctl->sleep_cfg || !pctl->sleep_skip) {
+		of_node_put(np);
+		return -ENOMEM;
+	}
+
+	n = of_property_count_u32_elems(np, "apple,pinctrl-skip-pins");
+	for (i = 0; i < n; i++)
+		if (!of_property_read_u32_index(np, "apple,pinctrl-skip-pins", i, &pin) &&
+		    pin < npins)
+			set_bit(pin, pctl->sleep_skip);
+	of_node_put(np);
+
+	return 0;
+}
+
 static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 {
 	struct gpio_irq_chip *girq = &pctl->gpio_chip.irq;
@@ -507,7 +613,10 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 	if (girq->num_parents) {
 		int i;
 
-		gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
+		if (pctl->sleep_cfg)
+			gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip_sleep);
+		else
+			gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
 		girq->parent_handler = apple_gpio_irq_handler;
 
 		girq->parents = kmalloc_array(girq->num_parents,
@@ -639,6 +748,12 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+	if (hw && hw->sleep_save) {
+		res = apple_gpio_sleep_init(pctl, npins);
+		if (res)
+			return res;
+	}
+
 	for (i = 0; i < npins; i++) {
 		pins[i].number = i;
 		pins[i].name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "PIN%u", i);
@@ -685,11 +800,113 @@ static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
 	{ .compatible = "apple,t8132-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6050-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6030-pinctrl", .data = &apple_gpio_uncached_hw },
+	{ .compatible = "apple,t6000-pinctrl", .data = &apple_gpio_t6000_hw },
 	{ .compatible = "apple,t8103-pinctrl", },
 	{ .compatible = "apple,pinctrl", },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_gpio_pinctrl_of_match);
+
+/* Deep sleep */
+
+/*
+ * The bits that tell whether a pin kept its configuration. DATA only counts
+ * on a GPIO output; on any other pin it follows the pad.
+ */
+static u32 apple_gpio_sleep_mask(u32 cfg)
+{
+	if (!FIELD_GET(REG_GPIOx_PERIPH, cfg) &&
+	    FIELD_GET(REG_GPIOx_MODE, cfg) == REG_GPIOx_OUT)
+		return ~0U;
+
+	return ~(u32)REG_GPIOx_DATA;
+}
+
+/*
+ * The block keeps its power through every system sleep until the sleep itself
+ * cuts it: the sleep's last steps need the GPIO domain on.
+ *
+ * A deep sleep (a firmware-driven suspend to RAM) takes the domain down with the
+ * SoC. Every pin is saved here, after its consumers' noirq suspend and after
+ * suspend_device_irqs() masked the pins that are not wake sources, so the saved
+ * IRQ modes are the ones the IRQ core unmasks again on resume. s2idle stays as
+ * it was.
+ */
+static void apple_gpio_sleep_save(struct apple_gpio_pinctrl *pctl)
+{
+	unsigned int pin;
+
+	if (!pctl->sleep_cfg)
+		return;
+
+	device_set_awake_path(pctl->dev);
+	if (pm_suspend_target_state != PM_SUSPEND_MEM || !pm_suspend_via_firmware())
+		return;
+
+	for (pin = 0; pin < pctl->pinctrl_desc.npins; pin++)
+		pctl->sleep_cfg[pin] = readl_relaxed(pctl->base + REG_GPIO(pin));
+	pctl->sleep_input_enable = readl_relaxed(pctl->base + REG_INPUT_ENABLE);
+	pctl->sleep_saved = true;
+}
+
+/*
+ * By now the sleep's .wake has the domain on again, and no consumer has resumed.
+ * Only pins that changed are written, so this does nothing when the block kept
+ * its state. The writes go through the regmap so its cache follows: a
+ * regcache_sync() would skip every register that equals the cached value. The
+ * pins the sleep controller lists are left alone, and so are the IRQ status
+ * registers: a bit latched there is for the IRQ handler to see.
+ */
+static void apple_gpio_sleep_restore(struct apple_gpio_pinctrl *pctl)
+{
+	struct device *dev = pctl->dev;
+	unsigned int pin, first = 0, lost = 0, stuck = 0;
+	u32 cfg, saved, first_cfg = 0;
+
+	if (!pctl->sleep_saved)
+		return;
+	pctl->sleep_saved = false;
+
+	/* First, so the pins below come back with their real input levels */
+	cfg = readl_relaxed(pctl->base + REG_INPUT_ENABLE);
+	if (cfg != pctl->sleep_input_enable) {
+		writel_relaxed(pctl->sleep_input_enable, pctl->base + REG_INPUT_ENABLE);
+		dev_dbg(dev, "restored the input enable after a deep sleep (was 0x%x)\n", cfg);
+	}
+
+	for (pin = 0; pin < pctl->pinctrl_desc.npins; pin++) {
+		if (test_bit(pin, pctl->sleep_skip))
+			continue;
+
+		saved = pctl->sleep_cfg[pin];
+		cfg = readl_relaxed(pctl->base + REG_GPIO(pin));
+		if (!((cfg ^ saved) & apple_gpio_sleep_mask(saved)))
+			continue;
+
+		if (!lost++) {
+			first = pin;
+			first_cfg = cfg;
+		}
+
+		if (regmap_write(pctl->map, REG_GPIO(pin), saved)) {
+			stuck++;
+			continue;
+		}
+
+		cfg = readl_relaxed(pctl->base + REG_GPIO(pin));
+		if ((cfg ^ saved) & apple_gpio_sleep_mask(saved))
+			stuck++;
+	}
+
+	if (!lost)
+		dev_dbg(dev, "pins kept their configuration through a deep sleep\n");
+	else
+		dev_dbg(dev, "restored %u pins after a deep sleep (pin %u was 0x%08x, saved 0x%08x)\n",
+			lost, first, first_cfg, pctl->sleep_cfg[first]);
+
+	if (stuck)
+		dev_warn(dev, "%u pins did not take their saved configuration\n", stuck);
+}
 
 /*
  * A firmware-driven suspend powers this block off, and neither the pin core nor
@@ -701,6 +918,7 @@ static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
 	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
 	unsigned int i;
 
+	apple_gpio_sleep_save(pctl);
 	if (!pctl->saved || pm_suspend_target_state != PM_SUSPEND_MEM ||
 	    !pm_suspend_via_firmware())
 		return 0;
@@ -722,6 +940,7 @@ static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
 	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
 	unsigned int i, val, restored = 0;
 
+	apple_gpio_sleep_restore(pctl);
 	if (!pctl->saved || !pm_resume_via_firmware())
 		return 0;
 
