@@ -49,6 +49,7 @@ static_assert!(PREPARE_REPLY_LEN <= 0x4000 && RESUME_AUTH_LEN <= 0x4000);
 /// What the service gives a hibernation writer before the image is committed.
 /// Kept by the writer until the resume, then cleared.
 #[allow(dead_code)]
+#[allow(dead_code)]
 pub(crate) struct Prepared {
     pub(crate) wrapped_image_key: [u8; WRAPPED_KEY_LEN],
     pub(crate) boot_word: u32,
@@ -73,6 +74,54 @@ pub(crate) fn split_prepare_reply(bytes: &[u8]) -> Option<Prepared> {
         boot_word,
         resume_authorization,
     })
+}
+
+
+/// The endpoint's two exchanges, named by the opcode the enclave reads from
+/// `ty` (byte 2 of `msg0`). A reply carries its status in the same field;
+/// `0` is success. Recovered from the enclave's own hibernation client, not
+/// guessed: the prepare opcode is `0`, the resume opcode `1`.
+pub(crate) const HIBE_OP_PREPARE: u8 = 0x00;
+pub(crate) const HIBE_OP_RESUME: u8 = 0x01;
+pub(crate) const HIBE_STATUS_OK: u8 = 0x00;
+
+/// One page each way, as the layout word advertises: the prepare reply is
+/// read from the inbound buffer, the resume authorisation written to the
+/// outbound one. Same size as the enclave's other per-endpoint buffers.
+pub(crate) const HIBE_OOL_INBOUND: usize = 0x4000;
+pub(crate) const HIBE_OOL_OUTBOUND: usize = 0x4000;
+static_assert!(PREPARE_REPLY_LEN <= HIBE_OOL_INBOUND && RESUME_AUTH_LEN <= HIBE_OOL_OUTBOUND);
+
+/// Builds a request to the endpoint: the endpoint in `ep`, the opcode in
+/// `ty`, nothing inline. The payload, when there is one, travels in the
+/// outbound buffer and the reply in the inbound one.
+#[allow(dead_code)]
+const fn hibe_request(op: u8) -> Message {
+    Message {
+        msg0: (EP_HIBE as u64) | ((op as u64) << MSG_TYPE_SHIFT),
+        msg1: 0,
+    }
+}
+
+/// Prepare (op0): asked before the image is committed; the reply fills the
+/// inbound buffer with one [`PREPARE_REPLY_LEN`] reply. Carries no payload.
+#[allow(dead_code)]
+pub(crate) fn prepare_request() -> Message {
+    hibe_request(HIBE_OP_PREPARE)
+}
+
+/// Resume (op1): asked on the cold boot that resumes the image, after the
+/// [`RESUME_AUTH_LEN`] authorisation has been written to the outbound buffer.
+#[allow(dead_code)]
+pub(crate) fn resume_request() -> Message {
+    hibe_request(HIBE_OP_RESUME)
+}
+
+/// A reply on the endpoint is for us only when it names the endpoint and its
+/// status field is clear.
+#[allow(dead_code)]
+pub(crate) fn hibe_reply_ok(f: &Fields) -> bool {
+    f.ep == EP_HIBE && f.ty == HIBE_STATUS_OK
 }
 
 impl SepData {
@@ -170,5 +219,39 @@ mod tests {
         let mut long = [0u8; PREPARE_REPLY_LEN + 1];
         long[..PREPARE_REPLY_LEN].copy_from_slice(&r);
         assert!(split_prepare_reply(&long).is_none());
+    }
+
+    #[test]
+    fn the_request_words_carry_the_endpoint_and_opcode() {
+        // Prepare: endpoint in ep, opcode 0 in ty, nothing else.
+        let p = decode(&prepare_request());
+        assert_eq!(p.ep, EP_HIBE);
+        assert_eq!(p.ty, HIBE_OP_PREPARE);
+        assert_eq!(prepare_request().msg0, EP_HIBE as u64);
+        assert_eq!(prepare_request().msg1, 0);
+
+        // Resume: endpoint in ep, opcode 1 in ty. The opcode sits in byte 2,
+        // matching the enclave client's inline word (0x1_0000 before the
+        // endpoint byte is added).
+        let r = decode(&resume_request());
+        assert_eq!(r.ep, EP_HIBE);
+        assert_eq!(r.ty, HIBE_OP_RESUME);
+        assert_eq!(resume_request().msg0, (EP_HIBE as u64) | (1u64 << MSG_TYPE_SHIFT));
+        assert_eq!(resume_request().msg0 & !0xff, 0x1_0000);
+    }
+
+    #[test]
+    fn a_reply_is_ours_only_when_named_and_clear() {
+        let ok = decode(&Message { msg0: EP_HIBE as u64, msg1: 0 });
+        assert!(hibe_reply_ok(&ok));
+        // A non-zero status is an error, not for us to accept.
+        let err = decode(&Message {
+            msg0: (EP_HIBE as u64) | (1u64 << MSG_TYPE_SHIFT),
+            msg1: 0,
+        });
+        assert!(!hibe_reply_ok(&err));
+        // A reply naming another endpoint is not ours.
+        let other = decode(&Message { msg0: EP_SKS as u64, msg1: 0 });
+        assert!(!hibe_reply_ok(&other));
     }
 }
