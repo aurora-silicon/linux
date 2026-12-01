@@ -887,6 +887,12 @@ struct apple_sleep {
 	bool usb_down_ran;
 	/* The PMGR block "ps" maps, for the power controllers' nodes. */
 	struct resource ps_res;
+	/*
+	 * The same block where a SoC's own map_regs maps it under another name: only the
+	 * engine reset looks its power controllers up there, apple_sleep_domain_set() and its
+	 * driver-down words keep to ps_res.
+	 */
+	struct resource ps_window;
 	/* Its words a driver took down with apple_sleep_domain_set() and hasn't raised. */
 	unsigned long *driver_down;
 	void __iomem *clk_mux;
@@ -3144,6 +3150,11 @@ static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *
 	ours = idx >= 0 && parent && !of_address_to_resource(s->dev->of_node, idx, &ps) &&
 	       !of_address_to_resource(parent, 0, &res) && res.start == ps.start &&
 	       !of_property_read_u32(pd, "reg", offset);
+	if (!ours && parent && resource_size(&s->ps_window))
+		ours = !of_address_to_resource(parent, 0, &res) &&
+		       res.start == s->ps_window.start &&
+		       !of_property_read_u32(pd, "reg", offset) && !(*offset % 4) &&
+		       *offset + 4 <= resource_size(&s->ps_window);
 	of_node_put(parent);
 
 	return ours;
