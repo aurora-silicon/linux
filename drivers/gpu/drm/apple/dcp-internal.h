@@ -429,6 +429,8 @@ struct apple_dcp_hw_data {
 	 * properties after it are not parsed (afk_recv_handle_init()).
 	 */
 	bool afk_announced_names;
+	/* Match firmware-27 AFK services by announced name if identity is missing. */
+	bool afk_name_fallback;
 	/*
 	 * How long AFK waits for the firmware to start or stop an endpoint
 	 * and to answer a command or service call (afk_timeout_ms()); zero

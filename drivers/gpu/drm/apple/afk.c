@@ -1911,12 +1911,14 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		      ep->dcp->hw.firmware_compat == DCP_FIRMWARE_H17P) ||
 		     ep->dcp->v27_j714s ||
 		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-		      dcp_has_external_output(ep->dcp)) ||
+		      (dcp_has_external_output(ep->dcp) ||
+		       ep->dcp->hw.afk_name_fallback)) ||
 		     (ep->dcp->v27_sleep_transport && !strcmp(name, "md-manager")))) {
 			/*
 			 * H17G and firmware-27 T8142 can omit EPIC identity
 			 * for powerlog-service. J716c's sleep transport
 			 * admits only md-manager by name here.
+			 * hw.afk_name_fallback covers firmware-27 T6030 internal DCP.
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
