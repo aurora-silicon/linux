@@ -7,9 +7,8 @@
 #include <linux/atomic.h>
 #include <linux/export.h>
 #include <linux/soc/apple/panel-notch.h>
-#include <linux/wordpart.h>
 
-/* panel_rows in the high word, top in the low one: one state, read whole. */
+/* apple_panel_notch_pack(): one state, written and read whole. */
 static atomic64_t apple_panel_notch_state = ATOMIC64_INIT(0);
 
 /**
@@ -21,11 +20,7 @@ static atomic64_t apple_panel_notch_state = ATOMIC64_INIT(0);
  */
 void apple_panel_notch_publish(u32 panel_rows, u32 top)
 {
-	u64 state = 0;
-
-	if (panel_rows && top < panel_rows)
-		state = (u64)panel_rows << 32 | top;
-	atomic64_set(&apple_panel_notch_state, state);
+	atomic64_set(&apple_panel_notch_state, apple_panel_notch_pack(panel_rows, top));
 }
 EXPORT_SYMBOL_GPL(apple_panel_notch_publish);
 
@@ -36,11 +31,6 @@ EXPORT_SYMBOL_GPL(apple_panel_notch_publish);
  */
 struct apple_panel_notch apple_panel_notch_get(void)
 {
-	u64 state = atomic64_read(&apple_panel_notch_state);
-
-	return (struct apple_panel_notch){
-		.panel_rows = upper_32_bits(state),
-		.top = lower_32_bits(state),
-	};
+	return apple_panel_notch_unpack(atomic64_read(&apple_panel_notch_state));
 }
 EXPORT_SYMBOL_GPL(apple_panel_notch_get);

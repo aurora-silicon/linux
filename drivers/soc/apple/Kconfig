@@ -27,7 +27,7 @@ config APPLE_PANEL_NOTCH_KUNIT_TEST
 	select APPLE_PANEL_NOTCH
 	default KUNIT_ALL_TESTS
 	help
-	  Publish and read the panel notch geometry, and map a touch axis
+	  Pack and unpack the panel notch record, and map a touch axis
 	  that spans the whole panel onto the picture below a hidden notch:
 	  the band is dropped, the edges stay the axis's edges. The tests
 	  touch no hardware.
