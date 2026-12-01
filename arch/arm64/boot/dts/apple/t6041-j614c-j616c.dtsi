@@ -2997,3 +2997,11 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * Allow ps_atc3_common to power off when dcpext0, atcphy3, and atcphy3_xbar
+ * are all idle-suspended, matching ps_atc0..2_common.
+ */
+&ps_atc3_common {
+	/delete-property/ apple,always-on;
+};
