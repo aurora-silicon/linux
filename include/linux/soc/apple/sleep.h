@@ -187,6 +187,12 @@ void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb);
 void apple_sleep_usb_slp_ddr(bool up);
 
 /*
+ * A coprocessor that stays live through a sleep with retained DRAM buffers
+ * votes to keep DRAM powered across sleep on SoCs whose sleep engine drops it.
+ */
+void apple_sleep_coproc_slp_ddr(bool up);
+
+/*
  * A Type-C port in use asks for its always-on USB domain to stay up through the next sleep,
  * and takes the request back after it. Returns whether the domain will be kept.
  */
@@ -453,6 +459,10 @@ static inline void apple_sleep_usb_asleep_notifier_unregister(struct notifier_bl
 }
 
 static inline void apple_sleep_usb_slp_ddr(bool up)
+{
+}
+
+static inline void apple_sleep_coproc_slp_ddr(bool up)
 {
 }
 
