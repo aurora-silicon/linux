@@ -288,14 +288,6 @@
 	apple,sleep-ssps-rules;
 };
 
-/*
- * J813's SMC is told of a deep sleep after SEP and the other coprocessors
- * have stopped (aurora-silicon/linux#3172).
- */
-&smc {
-	apple,sleep-late-notice;
-};
-
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
 };
