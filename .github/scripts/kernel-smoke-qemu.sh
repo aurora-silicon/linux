@@ -28,6 +28,13 @@ QEMU_TIMEOUT=${QEMU_TIMEOUT:-9000}
 # Per-module watchdog. Compute-heavy KUnit suites (raid6) need more than two
 # minutes under emulation on the hosted ARM runners.
 MOD_TIMEOUT=${MOD_TIMEOUT:-300}
+if [[ ! "$MOD_TIMEOUT" =~ ^[0-9]+$ ]]; then
+	echo "MOD_TIMEOUT must be a whole number of seconds" >&2
+	exit 2
+fi
+# Most modules finish well under a second. Keep the watchdog's duration
+# in seconds while checking for completion at decisecond intervals.
+MOD_TIMEOUT_POLLS=$((10 * 10#$MOD_TIMEOUT))
 
 mkdir -p "$OUT"
 R=$(mktemp -d "$OUT/initramfs.XXXXXX")
@@ -62,7 +69,7 @@ while read -r path; do
 	echo "smoke-load \$m" > /dev/kmsg
 	modprobe "\$m" > /tmp/out 2>&1 &
 	pid=\$!; t=0
-	while kill -0 \$pid 2>/dev/null && [ \$t -lt $MOD_TIMEOUT ]; do sleep 1; t=\$((t + 1)); done
+	while kill -0 \$pid 2>/dev/null && [ \$t -lt $MOD_TIMEOUT_POLLS ]; do sleep 0.1; t=\$((t + 1)); done
 	if kill -0 \$pid 2>/dev/null; then echo "SMOKE-HANG \$m"; continue; fi
 	if wait \$pid; then echo "SMOKE-OK \$m"
 	elif grep -q "No such device" /tmp/out; then echo "SMOKE-NODEV \$m"
