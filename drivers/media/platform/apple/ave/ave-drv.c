@@ -294,10 +294,11 @@ static const struct ave_variant ave_t8140 = {
 static const struct ave_fw_build ave_t6050_builds[] = {
 	{ "26A428", 0x154000, 0x134000, AVE_FW_TEXT_CRC_T6050_26A428, 0x4224 },
 	/*
-	 * macOS 27.3 beta 1 (iBoot 20457.60.65): TEXT is 0x4000 larger, DATA
-	 * keeps its size. It starts as 26A428 does and takes 26A428's command
-	 * layout (ave_layout_for_crc()).
+	 * 26B123 and 26C5035: TEXT is 0x4000 larger, DATA keeps its size.
+	 * Both start as 26A428 does and take 26A428's command layout
+	 * (ave_layout_for_crc()).
 	 */
+	{ "26B123", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B123 },
 	{ "26C5035", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26C5035 },
 	/* macOS 27.2: 26A428's command layout, as the 27.2 build of the M5 (T8142). */
 	{ "26B8125", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B8125 },
@@ -585,7 +586,10 @@ static int ave_map_dapf(struct ave_dev *ave, struct device_node *dart)
 	if (idx < 0)
 		return 0;
 	if (ave->dapf) {
-		dev_warn(ave->dev, "%pOF: a second DART filter; keeping the first\n", dart);
+		/* A DART that carries several of our streams comes up once per stream. */
+		if (of_address_to_resource(dart, idx, &res) || res.start != ave->dapf_phys)
+			dev_warn(ave->dev, "%pOF: a second DART filter; keeping the first\n",
+				 dart);
 		return 0;
 	}
 	if (of_address_to_resource(dart, idx, &res) ||

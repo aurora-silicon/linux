@@ -107,10 +107,10 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         } else {
             0
         }
-        // The M3 (T8122) on the 27.2 firmware takes the HAL200-form direct compute launch,
-        // spill word included (measured on J615); its HAL generation stays HAL_LEGACY, so report
-        // the launch on its own. Other rows: G16G is HAL200 already; T6030 is unmeasured.
-        | if gpu.cfg.chip_id == 0x8122 {
+        // The G15 27.2 firmware takes the HAL200-form direct compute launch, spill word
+        // included, while the GPU's HAL generation stays HAL_LEGACY: report the launch on its
+        // own (hw::FwAbi::compute_ti_spill_launch).
+        | if gpu.abi.compute_ti_spill_launch() {
             crate::file::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
         } else {
             0

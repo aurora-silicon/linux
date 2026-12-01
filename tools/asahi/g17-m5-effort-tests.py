@@ -10,9 +10,13 @@ and `Effort` / `BusyRuns` from `drivers/gpu/drm/asahi/g17/power.rs`, verifying:
 3. M5 publishes FULL_EFFORT when `compute_waited == true` (scoped pure-compute syncobj waits).
 4. M5 publishes 0 when none of `waited`, `bound`, or `compute_waited` hold (paced work with
    idle gaps >= 2 ms) and decays cleanly back to 0 after IDLE_HOLD_NS of idle.
+5. `idle_check()` in `drivers/gpu/drm/asahi/g17/mod.rs` arms the idle recheck when a direct
+   submission was submitted and already retired before it ran: the work in flight it passes to
+   `Effort::idle()` and `idle_hold()` (evaluated from its source) is false then.
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,6 +40,20 @@ def item(source, signature):
 def build_harness(mutation=None):
     init_src = (G17 / 'initdata.rs').read_text()
     power_src = (G17 / 'power.rs').read_text()
+    mod_src = (G17 / 'mod.rs').read_text()
+
+    idle_fn = item(mod_src, 'fn idle_check(')
+    if mutation == 'idle-counts-submitted':
+        idle_fn = idle_fn.replace('self.effort.idle(now_ns, in_flight)',
+                                  'self.effort.idle(now_ns, in_flight || submitted)', 1)
+    idle_args = [' '.join(a.split()) for a in
+                 re.findall(r'self\s*\.\s*effort\s*\.\s*idle\(\s*now_ns\s*,\s*([^)]*?)\s*,?\s*\)',
+                            idle_fn)]
+    hold_args = [' '.join(a.split()) for a in
+                 re.findall(r'self\s*\.\s*idle_hold\(\s*now_ns\s*,\s*([^)]*?)\s*,?\s*\)', idle_fn)]
+    assert len(idle_args) == 1 and len(hold_args) == 1, (idle_args, hold_args)
+    for arg in idle_args + hold_args:
+        assert re.fullmatch(r'[a-z_ |!&()]+', arg), arg
 
     sub_fn = item(init_src, 'pub(super) fn submission_effort(').replace('pub(super) ', '')
     if mutation == 'm5-ignores-bound':
@@ -135,6 +153,35 @@ fn main() {{
     assert!(!runs.bound(paced, hold_ticks, idle_ticks));
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, false), 0);
 
+    // idle_check(): a direct submission submitted and retired before the check, so the port's
+    // submission count moved but nothing is in flight. The effort must arm its recheck (and
+    // later clear), and the idle hold must see no work, or the effort stays full until the
+    // next submission.
+    {{
+        let in_flight = false;
+        let submitted = true;
+        let mut direct = Effort::new();
+        direct.submit();
+        assert_eq!(
+            direct.idle(5_000_000, {idle_args[0]}),
+            IdleAction::Recheck(IDLE_HOLD_NS),
+            "idle_check() must arm the idle recheck when the submission already retired",
+        );
+        assert_eq!(direct.idle(5_000_000 + IDLE_HOLD_NS, {idle_args[0]}), IdleAction::Clear);
+        assert!(!({hold_args[0]}), "idle_hold() must see no work in flight");
+        let _ = (in_flight, submitted);
+    }}
+    // ... and work still in flight keeps the effort and the hold, retired or not.
+    for submitted in [false, true] {{
+        let in_flight = true;
+        let mut busy = Effort::new();
+        busy.submit();
+        assert_eq!(busy.idle(5_000_000, {idle_args[0]}), IdleAction::None,
+                   "idle_check() must keep the effort while work is in flight");
+        assert!({hold_args[0]}, "idle_hold() must see the work in flight");
+        let _ = submitted;
+    }}
+
     println!("PASS g17-m5-effort-tests");
 }}
 '''
@@ -142,7 +189,7 @@ fn main() {{
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['m5-ignores-bound'])
+    parser.add_argument('--mutation', choices=['m5-ignores-bound', 'idle-counts-submitted'])
     args = parser.parse_args()
     src = build_harness(args.mutation)
     rustc = os.environ.get('HOSTRUSTC', 'rustc')

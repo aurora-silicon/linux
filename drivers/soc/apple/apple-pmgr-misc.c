@@ -737,6 +737,27 @@ static int apple_pmgr_write_disp(struct apple_pmgr_misc *misc, u32 pstate)
 	return 0;
 }
 
+/*
+ * Whether a rail has settled (not stepping, actual == desired) below its
+ * active state. A T8103 deep sleep leaves the fabric there (p-state 3 of 4 on
+ * the J313) and nothing but this driver steps it back, so waiting for the
+ * active state to appear never ends: such a rail is raised with writes.
+ */
+static bool apple_pmgr_settled_below_active(struct apple_pmgr_misc *misc,
+					    enum sys_device dev)
+{
+	u32 val;
+
+	if (!misc->devices[dev].base)
+		return false;
+	val = readl_relaxed(misc->devices[dev].base + APPLE_CLKGEN_PSTATE);
+	if (misc->single_step && (val & APPLE_CLKGEN_PSTATE_BUSY))
+		return false;
+	return FIELD_GET(APPLE_CLKGEN_PSTATE_ACTUAL, val) ==
+	       FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val) &&
+	       FIELD_GET(APPLE_CLKGEN_PSTATE_ACTUAL, val) < misc->devices[dev].active_state;
+}
+
 /* Raise to the boot p-state and wait until the hardware reports it. */
 static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc)
 {
@@ -748,7 +769,8 @@ static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc)
 	/* PMP firmware owns the fabric; holds delegate to it. */
 	if (misc->pmp_owned || misc->fabric_now == active)
 		return 0;
-	if (misc->single_step && misc->devices[DEV_FABRIC].suspend_state == active) {
+	if (misc->single_step && misc->devices[DEV_FABRIC].suspend_state == active &&
+	    !apple_pmgr_settled_below_active(misc, DEV_FABRIC)) {
 		ret = readl_poll_timeout(misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
@@ -778,7 +800,7 @@ static int apple_pmgr_raise_dcs(struct apple_pmgr_misc *misc)
 	if (misc->pmp_owned || !misc->devices[DEV_DCS].base ||
 	    misc->dcs_data || misc->dcs_now == active)
 		return 0;
-	if (!misc->idle_dcs_pstate) {
+	if (!misc->idle_dcs_pstate && !apple_pmgr_settled_below_active(misc, DEV_DCS)) {
 		ret = readl_poll_timeout(misc->devices[DEV_DCS].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
