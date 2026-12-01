@@ -325,9 +325,6 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 	if (active && !gpu->active && gpu->wake)
 		mod_delayed_work(system_freezable_power_efficient_wq, gpu->wake, 0);
 	gpu->active = active;
-	/* A new burst after idle starts from the top, not from an old share. */
-	if (!active)
-		gpu->busy_valid = false;
 	gpu->updated_ns = ktime_get_mono_fast_ns();
 	gpu->sequence++;
 	spin_unlock_irqrestore(&gpu->lock, flags);
@@ -354,10 +351,30 @@ void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille)
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
 
+/**
+ * apple_clpc_gpu_clear_busy() - Forget the GPU busy share after genuine idle
+ * @gpu: the GPU input, from apple_clpc_gpu_get()
+ *
+ * Returns reported GPU work to the top column of &struct apple_clpc_hw.gpu_busy
+ * until the driver reports a fresh window via apple_clpc_gpu_set_busy().
+ */
+void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
+{
+	unsigned long flags;
+
+	if (!gpu)
+		return;
+	spin_lock_irqsave(&gpu->lock, flags);
+	gpu->busy_valid = false;
+	spin_unlock_irqrestore(&gpu->lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_clear_busy);
+
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	if (gpu) {
 		apple_clpc_gpu_set_active(gpu, false);
+		apple_clpc_gpu_clear_busy(gpu);
 		kref_put(&gpu->ref, apple_clpc_gpu_free);
 	}
 }
@@ -2233,22 +2250,28 @@ static int apple_clpc_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_clpc_pm_ops, apple_clpc_suspend,
 				apple_clpc_resume);
 
-/* Only the stock M5/F3 busy floor is qualified on T8132. Do not invent
- * intermediate frequency-to-memory tables; idle can still release the vote.
+/*
+ * T8132: DCS states 0-5 on rail 0, fabric states 0-3 on rail 1. Step the
+ * CPU memory floor by frequency quartile and require three busy samples in
+ * a row (12 ms), as on T6040, so brief interactive bursts and low-clocked
+ * E-core work do not hold top DCS/fabric voltage states. Top-quartile CPU
+ * work still requests DCS 5 / fabric 3 for full memory bandwidth.
  *
  * The G16 firmware keeps graphics powered while the GPU idles, so its power
  * state would hold the floor up all the time: on J713 that keeps the DCS and
  * the fabric at their top states at an idle desktop, about 0.45 W more than
  * with the floor released. The GPU driver reports its work instead, as on
- * T6040, and gets the M5/F3 floor while it has work in flight. Without that
- * floor, rendering is about 45% slower.
+ * T6040, and gets the M5/F3 floor (or DT busy-share ladder where present)
+ * while it has work in flight. Without that floor, rendering is about 45%
+ * slower.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
 	.map = {
-		[APPLE_CLPC_DCS] = { 5, 5, 5, 5 },
-		[APPLE_CLPC_SOC] = { 3, 3, 3, 3 },
+		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
+		[APPLE_CLPC_SOC] = { 0, 0, 1, 3 },
 	},
+	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
 };
@@ -2378,20 +2401,32 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 /*
  * T8142: DCS states 0-7 on rail 0, fabric states 0-4 on rail 1. The fabric
  * state bounds CPU memory bandwidth: four P cores copy at ~40 GB/s with the
- * fabric at 1 and at ~110 GB/s at 4 (macOS ~124).
+ * fabric at 1 and at ~110 GB/s at 4 (macOS ~124). Light E-core bursts step
+ * through the lower quartiles after a three-sample (12 ms) busy streak so
+ * idle background wakes do not lift the fabric rail; top-quartile CPU work
+ * still requests DCS 7 / fabric 4.
  *
  * The M5 GPU driver reports its submissions in flight. Once the PMP runs, its
  * vote (agent 0) drops from iBoot's DCS 7 / fabric 1 to 0 and nothing else
  * raises the floor for the GPU: a 4K RGBA16F fill then takes 5.1 ms instead
- * of 0.9 ms with both rails at the top of the map.
+ * of 0.9 ms with both rails at the top of the map. Boards with
+ * apple,gpu-busy-memory-states scale light GPU bursts down by busy share.
+ *
+ * Idle sampling uses per-CPU deferrable timers (idle_on_time), matching T6050,
+ * so idle NO_HZ CPUs take zero CLPC wakeups. The ADT's
+ * cpu-low-power-frequency-max (2220 MHz) supplies the Low Power platform
+ * profile ceiling.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t8142 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
 	.map = {
-		[APPLE_CLPC_DCS] = { 2, 4, 6, 7 },
-		[APPLE_CLPC_SOC] = { 1, 2, 3, 4 },
+		[APPLE_CLPC_DCS] = { 1, 3, 6, 7 },
+		[APPLE_CLPC_SOC] = { 0, 1, 3, 4 },
 	},
+	.sustain = 3,
 	.gpu_input = true,
+	.idle_on_time = true,
+	.low_power_khz = 2220000,
 	/*
 	 * Measured ANE demand (J813, H17; J815/J704 share the compatible and
 	 * are untested): DCS 7 is the top DCS state; fabric 3 is a measured
@@ -2547,6 +2582,15 @@ static void apple_clpc_t8132_gpu_input_test(struct kunit *test)
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8132.gpu_demand);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.sustain, 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_DCS][0], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_DCS][1], 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_DCS][2], 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_DCS][3], 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_SOC][0], 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_SOC][1], 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_SOC][2], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_SOC][3], 3u);
 
 	/* No input, or no work reported: no GPU floor. */
 	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_input_demand(&apple_clpc_hw_t8132,
@@ -2948,6 +2992,52 @@ static void apple_clpc_profile_ops_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_t8142_policy_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	unsigned int demand[APPLE_CLPC_RAILS] = {};
+	struct apple_clpc_ane ane = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	spin_lock_init(&ane.lock);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.sustain, 3u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8142.gpu_demand);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8142.gpu_input);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8142.idle_on_time);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.low_power_khz, 2220000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_DCS][0], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_DCS][1], 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_DCS][2], 6u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_DCS][3], 7u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_SOC][0], 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_SOC][1], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_SOC][2], 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_SOC][3], 4u);
+
+	clpc->hw = &apple_clpc_hw_t8142;
+	clpc->ane = &ane;
+	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
+	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
+
+	apple_clpc_ane_set_active(&ane, true);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
+
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&apple_clpc_hw_t8142,
+							    gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 4u);
+	apple_clpc_gpu_put(gpu);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_cpu_busy_floor_test),
 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
@@ -2956,6 +3046,7 @@ static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_ane_no_provider_test),
 	KUNIT_CASE(apple_clpc_ane_wake_removal_test),
 	KUNIT_CASE(apple_clpc_t8132_gpu_input_test),
+	KUNIT_CASE(apple_clpc_t8142_policy_test),
 	KUNIT_CASE(apple_clpc_t6041_policy_test),
 	KUNIT_CASE(apple_clpc_gpu_dense_test),
 	KUNIT_CASE(apple_clpc_gpu_cold_wake_test),
@@ -3159,12 +3250,61 @@ static void apple_clpc_profile_step_busy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_pick_profile_step(clpc, policies, 0, &next_khz), -1);
 }
 
+static void apple_clpc_gpu_busy_clear_test(struct kunit *test)
+{
+	struct apple_clpc_hw hw = apple_clpc_hw_t6041;
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	unsigned int demand[APPLE_CLPC_RAILS] = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	hw.gpu_busy[APPLE_CLPC_DCS][0] = 1;
+	hw.gpu_busy[APPLE_CLPC_DCS][1] = 2;
+	hw.gpu_busy[APPLE_CLPC_DCS][2] = 4;
+	hw.gpu_busy[APPLE_CLPC_DCS][3] = 5;
+	hw.gpu_busy[APPLE_CLPC_SOC][3] = 3;
+	hw.gpu_busy_mid = 160;
+	hw.gpu_busy_high = 500;
+	hw.gpu_busy_top = 800;
+
+	/* Brief inactivity preserves the reported busy share across paced frames. */
+	apple_clpc_gpu_set_active(gpu, true);
+	apple_clpc_gpu_set_busy(gpu, 15);
+	gpu->level = 0;
+	gpu->level_since = jiffies - msecs_to_jiffies(APPLE_CLPC_GPU_DOWN_MS);
+	apple_clpc_gpu_set_active(gpu, false);
+	KUNIT_EXPECT_TRUE(test, gpu->busy_valid);
+	KUNIT_EXPECT_EQ(test, gpu->busy, 15u);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
+
+	/* Explicit clear_busy returns the next burst to the top column at once. */
+	apple_clpc_gpu_clear_busy(gpu);
+	KUNIT_EXPECT_FALSE(test, gpu->busy_valid);
+	memset(demand, 0, sizeof(demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
+
+	/* Releasing the consumer clears both activity and busy_valid. */
+	kref_get(&gpu->ref);
+	apple_clpc_gpu_set_busy(gpu, 15);
+	apple_clpc_gpu_put(gpu);
+	KUNIT_EXPECT_FALSE(test, gpu->active);
+	KUNIT_EXPECT_FALSE(test, gpu->busy_valid);
+	kref_put(&gpu->ref, apple_clpc_gpu_free);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
 	KUNIT_CASE(apple_clpc_vote_test),
 	KUNIT_CASE(apple_clpc_floor_test),
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
+	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {

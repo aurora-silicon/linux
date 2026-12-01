@@ -594,6 +594,15 @@ pub(crate) enum FwAbi {
 }
 
 impl FwAbi {
+    /// The firmware takes the HAL200-form direct compute launch, the thread-invariant spill
+    /// reservation in word 1 included, on a GPU that reports HAL_LEGACY
+    /// (DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH). The G15 27.2 firmware does: measured on the
+    /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
+    /// launch and does not report it.
+    pub(crate) const fn compute_ti_spill_launch(self) -> bool {
+        matches!(self, Self::V26B123G15S)
+    }
+
     /// Offset of the table installed in root[1] after startup, and the
     /// descriptor attributes the firmware uses for it and the shared L2.
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
@@ -1166,19 +1175,6 @@ pub(crate) mod sizes {
     /// Worst-case firmware work-ring entries per compute command (`fs2c` barrier + cross-pipe
     /// `c2c` barrier + `work`).
     pub(crate) const MAX_COMPUTE_RING_ENTRIES: usize = 3;
-    /// Maximum unfinished TA passes kept in flight at once for heavy multi-layer or large-tilemap
-    /// renders so heavy bursts stay inside M4 firmware's `<= 4`-pass TA/scene pipeline.
-    pub(crate) const TA_WAVE_PASSES: usize = 4;
-    /// Maximum unfinished TA passes kept in flight at once for light single-layer renders
-    /// (`tilemap_bytes <= TA_LIGHT_TILEMAP_BYTES`), doubling the wave window for light render
-    /// bursts and deeper micro-coalesced batches.
-    pub(crate) const TA_WAVE_PASSES_LIGHT: usize = 8;
-    /// Tilemap byte threshold at or below which a single-layer render qualifies for
-    /// `TA_WAVE_PASSES_LIGHT`.
-    pub(crate) const TA_LIGHT_TILEMAP_BYTES: u64 = 64 * 1024;
-    /// Headroom below the active TA wave cap at which a TA-wave-paused render queue wakes to
-    /// launch the next wave, avoiding 1-pass stub drips.
-    pub(crate) const TA_WAVE_REFILL_HEADROOM: usize = 2;
     /// Base render pass slots allocated on first render (full TPC/tilemap capacity).
     pub(crate) const BASE_RENDER_SLOTS: usize = 2;
     /// Retained render pass slots per VM at most. A slot is reused only after a later render
@@ -1226,6 +1222,13 @@ pub(crate) mod sizes {
     /// ring `QUEUE_CAP`, well inside `AHEAD_RECORDS = 128`, `RING_SLOTS = 256`, and recovery
     /// `snapshot_entries = 448`).
     pub(crate) const COMPUTE_UNITS: usize = 24;
+    /// Device-wide hardware compute UMA manager slots (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`,
+    /// slots `1..=32`). Non-SCS compute VMs share one UMA descriptor, pool, and hardware slot
+    /// across all of their compute units and pipes so firmware skips UMA teardown and rebind
+    /// while any command of the VM remains queued or active.
+    pub(crate) const COMPUTE_UMA_SLOTS: usize =
+        (super::engine::RENDER_UMA_SLOT - super::engine::COMPUTE_UMA_SLOT) as usize;
+    const _: () = assert!(COMPUTE_UMA_SLOTS == 32);
     const _: () = assert!(COMPUTE_UNITS >= 2);
     const _: () = assert!((COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < QUEUE_CAP as usize);
     const _: () = assert!(
