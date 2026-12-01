@@ -2785,15 +2785,28 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 {
 	struct apple_pcie *pcie = port->pcie;
 	struct platform_device *pdev = to_platform_device(pcie->dev);
+	struct apple_pcie_port *other;
 	struct gpio_desc *pwren;
 	void __iomem *dbi;
 	char name[16];
+	u32 range[2];
 	u32 v, bus;
 	int ret;
 
-	bus = pcie->cfg->busr.start + 1 + port->idx;
-	if (bus > pcie->cfg->busr.end)
-		return -EINVAL;
+	if (of_property_present(port->np, "bus-range")) {
+		ret = of_property_read_u32_array(port->np, "bus-range", range, 2);
+		if (ret || range[0] <= pcie->cfg->busr.start ||
+		    range[0] != range[1] || range[1] > pcie->cfg->busr.end)
+			return -EINVAL;
+		bus = range[0];
+	} else {
+		bus = pcie->cfg->busr.start + 1 + port->idx;
+		if (bus > pcie->cfg->busr.end)
+			return -EINVAL;
+	}
+	list_for_each_entry(other, &pcie->ports, entry)
+		if (other->adopted_bus == bus)
+			return -EBUSY;
 
 	/*
 	 * Both lines before the first register write: a line that is not there yet (the SMC
