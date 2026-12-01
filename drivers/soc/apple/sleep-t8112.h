@@ -1222,7 +1222,6 @@ static const struct apple_sleep_ops t8112_sleep_ops = {
 
 static const struct apple_sleep_soc t8112_sleep_soc = {
 	.ops = &t8112_sleep_ops,
-	.untested = true,
 	.early_context = true,
 	.coproc_slp_ddr = true,
 	.early_cpu_wfi = true,

@@ -88,7 +88,7 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
-			KUNIT_EXPECT_TRUE(test, soc->untested);
+			KUNIT_EXPECT_FALSE(test, soc->untested);
 		}
 	}
 	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
