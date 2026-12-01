@@ -70,10 +70,9 @@ static void pci_set_master(struct pci_dev *p) { assert(p); }
 static int bcm4377_init_cfg(struct bcm4377_data *b) { (void)b;return 0; }
 static int bcm4377_boot(struct bcm4377_data *b) { (void)b;boots++;return 0; }
 static int bcm4377_setup_rti(struct bcm4377_data *b) { (void)b;return 0; }
+static bool pm_hibernation_image_pending(void) { return false; }
 '''
-    state = source.index('static enum {\n\tBCM4377_HIBERNATION_IDLE,')
-    body = source[state:source.index(';', state) + 1]
-    body += definition(source, 'static bool bcm4377_timeout_blocked(')
+    body = definition(source, 'static bool bcm4377_timeout_blocked(')
     body += definition(source, 'static void bcm4377_queue_rebind(')
     body += definition(source, 'static void bcm4377_hci_reset(struct hci_dev *hdev)\n{')
     body += definition(source, 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')

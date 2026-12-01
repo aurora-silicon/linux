@@ -34,11 +34,6 @@
 #define HCI_CMD_TIMEOUT 2
 #define HCI_REQ_PEND 1
 #define HCI_REQ_CANCELED 2
-#define PM_HIBERNATION_PREPARE 1
-#define PM_POST_HIBERNATION 2
-#define PM_RESTORE_PREPARE 5
-#define PM_POST_RESTORE 6
-#define NOTIFY_DONE 0
 #define BT_DBG(...) ((void)0)
 #define atomic_read(p) (*(p))
 #define rcu_read_lock() ((void)0)
@@ -85,7 +80,6 @@ struct hci_dev {
 	bdaddr_t setup_addr, public_addr, bdaddr;
 };
 
-struct notifier_block { int unused; };
 struct ring { bool enabled; };
 struct pci_dev {
 	int irq, dev;
@@ -207,6 +201,9 @@ static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
 static void iowrite32(int val,void *addr) {if(val==1){assert(!request.fn && !active->resume_work.queued && !active_running);quiesces++;}}
 static bool fixture_wakeup;
+/* Mutations use the snapshot-open notification instead of image creation. */
+static bool snapshot_prepare_seen;
+static int wake_error, endpoint_suspend_error;
 static bool device_may_wakeup(struct device *d) { return fixture_wakeup; }
 /* Not a J713 sleep: the radio sleep hooks do nothing, as on every other board. */
 static bool apple_radio_sleep_owned(struct device *d) { return false; }
@@ -215,11 +212,16 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
 {
 	return 0;
 }
-static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
+
+static int apple_radio_sleep_endpoint_suspended(struct device *d)
+{
+	return endpoint_suspend_error;
+}
+
 static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
 static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
 static void pci_save_state(struct pci_dev *p) {}
-static int enable_irq_wake(int irq) { return 0; }
+static int enable_irq_wake(int irq) { return wake_error; }
 static void disable_irq_wake(int irq) {}
 static u32 rom_stage, rom_rti;
 static u16 pci_command = PCI_COMMAND_MEMORY;

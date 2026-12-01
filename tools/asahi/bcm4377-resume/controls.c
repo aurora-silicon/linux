@@ -48,7 +48,7 @@ int main(int argc,char **argv) {
 
 	/* Model a binding that finishes after the prepare notification. */
 	if (control == 52)
-		bcm4377_pm_notify(NULL, PM_HIBERNATION_PREPARE, NULL);
+		snapshot_prepare_seen = true;
 
 	b.hdev = &h;
 	active = &b;
@@ -195,14 +195,12 @@ int main(int argc,char **argv) {
 		firmware_resume = true;
 		timeout_during_resume = true;
 		late_thaw_timeout = true;
-		bcm4377_pm_notify(NULL, PM_RESTORE_PREPARE, NULL);
 		assert(!bcm4377_suspend(&dev));
 		assert(!bcm4377_thaw(&dev));
 		assert(hci_resumes == 1 && !b.quiesced && !late_thaw_timeout);
 		assert(!b.needs_reset && !b.irq_blocked && !b.power_lost_work.queued);
 		assert(!rom_cfg_calls && !rebind_count);
 		assert(!bcm4377_timeout_blocked(&b));
-		bcm4377_pm_notify(NULL, PM_POST_RESTORE, NULL);
 		recover(&b);
 		break;
 	case 51:
@@ -224,15 +222,18 @@ int main(int argc,char **argv) {
 		break;
 	case 52:
 	case 53:
-		if (control == 52) {
+	case 57:
+		if (control != 53) {
 			hw = bcm4377_hw_variants[BCM4377];
 			h.reset = bcm4377_hci_reset;
 		} else {
-			bcm4377_pm_notify(NULL, PM_HIBERNATION_PREPARE, NULL);
+			snapshot_prepare_seen = true;
 		}
+		/* For case 57, snapshot open happened before the module loaded. */
 		requeue_during_thaw = true;
 		assert(!bcm4377_timeout_blocked(&b));
 		assert(!bcm4377_suspend(&dev));
+		hibernation_image_pending = true;
 		assert(!bcm4377_thaw(&dev));
 		bcm4377_complete(&dev);
 		assert(h.cmd_work.queued && !h.cmd_timer.work.queued);
@@ -246,25 +247,29 @@ int main(int argc,char **argv) {
 		assert(!rebind_count && !b.resume_work.queued);
 		assert(bcm4377_timeout_blocked(&b));
 
-		if (control == 52) {
+		if (control != 53) {
 			/* Platform poweroff reuses the suspend callback. */
+			old_timeout_at_fence = true;
 			assert(!bcm4377_suspend(&dev));
 			assert(bcm4377_timeout_blocked(&b) && b.quiesced);
-			bcm4377_pm_notify(NULL, PM_POST_HIBERNATION, NULL);
+			assert(!old_timeout_at_fence && !rebind_count);
+			hibernation_clear_image_pending();
 			assert(!bcm4377_timeout_blocked(&b));
 		} else {
-			/* If writing fails, the post notifier reopens recovery. */
-			bcm4377_pm_notify(NULL, PM_POST_HIBERNATION, NULL);
+			/* If writing fails, ending the attempt reopens recovery. */
+			hibernation_clear_image_pending();
 			recover(&b);
 			assert(!bcm4377_timeout_blocked(&b) && reset_count == 1);
 		}
 		break;
 	case 54:
 	case 55:
+	case 58:
 		hw = bcm4377_hw_variants[BCM4377];
 		h.reset = bcm4377_hci_reset;
-		if (control == 54) {
-			/* Cancelled Xen suspend thaws without PM notifications. */
+		if (control != 55) {
+			/* Case 58 opens /dev/snapshot before the Xen cancellation. */
+			snapshot_prepare_seen = control == 58;
 			assert(!bcm4377_suspend(&dev));
 			assert(!bcm4377_thaw(&dev));
 			bcm4377_complete(&dev);
@@ -272,10 +277,28 @@ int main(int argc,char **argv) {
 		recover(&b);
 		assert(!bcm4377_timeout_blocked(&b));
 		break;
+	case 56:
+		hw = bcm4377_hw_variants[BCM4377];
+		h.reset = bcm4377_hci_reset;
+		fixture_wakeup = true;
+		wake_error = -EINVAL;
+		timeout_during_resume = true;
+		late_thaw_timeout = true;
+		assert(bcm4377_suspend(&dev) == -EINVAL);
+		assert(hci_resumes == 1 && !late_thaw_timeout && !rebind_count);
+		assert(!bcm4377_timeout_blocked(&b) && !b.wake_armed);
+
+		fixture_wakeup = false;
+		endpoint_suspend_error = -EIO;
+		late_thaw_timeout = true;
+		assert(bcm4377_suspend(&dev) == -EIO);
+		assert(hci_resumes == 2 && !late_thaw_timeout && !rebind_count);
+		assert(!bcm4377_timeout_blocked(&b) && !b.quiesced);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
-	    (control >= 48 && control <= 50) || control == 54 || control == 55)
+	    (control >= 48 && control <= 50) || control == 54 || control == 55 || control == 58)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

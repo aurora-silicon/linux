@@ -1730,16 +1730,10 @@ static void bcm4377_resume_recovery_work(struct work_struct *work)
 static void bcm4377_hci_reset(struct hci_dev *hdev);
 static void bcm4377_power_lost_work(struct work_struct *work);
 
-static enum {
-	BCM4377_HIBERNATION_IDLE,
-	BCM4377_HIBERNATION_PREPARED,
-	BCM4377_HIBERNATION_THAW,
-} bcm4377_hibernation;
-
 static bool bcm4377_timeout_blocked(struct bcm4377_data *bcm4377)
 {
-	return READ_ONCE(bcm4377->thawing) ||
-	       READ_ONCE(bcm4377_hibernation) == BCM4377_HIBERNATION_THAW;
+	/* Queued HCI commands can arm a fresh timer during image I/O. */
+	return READ_ONCE(bcm4377->thawing) || pm_hibernation_image_pending();
 }
 
 static void bcm4377_hci_timeout(struct hci_dev *hdev)
@@ -3040,22 +3034,6 @@ static int bcm4377_setup_dma(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
-static int bcm4377_pm_notify(struct notifier_block *nb,
-			     unsigned long action, void *unused)
-{
-	/* Unwinding a restore can thaw devices without writing an image. */
-	if (action == PM_HIBERNATION_PREPARE)
-		WRITE_ONCE(bcm4377_hibernation, BCM4377_HIBERNATION_PREPARED);
-	else if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
-		WRITE_ONCE(bcm4377_hibernation, BCM4377_HIBERNATION_IDLE);
-
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block bcm4377_pm_notifier = {
-	.notifier_call = bcm4377_pm_notify,
-};
-
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct bcm4377_data *bcm4377;
@@ -3239,7 +3217,7 @@ static void bcm4377_sleep_finish(struct device *dev)
 	bcm4377_queue_setup_retry(bcm4377);
 }
 
-static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold);
+static int bcm4377_thaw(struct device *dev);
 
 /*
  * After a sleep that took the function's power. The transport is marked for a reset, so
@@ -3307,7 +3285,7 @@ static int bcm4377_suspend(struct device *dev)
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
 			/* The PM core will not resume a device that failed suspend. */
 			bcm4377->resume_powered = false;
-			resume_ret = bcm4377_resume_common(dev, true, false);
+			resume_ret = bcm4377_thaw(dev);
 			if (resume_ret)
 				dev_err(dev, "Failed to undo Bluetooth suspend: %d\n",
 					resume_ret);
@@ -3333,7 +3311,7 @@ static int bcm4377_suspend(struct device *dev)
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
-		bcm4377_resume_common(dev, true, false);
+		bcm4377_thaw(dev);
 	return ret;
 }
 
@@ -3500,14 +3478,6 @@ static int bcm4377_thaw(struct device *dev)
 	int ret;
 
 	WRITE_ONCE(bcm4377->thawing, true);
-	/*
-	 * A queued HCI command can start a new timer after our timer flush.
-	 * During hibernation, keep recovery fenced through image I/O and
-	 * platform poweroff, which can follow .complete.
-	 */
-	if (READ_ONCE(bcm4377_hibernation) == BCM4377_HIBERNATION_PREPARED)
-		WRITE_ONCE(bcm4377_hibernation, BCM4377_HIBERNATION_THAW);
-
 	/* The platform may set the resume flag while taking the snapshot. */
 	ret = bcm4377_resume_common(dev, true, false);
 	WRITE_ONCE(bcm4377->thawing, false);
@@ -3698,21 +3668,9 @@ static int __init bcm4377_init(void)
 	if (!bcm4377_reset_wq)
 		return -ENOMEM;
 
-	/* Probes can finish after the hibernation prepare notification. */
-	if (IS_ENABLED(CONFIG_HIBERNATION)) {
-		ret = register_pm_notifier(&bcm4377_pm_notifier);
-		if (ret)
-			goto destroy_workqueue;
-	}
-
 	ret = pci_register_driver(&bcm4377_pci_driver);
-	if (!ret)
-		return 0;
-
-	if (IS_ENABLED(CONFIG_HIBERNATION))
-		unregister_pm_notifier(&bcm4377_pm_notifier);
-destroy_workqueue:
-	destroy_workqueue(bcm4377_reset_wq);
+	if (ret)
+		destroy_workqueue(bcm4377_reset_wq);
 	return ret;
 }
 module_init(bcm4377_init);
@@ -3721,8 +3679,6 @@ static void __exit bcm4377_exit(void)
 {
 	/* Unregister HCI devices before draining the callbacks they queued. */
 	pci_unregister_driver(&bcm4377_pci_driver);
-	if (IS_ENABLED(CONFIG_HIBERNATION))
-		unregister_pm_notifier(&bcm4377_pm_notifier);
 	destroy_workqueue(bcm4377_reset_wq);
 }
 module_exit(bcm4377_exit);
