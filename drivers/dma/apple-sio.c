@@ -3124,6 +3124,24 @@ static __maybe_unused void sio_halt_cpu(struct sio_data *sio)
 	       sio->base + REG_CPU_CONTROL);
 }
 
+/*
+ * Whether a tag still waits for its reply. One kept for a call that timed out
+ * (stale) does not: runtime suspend stops the firmware, and its resume
+ * restarts it from reset, after which no late reply comes.
+ */
+static bool sio_tags_live(struct sio_data *sio)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	unsigned long flags;
+	bool live;
+
+	spin_lock_irqsave(&tags->lock, flags);
+	live = !bitmap_subset(tags->allocated, tags->stale, SIO_NTAGS);
+	spin_unlock_irqrestore(&tags->lock, flags);
+
+	return live;
+}
+
 static __maybe_unused int sio_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
@@ -3138,7 +3156,7 @@ static __maybe_unused int sio_suspend(struct device *dev)
 		if (sio_chan_busy(&sio->channels[i]))
 			return -EBUSY;
 	}
-	if (!bitmap_empty(sio->tags.allocated, SIO_NTAGS))
+	if (sio_tags_live(sio))
 		return -EBUSY;
 
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
@@ -3179,6 +3197,8 @@ static __maybe_unused int sio_resume(struct device *dev)
 		dev_err(dev, "firmware did not come back from runtime suspend: %d\n", ret);
 		return ret;
 	}
+	/* Restarted from reset: no late reply comes for a timed-out call. */
+	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
 
 	return 0;
