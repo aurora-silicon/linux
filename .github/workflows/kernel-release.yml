@@ -446,6 +446,8 @@ jobs:
           qemu-system-aarch64 --version
 
       - name: Boot under QEMU and load every module
+        env:
+          SMOKE_SHARDS: ${{ runner.environment == 'self-hosted' && '16' || '1' }}
         run: |
           krel=$(cat dist/kernel.release)
           gzip -dc "dist/Image-$krel.gz" > Image
