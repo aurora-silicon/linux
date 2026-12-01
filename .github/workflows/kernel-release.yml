@@ -112,6 +112,7 @@ jobs:
         id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_HEAD" "$GITHUB_RUN_ID"
@@ -151,6 +152,7 @@ jobs:
           BUILD_RUNNER: ${{ inputs.build_runner }}
           GCP_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
           GCP_PRS_ENABLED: ${{ vars.AURORA_GCP_ARM64_PRS }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
           PR_NUMBER: ${{ inputs.pr_number }}
           PR_HEAD: ${{ inputs.pr_head }}
           PR_CHECKOUT: ${{ inputs.pr_checkout }}
