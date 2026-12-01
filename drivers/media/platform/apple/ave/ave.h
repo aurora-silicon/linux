@@ -632,6 +632,7 @@ int ave_fw_text_boot_crc(const void *text, size_t size, u32 word_off,
 			 u32 *crc);
 bool ave_dapf_admits(const struct ave_dapf_entry *e, unsigned int n, u64 first,
 		     u64 last);
+bool ave_fw_needs_data_alias(const struct ave_dev *ave);
 const char *ave_fw_filter_gap(struct ave_dev *ave,
 			      const struct ave_dapf_entry *e, u64 *first,
 			      u64 *last);

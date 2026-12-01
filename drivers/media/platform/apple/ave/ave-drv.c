@@ -585,7 +585,10 @@ static int ave_map_dapf(struct ave_dev *ave, struct device_node *dart)
 	if (idx < 0)
 		return 0;
 	if (ave->dapf) {
-		dev_warn(ave->dev, "%pOF: a second DART filter; keeping the first\n", dart);
+		/* A DART that carries several of our streams comes up once per stream. */
+		if (of_address_to_resource(dart, idx, &res) || res.start != ave->dapf_phys)
+			dev_warn(ave->dev, "%pOF: a second DART filter; keeping the first\n",
+				 dart);
 		return 0;
 	}
 	if (of_address_to_resource(dart, idx, &res) ||
