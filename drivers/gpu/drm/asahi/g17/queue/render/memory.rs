@@ -832,12 +832,7 @@ impl Memory {
         Ok((encoded.rce, encoded.kick_flags))
     }
 
-    pub(super) fn write_descriptors(
-        &mut self,
-        args: &abi::RenderArgs<'_>,
-        attachments: &[fw::kick::WriteRange],
-        context: u8,
-    ) -> Result<Option<fw::kick::McacheTable>> {
+    pub(super) fn write_descriptors(&mut self, args: &abi::RenderArgs<'_>) -> Result {
         let tiling = self
             .graph
             .descriptors
@@ -863,13 +858,11 @@ impl Memory {
         // SAFETY: Both complete integer-only views lie in the retained mapping,
         // are aligned and disjoint. The full ordinal has an exclusive slot
         // claim and no producer refers to this command yet.
-        let (mcache, path) = unsafe {
+        let path = unsafe {
             fw::render_template::encode(
                 &mut *tiling,
                 &mut *fragment,
                 args,
-                attachments,
-                context,
                 template,
             )?
         };
@@ -880,7 +873,7 @@ impl Memory {
                 offset
             );
         }
-        Ok(mcache)
+        Ok(())
     }
 }
 

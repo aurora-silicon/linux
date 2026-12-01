@@ -84,6 +84,17 @@ echo "::group::build"
 mk Image.gz modules dtbs
 echo "::endgroup::"
 
+KREL=$(cat "$O/include/config/kernel.release")
+# Keep the Edge package version ordered by the commit timestamp in pkgrel.
+# The build identifier belongs in the installed module path, not pkgver.
+if [[ $PKGBASE == linux-aurora-edge-bin ]]; then
+	if [[ $KREL != *"$LV" ]]; then
+		echo "::error::unexpected Edge kernel release $KREL"
+		exit 1
+	fi
+	export PACMAN_KERNEL_VERSION="${KREL%"$LV"}-aurora-edge"
+fi
+
 ARCH_RUNTIME=
 echo "::group::pacman-pkg"
 if command -v makepkg >/dev/null; then
@@ -111,7 +122,6 @@ else
 fi
 echo "::endgroup::"
 
-KREL=$(cat "$O/include/config/kernel.release")
 if [[ -n $ARCH_RUNTIME ]]; then
 	member="usr/lib/modules/$KREL/build"
 	tar --zstd -xOf "$ARCH_HEADERS" "$member/.config" > "$D/config-$KREL"

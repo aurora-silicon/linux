@@ -37,7 +37,7 @@
 #define ANE_FW_HEAP_DVA 0x100003e4000ULL
 #define ANE_FW_ALLOC_DVA 0x10001300000ULL
 /* SHAREDMALLOC and program mappings: DVAs from ANE_FW_ALLOC_DVA on. */
-#define ANE_FW_WINDOW SZ_512M
+#define ANE_FW_WINDOW (4ULL * SZ_1G)
 /* ane_fw_alloc_mem(): a DVA range from the window. */
 #define ANE_FW_WINDOW_ANY U64_MAX
 #define ANE_FW_TIMEOUT_NS (3ULL * NSEC_PER_SEC)
@@ -1175,7 +1175,7 @@ static void ane_fw_unpark(struct ane_fw_backend *b)
 	if (ret) {
 		/* Power and mappings stay for diagnosis: the quarantine pins the device. */
 		ane_fw_quarantine(b, ret);
-		b->session.quarantined = true;
+		WRITE_ONCE(b->session.quarantined, true);
 	}
 	ane_h16_session_sleep(&b->session, false);
 	dev_info(&b->pdev->dev, "H17 ANE: up for a request%s\n", ret ? " FAILED" : "");
@@ -1415,7 +1415,7 @@ static void ane_fw_recover_work(struct work_struct *work)
 			b->recover_failures++;
 			/* Booted over memory proven free: as any failed boot, until reboot. */
 			ane_fw_quarantine(b, ret);
-			b->session.quarantined = true;
+			WRITE_ONCE(b->session.quarantined, true);
 		} else {
 			ane_fw_hung_recovered(b);
 			ane_fw_rpm_idle(b);
@@ -1554,14 +1554,19 @@ int ane_fw_staged_runtime_suspend(struct device *dev)
 			return -EBUSY;
 		}
 	}
+	/* Do not cut power at runtime idle if clean firmware stop is disabled. */
+	if (!ane_fw_clean_stop(b) || !b->pmu_base_set) {
+		ane_h16_session_sleep(&b->session, false);
+		return -EBUSY;
+	}
 	b->in_rpm = true;
-	ret = ane_fw_clean_stop(b) ? ane_fw_firmware_stop(b) : 0;
+	ret = ane_fw_firmware_stop(b);
 	if (!ret)
 		ret = ane_fw_power_down(b);
 	b->in_rpm = false;
 	if (ret) {
 		ane_fw_quarantine(b, ret);
-		b->session.quarantined = true;
+		WRITE_ONCE(b->session.quarantined, true);
 		ane_h16_session_sleep(&b->session, false);
 		dev_err(dev, "H17 ANE: idle park failed (%d): quarantined\n", ret);
 		return -EBUSY;
@@ -1666,7 +1671,7 @@ static int ane_fw_sleep_prepare(struct ane_fw_backend *b)
 		 * session (SPEC-ANE-SLEEP.md section 6).
 		 */
 		ane_fw_quarantine(b, ret);
-		b->session.quarantined = true;
+		WRITE_ONCE(b->session.quarantined, true);
 		ane_h16_session_sleep(&b->session, false);
 		return ret;
 	}
@@ -1776,7 +1781,7 @@ static void ane_fw_sleep_resume(struct ane_fw_backend *b)
 	if (ret) {
 		/* Every mapping and backing stays for diagnosis. */
 		ane_fw_quarantine(b, ret);
-		b->session.quarantined = true;
+		WRITE_ONCE(b->session.quarantined, true);
 	} else if (recover) {
 		ane_fw_hung_recovered(b);
 		ane_fw_rpm_idle(b);
@@ -2288,6 +2293,15 @@ static int ane_fw_dapf(struct ane_fw_backend *b)
 	return 0;
 }
 
+static bool ane_fw_code_pinned(const struct ane_fw_platform *soc,
+			       const u8 code[SHA256_DIGEST_SIZE])
+{
+	return (soc->text_code_pin &&
+		!memcmp(code, soc->text_code_pin, SHA256_DIGEST_SIZE)) ||
+	       (soc->text_code_pin_alt &&
+		!memcmp(code, soc->text_code_pin_alt, SHA256_DIGEST_SIZE));
+}
+
 /*
  * Whether TEXT is the build's firmware: as loaded (text_pin, measured) or as
  * code, with the loader-filled environment sections zeroed (text_code_pin,
@@ -2333,7 +2347,7 @@ static bool ane_fw_text_pinned(const struct ane_fw_platform *soc, const u8 *text
 	}
 	sha256_update(&hash, text + pos, size - pos);
 	sha256_final(&hash, code);
-	return ok || !memcmp(code, soc->text_code_pin, SHA256_DIGEST_SIZE);
+	return ok || ane_fw_code_pinned(soc, code);
 }
 
 /*
@@ -2888,7 +2902,7 @@ static int ane_fw_first_bringup(struct ane_fw_backend *b)
 		b->stage = ANE_STAGE_PROGRAM;
 		ret = 0;
 	} else {
-		b->session.quarantined = true;
+		WRITE_ONCE(b->session.quarantined, true);
 	}
 	WRITE_ONCE(b->parked, false);
 	WRITE_ONCE(b->session.parked, false);
@@ -3050,8 +3064,7 @@ static bool ane_fw_handoff_present(struct platform_device *pdev,
 	if (mapped && soc->text_code_pin)
 		dev_info(&pdev->dev, "H17 ANE: firmware %s, TEXT code sha256 %*phN (%s)\n",
 			 soc->build_name ?: "?", (int)sizeof(code), code,
-			 memcmp(code, soc->text_code_pin, sizeof(code)) ?
-			 "not the code pin" : "code pin");
+			 ane_fw_code_pinned(soc, code) ? "code pin" : "not the code pin");
 	*hp = h;
 	if (ane_fw_cold_handoff_loader_ok(&h, soc))
 		return true;

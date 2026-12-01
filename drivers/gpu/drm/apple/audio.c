@@ -108,6 +108,14 @@ struct dcp_audio {
 	struct delayed_work void_work;
 	/* The stream holds a runtime PM reference, put in sync_stop; stream lock */
 	bool pm_held;
+	/* The service instance the stream's link started on; stream lock */
+	u64 start_gen;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	/* Ends a stream on a replaced instance, see dcpaud_replaced_work() */
+	struct work_struct replaced_work;
+	/* replaced_work is enabled: the card is bound, see dcpaud_comp_unbind() */
+	bool replaced_enabled;
+#endif
 	void *elements;
 	void *productattrs;
 
@@ -141,6 +149,8 @@ struct dcp_audio {
 #endif
 	/* Runtime PM was enabled at bind, see dcpaud_hold_link_locked() */
 	bool rpm_enabled;
+	/* Bound directly without a display-subsystem component master (T8152 iBoot) */
+	bool standalone;
 };
 
 /* Native external audio service (DRM_APPLE_DCP_T6030_AUDIO only). */
@@ -738,7 +748,7 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 			dcpaud->pm_held = true;
 		}
 		ret = dcp_audiosrv_startlink(dcpaud->dcp_dev,
-					     &dcpaud->selected_cookie);
+					     &dcpaud->selected_cookie, &dcpaud->start_gen);
 		if (ret < 0)
 			return ret;
 		break;
@@ -1357,28 +1367,38 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
-	int ret;
+	int ret = 0;
 
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {
-		guard(mutex)(&dcpaud->link_lock);
-		WRITE_ONCE(dcpaud->dma_cleared, false);
-		/*
-		 * The silence set first, the channel hands over to it in
-		 * descriptor order when the stream's DMA ends; synchronize
-		 * returns once the stream's issued periods have played.
-		 */
-		if (dcpaud->silence_running || !dcpaud->link_started ||
-		    !dcp_audiosrv_link_live(dcpaud->dcp_dev) || dcpaud_silence_start(dcpaud)) {
-			dmaengine_terminate_async(dcpaud->chan);
-			dmaengine_synchronize(dcpaud->chan);
-			dcpaud_link_teardown(dcpaud);
-			pm_runtime_mark_last_busy(dcpaud->dev);
-			pm_runtime_put_autosuspend(dcpaud->dev);
-			return 0;
+		scoped_guard(mutex, &dcpaud->link_lock) {
+			WRITE_ONCE(dcpaud->dma_cleared, false);
+			/*
+			 * The silence set first, the channel hands over to it
+			 * in descriptor order when the stream's DMA ends;
+			 * synchronize returns once the stream's issued periods
+			 * have played. Bounded under the lock the display's
+			 * unplug takes.
+			 */
+			if (dcpaud->silence_running || !dcpaud->link_started ||
+			    !dcp_audiosrv_link_live(dcpaud->dcp_dev) ||
+			    dcpaud_silence_start(dcpaud)) {
+				dmaengine_terminate_async(dcpaud->chan);
+				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+				dcpaud_link_teardown(dcpaud);
+				pm_runtime_mark_last_busy(dcpaud->dev);
+				pm_runtime_put_autosuspend(dcpaud->dev);
+			} else {
+				dmaengine_terminate_async(dcpaud->chan);
+				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+			}
 		}
-		dmaengine_terminate_async(dcpaud->chan);
-		dmaengine_synchronize(dcpaud->chan);
+		/*
+		 * The buffer may be freed next: a stream's DMA the firmware has
+		 * not stopped yet is waited for here, without the link lock.
+		 */
+		if (ret)
+			dmaengine_synchronize(dcpaud->chan);
 		return 0;
 	}
 
@@ -1592,8 +1612,13 @@ void dcpaud_release_link(struct platform_device *pdev, const u64 *gen)
 	/* A stopped stream still playing its cleared buffer: sync_stop finishes it. */
 	if (dcpaud->chan && READ_ONCE(dcpaud->dma_cleared))
 		dmaengine_terminate_async(dcpaud->chan);
+	/*
+	 * Bounded: this runs under the link lock, from the display's unplug and
+	 * the sleep, and frees no buffer. A DMA the firmware did not stop stays
+	 * with the channel, and the stream's sync_stop waits for it.
+	 */
 	if (dcpaud->chan)
-		dmaengine_synchronize(dcpaud->chan);
+		apple_sio_synchronize_bounded(dcpaud->chan);
 	dcpaud_link_teardown(dcpaud);
 }
 
@@ -1905,6 +1930,36 @@ err_free_card:
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+/*
+ * The firmware publishes a successor of the audio service while the display
+ * link is set up again, also with the sink connected throughout (after a
+ * wake, the monitor's HPD pulse). The successor comes up plugged, so the card
+ * sees no unplug; the link a running stream started on went with the old
+ * instance, its DMA stops and the stream would wait forever. It ends as an
+ * xrun instead, and userspace prepares it again on the successor.
+ */
+static void dcpaud_replaced_work(struct work_struct *work)
+{
+	struct dcp_audio *dcpaud = container_of(work, struct dcp_audio, replaced_work);
+	struct snd_pcm_substream *substream = dcpaud->substream;
+
+	if (!substream || !dcpaud->dcp_dev)
+		return;
+	/*
+	 * Under the stream lock (a mutex: the PCM is nonatomic), as START
+	 * takes the instance under it: no START completes in between.
+	 */
+	snd_pcm_stream_lock_irq(substream);
+	if (substream->runtime && snd_pcm_running(substream) && !dcpaud->void_running &&
+	    dcpaud->start_gen != dcp_audiosrv_instance(dcpaud->dcp_dev)) {
+		dev_dbg(dcpaud->dev, "stream's link went with its service\n");
+		snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
+	}
+	snd_pcm_stream_unlock_irq(substream);
+}
+#endif
+
 void dcpaud_connect(struct platform_device *pdev, bool connected)
 {
 	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
@@ -1918,6 +1973,11 @@ void dcpaud_connect(struct platform_device *pdev, bool connected)
 	mutex_lock(&dcpaud->data_lock);
 
 	dcpaud_report_hotplug(dcpaud, connected, eld);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	/* A connect follows each newly opened instance; see dcpaud_replaced_work() */
+	if (connected && !dcpaud->native_link && dcpaud->card)
+		schedule_work(&dcpaud->replaced_work);
+#endif
 }
 
 /*
@@ -1983,7 +2043,7 @@ void dcpaud_disconnect(struct platform_device *pdev)
 #endif
 }
 
-static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
+static int dcpaud_bind(struct device *dev)
 {
 	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
 	struct device_node *endpoint, *dcp_node = NULL;
@@ -2009,6 +2069,7 @@ static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
 	if (!dcp_node || !of_device_is_available(dcp_node)) {
 		of_node_put(dcp_node);
 		dev_info(dev, "No audio support\n");
+		ret = -ENODEV;
 		goto rpm_put;
 	}
 	dcpaud_port_names(dcpaud, dcp_node);
@@ -2016,19 +2077,25 @@ static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
 	index = of_property_match_string(dev->of_node, "dma-names", "tx");
 	if (index < 0) {
 		dev_err(dev, "No dma-names property\n");
+		of_node_put(dcp_node);
+		ret = index;
 		goto rpm_put;
 	}
 
 	if (of_parse_phandle_with_args(dev->of_node, "dmas", "#dma-cells", index,
 				       &dma_spec) || !dma_spec.np) {
 		dev_err(dev, "Failed to parse dmas property\n");
+		of_node_put(dcp_node);
+		ret = -ENODEV;
 		goto rpm_put;
 	}
 
 	dcp_pdev = of_find_device_by_node(dcp_node);
 	of_node_put(dcp_node);
 	if (!dcp_pdev) {
+		of_node_put(dma_spec.np);
 		dev_info(dev, "No DP/HDMI audio device, dcp not ready\n");
+		ret = -EPROBE_DEFER;
 		goto rpm_put;
 	}
 	dcpaud->dcp_dev = &dcp_pdev->dev;
@@ -2042,7 +2109,10 @@ static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
 	dma_pdev = of_find_device_by_node(dma_spec.np);
 	of_node_put(dma_spec.np);
 	if (!dma_pdev) {
+		put_device(&dcp_pdev->dev);
+		dcpaud->dcp_dev = NULL;
 		dev_info(dev, "No DMA device\n");
+		ret = -EPROBE_DEFER;
 		goto rpm_put;
 	}
 	dcpaud->dma_dev = &dma_pdev->dev;
@@ -2052,29 +2122,62 @@ static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
 					   DL_FLAG_RPM_ACTIVE |
 					   DL_FLAG_STATELESS);
 
-	/* ignore errors to prevent audio issues affecting the display side */
+	/*
+	 * Component-bound audio ignores errors so audio issues do not fail
+	 * display bring-up; standalone audio propagates them (including
+	 * -EPROBE_DEFER when the display ADMAC has not probed yet).
+	 */
 	ret = dcpaud_init_snd_card(dcpaud);
 
 	if (!ret) {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+		/* Connects may queue it from now on, with a card to act on. */
+		enable_work(&dcpaud->replaced_work);
+		dcpaud->replaced_enabled = true;
+#endif
 		dcpaud_expose_debugfs_blob(dcpaud, "selected_cookie", &dcpaud->selected_cookie,
 					sizeof(dcpaud->selected_cookie));
 		dcpaud_expose_debugfs_blob(dcpaud, "elements", dcpaud->elements,
 					DCPAUD_ELEMENTS_MAXSIZE);
 		dcpaud_expose_debugfs_blob(dcpaud, "product_attrs", dcpaud->productattrs,
 					DCPAUD_PRODUCTATTRS_MAXSIZE);
+	} else if (dcpaud->standalone) {
+		if (dcpaud->dma_link) {
+			device_link_del(dcpaud->dma_link);
+			dcpaud->dma_link = NULL;
+		}
+		put_device(&dma_pdev->dev);
+		dcpaud->dma_dev = NULL;
+		put_device(&dcp_pdev->dev);
+		dcpaud->dcp_dev = NULL;
 	}
 
 rpm_put:
 	pm_runtime_put(dev);
 
-	return 0;
+	return dcpaud->standalone ? ret : 0;
 }
 
-static void dcpaud_comp_unbind(struct device *dev, struct device *main,
-			       void *data)
+static int dcpaud_comp_bind(struct device *dev, struct device *main, void *data)
+{
+	return dcpaud_bind(dev);
+}
+
+static void dcpaud_unbind(struct device *dev)
 {
 	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	/*
+	 * The DCP unbinds after its audio and may still connect: a connect
+	 * from now on queues nothing, and a queued or running work ends
+	 * before the card goes.
+	 */
+	if (dcpaud->replaced_enabled) {
+		disable_work_sync(&dcpaud->replaced_work);
+		dcpaud->replaced_enabled = false;
+	}
+#endif
 	/* snd_card_free_when_closed() checks for NULL */
 	snd_card_free_when_closed(dcpaud->card);
 
@@ -2102,8 +2205,61 @@ static void dcpaud_comp_unbind(struct device *dev, struct device *main,
 	}
 #endif
 
-	if (dcpaud->dma_link)
+	if (dcpaud->dma_link) {
 		device_link_del(dcpaud->dma_link);
+		dcpaud->dma_link = NULL;
+	}
+}
+
+static void dcpaud_quiesce_standalone(struct dcp_audio *dcpaud,
+				      struct platform_device *pdev,
+				      bool wait_close)
+{
+	if (dcpaud->dcp_dev)
+		av_detach_audio_dev(dcpaud->dcp_dev, pdev);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	if (dcpaud->replaced_enabled) {
+		disable_work_sync(&dcpaud->replaced_work);
+		dcpaud->replaced_enabled = false;
+	}
+#endif
+	if (dcpaud->card) {
+		if (wait_close) {
+			snd_card_free(dcpaud->card);
+			dcpaud->card = NULL;
+		} else {
+			snd_card_disconnect(dcpaud->card);
+		}
+	}
+	cancel_delayed_work_sync(&dcpaud->void_work);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	if (dcpaud->native_link) {
+		bool held;
+
+		cancel_work_sync(&dcpaud->stale_work);
+		scoped_guard(mutex, &dcpaud->link_lock) {
+			held = dcpaud->silence_running;
+			if (held)
+				dcpaud_link_teardown(dcpaud);
+			else if (dcpaud->idle_set)
+				dcpaud_idle(dcpaud, false);
+			if (dcpaud->silence && dcpaud->idle_set)
+				dev_err(dcpaud->dev, "silence kept: its DMA channel did not stop\n");
+			else if (dcpaud->silence)
+				dma_free_coherent(dcpaud->chan->device->dev, DCPAUD_SILENCE_BYTES,
+						  dcpaud->silence, dcpaud->silence_addr);
+			dcpaud->silence = NULL;
+		}
+		if (held && dcpaud->dcp_dev)
+			dcp_audiosrv_close(dcpaud->dcp_dev);
+	}
+#endif
+}
+
+static void dcpaud_comp_unbind(struct device *dev, struct device *main,
+			       void *data)
+{
+	dcpaud_unbind(dev);
 }
 
 static const struct component_ops dcpaud_comp_ops = {
@@ -2118,6 +2274,7 @@ static void dcpaud_free_elements(void *elements)
 
 static int dcpaud_probe(struct platform_device *pdev)
 {
+	struct device_node *endpoint, *dcp_node = NULL;
 	struct dcp_audio *dcpaud;
 	int ret;
 
@@ -2143,20 +2300,114 @@ static int dcpaud_probe(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);
+	INIT_WORK(&dcpaud->replaced_work, dcpaud_replaced_work);
+	/* Enabled once the card is bound, see dcpaud_comp_bind() */
+	disable_work(&dcpaud->replaced_work);
 #endif
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	platform_set_drvdata(pdev, dcpaud);
+
+	endpoint = of_graph_get_endpoint_by_regs(pdev->dev.of_node, 0, 0);
+	if (endpoint) {
+		dcp_node = of_graph_get_remote_port_parent(endpoint);
+		of_node_put(endpoint);
+	}
+	if (dcp_node && of_device_is_compatible(dcp_node, "apple,t8152-dcp-iboot")) {
+		struct platform_device *dcp_pdev;
+		struct device_link *link;
+
+		if (!hdmi_audio) {
+			of_node_put(dcp_node);
+			return -ENODEV;
+		}
+		dcp_pdev = of_find_device_by_node(dcp_node);
+		of_node_put(dcp_node);
+		if (!dcp_pdev)
+			return -EPROBE_DEFER;
+		/*
+		 * Wait until the iBoot DCP is bound before upgrading the
+		 * OF-graph fw_devlink cycle link; calling device_link_add()
+		 * while the supplier is unbound clears DL_FLAG_SYNC_STATE_ONLY
+		 * and triggers a WARN_ON in __device_links_no_driver() when
+		 * probe defers. Once bound, an iBoot DCP without a live AV
+		 * audio service will not gain one later, so exit cleanly.
+		 */
+		if (!device_is_bound(&dcp_pdev->dev)) {
+			put_device(&dcp_pdev->dev);
+			return -EPROBE_DEFER;
+		}
+		if (!av_audiosrv_ready(&dcp_pdev->dev)) {
+			put_device(&dcp_pdev->dev);
+			return -ENODEV;
+		}
+		link = device_link_add(&pdev->dev, &dcp_pdev->dev,
+				       DL_FLAG_AUTOREMOVE_CONSUMER |
+				       DL_FLAG_PM_RUNTIME);
+		if (!link) {
+			put_device(&dcp_pdev->dev);
+			return -EPROBE_DEFER;
+		}
+		if (!av_audiosrv_ready(&dcp_pdev->dev)) {
+			put_device(&dcp_pdev->dev);
+			return -ENODEV;
+		}
+		dcpaud->standalone = true;
+		ret = dcpaud_bind(&pdev->dev);
+		if (ret) {
+			dcpaud->standalone = false;
+			put_device(&dcp_pdev->dev);
+			return ret;
+		}
+		av_attach_audio_dev(&dcp_pdev->dev, pdev);
+		put_device(&dcp_pdev->dev);
+		return 0;
+	}
+	of_node_put(dcp_node);
 
 	return component_add(&pdev->dev, &dcpaud_comp_ops);
 }
 
 static void dcpaud_remove(struct platform_device *pdev)
 {
+	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
+
+	if (dcpaud->standalone) {
+		dcpaud_quiesce_standalone(dcpaud, pdev, true);
+		if (dcpaud->chan) {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+			if (!dcpaud->idle_set)
+				dma_release_channel(dcpaud->chan);
+#else
+			dma_release_channel(dcpaud->chan);
+#endif
+			dcpaud->chan = NULL;
+		}
+		if (dcpaud->dma_link) {
+			device_link_del(dcpaud->dma_link);
+			dcpaud->dma_link = NULL;
+		}
+		if (dcpaud->dma_dev) {
+			put_device(dcpaud->dma_dev);
+			dcpaud->dma_dev = NULL;
+		}
+		if (dcpaud->dcp_dev) {
+			put_device(dcpaud->dcp_dev);
+			dcpaud->dcp_dev = NULL;
+		}
+		dcpaud->standalone = false;
+		return;
+	}
 	component_del(&pdev->dev, &dcpaud_comp_ops);
 }
 
 static void dcpaud_shutdown(struct platform_device *pdev)
 {
+	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
+
+	if (dcpaud->standalone) {
+		dcpaud_quiesce_standalone(dcpaud, pdev, false);
+		return;
+	}
 	component_del(&pdev->dev, &dcpaud_comp_ops);
 }
 

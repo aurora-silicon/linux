@@ -6,9 +6,8 @@ and 64-byte fragment status clearing.
 Compiles the real firmware modules (`fw/kick.rs`, `fw/compute.rs`, `fw/render.rs`,
 `fw/render_template.rs`) with `rustc --test` against a minimal `kernel` shim so
 the exact production encoding logic executes byte-for-byte against the full
-reference encoders across G17P and V25G83, SCS on/off, ring wraparound, MCache
-growth/shrink/spill, key-change invalidation, mismatch rejection, and validation
-errors. Also checks source guards in `queue/render/memory.rs` and `capacity.rs`.
+reference encoders across G17P and V25G83, SCS on/off, ring wraparound,
+key-change invalidation, mismatch rejection, and validation errors. Also checks source guards in `queue/render/memory.rs` and `capacity.rs`.
 """
 import argparse
 import subprocess
@@ -71,13 +70,7 @@ def build_and_run_rust_tests(mutation: str | None = None):
     fw_render = fw_render.replace('pub(crate) mod storage;', 'pub(crate) mod storage {}')
     fw_render_template = fw_render_template.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
 
-    if mutation == 'skip_render_mcache_clear':
-        fw_render_template = fw_render_template.replace(
-            'else if template.slot_mcache[slot] != 0 {',
-            'else if false && template.slot_mcache[slot] != 0 {',
-            1,
-        )
-    elif mutation == 'skip_ta_vdm_patch':
+    if mutation == 'skip_ta_vdm_patch':
         fw_render_template = fw_render_template.replace(
             'ta.registers.entries[usize::from(ta_idx.vdm)].value = vdm;',
             '// mutated: omitted vdm patch',
@@ -218,7 +211,6 @@ pub mod fw {
 #[cfg(test)]
 mod tests {
     use super::fw::compute::{IntersectionTables, ScratchRequest};
-    use super::fw::kick::WriteRange;
     use super::fw::render::{
         Deflake, FragmentSlot, RegisterPrograms, RenderArgs, RenderPass, RenderResources,
         RenderStage, TaDescriptor, UscProgram,
@@ -348,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn render_template_matches_full_across_programs_scs_wraparound_and_mcache() {
+    fn render_template_matches_full_across_programs_scs_wraparound() {
         let mut ta_ring: Vec<KBox<TaDescriptor>> = (0..RING_SLOTS)
             .map(|_| zero_box())
             .collect();
@@ -365,28 +357,10 @@ mod tests {
                 for i in 0u64..80 {
                     let ring_idx = (i as usize) % RING_SLOTS;
                     let args = make_render_args(&mut pass, &mut resources, i, programs, scs);
-                    let mc = match i % 7 {
-                        0 => 0,
-                        1 => 4,
-                        2 => 1,
-                        3 => 0,
-                        4 => 7,
-                        5 => 10,
-                        _ => 2,
-                    };
-                    let mut atts = [WriteRange { va: 0, size: 0 }; 10];
-                    for (k, a) in atts[..mc].iter_mut().enumerate() {
-                        *a = WriteRange {
-                            va: USER_BASE + 0xc0_0000 + (i + k as u64) * 0x4000,
-                            size: 0x4000,
-                        };
-                    }
-                    let (mcache, path) = encode(
+                    let path = encode(
                         &mut ta_ring[ring_idx],
                         &mut frag_ring[ring_idx],
                         &args,
-                        &atts[..mc],
-                        4,
                         &mut slot,
                     )
                     .unwrap();
@@ -399,16 +373,12 @@ mod tests {
 
                     ref_ta.write(&args).unwrap();
                     ref_frag.write(&args).unwrap();
-                    let ref_mcache = ref_frag
-                        .set_mcache(args.fragment.descriptor_va, args.resources.aux_fb_va, &atts[..mc], 4)
-                        .unwrap();
-                    assert_eq!(mcache.is_some(), ref_mcache.is_some());
                     assert_eq!(bytes_of(&*ta_ring[ring_idx]), bytes_of(&*ref_ta),
                         "TA diff at i={} {:?} scs={}", i, programs, scs);
                     assert_eq!(
                         bytes_of(&frag_ring[ring_idx].descriptor),
                         bytes_of(&ref_frag.descriptor),
-                        "Frag diff at i={} {:?} scs={} mc={}", i, programs, scs, mc
+                        "Frag diff at i={} {:?} scs={}", i, programs, scs
                     );
                 }
             }
@@ -426,13 +396,13 @@ mod tests {
 
         for i in 0..3 {
             let args = make_render_args(&mut pass, &mut resources, i, RegisterPrograms::G17P, false);
-            let _ = encode(&mut ta, &mut frag, &args, &[], 4, &mut slot).unwrap();
+            let _ = encode(&mut ta, &mut frag, &args, &mut slot).unwrap();
         }
         pass.width = 1280;
         let args = make_render_args(&mut pass, &mut resources, 3, RegisterPrograms::G17P, false);
-        assert_eq!(encode(&mut ta, &mut frag, &args, &[], 4, &mut slot).unwrap().1, Path::Full);
+        assert_eq!(encode(&mut ta, &mut frag, &args, &mut slot).unwrap(), Path::Full);
         let args = make_render_args(&mut pass, &mut resources, 4, RegisterPrograms::G17P, false);
-        assert_eq!(encode(&mut ta, &mut frag, &args, &[], 4, &mut slot).unwrap().1, Path::Verified);
+        assert_eq!(encode(&mut ta, &mut frag, &args, &mut slot).unwrap(), Path::Verified);
 
         let mut bad_pass = pass;
         let mut bad_res = resources;
@@ -443,11 +413,11 @@ mod tests {
         let mut bad_args = make_render_args(&mut dummy_pass, &mut dummy_res, 5, RegisterPrograms::G17P, false);
         bad_args.pass = &bad_pass;
         bad_args.resources = &bad_res;
-        assert!(encode(&mut ta, &mut frag, &bad_args, &[], 4, &mut slot).is_err());
+        assert!(encode(&mut ta, &mut frag, &bad_args, &mut slot).is_err());
         assert!(ref_ta.write(&bad_args).is_err());
 
         let args = make_render_args(&mut pass, &mut resources, 6, RegisterPrograms::G17P, false);
-        let (_, p) = encode(&mut ta, &mut frag, &args, &[], 4, &mut slot).unwrap();
+        let p = encode(&mut ta, &mut frag, &args, &mut slot).unwrap();
         assert_eq!(p, Path::Full);
         ref_ta.write(&args).unwrap();
         ref_frag.write(&args).unwrap();

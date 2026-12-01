@@ -18,7 +18,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
 
-use super::kick::{McacheRange, McacheTable, RegisterWrite, WriteRange, MCACHE_INLINE_RANGES};
+use super::kick::RegisterWrite;
 use super::render::{
     self, Deflake, FragmentDescriptor, FragmentSlot, RegisterPrograms, RenderArgs, RenderPass,
     RenderResources, RenderStage, TaDescriptor, UscProgram,
@@ -452,7 +452,6 @@ pub(crate) struct TemplateSlot {
     ta_idx: MaybeUninit<TaIndices>,
     frag_idx: MaybeUninit<FragIndices>,
     slot_gen: [u64; RING_SLOTS],
-    slot_mcache: [u8; RING_SLOTS],
     ta: TaDescriptor,
     fragment: FragmentDescriptor,
     verify_ta: TaDescriptor,
@@ -672,16 +671,13 @@ fn first_diff<T>(a: &T, b: &T) -> Option<u32> {
         .map(|pos| pos as u32)
 }
 
-/// Encodes `ta` and `fragment` using `template`, returning the MCache table and
-/// which encoding path ran.
+/// Encodes `ta` and `fragment` using `template`, returning which encoding path ran.
 pub(crate) fn encode(
     ta: &mut TaDescriptor,
     fragment: &mut FragmentSlot,
     args: &RenderArgs<'_>,
-    attachments: &[WriteRange],
-    context: u8,
     template: &mut TemplateSlot,
-) -> Result<(Option<McacheTable>, Path)> {
+) -> Result<Path> {
     let slot = args.ordinal as usize % RING_SLOTS;
     let key_matches = template.state != State::Empty
         // SAFETY: `key` is initialized whenever `state != State::Empty`.
@@ -696,19 +692,6 @@ pub(crate) fn encode(
                     core::ptr::copy_nonoverlapping(&template.fragment, &mut fragment.descriptor, 1);
                 }
                 template.slot_gen[slot] = template.generation;
-                template.slot_mcache[slot] = 0;
-            } else if template.slot_mcache[slot] != 0 {
-                let clear_len = usize::from(template.slot_mcache[slot]).min(MCACHE_INLINE_RANGES);
-                // SAFETY: `McacheRange` is packed integers; zeroing clears prior inline ranges.
-                unsafe {
-                    core::ptr::write_bytes(
-                        core::ptr::addr_of_mut!(fragment.descriptor.arrays[0].mcache)
-                            .cast::<McacheRange>(),
-                        0,
-                        clear_len,
-                    );
-                }
-                template.slot_mcache[slot] = 0;
             }
             // SAFETY: Indices are initialized while `state == State::Admitted`.
             let (ta_idx, frag_idx) = unsafe {
@@ -724,7 +707,6 @@ pub(crate) fn encode(
                     template.slot_gen[slot] = 0;
                     template.state = State::Empty;
                     render::write_pair(ta, fragment, args)?;
-                    template.slot_mcache[slot] = 0;
                     Path::Full
                 }
             }
@@ -759,7 +741,6 @@ pub(crate) fn encode(
                         }
                         template.state = State::Rejected;
                         template.slot_gen[slot] = 0;
-                        template.slot_mcache[slot] = 0;
                         Path::Mismatch { stage: 0, offset }
                     } else if let Some(offset) =
                         first_diff(&fragment.descriptor, &template.verify_fragment)
@@ -774,12 +755,10 @@ pub(crate) fn encode(
                         }
                         template.state = State::Rejected;
                         template.slot_gen[slot] = 0;
-                        template.slot_mcache[slot] = 0;
                         Path::Mismatch { stage: 1, offset }
                     } else {
                         template.state = State::Admitted;
                         template.slot_gen[slot] = template.generation;
-                        template.slot_mcache[slot] = 0;
                         Path::Verified
                     }
                 }
@@ -794,7 +773,6 @@ pub(crate) fn encode(
                     }
                     template.state = State::Rejected;
                     template.slot_gen[slot] = 0;
-                    template.slot_mcache[slot] = 0;
                     Path::Mismatch {
                         stage: 2,
                         offset: 0,
@@ -809,12 +787,10 @@ pub(crate) fn encode(
         (State::Rejected, true) => {
             render::write_pair(ta, fragment, args)?;
             template.slot_gen[slot] = 0;
-            template.slot_mcache[slot] = 0;
             Path::Full
         }
         _ => {
             render::write_pair(ta, fragment, args)?;
-            template.slot_mcache[slot] = 0;
             if template.capture(args, ta, &fragment.descriptor) {
                 template.slot_gen[slot] = template.generation;
                 Path::Full
@@ -826,17 +802,7 @@ pub(crate) fn encode(
     };
 
     record_path(path);
-
-    let mcache = fragment.set_mcache(
-        args.fragment.descriptor_va,
-        args.resources.aux_fb_va,
-        attachments,
-        context,
-    )?;
-    if !attachments.is_empty() && attachments.len() + 1 <= MCACHE_INLINE_RANGES {
-        template.slot_mcache[slot] = (attachments.len() + 1) as u8;
-    }
-    Ok((mcache, path))
+    Ok(path)
 }
 
 #[kunit_tests(asahi_g17_render_template)]
@@ -1017,23 +983,8 @@ mod template_tests {
                     let ordinal = if i < 4 { i } else { i + 28 };
                     let idx = (ordinal as usize) % RING_SLOTS;
                     let args = make_args(&mut pass, &mut resources, ordinal, programs, scs);
-                    let mc = match i % 5 {
-                        0 => 0,
-                        1 => 4,
-                        2 => 1,
-                        3 => 0,
-                        _ => 6,
-                    };
-                    let mut atts = [WriteRange { va: 0, size: 0 }; 6];
-                    for (k, a) in atts[..mc].iter_mut().enumerate() {
-                        *a = WriteRange {
-                            va: USER_BASE + 0xc0_0000 + ((i + k as u64) * 0x4000),
-                            size: 0x4000,
-                        };
-                    }
-                    let (mcache, path) =
-                        encode(&mut ta_ring[idx], &mut frag_ring[idx], &args, &atts[..mc], 4, &mut slot)
-                            .unwrap();
+                    let path =
+                        encode(&mut ta_ring[idx], &mut frag_ring[idx], &args, &mut slot).unwrap();
                     let expected = match i {
                         0 => Path::Full,
                         1 => Path::Verified,
@@ -1043,10 +994,6 @@ mod template_tests {
 
                     ref_ta.write(&args).unwrap();
                     ref_frag.write(&args).unwrap();
-                    let ref_mcache = ref_frag
-                        .set_mcache(args.fragment.descriptor_va, args.resources.aux_fb_va, &atts[..mc], 4)
-                        .unwrap();
-                    assert_eq!(mcache.is_some(), ref_mcache.is_some());
                     assert_eq!(bytes_of(&ta_ring[idx]), bytes_of(&*ref_ta));
                     assert_eq!(
                         bytes_of(&frag_ring[idx].descriptor),
@@ -1067,12 +1014,12 @@ mod template_tests {
         let (mut pass, mut resources) = base_fixture();
 
         let args0 = make_args(&mut pass, &mut resources, 0, RegisterPrograms::G17P, false);
-        assert_eq!(encode(&mut ta, &mut frag, &args0, &[], 4, &mut slot).unwrap().1, Path::Full);
+        assert_eq!(encode(&mut ta, &mut frag, &args0, &mut slot).unwrap(), Path::Full);
         // Corrupt golden template in Pending state.
         slot.ta.unk_876 ^= 1;
 
         let args1 = make_args(&mut pass, &mut resources, 1, RegisterPrograms::G17P, false);
-        let (_, path1) = encode(&mut ta, &mut frag, &args1, &[], 4, &mut slot).unwrap();
+        let path1 = encode(&mut ta, &mut frag, &args1, &mut slot).unwrap();
         assert!(matches!(path1, Path::Mismatch { stage: 0, .. }));
         ref_ta.write(&args1).unwrap();
         ref_frag.write(&args1).unwrap();
@@ -1081,13 +1028,13 @@ mod template_tests {
 
         // Subsequent matching render stays Full (Rejected).
         let args2 = make_args(&mut pass, &mut resources, 2, RegisterPrograms::G17P, false);
-        assert_eq!(encode(&mut ta, &mut frag, &args2, &[], 4, &mut slot).unwrap().1, Path::Full);
+        assert_eq!(encode(&mut ta, &mut frag, &args2, &mut slot).unwrap(), Path::Full);
 
         // Changing a keyed field re-enters Pending and verifies cleanly.
         pass.width = 1280;
         let args3 = make_args(&mut pass, &mut resources, 3, RegisterPrograms::G17P, false);
-        assert_eq!(encode(&mut ta, &mut frag, &args3, &[], 4, &mut slot).unwrap().1, Path::Full);
+        assert_eq!(encode(&mut ta, &mut frag, &args3, &mut slot).unwrap(), Path::Full);
         let args4 = make_args(&mut pass, &mut resources, 4, RegisterPrograms::G17P, false);
-        assert_eq!(encode(&mut ta, &mut frag, &args4, &[], 4, &mut slot).unwrap().1, Path::Verified);
+        assert_eq!(encode(&mut ta, &mut frag, &args4, &mut slot).unwrap(), Path::Verified);
     }
 }
