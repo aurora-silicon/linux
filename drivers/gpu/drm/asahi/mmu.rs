@@ -111,7 +111,6 @@ pub(crate) use pgtable::{
 const DEBUG_CLASS: DebugFlags = DebugFlags::Mmu;
 
 mod bind;
-mod context;
 mod layout;
 
 mod lifetime;
@@ -1346,7 +1345,6 @@ pub(crate) struct Vm {
     bind_sequence: Arc<AtomicU64>,
     lifetime: Option<Arc<lifetime::VmLifetime>>,
     residency: Option<Arc<residency::Gate>>,
-    context_bindings: Option<Arc<context::ContextBindings>>,
     shared_bindings: Option<Arc<shared::SharedBindings>>,
     status: Option<Arc<crate::g17::status::VmStatus>>,
     /// The memory accounting of the client that created this VM, which kernel memory sized
@@ -2692,7 +2690,6 @@ impl Vm {
             bind_sequence,
             lifetime: None,
             residency: None,
-            context_bindings: None,
             shared_bindings: None,
             status: None,
             memory: None,
@@ -2723,13 +2720,12 @@ impl Vm {
         )?);
         self.lifetime = Some(lifetime::VmLifetime::new()?);
         self.residency = Some(residency::Gate::new()?);
-        self.context_bindings = Some(context::ContextBindings::new()?);
         self.shared_bindings = Some(shared::SharedBindings::new()?);
         Ok(self)
     }
 
     /// Attach a status and job lifetime tracking before sharing a newly created user VM with
-    /// queues, without the G17 canonical context views, shared-object footprints and idle
+    /// queues, without the G17 shared-object footprints and idle
     /// residency reclaim of [`Self::with_status`]. Used by G15, whose user objects stay pinned.
     #[cfg(any(CONFIG_DRM_ASAHI_UAT_ADOPTION, CONFIG_DRM_ASAHI_G16))]
     pub(crate) fn with_tracked_status(mut self) -> Result<Self> {
@@ -3448,7 +3444,6 @@ impl Vm {
             if result.is_ok() {
                 // The close callback or deferred object list retains this GEM,
                 // so clearing its candidate cannot release its final reference.
-                self.untrack_context_object(gem);
                 self.untrack_shared_object(gem);
             }
             mod_dev_dbg!(self.dev, "MMU: bo_unmap done\n");
@@ -3493,7 +3488,6 @@ impl Vm {
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
         let result = vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo);
         if result.is_ok() {
-            self.untrack_context_object_before(gem, sequence);
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(vm_exec);
@@ -3514,7 +3508,6 @@ impl Vm {
             VmInner::unmap_gpuva,
         );
         if result.is_ok() {
-            self.untrack_context_object_before(gem, sequence);
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(inner);
@@ -3528,12 +3521,59 @@ impl Vm {
         let mut inner = self.gpuvm.lock_inner();
         let result = inner.unmap_object(gem, VmInner::unmap_gpuva);
         if result.is_ok() {
-            self.untrack_context_object(gem);
             self.untrack_shared_object(gem);
         }
         drop(inner);
         self.bo_deferred_cleanup();
         result
+    }
+
+    pub(crate) fn translate_iova(&self, address: u64) -> Result<u64> {
+        // SAFETY: See `lock_vm()`. A page-table read needs only the VM's own reservation, not
+        // every external object's: G18 translates each page of a job's mappings on every
+        // submission, and locking all external objects made each translation cost O(external
+        // objects).
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+        vm_exec.unique_gpuvm.data().page_table.translate_iova(address)
+    }
+
+    /// [`Self::translate_iova`] of `address + k * UAT_PGSZ` for each `k` below
+    /// `bytes.div_ceil(UAT_PGSZ)`, under one lock and one page-table walk.
+    pub(crate) fn translate_pages(&self, address: u64, bytes: usize) -> Result<KVec<u64>> {
+        let offset = address & UAT_PGMSK as u64;
+        let start = address - offset;
+        let pages = bytes.div_ceil(UAT_PGSZ);
+        let end = start.checked_add((pages as u64) << UAT_PGBIT).ok_or(EINVAL)?;
+        let mut physical = KVec::from_elem(0u64, pages, GFP_KERNEL)?;
+        if pages == 0 {
+            return Ok(physical);
+        }
+        {
+            // SAFETY: See `lock_vm()`, and `translate_iova()` for why the VM's reservation
+            // suffices.
+            let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+            vm_exec
+                .unique_gpuvm
+                .data()
+                .page_table
+                .translate_pages(start..end, &mut physical)?;
+        }
+        for frame in physical.iter_mut() {
+            *frame |= offset;
+        }
+        Ok(physical)
+    }
+
+    /// [`Self::translate_iova`] for each of `addresses`, under one lock.
+    pub(crate) fn translate_each(&self, addresses: &[u64]) -> Result<KVec<u64>> {
+        let mut physical = KVec::with_capacity(addresses.len(), GFP_KERNEL)?;
+        // SAFETY: As in `translate_pages()`.
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+        let page_table = &mut vm_exec.unique_gpuvm.data().page_table;
+        for &address in addresses {
+            physical.push(page_table.translate_iova(address)?, GFP_KERNEL)?;
+        }
+        Ok(physical)
     }
 
     /// Returns the dummy GEM object used to hold the shared DMA reservation locks
