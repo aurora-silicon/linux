@@ -1132,6 +1132,13 @@ static void stalled_present_retired_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
 	atomic_set(&dcp->pending_acks, 0);
 
+	/* Without room in the retired table, nothing is retired or reported. */
+	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
+	KUNIT_EXPECT_FALSE(test, iomfb_retire_stalled_present_h17p(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	dcp->present_state_h17p.nr_retired = 0;
+
 	/*
 	 * Retiring a stalled present before the watchdog deadline cancels the
 	 * watchdog without resetting retrain tracking, and settles the queue.
@@ -1178,6 +1185,51 @@ static void stalled_present_retired_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_desktop_swap_watched(desktop_dcp));
 }
 
+/*
+ * Unplug retirement shares iomfb_retire_present_locked_h17p(): it refuses to
+ * retire while channels are busy, cancels the watchdog without resetting
+ * retrain tracking when it retires, retains dropped scanout buffers, and
+ * leaves paired power-off to run while a paired transition is active.
+ */
+static void unplugged_combined_retire_guards_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->swap_watchdog_retrains = 2;
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	unplug_test_unplug(test, t);
+	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+
+	/* Busy channels hold the present and re-arm the swap watchdog. */
+	atomic_set(&dcp->pending_acks, 1);
+	KUNIT_EXPECT_TRUE(test, iomfb_end_unplugged_session_h17p(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
+	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
+							      t->present[0].swap_id));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	atomic_set(&dcp->pending_acks, 0);
+
+	/*
+	 * Once channels are idle, unplug retires the present while preserving
+	 * retrain tracking and framebuffer lifetime, and returns false while a
+	 * firmware-27 paired transition is active so paired stop runs.
+	 */
+	dcp->peer_transition_active = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_end_unplugged_session_h17p(dcp));
+	dcp->peer_transition_active = false;
+
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_EQ(test, dcp->swap_watchdog_retrains, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->present_state_h17p.pending);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
+							     t->present[0].swap_id));
+	KUNIT_EXPECT_TRUE(test, t->present[0].released);
+	KUNIT_EXPECT_FALSE(test, list_empty(&dcp->iomfb.dropped));
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[1]), 2);
+	unplug_test_expect_settled(test, t);
+}
+
 static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(desktop_present_completion_test),
 	KUNIT_CASE(takeover_adopt_watched_test),
@@ -1208,6 +1260,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(older_retired_completion_test),
 	KUNIT_CASE(retired_completion_in_flight_test),
 	KUNIT_CASE(stalled_present_retired_test),
+	KUNIT_CASE(unplugged_combined_retire_guards_test),
 	{}
 };
 
