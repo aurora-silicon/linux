@@ -26,7 +26,8 @@ void sep_cancel_delayed_work_sync(void *work);
 
 /* -- pm_shim.c ---------------------------------------------------------- */
 
-int sep_pm_register(void *dev, void (*event)(bool entering), int (*sleep)(void),
+int sep_pm_register(void *dev, void (*event)(bool entering),
+		    void (*hib)(int phase), int (*sleep)(void),
 		    void (*wake)(void), bool (*told)(void));
 void sep_pm_unregister(void);
 int sep_pm_keep_domains(void *dev);

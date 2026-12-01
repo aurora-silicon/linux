@@ -53,6 +53,11 @@ MODULE_PARM_DESC(sleep_refuse_before_send,
 		 "Test only: refuse the next prepared deep sleep before sending SEP SLEEP");
 
 static void (*sep_pm_event)(bool entering);
+/* Distinguishes hibernation from an ordinary suspend, and a resume from a
+ * saved image from one that was written or aborted. phase: 0 entering
+ * hibernation, 1 leaving it, 2 leaving it on a resume from an image.
+ */
+static void (*sep_pm_hib)(int phase);
 static int (*sep_pm_sleep)(void);
 static void (*sep_pm_wake)(void);
 static bool (*sep_pm_told)(void);
@@ -67,15 +72,27 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 	if (!event)
 		return NOTIFY_DONE;
 
+	void (*hib)(int phase) = READ_ONCE(sep_pm_hib);
+
 	switch (action) {
-	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+		sep_diag_sleep(true);
+		event(true);
+		if (hib)
+			hib(0);
+		return NOTIFY_OK;
+	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
 		sep_diag_sleep(true);
 		event(true);
 		return NOTIFY_OK;
-	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
+		event(false);
+		sep_diag_sleep(false);
+		if (hib)
+			hib(pm_hibernate_is_restored() ? 2 : 1);
+		return NOTIFY_OK;
+	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
 		event(false);
 		sep_diag_sleep(false);
@@ -517,18 +534,21 @@ const struct dev_pm_ops sep_pm_ops = {
 	.suspend_noirq = pm_sleep_ptr(sep_pm_suspend_noirq),
 };
 
-int sep_pm_register(void *ptr, void (*event)(bool entering), int (*sleep)(void),
+int sep_pm_register(void *ptr, void (*event)(bool entering),
+		    void (*hib)(int phase), int (*sleep)(void),
 		    void (*wake)(void), bool (*told)(void))
 {
 	int ret;
 
 	WRITE_ONCE(sep_pm_event, event);
+	WRITE_ONCE(sep_pm_hib, hib);
 	WRITE_ONCE(sep_pm_sleep, sleep);
 	WRITE_ONCE(sep_pm_wake, wake);
 	WRITE_ONCE(sep_pm_told, told);
 	ret = register_pm_notifier(&sep_pm_nb);
 	if (ret) {
 		WRITE_ONCE(sep_pm_event, NULL);
+		WRITE_ONCE(sep_pm_hib, NULL);
 		WRITE_ONCE(sep_pm_sleep, NULL);
 		WRITE_ONCE(sep_pm_wake, NULL);
 		WRITE_ONCE(sep_pm_told, NULL);
@@ -543,6 +563,7 @@ void sep_pm_unregister(void)
 {
 	unregister_pm_notifier(&sep_pm_nb);
 	WRITE_ONCE(sep_pm_event, NULL);
+	WRITE_ONCE(sep_pm_hib, NULL);
 	WRITE_ONCE(sep_pm_sleep, NULL);
 	WRITE_ONCE(sep_pm_wake, NULL);
 	WRITE_ONCE(sep_pm_told, NULL);

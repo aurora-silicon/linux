@@ -186,6 +186,9 @@ impl SepData {
 
     /// Registers the endpoint's buffers, once per enclave boot.
     fn hibe_register(&self) -> Result<()> {
+        if self.sep_unusable.load(Relaxed) {
+            return Err(ENODEV);
+        }
         if !self.hibe_offered() {
             return Err(ENODEV);
         }
@@ -231,8 +234,17 @@ impl SepData {
 
     /// Prepare (op0): the enclave's wrapped image key, boot word and resume
     /// authorisation for an image about to be committed.
+    // The in-flow production entry a hibernation image writer calls; no such
+    // writer is upstream yet, so it has no in-tree caller.
     #[allow(dead_code)]
     pub(crate) fn hibe_prepare(&self) -> Result<(u64, Prepared)> {
+        // The enclave powers its hibernation service up only when it is told
+        // the hibernation sleep-type; a prepare asked outside that flow is
+        // not serviced and wedges the endpoint. Drive it in-flow only.
+        if !self.hibernating.load(Relaxed) {
+            dev_warn!(self.dev, "hibe: prepare refused outside a hibernation flow\n");
+            return Err(EAGAIN);
+        }
         self.hibe_register()?;
         self.ool_repoison(&self.ool_hibe, 0, PREPARE_REPLY_LEN);
         let word = self.hibe_exchange(prepare_request())?.ok_or(ETIMEDOUT)?;

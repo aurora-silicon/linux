@@ -612,6 +612,11 @@ impl EndpointTable {
         }
     }
 
+    /// Forget every discovered endpoint, before the enclave is re-booted.
+    fn clear(&mut self) {
+        self.eps.clear();
+    }
+
     fn slot(&mut self, id: u8) -> Result<usize> {
         if let Some(i) = self.eps.iter().position(|e| e.id == id) {
             return Ok(i);
@@ -872,6 +877,13 @@ struct SepData {
     hibe_rx: Mutex<hibe::Exchange>,
     #[pin]
     hibe_wq: CondVar,
+    /// Set while the system is hibernating (between PM_HIBERNATION_PREPARE
+    /// and PM_POST_HIBERNATION): the enclave is told the hibernation
+    /// sleep-type, and a hibernation image prepare may be driven on `hibe`.
+    hibernating: Atomic<bool>,
+    /// Set if a re-boot of the enclave after a hibernation resume did not
+    /// finish in time: the enclave is left unused rather than hung.
+    sep_unusable: Atomic<bool>,
 
     // What discovery said about the endpoints the driver checks and sends
     // nothing to (see `sse`, `hibe`, `skdl`).
@@ -1307,6 +1319,8 @@ impl SepData {
                 pnon_done: Atomic::new(false),
                 hibe_rx <- new_mutex!(hibe::Exchange::new()),
                 hibe_wq <- new_condvar!("SepData::hibe_wq"),
+                hibernating: Atomic::new(false),
+                sep_unusable: Atomic::new(false),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
@@ -1561,6 +1575,87 @@ impl SepData {
         }
     }
 
+    /// The system has just resumed from a hibernation image. On these
+    /// machines the boot loader re-boots the enclave for the resuming boot,
+    /// so the saved image's enclave session is dead: its shared-memory
+    /// handoff and firmware mapping mean nothing to the running enclave.
+    /// Re-boot it as the first probe did: tear the stale handoff down, hand
+    /// the firmware and shared memory over again and let discovery run,
+    /// bounded by the device tree boot timeout, leaving the enclave unused
+    /// rather than hung if it does not come back. This mirrors the enclave
+    /// manager re-booting the coprocessor on a resume.
+    pub(crate) fn resume_reboot_after_hibernation(this: Arc<SepData>) {
+        if this.shutting_down.load(Relaxed) {
+            return;
+        }
+        dev_info!(this.dev, "hibe: re-booting the enclave after a hibernation resume\n");
+        // The running enclave owns none of the saved handoff.
+        this.registered.store(false, Relaxed);
+        this.release_firmware_mapping();
+        this.endpoints.lock().clear();
+        this.phase.store(PHASE_ATTACH, Relaxed);
+        this.sep_unusable.store(false, Relaxed);
+        // This boot's device tree is the one handed to the resume, so its
+        // one-shot registration marker is clear and the handoff can repeat.
+        let Some(sep_node) = dt::sep_node() else {
+            this.sep_unusable.store(true, Relaxed);
+            dev_err!(this.dev, "hibe: resume re-boot abandoned: the enclave node is gone\n");
+            return;
+        };
+        if let Err(e) = this.attach(&sep_node) {
+            this.sep_unusable.store(true, Relaxed);
+            dev_err!(
+                this.dev,
+                "hibe: resume re-boot could not hand over firmware and memory ({:?})\n",
+                e
+            );
+            return;
+        }
+        if this.registered.load(Relaxed) {
+            Self::arm_settle(&this);
+        }
+        // Wait, bounded, for discovery to finish, as the first boot does,
+        // blocking on the readiness the enclave signals rather than polling.
+        let timeout_ms = dt::boot_timeout_ms(&sep_node);
+        let mut remaining = time::msecs_to_jiffies(timeout_ms);
+        let mut guard = this.endpoints.lock();
+        while this.phase.load(Relaxed) != PHASE_READY {
+            if this.shutting_down.load(Relaxed) {
+                return;
+            }
+            if remaining == 0 {
+                drop(guard);
+                this.sep_unusable.store(true, Relaxed);
+                dev_err!(
+                    this.dev,
+                    "hibe: the enclave did not finish re-booting within {} ms; left unused\n",
+                    timeout_ms
+                );
+                return;
+            }
+            match this.trusted_ready.wait_timeout(&mut guard, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
+                CondVarTimeoutResult::Signal { .. } => remaining = 0,
+                CondVarTimeoutResult::Timeout => remaining = 0,
+            }
+        }
+        drop(guard);
+        dev_info!(this.dev, "hibe: the enclave re-booted and is ready again\n");
+        // A hibernation writer would now hand the enclave back the resume
+        // authorisation from prepare (op1). Linux writes no image yet, so
+        // there is none to return; that call belongs here.
+    }
+
+    /// The system is entering hibernation (PM_HIBERNATION_PREPARE).
+    pub(crate) fn hibe_flow_enter(&self) {
+        self.hibernating.store(true, Relaxed);
+    }
+
+    /// Hibernation is over: written, aborted or resumed (PM_POST_HIBERNATION).
+    pub(crate) fn hibe_flow_leave(&self) {
+        self.hibernating.store(false, Relaxed);
+    }
+
     fn send(&self, msg: Message) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
@@ -1751,7 +1846,14 @@ impl SepData {
 
     /// Asks the enclave to go to sleep (told at suspend). The request is sent past the gate.
     fn sleep_request(&self) -> Result<()> {
-        let op = proto::op_sleep();
+        // A hibernation uses the hibernation sleep-type, so the enclave saves
+        // for a resume from a cold boot rather than staying resident. The
+        // reply correlates on the tag and reply type, not the sleep-type.
+        let op = if self.hibernating.load(Relaxed) {
+            proto::op_hibernate()
+        } else {
+            proto::op_sleep()
+        };
         let tag = proto::TAG_SLEEP;
         let idx = self.control.lock().alloc_sleep()?;
         let msg = proto::encode_control(&op, tag);
