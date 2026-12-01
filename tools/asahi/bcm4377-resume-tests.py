@@ -25,7 +25,8 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'discover-while-suspended', 'lose-setup-retry',
                                       'pause-pending-start', 'consume-contended-retry',
                                       'late-tx-fence', 'late-start-publication',
-                                      'leave-starting-on-error', 'drop-prepare-retry'])
+                                      'leave-starting-on-error', 'drop-prepare-retry',
+                                      'skip-tx-drain', 'close-suspended-rings'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -45,13 +46,14 @@ names = [
     'bcm4377_resume_recovery_destroy', 'bcm4377_resume_recovery_work', 'bcm4377_timeout_blocked',
     'bcm4377_hci_reset', 'bcm4377_hci_timeout', 'bcm4377_resume_recovery_stop',
     'bcm4377_resume_recovery_start',
-    'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_send_frame',
+    'bcm4377_destroy_transfer_ring', 'bcm4377_destroy_completion_ring',
+    'bcm4377_hci_close_rings', 'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_send_frame',
     'bcm4377_hci_setup_once', 'bcm4377_hci_setup',
     'bcm4377_clamp_acl_mtu', 'bcm4377_hci_post_init', 'bcm4377_hci_unregister_dev',
     'bcm4377_sleep_finish', 'bcm4377_recover_power_lost', 'bcm4377_power_lost_work',
     'bcm4377_finish_power_lost_locked',
     'bcm4377_suspend', 'bcm4377_poweroff', 'bcm4377_read_rom_ready', 'bcm4377_prepare_sleep_boot',
-    'bcm4377_resume_common', 'bcm4377_resume',
+    'bcm4377_resume_transport', 'bcm4377_resume_common', 'bcm4377_resume',
     'bcm4377_restore', 'bcm4377_thaw', 'bcm4377_complete',
     'bcm4377_resume_noirq_common', 'bcm4377_resume_noirq', 'bcm4377_restore_noirq',
 ]
@@ -130,12 +132,15 @@ mutations={
  'pause-pending-start': ('hci_pause_discovery_sync', '!hci_discovery_active(hdev)',
                          'hdev->discovery.state == DISCOVERY_STOPPED', (94, 95, 96)),
  'consume-contended-retry': ('bcm4377_hci_open', 'ret == -EAGAIN &&', 'false &&', (100, 101, 104)),
- 'late-tx-fence': ('bcm4377_resume_noirq_common', 'WRITE_ONCE(bcm4377->tx_blocked, true);',
+ 'late-tx-fence': ('bcm4377_suspend', 'WRITE_ONCE(bcm4377->transport_suspended, true);',
                    '', (106, 107)),
  'late-start-publication': ('queue_start_discovery', publish_start + '\n\t' + enqueue_start,
                             enqueue_start + '\n\tif (!err)\n\t\t' + publish_start, (108, 111)),
  'leave-starting-on-error': ('queue_start_discovery', 'hci_discovery_set_state(hdev, DISCOVERY_STOPPED);',
                              '', (108, 111)),
+ 'skip-tx-drain': ('bcm4377_suspend', 'synchronize_rcu();', '', (122, 123)),
+ 'close-suspended-rings': ('bcm4377_hci_close', 'if (bcm4377->transport_suspended)',
+                           'if (false)', (124, 125, 126, 127)),
  'drop-prepare-retry': ('bcm4377_hci_open', 'bcm4377_queue_setup_retry(bcm4377, HZ);',
                         '', (120, 121)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
@@ -152,7 +157,8 @@ core_bodies = {n: extract(core, n) for n in (
 core_bodies.update({n: extract(core_hci, n) for n in (
     'hci_send_cmd_sync', 'hci_cmd_work', 'hci_cmd_timeout', 'hci_cancel_cmd_sync',
     'hci_discovery_active', 'hci_discovery_set_state', 'hci_dev_do_open', 'hci_power_on',
-    'hci_suspend_dev', 'hci_resume_dev', 'hci_suspend_notifier', 'hci_register_suspend_notifier')})
+    'hci_dev_do_close', 'hci_power_off', 'hci_suspend_dev', 'hci_resume_dev',
+    'hci_suspend_notifier', 'hci_register_suspend_notifier')})
 core_bodies.update({n: extract(mgmt, n) for n in
                     ('settings_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
                      'set_powered_sync', 'set_powered', 'mgmt_powering_down',
@@ -179,6 +185,11 @@ core_bodies={n:v.replace('test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,') for n,v i
 bodies['bcm4377_recover_power_lost'] = bodies['bcm4377_recover_power_lost'].replace(
     'test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,')
 fixture=(r/'tools/asahi/bcm4377-resume/fixture.h').read_text()
+messages = [re.search(r'^enum bcm4377_control_message_type \{.*?^\};', s, re.M | re.S).group()]
+for kind in ('transfer', 'completion'):
+    pattern = rf'^struct bcm4377_destroy_{kind}_ring_msg \{{.*?^\}} __packed;'
+    messages.append(re.search(pattern, s, re.M | re.S).group())
+fixture = fixture.replace('/* CONTROL MESSAGES */', '\n'.join(messages))
 hw_struct=re.search(r'^struct bcm4377_hw \{.*?^\};',s,re.M|re.S).group()
 hw_enum=re.search(r'^enum bcm4377_chip \{.*?^\};',s,re.M|re.S).group()
 hibernation_state = '\n'.join(re.findall(r'^static bool hibernation_image_(?:pending|restored);$',
@@ -225,7 +236,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(122)
+    cases = (0, 1, 2, 28) if a.old_ref else range(132)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

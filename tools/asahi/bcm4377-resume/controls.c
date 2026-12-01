@@ -254,6 +254,117 @@ static void assert_hci_running_state(struct hci_dev *h)
 	assert(!h->advertising_old_state && !h->discovery_paused);
 }
 
+static int send_inquiry(struct hci_dev *h)
+{
+	u16 opcode = HCI_OP_INQUIRY;
+	struct sk_buff skb = {
+		.pkt_type = HCI_COMMAND_PKT,
+		.data = &opcode,
+		.len = sizeof(opcode),
+	};
+
+	return bcm4377_hci_send_frame(h, &skb);
+}
+
+static void *send_before_suspend(void *arg)
+{
+	assert(!send_inquiry(arg));
+	return NULL;
+}
+
+static void test_transport_drain(struct device *dev, struct hci_dev *h, bool image)
+{
+	pthread_t sender;
+
+	board_j493 = false;
+	h->reset = bcm4377_hci_reset;
+	h->discovery.state = DISCOVERY_STOPPED;
+	workqueues_frozen = true;
+	pci_device_locked = true;
+	pause_tx = true;
+	pthread_barrier_init(&tx_admitted, NULL, 2);
+	pthread_barrier_init(&tx_release, NULL, 2);
+	assert(!pthread_create(&sender, NULL, send_before_suspend, h));
+	pthread_barrier_wait(&tx_admitted);
+	/* The sender is inside enqueue. Suspend must drain it before QUIESCE. */
+	assert(!(image ? bcm4377_ops.freeze(dev) : bcm4377_ops.suspend(dev)));
+	assert(inquiry_commands == 1);
+	assert(!pthread_join(sender, NULL));
+	pause_tx = false;
+	pthread_barrier_destroy(&tx_release);
+	pthread_barrier_destroy(&tx_admitted);
+
+	controller_in_rom = true;
+	firmware_resume = !image;
+	hibernation_image_restored = image;
+	assert(send_inquiry(h) == -EBUSY);
+	assert(!(image ? bcm4377_ops.restore_noirq(dev) : bcm4377_ops.resume_noirq(dev)));
+	assert(send_inquiry(h) == -EBUSY);
+	assert(!(image ? bcm4377_ops.restore(dev) : bcm4377_ops.resume(dev)));
+	assert(send_inquiry(h) == -EBUSY);
+	pci_device_locked = false;
+	run_firmware_worker(h->data);
+	assert(!send_inquiry(h) && inquiry_commands == 2);
+	assert(!rom_commands && !h->cmd_timer.work.queued && !rebind_count);
+}
+
+enum close_schedule {
+	AUTO_OFF_BEFORE_RESUME,
+	SET_POWERED_OFF_BEFORE_RESUME,
+	AUTO_OFF_RETAINED,
+	AUTO_OFF_AFTER_RESUME,
+};
+
+static void test_sleep_close(struct device *dev, struct hci_dev *h, bool image,
+			     enum close_schedule schedule)
+{
+	bool retained = schedule == AUTO_OFF_RETAINED;
+	bool auto_off = schedule != SET_POWERED_OFF_BEFORE_RESUME;
+	bool after_resume = schedule == AUTO_OFF_AFTER_RESUME;
+	struct bcm4377_data *b = h->data;
+
+	board_j493 = false;
+	h->flags |= HCI_MGMT;
+	h->reset = bcm4377_hci_reset;
+	h->discovery.state = DISCOVERY_STOPPED;
+	if (auto_off) {
+		h->flags |= HCI_AUTO_OFF;
+		queue_delayed_work(h->req_workqueue, &h->power_off, HCI_AUTO_OFF_TIMEOUT);
+	} else {
+		request_power_off(h);
+	}
+	workqueues_frozen = true;
+	pci_device_locked = true;
+	fixture_wakeup = retained && !image;
+	assert(!(image ? bcm4377_ops.freeze(dev) : bcm4377_ops.suspend(dev)));
+	controller_in_rom = !retained;
+	hibernation_image_restored = image && !retained;
+	firmware_resume = !image && !retained;
+	assert(!(image ? bcm4377_ops.restore_noirq(dev) : bcm4377_ops.resume_noirq(dev)));
+	if (after_resume)
+		assert(!(image ? bcm4377_ops.restore(dev) : bcm4377_ops.resume(dev)));
+	if (auto_off) {
+		assert(h->power_off.work.queued);
+		h->power_off.work.queued = false;
+		hci_power_off(&h->power_off.work);
+	} else {
+		assert(!run_request(h));
+	}
+	assert(!(h->flags & HCI_UP) && !ring_destroys);
+	if (!after_resume) {
+		assert(hci_dev_do_open(h) < 0 && !open_count && !reset_count);
+		assert(!(image ? bcm4377_ops.restore(dev) : bcm4377_ops.resume(dev)));
+	}
+	pci_device_locked = false;
+	if (!retained)
+		run_firmware_worker(b);
+	assert(!(h->flags & HCI_UP) && !b->close_pending);
+	assert(ring_destroys == (retained ? 10 : 0));
+	assert(!hci_dev_do_open(h) && !send_inquiry(h));
+	assert(reset_count == !retained && inquiry_commands == 1);
+	assert(!rom_ring_destroys && !rom_commands && !h->cmd_timer.work.queued && !rebind_count);
+}
+
 int main(int argc,char **argv) {
  struct bcm4377_hw hw=bcm4377_hw_variants[BCM4378];struct pci_dev pci={};
 	struct bcm4377_data b = { .hw = &hw, .pdev = &pci, .bar2 = rom_regs };
@@ -1061,6 +1172,13 @@ int main(int argc,char **argv) {
 		assert(index_events == 1 && !(h.flags & HCI_SETUP));
 		assert(!b.setup_retry_pending && !b.setup_retry_work.work.queued);
 		assert(!h.power_on.queued);
+		break;
+	case 122:
+	case 123:
+		test_transport_drain(&dev, &h, control == 123);
+		break;
+	case 124 ... 131:
+		test_sleep_close(&dev, &h, control % 2, (control - 124) / 2);
 		break;
  default:abort();
  }

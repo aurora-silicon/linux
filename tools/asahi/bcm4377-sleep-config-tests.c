@@ -23,7 +23,7 @@ struct bcm4377_data {
 	struct pci_dev *pdev;
 	struct hardware *hw;
 	uint64_t dma_window_base;
-	bool irq_blocked, tx_blocked, powering_off;
+	bool irq_blocked, powering_off;
 };
 static struct pci_dev pci;
 static struct hardware hw = { 0x18002000, 0x18109000, 0x18106000, true, false };
@@ -84,7 +84,6 @@ static void fresh(void)
 	ignore_window = false;
 	data.dma_window_base = 0;
 	data.irq_blocked = false;
-	data.tx_blocked = false;
 	data.powering_off = false;
 	ops = writes = fail = 0;
 	memset(cfg, 0, sizeof(cfg));
@@ -97,7 +96,7 @@ int main(void)
 	fresh();
 
 	assert(!bcm4377_resume_noirq(&dev));
-	assert(data.irq_blocked && data.tx_blocked);
+	assert(data.irq_blocked);
 	assert(cfg[0x80 / 4] == hw.bar0_window1);
 	assert(cfg[0x70 / 4] == hw.bar0_window2);
 	assert(cfg[0x74 / 4] == 0x18011000);
@@ -130,7 +129,7 @@ int main(void)
 	fresh();
 	data.dma_window_base = 1ULL << 40;
 	assert(!bcm4377_resume_noirq(&dev));
-	assert(!data.irq_blocked && !data.tx_blocked && ops == count);
+	assert(!data.irq_blocked && ops == count);
 	for (unsigned int i = 1; i <= count; i++) {
 		fresh();
 		fail = i;

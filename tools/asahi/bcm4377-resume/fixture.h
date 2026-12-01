@@ -39,8 +39,25 @@ enum suspended_state { BT_RUNNING, BT_SUSPEND_DISCONNECT };
 #define HCI_REQ_CANCELED 2
 #define BT_DBG(...) ((void)0)
 #define atomic_read(p) (*(p))
-#define rcu_read_lock() ((void)0)
-#define rcu_read_unlock() ((void)0)
+static pthread_rwlock_t rcu_readers = PTHREAD_RWLOCK_INITIALIZER;
+static bool pause_tx;
+static unsigned int inquiry_commands;
+static pthread_barrier_t tx_admitted, tx_release;
+
+#define rcu_read_lock() pthread_rwlock_rdlock(&rcu_readers)
+#define rcu_read_unlock() pthread_rwlock_unlock(&rcu_readers)
+
+#undef synchronize_rcu
+static void synchronize_rcu(void)
+{
+	if (pause_tx) {
+		assert(pthread_rwlock_trywrlock(&rcu_readers) == EBUSY);
+		pthread_barrier_wait(&tx_release);
+	}
+	pthread_rwlock_wrlock(&rcu_readers);
+	pthread_rwlock_unlock(&rcu_readers);
+}
+
 #define wake_up_interruptible(q) ((void)(q))
 #define lockdep_assert_held(p) assert(req_locked)
 #define BCM4377_BAR0_SLEEP_CONTROL 0
@@ -114,7 +131,7 @@ struct hci_dev {
 	bdaddr_t setup_addr, public_addr, bdaddr, static_addr;
 };
 
-struct ring { bool enabled; };
+struct ring { bool enabled; u16 ring_id; };
 struct pci_dev {
 	int irq, dev;
 	void *data;
@@ -139,6 +156,7 @@ struct bcm4377_data {
 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, thawing;
 	bool powering_off, reset_with_pci_lock, tx_blocked;
+	bool transport_suspended, close_pending;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	bool setup_retry_after_thaw;
 	struct delayed_work setup_retry_work;
@@ -150,6 +168,7 @@ struct bcm4377_data {
 	uint64_t dma_window_base;
 	bool resume_guarded, resume_recovering, power_lost;
 	struct work_struct resume_work, power_lost_work;
+	struct ring control_h2d_ring;
  struct ring acl_d2h_ring,acl_h2d_ring,sco_d2h_ring,sco_h2d_ring,hci_d2h_ring,hci_h2d_ring,sco_event_ring,sco_ack_ring,hci_acl_event_ring,hci_acl_ack_ring;
 };
 static int cal_count,ptb_count,reset_count,open_count,queued_count,addr_count,cal_failures,ptb_error,addr_error,reset_error,rings_error,close_error;
@@ -171,8 +190,9 @@ static void release_firmware(const struct firmware *f) { assert(f==&fw); }
 static int bcm4377_check_bdaddr(struct bcm4377_data *b) { return 0; }
 static unsigned int rom_cfg_calls;
 static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0; }
-static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
-static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
+static bool controller_in_rom;
+static unsigned int ring_destroys, rom_ring_destroys;
+
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
 static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked);
 
@@ -190,6 +210,7 @@ static int bcm4377_pci_reset(struct bcm4377_data *b)
 	if (reset_error)
 		return reset_error;
 	b->rom_ready = false;
+	controller_in_rom = false;
 	b->needs_reset = false;
 	return 0;
 }
@@ -342,6 +363,8 @@ static int set_powered_sync(struct hci_dev *hdev, void *data);
 static void iowrite32(int val, void *addr)
 {
 	if (val == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE) {
+		if (pause_tx)
+			assert(inquiry_commands == 1);
 		assert(!request.fn || (!board_j493 && request.fn == set_powered_sync));
 		assert(!active->resume_work.queued && !active_running);
 		quiesces++;
@@ -754,8 +777,7 @@ struct adv_info {
 
 static int power_off_error;
 static unsigned int random_addresses, scan_params, scan_enables;
-static bool controller_in_rom;
-static unsigned int rom_commands, inquiry_commands, disable_commands, clear_commands;
+static unsigned int rom_commands, disable_commands, clear_commands;
 
 #define HCI_OP_NOP 0
 #define HCI_CMD_PENDING BIT(14)
@@ -772,6 +794,7 @@ static unsigned int rom_commands, inquiry_commands, disable_commands, clear_comm
 #define skb_queue_head(head, skb) (*(head) = (skb))
 #define atomic_dec(p) (--*(p))
 #define bcm4377_transfer_ring ring
+#define bcm4377_completion_ring ring
 #define kfree_skb(skb) ((void)(skb))
 
 static int hci_stop_discovery_sync(struct hci_dev *h)
@@ -789,7 +812,7 @@ static int power_on_error;
 #define HCI_RAW 30
 #define mgmt_power_on unsupported_command
 #define hci_powered_update_sync unsupported_command
-#define hci_dev_do_close unsupported_command
+int hci_dev_do_close(struct hci_dev *h);
 
 static void set_bit(int bit, unsigned int *flags)
 {
@@ -898,11 +921,31 @@ static void hci_cmd_work(struct work_struct *work);
 static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb);
 #define hci_send_frame bcm4377_hci_send_frame
 
+/* CONTROL MESSAGES */
 static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 			   void *data, size_t len, bool wait)
 {
 	u16 opcode;
 
+	if (ring == &b->control_h2d_ring) {
+		u8 type = *(u8 *)data;
+
+		assert(wait);
+		assert((type == BCM4377_CONTROL_MSG_DESTROY_XFER_RING &&
+			len == sizeof(struct bcm4377_destroy_transfer_ring_msg)) ||
+		       (type == BCM4377_CONTROL_MSG_DESTROY_COMPLETION_RING &&
+			len == sizeof(struct bcm4377_destroy_completion_ring_msg)));
+		ring_destroys++;
+		if (controller_in_rom) {
+			rom_ring_destroys++;
+			return -ETIMEDOUT;
+		}
+		return close_error;
+	}
+	if (pause_tx) {
+		pthread_barrier_wait(&tx_admitted);
+		pthread_barrier_wait(&tx_release);
+	}
 	assert(ring == &b->hci_h2d_ring && !wait && len == sizeof(opcode));
 	memcpy(&opcode, data, len);
 	if (opcode == 2)

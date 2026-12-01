@@ -23,6 +23,7 @@
 #include <linux/soc/apple/radio-sleep.h>
 #include <linux/printk.h>
 #include <linux/property.h>
+#include <linux/rcupdate.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 
@@ -609,6 +610,9 @@ struct bcm4377_data {
 	bool rom_ready;
 	/* HCI may still be up while cold resume rebuilds the transport. */
 	bool tx_blocked;
+	/* req_lock serializes open/close with PM. RCU drains HCI senders. */
+	bool transport_suspended;
+	bool close_pending;
 	/* A failed system resume blocks interrupt MMIO until rebind. */
 	bool irq_blocked;
 	/* Set while this driver initiates the PCI function reset. */
@@ -1833,6 +1837,9 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	int ret;
 
+	if (bcm4377->transport_suspended)
+		return -EBUSY;
+
 	if (bcm4377->needs_reset) {
 		dev_info(&bcm4377->pdev->dev,
 			 "device marked for reset, reinitializing hardware before open\n");
@@ -1875,12 +1882,10 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 	return ret;
 }
 
-static int bcm4377_hci_close(struct hci_dev *hdev)
+static void bcm4377_hci_close_rings(struct bcm4377_data *bcm4377)
 {
-	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	bool reset_requested = bcm4377->needs_reset;
 
-	bcm4377_resume_recovery_invalidate(bcm4377);
 	dev_dbg(&bcm4377->pdev->dev, "destroying rings in hci_close\n");
 
 	if (!bcm4377->needs_reset) {
@@ -1934,6 +1939,17 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		bcm4377->hci_acl_event_ring.enabled = false;
 		bcm4377->hci_acl_ack_ring.enabled = false;
 	}
+}
+
+static int bcm4377_hci_close(struct hci_dev *hdev)
+{
+	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+
+	bcm4377_resume_recovery_invalidate(bcm4377);
+	if (bcm4377->transport_suspended)
+		bcm4377->close_pending = true;
+	else
+		bcm4377_hci_close_rings(bcm4377);
 	bcm4377_queue_setup_retry(bcm4377, 0);
 
 	return 0;
@@ -2127,9 +2143,14 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	struct bcm4377_transfer_ring *ring;
 	int ret;
 
-	/* Pair with the ring publication in bcm4377_hci_open(). */
+	ret = -EBUSY;
+	rcu_read_lock();
+	/* Suspend drains admitted sends. Resume publishes the retained rings. */
+	if (smp_load_acquire(&bcm4377->transport_suspended))
+		goto unlock;
+	/* A cold open publishes the new rings after booting the firmware. */
 	if (smp_load_acquire(&bcm4377->tx_blocked))
-		return -EBUSY;
+		goto unlock;
 
 	switch (hci_skb_pkt_type(skb)) {
 	case HCI_COMMAND_PKT:
@@ -2148,17 +2169,20 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 		break;
 
 	default:
-		return -EILSEQ;
+		ret = -EILSEQ;
+		goto unlock;
 	}
 
 	ret = bcm4377_enqueue(bcm4377, ring, skb->data, skb->len, false);
 	if (ret < 0) {
 		hdev->stat.err_tx++;
-		return ret;
+		goto unlock;
 	}
 
 	hdev->stat.byte_tx += skb->len;
 	kfree_skb(skb);
+unlock:
+	rcu_read_unlock();
 	return ret;
 }
 
@@ -3377,6 +3401,12 @@ static int bcm4377_suspend(struct device *dev)
 		return ret;
 	}
 
+	/* Finish open/close and stop new submissions before PCI can lose power. */
+	hci_req_sync_lock(bcm4377->hdev);
+	WRITE_ONCE(bcm4377->transport_suspended, true);
+	hci_req_sync_unlock(bcm4377->hdev);
+	synchronize_rcu();
+
 	if (device_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);
 		if (ret) {
@@ -3490,6 +3520,18 @@ out:
 	return ret;
 }
 
+/* Called under req_lock once control-ring access or a cold open is safe. */
+static void bcm4377_resume_transport(struct bcm4377_data *bcm4377)
+{
+	if (bcm4377->close_pending) {
+		bcm4377_hci_close_rings(bcm4377);
+		bcm4377->close_pending = false;
+		WRITE_ONCE(bcm4377->tx_blocked, true);
+	}
+	/* Publish the ring state before senders can observe a live transport. */
+	smp_store_release(&bcm4377->transport_suspended, false);
+}
+
 static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -3518,6 +3560,8 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 		bcm4377->rom_ready = false;
 		ret = bcm4377_prepare_sleep_boot(bcm4377);
 		bcm4377->rom_ready = !ret;
+		if (!ret)
+			bcm4377_resume_transport(bcm4377);
 		hci_req_sync_unlock(bcm4377->hdev);
 		if (ret) {
 			dev_err(dev, "cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
@@ -3545,6 +3589,9 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		bcm4377->quiesced = false;
 	}
+	hci_req_sync_lock(bcm4377->hdev);
+	bcm4377_resume_transport(bcm4377);
+	hci_req_sync_unlock(bcm4377->hdev);
 	if (!thaw)
 		bcm4377_resume_recovery_start(bcm4377);
 
@@ -3621,11 +3668,9 @@ static int bcm4377_resume_noirq_common(struct device *dev, bool cold)
 	if (!cold)
 		return 0;
 
-	/* Non-freezable HCI work can run before the normal resume callback. */
-	if (!bcm4377->dma_window_base) {
-		WRITE_ONCE(bcm4377->tx_blocked, true);
+	/* Keep the interrupt handler off the ROM until normal resume. */
+	if (!bcm4377->dma_window_base)
 		WRITE_ONCE(bcm4377->irq_blocked, true);
-	}
 
 	if (!apple_radio_sleep_owned(dev))
 		return 0;
