@@ -1328,11 +1328,12 @@
 			};
 		};
 
-		/* ADT pci-bridge2/lan-10gb: AQC113, PERST AP pin 6, no power */
+		/* ADT pci-bridge2/lan-10gb: AQC113, PERST AP pin 6, no-refclk-gating, no power */
 		port02: pci@2,0 {
 			device_type = "pci";
 			reg = <0x1000 0 0 0 0>;
 			reset-gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
+			apple,no-refclk-gating;
 			bus-range = <3 3>;
 			#address-cells = <3>;
 			#size-cells = <2>;
