@@ -41,47 +41,10 @@
 #define CEN_LE_SLOTS 17
 #define CEN_MESSAGE_SLOTS 16
 #define CEN_AUX_BASE 0x20000
-#define CEN_CAPTURE_SIZE SZ_1M
-
-static bool arm_le_data_rings = true;
-module_param(arm_le_data_rings, bool, 0444);
-MODULE_PARM_DESC(arm_le_data_rings, "Arm Beta LE data rings");
-
-static bool arm_auxiliary_rings = true;
-module_param(arm_auxiliary_rings, bool, 0444);
-MODULE_PARM_DESC(arm_auxiliary_rings, "Arm Beta's ACL data rings");
-
-static bool diagnostic_capture;
-module_param(diagnostic_capture, bool, 0444);
-MODULE_PARM_DESC(diagnostic_capture, "Diagnostic: arm every auxiliary ring and capture received frames privately; requires the auxiliary rings");
-
-static bool native_startup;
-module_param(native_startup, bool, 0444);
-MODULE_PARM_DESC(native_startup, "Diagnostic: program a temporary locally administered address when no factory BD_ADDR is present");
-
-static bool factory_address = true;
-module_param(factory_address, bool, 0444);
-MODULE_PARM_DESC(factory_address, "Program the loader-provided local-bd-address before the first HCI reset");
-
-static bool fixup_adv_phy = true;
-module_param(fixup_adv_phy, bool, 0444);
-MODULE_PARM_DESC(fixup_adv_phy, "Mask the firmware's extra bits in LE extended advertising report PHYs");
-
-static bool scan_dup_filter = true;
-module_param(scan_dup_filter, bool, 0444);
-MODULE_PARM_DESC(scan_dup_filter, "Allow controller LE duplicate filtering (uses vendor duplicate-filter reset on scan enable)");
 
 static bool accept_list;
 module_param(accept_list, bool, 0444);
 MODULE_PARM_DESC(accept_list, "Let the controller filter LE scans by its accept list (off: report its size as 0, the host filters)");
-
-static bool enable_acl = true;
-module_param(enable_acl, bool, 0444);
-MODULE_PARM_DESC(enable_acl, "Enable BR/EDR and LE ACL, SCO, and LE Audio ISO data delivery; requires LE and auxiliary rings");
-
-static bool native_hrb = true;
-module_param(native_hrb, bool, 0444);
-MODULE_PARM_DESC(native_hrb, "Translate BR/EDR Create Connection to the firmware's extended connection command when advertised");
 
 #define CEN_OP_READ_PROP_FEATURES 0xffa3
 #define CEN_OP_HRB_CREATE_CONN 0xff7b
@@ -107,8 +70,9 @@ struct cen_aux_spec {
 	bool receive;
 };
 
-/* Beta's auxiliary rings. Only the ACL rings (2 and 8) are armed by default; the
- * others only with diagnostic_capture. HCI and LE rings have their own arenas.
+/* Beta's auxiliary rings. Only the ACL, SCO and LE Audio rings are armed (see
+ * cen_aux_required()); the others keep their arena space unused. HCI and LE rings
+ * have their own arenas.
  */
 static const struct cen_aux_spec cen_aux_specs[] = {
 	{ 2, 9, 2592, false }, /* ACL TX */
@@ -146,10 +110,8 @@ struct cen_bt {
 	u16 le_rx_head, le_rx_post;
 	u32 le_rx_packets;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
-	u8 *capture;
-	u32 capture_used, capture_records, capture_dropped;
 	bool ipc_requested, running;
-	u8 native_startup_steps;
+	u8 startup_steps;
 	bool hrb_supported, hrb_status_pending;
 	u16 hrb_sync_pending_wire, hrb_sync_pending_orig;
 	bool voice_hci_routed;
@@ -260,24 +222,6 @@ static void cen_le_rx_buffer(struct cen_bt *bt, u16 slot)
 	memset(descriptor, 0, CEN_LE_STRIDE);
 	put_unaligned_le32(1 | (CEN_LE_FOOTER << 8), descriptor);
 	put_unaligned_le16(slot + 1, descriptor + 12);
-}
-
-static void cen_capture_frame(struct cen_bt *bt, u16 ring, const u8 *data, u16 length)
-{
-	u8 *record;
-
-	if (!bt->capture)
-		return;
-	if (8U + length > CEN_CAPTURE_SIZE - bt->capture_used) {
-		bt->capture_dropped++;
-		return;
-	}
-	record = bt->capture + bt->capture_used;
-	put_unaligned_le16(ring, record);
-	put_unaligned_le16(length, record + 2);
-	put_unaligned_le32(bt->capture_records++, record + 4);
-	memcpy(record + 8, data, length);
-	bt->capture_used += 8 + length;
 }
 
 static void cen_skip_rx_attrs(struct cen_bt *bt, const char *kind,
@@ -448,7 +392,7 @@ static int cen_aux_start(struct cen_bt *bt)
 			return -ENOSPC;
 		state->offset = offset;
 		offset = ALIGN(offset + length, SZ_4K);
-		if (!diagnostic_capture && !cen_aux_required(spec->id))
+		if (!cen_aux_required(spec->id))
 			continue;
 		ret = cen_open_ring(bt, spec->id, spec->slots, state->offset, spec->footer);
 		if (ret) {
@@ -489,8 +433,7 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost)
 			length = get_unaligned_le32(descriptor) >> 8;
 			if (length > spec->footer)
 				return -EPROTO;
-			cen_capture_frame(bt, spec->id, descriptor + 16, length);
-			if (repost && enable_acl) {
+			if (repost) {
 				if (spec->id == 8)
 					cen_receive_acl(bt, descriptor + 16, length);
 				else if (spec->id == 9)
@@ -552,9 +495,9 @@ static int cen_start(struct cen_bt *bt)
 		ret = cen_open_ring(bt, 7, CEN_RX_SLOTS, CEN_RX, CEN_FOOTER);
 	if (!ret)
 		ret = cen_open_ring(bt, 1, CEN_TX_SLOTS, CEN_TX, CEN_FOOTER);
-	if (!ret && arm_le_data_rings)
+	if (!ret)
 		ret = cen_open_ring(bt, 10, CEN_LE_SLOTS, CEN_LE_RX, CEN_LE_FOOTER);
-	if (!ret && arm_le_data_rings)
+	if (!ret)
 		ret = cen_open_ring(bt, 4, CEN_LE_SLOTS, CEN_LE_TX, CEN_LE_FOOTER);
 	if (ret)
 		return ret;
@@ -562,15 +505,11 @@ static int cen_start(struct cen_bt *bt)
 		cen_rx_buffer(bt, i);
 	bt->rx_post = CEN_RX_SLOTS - 1;
 	cen_post(bt, 7, bt->rx_post);
-	if (arm_le_data_rings) {
-		for (i = 0; i < CEN_LE_SLOTS - 1; i++)
-			cen_le_rx_buffer(bt, i);
-		bt->le_rx_post = CEN_LE_SLOTS - 1;
-		cen_post(bt, 10, bt->le_rx_post);
-	}
-	if (arm_auxiliary_rings)
-		return cen_aux_start(bt);
-	return 0;
+	for (i = 0; i < CEN_LE_SLOTS - 1; i++)
+		cen_le_rx_buffer(bt, i);
+	bt->le_rx_post = CEN_LE_SLOTS - 1;
+	cen_post(bt, 10, bt->le_rx_post);
+	return cen_aux_start(bt);
 }
 
 static void cen_hrb_clear(struct cen_bt *bt)
@@ -703,7 +642,6 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 			wire_length = HCI_COMMAND_HDR_SIZE + 15;
 			bt->hrb_status_pending = true;
 			bt->hrb_commands++;
-			cen_capture_frame(bt, 1, command, wire_length);
 		}
 		if (ring == 1 &&
 		    get_unaligned_le16(skb->data) == HCI_OP_SETUP_SYNC_CONN &&
@@ -735,7 +673,6 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 				bt->hrb_sync_pending_wire = CEN_OP_HRB_SETUP_SYNC_CONN;
 				bt->hrb_sync_pending_orig = HCI_OP_SETUP_SYNC_CONN;
 				bt->hrb_sync_commands++;
-				cen_capture_frame(bt, 1, command, wire_length);
 			}
 		}
 		if (ring == 1 &&
@@ -760,7 +697,6 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 				bt->hrb_sync_pending_wire = CEN_OP_HRB_ACCEPT_SYNC_CONN;
 				bt->hrb_sync_pending_orig = HCI_OP_ACCEPT_SYNC_CONN_REQ;
 				bt->hrb_sync_commands++;
-				cen_capture_frame(bt, 1, command, wire_length);
 			}
 		}
 		put_unaligned_le32(1 | (wire_length << 8), descriptor);
@@ -854,36 +790,32 @@ static void cen_poll(struct work_struct *work)
 	if (!bt->running || READ_ONCE(bt->transport_paused))
 		goto unlock;
 	if (readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2) {
-		/* Preserve already completed diagnostics after abort, without posting
+		/* Count already completed frames after abort, without posting
 		 * any more buffers or ringing doorbells to the failed firmware.
 		 */
-		if (arm_auxiliary_rings && readl(bt->bar) == 2)
+		if (readl(bt->bar) == 2)
 			cen_aux_drain(bt, false);
 		goto protocol_error;
 	}
-	if (arm_auxiliary_rings && cen_aux_drain(bt, true))
+	if (cen_aux_drain(bt, true))
 		goto protocol_error;
-	if (arm_le_data_rings) {
-		tail = cen_tail(bt, 10);
-		if (tail >= CEN_LE_SLOTS)
+	tail = cen_tail(bt, 10);
+	if (tail >= CEN_LE_SLOTS)
+		goto protocol_error;
+	while (bt->le_rx_head != tail && budget--) {
+		dma_rmb();
+		descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
+		length = get_unaligned_le32(descriptor) >> 8;
+		if (length > CEN_LE_FOOTER)
 			goto protocol_error;
-		while (bt->le_rx_head != tail && budget--) {
-			dma_rmb();
-			descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
-			length = get_unaligned_le32(descriptor) >> 8;
-			if (length > CEN_LE_FOOTER)
-				goto protocol_error;
-			bt->le_rx_packets++;
-			cen_capture_frame(bt, 10, descriptor + 16, length);
-			if (enable_acl)
-				cen_receive_acl(bt, descriptor + 16, length);
-			bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
-			cen_le_rx_buffer(bt, bt->le_rx_post);
-			bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
-			cen_post(bt, 10, bt->le_rx_post);
-		}
-		budget = CEN_RX_SLOTS;
+		bt->le_rx_packets++;
+		cen_receive_acl(bt, descriptor + 16, length);
+		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
+		cen_le_rx_buffer(bt, bt->le_rx_post);
+		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
+		cen_post(bt, 10, bt->le_rx_post);
 	}
+	budget = CEN_RX_SLOTS;
 	tail = cen_tail(bt, 7);
 	if (tail >= CEN_RX_SLOTS)
 		goto protocol_error;
@@ -904,7 +836,6 @@ static void cen_poll(struct work_struct *work)
 			if (bt->hrb_status_pending && length == 6 &&
 			    skb->data[0] == HCI_EV_CMD_STATUS &&
 			    get_unaligned_le16(skb->data + 4) == CEN_OP_HRB_CREATE_CONN) {
-				cen_capture_frame(bt, 7, skb->data, length);
 				put_unaligned_le16(HCI_OP_CREATE_CONN, skb->data + 4);
 				bt->hrb_status_pending = false;
 				bt->hrb_status_events++;
@@ -912,7 +843,6 @@ static void cen_poll(struct work_struct *work)
 			if (bt->hrb_sync_pending_wire && length == 6 &&
 			    skb->data[0] == HCI_EV_CMD_STATUS &&
 			    get_unaligned_le16(skb->data + 4) == bt->hrb_sync_pending_wire) {
-				cen_capture_frame(bt, 7, skb->data, length);
 				put_unaligned_le16(bt->hrb_sync_pending_orig, skb->data + 4);
 				bt->hrb_sync_pending_wire = 0;
 				bt->hrb_sync_pending_orig = 0;
@@ -927,7 +857,6 @@ static void cen_poll(struct work_struct *work)
 			    length == HCI_EVENT_HDR_SIZE + sizeof(struct hci_ev_conn_complete) &&
 			    skb->data[0] == HCI_EV_CONN_COMPLETE &&
 			    (skb->data[11] & 0xfe) == 0xf0) {
-				cen_capture_frame(bt, 7, skb->data, length);
 				bt->hrb_last_link_type = skb->data[11];
 				if (!skb->data[2])
 					cen_hrb_track_add(bt,
@@ -942,7 +871,6 @@ static void cen_poll(struct work_struct *work)
 				      sizeof(struct hci_ev_sync_conn_complete) &&
 			    skb->data[0] == HCI_EV_SYNC_CONN_COMPLETE &&
 			    skb->data[11] >= 0xf0) {
-				cen_capture_frame(bt, 7, skb->data, length);
 				skb->data[11] = cen_hrb_normalize_link_type(
 					HCI_EV_SYNC_CONN_COMPLETE, skb->data[11]);
 			}
@@ -973,21 +901,20 @@ static void cen_poll(struct work_struct *work)
 			 CEN_FOOTER, &bt->tx_head))
 		goto protocol_error;
 	/* cen_aux_specs[0/1/2] are BR/EDR ACL (2), SCO (3), and ISO (5) TX rings. */
-	if (enable_acl &&
-	    ((bt->aux[0].opened &&
-	      cen_transmit(bt, &bt->acl_txq, 2, cen_aux_specs[0].slots,
-			   bt->aux[0].offset, cen_aux_specs[0].footer,
-			   &bt->acl_tx_head)) ||
-	     cen_transmit(bt, &bt->le_txq, 4, CEN_LE_SLOTS, CEN_LE_TX,
-			  CEN_LE_FOOTER, &bt->le_tx_head) ||
-	     (bt->aux[1].opened &&
-	      cen_transmit(bt, &bt->sco_txq, 3, cen_aux_specs[1].slots,
-			   bt->aux[1].offset, cen_aux_specs[1].footer,
-			   &bt->sco_tx_head)) ||
-	     (bt->aux[2].opened &&
-	      cen_transmit(bt, &bt->iso_txq, 5, cen_aux_specs[2].slots,
-			   bt->aux[2].offset, cen_aux_specs[2].footer,
-			   &bt->iso_tx_head))))
+	if ((bt->aux[0].opened &&
+	     cen_transmit(bt, &bt->acl_txq, 2, cen_aux_specs[0].slots,
+			  bt->aux[0].offset, cen_aux_specs[0].footer,
+			  &bt->acl_tx_head)) ||
+	    cen_transmit(bt, &bt->le_txq, 4, CEN_LE_SLOTS, CEN_LE_TX,
+			 CEN_LE_FOOTER, &bt->le_tx_head) ||
+	    (bt->aux[1].opened &&
+	     cen_transmit(bt, &bt->sco_txq, 3, cen_aux_specs[1].slots,
+			  bt->aux[1].offset, cen_aux_specs[1].footer,
+			  &bt->sco_tx_head)) ||
+	    (bt->aux[2].opened &&
+	     cen_transmit(bt, &bt->iso_txq, 5, cen_aux_specs[2].slots,
+			  bt->aux[2].offset, cen_aux_specs[2].footer,
+			  &bt->iso_tx_head)))
 		goto protocol_error;
 	/*
 	 * Beta's MSI is a DMA-backed mailbox the firmware programs itself, not a
@@ -1113,8 +1040,6 @@ static int cen_hci_post_init(struct hci_dev *hdev)
 		WRITE_ONCE(bt->voice_hci_routed, true);
 	}
 
-	if (!native_hrb)
-		return 0;
 	WRITE_ONCE(bt->hrb_supported, false);
 	skb = __hci_cmd_sync(hdev, CEN_OP_READ_PROP_FEATURES, 0, NULL,
 			     HCI_INIT_TIMEOUT);
@@ -1174,49 +1099,40 @@ static int cen_hci_setup(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 	u8 address[6], init_done[16], seed[24];
-	bool factory;
 	int ret;
 
 	/*
 	 * Without WriteBdAddr the controller reports BD_ADDR 00:00:00:00:00:00
 	 * and bluetoothd ignores it ("No Bluetooth address for index 0").
 	 */
-	factory = factory_address && !cen_bt_address(&bt->pdev->dev, address);
-	if (factory_address && !factory)
+	if (cen_bt_address(&bt->pdev->dev, address)) {
 		bt_dev_info(hdev, "No factory local-bd-address from the loader");
-	if (!factory && !native_startup)
 		return 0;
+	}
 
 	/* Controller initialization runs WriteBdAddr, InitDone, and RNG seed
 	 * before the core's standard HCI Reset sequence.
 	 */
-	if (!factory) {
-		ret = get_random_bytes_wait(address, sizeof(address));
-		if (ret)
-			return ret;
-		address[0] = (address[0] & 0xfc) | 0x02;
-	}
 	get_random_bytes(seed, sizeof(seed));
 	memset(init_done, 0xff, sizeof(init_done));
 	ret = cen_vendor_command(hdev, 0xfc06, address, sizeof(address));
 	if (ret)
 		goto out;
-	WRITE_ONCE(bt->native_startup_steps, 1);
+	WRITE_ONCE(bt->startup_steps, 1);
 	ret = cen_vendor_command(hdev, 0xff0b, init_done, sizeof(init_done));
 	if (ret)
 		goto out;
-	WRITE_ONCE(bt->native_startup_steps, 2);
+	WRITE_ONCE(bt->startup_steps, 2);
 	ret = cen_vendor_command(hdev, 0xfe44, seed, sizeof(seed));
 	if (!ret)
-		WRITE_ONCE(bt->native_startup_steps, 3);
+		WRITE_ONCE(bt->startup_steps, 3);
 out:
 	memzero_explicit(seed, sizeof(seed));
 	if (ret)
 		bt_dev_err(hdev, "Native startup stopped after %u commands: %d",
-			   bt->native_startup_steps, ret);
+			   bt->startup_steps, ret);
 	else
-		bt_dev_info(hdev, "Native startup accepted; %s address in use",
-			    factory ? "factory" : "temporary diagnostic");
+		bt_dev_info(hdev, "Native startup accepted; factory address in use");
 	return ret;
 }
 
@@ -1241,7 +1157,7 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 	u8 link_type;
 	int ret = 0;
 
-	if (hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT && enable_acl) {
+	if (hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT) {
 		if (skb->len < HCI_ACL_HDR_SIZE ||
 		    skb->len != HCI_ACL_HDR_SIZE + get_unaligned_le16(skb->data + 2)) {
 			ret = -EMSGSIZE;
@@ -1265,8 +1181,7 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 		}
 		if (ret)
 			goto out;
-	} else if (hci_skb_pkt_type(skb) == HCI_SCODATA_PKT && enable_acl &&
-		   bt->aux[1].opened) {
+	} else if (hci_skb_pkt_type(skb) == HCI_SCODATA_PKT && bt->aux[1].opened) {
 		if (skb->len < HCI_SCO_HDR_SIZE ||
 		    skb->len != HCI_SCO_HDR_SIZE + skb->data[2] ||
 		    skb->len > cen_aux_specs[1].footer) {
@@ -1274,8 +1189,7 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 			goto out;
 		}
 		queue = &bt->sco_txq;
-	} else if (hci_skb_pkt_type(skb) == HCI_ISODATA_PKT && enable_acl &&
-		   bt->aux[2].opened) {
+	} else if (hci_skb_pkt_type(skb) == HCI_ISODATA_PKT && bt->aux[2].opened) {
 		if (skb->len < HCI_ISO_HDR_SIZE ||
 		    skb->len != HCI_ISO_HDR_SIZE +
 				(get_unaligned_le16(skb->data + 2) & 0x3fff) ||
@@ -1292,7 +1206,7 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 		ret = -EMSGSIZE;
 		goto out;
 	}
-	if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT && native_hrb) {
+	if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT) {
 		u16 opcode = get_unaligned_le16(skb->data);
 
 		/* Do not mix unmanaged native commands with translated requests. */
@@ -1324,12 +1238,13 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 	 * again. A discovery shortly after another one reports only addresses
 	 * not seen before, and so does the passive scan hci_sync starts for a
 	 * pending LE connection: a device found in discovery never matches
-	 * pend_le_conns and no LE Create Connection is sent. Unless
-	 * scan_dup_filter is set, enable scans with Filter_Duplicates = 0; the
-	 * host copes with repeated reports.
+	 * pend_le_conns and no LE Create Connection is sent. The core resets
+	 * it through hdev->reset_dup_filter; if the firmware refuses that,
+	 * enable scans with Filter_Duplicates = 0; the host copes with
+	 * repeated reports.
 	 */
 	if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT && skb->len >= 5 &&
-	    (!scan_dup_filter || READ_ONCE(bt->dup_filter_fallback)) &&
+	    READ_ONCE(bt->dup_filter_fallback) &&
 	    (get_unaligned_le16(skb->data) == HCI_OP_LE_SET_EXT_SCAN_ENABLE ||
 	     get_unaligned_le16(skb->data) == HCI_OP_LE_SET_SCAN_ENABLE) &&
 	    skb->data[3] && skb->data[4] && !skb_ensure_writable(skb, 5)) {
@@ -1359,8 +1274,6 @@ static void cen_stop(struct cen_bt *bt)
 {
 	cancel_delayed_work_sync(&bt->poll);
 	pci_clear_master(bt->pdev);
-	kvfree(bt->capture);
-	bt->capture = NULL;
 	/* Retain any published arena after detaching until a fresh firmware boot. */
 	if (bt->ipc_requested || !pci_wait_for_pending_transaction(bt->pdev))
 		dev_warn(&bt->pdev->dev, "Beta detach requires fresh firmware boot; retaining DMA arena\n");
@@ -1387,11 +1300,10 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   bt->hdev->stat.cmd_tx, bt->hdev->stat.evt_rx,
 		   bt->hdev->stat.byte_tx, bt->hdev->stat.byte_rx,
 		   bt->hdev->stat.err_tx, bt->hdev->stat.err_rx);
-	seq_printf(s, "le_rings=%u le_rx_packets=%u\n", arm_le_data_rings, bt->le_rx_packets);
-	seq_printf(s, "native_startup=%u native_startup_steps=%u\n",
-		   native_startup, READ_ONCE(bt->native_startup_steps));
-	seq_printf(s, "native_hrb=%u hrb_supported=%u proprietary_features=0x%08x hrb_commands=%u hrb_status_events=%u hrb_pending=%u\n",
-		   native_hrb, READ_ONCE(bt->hrb_supported),
+	seq_printf(s, "le_rx_packets=%u\n", bt->le_rx_packets);
+	seq_printf(s, "startup_steps=%u\n", READ_ONCE(bt->startup_steps));
+	seq_printf(s, "hrb_supported=%u proprietary_features=0x%08x hrb_commands=%u hrb_status_events=%u hrb_pending=%u\n",
+		   READ_ONCE(bt->hrb_supported),
 		   READ_ONCE(bt->proprietary_features), bt->hrb_commands,
 		   bt->hrb_status_events, bt->hrb_status_pending);
 	seq_printf(s, "hrb_connection_events=%u hrb_last_link_type=0x%02x hrb_sync_commands=%u hrb_sync_status_events=%u voice_hci_routed=%u\n",
@@ -1400,70 +1312,25 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   READ_ONCE(bt->voice_hci_routed));
 	seq_printf(s, "accept_list=%u accept_list_hidden=%u\n", accept_list,
 		   bt->accept_list_hidden);
-	seq_printf(s, "scan_dup_filter=%u scan_dup_rewritten=%u\n", scan_dup_filter,
-		   bt->scan_dup_rewritten);
-	seq_printf(s, "acl_enabled=%u acl_tx=%u acl_rx=%u acl_queued=%u le_queued=%u\n",
-		   enable_acl, bt->hdev->stat.acl_tx, bt->hdev->stat.acl_rx,
+	seq_printf(s, "scan_dup_fallback=%u scan_dup_rewritten=%u\n",
+		   READ_ONCE(bt->dup_filter_fallback), bt->scan_dup_rewritten);
+	seq_printf(s, "acl_tx=%u acl_rx=%u acl_queued=%u le_queued=%u\n",
+		   bt->hdev->stat.acl_tx, bt->hdev->stat.acl_rx,
 		   skb_queue_len(&bt->acl_txq), skb_queue_len(&bt->le_txq));
 	seq_printf(s, "sco_tx=%u sco_rx=%u sco_queued=%u iso_queued=%u sco_mtu=%u sco_pkts=%u\n",
 		   bt->hdev->stat.sco_tx, bt->hdev->stat.sco_rx,
 		   skb_queue_len(&bt->sco_txq), skb_queue_len(&bt->iso_txq),
 		   bt->hdev->sco_mtu, bt->hdev->sco_pkts);
-	seq_printf(s, "auxiliary_rings=%u messages=%u message_head=%u capture_bytes=%u capture_records=%u capture_dropped=%u\n",
-		   arm_auxiliary_rings, bt->message_tag, bt->message_head,
-		   bt->capture_used, bt->capture_records, bt->capture_dropped);
-	if (arm_auxiliary_rings)
-		for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++)
-			if (cen_aux_specs[i].receive && bt->aux[i].opened)
-				seq_printf(s, "aux_rx ring=%u packets=%u consumed=%u device_tail=%u\n",
-					   cen_aux_specs[i].id, bt->aux[i].packets,
-					   bt->aux[i].head, cen_tail(bt, cen_aux_specs[i].id));
+	seq_printf(s, "messages=%u message_head=%u\n", bt->message_tag, bt->message_head);
+	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++)
+		if (cen_aux_specs[i].receive && bt->aux[i].opened)
+			seq_printf(s, "aux_rx ring=%u packets=%u consumed=%u device_tail=%u\n",
+				   cen_aux_specs[i].id, bt->aux[i].packets,
+				   bt->aux[i].head, cen_tail(bt, cen_aux_specs[i].id));
 	mutex_unlock(&bt->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(cen_status);
-
-static ssize_t cen_capture_read(struct file *file, char __user *buffer,
-				size_t count, loff_t *pos)
-{
-	struct cen_bt *bt = file->private_data;
-	ssize_t ret;
-
-	mutex_lock(&bt->lock);
-	ret = simple_read_from_buffer(buffer, count, pos, bt->capture, bt->capture_used);
-	mutex_unlock(&bt->lock);
-	return ret;
-}
-
-static const struct file_operations cen_capture_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = cen_capture_read,
-	.llseek = default_llseek,
-};
-
-static ssize_t cen_capture_reset(struct file *file, const char __user *buffer,
-				 size_t count, loff_t *pos)
-{
-	struct cen_bt *bt = file->private_data;
-	unsigned int value;
-	int ret = kstrtouint_from_user(buffer, count, 0, &value);
-
-	if (ret || value != 1)
-		return ret ?: -EINVAL;
-	mutex_lock(&bt->lock);
-	bt->capture_used = 0;
-	bt->capture_records = 0;
-	bt->capture_dropped = 0;
-	mutex_unlock(&bt->lock);
-	return count;
-}
-
-static const struct file_operations cen_capture_reset_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = cen_capture_reset,
-};
 
 static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -1491,12 +1358,6 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	skb_queue_head_init(&bt->le_txq);
 	skb_queue_head_init(&bt->sco_txq);
 	skb_queue_head_init(&bt->iso_txq);
-	if (enable_acl && (!arm_le_data_rings || !arm_auxiliary_rings))
-		return -EINVAL;
-	if (diagnostic_capture && !arm_auxiliary_rings)
-		return -EINVAL;
-	if (native_hrb && ((!native_startup && !factory_address) || !enable_acl))
-		return -EINVAL;
 	INIT_DELAYED_WORK(&bt->poll, cen_poll);
 	ret = pcim_enable_device(pdev);
 	if (ret)
@@ -1523,13 +1384,6 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!bt->arena)
 		return -ENOMEM;
 	memset(bt->arena, 0, CEN_ARENA_SIZE);
-	if (diagnostic_capture) {
-		bt->capture = kvzalloc(CEN_CAPTURE_SIZE, GFP_KERNEL);
-		if (!bt->capture) {
-			ret = -ENOMEM;
-			goto stop;
-		}
-	}
 	ret = cen_start(bt);
 	if (ret) {
 		dev_err(&pdev->dev, "Beta IPC initialization failed: %d\n", ret);
@@ -1557,8 +1411,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * hci_le_ext_create_conn_sync(): LE Extended Create Connection goes out
 	 * with no initiating PHY and LE devices never connect.
 	 */
-	if (fixup_adv_phy)
-		hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
+	hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
 	hci_set_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
 	/*
 	 * The N1 lists Enhanced Setup Synchronous Connection in its supported
@@ -1578,12 +1431,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	bt->debug = debugfs_create_dir("btcentauri", NULL);
 	debugfs_create_file("status", 0400, bt->debug, bt, &cen_status_fops);
-	if (bt->capture) {
-		debugfs_create_file("auxiliary_capture", 0400, bt->debug, bt, &cen_capture_fops);
-		debugfs_create_file("capture_reset", 0200, bt->debug, bt, &cen_capture_reset_fops);
-	}
-	dev_info(&pdev->dev, "Beta HCI transport registered; ACL/SCO/ISO enabled=%u\n",
-		 enable_acl);
+	dev_info(&pdev->dev, "Beta HCI transport registered\n");
 	return 0;
 stop:
 	cen_stop(bt);

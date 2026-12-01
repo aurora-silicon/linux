@@ -3830,14 +3830,29 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	dart_domain->domain.geometry.force_aperture = true;
 	dart_domain->dma_offset = dart->dma_offset;
 
-	if (pgtbl_cfg.apple_dart_cfg.n_levels == 3) {
+	if (pgtbl_cfg.apple_dart_cfg.n_levels == 3 ||
+	    pgtbl_cfg.apple_dart_cfg.n_levels == 4) {
+		bool four = pgtbl_cfg.apple_dart_cfg.n_levels == 4;
 		struct apple_dart_stream_map *stream;
 		int index;
 
-		/* Make inherited translations visible before core reservation setup. */
+		/*
+		 * Make inherited translations visible before core reservation setup.
+		 *
+		 * A four-level table here means a locked four-level stream (the
+		 * lock check above kept its walk depth). Its root is imported
+		 * only where firmware's subtrees are recorded (fw_tree): then
+		 * iova_to_phys resolves the firmware's own buffers, which a boot
+		 * loader re-exports as iommu-addresses when it hands over a
+		 * running co-processor, so the core does not copy them into the
+		 * root slot firmware holds, and apple_dart_get_fw_resv_regions()
+		 * keeps that slot out of IOVA allocation. Without the import the
+		 * core's copy lands in that slot and the attach refuses it.
+		 */
 		for_each_stream_map(i, cfg, stream) {
 			if (!stream->dart->locked ||
-			    (!stream->dart->fw_handoff && !stream->dart->fw_mirror))
+			    (!stream->dart->fw_handoff && !stream->dart->fw_mirror) ||
+			    (four && !stream->dart->fw_tree))
 				continue;
 			apple_dart_set_locked_window(dart_domain, stream);
 			for (index = 0; index < pgtbl_cfg.apple_dart_cfg.n_ttbrs; index++) {

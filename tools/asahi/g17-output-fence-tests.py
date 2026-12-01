@@ -81,7 +81,8 @@ def fence_source(mutation):
     ]
     source = '\n\n'.join(parts)
     source = source.replace('    #[pin]\n', '')
-    source = replace(source, 'Arc::new(', 'arc_new(')
+    # The submitter creates the work-state lease, so Submission itself has no Arc::new.
+    source = replace(source, 'Arc::new(', 'arc_new(', count=0)
     source = replace(source, 'Arc::pin_init(', 'arc_pin_init(', count=2)
     source = replace(source, 'pin_init!(Self {', '(Self {', count=2)
     source = replace(source, 'state <- new_mutex!(', 'state: new_mutex!(')

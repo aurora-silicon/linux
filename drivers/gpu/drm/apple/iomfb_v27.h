@@ -5,6 +5,7 @@
 #ifndef APPLE_IOMFB_V27_H
 #define APPLE_IOMFB_V27_H
 
+#include "dcp-link.h"
 #include "iomfb_h17p.h"
 
 struct dcp_swap_v27 {
@@ -133,6 +134,22 @@ void iomfb_serialize_present_v27(struct dcp_swap_submit_req_v27 *wire,
 				const struct dcp_swap_submit_req_h17p *request);
 void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
 				      const struct dcp_swap_submit_req_h17p *request);
+/* D003 extended bandwidth reply: the short reply plus its scratch slot */
+struct dcp_v27_rt_bw_extended_reply {
+	struct apple_dcp_h17p_rt_bw_config config;
+	u32 unknown_10;
+	__le32 scratch_offset;
+	u32 unknown_18;
+	__le32 scratch_size;
+	u32 unknown_20[2];
+	__le32 status;
+} __packed;
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_v27_rt_bw_reply(void *out, u32 out_len, const void *in, u32 in_len,
+			u64 scratch, u32 offset, u64 window_size);
+#endif
+
 bool iomfb_v27_callback_size_valid(unsigned int tag, u32 input, u32 output);
 void iomfb_firmware_state_cleanup_v27(void *data);
 int iomfb_modeset_v27(struct apple_dcp *dcp, struct drm_crtc_state *state);

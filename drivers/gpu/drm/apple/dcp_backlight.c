@@ -10,6 +10,8 @@
 #include <linux/moduleparam.h>
 #include <linux/suspend.h>
 #include <linux/backlight.h>
+#include <linux/leds.h>
+#include <linux/slab.h>
 #include <linux/math64.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -298,6 +300,7 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 			    void (*kick)(struct apple_dcp *dcp))
 {
 	unsigned long flags;
+	int floor_ret = 0;
 	int ret;
 
 	if ((dcp->fw_compat != DCP_FIRMWARE_H17P && dcp->fw_compat != DCP_FIRMWARE_V_27_0 &&
@@ -313,6 +316,9 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 		ret = dcp_bl_init(&dcp->backlight.state, maximum,
 				  inherited_valid, inherited,
 				  default_valid, default_nits);
+		if (!ret && dcp->brightness.minimum)
+			floor_ret = dcp_bl_set_minimum(&dcp->backlight.state,
+						       dcp->brightness.minimum);
 		if (!ret && iomfb_is_m4(dcp)) {
 			/*
 			 * The J713 panel jumps to new levels, and its first
@@ -327,6 +333,12 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 	}
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	mutex_unlock(&dcp->bl_register_mutex);
+	if (floor_ret)
+		dev_warn(dcp->dev, "brightness floor %u ignored for a ceiling of %u\n",
+			 dcp->brightness.minimum, maximum);
+	else if (!ret && dcp->brightness.minimum)
+		dev_info(dcp->dev, "brightness requests below %u nits are raised to %u nits\n",
+			 dcp->brightness.minimum, dcp->brightness.minimum);
 	if (!ret)
 		schedule_work(&dcp->bl_register_wq);
 	return ret;
@@ -462,6 +474,89 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
 	dcp_backlight_kick(dcp);
 }
 
+/*
+ * LED trigger "apple-panel": an LED bound to it (the rear Apple logo of the
+ * MacBook Pros, apple::logo) is lit while the built-in panel's backlight is
+ * on and dark while the panel is off (lid closed, DPMS off, panel disabled),
+ * as on macOS. Each LED keeps the level it had when it was bound (the boot
+ * loader's level with default-state "keep"), or its maximum if that was 0.
+ */
+#if IS_ENABLED(CONFIG_LEDS_TRIGGERS)
+static bool dcp_panel_lit = true;
+static DEFINE_SPINLOCK(dcp_panel_led_lock);
+
+static unsigned int dcp_panel_led_level(struct led_classdev *led)
+{
+	unsigned int *level = led_get_trigger_data(led);
+
+	return level ? *level : led->max_brightness;
+}
+
+static int dcp_panel_led_activate(struct led_classdev *led)
+{
+	unsigned int *level = kzalloc(sizeof(*level), GFP_KERNEL);
+	unsigned long flags;
+	bool lit;
+
+	if (!level)
+		return -ENOMEM;
+	*level = led->brightness ?: led->max_brightness;
+	led_set_trigger_data(led, level);
+	spin_lock_irqsave(&dcp_panel_led_lock, flags);
+	lit = dcp_panel_lit;
+	spin_unlock_irqrestore(&dcp_panel_led_lock, flags);
+	led_set_brightness(led, lit ? *level : LED_OFF);
+	return 0;
+}
+
+static void dcp_panel_led_deactivate(struct led_classdev *led)
+{
+	kfree(led_get_trigger_data(led));
+	led_set_trigger_data(led, NULL);
+}
+
+static struct led_trigger dcp_panel_led_trigger = {
+	.name = "apple-panel",
+	.activate = dcp_panel_led_activate,
+	.deactivate = dcp_panel_led_deactivate,
+};
+
+static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit)
+{
+	struct led_classdev *led;
+	unsigned long flags;
+
+	if (!dcp_has_panel(dcp))
+		return;
+	spin_lock_irqsave(&dcp_panel_led_lock, flags);
+	if (dcp_panel_lit == lit) {
+		spin_unlock_irqrestore(&dcp_panel_led_lock, flags);
+		return;
+	}
+	dcp_panel_lit = lit;
+	spin_unlock_irqrestore(&dcp_panel_led_lock, flags);
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(led, &dcp_panel_led_trigger.led_cdevs, trig_list)
+		led_set_brightness(led, lit ? dcp_panel_led_level(led) : LED_OFF);
+	rcu_read_unlock();
+}
+
+int dcp_panel_led_register(void)
+{
+	return led_trigger_register(&dcp_panel_led_trigger);
+}
+
+void dcp_panel_led_unregister(void)
+{
+	led_trigger_unregister(&dcp_panel_led_trigger);
+}
+#else
+static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit) {}
+int dcp_panel_led_register(void) { return 0; }
+void dcp_panel_led_unregister(void) {}
+#endif
+
 int dcp_backlight_dpms(struct apple_dcp *dcp, bool on)
 {
 	unsigned long flags;
@@ -470,8 +565,10 @@ int dcp_backlight_dpms(struct apple_dcp *dcp, bool on)
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
 	ret = dcp_bl_dpms(&dcp->backlight.state, on);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
-	if (!ret)
+	if (!ret) {
 		dcp_backlight_kick(dcp);
+		dcp_panel_led_update(dcp, on);
+	}
 	return ret;
 }
 
@@ -925,6 +1022,9 @@ static int dcp_set_brightness(struct backlight_device *bd)
 		old = state->target;
 		ret = dcp_bl_request(state, bd->props.brightness,
 				     backlight_is_blank(bd), suspended);
+		/* Keep sysfs in sync with the accepted target. */
+		if (!ret)
+			bd->props.brightness = state->target;
 		/* A new level restarts the fade from the level presented last. */
 		fade = !ret && state->fading && state->target != old;
 		if (fade)

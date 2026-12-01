@@ -58,6 +58,8 @@
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 
+#include "pmp-handoff.h"
+
 #if IS_ENABLED(CONFIG_APPLE_PMC_KUNIT_TEST)
 #include <kunit/static_stub.h>
 #endif
@@ -1371,8 +1373,23 @@ static int apple_pmc_probe(struct platform_device *pdev)
 	struct device_node *pmp_node;
 	struct platform_device *pmp;
 	struct device_link *link;
+	bool pmp_voter_off = false;
+	u32 pmp_voter;
 
 	pmp_node = of_parse_phandle(np, "apple,pmp", 0);
+	if (pmp_node && !of_property_read_u32(np, "apple,pmp-voter", &pmp_voter) &&
+	    !(of_device_is_available(pmp_node) && apple_pmp_has_board_values(pmp_node))) {
+		/*
+		 * The boot loader did not hand this PMP over, so it never
+		 * starts. Run without its votes rather than wait for it, so
+		 * that the CLPC below still comes up.
+		 */
+		dev_info(dev, "%pOF was not handed over; running without its votes\n",
+			 pmp_node);
+		of_node_put(pmp_node);
+		pmp_node = NULL;
+		pmp_voter_off = true;
+	}
 	if (pmp_node) {
 		pmp = of_find_device_by_node(pmp_node);
 		of_node_put(pmp_node);
@@ -1442,6 +1459,12 @@ static int apple_pmc_probe(struct platform_device *pdev)
 						     agents[i]);
 			pmc->static_agents |= BIT(agents[i]);
 		}
+	}
+	if (pmp_voter_off) {
+		if (pmp_voter >= pmc->hw->agents)
+			return dev_err_probe(dev, -EINVAL, "invalid PMP voter %u\n",
+					     pmp_voter);
+		pmc->static_agents &= ~BIT(pmp_voter);
 	}
 
 	platform_set_drvdata(pdev, pmc);
