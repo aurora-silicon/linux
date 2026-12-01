@@ -691,16 +691,7 @@ void apple_pmp_report_sleep_tail(struct device *pmp)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_sleep_tail);
 
-/**
- * apple_pmp_report_wake() - hand the PMP every request after a system sleep
- * @pmp: the PMP device, running again
- * @lost_power: the sleep reached the hardware, so the report may have lost its
- *	contents: bits no entry owns come from the word kept at the sleep
- *
- * The power requests go first and the performance requests after them, the
- * order an entry uses when it powers on.
- */
-void apple_pmp_report_wake(struct device *pmp, bool lost_power)
+static void apple_pmp_report_requests_back(struct device *pmp, bool lost_power, bool started)
 {
 	struct apple_pmp_report *rep;
 	unsigned long flags;
@@ -719,7 +710,7 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 		writeq(apple_pmp_request_word(val, rep->known, rep->shadow),
 		       rep->base + offs->tgt_write);
 		/* Left at idle, the PMP keeps the fabric clocks at their idle source. */
-		tail = rep->tail_done;
+		tail = rep->tail_done && started;
 		for (i = 0; tail && i < ARRAY_SIZE(apple_pmp_t600x_sleep_dvfs); i++)
 			writeq(rep->tail_dvfs[i],
 			       rep->base + offs->update + 8 * apple_pmp_t600x_sleep_dvfs[i]);
@@ -731,6 +722,9 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 		want = rep->shadow & ~rep->no_ack;
 		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
+		/* A PMP that did not start again moves no clock and acknowledges nothing. */
+		if (!started)
+			continue;
 
 		if (want && readq_poll_timeout(rep->base + offs->actual, val,
 					       (val & want) == want, 1000, 1000000))
@@ -740,7 +734,35 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 	mutex_unlock(&apple_pmp_reports_lock);
 
 }
+
+/**
+ * apple_pmp_report_wake() - hand the PMP every request after a system sleep
+ * @pmp: the PMP device, running again
+ * @lost_power: the sleep reached the hardware, so the report may have lost its
+ *	contents: bits no entry owns come from the word kept at the sleep
+ *
+ * The power requests go first and the performance requests after them, the
+ * order an entry uses when it powers on.
+ */
+void apple_pmp_report_wake(struct device *pmp, bool lost_power)
+{
+	apple_pmp_report_requests_back(pmp, lost_power, true);
+}
 EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
+
+/**
+ * apple_pmp_report_wake_unstarted() - the requests back for a T600x PMP that did not start again
+ * @pmp: the PMP device, its firmware not running after the sleep's power cut
+ *
+ * The request words go back as apple_pmp_report_wake() writes them, so its next start finds
+ * them. The DVFS entries the sleep's tail left at idle stay so, with no wait for the clocks
+ * and none for an acknowledge: no firmware answers.
+ */
+void apple_pmp_report_wake_unstarted(struct device *pmp)
+{
+	apple_pmp_report_requests_back(pmp, true, false);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_wake_unstarted);
 
 /* The unique, enabled and acknowledged T6030 display request (DISP, reg 7). */
 static struct device_node *apple_pmp_report_t6030_entry(struct device_node *report)
