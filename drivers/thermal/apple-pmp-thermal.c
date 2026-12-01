@@ -29,9 +29,9 @@
 #include <linux/soc/apple/pmp-telemetry.h>
 #include <linux/soc/apple/pmp-cooling.h>
 #include <linux/soc/apple/pmp-power-policy.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 
@@ -83,6 +83,8 @@ static struct {
 	struct apple_pmp_idle_tracker idle;
 	struct apple_pmp_zone_notify zone_notify;
 	bool fault_disabled;
+	/* The task whose zone temperature read last failed, see apple_pmp_fault_disable(). */
+	const void *failed_reader;
 	unsigned long long sample_count, governor_count;
 	struct apple_pmp_confirmation critical;
 	bool shutdown_requested;
@@ -554,8 +556,11 @@ static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
 	if (!pmp_thermal.cooling.last_ns ||
 	    ktime_get_ns() - pmp_thermal.cooling.last_ns > 500000000ULL)
 		return -EAGAIN;
-	if (pmp_thermal.cached_error)
+	if (pmp_thermal.cached_error) {
+		pmp_thermal.failed_reader = current;
 		return pmp_thermal.cached_error;
+	}
+	pmp_thermal.failed_reader = NULL;
 	*temp = pmp_thermal.cached_mc;
 	return 0;
 }
@@ -681,10 +686,12 @@ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
 	pmp_thermal.enabled = mode == THERMAL_DEVICE_ENABLED;
 	if (mode == THERMAL_DEVICE_DISABLED)
 		WRITE_ONCE(pmp_thermal.fault_disabled,
-			   pmp_thermal.cached_error &&
-			   pmp_thermal.cached_error != -EAGAIN);
+			   apple_pmp_fault_disable(pmp_thermal.failed_reader,
+						   current,
+						   pmp_thermal.cached_error));
 	else
 		WRITE_ONCE(pmp_thermal.fault_disabled, false);
+	pmp_thermal.failed_reader = NULL;
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
 	apple_pmp_cooling_init(&pmp_thermal.cooling);
@@ -822,6 +829,7 @@ static void apple_pmp_thermal_cleanup(void)
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
+	pmp_thermal.failed_reader = NULL;
 	pmp_thermal.enabled = false;
 	pmp_thermal.ready = false;
 }
@@ -1117,6 +1125,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
+	pmp_thermal.failed_reader = NULL;
 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
 	pmp_thermal.shutdown_requested = false;
 	pmp_thermal.critical_dumped = false;

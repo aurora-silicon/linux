@@ -48,18 +48,19 @@ static inline void apple_pmp_gated_hold_reset(struct apple_pmp_gated_hold *h)
 }
 
 /*
- * Carry a cool valid reading across system sleep (deep sleep or s2idle) so
- * suspended time does not spend the gated-hold allowance or idle cap before
- * the first post-wake sample runs.
+ * Across system sleep (deep sleep or s2idle) the samplers are paused, so the
+ * busy-hold clock restarts at the wake: the first post-wake dark reads get the
+ * normal APPLE_PMP_GATED_HOLD_NS. The absolute cap is not renewed. Only a real
+ * sensor read does that, and ktime_get_ns() does not count suspended time, so
+ * the sleep itself does not spend it. .complete also runs after an aborted
+ * suspend; repeated resumes without a sample must not stretch the cap.
  */
 static inline void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h,
 					       u64 now)
 {
 	if (h->valid_ns && h->real_valid_ns &&
-	    h->valid_mc < APPLE_PMP_GATED_HOLD_MC) {
+	    h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 		h->valid_ns = now;
-		h->real_valid_ns = now;
-	}
 }
 
 /*
@@ -175,9 +176,11 @@ static inline bool apple_pmp_idle_finish(struct apple_pmp_idle_tracker *t,
  * - When the CPUs are busy (or idle state is unconfirmed), hold only for up
  *   to APPLE_PMP_GATED_HOLD_NS.
  *
- * Any non-ENODATA fault, hot reading, or expired hold/cap clears both valid_ns
- * and real_valid_ns so fault recovery always requires a fresh valid sensor
- * sample from PMP SRAM.
+ * A warmer reading below passive throttling is held only across a single
+ * transient PMP SRAM refresh glitch (APPLE_PMP_TRANSIENT_HOLD_NS after the
+ * real sample). Any non-ENODATA fault, hotter reading, or expired hold/cap
+ * clears both valid_ns and real_valid_ns so fault recovery always requires a
+ * fresh valid sensor sample from PMP SRAM.
  */
 static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 					      u64 now, long *mc, int ret,
@@ -190,19 +193,39 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 		return 0;
 	}
 	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
-	    h->valid_mc < APPLE_PMP_GATED_HOLD_MC &&
 	    now >= h->real_valid_ns &&
-	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS &&
-	    (idle || (now >= h->valid_ns &&
-		      now - h->valid_ns < APPLE_PMP_GATED_HOLD_NS))) {
-		*mc = h->valid_mc;
-		if (idle)
-			h->valid_ns = now;
-		return 0;
+	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS) {
+		/* A cool reading: ride out the dark sensors as described above. */
+		if (apple_pmp_hold_nodata(h->valid_ns, h->valid_mc, now, idle)) {
+			*mc = h->valid_mc;
+			if (idle && h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
+				h->valid_ns = now;
+			return 0;
+		}
+		/* A single PMP SRAM refresh glitch below passive throttling. */
+		if (h->valid_mc < APPLE_PMP_PASSIVE_MC &&
+		    now - h->real_valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS) {
+			*mc = h->valid_mc;
+			return 0;
+		}
 	}
 	h->valid_ns = 0;
 	h->real_valid_ns = 0;
 	return ret;
+}
+
+/*
+ * Whether a zone disable comes from the thermal core giving up on the sensor.
+ * thermal_zone_broken_disable() runs in the task whose temperature read just
+ * failed, inside that same update; a disable written by user space comes from
+ * another task. Only the core's disable may be undone automatically once the
+ * sensor reads again: a zone an operator disabled stays disabled.
+ */
+static inline bool apple_pmp_fault_disable(const void *failed_reader,
+					   const void *caller, int error)
+{
+	return failed_reader && failed_reader == caller &&
+	       error && error != -EAGAIN;
 }
 
 enum apple_pmp_zone_action {
