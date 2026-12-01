@@ -118,6 +118,17 @@ T6041_ITEMS = SOC_ITEMS + [
 ]
 
 V26B123_ITEMS = [
+    "pub(crate) const REGISTER_MAP_SLOTS",
+    "pub(crate) const GPTBAT_SIZE",
+    "const SHARED_SLOTS",
+    "pub(crate) fn register_slot",
+    "pub(crate) struct RegisterTable",
+    "unsafe impl Zeroable for RegisterTable",
+    "impl RegisterTable",
+    "pub(crate) struct HardwareArgs",
+    "pub(crate) struct HardwareData",
+    "unsafe impl Zeroable for HardwareData",
+    "impl HardwareData",
     "pub(crate) struct Chip ",
     "pub(crate) struct RelativeCalibration",
     "pub(crate) struct AonSensor",
@@ -281,7 +292,54 @@ fn main() {
         let relative = soc.relative.as_ref().expect("40-core calibration");
         assert_eq!((relative.cores, relative.a[10], relative.b[10]), (40, 0x42c8_0000, 0x42c8_0000));
     }
-    println!("T6041 26B123 values present");
+    // 26B123 HardwareData::init() must encode relative ladders as IEEE-754 f32 even
+    // when no per-core native calibration table matches (e.g. 32-core J616C), while
+    // preserving exact native calibration words when supplied (40-core T6041).
+    let hw32_legacy: Box<v25g83::HwData25G83> = unsafe {
+        let mut boxed: Box<v25g83::HwData25G83> = Box::new(core::mem::zeroed());
+        core::ptr::copy_nonoverlapping(
+            hw32.as_ptr(),
+            (&mut *boxed as *mut v25g83::HwData25G83).cast::<u8>(),
+            hw32.len(),
+        );
+        boxed
+    };
+    let mut table: Box<v26b123::RegisterTable> = unsafe { Box::new(core::mem::zeroed()) };
+    table.init(&t6041_25g83::REGISTER_WINDOWS).unwrap();
+    let mut hw26_none: Box<v26b123::HardwareData> = unsafe { Box::new(core::mem::zeroed()) };
+    let args_none = v26b123::HardwareArgs {
+        gptbat_va: 0xffff_fc20_0005_0000,
+        gptbat_size: v26b123::GPTBAT_SIZE,
+        completion_low: [0x70_03f0_0000, 0x70_03f2_8000],
+        completion_high: [0xffff_fc20_0000_0000, 0xffff_fc20_0002_8000],
+        qos_va: 0xffff_fc20_0004_0000,
+        auxiliary_va: 0xffff_fc20_0006_0000,
+        relative_words: None,
+    };
+    hw26_none.init(&hw32_legacy, &table, &args_none).unwrap();
+    let w26 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    for i in 0..11 {
+        let expected_a = (t6041_25g83::PERF.relative_a[i] as f32).to_bits();
+        let expected_b = (t6041_25g83::PERF.relative_b[i] as f32).to_bits();
+        assert_eq!(w26(&hw26_none.0, 0x19e4 + i * 4), expected_a,
+                   "26B123 fallback relative_a[{i}] must be IEEE-754 f32");
+        assert_eq!(w26(&hw26_none.0, 0x1a24 + i * 4), expected_b,
+                   "26B123 fallback relative_b[{i}] must be IEEE-754 f32");
+    }
+    assert_eq!(w26(&hw26_none.0, 0x19e4 + 10 * 4), 0x42c8_0000);
+    assert_eq!(w26(&hw26_none.0, 0x1a24 + 10 * 4), 0x42c8_0000);
+    let native = t6041_25g83::CHIP.v26b123.unwrap().relative.as_ref().unwrap();
+    let mut hw26_some: Box<v26b123::HardwareData> = unsafe { Box::new(core::mem::zeroed()) };
+    let args_some = v26b123::HardwareArgs {
+        relative_words: Some((native.a, native.b)),
+        ..args_none
+    };
+    hw26_some.init(&hw32_legacy, &table, &args_some).unwrap();
+    for i in 0..11 {
+        assert_eq!(w26(&hw26_some.0, 0x19e4 + i * 4), native.a[i]);
+        assert_eq!(w26(&hw26_some.0, 0x1a24 + i * 4), native.b[i]);
+    }
+    println!("T6041 26B123 values and HardwareData relative f32 conversion verified");
 }
 """
 
@@ -300,7 +358,13 @@ def program():
     code.append("mod t604x {\n%s\n}\n" % common)
     code.append("pub mod v25g83 {\n%s\n}\n" % v25g83)
     v26b123 = (DRIVER / "g17/fw/initdata/v26b123.rs").read_text()
-    code.append("pub mod v26b123 {\n%s\n}\n" % "\n".join(item(v26b123, i) for i in V26B123_ITEMS))
+    v26b123_use = (
+        "use super::{clear, size_of, EINVAL, RegisterMapEntry, RegisterWindow, Result, Zeroable};"
+    )
+    code.append(
+        "pub mod v26b123 {\n%s\n%s\n}\n"
+        % (v26b123_use, "\n".join(item(v26b123, i) for i in V26B123_ITEMS))
+    )
     j616c = (DRIVER / "hw/t6041_25g83.rs").read_text()
     for name, source, items in (("t6041", t6041, T6041_ITEMS), ("t6041_25g83", j616c, J616C_ITEMS)):
         body = "\n".join(item(source, i) for i in items)
