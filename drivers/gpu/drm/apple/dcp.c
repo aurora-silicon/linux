@@ -10142,11 +10142,11 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
 }
 
 /*
- * hw.s2r_park (T6000's internal DCP, 13.5 firmware): a deep sleep cuts the display block's
- * power, and a firmware still running then does not start again. So it is parked after every
- * device's suspend, as macOS does it: A500 puts the IOMFB link to sleep, the AP goes IDLE
- * where it did, then the IOP, and the CPU stops with the RTKit buffers kept. Not in a dry
- * run, which cuts no power.
+ * hw.s2r_park (T6000's DCPs, 13.5 firmware): a deep sleep cuts the display blocks' power, the
+ * external ones' too, and a firmware still running then does not start again. So it is parked
+ * after every device's suspend, as macOS does it: A500 puts the IOMFB link to sleep, the AP
+ * goes IDLE where it did, then the IOP, and the CPU stops with the RTKit buffers kept. Not in
+ * a dry run, which cuts no power.
  */
 static bool dcp_s2r_park_selected(struct apple_dcp *dcp)
 {
@@ -13849,6 +13849,16 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
 	.s2r_park = true,
 };
 
+/*
+ * T6000's external DCPs: the generic apple,dcpext entry they matched before, and a running
+ * firmware parked for a deep sleep as the internal one's
+ */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
+	.external_processor = true,
+	.num_dptx_ports = 2,
+	.s2r_park = true,
+};
+
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	.iboot_handoff = "apple,t6030-handoff",
 	.num_dptx_ports = 1,
@@ -14010,6 +14020,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6020-dcp", .data = &apple_dcp_hw_t6020,  },
 	{ .compatible = "apple,t6020-dcpext", .data = &apple_dcp_hw_t6020_dcpext, },
 	{ .compatible = "apple,t6000-dcp", .data = &apple_dcp_hw_t6000,  },
+	{ .compatible = "apple,t6000-dcpext", .data = &apple_dcp_hw_t6000_dcpext, },
 	{ .compatible = "apple,t8103-dcp", .data = &apple_dcp_hw_t8103,  },
 	{ .compatible = "apple,t8103-dcpext", .data = &apple_dcp_hw_t8103_dcpext, },
 	{ .compatible = "apple,t8112-dcp", .data = &apple_dcp_hw_t8112,  },

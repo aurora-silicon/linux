@@ -434,8 +434,8 @@ struct apple_dcp_hw_data {
 	/* An external display processor (a dcpext block), not the internal display's */
 	bool external_processor;
 	/*
-	 * With 13.5 firmware on the internal processor: a deep sleep, which cuts the display
-	 * block's power, parks the firmware (A500, IDLE, CPU stopped, RTKit buffers kept) in
+	 * With 13.5 firmware: a deep sleep, which cuts the display block's power, parks a
+	 * running firmware (A500, IDLE, CPU stopped, RTKit buffers kept) in
 	 * the late suspend and restarts it warm, see dcp_s2r_park().
 	 */
 	bool s2r_park;
