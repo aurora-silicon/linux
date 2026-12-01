@@ -242,6 +242,28 @@ static void apple_pmp_test_unbudgeted_dark(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, budgeted.total_mw, 18000);
 }
 
+static void apple_pmp_test_dark_hold_gate(struct kunit *test)
+{
+	u64 now = 10000000000ULL;
+
+	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(100000), APPLE_PMP_GATED_HOLD_NS);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(90000), APPLE_PMP_GATED_HOLD_NS);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(40000), 8250000000ULL);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(0), APPLE_PMP_GATED_HOLD_MAX_NS);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_gated_gpu_idle(0, now - 500000000ULL, 0, now));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_gated_gpu_idle(0, now - APPLE_PMP_GATED_GPU_AGE_NS,
+							 APPLE_PMP_GATED_GPU_IDLE_MW - 1, now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now - APPLE_PMP_GATED_GPU_AGE_NS - 1,
+							  0, now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now, APPLE_PMP_GATED_GPU_IDLE_MW,
+							  now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now, 10520, now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(-EIO, now, 0, now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(-EAGAIN, now, 0, now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, 0, 0, now));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now + 1, 0, now));
+}
+
 static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_fault_recovery),
 	KUNIT_CASE(apple_pmp_test_poll_cadence),
@@ -252,6 +274,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
 	KUNIT_CASE(apple_pmp_test_unbudgeted),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_dark),
+	KUNIT_CASE(apple_pmp_test_dark_hold_gate),
 	{},
 };
 

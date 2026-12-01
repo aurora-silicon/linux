@@ -67,6 +67,7 @@ static struct {
 	struct delayed_work slow_poll_work;
 	struct device *power_hwmon;
 	unsigned int rail_mw[3];
+	u64 rail_ns;
 	u64 validated_smc_gen;
 	int power_error;
 	u64 gpu_epoch;
@@ -244,8 +245,10 @@ static void apple_pmp_power_work(struct work_struct *work)
 			  now - pmp_thermal.cooling.last_ns > 500000000ULL))
 		ret = -EAGAIN;
 	pmp_thermal.power_error = ret;
-	if (!ret)
+	if (!ret) {
 		memcpy(pmp_thermal.rail_mw, mw, sizeof(mw));
+		pmp_thermal.rail_ns = now;
+	}
 	if (pmp_thermal.gpu_epoch != epoch) {
 		pmp_thermal.gpu_epoch = epoch;
 		p->level[2] = 8;
@@ -440,6 +443,17 @@ static int apple_pmp_sample(void)
 	} else if (ret == -ENODATA &&
 		   apple_pmp_hold_nodata(pmp_thermal.valid_ns, pmp_thermal.valid_mc,
 					 snapshot.finished_ns, false)) {
+		value = pmp_thermal.valid_mc;
+		ret = 0;
+	} else if (ret == -ENODATA && pmp_thermal.valid_ns &&
+		   snapshot.finished_ns >= pmp_thermal.valid_ns &&
+		   pmp_thermal.valid_mc < APPLE_PMP_GATED_HOLD_MC &&
+		   snapshot.finished_ns - pmp_thermal.valid_ns <
+			apple_pmp_gated_hold_ns(pmp_thermal.valid_mc) &&
+		   apple_pmp_gated_gpu_idle(pmp_thermal.power_error,
+					    pmp_thermal.rail_ns,
+					    pmp_thermal.rail_mw[2],
+					    snapshot.finished_ns)) {
 		value = pmp_thermal.valid_mc;
 		ret = 0;
 	}
@@ -1059,6 +1073,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	pmp_thermal.sensors = sensors;
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
+	pmp_thermal.rail_ns = 0;
 	pmp_thermal.valid_ns = 0;
 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
 	pmp_thermal.shutdown_requested = false;
@@ -1102,6 +1117,11 @@ static void apple_pmp_thermal_complete(struct device *dev)
 	scoped_guard(mutex, &pmp_thermal.lock) {
 		u64 now = ktime_get_ns();
 
+		/*
+		 * CLOCK_MONOTONIC stops over sleep, so a pre-sleep rail read
+		 * would look fresh: clear rail_ns until the rail is read again.
+		 */
+		pmp_thermal.rail_ns = 0;
 		/* The sleep is no telemetry gap, nor cool time to refill the bucket. */
 		if (p->last_ns)
 			p->last_ns = now;
