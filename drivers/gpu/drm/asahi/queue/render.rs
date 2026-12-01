@@ -302,7 +302,7 @@ impl super::QueueInner::ver {
         }
         let scene = Arc::new(scene, GFP_KERNEL)?;
 
-        let vm_bind = job.vm_bind.clone();
+        let vm_bind = job.vm_bind.as_ref().clone();
 
         mod_dev_dbg!(
             self.dev,

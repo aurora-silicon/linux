@@ -14,16 +14,6 @@ use abi::{v25g83 as old, v26b123 as v};
 use core::sync::atomic::Ordering;
 use kernel::prelude::*;
 
-// Relative-performance calibration observed on native 40-core T6041 26B123 boots.
-const RELATIVE_A: [u32; 11] = [
-    0, 0x41219d11, 0x4194a46c, 0x41cd5835, 0x41f9b2d3, 0x42220d2d, 0x424ab13c, 0x4279cf40,
-    0x428cb17b, 0x429da759, 0x42c80000,
-];
-const RELATIVE_B: [u32; 11] = [
-    0, 0, 0x41b4a529, 0x4213bdf0, 0x423d0842, 0x42679ce6, 0x42882108, 0x429d18c6, 0x42a81085,
-    0x42b694a5, 0x42c80000,
-];
-
 impl InitData {
     #[expect(clippy::too_many_arguments, reason = "Explicit retained graph objects")]
     pub(super) fn upgrade_26b123(
@@ -41,13 +31,15 @@ impl InitData {
         use mmu::PROT_FW_SHARED_RW as FS;
         use CpuMap::WriteCombined as WC;
 
-        // Both 32-core and 40-core T6041 parts have four GPU clusters (g0TR..g3TR);
-        // core counts, AMCC windows, OPPs, and power limits come from `cfg` via
-        // `initialize_25g83()` and `Gpu::new()`'s core-layout check.
-        if cfg.chip_id != crate::hw::t6041::CHIP_ID || env.clusters != 4 {
+        // The SoC's 26B123 values ([`v::Chip`]). Its AON rows name one sensor per GPU
+        // cluster, so the GPU must report that many clusters. Core counts, AMCC windows, OPPs,
+        // and power limits come from `cfg` via `initialize_25g83()` and `Gpu::new()`'s
+        // core-layout check.
+        let chip = cfg.chip.ok_or(EINVAL)?;
+        let soc = chip.v26b123.ok_or(EINVAL)?;
+        if env.clusters != soc.clusters {
             return Err(EINVAL);
         }
-        let chip = cfg.chip.ok_or(EINVAL)?;
         let bundle_va = self.object(self.bundle)?.gpu_va();
         let cluster_va = self.object(self.cluster)?.gpu_va();
         let config_va = cluster_va + old::private::CONFIG as u64;
@@ -74,7 +66,11 @@ impl InitData {
             completion_high: bundle.completion_rings.map(|ring| ring.high_va),
             qos_va: self.object(bundle.qos)?.gpu_va(),
             auxiliary_va: self.object(auxiliary)?.gpu_va(),
-            relative_words: (active_cores == 40).then_some((RELATIVE_A, RELATIVE_B)),
+            relative_words: soc
+                .relative
+                .as_ref()
+                .filter(|relative| relative.cores == active_cores)
+                .map(|relative| (relative.a, relative.b)),
         };
         let legacy_hw = self
             .object(self.bundle)?
@@ -125,33 +121,7 @@ impl InitData {
             })?;
         self.object_mut(aon)?
             .initialize::<v::AonTable>(0, |table| {
-                table.init(&[
-                    v::AonSensor {
-                        key: *b"g0TR",
-                        selector: 0x00c20001,
-                        config: 0x1401,
-                    },
-                    v::AonSensor {
-                        key: *b"g1TR",
-                        selector: 0x00970001,
-                        config: 0x1401,
-                    },
-                    v::AonSensor {
-                        key: *b"g2TR",
-                        selector: 0x00920001,
-                        config: 0x1401,
-                    },
-                    v::AonSensor {
-                        key: *b"g3TR",
-                        selector: 0x00c70001,
-                        config: 0x1401,
-                    },
-                    v::AonSensor {
-                        key: *b"r0TR",
-                        selector: 0x012c0001,
-                        config: 0x1401,
-                    },
-                ])
+                table.init(soc.aon_sensors)
             })?;
 
         let main_offset = abi::bundle::MAIN_CONFIG[Role::Primary as usize];

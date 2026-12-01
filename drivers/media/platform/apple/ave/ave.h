@@ -189,6 +189,8 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T6041_26B123 0x05baded1
 #define AVE_FW_TEXT_CRC_T6050_26A428 0x87279429
+/* Firmware 27.2 (26B123) / T6050: TEXT 0x158000, DATA 0x134000. */
+#define AVE_FW_TEXT_CRC_T6050_26B123 0xd33ed3b4
 /* macOS 27.3 beta 1 (26C5035r) / T6050: TEXT 0x158000, DATA 0x134000. */
 #define AVE_FW_TEXT_CRC_T6050_26C5035 0xc25b4ddb
 /*
@@ -200,6 +202,11 @@ enum ave_opcode {
 #define AVE_FW_TEXT_CRC_T8142_26A428 0x8a3784bd
 /* The M4 (T8132) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8132_26B123 0x99fc929a
+/*
+ * The M4 (T8132) build of encoder firmware 9003.78.0, preloaded by the
+ * 26.6.2 (25G83) stub, with the per-boot word at TEXT 0x4224 zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8132_25G83 0x9308d2ab
 /* The M3 (T8122) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8122_26B123 0x918d70d3
 /*
@@ -335,6 +342,8 @@ struct ave_dev {
 	struct ave_recovery_history recovery;
 	unsigned int recovery_count;
 	struct ave_session *failed_sessions;
+	/* encoder sessions on failed_sessions (MCTF ones hold only the pool) */
+	unsigned int failed_count;
 	bool inject_wedge;
 
 	/* debugfs: the last Start and first Process built, per codec */
@@ -624,6 +633,7 @@ extern const struct ave_variant ave_t6000, ave_t6041, ave_t6050, ave_t8103,
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
 int ave_fw_probe(struct ave_dev *ave);
 bool ave_fw_sizes_match(const struct ave_variant *v, size_t text, size_t data);
+bool ave_fw_known_crc(u32 crc);
 const struct ave_variant *ave_fw_select_build(const struct ave_variant *v,
 					      size_t text, size_t data);
 int ave_fw_text_id_crc(const void *text, size_t size, u32 cell_off,
@@ -632,6 +642,7 @@ int ave_fw_text_boot_crc(const void *text, size_t size, u32 word_off,
 			 u32 *crc);
 bool ave_dapf_admits(const struct ave_dapf_entry *e, unsigned int n, u64 first,
 		     u64 last);
+bool ave_fw_needs_data_alias(const struct ave_dev *ave);
 const char *ave_fw_filter_gap(struct ave_dev *ave,
 			      const struct ave_dapf_entry *e, u64 *first,
 			      u64 *last);

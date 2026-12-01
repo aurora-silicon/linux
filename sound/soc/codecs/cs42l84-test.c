@@ -442,6 +442,65 @@ static void cs42l84_test_unmute_bclk(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, BIT(SNDRV_PCM_STREAM_PLAYBACK));
 }
 
+/* Component probe enables both soft ramp and zero-cross on the headphone DAC */
+static void cs42l84_test_probe_enables_soft_ramp(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+
+	KUNIT_ASSERT_EQ(test, cs42l84_component_probe(&priv->component), 0);
+	KUNIT_EXPECT_EQ(test,
+			priv->regs[CS42L84_HP_VOL_CTL] &
+			(CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS),
+			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS);
+}
+
+/*
+ * Simultaneous DAC and ADC power-up runs the midrail settle wait once on the
+ * first POST_PMU and leaves the second POST_PMU as a no-op; both widgets carry
+ * the callback.
+ */
+static void cs42l84_test_hp_adc_ev_settle(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	bool saw_dac = false, saw_adc = false;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cs42l84_dapm_widgets); i++) {
+		const struct snd_soc_dapm_widget *w = &cs42l84_dapm_widgets[i];
+
+		if (!strcmp(w->name, "DAC")) {
+			saw_dac = true;
+			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_hp_adc_ev);
+			KUNIT_EXPECT_EQ(test, w->event_flags,
+					(unsigned short)(SND_SOC_DAPM_PRE_PMU |
+							 SND_SOC_DAPM_POST_PMU));
+		} else if (!strcmp(w->name, "ADC")) {
+			saw_adc = true;
+			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_hp_adc_ev);
+			KUNIT_EXPECT_EQ(test, w->event_flags,
+					(unsigned short)(SND_SOC_DAPM_PRE_PMU |
+							 SND_SOC_DAPM_POST_PMU));
+		}
+	}
+	KUNIT_EXPECT_TRUE(test, saw_dac);
+	KUNIT_EXPECT_TRUE(test, saw_adc);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_adc_up_pending);
+
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_PRE_PMU);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_adc_up_pending);
+
+	/* Second widget powering up in the same DAPM sequence */
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_PRE_PMU);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_adc_up_pending);
+
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_POST_PMU);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_adc_up_pending);
+
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_POST_PMU);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_adc_up_pending);
+}
+
 static int cs42l84_test_case_init(struct kunit *test)
 {
 	struct cs42l84_test_priv *priv;
@@ -509,6 +568,8 @@ static struct kunit_case cs42l84_test_cases[] = {
 			 cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_mute_returns_to_rco, cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_unmute_bclk, cs42l84_test_bclk_clks_gen_params),
+	KUNIT_CASE(cs42l84_test_probe_enables_soft_ramp),
+	KUNIT_CASE(cs42l84_test_hp_adc_ev_settle),
 	{ } /* terminator */
 };
 
