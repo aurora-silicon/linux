@@ -14,6 +14,8 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
 
+#define APPLE_USE_PMP
+
 / {
 	compatible = "apple,t8112", "apple,arm-platform";
 
@@ -812,6 +814,7 @@
 			apple,iomfb-surfaces = <1 1 0 1>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_disp0>;
+			apple,pmp-report = <&pmp_report_disp0>;
 			#else
 			power-domains = <&ps_disp0_cpu0>;
 			#endif
@@ -2070,6 +2073,7 @@
 			apple,iomfb-surfaces = <1 1 0 1>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_dispext>;
+			apple,pmp-report = <&pmp_report_dispext>;
 			#else
 			power-domains = <&ps_dispext_cpu0>;
 			#endif
@@ -2808,6 +2812,15 @@
 	apple,dcs-state-count = <5>;
 	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <102400000000>;
 	apple,bandwidth-class-bytes-per-second = /bits/ 64 <100000000000>;
+#ifdef APPLE_USE_PMP
+	apple,pmp = <&pmp>;
+	/*
+	 * Demand-driven CPU memory floor on PACC0: top DCS (class 0x25, level 4
+	 * of 5) and fabric (class 0x21, level 2 of 3) states while the CPUs are
+	 * busy. Without it the PMP leaves DRAM/fabric at idle under CPU load.
+	 */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+#endif
 };
 
 #include "t8112-peripherals.dtsi"
