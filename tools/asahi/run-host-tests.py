@@ -196,7 +196,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
                                    'thaw-guard', 'xen-thaw-guard', 'wake-unwind',
                                    'endpoint-unwind', 'missed-snapshot-prepare',
-                                   'latch-snapshot-prepare'), out(), PASS),
+                                   'latch-snapshot-prepare', 'frozen-poweroff-rollback',
+                                   'skip-poweroff-resume', 'leak-poweroff-guard',
+                                   'block-poweroff-runtime', 'sync-image-restore'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),

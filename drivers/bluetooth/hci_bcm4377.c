@@ -611,6 +611,8 @@ struct bcm4377_data {
 	bool irq_blocked;
 	/* Set while this driver initiates the PCI function reset. */
 	bool own_reset;
+	/* Set with the HCI request lock held during synchronous PM recovery. */
+	bool reset_with_pci_lock;
 	bool cal_needed;
 	bool cal_loaded;
 	bool setup_retry_used;
@@ -641,6 +643,7 @@ struct bcm4377_data {
 	bool quiesced;
 	bool wake_armed;
 	bool thawing;
+	bool powering_off;
 
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
@@ -1463,7 +1466,10 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	/* System resume may already have established the boot ROM state. */
 	if (!bcm4377->rom_ready) {
 		WRITE_ONCE(bcm4377->own_reset, true);
-		ret = pci_reset_function(bcm4377->pdev);
+		if (bcm4377->reset_with_pci_lock)
+			ret = pci_reset_function_locked(bcm4377->pdev);
+		else
+			ret = pci_reset_function(bcm4377->pdev);
 		WRITE_ONCE(bcm4377->own_reset, false);
 		if (ret) {
 			dev_err(&bcm4377->pdev->dev,
@@ -3225,25 +3231,34 @@ static int bcm4377_thaw(struct device *dev);
  * and sends the calibration again. Only then does the HCI core resume, with commands the
  * controller can answer. A controller that was off boots on its next open.
  */
-static void bcm4377_power_lost_work(struct work_struct *work)
+static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_locked)
 {
-	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
-						 power_lost_work);
 	struct hci_dev *hdev = bcm4377->hdev;
 	int ret = 0;
 
 	hci_req_sync_lock(hdev);
+	bcm4377->reset_with_pci_lock = pci_locked;
 	if (test_bit(HCI_UP, &hdev->flags))
 		ret = hci_reset_dev_sync(hdev);
+	bcm4377->reset_with_pci_lock = false;
 	hci_req_sync_unlock(hdev);
 	if (ret) {
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
-		return;
+		return ret;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+	return ret;
+}
+
+static void bcm4377_power_lost_work(struct work_struct *work)
+{
+	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
+						 power_lost_work);
+
+	bcm4377_recover_power_lost(bcm4377, false);
 }
 
 static int bcm4377_suspend(struct device *dev)
@@ -3312,6 +3327,17 @@ static int bcm4377_suspend(struct device *dev)
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		bcm4377_thaw(dev);
+	return ret;
+}
+
+static int bcm4377_poweroff(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
+
+	ret = bcm4377_suspend(dev);
+	/* The image was saved during .freeze, before setting this flag. */
+	bcm4377->powering_off = !ret;
 	return ret;
 }
 
@@ -3414,7 +3440,6 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 	/*
 	 * A cold link can come back with either the boot ROM or the previous
 	 * firmware live. Establish the boot ROM before replacing any rings.
-	 * The work item uploads firmware and resumes HCI after workqueues thaw.
 	 */
 	if (cold && !bcm4377->dma_window_base) {
 		bcm4377->quiesced = false;
@@ -3429,6 +3454,17 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 		}
 		bcm4377->rom_ready = true;
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+		if (bcm4377->powering_off) {
+			/* A poweroff retry can arrive with workqueues still frozen. */
+			ret = bcm4377_recover_power_lost(bcm4377, true);
+			flush_delayed_work(&bcm4377->hdev->cmd_timer);
+			if (ret)
+				bcm4377_queue_rebind(bcm4377, "poweroff rollback recovery failed");
+			else
+				bcm4377_resume_recovery_start(bcm4377);
+			return ret;
+		}
+		/* System resume and image restore can wait until workqueues thaw. */
 		queue_work(system_freezable_wq, &bcm4377->power_lost_work);
 		return 0;
 	}
@@ -3468,8 +3504,18 @@ static int bcm4377_resume(struct device *dev)
 
 static int bcm4377_restore(struct device *dev)
 {
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
+
 	/* The image can be restored even without firmware suspend support. */
-	return bcm4377_resume_common(dev, false, true);
+	if (!bcm4377->powering_off)
+		return bcm4377_resume_common(dev, false, true);
+
+	WRITE_ONCE(bcm4377->thawing, true);
+	ret = bcm4377_resume_common(dev, true, true);
+	WRITE_ONCE(bcm4377->thawing, false);
+	bcm4377->powering_off = false;
+	return ret;
 }
 
 static int bcm4377_thaw(struct device *dev)
@@ -3545,7 +3591,7 @@ static const struct dev_pm_ops bcm4377_ops = {
 	.resume = pm_sleep_ptr(bcm4377_resume),
 	.freeze = pm_sleep_ptr(bcm4377_suspend),
 	.thaw = pm_sleep_ptr(bcm4377_thaw),
-	.poweroff = pm_sleep_ptr(bcm4377_suspend),
+	.poweroff = pm_sleep_ptr(bcm4377_poweroff),
 	.restore = pm_sleep_ptr(bcm4377_restore),
 	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
 	.restore_noirq = pm_sleep_ptr(bcm4377_restore_noirq),

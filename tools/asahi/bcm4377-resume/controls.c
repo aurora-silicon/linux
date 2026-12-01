@@ -25,6 +25,7 @@ static void queue_thaw_command(struct hci_dev *h)
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
+	hci_suspended = false;
 	if (timeout_during_resume)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	if (requeue_during_thaw)
@@ -39,6 +40,27 @@ static void recover(struct bcm4377_data *b) {hci_cmd_timeout(&b->hdev->cmd_timer
 static void *active_callback(void *data) {run_request(data);return NULL;}
 static void *producer(void *data) {deliver_work(data);return NULL;}
 static void pause_producer(struct bcm4377_data *b) {bcm4377_hci_timeout(b->hdev);producer_pause=true;pthread_barrier_init(&producer_captured,NULL,2);pthread_barrier_init(&producer_release,NULL,2);pthread_create(&producer_thread,NULL,producer,b);pthread_barrier_wait(&producer_captured);}
+
+static void create_snapshot(struct device *dev)
+{
+	workqueues_frozen = true;
+	assert(!bcm4377_ops.freeze(dev));
+	hibernation_image_pending = true;
+	assert(!bcm4377_ops.thaw(dev));
+	bcm4377_ops.complete(dev);
+}
+
+static void abort_poweroff(struct device *dev, bool noirq)
+{
+	pci_device_locked = true;
+	assert(!bcm4377_ops.poweroff(dev));
+	if (noirq)
+		assert(!bcm4377_ops.restore_noirq(dev));
+	assert(!bcm4377_ops.restore(dev));
+	pci_device_locked = false;
+	bcm4377_ops.complete(dev);
+}
+
 int main(int argc,char **argv) {
  struct bcm4377_hw hw=bcm4377_hw_variants[BCM4378];struct pci_dev pci={};
 	struct bcm4377_data b = { .hw = &hw, .pdev = &pci, .bar2 = rom_regs };
@@ -248,9 +270,8 @@ int main(int argc,char **argv) {
 		assert(bcm4377_timeout_blocked(&b));
 
 		if (control != 53) {
-			/* Platform poweroff reuses the suspend callback. */
 			old_timeout_at_fence = true;
-			assert(!bcm4377_suspend(&dev));
+			assert(!bcm4377_ops.poweroff(&dev));
 			assert(bcm4377_timeout_blocked(&b) && b.quiesced);
 			assert(!old_timeout_at_fence && !rebind_count);
 			hibernation_clear_image_pending();
@@ -295,10 +316,70 @@ int main(int argc,char **argv) {
 		assert(hci_resumes == 2 && !late_thaw_timeout && !rebind_count);
 		assert(!bcm4377_timeout_blocked(&b) && !b.quiesced);
 		break;
+	case 59:
+		create_snapshot(&dev);
+		rom_stage = 2;
+		rom_rti = 2;
+		ring_open_failures = 1;
+		/* A failed ring open retries FLR with the PM device lock held. */
+		abort_poweroff(&dev, false);
+		/* Retry SNAPSHOT_POWER_OFF without SNAPSHOT_FREE or a thaw. */
+		abort_poweroff(&dev, true);
+		assert(workqueues_frozen && pm_hibernation_image_pending());
+		assert(!b.power_lost_work.queued && !b.powering_off && !b.reset_with_pci_lock);
+		assert(reset_count == 3 && open_count == 3 && hci_resumes == 3);
+		assert(!hci_suspended && (h.flags & HCI_UP));
+		break;
+	case 60:
+	case 62:
+		if (control == 60) {
+			hw = bcm4377_hw_variants[BCM4377];
+			h.reset = bcm4377_hci_reset;
+		}
+		create_snapshot(&dev);
+		timeout_during_resume = true;
+		late_thaw_timeout = true;
+		abort_poweroff(&dev, true);
+		assert(!b.power_lost_work.queued && !b.needs_reset && !late_thaw_timeout);
+		assert(reset_count == 1 && open_count == 1 && hci_resumes == 2);
+		assert(!hci_suspended && (h.flags & HCI_UP));
+		assert(bcm4377_timeout_blocked(&b) && !rebind_count);
+
+		/* snapshot_release clears the image state and thaws workqueues. */
+		hibernation_clear_image_pending();
+		workqueues_frozen = false;
+		assert(!bcm4377_timeout_blocked(&b));
+		recover(&b);
+		break;
+	case 61:
+		/* The loaded image contains the state at .freeze with no .poweroff. */
+		workqueues_frozen = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_ops.freeze(&dev));
+		assert(!b.powering_off && !pm_hibernation_image_pending());
+		pci_device_locked = true;
+		assert(!bcm4377_ops.restore_noirq(&dev));
+		assert(b.irq_blocked && !rom_reads);
+		assert(!bcm4377_ops.restore(&dev));
+		pci_device_locked = false;
+		bcm4377_ops.complete(&dev);
+		assert(!firmware_resume && !b.irq_blocked && b.rom_ready);
+		assert(rom_reads == 4 && flr_count == 1 && !reset_count && !hci_resumes);
+		assert(b.power_lost_work.queued && hci_suspended);
+
+		workqueues_frozen = false;
+		b.power_lost_work.queued = 0;
+		bcm4377_power_lost_work(&b.power_lost_work);
+		assert(!b.needs_reset && !b.rom_ready && !hci_suspended);
+		assert(reset_count == 1 && open_count == 1 && hci_resumes == 1);
+		assert((h.flags & HCI_UP) && !bcm4377_timeout_blocked(&b));
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
-	    (control >= 48 && control <= 50) || control == 54 || control == 55 || control == 58)
+	    (control >= 48 && control <= 50) || control == 54 || control == 55 ||
+	    control == 58 || control == 60 || control == 62)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

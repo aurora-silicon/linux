@@ -11,6 +11,7 @@
 #include <pthread.h>
 #define bt_dev_dbg(...) ((void)0)
 #define bt_dev_err(...) ((void)0)
+#define bt_dev_info(...) ((void)0)
 #define HCI_DEV_SUSPEND 1
 #define HCI_DEV_RESUME 2
 #define HCI_UP_INDEX 5
@@ -86,11 +87,25 @@ struct pci_dev {
 	void *data;
 };
 struct device { struct pci_dev *pci; };
+struct dev_pm_ops {
+	void (*complete)(struct device *dev);
+	int (*suspend)(struct device *dev);
+	int (*resume)(struct device *dev);
+	int (*freeze)(struct device *dev);
+	int (*thaw)(struct device *dev);
+	int (*poweroff)(struct device *dev);
+	int (*restore)(struct device *dev);
+	int (*resume_noirq)(struct device *dev);
+	int (*restore_noirq)(struct device *dev);
+};
+
+#define pm_sleep_ptr(fn) (fn)
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, thawing;
+	bool powering_off, reset_with_pci_lock;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	bool setup_retry_after_thaw;
 	struct delayed_work setup_retry_work;
@@ -106,6 +121,8 @@ struct bcm4377_data {
 };
 static int cal_count,ptb_count,reset_count,open_count,queued_count,addr_count,cal_failures,ptb_error,addr_error,reset_error,rings_error,close_error;
 static int rebind_count;
+static bool pci_device_locked, workqueues_frozen, hci_suspended;
+static unsigned int ring_open_failures;
 
 static bool missing_blob;
 static bool active_callback_pause,active_running;
@@ -124,8 +141,31 @@ static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0;
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
-static int bcm4377_pci_reset(struct bcm4377_data *b) { reset_count++;if(active_callback_pause){pthread_barrier_wait(&active_started);pthread_barrier_wait(&active_release);}if(reset_error)return reset_error;b->needs_reset=false;return 0; }
-static int bcm4377_hci_open_rings(struct bcm4377_data *b) { open_count++;return rings_error; }
+static int bcm4377_pci_reset(struct bcm4377_data *b)
+{
+	if (!b->rom_ready)
+		assert(pci_device_locked == b->reset_with_pci_lock);
+	reset_count++;
+	if (active_callback_pause) {
+		pthread_barrier_wait(&active_started);
+		pthread_barrier_wait(&active_release);
+	}
+	if (reset_error)
+		return reset_error;
+	b->rom_ready = false;
+	b->needs_reset = false;
+	return 0;
+}
+
+static int bcm4377_hci_open_rings(struct bcm4377_data *b)
+{
+	open_count++;
+	if (ring_open_failures) {
+		ring_open_failures--;
+		return -EIO;
+	}
+	return rings_error;
+}
 static int mod_delayed_work(int wq,struct delayed_work *w,int delay) { w->work.queued=1;return 1; }
 static int queue_work(void *wq,struct work_struct *w) { w->queued=1;queued_count++;return 1; }
 
@@ -185,7 +225,22 @@ static struct queued request;
 static int hci_cmd_sync_queue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void (*destroy)(struct hci_dev*,void*,int)) {if(producer_pause){pthread_barrier_wait(&producer_captured);pthread_barrier_wait(&producer_release);}if(submit_error)return submit_error;assert(!request.fn);request=(struct queued){fn,destroy,data};h->cmd_sync_work.queued=1;return 0;}
 static int hci_cmd_sync_dequeue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void *destroy) {if(request.fn==fn){request.destroy(h,request.data,-ECANCELED);request=(struct queued){};h->cmd_sync_work.queued=0;return 1;}return 0;}
 static void run_request(struct hci_dev *h) {if(!request.fn)return;struct queued r=request;request=(struct queued){};h->cmd_sync_work.queued=0;req_locked=true;int e=r.fn(h,r.data);r.destroy(h,r.data,e);req_locked=false;}
-static void flush_work(struct work_struct *w) { if(w==&active->hdev->cmd_sync_work){if(active_running){pthread_barrier_wait(&active_release);pthread_join(active_thread,NULL);active_running=false;}else run_request(active->hdev);}else w->queued=0; }
+static void flush_work(struct work_struct *w)
+{
+	if (w == &active->hdev->cmd_sync_work) {
+		if (active_running) {
+			pthread_barrier_wait(&active_release);
+			pthread_join(active_thread, NULL);
+			active_running = false;
+		} else {
+			run_request(active->hdev);
+		}
+	} else {
+		/* A flush cannot start the freezable firmware worker. */
+		assert(w != &active->power_lost_work || !w->queued || !workqueues_frozen);
+		w->queued = 0;
+	}
+}
 static void cancel_work_sync(struct work_struct *w) {if(producer_pause){pthread_barrier_wait(&producer_release);pthread_join(producer_thread,NULL);producer_pause=false;}w->queued=0;}
 static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hdev->cmd_timer){timer_fences++;if(old_timeout_at_fence){old_timeout_at_fence=false;hci_cmd_timeout(&w->work);}}w->work.queued=0;}
 static void flush_delayed_work(struct delayed_work *w)
@@ -255,6 +310,13 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 	return 0;
 }
 
+static int pci_read_config_dword(struct pci_dev *p, int where, u32 *value)
+{
+	/* These controls do not own the Apple radio sleep endpoint. */
+	abort();
+}
+
+#define panic(...) abort()
 static int pcibios_err_to_errno(int err) { return -EIO; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) {}
 static int pci_reset_function_locked(struct pci_dev *p)
@@ -293,7 +355,12 @@ static int hci_skb_opcode(int *p) {return *p;}
 static bool mgmt_powering_down(struct hci_dev *h) {return h->flags&HCI_POWERING_DOWN;}
 static void hci_req_sync_lock(struct hci_dev *h) {assert(!req_locked);req_locked=true;}
 static void hci_req_sync_unlock(struct hci_dev *h) {assert(req_locked);req_locked=false;}
-static int hci_suspend_sync(struct hci_dev *h) {return suspend_error;}
+static int hci_suspend_sync(struct hci_dev *h)
+{
+	if (!suspend_error)
+		hci_suspended = true;
+	return suspend_error;
+}
 static int hci_resume_sync(struct hci_dev *h);
 static void hci_clear_wake_reason(struct hci_dev *h) {}
 static void mgmt_suspending(struct hci_dev *h,int state) {}

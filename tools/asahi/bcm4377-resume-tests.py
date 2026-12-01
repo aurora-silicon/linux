@@ -9,7 +9,9 @@ p.add_argument('--old-ref')
 p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'active-fence', 'board',
                                       'thaw-guard', 'xen-thaw-guard', 'wake-unwind',
                                       'endpoint-unwind', 'missed-snapshot-prepare',
-                                      'latch-snapshot-prepare'])
+                                      'latch-snapshot-prepare', 'frozen-poweroff-rollback',
+                                      'skip-poweroff-resume', 'leak-poweroff-guard',
+                                      'block-poweroff-runtime', 'sync-image-restore'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -28,9 +30,11 @@ names = [
     'bcm4377_hci_reset', 'bcm4377_hci_timeout', 'bcm4377_resume_recovery_stop',
     'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_setup_once', 'bcm4377_hci_setup',
     'bcm4377_clamp_acl_mtu', 'bcm4377_hci_post_init', 'bcm4377_hci_unregister_dev',
-    'bcm4377_sleep_finish', 'bcm4377_suspend', 'bcm4377_read_rom_ready', 'bcm4377_prepare_sleep_boot',
+    'bcm4377_sleep_finish', 'bcm4377_recover_power_lost', 'bcm4377_power_lost_work',
+    'bcm4377_suspend', 'bcm4377_poweroff', 'bcm4377_read_rom_ready', 'bcm4377_prepare_sleep_boot',
     'bcm4377_resume_recovery_start', 'bcm4377_resume_common', 'bcm4377_resume',
     'bcm4377_restore', 'bcm4377_thaw', 'bcm4377_complete',
+    'bcm4377_resume_noirq_common', 'bcm4377_resume_noirq', 'bcm4377_restore_noirq',
 ]
 bodies={n:extract(s,n) for n in names};shared=[]
 if a.old_ref:
@@ -53,6 +57,15 @@ mutations={
                              '(pm_hibernation_image_pending() && snapshot_prepare_seen)', 57),
  'latch-snapshot-prepare': ('bcm4377_timeout_blocked', 'pm_hibernation_image_pending()',
                             '(pm_hibernation_image_pending() || snapshot_prepare_seen)', 58),
+ 'frozen-poweroff-rollback': ('bcm4377_resume_common', 'if (bcm4377->powering_off) {',
+                              'if (false) {', 59),
+ 'skip-poweroff-resume': ('bcm4377_recover_power_lost', 'ret = hci_resume_dev(hdev);',
+                          'ret = pci_locked ? 0 : hci_resume_dev(hdev);', 60),
+ 'leak-poweroff-guard': ('bcm4377_restore', 'WRITE_ONCE(bcm4377->thawing, false);', '', 60),
+ 'block-poweroff-runtime': ('bcm4377_resume_common',
+                            '\n\t\t\telse\n\t\t\t\tbcm4377_resume_recovery_start(bcm4377);', '', 62),
+ 'sync-image-restore': ('bcm4377_resume_common', 'if (bcm4377->powering_off) {',
+                        'if (true) {', 61),
 }
 if a.mutation:
  n,old,new,case=mutations[a.mutation];assert old in bodies[n];bodies[n]=bodies[n].replace(old,new,1)
@@ -61,6 +74,8 @@ core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_t
                    'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev')})
 # The fixture models UP as a mask; the core uses a bit index.
 core_bodies={n:v.replace('test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,') for n,v in core_bodies.items()}
+bodies['bcm4377_recover_power_lost'] = bodies['bcm4377_recover_power_lost'].replace(
+    'test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,')
 fixture=(r/'tools/asahi/bcm4377-resume/fixture.h').read_text()
 hw_struct=re.search(r'^struct bcm4377_hw \{.*?^\};',s,re.M|re.S).group()
 hw_enum=re.search(r'^enum bcm4377_chip \{.*?^\};',s,re.M|re.S).group()
@@ -74,7 +89,9 @@ fixture=re.sub(r'^struct bcm4377_hw \{.*?\};',hw_struct,fixture,count=1,flags=re
 hw_macros='\n'+''.join(m.group()+'\n' for name in sorted(set(re.findall(r'\b[A-Z][A-Z0-9_]+\b',hw_table))) for m in [re.search(r'^#define '+name+r'\b.*$',s,re.M)] if m)
 assert 'BAR2_CONTEXT_ADDR_HI' in hw_macros,hw_macros
 rom_macros = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', s, re.M).group()
-                       for name in ('BCM4377_BAR2_BOOTSTAGE', 'BCM4377_BAR2_RTI_STATUS'))
+                       for name in ('BCM4377_BAR2_BOOTSTAGE', 'BCM4377_BAR2_RTI_STATUS',
+                                    'BCM4377_PCIECFG_BAR0_WINDOW1'))
+pm_ops = re.search(r'^static const struct dev_pm_ops bcm4377_ops = \{.*?^\};', s, re.M | re.S).group()
 # Suspend can unwind through the retained resume path.
 resume_decls = ('static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold);\n'
                 'static int bcm4377_thaw(struct device *dev);\n'
@@ -90,7 +107,7 @@ static int send_ptb(struct bcm4377_data *,const struct firmware *);
 #define bcm4378_send_ptb send_ptb
 '''
 code = (rom_macros + '\n' + fixture + hw_enum + hibernation_state + hw_macros
-        + table_callbacks + hw_table + resume_decls + '\n'.join(bodies.values())
+        + table_callbacks + hw_table + resume_decls + '\n'.join(bodies.values()) + pm_ops + '\n'
         + '\n'.join(core_bodies.values()) + extract(core, 'hci_reset_dev_sync')
         + (r / 'tools/asahi/bcm4377-resume/controls.c').read_text())
 (o/'production.c').write_text(code);env=dict(os.environ,TMPDIR=str(o/'tmp'))
@@ -98,7 +115,7 @@ c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-fu
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
-for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(59)):
+for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(63)):
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
 expected=-6 if a.old_ref or a.mutation else 0

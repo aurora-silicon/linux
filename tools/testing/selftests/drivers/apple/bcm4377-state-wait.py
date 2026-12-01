@@ -28,7 +28,7 @@ struct bcm4377_data {
     struct pci_dev *pdev;
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
-    bool needs_reset, own_reset, rom_ready, thawing;
+    bool needs_reset, own_reset, rom_ready, thawing, reset_with_pci_lock;
     unsigned bootstage, rti_status;
     struct bcm4377_reset_work *rebind_work;
     struct ring_state *ring_state;
@@ -37,6 +37,7 @@ struct bcm4377_data {
 };
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots;
+static bool pci_device_locked;
 static int reset_error;
 static void *bcm4377_reset_wq = (void *)1;
 static struct bcm4377_reset_work rebind;
@@ -64,7 +65,22 @@ static void disable_irq(int irq) { assert(irq==1);irq_disables++; }
 static void enable_irq(int irq) { assert(irq==1);irq_enables++; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) { (void)b; }
 /* bcm4377_reset_prepare/done must see own_reset across the driver's own reset. */
-static int pci_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset);pci_resets++;return reset_error; }
+static int reset_function(struct pci_dev *p)
+{
+    assert(p == resetting->pdev && resetting->own_reset);
+    pci_resets++;
+    return reset_error;
+}
+static int pci_reset_function(struct pci_dev *p)
+{
+    assert(!pci_device_locked);
+    return reset_function(p);
+}
+static int pci_reset_function_locked(struct pci_dev *p)
+{
+    assert(pci_device_locked);
+    return reset_function(p);
+}
 static void msleep(unsigned ms) { assert(ms==100); }
 static void pci_set_master(struct pci_dev *p) { assert(p); }
 static int bcm4377_init_cfg(struct bcm4377_data *b) { (void)b;return 0; }
@@ -117,6 +133,9 @@ int main(void)
     assert(!b.rom_ready && !b.needs_reset && !b.own_reset);
     assert(!bcm4377_pci_reset(&b) && pci_resets == 3 && boots == 3);
     assert(irq_disables == 4 && irq_enables == 4);
+    pci_device_locked = b.reset_with_pci_lock = true;
+    assert(!bcm4377_pci_reset(&b) && pci_resets == 4 && boots == 4);
+    assert(irq_disables == 5 && irq_enables == 5);
     return 0;
 }
 '''
