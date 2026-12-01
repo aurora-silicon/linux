@@ -9409,6 +9409,7 @@ kunit_test_suite(apple_dart_fw_suite);
 #endif
 
 #if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+static int apple_dart_v27_cycle_flush(struct apple_dart *d);
 #include "apple-dart-test.c"
 #endif
 

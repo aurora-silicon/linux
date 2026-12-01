@@ -2036,6 +2036,64 @@ static void apple_dart_test_display_keep(struct kunit *test)
 	}
 }
 
+static int apple_dart_test_v27_cycle_flush_timeout(struct apple_dart *d)
+{
+	return -ETIMEDOUT;
+}
+
+static void apple_dart_test_v27_cycle_errors(struct kunit *test)
+{
+	struct apple_dart_v27_cycle *cycle = NULL;
+	struct apple_dart *dart;
+	struct device *owner;
+
+	owner = kunit_device_register(test, "apple-dart-v27-cycle-owner");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, owner);
+
+	dart = apple_dart_test_keep_dart(test, "apple-dart-v27-cycle-test");
+	dart->dev->driver = &apple_dart_driver.driver;
+	dart->version = 0x0200;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+
+	/* Failed dark-mode entry must abort before gating commands. */
+	dart->display_writers = 1;
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_off(dart->dev, owner, &cycle), -EBUSY);
+	KUNIT_EXPECT_NULL(test, cycle);
+	KUNIT_EXPECT_FALSE(test, dart->display_dark);
+	KUNIT_EXPECT_FALSE(test, dart->commands_gated);
+	dart->display_writers = 0;
+
+	/*
+	 * Idle-check rollback whose TLB flush times out must leave the DART
+	 * dark, gated, and marked stale rather than live with a dirty TLB.
+	 */
+	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
+				   apple_dart_test_v27_cycle_flush_timeout);
+	writel(0, dart->regs + DART_PARAMS2);
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_off(dart->dev, owner, &cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, cycle);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+
+	/*
+	 * Same invariant on cycle_on(): if the post-lit TLB flush fails, the
+	 * DART returns to dark and gated with display_tlb_stale set.
+	 */
+	dart->display_dark = false;
+	dart->commands_gated = false;
+	dart->display_tlb_stale = false;
+	writel(FIELD_PREP(DART_T8110_PARAMS2_READ_PORTS, 1), dart->regs + DART_PARAMS2);
+	KUNIT_ASSERT_EQ(test, apple_dart_v27_cycle_off(dart->dev, owner, &cycle), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cycle);
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+	dart->dev->driver = NULL;
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
@@ -2057,6 +2115,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_four_level_live_import),
 	KUNIT_CASE(apple_dart_test_four_level_no_tree),
 	KUNIT_CASE(apple_dart_test_display_keep),
+	KUNIT_CASE(apple_dart_test_v27_cycle_errors),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),
 	KUNIT_CASE(apple_dart_test_gated_commands),
 	KUNIT_CASE(apple_dart_test_resume_commands_failure),
