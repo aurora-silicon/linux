@@ -511,6 +511,7 @@ struct sio_data {
 	bool asleep;
 	bool sleeping;
 	bool rpm_stopped;
+	bool rtk_unavailable;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
@@ -584,6 +585,8 @@ static int g_tx_freed;
 static int g_completed_callbacks;
 static enum dmaengine_tx_result g_last_tx_result;
 static u32 g_last_tx_residue;
+static bool g_fail_sleep_stop;
+static bool g_fail_sleep_return;
 static bool g_fail_resume;
 static bool g_unregistered;
 static bool g_rpm_barrier;
@@ -735,6 +738,8 @@ static int apple_rtkit_sleep_stop(void *rtk, void *cpu_ctrl)
 		g_sleep_stop_ch = NULL;
 		hook(ch);
 	}
+	if (g_fail_sleep_stop)
+		return -ETIME;
 	return 0;
 }
 
@@ -742,6 +747,8 @@ static int apple_rtkit_sleep_return(void *rtk, void *cpu_ctrl)
 {
 	(void)rtk;
 	(void)cpu_ctrl;
+	if (g_fail_sleep_return)
+		return -EAGAIN;
 	return 0;
 }
 
@@ -920,6 +927,8 @@ static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_da
 	g_completed_callbacks = 0;
 	g_last_tx_result = DMA_TRANS_NOERROR;
 	g_last_tx_residue = 0;
+	g_fail_sleep_stop = false;
+	g_fail_sleep_return = false;
 	g_fail_resume = false;
 	g_unregistered = false;
 	g_rpm_barrier = false;
@@ -1290,7 +1299,116 @@ int main(void)
 		assert(g_kills_at_mailbox_off < ch->vc.task.kills);
 		assert(!ch->vc.task.scheduled);
 	}
-	printf("all 8 SIO runtime PM issue lifecycle scenarios passed\n");
+
+	/*
+	 * 9. Runtime stop + sleep_return double-failure closes admission even
+	 *    though runtime PM returns the device to RPM_ACTIVE, until a
+	 *    confirmed RTKit restart succeeds.
+	 */
+	reset_env(&sio, &dev, &hw);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	g_fail_sleep_stop = true;
+	g_fail_sleep_return = true;
+	run_autosuspend(&dev);
+	assert(dev.rpm_status == RPM_ACTIVE);
+	assert(!sio.rpm_stopped);
+	assert(sio.rtk_unavailable);
+
+	submit_cyclic_len(ch, 11, 0x2000);
+	sio_issue_pending(&ch->vc.chan);
+	flush_work(&ch->issue_wq);
+	assert(g_issue_calls == 0);
+	assert(!ch->current_tx);
+	assert(!ch->tx_rpm_held);
+	assert(dev.usage_count == 0);
+	assert(!sio_chan_busy(ch));
+	assert(list_empty(&ch->vc.desc_issued));
+	{
+		struct dma_tx_state txstate = { 0 };
+
+		assert(sio_tx_status(&ch->vc.chan, 11, &txstate) == DMA_ERROR);
+		assert(txstate.residue == 0x2000);
+	}
+	sio_synchronize(&ch->vc.chan);
+	assert(g_completed_callbacks == 1);
+	assert(g_last_tx_result == DMA_TRANS_ABORTED);
+	assert(g_last_tx_residue == 0x2000);
+	assert(g_tx_freed == 1);
+
+	/* Config and idle setup also reject while unavailable. */
+	assert(sio_device_config(&ch->vc.chan, &cfg) == -EIO);
+	assert(dev.usage_count == 0);
+	assert(sio_set_idle(ch, &idle) == -EIO);
+	assert(dev.usage_count == 0);
+	assert(g_tx_freed == 2);
+
+	/* A failed RTKit restart keeps admission closed. */
+	g_fail_resume = true;
+	assert(sio_resume(&dev) == -ETIMEDOUT);
+	assert(sio.rtk_unavailable);
+	submit_cyclic_len(ch, 12, 0x2000);
+	sio_issue_pending(&ch->vc.chan);
+	flush_work(&ch->issue_wq);
+	assert(g_issue_calls == 0);
+	assert(!ch->current_tx);
+	sio_synchronize(&ch->vc.chan);
+	assert(g_completed_callbacks == 2);
+	assert(g_tx_freed == 3);
+
+	/* Confirmed RTKit restart reopens admission. */
+	g_fail_sleep_stop = false;
+	g_fail_sleep_return = false;
+	g_fail_resume = false;
+	assert(sio_resume(&dev) == 0);
+	assert(!sio.rtk_unavailable);
+	assert(!sio.rpm_stopped);
+	assert(g_reset_calls == 2);
+	assert(g_resume_calls == 2);
+
+	struct sio_tx *tx13 = submit_cyclic_len(ch, 13, 0x3000);
+
+	sio_issue_pending(&ch->vc.chan);
+	assert(ch->current_tx == tx13);
+	assert(g_issue_calls == 1);
+	assert(dev.usage_count == 1);
+	sio_handle_issue_ack(ch, (void *)(uintptr_t)13, true);
+	sio_terminate_all(&ch->vc.chan);
+	complete(&tx13->done);
+	sio_synchronize(&ch->vc.chan);
+	sio_handle_issue_ack(ch, (void *)(uintptr_t)13, true);
+	assert(dev.usage_count == 0);
+	assert(g_tx_freed == 4);
+
+	/* 9b. Concurrent issue during double-failing sleep_stop is aborted by issue_wq. */
+	reset_env(&sio, &dev, &hw);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	dev.autosuspend_pending = false;
+	dev.rpm_status = RPM_SUSPENDING;
+	g_fail_sleep_stop = true;
+	g_fail_sleep_return = true;
+	g_sleep_stop_ch = ch;
+	g_sleep_stop_hook = mid_suspend_issue_hook;
+	assert(sio_suspend(&dev) == -ETIME);
+	dev.rpm_status = RPM_ACTIVE;
+	assert(sio.rtk_unavailable);
+	assert(ch->issue_wq.pending);
+	flush_work(&ch->issue_wq);
+	assert(g_issue_calls == 0);
+	assert(!ch->current_tx);
+	assert(!ch->tx_rpm_held);
+	assert(dev.usage_count == 0);
+	assert(list_empty(&ch->vc.desc_issued));
+	{
+		struct dma_tx_state txstate = { 0 };
+
+		assert(sio_tx_status(&ch->vc.chan, 20, &txstate) == DMA_ERROR);
+		assert(txstate.residue == 0x2000);
+	}
+	sio_synchronize(&ch->vc.chan);
+	assert(g_completed_callbacks == 1);
+	assert(g_tx_freed == 1);
+
+	printf("all 9 SIO runtime PM issue lifecycle scenarios passed\n");
 #else
 	printf("all 6 SIO runtime PM issue lifecycle scenarios passed\n");
 #endif

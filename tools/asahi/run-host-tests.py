@@ -257,7 +257,8 @@ ASAHI_TESTS = {
                                      'late-issue-rearms-tasklet',
                                      'clear-errors-on-start',
                                      'skip-remove-mailbox-off',
-                                     'skip-remove-shutdown'), out())
+                                     'skip-remove-shutdown',
+                                     'admit-after-suspend-double-fail'), out())
         + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
     # A DCP whose firmware runs through the sleep holds its DP PHYs' domains.
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]

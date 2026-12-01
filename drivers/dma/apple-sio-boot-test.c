@@ -309,6 +309,74 @@ static void sio_issue_pending_after_autosuspend_test(struct kunit *test)
 	INIT_LIST_HEAD(&chan->retired);
 }
 
+/*
+ * When SIO is marked unavailable (e.g. after runtime suspend stop and immediate
+ * return both fail) while runtime PM remains RPM_ACTIVE, new cyclic prep is
+ * refused and already-submitted descriptors are aborted rather than issued.
+ */
+static void sio_rtk_unavailable_rejects_issue_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-unavail-test");
+	struct sio_data *sio;
+	struct sio_chan *chan;
+	struct sio_tx *tx;
+	struct dma_tx_state txstate = { 0 };
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, struct_size(sio, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	tx = kunit_kzalloc(test, sizeof(*tx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tx);
+
+	sio->dev = dev;
+	sio->nchannels = 1;
+	WRITE_ONCE(sio->rtk_unavailable, true);
+	INIT_LIST_HEAD(&sio->dma.channels);
+
+	chan = &sio->channels[0];
+	chan->host = sio;
+	chan->no = 0;
+	chan->configured = true;
+	chan->vc.desc_free = sio_test_noop_desc_free;
+	tx->vd.tx.chan = &chan->vc.chan;
+	tx->vd.tx.cookie = DMA_MIN_COOKIE;
+	tx->period_len = 0x1000;
+	tx->nperiods = 2;
+	chan->vc.chan.cookie = DMA_MIN_COOKIE;
+	INIT_WORK(&chan->issue_wq, sio_issue_work);
+	INIT_WORK(&chan->terminate_wq, sio_terminate_work);
+	INIT_LIST_HEAD(&chan->retired);
+	INIT_LIST_HEAD(&chan->dead);
+	init_waitqueue_head(&chan->drained);
+	mutex_init(&chan->sync_lock);
+	init_waitqueue_head(&chan->sync_wait);
+	vchan_init(&chan->vc, &sio->dma);
+
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sio_test_pm_runtime_disable, dev),
+			0);
+
+	KUNIT_EXPECT_NULL(test, sio_prep_dma_cyclic(&chan->vc.chan, 0x10000, 0x2000,
+						    0x1000, DMA_MEM_TO_DEV, 0));
+	list_add_tail(&tx->vd.node, &chan->vc.desc_submitted);
+	sio_issue_pending(&chan->vc.chan);
+	flush_work(&chan->issue_wq);
+
+	KUNIT_EXPECT_NULL(test, chan->current_tx);
+	KUNIT_EXPECT_FALSE(test, chan->tx_rpm_held);
+	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
+	KUNIT_EXPECT_TRUE(test, list_empty(&chan->vc.desc_issued));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, sio_tx_status(&chan->vc.chan, DMA_MIN_COOKIE, &txstate),
+			DMA_ERROR);
+	KUNIT_EXPECT_EQ(test, txstate.residue, 0x2000U);
+
+	sio_synchronize(&chan->vc.chan);
+	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
+}
+
 static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_order_test),
 	KUNIT_CASE(sio_boot_optional_tables_test),
@@ -317,6 +385,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_dma_arrays_test),
 	KUNIT_CASE(sio_sleep_busy_test),
 	KUNIT_CASE(sio_issue_pending_after_autosuspend_test),
+	KUNIT_CASE(sio_rtk_unavailable_rejects_issue_test),
 	{}
 };
 

@@ -79,8 +79,21 @@ FUNCTIONS = [
 
 MUTATIONS = {
     "publish-while-suspended": (
-        "return !READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep);",
+        "return !READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep) &&\n"
+        "\t       !READ_ONCE(sio->rtk_unavailable);",
         "(void)sio;\n\treturn true;",
+    ),
+    "admit-after-suspend-double-fail": (
+        "\t\tif (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {\n"
+        "\t\t\tdev_err(dev, \"firmware did not come back\\n\");\n"
+        "\t\t\t/*\n"
+        "\t\t\t * Runtime PM returns dev to RPM_ACTIVE on suspend error:\n"
+        "\t\t\t * keep admission closed until RTKit restarts cleanly.\n"
+        "\t\t\t */\n"
+        "\t\t\tWRITE_ONCE(sio->rtk_unavailable, true);\n"
+        "\t\t}",
+        "\t\tif (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
+        "\t\t\tdev_err(dev, \"firmware did not come back\\n\");",
     ),
     "skip-rpm-get": (
         "ret = pm_runtime_get_if_active(sio->dev);",

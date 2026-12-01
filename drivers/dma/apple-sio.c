@@ -236,6 +236,8 @@ struct sio_data {
 	bool asleep;
 	/* The firmware is stopped while runtime-suspended. */
 	bool rpm_stopped;
+	/* Runtime/sleep stop and immediate return both failed; closed until restart. */
+	bool rtk_unavailable;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
@@ -1014,6 +1016,7 @@ static struct dma_async_tx_descriptor *sio_prep_dma_cyclic(
 	struct sio_tx *siotx;
 
 	if (READ_ONCE(siochan->host->removing) ||
+	    READ_ONCE(siochan->host->rtk_unavailable) ||
 	    siochan->host->tables_mismatch ||
 	    direction != sio_chan_direction(siochan->no))
 		return NULL;
@@ -1294,7 +1297,8 @@ static void sio_ring_issue_ack_locked(struct sio_chan *siochan, bool ok)
 
 static bool sio_firmware_active(const struct sio_data *sio)
 {
-	return !READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep);
+	return !READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep) &&
+	       !READ_ONCE(sio->rtk_unavailable);
 }
 
 static bool sio_chan_tx_busy_locked(const struct sio_chan *siochan)
@@ -1309,13 +1313,14 @@ static int sio_try_get_tx_pm_locked(struct sio_chan *siochan)
 	int ret;
 
 	if (siochan->tx_rpm_held)
-		return sio_firmware_active(sio) ? 1 : 0;
+		return sio_firmware_active(sio) ? 1 :
+		       (READ_ONCE(sio->rtk_unavailable) ? -EIO : 0);
 
 	ret = pm_runtime_get_if_active(sio->dev);
 	if (ret > 0) {
 		if (!sio_firmware_active(sio)) {
 			pm_runtime_put_noidle(sio->dev);
-			return 0;
+			return READ_ONCE(sio->rtk_unavailable) ? -EIO : 0;
 		}
 		siochan->tx_rpm_held = true;
 		return 1;
@@ -1492,7 +1497,8 @@ static void sio_issue_work(struct work_struct *wq)
 		sio_update_current_tx_locked(siochan);
 	} else {
 		if (!siochan->current_tx &&
-		    (READ_ONCE(sio->removing) || READ_ONCE(sio->asleep)))
+		    (READ_ONCE(sio->removing) || READ_ONCE(sio->asleep) ||
+		     READ_ONCE(sio->rtk_unavailable)))
 			sio_abort_issued_locked(siochan);
 		put_extra = true;
 	}
@@ -2121,7 +2127,8 @@ static int sio_set_idle(struct sio_chan *siochan, const struct apple_sio_idle *c
 	}
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
-	ret = siochan->idle ? -EBUSY : 0;
+	ret = READ_ONCE(siochan->host->rtk_unavailable) ? -EIO :
+	      (siochan->idle ? -EBUSY : 0);
 	if (!ret && !siochan->ring)
 		ret = sio_ring_enter_locked(siochan);
 	if (ret) {
@@ -2542,6 +2549,11 @@ static int sio_device_config(struct dma_chan *chan,
 	if (ret < 0)
 		return ret;
 
+	if (READ_ONCE(sio->rtk_unavailable)) {
+		ret = -EIO;
+		goto out_rpm_put;
+	}
+
 	sio_write_config(sio->hw, cfg_shmem, &cfg);
 	dma_wmb();
 
@@ -2558,6 +2570,7 @@ static int sio_device_config(struct dma_chan *chan,
 		siochan->cfg = cfg;
 	}
 
+out_rpm_put:
 	pm_runtime_mark_last_busy(sio->dev);
 	pm_runtime_put_autosuspend(sio->dev);
 
@@ -3162,8 +3175,14 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for runtime suspend: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))
+		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
 			dev_err(dev, "firmware did not come back\n");
+			/*
+			 * Runtime PM returns dev to RPM_ACTIVE on suspend error:
+			 * keep admission closed until RTKit restarts cleanly.
+			 */
+			WRITE_ONCE(sio->rtk_unavailable, true);
+		}
 		return ret;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
@@ -3176,7 +3195,7 @@ static __maybe_unused int sio_resume(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
 
-	if (!READ_ONCE(sio->rpm_stopped))
+	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->rtk_unavailable))
 		return 0;
 
 	/*
@@ -3200,6 +3219,7 @@ static __maybe_unused int sio_resume(struct device *dev)
 	/* Restarted from reset: no late reply comes for a timed-out call. */
 	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
 
 	return 0;
 }
@@ -3262,8 +3282,10 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for sleep: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))
+		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
 			dev_err(dev, "firmware did not come back\n");
+			WRITE_ONCE(sio->rtk_unavailable, true);
+		}
 		return ret;
 	}
 	WRITE_ONCE(sio->asleep, true);
@@ -3313,6 +3335,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 		}
 		sio_release_stale(sio);
 		WRITE_ONCE(sio->asleep, false);
+		WRITE_ONCE(sio->rtk_unavailable, false);
 		dev_info(dev, "sleep refused: firmware back after a reset\n");
 		return 0;
 	}
@@ -3326,6 +3349,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 		return 0;
 	}
 	WRITE_ONCE(sio->asleep, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
 	/* T6050: one line per wake: the start reply's line is the probe's alone. */
 	if (t6050)
 		dev_info(dev, "SIO: restarted after the sleep, firmware up, protocol v%u, CPU control 0x%x\n",
