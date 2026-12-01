@@ -294,6 +294,11 @@ struct drm_display_mode {
     int hdisplay, hsync_start, hsync_end, htotal, width_mm, height_mm;
 };
 static void drm_mode_set_name(struct drm_display_mode *mode) { (void)mode; }
+/* As the DRM core: the nominal rate rounded to the nearest Hz. */
+static int __attribute__((unused)) drm_mode_vrefresh(const struct drm_display_mode *m) {
+    unsigned int pixels = (unsigned int)m->htotal * (unsigned int)m->vtotal;
+    return m->clock <= 0 || !pixels ? 0 : (int)(((uint64_t)m->clock * 1000 + pixels / 2) / pixels);
+}
 #define DCP_NOTCH_HOST
 ''' + (base / 'dcp-notch.h').read_text().replace('static inline ', 'static inline __attribute__((unused)) ')
 
@@ -1019,6 +1024,10 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 /* Nor firmware 27, which the catalogue helpers name for its externals' parse flags. */
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
+#endif
+/* Nor 13.5, which takes the zero VRR range fallback for its internal panel. */
+#ifndef DCP_FIRMWARE_V_13_5
+#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 6)
 #endif
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
