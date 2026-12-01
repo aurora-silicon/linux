@@ -4,9 +4,8 @@
 //!
 //! A userspace submission retains all commands, mappings and inputs through its final fence.
 //! Each command is encoded into a retained unit, then published to the classic engine queues.
-//! Renders queue behind in-flight renders (up to [`params::render_flights`] passes) on the one
-//! firmware TA/FS queue pair, whose TA ring and FS ring each run their works one at a time, in
-//! ring order. Compute commands queue behind in-flight compute commands (up to
+//! A render is published only with nothing else in flight, and nothing is published behind
+//! it. Compute commands queue behind in-flight compute commands (up to
 //! [`params::compute_flights`]), each in its own unit of UMA slot 1: the firmware runs its
 //! compute queue in publication order, each command to its Finalize, so publication order is
 //! execution order. A unit is reused only after a later publication fully retired (it
@@ -213,27 +212,16 @@ struct RenderBarrierPlan {
 
 /// Computes TA/FS hardware ring barriers for a render command from its flags, prior render
 /// FS stamp, resolved render waits (`fs_wait_render`, `ta_wait_fs`), resolved `[ta, fs]`
-/// per-pipe compute wait stamps, whether the immediately preceding in-flight render belongs
-/// to a different VM (`cross_vm_prev`), and whether this render or any producer it can follow
-/// carries InitBM (`initbm`).
+/// per-pipe compute wait stamps, and whether the immediately preceding in-flight render belongs
+/// to a different VM (`cross_vm_prev`).
 ///
-/// Every render's TA work goes on the one firmware TA ring and its FS work on the one FS ring,
-/// and each ring runs its works one at a time, in ring order: TA(N) starts after TA(N-1) has
-/// ended, and FS(N) after FS(N-1) has finalized, which is the stamp an FS->FS barrier waits
-/// for. Behind a render of the same VM with no InitBM on either side, that order already holds
-/// what the TA(N-1)->TA(N) `prev_barrier` and an FS->FS `fs_dep` would wait for: a same-VM
-/// predecessor shares this render's parameter buffer and UMA slot only through the TA ring's
-/// order, and every render this one names is ahead of it on the FS ring. macOS posts neither
-/// barrier. `ta_fs_wait` stays in every case: the vertex half of a render may read what an
-/// earlier fragment half wrote, or tile into attachments an earlier render still owns, and the
-/// TA ring alone does not order TA(N) after an earlier FS.
-///
-/// Behind another VM's render, or with InitBM involved, TA(N) waits on TA(N-1)
-/// (`ta_prev_wait`, matching G15's `prev_barrier`) whenever `ta_fs_wait` does not already
-/// wait on `prev_fs` (which dominates `prev_ta` via `own_barrier`), and FS(N) waits on the FS
-/// stamp it names. `cross_vm_prev` forces `fs_render_wait = Some(prev_fs)` (whenever
-/// `ta_fs_wait != Some(prev_fs)`) so cross-VM TA overlaps the previous VM's FS without ever
-/// overlapping two VMs' FS/PB teardowns.
+/// Same-VM pipelined renders share one parameter-buffer / UMA slot, and cross-VM pipelined
+/// renders use distinct UMA slots (`RENDER_UMA_SLOT + slot`) on the shared TA/FS pipes: TA(N)
+/// always waits on TA(N-1) (`ta_prev_wait`, matching G15's `prev_barrier`) whenever
+/// `ta_fs_wait` does not already wait on `prev_fs` (which dominates `prev_ta` via
+/// `own_barrier`). Same-VM independent FS passes omit `fs_dep`, while `cross_vm_prev` forces
+/// `fs_render_wait = Some(prev_fs)` (whenever `ta_fs_wait != Some(prev_fs)`) so cross-VM TA
+/// overlaps the previous VM's FS without ever overlapping two VMs' FS/PB teardowns.
 #[expect(
     clippy::too_many_arguments,
     reason = "Pure barrier-plan helper mirrors the exact render barrier inputs."
@@ -247,7 +235,6 @@ fn plan_render_barriers(
     ta_wait_fs: Option<u32>,
     compute_waits: [[Option<u32>; sizes::COMPUTE_PIPES]; 2],
     cross_vm_prev: bool,
-    initbm: bool,
 ) -> RenderBarrierPlan {
     let staged =
         flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES != 0;
@@ -276,15 +263,13 @@ fn plan_render_barriers(
     } else {
         None
     };
-    let ring_ordered = !cross_vm_prev && !initbm;
-    let ta_prev_wait = class_behind && !ring_ordered && ta_fs_wait != Some(prev_fs);
+    let ta_prev_wait = class_behind && ta_fs_wait != Some(prev_fs);
     let effective_fs_wait = if cross_vm_prev && class_behind {
         Some(prev_fs)
     } else {
         fs_wait_render
     };
     let fs_render_wait = if class_behind
-        && !ring_ordered
         && (early || (cross_vm_prev && ta_fs_wait != Some(prev_fs)))
         && effective_fs_wait != ta_fs_wait
     {
@@ -3859,6 +3844,19 @@ impl Firmware {
         } else {
             cmd.cmd.flags
         };
+        let plan = plan_render_barriers(
+            plan_flags,
+            has_prior_render,
+            params::early_tiling(),
+            prev_fs,
+            fs_wait_render.map(|w| w.stamp),
+            ta_wait_fs.map(|w| w.stamp),
+            [
+                ta_wait_compute.map(|w| w.map(|t| t.stamp)),
+                fs_wait_compute.map(|w| w.map(|t| t.stamp)),
+            ],
+            cross_vm_prev,
+        );
         // Claim performs only a qualified per-use scrub, never allocator/list reset.
         self.slots
             .claim_pass_in(resources, k, Some(job.vm.id), geometry.tilemap_bytes)?;
@@ -4013,30 +4011,11 @@ impl Firmware {
             || fs_wait_render.is_some_and(|w| w.initbm)
             || ta_wait_fs.is_some_and(|w| w.initbm);
         let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);
-        // The plan is made once every InitBM producer and this render's own InitBM are known:
-        // behind a same-VM render with no InitBM involved, the TA and FS rings' own order holds
-        // TA(N) behind TA(N-1) and FS(N) behind every earlier FS, so neither the TA(N-1)->TA(N)
-        // `prev_barrier` nor an FS->FS `fs_dep` is posted (see `plan_render_barriers`).
-        let plan = plan_render_barriers(
-            plan_flags,
-            has_prior_render,
-            params::early_tiling(),
-            prev_fs,
-            fs_wait_render.map(|w| w.stamp),
-            ta_wait_fs.map(|w| w.stamp),
-            [
-                ta_wait_compute.map(|w| w.map(|t| t.stamp)),
-                fs_wait_compute.map(|w| w.map(|t| t.stamp)),
-            ],
-            cross_vm_prev,
-            producer_initbm,
-        );
-        // Post the TA(N-1)->TA(N) `prev_barrier` (matching G15) when the plan asks for it:
-        // behind another VM's render or with InitBM involved, whenever `plan.ta_fs_wait` does
-        // not already serialize behind `prev_fs`. Emit `ta_fs_barrier` only when
-        // `plan.ta_fs_wait` names an in-flight FS stamp, and `fs_dep` when
-        // `plan.fs_render_wait` names an in-flight FS dependency (or cross-VM `prev_fs`) not
-        // already dominated by TA.
+        // Pipelined renders share TA/FS pipes across same-VM and cross-VM flights, so keep
+        // the TA(N-1)->TA(N) `prev_barrier` (matching G15) whenever `plan.ta_fs_wait` does not
+        // already serialize behind `prev_fs`. Emit `ta_fs_barrier` only when `plan.ta_fs_wait`
+        // names an in-flight FS stamp, and `fs_dep` when `plan.fs_render_wait` names an
+        // in-flight FS dependency (or cross-VM `prev_fs`) not already dominated by TA.
         if plan.ta_prev_wait {
             let prev = encode::barrier(
                 r.fw_stamp[0].va,
