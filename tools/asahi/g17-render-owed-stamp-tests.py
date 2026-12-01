@@ -180,6 +180,7 @@ def fixture():
             'pub(in crate::g17) fn defer_render_timeout(',
             'pub(in crate::g17) fn render_timeout_heads(',
             'pub(in crate::g17) fn render_timeout_decision(',
+            'pub(in crate::g17) fn forfeit_blocker(',
         ]
     )
     defer_timeout_fn = item(backend_src, '    fn defer_timeout(')
@@ -242,7 +243,7 @@ mod g17 {
 ''' + timeout_src + r'''
     }
     pub(crate) mod recovery {
-        pub(crate) fn note_retired() {}
+        pub(crate) fn note_retired(_: u64) {}
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Class { Spared, Guilty }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +403,8 @@ impl Packet {
     fn engine(&self) -> Engine { Engine::Render }
     fn check_firmware_producers(&self) -> Result { Ok(()) }
     fn within_allowance(&self, _: u64) -> bool { self.allowance.get() }
+    fn note_first_excuse(&self, _: u64) {}
+    fn first_excuse(&self) -> u64 { 0 }
     fn reset_publication_for_replay(&self) {}
 }
 
@@ -634,6 +637,7 @@ impl RenderRegistry {
 pub struct ComputeQueueStub { head: Option<g17::timeout::Head> }
 impl ComputeQueueStub {
     fn timeout_head(&self) -> Option<g17::timeout::Head> { self.head }
+    fn forfeit_head(&self, _: g17::timeout::Head) -> bool { false }
 }
 pub struct ComputeEntry { queue: Option<Box<ComputeQueueStub>> }
 pub struct Queues {
