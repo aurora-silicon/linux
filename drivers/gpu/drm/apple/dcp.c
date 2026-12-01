@@ -770,6 +770,23 @@ bool dcp_t6041_ext_enabled(void)
 	return t6041_dcpext;
 }
 
+static bool t6041_ext_idle = true;
+module_param(t6041_ext_idle, bool, 0444);
+MODULE_PARM_DESC(t6041_ext_idle,
+		 "T6041: power off idle firmware-27 external display processors (default 1)");
+
+static struct apple_dcp *dcp_t6041_host;
+static bool dcp_t6041_down;
+static struct dcp_t6041_chain *dcp_t6040_ext_chain(struct apple_dcp *host,
+						   struct apple_dcp *dcp);
+static int dcp_t6041_word_try(struct device *dev, struct dcp_t6041_power *pwr,
+			      struct dcp_t6041_chain *chain);
+static bool dcp_t6040_word_up(void __iomem *w);
+static bool dcp_t6040_fixed_hdmi(struct apple_dcp *dcp);
+static void dcp_t6041_ext_idle_init(struct apple_dcp *dcp);
+static void dcp_t6041_ext_idle_kick_all(void);
+static void dcp_t6041_ext_idle_close_all(void);
+
 #include "iomfb_v26_6_swap.h"
 #include "dcp-peer-v26_6.inc"
 /* The firmware 27 pair shares dcp_peer_lock and dcp_peer_forget() above. */
@@ -8168,9 +8185,12 @@ session_ready:
 	schedule_work(&dcp->dimensions_wq);
 	dcp_enable_typec_work(dcp);
 	av_audiosrv_reports_restart(dcp);
+	dcp_t6041_ext_idle_init(dcp);
 	dcp_ext_idle_open(dcp);
 	if (dcp_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
+	if (dcp == READ_ONCE(dcp_t6041_host))
+		dcp_t6041_ext_idle_kick_all();
 	return 0;
 
 err_piodma:
@@ -8557,10 +8577,13 @@ static int dcp_native_routes_error(struct apple_dcp *dcp, int err)
 
 static void dcp_desktop_phy_off(void *data)
 {
-	struct phy *phy = data;
+	struct apple_dcp *dcp = data;
 
-	phy_power_off(phy);
-	phy_exit(phy);
+	if (!dcp->fixed_phy || dcp->t6040_fixed_phy_off)
+		return;
+	phy_power_off(dcp->fixed_phy);
+	phy_exit(dcp->fixed_phy);
+	dcp->t6040_fixed_phy_off = true;
 }
 
 /*
@@ -8586,7 +8609,7 @@ static int dcp_desktop_probe_routes(struct apple_dcp *dcp)
 		phy_exit(dcp->phy);
 		return dev_err_probe(dev, ret, "Failed to power on dp-phy\n");
 	}
-	ret = devm_add_action_or_reset(dev, dcp_desktop_phy_off, dcp->phy);
+	ret = devm_add_action_or_reset(dev, dcp_desktop_phy_off, dcp);
 	if (ret)
 		return ret;
 	msleep(25);
@@ -8636,9 +8659,7 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp);
 /* A DCP node with apple,sleep-host-stop: the SoC's sleep needs the display stopped from here. */
 static bool dcp_sleep_host_stop;
 static bool dcp_sleep_host_stop_missing;
-static struct apple_dcp *dcp_t6041_host;
-/* Set by the host-driven T6041 stop once every DCP is down; see dcp_t6041_s2r_step(). */
-static bool dcp_t6041_down;
+/* T6041: dcp_t6041_host and dcp_t6041_down are declared above. */
 static bool dcp_t6041_words;
 /* Set while the internal T6041 DCP firmware / main_chain power words are down. */
 static bool dcp_t6041_internal_down;
@@ -8650,6 +8671,7 @@ static void dcp_t6041_host_release(void *data)
 	struct apple_dcp *dcp = data;
 
 	if (READ_ONCE(dcp_t6041_host) == dcp) {
+		dcp_t6041_ext_idle_close_all();
 		WRITE_ONCE(dcp_sleep_host_stop, false);
 		WRITE_ONCE(dcp_t6041_host, NULL);
 		WRITE_ONCE(dcp_t6041_down, false);
@@ -12445,8 +12467,201 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 	return 0;
 }
 
+static void dcp_t6041_ext_idle_init(struct apple_dcp *dcp)
+{
+	struct apple_dcp *host;
+
+	if (!t6041_ext_idle || !dcp || !dcp->hw.external_processor ||
+	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->dev || !dcp->dev->of_node ||
+	    !of_device_is_compatible(dcp->dev->of_node, "apple,t6041-dcpext"))
+		return;
+	host = READ_ONCE(dcp_t6041_host);
+	if (host && dcp_t6040_ext_chain(host, dcp))
+		WRITE_ONCE(dcp->t6041_ext_idle_ok, true);
+}
+
+static bool dcp_t6041_ext_idle_capable(struct apple_dcp *dcp)
+{
+	return t6041_ext_idle && dcp && READ_ONCE(dcp->t6041_ext_idle_ok);
+}
+
+static int dcp_t6041_ext_idle_kick_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (!dcp || !dcp->ext_idle_initialized ||
+	    IS_ERR_OR_NULL(dcp->rtk) || !apple_rtkit_is_running(dcp->rtk))
+		return 0;
+	dcp_t6041_ext_idle_init(dcp);
+	if (!dcp_t6041_ext_idle_capable(dcp))
+		return 0;
+	if (READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_ON && !dcp->ext_idle_armed) {
+		dcp_ext_idle_open(dcp);
+		dcp_ext_idle_kick(dcp);
+	}
+	return 0;
+}
+
+static void dcp_t6041_ext_idle_kick_all(void)
+{
+	int ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+					 dcp_t6041_ext_idle_kick_one);
+
+	if (ret)
+		pr_debug("apple-dcp: T6041 ext idle kick iteration returned %d\n", ret);
+}
+
+static int dcp_t6041_ext_idle_close_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (!dcp || !dcp->ext_idle_initialized || !dcp_t6041_ext_idle_capable(dcp))
+		return 0;
+	dcp_ext_idle_close(dcp, true);
+	WRITE_ONCE(dcp->t6041_ext_idle_ok, false);
+	return 0;
+}
+
+static void dcp_t6041_ext_idle_close_all(void)
+{
+	int ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+					 dcp_t6041_ext_idle_close_one);
+
+	if (ret)
+		pr_debug("apple-dcp: T6041 ext idle close iteration returned %d\n", ret);
+}
+
+static int dcp_t6041_ext_idle_domains_off(struct apple_dcp *dcp)
+{
+	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
+	struct dcp_t6041_chain *chain;
+	int ret;
+
+	if (!host)
+		return -ENODEV;
+	chain = dcp_t6040_ext_chain(host, dcp);
+	if (!chain)
+		return -ENODEV;
+
+	if (dcp->s2r_disp_dart) {
+		ret = apple_dart_display_streams(dcp->s2r_disp_dart,
+						 DCP_S2R_DISP_STREAMS,
+						 false, true);
+		if (ret)
+			return ret;
+	}
+	ret = dcp_t6041_word_try(host->dev, &host->t6041_power, chain);
+	if (ret)
+		return ret;
+	dcp->ext_idle_domains_off = true;
+	dcp_pmc_set(dcp, host->t6041_power.pmc_dcp, false);
+
+	/*
+	 * Power off fixed HDMI DP PHY (e.g., ATC3) only after ext0 firmware
+	 * and its display domains are completely off; keep +5V/converter rails
+	 * up so hdmi_hpd_irq still detects hotplug. The fixed crossbar is
+	 * deselected after ext_idle_lock drops under dcp_typec_fabric_lock.
+	 */
+	if (dcp_t6040_fixed_hdmi(dcp) && !dcp->t6040_fixed_phy_off) {
+		phy_power_off(dcp->fixed_phy);
+		phy_exit(dcp->fixed_phy);
+		dcp->t6040_fixed_phy_off = true;
+	}
+	return 0;
+}
+
+static int dcp_t6041_ext_idle_wake_start(struct apple_dcp *dcp)
+{
+	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
+	struct dcp_t6041_chain *chain;
+	unsigned int i;
+	u32 cur, to = 0;
+	int ret;
+
+	if (!host)
+		return -ENODEV;
+	chain = dcp_t6040_ext_chain(host, dcp);
+	if (!chain)
+		return -ENODEV;
+
+	if (!dcp_t6040_word_up(chain->domains[0]))
+		to |= BIT(0);
+	writel(0, chain->pg_a);
+	writel(1, chain->pg_b);
+	if (!dcp_t6040_word_up(chain->domains[1]))
+		to |= BIT(1);
+	writel(readl(chain->gapf) & ~BIT(4), chain->gapf);
+	if (!dcp_t6040_word_up(chain->domains[2]))
+		to |= BIT(2);
+	for (i = 3; i < chain->num_domains && chain->child_valid; i++) {
+		void __iomem *cw = chain->domains[i];
+		u32 want = chain->child_saved[i - 3];
+
+		if (!(want & 0xf) || (readl(cw) & 0xf0))
+			continue;
+		writel(want, cw);
+		if (readl_poll_timeout(cw, cur, cur & 0xf0, 50, 2000))
+			to |= BIT(8 + i - 3);
+	}
+	chain->child_valid = false;
+	if (to) {
+		dev_err(dcp->dev, "dcpext idle: %s domains not on: %#x\n", chain->name, to);
+		return -ETIMEDOUT;
+	}
+	dcp_pmc_set(dcp, host->t6041_power.pmc_dcp, true);
+	dcp->ext_idle_domains_off = false;
+
+	if (dcp->s2r_disp_dart) {
+		apple_dart_power_dark(dcp->s2r_disp_dart, false);
+		ret = apple_dart_display_streams(dcp->s2r_disp_dart,
+						 DCP_S2R_DISP_STREAMS,
+						 true, false);
+		if (ret)
+			return ret;
+	}
+	if (dcp->s2r_dcp_dart) {
+		apple_dart_power_dark(dcp->s2r_dcp_dart, false);
+		ret = apple_dart_display_streams(dcp->s2r_dcp_dart,
+						 DCP_S2R_DCP_STREAMS,
+						 true, false);
+		if (ret)
+			return ret;
+	}
+
+	ret = apple_rtkit_power_cycled_return(dcp->rtk,
+					      dcp->coproc_reg +
+					      APPLE_DCP_COPROC_CPU_CONTROL);
+	if (ret)
+		return ret;
+
+	/*
+	 * Bring the fixed DP PHY back up after the domains and firmware are up
+	 * (reverse of power-off, matching dcp_t6040_ext_resume). The fixed
+	 * crossbar is re-selected by dcp_fixed_output_select() under
+	 * dcp_typec_fabric_lock when HDMI connects.
+	 */
+	if (dcp->fixed_phy && dcp->t6040_fixed_phy_off) {
+		ret = phy_init(dcp->fixed_phy);
+		if (!ret) {
+			ret = phy_power_on(dcp->fixed_phy);
+			if (ret)
+				phy_exit(dcp->fixed_phy);
+		}
+		if (ret) {
+			dev_err(dcp->dev, "dcpext idle: fixed PHY wake failed: %d\n", ret);
+			return ret;
+		}
+		dcp->t6040_fixed_phy_off = false;
+	}
+
+	return 0;
+}
+
 static bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 {
+	if (dcp_t6041_ext_idle_capable(dcp))
+		return true;
 	return dcp_s2r_ext_capable(dcp) &&
 	       !dcp->hw.no_ext_idle &&
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
@@ -12465,6 +12680,8 @@ static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 	       !READ_ONCE(dcp->external_cable) &&
 	       !READ_ONCE(dcp->external_running) &&
 	       !dcp->ext_idle_audio_users &&
+	       !dcp_hdmi_port_attached(dcp) &&
+	       !(dcp->fixed_connector && READ_ONCE(dcp->fixed_connector->connected)) &&
 	       !(dcp->connector && READ_ONCE(dcp->connector->connected));
 }
 
@@ -12491,7 +12708,10 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 
 	lockdep_assert_held(&dcp->ext_idle_lock);
 	dcp_s2r_find_darts(dcp);
-	ret = dcp_s2r_ext_start(dcp, true);
+	if (dcp_t6041_ext_idle_capable(dcp))
+		ret = dcp_t6041_ext_idle_wake_start(dcp);
+	else
+		ret = dcp_s2r_ext_start(dcp, true);
 	dcp_s2r_put_darts(dcp);
 	if (ret) {
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
@@ -12543,8 +12763,11 @@ static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 	cancel_delayed_work_sync(&dcp->ext_idle_wq);
 
 	guard(mutex)(&dcp->ext_idle_lock);
-	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
+	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF) {
+		if (dcp_t6041_ext_idle_capable(dcp))
+			return 0;
 		return dcp_ext_idle_wake_locked(dcp);
+	}
 	if (dcp->ext_idle_domains_off)
 		return dcp->ext_idle_err ?: -EIO;
 	return 0;
@@ -12562,10 +12785,8 @@ void dcp_ext_idle_kick(struct apple_dcp *dcp)
 			 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
 }
 
-static void dcp_ext_idle_off_work(struct work_struct *work)
+static bool dcp_ext_idle_off_work_locked(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = container_of(to_delayed_work(work),
-					  struct apple_dcp, ext_idle_wq);
 	ktime_t start = ktime_get();
 	bool defer = false, idle;
 	int ret;
@@ -12574,16 +12795,17 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON ||
 	    !dcp->ext_idle_armed ||
 	    !dcp_ext_idle_eligible(dcp))
-		return;
+		return false;
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if (!dcp->typec_work_enabled ||
+		if ((!dcp->hdmi_hpd && !dcp->typec_work_enabled) ||
 		    dcp->ext_idle_paused ||
 		    dcp->typec_cable_connected ||
 		    dcp->dptxport[0].connected ||
+		    dcp_hdmi_port_attached(dcp) ||
 		    READ_ONCE(dcp->typec_hpd_held) ||
 		    READ_ONCE(dcp->active_typec_route))
-			return;
+			return false;
 		if (work_busy(&dcp->typec_reconnect_wq.work) ||
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
 		    work_busy(&dcp->typec_relink_wq.work) ||
@@ -12599,7 +12821,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
 				 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
 		dev_dbg(dcp->dev, "dcpext idle: Type-C work busy, deferring\n");
-		return;
+		return false;
 	}
 
 	dcp_drain_for_sleep(dcp);
@@ -12612,7 +12834,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
 				 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
 		dev_dbg(dcp->dev, "dcpext idle: updates pending, deferring\n");
-		return;
+		return false;
 	}
 
 	dcp_s2r_find_darts(dcp);
@@ -12692,35 +12914,43 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		dcp->ext_idle_err = ret;
 		dcp->ext_idle_armed = false;
 		WRITE_ONCE(dcp->crashed, true);
-		return;
+		return false;
 	}
 
-	ret = dcp_s2r_ext_domains_off(dcp);
-	dcp_pmc_forget(dcp);
+	if (dcp_t6041_ext_idle_capable(dcp)) {
+		ret = dcp_t6041_ext_idle_domains_off(dcp);
+	} else {
+		ret = dcp_s2r_ext_domains_off(dcp);
+		dcp_pmc_forget(dcp);
+	}
 	if (ret) {
 		dev_warn(dcp->dev, "dcpext idle: domain power-off failed (%d), restarting\n", ret);
-		ret = dcp_s2r_ext_cycle(dcp);
+		if (dcp_t6041_ext_idle_capable(dcp))
+			ret = dcp_t6041_ext_idle_wake_start(dcp);
+		else
+			ret = dcp_s2r_ext_cycle(dcp);
 		dcp_s2r_put_darts(dcp);
 		if (ret) {
 			WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
 			dcp->ext_idle_err = ret;
 			dcp->ext_idle_armed = false;
 			WRITE_ONCE(dcp->crashed, true);
-			return;
+			return false;
 		}
 		WRITE_ONCE(dcp->s2r_fw_down, false);
 		iomfb_pause_presentation(dcp, false);
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			WRITE_ONCE(dcp->ext_idle_paused, false);
-		return;
+		return false;
 	}
 	dcp_s2r_put_darts(dcp);
 
 	dcp->ext_idle_armed = false;
 	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_OFF);
-	dev_dbg(dcp->dev, "dcpext idle: powered off in %lld ms\n",
+	dev_dbg(dcp->dev, "dcpext idle: powered off%s in %lld ms\n",
+		dcp->t6040_fixed_phy_off ? " (+phy)" : "",
 		ktime_ms_delta(ktime_get(), start));
-	return;
+	return true;
 
 err_defer_darts:
 	dcp_s2r_put_darts(dcp);
@@ -12730,7 +12960,7 @@ err_defer_darts:
 	mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
 			 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
 	dev_dbg(dcp->dev, "dcpext idle: deferring before stop (%d)\n", ret);
-	return;
+	return false;
 
 err_prestop_fail:
 	apple_dart_power_dark(dcp->s2r_dcp_dart, false);
@@ -12742,6 +12972,16 @@ err_latch_fail:
 	dcp->ext_idle_err = ret;
 	dcp->ext_idle_armed = false;
 	WRITE_ONCE(dcp->crashed, true);
+	return false;
+}
+
+static void dcp_ext_idle_off_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					  struct apple_dcp, ext_idle_wq);
+
+	if (dcp_ext_idle_off_work_locked(dcp) && dcp_t6041_ext_idle_capable(dcp))
+		dcp_fabric_release_fixed_xbar_idle(dcp);
 }
 
 static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
@@ -12750,6 +12990,10 @@ static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 
 	if (!dcp || !dcp->ext_idle_initialized || !dcp_ext_idle_capable(dcp))
 		return 0;
+	if (dcp_t6041_ext_idle_capable(dcp) &&
+	    (READ_ONCE(dcp_t6041_down) ||
+	     pm_suspend_target_state != PM_SUSPEND_ON))
+		return -EAGAIN;
 	guard(mutex)(&dcp->ext_idle_lock);
 	dcp->ext_idle_armed = false;
 	cancel_delayed_work(&dcp->ext_idle_wq);
@@ -13429,6 +13673,14 @@ static int dcp_platform_suspend(struct device *dev)
 
 		if (idle_ret)
 			return idle_ret;
+		if (dcp_t6041_ext_idle_capable(dcp) &&
+		    READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_OFF) {
+			dcp_disable_typec_work(dcp, false);
+			if (dcp->hdmi_hpd_irq)
+				disable_irq(dcp->hdmi_hpd_irq);
+			dcp->ext_idle_suspended = true;
+			return 0;
+		}
 	}
 	/*
 	 * A firmware-27 external display processor that none of the stops above took: a deep
@@ -13616,6 +13868,14 @@ static int dcp_platform_resume(struct device *dev)
 
 	if (dcp->s2r_stopped)
 		return dcp_s2r_resume(dcp);
+
+	if (dcp->ext_idle_suspended) {
+		dcp->ext_idle_suspended = false;
+		dcp_enable_typec_work(dcp);
+		if (dcp->hdmi_hpd_irq)
+			dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+		return 0;
+	}
 
 	if (iomfb_is_m4(dcp)) {
 		int ret = iomfb_m4_resume(dcp);
@@ -14138,6 +14398,14 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 	if (!dcp || IS_ERR_OR_NULL(dcp->rtk) || dcp->sleep_host_stop == external)
 		return 0;
 	dev = dcp->dev;
+	if (external && dcp->ext_idle_initialized && dcp_t6041_ext_idle_capable(dcp)) {
+		scoped_guard(mutex, &dcp->ext_idle_lock)
+			dcp->ext_idle_armed = false;
+		cancel_delayed_work_sync(&dcp->ext_idle_wq);
+		guard(mutex)(&dcp->ext_idle_lock);
+		if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
+			return 0;
+	}
 	/* T6040's external DCPs come back after the wake: stopped as the internal one. */
 	relink = external && t6040;
 	/*
@@ -14479,6 +14747,13 @@ static int dcp_t6041_word_try(struct device *dev, struct dcp_t6041_power *pwr,
 	unsigned int i;
 	u32 val, fab = 0, cur;
 	int ret = 0;
+
+	/*
+	 * Already powered off (e.g., by T6041 runtime external DCP idle-off);
+	 * leave chain->child_valid and child_saved intact for the eventual wake.
+	 */
+	if (!chain->is_main && !FIELD_GET(GENMASK(7, 4), readl(rsys)))
+		return 0;
 
 	val = readl(gapf);
 	writel(val & ~BIT(4), gapf);
@@ -15365,6 +15640,24 @@ static void dcp_t6040_plug_work(struct work_struct *work)
 enum dcp_t6041_step { DCP_S2R_FW_STOP, DCP_S2R_WORDS_DOWN, DCP_S2R_START };
 
 /* Each step once per sleep. */
+static int dcp_t6041_ext_idle_resume_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (!dcp || !dcp->ext_idle_initialized || !dcp_t6041_ext_idle_capable(dcp))
+		return 0;
+	if (dcp->ext_idle_suspended) {
+		dcp->ext_idle_suspended = false;
+		dcp_enable_typec_work(dcp);
+		if (dcp->hdmi_hpd_irq)
+			dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	} else if (READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_OFF &&
+		   dcp->hdmi_hpd_irq) {
+		dcp_fabric_hdmi_resume(dcp);
+	}
+	return 0;
+}
+
 static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
@@ -15386,6 +15679,9 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 		if (!ret && host->t6041_power.t6040)
 			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, host,
 						     dcp_t6040_ext_start_one);
+		if (!ret)
+			driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+					       dcp_t6041_ext_idle_resume_one);
 		return ret;
 	}
 	if (step == DCP_S2R_WORDS_DOWN) {
