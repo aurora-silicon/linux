@@ -123,6 +123,8 @@ struct apple_epic_service_ops {
 	bool singleton;
 	/* AFKV2: the provider sends this service's OPEN itself, afk_service_open(). */
 	bool open_later;
+	/* Compact EPIC: do not send compact start (0x12) on announcement. */
+	bool defer_start;
 
 	/*
 	 * Optional admission, before OPEN/publication. Must not retain service
@@ -258,6 +260,36 @@ static inline void afk_service_retire_channel(struct apple_epic_service *service
 	spin_unlock_irqrestore(&service->lock, flags);
 }
 
+/*
+ * A singleton service has one live instance per endpoint. The firmware
+ * announces it again on a fresh channel when the display is attached again,
+ * without closing the previous channel (as for compact services, see
+ * afk_compact_slot()). Once the instance announced on @channel has been
+ * admitted, it supersedes @service: retire it, so that its slot is
+ * reclaimed once its last user lets go. The successor's init takes over
+ * the service's state. Call this only after the successor holds its own
+ * slot; a rejected successor must leave @service usable.
+ */
+static inline bool afk_service_supersede(struct apple_epic_service *service,
+					 const struct apple_epic_service_ops *ops,
+					 u32 channel)
+{
+	unsigned long flags;
+	bool superseded;
+
+	if (!ops->singleton)
+		return false;
+	spin_lock_irqsave(&service->lock, flags);
+	superseded = service->ops == ops && !service->torndown &&
+		     service->channel != channel;
+	if (superseded) {
+		service->enabled = false;
+		service->torndown = true;
+	}
+	spin_unlock_irqrestore(&service->lock, flags);
+	return superseded;
+}
+
 static inline bool afk_service_matches(struct apple_epic_service *service,
 				       u32 channel)
 {
@@ -326,13 +358,17 @@ static inline void afk_service_discard(struct apple_epic_service *service)
 {
 	unsigned long flags;
 
-	if (service->ops->teardown)
+	if (service->ops && service->ops->teardown)
 		service->ops->teardown(service);
 	spin_lock_irqsave(&service->lock, flags);
 	service->enabled = false;
 	service->torndown = true;
-	service->cookie = NULL;
-	service->ops = NULL;
+	service->defer_start = false;
+	service->started = false;
+	if (!WARN_ON(service->users)) {
+		service->cookie = NULL;
+		service->ops = NULL;
+	}
 	spin_unlock_irqrestore(&service->lock, flags);
 }
 
@@ -554,6 +590,8 @@ struct apple_dcp_afkep {
 	void *rx_scratch;
 
 	spinlock_t lock;
+	/* Serializes TX ring writes and mailbox doorbells outside ep->lock. */
+	struct mutex tx_lock;
 	u16 qe_seq;
 	bool stopping; /* lock: no new receive work after shutdown. */
 
@@ -573,9 +611,10 @@ struct apple_dcp_afkep {
 	bool compact_tx_desync;
 	/* Replies to firmware calls, see afk_compact_reply_worker(). */
 	struct workqueue_struct *tx_wq;
+	/* Payload bytes of the replies queued there and not yet sent (lock). */
+	size_t compact_reply_bytes;
 	/* Accepted RX and queued replies, until each worker has returned. */
 	atomic_t sleep_jobs;
-	struct mutex compact_tx_lock;
 	struct afk_fragment_state compact_rx;
 	void *compact_rx_data;
 
@@ -606,10 +645,10 @@ static inline void afk_ep_init_state(struct apple_dcp_afkep *ep)
 	u32 i;
 
 	spin_lock_init(&ep->lock);
+	mutex_init(&ep->tx_lock);
 	INIT_LIST_HEAD(&ep->compact_cmds);
 	init_waitqueue_head(&ep->compact_orphan_wq);
 	init_waitqueue_head(&ep->service_wq);
-	mutex_init(&ep->compact_tx_lock);
 	init_completion(&ep->started);
 	init_completion(&ep->stopped);
 	init_completion(&ep->sleep_done);

@@ -95,3 +95,19 @@
 &ps_gfx {
 	status = "okay";
 };
+
+&ps_sio_cpu {
+	status = "okay";
+};
+
+&ps_dpa_p {
+	status = "okay";
+};
+
+&ps_dpa1 {
+	status = "okay";
+};
+
+&ps_dpa2 {
+	status = "okay";
+};

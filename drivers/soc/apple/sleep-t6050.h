@@ -18,6 +18,9 @@ enum {
 	T6050_REGIONS,
 };
 
+/* The most power words apple,entry-off-domains may name */
+#define T6050_ENTRY_OFF_MAX 4
+
 #define T6050_W(r, off) SLEEP_REGION_WORD(r, off)
 #include "sleep-t6050-tables.h"
 #undef T6050_W
@@ -106,9 +109,15 @@ struct apple_sleep_region_state {
 	u32 late_saved[17], state4_saved[16], pmc154_lowered;
 	/* AUSS and the routers' CIO_AUSS words the entry lowered, and each as it read before */
 	u32 auss_lowered, auss_timeouts, auss_saved[5];
-	/* VENC0_SYS as it read before the entry lowered it, if it did */
-	u32 venc0_saved;
-	bool venc0_lowered;
+	/*
+	 * The power words the entry lowers when it finds them on (the DT's
+	 * apple,entry-off-domains, else VENC0_SYS where the SoC asks for it), their names, which
+	 * ones the entry lowered, and each as it read before.
+	 */
+	u32 entry_off[T6050_ENTRY_OFF_MAX], entry_off_saved[T6050_ENTRY_OFF_MAX];
+	const char *entry_off_name[T6050_ENTRY_OFF_MAX];
+	unsigned int nentry_off;
+	u32 entry_off_lowered;
 	/* The idle words the last refusal switched off and on again: their blocks' registers are at reset */
 	u32 refusal_cycled;
 	/* Type-C ports, by port index, whose always-on USB word the last entry left on. */
@@ -121,7 +130,7 @@ struct apple_sleep_region_state {
 	struct platform_device *radio_host, *radio_dart;
 	u32 n1_perst, n1_held, n1_gapf;
 	int n1_state, n1_up_ret;
-	bool n1_host;
+	bool n1_host, n1_gapf_gated;
 	/* The GFX die's interrupt controller word over the sleep, and GFX at the wake */
 	u32 gfx_aic[3];
 	u32 gfx_wake[2];
@@ -1098,6 +1107,8 @@ static unsigned int t6050_ops_run(struct apple_sleep *s, const struct t6050_ops 
 	return timeouts;
 }
 
+static int t6050_entry_off_get(struct apple_sleep *s);
+
 /* The shared PHY's blocks, then every sequence the DT gives */
 static int t6050_sleep_map_ops(struct apple_sleep *s)
 {
@@ -1120,7 +1131,8 @@ static int t6050_sleep_map_ops(struct apple_sleep *s)
 	       t6050_ops_get(s, "apple,radio-dart-wake", &r->dart_wake) ?:
 	       t6050_ops_get(s, "apple,radio-phy-wake", &r->phy_wake) ?:
 	       t6050_ops_get(s, "apple,phy-park", &r->phy_park) ?:
-	       t6050_ops_get(s, "apple,phy-down", &r->phy_down);
+	       t6050_ops_get(s, "apple,phy-down", &r->phy_down) ?:
+	       t6050_entry_off_get(s);
 }
 
 static void t6050_seq(struct apple_sleep *s, unsigned int seq)
@@ -1668,6 +1680,7 @@ static int t6050_sleep_begin(struct apple_sleep *s)
 
 	t6050_sleep_pins_low(s);
 	r->n1_up_ret = 0;
+	r->n1_gapf_gated = false;
 	r->n1_host = t6050_n1_host_bound(s);
 	if (r->n1_host) {
 		/* Its functions are in use until their own suspend: the host's noirq suspend runs it. */
@@ -1692,7 +1705,7 @@ static int t6050_sleep_begin(struct apple_sleep *s)
 	r->committed = false;
 	r->early_done = false;
 	r->early_dropped = false;
-	r->venc0_lowered = false;
+	r->entry_off_lowered = 0;
 	r->wake_status_valid = false;
 	r->wake_status_fresh = false;
 	r->spmi_src_valid = false;
@@ -2285,48 +2298,108 @@ static void t6050_auss_restore(struct apple_sleep *s)
 }
 
 /*
- * VENC0_SYS, the first video encoder's system word. On the J716c it reads 0x0f0003ff (on, no
- * automatic state) at the commit, with no Linux user, while every other media word of the GPU
- * die is off or under automatic power; and the entry's last phase waits for its power gate.
- * It is lowered at the entry, after AUSS, and polled off: one that does not go off refuses the
- * sleep. A refusal puts it back as it read before; after a sleep the snapshot's replay raises
- * it again.
+ * Power words the boot loader can leave on with no Linux user, while the entry's last phase
+ * waits for their power gates: the video encoders' system words, which the loader raises to
+ * program the encoder DARTs' filters and leaves up. On the J716c VENC0_SYS reads 0x0f0003ff
+ * (on, no automatic state) before the entry, and VENC1_SYS too since the loader programs the
+ * second encoder's filter, while every other media word of the GPU die is off or under
+ * automatic power. Each one that reads on with no automatic mode is lowered at the entry, after
+ * AUSS, and polled off: one that does not go off refuses the sleep. A refusal puts back the
+ * saved target of each one lowered; after a sleep the snapshot's replay raises them again. A
+ * word that reads off (Linux already powered it down) or is under automatic power (its owner's)
+ * is left alone.
+ *
+ * The DT names them (apple,entry-off-domains). A DT without the property gets VENC0_SYS where
+ * the SoC asks for it (lower_venc0), as before.
  */
 #define T6050_VENC0_SYS	SLEEP_REGION_WORD(T6050_PS_MEDIA, 0x1c0)
 
-static int t6050_venc0_lower(struct apple_sleep *s)
+static int t6050_entry_off_get(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
-	int ret;
+	struct device_node *np = s->dev->of_node;
+	int n, i, word;
 
-	r->venc0_lowered = false;
-	if (!s->soc->lower_venc0 || !t6050_late_word_on(s, T6050_VENC0_SYS))
+	r->nentry_off = 0;
+	if (!of_property_present(np, "apple,entry-off-domains")) {
+		if (s->soc->lower_venc0) {
+			r->entry_off[0] = T6050_VENC0_SYS;
+			r->entry_off_name[0] = "VENC0_SYS";
+			r->nentry_off = 1;
+		}
 		return 0;
-	r->venc0_saved = readl(sleep_region_reg(s, T6050_VENC0_SYS));
-	sleep_ps_lower(s, T6050_VENC0_SYS);
-	r->venc0_lowered = true;
-	ret = sleep_ps_wait_off(s, T6050_VENC0_SYS);
-	if (ret) {
-		dev_warn(s->dev, "entry: VENC0_SYS %#x -> %#x, not off: refusing the sleep\n",
-			 r->venc0_saved, readl(sleep_region_reg(s, T6050_VENC0_SYS)));
-		return ret;
 	}
-	dev_info(s->dev, "entry: VENC0_SYS %#x -> %#x\n", r->venc0_saved,
-		 readl(sleep_region_reg(s, T6050_VENC0_SYS)));
+	/* Present: one to T6050_ENTRY_OFF_MAX whole phandles, each a power word here */
+	n = of_count_phandle_with_args(np, "apple,entry-off-domains", NULL);
+	if (n < 1 || n > T6050_ENTRY_OFF_MAX ||
+	    of_property_count_u32_elems(np, "apple,entry-off-domains") != n)
+		return dev_err_probe(s->dev, -EINVAL, "invalid apple,entry-off-domains\n");
+	for (i = 0; i < n; i++) {
+		struct device_node *pd __free(device_node) =
+			of_parse_phandle(np, "apple,entry-off-domains", i);
+		const char *name;
+
+		word = pd ? sleep_region_domain_offset(s, pd) : -EINVAL;
+		if (word < 0)
+			return dev_err_probe(s->dev, -EINVAL,
+					     "apple,entry-off-domains[%d]: not a power word\n", i);
+		if (of_property_read_string(pd, "label", &name))
+			name = pd->name;
+		r->entry_off[i] = word;
+		r->entry_off_name[i] = devm_kstrdup(s->dev, name, GFP_KERNEL);
+		if (!r->entry_off_name[i])
+			return -ENOMEM;
+	}
+	r->nentry_off = n;
 	return 0;
 }
 
-/* After a refusal: VENC0_SYS as it read before the entry lowered it */
-static void t6050_venc0_restore(struct apple_sleep *s)
+static int t6050_entry_off_lower(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
+	unsigned int i;
+	int ret;
 
-	if (!r->venc0_lowered)
-		return;
-	if (sleep_ps_restore(sleep_region_reg(s, T6050_VENC0_SYS), r->venc0_saved))
-		dev_warn(s->dev, "refusal: VENC0_SYS not back: reads %#x, was %#x\n",
-			 readl(sleep_region_reg(s, T6050_VENC0_SYS)), r->venc0_saved);
-	r->venc0_lowered = false;
+	r->entry_off_lowered = 0;
+	for (i = 0; i < r->nentry_off; i++) {
+		u32 word = r->entry_off[i];
+
+		if (!t6050_late_word_on(s, word) ||
+		    (readl(sleep_region_reg(s, word)) & PS_AUTO_ENABLE))
+			continue;
+		r->entry_off_saved[i] = readl(sleep_region_reg(s, word));
+		sleep_ps_lower(s, word);
+		r->entry_off_lowered |= BIT(i);
+		ret = sleep_ps_wait_off(s, word);
+		if (ret) {
+			dev_warn(s->dev, "entry: %s %#x -> %#x, not off: refusing the sleep\n",
+				 r->entry_off_name[i], r->entry_off_saved[i],
+				 readl(sleep_region_reg(s, word)));
+			return ret;
+		}
+		dev_info(s->dev, "entry: %s %#x -> %#x\n", r->entry_off_name[i],
+			 r->entry_off_saved[i], readl(sleep_region_reg(s, word)));
+	}
+	return 0;
+}
+
+/* After a refusal: each word the entry lowered, as it read before */
+static void t6050_entry_off_restore(struct apple_sleep *s)
+{
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int i;
+
+	for (i = r->nentry_off; i-- > 0;) {
+		u32 word = r->entry_off[i];
+
+		if (!(r->entry_off_lowered & BIT(i)))
+			continue;
+		if (sleep_ps_restore(sleep_region_reg(s, word), r->entry_off_saved[i]))
+			dev_warn(s->dev, "refusal: %s not back: reads %#x, was %#x\n",
+				 r->entry_off_name[i], readl(sleep_region_reg(s, word)),
+				 r->entry_off_saved[i]);
+	}
+	r->entry_off_lowered = 0;
 }
 
 /*
@@ -2343,7 +2416,7 @@ static int t6050_sleep_entry_lower(struct apple_sleep *s)
 	for (i = 0; i < T6050_LATE_ENTRY_END; i++)
 		t6050_late_lower(s, i);
 	t6050_auss_lower(s);
-	ret = t6050_venc0_lower(s);
+	ret = t6050_entry_off_lower(s);
 	if (ret)
 		return ret;
 	for (i = 0; i < ARRAY_SIZE(t6050_state4); i++) {
@@ -2613,6 +2686,17 @@ static bool t6050_n1_host_bound(struct apple_sleep *s)
 	return pdev && device_is_bound(&pdev->dev);
 }
 
+bool apple_sleep_radio_port_ready(void)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct apple_sleep_region_state *r = s ? s->region : NULL;
+
+	return r && t6050_n1_host_bound(s) && r->ap_gpio && r->n1_perst &&
+	       r->n1_ecam && r->n1_port && r->n1_phy &&
+	       r->dart[T6050_DART_APCIE0] && r->gapf && r->link_down.n;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_port_ready);
+
 /*
  * From the radio host driver's noirq suspend, once its functions are quiet and its DART is saved
  * and gated: the same link shutdown, before every step of the commit. An error means nothing
@@ -2623,33 +2707,40 @@ int apple_sleep_radio_port_down(void)
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_region_state *r = s ? s->region : NULL;
 
-	if (!r || !r->n1_host || !r->ap_gpio)
+	if (!r || !t6050_n1_host_bound(s) || !r->ap_gpio)
 		return -ENODEV;
 	t6050_sleep_n1_down(s, false);
 	if (r->n1_state && r->n1_state != 4)
 		return -EIO;
+	r->n1_gapf_gated = !!(r->gapf && r->dart_slice[T6050_DART_APCIE0]);
+	r->n1_up_ret = 0;
 	/* The wake puts PERST# back as the shutdown left it, low, as macOS restores it */
-	if (s->pins_saved_valid && s->npins > r->n1_perst && !test_bit(r->n1_perst, s->pins_skip))
+	if (r->attempt_active && s->pins_saved_valid && s->npins > r->n1_perst &&
+	    !test_bit(r->n1_perst, s->pins_skip))
 		s->pins_saved[r->n1_perst] = readl(r->ap_gpio + 4 * r->n1_perst);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_port_down);
 
 /*
- * For the radio host's noirq resume: 0 once the root complex runs again (or never stopped),
- * else nothing behind it may be read. A sleep abandoned after the shutdown lost no power: the
- * DART's slice goes back, and the host resets the DART itself.
+ * For the radio host's noirq resume or runtime port recycle: 0 once the root complex runs
+ * again (or never stopped), else nothing behind it may be read. A sleep abandoned after the
+ * shutdown, or a runtime port recycle, lost no power: the DART's slice goes back, and the
+ * host resets the DART itself.
  */
 int apple_sleep_radio_rc_ready(void)
 {
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_region_state *r = s ? s->region : NULL;
 
-	if (!r || !r->n1_host)
+	if (!r || !t6050_n1_host_bound(s))
 		return 0;
-	if (!r->committed && r->gapf && r->dart_slice[T6050_DART_APCIE0] &&
-	    (!r->n1_state || r->n1_state == 4))
+	if ((r->n1_gapf_gated || (!r->committed && (!r->n1_state || r->n1_state == 4))) &&
+	    r->gapf && r->dart_slice[T6050_DART_APCIE0]) {
 		writel(r->n1_gapf, r->gapf + r->dart_slice[T6050_DART_APCIE0]);
+		r->dart_slice_written &= ~BIT(T6050_DART_APCIE0);
+		r->n1_gapf_gated = false;
+	}
 	return r->n1_up_ret;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_rc_ready);
@@ -2708,7 +2799,7 @@ void apple_sleep_radio_port_wake(unsigned int step)
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_region_state *r = s ? s->region : NULL;
 
-	if (r && r->n1_host)
+	if (r && t6050_n1_host_bound(s))
 		t6050_ops_run(s, step ? &r->dart_wake : &r->port_wake);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_port_wake);
@@ -3123,6 +3214,33 @@ static void t6050_clusters_down_first_report(struct apple_sleep *s)
 			 r->early_seq[1], r->early_us[1], r->early_ret[2]);
 }
 
+static void t6050_sleep_commit_wdt(struct apple_sleep *s)
+{
+	struct apple_sleep_region_state *r = s->region;
+
+	if (r && r->seq[T6050_SEQ_WDT].n) {
+		s->aon_wdt_saved = readl(s->wdt_aux + AON_WDT_SLEEP);
+		s->aon_wdt_marked = true;
+	}
+	t6050_seq(s, T6050_SEQ_WDT);
+	writel(0, s->wdt + WDT_WD0_CTL);
+	apple_sleep_set_wd2(s, T6050_WDT_COMMIT_SECS);
+	writel(0, s->wdt_aux + AON_AP_DEADLINE);
+}
+
+static void t6050_sleep_wake_wdt(struct apple_sleep *s)
+{
+	writel(0, s->wdt + WDT_WD2_CTL);
+	writel(WDT_WD2_CTL_IRQ_STATUS, s->wdt + WDT_WD2_CTL);
+	(void)readl(s->wdt + WDT_WD2_CTL);
+	if (s->aon_wdt_marked) {
+		writel(s->aon_wdt_saved, s->wdt_aux + AON_WDT_SLEEP);
+		(void)readl(s->wdt_aux + AON_WDT_SLEEP);
+		s->aon_wdt_marked = false;
+	}
+	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
+}
+
 /*
  * The commit window, each step at the DT schedule's time before the sleep timer: the MCC
  * requests released, the storage link's PHY parked and its words down, the watchdogs, the
@@ -3175,10 +3293,7 @@ static void t6050_sleep_commit_regs(struct apple_sleep *s)
 		}
 	}
 	t6050_step(s, T6050_STEP_WDT);
-	t6050_seq(s, T6050_SEQ_WDT);
-	writel(0, s->wdt + WDT_WD0_CTL);
-	apple_sleep_set_wd2(s, T6050_WDT_COMMIT_SECS);
-	writel(0, s->wdt_aux + 8);
+	t6050_sleep_commit_wdt(s);
 	/* The memory floor's voter to 0, not read */
 	t6050_step(s, T6050_STEP_FLOOR);
 	s->region->floor_changed |= BIT(1);
@@ -3379,7 +3494,7 @@ static void t6050_sleep_refusal_raise(struct apple_sleep *s)
 		}
 	}
 	r->state4_set = 0;
-	t6050_venc0_restore(s);
+	t6050_entry_off_restore(s);
 	/* AUSS and its children: between the caps and the idle words, as the entry had them */
 	t6050_auss_restore(s);
 	for (i = ARRAY_SIZE(t6050_late_off); i-- > 0;) {
@@ -3796,8 +3911,7 @@ static void t6050_sleep_wake_regs(struct apple_sleep *s)
 		r->gfx_aic[2] = readl(r->aic_gfx + 0x14);
 	}
 	/* The complexes' requests back, in macOS's early wake order */
-	writel(0, s->wdt + WDT_WD2_CTL);
-	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
+	t6050_sleep_wake_wdt(s);
 	for (i = 0; i < 3; i++)
 		writel(r->cluster_saved[i], s->cluster + 4 * i);
 	writel(PWRGATE_ON, s->pwrgate);
@@ -3850,6 +3964,7 @@ static void t6050_sleep_finish(struct apple_sleep *s)
 	t6050_sleep_undo_regs(s);
 	/* Before any device resumes: the radio host's noirq resume asks for the result. */
 	if (r->committed && r->n1_host) {
+		r->n1_gapf_gated = false;
 		r->n1_up_ret = t6050_n1_unpark(s);
 		if (r->n1_up_ret)
 			dev_err(s->dev, "radio's PCIe PHY and root complex not back: %d\n", r->n1_up_ret);
@@ -4074,7 +4189,8 @@ static const struct apple_sleep_ops t6050_j716c_sleep_ops = {
 
 /*
  * The J716c (M5 Max): the J714s's entry and wake over the Max inventory. The Max's own power
- * words (the second encoder, AMCC16-31) are in no list the entry lowers: saved at the entry
+ * words (the second encoder, AMCC16-31) are in no list the entry lowers, except the second
+ * encoder's system word where the DT names it (apple,entry-off-domains): saved at the entry
  * and put back at the wake if they dropped. No PMP runs on this board.
  */
 static const struct apple_sleep_soc t6050_j716c_sleep_soc = {

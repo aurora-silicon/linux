@@ -67,6 +67,7 @@ bool dcp_sleep_keeps_firmware(struct device *dev);
 int dcp_typec_prepare_route(struct apple_dcp *dcp);
 void dcp_poweron(struct platform_device *pdev);
 void dcp_external_recover(struct platform_device *pdev);
+bool dcp_external_pipe_off(struct platform_device *pdev);
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		      const void *data, size_t size, void *reply, size_t reply_size);
 bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
@@ -80,9 +81,11 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);
 int dcp_peer_stop_v27(struct apple_dcp *dcp);
+int dcp_peer_stop_wait_v27(struct apple_dcp *dcp, unsigned int timeout_ms);
 struct apple_dcp *dcp_peer_scanout_v27(struct apple_dcp *dcp);
 void dcp_peer_swap_armed_v27(struct apple_dcp *dcp, u32 id);
 void dcp_peer_swap_failed_v27(struct apple_dcp *dcp);
+void dcp_peer_record_retired_v27(struct apple_dcp *dcp, u32 swap_id);
 bool dcp_peer_swap_complete_v27(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown,
 				void (*report)(struct apple_dcp *, u32, ktime_t, bool));
 int dcp_set_crc(struct drm_crtc *crtc, bool enabled);
@@ -91,9 +94,23 @@ int dcp_get_connector_type(struct platform_device *pdev);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
+bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
 bool dcp_ext_color_props_supported(struct platform_device *pdev);
 unsigned int dcp_gamma_lut_size(struct platform_device *pdev);
+/* Whether a DCP reporting firmware-compat @compat runs the firmware-27 instance. */
+enum dcp_v27_admission {
+	DCP_V27_NOT_V27,	/* older than 27: the older interfaces decide */
+	DCP_V27_NO_TABLE,	/* 27 or later, no method table for the build */
+	DCP_V27_INCOMPLETE,	/* 27 or later, a method has no known ID */
+	DCP_V27_ADMITTED,
+};
+
+struct dcp_method_entry;
+enum dcp_v27_admission dcp_v27_admission(const char *compat,
+					 const struct dcp_method_entry **methods,
+					 const char **missing,
+					 unsigned int *num_missing);
 /* T6041 external display processors may join the DRM device. */
 bool dcp_t6041_ext_enabled(void);
 void dcp_backlight_takeover_registered(struct platform_device *pdev);
@@ -114,6 +131,9 @@ void dcp_retain_framebuffer(struct platform_device *pdev,
 			    struct dcp_fb_reference *entry);
 void dcp_arm_retained_framebuffers(struct apple_dcp *dcp, u32 swap_id);
 void dcp_unarm_retained_framebuffers(struct apple_dcp *dcp, u32 swap_id);
+int dcp_fb_mirror(struct apple_dcp *dcp, struct drm_framebuffer *fb);
+struct drm_gem_dma_object;
+void dcp_fb_unmirror(struct platform_device *pdev, struct drm_gem_dma_object *obj);
 void dcp_release_retained_framebuffers(struct apple_dcp *dcp, u32 swap_id);
 void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp);
 bool dcp_is_initialized(struct platform_device *pdev);
@@ -140,6 +160,7 @@ void dcp_set_dimensions(struct apple_dcp *dcp, u64 generation);
 void dcp_panel_read_dimensions(struct apple_dcp *dcp, struct device_node *panel_np);
 void dcp_update_connector_dimensions(struct apple_dcp *dcp,
 				     struct drm_connector *connector);
+/* Must be called from sleepable context; may sleep on 14.7/ext26 mailboxes. */
 void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message);
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
@@ -148,7 +169,7 @@ void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
 			unsigned int base_ms);
 void dcp_external_retry_work(struct work_struct *work);
-void dcp_external_sink_irq(struct apple_dcp *dcp);
+void dcp_dptx_sink_irq(struct apple_dcp *dcp);
 void dcp_tb_event_work(struct work_struct *work);
 void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);
@@ -156,6 +177,8 @@ int dcp_dptx_park(struct apple_dcp *dcp);
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
+int dcp_t6041_s2r_all(bool start);
+bool dcp_t6040_relinks(void);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_ext26_start(struct apple_dcp *dcp);
@@ -191,6 +214,7 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
+void dcp_t6040_plug_done(struct apple_dcp *dcp, bool plug);
 
 /* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.inc, included from dcp.c) */
 struct dptx_port;
@@ -210,5 +234,7 @@ bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 swap_id);
 int dcp_peer_stop_26_6(struct apple_dcp *dcp);
 void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
+
+bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 
 #endif

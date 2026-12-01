@@ -143,14 +143,6 @@ struct apple_rtkit *devm_apple_rtkit_init(struct device *dev, void *cookie,
 					  const char *mbox_name, int mbox_idx,
 					  const struct apple_rtkit_ops *ops);
 /*
- * Frees internal RTKit state allocated by devm_apple_rtkit_init().
- *
- * @dev:	Pointer to the device node this coprocessor is assocated with
- * @rtk:	Internal RTKit state initialized by devm_apple_rtkit_init()
- */
-void devm_apple_rtkit_free(struct device *dev, struct apple_rtkit *rtk);
-
-/*
  * Non-devm version of devm_apple_rtkit_init. Must be freed with
  * apple_rtkit_free.
  *
@@ -163,6 +155,11 @@ void devm_apple_rtkit_free(struct device *dev, struct apple_rtkit *rtk);
 struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 					  const char *mbox_name, int mbox_idx,
 					  const struct apple_rtkit_ops *ops);
+
+/* As apple_rtkit_init(), with the mailbox named by @mbox_prop instead of mboxes. */
+struct apple_rtkit *apple_rtkit_init_mbox_prop(struct device *dev, void *cookie,
+					       const char *mbox_prop,
+					       const struct apple_rtkit_ops *ops);
 
 /*
  * Initialize an instance for a co-processor that the bootloader left running
@@ -234,6 +231,16 @@ void apple_rtkit_free_retaining_buffers(struct apple_rtkit *rtk);
 int apple_rtkit_reinit(struct apple_rtkit *rtk);
 
 /*
+ * As apple_rtkit_reinit(), for a co-processor that was idled, not shut down,
+ * and so may keep its state across the reset: the shared buffers stay
+ * allocated and, through the client's shmem_setup, admitted. A firmware that
+ * asks for a buffer again is given the one it had; one that does not keeps
+ * using it, and its syslog is still served. A later apple_rtkit_reinit() or
+ * apple_rtkit_free() releases them.
+ */
+int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk);
+
+/*
  * Set how long each handshake step (power state and endpoint map replies)
  * waits for the co-processor, for one that is known to answer slowly. Call
  * before apple_rtkit_boot() or apple_rtkit_wake(). Zero restores the default
@@ -250,6 +257,9 @@ void apple_rtkit_set_handshake_timeout(struct apple_rtkit *rtk,
  * co-processor has been started.
  */
 int apple_rtkit_boot(struct apple_rtkit *rtk);
+
+/* apple_rtkit_boot(), with no handshake wait running past @deadline (jiffies). */
+int apple_rtkit_boot_by(struct apple_rtkit *rtk, unsigned long deadline);
 
 /* apple_rtkit_boot(), calling @before_ap between the IOP's report and the AP going on. */
 int apple_rtkit_boot_with(struct apple_rtkit *rtk, void (*before_ap)(void *data), void *data);
@@ -300,6 +310,7 @@ int apple_rtkit_shutdown(struct apple_rtkit *rtk);
  */
 
 int apple_rtkit_poweroff(struct apple_rtkit *rtk);
+int apple_rtkit_mbox_restore(struct apple_rtkit *rtk);
 
 /*
  * After poweroff and a power cycle: start a fresh session, let @start start the
@@ -315,6 +326,7 @@ int apple_rtkit_idle(struct apple_rtkit *rtk);
 /* The mailbox's receive-enable bit (I2A_CONTROL bit 0): off once a slept firmware has answered its idle. */
 void apple_rtkit_set_recv_enabled(struct apple_rtkit *rtk, bool enabled);
 int apple_rtkit_idle_strict(struct apple_rtkit *rtk);
+int apple_rtkit_idle_strict_with(struct apple_rtkit *rtk, int (*after_ap)(void *data), void *data);
 int apple_rtkit_warm_restart_strict(struct apple_rtkit *rtk);
 int apple_rtkit_warm_restart_stopped(struct apple_rtkit *rtk);
 
