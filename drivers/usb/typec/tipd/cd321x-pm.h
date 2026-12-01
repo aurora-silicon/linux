@@ -398,4 +398,28 @@ static inline enum cd321x_dp_send cd321x_dp_send(u32 applied, u32 status,
 	return applied == status ? CD321X_DP_SEND_NONE : CD321X_DP_SEND;
 }
 
+/*
+ * Polled SN201202x (500 ms poll interval): if a sink drops HPD and raises it
+ * again between two polls (such as a ~250 ms standby-wake pulse), the hardware
+ * latches SN201202X_INT_DP_SID_UPDATE while DP_SID_STATUS.status_rx has
+ * already returned to the previously applied HPD-high status. Treat that
+ * unchanged HPD-high status update on an already-active DP route as a
+ * coalesced HPD drop so cd321x_dp_sid_replay() disconnects and retrains the
+ * link instead of dropping the event.
+ */
+static inline bool cd321x_dp_sid_coalesced_hpd_low(bool polled,
+						   bool dp_sid_valid,
+						   bool state_valid,
+						   bool in_dp,
+						   u32 applied, u32 rx)
+{
+	if (!polled || !dp_sid_valid || !state_valid || !in_dp)
+		return false;
+	if (!(applied & DP_STATUS_HPD_STATE) || !(rx & DP_STATUS_HPD_STATE))
+		return false;
+	if (rx & DP_STATUS_IRQ_HPD)
+		return false;
+	return (rx & ~DP_STATUS_IRQ_HPD) == (applied & ~DP_STATUS_IRQ_HPD);
+}
+
 #endif /* __CD321X_PM_H__ */
