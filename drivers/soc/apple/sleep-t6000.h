@@ -154,6 +154,10 @@ static const u8 t6000_clkgen_mux_off[T6000_CLKGEN_MUXES] = { 0x08, 0x10, 0x0c, 0
 #define T6000_PSALL_MAX			256
 #define T6000_PSALL_BASES		8
 
+/* SIQ_CFG (SYS_APL_SIQ_CFG_EL1): whether the AIC delivers IRQs to this core */
+#define T6000_SIQ_CFG_ROUTE		GENMASK_ULL(1, 0)
+#define T6000_SIQ_CFG_ROUTE_NONE	3
+
 /* Each core's power-down overrides */
 #define T6000_CYC_OVRD			sys_reg(3, 5, 15, 5, 0)
 #define T6000_CYC_DISABLE_WFI_RET	BIT_ULL(0)
@@ -342,13 +346,63 @@ static bool t6000_sleep_cpu_valid(u64 mpidr)
 	       MPIDR_AFFINITY_LEVEL(mpidr, 2) == !!cluster && cluster < 3;
 }
 
-/* Each core's power-down overrides as Linux has them, back after a refusal */
+/*
+ * Each core's power-down overrides as Linux has them, back after a refusal, and its SIQ_CFG
+ * from before it went offline. @held: it answered a sleep's hold and has not been restored
+ * since. @siq_saved: @siq holds what the core had before it went offline, and is not back
+ * yet; any value is one, 0 included (route field 0 is a route).
+ */
 struct t6000_cpu_control {
-	u64 cyc, acc;
-	bool saved;
+	u64 cyc, acc, siq;
+	bool saved, held, siq_saved;
 };
 
 static DEFINE_PER_CPU(struct t6000_cpu_control, t6000_cpu_control);
+
+/*
+ * As XNU does for a core going offline: the AIC stops delivering IRQs to it while it can
+ * still take them. AICv2 can't steer an IRQ, so one delivered after the core masked them
+ * would stay pending there: its device never sees it handled, and the core keeps aborting
+ * its power down at the sleep's commit. Runs on that core, interrupts on.
+ */
+static int t6000_cpu_down_prep(unsigned int cpu)
+{
+	struct t6000_cpu_control *c = this_cpu_ptr(&t6000_cpu_control);
+	u64 siq = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
+
+	c->siq = siq;
+	c->siq_saved = true;
+	write_sysreg_s(siq | FIELD_PREP(T6000_SIQ_CFG_ROUTE, T6000_SIQ_CFG_ROUTE_NONE),
+		       SYS_APL_SIQ_CFG_EL1);
+	isb();
+
+	return 0;
+}
+
+/* Back online, after an offline that was rolled back or through a reset after a wake */
+static void t6000_cpu_siq_restore(struct t6000_cpu_control *c)
+{
+	if (!c->siq_saved)
+		return;
+	if (FIELD_GET(T6000_SIQ_CFG_ROUTE, read_sysreg_s(SYS_APL_SIQ_CFG_EL1)) ==
+	    T6000_SIQ_CFG_ROUTE_NONE) {
+		write_sysreg_s(c->siq, SYS_APL_SIQ_CFG_EL1);
+		isb();
+	}
+	c->siq_saved = false;
+}
+
+static int t6000_cpu_online(unsigned int cpu)
+{
+	t6000_cpu_siq_restore(this_cpu_ptr(&t6000_cpu_control));
+
+	return 0;
+}
+
+static void t6000_cpuhp_remove(void *data)
+{
+	cpuhp_remove_state_nocalls((enum cpuhp_state)(uintptr_t)data);
+}
 
 static int t6000_sleep_cpu_prepare(u64 mpidr)
 {
@@ -356,6 +410,7 @@ static int t6000_sleep_cpu_prepare(u64 mpidr)
 
 	if (!is_kernel_in_hyp_mode())
 		return -EOPNOTSUPP;
+	c->held = true;
 	if (!c->saved) {
 		c->cyc = read_sysreg_s(T6000_CYC_OVRD);
 		c->acc = read_sysreg_s(T6000_ACC_OVRD);
@@ -364,10 +419,19 @@ static int t6000_sleep_cpu_prepare(u64 mpidr)
 	return 0;
 }
 
+/*
+ * Called by a held core that a refused sleep sends back to the park, and by every core that
+ * comes online through the spin table, before any CPU hotplug callback of its own runs: the
+ * AIC's reads the route there. A core still parked keeps the route at none until then.
+ */
 static void t6000_sleep_cpu_restore(u64 mpidr)
 {
 	struct t6000_cpu_control *c = this_cpu_ptr(&t6000_cpu_control);
+	bool parked = c->held && !pm_resume_via_firmware();
 
+	c->held = false;
+	if (!parked)
+		t6000_cpu_siq_restore(c);
 	if (!c->saved)
 		return;
 	write_sysreg_s(c->acc, T6000_ACC_OVRD);
@@ -674,6 +738,21 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	ret = apple_sleep_read_wake_sources(s);
 	if (ret)
 		return ret;
+
+	/*
+	 * Every core that goes offline, for a sleep or not, has its IRQs routed away first. Only
+	 * at EL2, where SIQ_CFG is the kernel's to write and the sleep can run at all.
+	 */
+	if (is_kernel_in_hyp_mode()) {
+		ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "soc/apple-sleep-t6000:siq",
+						t6000_cpu_online, t6000_cpu_down_prep);
+		if (ret < 0)
+			return ret;
+		ret = devm_add_action_or_reset(s->dev, t6000_cpuhp_remove,
+					       (void *)(uintptr_t)ret);
+		if (ret)
+			return ret;
+	}
 
 	return t6000_display_map(s);
 }
