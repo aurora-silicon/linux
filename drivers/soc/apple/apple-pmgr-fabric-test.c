@@ -1146,7 +1146,13 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
 	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000333U);
 	apple_pmgr_misc_complete(misc->dev);
+	/* Stop both workers with sleeping=true so neither can re-arm. */
+	scoped_guard(mutex, &misc->lock)
+		misc->sleeping = true;
 	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+	scoped_guard(mutex, &misc->lock)
+		misc->sleeping = false;
 
 	/* Unfloored disp-ps left settled below active by deep sleep is raised with writes. */
 	misc->devices[DEV_DISP].suspend_state = 3;
