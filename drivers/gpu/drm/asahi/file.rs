@@ -94,6 +94,12 @@ pub(crate) const DRM_ASAHI_RENDER_SHADER_WRITES: u32 =
 /// (DRM_ASAHI_RENDER_STAGE_PREFIXES), as the complete struct drm_asahi_cmd_render_m5.
 pub(crate) const DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: u64 =
     uapi::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 as u64;
+/// Render commands accept tile buffers of up to 48 KiB.
+pub(crate) const DRM_ASAHI_FEATURE_TILE_BUFFER_48K: u64 =
+    uapi::DRM_ASAHI_FEATURE_TILE_BUFFER_48K as u64;
+/// The firmware takes the direct compute launch that carries thread-invariant spill in word 1.
+pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH: u64 =
+    uapi::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH as u64;
 /// Compute commands may declare a stream that ends with a memory-scoped flush
 /// (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
 pub(crate) const DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION: u64 =
@@ -274,13 +280,15 @@ impl SyncItem {
         in_count: u32,
         out_count: u32,
         allow_cumulative: bool,
-    ) -> Result<KVec<SyncItem>> {
+    ) -> Result<KVVec<SyncItem>> {
         let count = in_count.checked_add(out_count).ok_or(EOVERFLOW)?;
 
         const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_sync>();
         const CHUNK: usize = 8;
         let size = STRIDE.checked_mul(count as usize).ok_or(EOVERFLOW)?;
-        let mut vec = KVec::with_capacity(count as usize, GFP_KERNEL)?;
+        // Userspace sets the count. Charge the allocation to the caller and
+        // allow noncontiguous backing pages.
+        let mut vec = KVVec::with_capacity(count as usize, GFP_KERNEL_ACCOUNT)?;
         let mut anchor = None;
 
         // Read each record once in small stack chunks so validation and use see the
@@ -313,7 +321,7 @@ impl SyncItem {
                 }
                 vec.push(
                     Self::parse_one(file, sync, i >= in_count, allow_cumulative)?,
-                    GFP_KERNEL,
+                    GFP_KERNEL_ACCOUNT,
                 )?;
             }
             base += chunk as u32;
@@ -377,7 +385,7 @@ pub(crate) struct TableQueue {
     queue: KBox<dyn queue::Queue>,
     /// Reusable staging buffer for `SUBMIT` command buffers, avoiding per-submit heap
     /// allocations and keeping large command buffers off the kernel stack.
-    cmdbuf: KVec<u8>,
+    cmdbuf: KVVec<u8>,
     _share: Option<queue_share::Share>,
 }
 
@@ -387,13 +395,13 @@ impl TableQueue {
 
     /// Takes the cached command-buffer staging allocation so userspace copies run outside the
     /// queue mutex (preventing `queue.lock()` -> `mmap_lock` lock-order inversion).
-    fn take_cmdbuf(&mut self) -> KVec<u8> {
+    fn take_cmdbuf(&mut self) -> KVVec<u8> {
         core::mem::take(&mut self.cmdbuf)
     }
 
     /// Returns a cleared command-buffer allocation to the per-queue cache when within the
     /// reuse capacity cap; oversized buffers are dropped.
-    fn return_cmdbuf(&mut self, mut buf: KVec<u8>) {
+    fn return_cmdbuf(&mut self, mut buf: KVVec<u8>) {
         buf.clear();
         if buf.capacity() > 0
             && buf.capacity() <= Self::REUSE_CMDBUF_CAP
@@ -404,11 +412,11 @@ impl TableQueue {
     }
 }
 
-fn copy_cmdbuf_from_user(buf: &mut KVec<u8>, addr: u64, size: usize) -> Result {
+fn copy_cmdbuf_from_user(buf: &mut KVVec<u8>, addr: u64, size: usize) -> Result {
     buf.clear();
     UserSlice::new(UserPtr::from_addr(addr as usize), size)
         .reader()
-        .read_all(buf, GFP_KERNEL)
+        .read_all(buf, GFP_KERNEL_ACCOUNT)
 }
 
 impl Deref for TableQueue {
@@ -789,7 +797,7 @@ impl File {
         let gpu = &reg_data.gpu;
         let file_id = file.inner().id;
         let vm = gpu
-            .new_vm_for_file(kernel_range.clone(), file_id)?
+            .new_vm_for_file(kernel_range.clone(), file_id, &file.inner().mem)?
             .with_memory_client(file.inner().mem.clone());
         // G16 registers a retained backend owner before returning this VM. Any later
         // allocation can fail before file::Vm exists to run its normal close path.
@@ -1242,7 +1250,7 @@ impl File {
                 entry.kernel_range.clone(),
             )
         };
-        let mut batch = mmu::PreparedUserBindBatch::new(count)?;
+        let mut batch = mmu::PreparedUserBindBatch::new(&vm, count)?;
         let mut unmaps = 0;
         // A fresh reader per declared stride also skips extension bytes in longer records.
         for bytes in bytes.chunks_exact(stride) {
@@ -1310,7 +1318,6 @@ impl File {
         }
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
-        vm.bo_deferred_cleanup();
         Ok(0)
     }
 
@@ -1847,7 +1854,7 @@ impl File {
         resv.fill(Arc::pin_init(
             new_mutex!(TableQueue {
                 queue,
-                cmdbuf: KVec::new(),
+                cmdbuf: KVVec::new(),
                 _share: share,
             }),
             GFP_KERNEL,

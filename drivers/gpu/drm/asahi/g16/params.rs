@@ -102,6 +102,19 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         } else {
             0
         }
+        | if gpu.cfg.max_tile_buffer >= hw::sizes::TILE_BUFFER_48K {
+            crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K
+        } else {
+            0
+        }
+        // The G15 27.2 firmware takes the HAL200-form direct compute launch, spill word
+        // included, while the GPU's HAL generation stays HAL_LEGACY: report the launch on its
+        // own (hw::FwAbi::compute_ti_spill_launch).
+        | if gpu.abi.compute_ti_spill_launch() {
+            crate::file::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
+        } else {
+            0
+        }
         | crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS
         | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
     params.gpu_generation = gpu.cfg.gpu_generation;

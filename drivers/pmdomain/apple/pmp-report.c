@@ -46,6 +46,7 @@
 #include "pmp-dram.h"
 #include "pmp-ane.h"
 #include "pmp-floor-gov.h"
+#include "pmp-handoff.h"
 
 #define PMP_REPORT_READY 0x1
 
@@ -111,7 +112,7 @@ struct apple_pmp_report {
 	struct device *ane_owner;
 	const struct apple_pmp_report_offsets *offsets;
 	void __iomem *base;
-	/* Protects the request word, @shadow, @known and @defer. */
+	/* Protects the request word, @shadow, @known, @always_on and @defer. */
 	spinlock_t lock;
 	struct list_head list;
 	struct dentry *debugfs;
@@ -122,6 +123,11 @@ struct apple_pmp_report {
 	u64 known;
 	/* Bits whose drivers withdraw them at the sleep's commit, with the PMP still running. */
 	u64 commit_owned;
+	/*
+	 * Bits of the always-on entries: their blocks, the CPU clusters among them, may run up
+	 * to the sleep's commit, so a sleep doesn't wait for their acknowledgment to go.
+	 */
+	u64 always_on;
 	/*
 	 * Requests are held in memory until the PMP runs (@defer_requests), and
 	 * while it's stopped for a system sleep.
@@ -596,6 +602,8 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 		rep->defer = true;
 		spin_unlock_irqrestore(&rep->lock, flags);
 
+		/* The boot CPU's own cluster stays acknowledged while it runs this. */
+		withdrawn &= ~rep->always_on;
 		if (withdrawn && readq_poll_timeout(rep->base + offs->actual, val,
 						    !(val & withdrawn), 100, 50000))
 			dev_warn(rep->dev, "PMP still acknowledges withdrawn requests %#llx (ack %#llx)\n",
@@ -2467,6 +2475,23 @@ static int apple_pmp_report_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops, apple_pmp_report_suspend,
 				apple_pmp_report_resume);
 
+/*
+ * Whether to wait for the PMP to run. A report that names an enabled PMP in
+ * apple,pmp whose board values the boot loader did not fill in keeps its
+ * requests to itself: that PMP never starts. Any other report waits for it.
+ */
+static bool apple_pmp_report_pmp_handed_over(struct apple_pmp_report *rep)
+{
+	struct device_node *pmp = of_parse_phandle(rep->dev->of_node, "apple,pmp", 0);
+	bool wait = !pmp || !of_device_is_available(pmp) ||
+		    apple_pmp_has_board_values(pmp);
+
+	if (!wait)
+		dev_info(rep->dev, "%pOF was not handed over; not waiting for it\n", pmp);
+	of_node_put(pmp);
+	return wait;
+}
+
 static int apple_pmp_report_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2558,7 +2583,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create child devices\n");
 
-	if (rep->defer)
+	if (rep->defer && apple_pmp_report_pmp_handed_over(rep))
 		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &rep->ready_work, 0);
 
@@ -2591,7 +2616,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	/* Native G15 explicitly opts into the gate's halted-PMP handoff. */
 	.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK),
 	.name = "T6030",
-	.fallback = "apple_t6030_display.enable=0",
+	.fallback = "chosen.asahi,t6030-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6030-pmgr-pwrstate",
 	.devices_ordered = true,
 };
@@ -2615,7 +2640,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.status = 0x10,
 	.starts_pmp = true,
 	.name = "T8122",
-	.fallback = "apple_t8122_display.enable=0",
+	.fallback = "chosen.asahi,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
 };
 
@@ -2641,7 +2666,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.status = 0x10,
 	.starts_pmp = true,
 	.name = "T6031",
-	.fallback = "leave out apple_t6031_display.enable=1",
+	.fallback = "chosen.asahi,t6031-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6031-pmgr-pwrstate",
 	.devices_ordered = true,
 };
@@ -3542,6 +3567,13 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(node, "apple,always-on")) {
 		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+		if (rep) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rep->lock, flags);
+			rep->always_on |= BIT_ULL(ent->id);
+			spin_unlock_irqrestore(&rep->lock, flags);
+		}
 		ret = apple_pmp_report_entry_set_state(&ent->genpd, true);
 		if (ret && ent->native_owner)
 			goto err_free;

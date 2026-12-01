@@ -10,21 +10,21 @@ mod identity;
 use super::{
     freelist::{RenderId, RenderIds, RenderPool},
     fw::{context as fw, queue::Policy},
-    object::{Allocator, CpuMap, Family, KernelObject, Pool, PooledObject, ReturnMark},
+    object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject, ReturnMark},
     status::VmStatus,
 };
 use crate::mmu::{self, ExecutionContext, Vm, UAT_PGSZ};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use identity::{Order, RenderSlots, WorkStates, FREE, NODE_STRIDE, STATE_COUNT};
+use identity::{Order, OrderWake, RenderSlots, WorkStates, FREE, NODE_STRIDE, STATE_COUNT};
 
 /// Both of a context's render channels are bound to other pairs whose publications have not
 /// all retired: the publisher waits for that retirement.
 pub(crate) const RENDER_CHANNEL_PENDING: Error = ERECALLCONFLICT;
 use super::job::Engine;
 use kernel::{
-    new_mutex,
+    new_condvar, new_mutex,
     prelude::*,
-    sync::{Arc, Mutex},
+    sync::{Arc, CondVar, CondVarTimeoutResult, Mutex},
 };
 
 const QOS_IDS: usize = 128;
@@ -241,11 +241,17 @@ pub(crate) struct Context {
     compute_returns: Arc<super::availability::Availability>,
     /// The order in which this context's ioctls take work-state nodes.
     order: Arc<Mutex<Order>>,
+    /// Woken when `order`'s turn moves after a submitter waited on a full order window.
+    order_wait: Arc<CondVar>,
     work: Arc<Mutex<WorkStorage>>,
     work_base: u64,
     /// How far the work storage's address reached the firmware, kept up to date by every
     /// accessor that hands it out (A18 Pro, cached storage only; see [`ReturnMark`]).
     work_mark: Option<Arc<ReturnMark>>,
+    /// Whether the work storage's or the scheduler page's address reached the firmware, set by
+    /// the same accessors, by [`Self::scheduler_va`] and at publication. Until then a pooled
+    /// one that had no cache slot is unmapped as soon as it is dropped ([`Exposure`]).
+    exposure: Arc<Exposure>,
     render: Arc<Mutex<Option<Arc<RenderPool>>>>,
     /// The render pool identity taken with the context
     /// ([`super::fw::Variant::render_id_at_create`]), until its render pool takes it over or
@@ -288,20 +294,25 @@ impl Context {
         } else {
             mmu::PROT_GPU_FW_SHARED_RW
         };
+        let exposure = Arc::new(Exposure::new(), GFP_KERNEL)?;
+        // The scheduler page sits in the upper half, which every execution context includes,
+        // and only the firmware reads and writes it: it is firmware-only.
         let mut scheduler = if alloc.uat.is_m5() {
-            SchedulerStorage::Retained(pool.allocate(
+            let mut object = pool.allocate(
                 alloc,
                 Family::Scheduler,
                 UAT_PGSZ,
                 0,
-                kernel_prot,
+                mmu::PROT_FW_SHARED_RW,
                 CpuMap::WriteCombined,
-            )?)
+            )?;
+            object.defer_once_exposed(&exposure);
+            SchedulerStorage::Retained(object)
         } else {
             SchedulerStorage::Ordinary(alloc.kernel(
                 UAT_PGSZ,
                 UAT_PGSZ as u64,
-                mmu::PROT_GPU_FW_SHARED_RW,
+                mmu::PROT_FW_SHARED_RW,
                 CpuMap::WriteCombined,
             )?)
         };
@@ -328,6 +339,7 @@ impl Context {
             kernel_prot,
             CpuMap::WriteCombined,
         )?;
+        object.defer_once_exposed(&exposure);
         let work_base = object.gpu_va();
         let work_mark = object.return_mark();
         object.write(
@@ -357,6 +369,8 @@ impl Context {
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
             Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+        let order_wait =
+            Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,
@@ -381,9 +395,11 @@ impl Context {
             state_returns,
             compute_returns,
             order,
+            order_wait,
             work,
             work_base,
             work_mark,
+            exposure,
             render,
             render_id,
             render_blocks: AtomicUsize::new(super::fw::freelist::RENDER_BLOCKS),
@@ -478,7 +494,10 @@ impl Context {
     pub(crate) fn qos_id(&self) -> u8 {
         self.qos.id
     }
+    /// The scheduler page's address. Every caller may hand it to the firmware, so it counts as
+    /// exposed from here on ([`Exposure`]).
     pub(crate) fn scheduler_va(&self) -> u64 {
+        self.exposure.expose();
         self.scheduler.gpu_va()
     }
     /// Installed physical channels retain this page after the logical execution
@@ -562,6 +581,7 @@ impl Context {
     }
     /// The work storage's address is being handed to the firmware.
     fn expose_work(&self) {
+        self.exposure.expose();
         if let Some(mark) = &self.work_mark {
             mark.expose();
         }
@@ -627,6 +647,7 @@ impl Context {
         self.published.load(Ordering::Acquire)
     }
     pub(crate) fn mark_published(&self) {
+        self.exposure.expose();
         self.hold.mark_seen();
         self.qos.seen.store(true, Ordering::Release);
         self.published.store(true, Ordering::Release);
@@ -720,6 +741,83 @@ impl Context {
     }
 }
 
+/// Waits interruptibly for an admission ordinal while `ORDER_WINDOW` ioctls are
+/// queued ahead of the oldest waiting one, returning `EBUSY` if the turn does
+/// not move within 1 s, `EIO` on VM loss, or `ERESTARTSYS` on signals.
+fn assign_order(order: &Mutex<Order>, order_wait: &CondVar, status: &VmStatus) -> Result<u64> {
+    let mut guard = order.lock();
+    if let Some(ordinal) = guard.assign() {
+        return Ok(ordinal);
+    }
+    const ORDER_WAIT_NS: u64 = 1_000_000_000;
+    let deadline = super::now_ns().saturating_add(ORDER_WAIT_NS);
+    loop {
+        if status.get() != 0 {
+            return Err(EIO);
+        }
+        if let Some(ordinal) = guard.assign() {
+            return Ok(ordinal);
+        }
+        let remaining = deadline.saturating_sub(super::now_ns());
+        if remaining == 0 {
+            return Err(EBUSY);
+        }
+        let slice_ms = (remaining.div_ceil(1_000_000) as u32).clamp(1, 50);
+        let jiffies = kernel::time::msecs_to_jiffies(slice_ms);
+        if matches!(
+            order_wait.wait_interruptible_timeout(&mut guard, jiffies),
+            CondVarTimeoutResult::Signal { .. }
+        ) {
+            return Err(ERESTARTSYS);
+        }
+    }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(super) const ORDER_WINDOW: u64 = identity::ORDER_WINDOW;
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(super) struct TestOrderWindow {
+    order: core::pin::Pin<KBox<Mutex<Order>>>,
+    wait: core::pin::Pin<KBox<CondVar>>,
+    status: Arc<VmStatus>,
+    first: Option<u64>,
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+impl TestOrderWindow {
+    pub(super) fn new_full() -> Result<Self> {
+        let order = KBox::pin_init(new_mutex!(Order::new(), "G17 test order"), GFP_KERNEL)?;
+        let wait = KBox::pin_init(new_condvar!("G17 test order wait"), GFP_KERNEL)?;
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL)?;
+        let first = {
+            let mut guard = order.lock();
+            let first = guard.assign().ok_or(EBUSY)?;
+            for _ in 1..identity::ORDER_WINDOW {
+                let _ = guard.assign().ok_or(EBUSY)?;
+            }
+            first
+        };
+        Ok(Self {
+            order,
+            wait,
+            status,
+            first: Some(first),
+        })
+    }
+
+    pub(super) fn assign(&self) -> Result<u64> {
+        assign_order(&self.order, &self.wait, &self.status)
+    }
+
+    pub(super) fn leave_oldest(&mut self) -> bool {
+        let Some(first) = self.first.take() else {
+            return false;
+        };
+        self.order.lock().leave(first).submitters
+    }
+}
+
 /// Shared by all engines of one ioctl. Queued work initially consumes no node.
 pub(crate) struct WorkStateLease {
     context: Arc<Context>,
@@ -731,12 +829,24 @@ pub(crate) struct WorkStateLease {
 }
 impl WorkStateLease {
     pub(super) fn status(&self) -> &Arc<VmStatus> { self.context.status() }
-    /// The lease of a new ioctl, ordered after every earlier one of its context. EBUSY while
-    /// too many of the context's ioctls are queued behind its oldest waiting one
-    /// (see `identity::Order`).
+    /// The lease of a new ioctl, ordered after every earlier one of its context. Waits
+    /// interruptibly while too many of the context's ioctls are queued behind its oldest
+    /// waiting one (see `identity::Order`), returning EBUSY only if the turn does not move
+    /// within the backpressure window.
     pub(crate) fn deferred(context: Arc<Context>) -> Result<Self> {
-        let ordinal = context.order.lock().assign().ok_or(EBUSY)?;
+        let ordinal = assign_order(&context.order, &context.order_wait, context.status())?;
         Ok(Self {
+            context,
+            word: AtomicU32::new(FREE),
+            engine: AtomicU8::new(0),
+            ordinal,
+        })
+    }
+    /// An additional lease for splitting a multi-command ioctl, returning `None` once
+    /// `identity::Order` reaches its split cap so new ioctls keep full headroom.
+    pub(crate) fn deferred_split(context: Arc<Context>) -> Option<Self> {
+        let ordinal = context.order.lock().assign_split()?;
+        Some(Self {
             context,
             word: AtomicU32::new(FREE),
             engine: AtomicU8::new(0),
@@ -773,9 +883,7 @@ impl WorkStateLease {
         let wake = order.admit(self.ordinal);
         drop(order);
         drop(work);
-        if wake {
-            self.context.pass_turn();
-        }
+        self.context.notify_turn(wake);
         Ok(candidate)
     }
     /// The domain a publisher samples before acquire() and waits on after EBUSY.
@@ -870,8 +978,9 @@ impl Drop for WorkStateLease {
         let word = self.word();
         if word != FREE {
             self.context.release_state(word, usize::from(self.engine.load(Ordering::Relaxed)));
-        } else if self.context.order.lock().leave(self.ordinal) {
-            self.context.pass_turn();
+        } else {
+            let wake = self.context.order.lock().leave(self.ordinal);
+            self.context.notify_turn(wake);
         }
     }
 }
@@ -889,6 +998,14 @@ impl Context {
     fn pass_turn(&self) {
         self.state_returns.notify();
         self.compute_returns.notify();
+    }
+    fn notify_turn(&self, wake: OrderWake) {
+        if wake.publishers {
+            self.pass_turn();
+        }
+        if wake.submitters {
+            self.order_wait.notify_all();
+        }
     }
 }
 
