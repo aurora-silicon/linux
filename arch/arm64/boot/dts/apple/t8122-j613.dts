@@ -122,11 +122,22 @@
 	};
 };
 
+/*
+ * The amps' voltage and current sense words reach the speaker ports one bit
+ * clock later than the I2S format places them, as on the J615.
+ */
+&mca {
+	apple,rx-delay-bclks = <1 1 0 0 0 0>;
+};
+
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j613.bin";
 };
 
 &mesa {
+	/* ADT spi2/mesa: data ready on AP GPIO 199 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <199 IRQ_TYPE_EDGE_RISING>;
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j613.bin";
 };

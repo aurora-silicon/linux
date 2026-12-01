@@ -60,6 +60,8 @@ pub(super) const CONFIG: Config = Config {
         // hang this GPU's firmware on grids of more than ten workgroups.
         compute_blocks: 96,
     },
+    // The GPU is restarted after a real sleep, as on T8140.
+    sleep_restart: true,
     ..t6041::BASE
 };
 
@@ -195,6 +197,7 @@ const CHIP: v25g83::Chip = v25g83::Chip {
     power_config_words: POWER_CONFIG_WORDS,
     perf_a_replicate_lanes: false,
     cs_perf_table: true,
+    v26b123: Some(&t6041::CHIP_26B123),
 };
 
 /// What differs from the M4 Pro's power configuration besides the power limit and leakage.
