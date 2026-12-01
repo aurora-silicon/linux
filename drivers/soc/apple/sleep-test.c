@@ -722,6 +722,100 @@ static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
 	}
 }
 
+struct apple_sleep_test_enclave_saved {
+	struct device *dev;
+	int (*stop)(void *data);
+	void *data;
+};
+
+static void apple_sleep_test_enclave_restore(void *data)
+{
+	struct apple_sleep_test_enclave_saved *saved = data;
+
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	apple_sleep_enclave.dev = saved->dev;
+	apple_sleep_enclave.stop = saved->stop;
+	apple_sleep_enclave.data = saved->data;
+}
+
+static int apple_sleep_test_enclave_stop(void *data)
+{
+	return 0;
+}
+
+/* T8103 refuses S2R entry when SEP or AOP is unbound or SEP has no stop callback. */
+static void apple_sleep_test_t8103_gates(struct kunit *test)
+{
+	const struct apple_sleep_soc *soc = &t8103_sleep_soc;
+	struct apple_sleep_test_enclave_saved *saved;
+	struct apple_sleep *s;
+	bool saw_sep = false, saw_aop = false;
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
+	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
+	for (i = 0; i < soc->ngate_coprocs; i++) {
+		const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+
+		KUNIT_ASSERT_NOT_NULL(test, g->compatible);
+		KUNIT_EXPECT_TRUE(test, g->strict_unbound);
+		if (!strcmp(g->compatible, "apple,sep"))
+			saw_sep = true;
+		else if (!strcmp(g->compatible, "apple,t8103-aop"))
+			saw_aop = true;
+	}
+	KUNIT_EXPECT_TRUE(test, saw_sep);
+	KUNIT_EXPECT_TRUE(test, saw_aop);
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		saved->dev = apple_sleep_enclave.dev;
+		saved->stop = apple_sleep_enclave.stop;
+		saved->data = apple_sleep_enclave.data;
+		apple_sleep_enclave.dev = NULL;
+		apple_sleep_enclave.stop = NULL;
+		apple_sleep_enclave.data = NULL;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_enclave_restore, saved),
+			0);
+
+	s->soc = soc;
+	s->gate_count = 2;
+	s->gate[0] = (struct apple_sleep_gate){
+		.name = "sep",
+		.bound = true,
+		.sep = true,
+		.strict_unbound = true,
+	};
+	s->gate[1] = (struct apple_sleep_gate){
+		.name = "aop",
+		.bound = true,
+		.strict_unbound = true,
+	};
+
+	/* SEP bound without registered stop callback must refuse. */
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s));
+
+	/* Both SEP (with stop callback) and AOP bound must pass. */
+	scoped_guard(mutex, &apple_sleep_coprocs_lock)
+		apple_sleep_enclave.stop = apple_sleep_test_enclave_stop;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s));
+
+	/* Unbound SEP must refuse even if a stop callback exists. */
+	s->gate[0].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s));
+	s->gate[0].bound = true;
+
+	/* Unbound AOP must refuse. */
+	s->gate[1].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -739,6 +833,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
+	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	{}
 };
 
