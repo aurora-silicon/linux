@@ -215,10 +215,58 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	dcp_t6041_s2idle_down = saved_s2idle;
 }
 
+/*
+ * Runtime idle gating of the DP2HDMI converter rail requires the fixed HDMI
+ * PHY to be off, no active Type-C route on the pipe, HPD definitively low,
+ * and no prior idle-off transition.
+ */
+static void dcp_t6041_dp2hdmi_idle_guards(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	void *sentinel = dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Missing fixed HDMI prerequisites. */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	dcp->desktop_external = true;
+	dcp->fixed_phy = sentinel;
+	dcp->hdmi_hpd = sentinel;
+	dcp->dp2hdmi_pwren = sentinel;
+
+	/* Never drop the converter rail while the fixed DP PHY is still powered. */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	dcp->t6040_fixed_phy_off = true;
+
+	/* Never drop when HPD is high (plugged) or unreadable (negative error). */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, -EIO));
+
+	/* Never drop if the pipe has been lent to a Type-C route. */
+	dcp->active_typec_route = sentinel;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+	dcp->active_typec_route = NULL;
+
+	/* All preconditions satisfied with HPD low. */
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	/* Once dropped, the guard prevents double-toggling. */
+	dcp->dp2hdmi_idle_off = true;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	/* Restore clears the guard cleanly even without a GPIO handle. */
+	dcp->dp2hdmi_pwren = NULL;
+	dcp_t6041_dp2hdmi_idle_restore(dcp, false);
+	KUNIT_EXPECT_FALSE(test, dcp->dp2hdmi_idle_off);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_dpms_policy),
+	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
 	{}
 };
 

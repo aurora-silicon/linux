@@ -1091,6 +1091,7 @@ struct apple_dcp {
 	bool ext_idle_armed;
 	bool ext_idle_paused;
 	bool ext_idle_domains_off;
+	bool dp2hdmi_idle_off;
 	bool ext_idle_initialized;
 	bool ext_idle_suspended;
 	bool t6041_ext_idle_ok;

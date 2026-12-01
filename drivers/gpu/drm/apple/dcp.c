@@ -8547,6 +8547,7 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	dcp->hdmi_hpd = NULL;
 	dcp->hdmi_pwren = NULL;
 	dcp->dp2hdmi_pwren = NULL;
+	dcp->dp2hdmi_idle_off = false;
 	dcp->phy = NULL;
 	dcp->fixed_phy = NULL;
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
@@ -12532,6 +12533,40 @@ static void dcp_t6041_ext_idle_close_all(void)
 		pr_debug("apple-dcp: T6041 ext idle close iteration returned %d\n", ret);
 }
 
+/* The most the converter's rails take to come up: probe's wait for them before the link. */
+#define DCP_T6040_RAILS_MS	100
+
+static bool dcp_t6041_dp2hdmi_can_idle_off(struct apple_dcp *dcp, int hpd)
+{
+	return dcp_t6040_fixed_hdmi(dcp) &&
+	       dcp->t6040_fixed_phy_off &&
+	       dcp->dp2hdmi_pwren &&
+	       !dcp->dp2hdmi_idle_off &&
+	       hpd == 0;
+}
+
+static void dcp_t6041_dp2hdmi_idle_off(struct apple_dcp *dcp)
+{
+	if (!dcp_t6040_fixed_hdmi(dcp) || !dcp->t6040_fixed_phy_off ||
+	    !dcp->dp2hdmi_pwren || dcp->dp2hdmi_idle_off)
+		return;
+	if (!dcp_t6041_dp2hdmi_can_idle_off(dcp, gpiod_get_value_cansleep(dcp->hdmi_hpd)))
+		return;
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+	dcp->dp2hdmi_idle_off = true;
+}
+
+static void dcp_t6041_dp2hdmi_idle_restore(struct apple_dcp *dcp, bool settle)
+{
+	if (!dcp->dp2hdmi_idle_off)
+		return;
+	if (dcp->dp2hdmi_pwren)
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+	dcp->dp2hdmi_idle_off = false;
+	if (settle && dcp->dp2hdmi_pwren)
+		msleep(DCP_T6040_RAILS_MS);
+}
+
 static int dcp_t6041_ext_idle_domains_off(struct apple_dcp *dcp)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
@@ -12558,16 +12593,18 @@ static int dcp_t6041_ext_idle_domains_off(struct apple_dcp *dcp)
 	dcp_pmc_set(dcp, host->t6041_power.pmc_dcp, false);
 
 	/*
-	 * Power off fixed HDMI DP PHY (e.g., ATC3) only after ext0 firmware
-	 * and its display domains are completely off; keep +5V/converter rails
-	 * up so hdmi_hpd_irq still detects hotplug. The fixed crossbar is
-	 * deselected after ext_idle_lock drops under dcp_typec_fabric_lock.
+	 * Power off fixed HDMI DP PHY (e.g., ATC3) and the DP-to-HDMI converter
+	 * rail only after ext0 firmware and its display domains are completely
+	 * off and HDMI HPD is low. Keep hdmi_pwren (+5V HPD sense rail) HIGH so
+	 * hdmi_hpd_irq still detects hotplug. The fixed crossbar is deselected
+	 * after ext_idle_lock drops under dcp_typec_fabric_lock.
 	 */
 	if (dcp_t6040_fixed_hdmi(dcp) && !dcp->t6040_fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
 		dcp->t6040_fixed_phy_off = true;
 	}
+	dcp_t6041_dp2hdmi_idle_off(dcp);
 	return 0;
 }
 
@@ -12584,6 +12621,12 @@ static int dcp_t6041_ext_idle_wake_start(struct apple_dcp *dcp)
 	chain = dcp_t6040_ext_chain(host, dcp);
 	if (!chain)
 		return -ENODEV;
+
+	/*
+	 * Re-enable the DP-to-HDMI converter rail and let it settle before
+	 * powering up dcpext0 and its fixed DP PHY (atcphy3), matching probe.
+	 */
+	dcp_t6041_dp2hdmi_idle_restore(dcp, true);
 
 	if (!dcp_t6040_word_up(chain->domains[0]))
 		to |= BIT(0);
@@ -12745,6 +12788,7 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
 	scoped_guard(mutex, &dcp->ext_idle_lock) {
 		if (wake && dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
 			dcp_ext_idle_wake_locked(dcp);
+		dcp_t6041_dp2hdmi_idle_restore(dcp, false);
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_CLOSED);
 	}
 }
@@ -12947,8 +12991,9 @@ static bool dcp_ext_idle_off_work_locked(struct apple_dcp *dcp)
 
 	dcp->ext_idle_armed = false;
 	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_OFF);
-	dev_dbg(dcp->dev, "dcpext idle: powered off%s in %lld ms\n",
+	dev_dbg(dcp->dev, "dcpext idle: powered off%s%s in %lld ms\n",
 		dcp->t6040_fixed_phy_off ? " (+phy)" : "",
+		dcp->dp2hdmi_idle_off ? " (+dp2hdmi)" : "",
 		ktime_ms_delta(ktime_get(), start));
 	return true;
 
@@ -15513,9 +15558,6 @@ static int dcp_t6040_ext_start_one(struct device *dev, void *data)
 	return 0;
 }
 
-/* The most the converter's rails take to come up: probe's wait for them before the link. */
-#define DCP_T6040_RAILS_MS	100
-
 /*
  * The fixed HDMI output given back before the sleep (dcp_t6040_ext_link_down()): the converter's
  * rail on, its DP PHY set up from the start as probe does, then the converter up before the link
@@ -15648,11 +15690,15 @@ static int dcp_t6041_ext_idle_resume_one(struct device *dev, void *data)
 		return 0;
 	if (dcp->ext_idle_suspended) {
 		dcp->ext_idle_suspended = false;
+		if (dcp->hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
 		dcp_enable_typec_work(dcp);
 		if (dcp->hdmi_hpd_irq)
 			dcp_fabric_run_resume(&dcp_resume_ops, dcp);
 	} else if (READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_OFF &&
 		   dcp->hdmi_hpd_irq) {
+		if (dcp->hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
 		dcp_fabric_hdmi_resume(dcp);
 	}
 	return 0;
@@ -15680,8 +15726,8 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, host,
 						     dcp_t6040_ext_start_one);
 		if (!ret)
-			driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
-					       dcp_t6041_ext_idle_resume_one);
+			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+						     dcp_t6041_ext_idle_resume_one);
 		return ret;
 	}
 	if (step == DCP_S2R_WORDS_DOWN) {
