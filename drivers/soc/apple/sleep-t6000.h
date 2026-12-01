@@ -233,7 +233,6 @@ static struct t6000_sleep {
 	/* The PMP, whose stop lets the commit take the memory clock down */
 	struct device_node *pmp_np;
 	/* The boot core, which takes its WFI last */
-	u64 boot_mpidr;
 
 	/* This attempt */
 	bool committed, quiesce, pmp_idled;
@@ -445,11 +444,22 @@ static void t6000_sleep_cpu_restore(u64 mpidr)
  * them. The data cache off and L1 written back and invalidated by set and way (the L2 and the
  * memory cache are the hardware's), the timers off, ACC_OVRD then CYC_OVRD written, then WFI
  * until the power goes. Uses no stack once the cache is off. Never returns.
+ *
+ * int t6000_cpu_sleep(u64 cyc_ovrd, u64 acc_ovrd): the same for the boot core, the last one.
+ * A pending fast IPI is acknowledged before each WFI, as on T8103. Another interrupt already
+ * pending keeps the core from powering down and its WFI returns at once: the data cache goes
+ * back on and it returns -EBUSY rather than wait there for the watchdog.
  */
 asm("	.pushsection .text, \"ax\"\n"
 "	.type	t6000_cpu_off, %function\n"
 "t6000_cpu_off:\n"
-"	msr	daifset, #0xf\n"
+"	mov	x11, #0\n"
+"	b	0f\n"
+"	.size	t6000_cpu_off, . - t6000_cpu_off\n"
+"	.type	t6000_cpu_sleep, %function\n"
+"t6000_cpu_sleep:\n"
+"	mov	x11, #1\n"
+"0:	msr	daifset, #0xf\n"
 "	mrs	x3, sctlr_el1\n"
 "	bic	x3, x3, #(1 << 2)\n"
 "	msr	sctlr_el1, x3\n"
@@ -484,13 +494,24 @@ asm("	.pushsection .text, \"ax\"\n"
 "3:	msr	s3_5_c15_c6_0, x1\n"	/* ACC_OVRD */
 "	msr	s3_5_c15_c5_0, x0\n"	/* CYC_OVRD */
 "	isb\n"
-"4:	dsb	sy\n"
+"	mov	x9, #1\n"
+"4:	msr	s3_5_c15_c1_1, x9\n"	/* IPI_SR: a fast IPI ends WFI */
+"	dsb	sy\n"
+"	isb\n"
 "	wfi\n"
+"	cbnz	x11, 5f\n"
 "	b	4b\n"
-"	.size	t6000_cpu_off, . - t6000_cpu_off\n"
+"5:	mrs	x3, sctlr_el1\n"
+"	orr	x3, x3, #(1 << 2)\n"
+"	msr	sctlr_el1, x3\n"
+"	isb\n"
+"	mov	x0, #-16\n"	/* -EBUSY */
+"	ret\n"
+"	.size	t6000_cpu_sleep, . - t6000_cpu_sleep\n"
 "	.popsection\n"
 );
 void t6000_cpu_off(u64 cyc_ovrd, u64 acc_ovrd);
+int t6000_cpu_sleep(u64 cyc_ovrd, u64 acc_ovrd);
 
 /* macOS's enableCluster(false): the target to 0; a CPU cluster goes down with its cores */
 static void t6000_cluster_write(struct t6000_sleep *t, unsigned int i)
@@ -515,25 +536,49 @@ static void t6000_cluster_eacc(struct t6000_sleep *t)
 
 /*
  * On every core before its last WFI: no retention, woken by a reset; IRQ and FIQ modes 0 so
- * a wake interrupt still reaches the core. The boot core, the last one, first gives its own
- * cluster's target a last chance, as macOS does after it releases the others.
+ * a wake interrupt still reaches the core.
  */
+static void t6000_deep_ovrd(u64 *cyc, u64 *acc)
+{
+	*cyc &= ~(T6000_CYC_WFI_MODE | T6000_CYC_IRQ_MODE | T6000_CYC_FIQ_MODE);
+	*cyc |= FIELD_PREP(T6000_CYC_WFI_MODE, 3) | T6000_CYC_DISABLE_WFI_RET;
+	*acc &= ~(T6000_ACC_PWR_DN_SRM | T6000_ACC_DIS_L2_FLUSH | T6000_ACC_TRAIN_DOWN_LINK |
+		  T6000_ACC_POWER_DOWN_CPM);
+	*acc |= FIELD_PREP(T6000_ACC_PWR_DN_SRM, 3) | FIELD_PREP(T6000_ACC_DIS_L2_FLUSH, 2) |
+		FIELD_PREP(T6000_ACC_TRAIN_DOWN_LINK, 3) | FIELD_PREP(T6000_ACC_POWER_DOWN_CPM, 3) |
+		T6000_ACC_DISABLE_PIO_ON_WFI | T6000_ACC_DEEP_SLEEP;
+}
+
+/* A stopped core's last WFI; the boot core's is t6000_sleep_boot_sleep() */
 static void t6000_deep_wfi_arm(void)
 {
 	u64 cyc = read_sysreg_s(T6000_CYC_OVRD), acc = read_sysreg_s(T6000_ACC_OVRD);
 
-	if ((read_cpuid_mpidr() & MPIDR_HWID_BITMASK) == t6000_sleep.boot_mpidr)
-		t6000_cluster_eacc(&t6000_sleep);
-
-	cyc &= ~(T6000_CYC_WFI_MODE | T6000_CYC_IRQ_MODE | T6000_CYC_FIQ_MODE);
-	cyc |= FIELD_PREP(T6000_CYC_WFI_MODE, 3) | T6000_CYC_DISABLE_WFI_RET;
-	acc &= ~(T6000_ACC_PWR_DN_SRM | T6000_ACC_DIS_L2_FLUSH | T6000_ACC_TRAIN_DOWN_LINK |
-		 T6000_ACC_POWER_DOWN_CPM);
-	acc |= FIELD_PREP(T6000_ACC_PWR_DN_SRM, 3) | FIELD_PREP(T6000_ACC_DIS_L2_FLUSH, 2) |
-	       FIELD_PREP(T6000_ACC_TRAIN_DOWN_LINK, 3) | FIELD_PREP(T6000_ACC_POWER_DOWN_CPM, 3) |
-	       T6000_ACC_DISABLE_PIO_ON_WFI | T6000_ACC_DEEP_SLEEP;
+	t6000_deep_ovrd(&cyc, &acc);
 	t6000_cpu_off(cyc, acc);
 	unreachable();
+}
+
+static void t6000_quiesce_restore(struct t6000_sleep *t);
+static void t6000_spmi_restore(struct t6000_sleep *t);
+
+/*
+ * The boot core, the last one, first gives its own cluster's target a last chance, as macOS
+ * does after it releases the others. Back only if an interrupt already pending ended its WFI:
+ * the sleep is given up, and the quiesce and the RTC alarm's vector go back first.
+ */
+static int t6000_sleep_boot_sleep(void)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	u64 cyc = read_sysreg_s(T6000_CYC_OVRD), acc = read_sysreg_s(T6000_ACC_OVRD);
+	int ret;
+
+	t6000_cluster_eacc(t);
+	t6000_deep_ovrd(&cyc, &acc);
+	ret = t6000_cpu_sleep(cyc, acc);
+	t6000_quiesce_restore(t);
+	t6000_spmi_restore(t);
+	return ret;
 }
 
 /* The late image touches SIO's CPU, mailbox and DARTs only while SIO's CPU word is on. */
@@ -733,7 +778,6 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	t->pmp_np = of_find_compatible_node(NULL, NULL, "apple,t6000-pmp-v2");
 	if (t->pmp_np && devm_add_action_or_reset(s->dev, apple_sleep_put_node, t->pmp_np))
 		return -ENOMEM;
-	t->boot_mpidr = s->soc->boot_mpidr;
 
 	ret = apple_sleep_read_wake_sources(s);
 	if (ret)
@@ -1784,6 +1828,7 @@ static const struct apple_sleep_gate_coproc t6000_gate_coprocs[] = {
 
 static const struct apple_sleep_ops t6000_sleep_ops = {
 	.deep_wfi_arm = t6000_deep_wfi_arm,
+	.boot_sleep = t6000_sleep_boot_sleep,
 	.resume = cpu_resume,
 	/* Wake-armed lines stay open for the last WFI, as the AIC's syscore suspend left them */
 	.aic_mask_all = aic_sleep_mask_all_but_wake,

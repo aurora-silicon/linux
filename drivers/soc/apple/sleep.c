@@ -578,6 +578,12 @@ struct apple_sleep_extra_off {
 struct apple_sleep_ops {
 	/* What makes a core's last WFI end in a reset, after its timers are masked */
 	void (*deep_wfi_arm)(void);
+	/*
+	 * Optional: the boot core's last WFI, in place of deep_wfi_arm's, for a SoC whose commit
+	 * gives up when an interrupt already pending ends it. Returns only then, with the data
+	 * cache back on; .enter then restarts the machine.
+	 */
+	int (*boot_sleep)(void);
 	/* Once the other cores stop: the I/O domains the commit lowers itself, ANS's last */
 	void (*lower_io)(struct apple_sleep *s);
 	/*
@@ -6320,6 +6326,23 @@ static void __noreturn sleep_boot_wfi(struct apple_sleep *s)
 	}
 }
 
+/*
+ * On a SoC with boot_sleep: the same, but an interrupt already pending that ends the WFI gives
+ * the sleep up, its peers told and stopped and the other cores down. The entry then returns as
+ * an uncommitted one.
+ */
+static int sleep_boot_sleep(struct apple_sleep *s)
+{
+	int ret;
+
+	/* As sleep_deep_wfi_arm(): a timer left running ends the WFI. */
+	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
+	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
+	ret = s->soc->ops->boot_sleep();
+	s->entry_committed = false;
+	return ret;
+}
+
 /* XNU polls these off just before its complex words. The sleep goes on whatever they read. */
 static void apple_sleep_wait_still_on(struct apple_sleep *s)
 {
@@ -6431,6 +6454,8 @@ static int apple_sleep_commit(unsigned long unused)
 		mdelay(s->soc->boot_wfi_delay_ms);
 	if (s->soc->ops->last_mile == t8142_last_mile && READ_ONCE(sleep_post_commit_ms))
 		t8142_post_commit_probe(s, READ_ONCE(sleep_post_commit_ms));
+	if (s->soc->ops->boot_sleep)
+		return sleep_boot_sleep(s);
 	sleep_boot_wfi(s);
 }
 
