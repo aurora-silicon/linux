@@ -72,6 +72,7 @@
 #include <linux/platform_device.h>
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
+#include <linux/reboot.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
@@ -591,6 +592,14 @@ struct apple_sleep_ops {
 	 * mailbox. No protocol/lifecycle duplication here.
 	 */
 	void (*commit_regs)(struct apple_sleep *s);
+	/*
+	 * Optional, right before commit_regs, for a SoC with commit_stops_cpus and early_context:
+	 * the SoC's quiesce, after which it can still give up, as macOS checks for a raised
+	 * interrupt once more there. Nonzero: it has put its quiesce back; the parked cores are
+	 * released and the entry returns the error, its peers already stopped, and .enter
+	 * restarts the machine.
+	 */
+	int (*commit_quiesce)(struct apple_sleep *s);
 	/* Where the wake enters the kernel with the MMU off: cpu_resume, or a stub ending there */
 	void (*resume)(void);
 	/* Optional, once the mailbox is armed: the last step before the commit word */
@@ -1152,6 +1161,8 @@ struct apple_sleep {
 	} smc;
 	/* This sleep's wake came from the SMC's sources alone. */
 	bool smc_woke_alone;
+	/* The commit gave up after the SMC had slpa: only a restart leads back. */
+	bool no_return;
 	/* A power word the DRAM-kept wake polls stayed latched: this sleep went deep. */
 	bool deep_once;
 	/* Each latched word the commit cleared, as it found it */
@@ -6355,6 +6366,20 @@ static int apple_sleep_commit(unsigned long unused)
 	if (early)
 		udelay(SLEEP_EARLY_WFI_SETTLE_US);
 
+	if (s->soc->ops->commit_quiesce) {
+		int ret = s->soc->ops->commit_quiesce(s);
+
+		/*
+		 * Given up with its parked cores still held (the SoC stops them in commit_regs):
+		 * they go back as at a refusal, and the entry returns as an uncommitted one. Its
+		 * peers were told and stopped: .enter restarts the machine.
+		 */
+		if (ret) {
+			s->entry_committed = false;
+			spin_table_unhold_parked();
+			return ret;
+		}
+	}
 	if (s->soc->ops->commit_regs) {
 		/* A SoC whose irreversible steps share nothing with the ones below. */
 		s->soc->ops->commit_regs(s);
@@ -7042,6 +7067,8 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	return 0;
 }
 
+static void apple_sleep_check_no_return(struct apple_sleep *s);
+
 static int apple_sleep_enter_saved(unsigned long unused)
 {
 	struct apple_sleep *s = apple_sleep;
@@ -7061,17 +7088,34 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	if (ret)
 		return ret;
 	/* cpu_suspend has already saved boot context. Commit never returns. */
-	return apple_sleep_commit(0);
+	ret = apple_sleep_commit(0);
+	/* Unless it gave up, after slpa: see apple_sleep_check_no_return() */
+	s->no_return = true;
+	return ret;
 }
 
 /* A SoC with early_context: the whole entry runs inside cpu_suspend(), on the saved context. */
 static int apple_sleep_enter_early(struct apple_sleep *s)
 {
+	u64 resumes = READ_ONCE(s->mbox->resumes);
 	int ret;
 
 	s->entry_committed = false;
 	s->cntkctl = read_sysreg(cntkctl_el1);
 	ret = cpu_suspend(0, apple_sleep_enter_saved);
+	/* Back through aura's resume, or it counted one meanwhile: the SoC was down after all */
+	if (!ret) {
+		s->no_return = false;
+	} else if (s->no_return) {
+		dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
+		if (READ_ONCE(s->mbox->resumes) != resumes)
+			s->no_return = false;
+	}
+	/*
+	 * Otherwise restart here, still on this core alone with IRQs off: nothing may run on the
+	 * blocks the entry already stopped, as IRQ handlers and the other cores' start would.
+	 */
+	apple_sleep_check_no_return(s);
 	if (ret && s->entry_committed)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	if (!ret) {
@@ -7484,6 +7528,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	}
 
 	apple_sleep->dry_run = apple_sleep->untested && !READ_ONCE(sleep_untested_commit);
+	apple_sleep->no_return = false;
 
 	if (apple_sleep->soc->ops->begin) {
 		ret = apple_sleep->soc->ops->begin(apple_sleep);
@@ -7921,12 +7966,35 @@ static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
 	return any;
 }
 
+/*
+ * A sleep given up in the commit leaves the SMC, which has slpa, and the stopped PMP waiting
+ * for a power cut that never comes. The NVMe, the PCIe ports and the other cores do not come
+ * back from that, so restart while the disk is still in order rather than run on without one.
+ */
+static void apple_sleep_check_no_return(struct apple_sleep *s)
+{
+	if (!s->no_return)
+		return;
+
+	dev_emerg(s->dev, "deep sleep was given up after the point of no return, restarting\n");
+	/* In case the restart needs the SMC */
+	if (s->wdt) {
+		writel(0, s->wdt + WDT_WD1_CTL);
+		writel(0, s->wdt + WDT_WD1_COUNT);
+		writel(5 * WDT_TICKS_PER_S, s->wdt + WDT_WD1_BITE);
+		writel(WDT_WD1_RESET_EN, s->wdt + WDT_WD1_CTL);
+	}
+	emergency_restart();
+}
+
 static void apple_sleep_report(void)
 {
 	struct apple_sleep *s = apple_sleep;
 	const struct apple_sleep_wake_name *names = s->soc->wake_names;
 	int i;
 
+	/* Given up in the commit: .enter restarts before this, which is only a second net */
+	apple_sleep_check_no_return(s);
 	/* Back in Linux, before any device resumes: a reset after this is in the resume. */
 	sleep_note(s, 0x7e);
 	if (s->soc->ops->finish)

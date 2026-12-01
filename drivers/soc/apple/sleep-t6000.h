@@ -1275,17 +1275,15 @@ static void t6000_spmi_restore(struct t6000_sleep *t)
 }
 
 /*
- * The commit, from the stopped coprocessors to the mailbox, in macOS's order: quiesceHW, the
- * memory controllers' words checked, the parked cores stopped and the boot cluster's target,
- * WD1, the late image, the RTC alarm's vector and WD1 again. The shared commit then arms the
- * mailbox and starts the S2R timer. Nothing printed, nothing can fail.
+ * The commit, from the quiesced SoC (t6000_sleep_commit_quiesce()) to the mailbox, in macOS's
+ * order: the memory controllers' words checked, the parked cores stopped and the boot
+ * cluster's target, WD1, the late image, the RTC alarm's vector and WD1 again. The shared
+ * commit then arms the mailbox and starts the S2R timer. Nothing printed, nothing can fail.
  */
 static void t6000_sleep_commit_regs(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
 
-	t->committed = true;
-	t6000_quiesce(t);
 	t6000_go_check(t);
 
 	/* PE_cpu_machine_quiesce: the PMGR has to know each core is down for the sleep */
@@ -1446,6 +1444,27 @@ static void t6000_quiesce_restore(struct t6000_sleep *t)
 	t->mux_n = 0;
 	t->cluster_written = 0;
 	t->afr_cl_valid = false;
+}
+
+/*
+ * The commit's first step: the PMGR's sleep entry, from the stopped coprocessors, then the
+ * interrupt check once more. One raised since .enter's checks would end the last WFI at once,
+ * with the parked cores not yet stopped: give up there, the quiesce put back first. Nothing
+ * printed.
+ */
+static int t6000_sleep_commit_quiesce(struct apple_sleep *s)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+
+	t->committed = true;
+	t6000_quiesce(t);
+	if (read_sysreg(isr_el1) & (PSR_I_BIT | PSR_F_BIT)) {
+		t6000_quiesce_restore(t);
+		/* Given up: as before the commit, until .enter restarts the machine */
+		t->committed = false;
+		return -EBUSY;
+	}
+	return 0;
 }
 
 /* Back on the boot core, the AIC restored, before any other core starts */
@@ -1780,6 +1799,7 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 	.first_stopped = t6000_sleep_gpu_port_off,
 	.prepare_regs = t6000_sleep_prepare_regs,
 	.undo_regs = t6000_sleep_undo_regs,
+	.commit_quiesce = t6000_sleep_commit_quiesce,
 	.commit_regs = t6000_sleep_commit_regs,
 	.wake = t6000_sleep_wake,
 	.finish = t6000_sleep_finish,
