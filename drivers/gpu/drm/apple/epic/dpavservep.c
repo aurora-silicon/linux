@@ -47,7 +47,9 @@ static bool dcpavserv_hdr_class(const char *class)
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
-		 !strcmp(class, "AppleDCPPS186"));
+		 !strcmp(class, "AppleDCPPS186") ||
+		 /* T6050 dcpext0's HDMI converter (dpavservep.c:64-73) */
+		 !strcmp(class, "AppleDCPPS190"));
 }
 
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,

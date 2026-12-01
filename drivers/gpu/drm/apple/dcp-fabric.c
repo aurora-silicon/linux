@@ -29,7 +29,6 @@
 #include "dcp-fabric.h"
 #include "dcp-fabric-effects.h"
 #include "dcp-hdmi.h"
-#include "dcpext_scanout.h"
 #include "ibootep.h"
 #include "dcp-internal.h"
 #include "dptx-service.h"
@@ -1534,7 +1533,6 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 				  dcp_typec_safe_held(dcp);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
-		pipeline->terminal = tunnel && dcpext_scanout_terminal(dcp);
 		pipeline->services_ready = !tunnel ||
 					   dcp_tb_services_ready(dcp);
 		pipeline->external = dcp->external;
@@ -2754,20 +2752,56 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up)
 	return ret ? ret : dcp_dpxbar_link(xbar, true);
 }
 
+/*
+ * Does this pipe's direct Type-C route end on a crossbar output that only
+ * routes on select and runs its clocks with the link? The crossbar says so
+ * (apple_dpxbar_clocks_on_link()). An output whose clocks were brought up
+ * that way is taken down the same way.
+ */
+static bool dcp_typec_xbar_clocks_on_link(struct apple_dcp *dcp)
+{
+	typeof(&apple_dpxbar_clocks_on_link) fn;
+	struct apple_dcp_typec_route *route;
+	bool ret;
+
+	guard(mutex)(&dcp->tb_lock);
+	if (dcp->direct_xbar_up)
+		return true;
+	route = dcp->active_typec_route;
+	if (!route || route->tunnel)
+		return false;
+	fn = symbol_get(apple_dpxbar_clocks_on_link);
+	if (!fn)
+		return false;
+	ret = fn(route->active_xbar ?: route->xbar);
+	symbol_put(apple_dpxbar_clocks_on_link);
+	return ret;
+}
+
 int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up)
 {
 	struct apple_dcp_typec_route *route;
 	struct mux_control *xbar = NULL;
+	bool on_link = false;
 	int ret;
 
-	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_t6041_ext_v27(dcp))
-		return dcp_direct_crossbar_link_t6050(dcp, up);
+	/*
+	 * Firmware 27 drives fixed DP PHYs through the T6050 path below, which
+	 * does nothing for a Type-C route: one on a crossbar whose clocks follow
+	 * the link (the M4 Air's dcpexts on 27.2) must have its output brought up
+	 * with the link here, as on T6030 and the M4 26.6.2 dcpext.
+	 */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_t6041_ext_v27(dcp)) {
+		on_link = dcp_typec_xbar_clocks_on_link(dcp);
+		if (!on_link)
+			return dcp_direct_crossbar_link_t6050(dcp, up);
+	}
 	/*
 	 * On T6030, a T6041 firmware-27 dcpext, a T8132 dcpext and the selected
 	 * native26 pipeline, selecting a crossbar output only routes it;
 	 * link-up enables clocks.
 	 */
-	if (!of_machine_is_compatible("apple,t6030") &&
+	if (!on_link && !of_machine_is_compatible("apple,t6030") &&
 	    !dcp_t6041_ext_v27(dcp) &&
 	    !dcp_is_t8132_ext(dcp) && !dcp_is_ext26(dcp))
 		return 0;

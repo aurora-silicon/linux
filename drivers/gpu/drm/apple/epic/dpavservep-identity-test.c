@@ -166,8 +166,44 @@ static void dpavid_admission(struct kunit *test)
 			c->admitted);
 }
 
+struct dpavid_hdr_case {
+	const char *class;
+	bool hdr;
+};
+
+static const struct dpavid_hdr_case dpavid_hdr_cases[] = {
+	{ "DCPDP13Service", true },
+	{ "DCPDPService", true },
+	{ "AppleDCPDP2HDMI", true },
+	{ "AppleDCPMCDP29XX", true },
+	{ "AppleDCPMCDP2900", true },
+	{ "AppleDCPPS186", true },
+	{ "AppleDCPPS190", true },
+	{ NULL, false },
+	{ "", false },
+	{ "AppleDCPPS19", false },
+	{ "AppleDCPPS1900", false },
+	{ "AppleDCPAgileCDIDPDisplay", false },
+	{ "AppleDCPDPDisplaySACController", false },
+};
+
+static void dpavid_hdr_case_desc(const struct dpavid_hdr_case *c, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", c->class ? c->class : "(null)");
+}
+
+KUNIT_ARRAY_PARAM(dpavid_hdr, dpavid_hdr_cases, dpavid_hdr_case_desc);
+
+static void dpavid_hdr_class(struct kunit *test)
+{
+	const struct dpavid_hdr_case *c = test->param_value;
+
+	KUNIT_EXPECT_EQ(test, dcpavserv_hdr_class(c->class), c->hdr);
+}
+
 static struct kunit_case dpavid_test_cases[] = {
 	KUNIT_CASE_PARAM(dpavid_admission, dpavid_gen_params),
+	KUNIT_CASE_PARAM(dpavid_hdr_class, dpavid_hdr_gen_params),
 	{}
 };
 
