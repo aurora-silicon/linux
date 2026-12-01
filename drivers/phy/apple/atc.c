@@ -5856,7 +5856,8 @@ static int atcphy_cio_stop(struct apple_atcphy *atcphy)
 
 	lockdep_assert_held(&atcphy->lock);
 	if (atcphy->regs.pipehandler &&
-	    atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY) {
+	    (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY ||
+	     atcphy->pipe_pending)) {
 		ret = atcphy_park_pipehandler(atcphy, false);
 		if (ret) {
 			dev_err(atcphy->dev, "PIPE park failed: %d\n", ret);
@@ -7077,6 +7078,8 @@ static int atcphy_mux_update(struct apple_atcphy *atcphy, const struct typec_mux
  */
 static bool atcphy_cio_in_mode(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
+	if (atcphy->pipe_pending)
+		return false;
 	if (mode == APPLE_ATCPHY_MODE_OFF)
 		return !atcphy->cio_powered;
 	if (!atcphy->cio_powered || atcphy->mode != mode || atcphy->mode_dirty)
