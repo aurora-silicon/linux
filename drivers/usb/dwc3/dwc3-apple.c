@@ -264,6 +264,8 @@ struct dwc3_apple {
 	/* Desired syscore ownership, held off only while device prepare must run. */
 	bool sleep_syscore;
 	bool sleep_deep;
+	/* A hibernation epoch: the host is stopped, never kept, see dwc3_apple_pm_notify() */
+	bool sleep_hibernate;
 	bool sleep_pm_online;
 	bool sleep_role_pending;
 	enum dwc3_apple_state sleep_role;
@@ -2055,6 +2057,11 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
+		if (appledwc->sleep_hibernate) {
+			ret = dwc3_apple_sleep_stop(appledwc);
+			dwc3_apple_sleep_take_role(appledwc);
+			return ret;
+		}
 		if (!appledwc->sleep_deep)
 			return 0;
 		in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
@@ -2159,7 +2166,7 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	unsigned long flags;
 	bool start = false;
 
-	if (action == PM_POST_SUSPEND) {
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
 		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 		if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARING ||
 		    appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARED) {
@@ -2180,7 +2187,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 					   msecs_to_jiffies(DWC3_APPLE_SLEEP_START_MS) : 0);
 		return NOTIFY_DONE;
 	}
-	if (action != PM_SUSPEND_PREPARE || !READ_ONCE(appledwc->sleep_pm_online))
+	if ((action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE) ||
+	    !READ_ONCE(appledwc->sleep_pm_online))
 		return NOTIFY_DONE;
 	if (!mutex_trylock(&appledwc->lock))
 		return notifier_from_errno(-EBUSY);
@@ -2198,6 +2206,13 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
 	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
 	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	/*
+	 * A hibernation image is restored after a reboot, with the controller reset and set up
+	 * by the kernel that loaded the image, if at all: no host is kept across it. It is
+	 * stopped before the image, the way a cable disconnect does, and started again from
+	 * scratch once the restored system runs, as after a deep sleep that lost it.
+	 */
+	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE;
 	/* Every admitted epoch must reach device prepare, including a retained host. */
 	dev_pm_syscore_device(appledwc->dev, false);
 	reinit_completion(&appledwc->sleep_stop_done);
