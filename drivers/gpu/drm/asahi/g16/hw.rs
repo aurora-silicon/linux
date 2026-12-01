@@ -546,7 +546,9 @@ pub(crate) mod t8122 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: false,
-        supports_render_scs: false,
+        // Measured on the J615 (26B123): vertex-, geometry- and fragment-stage ray
+        // queries with render scratch run clean. T6030 is not measured yet.
+        supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
