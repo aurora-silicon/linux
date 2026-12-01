@@ -727,11 +727,36 @@ def run(job, timeout):
     (d / 'log').write_text(f'$ {shlex.join(cmd)}\n{text}\nexit: {rc}\n')
     if expect == PASS:
         ok = rc == 0
-        why = '' if ok else f'exit {rc}'
+        why = '' if ok else died(rc) or f'exit {rc}'
     else:
         ok = rc not in (0, 'timeout') and KILL_SIGN.search(text) and not BROKEN_SIGN.search(text)
-        why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else f'exit {rc} without a control failure')
+        why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else died(rc) or f'exit {rc} without a control failure')
     return label, bool(ok), why, took, d / 'log'
+
+
+def died(rc):
+    """Name a signal death: SIGKILL with no timeout is most often the out-of-memory killer, not a test failure."""
+    if not isinstance(rc, int) or rc >= 0:
+        return ''
+    try:
+        name = signal.Signals(-rc).name
+    except ValueError:
+        name = f'signal {-rc}'
+    hint = ' (likely the out-of-memory killer: an infrastructure failure, re-run it)' if rc == -signal.SIGKILL else ''
+    return f'killed by {name}{hint}'
+
+
+def case_reasons(log, not_ok, lines=20):
+    """A suite that keeps one '<case>-failure.log' per failing TAP case (apple-dcp) gets its tail printed here."""
+    out = []
+    for line in not_ok:
+        name = line.split(' - ', 1)[1].strip() if ' - ' in line else ''
+        path = log.parent / 'out' / f'{name}-failure.log'
+        if name and '/' not in name and path.is_file():
+            text = path.read_text(errors='replace').splitlines()
+            out.append(f'--- {line}: {path}')
+            out.extend(text[-lines:])
+    return out
 
 
 def main():
@@ -802,6 +827,10 @@ def run_all(args, work):
         if not_ok:
             print(f'\n=== {label}: failing TAP cases ({len(not_ok)})')
             print('\n'.join(not_ok[:40]))
+            reasons = case_reasons(log, not_ok[:10])
+            if reasons:
+                print(f'\n=== {label}: why they failed')
+                print('\n'.join(reasons))
         print(f'\n=== {label}: last lines of {log}')
         print('\n'.join(text[-40:]))
     return failed
