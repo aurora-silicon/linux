@@ -1109,6 +1109,7 @@ struct State {{
     kept_compute: KVec<Inflight>,
     kept_renders: KVec<RenderFlight>,
     hardware_unreachable: bool,
+    idle_off_allowed: bool,
     gpu_busy_held: bool,
 }}
 
@@ -1183,6 +1184,7 @@ impl Runtime {{
                 kept_compute: KVec::new(),
                 kept_renders: KVec::new(),
                 hardware_unreachable: false,
+                idle_off_allowed: false,
                 gpu_busy_held: false,
             }})),
             idle: CondVar::new(),
