@@ -31,12 +31,11 @@
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/phy.h>
+#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 
 #include "dwc3-apple-state.h"
 
-/* drivers/usb/typec/tipd, through symbol_get(): no load dependency on that module. */
-int tipd_port_replug(struct usb_role_switch *sw, u8 seconds);
 #include "glue.h"
 #include "io.h"
 
