@@ -22,7 +22,7 @@ use super::channel::Channel;
 use super::command::{Command, ComputeCommand, RenderCommand};
 use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt};
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
-use super::fw::graph::{notifier_page, qstate};
+use super::fw::graph::{notifier_page, qstate, sched_ctx};
 use super::fw::work::{self, BarrierType};
 use super::hw::{engine as engine_ids, sizes};
 use super::job::{Completions, Job};
@@ -294,6 +294,18 @@ fn plan_render_barriers(
     }
 }
 
+/// Whether the FS ring's own order already holds FS(N) behind FS(N-1), so that the FS->FS
+/// `fs_dep` barrier of [`plan_render_barriers`] would only re-check a stamp the ring implies.
+///
+/// Every render's FS work goes on the one firmware FS queue, whose works the firmware runs in
+/// ring order: on Metal's FS ring, which carries only each pass's own TA barrier ahead of its
+/// FS work, consecutive passes serialize in ring order without self-event FS->FS barriers. A
+/// predecessor of another VM (`cross_vm_prev`) and any InitBM producer or consumer
+/// (`producer_initbm || init_buffer`) keep the barrier.
+fn fs_ring_orders_prev(cross_vm_prev: bool, producer_initbm: bool, init_buffer: bool) -> bool {
+    !cross_vm_prev && !producer_initbm && !init_buffer
+}
+
 /// Engine of the previous member.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Prev {
@@ -447,6 +459,9 @@ struct Prefix {
     last_fs: u32,
     /// Compute commands staged onto the VM's shared compute UMA descriptor in this prefix.
     uma_delta: u64,
+    /// Staged FS->FS barrier counts committed only after TA producer publication.
+    fs_dep: u64,
+    fs_order: u64,
 }
 
 /// Error provenance must remain independent of errno: EIO can be an ordinary failed VM
@@ -529,6 +544,9 @@ pub(crate) struct Stats {
     pub(crate) job_cmds: u64,
     pub(crate) job_max: u64,
     pub(crate) early: u64,
+    /// FS->FS barriers posted, and those the FS ring's order made unnecessary.
+    pub(crate) fs_dep: u64,
+    pub(crate) fs_order: u64,
     /// Type-0 FS->compute / compute->TA waits.
     pub(crate) fs2c0: u64,
     pub(crate) c2ta0: u64,
@@ -838,6 +856,7 @@ impl Firmware {
         bytes[12..20].copy_from_slice(&zero.to_le_bytes());
         bytes[0x20..0x24].copy_from_slice(&0x80u32.to_le_bytes());
         barrier.write(0, &bytes)?;
+        r.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
         if r.qstate[0].r32(qstate::READ)? != 0
             || r.qstate[0].r32(qstate::WRITE)? != 0
             || r.sched_ctx.r32(0)? & 0xffffff != 0x00ffff
@@ -870,6 +889,7 @@ impl Firmware {
             if now >= deadline {
                 return Err(ETIMEDOUT);
             }
+            self.graph.render.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
             let context = self.graph.render.sched_ctx.r32(0)?;
             let registered = context & 0xff != 0xff
                 && (context >> 8) & 0xff != 0xff
@@ -909,7 +929,7 @@ impl Firmware {
     pub(crate) fn recovery_snapshot(&self) -> Result<[u32; 2 + sizes::COMPUTE_PIPES]> {
         let mut stage = [0u32; 2 + sizes::COMPUTE_PIPES];
         stage[0] = self.graph.render.fw_stamp[0].r32(0)?;
-        stage[1] = self.graph.render.fw_stamp[1].r32(0)?;
+        stage[1] = self.graph.render.notifier.r32(notifier_page::FS_STAMP)?;
         for (p, compute) in self.graph.compute.iter().enumerate() {
             stage[2 + p] = compute.fw_stamp.r32(0)?;
         }
@@ -2491,7 +2511,7 @@ impl Firmware {
                 if engine_behind {
                     return Err(EAGAIN);
                 }
-                let e = job.resources.take_pb()?;
+                let e = job.resources.take_pb_for(heap_blocks)?;
                 if let Err(err) = e.prepare_with_scs_for(
                     self.init.abi.pb_manager(),
                     alloc_slot,
@@ -2507,7 +2527,7 @@ impl Firmware {
             }
         };
         let binding = self.pools.bind(alloc_slot, reused);
-        a.pb_mgr = epoch.manager.va;
+        a.pb_mgr = epoch.manager_va()?;
         a.mgr_misc = epoch.misc.va;
         let r = &self.graph.render;
         let stage = draw.checked_mul(2).ok_or(EOVERFLOW)?;
@@ -2568,7 +2588,7 @@ impl Firmware {
             uma_mgr: a.uma_mgr,
             uma_aux: a.uma_aux,
             uma_gpu: a.uma_gpu,
-            pb_mgr: epoch.manager.va,
+            pb_mgr: epoch.manager_va()?,
             scene_list: 0,
             mgr_misc: epoch.misc.va,
             pb_init_blocks: epoch.heap_blocks(),
@@ -3318,7 +3338,9 @@ impl Firmware {
         let publication = (|| -> Result {
             if render {
                 let a = f.pb_slot as usize;
-                f.pb.as_ref().ok_or(EINVAL)?.expose();
+                let pb = f.pb.as_ref().ok_or(EINVAL)?;
+                pb.expose();
+                pb.publish_flight();
                 job.resources.commit_render(f.count as u32);
                 for j2 in f.group.iter() {
                     j2.resources.commit_render(j2.progress.count());
@@ -3360,6 +3382,9 @@ impl Firmware {
                     prefix.ta_head,
                     &mut self.engine.stats.publications[1],
                 )?;
+                self.engine.stats.fs_dep = self.engine.stats.fs_dep.saturating_add(prefix.fs_dep);
+                self.engine.stats.fs_order =
+                    self.engine.stats.fs_order.saturating_add(prefix.fs_order);
                 self.graph.render.qstate[1].w32(qstate::WRITE, prefix.fs_head)?;
             } else {
                 publish_producer(
@@ -4042,18 +4067,24 @@ impl Firmware {
             r.ring[0].w64(8 * pf.ta_head as usize, p.ta_fs_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
         }
+        let fs_ordered = fs_ring_orders_prev(cross_vm_prev, producer_initbm, init_buffer);
         if let Some(wait_fs) = plan.fs_render_wait {
-            let dep = encode::barrier(
-                r.fw_stamp[1].va,
-                wait_fs,
-                0x71,
-                target,
-                work::barrier::RENDER_WAIT_UUID,
-                render_bar,
-            );
-            p.fs_dep.write(0, &dep)?;
-            r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
-            pf.fs_head = (pf.fs_head + 1) % cap;
+            if fs_ordered {
+                pf.fs_order += 1;
+            } else {
+                let dep = encode::barrier(
+                    r.fw_stamp[1].va,
+                    wait_fs,
+                    0x71,
+                    target,
+                    work::barrier::RENDER_WAIT_UUID,
+                    render_bar,
+                );
+                p.fs_dep.write(0, &dep)?;
+                r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
+                pf.fs_head = (pf.fs_head + 1) % cap;
+                pf.fs_dep += 1;
+            }
         }
         if plan.early {
             self.engine.stats.early += 1;

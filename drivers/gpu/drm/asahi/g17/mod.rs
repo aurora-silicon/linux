@@ -1096,7 +1096,7 @@ impl Firmware {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
-        let effort = match self.effort.idle(now_ns, in_flight || submitted) {
+        let effort = match self.effort.idle(now_ns, in_flight) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
                 self.port.set_effort_full(false);
@@ -1117,7 +1117,7 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, in_flight || submitted);
+        let hold = self.idle_hold(now_ns, in_flight);
         Ok([effort, hold, busy_recheck].into_iter().flatten().min())
     }
 
@@ -1921,7 +1921,7 @@ impl Shared {
 
     fn queue_governor(self: &Arc<Self>) {
         if !self.governor_armed.swap(true, Ordering::AcqRel) {
-            let _ = workqueue::system_unbound().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
+            let _ = workqueue::system_dfl().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
                 self.clone(), msecs_to_jiffies(thermal::PERIOD_MS));
         }
     }
