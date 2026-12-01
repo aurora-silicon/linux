@@ -15,43 +15,48 @@ def recovery_program(source):
     prefix = r'''
 #include <assert.h>
 #include <stdbool.h>
-#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-struct pci_dev { unsigned refs; };
+struct pci_dev { unsigned refs; bool locked; struct pci_dev *bridge; };
 struct work_struct { unsigned unused; };
 struct bcm4377_hw { bool disable_aspm; };
 struct ring_state { unsigned value; };
 struct hci_dev;
+struct bcm4377_reset_work { struct work_struct work; struct pci_dev *pdev; };
 struct bcm4377_data {
-    unsigned long reset_pending, dma_window_base;struct pci_dev *pdev;struct hci_dev *hdev;
-    const struct bcm4377_hw *hw;bool needs_reset,own_reset,power_lost;unsigned bootstage,rti_status;
+    unsigned long reboot_reported, dma_window_base;
+    struct pci_dev *pdev;
+    struct hci_dev *hdev;
+    const struct bcm4377_hw *hw;
+    bool needs_reset, own_reset, rom_ready, thawing, reset_with_pci_lock;
+    unsigned bootstage, rti_status;
+    struct bcm4377_reset_work *rebind_work;
     struct ring_state *ring_state;
     struct { unsigned generation,n_entries,head;unsigned long msgids[1];unsigned *events; } control_h2d_ring;
     struct { bool enabled; } control_ack_ring;
 };
 struct hci_dev { struct bcm4377_data *data; bool setup; };
-struct bcm4377_reset_work { struct work_struct work; struct pci_dev *pdev; };
-static unsigned allocations, queued, errors, pci_resets, irq_disables, irq_enables, boots;
+static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots;
 static int reset_error;
-static bool fail_alloc;
-static void *allocated, *bcm4377_reset_wq = (void *)1;
+static void *bcm4377_reset_wq = (void *)1;
+static struct bcm4377_reset_work rebind;
 static struct bcm4377_data *resetting;
 #define HCI_SETUP 1
 #define hci_get_drvdata(hdev) ((hdev)->data)
 #define hci_dev_test_flag(hdev,flag) ((void)(flag),(hdev)->setup)
 #define test_and_set_bit(bit,p) ({ unsigned long mask=1UL<<(bit); bool old=*(p)&mask; *(p)|=mask; old; })
-#define clear_bit(bit,p) ((void)(bit),(*(p))=0)
+#define xchg(ptr, value) ({ __typeof__(*(ptr)) old = *(ptr); *(ptr) = (value); old; })
 static void bt_dev_err(struct hci_dev *h,const char *fmt,...) { assert(h && h->data->hdev==h && fmt);errors++; }
-static void *allocate(unsigned size) { allocations++;return allocated=fail_alloc?NULL:calloc(1,size); }
-#define kzalloc_obj(value) allocate(sizeof(value))
 static struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refs++;return p; }
-static void bcm4377_reset_work(struct work_struct *w) { (void)w;abort(); }
-#define INIT_WORK(w,fn) do { (void)(w);(void)(fn); } while (0)
-static void queue_work(void *q,struct work_struct *w) { assert(q==bcm4377_reset_wq && w);queued++; }
+static void queue_work(void *q, struct work_struct *w)
+{
+    assert(q == bcm4377_reset_wq && w == &rebind.work && rebind.pdev);
+    queued++;
+}
 #define dev_info(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define dev_err_once(...) do { errors++; } while (0)
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define bitmap_zero(p,n) do { assert((n)<=8*sizeof(*(p)));memset(p,0,sizeof(*(p))); } while (0)
 static int pci_irq_vector(struct pci_dev *p,unsigned index) { assert(p && !index);return 1; }
@@ -59,34 +64,66 @@ static void disable_irq(int irq) { assert(irq==1);irq_disables++; }
 static void enable_irq(int irq) { assert(irq==1);irq_enables++; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) { (void)b; }
 /* bcm4377_reset_prepare/done must see own_reset across the driver's own reset. */
-static int pci_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset);pci_resets++;return reset_error; }
+static int reset_function(struct pci_dev *p)
+{
+    assert(p == resetting->pdev && resetting->own_reset);
+    pci_resets++;
+    return reset_error;
+}
+static struct pci_dev *pci_upstream_bridge(struct pci_dev *p)
+{
+    return p->bridge;
+}
+static bool pci_dev_trylock(struct pci_dev *p)
+{
+    if (p->locked)
+        return false;
+    p->locked = true;
+    return true;
+}
+static void pci_dev_unlock(struct pci_dev *p)
+{
+    assert(p->locked);
+    p->locked = false;
+}
+static int pci_reset_function_locked(struct pci_dev *p)
+{
+    assert(p->locked && (!p->bridge || p->bridge->locked || resetting->reset_with_pci_lock));
+    return reset_function(p);
+}
 static void msleep(unsigned ms) { assert(ms==100); }
 static void pci_set_master(struct pci_dev *p) { assert(p); }
 static int bcm4377_init_cfg(struct bcm4377_data *b) { (void)b;return 0; }
 static int bcm4377_boot(struct bcm4377_data *b) { (void)b;boots++;return 0; }
 static int bcm4377_setup_rti(struct bcm4377_data *b) { (void)b;return 0; }
+static bool pm_hibernation_image_pending(void) { return false; }
 '''
-    body = definition(source, 'static void bcm4377_queue_rebind(')
+    body = definition(source, 'static bool bcm4377_timeout_blocked(')
+    body += definition(source, 'static void bcm4377_queue_rebind(')
     body += definition(source, 'static void bcm4377_hci_reset(struct hci_dev *hdev)\n{')
+    body += definition(source, 'static int bcm4377_reset_function(')
     body += definition(source, 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')
     tests = r'''
 int main(void)
 {
-    struct pci_dev pci={0};struct bcm4377_data b={.pdev=&pci};
+    struct pci_dev bridge={0},pci={.bridge=&bridge};
+    struct bcm4377_data b={.pdev=&pci,.rebind_work=&rebind};
     struct hci_dev h={.data=&b};b.hdev=&h;resetting=&b;
     b.dma_window_base=0x10000100000UL;
     bcm4377_hci_reset(&h);
-    assert(!allocations && !queued && !pci.refs && errors==1 && b.reset_pending);
+    assert(!queued && !pci.refs && errors == 1 && b.reboot_reported);
     bcm4377_hci_reset(&h);
-    assert(!allocations && !queued && !pci.refs && errors==1);
-    b.dma_window_base=b.reset_pending=0;errors=0;
+    assert(!queued && !pci.refs && errors == 1 && b.rebind_work == &rebind);
+    b.dma_window_base = 0;
+    errors = 0;
+    h.setup = true;
     bcm4377_hci_reset(&h);
-    assert(allocations==1 && queued==1 && pci.refs==1 && errors==1);
-    free(allocated);allocated=NULL;
-    b.reset_pending=0;h.setup=true;
-    bcm4377_hci_reset(&h);assert(allocations==1 && queued==1);
-    h.setup=false;fail_alloc=true;
-    bcm4377_hci_reset(&h);assert(!b.reset_pending && allocations==2 && queued==1);
+    assert(!queued && !errors && b.rebind_work == &rebind);
+    h.setup = false;
+    bcm4377_hci_reset(&h);
+    assert(queued == 1 && pci.refs == 1 && errors == 1 && !b.rebind_work);
+    bcm4377_hci_reset(&h);
+    assert(queued == 1 && pci.refs == 1 && errors == 1);
     struct bcm4377_hw hw={0};struct ring_state ring={.value=99};
     b.hw=&hw;b.ring_state=&ring;b.needs_reset=true;b.dma_window_base=0x10000100000UL;
     errors=0;
@@ -102,10 +139,21 @@ int main(void)
     reset_error=-EIO;
     assert(bcm4377_pci_reset(&b)==-EIO && b.needs_reset && !b.own_reset);
     assert(pci_resets==2 && irq_disables==2 && irq_enables==2 && boots==1);
-    /* Back from a power loss the function is in reset already: no FLR, but a boot. */
-    reset_error=0;b.power_lost=true;
+    /* Consume the ROM verification once and boot without a second FLR. */
+    reset_error=0;b.rom_ready=true;
     assert(!bcm4377_pci_reset(&b) && pci_resets==2 && boots==2);
-    assert(!b.power_lost && !b.needs_reset && !b.own_reset);
+    assert(!b.rom_ready && !b.needs_reset && !b.own_reset);
+    assert(!bcm4377_pci_reset(&b) && pci_resets == 3 && boots == 3);
+    assert(irq_disables == 4 && irq_enables == 4);
+    pci.locked = b.reset_with_pci_lock = true;
+    assert(!bcm4377_pci_reset(&b) && pci_resets == 4 && boots == 4);
+    assert(irq_disables == 5 && irq_enables == 5);
+    b.reset_with_pci_lock = false;
+    assert(bcm4377_pci_reset(&b) == -EAGAIN && pci.locked && !bridge.locked);
+    pci.locked = false;
+    bridge.locked = true;
+    assert(bcm4377_pci_reset(&b) == -EAGAIN && !pci.locked && bridge.locked);
+    assert(pci_resets == 4 && boots == 4 && !b.own_reset);
     return 0;
 }
 '''

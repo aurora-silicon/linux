@@ -107,6 +107,38 @@ bool hibernation_in_progress(void)
 	return !atomic_read(&hibernate_atomic);
 }
 
+static bool hibernation_image_pending;
+static bool hibernation_image_restored;
+
+/**
+ * pm_hibernation_image_pending - Check if hibernation has created an image.
+ *
+ * True in the kernel that created the image, from device thaw through image
+ * I/O and poweroff, or until the hibernation attempt is abandoned.
+ */
+bool pm_hibernation_image_pending(void)
+{
+	return READ_ONCE(hibernation_image_pending);
+}
+EXPORT_SYMBOL_GPL(pm_hibernation_image_pending);
+
+/**
+ * pm_hibernation_image_restored - Check if an image was loaded.
+ *
+ * True during device resume and completion after a successful image restore.
+ * Pre-image tests and aborts can also dispatch PMSG_RESTORE.
+ */
+bool pm_hibernation_image_restored(void)
+{
+	return READ_ONCE(hibernation_image_restored);
+}
+EXPORT_SYMBOL_GPL(pm_hibernation_image_restored);
+
+void hibernation_clear_image_pending(void)
+{
+	WRITE_ONCE(hibernation_image_pending, false);
+}
+
 /*
  * Apple silicon Macs run firmware on their coprocessors (storage, secure
  * enclave, display, always-on processor, system controller, GPU and more).
@@ -396,7 +428,11 @@ static int create_image(int platform_mode)
 	if (error)
 		pr_err("Error %d creating image\n", error);
 
+	if (!error && in_suspend)
+		WRITE_ONCE(hibernation_image_pending, true);
+
 	if (!in_suspend) {
+		WRITE_ONCE(hibernation_image_restored, true);
 		events_check_enabled = false;
 		clear_or_poison_free_pages();
 	}
@@ -437,6 +473,8 @@ int hibernation_snapshot(int platform_mode)
 	pm_message_t msg;
 	int error;
 
+	/* A new attempt supersedes any previous image. */
+	hibernation_clear_image_pending();
 	pm_suspend_clear_flags();
 	error = platform_begin(platform_mode);
 	if (error)
@@ -493,6 +531,7 @@ int hibernation_snapshot(int platform_mode)
 
 	console_resume_all();
 	dpm_complete(msg);
+	WRITE_ONCE(hibernation_image_restored, false);
 
  Close:
 	platform_end(platform_mode);
@@ -911,6 +950,7 @@ int hibernate(void)
 	}
 
  Free_bitmaps:
+	hibernation_clear_image_pending();
 	free_basic_memory_bitmaps();
  Thaw:
 	unlock_device_hotplug();

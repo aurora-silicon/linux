@@ -77,6 +77,7 @@ static inline void enable_restore_image_protection(void) {}
 #endif /* CONFIG_STRICT_KERNEL_RWX */
 
 extern bool hibernation_in_progress(void);
+void hibernation_clear_image_pending(void);
 
 #else /* !CONFIG_HIBERNATION */
 

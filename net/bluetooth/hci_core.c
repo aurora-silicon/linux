@@ -2805,9 +2805,45 @@ static void hci_cancel_cmd_sync(struct hci_dev *hdev, int err)
 	hci_cmd_sync_cancel_sync(hdev, err);
 }
 
+/* The transport must stop submissions and drain cmd_work before pausing.
+ * Serialize the handoff with Command Complete/Status on the RX workqueue.
+ */
+void hci_pause_cmd_timers(struct hci_dev *hdev)
+{
+	hci_dev_lock(hdev);
+	hdev->cmd_timers_paused = true;
+	if (cancel_delayed_work(&hdev->cmd_timer))
+		hdev->paused_cmd_timer = &hdev->cmd_timer;
+	if (cancel_delayed_work(&hdev->ncmd_timer))
+		hdev->paused_cmd_timer = &hdev->ncmd_timer;
+	hci_dev_unlock(hdev);
+
+	/* Join any timeout that was already executing. */
+	flush_work(&hdev->cmd_timer.work);
+	flush_work(&hdev->ncmd_timer.work);
+}
+EXPORT_SYMBOL_GPL(hci_pause_cmd_timers);
+
+void hci_resume_cmd_timers(struct hci_dev *hdev, bool retained)
+{
+	struct delayed_work *timer;
+
+	hci_dev_lock(hdev);
+	timer = hdev->paused_cmd_timer;
+	if (retained && timer == &hdev->ncmd_timer)
+		queue_delayed_work(hdev->workqueue, timer, HCI_NCMD_TIMEOUT);
+	else if (retained && timer == &hdev->cmd_timer && !atomic_read(&hdev->cmd_cnt))
+		queue_delayed_work(hdev->workqueue, timer, HCI_CMD_TIMEOUT);
+	hdev->paused_cmd_timer = NULL;
+	hdev->cmd_timers_paused = false;
+	hci_dev_unlock(hdev);
+}
+EXPORT_SYMBOL_GPL(hci_resume_cmd_timers);
+
 /* Suspend HCI device */
 int hci_suspend_dev(struct hci_dev *hdev)
 {
+	enum suspended_state state;
 	int ret;
 
 	bt_dev_dbg(hdev, "");
@@ -2825,11 +2861,18 @@ int hci_suspend_dev(struct hci_dev *hdev)
 	hci_cancel_cmd_sync(hdev, EHOSTDOWN);
 
 	hci_req_sync_lock(hdev);
+	/* Close may have won the request lock after command cancellation. */
+	if (!hdev_is_powered(hdev) ||
+	    hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
+		hci_req_sync_unlock(hdev);
+		return 0;
+	}
 	ret = hci_suspend_sync(hdev);
+	state = hdev->suspend_state;
 	hci_req_sync_unlock(hdev);
 
 	hci_clear_wake_reason(hdev);
-	mgmt_suspending(hdev, hdev->suspend_state);
+	mgmt_suspending(hdev, state);
 
 	hci_sock_dev_event(hdev, HCI_DEV_SUSPEND);
 	return ret;
@@ -2843,16 +2886,13 @@ int hci_resume_dev(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "");
 
-	/* Resume should only act on when powered. */
-	if (!hdev_is_powered(hdev) ||
-	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
-		return 0;
-
-	/* If powering down don't attempt to resume */
-	if (mgmt_powering_down(hdev))
-		return 0;
-
 	hci_req_sync_lock(hdev);
+	/* A completed close clears suspended. A pending power-off can still fail. */
+	if (!hdev->suspended || !hdev_is_powered(hdev) ||
+	    hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
+		hci_req_sync_unlock(hdev);
+		return 0;
+	}
 	ret = hci_resume_sync(hdev);
 	hci_req_sync_unlock(hdev);
 

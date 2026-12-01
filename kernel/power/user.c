@@ -114,6 +114,7 @@ static int snapshot_release(struct inode *inode, struct file *filp)
 	sleep_flags = lock_system_sleep();
 
 	swsusp_free();
+	hibernation_clear_image_pending();
 	data = filp->private_data;
 	data->dev = 0;
 	free_all_swap_pages(data->swap);
@@ -306,6 +307,7 @@ static long snapshot_ioctl(struct file *filp, unsigned int cmd,
 	case SNAPSHOT_UNFREEZE:
 		if (!data->frozen || data->ready)
 			break;
+		hibernation_clear_image_pending();
 		pm_restore_gfp_mask();
 		free_basic_memory_bitmaps();
 		data->free_bitmaps = false;
@@ -343,6 +345,7 @@ static long snapshot_ioctl(struct file *filp, unsigned int cmd,
 		break;
 
 	case SNAPSHOT_FREE:
+		/* A saved image can still be followed by SNAPSHOT_POWER_OFF. */
 		swsusp_free();
 		memset(&data->handle, 0, sizeof(struct snapshot_handle));
 		data->ready = false;
