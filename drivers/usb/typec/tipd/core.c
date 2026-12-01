@@ -8,6 +8,7 @@
 
 #include <kunit/static_stub.h>
 #include <kunit/visibility.h>
+#include <linux/ctype.h>
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
 #include <linux/acpi.h>
@@ -754,8 +755,7 @@ EXPORT_SYMBOL_IF_KUNIT(cd321x_mux_gave_up);
 static bool cd321x_uses_dp_sid(const struct tps6598x *tps)
 {
 	return device_is_compatible(tps->dev, "apple,sn201202x") &&
-	       !of_machine_is_compatible("apple,t8140") &&
-	       !of_machine_is_compatible("apple,t8142");
+	       !of_machine_is_compatible("apple,t8140");
 }
 
 static u64 cd321x_irq_mask(const struct tps6598x *tps)
@@ -794,6 +794,12 @@ static void cd321x_dp_sid_event(struct cd321x *cd321x)
 		cd321x->update_status.dp_sid_hpd_low = true;
 	else if (rx & DP_STATUS_IRQ_HPD)
 		cd321x->update_status.dp_sid_irq = true;
+	else if (cd321x_dp_sid_coalesced_hpd_low(!cd321x->tps.irq,
+						 cd321x->dp_sid_valid,
+						 cd321x->state_valid,
+						 cd321x->state.alt == cd321x->port_altmode_dp,
+						 cd321x->dp_status, rx))
+		cd321x->update_status.dp_sid_hpd_low = true;
 	dev_dbg(cd321x->tps.dev, "DP status %#x\n", rx);
 }
 
@@ -916,25 +922,26 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 
 		/*
 		 * The sink dropped HPD and raised it again within the debounce
-		 * window, as a monitor does after losing the link. The coalesced
-		 * state looks unchanged, so the display side would never hear of
-		 * it: report the pulse as IRQ_HPD. A port with a displayport
-		 * reference reports the pulse out of band instead, as a
-		 * disconnect and a connect (see cd321x_update_work()).
+		 * window, as a monitor does after losing the link or waking
+		 * from standby. Replay HPD low first so the display route
+		 * disconnects and retrains the link anew, matching an
+		 * uncoalesced HPD drop. A port with a displayport reference
+		 * reports the pulse out of band instead, as a disconnect and
+		 * a connect (see cd321x_update_work()).
 		 */
 		hpd_pulse = !tps->h17_display &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
+			    cd321x->state_valid &&
+			    cd321x->state.alt == cd321x->port_altmode_dp &&
 			    (st->data_status_changed & CD321X_DATA_STATUS_HPD_LEVEL) &&
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
 			    (cd321x->dp_status & DP_STATUS_HPD_STATE);
-		if (hpd_pulse)
-			dp_data.status |= DP_STATUS_IRQ_HPD;
 
 		if (cd321x->state_valid && cd321x->state.alt == cd321x->port_altmode_dp &&
 		    cd321x->state.mode == mode && cd321x->dp_conf == dp_data.conf)
 			send = cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
 		else
-			send = CD321X_DP_SEND;
+			send = hpd_pulse ? CD321X_DP_SEND_EDGE : CD321X_DP_SEND;
 		if (send == CD321X_DP_SEND_NONE)
 			return 0;
 
@@ -946,7 +953,8 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			goto out;
 		if (send == CD321X_DP_SEND_EDGE) {
 			struct typec_displayport_data edge = {
-				.status = dp_data.status & ~DP_STATUS_IRQ_HPD,
+				.status = dp_data.status &
+					  ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD),
 				.conf = dp_data.conf,
 			};
 
@@ -1358,6 +1366,8 @@ static void cd321x_update_work(struct work_struct *work)
 			cd321x->state = old_state;
 			goto retry;
 		}
+		cd321x->dp_status = 0;
+		cd321x->dp_conf = 0;
 		cd321x->display_route_active = false;
 	}
 
@@ -2846,21 +2856,13 @@ VISIBLE_IF_KUNIT int cd321x_reboot_notify(struct notifier_block *nb,
 }
 EXPORT_SYMBOL_IF_KUNIT(cd321x_reboot_notify);
 
-/* Separate so that the KUnit tests can choose the driver core's answer. */
-VISIBLE_IF_KUNIT bool cd321x_tbt_switch_keep_waiting(struct device *dev)
-{
-	KUNIT_STATIC_STUB_REDIRECT(cd321x_tbt_switch_keep_waiting, dev);
-
-	return driver_deferred_probe_check_state(dev) == -EPROBE_DEFER;
-}
-EXPORT_SYMBOL_IF_KUNIT(cd321x_tbt_switch_keep_waiting);
-
 /*
  * The USB4/Thunderbolt router is only needed once a USB4 or Thunderbolt link
  * comes up. If its driver is not built or has not bound yet, do not leave power
- * delivery, USB and DisplayPort on this port without a driver as well: stop
- * waiting for the router when the driver core stops waiting for missing
- * dependencies. The router can still bind later, so set @late to take it then.
+ * delivery, USB and DisplayPort on this port without a driver as well. The port
+ * takes the router whenever it binds (set @late), so it does not wait for it:
+ * waiting for the driver core to give up on a router that is not built delays
+ * every port by the deferred probe timeout.
  */
 VISIBLE_IF_KUNIT struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
@@ -2870,7 +2872,7 @@ cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 
 	*late = false;
 	sw = fwnode_typec_thunderbolt_switch_get(fwnode);
-	if (sw != ERR_PTR(-EPROBE_DEFER) || cd321x_tbt_switch_keep_waiting(dev))
+	if (sw != ERR_PTR(-EPROBE_DEFER))
 		return sw;
 
 	dev_info(dev, "USB4/Thunderbolt router unavailable, continuing without it until it binds\n");
@@ -2880,9 +2882,9 @@ cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 EXPORT_SYMBOL_IF_KUNIT(cd321x_tbt_switch_get);
 
 /*
- * Take a router that bound after the port gave up on it, or that unbound and
- * bound again. An attached cable raises no new event, so reapply it through
- * the router as after system sleep.
+ * Take a router that bound after the port probed without it, or that unbound
+ * and bound again. An attached cable raises no new event, so reapply it
+ * through the router as after system sleep.
  */
 static void cd321x_tbt_attach_work(struct work_struct *work)
 {
@@ -3012,7 +3014,6 @@ static bool cd321x_display_gate_pending(struct tps6598x *tps)
 static int
 cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 {
-	struct fwnode_handle *connector_fwnode;
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	bool tbt_late;
 	int ret;
@@ -3033,12 +3034,9 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 		goto err_unregister_altmodes;
 	}
 
-	if (fwnode_property_present(fwnode, "displayport"))
-		connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
-	else
-		connector_fwnode = fwnode_handle_get(fwnode);
-	if (!IS_ERR_OR_NULL(connector_fwnode))
-		cd321x->connector_fwnode = connector_fwnode;
+	cd321x->connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
+	if (IS_ERR(cd321x->connector_fwnode))
+		cd321x->connector_fwnode = NULL;
 
 	cd321x->tbt_switch = cd321x_tbt_switch_get(tps->dev, fwnode, &tbt_late);
 	if (IS_ERR(cd321x->tbt_switch)) {
@@ -3589,60 +3587,55 @@ static int cd321x_remove(struct tps6598x *tps)
 }
 
 /*
- * Boards whose inherited boot connection must be renegotiated. The port
- * controller key is the reversed target identifier.
- *
- * J716c: the boot port keeps a USB2 repeater connection.
- * J575c: a connection that was up before Linux keeps its Type-C retimer set up
- * from before the host PHY ran, so SuperSpeed stays in RxDetect until the
- * partner is replugged. Byte 7 of register 0x7e has bit 3 set once the
- * controller has completed an attach with the OS running (after a replug, and
- * under macOS) and bit 2 in the inherited state; renegotiate only without
- * bit 3. A failure leaves the port as it was (USB2 only) instead of failing
- * the probe.
+ * An SN201202x takes "DISC" unlocked with the key its DT gives it (apple,debug-lock-key, the board
+ * number reversed).
  */
-#define CD321X_ATTACH_STATE_REG		0x7e
-#define CD321X_ATTACH_STATE_BYTE	7
-#define CD321X_ATTACH_STATE_DONE	BIT(3)
-
-struct cd321x_inherited_board {
-	const char *compatible;
-	u8 key[4];
-	bool check_attach_state;
-	bool best_effort;
-};
-
-static const struct cd321x_inherited_board cd321x_inherited_boards[] = {
-	{ .compatible = "apple,j716c", .key = { '6', '1', '7', 'J' } },
-	{ .compatible = "apple,j575c", .key = { '5', '7', '5', 'J' },
-	  .check_attach_state = true, .best_effort = true },
-};
-
-static const struct cd321x_inherited_board *cd321x_inherited_board(void)
+static int tipd_replug_key(struct tps6598x *tps, u8 key[4])
 {
-	unsigned int i;
+	const char *s;
 
-	for (i = 0; i < ARRAY_SIZE(cd321x_inherited_boards); i++)
-		if (of_machine_is_compatible(cd321x_inherited_boards[i].compatible))
-			return &cd321x_inherited_boards[i];
-	return NULL;
+	if (!device_is_compatible(tps->dev, "apple,sn201202x") ||
+	    device_property_read_string(tps->dev, "apple,debug-lock-key", &s) || strlen(s) != 4)
+		return -EOPNOTSUPP;
+	memcpy(key, s, 4);
+	return 0;
 }
 
-static int cd321x_attach_state_done(struct tps6598x *tps)
+/*
+ * A CD321x takes the board number reversed as its LOCK key, as the J716c's does ("617J").
+ * It comes from the machine's compatible: "apple,j414c" gives "414J".
+ */
+static int cd321x_board_key(u8 key[4])
 {
-	u8 state[CD321X_ATTACH_STATE_BYTE + 1];
-	int ret;
+	struct device_node *root = of_find_node_by_path("/");
+	const char *s;
+	int ret = -EOPNOTSUPP;
 
-	ret = tps6598x_block_read(tps, CD321X_ATTACH_STATE_REG, state, sizeof(state));
-	if (ret)
-		return ret;
-	dev_dbg(tps->dev, "inherited connection, attach state 0x%02x\n",
-		state[CD321X_ATTACH_STATE_BYTE]);
-	return !!(state[CD321X_ATTACH_STATE_BYTE] & CD321X_ATTACH_STATE_DONE);
+	if (root && !of_property_read_string(root, "compatible", &s) &&
+	    !strncmp(s, "apple,j", 7) && isdigit(s[7]) && isdigit(s[8]) && isdigit(s[9])) {
+		key[0] = s[9];
+		key[1] = s[8];
+		key[2] = s[7];
+		key[3] = 'J';
+		ret = 0;
+	}
+	of_node_put(root);
+	return ret;
 }
 
-static int __cd321x_reset_inherited_connection(struct tps6598x *tps,
-						const struct cd321x_inherited_board *board,
+/*
+ * A connection that was up before Linux keeps state from the boot chain: a USB2 repeater
+ * connection on the J716c boot port, or on the J575c a Type-C retimer set up before the host PHY
+ * ran, so SuperSpeed stays in RxDetect until the partner is replugged. The controller reports
+ * nothing that tells such a connection apart from one that trains, so every one is renegotiated.
+ *
+ * The renegotiation's DISC takes the controller unlocked with the board's LOCK key, the board
+ * number reversed. A port whose DT gives it (apple,debug-lock-key) is left as it was if the
+ * renegotiation fails. A port whose DT does not give it (the J716c's) takes the key from the
+ * board number (cd321x_board_key()), and a failure there fails the probe.
+ */
+
+static int __cd321x_reset_inherited_connection(struct tps6598x *tps, const u8 key[4],
 						u32 *status)
 {
 	static const u8 locked[4];
@@ -3653,15 +3646,9 @@ static int __cd321x_reset_inherited_connection(struct tps6598x *tps,
 	mode = tps6598x_check_mode(tps);
 	if (mode != TPS_MODE_APP && mode != TPS_MODE_APP1)
 		return 0;
-	if (board->check_attach_state) {
-		ret = cd321x_attach_state_done(tps);
-		if (ret)
-			return ret < 0 ? ret : 0;
-	}
 
 	/* All suppliers are available, but no USB or router session has started. */
-	ret = tps6598x_exec_cmd(tps, "LOCK", sizeof(board->key), board->key, sizeof(result),
-				&result);
+	ret = tps6598x_exec_cmd(tps, "LOCK", 4, key, sizeof(result), &result);
 	if (ret)
 		return ret;
 	if (result) {
@@ -3703,7 +3690,8 @@ relock:
 
 static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 {
-	const struct cd321x_inherited_board *board;
+	bool best_effort = true;
+	u8 key[4];
 	int ret;
 
 	if (!device_property_read_bool(tps->dev, "apple,reset-inherited-usb2-connection") ||
@@ -3711,12 +3699,17 @@ static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 	    tps->dbma_at_probe || !(*status & TPS_STATUS_PLUG_PRESENT) ||
 	    !TPS_STATUS_TO_TYPEC_DATAROLE(*status))
 		return 0;
-	board = cd321x_inherited_board();
-	if (!board)
-		return 0;
+	if (tipd_replug_key(tps, key)) {
+		if (cd321x_board_key(key)) {
+			dev_warn(tps->dev,
+				 "inherited connection not reinitialized: no apple,debug-lock-key\n");
+			return 0;
+		}
+		best_effort = false;
+	}
 
-	ret = __cd321x_reset_inherited_connection(tps, board, status);
-	if (!ret || !board->best_effort)
+	ret = __cd321x_reset_inherited_connection(tps, key, status);
+	if (!ret || !best_effort)
 		return ret;
 
 	dev_warn(tps->dev, "inherited connection not reinitialized: %d\n", ret);
@@ -3753,21 +3746,6 @@ static void tipd_port_list_del(struct tps6598x *tps)
 	cancel_work_sync(&tps->replug_work);
 }
 
-/*
- * An SN201202x takes "DISC" unlocked with the key its DT gives it (apple,debug-lock-key, the board
- * number reversed).
- */
-static int tipd_replug_key(struct tps6598x *tps, u8 key[4])
-{
-	const char *s;
-
-	if (!device_is_compatible(tps->dev, "apple,sn201202x") ||
-	    device_property_read_string(tps->dev, "apple,debug-lock-key", &s) || strlen(s) != 4)
-		return -EOPNOTSUPP;
-	memcpy(key, s, 4);
-	return 0;
-}
-
 bool tipd_replug_supported(struct tps6598x *tps)
 {
 	u8 key[4];
@@ -3795,7 +3773,12 @@ static void tipd_replug_work(struct work_struct *work)
 	u8 key[4];
 
 	mutex_lock(&tps->lock);
-	ret = tipd_replug_key(tps, key);
+	if (tps->kept_attach_replug) {
+		memcpy(key, tps->kept_attach_key, sizeof(key));
+		ret = 0;
+	} else {
+		ret = tipd_replug_key(tps, key);
+	}
 	if (!ret)
 		ret = tps6598x_exec_cmd_gap(tps, "LOCK", sizeof(key), key, sizeof(result), &result,
 					    1000, 0, CD321X_SSPS_READ_GAP_US);
@@ -3831,6 +3814,7 @@ static void tipd_replug_work(struct work_struct *work)
 		msleep(500);
 	}
 
+	tps->kept_attach_replug = false;
 	if (ret || lock_ret)
 		dev_warn(tps->dev, "port replug for its partner failed: %d (unlock result %u), locked again: %d (try %u)\n",
 			 ret, result, lock_ret, tries);
@@ -3887,6 +3871,55 @@ int tipd_port_replug(struct usb_role_switch *sw, u8 seconds)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(tipd_port_replug);
+
+/*
+ * The CD321x attach state, byte 7 of register 0x7e: bit 3 is set once the controller has
+ * completed an attach with the OS running (after a replug, and under macOS), and bit 2 keeps an
+ * attach across a warm reset.
+ */
+#define CD321X_ATTACH_STATE_REG		0x7e
+#define CD321X_ATTACH_STATE_BYTE	7
+#define CD321X_ATTACH_STATE_KEPT	BIT(2)
+#define CD321X_ATTACH_STATE_DONE	BIT(3)
+#define CD321X_KEPT_ATTACH_REPLUG_S	5
+
+/*
+ * A partner attached while the OS ran, then a reboot: the controller keeps that attach (bits 2
+ * and 3 of the attach state) but reports no plug after the warm reset, with the partner still
+ * there, until something makes it detect the partner again. On a J414c with a Thunderbolt dock
+ * that is every reboot after a replug: no USB4 link, no displays, no charging, until the cable
+ * is pulled and plugged back. Replug such a port at the probe, as that cable does.
+ */
+static void cd321x_replug_kept_attach(struct tps6598x *tps)
+{
+	const u8 kept = CD321X_ATTACH_STATE_KEPT | CD321X_ATTACH_STATE_DONE;
+	u8 state[CD321X_ATTACH_STATE_BYTE + 1];
+	u32 status;
+	int ret;
+
+	if (!device_is_compatible(tps->dev, "apple,cd321x"))
+		return;
+	scoped_guard(mutex, &tps->lock) {
+		if (!tps6598x_read_status(tps, &status) || (status & TPS_STATUS_PLUG_PRESENT))
+			return;
+		if (tps6598x_block_read(tps, CD321X_ATTACH_STATE_REG, state, sizeof(state)) ||
+		    (state[CD321X_ATTACH_STATE_BYTE] & kept) != kept)
+			return;
+	}
+	if (cd321x_board_key(tps->kept_attach_key))
+		return;
+
+	guard(mutex)(&tipd_ports_lock);
+	if (!tps->port_node.next || list_empty(&tps->port_node) || work_pending(&tps->replug_work))
+		return;
+	tps->kept_attach_replug = true;
+	tps->replug_seconds = CD321X_KEPT_ATTACH_REPLUG_S;
+	ret = queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
+	if (ret)
+		tps->kept_attach_replug = false;
+	dev_info(tps->dev, "no partner, but the controller kept an earlier attach (%#04x): replugging the port: %d\n",
+		 state[CD321X_ATTACH_STATE_BYTE], ret);
+}
 
 /*
  * The same replug for this port, asked for through debugfs ("replug"). -ENODEV while the port is
@@ -4076,6 +4109,8 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
+	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
+			   of_machine_is_compatible("apple,t8142");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
 		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
@@ -4234,6 +4269,7 @@ int tipd_init(struct tps6598x *tps)
 	}
 
 	tipd_port_list_add(tps);
+	cd321x_replug_kept_attach(tps);
 	tipd_debugfs_register(tps);
 	if (tps->data->ready)
 		tps->data->ready(tps);
@@ -4411,9 +4447,6 @@ EXPORT_SYMBOL_GPL(tipd_suspend);
 int tipd_resume(struct tps6598x *tps)
 {
 	int ret;
-
-	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
-			   of_machine_is_compatible("apple,t8142");
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)

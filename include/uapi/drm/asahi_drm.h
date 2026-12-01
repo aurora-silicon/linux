@@ -333,7 +333,7 @@ enum drm_asahi_feature {
 	DRM_ASAHI_FEATURE_COMPUTE_WIDE_VISIBILITY = (1UL) << 8,
 
 	/*
-	 * Bits 10 to 15 are reported only by the G17P runtime.
+	 * Bits 10 to 16 are the HAL200/G16/G17P command-stream features.
 	 */
 
 	/**
@@ -485,6 +485,14 @@ enum drm_asahi_feature {
 };
 
 /*
+ * DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH: scheduled queues accept
+ * DRM_ASAHI_RENDER_VERTEX_SCRATCH and program the vertex helper for it.
+ * On the AGX2 render ABI, queues without DRM_ASAHI_FEATURE_SCHEDULED_QUEUES
+ * have always accepted vertex scratch.
+ */
+#define DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH ((1ULL) << 51)
+
+/*
  * DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES: G18: single-sample,
  * single-layer renders with 32x32 utiles also accept 40-, 56- and 72-byte
  * samples (the hardware's native layouts), besides tiles of at most 32 KiB
@@ -534,6 +542,96 @@ enum drm_asahi_feature {
  * drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT ((1ULL) << 38)
+
+/*
+ * DRM_ASAHI_FEATURE_ASYNC_SUBMIT: QUEUE_CREATE accepts
+ * DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT. Reported by GPUs whose submissions
+ * otherwise return only once they have retired (G18). A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_ASYNC_SUBMIT ((1ULL) << 39)
+
+/*
+ * DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE: the render-start VDM barrier at the
+ * root of a render's VDM stream may set the USC cache invalidate (bit 3).
+ * Reported on every GPU: the kernel's stream checks admit the barrier word
+ * with or without it. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE ((1ULL) << 40)
+
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_ONLY: the device runs compute commands only.
+ * DRM_ASAHI_CMD_RENDER is refused, so the device cannot serve graphics APIs;
+ * userspace should not offer it for them. Compute commands, the VM and GEM
+ * interfaces are unaffected. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_ONLY ((1ULL) << 41)
+
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL: the kernel itself runs the
+ * independent compute commands of one queue on several firmware compute
+ * queues of its context, so that they overlap. Userspace needs no further
+ * queues of its own for that. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL ((1ULL) << 42)
+
+/*
+ * DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK: DRM_IOCTL_ASAHI_GEM_USERPTR does not
+ * charge its pins to the caller's RLIMIT_MEMLOCK; only the GPU memory limits
+ * bound them (see struct drm_asahi_gem_userptr). Kernels that report
+ * DRM_ASAHI_FEATURE_USERPTR without it refuse with ENOMEM a range that
+ * exceeds that limit, unless the caller has CAP_IPC_LOCK, so userspace can
+ * check the limit before it offers imports of arbitrary size. Bit 42 is
+ * reserved for DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK ((1ULL) << 43)
+
+/*
+ * DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS: a render command that sets
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS still waits for the earlier renders its
+ * barriers name: the fragment half waits for them to finish before it
+ * starts. Kernels that report DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS without
+ * this bit may drop that wait, so userspace that uses the flag to order a
+ * render after earlier ones must check for this bit. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS ((1ULL) << 44)
+
+/*
+ * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
+ * command, including partial renders the firmware runs when the tiler heap
+ * fills, starts only after the fragment work its fragment half is ordered
+ * after has completed: the earlier fragment work of its physical queue and
+ * the renders named by its fragment barriers. Userspace may then order a
+ * render's attachment loads and stores against an earlier render with
+ * fragment-stage ordering alone, without a tiling-half wait. A feature bit
+ * like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS ((1ULL) << 45)
+
+/*
+ * DRM_ASAHI_FEATURE_TILE_BUFFER_48K: render commands on this GPU accept tile
+ * buffers of up to 48 KiB (sample_size_B * utile_width_px * utile_height_px *
+ * samples <= 49152). Without it, 32 KiB is the portable limit. A feature bit
+ * like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_TILE_BUFFER_48K ((1ULL) << 46)
+
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH: the firmware parses the direct
+ * compute launch whose word 1 carries the program's thread-invariant spill
+ * reservation (and VA[47:38] in bits 22..31), with word 3 carrying
+ * 0x40000000 | VA[47:40]. Userspace may then launch native constant programs
+ * that reserve thread-invariant storage. Reported by G15 GPUs on the 27.2
+ * firmware (measured on T8122). GPUs whose HAL generation already
+ * implies this layout (HAL200) do not report it. A feature bit like those of
+ * enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
 
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
@@ -766,12 +864,12 @@ struct drm_asahi_gem_create {
  * object stays the parent's memory. The CPU and GPU views are coherent
  * without cache maintenance.
  *
- * The pinned pages count against the caller's RLIMIT_MEMLOCK, together with
- * its other long-term pins, unless it has CAP_IPC_LOCK (ENOMEM otherwise),
- * and their size against the client and device limits of
+ * The size of the object counts against the client and device limits of
  * drm_asahi_params_global::client_memory_limit and
- * drm_asahi_params_global::memory_limit (ENOMEM). They are never released by
- * memory-pressure reclaim.
+ * drm_asahi_params_global::memory_limit (ENOMEM), as that of a
+ * DRM_IOCTL_ASAHI_GEM_CREATE object does. The pinned pages are shown in the
+ * caller's VmPin (mm->pinned_vm) but are not limited by its RLIMIT_MEMLOCK.
+ * They are never released by memory-pressure reclaim.
  *
  * Without DRM_ASAHI_GEM_USERPTR_READ_ONLY, the whole range must be mapped
  * writable, and not be a shared mapping of a file whose filesystem tracks
@@ -1173,12 +1271,32 @@ enum drm_asahi_priority {
 	DRM_ASAHI_PRIORITY_REALTIME = 3,
 };
 
+/** Queue creation flags. */
+enum drm_asahi_queue_create_flags {
+	/**
+	 * @DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT: A submission to this queue
+	 * with at least one output sync returns once it is accepted, before
+	 * it runs; its output syncs signal when it retires, and userspace
+	 * waits for them before it reads anything the submission writes. A
+	 * submission without output syncs still returns only once it and
+	 * every earlier submission of the queue have retired. An accepted
+	 * submission that fails later signals its outputs with the error,
+	 * and the queue's next submission fails with it; a client that does
+	 * not submit again learns of it only from its outputs, so it checks
+	 * their error before it reads what the submission wrote. Requires
+	 * DRM_ASAHI_FEATURE_ASYNC_SUBMIT. On a GPU that reports it, a
+	 * submission to a queue without the flag returns only once it has
+	 * retired.
+	 */
+	DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT = (1U << 0),
+};
+
 /**
  * struct drm_asahi_queue_create - Arguments passed to
  * DRM_IOCTL_ASAHI_QUEUE_CREATE
  */
 struct drm_asahi_queue_create {
-	/** @flags: MBZ */
+	/** @flags: Zero or more of drm_asahi_queue_create_flags */
 	__u32 flags;
 
 	/** @vm_id: The ID of the VM this queue is bound to */
@@ -1246,20 +1364,22 @@ struct drm_asahi_queue_create {
 	 *   run alongside the allowance, not after it: a command is renewed
 	 *   for the longer of the two.
 	 *
-	 * The allowance is per command, and nothing bounds the sum: a queue
-	 * that is kept full of long commands occupies the GPU for as long as
-	 * it is fed. The driver does not shield the other clients from such a
-	 * queue: they share the GPU with it as the firmware schedules them,
-	 * and a command of another client may have to wait until a long
-	 * command ends. The watchdog does not fail such a waiting command,
-	 * render or compute, while the earlier command it waits behind runs
-	 * inside its allowance; afterwards the usual deferrals apply. A
-	 * waiting command is excused this way for at most the longest
-	 * allowance the system permits in total, so a command that keeps
-	 * waiting behind other clients' work longer than that and its own
-	 * deferrals is still failed. Userspace should ask for an allowance
-	 * only for queues whose commands need one, and keep those commands as
-	 * short as it can.
+	 * The allowance is per command. Other clients share the GPU with a
+	 * queue that uses one as the firmware schedules them, and a command of
+	 * another client may have to wait until a long command ends. The
+	 * watchdog does not fail such a waiting command, render or compute,
+	 * while the earlier command it waits behind runs inside its allowance;
+	 * afterwards the usual deferrals apply. A waiting command is excused
+	 * this way for at most the longest allowance the system permits in
+	 * total, however many commands it waits behind in turn. Once that is
+	 * used up, a later command it waits behind (not the one it first
+	 * waited behind) loses what is left of its allowance and its other
+	 * renewals. The watchdog then settles that command like any command
+	 * past its allowance, normally failing it with -ETIMEDOUT as a lost
+	 * device, together with the commands queued behind it, so that the
+	 * waiting command can go on. Userspace should ask for an allowance only
+	 * for queues whose commands need one, and keep those commands as short
+	 * as it can.
 	 */
 	__u32 compute_timeout_ms;
 
@@ -2255,10 +2375,12 @@ enum drm_asahi_compute_flags {
 	DRM_ASAHI_COMPUTE_USES_MATRIX = (1L << 16),
 
 	/**
-	 * @DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS: The command neither copies nor
-	 * resets queries, so it cannot observe timestamps the kernel publishes
-	 * for earlier commands and need not wait for that publication. Requires
-	 * DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS.
+	 * @DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS: The command reads and writes no
+	 * timestamp or availability word whose host publication by the kernel
+	 * is still pending for an earlier command, so it need not wait for that
+	 * publication. The command may copy or reset queries whose words are
+	 * all already published, or were never bound for host timestamps.
+	 * Requires DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS.
 	 */
 	DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS = (1L << 17),
 

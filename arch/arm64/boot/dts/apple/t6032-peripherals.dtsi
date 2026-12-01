@@ -19,7 +19,6 @@
 		interrupts = <AIC_IRQ 0 1292 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_msr0>;
-		status = "disabled";
 	};
 
 	ultra_dart_scaler10: iommu@3c7200000 {
@@ -29,7 +28,6 @@
 		interrupts = <AIC_IRQ 0 1298 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_msr1>;
-		status = "disabled";
 	};
 
 	ultra_dart_apr00: iommu@2c5028000 {
@@ -39,7 +37,6 @@
 		interrupts = <AIC_IRQ 0 1737 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 
 	ultra_dart_apr01: iommu@2c502c000 {
@@ -49,7 +46,6 @@
 		interrupts = <AIC_IRQ 0 1737 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 
 	ultra_dart_apr10: iommu@287008000 {
@@ -59,7 +55,6 @@
 		interrupts = <AIC_IRQ 0 1782 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_prores>;
-		status = "disabled";
 	};
 
 	ultra_dart_jpeg00: iommu@2cf004000 {
@@ -105,14 +100,12 @@
 	ultra_dart_ave02: iommu@285020000 {
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_venc0_sys>;
 	};
 
 	ultra_dart_ave03: filter@285044000 {
 		compatible = "apple,t6032-dapf", "apple,dapf";
 		reg = <0x2 0x85044000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	ultra_dart_ave10: iommu@3c5030000 {
@@ -138,14 +131,12 @@
 	ultra_dart_ave12: iommu@3c5020000 {
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_venc1_sys>;
 	};
 
 	ultra_dart_ave13: filter@3c5044000 {
 		compatible = "apple,t6032-dapf", "apple,dapf";
 		reg = <0x3 0xc5044000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	ultra_dart_apciec00: iommu@721008000 {
@@ -184,6 +175,7 @@
 		status = "disabled";
 	};
 
+	/* Keep disabled: internal PCIe PIODMA stalls under ASPM L1.2 (#3345). */
 	ultra_apcie0_piodma: dma-controller@594010000 {
 		compatible = "apple,t6032-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x94010000 0x0 0x4000>,
@@ -279,7 +271,6 @@
 		reg = <0x7 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1564 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc0_dpin1: displayport@701e58000 {
@@ -287,7 +278,6 @@
 		reg = <0x7 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1565 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc1_dpin0: displayport@b01e50000 {
@@ -295,7 +285,6 @@
 		reg = <0xb 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1612 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc1_dpin1: displayport@b01e58000 {
@@ -303,7 +292,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1613 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc2_dpin0: displayport@f01e50000 {
@@ -311,7 +299,6 @@
 		reg = <0xf 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1660 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc2_dpin1: displayport@f01e58000 {
@@ -319,7 +306,6 @@
 		reg = <0xf 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1661 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc3_dpin0: displayport@1301e50000 {
@@ -327,7 +313,6 @@
 		reg = <0x13 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1708 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc3_dpin1: displayport@1301e58000 {
@@ -335,7 +320,6 @@
 		reg = <0x13 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1709 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_dwi: dwi@2929b0000 {
@@ -344,7 +328,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 22 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dwi>;
-		status = "disabled";
 	};
 
 	ultra_aes: crypto@39100c000 {
@@ -355,7 +338,6 @@
 		interrupts = <AIC_IRQ 0 1324 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart 1>;
-		status = "disabled";
 	};
 
 	ultra_aon_ptd: interrupt-controller@2a4dc0000 {
@@ -400,7 +382,6 @@
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		#address-cells = <0>;
-		status = "disabled";
 	};
 
 	ultra_rsm: rsm@2a0325000 {
@@ -426,7 +407,6 @@
 		power-domains = <&ps_msr0>, <&ps_msr0_ase_core>;
 		iommus = <&ultra_dart_scaler00 0>, <&ultra_dart_scaler00 1>;
 		clocks = <&ultra_clocks 414>;
-		status = "disabled";
 	};
 
 	ultra_scaler1: scaler@3c7000000 {
@@ -441,7 +421,6 @@
 		power-domains = <&ps_msr1>, <&ps_msr1_ase_core>;
 		iommus = <&ultra_dart_scaler10 0>, <&ultra_dart_scaler10 1>;
 		clocks = <&ultra_clocks 415>;
-		status = "disabled";
 	};
 
 	ultra_apr0: video-codec@2c5000000 {
@@ -449,22 +428,24 @@
 		reg = <0x2 0xc5000000 0x0 0x4000>,
 		      <0x2 0xc4000000 0x0 0x1000000>,
 		      <0x2 0xc5078000 0x0 0x4000>;
+		reg-names = "core", "wrapper", "aux";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1738 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
+		resets = <&ps_scodec>;
 		iommus = <&ultra_dart_apr00 1>, <&ultra_dart_apr01 1>;
-		status = "disabled";
 	};
 
 	ultra_apr1: video-codec@287000000 {
 		compatible = "apple,t6032-prores", "apple,prores";
 		reg = <0x2 0x87000000 0x0 0x4000>,
 		      <0x2 0x86000000 0x0 0x1000000>;
+		reg-names = "core", "wrapper";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1785 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_prores>;
+		resets = <&ps_prores>;
 		iommus = <&ultra_dart_apr10 0>;
-		status = "disabled";
 	};
 
 	ultra_jpeg0: jpeg@2cf000000 {
@@ -541,7 +522,6 @@
 		interrupts = <AIC_IRQ 1 1292 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_msr0_die1>;
-		status = "disabled";
 	};
 
 	ultra_dart_scaler30: iommu@3c7200000 {
@@ -551,7 +531,6 @@
 		interrupts = <AIC_IRQ 1 1298 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_msr1_die1>;
-		status = "disabled";
 	};
 
 	ultra_dart_apr20: iommu@2c5028000 {
@@ -561,7 +540,6 @@
 		interrupts = <AIC_IRQ 1 1737 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec_die1>;
-		status = "disabled";
 	};
 
 	ultra_dart_apr21: iommu@2c502c000 {
@@ -571,7 +549,6 @@
 		interrupts = <AIC_IRQ 1 1737 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec_die1>;
-		status = "disabled";
 	};
 
 	ultra_dart_apr30: iommu@287008000 {
@@ -581,7 +558,6 @@
 		interrupts = <AIC_IRQ 1 1782 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_prores_die1>;
-		status = "disabled";
 	};
 
 	ultra_dart_jpeg20: iommu@2cf004000 {
@@ -627,14 +603,12 @@
 	ultra_dart_ave22: iommu@285020000 {
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_venc0_sys_die1>;
 	};
 
 	ultra_dart_ave23: filter@285044000 {
 		compatible = "apple,t6032-dapf", "apple,dapf";
 		reg = <0x2 0x85044000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	ultra_dart_ave30: iommu@3c5030000 {
@@ -660,14 +634,12 @@
 	ultra_dart_ave32: iommu@3c5020000 {
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_venc1_sys_die1>;
 	};
 
 	ultra_dart_ave33: filter@3c5044000 {
 		compatible = "apple,t6032-dapf", "apple,dapf";
 		reg = <0x3 0xc5044000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	ultra_dart_apciec40: iommu@721008000 {
@@ -717,7 +689,6 @@
 		reg = <0x7 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1564 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc4_dpin1: displayport@701e58000 {
@@ -725,7 +696,6 @@
 		reg = <0x7 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1565 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc5_dpin0: displayport@b01e50000 {
@@ -733,7 +703,6 @@
 		reg = <0xb 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1612 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_atc5_dpin1: displayport@b01e58000 {
@@ -741,7 +710,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1613 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	ultra_scaler2: scaler@407000000 {
@@ -756,7 +724,6 @@
 		power-domains = <&ps_msr0_die1>, <&ps_msr0_ase_core_die1>;
 		iommus = <&ultra_dart_scaler20 0>, <&ultra_dart_scaler20 1>;
 		clocks = <&ultra_clocks 268435870>;
-		status = "disabled";
 	};
 
 	ultra_scaler3: scaler@3c7000000 {
@@ -771,7 +738,6 @@
 		power-domains = <&ps_msr1_die1>, <&ps_msr1_ase_core_die1>;
 		iommus = <&ultra_dart_scaler30 0>, <&ultra_dart_scaler30 1>;
 		clocks = <&ultra_clocks 268435871>;
-		status = "disabled";
 	};
 
 	ultra_apr2: video-codec@2c5000000 {
@@ -779,22 +745,24 @@
 		reg = <0x2 0xc5000000 0x0 0x4000>,
 		      <0x2 0xc4000000 0x0 0x1000000>,
 		      <0x2 0xc5078000 0x0 0x4000>;
+		reg-names = "core", "wrapper", "aux";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1738 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec_die1>;
+		resets = <&ps_scodec_die1>;
 		iommus = <&ultra_dart_apr20 1>, <&ultra_dart_apr21 1>;
-		status = "disabled";
 	};
 
 	ultra_apr3: video-codec@287000000 {
 		compatible = "apple,t6032-prores", "apple,prores";
 		reg = <0x2 0x87000000 0x0 0x4000>,
 		      <0x2 0x86000000 0x0 0x1000000>;
+		reg-names = "core", "wrapper";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1785 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_prores_die1>;
+		resets = <&ps_prores_die1>;
 		iommus = <&ultra_dart_apr30 0>;
-		status = "disabled";
 	};
 
 	ultra_jpeg2: jpeg@2cf000000 {
@@ -886,7 +854,6 @@
 		      <0x22 0x2a000000 0x0 0x2000000>,
 		      <0x22 0x2c000000 0x0 0x2000000>,
 		      <0x22 0x2e000000 0x0 0x2000000>;
-		status = "disabled";
 	};
 
 };

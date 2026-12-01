@@ -4,6 +4,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/pm_runtime.h>
@@ -18,6 +19,13 @@
 
 #define tps_to_sn(tps) container_of_const((tps), struct sn201202x, cd.tps)
 
+/* How long a register selection may take to be confirmed. */
+#define SN201202X_SELECT_TIMEOUT_US	100000
+/*
+ * The same while the controller wakes up: a selection sent before it is
+ * awake is never confirmed, so sn201202x_wake_poll() retries after this.
+ */
+#define SN201202X_WAKE_SELECT_TIMEOUT_US	5000
 /* A sleeping controller does not answer a select; give up on it sooner. */
 #define SN201202X_ATOMIC_SELECT_MS	10
 
@@ -34,7 +42,8 @@
 #define SN201202X_LDCM_RESULT		GENMASK(5, 4)
 #define SN201202X_LDCM_RETRY_MS		500
 
-static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
+static int sn201202x_select_reg(struct spmi_device *sdev, u8 reg,
+				unsigned int timeout_us)
 {
 	int err;
 	u8 val;
@@ -55,19 +64,23 @@ static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
 	if (sn->polled || sn->select_polled) {
 		int poll_err;
 
-		if (sn->atomic)
+		if (sn->atomic) {
+			unsigned int atomic_us = min_t(unsigned int, timeout_us,
+						       SN201202X_ATOMIC_SELECT_MS * 1000);
+
 			poll_err = read_poll_timeout_atomic(spmi_register_read, err,
 							    err || val == reg, 100,
-							    SN201202X_ATOMIC_SELECT_MS * 1000,
-							    false, sdev, 0, &val);
-		else
+							    atomic_us, false, sdev, 0, &val);
+		} else {
 			poll_err = read_poll_timeout(spmi_register_read, err,
-						     err || val == reg, 100, 100000,
+						     err || val == reg, 100, timeout_us,
 						     false, sdev, 0, &val);
+		}
 		return err ?: poll_err;
 	}
 
-	if (!wait_for_completion_timeout(&sn->select_completion, msecs_to_jiffies(100)))
+	if (!wait_for_completion_timeout(&sn->select_completion,
+					 max(1UL, usecs_to_jiffies(timeout_us))))
 		return -ETIMEDOUT;
 
 	while (--attempts) {
@@ -91,11 +104,18 @@ static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
 	return -EIO;
 }
 
+static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
+{
+	return sn201202x_select_reg(sdev, reg, SN201202X_SELECT_TIMEOUT_US);
+}
+
 static int __regmap_sn201202x_read(void *context,
 				   const void *reg, size_t reg_size,
 				   void *val, size_t val_size)
 {
 	struct spmi_device *sdev = context;
+	struct tps6598x *tps = spmi_device_get_drvdata(sdev);
+	struct sn201202x *sn = tps_to_sn(tps);
 	int err;
 	unsigned int offset = 0x20;
 	size_t len;
@@ -116,7 +136,10 @@ static int __regmap_sn201202x_read(void *context,
 	if (err)
 		return err;
 
-	if (of_device_is_compatible(sdev->dev.of_node, "apple,t8132-sn201202x")) {
+	if (sn->select_polled ||
+	    (sn->polled &&
+	     of_device_is_compatible(sdev->dev.of_node,
+				     "apple,t8132-sn201202x"))) {
 		u8 size;
 
 		/* Selection completion does not establish the payload's length. */
@@ -580,7 +603,12 @@ static int sn201202x_wake_poll(struct sn201202x *sn, bool poll)
 						 msecs_to_jiffies(100)))
 		return 0;
 
-	/* A sleeping ACE3 ACKs commands but returns zeros until it is awake. */
+	/*
+	 * A sleeping ACE3 ACKs commands but returns zeros until it is awake,
+	 * and does not confirm a register selection sent before then. Retry
+	 * the selection after a few ms instead of waiting the full awake
+	 * selection timeout on every polled wake.
+	 */
 	deadline = jiffies + msecs_to_jiffies(500);
 	do {
 		if (++tries % 20 == 0) {
@@ -588,9 +616,10 @@ static int sn201202x_wake_poll(struct sn201202x *sn, bool poll)
 			if (ret)
 				return ret;
 		}
-		ret = regmap_sn201202x_select_reg(sn->sdev, TPS_REG_MODE);
+		ret = sn201202x_select_reg(sn->sdev, TPS_REG_MODE,
+					   SN201202X_WAKE_SELECT_TIMEOUT_US);
 		if (ret == -ETIMEDOUT) {
-			budget_ms -= SN201202X_ATOMIC_SELECT_MS;
+			budget_ms -= SN201202X_WAKE_SELECT_TIMEOUT_US / 1000;
 			continue;
 		}
 		if (ret)
@@ -896,6 +925,40 @@ static int sn201202x_init(struct sn201202x *sn)
 
 static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep, void *unused);
 
+VISIBLE_IF_KUNIT int sn201202x_select_irq_get(struct device_node *np,
+					      bool *select_polled)
+{
+	int index, ret;
+
+	if (!np) {
+		*select_polled = false;
+		return -EINVAL;
+	}
+
+	index = of_property_match_string(np, "interrupt-names", "select");
+	if (index < 0) {
+		/*
+		 * Some controllers omit the select notification, retaining
+		 * event/sleep/wake IRQs; poll register selection there.
+		 */
+		if (index == -EINVAL || index == -ENODATA) {
+			*select_polled = true;
+			return 0;
+		}
+		*select_polled = false;
+		return index;
+	}
+
+	*select_polled = false;
+	ret = of_irq_get(np, index);
+	if (ret < 0)
+		return ret;
+	if (!ret)
+		return -EINVAL;
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_select_irq_get);
+
 static int sn201202x_probe(struct spmi_device *device)
 {
 	const struct of_device_id *match;
@@ -952,16 +1015,10 @@ static int sn201202x_probe(struct spmi_device *device)
 		tps->irq = of_irq_get_byname(device->dev.of_node, "irq");
 		if (tps->irq < 0)
 			return tps->irq;
-		irq_select = of_irq_get_byname(device->dev.of_node, "select");
-		/* T8132 has no select notification, but retains event/sleep/wake IRQs. */
-		if (irq_select == -EINVAL || irq_select == -ENODATA) {
-			if (!of_device_is_compatible(device->dev.of_node,
-						     "apple,t8132-sn201202x"))
-				return irq_select;
-			sn->select_polled = true;
-		} else if (irq_select < 0) {
+		irq_select = sn201202x_select_irq_get(device->dev.of_node,
+						      &sn->select_polled);
+		if (irq_select < 0)
 			return irq_select;
-		}
 		irq_sleep = of_irq_get_byname(device->dev.of_node, "sleep");
 		if (irq_sleep < 0)
 			return irq_sleep;
@@ -993,8 +1050,8 @@ static int sn201202x_probe(struct spmi_device *device)
 		tps->sleep_event = sn201202x_sleep_event;
 	/*
 	 * Idle sleep needs only the event interrupt to stay live while the
-	 * controller sleeps. T8132's select-polled controllers have that, as
-	 * the system sleep filter above relies on; elsewhere the DT says so
+	 * controller sleeps. Select-polled controllers have that, as the
+	 * system sleep filter above relies on; elsewhere the DT says so
 	 * (apple,event-irq-in-sleep). A register access then wakes the
 	 * controller through runtime PM, select notification or not. Those
 	 * controllers keep their own system sleep path (a wake IRQ).

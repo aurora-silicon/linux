@@ -17,14 +17,21 @@ description: |
 
   The controller can be polled when interrupt resources are not supplied.
 
-  T8132 omits the register-selection interrupt, so selection is polled while
-  event, standby and wakeup notifications use interrupts.
+  Controllers that omit the register-selection interrupt poll register
+  selection and read the payload length of a selected register from register
+  0x1f, while event, standby and wakeup notifications use interrupts. Legacy
+  device trees also carry `apple,t8132-sn201202x` or `apple,t8152-sn201202x`
+  compatibles for those controllers.
 
 properties:
   compatible:
     oneOf:
       - const: apple,sn201202x
       - items:
+          - const: apple,t8132-sn201202x
+          - const: apple,sn201202x
+      - items:
+          - const: apple,t8152-sn201202x
           - const: apple,t8132-sn201202x
           - const: apple,sn201202x
 
@@ -115,7 +122,11 @@ properties:
       connection on the boot port (J716c), or a Type-C retimer set up before
       the host PHY ran, which keeps SuperSpeed from training (J575c).
       Renegotiate a normal application connection before starting the host
-      controllers. Debug routes are preserved.
+      controllers. Debug routes are preserved. The renegotiation takes the
+      apple,debug-lock-key key, and a failure leaves the connection as it
+      was. Without that property the key is the board number of the
+      machine's compatible, reversed ("617J" for "apple,j716c"), and a
+      failure fails the probe.
 
 required:
   - compatible
@@ -123,23 +134,13 @@ required:
 
 allOf:
   - if:
+      required:
+        - interrupt-names
       properties:
-        compatible:
-          contains:
-            const: apple,t8132-sn201202x
-    then:
-      properties:
-        interrupts:
-          items:
-            - description: Primary irq used for tps6598x events
-            - description: Standby command completed
-            - description: Wakeup command completed
         interrupt-names:
-          items:
-            - const: irq
-            - const: sleep
-            - const: wake
-    else:
+          contains:
+            const: select
+    then:
       properties:
         interrupts:
           items:
@@ -151,6 +152,18 @@ allOf:
           items:
             - const: irq
             - const: select
+            - const: sleep
+            - const: wake
+    else:
+      properties:
+        interrupts:
+          items:
+            - description: Primary irq used for tps6598x events
+            - description: Standby command completed
+            - description: Wakeup command completed
+        interrupt-names:
+          items:
+            - const: irq
             - const: sleep
             - const: wake
 

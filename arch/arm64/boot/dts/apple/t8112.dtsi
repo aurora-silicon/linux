@@ -25,6 +25,13 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
+	};
+
+	clpc: performance-controller {
+		compatible = "apple,t8112-clpc", "apple,clpc";
+		apple,smc = <&smc>;
 	};
 
 	cpus {
@@ -599,7 +606,11 @@
 			apple,ppm-filter-time-constant-ms = <34>;
 			apple,ppm-ki = <205.0>;
 			apple,ppm-kp = <0.75>;
+			apple,pwr-filter-time-constant = <313>;
+			apple,pwr-integral-gain = <0.0202129>;
+			apple,pwr-integral-min-clamp = <0>;
 			apple,pwr-min-duty-cycle = <40>;
+			apple,pwr-proportional-gain = <5.2831855>;
 			apple,core-leak-coef = <1920.0>;
 			apple,sram-leak-coef = <74.0>;
 		};
@@ -785,6 +796,7 @@
 
 		dcp: dcp@231c00000 {
 			compatible = "apple,t8112-dcp", "apple,dcp";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 5 0x8 0x00000000 0x7 0xffff0000>;
@@ -1059,7 +1071,6 @@
 			dmas = <&sio 0x64>;
 			dma-names = "tx";
 			power-domains = <&ps_dpa0>;
-			status = "disabled";
 
 			ports {
 				#address-cells = <1>;
@@ -1305,6 +1316,47 @@
 			/* child nodes are added in t8103-pmgr.dtsi */
 		};
 
+		dcp_power: display-power@23b700000 {
+			compatible = "apple,t8112-display-power", "apple,t8103-display-power";
+			reg = <0x2 0x3b700000 0x0 0x14000>;
+			reg-names = "ps";
+		};
+
+		sleep: sleep@23b700000 {
+			compatible = "apple,t8112-sleep";
+			reg = <0x2 0x3b700000 0x0 0x14000>,
+			      <0x2 0x3b724000 0x0 0x4000>,
+			      <0x2 0x3b734000 0x0 0x10>,
+			      <0x2 0x3b760000 0x0 0x4000>,
+			      <0x2 0x3b780000 0x0 0x8>,
+			      <0x2 0x3d2d4000 0x0 0x4>,
+			      <0x2 0x3d2b0000 0x0 0x30>,
+			      <0x2 0x3d714000 0x0 0x100>,
+			      <0x2 0x3d004000 0x0 0x48>,
+			      <0x2 0x3d280000 0x0 0x4000>,
+			      <0x2 0x3b000000 0x0 0x70000>,
+			      <0x2 0x0001c000 0x0 0x4000>,
+			      <0x2 0x00024000 0x0 0x1000>,
+			      <0x2 0x00064000 0x0 0x1000>,
+			      <0x2 0x000a4000 0x0 0x1000>,
+			      <0x2 0x000e4000 0x0 0x1000>,
+			      <0x2 0x01000000 0x0 0x1000>;
+			reg-names = "ps", "pwrgate", "cpu-start", "cllt",
+				    "cluster", "commit", "wdt", "spmi",
+				    "wake", "ps-aon", "clk-mux",
+				    "mcc-ctl", "mcc-a", "mcc-b", "mcc-c",
+				    "mcc-d", "mcc-e";
+			apple,display-coprocessors = <&dcp>;
+			apple,pinctrl = <&pinctrl_ap>;
+			/*
+			 * The SoC's wake controller sources every T8112 board has: the AOP, NUB
+			 * (PMU RTC alarm 58), SMC and both ATC ports. Boards with an MTP add its
+			 * sources (229, 231, 248).
+			 */
+			apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147
+					     154 155 156 157>;
+		};
+
 		cio_reset: reset-controller@23b790000 {
 			compatible = "apple,t8112-cio-reset", "apple,t8103-cio-reset";
 			reg = <0x2 0x3b790000 0x0 0x8000>;
@@ -1519,12 +1571,18 @@
 			};
 		};
 
+		/* ADT /arm-io/nub-spmi1: the auxiliary PMU (pmu-aux) at USID 0xe. */
 		nub_spmi1: spmi@23d794000 {
 			compatible = "apple,t8112-spmi", "apple,t8103-spmi";
 			reg = <0x2 0x3d794000 0x0 0x100>;
 			#address-cells = <2>;
 			#size-cells = <0>;
-			status = "disabled";
+
+			pmic@e {
+				compatible = "apple,vale-pmic", "apple,spmi-nvmem";
+				reg = <0xe SPMI_USID>;
+				read-only;
+			};
 		};
 
 		smc: smc@23e400000 {
@@ -1690,7 +1748,6 @@
 			interrupt-names = "send-empty", "send-not-empty",
 				"recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
-			status = "disabled";
 		};
 
 		aop_dart: iommu@24a808000 {
@@ -1699,7 +1756,6 @@
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 338 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
 		};
 
 		aop_spmi0: spmi@24a894000 {
@@ -1728,7 +1784,6 @@
 					      <&aic AIC_IRQ 359 IRQ_TYPE_LEVEL_HIGH>,
 					      <0>;
 			iommus = <&aop_dart 10>;
-			status = "disabled";
 		};
 
 		aop: aop@24ac00000 {
@@ -1738,8 +1793,6 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&aop_dart 0>;
-
-			status = "disabled";
 
 			aop_audio: audio {
 				compatible = "apple,t8112-aop-audio", "apple,aop-audio";
@@ -1752,7 +1805,7 @@
 				// intentionally empty
 			};
 
-			las {
+			aop_las: las {
 				compatible = "apple,t8112-aop-las", "apple,aop-las";
 			};
 		};
@@ -1847,12 +1900,23 @@
 			status = "disabled";
 		};
 
+		/*
+		 * Disabled here on every board by design. The SEP is already
+		 * running when Linux starts (warm attach: one shared-memory
+		 * registration, no cold boot), so apple_sep enables this node
+		 * and sep_dart with a changeset at module load, once it has
+		 * picked this SoC's profile and before the DART probes. A
+		 * board with the enclave only needs the sep alias, which the
+		 * boot loader uses to add the sepfw region and the boot
+		 * manifests.
+		 */
 		sep: sep@25e400000 {
 			compatible = "apple,sep";
 			reg = <0x2 0x5e400000 0x0 0x6C000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
 			iommus = <&sep_dart 0>;
+			power-domains = <&ps_sep>, <&ps_gpio>;
 			status = "disabled";
 		};
 
@@ -1989,6 +2053,7 @@
 
 		dcpext: dcp@271c00000 {
 			compatible = "apple,t8112-dcpext", "apple,dcpext";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 5 0x8 0x00000000 0x7 0xffff0000>;
@@ -2228,6 +2293,17 @@
 							<0 0 0 4 &apciec0_port 0 0 0 3>;
 				};
 			};
+
+			m2_apciec0_piodma: dma@3a2000000 {
+				compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
+				reg = <0x3 0xa2000000 0x0 0x4000>,
+					<0x3 0xa2004000 0x0 0x4000>,
+					<0x3 0xa2008000 0x0 0x4000>,
+					<0x3 0xa0008000 0x0 0x4000>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1026 IRQ_TYPE_LEVEL_HIGH>;
+				iommus = <&apciec0_dart 15>;
+			};
 		};
 
 		dwc3_0: usb@382280000 {
@@ -2450,6 +2526,17 @@
 							<0 0 0 3 &apciec1_port 0 0 0 2>,
 							<0 0 0 4 &apciec1_port 0 0 0 3>;
 				};
+			};
+
+			m2_apciec1_piodma: dma@522000000 {
+				compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
+				reg = <0x5 0x22000000 0x0 0x4000>,
+					<0x5 0x22004000 0x0 0x4000>,
+					<0x5 0x22008000 0x0 0x4000>,
+					<0x5 0x20008000 0x0 0x4000>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1107 IRQ_TYPE_LEVEL_HIGH>;
+				iommus = <&apciec1_dart 15>;
 			};
 		};
 

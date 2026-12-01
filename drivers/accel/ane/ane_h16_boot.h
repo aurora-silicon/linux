@@ -185,6 +185,8 @@ struct ane_h16_boot {
 	/* Startup timeouts answered with a verified restart, and the budget. */
 	unsigned int restarts;
 	unsigned int max_restarts;
+	/* The restart under way, from 1 within its budget, for ops->restart. */
+	unsigned int restart_attempt;
 };
 
 static inline int ane_h16_stage_parse(const char *name)
@@ -439,10 +441,13 @@ static inline int ane_h16_prepare(struct ane_h16_boot *b)
 {
 	const struct ane_h16_build *f = b->build;
 	unsigned int i, j;
-	int ret = ane_h16_ce(b);
+	int ret;
 
-	if (ret)
-		return ret;
+	if (f->ce) {
+		ret = ane_h16_ce(b);
+		if (ret)
+			return ret;
+	}
 	for (i = 0; i < f->tunable_count; i++) {
 		const struct ane_h16_tunables *group = &f->tunables[i];
 
@@ -792,6 +797,7 @@ static inline int ane_h16_startup_restarting(struct ane_h16_boot *b,
 	while ((ret == -ETIMEDOUT || ret == -ESHUTDOWN) && b->ops->restart &&
 	       *used < b->max_restarts) {
 		(*used)++;
+		b->restart_attempt = *used;
 		b->ops->log(b->ctx, what, *used, b->max_restarts);
 		ret = ane_h16_restart(b);
 		if (!ret)
