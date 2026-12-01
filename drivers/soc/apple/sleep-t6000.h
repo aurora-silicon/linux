@@ -827,9 +827,49 @@ static void t6000_psall_save(struct t6000_sleep *t)
 		t->psall[i].saved = readl(t->psall[i].reg);
 }
 
+/*
+ * Two of .enter's refusals (apple_sleep_refuse()) are known before anything is stopped, and
+ * are made here too, before the AOP is stopped at .prepare and the display coprocessors and
+ * the SIO are parked in suspend_late, which a refusal after them has to undo.
+ * The enclave's driver bound (apple_sleep_gate_failed(); its sleep request is registered only
+ * when that driver suspends, so that half stays with .enter), and a driver bound to the
+ * internal display coprocessor.
+ */
+static int t6000_sleep_refuse_early(struct apple_sleep *s)
+{
+	struct platform_device *pdev;
+	bool bound = false;
+	unsigned int i;
+
+	apple_sleep_gate_prepare(s);
+	for (i = 0; i < s->gate_count; i++) {
+		if (s->gate[i].sep && !s->gate[i].bound) {
+			dev_err(s->dev, "refused: SEP has no prepared irreversible sleep request\n");
+			return -EBUSY;
+		}
+	}
+	if (!s->soc->ndisp)
+		return 0;
+	pdev = s->display[0].np ? of_find_device_by_node(s->display[0].np) : NULL;
+	if (pdev) {
+		bound = device_is_bound(&pdev->dev);
+		put_device(&pdev->dev);
+	}
+	if (!bound) {
+		dev_err(s->dev, "refused: no driver bound to the display coprocessor\n");
+		return -EBUSY;
+	}
+	return 0;
+}
+
 static int t6000_sleep_begin(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
+	int ret;
+
+	ret = t6000_sleep_refuse_early(s);
+	if (ret)
+		return ret;
 
 	t->committed = false;
 	t->quiesce = false;
@@ -1821,7 +1861,7 @@ static const struct apple_sleep_wake_name t6000_wake_names[] = {
 	{ 132, "ATC2.USBWakeup" }, { 133, "ATC3.USBWakeup" },
 };
 
-/* The enclave's driver must be bound, and have told it at its suspend and seen it gate */
+/* The enclave's driver must be bound and have staged its sleep request for the commit */
 static const struct apple_sleep_gate_coproc t6000_gate_coprocs[] = {
 	{ "/soc/sep@396400000" },
 };
