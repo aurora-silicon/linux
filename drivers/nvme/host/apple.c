@@ -51,6 +51,7 @@
 #include "nvme.h"
 #include "apple-m5-policy.h"
 #include <linux/soc/apple/sleep-ans.h>
+#include <linux/panic_notifier.h>
 
 #define APPLE_ANS_BOOT_TIMEOUT	  USEC_PER_SEC
 #define APPLE_ANS_SLEEP_SHN_TIMEOUT USEC_PER_SEC
@@ -256,6 +257,8 @@ struct apple_nvme_hw {
 	bool secure_reg_layout;
 	/* Also send the NVMe shutdown notification (CC.SHN) on removal. */
 	bool shutdown_notify;
+	/* A reset with the controller enabled wedges ANS: disable it at a panic. */
+	bool panic_quiesce;
 	u32 max_queue_depth;
 	unsigned long quirks;
 };
@@ -308,6 +311,8 @@ struct apple_nvme {
 	 */
 	bool shmem_defer;
 	struct list_head kept_shmem;
+	/* Disables the controller at a panic, as the final shutdown does (panic_quiesce). */
+	struct notifier_block panic_nb;
 	unsigned long recovery_flags;
 
 	void __iomem *mmio_coproc;
@@ -3326,6 +3331,39 @@ static void apple_nvme_keep_link_powered(struct apple_nvme *anv);
 
 #include "apple-m5-sleep.h"
 
+/*
+ * A reset with the controller still enabled leaves ANS in a state the next boot stage
+ * can't start again (no HELLO, warm or cold, until a power cycle). At a panic, do what
+ * the final shutdown does before the platform reset: shutdown notification, then
+ * controller disable, ANS left running. Polled: the other CPUs are stopped, interrupts
+ * are off and nothing may sleep.
+ */
+static int apple_nvme_panic_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_nvme *anv = container_of(nb, struct apple_nvme, panic_nb);
+	void __iomem *regs = anv->mmio_nvme;
+	u32 cc = readl(regs + NVME_REG_CC);
+	int i;
+
+	if (!(cc & NVME_CC_ENABLE) ||
+	    !(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
+	      APPLE_ANS_COPROC_CPU_CONTROL_RUN))
+		return NOTIFY_DONE;
+	writel((cc & ~NVME_CC_SHN_MASK) | NVME_CC_SHN_NORMAL, regs + NVME_REG_CC);
+	for (i = 0; i < 2000; i++) {
+		if ((readl(regs + NVME_REG_CSTS) & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT)
+			break;
+		udelay(500);
+	}
+	writel(readl(regs + NVME_REG_CC) & ~NVME_CC_ENABLE, regs + NVME_REG_CC);
+	for (i = 0; i < 2000 && (readl(regs + NVME_REG_CSTS) & NVME_CSTS_RDY); i++)
+		udelay(500);
+	dev_emerg(anv->dev, "controller disabled at panic (CSTS %#x)\n",
+		  readl(regs + NVME_REG_CSTS));
+
+	return NOTIFY_DONE;
+}
+
 static int apple_nvme_probe(struct platform_device *pdev)
 {
 	struct apple_nvme *anv;
@@ -3372,6 +3410,12 @@ static int apple_nvme_probe(struct platform_device *pdev)
 	apple_nvme_set_reset_ready(anv, true);
 	nvme_reset_ctrl(&anv->ctrl);
 	async_schedule(apple_nvme_async_probe, anv);
+	if (anv->hw->panic_quiesce) {
+		anv->panic_nb.notifier_call = apple_nvme_panic_notify;
+		/* After the other notifiers: the controller may hold their writes. */
+		anv->panic_nb.priority = INT_MIN;
+		atomic_notifier_chain_register(&panic_notifier_list, &anv->panic_nb);
+	}
 
 	return 0;
 
@@ -3387,6 +3431,8 @@ static void apple_nvme_remove(struct platform_device *pdev)
 {
 	struct apple_nvme *anv = platform_get_drvdata(pdev);
 
+	if (anv->panic_nb.notifier_call)
+		atomic_notifier_chain_unregister(&panic_notifier_list, &anv->panic_nb);
 	if (anv->m5.registered)
 		apple_sleep_coproc_unregister(anv->dev);
 	if (apple_nvme_m5_fenced(anv)) {
@@ -4067,6 +4113,7 @@ static const struct apple_nvme_hw apple_nvme_t6040_hw = {
 	.sleep_traced = true,
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
+	.panic_quiesce = true,
 	.quirks = NVME_QUIRK_NO_APST,
 };
 
