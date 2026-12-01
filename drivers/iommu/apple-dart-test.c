@@ -1660,20 +1660,23 @@ static u64 *apple_dart_test_reserved_table(struct kunit *test)
  */
 static void apple_dart_test_t8132_fw_mirror_selection(struct kunit *test)
 {
-	struct apple_dart dart = { .locked = true };
+	struct apple_dart *dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
 
-	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->locked = true;
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
 	/* A locked T8132 DART no display processor names: the PMP's. */
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, false));
 
-	dart.locked = false;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
-	dart.locked = true;
-	dart.fw_handoff = true;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
-	dart.fw_handoff = false;
-	dart.preserve_display = true;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	dart->locked = false;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
+	dart->locked = true;
+	dart->fw_handoff = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
+	dart->fw_handoff = false;
+	dart->preserve_display = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
 }
 
 /*
