@@ -208,6 +208,10 @@ def harness(tree, source):
                  'static int test_v27_backlight_admission(struct apple_dcp *dcp) {\n'
                  + guard.group() + '\nreturn 0;\n}\n')
     dpms = function(backlight, 'dcp_backlight_dpms').replace('int dcp_backlight_dpms(', 'int production_dcpms(')
+    # The panel LED trigger (apple::logo) is not part of the cold-boot paths under test.
+    if 'static void dcp_panel_led_update(' in backlight:
+        dpms = ('static void dcp_panel_led_update(struct apple_dcp *dcp,bool lit) '
+                '{ (void)dcp; (void)lit; }\n' + dpms)
     adapter = '''
 static int dcp_backlight_dpms(struct apple_dcp *dcp,bool on) {
  dpms_calls++;return forced_error?forced_error:production_dcpms(dcp,on);

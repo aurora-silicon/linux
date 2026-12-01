@@ -47,6 +47,7 @@
 #include "iomfb_m4.h"
 #include "dcpext26-lifecycle.h"
 #include "parser.h"
+#include "dcp-refresh.h"
 #include "trace.h"
 
 struct dcp_identity_trace {
@@ -2626,7 +2627,12 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		ctx->pq_dsc = READ_ONCE(dcp->iomfb_template_pq) &&
 			      !dcp_has_panel(dcp);
 	}
-	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
+	/*
+	 * Desktop 26.6 and 13.5 (J314s) publish both range fields as zero for
+	 * an internal ProMotion panel that runs adaptive at up to 120 Hz.
+	 */
+	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+				      dcp->fw_compat == DCP_FIRMWARE_V_13_5;
 	ctx->internal_present_deadline = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP &&
 	    smp_load_acquire(&dcp->dptxport[0].tile_hint)) {
@@ -2895,7 +2901,8 @@ int dcp_get_modes(struct drm_connector *connector)
 	struct dcp_display_mode *modes;
 	unsigned int nr_modes, published = 0;
 	u16 min_vfreq = 0, max_vfreq = 0;
-	bool vrr_capable = false;
+	bool vrr_capable = false, adaptive, fw27_panel;
+	u32 low, high;
 	bool physical_edid;
 	bool pending_180hz = false, published_180hz = false;
 	enum dcp_notch_policy effective;
@@ -2915,6 +2922,7 @@ int dcp_get_modes(struct drm_connector *connector)
 		return 0;
 	}
 	dcp = platform_get_drvdata(pdev);
+	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_has_panel(dcp);
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed, free;
 		bool preferred;
@@ -3194,16 +3202,24 @@ edid_done:
 			continue;
 		published_180hz |= modes[i].automatic_rgb8_quirk;
 		published++;
-		if (modes[i].vrr) {
-			u16 lo = DIV_ROUND_UP(modes[i].min_vrr, 1U << 16);
-			u16 hi = modes[i].max_vrr >> 16;
+		adaptive = modes[i].vrr;
+		low = modes[i].min_vrr;
+		high = modes[i].max_vrr;
+		/* @mode belongs to the connector now: use the driver's copy. */
+		if (!adaptive)
+			adaptive = dcp_refresh_swap_paced(
+				(u32)drm_mode_vrefresh(&modes[i].mode) << 16,
+				false, fw27_panel, &low, &high);
+		if (adaptive) {
+			u16 lo = DIV_ROUND_UP(low, 1U << 16);
+			u16 hi = high >> 16;
 
 			if (!min_vfreq || lo < min_vfreq)
 				min_vfreq = lo;
 			if (hi > max_vfreq)
 				max_vfreq = hi;
 		}
-		vrr_capable |= modes[i].vrr;
+		vrr_capable |= adaptive;
 	}
 	drm_connector_set_vrr_capable_property(connector, vrr_capable);
 modes_done:

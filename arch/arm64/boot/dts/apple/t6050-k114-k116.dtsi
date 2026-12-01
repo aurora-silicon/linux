@@ -74,13 +74,16 @@
 		 * Keep whatever state the boot loader left it in. The ADT's brightness
 		 * mapping (nits-to-pwm-percentage, calibrated per device through syscfg
 		 * CGBl) is policy for user space, and its use-enable-pulse is not
-		 * handled yet.
+		 * handled yet. As on macOS, it is lit only while the built-in panel is:
+		 * appledrm's "apple-panel" trigger turns it off with the panel (lid
+		 * closed, DPMS off) and back on at the level it was bound with.
 		 */
 		led-1 {
 			pwms = <&fpwm1 0 40000>;
 			label = "apple::logo";
 			max-brightness = <255>;
 			default-state = "keep";
+			linux,default-trigger = "apple-panel";
 		};
 	};
 };
@@ -406,11 +409,12 @@
 		/*
 		 * The touchscreen (ADT mtp-transport/kiwi, image-tag "fsat"). macOS
 		 * sends it firmware through the same CBOR bootloader as the trackpad.
-		 * Its power, reset, 24 MHz clock and display-sync lines are SoC GPIOs
-		 * (nub-gpio0 0x1a, 0x19, 0x16; gpio0 0xb), with an SMC power reference
-		 * (pKW4('rCIO', 0x20000)) and the TSRC clock source. How that load and
-		 * the report format map onto this transport is still being worked
-		 * out, so the interface stays off until it has been tested.
+		 * Its power (nub-gpio0 0x1a) and reset (0x19) lines are GPIOs; the 24
+		 * MHz clock (nub-gpio0 0x16) and display-sync (gpio0 0xb) pads are pad
+		 * functions, muxed by the transport node's pinctrl-0. The ADT also
+		 * names an SMC power reference (pKW4('rCIO', 0x20000)) and the TSRC
+		 * clock source. A board enables the interface once its settings have
+		 * been tested (the K114c so far).
 		 */
 		kiwi: kiwi {
 			status = "disabled";
