@@ -1057,6 +1057,7 @@ impl Runtime {
                     }
                 }
                 Err(PublishError::Error(EAGAIN)) => {
+                    // Fabric/DCS bandwidth unavailable while the system sleeps.
                     state.waiting_bind = None;
                     self.notify.retry();
                     return;
