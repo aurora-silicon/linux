@@ -1018,6 +1018,27 @@ static void apple_commit_work(struct work_struct *work)
 }
 
 /*
+ * A nonblocking commit reaches the DCP through two workers, the commit tail
+ * and then the IOMFB queue (iomfb_queue()). On normal priority workers a
+ * busy CPU can hold a frame past the refresh tick it was meant for. With
+ * highpri_commit both run at high priority with the affinity they had: the
+ * commit tail on an unbound queue like system_dfl_wq, the IOMFB queue per
+ * CPU like system_percpu_wq. Read once at load, so the same image boots
+ * either arm of an A/B with appledrm.highpri_commit=0 or 1.
+ */
+static bool highpri_commit = true;
+module_param(highpri_commit, bool, 0444);
+MODULE_PARM_DESC(highpri_commit,
+		 "Run commit tails and the IOMFB queue on high-priority workers (default: true; 0: stock workers)");
+
+static struct workqueue_struct *apple_commit_wq;
+
+struct workqueue_struct *apple_iomfb_wq(void)
+{
+	return highpri_commit ? system_highpri_wq : system_percpu_wq;
+}
+
+/*
  * drm_atomic_helper_commit() with apple_wait_for_fences() in place of the
  * helper's unbounded wait. The driver keeps no self-refresh state, so the
  * helper's self-refresh accounting is left out.
@@ -1060,7 +1081,7 @@ static int apple_atomic_commit(struct drm_device *dev,
 
 	drm_atomic_commit_get(state);
 	if (nonblock)
-		queue_work(system_dfl_wq, &state->commit_work);
+		queue_work(apple_commit_wq, &state->commit_work);
 	else
 		apple_commit_tail(state);
 
@@ -3081,13 +3102,23 @@ static int __init appledrm_register(void)
 		ret = -ENOMEM;
 		goto unregister_dcp;
 	}
+	apple_commit_wq = highpri_commit ?
+		alloc_workqueue("appledrm-commit", WQ_UNBOUND | WQ_HIGHPRI, 0) :
+		system_dfl_wq;
+	if (!apple_commit_wq) {
+		ret = -ENOMEM;
+		goto destroy_wq;
+	}
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
-		goto destroy_wq;
+		goto destroy_commit_wq;
 	ret = platform_driver_register(&apple_platform_driver);
 	if (!ret)
 		return 0;
 	unregister_pm_notifier(&apple_drm_pm_nb);
+destroy_commit_wq:
+	if (highpri_commit)
+		destroy_workqueue(apple_commit_wq);
 destroy_wq:
 	destroy_workqueue(apple_drm_pm_wq);
 unregister_dcp:
@@ -3109,6 +3140,8 @@ static void __exit appledrm_unregister(void)
 	dcp_unregister();
 	platform_driver_unregister(&apple_platform_driver);
 	unregister_pm_notifier(&apple_drm_pm_nb);
+	if (highpri_commit)
+		destroy_workqueue(apple_commit_wq);
 	destroy_workqueue(apple_drm_pm_wq);
 }
 
