@@ -233,6 +233,7 @@ impl DeferredBatch {
 }
 
 pub struct Observed { ordinal: u64 }
+fn note_returned_quarantine(_: Option<&Pair>) {}
 pub struct Host;
 /// A render pair: its published commands in order and the fragment stamp the GPU writes.
 pub struct Pair {

@@ -757,6 +757,7 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
+            super::note_returned_quarantine(entry.pair.as_deref());
             entry.borrowed_dependencies = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.

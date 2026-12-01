@@ -438,6 +438,7 @@ impl crate::g17::Shared {
                     return Err(EIO);
                 }
                 entry.pair = pair.take();
+                super::note_returned_quarantine(entry.pair.as_deref());
                 entry.borrowed_dependencies = None;
                 entry.borrowed_switch = None;
                 entry.growing = false;
