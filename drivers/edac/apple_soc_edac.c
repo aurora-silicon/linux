@@ -399,8 +399,11 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 						    "hardware error: %s (IRQ %d)\n",
 						    msg, irq);
 			}
-			if (cleared)
+			if (cleared) {
+				if (expected)
+					WRITE_ONCE(irq_data->wake_window, false);
 				return IRQ_HANDLED;
+			}
 			reported = true;
 		} else if (!expected) {
 			dev_err_ratelimited(edac->dev, "%s asserted with no status set\n",
@@ -461,8 +464,7 @@ static void apple_soc_edac_iounmap(void *base)
  * requesting an exclusive memory region while still honoring nonposted-mmio.
  */
 static void __iomem *apple_soc_edac_map_shared_reg(struct platform_device *pdev,
-						   unsigned int index,
-						   resource_size_t *size)
+						   unsigned int index)
 {
 	struct resource *res;
 	void __iomem *base;
@@ -484,9 +486,6 @@ static void __iomem *apple_soc_edac_map_shared_reg(struct platform_device *pdev,
 	if (ret)
 		return IOMEM_ERR_PTR(ret);
 
-	if (size)
-		*size = resource_size(res);
-
 	return base;
 }
 
@@ -495,7 +494,6 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 {
 	struct device_node *np = pdev->dev.of_node;
 	void __iomem **mapped = NULL;
-	resource_size_t *sizes = NULL;
 	unsigned int *counts = NULL;
 	unsigned int *filled = NULL;
 	unsigned int max_reg = 0;
@@ -521,6 +519,8 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 	}
 
 	for (i = 0; i < nentries; i++) {
+		struct resource *res;
+		resource_size_t res_size;
 		u32 idx, reg_idx, offset;
 
 		if (of_property_read_u32_index(np, "apple,event-logs", 3 * i, &idx) ||
@@ -543,6 +543,20 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 					    i, offset);
 			goto out;
 		}
+		res = platform_get_resource(pdev, IORESOURCE_MEM, reg_idx);
+		if (!res) {
+			ret = dev_err_probe(&pdev->dev, -EINVAL,
+					    "apple,event-logs entry %u: reg %u out of range\n",
+					    i, reg_idx);
+			goto out;
+		}
+		res_size = resource_size(res);
+		if (res_size < sizeof(u32) || offset > res_size - sizeof(u32)) {
+			ret = dev_err_probe(&pdev->dev, -EINVAL,
+					    "apple,event-logs entry %u: offset %#x past reg %u size %pa\n",
+					    i, offset, reg_idx, &res_size);
+			goto out;
+		}
 		counts[idx]++;
 		if (reg_idx >= max_reg)
 			max_reg = reg_idx + 1;
@@ -552,8 +566,7 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 		goto out;
 
 	mapped = kcalloc(max_reg, sizeof(*mapped), GFP_KERNEL);
-	sizes = kcalloc(max_reg, sizeof(*sizes), GFP_KERNEL);
-	if (!mapped || !sizes) {
+	if (!mapped) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -582,8 +595,7 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 			continue;
 
 		if (!mapped[reg_idx]) {
-			void __iomem *base = apple_soc_edac_map_shared_reg(pdev, reg_idx,
-									   &sizes[reg_idx]);
+			void __iomem *base = apple_soc_edac_map_shared_reg(pdev, reg_idx);
 			if (IS_ERR(base)) {
 				ret = dev_err_probe(&pdev->dev, PTR_ERR(base),
 						    "failed to map event-log reg %u\n",
@@ -591,14 +603,6 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 				goto out;
 			}
 			mapped[reg_idx] = base;
-		}
-
-		if (sizes[reg_idx] < sizeof(u32) ||
-		    offset > sizes[reg_idx] - sizeof(u32)) {
-			ret = dev_err_probe(&pdev->dev, -EINVAL,
-					    "apple,event-logs entry %u: offset %#x past reg %u size %pa\n",
-					    i, offset, reg_idx, &sizes[reg_idx]);
-			goto out;
 		}
 
 		irq_data->event_logs[filled[idx]] = (struct apple_soc_edac_event_log){
@@ -613,7 +617,6 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 		edac->irqs[i].nevent_logs = filled[i];
 
 out:
-	kfree(sizes);
 	kfree(mapped);
 	kfree(filled);
 	kfree(counts);
@@ -718,15 +721,6 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_del_device;
 		INIT_DELAYED_WORK(&irq_data->rearm, apple_soc_edac_rearm);
-
-		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
-						 apple_soc_edac_irq_thread,
-						 IRQF_ONESHOT | IRQF_NO_AUTOEN,
-						 dev_name(&pdev->dev), irq_data);
-		if (ret)
-			goto err_del_device;
-
-		requested++;
 	}
 
 	ret = apple_soc_edac_parse_event_logs(pdev, edac);
@@ -742,6 +736,22 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		    !edac->irqs[idx].source)
 			continue;
 		edac->irqs[idx].wake_latched = true;
+	}
+
+	for (i = 0; i < hw->num_irqs; i++) {
+		struct apple_soc_edac_irq *irq_data = &edac->irqs[i];
+
+		if (!irq_data->source)
+			continue;
+
+		ret = devm_request_threaded_irq(&pdev->dev, irq_data->irq, NULL,
+						apple_soc_edac_irq_thread,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						dev_name(&pdev->dev), irq_data);
+		if (ret)
+			goto err_del_device;
+
+		requested++;
 	}
 
 	for (i = 0; i < hw->num_irqs; i++) {

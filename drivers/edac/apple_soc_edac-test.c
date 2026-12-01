@@ -971,7 +971,7 @@ static void edac_test_irq_event_log_empty_sticky(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
 }
 
-/* Wake-latched event-log source: cleared stays unmasked, sticky backs off, quiet closes window. */
+/* Wake-latched event-log source: clear closes window, sticky backs off, quiet closes window. */
 static void edac_test_irq_event_log_wake_window(struct kunit *test)
 {
 	const struct apple_soc_edac_hw *hw =
@@ -987,37 +987,51 @@ static void edac_test_irq_event_log_wake_window(struct kunit *test)
 	ctx->irq.wake_window = true;
 	ctx->irq.armed_jiffies = jiffies;
 
-	/* Cleared inside wake window: counted once, 0 UEs, line stays unmasked. */
+	/* Cleared inside wake window: counted once, 0 UEs, unmasked, window closes. */
 	ctx->fake.regs[0] = 0x8;
 	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
 	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 0U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
-	KUNIT_EXPECT_TRUE(test, ctx->irq.wake_window);
+	KUNIT_EXPECT_FALSE(test, ctx->irq.wake_window);
+
+	/* A second assertion in the same minute is a fresh event and reports a UE. */
+	ctx->fake.regs[0] = 0x1;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+
+	/* Re-open wake window to cover sticky/empty fallback and quiet-minute expiry. */
+	ctx->irq.wake_window = true;
+	ctx->irq.armed_jiffies = jiffies;
 
 	/* Sticky inside wake window: counted once (not twice), 0 UEs, backs off. */
 	ctx->fake.regs[1] = 0x4;
 	ctx->fake.sticky[1] = 0x4;
 	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
-	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 0U);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 2U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->irq.wake_window);
 
 	/* Empty inside wake window: counted once, 0 UEs, backs off. */
 	ctx->fake.regs[1] = 0;
 	ctx->fake.sticky[1] = 0;
 	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
-	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 0U);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 3U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx->irq.wake_window);
 
 	/* After a quiet minute, window closes and a real event reports and clears. */
 	ctx->irq.armed_jiffies = jiffies -
 		msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS) - 1;
 	ctx->fake.regs[0] = 0x2;
 	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
-	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 3U);
 	KUNIT_EXPECT_FALSE(test, ctx->irq.wake_window);
 	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
