@@ -27,13 +27,22 @@ def const(source, name):
 def main():
     root = Path(__file__).resolve().parents[5]
     temp = (root / "drivers/iio/common/aop_sensors/aop_temp.rs").read_text()
+    probe_init = (
+        block(temp, "fn probe_init(")
+        .replace("self.stream.lock()", "self.stream.borrow_mut()")
+        .replace("dev_err!", "probe_log!")
+        .replace("dev_info!", "probe_log!")
+    )
     parts = [
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Error(i32);",
         "type Result<T = ()> = std::result::Result<T, Error>;",
         "const ETIMEDOUT: Error = Error(-110);",
+        "const EIO: Error = Error(-5);",
         const(temp, "REPORT_LEN"),
         const(temp, "TEMP_OFFSET"),
         const(temp, "DIRECT_IDLE_MS"),
+        const(temp, "PROP_INTERVAL"),
+        const(temp, "INTERVAL_US"),
         block(temp, "fn le_u32("),
         block(temp, "fn location0_packet("),
         block(temp, "fn decode_millicelsius("),
@@ -46,6 +55,55 @@ def main():
         r'''
 use std::cell::RefCell;
 use std::collections::VecDeque;
+
+macro_rules! probe_log {
+    ($dev:expr, $($args:tt)*) => {{
+        let _ = (&$dev, format_args!($($args)*));
+    }};
+}
+
+struct ProbeControl {
+    dev: (),
+    stream: RefCell<Stream<u64>>,
+    interval_writes: RefCell<VecDeque<(u32, Result<u32>)>>,
+}
+
+impl ProbeControl {
+    fn calibrate(&self) -> Result {
+        Ok(())
+    }
+
+    fn write(&self, prop: u32, value: &[u8]) -> Result<u32> {
+        let (interval, result) = self.interval_writes.borrow_mut().pop_front().unwrap();
+        assert_eq!(prop, PROP_INTERVAL);
+        assert_eq!(value, &interval.to_le_bytes());
+        result
+    }
+}
+
+#[test]
+fn probe_retries_unacknowledged_idle_stop() {
+    for (retry, result, state, on_demand) in [
+        (Ok(0), Ok(()), RunState::Stopped, true),
+        (Err(EIO), Err(ETIMEDOUT), RunState::Unknown, false),
+    ] {
+        let control = ProbeControl {
+            dev: (),
+            stream: RefCell::new(Stream::new()),
+            interval_writes: RefCell::new(VecDeque::from([
+                (INTERVAL_US, Ok(0)),
+                (0, Err(ETIMEDOUT)),
+                (0, retry),
+            ])),
+        };
+        assert_eq!(control.probe_init(), result);
+        let stream = control.stream.borrow();
+        assert!(stream.calibrated);
+        assert_eq!(stream.run_state, state);
+        assert_eq!(stream.on_demand, on_demand);
+        assert!(control.interval_writes.borrow().is_empty());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -313,6 +371,7 @@ fn backoff_caps_failed_direct_starts() {
     assert!(s.failed_until.is_none());
 }
 ''',
+        f"impl ProbeControl {{\n{probe_init}\n}}",
     ]
     with tempfile.TemporaryDirectory(prefix="aop-temp-") as tmp:
         source = Path(tmp) / "test.rs"

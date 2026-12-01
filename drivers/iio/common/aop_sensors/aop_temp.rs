@@ -443,10 +443,12 @@ impl Control {
                 Ok(())
             }
             Err(e) => {
-                // Transient transport error after start: attempt best-effort stop.
+                // A confirmed retry is safe to treat as the initial stop.
                 s.run_state = RunState::Unknown;
                 if let Ok(0) = self.write(PROP_INTERVAL, &0u32.to_le_bytes()) {
                     s.run_state = RunState::Stopped;
+                    s.on_demand = true;
+                    return Ok(());
                 }
                 Err(e)
             }
