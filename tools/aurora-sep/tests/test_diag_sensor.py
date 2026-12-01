@@ -269,9 +269,10 @@ int main(int argc, char **argv)
 
 	/* The Neo: warm attach, xART writable, no guard. */
 	sep_diag_set_xart_guard(0, false, SEP_DIAG_MATCHING_USABLE);
-	sep_diag_register(&dev, "T8140/J700", 10, false, false, true);
+	sep_diag_register(&dev, "T8140/J700", 10, false, false, true, false);
 	/* The guard's attributes were added within version 2. */
 	expect("probe", "abi", "3");
+	expect("probe", "sleep_only", "0");
 	expect("probe", "sensor", "unbound");
 	expect("probe", "touchid", "unknown");
 	expect("probe", "xart_guard", "0");
@@ -368,7 +369,7 @@ int main(int argc, char **argv)
 	int refusals = atoi(argv[4]);
 
 	sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]));
-	sep_diag_register(&dev, "TEST", 4, false, false, true);
+	sep_diag_register(&dev, "TEST", 4, false, false, true, false);
 	while (refusals--)
 		sep_diag_xart_guard_refused(atoi(argv[5]));
 	/* attr() returns one static buffer: print each before the next. */
