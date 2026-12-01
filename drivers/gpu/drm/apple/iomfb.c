@@ -372,7 +372,7 @@ static u8 dcp_pop_depth(u8 *depth)
 /* Older firmware and the H17G method profile retain their existing transport. */
 static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout);
 
-static bool iomfb_uses_queue(struct apple_dcp *dcp)
+bool iomfb_uses_queue(struct apple_dcp *dcp)
 {
 	return (dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
@@ -821,11 +821,30 @@ void iomfb_pause_peer(struct apple_dcp *dcp, bool pause)
 	WRITE_ONCE(dcp->iomfb.peer_paused, pause);
 }
 
+/*
+ * What a queue that did not settle waits for, for the refusal it causes. The
+ * channel depths, ACKs and callbacks change outside the IOMFB lock: they are
+ * samples from the settle's last pass.
+ */
+static void iomfb_queue_report_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	dev_info_ratelimited(dcp->dev,
+			     "IOMFB queue not settled: active %d, queued %u, pending %d, present %d/%d swap %u; sampled: channels cmd %u oobcmd %u cb %u oobcb %u async %u oobasync %u, acks %d, callbacks %u\n",
+			     !!dcp->iomfb.active, dcp->iomfb.queued, !list_empty(&dcp->iomfb.pending),
+			     dcp->present_state_h17p.pending, dcp->present_state_h17p.accepted,
+			     dcp->present_state_h17p.swap_id, READ_ONCE(dcp->ch_cmd.depth),
+			     READ_ONCE(dcp->ch_oobcmd.depth), READ_ONCE(dcp->ch_cb.depth),
+			     READ_ONCE(dcp->ch_oobcb.depth), READ_ONCE(dcp->ch_async.depth),
+			     READ_ONCE(dcp->ch_oobasync.depth), atomic_read(&dcp->pending_acks),
+			     READ_ONCE(dcp->iomfb.callback_count));
+}
+
 /* A dead transport is not proof that DMA or a pending present has stopped. */
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
-	bool idle;
+	bool idle, expired;
 
 	for (;;) {
 		mutex_lock(&dcp->iomfb.lock);
@@ -838,10 +857,13 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 		       !dcp->present_state_h17p.pending && iomfb_channels_idle(dcp) &&
 		       ((!READ_ONCE(dcp->sleep_v27_closed) && !dcp->iomfb.peer_paused) ||
 			!READ_ONCE(dcp->iomfb.callback_count));
+		expired = !idle && time_after_eq(jiffies, deadline);
+		if (expired)
+			iomfb_queue_report_locked(dcp);
 		mutex_unlock(&dcp->iomfb.lock);
 		if (idle)
 			return 0;
-		if (time_after_eq(jiffies, deadline))
+		if (expired)
 			return -ETIMEDOUT;
 		usleep_range(2000, 4000);
 	}
@@ -2350,6 +2372,8 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 
 	if (cb)
 		cb(dcp, out, cookie);
+	/* The reply may have ended a present a waiter checks for. */
+	iomfb_channels_idle_wake(dcp);
 }
 
 static void dcpep_got_msg(struct apple_dcp *dcp, u64 message)
@@ -4068,10 +4092,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
-	if (!ret && dcp_is_typec_output(dcp)) {
-		scoped_guard(mutex, &dcp->hpd_mutex)
-			dcp->crtc_unplugs = dcp->typec_unplugs;
-	}
+	if (!ret && dcp_is_typec_output(dcp))
+		dcp_typec_claim(dcp);
 	/* An external mode set that failed leaves the CRTC without a link too. */
 	if (ret && dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		action |= DCP_HOTPLUG_NOTIFY;
@@ -4512,6 +4534,12 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 	return true;
 }
 
+enum iomfb_retire_result {
+	IOMFB_RETIRE_NONE,
+	IOMFB_RETIRE_FULL,
+	IOMFB_RETIRE_DONE,
+};
+
 /*
  * The firmware accepts presents while an external pipe is not enabled, for
  * instance after a mode set that failed because the sink went away, and then
@@ -4519,38 +4547,41 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
  * would hold the queue until its timeout declares the coprocessor crashed,
  * and a teardown waiting for the queue to settle would fail.
  *
- * Called by the swap watchdog: retire the present.  The firmware might still
- * complete it or read it: until the firmware completes a later present, a
- * completion of it is ignored, and the framebuffers of the present and those
- * it displaced stay referenced.  Without a completed present for
- * IOMFB_DROPPED_MAX retired ones, the queue is left to its timeout.  Returns
- * false if the present ended or a newer one re-armed the watchdog in the
- * meantime.  Other firmware has no present state.
+ * Shared retirement path for the swap watchdog, paired-stop quiesce, and
+ * unplugged-session teardown.  The firmware might still complete or read a
+ * retired present: until the firmware completes a later present, a completion
+ * of it is ignored, and the framebuffers of the present and those it displaced
+ * stay referenced.  Without a completed present for IOMFB_DROPPED_MAX retired
+ * ones, returns IOMFB_RETIRE_FULL without modifying queue or watchdog state.
  */
-static bool iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
-					     bool check_deadline,
-					     bool cancel_watchdog,
-					     bool *recorded_id,
-					     u32 *retired_swap_id)
+static enum iomfb_retire_result
+iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
+				 bool check_deadline,
+				 bool check_channels_idle,
+				 bool cancel_watchdog,
+				 u32 *retired_swap_id)
 {
 	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
 	u32 swap_id;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
-	*recorded_id = false;
 	swap_id = state->swap_id;
 	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped ||
 	    !state->pending || !state->accepted)
-		return false;
+		return IOMFB_RETIRE_NONE;
 	if (check_deadline && time_before(jiffies, dcp->swap_watchdog_deadline))
-		return false;
-	if (!check_deadline && !iomfb_channels_idle(dcp))
-		return false;
+		return IOMFB_RETIRE_NONE;
+	if (check_channels_idle && !iomfb_channels_idle(dcp))
+		return IOMFB_RETIRE_NONE;
 	if (!dcp_present_retire_h17p(state, swap_id))
-		return true;
+		return IOMFB_RETIRE_FULL;
 
-	*recorded_id = true;
 	*retired_swap_id = swap_id;
+	/*
+	 * Cancel the retired present's watchdog before the queue moves on: the
+	 * next transaction starts from the queue's work under this lock, and
+	 * the acceptance of a present it sends may arm the watchdog again.
+	 */
 	if (cancel_watchdog)
 		dcp_swap_watchdog_cancel(dcp);
 	iomfb_present_failed_h17p(dcp);
@@ -4563,47 +4594,50 @@ static bool iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 		}
 	}
 	iomfb_queue_advance(dcp);
-	return true;
+	return IOMFB_RETIRE_DONE;
 }
 
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
 {
-	bool retired, recorded_id = false;
+	enum iomfb_retire_result res;
 	u32 swap_id = 0;
 
 	if (!iomfb_uses_queue(dcp))
 		return true;
 
 	scoped_guard(mutex, &dcp->iomfb.lock)
-		retired = iomfb_retire_present_locked_h17p(dcp, true, false,
-							   &recorded_id, &swap_id);
-	if (recorded_id)
+		res = iomfb_retire_present_locked_h17p(dcp, true, false, false,
+						       &swap_id);
+	if (res == IOMFB_RETIRE_DONE)
 		dcp_peer_record_retired_v27(dcp, swap_id);
-	return retired;
+	return res != IOMFB_RETIRE_NONE;
 }
 
 /*
  * Retire an accepted present whose completion was lost after a sink went away
  * while the swap watchdog was already cancelled (for example during CRTC
  * power-off). Scanout DMA references stay pinned on dcp->iomfb.dropped until
- * the pair stops and the pipe is shut down.
+ * the pair stops and the pipe is shut down. When the retired-present table is
+ * full, leave the present in flight (without recording a peer retired ID or
+ * signalling vblank) but still return true so the caller can run its follow-up
+ * settle in case a late completion arrives and clears the table.
  */
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 {
-	bool retired, recorded_id = false;
+	enum iomfb_retire_result res;
 	u32 swap_id = 0;
 
 	if (!iomfb_uses_queue(dcp))
 		return false;
 
 	scoped_guard(mutex, &dcp->iomfb.lock)
-		retired = iomfb_retire_present_locked_h17p(dcp, false, true,
-							   &recorded_id, &swap_id);
-	if (recorded_id)
+		res = iomfb_retire_present_locked_h17p(dcp, false, true, true,
+						       &swap_id);
+	if (res == IOMFB_RETIRE_DONE) {
 		dcp_peer_record_retired_v27(dcp, swap_id);
-	if (retired)
 		dcp_drm_crtc_vblank(dcp->crtc);
-	return retired;
+	}
+	return res != IOMFB_RETIRE_NONE;
 }
 
 /* Release a present's scanout unless it is displayed or was dropped. */
@@ -4807,6 +4841,154 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
 	drm_atomic_commit_put(atomic->state);
 	kfree(atomic);
+}
+
+/*
+ * How long the firmware may take to answer a present already sent when its
+ * display's unplug powered the pipe off. It answers calls then; a present
+ * still unanswered by this time is left to the swap watchdog and the queue's
+ * timeout.
+ */
+#define IOMFB_UNPLUG_REPLY_MS	500
+
+/* A present on its way to the firmware, or its reply still to be handled. */
+static bool iomfb_present_unanswered(struct apple_dcp *dcp)
+{
+	return !iomfb_channels_idle(dcp) ||
+	       (READ_ONCE(dcp->present_state_h17p.pending) &&
+		!READ_ONCE(dcp->present_state_h17p.accepted));
+}
+
+/* The commit of the compositor's present in flight, referenced, if it is one. */
+static struct drm_crtc_commit *iomfb_active_commit_locked(struct apple_dcp *dcp)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	struct iomfb_atomic_transaction *atomic;
+	struct drm_crtc_state *state;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!transaction || transaction->start != iomfb_atomic_start)
+		return NULL;
+	atomic = container_of(transaction, struct iomfb_atomic_transaction, transaction);
+	state = drm_atomic_get_new_crtc_state(atomic->state, atomic->crtc);
+	return state && state->commit ? drm_crtc_commit_get(state->commit) : NULL;
+}
+
+/*
+ * The firmware reported the unplug of the CRTC's display, and powered the
+ * pipe off with it (dcp_typec_fw_display()). It still answers calls, but it
+ * completes no present of that display any more. A present it accepted stays
+ * in flight, and the queue holds every later call behind it until the
+ * queue's timeout declares the coprocessor crashed: a clear swap and the
+ * power-off behind it, or a sleep.
+ *
+ * End the departing session's present: one already sent gets its reply first.
+ * One the firmware accepted is retired as the swap watchdog would retire it
+ * (iomfb_retire_dropped_present_h17p()), its framebuffers kept until a later
+ * present completes, and its own flip is finished as failed. Presents still
+ * queued are not sent to the gone display (iomfb_atomic_start()).
+ *
+ * Returns true when the pipe is to be sent nothing: no scanout of ours is
+ * left to stop. False when it is powered off as before: on firmware without
+ * the queue, for another display the firmware reported on the pipe since,
+ * and for a pair, which stops through its own sequence. A present that still
+ * holds the queue keeps the swap watchdog armed, which retires it in turn.
+ */
+bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(IOMFB_UNPLUG_REPLY_MS);
+	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
+	struct drm_crtc_commit *commit = NULL;
+	enum iomfb_retire_result res = IOMFB_RETIRE_NONE;
+	enum dcp_typec_fw_display display;
+	bool held = false, gone;
+	u32 swap_id = 0;
+
+	if (!iomfb_uses_queue(dcp))
+		return false;
+
+	for (;;) {
+		long left = deadline - jiffies;
+
+		if (left > 0)
+			wait_event_timeout(dcp->channels_idle_wq,
+					   !iomfb_present_unanswered(dcp), left);
+		mutex_lock(&dcp->iomfb.lock);
+		/* A reply's callback can send the next call of its present. */
+		if (!iomfb_present_unanswered(dcp) || time_after_eq(jiffies, deadline))
+			break;
+		mutex_unlock(&dcp->iomfb.lock);
+	}
+
+	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
+		mutex_unlock(&dcp->iomfb.lock);
+		return true;
+	}
+	display = dcp_typec_fw_display(dcp);
+	swap_id = state->swap_id;
+	/*
+	 * A present accepted for a display that went: with none on the pipe
+	 * any more, or begun before the firmware's last unplug report. One
+	 * begun for a display reported on the pipe since is that display's,
+	 * and completes as usual.
+	 */
+	gone = display == DCP_TYPEC_FW_UNPLUGGED ||
+	       READ_ONCE(dcp->present_fw_unplugs) != dcp_typec_fw_unplugs(dcp);
+	if (state->pending && gone) {
+		if (state->accepted && iomfb_channels_idle(dcp)) {
+			commit = iomfb_active_commit_locked(dcp);
+			res = iomfb_retire_present_locked_h17p(dcp, false, true,
+							       true, &swap_id);
+			if (res != IOMFB_RETIRE_DONE) {
+				if (res == IOMFB_RETIRE_FULL)
+					dev_warn(dcp->dev,
+						 "present %u of the unplugged display not retired: no room\n",
+						 swap_id);
+				if (commit)
+					drm_crtc_commit_put(commit);
+				commit = NULL;
+				held = true;
+			}
+		} else {
+			dev_warn(dcp->dev, "present %u of the unplugged display unanswered\n",
+				 swap_id);
+			held = true;
+		}
+	}
+	mutex_unlock(&dcp->iomfb.lock);
+
+	/* The swap watchdog stays the recovery of a present still held. */
+	if (held) {
+		dcp_swap_watchdog_arm(dcp);
+	} else if (res == IOMFB_RETIRE_DONE) {
+		dcp_peer_record_retired_v27(dcp, swap_id);
+		if (commit && dcp->crtc)
+			dcp_drm_crtc_flip_lost(dcp->crtc, &commit->flip_done, -ENODEV);
+		if (commit)
+			drm_crtc_commit_put(commit);
+	}
+	/*
+	 * Another display's pipe, and a pair (active or transitioning), are
+	 * powered off as before.
+	 */
+	if (smp_load_acquire(&dcp->peer_transition_active) ||
+	    smp_load_acquire(&dcp->peer_frames.active) ||
+	    display == DCP_TYPEC_FW_REPLACED)
+		return false;
+	return true;
+}
+
+/*
+ * The firmware reported the Type-C display unplugged (dcp_typec_fw_hotplug()),
+ * having powered its pipe off: a present it accepted will not complete, even
+ * if the CRTC never turns off. Have the swap watchdog retire it.
+ */
+void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp)
+{
+	if (iomfb_uses_queue(dcp) && dcp_is_typec_output(dcp) &&
+	    READ_ONCE(dcp->present_state_h17p.pending) &&
+	    READ_ONCE(dcp->present_state_h17p.accepted))
+		dcp_swap_watchdog_arm(dcp);
 }
 
 static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
