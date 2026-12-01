@@ -44,6 +44,7 @@
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/soc/apple/pmc.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/tick.h>
 #include <linux/timer.h>
 #include <linux/uaccess.h>
@@ -307,6 +308,7 @@ struct apple_clpc {
 	/* Per-CPU baselines for power_busy, taken at each package power reading */
 	u64 *power_idle;
 	u64 *power_wall;
+	bool mcc_dramcfg_fast;
 };
 
 /* Protect publication/removal of provider drvdata, never a submission path. */
@@ -1386,6 +1388,16 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		clpc->last_vote_ns = ktime_get_mono_fast_ns();
 		if (apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask, floor))
 			clpc->update_errors++;
+
+		if (clpc->hw->map[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1]) {
+			bool fast = state[APPLE_CLPC_DCS] >=
+				    clpc->hw->map[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];
+
+			if (fast != clpc->mcc_dramcfg_fast) {
+				clpc->mcc_dramcfg_fast = fast;
+				apple_mcc_t8132_set_dramcfg_fast(fast);
+			}
+		}
 	}
 
 	apple_clpc_profile_limit(clpc);
@@ -1662,6 +1674,10 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	if (clpc->has_pmc)
 		apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask,
 				       clpc->saved_floor);
+	if (clpc->mcc_dramcfg_fast) {
+		clpc->mcc_dramcfg_fast = false;
+		apple_mcc_t8132_set_dramcfg_fast(false);
+	}
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 		clpc->vote[rail].state = 0;
 	if (clpc->ane_qos_khz &&

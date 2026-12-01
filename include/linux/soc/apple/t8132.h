@@ -2,6 +2,7 @@
 #ifndef _LINUX_SOC_APPLE_T8132_H
 #define _LINUX_SOC_APPLE_T8132_H
 
+#include <linux/kconfig.h>
 #include <linux/of.h>
 #include <linux/soc/apple/display.h>
 #include <linux/string.h>
@@ -109,5 +110,11 @@ static inline bool apple_t8132_live_mtp(void)
 {
 	return apple_t8132_air() || of_machine_is_compatible("apple,j604");
 }
+
+#if IS_REACHABLE(CONFIG_APPLE_MCC)
+void apple_mcc_t8132_set_dramcfg_fast(bool fast);
+#else
+static inline void apple_mcc_t8132_set_dramcfg_fast(bool fast) {}
+#endif
 
 #endif

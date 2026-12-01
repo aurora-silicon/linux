@@ -14,12 +14,14 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/soc/apple/mcc.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/suspend.h>
 
 #if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
@@ -53,6 +55,15 @@
 #define MCC_MAX_PLANES		64
 #define MCC_FLUSH_TIMEOUT_US	100000
 
+#define MCC_T8132_DCS_MAX_CH		8
+#define MCC_T8132_DCS_PER_AMCC		4
+#define MCC_T8132_DCS_BASE_OFF		0x400000
+#define MCC_T8132_DCS_STRIDE		0x200000
+#define MCC_T8132_DRAMCFG_OFF		0x1d48
+#define MCC_T8132_DRAMCFG_PAGE_SIZE	0x4000
+#define MCC_T8132_DRAMCFG_FAST_DEFAULT	0x133
+#define MCC_T8132_DRAMCFG_MASK_DEFAULT	0x05
+
 /* What sets an SoC's cache controller apart. */
 struct apple_mcc_hw {
 	/* T8122, T8132: the enabled cache is retained until a dirty-data drain is qualified. */
@@ -72,6 +83,7 @@ static const struct apple_mcc_hw apple_mcc_ways_off_hw = { .ways_off = true };
 struct apple_mcc {
 	struct device *dev;
 	void __iomem *planes[MCC_MAX_PLANES];
+	phys_addr_t plane_pa[2];
 	unsigned int nr_planes;
 	void __iomem *bcast;
 	void __iomem *dcs;
@@ -90,7 +102,15 @@ struct apple_mcc {
 	/* Turned off for a deep sleep, to be turned back on after it. */
 	bool sleep_disabled;
 	struct apple_mcc_boot_dma_consumer boot_dma;
+	void __iomem *dcs_regs[MCC_T8132_DCS_MAX_CH];
+	u32 dramcfg_boot[MCC_T8132_DCS_MAX_CH];
+	unsigned long dramcfg_saved;
+	unsigned long dramcfg_active;
+	bool dramcfg_want;
 };
+
+static DEFINE_MUTEX(apple_mcc_t8132_lock);
+static struct apple_mcc *apple_mcc_t8132_inst;
 
 static void apple_mcc_writel(struct apple_mcc *mcc, unsigned int plane,
 			     u32 value, u32 offset)
@@ -468,6 +488,194 @@ static int apple_mcc_probe_t8103(struct platform_device *pdev,
 	return 0;
 }
 
+/*
+ * T8132 per-channel DRAMCFG fast-mode toggle (default off for A/B testing).
+ *
+ * When enabled and CLPC holds DCS at its top performance state, writes the
+ * ADT dramcfg-data fast word (0x133) to each enabled DCS channel's DRAMCFG
+ * register (+0x401d48 + (ch & 3) * 0x200000 in AMCC aperture ch >> 2) and
+ * restores the saved boot word as soon as CLPC drops the DCS vote or the
+ * switch is turned off. No DCS channel page is mapped or accessed while the
+ * parameter remains off.
+ */
+static bool t8132_dramcfg_fast;
+static unsigned int t8132_dramcfg_mask = MCC_T8132_DRAMCFG_MASK_DEFAULT;
+static unsigned int t8132_dramcfg_val = MCC_T8132_DRAMCFG_FAST_DEFAULT;
+
+static phys_addr_t apple_mcc_t8132_dramcfg_pa(const phys_addr_t plane_pa[2],
+					      unsigned int ch)
+{
+	unsigned int amcc = ch / MCC_T8132_DCS_PER_AMCC;
+	unsigned int slot = ch % MCC_T8132_DCS_PER_AMCC;
+
+	return plane_pa[amcc] + MCC_T8132_DCS_BASE_OFF +
+	       (phys_addr_t)slot * MCC_T8132_DCS_STRIDE + MCC_T8132_DRAMCFG_OFF;
+}
+
+static u32 apple_mcc_dramcfg_readl(struct apple_mcc *mcc, unsigned int ch)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dramcfg_readl, mcc, ch);
+#endif
+	return readl(mcc->dcs_regs[ch] + MCC_T8132_DRAMCFG_OFF);
+}
+
+static void apple_mcc_dramcfg_writel(struct apple_mcc *mcc, unsigned int ch,
+				     u32 value)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dramcfg_writel, mcc, ch, value);
+#endif
+	writel(value, mcc->dcs_regs[ch] + MCC_T8132_DRAMCFG_OFF);
+}
+
+static bool apple_mcc_t8132_ensure_ch(struct apple_mcc *mcc, unsigned int ch)
+{
+	phys_addr_t pa, page_pa;
+
+	if (mcc->dcs_regs[ch])
+		return true;
+	if (!mcc->plane_pa[ch / MCC_T8132_DCS_PER_AMCC])
+		return false;
+	pa = apple_mcc_t8132_dramcfg_pa(mcc->plane_pa, ch);
+	page_pa = pa & ~(phys_addr_t)(MCC_T8132_DRAMCFG_PAGE_SIZE - 1);
+	mcc->dcs_regs[ch] = ioremap(page_pa, MCC_T8132_DRAMCFG_PAGE_SIZE);
+	if (!mcc->dcs_regs[ch]) {
+		dev_warn(mcc->dev, "t8132: failed to map DCS ch %u at %pa\n",
+			 ch, &page_pa);
+		return false;
+	}
+	return true;
+}
+
+static void apple_mcc_t8132_dramcfg_restore_locked(struct apple_mcc *mcc)
+{
+	unsigned int ch;
+
+	for_each_set_bit(ch, &mcc->dramcfg_active, MCC_T8132_DCS_MAX_CH) {
+		if (test_bit(ch, &mcc->dramcfg_saved) && mcc->dcs_regs[ch])
+			apple_mcc_dramcfg_writel(mcc, ch, mcc->dramcfg_boot[ch]);
+	}
+	mcc->dramcfg_active = 0;
+}
+
+static void apple_mcc_t8132_dramcfg_sync_locked(struct apple_mcc *mcc)
+{
+	unsigned long mask = READ_ONCE(t8132_dramcfg_mask) &
+			     GENMASK(MCC_T8132_DCS_MAX_CH - 1, 0);
+	bool enable = READ_ONCE(t8132_dramcfg_fast) && mcc->dramcfg_want &&
+		      mcc->retained && mcc->nr_planes == 2;
+	u32 fast_val = READ_ONCE(t8132_dramcfg_val);
+	unsigned int ch;
+
+	if (!enable) {
+		apple_mcc_t8132_dramcfg_restore_locked(mcc);
+		return;
+	}
+
+	/* Restore any previously active channel removed from the mask. */
+	for_each_set_bit(ch, &mcc->dramcfg_active, MCC_T8132_DCS_MAX_CH) {
+		if (test_bit(ch, &mask))
+			continue;
+		if (test_bit(ch, &mcc->dramcfg_saved) && mcc->dcs_regs[ch])
+			apple_mcc_dramcfg_writel(mcc, ch, mcc->dramcfg_boot[ch]);
+		clear_bit(ch, &mcc->dramcfg_active);
+	}
+
+	for_each_set_bit(ch, &mask, MCC_T8132_DCS_MAX_CH) {
+		if (!apple_mcc_t8132_ensure_ch(mcc, ch))
+			continue;
+		if (!test_bit(ch, &mcc->dramcfg_saved)) {
+			mcc->dramcfg_boot[ch] = apple_mcc_dramcfg_readl(mcc, ch);
+			set_bit(ch, &mcc->dramcfg_saved);
+			dev_info(mcc->dev, "t8132: DCS ch %u DRAMCFG boot %#010x\n",
+				 ch, mcc->dramcfg_boot[ch]);
+		}
+		if (!test_bit(ch, &mcc->dramcfg_active) &&
+		    mcc->dramcfg_boot[ch] != fast_val) {
+			apple_mcc_dramcfg_writel(mcc, ch, fast_val);
+			set_bit(ch, &mcc->dramcfg_active);
+		}
+	}
+}
+
+void apple_mcc_t8132_set_dramcfg_fast(bool fast)
+{
+	mutex_lock(&apple_mcc_t8132_lock);
+	if (apple_mcc_t8132_inst) {
+		apple_mcc_t8132_inst->dramcfg_want = fast;
+		apple_mcc_t8132_dramcfg_sync_locked(apple_mcc_t8132_inst);
+	}
+	mutex_unlock(&apple_mcc_t8132_lock);
+}
+EXPORT_SYMBOL_GPL(apple_mcc_t8132_set_dramcfg_fast);
+
+static int t8132_dramcfg_fast_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (ret)
+		return ret;
+	mutex_lock(&apple_mcc_t8132_lock);
+	if (apple_mcc_t8132_inst)
+		apple_mcc_t8132_dramcfg_sync_locked(apple_mcc_t8132_inst);
+	mutex_unlock(&apple_mcc_t8132_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops t8132_dramcfg_fast_ops = {
+	.set = t8132_dramcfg_fast_set,
+	.get = param_get_bool,
+};
+module_param_cb(t8132_dramcfg_fast, &t8132_dramcfg_fast_ops,
+		&t8132_dramcfg_fast, 0644);
+MODULE_PARM_DESC(t8132_dramcfg_fast,
+		 "T8132: write DRAMCFG fast word while CLPC holds top DCS state (default: N)");
+
+static int t8132_dramcfg_mask_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v & ~GENMASK(MCC_T8132_DCS_MAX_CH - 1, 0))
+		return -EINVAL;
+	WRITE_ONCE(t8132_dramcfg_mask, v);
+	mutex_lock(&apple_mcc_t8132_lock);
+	if (apple_mcc_t8132_inst)
+		apple_mcc_t8132_dramcfg_sync_locked(apple_mcc_t8132_inst);
+	mutex_unlock(&apple_mcc_t8132_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops t8132_dramcfg_mask_ops = {
+	.set = t8132_dramcfg_mask_set,
+	.get = param_get_uint,
+};
+module_param_cb(t8132_dramcfg_mask, &t8132_dramcfg_mask_ops,
+		&t8132_dramcfg_mask, 0644);
+MODULE_PARM_DESC(t8132_dramcfg_mask,
+		 "T8132: bitmask of enabled DCS channels for DRAMCFG fast mode (default: 0x05)");
+
+module_param(t8132_dramcfg_val, uint, 0644);
+MODULE_PARM_DESC(t8132_dramcfg_val,
+		 "T8132: DRAMCFG fast-mode word written while active (default: 0x133)");
+
+static void apple_mcc_t8132_dramcfg_unmap_locked(struct apple_mcc *mcc)
+{
+	unsigned int ch;
+
+	apple_mcc_t8132_dramcfg_restore_locked(mcc);
+	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
+		if (mcc->dcs_regs[ch]) {
+			iounmap(mcc->dcs_regs[ch]);
+			mcc->dcs_regs[ch] = NULL;
+		}
+	}
+	mcc->dramcfg_saved = 0;
+}
+
 static int apple_mcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -499,6 +707,8 @@ static int apple_mcc_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -EINVAL, "too many planes\n");
 		if (resource_size(res) < (mcc->retained ? 0x1c1c04 : 0x4000))
 			return dev_err_probe(dev, -EINVAL, "cache register aperture too small\n");
+		if (mcc->retained && mcc->nr_planes < ARRAY_SIZE(mcc->plane_pa))
+			mcc->plane_pa[mcc->nr_planes] = res->start;
 		mcc->planes[mcc->nr_planes] = devm_platform_ioremap_resource(pdev, mcc->nr_planes);
 		if (IS_ERR(mcc->planes[mcc->nr_planes]))
 			return PTR_ERR(mcc->planes[mcc->nr_planes]);
@@ -532,10 +742,16 @@ static int apple_mcc_probe(struct platform_device *pdev)
 		apple_mcc_boot_dma_register_locked(&mcc->boot_dma);
 	}
 	apple_mcc_boot_dma_unlock();
+	if (ret && ret != -EBUSY)
+		return ret;
+	if (mcc->retained && mcc->nr_planes == 2 &&
+	    of_device_is_compatible(dev->of_node, "apple,t8132-mcc")) {
+		mutex_lock(&apple_mcc_t8132_lock);
+		apple_mcc_t8132_inst = mcc;
+		mutex_unlock(&apple_mcc_t8132_lock);
+	}
 	if (ret == -EBUSY)
 		return 0;
-	if (ret)
-		return ret;
 
 	if (mcc->ways_off)
 		mcc->ways = FIELD_GET(MCC_CACHE_WAYS_ENABLED,
@@ -554,6 +770,13 @@ static void apple_mcc_remove(struct platform_device *pdev)
 	}
 	/* After this, the detach notifier no longer reaches this controller. */
 	apple_mcc_boot_dma_unregister(&mcc->boot_dma);
+	if (mcc->retained) {
+		mutex_lock(&apple_mcc_t8132_lock);
+		if (apple_mcc_t8132_inst == mcc)
+			apple_mcc_t8132_inst = NULL;
+		apple_mcc_t8132_dramcfg_unmap_locked(mcc);
+		mutex_unlock(&apple_mcc_t8132_lock);
+	}
 	apple_mcc_turn_off(mcc);
 }
 
@@ -566,6 +789,11 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
 	if (mcc->dcs_lp) {
 		apple_mcc_t8103_restore_lp(mcc);
 		return;
+	}
+	if (mcc->retained) {
+		mutex_lock(&apple_mcc_t8132_lock);
+		apple_mcc_t8132_dramcfg_restore_locked(mcc);
+		mutex_unlock(&apple_mcc_t8132_lock);
 	}
 	apple_mcc_boot_dma_lock();
 	apple_mcc_quiesce(mcc);
@@ -587,6 +815,9 @@ static int apple_mcc_suspend_locked(struct device *dev)
 		return 0;
 	/* T8132's cache is written back even if probe left it alone: nothing else does. */
 	if (mcc->retained) {
+		mutex_lock(&apple_mcc_t8132_lock);
+		apple_mcc_t8132_dramcfg_restore_locked(mcc);
+		mutex_unlock(&apple_mcc_t8132_lock);
 		ret = apple_mcc_disable_t8132(mcc);
 		if (ret)
 			return ret;
@@ -619,6 +850,12 @@ static int apple_mcc_resume_locked(struct device *dev)
 		if (pm_suspend_via_firmware())
 			apple_mcc_t8103_enable_lp(mcc, false);
 		return 0;
+	}
+	if (mcc->retained && pm_suspend_via_firmware()) {
+		mutex_lock(&apple_mcc_t8132_lock);
+		mcc->dramcfg_active = 0;
+		mcc->dramcfg_saved = 0;
+		mutex_unlock(&apple_mcc_t8132_lock);
 	}
 	if (!mcc->sleep_disabled)
 		return 0;

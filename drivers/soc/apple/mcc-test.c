@@ -10,7 +10,29 @@ struct apple_mcc_test {
 	unsigned long attempted;
 	unsigned long disabled;
 	unsigned long flushed;
+	u32 dcs_val[MCC_T8132_DCS_MAX_CH];
+	unsigned int dcs_reads[MCC_T8132_DCS_MAX_CH];
+	unsigned int dcs_writes[MCC_T8132_DCS_MAX_CH];
 };
+
+static u32 apple_mcc_test_dramcfg_read(struct apple_mcc *mcc, unsigned int ch)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->dcs_reads[ch]++;
+	return ctx->dcs_val[ch];
+}
+
+static void apple_mcc_test_dramcfg_write(struct apple_mcc *mcc, unsigned int ch,
+					 u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->dcs_writes[ch]++;
+	ctx->dcs_val[ch] = val;
+}
 
 static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
 				 u32 val, u32 offset)
@@ -152,11 +174,112 @@ static void apple_mcc_test_t8103_dcs_lp(struct kunit *test)
 				0x070a0100U + ch);
 }
 
+static void apple_mcc_test_t8132_dramcfg_pa(struct kunit *test)
+{
+	static const phys_addr_t pa[2] = { 0x220000000ULL, 0x222000000ULL };
+
+	KUNIT_EXPECT_EQ(test, (u64)apple_mcc_t8132_dramcfg_pa(pa, 0), 0x220401d48ULL);
+	KUNIT_EXPECT_EQ(test, (u64)apple_mcc_t8132_dramcfg_pa(pa, 1), 0x220601d48ULL);
+	KUNIT_EXPECT_EQ(test, (u64)apple_mcc_t8132_dramcfg_pa(pa, 2), 0x220801d48ULL);
+	KUNIT_EXPECT_EQ(test, (u64)apple_mcc_t8132_dramcfg_pa(pa, 3), 0x220a01d48ULL);
+	KUNIT_EXPECT_EQ(test, (u64)apple_mcc_t8132_dramcfg_pa(pa, 4), 0x222401d48ULL);
+	KUNIT_EXPECT_EQ(test, (u64)apple_mcc_t8132_dramcfg_pa(pa, 7), 0x222a01d48ULL);
+}
+
+static struct apple_mcc_test *apple_mcc_test_alloc_t8132(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int ch;
+
+	mcc->retained = true;
+	mcc->nr_planes = 2;
+	mcc->plane_pa[0] = 0x220000000ULL;
+	mcc->plane_pa[1] = 0x222000000ULL;
+	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
+		mcc->dcs_regs[ch] = (__force void __iomem *)(uintptr_t)(0x1000 + ch * 0x100);
+		ctx->dcs_val[ch] = 0x0813057fU;
+	}
+	kunit_activate_static_stub(test, apple_mcc_dramcfg_readl,
+				   apple_mcc_test_dramcfg_read);
+	kunit_activate_static_stub(test, apple_mcc_dramcfg_writel,
+				   apple_mcc_test_dramcfg_write);
+	return ctx;
+}
+
+static void apple_mcc_test_t8132_dramcfg_default_off(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc_t8132(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int ch;
+
+	t8132_dramcfg_fast = false;
+	t8132_dramcfg_mask = MCC_T8132_DRAMCFG_MASK_DEFAULT;
+	t8132_dramcfg_val = MCC_T8132_DRAMCFG_FAST_DEFAULT;
+	mcc->dramcfg_want = true;
+	apple_mcc_t8132_dramcfg_sync_locked(mcc);
+
+	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_reads[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_writes[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_val[ch], 0x0813057fU);
+	}
+	KUNIT_EXPECT_EQ(test, mcc->dramcfg_active, 0UL);
+}
+
+static void apple_mcc_test_t8132_dramcfg_toggle_and_restore(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc_t8132(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+
+	t8132_dramcfg_fast = true;
+	t8132_dramcfg_mask = 0x05;
+	t8132_dramcfg_val = 0x133;
+
+	/* Entering top DCS writes 0x133 only to masked channels 0 and 2. */
+	mcc->dramcfg_want = true;
+	apple_mcc_t8132_dramcfg_sync_locked(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[0], 0x133U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[2], 0x133U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[1], 0x0813057fU);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_reads[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_writes[1], 0U);
+	KUNIT_EXPECT_EQ(test, mcc->dramcfg_active, 0x05UL);
+
+	/* Repeated active sync is idempotent. */
+	apple_mcc_t8132_dramcfg_sync_locked(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_writes[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_writes[2], 1U);
+
+	/* Dropping DCS restores boot word on idle. */
+	mcc->dramcfg_want = false;
+	apple_mcc_t8132_dramcfg_sync_locked(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[0], 0x0813057fU);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[2], 0x0813057fU);
+	KUNIT_EXPECT_EQ(test, mcc->dramcfg_active, 0UL);
+
+	/* Re-entering fast mode reuses saved boot word without re-reading. */
+	mcc->dramcfg_want = true;
+	apple_mcc_t8132_dramcfg_sync_locked(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[0], 0x133U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_reads[0], 1U);
+
+	/* Disabling runtime param restores immediately. */
+	t8132_dramcfg_fast = false;
+	apple_mcc_t8132_dramcfg_sync_locked(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[0], 0x0813057fU);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_val[2], 0x0813057fU);
+	KUNIT_EXPECT_EQ(test, mcc->dramcfg_active, 0UL);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
 	KUNIT_CASE(apple_mcc_test_not_ready),
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
+	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_pa),
+	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_default_off),
+	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_toggle_and_restore),
 	{}
 };
 
