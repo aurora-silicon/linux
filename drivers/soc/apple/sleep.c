@@ -1312,6 +1312,21 @@ void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_usb_asleep_notifier_unregister);
 
+/* See apple_sleep_prepare() */
+static BLOCKING_NOTIFIER_HEAD(sleep_prepare_chain);
+
+int apple_sleep_prepare_notifier_register(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&sleep_prepare_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_prepare_notifier_register);
+
+void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&sleep_prepare_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_prepare_notifier_unregister);
+
 static unsigned long sleep_usb_wake_ports;
 
 void apple_sleep_usb_set_wake_ports(unsigned long ports)
@@ -7804,6 +7819,12 @@ static int apple_sleep_prepare(void)
 	apple_sleep_gate_prepare(s);
 	if (s->soc->ops->prepare && pm_suspend_via_firmware())
 		s->soc->ops->prepare(s);
+	/*
+	 * Last: a coprocessor whose power domain goes off in the noirq phase, with its mailbox,
+	 * stops here, after every device's suspend and before any late one.
+	 */
+	if (pm_suspend_via_firmware())
+		blocking_notifier_call_chain(&sleep_prepare_chain, 0, NULL);
 
 	return 0;
 }

@@ -235,6 +235,14 @@ int apple_sleep_usb_asleep_notifier_register(struct notifier_block *nb);
 void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb);
 
 /*
+ * Called at .prepare of a sleep that cuts the SoC's power, once every device's suspend has run and
+ * before any late suspend: for a coprocessor whose firmware must be stopped before the noirq phase,
+ * which powers its domain off with its mailbox, and as late as that allows.
+ */
+int apple_sleep_prepare_notifier_register(struct notifier_block *nb);
+void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb);
+
+/*
  * The USB host is up, as macOS's USB_SLP_DDR vote has it: from the host's start to its stop,
  * awake and asleep. It sets bit 0 of the wake block's word 0 for every sleep in between.
  */
@@ -528,6 +536,15 @@ static inline int apple_sleep_usb_asleep_notifier_register(struct notifier_block
 }
 
 static inline void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb)
+{
+}
+
+static inline int apple_sleep_prepare_notifier_register(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb)
 {
 }
 
