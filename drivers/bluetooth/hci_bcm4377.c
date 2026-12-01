@@ -640,6 +640,7 @@ struct bcm4377_data {
 	/* System sleep: firmware quiesced, or kept running to wake us. */
 	bool quiesced;
 	bool wake_armed;
+	bool thawing;
 
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
@@ -2904,6 +2905,10 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
+	/* Keep the firmware running while thawing the hibernation snapshot. */
+	if (READ_ONCE(bcm4377->thawing))
+		return;
+
 	/* A timeout while still setting up would only loop probe failures. */
 	if (hci_dev_test_flag(hdev, HCI_SETUP))
 		return;
@@ -3385,7 +3390,7 @@ static void bcm4377_resume_recovery_start(struct bcm4377_data *bcm4377)
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
-static int bcm4377_resume_common(struct device *dev, bool thaw)
+static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
@@ -3405,7 +3410,7 @@ static int bcm4377_resume_common(struct device *dev, bool thaw)
 	 * firmware live. Establish the boot ROM before replacing any rings.
 	 * The work item uploads firmware and resumes HCI after workqueues thaw.
 	 */
-	if (!thaw && pm_resume_via_firmware() && !bcm4377->dma_window_base) {
+	if (cold && !bcm4377->dma_window_base) {
 		bcm4377->quiesced = false;
 		bcm4377->resume_powered = false;
 		bcm4377->needs_reset = true;
@@ -3431,11 +3436,16 @@ static int bcm4377_resume_common(struct device *dev, bool thaw)
 	}
 	if (!thaw)
 		bcm4377_resume_recovery_start(bcm4377);
+	else
+		WRITE_ONCE(bcm4377->thawing, true);
 
 	ret = hci_resume_dev(bcm4377->hdev);
-	/* Keep timeout recovery blocked during the snapshot thaw commands. */
-	if (thaw)
+	if (thaw) {
+		/* A timeout can outlive the command's synchronous waiter. */
+		flush_delayed_work(&bcm4377->hdev->cmd_timer);
+		WRITE_ONCE(bcm4377->thawing, false);
 		bcm4377_resume_recovery_start(bcm4377);
+	}
 	bcm4377->resume_powered = false;
 	apple_radio_sleep_endpoint_resumed(dev, ret);
 	if (!apple_radio_sleep_owned(dev)) {
@@ -3450,13 +3460,19 @@ static int bcm4377_resume_common(struct device *dev, bool thaw)
 
 static int bcm4377_resume(struct device *dev)
 {
-	return bcm4377_resume_common(dev, false);
+	return bcm4377_resume_common(dev, false, pm_resume_via_firmware());
+}
+
+static int bcm4377_restore(struct device *dev)
+{
+	/* The image can be restored even without firmware suspend support. */
+	return bcm4377_resume_common(dev, false, true);
 }
 
 static int bcm4377_thaw(struct device *dev)
 {
 	/* The platform may set the resume flag while taking the snapshot. */
-	return bcm4377_resume_common(dev, true);
+	return bcm4377_resume_common(dev, true, false);
 }
 
 static void bcm4377_complete(struct device *dev)
@@ -3470,13 +3486,13 @@ static void bcm4377_complete(struct device *dev)
 	}
 }
 
-static int bcm4377_resume_noirq(struct device *dev)
+static int bcm4377_resume_noirq_common(struct device *dev, bool cold)
 {
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 	u32 before, after;
 	int ret;
 
-	if (!pm_resume_via_firmware())
+	if (!cold)
 		return 0;
 
 	/* Keep pending MSIs out until normal resume verifies the ROM. */
@@ -3504,6 +3520,16 @@ static int bcm4377_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static int bcm4377_resume_noirq(struct device *dev)
+{
+	return bcm4377_resume_noirq_common(dev, pm_resume_via_firmware());
+}
+
+static int bcm4377_restore_noirq(struct device *dev)
+{
+	return bcm4377_resume_noirq_common(dev, true);
+}
+
 static const struct dev_pm_ops bcm4377_ops = {
 	.complete = pm_sleep_ptr(bcm4377_complete),
 	.suspend = pm_sleep_ptr(bcm4377_suspend),
@@ -3511,9 +3537,9 @@ static const struct dev_pm_ops bcm4377_ops = {
 	.freeze = pm_sleep_ptr(bcm4377_suspend),
 	.thaw = pm_sleep_ptr(bcm4377_thaw),
 	.poweroff = pm_sleep_ptr(bcm4377_suspend),
-	.restore = pm_sleep_ptr(bcm4377_resume),
+	.restore = pm_sleep_ptr(bcm4377_restore),
 	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
-	.restore_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(bcm4377_restore_noirq),
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
