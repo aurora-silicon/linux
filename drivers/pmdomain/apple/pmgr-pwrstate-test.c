@@ -957,6 +957,62 @@ static void pmgr_ps_set_auto_pm_fail_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
 }
 
+/*
+ * Clearing auto-PM under live firmware must require ACTIVE without BUSY and
+ * propagate timeout without power-gating or PS-resetting the domain.
+ */
+static void pmgr_ps_set_auto_pm_latch_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-latch",
+				       APPLE_PMGR_PS_ACTIVE, false, &r);
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), 0);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+
+	/* Bit 11 latched: clear must time out without power-gating or PS reset. */
+	r->nwrites = 0;
+	r->reset_writes = 0;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]),
+			APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_CLKGATE);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_BUSY);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/* BUSY still set even when ACTUAL reads ACTIVE must also time out without reset. */
+	r->latched = false;
+	r->nwrites = 0;
+	r->reset_writes = 0;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+		 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE) |
+		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_BUSY;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+
+	/* Externally clocked domains still require ACTIVE (not CLKGATE) when clearing auto-PM. */
+	ps->externally_clocked = true;
+	r->nwrites = 0;
+	r->reset_writes = 0;
+	r->stuck = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+		 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE) |
+		 APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -986,6 +1042,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
+	KUNIT_CASE(pmgr_ps_set_auto_pm_latch_test),
 	{}
 };
 

@@ -193,7 +193,7 @@ static int apple_pmgr_ps_clear_latch(struct apple_pmgr_ps *ps, u32 reg, u32 *cur
 }
 
 static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
-			       bool auto_enable, bool check_write)
+			       bool auto_enable, bool clear_auto_pm)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -257,7 +257,7 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	dev_dbg(ps->dev, "PS %s: pwrstate = 0x%x: 0x%x\n", genpd->name, pstate, reg);
 
 	ret = regmap_write(ps->regmap, ps->offset, reg);
-	if (ret && (ps->strict_state || check_write))
+	if (ret && (ps->strict_state || clear_auto_pm))
 		return ret;
 	cur = reg;
 
@@ -275,7 +275,7 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			goto report;
 	}
 
-	if (ps->externally_clocked && pstate == APPLE_PMGR_PS_ACTIVE) {
+	if (!clear_auto_pm && ps->externally_clocked && pstate == APPLE_PMGR_PS_ACTIVE) {
 		/*
 		 * If this clock domain requires an external clock, then
 		 * consider the "clock gated" state to be good enough.
@@ -288,7 +288,8 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 		ret = regmap_read_poll_timeout_atomic(
 			ps->regmap, ps->offset, cur,
 			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) == pstate &&
-			(!ps->wait_parent || pstate != APPLE_PMGR_PS_ACTIVE ||
+			((!ps->wait_parent && !clear_auto_pm) ||
+			 pstate != APPLE_PMGR_PS_ACTIVE ||
 			 !(cur & APPLE_PMGR_BUSY)), 1,
 			timeout);
 	}
@@ -299,7 +300,11 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			return ret;
 	}
 
-	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE) {
+	/*
+	 * Do not power-gate or PS-reset a domain when clearing auto-PM under
+	 * live consumer firmware: propagate the timeout with state intact.
+	 */
+	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE && !clear_auto_pm) {
 		u32 stalled = cur;
 
 		if (!apple_pmgr_ps_clear_latch(ps, reg, &cur)) {
