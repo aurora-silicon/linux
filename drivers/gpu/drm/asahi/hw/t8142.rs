@@ -47,6 +47,7 @@ pub(crate) const PROBE: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428_M5),
     core_layout: CoreLayout {
         cores: None,

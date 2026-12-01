@@ -47,6 +47,7 @@ pub(crate) const CONFIG: Config = Config {
     }),
     recovery_slot_keys: Some(recovery::SLOT_KEYS),
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     windows: &REGISTER_WINDOWS,
     reserved_slots: &RESERVED_REGISTER_SLOTS,
     perf: Some(&PERF),

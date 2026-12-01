@@ -258,6 +258,9 @@ pub(crate) struct Config {
     pub(crate) recovery_slot_keys: Option<u64>,
     /// GPU generation reported to userspace.
     pub(crate) gpu_generation: hw::GpuGen,
+    /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
+    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
+    pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
     /// Layouts of the command buffers that follow the GPU's core layout.
@@ -3103,6 +3106,7 @@ impl gpu::Gpu for Gpu {
         params.max_frequency_khz = self.max_frequency_khz;
         params.usc_generation = self.cfg.identity.usc_generation;
         params.gpu_hal_generation = self.cfg.identity.hal_generation;
+        params.max_mesh_workgroups = self.cfg.max_mesh_workgroups;
 
         for (i, mask) in self.id.core_masks.iter().enumerate() {
             *(params.core_masks.get_mut(i).ok_or(EIO)?) = (*mask).into();
