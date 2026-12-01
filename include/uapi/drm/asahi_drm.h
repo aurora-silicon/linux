@@ -613,6 +613,18 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_TILE_BUFFER_48K ((1ULL) << 46)
 
+/*
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH: the firmware parses the direct
+ * compute launch whose word 1 carries the program's thread-invariant spill
+ * reservation (and VA[47:38] in bits 22..31), with word 3 carrying
+ * 0x40000000 | VA[47:40]. Userspace may then launch native constant programs
+ * that reserve thread-invariant storage. Reported by G15 GPUs on the 27.2
+ * firmware (measured on T8122). GPUs whose HAL generation already
+ * implies this layout (HAL200) do not report it. A feature bit like those of
+ * enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 

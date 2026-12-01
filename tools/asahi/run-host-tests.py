@@ -205,6 +205,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-target', 'zero-named', 'no-call', 'lost-bss-success'), out()),
     'brcmf-join-scan-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
+    'brcmf-msgbuf-pktid-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
+                                   'publish-before-skb', 'release-reserved',
+                                   'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
     'brcmf-recovery-tests.py': [(out(), PASS)]
@@ -231,6 +235,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('bound-guard-reverted', 'owner-guard-reverted',
@@ -396,7 +401,7 @@ ASAHI_TESTS = {
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m5-ignores-bound',), []),
+        + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
@@ -407,6 +412,9 @@ ASAHI_TESTS = {
                                    'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
+    'g17-m5-loader-opps-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor',
+                                   'no-floor-check', 'aux-optional', 'placeholder-taken'), []),
     'g17-firmware-selection-tests.py': [([], PASS)],
     'g17-freelist-lease-direct-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-preparing-complete', 'snapshot-rollback',
@@ -566,7 +574,7 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-als.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']

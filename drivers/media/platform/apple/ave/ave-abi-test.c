@@ -1900,6 +1900,67 @@ static void ave_t8103_cpu_dart_filter(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ave_dapf_admits(e, 1, alias, alias_last));
 }
 
+/*
+ * The M5 Pro/Max encoder's CPU DART names its filter too, but the firmware
+ * has no TEXT link cell and no DATA alias: it reaches TEXT and DATA at their
+ * DART addresses, and the filter (as the J716c's ADT programs it) admits
+ * only register windows. No DATA alias is demanded and the start is not
+ * refused, programmed filter or not. The M1's demands stay as they are.
+ */
+static void ave_t6050_cpu_dart_filter(struct kunit *test)
+{
+	struct ave_dapf_entry e[AVE_DAPF_ENTRIES] = {
+		{ .ctrl = 0x31, .start = 0x23a3e0c110ULL, .end = 0x23a3e2881fULL },
+		{ .ctrl = 0x31, .start = 0x6283e0c110ULL, .end = 0x6283e2881fULL },
+		{ .ctrl = 0x31, .start = 0x23a3e58000ULL, .end = 0x23a3e58003ULL },
+	};
+	struct ave_dapf_entry none[AVE_DAPF_ENTRIES] = {};
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	void __iomem *dapf;
+	u64 first = 0, last = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	dapf = (void __iomem __force *)kunit_kzalloc(test,
+						    AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
+						    GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dapf);
+	ave->dev = kunit_device_register(test, "apple-ave-t6050-dapf-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->dev));
+	ave->variant = &ave_t6050;
+	ave->text.phys = 0x10001c00000ULL;
+	ave->text.iova = 0x10000004000ULL;
+	ave->text.size = 0x158000;
+	ave->data.iova = ave->text.iova + ave->text.size;
+	ave->data.size = 0x134000;
+	ave->dapf_phys = 0x22830b0000ULL;
+
+	KUNIT_EXPECT_EQ(test, ave_t6050.text_link_cell, 0U);
+	KUNIT_EXPECT_FALSE(test, ave_t6050.vcbar_text_phys);
+	KUNIT_EXPECT_FALSE(test, ave_fw_needs_data_alias(ave));
+	KUNIT_EXPECT_EQ(test, ave_fw_check_filter(ave), 0);
+
+	ave->dapf = dapf;
+	KUNIT_EXPECT_FALSE(test, ave_fw_needs_data_alias(ave));
+	ave_t8103_write_dapf(dapf, e, 3);
+	KUNIT_EXPECT_NULL(test, ave_fw_filter_gap(ave, e, &first, &last));
+	KUNIT_EXPECT_EQ(test, ave_fw_check_filter(ave), 0);
+	ave_t8103_write_dapf(dapf, none, 0);
+	KUNIT_EXPECT_NULL(test, ave_fw_filter_gap(ave, none, &first, &last));
+	KUNIT_EXPECT_EQ(test, ave_fw_check_filter(ave), 0);
+
+	/* The variants with a link cell: the M1 always, the others behind a named filter. */
+	ave->variant = &ave_t8103;
+	KUNIT_EXPECT_TRUE(test, ave_fw_needs_data_alias(ave));
+	ave->dapf = NULL;
+	KUNIT_EXPECT_TRUE(test, ave_fw_needs_data_alias(ave));
+	ave->variant = &ave_t8112;
+	KUNIT_EXPECT_FALSE(test, ave_fw_needs_data_alias(ave));
+	ave->dapf = dapf;
+	KUNIT_EXPECT_TRUE(test, ave_fw_needs_data_alias(ave));
+	ave->variant = &ave_t6000;
+	KUNIT_EXPECT_TRUE(test, ave_fw_needs_data_alias(ave));
+}
+
 static void ave_t6041_text_boot_word(struct kunit *test)
 {
 	const struct ave_fw_build *m4 = ave_t6041.builds;
@@ -1920,16 +1981,29 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_t8132.builds[0].text_crc, AVE_FW_TEXT_CRC_T8132_26B123);
 	KUNIT_EXPECT_EQ(test, ave_t8132.text_link_cell, 0U);
 	/*
-	 * The M5 Pro/Max 26A428 build: the same word, which differs per boot on
-	 * the J775D. The 26C5035 build has none set: its CRC matches as it is.
+	 * T6050 26A428 sets the per-boot TEXT word; 26B123, 26C5035, and
+	 * 26B8125 have none set, share the larger TEXT segment, and speak
+	 * the 26A428 command layout.
 	 */
-	KUNIT_ASSERT_EQ(test, ave_t6050.build_count, 3U);
+	KUNIT_ASSERT_EQ(test, ave_t6050.build_count, 4U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_boot_word, off);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_crc, AVE_FW_TEXT_CRC_T6050_26A428);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_size, 0x158000U);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].data_size, 0x134000U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_boot_word, 0U);
-	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_crc, AVE_FW_TEXT_CRC_T6050_26C5035);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_crc, AVE_FW_TEXT_CRC_T6050_26B123);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6050_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123),
+			    &ave_layout_26a428);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].text_size, 0x158000U);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].data_size, 0x134000U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].text_boot_word, 0U);
-	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].text_crc, AVE_FW_TEXT_CRC_T6050_26B8125);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].text_crc, AVE_FW_TEXT_CRC_T6050_26C5035);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6050_26C5035));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26C5035),
+			    &ave_layout_26a428);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[3].text_boot_word, 0U);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[3].text_crc, AVE_FW_TEXT_CRC_T6050_26B8125);
 	KUNIT_EXPECT_EQ(test, ave_t6050.text_link_cell, 0U);
 	for (u32 i = 0; i < size; i++)
 		text[i] = i * 7 + 3;
@@ -1996,6 +2070,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_hevc_bframe_extra_bits),
 	KUNIT_CASE(ave_t8103_26b123_build),
 	KUNIT_CASE(ave_t8103_cpu_dart_filter),
+	KUNIT_CASE(ave_t6050_cpu_dart_filter),
 	{}
 };
 

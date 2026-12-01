@@ -73,6 +73,18 @@ assert 'note_msaa_render' not in prefix_render_fn
 assert 'f.msaa |= cmd.is_multisampled();' in prefix_render_fn
 assert 'p.ta_fs_barrier.write(0, &ta_fs)?;' in prefix_render_fn
 assert 'p.fs_dep.write(0, &dep)?;' in prefix_render_fn
+# The FS->FS barrier is posted only when the plan asks for it and the FS ring's order does not
+# cover it (cross-VM or InitBM). The decision comes after every InitBM producer is known, and
+# the counters are staged on Prefix and committed only after TA producer publication.
+assert (
+    prefix_render_fn.index('let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);')
+    < prefix_render_fn.index('let fs_ordered = fs_ring_orders_prev(cross_vm_prev, producer_initbm, init_buffer);')
+    < prefix_render_fn.index('if let Some(wait_fs) = plan.fs_render_wait {')
+    < prefix_render_fn.index('p.fs_dep.write(0, &dep)?;')
+), 'fs_ring_orders_prev must follow producer_initbm/init_buffer and gate p.fs_dep'
+assert 'pf.fs_order += 1;' in prefix_render_fn and 'pf.fs_dep += 1;' in prefix_render_fn
+assert 'self.engine.stats.fs_dep' not in prefix_render_fn
+assert 'self.engine.stats.fs_order' not in prefix_render_fn
 assert 'p.compute_barrier.write(off, &cbar)?;' in prefix_render_fn
 assert 'p.fs_compute_barrier.write(off, &fcbar)?;' in prefix_render_fn
 c2ta_slice = prefix_render_fn[
@@ -96,6 +108,9 @@ assert 'let waits_for_timestamps = c.query_access' in can_queue_behind_fn
 assert 'DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2' in params_src
 publish_prefix_body_fn = item('fn publish_prefix_body(')
 assert 'self.graph.render.threshold.w32(0, prefix.draw as u32)?;' in publish_prefix_body_fn
+_ta_pub = publish_prefix_body_fn.index('&self.graph.render.qstate[0],')
+assert publish_prefix_body_fn.index('self.engine.stats.fs_dep =') > _ta_pub
+assert publish_prefix_body_fn.index('self.engine.stats.fs_order =') > _ta_pub
 _visible = publish_prefix_body_fn.index('*visible = true;')
 assert publish_prefix_body_fn.count('job.vm.note_msaa_render();') == 1
 assert publish_prefix_body_fn.index('job.vm.note_msaa_render();') > _visible
@@ -3059,7 +3074,11 @@ mod msaa_fold_scope {
             group: Group(vec![]), msaa: false, compute_uma_mask: 0, pb: Some(Pb), pb_slot: 0 }
     }
     __MSAA_RENDER_CONFLICT__
-    struct Prefix { draw: u64, ta_head: u32, fs_head: u32, renders: u32, ta_prev: u64, ta_order: u64 }
+    #[derive(Default)]
+    struct Prefix {
+        draw: u64, ta_head: u32, fs_head: u32, renders: u32,
+        ta_prev: u64, ta_order: u64, fs_dep: u64, fs_order: u64,
+    }
     struct Cfg { num_clusters: u32, gpu_generation: u32 }
     struct Slots { pass_busy: u64, publish_fails: bool }
     impl Slots {
@@ -3081,7 +3100,9 @@ mod msaa_fold_scope {
     struct RenderGraph { qstate: [QState; 2] }
     struct Graph { render: RenderGraph }
     #[derive(Default)]
-    struct RenderStats { publications: [u64; 2], ta_prev: u64, ta_order: u64 }
+    struct RenderStats {
+        publications: [u64; 2], ta_prev: u64, ta_order: u64, fs_dep: u64, fs_order: u64,
+    }
     fn publish_producer(q: &QState, head: u32, count: &mut u64) -> Result {
         q.w32(qstate::WRITE, head)?;
         *count += 1;
@@ -3108,7 +3129,7 @@ mod msaa_fold_scope {
         fn fold(&mut self, job: &Arc<Job>, f: &mut Flight, more: usize) -> Result<u32> {
             let index = 0u32;
             let mut end = 1u32;
-            let mut prefix = Prefix { draw: 1, ta_head: 0, fs_head: 0, renders: 1, ta_prev: 0, ta_order: 0 };
+            let mut prefix = Prefix { draw: 1, renders: 1, ..Prefix::default() };
             let (ta_read, fs_read) = (0u32, 0u32);
             let (behind, class_behind) = (true, true);
             let stage_prefix = kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
@@ -3222,30 +3243,47 @@ mod msaa_fold_scope {
         assert!(visible && !v3.renders_msaa());
         let _ = (EAGAIN, EINVAL);
     }
-    #[test] fn ta_prev_barrier_stats_commit_only_on_ta_producer_publication() {
+    #[test] fn render_barrier_stats_commit_only_on_ta_producer_publication() {
         let q = Arc::new(Queue);
         let v = vm(1);
         let j = job(1, &v, &q, 1, &[LIGHT]);
-        let prefix = Prefix { draw: 1, ta_head: 4, fs_head: 5, renders: 1, ta_prev: 2, ta_order: 3 };
+        let prefix = Prefix {
+            draw: 1, ta_head: 4, fs_head: 5, renders: 1,
+            ta_prev: 2, ta_order: 3, fs_dep: 4, fs_order: 5,
+        };
         // Rejected by recovery_pending (-EAGAIN) before visibility: staged counts are discarded.
         let mut h = host(vec![], vec![]);
         h.recovery = true;
         let (mut f, mut visible) = (flight(&j, 1), false);
         assert_eq!(h.publish_render_producers(&j, &mut f, &prefix, &mut visible), Err(EAGAIN));
         assert!(!visible && h.engine.stats.ta_prev == 0 && h.engine.stats.ta_order == 0);
+        assert_eq!((h.engine.stats.fs_dep, h.engine.stats.fs_order), (0, 0));
         // TA producer publication fails: counts do not advance.
         let mut h = host(vec![], vec![]);
         h.graph.render.qstate[0].fail = true;
         let (mut f, mut visible) = (flight(&j, 1), false);
         assert_eq!(h.publish_render_producers(&j, &mut f, &prefix, &mut visible), Err(EIO));
         assert!(visible && h.engine.stats.ta_prev == 0 && h.engine.stats.ta_order == 0);
+        assert_eq!((h.engine.stats.fs_dep, h.engine.stats.fs_order), (0, 0));
         // TA producer publishes cleanly: staged counts commit alongside publications[1].
         let mut h = host(vec![], vec![]);
         let (mut f, mut visible) = (flight(&j, 1), false);
         assert_eq!(h.publish_render_producers(&j, &mut f, &prefix, &mut visible), Ok(()));
         assert!(visible && h.engine.stats.publications[1] == 1);
         assert_eq!((h.engine.stats.ta_prev, h.engine.stats.ta_order), (2, 3));
+        assert_eq!((h.engine.stats.fs_dep, h.engine.stats.fs_order), (4, 5));
     }
+}
+
+__FS_RING_ORDERS_PREV__
+
+#[test]
+fn fs_ring_orders_prev_keeps_cross_vm_and_initbm_barriers() {
+    assert!(fs_ring_orders_prev(false, false, false));
+    assert!(!fs_ring_orders_prev(true, false, false));
+    assert!(!fs_ring_orders_prev(false, true, false));
+    assert!(!fs_ring_orders_prev(false, false, true));
+    assert!(!fs_ring_orders_prev(true, true, true));
 }
 
 '''
@@ -3365,6 +3403,7 @@ for token, declaration in {
     '__RENDER_BARRIER_PLAN__': 'struct RenderBarrierPlan {',
     '__PLAN_RENDER_BARRIERS__': 'fn plan_render_barriers(',
     '__TA_RING_ORDERS_PREV__': 'fn ta_ring_orders_prev(',
+    '__FS_RING_ORDERS_PREV__': 'fn fs_ring_orders_prev(',
 }.items():
     harness = harness.replace(token, item(declaration).replace("super::command::", "crate::command::").replace("super::recovery::", "crate::recovery::").replace("super::hw::", "crate::hw::").replace("super::resources::", "crate::resources::").replace("super::queue::QueueState", "crate::Queue").replace("super::vm::VmState", "crate::Vm").replace("super::fence::", "crate::fence::"))
 unit = output / 'publication.rs'
@@ -3381,7 +3420,9 @@ for command in [rustc() + ['--edition=2021', '--test', str(unit), '-o', str(outp
 passed_match = re.search(r'test result: ok\. (\d+) passed; 0 failed;', log)
 assert passed_match, f'could not parse test count from:\n{log}'
 (output/'publication.json').write_text(json.dumps({
-    'passed': True, 'tests': int(passed_match.group(1)), 'cpu_only': True, 'hardware_execution': False,
+    'passed': True,
+    'tests': int(passed_match.group(1)),
+    'cpu_only': True, 'hardware_execution': False,
     'scope': 'Verbatim production publication wrapper, selection, error isolation and descriptor-error containment branch; wire encoder, descriptor failure injection and transport replaced by CPU recorders.',
     'source_sha256': sha(production),
 }, indent=2)+'\n')
