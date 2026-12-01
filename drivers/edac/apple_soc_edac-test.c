@@ -774,6 +774,73 @@ static void edac_test_irq_backoff_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
 }
 
+/* A wake-latched source: counted, not reported, inside the wake window. */
+static void edac_test_irq_wake_window(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+
+	ctx->irq.wake_latched = true;
+	ctx->edac.hw = hw;
+	/* Before any wake, the source reports. */
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+
+	/* Each re-arm after the wake finds it still asserted: counted only. */
+	ctx->irq.wake_window = true;
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 4 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx->irq.wake_window);
+}
+
+/* A wake-latched line that had cleared and fires again is a new event. */
+static void edac_test_irq_wake_window_closes(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+
+	ctx->irq.wake_latched = true;
+	ctx->irq.wake_window = true;
+	ctx->irq.armed_jiffies = jiffies -
+		msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS) - 1;
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->irq.wake_window);
+}
+
+/* A wake opens the window on the latched sources only. */
+static void edac_test_open_wake_windows(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_irq irqs[16] = {};
+	struct apple_soc_edac edac = { .hw = hw, .irqs = irqs };
+	unsigned long before;
+
+	KUNIT_ASSERT_GE(test, ARRAY_SIZE(irqs), hw->num_irqs);
+	irqs[2].source = "event-log";
+	irqs[2].wake_latched = true;
+	irqs[3].source = "event-log";
+	irqs[5].wake_latched = true;	/* not claimed: no source */
+	/* Last unmasked long before the sleep: the window is timed from the wake. */
+	irqs[2].armed_jiffies = jiffies - 10 * msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS);
+	before = jiffies;
+	apple_soc_edac_open_wake_windows(&edac);
+	KUNIT_EXPECT_TRUE(test, irqs[2].wake_window);
+	KUNIT_EXPECT_GE(test, irqs[2].armed_jiffies, before);
+	KUNIT_EXPECT_FALSE(test, irqs[3].wake_window);
+	KUNIT_EXPECT_FALSE(test, irqs[5].wake_window);
+	KUNIT_EXPECT_NOT_NULL(test, ctx);
+}
+
 /* The rearm work unmasks and restarts the quiet-period clock. */
 static void edac_test_rearm(struct kunit *test)
 {
@@ -791,6 +858,9 @@ static void edac_test_rearm(struct kunit *test)
 
 static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_source_t6041),
+	KUNIT_CASE(edac_test_irq_wake_window),
+	KUNIT_CASE(edac_test_irq_wake_window_closes),
+	KUNIT_CASE(edac_test_open_wake_windows),
 	KUNIT_CASE(edac_test_source_edges),
 	KUNIT_CASE(edac_test_tables),
 	KUNIT_CASE(edac_test_t6041_status_lines),

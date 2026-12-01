@@ -24,6 +24,7 @@ on:
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
+      - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
@@ -82,6 +83,7 @@ on:
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
+      - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
@@ -164,7 +166,7 @@ jobs:
           for opt in RUST=y DRM_ASAHI=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
-                     APPLE_SEP=m KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y; do
+                     APPLE_SEP=m APPLE_SIO=m KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -172,6 +174,7 @@ jobs:
           make -j"$(nproc)" LLVM=1 ARCH=arm64 modules_prepare
           make -j"$(nproc)" LLVM=1 ARCH=arm64 \
             drivers/accel/ane/ \
+            drivers/dma/apple-sio.o \
             drivers/gpu/drm/apple/ \
             drivers/gpu/drm/asahi/ \
             drivers/hid/spi-hid/ \
@@ -221,6 +224,7 @@ jobs:
               ("dcp-fabric", "drivers/gpu/drm/apple/tests/.kunitconfig", False, ["drivers/gpu/drm/apple/"]),
               ("dcp-topology", "drivers/gpu/drm/apple/tests/topology.kunitconfig", False, ["drivers/gpu/drm/apple/"]),
               ("asahi", "drivers/gpu/drm/asahi/.kunitconfig", True, ["drivers/gpu/drm/asahi/"]),
+              ("apple-sio", "drivers/dma/apple-sio.kunitconfig", False, ["drivers/dma/apple-sio"]),
               ("spi-hid-apple", "drivers/hid/spi-hid/.kunitconfig", False, ["drivers/hid/spi-hid/"]),
               ("avd", "drivers/media/platform/apple/avd/tests/.kunitconfig", False, ["drivers/media/platform/apple/avd/"]),
               ("ave", "drivers/media/platform/apple/ave/.kunitconfig", False, ["drivers/media/platform/apple/ave/"]),
@@ -236,7 +240,7 @@ jobs:
           MEDIA = "drivers/media/platform/apple/"
           # The workflow's own trigger paths (on.pull_request.paths). Other files cannot change these suites
           # (dt-checks, host-tests and the other workflows cover them), so they are ignored here.
-          TRIGGERS = ["arch/arm64/configs/", "drivers/accel/ane/", "drivers/gpu/drm/apple/", "drivers/gpu/drm/asahi/",
+          TRIGGERS = ["arch/arm64/configs/", "drivers/accel/ane/", "drivers/dma/apple-sio", "drivers/gpu/drm/apple/", "drivers/gpu/drm/asahi/",
                       "drivers/hid/spi-hid/", "drivers/iommu/", "drivers/media/platform/apple/", "drivers/mfd/",
                       "drivers/net/wireless/apple/", "drivers/nvme/host/", "drivers/nvmem/", "drivers/pci/controller/",
                       "drivers/power/", "drivers/soc/apple/", "drivers/thunderbolt/", "fs/splice.c", "include/",
@@ -318,7 +322,7 @@ jobs:
           m=$(FULL=$(cat "$RUNNER_TEMP/full") FILES_FILE="$RUNNER_TEMP/files.txt" python3 -I "$RUNNER_TEMP/plan.py")
           n=$(printf '%s' "$m" | python3 -I -c 'import json,sys;print(len(json.load(sys.stdin)["include"]))')
           { echo "matrix=$m"; echo "count=$n"; } >> "$GITHUB_OUTPUT"
-          echo "### KUnit plan: $n of 16 suite(s)$( [ "$(cat "$RUNNER_TEMP/full")" = 1 ] && echo ' (full matrix)')" >> "$GITHUB_STEP_SUMMARY"
+          echo "### KUnit plan: $n of 17 suite(s)$( [ "$(cat "$RUNNER_TEMP/full")" = 1 ] && echo ' (full matrix)')" >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$m" | python3 -I -c 'import json,sys;[print("- "+x["suite"]) for x in json.load(sys.stdin)["include"]]' >> "$GITHUB_STEP_SUMMARY"
 
   kunit:
