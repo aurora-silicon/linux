@@ -616,6 +616,7 @@ struct bcm4377_data {
 	bool setup_retry_used;
 	bool setup_retry_pending;
 	bool setup_retry_blocked;
+	bool setup_retry_after_thaw;
 	struct delayed_work setup_retry_work;
 	spinlock_t resume_lock;
 	u64 resume_epoch;
@@ -3205,7 +3206,7 @@ static void bcm4377_sleep_finish(struct device *dev)
 	bcm4377_queue_setup_retry(bcm4377);
 }
 
-static int bcm4377_resume(struct device *dev);
+static int bcm4377_thaw(struct device *dev);
 
 /*
  * After a sleep that took the function's power. The transport is marked for a reset, so
@@ -3273,7 +3274,7 @@ static int bcm4377_suspend(struct device *dev)
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
 			/* The PM core will not resume a device that failed suspend. */
 			bcm4377->resume_powered = false;
-			resume_ret = bcm4377_resume(dev);
+			resume_ret = bcm4377_thaw(dev);
 			if (resume_ret)
 				dev_err(dev, "Failed to undo Bluetooth suspend: %d\n",
 					resume_ret);
@@ -3299,7 +3300,7 @@ static int bcm4377_suspend(struct device *dev)
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
-		bcm4377_resume(dev);
+		bcm4377_thaw(dev);
 	return ret;
 }
 
@@ -3369,11 +3370,25 @@ out:
 	return ret;
 }
 
-static int bcm4377_resume(struct device *dev)
+static void bcm4377_resume_recovery_start(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	if (!bcm4377_resume_recovery_supported(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->resume_lock, flags);
+	bcm4377->resume_blocked = false;
+	bcm4377->resume_armed = bcm4377->resume_powered &&
+		bcm4377_resume_recovery_allowed(bcm4377->hdev);
+	bcm4377->resume_guarded = bcm4377->resume_armed;
+	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
+}
+
+static int bcm4377_resume_common(struct device *dev, bool thaw)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
-	unsigned long flags;
 	int ret;
 
 	ret = apple_radio_sleep_endpoint_resume(dev);
@@ -3388,9 +3403,9 @@ static int bcm4377_resume(struct device *dev)
 	/*
 	 * A cold link can come back with either the boot ROM or the previous
 	 * firmware live. Establish the boot ROM before replacing any rings.
-	 * The work item uploads firmware and resumes HCI after the thaw.
+	 * The work item uploads firmware and resumes HCI after workqueues thaw.
 	 */
-	if (pm_resume_via_firmware() && !bcm4377->dma_window_base) {
+	if (!thaw && pm_resume_via_firmware() && !bcm4377->dma_window_base) {
 		bcm4377->quiesced = false;
 		bcm4377->resume_powered = false;
 		bcm4377->needs_reset = true;
@@ -3414,24 +3429,45 @@ static int bcm4377_resume(struct device *dev)
 		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		bcm4377->quiesced = false;
 	}
-	if (bcm4377_resume_recovery_supported(bcm4377)) {
-		spin_lock_irqsave(&bcm4377->resume_lock, flags);
-		bcm4377->resume_blocked = false;
-		bcm4377->resume_armed = bcm4377->resume_powered &&
-			bcm4377_resume_recovery_allowed(bcm4377->hdev);
-		bcm4377->resume_guarded = bcm4377->resume_armed;
-		spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
-	}
-	bcm4377->resume_powered = false;
+	if (!thaw)
+		bcm4377_resume_recovery_start(bcm4377);
 
 	ret = hci_resume_dev(bcm4377->hdev);
+	/* Keep timeout recovery blocked during the snapshot thaw commands. */
+	if (thaw)
+		bcm4377_resume_recovery_start(bcm4377);
+	bcm4377->resume_powered = false;
 	apple_radio_sleep_endpoint_resumed(dev, ret);
 	if (!apple_radio_sleep_owned(dev)) {
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-		if (!ret)
+		if (thaw)
+			bcm4377->setup_retry_after_thaw = !ret;
+		else if (!ret)
 			bcm4377_queue_setup_retry(bcm4377);
 	}
 	return ret;
+}
+
+static int bcm4377_resume(struct device *dev)
+{
+	return bcm4377_resume_common(dev, false);
+}
+
+static int bcm4377_thaw(struct device *dev)
+{
+	/* The platform may set the resume flag while taking the snapshot. */
+	return bcm4377_resume_common(dev, true);
+}
+
+static void bcm4377_complete(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	if (bcm4377->setup_retry_after_thaw) {
+		bcm4377->setup_retry_after_thaw = false;
+		/* Poweroff can cancel this retry while workqueues are frozen. */
+		bcm4377_queue_setup_retry(bcm4377);
+	}
 }
 
 static int bcm4377_resume_noirq(struct device *dev)
@@ -3469,8 +3505,15 @@ static int bcm4377_resume_noirq(struct device *dev)
 }
 
 static const struct dev_pm_ops bcm4377_ops = {
-	SYSTEM_SLEEP_PM_OPS(bcm4377_suspend, bcm4377_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, bcm4377_resume_noirq)
+	.complete = pm_sleep_ptr(bcm4377_complete),
+	.suspend = pm_sleep_ptr(bcm4377_suspend),
+	.resume = pm_sleep_ptr(bcm4377_resume),
+	.freeze = pm_sleep_ptr(bcm4377_suspend),
+	.thaw = pm_sleep_ptr(bcm4377_thaw),
+	.poweroff = pm_sleep_ptr(bcm4377_suspend),
+	.restore = pm_sleep_ptr(bcm4377_resume),
+	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
@@ -3579,7 +3622,7 @@ static struct pci_driver bcm4377_pci_driver = {
 	.id_table = bcm4377_devid_table,
 	.probe = bcm4377_probe,
 	.err_handler = &bcm4377_err_handler,
-	.driver.pm = &bcm4377_ops,
+	.driver.pm = pm_sleep_ptr(&bcm4377_ops),
 };
 
 static int __init bcm4377_init(void)
