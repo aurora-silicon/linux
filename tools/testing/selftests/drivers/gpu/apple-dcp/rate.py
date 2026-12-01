@@ -1025,6 +1025,10 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
 #endif
+/* Nor 13.5, which takes the zero VRR range fallback for its internal panel. */
+#ifndef DCP_FIRMWARE_V_13_5
+#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 6)
+#endif
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
 { (void)c;assert(d->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP); }

@@ -820,10 +820,14 @@ struct apple_sleep_soc {
 	/* The sleep's SPMI bus has gen 4's queue layout (T8142). */
 	bool spmi_gen4;
 	/*
-	 * Derived from the binaries and another SoC's measurements, never through a full sleep and
-	 * wake: deep sleep is offered only with apple_sleep.deep=1 and is never the default, a
-	 * sleep stops before the commit unless apple_sleep.untested_commit=1, and each step is
-	 * noted in PMU scratch for after a reset.
+	 * The sleep data is derived from traces and another SoC's measurements: each step is
+	 * noted in PMU scratch for after a reset, and the probe reports the power-gate words.
+	 */
+	bool derived;
+	/*
+	 * Never through a full sleep and wake: deep sleep is offered only with apple_sleep.deep=1
+	 * and is never the default, and a sleep stops before the commit unless
+	 * apple_sleep.untested_commit=1.
 	 */
 	bool untested;
 	/*
@@ -1938,6 +1942,19 @@ int apple_sleep_coprocs_check_all(void)
 
 	return 0;
 }
+
+/*
+ * For a SoC whose sleep has its own driver at EL2 (T6041): whether an enclave
+ * has a sleep request ready. Without one, the commit would go ahead with the
+ * SEP running. The enclave registers its request from its own suspend, so
+ * by the platform entry a bound SEP always has one.
+ */
+bool apple_sleep_enclave_registered(void)
+{
+	/* Called with interrupts off, as apple_sleep_enclave_stop_all() is. */
+	return !!READ_ONCE(apple_sleep_enclave.stop);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_registered);
 
 /*
  * For a SoC whose sleep has its own driver at EL2 (T6041): run the enclave's
@@ -5314,7 +5331,7 @@ static void sleep_spmi_sources_report(struct apple_sleep *s)
 
 static bool sleep_notes_on(struct apple_sleep *s)
 {
-	return s && s->spmi && s->soc->untested && !s->soc->no_pmu_notes &&
+	return s && s->spmi && s->soc->derived && !s->soc->no_pmu_notes &&
 	       READ_ONCE(sleep_pmu_notes);
 }
 
@@ -8576,10 +8593,10 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	apple_sleep = s;
 	/* Deep becomes the default sleep state, unless mem_sleep_default= chose another. */
 	suspend_set_ops(s->soc->early_context ? &apple_sleep_early_ops : &apple_sleep_ops);
-	/* Not on a SoC whose data is derived: there it is asked for by name. */
-	if (s->soc->untested) {
-		if (mem_sleep_current == PM_SUSPEND_MEM)
-			mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	/* Not on an untested SoC: there it is asked for by name. */
+	if (s->soc->untested && mem_sleep_current == PM_SUSPEND_MEM)
+		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	if (s->soc->derived) {
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && is_kernel_in_hyp_mode())
 			t8142_c1_6_report(dev);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
@@ -8600,11 +8617,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 				 readl(s->pwrgate + s->soc->pwrgate_cpm[1]), readl(s->commit),
 				 readl(s->cluster + s->soc->cluster_cpu[0]),
 				 readl(s->cluster + s->soc->cluster_cpu[1]));
+	}
+	if (s->soc->untested)
 		dev_warn(dev, "sleep data derived for this SoC, untested: deep sleep is %s, and %s\n",
 			 READ_ONCE(sleep_deep) ? "offered (apple_sleep.deep=1)" : "off (apple_sleep.deep=1 offers it)",
 			 READ_ONCE(sleep_untested_commit) ? "the commit is allowed" :
 			 "a sleep stops before the commit (dry run)");
-	}
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 mem_sleep_current == PM_SUSPEND_MEM ? "is the default" :
@@ -9170,18 +9188,14 @@ static void t8142_lower_io(struct apple_sleep *s)
  * read RTC_CTL, 0x43 if it had fired, the 4-byte compare at 0x2008, 0x200e <- 0, RTC_CTL <-
  * 0x41. T6050's post-timer step at the same addresses (apple,pmu-alarm-rearm 0x43 0x41). The
  * opcode carries the byte count (his follow-up fix). The compare and the counter are read here,
- * before the cores' window, with the notes. The compare stays the PMU's own unless
- * apple_sleep.t8142_wake_s asks for a timed wake that many seconds after the commit (a test
- * knob: J815 has no RTC device under Linux, so nothing else arms one). By default a sleep
- * lasts until a key, the trackpad, the lid or the power button wakes it.
+ * before the cores' window, with the notes, and the compare is written back as read: a sleep
+ * lasts until a key, the trackpad, the lid, the power button or an alarm already in the
+ * compare wakes it.
  * J813 still resets with it (PMU took all four commands), so this is parity, not the fix.
  */
 static bool sleep_pmu_alarm = true;
 module_param_named(pmu_alarm, sleep_pmu_alarm, bool, 0644);
 MODULE_PARM_DESC(pmu_alarm, "T8142: send the PMU's RTC alarm after the S2R timer, as macOS does (default Y)");
-static unsigned int t8142_wake_s;
-module_param(t8142_wake_s, uint, 0644);
-MODULE_PARM_DESC(t8142_wake_s, "T8142 test: wake this many s after the commit (default 0: no timed wake, the PMU's compare stays)");
 static u8 t8142_alarm[4];
 static bool t8142_alarm_ok;
 static int t8142_post_ret = -ENODATA;
@@ -9206,8 +9220,6 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6)) {
 		t8142_alarm_counter = get_unaligned_le64(ticks) >> 16;
-		if (READ_ONCE(t8142_wake_s))
-			put_unaligned_le32(t8142_alarm_counter + READ_ONCE(t8142_wake_s), t8142_alarm);
 		t8142_alarm_ok = true;
 	}
 	t6050_sleep_pmu_drain(s);
@@ -10200,7 +10212,11 @@ static const struct apple_sleep_extra_off t8142_extra_off[] = {
 
 static const struct apple_sleep_soc t8142_sleep_soc = {
 	.ops = &t8142_sleep_ops,
-	.untested = true,
+	/*
+	 * Derived, and run through full deep sleeps and wakes on J813 and J815 (MacBook Air 13" and
+	 * 15" M5): offered and the default, with the commit, as on the tested SoCs.
+	 */
+	.derived = true,
 	.regs_absent = t8142_regs_absent,
 	.spmi_gen4 = true,
 	.boot_wfi_delay_ms = 3,
