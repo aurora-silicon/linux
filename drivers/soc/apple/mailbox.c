@@ -26,6 +26,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/ktime.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -601,10 +602,116 @@ static bool apple_mbox_rx_empty(struct apple_mbox *mbox, u32 status)
  * word holds the RX occupancy and the free TX slots, not full/empty flags.
  * Keep the two words of a message together.
  */
+int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg, bool atomic);
+
+/*
+ * LAB ONLY (T8112-PMP lane, not for merge): kernel command line knobs that turn on the
+ * T8112 PMP and log every PMP mailbox message in both directions.
+ *   lab_pmp=1        set /soc/pmp (apple,t8112-pmp-v2) to okay before devices are created
+ *   lab_pmp_c8=1     answer UPDATE_IOREG with CONFIRM_IOREG | 8 (as macOS 27.2 does)
+ *   lab_pmp_noc=1    don't echo ioreport type 0xc (macOS doesn't)
+ *   lab_pmp46=a,b,c  raw ep 0x20 words sent lab_pmp46_ms after ep 0x20 starts
+ */
+static bool lab_pmp, lab_pmp_c8, lab_pmp_noc;
+static u64 lab_pmp46[8];
+static int lab_pmp46_n;
+static unsigned int lab_pmp46_ms = 6750;
+core_param(lab_pmp, lab_pmp, bool, 0444);
+core_param(lab_pmp_c8, lab_pmp_c8, bool, 0444);
+core_param(lab_pmp_noc, lab_pmp_noc, bool, 0444);
+core_param(lab_pmp46_ms, lab_pmp46_ms, uint, 0444);
+static int __init lab_pmp46_setup(char *str)
+{
+	while (str && *str && lab_pmp46_n < ARRAY_SIZE(lab_pmp46)) {
+		char *c = strchr(str, ',');
+
+		if (c)
+			*c = 0;
+		if (kstrtou64(str, 0, &lab_pmp46[lab_pmp46_n]))
+			break;
+		lab_pmp46_n++;
+		str = c ? c + 1 : NULL;
+	}
+	return 1;
+}
+__setup("lab_pmp46=", lab_pmp46_setup);
+
+static struct apple_mbox *lab_pmp_mbox;
+static atomic_t lab_pmp_ior8_rx, lab_pmp_ior8_tx;
+static struct delayed_work lab_pmp46_work;
+
+static void lab_pmp46_fn(struct work_struct *w)
+{
+	int i;
+
+	for (i = 0; i < lab_pmp46_n; i++) {
+		struct apple_mbox_msg m = { .msg0 = lab_pmp46[i], .msg1 = 0x20 };
+		int ret = apple_mbox_send(lab_pmp_mbox, m, false);
+
+		pr_info("LABPMP inject ep20 %016llx ret %d\n", m.msg0, ret);
+		msleep(1);
+	}
+}
+
+static bool lab_pmp_note(struct apple_mbox *mbox, bool tx, struct apple_mbox_msg *m)
+{
+	u8 ep = m->msg1;
+	u64 t = m->msg0 >> 52 & 0xf;
+
+	if (mbox != lab_pmp_mbox)
+		return true;
+	if (tx && ep == 0x20 && lab_pmp_c8 && m->msg0 == 0x0037000000000000ULL)
+		m->msg0 |= 8;
+	if (tx && ep == 4 && lab_pmp_noc && t == 0xc) {
+		pr_info("LABPMP A2I ep04 %016llx DROPPED (lab_pmp_noc)\n", m->msg0);
+		return false;
+	}
+	if (ep == 4 && t == 8) {
+		int n = atomic_inc_return(tx ? &lab_pmp_ior8_tx : &lab_pmp_ior8_rx);
+
+		if (n > 40 && n % 200)
+			return true;
+		pr_info("LABPMP %s ep04 %016llx (ioreport 8 #%d)\n", tx ? "A2I" : "I2A", m->msg0, n);
+		return true;
+	}
+	pr_info("LABPMP %s ep%02x %016llx\n", tx ? "A2I" : "I2A", ep, m->msg0);
+	if (tx && ep == 0 && m->msg0 == 0x0050002000000002ULL && lab_pmp46_n)
+		schedule_delayed_work(&lab_pmp46_work, msecs_to_jiffies(lab_pmp46_ms));
+	return true;
+}
+
+static int __init lab_pmp_dt(void)
+{
+	struct device_node *np;
+	struct property *p;
+
+	if (!lab_pmp)
+		return 0;
+	np = of_find_compatible_node(NULL, NULL, "apple,t8112-pmp-v2");
+	if (!np)
+		return 0;
+	if (!of_device_is_available(np)) {
+		p = kzalloc(sizeof(*p), GFP_KERNEL);
+		if (p) {
+			p->name = kstrdup("status", GFP_KERNEL);
+			p->value = kstrdup("okay", GFP_KERNEL);
+			p->length = 5;
+			pr_info("LABPMP: %pOF status okay: %d\n", np, of_update_property(np, p));
+		}
+	}
+	of_node_put(np);
+	return 0;
+}
+arch_initcall(lab_pmp_dt);
+
 static void apple_mbox_write_msg(struct apple_mbox *mbox,
 				 struct apple_mbox_msg msg)
 {
-	u64 high = FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1);
+	u64 high;
+
+	if (unlikely(lab_pmp_mbox == mbox) && !lab_pmp_note(mbox, true, &msg))
+		return;
+	high = FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1);
 
 #ifdef CONFIG_ARM64
 	if (mbox->hw->counted_fifo) {
@@ -646,6 +753,8 @@ static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *mbox)
 	}
 	msg.msg0 = low;
 	msg.msg1 = FIELD_GET(APPLE_MBOX_MSG1_MSG, high);
+	if (unlikely(lab_pmp_mbox == mbox))
+		lab_pmp_note(mbox, false, &msg);
 	return msg;
 }
 
@@ -1700,6 +1809,12 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, mbox);
+	if (lab_pmp && !strcmp(kbasename(of_node_full_name(pdev->dev.of_node)), "mbox@23bc08000")) {
+		INIT_DELAYED_WORK(&lab_pmp46_work, lab_pmp46_fn);
+		lab_pmp_mbox = mbox;
+		dev_info(&pdev->dev, "LABPMP: tracing this mailbox (c8 %d noc %d inject %d @%u ms)\n",
+			 lab_pmp_c8, lab_pmp_noc, lab_pmp46_n, lab_pmp46_ms);
+	}
 	return 0;
 }
 

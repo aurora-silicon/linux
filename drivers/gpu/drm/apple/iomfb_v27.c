@@ -2,6 +2,7 @@
 /* Copyright The Asahi Linux Contributors */
 /* Copyright 2026 Aurora Silicon */
 
+#include <linux/moduleparam.h>
 #include <linux/unaligned.h>
 #include <linux/spinlock.h>
 
@@ -445,16 +446,35 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #include "iomfb_template.c"
 
+/* LAB ONLY (T8112-PMP): appledrm.lab_d003x=1 fills the extended 0x2c D003 reply (linux#3327 layout). */
+static bool lab_d003x;
+module_param(lab_d003x, bool, 0444);
+
 static bool trampoline_rt_bandwidth_h17p(struct apple_dcp *dcp, int tag,
 					 void *out, void *in)
 {
+	const struct dcp_packet_header *header = in - sizeof(*header);
 	u64 scratch = dcp->disp_firmware_base[dcp->disp_bw_scratch_index] +
 		      dcp->disp_bw_scratch_offset;
 	u64 clock_request = 0;
+	static atomic_t lab_n;
 
 	trace_iomfb_callback(dcp, tag, __func__);
 	if (apple_dcp_h17p_rt_bw_encode_reply(in, out, scratch, clock_request))
 		dev_warn(dcp->dev, "D003 bandwidth request is malformed\n");
+	if (lab_d003x && header->out_len == 0x2c) {
+		u8 *o = out;
+
+		put_unaligned_le32(0, o + 0x10);
+		put_unaligned_le32(dcp->disp_bw_scratch_offset, o + 0x14);
+		put_unaligned_le32(8, o + 0x1c);
+		put_unaligned_le32(0, o + 0x28);
+	}
+	if (atomic_inc_return(&lab_n) <= 16)
+		dev_info(dcp->dev, "LABD003 in %u out %u scratch %#llx off %#x x%d in=%*ph out=%*ph\n",
+			 header->in_len, header->out_len, scratch, dcp->disp_bw_scratch_offset,
+			 lab_d003x, (int)min_t(u32, header->in_len, 0x40), in,
+			 (int)min_t(u32, header->out_len, 0x40), out);
 	return true;
 }
 

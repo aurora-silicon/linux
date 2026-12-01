@@ -446,6 +446,9 @@ impl PmpData {
         } else {
             u32::MAX
         };
+        let mut lab_nm = [0u8; 0x31];
+        lab_nm[..0x30].copy_from_slice(unsafe { &msg_buf.as_ref()[0..0x30] });
+        let lab_req40 = size;
         if size == 0 {
             let mut name_vec = KVec::with_capacity(0x31, GFP_KERNEL)?;
             name_vec
@@ -495,6 +498,20 @@ impl PmpData {
         state.ioreg_entries.push(size, GFP_KERNEL)?;
         state.ioreg_ids.push(id, GFP_KERNEL)?;
         let index = state.ioreg_entries.len() as u64;
+        // LAB ONLY (T8112-PMP): the registry, to map the firmware's ids.
+        {
+            let end = lab_nm.iter().position(|&b| b == 0).unwrap_or(0x30);
+            let name = CStr::from_bytes_until_nul(&lab_nm[..=end.min(0x30)]).unwrap_or(c"?");
+            dev_info!(
+                self.dev,
+                "LABPMP ioreg index {} id {:#x} size {:#x} req40 {:#x} {:?}\n",
+                index,
+                id,
+                size,
+                lab_req40,
+                name
+            );
+        }
         let msg = (OPC_REGISTER_IOREG | OPC_ACK_MASK) << OPC_SHIFT | (index << 32) | size as u64;
         Ok(msg)
     }
