@@ -190,6 +190,8 @@ properties:
       PMGR bandwidth scratch resource, display index and offset. On the T8132
       external DCPs it is the pipe's 8-byte realtime bandwidth request slot,
       which lies inside the display register window the index names (disp-4).
+      For the extended firmware-27 bandwidth reply, the slot is also
+      described by its offset from the named firmware display window.
 
   apple,bw-doorbell:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -613,6 +615,12 @@ properties:
       apple,max-brightness:
         $ref: /schemas/types.yaml#/definitions/uint32
         description: Maximum firmware backlight level.
+      apple,min-brightness:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        minimum: 1
+        description:
+          Lowest level at which the panel shows a lit picture, in the unit
+          of apple,max-brightness.
     required:
       - compatible
     additionalProperties: false
@@ -834,11 +842,21 @@ allOf:
               - required: [route@2]
               - required: [route@3]
     then:
+      description:
+        An empty typec-routes container leaves the Type-C routes to the boot
+        loader. Only a fixed output (an HDMI port's DP PHY and its crossbar
+        output) may be named already; the loader writes the routes after it.
       properties:
-        phys: false
-        phy-names: false
-        mux-controls: false
-        mux-control-names: false
+        phys:
+          maxItems: 1
+        phy-names:
+          items:
+            - const: dp-phy
+        mux-controls:
+          maxItems: 1
+        mux-control-names:
+          items:
+            - const: dp-xbar
         apple,typec-mux-indices: false
         apple,typec-dptx-phys: false
         apple,dptx-die: false

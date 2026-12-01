@@ -179,7 +179,7 @@ impl WorkItem for Sensor {
             at - state.busy < BUSY_WINDOW_NS
         };
         let delay = if busy { POLL_BUSY_MS } else { POLL_IDLE_MS };
-        let _ = workqueue::system().enqueue_delayed(this, msecs_to_jiffies(delay));
+        let _ = workqueue::system_dfl().enqueue_delayed(this, msecs_to_jiffies(delay));
     }
 }
 
@@ -278,7 +278,7 @@ impl Governor {
             }),
             GFP_KERNEL,
         )?;
-        let _ = workqueue::system().enqueue_delayed(sensor.clone(), msecs_to_jiffies(POLL_BUSY_MS));
+        let _ = workqueue::system_dfl().enqueue_delayed(sensor.clone(), msecs_to_jiffies(POLL_BUSY_MS));
         governor.sensor = Some(sensor);
         let p = &governor.policy;
         let (cool, hot, critical) = p.thresholds();
