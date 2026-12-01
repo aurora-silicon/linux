@@ -192,13 +192,14 @@ warnings() { # tag dtb...: CHECK_DTBS on the given DTBs of an already prepared t
 	local t=$W/src-$tag o=$W/out-$tag
 	filter_failed=0
 	rm -f "$W/$tag.warn" "$W/$tag.filtered.log"
-	if [ $# -eq 0 ]; then
-		: > "$W/$tag.warn"
-		echo "$tag: no DTB to check"
-		return 0
+	# The first pass's log carries dtc's own warnings for every DTB (as the full check did);
+	# the CHECK_DTBS pass adds the schema warnings of the selected ones.
+	cp "$W/$tag.build.log" "$W/$tag.log"
+	local rc=0
+	if [ $# -gt 0 ]; then
+		make -C "$t" O="$o" -j"$(nproc)" -Otarget CHECK_DTBS=y "$@" >> "$W/$tag.log" 2>&1
+		rc=$?
 	fi
-	make -C "$t" O="$o" -j"$(nproc)" -Otarget CHECK_DTBS=y "$@" > "$W/$tag.log" 2>&1
-	local rc=$?
 	extract_warnings "$t" "$o" "$W/$tag.log" "$W/$tag.warn" "$tag" || return 1
 	echo "$tag: make rc=$rc, $(wc -l < "$W/$tag.warn") warning lines, $# of $(wc -l < "$W/$tag.dtbs") DTBs checked"
 	return $rc
@@ -218,8 +219,10 @@ fi
 all=0
 if [ "$bprc" -ne 0 ] || [ "$hprc" -ne 0 ]; then
 	all=1; echo "a DTB build failed at BASE or HEAD: checking every DTB"
-elif [ -n "$(git diff --name-only "$BASE" "$HEAD" -- Documentation/devicetree/bindings scripts Makefile)" ]; then
-	all=1; echo "bindings, scripts/ or the Makefile changed: checking every DTB"
+elif [ -n "$(git diff --name-only "$BASE" "$HEAD" -- Documentation/devicetree/bindings scripts \
+	     ':(glob)**/Makefile*' ':(glob)**/Kbuild*')" ]; then
+	# A Makefile can change DTC_FLAGS or the checker flags without changing a DTB's bytes.
+	all=1; echo "bindings, scripts/ or a Makefile changed: checking every DTB"
 elif [ "$(wc -l < "$W/base.sums")" -ne "$(wc -l < "$W/base.dtbs")" ] ||
      [ "$(wc -l < "$W/head.sums")" -ne "$(wc -l < "$W/head.dtbs")" ]; then
 	all=1; echo "a listed DTB was not built: checking every DTB"
