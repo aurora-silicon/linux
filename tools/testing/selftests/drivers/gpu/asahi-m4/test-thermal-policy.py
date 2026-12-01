@@ -299,5 +299,7 @@ nodata_unit = OUT/'nodata-hold.c'; nodata_unit.write_text(nodata_source)
 nodata_bin = build(ROOT, OUT, nodata_unit)
 run([str(nodata_bin)])
 assert 'apple_pmp_hold_nodata(' in (G16/'glue.c').read_text()
-assert 'apple_pmp_hold_nodata(' in (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text()
+# apple-pmp-thermal reaches the shared hold through its gated-hold helper.
+assert '#include "apple-pmp-hold.h"' in (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text()
+assert 'apple_pmp_hold_nodata(' in (ROOT/'drivers/thermal/apple-pmp-hold.h').read_text()
 print('Shared -ENODATA hold masks brief PMP refresh glitches below passive trip and fails closed above')
