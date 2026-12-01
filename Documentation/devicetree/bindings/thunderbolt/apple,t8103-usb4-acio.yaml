@@ -242,6 +242,12 @@ properties:
     required:
       - port@1
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 patternProperties:
   "^iommu@(a80000|1a80000)$":
     $ref: /schemas/iommu/apple,dart.yaml#

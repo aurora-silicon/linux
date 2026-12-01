@@ -111,6 +111,12 @@ properties:
       the wake record, needs nothing from user space: the system goes back to
       sleep with user space frozen and the outputs off.
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 additionalProperties: false
 
 required:

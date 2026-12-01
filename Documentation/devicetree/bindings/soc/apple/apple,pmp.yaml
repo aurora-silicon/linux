@@ -129,6 +129,12 @@ properties:
       The firmware's segment names from the Apple device tree, separated by
       semicolons. The firmware reads them as the raw string.
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 patternProperties:
   '^apple,tunable-(?!segment-names$)':
     $ref: /schemas/types.yaml#/definitions/uint8-array

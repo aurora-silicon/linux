@@ -268,6 +268,12 @@ properties:
       the version of firmware ABI to be used.
       Bootloader will overwrite this
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 required:
   - compatible
   - reg

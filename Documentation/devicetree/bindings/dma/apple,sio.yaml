@@ -256,6 +256,12 @@ properties:
       The limit word of the same channel configuration, with the same
       default. Filled in by the bootloader.
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 required:
   - compatible
   - reg
