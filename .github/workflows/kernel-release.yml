@@ -216,7 +216,7 @@ jobs:
 
   build:
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: ${{ ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.publish == 'none' && inputs.build_runner == 'gcp')) && 'aurora-gcp-arm64' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 345
     concurrency:
@@ -335,6 +335,7 @@ jobs:
 
   smoke:
     needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' }}
     runs-on: ${{ ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.publish == 'none' && inputs.build_runner == 'gcp')) && 'aurora-gcp-arm64' || 'ubuntu-26.04-arm' }}
     timeout-minutes: 180
     steps:
@@ -379,7 +380,10 @@ jobs:
 
   publish:
     needs: [plan, build, smoke]
-    if: needs.plan.outputs.channel != 'none' && needs.plan.outputs.build == 'true'
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
+      needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
+      needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-24.04-arm
     # The release environment only deploys from main and v* tags and holds
     # RELEASE_DEPLOY_KEY, so no other branch's run can read the key.
