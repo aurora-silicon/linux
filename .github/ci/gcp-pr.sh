@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Used by the protected workflow and the hosted PR dispatcher.
 set -euo pipefail
 
 usage() {
