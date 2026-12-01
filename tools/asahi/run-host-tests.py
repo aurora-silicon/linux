@@ -62,7 +62,8 @@ ASAHI_TESTS = {
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
-    'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL)],
+    'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
+                                         (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
     'j613-mux-order-tests.py': [([], PASS), (['--negative-control'], KILL),
                                  (['--ignore-nomodeset'], KILL), (['--drop-failed-completion'], KILL),
@@ -157,6 +158,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan'), out()),
+    'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
     'apple-dart-dispext-window-tests.py': [([], PASS)]
@@ -211,6 +213,9 @@ ASAHI_TESTS = {
                                    'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
+    'brcmf-ps-nap-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('down-disarms', 'work-unlocked-gate', 'resume-no-write',
+                                   'stop-after-teardown'), out()),
     'brcmf-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stall-limit', 'trap-flag', 'console', 'line-start', 'once',
                                    'rate-limit', 'stall-reset', 'ring-full', 'trap-bound'), out()),
@@ -229,7 +234,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
                                    'wowl-s2idle-only', 'restore-pm', 'resume-join',
-                                   'down-error-fence'), out()),
+                                   'down-error-fence', 'd0-quiesce', 'd0-restore-irq',
+                                   'd0-kick'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -265,6 +271,30 @@ ASAHI_TESTS = {
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
                                      'ignore-quiescing'), []),
+    # Compact AFK services start before publication and discard on start failure.
+    'afk-compact-start-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-discard-on-start-fail', 'publish-before-start',
+                                   'skip-start', 'ignore-ops-defer',
+                                   'dpavctrl-no-defer-prepare', 'no-enabled-check-in-start',
+                                   'reuse-pinned-slot', 'discard-clears-pinned-ops',
+                                   'discard-keeps-defer-flag', 'dptxport-no-defer-unit0'), []),
+    # DP tunnel prepare runs pre-commit in route activation and unwinds on failure.
+    'dcp-tunnel-prepare-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-preselect-fail',
+                                   'fail-on-preselect-enoent',
+                                   'ignore-open-fail',
+                                   'no-preselect-unwind', 'no-source-unwind',
+                                   'use-stale-dcp-phy', 'skip-mux0-prepare',
+                                   'restore-unselected-fixed',
+                                   'split-teardown-stale-phy',
+                                   'split-teardown-ungated',
+                                   'split-teardown-ignore-clock-ok',
+                                   'split-teardown-ignore-clock-held',
+                                   'split-clock-held-clear-on-err',
+                                   'split-clock-held-clear-on-rate-fail',
+                                   'split-clock-held-no-clear-on-zero',
+                                   'split-join-no-init-clock-held',
+                                   'split-teardown-no-clear-clock-held'), []),
     'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
@@ -380,7 +410,9 @@ ASAHI_TESTS = {
                                    'hold-m5-outer-compute-host',
                                    'same-qid-emits-barrier',
                                    'lock-has-published-epoch',
-                                   'lock-same-vm'), []),
+                                   'lock-same-vm',
+                                   'drop-coalesced-error',
+                                   'skip-coalesced-error-check'), []),
     'g17-m5-sibling-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-object-ids', 'primary-before-sibling',
                                    'exit-ack-stops-first', 'direct-allows-multi-barrier',

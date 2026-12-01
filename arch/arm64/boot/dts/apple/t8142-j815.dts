@@ -126,6 +126,7 @@
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
+#include "t8142-j813-usb4.dtsi"
 #include "t8142-j813-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
@@ -504,3 +505,10 @@
  * them; without its hand-off they stay disabled.
  */
 #include "t8142-j813-dcpext.dtsi"
+
+/*
+ * DisplayPort/HDMI audio of the two USB-C display engines: dp-audio1 feeds
+ * dcpext0 (front port) and dp-audio2 dcpext1 (rear port) from their own
+ * display ADMACs, as on the J813, whose ADT these blocks match.
+ */
+#include "t8142-j813-dpaudio.dtsi"
