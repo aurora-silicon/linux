@@ -4867,7 +4867,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 			ret = obj ? iomfb_m4_present_at(dcp, plane->fb, obj->dma_addr,
 							obj->base.size, dst_y) : -EINVAL;
 			if (!ret)
-				WRITE_ONCE(dcp->notch_scanout_y, dst_y);
+				dcp_notch_scanned_out(dcp, dst_y);
 		}
 		if (ret)
 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);

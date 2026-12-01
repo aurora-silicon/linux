@@ -559,7 +559,7 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 	val = apple_pmp_request_word(val, rep->known, rep->shadow);
 	writeq(val, rep->base + offs->tgt_write);
 	want = rep->shadow;
-	rep->defer = false;
+	WRITE_ONCE(rep->defer, false);
 	spin_unlock_irqrestore(&rep->lock, flags);
 
 	if (want && readq_poll_timeout(rep->base + offs->actual, val,
@@ -610,7 +610,7 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 			    ~((at_commit ? rep->commit_owned : 0) | offs->sleep_keep);
 		if (withdrawn)
 			writeq(rep->sleep_request & ~withdrawn, rep->base + offs->tgt_write);
-		rep->defer = true;
+		WRITE_ONCE(rep->defer, true);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
 		/* The boot CPU's own cluster stays acknowledged while it runs this. */
@@ -654,7 +654,7 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 				writeq(rep->dvfs_shadow[i],
 				       rep->base + offs->update + 8 * (offs->dvfs_first + i));
 		want = rep->shadow;
-		rep->defer = false;
+		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
 		if (want && readq_poll_timeout(rep->base + offs->actual, val,
@@ -1650,13 +1650,38 @@ static int apple_pmp_start_wait(struct apple_pmp_start *st, u32 id,
 	return ret;
 }
 
+/*
+ * For a report that defers requests until an independently started PMP runs:
+ * check that the PMP was handed over, is running, has flushed its deferred
+ * requests, and has both received and acknowledged @id.
+ */
+static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 id)
+{
+	struct device_node *pmp = of_parse_phandle(rep->dev->of_node, "apple,pmp", 0);
+	bool no_pmp = pmp && (!of_device_is_available(pmp) ||
+			      !apple_pmp_has_board_values(pmp));
+
+	of_node_put(pmp);
+	if (no_pmp)
+		return -ENODEV;
+	if (!apple_pmp_report_running(rep) || READ_ONCE(rep->defer))
+		return -EIO;
+	if (!(readq(rep->base + rep->offsets->tgt_read) & BIT_ULL(id)) ||
+	    !(readq(rep->base + rep->offsets->actual) & BIT_ULL(id)))
+		return -EIO;
+	return 0;
+}
+
 /**
  * apple_pmp_report_wait_ready() - wait until a PMP report entry is acknowledged
  * @entry: report entry node whose request must be acknowledged
  * @timeout: in jiffies
  *
  * For a report whose halted PMP this driver starts (see above): the first
- * call starts it.
+ * call starts it. For a report that defers requests until an independently
+ * started PMP runs, check whether the PMP is running and has acknowledged
+ * @entry, returning -EIO while the PMP is still starting or has not yet
+ * acknowledged the request.
  *
  * Context: Process context; sleeps.
  * Return: 0 once the PMP runs and has acknowledged @entry, -EPROBE_DEFER
@@ -1711,6 +1736,11 @@ int apple_pmp_report_wait_ready(struct device_node *entry, unsigned long timeout
 						    !(readq(rep->base + rep->offsets->actual) & BIT_ULL(id)) ||
 						    !(readq(rep->base + rep->offsets->tgt_read) & BIT_ULL(id))))
 						ret = -EIO;
+					rcu_read_unlock();
+					goto out;
+				}
+				if (rep->offsets->defer_requests) {
+					ret = apple_pmp_report_defer_ready(rep, id);
 					rcu_read_unlock();
 					goto out;
 				}
@@ -2675,6 +2705,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8112 = {
 	.tgt_write = 0x10500,
 	.actual = 0xa40,
 	.status = 0x10,
+	.defer_requests = true,
 };
 
 /*

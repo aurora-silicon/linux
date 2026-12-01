@@ -439,6 +439,7 @@ static const struct hw_info t8112_pciec_hw = {
 	.max_rid2sid		= 64,
 	.tunneled		= true,
 	.tunnel_intr2axi		= true,
+	.s2idle_hold_domain	= true,
 };
 
 /*

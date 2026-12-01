@@ -6,6 +6,7 @@
 
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
+#include <linux/soc/apple/panel-notch.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -1150,6 +1151,8 @@ struct apple_dcp {
 	bool notch_owned;
 	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
 	u32 notch_scanout_y;
+	/* The same for the swap being submitted, until the firmware takes it. */
+	u32 notch_swap_y;
 	/* The notch-free geometry is what a compositor is offered now. */
 	bool notch_free_offered;
 
@@ -1460,6 +1463,18 @@ static inline bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat != DCP_FIRMWARE_V_14_7 &&
 	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
+}
+
+/*
+ * A frame was swapped in @rows below the notch rows' top (dcp-notch.h): keep
+ * it for debugfs and publish the panel's picture to the touch screen
+ * (panel-notch.h), which maps its whole-panel coordinates onto it.
+ */
+static inline void dcp_notch_scanned_out(struct apple_dcp *dcp, u32 rows)
+{
+	WRITE_ONCE(dcp->notch_scanout_y, rows);
+	if (dcp->notch_rows)
+		apple_panel_notch_publish(READ_ONCE(dcp->notch_panel_rows), rows);
 }
 
 static inline bool iomfb_is_m4(const struct apple_dcp *dcp)

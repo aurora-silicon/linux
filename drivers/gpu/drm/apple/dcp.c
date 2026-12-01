@@ -7411,13 +7411,14 @@ static int dcp_ext_wait_pmp(struct apple_dcp *dcp)
 {
 	struct device_node *entry;
 	unsigned long deadline;
+	bool required;
 	int ret;
 
-	if (!dcp_ext_dptx_607(dcp) && !dcp_is_ext26(dcp))
-		return 0;
+	required = dcp_ext_dptx_607(dcp) || dcp_is_ext26(dcp);
 	entry = of_parse_phandle(dcp->dev->of_node, "apple,pmp-report", 0);
 	if (!entry) {
-		dev_info(dcp->dev, "no PMP DISPEXT request; starting without one\n");
+		if (required)
+			dev_info(dcp->dev, "no PMP DISPEXT request; starting without one\n");
 		return 0;
 	}
 	deadline = jiffies + msecs_to_jiffies(DCP_EXT_PMP_TIMEOUT_MS);
@@ -7431,12 +7432,22 @@ static int dcp_ext_wait_pmp(struct apple_dcp *dcp)
 	}
 	of_node_put(entry);
 	if (ret) {
-		dev_err(dcp->dev,
-			"the PMP has not acknowledged the DISPEXT request (%d); not starting the external display processor\n",
-			ret);
-		return ret;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		if (required) {
+			dev_err(dcp->dev,
+				"the PMP has not acknowledged the DISPEXT request (%d); not starting the external display processor\n",
+				ret);
+			return ret;
+		}
+		if (ret != -ENODEV)
+			dev_warn(dcp->dev,
+				 "the PMP has not acknowledged the display request (%d); continuing without PMP clock scaling\n",
+				 ret);
+		return 0;
 	}
-	dev_info(dcp->dev, "PMP acknowledged the DISPEXT request\n");
+	dev_info(dcp->dev, "PMP acknowledged the %s request\n",
+		 required ? "DISPEXT" : "display");
 	WRITE_ONCE(dcp->pmp_display_acked, true);
 	return 0;
 }
@@ -7906,6 +7917,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 
 	if (!dcp)
 		return;
+	/* The touch screen goes back to the whole panel (panel-notch.h). */
+	if (dcp->notch_rows)
+		apple_panel_notch_publish(0, 0);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		apple_sleep_v27_unregister(dev);
 	/* Restore a soft-off panel while the IOMFB queue is still active. */

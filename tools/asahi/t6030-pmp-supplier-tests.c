@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define __init
 #define IS_ENABLED(x) (x)
@@ -44,6 +45,8 @@ struct gate_soc {
 struct apple_pmp_report_offsets {
 	unsigned int status, actual, tgt_read, tgt_write;
 	bool starts_pmp, start_at_probe, devices_ordered;
+	/* Request deferral (T8112 only): T6030 never sets it. */
+	bool defer_requests;
 	u64 sleep_keep;
 	const char *name, *fallback, *pwrstate;
 };
@@ -410,6 +413,14 @@ static int apple_pmp_report_set_t6030_gfx(struct device *dev, bool enabled)
 	(void)enabled;
 	gfx_set_calls++;
 	return 0;
+}
+/* Only reached for reports that defer requests, which T6030 does not. */
+static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 id)
+{
+	(void)rep;
+	(void)id;
+	fprintf(stderr, "deferred-request path reached on T6030\n");
+	exit(1);
 }
 #include "t6030-pmp-production.h"
 
