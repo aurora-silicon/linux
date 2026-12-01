@@ -53,6 +53,36 @@ pub(crate) fn evict_idle(bytes: u64) {
     }
 }
 
+/// `DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM` for a backend whose user VMs have idle reclaim (a
+/// residency gate and shrinkers): a user VM bind that populates past the ceiling on held memory
+/// evicts idle backing first ([`evict_idle`]). Without a ceiling (`held_limit` 0) it never does.
+pub(crate) fn idle_vm_reclaim_feature() -> u64 {
+    idle_vm_reclaim_feature_for(
+        crate::memacct::LEDGER
+            .held_limit
+            .load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn idle_vm_reclaim_feature_for(held_limit: u64) -> u64 {
+    if held_limit != 0 {
+        kernel::uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64
+    } else {
+        0
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_idle_vm_reclaim_feature)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn reported_only_with_a_ceiling() {
+        assert_eq!(idle_vm_reclaim_feature_for(1 << 30), 1 << 49);
+        assert_eq!(idle_vm_reclaim_feature_for(0), 0);
+    }
+}
+
 fn now_ns() -> u64 {
     <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
 }

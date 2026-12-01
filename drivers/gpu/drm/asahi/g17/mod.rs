@@ -3015,11 +3015,9 @@ impl gpu::Gpu for Gpu {
                 | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
+                | crate::mmu::idle_vm_reclaim_feature()
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
-        if crate::memacct::LEDGER.held_limit.load(Ordering::Relaxed) != 0 {
-            params.features |= uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64;
-        }
         let variant = self.shared.variant;
         params.features |=
             ordered_partial_renders_feature(variant.fragment_busy, pairs::per_owner());

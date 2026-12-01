@@ -135,7 +135,9 @@ pub(crate) use t8152::G18ExecutionContext;
 pub(crate) type T8140VmJobGuard = VmJobGuard;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 pub(crate) use m5_context::M5ExecutionContext;
-pub(crate) use residency::{evict_idle, init as residency_init, Gate as ResidencyGate, VmShrinker};
+pub(crate) use residency::{
+    evict_idle, idle_vm_reclaim_feature, init as residency_init, Gate as ResidencyGate, VmShrinker,
+};
 
 /// PPL magic number for the handoff region
 const PPL_MAGIC: u64 = 0x4b1d000000000002;
