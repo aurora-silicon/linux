@@ -308,8 +308,8 @@ struct RenderUmaPoolInner {
 /// Device-lifetime pool of ASC-cached render UMA descriptor/counter record sets.
 ///
 /// A set returns to the pool only when every flight published on it retired normally (firmware
-/// advances `COMPLETED` strictly before storing the flight's uncached `FS_STAMP`), it was never
-/// quarantined, and the last holder (the VM's [`super::pools::Allocator`] and
+/// advances `COMPLETED` strictly before storing the flight's uncached FS service stamp), it was
+/// never quarantined, and the last holder (the VM's [`super::pools::Allocator`] and
 /// [`super::pools::Pools`]'s hardware-slot retention lease) drops. A set that carried an aborted
 /// or quarantined flight stays out of the pool forever.
 #[pin_data]

@@ -532,7 +532,7 @@
  */
 #include "t6050-j714s-left-usb4.dtsi"
 #include "t6050-atc1-dp-tunnel.dtsi"
-#include "t6050-k114-k116-atc0.dtsi"
+#include "t6050-atc0-enable.dtsi"
 
 /* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
 &pinctrl_aop {

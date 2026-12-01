@@ -210,9 +210,9 @@ fn init_queue(
 fn init_notifier(page: &FwObject, threshold: &FwObject) -> Result {
     for engine in 0..3 {
         let off = engine * 0x200;
-        // A separate uncached threshold is legal. The TA/FS service cells keep their native
-        // offsets in the uncached render page; compute's service stamp is its queue's own
-        // uncached `user_stamp` cell, because the compute page is ASC-cached.
+        // A separate uncached threshold is legal. Completion never depends on cacheable
+        // memory: the compute and render FS notifier pages are ASC-cached, and service stamps
+        // live in the queues' own uncached `user_stamp` cells.
         page.write(
             off,
             &graph::notifier_image(threshold.va + engine as u64 * 8, 1),
@@ -284,12 +284,18 @@ pub(crate) struct RenderGraph {
     pub(crate) ring: [Arc<FwObject>; 2],
     #[allow(dead_code)]
     pub(crate) qscratch: [Arc<FwObject>; 2],
-    #[allow(dead_code)]
+    /// TA and FS service stamp cells, uncached and apart from the notifier page: the firmware
+    /// stores the stamp of the newest finished draw here, and render receipts read them.
     pub(crate) user_stamp: [Arc<FwObject>; 2],
     pub(crate) fw_stamp: [Arc<FwObject>; 2],
     pub(crate) sched_ctx: Arc<FwObject>,
-    /// Whole page: TA record +0, FS +0x200, service stamps +0x620/+0x630.
+    /// Whole page: TA record +0, FS +0x200. TA work names this page's TA record, which stays
+    /// uncached.
     pub(crate) notifier: Arc<FwObject>,
+    /// Whole page with the same layout; FS work names its FS record at +0x200. ASC-cached, as
+    /// macOS 26B123 maps its notifier records (0x443): the host writes it once before the
+    /// firmware first touches it and never reads it back.
+    pub(crate) fs_notifier: Arc<FwObject>,
     pub(crate) threshold: Arc<FwObject>,
     pub(crate) job_list: [Arc<FwObject>; 2],
     pub(crate) legacy_empty: Arc<FwObject>,
@@ -299,6 +305,7 @@ struct RenderGraphSession {
     ta: QueueSession,
     fs: QueueSession,
     notifier: Arc<FwObject>,
+    fs_notifier: Arc<FwObject>,
     threshold: Arc<FwObject>,
     job_list: [Arc<FwObject>; 2],
     legacy_empty: Arc<FwObject>,
@@ -310,6 +317,7 @@ impl RenderGraphSession {
             ta: QueueSession::new(o)?,
             fs: QueueSession::new_with(o, None)?,
             notifier: alloc(o, 0x1000, Class::Fw, None, 0, false)?,
+            fs_notifier: alloc(o, 0x1000, Class::FwCached, None, 0, false)?,
             threshold: alloc(o, 24, Class::Fw, None, 0, false)?,
             job_list: [
                 alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
@@ -337,6 +345,7 @@ impl RenderGraphSession {
             fw_stamp: [ta.fw_stamp, fs.fw_stamp],
             sched_ctx,
             notifier: self.notifier,
+            fs_notifier: self.fs_notifier,
             threshold: self.threshold,
             job_list: self.job_list,
             legacy_empty: self.legacy_empty,
@@ -352,6 +361,7 @@ impl RenderGraph {
     }
     fn init(&self, abi: FwAbi) -> Result {
         init_notifier(&self.notifier, &self.threshold)?;
+        init_notifier(&self.fs_notifier, &self.threshold)?;
         for e in 0..2 {
             self.job_list[e].w64(job_list::SELF, self.job_list[e].va)?;
             init_queue(

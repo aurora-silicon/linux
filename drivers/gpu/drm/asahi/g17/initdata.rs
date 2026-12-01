@@ -484,7 +484,7 @@ impl InitData {
 
     /// The statistics record tags the family's firmware emits.
     pub(super) fn statistics_types(&self) -> u64 {
-        if self.m5 {
+        if self.m5 || self.v26b123 {
             super::fw::m5::STATISTICS_TYPES
         } else {
             u64::from(super::fw::channels::STATISTICS_TYPES)

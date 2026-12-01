@@ -234,7 +234,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
                                    'wowl-s2idle-only', 'restore-pm', 'resume-join',
-                                   'down-error-fence'), out()),
+                                   'down-error-fence', 'd0-quiesce', 'd0-restore-irq',
+                                   'd0-kick'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -409,7 +410,9 @@ ASAHI_TESTS = {
                                    'hold-m5-outer-compute-host',
                                    'same-qid-emits-barrier',
                                    'lock-has-published-epoch',
-                                   'lock-same-vm'), []),
+                                   'lock-same-vm',
+                                   'drop-coalesced-error',
+                                   'skip-coalesced-error-check'), []),
     'g17-m5-sibling-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-object-ids', 'primary-before-sibling',
                                    'exit-ack-stops-first', 'direct-allows-multi-barrier',

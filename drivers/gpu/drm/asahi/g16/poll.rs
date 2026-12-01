@@ -33,7 +33,7 @@ use kernel::{
 
 use super::channel::Channel;
 use super::engine::{complete, now_ns, rmb, Flight, Lap};
-use super::fw::graph::{manager, notifier, notifier_page, qstate};
+use super::fw::graph::{manager, qstate};
 use super::job::{self, Completions, Job};
 use super::recovery::logic::{Retirement, ABORT_GRACE_NS};
 use super::regs::EngineState;
@@ -921,7 +921,7 @@ impl Firmware {
             }
         }
         if let Some(f) = oldest_render {
-            if let Ok(obs) = self.graph.render.notifier.r32(notifier_page::FS_STAMP) {
+            if let Ok(obs) = self.graph.render.user_stamp[1].r32(0) {
                 let reached = if render_behind {
                     stamp_reached(obs, f.fs_target, self.engine.fs_target)
                 } else {
@@ -1367,22 +1367,22 @@ impl Firmware {
             // Render `fw_stamp[1]` (FS) is ASC-cached (`FwCoherent`), while `fw_stamp[0]` (TA)
             // stays uncached (`Class::Shared`) so `ta_pending_passes()` observes per-pass TA
             // progress across multi-pass batches. Normal flights fail fast on the uncached TA/FS
-            // service stamps written by the notifier service after firmware descriptor and PB
-            // bookkeeping, with zero `fw_stamp` reads. Suspect post-recovery flights with a stale
-            // notifier sync and check `fw_stamp[1]` (plus uncached `fw_stamp[0]`) as independent
-            // stage-completion witnesses alongside uncached TA/FS queue receipts so a still-running
-            // suspect render never enters abort grace before both stages pass, while keeping both
-            // notifier stamps required for `Retirement::Full`.
+            // service stamps (`user_stamp`) written by the notifier service after firmware
+            // descriptor and PB bookkeeping, with zero `fw_stamp` reads. Suspect post-recovery
+            // flights with a stale service stamp sync and check `fw_stamp[1]` (plus uncached
+            // `fw_stamp[0]`) as independent stage-completion witnesses alongside uncached TA/FS
+            // queue receipts so a still-running suspect render never enters abort grace before
+            // both stages pass, while keeping both service stamps required for
+            // `Retirement::Full`. Service stamps are device-wide draw stamps, so a stamp names one
+            // flight; the notifier records are never read.
             if render_behind {
                 let e = &self.engine;
                 // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                let fs_stamp = g.notifier.r32(notifier_page::FS_STAMP)?;
-                let fs_reached = stamp_reached(fs_stamp, f.fs_target, e.fs_target);
+                let fs_reached = stamp_reached(g.user_stamp[1].r32(0)?, f.fs_target, e.fs_target);
                 if !f.recovery_suspect && !fs_reached {
                     return Ok(Retirement::Pending);
                 }
-                let ta_stamp = g.notifier.r32(notifier_page::TA_STAMP)?;
-                let ta_reached = stamp_reached(ta_stamp, f.ta_target, e.ta_target);
+                let ta_reached = stamp_reached(g.user_stamp[0].r32(0)?, f.ta_target, e.ta_target);
                 if !f.recovery_suspect && !ta_reached {
                     return Ok(Retirement::Pending);
                 }
@@ -1408,24 +1408,16 @@ impl Firmware {
                 rmb();
                 full &= fs_reached
                     && ta_reached
-                    && (fs_stamp != f.fs_target
-                        || g.notifier
-                            .r32(notifier_page::FS_RECORD + notifier::CONTEXT)?
-                            == f.job.vm.slot)
-                    && (ta_stamp != f.ta_target
-                        || g.notifier.r32(notifier::CONTEXT)? == f.job.vm.slot)
                     && f.job
                         .resources
                         .pb_flight_retired(a, f.uma_submitted, f.renders, false)?;
             } else {
                 // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                let fs_stamp = g.notifier.r32(notifier_page::FS_STAMP)?;
-                let fs_reached = fs_stamp == f.fs_target;
+                let fs_reached = g.user_stamp[1].r32(0)? == f.fs_target;
                 if !f.recovery_suspect && !fs_reached {
                     return Ok(Retirement::Pending);
                 }
-                let ta_stamp = g.notifier.r32(notifier_page::TA_STAMP)?;
-                let ta_reached = ta_stamp == f.ta_target;
+                let ta_reached = g.user_stamp[0].r32(0)? == f.ta_target;
                 if !f.recovery_suspect && !ta_reached {
                     return Ok(Retirement::Pending);
                 }
@@ -1460,10 +1452,6 @@ impl Firmware {
                 rmb();
                 full &= fs_reached
                     && ta_reached
-                    && g.notifier.r32(notifier::CONTEXT)? == f.job.vm.slot
-                    && g.notifier
-                        .r32(notifier_page::FS_RECORD + notifier::CONTEXT)?
-                        == f.job.vm.slot
                     && f.job
                         .resources
                         .pb_flight_retired(a, f.uma_submitted, f.renders, true)?;
@@ -1749,6 +1737,7 @@ impl Firmware {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
             self.power.utilization.idle(self.engine.stats.idle_from_ns);
+            self.power.note_clpc_idle(self.engine.stats.idle_from_ns);
             self.power.report_work(false);
         }
         // The next prefix on the retired flight's pipe/class starts executing about now.
@@ -1915,7 +1904,7 @@ impl Firmware {
                 e.ta_target,
             );
             next_progress[CP + 1] = pending(
-                r.notifier.r32(notifier_page::FS_STAMP).unwrap_or(0),
+                r.user_stamp[1].r32(0).unwrap_or(0),
                 fr.fs_target,
                 e.fs_target,
             );
@@ -2227,7 +2216,7 @@ impl Firmware {
                 ch.read(Channel::Ta).unwrap_or(0xdeadbeef),
                 ch.write_cell(Channel::Ta).unwrap_or(0xdeadbeef),
                 e.fs_target,
-                rd(&r.notifier, notifier_page::FS_STAMP),
+                rd(&r.user_stamp[1], 0),
                 rd(&r.qstate[1], qstate::DONE),
                 rd(&r.qstate[1], qstate::READ),
                 rd(&r.qstate[1], qstate::WRITE),
@@ -2356,6 +2345,11 @@ impl Firmware {
             self.slots.tilemap_clear_bytes_total()
         )?;
         writeln!(f, "type0: fs2c {} c2ta {}", s.fs2c0, s.c2ta0)?;
+        writeln!(
+            f,
+            "ta_prev: barriers {} ring_ordered {}",
+            s.ta_prev, s.ta_order
+        )?;
         writeln!(f, "fs_ring: dep {} order {}", s.fs_dep, s.fs_order)?;
         write!(f, "horizon:")?;
         for n in s.hz.iter() {
