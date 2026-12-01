@@ -1060,7 +1060,7 @@ static int apple_atomic_commit(struct drm_device *dev,
 
 	drm_atomic_commit_get(state);
 	if (nonblock)
-		queue_work(system_dfl_wq, &state->commit_work);
+		queue_work(system_highpri_wq, &state->commit_work);
 	else
 		apple_commit_tail(state);
 
