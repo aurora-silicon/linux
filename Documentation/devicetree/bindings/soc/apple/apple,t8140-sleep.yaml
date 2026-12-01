@@ -101,6 +101,13 @@ properties:
       The DCP and the external DCPs, which must be off before a commit, in that
       order.
 
+  apple,nco:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The NCO clock block feeding the audio clock muxes. Its channels are kept
+      running across the commit and restored on wake, so the muxes can switch
+      back to them.
+
 required:
   - compatible
   - reg
@@ -172,8 +179,9 @@ allOf:
       properties:
         reg:
           minItems: 21
-          maxItems: 21
+          maxItems: 22
         reg-names:
+          minItems: 21
           items:
             - const: ps
             - const: pwrgate
@@ -196,6 +204,7 @@ allOf:
             - const: apcie-phy
             - const: apcie-phy-ip
             - const: apcie-port0
+            - const: clk-mux
   - if:
       properties:
         compatible:
