@@ -235,6 +235,10 @@ struct vif_saved_ie {
  * @list: linked list.
  * @mgmt_tx: completion for management frame transmit.
  * @link_down: completion for the link down event a disconnect before a suspend waits for.
+ * @join_cancel_done: completion signaled when a cancelled join ends.
+ * @join_canceling: true while waiting for a cancelled join to end.
+ * @join_reset: the firmware was reset during that wait; the next connect
+ *	admits a replacement once no firmware event is still queued.
  * @mgmt_tx_status: status of last management frame sent to firmware.
  * @mgmt_tx_id:
  * @mgmt_rx_reg: registered rx mgmt frame types.
@@ -253,6 +257,9 @@ struct brcmf_cfg80211_vif {
 	struct list_head list;
 	struct completion mgmt_tx;
 	struct completion link_down;
+	struct completion join_cancel_done;
+	bool join_canceling;
+	bool join_reset;
 	unsigned long mgmt_tx_status;
 	u32 mgmt_tx_id;
 	u16 mgmt_rx_reg;
