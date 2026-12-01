@@ -152,6 +152,13 @@ impl SepData {
                 layout
             );
         }
+        // Size the held buffers to the advertised one-page-each-way layout
+        // so a future prepare/resume can register them without re-sizing.
+        // Registering and sending happen only when a hibernation image is
+        // actually prepared, in the op0/op1 writer.
+        if offer != diag::Offer::Absent && layout == HIBE_LAYOUT {
+            let _ = self.size_ool(&self.ool_hibe, (HIBE_OOL_INBOUND, HIBE_OOL_OUTBOUND));
+        }
         diag::hibe(offer);
     }
 
