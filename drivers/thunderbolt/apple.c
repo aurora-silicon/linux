@@ -190,6 +190,11 @@ struct apple_cio_hw {
 	 * before DWC3's default-priority PM notifier queues its PHY shutdown.
 	 */
 	bool phy_shared_with_dwc3;
+	/*
+	 * Release the displays behind the port before its router is put to sleep for a deep
+	 * sleep, not from the router's teardown.
+	 */
+	bool sleep_displays_first;
 	const struct apple_dpin_policy *dp;
 };
 
@@ -224,7 +229,19 @@ static const struct apple_cio_hw apple_cio_t8122_hw = {
 	.dp = &apple_dpin_m1,
 };
 
+/*
+ * T6020 deep sleep removes the CIO power domains and shares the ATC PHY with DWC3, as on
+ * T8103. Release the displays behind a connected router first, then put the router into ACIO
+ * sleep and tear it down before tasks freeze (ahead of DWC3's PM notifier), and request fresh
+ * cable state immediately on wake. Stop a started router before reboot.
+ */
 static const struct apple_cio_hw apple_cio_t6020_hw = {
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.sleep_displays_first = true,
 	.dp = &apple_dpin_m2,
 };
 
@@ -4330,14 +4347,14 @@ static int apple_cio_sleep_release_displays(struct apple_cio *acio, bool pause)
 		if (!busy)
 			break;
 		if (ktime_after(ktime_get(), deadline)) {
-			dev_err(acio->dev, "T6050 sleep: the displays behind this port are not released after %lld ms (DP IN %#x still busy, %#x asked): the port stays up and the sleep is refused\n",
+			dev_err(acio->dev, "sleep: the displays behind this port are not released after %lld ms (DP IN %#x still busy, %#x asked): the port stays up and the sleep is refused\n",
 				ktime_ms_delta(ktime_get(), start), busy, asked);
 			return -EBUSY;
 		}
 		usleep_range(1000, 2000);
 	}
 	if (asked || pause)
-		dev_info(acio->dev, "T6050 sleep: %u display request(s) behind this port ended in %lld ms, before %s (DP IN %#x)%s\n",
+		dev_info(acio->dev, "sleep: %u display request(s) behind this port ended in %lld ms, before %s (DP IN %#x)%s\n",
 			 hweight32(asked), ktime_ms_delta(ktime_get(), start),
 			 pause ? "any port's power-off" : "the router", asked,
 			 pause && acio->sleep_dp_paused ? "; new tunnels wait for the end of the sleep" : "");
@@ -4357,7 +4374,8 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio)
 	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 
-	if (apple_cio_t6050_sleep(acio) && READ_ONCE(t6050_sleep_dp_first)) {
+	if (acio->hw->sleep_displays_first ||
+	    (apple_cio_t6050_sleep(acio) && READ_ONCE(t6050_sleep_dp_first))) {
 		released = apple_cio_sleep_release_displays(acio, false);
 		if (released < 0)
 			return released;
