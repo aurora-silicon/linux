@@ -247,32 +247,10 @@ static struct {
 	u64 busy_ns;
 	bool wake_pending;
 	bool sleeping;
-	bool rails_unconfirmed;
 	struct apple_pmgr_misc *wake;
 } apple_pmgr_gpu = {
 	.lock = __SPIN_LOCK_UNLOCKED(apple_pmgr_gpu.lock),
 };
-
-static bool apple_pmgr_rails_unconfirmed(const struct apple_pmgr_misc *misc)
-{
-	if (misc->pmp_owned)
-		return false;
-	if (misc->fabric_now == U32_MAX)
-		return true;
-	return misc->devices[DEV_DCS].base && !misc->dcs_data &&
-	       misc->dcs_now == U32_MAX;
-}
-
-static void apple_pmgr_gpu_sync_rails(struct apple_pmgr_misc *misc)
-{
-	unsigned long flags;
-
-	lockdep_assert_held(&misc->lock);
-	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
-	if (!apple_pmgr_gpu.sleeping && apple_pmgr_gpu.wake == misc)
-		apple_pmgr_gpu.rails_unconfirmed = apple_pmgr_rails_unconfirmed(misc);
-	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-}
 
 static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc);
 static int apple_pmgr_raise_dcs(struct apple_pmgr_misc *misc);
@@ -931,16 +909,18 @@ static int apple_pmgr_write_fabric(struct apple_pmgr_misc *misc, u32 pstate)
 	lockdep_assert_held(&misc->lock);
 	if (misc->single_step) {
 		ret = apple_pmgr_step_to(reg, pstate, 0, &val);
-		misc->fabric_now = ret ? U32_MAX : pstate;
-		apple_pmgr_gpu_sync_rails(misc);
-		return ret;
+		if (ret) {
+			misc->fabric_now = U32_MAX;
+			return ret;
+		}
+		misc->fabric_now = pstate;
+		return 0;
 	}
 	val = readl_relaxed(reg);
 	val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
 	val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, pstate);
 	writel_relaxed(val, reg);
 	misc->fabric_now = pstate;
-	apple_pmgr_gpu_sync_rails(misc);
 	return 0;
 }
 
@@ -960,21 +940,22 @@ static int apple_pmgr_write_dcs(struct apple_pmgr_misc *misc, u32 pstate)
 	}
 	if (misc->single_step) {
 		ret = apple_pmgr_step_to(reg, pstate, misc->dcs_valid_states, &val);
-		misc->dcs_now = ret ? U32_MAX : pstate;
-		apple_pmgr_gpu_sync_rails(misc);
-		return ret;
+		if (ret) {
+			misc->dcs_now = U32_MAX;
+			return ret;
+		}
+		misc->dcs_now = pstate;
+		return 0;
 	}
 	if (misc->dcs_valid_states) {
 		apple_pmgr_dcs_command(FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, pstate), reg);
 		misc->dcs_now = pstate;
-		apple_pmgr_gpu_sync_rails(misc);
 		return 0;
 	}
 	val = readl_relaxed(reg);
 	FIELD_MODIFY(APPLE_CLKGEN_PSTATE_DESIRED, &val, pstate);
 	writel_relaxed(val, reg);
 	misc->dcs_now = pstate;
-	apple_pmgr_gpu_sync_rails(misc);
 	return 0;
 }
 
@@ -1016,10 +997,8 @@ static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc)
 		ret = readl_poll_timeout(misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-		if (!ret) {
+		if (!ret)
 			misc->fabric_now = active;
-			apple_pmgr_gpu_sync_rails(misc);
-		}
 		return ret;
 	}
 	ret = apple_pmgr_write_fabric(misc, active);
@@ -1029,10 +1008,8 @@ static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc)
 				 val, apple_pmgr_rail_confirmed(misc, val, active),
 				 10, APPLE_PMGR_RAISE_TIMEOUT_US);
 	/* Not confirmed: make the next caller try again. */
-	if (ret) {
+	if (ret)
 		misc->fabric_now = U32_MAX;
-		apple_pmgr_gpu_sync_rails(misc);
-	}
 	return ret;
 }
 
@@ -1051,10 +1028,8 @@ static int apple_pmgr_raise_dcs(struct apple_pmgr_misc *misc)
 		ret = readl_poll_timeout(misc->devices[DEV_DCS].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-		if (!ret) {
+		if (!ret)
 			misc->dcs_now = active;
-			apple_pmgr_gpu_sync_rails(misc);
-		}
 		return ret;
 	}
 	ret = apple_pmgr_write_dcs(misc, active);
@@ -1063,10 +1038,8 @@ static int apple_pmgr_raise_dcs(struct apple_pmgr_misc *misc)
 	ret = readl_poll_timeout(misc->devices[DEV_DCS].base + APPLE_CLKGEN_PSTATE,
 				 val, apple_pmgr_rail_confirmed(misc, val, active),
 				 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-	if (ret) {
+	if (ret)
 		misc->dcs_now = U32_MAX;
-		apple_pmgr_gpu_sync_rails(misc);
-	}
 	return ret;
 }
 
@@ -1181,7 +1154,6 @@ static void apple_pmgr_gpu_sleep_set(struct apple_pmgr_misc *wake, bool sleeping
 	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
 	apple_pmgr_gpu.sleeping = sleeping;
 	apple_pmgr_gpu.wake = wake;
-	apple_pmgr_gpu.rails_unconfirmed = wake ? apple_pmgr_rails_unconfirmed(wake) : false;
 	if (!wake)
 		apple_pmgr_gpu.wake_pending = false;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
@@ -1305,9 +1277,16 @@ void apple_pmgr_gpu_tracking_stop(void)
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_gpu_tracking_stop);
 
-static void apple_pmgr_gpu_acquire_locked(u64 now)
+int apple_pmgr_gpu_busy_get(void)
 {
-	lockdep_assert_held(&apple_pmgr_gpu.lock);
+	unsigned long flags;
+	u64 now = ktime_get_ns();
+
+	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
+	if (apple_pmgr_gpu.sleeping) {
+		spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+		return -EAGAIN;
+	}
 	if (apple_pmgr_gpu.busy_count++ == 0) {
 		apple_pmgr_gpu.busy_since_ns = now;
 		if (apple_pmgr_gpu.wake &&
@@ -1326,65 +1305,6 @@ static void apple_pmgr_gpu_acquire_locked(u64 now)
 					 &misc->idle_work_prompt, 0);
 		}
 	}
-}
-
-int apple_pmgr_gpu_busy_get(void)
-{
-	unsigned long flags;
-	u64 now = ktime_get_ns();
-
-	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
-	if (apple_pmgr_gpu.sleeping) {
-		spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-		return -EAGAIN;
-	}
-	if (!apple_pmgr_gpu.rails_unconfirmed) {
-		apple_pmgr_gpu_acquire_locked(now);
-		spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-		return 0;
-	}
-	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-
-	/* Slow path: confirm unconfirmed host-managed rails before admitting GPU work. */
-	guard(rwsem_read)(&apple_pmgr_inst_sem);
-	/* Pairs with the release in probe/teardown. */
-	struct apple_pmgr_misc *misc = smp_load_acquire(&apple_pmgr_misc_inst);
-	int ret;
-
-	if (!misc) {
-		spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
-		if (apple_pmgr_gpu.sleeping || apple_pmgr_gpu.rails_unconfirmed) {
-			spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-			return -EAGAIN;
-		}
-		apple_pmgr_gpu_acquire_locked(now);
-		spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-		return 0;
-	}
-
-	guard(mutex)(&misc->lock);
-	if (misc->sleeping)
-		return -EAGAIN;
-	if (apple_pmgr_rails_unconfirmed(misc)) {
-		ret = apple_pmgr_raise_fabric(misc);
-		ret = apple_pmgr_raise_dcs(misc) ?: ret;
-		if (ret)
-			return ret;
-		if (misc->tiered_scaling && !misc->pmp_owned)
-			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
-	}
-
-	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
-	if (apple_pmgr_gpu.sleeping) {
-		spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-		return -EAGAIN;
-	}
-	apple_pmgr_gpu.rails_unconfirmed = apple_pmgr_rails_unconfirmed(misc);
-	if (apple_pmgr_gpu.rails_unconfirmed) {
-		spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
-		return -EAGAIN;
-	}
-	apple_pmgr_gpu_acquire_locked(now);
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
 	return 0;
 }
@@ -1700,7 +1620,7 @@ static void apple_pmgr_tiered_eval_locked(struct apple_pmgr_misc *misc, u64 now)
 	if (!primed) {
 		if (!misc->gov.initialized || hard_override)
 			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
-		if (hard_override || apple_pmgr_rails_unconfirmed(misc))
+		if (hard_override)
 			apple_pmgr_apply_targets(misc, active_fab, active_dcs);
 		apple_pmgr_queue_work(misc, false, APPLE_PMGR_TIER_SAMPLE_MS);
 		return;
@@ -1918,15 +1838,11 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 		return 0;
 	ret = apple_pmgr_idle_stop(misc);
 	if (ret) {
-		bool need_work;
-
 		scoped_guard(mutex, &misc->lock) {
 			misc->sleeping = false;
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
-			need_work = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-				    apple_pmgr_rails_unconfirmed(misc);
 		}
-		if (need_work)
+		if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate)
 			mod_delayed_work(system_freezable_power_efficient_wq, &misc->idle_work, 0);
 		return ret;
 	}
@@ -1936,7 +1852,6 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 {
 	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
-	bool need_work;
 
 	if (!misc->devices[DEV_FABRIC].base)
 		return;
@@ -1947,10 +1862,10 @@ static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL,
 						  ktime_get_ns());
 		apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
-		need_work = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-			    apple_pmgr_rails_unconfirmed(misc);
 	}
-	if (need_work)
+	if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
+	    misc->fabric_now == U32_MAX ||
+	    (misc->devices[DEV_DCS].base && !misc->dcs_data && misc->dcs_now == U32_MAX))
 		mod_delayed_work(system_freezable_power_efficient_wq, &misc->idle_work, 0);
 }
 
@@ -2322,8 +2237,7 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 					 misc->devices[DEV_FABRIC].suspend_state);
 				WRITE_ONCE(idle_fabric_pstate, 0);
 			}
-			start_idle = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-				     apple_pmgr_rails_unconfirmed(misc);
+			start_idle = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate;
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
 		}
 		if (start_idle) {
