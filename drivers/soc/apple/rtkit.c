@@ -3591,6 +3591,13 @@ int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_ap_idle);
 
+int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us)
+{
+	return apple_rtkit_polled_state(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
+					&rtk->iop_power_state, us);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_iop_idle);
+
 int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
 				  unsigned int *us)
 {
