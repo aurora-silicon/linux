@@ -4617,7 +4617,10 @@ bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
  * Retire an accepted present whose completion was lost after a sink went away
  * while the swap watchdog was already cancelled (for example during CRTC
  * power-off). Scanout DMA references stay pinned on dcp->iomfb.dropped until
- * the pair stops and the pipe is shut down.
+ * the pair stops and the pipe is shut down. When the retired-present table is
+ * full, leave the present in flight (without recording a peer retired ID or
+ * signalling vblank) but still return true so the caller can run its follow-up
+ * settle in case a late completion arrives and clears the table.
  */
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 {
@@ -4634,7 +4637,7 @@ bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 		dcp_peer_record_retired_v27(dcp, swap_id);
 		dcp_drm_crtc_vblank(dcp->crtc);
 	}
-	return res == IOMFB_RETIRE_DONE;
+	return res != IOMFB_RETIRE_NONE;
 }
 
 /* Release a present's scanout unless it is displayed or was dropped. */
