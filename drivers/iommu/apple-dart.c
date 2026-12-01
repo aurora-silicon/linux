@@ -6610,12 +6610,15 @@ static int apple_dart_probe(struct platform_device *pdev)
 		 * pages, a 32-bit IOVA, a 36-bit PA and as many streams as its
 		 * register block describes.
 		 *
-		 * The T8110 PCIe-C DARTs of T8112 (M2) and T600x (M1 Pro/Max/
-		 * Ultra) are 32-bit IOVA spaces (vm-base 0, vm-size 4 GiB in
-		 * the ADT; the M3 and later ones start at 1 TiB + 2 MiB).  A
-		 * four-level, 42-bit table there leaves every upstream DMA
-		 * read to be Completer-Aborted without a DART fault.  Use the
-		 * three-level, 32-bit profile on those.
+		 * The T8110 PCIe-C DARTs on T8112 (M2) are 32-bit IOVA spaces
+		 * (vm-base 0, vm-size 4 GiB in the ADT; M3 and later start at
+		 * 1 TiB + 2 MiB).  A four-level, 42-bit table there leaves
+		 * every upstream DMA read to be Completer-Aborted without a
+		 * DART fault.  Use the three-level, 32-bit profile on T8112.
+		 * T600x (M1 Pro/Max/Ultra) also has 32-bit PCIe-C DARTs, but
+		 * needs its t600x-pciec.dtsi apple,dma-range updated in the
+		 * same change so the DT window does not override the MSI
+		 * doorbell clamp.
 		 */
 		if (dart->cold_gen3_pcie) {
 			dart->pgsize = SZ_16K;
@@ -6626,10 +6629,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->four_level = false;
 			dart->version = 0x300;
 		} else if (dart->hw->type == DART_T8110) {
-			bool iova32 = of_machine_is_compatible("apple,t8112") ||
-				      of_machine_is_compatible("apple,t6000") ||
-				      of_machine_is_compatible("apple,t6001") ||
-				      of_machine_is_compatible("apple,t6002");
+			bool iova32 = of_machine_is_compatible("apple,t8112");
 
 			dart->pgsize = 1 << DART_PCIEC_PAGE_SHIFT;
 			dart->supports_bypass = true;
