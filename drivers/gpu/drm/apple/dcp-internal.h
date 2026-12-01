@@ -1093,6 +1093,8 @@ struct apple_dcp {
 	bool rx_held;
 	/* hw.s2r_park: the suspend got as far as the park, which waits for the late suspend */
 	bool s2r_park_due;
+	/* hw.s2r_park, a Type-C output: its Type-C work stopped at PM_SUSPEND_PREPARE */
+	bool s2r_typec_off;
 	/* hw.s2r_park: parked for the sleep (IDLE, CPU stopped), restarted by resume */
 	bool s2r_parked;
 	/* hw.s2r_park: the park set the AP to IDLE, the restart sets it ON again */

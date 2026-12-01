@@ -10347,6 +10347,12 @@ static void dcp_platform_complete(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
+	/* The sleep failed before this device suspended (dcp_s2r_pm_notify()). */
+	if (dcp->s2r_typec_off) {
+		dcp->s2r_typec_off = false;
+		dcp_enable_typec_work(dcp);
+	}
+
 	/* The iBoot interface's display stays powered across system sleep. */
 	if (dcp_is_iboot(dcp) || READ_ONCE(dcp->sleep_cold_stopped))
 		return;
@@ -12850,6 +12856,23 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 		dcp_v27_dark_replug_owed(dcp);
 		if (dcp_ext_idle_capable(dcp))
 			dcp_ext_idle_kick(dcp);
+		/* The sleep failed before this device suspended */
+		if (dcp->s2r_typec_off) {
+			dcp->s2r_typec_off = false;
+			dcp_enable_typec_work(dcp);
+		}
+	}
+	/*
+	 * hw.s2r_park, a Type-C output: for a deep sleep its Type-C work stops before the sleep
+	 * starts, so that it does not run while the USB controllers take the Type-C PHYs down in
+	 * their own suspend, which has no set order against this device's. PM_SUSPEND_PREPARE
+	 * has no target state yet: a deep sleep is "mem" when s2idle is not the default.
+	 */
+	if (action == PM_SUSPEND_PREPARE && dcp->hw.s2r_park && dcp_is_typec_output(dcp) &&
+	    !pm_suspend_default_s2idle() && !dcp_takeover_was_aborted(dcp) &&
+	    !dcp->s2r_typec_off) {
+		dcp_disable_typec_work(dcp, false);
+		dcp->s2r_typec_off = true;
 	}
 	/*
 	 * A J714s external display processor that has crashed cannot take its sleep calls, and
@@ -12877,7 +12900,7 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev))
+	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev) && !dcp->hw.s2r_park)
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -13549,7 +13572,11 @@ static int dcp_platform_suspend(struct device *dev)
 	 * connected, and resume powers the CRTC back up through dcp_poweron()
 	 * as after DPMS off.
 	 */
-	dcp_disable_typec_work(dcp, false);
+	/* Stopped already for a deep sleep, see dcp_s2r_pm_notify() */
+	if (dcp->s2r_typec_off)
+		dcp->s2r_typec_off = false;
+	else
+		dcp_disable_typec_work(dcp, false);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	if (dcp->external_native)
 		disable_work_sync(&dcp->external_audio_work);
