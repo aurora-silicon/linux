@@ -608,6 +608,23 @@ pub(crate) trait GpuManager: Send + Sync {
     fn fw_power_off(&self);
 }
 
+/// Hibernation-restore containment, independent of GPU generation.
+///
+/// A resume from a hibernation image comes up on a fresh warm boot with the
+/// coprocessor reset, so the firmware state captured in the image is gone.
+/// Before a backend's runtime touches that dead firmware, the PM core's
+/// hibernation `.restore_noirq` gives each present GPU backend a chance to
+/// mark itself lost: a failed GPU restore then leaves the GPU unusable until
+/// reboot while the system stays alive -- never a mailbox poke, a warm
+/// restart or a page-table teardown against stale firmware state.
+///
+/// The default is a no-op, so a generation that has not opted in keeps its
+/// current behaviour. A generation opts in by overriding this hook to mark
+/// its device lost.
+pub(crate) trait HibRestoreContain {
+    fn hib_restore_contain(&self) {}
+}
+
 /// Private generic trait for functions that don't need to escape this module.
 trait GpuManagerPriv {
     /// Decrement the pending submission counter.

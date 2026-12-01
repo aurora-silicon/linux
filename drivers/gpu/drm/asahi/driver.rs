@@ -33,6 +33,7 @@ use crate::{
     hw,
     regs, //
 };
+use crate::gpu::HibRestoreContain;
 
 use kernel::macros::vtable;
 
@@ -330,11 +331,33 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     }
 }
 
+/// Hibernation restore, on the restored kernel only. The firmware captured in the image is gone
+/// (a fresh warm boot reset the ASC), so hand each present GPU backend a chance to mark itself
+/// lost before its runtime touches the dead coprocessor. Dispatch is generation-agnostic through
+/// [`gpu::HibRestoreContain`]; a generation that has not opted in no-ops. Suspend resume and a
+/// hibernating kernel's own thaw never reach here, so no gating on the sleep kind is needed.
+unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let data = unsafe { sleep_data(dev) };
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    if let Some(backend) = data.g14_v27_2.as_ref() {
+        backend.hib_restore_contain();
+    }
+    if let Some(gpu) = data.g16.as_ref() {
+        gpu.hib_restore_contain();
+    }
+    if let Some(gpu) = data.g17.as_ref() {
+        gpu.hib_restore_contain();
+    }
+    0
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
     suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(sleep_resume_noirq),
+    restore_noirq: Some(sleep_restore_noirq),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });

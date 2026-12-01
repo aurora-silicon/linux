@@ -645,6 +645,20 @@ impl super::Gpu {
     }
 }
 
+impl crate::gpu::HibRestoreContain for super::Gpu {
+    /// Mark the device lost before the runtime touches the firmware the
+    /// resuming kernel's image describes. This is a fresh warm boot and the
+    /// boot loader reset the ASC, so that firmware is gone; a failed GPU
+    /// restore then leaves the GPU unusable until reboot while the system
+    /// stays alive -- never a mailbox poke, a warm restart or a page-table
+    /// teardown against stale firmware state. Only a hibernation restore
+    /// reaches here (a suspend resume and a hibernating kernel's own thaw
+    /// do not).
+    fn hib_restore_contain(&self) {
+        self.shared.lose_device_quietly();
+    }
+}
+
 #[kernel::macros::kunit_tests(asahi_g17_sleep)]
 mod tests {
     use super::*;
