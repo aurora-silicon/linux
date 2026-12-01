@@ -62,6 +62,15 @@ Description:
 		machine, as SoC and board, for example "T6020/J414s". Fixed
 		at probe.
 
+What:		/sys/bus/platform/devices/<unit>.sep/diag/sleep_only
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	Diljit Singh <hey@djdev.me>
+Description:
+		(RO) 1 when device tree selects the firmware sleep interface
+		without key store, entropy or biometric services. Otherwise 0.
+		The value is fixed at probe.
+
 What:		/sys/bus/platform/devices/<unit>.sep/diag/boot
 Date:		October 2026
 KernelVersion:	7.1
