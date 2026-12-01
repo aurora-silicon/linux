@@ -1206,6 +1206,17 @@ static const struct apple_isp_hw apple_isp_hw_t8122 = {
 	.meta_exposure = true,
 };
 
+/* T6030 ISP MMIO windows from the ADT DART filter, rounded to 16 KiB pages. */
+static const struct isp_mmio_window apple_isp_fw_mmio_t6030[] = {
+	{ 0x309460000ULL, SZ_16K },
+	{ 0x3503c0000ULL, 0x24000 },	/* Both PMP_CTRL_SET scratch words */
+	{ 0x350704000ULL, SZ_16K },
+	{ 0x350730000ULL, SZ_16K },
+	{ 0x350c3c000ULL, SZ_16K },
+	{ 0x37442c000ULL, SZ_16K },
+	{ 0x374448000ULL, SZ_16K },
+};
+
 static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.gen = ISP_GEN_T6031,
 	.pmu_base = 0x350704000,
@@ -1223,6 +1234,9 @@ static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.bandwidth_bit = 0x0,
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
+
+	.fw_mmio = apple_isp_fw_mmio_t6030,
+	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6030),
 
 	.scl1 = true,
 	.lpdp = false,

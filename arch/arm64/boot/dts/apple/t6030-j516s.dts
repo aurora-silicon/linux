@@ -83,6 +83,24 @@
 	apple,platform-id = <16>;
 };
 
+/delete-node/ &dart_isp_companion5;
+
+&isp_dart0 {
+	reg = <0x2 0xca4a8000 0x0 0x4000>,
+	      <0x2 0xca4ac000 0x0 0x4000>;
+	reg-names = "dart", "dapf";
+	/* J516s dart-isp dapf-instance-0 in ADT record order. */
+	apple,dapf-ranges = /bits/ 64 <0x350704000 0x35070402b
+				     0x350730000 0x350733fff
+				     0x350c3c000 0x350c3c003
+				     0x37442c000 0x37442c003
+				     0x374448000 0x374448003
+				     0x309460000 0x309460003
+				     0x000000000 0x0a0000000
+				     0x3503c0000 0x3503e0000>;
+	apple,dapf-ctrl = <0x31 0x31 0x31 0x31 0x31 0x31 0x33 0x31>;
+	apple,restore-on-power-up;
+};
 
 &i2c4 {
 	sd_card_control: card-control@20 {
