@@ -2442,8 +2442,7 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 	 * after ("Invalid AP power").
 	 */
 	rtk->oslog_echo = of_machine_is_compatible("apple,t8140") ||
-			  of_machine_is_compatible("apple,t8142") ||
-			  of_machine_is_compatible("apple,t6030");
+			  of_machine_is_compatible("apple,t8142");
 	rtk->m5_saved.tracked = track_saved;
 	atomic_set(&rtk->m5_saved.jobs, 0);
 	atomic_set(&rtk->v27_jobs, 0);
