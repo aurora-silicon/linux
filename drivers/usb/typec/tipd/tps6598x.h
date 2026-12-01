@@ -500,6 +500,8 @@ struct cd321x {
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
 	bool macos_detached;
+	/* The first running update already checked for a missing partner. */
+	bool macos_boot_detach_done;
 
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
