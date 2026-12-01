@@ -8399,7 +8399,7 @@ static int dcp_t6041_parse_chain(struct device *dev, struct dcp_t6041_power *pwr
 		chain->domains[i] = reg;
 	}
 
-	if ((chain->is_main || pwr->t6040) && count > 3) {
+	if ((chain->is_main || pwr->relink_ext) && count > 3) {
 		chain->child_saved = devm_kcalloc(dev, count - 3, sizeof(*chain->child_saved),
 						  GFP_KERNEL);
 		if (!chain->child_saved)
@@ -8408,6 +8408,28 @@ static int dcp_t6041_parse_chain(struct device *dev, struct dcp_t6041_power *pwr
 
 	return 0;
 }
+
+/*
+ * Per-compatible data for apple,display-power. Another SoC only adds a table
+ * entry; the general mapping code stays generic.
+ */
+struct dcp_display_power_data {
+	/* The sleep takes the external links down and back, and restarts them. */
+	bool relink_ext;
+};
+
+static const struct dcp_display_power_data dcp_display_power_t6041 = {
+};
+
+static const struct dcp_display_power_data dcp_display_power_t6040 = {
+	.relink_ext = true,
+};
+
+static const struct of_device_id dcp_display_power_of_match[] = {
+	{ .compatible = "apple,t6040-display-power", .data = &dcp_display_power_t6040 },
+	{ .compatible = "apple,t6041-display-power", .data = &dcp_display_power_t6041 },
+	{ }
+};
 
 static int dcp_t6041_map_power(struct apple_dcp *dcp)
 {
@@ -8431,13 +8453,17 @@ static int dcp_t6041_map_power(struct apple_dcp *dcp)
 	};
 	unsigned int nchains = 0, idx = 0, main_count = 0, i, j;
 	int ret;
+	const struct of_device_id *id;
+	const struct dcp_display_power_data *pdata;
 
 	if (!np)
 		return -ENODEV;
-	if (!of_device_is_compatible(np, "apple,t6041-display-power"))
+	id = of_match_node(dcp_display_power_of_match, np);
+	if (!id)
 		return -EINVAL;
-	/* T6040's external DCPs are restarted after the wake, from their chains. */
-	pwr->t6040 = of_device_is_compatible(np, "apple,t6040-display-power");
+	/* Per-compatible data: another SoC only adds a table entry. */
+	pdata = id->data;
+	pwr->relink_ext = pdata && pdata->relink_ext;
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		void __iomem *base = dcp_t6041_map_reg(dev, np, regs[i].name,
@@ -13266,7 +13292,7 @@ bool dcp_t6040_relinks(void)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 
-	return host && host->t6041_power.t6040;
+	return host && host->t6041_power.relink_ext;
 }
 
 /* The fixed HDMI output of a T6040 external DCP, not lent to a Type-C display. */
@@ -14482,7 +14508,7 @@ static int dcp_t6041_start(bool cold)
 	dcp_t6041_words = false;
 	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
 				     dcp_t6041_start_one);
-	if (!ret && host->t6041_power.t6040)
+	if (!ret && host->t6041_power.relink_ext)
 		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
 					     dcp_t6040_ext_start_one);
 	return ret;

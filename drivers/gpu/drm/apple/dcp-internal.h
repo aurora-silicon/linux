@@ -301,8 +301,8 @@ struct dcp_t6041_power {
 	bool child_valid;
 	u32 boot_ps[3];
 	bool boot_ps_valid;
-	/* apple,t6040-display-power: the external DCPs are restarted after the wake */
-	bool t6040;
+	/* From display-power match data: the external DCPs are restarted after the wake */
+	bool relink_ext;
 };
 
 /*
