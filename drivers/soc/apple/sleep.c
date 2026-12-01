@@ -2096,7 +2096,9 @@ bool apple_sleep_smc_defer_notice(void)
 	/* Gen 1 (T8103): SEP sleeps before the SMC is told, as on macOS and t6000. */
 	if (apple_sleep->soc->smc_gen1_keys)
 		return true;
-	return READ_ONCE(sleep_j813_smc_late) && of_machine_is_compatible("apple,j813");
+	return READ_ONCE(sleep_j813_smc_late) &&
+	       (of_machine_is_compatible("apple,j813") ||
+		of_machine_is_compatible("apple,j704"));
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_defer_notice);
 
