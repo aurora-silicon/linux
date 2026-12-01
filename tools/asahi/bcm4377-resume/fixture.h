@@ -29,6 +29,19 @@
 #define HCI_UP 32
 #define HCI_RFKILLED 64
 #define HCI_POWERING_DOWN 128
+#define HCI_CMD_DRAIN_WORKQUEUE 256
+#define HCI_RESET 12
+#define HCI_CMD_TIMEOUT 2
+#define HCI_REQ_PEND 1
+#define HCI_REQ_CANCELED 2
+#define PM_POST_HIBERNATION 2
+#define PM_POST_RESTORE 6
+#define NOTIFY_DONE 0
+#define BT_DBG(...) ((void)0)
+#define atomic_read(p) (*(p))
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define wake_up_interruptible(q) ((void)(q))
 #define GFP_KERNEL 0
 #define lockdep_assert_held(p) assert(req_locked)
 #define BCM4377_BAR0_SLEEP_CONTROL 0
@@ -53,7 +66,24 @@ static void bacpy(bdaddr_t *a,const bdaddr_t *b) { *a=*b; }
 static int bacmp(const bdaddr_t *a,const bdaddr_t *b) { return memcmp(a,b,6); }
 struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
-struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
+struct sk_buff { int opcode; };
+struct hci_dev {
+	struct bcm4377_data *data;
+	unsigned int flags;
+	unsigned short acl_mtu, le_mtu;
+	void *req_workqueue, *workqueue;
+	struct work_struct power_on, cmd_sync_work, cmd_work;
+	struct delayed_work cmd_timer, ncmd_timer;
+	int req_lock, cmd_cnt, suspend_state, wake_reason, wake_addr_type;
+	bdaddr_t wake_addr;
+	int *req_skb;
+	int req_status, req_result, req_wait_q;
+	struct sk_buff *cmd_q;
+	void (*reset)(struct hci_dev *h);
+	bdaddr_t setup_addr, public_addr, bdaddr;
+};
+
+struct notifier_block { int unused; };
 struct ring { bool enabled; };
 struct pci_dev {
 	int irq, dev;
@@ -65,6 +95,7 @@ struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, thawing;
+	struct notifier_block pm_notifier;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	bool setup_retry_after_thaw;
 	struct delayed_work setup_retry_work;
@@ -116,6 +147,34 @@ static struct bcm4377_data *active;
 static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h->flags&HCI_AUTO_OFF);}
 static bool firmware_resume;
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
+
+static struct sk_buff *skb_dequeue(struct sk_buff **queue)
+{
+	struct sk_buff *skb = *queue;
+
+	*queue = NULL;
+	return skb;
+}
+
+static int hci_send_cmd_sync(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	assert(hdev->cmd_cnt == 1);
+	hdev->cmd_cnt--;
+	hdev->req_skb = &skb->opcode;
+	return 0;
+}
+
+static void cancel_delayed_work(struct delayed_work *work)
+{
+	work->work.queued = 0;
+}
+
+static void queue_delayed_work(void *queue, struct delayed_work *work, int delay)
+{
+	assert(queue == active->hdev->workqueue && work == &active->hdev->cmd_timer);
+	assert(delay == HCI_CMD_TIMEOUT);
+	work->work.queued = 1;
+}
 
 static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
 {
@@ -227,7 +286,6 @@ static int hci_dev_open_sync(struct hci_dev *h);
 int hci_reset_dev_sync(struct hci_dev *h);
 
 static void atomic_set(int *v,int n) {*v=n;}
-static void hci_cmd_sync_cancel_sync(struct hci_dev *h,int error) {}
 static int hci_skb_opcode(int *p) {return *p;}
 static bool mgmt_powering_down(struct hci_dev *h) {return h->flags&HCI_POWERING_DOWN;}
 static void hci_req_sync_lock(struct hci_dev *h) {assert(!req_locked);req_locked=true;}

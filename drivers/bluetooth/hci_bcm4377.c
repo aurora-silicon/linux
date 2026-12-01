@@ -641,6 +641,7 @@ struct bcm4377_data {
 	bool quiesced;
 	bool wake_armed;
 	bool thawing;
+	struct notifier_block pm_notifier;
 
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
@@ -1736,7 +1737,8 @@ static void bcm4377_hci_timeout(struct hci_dev *hdev)
 	unsigned long flags;
 	bool rebind = false;
 
-	if (!bcm4377_resume_recovery_supported(bcm4377))
+	if (READ_ONCE(bcm4377->thawing) ||
+	    !bcm4377_resume_recovery_supported(bcm4377))
 		return;
 
 	spin_lock_irqsave(&bcm4377->resume_lock, flags);
@@ -2905,7 +2907,7 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	/* Keep the firmware running while thawing the hibernation snapshot. */
+	/* Keep the firmware running until hibernation finishes. */
 	if (READ_ONCE(bcm4377->thawing))
 		return;
 
@@ -3026,6 +3028,25 @@ static int bcm4377_setup_dma(struct bcm4377_data *bcm4377)
 	dev_dbg(dev, "firmware DMA window %pad+%#x\n",
 		 &bcm4377->dma_window_base, bcm4377->dma_window_size);
 	return 0;
+}
+
+static int bcm4377_pm_notify(struct notifier_block *nb,
+			     unsigned long action, void *unused)
+{
+	struct bcm4377_data *bcm4377 = container_of(nb, struct bcm4377_data,
+						    pm_notifier);
+
+	if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
+		WRITE_ONCE(bcm4377->thawing, false);
+
+	return NOTIFY_DONE;
+}
+
+static void bcm4377_unregister_pm_notifier(void *data)
+{
+	struct bcm4377_data *bcm4377 = data;
+
+	unregister_pm_notifier(&bcm4377->pm_notifier);
 }
 
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -3198,8 +3219,18 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = hci_register_dev(hdev);
 	if (ret < 0)
 		return ret;
-	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
-					hdev);
+	ret = devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
+				       hdev);
+	if (ret || !IS_ENABLED(CONFIG_HIBERNATION))
+		return ret;
+
+	bcm4377->pm_notifier.notifier_call = bcm4377_pm_notify;
+	ret = register_pm_notifier(&bcm4377->pm_notifier);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(&pdev->dev,
+					bcm4377_unregister_pm_notifier, bcm4377);
 }
 
 /* Final release runs after every device resume, including reversible unwind. */
@@ -3211,7 +3242,7 @@ static void bcm4377_sleep_finish(struct device *dev)
 	bcm4377_queue_setup_retry(bcm4377);
 }
 
-static int bcm4377_thaw(struct device *dev);
+static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold);
 
 /*
  * After a sleep that took the function's power. The transport is marked for a reset, so
@@ -3279,7 +3310,7 @@ static int bcm4377_suspend(struct device *dev)
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
 			/* The PM core will not resume a device that failed suspend. */
 			bcm4377->resume_powered = false;
-			resume_ret = bcm4377_thaw(dev);
+			resume_ret = bcm4377_resume_common(dev, true, false);
 			if (resume_ret)
 				dev_err(dev, "Failed to undo Bluetooth suspend: %d\n",
 					resume_ret);
@@ -3305,7 +3336,7 @@ static int bcm4377_suspend(struct device *dev)
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
-		bcm4377_thaw(dev);
+		bcm4377_resume_common(dev, true, false);
 	return ret;
 }
 
@@ -3394,6 +3425,7 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+	bool thawing = READ_ONCE(bcm4377->thawing);
 	int ret;
 
 	ret = apple_radio_sleep_endpoint_resume(dev);
@@ -3443,8 +3475,8 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 	if (thaw) {
 		/* A timeout can outlive the command's synchronous waiter. */
 		flush_delayed_work(&bcm4377->hdev->cmd_timer);
-		WRITE_ONCE(bcm4377->thawing, false);
 		bcm4377_resume_recovery_start(bcm4377);
+		WRITE_ONCE(bcm4377->thawing, thawing);
 	}
 	bcm4377->resume_powered = false;
 	apple_radio_sleep_endpoint_resumed(dev, ret);
@@ -3471,6 +3503,14 @@ static int bcm4377_restore(struct device *dev)
 
 static int bcm4377_thaw(struct device *dev)
 {
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	/*
+	 * A queued HCI command can start a new timer after our timer flush.
+	 * Keep recovery fenced through image I/O, which follows .complete.
+	 */
+	WRITE_ONCE(bcm4377->thawing, true);
+
 	/* The platform may set the resume flag while taking the snapshot. */
 	return bcm4377_resume_common(dev, true, false);
 }

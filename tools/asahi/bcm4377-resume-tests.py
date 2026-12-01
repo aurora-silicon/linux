@@ -3,7 +3,12 @@
 """Compile retained Bluetooth resume callbacks against controlled core/PCI services."""
 import argparse, hashlib, json, os, re, resource, subprocess
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('--out',required=True);p.add_argument('--old-ref');p.add_argument('--mutation',choices=['epoch','close','producer-fence','active-fence','board']);a=p.parse_args()
+p = argparse.ArgumentParser()
+p.add_argument('--out', required=True)
+p.add_argument('--old-ref')
+p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'active-fence', 'board',
+                                      'thaw-guard'])
+a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
  m=re.search(r'^(?:static )?(?:int|void|bool) '+n+r'\([^;]*?\)\n\{',s,re.M|re.S)
@@ -13,6 +18,7 @@ def extract(s,n):
  return s[m.start():b]+'\n'
 s=(r/'drivers/bluetooth/hci_bcm4377.c').read_text();core=(r/'net/bluetooth/hci_sync.c').read_text();core_hci=(r/'net/bluetooth/hci_core.c').read_text()
 names=['bcm4377_setup_retry_allowed','bcm4377_queue_setup_retry','bcm4377_setup_retry_work','bcm4377_resume_recovery_supported','bcm4377_resume_recovery_allowed','bcm4377_resume_recovery_invalidate','bcm4377_resume_recovery_sync','bcm4377_resume_recovery_destroy','bcm4377_resume_recovery_work','bcm4377_hci_reset','bcm4377_hci_timeout','bcm4377_resume_recovery_stop','bcm4377_hci_open','bcm4377_hci_close','bcm4377_hci_setup_once','bcm4377_hci_setup','bcm4377_clamp_acl_mtu','bcm4377_hci_post_init','bcm4377_hci_unregister_dev','bcm4377_sleep_finish','bcm4377_suspend','bcm4377_read_rom_ready','bcm4377_prepare_sleep_boot','bcm4377_resume_recovery_start','bcm4377_resume_common','bcm4377_resume','bcm4377_restore','bcm4377_thaw','bcm4377_complete']
+names += ['bcm4377_pm_notify']
 bodies={n:extract(s,n) for n in names};shared=[]
 if a.old_ref:
  old=subprocess.check_output(['git','show',a.old_ref+':drivers/bluetooth/hci_bcm4377.c'],cwd=r,text=True)
@@ -24,10 +30,13 @@ mutations={
  'producer-fence':('bcm4377_resume_recovery_stop','cancel_work_sync(&bcm4377->resume_work);','',21),
  'active-fence':('bcm4377_resume_recovery_stop','flush_work(&bcm4377->hdev->cmd_sync_work);','',40),
  'board':('bcm4377_resume_recovery_supported','of_machine_is_compatible("apple,j493")','true',13),
+ 'thaw-guard': ('bcm4377_thaw', 'WRITE_ONCE(bcm4377->thawing, true);', '', 52),
 }
 if a.mutation:
  n,old,new,case=mutations[a.mutation];assert old in bodies[n];bodies[n]=bodies[n].replace(old,new,1)
-core_bodies={n:extract(core_hci,n) for n in ['hci_cmd_timeout','hci_cancel_cmd_sync','hci_suspend_dev','hci_resume_dev']}
+core_bodies = {'hci_cmd_sync_cancel_sync': extract(core, 'hci_cmd_sync_cancel_sync')}
+core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_timeout',
+                   'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev')})
 # The fixture models UP as a mask; the core uses a bit index.
 core_bodies={n:v.replace('test_bit(HCI_UP,', 'test_bit(HCI_UP_INDEX,') for n,v in core_bodies.items()}
 fixture=(r/'tools/asahi/bcm4377-resume/fixture.h').read_text()
@@ -40,8 +49,9 @@ hw_macros='\n'+''.join(m.group()+'\n' for name in sorted(set(re.findall(r'\b[A-Z
 assert 'BAR2_CONTEXT_ADDR_HI' in hw_macros,hw_macros
 rom_macros = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', s, re.M).group()
                        for name in ('BCM4377_BAR2_BOOTSTAGE', 'BCM4377_BAR2_RTI_STATUS'))
-# Suspend can unwind through thaw, or through resume on an older driver.
-resume_decls = ('static int bcm4377_thaw(struct device *dev);\n'
+# Suspend can unwind through the retained resume path.
+resume_decls = ('static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold);\n'
+                'static int bcm4377_thaw(struct device *dev);\n'
                 'static int bcm4377_resume(struct device *dev);\n')
 fixture=fixture.replace('struct bcm4377_hw *hw;', 'const struct bcm4377_hw *hw;')
 table_callbacks='''
@@ -59,7 +69,7 @@ c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-fu
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
-for n in ([mutations[a.mutation][3]] if a.mutation else [0,1,2,28] if a.old_ref else range(52)):
+for n in ([mutations[a.mutation][3]] if a.mutation else [0, 1, 2, 28] if a.old_ref else range(54)):
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
 expected=-6 if a.old_ref or a.mutation else 0

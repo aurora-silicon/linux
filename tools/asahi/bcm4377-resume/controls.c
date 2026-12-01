@@ -1,11 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-only
 static bool timeout_during_resume;
+static bool requeue_during_thaw;
 static unsigned int hci_resumes;
+
+static void queue_thaw_command(struct hci_dev *h)
+{
+	static int first_opcode = 1;
+	static struct sk_buff second = { .opcode = 2 };
+
+	/* The first waiter expired. The next command is waiting for credit. */
+	h->req_skb = &first_opcode;
+	h->req_status = HCI_REQ_PEND;
+	h->cmd_cnt = 0;
+	h->cmd_q = &second;
+	hci_cmd_work(&h->cmd_work);
+	assert(h->cmd_q == &second && !h->cmd_timer.work.queued);
+
+	hci_cmd_timeout(&h->cmd_timer.work);
+	assert(h->req_status == HCI_REQ_CANCELED && h->req_result == ETIMEDOUT);
+	assert(h->cmd_work.queued && h->cmd_cnt == 1);
+	h->req_status = 0;
+}
+
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
 	if (timeout_during_resume)
 		hci_cmd_timeout(&h->cmd_timer.work);
+	if (requeue_during_thaw)
+		queue_thaw_command(h);
 	return resume_error;
 }
 static int hci_dev_close_sync(struct hci_dev *h) {assert(req_locked);h->flags&=~HCI_UP;return bcm4377_hci_close(h);}
@@ -170,9 +193,10 @@ int main(int argc,char **argv) {
 		late_thaw_timeout = true;
 		assert(!bcm4377_suspend(&dev));
 		assert(!bcm4377_thaw(&dev));
-		assert(hci_resumes == 1 && !b.quiesced && !b.thawing && !late_thaw_timeout);
+		assert(hci_resumes == 1 && !b.quiesced && b.thawing && !late_thaw_timeout);
 		assert(!b.needs_reset && !b.irq_blocked && !b.power_lost_work.queued);
 		assert(!rom_cfg_calls && !rebind_count);
+		bcm4377_pm_notify(&b.pm_notifier, PM_POST_RESTORE, NULL);
 		recover(&b);
 		break;
 	case 51:
@@ -191,6 +215,38 @@ int main(int argc,char **argv) {
 		assert(b.setup_retry_work.work.queued && !b.setup_retry_after_thaw);
 		assert(!bcm4377_suspend(&dev));
 		assert(!b.setup_retry_work.work.queued && b.setup_retry_blocked);
+		break;
+	case 52:
+	case 53:
+		if (control == 52) {
+			hw = bcm4377_hw_variants[BCM4377];
+			h.reset = bcm4377_hci_reset;
+		}
+		requeue_during_thaw = true;
+		assert(!bcm4377_suspend(&dev));
+		assert(!bcm4377_thaw(&dev));
+		bcm4377_complete(&dev);
+		assert(h.cmd_work.queued && !h.cmd_timer.work.queued);
+
+		/* The command worker runs after .complete, during the image write. */
+		h.cmd_work.queued = 0;
+		hci_cmd_work(&h.cmd_work);
+		assert(!h.cmd_q && h.cmd_timer.work.queued);
+		h.cmd_timer.work.queued = 0;
+		hci_cmd_timeout(&h.cmd_timer.work);
+		assert(!rebind_count && !b.resume_work.queued);
+		assert(b.thawing);
+
+		if (control == 52) {
+			/* Platform poweroff reuses the suspend callback. */
+			assert(!bcm4377_suspend(&dev));
+			assert(b.thawing && b.quiesced);
+		} else {
+			/* If writing fails, the post notifier reopens recovery. */
+			bcm4377_pm_notify(&b.pm_notifier, PM_POST_HIBERNATION, NULL);
+			recover(&b);
+			assert(!b.thawing && reset_count == 1);
+		}
 		break;
  default:abort();
  }
