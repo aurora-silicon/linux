@@ -71,6 +71,29 @@
 	apple,platform-id = <16>;
 };
 
+&hpm0 {
+	apple,irq-status-update;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
 
 &i2c4 {
 	sd_card_control: card-control@20 {
