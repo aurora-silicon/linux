@@ -30,7 +30,8 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer',
                                       'drop-retained-watchdog', 'keep-ncmd-timer',
                                       'rearm-cold-watchdog', 'arm-paused-ncmd', 'translate-wire-status',
-                                      'lose-transport-errno'])
+                                      'lose-transport-errno', 'expire-thaw-command',
+                                      'expire-rollback-command'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -160,6 +161,10 @@ mutations={
                            'err = -bt_to_errno(hdev->req_result);', 154),
  'lose-transport-errno': ('hci_cmd_sync_wait', 'err = -hdev->req_result;',
                           'err = hdev->req_result;', 154),
+ 'expire-thaw-command': ('bcm4377_resume_common', 'flush_work(&bcm4377->hdev->cmd_timer.work);',
+                         'flush_delayed_work(&bcm4377->hdev->cmd_timer);', 155),
+ 'expire-rollback-command': ('bcm4377_finish_power_lost_locked', 'flush_work(&bcm4377->hdev->cmd_timer.work);',
+                             'flush_delayed_work(&bcm4377->hdev->cmd_timer);', 156),
  'drop-prepare-retry': ('bcm4377_hci_open', 'bcm4377_queue_setup_retry(bcm4377, HZ);',
                         '', (120, 121)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
@@ -265,7 +270,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(155)
+    cases = (0, 1, 2, 28) if a.old_ref else range(157)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

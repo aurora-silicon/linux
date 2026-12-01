@@ -216,7 +216,8 @@ ASAHI_TESTS = {
                                    'lose-link-security-reply', 'skip-cmd-flush', 'keep-cmd-timer',
                                    'drop-retained-watchdog', 'keep-ncmd-timer',
                                    'rearm-cold-watchdog', 'arm-paused-ncmd', 'translate-wire-status',
-                                   'lose-transport-errno'),
+                                   'lose-transport-errno', 'expire-thaw-command',
+                                   'expire-rollback-command'),
                     out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]

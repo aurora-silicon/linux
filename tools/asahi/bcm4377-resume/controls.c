@@ -475,6 +475,20 @@ static struct sk_buff inquiry = {
 	.data = &inquiry.opcode, .len = sizeof(inquiry.opcode),
 };
 
+static void submit_after_hci_resume(struct hci_dev *h)
+{
+	if (h->suspended) {
+		after_req_unlock = submit_after_hci_resume;
+		return;
+	}
+
+	/* A queued request can send as soon as HCI resume releases req_lock. */
+	h->req_status = HCI_REQ_PEND;
+	h->cmd_q = &inquiry;
+	hci_cmd_work(&h->cmd_work);
+	assert(h->req_skb && h->cmd_timer.work.queued && !h->cmd_cnt);
+}
+
 static void send_before_transport_close(struct hci_dev *h)
 {
 	h->cmd_q = &inquiry;
@@ -1385,6 +1399,30 @@ int main(int argc,char **argv) {
 		break;
 	case 154:
 		test_link_security_status(&h);
+		break;
+	case 155: /* Retained thaw. */
+	case 156: /* Cold poweroff rollback. */
+		h.discovery.state = DISCOVERY_STOPPED;
+		workqueues_frozen = true;
+		pci_device_locked = true;
+		if (control == 155)
+			assert(!bcm4377_ops.freeze(&dev));
+		else
+			assert(!bcm4377_ops.poweroff(&dev));
+		after_req_unlock = submit_after_hci_resume;
+		if (control == 155) {
+			assert(!bcm4377_ops.thaw(&dev));
+		} else {
+			controller_in_rom = true;
+			assert(!bcm4377_ops.restore_noirq(&dev));
+			assert(!bcm4377_ops.restore(&dev));
+		}
+		assert(inquiry_commands == 1 && !rom_commands);
+		assert(h.req_status == HCI_REQ_PEND && h.cmd_timer.work.queued && !h.cmd_cnt);
+		handle_cmd_cnt_and_timer(&h, 1);
+		hci_cmd_sync_complete(&h, 0, inquiry.opcode, NULL);
+		assert(h.req_status == HCI_REQ_DONE && !h.cmd_timer.work.queued);
+		assert(h.cmd_cnt == 1);
 		break;
  default:abort();
  }

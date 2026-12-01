@@ -3356,7 +3356,8 @@ static int bcm4377_finish_power_lost_locked(struct bcm4377_data *bcm4377)
 
 	device_lock_assert(&bcm4377->pdev->dev);
 	ret = bcm4377_recover_power_lost(bcm4377, true);
-	flush_delayed_work(&bcm4377->hdev->cmd_timer);
+	/* Join a running timeout without expiring a newly submitted command. */
+	flush_work(&bcm4377->hdev->cmd_timer.work);
 	bcm4377_resume_recovery_start(bcm4377);
 	return ret;
 }
@@ -3605,8 +3606,8 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 
 	ret = hci_resume_dev(bcm4377->hdev);
 	if (thaw) {
-		/* A timeout can outlive the command's synchronous waiter. */
-		flush_delayed_work(&bcm4377->hdev->cmd_timer);
+		/* Resume can release a new sender before this callback returns. */
+		flush_work(&bcm4377->hdev->cmd_timer.work);
 		bcm4377_resume_recovery_start(bcm4377);
 	}
 	bcm4377->resume_powered = false;
