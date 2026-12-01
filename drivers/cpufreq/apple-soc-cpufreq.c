@@ -360,9 +360,16 @@ static const struct apple_soc_cpufreq_info soc_t8140_info = {
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
 
-/* T8142 command-state readback; firmware retains CLPC/PMP ownership. */
+/*
+ * T8142 command-state readback; firmware retains CLPC/PMP ownership.
+ * Fast-switch requests are verified asynchronously by timer, as on T8140 and
+ * T6050, so schedutil can switch without per-cluster sugov threads while
+ * ->target_index() paths keep synchronous verification.
+ */
 static const struct apple_soc_cpufreq_info soc_t8142_info = {
 	.verify_transition = true,
+	.lazy_verify = true,
+	.transition_timeout_us = 2000,
 	.min_pstate = 1,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,

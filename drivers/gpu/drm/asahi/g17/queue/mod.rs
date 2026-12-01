@@ -536,10 +536,10 @@ impl<B: Backend> Queue<B> {
         guards
             .push_within_capacity(parse_guard)
             .map_err(|_| ENOMEM)?;
-        while guards.len() < pending.len() {
-            guards
-                .push_within_capacity(self.context.vm().retain_job()?)
-                .map_err(|_| ENOMEM)?;
+        if pending.len() > 1 {
+            self.context
+                .vm()
+                .retain_jobs(pending.len() - 1, guards)?;
         }
         Ok(())
     }
@@ -612,9 +612,6 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let has_render = pending
                 .iter()
                 .any(|(command, _, _)| matches!(command, Validated::Render { .. }));
-            if has_render {
-                self.context.note_render();
-            }
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(pending.iter().map(|(cmd, _, _)| cmd.long_job())) {
                 for (command, _, _) in pending.iter_mut() {
@@ -668,6 +665,9 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     chunk_len += 1;
                     prev_has_outputs = destinations.has_outputs();
                 }
+                if has_render {
+                    self.context.note_render();
+                }
                 outputs.publish_with_status(
                     self.context.status().clone(),
                     chunks,
@@ -682,7 +682,14 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                         if *visible_completion || !visible_required)
                     && !pending[0].2.has_outputs()
                     && !self.has_pending_publication(&pending[0].1);
-                outputs.publish(self.context.clone(), firmware_source, compute_only)?
+                let work = Arc::new(
+                    WorkStateLease::deferred(self.context.clone())?,
+                    GFP_KERNEL,
+                )?;
+                if has_render {
+                    self.context.note_render();
+                }
+                outputs.publish(work, firmware_source, compute_only)?
             };
             let output_fence = aggregate.fence();
             super::trace::submit(
@@ -722,6 +729,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 self.backend.fail_vm(error);
             }
         }
+        outputs.set_result(result);
         let output_fence = outputs.output_fence();
         super::trace::submit(
             2,
@@ -732,7 +740,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             result.as_ref().err().map_or(0, |error| error.to_errno()),
             output_fence.as_ref(),
         );
-        outputs.finish(result)
+        result
     }
 }
 

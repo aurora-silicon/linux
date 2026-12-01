@@ -1387,6 +1387,22 @@ static void cft_test_lazy_policy_limits_and_handoff(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000U);
 }
 
+static void cft_test_t8142_lazy_fast_switch(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8142_info, 1);
+	unsigned int freq;
+
+	KUNIT_EXPECT_TRUE(test, soc_t8142_info.verify_transition);
+	KUNIT_EXPECT_TRUE(test, soc_t8142_info.lazy_verify);
+	KUNIT_EXPECT_EQ(test, soc_t8142_info.transition_timeout_us, 2000U);
+
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 15U);
+}
+
 /*
  * Idle parking
  *
@@ -2214,6 +2230,7 @@ static void cft_test_park_debugfs(struct kunit *test)
 
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
+	KUNIT_CASE(cft_test_t8142_lazy_fast_switch),
 	KUNIT_CASE_PARAM(cft_test_layout, cft_layout_gen_params),
 	KUNIT_CASE(cft_test_layout_invariants),
 	KUNIT_CASE_PARAM(cft_test_write, cft_write_gen_params),

@@ -97,6 +97,8 @@
 
 	m2_event_log_handler: event-log@23b700000 {
 		compatible = "apple,t8112-event-log", "apple,soc-event-log";
+		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
+		apple,wake-latched-sources = <2>;
 		reg = <0x2 0x3b700000 0x0 0xcc000>,
 			<0x2 0x3d280000 0x0 0x7c000>,
 			<0x2 0x3b000000 0x0 0x70000>,

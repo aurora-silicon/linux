@@ -197,6 +197,7 @@ const CHIP: v25g83::Chip = v25g83::Chip {
     power_config_words: POWER_CONFIG_WORDS,
     perf_a_replicate_lanes: false,
     cs_perf_table: true,
+    v26b123: Some(&t6041::CHIP_26B123),
 };
 
 /// What differs from the M4 Pro's power configuration besides the power limit and leakage.
