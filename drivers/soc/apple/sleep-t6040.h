@@ -2159,10 +2159,6 @@ static int t6040_sleep_map_regs(struct apple_sleep *c)
 
 	s->mbox = c->mbox;
 	c->ps = s->soc_east;
-	/* The PMGR block whose power controllers the engine reset looks up. */
-	widx = of_property_match_string(dev->of_node, "reg-names", "soc-east");
-	if (widx < 0 || of_address_to_resource(dev->of_node, widx, &c->ps_window))
-		memset(&c->ps_window, 0, sizeof(c->ps_window));
 	c->wdt = s->wdt;
 	c->cpu_start = s->cpu_start;
 	c->commit = s->mastermini + MASTERMINI_S2R_TIMER;
@@ -2430,6 +2426,7 @@ static const struct apple_sleep_ops t6040_sleep_ops = {
 };
 
 static const struct apple_sleep_soc t6040_sleep_soc = {
+	.ps_reg_name = "soc-east",
 	.ps = {
 		.ans = PS_ANS,
 		.apcie_gp = PS_APCIE_GP,

@@ -818,6 +818,12 @@ struct apple_sleep_soc {
 	struct apple_sleep_words quiesce;
 	/* Blocks the SoC doesn't have, by reg-name, NULL-terminated: left unmapped. */
 	const char *const *regs_absent;
+	/*
+	 * DT reg-names of the PMGR block whose power-controller nodes the engine reset
+	 * looks up. NULL means "ps". A SoC that maps that block under another name sets
+	 * this; another SoC only adds the name to its data.
+	 */
+	const char *ps_reg_name;
 	/* The sleep's SPMI bus has gen 4's queue layout (T8142). */
 	bool spmi_gen4;
 	/*
@@ -887,12 +893,6 @@ struct apple_sleep {
 	bool usb_down_ran;
 	/* The PMGR block "ps" maps, for the power controllers' nodes. */
 	struct resource ps_res;
-	/*
-	 * The same block where a SoC's own map_regs maps it under another name: only the
-	 * engine reset looks its power controllers up there, apple_sleep_domain_set() and its
-	 * driver-down words keep to ps_res.
-	 */
-	struct resource ps_window;
 	/* Its words a driver took down with apple_sleep_domain_set() and hasn't raised. */
 	unsigned long *driver_down;
 	void __iomem *clk_mux;
@@ -3139,10 +3139,11 @@ static int sleep_engine_reset_wait(struct apple_sleep *s, u32 offset, u32 actual
 					 10, PS_OFF_TIMEOUT_US);
 }
 
-/* A domain of the PMGR block mapped here as "ps", and its offset in it. */
+/* A domain of the PMGR block mapped here as "ps" (or soc->ps_reg_name), and its offset in it. */
 static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *offset)
 {
-	int idx = of_property_match_string(s->dev->of_node, "reg-names", "ps");
+	const char *name = s->soc->ps_reg_name ? s->soc->ps_reg_name : "ps";
+	int idx = of_property_match_string(s->dev->of_node, "reg-names", name);
 	struct device_node *parent = of_get_parent(pd);
 	struct resource ps, res;
 	bool ours;
@@ -3150,11 +3151,6 @@ static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *
 	ours = idx >= 0 && parent && !of_address_to_resource(s->dev->of_node, idx, &ps) &&
 	       !of_address_to_resource(parent, 0, &res) && res.start == ps.start &&
 	       !of_property_read_u32(pd, "reg", offset);
-	if (!ours && parent && resource_size(&s->ps_window))
-		ours = !of_address_to_resource(parent, 0, &res) &&
-		       res.start == s->ps_window.start &&
-		       !of_property_read_u32(pd, "reg", offset) && !(*offset % 4) &&
-		       *offset + 4 <= resource_size(&s->ps_window);
 	of_node_put(parent);
 
 	return ours;
