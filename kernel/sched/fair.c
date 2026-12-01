@@ -6353,6 +6353,8 @@ static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
 	    task_fits_cpu(p, cpu)) {
 
 		rq->misfit_task_load = 0;
+		if (p)
+			p->misfit_runtime = p->se.sum_exec_runtime;
 		return;
 	}
 
@@ -8219,6 +8221,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	unsigned long weight;
 	bool curr;
 
+	if (flags & ENQUEUE_WAKEUP)
+		p->misfit_runtime = se->sum_exec_runtime;
+
 	if (task_is_throttled(p) && enqueue_throttled_task(p))
 		return;
 
@@ -8409,6 +8414,15 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	return true;
 }
 
+/* Account the run time since @p last slept, as it goes to sleep again. */
+static inline void update_burst_avg(struct task_struct *p)
+{
+	u64 burst = p->se.sum_exec_runtime - p->se.prev_sleep_sum_runtime;
+
+	p->se.prev_sleep_sum_runtime = p->se.sum_exec_runtime;
+	update_avg(&p->se.burst_avg, burst);
+}
+
 /*
  * The dequeue_task method is called before nr_running is
  * decreased. We remove the task from the rbtree and
@@ -8416,16 +8430,29 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
  */
 static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 {
+	bool sleep = (flags & (DEQUEUE_SLEEP | DEQUEUE_DELAYED)) == DEQUEUE_SLEEP;
+
 	if (task_is_throttled(p)) {
 		dequeue_throttled_task(p, flags);
+		if (sleep)
+			update_burst_avg(p);
 		return true;
 	}
 
 	if (!p->se.sched_delayed)
 		util_est_dequeue(&rq->cfs, p);
 
-	if (!__dequeue_task(rq, p, flags))
+	/*
+	 * After the dequeue, which updated sum_exec_runtime. Without
+	 * DEQUEUE_DELAYED, @p is the task going to sleep and stays valid.
+	 */
+	if (!__dequeue_task(rq, p, flags)) {
+		if (sleep)
+			update_burst_avg(p);
 		return false;
+	}
+	if (sleep)
+		update_burst_avg(p);
 
 	/*
 	 * Must not reference @p after __dequeue_task(DEQUEUE_DELAYED).
@@ -9912,6 +9939,100 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
 }
 
 /*
+ * Wake @p on @cpu, the waking CPU, rather than on an idle CPU, when @p and the
+ * waker both run only briefly between sleeps and the waker is alone on @cpu.
+ *
+ * Such a pair takes turns: one wakes the other and soon sleeps, as in a pipe
+ * or futex ping-pong, or a thread waking the thread that joins it. On an idle
+ * CPU every turn costs an IPI and the wake-up of a sleeping core, several
+ * microseconds on Apple cores, whose WFI lets the hardware power them down,
+ * and each CPU stays so lightly loaded that schedutil keeps the cluster at a
+ * low clock. On the waking CPU the wakee runs as soon as the waker sleeps,
+ * and the pair keeps one CPU busy at a high clock.
+ *
+ * Only brief runs qualify, so a task that keeps running after a wake-up does
+ * not hold up its wakee for longer than that; and only a waker alone on its
+ * CPU, so at most one wakee is stacked on it. Tasks that wake many others are
+ * spread by wake_wide() before this is considered.
+ */
+static bool wake_short_local(struct task_struct *p, int cpu)
+{
+	u64 limit = sysctl_sched_migration_cost / 8;
+	struct task_struct *waker = current;
+	struct rq *rq = cpu_rq(cpu);
+	struct rq_flags rf;
+	bool brief = false;
+
+	if (!in_task() || waker->sched_class != &fair_sched_class)
+		return false;
+	if (p->se.burst_avg > limit || waker->se.burst_avg > limit)
+		return false;
+	if (sched_asym_cpucap_active() && !task_fits_cpu(p, cpu))
+		return false;
+
+	/*
+	 * The wakeup path has IRQs disabled and holds p->pi_lock. Skip this
+	 * heuristic if the local rq lock is already held or contended.
+	 */
+	if (!raw_spin_rq_trylock(rq))
+		return false;
+	rq_pin_lock(rq, &rf);
+
+	if (rq->nr_running - cfs_h_nr_delayed(rq) == 1 &&
+	    task_current_donor(rq, waker) &&
+	    sched_cpu_cookie_match(rq, p)) {
+		u64 burst = waker->se.sum_exec_runtime - waker->se.prev_sleep_sum_runtime;
+		s64 delta;
+
+		update_rq_clock(rq);
+		delta = rq_clock_task(rq) - waker->se.exec_start;
+		if (delta > 0)
+			burst += delta;
+		brief = burst <= limit;
+	}
+	rq_unlock(rq, &rf);
+
+	return brief;
+}
+
+/*
+ * Returns an idle CPU sharing the last-level cache with @cpu, the CPU creating
+ * the thread @p, or -1.
+ *
+ * Fork balancing otherwise starts @p in the idlest group of the widest domain,
+ * which on a system of several clusters is usually another cluster: the
+ * thread then starts on a core of a cold, often clocked-down cluster, misses
+ * in a cache that does not hold its parent's data, and the wake-ups between
+ * it and its parent cross clusters. A thread that runs for long is spread by
+ * load balancing anyway; most short-lived threads are done before then.
+ *
+ * A new process gets the same start: most new processes exec at once, and
+ * exec balancing still places the program they run in the idlest group;
+ * until then the child shares its parent's pages and cache.
+ */
+static int fork_local_idle_cpu(struct sched_domain *sd,
+			       struct task_struct *p, int cpu)
+{
+	struct sched_domain *llc_sd = rcu_dereference_all(per_cpu(sd_llc, cpu));
+	int i;
+
+	if (!llc_sd || !(llc_sd->flags & SD_BALANCE_FORK))
+		return -1;
+	for_each_cpu(i, sched_domain_span(llc_sd)) {
+		if (i == cpu || !cpumask_test_cpu(i, sched_domain_span(sd)) ||
+		    !cpumask_test_cpu(i, p->cpus_ptr))
+			continue;
+		if (!sched_core_cookie_match(cpu_rq(i), p))
+			continue;
+		if (sched_asym_cpucap_active() && !task_fits_cpu(p, i))
+			continue;
+		if (choose_idle_cpu(i, p))
+			return i;
+	}
+	return -1;
+}
+
+/*
  * select_task_rq_fair: Select target runqueue for the waking task in domains
  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
  * SD_BALANCE_FORK, or SD_BALANCE_EXEC.
@@ -9951,6 +10072,11 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 		}
 
 		want_affine = !wake_wide(p) && cpumask_test_cpu(cpu, p->cpus_ptr);
+
+		/* Preserve a placement selected by EAS above. */
+		if (sched_feat(WAKE_SHORT_LOCAL) && want_affine &&
+		    wake_short_local(p, cpu))
+			return cpu;
 	}
 
 	for_each_domain(cpu, tmp) {
@@ -9979,8 +10105,15 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	}
 
 	/* Slow path */
-	if (unlikely(sd))
+	if (unlikely(sd)) {
+		if (sched_feat(FORK_LOCAL) && (wake_flags & WF_FORK) && p->mm) {
+			int i = fork_local_idle_cpu(sd, p, cpu);
+
+			if (i >= 0)
+				return i;
+		}
 		return sched_balance_find_dst_cpu(sd, p, cpu, prev_cpu, sd_flag);
+	}
 
 	/* Fast path */
 	if (wake_flags & WF_TTWU)
@@ -9997,6 +10130,8 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
 {
 	struct sched_entity *se = &p->se;
+
+	p->misfit_runtime = se->sum_exec_runtime;
 
 	if (!task_on_rq_migrating(p)) {
 		remove_entity_load_avg(se);
@@ -15026,6 +15161,144 @@ static __latent_entropy void sched_balance_softirq(void)
 }
 
 /*
+ * Misfit rotation.
+ *
+ * Load balancing moves a misfit task to a bigger CPU only when a bigger CPU
+ * has spare capacity. When every bigger CPU runs one task of its own, the
+ * misfit task stays on its small CPU for as long as those tasks run, so
+ * equal tasks make unequal progress. Work split evenly across all CPUs then
+ * ends with a tail in which the tasks that started on small CPUs finish
+ * alone on big ones.
+ *
+ * Once a task has executed as a misfit for a few base slices, swap it with
+ * the task on a busy bigger CPU. Bigger CPUs are taken round robin, so each
+ * task on them takes its turn on a smaller CPU: the big CPUs are time
+ * shared, as one runqueue would share them. It only applies when every
+ * allowed bigger CPU runs exactly one fair task (an idle one pulls the
+ * misfit task through load balancing instead), and it never moves down a
+ * task with a higher weight or a higher uclamp_min than the misfit task.
+ */
+/* Serialize destination selection through completion of the swap. */
+static DEFINE_MUTEX(misfit_rotate_mutex);
+static int misfit_rotate_last_cpu;
+
+static bool misfit_rotate_candidate(struct task_struct *p)
+{
+	return p && p->sched_class == &fair_sched_class &&
+	       !(p->flags & (PF_EXITING | PF_KTHREAD)) &&
+	       p->nr_cpus_allowed > 1;
+}
+
+static void misfit_rotate_work(struct work_struct *work)
+{
+	struct rq *src_rq = container_of(work, struct rq, misfit_rotate_work);
+	int src_cpu = cpu_of(src_rq), dst_cpu = -1, cpu, start;
+	unsigned long src_cap = arch_scale_cpu_capacity(src_cpu);
+	struct task_struct *p, *t = NULL;
+	bool idle = false;
+	int ret = -EINVAL;
+
+	p = xchg(&src_rq->misfit_rotate_p, NULL);
+	if (!p)
+		return;
+
+	mutex_lock(&misfit_rotate_mutex);
+
+	if (!sched_feat(MISFIT_ROTATE)) {
+		ret = -ECANCELED;
+		goto out;
+	}
+
+	/* The task may have moved, slept or shrunk since the tick. */
+	if (task_cpu(p) != src_cpu || !task_on_rq_queued(p) ||
+	    !misfit_rotate_candidate(p) || task_fits_cpu(p, src_cpu))
+		goto out;
+
+	rcu_read_lock();
+	start = misfit_rotate_last_cpu;
+	for_each_cpu_wrap(cpu, p->cpus_ptr, start + 1) {
+		struct rq *rq = cpu_rq(cpu);
+		struct task_struct *c;
+
+		if (arch_scale_cpu_capacity(cpu) <= src_cap || !cpu_active(cpu))
+			continue;
+
+		if (!READ_ONCE(rq->nr_running)) {
+			idle = true;
+			break;
+		}
+
+		if (t || READ_ONCE(rq->nr_running) != 1)
+			continue;
+
+		c = rcu_dereference_all(rq->curr);
+		/*
+		 * Balancing may have pulled p here since the check above;
+		 * migrate_swap(p, p) takes p->pi_lock twice in the stopper.
+		 */
+		if (c == p || !misfit_rotate_candidate(c) ||
+		    !cpumask_test_cpu(src_cpu, c->cpus_ptr))
+			continue;
+
+		if (c->se.load.weight > p->se.load.weight ||
+		    uclamp_eff_value(c, UCLAMP_MIN) > uclamp_eff_value(p, UCLAMP_MIN))
+			continue;
+
+		t = c;
+		dst_cpu = cpu;
+	}
+
+	if (idle)
+		t = NULL;
+	if (t)
+		get_task_struct(t);
+	rcu_read_unlock();
+
+	ret = idle ? -EAGAIN : -EBUSY;
+	if (t) {
+		ret = migrate_swap(p, t, dst_cpu, src_cpu);
+		if (!ret)
+			misfit_rotate_last_cpu = dst_cpu;
+	}
+out:
+	trace_sched_misfit_rotate(p, t, src_cpu, dst_cpu, ret);
+	if (t)
+		put_task_struct(t);
+	mutex_unlock(&misfit_rotate_mutex);
+	put_task_struct(p);
+}
+
+/* Called from the tick on this CPU, so current is rq->curr. */
+static void misfit_rotate_trigger(struct rq *rq)
+{
+	struct task_struct *p = current;
+
+	if (!sched_feat(MISFIT_ROTATE) || !sched_asym_cpucap_active())
+		return;
+
+	if (!READ_ONCE(rq->misfit_task_load) ||
+	    READ_ONCE(rq->nr_running) != 1 || !misfit_rotate_candidate(p))
+		return;
+
+	/* Preemption must not restart a CPU-bound task's misfit interval. */
+	if (p->se.sum_exec_runtime - p->misfit_runtime <
+	    4ULL * sysctl_sched_base_slice)
+		return;
+
+	if (READ_ONCE(rq->misfit_rotate_p))
+		return;
+
+	get_task_struct(p);
+	if (cmpxchg(&rq->misfit_rotate_p, NULL, p)) {
+		put_task_struct(p);
+		return;
+	}
+	p->misfit_runtime = p->se.sum_exec_runtime;
+	trace_sched_misfit_rotate(p, NULL, cpu_of(rq), -1, -EINPROGRESS);
+	queue_work_on(cpu_of(rq), system_highpri_wq, &rq->misfit_rotate_work);
+}
+
+/*
  * Trigger the SCHED_SOFTIRQ if it is time to do periodic load balancing.
  */
 void sched_balance_trigger(struct rq *rq)
@@ -15036,6 +15309,8 @@ void sched_balance_trigger(struct rq *rq)
 	 */
 	if (unlikely(on_null_domain(rq) || !cpu_active(cpu_of(rq))))
 		return;
+
+	misfit_rotate_trigger(rq);
 
 	if (time_after_eq(jiffies, rq->next_balance))
 		raise_softirq(SCHED_SOFTIRQ);
@@ -15506,6 +15781,7 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
 	WARN_ON_ONCE(p->se.sched_delayed);
 
 	attach_task_cfs_rq(p);
+	p->se.prev_sleep_sum_runtime = p->se.sum_exec_runtime;
 
 	set_task_max_allowed_capacity(p);
 
@@ -15942,6 +16218,7 @@ __init void init_sched_fair_class(void)
 		zalloc_cpumask_var_node(&per_cpu(select_rq_mask,    i), GFP_KERNEL, cpu_to_node(i));
 		zalloc_cpumask_var_node(&per_cpu(should_we_balance_tmpmask, i),
 					GFP_KERNEL, cpu_to_node(i));
+		INIT_WORK(&cpu_rq(i)->misfit_rotate_work, misfit_rotate_work);
 
 #ifdef CONFIG_CFS_BANDWIDTH
 		INIT_CSD(&cpu_rq(i)->cfsb_csd, __cfsb_csd_unthrottle, cpu_rq(i));

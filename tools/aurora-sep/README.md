@@ -53,22 +53,30 @@ for example with `systemctl edit aurora-sep.service`:
 Environment=AURORA_SEP_READY_TIMEOUT=180
 ```
 
-The driver defaults to `xart_writes=1`. It exports no module alias, so udev
+The loader does not wait when the enclave refuses the identity key-bag unlock
+that trusted keys need: the driver's `diag/trusted` then reads
+`refused <status>`, and the loader logs it and exits at once, because asking
+again gets the same answer.
+
+SEP writes are always on: xART writes and identity-keybag provisioning have
+no switch. The driver's `xart_writes` and `provision_keybag` parameters were
+removed (aurora-silicon/linux#2591), and a stale value on the kernel command
+line or in modprobe.d is ignored. Kernels from before that change still honour a
+`0`, so remove any `xart_writes=0` or `provision_keybag=0` left from an earlier
+read-only install. The driver exports no module alias, so udev
 never loads it on its own: the service above loads it, once the iBoot system
 container is reachable. Writes are accepted only when the APFS `.gl`
 extent passes the driver's narrow ownership checks: one physical extent, no snapshots or revert
 state, and a single extent reference owned by the `.gl` inode. The kernel
 resolves that extent from checksum-validated APFS metadata; unsupported layouts
-fail closed. Set `options apple_sep xart_writes=0 provision_keybag=0` in a
-modprobe configuration to retain read-only operation. `provision_keybag=1`
-is also the default: first boot creates the Linux identity needed for trusted
+fail closed. The first boot creates the Linux identity needed for trusted
 keys, and later boots recover that identity and its machine reference key.
 An existing unreadable or invalid identity is not silently replaced.
-Enabling writes has been tested on m2 with identity-keybag provisioning,
+Writes were first tested on m2 with identity-keybag provisioning,
 trusted-key seal/unseal, and reboot reload. The raw iBoot container hash did not
 change in those tests, so an actual xART write was **not** validated. Do not
 infer that all SEP or Touch ID operations work with a read-only GigaLocker.
-Read `XART-SAFETY.md` before enabling writes on another dual-boot machine.
+Read `XART-SAFETY.md` before installing on a machine that also runs macOS.
 
 For read-only structural diagnostics on Linux, run
 `sudo python3 apfs-xart-inspect.py /dev/disk/by-partlabel/iBootSystemContainer`.
@@ -102,6 +110,26 @@ and starts a match again by itself. When the kernel ends an enrolment because
 too many captures in a row were unusable (`SEP_BIO_STATUS_REJECTED`), the
 enrolment fails with that reason in fprintd's log, and fprintd reports
 `enroll-unknown-error`. Kernels from before these statuses never send them.
+
+Interface version 5 requires a resolved Unix uid, a known finger, the selected
+Linux SEP OS identity, a live identity count below three, a bound identity bag,
+and readable, writable owner/user/master Catacomb files before ENROL_START can
+schedule enclave capture. On an empty Linux lane, the driver prepares the owner
+context after libfprint validates the account; the user/master Catacombs are
+saved at the first completed enrolment. The matching aurora libfprint build
+rejects a missing passwd entry before either ioctl. A missing persistence file
+for an existing identity is an admission error; repair the binding rather than
+retrying a capture against unbound state.
+
+`sep-bio-identities` is the recovery interface for a print with no fprintd
+record. As root, run `sep-bio-identities` to list only the selected Linux OS
+identity's built-in SEP user context. Use `sep-bio-identities --delete-orphan
+UUID --keep GOOD_UUID` when another identity must remain. The kernel index may
+still hold a UUID whose fprintd record was lost, so compare the IDs carefully.
+The utility does not expose DELETE_ALL. Record the list and
+backup of any known-good print before deletion, and confirm the deleted UUID
+stays absent after a reboot. This path must be tested on the affected hardware
+before treating a deletion as a successful recovery.
 The device-specific `apple/mesa_calibration.bin` on m2 was recovered using
 the bundled [`extract-mesa-calibration.py`](extract-mesa-calibration.py), copied
 from [Gist revision `eb079a8007985d04e75182f20994f1a1c496f12e`](https://gist.github.com/DjDeveloperr/867a1961b861c570442724f48f770158/eb079a8007985d04e75182f20994f1a1c496f12e),
@@ -177,6 +205,26 @@ On Omarchy, run `omarchy-apply-lock` once after enrollment. The Quickshell
 lock screen then selects `omarchy-lock-fingerprint` automatically and accepts
 Touch ID through fprintd. Hyprlock's separate fingerprint switch is not used
 by the Quickshell lock screen.
+
+## Checking the SEP state
+
+`aurora-sep status` prints every state the driver reports, one line each
+with PASS, WARN, FAIL or INFO: the attach, the twelve endpoints by name
+(macOS lists the same twelve as `sep-endpoint,<name>` services), the
+bring-up time, the key store and identity keybag, xART, the OS identity
+(and the os_uuid pin on the MacBook Neo), the hwrng, Touch ID, the sensor,
+the fingerprint restore and matching, the xART guard, failed xART
+requests, unhandled messages, sleep, `aurora-sep-ready.service` and the
+apple_sep error and warning lines of this boot. It exits 1 if anything
+FAILed. `--summary` prints only the last line, `--quiet` hides PASS and
+INFO lines and `--json` prints the report as JSON.
+
+It only reads: it never opens `/dev/sep-bio`, since that activates Touch
+ID. Run as root and with the enclave as the current hwrng, it reads 32
+bytes from `/dev/hwrng`, which shows that the enclave still answers, also
+after a resume; `--no-live` skips that. The kernel log check needs root.
+Older kernels without some of the diag attributes are checked on what
+they have (the endpoint count instead of the names, for example).
 
 ## Packages
 
@@ -295,10 +343,15 @@ suspend instead, so pressing while authenticating loses nothing and the next
 press wakes the machine, and holding the button for 5 s powers off cleanly.
 GNOME sessions and the GDM login screen handle a short press themselves
 (`power-button-action`, `suspend` by default); the setting covers consoles
-and other desktops. It takes effect at the next boot. By hand:
+and other desktops. It takes effect at the next boot. The packages install it
+as `05-aurora-sep.conf`: logind sorts the drop-ins of `/etc` and `/usr/lib` by
+file name and the last one wins, so it only replaces logind's own default,
+and a distribution or administrator drop-in (`HandlePowerKey=ignore` where a
+compositor shows its own power menu, for example) still takes precedence. By
+hand:
 
 ```sh
-install -Dm644 logind-aurora-sep.conf /etc/systemd/logind.conf.d/aurora-sep.conf
+install -Dm644 logind-aurora-sep.conf /etc/systemd/logind.conf.d/05-aurora-sep.conf
 ```
 
 GNOME Shell 51 offers fingerprint only on the lock screen, never on the
@@ -315,21 +368,32 @@ and serves the copy to the login screen's shell alone through a GResource
 overlay. When the check is not exactly as expected, for example after a
 GNOME update, it changes nothing. The enable key above still applies.
 
-The login screen asks fprintd for the reader once, as it comes up, and the
-enclave can take most of a minute after boot. The login screen does not wait
-for it: `aurora-sep-greeter-refresh.service` runs once both are up, and when
-Touch ID came up later and nobody has logged in, it shows the login screen
-again so it offers fingerprint. With automatic login, or once someone has
-logged in, it changes nothing. Both are one switch, off by default. It needs
-`gresource` from glib2-devel. With the packages, or after installing it by
-hand, turn it on with `systemctl enable`:
+The login screen does not wait for Touch ID, which can take most of a minute
+after boot. The login screen right after boot takes the password anyway: as on
+macOS, where Touch ID is offered only after one password login since the
+restart, `require_password_after_boot = yes` holds the reader until then.
+Later login screens (after a log out) and the lock screen find the reader once
+it is up. It is one switch, off by default. It needs `gresource` from
+glib2-devel. With the packages, or after installing it by hand, turn it on
+with `systemctl enable`:
 
 ```sh
 install -Dm755 aurora-sep-greeter-fingerprint /usr/local/sbin/aurora-sep-greeter-fingerprint
-install -Dm644 aurora-sep-greeter-fingerprint.service aurora-sep-greeter-refresh.service /etc/systemd/system/
+install -Dm644 aurora-sep-greeter-fingerprint.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable aurora-sep-greeter-fingerprint.service
 ```
+Upgrading an install from before 11-29 (manual or packaged): the old
+`aurora-sep-greeter-refresh.service` is gone, and `refresh` is now a no-op that
+only logs. Remove what is left of it once:
+
+```
+sudo systemctl disable aurora-sep-greeter-refresh.service 2>/dev/null
+sudo rm -f /etc/systemd/system/aurora-sep-greeter-refresh.service \
+  /etc/systemd/system/gdm.service.wants/aurora-sep-greeter-refresh.service
+sudo systemctl daemon-reload
+```
+
 
 Disabling it and rebooting returns the login screen to GNOME's behaviour.
 

@@ -7,10 +7,10 @@
  * command FIFO. This driver intentionally implements the PIO spi-mem path
  * only; that is sufficient for SPI NOR discovery and access.
  *
- * On T8140 reads reach the whole boot NOR, but programs and erases are
- * admitted only inside its unique, aligned nvram partition. Without that
- * partition the NOR is read-only.
- *
+ * The boot NOR starts read-only. Where the device tree describes its nvram
+ * partition and the flash is a part listed here, root may opt in at runtime
+ * to bounded, verified programs and 4 KiB erases inside that partition;
+ * everything else stays read-only. On T8140 data reads reach the whole NOR.
  */
 
 #include <linux/bitfield.h>
@@ -24,9 +24,12 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
+#include <linux/unaligned.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/spi/spi-mem.h>
+#include <linux/string.h>
 
 #include "spi-apple-qspi-policy.h"
 
@@ -87,6 +90,14 @@
 #define APPLE_QSPI_MAX_DATA		4096
 #define APPLE_QSPI_MAX_HZ		40000000
 #define APPLE_QSPI_TIMEOUT_MS		1000
+#define APPLE_QSPI_AUTOSUSPEND_MS		100
+
+/* Per-SoC controller differences, from the compatible. */
+struct apple_qspi_soc {
+	/* T8140: data reads of any shape pass straight to the controller. */
+	bool multi_io_reads;
+	bool runtime_pm;
+};
 
 static DEFINE_MUTEX(apple_qspi_policy_lock);
 static bool read_only = true;
@@ -125,7 +136,7 @@ static const struct kernel_param_ops apple_qspi_read_only_ops = {
 	.get = apple_qspi_get_read_only,
 };
 module_param_cb(read_only, &apple_qspi_read_only_ops, &read_only, 0644);
-MODULE_PARM_DESC(read_only, "Default true; root runtime opt-in for bounded J613/J713 NVRAM writes");
+MODULE_PARM_DESC(read_only, "Default true; root runtime opt-in for bounded NVRAM writes in the nvram partition of a known part");
 
 static bool apple_qspi_opcode_is_read(u8 opcode)
 {
@@ -149,13 +160,24 @@ static bool apple_qspi_opcode_is_read(u8 opcode)
 }
 
 struct apple_qspi {
-	/* T8122/T8132 use the serialized, verified NVRAM policy. */
+	/* Every write-path request goes through the verified NVRAM policy. */
 	bool nvram_policy;
-	/* T8140 admits programs and erases only inside nvram. */
+	/* T8140: data reads of any shape pass straight to the controller. */
 	bool nvram_window;
+	/* The nvram partition [window_start, window_end). */
 	u64 window_start;
 	u64 window_end;
+	/* The device tree describes a usable nvram partition. */
 	bool nvram_write_candidate;
+	/*
+	 * The window checked against the flash before its first program or
+	 * erase, then latched: 0 not yet, 1 passed, a negative errno refused.
+	 */
+	int qualified;
+	const char *qualify_denial;
+	/* Once qualified: the banks of the window no block protection reaches. */
+	u64 write_start;
+	u64 write_end;
 	bool write_fault;
 	void __iomem *base;
 	void __iomem *p;
@@ -596,7 +618,7 @@ out_free:
 	return ret;
 }
 
-/* Private transfers used by the serialized J613 write policy. */
+/* Private transfers used by the serialized NVRAM write policy. */
 static int apple_qspi_read_register(struct spi_mem *mem, u8 opcode, u8 *buf, u32 len)
 {
 	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(opcode, 1),
@@ -623,12 +645,25 @@ static int apple_qspi_read_array(struct spi_mem *mem, u64 addr, u8 *buf, u32 len
 	return apple_qspi_transfer_op(mem, &op);
 }
 
-static int apple_qspi_status(struct spi_mem *mem, u8 sr[3])
+/*
+ * Winbond and GigaDevice parts have three status registers (05h, 35h, 15h),
+ * whose bits differ (see the policy header). On Macronix
+ * parts 35h is EQIO, which switches the flash to QPI mode, so only the
+ * status (05h) and configuration (15h) registers are read there.
+ */
+static int apple_qspi_status(struct spi_mem *mem, u8 mfr, u8 sr[3])
 {
-	static const u8 opcode[] = { 0x05, 0x35, 0x15 };
-	int i, ret;
+	static const u8 winbond[] = { 0x05, 0x35, 0x15 };
+	static const u8 macronix[] = { 0x05, 0x15 };
+	const u8 *opcode = winbond;
+	int i, n = ARRAY_SIZE(winbond), ret;
 
-	for (i = 0; i < 3; i++) {
+	if (mfr == APPLE_QSPI_MFR_MACRONIX) {
+		opcode = macronix;
+		n = ARRAY_SIZE(macronix);
+	}
+	sr[2] = 0;
+	for (i = 0; i < n; i++) {
 		ret = apple_qspi_read_register(mem, opcode[i], &sr[i], 1);
 		if (ret)
 			return ret;
@@ -636,9 +671,125 @@ static int apple_qspi_status(struct spi_mem *mem, u8 sr[3])
 	return 0;
 }
 
-static int apple_qspi_nvram_modify(struct spi_mem *mem, const struct spi_mem_op *op)
+static int apple_qspi_read_sfdp(struct spi_mem *mem, u32 addr, u8 *buf, u32 len)
+{
+	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(0x5a, 1),
+		SPI_MEM_OP_ADDR(3, addr, 1), SPI_MEM_OP_DUMMY(1, 1),
+		SPI_MEM_OP_DATA_IN(len, buf, 1));
+
+	return apple_qspi_transfer_op(mem, &op);
+}
+
+/*
+ * Before the first program or erase, check the window against the flash,
+ * and latch the result: the part's SFDP density must be the size the part
+ * table bounds the window with, and every bank of the window must start with
+ * a v3 NVRAM store header or be erased throughout, with at least one store.
+ * A device tree partition that is not the NVRAM, or a part of another size,
+ * admits nothing. Writes are then admitted only in the banks that the block
+ * protection found in SR1 does not reach, even in part.
+ */
+static int apple_qspi_qualify(struct spi_mem *mem, struct apple_qspi *qspi,
+			      const struct apple_qspi_part *part,
+			      const char **denial)
+{
+	unsigned long long ps, pe, ws, we;
+	u8 head[24], dword[8], sr[3];
+	u8 *buf = NULL;
+	u64 bank, at;
+	long table;
+	int state, stores = 0, ret;
+
+	if (qspi->qualified) {
+		*denial = qspi->qualify_denial;
+		return qspi->qualified < 0 ? qspi->qualified : 0;
+	}
+	ret = apple_qspi_read_sfdp(mem, 0, head, 16);
+	if (ret)
+		return ret;
+	table = apple_qspi_sfdp_basic_table(head);
+	if (table < 0) {
+		*denial = "sfdp";
+		ret = -ENODEV;
+		goto latch;
+	}
+	ret = apple_qspi_read_sfdp(mem, table, dword, sizeof(dword));
+	if (ret)
+		return ret;
+	if (apple_qspi_sfdp_size(get_unaligned_le32(&dword[4])) != part->size) {
+		*denial = "part-size";
+		ret = -ENODEV;
+		goto latch;
+	}
+	for (bank = qspi->window_start; bank < qspi->window_end;
+	     bank += APPLE_QSPI_NVRAM_BANK) {
+		ret = apple_qspi_read_array(mem, bank, head, sizeof(head));
+		if (ret)
+			goto out;
+		state = apple_qspi_nvram_bank_state(head);
+		/* Blank where a header would be is not enough: all of it. */
+		if (!state && !buf) {
+			buf = kmalloc(APPLE_QSPI_ERASE_SIZE, GFP_KERNEL);
+			if (!buf) {
+				ret = -ENOMEM;
+				goto out;
+			}
+		}
+		for (at = bank; !state && at < bank + APPLE_QSPI_NVRAM_BANK;
+		     at += APPLE_QSPI_ERASE_SIZE) {
+			ret = apple_qspi_read_array(mem, at, buf, APPLE_QSPI_ERASE_SIZE);
+			if (ret)
+				goto out;
+			if (memchr_inv(buf, 0xff, APPLE_QSPI_ERASE_SIZE))
+				state = -1;
+		}
+		if (state < 0) {
+			*denial = "window";
+			ret = -EACCES;
+			goto latch;
+		}
+		stores += state;
+	}
+	if (!stores) {
+		*denial = "window";
+		ret = -EACCES;
+		goto latch;
+	}
+	ret = apple_qspi_status(mem, part->jedec[0], sr);
+	if (ret)
+		goto out;
+	ws = qspi->window_start;
+	we = qspi->window_end;
+	if (part->bp_ok &&
+	    apple_qspi_protected_range(part->jedec[0], sr[0], part->size, &ps, &pe) &&
+	    !apple_qspi_unprotected_banks(qspi->window_start, qspi->window_end,
+					  ps, pe, &ws, &we)) {
+		*denial = "protected";
+		ret = -EACCES;
+		goto latch;
+	}
+	qspi->write_start = ws;
+	qspi->write_end = we;
+	qspi->qualified = 1;
+	dev_info(&mem->spi->dev,
+		 "nvram window [%#llx, %#llx): %d stores, writes in [%#llx, %#llx), part %02x%02x%02x\n",
+		 qspi->window_start, qspi->window_end, stores, ws, we,
+		 part->jedec[0], part->jedec[1], part->jedec[2]);
+	goto out;
+latch:
+	qspi->qualified = ret;
+	qspi->qualify_denial = *denial;
+out:
+	kfree(buf);
+	return ret;
+}
+
+static int apple_qspi_nvram_modify(struct spi_mem *mem, const struct spi_mem_op *op,
+				   const char **denial)
 {
 	struct apple_qspi *qspi = spi_controller_get_devdata(mem->spi->controller);
+	const struct apple_qspi_part *part;
+	unsigned long long ps, pe;
 	unsigned long deadline;
 	u8 id[3], before[3], after[3], sr1;
 	u8 *verify;
@@ -652,15 +803,37 @@ static int apple_qspi_nvram_modify(struct spi_mem *mem, const struct spi_mem_op 
 	ret = apple_qspi_read_register(mem, 0x9f, id, sizeof(id));
 	if (ret)
 		goto out;
-	if (id[0] != 0xef || id[1] != 0x65 || id[2] != 0x17) {
+	/* A known part, the partition within it, and checked against it. */
+	part = apple_qspi_find_part(id);
+	if (!part || qspi->window_end > part->size) {
+		*denial = part ? "part-size" : "part";
 		ret = -ENODEV;
 		goto out;
 	}
-	ret = apple_qspi_status(mem, before);
+	ret = apple_qspi_qualify(mem, qspi, part, denial);
+	if (ret)
+		goto out;
+	/* Never into a bank the protection reaches, so none is left half erased. */
+	if (op->addr.val < qspi->write_start || op->addr.val + len > qspi->write_end) {
+		*denial = "protected";
+		ret = -EACCES;
+		goto out;
+	}
+	ret = apple_qspi_status(mem, id[0], before);
 	if (ret)
 		goto out;
 	/* No unlocking. Conservatively refuse BP/CMP/WPS, BUSY/WEL or suspend. */
-	if (!apple_qspi_status_allows_write(before[0], before[1], before[2])) {
+	if (!apple_qspi_part_status_allows_write(id[0], before[0], before[1],
+						 before[2], part->bp_ok)) {
+		*denial = "status";
+		ret = -EACCES;
+		goto out;
+	}
+	/* The flash would ignore this one: refuse it rather than latch a fault. */
+	if (part->bp_ok &&
+	    apple_qspi_protected_range(id[0], before[0], part->size, &ps, &pe) &&
+	    op->addr.val < pe && op->addr.val + len > ps) {
+		*denial = "protected";
 		ret = -EACCES;
 		goto out;
 	}
@@ -713,7 +886,7 @@ static int apple_qspi_nvram_modify(struct spi_mem *mem, const struct spi_mem_op 
 	ret = apple_qspi_command(mem, 0x04);
 	if (ret)
 		goto fault;
-	ret = apple_qspi_status(mem, after);
+	ret = apple_qspi_status(mem, id[0], after);
 	if (ret)
 		goto fault;
 	if (memcmp(before, after, sizeof(before))) {
@@ -764,6 +937,16 @@ static int apple_qspi_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
 	mutex_lock(&apple_qspi_policy_lock);
 	if (op->data.dir == SPI_MEM_DATA_IN && op->data.nbytes &&
 	    apple_qspi_opcode_is_read(op->cmd.opcode)) {
+		/* 35h is EQIO, not a register read, on Macronix parts. */
+		if (op->cmd.opcode == 0x35) {
+			u8 id[3];
+
+			ret = apple_qspi_read_register(mem, 0x9f, id, sizeof(id));
+			if (!ret && id[0] == APPLE_QSPI_MFR_MACRONIX)
+				ret = -EOPNOTSUPP;
+			if (ret)
+				goto out;
+		}
 		ret = apple_qspi_transfer_op(mem, op);
 		goto out;
 	}
@@ -780,7 +963,8 @@ static int apple_qspi_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
 	}
 	if (!apple_qspi_mutation_allowed(op->cmd.opcode, op->addr.nbytes,
 					op->addr.val, op->data.nbytes,
-					op->data.dir == SPI_MEM_DATA_OUT)) {
+					op->data.dir == SPI_MEM_DATA_OUT,
+					qspi->window_start, qspi->window_end)) {
 		denial = "mutation-policy";
 		goto out;
 	}
@@ -789,9 +973,9 @@ static int apple_qspi_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
 		ret = 0;
 		goto out;
 	}
-	ret = apple_qspi_nvram_modify(mem, op);
+	ret = apple_qspi_nvram_modify(mem, op, &denial);
 out:
-	if (ret == -EACCES)
+	if (ret == -EACCES || ret == -ENODEV)
 		dev_warn_ratelimited(&mem->spi->dev,
 			"NVRAM denied: reason=%s opcode=%02x addr=%#llx addr_bytes=%u len=%u width=%u addr_width=%u dummy=%u dir=%u ro=%u candidate=%u fault=%u\n",
 			denial, op->cmd.opcode, (unsigned long long)op->addr.val,
@@ -802,39 +986,23 @@ out:
 	return ret;
 }
 
-/* T8140: data reads pass; anything else must stay inside the nvram window. */
-static int apple_qspi_window_exec_op(struct spi_mem *mem,
-				     const struct spi_mem_op *op)
-{
-	struct apple_qspi *qspi = spi_controller_get_devdata(mem->spi->controller);
-
-	if (op->data.dir == SPI_MEM_DATA_IN && op->data.nbytes)
-		return apple_qspi_transfer_op(mem, op);
-	if (!op->dummy.nbytes &&
-	    apple_qspi_window_allowed(op->cmd.opcode, op->addr.nbytes,
-				      op->addr.val, op->data.nbytes,
-				      op->data.dir == SPI_MEM_DATA_OUT,
-				      qspi->window_start, qspi->window_end))
-		return apple_qspi_transfer_op(mem, op);
-
-	dev_warn_ratelimited(&mem->spi->dev,
-		"boot NOR request denied: opcode=%02x addr=%#llx addr_bytes=%u len=%u dir=%u nvram=[%#llx, %#llx)\n",
-		op->cmd.opcode, (unsigned long long)op->addr.val,
-		op->addr.nbytes, op->data.nbytes, op->data.dir,
-		(unsigned long long)qspi->window_start,
-		(unsigned long long)qspi->window_end);
-	return -EACCES;
-}
-
 static int apple_qspi_mem_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
 {
-	struct apple_qspi *qspi = spi_controller_get_devdata(mem->spi->controller);
+	struct spi_controller *ctlr = mem->spi->controller;
+	struct apple_qspi *qspi = spi_controller_get_devdata(ctlr);
+	int ret;
 
-	if (qspi->nvram_window)
-		return apple_qspi_window_exec_op(mem, op);
-	if (!qspi->nvram_policy)
-		return apple_qspi_transfer_op(mem, op);
-	return apple_qspi_exec_op(mem, op);
+	/* T8140 keeps its multi-line data reads; spi-mem serializes them. */
+	if (!qspi->nvram_policy || (qspi->nvram_window &&
+				    op->data.dir == SPI_MEM_DATA_IN &&
+				    op->data.nbytes))
+		ret = apple_qspi_transfer_op(mem, op);
+	else
+		ret = apple_qspi_exec_op(mem, op);
+	/* spi-mem drops its runtime reference with pm_runtime_put(). */
+	if (ctlr->auto_runtime_pm)
+		pm_runtime_mark_last_busy(ctlr->dev.parent);
+	return ret;
 }
 
 static const struct spi_controller_mem_ops apple_qspi_mem_ops = {
@@ -843,66 +1011,19 @@ static const struct spi_controller_mem_ops apple_qspi_mem_ops = {
 	.exec_op = apple_qspi_mem_exec_op,
 };
 
-/* Keep write qualification tied to the board and its controller aperture. */
-static bool apple_qspi_nvram_write_board(struct device_node *node,
-					 resource_size_t base)
-{
-	if (of_device_is_compatible(node, "apple,t8122-qspi"))
-		return of_machine_is_compatible("apple,j613") &&
-			base == 0x2a1118000ULL;
-	if (of_device_is_compatible(node, "apple,t8132-qspi"))
-		return of_machine_is_compatible("apple,j713") &&
-			base == 0x3ad118000ULL;
-	return false;
-}
-
-/* Require the pinned partition and single physical chip select. */
-static bool apple_qspi_nvram_layout(struct device_node *node)
-{
-	struct device_node *flash, *parts, *part;
-	u32 reg[2], cs;
-	const char *label;
-	bool found = false;
-
-	/* OF name matching excludes the unit address (@0); reg pins CS0. */
-	flash = of_get_child_by_name(node, "flash");
-	if (!flash)
-		return false;
-	if (!of_device_is_compatible(flash, "jedec,spi-nor") ||
-	    of_property_read_u32(flash, "reg", &cs) || cs) {
-		of_node_put(flash);
-		return false;
-	}
-	parts = of_get_child_by_name(flash, "partitions");
-	of_node_put(flash);
-	if (!parts)
-		return false;
-	if (of_device_is_compatible(parts, "fixed-partitions")) {
-		for_each_available_child_of_node(parts, part) {
-			if (!of_property_read_string(part, "label", &label) &&
-			    !strcmp(label, "nvram") &&
-			    of_property_count_u32_elems(part, "reg") == 2 &&
-			    !of_property_read_u32_array(part, "reg", reg, 2) &&
-			    reg[0] == APPLE_QSPI_NVRAM_START &&
-			    reg[1] == APPLE_QSPI_NVRAM_END - APPLE_QSPI_NVRAM_START)
-				found = true;
-		}
-	}
-	of_node_put(parts);
-	return found;
-}
-
 /*
- * The one "nvram" partition of the flash on CS0, 4 KiB aligned and within
- * 32-bit addressing. Without it, no program or erase is admitted.
+ * The one "nvram" partition of the flash on CS0 that apple_qspi_window_valid()
+ * accepts: not read-only, whole NVRAM banks from a 4 KiB boundary, within
+ * three-byte addressing, since the policy only admits three-byte programs and
+ * erases. Without it, no program or erase is admitted.
  */
 static void apple_qspi_nvram_window(struct device *dev, struct apple_qspi *qspi)
 {
 	struct device_node *flash, *parts, *part;
 	const char *label;
-	u32 reg[2], cells[2], cs;
+	u32 reg[2] = { 0 }, cells[2], cs;
 	u64 start = 0, end = 0;
-	int found = 0;
+	int found = 0, reg_cells = 0, ro = 0;
 
 	flash = of_get_child_by_name(dev->of_node, "flash");
 	if (!flash)
@@ -925,24 +1046,23 @@ static void apple_qspi_nvram_window(struct device *dev, struct apple_qspi *qspi)
 			    strcmp(label, "nvram"))
 				continue;
 			found++;
-			if (of_property_count_u32_elems(part, "reg") == 2 &&
-			    !of_property_read_u32_array(part, "reg", reg, 2)) {
-				start = reg[0];
-				end = start + reg[1];
-			}
+			ro = of_property_read_bool(part, "read-only");
+			reg_cells = of_property_count_u32_elems(part, "reg");
+			if (reg_cells != 2 ||
+			    of_property_read_u32_array(part, "reg", reg, 2))
+				memset(reg, 0, sizeof(reg));
 		}
 	}
 	of_node_put(parts);
-	if (found != 1 || start >= end || end > 1ULL << 32 ||
-	    !IS_ALIGNED(start, APPLE_QSPI_ERASE_SIZE) ||
-	    !IS_ALIGNED(end, APPLE_QSPI_ERASE_SIZE))
-		start = end = 0;
+	if (apple_qspi_window_valid(found, reg_cells, ro, reg[0], reg[1])) {
+		start = reg[0];
+		end = start + reg[1];
+	}
 out:
 	qspi->window_start = start;
 	qspi->window_end = end;
 	if (start < end)
-		dev_dbg(dev, "boot NOR read-only outside nvram [%#llx, %#llx)\n",
-			start, end);
+		dev_dbg(dev, "nvram partition [%#llx, %#llx)\n", start, end);
 	else
 		dev_dbg(dev, "boot NOR read-only: no usable nvram partition\n");
 }
@@ -950,25 +1070,25 @@ out:
 static int apple_qspi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct apple_qspi_soc *soc;
 	struct spi_controller *ctlr;
 	struct apple_qspi *qspi;
 	struct resource *res;
 	u32 depths, version;
 	int irq, ret;
 
+	soc = of_device_get_match_data(dev);
+	if (!soc)
+		return -ENODEV;
+
 	ctlr = devm_spi_alloc_host(dev, sizeof(*qspi));
 	if (!ctlr)
 		return -ENOMEM;
 
 	qspi = spi_controller_get_devdata(ctlr);
-	qspi->nvram_window = of_device_is_compatible(dev->of_node, "apple,t8140-qspi");
-	if (qspi->nvram_window)
-		apple_qspi_nvram_window(dev, qspi);
-	qspi->nvram_policy = of_device_is_compatible(dev->of_node, "apple,t8122-qspi") ||
-			     of_device_is_compatible(dev->of_node, "apple,t8132-qspi");
-	if (of_device_is_compatible(dev->of_node, "apple,t8122-qspi") &&
-	    !of_machine_is_compatible("apple,j613"))
-		return -ENODEV;
+	qspi->nvram_policy = true;
+	qspi->nvram_window = soc->multi_io_reads;
+	apple_qspi_nvram_window(dev, qspi);
 	init_completion(&qspi->done);
 	spin_lock_init(&qspi->lock);
 
@@ -977,9 +1097,11 @@ static int apple_qspi_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL,
 				     "QSPIMC aperture is too small\n");
 
-	qspi->nvram_write_candidate = apple_qspi_nvram_write_board(dev->of_node,
-								   res->start) &&
-		apple_qspi_nvram_layout(dev->of_node);
+	/*
+	 * The device tree's nvram partition is the write window. Each program
+	 * or erase then checks the part and that the window lies within it.
+	 */
+	qspi->nvram_write_candidate = qspi->window_start < qspi->window_end;
 	qspi->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(qspi->base))
 		return PTR_ERR(qspi->base);
@@ -1016,17 +1138,33 @@ static int apple_qspi_probe(struct platform_device *pdev)
 	ctlr->num_chipselect = 1;
 	ctlr->max_native_cs = 1;
 	ctlr->mode_bits = SPI_CPHA | SPI_CPOL;
-	if (!qspi->nvram_policy)
+	if (qspi->nvram_window)
 		ctlr->mode_bits |= SPI_RX_DUAL | SPI_RX_QUAD |
 				   SPI_TX_DUAL | SPI_TX_QUAD;
 	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
 	ctlr->mem_ops = &apple_qspi_mem_ops;
 
 	platform_set_drvdata(pdev, ctlr);
+	/* Keep probe and SPI NOR discovery powered until registration finishes. */
+	if (soc->runtime_pm && IS_ENABLED(CONFIG_PM)) {
+		pm_runtime_get_noresume(dev);
+		ret = devm_pm_runtime_set_active_enabled(dev);
+		if (ret) {
+			pm_runtime_put_noidle(dev);
+			return ret;
+		}
+		/* Coalesce NOR read chunks and userspace NVRAM access bursts. */
+		pm_runtime_set_autosuspend_delay(dev, APPLE_QSPI_AUTOSUSPEND_MS);
+		pm_runtime_use_autosuspend(dev);
+		ctlr->auto_runtime_pm = true;
+	}
 	ret = devm_spi_register_controller(dev, ctlr);
-	if (ret)
+	if (ret) {
+		if (ctlr->auto_runtime_pm)
+			pm_runtime_put_noidle(dev);
 		return dev_err_probe(dev, ret,
 				     "failed to register SPI controller\n");
+	}
 
 	mutex_lock(&apple_qspi_policy_lock);
 	runtime_ready = true;
@@ -1035,6 +1173,8 @@ static int apple_qspi_probe(struct platform_device *pdev)
 	dev_dbg(dev, "QSPIMC version %#x, %lu Hz clock, txq=%u rxq=%u\n",
 		version, clk_get_rate(qspi->clk), qspi->tx_depth,
 		qspi->rx_depth);
+	if (ctlr->auto_runtime_pm)
+		pm_runtime_put_autosuspend(dev);
 	return 0;
 }
 
@@ -1045,15 +1185,24 @@ static int apple_qspi_match_cs0(struct device *dev, const void *unused)
 		!spi_get_chipselect(to_spi_device(dev), 0);
 }
 
+static int apple_qspi_flash_read_reg(struct spi_mem *mem, u8 opcode,
+				     u8 *buf, unsigned int len)
+{
+	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(opcode, 1),
+		SPI_MEM_OP_NO_ADDR, SPI_MEM_OP_NO_DUMMY,
+		SPI_MEM_OP_DATA_IN(len, buf, 1));
+
+	return spi_mem_exec_op(mem, &op);
+}
+
 static ssize_t flash_status_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	static const u8 opcodes[] = { 0x9f, 0x05, 0x35, 0x15 };
 	struct spi_controller *ctlr = dev_get_drvdata(dev);
 	struct spi_mem mem = { };
 	struct device *child;
 	u8 *data;
-	int i, ret;
+	int ret;
 
 	child = device_find_child(&ctlr->dev, NULL, apple_qspi_match_cs0);
 	if (!child)
@@ -1067,18 +1216,36 @@ static ssize_t flash_status_show(struct device *dev,
 
 	/* spi-mem supplies queue, bus and I/O serialization for each read.
 	 * These are sequential samples, not an atomic protection snapshot.
+	 * The JEDEC ID decides which registers exist: 35h is SR2 on Winbond
+	 * and GigaDevice parts but EQIO on Macronix ones, so it is never sent
+	 * to Macronix.
 	 */
-	for (i = 0; i < ARRAY_SIZE(opcodes); i++) {
-		struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(opcodes[i], 1),
-			SPI_MEM_OP_NO_ADDR, SPI_MEM_OP_NO_DUMMY,
-			SPI_MEM_OP_DATA_IN(i ? 1 : 3, data + (i ? i + 2 : 0), 1));
-
-		ret = spi_mem_exec_op(&mem, &op);
-		if (ret)
-			goto out_free;
+	ret = apple_qspi_flash_read_reg(&mem, 0x9f, data, 3) ?:
+	      apple_qspi_flash_read_reg(&mem, 0x05, data + 3, 1);
+	if (ret)
+		goto out_free;
+	switch (data[0]) {
+	case 0xef:
+	case APPLE_QSPI_MFR_GIGADEVICE:
+		ret = apple_qspi_flash_read_reg(&mem, 0x35, data + 4, 1) ?:
+		      apple_qspi_flash_read_reg(&mem, 0x15, data + 5, 1);
+		if (!ret)
+			ret = sysfs_emit(buf, "jedec=%02x%02x%02x sr1=%02x sr2=%02x sr3=%02x\n",
+					 data[0], data[1], data[2], data[3],
+					 data[4], data[5]);
+		break;
+	case APPLE_QSPI_MFR_MACRONIX:
+		ret = apple_qspi_flash_read_reg(&mem, 0x15, data + 4, 1);
+		if (!ret)
+			ret = sysfs_emit(buf, "jedec=%02x%02x%02x sr=%02x cr=%02x\n",
+					 data[0], data[1], data[2], data[3],
+					 data[4]);
+		break;
+	default:
+		ret = sysfs_emit(buf, "jedec=%02x%02x%02x sr1=%02x\n",
+				 data[0], data[1], data[2], data[3]);
+		break;
 	}
-	ret = sysfs_emit(buf, "jedec=%02x%02x%02x sr1=%02x sr2=%02x sr3=%02x\n",
-			 data[0], data[1], data[2], data[3], data[4], data[5]);
 out_free:
 	kfree(data);
 out_put:
@@ -1093,11 +1260,41 @@ static struct attribute *apple_qspi_attrs[] = {
 };
 ATTRIBUTE_GROUPS(apple_qspi);
 
+/* No IRQ handler may read the block while genpd has it powered off. */
+static int apple_qspi_runtime_suspend(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_qspi *qspi = spi_controller_get_devdata(ctlr);
+
+	disable_irq(qspi->irq);
+	return 0;
+}
+
+static int apple_qspi_runtime_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_qspi *qspi = spi_controller_get_devdata(ctlr);
+	int ret;
+
+	ret = apple_qspi_hw_reset(qspi);
+	if (ret)
+		return ret;
+	enable_irq(qspi->irq);
+	return 0;
+}
+
 static int apple_qspi_suspend(struct device *dev)
 {
 	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
 
-	return spi_controller_suspend(ctlr);
+	ret = spi_controller_suspend(ctlr);
+	if (ret || !ctlr->auto_runtime_pm)
+		return ret;
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		spi_controller_resume(ctlr);
+	return ret;
 }
 
 /*
@@ -1112,23 +1309,36 @@ static int apple_qspi_resume(struct device *dev)
 
 	/*
 	 * Reopen the controller even if the reset failed. Left suspended, it
-	 * would fail every transfer until reboot; a transfer that times out
-	 * resets it again instead.
+	 * would fail every queued transfer until reboot. Runtime PM still
+	 * refuses MMIO if the controller could not be brought back up.
 	 */
-	ret = apple_qspi_hw_reset(qspi);
+	if (ctlr->auto_runtime_pm)
+		ret = pm_runtime_force_resume(dev);
+	else
+		ret = apple_qspi_hw_reset(qspi);
 	if (ret)
 		dev_err(dev, "controller reset failed on resume: %d\n", ret);
 
 	return spi_controller_resume(ctlr);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_qspi_pm_ops, apple_qspi_suspend,
-				apple_qspi_resume);
+static const struct dev_pm_ops apple_qspi_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_qspi_suspend, apple_qspi_resume)
+	RUNTIME_PM_OPS(apple_qspi_runtime_suspend, apple_qspi_runtime_resume, NULL)
+};
+
+static const struct apple_qspi_soc apple_qspi_single_io = { };
+
+static const struct apple_qspi_soc apple_qspi_t8140 = {
+	.multi_io_reads = true,
+	.runtime_pm = true,
+};
 
 static const struct of_device_id apple_qspi_of_match[] = {
-	{ .compatible = "apple,t8122-qspi" },
-	{ .compatible = "apple,t8132-qspi" },
-	{ .compatible = "apple,t8140-qspi" },
+	{ .compatible = "apple,t8122-qspi", .data = &apple_qspi_single_io },
+	{ .compatible = "apple,t8132-qspi", .data = &apple_qspi_single_io },
+	{ .compatible = "apple,t6041-qspi", .data = &apple_qspi_single_io },
+	{ .compatible = "apple,t8140-qspi", .data = &apple_qspi_t8140 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_qspi_of_match);
@@ -1139,7 +1349,7 @@ static struct platform_driver apple_qspi_driver = {
 		.name = "apple-qspi",
 		.dev_groups = apple_qspi_groups,
 		.of_match_table = apple_qspi_of_match,
-		.pm = pm_sleep_ptr(&apple_qspi_pm_ops),
+		.pm = pm_ptr(&apple_qspi_pm_ops),
 	},
 };
 module_platform_driver(apple_qspi_driver);

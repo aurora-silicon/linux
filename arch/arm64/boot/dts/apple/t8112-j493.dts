@@ -115,6 +115,7 @@
 		local-mac-address = [00 00 00 00 00 00];
 		apple,antenna-sku = "XX";
 		brcm,board-type = "apple,kyushu";
+		brcm,ccode-map-trivial;
 	};
 
 	bluetooth0: bluetooth@0,1 {
@@ -221,22 +222,6 @@
 	};
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &aop_audio {
 	apple,chassis-name = "J493";
 	apple,machine-kind = "MacBook Pro";
@@ -339,3 +324,6 @@
 &pmp_report_isp_sys {
 	status = "okay";
 };
+
+
+#include "t8112-j493-peripherals.dtsi"

@@ -109,6 +109,25 @@ properties:
       Link to the SuperSpeed lanes of the Type-C connector. Absent on a fixed
       DisplayPort PHY.
 
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+    description: >
+      USB and DisplayPort lane connections to the Type-C connector, and the
+      link to the USB3 controller, in place of port. Absent on a fixed
+      DisplayPort PHY.
+
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: The SuperSpeed lanes of the Type-C connector.
+
+      port@1:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: The SuperSpeed (PIPE) link to the USB controller.
+
+    required:
+      - port@0
+
   apple,tunable-axi2af:
     $ref: "#/$defs/apple,tunable"
     description: Tunables applied to the axi2af region.
@@ -153,6 +172,16 @@ properties:
     $ref: "#/$defs/apple,tunable"
     description: USB2 host tunables, applied to the bank0 region.
 
+  apple,tunable-usb2-default:
+    $ref: "#/$defs/apple,tunable"
+    description:
+      USB2 default tunables, applied to the bank0 region before the device
+      tunables when the port runs as a USB device.
+
+  apple,tunable-usb2-device:
+    $ref: "#/$defs/apple,tunable"
+    description: USB2 device tunables, applied to the bank0 region.
+
 required:
   - compatible
   - reg
@@ -161,6 +190,10 @@ required:
   - power-domains
 
 allOf:
+  - not:
+      required:
+        - port
+        - ports
   - if:
       properties:
         reg-names:
@@ -175,6 +208,7 @@ allOf:
         orientation-switch: false
         mode-switch: false
         port: false
+        ports: false
 
 additionalProperties: false
 

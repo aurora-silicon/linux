@@ -15,6 +15,7 @@ pub(crate) struct PreparedUserMap {
     size: u64,
     offset: u64,
     single_page: bool,
+    sparse_tile: bool,
     context: context::PreparedBinding,
     _residency: Option<residency::Lease>,
     _sg_lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
@@ -37,13 +38,19 @@ pub(super) enum PreparedUserBindOp {
     Unmap(PreparedUserUnmap),
 }
 
-pub(crate) struct PreparedUserBindBatch {
+/// The prepared operations of one VM_BIND ioctl. They retain object references whose release
+/// GPUVM defers. The client's VM handle can close while they are prepared, and its teardown runs
+/// its last deferred cleanup without waiting for them, so dropping the batch releases them and
+/// then reclaims them itself, on every path.
+pub(crate) struct PreparedUserBindBatch<'a> {
+    vm: &'a Vm,
     pub(super) ops: KVec<PreparedUserBindOp>,
 }
 
-impl PreparedUserBindBatch {
-    pub(crate) fn new(capacity: usize) -> Result<Self> {
+impl<'a> PreparedUserBindBatch<'a> {
+    pub(crate) fn new(vm: &'a Vm, capacity: usize) -> Result<Self> {
         Ok(Self {
+            vm,
             ops: KVec::with_capacity(capacity, GFP_KERNEL)?,
         })
     }
@@ -57,8 +64,18 @@ impl PreparedUserBindBatch {
     }
 }
 
+impl Drop for PreparedUserBindBatch<'_> {
+    fn drop(&mut self) {
+        self.ops.clear();
+        self.vm.bo_deferred_cleanup();
+    }
+}
+
 impl Vm {
     /// Prepares host state before taking the GPUVM exec lock or changing any leaf.
+    /// With `sparse_tile` (DRM_ASAHI_BIND_SPARSE_TILE) the range is filled from a kernel
+    /// sparse tile and `gem` only anchors it; it requires `single_page`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_bind_object(
         &self,
         gem: &gem::Object,
@@ -67,24 +84,25 @@ impl Vm {
         offset: u64,
         prot: Prot,
         single_page: bool,
+        sparse_tile: bool,
     ) -> Result<PreparedUserMap> {
+        if sparse_tile && !single_page {
+            return Err(EINVAL);
+        }
         gem::validate_vm_binding(gem, self)?;
         let residency = self.enter_residency_metadata()?;
         let context = self.prepare_context_binding(addr, size, offset)?;
-        let resources = VmOpResources {
-            preallocated_gpuvas: [
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
-            ],
-        };
+        let resources = VmOpResources::with_gpuvas(self.memory_client())?;
         // SAFETY: As in `Vm::bind_object()`, the device is bound while its file can issue binds.
         let dev = unsafe { self.dev.as_bound() };
         // Populate the scatter-gather table before any GPUVM lock is taken.
-        let sg_lease = crate::gem::held_sg_table(gem, dev)?.into_lease();
+        let sg_lease = crate::gem::held_user_sg_table(gem, dev, prot)?.into_lease();
         let vm_bo = self
             .gpuvm
-            .obtain(gem, pin_init!(VmBoData { segments <- new_mutex!(None) }))?;
+            .obtain(gem, pin_init!(VmBoData {
+                newest_bind: AtomicU64::new(0),
+                segments <- new_mutex!(None),
+            }))?;
         prepare_sgt_segments(dev, gem, &vm_bo, &sg_lease)?;
         if (addr | size | offset) & UAT_PGMSK as u64 != 0 {
             return Err(EINVAL);
@@ -100,6 +118,7 @@ impl Vm {
             size,
             offset,
             single_page,
+            sparse_tile,
             context,
         })
     }
@@ -121,7 +140,7 @@ impl Vm {
     /// never allow a map to replace a mapping still owned by failed work.
     pub(crate) fn commit_prepared_user_bind_batch(
         &self,
-        batch: &mut PreparedUserBindBatch,
+        batch: &mut PreparedUserBindBatch<'_>,
     ) -> Result {
         if self.defer_bind_batch(batch, 0)? {
             return Ok(());
@@ -132,10 +151,15 @@ impl Vm {
                 PreparedUserBindOp::Map(map) => {
                     // SAFETY: See `lock_vm()`. As in `Vm::bind_object()`, the object itself is
                     // not locked: the map step may still populate its pages.
-                    let mut inner = unsafe { self.gpuvm.exec_lock(None, true)? };
+                    let mut inner = unsafe { self.gpuvm.exec_lock_vm(None, true)? };
                     match self.mapping_commit() {
                         Ok(commit) => {
-                            let (flags, repeat) = if map.single_page {
+                            let (flags, repeat) = if map.sparse_tile {
+                                (
+                                    GpuVaFlags::from(GpuVaFlag::REPEAT) | GpuVaFlags::from(super::GPUVA_SPARSE_TILE),
+                                    UAT_PGSZ as u32,
+                                )
+                            } else if map.single_page {
                                 (GpuVaFlag::REPEAT.into(), UAT_PGSZ as u32)
                             } else {
                                 (GpuVaFlags::empty(), 0)
@@ -153,13 +177,18 @@ impl Vm {
                                 flags,
                             });
                             let retired = result.is_ok().then(|| {
-                                let retired = self.commit_context_binding(&map.gem, &map.context);
+                                let retired = self.commit_context_binding(
+                                    &map.gem,
+                                    &map.context,
+                                    ctx.bind_sequence,
+                                );
                                 self.track_shared_binding(
                                     &map.gem,
                                     map.addr,
                                     map.size,
                                     map.offset,
                                     map.single_page,
+                                    ctx.bind_sequence,
                                 );
                                 retired
                             });
@@ -177,7 +206,7 @@ impl Vm {
                 }
                 PreparedUserBindOp::Unmap(unmap) => {
                     // SAFETY: See `lock_vm()`.
-                    let mut inner = unsafe { self.gpuvm.exec_lock(None, true)? };
+                    let mut inner = unsafe { self.gpuvm.exec_lock_vm(None, true)? };
                     match self.mapping_commit() {
                         Ok(commit) => {
                             let mut ctx =

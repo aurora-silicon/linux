@@ -1285,6 +1285,9 @@ struct rq {
 	unsigned char		idle_balance;
 
 	unsigned long		misfit_task_load;
+	/* Task reference handed to the misfit rotation work. */
+	struct task_struct	*misfit_rotate_p;
+	struct work_struct	misfit_rotate_work;
 
 	/* For active balancing */
 	int			active_balance;
@@ -2117,6 +2120,17 @@ static inline int sched_numa_find_closest(const struct cpumask *cpus, int cpu)
 
 #endif /* !CONFIG_NUMA */
 
+#ifdef CONFIG_SMP
+extern int migrate_swap(struct task_struct *p, struct task_struct *t,
+			int cpu, int scpu);
+#else
+static inline int migrate_swap(struct task_struct *p, struct task_struct *t,
+			       int cpu, int scpu)
+{
+	return -EINVAL;
+}
+#endif
+
 #ifdef CONFIG_NUMA_BALANCING
 
 /* The regions in numa_faults array from task_struct */
@@ -2129,8 +2143,6 @@ enum numa_faults_stats {
 
 extern void sched_setnuma(struct task_struct *p, int node);
 extern int migrate_task_to(struct task_struct *p, int cpu);
-extern int migrate_swap(struct task_struct *p, struct task_struct *t,
-			int cpu, int scpu);
 extern void init_numa_balancing(u64 clone_flags, struct task_struct *p);
 
 #else /* !CONFIG_NUMA_BALANCING: */
@@ -3679,6 +3691,14 @@ static inline void sched_uclamp_enable(void)
 		static_branch_enable(&sched_uclamp_used);
 }
 
+static inline void sched_uclamp_enable_cpuslocked(void)
+{
+	if (!uclamp_is_used())
+		static_branch_enable_cpuslocked(&sched_uclamp_used);
+}
+
+void uclamp_update_background_cap(unsigned int cap);
+
 static inline unsigned long uclamp_rq_get(struct rq *rq,
 					  enum uclamp_id clamp_id)
 {
@@ -3759,6 +3779,8 @@ static inline bool uclamp_is_used(void)
 }
 
 static inline void sched_uclamp_enable(void) {}
+static inline void sched_uclamp_enable_cpuslocked(void) {}
+static inline void uclamp_update_background_cap(unsigned int cap) {}
 
 static inline unsigned long
 uclamp_rq_get(struct rq *rq, enum uclamp_id clamp_id)

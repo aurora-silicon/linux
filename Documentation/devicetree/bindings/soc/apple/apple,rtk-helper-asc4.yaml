@@ -26,6 +26,7 @@ properties:
           - apple,t6030-mtp
           - apple,t6031-mtp
           - apple,t6041-mtp
+          - apple,t6050-mtp
           - apple,t8112-mtp
           - apple,t8122-mtp
           - apple,t8132-mtp
@@ -35,6 +36,7 @@ properties:
           - apple,t6020-rtk-helper-asc4
           - apple,t6030-rtk-helper-asc4
           - apple,t6041-rtk-helper-asc4
+          - apple,t6050-rtk-helper-asc4
           - apple,t8112-rtk-helper-asc4
           - apple,t8122-rtk-helper-asc4
           - apple,t8132-rtk-helper-asc4
@@ -61,7 +63,8 @@ properties:
     maxItems: 1
 
   iommus:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
 
   apple,rtkit-handoff:
     enum:
@@ -73,6 +76,15 @@ properties:
       DockChannel HID header unread, and retains the helper's identity DART
       bypass. The host continues servicing system endpoints without restarting
       the coprocessor or taking it to QUIESCED.
+
+  apple,rtkit-keep-running:
+    type: boolean
+    description: |
+      The helper's firmware cannot be restarted once it has been taken to
+      QUIESCED, so a boot stage that starts it hands its first RTKit epoch to
+      the OS running, with apple,rtkit-handoff, instead of stopping it. Set by
+      the board device tree for the firmware it describes. The OS does not
+      read it.
 
   apple,rtkit-buffers:
     oneOf:

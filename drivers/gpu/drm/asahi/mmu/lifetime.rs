@@ -28,6 +28,10 @@ struct PoolMappings {
     mappings: KVec<KernelMapping>,
 }
 
+/// A graph's pool mappings moved out of a VM slot (see
+/// Vm::take_render_pool_mappings). Dropping it unmaps them.
+pub(crate) struct RenderPoolMappings(PoolMappings);
+
 impl DriverMappings {
     fn ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         Iterator::chain(
@@ -47,23 +51,32 @@ impl DriverMappings {
     }
 }
 
+struct ClosedObject {
+    gem: ARef<gem::Object>,
+    /// Highest binding sequence covered by the close or merged closes.
+    bind_sequence: u64,
+}
+
 struct State {
     active: usize,
     commits: usize,
     blocked: bool,
     quarantined: bool,
+    quarantine_gen: u64,
     draining: bool,
     closed: bool,
     cleanup_failed: bool,
     close_ranges: Option<(Range<u64>, Range<u64>)>,
     unmaps: KVec<super::bind::PreparedUserUnmap>,
-    objects: KVec<ARef<gem::Object>>,
+    objects: KVec<ClosedObject>,
 }
 
 #[pin_data]
 pub(super) struct VmLifetime {
     #[pin]
     state: Mutex<State>,
+    /// Lock-free mirror of `state.closed`, set once in [`Vm::unmap_user_ranges`].
+    closed: AtomicBool,
     #[pin]
     changed: CondVar,
     #[pin]
@@ -87,8 +100,10 @@ impl VmLifetime {
         Arc::pin_init(
             pin_init!(Self {
                 state <- new_mutex!(State { active:0, commits:0, blocked:false,
-                    quarantined:false, draining:false, closed:false, cleanup_failed:false, close_ranges:None,
+                    quarantined:false, quarantine_gen:0, draining:false, closed:false,
+                    cleanup_failed:false, close_ranges:None,
                     unmaps:KVec::new(), objects:KVec::new() }, "VM job lifetime"),
+                closed: AtomicBool::new(false),
                 changed <- new_condvar!("VM mapping admission"),
                 driver <- new_mutex!(None, "VM driver mappings"),
             }),
@@ -113,7 +128,10 @@ impl VmJobGuard {
             while state.commits != 0 {
                 lifetime.changed.wait(&mut state);
             }
-            state.quarantined = true;
+            if !state.quarantined {
+                state.quarantine_gen = state.quarantine_gen.wrapping_add(1);
+                state.quarantined = true;
+            }
         }
     }
 }
@@ -161,6 +179,33 @@ impl Vm {
         for mapping in mappings {
             driver.mappings.push(mapping, GFP_KERNEL)?;
         }
+        Ok(())
+    }
+
+    /// Move a drained graph's pool mappings for `slot` out of this VM
+    /// (so another graph of the same VM can install there); `put` returns them
+    /// if that install fails. Only the exact owner identity is taken.
+    pub(crate) fn take_render_pool_mappings(&self, slot: u8, id: u64) -> Option<RenderPoolMappings> {
+        if id == 0 {
+            return None;
+        }
+        let lifetime = self.lifetime.as_ref()?;
+        let mut driver = lifetime.driver.lock();
+        Option::as_mut(&mut *driver)?
+            .render
+            .get_mut(usize::from(slot))?
+            .take_if(|pool| pool.id == id)
+            .map(RenderPoolMappings)
+    }
+    pub(crate) fn put_render_pool_mappings(&self, slot: u8, mappings: RenderPoolMappings) -> Result {
+        let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
+        let mut driver = lifetime.driver.lock();
+        let driver = Option::as_mut(&mut *driver).ok_or(EINVAL)?;
+        let pool = driver.render.get_mut(usize::from(slot)).ok_or(EINVAL)?;
+        if pool.is_some() {
+            return Err(EBUSY);
+        }
+        *pool = Some(mappings.0);
         Ok(())
     }
 
@@ -338,11 +383,12 @@ impl Vm {
     }
 
     /// Whether the client's handle of this VM is gone ([`Self::unmap_user_ranges`] closed
-    /// admission for good). G15 releases its per-VM state after that.
+    /// admission for good). Lock-free so callers holding spinlocks (such as G16's standby
+    /// epoch lock) can test close state without sleeping.
     pub(crate) fn is_closed(&self) -> bool {
         self.lifetime
             .as_ref()
-            .is_some_and(|lifetime| lifetime.state.lock().closed)
+            .is_some_and(|lifetime| lifetime.closed.load(Ordering::Acquire))
     }
 
     /// Tests mappings and reservations which userspace must never replace.
@@ -476,56 +522,94 @@ impl Vm {
 
     pub(super) fn defer_bind_batch(
         &self,
-        batch: &mut PreparedUserBindBatch,
+        batch: &mut PreparedUserBindBatch<'_>,
         start: usize,
     ) -> Result<bool> {
         use super::bind::PreparedUserBindOp;
         let Some(lifetime) = self.lifetime.as_ref() else {
             return Ok(false);
         };
-        let mut state = lifetime.state.lock();
-        if !state.blocked {
-            return Ok(false);
-        }
-        if state.closed {
-            return Err(ENOENT);
-        }
-        if batch
-            .ops
-            .iter()
-            .skip(start)
-            .any(|op| matches!(op, PreparedUserBindOp::Map(_)))
-        {
-            return Err(EIO);
-        }
-        if !state.quarantined {
-            return Err(EBUSY);
-        }
-        // Reserve before accepting any range; a partial deferred batch must
-        // not leave canonical metadata ahead of the accepted cleanup.
-        state.unmaps.reserve(batch.ops.len() - start, GFP_KERNEL)?;
-        let retired =
-            self.untrack_context_ranges(batch.ops.iter().skip(start).filter_map(|op| match op {
-                PreparedUserBindOp::Unmap(unmap) => Some(unmap.iova..unmap.iova + unmap.size),
-                PreparedUserBindOp::Map(_) => None,
-            }));
-        // Transfer the preallocated split nodes along with each accepted range.
-        // Already-committed prefix operations must not be replayed: their nodes
-        // may have been consumed and another binding may now occupy the range.
-        for op in batch.ops.drain(start..) {
-            if let PreparedUserBindOp::Unmap(unmap) = op {
-                if !state
-                    .unmaps
+        loop {
+            let gen = {
+                let state = lifetime.state.lock();
+                if !state.blocked {
+                    return Ok(false);
+                }
+                if state.closed {
+                    return Err(ENOENT);
+                }
+                if batch
+                    .ops
                     .iter()
-                    .any(|old| old.iova == unmap.iova && old.size == unmap.size)
+                    .skip(start)
+                    .any(|op| matches!(op, PreparedUserBindOp::Map(_)))
                 {
-                    state.unmaps.push(unmap, GFP_KERNEL)?;
+                    return Err(EIO);
+                }
+                if !state.quarantined {
+                    return Err(EBUSY);
+                }
+                state.quarantine_gen
+            };
+
+            // Reserve a split charge before accepting any deferred hole-punch unmap so
+            // drain_mappings() never hits ENOMEM after VM_BIND returned 0 and quarantined
+            // unmaps cannot bypass client/device limits. While quarantined, maps cannot
+            // commit, so any unmap that can split at drain time is already strictly inside
+            // an existing GPUVA here.
+            if let Some(client) = self.memory_client() {
+                let inner = self.gpuvm.lock_inner();
+                for op in batch.ops.iter_mut().skip(start) {
+                    if let PreparedUserBindOp::Unmap(unmap) = op {
+                        if inner.range_strictly_inside_va(unmap.iova, unmap.size, |va| {
+                            va.data()._charge.is_some()
+                        }) {
+                            unmap.resources.reserve_split_charge(Some(client))?;
+                        }
+                    }
                 }
             }
+
+            let mut state = lifetime.state.lock();
+            if !state.blocked {
+                return Ok(false);
+            }
+            if state.closed {
+                return Err(ENOENT);
+            }
+            if !state.quarantined {
+                return Err(EBUSY);
+            }
+            if state.quarantine_gen != gen {
+                continue;
+            }
+            // Reserve before accepting any range; a partial deferred batch must
+            // not leave canonical metadata ahead of the accepted cleanup.
+            state.unmaps.reserve(batch.ops.len() - start, GFP_KERNEL)?;
+            let retired =
+                self.untrack_context_ranges(batch.ops.iter().skip(start).filter_map(|op| match op {
+                    PreparedUserBindOp::Unmap(unmap) => Some(unmap.iova..unmap.iova + unmap.size),
+                    PreparedUserBindOp::Map(_) => None,
+                }));
+            // Transfer the preallocated split nodes (and any reserved split charge)
+            // along with each accepted range. Already-committed prefix operations
+            // must not be replayed: their nodes may have been consumed and another
+            // binding may now occupy the range.
+            for op in batch.ops.drain(start..) {
+                if let PreparedUserBindOp::Unmap(unmap) = op {
+                    if !state
+                        .unmaps
+                        .iter()
+                        .any(|old| old.iova == unmap.iova && old.size == unmap.size)
+                    {
+                        state.unmaps.push(unmap, GFP_KERNEL)?;
+                    }
+                }
+            }
+            drop(state);
+            drop(retired);
+            return Ok(true);
         }
-        drop(state);
-        drop(retired);
-        Ok(true)
     }
 
     /// Returns true if a quarantined owner requires this unmap to be deferred.
@@ -533,43 +617,64 @@ impl Vm {
         let Some(lifetime) = self.lifetime.as_ref() else {
             return Ok(false);
         };
-        let state = lifetime.state.lock();
-        if state.closed {
-            return Err(ENOENT);
-        }
-        if !state.blocked {
-            return Ok(false);
-        }
-        if !state.quarantined {
-            return Err(EBUSY);
-        }
-        if state
-            .unmaps
-            .iter()
-            .any(|old| old.iova == iova && old.size == size)
-        {
+        let mut prepared: Option<bind::PreparedUserUnmap> = None;
+        loop {
+            let gen = {
+                let state = lifetime.state.lock();
+                if state.closed {
+                    return Err(ENOENT);
+                }
+                if !state.blocked {
+                    return Ok(false);
+                }
+                if !state.quarantined {
+                    return Err(EBUSY);
+                }
+                if state
+                    .unmaps
+                    .iter()
+                    .any(|old| old.iova == iova && old.size == size)
+                {
+                    return Ok(true);
+                }
+                state.quarantine_gen
+            };
+
+            let unmap = match prepared.as_mut() {
+                Some(unmap) => unmap,
+                None => prepared.insert(self.prepare_user_unmap(iova, size)?),
+            };
+            if let Some(client) = self.memory_client() {
+                let inner = self.gpuvm.lock_inner();
+                if inner.range_strictly_inside_va(iova, size, |va| va.data()._charge.is_some()) {
+                    unmap.resources.reserve_split_charge(Some(client))?;
+                }
+            }
+
+            let mut state = lifetime.state.lock();
+            if state.closed {
+                return Err(ENOENT);
+            }
+            if !state.blocked {
+                return Ok(false);
+            }
+            if !state.quarantined {
+                return Err(EBUSY);
+            }
+            if state.quarantine_gen != gen {
+                continue;
+            }
+            if !state
+                .unmaps
+                .iter()
+                .any(|old| old.iova == iova && old.size == size)
+            {
+                if let Some(unmap) = prepared.take() {
+                    state.unmaps.push(unmap, GFP_KERNEL)?;
+                }
+            }
             return Ok(true);
         }
-        drop(state);
-        let unmap = self.prepare_user_unmap(iova, size)?;
-        let mut state = lifetime.state.lock();
-        if state.closed {
-            return Err(ENOENT);
-        }
-        if !state.blocked {
-            return Ok(false);
-        }
-        if !state.quarantined {
-            return Err(EBUSY);
-        }
-        if !state
-            .unmaps
-            .iter()
-            .any(|old| old.iova == iova && old.size == size)
-        {
-            state.unmaps.push(unmap, GFP_KERNEL)?;
-        }
-        Ok(true)
     }
 
     /// Defers handle-close cleanup while any accepted job can still use the BO.
@@ -578,18 +683,22 @@ impl Vm {
             return self.drop_mappings_now(gem);
         };
         let mut state = lifetime.state.lock();
-        if !state
-            .objects
-            .iter()
-            .any(|object| core::ptr::eq(&**object, gem))
-        {
-            state.objects.push(gem.into(), GFP_KERNEL)?;
+        let bind_sequence = self.current_bind_sequence();
+        if let Some(object) = state.objects.iter_mut().find(|object| {
+            core::ptr::eq(&*object.gem, gem)
+        }) {
+            object.bind_sequence = object.bind_sequence.max(bind_sequence);
+        } else {
+            state.objects.push(ClosedObject {
+                gem: gem.into(),
+                bind_sequence,
+            }, GFP_KERNEL)?;
         }
         if state.active != 0 || state.draining {
             // Stop new jobs from selecting this accepted cleanup candidate.
             // The queued object retains its GEM while the candidate is removed.
-            // Actual unmap repeats this under exec to order any intervening bind.
-            self.untrack_context_object(gem);
+            // Preserve a context view installed by a later bind.
+            self.untrack_context_object_before(gem, bind_sequence);
             return Ok(());
         }
         state.draining = true;
@@ -607,6 +716,7 @@ impl Vm {
                 lifetime.changed.wait(&mut state);
             }
             state.closed = true;
+            lifetime.closed.store(true, Ordering::Release);
             if state.active != 0 {
                 state.close_ranges = Some((user, kernel));
                 return Ok(());
@@ -642,6 +752,29 @@ impl Drop for VmJobGuard {
         if state.active != 0 {
             return;
         }
+        // Healthy last-job release need not close mapping/job admission when
+        // there is no accepted cleanup to drain. Keep every recovery, close,
+        // in-progress commit and failed-cleanup path on the existing drain.
+        if !state.blocked
+            && !state.quarantined
+            && !state.draining
+            && !state.closed
+            && !state.cleanup_failed
+            && state.commits == 0
+            && state.close_ranges.is_none()
+            && state.unmaps.is_empty()
+            && state.objects.is_empty()
+            && self.vm.status.as_ref().is_some_and(|status| {
+                status.get() == 0 && status.reported_error() == 0
+            })
+        {
+            drop(state);
+            // The C deferred list is independent of the queues above. Its
+            // GEM puts may sleep/reenter; run after unlocking, while this
+            // job guard still retains the VM and its residency lease.
+            self.vm.bo_deferred_cleanup();
+            return;
+        }
         state.draining = true;
         drop(state);
         self.vm.drain_mappings(lifetime);
@@ -674,7 +807,7 @@ impl Vm {
                 }
             }
             for object in objects {
-                if let Err(error) = self.drop_mappings_now(&object) {
+                if let Err(error) = self.drop_mappings_before(&object.gem, object.bind_sequence) {
                     failure.get_or_insert(error);
                     pr_err!("MMU: deferred object unmap failed\n");
                 }

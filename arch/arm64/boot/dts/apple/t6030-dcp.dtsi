@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * T6030 internal display and the first external display processor.
- *
- * Every new device node stays status = "disabled". The display gate enables
- * the internal DCP, its mailbox, the two display DARTs and the display
- * subsystem only after the bootloader has set apple,t6030-handoff = <1>.
- * The external processor stays disabled until its own handoff check passes.
- * Compatibles are t6030-specific, so a kernel that does not know them leaves
- * the nodes unbound.
- *
- * Register values are the ones in the tested j516s boot device tree.
- * The panel child is board-specific and is added by the board file.
+ * T6030 internal display and the first external display processor, from
+ * the tested J516S ADT. Every node stays disabled until the display gate
+ * takes them over after the boot loader's handoff (apple,t6030-handoff).
  */
 
 / {
@@ -62,6 +54,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 609 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_disp_cpu>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
 		status = "disabled";
 	};
@@ -72,6 +65,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 609 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_disp_cpu>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
 		status = "disabled";
 	};
@@ -93,6 +87,8 @@
 		      <0x2 0x8e850000 0x0 0x4000>;
 		power-domains = <&ps_disp_cpu>;
 		clocks = <&clk_disp0>;
+		/* Display bandwidth request slot in the disp-5 window. */
+		apple,bw-scratch = <&pmgr_dcp 0 5 0x988>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -103,6 +99,11 @@
 		};
 	};
 
+	pmgr_dcp: power-management@3503d0000 {
+		reg = <0x3 0x503d0000 0x0 0x4000>;
+		reg-names = "dcp-fw-pmgr";
+		#apple,bw-scratch-cells = <3>;
+	};
 
 	dcpext_dart: iommu@2d130c000 {
 		compatible = "apple,t6030-dart", "apple,t8110-dart";
@@ -161,12 +162,7 @@
 		ranges;
 		status = "disabled";
 
-		/*
-		 * A route stays disabled until the display gate enables it
-		 * together with this processor. An available route with no
-		 * registered mode switch would make the Type-C port wait for
-		 * one forever.
-		 */
+		/* Enabled with the processor; until then a port would wait for it. */
 		typec-routes {
 			#address-cells = <1>;
 			#size-cells = <0>;

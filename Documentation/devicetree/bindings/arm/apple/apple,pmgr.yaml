@@ -41,10 +41,12 @@ properties:
               - apple,t6030-pmgr
               - apple,t6031-pmgr
               - apple,t6041-pmgr
+              - apple,t6050-pmgr
               - apple,t8122-pmgr
               - apple,t8132-pmgr
               - apple,t8140-pmgr
               - apple,t8142-pmgr
+              - apple,t8152-pmgr
           - const: apple,t8103-pmgr
           - const: syscon
           - const: simple-mfd
@@ -57,6 +59,12 @@ properties:
 
   "#size-cells":
     const: 1
+
+  nonposted-mmio:
+    type: boolean
+    description:
+      Some of the power state registers in the block only take non-posted
+      writes.
 
 patternProperties:
   "power-controller@[0-9a-f]+$":

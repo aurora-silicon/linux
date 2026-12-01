@@ -154,10 +154,14 @@ static struct av_life_test *av_life_setup(struct kunit *test, work_func_t owner_
 	KUNIT_ASSERT_NOT_NULL(test, t->ep);
 	t->dcp->dev = t->dev;
 	dev_set_drvdata(t->dev, t->dcp);
-	spin_lock_init(&t->ep->lock);
-	INIT_LIST_HEAD(&t->ep->compact_cmds);
+	afk_ep_init_state(t->ep);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	init_waitqueue_head(&t->asrv->gen_wq);
+#endif
 	INIT_WORK(&t->asrv->start_av_service_wq, owner_fn);
+	INIT_DELAYED_WORK(&t->asrv->open_check_wq, owner_fn);
 	INIT_WORK(&t->asrv->terminate_wq, owner_fn);
 	INIT_WORK(&t->dcp->external_audio_work, av_life_owner_fn);
 	t->asrv->works_live = true;
@@ -358,26 +362,29 @@ static void av_lifetime_quiesce_once_restart_once(struct kunit *test)
 static void av_lifetime_report_after_stop(struct kunit *test)
 {
 	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
-	struct apple_epic_service svc = { };
+	/* Off the stack: the service and its pending-command table are large. */
+	struct apple_epic_service *svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
 	struct epic_service_call call = {
 		.group = cpu_to_le16(2),
 		.command = cpu_to_le32(1),
 		.magic = cpu_to_le32(EPIC_SERVICE_CALL_MAGIC),
 	};
+
+	KUNIT_ASSERT_NOT_NULL(test, svc);
 	t->dcp->fw_compat = DCP_FIRMWARE_V_14_7;
 	t->dcp->external_native = true;
 	t->ep->dcp = t->dcp;
-	svc.ep = t->ep;
-	t->asrv->srv = &svc;
+	svc->ep = t->ep;
+	t->asrv->srv = svc;
 
 	av_audiosrv_quiesce(t->dcp);
 	av_audiosrv_quiesce(t->dcp);
-	av_audiosrv_report(&svc, 0, &call, sizeof(call));
+	av_audiosrv_report(svc, 0, &call, sizeof(call));
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->owner_runs), 0);
 	KUNIT_EXPECT_FALSE(test, work_busy(&t->asrv->terminate_wq));
 
 	av_audiosrv_reports_restart(t->dcp);
-	av_audiosrv_report(&svc, 0, &call, sizeof(call));
+	av_audiosrv_report(svc, 0, &call, sizeof(call));
 	flush_work(&t->asrv->terminate_wq);
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->owner_runs), 1);
 	av_audiosrv_quiesce(t->dcp);
@@ -477,6 +484,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, fn);
 	INIT_WORK(&t->asrv->terminate_wq, fn);
 	t->asrv->works_live = true;
@@ -484,8 +492,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	if (endpoint > 0) {
 		t->ep = devm_kzalloc(t->dev, sizeof(*t->ep), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, t->ep);
-		spin_lock_init(&t->ep->lock);
-		INIT_LIST_HEAD(&t->ep->compact_cmds);
+		afk_ep_init_state(t->ep);
 		t->ep->dcp = t->dcp;
 		t->wq = alloc_ordered_workqueue("av-lifetime-devres", 0);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->wq);
@@ -594,6 +601,7 @@ static void av_lifetime_devres_preserves_successor(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, next);
 	KUNIT_ASSERT_NOT_NULL(test, ep);
+	afk_ep_init_state(ep);
 	KUNIT_ASSERT_EQ(test, av_audiosrv_register_cleanup(t->dcp, t->asrv, t->ep), 0);
 	devres_close_group(t->dev, t->group);
 	t->dcp->audiosrv = next;
@@ -623,6 +631,7 @@ static void av_lifetime_devres_fresh_rebind(struct kunit *test)
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, av_life_owner_fn);
 	INIT_WORK(&t->asrv->terminate_wq, av_life_owner_fn);
 	t->asrv->works_live = true;

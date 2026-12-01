@@ -195,6 +195,12 @@ struct thermal_zone_params {
 
 	/* Integral time relative to k_pu, in ms; 0 keeps the per-poll estimate. */
 	u32 integral_time_constant_ms;
+
+	/*
+	 * Consecutive zone updates at or above a critical trip before it
+	 * acts; 0 or 1 act on the first. Only meaningful for a polled zone.
+	 */
+	u32 critical_samples;
 };
 
 /* Function declarations */
@@ -308,6 +314,9 @@ void thermal_cooling_device_unregister(struct thermal_cooling_device *);
 struct thermal_zone_device *thermal_zone_get_zone_by_name(const char *name);
 int thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp);
 int thermal_zone_get_temp_by_name(const char *name, int *temp);
+int thermal_zone_get_temp_and_trips(const char *name, int *temp,
+				    int (*cb)(struct thermal_trip *, void *),
+				    void *data);
 int thermal_zone_get_slope(struct thermal_zone_device *tz);
 int thermal_zone_get_offset(struct thermal_zone_device *tz);
 bool thermal_trip_is_bound_to_cdev(struct thermal_zone_device *tz,
@@ -365,6 +374,13 @@ static inline int thermal_zone_get_temp(
 { return -ENODEV; }
 static inline int thermal_zone_get_temp_by_name(const char *name, int *temp)
 { return -ENODEV; }
+static inline int
+thermal_zone_get_temp_and_trips(const char *name, int *temp,
+				int (*cb)(struct thermal_trip *, void *),
+				void *data)
+{
+	return -ENODEV;
+}
 static inline int thermal_zone_get_slope(
 		struct thermal_zone_device *tz)
 { return -ENODEV; }

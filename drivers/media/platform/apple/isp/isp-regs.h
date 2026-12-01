@@ -15,6 +15,8 @@
 #define ISP_COPROC_EDPRCR      0x1010310
 #define ISP_COPROC_CONTROL     0x1400044
 #define ISP_COPROC_STATUS      0x1400048
+/* The control word the firmware boot writes (after 0) to start the coprocessor */
+#define ISP_COPROC_CONTROL_START 0x10
 
 #define ISP_COPROC_IRQ_MASK_0  0x1400a00
 #define ISP_COPROC_IRQ_MASK_1  0x1400a04
@@ -23,7 +25,19 @@
 #define ISP_COPROC_IRQ_MASK_4  0x1400a10
 #define ISP_COPROC_IRQ_MASK_5  0x1400a14
 
+/*
+ * Two words the reset before T8140 reads until they are 0. What they are is
+ * not known; the T8140 reset reads its acknowledge words at 0x1600818 and
+ * 0x160081c instead.
+ */
+#define ISP_COPROC_DRAIN_0     0x818
+#define ISP_COPROC_DRAIN_1     0x81c
+
 #define ISP_COPROC_CONTROL_T8140 0x1600044
+#define ISP_COPROC_STATUS_T8140	 0x1600048
+#define ISP_COPROC_QUIESCE_T8140 0x1600040
+/* Requests the quiesce when set, and reads back once it has happened */
+#define ISP_COPROC_QUIESCED	 BIT(25)
 
 /*
  * ISP17a (T8140) reset. The fourth fabric word is at 0xa50, off the 0x100
@@ -39,6 +53,20 @@
 #define ISP_COPROC_IRQ_MASK_3_T8140  0x1600a0c
 #define ISP_COPROC_RESET_ACK_0_T8140 0x1600818
 #define ISP_COPROC_RESET_ACK_1_T8140 0x160081c
+
+/*
+ * Address filter (DAPF) registers of a T8110-type DART: an array of windows,
+ * each with its inclusive start and end and three control words. Every ISP
+ * window takes the control values its ADT dapf-instance entry gives.
+ */
+#define DAPF_WINDOW_STRIDE        0x40
+#define DAPF_CTRL0                0x00
+#define DAPF_CTRL0_ISP            0x31
+#define DAPF_CTRL1                0x04
+#define DAPF_START                0x08
+#define DAPF_END                  0x10
+#define DAPF_CTRL2                0x20
+#define DAPF_CTRL2_ISP            0x1
 
 #define ISP_MBOX_IRQ_INTERRUPT    0x00
 #define ISP_MBOX_IRQ_ENABLE       0x04

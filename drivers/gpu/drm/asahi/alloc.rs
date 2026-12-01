@@ -162,14 +162,14 @@ impl<T, U: RawAllocation> Drop for GenericAlloc<T, U> {
                 // the invariant, and greater than debug_len as checked above.
                 unsafe {
                     let p = p.as_ptr().add(self.debug_offset - debug_len);
-                    (p as *mut u32).write(STATE_DEAD);
+                    p.cast::<u32>().write(STATE_DEAD);
                 }
             }
         }
         if debug_enabled(DebugFlags::FillAllocations) {
             if let Some(p) = self.ptr() {
                 // SAFETY: Writing to our inner base pointer with our known inner size is safe.
-                unsafe { (p.as_ptr() as *mut u8).write_bytes(0xde, self.size()) };
+                unsafe { p.as_ptr().cast::<u8>().write_bytes(0xde, self.size()) };
             }
         }
         if self.padding != 0 {
@@ -178,7 +178,7 @@ impl<T, U: RawAllocation> Drop for GenericAlloc<T, U> {
                 // the inner base pointer, after `size()` bytes.
                 let guard = unsafe {
                     core::slice::from_raw_parts(
-                        (p.as_ptr() as *mut u8 as *const u8).add(self.size()),
+                        p.as_ptr().cast::<u8>().cast_const().add(self.size()),
                         self.padding,
                     )
                 };
@@ -313,8 +313,8 @@ pub(crate) trait Allocator {
                     unsafe {
                         let p = p.as_ptr();
                         p.write_bytes(0x42, debug_offset - 2 * debug_len);
-                        let cur = p.add(debug_offset - debug_len) as *mut AllocDebugData;
-                        let prev = p.add(debug_offset - 2 * debug_len) as *mut AllocDebugData;
+                        let cur = p.add(debug_offset - debug_len).cast::<AllocDebugData>();
+                        let prev = p.add(debug_offset - 2 * debug_len).cast::<AllocDebugData>();
                         prev.copy_from(cur, 1);
                         cur.copy_from(&debug, 1);
                     };
@@ -344,7 +344,7 @@ pub(crate) trait Allocator {
         if debug_enabled(DebugFlags::FillAllocations) {
             if let Some(p) = ret.ptr() {
                 // SAFETY: Writing to our inner base pointer with our known inner size is safe.
-                unsafe { (p.as_ptr() as *mut u8).write_bytes(0xaa, ret.size()) };
+                unsafe { p.as_ptr().cast::<u8>().write_bytes(0xaa, ret.size()) };
             }
         }
 
@@ -354,7 +354,7 @@ pub(crate) trait Allocator {
                 // the inner base pointer, after `size()` bytes.
                 let guard = unsafe {
                     core::slice::from_raw_parts_mut(
-                        (p.as_ptr() as *mut u8).add(ret.size()),
+                        p.as_ptr().cast::<u8>().add(ret.size()),
                         padding,
                     )
                 };
@@ -536,7 +536,7 @@ impl Allocator for SimpleAllocator {
         );
 
         let mut obj = crate::gem::new_kernel_object(&self.dev, size_aligned)?;
-        let p = obj.vmap()?.addr as *mut u8;
+        let p = obj.vmap()?.addr.cast::<u8>();
         if debug_enabled(DebugFlags::FillAllocations) {
             let obj_size = obj.size();
             if let Ok(vmap) = obj.vmap() {
@@ -674,7 +674,13 @@ impl RawAllocation for HeapAllocation {
 struct HeapAllocatorInner {
     dev: AsahiDevRef,
     allocated: usize,
-    backing_objects: KVec<(crate::gem::ObjectRef, mmu::KernelMapping, u64)>,
+    /// Each block, its mapping, its GPU address and, for a client VM, its charge.
+    backing_objects: KVec<(
+        crate::gem::ObjectRef,
+        mmu::KernelMapping,
+        u64,
+        Option<crate::memacct::Charge>,
+    )>,
     garbage: Option<KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>>,
     total_garbage: usize,
     name: CString,
@@ -789,7 +795,19 @@ impl HeapAllocator {
             );
         }
 
-        let mut obj = crate::gem::new_kernel_object(&self.dev, size_aligned)?;
+        // A client VM's heap grows with what the client submits (scene buffers are sized
+        // from its render targets), so its blocks count against that client's limit, like
+        // the client's own objects, and not as kernel memory.
+        let (mut obj, charge) = match self.vm.memory_client() {
+            Some(client) => {
+                let commit = crate::memacct::LEDGER.admit(client, size_aligned as u64)?;
+                let obj = crate::gem::new_kernel_object_user_charged(&self.dev, size_aligned)?;
+                let charge = crate::memacct::Charge::user(commit, None);
+                charge.set_held(true);
+                (obj, Some(charge))
+            }
+            None => (crate::gem::new_kernel_object(&self.dev, size_aligned)?, None),
+        };
         if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
             let obj_size = obj.size();
             if let Ok(vmap) = obj.vmap() {
@@ -868,7 +886,7 @@ impl HeapAllocator {
         self.mm.with_inner(|inner| {
             inner
                 .backing_objects
-                .push((obj, mapping, gpu_ptr), GFP_KERNEL)
+                .push((obj, mapping, gpu_ptr, charge), GFP_KERNEL)
         })?;
 
         self.top = new_top;
@@ -990,7 +1008,7 @@ impl HeapAllocator {
             let (obj_start, obj_size, p) = self.mm.with_inner(|inner| -> Result<_> {
                 let idx = idx.unwrap_or(inner.backing_objects.len() - 1);
                 let obj = &mut inner.backing_objects[idx];
-                let p = obj.0.vmap()?.addr as *mut u8;
+                let p = obj.0.vmap()?.addr.cast::<u8>();
                 Ok((obj.2, obj.0.size(), p))
             })?;
             assert!(obj_start <= start);

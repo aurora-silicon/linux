@@ -19,7 +19,6 @@
 
 	aliases {
 		ethernet0 = &ethernet0;
-		sio = &sio;
 	};
 };
 
@@ -147,3 +146,5 @@
 };
 
 #include "hwmon-mini.dtsi"
+
+#include "t8103-j274-control.dtsi"
