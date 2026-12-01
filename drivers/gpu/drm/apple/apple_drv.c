@@ -1156,13 +1156,13 @@ const struct drm_framebuffer_funcs apple_drm_client_fb_funcs = {
 
 /*
  * A firmware interface that caches scanout (dcp_caches_scanout(): the M4 idle
- * cache) keeps presenting a copy of a frame that has stopped flipping, so a
- * client that draws into the scanout buffer without a flip (fbcon, a DIRTYFB
- * caller) is not seen. Give such devices framebuffers with the dirty hook:
- * the damage becomes a commit, and the fbdev emulation takes its shadowed,
- * deferred-I/O path. Interfaces that scan the buffer out already show that
- * drawing; they keep the plain framebuffers, with no shadow copy and no
- * commit per console update.
+ * cache or firmware 27 static-frame idle caching) keeps presenting a copy of a
+ * frame that has stopped flipping, so a client that draws into the scanout
+ * buffer without a flip (fbcon, a DIRTYFB caller) is not seen. Give such
+ * devices framebuffers with the dirty hook: the damage becomes a commit, and
+ * the fbdev emulation takes its shadowed, deferred-I/O path. Interfaces that
+ * scan the buffer out already show that drawing; they keep the plain
+ * framebuffers, with no shadow copy and no commit per console update.
  */
 static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 					       struct drm_file *file,
@@ -1190,6 +1190,16 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 
 	return drm_gem_fb_create(dev, file, info, mode_cmd);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+struct drm_framebuffer *
+apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
+		     const struct drm_format_info *info,
+		     const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	return apple_fb_create(dev, file, info, mode_cmd);
+}
+#endif
 
 static const struct drm_mode_config_funcs apple_mode_config_funcs = {
 	.atomic_state_alloc	= apple_atomic_state_alloc,

@@ -8,16 +8,31 @@
  * older interfaces. These tests cover that rule and the in-tree tables.
  */
 
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_file.h>
+#include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_probe_helper.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/bitfield.h>
 #include <linux/dma-mapping.h>
+#include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -513,6 +528,333 @@ static void v27_idle_skips_unshadowed_fbdev_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, NULL);
 }
 
+struct v27_dirtyfb_test {
+	struct drm_device drm;
+	struct apple_dcp dcp;
+	struct platform_device *pdev;
+	struct drm_plane *plane;
+	struct drm_crtc *crtc;
+	struct drm_encoder encoder;
+	struct drm_connector connector;
+	struct drm_display_mode *mode;
+	unsigned int flushes;
+	bool track_idle_on_flush;
+};
+
+static struct v27_dirtyfb_test *v27_dirtyfb_to_test(struct drm_device *drm)
+{
+	return container_of(drm, struct v27_dirtyfb_test, drm);
+}
+
+static void v27_dirtyfb_plane_update(struct drm_plane *plane,
+				     struct drm_atomic_commit *state)
+{
+}
+
+static const struct drm_plane_helper_funcs v27_dirtyfb_plane_helpers = {
+	.atomic_update = v27_dirtyfb_plane_update,
+};
+
+static void v27_dirtyfb_crtc_flush(struct drm_crtc *crtc,
+				   struct drm_atomic_commit *state)
+{
+	struct v27_dirtyfb_test *t = v27_dirtyfb_to_test(crtc->dev);
+	struct drm_plane_state *plane_state;
+	struct dcp_surface surf = {
+		.width = 64,
+		.height = 64,
+		.stride = 256,
+		.buf_size = 64 * 256,
+		.plane_cnt = 1,
+		.plane_cnt2 = 1,
+		.has_planes = true,
+		.planes = { [0] = { .width = 64, .height = 64, .stride = 256, .size = 64 * 256 } },
+	};
+	struct dcp_rect rect = { .w = 64, .h = 64 };
+
+	t->flushes++;
+	if (!t->track_idle_on_flush)
+		return;
+	plane_state = drm_atomic_get_new_plane_state(state, t->plane);
+	if (!plane_state || !plane_state->fb)
+		return;
+	iomfb_v27_idle_cache_on_present(&t->dcp, &surf, &rect, &rect,
+					iomfb_v27_idle_cache_fb_eligible(plane_state->fb));
+	iomfb_v27_idle_cache_on_displayed(&t->dcp);
+}
+
+static const struct drm_crtc_funcs v27_dirtyfb_crtc_funcs = {
+	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_duplicate_state	= drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
+};
+
+static const struct drm_crtc_helper_funcs v27_dirtyfb_crtc_helpers = {
+	.atomic_flush = v27_dirtyfb_crtc_flush,
+};
+
+static const struct drm_connector_helper_funcs v27_dirtyfb_connector_helpers = {
+};
+
+static const struct drm_connector_funcs v27_dirtyfb_connector_funcs = {
+	.fill_modes		= drm_helper_probe_single_connector_modes,
+	.reset			= drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+};
+
+DEFINE_DRM_GEM_DMA_FOPS(v27_dirtyfb_fops);
+
+static const struct drm_driver v27_dirtyfb_drm_driver = {
+	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+	.fops			= &v27_dirtyfb_fops,
+	.name			= "v27-dirtyfb-test",
+	.desc			= "Apple DCP v27 dirtyfb KUnit test",
+	.major			= 1,
+	.minor			= 0,
+};
+
+static const struct drm_mode_config_funcs v27_dirtyfb_mode_config_funcs = {
+	.atomic_check	= drm_atomic_helper_check,
+	.atomic_commit	= drm_atomic_helper_commit,
+	.fb_create	= apple_test_fb_create,
+};
+
+struct v27_dirtyfb_cleanup {
+	struct file *filp;
+	struct drm_gem_dma_object *dma_obj;
+	struct drm_framebuffer *fb;
+	struct drm_framebuffer *plain_fb;
+	struct drm_framebuffer *headless_fb;
+	u32 handle;
+};
+
+static void v27_dirtyfb_test_exit(void *data)
+{
+	struct v27_dirtyfb_test *t = data;
+
+	cancel_delayed_work_sync(&t->dcp.v27_idle_cache_work);
+	iomfb_v27_idle_cache_cancel(&t->dcp);
+	iomfb_queue_stop(&t->dcp);
+	iomfb_v27_idle_cache_reset(&t->dcp);
+	drm_atomic_helper_shutdown(&t->drm);
+}
+
+static void v27_dirtyfb_cleanup_action(void *data)
+{
+	struct v27_dirtyfb_cleanup *c = data;
+
+	if (c->headless_fb)
+		drm_framebuffer_put(c->headless_fb);
+	if (c->plain_fb)
+		drm_framebuffer_put(c->plain_fb);
+	if (c->fb)
+		drm_framebuffer_put(c->fb);
+	if (c->handle && !IS_ERR_OR_NULL(c->filp))
+		drm_gem_handle_delete(c->filp->private_data, c->handle);
+	if (c->dma_obj)
+		drm_gem_object_put(&c->dma_obj->base);
+	if (!IS_ERR_OR_NULL(c->filp))
+		fput(c->filp);
+}
+
+/*
+ * Replay-capable firmware 27 scanout must hand userspace framebuffers a dirty
+ * hook so front-buffer DIRTYFB commits through the atomic pipeline rather than
+ * returning an unsupported-op error, while non-caching profiles keep plain and
+ * headless client ops.
+ */
+static void v27_idle_dirtyfb_commits_on_replay_capable_fb_test(struct kunit *test)
+{
+	struct v27_dirtyfb_test *t;
+	struct v27_dirtyfb_cleanup *c;
+	struct apple_crtc *apple_crtc;
+	struct apple_dcp *dcp;
+	struct device *dev;
+	struct drm_device *drm;
+	struct drm_file *file;
+	struct drm_mode_fb_cmd2 cmd = {};
+	const struct drm_format_info *info;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_commit *state;
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_plane_state *plane_state;
+	struct drm_clip_rect clip = { .x1 = 0, .y1 = 0, .x2 = 32, .y2 = 32 };
+	struct file *saved_filp;
+	u64 before_gen;
+	int ret;
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+
+	t = drm_kunit_helper_alloc_drm_device_with_driver(test, dev,
+							  struct v27_dirtyfb_test,
+							  drm,
+							  &v27_dirtyfb_drm_driver);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t);
+	drm = &t->drm;
+	dcp = &t->dcp;
+
+	t->pdev = kunit_platform_device_alloc(test, "dcp-v27-dirtyfb",
+					      PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, t->pdev), 0);
+	platform_set_drvdata(t->pdev, dcp);
+
+	dcp->dev = &t->pdev->dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_idle_cache = true;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 300;
+	iomfb_queue_init(dcp);
+	INIT_WORK(&dcp->vblank_wq, v27_idle_test_noop);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_idle_test_noop);
+	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_idle_test_noop);
+
+	drm->mode_config.funcs = &v27_dirtyfb_mode_config_funcs;
+	drm->mode_config.min_width = 32;
+	drm->mode_config.min_height = 32;
+	drm->mode_config.max_width = 16384;
+	drm->mode_config.max_height = 16384;
+
+	t->plane = drm_kunit_helper_create_primary_plane(test, drm, NULL,
+							 &v27_dirtyfb_plane_helpers,
+							 NULL, 0, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->plane);
+
+	apple_crtc = drmm_kzalloc(drm, sizeof(*apple_crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, apple_crtc);
+	apple_crtc->dcp = t->pdev;
+	t->crtc = &apple_crtc->base;
+	ret = drmm_crtc_init_with_planes(drm, t->crtc, t->plane, NULL,
+					 &v27_dirtyfb_crtc_funcs, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	drm_crtc_helper_add(t->crtc, &v27_dirtyfb_crtc_helpers);
+
+	ret = drmm_encoder_init(drm, &t->encoder, NULL, DRM_MODE_ENCODER_TMDS, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	t->encoder.possible_crtcs = drm_crtc_mask(t->crtc);
+
+	ret = drmm_connector_init(drm, &t->connector, &v27_dirtyfb_connector_funcs,
+				  DRM_MODE_CONNECTOR_eDP, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	drm_connector_helper_add(&t->connector, &v27_dirtyfb_connector_helpers);
+	KUNIT_ASSERT_EQ(test, drm_connector_attach_encoder(&t->connector, &t->encoder), 0);
+	drm_mode_config_reset(drm);
+	dev_set_uevent_suppress(drm->primary->kdev, true);
+
+	t->mode = drm_mode_create(drm);
+	KUNIT_ASSERT_NOT_NULL(test, t->mode);
+	t->mode->clock = 1000;
+	t->mode->hdisplay = 128;
+	t->mode->hsync_start = 136;
+	t->mode->hsync_end = 144;
+	t->mode->htotal = 160;
+	t->mode->vdisplay = 128;
+	t->mode->vsync_start = 136;
+	t->mode->vsync_end = 144;
+	t->mode->vtotal = 160;
+	t->mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	drm_mode_set_name(t->mode);
+	KUNIT_ASSERT_EQ(test, drm_kunit_add_mode_destroy_action(test, t->mode), 0);
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_dirtyfb_cleanup_action, c), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_dirtyfb_test_exit, t), 0);
+
+	c->filp = mock_drm_getfile(drm->primary, O_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, c->filp);
+	file = c->filp->private_data;
+
+	c->dma_obj = drm_gem_dma_create(drm, PAGE_ALIGN(t->mode->hdisplay * 4 * t->mode->vdisplay));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, c->dma_obj);
+	KUNIT_ASSERT_EQ(test, drm_gem_handle_create(file, &c->dma_obj->base, &c->handle), 0);
+
+	cmd.width = t->mode->hdisplay;
+	cmd.height = t->mode->vdisplay;
+	cmd.pixel_format = DRM_FORMAT_XRGB8888;
+	cmd.pitches[0] = t->mode->hdisplay * 4;
+	cmd.handles[0] = c->handle;
+	cmd.flags = DRM_MODE_FB_MODIFIERS;
+	cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
+	info = drm_get_format_info(drm, cmd.pixel_format, cmd.modifier[0]);
+	KUNIT_ASSERT_NOT_NULL(test, info);
+
+	KUNIT_ASSERT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+	KUNIT_ASSERT_TRUE(test, dcp_caches_scanout(t->pdev));
+
+	c->fb = drm->mode_config.funcs->fb_create(drm, file, info, &cmd);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, c->fb);
+	KUNIT_ASSERT_NOT_NULL(test, c->fb->funcs->dirty);
+	KUNIT_EXPECT_TRUE(test, c->fb->funcs->dirty == drm_atomic_helper_dirtyfb);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_fb_eligible(c->fb));
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	state = drm_atomic_commit_alloc(drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->acquire_ctx = &ctx;
+	conn_state = drm_atomic_get_connector_state(state, &t->connector);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, conn_state);
+	crtc_state = drm_atomic_get_crtc_state(state, t->crtc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, crtc_state);
+	plane_state = drm_atomic_get_plane_state(state, t->plane);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane_state);
+	ret = drm_atomic_set_crtc_for_connector(conn_state, t->crtc) ?:
+	      drm_atomic_set_mode_for_crtc(crtc_state, t->mode) ?:
+	      drm_atomic_set_crtc_for_plane(plane_state, t->crtc);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	crtc_state->enable = true;
+	crtc_state->active = true;
+	drm_atomic_set_fb_for_plane(plane_state, c->fb);
+	plane_state->crtc_w = t->mode->hdisplay;
+	plane_state->crtc_h = t->mode->vdisplay;
+	plane_state->src_w = t->mode->hdisplay << 16;
+	plane_state->src_h = t->mode->vdisplay << 16;
+	ret = drm_atomic_commit(state);
+	drm_atomic_commit_put(state);
+	if (ret == -EDEADLK) {
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* Simulate active replay, then dispatch the DIRTYFB hook. */
+	dcp->v27_idle_state = DCP_V27_IDLE_STATE_ACTIVE;
+	dcp->v27_idle_template_valid = true;
+	before_gen = dcp->v27_idle_gen;
+	t->flushes = 0;
+	t->track_idle_on_flush = true;
+
+	ret = c->fb->funcs->dirty(c->fb, file, 0, 0, &clip, 1);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, t->flushes, 1U);
+	KUNIT_EXPECT_GT(test, dcp->v27_idle_gen, before_gen);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+
+	/* Non-caching profiles keep plain GEM FBs and headless client FBs. */
+	dcp->hw.v27_idle_cache = false;
+	KUNIT_EXPECT_FALSE(test, dcp_caches_scanout(t->pdev));
+
+	c->plain_fb = drm->mode_config.funcs->fb_create(drm, file, info, &cmd);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, c->plain_fb);
+	KUNIT_EXPECT_NULL(test, c->plain_fb->funcs->dirty);
+
+	saved_filp = file->filp;
+	file->filp = NULL;
+	c->headless_fb = drm->mode_config.funcs->fb_create(drm, file, info, &cmd);
+	file->filp = saved_filp;
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, c->headless_fb);
+	KUNIT_EXPECT_PTR_EQ(test, c->headless_fb->funcs, &apple_drm_client_fb_funcs);
+	KUNIT_EXPECT_NULL(test, c->headless_fb->funcs->dirty);
+}
+
 static enum dcp_v27_admission admission(const char *compat)
 {
 	const struct dcp_method_entry *methods;
@@ -573,6 +915,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
+	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	{}
 };
 

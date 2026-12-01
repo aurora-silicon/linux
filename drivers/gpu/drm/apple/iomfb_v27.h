@@ -160,10 +160,21 @@ void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_retry(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_cancel(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_reset(struct apple_dcp *dcp);
+struct drm_device;
+struct drm_file;
+struct drm_format_info;
 struct drm_framebuffer;
 struct drm_framebuffer_funcs;
+struct drm_mode_fb_cmd2;
 
 extern const struct drm_framebuffer_funcs apple_drm_client_fb_funcs;
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+struct drm_framebuffer *
+apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
+		     const struct drm_format_info *info,
+		     const struct drm_mode_fb_cmd2 *mode_cmd);
+#endif
 
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp);
 bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb);
