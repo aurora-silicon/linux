@@ -1065,6 +1065,32 @@ static void cd321x_dp_send_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(irq, irq, true), CD321X_DP_SEND_EDGE);
 }
 
+static void cd321x_dp_sid_coalesced_hpd_low_test(struct kunit *test)
+{
+	const u32 hpd = DP_STATUS_HPD_STATE | DP_STATUS_CON_UFP_D;
+	const u32 irq = hpd | DP_STATUS_IRQ_HPD;
+	const u32 multi = hpd | DP_STATUS_PREFER_MULTI_FUNC;
+
+	/* Polled SN201202x with unchanged HPD-high status replays HPD low. */
+	KUNIT_EXPECT_TRUE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, hpd));
+	KUNIT_EXPECT_TRUE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, irq, hpd));
+	/* IRQ-driven ports see the low level directly; initial attach does not replay. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(false, true, true, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, false, true, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, false, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, true, false, hpd, hpd));
+	/* Prior HPD low, active IRQ_HPD, or non-HPD status changes are not coalesced drops. */
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, 0, hpd));
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, 0));
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, irq));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, multi));
+}
+
 /* Probe joins the same timed series, without making the port usable early. */
 static void cd321x_probe_mux_held_test(struct kunit *test)
 {
@@ -1135,6 +1161,7 @@ static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_held_mux_other_failure_test),
 	KUNIT_CASE(cd321x_display_taken_test),
 	KUNIT_CASE(cd321x_dp_send_test),
+	KUNIT_CASE(cd321x_dp_sid_coalesced_hpd_low_test),
 	KUNIT_CASE(cd321x_restore_ignores_fault_budget_test),
 	{}
 };

@@ -606,7 +606,11 @@
 			apple,ppm-filter-time-constant-ms = <34>;
 			apple,ppm-ki = <205.0>;
 			apple,ppm-kp = <0.75>;
+			apple,pwr-filter-time-constant = <313>;
+			apple,pwr-integral-gain = <0.0202129>;
+			apple,pwr-integral-min-clamp = <0>;
 			apple,pwr-min-duty-cycle = <40>;
+			apple,pwr-proportional-gain = <5.2831855>;
 			apple,core-leak-coef = <1920.0>;
 			apple,sram-leak-coef = <74.0>;
 		};
@@ -792,6 +796,7 @@
 
 		dcp: dcp@231c00000 {
 			compatible = "apple,t8112-dcp", "apple,dcp";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 5 0x8 0x00000000 0x7 0xffff0000>;
@@ -1309,6 +1314,47 @@
 			#size-cells = <1>;
 			reg = <0x2 0x3b700000 0 0x14000>;
 			/* child nodes are added in t8103-pmgr.dtsi */
+		};
+
+		dcp_power: display-power@23b700000 {
+			compatible = "apple,t8112-display-power", "apple,t8103-display-power";
+			reg = <0x2 0x3b700000 0x0 0x14000>;
+			reg-names = "ps";
+		};
+
+		sleep: sleep@23b700000 {
+			compatible = "apple,t8112-sleep";
+			reg = <0x2 0x3b700000 0x0 0x14000>,
+			      <0x2 0x3b724000 0x0 0x4000>,
+			      <0x2 0x3b734000 0x0 0x10>,
+			      <0x2 0x3b760000 0x0 0x4000>,
+			      <0x2 0x3b780000 0x0 0x8>,
+			      <0x2 0x3d2d4000 0x0 0x4>,
+			      <0x2 0x3d2b0000 0x0 0x30>,
+			      <0x2 0x3d714000 0x0 0x100>,
+			      <0x2 0x3d004000 0x0 0x48>,
+			      <0x2 0x3d280000 0x0 0x4000>,
+			      <0x2 0x3b000000 0x0 0x70000>,
+			      <0x2 0x0001c000 0x0 0x4000>,
+			      <0x2 0x00024000 0x0 0x1000>,
+			      <0x2 0x00064000 0x0 0x1000>,
+			      <0x2 0x000a4000 0x0 0x1000>,
+			      <0x2 0x000e4000 0x0 0x1000>,
+			      <0x2 0x01000000 0x0 0x1000>;
+			reg-names = "ps", "pwrgate", "cpu-start", "cllt",
+				    "cluster", "commit", "wdt", "spmi",
+				    "wake", "ps-aon", "clk-mux",
+				    "mcc-ctl", "mcc-a", "mcc-b", "mcc-c",
+				    "mcc-d", "mcc-e";
+			apple,display-coprocessors = <&dcp>;
+			apple,pinctrl = <&pinctrl_ap>;
+			/*
+			 * The SoC's wake controller sources every T8112 board has: the AOP, NUB
+			 * (PMU RTC alarm 58), SMC and both ATC ports. Boards with an MTP add its
+			 * sources (229, 231, 248).
+			 */
+			apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147
+					     154 155 156 157>;
 		};
 
 		cio_reset: reset-controller@23b790000 {
@@ -1870,6 +1916,7 @@
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
 			iommus = <&sep_dart 0>;
+			power-domains = <&ps_sep>, <&ps_gpio>;
 			status = "disabled";
 		};
 
@@ -2006,6 +2053,7 @@
 
 		dcpext: dcp@271c00000 {
 			compatible = "apple,t8112-dcpext", "apple,dcpext";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 5 0x8 0x00000000 0x7 0xffff0000>;

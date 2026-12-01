@@ -652,10 +652,8 @@ static int dptxport_request_display(void *s)
 static int dptxport_set_hpd_timeout(void *s, bool on, int t) { (void)t; return dptxport_set_hpd(s, on); }
 /* The pre-split condition: neither a USB4 output nor a T602X tunnel machine here. */
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { return dcp_is_usb4_output(d) && apple_dp_tunnel_t602x(); }
-/* An H17P display is not a T6030 dcpext (dcp->external): no scanout to fault or restore. */
+/* An H17P display is not a T6030 dcpext (dcp->external). */
 #define smp_store_release(p, v) (*(p) = (v))
-static bool dcpext_scanout_terminal(struct apple_dcp *d) { (void)d; return false; }
-static void dcpext_scanout_link_restored(struct apple_dcp *d) { (void)d; assert(!"T6030 dcpext path in an H17P scenario"); }
 static bool iomfb_v14_7_external_ready(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return false; }
 static int iomfb_v14_7_external_open(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return -ENODEV; }
 '''
@@ -1288,7 +1286,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext;
+    bool s2r,s2r_ext,external_processor;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -1647,7 +1645,11 @@ static bool of_device_is_compatible(struct device_node *n, const char *s)
     return n->external && (!strcmp(s, "apple,t8140-dcpext") || !strcmp(s, "apple,dcpext"));
 }
 static bool of_property_present(struct device_node *n, const char *s)
-{ assert(!strcmp(s, "phys")); return n->phys; }
+{
+    if (!strcmp(s, "hdmi-hpd-gpios"))
+        return false; /* No pipeline here has a fixed HDMI output. */
+    assert(!strcmp(s, "phys")); return n->phys;
+}
 #define for_each_matching_node(np, table) \
     for (unsigned int node_i = 0; node_i < 2 && ((np) = &nodes[node_i]); node_i++)
 #define for_each_endpoint_of_node(np, endpoint) \

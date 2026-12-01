@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/workqueue.h>
 
 #include "edac_module.h"
@@ -268,11 +269,33 @@ VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_rearm);
 
+/*
+ * A wake from system sleep latches some sources (the DT's apple,wake-latched-sources): the line
+ * is raised once by the wake and stays asserted until the next sleep. Each wake opens a window
+ * for them in which that assertion is expected and counted, not reported. The window closes once
+ * the line has stayed quiet for a minute, timed from the wake: the last unmask may have been long
+ * before the sleep.
+ */
+VISIBLE_IF_KUNIT void apple_soc_edac_open_wake_windows(struct apple_soc_edac *edac)
+{
+	unsigned int i;
+
+	for (i = 0; i < edac->hw->num_irqs; i++) {
+		struct apple_soc_edac_irq *irq_data = &edac->irqs[i];
+
+		if (!irq_data->source || !irq_data->wake_latched)
+			continue;
+		irq_data->armed_jiffies = jiffies;
+		WRITE_ONCE(irq_data->wake_window, true);
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_open_wake_windows);
+
 VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 {
 	struct apple_soc_edac_irq *irq_data = data;
 	struct apple_soc_edac *edac = irq_data->edac;
-	bool error, cleared;
+	bool error, cleared, expected;
 	char msg[64];
 
 	snprintf(msg, sizeof(msg), "%s source %u", irq_data->source,
@@ -310,7 +333,22 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	/* No status was pending, or this source has no clear contract. */
 	disable_irq_nosync(irq);
 
-	if (!irq_data->ni && (!edac->hw->num_status_regs || irq_data->index < 45)) {
+	/*
+	 * A wake-latched line inside its window is the wake's own assertion. One that had stayed
+	 * quiet for a minute after its last unmask had cleared, so this is a new event: the
+	 * window closes and it reports.
+	 */
+	expected = READ_ONCE(irq_data->wake_window);
+	if (expected && time_after(jiffies, irq_data->armed_jiffies +
+					   msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
+		WRITE_ONCE(irq_data->wake_window, false);
+		expected = false;
+	}
+	if (expected) {
+		irq_data->wake_events++;
+		dev_dbg(edac->dev, "%s asserted since the wake (%u), not reported\n", msg,
+			irq_data->wake_events);
+	} else if (!irq_data->ni && (!edac->hw->num_status_regs || irq_data->index < 45)) {
 		edac_device_handle_ue(edac->dci, 0, 0, msg);
 		dev_err_ratelimited(edac->dev,
 				    "hardware error: %s (IRQ %d)\n", msg, irq);
@@ -366,7 +404,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 	struct apple_soc_edac *edac;
 	unsigned int requested = 0;
 	unsigned int i;
-	int ret;
+	int ret, n;
 
 	hw = device_get_match_data(&pdev->dev);
 	if (!hw)
@@ -451,6 +489,17 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		requested++;
 	}
 
+	n = of_property_count_u32_elems(pdev->dev.of_node, "apple,wake-latched-sources");
+	for (i = 0; n > 0 && i < n; i++) {
+		u32 idx;
+
+		if (of_property_read_u32_index(pdev->dev.of_node, "apple,wake-latched-sources",
+					       i, &idx) || idx >= hw->num_irqs ||
+		    !edac->irqs[idx].source)
+			continue;
+		edac->irqs[idx].wake_latched = true;
+	}
+
 	for (i = 0; i < hw->num_irqs; i++) {
 		if (edac->irqs[i].source)
 			enable_irq(edac->irqs[i].irq);
@@ -499,11 +548,23 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_of_match);
 MODULE_DEVICE_TABLE(of, apple_soc_edac_of_match);
 
+/* Before the lines are unmasked again at the wake, so the wake's own assertion lands inside. */
+static int apple_soc_edac_resume_noirq(struct device *dev)
+{
+	apple_soc_edac_open_wake_windows(dev_get_drvdata(dev));
+	return 0;
+}
+
+static const struct dev_pm_ops apple_soc_edac_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, apple_soc_edac_resume_noirq)
+};
+
 static struct platform_driver apple_soc_edac_driver = {
 	.probe = apple_soc_edac_probe,
 	.remove = apple_soc_edac_remove,
 	.driver = {
 		.name = APPLE_SOC_EDAC_NAME,
+		.pm = pm_sleep_ptr(&apple_soc_edac_pm_ops),
 		.of_match_table = apple_soc_edac_of_match,
 	},
 };
