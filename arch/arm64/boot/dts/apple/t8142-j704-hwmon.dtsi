@@ -7,6 +7,11 @@
 #include "hwmon-fan.dtsi"
 
 &smc_hwmon {
+	temperature-tcmb {
+		apple,key-id = "TCMb";
+		label = "CPU TCMb";
+	};
+
 	fan-f0ac {
 		/* This SMC names the fan mode key in lower case. */
 		apple,fan-mode = "F0md";
