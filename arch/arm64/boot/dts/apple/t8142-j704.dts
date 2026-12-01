@@ -234,6 +234,8 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cluster-floor;
 		};
 	};
 };

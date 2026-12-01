@@ -741,6 +741,11 @@
 	apple,pmp = <&pmp>;
 };
 
+/* The ANE engine clock follows the second P cluster's frequency here */
+&clpc {
+	apple,ane-cluster-floor;
+};
+
 #include "t6040-pmgr.dtsi"
 
 /* Display power words and chains: two external pipes, not T6041's four. */

@@ -106,9 +106,9 @@ enum apple_clpc_rail {
  * @ane_cluster: /cpus/cpu-map cluster whose CPUs' frequency the ANE engine
  *	speed follows
  * @ane_cluster_khz: minimum frequency of that cluster while ANE work is in
- *	flight; 0 for none
- * @ane_cluster_machine: the machine compatible the cluster floor was
- *	measured on; SoCs sharing this CLPC without it get no cluster floor
+ *	flight; 0 for none. It applies only where the node has
+ *	apple,ane-cluster-floor (the machines it was measured on); SoCs sharing
+ *	this table without the property get no cluster floor
  * @gpu_input: the GPU driver reports its work in flight through
  *	apple_clpc_gpu_get(); while there is some, both rails go to the top
  *	of @map (or @gpu where higher), or to @gpu_busy if enabled from the DT
@@ -131,9 +131,6 @@ enum apple_clpc_rail {
  *	apple,low-power-frequency-max-mhz; 0 for none
  * @low_power_mw: package power (the SMC's PHPC key) the low-power profile
  *	holds the CPU clusters to; 0 for none
- * @high_power_machine: the machine compatible that had High Power mode from
- *	this table before the board DT carried "apple,high-power-mode"; kept so
- *	that a DTB without the property keeps High Power mode. NULL for none
  */
 struct apple_clpc_hw {
 	unsigned int rail[APPLE_CLPC_RAILS];
@@ -153,11 +150,9 @@ struct apple_clpc_hw {
 	u8 ane[APPLE_CLPC_RAILS];
 	unsigned int ane_cluster;
 	unsigned int ane_cluster_khz;
-	const char *ane_cluster_machine;
 	bool idle_on_time;
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
-	const char *high_power_machine;
 };
 
 struct apple_clpc_cluster {
@@ -1945,12 +1940,6 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	 * own low-power CPU budget.
 	 */
 	high_power = of_property_read_bool(dev->of_node, "apple,high-power-mode");
-	/*
-	 * A DTB from before the property (the ESP copy can lag the kernel)
-	 * keeps High Power mode where this table already gave it.
-	 */
-	if (!high_power && clpc->hw->high_power_machine)
-		high_power = of_machine_is_compatible(clpc->hw->high_power_machine);
 	if ((clpc->low_power_khz || high_power) &&
 	    IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) {
 		/*
@@ -2005,7 +1994,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 				clpc->ane_states[rail] = clpc->hw->ane[rail];
 		}
 		if (clpc->ane && clpc->hw->ane_cluster_khz &&
-		    of_machine_is_compatible(clpc->hw->ane_cluster_machine)) {
+		    of_property_read_bool(dev->of_node, "apple,ane-cluster-floor")) {
 			clpc->ane_cpu = apple_clpc_cluster_cpu(clpc->hw->ane_cluster);
 			if (clpc->ane_cpu >= 0) {
 				clpc->policy_nb.notifier_call = apple_clpc_policy_notify;
@@ -2304,7 +2293,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 2 },
 	.ane_cluster = 2,
 	.ane_cluster_khz = 3756000,
-	.ane_cluster_machine = "apple,t6040",
 };
 
 /*
@@ -2382,7 +2370,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t8142 = {
 	 */
 	.ane_cluster = 1,
 	.ane_cluster_khz = 4176000,
-	.ane_cluster_machine = "apple,t8142",
 };
 
 /*
@@ -3155,11 +3142,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 	.low_power_mw = 15000,
-	/*
-	 * Only for DTBs without apple,high-power-mode: the 14-inch M5 Pro had
-	 * High Power mode here first. The record is as macOS 27.0 writes it there.
-	 */
-	.high_power_machine = "apple,j714s",
 };
 
 static const struct of_device_id apple_clpc_of_match[] = {

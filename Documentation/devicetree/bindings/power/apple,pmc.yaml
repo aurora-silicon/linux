@@ -285,6 +285,14 @@ patternProperties:
           platform profile holds the CPU clusters to it, up to the next
           frequency of their tables.
 
+      apple,ane-cluster-floor:
+        type: boolean
+        description:
+          The Neural Engine's clock follows the frequency of a CPU cluster on
+          this machine, so while ANE work is in flight that cluster is held at
+          the compatible's measured minimum frequency. Without it, ANE work
+          gets only the memory and fabric floor.
+
       apple,gpu-busy-memory-states:
         $ref: /schemas/types.yaml#/definitions/uint32-matrix
         description:
