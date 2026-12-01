@@ -387,6 +387,70 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_idle_wq));
 }
 
+/*
+ * Open DP audio DMA users keep an idle-capable external DCP eligible-blocked
+ * and re-arm idle power-off once released, while non-DCP test devices no-op.
+ */
+static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
+{
+	static const char compat[] = "apple,t8142-dcpext";
+	struct property props[] = {
+		{ .name = "apple,display-power", .next = &props[1] },
+		{ .name = "compatible", .length = sizeof(compat),
+		  .value = (void *)compat },
+	};
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = props,
+	};
+	struct device dev = {
+		.init_name = "dcp-ext-idle-audio-test",
+		.of_node = &node,
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp->hw.s2r_untested = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->rtk = (void *)1;
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp),
+			0);
+
+	/* Non-apple_dcp device (as used in standalone audio KUnit tests) is a no-op. */
+	KUNIT_EXPECT_EQ(test, dcp_audio_dma_get(&dev), 0);
+	dcp_audio_dma_put(&dev);
+
+	dev.driver = &apple_platform_driver.driver;
+	dev_set_drvdata(&dev, dcp);
+	dcp_ext_idle_open(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(dcp));
+
+	KUNIT_EXPECT_EQ(test, dcp_audio_dma_get(&dev), 0);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_audio_users, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+
+	dcp_audio_dma_put(&dev);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_audio_users, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_idle_wq));
+
+	dcp_ext_idle_close(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp_audio_dma_get(&dev), -ENODEV);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
@@ -394,6 +458,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
+	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	{}
 };
 

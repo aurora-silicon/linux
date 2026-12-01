@@ -772,10 +772,11 @@ struct apple_atcphy;
  * @sleep_drops_common: Deep sleep lowers the common power domain behind
  *                      genpd's back, so resume must mark @pd_was_off even
  *                      without a genpd power-off notification
- * @idle_power_off: Let an idle PHY runtime-suspend, so that its power domain
- *                  can also drop while the system runs, see atcphy_rpm_get().
- *                  Only for PHYs without DisplayPort, whose phy ops and tunnel
- *                  calls take no runtime PM reference
+ * @idle_power_off: Default-enable runtime idle power-off even when the DT
+ *                  node lacks @apple,idle-power-off (for older T8132 DTs);
+ *                  other PHYs with @restore_after_pd_off require
+ *                  @apple,idle-power-off, and the DT power-domain hierarchy
+ *                  must still allow power-off, see atcphy_rpm_get()
  * @no_ss_device: No SuperSpeed device mode. .validate refuses PHY_MODE_USB_DEVICE
  *                on the USB3 PHY, so that the controller sets itself up as a
  *                high-speed device, and a device role keeps the lanes off USB3
@@ -2641,6 +2642,7 @@ static int atcphy_disable_dp_aux(struct apple_atcphy *atcphy)
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK1_ENABLE);
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK2_ENABLE);
+	atcphy->dp_link_rate = -1;
 	return 0;
 }
 
@@ -2857,6 +2859,87 @@ static int atcphy_dp_configure_lane(struct apple_atcphy *atcphy, enum atcphy_lan
 	return 0;
 }
 
+static void atcphy_dp_stop_lane(struct apple_atcphy *atcphy, enum atcphy_lane lane)
+{
+	void __iomem *tx_shm, *rx_shm, *rx_top;
+
+	lockdep_assert_held(&atcphy->lock);
+
+	switch (lane) {
+	case APPLE_ATCPHY_LANE_0:
+		tx_shm = atcphy->regs.core + LN0_AUSPMA_TX_SHM;
+		rx_shm = atcphy->regs.core + LN0_AUSPMA_RX_SHM;
+		rx_top = atcphy->regs.core + LN0_AUSPMA_RX_TOP;
+		break;
+	case APPLE_ATCPHY_LANE_1:
+		tx_shm = atcphy->regs.core + LN1_AUSPMA_TX_SHM;
+		rx_shm = atcphy->regs.core + LN1_AUSPMA_RX_SHM;
+		rx_top = atcphy->regs.core + LN1_AUSPMA_RX_TOP;
+		break;
+	default:
+		return;
+	}
+
+	/* Put TXA into High-Z, stop its clock and power down LDOCLK. */
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_HIZ);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_HIZ_OV);
+
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_CLK_EN);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_CLK_EN_OV);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_RESET);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_RESET_OV);
+
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_EN);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_EN_OV);
+
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG_OV);
+	usleep_range(10, 20);
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML_OV);
+	usleep_range(10, 20);
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_BIG);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_BIG_OV);
+	usleep_range(10, 20);
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_SML);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_SML_OV);
+	usleep_range(10, 20);
+
+	/* Stop RXA-as-TX clock, disable its driver and power down DTVREG/VREF. */
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0, LN_TX_CLK_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0, LN_TX_CLK_EN_OV);
+
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_RST);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_RST_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_EN_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_BIG_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_BIG_EN_OV);
+	usleep_range(10, 20);
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_SML_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_SML_EN_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_EN_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_top + LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE, LN_RX_TXMODE);
+
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_CLR);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_CLR_OV);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N_OV);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_EN_OV);
+}
+
 static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
 {
 	int ret;
@@ -2879,6 +2962,52 @@ static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
 	return ret;
 }
 
+static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
+
+static int atcphy_dp_stop(struct apple_atcphy *atcphy)
+{
+	const struct atcphy_mode_configuration *mode_cfg;
+	int ret, err;
+	u32 reg;
+
+	guard(mutex)(&atcphy->lock);
+	if (atcphy->mode_dirty || atcphy->pipe_pending)
+		return -EBUSY;
+	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
+		return -EBUSY;
+	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP) {
+		atcphy->dp_link_rate = -1;
+		return 0;
+	}
+	if (atcphy->dp_link_rate < 0)
+		return 0;
+
+	atcphy_restore_after_pd_off(atcphy);
+	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
+
+	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
+	if (mode_cfg->dp_lane[0])
+		atcphy_dp_stop_lane(atcphy, APPLE_ATCPHY_LANE_0);
+	if (mode_cfg->dp_lane[1])
+		atcphy_dp_stop_lane(atcphy, APPLE_ATCPHY_LANE_1);
+
+	core_clear32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_DRVR_EN);
+	ret = atcphy_auspll_apb_command(atcphy, 3);
+	err = readl_poll_timeout(atcphy->regs.core + ACIOPHY_DP_PCLK_STAT, reg,
+				 !(reg & ACIOPHY_AUSPLL_LOCK), 10, 10000);
+	if (!ret)
+		ret = err;
+
+	atcphy->dp_link_rate = -1;
+	if (ret)
+		dev_err(atcphy->dev, "DP link shutdown incomplete: %d (PCLK_STAT=%08x)\n",
+			ret, readl(atcphy->regs.core + ACIOPHY_DP_PCLK_STAT));
+	else
+		dev_dbg(atcphy->dev, "DP link stopped\n");
+	return ret;
+}
+
 static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_rate lr)
 {
 	const struct atcphy_dp_link_rate_configuration *cfg;
@@ -2893,6 +3022,7 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	/* the AUSPLL is in use as the Thunderbolt DP tunnel pixel clock */
 	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
 		return -EBUSY;
+	atcphy_restore_after_pd_off(atcphy);
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	cfg = &dp_lr_config[lr];
 
@@ -5424,14 +5554,28 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 		case 8100:
 			link_rate = ATCPHY_DP_LINK_RATE_HBR3;
 			break;
-		case 0:
-			return 0;
+		case 0: {
+			/* Stopping the link writes the PHY too, so power it first. */
+			int ret = atcphy_rpm_get(atcphy);
+
+			if (ret < 0)
+				return ret;
+			ret = atcphy_dp_stop(atcphy);
+			atcphy_rpm_put(atcphy);
+			return ret;
+		}
 		default:
 			dev_err(atcphy->dev, "Unsupported link rate: %d\n", opts->link_rate);
 			return -EINVAL;
 		}
 
-		return atcphy_dp_configure(atcphy, link_rate);
+		int ret = atcphy_rpm_get(atcphy);
+
+		if (ret < 0)
+			return ret;
+		ret = atcphy_dp_configure(atcphy, link_rate);
+		atcphy_rpm_put(atcphy);
+		return ret;
 	}
 
 	return 0;
@@ -5582,6 +5726,15 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 			return ret;
 	}
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->idle_rpm &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_TBT) {
+		if (!rate) {
+			atcphy->tunnel_users &= ~BIT(dpin);
+			return 0;
+		}
+		return -EBUSY;
+	}
 	if (!rate) {
 		if (apple_atc_tunnel_is_t8103_style()) {
 			/*
@@ -7725,6 +7878,50 @@ static int atcphy_probe_power_domains(struct apple_atcphy *atcphy)
 	return 0;
 }
 
+/*
+ * A PHY can power off at runtime only when its DT power domain can drop:
+ * neither the domain itself nor all of its parent domains carry
+ * apple,always-on (where ps_atcN_usb has ps_atcN_usb_aon plus ps_atcN_common,
+ * idle power-off drops ps_atcN_common while ps_atcN_usb_aon stays on for DWC3).
+ */
+static bool atcphy_pd_can_power_off(const struct device_node *np)
+{
+	struct device_node *pd_np __free(device_node) = of_parse_phandle(np, "power-domains", 0);
+	struct of_phandle_iterator it;
+	bool has_parents = false;
+	int err;
+
+	if (!pd_np || of_property_read_bool(pd_np, "apple,always-on"))
+		return false;
+	of_for_each_phandle(&it, err, pd_np, "power-domains", "#power-domain-cells", -1) {
+		has_parents = true;
+		if (!of_property_read_bool(it.node, "apple,always-on")) {
+			of_node_put(it.node);
+			return true;
+		}
+	}
+	if (err != -ENOENT)
+		return false;
+	return !has_parents;
+}
+
+/*
+ * Enable runtime idle power-off only when the PHY can restore state after
+ * power loss, either the hardware variant defaults it on for older DTs or the
+ * DT node explicitly advertises apple,idle-power-off, and its DT power-domain
+ * hierarchy allows power-off.
+ */
+static bool atcphy_can_idle_power_off(const struct atcphy_hw *hw,
+				      const struct device_node *np)
+{
+	if (!hw->restore_after_pd_off)
+		return false;
+	if (!hw->idle_power_off &&
+	    !of_property_read_bool(np, "apple,idle-power-off"))
+		return false;
+	return atcphy_pd_can_power_off(np);
+}
+
 static void atcphy_sleep_finish_work(struct work_struct *work);
 
 static int atcphy_probe(struct platform_device *pdev)
@@ -7789,10 +7986,12 @@ static int atcphy_probe(struct platform_device *pdev)
 	followed = atcphy_probe_pd_notifier(atcphy);
 
 	/*
-	 * Only a PHY that follows its domain may let it drop. Before the PHYs are
-	 * created, so that they follow runtime PM too.
+	 * Only a PHY that follows its domain, advertises idle power-off (or
+	 * defaults it on for older DTs), and has a droppable DT power-domain
+	 * hierarchy may let it drop. Before the PHYs are created, so that they
+	 * follow runtime PM too.
 	 */
-	if (atcphy->hw->idle_power_off && followed) {
+	if (followed && atcphy_can_idle_power_off(atcphy->hw, dev->of_node)) {
 		pm_runtime_set_autosuspend_delay(dev, ATCPHY_AUTOSUSPEND_MS);
 		pm_runtime_use_autosuspend(dev);
 		ret = devm_pm_runtime_set_active_enabled(dev);

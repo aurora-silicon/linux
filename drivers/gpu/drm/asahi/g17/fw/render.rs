@@ -16,10 +16,7 @@ pub(crate) mod storage;
 
 use kernel::prelude::*;
 
-use super::kick::{
-    KickTimestamp, McacheClass, McacheRange, McacheTable, RegisterArray, RegisterArrayBinding,
-    RegisterWrite, WriteRange, MCACHE_INLINE_RANGES,
-};
+use super::kick::{KickTimestamp, RegisterArray, RegisterArrayBinding, RegisterWrite};
 use super::queue::CommandTag;
 use super::{
     clear, offset_va, sampler_max, stamp_value, timestamp_end_va, work_key, ObjectIds, UNK_0A599,
@@ -28,13 +25,8 @@ use super::{
 
 /// Size of a tiling descriptor.
 pub(crate) const TA_DESCRIPTOR_SIZE: usize = 0x9c0;
-/// Size of a [`FragmentSlot`]: the descriptor and its MCache spill table.
+/// Size of a [`FragmentSlot`], the stride of fragment descriptors.
 pub(crate) const FRAGMENT_SLOT_SIZE: usize = 0x2380;
-/// Write ranges of one fragment pass: its attachments and the auxiliary
-/// framebuffer.
-pub(crate) const MCACHE_RANGES_MAX: usize = 17;
-/// Size of the auxiliary framebuffer of a pass.
-pub(crate) const AUX_FB_SIZE: u64 = 0x8000;
 
 /// QoS class of tiling kicks.
 pub(crate) const TA_QOS_CLASS: u8 = 0x0c;
@@ -388,8 +380,9 @@ pub(crate) struct RenderArgs<'a> {
     pub(crate) resources: &'a RenderResources,
     /// Submission ordinal of the render queue pair, from zero.
     pub(crate) ordinal: u64,
-    /// No earlier render of the queue pair is in flight at submit.
-    pub(crate) pair_idle: bool,
+    /// Whether the tiling descriptor requests a firmware tiling-completion
+    /// notification ([`TaDescriptor::first_kick`]).
+    pub(crate) ta_notify: bool,
     /// Tiling stage.
     pub(crate) ta: RenderStage,
     /// Fragment stage.
@@ -1203,11 +1196,24 @@ pub(crate) struct TaDescriptor {
     /// QID of the tiling queue.
     pub(crate) qid: u32,
     pub(crate) unk_8be: u32,
-    /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the
-    /// same position. Set on every kick, the firmware also notifies the host of each pass's
-    /// tiling completion, which no retirement needs. On 25G83 a render submitted to an idle
-    /// pair keeps it set: without the notification such a render completes later (render d1
-    /// +12%, two clients at depth 1 +18-24%), while queued renders gain 5-7% without it.
+    /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the same
+    /// position. When set on a subsequent kick, the firmware also notifies the host when that
+    /// pass's tiling stage completes. That is a retirement policy, not a descriptor layout, so
+    /// every firmware build that uses [`TaDescriptor::write`] (25G83, 25F84, 26B123, and 26A428;
+    /// M5 uses `write_m5_commands` and is unaffected) follows [`RenderArgs::ta_notify`]
+    /// (`crate::g17::queue::render::ta_notify`).
+    ///
+    /// Setting it on every kick eliminated multi-pass poll stalls past the 32-render in-flight
+    /// window (J616C HZ=250 100-pass 8.8 -> 1.6 ms; M4 Pro HZ=1000 32-200 passes -36 to -39%;
+    /// A18 Pro 26A428 HZ=1000 32-200 passes -13 to -24%), at the cost of extra firmware IRQs on
+    /// single-pass streams (M4 Pro +4-8%, A18 Pro +6-9% at d4-d64) and small multi-pass frames
+    /// (A18 Pro 16-pass mean +10.8%, p99 0.495 -> 1.378 ms, IRQs 14x). Setting it on an idle
+    /// pair keeps depth-1 latency (M4 Pro d1 +12% without it), while deep multi-pass batches
+    /// request strided notifications once the active ring is at least half full plus on the kick
+    /// that fills the window (J616C HZ=1000: 16-pass unchanged at 0.099 -> 0.096 ms and 1.00x
+    /// firmware IRQs, 24-200 passes -22% to -72%, render.light d16 +0.1%, d32 +0.5%). The render
+    /// kick entry's event mask ([`RENDER_KICK_EVENT_MASK`]) is no substitute: it lists events
+    /// the kick waits on ([`super::m5::compute::kick_event_mask`]), not one its completion raises.
     pub(crate) first_kick: u32,
     /// Completion value of the tiling kick (see
     /// [`KickTimestamp::completion_value`]).
@@ -1314,10 +1320,7 @@ impl TaDescriptor {
         self.aux_stamp_va = args.ta.aux_stamp_va;
         self.stamp_value_2 = stamp_value;
         self.qid = args.ta.qid.into();
-        self.first_kick = match args.programs == RegisterPrograms::V25G83 {
-            true => u32::from(args.ordinal == 0 || args.pair_idle),
-            false => u32::from(args.ordinal == 0),
-        };
+        self.first_kick = u32::from(args.ta_notify);
         self.current_id = resources.ta_ids.current.into();
         self.ordinal = args.ordinal as u32;
         self.timestamp_start_va = resources.timestamp_va;
@@ -1576,24 +1579,23 @@ impl FragmentDescriptor {
     }
 }
 
-/// A fragment descriptor followed by room for an MCache table that does not
-/// fit its first register array.
+/// A fragment descriptor in its slot.
+///
+/// Fragment kicks name no MCache table, so nothing follows the descriptor;
+/// the slot keeps the room an MCache table of more than
+/// [`super::kick::MCACHE_INLINE_RANGES`] ranges once took, leaving the slot
+/// stride unchanged.
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct FragmentSlot {
     /// The descriptor.
     pub(crate) descriptor: FragmentDescriptor,
-    /// MCache table of more than [`MCACHE_INLINE_RANGES`] ranges.
-    pub(crate) mcache: [McacheRange; MCACHE_RANGES_MAX],
-    pub(crate) pad_2350: [u8; 0x30],
+    pub(crate) pad: [u8; FRAGMENT_SLOT_SIZE - size_of::<FragmentDescriptor>()],
 }
 
 static_assert!(size_of::<FragmentSlot>() == FRAGMENT_SLOT_SIZE);
 
 impl FragmentSlot {
-    const INLINE_MCACHE_OFFSET: u64 =
-        FragmentDescriptor::array_offset(0) + core::mem::offset_of!(RegisterArray, mcache) as u64;
-    const SPILL_MCACHE_OFFSET: u64 = core::mem::offset_of!(Self, mcache) as u64;
     const UNK_2110: u32 = u32::MAX;
     const UNK_2124: [u32; 2] = [1, 1];
     const UNK_21CC: u8 = 0x53;
@@ -1604,11 +1606,8 @@ impl FragmentSlot {
     const UNK_1FAC_BASE: u64 = 0x300;
     const UNK_1FAC_TIB_SHIFT: u32 = 33;
 
-    /// Writes the complete descriptor except the completion link and the
-    /// MCache table.
-    ///
-    /// The spill table is left as it is: a kick entry names it only after
-    /// [`Self::set_mcache`] rewrote it, so stale bytes there are never read.
+    /// Writes the complete descriptor except the completion link. The padding
+    /// after it is never read.
     pub(crate) fn write(&mut self, args: &RenderArgs<'_>) -> Result {
         let pass = args.pass;
         let resources = args.resources;
@@ -1711,46 +1710,6 @@ impl FragmentSlot {
     pub(crate) fn set_completion_link(&mut self, fragment: KickTimestamp, pass_seq: u8) {
         self.descriptor.pass_seq = pass_seq;
         self.descriptor.completion = fragment.completion_value(pass_seq);
-    }
-
-    /// Writes the MCache table of the pass: the auxiliary framebuffer at
-    /// `aux_fb_va`, then `attachments`, translated in UAT context `context`.
-    /// `slot_va` is the GPU address of this slot as seen by the pass's VM.
-    ///
-    /// Returns the table for the fragment kick entry, or `None` when the pass
-    /// has no attachments.
-    pub(crate) fn set_mcache(
-        &mut self,
-        slot_va: u64,
-        aux_fb_va: u64,
-        attachments: &[WriteRange],
-        context: u8,
-    ) -> Result<Option<McacheTable>> {
-        if attachments.is_empty() {
-            return Ok(None);
-        }
-        let count = attachments.len() + 1;
-        if count > MCACHE_RANGES_MAX {
-            return Err(EINVAL);
-        }
-        let (offset, ranges) = if count <= MCACHE_INLINE_RANGES {
-            (
-                Self::INLINE_MCACHE_OFFSET,
-                &mut self.descriptor.arrays[0].mcache[..count],
-            )
-        } else {
-            (Self::SPILL_MCACHE_OFFSET, &mut self.mcache[..count])
-        };
-        let table = McacheTable::new(offset_va(slot_va, offset)?, count)?;
-        let aux_fb = WriteRange {
-            va: aux_fb_va,
-            size: AUX_FB_SIZE,
-        };
-        ranges[0] = McacheRange::new(&aux_fb, McacheClass::AuxFramebuffer, context)?;
-        for (range, attachment) in ranges[1..].iter_mut().zip(attachments) {
-            *range = McacheRange::new(attachment, McacheClass::Attachment, context)?;
-        }
-        Ok(Some(table))
     }
 }
 
@@ -1883,7 +1842,7 @@ mod ta_mode_tests {
             resources,
             ray_query: [ray; 2],
             ordinal: 0,
-            pair_idle: true,
+            ta_notify: true,
             ta: stage,
             fragment: stage,
             programs: RegisterPrograms::V25G83,
@@ -1988,6 +1947,35 @@ mod ta_mode_tests {
             for (old, new) in before.iter().zip(&after) {
                 assert_eq!((old.reg, old.value), (new.reg, new.value));
                 assert_ne!({ new.reg }, 0x1c890);
+            }
+        }
+    }
+
+    #[test]
+    fn ta_descriptor_first_kick_follows_ta_notify_across_all_programs() {
+        let (pass, resources) = fixture();
+        let mut desc = KBox::<TaDescriptor>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: `TaDescriptor` implements `Zeroable` and is rewritten by `write()`.
+        unsafe {
+            core::ptr::write_bytes(desc.as_mut_ptr(), 0, 1);
+        }
+        // SAFETY: The descriptor was zero-initialized above.
+        let mut desc = unsafe { desc.assume_init() };
+        for programs in [RegisterPrograms::V25G83, RegisterPrograms::G17P] {
+            for (ordinal, ta_notify) in [(0, true), (1, false), (16, true), (31, false), (31, true)]
+            {
+                let mut args = args(&pass, &resources, false);
+                args.programs = programs;
+                args.ordinal = ordinal;
+                args.ta_notify = ta_notify;
+                desc.write(&args).unwrap();
+                assert_eq!({ desc.first_kick }, u32::from(ta_notify));
+                let expected_93e = if ordinal == 0 {
+                    TaDescriptor::UNK_93E_FIRST_KICK
+                } else {
+                    [0, 0]
+                };
+                assert_eq!({ desc.unk_93e }, expected_93e);
             }
         }
     }

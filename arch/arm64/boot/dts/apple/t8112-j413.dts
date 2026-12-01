@@ -23,8 +23,6 @@
 	aliases {
 		bluetooth0 = &bluetooth0;
 		keyboard = &keyboard;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		sep = &sep;
 		wifi0 = &wifi0;
 	};
@@ -597,4 +595,9 @@
 
 &hpm1 {
 	apple,sleep-ssps;
+};
+
+/* The SoC's wake sources plus the MTP's (keyboard and trackpad). */
+&sleep {
+	apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147 154 155 156 157 229 231 248>;
 };
