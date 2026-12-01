@@ -717,6 +717,7 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->iomfb.timeout, iomfb_queue_timeout);
 	INIT_DELAYED_WORK(&dcp->iomfb.backlight_retry, iomfb_backlight_retry);
 	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, iomfb_edr_tick);
+	init_waitqueue_head(&dcp->channels_idle_wq);
 	spin_lock_init(&dcp->v27_idle_lock);
 	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, iomfb_v27_idle_cache_work);
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
