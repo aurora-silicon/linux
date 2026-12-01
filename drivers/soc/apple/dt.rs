@@ -310,6 +310,24 @@ pub(crate) fn registration_already_sent(sep: &DtNode) -> bool {
     sep.has_property(REGISTERED_PROP)
 }
 
+/// Drop the marker of an earlier registration, once the enclave it went to is
+/// known to be gone (a hibernation image restored over a boot that started the
+/// enclave again): the marker came back with the image's device tree.
+pub(crate) fn clear_registration_sent(sep: &DtNode) -> Result<()> {
+    // SAFETY: `sep.0` is a live node and the name is NUL-terminated; a NULL
+    // length pointer is accepted.
+    let prop = unsafe {
+        bindings::of_find_property(sep.0, REGISTERED_PROP.as_char_ptr(), core::ptr::null_mut())
+    };
+    if prop.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `prop` is a property of the live node `sep.0`, just looked up;
+    // the core keeps a removed property on the node's dead list, so it is not
+    // freed under a reader.
+    to_result(unsafe { bindings::of_remove_property(sep.0, prop) })
+}
+
 pub(crate) fn mark_registration_sent(sep: &DtNode, iova: u64) -> Result<()> {
     let cells = [(iova >> 32) as u32, iova as u32];
     with_changeset(|cs| {

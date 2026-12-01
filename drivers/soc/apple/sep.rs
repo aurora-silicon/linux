@@ -612,11 +612,6 @@ impl EndpointTable {
         }
     }
 
-    /// Forget every discovered endpoint, before the enclave is re-booted.
-    fn clear(&mut self) {
-        self.eps.clear();
-    }
-
     fn slot(&mut self, id: u8) -> Result<usize> {
         if let Some(i) = self.eps.iter().position(|e| e.id == id) {
             return Ok(i);
@@ -1575,75 +1570,72 @@ impl SepData {
         }
     }
 
-    /// The system has just resumed from a hibernation image. On these
-    /// machines the boot loader re-boots the enclave for the resuming boot,
-    /// so the saved image's enclave session is dead: its shared-memory
-    /// handoff and firmware mapping mean nothing to the running enclave.
-    /// Re-boot it as the first probe did: tear the stale handoff down, hand
-    /// the firmware and shared memory over again and let discovery run,
-    /// bounded by the device tree boot timeout, leaving the enclave unused
-    /// rather than hung if it does not come back. This mirrors the enclave
-    /// manager re-booting the coprocessor on a resume.
-    pub(crate) fn resume_reboot_after_hibernation(this: Arc<SepData>) {
-        if this.shutting_down.load(Relaxed) {
+    /// The system has just resumed from a hibernation image. The boot that
+    /// restored it started the enclave again, so the session this instance
+    /// holds (its registration, buffers, endpoints and bring-up state) belongs
+    /// to an enclave that is gone. Nothing more goes to the enclave from it:
+    /// its requests are refused and their waiters woken, the registration
+    /// marker that came back with the image's device tree is dropped, and the
+    /// driver is bound again, which attaches and brings the running enclave up
+    /// as at boot. Runs in the PM notifier, before held requests are released,
+    /// and returns at once: the new bind runs on its own thread.
+    pub(crate) fn resume_after_hibernation(this: Arc<SepData>) {
+        if this.shutting_down.xchg(true, Relaxed) {
             return;
         }
-        dev_info!(this.dev, "hibe: re-booting the enclave after a hibernation resume\n");
-        // The running enclave owns none of the saved handoff.
+        // The gone enclave held these; the unbind frees them instead of
+        // keeping them for it.
         this.registered.store(false, Relaxed);
-        this.release_firmware_mapping();
-        this.endpoints.lock().clear();
-        this.phase.store(PHASE_ATTACH, Relaxed);
-        this.sep_unusable.store(false, Relaxed);
-        // This boot's device tree is the one handed to the resume, so its
-        // one-shot registration marker is clear and the handoff can repeat.
+        this.sbio_ready.store(false, Relaxed);
+        for slot in [
+            &this.ool_xarm,
+            &this.ool_sbio,
+            &this.ool_sks,
+            &this.ool_scrd,
+            &this.ool_stac,
+            &this.ool_hdcp,
+            &this.ool_pnon,
+            &this.ool_hibe,
+        ] {
+            let mut guard = slot.lock();
+            let pair: &mut Option<OolPair> = &mut guard;
+            if let Some(b) = pair.as_mut() {
+                b.registered = false;
+            }
+        }
+        {
+            let _guard = this.endpoints.lock();
+            this.trusted_ready.notify_all();
+        }
+        this.control_wq.notify_all();
+
         let Some(sep_node) = dt::sep_node() else {
-            this.sep_unusable.store(true, Relaxed);
-            dev_err!(this.dev, "hibe: resume re-boot abandoned: the enclave node is gone\n");
-            return;
-        };
-        if let Err(e) = this.attach(&sep_node) {
-            this.sep_unusable.store(true, Relaxed);
             dev_err!(
                 this.dev,
-                "hibe: resume re-boot could not hand over firmware and memory ({:?})\n",
+                "hibernation: the enclave node is gone; the enclave stays unused\n"
+            );
+            return;
+        };
+        if let Err(e) = dt::clear_registration_sent(&sep_node) {
+            dev_err!(
+                this.dev,
+                "hibernation: the registration marker stays ({:?}); the enclave stays unused\n",
                 e
             );
             return;
         }
-        if this.registered.load(Relaxed) {
-            Self::arm_settle(&this);
+        if let Err(e) = pm::rebind(&this.dev) {
+            dev_err!(
+                this.dev,
+                "hibernation: the driver could not be bound again ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
         }
-        // Wait, bounded, for discovery to finish, as the first boot does,
-        // blocking on the readiness the enclave signals rather than polling.
-        let timeout_ms = dt::boot_timeout_ms(&sep_node);
-        let mut remaining = time::msecs_to_jiffies(timeout_ms);
-        let mut guard = this.endpoints.lock();
-        while this.phase.load(Relaxed) != PHASE_READY {
-            if this.shutting_down.load(Relaxed) {
-                return;
-            }
-            if remaining == 0 {
-                drop(guard);
-                this.sep_unusable.store(true, Relaxed);
-                dev_err!(
-                    this.dev,
-                    "hibe: the enclave did not finish re-booting within {} ms; left unused\n",
-                    timeout_ms
-                );
-                return;
-            }
-            match this.trusted_ready.wait_timeout(&mut guard, remaining) {
-                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
-                CondVarTimeoutResult::Signal { .. } => remaining = 0,
-                CondVarTimeoutResult::Timeout => remaining = 0,
-            }
-        }
-        drop(guard);
-        dev_info!(this.dev, "hibe: the enclave re-booted and is ready again\n");
-        // A hibernation writer would now hand the enclave back the resume
-        // authorisation from prepare (op1). Linux writes no image yet, so
-        // there is none to return; that call belongs here.
+        dev_info!(
+            this.dev,
+            "hibernation: the enclave was started again; binding the driver again\n"
+        );
     }
 
     /// The system is entering hibernation (PM_HIBERNATION_PREPARE).

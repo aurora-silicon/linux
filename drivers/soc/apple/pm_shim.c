@@ -14,6 +14,8 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
 #include <linux/mfd/syscon.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -87,10 +89,16 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 		event(true);
 		return NOTIFY_OK;
 	case PM_POST_HIBERNATION:
+		/*
+		 * After a restored image the enclave was started again by the boot: let go of the
+		 * old session before the requests held over the sleep are released to it.
+		 */
+		if (hib && pm_hibernate_is_restored())
+			hib(2);
 		event(false);
 		sep_diag_sleep(false);
-		if (hib)
-			hib(pm_hibernate_is_restored() ? 2 : 1);
+		if (hib && !pm_hibernate_is_restored())
+			hib(1);
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
@@ -533,6 +541,39 @@ const struct dev_pm_ops sep_pm_ops = {
 	.resume = pm_sleep_ptr(sep_pm_resume),
 	.suspend_noirq = pm_sleep_ptr(sep_pm_suspend_noirq),
 };
+
+static int sep_pm_rebind_fn(void *data)
+{
+	struct device *dev = data;
+	int ret;
+
+	ret = device_reprobe(dev);
+	if (ret)
+		dev_err(dev, "hibernation: the driver did not bind again: %d\n", ret);
+	put_device(dev);
+	module_put_and_kthread_exit(0);
+}
+
+/*
+ * Unbind the driver from the enclave's device and bind it again, on a thread of its own: the
+ * unbind waits for the driver's work and unregisters this notifier, so neither may run it.
+ */
+int sep_pm_rebind(void *ptr)
+{
+	struct device *dev = ptr;
+	struct task_struct *t;
+
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+	get_device(dev);
+	t = kthread_run(sep_pm_rebind_fn, dev, "sep-rebind");
+	if (IS_ERR(t)) {
+		put_device(dev);
+		module_put(THIS_MODULE);
+		return PTR_ERR(t);
+	}
+	return 0;
+}
 
 int sep_pm_register(void *ptr, void (*event)(bool entering),
 		    void (*hib)(int phase), int (*sleep)(void),
