@@ -24,6 +24,34 @@ static void request_controller_command(struct hci_dev *h, bool power_off)
 	assert(pending && request.fn);
 }
 
+static u8 discovery_type;
+
+static void try_discovery(struct hci_dev *h)
+{
+	struct mgmt_cp_start_discovery cp = { .type = discovery_type };
+	unsigned int replies = mgmt_client.replies;
+
+	assert(!start_discovery(&mgmt_client, h, &cp, sizeof(cp)));
+	assert(request.fn && pending);
+	assert(run_request(h) == (h->suspended ? -EBUSY : 0));
+	assert(!pending && mgmt_client.replies == replies + 1);
+	if (h->suspended) {
+		assert(mgmt_client.status == MGMT_STATUS_BUSY);
+		assert(h->discovery.state == DISCOVERY_STOPPED && !h->le_scan_disable.work.queued);
+		assert(!random_addresses && !scan_params && !scan_enables);
+	} else {
+		assert(!mgmt_client.status);
+		assert(h->discovery.state == DISCOVERY_FINDING && h->le_scan_disable.work.queued);
+		assert(random_addresses == 1 && scan_params == 1 && scan_enables == 1);
+	}
+}
+
+static void try_discovery_after_reopen(struct hci_dev *h)
+{
+	assert(!h->data->tx_blocked && h->suspended);
+	try_discovery(h);
+}
+
 static void post_sleep(unsigned long action)
 {
 	if (registered_notifier)
@@ -734,6 +762,13 @@ int main(int argc,char **argv) {
 		assert(!pending && !rom_commands && !rebind_count && hdev_is_powered(&h));
 		assert(h.discovery.state == DISCOVERY_STOPPED);
 
+		/* Even a direct Inquiry must be fenced at the transport. */
+		if (!power_off) {
+			hci_req_sync_lock(&h);
+			assert(hci_inquiry_sync(&h, DISCOV_BREDR_INQUIRY_LEN, 0) == -EBUSY);
+			hci_req_sync_unlock(&h);
+		}
+
 		run_firmware_worker(&b);
 		request_controller_command(&h, power_off);
 		assert(!run_request(&h));
@@ -747,6 +782,49 @@ int main(int argc,char **argv) {
 		}
 		break;
 	}
+	case 88:
+	case 89:
+	case 90:
+	case 91:
+		discovery_type = control < 90 ? DISCOV_TYPE_LE : DISCOV_TYPE_INTERLEAVED;
+		h.flags |= HCI_MGMT;
+		h.discovery.state = DISCOVERY_STOPPED;
+		h.discov_interleaved_timeout = 5120;
+		if (control % 2) {
+			restore_image(&dev);
+		} else {
+			firmware_resume = true;
+			resume_cycle(&dev);
+		}
+		workqueues_frozen = false;
+		assert(b.tx_blocked && h.suspended && !h.discovery_paused);
+		try_discovery(&h);
+		after_req_unlock = try_discovery_after_reopen;
+		run_firmware_worker(&b);
+		assert(!h.suspended && mgmt_client.replies == 2);
+		try_discovery(&h);
+		assert(!rom_commands);
+		break;
+	case 92:
+	case 93:
+		h.flags = HCI_SETUP | HCI_AUTO_OFF;
+		cal_failures = 1;
+		assert(bcm4377_hci_setup(&h) == -ETIMEDOUT);
+		assert(!bcm4377_hci_close(&h) && b.setup_retry_work.work.queued);
+		if (control == 92) {
+			restore_image(&dev);
+		} else {
+			firmware_resume = true;
+			resume_cycle(&dev);
+			bcm4377_ops.complete(&dev);
+		}
+		assert(b.setup_retry_pending && !b.setup_retry_work.work.queued);
+		run_firmware_worker(&b);
+		assert(b.setup_retry_work.work.queued && !h.power_on.queued);
+		b.setup_retry_work.work.queued = 0;
+		bcm4377_setup_retry_work(&b.setup_retry_work.work);
+		assert(!b.setup_retry_pending && h.power_on.queued);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 27 || control == 44 || control == 45 ||

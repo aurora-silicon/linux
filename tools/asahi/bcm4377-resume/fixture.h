@@ -82,7 +82,7 @@ struct hci_dev {
 	struct list_head adv_instances;
 	struct {
 		int state, type;
-		bool report_invalid_rssi, limited;
+		bool report_invalid_rssi, limited, result_filtering;
 	} discovery;
 	struct {
 		unsigned int cmd_tx, acl_tx, sco_tx, err_tx, byte_tx;
@@ -99,7 +99,7 @@ struct hci_dev {
 	int req_lock, cmd_cnt, suspend_state, wake_reason, wake_addr_type;
 	bool suspended, scanning_paused, advertising_paused, discovery_paused;
 	struct delayed_work le_scan_disable;
-	unsigned int discov_interleaved_timeout, le_scan_int_discovery;
+	unsigned int discov_interleaved_timeout, le_scan_int_discovery, le_scan_window_discovery;
 	int advertising_old_state;
 	bdaddr_t wake_addr;
 	struct sk_buff *req_skb, *sent_cmd;
@@ -225,8 +225,12 @@ static void cancel_delayed_work(struct delayed_work *work)
 
 static void queue_delayed_work(void *queue, struct delayed_work *work, int delay)
 {
-	assert(queue == active->hdev->workqueue && work == &active->hdev->cmd_timer);
-	assert(delay == HCI_CMD_TIMEOUT);
+	if (work == &active->hdev->le_scan_disable) {
+		assert(queue == active->hdev->req_workqueue && delay > 0);
+	} else {
+		assert(queue == active->hdev->workqueue && work == &active->hdev->cmd_timer);
+		assert(delay == HCI_CMD_TIMEOUT);
+	}
 	work->work.queued = 1;
 }
 
@@ -433,7 +437,21 @@ static void hci_req_sync_lock(struct hci_dev *h)
 		assert(!hci_dev_close_sync(h));
 	}
 }
-static void hci_req_sync_unlock(struct hci_dev *h) {assert(req_locked);req_locked=false;}
+
+static void (*after_req_unlock)(struct hci_dev *h);
+
+static void hci_req_sync_unlock(struct hci_dev *h)
+{
+	assert(req_locked);
+	req_locked = false;
+	if (after_req_unlock) {
+		void (*callback)(struct hci_dev *) = after_req_unlock;
+
+		after_req_unlock = NULL;
+		callback(h);
+	}
+}
+
 enum { DISCOVERY_STOPPED, DISCOVERY_STARTING, DISCOVERY_FINDING };
 
 static int hci_suspend_sync(struct hci_dev *h)
@@ -479,8 +497,7 @@ static void hci_set_quirk(struct hci_dev *h, int quirk)
 
 static bool hci_test_quirk(struct hci_dev *h, int quirk)
 {
-	assert(quirk == HCI_QUIRK_NO_SUSPEND_NOTIFIER);
-	return h->no_suspend_notifier;
+	return quirk == HCI_QUIRK_NO_SUSPEND_NOTIFIER && h->no_suspend_notifier;
 }
 
 static struct notifier_block *registered_notifier;
@@ -639,10 +656,13 @@ static void cmd_complete_rsp(struct mgmt_pending_cmd *cmd, void *data)
 
 /* Model a controller with BR/EDR inquiry and optional extended advertising. */
 enum {
-	DISCOV_TYPE_BREDR = 1, DISCOV_TYPE_LE, DISCOV_TYPE_INTERLEAVED,
+	DISCOV_TYPE_BREDR = 1, DISCOV_TYPE_LE = 6, DISCOV_TYPE_INTERLEAVED = 7,
 	HCI_COMMAND_PKT = 1, HCI_ACLDATA_PKT, HCI_SCODATA_PKT,
 	HCI_ISCAN = 16, HCI_PSCAN, HCI_INQUIRY,
 	HCI_OP_INQUIRY = 0x0401,
+	HCI_OP_LE_SET_RANDOM_ADDR = 0x2005,
+	HCI_OP_LE_SET_SCAN_PARAM = 0x200b,
+	HCI_OP_LE_SET_SCAN_ENABLE = 0x200c,
 	HCI_OP_LE_SET_EXT_ADV_ENABLE = 0x2039,
 	HCI_OP_LE_CLEAR_ADV_SETS = 0x203d,
 };
@@ -670,6 +690,7 @@ struct adv_info {
 };
 
 static int power_off_error;
+static unsigned int random_addresses, scan_params, scan_enables;
 static unsigned int rom_commands, inquiry_commands, disable_commands, clear_commands;
 
 #define HCI_OP_NOP 0
@@ -711,7 +732,19 @@ static int unsupported_command(struct hci_dev *h, ...)
 #define hci_write_scan_enable_sync unsupported_command
 #define hci_power_on_sync unsupported_command
 #define hci_start_interleaved_discovery_sync unsupported_command
-#define hci_active_scan_sync unsupported_command
+/* No passive scan, privacy, or advertising to pause for discovery. */
+#define hci_scan_disable_sync(h) 0
+#define cancel_interleave_scan(h) ((void)(h))
+#define hci_pause_addr_resolution(h) 0
+#define hci_resume_advertising_sync(h) ((void)(h))
+#define hci_update_passive_scan_sync(h) ((void)(h))
+#define HCI_QUIRK_STRICT_DUPLICATE_FILTER 3
+#define ADDR_LE_DEV_PUBLIC 0
+#define ADDR_LE_DEV_RANDOM 1
+#define LE_SCAN_FILTER_DUP_DISABLE 0
+#define LE_SCAN_FILTER_DUP_ENABLE 1
+#define LE_SCAN_ACTIVE 1
+#define LE_SCAN_ENABLE 1
 
 static void mgmt_advertising_removed(struct sock *sk, struct hci_dev *h, u8 instance)
 {
@@ -729,7 +762,8 @@ static struct adv_info *hci_find_adv_instance(struct hci_dev *h, u8 instance)
 
 static bool discovery_type_is_valid(struct hci_dev *h, u8 type, u8 *status)
 {
-	assert(type == DISCOV_TYPE_BREDR);
+	assert(type == DISCOV_TYPE_BREDR || type == DISCOV_TYPE_LE ||
+	       type == DISCOV_TYPE_INTERLEAVED);
 	return true;
 }
 
@@ -765,6 +799,12 @@ static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 		return 0; /* Second command in the command-credit controls. */
 	if (b->needs_reset) {
 		rom_commands++;
+	} else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
+		random_addresses++;
+	} else if (opcode == HCI_OP_LE_SET_SCAN_PARAM) {
+		scan_params++;
+	} else if (opcode == HCI_OP_LE_SET_SCAN_ENABLE) {
+		scan_enables++;
 	} else if (opcode == HCI_OP_INQUIRY) {
 		inquiry_commands++;
 	} else if (opcode == HCI_OP_LE_SET_EXT_ADV_ENABLE) {
@@ -814,4 +854,39 @@ static int __hci_cmd_sync_status_sk(struct hci_dev *h, u16 opcode, u8 len,
 {
 	assert(!event && !sk);
 	return __hci_cmd_sync_status(h, opcode, len, param, timeout);
+}
+
+static int hci_update_random_address_sync(struct hci_dev *h, bool privacy, bool rpa, u8 *type)
+{
+	assert(privacy && !rpa);
+	*type = ADDR_LE_DEV_RANDOM;
+	return __hci_cmd_sync_status(h, HCI_OP_LE_SET_RANDOM_ADDR, 0, NULL, HCI_CMD_TIMEOUT);
+}
+
+static int hci_le_set_scan_param_sync(struct hci_dev *h, u8 type, u16 interval,
+				      u16 window, u8 addr, u8 policy)
+{
+	assert(type == LE_SCAN_ACTIVE && addr == ADDR_LE_DEV_RANDOM);
+	return __hci_cmd_sync_status(h, HCI_OP_LE_SET_SCAN_PARAM, 0, NULL, HCI_CMD_TIMEOUT);
+}
+
+static int hci_le_set_scan_enable_sync(struct hci_dev *h, u8 enable, u8 filter)
+{
+	assert(enable == LE_SCAN_ENABLE && filter == LE_SCAN_FILTER_DUP_ENABLE);
+	return __hci_cmd_sync_status(h, HCI_OP_LE_SET_SCAN_ENABLE, 0, NULL, HCI_CMD_TIMEOUT);
+}
+
+static bool scan_use_rpa(struct hci_dev *h)
+{
+	return false;
+}
+
+static bool hci_is_adv_monitoring(struct hci_dev *h)
+{
+	return false;
+}
+
+static bool ll_privacy_capable(struct hci_dev *h)
+{
+	return false;
 }

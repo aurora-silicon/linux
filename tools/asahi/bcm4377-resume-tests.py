@@ -21,7 +21,8 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'reset-without-pci-trylock', 'ignore-pending-recovery-error',
                                       'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime',
                                       'early-post-notifier', 'reopen-after-power-off',
-                                      'accept-power-during-reset', 'send-to-rom'])
+                                      'accept-power-during-reset', 'send-to-rom',
+                                      'discover-while-suspended', 'lose-setup-retry'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -116,13 +117,18 @@ mutations={
  'reopen-after-power-off': ('hci_reset_dev_sync', ' && !mgmt_powering_down(hdev)', '', 77),
  'accept-power-during-reset': ('set_powered', 'hci_dev_test_flag(hdev, HCI_POWER_RESET) ||',
                                '', 82),
+ 'discover-while-suspended': ('hci_start_discovery_sync', 'if (hdev->suspended)', 'if (false)',
+                             (88, 89, 90, 91)),
+ 'lose-setup-retry': ('bcm4377_recover_power_lost', 'bcm4377_queue_setup_retry(bcm4377);',
+                      '(void)0;', (92, 93)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
                  'if (false)', (84, 85, 86, 87)),
  'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
 }
 core_bodies = {n: extract(core, n) for n in (
     'hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state', 'hci_dev_close_sync',
-    'hci_reset_dev_sync', 'hci_inquiry_sync', 'hci_start_discovery_sync',
+    'hci_reset_dev_sync', 'hci_inquiry_sync', 'hci_start_scan_sync',
+    'hci_active_scan_sync', 'hci_start_discovery_sync',
     'hci_resume_discovery_sync', 'hci_disable_ext_adv_instance_sync',
     'hci_clear_adv_sets_sync', 'hci_clear_adv_sync', 'hci_power_off_sync',
     'hci_set_powered_sync')}
@@ -201,7 +207,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(88)
+    cases = (0, 1, 2, 28) if a.old_ref else range(94)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

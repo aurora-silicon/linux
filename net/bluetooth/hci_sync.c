@@ -6418,6 +6418,10 @@ int hci_start_discovery_sync(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "type %u", hdev->discovery.type);
 
+	/* A paused scan can return success without enabling the radio. */
+	if (hdev->suspended)
+		return -EBUSY;
+
 	switch (hdev->discovery.type) {
 	case DISCOV_TYPE_BREDR:
 		return hci_inquiry_sync(hdev, DISCOV_BREDR_INQUIRY_LEN, 0);

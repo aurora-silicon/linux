@@ -3299,6 +3299,8 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+	else if (!reset_ret)
+		bcm4377_queue_setup_retry(bcm4377);
 	return reset_ret ?: ret;
 }
 
@@ -3514,7 +3516,8 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 			bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");
 			return ret;
 		}
-		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+		if (!apple_radio_sleep_owned(dev))
+			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 		if (bcm4377->powering_off) {
 			/* A poweroff retry can arrive with workqueues still frozen. */
 			ret = bcm4377_finish_power_lost_locked(bcm4377);
