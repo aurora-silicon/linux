@@ -75,6 +75,45 @@ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
 	comp->size = y_meta + y + uv_meta + uv;
 }
 
+static void calc_ix_tile_meta(u32 w, u32 h, u32 bits, u32 tile_dim,
+			      u32 meta_hdr_bytes, u32 *tile, u32 *meta)
+{
+	u32 tiles_width = DIV_ROUND_UP(w, tile_dim);
+	u32 tiles_height = DIV_ROUND_UP(h, tile_dim);
+
+	/* Multiply before dividing: 10-bit samples are stored dense. */
+	*tile = ALIGN(tiles_width * tiles_height *
+		      (tile_dim * tile_dim * bits / 8), 128);
+	*meta = ALIGN(roundup_pow_of_two(tiles_width) *
+		      roundup_pow_of_two(tiles_height) * meta_hdr_bytes, 128);
+}
+
+/*
+ * Apple Interchange capture: the compressed reference image is the picture
+ * and starts at offset 0. The hardware writes Y at 1280 bytes per 32x32 tile
+ * and CbCr at 640 bytes per 16x16 pair tile for 10-bit (1024 and 512 for
+ * 8-bit), so size the tiles at depth and 2 * depth bits per element. Each
+ * plane's metadata directly follows its data, which is the layout a DRM
+ * importer derives from the plane offsets. At 7680x4320 10-bit: Y data 0,
+ * Y metadata 41472000, CbCr data 43569152, CbCr metadata 64305152, end
+ * 64829440.
+ */
+void fill_ix_comp(struct avd_comp *comp, u32 depth, u32 width, u32 height)
+{
+	u32 y_meta, y, uv_meta, uv;
+
+	calc_ix_tile_meta(width, height, depth, 32, 32, &y, &y_meta);
+	calc_ix_tile_meta(DIV_ROUND_UP(width, 2), DIV_ROUND_UP(height, 2),
+			  2 * depth, 16, 8, &uv, &uv_meta);
+
+	comp->start_offset = 0;
+	comp->offsets[0] = y;
+	comp->offsets[1] = 0;
+	comp->offsets[2] = y + y_meta + uv;
+	comp->offsets[3] = y + y_meta;
+	comp->size = y + y_meta + uv + uv_meta;
+}
+
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 {

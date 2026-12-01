@@ -142,6 +142,46 @@ static inline u32 mv_color_size(struct avd_ctx *ctx, u32 w, u32 h)
 	return (DIV_ROUND_UP(w, 16) + 1) * (DIV_ROUND_UP(h, 16) + 1) * per_mb;
 }
 
+/*
+ * The colocated MV table sits at the end of a CAPTURE buffer of @len bytes.
+ * Behind an Interchange image it starts on an AVD_ALIGN boundary, which
+ * avd_h264_adjust_decoded_fmt() reserves: the 128-byte aligned image can end
+ * inside a 256-byte block, and the LSR address form, which drops the low 8
+ * bits, would move the table back into the CbCr metadata.
+ */
+static u32 avd_h264_mv_offset(struct avd_ctx *ctx, u32 len)
+{
+	u32 mv_len = mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
+
+	/* Callers check the length first, see avd_h264_cap_backed(). */
+	if (len < mv_len)
+		return 0;
+	if (avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		return round_down(len - mv_len, AVD_ALIGN);
+	return len - mv_len;
+}
+
+/*
+ * A CAPTURE buffer found by timestamp can have lost its memory since its
+ * picture was decoded: a failed DMA-BUF prepare releases the plane and sets
+ * its length to 0, but keeps the timestamp. Use it as a reference only while
+ * its plane is mapped and still holds the picture, the compressed reference
+ * area and the MV table of the negotiated layout.
+ */
+static bool avd_h264_cap_backed(struct avd_ctx *ctx, struct vb2_buffer *vb)
+{
+	u32 min_len = ctx->comp.start_offset + ctx->comp.size;
+
+	if (!vb2_plane_cookie(vb, 0) ||
+	    (vb->memory == VB2_MEMORY_DMABUF && !vb->planes[0].dbuf_mapped))
+		return false;
+	if (avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		min_len = ALIGN(min_len, AVD_ALIGN);
+	min_len += mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
+
+	return vb->planes[0].length >= min_len;
+}
+
 /* sorry for the formatting */
 
 static void stream_refs(struct avd_ctx *ctx, struct avd_h264_run *run)
@@ -598,9 +638,8 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 
 		dma_addr_t mv_color_addr =
 			vb ? vb2_dma_contig_plane_dma_addr(vb, 0) +
-					(vb->planes[0].length -
-					 mv_color_size(ctx, fmt_width(ctx),
-						       fmt_height(ctx))) :
+					avd_h264_mv_offset(ctx,
+							   vb->planes[0].length) :
 			     run->addresses.mv_color;
 
 		pusha(mv_color_addr, "slc_a78_sps_tile_addr2_lsb8", 0);
@@ -892,15 +931,13 @@ err_free_ctx:
 static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	u32 dst_len, mv_color_len;
+	u32 dst_len;
 
 	avd_run_preamble(ctx, &run->base);
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
-
-	mv_color_len = mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
-
-	run->addresses.mv_color = run->base.y_out + (dst_len - mv_color_len);
+	run->addresses.mv_color = run->base.y_out +
+				  avd_h264_mv_offset(ctx, dst_len);
 
 	if (run->base.setup_err)
 		return run->base.setup_err;
@@ -943,6 +980,11 @@ static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 	run->slice_params = &h264_ctx->params.slice_params;
 	run->scaling_matrix = &h264_ctx->params.scaling_matrix;
 	run->pred_weights = &h264_ctx->params.pred_weights;
+
+	/* The CPU fills 4:0:0 chroma into linear rows, which Interchange lacks. */
+	if (!run->sps->chroma_format_idc &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		return -EINVAL;
 
 	return 0;
 }
@@ -1034,6 +1076,37 @@ static bool avd_h264_refs_valid(const struct avd_h264_run *run)
 			    !(dpb[idx].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
 				return false;
 		}
+	}
+
+	return true;
+}
+
+/*
+ * Check the CAPTURE buffers that stream_refs() and the B slice colocated MV
+ * address take from the DPB timestamps, before any of their addresses is
+ * read. A timestamp with no buffer falls back to the destination buffer.
+ */
+static bool avd_h264_refs_backed(struct avd_ctx *ctx,
+				 const struct avd_h264_run *run)
+{
+	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
+	const struct v4l2_h264_dpb_entry *dpb = run->decode_params->dpb;
+	struct vb2_buffer *vb;
+
+	for (int i = 0; i < ARRAY_SIZE(run->decode_params->dpb); i++) {
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
+			continue;
+		vb = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
+				     dpb[i].reference_ts);
+		if (vb && !avd_h264_cap_backed(ctx, vb))
+			return false;
+	}
+
+	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
+		vb = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
+				     dpb[sl->ref_pic_list1[0].index].reference_ts);
+		if (vb && !avd_h264_cap_backed(ctx, vb))
+			return false;
 	}
 
 	return true;
@@ -1243,6 +1316,12 @@ static int avd_h264_run_frame(struct avd_ctx *ctx, struct avd_h264_run *run)
 			return -EINVAL;
 		}
 
+		if (!avd_h264_refs_backed(ctx, run)) {
+			dev_dbg_ratelimited(ctx->dev->dev,
+					    "slice references a CAPTURE buffer without memory, dropping frame\n");
+			return -EINVAL;
+		}
+
 		if (slice_idx == 0)
 			stream_hdr(ctx, run);
 
@@ -1279,6 +1358,12 @@ static int avd_h264_run(struct avd_ctx *ctx)
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_h264_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx,
+					(run.sps->pic_width_in_mbs_minus1 + 1) * 16,
+					(run.sps->pic_height_in_map_units_minus1 + 1) * 16 *
+					(run.sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ?
+					 1 : 2));
 	if (!ret)
 		ret = avd_h264_validate_pps(ctx, run.pps);
 	if (ret)
@@ -1395,6 +1480,13 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		goto err_free_jobs;
 	}
 
+	if (!avd_h264_refs_backed(ctx, &run)) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "slice references a CAPTURE buffer without memory, dropping frame\n");
+		ret = -EINVAL;
+		goto err_free_jobs;
+	}
+
 	if (is_new_frame(run.slice_params)) {
 		/* the header segment plus one per slice */
 		ret = avd_init_job(ctx, AVD_CODEC_H264,
@@ -1476,8 +1568,17 @@ static enum avd_image_fmt avd_h264_get_image_fmt(struct avd_ctx *ctx,
 static void avd_h264_adjust_decoded_fmt(struct avd_ctx *ctx,
 					struct v4l2_pix_format_mplane *pix_mp)
 {
+	/*
+	 * Keep the MV table outside the Interchange image, see
+	 * avd_h264_mv_offset(). The table is placed for the coded size, which
+	 * can be wider than an Interchange image on 32-pixel tile columns.
+	 */
+	if (avd_fmt_is_interchange(pix_mp->pixelformat))
+		pix_mp->plane_fmt[0].sizeimage =
+			ALIGN(pix_mp->plane_fmt[0].sizeimage, AVD_ALIGN);
 	pix_mp->plane_fmt[0].sizeimage +=
-		mv_color_size(ctx, pix_mp->width, pix_mp->height);
+		mv_color_size(ctx, max(pix_mp->width, fmt_width(ctx)),
+			      max(pix_mp->height, fmt_height(ctx)));
 }
 
 static int avd_h264_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)

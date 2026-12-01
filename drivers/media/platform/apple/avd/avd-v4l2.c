@@ -37,6 +37,28 @@ static bool avd_image_fmt_changed(struct avd_ctx *ctx,
 	return ctx->image_fmt != image_fmt;
 }
 
+/* The Apple frame-params backend has no Interchange output path. */
+static bool avd_capture_fmt_supported(struct avd_ctx *ctx, u32 fourcc)
+{
+	return !avd_fmt_is_interchange(fourcc) ||
+	       !avd_backend_is_apple(ctx->dev);
+}
+
+/*
+ * The compressed reference layout of a CAPTURE buffer. Linear formats keep
+ * it after the picture (the caller sets start_offset); Interchange formats
+ * are that layout, from offset 0, and take their depth from the fourcc.
+ */
+static void avd_capture_comp(struct avd_comp *comp, u32 fourcc,
+			     enum avd_image_fmt image_fmt, u32 width, u32 height)
+{
+	if (avd_fmt_is_interchange(fourcc))
+		fill_ix_comp(comp, fourcc == V4L2_PIX_FMT_APPLE_AX03 ? 10 : 8,
+			     width, height);
+	else
+		fill_comp(comp, image_fmt, width, height);
+}
+
 /*
  * Whether the allocated CAPTURE buffers already suit @image_fmt: the
  * negotiated pixel format is the one for it and the compressed reference
@@ -62,7 +84,8 @@ static bool avd_image_fmt_fits_capture(struct avd_ctx *ctx,
 	if (!fourcc_ok)
 		return false;
 
-	fill_comp(&comp, image_fmt, pix->width, pix->height);
+	avd_capture_comp(&comp, pix->pixelformat, image_fmt, pix->width,
+			 pix->height);
 	return comp.size == ctx->comp.size &&
 	       !memcmp(comp.offsets, ctx->comp.offsets, sizeof(comp.offsets));
 }
@@ -113,6 +136,8 @@ static u32 avd_enum_decoded_fmt(struct avd_ctx *ctx, int index,
 		return 0;
 
 	for (i = 0; i < desc->num_decoded_fmts; i++) {
+		if (!avd_capture_fmt_supported(ctx, desc->decoded_fmts[i].fourcc))
+			continue;
 		if (!avd_image_fmt_match(desc->decoded_fmts[i].image_fmt,
 					 image_fmt))
 			continue;
@@ -130,6 +155,9 @@ static bool avd_is_valid_fmt(struct avd_ctx *ctx, u32 fourcc,
 	const struct avd_coded_fmt_desc *desc = ctx->coded_fmt_desc;
 	unsigned int i;
 
+	if (!avd_capture_fmt_supported(ctx, fourcc))
+		return false;
+
 	for (i = 0; i < desc->num_decoded_fmts; i++) {
 		if (avd_image_fmt_match(desc->decoded_fmts[i].image_fmt,
 					image_fmt) &&
@@ -142,19 +170,29 @@ static bool avd_is_valid_fmt(struct avd_ctx *ctx, u32 fourcc,
 
 /*
  * Lay out a decoded buffer: the picture, then the compressed reference area
- * described by @comp, then any codec specific tail. Only @pix_mp and @comp
- * are written, so TRY_FMT can use it on a context that is streaming.
+ * described by @comp, then any codec specific tail. An Interchange picture
+ * is the compressed reference area itself: it has no linear rows
+ * (bytesperline 0), and the codec tail follows it outside the image. Only
+ * @pix_mp and @comp are written, so TRY_FMT can use it on a context that is
+ * streaming.
  */
 static void avd_fill_decoded_pixfmt(struct avd_ctx *ctx,
 				    struct v4l2_pix_format_mplane *pix_mp,
 				    struct avd_comp *comp)
 {
-	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
-			    pix_mp->height);
-
-	comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
-	fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
-	pix_mp->plane_fmt[0].sizeimage += comp->size;
+	if (avd_fmt_is_interchange(pix_mp->pixelformat)) {
+		avd_capture_comp(comp, pix_mp->pixelformat, ctx->image_fmt,
+				 pix_mp->width, pix_mp->height);
+		pix_mp->num_planes = 1;
+		pix_mp->plane_fmt[0].bytesperline = 0;
+		pix_mp->plane_fmt[0].sizeimage = comp->size;
+	} else {
+		v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
+				    pix_mp->height);
+		comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
+		fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
+		pix_mp->plane_fmt[0].sizeimage += comp->size;
+	}
 	if (ctx->coded_fmt_desc->ops->adjust_decoded_fmt)
 		ctx->coded_fmt_desc->ops->adjust_decoded_fmt(ctx, pix_mp);
 }
@@ -305,6 +343,14 @@ static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
+	},
 };
 
 static const struct avd_ctrl_desc avd_h264_ctrl_descs[] = {
@@ -380,6 +426,14 @@ static const struct avd_decoded_fmt_desc avd_h264_decoded_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
+	},
 };
 
 static const struct avd_ctrl_desc avd_vp9_ctrl_descs[] = {
@@ -414,6 +468,14 @@ static const struct avd_decoded_fmt_desc avd_vp9_decoded_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_420_10BIT,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
+	},
 };
 
 /* AV1 Main profile 4:2:0 only; avd_av1_try_ctrl() refuses the others. */
@@ -424,6 +486,14 @@ static const struct avd_decoded_fmt_desc avd_av1_decoded_fmts[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_P010,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
 		.image_fmt = AVD_IMG_FMT_420_10BIT,
 	},
 };
@@ -608,6 +678,33 @@ static int avd_querycap(struct file *file, void *priv,
 	return 0;
 }
 
+/*
+ * The coded end steps widths by 64, so a coded width also stands for
+ * pictures up to 63 pixels narrower. An Interchange image is laid out on
+ * 32-pixel tile columns: let its width go down to the first column such a
+ * picture can end in, so that a 96 pixel wide picture (coded at 128) keeps
+ * its 3 columns. Heights step by 16 on both ends, which keeps the tile rows
+ * of the picture. Codec tails placed for the coded size are reserved for the
+ * larger of the two sizes.
+ */
+static void avd_apply_ix_size(struct avd_ctx *ctx,
+			      const struct v4l2_frmsize_stepwise *coded,
+			      struct v4l2_pix_format_mplane *pix_mp)
+{
+	struct v4l2_frmsize_stepwise ix = *coded;
+	u32 coded_w = ctx->coded_fmt.fmt.pix_mp.width;
+	u32 min_w = coded->min_width;
+
+	if (coded_w > coded->min_width)
+		min_w = max(min_w, ALIGN(coded_w - coded->step_width + 1,
+					 AVD_IX_TILE));
+	ix.step_width = AVD_IX_TILE;
+
+	pix_mp->width = max(pix_mp->width, min_w);
+	pix_mp->height = max(pix_mp->height, ctx->coded_fmt.fmt.pix_mp.height);
+	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height, &ix);
+}
+
 static int avd_try_decoded_fmt(struct avd_ctx *ctx, struct v4l2_format *f,
 			       struct avd_comp *comp)
 {
@@ -630,10 +727,16 @@ static int avd_try_decoded_fmt(struct avd_ctx *ctx, struct v4l2_format *f,
 			avd_enum_decoded_fmt(ctx, 0, ctx->image_fmt);
 
 	/* Always apply the frmsize constraint of the coded end. */
-	pix_mp->width = max(pix_mp->width, ctx->coded_fmt.fmt.pix_mp.width);
-	pix_mp->height = max(pix_mp->height, ctx->coded_fmt.fmt.pix_mp.height);
-	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
-				       &coded_desc->frmsize);
+	if (avd_fmt_is_interchange(pix_mp->pixelformat)) {
+		avd_apply_ix_size(ctx, &coded_desc->frmsize, pix_mp);
+	} else {
+		pix_mp->width = max(pix_mp->width,
+				    ctx->coded_fmt.fmt.pix_mp.width);
+		pix_mp->height = max(pix_mp->height,
+				     ctx->coded_fmt.fmt.pix_mp.height);
+		v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
+					       &coded_desc->frmsize);
+	}
 
 	avd_fill_decoded_pixfmt(ctx, pix_mp, comp);
 	pix_mp->field = V4L2_FIELD_NONE;
@@ -809,6 +912,12 @@ static int avd_enum_capture_fmt(struct file *file, void *priv,
 		return -EINVAL;
 
 	f->pixelformat = fourcc;
+	if (fourcc == V4L2_PIX_FMT_APPLE_AX12)
+		strscpy(f->description, "Apple Interchange 8-bit 4:2:0",
+			sizeof(f->description));
+	else if (fourcc == V4L2_PIX_FMT_APPLE_AX03)
+		strscpy(f->description, "Apple Interchange 10-bit 4:2:0",
+			sizeof(f->description));
 	return 0;
 }
 
@@ -1072,6 +1181,30 @@ void avd_job_finish(struct avd_ctx *ctx, enum vb2_buffer_state result)
 	avd_job_finish_no_pm(ctx, result);
 }
 
+/*
+ * An Interchange CAPTURE buffer is laid out for the tile grid of its format,
+ * and the hardware writes the tile grid of the picture. Padding inside the
+ * last tile row or column (1080 rows in a 1088 row format) changes nothing;
+ * a different grid moves every region, so the format must be renegotiated.
+ */
+int avd_check_ix_grid(struct avd_ctx *ctx, u32 width, u32 height)
+{
+	const struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
+
+	if (!avd_fmt_is_interchange(pix->pixelformat))
+		return 0;
+	if (DIV_ROUND_UP(width, AVD_IX_TILE) !=
+		    DIV_ROUND_UP(pix->width, AVD_IX_TILE) ||
+	    DIV_ROUND_UP(height, AVD_IX_TILE) !=
+		    DIV_ROUND_UP(pix->height, AVD_IX_TILE)) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "picture %ux%u is not on the tile grid of the %ux%u buffers\n",
+				    width, height, pix->width, pix->height);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 {
 	struct media_request *src_req;
@@ -1090,7 +1223,9 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 			      ctx->decoded_fmt.fmt.pix_mp.height;
 
 	run->comp_out = run->y_out + ctx->comp.start_offset;
-	ctx->decomp = true;
+	/* Interchange output is the reference image: skip the linear write. */
+	ctx->decomp =
+		!avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat);
 
 	dst = vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
 	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));

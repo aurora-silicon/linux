@@ -1712,6 +1712,13 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_hevc_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run.sps->pic_width_in_luma_samples,
+					run.sps->pic_height_in_luma_samples);
+	/* Interchange images are 4:2:0; 4:0:0 and 4:2:2 have other planes. */
+	if (!ret && run.sps->chroma_format_idc != 1 &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		ret = -EINVAL;
 	if (ret)
 		goto complete;
 

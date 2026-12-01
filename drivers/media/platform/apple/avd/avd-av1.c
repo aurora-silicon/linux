@@ -1646,6 +1646,17 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	ret = avd_av1_check_frame_size(run->frame,
 				       ctx->decoded_fmt.fmt.pix_mp.width,
 				       ctx->decoded_fmt.fmt.pix_mp.height);
+	/*
+	 * The upscaled frame is the stored picture. Until the reference grid
+	 * of a superres frame is known, its coded width must also fall on
+	 * the same Interchange tile columns.
+	 */
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run->frame->upscaled_width,
+					run->frame->frame_height_minus_1 + 1);
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run->frame->frame_width_minus_1 + 1,
+					run->frame->frame_height_minus_1 + 1);
 	if (ret)
 		return ret;
 

@@ -463,6 +463,18 @@ static inline u32 fmt_width(struct avd_ctx *ctx)
 
 void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt,
 		u32 width, u32 height);
+void fill_ix_comp(struct avd_comp *comp, u32 depth, u32 width, u32 height);
+
+static inline bool avd_fmt_is_interchange(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_APPLE_AX12 ||
+	       fourcc == V4L2_PIX_FMT_APPLE_AX03;
+}
+
+/* Luma tile size of an Interchange image, in pixels. */
+#define AVD_IX_TILE	32
+
+int avd_check_ix_grid(struct avd_ctx *ctx, u32 width, u32 height);
 
 static inline struct avd_ctx *file_to_ctx(struct file *filp)
 {
