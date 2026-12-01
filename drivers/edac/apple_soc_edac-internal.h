@@ -39,6 +39,17 @@ struct apple_soc_edac_ni {
 	u32 words;	/* bit n: a status word at status + 4 * n */
 };
 
+/*
+ * An event-log status word from the DT's apple,event-logs property
+ * (<interrupt-index reg-index offset>). Non-zero bits are acknowledged by
+ * writing them back.
+ */
+struct apple_soc_edac_event_log {
+	void __iomem *base;
+	u32 reg;
+	u32 offset;
+};
+
 struct apple_soc_edac_hw {
 	const struct apple_soc_edac_range *ranges;
 	size_t nranges;
@@ -58,6 +69,8 @@ struct apple_soc_edac_irq {
 	int irq;
 	const struct apple_soc_edac_ni *ni;
 	void __iomem *ni_base;
+	struct apple_soc_edac_event_log *event_logs;
+	unsigned int nevent_logs;
 	unsigned int retries;
 	unsigned int backoff_ms;
 	unsigned long armed_jiffies;
@@ -86,6 +99,8 @@ bool apple_soc_edac_t6041_status(struct apple_soc_edac_irq *irq_data,
 				bool *error, bool *cleared);
 bool apple_soc_edac_ni_status(struct apple_soc_edac_irq *irq_data,
 			     bool *cleared);
+bool apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
+				     bool expected, bool *cleared);
 void apple_soc_edac_rearm(struct work_struct *work);
 void apple_soc_edac_open_wake_windows(struct apple_soc_edac *edac);
 irqreturn_t apple_soc_edac_irq_thread(int irq, void *data);
