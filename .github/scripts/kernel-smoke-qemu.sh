@@ -101,6 +101,10 @@ cat > "$R/init" <<EOF
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# The virtio port is announced asynchronously. The host's boot watchdog
+# also bounds this wait. Keep the test stream off the printk console.
+while [ ! -c /dev/vport0p1 ]; do sleep 0.1; done
+exec > /dev/vport0p1
 shard=0
 for arg in \$(cat /proc/cmdline); do
 	case "\$arg" in aurora_smoke_shard=*) shard=\${arg#*=} ;; esac
@@ -155,17 +159,21 @@ if [ -w /dev/kvm ] && [ "$(uname -m)" = aarch64 ]; then ACCEL=kvm; fi
 CPU=max,pauth-impdef=on; [ $ACCEL = kvm ] && CPU=host
 echo "qemu: accel=$ACCEL kernel=$KREL"
 run_shard() {
-	local shard=$1 log="$OUT/shards/console.$1.log" pid boot_deadline start=$SECONDS status=0
+	local shard=$1 log="$OUT/shards/console.$1.log" results="$OUT/shards/results.$1.log"
+	local pid boot_deadline start=$SECONDS status=0
 	: > "$log"
+	: > "$results"
 	timeout -k 10 "$QEMU_TIMEOUT" qemu-system-aarch64 -M virt -accel "$ACCEL" -cpu "$CPU" -smp 4 -m 6G \
 		-nographic -no-reboot -nic none -kernel "$IMG" -initrd "$OUT/initramfs.cpio.zst" \
+		-chardev "file,id=smoke,path=${results//,/,,}" -device virtio-serial-pci \
+		-device virtserialport,nr=1,chardev=smoke \
 		-append "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 loglevel=4 log_buf_len=128M kunit.enable=1 aurora_smoke_shard=$shard" \
 		>"$log" 2>&1 &
 	pid=$!
 	trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
 	trap 'exit 1' INT TERM
 	boot_deadline=$((SECONDS + 300))
-	while kill -0 "$pid" 2>/dev/null && ! grep -q '^SMOKE-BEGIN ' "$log"; do
+	while kill -0 "$pid" 2>/dev/null && ! grep -q '^SMOKE-BEGIN ' "$results"; do
 		if (( SECONDS >= boot_deadline )); then
 			echo "qemu shard $shard: smoke init did not start within 300 seconds" >&2
 			return 1
@@ -207,8 +215,10 @@ results = []
 dmesg_shards = []
 with open(f'{out}/console.log', 'w') as console:
     for shard in range(int(shards)):
-        text = (shard_logs / f'console.{shard}.log').read_text(errors='replace')
-        console.write(f'\n=== Smoke guest {shard} ===\n' + text)
+        boot_log = (shard_logs / f'console.{shard}.log').read_text(errors='replace')
+        text = (shard_logs / f'results.{shard}.log').read_text(errors='replace')
+        console.write(f'\n=== Smoke guest {shard} ===\n' + boot_log)
+        console.write(f'\n=== Smoke guest {shard} results ===\n' + text)
         order = (shard_logs / f'modules.{shard}').read_text().splitlines()
         names = [Path(name).name.split('.ko', 1)[0] for name in order]
         expected_total += len(names)
@@ -229,7 +239,7 @@ with open(f'{out}/console.log', 'w') as console:
         dmesg = re.search(r'^SMOKE-DMESG-BEGIN$(.*?)^SMOKE-DMESG-END$', text, re.M | re.S)
         if not dmesg:
             problems.append(f'shard {shard}: no complete kernel log')
-        dmesg_shards.append(dmesg[1] if dmesg else text)
+        dmesg_shards.append(dmesg[1] if dmesg else boot_log)
 exp = {'skip': {}, 'fail': {}, 'warn': {}, 'kunit': {}}
 for line in open(expected):
     line = line.strip()
