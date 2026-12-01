@@ -607,6 +607,8 @@ struct bcm4377_data {
 	bool needs_reset;
 	/* The ROM was verified in system resume. Consumed on the next open. */
 	bool rom_ready;
+	/* HCI may still be up while cold resume rebuilds the transport. */
+	bool tx_blocked;
 	/* A failed system resume blocks interrupt MMIO until rebind. */
 	bool irq_blocked;
 	/* Set while this driver initiates the PCI function reset. */
@@ -1858,6 +1860,10 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 			bcm4377->needs_reset = true;
 	}
 
+	if (!ret) {
+		/* Publish the initialized rings to bcm4377_hci_send_frame(). */
+		smp_store_release(&bcm4377->tx_blocked, false);
+	}
 	return ret;
 }
 
@@ -2112,6 +2118,10 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	struct bcm4377_transfer_ring *ring;
 	int ret;
+
+	/* Pair with the ring publication in bcm4377_hci_open(). */
+	if (smp_load_acquire(&bcm4377->tx_blocked))
+		return -EBUSY;
 
 	switch (hci_skb_pkt_type(skb)) {
 	case HCI_COMMAND_PKT:
@@ -3491,6 +3501,7 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 	 */
 	if (cold && !bcm4377->dma_window_base) {
 		hci_req_sync_lock(bcm4377->hdev);
+		WRITE_ONCE(bcm4377->tx_blocked, true);
 		bcm4377->quiesced = false;
 		bcm4377->resume_powered = false;
 		bcm4377->needs_reset = true;

@@ -21,7 +21,7 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'reset-without-pci-trylock', 'ignore-pending-recovery-error',
                                       'skip-resume-on-pending-power-off', 'block-failed-suspend-runtime',
                                       'early-post-notifier', 'reopen-after-power-off',
-                                      'accept-power-during-reset'])
+                                      'accept-power-during-reset', 'send-to-rom'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -41,7 +41,8 @@ names = [
     'bcm4377_resume_recovery_destroy', 'bcm4377_resume_recovery_work', 'bcm4377_timeout_blocked',
     'bcm4377_hci_reset', 'bcm4377_hci_timeout', 'bcm4377_resume_recovery_stop',
     'bcm4377_resume_recovery_start',
-    'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_setup_once', 'bcm4377_hci_setup',
+    'bcm4377_hci_open', 'bcm4377_hci_close', 'bcm4377_hci_send_frame',
+    'bcm4377_hci_setup_once', 'bcm4377_hci_setup',
     'bcm4377_clamp_acl_mtu', 'bcm4377_hci_post_init', 'bcm4377_hci_unregister_dev',
     'bcm4377_sleep_finish', 'bcm4377_recover_power_lost', 'bcm4377_power_lost_work',
     'bcm4377_finish_power_lost_locked',
@@ -115,17 +116,24 @@ mutations={
  'reopen-after-power-off': ('hci_reset_dev_sync', ' && !mgmt_powering_down(hdev)', '', 77),
  'accept-power-during-reset': ('set_powered', 'hci_dev_test_flag(hdev, HCI_POWER_RESET) ||',
                                '', 82),
+ 'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
+                 'if (false)', (84, 85, 86, 87)),
  'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
 }
-core_bodies = {n: extract(core, n) for n in ('hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state',
-                                          'hci_dev_close_sync', 'hci_reset_dev_sync',
-                                          'hci_resume_discovery_sync')}
-core_bodies.update({n: extract(core_hci, n) for n in ('hci_cmd_work', 'hci_cmd_timeout',
-                   'hci_cancel_cmd_sync', 'hci_suspend_dev', 'hci_resume_dev',
-                   'hci_suspend_notifier', 'hci_register_suspend_notifier')})
+core_bodies = {n: extract(core, n) for n in (
+    'hci_cmd_sync_cancel_sync', 'hci_clear_suspend_state', 'hci_dev_close_sync',
+    'hci_reset_dev_sync', 'hci_inquiry_sync', 'hci_start_discovery_sync',
+    'hci_resume_discovery_sync', 'hci_disable_ext_adv_instance_sync',
+    'hci_clear_adv_sets_sync', 'hci_clear_adv_sync', 'hci_power_off_sync',
+    'hci_set_powered_sync')}
+core_bodies.update({n: extract(core_hci, n) for n in (
+    'hci_send_cmd_sync', 'hci_cmd_work', 'hci_cmd_timeout', 'hci_cancel_cmd_sync',
+    'hci_suspend_dev', 'hci_resume_dev', 'hci_suspend_notifier', 'hci_register_suspend_notifier')})
 core_bodies.update({n: extract(mgmt, n) for n in
                     ('settings_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
-                     'set_powered_sync', 'set_powered', 'mgmt_powering_down')})
+                     'set_powered_sync', 'set_powered', 'mgmt_powering_down',
+                     'start_discovery_sync', 'start_discovery_complete',
+                     'start_discovery_internal', 'start_discovery')})
 # Run the final probe steps against the real notifier registration decision.
 probe = extract(s, 'bcm4377_probe')
 start = probe.index('ret = bcm4377_setup_rti(bcm4377);')
@@ -182,14 +190,18 @@ code = (rom_macros + '\n' + fixture + hw_enum + hibernation_state + hw_macros
         + '\n'.join(core_bodies.values())
         + (r / 'tools/asahi/bcm4377-resume/controls.c').read_text())
 (o/'production.c').write_text(code);env=dict(os.environ,TMPDIR=str(o/'tmp'))
-c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-function','-Wno-unused-parameter','-fsanitize=address,undefined','-fno-pie','-no-pie',str(o/'production.c'),'-o',str(o/'controls')],env=env,capture_output=True,text=True)
+c = subprocess.run(
+    ['cc', '-I', str(r / 'tools/include'), '-std=gnu11', '-pthread', '-Wall', '-Wextra',
+     '-Wno-unused-function', '-Wno-unused-parameter', '-fsanitize=address,undefined',
+     '-fno-pie', '-no-pie', str(o / 'production.c'), '-o', str(o / 'controls')],
+    env=env, capture_output=True, text=True)
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(84)
+    cases = (0, 1, 2, 28) if a.old_ref else range(88)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

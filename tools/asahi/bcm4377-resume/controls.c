@@ -3,15 +3,25 @@ static bool timeout_during_resume;
 static bool requeue_during_thaw;
 static unsigned int hci_resumes;
 static int powered_update_error;
-static struct sock power_client;
-static bool request_during_close, track_discovery;
-static unsigned int discovery_before_boot, discovery_after_boot;
+static struct sock mgmt_client;
+static bool request_during_close;
 
 static void request_power_off(struct hci_dev *h)
 {
 	struct mgmt_mode off = { .val = 0 };
 
-	assert(!set_powered(&power_client, h, &off, sizeof(off)));
+	assert(!set_powered(&mgmt_client, h, &off, sizeof(off)));
+}
+
+static void request_controller_command(struct hci_dev *h, bool power_off)
+{
+	struct mgmt_cp_start_discovery cp = { .type = DISCOV_TYPE_BREDR };
+
+	if (power_off)
+		request_power_off(h);
+	else
+		assert(!start_discovery(&mgmt_client, h, &cp, sizeof(cp)));
+	assert(pending && request.fn);
 }
 
 static void post_sleep(unsigned long action)
@@ -22,11 +32,14 @@ static void post_sleep(unsigned long action)
 
 static void queue_thaw_command(struct hci_dev *h)
 {
-	static int first_opcode = 1;
-	static struct sk_buff second = { .opcode = 2 };
+	static struct sk_buff first = { .opcode = 1 };
+	static struct sk_buff second = {
+		.pkt_type = HCI_COMMAND_PKT, .opcode = 2,
+		.data = &second.opcode, .len = sizeof(second.opcode),
+	};
 
 	/* The first waiter expired. The next command is waiting for credit. */
-	h->req_skb = &first_opcode;
+	h->req_skb = &first;
 	h->req_status = HCI_REQ_PEND;
 	h->cmd_cnt = 0;
 	h->cmd_q = &second;
@@ -37,19 +50,6 @@ static void queue_thaw_command(struct hci_dev *h)
 	assert(h->req_status == HCI_REQ_CANCELED && h->req_result == ETIMEDOUT);
 	assert(h->cmd_work.queued && h->cmd_cnt == 1);
 	h->req_status = 0;
-}
-
-static int hci_start_discovery_sync(struct hci_dev *h)
-{
-	if (track_discovery) {
-		if (h->data->needs_reset) {
-			discovery_before_boot++;
-			hci_cmd_timeout(&h->cmd_timer.work);
-			return -ETIMEDOUT;
-		}
-		discovery_after_boot++;
-	}
-	return 0;
 }
 
 static int hci_resume_sync(struct hci_dev *h)
@@ -169,6 +169,10 @@ int main(int argc,char **argv) {
 	if (control == 52)
 		snapshot_prepare_seen = true;
 
+	INIT_LIST_HEAD(&h.adv_instances);
+	h.cmd_cnt = 1;
+	h.discovery.type = DISCOV_TYPE_BREDR;
+	h.discovery.state = DISCOVERY_FINDING;
 	b.hdev = &h;
 	active = &b;
 	pci.data = &b;
@@ -611,6 +615,7 @@ int main(int argc,char **argv) {
 			hci_req_sync_unlock(&h);
 		}
 		assert(hdev_is_powered(&h) && reset_count == 1 && open_count == 1);
+		assert(!b.tx_blocked);
 		assert_hci_running_state(&h);
 		break;
 	case 74:
@@ -639,6 +644,7 @@ int main(int argc,char **argv) {
 		pci_device_locked = false;
 		assert(!b.power_lost_work.queued && !b.powering_off && !b.thawing);
 		assert(!b.resume_blocked && b.needs_reset && !hdev_is_powered(&h));
+		assert(b.tx_blocked);
 		assert_hci_running_state(&h);
 		break;
 	case 77:
@@ -646,15 +652,15 @@ int main(int argc,char **argv) {
 		h.flags |= HCI_MGMT;
 		restore_image(&dev);
 		request_power_off(&h);
-		assert(request.fn && pending && !power_client.replies);
+		assert(request.fn && pending && !mgmt_client.replies);
 		if (control == 78)
 			assert(!run_request(&h));
 		run_firmware_worker(&b);
-		assert(!pending && power_client.replies == 1);
-		assert(!power_client.status && !power_client.powered);
+		assert(!pending && mgmt_client.replies == 1);
+		assert(!mgmt_client.status && !mgmt_client.powered);
 		if (control == 77)
 			assert(run_request(&h) == -ECANCELED);
-		assert(power_client.replies == 1 && !hdev_is_powered(&h));
+		assert(mgmt_client.replies == 1 && !hdev_is_powered(&h));
 		assert(!open_count && !hci_resumes);
 		assert_hci_running_state(&h);
 		break;
@@ -662,7 +668,6 @@ int main(int argc,char **argv) {
 	case 80:
 	case 81:
 		assert(!register_controller(&b));
-		track_discovery = true;
 		h.reset = bcm4377_hci_reset;
 		if (control == 80) {
 			restore_image(&dev);
@@ -677,20 +682,20 @@ int main(int argc,char **argv) {
 		post_sleep(control == 80 ? PM_POST_HIBERNATION : PM_POST_SUSPEND);
 		if (control != 81)
 			run_firmware_worker(&b);
-		assert(!discovery_before_boot && discovery_after_boot == 1);
-		assert(hci_resumes == 1 && h.discovery_state == DISCOVERY_FINDING);
+		assert(!rom_commands && inquiry_commands == 1);
+		assert(hci_resumes == 1 && h.discovery.state == DISCOVERY_FINDING);
 		break;
 	case 82:
 		h.flags |= HCI_MGMT;
 		restore_image(&dev);
 		request_during_close = true;
 		run_firmware_worker(&b);
-		assert(power_client.replies == 1 && power_client.status == MGMT_STATUS_BUSY);
+		assert(mgmt_client.replies == 1 && mgmt_client.status == MGMT_STATUS_BUSY);
 		assert(!pending && !request.fn && open_count == 1);
 		request_power_off(&h);
 		run_request(&h);
-		assert(power_client.replies == 2 && !power_client.status);
-		assert(!power_client.powered && !hdev_is_powered(&h));
+		assert(mgmt_client.replies == 2 && !mgmt_client.status);
+		assert(!mgmt_client.powered && !hdev_is_powered(&h));
 		break;
 	case 83:
 		/* A request accepted before retained resume may still fail. */
@@ -700,10 +705,48 @@ int main(int argc,char **argv) {
 		power_off_error = -EIO;
 		assert(!bcm4377_ops.resume(&dev));
 		assert(run_request(&h) == -EIO);
-		assert(power_client.replies == 1 && power_client.status == MGMT_STATUS_FAILED);
+		assert(mgmt_client.replies == 1 && mgmt_client.status == MGMT_STATUS_FAILED);
 		assert(hdev_is_powered(&h) && hci_resumes == 1);
 		assert_hci_running_state(&h);
 		break;
+	case 84:
+	case 85:
+	case 86:
+	case 87: {
+		bool power_off = control >= 86;
+
+		h.flags |= HCI_MGMT;
+		h.reset = bcm4377_hci_reset;
+		h.discovery.state = DISCOVERY_STOPPED;
+		h.ext_adv = true;
+		if (control == 85 || control == 87) {
+			restore_image(&dev);
+		} else {
+			firmware_resume = true;
+			resume_cycle(&dev);
+		}
+
+		assert(!h.discovery_paused && b.rom_ready && b.power_lost_work.queued);
+		workqueues_frozen = false;
+		request_controller_command(&h, power_off);
+		assert(run_request(&h) == -EBUSY);
+		assert(mgmt_client.status == MGMT_STATUS_BUSY && mgmt_client.replies == 1);
+		assert(!pending && !rom_commands && !rebind_count && hdev_is_powered(&h));
+		assert(h.discovery.state == DISCOVERY_STOPPED);
+
+		run_firmware_worker(&b);
+		request_controller_command(&h, power_off);
+		assert(!run_request(&h));
+		assert(!pending && !mgmt_client.status && mgmt_client.replies == 2);
+		assert(!rom_commands && reset_count == 1 && open_count == 1);
+		if (power_off) {
+			assert(disable_commands == 1 && clear_commands == 1);
+			assert(!mgmt_client.powered && !hdev_is_powered(&h));
+		} else {
+			assert(inquiry_commands == 1 && h.discovery.state == DISCOVERY_FINDING);
+		}
+		break;
+	}
  default:abort();
  }
 	if (control == 6 || control == 27 || control == 44 || control == 45 ||
