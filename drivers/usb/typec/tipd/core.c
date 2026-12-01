@@ -2833,10 +2833,13 @@ VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long 
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		/* Only a switch that asked for it is stopped from here. */
+		/*
+		 * Only a switch that asked for it is stopped from here, and only
+		 * for a sleep that powers it off: s2idle and freeze keep it up.
+		 */
 		scoped_guard(mutex, &cd->tps.lock)
 			cd->session_pm_armed =
-				typec_thunderbolt_switch_pd_ordered_stop(cd->tbt_switch);
+				typec_thunderbolt_switch_sleep_stop(cd->tbt_switch);
 		if (!cd->session_pm_armed)
 			return NOTIFY_DONE;
 		ret = cd321x_session_stop(cd, true);

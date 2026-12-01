@@ -102,6 +102,8 @@ struct cd321x_tbt_test {
 	struct device *dev;
 	unsigned int set_calls;
 	int last_state;
+	/* What the router's sleep_stop answers: the selected sleep powers it off. */
+	bool sleep_powers_off;
 };
 
 static void cd321x_tbt_test_unregister_nodes(void *unused)
@@ -137,6 +139,13 @@ static int cd321x_tbt_test_set(struct typec_thunderbolt_switch_dev *sw,
 	ctx->set_calls++;
 	ctx->last_state = data->state;
 	return 0;
+}
+
+static bool cd321x_tbt_test_sleep_stop(struct typec_thunderbolt_switch_dev *sw)
+{
+	struct cd321x_tbt_test *ctx = kunit_get_current_test()->priv;
+
+	return ctx->sleep_powers_off;
 }
 
 static void cd321x_tbt_test_unregister_switch(void *sw)
@@ -260,6 +269,7 @@ static void cd321x_tbt_test_add_router_ordered(struct kunit *test,
 		.set = cd321x_tbt_test_set,
 		.name = node->name,
 		.pd_ordered_stop = pd_ordered_stop,
+		.sleep_stop = cd321x_tbt_test_sleep_stop,
 	};
 	struct typec_thunderbolt_switch_dev *sw_dev;
 	struct device *router;
@@ -453,6 +463,9 @@ static void cd321x_tbt_sleep_router_ordered_test(struct kunit *test)
 	struct cd321x_tbt_test *ctx = test->priv;
 	struct cd321x *cd = cd321x_tbt_test_port(test, true);
 
+	/* Deep sleep: the router's domains go away. */
+	ctx->sleep_powers_off = true;
+
 	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
 			NOTIFY_OK);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 1);
@@ -466,6 +479,57 @@ static void cd321x_tbt_sleep_router_ordered_test(struct kunit *test)
 			NOTIFY_OK);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
 	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+}
+
+/*
+ * s2idle and freeze keep an ordered router up: the port leaves it alone, so a
+ * dock's tunnels cannot refuse the sleep, and nothing is owed after it.
+ */
+static void cd321x_tbt_sleep_router_kept_up_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	ctx->sleep_powers_off = false;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+	KUNIT_EXPECT_FALSE(test, cd->session_pm_armed);
+	scoped_guard(mutex, &cd->tps.lock)
+		KUNIT_EXPECT_EQ(test, cd->pm.phase, CD321X_PM_RUNNING);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+}
+
+/* The answer is asked at every PM_SUSPEND_PREPARE: s2idle, then deep, then s2idle. */
+static void cd321x_tbt_sleep_follows_selected_state_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	ctx->sleep_powers_off = false;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+
+	ctx->sleep_powers_off = true;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_SLEEP);
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->pm.phase = CD321X_PM_INITIALIZING;
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+
+	ctx->sleep_powers_off = false;
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->pm.phase = CD321X_PM_RUNNING;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
 }
 
 /* A plain TPS6598x has no struct cd321x around it: its shutdown stops nothing. */
@@ -497,6 +561,8 @@ static struct kunit_case cd321x_tbt_cases[] = {
 	KUNIT_CASE(cd321x_tbt_reboot_other_action_test),
 	KUNIT_CASE(cd321x_tbt_sleep_router_stops_itself_test),
 	KUNIT_CASE(cd321x_tbt_sleep_router_ordered_test),
+	KUNIT_CASE(cd321x_tbt_sleep_router_kept_up_test),
+	KUNIT_CASE(cd321x_tbt_sleep_follows_selected_state_test),
 	KUNIT_CASE(cd321x_tbt_shutdown_plain_port_test),
 	{}
 };

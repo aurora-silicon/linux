@@ -939,6 +939,27 @@ bool typec_thunderbolt_switch_pd_ordered_stop(struct typec_thunderbolt_switch *s
 EXPORT_SYMBOL_GPL(typec_thunderbolt_switch_pd_ordered_stop);
 
 /**
+ * typec_thunderbolt_switch_sleep_stop - Whether the port driver stops the switch for this sleep
+ * @sw: USB4/Thunderbolt switch
+ *
+ * Asked at PM_SUSPEND_PREPARE. Returns true if the bound provider is stopped
+ * by the Type-C port driver (typec_thunderbolt_switch_pd_ordered_stop()) and
+ * the sleep being entered powers it off, false otherwise: a sleep that keeps
+ * the switch up leaves it to its provider's own policy.
+ */
+bool typec_thunderbolt_switch_sleep_stop(struct typec_thunderbolt_switch *sw)
+{
+	if (IS_ERR_OR_NULL(sw))
+		return false;
+
+	guard(rwsem_read)(&sw->sw_dev->set_lock);
+	if (!sw->sw_dev->set || !sw->sw_dev->pd_ordered_stop)
+		return false;
+	return !sw->sw_dev->sleep_stop || sw->sw_dev->sleep_stop(sw->sw_dev);
+}
+EXPORT_SYMBOL_GPL(typec_thunderbolt_switch_sleep_stop);
+
+/**
  * typec_thunderbolt_switch_set - Forward cable details to USB4/Thunderbolt switch
  * @sw: USB4/Thunderbolt switch
  * @data: Cable state and details
@@ -1105,6 +1126,7 @@ typec_thunderbolt_switch_register(struct device *parent,
 	sw_dev->owner = parent->driver ? parent->driver->owner : NULL;
 	sw_dev->set = desc->set;
 	sw_dev->pd_ordered_stop = desc->pd_ordered_stop;
+	sw_dev->sleep_stop = desc->sleep_stop;
 
 	device_initialize(&sw_dev->dev);
 	sw_dev->dev.parent = parent;

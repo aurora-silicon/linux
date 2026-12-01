@@ -4768,6 +4768,16 @@ static bool apple_cio_sleep_tears_down(struct apple_cio *acio)
 	return apple_cio_t6050_sleep(acio) && !READ_ONCE(acio->sleep_in_place);
 }
 
+/*
+ * A strict-power-cycle port is stopped by its PD driver, at PM_SUSPEND_PREPARE,
+ * for the same sleeps that tear down any other port; s2idle and freeze leave
+ * its router up.
+ */
+static bool apple_cio_tbt_switch_sleep_stop(struct typec_thunderbolt_switch_dev *sw)
+{
+	return apple_cio_sleep_tears_down(typec_thunderbolt_switch_get_drvdata(sw));
+}
+
 static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
@@ -5308,6 +5318,8 @@ static int apple_cio_probe(struct platform_device *pdev)
 		.drvdata = acio,
 		/* A strict power cycle is ordered by the PD driver (sleep and shutdown). */
 		.pd_ordered_stop = acio->hw->strict_power_cycle,
+		/* ... for the sleeps that power the port off, as the notifier decides. */
+		.sleep_stop = apple_cio_tbt_switch_sleep_stop,
 	};
 	/* A consumer cannot start a host before its failure listener is ready. */
 	scoped_guard(mutex, &acio->lock) {
