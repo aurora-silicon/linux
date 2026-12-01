@@ -1634,12 +1634,12 @@ static bool bcm4377_setup_retry_allowed(struct bcm4377_data *bcm4377)
 	       !hci_dev_test_flag(hdev, HCI_USER_CHANNEL);
 }
 
-static void bcm4377_queue_setup_retry(struct bcm4377_data *bcm4377)
+static void bcm4377_queue_setup_retry(struct bcm4377_data *bcm4377, unsigned long delay)
 {
 	if (READ_ONCE(bcm4377->setup_retry_pending) &&
 	    !READ_ONCE(bcm4377->setup_retry_blocked) &&
 	    bcm4377_setup_retry_allowed(bcm4377))
-		mod_delayed_work(system_freezable_wq, &bcm4377->setup_retry_work, 0);
+		mod_delayed_work(system_freezable_wq, &bcm4377->setup_retry_work, delay);
 }
 
 static void bcm4377_setup_retry_work(struct work_struct *work)
@@ -1840,8 +1840,11 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 		if (ret) {
 			/* PM can hold the PCI lock while draining power_on. */
 			if (ret == -EAGAIN && bcm4377->setup_retry_used &&
-			    bcm4377_setup_retry_allowed(bcm4377))
+			    bcm4377_setup_retry_allowed(bcm4377)) {
 				WRITE_ONCE(bcm4377->setup_retry_pending, true);
+				/* Prepare can unwind without a freeze or thaw callback. */
+				bcm4377_queue_setup_retry(bcm4377, HZ);
+			}
 			return ret;
 		}
 		bcm4377->cal_needed = true;
@@ -1931,7 +1934,7 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		bcm4377->hci_acl_event_ring.enabled = false;
 		bcm4377->hci_acl_ack_ring.enabled = false;
 	}
-	bcm4377_queue_setup_retry(bcm4377);
+	bcm4377_queue_setup_retry(bcm4377, 0);
 
 	return 0;
 }
@@ -3274,7 +3277,7 @@ static void bcm4377_sleep_finish(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-	bcm4377_queue_setup_retry(bcm4377);
+	bcm4377_queue_setup_retry(bcm4377, 0);
 }
 
 static int bcm4377_thaw(struct device *dev);
@@ -3305,7 +3308,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
 	else if (!reset_ret)
-		bcm4377_queue_setup_retry(bcm4377);
+		bcm4377_queue_setup_retry(bcm4377, 0);
 	return reset_ret ?: ret;
 }
 
@@ -3369,7 +3372,7 @@ static int bcm4377_suspend(struct device *dev)
 		bcm4377_resume_recovery_start(bcm4377);
 		if (!apple_radio_sleep_owned(dev)) {
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-			bcm4377_queue_setup_retry(bcm4377);
+			bcm4377_queue_setup_retry(bcm4377, 0);
 		}
 		return ret;
 	}
@@ -3558,7 +3561,7 @@ static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 		if (thaw)
 			bcm4377->setup_retry_after_thaw = !ret;
 		else if (!ret)
-			bcm4377_queue_setup_retry(bcm4377);
+			bcm4377_queue_setup_retry(bcm4377, 0);
 	}
 	return ret;
 }
@@ -3605,7 +3608,7 @@ static void bcm4377_complete(struct device *dev)
 	if (bcm4377->setup_retry_after_thaw) {
 		bcm4377->setup_retry_after_thaw = false;
 		/* Poweroff can cancel this retry while workqueues are frozen. */
-		bcm4377_queue_setup_retry(bcm4377);
+		bcm4377_queue_setup_retry(bcm4377, 0);
 	}
 }
 
@@ -3618,9 +3621,11 @@ static int bcm4377_resume_noirq_common(struct device *dev, bool cold)
 	if (!cold)
 		return 0;
 
-	/* Keep pending MSIs out until normal resume verifies the ROM. */
-	if (!bcm4377->dma_window_base)
+	/* Non-freezable HCI work can run before the normal resume callback. */
+	if (!bcm4377->dma_window_base) {
+		WRITE_ONCE(bcm4377->tx_blocked, true);
 		WRITE_ONCE(bcm4377->irq_blocked, true);
+	}
 
 	if (!apple_radio_sleep_owned(dev))
 		return 0;

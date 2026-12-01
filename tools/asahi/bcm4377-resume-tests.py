@@ -23,7 +23,9 @@ p.add_argument('--mutation', choices=['epoch', 'close', 'producer-fence', 'activ
                                       'early-post-notifier', 'reopen-after-power-off',
                                       'accept-power-during-reset', 'send-to-rom',
                                       'discover-while-suspended', 'lose-setup-retry',
-                                      'pause-pending-start', 'consume-contended-retry'])
+                                      'pause-pending-start', 'consume-contended-retry',
+                                      'late-tx-fence', 'late-start-publication',
+                                      'leave-starting-on-error', 'drop-prepare-retry'])
 a = p.parse_args()
 r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
 def extract(s,n):
@@ -58,6 +60,9 @@ if a.old_ref:
  old=subprocess.check_output(['git','show',a.old_ref+':drivers/bluetooth/hci_bcm4377.c'],cwd=r,text=True)
  for n in ['bcm4377_hci_open','bcm4377_hci_close','bcm4377_hci_unregister_dev','bcm4377_suspend','bcm4377_resume']:bodies[n]=extract(old,n)
  shared=[n for n in names if 'resume_recovery' in n or n=='bcm4377_hci_timeout']
+publish_start = 'hci_discovery_set_state(hdev, DISCOVERY_STARTING);'
+enqueue_start = ('err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,\n'
+                 '\t\t\t\t start_discovery_complete);')
 mutations={
  'epoch':('bcm4377_resume_recovery_sync','epoch == bcm4377->resume_epoch && ','' ,33),
  'close':('bcm4377_hci_close','bcm4377_resume_recovery_invalidate(bcm4377);','',18),
@@ -120,11 +125,19 @@ mutations={
                                '', 82),
  'discover-while-suspended': ('hci_start_discovery_sync', 'if (hdev->suspended)', 'if (false)',
                              (88, 89, 90, 91)),
- 'lose-setup-retry': ('bcm4377_recover_power_lost', 'bcm4377_queue_setup_retry(bcm4377);',
+ 'lose-setup-retry': ('bcm4377_recover_power_lost', 'bcm4377_queue_setup_retry(bcm4377, 0);',
                       '(void)0;', (92, 93)),
  'pause-pending-start': ('hci_pause_discovery_sync', '!hci_discovery_active(hdev)',
                          'hdev->discovery.state == DISCOVERY_STOPPED', (94, 95, 96)),
  'consume-contended-retry': ('bcm4377_hci_open', 'ret == -EAGAIN &&', 'false &&', (100, 101, 104)),
+ 'late-tx-fence': ('bcm4377_resume_noirq_common', 'WRITE_ONCE(bcm4377->tx_blocked, true);',
+                   '', (106, 107)),
+ 'late-start-publication': ('queue_start_discovery', publish_start + '\n\t' + enqueue_start,
+                            enqueue_start + '\n\tif (!err)\n\t\t' + publish_start, (108, 111)),
+ 'leave-starting-on-error': ('queue_start_discovery', 'hci_discovery_set_state(hdev, DISCOVERY_STOPPED);',
+                             '', (108, 111)),
+ 'drop-prepare-retry': ('bcm4377_hci_open', 'bcm4377_queue_setup_retry(bcm4377, HZ);',
+                        '', (120, 121)),
  'send-to-rom': ('bcm4377_hci_send_frame', 'if (smp_load_acquire(&bcm4377->tx_blocked))',
                  'if (false)', (84, 85, 86, 87)),
  'block-failed-suspend-runtime': ('bcm4377_suspend', 'bcm4377_resume_recovery_start(bcm4377);', '', 27),
@@ -138,13 +151,13 @@ core_bodies = {n: extract(core, n) for n in (
     'hci_set_powered_sync')}
 core_bodies.update({n: extract(core_hci, n) for n in (
     'hci_send_cmd_sync', 'hci_cmd_work', 'hci_cmd_timeout', 'hci_cancel_cmd_sync',
-    'hci_discovery_active', 'hci_dev_do_open', 'hci_power_on',
+    'hci_discovery_active', 'hci_discovery_set_state', 'hci_dev_do_open', 'hci_power_on',
     'hci_suspend_dev', 'hci_resume_dev', 'hci_suspend_notifier', 'hci_register_suspend_notifier')})
 core_bodies.update({n: extract(mgmt, n) for n in
                     ('settings_rsp', '__mgmt_power_off', 'mgmt_set_powered_complete',
                      'set_powered_sync', 'set_powered', 'mgmt_powering_down',
-                     'start_discovery_sync', 'start_discovery_complete',
-                     'start_discovery_internal', 'start_discovery')})
+                     'start_discovery_sync', 'start_discovery_complete', 'queue_start_discovery',
+                     'start_discovery_internal', 'start_discovery', 'start_service_discovery')})
 # Run the final probe steps against the real notifier registration decision.
 probe = extract(s, 'bcm4377_probe')
 start = probe.index('ret = bcm4377_setup_rti(bcm4377);')
@@ -212,7 +225,7 @@ results=[]
 if a.mutation:
     cases = (cases,) if isinstance(cases, int) else cases
 else:
-    cases = (0, 1, 2, 28) if a.old_ref else range(106)
+    cases = (0, 1, 2, 28) if a.old_ref else range(122)
 for n in cases:
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})

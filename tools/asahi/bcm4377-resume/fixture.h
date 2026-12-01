@@ -52,6 +52,7 @@ enum suspended_state { BT_RUNNING, BT_SUSPEND_DISCONNECT };
 #define U32_MAX UINT32_MAX
 #define __iomem
 #define system_freezable_wq 0
+#define HZ 100
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 struct work_struct { int queued; };
 struct delayed_work { struct work_struct work; };
@@ -83,6 +84,10 @@ struct hci_dev {
 	struct discovery_state {
 		int state, type;
 		bool report_invalid_rssi, limited, result_filtering;
+		pthread_mutex_t lock;
+		u8 (*uuids)[16];
+		u16 uuid_count;
+		int8_t rssi;
 	} discovery;
 	struct {
 		unsigned int cmd_tx, acl_tx, sco_tx, err_tx, byte_tx;
@@ -249,7 +254,25 @@ static void kfree(void *p) {free(p);}
 #define bt_dev_warn(...) ((void)0)
 struct queued {int (*fn)(struct hci_dev*,void*);void (*destroy)(struct hci_dev*,void*,int);void *data;};
 static struct queued request;
-static int hci_cmd_sync_queue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void (*destroy)(struct hci_dev*,void*,int)) {if(producer_pause){pthread_barrier_wait(&producer_captured);pthread_barrier_wait(&producer_release);}if(submit_error)return submit_error;assert(!request.fn);request=(struct queued){fn,destroy,data};h->cmd_sync_work.queued=1;return 0;}
+static void (*after_submit)(struct hci_dev *h);
+
+static int hci_cmd_sync_queue(struct hci_dev *h, int (*fn)(struct hci_dev *, void *),
+			      void *data, void (*destroy)(struct hci_dev *, void *, int))
+{
+	if (producer_pause) {
+		pthread_barrier_wait(&producer_captured);
+		pthread_barrier_wait(&producer_release);
+	}
+	if (submit_error)
+		return submit_error;
+	assert(!request.fn);
+	request = (struct queued){ fn, destroy, data };
+	h->cmd_sync_work.queued = 1;
+	if (after_submit)
+		after_submit(h);
+	return 0;
+}
+
 static int hci_cmd_sync_dequeue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void *destroy) {if(request.fn==fn){request.destroy(h,request.data,-ECANCELED);request=(struct queued){};h->cmd_sync_work.queued=0;return 1;}return 0;}
 static int run_request(struct hci_dev *h)
 {
@@ -314,7 +337,16 @@ static void flush_delayed_work(struct delayed_work *w)
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
-static void iowrite32(int val,void *addr) {if(val==1){assert(!request.fn && !active->resume_work.queued && !active_running);quiesces++;}}
+static int set_powered_sync(struct hci_dev *hdev, void *data);
+
+static void iowrite32(int val, void *addr)
+{
+	if (val == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE) {
+		assert(!request.fn || (!board_j493 && request.fn == set_powered_sync));
+		assert(!active->resume_work.queued && !active_running);
+		quiesces++;
+	}
+}
 static bool fixture_wakeup;
 /* Mutations use the snapshot-open notification instead of image creation. */
 static bool snapshot_prepare_seen;
@@ -524,10 +556,8 @@ static int register_pm_notifier(struct notifier_block *nb)
 }
 
 
-static void hci_discovery_set_state(struct hci_dev *h, int state)
-{
-	h->discovery.state = state;
-}
+static void mgmt_discovering(struct hci_dev *h, int state) {}
+void hci_discovery_set_state(struct hci_dev *h, int state);
 
 int hci_start_discovery_sync(struct hci_dev *h);
 
@@ -565,6 +595,7 @@ enum {
 	MGMT_STATUS_AUTH_FAILED,
 	MGMT_OP_START_DISCOVERY,
 	MGMT_OP_START_LIMITED_DISCOVERY,
+	MGMT_OP_START_SERVICE_DISCOVERY,
 };
 
 #define mutex_lock pthread_mutex_lock
@@ -600,7 +631,7 @@ static struct mgmt_pending_cmd *pending_find(u16 opcode, struct hci_dev *h)
 static struct mgmt_pending_cmd *mgmt_pending_add(struct sock *sk, u16 opcode,
 						 struct hci_dev *h, void *param, u16 len)
 {
-	assert(!pending && len == 1);
+	assert(!pending && (len == 1 || opcode == MGMT_OP_START_SERVICE_DISCOVERY));
 	pending = malloc(sizeof(*pending) + len);
 	assert(pending);
 	pending->hdev = h;
@@ -685,6 +716,24 @@ struct mgmt_cp_start_discovery {
 	u8 type;
 };
 
+struct mgmt_cp_start_service_discovery {
+	u8 type;
+	int8_t rssi;
+	u16 uuid_count;
+	u8 uuids[][16];
+};
+
+#define __le16_to_cpu le16toh
+#define spin_lock pthread_mutex_lock
+#define spin_unlock pthread_mutex_unlock
+
+static void *kmemdup(const void *src, size_t len, int flags)
+{
+	void *dst = malloc(len);
+
+	return dst ? memcpy(dst, src, len) : NULL;
+}
+
 struct hci_cp_inquiry {
 	u8 lap[3], length, num_rsp;
 };
@@ -705,6 +754,7 @@ struct adv_info {
 
 static int power_off_error;
 static unsigned int random_addresses, scan_params, scan_enables;
+static bool controller_in_rom;
 static unsigned int rom_commands, inquiry_commands, disable_commands, clear_commands;
 
 #define HCI_OP_NOP 0
@@ -829,7 +879,8 @@ static bool discovery_type_is_valid(struct hci_dev *h, u8 type, u8 *status)
 static int mgmt_cmd_complete(struct sock *sk, int id, u16 opcode, u8 status,
 			     void *param, u16 len)
 {
-	assert(opcode == MGMT_OP_START_DISCOVERY && len == 1);
+	assert((opcode == MGMT_OP_START_DISCOVERY || opcode == MGMT_OP_START_SERVICE_DISCOVERY) &&
+	       len == 1);
 	sk->status = status;
 	sk->replies++;
 	return 0;
@@ -856,7 +907,7 @@ static int bcm4377_enqueue(struct bcm4377_data *b, struct ring *ring,
 	memcpy(&opcode, data, len);
 	if (opcode == 2)
 		return 0; /* Second command in the command-credit controls. */
-	if (b->needs_reset) {
+	if (controller_in_rom || b->needs_reset) {
 		rom_commands++;
 	} else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
 		random_addresses++;
@@ -892,7 +943,7 @@ static int __hci_cmd_sync_status(struct hci_dev *h, u16 opcode, u8 len,
 	assert(!h->cmd_q);
 	if (h->cmd_timer.work.queued) {
 		h->cmd_timer.work.queued = 0;
-		if (h->data->needs_reset)
+		if (controller_in_rom || h->data->needs_reset)
 			hci_cmd_timeout(&h->cmd_timer.work);
 		else
 			h->cmd_cnt = 1;

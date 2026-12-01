@@ -59,6 +59,51 @@ static void reject_queued_start(struct hci_dev *h)
 	assert(!scan_enables && !h->le_scan_disable.work.queued);
 }
 
+static bool service_discovery;
+
+static int submit_discovery(struct hci_dev *h)
+{
+	struct mgmt_cp_start_service_discovery service = { .type = discovery_type };
+	struct mgmt_cp_start_discovery cp = { .type = discovery_type };
+
+	if (service_discovery)
+		return start_service_discovery(&mgmt_client, h, &service, sizeof(service));
+	return start_discovery(&mgmt_client, h, &cp, sizeof(cp));
+}
+
+static void *finish_discovery(void *arg)
+{
+	struct hci_dev *h = arg;
+
+	/* The submitter still holds the device lock. */
+	assert(pthread_mutex_trylock(&h->lock) == EBUSY);
+	assert(run_request(h) == -EBUSY);
+	return NULL;
+}
+
+static void finish_during_submit(struct hci_dev *h)
+{
+	pthread_t worker;
+
+	assert(!pthread_create(&worker, NULL, finish_discovery, h));
+	assert(!pthread_join(worker, NULL));
+}
+
+static void start_before_hci_resume(struct hci_dev *h)
+{
+	assert(!h->data->tx_blocked && h->suspended);
+	submit_error = -ENOMEM;
+	assert(submit_discovery(h) == -ENOMEM);
+	assert(!pending && !request.fn && h->discovery.state == DISCOVERY_STOPPED);
+	submit_error = 0;
+	after_submit = finish_during_submit;
+	assert(!submit_discovery(h));
+	after_submit = NULL;
+	assert(!pending && !request.fn && h->discovery.state == DISCOVERY_STOPPED);
+	assert(mgmt_client.replies == 1 && mgmt_client.status == MGMT_STATUS_BUSY);
+	assert(!scan_enables && !inquiry_commands && !h->le_scan_disable.work.queued);
+}
+
 static void hand_off_setup_retry(struct bcm4377_data *b)
 {
 	assert(b->setup_retry_work.work.queued);
@@ -229,6 +274,7 @@ int main(int argc,char **argv) {
 	pci.data = &b;
 	pthread_mutex_init(&b.resume_lock, NULL);
 	pthread_mutex_init(&h.lock, NULL);
+	pthread_mutex_init(&h.discovery.lock, NULL);
 	pthread_mutex_init(&h.mgmt_pending_lock, NULL);
 	if (bcm4377_resume_recovery_supported(&b))
 		h.reset = bcm4377_hci_timeout;
@@ -942,6 +988,76 @@ int main(int argc,char **argv) {
 			hand_off_setup_retry(&b);
 			flush_work(&h.power_on);
 		}
+		assert(index_events == 1 && !(h.flags & HCI_SETUP));
+		assert(!b.setup_retry_pending && !b.setup_retry_work.work.queued);
+		assert(!h.power_on.queued);
+		break;
+	case 106: /* Dispatch a queued power-off between the two resume callbacks. */
+	case 107: /* Image restore. */
+		board_j493 = false;
+		h.flags |= HCI_MGMT;
+		h.reset = bcm4377_hci_reset;
+		h.discovery.state = DISCOVERY_STOPPED;
+		h.ext_adv = true;
+		request_power_off(&h);
+		workqueues_frozen = true;
+		pci_device_locked = true;
+		assert(!(control == 106 ? bcm4377_ops.suspend(&dev) : bcm4377_ops.freeze(&dev)));
+		assert(request.fn && !h.suspended && b.quiesced);
+		firmware_resume = control == 106;
+		hibernation_image_restored = !firmware_resume;
+		controller_in_rom = true;
+		assert(!(firmware_resume ? bcm4377_ops.resume_noirq(&dev) :
+					   bcm4377_ops.restore_noirq(&dev)));
+		assert(run_request(&h) == -EBUSY);
+		assert(!rom_commands && !h.cmd_timer.work.queued);
+		assert(!pending && mgmt_client.replies == 1);
+		assert(mgmt_client.status == MGMT_STATUS_BUSY);
+		break;
+	case 108 ... 119: {
+		const u8 types[] = { DISCOV_TYPE_BREDR, DISCOV_TYPE_LE, DISCOV_TYPE_INTERLEAVED };
+
+		board_j493 = false;
+		h.flags |= HCI_MGMT;
+		h.reset = bcm4377_hci_reset;
+		discovery_type = types[(control - 108) % 3];
+		service_discovery = control % 6 >= 3;
+		h.discovery.state = DISCOVERY_STOPPED;
+		h.discov_interleaved_timeout = 5120;
+		if (control >= 114) {
+			restore_image(&dev);
+		} else {
+			firmware_resume = true;
+			resume_cycle(&dev);
+		}
+		after_req_unlock = start_before_hci_resume;
+		run_firmware_worker(&b);
+		assert(!h.suspended && !submit_discovery(&h));
+		assert(request.fn && !run_request(&h));
+		assert(mgmt_client.replies == 2 && !mgmt_client.status);
+		assert(h.discovery.state == DISCOVERY_FINDING);
+		break;
+	}
+	case 120: /* Preallocation failed before freeze. */
+	case 121: /* The retry also collides with the PCI lock at complete. */
+		board_j493 = false;
+		h.flags = HCI_SETUP | HCI_AUTO_OFF;
+		cal_failures = 1;
+		assert(bcm4377_hci_setup(&h) == -ETIMEDOUT);
+		assert(!bcm4377_hci_close(&h));
+		hand_off_setup_retry(&b);
+		pci_device_locked = true;
+		flush_work(&h.power_on);
+		assert(power_on_error == -EIO && !index_events && b.setup_retry_pending);
+		bcm4377_ops.complete(&dev);
+		if (control == 121) {
+			hand_off_setup_retry(&b);
+			flush_work(&h.power_on);
+			assert(power_on_error == -EIO && !index_events && b.setup_retry_pending);
+		}
+		pci_device_locked = false;
+		hand_off_setup_retry(&b);
+		flush_work(&h.power_on);
 		assert(index_events == 1 && !(h.flags & HCI_SETUP));
 		assert(!b.setup_retry_pending && !b.setup_retry_work.work.queued);
 		assert(!h.power_on.queued);

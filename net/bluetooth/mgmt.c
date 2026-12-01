@@ -6086,6 +6086,22 @@ static int start_discovery_sync(struct hci_dev *hdev, void *data)
 	return hci_start_discovery_sync(hdev);
 }
 
+static int queue_start_discovery(struct hci_dev *hdev, struct mgmt_pending_cmd *cmd)
+{
+	int err;
+
+	/* Completion may run before hci_cmd_sync_queue() returns. */
+	hci_discovery_set_state(hdev, DISCOVERY_STARTING);
+	err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,
+				 start_discovery_complete);
+	if (err < 0) {
+		mgmt_pending_remove(cmd);
+		hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
+	}
+
+	return err;
+}
+
 static int start_discovery_internal(struct sock *sk, struct hci_dev *hdev,
 				    u16 op, void *data, u16 len)
 {
@@ -6143,14 +6159,7 @@ static int start_discovery_internal(struct sock *sk, struct hci_dev *hdev,
 		goto failed;
 	}
 
-	err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,
-				 start_discovery_complete);
-	if (err < 0) {
-		mgmt_pending_remove(cmd);
-		goto failed;
-	}
-
-	hci_discovery_set_state(hdev, DISCOVERY_STARTING);
+	err = queue_start_discovery(hdev, cmd);
 
 failed:
 	hci_dev_unlock(hdev);
@@ -6274,14 +6283,7 @@ static int start_service_discovery(struct sock *sk, struct hci_dev *hdev,
 	hdev->discovery.uuid_count = uuid_count;
 	spin_unlock(&hdev->discovery.lock);
 
-	err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,
-				 start_discovery_complete);
-	if (err < 0) {
-		mgmt_pending_remove(cmd);
-		goto failed;
-	}
-
-	hci_discovery_set_state(hdev, DISCOVERY_STARTING);
+	err = queue_start_discovery(hdev, cmd);
 
 failed:
 	hci_dev_unlock(hdev);
