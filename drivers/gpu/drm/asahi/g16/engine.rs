@@ -22,7 +22,7 @@ use super::channel::Channel;
 use super::command::{Command, ComputeCommand, RenderCommand};
 use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt};
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
-use super::fw::graph::{notifier_page, qstate};
+use super::fw::graph::{notifier_page, qstate, sched_ctx};
 use super::fw::work::{self, BarrierType};
 use super::hw::{engine as engine_ids, sizes};
 use super::job::{Completions, Job};
@@ -294,6 +294,31 @@ fn plan_render_barriers(
     }
 }
 
+/// Whether the TA ring's own order already holds TA(N) behind TA(N-1), so that the TA->TA
+/// `prev_barrier` of [`plan_render_barriers`] would only re-check a stamp the ring implies.
+///
+/// Every render's TA work goes on the one firmware TA queue, whose works the firmware runs in
+/// ring order: on Metal's TA ring, which carries no barriers, each pass's tiling starts after
+/// the previous pass's tiling has ended. A same-VM predecessor shares this render's parameter
+/// buffer and UMA slot only through that order. A predecessor of another VM
+/// (`cross_vm_prev`, its own UMA slot and the conflict of [`msaa_render_conflict`]) and any
+/// InitBM producer or consumer (`producer_initbm`) keep the barrier.
+fn ta_ring_orders_prev(cross_vm_prev: bool, producer_initbm: bool) -> bool {
+    !cross_vm_prev && !producer_initbm
+}
+
+/// Whether the FS ring's own order already holds FS(N) behind FS(N-1), so that the FS->FS
+/// `fs_dep` barrier of [`plan_render_barriers`] would only re-check a stamp the ring implies.
+///
+/// Every render's FS work goes on the one firmware FS queue, whose works the firmware runs in
+/// ring order: on Metal's FS ring, which carries only each pass's own TA barrier ahead of its
+/// FS work, consecutive passes serialize in ring order without self-event FS->FS barriers. A
+/// predecessor of another VM (`cross_vm_prev`) and any InitBM producer or consumer
+/// (`producer_initbm || init_buffer`) keep the barrier.
+fn fs_ring_orders_prev(cross_vm_prev: bool, producer_initbm: bool, init_buffer: bool) -> bool {
+    !cross_vm_prev && !producer_initbm && !init_buffer
+}
+
 /// Engine of the previous member.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Prev {
@@ -447,6 +472,12 @@ struct Prefix {
     last_fs: u32,
     /// Compute commands staged onto the VM's shared compute UMA descriptor in this prefix.
     uma_delta: u64,
+    /// Staged TA->TA barrier counts committed only after TA producer publication.
+    ta_prev: u64,
+    ta_order: u64,
+    /// Staged FS->FS barrier counts committed only after TA producer publication.
+    fs_dep: u64,
+    fs_order: u64,
 }
 
 /// Error provenance must remain independent of errno: EIO can be an ordinary failed VM
@@ -529,6 +560,12 @@ pub(crate) struct Stats {
     pub(crate) job_cmds: u64,
     pub(crate) job_max: u64,
     pub(crate) early: u64,
+    /// TA->TA barriers posted, and those the TA ring's order made unnecessary.
+    pub(crate) ta_prev: u64,
+    pub(crate) ta_order: u64,
+    /// FS->FS barriers posted, and those the FS ring's order made unnecessary.
+    pub(crate) fs_dep: u64,
+    pub(crate) fs_order: u64,
     /// Type-0 FS->compute / compute->TA waits.
     pub(crate) fs2c0: u64,
     pub(crate) c2ta0: u64,
@@ -838,6 +875,7 @@ impl Firmware {
         bytes[12..20].copy_from_slice(&zero.to_le_bytes());
         bytes[0x20..0x24].copy_from_slice(&0x80u32.to_le_bytes());
         barrier.write(0, &bytes)?;
+        r.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
         if r.qstate[0].r32(qstate::READ)? != 0
             || r.qstate[0].r32(qstate::WRITE)? != 0
             || r.sched_ctx.r32(0)? & 0xffffff != 0x00ffff
@@ -870,6 +908,7 @@ impl Firmware {
             if now >= deadline {
                 return Err(ETIMEDOUT);
             }
+            self.graph.render.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
             let context = self.graph.render.sched_ctx.r32(0)?;
             let registered = context & 0xff != 0xff
                 && (context >> 8) & 0xff != 0xff
@@ -909,7 +948,7 @@ impl Firmware {
     pub(crate) fn recovery_snapshot(&self) -> Result<[u32; 2 + sizes::COMPUTE_PIPES]> {
         let mut stage = [0u32; 2 + sizes::COMPUTE_PIPES];
         stage[0] = self.graph.render.fw_stamp[0].r32(0)?;
-        stage[1] = self.graph.render.fw_stamp[1].r32(0)?;
+        stage[1] = self.graph.render.user_stamp[1].r32(0)?;
         for (p, compute) in self.graph.compute.iter().enumerate() {
             stage[2 + p] = compute.fw_stamp.r32(0)?;
         }
@@ -2491,7 +2530,7 @@ impl Firmware {
                 if engine_behind {
                     return Err(EAGAIN);
                 }
-                let e = job.resources.take_pb()?;
+                let e = job.resources.take_pb_for(heap_blocks)?;
                 if let Err(err) = e.prepare_with_scs_for(
                     self.init.abi.pb_manager(),
                     alloc_slot,
@@ -2507,19 +2546,17 @@ impl Firmware {
             }
         };
         let binding = self.pools.bind(alloc_slot, reused);
-        a.pb_mgr = epoch.manager.va;
+        a.pb_mgr = epoch.manager_va()?;
         a.mgr_misc = epoch.misc.va;
         let r = &self.graph.render;
         let stage = draw.checked_mul(2).ok_or(EOVERFLOW)?;
         Ok((
             RenderRefs {
                 notifier: r.notifier.va,
+                fs_notifier: r.fs_notifier.va,
                 legacy_empty: r.legacy_empty.va,
                 qinfo: [r.qinfo[0].va, r.qinfo[1].va],
-                user_stamp: [
-                    r.notifier.va + notifier_page::TA_STAMP as u64,
-                    r.notifier.va + notifier_page::FS_STAMP as u64,
-                ],
+                user_stamp: [r.user_stamp[0].va, r.user_stamp[1].va],
                 fw_stamp: [r.fw_stamp[0].va, r.fw_stamp[1].va],
                 uma_mgr: a.uma_mgr,
                 uma_aux: a.uma_aux,
@@ -2558,17 +2595,15 @@ impl Firmware {
         let uma_submitted = prev_uma_submitted.checked_add(2).ok_or(EOVERFLOW)?;
         Ok(RenderRefs {
             notifier: r.notifier.va,
+            fs_notifier: r.fs_notifier.va,
             legacy_empty: r.legacy_empty.va,
             qinfo: [r.qinfo[0].va, r.qinfo[1].va],
-            user_stamp: [
-                r.notifier.va + notifier_page::TA_STAMP as u64,
-                r.notifier.va + notifier_page::FS_STAMP as u64,
-            ],
+            user_stamp: [r.user_stamp[0].va, r.user_stamp[1].va],
             fw_stamp: [r.fw_stamp[0].va, r.fw_stamp[1].va],
             uma_mgr: a.uma_mgr,
             uma_aux: a.uma_aux,
             uma_gpu: a.uma_gpu,
-            pb_mgr: epoch.manager.va,
+            pb_mgr: epoch.manager_va()?,
             scene_list: 0,
             mgr_misc: epoch.misc.va,
             pb_init_blocks: epoch.heap_blocks(),
@@ -3318,7 +3353,9 @@ impl Firmware {
         let publication = (|| -> Result {
             if render {
                 let a = f.pb_slot as usize;
-                f.pb.as_ref().ok_or(EINVAL)?.expose();
+                let pb = f.pb.as_ref().ok_or(EINVAL)?;
+                pb.expose();
+                pb.publish_flight();
                 job.resources.commit_render(f.count as u32);
                 for j2 in f.group.iter() {
                     j2.resources.commit_render(j2.progress.count());
@@ -3329,7 +3366,7 @@ impl Firmware {
                 // Notifier service dereferences u32 counters; the host ordering ledger
                 // remains u64. Eight-byte spacing is retained allocation padding. Always
                 // advance both TA and FS thresholds to the newest published draw ordinal
-                // so firmware never skips updating `TA_STAMP` on fast tail flights.
+                // so firmware never skips updating the TA service stamp on fast tail flights.
                 self.graph.render.threshold.w32(0, prefix.draw as u32)?;
                 self.graph.render.threshold.w32(8, prefix.draw as u32)?;
             } else {
@@ -3360,6 +3397,11 @@ impl Firmware {
                     prefix.ta_head,
                     &mut self.engine.stats.publications[1],
                 )?;
+                self.engine.stats.ta_prev += prefix.ta_prev;
+                self.engine.stats.ta_order += prefix.ta_order;
+                self.engine.stats.fs_dep = self.engine.stats.fs_dep.saturating_add(prefix.fs_dep);
+                self.engine.stats.fs_order =
+                    self.engine.stats.fs_order.saturating_add(prefix.fs_order);
                 self.graph.render.qstate[1].w32(qstate::WRITE, prefix.fs_head)?;
             } else {
                 publish_producer(
@@ -4011,12 +4053,18 @@ impl Firmware {
             || fs_wait_render.is_some_and(|w| w.initbm)
             || ta_wait_fs.is_some_and(|w| w.initbm);
         let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);
-        // Pipelined renders share TA/FS pipes across same-VM and cross-VM flights, so keep
-        // the TA(N-1)->TA(N) `prev_barrier` (matching G15) whenever `plan.ta_fs_wait` does not
-        // already serialize behind `prev_fs`. Emit `ta_fs_barrier` only when `plan.ta_fs_wait`
-        // names an in-flight FS stamp, and `fs_dep` when `plan.fs_render_wait` names an
-        // in-flight FS dependency (or cross-VM `prev_fs`) not already dominated by TA.
-        if plan.ta_prev_wait {
+        // Pipelined renders share TA/FS pipes across same-VM and cross-VM flights. The plan
+        // asks for the TA(N-1)->TA(N) `prev_barrier` (matching G15) whenever `plan.ta_fs_wait`
+        // does not already serialize behind `prev_fs`; it is posted unless the TA ring's own
+        // order already holds TA(N) behind TA(N-1) (`ta_ring_orders_prev`). Emit
+        // `ta_fs_barrier` only when `plan.ta_fs_wait` names an in-flight FS stamp, and `fs_dep`
+        // when `plan.fs_render_wait` names an in-flight FS dependency (or cross-VM `prev_fs`)
+        // not already dominated by TA.
+        let ta_ordered = ta_ring_orders_prev(cross_vm_prev, producer_initbm);
+        if plan.ta_prev_wait && ta_ordered {
+            pf.ta_order += 1;
+        }
+        if plan.ta_prev_wait && !ta_ordered {
             let prev = encode::barrier(
                 r.fw_stamp[0].va,
                 prev_ta,
@@ -4028,6 +4076,7 @@ impl Firmware {
             p.prev_barrier.write(0, &prev)?;
             r.ring[0].w64(8 * pf.ta_head as usize, p.prev_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
+            pf.ta_prev += 1;
         }
         if let Some(wait_fs) = plan.ta_fs_wait {
             let ta_fs = encode::barrier(
@@ -4042,18 +4091,24 @@ impl Firmware {
             r.ring[0].w64(8 * pf.ta_head as usize, p.ta_fs_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
         }
+        let fs_ordered = fs_ring_orders_prev(cross_vm_prev, producer_initbm, init_buffer);
         if let Some(wait_fs) = plan.fs_render_wait {
-            let dep = encode::barrier(
-                r.fw_stamp[1].va,
-                wait_fs,
-                0x71,
-                target,
-                work::barrier::RENDER_WAIT_UUID,
-                render_bar,
-            );
-            p.fs_dep.write(0, &dep)?;
-            r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
-            pf.fs_head = (pf.fs_head + 1) % cap;
+            if fs_ordered {
+                pf.fs_order += 1;
+            } else {
+                let dep = encode::barrier(
+                    r.fw_stamp[1].va,
+                    wait_fs,
+                    0x71,
+                    target,
+                    work::barrier::RENDER_WAIT_UUID,
+                    render_bar,
+                );
+                p.fs_dep.write(0, &dep)?;
+                r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
+                pf.fs_head = (pf.fs_head + 1) % cap;
+                pf.fs_dep += 1;
+            }
         }
         if plan.early {
             self.engine.stats.early += 1;

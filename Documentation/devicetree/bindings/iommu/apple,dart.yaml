@@ -36,6 +36,7 @@ properties:
           - apple,t8152-acio-dart
           - apple,t8152-pciec-dart
           - apple,t8152-avd-dart
+          - apple,t8152-disp-isoc-dart
       - items:
           - const: apple,t8140-ane-dart
           - const: apple,t8140-dart
@@ -395,6 +396,7 @@ allOf:
               - apple,t8152-acio-dart
               - apple,t8152-pciec-dart
               - apple,t8152-avd-dart
+              - apple,t8152-disp-isoc-dart
     then:
       description:
         The T8152 Gen3 DARTs in front of the display coprocessors and their

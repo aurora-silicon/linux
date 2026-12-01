@@ -62,7 +62,8 @@ ASAHI_TESTS = {
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
-    'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL)],
+    'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
+                                         (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
     'j613-mux-order-tests.py': [([], PASS), (['--negative-control'], KILL),
                                  (['--ignore-nomodeset'], KILL), (['--drop-failed-completion'], KILL),
@@ -158,6 +159,7 @@ ASAHI_TESTS = {
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
                                    'ignore-orphan-r0', 'ignore-r0'), out()),
+    'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
     'apple-dart-dispext-window-tests.py': [([], PASS)]
@@ -206,8 +208,15 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-target', 'zero-named', 'no-call', 'lost-bss-success'), out()),
     'brcmf-join-scan-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
+    'brcmf-msgbuf-pktid-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
+                                   'publish-before-skb', 'release-reserved',
+                                   'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
+    'brcmf-ps-nap-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('down-disarms', 'work-unlocked-gate', 'resume-no-write',
+                                   'stop-after-teardown'), out()),
     'brcmf-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stall-limit', 'trap-flag', 'console', 'line-start', 'once',
                                    'rate-limit', 'stall-reset', 'ring-full', 'trap-bound'), out()),
@@ -219,10 +228,14 @@ ASAHI_TESTS = {
                                    'console-buf', 'console-widx', 'console-reinit'), out()),
     'brcmf-sae-vendor-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '9260e1f021e075713931f3c23c0a5fa1da936b0b'], KILL)],
+    'brcmf-join-cancel-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-recheck', 'skip-retry-disassoc', 'retry-wedge', 'no-barrier-arm',
+                                   'admit-unfenced', 'no-reset'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
-                                   'wowl-s2idle-only'), out()),
+                                   'wowl-s2idle-only', 'restore-pm', 'resume-join',
+                                   'down-error-fence'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -232,6 +245,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('bound-guard-reverted', 'owner-guard-reverted',
@@ -257,6 +271,30 @@ ASAHI_TESTS = {
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
                                      'ignore-quiescing'), []),
+    # Compact AFK services start before publication and discard on start failure.
+    'afk-compact-start-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-discard-on-start-fail', 'publish-before-start',
+                                   'skip-start', 'ignore-ops-defer',
+                                   'dpavctrl-no-defer-prepare', 'no-enabled-check-in-start',
+                                   'reuse-pinned-slot', 'discard-clears-pinned-ops',
+                                   'discard-keeps-defer-flag', 'dptxport-no-defer-unit0'), []),
+    # DP tunnel prepare runs pre-commit in route activation and unwinds on failure.
+    'dcp-tunnel-prepare-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-preselect-fail',
+                                   'fail-on-preselect-enoent',
+                                   'ignore-open-fail',
+                                   'no-preselect-unwind', 'no-source-unwind',
+                                   'use-stale-dcp-phy', 'skip-mux0-prepare',
+                                   'restore-unselected-fixed',
+                                   'split-teardown-stale-phy',
+                                   'split-teardown-ungated',
+                                   'split-teardown-ignore-clock-ok',
+                                   'split-teardown-ignore-clock-held',
+                                   'split-clock-held-clear-on-err',
+                                   'split-clock-held-clear-on-rate-fail',
+                                   'split-clock-held-no-clear-on-zero',
+                                   'split-join-no-init-clock-held',
+                                   'split-teardown-no-clear-clock-held'), []),
     'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
@@ -372,7 +410,9 @@ ASAHI_TESTS = {
                                    'hold-m5-outer-compute-host',
                                    'same-qid-emits-barrier',
                                    'lock-has-published-epoch',
-                                   'lock-same-vm'), []),
+                                   'lock-same-vm',
+                                   'drop-coalesced-error',
+                                   'skip-coalesced-error-check'), []),
     'g17-m5-sibling-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-object-ids', 'primary-before-sibling',
                                    'exit-ack-stops-first', 'direct-allows-multi-barrier',
@@ -397,7 +437,7 @@ ASAHI_TESTS = {
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m5-ignores-bound',), []),
+        + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
@@ -408,6 +448,9 @@ ASAHI_TESTS = {
                                    'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
+    'g17-m5-loader-opps-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor',
+                                   'no-floor-check', 'aux-optional', 'placeholder-taken'), []),
     'g17-firmware-selection-tests.py': [([], PASS)],
     'g17-freelist-lease-direct-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-preparing-complete', 'snapshot-rollback',
@@ -428,6 +471,28 @@ ASAHI_TESTS = {
     'g17-quarantine-drain-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-drain-release', 'without-witness', 'ignore-leases', 'no-last-lease',
                                    'witness-covers-later-failure', 'unquarantined-drain'), []),
+    'g17-render-owed-stamp-tests.py': [([], PASS)]
+        + mutations('--mutation', ('head-includes-owed', 'head-includes-executed', 'head-includes-parked',
+                                   'head-suppresses-live', 'note-front-only', 'waiting-front-only',
+                                   'expire-front-only', 'report-timeout-front-only',
+                                   'retire-no-step-past', 'retire-no-step-second-owed',
+                                   'retire-pops-behind-owed', 'retire-observed-rejects-step',
+                                   'replay-abandoned-owed-front', 'settle-fails-retired',
+                                   'fail-after-obs-includes-owed', 'oldest-includes-owed',
+                                   'untouched-includes-owed', 'oldest-spared-includes-owed',
+                                   'quarantine-spared-check-includes-owed',
+                                   'quarantine-reclassify-includes-owed', 'classify-includes-owed',
+                                   'interrupted-exact-marks-owed', 'interrupted-exact-falls-through',
+                                   'interrupted-fallback-includes-owed',
+                                   'note-retirement-on-stampless', 'note-retirement-missing-owed-pop',
+                                   'note-retirement-missing-release-witnessed',
+                                   'stampless-skips-executed-generation',
+                                   'live-unparked-includes-owed',
+                                   'defer-timeout-ignores-retirement-queued',
+                                   'render-timeout-decision-includes-owed',
+                                   'visit-contexts-includes-owed',
+                                   'pass-started-includes-owed',
+                                   'running-owner-includes-owed'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
@@ -561,6 +626,9 @@ SUITES = [
     # recovery code built against host boundaries.
     ('ave-host', AVE_TESTS, ['python3', '-I', '-B', 'run.py', '--build', '{out}']),
     ('ave-recovery', AVE_TESTS, ['python3', '-I', '-B', 'run-recovery.py']),
+    # This revision keeps every session stopped beside a running one.
+    ('ave-recovery-old', AVE_TESTS, ['python3', '-I', '-B', 'run-recovery.py',
+                                     '--ref', '2fd49a614f3deeb465e3a1378f963e476d52774c'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]
@@ -598,11 +666,12 @@ def jobs(work, conf, dtc):
         sys.exit(2)
     result = []
     # The suites take longest, so start them first.
-    for name, cwd, cmd in SUITES:
+    for name, cwd, cmd, *expect in SUITES:
         d = work / name
         # Only ASan catches an unbounded legacy reply copy, so keep it on.
         env = {'AFKV2_SANITIZERS': '1', 'HOSTCC': name.rsplit('-', 1)[1]} if name.startswith('apple-afkv2') else {}
-        result.append((name, [a.replace('{out}', str(d / 'out')) for a in cmd], cwd, PASS, d, env))
+        result.append((name, [a.replace('{out}', str(d / 'out')) for a in cmd], cwd,
+                       expect[0] if expect else PASS, d, env))
     for name, runs in ASAHI_TESTS.items():
         for index, (args, expect) in enumerate(runs):
             label = name.removesuffix('.py') + ('' if not args or args == out() or args == out('--output')

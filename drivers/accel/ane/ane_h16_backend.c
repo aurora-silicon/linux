@@ -36,9 +36,10 @@
 
 #define ANE_H16_TX_WORDS 272
 /* Private program window above the SHAREDMALLOC range; host policy. */
-#define ANE_H16_PROGRAM_WINDOW SZ_1G
-/* ane_h16_alloc_prot(): a DVA range from the program window. */
+#define ANE_H16_PROGRAM_WINDOW (4ULL * SZ_1G)
+/* ane_h16_alloc_prot(): a DVA range from the program or shared window. */
 #define ANE_H16_PROGRAM_ANY U64_MAX
+#define ANE_H16_SHARED_ANY (U64_MAX - 1)
 
 struct ane_h16_mapping {
 	struct list_head node;
@@ -1320,9 +1321,10 @@ static void ane_h16_mapping_free(struct ane_h16_mapping *m)
 }
 
 /*
- * Map size bytes of fresh zeroed memory at dva, or with ANE_H16_PROGRAM_ANY
- * at a range of the program window. Memory that never reached the IOMMU is
- * freed on failure; a failed or partial iommu_map_sgtable() keeps the
+ * Map size bytes of fresh zeroed memory at dva, at a range of the program
+ * window (ANE_H16_PROGRAM_ANY), or at the next bounded shared DVA slot
+ * (ANE_H16_SHARED_ANY). Memory and DVA space that never reached the IOMMU are
+ * released on failure; a failed or partial iommu_map_sgtable() keeps the
  * mapping, its memory and its range until reset.
  */
 static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, int prot,
@@ -1340,7 +1342,8 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 		return -EOPNOTSUPP;
 	}
 	if (!size || !IS_ALIGNED(size, SZ_16K) || PAGE_SIZE > SZ_16K ||
-	    (dva != ANE_H16_PROGRAM_ANY && !IS_ALIGNED(dva, SZ_16K)))
+	    (dva != ANE_H16_PROGRAM_ANY && dva != ANE_H16_SHARED_ANY &&
+	     !IS_ALIGNED(dva, SZ_16K)))
 		return -EINVAL;
 	m = kzalloc_obj(*m);
 	if (!m)
@@ -1377,6 +1380,16 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 			goto free;
 		}
 		dva = h->program_start + m->range.start;
+	} else if (dva == ANE_H16_SHARED_ANY) {
+		if (h->shared_next > h->program_start ||
+		    size > h->program_start - h->shared_next) {
+			mutex_unlock(&h->window_lock);
+			sg_free_table(&sgt);
+			ret = -ENOSPC;
+			goto free;
+		}
+		dva = h->shared_next;
+		h->shared_next += size;
 	}
 	m->dva = dva;
 	/* Recorded before publication, including a failed/partial mapping. */
@@ -1574,13 +1587,13 @@ static void ane_h16_relax(void *ctx, u64 waited_ns)
 static int ane_h16_alloc_shared(void *ctx, size_t size, u32 tag, struct ane_fw_surface *out)
 {
 	struct ane_h16_device *h = ctx;
-	int ret = ane_h16_alloc_at(h, h->shared_next, size, out);
+	int ret;
 
-	if (!ret) {
-		h->shared_next += size;
+	ret = ane_h16_alloc_prot(h, ANE_H16_SHARED_ANY, size,
+				 IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, out);
+	if (!ret)
 		dev_info(h->dev, "H16 SHAREDMALLOC bytes %zx tag %08x DVA %llx\n",
 			 size, tag, out->dva);
-	}
 	return ret;
 }
 
