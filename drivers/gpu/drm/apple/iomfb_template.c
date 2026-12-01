@@ -4424,23 +4424,31 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * itself once frames arrive; macOS sends no mode set then, and one
 	 * sent before the link is up waits out the firmware's timeout.
 	 */
-	keep_mode = dcp->v27_j714s && xchg(&dcp->v27_keep_mode, false) &&
-		    dcp->mode.color_mode_id == mode->color_mode_id &&
-		    dcp->mode.timing_mode_id == mode->timing_mode_id;
-	/*
-	 * Firmware 27.2: sent once the panel's video interface is open again and the firmware
-	 * has reported the panel, which it does after the open.
-	 */
-	if (keep_mode && iomfb_v27_methods_renumbered(dcp->v27_methods)) {
-		if (!wait_for_completion_timeout(&dcp->v27_wake_video,
-						 msecs_to_jiffies(V27_WAKE_VIDEO_MS)))
-			dev_warn(dcp->dev, "V27 wake: panel video interface not open after %u ms\n",
-				 V27_WAKE_VIDEO_MS);
-		else if (!wait_for_completion_timeout(&dcp->v27_wake_hotplug,
-						      msecs_to_jiffies(V27_WAKE_HOTPLUG_MS)))
-			dev_warn(dcp->dev, "V27 wake: no hotplug report %u ms after the panel's open\n",
-				 V27_WAKE_HOTPLUG_MS);
-		keep_mode = false;
+	{
+		unsigned long hotplug_timeout = msecs_to_jiffies(V27_WAKE_HOTPLUG_MS);
+		bool wake_wait = (dcp->v27_j714s || dcp->hw.v27_early_stop) &&
+				 xchg(&dcp->v27_keep_mode, false);
+
+		keep_mode = wake_wait &&
+			    dcp->mode.color_mode_id == mode->color_mode_id &&
+			    dcp->mode.timing_mode_id == mode->timing_mode_id;
+		/*
+		 * Firmware 27.2: sent once the panel's video interface is open again and
+		 * the firmware has reported the panel, which it does after the open.
+		 */
+		if (wake_wait && iomfb_v27_methods_renumbered(dcp->v27_methods)) {
+			if (!wait_for_completion_timeout(&dcp->v27_wake_video,
+							 msecs_to_jiffies(V27_WAKE_VIDEO_MS)))
+				dev_warn(dcp->dev,
+					 "V27 wake: panel video interface not open after %u ms\n",
+					 V27_WAKE_VIDEO_MS);
+			else if (!wait_for_completion_timeout(&dcp->v27_wake_hotplug,
+							      hotplug_timeout))
+				dev_warn(dcp->dev,
+					 "V27 wake: no hotplug report %u ms after the panel's open\n",
+					 V27_WAKE_HOTPLUG_MS);
+			keep_mode = false;
+		}
 	}
 #endif
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
@@ -4460,9 +4468,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	dcp->use_timestamps = mode->needs_timestamps && dcp->main_display;
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
-	if (!cookie) {
+	if (!cookie)
 		return -ENOMEM;
-	}
 
 	cookie->status = ~0U;
 	init_completion(&cookie->done);
@@ -4586,6 +4593,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
 		dcp_external_hdr_hints(dcp, dcp->output_hdr);
 	dcp_link_report(dcp, &crtc_state->mode);
+	if (dcp_has_panel(dcp) && dcp_backlight_pending(dcp))
+		schedule_work(&dcp->bl_update_wq);
 
 	return 0;
 }

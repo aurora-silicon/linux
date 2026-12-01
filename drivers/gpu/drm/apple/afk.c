@@ -2559,6 +2559,11 @@ release:
 	kfree(owned_request);
 	afk_service_put(service);
 reject:
+	if (ep->j516s_panel_service)
+		dev_info_ratelimited(ep->dcp->dev,
+				     "AFKV2[ep:%02x]: panel callback rejected iface=%u type=%#x oob=%u tx=%u rx=%u status=%#x\n",
+				     ep->endpoint, frame->interface, frame->type,
+				     command->oob, command->tx_size, command->rx_size, status);
 	afk_v2_status(ep, frame, command, status);
 }
 
@@ -2584,12 +2589,19 @@ static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 	    !frame.interface)
 		return;
 	if (frame.category == AFKV2_REPORT) {
+		if (ep->j516s_panel_service &&
+		    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+			dev_info_ratelimited(ep->dcp->dev,
+					     "AFKV2[ep:%02x]: sleep/wake report iface=%u type=%#x flags=%#x len=%zu gate=%d\n",
+					     ep->endpoint, frame.interface, frame.type,
+					     frame.interface_flags, frame.payload_size,
+					     READ_ONCE(ep->dcp->sleep_v27_closed));
 		if (frame.type == EPIC_SUBTYPE_ANNOUNCE_H17P)
 			afk_recv_handle_init(ep, frame.interface, (void *)frame.payload,
 					     frame.payload_size);
 		else if ((frame.type == AFKV2_CLOSE && frame.interface_flags == 1) ||
 			 ((ep == ep->dcp->dcpavservep || afk_is_panelav(ep) ||
-			   ep->v27_closed_teardown) &&
+			   ep->v27_closed_teardown || ep->j516s_panel_service) &&
 			  afkv2_closed_report(&frame)))
 			afk_recv_handle_teardown(ep, frame.interface);
 		return;
@@ -3044,7 +3056,7 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	u8 v2_command[AFKV2_COMMAND_SIZE + AFKV2_OOB_SIZE];
 	u8 v2_category = 0;
 	u16 v2_flags = 0;
-	int ret;
+	int gate, ret;
 
 	/* External H17P services use AFKV2; the internal profile has no EPIC sender. */
 	if (ep->dcp->fw_compat == DCP_FIRMWARE_H17P && !ep->wire_v2) {
@@ -3095,7 +3107,13 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 
 	mutex_lock(&ep->tx_lock);
 	spin_lock_irqsave(&ep->lock, flags);
-	if (READ_ONCE(ep->dcp->sleep_v27_closed) && ecat != EPIC_CAT_REPLY) {
+	gate = READ_ONCE(ep->dcp->sleep_v27_closed);
+	if (gate != DCP_V27_TX_LIVE && ecat != EPIC_CAT_REPLY &&
+	    !(gate == DCP_V27_TX_PANEL_OPEN && ep->j516s_panel_service && ep->wire_v2 &&
+	      ((etype == EPIC_TYPE_NOTIFY && ecat == EPIC_CAT_REPORT &&
+		stype == AFKV2_OPEN && !payload_len) ||
+	       (ep->inline_v2 && etype == EPIC_TYPE_COMMAND &&
+		ecat == EPIC_CAT_COMMAND)))) {
 		ret = -EBUSY;
 		goto out;
 	}
