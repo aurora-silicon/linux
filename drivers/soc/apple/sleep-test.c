@@ -73,7 +73,6 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
-		    !strcmp(id->compatible, "apple,t8112-sleep") ||
 		    !strcmp(id->compatible, "apple,t8122-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
@@ -82,6 +81,11 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 			/* T8142 has run full deep sleeps and wakes; T8122 has not yet. */
 			KUNIT_EXPECT_EQ(test, (int)soc->untested,
 					!strcmp(id->compatible, "apple,t8122-sleep"));
+		} else if (!strcmp(id->compatible, "apple,t8112-sleep")) {
+			const struct apple_sleep_soc *soc = id->data;
+
+			KUNIT_ASSERT_NOT_NULL(test, soc);
+			KUNIT_EXPECT_TRUE(test, soc->untested);
 		}
 	}
 	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
@@ -607,6 +611,117 @@ static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&elsewhere));
 }
 
+struct apple_sleep_test_slp_ddr_saved {
+	bool usb;
+	unsigned int coproc;
+	bool coproc_en;
+	void __iomem *word;
+	bool crashed;
+	bool deep_once;
+};
+
+struct apple_sleep_test_slp_ddr_state {
+	u32 fake_wake;
+	struct apple_sleep_soc soc;
+	struct apple_sleep sleep;
+	struct apple_sleep_test_slp_ddr_saved saved;
+};
+
+static void apple_sleep_test_slp_ddr_restore(void *data)
+{
+	struct apple_sleep_test_slp_ddr_saved *saved = data;
+
+	guard(spinlock_irqsave)(&sleep_slp_ddr_lock);
+	sleep_slp_ddr_usb = saved->usb;
+	sleep_slp_ddr_coproc = saved->coproc;
+	sleep_slp_ddr_coproc_en = saved->coproc_en;
+	sleep_slp_ddr_word = saved->word;
+	sleep_slp_ddr_crashed = saved->crashed;
+	sleep_slp_ddr_deep_once = saved->deep_once;
+}
+
+static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
+{
+	struct apple_sleep_test_slp_ddr_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	scoped_guard(spinlock_irqsave, &sleep_slp_ddr_lock) {
+		st->saved.usb = sleep_slp_ddr_usb;
+		st->saved.coproc = sleep_slp_ddr_coproc;
+		st->saved.coproc_en = sleep_slp_ddr_coproc_en;
+		st->saved.word = sleep_slp_ddr_word;
+		st->saved.crashed = sleep_slp_ddr_crashed;
+		st->saved.deep_once = sleep_slp_ddr_deep_once;
+		sleep_slp_ddr_usb = false;
+		sleep_slp_ddr_coproc = 0;
+		sleep_slp_ddr_coproc_en = false;
+		sleep_slp_ddr_word = NULL;
+		sleep_slp_ddr_crashed = false;
+		sleep_slp_ddr_deep_once = false;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_slp_ddr_restore,
+						  &st->saved), 0);
+
+	st->fake_wake = 0xdead0000U;
+	st->sleep.soc = &st->soc;
+	st->sleep.wake = (void __iomem __force *)&st->fake_wake;
+
+	/* A coprocessor vote taken before sleep probes stays deferred until bind. */
+	apple_sleep_coproc_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	/* A SoC without coproc_slp_ddr ignores coprocessor votes (USB still works). */
+	st->soc.coproc_slp_ddr = false;
+	sleep_slp_ddr_bind(&st->sleep);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	apple_sleep_usb_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+	apple_sleep_usb_slp_ddr(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	/* A SoC with coproc_slp_ddr applies the deferred vote and preserves other bits. */
+	st->soc.coproc_slp_ddr = true;
+	sleep_slp_ddr_bind(&st->sleep);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+
+	/* Coprocessor votes are refcounted and guard against underflow. */
+	apple_sleep_coproc_slp_ddr(true);
+	apple_sleep_coproc_slp_ddr(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+	apple_sleep_coproc_slp_ddr(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+	apple_sleep_coproc_slp_ddr(false);
+	apple_sleep_coproc_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+
+	/* deep_once overrides active votes for one sleep and restores on clear. */
+	sleep_slp_ddr_set_deep_once(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+	sleep_slp_ddr_set_deep_once(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+
+	/* A crashed unmanaged coprocessor permanently clears bit 0. */
+	scoped_guard(spinlock_irqsave, &sleep_slp_ddr_lock) {
+		sleep_slp_ddr_crashed = true;
+		sleep_slp_ddr_write();
+	}
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+	apple_sleep_usb_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	/* Only T8112 enables coprocessor SLP_DDR votes among matched profiles. */
+	for (const struct of_device_id *id = apple_sleep_of_match; id->compatible[0]; id++) {
+		const struct apple_sleep_soc *soc = id->data;
+		bool want = !strcmp(id->compatible, "apple,t8112-sleep");
+
+		KUNIT_EXPECT_EQ_MSG(test, soc->coproc_slp_ddr, want, "%s", id->compatible);
+	}
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -623,6 +738,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
+	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	{}
 };
 

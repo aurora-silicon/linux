@@ -6,6 +6,7 @@
 
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
+#include <linux/soc/apple/panel-notch.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -81,6 +82,7 @@ struct iomfb_transaction {
 struct apple_dcp_typec_port;
 
 void dcp_swap_watchdog_arm(struct apple_dcp *dcp);
+void dcp_swap_watchdog_cancel(struct apple_dcp *dcp);
 void dcp_swap_watchdog_complete(struct apple_dcp *dcp);
 bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id);
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
@@ -601,6 +603,9 @@ struct apple_dcp {
 	 * dcp_peer_lock.
 	 */
 	bool peer_limited;
+	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
+	bool peer_transition_active;
+	u32 peer_transition_seq;
 	/* Firmware display endpoint (its Disp_Index), apple,dcp-endpoint;
 	 * separate from index, which also selects the doorbell and PHY mode. */
 	u32 peer_endpoint;
@@ -1145,6 +1150,8 @@ struct apple_dcp {
 	bool notch_owned;
 	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
 	u32 notch_scanout_y;
+	/* The same for the swap being submitted, until the firmware takes it. */
+	u32 notch_swap_y;
 	/* The notch-free geometry is what a compositor is offered now. */
 	bool notch_free_offered;
 
@@ -1372,6 +1379,7 @@ struct apple_dcp {
 		unsigned int queued;
 		bool stopped;
 		bool presentation_paused;
+		bool peer_paused;
 		bool backlight_queued;
 		atomic_t opaque_x_state;
 		struct iomfb_scanout_h17p *scanout;
@@ -1456,6 +1464,18 @@ static inline bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
 }
 
+/*
+ * A frame was swapped in @rows below the notch rows' top (dcp-notch.h): keep
+ * it for debugfs and publish the panel's picture to the touch screen
+ * (panel-notch.h), which maps its whole-panel coordinates onto it.
+ */
+static inline void dcp_notch_scanned_out(struct apple_dcp *dcp, u32 rows)
+{
+	WRITE_ONCE(dcp->notch_scanout_y, rows);
+	if (dcp->notch_rows)
+		apple_panel_notch_publish(READ_ONCE(dcp->notch_panel_rows), rows);
+}
+
 static inline bool iomfb_is_m4(const struct apple_dcp *dcp)
 {
 	return IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132) &&
@@ -1499,6 +1519,7 @@ bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
 bool iomfb_present_complete_h17p(struct apple_dcp *dcp);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp);
+bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *request);
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,
@@ -1517,6 +1538,7 @@ void iomfb_reset_transport(struct apple_dcp *dcp);
 bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout);
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout);
 void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause);
+void iomfb_pause_peer(struct apple_dcp *dcp, bool pause);
 int iomfb_external_power_h17p(struct apple_dcp *dcp, bool on);
 int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);

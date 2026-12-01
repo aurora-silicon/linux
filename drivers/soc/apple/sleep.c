@@ -855,6 +855,8 @@ struct apple_sleep_soc {
 	bool wdt_wd1;
 	/* The SMC gets pmVC and WKTP before slpa (gen 1, as t6000 has them) */
 	bool smc_gen1_keys;
+	/* Live coprocessors with DRAM buffers require WAKE_SLP_DDR across sleep. */
+	bool coproc_slp_ddr;
 };
 
 struct apple_sleep {
@@ -1283,9 +1285,14 @@ bool apple_sleep_usb_aon_keep(unsigned int port, bool keep)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_usb_aon_keep);
 
-/* The USB host's vote, kept until the word is mapped. Only bit 0 is touched, as on macOS. */
+/*
+ * USB and live-coprocessor votes, kept until the word is mapped. Only bit 0 is
+ * touched, as on macOS.
+ */
 static DEFINE_SPINLOCK(sleep_slp_ddr_lock);
 static bool sleep_slp_ddr_usb;
+static unsigned int sleep_slp_ddr_coproc;
+static bool sleep_slp_ddr_coproc_en;
 static void __iomem *sleep_slp_ddr_word;
 
 /*
@@ -1306,7 +1313,8 @@ static void sleep_slp_ddr_write(void)
 	if (!sleep_slp_ddr_word)
 		return;
 	val = readl(sleep_slp_ddr_word) & ~WAKE_SLP_DDR_USB;
-	if (sleep_slp_ddr_usb && !sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once)
+	if ((sleep_slp_ddr_usb || (sleep_slp_ddr_coproc_en && sleep_slp_ddr_coproc)) &&
+	    !sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once)
 		val |= WAKE_SLP_DDR_USB;
 	writel(val, sleep_slp_ddr_word);
 }
@@ -1338,6 +1346,25 @@ void apple_sleep_usb_slp_ddr(bool up)
 	sleep_slp_ddr_write();
 }
 EXPORT_SYMBOL_GPL(apple_sleep_usb_slp_ddr);
+
+void apple_sleep_coproc_slp_ddr(bool up)
+{
+	guard(spinlock_irqsave)(&sleep_slp_ddr_lock);
+	if (up)
+		sleep_slp_ddr_coproc++;
+	else if (sleep_slp_ddr_coproc)
+		sleep_slp_ddr_coproc--;
+	sleep_slp_ddr_write();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_coproc_slp_ddr);
+
+static void sleep_slp_ddr_bind(struct apple_sleep *s)
+{
+	guard(spinlock_irqsave)(&sleep_slp_ddr_lock);
+	sleep_slp_ddr_word = s->wake + WAKE_SLP_DDR;
+	sleep_slp_ddr_coproc_en = s->soc->coproc_slp_ddr;
+	sleep_slp_ddr_write();
+}
 
 /*
  * From RTKit, for every firmware crash. One this driver stops and restarts around each sleep
@@ -8572,10 +8599,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		ret = apple_sleep_alloc_books(s);
 		if (ret)
 			return ret;
-		scoped_guard(spinlock_irqsave, &sleep_slp_ddr_lock) {
-			sleep_slp_ddr_word = s->wake + WAKE_SLP_DDR;
-			sleep_slp_ddr_write();
-		}
+		sleep_slp_ddr_bind(s);
 
 		ret = apple_sleep_read_wake_sources(s);
 		if (ret)
