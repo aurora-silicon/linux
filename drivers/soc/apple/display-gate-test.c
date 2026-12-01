@@ -8,9 +8,8 @@
  *    first: the T6031 and T8122
  *    trees describe a PMP, and the T6030 gate refuses to add a second one.
  *  - T6031 (t6031-gate-test.dtso): on with the full handoff on any board
- *    (the test tree's root is no Mac's), with no command-line switch: the
- *    T6030 and T8122 options do not turn it off. Nothing changed when a
- *    check fails.
+ *    (the test tree's root is no Mac's). Nothing changed when a check
+ *    fails.
  *  - T8122 (t8122-gate-test.dtso): on by default, with the full handoff,
  *    and nothing changed when a check of the handoff or of the reused PMP
  *    topology fails. Its external processor (dcpext) starts on 14.7.0, and
@@ -156,7 +155,6 @@ static int gt_live_soc __initdata = -1;
 struct gate_test {
 	const struct gt_soc *s;
 	struct of_changeset cs;	/* this case's own edits to the test tree */
-	bool requested;
 	const char *pmp_uuid;	/* the PMP image the values name: the fixture's unless set */
 };
 
@@ -412,14 +410,11 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 	test->priv = t;
 	t->s = s;
 	t->pmp_uuid = s->pmp_uuid;
-	/* As the boot left them: the test kernel's command line sets neither. */
-	t->requested = gate_requested;
 	of_changeset_init(&t->cs);
 	gate_soc = s->soc;
 	gate_pmp_values = NULL;
 	gate_pmp_ovcs = 0;
 	gate_pmp_reused = false;
-	gate_requested = true;
 	gate_t8122_dcpext_cs = NULL;
 	if (gt_live_soc)
 		kunit_skip(test, "the booted device tree has its own /soc");
@@ -470,7 +465,6 @@ static void __init gt_exit(struct kunit *test)
 	of_changeset_destroy(&t->cs);
 	of_node_put(gate_pmp_values);
 	gate_pmp_values = NULL;
-	gate_requested = t->requested;
 	gate_soc = NULL;
 }
 
@@ -479,21 +473,6 @@ static void __init gt_exit(struct kunit *test)
 /* The full handoff on a board the gate has no list for: enabled. */
 static void __init gate_t6031_default_on(struct kunit *test)
 {
-	gt_run(test);
-	gt_expect_enabled(test);
-}
-
-/* The T6030 and T8122 options are not a T6031 switch. */
-static void __init gate_t6031_t6030_option(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup("0"), 0);
-	gt_run(test);
-	gt_expect_enabled(test);
-}
-
-static void __init gate_t6031_t8122_option(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t8122("0"), 0);
 	gt_run(test);
 	gt_expect_enabled(test);
 }
@@ -636,26 +615,12 @@ static void __init gate_t6031_enabled_again(struct kunit *test)
 	gate_t6031_default_on(test);
 }
 
-/* T6030: unchanged */
+/* T6030: on by default */
 
 static void __init gate_t6030_default_on(struct kunit *test)
 {
 	gt_run(test);
 	gt_expect_enabled(test);
-}
-
-static void __init gate_t6030_escape(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-static void __init gate_t6030_t8122_escape(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t8122("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
 }
 
 static void __init gate_t6030_no_marker(struct kunit *test)
@@ -705,13 +670,6 @@ static void __init gate_t8122_default_on(struct kunit *test)
 {
 	gt_run(test);
 	gt_expect_enabled(test);
-}
-
-static void __init gate_t8122_escape(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t8122("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
 }
 
 static void __init gate_t8122_no_marker(struct kunit *test)
@@ -1100,8 +1058,6 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 /* The case and suite structs outlive init: only the functions are init code. */
 static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_default_on),
-	KUNIT_CASE(gate_t6031_t6030_option),
-	KUNIT_CASE(gate_t6031_t8122_option),
 	KUNIT_CASE(gate_t6031_no_dcp_marker),
 	KUNIT_CASE(gate_t6031_no_display_marker),
 	KUNIT_CASE(gate_t6031_marker_not_one),
@@ -1133,8 +1089,6 @@ static struct kunit_suite gate_t6031_suite __refdata = {
 
 static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_default_on),
-	KUNIT_CASE(gate_t6030_escape),
-	KUNIT_CASE(gate_t6030_t8122_escape),
 	KUNIT_CASE(gate_t6030_no_marker),
 	KUNIT_CASE(gate_t6030_t6031_power_layout),
 	KUNIT_CASE(gate_t6030_other_pmp_image),
@@ -1153,7 +1107,6 @@ static struct kunit_suite gate_t6030_suite __refdata = {
 
 static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_default_on),
-	KUNIT_CASE(gate_t8122_escape),
 	KUNIT_CASE(gate_t8122_no_marker),
 	KUNIT_CASE(gate_t8122_no_pmp_values),
 	KUNIT_CASE(gate_t8122_t6031_pmp_image),
