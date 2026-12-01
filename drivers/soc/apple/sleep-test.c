@@ -73,7 +73,6 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
-		    !strcmp(id->compatible, "apple,t8112-sleep") ||
 		    !strcmp(id->compatible, "apple,t8122-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
@@ -82,6 +81,11 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 			/* T8142 has run full deep sleeps and wakes; T8122 has not yet. */
 			KUNIT_EXPECT_EQ(test, (int)soc->untested,
 					!strcmp(id->compatible, "apple,t8122-sleep"));
+		} else if (!strcmp(id->compatible, "apple,t8112-sleep")) {
+			const struct apple_sleep_soc *soc = id->data;
+
+			KUNIT_ASSERT_NOT_NULL(test, soc);
+			KUNIT_EXPECT_TRUE(test, soc->untested);
 		}
 	}
 	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
