@@ -178,6 +178,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
+int dcp_t6041_s2idle(bool start);
 bool dcp_t6040_relinks(void);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
