@@ -53,7 +53,7 @@ struct apple_rtkit {
  struct apple_rtkit_shmem kdebug_buffer0, kdebug_buffer1, coreanalytics_buffer, pmp_aux_buffer;
  int sync_ack_fifo;
  bool sync_syslog_ack, oslog_inherited, syslog_inherited, crashlog_inherited, crashed, shutting_down;
- bool oslog_echo;
+ bool oslog_counted, oslog_echo;
  u64 oslog_owed;
  /* Read only by the J714s firmware 27 sleep; a failed echo sets it. */
  bool v27_rx_failed;
@@ -68,9 +68,6 @@ struct apple_rtkit {
 static unsigned sent, warnings, errors, requests, detachments, flushes, freed, checks;
 static int send_error, setup_error, start_error;
 static u64 sent_message;
-static bool neo, m5;
-static bool of_machine_is_compatible(const char *s)
-{ return (!strcmp(s, "apple,t8140") && neo) || (!strcmp(s, "apple,t8142") && m5); }
 #define kfifo_reset(f) (*(f)=0)
 #define dev_dbg(...) ((void)0)
 #define dev_warn(...) (++warnings)
@@ -150,7 +147,8 @@ int main(void)
   event(&r,type|1,false);++checks;
  }
  for (unsigned policy=0;policy<3;policy++) {
-  neo=policy==0; m5=policy==1; r.sync_syslog_ack=policy==2;
+  /* apple,oslog-echo with the echo turned off (Neo/M5 GPU), and sync-syslog-ack */
+  r.oslog_counted=policy<2; r.sync_syslog_ack=policy==2;
   reset(); apple_rtkit_oslog_rx(&r,type|23);
   assert(sent==0 && warnings==0 && errors==0); ++checks;
  }

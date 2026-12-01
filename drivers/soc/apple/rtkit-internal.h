@@ -72,6 +72,11 @@ struct apple_rtkit {
 	 * hand out kdebug buffers, and poll the mailbox while waiting.
 	 */
 	bool sync_syslog_ack;
+	/*
+	 * apple,oslog-echo: the firmware counts its OSLOG writes and holds the
+	 * next counter until the last one is echoed. Sets oslog_echo at init.
+	 */
+	bool oslog_counted;
 	/* Echo each OSLOG channel-0 counter, as macOS does. */
 	bool oslog_echo;
 	/* A counter queued for the receive work and not yet echoed. */

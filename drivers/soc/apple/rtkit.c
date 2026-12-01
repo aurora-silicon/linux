@@ -1377,9 +1377,7 @@ static void apple_rtkit_syslog_rx(struct apple_rtkit *rtk, u64 msg)
 /* Where a counter has only ever run unanswered: nothing is echoed. */
 static bool apple_rtkit_oslog_unanswered(struct apple_rtkit *rtk)
 {
-	return !rtk->oslog_echo &&
-	       (rtk->sync_syslog_ack || of_machine_is_compatible("apple,t8140") ||
-		of_machine_is_compatible("apple,t8142"));
+	return !rtk->oslog_echo && (rtk->sync_syslog_ack || rtk->oslog_counted);
 }
 
 /* An OSLOG counter that is answered with its echo, on any lane. */
@@ -1417,7 +1415,7 @@ static void apple_rtkit_oslog_rx(struct apple_rtkit *rtk, u64 msg)
 	}
 
 	if (type == APPLE_RTKIT_OSLOG_LOG && !apple_rtkit_oslog_echoed(rtk, msg)) {
-		/* Preserve the tested Neo/M5 and synchronous-log no-ACK policy. */
+		/* A counting firmware or a synchronous-log one takes no ACK. */
 		if (apple_rtkit_oslog_unanswered(rtk))
 			dev_dbg(rtk->dev, "RTKit: oslog notification: %016llx\n", msg);
 		else
@@ -2420,13 +2418,14 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 	rtk->sync_syslog_ack =
 		of_property_read_bool(dev->of_node, "apple,sync-syslog-ack");
 	/*
-	 * As macOS does; a driver whose firmware shouldn't get them turns it off. T8142 too:
-	 * its MTP left a counter unechoed after the first sleep's resume, then took no AP
-	 * idle notice for the next one (J815, -ETIME at prepare) and asserted on the one
-	 * after ("Invalid AP power").
+	 * As macOS does, where the DT says the firmware counts its log writes; a
+	 * driver whose firmware shouldn't get them turns it off. Without echoes a
+	 * counting MTP left a counter unechoed after the first sleep's resume, then
+	 * took no AP idle notice for the next one (J815, -ETIME at prepare) and
+	 * asserted on the one after ("Invalid AP power").
 	 */
-	rtk->oslog_echo = of_machine_is_compatible("apple,t8140") ||
-			  of_machine_is_compatible("apple,t8142");
+	rtk->oslog_counted = of_property_read_bool(dev->of_node, "apple,oslog-echo");
+	rtk->oslog_echo = rtk->oslog_counted;
 	rtk->m5_saved.tracked = track_saved;
 	atomic_set(&rtk->m5_saved.jobs, 0);
 	atomic_set(&rtk->v27_jobs, 0);

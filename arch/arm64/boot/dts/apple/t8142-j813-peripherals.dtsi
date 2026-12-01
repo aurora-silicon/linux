@@ -96,6 +96,7 @@
 
 	pmp: pmp@380500000 {
 		compatible = "apple,t8142-pmp-v2", "apple,t8140-pmp-v2";
+		apple,oslog-echo;
 		reg = <0x3 0x80500000 0x0 0xd0000>,
 		      <0x3 0x80e00000 0x0 0x4000>;
 		reg-names = "pmp", "asc";

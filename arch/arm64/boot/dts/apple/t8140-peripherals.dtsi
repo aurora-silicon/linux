@@ -477,6 +477,7 @@
 	/* Enabled by the boot loader with its firmware, through its alias. */
 	sio: dma-controller@385e00000 {
 		compatible = "apple,t8140-sio", "apple,sio";
+		apple,oslog-echo;
 		/* Split the ASC bank around the separately owned mailbox window. */
 		reg = <0x3 0x85e00000 0x0 0x8000>,
 		      <0x3 0x85850000 0x0 0x4000>,

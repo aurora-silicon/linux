@@ -25,7 +25,7 @@ typedef uint8_t u8;
 #define APPLE_RTKIT_EP_OSLOG 8
 struct buffer { unsigned sentinel; unsigned size; };
 /* v27_rx_failed: read only by the J714s firmware 27 sleep; a failed echo sets it. */
-struct apple_rtkit { void *dev; struct buffer oslog_buffer; bool oslog_inherited, sync_syslog_ack, oslog_echo; u64 oslog_owed; bool v27_rx_failed; };
+struct apple_rtkit { void *dev; struct buffer oslog_buffer; bool oslog_inherited, sync_syslog_ack, oslog_counted, oslog_echo; u64 oslog_owed; bool v27_rx_failed; };
 #define cmpxchg(p,o,n) __sync_val_compare_and_swap((p),(o),(n))
 #define WRITE_ONCE(x,v) ((x)=(v))
 /* As the shared Apple configuration builds it. */
@@ -33,8 +33,6 @@ struct apple_rtkit { void *dev; struct buffer oslog_buffer; bool oslog_inherited
 #define IS_ENABLED(option) (option)
 static unsigned warnings, notifications, requests, acks, errors;
 static u64 observed;
-static bool neo, m5;
-#define of_machine_is_compatible(s) ((!strcmp(s,"apple,t8140") && neo) || (!strcmp(s,"apple,t8142") && m5))
 #define dev_warn(dev,fmt,msg) do { (void)(dev); (void)(fmt); warnings++; observed=(msg); } while (0)
 #define dev_warn_ratelimited(dev,fmt,msg) dev_warn(dev,fmt,msg)
 #define dev_dbg(dev,fmt,msg) do { (void)(dev); (void)(fmt); notifications++; observed=(msg); } while (0)
@@ -48,7 +46,7 @@ static void reset(void) { warnings=notifications=requests=acks=errors=0; observe
 int main(void)
 {
     struct apple_rtkit rtk={.oslog_buffer={.sentinel=0x12345678}};
-    neo=true;
+    rtk.oslog_counted=true;
     for (u8 type=2; type<=5; type++) {
         for (unsigned edge=0; edge<2; edge++) {
             u64 msg=((u64)type<<56) | (edge ? ((1ULL<<56)-1) : 0);
@@ -71,7 +69,7 @@ int main(void)
     puts("PASS buffer requests retain existing dispatch");
 #ifdef APPLE_RTKIT_OSLOG_LOG
     /* Other machines acknowledge only admitted channel-zero counters. */
-    neo=m5=false;
+    rtk.oslog_counted=false;
     reset(); apple_rtkit_oslog_rx(&rtk,2ULL<<56);
     assert(warnings==1 && !acks && !notifications);
     for (unsigned inherited=0; inherited<2; inherited++) {
@@ -85,13 +83,13 @@ int main(void)
     /* Each tested platform policy overrides channel and buffer admission. */
     rtk.oslog_inherited=false;
     for (unsigned policy=0; policy<3; policy++) {
-        neo=policy==0; m5=policy==1; rtk.sync_syslog_ack=policy==2;
+        rtk.oslog_counted=policy<2; rtk.sync_syslog_ack=policy==2;
         reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|(1ULL<<32));
         assert(notifications==1 && !warnings && !acks);
     }
-    puts("PASS channel-zero ACK admission and Neo/M5/synchronous no-ACK policies");
+    puts("PASS channel-zero ACK admission and apple,oslog-echo/synchronous no-ACK policies");
 #else
-    (void)neo; (void)m5;
+    (void)rtk;
 #endif
     return 0;
 }

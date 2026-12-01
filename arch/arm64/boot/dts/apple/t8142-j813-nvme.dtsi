@@ -89,6 +89,7 @@
 
 	nvme: nvme@4c5cc0000 {
 		compatible = "apple,t8142-nvme-ans2", "apple,t8140-nvme-ans2";
+		apple,oslog-echo;
 		reg = <0x4 0xc5cc0000 0x0 0x30000>,
 		      <0x4 0x81600000 0x0 0x4000>,
 		      <0x4 0x85cc0000 0x0 0x60000>;

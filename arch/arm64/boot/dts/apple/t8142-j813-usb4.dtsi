@@ -160,6 +160,7 @@
 	/* acio@ avoids the bootloader's legacy cio@ register-index fixup. */
 	acio0: acio@401ac0000 {
 		compatible = "apple,t8142-usb4-acio";
+		apple,oslog-echo;
 		reg = <0x4 0x01ac0000 0x0 0xc000>,
 		      <0x4 0x01080000 0x0 0x26000>,
 		      <0x4 0x01e44000 0x0 0x4000>,
@@ -271,6 +272,7 @@
 	/* acio@ avoids the bootloader's legacy cio@ register-index fixup. */
 	acio1: acio@409ac0000 {
 		compatible = "apple,t8142-usb4-acio";
+		apple,oslog-echo;
 		reg = <0x4 0x09ac0000 0x0 0xc000>,
 		      <0x4 0x09080000 0x0 0x26000>,
 		      <0x4 0x09e44000 0x0 0x4000>,

@@ -188,6 +188,7 @@
 
 	dcpext1: dcp@3aae00000 {
 		compatible = "apple,t8142-dcpext", "apple,dcpext";
+		apple,oslog-echo;
 		reg = <3 0xaae00000 0 0x4000>,
 		      <3 0xa8000000 0 0xb1c000>,
 		      <3 0xaa240000 0 0x10000>,

@@ -988,6 +988,7 @@
 	 */
 	aop: aop@390c00000 {
 		compatible = "apple,t8142-aop", "apple,t8152-aop";
+		apple,oslog-echo;
 		reg = <0x3 0x90c00000 0x0 0x1e0000>,
 		      <0x3 0x90600000 0x0 0x4000>;
 		reg-names = "mmio", "asc";
