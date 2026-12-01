@@ -266,20 +266,30 @@ if [ "$filter_failed" -ne 0 ]; then
 fi
 [ "$hprc" -eq 0 ] || hrc=$hprc
 comm -13 "$W/base.warn" "$W/head.warn" > "$W/new.warn"
-# A DTB (family) that did not build at BASE has nothing to compare against: its HEAD warnings are
+# A family none of whose DTBs built at BASE has nothing to compare against: its HEAD warnings are
 # listed but not counted as new, so a change that repairs a broken board is not failed for that
-# board's existing warnings. HEAD build failures still fail the check below.
+# board's existing warnings. Warnings carry the family's name, not the DTB's, so a family that
+# only partly built at BASE is still compared: a new warning there may come from a member that
+# did build. HEAD build failures still fail the check below.
 if [ -s "$W/base.dtbs" ] && [ -s "$W/base.sums" ]; then
 	awk '{ print $2 }' "$W/base.sums" | sort > "$W/base.built"
 	unbuilt=$(sort "$W/base.dtbs" | comm -23 - "$W/base.built")
 	if [ -n "$unbuilt" ]; then
 		[ -s "$W/family" ] || { family base; family head; } | sort -u > "$W/family"
-		for d in $unbuilt; do awk -v d="$d" '$1 == d { print $2 }' "$W/family"; done | sort -u |
-			sed 's#^#arch/arm64/boot/dts/#; s#$#: #' > "$W/unbuilt.prefix"
-		grep -F -f "$W/unbuilt.prefix" "$W/new.warn" > "$W/uncompared.warn" || true
-		grep -v -F -f "$W/unbuilt.prefix" "$W/new.warn" > "$W/new.warn.cmp" || true
-		mv "$W/new.warn.cmp" "$W/new.warn"
-		echo "did not build at BASE, warnings not compared: $(echo $unbuilt) ($(wc -l < "$W/uncompared.warn") lines)"
+		# Family keys with at least one BASE DTB, and those with at least one built BASE DTB.
+		awk 'FILENAME == ARGV[1] { listed[$1] = 1; next } FILENAME == ARGV[2] { built[$1] = 1; next }
+		     ($1 in listed) { fam[$2] = 1; if ($1 in built) ok[$2] = 1 }
+		     END { for (k in fam) if (!(k in ok)) print k }' \
+			"$W/base.dtbs" "$W/base.built" "$W/family" | sort -u > "$W/unbuilt.families"
+		sed 's#^#arch/arm64/boot/dts/#; s#$#: #' "$W/unbuilt.families" > "$W/unbuilt.prefix"
+		if [ -s "$W/unbuilt.prefix" ]; then
+			grep -F -f "$W/unbuilt.prefix" "$W/new.warn" > "$W/uncompared.warn" || true
+			grep -v -F -f "$W/unbuilt.prefix" "$W/new.warn" > "$W/new.warn.cmp" || true
+			mv "$W/new.warn.cmp" "$W/new.warn"
+		else
+			: > "$W/uncompared.warn"
+		fi
+		echo "did not build at BASE: $(echo $unbuilt); families not compared: $(echo $(cat "$W/unbuilt.families")) ($(wc -l < "$W/uncompared.warn") lines)"
 	fi
 fi
 comm -23 "$W/base.warn" "$W/head.warn" > "$W/gone.warn"
