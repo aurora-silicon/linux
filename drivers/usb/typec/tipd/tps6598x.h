@@ -361,6 +361,9 @@ struct tps6598x {
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
+	/* The unlock key of a replug queued for a kept attach (cd321x_replug_kept_attach()). */
+	u8 kept_attach_key[4];
+	bool kept_attach_replug;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
