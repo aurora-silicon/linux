@@ -181,6 +181,8 @@ struct sio_hw_data {
 };
 
 struct sio_data {
+	/* Stopped for a hibernation image: booted again at thaw or restore. */
+	bool hib_stopped;
 	const struct sio_hw_data *hw;
 	void __iomem *base;
 	struct dma_device dma;
@@ -2389,8 +2391,132 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 	return 0;
 }
 
+/*
+ * After a hibernation restore the firmware runs as the boot that loaded the image started it,
+ * with that kernel's buffers and parameters. Reset the engine and boot the firmware again as
+ * probe does, on this kernel's buffers. The channels are idle: user space was frozen.
+ */
+static int sio_restart_after_restore(struct sio_data *sio)
+{
+	size_t size = SIO_SHMEM_SIZE;
+	int err;
+
+	err = apple_sleep_engine_reset(sio->dev);
+	if (err) {
+		dev_err(sio->dev, "engine reset after the hibernation: %d\n", err);
+		return err;
+	}
+	err = apple_rtkit_reinit(sio->rtk);
+	if (err)
+		return err;
+	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	err = apple_rtkit_boot(sio->rtk);
+	if (err)
+		return err;
+	if (sio->firmware_only)
+		return 0;
+
+	err = apple_rtkit_start_ep(sio->rtk, EP_SIO);
+	if (err)
+		return err;
+	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_START));
+	if (err < 1)
+		return err ?: -ENXIO;
+	err = sio_send_dt_params(sio);
+	if (err < 0)
+		return err;
+
+	if (sio->arrays)
+		size = (size_t)sio->arrays->segments * sio->arrays->segment_size;
+	memset(sio->shmem, 0, size);
+	bitmap_zero(sio->desc_allocated, SIO_NO_DESC_SLOTS);
+	if (sio->arrays) {
+		memset(sio->responses, 0,
+		       (size_t)sio->arrays->responses * sio->arrays->response_size);
+		return sio_send_v9_shmem(sio, sio_set_param);
+	}
+	err = sio_set_param(sio, 1, sio->shmem_iova >> 12);
+	if (err)
+		return err;
+	return sio_set_param(sio, 2, SIO_SHMEM_SIZE);
+}
+
+/*
+ * Hibernation: the firmware stops before the image is taken, so that nothing it writes lands
+ * after the snapshot, and again before the power goes off. A busy channel or a refused stop
+ * refuses the hibernation, the firmware still running.
+ */
+static __maybe_unused int sio_hib_freeze(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (sio->hw->commit_stop || sio->hib_stopped)
+		return sio_system_suspend(dev);
+	for (i = 0; i < sio->nchannels; i++) {
+		if (sio_chan_busy(&sio->channels[i])) {
+			dev_err(dev, "channel %d is busy, refusing the hibernation\n", i);
+			return -EBUSY;
+		}
+	}
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
+	pm_runtime_put_noidle(dev);
+	if (ret) {
+		dev_err(dev, "firmware did not stop for the hibernation: %d\n", ret);
+		return ret;
+	}
+	sio->hib_stopped = true;
+
+	return sio_system_suspend(dev);
+}
+
+/* After the image is written, a failed hibernation or a restore: the firmware boots again. */
+static __maybe_unused int sio_hib_start(struct device *dev, bool restore)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	ret = sio_system_resume(dev);
+	if (ret)
+		return ret;
+	if (!sio->hib_stopped && !restore)
+		return 0;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = sio_restart_after_restore(sio);
+	pm_runtime_put(dev);
+	if (ret) {
+		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
+		return 0;
+	}
+	sio->hib_stopped = false;
+	dev_info(dev, "firmware booted again after the hibernation%s\n",
+		 restore ? " restore" : "");
+
+	return 0;
+}
+
+static __maybe_unused int sio_hib_thaw(struct device *dev)
+{
+	return sio_hib_start(dev, false);
+}
+
+static __maybe_unused int sio_restore(struct device *dev)
+{
+	return sio_hib_start(dev, true);
+}
+
 static const struct dev_pm_ops sio_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(sio_system_suspend, sio_system_resume)
+	.suspend = pm_sleep_ptr(sio_system_suspend),
+	.resume = pm_sleep_ptr(sio_system_resume),
+	.freeze = pm_sleep_ptr(sio_hib_freeze),
+	.thaw = pm_sleep_ptr(sio_hib_thaw),
+	.poweroff = pm_sleep_ptr(sio_hib_freeze),
+	.restore = pm_sleep_ptr(sio_restore),
 	LATE_SYSTEM_SLEEP_PM_OPS(sio_suspend_late, sio_resume_early)
 	RUNTIME_PM_OPS(sio_suspend, sio_resume, NULL)
 };
