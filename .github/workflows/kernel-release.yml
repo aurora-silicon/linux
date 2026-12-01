@@ -37,6 +37,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/kernel-release.yml'
+      - '.github/ci/gcp-pr.sh'
       - '.github/scripts/kernel-release-build.sh'
       - '.github/scripts/kernel-release-stage-arch.sh'
       - '.github/scripts/kernel-smoke-qemu.sh'
@@ -56,6 +57,19 @@ on:
         type: choice
         options: [auto, gcp]
         default: auto
+      pr_number:
+        description: 'Internal PR number for build-only CI'
+        type: string
+      pr_head:
+        description: 'Exact internal PR head SHA'
+        type: string
+      pr_checkout:
+        description: 'Revision selected by the PR check'
+        type: string
+
+      pr_source_run:
+        description: 'GitHub workflow run for the originating PR check'
+        type: string
 
 permissions:
   contents: read
@@ -63,8 +77,8 @@ permissions:
 # Pull requests: a new push replaces the running check. Channel builds and
 # publishing are serialised per channel in the jobs below.
 concurrency:
-  group: kernel-release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: kernel-release-${{ inputs.pr_number && format('gcp-pr-{0}', inputs.pr_number) || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
 env:
   LLVM_VERSION: '22.1.6'
@@ -74,8 +88,42 @@ env:
   PAHOLE_VERSION: 'v1.31'
 
 jobs:
+  request-pr-gcp:
+    if: >-
+      github.event_name == 'pull_request' && vars.AURORA_GCP_ARM64 == 'on' &&
+      vars.AURORA_GCP_ARM64_PRS == 'on' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.user.type == 'User' &&
+      github.event.sender.id == github.event.pull_request.user.id &&
+      (github.event.pull_request.author_association == 'MEMBER' ||
+       github.event.pull_request.author_association == 'OWNER')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/ci/gcp-pr.sh
+          sparse-checkout-cone-mode: false
+      - name: Run the release check on GCP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_HEAD" "$GITHUB_RUN_ID"
+
   plan:
-    runs-on: ${{ ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.publish == 'none' && inputs.build_runner == 'gcp')) && 'aurora-gcp-arm64' || 'ubuntu-24.04-arm' }}
+    needs: request-pr-gcp
+    if: ${{ !cancelled() && needs.request-pr-gcp.result == 'skipped' }}
+    runs-on: ${{ (inputs.pr_number || inputs.pr_head || inputs.pr_checkout || inputs.pr_source_run) && 'ubuntu-slim' || (((vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.publish == 'none' && inputs.build_runner == 'gcp')) && 'aurora-gcp-arm64' || 'ubuntu-24.04-arm') }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -83,6 +131,12 @@ jobs:
       localversion: ${{ steps.plan.outputs.localversion }}
       pkgbase: ${{ steps.plan.outputs.pkgbase }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.pr_number
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/gcp-pr.sh
+          sparse-checkout-cone-mode: false
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -92,8 +146,23 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PUBLISH: ${{ inputs.publish }}
+          BUILD_RUNNER: ${{ inputs.build_runner }}
+          GCP_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
+          GCP_PRS_ENABLED: ${{ vars.AURORA_GCP_ARM64_PRS }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_HEAD: ${{ inputs.pr_head }}
+          PR_CHECKOUT: ${{ inputs.pr_checkout }}
+          PR_SOURCE_RUN: ${{ inputs.pr_source_run }}
         run: |
           set -euo pipefail
+          if [[ -n "$PR_NUMBER$PR_HEAD$PR_CHECKOUT$PR_SOURCE_RUN" ]]; then
+            if [[ "$EVENT:$REF" != workflow_dispatch:refs/heads/main || "$PUBLISH" != none ||
+                  "$BUILD_RUNNER" != gcp || "$GCP_ENABLED" != on || "$GCP_PRS_ENABLED" != on ]]; then
+              echo '::error::Internal GCP PR builds require a build-only dispatch on main'
+              exit 1
+            fi
+            SHA=$(bash .github/ci/gcp-pr.sh resolve "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$PR_SOURCE_RUN")
+          fi
           build=true
           case "$EVENT:$REF" in
           push:refs/heads/main) channel=edge ;;
