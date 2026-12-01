@@ -75,6 +75,7 @@ static DEVICE_ATTR_WO(peer_setup_test);
 #include "dcp-peer-video-probe-v27.inc"
 #include "dcp-peer-swap-probe-v27.inc"
 #include "dcp-peer-runtime-v27.inc"
+#include "dcp-lab-lut-v27.inc"
 
 static struct attribute *dcp_peer_probe_attrs[] = {
 	&dev_attr_peer_setup_test.attr,
@@ -82,6 +83,7 @@ static struct attribute *dcp_peer_probe_attrs[] = {
 	&dev_attr_peer_link_test.attr,
 	&dev_attr_peer_swap_test.attr,
 	&dev_attr_peer_stop_test.attr,
+	&dev_attr_lab_lut_replay.attr,
 	NULL,
 };
 

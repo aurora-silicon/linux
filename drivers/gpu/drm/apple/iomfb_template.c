@@ -826,6 +826,9 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	dcp->have_swap_complete = true;
 	dcp_swap_watchdog_complete(dcp);
 	if (retire) {
+		/* Where a paced rate's next swap is due from (iomfb_pace_hold()). */
+		if (shown)
+			WRITE_ONCE(dcp->iomfb.last_complete, now);
 		dcp_release_retained_framebuffers(dcp, id);
 		dcp_drm_crtc_page_flip(dcp, now);
 	}
@@ -3945,6 +3948,56 @@ static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 	}
 }
 
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+/*
+ * LAB: the calls macOS 27.2.1 sends right before every set_digital_out_mode
+ * on the K114s internal panel (traced): A414(0), A478, A461 set_display_device
+ * (0), A364 get_mode_info (zeros, timing at +0x70, colour at +0x74), then A463.
+ */
+static void dcp_v27_chain_a463(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	dev_info(dcp->dev, "lab chain: A364 done, A463 timing %u colour %u\n",
+		 dcp->mode.timing_mode_id, dcp->mode.color_mode_id);
+	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
+				 complete_set_digital_out_mode, cookie);
+}
+
+static const struct dcp_method_entry dcp_v27_get_mode_info_method = {
+	.name = "dcpep_get_mode_info",
+	.tag = { 'A', '3', '6', '4' },
+};
+
+static void dcp_v27_chain_a364(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_get_mode_info_req_v26_6 req = {};
+
+	req.timing_mode_id = dcp->mode.timing_mode_id;
+	req.color_mode_id = dcp->mode.color_mode_id;
+	dcp_push(dcp, false, &dcp_v27_get_mode_info_method, sizeof(req),
+		 sizeof(struct dcp_get_mode_info_resp_v26_6), &req,
+		 dcp_v27_chain_a463, cookie);
+}
+
+static void dcp_v27_chain_a461(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	u32 handle = 0;
+
+	dcp_set_display_device(dcp, false, &handle, dcp_v27_chain_a364, cookie);
+}
+
+static void dcp_v27_chain_a478(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	dcp_pipe_query_478(dcp, false, dcp_v27_chain_a461, cookie);
+}
+
+static void dcp_v27_modeset_chain(struct apple_dcp *dcp, void *cookie)
+{
+	u64 val = 0;
+
+	dcp_pipe_cfg_414(dcp, false, &val, dcp_v27_chain_a478, cookie);
+}
+#endif
+
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 struct dcp_modeset_cookie {
 	/* Must be first: release_wait_cookie() frees this allocation. */
@@ -4333,6 +4386,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #endif
 			       )
 {
+	bool quiet = false;
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
@@ -4517,6 +4571,17 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 				      mode->min_vrr : 0,
 				      cookie);
 	else
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	if (!READ_ONCE(fw27_paced_rates) && dcp_has_panel(dcp) && dcp->hw.only_120hz_modes) {
+		/* LAB: no swap or brightness inside the mode set, as on macOS. */
+		quiet = true;
+		WRITE_ONCE(fw27_lab_quiet, 1);
+		iomfb_pause_presentation(dcp, true);
+		dev_info(dcp->dev, "lab quiet: settle %d\n",
+			 iomfb_queue_settle(dcp, msecs_to_jiffies(500)));
+		dcp_v27_modeset_chain(dcp, cookie);
+	} else
+#endif
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
 
@@ -4529,6 +4594,13 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 					  msecs_to_jiffies(8500));
 
 	dev_info(dcp->dev, "set_digital_out_mode finished:%d\n", ret);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	if (quiet) {
+		WRITE_ONCE(fw27_lab_quiet, 0);
+		iomfb_pause_presentation(dcp, false);
+		dev_info(dcp->dev, "lab quiet: presentation resumed\n");
+	}
+#endif
 
 	if (ret == 0) {
 		dev_info(dcp->dev, "set_digital_out_mode timed out\n");

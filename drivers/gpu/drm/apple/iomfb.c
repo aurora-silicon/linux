@@ -515,6 +515,48 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		schedule_work(&dcp->iomfb.work);
 }
 
+/* Sent this early, a swap makes the panel's tick at its due time. */
+#define IOMFB_PACE_LEAD_NS	(2 * NSEC_PER_MSEC)
+
+static enum hrtimer_restart iomfb_pace_fire(struct hrtimer *timer)
+{
+	struct apple_dcp *dcp = container_of(timer, struct apple_dcp, iomfb.pace_timer);
+
+	schedule_work(&dcp->iomfb.work);
+	return HRTIMER_NORESTART;
+}
+
+/*
+ * Whether a paced swap waits for its due time (dcp_paced_rates()).  The due
+ * times are whole periods apart, so a rate that is no whole number of panel
+ * ticks keeps its average; a swap a period or more late starts them again from
+ * the last swap shown.  Other transactions leave the schedule alone.
+ */
+static bool iomfb_pace_hold(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	ktime_t now = ktime_get(), due, last;
+
+	if (!transaction->presentation)
+		return false;
+	if (!transaction->pace_ns) {
+		dcp->iomfb.pace_next = 0;
+		return false;
+	}
+	due = dcp->iomfb.pace_next;
+	if (!due || ktime_before(ktime_add_ns(due, transaction->pace_ns), now)) {
+		last = READ_ONCE(dcp->iomfb.last_complete);
+		due = last ? ktime_add_ns(last, transaction->pace_ns) : now;
+	}
+	if (ktime_before(now, ktime_sub_ns(due, IOMFB_PACE_LEAD_NS))) {
+		dcp->iomfb.pace_next = due;
+		hrtimer_start(&dcp->iomfb.pace_timer,
+			      ktime_sub_ns(due, IOMFB_PACE_LEAD_NS), HRTIMER_MODE_ABS);
+		return true;
+	}
+	dcp->iomfb.pace_next = ktime_add_ns(due, transaction->pace_ns);
+	return false;
+}
+
 static void iomfb_queue_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(work, struct apple_dcp, iomfb.work);
@@ -532,6 +574,8 @@ static void iomfb_queue_work(struct work_struct *work)
 
 	transaction = list_first_entry(&dcp->iomfb.pending,
 				       struct iomfb_transaction, link);
+	if (iomfb_pace_hold(dcp, transaction))
+		goto unlock;
 	list_del(&transaction->link);
 	dcp->iomfb.queued--;
 	dcp->iomfb.active = transaction;
@@ -711,6 +755,8 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->iomfb.timeout, iomfb_queue_timeout);
 	INIT_DELAYED_WORK(&dcp->iomfb.backlight_retry, iomfb_backlight_retry);
 	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, iomfb_edr_tick);
+	hrtimer_setup(&dcp->iomfb.pace_timer, iomfb_pace_fire, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
 }
 
@@ -761,6 +807,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&dcp->iomfb.callback_lock, flags);
 	iomfb_discard_pending(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
+	hrtimer_cancel(&dcp->iomfb.pace_timer);
 	cancel_work_sync(&dcp->iomfb.work);
 	cancel_work_sync(&dcp->iomfb.callback_work);
 	while ((item = iomfb_pop_callback(dcp)))
@@ -850,7 +897,9 @@ int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
 	} else if (READ_ONCE(dcp->sleep_v27_closed) &&
 		   transaction->start != iomfb_v27_sleep_start) {
 		ret = -EBUSY;
-	} else if (transaction->presentation && dcp->iomfb.presentation_paused) {
+	} else if ((transaction->presentation ||
+		    (transaction->brightness_only && READ_ONCE(fw27_lab_quiet))) &&
+		   dcp->iomfb.presentation_paused) {
 		ret = -EAGAIN;
 	} else if (transaction->brightness_only && dcp->iomfb.backlight_queued) {
 		ret = -EALREADY;
@@ -3780,6 +3829,59 @@ bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *
 	       dcp_notch_twin_of(&fixed, mode, dcp->notch_rows);
 }
 
+/*
+ * Firmware 27 lists the ProMotion panel's fixed rates (60, 59.94, 50, 48 and
+ * 47.95 Hz, each "IsPromoted") with its 120 Hz timing: the set macOS offers.
+ * A mode set to one of them crashes the T6050 internal DCP (see
+ * dcp_mode_settable()), but the panel shows each swap on the first 240 Hz tick
+ * after it arrives (dcp_refresh_swap_paced()).  So such a rate is offered as a
+ * mode that keeps the DCP on the 120 Hz timing of its size, and the swaps are
+ * paced to the rate (iomfb_pace_hold()): 60 and 48 Hz are whole ticks, the
+ * others land on the nearest tick and keep their average.  Only while the
+ * panel runs that 120 Hz timing: a panel iBoot left at 60 Hz keeps just that.
+ */
+/* LAB ONLY: 0 = real mode sets (with the macOS pre-mode-set chain, iomfb_template.c). */
+int fw27_paced_rates = 1;
+/* LAB: set while a fw27 panel mode set runs quiet (iomfb_queue()). */
+int fw27_lab_quiet;
+module_param(fw27_paced_rates, int, 0644);
+MODULE_PARM_DESC(fw27_paced_rates, "LAB: 1 pace fw27 fixed rates (default), 0 real mode sets");
+
+bool dcp_paced_rates(struct apple_dcp *dcp)
+{
+	u32 boot = READ_ONCE(dcp->boot_rate);
+
+	if (!READ_ONCE(fw27_paced_rates))
+		return false;
+
+	return dcp->hw.only_120hz_modes && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       (!boot || boot == 120) && dcp_has_panel(dcp);
+}
+
+static bool dcp_mode_is_promotion(const struct drm_display_mode *mode)
+{
+	return dcp_refresh_is_promotion((u32)drm_mode_vrefresh(mode) << 16);
+}
+
+/* The timing the DCP runs for @found: its own, or for a paced rate the 120 Hz one. */
+static const struct dcp_display_mode *
+dcp_paced_base(struct apple_dcp *dcp, const struct dcp_display_mode *modes,
+	       unsigned int count, const struct dcp_display_mode *found)
+{
+	unsigned int i;
+
+	if (!dcp_paced_rates(dcp) || dcp_mode_is_promotion(&found->mode))
+		return found;
+	for (i = 0; i < count; i++)
+		if (!modes[i].automatic_rgb8_quirk &&
+		    modes[i].mode.hdisplay == found->mode.hdisplay &&
+		    modes[i].mode.vdisplay == found->mode.vdisplay &&
+		    dcp_mode_is_promotion(&modes[i].mode))
+			return &modes[i];
+	/* No 120 Hz timing of its size: dcp_mode_settable() refuses it. */
+	return found;
+}
+
 static const struct dcp_display_mode *
 dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
@@ -3794,7 +3896,7 @@ dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 				   DRM_MODE_MATCH_TIMINGS |
 					   DRM_MODE_MATCH_CLOCK)) {
 			if (!modes[i].automatic_rgb8_quirk)
-				return &modes[i];
+				return dcp_paced_base(dcp, modes, count, &modes[i]);
 			mutex_lock(&dcp->hpd_mutex);
 			mutex_lock(&dcp->dcpavserv.lock);
 			spin_lock_irqsave(&dcp->metadata.lock, flags);
@@ -3824,6 +3926,31 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 	return true;
 }
 
+/* Two modes the DCP runs as one timing: paced rates of the same size. */
+bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
+		       const struct drm_display_mode *new)
+{
+	const struct dcp_display_mode *a, *b;
+
+	if (!dcp_paced_rates(dcp))
+		return false;
+	a = dcp_find_mode(dcp, old);
+	b = dcp_find_mode(dcp, new);
+	return a && a == b;
+}
+
+/* A paced rate's frame time in ns, 0 for a mode the swaps need no pacing for. */
+static u32 dcp_pace_ns(struct apple_dcp *dcp, const struct drm_crtc_state *state)
+{
+	const struct drm_display_mode *mode = &state->mode;
+
+	if (!state->active || state->vrr_enabled || !dcp_paced_rates(dcp) ||
+	    mode->clock <= 0 || !mode->htotal || !mode->vtotal ||
+	    dcp_mode_is_promotion(mode))
+		return 0;
+	return div_u64((u64)mode->htotal * mode->vtotal * 1000000ULL, mode->clock);
+}
+
 /*
  * H17P keeps the mode the bootloader programmed and never sends
  * set_digital_out_mode (see DCP_INHERIT_BOOT_MODE in iomfb_template.c), so a
@@ -3849,10 +3976,11 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 	 * from the timing iBoot left the panel at: 120 -> 60 Hz, and 60 ->
 	 * 120 Hz when macOS left it at 60 Hz.  Offer only the rate the
 	 * firmware reported at start (dcp_rtk_syslog_boot_rate()), 120 Hz
-	 * when it reported none.
+	 * when it reported none.  A paced rate runs that timing
+	 * (dcp_paced_rates()): dcp_find_mode() gave its 120 Hz entry.
 	 */
-	if (dcp->hw.only_120hz_modes &&
-	    drm_mode_vrefresh(mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
+	if (dcp->hw.only_120hz_modes && READ_ONCE(fw27_paced_rates) &&
+	    drm_mode_vrefresh(&dcp_mode->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
 	return true;
@@ -4746,6 +4874,7 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
 {
 	struct iomfb_atomic_transaction *atomic;
+	struct drm_crtc_state *crtc_state;
 	int ret;
 
 	if (READ_ONCE(dcp->iomfb.presentation_paused)) {
@@ -4761,6 +4890,8 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	atomic->state = drm_atomic_commit_get(state);
 	atomic->crtc = crtc;
 	atomic->dcp = dcp;
+	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	atomic->transaction.pace_ns = crtc_state ? dcp_pace_ns(dcp, crtc_state) : 0;
 	ret = iomfb_queue(dcp, &atomic->transaction);
 	if (!ret)
 		return;
