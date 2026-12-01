@@ -755,8 +755,7 @@ EXPORT_SYMBOL_IF_KUNIT(cd321x_mux_gave_up);
 static bool cd321x_uses_dp_sid(const struct tps6598x *tps)
 {
 	return device_is_compatible(tps->dev, "apple,sn201202x") &&
-	       !of_machine_is_compatible("apple,t8140") &&
-	       !of_machine_is_compatible("apple,t8142");
+	       !of_machine_is_compatible("apple,t8140");
 }
 
 static u64 cd321x_irq_mask(const struct tps6598x *tps)
@@ -795,6 +794,12 @@ static void cd321x_dp_sid_event(struct cd321x *cd321x)
 		cd321x->update_status.dp_sid_hpd_low = true;
 	else if (rx & DP_STATUS_IRQ_HPD)
 		cd321x->update_status.dp_sid_irq = true;
+	else if (cd321x_dp_sid_coalesced_hpd_low(!cd321x->tps.irq,
+						 cd321x->dp_sid_valid,
+						 cd321x->state_valid,
+						 cd321x->state.alt == cd321x->port_altmode_dp,
+						 cd321x->dp_status, rx))
+		cd321x->update_status.dp_sid_hpd_low = true;
 	dev_dbg(cd321x->tps.dev, "DP status %#x\n", rx);
 }
 
