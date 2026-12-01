@@ -243,6 +243,15 @@ int apple_sleep_prepare_notifier_register(struct notifier_block *nb);
 void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb);
 
 /*
+ * Called at .finish of every sleep whose .prepare called the chain above, given up or not, after
+ * every device's early resume and before the SMC is told of the wake: for such a coprocessor to
+ * start again. Only on a SoC whose entry runs inside cpu_suspend(); elsewhere it is not called,
+ * and the coprocessor's own resume has to start it.
+ */
+int apple_sleep_finish_notifier_register(struct notifier_block *nb);
+void apple_sleep_finish_notifier_unregister(struct notifier_block *nb);
+
+/*
  * The USB host is up, as macOS's USB_SLP_DDR vote has it: from the host's start to its stop,
  * awake and asleep. It sets bit 0 of the wake block's word 0 for every sleep in between.
  */
@@ -545,6 +554,15 @@ static inline int apple_sleep_prepare_notifier_register(struct notifier_block *n
 }
 
 static inline void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb)
+{
+}
+
+static inline int apple_sleep_finish_notifier_register(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline void apple_sleep_finish_notifier_unregister(struct notifier_block *nb)
 {
 }
 

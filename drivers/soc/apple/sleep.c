@@ -1327,6 +1327,21 @@ void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_prepare_notifier_unregister);
 
+/* See apple_sleep_late_scope_finish() */
+static BLOCKING_NOTIFIER_HEAD(sleep_finish_chain);
+
+int apple_sleep_finish_notifier_register(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&sleep_finish_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_finish_notifier_register);
+
+void apple_sleep_finish_notifier_unregister(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&sleep_finish_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_finish_notifier_unregister);
+
 static unsigned long sleep_usb_wake_ports;
 
 void apple_sleep_usb_set_wake_ports(unsigned long ports)
@@ -7777,6 +7792,13 @@ static void apple_sleep_late_scope_finish(void)
 	/* .finish also runs when noirq suspend fails before platform .wake. */
 	apple_sleep_smc_scope_end();
 	sleep_v27_scope_end();
+	/*
+	 * What the .prepare chain stopped starts again here, after every early resume (the PMP's
+	 * restart and its requests among them) and before the SMC hears of the wake, on every path
+	 * that ran .prepare: a refused sleep and a dry run too.
+	 */
+	if (pm_suspend_via_firmware())
+		blocking_notifier_call_chain(&sleep_finish_chain, 0, NULL);
 	/* After device early resume, which consumed the ANS receipt. */
 	sleep_ans_late_release(false);
 }
