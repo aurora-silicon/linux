@@ -3718,6 +3718,14 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			ent->sleep_release = false;
 		}
 	}
+	/*
+	 * A consumer whose firmware keeps running through a system sleep puts itself on the
+	 * wakeup path, as a PMGR state's consumer does for apple,sleep-wakeup-path. Keep the
+	 * entry on with it then, and with the entry its parent power states: powered off in the
+	 * noirq phase, they would take the firmware's power while it runs.
+	 */
+	if (of_property_read_bool(node, "apple,sleep-wakeup-path"))
+		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
 	ent->genpd.power_on = apple_pmp_report_entry_power_on;
 	ent->genpd.power_off = apple_pmp_report_entry_power_off;
