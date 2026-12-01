@@ -2964,6 +2964,31 @@ static int ane_fw_bridge_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ane_fw_bridge);
 
+/*
+ * <debugfs>/ane-h17/<dev>/gate_hold_ns: how long gating stays off after
+ * the last EXECUTE ended (ane_h16_session.gate_hold_ns), 0 to close it after
+ * each one. The close runs from a delayed work on jiffies, so it lands on
+ * a tick (4 ms apart at HZ=250) at or after the end of the hold, never
+ * before it. Capped at a second so the hold stays well under the 2 s
+ * autosuspend.
+ */
+static int ane_fw_gate_hold_get(void *data, u64 *val)
+{
+	struct ane_h16_session *s = data;
+
+	guard(mutex)(s->lock);
+	*val = s->gate_hold_ns;
+	return 0;
+}
+
+/* ane_h16_session_gate_hold_set() refuses over a second. */
+static int ane_fw_gate_hold_set(void *data, u64 val)
+{
+	return ane_h16_session_gate_hold_set(data, val);
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ane_fw_gate_hold_fops, ane_fw_gate_hold_get,
+			 ane_fw_gate_hold_set, "%llu\n");
+
 static void ane_fw_debugfs(struct ane_fw_backend *b)
 {
 	struct dentry *root = debugfs_lookup("ane-h17", NULL), *dir;
@@ -2973,6 +2998,8 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 		root = debugfs_create_dir("ane-h17", NULL);
 	dir = debugfs_create_dir(dev_name(&b->pdev->dev), root);
 	debugfs_create_file("execute", 0600, dir, &b->session, &ane_fw_execute_fops);
+	debugfs_create_file_unsafe("gate_hold_ns", 0600, dir, &b->session,
+				   &ane_fw_gate_hold_fops);
 	if (bridge_record)
 		debugfs_create_file("bridge", 0400, dir, b, &ane_fw_bridge_fops);
 	/* Hung-request recoveries (ane_fw_hung()), at runtime or by a sleep. */

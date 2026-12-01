@@ -1559,6 +1559,29 @@ static int h16_gate_release(struct ane_h16_session *s)
 }
 
 /*
+ * Jiffies until gate_hold_ns has passed since the last EXECUTE ended,
+ * rounded up, so a hold that has not ended yet waits at least one tick.
+ * nsecs_to_jiffies() truncates: at HZ=250 any hold under 4 ms, the 2 ms
+ * default included, gave 0, and the work requeued itself at once until
+ * the hold ended, or for as long as an EXECUTE ran. The work closes the
+ * gate only once the hold has passed, never before; a run that comes early
+ * (the first tick can be closer than the hold) requeues for the rest. At
+ * HZ=250 a 2 ms hold therefore closes 2-6 ms after the last request, plus
+ * workqueue latency, in one or two runs. Caller holds the session lock.
+ */
+static unsigned long h16_gate_ticks(u64 ns)
+{
+	return (unsigned long)DIV_ROUND_UP_ULL(ns, TICK_NSEC);
+}
+
+static unsigned long h16_gate_delay(struct ane_h16_session *s)
+{
+	u64 elapsed = h16_now(s) - s->gate_last_ns;
+
+	return elapsed < s->gate_hold_ns ? h16_gate_ticks(s->gate_hold_ns - elapsed) : 0;
+}
+
+/*
  * The idle end of the hold: gating goes back on once gate_hold_ns passed
  * since the last EXECUTE ended. Caller holds the session lock. Returns 0
  * when gating is on (or was never held off), -EAGAIN while a newer request
@@ -1580,10 +1603,44 @@ static void h16_gate_work(struct work_struct *work)
 						 struct ane_h16_session, gate_work);
 
 	mutex_lock(s->lock);
+	/*
+	 * Still held: wait out the rest of the hold, or while a request runs
+	 * (its end re-arms the hold anyway) a whole one, never less than a
+	 * tick, so the work does not spin on the lock.
+	 */
 	if (!s->asleep && ane_h16_session_gate_expire(s) == -EAGAIN)
-		mod_delayed_work(system_dfl_wq, &s->gate_work, nsecs_to_jiffies(s->gate_hold_ns));
+		mod_delayed_work(system_dfl_wq, &s->gate_work,
+				 max(1UL, s->running ? h16_gate_ticks(s->gate_hold_ns) :
+						       h16_gate_delay(s)));
 	mutex_unlock(s->lock);
 }
+
+/*
+ * Change the hold at runtime. A pending close is aimed again at the end of
+ * the new hold counted from the last request, not from the old expiry: a
+ * shorter hold (0 included) closes the gate as soon as it has passed, a
+ * longer one does not restart from the old deadline. Over a second is
+ * refused, so the hold stays well under the 2 s autosuspend. Under the
+ * session lock, with no synchronous cancel: the work takes the same lock.
+ */
+int ane_h16_session_gate_hold_set(struct ane_h16_session *s, u64 hold_ns)
+{
+	if (hold_ns > NSEC_PER_SEC)
+		return -EINVAL;
+	if (!s->lock)
+		return -ENODEV;
+	guard(mutex)(s->lock);
+	s->gate_hold_ns = hold_ns;
+	/*
+	 * A running request re-arms the hold when it ends. Asleep, gate_held
+	 * belongs to the sleep and a restart (ane_h16_session_restart()), so
+	 * it is not read at all.
+	 */
+	if (!s->asleep && !s->running && s->gate_held)
+		mod_delayed_work(system_dfl_wq, &s->gate_work, h16_gate_delay(s));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_gate_hold_set);
 
 /*
  * One firmware log record: a 2-byte header, then NUL-terminated text in the
@@ -1951,8 +2008,7 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 		/* Back-to-back requests find gating off; it goes on when idle. */
 		s->gate_last_ns = end;
 		if (s->lock)
-			mod_delayed_work(system_dfl_wq, &s->gate_work,
-					 nsecs_to_jiffies(s->gate_hold_ns));
+			mod_delayed_work(system_dfl_wq, &s->gate_work, h16_gate_delay(s));
 	}
 	s->transport->ops->read_barrier(s->transport->ctx);
 	memset(x, 0, sizeof(*x));

@@ -479,6 +479,7 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock);
 unsigned int ane_h16_session_dump_fwlog(struct ane_h16_session *s);
 void ane_h16_session_sleep(struct ane_h16_session *s, bool asleep);
 int ane_h16_session_gate_expire(struct ane_h16_session *s);
+int ane_h16_session_gate_hold_set(struct ane_h16_session *s, u64 hold_ns);
 void ane_h16_session_restart(struct ane_h16_session *s);
 void ane_h16_session_recovered(struct ane_h16_session *s);
 int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
