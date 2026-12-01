@@ -14,6 +14,8 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
 
+#define APPLE_USE_PMP
+
 / {
 	compatible = "apple,t8112", "apple,arm-platform";
 
