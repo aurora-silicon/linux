@@ -496,7 +496,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@309810000 {
@@ -506,7 +506,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@309820000 {
@@ -516,7 +516,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/*
@@ -536,14 +536,14 @@
 				  "recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
 		power-domains = <&ps_ane_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/*
 	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. The driver does not bind H15 yet: keep
-	 * this, its mailbox and its DARTs disabled until it does (enabled ANE DART
-	 * nodes were reported to hang an M3 Pro at boot).
+	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6030
+	 * the way it does on T8122, so the node marks itself preloaded; the driver
+	 * stays unqualified on T603x and refuses to start, logging the refusal.
 	 */
 	ane: ane@308000000 {
 		compatible = "apple,t6030-ane";
@@ -561,7 +561,8 @@
 				<&ps_ane_td>, <&ps_ane_base>;
 		mboxes = <&ane_mbox>;
 		apple,ane-type = <0xc0>;
-		status = "disabled";
+		apple,firmware-preloaded;
+		status = "okay";
 	};
 };
 

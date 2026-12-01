@@ -836,6 +836,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "ane_sys";
+		apple,no-auto-pm;
 	};
 
 	ps_scodec: power-controller@4a0 {
@@ -1288,6 +1289,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "ane_cpu";
+		apple,no-auto-pm;
 		power-domains = <&ps_ane_sys>;
 	};
 
