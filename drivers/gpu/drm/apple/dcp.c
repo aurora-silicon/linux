@@ -7895,7 +7895,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_cec_unregister(dcp);
 #endif
 	av_audiosrv_quiesce(dcp);
-	if (READ_ONCE(dcp->ext_dead))
+	if (READ_ONCE(dcp->ext_dead) ||
+	    (dcp->sleep_host_stop && READ_ONCE(dcp->s2r_fw_down) &&
+	     system_state > SYSTEM_RUNNING))
 		return;
 
 	if (iomfb_is_m4(dcp)) {
@@ -9553,6 +9555,9 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_work_sync(&dcp->t6040_link_work);
 		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
+		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
+		    dcp->dpms_powered_off)
+			dcp_dpms_power_on(dcp);
 	}
 	/* Registration pins callback/provider lifetimes until same-task scope end. */
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
@@ -11332,14 +11337,25 @@ static void dcp_s2r_restart_failed_stop(struct apple_dcp *dcp)
 	dcp->s2r_stopped = false;
 }
 
+static bool dcp_t6041_internal_capable(struct apple_dcp *dcp);
+static int dcp_t6041_internal_stop_locked(struct apple_dcp *host, bool dpms);
+static int dcp_t6041_internal_start_locked(struct apple_dcp *host);
+
+static bool dcp_t6041_dpms_capable(struct apple_dcp *dcp)
+{
+	return dcp_t6041_internal_capable(dcp);
+}
+
 /*
- * DPMS on an internal panel with hw.s2r as macOS does a display sleep: the backlight to 0,
- * then the firmware stopped and the display domains off, and the reverse on wake. Not
- * during a system sleep: that path stops the firmware itself.
+ * DPMS on an internal panel with hw.s2r or T6041 host-stop as macOS does a
+ * display sleep: the backlight to 0, then the firmware stopped and the display
+ * domains off, and the reverse on wake. Not during a system sleep: that path
+ * stops the firmware itself.
  */
 static bool dcp_dpms_power_cycles(struct apple_dcp *dcp)
 {
-	return dcp_s2r_capable(dcp) && pm_suspend_target_state == PM_SUSPEND_ON;
+	return (dcp_s2r_capable(dcp) || dcp_t6041_dpms_capable(dcp)) &&
+	       pm_suspend_target_state == PM_SUSPEND_ON;
 }
 
 static void __dcp_dpms_power_off(struct apple_dcp *dcp)
@@ -11349,6 +11365,28 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 
 	if (!dcp_dpms_power_cycles(dcp) || READ_ONCE(dcp->s2r_fw_down))
 		return;
+
+	if (dcp_t6041_dpms_capable(dcp)) {
+		if (system_state != SYSTEM_RUNNING || READ_ONCE(dcp->crashed))
+			return;
+		/*
+		 * dpms=true skips flushing bl_update_wq (avoiding a crtc->mutex
+		 * deadlock on blocking DPMS commits) and leaves crashed/ext_dead
+		 * clear so dcp_crtc_atomic_check() permits DPMS-on while
+		 * s2r_fw_down and dpms_powered_off track the stopped firmware.
+		 */
+		ret = dcp_t6041_internal_stop_locked(dcp, true);
+		if (ret) {
+			dev_warn(dcp->dev,
+				 "DPMS: T6041 display stop failed, backlight only: %d\n",
+				 ret);
+			return;
+		}
+		dcp->dpms_powered_off = true;
+		dev_dbg(dcp->dev, "DPMS: T6041 display powered off in %lld ms\n",
+			ktime_ms_delta(ktime_get(), start));
+		return;
+	}
 
 	ret = dcp_s2r_suspend(dcp);
 	if (ret && !READ_ONCE(dcp->s2r_fw_down)) {
@@ -11442,6 +11480,20 @@ static void dcp_dpms_power_on(struct apple_dcp *dcp)
 	dcp->dpms_powered_off = false;
 	if (!READ_ONCE(dcp->s2r_fw_down))
 		return;
+
+	if (dcp_t6041_dpms_capable(dcp)) {
+		ret = dcp_t6041_internal_start_locked(dcp);
+		if (ret) {
+			WRITE_ONCE(dcp->crashed, true);
+			dev_err(dcp->dev,
+				"DPMS: T6041 display power-on failed, it stays off: %d\n",
+				ret);
+			return;
+		}
+		dev_dbg(dcp->dev, "DPMS: T6041 display powered on in %lld ms\n",
+			ktime_ms_delta(ktime_get(), start));
+		return;
+	}
 
 	dcp_s2r_find_darts(dcp);
 	ret = dcp_s2r_display_on(dcp);
@@ -11550,7 +11602,8 @@ static void dcp_dpms_power_off(struct apple_dcp *dcp)
 	dcp->s2r_prewarmed = false;
 	dcp->s2r_wake_lit = false;
 	__dcp_dpms_power_off(dcp);
-	dcp_v27_dpms_off_locked(dcp);
+	if (!dcp->dpms_powered_off)
+		dcp_v27_dpms_off_locked(dcp);
 }
 
 /*
@@ -13321,8 +13374,15 @@ static int dcp_t6041_start_one(struct device *dev, void *data)
 	if (!dcp || IS_ERR_OR_NULL(dcp->rtk) || !dcp->sleep_host_stop)
 		return 0;
 
-	scoped_guard(mutex, &dcp->s2r_prewarm_lock)
+	scoped_guard(mutex, &dcp->s2r_prewarm_lock) {
+		if (dcp->dpms_powered_off) {
+			dcp_t6041_s2idle_down = false;
+			dev_info(dev,
+				 "T6041 S2R: panel off by DPMS before sleep, staying off\n");
+			return 0;
+		}
 		ret = dcp_t6041_internal_start_locked(dcp);
+	}
 	if (!ret) {
 		commit_ret = dcp_t6041_recommit_planes(dcp);
 		if (commit_ret)
@@ -13674,11 +13734,17 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 			struct dcp_t6041_chain *chain = &host->t6041_power.chains[i];
 
 			if (chain->is_main) {
-				if (dcp_t6041_internal_words) {
+				bool words_down;
+
+				scoped_guard(mutex, &host->s2r_prewarm_lock) {
+					words_down = dcp_t6041_internal_words;
+					if (!words_down)
+						dcp_t6041_internal_words = true;
+				}
+				if (words_down) {
 					dcp_pmc_set(host, host->t6041_power.pmc_dcp, false);
 					continue;
 				}
-				dcp_t6041_internal_words = true;
 			}
 			ret = dcp_t6041_word_try(host->dev, &host->t6041_power, chain);
 			if (ret)
@@ -13693,18 +13759,24 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 				     dcp_t6041_stop_one);
 	if (ret)
 		return ret;
-	if (!READ_ONCE(dcp_t6041_internal_down)) {
-		external = false;
-		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
-					     dcp_t6041_stop_one);
-		if (ret) {
-			if (READ_ONCE(host->s2r_fw_down)) {
-				WRITE_ONCE(dcp_t6041_internal_down, true);
-				WRITE_ONCE(dcp_t6041_down, true);
+	{
+		bool internal_down;
+
+		scoped_guard(mutex, &host->s2r_prewarm_lock)
+			internal_down = READ_ONCE(dcp_t6041_internal_down);
+		if (!internal_down) {
+			external = false;
+			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
+						     dcp_t6041_stop_one);
+			if (ret) {
+				if (READ_ONCE(host->s2r_fw_down)) {
+					WRITE_ONCE(dcp_t6041_internal_down, true);
+					WRITE_ONCE(dcp_t6041_down, true);
+				}
+				return ret;
 			}
-			return ret;
+			WRITE_ONCE(dcp_t6041_internal_down, true);
 		}
-		WRITE_ONCE(dcp_t6041_internal_down, true);
 	}
 	WRITE_ONCE(dcp_t6041_down, true);
 	return 0;
@@ -13758,8 +13830,10 @@ int dcp_t6041_s2idle(bool start)
 
 	guard(mutex)(&host->s2r_prewarm_lock);
 	if (start) {
-		if (!dcp_t6041_s2idle_down)
+		if (!dcp_t6041_s2idle_down || host->dpms_powered_off) {
+			dcp_t6041_s2idle_down = false;
 			return 0;
+		}
 		dcp_t6041_s2idle_down = false;
 		return dcp_t6041_internal_start_locked(host);
 	}
