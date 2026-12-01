@@ -103,7 +103,14 @@ static void apple_wdt_wd2_arm(struct apple_wdt *wdt, u32 bark_ticks)
 	 * the separate AON reconfig mapping; apple_wdt_enable_reconfig() reads
 	 * back reconfig before the final IRQ_EN write.
 	 */
+	/*
+	 * Disarm first and drain that write: while IRQ_EN is set the block
+	 * ignores a CUR_TIME update, and a posted disarm is not enough.
+	 * A sleep or hibernation restore has to re-program an already-running
+	 * counter; the same sequence is used at start and at ping.
+	 */
 	writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
+	(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
 	writel_relaxed(U32_MAX, wdt->regs + APPLE_WDT_WD2_BITE_TIME);
 	writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CUR_TIME);
 	writel_relaxed(bark_ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);
@@ -112,6 +119,7 @@ static void apple_wdt_wd2_arm(struct apple_wdt *wdt, u32 bark_ticks)
 	(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
 	apple_wdt_enable_reconfig(wdt);
 	writel_relaxed(APPLE_WDT_CTRL_IRQ_EN, wdt->regs + APPLE_WDT_WD2_CTRL);
+	(void)readl(wdt->regs + APPLE_WDT_WD2_CUR_TIME);
 }
 
 static int apple_wdt_start(struct watchdog_device *wdd)
@@ -148,8 +156,24 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	if (wdt->reconfig && apple_sleep_wdt_active(wdd->parent))
 		return 0;
 
-	cur_off = wdt->reconfig ? APPLE_WDT_WD2_CUR_TIME : APPLE_WDT_WD1_CUR_TIME;
+	if (wdt->reconfig) {
+		u32 ctrl = readl(wdt->regs + APPLE_WDT_WD2_CTRL);
+
+		if (ctrl & APPLE_WDT_CTRL_IRQ_EN) {
+			writel_relaxed(ctrl & ~APPLE_WDT_CTRL_IRQ_EN,
+				       wdt->regs + APPLE_WDT_WD2_CTRL);
+			(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
+		}
+		writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CUR_TIME);
+		(void)readl(wdt->regs + APPLE_WDT_WD2_CUR_TIME);
+		if (ctrl & APPLE_WDT_CTRL_IRQ_EN)
+			writel_relaxed(ctrl, wdt->regs + APPLE_WDT_WD2_CTRL);
+		return 0;
+	}
+
+	cur_off = APPLE_WDT_WD1_CUR_TIME;
 	writel_relaxed(0, wdt->regs + cur_off);
+	(void)readl(wdt->regs + cur_off);
 
 	return 0;
 }
