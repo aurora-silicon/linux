@@ -210,6 +210,7 @@ jobs:
           - { suite: scaler, kunitconfig: drivers/media/platform/apple/scaler/.kunitconfig }
           - { suite: macsmc, kunitconfig: drivers/mfd/macsmc.kunitconfig }
           - { suite: clpc, kunitconfig: drivers/soc/apple/clpc.kunitconfig }
+          - { suite: panel-notch, kunitconfig: drivers/soc/apple/panel-notch.kunitconfig }
           - { suite: apple-spmi-nvmem, kunitconfig: drivers/nvmem/apple-spmi-nvmem.kunitconfig }
           - { suite: trusted-keys, kunitconfig: security/keys/trusted-keys/tests/.kunitconfig }
     steps:
