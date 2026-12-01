@@ -10,10 +10,14 @@
 //! So `.prepare` only drains and closes publication, and the stop is left to the sleep's commit,
 //! which runs it with interrupts off and every refusal behind it. A sleep refused before then
 //! finds the firmware never stopped. The order is G17's, which macOS's power words on T8132
-//! agree with. The PMP vote stays through the sleep.
+//! agree with. The configured stop determines when the PMP vote is withdrawn.
 //!
 //! Only a real wake restarts the firmware. A sleep refused after a stop leaves it stopped and
 //! publication closed until the next real sleep, with the domain on.
+//!
+//! G15S snapshots SRAM and withdraws its PMP request in `.prepare`, while the provider can
+//! acknowledge. The quiet commit idles firmware. A canceled registration discards the snapshot
+//! and reasserts the running request. A real wake restores SRAM before RUN.
 
 use core::sync::atomic::Ordering;
 
@@ -25,6 +29,7 @@ use kernel::{
     workqueue::{DelayedWork, Work},
 };
 
+use super::hw::{SleepSram, SleepStop};
 use super::recovery::now_ns;
 use super::regs::{self, ASC_RUN};
 use super::{Firmware, Gpu, Shared};
@@ -39,7 +44,21 @@ extern "C" {
     fn asahi_g16_commit_prepare(
         dev: *mut core::ffi::c_void,
         rtk: *mut bindings::apple_rtkit,
+        quiet: bool,
+        sram_offset: u64,
+        save_len: usize,
+        restore_len: usize,
     ) -> *mut core::ffi::c_void;
+    fn asahi_g16_stop_now(
+        dev: *mut core::ffi::c_void,
+        rtk: *mut bindings::apple_rtkit,
+        sram_offset: u64,
+        save_len: usize,
+        restore_len: usize,
+    ) -> *mut core::ffi::c_void;
+    fn asahi_g16_sram_restore() -> core::ffi::c_int;
+    fn asahi_g17_pmp_request(dev: *mut core::ffi::c_void, enable: bool) -> core::ffi::c_int;
+    fn apple_rtkit_resume_rx(rtk: *mut bindings::apple_rtkit);
     fn asahi_g17_commit_finish(commit: *mut core::ffi::c_void, saved: *mut u32) -> bool;
     fn asahi_g17_power_auto_off(dev: *mut core::ffi::c_void, saved: *mut u32) -> core::ffi::c_int;
     fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
@@ -58,12 +77,24 @@ impl Firmware {
             && self.recovery_idle()?)
     }
 
-    /// The run bit and the RTKit handshake, with the firmware's state as it was left.
-    fn sleep_restart(&mut self) -> Result {
+    /// The run bit and the RTKit handshake, with the firmware's state as it was left. `held`:
+    /// the stop masked the mailbox's receive interrupt, which comes back with the receive path.
+    fn sleep_restart(&mut self, held: bool) -> Result {
         // Start the next render on each pass slot fresh after the firmware restarts.
         self.pools.invalidate();
         self.session.rtkit.warm_restart()?;
+        if held {
+            // SAFETY: The RTKit handle lasts until reboot; the stop masked the interrupt once.
+            unsafe { apple_rtkit_resume_rx(self.session.rtkit.as_raw()) };
+        }
         let control = self.session.regs.asc_control()?;
+        if held {
+            dev_info!(
+                self.session.dev.as_ref(),
+                "GPU firmware restart: ASC control {:#x} with GFX back on\n",
+                control
+            );
+        }
         self.session.regs.set_asc_control(control | ASC_RUN)?;
         regs::mb();
         self.session.rtkit.boot()
@@ -71,7 +102,29 @@ impl Firmware {
 }
 
 impl Shared {
+    /// The PMP's request for the GPU, where the device tree names one. The PMP may use a device
+    /// whose request is set, so it's only ever set with the domain on.
+    pub(crate) fn pmp_request(&self, enable: bool) {
+        let _ = self.set_pmp_request(enable);
+    }
+
+    fn set_pmp_request(&self, enable: bool) -> Result {
+        // SAFETY: `dev` is the live GPU device.
+        let ret = unsafe { asahi_g17_pmp_request(self.dev.as_raw().cast(), enable) };
+        if ret != 0 {
+            dev_warn!(
+                self.dev.as_ref(),
+                "PMP request for the GPU, {}: {}\n",
+                if enable { "on" } else { "off" },
+                ret
+            );
+        }
+        kernel::error::to_result(ret)
+    }
+
     fn lower_domain(&self) {
+        // Before the domain goes: the PMP reads the GPU's counters while its request is set.
+        self.pmp_request(false);
         let mut saved = 0;
         // SAFETY: `dev` is the live GPU device and `saved` is writable.
         let ret = unsafe { asahi_g17_power_auto_off(self.dev.as_raw().cast(), &mut saved) };
@@ -153,12 +206,27 @@ impl Shared {
         }
     }
 
-    /// Leaves the stop to the sleep's commit. False, with the reason logged, if it can't be.
-    fn leave_for_commit(&self, firmware: &mut Firmware) -> bool {
-        // SAFETY: `dev` is the live GPU device. The RTKit handle lasts until reboot, and
-        // `.complete` frees the result.
+    /// Leaves the stop to the sleep's commit, or with [`SleepStop::Prepare`] stops the firmware
+    /// now. False, with the reason logged, if neither can be.
+    fn leave_for_commit(
+        &self,
+        firmware: &mut Firmware,
+        stop: SleepStop,
+        quiet: bool,
+        sram: Option<SleepSram>,
+    ) -> bool {
+        let dev = self.dev.as_raw().cast();
+        let rtk = firmware.session.rtkit.as_raw();
+        let (start, save, restore) =
+            sram.map_or((0, 0, 0), |r| (r.start as u64, r.save, r.restore));
+        // SAFETY: `dev` and RTKit stay live, and `.complete` releases the registration.
         let commit = unsafe {
-            asahi_g16_commit_prepare(self.dev.as_raw().cast(), firmware.session.rtkit.as_raw())
+            match stop {
+                SleepStop::Commit => {
+                    asahi_g16_commit_prepare(dev, rtk, quiet, start, save, restore)
+                }
+                SleepStop::Prepare => asahi_g16_stop_now(dev, rtk, start, save, restore),
+            }
         };
         match kernel::error::from_err_ptr(commit) {
             Ok(commit) => {
@@ -168,7 +236,7 @@ impl Shared {
             Err(error) => {
                 dev_warn!(
                     self.dev.as_ref(),
-                    "no GPU stop at the commit ({:?}): refusing the sleep\n",
+                    "no GPU stop for the sleep ({:?}): refusing the sleep\n",
                     error
                 );
                 false
@@ -192,7 +260,15 @@ impl Shared {
     /// Waits for quiet, closes publication and leaves the stop to the commit. Refuses if the
     /// commit can't take it: a stop here loses the GPU after a refused sleep. A refusal
     /// changes nothing.
-    fn sleep_down(self: &Arc<Self>) -> Result {
+    fn sleep_down(
+        self: &Arc<Self>,
+        stop: SleepStop,
+        quiet: bool,
+        sram: Option<SleepSram>,
+    ) -> Result {
+        // The commit's G15S stop: the PMP's request goes in `.prepare`. The stop in `.prepare`
+        // withdraws it itself, after the run bit, as macOS does.
+        let early = quiet && stop == SleepStop::Commit;
         if self.sleeping.load(Ordering::Acquire) {
             // After a sleep refused past the stop, only the domain is left to lower.
             self.lower_domain();
@@ -215,7 +291,18 @@ impl Shared {
                     .sleep_quiet()
                     .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
                     .and_then(|_| {
-                        if self.leave_for_commit(firmware) {
+                        // G15S: the PMP's request goes now, with the work drained, as macOS
+                        // withdraws it at its GPU stop 4.4 s before the commit: at the commit
+                        // the PMP is in its own sleep steps and its acknowledgment doesn't come
+                        // (J516s: the commit's withdrawal failed, PMU +4 0xfe).
+                        if self.leave_for_commit(firmware, stop, quiet, sram) {
+                            if early {
+                                if let Err(error) = self.set_pmp_request(false) {
+                                    let _ = self.sleep_commit_finish();
+                                    self.pmp_request(true);
+                                    return Err(error);
+                                }
+                            }
                             firmware.power.release_clpc_now();
                             self.active_flights.store(0, Ordering::Release);
                             Ok(())
@@ -250,14 +337,31 @@ impl Shared {
         true
     }
 
-    /// Raises the domain and restarts the firmware. A failure loses the device.
-    fn sleep_up(self: &Arc<Self>) -> Result {
+    /// Raises the domain and restarts the firmware. A failure loses the device. `held`: the
+    /// stop was made in `.prepare`, with the mailbox's receive interrupt masked.
+    fn sleep_up(self: &Arc<Self>, held: bool, restore_sram: bool) -> Result {
         let started = now_ns();
         let result = {
             let mut state = self.state.lock();
             match state.as_deref_mut() {
                 Some(firmware) if !self.crashed.load(Ordering::Acquire) => {
-                    self.raise_domain().and_then(|_| firmware.sleep_restart())
+                    self.raise_domain().and_then(|_| {
+                        // As macOS: the request once the domain is on, before the firmware's
+                        // mailbox and handshake.
+                        self.pmp_request(true);
+                        if restore_sram {
+                            // The SRAM the stop saved, back before the run bit, as macOS does.
+                            // SAFETY: Writes back what the stop saved, with GFX on.
+                            let ret = unsafe { asahi_g16_sram_restore() };
+                            if ret != 0 {
+                                dev_warn!(
+                                    self.dev.as_ref(),
+                                    "GPU SRAM not written back: {}\n", ret
+                                );
+                            }
+                        }
+                        firmware.sleep_restart(held)
+                    })
                 }
                 _ => self.raise_domain(),
             }
@@ -289,7 +393,11 @@ impl Gpu {
         if !self.cfg.deep_sleep {
             return Err(EBUSY);
         }
-        let result = self.shared.sleep_down();
+        let result = self.shared.sleep_down(
+            self.cfg.sleep_stop,
+            self.cfg.sleep_quiet_stop,
+            self.cfg.sleep_sram,
+        );
         if let Err(error) = result {
             dev_warn!(self.shared.dev.as_ref(), "GPU refused sleep: {:?}\n", error);
         }
@@ -303,11 +411,16 @@ impl Gpu {
         }
         // SAFETY: Reads a global flag word.
         let real = unsafe { bindings::pm_resume_via_firmware() };
-        if self.shared.sleep_commit_finish() == Some(false) && !real {
+        let stopped = self.shared.sleep_commit_finish();
+        let held = self.cfg.sleep_stop == SleepStop::Prepare;
+        if stopped == Some(false) && !real {
             dev_info!(
                 self.shared.dev.as_ref(),
                 "sleep refused before the commit: GPU firmware never stopped\n"
             );
+            if self.cfg.sleep_quiet_stop {
+                self.shared.pmp_request(true);
+            }
             self.shared.feed.resume();
             self.shared.sleeping.store(false, Ordering::Release);
             self.shared.poll_now();
@@ -316,7 +429,10 @@ impl Gpu {
         if !real && self.shared.sleep_hold() {
             return;
         }
-        let _ = self.shared.sleep_up();
+        let restore_sram = real
+            && (stopped == Some(true) || (stopped.is_none() && held))
+            && self.cfg.sleep_sram.is_some();
+        let _ = self.shared.sleep_up(held, restore_sram);
     }
 }
 

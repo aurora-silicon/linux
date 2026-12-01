@@ -88,6 +88,13 @@ pub(crate) struct Config {
     pub(crate) host_block_ready: bool,
     /// Whether the TVM gate and firmware warm restart are supported.
     pub(crate) deep_sleep: bool,
+    /// Where a deep sleep stops the firmware.
+    pub(crate) sleep_stop: SleepStop,
+    /// The stop at the commit touches neither the ASC's page nor the GFX word after the idle
+    /// (G15S, where the stop is left to the commit).
+    pub(crate) sleep_quiet_stop: bool,
+    /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
+    pub(crate) sleep_sram: Option<SleepSram>,
     /// Whether render work accepts scratch for ray queries.
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
@@ -96,6 +103,29 @@ pub(crate) struct Config {
     /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
     /// when it reaches [`sizes::TILE_BUFFER_48K`].
     pub(crate) max_tile_buffer: u32,
+}
+
+/// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
+/// restart writes back with GFX on, before the run bit. Offsets in bytes from the window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SleepSram {
+    /// Where the saved range starts.
+    pub(crate) start: usize,
+    /// Bytes saved.
+    pub(crate) save: usize,
+    /// Bytes written back, from `start`.
+    pub(crate) restore: usize,
+}
+
+/// When a deep sleep stops the GPU's firmware and powers its domain off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SleepStop {
+    /// In the sleep's commit, with interrupts off and every refusal behind it. A sleep refused
+    /// before then finds the firmware running; only a real wake restarts it.
+    Commit,
+    /// In `.prepare`, before any other device suspends, as macOS does: the firmware restarts
+    /// warm after every sleep, real or refused.
+    Prepare,
 }
 
 impl Config {
@@ -244,6 +274,9 @@ pub(crate) mod t8132 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: true,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
@@ -404,7 +437,27 @@ pub(crate) mod t6030 {
         // per-pipe host-block control words cleared before endpoints 0x20/0x21 start.
         host_block_zero_order: &[0, 0x1808, 0x3010],
         host_block_ready: false,
-        deep_sleep: false,
+        // macOS 27.2 on J516s stops the GPU in its device sleep, before any display request
+        // goes, 4.1 to 4.5 s before the commit: AP and IOP IDLE, the mailbox's receive off, the
+        // PMP's AGX request withdrawn, then the GFX word off. Its wake raises GFX, makes the
+        // request again and takes the firmware's HELLO. The same in all three full records
+        // (s2r-trace ref/t6030-macos-s2r-{entry,wake}-full-{1,2,3}.tsv). There is no TVM gate:
+        // AFR and the GPU PMGR's other blocks are the sleep controller's.
+        //
+        // With the ASC page and sgx hooked as well (lane A, mac-gpustop-1,
+        // ref/t6030-macos-gpu-stop-asc-sgx.tsv): before the idle macOS saves sgx reg[1]
+        // +0x60000..+0x80000, in order, 64 bits at a time; after the idle it clears the ASC's
+        // CPU_CONTROL (never reading CPU_STATUS) before GFX goes off. Its restart writes back
+        // +0x60000..+0x74000 with GFX on, then sets the run bit and takes the firmware's HELLO.
+        // sgx reg[1] is at "sgx" +0xd00000 (ADT /arm-io/sgx reg[1], 0x290d00000).
+        deep_sleep: true,
+        sleep_stop: super::SleepStop::Prepare,
+        sleep_quiet_stop: true,
+        sleep_sram: Some(super::SleepSram {
+            start: 0xd60000,
+            save: 0x20000,
+            restore: 0x14000,
+        }),
         supports_render_scs: false,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
@@ -546,6 +599,9 @@ pub(crate) mod t8122 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: false,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
         // Measured on the J615 (26B123): vertex-, geometry- and fragment-stage ray
         // queries with render scratch run clean. T6030 is not measured yet.
         supports_render_scs: true,
