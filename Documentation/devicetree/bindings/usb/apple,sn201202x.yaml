@@ -121,7 +121,11 @@ properties:
       connection on the boot port (J716c), or a Type-C retimer set up before
       the host PHY ran, which keeps SuperSpeed from training (J575c).
       Renegotiate a normal application connection before starting the host
-      controllers. Debug routes are preserved.
+      controllers. Debug routes are preserved. The renegotiation takes the
+      apple,debug-lock-key key, and a failure leaves the connection as it
+      was. Without that property the key is the board number of the
+      machine's compatible, reversed ("617J" for "apple,j716c"), and a
+      failure fails the probe.
 
 required:
   - compatible
