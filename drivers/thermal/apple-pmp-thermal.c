@@ -557,7 +557,8 @@ static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
 	    ktime_get_ns() - pmp_thermal.cooling.last_ns > 500000000ULL)
 		return -EAGAIN;
 	if (pmp_thermal.cached_error) {
-		pmp_thermal.failed_reader = current;
+		pmp_thermal.failed_reader =
+			apple_pmp_fault_reader(current, current->flags & PF_KTHREAD);
 		return pmp_thermal.cached_error;
 	}
 	pmp_thermal.failed_reader = NULL;
