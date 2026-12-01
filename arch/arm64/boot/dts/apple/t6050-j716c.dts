@@ -365,6 +365,50 @@
 };
 
 /*
+ * The PMP (ADT pmp0). The boot loader fills apple,board-id,
+ * apple,dram-vendor-id, apple,pmc, apple,pmc-pmgr and apple,tunable-* onto
+ * pmp0 from the running machine's ADT. Once it runs, the PMP report hands it
+ * the devices' requests and the PMP votes through the PMC as agent 0 (ADT
+ * voter-agent). Without the board ID or the DRAM vendor ID the PMP does not
+ * start, and neither the PMC nor the report waits for it.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	status = "okay";
+};
+
+&pmp0_report {
+	apple,pmp = <&pmp0>;
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
+};
+
+/*
  * Sound through the AOP, as on J714s: its audio service runs the serializers, the
  * CS42L84 headphone jack on admac-base-ns TX2/RX2 and the six SN012776 speaker amps
  * on TX0, their voltage and current sense on RX0 (ADT iop-audio-controller).
