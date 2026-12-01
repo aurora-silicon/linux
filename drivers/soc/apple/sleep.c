@@ -10349,6 +10349,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 
 #include "sleep-t8103.h"
 #include "sleep-t8122.h"
+#include "sleep-t8112.h"
 
 /*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a
@@ -10363,6 +10364,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
+	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
 	{ }
 };
