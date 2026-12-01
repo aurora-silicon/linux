@@ -3602,6 +3602,28 @@ static int tipd_replug_key(struct tps6598x *tps, u8 key[4])
 }
 
 /*
+ * A CD321x takes the board number reversed as its LOCK key, as the J716c's does ("617J").
+ * It comes from the machine's compatible: "apple,j414c" gives "414J".
+ */
+static int cd321x_board_key(u8 key[4])
+{
+	struct device_node *root = of_find_node_by_path("/");
+	const char *s;
+	int ret = -EOPNOTSUPP;
+
+	if (root && !of_property_read_string(root, "compatible", &s) &&
+	    !strncmp(s, "apple,j", 7) && isdigit(s[7]) && isdigit(s[8]) && isdigit(s[9])) {
+		key[0] = s[9];
+		key[1] = s[8];
+		key[2] = s[7];
+		key[3] = 'J';
+		ret = 0;
+	}
+	of_node_put(root);
+	return ret;
+}
+
+/*
  * A connection that was up before Linux keeps state from the boot chain: a USB2 repeater
  * connection on the J716c boot port, or on the J575c a Type-C retimer set up before the host PHY
  * ran, so SuperSpeed stays in RxDetect until the partner is replugged. The controller reports
@@ -3609,27 +3631,9 @@ static int tipd_replug_key(struct tps6598x *tps, u8 key[4])
  *
  * The renegotiation's DISC takes the controller unlocked with the board's LOCK key, the board
  * number reversed. A port whose DT gives it (apple,debug-lock-key) is left as it was if the
- * renegotiation fails. The J716c's DT does not give it yet: its key is here, and a failure there
- * fails the probe.
+ * renegotiation fails. A port whose DT does not give it (the J716c's) takes the key from the
+ * board number (cd321x_board_key()), and a failure there fails the probe.
  */
-struct cd321x_inherited_board {
-	const char *compatible;
-	u8 key[4];
-};
-
-static const struct cd321x_inherited_board cd321x_inherited_boards[] = {
-	{ .compatible = "apple,j716c", .key = { '6', '1', '7', 'J' } },
-};
-
-static const struct cd321x_inherited_board *cd321x_inherited_board(void)
-{
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(cd321x_inherited_boards); i++)
-		if (of_machine_is_compatible(cd321x_inherited_boards[i].compatible))
-			return &cd321x_inherited_boards[i];
-	return NULL;
-}
 
 static int __cd321x_reset_inherited_connection(struct tps6598x *tps, const u8 key[4],
 						u32 *status)
@@ -3686,7 +3690,6 @@ relock:
 
 static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 {
-	const struct cd321x_inherited_board *board;
 	bool best_effort = true;
 	u8 key[4];
 	int ret;
@@ -3697,13 +3700,11 @@ static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 	    !TPS_STATUS_TO_TYPEC_DATAROLE(*status))
 		return 0;
 	if (tipd_replug_key(tps, key)) {
-		board = cd321x_inherited_board();
-		if (!board) {
+		if (cd321x_board_key(key)) {
 			dev_warn(tps->dev,
 				 "inherited connection not reinitialized: no apple,debug-lock-key\n");
 			return 0;
 		}
-		memcpy(key, board->key, sizeof(key));
 		best_effort = false;
 	}
 
@@ -3881,28 +3882,6 @@ EXPORT_SYMBOL_GPL(tipd_port_replug);
 #define CD321X_ATTACH_STATE_KEPT	BIT(2)
 #define CD321X_ATTACH_STATE_DONE	BIT(3)
 #define CD321X_KEPT_ATTACH_REPLUG_S	5
-
-/*
- * A CD321x takes the board number reversed as its LOCK key, as the J716c's does ("617J" in
- * cd321x_inherited_boards). It comes from the machine's compatible: "apple,j414c" gives "414J".
- */
-static int cd321x_board_key(u8 key[4])
-{
-	struct device_node *root = of_find_node_by_path("/");
-	const char *s;
-	int ret = -EOPNOTSUPP;
-
-	if (root && !of_property_read_string(root, "compatible", &s) &&
-	    !strncmp(s, "apple,j", 7) && isdigit(s[7]) && isdigit(s[8]) && isdigit(s[9])) {
-		key[0] = s[9];
-		key[1] = s[8];
-		key[2] = s[7];
-		key[3] = 'J';
-		ret = 0;
-	}
-	of_node_put(root);
-	return ret;
-}
 
 /*
  * A partner attached while the OS ran, then a reboot: the controller keeps that attach (bits 2
