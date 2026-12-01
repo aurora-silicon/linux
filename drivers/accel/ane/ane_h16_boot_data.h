@@ -551,7 +551,7 @@ static const struct ane_h16_profile ane_t8132_profiles_26b123[] __maybe_unused =
 	},
 };
 
-/* 27.2 (26B123) preload on T6041 (J616c): 26A428 DATA layout and zeroed range. */
+/* 27.2 (26B123) preload on one T6041 J616C: 26A428 DATA layout and zeroed range. */
 static const struct ane_h16_preload_rule ane_h16_preload_26b123 = {
 	.cells = ane_h16_patchbay_26a428,
 	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
@@ -565,6 +565,23 @@ static const struct ane_h16_preload_rule ane_h16_preload_26b123 = {
 	},
 };
 
+/*
+ * The same 27.2 (26B123) layout as iBoot leaves it on a J616C with 32 GPU
+ * cores: the 26A428 patch cells and zeroed range, with this machine's digest.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616c_32 = {
+	.cells = ane_h16_patchbay_26a428,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0x91, 0x89, 0xfa, 0xc9, 0xbf, 0xf3, 0x4a, 0x68,
+		0xab, 0x19, 0x39, 0xe8, 0x8e, 0x24, 0x4e, 0x25,
+		0x84, 0xbf, 0xf8, 0xd4, 0xee, 0x0f, 0xac, 0xec,
+		0xff, 0xbc, 0xdd, 0xb0, 0xe3, 0xb7, 0x11, 0x82,
+	},
+};
+
 /* Every supported H16 firmware build, matched against the live preload. */
 static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
@@ -575,6 +592,12 @@ static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
 		.identity = "H16 27.2 26B123",
 		.preload = &ane_h16_preload_26b123,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
+	},
+	{
+		.identity = "H16 27.2 26B123 J616C 32-core",
+		.preload = &ane_h16_preload_26b123_j616c_32,
 		.build = &ane_h16_build_26a428,
 		.require_dart_unlocked = true,
 	},
