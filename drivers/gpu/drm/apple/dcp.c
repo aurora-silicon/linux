@@ -10414,6 +10414,15 @@ static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 	}
 }
 
+static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp)
+{
+	if (!dcp || !dcp->ext_idle_initialized)
+		return false;
+	guard(mutex)(&dcp->ext_idle_lock);
+	return dcp->ext_idle_state == DCP_EXT_IDLE_FAILED &&
+	       dcp->ext_idle_domains_off;
+}
+
 static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 {
 	int ret;
@@ -10421,6 +10430,15 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	ret = dcp_ext_idle_suspend(dcp);
 	if (ret)
 		return ret;
+
+	if (dcp_ext_idle_failed_dark(dcp)) {
+		dcp_s2r_hdmi_irq_disable(dcp);
+		dcp_s2r_stop_failed_start(dcp);
+		dcp->s2r_stopped = true;
+		dcp_pmc_forget(dcp);
+		device_set_wakeup_path(dcp->dev);
+		return 0;
+	}
 
 	if (READ_ONCE(dcp->s2r_fw_down)) {
 		dcp_s2r_hdmi_irq_disable(dcp);
@@ -11143,6 +11161,11 @@ static int dcp_s2r_restart(struct apple_dcp *dcp, bool real)
 {
 	int ret = -EAGAIN;
 
+	if (dcp_ext_idle_failed_dark(dcp)) {
+		dcp_s2r_put_darts(dcp);
+		return 0;
+	}
+
 	/*
 	 * After a refused sleep the firmware has idled with its power kept, and an idled firmware
 	 * doesn't wake again: the internal DCP comes back as DPMS on brings it, from a power
@@ -11196,6 +11219,8 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 	/* A real sleep took the domains' power. */
 	if (real)
 		dcp->s2r_domains_up = false;
+	if (dcp_ext_idle_failed_dark(dcp))
+		return 0;
 	/* A dark wake sleeps again with the panel never lit, as if DPMS had turned it off. */
 	if (pm_dark_wake() && dcp_s2r_capable(dcp) && !dcp->dpms_powered_off) {
 		dcp->dpms_powered_off = true;
@@ -11355,6 +11380,8 @@ static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 	guard(mutex)(&dcp->ext_idle_lock);
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
 		return dcp_ext_idle_wake_locked(dcp);
+	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED && dcp->ext_idle_domains_off)
+		return 0;
 	if (dcp->ext_idle_domains_off)
 		return dcp->ext_idle_err ?: -EIO;
 	return 0;
@@ -11716,7 +11743,8 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * brought back. The processor stays as it is until a reboot.
 	 */
 	if (action == PM_SUSPEND_PREPARE && dcp_j714s_ext(dcp->dev) &&
-	    !pm_suspend_default_s2idle() && READ_ONCE(dcp->crashed)) {
+	    !pm_suspend_default_s2idle() && READ_ONCE(dcp->crashed) &&
+	    !dcp_ext_idle_failed_dark(dcp)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}

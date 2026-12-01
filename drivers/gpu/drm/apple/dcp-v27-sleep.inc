@@ -126,6 +126,8 @@ struct dcp_v27_sleep {
 	bool display_early;	/* the display DART's lease taken and stopped at the prepare */
 	/* External: the wake's two calls are owed; the pipe state the driver tracked before. */
 	bool ext_wake, ext_pipe;
+	/* External: already stopped and powered off from failed runtime idle wake. */
+	bool ext_failed_dark;
 	/* External: a dark wake skipped the wake's replug; the next resume, or the sleep's end, owes it. */
 	bool ext_dark_owed;
 	/* External: the queue of the calls that follow an interface's opening. */
@@ -687,6 +689,8 @@ static unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, bool allow_cycle, 
 {
 	int err = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_round, dcp, allow_cycle, err_out);
+
 	/*
 	 * macOS also stops the processor between the stages: sessions closed, AP and IOP idle,
 	 * RUN off and its DART's streams 23 and 24 off; then the streams and RUN on again and the
@@ -719,6 +723,13 @@ static unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, bool allow_cycle, 
 	return dcp->sleep_v27->closed;
 }
 
+static bool dcp_v27_rtkit_live(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_rtkit_live, dcp);
+
+	return dcp->rtk && apple_rtkit_v27_live(dcp->rtk);
+}
+
 static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 {
 	struct apple_dcp *dcp = s->dcp;
@@ -735,6 +746,8 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 	 * macOS's dark wake: a full wake restarts the processor once, after the first A500.
 	 */
 	a500 = iomfb_v27_sleep_rpc(dcp, true, true);
+	if (!allow_cycle && a500)
+		return a500;
 	round[0] = dcp_v27_ext_round(dcp, allow_cycle, &round_err[0]);
 	if (s->cycle_failed)
 		return round_err[0] ?: -EIO;
@@ -746,7 +759,7 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 	ret = iomfb_v27_sleep_rpc(dcp, false, true);
 	if (!ret && v27_a115)
 		a115 = iomfb_v27_sleep_a115(dcp, true);
-	if (!ret && v27_ext_a500_again) {
+	if (!ret && (allow_cycle || (!a489 && !a115)) && v27_ext_a500_again) {
 		again = iomfb_v27_sleep_rpc(dcp, true, true);
 		round[1] = dcp_v27_ext_round(dcp, allow_cycle, &round_err[1]);
 		if (s->cycle_failed)
@@ -765,13 +778,17 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 	if (!allow_cycle) {
 		if (!ret && a500)
 			ret = a500;
+		if (!ret && a489)
+			ret = a489;
+		if (!ret && a115)
+			ret = a115;
 		if (!ret && again)
 			ret = again;
 		if (!ret && (round_err[0] || round_err[1]))
 			ret = round_err[0] ?: round_err[1];
 		if (!ret && (round[0] || round[1]))
 			ret = -EIO;
-		if (!ret && !apple_rtkit_v27_live(dcp->rtk))
+		if (!ret && !dcp_v27_rtkit_live(dcp))
 			ret = -EUCLEAN;
 	}
 	return ret;
@@ -1397,6 +1414,10 @@ static int dcp_v27_late_arm(void *data)
 		dev_info(dcp->dev, "V27 arm: phase %d\n", s->phase);
 		return -EBUSY;
 	}
+	if (s->ext_failed_dark) {
+		s->phase = V27_ARMED;
+		return 0;
+	}
 	ret = apple_sleep_display_v27_power_ready(dcp->dev);
 	if (ret) {
 		dev_info(dcp->dev, "V27 arm: power ready %d\n", ret);
@@ -1463,6 +1484,9 @@ static int dcp_v27_late_check(void *data, bool committed)
 	struct apple_dcp *dcp = s->dcp;
 	int ret;
 
+	if (s->ext_failed_dark)
+		return s->phase == V27_ARMED ? 0 : -EBUSY;
+
 	if (s->phase != V27_ARMED || !s->power_off ||
 	    s->closed != GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0) ||
 	    !READ_ONCE(dcp->sleep_v27_closed) || READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
@@ -1484,6 +1508,11 @@ static int dcp_v27_late_stop(void *data)
 	struct apple_dcp *dcp = s->dcp;
 	u32 status;
 	int ret;
+
+	if (s->ext_failed_dark) {
+		s->phase = V27_STOPPED;
+		return 0;
+	}
 
 	ret = apple_rtkit_v27_idle_atomic(s->rx);
 	if (ret)
@@ -1513,6 +1542,11 @@ static int dcp_v27_late_disarm(void *data, bool stopped)
 
 	if (s->phase == V27_FAILED || (stopped && s->phase != V27_STOPPED))
 		return dcp_v27_fail(s, -EUCLEAN);
+	if (s->ext_failed_dark) {
+		if (!stopped)
+			s->phase = V27_PREPARED;
+		return 0;
+	}
 	ret = apple_sleep_display_v27_power_ready(s->dcp->dev);
 	if (!ret)
 		ret = apple_dart_v27_finish(s->firmware, stopped);
@@ -1541,6 +1575,14 @@ static const struct apple_sleep_v27_ops dcp_v27_late_ops = {
 	.arm = dcp_v27_late_arm, .check = dcp_v27_late_check,
 	.stop = dcp_v27_late_stop, .disarm = dcp_v27_late_disarm,
 };
+
+static int dcp_v27_sleep_register(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_sleep_register, dcp, s);
+
+	return apple_sleep_v27_register(dcp->dev, &dcp_v27_late_ops, s,
+					THIS_MODULE, dcp_v27_external(dcp));
+}
 
 /*
  * A merged mode's peer reservation at the sleep. A pair that is stopped (its
@@ -1594,6 +1636,42 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		return ret;
 
 	dcp_v27_sleep_invalidate(dcp);
+	/* Nothing is released for a sleep an earlier failure refuses anyway. */
+	if (dcp->sleep_v27 && dcp->sleep_v27->phase != V27_LIVE)
+		return -EUCLEAN;
+	if (dcp_v27_external(dcp) && dcp_ext_idle_failed_dark(dcp)) {
+		if (!dcp->sleep_v27) {
+			dcp->sleep_v27 = devm_kzalloc(dcp->dev, sizeof(*s), GFP_KERNEL);
+			if (!dcp->sleep_v27)
+				return -ENOMEM;
+		}
+		s = dcp->sleep_v27;
+		s->dcp = dcp;
+		s->steps_len = 0;
+		s->steps[0] = 0;
+		s->steps_start = ktime_get();
+		if (s->ext_watch_ready)
+			cancel_delayed_work_sync(&s->ext_watch);
+		s->ext_wake = false;
+		s->ext_torn = false;
+		s->ext_dark_owed = false;
+		s->power_off = false;
+		s->soft_off = false;
+		s->closed = 0;
+		s->ext_failed_dark = true;
+		s->attempt++;
+		ret = dcp_v27_sleep_register(dcp, s);
+		if (ret) {
+			s->ext_failed_dark = false;
+			return ret;
+		}
+		s->registered = true;
+		s->phase = V27_PREPARED;
+		apple_sleep_v27_prepared(dcp->dev, true);
+		apple_sleep_display_quiesced(dcp->dev, true);
+		dcp_v27_step(s, "dark", 0);
+		return 0;
+	}
 	/* Refused before anything changes: the sleep RPCs' arguments come from the DT. */
 	if (!iomfb_v27_sleep_described(dcp)) {
 		dev_warn(dcp->dev, "V27 sleep: no sleep RPC arguments in the DT\n");
@@ -1606,9 +1684,6 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	 */
 	if (dcp->crtc && !dcp->crtc->base.dev->mode_config.suspend_state)
 		return dcp_v27_refuse(dcp, "no saved mode-config state");
-	/* Nothing is released for a sleep an earlier failure refuses anyway. */
-	if (dcp->sleep_v27 && dcp->sleep_v27->phase != V27_LIVE)
-		return -EUCLEAN;
 	/* A pair that still runs refuses; a stopped one's reservation goes. */
 	if (!dcp_v27_peer_released(dcp))
 		return dcp_v27_refuse(dcp, "its pair still runs");
@@ -1619,6 +1694,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			return -ENOMEM;
 	}
 	s = dcp->sleep_v27;
+	s->ext_failed_dark = false;
 	s->dcp = dcp;
 	s->steps_len = 0;
 	s->steps[0] = 0;
@@ -1681,7 +1757,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	s->ext_pipe = READ_ONCE(dcp->pipe_enabled_h17p);
 	s->ext_torn |= READ_ONCE(dcp->sleep_v27_torn);
 	s->attempt++;
-	ret = apple_sleep_v27_register(dcp->dev, &dcp_v27_late_ops, s, THIS_MODULE, dcp_v27_external(dcp));
+	ret = dcp_v27_sleep_register(dcp, s);
 	if (ret)
 		return ret;
 	s->registered = true;
@@ -1848,6 +1924,13 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	int ret;
 
+	if (s && s->ext_failed_dark) {
+		s->ext_failed_dark = false;
+		s->phase = V27_LIVE;
+		dcp_v27_sleep_invalidate(dcp);
+		return 0;
+	}
+
 	if (!s || s->phase == V27_FAILED) {
 		dev_err(dcp->dev, "no restart after the sleep: an earlier step failed: %d (recovery %d)\n",
 			s ? s->stop_error : 0, s ? s->recovery_error : 0);
@@ -1893,8 +1976,11 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 
 static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 {
+	bool failed_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_failed_dark;
 	int ret = dcp_v27_sleep_restart(dcp);
 
+	if (failed_dark)
+		return ret;
 	/* Also when the restart failed: the port can go to another pipeline. */
 	dcp_v27_ext_replug(dcp, !ret);
 	if (!ret && dcp_ext_idle_capable(dcp))

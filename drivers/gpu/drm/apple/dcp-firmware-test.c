@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to exercise probe's firmware admission without hardware. */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static void dcp_firmware_13_5_compat(struct kunit *test)
@@ -447,6 +448,314 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_audio_dma_get(&dev), -ENODEV);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+struct dcp_test_v27_wake_ctx {
+	struct apple_dcp dcp;
+	struct dcp_v27_sleep sleep;
+	int a500_ret;
+	int again_ret;
+	int a489_ret;
+	int a484_ret;
+	int a115_ret;
+	unsigned int a500_calls;
+	unsigned int round_calls;
+	unsigned int a489_calls;
+	unsigned int a484_calls;
+	unsigned int a115_calls;
+};
+
+static unsigned long dcp_test_v27_ext_round_stub(struct apple_dcp *dcp,
+						 bool allow_cycle, int *err_out)
+{
+	struct dcp_test_v27_wake_ctx *ctx =
+		container_of(dcp, struct dcp_test_v27_wake_ctx, dcp);
+
+	ctx->round_calls++;
+	if (err_out)
+		*err_out = 0;
+	return 0;
+}
+
+static int dcp_test_iomfb_sleep_rpc_stub(struct apple_dcp *dcp, bool a500, bool on)
+{
+	struct dcp_test_v27_wake_ctx *ctx =
+		container_of(dcp, struct dcp_test_v27_wake_ctx, dcp);
+
+	if (a500)
+		return ctx->a500_calls++ ? ctx->again_ret : ctx->a500_ret;
+	ctx->a484_calls++;
+	return ctx->a484_ret;
+}
+
+static int dcp_test_iomfb_sleep_call_stub(struct apple_dcp *dcp, const char *tag,
+					  const void *in, u32 in_len, u32 out_len)
+{
+	struct dcp_test_v27_wake_ctx *ctx =
+		container_of(dcp, struct dcp_test_v27_wake_ctx, dcp);
+
+	ctx->a489_calls++;
+	return ctx->a489_ret;
+}
+
+static int dcp_test_iomfb_sleep_a115_stub(struct apple_dcp *dcp, bool awake)
+{
+	struct dcp_test_v27_wake_ctx *ctx =
+		container_of(dcp, struct dcp_test_v27_wake_ctx, dcp);
+
+	ctx->a115_calls++;
+	return ctx->a115_ret;
+}
+
+static bool dcp_test_v27_rtkit_live_stub(struct apple_dcp *dcp)
+{
+	return true;
+}
+
+static unsigned int dcp_test_v27_sleep_register_calls;
+
+static int dcp_test_v27_sleep_register_stub(struct apple_dcp *dcp,
+					    struct dcp_v27_sleep *s)
+{
+	dcp_test_v27_sleep_register_calls++;
+	return 0;
+}
+
+static void dcp_test_clear_of_node(void *data)
+{
+	struct device *dev = data;
+
+	dev->of_node = NULL;
+}
+
+static void dcp_test_restore_ext_a500_again(void *data)
+{
+	v27_ext_a500_again = *(bool *)data;
+}
+
+static void dcp_test_reset_wake_ctx(struct dcp_test_v27_wake_ctx *ctx)
+{
+	ctx->a500_ret = 0;
+	ctx->again_ret = 0;
+	ctx->a489_ret = 0;
+	ctx->a484_ret = 0;
+	ctx->a115_ret = 0;
+	ctx->a500_calls = 0;
+	ctx->round_calls = 0;
+	ctx->a489_calls = 0;
+	ctx->a484_calls = 0;
+	ctx->a115_calls = 0;
+}
+#endif
+
+/*
+ * Strict idle wake must bail early if the initial A500 RPC fails, propagate
+ * A489/A115 transport errors without issuing a trailing A500 round, and not
+ * swallow A484 -EREMOTEIO replies.
+ */
+static void dcp_v27_ext_wake_transport_errors(struct kunit *test)
+{
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	struct device dev = { .init_name = "dcp-v27-wake-test" };
+	struct dcp_test_v27_wake_ctx *ctx;
+	bool *saved_again;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	saved_again = kunit_kzalloc(test, sizeof(*saved_again), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved_again);
+
+	*saved_again = v27_ext_a500_again;
+	v27_ext_a500_again = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_restore_ext_a500_again,
+						  saved_again),
+			0);
+
+	ctx->dcp.dev = &dev;
+	ctx->sleep.dcp = &ctx->dcp;
+	kunit_activate_static_stub(test, dcp_v27_ext_round, dcp_test_v27_ext_round_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_rpc, dcp_test_iomfb_sleep_rpc_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_call, dcp_test_iomfb_sleep_call_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_a115, dcp_test_iomfb_sleep_a115_stub);
+	kunit_activate_static_stub(test, dcp_v27_rtkit_live, dcp_test_v27_rtkit_live_stub);
+
+	/* Full success issues the trailing A500 round when v27_ext_a500_again is set. */
+	dcp_test_reset_wake_ctx(ctx);
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->round_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 1U);
+
+	/* Early bail if the opening A500 RPC fails. */
+	dcp_test_reset_wake_ctx(ctx);
+	ctx->a500_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->round_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 0U);
+
+	/* A489 failure propagates and skips the trailing A500 round. */
+	dcp_test_reset_wake_ctx(ctx);
+	ctx->a489_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 1U);
+
+	/* A115 failure propagates and skips the trailing A500 round. */
+	dcp_test_reset_wake_ctx(ctx);
+	ctx->a115_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 1U);
+
+	/* Strict idle wake does not ignore -EREMOTEIO from A484. */
+	dcp_test_reset_wake_ctx(ctx);
+	ctx->a484_ret = -EREMOTEIO;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+#else
+	kunit_skip(test, "CONFIG_APPLE_SOC_SLEEP disabled");
+#endif
+}
+
+/*
+ * A failed idle wake whose domains and DARTs are already powered off must not
+ * permanently veto subsequent system suspend attempts, and resume across both
+ * s2r_ext and v27 sleep paths must keep the failed DCP dark without powering it
+ * back on.
+ */
+static void dcp_ext_idle_failed_suspend(struct kunit *test)
+{
+	struct device dev = { .init_name = "dcp-ext-idle-suspend-test" };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp),
+			0);
+
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), 0);
+
+	/* s2r_ext suspend/resume keeps the failed DCP dark with domains off. */
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp->hw.s2r_untested = false;
+	dcp->rtk = (void *)1;
+	dcp->crashed = true;
+	dcp->s2r_fw_down = true;
+	dcp->s2r_domains_up = false;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_resume(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_stopped);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_restart(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_restart(dcp, false), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_domains_off);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->ext_idle_err = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), -EIO);
+
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	{
+		static const char compat[] = "apple,t6050-dcpext";
+		struct property props[] = {
+			{ .name = "compatible", .length = sizeof(compat),
+			  .value = (void *)compat },
+		};
+		struct device_node node = {
+			.name = "dcpext",
+			.full_name = "dcpext",
+			.properties = props,
+		};
+		struct device *v27_dev = kunit_device_register(test, "dcp-v27-idle-suspend-test");
+		struct apple_dcp *v27_dcp = kunit_kzalloc(test, sizeof(*v27_dcp), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, v27_dev);
+		KUNIT_ASSERT_NOT_NULL(test, v27_dcp);
+		v27_dev->of_node = &node;
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, dcp_test_clear_of_node, v27_dev),
+				0);
+
+		v27_dcp->dev = v27_dev;
+		mutex_init(&v27_dcp->ext_idle_lock);
+		INIT_DELAYED_WORK(&v27_dcp->ext_idle_wq, dcp_ext_idle_off_work);
+		v27_dcp->ext_idle_initialized = true;
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup,
+							  v27_dcp),
+				0);
+		v27_dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+		v27_dcp->ext_idle_domains_off = true;
+		v27_dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+		v27_dcp->ext_idle_err = -ETIMEDOUT;
+		v27_dcp->crashed = true;
+		v27_dcp->s2r_fw_down = true;
+
+		dcp_test_v27_sleep_register_calls = 0;
+		kunit_activate_static_stub(test, dcp_v27_sleep_register,
+					   dcp_test_v27_sleep_register_stub);
+
+		/* Committed v27 deep sleep skips refuse/RPCs and resumes dark. */
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_test_v27_sleep_register_calls, 1U);
+		KUNIT_ASSERT_NOT_NULL(test, v27_dcp->sleep_v27);
+		KUNIT_EXPECT_TRUE(test, dcp_v27_sleep_active(v27_dcp));
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_PREPARED);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->sleep_v27->ext_failed_dark);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_ARMED);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_check(v27_dcp->sleep_v27, true), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_STOPPED);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, true), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_LIVE);
+		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_domains_off);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->crashed);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->s2r_fw_down);
+
+		/* Refused v27 deep sleep before stop also resumes cleanly dark. */
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, false), 0);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_PREPARED);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
+		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_domains_off);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->crashed);
+	}
+#endif
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
@@ -455,6 +764,8 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
+	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
+	KUNIT_CASE(dcp_ext_idle_failed_suspend),
 	{}
 };
 
