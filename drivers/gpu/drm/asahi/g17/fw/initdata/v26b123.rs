@@ -406,6 +406,26 @@ impl HardwareData {
     }
 }
 
+/// What the 26B123 graph needs of a SoC beyond its 25G83 values
+/// ([`super::v25g83::Chip::v26b123`]).
+pub(crate) struct Chip {
+    /// GPU clusters [`Self::aon_sensors`] names a sensor for; the GPU must report as many.
+    pub(crate) clusters: u32,
+    /// The AON temperature-source rows: one per GPU cluster, then the SoC's.
+    pub(crate) aon_sensors: &'static [AonSensor],
+    /// Relative-performance calibration words measured on native boots, and the enabled core
+    /// count they belong to; other core counts keep the integer ladders of the SoC's
+    /// performance configuration.
+    pub(crate) relative: Option<RelativeCalibration>,
+}
+
+/// Relative-performance calibration words of one enabled core count ([`HardwareArgs`]).
+pub(crate) struct RelativeCalibration {
+    pub(crate) cores: u32,
+    pub(crate) a: [u32; 11],
+    pub(crate) b: [u32; 11],
+}
+
 pub(crate) struct AonSensor {
     pub(crate) key: [u8; 4],
     pub(crate) selector: u32,

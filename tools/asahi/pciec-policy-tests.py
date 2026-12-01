@@ -1281,6 +1281,7 @@ struct apple_cio_hw {
     bool psd_power_cycle;
     bool stop_at_reboot;
     bool sleep_router_on_stop;
+    bool sleep_displays_first;
     const struct apple_dpin_policy *dp;
 };
 struct notifier_block { int (*notifier_call)(void); int priority; };
@@ -1362,29 +1363,36 @@ int main(void)
     assert(t8122->phy_shared_with_dwc3 && t8103->phy_shared_with_dwc3);
     assert(t8103->psd_power_cycle && t8103->stop_at_reboot && t8103->sleep_router_on_stop);
     assert(t8122->dp == &apple_dpin_m1 && t8103->dp == &apple_dpin_m1);
+    assert(!t8122->sleep_displays_first && !t8103->sleep_displays_first);
+    assert(t6020->sleep_removes_domains && t6020->restart_on_wake);
+    assert(t6020->phy_shared_with_dwc3 && t6020->stop_at_reboot && t6020->sleep_router_on_stop);
+    assert(t6020->sleep_displays_first && !t6020->psd_power_cycle);
+    assert(t6020->dp == &apple_dpin_m2);
 
     struct apple_cio acio_t8122 = { .hw = t8122 };
     struct apple_cio acio_t8103 = { .hw = t8103 };
     struct apple_cio acio_t6020 = { .hw = t6020 };
 
-    /* mem_sleep=deep + mem tears down T8103 and T8122 ACIO, leaves T6020 unchanged. */
+    /* mem_sleep=deep + mem tears down T8103, T8122 and T6020 ACIO. */
     default_s2idle = false;
     no_platform = false;
     assert(apple_cio_sleep_removes_domains(&acio_t8122));
     assert(apple_cio_sleep_removes_domains(&acio_t8103));
-    assert(!apple_cio_sleep_removes_domains(&acio_t6020));
+    assert(apple_cio_sleep_removes_domains(&acio_t6020));
 
     /* s2idle keeps the port up. */
     default_s2idle = true;
     no_platform = false;
     assert(!apple_cio_sleep_removes_domains(&acio_t8122));
     assert(!apple_cio_sleep_removes_domains(&acio_t8103));
+    assert(!apple_cio_sleep_removes_domains(&acio_t6020));
 
     /* freeze keeps the port up even when mem_sleep=deep is the default. */
     default_s2idle = false;
     no_platform = true;
     assert(!apple_cio_sleep_removes_domains(&acio_t8122));
     assert(!apple_cio_sleep_removes_domains(&acio_t8103));
+    assert(!apple_cio_sleep_removes_domains(&acio_t6020));
 
     /* Shared ATC PHY: ACIO PM notifier must run before DWC3's. */
     struct dwc3_apple dwc = { 0 };
@@ -1394,7 +1402,7 @@ int main(void)
         assert(!chain[i]->notifier_call());
     assert(pci_off && phy_off);
 
-    puts("PASS: T8103/T8122 ACIO deep-sleep teardown, freeze/s2idle preservation, and DWC3 PM order");
+    puts("PASS: T8103/T8122/T6020 ACIO deep-sleep teardown, freeze/s2idle preservation, and DWC3 PM order");
     return 0;
 }
 '''
@@ -1440,6 +1448,11 @@ def test_t8122_cio_sleep(out, acio):
             'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
             '\t.sleep_removes_domains = true,\n',
             'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'),
+        't6020-drop-sleep-removes-domains': (
+            'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'
+            '\t.sleep_removes_domains = true,\n',
+            'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'),
+        't6020-drop-displays-first': ('\t.sleep_displays_first = true,\n', ''),
         't8122-drop-phy-shared': (
             'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
             '\t.sleep_removes_domains = true,\n'
@@ -1473,9 +1486,12 @@ CIO_STOP_FIXTURE = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+typedef uint64_t u64;
 #define ENODEV 19
 #define EIO 5
+#define APPLE_DPIN_MAX 2
 #define READ_ONCE(x) (x)
 #define lockdep_assert_held(l) ((void)(l))
 #define scoped_guard(type, lock) if ((void)(lock), 1)
@@ -1486,6 +1502,13 @@ CIO_STOP_FIXTURE = r'''
 #define APPLE_CIO_LSTX_CTRL_LEVEL 1u
 struct device { int unused; };
 struct platform_device { struct device dev; };
+struct apple_dpin_ctx {
+    int lock, work, retry, poll, irq;
+    bool irq_enabled;
+    void *regs;
+    struct { bool alive; } state;
+    struct { u64 requested; } tokens;
+};
 struct apple_cio_hw { bool sleep_router_on_stop; bool lstx_after_boot; };
 struct apple_cio {
     const struct apple_cio_hw *hw;
@@ -1493,6 +1516,8 @@ struct apple_cio {
     struct device *dev;
     struct platform_device *nhi_pdev;
     unsigned int current_cable_info, target_cable_info;
+    unsigned int dpin_count;
+    struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart;
     void *rtk;
@@ -1505,6 +1530,11 @@ static int apple_cio_sleep_router_for_stop(struct apple_cio *acio) { (void)acio;
 static void apple_cio_reopen_pcie_tunnel(struct apple_cio *acio, bool pcie) { (void)acio; assert(pcie); reopens++; }
 static void of_platform_device_destroy(struct device *dev, void *data) { (void)dev; (void)data; destroyed++; }
 static void flush_workqueue(int wq) { (void)wq; }
+static void queue_work(int wq, int *w) { (void)wq; (void)w; }
+static void cancel_delayed_work_sync(int *w) { (void)w; }
+static void synchronize_irq(int irq) { (void)irq; }
+static void apple_dpin_request(struct apple_dpin_ctx *c, u64 gen, bool up) { (void)c; (void)gen; (void)up; }
+static void apple_dpin_irq_stop(struct apple_dpin_ctx *c) { (void)c; }
 static void of_platform_depopulate(struct device *dev) { (void)dev; depopulated++; }
 static int apple_rtkit_poweroff(void *rtk) { (void)rtk; poweroffs++; return 0; }
 static void apple_rtkit_mailbox_off(void *rtk) { (void)rtk; }
