@@ -1371,6 +1371,15 @@ static int t6041_sleep_enter(suspend_state_t state)
 		}
 	}
 	/*
+	 * The enclave must take the sleep request. With none registered (no SEP
+	 * bound, or its probe failed), the commit would run with the SEP still
+	 * awake, and the Mac hangs there instead of sleeping.
+	 */
+	if (!apple_sleep_enclave_registered()) {
+		dev_err(s->dev, "refused: no SEP has a sleep request ready\n");
+		return -EBUSY;
+	}
+	/*
 	 * Every parked CPU answers the hold while a refusal is still possible: at the commit
 	 * only a held CPU stops, and one left awake there keeps the engine waiting until the
 	 * watchdog resets the SoC.

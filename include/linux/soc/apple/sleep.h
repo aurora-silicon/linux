@@ -104,6 +104,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 void apple_sleep_set_commit_stops_coprocs(bool enable);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
+bool apple_sleep_enclave_registered(void);
 int apple_sleep_coprocs_stop_all(void);
 bool apple_sleep_coprocs_ans_stopped(void);
 
@@ -401,6 +402,11 @@ static inline int apple_sleep_coprocs_check_all(void)
 static inline int apple_sleep_enclave_stop_all(void)
 {
 	return 0;
+}
+
+static inline bool apple_sleep_enclave_registered(void)
+{
+	return false;
 }
 
 static inline int apple_sleep_coprocs_stop_all(void)
