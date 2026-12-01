@@ -9576,6 +9576,18 @@ static void dcp_drain_for_sleep(struct apple_dcp *dcp)
 	dev_warn(dcp->dev, "brightness change still pending at suspend\n");
 }
 
+/* An EDR step must not kick a present once the mailbox stops for sleep. The
+ * tick re-arms while a present with a surface is prepared (dcp_edr_prepare_v27),
+ * so every suspend path cancels it as its last step before the firmware goes
+ * down or the mailbox is held, and nothing between cancel and stop can arm it
+ * again.
+ */
+static void dcp_edr_tick_stop(struct apple_dcp *dcp)
+{
+	WRITE_ONCE(dcp->edr_ramping, false);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+}
+
 /*
  * DPMS off leaves the internal H17P pipe scanning out (see dcp_poweroff()),
  * and while it scans out the firmware publishes a property to the AP on every
@@ -9608,6 +9620,11 @@ static void dcp_hold_for_sleep(struct apple_dcp *dcp)
 		iomfb_pause_presentation(dcp, false);
 		return;
 	}
+	/*
+	 * Only after the settle: a tick in flight can queue a brightness
+	 * present that re-arms it, and nothing may kick once RX is held.
+	 */
+	dcp_edr_tick_stop(dcp);
 	apple_rtkit_hold_rx(dcp->rtk);
 	dcp->rx_held = true;
 }
@@ -10332,6 +10349,7 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	/* The display's link went above: its crossbar output follows, as on macOS. */
 	dcp_typec_route_park(dcp);
 
+	dcp_edr_tick_stop(dcp);
 	ret = dcp_s2r_500(dcp);
 	if (ret) {
 		dev_err(dcp->dev, "no reply to A500: %d\n", ret);
@@ -10415,6 +10433,7 @@ static int dcp_s2r_suspend(struct apple_dcp *dcp)
 		return -EBUSY;
 	}
 
+	dcp_edr_tick_stop(dcp);
 	/* Presentation stays paused if this fails: see dcp_s2r_quiesce(). */
 	was_off = dcp->s2r_refused_off;
 	ret = dcp_s2r_stop_firmware(dcp);
