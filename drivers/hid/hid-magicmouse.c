@@ -287,9 +287,10 @@ struct effect_job {
  *                  finger mark an MTP contact as a palm (apple,palm-tool-area).
  * @mtp_palm_area: The two tool areas of apple,palm-tool-area: hand-class palm
  *                 size, and the size wider than any finger.
- * @mtp_states: Whether the standard MTP records' touch states are trusted:
- *              only contacts on the surface are reported, each in the slot
- *              of its firmware path ID (apple,touch-states).
+ * @mtp_states: Whether the MTP records' touch states are trusted: only
+ *              contacts on the surface are reported, each in the slot of its
+ *              firmware path ID, and on the J700 with their touch and tool
+ *              areas (apple,touch-states).
  * @ntouches: Number of touches in most recent touch report.
  * @scroll_accel: Number of consecutive scroll motions.
  * @scroll_jiffies: Time of last scroll motion.
@@ -977,9 +978,22 @@ struct tp_mouse_report {
  *   32           30 * N  contact records, in the struct tp_finger layout
  *   32 + 30 * N  8       trailer, not decoded
  *
- * Only the position fields of a record are known to be meaningful; the
- * touch area fields are zero on some real contacts, and the controller has
- * no force sensor.
+ * The controller has no force sensor: the pressure field is always zero.
+ * The first word of a record holds the path ID and the touch state, as in
+ * the standard record (see magicmouse_mtp_state() below). Recorded on a J700
+ * in normal use, 6102 records of 29 contacts: every contact went through
+ * states 1, (2,) 3, 4..., (5, 6,) 7 and then 0 under one path ID; the touch
+ * and tool areas were nonzero in states 1 to 6 (touch major 19 to 244, 125
+ * and above while a finger rested on the pad) and zero in states 7 and 0,
+ * the "real contacts" with a zero touch area. The position moves as a finger
+ * lands and lifts, while its touch area is small: up to 12 mm in states 1 to
+ * 3, and 3.2 mm over the last three records of a finger that had stopped,
+ * still in state 4 with a touch major of 87, 74 and 23.
+ *
+ * Without apple,touch-states every record is reported as a touch, with its
+ * position only. With it, only records that make or keep touch are, with
+ * their touch and tool areas, so that user space can end a touch once the
+ * contact shrinks.
  */
 #define MAGICMOUSE_C1FE_REPORT_ID	0x75
 #define MAGICMOUSE_C1FE_HEADER_SIZE	32
@@ -1004,10 +1018,22 @@ static bool magicmouse_c1fe_report_valid(const u8 *data, int size)
 }
 
 static void report_c1fe_finger_data(struct input_dev *input, int slot,
-				    const struct input_mt_pos *pos)
+				    const struct input_mt_pos *pos,
+				    const struct tp_finger *sizes)
 {
 	input_mt_slot(input, slot);
 	input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
+	if (sizes) {
+		/* Scaled as in report_finger_data(). */
+		input_report_abs(input, ABS_MT_TOUCH_MAJOR,
+				 le16_to_int(sizes->touch_major) << 1);
+		input_report_abs(input, ABS_MT_TOUCH_MINOR,
+				 le16_to_int(sizes->touch_minor) << 1);
+		input_report_abs(input, ABS_MT_WIDTH_MAJOR,
+				 le16_to_int(sizes->tool_major) << 1);
+		input_report_abs(input, ABS_MT_WIDTH_MINOR,
+				 le16_to_int(sizes->tool_minor) << 1);
+	}
 	input_report_abs(input, ABS_MT_POSITION_X, pos->x);
 	input_report_abs(input, ABS_MT_POSITION_Y, pos->y);
 }
@@ -1470,7 +1496,9 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 	n = 0;
 	for (i = 0; i < tp_hdr->num_fingers; i++) {
 		f = (struct tp_finger *)(data + hdr_sz + i * touch_sz);
-		if (!msc->mtp_c1fe && !magicmouse_mtp_on_surface(msc, f))
+		/* A C1FE pad without touch states reports every record. */
+		if ((!msc->mtp_c1fe || msc->mtp_states) &&
+		    !magicmouse_mtp_on_surface(msc, f))
 			continue;
 
 		hid_dbg(hdev, "ev x:%04x y:%04x\n", le16_to_int(f->abs_x),
@@ -1503,7 +1531,8 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 				continue;
 		}
 		if (msc->mtp_c1fe) {
-			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i]);
+			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i],
+						msc->mtp_states ? f : NULL);
 		} else {
 			int tool = MT_TOOL_FINGER;
 
@@ -1903,10 +1932,17 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 		mt_flags |= INPUT_MT_TOTAL_FORCE;
 
 	/*
-	 * The C1FE report carries positions and the button only; advertise
-	 * nothing that user space would take for a touch size or a pressure.
+	 * The C1FE report carries no force, and its touch and tool areas are
+	 * only reported with the touch states (see report_c1fe_finger_data());
+	 * advertise nothing else that user space would take for a touch size
+	 * or a pressure.
 	 */
-	if (!msc->mtp_c1fe) {
+	if (msc->mtp_c1fe && msc->mtp_states) {
+		input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 2 * S16_MAX, 0, 0);
+		input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, 2 * S16_MAX, 0, 0);
+		input_set_abs_params(input, ABS_MT_WIDTH_MAJOR, 0, 2 * S16_MAX, 0, 0);
+		input_set_abs_params(input, ABS_MT_WIDTH_MINOR, 0, 2 * S16_MAX, 0, 0);
+	} else if (!msc->mtp_c1fe) {
 		/*
 		 * A palm's tool area on the T6041 and J616s trackpads exceeds
 		 * 5000 once scaled, so allow the full range of the record's
@@ -1998,10 +2034,12 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 		/* hid-input may have set these from the report descriptor. */
 		__clear_bit(ABS_MT_PRESSURE, input->absbit);
 		__clear_bit(ABS_PRESSURE, input->absbit);
-		__clear_bit(ABS_MT_TOUCH_MAJOR, input->absbit);
-		__clear_bit(ABS_MT_TOUCH_MINOR, input->absbit);
-		__clear_bit(ABS_MT_WIDTH_MAJOR, input->absbit);
-		__clear_bit(ABS_MT_WIDTH_MINOR, input->absbit);
+		if (!msc->mtp_states) {
+			__clear_bit(ABS_MT_TOUCH_MAJOR, input->absbit);
+			__clear_bit(ABS_MT_TOUCH_MINOR, input->absbit);
+			__clear_bit(ABS_MT_WIDTH_MAJOR, input->absbit);
+			__clear_bit(ABS_MT_WIDTH_MINOR, input->absbit);
+		}
 		__clear_bit(ABS_MT_ORIENTATION, input->absbit);
 		__clear_bit(ABS_TOOL_WIDTH, input->absbit);
 	}
@@ -3158,10 +3196,10 @@ static int magicmouse_probe(struct hid_device *hdev,
 				  of_machine_is_compatible("apple,j616s"));
 		/*
 		 * The record's touch state and path ID (decoded on a J815
-		 * against macOS) are a property of the trackpad's firmware.
+		 * against macOS) are a property of the trackpad's firmware;
+		 * the J700 records carry them too.
 		 */
-		msc->mtp_states = !msc->mtp_c1fe &&
-				  of_property_read_bool(np, "apple,touch-states");
+		msc->mtp_states = of_property_read_bool(np, "apple,touch-states");
 		of_node_put(np);
 
 		/*
