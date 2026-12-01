@@ -1408,10 +1408,12 @@ int main(void)
 '''
 
 
-def test_t8122_cio_sleep(out, acio):
+def test_shared_phy_cio_sleep(out, acio, soc):
     dwc = (ROOT / 'drivers/usb/dwc3/dwc3-apple.c').read_text()
+    hw_sym = f'apple_cio_{soc}_hw'
+    compat = f'apple,{soc}-usb4-acio'
     hw_defs = []
-    for sym in ('apple_cio_t8103_hw', 'apple_cio_t8122_hw', 'apple_cio_t6020_hw'):
+    for sym in ('apple_cio_t8103_hw', hw_sym, 'apple_cio_t6020_hw'):
         m = re.search(r'^static const struct apple_cio_hw ' + sym +
                       r' = \{.*?\n\};', acio, re.M | re.S)
         assert m, sym
@@ -1424,10 +1426,9 @@ def test_t8122_cio_sleep(out, acio):
         r'\.compatible\s*=\s*"([^"]+)"\s*,\s*\.data\s*=\s*(&apple_cio_\w+_hw)',
         match_block.group())
     match_lines = [f'    {{ "{c}", {d} }},' for c, d in entries
-                   if c in ('apple,t8122-usb4-acio', 'apple,t6020-usb4-acio',
-                            'apple,t8103-usb4-acio')]
+                   if c in (compat, 'apple,t6020-usb4-acio', 'apple,t8103-usb4-acio')]
     assert len(match_lines) == 3, match_lines
-    code = T8122_SLEEP_FIXTURE
+    code = T8122_SLEEP_FIXTURE.replace('t8122', soc).replace('T8122', soc.upper())
     code = code.replace('/* PRODUCTION_HW */', '\n'.join(hw_defs))
     code = code.replace('/* MATCH_ENTRIES */', '\n'.join(match_lines))
     code = code.replace('/* PRODUCTION_FN */',
@@ -1439,30 +1440,32 @@ def test_t8122_cio_sleep(out, acio):
         dwc, 'appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;',
         'ret = register_pm_notifier(&appledwc->pm_nb);'))
     muts = {
-        't8122-drop-match': ('    { "apple,t8122-usb4-acio", &apple_cio_t8122_hw },', ''),
-        't8103-drop-sleep-removes-domains': (
-            'static const struct apple_cio_hw apple_cio_t8103_hw = {\n'
+        f'{soc}-drop-match': (f'    {{ "{compat}", &{hw_sym} }},', ''),
+        f'{soc}-drop-sleep-removes-domains': (
+            f'static const struct apple_cio_hw {hw_sym} = {{\n'
             '\t.sleep_removes_domains = true,\n',
-            'static const struct apple_cio_hw apple_cio_t8103_hw = {\n'),
-        't8122-drop-sleep-removes-domains': (
-            'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
-            '\t.sleep_removes_domains = true,\n',
-            'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'),
+            f'static const struct apple_cio_hw {hw_sym} = {{\n'),
         't6020-drop-sleep-removes-domains': (
             'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'
             '\t.sleep_removes_domains = true,\n',
             'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'),
         't6020-drop-displays-first': ('\t.sleep_displays_first = true,\n', ''),
-        't8122-drop-phy-shared': (
-            'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
+        f'{soc}-drop-phy-shared': (
+            f'static const struct apple_cio_hw {hw_sym} = {{\n'
             '\t.sleep_removes_domains = true,\n'
             '\t.restart_on_wake = true,\n'
             '\t.phy_shared_with_dwc3 = true,\n',
-            'static const struct apple_cio_hw apple_cio_t8122_hw = {\n'
+            f'static const struct apple_cio_hw {hw_sym} = {{\n'
             '\t.sleep_removes_domains = true,\n'
             '\t.restart_on_wake = true,\n'),
     }
-    cases = {'t8122-cio-sleep': code}
+    if soc == 't8122':
+        muts['t8103-drop-sleep-removes-domains'] = (
+            'static const struct apple_cio_hw apple_cio_t8103_hw = {\n'
+            '\t.sleep_removes_domains = true,\n',
+            'static const struct apple_cio_hw apple_cio_t8103_hw = {\n')
+    base_name = f'{soc}-cio-sleep'
+    cases = {base_name: code}
     for name, (old, new) in muts.items():
         assert code.count(old) == 1, name
         cases[name] = code.replace(old, new)
@@ -1473,7 +1476,7 @@ def test_t8122_cio_sleep(out, acio):
                         str(source), '-o', str(binary)], check=True)
         run = subprocess.run([str(binary)], capture_output=True, text=True)
         (out / (name + '.log')).write_text(run.stdout + run.stderr)
-        if name == 't8122-cio-sleep':
+        if name == base_name:
             assert run.returncode == 0, run.stderr
             print(run.stdout, end='')
         else:
@@ -1841,7 +1844,8 @@ def main():
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
         test_pm_order(out, acio)
-        test_t8122_cio_sleep(out, acio)
+        test_shared_phy_cio_sleep(out, acio, 't8122')
+        test_shared_phy_cio_sleep(out, acio, 't8112')
         test_cio_stop(out, acio)
         cases = {
             'production': code,
