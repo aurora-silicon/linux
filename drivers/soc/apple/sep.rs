@@ -868,6 +868,10 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    #[pin]
+    hibe_rx: Mutex<hibe::Exchange>,
+    #[pin]
+    hibe_wq: CondVar,
 
     // What discovery said about the endpoints the driver checks and sends
     // nothing to (see `sse`, `hibe`, `skdl`).
@@ -1301,6 +1305,8 @@ impl SepData {
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                hibe_rx <- new_mutex!(hibe::Exchange::new()),
+                hibe_wq <- new_condvar!("SepData::hibe_wq"),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
@@ -3528,6 +3534,7 @@ impl SepData {
         self.scrd_wq.notify_all();
         self.stac_wq.notify_all();
         self.pnon_wq.notify_all();
+        self.hibe_wq.notify_all();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
@@ -3566,6 +3573,7 @@ impl SepData {
             &self.ool_stac,
             &self.ool_hdcp,
             &self.ool_pnon,
+            &self.ool_hibe,
         ] {
             if let Some(buffers) = slot.lock().take() {
                 if buffers.registered {
