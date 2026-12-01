@@ -14,6 +14,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t8103-sleep",
+	"apple,t8112-sleep",
 	"apple,t8122-sleep",
 };
 
@@ -72,11 +73,15 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
+		    !strcmp(id->compatible, "apple,t8112-sleep") ||
 		    !strcmp(id->compatible, "apple,t8122-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
-			KUNIT_EXPECT_TRUE(test, soc->untested);
+			KUNIT_EXPECT_TRUE(test, soc->derived);
+			/* T8142 has run full deep sleeps and wakes; T8122 has not yet. */
+			KUNIT_EXPECT_EQ(test, (int)soc->untested,
+					!strcmp(id->compatible, "apple,t8122-sleep"));
 		}
 	}
 	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
@@ -107,8 +112,8 @@ static void apple_sleep_test_words(struct kunit *test)
 		for (i = 0; i < ARRAY_SIZE(named); i++)
 			if (named[i])
 				apple_sleep_test_in(test, c, "named", all, named[i]);
-		/* An untested SoC only reads its debug switch, outside the lists. */
-		if (!soc->untested)
+		/* A SoC with derived data only reads its debug switch, outside the lists. */
+		if (!soc->derived)
 			apple_sleep_test_in(test, c, "debug switch", aon, soc->ps_aon_debug_switch);
 		apple_sleep_test_list_in(test, c, "ps_macos_on", all, &soc->ps_macos_on);
 		apple_sleep_test_list_in(test, c, "ps_macos_off", all, &soc->ps_macos_off);
@@ -508,6 +513,83 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 	apple_sleep_wdt_unregister(&st->dev2);
 }
 
+struct apple_sleep_test_apcie_child {
+	int devfn;
+	int slot;
+};
+
+static void apple_sleep_test_apcie_children(struct kunit *test, struct apple_sleep *s,
+					    const struct apple_sleep_test_apcie_child *c,
+					    unsigned int n)
+{
+	static u32 fake_port[APCIE_SLEEP_PORTS_MAX], fake_phy[APCIE_SLEEP_PORTS_MAX];
+	unsigned int i;
+	int slot;
+
+	/* What apple_sleep_map_apcie() does per available child, with the blocks mapped. */
+	for (i = 0; i < n; i++) {
+		slot = apple_sleep_apcie_slot(s, c[i].devfn);
+		KUNIT_EXPECT_EQ_MSG(test, slot, c[i].slot, "child %u (devfn %d)", i, c[i].devfn);
+		if (slot >= 0)
+			apple_sleep_apcie_add_port(s, slot,
+					(void __iomem __force *)&fake_port[s->napcie_ports],
+					(void __iomem __force *)&fake_phy[s->napcie_ports], true);
+	}
+}
+
+/*
+ * Ports are keyed by the PCI slot, decoded as the PERST# lookup decodes it: two functions
+ * of one slot are one port, mapped and stopped once, and a second function never takes
+ * another port's entry.
+ */
+static void apple_sleep_test_apcie_slots(struct kunit *test)
+{
+	/* Radio in slot 0 with two functions, Ethernet in slot 2 (J773g-like). */
+	static const struct apple_sleep_test_apcie_child two_fn[] = {
+		{ PCI_DEVFN(0, 0), 0 },
+		{ PCI_DEVFN(0, 1), -EEXIST },
+		{ PCI_DEVFN(2, 0), 2 },
+	};
+	/* Extra functions come before the fourth port: the array still holds all four. */
+	static const struct apple_sleep_test_apcie_child full[] = {
+		{ PCI_DEVFN(0, 0), 0 },
+		{ PCI_DEVFN(0, 1), -EEXIST },
+		{ PCI_DEVFN(2, 0), 2 },
+		{ PCI_DEVFN(2, 3), -EEXIST },
+		{ -EINVAL, -EINVAL },
+		{ PCI_DEVFN(1, 0), 1 },
+		{ PCI_DEVFN(0, 2), -EEXIST },
+		{ PCI_DEVFN(3, 0), 3 },
+		{ PCI_DEVFN(3, 1), -EEXIST },
+		{ PCI_DEVFN(4, 0), -ENOSPC },
+	};
+	static const int full_order[] = { 0, 2, 1, 3 };
+	struct apple_sleep *s;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	apple_sleep_test_apcie_children(test, s, two_fn, ARRAY_SIZE(two_fn));
+	KUNIT_ASSERT_EQ(test, s->napcie_ports, 2u);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[0].idx, 0);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[1].idx, 2);
+	KUNIT_EXPECT_PTR_NE(test, s->apcie_ports[0].port, s->apcie_ports[1].port);
+	/* PERST# from the slot 2 node lands on that port only. */
+	apple_sleep_set_apcie_perst(s, PCI_SLOT(PCI_DEVFN(2, 0)), 17, true);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[0].perst, -1);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[1].perst, 17);
+	KUNIT_EXPECT_TRUE(test, s->apcie_ports[1].perst_low);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	apple_sleep_test_apcie_children(test, s, full, ARRAY_SIZE(full));
+	KUNIT_ASSERT_EQ(test, s->napcie_ports, (unsigned int)APCIE_SLEEP_PORTS_MAX);
+	for (i = 0; i < ARRAY_SIZE(full_order); i++) {
+		KUNIT_EXPECT_EQ(test, s->apcie_ports[i].idx, full_order[i]);
+		KUNIT_EXPECT_TRUE(test, s->apcie_ports[i].enabled);
+	}
+}
+
 static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 {
 	struct resource full = DEFINE_RES_MEM(T6040_WDT_PA, 0x4000);
@@ -539,6 +621,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	{}
 };
