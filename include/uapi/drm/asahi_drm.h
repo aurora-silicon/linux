@@ -626,9 +626,11 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
 
 /*
- * Before populating new user backing past the device's held-memory threshold,
- * the kernel attempts to reclaim idle GPU VM backing. An explicit allocation
- * limit still applies. Reclaim is best effort and may release no pages.
+ * DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM: before populating new user backing past
+ * the device's held-memory threshold, the kernel attempts to reclaim idle GPU
+ * VM backing. An explicit allocation limit still applies. Reclaim is best
+ * effort and may release no pages. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
 
