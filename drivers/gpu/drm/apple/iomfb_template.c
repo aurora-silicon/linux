@@ -2319,11 +2319,14 @@ static void dcp_present_failed(struct apple_dcp *dcp)
 static bool dcp_present_begin(struct apple_dcp *dcp, u32 swap_id)
 {
 #if DCP_FW_H17(DCP_FW_VER)
-	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G &&
-	    !dcp_present_begin_h17p(&dcp->present_state_h17p, swap_id)) {
-		dev_err(dcp->dev, "overlapping present %u\n", swap_id);
-		dcp->crashed = true;
-		return false;
+	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
+		if (!dcp_present_begin_h17p(&dcp->present_state_h17p, swap_id)) {
+			dev_err(dcp->dev, "overlapping present %u\n", swap_id);
+			dcp->crashed = true;
+			return false;
+		}
+		/* For whom it is (iomfb_end_unplugged_session_h17p()). */
+		WRITE_ONCE(dcp->present_fw_unplugs, dcp_typec_fw_unplugs(dcp));
 	}
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
 	WRITE_ONCE(dcp->desktop->present_id, swap_id);
@@ -2440,6 +2443,15 @@ static void dcp_swap_cleared(struct apple_dcp *dcp, void *data, void *cookie)
 			dcp_drm_crtc_vblank(dcp->crtc);
 		}
 	}
+#if DCP_FW_H17(DCP_FW_VER)
+	/*
+	 * A pipe its display's unplug powered off accepts the clear swap and
+	 * never completes it, and the IOMFB queue holds the power-off behind
+	 * it (iomfb_end_unplugged_session_h17p()): watch it as a present.
+	 */
+	else if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G)
+		dcp_swap_watchdog_arm(dcp);
+#endif
 	if (info) {
 		WRITE_ONCE(info->status, status);
 		complete(&info->done);
@@ -3265,6 +3277,8 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/* The firmware acted on a display change (dcp_typec_fw_display()). */
+	dcp_typec_fw_hotplug(dcp, !!(*connected));
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
 		complete_all(&dcp->typec_iomfb_hpd_ready);
 
