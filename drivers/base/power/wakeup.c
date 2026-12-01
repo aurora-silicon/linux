@@ -35,6 +35,9 @@ static DEFINE_RAW_SPINLOCK(wakeup_irq_lock);
 /* If greater than 0 and the system is suspending, terminate the suspend. */
 static atomic_t pm_abort_suspend __read_mostly;
 
+/* The suspend in progress can no longer be aborted, see pm_wakeup_hold(). */
+static bool pm_wakeup_held __read_mostly;
+
 /*
  * Combined counters of registered wakeup events and wakeup events in progress.
  * They need to be modified together atomically, so it's better to use one
@@ -873,6 +876,9 @@ bool pm_wakeup_pending(void)
 	unsigned long flags;
 	bool ret = false;
 
+	if (READ_ONCE(pm_wakeup_held))
+		return false;
+
 	raw_spin_lock_irqsave(&events_lock, flags);
 	if (events_check_enabled) {
 		unsigned int cnt, inpr;
@@ -902,6 +908,39 @@ EXPORT_SYMBOL_GPL(pm_system_wakeup);
 void pm_system_cancel_wakeup(void)
 {
 	atomic_dec_if_positive(&pm_abort_suspend);
+}
+
+/**
+ * pm_wakeup_hold - Keep wakeup events from aborting the transition in progress.
+ * @hold: Whether to hold them.
+ *
+ * For a platform whose suspend cannot be turned around from some point on.
+ * While held, pm_wakeup_pending() returns false, so neither the PM core nor the
+ * platform aborts the transition. The events are still registered, so the
+ * platform sees them once it lets go and can then make the wake a full one.
+ *
+ * Only for suspend-to-RAM and standby, from the platform's suspend callbacks
+ * (struct platform_suspend_ops, .prepare onwards): suspend-to-idle leaves
+ * s2idle_loop() only once pm_wakeup_pending() returns true, so a hold is
+ * refused there. The PM core lets go at the end of suspend_devices_and_enter(),
+ * after .end, should the platform not have done so.
+ *
+ * The flag is not under events_lock: the platform sets and clears it on the
+ * CPU that runs the transition, and it is read with READ_ONCE(). A check on
+ * another CPU that still reads it held just after the release returns false,
+ * as it would have while held; the event stays registered for the next check.
+ * After letting go, the platform calls pm_wakeup_pending() itself, on the same
+ * CPU, to see what came meanwhile.
+ *
+ * Context: Any context, interrupts disabled included.
+ */
+void pm_wakeup_hold(bool hold)
+{
+	if (hold && WARN_ON_ONCE(pm_suspend_target_state != PM_SUSPEND_MEM &&
+				 pm_suspend_target_state != PM_SUSPEND_STANDBY))
+		return;
+
+	WRITE_ONCE(pm_wakeup_held, hold);
 }
 
 void pm_wakeup_clear(unsigned int irq_number)

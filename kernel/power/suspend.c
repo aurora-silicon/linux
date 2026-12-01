@@ -574,6 +574,8 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Close:
 	platform_resume_end(state);
+	/* Wakeup events a platform held and did not let go of count again. */
+	pm_wakeup_hold(false);
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 
