@@ -259,6 +259,12 @@ static const struct apple_cio_hw apple_cio_t6030_hw = {
 	.mxwrap = true,
 	.lstx_explicit = true,
 	.strict_fw_ready = true,
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.sleep_displays_first = true,
 	.dp = &apple_dpin_m3,
 };
 
