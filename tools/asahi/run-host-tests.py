@@ -102,7 +102,12 @@ ASAHI_TESTS = {
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
-        + mutations('--mutate', ('restart-only-full-stop', 'late-asc-mark'), out()),
+        + mutations('--mutate', (
+            'reopen-on-partial-stop',
+            'late-asc-mark',
+            'restart-on-aborted-wake',
+            'skip-hold-raise-ps',
+        ), out()),
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],

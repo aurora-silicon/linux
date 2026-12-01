@@ -237,7 +237,9 @@ impl sched::JobImpl for Job {
             Sink::G14V27_2(runtime)=>runtime.submit(job.packet.clone()),
         };
         if let Err(e)=submitted {
-            pr_err!("M3 scheduler: submission failed {:?}\n",e);
+            if e != EAGAIN {
+                pr_err!("M3 scheduler: submission failed {:?}\n",e);
+            }
             // submit() failed before this packet could be published.
             job.packet.release_guard();job.packet.fail_packet(e);
         }

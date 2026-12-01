@@ -100,6 +100,9 @@ struct Inner {
     render_initialized: bool,
     /// Blocks new publication while a system sleep is preparing or active.
     asleep: bool,
+    /// Keeps submission closed after an aborted deep sleep stopped the firmware; cleared once
+    /// the next real deep sleep restarts the firmware.
+    sleep_held: bool,
     config: Config,
     uat: mmu::Uat,
     /// The firmware's view of the host window (the shared L2 the firmware walks), kept in step
@@ -1444,7 +1447,7 @@ impl Runtime {
             quarantined_packets:KVec::new(),quarantine_budget:crate::m3::m3_recovery::QuarantineBudget::new(crate::m3::m3_recovery::QUARANTINE_LIMIT),
             recovery_window_ns:0,recovery_window_count:0,recoveries:0,
             gpu_pending:false,active_power_last:None,active_power_samples:0,fault_captured:false,timing:[[0;7];2],render_batches:[0;crate::m3::m3_pass_layout::SLOTS],
-            geometry:[GeometryTiming::default();32],geometry_overflow:0,coalesced_packets:0,coalesced_render_stamps:0,mixed_batches:0,pass_cost:policy::PassCosts::default(),render_initialized:false,asleep:false,t8122_verdict:false,
+            geometry:[GeometryTiming::default();32],geometry_overflow:0,coalesced_packets:0,coalesced_render_stamps:0,mixed_batches:0,pass_cost:policy::PassCosts::default(),render_initialized:false,asleep:false,sleep_held:false,t8122_verdict:false,
             boot_step:crate::m3::t8122_start::BootStep::Publish })) })
     }
     pub(crate) fn drm(&self) -> driver::AsahiDevRef { self.inner.drm.clone() }
@@ -1484,6 +1487,7 @@ impl Runtime {
         let mut guard=shared.lock();
         let inner=&mut *Option::as_mut(&mut *guard).ok_or(ENODEV)?.inner;
         if !inner.state.healthy() {return Err(EIO);}
+        if inner.sleep_held {return Err(EAGAIN);}
         if vm_failed(&packet) {return Err(EIO);}
         if packet.commands.is_empty() || packet.commands.len()>256 {
             pr_err!("M3 submit limit: commands={} maximum=256\n",packet.commands.len());
@@ -1559,8 +1563,23 @@ impl Runtime {
 
     pub(crate) fn sleep_unhold(&mut self) {
         self.inner.asleep = false;
+        self.inner.sleep_held = false;
         self.inner.state.set_completion_paused(false);
         crate::m3::m3_completion::queue(&self.inner.state);
+    }
+
+    /// Holds submission closed after an aborted deep sleep stopped the firmware. Fails any
+    /// queued unpublished packets with `EAGAIN` (non-fatal to client VMs) without marking the
+    /// GPU unhealthy, so the next real deep sleep can finish stopping and restart the firmware.
+    pub(crate) fn sleep_hold_until_deep_sleep(&mut self) {
+        self.inner.asleep = true;
+        self.inner.sleep_held = true;
+        for (packet, _) in self.inner.pending.drain_all() {
+            if policy::release_unpublished(packet.may_be_published()) {
+                packet.release_guard();
+            }
+            packet.fail_packet(EAGAIN);
+        }
     }
 
     pub(crate) fn sleep_is_quiet(&mut self) -> Result<bool> {
@@ -1592,30 +1611,33 @@ impl Runtime {
         self.inner.transport.as_raw()
     }
 
-    /// Idles RTKit and runs the tracked firmware stop. Each completed step is recorded in
-    /// `steps`, so an error part-way leaves `.complete()` the exact steps to undo.
+    /// Idles RTKit (on a fresh stop) and runs any remaining tracked firmware stop steps. Each
+    /// completed step is recorded in `steps`, so an abort or error leaves `.complete()` and the
+    /// next deep sleep the exact state of what already ran.
     pub(crate) fn sleep_suspend(&mut self, steps: &crate::m3::m3_sleep_steps::Steps) -> Result {
         let inner: &mut Inner = &mut *self.inner;
         let started = Instant::<Monotonic>::now();
-        let _ = inner.config.performance_request(inner.device.soc().chip_id, false);
-        let idle_start = Instant::<Monotonic>::now();
-        let idle_res = Pin::new(&mut inner.transport).idle();
-        let idle_us = idle_start.elapsed().as_micros_ceil();
-        if let Err(error) = idle_res {
-            dev_warn!(
-                inner.drm.as_ref(),
-                "M3 GPU: RTKit idle failed ({:?}) after {} us; stopping ASC directly\n",
-                error,
-                idle_us
-            );
-        } else {
-            let status = inner.device.wait_asc_idle().unwrap_or(0);
-            dev_info!(
-                inner.drm.as_ref(),
-                "M3 GPU: RTKit idle acknowledged in {} us (status={:#x})\n",
-                idle_us,
-                status
-            );
+        if steps.get() == 0 {
+            let _ = inner.config.performance_request(inner.device.soc().chip_id, false);
+            let idle_start = Instant::<Monotonic>::now();
+            let idle_res = Pin::new(&mut inner.transport).idle();
+            let idle_us = idle_start.elapsed().as_micros_ceil();
+            if let Err(error) = idle_res {
+                dev_warn!(
+                    inner.drm.as_ref(),
+                    "M3 GPU: RTKit idle failed ({:?}) after {} us; stopping ASC directly\n",
+                    error,
+                    idle_us
+                );
+            } else {
+                let status = inner.device.wait_asc_idle().unwrap_or(0);
+                dev_info!(
+                    inner.drm.as_ref(),
+                    "M3 GPU: RTKit idle acknowledged in {} us (status={:#x})\n",
+                    idle_us,
+                    status
+                );
+            }
         }
         crate::m3::m3_sleep_steps::stop(&mut SleepStop(inner), steps).inspect_err(|e| {
             dev_err!(
@@ -1675,6 +1697,7 @@ impl Runtime {
 
     pub(crate) fn sleep_fail(&mut self, error: Error) {
         self.inner.asleep = false;
+        self.inner.sleep_held = false;
         self.inner.state.set_completion_paused(false);
         self.inner.state.health.mark_failed();
         self.inner.fail_active(error);

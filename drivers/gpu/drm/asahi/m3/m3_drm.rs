@@ -232,6 +232,19 @@ impl Backend {
                 return Err(EBUSY);
             }
         }
+        if self.sleeping.load(Ordering::Acquire) {
+            // Holding stopped firmware from a prior aborted deep sleep: keep
+            // submission closed and let the next real deep sleep finish any
+            // remaining stop steps and restart the firmware on real wake.
+            if deep {
+                // SAFETY: Reads global sleep-controller state.
+                if unsafe { apple_sleep_dry_run() } {
+                    return Err(EBUSY);
+                }
+                self.holds_pd_in_firmware.store(true, Ordering::Release);
+            }
+            return Ok(());
+        }
         let completion = {
             let mut guard = self.shared.lock();
             let runtime = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
@@ -330,6 +343,48 @@ impl Backend {
         }
     }
 
+    /// Disables PS_GFX automatic power management, saves the word for raise, and lowers PS_GFX
+    /// through apple-sleep. Returns an error without leaving the driver-down bit set if either
+    /// step fails.
+    fn lower_ps(&self) -> Result {
+        let dev = self.dev.as_ref().as_raw().cast();
+        let mut saved = 0u32;
+        // SAFETY: `dev` is the bound GPU platform device and `saved` is writable.
+        let auto_ret = unsafe { asahi_g17_power_auto_off(dev, &mut saved) };
+        if auto_ret != 0 {
+            dev_err!(
+                self.dev.as_ref(),
+                "M3 GPU: PS_GFX auto_off failed: {}\n",
+                auto_ret
+            );
+            return kernel::error::to_result(auto_ret);
+        }
+        self.sleep_ps.store(saved, Ordering::Relaxed);
+        // Mark ps_gfx driver-down in apple-sleep and lower it so pmgr-pwrstate does not
+        // re-raise it in resume_noirq before PMP has resumed.
+        // SAFETY: `dev` is the bound GPU platform device.
+        let lower_ret = unsafe { asahi_sleep_pd_domain_set(dev, false) };
+        if lower_ret != 0 {
+            dev_err!(
+                self.dev.as_ref(),
+                "M3 GPU: PS_GFX lower failed (saved={:#x}): {}\n",
+                saved,
+                lower_ret
+            );
+            // apple_sleep_domain_set(false) sets the driver-down bit before waiting for OFF;
+            // clear it and restore AUTO if lowering did not complete.
+            // SAFETY: `dev` is the bound GPU platform device.
+            let _ = unsafe { asahi_sleep_pd_domain_set(dev, true) };
+            return kernel::error::to_result(lower_ret);
+        }
+        dev_info!(
+            self.dev.as_ref(),
+            "M3 GPU: PS_GFX lowered via apple-sleep (saved={:#x})\n",
+            saved
+        );
+        Ok(())
+    }
+
     /// Stops GPU firmware, releases the PMP GPU device 5 vote while PMP is still running,
     /// and lowers PS_GFX cleanly before the noirq window.
     pub(crate) fn sleep_suspend(&self) -> Result {
@@ -348,83 +403,132 @@ impl Backend {
             return Err(ENODEV);
         };
         runtime.sleep_suspend(&self.sleep_steps)?;
-        let dev = self.dev.as_ref().as_raw().cast();
-        let mut saved = 0u32;
-        // SAFETY: `dev` is the bound GPU platform device and `saved` is writable.
-        let auto_ret = unsafe { asahi_g17_power_auto_off(dev, &mut saved) };
-        self.sleep_ps.store(saved, Ordering::Relaxed);
-        // Mark ps_gfx driver-down in apple-sleep and lower it so pmgr-pwrstate does not
-        // re-raise it in resume_noirq before PMP has resumed.
-        // SAFETY: `dev` is the bound GPU platform device.
-        let lower_ret = unsafe { asahi_sleep_pd_domain_set(dev, false) };
-        dev_info!(
-            self.dev.as_ref(),
-            "M3 GPU: PS_GFX lowered via apple-sleep (saved={:#x}, auto_off={}, lower={})\n",
-            saved,
-            auto_ret,
-            lower_ret
-        );
-        self.sleep_steps.mark(crate::m3::m3_sleep_steps::PS_LOWERED);
+        if self.sleep_steps.get() & crate::m3::m3_sleep_steps::PS_LOWERED == 0 {
+            self.lower_ps()?;
+            self.sleep_steps.mark(crate::m3::m3_sleep_steps::PS_LOWERED);
+        }
         Ok(())
     }
 
-    /// Reopens publication after a suspend-to-idle or refused deep sleep, or raises `ps_gfx`
+    /// Reopens publication after a suspend-to-idle or a deep sleep refused before the stop,
+    /// holds the firmware stopped if a deep sleep aborted after stopping it, or raises `ps_gfx`
     /// and warm-restarts the GPU firmware after a firmware-driven wake.
     pub(crate) fn sleep_complete(&self) {
         self.holds_pd_in_firmware.store(false, Ordering::Release);
-        if !self.sleeping.swap(false, Ordering::AcqRel) {
+        if !self.sleeping.load(Ordering::Acquire) {
             return;
         }
-        let plan = crate::m3::m3_sleep_steps::plan(self.sleep_steps.take());
-        if plan.restart {
-            let dev = self.dev.as_ref().as_raw().cast();
-            let saved = self.sleep_ps.load(Ordering::Relaxed);
-            // SAFETY: Reads a global flag word.
-            let real = unsafe { bindings::pm_resume_via_firmware() };
-            let started = Instant::<Monotonic>::now();
-            let mut guard = self.shared.lock();
-            let Some(runtime) = Option::as_mut(&mut *guard) else {
-                return;
-            };
-            let mut restart = SleepRestart { backend: self, runtime, dev, saved };
-            match crate::m3::m3_sleep_steps::complete(&mut restart, plan) {
-                Ok(_) => {
-                    if plan.raise_ps {
+        // SAFETY: Reads a global flag word.
+        let real = unsafe { bindings::pm_resume_via_firmware() };
+        let steps = self.sleep_steps.get();
+        match crate::m3::m3_sleep_steps::plan(steps, real) {
+            crate::m3::m3_sleep_steps::Plan::Hold { raise_ps } => {
+                let dev = self.dev.as_ref().as_raw().cast();
+                let saved = self.sleep_ps.load(Ordering::Relaxed);
+                if raise_ps {
+                    // SAFETY: `dev` is the bound GPU platform device.
+                    let up_res = kernel::error::to_result(unsafe {
+                        asahi_g17_power_raise(dev, saved)
+                    })
+                    .and_then(|()| {
                         // SAFETY: `dev` is the bound GPU platform device.
-                        let up_ret = unsafe { asahi_sleep_pd_domain_set(dev, true) };
-                        if up_ret != 0 {
-                            dev_warn!(
-                                self.dev.as_ref(),
-                                "M3 GPU: PS_GFX domain_set(on) failed: {}\n",
-                                up_ret
-                            );
+                        kernel::error::to_result(unsafe { asahi_g17_power_auto_on(dev, saved) })
+                    });
+                    // SAFETY: `dev` is the bound GPU platform device.
+                    let pd_ret = unsafe { asahi_sleep_pd_domain_set(dev, true) };
+                    if pd_ret != 0 {
+                        dev_warn!(
+                            self.dev.as_ref(),
+                            "M3 GPU: PS_GFX domain_set(on) failed: {}\n",
+                            pd_ret
+                        );
+                    }
+                    if let Err(error) = up_res {
+                        self.sleeping.store(false, Ordering::Release);
+                        let _ = self.sleep_steps.take();
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "M3 GPU: PS_GFX raise failed on aborted sleep (saved={:#x}): {:?}\n",
+                            saved,
+                            error
+                        );
+                        let mut guard = self.shared.lock();
+                        if let Some(runtime) = Option::as_mut(&mut *guard) {
+                            runtime.sleep_fail(error);
                         }
+                        return;
                     }
-                    dev_info!(
-                        self.dev.as_ref(),
-                        "M3 GPU: firmware back in {} us (real={} plan={:?})\n",
-                        started.elapsed().as_micros_ceil(),
-                        real,
-                        plan
-                    );
-                    restart.runtime.sleep_unhold();
+                    self.sleep_steps.clear(crate::m3::m3_sleep_steps::PS_LOWERED);
                 }
-                Err(error) => {
-                    if plan.raise_ps {
-                        // SAFETY: `dev` is the bound GPU platform device.
-                        let _ = unsafe { asahi_sleep_pd_domain_set(dev, true) };
-                    }
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "M3 GPU: firmware did not come back after sleep (real={} plan={:?}): {:?}\n",
-                        real,
-                        plan,
-                        error
-                    );
-                    restart.runtime.sleep_fail(error);
+                let mut guard = self.shared.lock();
+                if let Some(runtime) = Option::as_mut(&mut *guard) {
+                    runtime.sleep_hold_until_deep_sleep();
                 }
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "M3 GPU: sleep aborted after stop (steps {:#x}); firmware stays stopped until the next real deep sleep\n",
+                    self.sleep_steps.get()
+                );
+                return;
             }
-            return;
+            plan @ crate::m3::m3_sleep_steps::Plan::Restart { raise_ps, .. } => {
+                self.sleeping.store(false, Ordering::Release);
+                let _ = self.sleep_steps.take();
+                let dev = self.dev.as_ref().as_raw().cast();
+                let saved = self.sleep_ps.load(Ordering::Relaxed);
+                let started = Instant::<Monotonic>::now();
+                let mut guard = self.shared.lock();
+                let Some(runtime) = Option::as_mut(&mut *guard) else {
+                    return;
+                };
+                let mut restart = SleepRestart {
+                    backend: self,
+                    runtime,
+                    dev,
+                    saved,
+                };
+                match crate::m3::m3_sleep_steps::complete(&mut restart, plan) {
+                    Ok(_) => {
+                        if raise_ps {
+                            // SAFETY: `dev` is the bound GPU platform device.
+                            let up_ret = unsafe { asahi_sleep_pd_domain_set(dev, true) };
+                            if up_ret != 0 {
+                                dev_warn!(
+                                    self.dev.as_ref(),
+                                    "M3 GPU: PS_GFX domain_set(on) failed: {}\n",
+                                    up_ret
+                                );
+                            }
+                        }
+                        dev_info!(
+                            self.dev.as_ref(),
+                            "M3 GPU: firmware back in {} us (real={} plan={:?})\n",
+                            started.elapsed().as_micros_ceil(),
+                            real,
+                            plan
+                        );
+                        restart.runtime.sleep_unhold();
+                    }
+                    Err(error) => {
+                        if raise_ps {
+                            // SAFETY: `dev` is the bound GPU platform device.
+                            let _ = unsafe { asahi_sleep_pd_domain_set(dev, true) };
+                        }
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "M3 GPU: firmware did not come back after sleep (real={} plan={:?}): {:?}\n",
+                            real,
+                            plan,
+                            error
+                        );
+                        restart.runtime.sleep_fail(error);
+                    }
+                }
+                return;
+            }
+            crate::m3::m3_sleep_steps::Plan::Reopen => {
+                self.sleeping.store(false, Ordering::Release);
+            }
         }
         let commit = self.sleep_commit.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if commit.is_null() {
