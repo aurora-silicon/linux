@@ -110,7 +110,7 @@ static void node_put(struct device_node **n) { if(*n) node_refs--; }
 #define __free(x) __attribute__((cleanup(node_put)))
 static struct device_node *of_graph_get_endpoint_by_regs(struct device_node *n,int p,int e) { (void)n; assert(p==1&&e==-1); if(graph_missing)return NULL;node_refs++;return &ep_node; }
 static struct device_node *of_graph_get_remote_port_parent(struct device_node *n) { assert(n==&ep_node);node_refs++;return &ctrl_node; }
-static struct device_node * __attribute__((unused)) atcphy_find_usb3_controller(struct apple_atcphy *a) { struct device_node *ep __free(device_node)=of_graph_get_endpoint_by_regs(a->np,1,-1); return ep?of_graph_get_remote_port_parent(ep):NULL; }
+static __attribute__((unused)) struct device_node *atcphy_find_usb3_controller(struct apple_atcphy *a) { struct device_node *ep __free(device_node)=of_graph_get_endpoint_by_regs(a->np,1,-1); return ep?of_graph_get_remote_port_parent(ep):NULL; }
 static struct platform_device *of_find_device_by_node(struct device_node *n) { assert(n==&ctrl_node);if(controller_missing)return NULL;controller.dev.refs++;return &controller; }
 static struct device *get_device(struct device *d) { assert(d);d->refs++;return d; }
 static void device_lock(struct device *d) {

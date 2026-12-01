@@ -55,7 +55,7 @@ struct t8152_phy_ops {
 	 * port it found is taken by select() in the plug path
 	 */
 	int (*detect)(struct t8152_display *disp, bool *flipped);
-	void (*select)(struct t8152_display *disp);
+	int (*select)(struct t8152_display *disp);
 	u32 max_link_rate;
 };
 
@@ -92,6 +92,8 @@ struct t8152_display {
 	/* optional sink HPD line (HDMI), polled; the last level seen */
 	struct gpio_desc *hpd_gpio;
 	int hpd;
+	/* USB-C: partner pulsed HPD low->high while connected (e.g. wake from sleep) */
+	bool hpd_bounced;
 	/* USB-C: plug and HPD come from the ports' display switches */
 	bool usbc;
 	struct t8152_typec *typec;
@@ -134,6 +136,7 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 int t8152_typec_init(struct t8152_display *disp);
 int t8152_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 		     u32 *lanes);
+u32 t8152_typec_hpd_seq(struct t8152_display *disp, u32 index);
 
 /* t8152_dptx.c */
 extern const struct apple_epic_service_ops t8152_dptx_port_ops;
