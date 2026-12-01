@@ -829,7 +829,7 @@ static int apple_pmgr_raise_disp(struct apple_pmgr_misc *misc)
 	if (misc->pmp_owned || !misc->devices[DEV_DISP].base ||
 	    misc->disp_now == active)
 		return 0;
-	if (!misc->idle_disp_pstate) {
+	if (!misc->idle_disp_pstate && !apple_pmgr_settled_below_active(misc, DEV_DISP)) {
 		ret = readl_poll_timeout(misc->devices[DEV_DISP].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);

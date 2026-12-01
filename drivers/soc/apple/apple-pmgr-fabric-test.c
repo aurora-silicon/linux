@@ -1147,6 +1147,17 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000333U);
 	apple_pmgr_misc_complete(misc->dev);
 	cancel_delayed_work_sync(&misc->idle_work);
+
+	/* Unfloored disp-ps left settled below active by deep sleep is raised with writes. */
+	misc->devices[DEV_DISP].suspend_state = 3;
+	misc->idle_disp_pstate = 0;
+	writel(0x00000222, disp);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_MEM), 0);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, U32_MAX);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000233U);
+	apple_pmgr_gpu_busy_put();
 }
 
 static int pf_suite_init(struct kunit_suite *suite)
