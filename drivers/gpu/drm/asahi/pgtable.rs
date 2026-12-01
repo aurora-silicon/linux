@@ -62,7 +62,7 @@ static DCACHE_LINE_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The system-wide minimum CPU line size, including heterogeneous CPUs. A local
 /// CTR_EL0 read can select too large a stride if the task migrates during the loop.
 #[inline(always)]
-fn dcache_line_size() -> usize {
+pub(crate) fn dcache_line_size() -> usize {
     let cached = DCACHE_LINE_SIZE.load(Ordering::Relaxed);
     if cached != 0 {
         return cached;
