@@ -278,6 +278,7 @@ static void __attribute__((unused)) typec_unregister_altmode(void *a)
 static void __attribute__((unused)) tipd_boot_host_started(struct tps6598x *t, enum usb_role r)
 { (void)t; (void)r; }
 static void __attribute__((unused)) tipd_boot_order_done(struct tps6598x *t) { (void)t; }
+static void __attribute__((unused)) cd321x_macos_boot_detach(struct cd321x *c) { (void)c; }
 '''
     tests = r'''
 static int failures, checks;
