@@ -594,6 +594,15 @@ pub(crate) enum FwAbi {
 }
 
 impl FwAbi {
+    /// The firmware takes the HAL200-form direct compute launch, the thread-invariant spill
+    /// reservation in word 1 included, on a GPU that reports HAL_LEGACY
+    /// (DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH). The G15 27.2 firmware does: measured on the
+    /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
+    /// launch and does not report it.
+    pub(crate) const fn compute_ti_spill_launch(self) -> bool {
+        matches!(self, Self::V26B123G15S)
+    }
+
     /// Offset of the table installed in root[1] after startup, and the
     /// descriptor attributes the firmware uses for it and the shared L2.
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
