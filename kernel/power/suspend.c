@@ -409,6 +409,21 @@ void __weak arch_suspend_enable_irqs(void)
 	local_irq_enable();
 }
 
+static void suspend_consume_dark_wake(void)
+{
+	if (!pm_dark_wake())
+		return;
+
+	/*
+	 * Consume only the single wake IRQ classified as dark so re-entry is
+	 * not aborted by it. Any second wake IRQ or other wakeup event already
+	 * pending cancels dark wake so resume continues to user space.
+	 */
+	pm_wakeup_consume_irq(pm_wakeup_irq());
+	if (pm_wakeup_irq() || pm_wakeup_pending())
+		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+}
+
 /**
  * suspend_enter - Make the system enter the given sleep state.
  * @state: System sleep state to enter.
@@ -485,6 +500,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
  Platform_wake:
 	platform_resume_noirq(state);
 	dpm_resume_noirq(PMSG_RESUME);
+	if (!error)
+		suspend_consume_dark_wake();
 
  Platform_early_resume:
 	platform_resume_early(state);
@@ -532,8 +549,8 @@ int suspend_devices_and_enter(suspend_state_t state)
 	do {
 		error = suspend_enter(state, &wakeup);
 	} while (!error && !wakeup && platform_suspend_again(state));
-	/* Only a wake from the sleep state can be dark. */
-	if (error)
+	/* Only a wake from the sleep state with no later wakeup can stay dark. */
+	if (error || (pm_dark_wake() && (pm_wakeup_irq() || pm_wakeup_pending())))
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
 
  Resume_devices:
