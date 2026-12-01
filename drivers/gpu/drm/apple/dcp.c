@@ -12470,9 +12470,52 @@ static bool dcp_hib_ext_has_display(struct apple_dcp *dcp)
  * above.  The HPD interrupt that dcp_enable_dp2hdmi_hpd() enables was
  * disabled at freeze, or at restore.
  */
+/*
+ * The longest an external display's link work waits for the firmware to report the display
+ * plugged after the restart. On the J616s that came 1.0 s after the link request for a Type-C
+ * display and 6.1 s after it for a TV behind the HDMI port's converter (6.9 s at boot).
+ */
+#define DCP_S2R_PLUG_MS		10000
+
+static void dcp_t6040_fixed_phy_up(struct apple_dcp *dcp);
+static bool dcp_t6040_fixed_hdmi(struct apple_dcp *dcp);
+
 static void dcp_hib_ext_relink(struct apple_dcp *dcp)
 {
+	bool plug;
+
 	dcp->hib_link_released = false;
+	/*
+	 * Taken down at .freeze by the T6040 sleep's stop (dcp_t6040_ext_link_down()): the
+	 * fixed HDMI output's DP PHY and converter rail are off, and the output is held
+	 * relinking, which keeps every power-on away. Come back as after that sleep
+	 * (dcp_t6040_link_work()): the PHY and the converter up before the link, and the
+	 * output released once the firmware reports the display plugged, or never does.
+	 */
+	if (READ_ONCE(dcp->t6040_relinking)) {
+		if (dcp->t6040_fixed_phy_off)
+			dcp_t6040_fixed_phy_up(dcp);
+		plug = dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected);
+		if (!plug && dcp_t6040_fixed_hdmi(dcp) && !READ_ONCE(dcp->hdmi_yielded) &&
+		    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
+			plug = true;
+		WRITE_ONCE(dcp->t6040_plug_wait, plug);
+		if (dcp->hib_typec_disabled) {
+			dcp->hib_typec_disabled = false;
+			dcp_enable_typec_work(dcp);
+		}
+		dcp_start_desktop_ext_link(dcp);
+		if (dcp->hdmi_hpd_irq && !dcp->hib_irq_disabled)
+			disable_irq(dcp->hdmi_hpd_irq);
+		dcp->hib_irq_disabled = false;
+		dcp_enable_dp2hdmi_hpd(dcp);
+		if (plug)
+			mod_delayed_work(system_dfl_wq, &dcp->t6040_plug_wq,
+					 msecs_to_jiffies(DCP_S2R_PLUG_MS));
+		else
+			WRITE_ONCE(dcp->t6040_relinking, false);
+		return;
+	}
 	/*
 	 * The HDMI converter is powered through SMC GPIOs, which the cold boot
 	 * of a resume from disk turned off behind the restored kernel's back:
@@ -12510,7 +12553,15 @@ static void dcp_hib_ext_relink(struct apple_dcp *dcp)
  */
 static void dcp_hib_ext_link_up(struct apple_dcp *dcp, const char *when)
 {
-	bool display = dcp_hib_ext_has_display(dcp);
+	bool display;
+
+	/*
+	 * The HDMI port's converter, off since the T6040 sleep's stop at .freeze, shows its
+	 * sink on HPD only once powered: power it before asking whether a display is there.
+	 */
+	if (READ_ONCE(dcp->t6040_relinking) && dcp->t6040_fixed_phy_off)
+		dcp_t6040_fixed_phy_up(dcp);
+	display = dcp_hib_ext_has_display(dcp);
 
 	dcp_hib_ext_put(dcp, true, display);
 	if (display &&
@@ -13205,12 +13256,6 @@ static int dcp_t6041_recommit(struct apple_dcp *dcp);
  * doesn't always send it, and its external ones' streams go off here as well.
  */
 #define DCP_T6040_D572_MS	100
-/*
- * The longest an external display's link work waits for the firmware to report the display
- * plugged after the restart. On the J616s that came 1.0 s after the link request for a Type-C
- * display and 6.1 s after it for a TV behind the HDMI port's converter (6.9 s at boot).
- */
-#define DCP_S2R_PLUG_MS		10000
 
 /*
  * T6040 (apple,t6040-display-power): its sleep takes the external links down and back, its
