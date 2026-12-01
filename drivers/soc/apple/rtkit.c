@@ -3577,8 +3577,12 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 	}
 }
 
+/*
+ * With @ack the caller has armed polled_matched for the acknowledgment of this
+ * request: that is waited for, not a state that may read IDLE from before it.
+ */
 static int apple_rtkit_polled_state(struct apple_rtkit *rtk, u8 type, unsigned int *state,
-				    unsigned int *us)
+				    unsigned int *us, bool ack)
 {
 	struct apple_mbox_msg msg = {
 		.msg0 = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, type) |
@@ -3603,7 +3607,9 @@ static int apple_rtkit_polled_state(struct apple_rtkit *rtk, u8 type, unsigned i
 
 	for (i = 0; i < APPLE_RTKIT_POLLED_LOOPS; i++) {
 		apple_mbox_poll(rtk->mbox);
-		if (READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE)
+		if (ack && rtk->polled_matched)
+			return READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE ? 0 : -EINVAL;
+		if (!ack && READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE)
 			return 0;
 		udelay(APPLE_RTKIT_POLLED_STEP_US);
 		*us += APPLE_RTKIT_POLLED_STEP_US;
@@ -3671,9 +3677,44 @@ int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us)
 	*us = 0;
 
 	return apple_rtkit_polled_state(rtk, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE,
-					&rtk->ap_power_state, us);
+					&rtk->ap_power_state, us, false);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_ap_idle);
+
+/**
+ * apple_rtkit_polled_iop_idle() - Set the IOP power state IDLE with interrupts off
+ * @rtk: RTKit reference
+ * @us: the microseconds spent waiting are added to it. It is not zeroed, so after
+ *	apple_rtkit_polled_ap_idle() it holds the time of both.
+ *
+ * Between apple_rtkit_polled_begin() and apple_rtkit_polled_end(), after
+ * apple_rtkit_polled_ap_idle(): sends IOP IDLE and polls the mailbox for the
+ * co-processor's acknowledgment of this request. An IOP state that already
+ * reads IDLE does not count. The caller checks its CPU's state itself
+ * afterwards.
+ *
+ * Context: Any context. Does not sleep; busy-waits up to 200 ms for room to
+ * send and up to 200 ms for the acknowledgment.
+ * Return: 0 once the co-processor has acknowledged IDLE, -EINVAL if it
+ * acknowledged another state, -ETIMEDOUT if no acknowledgment came, or the
+ * error of sending the request.
+ */
+int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us)
+{
+	int ret;
+
+	rtk->polled_ep = APPLE_RTKIT_EP_MGMT;
+	rtk->polled_want = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE,
+				      APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK);
+	rtk->polled_matched = false;
+	rtk->polled_mask = APPLE_RTKIT_MGMT_TYPE;
+	ret = apple_rtkit_polled_state(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
+				       &rtk->iop_power_state, us, true);
+	rtk->polled_mask = 0;
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_iop_idle);
 
 int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
 				  unsigned int *us)
@@ -3701,14 +3742,14 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 
 	rtk->polled_seen = 0;
 	ret = apple_rtkit_polled_state(rtk, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE,
-				       &rtk->ap_power_state, us);
+				       &rtk->ap_power_state, us, false);
 	if (ret)
 		dev_err(rtk->dev, "RTKit: AP IDLE not echoed (%d, AP %u): %u received, last ep %#x %#llx\n",
 			ret, rtk->ap_power_state, rtk->polled_seen, rtk->polled_last.msg1,
 			rtk->polled_last.msg0);
 	if (!ret) {
 		ret = apple_rtkit_polled_state(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
-					       &rtk->iop_power_state, us);
+					       &rtk->iop_power_state, us, false);
 		if (ret)
 			dev_err(rtk->dev, "RTKit: IOP IDLE not acked (%d, IOP %u): %u received, last ep %#x %#llx\n",
 				ret, rtk->iop_power_state, rtk->polled_seen, rtk->polled_last.msg1,

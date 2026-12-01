@@ -504,6 +504,8 @@ void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
+/* Then the IOP's IDLE, acknowledged: adds the time it took to *@us, which it does not zero */
+int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us);
 
 /*
  * Send a message to the given endpoint.
