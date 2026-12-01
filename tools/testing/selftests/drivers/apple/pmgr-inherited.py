@@ -41,6 +41,7 @@ def main():
 #include <string.h>
 #include <errno.h>
 typedef uint32_t u32;
+typedef unsigned long long resource_size_t;
 #define BIT(n) (1U << (n))
 #define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
 #define FIELD_GET(m,v) (((v) & (m)) >> __builtin_ctz(m))
@@ -133,6 +134,11 @@ static int of_parse_phandle_with_fixed_args(struct device_node *n, const char *p
 { (void)n; (void)p; (void)c; (void)i; (void)a; return -EINVAL; }
 static int of_address_to_resource(struct device_node *n, int i, struct resource *r)
 { (void)n; (void)i; (void)r; return -EINVAL; }
+struct apple_pmgr_ps;
+/* These nodes carry no consumer-switched policy: no retention words, no bridge. */
+static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pmgr_ps *ps,
+                                         resource_size_t *bridge)
+{ (void)np; (void)ps; *bridge = 0; return 0; }
 static void *devm_ioremap(struct device *d, unsigned long long a, size_t s)
 { (void)d; (void)a; (void)s; return NULL; }
 static int of_count_phandle_with_args(struct device_node *n, const char *p, const char *c)
