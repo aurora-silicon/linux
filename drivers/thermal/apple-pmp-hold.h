@@ -217,10 +217,22 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 /*
  * Whether a zone disable comes from the thermal core giving up on the sensor.
  * thermal_zone_broken_disable() runs in the task whose temperature read just
- * failed, inside that same update; a disable written by user space comes from
- * another task. Only the core's disable may be undone automatically once the
+ * failed, inside that same update, and the core's updates that back off and
+ * give up run from workqueues. A disable written by user space comes from a
+ * user task. Only the core's disable may be undone automatically once the
  * sensor reads again: a zone an operator disabled stays disabled.
  */
+
+/*
+ * The failed reader to remember: kernel threads only, so a user task that
+ * reads a failing temp and then writes mode from the same thread is never
+ * taken for the core.
+ */
+static inline const void *apple_pmp_fault_reader(const void *task, bool kthread)
+{
+	return kthread ? task : NULL;
+}
+
 static inline bool apple_pmp_fault_disable(const void *failed_reader,
 					   const void *caller, int error)
 {

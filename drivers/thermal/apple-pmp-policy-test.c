@@ -563,6 +563,19 @@ static void apple_pmp_test_fault_disable_origin(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task, 0));
 	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task,
 							 -EAGAIN));
+	/*
+	 * A user task that reads a failing temp and then writes mode=disabled
+	 * itself is not recorded as the failed reader, so its disable stays.
+	 */
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmp_fault_reader(&user_task, false), NULL);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_pmp_fault_disable(apple_pmp_fault_reader(&user_task, false),
+						   &user_task, -ENODATA));
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmp_fault_reader(&core_task, true),
+			    (const void *)&core_task);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_pmp_fault_disable(apple_pmp_fault_reader(&core_task, true),
+						  &core_task, -ENODATA));
 }
 
 static void apple_pmp_test_unbudgeted(struct kunit *test)
