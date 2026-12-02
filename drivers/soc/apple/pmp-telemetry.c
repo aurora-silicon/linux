@@ -8,6 +8,7 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/mutex.h>
 #include <linux/rculist.h>
 #include <linux/platform_device.h>
@@ -147,6 +148,7 @@ struct apple_pmp_gpu {
 struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 {
 	struct apple_pmp_telemetry *sensors;
+	struct platform_device *pdev;
 	struct apple_pmp_gpu *gpu;
 	int ret = -EPROBE_DEFER;
 
@@ -158,10 +160,22 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 		ret = -EINVAL;
 		goto fail;
 	}
+	pdev = of_find_device_by_node(gpu->node);
+	if (!pdev)
+		goto fail;
+
+	/* Probe registers telemetry before binding completes. */
+	device_lock(&pdev->dev);
+	if (device_is_bound(&pdev->dev))
+		ret = -ENODEV;
 	rcu_read_lock();
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
-		if (sensors->dev->of_node != gpu->node || !READ_ONCE(sensors->online))
+		if (sensors->dev != &pdev->dev)
 			continue;
+		if (!READ_ONCE(sensors->online)) {
+			ret = -EPROBE_DEFER;
+			continue;
+		}
 		spin_lock(&sensors->gpu_lock);
 		gpu->epoch = apple_pmp_gpu_lease_attach(&sensors->gpu);
 		spin_unlock(&sensors->gpu_lock);
@@ -174,6 +188,8 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 		break;
 	}
 	rcu_read_unlock();
+	device_unlock(&pdev->dev);
+	platform_device_put(pdev);
 	if (!ret)
 		return gpu;
 fail:
