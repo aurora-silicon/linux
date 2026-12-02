@@ -1851,7 +1851,16 @@ security_done:
 		ret = -ENODEV;
 		goto out;
 	}
-	if (!wifi->configured || wifi->connecting || wifi->connected ||
+	/*
+	 * The firmware cannot reassociate in place. -EALREADY makes
+	 * wpa_supplicant disconnect and retry the same BSS, rather than
+	 * fail the roam and fall back to another one.
+	 */
+	if (wifi->connected) {
+		ret = -EALREADY;
+		goto out;
+	}
+	if (!wifi->configured || wifi->connecting ||
 	    wifi->scan_request || wifi->disconnect_pending) {
 		ret = -EBUSY;
 		goto out;

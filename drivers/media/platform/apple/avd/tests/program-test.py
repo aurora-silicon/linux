@@ -112,7 +112,7 @@ struct avd_ctx { struct avd_dev *dev; void *priv; struct avd_job job; unsigned i
  struct { struct { struct { int q; } cap_q_ctx; } *m2m_ctx; } fh;
  struct { struct { struct { struct { u32 bytesperline; } plane_fmt[1]; } pix_mp; } fmt; } decoded_fmt;
  struct avd_comp comp; bool decomp; unsigned int fifo_idx, pp_total;
- dma_addr_t job_fifo; struct avd_buf inst;
+ dma_addr_t job_fifo; struct avd_buf inst; u32 fifo_size;
 };
 struct avd_run { struct { struct vb2_v4l2_buffer *dst; } bufs;
  dma_addr_t comp_out, y_out, uv_out; int setup_err; };
