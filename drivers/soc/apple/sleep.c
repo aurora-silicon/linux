@@ -1805,6 +1805,21 @@ int apple_sleep_coproc_wake_error(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_wake_error);
 
+static bool pmp_sram_failed;
+static int pmp_wake_error;
+
+bool apple_sleep_pmp_sram_ok(void)
+{
+	return !READ_ONCE(pmp_sram_failed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pmp_sram_ok);
+
+int apple_sleep_pmp_wake_error(void)
+{
+	return READ_ONCE(pmp_wake_error);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pmp_wake_error);
+
 static bool apple_sleep_external_commit;
 
 void apple_sleep_set_commit_stops_coprocs(bool enable)
@@ -3530,7 +3545,7 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
  * Names everything wrong, so one boot shows the whole list. A coprocessor that must stop and
  * still runs refuses the sleep; the rest only warns, as a real sleep is the only full test.
  */
-static bool apple_sleep_gate_failed(struct apple_sleep *s)
+static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 {
 	int i, bad = 0, running = 0;
 
@@ -3538,7 +3553,7 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s)
 		struct apple_sleep_gate *g = &s->gate[i];
 
 		/* Even an always-on domain may read actual0: require a prepared protocol. */
-		if (g->sep && (!g->bound || !apple_sleep_enclave.stop)) {
+		if (g->sep && (!g->bound || !sep_prepared)) {
 			dev_err(s->dev, "refused: SEP has no prepared irreversible sleep request\n");
 			bad++;
 			running++;
@@ -3812,7 +3827,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	}
 
 	sleep_note(s, 0x24);
-	if (apple_sleep_gate_failed(s))
+	if (apple_sleep_gate_failed(s, apple_sleep_enclave_registered()))
 		refused = true;
 
 	if (refused)
@@ -4226,14 +4241,14 @@ EXPORT_SYMBOL_GPL(apple_sleep_debug_link_up);
  * macOS takes the wake for a lid closing during the sleep as a dark one: every driver wakes,
  * the display stays off, and the root domain sleeps again as soon as it sees the lid closed.
  */
-void apple_sleep_lid_closed_wake(void)
+void apple_sleep_lid_closed_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
 	if (!s || !s->smc_woke_alone)
 		return;
 	dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
 
@@ -4241,14 +4256,14 @@ EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
  * macOS leaves a wake for a charger or a cable alone a dark one. With the lid closed
  * nothing there is for the user: sleep again.
  */
-void apple_sleep_port_wake(bool lid_closed)
+void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
 	if (!s || !s->smc_woke_alone || !lid_closed)
 		return;
 	dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
 
@@ -4287,14 +4302,14 @@ EXPORT_SYMBOL_GPL(apple_sleep_radio_woke);
  * events. Sleep again. The link stays down until tipd rearms it at a full wake, so the next
  * entry doesn't cut it.
  */
-void apple_sleep_debug_link_cut_wake(void)
+void apple_sleep_debug_link_cut_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
 	if (!s || !s->smc_woke_alone || !READ_ONCE(sleep_debug_link_cut))
 		return;
 	dev_info(s->dev, "debug link: its cut woke the sleep: dark wake\n");
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_cut_wake);
 

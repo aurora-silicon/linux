@@ -195,7 +195,8 @@ static int apple_pmgr_ps_clear_latch(struct apple_pmgr_ps *ps, u32 reg, u32 *cur
 					       APPLE_PMGR_PS_SET_TIMEOUT);
 }
 
-static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
+static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
+			       bool auto_enable, bool clear_auto_pm)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -260,7 +261,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 	dev_dbg(ps->dev, "PS %s: pwrstate = 0x%x: 0x%x\n", genpd->name, pstate, reg);
 
 	ret = regmap_write(ps->regmap, ps->offset, reg);
-	if (ret && ps->strict_state)
+	if (ret && (ps->strict_state || clear_auto_pm))
 		return ret;
 	cur = reg;
 
@@ -278,7 +279,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 			goto report;
 	}
 
-	if (ps->externally_clocked && pstate == APPLE_PMGR_PS_ACTIVE) {
+	if (!clear_auto_pm && ps->externally_clocked && pstate == APPLE_PMGR_PS_ACTIVE) {
 		/*
 		 * If this clock domain requires an external clock, then
 		 * consider the "clock gated" state to be good enough.
@@ -291,7 +292,8 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 		ret = regmap_read_poll_timeout_atomic(
 			ps->regmap, ps->offset, cur,
 			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) == pstate &&
-			(!ps->wait_parent || pstate != APPLE_PMGR_PS_ACTIVE ||
+			((!ps->wait_parent && !clear_auto_pm) ||
+			 pstate != APPLE_PMGR_PS_ACTIVE ||
 			 !(cur & APPLE_PMGR_BUSY)), 1,
 			timeout);
 	}
@@ -302,7 +304,11 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 			return ret;
 	}
 
-	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE) {
+	/*
+	 * Do not power-gate or PS-reset a domain when clearing auto-PM under
+	 * live consumer firmware: propagate the timeout with state intact.
+	 */
+	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE && !clear_auto_pm) {
 		u32 stalled = cur;
 
 		if (!apple_pmgr_ps_clear_latch(ps, reg, &cur)) {
@@ -372,6 +378,11 @@ report:
 	}
 
 	return ret;
+}
+
+static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
+{
+	return __apple_pmgr_ps_set(genpd, pstate, auto_enable, false);
 }
 
 static int apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
@@ -499,6 +510,69 @@ int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on)
 					      1, APPLE_PMGR_PS_PARENT_TIMEOUT);
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_state);
+
+static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enable)
+{
+	int ret;
+
+	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed ||
+	    ps->no_auto_enable)
+		return -EPERM;
+
+	if (ps->genpd.status != GENPD_STATE_ON)
+		return -EBUSY;
+
+	if (enable)
+		ret = regmap_update_bits(ps->regmap, ps->offset,
+					 APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
+					 APPLE_PMGR_AUTO_ENABLE);
+	else
+		ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true);
+	if (ret)
+		return ret == -EOPNOTSUPP ? -EIO : ret;
+
+	ps->no_auto_pm = !enable;
+	return 0;
+}
+
+/**
+ * apple_pmgr_ps_set_auto_pm() - toggle hardware automatic PM on a consumer's domain
+ * @consumer: device attached to an apple-pmgr-pwrstate power domain
+ * @enable: whether hardware automatic power management may gate the domain
+ *
+ * For a consumer whose bootloader marked its power domain apple,no-auto-pm to
+ * keep PMGR from gating the block during firmware bring-up, once the firmware
+ * is running with its own idle power-off policy enabled (or needs auto-PM
+ * cleared again before a deep-sleep commit).
+ *
+ * Return: 0 on success, or a negative errno on error.
+ */
+int apple_pmgr_ps_set_auto_pm(struct device *consumer, bool enable)
+{
+	int (*genpd_suspend)(struct device *dev) = READ_ONCE(apple_pmgr_genpd_runtime_suspend);
+	struct generic_pm_domain *genpd;
+	struct apple_pmgr_ps *ps;
+	unsigned long flags;
+	int ret;
+
+	if (!consumer)
+		return -EINVAL;
+	if (!consumer->pm_domain || !genpd_suspend ||
+	    consumer->pm_domain->ops.runtime_suspend != genpd_suspend)
+		return -EOPNOTSUPP;
+	genpd = pd_to_genpd(consumer->pm_domain);
+	if (genpd->power_on != apple_pmgr_ps_power_on ||
+	    !(genpd->flags & GENPD_FLAG_IRQ_SAFE))
+		return -EOPNOTSUPP;
+	ps = genpd_to_apple_pmgr_ps(genpd);
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	ret = apple_pmgr_ps_set_auto_pm_locked(ps, enable);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_set_auto_pm);
 
 /**
  * apple_pmgr_ps_cycle() - power gate a domain and turn it on again
