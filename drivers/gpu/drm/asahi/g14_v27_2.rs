@@ -721,7 +721,9 @@ pub(crate) fn start<'a>(
             if step == "boot job" {
                 root.log_boot_job(dev);
                 root.log_dispatch_state(dev);
-                fault.log(dev);
+                if gpu_powered(asc.fender()) {
+                    fault.log(dev);
+                }
             }
             halt_unowned(dev, peer, root, asc, booted);
             core::mem::forget(window);
