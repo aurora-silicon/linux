@@ -25,6 +25,7 @@ static inline int apple_pmp_t6030_gpu_ready(void)
 {
 	return -ENODEV;
 }
+
 static inline int apple_pmp_t602x_agx_vote(bool enable)
 {
 	return -ENODEV;
