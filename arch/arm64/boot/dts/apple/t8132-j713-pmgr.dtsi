@@ -98,11 +98,11 @@
 };
 
 &ps_scodec {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_scodec_streaming {
-	status = "disabled";
+	status = "okay";
 };
 
 /* The DCP powers these down while the display is off. */

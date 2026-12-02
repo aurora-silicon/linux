@@ -2404,6 +2404,10 @@ struct apple_cio_hw {
     bool sleep_removes_domains;
     bool restart_on_wake;
     bool phy_shared_with_dwc3;
+    bool strict_power_cycle;
+    bool mxwrap;
+    bool lstx_explicit;
+    bool strict_fw_ready;
     bool psd_power_cycle;
     bool stop_at_reboot;
     bool sleep_router_on_stop;
@@ -2672,6 +2676,7 @@ static void apple_cio_cpu_halt(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_lstx_hold(struct apple_cio *acio, bool high) { (void)acio; (void)high; }
 static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_release_domains(struct apple_cio *acio) { (void)acio; released++; }
+static void apple_cio_power_down(struct apple_cio *acio) { apple_cio_release_domains(acio); }
 /* PRODUCTION */
 static struct device dev;
 static struct platform_device nhi;
@@ -3039,7 +3044,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
             '\t\tif ((wanted & PCIE_LINK_STATE_L1_SS_PCIPM) & ~deferred_state) {'),
         'drop-worker-err-rearm-deferred': (
             '\t\tif (!(READ_ONCE(link->aspm_sleep_disable) &\n'
-            '\t\t      PCIE_LINK_STATE_L1SS))\n'
+            '\t\t      (PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1SS)))\n'
             '\t\t\tWRITE_ONCE(parent->aspm_pcipm_deferred, 1);',
             '\t\tif (false)\n'
             '\t\t\tWRITE_ONCE(parent->aspm_pcipm_deferred, 1);'),

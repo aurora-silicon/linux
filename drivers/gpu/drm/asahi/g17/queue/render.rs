@@ -599,7 +599,7 @@ impl Pair {
             heapmeta_va: target.heap,
             tpc_va: self.memory.target.tpc_va(),
             tpc_size: layout.tpc_size as u64,
-            gtp_va: self.memory.target.gtp_va(&layout)?,
+            gtp_va: self.memory.target.gtp_va(ordinal, &layout)?,
             deflake_va: deflake,
             ta_status_va: ta_status,
             mesh_storage,
@@ -885,8 +885,10 @@ impl Pair {
         let parents = self.kicks.each_ref().map(kick::Queue::parent);
         let work = packet.completion.work_state()?;
         // A channel moves to this pair only after every publication made through it is
-        // visible on both of its rings (the stamps cover ordinal + 1).
-        let work_slot = work.render_channel(self.slot, |old, published| {
+        // visible on both of its rings (the stamps cover ordinal + 1). Once the G17P queue
+        // records carry a work slot, only that channel serves this graph.
+        let required = self.memory.graph.work_slot;
+        let work_slot = work.render_channel(self.slot, required, |old, published| {
             host.stamps(old).is_ok_and(|stamps| {
                 stamps.into_iter().all(|stamp| retirement::stamp_covers(stamp, published))
             })
@@ -3508,14 +3510,10 @@ impl Pair {
             return Err(EBUSY);
         }
         alloc.uat.vm_context_mask(context.vm())?;
-        // On M5 only the same logical context (a pool rebind) keeps the graph:
-        // any other context gets its own graph and queue records, and a live
-        // queue record is never retargeted.
-        let keep_graph = if self.memory.graph.is_m5() {
-            Arc::ptr_eq(self.context(), &context)
-        } else {
-            Arc::ptr_eq(self.context().status(), context.status())
-        };
+        // Only the same logical context (a pool rebind) keeps the graph: any
+        // other context, even of the same VM, gets its own graph and queue
+        // records, so a queue record is never retargeted in place.
+        let keep_graph = Arc::ptr_eq(self.context(), &context);
         let (memory, aliases, kicks) = if keep_graph {
             if metrics.is_some() || buffer_id.is_some() || pm_generation.is_some() {
                 return Err(EINVAL);
@@ -3594,11 +3592,11 @@ impl Pair {
         let foreign = binding.memory.is_some();
         let same_context = Arc::ptr_eq(self.context(), &binding.context);
         if let Some(memory) = binding.memory.as_mut() {
-            // A VM holds one graph's pool mappings per slot. On M5 a new
-            // context of the same VM gets its own graph: move the drained
-            // outgoing graph's mappings out first, and back if the install fails.
+            // A VM holds one graph's pool mappings per slot. A new context of
+            // the same VM gets its own graph: move the drained outgoing graph's
+            // mappings out first, and back if the install fails.
             let same_vm = Arc::ptr_eq(self.context().status(), binding.context.status());
-            let moved = if self.memory.graph.is_m5() && same_vm {
+            let moved = if same_vm {
                 self.memory.take_pool_mappings()
             } else {
                 None
@@ -3630,11 +3628,11 @@ impl Pair {
                     }
                 }
             }
-        } else {
-            // The same logical context keeps its M5 queue records: their host
-            // words already name it, and a rewrite would store firmware-owned
-            // words back while the previous kick may still execute.
-            self.memory.set_owner(self.qids(), &binding.context, !same_context)?;
+        } else if !self.memory.names_owner(self.qids(), &binding.context)? {
+            // The same logical context keeps its queue records, which already
+            // name it. They are never rewritten: a store could revert, or be
+            // missed by, a firmware-cached line of a queue that ran before.
+            return Err(EINVAL);
         }
         let wait_for_pool_release = self.memory.graph.is_m5()
             && same_context

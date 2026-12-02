@@ -273,6 +273,13 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/phandle
         description: PMGR power state of the GPU, used as a demand input.
 
+      apple,ane-cpu-opp:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          An OPP in the table of the CPU cluster whose frequency sets the
+          Neural Engine's speed. While ANE work is in flight that cluster is
+          held at or above the OPP's frequency.
+
       apple,smc:
         $ref: /schemas/types.yaml#/definitions/phandle
         description:
@@ -293,6 +300,30 @@ patternProperties:
           MHz, as the ADT's cpu-low-power-frequency-max has it. The low-power
           platform profile holds the CPU clusters to it, up to the next
           frequency of their tables.
+
+      apple,low-power-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Optional power target in milliwatts for the low-power platform
+          profile, as the boot loader takes it from the ADT's
+          pkg-lpm-power-target. With apple,smc, the profile holds the SMC's
+          apple,power-key-id reading at it with the CPU clusters' ceilings
+          (and, with apple,low-power-gpu-cap, the GPU's power budget).
+
+      apple,power-key-id:
+        $ref: /schemas/types.yaml#/definitions/string
+        pattern: "^[A-Za-z0-9#!]{4}$"
+        description:
+          The four-character SMC key of the power reading (a float in watts)
+          the low-power platform profile holds at apple,low-power-mw.
+          Defaults to PHPC.
+
+      apple,low-power-gpu-cap:
+        type: boolean
+        description:
+          The low-power profile's power limit also caps the GPU's power
+          budget, and takes its steps there first while the GPU is busy,
+          before the CPU clusters' ceilings.
 
       apple,low-power-smc-notice:
         type: boolean

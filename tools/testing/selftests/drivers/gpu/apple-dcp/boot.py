@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 # Copyright 2026 Ryan Murray
 """RTKit event dispatch and ACK policies with public synthetic messages."""
+import re
+
 from common import block
 
 def oslog(root):
@@ -259,6 +261,7 @@ def _v27_prelude(root):
         'static enum dcp_firmware_version dcp_v27_method_table(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
+        'static bool dcp_ext272_admitted(',
         'static enum dcp_firmware_version dcp_check_firmware_version(',
     ))
     return r'''
@@ -399,6 +402,10 @@ def v27_panel_handoff(root):
     match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
     profile = block(source, 'static void dcp_apply_dt_profile(')
+    internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
+    layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
+        block(source, f'static const struct dcp_s2r_layout {name} =') + ';\n'
+        for name in sorted(set(re.findall(r'\.s2r_layout = &(\w+),', match))))
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -418,6 +425,9 @@ struct apple_dcp_hw_data {
     const char *iboot_handoff;
     unsigned num_dptx_ports;
     u8 firmware_dma_bits;
+    /* Set in the T6030 profile, not read by dcp_apply_dt_profile(). */
+    bool afk_name_fallback, v27_early_stop;
+    const struct dcp_s2r_layout *s2r_layout;
 };
 struct apple_dcp {
     struct device *dev;
@@ -441,7 +451,7 @@ static int of_property_read_variable_u32_array(struct device_node *np, const cha
 /* All probes see the same DART aperture and panel-only topology. */
 static u8 dcp_dart_dma_bits(struct device_node *np) { return 41; }
 static bool dcp_is_internal_panel_only(struct apple_dcp *dcp) { return true; }
-''' + match + '\n' + profile + r'''
+''' + layouts + match + '\n' + profile + r'''
 static void check(struct apple_dcp_hw_data hw, struct device_node node, bool live)
 {
     struct device dev = { .of_node = &node };

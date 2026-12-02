@@ -38,6 +38,16 @@
 	firmware-name = "apple/tpmtfw-j514s.bin";
 };
 
+&port00 {
+	/* CLKREQ# routed on AP GPIO 163 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
+&port01 {
+	/* CLKREQ# routed on AP GPIO 164 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
 &wifi0 {
 	brcm,board-type = "apple,texa";
 };
@@ -99,9 +109,8 @@
 
 /*
  * Touch ID sensor (Mesa 0x3352, J514s ADT /arm-io/spi2/mesa): power on
- * NUB GPIO 33, active high. As on J613, the data-ready line (AP GPIO 200)
- * is left out, so the driver polls until its trigger is confirmed. Native
- * chip select only.
+ * NUB GPIO 33 (active high), data-ready IRQ on AP GPIO 200 (rising edge),
+ * native chip select only.
  */
 &spi2 {
 	status = "okay";
@@ -110,6 +119,8 @@
 &mesa {
 	status = "okay";
 	enable-gpios = <&pinctrl_nub 33 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <200 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/* Per-device factory data from this Mac's own iBoot system container. */
