@@ -105,14 +105,15 @@ config DRM_ASAHI_M3_T8122
 	  are not affected.
 
 config DRM_ASAHI_G14_V27_2
-	bool "Apple G14G on GPU firmware 27.2"
+	bool "Apple G13G/G14G on GPU firmware 27.2"
 	depends on DRM_ASAHI
-	# The firmware's UAT is adopted through the G15 backend's handoff helpers.
-	depends on DRM_ASAHI_G15
+	# The firmware's UAT is adopted through the shared handoff helpers,
+	# as the T8122 runtime does, without needing the G15 backend.
+	select DRM_ASAHI_UAT_ADOPTION
 	default y
 	help
-	  Start an M2 GPU (G14G) whose boot loader reports GPU firmware
-	  27.2, and register a DRM device on it. Clients use
+	  Start an M1 (G13G) or M2 (G14G) GPU whose boot loader reports
+	  GPU firmware 27.2, and register a DRM device on it. Clients use
 	  the shared submission interface for compute and rendering.
 	  Other GPUs and firmware versions are not affected.
 

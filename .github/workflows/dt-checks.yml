@@ -36,7 +36,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: dt-checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # One group per PR for the event whose jobs run; the skipped twin cancels nothing.
+  group: dt-checks-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
   cancel-in-progress: true
 
 env:

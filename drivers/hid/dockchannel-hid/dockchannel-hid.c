@@ -167,6 +167,7 @@ struct dchid_iface {
 	struct hid_device *hid;
 	struct workqueue_struct *wq;
 
+	/* Freezes the descriptor from queueing through successful registration. */
 	bool creating;
 	struct work_struct create_work;
 
@@ -276,6 +277,8 @@ static ssize_t apple_layout_id_show(struct device *dev,
 
 static DEVICE_ATTR_RO(apple_layout_id);
 
+static void dchid_create_interface_work(struct work_struct *ws);
+
 static struct dchid_iface *
 dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 {
@@ -377,6 +380,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	init_completion(&iface->ready);
 	mutex_init(&iface->out_mutex);
 	spin_lock_init(&iface->resp_lock);
+	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
 	if (!iface->wq)
 		goto err_put_node;
@@ -483,6 +487,18 @@ static int dchid_send(struct dchid_iface *iface, u32 flags, void *msg, size_t si
 	return ret;
 }
 
+static void dchid_retire_cmd(struct dchid_iface *iface)
+{
+	/* Serialize retirement with the ACK checks and response copy. */
+	spin_lock(&iface->resp_lock);
+	iface->tx_seq++;
+	iface->out_report = -1;
+	iface->out_flags = 0;
+	iface->resp_buf = NULL;
+	iface->resp_size = 0;
+	spin_unlock(&iface->resp_lock);
+}
+
 static int dchid_cmd_retcode(struct dchid_iface *iface, u32 type, u32 req,
 			     void *data, size_t size, void *resp_buf,
 			     size_t resp_size, u32 *retcode_out)
@@ -531,13 +547,7 @@ done:
 	 * Retire the command before the caller's buffer goes away: an
 	 * acknowledgment that arrives from now on no longer matches it.
 	 */
-	spin_lock(&iface->resp_lock);
-	iface->tx_seq++;
-	iface->out_report = -1;
-	iface->out_flags = 0;
-	iface->resp_buf = NULL;
-	iface->resp_size = 0;
-	spin_unlock(&iface->resp_lock);
+	dchid_retire_cmd(iface);
 	mutex_unlock(&iface->out_mutex);
 	if (retcode_out)
 		*retcode_out = fw_retcode;
@@ -711,6 +721,12 @@ static int dchid_set_own_lines(struct dchid_iface *iface, u8 state)
 	}
 	/* The AFE reset is held as-is from probe; set its direction with the level. */
 	return gpiod_direction_output(iface->reset, !on);
+}
+
+static void dchid_enter_pm2_fallback(struct dchid_iface *iface)
+{
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->reset = iface->dchid->afe_reset;
 }
 
 /*
@@ -1015,9 +1031,9 @@ static int dchid_start_interface(struct dchid_iface *iface)
 				dev_info(iface->dchid->dev,
 					 "%s: power method 1 rejected (0x%x); retrying with power method 2\n",
 					 iface->name, fw_retcode);
-				iface->power_method = DCHID_POWER_METHOD_2;
+				dchid_enter_pm2_fallback(iface);
 				if (iface->dchid->inherited_mtp) {
-					ret = gpiod_direction_output(iface->dchid->afe_reset, 1);
+					ret = gpiod_direction_output(iface->reset, 1);
 					if (ret < 0)
 						goto err;
 					fsleep(50 * USEC_PER_MSEC);
@@ -1078,6 +1094,17 @@ static void dchid_stop(struct hid_device *hdev)
 		device_remove_file(&hdev->dev, &dev_attr_apple_layout_id);
 }
 
+static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
+{
+	if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(timeout_ms))) {
+		iface->starting = false;
+		dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
+		return -ETIMEDOUT;
+	}
+	iface->starting = false;
+	return 0;
+}
+
 static int dchid_open(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
@@ -1094,10 +1121,9 @@ static int dchid_open(struct hid_device *hdev)
 
 		timeout_ms = iface->power_method == DCHID_POWER_METHOD_2 ?
 			     PM2_START_TIMEOUT_MS : START_TIMEOUT_MS;
-		if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(timeout_ms))) {
-			dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
-			return -ETIMEDOUT;
-		}
+		ret = dchid_wait_ready(iface, timeout_ms);
+		if (ret < 0)
+			return ret;
 	}
 
 	/* Pairs with the acquire in dchid_handle_report(); publishes iface->hid. */
@@ -1183,17 +1209,26 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	ret = dchid_enable_interface(iface);
 	if (ret < 0) {
 		dev_warn(dchid->dev, "Failed to enable %s: %d\n", iface->name, ret);
-		return;
+		goto failed;
 	}
 
 	iface->deferred = false;
 
 	hid = hid_allocate_device();
-	if (IS_ERR(hid))
-		return;
+	if (IS_ERR(hid)) {
+		dev_warn(dchid->dev, "Failed to allocate HID device %s: %ld\n",
+			 iface->name, PTR_ERR(hid));
+		goto failed;
+	}
 
 	snprintf(hid->name, sizeof(hid->name), "Apple MTP %s", iface->name);
-	snprintf(hid->phys, sizeof(hid->phys), "%s.%d (%s)",
+	/*
+	 * Use '-' rather than '.' before the interface index: libinput's
+	 * libinput-device-group strips from the last '.' when no '-' follows
+	 * it, which collapsed non-hyphenated interfaces like 'keyboard' and
+	 * 'kiwi' into one device group while leaving 'multi-touch' separate.
+	 */
+	snprintf(hid->phys, sizeof(hid->phys), "%s-%d (%s)",
 		 dev_name(dchid->dev), iface->index, iface->name);
 	strscpy(hid->uniq, dchid->serial, sizeof(hid->uniq));
 
@@ -1231,19 +1266,25 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	if (ret < 0) {
 		iface->hid = NULL;
 		hid_destroy_device(hid);
-		dev_warn(iface->dchid->dev, "Failed to register hid device %s\n", iface->name);
+		dev_warn(dchid->dev, "Failed to register HID device %s: %d\n", iface->name, ret);
+		goto failed;
 	}
+	return;
+
+failed:
+	/* Allow a later init to replace the descriptor only after cleanup. */
+	smp_store_release(&iface->creating, false);
 }
 
 static int dchid_create_interface(struct dchid_iface *iface)
 {
 	if (READ_ONCE(iface->dchid->stopping))
 		return -ESHUTDOWN;
-	if (iface->creating)
+	/* Pairs with the failed worker's release after descriptor cleanup. */
+	if (smp_load_acquire(&iface->creating))
 		return -EBUSY;
 
 	iface->creating = true;
-	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	return queue_work(iface->dchid->new_iface_wq, &iface->create_work);
 }
 
@@ -1315,9 +1356,11 @@ static void dchid_handle_descriptor(struct dchid_iface *iface, void *hid_desc, s
 
 	/*
 	 * Once the interface is queued for creation the HID core may be
-	 * parsing its descriptor, which must then stay as it is.
+	 * parsing its descriptor, which must then stay as it is. A failed
+	 * worker releases it only after it has stopped using the descriptor.
 	 */
-	if (iface->hid || iface->creating) {
+	/* Pairs with the failed worker's release after descriptor cleanup. */
+	if (smp_load_acquire(&iface->creating) || iface->hid) {
 		dev_warn(iface->dchid->dev, "Tried to initialize already started interface %s!\n",
 			 iface->name);
 		return;
@@ -1669,24 +1712,26 @@ static void dchid_handle_ack(struct dchid_iface *iface, struct dchid_hdr *hdr, v
 	/* The command must not be retired between the checks and the copy. */
 	spin_lock(&iface->resp_lock);
 	if (shdr->flags != iface->out_flags) {
-		dev_err(iface->dchid->dev,
-			"Received unexpected flags 0x%x on ACK channel (expected 0x%x)\n",
-			shdr->flags, iface->out_flags);
+		dev_err_ratelimited(iface->dchid->dev,
+				    "Received unexpected flags 0x%x on ACK channel (expected 0x%x)\n",
+				    shdr->flags, iface->out_flags);
 		goto out;
 	}
 
 	if (shdr->length < 1) {
-		dev_err(iface->dchid->dev, "Received length 0 output report ack\n");
+		dev_err_ratelimited(iface->dchid->dev, "Received length 0 output report ack\n");
 		goto out;
 	}
 	if (iface->tx_seq != hdr->seq) {
-		dev_err(iface->dchid->dev, "Received ACK with bad seq (expected %d, got %d)\n",
-			iface->tx_seq, hdr->seq);
+		dev_err_ratelimited(iface->dchid->dev,
+				    "Received ACK with bad seq (expected %d, got %d)\n",
+				    iface->tx_seq, hdr->seq);
 		goto out;
 	}
 	if (iface->out_report != payload[0]) {
-		dev_err(iface->dchid->dev, "Received ACK with bad report (expected %d, got %d\n",
-			iface->out_report, payload[0]);
+		dev_err_ratelimited(iface->dchid->dev,
+				    "Received ACK with bad report (expected %d, got %d)\n",
+				    iface->out_report, payload[0]);
 		goto out;
 	}
 
