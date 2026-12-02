@@ -690,16 +690,16 @@ static void fixed_fill(const struct ane_h16_hwx *hwx)
 static int fw_load_snapshot(struct prog_fw *f, struct ane_h16_hwx_snapshot *snapshot,
 			    struct ane_h16_program **p)
 {
-	struct ane_h16_hwx hwx;
+	struct ane_h16_hwx *hwx = kunit_kzalloc(f->test, sizeof(*hwx), GFP_KERNEL);
 
-	if (!snapshot || ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &hwx))
+	if (!hwx || !snapshot || ane_h16_hwx_validate(snapshot->bytes, snapshot->size, hwx))
 		return -ENOMEM;
 	test_aux_size[ANE_H16_AUX_GENERIC] =
-		generic_fill(test_aux[ANE_H16_AUX_GENERIC], &hwx, TEST_GENERIC_BASE);
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], hwx, TEST_GENERIC_BASE);
 	test_aux_size[ANE_H16_AUX_OPERATION] =
-		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, &hwx,
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, hwx,
 			       TEST_GENERIC_BASE);
-	fixed_fill(&hwx);
+	fixed_fill(hwx);
 	return ane_h16_session_load(&f->s, snapshot, test_aux_ptr, test_aux_size, p);
 }
 
@@ -735,7 +735,7 @@ static void expect_empty(struct kunit *test, const u8 *load, unsigned int slot)
 static void program_add128_slots_test(struct kunit *test)
 {
 	static const u32 direction[3] = { 1, 2, 1 };
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch;
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX], scratch;
 	struct ane_h16_load_slot slots[ANE_H16_LOAD_SLOTS];
 	struct ane_h16_load_layout layout = {};
 	struct ane_h16_load_plan *plan = kunit_kzalloc(test, sizeof(*plan), GFP_KERNEL);
@@ -1302,7 +1302,7 @@ static void program_gate_hold_test(struct kunit *test)
 /* A linked program: the HWX scratch is a kernel buffer sent with every EXECUTE. */
 static void program_scratch_test(struct kunit *test)
 {
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch;
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX], scratch;
 	struct ane_h16_hwx_snapshot *snapshot = fw_snapshot(test, true, false);
 	struct ane_h16_hwx *hwx = kunit_kzalloc(test, sizeof(*hwx), GFP_KERNEL);
 	struct prog_fw *f = fw_create(test);
@@ -1414,18 +1414,19 @@ static void program_bad_operation_test(struct kunit *test)
 	struct prog_fw *f = fw_create(test);
 	struct ane_h16_hwx_snapshot *snapshot;
 	struct ane_h16_program *p = NULL;
-	struct ane_h16_hwx hwx;
+	struct ane_h16_hwx *hwx = kunit_kzalloc(test, sizeof(*hwx), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
 	snapshot = fw_snapshot(test, false, false);
 	KUNIT_ASSERT_NOT_NULL(test, snapshot);
-	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &hwx), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(snapshot->bytes, snapshot->size, hwx), 0);
 	test_aux_size[ANE_H16_AUX_GENERIC] =
-		generic_fill(test_aux[ANE_H16_AUX_GENERIC], &hwx, TEST_GENERIC_BASE);
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], hwx, TEST_GENERIC_BASE);
 	test_aux_size[ANE_H16_AUX_OPERATION] =
-		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, &hwx,
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, hwx,
 			       TEST_GENERIC_BASE);
-	fixed_fill(&hwx);
+	fixed_fill(hwx);
 	/* One record more than the section carries. */
 	put_unaligned_le32(get_unaligned_le32(test_aux[ANE_H16_AUX_OPERATION]) + 1,
 			   test_aux[ANE_H16_AUX_OPERATION]);
@@ -1783,7 +1784,7 @@ static void program_pool_test(struct kunit *test)
  */
 static int add128_dma_load(struct kunit *test, u32 header, u64 offset)
 {
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch = {};
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX], scratch = {};
 	struct ane_h16_hwx_snapshot *snapshot = kunit_kzalloc(test, sizeof(*snapshot),
 							      GFP_KERNEL);
 	u8 *hwx = sparse_bytes(test, add128_hwx_runs, ARRAY_SIZE(add128_hwx_runs),
@@ -1890,7 +1891,7 @@ static void mobilenet_sections(struct kunit *test, const void *aux[ANE_H16_AUX_C
  */
 static void program_sections_exact_test(struct kunit *test)
 {
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch = {};
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX], scratch = {};
 	struct ane_h16_hwx_snapshot *snapshot = kunit_kzalloc(test, sizeof(*snapshot),
 							      GFP_KERNEL);
 	size_t aux_size[ANE_H16_AUX_COUNT] = {
@@ -2073,7 +2074,7 @@ static void program_h17_hwx_test(struct kunit *test)
 static void program_h17_sections_test(struct kunit *test)
 {
 	struct ane_h16_hwx_snapshot *snapshot = mobilenet_snapshot(test);
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch = {};
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX], scratch = {};
 	const struct ane_h16_hwx *hwx;
 	const void *aux[ANE_H16_AUX_COUNT];
 	size_t aux_size[ANE_H16_AUX_COUNT];
