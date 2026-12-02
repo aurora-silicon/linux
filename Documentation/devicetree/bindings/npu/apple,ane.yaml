@@ -109,6 +109,8 @@ properties:
     minItems: 3
     maxItems: 3
 
+  dma-coherent: true
+
   power-domains:
     description:
       The power states the engine needs, five on T8103, six on T6000 with
