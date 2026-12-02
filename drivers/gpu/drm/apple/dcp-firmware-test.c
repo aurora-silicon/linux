@@ -679,6 +679,27 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 	dcp->ext_idle_err = -EIO;
 	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), -EIO);
 
+	/*
+	 * Positive off confirmation is required: DCP_EXT_POWER_ON with
+	 * ext_idle_domains_off set is not dark, and DCP_EXT_POWER_UNCERTAIN
+	 * propagates the saved error across both s2r_ext and v27.
+	 */
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_err = -EIO;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(dcp), -EIO);
+
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+	dcp->ext_idle_err = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(dcp), -ETIMEDOUT);
+
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	{
 		static const char compat[] = "apple,t6050-dcpext";
@@ -752,8 +773,331 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_domains_off);
 		KUNIT_EXPECT_TRUE(test, v27_dcp->crashed);
+
+		v27_dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+		v27_dcp->ext_idle_domains_off = true;
+		v27_dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+		v27_dcp->ext_idle_err = -ETIMEDOUT;
+		KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(v27_dcp));
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(v27_dcp), -ETIMEDOUT);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), -ETIMEDOUT);
+		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 	}
 #endif
+}
+
+struct dcp_test_legacy_wake_ctx {
+	struct apple_dcp dcp;
+	struct device dev;
+	struct device dcp_dart;
+	struct device disp_dart;
+	int gapf_ret;
+	int domains_on_ret;
+	int power_dark_ret;
+	int streams_ret;
+	unsigned int gapf_calls;
+	unsigned int domains_on_calls;
+	unsigned int power_dark_calls;
+	unsigned int streams_calls;
+	u32 fail_poll_offset;
+	u32 poll_offsets[4];
+	unsigned int poll_calls;
+};
+
+static struct dcp_test_legacy_wake_ctx *dcp_test_legacy_wake_cur;
+
+static void dcp_test_legacy_find_darts(struct apple_dcp *dcp)
+{
+}
+
+static void dcp_test_legacy_put_darts(struct apple_dcp *dcp)
+{
+}
+
+static int dcp_test_legacy_gapf_ready(struct device *dev)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = dcp_test_legacy_wake_cur;
+
+	ctx->gapf_calls++;
+	return ctx->gapf_ret;
+}
+
+static int dcp_test_legacy_ext_domains_on(struct apple_dcp *dcp)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = dcp_test_legacy_wake_cur;
+
+	ctx->domains_on_calls++;
+	if (!ctx->domains_on_ret) {
+		dcp->s2r_domains_up = true;
+		dcp->ext_idle_power = DCP_EXT_POWER_ON;
+		dcp->ext_idle_domains_off = false;
+	} else if (ctx->domains_on_ret != -ENODEV) {
+		dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+		dcp->ext_idle_domains_off = true;
+	}
+	return ctx->domains_on_ret;
+}
+
+static int dcp_test_legacy_poll_domain_off(struct apple_dcp *dcp, void __iomem *ps, u32 offset,
+					   bool ext_bits, bool member, u32 *val)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = dcp_test_legacy_wake_cur;
+
+	if (ctx->poll_calls < ARRAY_SIZE(ctx->poll_offsets))
+		ctx->poll_offsets[ctx->poll_calls] = offset;
+	ctx->poll_calls++;
+	if (offset == ctx->fail_poll_offset) {
+		*val = 0xf0;
+		return -ETIMEDOUT;
+	}
+	*val = ext_bits && !member ? BIT(8) : 0;
+	return 0;
+}
+
+static int dcp_test_legacy_power_dark(struct device *dev, bool dark)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = dcp_test_legacy_wake_cur;
+
+	ctx->power_dark_calls++;
+	return ctx->power_dark_ret;
+}
+
+static int dcp_test_legacy_display_streams(struct device *dev, u32 streams, bool on, bool flush)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = dcp_test_legacy_wake_cur;
+
+	ctx->streams_calls++;
+	return ctx->streams_ret;
+}
+
+static void dcp_test_legacy_wake_init(struct kunit *test,
+				      struct dcp_test_legacy_wake_ctx *ctx,
+				      void __iomem *coproc_reg)
+{
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->dev.init_name = "dcp-legacy-wake-test";
+	ctx->dcp_dart.init_name = "dcp-legacy-dcp-dart";
+	ctx->disp_dart.init_name = "dcp-legacy-disp-dart";
+	ctx->dcp.dev = &ctx->dev;
+	ctx->dcp.hw = apple_dcp_hw_t8142_dcpext;
+	ctx->dcp.hw.s2r_untested = false;
+	ctx->dcp.rtk = (void *)1;
+	ctx->dcp.coproc_reg = coproc_reg;
+	ctx->dcp.s2r_dcp_dart = &ctx->dcp_dart;
+	ctx->dcp.s2r_disp_dart = &ctx->disp_dart;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->dcp.s2r_domains_up = false;
+	mutex_init(&ctx->dcp.ext_idle_lock);
+	INIT_DELAYED_WORK(&ctx->dcp.ext_idle_wq, dcp_ext_idle_off_work);
+	ctx->dcp.ext_idle_initialized = true;
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+}
+
+/*
+ * Legacy s2r_ext idle-wake failures must never report a timed-out domain
+ * power-on or a DART restore failure after domain power-on as confirmed off.
+ */
+static void dcp_ext_idle_legacy_wake_failures(struct kunit *test)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	void __iomem *coproc_reg = (void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, coproc_reg);
+	dcp_test_legacy_wake_cur = ctx;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_test_legacy_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_test_legacy_put_darts);
+	kunit_activate_static_stub(test, dcp_s2r_dart_gapf_ready, dcp_test_legacy_gapf_ready);
+	kunit_activate_static_stub(test, dcp_s2r_ext_domains_on, dcp_test_legacy_ext_domains_on);
+	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark, dcp_test_legacy_power_dark);
+	kunit_activate_static_stub(test, dcp_s2r_dart_display_streams,
+				   dcp_test_legacy_display_streams);
+
+	/* 1. Legacy power-on timeout marks power uncertain and blocks dark suspend. */
+	dcp_test_legacy_wake_init(test, ctx, coproc_reg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, &ctx->dcp),
+			0);
+	ctx->domains_on_ret = -ETIMEDOUT;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(&ctx->dcp), -ETIMEDOUT);
+
+	/* 2. DART power-dark restore failure after domain power-on leaves power ON. */
+	dcp_test_legacy_wake_init(test, ctx, coproc_reg);
+	ctx->power_dark_ret = -EIO;
+	ctx->streams_ret = -EIO;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->power_dark_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), 0);
+	/* Suspend must take the active s2r_fw_down DART-stop path, not failed-dark. */
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(&ctx->dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->streams_calls, 1U);
+
+	/* 3. DART stream restore failure after domain power-on also leaves power ON. */
+	dcp_test_legacy_wake_init(test, ctx, coproc_reg);
+	ctx->streams_ret = -EIO;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->power_dark_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->streams_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(&ctx->dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->streams_calls, 2U);
+
+	/* 4. GAPF preflight failure skips domain power-on and preserves confirmed OFF. */
+	dcp_test_legacy_wake_init(test, ctx, coproc_reg);
+	ctx->gapf_ret = -EIO;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->gapf_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), 0);
+
+	/* 5. GAPF preflight failure also preserves prior UNCERTAIN power state. */
+	dcp_test_legacy_wake_init(test, ctx, coproc_reg);
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+	ctx->gapf_ret = -EIO;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->gapf_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), -EIO);
+}
+
+/*
+ * Legacy domain power-off (both layout and fixed-offset paths) must confirm
+ * off across CPU, FE, and SYS (when present) before recording DCP_EXT_POWER_OFF,
+ * and retain DCP_EXT_POWER_UNCERTAIN when any required domain check fails.
+ */
+static void dcp_ext_idle_legacy_domains_off(struct kunit *test)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	u32 *ps = kunit_kcalloc(test, 0x500 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	u32 *pmc = kunit_kzalloc(test, sizeof(*pmc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	KUNIT_ASSERT_NOT_NULL(test, pmc);
+	dcp_test_legacy_wake_cur = ctx;
+
+	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark, dcp_test_legacy_power_dark);
+	kunit_activate_static_stub(test, dcp_s2r_poll_domain_off, dcp_test_legacy_poll_domain_off);
+
+	/* 1. Layout path with SYS (T8142 dcpext): all three must confirm off. */
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->dcp.ext_idle_domains_off = false;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off_regs(&ctx->dcp, ps, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->poll_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[0], dcp_s2r_t8142_ext[0].disp_cpu);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[1], dcp_s2r_t8142_ext[0].disp_fe);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[2], dcp_s2r_t8142_ext[0].disp_sys);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = dcp_s2r_t8142_ext[0].disp_fe;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off_regs(&ctx->dcp, ps, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = dcp_s2r_t8142_ext[0].disp_sys;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off_regs(&ctx->dcp, ps, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = dcp_s2r_t8142_ext[0].disp_cpu;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off_regs(&ctx->dcp, ps, NULL, NULL), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+
+	/* 2. Layout path without SYS (T8103 dcpext): CPU and FE must confirm off. */
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.hw = apple_dcp_hw_t8103_dcpext;
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off_regs(&ctx->dcp, ps, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->poll_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[0], dcp_s2r_t8103_ext.disp_cpu);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[1], dcp_s2r_t8103_ext.disp_fe);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.hw = apple_dcp_hw_t8103_dcpext;
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = dcp_s2r_t8103_ext.disp_fe;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off_regs(&ctx->dcp, ps, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+
+	/* 3. Fixed-offset path (T8140 external): CPU, FE, and SYS must all confirm off. */
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.hw = apple_dcp_hw_t8140_external;
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_domains_off_regs(&ctx->dcp, ps, pmc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->poll_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[0], 0x328U);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[1], 0x320U);
+	KUNIT_EXPECT_EQ(test, ctx->poll_offsets[2], 0x288U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.hw = apple_dcp_hw_t8140_external;
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = 0x320;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_domains_off_regs(&ctx->dcp, ps, pmc), 0);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.hw = apple_dcp_hw_t8140_external;
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = 0x288;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_domains_off_regs(&ctx->dcp, ps, pmc), 0);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	ctx->dcp.hw = apple_dcp_hw_t8140_external;
+	ctx->dcp.s2r_disp_dart = NULL;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+	ctx->fail_poll_offset = 0x328;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_domains_off_regs(&ctx->dcp, ps, pmc), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
 }
 
 static struct kunit_case dcp_firmware_cases[] = {
@@ -766,6 +1110,8 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
+	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
+	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 	{}
 };
 
