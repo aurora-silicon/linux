@@ -576,6 +576,28 @@ config APPLE_DISPLAY_GATE_KUNIT_TEST
 	  status is never written. On T8132: keep the scanout DARTs of just the
 	  admitted HDMI, Type-C and internal display pipes.
 
+config APPLE_ADT_SYSFS
+	tristate "Export the Apple Device Tree read-only under /sys/firmware/apple/adt"
+	depends on OF && SYSFS
+	default y if ARCH_APPLE
+	help
+	  aura/m1n1 preserves the original Apple Device Tree (ADT) in a
+	  /reserved-memory node labelled "adt" (compatible = "phram").
+	  This driver maps that read-only region directly and exposes it to
+	  root at /sys/firmware/apple/adt without depending on the writable
+	  phram MTD driver (which is a loadable module and is blocked under
+	  kernel lockdown).
+
+config APPLE_ADT_SYSFS_KUNIT_TEST
+	tristate "KUnit tests for the Apple ADT sysfs export" if !KUNIT_ALL_TESTS
+	depends on KUNIT && APPLE_ADT_SYSFS
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the Apple ADT size, root header validation and
+	  read-only sysfs attribute helpers. Touches no hardware.
+
+	  If unsure, say N.
+
 config APPLE_AURORA_BOOT_SECURITY
 	tristate "Report how the boot chain verified this boot"
 	depends on OF
