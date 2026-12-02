@@ -217,7 +217,7 @@ macro_rules! asahi_of_device_table {
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t6020"),
-                    ProbeConfig::Legacy(&hw::t602x::HWCONFIG_T6020)
+                    ProbeConfig::LegacyWithG14Handoff(&hw::t602x::HWCONFIG_T6020)
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t6021"),
@@ -476,12 +476,22 @@ impl platform::Driver for AsahiPlatformDriver {
         if has_g14_handoff && compat.as_slice() == [27, 2, 0] {
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             {
-                let (registers, writable) = match cfg.gpu_gen {
-                    hw::GpuGen::G13 => (hw::t8103::REGISTERS_V27_2, hw::t8103::WRITABLE_V27_2),
-                    hw::GpuGen::G14 => (hw::t8112::REGISTERS_V27_2, hw::t8112::WRITABLE_V27_2),
+                // The register table is per chip: the windows outside SGX and the SGX layout
+                // differ between T8103, T8112 and T6020. The G14X firmware also takes the
+                // GPU's memory caches from the host.
+                let (registers, writable, active_mccs) = match cfg.chip_id {
+                    0x8103 => (hw::t8103::REGISTERS_V27_2, hw::t8103::WRITABLE_V27_2, None),
+                    0x8112 => (hw::t8112::REGISTERS_V27_2, hw::t8112::WRITABLE_V27_2, None),
+                    0x6020 => (
+                        hw::t602x::REGISTERS_V27_2_T6020,
+                        hw::t602x::WRITABLE_V27_2_T6020,
+                        Some(hw::t602x::ACTIVE_MCCS_V27_2_T6020),
+                    ),
                     _ => return Err(ENODEV),
                 };
-                return AsahiPlatformDriver::probe_g14_v27_2(pdev, cfg, registers, writable);
+                return AsahiPlatformDriver::probe_g14_v27_2(
+                    pdev, cfg, registers, writable, active_mccs,
+                );
             }
             #[cfg(not(CONFIG_DRM_ASAHI_G14_V27_2))]
             return Err(ENODEV);
@@ -584,9 +594,10 @@ impl AsahiPlatformDriver {
         cfg: &'static hw::HwConfig,
         registers: &'static [hw::RegisterV27_2],
         writable: u64,
+        active_mccs: Option<u64>,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         let crate::g14_v27_2::Started { backend, drm, binding, resources } =
-            crate::g14_v27_2::start(pdev, cfg, registers, writable)?;
+            crate::g14_v27_2::start(pdev, cfg, registers, writable, active_mccs)?;
         let gpu = backend.clone() as Arc<dyn gpu::Gpu>;
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored in the platform data and unregistered when it is
