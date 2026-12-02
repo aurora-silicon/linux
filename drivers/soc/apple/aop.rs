@@ -797,6 +797,18 @@ impl AFKEndpoint {
         }
         Ok(())
     }
+    /// A reply with no matching call after a hibernation restore is leftover
+    /// firmware completion for a request that is not in this kernel. Drop it
+    /// without a warning. Any other unmatched reply is still an error.
+    fn stale_reply_after_restore() -> Result<()> {
+        // SAFETY: only reads a flag the PM core keeps until the next snapshot.
+        if unsafe { bindings::pm_hibernate_is_restored() } {
+            Ok(())
+        } else {
+            Err(ENOENT)
+        }
+    }
+
     /// Counts a message the endpoint could not handle and logs it. The log
     /// is throttled to the powers of two of the count, so that a stream of
     /// such messages cannot flood it.
@@ -860,10 +872,13 @@ impl AFKEndpoint {
                     // while an abandoned one is outstanding, so at most one
                     // slot is in use and the reply belongs to it.
                     _ if client.epic_v4 => {
-                        self.calls.iter().position(|c| c.is_some()).ok_or(ENOENT)?
+                        match self.calls.iter().position(|c| c.is_some()) {
+                            Some(slot) => slot,
+                            None => return Self::stale_reply_after_restore(),
+                        }
                     }
                     _ if tag == 0 || tag > self.calls.len() => return Err(EINVAL),
-                    _ => return Err(ENOENT),
+                    _ => return Self::stale_reply_after_restore(),
                 };
                 let tag = slot + 1;
                 let (future, ret) = match self.calls[slot].take() {
@@ -871,15 +886,17 @@ impl AFKEndpoint {
                     Some(CallSlot::Abandoned) => {
                         // The late reply to a call that timed out; its slot
                         // is free again.
-                        dev_warn!(
-                            client.dev,
-                            "Late reply for tag {} on endpoint {}",
-                            tag,
-                            self.index
-                        );
+                        if Self::stale_reply_after_restore().is_err() {
+                            dev_warn!(
+                                client.dev,
+                                "Late reply for tag {} on endpoint {}",
+                                tag,
+                                self.index
+                            );
+                        }
                         return Ok(());
                     }
-                    None => return Err(ENOENT),
+                    None => return Self::stale_reply_after_restore(),
                 };
                 let extra_data = ret.map(|mut ret| {
                     let len = cmp::min(data.len() - 4, ret.len());
@@ -3225,11 +3242,20 @@ const HW_CFG_T6040: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
+/// T6040 (J616s) AFK sleep and wake order: the same endpoint sequence T6041
+/// uses. T6040 already used that order under the shared t604x compatible
+/// `apple,t6041-aop`. HW_CFG_T6040 itself stays empty so SoCs that copy it
+/// do not inherit a T604x-only sequence.
+const HW_CFG_T6040_AFK: AopHwConfig = AopHwConfig {
+    sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
+    wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
+    ..HW_CFG_T6040
+};
 /// T6041 (J616C): as T6040, with the AFK sleep and wake order macOS 26.6.2 uses on the J616C
 /// (trace, 8 Nov 2026: sleep to these endpoints in this order, then the AP idle notice).
 const HW_CFG_T6041: AopHwConfig = AopHwConfig {
-    sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
-    wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
+    sleep_endpoints: HW_CFG_T6040_AFK.sleep_endpoints,
+    wake_endpoints: HW_CFG_T6040_AFK.wake_endpoints,
     ..HW_CFG_T6040
 };
 /// T8132 (J713): as T6040. The bootloader hands the AOP over the same way, with
@@ -3394,6 +3420,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6031-aop")), &HW_CFG_T6030),
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
         (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
+        (of::DeviceId::new(c_str!("apple,t6040-aop")), &HW_CFG_T6040_AFK),
         (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6041),
         (of::DeviceId::new(c_str!("apple,t8132-aop")), &HW_CFG_T8132),
         (of::DeviceId::new(c_str!("apple,t6050-aop")), &HW_CFG_T6050),
