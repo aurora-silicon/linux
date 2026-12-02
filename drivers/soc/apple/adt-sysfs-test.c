@@ -219,6 +219,63 @@ static void apple_adt_test_clear_rng_seed_dup_name(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, buf, want, b.pos);
 }
 
+/*
+ * aura also takes "chosen@<unit>" as /chosen, older aura only "chosen". Both
+ * seeds they can read are cleared; "chosen-x" and the "chosen@2" after
+ * /chosen are read by neither and stay as they are.
+ */
+static void apple_adt_test_clear_rng_seed_unit_name(struct kunit *test)
+{
+	struct apple_adt_builder b = { .cap = APPLE_ADT_TEST_CAP };
+	u8 *buf = kunit_kzalloc(test, APPLE_ADT_TEST_CAP, GFP_KERNEL);
+	u8 *want = kunit_kzalloc(test, APPLE_ADT_TEST_CAP, GFP_KERNEL);
+	u8 secret[APPLE_ADT_TEST_SEED_LEN], decoy[16];
+	u8 *unit_seed, *seed;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	memset(secret, 0xa5, sizeof(secret));
+	memset(decoy, 0x5a, sizeof(decoy));
+	b.buf = buf;
+
+	apple_adt_put_node(test, &b, 1, 4);
+	apple_adt_put_name(test, &b, "device-tree");
+
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "chosen@1");
+	unit_seed = apple_adt_put_prop(test, &b, "random-seed", secret, sizeof(secret));
+
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "chosen-x");
+	apple_adt_put_prop(test, &b, "random-seed", decoy, sizeof(decoy));
+
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "chosen");
+	seed = apple_adt_put_prop(test, &b, "random-seed", secret, sizeof(secret));
+
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "chosen@2");
+	apple_adt_put_prop(test, &b, "random-seed", decoy, sizeof(decoy));
+
+	memcpy(want, buf, b.pos);
+	memset(want + (unit_seed - buf), 0, APPLE_ADT_TEST_SEED_LEN);
+	memset(want + (seed - buf), 0, APPLE_ADT_TEST_SEED_LEN);
+
+	KUNIT_EXPECT_EQ(test, apple_adt_clear_rng_seed(buf, b.pos), 2);
+	KUNIT_EXPECT_MEMEQ(test, buf, want, b.pos);
+
+	/* With no node named "chosen", aura takes "chosen@0". */
+	memset(buf, 0, APPLE_ADT_TEST_CAP);
+	b.pos = 0;
+	apple_adt_put_node(test, &b, 1, 1);
+	apple_adt_put_name(test, &b, "device-tree");
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "chosen@0");
+	seed = apple_adt_put_prop(test, &b, "random-seed", secret, sizeof(secret));
+	KUNIT_EXPECT_EQ(test, apple_adt_clear_rng_seed(buf, b.pos), 1);
+	KUNIT_EXPECT_NULL(test, memchr_inv(seed, 0, APPLE_ADT_TEST_SEED_LEN));
+}
+
 static void apple_adt_test_clear_rng_seed_bad_tree(struct kunit *test)
 {
 	struct apple_adt_builder b = { .cap = APPLE_ADT_TEST_CAP };
@@ -276,6 +333,7 @@ static struct kunit_case apple_adt_test_cases[] = {
 	KUNIT_CASE(apple_adt_test_simple_ro_attr),
 	KUNIT_CASE(apple_adt_test_clear_rng_seed),
 	KUNIT_CASE(apple_adt_test_clear_rng_seed_dup_name),
+	KUNIT_CASE(apple_adt_test_clear_rng_seed_unit_name),
 	KUNIT_CASE(apple_adt_test_clear_rng_seed_bad_tree),
 	{}
 };

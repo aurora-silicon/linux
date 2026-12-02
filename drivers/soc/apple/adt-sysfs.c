@@ -78,14 +78,15 @@ static u32 apple_adt_prop_len(const u8 *prop)
 /*
  * Check the extents of a node's properties and step over them. As in aura's
  * ADT lookup, only the first "name" property names the node, so a later
- * duplicate cannot make the walk stop at a node aura would not pick.
+ * duplicate cannot make the walk stop at a node aura would not pick. *name is
+ * that name, or NULL if there is none or it is not NUL-terminated.
  */
 static int apple_adt_node_props(struct apple_adt_cursor *c, u32 nprops,
-				bool *chosen)
+				const char **name)
 {
 	bool named = false;
 
-	*chosen = false;
+	*name = NULL;
 	for (u32 i = 0; i < nprops; i++) {
 		const u8 *prop = apple_adt_take(c, APPLE_ADT_PROP_HDR_SIZE);
 		const u8 *value;
@@ -99,8 +100,8 @@ static int apple_adt_node_props(struct apple_adt_cursor *c, u32 nprops,
 			return -EINVAL;
 		if (!named && !strcmp((const char *)prop, "name")) {
 			named = true;
-			*chosen = strnlen((const char *)value, len) < len &&
-				  !strcmp((const char *)value, "chosen");
+			if (strnlen((const char *)value, len) < len)
+				*name = (const char *)value;
 		}
 	}
 	return 0;
@@ -128,6 +129,11 @@ static int apple_adt_zero_seed(u8 *prop, u32 nprops)
  * used them, and macOS zeroes random-seed in its own ADT copy, so zero it
  * here before the ADT can be read.
  *
+ * aura takes the first top-level node named "chosen" or "chosen@<unit>" as
+ * /chosen (older aura: "chosen" only), so clear the seed of every
+ * "chosen@<unit>" node on the way and stop at the first "chosen". Either
+ * aura then reads a seed that is zero.
+ *
  * Return: the number of seed properties cleared, or -errno if the tree is
  * malformed before /chosen is reached.
  */
@@ -136,6 +142,7 @@ int apple_adt_clear_rng_seed(void *buf, size_t size)
 	struct apple_adt_cursor c = { .buf = buf, .size = size };
 	u32 pending[APPLE_ADT_MAX_DEPTH];
 	unsigned int depth = 0;
+	int cleared = 0;
 
 	/* Walk the nodes in order: each node's children follow its properties. */
 	pending[0] = 1;
@@ -143,12 +150,13 @@ int apple_adt_clear_rng_seed(void *buf, size_t size)
 		const u8 *hdr;
 		u8 *props;
 		u32 nprops, nchildren;
-		bool chosen;
+		const char *name;
+		size_t n;
 		int ret;
 
 		if (!pending[depth]) {
 			if (!depth)
-				return 0;
+				return cleared;
 			depth--;
 			continue;
 		}
@@ -163,12 +171,15 @@ int apple_adt_clear_rng_seed(void *buf, size_t size)
 			return -E2BIG;
 
 		props = c.buf + c.pos;
-		ret = apple_adt_node_props(&c, nprops, &chosen);
+		ret = apple_adt_node_props(&c, nprops, &name);
 		if (ret)
 			return ret;
 
-		if (depth == 1 && chosen)
-			return apple_adt_zero_seed(props, nprops);
+		n = depth == 1 && name ? str_has_prefix(name, "chosen") : 0;
+		if (n && !name[n])
+			return cleared + apple_adt_zero_seed(props, nprops);
+		if (n && name[n] == '@')
+			cleared += apple_adt_zero_seed(props, nprops);
 
 		if (nchildren) {
 			if (depth + 1 >= APPLE_ADT_MAX_DEPTH)
