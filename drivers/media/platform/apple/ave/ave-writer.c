@@ -783,6 +783,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	} else {
 		ave_start_put32(cmd, l->fps.numerator, p->fps_int);
 	}
+	/* A second copy of the integer rate: macOS 27.2.1 writes 60 at 60 fps (M5). */
+	ave_start_put32(cmd, l->fps_int_copy, p->fps_int);
 
 	/* Rate control */
 	/*
@@ -1248,11 +1250,22 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	if (l->bitrate)
 		ave_put32(cmd, l->bitrate,
 			  p->rc_mode == 3 && fw->kind == AVE_LAYOUT_6070 ? 0 : bitrate);
-	if (l->limits)
-		ave_put32(cmd, l->limits, p->limit_bytes ? 1 : 0);
-	if (l->limit_bytes && p->limit_bytes) {
-		ave_put64(cmd, l->limit_bytes, ave_f64(p->limit_bytes, 1));
-		ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+	{
+		u32 limit_bytes = p->limit_bytes;
+
+		if (fw->counted && p->rc_mode == AVE_RC_VBR && limit_bytes &&
+		    bitrate != p->bitrate)
+			limit_bytes = (p->bitrate_peak ?
+				       max(p->bitrate_peak, bitrate) :
+				       2ULL * bitrate) / 8;
+		if (l->limits)
+			ave_put32(cmd, l->limits, limit_bytes ? 1 : 0);
+		if (l->limit_bytes && limit_bytes) {
+			ave_put64(cmd, l->limit_bytes,
+				  ave_f64((u64)limit_bytes *
+					  (fw->counted ? 8 : 1), 1));
+			ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+		}
 	}
 	if (l->frame_type)
 		ave_put32(cmd, l->frame_type, pic.type);

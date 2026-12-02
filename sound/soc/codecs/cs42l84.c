@@ -56,9 +56,12 @@ struct cs42l84_private {
 	bool dsp_a;
 	int hs_type;
 	bool remote_active;
+	/* cirrus,ring-sense-detect: plug state from ring sense, tip sense masked */
+	bool ring_detect;
 	unsigned int remote_btn1_prev;
 	unsigned int remote_short_prev;
 	struct delayed_work remote_poll_work;
+	bool hp_adc_up_pending;
 	bool sleep_reset;
 };
 
@@ -246,10 +249,47 @@ static const struct snd_kcontrol_new cs42l84_dacb_mux_ctrl =
 static const struct snd_kcontrol_new cs42l84_sdout1_mux_ctrl =
 	SOC_DAPM_ENUM("SDOUT1 Select", cs42l84_sdout1_mux_enum);
 
+static void cs42l84_hp_adc_settle_event(struct cs42l84_private *cs42l84, int event)
+{
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		cs42l84->hp_adc_up_pending = true;
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		/*
+		 * Wait once for HP/ADC midrail supply stabilization before the
+		 * subsequent stream unmute starts the PLL and unmutes the DAC,
+		 * matching CS42L42_HP_ADC_EN_TIME_US.
+		 */
+		if (cs42l84->hp_adc_up_pending) {
+			usleep_range(CS42L84_HP_ADC_EN_TIME_US,
+				     CS42L84_HP_ADC_EN_TIME_US + 1000);
+			cs42l84->hp_adc_up_pending = false;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static int cs42l84_hp_adc_ev(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+
+	cs42l84_hp_adc_settle_event(cs42l84, event);
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 	/* Playback Path */
 	SND_SOC_DAPM_OUTPUT("HP"),
-	SND_SOC_DAPM_DAC("DAC", NULL, CS42L84_MSM_BLOCK_EN2, CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0),
+	SND_SOC_DAPM_DAC_E("DAC", NULL, CS42L84_MSM_BLOCK_EN2,
+			   CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0,
+			   cs42l84_hp_adc_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("DACA Select", SND_SOC_NOPM, 0, 0, &cs42l84_daca_mux_ctrl),
 	SND_SOC_DAPM_MUX("DACB Select", SND_SOC_NOPM, 0, 0, &cs42l84_dacb_mux_ctrl),
 	SND_SOC_DAPM_AIF_IN("SDIN1", NULL, 0, CS42L84_ASP_RX_EN, CS42L84_ASP_RX_EN_CH1_SHIFT, 0),
@@ -257,7 +297,10 @@ static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 
 	/* Capture Path */
 	SND_SOC_DAPM_INPUT("HS"),
-	SND_SOC_DAPM_ADC("ADC", NULL, CS42L84_MSM_BLOCK_EN2, CS42L84_MSM_BLOCK_EN2_ADC_SHIFT, 0),
+	SND_SOC_DAPM_ADC_E("ADC", NULL, CS42L84_MSM_BLOCK_EN2,
+			   CS42L84_MSM_BLOCK_EN2_ADC_SHIFT, 0,
+			   cs42l84_hp_adc_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("SDOUT1 Select", SND_SOC_NOPM, 0, 0, &cs42l84_sdout1_mux_ctrl),
 	SND_SOC_DAPM_AIF_OUT("SDOUT1", NULL, 0, CS42L84_ASP_TX_EN, CS42L84_ASP_TX_EN_CH1_SHIFT, 0),
 
@@ -317,7 +360,7 @@ static int cs42l84_component_probe(struct snd_soc_component *component)
 			CS42L84_ASP_CTL_TDM_MODE, 0);
 	snd_soc_component_update_bits(component, CS42L84_HP_VOL_CTL,
 			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS,
-			CS42L84_HP_VOL_CTL_ZERO_CROSS);
+			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS);
 
 	/* TDM settings */
 	snd_soc_component_update_bits(component, CS42L84_ASP_RX_CH1_CTL1,
@@ -646,10 +689,17 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	int ret;
 
 	if (mute) {
-		/* Mute the headphone */
-		if (stream == SNDRV_PCM_STREAM_PLAYBACK)
+		bool playback_active = (stream == SNDRV_PCM_STREAM_PLAYBACK) &&
+			(cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_PLAYBACK));
+
+		/* Mute the headphone and let the soft ramp settle while clocked */
+		if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			snd_soc_component_update_bits(component, CS42L84_DAC_CTL1,
 						      CS42L84_DAC_CTL1_UNMUTE, 0);
+			if (playback_active)
+				usleep_range(CS42L84_MUTE_RAMP_TIME_US,
+					     CS42L84_MUTE_RAMP_TIME_US + 5000);
+		}
 		cs42l84->stream_use &= ~(1 << stream);
 		if (!cs42l84->stream_use) {
 			/* Must disconnect PLL before stopping it */
@@ -1010,6 +1060,40 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 				irq_params_table[i].mask;
 	}
 
+	if (cs42l84->ring_detect) {
+		/*
+		 * The detect setup unmasks two more sources in 0x1480 (bits 5
+		 * and 6). Their status latches in REMOTE_BUTTON_STATUS1 and is
+		 * cleared by reading it. Unread, it holds the interrupt line
+		 * asserted for good.
+		 */
+		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
+		regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
+		current_ring_state = (((char)reg) &
+		      (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
+		      CS42L84_RS_PLUG_SHIFT;
+		if (current_ring_state == cs42l84->ring_state)
+			return IRQ_HANDLED;
+		cs42l84->ring_state = current_ring_state;
+		switch (current_ring_state) {
+		case CS42L84_PLUG:
+			dev_dbg(cs42l84->dev, "Plug event (ring sense)\n");
+			cs42l84->tip_state = CS42L84_PLUG;
+			cs42l84_detect_hs(cs42l84);
+			break;
+		case CS42L84_UNPLUG:
+			dev_dbg(cs42l84->dev, "Unplug event (ring sense)\n");
+			cs42l84->tip_state = CS42L84_UNPLUG;
+			cs42l84_revert_hs(cs42l84);
+			cs42l84->hs_type = 0;
+			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+			break;
+		default:
+			break;
+		}
+		return IRQ_HANDLED;
+	}
+
 	/* When handling plug sene IRQs, we only care about EITHER tip OR ring.
 	 * Ring is useless on remove, and is only useful on insert for
 	 * detecting if the plug state has changed AFTER we have handled the
@@ -1092,7 +1176,7 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 {
 	unsigned int reg;
 
-	/* Set up plug detection */
+	/* Set up plug detection, as cs42l84_plug_detect_regs[] lists it */
 	regmap_update_bits(cs42l84->regmap, CS42L84_MIC_DET_CTL4,
 			CS42L84_MIC_DET_CTL4_LATCH_TO_VP,
 			CS42L84_MIC_DET_CTL4_LATCH_TO_VP);
@@ -1143,6 +1227,50 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_CLAMP_DISABLE, 1, 1);
 
+}
+
+/*
+ * Ring-sense detection: plug state from ring sense, tip sense masked
+ * (TSRS_PLUG_INT_MASK = 0xfc). Probe and the resume after a deep sleep both
+ * end here, after cs42l84_setup_plug_detect().
+ */
+static void cs42l84_ring_detect_setup(struct cs42l84_private *cs42l84)
+{
+	unsigned int reg;
+
+	regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
+	cs42l84->ring_state = (((char)reg) &
+			      (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
+			      CS42L84_RS_PLUG_SHIFT;
+	cs42l84_set_interrupt_masks(cs42l84,
+				    CS42L84_TS_PLUG | CS42L84_TS_UNPLUG);
+}
+
+/*
+ * The detect block setup for ring-sense detection. Apart from
+ * TIP_SENSE_CTL2 these registers have no public description: the
+ * addresses and values were read off the I2C bus of a J604 (MacBook Pro
+ * 14-inch, M4) while macOS probed the codec, and are written in that
+ * order. What the single bits do is not known, and no other machine has
+ * been measured. Probe and the resume after a deep sleep both write it.
+ */
+static int cs42l84_ring_detect_init(struct cs42l84_private *cs42l84)
+{
+	struct regmap *regmap = cs42l84->regmap;
+	int ret;
+
+	ret = regmap_write(regmap, CS42L84_TIP_SENSE_CTL2,
+			   FIELD_PREP(CS42L84_TIP_SENSE_CTL2_MODE,
+				      CS42L84_TIP_SENSE_CTL2_MODE_SHORT_DET));
+	/* 0xc0 -> 0xe0. Forced: after a reset the cache already holds the value. */
+	if (!ret)
+		ret = regmap_write_bits(regmap, 0x1471, BIT(5), BIT(5));
+	if (!ret)
+		ret = regmap_write(regmap, 0x1478, 0x8f);
+	/* 0xe0 -> 0x80: bits 5 and 6 cleared, see cs42l84_irq_thread() */
+	if (!ret)
+		ret = regmap_write(regmap, 0x1480, 0x80);
+	return ret;
 }
 
 static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
@@ -1231,11 +1359,55 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	dev_info(&i2c_client->dev,
 		 "Cirrus Logic CS42L84, Revision: %02X\n", reg & 0xFF);
 
+	cs42l84->ring_detect = device_property_read_bool(&i2c_client->dev,
+							 "cirrus,ring-sense-detect");
+
+	/*
+	 * The interrupt is already requested. Keep its handler out until the
+	 * masks are written and the plug state it compares against is read:
+	 * the detect setup unmasks sources whose status is still latched.
+	 */
+	mutex_lock(&cs42l84->irq_lock);
+
+	if (cs42l84->ring_detect) {
+		ret = cs42l84_ring_detect_init(cs42l84);
+		if (ret) {
+			mutex_unlock(&cs42l84->irq_lock);
+			goto err_shutdown;
+		}
+		/* What the detect setup unmasks comes up latched (0x60): clear it. */
+		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
+	}
+
 	/* Setup plug detection */
 	cs42l84_setup_plug_detect(cs42l84);
 
-	/* Mask ring sense interrupts */
-	cs42l84_set_interrupt_masks(cs42l84, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+	/*
+	 * With ring-sense detection the plug state comes from ring sense and
+	 * tip sense stays masked (TSRS_PLUG_INT_MASK = 0xfc): on the J604 tip
+	 * sense keeps re-asserting with nothing plugged in, about 1000
+	 * interrupts and 2000 I2C transfers a second. Otherwise keep ring
+	 * sense masked until tip sense reports a plug.
+	 */
+	if (cs42l84->ring_detect) {
+		cs42l84_ring_detect_setup(cs42l84);
+		/*
+		 * A plug that is in already raises no ring interrupt, so run
+		 * the headset detection here, as resume does. The result is
+		 * reported when the machine driver sets the jack.
+		 */
+		if (cs42l84->ring_state == CS42L84_PLUG) {
+			cs42l84->tip_state = CS42L84_PLUG;
+			cs42l84_detect_hs(cs42l84);
+		} else {
+			cs42l84->tip_state = CS42L84_UNPLUG;
+		}
+	} else {
+		cs42l84_set_interrupt_masks(cs42l84,
+					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+	}
+
+	mutex_unlock(&cs42l84->irq_lock);
 
 	/* Register codec for machine driver */
 	ret = devm_snd_soc_register_component(&i2c_client->dev,
@@ -1268,6 +1440,77 @@ static void cs42l84_i2c_remove(struct i2c_client *i2c_client)
 	cancel_delayed_work_sync(&cs42l84->remote_poll_work);
 
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
+}
+
+/*
+ * The registers cs42l84_setup_plug_detect() turns plug detection on with, in
+ * its order. After a firmware sleep they are written back first, in this
+ * order, so the two must stay in step.
+ */
+static const unsigned int cs42l84_plug_detect_regs[] = {
+	CS42L84_MIC_DET_CTL4,
+	CS42L84_TIP_SENSE_CTL2,
+	CS42L84_RING_SENSE_CTL,
+	CS42L84_TIP_SENSE_CTL,
+	CS42L84_MSM_BLOCK_EN3,
+};
+
+static bool cs42l84_is_plug_detect_reg(unsigned int reg)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cs42l84_plug_detect_regs); i++) {
+		if (cs42l84_plug_detect_regs[i] == reg)
+			return true;
+	}
+	return false;
+}
+
+/* Write one cached register back, then clear what the write latched. */
+static int cs42l84_restore_reg(struct cs42l84_private *cs42l84, unsigned int reg)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regcache_sync_region(cs42l84->regmap, reg, reg);
+	if (ret)
+		return ret;
+	return regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_INT_STATUS, &status);
+}
+
+/*
+ * Write the cache back after the codec's reset. Turning tip and ring sensing
+ * on latches plug events at once, and so do some of the other writes; the
+ * remote button sources also come up latched. With the interrupt off, nothing
+ * reads them, and a codec left with a latched event stops answering the bus a
+ * write or two later. So plug detection goes first, in the probe's order, then
+ * every other register the cache holds, one at a time, with the status read
+ * after each write to clear what it latched, as the interrupt thread does.
+ */
+static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
+{
+	unsigned int i, reg, val, max = regmap_get_max_register(cs42l84->regmap);
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(cs42l84_plug_detect_regs); i++) {
+		ret = cs42l84_restore_reg(cs42l84, cs42l84_plug_detect_regs[i]);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &val);
+	if (ret)
+		return ret;
+
+	for (reg = 0; reg <= max; reg++) {
+		/* Plug detection is back already */
+		if (cs42l84_is_plug_detect_reg(reg) ||
+		    !regcache_reg_cached(cs42l84->regmap, reg))
+			continue;
+		ret = cs42l84_restore_reg(cs42l84, reg);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 /*
@@ -1308,6 +1551,7 @@ static int cs42l84_resume(struct device *dev)
 {
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
+	unsigned int reg;
 	int ret, devid;
 
 	if (!cs42l84->sleep_reset)
@@ -1330,6 +1574,7 @@ static int cs42l84_resume(struct device *dev)
 	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
 			   CS42L84_DAC_CTL1_UNMUTE, 0);
 	cs42l84->stream_use = 0;
+	cs42l84->hp_adc_up_pending = false;
 
 	/* Out of reset, as in probe */
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 1);
@@ -1346,17 +1591,48 @@ static int cs42l84_resume(struct device *dev)
 	/* The revision was read into the cache at probe; it isn't ours to write. */
 	regcache_drop_region(cs42l84->regmap, CS42L84_REVID, CS42L84_REVID);
 
-	ret = regcache_sync(cs42l84->regmap);
+	/* The detect setup probe wrote, before the cache is written back. */
+	if (cs42l84->ring_detect) {
+		ret = cs42l84_ring_detect_init(cs42l84);
+		if (ret)
+			goto err;
+	}
+
+	ret = cs42l84_restore_regs(cs42l84);
 	if (ret)
 		goto err;
 
+	/*
+	 * cs42l84_ring_detect_init() and the cache sync wrote the detect
+	 * setup back, so the remote status latch is set again: clear it as
+	 * probe does.
+	 */
+	if (cs42l84->ring_detect)
+		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
+
 	/* The plug may have changed while the codec was down: detect it again. */
 	cs42l84_setup_plug_detect(cs42l84);
-	cs42l84->ring_state = CS42L84_UNPLUG;
-	if (cs42l84->tip_state == CS42L84_PLUG) {
+	if (cs42l84->ring_detect) {
+		/* As in probe: ring sense reports the plug, tip sense stays masked. */
+		cs42l84_ring_detect_setup(cs42l84);
+		if (cs42l84->ring_state == CS42L84_PLUG) {
+			cs42l84->tip_state = CS42L84_PLUG;
+			cs42l84_detect_hs(cs42l84);
+		} else {
+			cs42l84->tip_state = CS42L84_UNPLUG;
+			/* As on an unplug: the cache may hold a headset's bias */
+			cs42l84_revert_hs(cs42l84);
+			cs42l84->hs_type = 0;
+			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+		}
+	} else if (cs42l84->tip_state == CS42L84_PLUG) {
+		cs42l84->ring_state = CS42L84_UNPLUG;
 		cs42l84_detect_hs(cs42l84);
 		cs42l84_set_interrupt_masks(cs42l84, 0);
 	} else {
+		cs42l84->ring_state = CS42L84_UNPLUG;
+		/* As on an unplug: the cache may hold a headset's bias */
+		cs42l84_revert_hs(cs42l84);
 		cs42l84->hs_type = 0;
 		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
 		cs42l84_set_interrupt_masks(cs42l84,
