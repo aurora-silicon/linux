@@ -1971,6 +1971,19 @@ impl Runtime {
         }
     }
 
+    /// Whether this backend keeps GPU firmware alive past `suspend_noirq` until the deep-sleep
+    /// commit hook runs, so genpd must not power off the GPU's attached power domain early.
+    pub(crate) fn holds_pd_in_firmware_sleep(&self) -> bool {
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        {
+            self.state.lock().as_ref().is_some_and(|state| state.commit_stop.is_some())
+        }
+        #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+        {
+            false
+        }
+    }
+
     /// After the sleep: warm-restarts the firmware after a real deep sleep, then publishes held work.
     pub(crate) fn sleep_complete(&self) {
         let mut guard = self.state.lock();
@@ -2303,6 +2316,9 @@ impl Backend {
 
     pub(crate) fn stop(&self) { self.runtime.stop(); }
     pub(crate) fn sleep_prepare(&self, deep: bool) -> Result { self.runtime.sleep_prepare(deep) }
+    pub(crate) fn holds_pd_in_firmware_sleep(&self) -> bool {
+        self.runtime.holds_pd_in_firmware_sleep()
+    }
     pub(crate) fn sleep_complete(&self) { self.runtime.sleep_complete() }
 }
 

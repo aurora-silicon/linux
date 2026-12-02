@@ -203,7 +203,8 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 	ret = wait_for_completion_timeout(&afkep->stopped,
 					  msecs_to_jiffies(afk_timeout_ms(afkep)));
 	if (ret <= 0) {
-		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x", afkep->endpoint);
+		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x\n",
+			afkep->endpoint);
 	}
 
 	spin_lock_irqsave(&afkep->lock, flags);

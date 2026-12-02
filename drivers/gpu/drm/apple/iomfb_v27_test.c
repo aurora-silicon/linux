@@ -88,7 +88,8 @@ static void v27_rt_bw_short_reply_test(struct kunit *test)
 	v27_rt_bw_fill((u8 *)&reply, sizeof(reply));
 	KUNIT_ASSERT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
 						  sizeof(request), V27_BW_SCRATCH,
-						  V27_BW_OFFSET, V27_BW_WINDOW), 0);
+						  V27_BW_OFFSET, V27_BW_WINDOW,
+						  false), 0);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(reply.config.scratch), V27_BW_SCRATCH);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(reply.config.clock_request), 0ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.status), 0U);
@@ -103,7 +104,8 @@ static void v27_rt_bw_extended_reply_test(struct kunit *test)
 	v27_rt_bw_fill((u8 *)&reply, sizeof(reply));
 	KUNIT_ASSERT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
 						  sizeof(request), V27_BW_SCRATCH,
-						  V27_BW_OFFSET, V27_BW_WINDOW), 0);
+						  V27_BW_OFFSET, V27_BW_WINDOW,
+						  false), 0);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(reply.config.scratch), V27_BW_SCRATCH);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(reply.config.clock_request), 0ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.scratch_offset), V27_BW_OFFSET);
@@ -113,7 +115,60 @@ static void v27_rt_bw_extended_reply_test(struct kunit *test)
 	/* The last 8 bytes of the window are still a whole slot. */
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
 						  sizeof(request), V27_BW_SCRATCH,
-						  V27_BW_WINDOW - 8, V27_BW_WINDOW), 0);
+						  V27_BW_WINDOW - 8, V27_BW_WINDOW,
+						  false), 0);
+}
+
+/* Doorbell-backed 4-byte scratch slots leave the extended slot fields clear. */
+static void v27_rt_bw_doorbell_reply_test(struct kunit *test)
+{
+	struct apple_dcp_h17p_rt_bw_request request = { 0 };
+	struct dcp_v27_rt_bw_extended_reply reply, before;
+
+	/* 4-byte aligned offset (e.g. 0x14) succeeds with zero slot offset/size. */
+	v27_rt_bw_fill((u8 *)&reply, sizeof(reply));
+	KUNIT_ASSERT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  0x14, V27_BW_WINDOW, true), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(reply.config.scratch), V27_BW_SCRATCH);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(reply.config.clock_request), 0ULL);
+	KUNIT_EXPECT_EQ(test, reply.unknown_10, 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.scratch_offset), 0U);
+	KUNIT_EXPECT_EQ(test, reply.unknown_18, 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.scratch_size), 0U);
+	KUNIT_EXPECT_EQ(test, reply.unknown_20[0], 0U);
+	KUNIT_EXPECT_EQ(test, reply.unknown_20[1], 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.status), 0U);
+
+	/* 8-byte aligned doorbell slot (e.g. 0x18) also leaves slot fields clear. */
+	v27_rt_bw_fill((u8 *)&reply, sizeof(reply));
+	KUNIT_ASSERT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  0x18, V27_BW_WINDOW, true), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.scratch_offset), 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(reply.scratch_size), 0U);
+
+	/* The last 4 bytes of the window still fit a 4-byte register. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  V27_BW_WINDOW - 4, V27_BW_WINDOW,
+						  true), 0);
+
+	/* Misaligned or out-of-window doorbell slots fail without writing out. */
+	v27_rt_bw_fill((u8 *)&reply, sizeof(reply));
+	before = reply;
+	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  0x12, V27_BW_WINDOW, true),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  0, 2, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  V27_BW_WINDOW, V27_BW_WINDOW,
+						  true), -EINVAL);
+	KUNIT_EXPECT_MEMEQ(test, &reply, &before, sizeof(reply));
 }
 
 /* A short request, an unknown reply size or a null config writes nothing. */
@@ -132,28 +187,29 @@ static void v27_rt_bw_malformed_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(out, 0x2c, &request, 0,
 						  V27_BW_SCRATCH, V27_BW_OFFSET,
-						  V27_BW_WINDOW), -EINVAL);
+						  V27_BW_WINDOW, false), -EINVAL);
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(out, 0x14, &request, 3,
 						  V27_BW_SCRATCH, V27_BW_OFFSET,
-						  V27_BW_WINDOW), -EINVAL);
+						  V27_BW_WINDOW, false), -EINVAL);
 	for (i = 0; i < ARRAY_SIZE(bad_out); i++)
 		KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(out, bad_out[i], &request,
 							  sizeof(request),
 							  V27_BW_SCRATCH,
 							  V27_BW_OFFSET,
-							  V27_BW_WINDOW), -EINVAL);
+							  V27_BW_WINDOW, false),
+				-EINVAL);
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(out, 0x14, &null_config,
 						  sizeof(null_config),
 						  V27_BW_SCRATCH, V27_BW_OFFSET,
-						  V27_BW_WINDOW), -EINVAL);
+						  V27_BW_WINDOW, false), -EINVAL);
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(out, 0x2c, &null_config,
 						  sizeof(null_config),
 						  V27_BW_SCRATCH, V27_BW_OFFSET,
-						  V27_BW_WINDOW), -EINVAL);
+						  V27_BW_WINDOW, false), -EINVAL);
 	KUNIT_EXPECT_MEMEQ(test, out, before, sizeof(out));
 }
 
-/* The extended reply refuses a slot with fewer than 8 bytes mapped. */
+/* The extended reply refuses slots that are unaligned or under 8 bytes. */
 static void v27_rt_bw_short_slot_test(struct kunit *test)
 {
 	struct apple_dcp_h17p_rt_bw_request request = { 0 };
@@ -162,19 +218,24 @@ static void v27_rt_bw_short_slot_test(struct kunit *test)
 	v27_rt_bw_fill((u8 *)&reply, sizeof(reply));
 	before = reply;
 
+	/* A 4-byte aligned offset cannot hold an 8-byte slot in device memory. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
+						  sizeof(request), V27_BW_SCRATCH,
+						  0x14, V27_BW_WINDOW, false),
+			-EINVAL);
 	/* A 4-byte slot at the end of the window */
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
 						  sizeof(request), V27_BW_SCRATCH,
-						  V27_BW_WINDOW - 4, V27_BW_WINDOW),
-			-EINVAL);
+						  V27_BW_WINDOW - 4, V27_BW_WINDOW,
+						  false), -EINVAL);
 	/* A window of only 4 bytes, and an offset past the window */
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
 						  sizeof(request), V27_BW_SCRATCH,
-						  0, 4), -EINVAL);
+						  0, 4, false), -EINVAL);
 	KUNIT_EXPECT_EQ(test, dcp_v27_rt_bw_reply(&reply, sizeof(reply), &request,
 						  sizeof(request), V27_BW_SCRATCH,
-						  V27_BW_WINDOW, V27_BW_WINDOW),
-			-EINVAL);
+						  V27_BW_WINDOW, V27_BW_WINDOW,
+						  false), -EINVAL);
 	KUNIT_EXPECT_MEMEQ(test, &reply, &before, sizeof(reply));
 }
 
@@ -184,6 +245,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_rt_bw_short_reply_test),
 	KUNIT_CASE(v27_rt_bw_extended_reply_test),
+	KUNIT_CASE(v27_rt_bw_doorbell_reply_test),
 	KUNIT_CASE(v27_rt_bw_malformed_test),
 	KUNIT_CASE(v27_rt_bw_short_slot_test),
 	{}
