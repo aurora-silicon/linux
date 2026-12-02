@@ -972,14 +972,21 @@ impl Firmware {
         if self.effort.applied() != 0 && thermal::requested() {
             self.governor.note_activity(now);
         }
+        // The low-power profile's GPU power cap (CLPC), applied while the GPU is busy.
+        let cap = self.port.power_cap_mw();
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
-        // gone) only the fan assistance runs (FanBoost::apply). A budget the controller left
-        // below the calibrated maximum goes back, and a failed write is retried.
+        // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
+        // controller left below the calibrated maximum (or the cap) goes back, and a failed write
+        // is retried.
         if !thermal::enabled() {
-            if let Some(budget) = self.governor.restore() {
+            let busy = thermal::requested() && self.governor.recent_activity(now);
+            let cap = if busy { cap } else { 0 };
+            if let Ok(current) = self.init.m5_power_budget() {
+                self.governor.set_maximum(current);
+            }
+            if let Some(budget) = self.governor.restore_capped(cap) {
                 self.publish_budget(budget);
             }
-            let busy = thermal::requested() && self.governor.recent_activity(now);
             let again = busy || fans || self.governor.pending();
             return Some((again, thermal::CpuAdvice::Release, busy));
         }
@@ -989,7 +996,7 @@ impl Firmware {
         self.governor.set_maximum(current);
         let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
-        let (publish, again) = self.governor.tick(temp_mc, power, clamped, now);
+        let (publish, again) = self.governor.tick(temp_mc, power, clamped, cap, now);
         if let Some(budget) = publish {
             self.publish_budget(budget);
         }

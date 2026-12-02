@@ -11577,7 +11577,7 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 		dcp_enable_typec_work(dcp);
 	if (ext && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
 	    !READ_ONCE(dcp->active_typec_route)) {
-		if (dcp->external_native) {
+		if (dcp->external_native || dcp->fixed_phy) {
 			dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
 		} else {
 			if (dcp->hdmi_pwren)
@@ -12429,12 +12429,7 @@ static int dcp_platform_suspend(struct device *dev)
 		 * its PHY and crossbar up again (dcp_fabric_hdmi_reinit()),
 		 * which needs the link down, so it is still released.
 		 */
-		if (!dcp->active_typec_route &&
-		    (dcp->external_native ||
-		     gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0)) {
-			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
-		}
+		dcp_hdmi_suspend(dcp);
 	}
 	/*
 	 * Set the device as a wakeup device, which forces its power

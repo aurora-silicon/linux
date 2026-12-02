@@ -171,7 +171,8 @@ ASAHI_TESTS = {
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     'apple-dart-dapf-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan'), out()),
+        + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
+                                   'ignore-orphan-r0', 'ignore-r0'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
@@ -283,8 +284,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
-        + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed', 'no-fabric',
-                                     'no-fabric-lock', 'no-resume-check'), []),
+        + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
+                                     'suspend-ignore-borrowed', 'no-fabric',
+                                     'no-native-unplug-fabric', 'native-unplug-gpio-error',
+                                     'no-fabric-lock', 'no-suspend-fabric-lock',
+                                     'no-resume-check', 'no-suspend-check',
+                                     'no-stale-dptx-release'), []),
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
