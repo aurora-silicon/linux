@@ -14,9 +14,10 @@ struct asahi_g17_commit *asahi_g17_commit_prepare(struct device *dev,
 						  struct apple_mbox *primary_mbox,
 						  struct apple_rtkit *secondary_rtk,
 						  struct apple_mbox *secondary_mbox, bool bridge);
-struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk,
-						  bool quiet, u64 sram_offset,
-						  size_t save_len, size_t restore_len);
+struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk);
+struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct apple_rtkit *rtk,
+						     bool quiet, u64 sram_offset,
+						     size_t save_len, size_t restore_len);
 struct asahi_g17_commit *asahi_g16_stop_now(struct device *dev, struct apple_rtkit *rtk,
 					    u64 sram_offset, size_t save_len, size_t restore_len);
 int asahi_g16_sram_restore(void);

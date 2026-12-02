@@ -702,8 +702,7 @@ bool asahi_g17_commit_required(void)
 
 /*
  * What a G16 stop touches: one firmware instance, whose control registers are the ASC's own,
- * no bridge, the GFX word, and the PMP's request for the GPU where the device tree names one
- * (apple,pmp-report-entry). Without one the vote stays through the sleep, as on T8132.
+ * no bridge, and the GFX word.
  */
 static struct asahi_g17_commit *asahi_g16_commit_alloc(struct device *dev,
 						       struct apple_rtkit *rtk)
@@ -729,7 +728,6 @@ static struct asahi_g17_commit *asahi_g16_commit_alloc(struct device *dev,
 		asahi_g17_commit_free(c);
 		return ERR_PTR(-ENODEV);
 	}
-	c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
 
 	return c;
 }
@@ -765,9 +763,9 @@ static int asahi_g16_commit_stop_quiet(void *data)
  * receive off (J516s: masked from .prepare instead, the firmware's messages went unanswered
  * through the suspend and its stop failed at the commit, PMU +4 0xff).
  */
-struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk,
-						  bool quiet, u64 sram_offset,
-						  size_t save_len, size_t restore_len)
+struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct apple_rtkit *rtk,
+						     bool quiet, u64 sram_offset,
+						     size_t save_len, size_t restore_len)
 {
 	struct asahi_g17_commit *c;
 	int ret;
@@ -781,6 +779,9 @@ struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct app
 			goto err;
 		c->g16_sram_saved = true;
 	}
+	/* The default stop leaves the PMP vote held. */
+	if (quiet || save_len)
+		c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
 	if (c->request) {
 		ret = apple_pmp_report_entry_commit_owned(c->request, true);
 		if (ret)
@@ -799,6 +800,11 @@ struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct app
 err:
 	asahi_g17_commit_free(c);
 	return ERR_PTR(ret);
+}
+
+struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk)
+{
+	return asahi_g16_commit_prepare_ex(dev, rtk, false, 0, 0, 0);
 }
 
 /*
@@ -883,6 +889,7 @@ struct asahi_g17_commit *asahi_g16_stop_now(struct device *dev, struct apple_rtk
 
 	c->ran = true;
 
+	c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
 	c->raise_ret = save_len ? asahi_g16_sram_save(dev, sram_offset, save_len, restore_len) : 0;
 
 	c->entry = readl(c->ps);

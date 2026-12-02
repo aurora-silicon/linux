@@ -41,7 +41,7 @@ const DRAIN_TICK_MS: i64 = 2;
 
 extern "C" {
     fn asahi_g16_tvm_enable(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
-    fn asahi_g16_commit_prepare(
+    fn asahi_g16_commit_prepare_ex(
         dev: *mut core::ffi::c_void,
         rtk: *mut bindings::apple_rtkit,
         quiet: bool,
@@ -227,7 +227,7 @@ impl Shared {
         let commit = unsafe {
             match stop {
                 SleepStop::Commit => {
-                    asahi_g16_commit_prepare(dev, rtk, quiet, start, save, restore)
+                    asahi_g16_commit_prepare_ex(dev, rtk, quiet, start, save, restore)
                 }
                 SleepStop::Prepare => asahi_g16_stop_now(dev, rtk, start, save, restore),
             }
@@ -255,7 +255,7 @@ impl Shared {
             return None;
         }
         let mut saved = self.sleep_ps.load(Ordering::Relaxed);
-        // SAFETY: `commit` came from `asahi_g16_commit_prepare` and is finished only once.
+        // SAFETY: `commit` came from prepare or stop_now and is finished only once.
         let stopped = unsafe { asahi_g17_commit_finish(commit, &mut saved) };
         self.sleep_ps.store(saved, Ordering::Relaxed);
         Some(stopped)
