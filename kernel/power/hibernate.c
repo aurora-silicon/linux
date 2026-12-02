@@ -935,6 +935,7 @@ static void hibernation_write_crumb(const char *what)
 {
 	static const char * const paths[] = {
 		"/var/log/hibernate-restore.crumb",
+		"/var/lib/hibernate-restore.crumb",
 		"/boot/hibernate-restore.crumb",
 	};
 	char buf[256];
@@ -951,8 +952,11 @@ static void hibernation_write_crumb(const char *what)
 		ssize_t w;
 
 		f = filp_open(paths[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-		if (IS_ERR(f))
+		if (IS_ERR(f)) {
+			pr_warn("crumb %s open failed (%ld)\n",
+				paths[i], PTR_ERR(f));
 			continue;
+		}
 		w = kernel_write(f, buf, n, &pos);
 		vfs_fsync(f, 0);
 		filp_close(f, NULL);
@@ -1055,6 +1059,16 @@ int hibernate(void)
 	}
 
 	pr_info("hibernation entry\n");
+	{
+		int wdt_err = apple_wdt_arm_hibernation_restore(0);
+
+		if (wdt_err)
+			pr_err("WD2 entry backstop failed (%d); continuing\n",
+			       wdt_err);
+		hibernation_write_crumb(
+			wdt_err ? "hibernation entry; WD2 backstop FAILED"
+				: "hibernation entry; WD2 backstop armed, about to snapshot/write");
+	}
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION);
 	if (error)
@@ -1112,14 +1126,17 @@ int hibernate(void)
 				flags |= SF_COMPRESSION_ALG_LZO;
 		}
 
-		pm_pr_dbg("Writing hibernation image.\n");
+		pr_info("writing hibernation image\n");
 		error = swsusp_write(flags);
 		swsusp_free();
 		if (!error) {
+			pr_info("image written, powering down\n");
 			if (hibernation_mode == HIBERNATION_TEST_RESUME)
 				snapshot_test = true;
 			else
 				power_down();
+		} else {
+			pr_err("image write failed (%d)\n", error);
 		}
 		in_suspend = 0;
 		pm_restore_gfp_mask();
