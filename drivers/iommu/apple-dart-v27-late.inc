@@ -604,7 +604,7 @@ static int apple_dart_v27_cycle_release(struct apple_dart_v27_cycle *c)
 	WRITE_ONCE(d->display_tlb_stale, true);
 	spin_unlock_irqrestore(&d->managed_lock, flags);
 
-	for (tries = 0; tries < 10000; tries++) {
+	for (tries = 0; ; tries++) {
 		bool stale = false;
 
 		spin_lock_irqsave(&d->managed_lock, flags);
@@ -634,10 +634,32 @@ static int apple_dart_v27_cycle_release(struct apple_dart_v27_cycle *c)
 				spin_unlock_irqrestore(&d->managed_lock, flags);
 				return ret;
 			}
+			spin_lock_irqsave(&d->managed_lock, flags);
+			if (!d->display_dark) {
+				scoped_guard(spinlock, &d->lock)
+					WRITE_ONCE(d->commands_gated, false);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return 0;
+			}
+			if (!d->display_dark_writers && !READ_ONCE(d->display_tlb_stale)) {
+				scoped_guard(spinlock, &d->lock)
+					WRITE_ONCE(d->commands_gated, false);
+				WRITE_ONCE(d->display_dark, false);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return 0;
+			}
+			spin_unlock_irqrestore(&d->managed_lock, flags);
+			if (tries == 10000)
+				break;
 			continue;
 		}
+		if (tries == 10000)
+			break;
 		usleep_range(10, 20);
 	}
+	spin_lock_irqsave(&d->managed_lock, flags);
+	WRITE_ONCE(d->display_tlb_stale, true);
+	spin_unlock_irqrestore(&d->managed_lock, flags);
 	dev_err(d->dev, "V27 DART cycle: dark writers did not drain at release\n");
 	return -EBUSY;
 }

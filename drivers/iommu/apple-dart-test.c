@@ -2098,7 +2098,7 @@ static int apple_dart_test_v27_cycle_off(struct apple_dart *dart,
 
 static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 {
-	struct apple_dart_test_dark_writer_ctx writer_ctx;
+	struct apple_dart_test_dark_writer_ctx *writer_ctx;
 	struct apple_dart_v27_cycle *cycle = NULL;
 	struct apple_dart *dart;
 	struct device *owner;
@@ -2112,6 +2112,9 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	dart->version = 0x0200;
 	spin_lock_init(&dart->lock);
 	spin_lock_init(&dart->managed_lock);
+
+	writer_ctx = kunit_kzalloc(test, sizeof(*writer_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, writer_ctx);
 
 	/* Failed dark-mode entry must abort before gating commands. */
 	dart->display_writers = 1;
@@ -2145,10 +2148,10 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	dart->display_tlb_stale = false;
 	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
 	KUNIT_ASSERT_NOT_NULL(test, cycle);
-	writer_ctx.dart = dart;
-	writer_ctx.published = false;
-	INIT_DELAYED_WORK(&writer_ctx.work, apple_dart_test_dark_writer_fn);
-	apple_dart_test_v27_writer_ctx = &writer_ctx;
+	writer_ctx->dart = dart;
+	writer_ctx->published = false;
+	INIT_DELAYED_WORK(&writer_ctx->work, apple_dart_test_dark_writer_fn);
+	apple_dart_test_v27_writer_ctx = writer_ctx;
 	apple_dart_test_v27_flush_calls = 0;
 	apple_dart_test_v27_flush_saw_published = false;
 	apple_dart_test_v27_flush_saw_dark_writers = 99;
@@ -2156,9 +2159,9 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	dart->display_tlb_stale = true;
 	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
 				   apple_dart_test_v27_cycle_flush_record);
-	schedule_delayed_work(&writer_ctx.work, usecs_to_jiffies(2000));
+	schedule_delayed_work(&writer_ctx->work, usecs_to_jiffies(2000));
 	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), 0);
-	flush_delayed_work(&writer_ctx.work);
+	flush_delayed_work(&writer_ctx->work);
 	apple_dart_test_v27_writer_ctx = NULL;
 	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, apple_dart_test_v27_flush_saw_published);
