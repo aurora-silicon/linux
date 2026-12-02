@@ -154,7 +154,7 @@ static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
 struct apple_epic_service {bool torndown; unsigned pins;};
 struct apple_dcp_afkep {int endpoint;};
 struct audiosrv_data {
-    struct lock srv_rwsem, plug_lock;
+    struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
     struct apple_epic_service *srv;
     bool plugged, is_open;
     u64 gen, v27_boot_gen;
@@ -173,6 +173,7 @@ static bool dcp_audiosrv_native_link(struct device *dev) {(void)dev; return nati
 static bool dcp_is_v14_7_external(const struct apple_dcp *dcp) {(void)dcp; return false;}
 static bool iomfb_v14_7_external_powered(struct apple_dcp *dcp) {(void)dcp; return true;}
 static bool dcp_is_v27_external(const struct apple_dcp *dcp) {(void)dcp; return v27;}
+static bool dcp_is_iboot_audio(const struct apple_dcp *dcp) {(void)dcp; return false;}
 static void av_v27_start(struct apple_dcp *dcp, struct apple_epic_service *srv) {(void)dcp; assert(srv->pins); v27_starts++;}
 static void dcpaud_connect(struct platform_device *pdev, bool plugged) {(void)pdev; (void)plugged; connects++;}
 static void dcpaud_disconnect(struct platform_device *pdev) {(void)pdev; disconnects++;}

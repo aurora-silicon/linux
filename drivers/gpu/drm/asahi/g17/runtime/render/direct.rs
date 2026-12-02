@@ -32,6 +32,11 @@ pub(in crate::g17::runtime) struct Loan {
     lease: PublicationLease,
     addresses: RenderAddresses,
     uat: Arc<crate::mmu::Uat>,
+    compute: [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    compute_count: usize,
+    fragment_compute:
+        [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    fragment_compute_count: usize,
 }
 
 enum DirectTarget {
@@ -213,6 +218,15 @@ impl crate::g17::Firmware {
         if self.recovery.pending() || self.recovery.generation() != generation {
             return Ok(None);
         }
+        // Check cross-pair dependencies before sampling host growth (which resets
+        // firmware page high-water): `Pair::own_dependencies` only sees `slot`, and
+        // `publication_barriers` skips same-owner renders covered by `wait_through[0]`,
+        // so any sibling pair with live prefix-covered work (resident or borrowed,
+        // under either `wait_through[0]` or `tiling_wait_through[0]`) must fall back
+        // to the device-mutex path.
+        if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
+            return Ok(None);
+        }
         let Ok(entry) = self.queues.render.entry_mut(slot) else {
             return Ok(None);
         };
@@ -250,6 +264,61 @@ impl crate::g17::Firmware {
                 self.init.stamp_addresses(qids[1])?,
             ],
         };
+        let mut compute = [crate::g17::fw::kick::KickDependency::ZERO;
+            crate::g17::pairs::COMPUTE_CHANNELS_MAX];
+        let mut compute_count = 0usize;
+        let mut fragment_compute = [crate::g17::fw::kick::KickDependency::ZERO;
+            crate::g17::pairs::COMPUTE_CHANNELS_MAX];
+        let mut fragment_compute_count = 0usize;
+        if packet.order.wait_through[1].unwrap_or(0) != 0
+            || packet.order.tiling_wait_through[1].unwrap_or(0) != 0
+        {
+            let recovery_state = crate::g17::recovery::Memory::recovery_state(&self.init)?;
+            if recovery_state != 0 {
+                return Ok(None);
+            }
+            for queue in self
+                .queues
+                .compute
+                .iter()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref())
+                .filter(|queue| queue.owner() == Some(owner))
+            {
+                let tiling = match queue.dependency(
+                    owner,
+                    packet.completion.status(),
+                    packet.order.tiling_wait_through[1],
+                    recovery_state,
+                ) {
+                    Ok(dep) => dep,
+                    Err(error) if error == EAGAIN => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if let Some(dep) = tiling {
+                    *compute.get_mut(compute_count).ok_or(EOVERFLOW)? = dep;
+                    compute_count += 1;
+                }
+                if packet.order.tiling_wait_through[1] != packet.order.wait_through[1] {
+                    let whole = match queue.dependency(
+                        owner,
+                        packet.completion.status(),
+                        packet.order.wait_through[1],
+                        recovery_state,
+                    ) {
+                        Ok(dep) => dep,
+                        Err(error) if error == EAGAIN => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(dep) = whole.filter(|dep| Some(*dep) != tiling) {
+                        *fragment_compute
+                            .get_mut(fragment_compute_count)
+                            .ok_or(EOVERFLOW)? = dep;
+                        fragment_compute_count += 1;
+                    }
+                }
+            }
+        }
         let (buffer, buffer_token) = match buffer_context {
             Some((context, pb_va)) => {
                 self.queues
@@ -293,6 +362,10 @@ impl crate::g17::Firmware {
             lease,
             addresses,
             uat: self.uat.clone(),
+            compute,
+            compute_count,
+            fragment_compute,
+            fragment_compute_count,
         }))
     }
 
@@ -357,15 +430,9 @@ impl Backend {
         slot: u8,
         deferred: &mut DeferredBatch,
     ) -> Option<Result> {
-        // A compute prefix needs the compute queue's state; leave it to the
-        // device-mutex path.
         if packet.is_published()
             || packet.cancel_requested()
             || packet.completion.status().get() != 0
-            || packet.order.wait_through[1].unwrap_or(0) != 0
-            // Only the device-mutex path resolves a staged render's tiling prefixes.
-            || matches!(&packet.command, crate::g17::command::Validated::Render { pass, .. }
-                if pass.stage_prefixes)
             || self.admission_open().is_err()
         {
             return None;
@@ -376,9 +443,7 @@ impl Backend {
             return None;
         }
         // Full effort is applied by the device-mutex path when it is not already.
-        if !port.note_submission() {
-            return None;
-        }
+        let mut direct = Some(port.begin_direct_submission()?);
         self.shared.note_submitter();
         self.shared.note_gpu_activity();
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Render) {
@@ -413,7 +478,12 @@ impl Backend {
                 dev: &dev,
                 uat: &loan.uat,
             };
-            pair.prepare(&alloc, packet, loan.addresses)?;
+            pair.prepare(
+                &alloc,
+                packet,
+                loan.addresses,
+                self.backlog.load(Ordering::Acquire) as usize,
+            )?;
             let render = port.render_lock();
             if !lease.is_current() {
                 return Err(EBUSY);
@@ -427,6 +497,12 @@ impl Backend {
                 DirectTarget::Legacy(port.observe_render_room(&render, priority)?.ok_or(EBUSY)?)
             };
             let mut dependencies = pair.own_dependencies(self.owner, packet)?;
+            dependencies.compute[..loan.compute_count]
+                .copy_from_slice(&loan.compute[..loan.compute_count]);
+            dependencies.compute_count = loan.compute_count;
+            dependencies.fragment_compute[..loan.fragment_compute_count]
+                .copy_from_slice(&loan.fragment_compute[..loan.fragment_compute_count]);
+            dependencies.fragment_compute_count = loan.fragment_compute_count;
             if let Some(footprint) = packet.footprint.as_ref() {
                 dependencies.hazard_count = self.admission.publication_barriers(
                     self.owner,
@@ -476,6 +552,9 @@ impl Backend {
             match (*state).as_deref_mut() {
                 Some(firmware) => {
                     let returned = firmware.return_render(slot, &mut loan, activation, packet);
+                    // `return_render` restored `entry.pair` under the device mutex, so any
+                    // subsequent event pass sees the published work in `render_in_flight()`.
+                    direct.take();
                     let returned = match returned {
                         // A completion arrived while the pair was lent. The event pass it would
                         // request takes the device mutex from another CPU after this owner's
@@ -497,7 +576,15 @@ impl Backend {
                                 // Retired by the next pass's observation, like any completion.
                                 FastRenderOutcome::Fallback => self.shared.queue_event_records(),
                                 FastRenderOutcome::Rescan => self.shared.queue_poll(),
-                                FastRenderOutcome::Done | FastRenderOutcome::Idle => {}
+                                // If this synchronous retirement left no renders in flight,
+                                // wake an idle check in case an earlier event pass saw the
+                                // pair lent as active and left IDLE_WORK unarmed.
+                                FastRenderOutcome::Done => {
+                                    if !firmware.queues.render_in_flight() {
+                                        self.shared.queue_idle(0);
+                                    }
+                                }
+                                FastRenderOutcome::Idle => {}
                             })
                         }
                         Ok(false) => Ok(()),
@@ -521,6 +608,7 @@ impl Backend {
             }
         };
         self.shared.note_changed();
+        drop(direct);
         drop(lease);
         if recovery_started {
             self.shared.queue_events();
