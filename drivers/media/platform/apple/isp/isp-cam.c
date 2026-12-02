@@ -947,25 +947,27 @@ static u64 isp_lsc_ratio(u64 m, u64 sum, u64 ref)
  *   g_t(k) = g_t(ref) * S(k) / S(ref) * r_t(k) / r_t(ref)
  *
  * where S is the sum of the stock gains, r_t = (sum of NVM planes) /
- * (NVM plane t), and ref is the point where S is lowest, the optical
- * centre of the stock tables. Every plane then leaves the same shape, so
- * a grey scene stays grey to the corners, and the centre keeps its stock
- * gains.
+ * (NVM plane t), and ref is the table point at the shading centre,
+ * @centre_dy shading-frame pixels below the frame's centre. Every plane
+ * then leaves the same shape, so a grey scene stays grey to the corners,
+ * and the centre keeps its stock gains.
  *
  * The NVM grid may be stored turned by 180 degrees against the tables.
  * Take the orientation whose colour ratios are closer to the stock ones.
  */
 static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 				     size_t len,
-				     const struct isp_permodule_lsc *lsc)
+				     const struct isp_permodule_lsc *lsc,
+				     int centre_dy)
 {
 	u32 lsc_size, w, h, plane_w, plane_h, sx, sy, gw, gh, n;
 	size_t sec = isp_setfile_find(data, len, 0xc003, &lsc_size);
 	s64 xq[ISP_LSC_MAX_GRID_X], yq[ISP_LSC_MAX_GRID_Y];
 	u64 m[4], sum, ref_sum, ref_r[4], ref_s[4], err[2] = {};
-	u64 ref_stock = U64_MAX;
+	u64 ref_stock = 0;
+	s64 cy;
 	void *tab[4];
-	u32 ref = 0;
+	u32 ref;
 	bool flip;
 	int t;
 
@@ -1012,21 +1014,19 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 			return false;
 	}
 
-	for (u32 k = 0; k < n; k++) {
-		u64 s = 0;
-
-		for (t = 0; t < 4; t++) {
-			u32 g = get_unaligned_le16(tab[t] + 2 * k);
-
-			if (!g)
+	for (u32 k = 0; k < n; k++)
+		for (t = 0; t < 4; t++)
+			if (!get_unaligned_le16(tab[t] + 2 * k))
 				return false;
-			s += g;
-		}
-		if (s < ref_stock) {
-			ref_stock = s;
-			ref = k;
-		}
-	}
+
+	/* The tables cover one colour plane: half the frame's pixels. */
+	cy = (s64)h / 2 + centre_dy;
+	if (cy <= 0 || cy >= h)
+		return false;
+	ref = min_t(u32, DIV_ROUND_CLOSEST((u32)cy / 2, sy), gh - 1) * gw +
+	      min_t(u32, DIV_ROUND_CLOSEST(w / 4, sx), gw - 1);
+	for (t = 0; t < 4; t++)
+		ref_stock += get_unaligned_le16(tab[t] + 2 * ref);
 	/* Stock colour ratios as plane / sum, the inverse of the NVM ones. */
 	for (t = 0; t < 4; t++)
 		ref_s[t] = div64_u64((u64)get_unaligned_le16(tab[t] + 2 * ref) << 16,
@@ -1148,7 +1148,7 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 
 	if (isp->lsc.valid)
 		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
-					 &isp->lsc);
+					 &isp->lsc, setfile->snf_centre_dy);
 	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
 			       setfile->snf_centre_dy);
 

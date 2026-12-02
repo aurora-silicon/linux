@@ -1213,7 +1213,7 @@ static void isp_test_unit_shading(struct kunit *test)
 		for (int t = 0; t < 4; t++)
 			stock_ref[t] = get_unaligned_le16(sec + 0x54 +
 					2 * (t * ISP_TEST_US_N + ref));
-		KUNIT_ASSERT_TRUE(test, isp_setfile_unit_shading(isp, data, len, &lsc));
+		KUNIT_ASSERT_TRUE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
 
 		for (int t = 0; t < 4; t++) {
 			u16 top = 0;
@@ -1246,10 +1246,12 @@ static void isp_test_unit_shading(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, copy);
 		memcpy(copy, data, len);
 		lsc.x_coords[2] = lsc.x_coords[1];
-		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc));
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
 		lsc.x_coords[2] = coords[2];
+		/* a shading centre below the frame */
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 600));
 		nvm[3 * ISP_TEST_US_N + 7] = cpu_to_le16(0xfc00);
-		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc));
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
 		KUNIT_EXPECT_MEMEQ(test, data, copy, len);
 	}
 }
