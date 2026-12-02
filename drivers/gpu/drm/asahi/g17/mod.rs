@@ -85,7 +85,7 @@ use kernel::{
     c_str,
     device::{self, Core},
     drm::gem::shmem,
-    impl_has_delayed_work, impl_has_work,
+    impl_has_delayed_work, impl_has_hr_timer, impl_has_work,
     io::{
         IoBase,
         IoSysMap,
@@ -97,13 +97,19 @@ use kernel::{
     sync::{
         aref::ARef,
         Arc,
+        ArcBorrow,
         CondVar,
         Mutex, //
     },
     time::{
         delay::fsleep,
+        hrtimer::{
+            ArcHrTimerHandle, HrTimer, HrTimerCallback, HrTimerCallbackContext, HrTimerPointer,
+            HrTimerRestart, RelativeMode,
+        },
         msecs_to_jiffies,
-        Delta, //
+        Delta,
+        Monotonic, //
     },
     types::{ForeignOwnable, Opaque},
     uapi,
@@ -806,8 +812,8 @@ struct Firmware {
     bridge: Bridge,
     /// Publication state shared with publishers that do not hold the device mutex.
     port: Arc<port::Port>,
-    /// Fast-path submissions already accounted by the idle check.
-    seen_submissions: u64,
+    /// Fast-path submission admissions and exits already accounted by the idle check.
+    direct_idle: power::DirectIdle,
     rings: channel::Rings,
     recovery: recovery::State,
     effort: power::Effort,
@@ -845,7 +851,7 @@ impl Drop for Firmware {
             secondary.stop();
         }
         self.primary.stop();
-        self.port.set_effort_full(false);
+        self.port.clear_effort_and_busy();
         self.primary.state.shared.set_full_effort_published(false);
         self.pool.stop_after_firmware();
         // RTKit destruction releases the mailbox power references. Clear the bridge while
@@ -944,10 +950,17 @@ impl Firmware {
     }
 
     /// One governor step with the hotspot temperature reading; returns whether to run again and
-    /// what the CPU ceiling should do (applied by the caller without the device lock).
+    /// what the CPU ceiling should do (applied by the caller without the device lock). `None`
+    /// while the firmware is stopped or crashed: the caller hands every actuator back.
     fn governor_tick(&mut self, temp_mc: Option<i32>, fans: bool)
-        -> (bool, thermal::CpuAdvice, bool)
+        -> Option<(bool, thermal::CpuAdvice, bool)>
     {
+        // A fault, its recovery, an unbind, a stop that keeps the firmware for outstanding
+        // preparations, or the sleep's commit: the firmware no longer runs, and its latched
+        // effort must not keep the fans boosted.
+        if !self.primary.running || power::Control::crashed(self) {
+            return None;
+        }
         let now = now_ns();
         // Work published since the last step, with or without the device mutex.
         let published = self.primary.state.shared.governor_activity_ns.swap(0, Ordering::AcqRel);
@@ -959,27 +972,39 @@ impl Firmware {
         if self.effort.applied() != 0 && thermal::requested() {
             self.governor.note_activity(now);
         }
-        // Without the budget controller only the fan assistance runs (FanBoost::apply).
+        // Without the budget controller (not requested, or the SoC die zone or its passive trip
+        // gone) only the fan assistance runs (FanBoost::apply). A budget the controller left
+        // below the calibrated maximum goes back, and a failed write is retried.
         if !thermal::enabled() {
+            if let Some(budget) = self.governor.restore() {
+                self.publish_budget(budget);
+            }
             let busy = thermal::requested() && self.governor.recent_activity(now);
-            return (busy || fans, thermal::CpuAdvice::Release, busy);
+            let again = busy || fans || self.governor.pending();
+            return Some((again, thermal::CpuAdvice::Release, busy));
         }
         let Ok(current) = self.init.m5_power_budget() else {
-            return (false, thermal::CpuAdvice::Release, false);
+            return Some((false, thermal::CpuAdvice::Release, false));
         };
         self.governor.set_maximum(current);
         let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
         let (publish, again) = self.governor.tick(temp_mc, power, clamped, now);
         if let Some(budget) = publish {
-            if self.init.publish_m5_power_budget(budget).is_err() {
-                return (false, thermal::CpuAdvice::Release, false);
-            }
+            self.publish_budget(budget);
         }
         let advice = self.governor.cpu_advice(power, now);
         let want_fans = self.governor.fans_wanted(now);
-        // Keep ticking while the fans are still boosted, so the hold can expire.
-        (again || fans, advice, want_fans)
+        // Keep ticking while the fans are still boosted, so the hold can expire, and while a
+        // budget write is owed.
+        Some((again || fans || self.governor.pending(), advice, want_fans))
+    }
+
+    /// Publishes a budget the governor returned; a failed write stays owed for the next step.
+    fn publish_budget(&mut self, budget: u32) {
+        if self.init.publish_m5_power_budget(budget).is_err() {
+            self.governor.publish_failed();
+        }
     }
 
     /// Restore the calibrated maximum budget (shutdown).
@@ -1048,13 +1073,20 @@ impl Firmware {
         );
     }
 
-    fn idle_check(&mut self, now_ns: u64, in_flight: bool) -> Result<Option<u64>> {
-        let submissions = self.port.submissions();
-        let submitted = submissions != self.seen_submissions;
-        self.seen_submissions = submissions;
-        if submitted {
-            self.effort.submit();
-        }
+    fn idle_check(
+        &mut self,
+        now_ns: u64,
+        in_flight: bool,
+        direct: port::DirectSnapshot,
+    ) -> Result<Option<u64>> {
+        let direct_publishing = direct.publishing || self.port.direct_publishing();
+        let active = self.direct_idle.observe(
+            &mut self.effort,
+            direct.submissions,
+            direct.exits,
+            in_flight,
+            direct_publishing,
+        );
         // A waiter or a busy run that began or ended since the last note moves the effort while
         // work streams. Skip a redundant Region C drop right before Effort::idle clears it to 0.
         if self.effort.streaming() {
@@ -1066,17 +1098,24 @@ impl Firmware {
             if self.effort.bound() {
                 self.port.lift_busy_if_below_top(now_ns);
             }
-            let active = in_flight || submitted;
             if (waiters || compute_waiters || bound) && !self.effort.will_clear(now_ns, active) {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
-        let effort = match self.effort.idle(now_ns, in_flight || submitted) {
+        let effort = match self.effort.idle(now_ns, active) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
-                self.port.set_effort_full(false);
-                if self.port.submissions() != submissions {
-                    self.port.set_effort_full(true);
+                // Close direct admission before checking for late publishers so a failed
+                // validation never drops CLPC demand, discards the busy-share window, or
+                // opens admission when effort was already off.
+                let was_open = self.port.direct_admission_open();
+                if was_open {
+                    self.port.close_direct_admission();
+                }
+                if self.port.submissions() != direct.submissions || self.port.direct_publishing() {
+                    if was_open {
+                        self.port.reopen_direct_admission();
+                    }
                     self.effort.submit();
                     return Ok(Some(power::IDLE_HOLD_NS));
                 }
@@ -1092,13 +1131,17 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, in_flight || submitted);
-        Ok([effort, hold, busy_recheck].into_iter().flatten().min())
+        let hold = self.idle_hold(now_ns, active, direct.submissions);
+        let direct_recheck = power::DirectIdle::recheck_delay(direct_publishing);
+        Ok([effort, hold, busy_recheck, direct_recheck]
+            .into_iter()
+            .flatten()
+            .min())
     }
 
     /// Drives the idle hold (see power::Hold); returns the delay in ns for its next check. A
     /// refused control (recovery in progress) is retried on a later check.
-    fn idle_hold(&mut self, now_ns: u64, in_flight: bool) -> Option<u64> {
+    fn idle_hold(&mut self, now_ns: u64, active: bool, submissions: u64) -> Option<u64> {
         const RETRY_NS: u64 = 1_000_000;
         // The M5 firmware powers the cores for work by its own policy, and under a host
         // hold J775D's core-power witness reads unpowered until the hold is released. M5
@@ -1110,7 +1153,7 @@ impl Firmware {
         for _ in 0..2 {
             match self
                 .hold
-                .step(now_ns, in_flight, self.effort.submissions(), hold_ms)
+                .step(now_ns, active, self.effort.submissions(), hold_ms)
             {
                 power::HoldAction::None => return None,
                 power::HoldAction::Recheck(delay) => return Some(delay),
@@ -1121,7 +1164,28 @@ impl Firmware {
                     self.hold.asserted();
                 }
                 power::HoldAction::Release => {
-                    if self.set_idle_control(true).is_err() {
+                    // Close direct admission through validation and control publication so a
+                    // lockless publisher cannot enter while AllowPowerOff is issued, even when
+                    // the hold delay was lowered back to the native firmware delay.
+                    let was_open = self.port.direct_admission_open();
+                    if was_open {
+                        self.port.close_direct_admission();
+                    }
+                    if self.port.submissions() != submissions || self.port.direct_publishing() {
+                        if was_open {
+                            self.port.reopen_direct_admission();
+                        }
+                        return Some(if hold_ms > power::FIRMWARE_IDLE_OFF_MS {
+                            u64::from(hold_ms) * 1_000_000
+                        } else {
+                            RETRY_NS
+                        });
+                    }
+                    let res = self.set_idle_control(true);
+                    if was_open {
+                        self.port.reopen_direct_admission();
+                    }
+                    if res.is_err() {
                         return Some(RETRY_NS);
                     }
                     self.hold.released();
@@ -1328,13 +1392,21 @@ struct Shared {
     housekeeping_ns: AtomicU64,
     #[pin]
     poll: DelayedWork<Shared, POLL_WORK>,
+    /// Active retirement rescan hrtimer, replacing 1-jiffy delayed-work waits while GPU work
+    /// stays in flight.
+    rescan_stopped: AtomicBool,
+    rescan_deadline_ns: AtomicU64,
+    #[pin]
+    rescan: HrTimer<Shared>,
+    #[pin]
+    rescan_handle: Mutex<Option<ArcHrTimerHandle<Shared>>>,
     #[pin]
     idle: DelayedWork<Shared, IDLE_WORK>,
     #[pin]
     housekeeping_timer: DelayedWork<Shared, HOUSEKEEPING_WORK>,
     /// M5: the thermal governor runs (the firmware has the host power budget word).
     governs: bool,
-    /// Non-M5 submission-capable device registered for compute-waiter effort wakeups.
+    /// Submission-capable device registered for compute-waiter effort wakeups.
     tracks_effort_wake: bool,
     /// Region C currently holds FULL_EFFORT; mirrored with `BELOW_FULL_COUNT` under
     /// `EFFORT_TARGETS` so steady-state compute waits take no lock.
@@ -1396,6 +1468,26 @@ impl_has_work! {
 impl_has_delayed_work! {
     impl HasDelayedWork<Shared, POLL_WORK> for Shared { self.poll }
 }
+impl_has_hr_timer! {
+    impl HasHrTimer<Self> for Shared {
+        mode: RelativeMode<Monotonic>, field: self.rescan
+    }
+}
+impl HrTimerCallback for Shared {
+    type Pointer<'a> = Arc<Self>;
+
+    fn run(this: ArcBorrow<'_, Self>, _ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
+        let this: Arc<Self> = this.into();
+        this.rescan_deadline_ns.store(0, Ordering::Release);
+        if !this.sleeping()
+            && !this.rescan_stopped.load(Ordering::Acquire)
+            && !this.crashed.load(Ordering::Acquire)
+        {
+            this.queue_event_records();
+        }
+        HrTimerRestart::NoRestart
+    }
+}
 impl_has_delayed_work! {
     impl HasDelayedWork<Shared, IDLE_WORK> for Shared { self.idle }
 }
@@ -1412,15 +1504,21 @@ impl WorkItem<GOVERNOR_WORK> for Shared {
         // Sensor reads may sleep: take them before the device lock.
         let temp = thermal::hotspot_temperature_mc();
         let fans = this.actuators.lock().fans.boosted();
-        let (again, advice, want_fans) = {
+        let tick = {
             let mut state = this.state.lock();
-            match (*state).as_deref_mut() {
-                Some(firmware) => firmware.governor_tick(temp, fans),
-                None => (false, thermal::CpuAdvice::Release, false),
-            }
+            (*state).as_deref_mut().and_then(|firmware| firmware.governor_tick(temp, fans))
         };
         // Frequency QoS updates and SMC accesses may sleep: outside the device lock.
-        this.actuators.lock().apply(advice, want_fans, temp, now_ns());
+        let again = match tick {
+            Some((again, advice, want_fans)) => {
+                this.actuators.lock().apply(advice, want_fans, temp, now_ns());
+                again
+            }
+            // The firmware stopped or crashed (Firmware::governor_tick), or is gone: every
+            // actuator goes back at once, without the fan hold, and the work runs again until
+            // they are back.
+            None => this.actuators.lock().stop(),
+        };
         if again {
             this.queue_governor();
         }
@@ -1630,8 +1728,8 @@ fn unregister_effort_target(shared: &Arc<Shared>) {
     drop(removed);
 }
 
-/// Wakes any non-M5 device still below `FULL_EFFORT` so a newly waited pure-compute dispatch
-/// lifts Region C effort to `FULL_EFFORT` immediately instead of waiting 16 ms.
+/// Wakes any submission-capable device still below `FULL_EFFORT` so a newly waited pure-compute
+/// dispatch lifts Region C effort to `FULL_EFFORT` immediately instead of waiting 16 ms.
 /// Safe in atomic `dma_fence->lock` context: lock-free once already at `FULL_EFFORT`, and
 /// `EFFORT_TARGETS` keeps every `Arc<Shared>` refcount >= 2 across `queue_event_records()`.
 pub(super) fn wake_for_compute_waiter() {
@@ -1811,7 +1909,48 @@ impl Shared {
     }
 
     fn queue_poll(self: &Arc<Self>) {
-        self.queue_poll_after(1);
+        // Sub-ms retirement rescan hrtimer: avoids 1-jiffy (4 ms at HZ=250) stalls when a
+        // completion's stamps or ring cursors lag its event notification.
+        const RESCAN_POLL_US: i64 = 50;
+        const RESCAN_POLL_NS: u64 = (RESCAN_POLL_US as u64) * 1_000;
+        if !self.submission_enabled
+            || self.sleeping()
+            || self.rescan_stopped.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let now = now_ns();
+        let armed_ns = self.rescan_deadline_ns.load(Ordering::Acquire);
+        if armed_ns != 0 && armed_ns > now {
+            return;
+        }
+        let mut handle = self.rescan_handle.lock();
+        if self.sleeping()
+            || self.rescan_stopped.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let armed_ns = self.rescan_deadline_ns.load(Ordering::Acquire);
+        if armed_ns != 0 && armed_ns > now {
+            return;
+        }
+        drop(handle.take());
+        self.rescan_deadline_ns
+            .store(now.saturating_add(RESCAN_POLL_NS), Ordering::Release);
+        *handle = Some(self.clone().start(Delta::from_micros(RESCAN_POLL_US)));
+    }
+
+    fn cancel_rescan(&self) {
+        let mut handle = self.rescan_handle.lock();
+        self.rescan_deadline_ns.store(0, Ordering::Release);
+        drop(handle.take());
+    }
+
+    fn disable_rescan(&self) {
+        self.rescan_stopped.store(true, Ordering::Release);
+        self.cancel_rescan();
     }
 
     fn queue_poll_after(self: &Arc<Self>, delay_ms: u32) {
@@ -1821,7 +1960,7 @@ impl Shared {
 
     fn queue_governor(self: &Arc<Self>) {
         if !self.governor_armed.swap(true, Ordering::AcqRel) {
-            let _ = workqueue::system_unbound().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
+            let _ = workqueue::system_dfl().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
                 self.clone(), msecs_to_jiffies(thermal::PERIOD_MS));
         }
     }
@@ -2033,7 +2172,16 @@ impl Gpu {
         let renders = availability::Availability::new()?;
         let traversal = runtime::traversal::Gate::new()?;
         let reclaim = runtime::teardown::ReclaimBatch::new()?;
-        let feed = feed::Feed::new(m5)?;
+        // Firmware command timestamps count the system time base at its own 24 MHz, not at
+        // the CPU counter's rate (CNTFRQ_EL0 is 1 GHz on T6040 and T8140).
+        let feed = feed::Feed::new(
+            if m5 {
+                &feed::Policy::M5
+            } else {
+                &feed::Policy::DEFAULT
+            },
+            crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ,
+        )?;
         let alternate = cfg.core_layout.cores.is_some_and(|(clusters, cores)| {
             clusters == id.num_clusters
                 && cores != active_cores
@@ -2108,10 +2256,14 @@ impl Gpu {
                 housekeeping: AtomicBool::new(true),
                 housekeeping_ns: AtomicU64::new(0),
                 poll <- new_delayed_work!("g17::Shared::poll"),
+                rescan_stopped: AtomicBool::new(false),
+                rescan_deadline_ns: AtomicU64::new(0),
+                rescan <- HrTimer::new(),
+                rescan_handle <- new_mutex!(None, "g17::Shared::rescan_handle"),
                 idle <- new_delayed_work!("g17::Shared::idle"),
                 housekeeping_timer <- new_delayed_work!("g17::Shared::housekeeping_timer"),
                 governs: m5,
-                tracks_effort_wake: !m5 && submits,
+                tracks_effort_wake: submits,
                 full_effort_published: AtomicBool::new(false),
                 governor <- new_delayed_work!("g17::Shared::governor"),
                 governor_armed: AtomicBool::new(false),
@@ -2448,7 +2600,7 @@ impl Gpu {
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
                 )?,
-                seen_submissions: 0,
+                direct_idle: power::DirectIdle::new(),
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
@@ -2529,7 +2681,6 @@ impl Gpu {
                 session.init.port_views(mailbox)?,
                 session.bridge.regs.clone(),
                 shared.variant.registration,
-                !shared.variant.m5_commands,
             )
             .inspect_err(at("port"))?;
         session
@@ -2656,7 +2807,7 @@ impl Gpu {
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
                 )?,
-                seen_submissions: 0,
+                direct_idle: power::DirectIdle::new(),
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
@@ -2715,7 +2866,6 @@ impl Gpu {
             session.init.port_views(mailbox)?,
             session.bridge.regs.clone(),
             shared.variant.registration,
-            !shared.variant.m5_commands,
         )?;
         session.uat.mirror_secondary_root()?;
         if cfg.fabric_bridge {
@@ -2825,6 +2975,7 @@ impl Gpu {
         self.shared.feed.begin_shutdown();
         self.shared.preparations.remove();
         self.shared.stop_queues();
+        self.shared.disable_rescan();
         self.shared.disable_timer(&self.shared.poll);
         self.shared.disable_timer(&self.shared.idle);
         self.shared.disable_timer(&self.shared.housekeeping_timer);
@@ -2937,7 +3088,7 @@ impl gpu::Gpu for Gpu {
             }
             // Only where firmware waits need it (runtime::backend's
             // firmware_sources_need_visible_completion), so userspace adds the flush only there.
-            if self.shared.m5_board.is_some_and(|board| board.completion_inputs()) {
+            if self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits()) {
                 features |= crate::file::DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
             }
             params.features |= features;
