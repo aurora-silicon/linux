@@ -46,7 +46,11 @@ impl Reader {
             freq_mhz_bits: w.freq_mhz,
             sgx_pstate: None,
         });
-        firmware.channels.telemetry.read(now_ns, hw, &self.1)
+        let out = firmware.channels.telemetry.read(now_ns, hw, &self.1);
+        if out.pstate_status == stats_m3::VALID {
+            firmware.channels.telemetry.note_valid_pstate();
+        }
+        out
     }
 
     pub(crate) fn suspend(&self, suspended: bool) {

@@ -242,6 +242,13 @@ impl Telemetry {
         self.powered_off = false;
     }
 
+    /// Remember that a valid hardware-derived pstate was exported so later
+    /// suspend, sleep-hold, or fault readouts report `STALE` rather than
+    /// `UNAVAILABLE` (including on the Extended profile with no stats ring).
+    pub(crate) fn note_valid_pstate(&mut self) {
+        self.had_pstate = true;
+    }
+
     /// PM suspend/resume boundary callback.
     ///
     /// Healthy backends must drain the firmware statistics ring *before*
@@ -350,6 +357,22 @@ impl Telemetry {
         hw: Option<HwPstateSnapshot>,
         table: &FreqTable,
     ) -> Readout {
+        self.read_with_suspended(now_ns, hw, table, self.suspended)
+    }
+
+    /// Build a suspended/asleep `Readout` without touching firmware rings or MMIO.
+    #[cfg(any(test, CONFIG_KUNIT, CONFIG_DRM_ASAHI_M3_T8122))]
+    pub(crate) fn read_suspended(&self, now_ns: u64, table: &FreqTable) -> Readout {
+        self.read_with_suspended(now_ns, None, table, true)
+    }
+
+    fn read_with_suspended(
+        &self,
+        now_ns: u64,
+        hw: Option<HwPstateSnapshot>,
+        table: &FreqTable,
+        suspended: bool,
+    ) -> Readout {
         let mut out = Readout {
             util_source: if self.supports_ring_util {
                 UTIL_SOURCE_TAG_04
@@ -368,7 +391,7 @@ impl Telemetry {
         } else {
             let expired =
                 now_ns < self.util_host_ns || now_ns.saturating_sub(self.util_host_ns) >= MAX_UTIL_AGE_NS;
-            if self.suspended {
+            if suspended {
                 out.util_status = if self.util_samples > 0 { STALE } else { UNAVAILABLE };
             } else if gated {
                 // Power-gated GPU cores execute no work: 0% idle is a real observation
@@ -396,7 +419,7 @@ impl Telemetry {
         }
 
         // Performance state & achieved frequency capability.
-        if self.suspended {
+        if suspended {
             out.pstate_status = if self.had_pstate || hw.is_some() {
                 STALE
             } else {
@@ -651,5 +674,43 @@ mod tests {
         let view = t.read(3_000_000_000, Some(stale_hw), &table);
         assert_eq!((view.pstate_status, view.pstate), (VALID, 7));
         assert_eq!(view.achieved_frequency_hz, 1_296_000_000);
+    }
+
+    #[test]
+    fn extended_profile_latches_pstate_across_suspend_hold_and_fault() {
+        let mut t = Telemetry::new(false);
+        let table = m3_table();
+        let hw = HwPstateSnapshot {
+            actual: 4,
+            current: 4,
+            freq_mhz_bits: 0,
+            sgx_pstate: Some(4),
+        };
+        let live = t.read(1_000_000_000, Some(hw), &table);
+        assert_eq!(live.util_source, UTIL_SOURCE_UNSUPPORTED);
+        assert_eq!(live.util_status, UNSUPPORTED);
+        assert_eq!(live.busy_status, UNSUPPORTED);
+        assert_eq!((live.pstate_status, live.pstate), (VALID, 4));
+        assert_eq!(live.achieved_frequency_hz, 954_000_000);
+        t.note_valid_pstate();
+
+        // PM suspend / aborted deep-sleep hold: no MMIO/hw snapshot is supplied,
+        // and pstate remains STALE rather than dropping to UNAVAILABLE.
+        t.suspend(true);
+        let held = t.read_suspended(2_000_000_000, &table);
+        assert_eq!(held.util_source, UTIL_SOURCE_UNSUPPORTED);
+        assert_eq!(held.util_status, UNSUPPORTED);
+        assert_eq!(held.busy_status, UNSUPPORTED);
+        assert_eq!(held.pstate_status, STALE);
+        assert_eq!(t.read(2_000_000_000, None, &table).pstate_status, STALE);
+
+        // Even if the PM flag is cleared independently, read_suspended still
+        // enforces the asleep/stopped-firmware STALE view without MMIO.
+        t.suspend(false);
+        assert_eq!(t.read_suspended(2_500_000_000, &table).pstate_status, STALE);
+
+        // Fault/unhealthy read after resume also stays STALE rather than UNAVAILABLE.
+        t.invalidate();
+        assert_eq!(t.read(3_000_000_000, None, &table).pstate_status, STALE);
     }
 }

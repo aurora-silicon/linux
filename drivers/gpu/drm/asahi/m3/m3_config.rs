@@ -580,6 +580,12 @@ impl Config {
         Ok(())
     }
 
+    /// Readout while the runtime is asleep or held stopped across an aborted
+    /// deep sleep: never touches MMIO or shared firmware rings.
+    pub(crate) fn read_asleep_stats(&self, now_ns: u64) -> crate::g17::telemetry::Readout {
+        self.telemetry.read_suspended(now_ns, &self.freq_table)
+    }
+
     pub(crate) fn read_qualified_stats(
         &mut self,
         device: &crate::m3::m3_device::Device,
@@ -621,7 +627,11 @@ impl Config {
                     sgx_pstate,
                 })
         };
-        self.telemetry.read(now_ns, hw, &self.freq_table)
+        let out = self.telemetry.read(now_ns, hw, &self.freq_table);
+        if out.pstate_status == crate::stats_m3::VALID {
+            self.telemetry.note_valid_pstate();
+        }
+        out
     }
     fn drain_extended(&mut self, dev: &driver::AsahiDrmDevice) -> Result {
         use super::m3_channel_format as format;

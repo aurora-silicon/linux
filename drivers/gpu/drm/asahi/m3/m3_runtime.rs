@@ -1458,13 +1458,19 @@ impl Runtime {
     pub(crate) fn read_qualified_stats(&mut self) -> crate::g17::telemetry::Readout {
         let inner: &mut Inner = &mut *self.inner;
         let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        if inner.asleep {
+            return inner.config.read_asleep_stats(now_ns);
+        }
         let healthy = !inner.fault_captured && inner.state.healthy();
         inner.config.read_qualified_stats(&inner.device, healthy, now_ns)
     }
     pub(crate) fn suspend_stats(&mut self, suspended: bool) {
         let inner: &mut Inner = &mut *self.inner;
-        let healthy = !inner.fault_captured && inner.state.healthy();
-        if healthy {
+        // After an aborted deep sleep (`CompleteAction::Hold`), firmware stays
+        // stopped until the next real deep-sleep wake even after `PM_POST_SUSPEND`.
+        let suspended = suspended || inner.sleep_held;
+        let live = !inner.fault_captured && inner.state.healthy() && !inner.asleep;
+        if live {
             let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
             inner.config.stats_boundary(suspended, now_ns);
         } else {
@@ -1591,6 +1597,7 @@ impl Runtime {
     pub(crate) fn sleep_hold_until_deep_sleep(&mut self) {
         self.inner.asleep = true;
         self.inner.sleep_held = true;
+        self.inner.config.suspend_stats(true);
         for (packet, _) in self.inner.pending.drain_all() {
             if policy::release_unpublished(packet.may_be_published()) {
                 packet.release_guard();
