@@ -37,7 +37,7 @@
 #define ANE_FW_HEAP_DVA 0x100003e4000ULL
 #define ANE_FW_ALLOC_DVA 0x10001300000ULL
 /* SHAREDMALLOC and program mappings: DVAs from ANE_FW_ALLOC_DVA on. */
-#define ANE_FW_WINDOW SZ_512M
+#define ANE_FW_WINDOW (4ULL * SZ_1G)
 /* ane_fw_alloc_mem(): a DVA range from the window. */
 #define ANE_FW_WINDOW_ANY U64_MAX
 #define ANE_FW_TIMEOUT_NS (3ULL * NSEC_PER_SEC)
@@ -262,7 +262,7 @@ static int ane_fw_quarantine(struct ane_fw_backend *b, int error)
 	return error;
 }
 
-static bool ane_fw_raw_boot(void)
+bool ane_fw_raw_boot(void)
 {
 	struct device_node *chosen __free(device_node) = of_find_node_by_path("/chosen");
 	const char *evidence;
