@@ -1468,8 +1468,10 @@ static int __init software_resume_initcall(void)
 	/*
 	 * If the user said "noresume".. bail out early.
 	 */
-	if (noresume || !hibernation_available())
+	if (noresume || !hibernation_available()) {
+		hibernate_clear_resume_pending();
 		return 0;
+	}
 
 	if (!swsusp_resume_device) {
 		int error = find_resume_device();
