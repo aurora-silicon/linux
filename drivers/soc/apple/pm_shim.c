@@ -90,14 +90,15 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 		return NOTIFY_OK;
 	case PM_POST_HIBERNATION:
 		/*
-		 * After a restored image the enclave was started again by the boot: let go of the
-		 * old session before the requests held over the sleep are released to it.
+		 * After a cold hibernation restore the enclave was started again by the boot:
+		 * let go of the old session before the requests held over the sleep are released
+		 * to it. An in-place test_resume keeps the live enclave session intact.
 		 */
-		if (hib && pm_hibernate_is_restored())
+		if (hib && pm_hibernate_restored_cold())
 			hib(2);
 		event(false);
 		sep_diag_sleep(false);
-		if (hib && !pm_hibernate_is_restored())
+		if (hib && !pm_hibernate_restored_cold())
 			hib(1);
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
