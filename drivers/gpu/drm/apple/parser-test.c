@@ -1165,6 +1165,46 @@ static void parser_attribute_epoch(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+/* The external backlight's range is read whole or not at all. */
+static void parser_attributes_backlight_range(struct kunit *test)
+{
+	static const struct {
+		bool has_min, has_max;
+		s64 min, max;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, true, 4 << 16, 600 << 16, 4 << 16, 600 << 16 },
+		{ false, true, 0, 600 << 16, 0, 0 },
+		{ true, false, 4 << 16, 0, 0, 0 },
+		{ true, true, 600 << 16, 600 << 16, 0, 0 },
+		{ true, true, 600 << 16, 4 << 16, 0, 0 },
+		{ true, true, 4 << 16, (s64)U32_MAX + 1, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 1 + cases[i].has_min + cases[i].has_max);
+		blob_bool(blob, "SupportsBacklightControl", true);
+		if (cases[i].has_min)
+			blob_int(blob, "BacklightLuminanceMin", cases[i].min);
+		if (cases[i].has_max)
+			blob_int(blob, "BacklightLuminanceMax", cases[i].max);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
 static void parser_attributes_malformed(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -2451,6 +2491,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_route_retirement),
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
+	KUNIT_CASE(parser_attributes_backlight_range),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),

@@ -1170,6 +1170,8 @@ struct apple_dcp {
 	int width_mm, height_mm;
 	/* an external display whose backlight DCP can drive */
 	bool ext_backlight;
+	/* The external backlight's range, 16.16 cd/m², 0 if not reported */
+	u32 ext_bl_min, ext_bl_max;
 
 	/*
 	 * Rows hidden for the whole boot, on the pipes that keep one notch
@@ -1621,6 +1623,7 @@ int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
+bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
 bool dcp_has_panel(struct apple_dcp *dcp);
 extern int fw27_panel_boot_mode;
 extern int notify_clients_form;
