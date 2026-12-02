@@ -3372,24 +3372,41 @@ static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
 void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 {
 	struct centauri_t6050_wifi *wifi = c->wifi;
+	struct device *dev = &c->pdev->dev;
+	u8 bssid[ETH_ALEN];
 	bool leave;
+	u32 stage;
+	int ret;
 
 	if (!wifi || !wifi->netdev ||
-	    wifi->netdev->reg_state != NETREG_REGISTERED)
+	    wifi->netdev->reg_state != NETREG_REGISTERED) {
+		dev_info(dev, "Wi-Fi leave: interface not registered, no deauth\n");
 		return;
+	}
 	WRITE_ONCE(wifi->connect_abort, true);
 	WRITE_ONCE(wifi->scan_abort, true);
 	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
+	stage = readl(wifi->a.bar + 8);
 	leave = wifi->connected && wifi->configured && !wifi->command_failed &&
 		!wifi->pm_prepared && !wifi->host_sleep_sent &&
 		!READ_ONCE(wifi->stopping) &&
-		!READ_ONCE(wifi->transport_paused) &&
-		readl(wifi->a.bar + 8) == 2;
+		!READ_ONCE(wifi->transport_paused) && stage == 2;
+	ether_addr_copy(bssid, wifi->bssid);
+	if (!leave)
+		dev_info(dev,
+			 "Wi-Fi leave without deauth: connected=%d configured=%d failed=%d pm=%d host_sleep=%d stopping=%d paused=%d stage=%#x\n",
+			 wifi->connected, wifi->configured,
+			 wifi->command_failed, wifi->pm_prepared,
+			 wifi->host_sleep_sent, READ_ONCE(wifi->stopping),
+			 READ_ONCE(wifi->transport_paused), stage);
 	mutex_unlock(&wifi->lock);
-	if (leave)
-		disconnect_bss(wifi, wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
-			       1000);
+	if (leave) {
+		ret = disconnect_bss(wifi, wifi->netdev,
+				     WLAN_REASON_DEAUTH_LEAVING, 1000);
+		dev_info(dev, "Wi-Fi leave: deauthenticated from %pM: %d\n",
+			 bssid, ret);
+	}
 	mutex_lock(&wifi->lock);
 	WRITE_ONCE(wifi->stopping, true);
 	mutex_unlock(&wifi->lock);

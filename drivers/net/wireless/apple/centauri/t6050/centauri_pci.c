@@ -662,8 +662,10 @@ static int centauri_t6050_probe(struct pci_dev *pdev, const struct pci_device_id
  */
 static void centauri_t6050_leave(struct centauri_t6050 *c)
 {
-	if (!mutex_trylock(&c->boot_lock))
+	if (!mutex_trylock(&c->boot_lock)) {
+		dev_info(&c->pdev->dev, "Wi-Fi leave: boot work busy, no deauth\n");
 		return;
+	}
 	centauri_t6050_wifi_leave(c);
 	mutex_unlock(&c->boot_lock);
 }
