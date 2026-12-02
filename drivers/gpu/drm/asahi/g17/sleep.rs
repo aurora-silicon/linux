@@ -779,6 +779,7 @@ impl Firmware {
             shared.feed.clone(),
         ).inspect_err(at("port"))?;
         self.uat.restore_reserved(tables).inspect_err(at("tables"))?;
+        let tables_ns = super::now_ns().saturating_sub(t0);
 
 
         // Work-ring cursors and outer-credit accounting in objects the rebuild
@@ -799,6 +800,7 @@ impl Firmware {
         // storage locally (no firmware teardown command) so a new Queue::render
         // does not hit EBUSY on the occupied aliases.
         self.render_rings.release_for_cold_boot();
+        let retire_ns = super::now_ns().saturating_sub(t0);
 
         // As a firmware restart does, pre-image clients are not carried over:
         // each sees a lost device and starts again, on new VMs.
@@ -823,6 +825,7 @@ impl Firmware {
         // the handoff, and flush the GPU TLB before that boot, so it does not
         // snapshot a stale or empty slot.
         self.uat.reset_outlived_contexts();
+        let contexts_ns = super::now_ns().saturating_sub(t0);
 
         self.seen_submissions = 0;
         // The firmware starts at its own effort, as at probe.
@@ -838,7 +841,7 @@ impl Firmware {
         // zero would clear pool backing, metrics, PB headers and other
         // objects that are still reused. Only the targeted firmware-visible
         // resets belong here: retire, publication cursors, and stamps.
-        let tables_ns = super::now_ns().saturating_sub(t0);
+        let rtkit_ns = super::now_ns().saturating_sub(t0);
         self.raise().inspect_err(at("raise"))?;
         self.bridge(true).inspect_err(at("bridge"))?;
         self.auto_on().inspect_err(at("auto on"))?;
@@ -939,9 +942,12 @@ impl Firmware {
         }
         dev_info!(
             shared.dev.as_ref(),
-            "GPU cold-boot steps: tables {} us, firmware up {} us, init accepted {} us, opening {} us\n",
+            "GPU cold-boot steps: tables {} us, retire {} us, contexts {} us, rtkit {} us, firmware up {} us, init accepted {} us, opening {} us\n",
             tables_ns / 1000,
-            boot_ns.saturating_sub(tables_ns) / 1000,
+            retire_ns.saturating_sub(tables_ns) / 1000,
+            contexts_ns.saturating_sub(retire_ns) / 1000,
+            rtkit_ns.saturating_sub(contexts_ns) / 1000,
+            boot_ns.saturating_sub(rtkit_ns) / 1000,
             accepted_ns.saturating_sub(boot_ns) / 1000,
             opening_ns.saturating_sub(accepted_ns) / 1000
         );

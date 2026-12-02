@@ -106,6 +106,33 @@ pub(crate) fn clean_poc(ptr: *const u8, len: usize) {
     }
 }
 
+/// Copies `len` bytes and cleans each destination cache line in one walk, so a non-snooping
+/// walker sees the new contents without a second pass over the range.
+pub(crate) unsafe fn copy_and_clean_poc(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let end = dst as usize + len;
+    let mut off = 0usize;
+    // Copy a line (or the leading/trailing fragment), then clean that line.
+    while (dst as usize + off) < end {
+        let addr = (dst as usize + off) & !(line - 1);
+        let next = core::cmp::min(addr + line, end);
+        let chunk = next - (dst as usize + off);
+        // SAFETY: `off + chunk` stays in `len`; src/dst do not overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(off), dst.add(off), chunk);
+            core::arch::asm!(
+                "dc cvac, {addr}",
+                addr = in(reg) addr,
+                options(nostack, preserves_flags)
+            );
+        }
+        off += chunk;
+    }
+}
+
 /// Cleans and invalidates the CPU data cache lines covering `len` bytes at `ptr` to the point of
 /// coherency, so that later CPU reads observe what a non-snooping agent wrote. Lines the CPU wrote
 /// are written back first. [`poc_barrier`] completes the maintenance.
