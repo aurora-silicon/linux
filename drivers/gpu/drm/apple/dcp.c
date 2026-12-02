@@ -14232,6 +14232,7 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 		}
 		if (dcp->avep) {
 			afk_quiesce(dcp->avep);
+			/* Pairs with smp_load_acquire(&dcp->avep) in audio/AV readers. */
 			smp_store_release(&dcp->avep, NULL);
 		}
 	}
@@ -15125,6 +15126,7 @@ static int dcp_platform_freeze(struct device *dev)
 	    !dcp->hib_rx_held) {
 		if (dcp_hib_can_restart_v27(dcp)) {
 			dcp_drain_for_sleep(dcp);
+			dcp_edr_tick_stop(dcp);
 			if (dcp->secure_rtk)
 				dcp_secure_poll_stop(dcp);
 		}
