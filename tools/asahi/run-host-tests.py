@@ -172,7 +172,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
-                                   'ignore-orphan-r0', 'ignore-r0'), out()),
+                                   'ignore-orphan-r0', 'ignore-r0', 'ignore-orphan-ctrl',
+                                   'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
@@ -254,7 +255,7 @@ ASAHI_TESTS = {
                                    'resume-order', 'tx-drain', 'lpas-resume',
                                    'wowl-s2idle-only', 'restore-pm', 'resume-join',
                                    'down-error-fence', 'd0-quiesce', 'd0-restore-irq',
-                                   'd0-kick'), out()),
+                                   'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -272,13 +273,24 @@ ASAHI_TESTS = {
                                    'missing-owner-ipc', 'missing-owner-firmware',
                                    'missing-owner-descriptor', 'missing-owner-arena'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
-    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all'), []),
+    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('bound-only', 'stopped-holds', 'invert-runs', 'no-lock',
                                      'leak-device', 'leak-node', 'ignore-dcp'), out())
         + [(out() + ['--ref', 'a7638d51880ce077cfb3edfa7ff638de2be74c85'], KILL)],
+    'sio-engine-reset-tests.py': [([], PASS)],
+    'sio-rpm-issue-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
+                                     'drop-tx-pm-early', 'skip-issue-flush',
+                                     'skip-remove-cancel', 'strand-on-resume-fail',
+                                     'late-issue-rearms-tasklet',
+                                     'clear-errors-on-start',
+                                     'skip-remove-mailbox-off',
+                                     'skip-remove-shutdown',
+                                     'admit-after-suspend-double-fail'), out())
+        + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
     # A DCP whose firmware runs through the sleep holds its DP PHYs' domains.
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
@@ -483,8 +495,10 @@ ASAHI_TESTS = {
     'g17-object-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('overrun-full-family', 'unmap-uncached', 'reap-early', 'stop-keeps-deferred',
                                    'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
-                                   'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
-                                   'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
+                                   'm5-cached-nodes', 'm5-cached-descriptors', 'm5-cached-queue-records',
+                                   'uncached-g17p-queue-records', 'rebound-work-slot', 'retarget-same-vm',
+                                   'unbound-channel', 'uncached-g17p-nodes', 'defer-unexposed',
+                                   'unexposed-head'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),
@@ -621,6 +635,14 @@ ASAHI_TESTS = {
         + mutations('--mutant', ('refill-count', 'no-retry', 'no-cancel', 'worker-allocation'), out()),
     'tiled-split-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'tunnel-route-tests.py': [(out(), PASS)],
+    # Touch ID factory records read from the iBoot System Container: every
+    # mutant of the APFS reader or of the record admission fails a test.
+    'sep-factory-records-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-checksum', 'incomplete-checkpoint', 'oldest-version',
+                                   'future-version', 'hashed-nodes', 'encrypted-volume',
+                                   'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
+                                   'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
+                                   'trust-name', 'no-reseal', 'standalone-fscl'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
@@ -660,7 +682,7 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
