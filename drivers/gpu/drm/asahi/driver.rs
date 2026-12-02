@@ -273,14 +273,17 @@ unsafe fn sleep_data<'a>(dev: *mut bindings::device) -> &'a AsahiPlatformDriverD
 unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: Called by the PM core.
     let data = unsafe { sleep_data(dev) };
+    // SAFETY: Reads a global flag word.
+    let deep = unsafe { bindings::pm_suspend_via_firmware() };
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     if let Some(backend) = data.g14_v27_2.as_ref() {
-        // SAFETY: Reads a global flag word.
-        let deep = unsafe { bindings::pm_suspend_via_firmware() };
         return kernel::error::from_result(|| backend.sleep_prepare(deep).map(|_| 0));
     }
-    // SAFETY: Reads a global flag word.
-    if !unsafe { bindings::pm_suspend_via_firmware() } {
+    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    if let Some(backend) = data.m3.as_ref() {
+        return kernel::error::from_result(|| backend.sleep_prepare(deep).map(|_| 0));
+    }
+    if !deep {
         return 0;
     }
     match data.g17.as_ref() {
@@ -311,20 +314,20 @@ fn sleep_pd_init(dev: &kernel::device::Device<Core<'_>>) -> Result {
 unsafe extern "C" fn sleep_suspend_noirq_driver(
     dev: *mut bindings::device,
 ) -> core::ffi::c_int {
-    let hold_firmware = {
-        #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-        {
-            // SAFETY: Called by the PM core with a bound GPU device.
-            let data = unsafe { sleep_data(dev) };
-            data.g14_v27_2
-                .as_ref()
-                .is_some_and(|backend| backend.holds_pd_in_firmware_sleep())
-        }
-        #[cfg(not(CONFIG_DRM_ASAHI_G14_V27_2))]
-        {
-            false
-        }
-    };
+    #[cfg(any(CONFIG_DRM_ASAHI_G14_V27_2, CONFIG_DRM_ASAHI_M3_T8122))]
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let data = unsafe { sleep_data(dev) };
+    let hold_firmware = false;
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    let hold_firmware = hold_firmware
+        || data.g14_v27_2
+            .as_ref()
+            .is_some_and(|backend| backend.holds_pd_in_firmware_sleep());
+    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    let hold_firmware = hold_firmware
+        || data.m3
+            .as_ref()
+            .is_some_and(|backend| backend.holds_pd_in_firmware_sleep());
     // SAFETY: Called by the PM core with a bound GPU device.
     unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold_firmware) }
 }
@@ -351,6 +354,10 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     let data = unsafe { sleep_data(dev) };
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     if let Some(backend) = data.g14_v27_2.as_ref() {
+        backend.sleep_complete();
+    }
+    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    if let Some(backend) = data.m3.as_ref() {
         backend.sleep_complete();
     }
     if let Some(gpu) = data.g17.as_ref() {
