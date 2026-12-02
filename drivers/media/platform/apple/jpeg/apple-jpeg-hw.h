@@ -233,13 +233,26 @@ static inline void apple_jpeg_raw_layout(u32 width, u32 height,
 #define APPLE_JPEG_CODED_LIMIT		SZ_64M
 
 /*
- * JPEG buffer size: the worst case at quality 100 plus headers, or @keep, a
- * size already agreed with the client, when that is larger (bounded).
+ * Budget two bytes per sample in the MCU-padded image, including the
+ * chroma blocks (as in TurboJPEG's output sizing). Restart intervals can
+ * change between jobs. Allow one marker and one possibly stuffed padding
+ * byte per MCU, plus the existing header allowance.
  */
-static inline u32 apple_jpeg_coded_size(u32 width, u32 height, u32 keep)
+static inline u32 apple_jpeg_coded_size(u32 width, u32 height,
+					enum apple_jpeg_subsampling s, u32 keep)
 {
-	u64 need = PAGE_ALIGN((u64)width * height * 3 + SZ_16K);
-	u64 limit = max_t(u64, need, APPLE_JPEG_CODED_LIMIT);
+	u32 mcu_width = s < AJ_SUBSAMPLING_444 ? 16 : 8;
+	u32 mcu_height = apple_jpeg_mcu_rows(s);
+	u32 samples = mcu_width * mcu_height;
+	u64 mcus = (u64)DIV_ROUND_UP(width, mcu_width) *
+		   DIV_ROUND_UP(height, mcu_height);
+	u64 need, limit;
+
+	if (s != AJ_SUBSAMPLING_GREY)
+		samples += 2 * 8 * 8;
+
+	need = PAGE_ALIGN(mcus * (2 * samples + 4) + SZ_16K);
+	limit = max_t(u64, need, APPLE_JPEG_CODED_LIMIT);
 
 	if (keep > need)
 		need = min_t(u64, PAGE_ALIGN((u64)keep), limit);

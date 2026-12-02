@@ -184,11 +184,13 @@
 
 /*
  * dcpext0's Type-C routes, UFP mux selector 2 on both ATC crossbars
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The ATC PHYs have no DP alt mode:
- * the routes are for DisplayPort tunnels, and DP alt mode is refused. The
- * routes are disabled here; the display gate enables them only for a dcpext
- * the boot loader handed over, since a USB-C port controller waits for every
- * available route.
+ * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
+ * and DP alt mode only on a port whose ATC PHY the board marks
+ * apple,dp-alt-mode (both J713 ports, t8132-j713.dts); elsewhere DP alt mode
+ * is refused. The routes are disabled here; the display gate enables them
+ * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
+ * 27.2: its firmware memory filled), since a USB-C port controller waits for
+ * every available route.
  */
 &dcpext0 {
 	apple,connector-type = "USB-C";
@@ -237,11 +239,13 @@
 
 /*
  * dcpext1's Type-C routes, UFP mux selector 4 on both ATC crossbars
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The ATC PHYs have no DP alt mode:
- * the routes are for DisplayPort tunnels, and DP alt mode is refused. The
- * routes are disabled here; the display gate enables them only for a dcpext
- * the boot loader handed over, since a USB-C port controller waits for every
- * available route.
+ * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
+ * and DP alt mode only on a port whose ATC PHY the board marks
+ * apple,dp-alt-mode (both J713 ports, t8132-j713.dts); elsewhere DP alt mode
+ * is refused. The routes are disabled here; the display gate enables them
+ * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
+ * 27.2: its firmware memory filled), since a USB-C port controller waits for
+ * every available route.
  */
 &dcpext1 {
 	apple,connector-type = "USB-C";
@@ -331,6 +335,7 @@
 #include "t8132-j713-atcphy-tunables.dtsi"
 #include "t8132-j713-usb4.dtsi"
 #include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j713-j715-dpaudio.dtsi"
 
 &avd_dart {
 	status = "okay";
@@ -356,28 +361,30 @@
 
 &dart_disp0_companion1 {
 	power-domains = <&ps_disp_cpu>;
+	status = "okay";
 };
 
 &dart_dispext0_companion1 {
 	power-domains = <&ps_dispext0_cpu>;
+	status = "okay";
 };
 
 &dart_dispext1_companion1 {
 	power-domains = <&ps_dispext1_cpu>;
+	status = "okay";
 };
 
 /*
- * t8132-j713-pmgr.dtsi disables SCODEC, and its engines with it. Their DARTs,
- * which name those states in t8132-peripherals.dtsi, would wait for them
- * forever if anything enabled them, so drop the reference here. VENC is
- * enabled there: the video encoder and its DARTs below.
+ * The ProRes engine and its DART; t8132-j713-pmgr.dtsi enables the SCODEC
+ * power domains. The driver binds whenever apple/prores-t8132-init.bin is
+ * installed and leaves the engine off without it.
  */
-&dart_ave2 {
-	/delete-property/ power-domains;
+&dart_apr0 {
+	status = "okay";
 };
 
-&dart_apr0 {
-	/delete-property/ power-domains;
+&apr {
+	status = "okay";
 };
 
 /* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */
