@@ -5011,22 +5011,17 @@ int centauri_wifi_resume(struct centauri *c)
 	return ret;
 }
 
-int centauri_wifi_suspend(struct centauri *c)
+static int centauri_wifi_quiesce(struct centauri *c, bool allow_connected)
 {
 	struct centauri_wifi *wifi = c->wifi;
 	int ret, restore;
 
-	/*
-	 * Alpha's host-power and ACIPC sleep handshake, only for a deep sleep: across s2idle the
-	 * firmware keeps running as before. Without it the firmware never hears the host is going
-	 * to sleep and aborts the deep sleep about a minute in; it runs through full deep sleeps
-	 * and wakes on J813 and J815 (MacBook Air 13" and 15" M5).
-	 */
-	if (!wifi || !pm_suspend_via_firmware())
+	if (!wifi)
 		return 0;
 	mutex_lock(&wifi->lock);
-	if (wifi->transport_paused || wifi->connected || wifi->connecting || wifi->scan_request ||
-	    wifi->disconnect_pending || READ_ONCE(wifi->stopping)) {
+	if (wifi->transport_paused || READ_ONCE(wifi->stopping) ||
+	    (!allow_connected && (wifi->connected || wifi->connecting || wifi->scan_request ||
+				  wifi->disconnect_pending))) {
 		mutex_unlock(&wifi->lock);
 		return -EBUSY;
 	}
@@ -5055,6 +5050,45 @@ int centauri_wifi_suspend(struct centauri *c)
 	}
 	mutex_unlock(&wifi->lock);
 	return ret;
+}
+
+int centauri_wifi_suspend(struct centauri *c)
+{
+	/*
+	 * Alpha's host-power and ACIPC sleep handshake, only for a deep sleep: across s2idle the
+	 * firmware keeps running as before. Without it the firmware never hears the host is going
+	 * to sleep and aborts the deep sleep about a minute in; it runs through full deep sleeps
+	 * and wakes on J813 and J815 (MacBook Air 13" and 15" M5).
+	 */
+	if (!c->wifi || !pm_suspend_via_firmware())
+		return 0;
+	return centauri_wifi_quiesce(c, false);
+}
+
+int centauri_wifi_freeze(struct centauri *c)
+{
+	return centauri_wifi_quiesce(c, true);
+}
+
+/*
+ * After a cold hibernation restore, the boot loader reset the N1 chip into its
+ * ROM personality. Keep the Wi-Fi transport paused without touching the stale
+ * DMA rings until centauri_recover() frees them and re-boots the chip.
+ */
+void centauri_wifi_hib_quiesce_cold(struct centauri *c)
+{
+	struct centauri_wifi *wifi = c->wifi;
+
+	if (!wifi)
+		return;
+	mutex_lock(&wifi->lock);
+	mutex_lock(&wifi->fwlog_lock);
+	WRITE_ONCE(wifi->transport_paused, true);
+	mutex_unlock(&wifi->fwlog_lock);
+	wifi->host_sleep_sent = false;
+	wifi->transport_sleep_sent = false;
+	mutex_unlock(&wifi->lock);
+	netif_tx_disable(wifi->netdev);
 }
 
 void centauri_wifi_unregister(struct centauri *c)
