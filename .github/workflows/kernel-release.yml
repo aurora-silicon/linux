@@ -295,20 +295,23 @@ jobs:
         run: |
           set -euo pipefail
           mountpoint -q /var/lib/aurora-ci
-          path=/var/lib/aurora-ci/cache-seeds/linux-release
-          mkdir -p "$path"
+          path=/var/lib/aurora-ci/toolchains/cache-seeds/linux-release
+          if ! mkdir -p "$path" || [[ ! -r "$path" || ! -w "$path" || ! -x "$path" ]]; then
+            echo "::warning::Compiler seed directory is unavailable ($path). Using the persistent ccache only."
+            exit 0
+          fi
           key="$SEED_PREFIX$(date -u +%G-W%V)"
           {
             echo "path=$path"
             echo "prefix=$SEED_PREFIX"
             echo "key=$key"
-            if [[ -f "$path/.ready" && "$(<"$path/.ready")" == "$SEED_PREFIX" ]]; then
+            if [[ -f "$path/.ready" && -r "$path/.ready" && "$(<"$path/.ready")" == "$SEED_PREFIX" ]]; then
               echo ready=true
             fi
           } >> "$GITHUB_OUTPUT"
 
       - name: Find the shared compiler seed
-        if: runner.environment == 'self-hosted' && (steps.seed.outputs.ready != 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        if: steps.seed.outputs.path != '' && (steps.seed.outputs.ready != 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         id: seed-restore
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -319,16 +322,16 @@ jobs:
           lookup-only: ${{ steps.seed.outputs.ready == 'true' }}
 
       - name: Select the compiler seed mode
-        if: runner.environment == 'self-hosted'
+        if: steps.seed.outputs.path != ''
         env:
           SEED_PATH: ${{ steps.seed.outputs.path }}
-          SEED_PREFIX: ${{ steps.seed.outputs.prefix }}
+          SEED_READY: ${{ steps.seed.outputs.ready }}
           RESTORED_KEY: ${{ steps.seed-restore.outputs.cache-matched-key }}
           PRIME: ${{ runner.environment == 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed-restore.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
-          if [[ -n "$RESTORED_KEY" ]]; then
-            printf '%s\n' "$SEED_PREFIX" > "$SEED_PATH/.ready"
+          if [[ "$SEED_READY" != true && -z "$RESTORED_KEY" && "$PRIME" != true ]]; then
+            exit 0
           fi
           echo "CCACHE_SEED_PATH=$SEED_PATH" >> "$GITHUB_ENV"
           if [[ "$PRIME" == true ]]; then
@@ -375,13 +378,15 @@ jobs:
           export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
           export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export LIBCLANG_PATH="$tc/llvm/lib"
-          if [[ -n "${CCACHE_SEED_PATH:-}" ]]; then
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             JOBS=$(nproc)
             if [[ "$JOBS" != 32 ]]; then
               echo "::error::The GCP release runner exposed $JOBS CPUs. Expected 32."
               exit 1
             fi
             export JOBS
+          fi
+          if [[ -n "${CCACHE_SEED_PATH:-}" ]]; then
             export CCACHE_REMOTE_STORAGE="file:$CCACHE_SEED_PATH|read-only=true"
             if [[ "${CCACHE_RESHARE:-}" == true ]]; then
               export CCACHE_REMOTE_STORAGE="file:$CCACHE_SEED_PATH|update-mtime=true"
