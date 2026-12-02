@@ -418,6 +418,73 @@ static void apple_pmc_test_interface_consumer_stuck(struct kunit *test)
 	test->priv = NULL;
 }
 
+struct apple_pmc_test_consumer_on_stuck {
+	u32 bwr_offset;
+	u32 boost_offset;
+	bool latch_boost;
+	bool boost_latched;
+};
+
+static u32 apple_pmc_test_consumer_on_stuck_read(struct apple_pmc *pmc, u32 offset)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_pmc_test_consumer_on_stuck *stuck = test->priv;
+	u32 val;
+
+	if (offset == stuck->bwr_offset)
+		writel(0, pmc->rails + offset);
+	val = readl(pmc->rails + offset);
+	if (offset == stuck->boost_offset && stuck->latch_boost) {
+		if (stuck->boost_latched) {
+			val |= BIT(0);
+			writel(val, pmc->rails + offset);
+		} else if (val & BIT(0)) {
+			stuck->boost_latched = true;
+		}
+	}
+	return val;
+}
+
+/*
+ * On power-on, a BWR failure puts the boost enable back off; if that rollback
+ * also fails, the state check must not report -EALREADY ("confirmed off").
+ */
+static void apple_pmc_test_interface_consumer_on_stuck(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_domain dom = {
+		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.consumer_switched = true,
+	};
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct apple_pmc_test_consumer_on_stuck stuck = {
+		.bwr_offset = hw->bwr_enable,
+		.boost_offset = hw->boost_enable,
+	};
+
+	pmc->hw = hw;
+	writel(BIT(0), pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EALREADY);
+
+	test->priv = &stuck;
+	kunit_activate_static_stub(test, apple_pmc_interface_read,
+				   apple_pmc_test_consumer_on_stuck_read);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EALREADY);
+
+	stuck.latch_boost = true;
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EIO);
+	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
+	test->priv = NULL;
+}
+
 static void apple_pmc_test_genpd_remove(void *genpd)
 {
 	pm_genpd_remove(genpd);
@@ -630,6 +697,7 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_interface_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_consumer),
 	KUNIT_CASE(apple_pmc_test_interface_consumer_stuck),
+	KUNIT_CASE(apple_pmc_test_interface_consumer_on_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_genpd),
 	KUNIT_CASE(apple_pmc_test_interface_boot_state),
 	{}
