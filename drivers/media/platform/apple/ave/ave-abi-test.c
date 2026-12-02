@@ -2511,10 +2511,66 @@ static void ave_empty_last_buf_metadata_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fresh->flags, (u32)V4L2_BUF_FLAG_LAST);
 }
 
+static void ave_hevc_vui_colorimetry(struct kunit *test)
+{
+	static const struct ave_fw_layout * const layouts[] = {
+		&ave_layout_9003_78_0,
+		&ave_layout_26a428,
+		&ave_layout_26b123,
+		&ave_layout_6070_11_1,
+	};
+	static const u32 vui_off[] = { 0x74a0, 0x80a4, 0x80a4, 0x262bc };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(layouts); i++) {
+		const struct ave_fw_layout *fw = layouts[i];
+		struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+		struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+		struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+		size_t len = fw->bytes[1][AVE_IMAGE_START];
+		u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, ave);
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		KUNIT_ASSERT_NOT_NULL(test, sess);
+		KUNIT_ASSERT_NOT_NULL(test, cmd);
+
+		if (fw->kind == AVE_LAYOUT_6070) {
+			ave_test_6070_session(test, ave, ctx, sess, AVE_CODEC_HEVC, 1920, 1080);
+		} else {
+			ave->layout = fw;
+			ctx->ave = ave;
+			ctx->sess = sess;
+			ave_test_session(sess, AVE_CODEC_HEVC, 1920, 1080, true);
+		}
+		sess->p.profile = 2;
+		sess->p.bit_depth = 10;
+		sess->p.vui_color = true;
+		sess->p.vui_primaries = 9;
+		sess->p.vui_transfer = 16;
+		sess->p.vui_matrix = 9;
+		sess->p.vui_full_range = 1;
+
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui_off[i]], 1U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui_off[i] + 0x11], 1U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui_off[i] + 0x14),
+				    5U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui_off[i] + 0x18),
+				    1U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui_off[i] + 0x1c], 1U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui_off[i] + 0x20),
+				    9U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui_off[i] + 0x24),
+				    16U, "layout %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui_off[i] + 0x28),
+				    9U, "layout %u", i);
+	}
+}
+
 static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6041_text_boot_word),
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
-	KUNIT_CASE(ave_26a428_hevc_main10),
+	KUNIT_CASE(ave_26a428_hevc_main10), KUNIT_CASE(ave_hevc_vui_colorimetry),
 	KUNIT_CASE(ave_9003_speed),	    KUNIT_CASE(ave_cq_table),
 	KUNIT_CASE(ave_6070_images),
 	KUNIT_CASE(ave_6070_replies),	    KUNIT_CASE(ave_6070_frame_result),
