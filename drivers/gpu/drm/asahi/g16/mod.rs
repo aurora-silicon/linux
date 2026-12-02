@@ -293,6 +293,8 @@ pub(crate) struct Shared {
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
     /// registers and nothing is published.
     pub(crate) sleeping: AtomicBool,
+    /// Kept stopped after a real dark wake while the system suspends again.
+    sleep_dark_held: AtomicBool,
     /// Firmware recovery is active under `Shared::state` (may sleep up to 1000 ms).
     pub(crate) recovering: AtomicBool,
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) has been quarantined.
@@ -689,6 +691,7 @@ impl Gpu {
                 rtkit_buffer: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
+                sleep_dark_held: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
                 quarantined_compute_mask: AtomicU64::new(0),
@@ -727,6 +730,9 @@ impl Gpu {
         let firmware = Firmware::start_backend(dev, cfg, booted, &shared, power)?;
         let vms = firmware.vms.clone();
         *shared.state.lock() = Some(firmware);
+        // The PMP's request for the GPU while its firmware runs, where the device tree names
+        // one: macOS holds it from its GPU's start (T6030 PTD request bit 4).
+        shared.pmp_request(true);
         // The engine's statistics file (a debugfs failure does not fail the probe).
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
@@ -745,6 +751,11 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if cfg.deep_sleep {
+            if let Err(error) = sleep::register_pm_notify(&gpu.shared) {
+                dev_warn!(dev.as_ref(), "G16: no sleep PM notifier ({:?})\n", error);
+            }
+        }
         Ok(gpu)
     }
 

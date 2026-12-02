@@ -336,14 +336,10 @@ impl super::super::Backend {
                         if firmware.queues.teardown.releasing(pair.context()) {
                             return Err(EBUSY);
                         }
-                        // On M5 a different logical context, even of the same VM,
-                        // gets its own graph; only a pool rebind of the same
-                        // context keeps the graph and its queue records.
-                        let foreign = if resources.uat.is_m5() {
-                            !Arc::ptr_eq(pair.context(), &self.context)
-                        } else {
-                            !Arc::ptr_eq(pair.context().status(), self.context.status())
-                        };
+                        // A different logical context, even of the same VM, gets
+                        // its own graph; only a pool rebind of the same context
+                        // keeps the graph and its queue records (`Pair::prepare_bind`).
+                        let foreign = !Arc::ptr_eq(pair.context(), &self.context);
                         if foreign {
                             firmware
                                 .queues

@@ -29,6 +29,7 @@
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
 #include <linux/usb/role.h>
+#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
 #include <drm/drm_connector.h>
@@ -765,8 +766,21 @@ static u64 cd321x_irq_mask(const struct tps6598x *tps)
 	if (device_is_compatible(tps->dev, "apple,sn201202x") &&
 	    !cd321x_uses_dp_sid(tps))
 		mask &= ~SN201202X_INT_DP_SID_UPDATE;
+	if (device_property_read_bool(tps->dev, "apple,irq-status-update"))
+		mask = (mask & ~APPLE_CD_REG_INT_POWER_STATUS_UPDATE) |
+		       APPLE_CD_REG_INT_STATUS_UPDATE;
 	return mask;
 }
+
+/*
+ * The events after which the power status is read again. A port that takes
+ * the status-update event in place of the power-status one (see
+ * cd321x_irq_mask()) has no event of its own for its power status, so it is
+ * read with the status: a charger or PD partner that comes after the probe
+ * would otherwise keep the power state the probe read.
+ */
+#define CD321X_INT_POWER_EVENTS	(APPLE_CD_REG_INT_POWER_STATUS_UPDATE | \
+				 APPLE_CD_REG_INT_STATUS_UPDATE)
 
 static bool cd321x_dp_hpd(const struct cd321x *cd321x, const struct cd321x_status *st)
 {
@@ -1125,12 +1139,15 @@ static void cd321x_retry_held_mux(struct cd321x *cd321x)
 		cd321x_mux_gave_up(cd321x, retries, held_ms);
 }
 
+static void cd321x_macos_boot_detach(struct cd321x *cd321x);
+
 static void cd321x_update_done(struct cd321x *cd321x)
 {
 	tipd_boot_order_done(&cd321x->tps);
 	if (cd321x_pm_mux_done(&cd321x->pm))
 		dev_info(cd321x->tps.dev, "Type-C mux change went through after retrying\n");
 	cd321x_pm_complete(&cd321x->pm);
+	cd321x_macos_boot_detach(cd321x);
 }
 
 static void cd321x_dp_notify(struct cd321x *cd321x,
@@ -1651,6 +1668,18 @@ static void cd321x_macos_cable(struct cd321x *cd321x, bool attached)
 	cd321x->macos_detached = !attached;
 	cd321x->macos_usbw_due = attached;
 	dev_info(tps->dev, "cable %s: SSPS %#x: %d\n", attached ? "attach" : "detach", state, ret);
+}
+
+/* Apply the detach sequence once to a port that starts without a partner. */
+static void cd321x_macos_boot_detach(struct cd321x *cd321x)
+{
+	lockdep_assert_held(&cd321x->tps.lock);
+	if (cd321x->macos_boot_detach_done || cd321x->pm.phase != CD321X_PM_RUNNING)
+		return;
+	cd321x->macos_boot_detach_done = true;
+	if (!(cd321x->tps.status & TPS_STATUS_PLUG_PRESENT) &&
+	    !cd321x->macos_detached)
+		cd321x_macos_cable(cd321x, false);
 }
 
 static void cd321x_macos_usbw(struct cd321x *cd321x)
@@ -2398,12 +2427,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	if (event & APPLE_CD_REG_INT_POWER_STATUS_UPDATE) {
+	if (event & CD321X_INT_POWER_EVENTS) {
 		if (!tps->data->read_power_status(tps))
 			goto err_lost;
 	}
 	/* The identity can arrive after the contract, before a mode is entered. */
-	if ((event & (APPLE_CD_REG_INT_POWER_STATUS_UPDATE |
+	if ((event & (CD321X_INT_POWER_EVENTS |
 		      APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 		if (tps6598x_read_partner_identity(tps)) {

@@ -126,14 +126,16 @@
 #define APPLE_T8152_GFX1_PSD_BASE 0x303a15200ULL
 
 /*
- * Starting or stopping the ASC CPU of a T8152 GPU wrapper changes the GPU's
- * state and is not qualified as a default. Every v8 CPU start/stop request
- * is refused (-EPERM) unless this is set; lifecycle reads are always allowed.
+ * Allow starting or stopping the ASC CPU of a T8152 GPU wrapper by default
+ * once the loader has enabled the GFX/GFX1 mailbox nodes; the provider still
+ * verifies the role's PSD block is powered before touching wrapper MMIO.
+ * Set ascwrap_v8_cpu_control=0 to refuse v8 CPU start/stop writes (-EPERM);
+ * lifecycle reads are always allowed.
  */
-static bool ascwrap_v8_cpu_control;
+static bool ascwrap_v8_cpu_control = true;
 module_param(ascwrap_v8_cpu_control, bool, 0444);
 MODULE_PARM_DESC(ascwrap_v8_cpu_control,
-		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: refuse)");
+		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: allow)");
 
 /*
  * The GFX/GFX1 interrupt assignment has not been observed on hardware, and a
@@ -1233,6 +1235,12 @@ int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_ans_idle_status);
 
+u32 apple_mbox_read_status(struct apple_mbox *mbox)
+{
+	return readl(mbox->regs);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_read_status);
+
 /*
  * The mailbox's power domain was off while it stayed started (its consumer
  * powered its co-processor down and up again around it): set the
@@ -1502,7 +1510,7 @@ static int apple_mbox_probe_ascwrap_v8(struct platform_device *pdev,
 	dev_info(dev,
 		 "%s ASCWrap v8 provider: wrapper %pR, post-office window %pR, PSD %pR; CPU control %s; receive %s\n",
 		 firmware_role, wrapper, window, psd,
-		 ascwrap_v8_cpu_control ? "allowed" : "refused (default)",
+		 ascwrap_v8_cpu_control ? "allowed (default)" : "refused",
 		 ascwrap_v8_rx_irq ? "recv-not-empty IRQ" :
 				     "polled, no IRQ enabled (default)");
 	return 0;
