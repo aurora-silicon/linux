@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * T6000 (M1 Pro): the display blocks and the GPU's fabric port taken down for a deep sleep, in
- * the order macOS 13.7.8 takes them down at sleep entry, while the PMP still runs.
- * Included by the T6000 profile, which calls t6000_display_map() from its .map_regs,
- * t6000_sleep_display_off() as its .display_off and t6000_sleep_display_undo() when an entry
- * that ran .display_off is given up before the SoC went down.
+ * T6000 (M1 Pro): the display blocks and the GPU's fabric port taken down for a deep sleep,
+ * while the PMP still runs. Included by the T6000 profile, which calls t6000_display_map() from
+ * its .map_regs, t6000_sleep_display_off() as its .display_off, t6000_sleep_display_undo() when
+ * an entry that ran .display_off is given up before the SoC went down, and
+ * t6000_sleep_gpu_port_off() as its .first_stopped, past the last refusal.
  *
  * Their drivers have stopped the display coprocessors that ran (IDLE, CPU stopped) by then.
  * Each block is first dropped from the PMP's device requests and acknowledged, then its power
@@ -115,6 +115,12 @@ static struct t6000_display {
 	unsigned long cycled;
 	/* The blocks whose display coprocessor its driver has parked, until it starts it again */
 	unsigned long parked;
+	/*
+	 * GFX and AFR as the commit found them, before the GPU's port went down, for the wake:
+	 * genpd keeps both on across a sleep whose commit stops the GPU's firmware.
+	 */
+	u32 gfx_commit, afr_commit;
+	bool gpu_port_down;
 
 	/* For the report */
 	u32 gfx_stuck, disp_stuck;
@@ -336,15 +342,15 @@ static void t6000_sleep_gfx_down(struct apple_sleep *s)
 }
 
 /*
- * The display blocks in @blocks, in macOS's order, the GPU's port first if @gfx (hv trace,
- * macOS 13.7.8 sleep entry). Per block: the fabric block's setup, the PMP's request for the
+ * The display blocks in @blocks, in macOS's order (hv trace, macOS 13.7.8 sleep entry). Per
+ * block: the fabric block's setup, the PMP's request for the
  * block dropped and acknowledged within 200 ms, as macOS waits, the CPU's power state, the
  * fabric handshake (+0x8014 = 1, +0x82bc = 1, 2, 4), then the front end's power state. The
  * fabric block only answers while the front end has power: a write to it otherwise is an
  * SError. The request word only: the report's books keep the block on, as the PMP's wake
  * rewrites them.
  */
-static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks, bool gfx)
+static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks)
 {
 	struct t6000_display *d = &t6000_display;
 	unsigned int k, b;
@@ -352,8 +358,6 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks, b
 
 	d->ptd_dropped = 0;
 	d->cycled |= blocks;
-	if (gfx)
-		t6000_sleep_gfx_down(s);
 	d->disp_stuck = 0;
 	for (k = 0; k < ARRAY_SIZE(t6000_disp_order); k++) {
 		const struct t6000_disp_block *db;
@@ -412,8 +416,9 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks, b
 }
 
 /*
- * The GPU's fabric port, then every display block, before SEP and the SMC are told. A display
- * block that stays up refuses the sleep: the SoC must never go down around it.
+ * Every display block, before the SMC is told. A display block that stays up refuses the sleep:
+ * the SoC must never go down around it. The GPU's port is not among them: it goes down only
+ * past the last refusal, see t6000_sleep_gpu_port_off().
  */
 static int t6000_sleep_display_off(struct apple_sleep *s)
 {
@@ -423,7 +428,7 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 	if (!d->pmgr_ps || !d->east_ps)
 		return -ENODEV;
 	d->undo_due = true;
-	t6000_sleep_disp_down(s, T6000_DISP_ALL, true);
+	t6000_sleep_disp_down(s, T6000_DISP_ALL);
 	if (d->disp_stuck) {
 		for (b = 0; b < T6000_DISP_BLOCKS - 1; b++)
 			if (d->disp_stuck & (BIT(2 * b) | BIT(2 * b + 1) | BIT(8 + b)))
@@ -434,6 +439,51 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 	}
 
 	return 0;
+}
+
+/*
+ * The GPU's fabric port, right after the commit's first pass of coprocessor stops, in which the
+ * GPU's driver stopped its firmware (apple_sleep_coproc_register_first()). macOS takes it down
+ * before the display blocks; here it waits for the GPU's stop, which comes only once nothing can
+ * refuse the sleep any more, so a sleep given up before that leaves the GPU running and its port
+ * as its driver had it. Still before the PMP's stop and the SoC's last words.
+ */
+static void t6000_sleep_gpu_port_off(struct apple_sleep *s)
+{
+	struct t6000_display *d = &t6000_display;
+
+	if (!d->east_ps || !d->afr_ps)
+		return;
+	d->gfx_commit = readl(d->east_ps + T6000_GFX_PS);
+	d->afr_commit = readl(d->afr_ps);
+	d->gpu_port_down = true;
+	t6000_sleep_gfx_down(s);
+}
+
+/*
+ * After a sleep whose commit took the GPU's port down: AFR, then GFX, back as the commit found
+ * them, before any device resumes and before the GPU's driver starts its firmware again. genpd
+ * counted both on across the sleep and writes neither again; with them on, the media blocks
+ * under AFR come back through genpd as before.
+ */
+static void t6000_sleep_gpu_port_back(struct apple_sleep *s)
+{
+	struct t6000_display *d = &t6000_display;
+	void __iomem *gfx = d->east_ps + T6000_GFX_PS;
+	int ret;
+
+	if (!d->gpu_port_down)
+		return;
+	d->gpu_port_down = false;
+	ret = sleep_ps_restore(d->afr_ps, d->afr_commit);
+	if (!ret)
+		ret = sleep_ps_restore(gfx, d->gfx_commit);
+	if (ret)
+		dev_warn(s->dev, "T6000: GPU port not back after the sleep: gfx %#x (was %#x), afr %#x (was %#x)\n",
+			 readl(gfx), d->gfx_commit, readl(d->afr_ps), d->afr_commit);
+	else
+		dev_dbg(s->dev, "T6000: GPU port back: gfx %#x, afr %#x\n", readl(gfx),
+			readl(d->afr_ps));
 }
 
 /*

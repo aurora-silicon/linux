@@ -797,6 +797,7 @@ static int t6000_sleep_begin(struct apple_sleep *s)
 	t->disp_undo_due = false;
 	t->afr_cl_valid = false;
 	t6000_display.cycled = 0;
+	t6000_display.gpu_port_down = false;
 	t6000_ps_late_save(t);
 	t6000_psall_save(t);
 	return t6000_display_own(s, true);
@@ -1635,7 +1636,7 @@ static void t6000_sleep_display_cycle(struct apple_sleep *s, unsigned long block
 	DECLARE_BITMAP(seen, T6000_PSALL_MAX);
 	unsigned int b, i;
 
-	t6000_sleep_disp_down(s, blocks, false);
+	t6000_sleep_disp_down(s, blocks);
 	d->undo_due = true;
 	t6000_sleep_display_undo(s);
 	t->psall_pass = 0;
@@ -1670,8 +1671,9 @@ static void t6000_sleep_restart_displays(struct apple_sleep *s)
 
 /*
  * At .wake (and again at .end, when each step has already run): the late image put back, the
- * display blocks back after a sleep that was given up, then every domain that was on, then the
- * blocks of the parked display coprocessors that the entry did not take down.
+ * display blocks back after a sleep that was given up, then every domain that was on, the GPU's
+ * port as the commit found it, then the blocks of the parked display coprocessors that the entry
+ * did not take down.
  */
 static void t6000_sleep_finish(struct apple_sleep *s)
 {
@@ -1683,6 +1685,7 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 		t6000_sleep_display_undo(s);
 	}
 	t6000_psall_restore(s, t);
+	t6000_sleep_gpu_port_back(s);
 	t6000_sleep_restart_displays(s);
 	t6000_display_own(s, false);
 }
@@ -1774,6 +1777,7 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 	.check = t6000_sleep_check,
 	.final_check = t6000_sleep_final_check,
 	.display_off = t6000_display_off,
+	.first_stopped = t6000_sleep_gpu_port_off,
 	.prepare_regs = t6000_sleep_prepare_regs,
 	.undo_regs = t6000_sleep_undo_regs,
 	.commit_regs = t6000_sleep_commit_regs,
