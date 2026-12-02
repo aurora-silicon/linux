@@ -294,6 +294,11 @@ struct drm_display_mode {
     int hdisplay, hsync_start, hsync_end, htotal, width_mm, height_mm;
 };
 static void drm_mode_set_name(struct drm_display_mode *mode) { (void)mode; }
+/* As the DRM core: the nominal rate rounded to the nearest Hz. */
+static int __attribute__((unused)) drm_mode_vrefresh(const struct drm_display_mode *m) {
+    unsigned int pixels = (unsigned int)m->htotal * (unsigned int)m->vtotal;
+    return m->clock <= 0 || !pixels ? 0 : (int)(((uint64_t)m->clock * 1000 + pixels / 2) / pixels);
+}
 #define DCP_NOTCH_HOST
 ''' + (base / 'dcp-notch.h').read_text().replace('static inline ', 'static inline __attribute__((unused)) ')
 
@@ -1020,6 +1025,10 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
 #endif
+/* Nor 13.5, which takes the zero VRR range fallback for its internal panel. */
+#ifndef DCP_FIRMWARE_V_13_5
+#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 6)
+#endif
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
 { (void)c;assert(d->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP); }
@@ -1442,6 +1451,7 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
+    bool t6040_relinking,t6040_plug_wait;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1452,6 +1462,10 @@ static void complete_all(int *p) { (*p)++; }
 #define dcp_mode_hotplug(s,c,p) __extension__ ({ (void)(s);if(p)*(p)=(c);1u; })
 static void dcp_handle_hotplug_actions(struct apple_dcp *d,unsigned action) { (void)d;(void)action; }
 static bool dcp_typec_relink(struct apple_dcp *d) { (void)d;return false; }
+/* Type-C firmware hotplug counting is outside this HPD rate-proof fixture. */
+static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
+/* No T6040 sleep link work runs in this H17P scenario. */
+static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     template = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()

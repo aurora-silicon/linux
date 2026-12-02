@@ -99,6 +99,58 @@ static void dchid_ack_copy_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, response, ((u8[]){ 0xa5, 1, 2, 0xa5 }), sizeof(response));
 }
 
+static void dchid_ack_retired_cmd_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dchid_hdr hdr = { .length = sizeof(struct dchid_subhdr) + 2, .seq = 7 };
+	struct {
+		struct dchid_subhdr sub;
+		u8 data[2];
+	} __packed ack = {
+		.sub = { .flags = 0x80, .length = 2, .retcode = 3 },
+		.data = { 0x10, 0x42 },
+	};
+	u8 response = 0xa5;
+
+	iface->resp_buf = &response;
+	iface->resp_size = sizeof(response);
+	dchid_retire_cmd(iface);
+
+	/* A reply after timeout cannot complete or write to the retired buffer. */
+	dchid_handle_ack(iface, &hdr, &ack);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, response, 0xa5);
+	KUNIT_EXPECT_PTR_EQ(test, iface->resp_buf, NULL);
+	KUNIT_EXPECT_EQ(test, iface->resp_size, 0U);
+	KUNIT_EXPECT_EQ(test, iface->out_report, -1);
+	KUNIT_EXPECT_EQ(test, iface->out_flags, 0U);
+	KUNIT_EXPECT_EQ(test, iface->tx_seq, 8);
+	KUNIT_EXPECT_EQ(test, iface->retcode, 0U);
+
+	/* The next command reuses the report ID and buffer, but not the sequence. */
+	spin_lock(&iface->resp_lock);
+	iface->out_report = ack.data[0];
+	iface->out_flags = ack.sub.flags;
+	iface->resp_buf = &response;
+	iface->resp_size = sizeof(response);
+	reinit_completion(&iface->out_complete);
+	spin_unlock(&iface->resp_lock);
+	dchid_handle_ack(iface, &hdr, &ack);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, response, 0xa5);
+	KUNIT_EXPECT_EQ(test, iface->out_report, 0x10);
+	KUNIT_EXPECT_EQ(test, iface->resp_size, sizeof(response));
+	KUNIT_EXPECT_EQ(test, iface->retcode, 0U);
+
+	hdr.seq = iface->tx_seq;
+	dchid_handle_ack(iface, &hdr, &ack);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, response, 0x42);
+	KUNIT_EXPECT_EQ(test, iface->out_report, -1);
+	KUNIT_EXPECT_EQ(test, iface->resp_size, 2U);
+	KUNIT_EXPECT_EQ(test, iface->retcode, 3U);
+}
+
 static void dchid_init_bounds_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -446,12 +498,42 @@ static void dchid_ring_bad_header_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iface->dchid->ring_read, 0U);
 }
 
+static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_1;
+	iface->reset = NULL;
+
+	dchid_enter_pm2_fallback(iface);
+	KUNIT_EXPECT_EQ(test, iface->power_method, DCHID_POWER_METHOD_2);
+	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);
+}
+
+static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+
+	init_completion(&iface->ready);
+	iface->starting = true;
+	KUNIT_EXPECT_EQ(test, dchid_wait_ready(iface, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+
+	iface->starting = true;
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_EQ(test, dchid_wait_ready(iface, 0), 0);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
 	KUNIT_CASE(dchid_ack_length_test),
 	KUNIT_CASE(dchid_ack_identity_test),
 	KUNIT_CASE(dchid_ack_copy_test),
+	KUNIT_CASE(dchid_ack_retired_cmd_test),
 	KUNIT_CASE(dchid_init_bounds_test),
 	KUNIT_CASE(dchid_short_input_test),
 	KUNIT_CASE(dchid_init_descriptor_test),
@@ -462,6 +544,8 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_packet_checksum_test),
 	KUNIT_CASE(dchid_ring_wrap_test),
 	KUNIT_CASE(dchid_ring_bad_header_test),
+	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
+	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	{}
 };
 

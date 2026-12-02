@@ -335,6 +335,7 @@
 #include "t8132-j713-atcphy-tunables.dtsi"
 #include "t8132-j713-usb4.dtsi"
 #include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j713-j715-dpaudio.dtsi"
 
 &avd_dart {
 	status = "okay";
@@ -374,13 +375,16 @@
 };
 
 /*
- * t8132-j713-pmgr.dtsi disables SCODEC, and its engines with it. Its DART,
- * which names that state in t8132-peripherals.dtsi, would wait for it
- * forever if anything enabled it, so drop the reference here. VENC is
- * enabled there: the video encoder and its DARTs below.
+ * The ProRes engine and its DART; t8132-j713-pmgr.dtsi enables the SCODEC
+ * power domains. The driver binds whenever apple/prores-t8132-init.bin is
+ * installed and leaves the engine off without it.
  */
 &dart_apr0 {
-	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&apr {
+	status = "okay";
 };
 
 /* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */

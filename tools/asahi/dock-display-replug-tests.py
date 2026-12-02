@@ -57,9 +57,11 @@ FUNCTIONS = [
     ('fabric', 'dcp_is_typec_output'), ('h17p', 'dcp_present_retire_h17p'),
     ('iomfb', 'iomfb_uses_queue'), ('iomfb', 'iomfb_present_begun_h17p'),
     ('dcp', 'dcp_swap_watchdog_arm'), ('dcp', 'dcp_swap_watchdog_keep'),
-    ('dcp', 'dcp_swap_watchdog_complete'),
-    ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_dropped_present_h17p'),
-    ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_poweroff'),
+    ('dcp', 'dcp_swap_watchdog_cancel'), ('dcp', 'dcp_swap_watchdog_complete'),
+    ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_present_locked_h17p'),
+    ('iomfb', 'iomfb_retire_dropped_present_h17p'),
+    ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
+    ('dcp', 'dcp_poweroff'),
 ]
 
 # name -> (source, old, new)
@@ -101,7 +103,7 @@ MUTATIONS = {
 
 def function(text, name):
     match = re.search(r'^(?:VISIBLE_IF_KUNIT\s+)?(?:static\s+)?(?:inline\s+)?'
-                      r'(?:bool|int|void)\s*\n?' + re.escape(name) +
+                      r'(?:bool|int|void|enum\s+iomfb_retire_result)\s*\n?' + re.escape(name) +
                       r'\([^;{]*?\)\n\{', text, re.M | re.S)
     assert match, name
     pos = text.index('{', match.start()) + 1
@@ -200,6 +202,7 @@ struct dcp_present_state_h17p {
 	u32 retired[IOMFB_DROPPED_MAX];
 	u64 attachment;
 };
+enum iomfb_retire_result { IOMFB_RETIRE_NONE, IOMFB_RETIRE_FULL, IOMFB_RETIRE_DONE };
 struct iomfb_scanout_h17p { int link; };
 struct apple_dcp {
 	void *dev;
@@ -211,13 +214,14 @@ struct apple_dcp {
 	struct work_struct ext26_blank_work;
 	u64 external_crtc_generation;
 	struct mutex hpd_mutex;
-	struct { struct mutex lock; struct iomfb_scanout_h17p *next_scanout; int dropped; } iomfb;
+	struct { struct mutex lock; struct iomfb_scanout_h17p *next_scanout; int dropped; bool stopped; } iomfb;
 	struct dcp_present_state_h17p present_state_h17p;
 	struct apple_connector *connector;
 	struct apple_crtc *crtc;
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
 	bool typec_cable_connected, typec_crtc_off, vrr_enabled, external_native;
+	bool crashed, t6040_relinking, usb4_output;
 	unsigned int swap_watchdog_retrains;
 	unsigned long swap_watchdog_deadline;
 	struct delayed_work swap_watchdog_wq, typec_reconnect_wq, placeholder_edid_wq;
@@ -242,6 +246,8 @@ static void dcp_backlight_desktop_finish(struct apple_dcp *d, u32 id, bool a, bo
 { (void)d; (void)id; (void)a; (void)b; }
 static void iomfb_present_failed_h17p(struct apple_dcp *d) { (void)d; failed++; }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; return false; }
+static bool iomfb_channels_idle(struct apple_dcp *d) { (void)d; return true; }
+static void dcp_peer_record_retired_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; }
 static void iomfb_queue_advance(struct apple_dcp *d) { (void)d; advanced++; }
 #define list_add_tail(a, b) ((void)(a), (void)(b))
 
@@ -257,7 +263,9 @@ static bool dcp_h17g_panel(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_has_panel(struct apple_dcp *d) { (void)d; return panel; }
 static void iomfb_blank_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static int iomfb_m4_blank(struct apple_dcp *d) { (void)d; abort(); }
-static void _dcp_poweroff(struct apple_dcp *d) { (void)d; poweroffs++; }
+static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
+static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
