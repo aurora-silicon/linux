@@ -89,7 +89,7 @@ struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,
 struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u32 retcode;bool done,free_on_ack;int *completion; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;
-    bool lock,enabled,torndown;unsigned int users;u32 channel;u8 cmd_tag;
+    bool lock,enabled,torndown,defer_start,started;unsigned int users;u32 channel;u8 cmd_tag;
     unsigned long cmd_map[1];struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     struct { u64 generation,epoch; } admission;void *cookie;
     bool pending_open;const char *pending_name,*pending_class;s64 pending_unit;
@@ -840,6 +840,13 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
+    /* Firmware 27 T6050 PS190 AV service binds HDR metadata on EP 0x2a with unit 0. */
+    av.endpoint=0x2a; d.hw.iomfb_method_profile=0; s.enabled=true;
+    assert(!dcpavserv_prepare(&s, name, "AppleDCPPS190", 0));
+    dcpavserv_init(&s, name, "AppleDCPPS190", 0);
+    assert(hdr_bound == &s && s.users == 2);
+    dcpavserv_teardown(&s);
+    assert(!hdr_bound && !s.users);
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);

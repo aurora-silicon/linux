@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The K114c, K114s, K116c and K116s left-back USB-C port (ATC0), next to MagSafe: USB 2/3, the
- * PD controller (hpm0, SN201202x on nub-spmi-a0 at 0xc, port-number 1, acio-parent acio0), the
- * USB4/Thunderbolt router and its PCIe tunnel, and its DisplayPort tunnels, enabled as the
- * left-front and right ports are. The nodes are in t6050-atc0.dtsi; the K114sAP and K116sAP ADTs
- * have the J714sAP's values for every ATC0 node except the PHY's PLL calibration tables, which
- * the boot loader exports for this machine, and the K116s's CIO RX_TOP tunables (below).
+ * The T6050 laptops' left-back USB-C port (ATC0), next to MagSafe, enabled: USB 2/3, the PD
+ * controller (hpm0, SN201202x on nub-spmi-a0 at 0xc, port-number 1, acio-parent acio0), the
+ * USB4/Thunderbolt router and its PCIe tunnel, and its DisplayPort tunnels, as the left-front and
+ * right ports are. For K114c, K114s, K116c, K116s and J716s; J714s hands the port over with its
+ * own group instead. The nodes are in t6050-atc0.dtsi; the K114sAP and K116sAP ADTs have the
+ * J714sAP's values for every ATC0 node except the PHY's PLL calibration tables, which the boot
+ * loader exports for this machine, and the 16-inch boards' CIO RX_TOP tunables (below).
  *
  * This is also Apple's debug (DFU) port and the boot loader's debug link (the DockChannel
  * console and, on request, its USB proxy). On a debug boot the boot loader keeps the port for
