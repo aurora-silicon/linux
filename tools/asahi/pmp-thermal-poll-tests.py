@@ -95,8 +95,25 @@ struct apple_pmp_power_policy {
 	unsigned int level[3];
 };
 
+/* Gated hold and idle tracker: their resume behaviour is covered by KUnit. */
+struct apple_pmp_gated_hold { u64 valid_ns; };
+struct apple_pmp_idle_tracker { u64 window_ns; };
+static unsigned int hold_resumes;
+static void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h, u64 now)
+{
+	(void)h;
+	(void)now;
+	hold_resumes++;
+}
+static void apple_pmp_idle_tracker_reset(struct apple_pmp_idle_tracker *t)
+{
+	t->window_ns = 0;
+}
+
 static struct {
 	const void *sensors;
+	struct apple_pmp_gated_hold hold;
+	struct apple_pmp_idle_tracker idle;
 	struct mutex lock;
 	struct mutex lifecycle_lock;
 	spinlock_t poll_lock;

@@ -701,10 +701,9 @@ pub(crate) fn admit(
         cfg.chip_id,
         regs.asc_control()?
     );
-    // A retained genpd vote keeps the target active. Automatic mode lets the
-    // firmware change the actual state behind that vote.
-    const PMGR_AUTO_ENABLE: u32 = 1 << 28;
-    let allow_idle = adt.layout.powered.is_some() && power_state & PMGR_AUTO_ENABLE != 0;
+    // A retained genpd vote keeps the target active. Automatic mode, where PMGR has it
+    // enabled, lets the firmware change the actual state behind that vote.
+    let allow_idle = adt.layout.powered.is_some();
     Ok(KBox::init(init!(Admitted { regs, adt, allow_idle }), GFP_KERNEL)?)
 }
 

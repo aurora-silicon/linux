@@ -126,12 +126,12 @@ fn render(out: &std::path::Path) {
     u.stencil.comp_stride = 2 << 14;
     u.bg.usc = 0x10000; u.eot.usc = 0x20000;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
         user_stamp: [f + 0x800620, f + 0x800630], fw_stamp: [f + 0x4000000, f + 0x4004000],
         uma_mgr: [f + 0x300000, f + 0x300000], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000,
         parameter_id: 3, generation: 254, activity: [f + 0x900004, f + 0xa00008],
-        counter: [4, 3], uma_submitted: 4, uuid: 0x123401, usc_base: 1 << 40,
+        counter: [4, 3], uma_submitted: 4, uuid: 0x123401, usc_base: 1 << 40, event: [0x70, 0x71],
         ..Default::default()
     };
     let p = encode::PassRefs {
@@ -411,13 +411,13 @@ fn g15s_26b123() {
     u.isp_merge_upper_x = 0x3b213cfb;
     u.isp_merge_upper_y = 0x3ba13cfb;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
         user_stamp: [f + 0x800620, f + 0x800630], fw_stamp: [f + 0x4000000, f + 0x4004000],
         uma_mgr: [f + 0x300000, f + 0x300000], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000,
         pb_init_blocks: 512, parameter_id: 6, generation: 254,
         activity: [f + 0x900004, f + 0xa00008], counter: [4, 3], uma_submitted: 4,
-        uuid: 0x123401, usc_base: 1 << 40, ..Default::default()
+        uuid: 0x123401, usc_base: 1 << 40, event: [0x70, 0x71], ..Default::default()
     };
     let p = encode::PassRefs {
         ta_work: f + 0xb00000, ta_work_gva: g + 0x7000000, fs_work: f + 0xc00000,
