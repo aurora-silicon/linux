@@ -60,7 +60,7 @@ assert prefix.index(refusal) < prefix.index(dpms_block) < prefix.index(v27)
 pre = common + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
-struct apple_dcp { bool v27, v27_known, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; };
+struct apple_dcp { bool v27, v27_known, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; struct dcp_ext272 *ext272; };
 struct device { struct apple_dcp *d; };
 static int invalidations, cancellations, disables, dpms, known; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }

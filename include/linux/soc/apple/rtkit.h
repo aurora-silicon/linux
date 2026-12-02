@@ -543,6 +543,12 @@ int apple_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
 void apple_rtkit_flush_rx(struct apple_rtkit *rtk);
 
 /*
+ * Return the Linux IRQ number of the mailbox receive interrupt backing this
+ * RTKit instance, or 0 if unavailable.
+ */
+unsigned int apple_rtkit_rx_irq(struct apple_rtkit *rtk);
+
+/*
  * Checks if an endpoint with a given index exists
  *
  * @rtk:            RTKit reference

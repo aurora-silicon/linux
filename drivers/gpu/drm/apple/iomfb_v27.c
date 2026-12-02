@@ -256,6 +256,12 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
 	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
 	IOMFB_METHOD("A499", dcpep_v27_peer_a449),
+	/*
+	 * UPPipe A007: 4 bytes in, 0 out. One 32-bit word, the colour
+	 * manager mode, and no reply. After a mode set with a PQ EOTF the
+	 * firmware runs mode 1; A007(0) sets mode 0 (dcp_v27_set_cm_mode()).
+	 */
+	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
 };
 
 /*
@@ -592,7 +598,7 @@ static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
 		memcpy(out, request->tiled_display,
 		       sizeof(request->tiled_display));
 	/* The V27 wake's mode set waits for the firmware's report of the panel */
-	if (request->connected && dcp->v27_j714s)
+	if (request->connected && (dcp->v27_j714s || dcp->hw.v27_early_stop))
 		complete(&dcp->v27_wake_hotplug);
 	return trampoline_hotplug(dcp, tag, out, in);
 }
