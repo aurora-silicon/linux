@@ -1020,7 +1020,7 @@ static void isp_test_permodule_lsc_math(struct kunit *test)
 	u8 *data = kunit_kzalloc(test, len, GFP_KERNEL);
 	u8 *lsc_sec, *dsc_sec, *flag_sec;
 	u8 nvm8[4 * 25];
-	u16 nvm10[4 * 25];
+	__le16 nvm10[4 * 25];
 	struct isp_permodule_lsc lsc = {};
 	struct isp_lsc_params p = {
 		.ideal_pct = 84, .max_gain = U16_MAX,
@@ -1068,7 +1068,7 @@ static void isp_test_permodule_lsc_math(struct kunit *test)
 				int v = 250 - r2 * (15 + 3 * t);
 
 				nvm8[t * 25 + y * 5 + x] = max(v, 50);
-				nvm10[t * 25 + y * 5 + x] = max(v, 50) * 4;
+				nvm10[t * 25 + y * 5 + x] = cpu_to_le16(max(v, 50) * 4);
 			}
 		}
 	}

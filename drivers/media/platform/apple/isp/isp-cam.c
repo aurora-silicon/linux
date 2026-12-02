@@ -932,7 +932,8 @@ static s64 isp_lsc_nvm_val(const struct isp_permodule_lsc *lsc, int plane,
 		idx = n - 1 - idx;
 	idx += plane * n;
 	if (lsc->bit_depth >= 9)
-		raw = get_unaligned_le16(lsc->data + 2 * idx);
+		raw = get_unaligned_le16(lsc->data + 2 * idx) &
+		      GENMASK(lsc->bit_depth - 1, 0);
 	else
 		raw = lsc->data[idx];
 
@@ -962,7 +963,10 @@ static s64 isp_lsc_sample(const struct isp_permodule_lsc *lsc, int plane,
 							  ux - 2 + kx,
 							  uy - 2 + ky, flip,
 							  norm);
-			col_vals[kx] = isp_lsc_cubic(col, &yq[uy - 2], sy_t);
+			col_vals[kx] = clamp_t(s64,
+					       isp_lsc_cubic(col, &yq[uy - 2],
+							     sy_t),
+					       0, 2 * LSC_ONE);
 		}
 		return isp_lsc_cubic(col_vals, &xq[ux - 2], sx_t);
 	}
@@ -1005,7 +1009,7 @@ static bool isp_setfile_apply_lsc(struct apple_isp *isp, void *data, size_t len,
 	u64 k_q30 = 0;
 	int t;
 
-	if (!sec || !lsc->valid || !lsc->data || !p->ideal_pct ||
+	if (!sec || !lsc->valid || !lsc->data || p->ideal_pct < 10 ||
 	    p->ideal_pct > 100 || lsc_size < 0x54)
 		return false;
 
@@ -1018,23 +1022,29 @@ static bool isp_setfile_apply_lsc(struct apple_isp *isp, void *data, size_t len,
 
 	for (int i = 0; i < lsc->num_x; i++) {
 		xq[i] = isp_f32_to_q24(lsc->x_coords[i]);
-		if (xq[i] < 0 || (i && xq[i] <= xq[i - 1]))
+		if (xq[i] < 0 || (i && xq[i] - xq[i - 1] < (LSC_ONE >> 10)))
 			return false;
 	}
 	for (int j = 0; j < lsc->num_y; j++) {
 		yq[j] = isp_f32_to_q24(lsc->y_coords[j]);
-		if (yq[j] < 0 || (j && yq[j] <= yq[j - 1]))
+		if (yq[j] < 0 || (j && yq[j] - yq[j - 1] < (LSC_ONE >> 10)))
 			return false;
 	}
 
 	/* Validate all four channel records before mutating the setfile. */
 	for (t = 0; t < 4; t++) {
 		const void *rec = data + sec + 0xa + 18 * t;
+		u64 sx = get_unaligned_le16(rec + 2);
+		u64 sy = get_unaligned_le16(rec + 4);
 		u64 tab = 0x54 + 2ULL * get_unaligned_le16(rec + 6);
+		u64 ox = get_unaligned_le16(rec + 10);
+		u64 oy = get_unaligned_le16(rec + 12);
 		u64 gw = get_unaligned_le16(rec + 14);
 		u64 gh = get_unaligned_le16(rec + 16);
 
-		if (gw < 2 || gh < 2 || tab + 2 * gw * gh > lsc_size)
+		if (!sx || !sy || sx > 1024 || sy > 1024 ||
+		    gw < 2 || gh < 2 || tab + 2 * gw * gh > lsc_size ||
+		    ox + (gw - 1) * sx > 16384 || oy + (gh - 1) * sy > 16384)
 			return false;
 	}
 
