@@ -1302,7 +1302,6 @@ impl File {
             if op.offset.checked_add(accessed).ok_or(EINVAL)? > u64::try_from(object.size())? {
                 return Err(EINVAL);
             }
-            vm.validate_context_binding(op.addr, op.range, single_page)?;
             batch.push_map(vm.prepare_bind_object(
                 &object,
                 op.addr,
