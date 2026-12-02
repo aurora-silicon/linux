@@ -123,6 +123,17 @@
 	apple,always-on;
 };
 
+/*
+ * The M4 Air PMGR policy disables ps_dptx_phy; J773g wires lpdptx_phy and
+ * its boot framebuffer to it. Keep the domain enabled and always on so
+ * lpdptx_phy does not defer the display subsystem and Linux never powers it
+ * off under iBoot's HDMI boot framebuffer (e.g. during s2idle or nomodeset).
+ */
+&ps_dptx_phy {
+	apple,always-on;
+	status = "okay";
+};
+
 &dcpext0_mbox {
 	/delete-property/ power-domains;
 };
