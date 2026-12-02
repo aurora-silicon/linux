@@ -51,12 +51,14 @@ struct apple_pmp_report_offsets {
 	bool start_at_probe;
 	u64 sleep_keep;
 };
+
+struct apple_pmp_start;
 struct apple_pmp_report {
 	struct device_node *native_pmp;
 	void *base;
 	const struct apple_pmp_report_offsets *offsets;
 	struct device *dev;
-	void *start;
+	struct apple_pmp_start *start;
 	struct apple_pmp_report *next;
 };
 struct completion {
@@ -65,6 +67,7 @@ struct completion {
 struct apple_pmp_start {
 	struct apple_pmp_report *rep;
 	struct apple_pmp_start *next;
+	struct device_node *pmp;
 	bool stopping;
 	unsigned int waiters;
 	bool queued;
@@ -90,13 +93,20 @@ static void rcu_read_unlock(void)
 {
 	assert(rcu_depth-- == 1);
 }
+
+static u32 record_override_bit;
 static int apple_pmp_report_record(struct device_node *pmp,
-                                  struct device_node *entry, u32 *id, bool *record)
+				   const struct device_node *entry, u32 *id, bool *record)
 {
-        (void)pmp;
-        *id = entry->reg;
-        *record = false;
-        return 0;
+	(void)pmp;
+	if (record_override_bit) {
+		*id = record_override_bit;
+		*record = true;
+		return 0;
+	}
+	*id = entry->reg;
+	*record = false;
+	return 0;
 }
 static int apple_pmp_report_bit(struct apple_pmp_start *st,
 				struct device_node *entry, u32 *id,
@@ -570,6 +580,12 @@ int main(void)
 	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = BIT_ULL(7);
 	passive_words[apple_pmp_offsets_t8122.actual / 8] = BIT_ULL(7);
 	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	record_override_bit = 11;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = BIT_ULL(11);
+	passive_words[apple_pmp_offsets_t8122.actual / 8] = BIT_ULL(11);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	record_override_bit = 0;
 	passive_words[apple_pmp_offsets_t8122.actual / 8] = 0;
 	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
 	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = 0;
