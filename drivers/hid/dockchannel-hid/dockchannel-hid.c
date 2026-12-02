@@ -1915,8 +1915,16 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 	if (READ_ONCE(dchid->stopping))
 		return;
 
+	if (pm_hibernate_is_restored() && avail < sizeof(hdr)) {
+		dev_dbg(dchid->dev, "short receive wake (%zu bytes) after restore; re-arming\n",
+			avail);
+		goto done;
+	}
+
 	if (dockchannel_recv(dchid->dc, &hdr, sizeof(hdr)) != sizeof(hdr)) {
 		dev_err(dchid->dev, "Read failed (header)\n");
+		if (pm_hibernate_is_restored())
+			goto done;
 		return;
 	}
 	if (hdr.hdr_len != sizeof(hdr)) {
