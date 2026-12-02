@@ -740,7 +740,7 @@ fn encode_vertex_registers(
         t.unk_24.into(),                        // 0x10171
         t.unk_28.into(),                        // 0x10169
         0x1c,                                   // 0x12099, G14G job parameters 1 +0x118
-        (t.unk_28 & 0x47ff).into(),             // 0x1c9e8, 0x10169's value under mask 0x47ff
+        (t.unk_28 & 0x4fff).into(),             // 0x1c9e8, 0x10169's value under mask 0x4fff
         0,                                      // 0x1ca10, uuid (0) | submission word (0)
         0,                                      // 0x14a1, as 0x1ca10
     ];
