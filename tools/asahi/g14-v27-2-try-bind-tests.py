@@ -973,6 +973,11 @@ impl FaultStatus {{
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
+fn set_gpu_auto_pm(_dev: &(), _enable: bool) -> Result {{ Ok(()) }}
+trait DevAsRef {{
+    fn as_ref(&self) -> &() {{ &() }}
+}}
+impl DevAsRef for () {{}}
 fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> Result {{
     let _ = done()?;
     Ok(())
@@ -1047,6 +1052,16 @@ mod g14_v27_2_abi {{
         pub fn report_answered(&mut self) -> bool {{ false }}
         pub fn last(&self) -> Option<u64> {{ None }}
     }}
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct AutoPmState;
+    impl AutoPmState {{
+        pub fn clear_for_transition<F: FnOnce() -> super::Result>(
+            &mut self,
+            _f: F,
+        ) -> super::Result {{
+            Ok(())
+        }}
+    }}
 }}
 
 struct Inflight {{
@@ -1101,6 +1116,7 @@ struct State {{
     accepting: bool,
     submitted: u64,
     retired: u64,
+    auto_pm: g14_v27_2_abi::AutoPmState,
     firmware_error: Option<(Error, i32)>,
     ledger: g14_v27_2_abi::RecoveryLedger,
     events: [u32; EVENT_HISTORY],
@@ -1176,6 +1192,7 @@ impl Runtime {{
                 accepting: true,
                 submitted: 0,
                 retired: 0,
+                auto_pm: g14_v27_2_abi::AutoPmState,
                 firmware_error: None,
                 ledger: g14_v27_2_abi::RecoveryLedger::default(),
                 events: [0; EVENT_HISTORY],
