@@ -3691,6 +3691,18 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 		if (carries)
 			dcp_swap_set_brightness(&DCP_FW_SWAP(dcp).swap, nits);
 		dcp_edr_prepare(dcp, &DCP_FW_SWAP(dcp).swap, carries, nits);
+	} else if (xchg(&dcp->brightness.update, false)) {
+		struct DCP_FW_NAME(dcp_swap) *swap = &DCP_FW_SWAP(dcp).swap;
+		u64 nits;
+
+		/* An external display's chosen level (dcp_ext_backlight_nits()). */
+		if (dcp_ext_backlight_nits(dcp, &nits)) {
+			swap->bl_update = 1;
+			put_unaligned_le64(nits, &swap->bl_nits);
+		} else if (dcp->connector && READ_ONCE(dcp->connector->bl_level) >= 0) {
+			/* DisplayAttributes may still be on their way. */
+			smp_store_release(&dcp->brightness.update, true);
+		}
 	}
 #endif
 	trace_iomfb_swap_submit(dcp, resp->swap_id);
@@ -4852,8 +4864,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
-	/* The shared ramp is encoded after swap_start, at submission time. */
-	dcp->brightness.update = false;
+	/*
+	 * The shared ramp is encoded after swap_start, at submission time.
+	 * An external display's level is too: dcp_swap_started() takes the
+	 * flag then, so leave it set for one.
+	 */
+	if (dcp_has_panel(dcp))
+		dcp->brightness.update = false;
 #else
 	/* update brightness if changed */
 	update_brightness = dcp_has_panel(dcp) && dcp->brightness.update;
