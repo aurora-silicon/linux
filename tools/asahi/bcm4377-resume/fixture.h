@@ -177,7 +177,7 @@ static int pci_irq_vector(struct pci_dev *p, unsigned int index)
 
 static void disable_irq(int irq)
 {
-	assert(irq == 1 && irq_disable_count == irq_enable_count);
+	assert(irq == 1 && active->irq_blocked && irq_disable_count == irq_enable_count);
 	irq_disable_count++;
 }
 
@@ -198,7 +198,7 @@ static int pcibios_err_to_errno(int err) { return -EIO; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) {}
 static int pci_reset_function_locked(struct pci_dev *p)
 {
-	assert(p == active->pdev && active->own_reset);
+	assert(p == active->pdev && active->own_reset && active->irq_blocked);
 	assert(irq_disable_count == irq_enable_count + 1);
 	flr_count++;
 	if (flr_error)
@@ -215,8 +215,8 @@ static u32 ioread32(void *addr)
 {
 	if (addr == rom_regs + BCM4377_BAR2_BOOTSTAGE ||
 	    addr == rom_regs + BCM4377_BAR2_RTI_STATUS) {
-		/* The interrupt stays off while the ROM is inspected. */
-		assert(irq_disable_count == irq_enable_count + 1);
+		/* The interrupt stays off and its handler blocked while the ROM is inspected. */
+		assert(active->irq_blocked && irq_disable_count == irq_enable_count + 1);
 		/* Each pair of reads follows a PCI window restore. */
 		assert(rom_cfg_calls > rom_reads / 2);
 		rom_reads++;
