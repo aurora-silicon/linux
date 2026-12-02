@@ -377,7 +377,7 @@ static inline bool cd321x_display_taken(int ret)
 enum cd321x_dp_send {
 	CD321X_DP_SEND_NONE,	/* the display route holds this status */
 	CD321X_DP_SEND,		/* send the status */
-	CD321X_DP_SEND_EDGE,	/* send it without IRQ_HPD first, then with it */
+	CD321X_DP_SEND_EDGE,	/* send HPD low first, then the status */
 };
 
 /*
@@ -385,17 +385,40 @@ enum cd321x_dp_send {
  * route, which holds @applied for the same pin assignment and configuration.
  * The route drops a status equal to the one it holds, and so does this: an
  * IRQ_HPD that the partner's last status still carries is not a new request.
- * @pulse is a new request: the sink dropped HPD and raised it again since the
- * last update (@status has IRQ_HPD set for it). When the route holds IRQ_HPD
- * already, the request is sent as an edge, so that the route sees it.
+ * @pulse means the sink dropped HPD and raised it again since the last update:
+ * replay HPD low first so the display route tears down and retrains the link
+ * anew, matching an uncoalesced HPD drop.
  */
 static inline enum cd321x_dp_send cd321x_dp_send(u32 applied, u32 status,
 						 bool pulse)
 {
 	if (pulse)
-		return applied & DP_STATUS_IRQ_HPD ? CD321X_DP_SEND_EDGE :
-						     CD321X_DP_SEND;
+		return CD321X_DP_SEND_EDGE;
 	return applied == status ? CD321X_DP_SEND_NONE : CD321X_DP_SEND;
+}
+
+/*
+ * Polled SN201202x (500 ms poll interval): if a sink drops HPD and raises it
+ * again between two polls (such as a ~250 ms standby-wake pulse), the hardware
+ * latches SN201202X_INT_DP_SID_UPDATE while DP_SID_STATUS.status_rx has
+ * already returned to the previously applied HPD-high status. Treat that
+ * unchanged HPD-high status update on an already-active DP route as a
+ * coalesced HPD drop so cd321x_dp_sid_replay() disconnects and retrains the
+ * link instead of dropping the event.
+ */
+static inline bool cd321x_dp_sid_coalesced_hpd_low(bool polled,
+						   bool dp_sid_valid,
+						   bool state_valid,
+						   bool in_dp,
+						   u32 applied, u32 rx)
+{
+	if (!polled || !dp_sid_valid || !state_valid || !in_dp)
+		return false;
+	if (!(applied & DP_STATUS_HPD_STATE) || !(rx & DP_STATUS_HPD_STATE))
+		return false;
+	if (rx & DP_STATUS_IRQ_HPD)
+		return false;
+	return (rx & ~DP_STATUS_IRQ_HPD) == (applied & ~DP_STATUS_IRQ_HPD);
 }
 
 #endif /* __CD321X_PM_H__ */

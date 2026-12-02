@@ -482,11 +482,12 @@ static int dptxport_call_set_active_lane_count(struct apple_epic_service *servic
 		ret = dptx_j700_validate_lanes(dptx, lane_count);
 		if (ret)
 			return ret;
-	} else if (dptx->lane_count < lane_count &&
-		   !(dcp_is_t8132_ext(dcp) && dcp_is_usb4_output(dcp))) {
+	} else if (dptx->lane_count < lane_count && !dcp_is_usb4_output(dcp) &&
+		   dcp->dptx_phy <= 3) {
 		/*
-		 * A T8132 tunnel has no PHY lanes to check: its lane count
-		 * is the tunnel's, and lane_count holds the previous active one.
+		 * A DP tunnel or a fixed non-ATC-PHY output (dptx_phy > 3) has
+		 * no ATC PHY lanes to check: its lane count is accepted below,
+		 * and lane_count holds the previous active one.
 		 */
 		dev_err(dcp->dev, "set_active_lane_count: unexpected lane "
 			"count:%llu phy: %d\n", lane_count, dptx->lane_count);
@@ -843,8 +844,9 @@ dptxport_call_activate(struct apple_epic_service *service,
 		ret = dcp_tunnel_dpin_activate(dcp, dptx->unit, true);
 		if (ret)
 			dev_err(dcp->dev, "DPTX tunnel activation failed: %d\n", ret);
-		/* T6030 14.7: report a failed tunnel activation to DCP. */
-		if (ret && dcp->fw_compat == DCP_FIRMWARE_V_14_7) {
+		/* T6030 14.7 and firmware 27: report a failed tunnel activation to DCP. */
+		if (ret && (dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    dcp->fw_compat == DCP_FIRMWARE_V_27_0)) {
 			if (reply_size < sizeof(__le32))
 				return -EINVAL;
 			memcpy(reply, data, min(reply_size, data_size));
@@ -952,15 +954,17 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			if (xret)
 				dev_err(service->ep->dcp->dev,
 					"DPTX tunnel crossbar up failed: %d\n", xret);
-			/* T6030 14.7: fail the link config without a crossbar. */
-			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7)
+			/* T6030 14.7 and firmware 27: fail the link config without a crossbar. */
+			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 				ret = xret;
 		} else if (!ret && dptx->link_rate) {
 			dcp_direct_crossbar_link(service->ep->dcp, true);
 		}
 		if (!ret)
 			dcp_hdmi_link_configured(service->ep->dcp, dptx->link_rate);
-		if (ret && service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 &&
+		if (ret && (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 		    service->ep->dcp->dptx_tunnel && reply_size >= sizeof(__le32)) {
 			put_unaligned_le32(1, reply);
 			return 0;
@@ -986,7 +990,7 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 		lc->lane_count = cpu_to_le64(dptx->lane_count);
 		return 0;
 	}
-        case DPTX_APCALL_SET_ACTIVE_LANE_COUNT:
+	case DPTX_APCALL_SET_ACTIVE_LANE_COUNT:
 		return dptxport_call_link_config(service, true, data, data_size,
 						 reply, reply_size);
 	case DPTX_APCALL_GET_SUPPORTS_HPD:
@@ -1059,7 +1063,7 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 						     reply, reply_size);
 		return dptxport_call_set_drive_settings(service, data, data_size,
 							reply, reply_size);
-        case DPTX_APCALL_ACTIVATE:
+	case DPTX_APCALL_ACTIVATE:
 		return dptxport_call_activate(service, data, data_size,
 					      reply, reply_size);
 	case DPTX_APCALL_DEACTIVATE:
@@ -1116,12 +1120,19 @@ static int dptxport_prepare(struct apple_epic_service *service, const char *name
 	 * without a class.  Unit 0 is opened last, see dptxep_init_desktop().
 	 */
 	if (READ_ONCE(service->ep->compact)) {
+		bool rebind;
+
 		/* Bind by name: another service on this endpoint is not a port. */
 		if ((unit != 0 && unit != 1) || !name || strcmp(name, "dcpdptx-port-epic"))
 			return -EINVAL;
-		if (!unit)
+		rebind = READ_ONCE(dcp->dptxport[unit].rebind_allowed);
+		if (!unit && !rebind)
 			service->defer_start = true;
 		trace_dptxport_init(dcp, unit);
+		if (rebind) {
+			WRITE_ONCE(dcp->dptxport[unit].rebind_allowed, false);
+			return dptx_service_rebind(service, &dcp->dptxport[unit], unit);
+		}
 		return dptx_service_bind(service, &dcp->dptxport[unit], unit);
 	}
 
@@ -1160,6 +1171,11 @@ static void dptxport_init(struct apple_epic_service *service, const char *name,
 {
 	struct dptx_port *port = service->cookie;
 
+	if (service->defer_start || READ_ONCE(port->staged)) {
+		WRITE_ONCE(port->service, service);
+		complete(&port->enable_completion);
+		return;
+	}
 	dptx_service_publish(service);
 	complete(&port->enable_completion);
 	/* A connect that found no port yet is retried from process context. */
@@ -1499,36 +1515,107 @@ int dptxep_init_desktop(struct apple_dcp *dcp, u32 endpoint)
 	init_completion(&dcp->dptxport[1].enable_completion);
 	init_completion(&dcp->dptxport[0].linkcfg_completion);
 	init_completion(&dcp->dptxport[1].linkcfg_completion);
+	for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++)
+		WRITE_ONCE(dcp->dptxport[port].staged, true);
 
 	ep = afk_init(dcp, endpoint, dptxep_compact_ops);
-	if (IS_ERR(ep))
+	if (IS_ERR(ep)) {
+		for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++)
+			WRITE_ONCE(dcp->dptxport[port].staged, false);
 		return PTR_ERR(ep);
+	}
 	/*
 	 * A T8132 dcpext's firmware can answer a teardown call after it
 	 * timed out; keep such a call until its answer, see
 	 * dcp_dptx_release_locked().
 	 */
 	ep->compact_keep_orphans = dcp_is_t8132_ext(dcp);
-	/* Routed by its endpoint number: set before the start replies arrive. */
-	dcp->dptxep = ep;
+	/* Pairs with smp_load_acquire() in early RX before start replies arrive. */
+	smp_store_release(&dcp->dptxep, ep);
 
 	ret = afk_start(ep);
 	if (ret)
-		return ret;
+		goto fail;
 
 	for (port = 0; port < dcp->hw.num_dptx_ports; port++) {
 		ret = wait_for_completion_timeout(&dcp->dptxport[port].enable_completion,
 						  timeout);
 		if (!ret) {
 			dev_warn(dcp->dev, "DPTX port %u service not announced\n", port);
-			return -ETIMEDOUT;
+			ret = -ETIMEDOUT;
+			goto fail;
 		}
 		timeout = ret;
 	}
 
-	if (READ_ONCE(ep->compact) && dcp->dptxport[0].service)
-		return afk_start_service(dcp->dptxport[0].service);
+	if (READ_ONCE(ep->compact) && dcp->dptxport[0].service) {
+		ret = afk_start_service(dcp->dptxport[0].service);
+		if (ret)
+			goto fail;
+	}
+
+	/*
+	 * Serialize final validation and publication of all required ports
+	 * against concurrent RX teardown by holding their service locks
+	 * together in fixed index order.
+	 */
+	{
+		u32 count = min_t(u32, dcp->hw.num_dptx_ports,
+				  ARRAY_SIZE(dcp->dptxport));
+		struct apple_epic_service *svcs[ARRAY_SIZE(dcp->dptxport)] = {};
+		unsigned long flags = 0;
+		bool ok = count > 0;
+
+		for (port = 0; port < count; port++) {
+			svcs[port] = READ_ONCE(dcp->dptxport[port].service);
+			if (!svcs[port])
+				ok = false;
+		}
+		if (!ok) {
+			ret = -ENODEV;
+			goto fail;
+		}
+		spin_lock_irqsave(&svcs[0]->lock, flags);
+		for (port = 1; port < count; port++) {
+			if (svcs[port] != svcs[0])
+				spin_lock_nested(&svcs[port]->lock, port);
+		}
+		for (port = 0; port < count; port++) {
+			if (!svcs[port]->enabled || svcs[port]->torndown ||
+			    READ_ONCE(dcp->dptxport[port].closed) ||
+			    (READ_ONCE(ep->compact) &&
+			     !READ_ONCE(svcs[port]->started))) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok) {
+			for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++)
+				WRITE_ONCE(dcp->dptxport[port].staged, false);
+			for (port = count; port-- > 0;)
+				dptx_service_publish(svcs[port]);
+		}
+		for (port = count; port-- > 1;) {
+			if (svcs[port] != svcs[0])
+				spin_unlock(&svcs[port]->lock);
+		}
+		spin_unlock_irqrestore(&svcs[0]->lock, flags);
+		if (!ok) {
+			ret = -ENODEV;
+			goto fail;
+		}
+	}
 	return 0;
+
+fail:
+	/* Fence any late RX announcements before withdrawing staged ports. */
+	afk_quiesce(ep);
+	for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++) {
+		WRITE_ONCE(dcp->dptxport[port].staged, false);
+		if (dcp->dptxport[port].service)
+			dptx_service_unbind(dcp->dptxport[port].service);
+	}
+	return ret;
 }
 
 static void dptx_controller_service_init(struct apple_epic_service *service,
@@ -1667,13 +1754,15 @@ int dptxep_init(struct apple_dcp *dcp)
 			 * up so a later announce can still bind.
 			 */
 			/*
-			 * A firmware-27 external processor whose ports are not
-			 * on this endpoint announces nothing here either (a 27.2
-			 * dcpext on DPTX_ENDPOINT_V2 where its firmware does not
-			 * advertise DPTX_ENDPOINT, see dcp_v27_dptx_layout()).
+			 * A firmware-27 external processor, or a firmware-27
+			 * DCP with Type-C routes, whose ports are not on this
+			 * endpoint announces nothing here either (a 27.2 DCP on
+			 * DPTX_ENDPOINT_V2 where its firmware does not advertise
+			 * DPTX_ENDPOINT, see dcp_v27_dptx_layout()).
 			 */
 			if (dcp_fw_is_14_7(dcp) || dcp_is_ext26(dcp) ||
-			    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->dcpext)) {
+			    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+			     dcp_has_external_output(dcp))) {
 				dev_info(dcp->dev,
 					 "DPTX port %u not announced yet\n", port);
 				return 0;
