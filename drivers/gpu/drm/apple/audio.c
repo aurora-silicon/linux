@@ -495,6 +495,14 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 	dcpaud->open_cookie = dcpaud->connection_cookie;
 	mutex_unlock(&dcpaud->data_lock);
 
+	/*
+	 * Buffer ownership is per open: an unplugged open uses the uncounted
+	 * vmalloc void buffer instead of ALSA's pre-hw_params managed DMA
+	 * allocation, even after an earlier plugged open armed managed buffers
+	 * on this persistent substream.
+	 */
+	substream->managed_buffer_alloc = 0;
+
 	have_dma = !dcpaud->open_unplugged;
 	if (!have_dma) {
 		hw = dcp_pcm_hw_unplugged;
@@ -599,13 +607,17 @@ refine:
 	if (ret)
 		goto err_release_dma;
 
-	if (!dcpaud->open_unplugged && !substream->dma_buffer.dev.type) {
-		ret = snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
-						 dcpaud->chan->device->dev,
-						 1024 * 1024, SIZE_MAX);
-		if (ret) {
-			snd_dmaengine_pcm_close(substream);
-			goto err_release_dma;
+	if (!dcpaud->open_unplugged) {
+		if (!substream->dma_buffer.dev.type) {
+			ret = snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
+							 dcpaud->chan->device->dev,
+							 1024 * 1024, SIZE_MAX);
+			if (ret) {
+				snd_dmaengine_pcm_close(substream);
+				goto err_release_dma;
+			}
+		} else {
+			substream->managed_buffer_alloc = 1;
 		}
 	}
 	return 0;

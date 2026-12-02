@@ -689,9 +689,15 @@ static void apple_piodma_remove(struct platform_device *pdev)
 	tasklet_kill(&piodma->vc.task);
 }
 
+/*
+ * Bind only to native PCIe PIODMA engines. Tunneled PCIe-C PIODMA engines
+ * ("apple,pciec-piodma") live under USB4 PCIe tunnels whose port clock is
+ * stopped before ACIO depopulates its children, and require tunnel-side
+ * bring-up that this driver does not implement yet; binding them causes
+ * driver-core runtime resume during unbind/teardown to fault in hw_init.
+ */
 static const struct of_device_id apple_piodma_of_match[] = {
 	{ .compatible = "apple,pcie-piodma" },
-	{ .compatible = "apple,pciec-piodma" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_piodma_of_match);

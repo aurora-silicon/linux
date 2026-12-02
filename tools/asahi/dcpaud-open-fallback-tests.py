@@ -92,6 +92,15 @@ MUTATIONS = {
                                '\t\tsnd_dma_free_pages(dmab);\n'
                                '\t\tkfree(dmab);\n'
                                '\t}'),
+    # Leave managed_buffer_alloc set from an earlier plugged open on unplugged reopen.
+    'stale-managed-on-unplug': ('\tsubstream->managed_buffer_alloc = 0;\n\n'
+                                '\thave_dma = !dcpaud->open_unplugged;',
+                                '\thave_dma = !dcpaud->open_unplugged;'),
+    # Fail to re-arm managed_buffer_alloc when reopening plugged after an unplugged open.
+    'no-rearm-managed-on-plug': ('\t\t} else {\n'
+                                 '\t\t\tsubstream->managed_buffer_alloc = 1;\n'
+                                 '\t\t}',
+                                 '\t\t}'),
 }
 
 def block(text, start):
@@ -245,8 +254,17 @@ static int snd_pcm_hw_rule_add(struct snd_pcm_runtime *r, unsigned int c, int v,
 static int snd_pcm_hw_constraint_integer(struct snd_pcm_runtime *r, int v) { return 0; }
 static int snd_dmaengine_pcm_refine_runtime_hwparams(struct snd_pcm_substream *s,
 	struct snd_dmaengine_dai_dma_data *d, struct snd_pcm_hardware *h, struct dma_chan *c) { return 0; }
-static int snd_dmaengine_pcm_open(struct snd_pcm_substream *s, struct dma_chan *c) { dma_opens++; return 0; }
-static int snd_dmaengine_pcm_close(struct snd_pcm_substream *s) { return 0; }
+static int snd_dmaengine_pcm_open(struct snd_pcm_substream *s, struct dma_chan *c)
+{
+	dma_opens++;
+	s->runtime->private_data = (void *)0x1;
+	return 0;
+}
+static int snd_dmaengine_pcm_close(struct snd_pcm_substream *s)
+{
+	s->runtime->private_data = NULL;
+	return 0;
+}
 static int snd_pcm_set_managed_buffer(struct snd_pcm_substream *substream, int type,
 				      struct device *data, size_t size, size_t max)
 {
@@ -520,7 +538,6 @@ int main(void)
 		CHECK(dcp_pcm_open(&s) == 0);
 		CHECK(s.managed_buffer_alloc && s.dma_buffer.dev.type == SNDRV_DMA_TYPE_DEV_IRAM);
 		CHECK(card.total_pcm_alloc_bytes == 1048576);
-		rt.private_data = dma_prtd;
 		CHECK(snd_pcm_lib_malloc_pages(&s, p3.buffer_bytes) == 1);
 		CHECK(rt.dma_buffer_p == &s.dma_buffer && card.total_pcm_alloc_bytes == 1048576);
 		CHECK(dcp_pcm_hw_params(&s, &p3) == 0);
@@ -530,8 +547,50 @@ int main(void)
 		CHECK(snd_pcm_lib_free_pages(&s) == 0);
 		CHECK(!rt.dma_area && card.total_pcm_alloc_bytes == 1048576 && !lib_free_underflows && !dmab_live);
 		CHECK(dcp_pcm_close(&s) == 0);
+		CHECK(s.managed_buffer_alloc && !d.chan && !dma_pins);
+
+		/*
+		 * playback -> close -> unplug -> idle-off -> reopen -> hw_params:
+		 * unplugged reopen must clear managed_buffer_alloc so ALSA does not
+		 * allocate or reuse &s.dma_buffer before dcp_pcm_hw_params(), and
+		 * must use the vmalloc void buffer without touching DMA or DCP power.
+		 */
+		d.connected = false;
+		rt = (struct snd_pcm_runtime){ 0 };
+		dma_inits = dma_pins = dma_opens = dma_releases = lib_free_calls = 0;
+		CHECK(dcp_pcm_open(&s) == 0);
+		CHECK(d.open_unplugged && !s.managed_buffer_alloc);
+		CHECK(!dma_inits && !dma_pins && !dma_opens && !d.chan);
+		if (s.managed_buffer_alloc)
+			CHECK(snd_pcm_lib_malloc_pages(&s, p1.buffer_bytes) >= 0);
+		CHECK(dcp_pcm_hw_params(&s, &p1) == 0);
+		CHECK(rt.dma_area && rt.dma_buffer_p == d.void_dmab && rt.dma_buffer_p != &s.dma_buffer);
+		CHECK(rt.dma_buffer_p->dev.type == SNDRV_DMA_TYPE_VMALLOC);
+		CHECK(vmalloc_live == 1 && dmab_live == 1 && card.total_pcm_alloc_bytes == 1048576);
+		CHECK(dcp_pcm_hw_free(&s) == 0);
+		if (s.managed_buffer_alloc)
+			CHECK(snd_pcm_lib_free_pages(&s) == 0);
+		CHECK(!rt.dma_area && !rt.dma_buffer_p && !d.void_dmab && !vmalloc_live && !dmab_live);
+		CHECK(!lib_free_calls && !lib_free_underflows && card.total_pcm_alloc_bytes == 1048576);
+		CHECK(dcp_pcm_close(&s) == 0);
+
+		/* Re-plugging re-arms managed_buffer_alloc on the persistent substream. */
+		d.connected = true;
+		d.connection_cookie++;
+		rt = (struct snd_pcm_runtime){ 0 };
+		CHECK(dcp_pcm_open(&s) == 0);
+		CHECK(!d.open_unplugged && s.managed_buffer_alloc);
+		CHECK(snd_pcm_lib_malloc_pages(&s, p3.buffer_bytes) == 1);
+		CHECK(rt.dma_buffer_p == &s.dma_buffer && card.total_pcm_alloc_bytes == 1048576);
+		CHECK(dcp_pcm_hw_params(&s, &p3) == 0);
+		CHECK(!d.void_dmab);
+		CHECK(dcp_pcm_hw_free(&s) == 0);
+		CHECK(snd_pcm_lib_free_pages(&s) == 0);
+		CHECK(dcp_pcm_close(&s) == 0);
+
 		free(s.dma_buffer.area);
 		guarded_substream_dmab = NULL;
+		(void)dma_prtd;
 	}
 
 	if (failures)

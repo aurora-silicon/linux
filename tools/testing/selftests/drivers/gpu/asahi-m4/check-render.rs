@@ -42,7 +42,7 @@ fn main() {
         u.zls_ctrl=if v!=0 {0x1234567800000000+v as u64}else{0};u.depth.stride=0x123400+v as u32;u.stencil.stride=0x567800+v as u32;
         u.isp_zls_pixels=0x1000+v as u32;u.depth.base=g+0xe00000;u.stencil.base=g+0xf00000;
         let r=encode::RenderRefs {
-            notifier:f+0x800000,qinfo:[f+0xf00000,f+0x1000000],
+            notifier:f+0x800000,fs_notifier:f+0x800000,qinfo:[f+0xf00000,f+0x1000000],
             user_stamp:[f+0x800620,f+0x800630],fw_stamp:[f+0x4000000,f+0x4004000],
             uma_mgr:[f+0x300000,f+0x300000],uma_aux:[f+0x300100,f+0x300200],uma_gpu:g+0x6000000,pb_mgr:f+0x3000000,
             scene_list:g+0x500000,parameter_id:[0,3,31,15][v],generation:[1,2,254,127][v],

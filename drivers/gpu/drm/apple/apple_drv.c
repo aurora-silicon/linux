@@ -2890,13 +2890,18 @@ static bool apple_drm_firmware_stopped(struct apple_drm_private *apple)
 	return stopped;
 }
 
+static void apple_drm_resume_outputs(struct apple_drm_private *apple);
+
 static int apple_platform_suspend(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	/* Still suspended from before a dark wake. */
-	if (apple && apple->dark_held)
+	if (apple && apple->dark_held) {
+		if (pm_suspend_via_firmware())
+			return dcp_t6041_s2r_all(false);
 		return 0;
+	}
 
 	if (pm_suspend_via_firmware()) {
 		int ret = dcp_t6041_s2r_all(false);
@@ -2914,6 +2919,16 @@ static int apple_platform_suspend(struct device *dev)
 				dcp_t6041_s2r_all(true);
 				return ret;
 			}
+		}
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		int ret = dcp_t6041_s2idle(false);
+
+		if (ret) {
+			if (apple && !apple->aborted && !apple->s2r_skipped)
+				apple_drm_resume_outputs(apple);
+			return ret;
 		}
 	}
 
@@ -2942,6 +2957,9 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	struct drm_crtc *crtc;
 	u32 dropped = 0;
 
+	if (dcp_t6041_s2idle(true))
+		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
+
 	apple->dark_held = false;
 	if (apple->drm.mode_config.suspend_state)
 		dropped = apple_drm_drop_stale_crtcs(apple->drm.mode_config.suspend_state);
@@ -2966,8 +2984,11 @@ static int apple_platform_resume(struct device *dev)
 	if (dcp_t6041_s2r_all(true))
 		dev_err(dev, "T6041 S2R display resume failed\n");
 
-	if (!apple || apple->aborted || apple->s2r_skipped)
+	if (!apple || apple->aborted || apple->s2r_skipped) {
+		if (dcp_t6041_s2idle(true))
+			dev_err(dev, "T6041 s2idle display resume failed\n");
 		return 0;
+	}
 
 	/* A dark wake goes back to sleep with user space frozen: nothing is lit for it. */
 	if (pm_dark_wake()) {
