@@ -303,6 +303,12 @@ struct ave_variant {
 	size_t extra0_size;
 	/* Register sequence and boot/hello configuration have been qualified. */
 	bool boot_qualified;
+	/*
+	 * For a variant that is not boot qualified: the command layout its
+	 * build most likely speaks, tried only when the unqualified_fw module
+	 * parameter is set. NULL when there is no candidate.
+	 */
+	const struct ave_fw_layout *unqualified_layout;
 };
 
 /* Start surfaces of an MCTF session, aliases included */
