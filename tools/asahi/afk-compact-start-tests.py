@@ -254,6 +254,7 @@ struct apple_dcp {
 	struct dptx_port dptxport[2];
 	struct dcp_desktop_state *desktop;
 	bool has_panel;
+	bool desktop_external;
 };
 
 struct apple_dcp_afkep {
@@ -269,6 +270,11 @@ struct apple_dcp_afkep {
 static bool dcp_has_panel(struct apple_dcp *dcp)
 {
 	return dcp->has_panel;
+}
+
+static bool dcp_desktop_external(struct apple_dcp *dcp)
+{
+	return dcp->desktop_external;
 }
 
 static bool dcp_fw_is_14_7(const struct apple_dcp *dcp)
