@@ -711,8 +711,10 @@ static int dchid_register_ring(struct dockchannel_hid *dchid)
 static int dchid_set_own_lines(struct dchid_iface *iface, u8 state)
 {
 	bool on = state == DCHID_POWER_STATE_ON;
-
 	int ret;
+
+	if (!iface->reset)
+		return -EINVAL;
 
 	if (on && iface->power) {
 		ret = gpiod_direction_output(iface->power, 1);
@@ -721,6 +723,12 @@ static int dchid_set_own_lines(struct dchid_iface *iface, u8 state)
 	}
 	/* The AFE reset is held as-is from probe; set its direction with the level. */
 	return gpiod_direction_output(iface->reset, !on);
+}
+
+static void dchid_enter_pm2_fallback(struct dchid_iface *iface)
+{
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->reset = iface->dchid->afe_reset;
 }
 
 /*
@@ -1025,9 +1033,9 @@ static int dchid_start_interface(struct dchid_iface *iface)
 				dev_info(iface->dchid->dev,
 					 "%s: power method 1 rejected (0x%x); retrying with power method 2\n",
 					 iface->name, fw_retcode);
-				iface->power_method = DCHID_POWER_METHOD_2;
+				dchid_enter_pm2_fallback(iface);
 				if (iface->dchid->inherited_mtp) {
-					ret = gpiod_direction_output(iface->dchid->afe_reset, 1);
+					ret = gpiod_direction_output(iface->reset, 1);
 					if (ret < 0)
 						goto err;
 					fsleep(50 * USEC_PER_MSEC);
@@ -1088,6 +1096,17 @@ static void dchid_stop(struct hid_device *hdev)
 		device_remove_file(&hdev->dev, &dev_attr_apple_layout_id);
 }
 
+static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
+{
+	if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(timeout_ms))) {
+		iface->starting = false;
+		dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
+		return -ETIMEDOUT;
+	}
+	iface->starting = false;
+	return 0;
+}
+
 static int dchid_open(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
@@ -1104,10 +1123,9 @@ static int dchid_open(struct hid_device *hdev)
 
 		timeout_ms = iface->power_method == DCHID_POWER_METHOD_2 ?
 			     PM2_START_TIMEOUT_MS : START_TIMEOUT_MS;
-		if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(timeout_ms))) {
-			dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
-			return -ETIMEDOUT;
-		}
+		ret = dchid_wait_ready(iface, timeout_ms);
+		if (ret < 0)
+			return ret;
 	}
 
 	/* Pairs with the acquire in dchid_handle_report(); publishes iface->hid. */

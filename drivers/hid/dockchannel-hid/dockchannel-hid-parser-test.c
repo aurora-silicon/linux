@@ -498,6 +498,38 @@ static void dchid_ring_bad_header_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iface->dchid->ring_read, 0U);
 }
 
+static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_1;
+	iface->reset = NULL;
+
+	/* Without a bound reset line, driving lines must fail instead of no-oping. */
+	KUNIT_EXPECT_EQ(test, dchid_set_own_lines(iface, DCHID_POWER_STATE_ON), -EINVAL);
+
+	dchid_enter_pm2_fallback(iface);
+	KUNIT_EXPECT_EQ(test, iface->power_method, DCHID_POWER_METHOD_2);
+	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);
+}
+
+static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+
+	init_completion(&iface->ready);
+	iface->starting = true;
+	KUNIT_EXPECT_EQ(test, dchid_wait_ready(iface, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+
+	iface->starting = true;
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_EQ(test, dchid_wait_ready(iface, 0), 0);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -515,6 +547,8 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_packet_checksum_test),
 	KUNIT_CASE(dchid_ring_wrap_test),
 	KUNIT_CASE(dchid_ring_bad_header_test),
+	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
+	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	{}
 };
 
