@@ -910,7 +910,7 @@ mod detector_tests {
         let busy = HZ * 1350 / 1_000_000;
         let mut start = 1000;
         let mut now = 1_000_000;
-        for gap_us in [195; 16].into_iter().chain([78; 32]) {
+        for gap_us in Iterator::chain([195; 16].into_iter(), [78; 32]) {
             detector.note(1, start, start + busy, now);
             start += busy + HZ * gap_us / 1_000_000;
             now += 1_350_000 + gap_us * 1000;
