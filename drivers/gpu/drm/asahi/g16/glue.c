@@ -270,8 +270,12 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 	INIT_DELAYED_WORK(&cooling->zone_poll, asahi_g16_zone_poll_fn);
 	cooling->zone_err = -ENODATA;
 	cooling->pmp_node = of_parse_phandle(dev->of_node, "apple,pmp", 0);
-	/* A disabled PMP node never probes, so it provides no telemetry. */
-	if (cooling->pmp_node && !of_device_is_available(cooling->pmp_node)) {
+	/*
+	 * Only a PMP that registers a telemetry provider supplies telemetry: a
+	 * disabled node never probes, and an unsupported one never registers.
+	 */
+	if (cooling->pmp_node && (!of_device_is_available(cooling->pmp_node) ||
+				  !apple_pmp_telemetry_supported(cooling->pmp_node))) {
 		of_node_put(cooling->pmp_node);
 		cooling->pmp_node = NULL;
 	}

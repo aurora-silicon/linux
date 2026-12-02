@@ -538,3 +538,8 @@
 &pinctrl_aop {
 	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+};

@@ -105,3 +105,8 @@
 #include "t6040-usb4-routers.dtsi"
 
 #include "t6040-j614s-extdisp-hdmi.dtsi"
+
+/* macOS offers High Power mode on 14- and 16-inch M4 Pro MacBook Pros */
+&clpc {
+	apple,high-power-mode;
+};
