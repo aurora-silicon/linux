@@ -478,11 +478,6 @@
 	status = "disabled";
 };
 
-/* macOS offers High Power mode on this machine */
-&clpc {
-	apple,high-power-mode;
-};
-
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116s.bin", "apple/msrk-k116s.bin"
 #include "t6050-touchid.dtsi"
