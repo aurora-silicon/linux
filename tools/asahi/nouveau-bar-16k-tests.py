@@ -50,6 +50,11 @@ def mutate(code, name):
         new = "\tmemcpy(_p->cur, (d), _s << 2);                           \\"
         assert old in code, "push iomem target missing"
         return code.replace(old, new, 1)
+    if name == "drop-acquire-iomap-np":
+        old = "if (!iobj->map && (iobj->imem->iomap_np || iobj->imem->iomap.size))"
+        new = "if (!iobj->map && iobj->imem->iomap.size)"
+        assert old in code, "instobj acquire target missing"
+        return code.replace(old, new, 1)
     raise ValueError(f"unknown mutation: {name}")
 
 
@@ -61,6 +66,7 @@ def main():
         "drop-addr-nonposted",
         "drop-nonposted-fault-migrate",
         "drop-push-iomem",
+        "drop-acquire-iomap-np",
     ))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -94,7 +100,21 @@ def main():
         "#define PUSH_1(",
     )
 
-    code = dev_helpers + "\n\n" + vmm_snippet + "\n\n" + fault_fn + "\n\n" + push_hdr + "\n"
+    acquire_block = extract_block(
+        nv / "nvkm/subdev/instmem/nv50.c",
+        "if ((vmm = nvkm_bar_bar2_vmm(imem->subdev.device))) {",
+        "if (!refcount_inc_not_zero(&iobj->maps)) {",
+    )
+    acquire_snippet = (
+        "static void __iomem *\n"
+        "run_instobj_acquire_map(struct nvkm_instmem *imem, struct nv50_instobj *iobj)\n{\n"
+        "\tstruct nvkm_vmm *vmm;\n\tvoid __iomem *map = NULL;\n\n"
+        + acquire_block
+        + "\treturn map;\n}\n"
+    )
+
+    code = (dev_helpers + "\n\n" + vmm_snippet + "\n\n" + fault_fn + "\n\n" + push_hdr + "\n\n"
+            + acquire_snippet + "\n")
     if args.mutation:
         code = mutate(code, args.mutation)
     (args.out / "extracted.h").write_text(code)

@@ -174,6 +174,46 @@ static void ttm_bo_move_to_lru_tail_unlocked(struct ttm_buffer_object *bo)
 	(void)bo;
 }
 
+/* nv50_instobj_acquire(): the BAR2 direct-map decision only. */
+struct nvkm_vmm {
+	int unused;
+};
+
+struct nvkm_instmem {
+	struct {
+		struct nvkm_device *device;
+	} subdev;
+};
+
+struct nv50_instmem {
+	struct {
+		resource_size_t size;
+	} iomap;
+	void __iomem *iomap_np;
+};
+
+struct nv50_instobj {
+	struct nv50_instmem *imem;
+	void *map;
+};
+
+static struct nvkm_vmm bar2_vmm;
+static u8 bar2_window[64];
+static int kmap_calls;
+
+static struct nvkm_vmm *nvkm_bar_bar2_vmm(struct nvkm_device *device)
+{
+	(void)device;
+	return &bar2_vmm;
+}
+
+static void nv50_instobj_kmap(struct nv50_instobj *iobj, struct nvkm_vmm *vmm)
+{
+	(void)vmm;
+	kmap_calls++;
+	iobj->map = bar2_window;
+}
+
 #include "extracted.h"
 
 static resource_size_t mock_addr(struct nvkm_device *d, enum nvkm_bar_id b)
@@ -289,12 +329,42 @@ static void test_push_iomem(void)
 	assert(vram_pushbuf[3] == 0x99aabbccU);
 }
 
+static void test_instobj_acquire_nonposted(void)
+{
+	struct nvkm_device dev = { 0 };
+	struct nvkm_instmem base = { .subdev = { .device = &dev } };
+	struct nv50_instmem imem;
+	struct nv50_instobj iobj;
+
+	/* Non-posted BAR2: only ioremap_np(), the WC io_mapping stays empty. */
+	imem = (struct nv50_instmem){ .iomap_np = (void __iomem *)bar2_window };
+	iobj = (struct nv50_instobj){ .imem = &imem };
+	kmap_calls = 0;
+	assert(run_instobj_acquire_map(&base, &iobj) == bar2_window);
+	assert(kmap_calls == 1);
+
+	/* Posted BAR2 behind the WC io_mapping still maps on demand. */
+	imem = (struct nv50_instmem){ .iomap = { .size = 0x1000 } };
+	iobj = (struct nv50_instobj){ .imem = &imem };
+	kmap_calls = 0;
+	assert(run_instobj_acquire_map(&base, &iobj) == bar2_window);
+	assert(kmap_calls == 1);
+
+	/* No BAR2 mapping at all: the slow path, no direct map. */
+	imem = (struct nv50_instmem){ 0 };
+	iobj = (struct nv50_instobj){ .imem = &imem };
+	kmap_calls = 0;
+	assert(!run_instobj_acquire_map(&base, &iobj));
+	assert(kmap_calls == 0);
+}
+
 int main(void)
 {
 	test_addr_nonposted();
 	test_vmm_dma_16k_offset();
 	test_fault_migrate_nonposted();
 	test_push_iomem();
+	test_instobj_acquire_nonposted();
 	puts("nouveau-bar-16k: pass");
 	return 0;
 }

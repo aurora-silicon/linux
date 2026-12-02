@@ -267,7 +267,7 @@ nv50_instobj_acquire(struct nvkm_memory *memory)
 
 	/* Attempt to get a direct CPU mapping of the object. */
 	if ((vmm = nvkm_bar_bar2_vmm(imem->subdev.device))) {
-		if (!iobj->map && iobj->imem->iomap.size)
+		if (!iobj->map && (iobj->imem->iomap_np || iobj->imem->iomap.size))
 			nv50_instobj_kmap(iobj, vmm);
 		map = iobj->map;
 	}

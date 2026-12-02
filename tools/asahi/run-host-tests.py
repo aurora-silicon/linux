@@ -71,7 +71,7 @@ ASAHI_TESTS = {
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
                                    'drop-nonposted-fault-migrate',
-                                   'drop-push-iomem'), out()),
+                                   'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
