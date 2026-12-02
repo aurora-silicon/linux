@@ -4,6 +4,9 @@ obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
 
+obj-$(CONFIG_APPLE_PANEL_NOTCH) += panel-notch.o
+obj-$(CONFIG_APPLE_PANEL_NOTCH_KUNIT_TEST) += panel-notch-test.o
+
 obj-$(CONFIG_APPLE_DBGVIEW) += apple-dbgview.o
 apple-dbgview-y = dbgview.o
 obj-$(CONFIG_APPLE_DBGVIEW_KUNIT_TEST) += dbgview-test.o
@@ -56,6 +59,7 @@ obj-$(CONFIG_APPLE_TUNABLE_KUNIT_TEST) += tunable-test.o
 obj-$(CONFIG_APPLE_AOP) += aop.o
 
 obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
+obj-$(CONFIG_APPLE_SEP_HDCP_INTERFACE) += hdcp_shim.o
 
 obj-$(CONFIG_APPLE_SEP) += apple-sep.o
 apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o \

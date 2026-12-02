@@ -92,6 +92,10 @@ pub(crate) struct Config {
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
     pub(crate) cross_engine_hold: bool,
+    /// Largest tile buffer a render command may use, in bytes per tile (sample size times
+    /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
+    /// when it reaches [`sizes::TILE_BUFFER_48K`].
+    pub(crate) max_tile_buffer: u32,
 }
 
 impl Config {
@@ -242,6 +246,8 @@ pub(crate) mod t8132 {
         deep_sleep: true,
         supports_render_scs: true,
         cross_engine_hold: false,
+        // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
+        max_tile_buffer: super::sizes::TILE_BUFFER_48K,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -401,6 +407,7 @@ pub(crate) mod t6030 {
         deep_sleep: false,
         supports_render_scs: false,
         cross_engine_hold: true,
+        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -539,8 +546,11 @@ pub(crate) mod t8122 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: false,
-        supports_render_scs: false,
+        // Measured on the J615 (26B123): vertex-, geometry- and fragment-stage ray
+        // queries with render scratch run clean. T6030 is not measured yet.
+        supports_render_scs: true,
         cross_engine_hold: true,
+        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
@@ -586,6 +596,15 @@ pub(crate) enum FwAbi {
 }
 
 impl FwAbi {
+    /// The firmware takes the HAL200-form direct compute launch, the thread-invariant spill
+    /// reservation in word 1 included, on a GPU that reports HAL_LEGACY
+    /// (DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH). The G15 27.2 firmware does: measured on the
+    /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
+    /// launch and does not report it.
+    pub(crate) const fn compute_ti_spill_launch(self) -> bool {
+        matches!(self, Self::V26B123G15S)
+    }
+
     /// Offset of the table installed in root[1] after startup, and the
     /// descriptor attributes the firmware uses for it and the shared L2.
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
@@ -1101,6 +1120,9 @@ pub(crate) mod client {
 
 /// Sizes and counts of the engine's objects.
 pub(crate) mod sizes {
+    /// Tile buffer limits of [`super::Config::max_tile_buffer`].
+    pub(crate) const TILE_BUFFER_32K: u32 = 32 * 1024;
+    pub(crate) const TILE_BUFFER_48K: u32 = 48 * 1024;
     pub(crate) const POOLS: usize = 16;
     pub(crate) const POOL_SIZE: u64 = 0x200000;
     pub(crate) const FREELIST_SEED: u32 = 8192;
@@ -1228,6 +1250,13 @@ pub(crate) mod sizes {
     /// ring `QUEUE_CAP`, well inside `AHEAD_RECORDS = 128`, `RING_SLOTS = 256`, and recovery
     /// `snapshot_entries = 448`).
     pub(crate) const COMPUTE_UNITS: usize = 24;
+    /// Device-wide hardware compute UMA manager slots (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`,
+    /// slots `1..=32`). Non-SCS compute VMs share one UMA descriptor, pool, and hardware slot
+    /// across all of their compute units and pipes so firmware skips UMA teardown and rebind
+    /// while any command of the VM remains queued or active.
+    pub(crate) const COMPUTE_UMA_SLOTS: usize =
+        (super::engine::RENDER_UMA_SLOT - super::engine::COMPUTE_UMA_SLOT) as usize;
+    const _: () = assert!(COMPUTE_UMA_SLOTS == 32);
     const _: () = assert!(COMPUTE_UNITS >= 2);
     const _: () = assert!((COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < QUEUE_CAP as usize);
     const _: () = assert!(
@@ -1297,10 +1326,14 @@ pub(crate) mod sizes {
     pub(crate) const COALESCE_WINDOW_NS: u64 = (COALESCE_WINDOW_US as u64) * 1000;
     /// Per-queue retired CDM execution EWMA threshold (microseconds) at or above which
     /// barrier-free compute fans out across both CDM pipes instead of staying 1-pipe affine.
-    pub(crate) const COMPUTE_HEAVY_EMA_US: u32 = 200;
+    /// Light dispatches, a few tens of microseconds each, stay well below it and keep folding
+    /// on one pipe; heavy dispatches of about 185 us clear it with room to get faster.
+    pub(crate) const COMPUTE_HEAVY_EMA_US: u32 = 140;
     /// Elapsed wall-clock time (nanoseconds) on a sole active single-command compute flight
     /// that immediately classifies the queue as heavy before its first retirement updates EWMA.
-    pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = 180_000;
+    /// It is the same crossover as [`COMPUTE_HEAVY_EMA_US`], so a queue the probe promotes
+    /// stays heavy once its retired dispatches feed the EWMA.
+    pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = COMPUTE_HEAVY_EMA_US as u64 * 1000;
     /// Jobs admitted to the engine per logical queue: enough to keep deep queues (`d=64`)
     /// queued back to back without scheduler backpressure stalls; exact prior-command
     /// dependencies still gate each one.

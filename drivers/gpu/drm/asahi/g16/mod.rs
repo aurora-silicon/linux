@@ -299,6 +299,12 @@ pub(crate) struct Shared {
     pub(crate) base_compute_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
     pub(crate) quarantined_compute_mask: AtomicU32,
+    /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
+    pub(crate) quarantined_compute_uma_mask: AtomicU32,
+    /// Round-robin cursor assigning each non-SCS compute VM a slot in `0..COMPUTE_UMA_SLOTS`.
+    pub(crate) next_compute_uma_slot: AtomicU32,
+    /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
+    pub(crate) compute_uma_slot_users: Arc<[AtomicU32; hw::sizes::COMPUTE_UMA_SLOTS]>,
     /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) has been quarantined.
     pub(crate) base_render_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
@@ -612,6 +618,8 @@ pub(crate) struct Firmware {
 /// A G16 GPU.
 pub(crate) struct Gpu {
     cfg: &'static Config,
+    /// The firmware interface of the running firmware.
+    abi: hw::FwAbi,
     /// Identification read at boot.
     pub(crate) id: regs::Identity,
     /// Highest firmware performance state, kHz.
@@ -650,6 +658,10 @@ impl Gpu {
         let feed = feed::Feed::new()?;
         let feed_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_feed"), false)?;
         let active_render_vms = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let compute_uma_slot_users = Arc::new(
+            [const { AtomicU32::new(0) }; hw::sizes::COMPUTE_UMA_SLOTS],
+            GFP_KERNEL,
+        )?;
         let scrub_queue = slots::ScrubQueue::new_boxed()?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
@@ -680,6 +692,9 @@ impl Gpu {
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
                 quarantined_compute_mask: AtomicU32::new(0),
+                quarantined_compute_uma_mask: AtomicU32::new(0),
+                next_compute_uma_slot: AtomicU32::new(0),
+                compute_uma_slot_users,
                 base_render_quarantined: AtomicBool::new(false),
                 quarantined_pb_mask: AtomicU32::new(0),
                 next_pb_slot: AtomicU32::new(0),
@@ -707,6 +722,7 @@ impl Gpu {
         let booted = boot::start(admitted, dev, cfg, &shared)?;
         let uat = booted.session.uat();
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
+        let abi = booted.init.abi;
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
         let firmware = Firmware::start_backend(dev, cfg, booted, &shared, power)?;
         let vms = firmware.vms.clone();
@@ -718,6 +734,7 @@ impl Gpu {
         let gpu = Arc::new(
             Gpu {
                 cfg,
+                abi,
                 id,
                 max_frequency_khz,
                 ids: Default::default(),
@@ -769,7 +786,14 @@ impl Firmware {
             let recovery = recovery::Recovery::new()?;
             let render_cmds = resources::RenderCmds::new()?;
             let compute_cmds = resources::ComputeCmds::new()?;
-            let private_factory = booted.objects.private_factory(render_cmds, compute_cmds);
+            let render_uma_pool = resources::RenderUmaPool::new()?;
+            let pb_record_pool = resources::PbRecordPool::new()?;
+            let private_factory = booted.objects.private_factory(
+                render_cmds,
+                compute_cmds,
+                render_uma_pool,
+                pb_record_pool,
+            );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
             Ok((graph, private_factory, slots, pools, vms, engine, recovery, slot))
@@ -913,10 +937,15 @@ impl gpu::Gpu for Gpu {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
-        vm::new_vm(self, kernel_range, 0)
+        vm::new_vm(self, kernel_range, 0, None)
     }
-    fn new_vm_for_file(&self, kernel_range: Range<u64>, file_id: u64) -> Result<mmu::Vm> {
-        vm::new_vm(self, kernel_range, file_id)
+    fn new_vm_for_file(
+        &self,
+        kernel_range: Range<u64>,
+        file_id: u64,
+        memory: &Arc<crate::memacct::Client>,
+    ) -> Result<mmu::Vm> {
+        vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {
         self.vms.close(vm.id());
