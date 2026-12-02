@@ -2797,6 +2797,9 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 		dcp_backlight_desktop_power(dcp, true);
 #endif
 
+	/* Until a poweron completes again, a firmware sleep is refused (dcp_platform_prepare()). */
+	if (ret >= 0)
+		WRITE_ONCE(dcp->poweron_timed_out, ret == 0);
 	if (ret == 0) {
 		dev_warn(dcp->dev, "wait for power timed out, connector will be broken\n");
 	} else if (ret > 0) {

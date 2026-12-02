@@ -1085,6 +1085,8 @@ struct apple_dcp {
 
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
+	/* The last poweron timed out ("connector will be broken"): no firmware sleep */
+	bool poweron_timed_out;
 
 	/* A firmware-driven suspend stops the firmware, see dcp_s2r_suspend(). */
 	struct apple_dcp_afkep *sleep_v27_ep[0x20];
