@@ -1805,6 +1805,21 @@ int apple_sleep_coproc_wake_error(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_wake_error);
 
+static bool pmp_sram_failed;
+static int pmp_wake_error;
+
+bool apple_sleep_pmp_sram_ok(void)
+{
+	return !READ_ONCE(pmp_sram_failed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pmp_sram_ok);
+
+int apple_sleep_pmp_wake_error(void)
+{
+	return READ_ONCE(pmp_wake_error);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pmp_wake_error);
+
 static bool apple_sleep_external_commit;
 
 void apple_sleep_set_commit_stops_coprocs(bool enable)
