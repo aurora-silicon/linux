@@ -373,6 +373,7 @@ struct apple_dart {
 	bool cold_gen3;
 	u32 cold_gen3_sids;
 	bool cold_gen3_pcie;
+	bool cold_gen3_4level;
 	struct device *dev;
 	const struct apple_dart_hw *hw;
 
@@ -421,6 +422,7 @@ struct apple_dart {
 	void __iomem *dapf;
 	u64 *dapf_ranges;
 	u32 *dapf_r20;
+	u32 *dapf_r0;
 	unsigned int dapf_count;
 	/*
 	 * T8020 layout: the entries the loader left programmed, read back at probe, and how
@@ -3875,7 +3877,7 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 		.iommu_dev = dart->dev,
 	};
 
-	if (dart->cold_gen3) {
+	if (dart->cold_gen3 && !dart->cold_gen3_4level) {
 		if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(36)) {
 			ret = -ERANGE;
 			goto done;
@@ -5963,8 +5965,9 @@ static void apple_dart_sleep_cfg_read(struct apple_dart *dart, u32 *cfg)
 /*
  * The DART's address filter, which the loader programs and a real sleep clears: one entry
  * per range, 0x40 apart, written in the order the loader writes them.
- * apple,dapf-ranges gives start and end pairs from the ADT's dapf-instance-0, and the
- * optional apple,dapf-r20 each entry's last word, 1 if absent.
+ * apple,dapf-ranges gives start and end pairs from the ADT's dapf-instance-0, the
+ * optional apple,dapf-r20 each entry's last word, 1 if absent, and the optional
+ * apple,dapf-r0 each entry's config word, DART_DAPF_CONFIG if absent.
  */
 #define DART_DAPF_LOCK		0x208
 #define DART_DAPF_LOCKED	BIT(2)
@@ -6087,6 +6090,7 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 	 */
 	if (!of_property_present(np, "apple,dapf-ranges")) {
 		if (of_property_present(np, "apple,dapf-r20") ||
+		    of_property_present(np, "apple,dapf-r0") ||
 		    of_property_read_bool(np, "apple,restore-on-power-up"))
 			return dev_err_probe(dev, -EINVAL,
 				"DAPF replay requested without apple,dapf-ranges\n");
@@ -6104,13 +6108,18 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 		return PTR_ERR(dart->dapf);
 	dart->dapf_ranges = devm_kcalloc(dev, n, sizeof(*dart->dapf_ranges), GFP_KERNEL);
 	dart->dapf_r20 = devm_kcalloc(dev, dart->dapf_count, sizeof(*dart->dapf_r20), GFP_KERNEL);
-	if (!dart->dapf_ranges || !dart->dapf_r20)
+	dart->dapf_r0 = devm_kcalloc(dev, dart->dapf_count, sizeof(*dart->dapf_r0), GFP_KERNEL);
+	if (!dart->dapf_ranges || !dart->dapf_r20 || !dart->dapf_r0)
 		return -ENOMEM;
 	of_property_read_u64_array(np, "apple,dapf-ranges", dart->dapf_ranges, n);
-	for (i = 0; i < dart->dapf_count; i++)
+	for (i = 0; i < dart->dapf_count; i++) {
 		dart->dapf_r20[i] = 1;
+		dart->dapf_r0[i] = DART_DAPF_CONFIG;
+	}
 	if (of_property_count_u32_elems(np, "apple,dapf-r20") == dart->dapf_count)
 		of_property_read_u32_array(np, "apple,dapf-r20", dart->dapf_r20, dart->dapf_count);
+	if (of_property_count_u32_elems(np, "apple,dapf-r0") == dart->dapf_count)
+		of_property_read_u32_array(np, "apple,dapf-r0", dart->dapf_r0, dart->dapf_count);
 
 	return 0;
 }
@@ -6151,7 +6160,7 @@ static void apple_dart_dapf_replay(struct apple_dart *dart, bool always)
 		writeq(dart->dapf_ranges[2 * i], entry + 0x08);
 		writeq(dart->dapf_ranges[2 * i + 1], entry + 0x10);
 		writel(dart->dapf_r20[i], entry + 0x20);
-		writel(DART_DAPF_CONFIG, entry + 0x00);
+		writel(dart->dapf_r0[i], entry + 0x00);
 	}
 	/* Its consumer's firmware faults on its first access without it: say so plainly. */
 	if (!apple_dart_dapf_holds(dart)) {
@@ -6342,6 +6351,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 					     "usb4-pcie-tunnel-");
 	bool j713_display, j713_dcpext, j713_dispext, j713_radio, t8132_dcp = false;
 	bool cold_avd = of_device_is_compatible(dev->of_node, "apple,t8152-avd-dart");
+	bool cold_ane_gen3 = of_device_is_compatible(dev->of_node, "apple,t8152-ane-dart");
 	bool cold_isoc = of_device_is_compatible(dev->of_node, "apple,t8152-disp-isoc-dart");
 	bool t8132_dcpext = false;
 
@@ -6473,6 +6483,12 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (cold_avd) {
 		dart->cold_gen3 = true;
 		dart->cold_gen3_sids = 0x7;
+	}
+	/* Stream 0 of each T8152 ANE Gen3 instance (four-level 42-bit tables). */
+	if (cold_ane_gen3) {
+		dart->cold_gen3 = true;
+		dart->cold_gen3_sids = BIT(0);
+		dart->cold_gen3_4level = true;
 	}
 	if (cold_isoc) {
 		dart->cold_gen3 = true;
@@ -6619,7 +6635,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 		if (IS_ERR(dart->dapf))
 			return PTR_ERR(dart->dapf);
 	}
-	dart->restore_on_power_up = of_property_read_bool(dev->of_node,
+	dart->restore_on_power_up = cold_ane_gen3 ||
+				    of_property_read_bool(dev->of_node,
 							  "apple,restore-on-power-up");
 	if (tunneled) {
 		dart->tunables = devm_apple_tunable_parse(dev, dev->of_node,
@@ -6963,10 +6980,11 @@ params_done:
 		    (dart->locked || dart->version != 0x300 ||
 		     (!cold_isoc && !dart->tunables) ||
 		     (dart->cold_gen3_pcie ? (!tunneled || !dev->pm_domain) :
-		      cold_avd ? (dart->num_streams != 16 || !dev->pm_domain) :
+		      (cold_avd || cold_ane_gen3) ? (dart->num_streams != 16 || !dev->pm_domain) :
 		      cold_isoc ? (dart->num_streams < 31 || dart->num_streams > 32 ||
 				   !dev->pm_domain) :
 		      dart->num_streams != 32) ||
+		     (dart->cold_gen3_4level && !dart->four_level) ||
 		     (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids))) {
 			ret = -EINVAL;
 			goto err_clk_disable;
@@ -7612,6 +7630,9 @@ static void apple_dart_save_state(struct apple_dart *dart)
 	unsigned int sid, idx;
 
 	for (sid = 0; sid < dart->num_streams; sid++) {
+		if (dart->cold_gen3_4level &&
+		    (sid >= 32 || !(dart->cold_gen3_sids & BIT(sid))))
+			continue;
 		dart->save_tcr[sid] = apple_dart_readl(dart,
 						       DART_TCR(dart, sid));
 		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
@@ -8280,6 +8301,26 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		return ret;
 	}
 
+	if (dart->cold_gen3_4level) {
+		struct apple_dart_stream_map stream_map = { .dart = dart };
+		unsigned int limit = min_t(unsigned int, dart->num_streams, 32);
+
+		ret = apple_dart_hw_reset(dart);
+		for (sid = 0; sid < limit; sid++) {
+			if (!(dart->cold_gen3_sids & BIT(sid)))
+				continue;
+			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+				apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+						  DART_TTBR(dart, sid, idx));
+			apple_dart_writel(dart, dart->save_tcr[sid],
+					  DART_TCR(dart, sid));
+			__set_bit(sid, stream_map.sidmap);
+		}
+		ret = dart->hw->invalidate_tlb(&stream_map) ?: ret;
+		dart->reset_incomplete = ret;
+		return ret;
+	}
+
 	ret = apple_dart_hw_reset(dart);
 
 	/*
@@ -8545,6 +8586,7 @@ static const struct dev_pm_ops apple_dart_pm_ops = {
 static const struct of_device_id apple_dart_of_match[] = {
 	{ .compatible = "apple,t8152-dart-gen3", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-avd-dart", .data = &apple_dart_hw_gen3 },
+	{ .compatible = "apple,t8152-ane-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-disp-isoc-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-acio-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-pciec-dart", .data = &apple_dart_hw_gen3 },

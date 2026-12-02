@@ -474,6 +474,10 @@ static void dcp_tb_binding_retire(struct apple_dcp *dcp,
 		dcp->tb_dpin_ctx = NULL;
 	}
 }
+static int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp)
+{ (void)dcp; return 0; }
+static void iomfb_m4_ext_idle_release(struct apple_dcp *dcp)
+{ (void)dcp; }
 static void dcp_peer_release_26_6(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_modes_begin_attachment(struct apple_dcp *dcp)
 { (void)dcp; record(EV_COMMIT_MODES); }

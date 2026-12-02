@@ -36,6 +36,31 @@ static inline bool ane_h16_register_valid(u32 word)
 	return false;
 }
 
+/*
+ * Byte addresses in the H14 register image, exclusive ends: common, L2, PE,
+ * NE, source tile DMA, destination tile DMA and kernel DMA. H14 objects
+ * keep every block below 0x4000; the destination DMA runs to 0x1524, which
+ * the compiler writes.
+ */
+static inline bool ane_h14_register_valid(u32 word)
+{
+	static const struct {
+		u32 start;
+		u32 end;
+	} blocks[] = {
+		{ 0x0000, 0x004c }, { 0x0500, 0x0564 }, { 0x0900, 0x0914 },
+		{ 0x0d00, 0x0d14 }, { 0x1100, 0x11d4 }, { 0x1500, 0x1528 },
+		{ 0x1900, 0x1a18 },
+	};
+	u32 addr = word * 4;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(blocks); i++)
+		if (addr >= blocks[i].start && addr < blocks[i].end)
+			return true;
+	return false;
+}
+
 /* Values after record header @h: a dense run, or one plus a scatter mask's bits. */
 static inline u32 ane_hx_record_count(u32 h)
 {
@@ -94,20 +119,21 @@ static inline int ane_hx_task_frame(const u8 *p, size_t size, size_t pos,
 
 /*
  * The structural gate over the framing above. Every record names registers
- * of the H16 image. This gate does not replace container/tensor/aperture
- * validation.
+ * of the target's image, as @register_valid says (the H16 image for H15,
+ * H16 and H17, the H14 image for H14). This gate does not replace
+ * container/tensor/aperture validation.
  */
 static inline int
-ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_tasks,
-				u32 prologue, unsigned int header_words,
-				u32 *record_limit, size_t *final_end)
+ane_hx_task_stream_check(const void *text, size_t size, u32 expected_tasks, u32 prologue,
+			 unsigned int header_words, bool (*register_valid)(u32 word),
+			 u32 *record_limit, size_t *final_end)
 {
 	const u8 *p = text;
 	size_t pos = 16, last = 0;
 	u32 tasks = 0, limit = 0;
 
-	if (!p || !expected_tasks || size < 16 || size > ANE_H16_TASK_MAX || (size & 3) ||
-	    get_unaligned_le32(p) != prologue || memchr_inv(p + 4, 0, 12))
+	if (!p || !register_valid || !expected_tasks || size < 16 || size > ANE_H16_TASK_MAX ||
+	    (size & 3) || get_unaligned_le32(p) != prologue || memchr_inv(p + 4, 0, 12))
 		return -ENOEXEC;
 	while (pos < size) {
 		struct ane_hx_task t;
@@ -126,16 +152,15 @@ ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_task
 			u32 base = h & 0x7fff, mask = (h >> 15) & 0xffff, i;
 
 			rec += 4;
-			if (count > (t.end - rec) / 4 || !ane_h16_register_valid(base))
+			if (count > (t.end - rec) / 4 || !register_valid(base))
 				return -ENOEXEC;
 			if (h & BIT(31)) {
 				for (i = 0; i < 16; i++)
-					if ((mask & BIT(i)) &&
-					    !ane_h16_register_valid(base + i + 1))
+					if ((mask & BIT(i)) && !register_valid(base + i + 1))
 						return -ENOEXEC;
 			} else {
 				for (i = 1; i < count; i++)
-					if (!ane_h16_register_valid(base + i))
+					if (!register_valid(base + i))
 						return -ENOEXEC;
 			}
 			rec += count * 4;
@@ -151,6 +176,16 @@ ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_task
 	if (final_end)
 		*final_end = last;
 	return 0;
+}
+
+/* The gate over the H16 register image, with @header_words fixed words per task. */
+static inline int
+ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_tasks,
+				u32 prologue, unsigned int header_words,
+				u32 *record_limit, size_t *final_end)
+{
+	return ane_hx_task_stream_check(text, size, expected_tasks, prologue, header_words,
+					ane_h16_register_valid, record_limit, final_end);
 }
 
 static inline int
@@ -594,6 +629,341 @@ ane_hx_task_stream_dma_validate(const void *text, size_t size, unsigned int head
 		for (b = 0; !ret && b < ANE_HX_DMA_BASES; b++)
 			if (task->written & BIT(b))
 				ret = ane_hx_dma_fits(task, b, bound);
+		if (ret)
+			break;
+	}
+	kfree(task);
+	return ret;
+}
+
+/*
+ * The H14 DMA bound. An H14 task writes its own register image (see
+ * ane_h14_register_valid()): the common block (0x0000), the source tile DMA
+ * (0x1100), the destination tile DMA (0x1500) and the kernel DMA (0x1900).
+ * The L2 (0x0500), planar engine (0x0900) and neural engine (0x0d00) blocks
+ * address on-chip buffers only and are not bounded here. Every field below
+ * is the one mil-hwx-compiler (plugins/H14/H14Fields.h, H14ConvGeneric.inc)
+ * writes, cross-checked against its decoded H14 corpus
+ * (research/oracles/h14, h14-mobile):
+ *
+ * - source 1: config 0x1100, extension 0x1108, base 0x1110, row stride
+ *   0x1118, plane stride 0x111c, tile format 0x1150; source 2 the same at
+ *   0x1104, 0x110c, 0x1128, 0x1130, 0x1134 and 0x1154. Both read the input
+ *   surface of the common words, H:W at 0x0000 and channels at 0x000c.
+ * - destination: config 0x1500, base 0x1508, row stride 0x1510, plane
+ *   stride 0x1514, tile format 0x1520, the output's H:W at 0x0014 and
+ *   channels at 0x0010. 0x1524 is the padding word the compiler fills with
+ *   0xdead.
+ * - kernel: config 0x1900, base 0x1908, 16 lane configs from 0x1918, the
+ *   offsets of lanes 1 to 15 from 0x195c (lane 0 reads at the base), and 16
+ *   lane sizes from 0x1998, each including any prepended clip descriptor.
+ *
+ * Every other word of the DMA blocks (depth and group strides, the second
+ * kernel stream from 0x19d8, lane 0's offset word) and every common word the
+ * compiler does not write must stay zero: this bound does not know what
+ * they move.
+ */
+#define ANE_H14_DMA_WORDS (19 + 53 + 10 + 70)
+
+/* Image index of an H14 common or DMA register byte address, or -1. */
+static inline int ane_h14_dma_index(u32 addr)
+{
+	if (addr < 0x4c)
+		return addr / 4;
+	if (addr >= 0x1100 && addr < 0x11d4)
+		return 19 + (addr - 0x1100) / 4;
+	if (addr >= 0x1500 && addr < 0x1528)
+		return 72 + (addr - 0x1500) / 4;
+	if (addr >= 0x1900 && addr < 0x1a18)
+		return 82 + (addr - 0x1900) / 4;
+	return -1;
+}
+
+static inline u32 ane_h14_dma_addr(unsigned int i)
+{
+	return i < 19 ? i * 4 : i < 72 ? 0x1100 + (i - 19) * 4 :
+	       i < 82 ? 0x1500 + (i - 72) * 4 : 0x1900 + (i - 82) * 4;
+}
+
+/* The words of the image that may be non-zero. */
+static inline bool ane_h14_dma_modelled(u32 addr)
+{
+	switch (addr) {
+	case 0x00: case 0x0c: case 0x10: case 0x14: case 0x1c: case 0x20:
+	case 0x28: case 0x2c: case 0x30: case 0x38: case 0x3c:
+	case 0x1150: case 0x1154: case 0x1500: case 0x1520: case 0x1524:
+	case 0x1900: case 0x1908: case 0x190c:
+		return true;
+	}
+	return (addr >= 0x1100 && addr <= 0x111c) || (addr >= 0x1128 && addr <= 0x1134) ||
+	       (addr >= 0x1508 && addr <= 0x1514) || (addr >= 0x1918 && addr <= 0x1954) ||
+	       (addr >= 0x195c && addr <= 0x19d4);
+}
+
+/* The four DMA bases: source 1, source 2, destination, kernel. */
+static const u16 ane_h14_dma_base_addr[] = { 0x1110, 0x1128, 0x1508, 0x1908 };
+#define ANE_H14_DMA_BASES ARRAY_SIZE(ane_h14_dma_base_addr)
+
+struct ane_h14_dma_state {
+	u32 img[ANE_H14_DMA_WORDS];
+	DECLARE_BITMAP(set, ANE_H14_DMA_WORDS);
+	u64 offset[ANE_H14_DMA_BASES];
+	u8 slot[ANE_H14_DMA_BASES];
+	u8 written;		/* bit b: base b was written */
+};
+
+static inline bool ane_h14_dma_set(const struct ane_h14_dma_state *st, u32 addr)
+{
+	return test_bit(ane_h14_dma_index(addr), st->set);
+}
+
+static inline u32 ane_h14_dma_word(const struct ane_h14_dma_state *st, u32 addr)
+{
+	return st->img[ane_h14_dma_index(addr)];
+}
+
+/*
+ * Apply one task's records to @st. Relocated records are only the [lo, hi]
+ * pairs of the four bases (the H14 descriptor has no custom BAR), a base is
+ * only written relocated, and a word written twice in one task must repeat
+ * its value. Words outside the image lie in the L2, planar and neural
+ * engine blocks.
+ */
+static inline int ane_h14_dma_apply(const u8 *p, size_t rec, size_t end,
+				    struct ane_h14_dma_state *st)
+{
+	unsigned int i, b;
+	int index;
+
+	while (rec < end) {
+		u32 h = get_unaligned_le32(p + rec), count = ane_hx_record_count(h);
+		bool reloc = !(h & BIT(31)) && (h & BIT(29));
+		u32 slot = (h >> 23) & 0x3f, first = (h & 0x7fff) * 4;
+
+		rec += 4;
+		if (count > (end - rec) / 4)
+			return -ENOEXEC;
+		if (!(h & BIT(31)) && ((h & (BIT(21) | BIT(22) | BIT(30))) || (!reloc && slot)))
+			return -ENOEXEC;
+		if (reloc) {
+			for (b = 0; b < ANE_H14_DMA_BASES; b++)
+				if (ane_h14_dma_base_addr[b] == first)
+					break;
+			if (count != 2 || b == ANE_H14_DMA_BASES ||
+			    ((st->written & BIT(b)) && st->slot[b] != slot))
+				return -ENOEXEC;
+			st->offset[b] = get_unaligned_le32(p + rec) |
+					(u64)get_unaligned_le32(p + rec + 4) << 32;
+			st->slot[b] = slot;
+			st->written |= BIT(b);
+		}
+		for (i = 0; i < count; i++) {
+			u32 addr = ane_hx_record_addr(h, i);
+			u32 w = get_unaligned_le32(p + rec + 4 * i);
+
+			for (b = 0; !reloc && b < ANE_H14_DMA_BASES; b++)
+				if ((addr & ~4) == ane_h14_dma_base_addr[b])
+					return -ENOEXEC;
+			index = ane_h14_dma_index(addr);
+			if (index < 0)
+				continue;
+			if (test_and_set_bit(index, st->set) && st->img[index] != w)
+				return -ENOEXEC;
+			st->img[index] = w;
+		}
+		rec += count * 4;
+	}
+	return 0;
+}
+
+/*
+ * A tile DMA stream: its configuration, extension (sources only), base,
+ * strides and format words, and the common words of its surface.
+ * The configuration may set only the fields the compiler names: enable
+ * bit 0, the role (linear bit 5 and scratch bit 6 for a source; result
+ * write bit 4, linear 5, scratch 6 and interleaved result 7 for the
+ * destination), the extension enables at bits 9-11, which must all be set,
+ * the task tag at bits 16-23, the scratch dependency bit 28 (sources) and
+ * the external surface bit 24 (destination). The extension word may set
+ * only bits 1-3 (all set), 6 and 7.
+ */
+static const struct ane_h14_tile {
+	u16 config, ext, row, plane, format, dim, channels;
+	u8 base;
+	u32 config_mask, config_need, format_form;
+} ane_h14_tiles[] = {
+	{ 0x1100, 0x1108, 0x1118, 0x111c, 0x1150, 0x00, 0x0c, 0,
+	  0x10ff0e61, 0x00000e00, 0x00002031 },
+	{ 0x1104, 0x110c, 0x1130, 0x1134, 0x1154, 0x00, 0x0c, 1,
+	  0x10ff0e61, 0x00000e00, 0x00002031 },
+	{ 0x1500, 0, 0x1510, 0x1514, 0x1520, 0x14, 0x10, 2,
+	  0x01ff0ef1, 0x00000e11, 0x00302031 },
+};
+
+/*
+ * What a task writes of a tile stream it must write whole: a task that
+ * writes any of its words writes a configuration that enables it, its
+ * extension, base and format, the surface's H:W and channels (none zero),
+ * and the row and plane strides unless one row or one plane makes them
+ * irrelevant. A stream the task does not write is off, as on H16 (see
+ * ane_hx_dma_defaults()). Writing every word that sizes the transfer in the
+ * task keeps the bound independent of what the registers held before it.
+ *
+ * The format must be fp16 NCHW (bits 0, 4, 5 and 13, plus the direct mode
+ * bits 20-21 on the destination) with an interleave of 1 or 8 in bits
+ * 24-27: interleave k packs k channels into each row of a plane, as in the
+ * compiler's interleave-8 scratch spill, whose rows are W * 2 * 8 bytes.
+ * The extent is then the last element of the last row and plane:
+ * W * 2 * k + (H - 1) * row + (ceil(C / k) - 1) * plane.
+ */
+static inline int ane_h14_dma_tile(const struct ane_h14_dma_state *st,
+				   const struct ane_h14_tile *t, bool *on, u64 *extent)
+{
+	u32 config = ane_h14_dma_word(st, t->config), f = ane_h14_dma_word(st, t->format);
+	u32 dim = ane_h14_dma_word(st, t->dim), w = dim & 0xffff, h = dim >> 16;
+	u32 c = ane_h14_dma_word(st, t->channels), k = (f >> 24) & 0xf, e;
+	u64 planes, term, sum;
+
+	*on = (st->written & BIT(t->base)) || ane_h14_dma_set(st, t->config) ||
+	      ane_h14_dma_set(st, t->row) || ane_h14_dma_set(st, t->plane) ||
+	      ane_h14_dma_set(st, t->format) || (t->ext && ane_h14_dma_set(st, t->ext));
+	if (!*on)
+		return 0;
+	if (!config || (config & ~t->config_mask) ||
+	    (config & t->config_need) != t->config_need ||
+	    !(st->written & BIT(t->base)) || !ane_h14_dma_set(st, t->format) ||
+	    (f & ~GENMASK(27, 24)) != t->format_form || (k != 1 && k != 8) ||
+	    !ane_h14_dma_set(st, t->dim) || !ane_h14_dma_set(st, t->channels) ||
+	    !w || !h || !c)
+		return -ENOEXEC;
+	if (t->ext) {
+		e = ane_h14_dma_word(st, t->ext);
+		if (!ane_h14_dma_set(st, t->ext) || (e & ~0xceU) || (e & 0x0e) != 0x0e)
+			return -ENOEXEC;
+	}
+	planes = DIV_ROUND_UP((u64)c, k);
+	if ((h > 1 && !ane_h14_dma_set(st, t->row)) ||
+	    (planes > 1 && !ane_h14_dma_set(st, t->plane)))
+		return -ENOEXEC;
+	sum = (u64)w * 2 * k + (u64)(h - 1) * ane_h14_dma_word(st, t->row);
+	if (check_mul_overflow(planes - 1, (u64)ane_h14_dma_word(st, t->plane), &term) ||
+	    check_add_overflow(sum, term, extent))
+		return -ENOEXEC;
+	return 0;
+}
+
+/*
+ * The kernel DMA is written whole too: a task that writes its base or any
+ * lane word writes the base, all 16 lane configs, the offsets of lanes 1
+ * to 15 and all 16 sizes, none of them zero, and a config 0x1900 with the
+ * base and descriptor modes (bits 6 and 9) set, the one addressing the
+ * compiler uses. The compiler's own linked-program check bounds the same
+ * sum: every lane reads [offset, offset + size) from the base. The kernel
+ * config may set only bits 5-7, 9 and the next task tag (16-23); a lane
+ * config only its enable (0), cache class (5-6) and task tag (16-23).
+ */
+static inline int ane_h14_dma_kernel(const struct ane_h14_dma_state *st, bool *on,
+				     u64 *extent)
+{
+	u32 config = ane_h14_dma_word(st, 0x1900), a, size;
+	u64 end = 0;
+
+	if (config & ~0x00ff02e0U)
+		return -ENOEXEC;
+	*on = st->written & BIT(3);
+	for (a = 0x1918; a <= 0x19d4; a += 4)
+		*on |= ane_h14_dma_set(st, a);
+	if (!*on)
+		return 0;
+	if (!(st->written & BIT(3)) || !ane_h14_dma_set(st, 0x1900) ||
+	    (config & (BIT(6) | BIT(9))) != (BIT(6) | BIT(9)))
+		return -ENOEXEC;
+	for (a = 0x1918; a <= 0x1954; a += 4)
+		if (!ane_h14_dma_set(st, a) || (ane_h14_dma_word(st, a) & ~0x00ff0061U))
+			return -ENOEXEC;
+	for (a = 0; a < 16; a++) {
+		size = ane_h14_dma_word(st, 0x1998 + 4 * a);
+		if (!ane_h14_dma_set(st, 0x1998 + 4 * a) || !size ||
+		    (a && !ane_h14_dma_set(st, 0x1958 + 4 * a)))
+			return -ENOEXEC;
+		end = max(end, (u64)ane_h14_dma_word(st, 0x1958 + 4 * a) + size);
+	}
+	*extent = end;
+	return 0;
+}
+
+/* @extent bytes from base @b must lie in its slot's buffer, as on H16. */
+static inline int ane_h14_dma_fits(const struct ane_h14_dma_state *st, unsigned int b,
+				   u64 extent, const u64 bound[ANE_HX_DMA_SLOTS])
+{
+	u64 last;
+
+	if (!bound[st->slot[b]] || check_add_overflow(st->offset[b], extent, &last) ||
+	    check_add_overflow(last, 63ULL, &last) || (last & ~63ULL) > bound[st->slot[b]])
+		return -ENOEXEC;
+	return 0;
+}
+
+/* Check one applied H14 task: its image, then every stream it writes. */
+static inline int ane_h14_dma_task_check(const struct ane_h14_dma_state *st,
+					 const u64 bound[ANE_HX_DMA_SLOTS])
+{
+	unsigned int i;
+	u64 extent;
+	bool on;
+	int ret;
+
+	for (i = 0; i < ANE_H14_DMA_WORDS; i++)
+		if (st->img[i] && !ane_h14_dma_modelled(ane_h14_dma_addr(i)))
+			return -ENOEXEC;
+	if (ane_h14_dma_word(st, 0x1524) && ane_h14_dma_word(st, 0x1524) != 0xdead)
+		return -ENOEXEC;
+	for (i = 0; i < ARRAY_SIZE(ane_h14_tiles); i++) {
+		ret = ane_h14_dma_tile(st, &ane_h14_tiles[i], &on, &extent);
+		if (!ret && on)
+			ret = ane_h14_dma_fits(st, ane_h14_tiles[i].base, extent, bound);
+		if (ret)
+			return ret;
+	}
+	ret = ane_h14_dma_kernel(st, &on, &extent);
+	if (!ret && on)
+		ret = ane_h14_dma_fits(st, 3, extent, bound);
+	return ret;
+}
+
+/*
+ * Bound every DMA of an already validated H14 stream, as
+ * ane_hx_task_stream_dma_validate() does for the H16 image: each task on
+ * its own words over zero reset values, every stream it writes written
+ * whole, located by a relocated base on a bound slot, and inside that
+ * slot's buffer with the extent of its transfer.
+ */
+static inline int
+ane_h14_task_stream_dma_validate(const void *text, size_t size, unsigned int header_words,
+				 const u64 bound[ANE_HX_DMA_SLOTS])
+{
+	struct ane_h14_dma_state *task;
+	struct ane_hx_task t;
+	const u8 *p = text;
+	size_t pos = 16;
+	int ret = 0;
+
+	if (!p || !bound || size < 16 || size > ANE_H16_TASK_MAX || (size & 3))
+		return -ENOEXEC;
+	task = kmalloc_obj(*task);
+	if (!task)
+		return -ENOMEM;
+	while (pos < size) {
+		ret = ane_hx_task_frame(p, size, pos, header_words, &t);
+		if (ret < 0)
+			break;
+		pos = t.next;
+		if (!ret)
+			continue;
+		memset(task, 0, sizeof(*task));
+		ret = ane_h14_dma_apply(p, t.rec, t.end, task);
+		if (!ret)
+			ret = ane_h14_dma_task_check(task, bound);
 		if (ret)
 			break;
 	}

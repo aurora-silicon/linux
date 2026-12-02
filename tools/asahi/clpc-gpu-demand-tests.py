@@ -307,7 +307,7 @@ def main():
     dts = (ROOT / 'arch/arm64/boot/dts/apple/t6041.dtsi').read_text()
     dt_states, dt_busy = parse_clpc_dt_gpu_busy(dts, '&clpc {')
     assert (dt_states is None) == (dt_busy is None)
-    gpu_states = dt_states or [1, 2, 4, 5, 0, 0, 0, 3]
+    gpu_states = dt_states or [0, 2, 4, 5, 0, 0, 0, 3]
     gpu_busy = dt_busy or [160, 500, 800]
     # Parse T8132's shared CLPC node directly; both DT properties are required.
     t8132_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8132-memory.dtsi').read_text()
@@ -356,6 +356,7 @@ def main():
         'static bool apple_clpc_gpu_input_demand(',
         'static bool apple_clpc_ane_input_demand(',
         'static void apple_clpc_ane_cluster(',
+        'static bool apple_clpc_power_limited(',
         'static void apple_clpc_sample('])
     code = r'''
 #include <assert.h>
@@ -443,6 +444,7 @@ struct apple_clpc {
  bool low_power;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
+ void *smc_np;
  atomic_t idle_armed;
 };
 static unsigned long jiffies;
@@ -474,7 +476,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
 // optional ladder warns and falls back to the compatible's static table.
 static struct apple_clpc_hw t6041_dt_hw;
 static void t6041_from_dt(void) {
- static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 1, 2, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 1, 2, 3}}, gpu[2][4] = {{0, 2, 4, 5}, {0, 0, 0, 3}};
  struct apple_clpc_hw out, bad = apple_clpc_hw_t6040;
  u32 over_4bit[8] = {1, 2, 4, 5, 0, 0, 0, 16};
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
@@ -717,7 +719,7 @@ static void check_t6040_ane(void) {
  ane.active=true; jiffies=2040; apple_clpc_sample(&c); assert(qos_adds==1 && qos_min==3756000);
 }
 
-// DT GPU busy-share ladder: DCS 1, 2, 4 or 5 and fabric 0, 0, 0 or 3, split at
+// DT GPU busy-share ladder: DCS 0, 2, 4 or 5 and fabric 0, 0, 0 or 3, split at
 // 160, 500 and 800 permille. A higher level applies at once, a lower one at the
 // first sample at least 400 ms after the last one that asked for the current
 // level or more. A table without a non-zero top DCS state falls back to @map.
@@ -733,7 +735,7 @@ static void check_t6041_busy(void) {
  gpu.active=false; jiffies=3100; apple_clpc_sample(&c); assert(published==0);
  // Below gpu_busy_mid: the lowest GPU state (after a long idle, at once).
  gpu.active=true; gpu.busy_valid=true; gpu.busy=100; jiffies=3500;
- apple_clpc_sample(&c); assert(published==0x01 && c.last_reason==2 && gpu.level==0);
+ apple_clpc_sample(&c); assert(published==0x00 && c.last_reason==2 && gpu.level==0);
  // Between the thresholds, going up: each level applies at the next sample.
  gpu.busy=160; jiffies=3504; apple_clpc_sample(&c); assert(published==0x02 && gpu.level==1);
  gpu.busy=499; jiffies=3508; apple_clpc_sample(&c); assert(published==0x02 && gpu.level==1);
@@ -746,15 +748,15 @@ static void check_t6041_busy(void) {
   apple_clpc_sample(&c); assert(published==0x35 && gpu.level==3);
  }
  jiffies=3919; apple_clpc_sample(&c); assert(published==0x35 && gpu.level==3);
- // At 400 ms the DCS drops at once; the fabric state keeps HOLD_MS.
- jiffies=3920; apple_clpc_sample(&c); assert(published==0x31 && gpu.level==0);
- jiffies=3952; apple_clpc_sample(&c); assert(published==0x01 && c.last_reason==2);
+ // At 400 ms the level drops at once; its zero DCS and fabric states keep HOLD_MS.
+ jiffies=3920; apple_clpc_sample(&c); assert(published==0x35 && gpu.level==0);
+ jiffies=3952; apple_clpc_sample(&c); assert(published==0x00 && c.last_reason==2);
  // A sample that asks for the current level again restarts the 400 ms.
  gpu.busy=600; jiffies=4000; apple_clpc_sample(&c); assert(published==0x04 && gpu.level==2);
  gpu.busy=100; jiffies=4200; apple_clpc_sample(&c); assert(gpu.level==2);
  gpu.busy=550; jiffies=4300; apple_clpc_sample(&c); assert(gpu.level==2);
  gpu.busy=100; jiffies=4699; apple_clpc_sample(&c); assert(published==0x04 && gpu.level==2);
- jiffies=4700; apple_clpc_sample(&c); assert(published==0x01 && gpu.level==0);
+ jiffies=4700; apple_clpc_sample(&c); assert(published==0x04 && gpu.level==0);
  gpu.active=false; jiffies=4800; apple_clpc_sample(&c); assert(published==0 && queued_idle);
  // Without a non-zero top DCS state, even a low reported share keeps the map top.
  no_top.gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1] = 0;
@@ -768,9 +770,9 @@ static void check_t6041_busy(void) {
 
 // End-to-end: feed g17 BusyShare's actual reports for a 500 ms compute job
 // running beside a light compositor into CLPC's T6041 ladder. CLPC drops to
-// DCS 1 / fabric 0 during light compositing, lifts IMMEDIATELY to DCS 5 /
+// DCS 0 / fabric 0 during light compositing, lifts IMMEDIATELY to DCS 5 /
 // fabric 3 (0x35) at t=1810 ms while the compute job is still in flight, holds
-// 0x35 while it runs, and drops back to 0x01 after it finishes + 400 ms hold.
+// 0x35 while it runs, and drops back to 0x00 after it finishes + 400 ms hold.
 static void check_t6041_long_in_flight(void) {
  struct apple_clpc_gpu gpu = {0};
  struct apple_clpc c = {.hw = &t6041_dt_hw, .has_pmc = true, .agent = 1, .mask = 3, .gpu = &gpu};
@@ -779,15 +781,15 @@ static void check_t6041_long_in_flight(void) {
  // Initial burst starts at top (no share yet).
  jiffies = 1000; apple_clpc_sample(&c);
  assert(published == 0x35 && gpu.level == 3);
- // Light compositor windows (1200, 1400, 1600 ms -> 50 permille) drop to DCS 1 / fabric 0.
+ // Light compositor windows (1200, 1400, 1600 ms -> 50 permille) drop to DCS 0 / fabric 0.
  assert(ARRAY_SIZE(g17_long_events) == 7);
  for (size_t i = 0; i < 3; i++) {
   gpu.busy = g17_long_events[i].permille; gpu.busy_valid = true;
   jiffies = g17_long_events[i].ms; apple_clpc_sample(&c);
  }
- // After 400 ms down-step hold + 32 ms fabric hold, CLPC is at DCS 1 / fabric 0.
+ // After 400 ms down-step hold + 32 ms fabric hold, CLPC is at DCS 0 / fabric 0.
  jiffies = 1640; apple_clpc_sample(&c);
- assert(published == 0x01 && gpu.level == 0);
+ assert(published == 0x00 && gpu.level == 0);
  // At t=1810 ms (160 ms into the 500 ms compute job, still in flight!), BusyShare
  // reports 1000 permille and CLPC lifts IMMEDIATELY to DCS 5 / fabric 3.
  gpu.busy = g17_long_events[3].permille; gpu.busy_valid = true;
@@ -804,19 +806,19 @@ static void check_t6041_long_in_flight(void) {
   assert(published == 0x35 && gpu.level == 3);
  }
  // Next light window at t=2410 ms (400 ms after last top request at 2010 ms):
- // DCS drops immediately to 1, fabric keeps HOLD_MS (32 ms) from the 2406 ms sample.
+ // the level drops at once, DCS 0 / fabric 0 keep HOLD_MS (32 ms) from the 2406 ms sample.
  gpu.busy = g17_long_events[6].permille; gpu.busy_valid = true;
  jiffies = g17_long_events[6].ms; apple_clpc_sample(&c);
- assert(published == 0x31 && gpu.level == 0);
+ assert(published == 0x35 && gpu.level == 0);
  jiffies = g17_long_events[6].ms + APPLE_CLPC_HOLD_MS; apple_clpc_sample(&c);
- assert(published == 0x01 && gpu.level == 0);
+ assert(published == 0x00 && gpu.level == 0);
 }
 
 // End-to-end: g17 BusyShare's samples (-1: no report) for steady 600 permille
 // work, a genuine idle gap in which the GPU clears its activity and busy share
 // (via apple_clpc_gpu_clear_busy), and a new burst 600 ms later. The new burst starts
 // at the top (0x35) and stays there until a fresh 200 ms window reports; the
-// diluted 85 permille a stale window would report drops it to 0x01 at once.
+// diluted 85 permille a stale window would report drops it to 0x00 at once.
 static void check_t6041_idle_burst(void) {
  struct apple_clpc_gpu gpu = {0};
  struct apple_clpc c = {.hw = &t6041_dt_hw, .has_pmc = true, .agent = 1, .mask = 3, .gpu = &gpu};
@@ -853,14 +855,14 @@ static void check_t6041_idle_burst(void) {
  apple_clpc_gpu_set_active(&gpu, false); apple_clpc_gpu_clear_busy(&gpu);
  jiffies = 2400; apple_clpc_sample(&c);
  apple_clpc_gpu_set_active(&gpu, true); apple_clpc_gpu_set_busy(&gpu, 85);
- jiffies = 3000; apple_clpc_sample(&c); assert(published == 0x01 && gpu.level == 0);
+ jiffies = 3000; apple_clpc_sample(&c); assert(published == 0x00 && gpu.level == 0);
  apple_clpc_gpu_set_active(&gpu, false); jiffies = 3100; apple_clpc_sample(&c); assert(published == 0);
 }
 
 // End-to-end: paced 24 fps light work (42 ms period). Every frame clears activity
 // after 16 ms (Effort::idle) and resumes 26 ms later (inside CLPC's 32 ms vote
 // hold). Keeping busy_valid across set_active(false) lets g17's 200 ms window
-// drop CLPC from 0x35 (level 3) to 0x01 (level 0) after APPLE_CLPC_GPU_DOWN_MS.
+// drop CLPC from 0x35 (level 3) to 0x00 (level 0) after APPLE_CLPC_GPU_DOWN_MS.
 static void check_t6041_paced_24fps(void) {
  struct apple_clpc_gpu gpu = {0};
  struct apple_clpc c = {.hw = &t6041_dt_hw, .has_pmc = true, .agent = 1, .mask = 3, .gpu = &gpu};
@@ -880,8 +882,8 @@ static void check_t6041_paced_24fps(void) {
   }
  }
  // By frame 17 (~1714..1756 ms), 200 ms window + 400 ms down-step + 32 ms fabric hold
- // have all elapsed: floor must have dropped to DCS 1 / fabric 0 (0x01).
- assert(gpu.busy_valid && gpu.level == 0 && published == 0x01);
+ // have all elapsed: floor must have dropped to DCS 0 / fabric 0 (0x00).
+ assert(gpu.busy_valid && gpu.level == 0 && published == 0x00);
 }
 
 // T8132's G16 firmware keeps graphics powered while the GPU idles: the
@@ -1028,7 +1030,10 @@ static void check_low_power(void) {
  c.low_power_khz=2808000;
  jiffies=3004; apple_clpc_sample(&c); assert(published==0 && queued_idle);
  c.low_power_mw=15000;
- jiffies=3008; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
+ // A target without an SMC to read keeps the static ceiling: no polling.
+ jiffies=3008; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ static int smc_np; c.smc_np=&smc_np;
+ jiffies=3010; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
  c.low_power=false;
  jiffies=3012; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }

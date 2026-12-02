@@ -1965,7 +1965,7 @@ static int avd_av1_alloc_bufs(struct avd_ctx *ctx, struct avd_av1_bank *bank)
 	struct avd_dev *avd = ctx->dev;
 	int ret;
 
-	ret = avd_buf_alloc(avd, &bank->codec.bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->codec.bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 

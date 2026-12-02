@@ -197,6 +197,15 @@ impl Config {
     pub(crate) fn region_c(&self) -> Result<&'static fw::initdata::RegionCConfig> {
         self.region_c.ok_or(EINVAL)
     }
+
+    /// Whether a 25G83-graph configuration requires loader calibration from DT
+    /// (no static power ceiling or leakage fallback).
+    pub(crate) const fn requires_calibration(&self) -> bool {
+        match self.chip {
+            Some(chip) => !chip.has_static_power(),
+            None => true,
+        }
+    }
 }
 
 impl FirmwareProfile {
@@ -972,14 +981,21 @@ impl Firmware {
         if self.effort.applied() != 0 && thermal::requested() {
             self.governor.note_activity(now);
         }
+        // The low-power profile's GPU power cap (CLPC), applied while the GPU is busy.
+        let cap = self.port.power_cap_mw();
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
-        // gone) only the fan assistance runs (FanBoost::apply). A budget the controller left
-        // below the calibrated maximum goes back, and a failed write is retried.
+        // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
+        // controller left below the calibrated maximum (or the cap) goes back, and a failed write
+        // is retried.
         if !thermal::enabled() {
-            if let Some(budget) = self.governor.restore() {
+            let busy = thermal::requested() && self.governor.recent_activity(now);
+            let cap = if busy { cap } else { 0 };
+            if let Ok(current) = self.init.m5_power_budget() {
+                self.governor.set_maximum(current);
+            }
+            if let Some(budget) = self.governor.restore_capped(cap) {
                 self.publish_budget(budget);
             }
-            let busy = thermal::requested() && self.governor.recent_activity(now);
             let again = busy || fans || self.governor.pending();
             return Some((again, thermal::CpuAdvice::Release, busy));
         }
@@ -989,7 +1005,7 @@ impl Firmware {
         self.governor.set_maximum(current);
         let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
-        let (publish, again) = self.governor.tick(temp_mc, power, clamped, now);
+        let (publish, again) = self.governor.tick(temp_mc, power, clamped, cap, now);
         if let Some(budget) = publish {
             self.publish_budget(budget);
         }
@@ -2061,26 +2077,49 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
     ) -> Result<Arc<Gpu>> {
-        let calibration = if cfg.chip_id == crate::hw::t6040::CHIP_ID {
-            Some(calibration::Calibration::read(dev).inspect_err(|_| {
-                dev_err!(
-                    dev.as_ref(),
-                    "Missing or invalid T6040 GPU calibration handoff\n"
-                );
-            })?)
-        } else {
-            None
-        };
         let id = regs.get_g17_id()?;
         let active_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
         let (variant, build_cfg) =
             Self::firmware_variant(dev, &cfg.firmware, (id.num_clusters, active_cores))?;
         // A build with its own configuration of the SoC runs with that one.
         let cfg = build_cfg.unwrap_or(cfg);
-        if let Some(calibration) = calibration {
-            calibration.check_cores(&id.core_masks)?;
-            calibration.check_opps(&initdata::InitData::opps(dev, cfg.opps, id.num_clusters)?)?;
-        }
+        let calibration = if variant.graph == fw::variant::InitGraph::V25G83 {
+            let calibration = if cfg.requires_calibration() {
+                Some(
+                    calibration::Calibration::read(dev, id.num_clusters).inspect_err(|_| {
+                        dev_err!(
+                            dev.as_ref(),
+                            "Missing or invalid v2 GPU calibration ({} clusters, {:#x})\n",
+                            id.num_clusters,
+                            cfg.chip_id
+                        );
+                    })?,
+                )
+            } else {
+                calibration::Calibration::read_opt(dev, id.num_clusters).inspect_err(|_| {
+                    dev_err!(
+                        dev.as_ref(),
+                        "Invalid GPU calibration handoff for {}-cluster chip {:#x}\n",
+                        id.num_clusters,
+                        cfg.chip_id
+                    );
+                })?
+            };
+            if let Some(ref calibration) = calibration {
+                calibration.check_cores(&id.core_masks)?;
+                let mut windows = KVec::with_capacity(cfg.windows.len(), GFP_KERNEL)?;
+                windows.extend_from_slice(cfg.windows, GFP_KERNEL)?;
+                calibration.apply_mcc(&mut windows)?;
+                calibration.check_opps(&initdata::InitData::opps(
+                    dev,
+                    cfg.opps,
+                    id.num_clusters,
+                )?)?;
+            }
+            calibration
+        } else {
+            None
+        };
         if id.family != cfg.identity.family
             || id.variant != cfg.identity.variant
             || id.num_dies != cfg.identity.num_dies
@@ -2215,7 +2254,8 @@ impl Gpu {
         // The bare-metal M5 boot runs both engines; other M5 profiles take no submission.
         let submits = !m5 || cfg.profile == FirmwareProfile::M5PublishedRoots;
         let events = Arc::new(Shared::new_events_queue(m5)?, GFP_KERNEL)?;
-        let frequencies = Self::state_frequencies(dev, cfg, variant, id.num_clusters)?;
+        let frequencies =
+            Self::state_frequencies(dev, cfg, variant, id.num_clusters, calibration.as_ref())?;
         let max_pstate = frequencies
             .as_ref()
             .map_or(0, stats::StateFrequencies::max_pstate);
@@ -2475,6 +2515,7 @@ impl Gpu {
         cfg: &'static Config,
         variant: &fw::variant::Variant,
         clusters: u32,
+        calibration: Option<&calibration::Calibration>,
     ) -> Result<Option<stats::StateFrequencies>> {
         if !stats::reports_pstate(variant.telemetry_protocol) {
             return Ok(None);
@@ -2484,7 +2525,10 @@ impl Gpu {
                 board.perf_states.iter().map(|state| state.0),
             ));
         }
-        let perf = cfg.perf()?;
+        let perf = match calibration {
+            Some(calibration) => &calibration.perf,
+            None => cfg.perf()?,
+        };
         let opps = initdata::InitData::opps(dev, cfg.opps, clusters)?;
         let mut mhz = [0u32; fw::initdata::PERF_STATES];
         for (slot, &index) in mhz.iter_mut().zip(perf.states_a.iter()) {
@@ -3127,9 +3171,7 @@ impl gpu::Gpu for Gpu {
     /// with no fault reported (measured on the M4 Pro, firmware 25G83). The driver gives every
     /// queue of the family the same fault setting, 1 in `QueueConfig::unk_66`, the word the M5
     /// firmware names soft_fault_enabled, so this is not a per-SoC property. Advertise it unless
-    /// fault_control asks for anything else. The first 0x74000 bytes of a client VM are mapped,
-    /// not unmapped memory: they hold the execution context's views (`CONTEXT_VIEWS`, the null
-    /// view at address 0).
+    /// fault_control asks for anything else.
     fn supports_soft_faults(&self) -> bool {
         crate::module_parameters::fault_control.value() == 0xb
     }
