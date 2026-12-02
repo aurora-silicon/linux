@@ -670,6 +670,8 @@ struct Inflight {
     slot: usize,
     /// Queue publications up to and including this command, counted from take-over.
     ordinal: u64,
+    /// When the command was published, and again when it reached the front of the queue: the
+    /// timeout bounds how long the front command runs, not how long work waits behind it.
     started: Instant<Monotonic>,
     /// Set when the firmware stopped this command: it fails its packet when it leaves the queue.
     doomed: Option<Error>,
@@ -1793,6 +1795,11 @@ impl Runtime {
             let (ordinal, started, expected) = (front.ordinal, front.started, front.stamp.raw());
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
+                    // The next command only starts running now: compute commands run in
+                    // queue order, so a backlog of slow commands is progress, not a hang.
+                    if let Some(next) = state.inflight.first_mut() {
+                        next.started = Instant::now();
+                    }
                     self.retire_slot(state, done.slot);
                     if let Some(err) = done.doomed {
                         self.fail_doomed(state, &done.packet, err);
