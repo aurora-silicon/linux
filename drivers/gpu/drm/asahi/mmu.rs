@@ -2166,6 +2166,7 @@ impl Drop for KernelMapping {
         // Invariant: never free a drm_mm node while its leaves are still live.
         // A leftover leaf on a hole is a silent prepare_map EBUSY. If unmap
         // could not clear them, keep the VA reserved (no firmware command).
+        let live = owner.page_table.first_live_leaf(self.iova_range()).ok().flatten();
 
         drop(upper_handoff);
 
@@ -2187,6 +2188,10 @@ impl Drop for KernelMapping {
         owner.tlbi_contexts_naming_root(self.iova(), self.size());
         drop(_mutation);
         drop(owner);
+        // A live leaf remains after unmap: keep the drm_mm node.
+        if live.is_some() {
+            return;
+        }
         if let Some(private) = self.0.private.as_ref() {
             private.fetch_sub(self.0.mapped_size as u64, Ordering::Relaxed);
         }
@@ -4277,6 +4282,45 @@ impl Uat {
         }
     }
 
+    /// After a cold-boot restore: zero kernel-dynamic leaves that drm_mm does not
+    /// own. Freeze keeps those PTEs so the image is consistent; thaw never writes
+    /// the reserved copy back, but `restore_reserved` / `merge_reserved` can leave
+    /// a live leaf on a VA the allocator will later hand out, which `prepare_map`
+    /// then refuses with a silent EBUSY. There is no separate boolean unseal on
+    /// this path (`sleep_gate` / `preparations` already reopen in `hib_restore`).
+    /// Walks kernel-dynamic holes. When `clear`, unmaps untracked leaves and
+    /// issues a TLBI. After a reserved-table cold boot the firmware may rewrite
+    /// those leaves from its pre-image view; dropping a `KernelMapping` before
+    /// the boot is not enough. Never frees a drm_mm node here (holes only).
+    pub(crate) fn kernel_dynamic_holes(&self, clear: bool) -> Result<(u32, Option<(u64, u64)>)> {
+        let range = self.kernel_dynamic_range();
+        let mut inner = lock_vm(&self.kernel_vm.gpuvm, None, false)?;
+        let mut covered = KVec::new();
+        let mut cursor = range.start;
+        while cursor < range.end {
+            match inner.mm.first_overlap(cursor..range.end) {
+                Ok(Some(owned)) => {
+                    let next = owned.end.max(cursor.saturating_add(1));
+                    covered.push(owned, GFP_KERNEL)?;
+                    cursor = next;
+                }
+                Ok(None) => break,
+                Err(error) if error == EINVAL => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let result = inner
+            .page_table
+            .clear_untracked_leaves(range, &covered, clear);
+        drop(inner);
+        let (cleared, first) = result?;
+        if clear && cleared != 0 {
+            mem::sync();
+            mem::tlbi_all();
+            mem::sync();
+        }
+        Ok((cleared, first))
+    }
 
 
     /// Canonical lower objects are aliased into every owning client VM.

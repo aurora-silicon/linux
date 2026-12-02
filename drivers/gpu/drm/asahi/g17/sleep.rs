@@ -25,6 +25,7 @@ use core::sync::atomic::Ordering;
 use kernel::{
     bindings, device,
     prelude::*,
+    pr_warn_once,
     sync::Arc,
     time::{delay::fsleep, Delta},
     workqueue::{DelayedWork, Work},
@@ -848,6 +849,13 @@ impl Firmware {
         }
         self.uat.invalidate_reserved_tables();
         let merged = self.uat.merge_reserved(tables).inspect_err(at("merge"))?;
+        // After the firmware starts it builds its kernel-window tables in the
+        // reserved no-map l2-pagetables region (translation memory the image does
+        // not hold). The rebuilt entries already match the freeze copy, so merge
+        // reports nothing as restored, and live leaves sit in VA holes whose
+        // drm_mm nodes were already freed. Unmap those leaves and TLBI before
+        // init.build allocates new objects.
+        self.uat.kernel_dynamic_holes(true).inspect_err(at("holes after merge"))?;
         dev_info!(
             shared.dev.as_ref(),
             "GPU tables after the cold boot: {:?}, application contexts were cleared before the firmware started\n",
@@ -912,6 +920,18 @@ impl Firmware {
             .port
             .store(Arc::as_ptr(&self.port).cast_mut(), Ordering::Release);
 
+        // Validation only: after init.build, holes should already be clean.
+        let (cleared, first) = self
+            .uat
+            .kernel_dynamic_holes(true)
+            .inspect_err(at("holes after init"))?;
+        if cleared != 0 {
+            pr_warn_once!(
+                "asahi: untracked kernel-dynamic leaves remained after init data was rebuilt ({} at {:?})\n",
+                cleared,
+                first
+            );
+        }
         Ok(())
     }
 }

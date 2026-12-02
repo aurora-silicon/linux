@@ -382,7 +382,15 @@ pub(crate) fn compact_alias(
     prot: mmu::Prot,
     guard: usize,
 ) -> Result<mmu::KernelMapping> {
+    let need = source
+        .end
+        .checked_sub(source.start)
+        .and_then(|n| n.checked_add(guard))
+        .ok_or(EOVERFLOW)? as u64;
     for range in cfg::compact_ranges() {
+        if range.end.saturating_sub(range.start) < need {
+            continue;
+        }
         match object.map_range(vm, source.clone(), range, align, prot, guard) {
             Ok(mapping) => return Ok(mapping),
             Err(error) if error == ENOSPC => {}
