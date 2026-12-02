@@ -565,6 +565,15 @@ int main(void)
 	pmp_sram_ok = false;
 	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
 	pmp_sram_ok = true;
+	passive_rep.offsets = &apple_pmp_offsets_t8122;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = BIT_ULL(7);
+	passive_words[apple_pmp_offsets_t8122.actual / 8] = BIT_ULL(7);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	passive_words[apple_pmp_offsets_t8122.actual / 8] = 0;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = 0;
+	passive_rep.offsets = &apple_pmp_offsets_t6030;
 	passive_words[apple_pmp_offsets_t6030.tgt_read / 8] = 0;
 #if CONFIG_APPLE_T6030_GPU_PMP_LINK
 	pmp_sram_ok = false;

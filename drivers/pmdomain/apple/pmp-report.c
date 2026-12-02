@@ -3344,7 +3344,9 @@ int apple_pmp_report_check_t6030_ack(const struct device_node *entry)
 		return -EIO;
 	rcu_read_lock();
 	rep = apple_pmp_report_of_entry(entry, &id);
-	if (rep && id < 64 && rep->offsets == &apple_pmp_offsets_t6030) {
+	if (rep && id < 64 &&
+	    (rep->offsets == &apple_pmp_offsets_t6030 ||
+	     rep->offsets == &apple_pmp_offsets_t8122)) {
 		u64 bit = BIT_ULL(id);
 
 		offs = rep->offsets;
