@@ -1933,7 +1933,7 @@ static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 			}
 		}
 	}
-	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+	ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 	if (ret)
 		return ret;
 	port->hpd = false;
@@ -2094,7 +2094,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 		if (port->hpd || dcp->typec_cable_connected ||
 		    (dcp->typec_connector && dcp->typec_connector->connected)) {
-			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 			/* H17P external pipes keep their own stop recovery, as before. */
 			if (ret && !dcp_is_retained_external(dcp))
 				return ret;
@@ -3473,7 +3473,11 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	if (dcp_is_t8132_ext(dcp) ?
 	    READ_ONCE(dcp->typec_cable_connected) || READ_ONCE(dcp->dptxport[0].connected) :
 	    port->hpd || dcp->typec_cable_connected) {
-		ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+		/* A system sleep takes down the tunnel of an attached display. */
+		if (pm_suspend_target_state != PM_SUSPEND_ON)
+			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+		else
+			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 		if (ret)
 			return ret;
 	}
@@ -5808,7 +5812,7 @@ static void dcp_hybrid_work(struct work_struct *work)
 
 			dev_info(hyb->dev, "the display on %pOF waits: the HDMI display takes both pipes\n",
 				 port->connector_np);
-			if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0))
+			if (dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0))
 				continue;
 			port->hpd = false;
 			if (dcp_typec_route_deactivate(owner))

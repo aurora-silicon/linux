@@ -629,7 +629,7 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 	if (status == connector_status_connected)
 		dcp_dptx_connect_oob(apple_connector->dcp, 0);
 	else if (status == connector_status_disconnected)
-		dcp_dptx_disconnect_oob(apple_connector->dcp, 0);
+		dcp_dptx_unplug_oob(apple_connector->dcp, 0);
 	else if (status == connector_status_unknown)
 		dcp_retrain_oob(apple_connector);
 	else

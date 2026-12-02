@@ -4390,7 +4390,11 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 	return dcp_dptx_connect_attached(dcp, port);
 }
 
-int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
+/*
+ * @unplugged: the display is gone, not only its link: the caller does not
+ * connect it again.
+ */
+static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplugged)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	int ret;
@@ -4441,9 +4445,10 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 	/*
 	 * Userspace has been told; make sure the CRTC comes back even when it
 	 * does not act, or the next port routed to this pipeline is rejected
-	 * by the atomic helper's clone check and stays dark.
+	 * by the atomic helper's clone check and stays dark. A display that
+	 * stays attached keeps its CRTC: its next link replays the mode.
 	 */
-	if (dcp->connector)
+	if (unplugged && dcp->connector)
 		apple_connector_queue_release_crtc(dcp->connector);
 
 	if (dcp->avep)
@@ -4467,6 +4472,18 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && !dcp->main_display)
 		dcp->desktop->ext_pipe_off = true;
 	return ret;
+}
+
+/* Drop the link of a display that is, or may be, still attached. */
+int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
+{
+	return dcp_dptx_drop_oob(pdev, port, false);
+}
+
+/* The display was unplugged, or lost its pipeline with no other to take it. */
+int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
+{
+	return dcp_dptx_drop_oob(pdev, port, true);
 }
 
 /*
