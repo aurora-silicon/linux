@@ -382,16 +382,22 @@ static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
  * The operation section binds BAR slots to resources: per record, a count at
  * +8 and (slot, tag) pairs from +0xc. A tag is a generic-section ID, or the
  * kernel resource index for a __KERN_0 program. BAR slot s takes its base
- * from the program descriptor qword at +0x10 * (s + 1), so every pair must
- * name the resource whose HWX address is that base. Kernel programs must bind
- * the kernel: the legacy tag 2 instead makes the H17 firmware assert and stop
- * answering (H17 harness facts, kernel-table programs).
+ * from the program descriptor qword at +0x10 * (s + 1)
+ * (ane_h16_hwx_slot_base()), so every pair must name the resource whose HWX
+ * address is that base. Kernel programs must bind the kernel: the legacy
+ * tag 2 instead makes the H17 firmware assert and stop answering (H17
+ * harness facts, kernel-table programs). In a slot-table (H14) program
+ * without __KERN_0 the kernel resource is __TEXT/__const, which LOAD slot 1
+ * carries, and its records name it by slot 1.
  *
  * Each DMA base offset in the task stream is taken relative to the DVA of
  * the buffer bound to its slot, so every base must name a bound slot and
  * stay inside that buffer with the extent of its transfer: a surface's
  * declared size, the scratch's __bss size, or the kernel section to the end
- * of its last 16 KiB page, which is what the kernel slot maps.
+ * of its last 16 KiB page, which is what the kernel slot maps. That bound
+ * models the H16 register image of H15, H16 and H17 tasks; an H14 task
+ * writes its own image, which it does not model, so an H14 program is
+ * refused here (-EOPNOTSUPP) once its bindings check out.
  */
 int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			       const struct ane_h16_hwx *hwx, const void *operation,
@@ -444,11 +450,14 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			if (slot >= ANE_HX_DMA_SLOTS || (seen & BIT_ULL(slot)))
 				goto out;
 			seen |= BIT_ULL(slot);
-			base = get_unaligned_le64(c + 0x10 * (slot + 1));
+			base = ane_h16_hwx_slot_base(hwx, c, slot);
 			if (tag == ANE_H16_RESOURCE_KERNEL && hwx->kernel.size) {
 				want = hwx->kernel.vm;
 				size = h16_kernel_reach(hwx);
 				kernel_bound = true;
+			} else if (tag == ANE_H16_RESOURCE_KERNEL && hwx->slot_table) {
+				want = hwx->constants.vm;
+				size = hwx->constants.size;
 			} else if (scratch && hwx->scratch.size && tag == scratch->index) {
 				want = scratch->hwx_vm;
 				size = hwx->scratch.size;
@@ -465,6 +474,9 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 		}
 	}
 	if (hwx->kernel.size && !kernel_bound)
+		goto out;
+	ret = -EOPNOTSUPP;
+	if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
 		goto out;
 	ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes + hwx->text.offset,
 					      hwx->text.size, hwx->task_header_words, bound);
@@ -528,6 +540,9 @@ EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
+ * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
+ * carries a tuple of its own whose meaning to the firmware is not known, so
+ * the firmware keeps its default DSID.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
