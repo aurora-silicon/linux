@@ -665,7 +665,7 @@ static void stream_slice_mv(struct avd_ctx *ctx, struct avd_hevc_run *run,
 		dma_addr_t mv_color_addr =
 			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf,
 						      0) +
-			round_down(ref->base.vb.planes[0].length -
+			round_down(vb2_plane_size(&ref->base.vb.vb2_buf, 0) -
 				   mv_color_size(fmt_width(ctx), fmt_height(ctx)),
 				   AVD_ALIGN);
 		pusha(mv_color_addr, "slc_bd4_sps_tile_addr2_lsb8",

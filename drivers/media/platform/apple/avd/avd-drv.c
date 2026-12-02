@@ -114,22 +114,161 @@ void fill_ix_comp(struct avd_comp *comp, u32 depth, u32 width, u32 height)
 	comp->size = y + y_meta + uv + uv_meta;
 }
 
+/*
+ * A CAPTURE buffer is published with the timestamp of the picture decoded
+ * into it when that decode starts, as vb2 copies the timestamp, and withdrawn
+ * when vb2 forgets the timestamp: when the buffer loses its memory
+ * (avd_buf_cleanup()) and at CAPTURE STREAMOFF. avd_find_ref() looks only at
+ * published buffers, so it never reads vb2 fields that vb2 changes without
+ * ref_lock.
+ */
+void avd_ref_publish(struct avd_ctx *ctx, struct avd_decoded_buffer *buf,
+		     u64 timestamp)
+{
+	spin_lock(&ctx->ref_lock);
+	buf->ref_ts = timestamp;
+	if (!buf->published) {
+		buf->published = true;
+		list_add_tail(&buf->ref_node, &ctx->refs);
+	}
+	spin_unlock(&ctx->ref_lock);
+}
+
+static void avd_ref_withdraw_locked(struct avd_decoded_buffer *buf)
+{
+	if (!buf->published)
+		return;
+	buf->published = false;
+	list_del_init(&buf->ref_node);
+}
+
+/* @buf loses its memory: withdraw it and change its generation. */
+void avd_ref_forget(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
+{
+	spin_lock(&ctx->ref_lock);
+	avd_ref_withdraw_locked(buf);
+	buf->gen++;
+	spin_unlock(&ctx->ref_lock);
+}
+
+void avd_ref_withdraw_all(struct avd_ctx *ctx)
+{
+	struct avd_decoded_buffer *buf, *tmp;
+
+	spin_lock(&ctx->ref_lock);
+	list_for_each_entry_safe(buf, tmp, &ctx->refs, ref_node)
+		avd_ref_withdraw_locked(buf);
+	spin_unlock(&ctx->ref_lock);
+}
+
+/* The generation of @buf's memory, see avd_buf_cleanup(). */
+u32 avd_ref_buf_gen(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
+{
+	u32 gen;
+
+	spin_lock(&ctx->ref_lock);
+	gen = buf->gen;
+	spin_unlock(&ctx->ref_lock);
+
+	return gen;
+}
+
+/* True while a frame in flight reads @vbuf as a reference. */
+bool avd_ref_buf_pinned(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf)
+{
+	bool pinned;
+
+	spin_lock(&ctx->ref_lock);
+	pinned = vb2_to_avd_decoded_buf(&vbuf->vb2_buf)->pins;
+	spin_unlock(&ctx->ref_lock);
+
+	return pinned;
+}
+
+/*
+ * Find the CAPTURE buffer holding the reference picture @timestamp and pin it
+ * for the frame being built, which releases it when it retires.
+ * avd_buf_cleanup() withdraws a buffer whose memory goes away and waits for
+ * its pins, so a buffer found here keeps the memory holding its picture until
+ * the frame retires. The frame resolves each timestamp once: every later
+ * lookup of it returns the same buffer, or the same miss, and generation,
+ * even if the buffer was withdrawn in between. Returns NULL for a missing
+ * reference. @gen gets the generation of the buffer's memory.
+ */
+struct vb2_buffer *avd_find_ref_gen(struct avd_ctx *ctx, u64 timestamp,
+				    u32 *gen)
+{
+	struct avd_frame *f = ctx->dev->building;
+	struct avd_decoded_buffer *buf = NULL, *pub;
+	unsigned int i;
+
+	*gen = 0;
+	if (WARN_ON_ONCE(!f || f->ctx != ctx))
+		return NULL;
+
+	spin_lock(&ctx->ref_lock);
+	/* A frame names at most AVD_MAX_REFS reference pictures. */
+	for (i = 0; i < f->num_refs; i++)
+		if (f->refs[i].ts == timestamp)
+			break;
+	if (i < f->num_refs) {
+		buf = f->refs[i].buf;
+		*gen = f->refs[i].gen;
+	} else if (!WARN_ON_ONCE(i == ARRAY_SIZE(f->refs))) {
+		list_for_each_entry(pub, &ctx->refs, ref_node) {
+			if (pub->ref_ts == timestamp) {
+				buf = pub;
+				break;
+			}
+		}
+		f->refs[i].ts = timestamp;
+		f->refs[i].buf = buf;
+		f->refs[i].gen = buf ? buf->gen : 0;
+		f->num_refs++;
+		if (buf) {
+			buf->pins++;
+			*gen = buf->gen;
+		}
+	}
+	spin_unlock(&ctx->ref_lock);
+
+	return buf ? &buf->base.vb.vb2_buf : NULL;
+}
+
+struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp)
+{
+	u32 gen;
+
+	return avd_find_ref_gen(ctx, timestamp, &gen);
+}
+
+/* A missing reference reads the destination buffer instead. */
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 {
-	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
-	struct vb2_queue *cap_q = &m2m_ctx->cap_q_ctx.q;
-	struct vb2_buffer *buf;
+	struct vb2_buffer *buf = avd_find_ref(ctx, timestamp);
 
-	/*
-	 * If a ref is unused or invalid, address of current destination
-	 * buffer is returned.
-	 */
-	buf = vb2_find_buffer(cap_q, timestamp);
-	if (!buf)
-		buf = &dst->vb2_buf;
+	return vb2_to_avd_decoded_buf(buf ?: &dst->vb2_buf);
+}
 
-	return vb2_to_avd_decoded_buf(buf);
+/* Called once @f no longer owns DMA: retired, or never handed over. */
+void avd_frame_put_refs(struct avd_frame *f)
+{
+	struct avd_ctx *ctx = f->ctx;
+	bool wake = false;
+	unsigned int i;
+
+	if (!f->num_refs)
+		return;
+
+	spin_lock(&ctx->ref_lock);
+	for (i = 0; i < f->num_refs; i++)
+		if (f->refs[i].buf)
+			wake |= !--f->refs[i].buf->pins;
+	f->num_refs = 0;
+	spin_unlock(&ctx->ref_lock);
+	if (wake)
+		wake_up_all(&ctx->ref_wait);
 }
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)
@@ -231,6 +370,9 @@ static int avd_open(struct file *filp)
 
 	INIT_LIST_HEAD(&ctx->queue_node);
 	ctx->next_dep = AVD_DEP_PREV_DONE;
+	spin_lock_init(&ctx->ref_lock);
+	init_waitqueue_head(&ctx->ref_wait);
+	INIT_LIST_HEAD(&ctx->refs);
 
 	avd_reset_coded_fmt(ctx);
 	avd_reset_decoded_fmt(ctx);

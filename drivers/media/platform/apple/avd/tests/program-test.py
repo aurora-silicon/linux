@@ -138,6 +138,12 @@ static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *b, int p)
 { (void)p; return b->dma; }
 static struct vb2_buffer *vb2_find_buffer(void *q, u64 t)
 { (void)q; (void)t; return NULL; }
+static struct vb2_buffer *avd_find_ref(struct avd_ctx *c, u64 t)
+{ (void)c; (void)t; return NULL; }
+static struct vb2_buffer *avd_find_ref_gen(struct avd_ctx *c, u64 t, u32 *g)
+{ (void)c; (void)t; *g = 0; return NULL; }
+static u32 avd_ref_buf_gen(struct avd_ctx *c, struct avd_decoded_buffer *b)
+{ (void)c; (void)b; return 0; }
 static void *vb2_plane_cookie(struct vb2_buffer *b, unsigned int p)
 { (void)p; return &b->dma; }
 #define VB2_MEMORY_DMABUF 4
@@ -460,7 +466,8 @@ static int avd_init_job(struct avd_ctx *c,unsigned int codec,size_t n) {
  c->job.segments=calloc(n,sizeof(*c->job.segments));c->job.max=c->job.segments?n:0;
  return c->job.segments?0:-ENOMEM;
 }
-static void avd_job_finish(struct avd_ctx *c,enum vb2_buffer_state s) { (void)c;assert(s==VB2_BUF_STATE_DONE);held_finishes++; }
+static void avd_job_finish(struct avd_ctx *c,enum vb2_buffer_state s) { (void)c;assert(s==VB2_BUF_STATE_DONE);held_finishes++;
+ fixture_run.base.bufs.dst->is_held=fixture_run.base.bufs.src->flags&V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF; }
 static int avd_submit_job(struct avd_ctx *c) { submissions++;return avd_open_build_program(c); }
 '''
 
@@ -588,7 +595,7 @@ def prepare_regressions(out):
     pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t coded_in, comp_out, y_out, uv_out;')
     pre = pre.replace('struct { struct { struct { u32 pixelformat; struct { u32 bytesperline; } plane_fmt[1]; } pix_mp; } fmt; } decoded_fmt;',
                       'struct { struct { struct v4l2_pix_format_mplane pix_mp; } fmt; } decoded_fmt,coded_fmt;')
-    pre = pre.replace('struct vb2_buffer vb2_buf; };', 'struct vb2_buffer vb2_buf; unsigned int flags; };')
+    pre = pre.replace('struct vb2_buffer vb2_buf; };', 'struct vb2_buffer vb2_buf; unsigned int flags; bool is_held; };')
     pre = pre.replace('unsigned int bank; };', 'unsigned int bank; size_t grey_chroma_offset; bool grey_chroma_10bit; };')
     pre += '#define S8_MIN (-128)\n#define S8_MAX 127\n#define U32_MAX UINT32_MAX\n'
     pre += '#define IS_ENABLED(x) 0\n'
@@ -599,6 +606,7 @@ def prepare_regressions(out):
     for name in ('avd_h264_alloc_bufs', 'avd_h264_validate_sps_fmt', 'avd_h264_validate_sps',
                  'avd_h264_validate_pps',
                  'avd_h264_validate_slice', 'avd_h264_drop_bank_slices', 'avd_h264_pick_bank',
+                 'avd_h264_held_dst_kept', 'avd_h264_discard_held',
                  'avd_h264_abort_picture', 'avd_h264_refs_valid', 'avd_h264_refs_backed',
                  'avd_h264_done'):
         code += function(source, name)

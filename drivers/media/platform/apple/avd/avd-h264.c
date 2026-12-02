@@ -82,6 +82,14 @@ struct avd_bank {
 	u32 last_mb;
 	/* the size of the held picture, set by its first slice */
 	struct avd_h264_pic_size pic;
+	/* destination of the held picture's first slice and its generation */
+	struct avd_decoded_buffer *dst;
+	u32 dst_gen;
+	/* DPB of the held picture's first slice, and the buffers it found */
+	u64 ref_ts[V4L2_H264_NUM_DPB_ENTRIES];
+	unsigned int ref_valid;
+	struct avd_decoded_buffer *ref_buf[V4L2_H264_NUM_DPB_ENTRIES];
+	u32 ref_gen[V4L2_H264_NUM_DPB_ENTRIES];
 
 	struct avd_h264_bufs {
 		/* VP to PP instruction FIFO for pictures of this bank */
@@ -162,24 +170,57 @@ static u32 avd_h264_mv_offset(struct avd_ctx *ctx, u32 len)
 }
 
 /*
- * A CAPTURE buffer found by timestamp can have lost its memory since its
- * picture was decoded: a failed DMA-BUF prepare releases the plane and sets
- * its length to 0, but keeps the timestamp. Use it as a reference only while
- * its plane is mapped and still holds the picture, the compressed reference
- * area and the MV table of the negotiated layout.
+ * avd_find_ref() returns only mapped buffers. Use one as a reference only
+ * while its plane holds the picture, the compressed reference area and the
+ * MV table of the negotiated layout.
  */
 static bool avd_h264_cap_backed(struct avd_ctx *ctx, struct vb2_buffer *vb)
 {
 	u32 min_len = ctx->comp.start_offset + ctx->comp.size;
 
-	if (!vb2_plane_cookie(vb, 0) ||
-	    (vb->memory == VB2_MEMORY_DMABUF && !vb->planes[0].dbuf_mapped))
-		return false;
 	if (avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
 		min_len = ALIGN(min_len, AVD_ALIGN);
 	min_len += mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
 
 	return vb->planes[0].length >= min_len;
+}
+
+/*
+ * The header of a held picture keeps the reference addresses its first slice
+ * found, and each slice's colocated MV address is a DPB entry. The last
+ * slice submits them all but pins only the references it finds itself. Those
+ * are the same buffers, with the same memory, only while every slice names
+ * the DPB of the first one and finds each entry in the buffer, and the
+ * generation of its memory, that the first slice found.
+ */
+static bool avd_h264_held_refs_kept(struct avd_ctx *ctx, struct avd_bank *bank,
+				    const struct avd_h264_run *run, bool first)
+{
+	const struct v4l2_h264_dpb_entry *dpb = run->decode_params->dpb;
+	struct avd_decoded_buffer *buf;
+	struct vb2_buffer *vb;
+	unsigned int valid = 0;
+	u32 gen;
+
+	for (int i = 0; i < ARRAY_SIZE(run->decode_params->dpb); i++) {
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
+			continue;
+		valid |= 1U << i;
+		vb = avd_find_ref_gen(ctx, dpb[i].reference_ts, &gen);
+		buf = vb ? vb2_to_avd_decoded_buf(vb) : NULL;
+		if (first) {
+			bank->ref_ts[i] = dpb[i].reference_ts;
+			bank->ref_buf[i] = buf;
+			bank->ref_gen[i] = gen;
+		} else if (bank->ref_ts[i] != dpb[i].reference_ts ||
+			   bank->ref_buf[i] != buf || bank->ref_gen[i] != gen) {
+			return false;
+		}
+	}
+	if (first)
+		bank->ref_valid = valid;
+
+	return valid == bank->ref_valid;
 }
 
 /* sorry for the formatting */
@@ -632,8 +673,7 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 
 	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
 		/* bidirectional reference of previous mv */
-		struct vb2_buffer *vb = vb2_find_buffer(
-			&ctx->fh.m2m_ctx->cap_q_ctx.q,
+		struct vb2_buffer *vb = avd_find_ref(ctx,
 			decode->dpb[sl->ref_pic_list1[0].index].reference_ts);
 
 		dma_addr_t mv_color_addr =
@@ -835,6 +875,37 @@ static void avd_h264_drop_bank_slices(struct avd_ctx *ctx, struct avd_bank *bank
 	bank->slice_num = 0;
 	bank->slice_bytes = 0;
 	bank->last_mb = 0;
+}
+
+/*
+ * CAPTURE stopped: vb2 returned the held picture's destination and forgot the
+ * timestamps of its references, so the slices still to come could not pin
+ * the references its header names. Drop the picture and its program.
+ */
+static void avd_h264_cap_stop(struct avd_ctx *ctx)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct vb2_queue *q = &ctx->fh.m2m_ctx->cap_q_ctx.q;
+	struct avd_bank *bank;
+	unsigned int i, id;
+
+	if (!h264_ctx)
+		return;
+	bank = h264_ctx->b;
+	if (!bank->busy || bank->submitted)
+		return;
+
+	id = bank - h264_ctx->bank + 1;
+	for (i = 0; i < q->max_num_buffers; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+		if (vb && vb2_to_avd_decoded_buf(vb)->bank == id)
+			vb2_to_avd_decoded_buf(vb)->bank = 0;
+	}
+	avd_h264_drop_bank_slices(ctx, bank);
+	bank->busy = false;
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
 }
 
 static void avd_h264_stop(struct avd_ctx *ctx)
@@ -1082,9 +1153,10 @@ static bool avd_h264_refs_valid(const struct avd_h264_run *run)
 }
 
 /*
- * Check the CAPTURE buffers that stream_refs() and the B slice colocated MV
- * address take from the DPB timestamps, before any of their addresses is
- * read. A timestamp with no buffer falls back to the destination buffer.
+ * Pin and check the CAPTURE buffers that stream_refs() and the B slice
+ * colocated MV address take from the DPB timestamps, before any of their
+ * addresses is read. A timestamp with no buffer falls back to the
+ * destination buffer.
  */
 static bool avd_h264_refs_backed(struct avd_ctx *ctx,
 				 const struct avd_h264_run *run)
@@ -1096,15 +1168,14 @@ static bool avd_h264_refs_backed(struct avd_ctx *ctx,
 	for (int i = 0; i < ARRAY_SIZE(run->decode_params->dpb); i++) {
 		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
 			continue;
-		vb = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
-				     dpb[i].reference_ts);
+		vb = avd_find_ref(ctx, dpb[i].reference_ts);
 		if (vb && !avd_h264_cap_backed(ctx, vb))
 			return false;
 	}
 
 	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
-		vb = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
-				     dpb[sl->ref_pic_list1[0].index].reference_ts);
+		vb = avd_find_ref(ctx,
+				  dpb[sl->ref_pic_list1[0].index].reference_ts);
 		if (vb && !avd_h264_cap_backed(ctx, vb))
 			return false;
 	}
@@ -1178,10 +1249,56 @@ static int avd_h264_pick_bank(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst)
 	avd_h264_drop_bank_slices(ctx, bank);
 	bank->busy = true;
 	bank->submitted = false;
+	bank->dst = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+	bank->dst_gen = avd_ref_buf_gen(ctx, bank->dst);
 	h264_ctx->b = bank;
 	/* 0 means no bank, so a stale or missing value never frees one. */
-	vb2_to_avd_decoded_buf(&dst->vb2_buf)->bank = bank - h264_ctx->bank + 1;
+	bank->dst->bank = bank - h264_ctx->bank + 1;
 	return 0;
+}
+
+/*
+ * The header of a held picture holds the DMA addresses of its first slice's
+ * destination. A later slice continues that picture only while m2m still
+ * holds that destination, in the same memory: a flush returns a held
+ * destination without CAPTURE STREAMOFF, and the buffer can come back as
+ * the next destination, with its bank marker, in new memory.
+ */
+static bool avd_h264_held_dst_kept(struct avd_ctx *ctx, struct avd_bank *bank,
+				   struct vb2_v4l2_buffer *dst, bool first)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+
+	if (!bank->busy || bank->submitted ||
+	    buf->bank != bank - h264_ctx->bank + 1 || buf != bank->dst)
+		return false;
+
+	return first || (dst->is_held &&
+			 avd_ref_buf_gen(ctx, buf) == bank->dst_gen);
+}
+
+/*
+ * Drop a held picture that can no longer be finished. CAPTURE buffers are
+ * freed only after STREAMOFF, whose cap_stop() drops the picture, so the
+ * destination of its first slice is still a valid buffer here.
+ */
+static void avd_h264_discard_held(struct avd_ctx *ctx,
+				  struct vb2_v4l2_buffer *dst)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_bank *bank = h264_ctx->b;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+	unsigned int id = bank - h264_ctx->bank + 1;
+
+	if (!bank->busy || bank->submitted)
+		return;
+	if (bank->dst->bank == id)
+		bank->dst->bank = 0;
+	if (buf->bank == id)
+		buf->bank = 0;
+	avd_h264_drop_bank_slices(ctx, bank);
+	bank->busy = false;
 }
 
 /* A rejected slice must never release the other picture's DMA-owned bank. */
@@ -1416,9 +1533,11 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		h264_ctx->b->pic = pic;
 	}
 
-	if (!h264_ctx->b->busy || h264_ctx->b->submitted ||
-	    vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf)->bank !=
-				   h264_ctx->b - h264_ctx->bank + 1) {
+	if (!avd_h264_held_dst_kept(ctx, h264_ctx->b, run.base.bufs.dst,
+				    is_new_frame(run.slice_params))) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "held picture lost its destination, dropping it\n");
+		avd_h264_discard_held(ctx, run.base.bufs.dst);
 		ret = -EINVAL;
 		goto err_free_jobs;
 	}
@@ -1483,6 +1602,14 @@ static int avd_h264_run(struct avd_ctx *ctx)
 	if (!avd_h264_refs_backed(ctx, &run)) {
 		dev_dbg_ratelimited(ctx->dev->dev,
 				    "slice references a CAPTURE buffer without memory, dropping frame\n");
+		ret = -EINVAL;
+		goto err_free_jobs;
+	}
+
+	if (!avd_h264_held_refs_kept(ctx, h264_ctx->b, &run,
+				     is_new_frame(run.slice_params))) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "references of the held picture changed, dropping it\n");
 		ret = -EINVAL;
 		goto err_free_jobs;
 	}
@@ -1618,6 +1745,7 @@ const struct avd_coded_fmt_ops avd_h264_fmt_ops = {
 	.adjust_decoded_fmt = avd_h264_adjust_decoded_fmt,
 	.start = avd_h264_start,
 	.stop = avd_h264_stop,
+	.cap_stop = avd_h264_cap_stop,
 	.done = avd_h264_done,
 	.run = avd_h264_run,
 	.submit = avd_h264_submit,

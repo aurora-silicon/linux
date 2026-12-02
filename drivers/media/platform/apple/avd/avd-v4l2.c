@@ -1046,6 +1046,30 @@ static void avd_buf_finish(struct vb2_buffer *vb)
 	}
 }
 
+/*
+ * vb2 releases the memory of a CAPTURE buffer after this returns: on a new
+ * DMA-BUF, a failed prepare or freeing the queue. A failed prepare keeps
+ * the timestamp, so forget the picture here, or a later prepare would give
+ * new memory the identity of a decoded reference. Then wait for the frames
+ * that pinned the buffer as a reference to retire, see avd_find_ref(). They
+ * read its compression layout without the lock, so clear it only after.
+ */
+static void avd_buf_cleanup(struct vb2_buffer *vb)
+{
+	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(vb);
+
+	if (!V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type))
+		return;
+
+	/* vb2's flag; avd_find_ref() looks only at the published timestamp. */
+	vb->copied_timestamp = 0;
+	avd_ref_forget(ctx, buf);
+
+	wait_event(ctx->ref_wait, !READ_ONCE(buf->pins));
+	memset(&buf->comp, 0, sizeof(buf->comp));
+}
+
 static void avd_buf_queue(struct vb2_buffer *vb)
 {
 	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -1151,6 +1175,14 @@ static void avd_stop_streaming(struct vb2_queue *q)
 		/* Drop a job table left over from a frame that never finished. */
 		kvfree(ctx->job.segments);
 		ctx->job.segments = NULL;
+	} else {
+		/* vb2 forgets every CAPTURE timestamp after this returns. */
+		avd_ref_withdraw_all(ctx);
+		if (ctx->coded_fmt_desc && ctx->coded_fmt_desc->ops->cap_stop) {
+			mutex_lock(&ctx->dev->queue_mutex);
+			ctx->coded_fmt_desc->ops->cap_stop(ctx);
+			mutex_unlock(&ctx->dev->queue_mutex);
+		}
 	}
 
 	avd_m2m_queue_cleanup(q, VB2_BUF_STATE_ERROR);
@@ -1160,6 +1192,7 @@ const struct vb2_ops avd_queue_ops = {
 	.queue_setup = avd_queue_setup,
 	.buf_prepare = avd_buf_prepare,
 	.buf_finish = avd_buf_finish,
+	.buf_cleanup = avd_buf_cleanup,
 	.buf_queue = avd_buf_queue,
 	.buf_out_validate = avd_buf_out_validate,
 	.buf_request_complete = avd_buf_request_complete,
@@ -1240,6 +1273,7 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 				    run->setup_err);
 
 	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
+	avd_ref_publish(ctx, dst, run->bufs.src->vb2_buf.timestamp);
 }
 
 void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run)
