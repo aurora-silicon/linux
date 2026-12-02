@@ -2586,7 +2586,8 @@ static int ane_t6021_get_caps_ioctl(struct drm_device *drm, void *data,
 		return -EINVAL;
 
 	*args = (struct drm_ane_get_caps) {
-		.size = sizeof(*args),
+		/* The ABI 3 limits after the first 32 bytes stay zero. */
+		.size = offsetof(struct drm_ane_get_caps, h16_max_surfaces),
 		.abi_version = DRM_ANE_ABI_V2,
 		.chip_family = DRM_ANE_CHIP_H14,
 		.section_size = sizeof(struct drm_ane_section),

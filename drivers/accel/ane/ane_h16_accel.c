@@ -218,7 +218,9 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 				  struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
+	const struct ane_fw_platform *soc = a->session->transport->soc;
 	struct drm_ane_get_caps *args = data;
+	u32 surfaces, outputs;
 	int idx;
 
 	if (!drm_dev_enter(drm, &idx))
@@ -227,12 +229,15 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 		drm_dev_exit(idx);
 		return -EINVAL;
 	}
+	ane_h16_hwx_limits(soc->hwx_subtype, &surfaces, &outputs);
 	*args = (struct drm_ane_get_caps) {
 		.size = sizeof(*args),
 		.abi_version = DRM_ANE_ABI_V3,
-		.chip_family = a->session->transport->soc->chip_family,
+		.chip_family = soc->chip_family,
 		.section_size = sizeof(struct drm_ane_h16_section),
 		.exec_io_size = sizeof(struct drm_ane_h16_buffer),
+		.h16_max_surfaces = surfaces,
+		.h16_max_outputs = outputs,
 	};
 	drm_dev_exit(idx);
 	return 0;
@@ -364,6 +369,21 @@ unlock:
 	return ret;
 }
 
+/*
+ * Without DRM_ANE_H16_LOAD_SURFACES the caller has room for the legacy
+ * surfaces only and expects exactly one output, whatever the engine allows.
+ */
+static int ane_h16_load_legacy(const struct ane_h16_hwx *hwx)
+{
+	unsigned int i, outputs = 0;
+
+	if (hwx->surface_count > DRM_ANE_H16_SURFACES)
+		return -ENOEXEC;
+	for (i = 0; i < hwx->surface_count; i++)
+		outputs += hwx->surfaces[i].direction == 2;
+	return outputs == ANE_H16_LEGACY_OUTPUTS ? 0 : -ENOEXEC;
+}
+
 static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
@@ -379,9 +399,10 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	int idx, ret;
 
 	BUILD_BUG_ON(DRM_ANE_H16_SURFACES != ANE_H16_LEGACY_SURFACES);
+	BUILD_BUG_ON(DRM_ANE_H16_SURFACES_MAX != ANE_H16_SURFACES_MAX);
 	if (!drm_dev_enter(drm, &idx))
 		return -ENODEV;
-	if (args->flags || args->pad) {
+	if ((args->flags & ~DRM_ANE_H16_LOAD_SURFACES) || args->pad) {
 		drm_dev_exit(idx);
 		return -EINVAL;
 	}
@@ -407,6 +428,8 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, snapshot);
+	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
+		ret = ane_h16_load_legacy(&snapshot->info);
 	if (ret) {
 		mutex_lock(&f->lock);
 		goto unlock;
@@ -464,11 +487,19 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 
 		f->program = program;
 		args->surface_count = program->resource_count;
-		for (i = 0; i < DRM_ANE_H16_SURFACES; i++) {
-			args->surface_size[i] = i < program->resource_count ?
+		for (i = 0; i < ANE_H16_SURFACES_MAX; i++) {
+			u64 size = i < program->resource_count ?
 				program->resources[i].buffer.size : 0;
-			args->surface_direction[i] = i < program->resource_count ?
+			u32 direction = i < program->resource_count ?
 				hwx->surfaces[i].direction : 0;
+
+			if (i < DRM_ANE_H16_SURFACES) {
+				args->surface_size[i] = size;
+				args->surface_direction[i] = direction;
+			} else {
+				args->ext_surface_size[i - DRM_ANE_H16_SURFACES] = size;
+				args->ext_surface_direction[i - DRM_ANE_H16_SURFACES] = direction;
+			}
 		}
 	}
 	mutex_unlock(a->session->lock);
@@ -1849,7 +1880,7 @@ static const struct drm_driver ane_h16_drm_driver = {
 	.num_ioctls = ARRAY_SIZE(ane_h16_ioctls),
 	.fops = &ane_h16_fops,
 	.major = DRM_ANE_ABI_V3,
-	.minor = 2,
+	.minor = 3,
 	.name = "ane",
 	.desc = "Apple Neural Engine (H16 and later)",
 };

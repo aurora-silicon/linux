@@ -89,8 +89,8 @@ static const struct hwx_target *hwx_target(u32 subtype)
 		},
 		{
 			.subtype = ANE_HWX_SUBTYPE_H17,
-			.max_surfaces = ANE_H16_LEGACY_SURFACES,
-			.max_outputs = ANE_H16_LEGACY_OUTPUTS,
+			.max_surfaces = ANE_H16_SURFACES_MAX,
+			.max_outputs = ANE_H16_SURFACES_MAX - 1,
 			.linear = 0x8a0,
 			.mixed = 0x8c0,
 			.header_words = 9,
