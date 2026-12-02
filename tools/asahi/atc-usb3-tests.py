@@ -100,7 +100,7 @@ struct apple_atcphy {
     enum atcphy_pipehandler_state pipe_state;
     enum atcphy_mode typec_mode;
     bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, usb_off_pending;
-    bool host_active, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables;
+    bool host_active, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables, cio_only, usb3_tunables;
     /* T8132 ownership is tested without entering its lane-setup backend. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
     /* Device role on a PHY without SuperSpeed device mode (hw->no_ss_device). */
@@ -716,9 +716,12 @@ int main(void) {
 def generation_scope(source, root):
     """Resolve real DT fallback compatibles through the driver's actual match table."""
     tables = {}
-    for name in ("t8103", "t8122", "t8140", "t8142"):
-        text = block(source, "static const struct atcphy_hw atcphy_hw_" + name + " =")
-        tables["atcphy_hw_" + name] = re.search(r"\.gen\s*=\s*(ATCPHY_GENERATION_\w+)", text).group(1)
+    for m in re.finditer(r"static const struct atcphy_hw (atcphy_hw_[a-zA-Z0-9_]+)\s*=", source):
+        sym = m.group(1)
+        text = block(source, "static const struct atcphy_hw " + sym + " =")
+        gen = re.search(r"\.gen\s*=\s*(ATCPHY_GENERATION_\w+)", text)
+        if gen:
+            tables[sym] = gen.group(1)
     matches = dict(re.findall(r'\.compatible\s*=\s*"([^"]+)"\s*,\s*\.data\s*=\s*&([a-zA-Z0-9_]+)', source))
     scope = []
     for family, filename, expected in (
