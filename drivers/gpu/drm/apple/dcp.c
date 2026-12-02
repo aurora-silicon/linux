@@ -10347,6 +10347,29 @@ static const struct dcp_s2r_layout dcp_s2r_t6030 = {
 	.pmc_dcp = false,
 };
 
+/*
+ * T8122's internal and external display power words from the ADT/PMGR
+ * (DISP_CPU/FE/SYS with its flip-flop and SRAM retention words, and
+ * DISPEXT_CPU/FE/SYS with its DART streams). No pmc-dcp word.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t8122 = {
+	.disp_cpu = 0x10000,
+	.disp_fe = 0x208,
+	.disp_sys = 0x1d8,
+	.ret_ff = 0xcac,
+	.ret_mem = 0xcd0,
+	.pmc_dcp = false,
+};
+
+static const struct dcp_s2r_layout dcp_s2r_t8122_ext = {
+	.disp_cpu = 0x488,
+	.disp_fe = 0x480,
+	.disp_sys = 0x410,
+	.dcp_streams = BIT(5),
+	.disp_streams = BIT(0) | BIT(4),
+	.pmc_dcp = false,
+};
+
 /* TEST: J813 external processors, ADT DISPEXT0/1 power words. */
 static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 	{ .disp_cpu = 0x428, .disp_fe = 0x418, .disp_sys = 0x308,
@@ -12998,6 +13021,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	.iboot_handoff = "apple,t8122-handoff",
 	.num_dptx_ports = 2,
+	.afk_name_fallback = true,
+	/* Firmware 27.2's sleep: only with the DT's sleep arguments and display power words */
+	.v27_early_stop = true,
+	.s2r_layout = &dcp_s2r_t8122,
 };
 
 /* The internal panel only, through the 14.x IOMFB, as on T6030. */
@@ -13015,6 +13042,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.fw_14_7_endpoints = true,
+	.s2r_ext = true,
+	.s2r_no_secure_port = true,
+	.s2r_disp_dart_with_dcp = true,
+	.s2r_layout = &dcp_s2r_t8122_ext,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
