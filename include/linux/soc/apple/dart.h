@@ -315,4 +315,10 @@ void apple_dart_make_available(struct device_node *np);
 static inline void apple_dart_make_available(struct device_node *np) { }
 #endif
 
+#if IS_REACHABLE(CONFIG_APPLE_DART)
+int apple_dart_set_pmp_sleep(struct device_node *np);
+#else
+static inline int apple_dart_set_pmp_sleep(struct device_node *np) { return -EOPNOTSUPP; }
+#endif
+
 #endif
