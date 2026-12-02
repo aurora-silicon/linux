@@ -1013,6 +1013,11 @@ struct apple_dcp {
 	struct dcp_color_request color_req;
 	struct dcp_color_mode active_color;
 	bool pq_requested;
+	/*
+	 * The HDMI link runs a mode this driver set, and was not set up again
+	 * since (DCP power-off, converter HPD low): see dcp_hdmi_pq_from_sdr().
+	 */
+	bool hdmi_link_settled;
 	bool output_pq;
 	bool output_hdr;
 	bool output_edr;
@@ -1655,6 +1660,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
+bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 #endif
 
 int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev);
