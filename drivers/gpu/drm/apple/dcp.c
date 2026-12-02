@@ -13517,7 +13517,7 @@ static int dcp_t6041_internal_start_locked(struct apple_dcp *host)
 
 static bool dcp_t6041_internal_capable(struct apple_dcp *dcp)
 {
-	return dcp && dcp->sleep_host_stop && !dcp->t6041_power.t6040 &&
+	return dcp && dcp->sleep_host_stop &&
 	       !dcp_s2r_capable(dcp) && dcp == READ_ONCE(dcp_t6041_host) &&
 	       dcp->t6041_power.main_chain &&
 	       (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
