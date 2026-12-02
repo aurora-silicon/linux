@@ -480,6 +480,42 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	return 0;
 }
 
+static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+{
+	struct isp_permodule_lsc *lsc = &isp->lsc;
+	u8 num_x, num_y, bit_depth;
+	u16 data_size;
+	int err;
+
+	lsc->valid = false;
+	devm_kfree(isp->dev, lsc->data);
+	lsc->data = NULL;
+
+	err = isp_cmd_ch_sensor_lsc_info_get(isp, ch, &num_x, &num_y,
+					     &data_size, &bit_depth);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: no per-module LSC info (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	lsc->num_x = num_x;
+	lsc->num_y = num_y;
+	lsc->data_size = data_size;
+	lsc->bit_depth = bit_depth;
+
+	err = isp_cmd_ch_sensor_lsc_grid_get(isp, ch, lsc);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: per-module LSC grid unavailable (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	dev_info(isp->dev, "ch %u: per-module LSC %ux%u (%u-bit)\n",
+		 ch, lsc->num_x, lsc->num_y, lsc->bit_depth);
+	return 0;
+}
+
 static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -537,6 +573,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		err = isp_ch_cache_sensor_configs(isp, ch, args->num_presets);
 	if (!err)
 		err = isp_add_call_sizes(isp);
+	if (!err)
+		err = isp_ch_cache_permodule_lsc(isp, ch);
 
 exit:
 	kfree(args);
@@ -887,6 +925,7 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	memcpy(isp->data_surf->virt, fw->data, len);
 	memset(isp->data_surf->virt + len, 0, setfile->size - len);
 	release_firmware(fw);
+
 	/* Seen on T6040 only; T8140 runs its setfiles as they are. */
 	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);
