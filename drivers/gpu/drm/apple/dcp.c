@@ -5495,6 +5495,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
 		break;
 	}
+	WRITE_ONCE(dcp->hdmi_link_settled, false);
 	/* The link set up again starts without HDR10 metadata. */
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
 		dcp->active_color.score = -1;

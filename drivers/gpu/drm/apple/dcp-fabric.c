@@ -5498,6 +5498,9 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
 
+	/* The converter starts its HDMI link again after HPD comes back. */
+	if (!high)
+		WRITE_ONCE(dcp->hdmi_link_settled, false);
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else
