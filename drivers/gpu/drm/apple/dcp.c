@@ -12875,8 +12875,17 @@ static int dcp_platform_freeze(struct device *dev)
 		return -EBUSY;
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
 		return 0;
-	if (dcp->external)
-		return dcp_platform_suspend(dev);
+	if (dcp->external) {
+		int ret = dcp_platform_suspend(dev);
+
+		/*
+		 * The boot loader relocks these DARTs for the restore boot.
+		 * Mark them so .restore defers reimport until this DCP's
+		 * power-up (dcp_hib_darts() / apple_dart_display_restore()).
+		 */
+		dcp_hib_darts(dcp, true);
+		return ret;
+	}
 	/* PM_HIBERNATION_PREPARE flushed it; a restart still running is refused. */
 	if (dcp_hib_busy(dcp))
 		return -EBUSY;
@@ -14128,6 +14137,10 @@ static int dcp_t6041_start_one(struct device *dev, void *data)
 		dev_warn(dev, "display child domains not on after the sleep: %#x\n", to);
 
 	dcp_s2r_find_darts(dcp);
+	if (dcp->s2r_disp_dart)
+		apple_dart_display_restore(dcp->s2r_disp_dart);
+	if (dcp->s2r_dcp_dart)
+		apple_dart_display_restore(dcp->s2r_dcp_dart);
 	ret = 0;
 	if (dcp->s2r_disp_dart) {
 		apple_dart_display_keep(dcp->s2r_disp_dart, DCP_S2R_DISP_STREAMS, false);

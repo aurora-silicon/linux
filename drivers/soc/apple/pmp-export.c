@@ -6,7 +6,10 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/pmp.h>
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmp-report.h>
@@ -35,15 +38,55 @@ static bool pmp_asleep;
  * aborted hibernation, where the firmware never stopped: restore() reads the
  * ASC CPU run bit and leaves a running firmware alone.
  */
+static struct device *pmp_dart(struct device *pmp)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+
+	if (!pmp || !pmp->of_node)
+		return NULL;
+	np = of_parse_phandle(pmp->of_node, "iommus", 0);
+	if (!np)
+		return NULL;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	return pdev ? &pdev->dev : NULL;
+}
+
 static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 			       void *unused)
 {
+	if (action == PM_HIBERNATION_PREPARE) {
+		/* The boot loader relocks this DART; reimport at POST_HIBERNATION. */
+		scoped_guard(mutex, &pmp_lock) {
+			if (pmp_device) {
+				struct device *dart = pmp_dart(pmp_device);
+
+				if (dart) {
+					apple_dart_display_unpowered(dart);
+					put_device(dart);
+				}
+			}
+		}
+		return NOTIFY_DONE;
+	}
 	if (action != PM_POST_HIBERNATION && action != PM_POST_RESTORE)
 		return NOTIFY_DONE;
 	/* Serialize against unregister in Drop, as the power-command path does. */
 	guard(mutex)(&pmp_lock);
-	if (pmp_data)
+	if (pmp_data) {
+		struct device *dart = pmp_dart(pmp_device);
+
+		if (dart) {
+			int ret = apple_dart_display_restore(dart);
+
+			if (ret && pmp_device)
+				dev_warn(pmp_device,
+					 "hibernation: DART restore failed: %d\n", ret);
+			put_device(dart);
+		}
 		apple_pmp_restore(pmp_data);
+	}
 	return NOTIFY_DONE;
 }
 
