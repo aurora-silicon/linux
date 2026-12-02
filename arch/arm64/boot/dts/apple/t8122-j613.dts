@@ -135,6 +135,9 @@
 };
 
 &mesa {
+	/* ADT spi2/mesa: data ready on AP GPIO 199 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <199 IRQ_TYPE_EDGE_RISING>;
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j613.bin";
 };
@@ -142,4 +145,17 @@
 /* The J613 MTP firmware cannot be restarted once quiesced: hand it over running. */
 &mtp {
 	apple,rtkit-keep-running;
+};
+
+/* SWDF/SWUF can stay busy without end on these controllers. */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+&hpm5 {
+	apple,no-data-role-swap;
 };

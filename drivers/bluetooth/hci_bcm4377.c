@@ -517,6 +517,9 @@ struct bcm4377_data;
  *                               reserved bits of Primary/Secondary_PHY inside
  *                               LE Extended Advertising Report events which
  *                               have to be ignored
+ * broken_codecs_v2_layout: Set to true if HCI_OP_READ_LOCAL_CODECS_V2 replies
+ *                          send separate ID and transport arrays instead of
+ *                          interleaved (id, transport) records
  * send_calibration: Optional callback to send calibration data
  * send_ptb: Callback to send "PTB" regulatory/calibration data
  */
@@ -538,6 +541,7 @@ struct bcm4377_hw {
 	unsigned long broken_mws_transport_config : 1;
 	unsigned long broken_le_coded : 1;
 	unsigned long broken_le_ext_adv_report_phy : 1;
+	unsigned long broken_codecs_v2_layout : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -605,6 +609,8 @@ struct bcm4377_data {
 	const char *board_type;
 
 	bool needs_reset;
+	/* Fresh from a power loss: in reset already, the next reset skips the FLR */
+	bool power_lost;
 	/* Set while bcm4377_pci_reset() resets the function itself. */
 	bool own_reset;
 	bool cal_needed;
@@ -622,6 +628,8 @@ struct bcm4377_data {
 	bool resume_guarded;
 	bool resume_recovering;
 	struct work_struct resume_work;
+	/* Boots the firmware again after a sleep that took the function's power */
+	struct work_struct power_lost_work;
 	bdaddr_t bdaddr;
 
 	wait_queue_head_t event;
@@ -658,6 +666,66 @@ struct bcm4377_data {
 	struct bcm4377_transfer_ring acl_h2d_ring;
 	struct bcm4377_transfer_ring acl_d2h_ring;
 };
+
+/*
+ * BCM4388 firmware encodes HCI_OP_READ_LOCAL_CODECS_V2 return parameters as
+ * separate ID and transport arrays instead of the Bluetooth Core Spec
+ * interleaved (id, transport) pairs and (cid, vid, transport) tuples.
+ * Re-interleave the reply in place before handing it to hci_recv_frame().
+ */
+static void bcm4377_fixup_codecs_v2(struct sk_buff *skb)
+{
+	const struct hci_event_hdr *hdr;
+	const struct hci_ev_cmd_complete *cc;
+	u8 *rp, *std_ids, *std_trs, *vnd_ids, *vnd_trs;
+	u8 num_std, num_vnd;
+	size_t rp_len, std_len, vnd_len, i;
+	u8 tmp[U8_MAX];
+
+	if (skb->len < sizeof(*hdr) + sizeof(*cc) + 3)
+		return;
+
+	hdr = hci_event_hdr(skb);
+	if (hdr->evt != HCI_EV_CMD_COMPLETE)
+		return;
+	if (hdr->plen < sizeof(*cc) + 3 || skb->len < sizeof(*hdr) + hdr->plen)
+		return;
+
+	cc = (const struct hci_ev_cmd_complete *)(skb->data + sizeof(*hdr));
+	if (le16_to_cpu(cc->opcode) != HCI_OP_READ_LOCAL_CODECS_V2)
+		return;
+
+	rp = skb->data + sizeof(*hdr) + sizeof(*cc);
+	rp_len = hdr->plen - sizeof(*cc);
+	if (rp[0] != 0)
+		return;
+
+	num_std = rp[1];
+	std_len = (size_t)num_std * sizeof(struct hci_std_codec_v2);
+	if (rp_len < 3 + std_len)
+		return;
+
+	num_vnd = rp[2 + std_len];
+	vnd_len = (size_t)num_vnd * sizeof(struct hci_vnd_codec_v2);
+	if (rp_len < 3 + std_len + vnd_len)
+		return;
+
+	std_ids = rp + 2;
+	std_trs = std_ids + num_std;
+	for (i = 0; i < num_std; i++) {
+		tmp[2 * i] = std_ids[i];
+		tmp[2 * i + 1] = std_trs[i];
+	}
+	memcpy(std_ids, tmp, std_len);
+
+	vnd_ids = rp + 3 + std_len;
+	vnd_trs = vnd_ids + (size_t)num_vnd * 4;
+	for (i = 0; i < num_vnd; i++) {
+		memcpy(tmp + 5 * i, vnd_ids + 4 * i, 4);
+		tmp[5 * i + 4] = vnd_trs[i];
+	}
+	memcpy(vnd_ids, tmp, vnd_len);
+}
 
 static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
 				  u16 val)
@@ -757,6 +825,9 @@ static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 
 	memcpy(skb_put(skb, len), payload, len);
 	hci_skb_pkt_type(skb) = type;
+	if (type == HCI_EVENT_PKT && bcm4377->hw &&
+	    bcm4377->hw->broken_codecs_v2_layout)
+		bcm4377_fixup_codecs_v2(skb);
 	hci_recv_frame(bcm4377->hdev, skb);
 
 out:
@@ -1449,16 +1520,27 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	if (bcm4377->hw->disable_aspm)
 		bcm4377_disable_aspm(bcm4377);
 
-	WRITE_ONCE(bcm4377->own_reset, true);
-	ret = pci_reset_function(bcm4377->pdev);
-	WRITE_ONCE(bcm4377->own_reset, false);
-	if (ret) {
-		dev_err(&bcm4377->pdev->dev,
-			"function level reset failed: %d\n", ret);
-		goto out_irq;
-	}
+	/*
+	 * A function that lost its power came back from PERST#, with its port's settle
+	 * time behind it: the FLR, and the wait for the chip after it, add nothing.
+	 * If the chip kept its firmware across sleep (bootstage != 0), still run FLR
+	 * so bcm4377_boot() starts cleanly from bootstage 0.
+	 */
+	if (!bcm4377->power_lost ||
+	    ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		     BCM4377_BAR2_BOOTSTAGE) != 0) {
+		WRITE_ONCE(bcm4377->own_reset, true);
+		ret = pci_reset_function(bcm4377->pdev);
+		WRITE_ONCE(bcm4377->own_reset, false);
+		if (ret) {
+			dev_err(&bcm4377->pdev->dev,
+				"function level reset failed: %d\n", ret);
+			goto out_irq;
+		}
 
-	msleep(100);
+		msleep(100);
+	}
+	bcm4377->power_lost = false;
 
 	pci_set_master(bcm4377->pdev);
 
@@ -1713,6 +1795,7 @@ static void bcm4377_resume_recovery_work(struct work_struct *work)
 }
 
 static void bcm4377_hci_reset(struct hci_dev *hdev);
+static void bcm4377_power_lost_work(struct work_struct *work);
 
 static void bcm4377_hci_timeout(struct hci_dev *hdev)
 {
@@ -1799,6 +1882,7 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 static int bcm4377_hci_close(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+	bool reset_requested = bcm4377->needs_reset;
 
 	bcm4377_resume_recovery_invalidate(bcm4377);
 	dev_dbg(&bcm4377->pdev->dev, "destroying rings in hci_close\n");
@@ -1837,8 +1921,12 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 	}
 
 	if (bcm4377->needs_reset) {
-		dev_warn(&bcm4377->pdev->dev,
-			 "transport needs hardware reset on next open\n");
+		if (reset_requested)
+			dev_dbg(&bcm4377->pdev->dev,
+				"transport reset on next open, as requested\n");
+		else
+			dev_warn(&bcm4377->pdev->dev,
+				 "transport needs hardware reset on next open\n");
 		bcm4377->acl_d2h_ring.enabled = false;
 		bcm4377->acl_h2d_ring.enabled = false;
 		bcm4377->sco_d2h_ring.enabled = false;
@@ -2742,6 +2830,36 @@ static int bcm4377_probe_dmi(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
+static void bcm4377_release_cal_fw(void *fw)
+{
+	release_firmware(fw);
+}
+
+/*
+ * The M3 and M4 Macs' ADT carries no Taurus calibration: the installer copies
+ * the machine's factory Bluetooth calibration into the vendor firmware. Load
+ * it from there when the loader put none in the device tree.
+ */
+static const void *bcm4377_request_cal_fw(struct bcm4377_data *bcm4377,
+					  const char *name, int *size)
+{
+	struct device *dev = &bcm4377->pdev->dev;
+	const struct firmware *fw;
+
+	if (firmware_request_nowarn(&fw, name, dev))
+		return NULL;
+	if (!fw->size || fw->size > INT_MAX) {
+		release_firmware(fw);
+		return NULL;
+	}
+	if (devm_add_action_or_reset(dev, bcm4377_release_cal_fw, (void *)fw))
+		return NULL;
+
+	*size = fw->size;
+	dev_info(dev, "using %s (%zu bytes)\n", name, fw->size);
+	return fw->data;
+}
+
 static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 {
 	struct device_node *np = bcm4377->pdev->dev.of_node;
@@ -2760,6 +2878,11 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 	bcm4377->taurus_beamforming_cal_blob =
 		of_get_property(np, "brcm,taurus-bf-cal-blob",
 				&bcm4377->taurus_beamforming_cal_size);
+	if (!bcm4377->taurus_beamforming_cal_blob)
+		bcm4377->taurus_beamforming_cal_blob =
+			bcm4377_request_cal_fw(bcm4377,
+					       "apple/bluetooth-taurus-calibration-bf.bin",
+					       &bcm4377->taurus_beamforming_cal_size);
 	if (!bcm4377->taurus_beamforming_cal_blob) {
 		dev_err(&bcm4377->pdev->dev,
 			"no brcm,taurus-bf-cal-blob property\n");
@@ -2928,6 +3051,7 @@ static void bcm4377_hci_unregister_dev(void *data)
 	struct hci_dev *hdev = data;
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
+	cancel_work_sync(&bcm4377->power_lost_work);
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
@@ -3022,6 +3146,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_setup_retry_work);
 	spin_lock_init(&bcm4377->resume_lock);
 	INIT_WORK(&bcm4377->resume_work, bcm4377_resume_recovery_work);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
 
 	ret = bcm4377_prepare_rings(bcm4377);
 	if (ret)
@@ -3151,8 +3276,9 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "RTI handshake failed\n");
 
+	/* Returns the new index on success: hci1 when an earlier hci0 is still held. */
 	ret = hci_register_dev(hdev);
-	if (ret)
+	if (ret < 0)
 		return ret;
 	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
 					hdev);
@@ -3169,6 +3295,33 @@ static void bcm4377_sleep_finish(struct device *dev)
 
 static int bcm4377_resume(struct device *dev);
 
+/*
+ * After a sleep that took the function's power. The transport is marked for a reset, so
+ * the close touches neither the rings nor the firmware, and the open boots the firmware
+ * and sends the calibration again. Only then does the HCI core resume, with commands the
+ * controller can answer. A controller that was off boots on its next open.
+ */
+static void bcm4377_power_lost_work(struct work_struct *work)
+{
+	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
+						 power_lost_work);
+	struct hci_dev *hdev = bcm4377->hdev;
+	int ret = 0;
+
+	hci_req_sync_lock(hdev);
+	if (test_bit(HCI_UP, &hdev->flags))
+		ret = hci_reset_dev_sync(hdev);
+	hci_req_sync_unlock(hdev);
+	if (ret) {
+		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
+		return;
+	}
+	bt_dev_info(hdev, "firmware booted again after the sleep");
+	ret = hci_resume_dev(hdev);
+	if (ret)
+		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+}
+
 static int bcm4377_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -3181,6 +3334,8 @@ static int bcm4377_suspend(struct device *dev)
 	if (apple_radio_sleep_owned(dev) && device_may_wakeup(dev))
 		return -EBUSY;
 
+	/* A firmware boot after the last sleep finishes before this one. */
+	flush_work(&bcm4377->power_lost_work);
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
@@ -3254,19 +3409,20 @@ static int bcm4377_resume(struct device *dev)
 
 	/*
 	 * A real sleep took the function's power: the firmware is gone, and every resume command
-	 * would only time out (two times 2 s inside the system resume, then the rebind anyway).
-	 * Restore the private BAR0 windows and mark needs_reset before queueing the rebind so
-	 * neither hci_close() during device_reprobe() nor a stray frame can write BAR0 through
-	 * unconfigured reset windows. Skip the resume commands and rebind from the work queue;
-	 * probe boots the firmware from scratch.
+	 * would only time out (two times 2 s inside the system resume). Restore the private BAR0
+	 * windows and mark needs_reset so that neither the close before the firmware boots again
+	 * nor a stray frame can write BAR0 through unconfigured reset windows. Skip the resume
+	 * commands here: bcm4377_power_lost_work() boots the firmware and then resumes the HCI
+	 * core, outside the system resume.
 	 */
 	if (pm_resume_via_firmware() && !bcm4377->dma_window_base) {
 		bcm4377->quiesced = false;
 		bcm4377->resume_powered = false;
 		bcm4377->needs_reset = true;
+		bcm4377->power_lost = true;
 		bcm4377_init_cfg(bcm4377);
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-		bcm4377_queue_rebind(bcm4377, "power lost in the sleep");
+		queue_work(system_freezable_wq, &bcm4377->power_lost_work);
 		return 0;
 	}
 
@@ -3409,6 +3565,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_mws_transport_config = true,
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
+		.broken_codecs_v2_layout = true,
 		.send_calibration = bcm4388_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
@@ -3473,6 +3630,7 @@ MODULE_FIRMWARE("brcm/brcmbt4387*.bin");
 MODULE_FIRMWARE("brcm/brcmbt4387*.ptb");
 MODULE_FIRMWARE("brcm/brcmbt4388*.bin");
 MODULE_FIRMWARE("brcm/brcmbt4388*.ptb");
+MODULE_FIRMWARE("apple/bluetooth-taurus-calibration-bf.bin");
 
 #if IS_ENABLED(CONFIG_BT_HCIBCM4377_KUNIT_TEST)
 #include "hci_bcm4377_test.c"
