@@ -69,6 +69,14 @@ struct iomfb_scanout_h17p {
 	struct drm_framebuffer *fb[SWAP_SURFACES];
 	/* On iomfb.dropped while the firmware may still read a dropped present. */
 	struct list_head link;
+	/*
+	 * On iomfb.dropped: per slot, the stopped peer engines that may still
+	 * read its framebuffer, as BIT() of their DCP index
+	 * (iomfb_peer_stopped_h17p()), and the slots kept only for them, which
+	 * the owner's own completions are done with.
+	 */
+	u8 peer_held[SWAP_SURFACES];
+	u32 peer_only;
 };
 
 /*
@@ -1856,6 +1864,18 @@ struct apple_dcp {
 		u32 sent_swap_id;
 		u32 sent_slots;
 		/*
+		 * The peer engine of a firmware 27 pair that present was sent to
+		 * as well, as BIT() of its DCP index; 0 for the owner alone
+		 */
+		u8 sent_peer;
+		/*
+		 * Every peer engine sent a paired present since the last pair
+		 * stop, as BIT() of its DCP index (all bits for an index that
+		 * does not fit). A peer can be forgotten without a stop (a
+		 * crash), and the stop holds for all of them.
+		 */
+		u8 sent_peers;
+		/*
 		 * The copy the H17G flush, which sends its present at once, makes of
 		 * its commit (iomfb_flush()). The commits on the CRTC flush one after
 		 * the other, and the flush is done with it when it returns.
@@ -2075,7 +2095,11 @@ void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
 bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
 void iomfb_present_sent_h17p(struct apple_dcp *dcp,
-			     const struct dcp_swap_submit_req_h17p *request);
+			     const struct dcp_swap_submit_req_h17p *request,
+			     const struct apple_dcp *peer);
+void iomfb_peer_stopped_h17p(struct apple_dcp *dcp,
+			     const struct apple_dcp *peer,
+			     struct iomfb_scanout_h17p **spare);
 bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment);

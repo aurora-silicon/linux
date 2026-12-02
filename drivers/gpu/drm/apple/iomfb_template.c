@@ -484,7 +484,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				cb(dcp, NULL, cookie);
 			return;
 		}
-		iomfb_present_sent_h17p(dcp, request);
+		iomfb_present_sent_h17p(dcp, request, NULL);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp->v27_a407) {
 			/* The statements below on the A407 record. */

@@ -73,7 +73,7 @@ static void dcp_peer_started_on_owner(struct apple_dcp *owner, void *data, void 
 		dcp_peer_swap_error(owner, "surface preparation", -EINVAL);
 		return;
 	}
-	iomfb_present_sent_h17p(owner, &owner->swap.h17p);
+	iomfb_present_sent_h17p(owner, &owner->swap.h17p, peer);
 	if (owner->v27_a407) {
 		/* The statements below on the A407 records, for both engines. */
 		iomfb_serialize_present_v27_a407(&owner->present_v27_a407, &owner->swap.h17p);

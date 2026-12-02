@@ -7094,6 +7094,7 @@ static void iomfb_null_surface_h17p(struct dcp_swap_submit_req_h17p *request,
 /*
  * Whether a dropped present may have left a surface in @slot that the
  * retained scanout does not hold: the firmware may have taken that present.
+ * A framebuffer kept only for a stopped peer engine does not count.
  */
 static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
 {
@@ -7102,7 +7103,7 @@ static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
-		if (dropped->fb[slot] &&
+		if (dropped->fb[slot] && !(dropped->peer_only & BIT(slot)) &&
 		    (!scanout || dropped->fb[slot] != scanout->fb[slot]))
 			return true;
 	return false;
@@ -7149,7 +7150,8 @@ static void iomfb_dropped_warn_h17p(struct apple_dcp *dcp)
  * alike, and that one stays until it does. The others fill free slots of
  * dropped scanouts, so the list holds each framebuffer kept in a slot once:
  * few with a swapchain, but with no hard bound (iomfb_dropped_warn_h17p()).
- * Native26 keeps its scanouts as they are.
+ * One kept only for a stopped peer engine counts as dropped again unless
+ * the retained scanout holds it. Native26 keeps its scanouts as they are.
  *
  * Returns false when nothing was left to keep: @scanout is not on the list,
  * and its owner frees it.
@@ -7160,7 +7162,7 @@ static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp,
 	struct iomfb_scanout_h17p *retained = dcp->iomfb.scanout;
 	struct iomfb_scanout_h17p *dropped, *into;
 	struct drm_framebuffer *fb;
-	bool held, keep = false;
+	bool held, in_retained, keep = false;
 	unsigned int i;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
@@ -7172,13 +7174,17 @@ static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp,
 		fb = scanout->fb[i];
 		if (!fb)
 			continue;
-		held = retained && retained->fb[i] == fb;
+		in_retained = retained && retained->fb[i] == fb;
+		held = in_retained;
 		into = NULL;
 		list_for_each_entry(dropped, &dcp->iomfb.dropped, link) {
-			if (dropped->fb[i] == fb)
+			if (dropped->fb[i] == fb) {
+				if (!in_retained)
+					dropped->peer_only &= ~BIT(i);
 				held = true;
-			else if (!dropped->fb[i] && !into)
+			} else if (!dropped->fb[i] && !into) {
 				into = dropped;
+			}
 		}
 		if (held) {
 			drm_framebuffer_put(fb);
@@ -7194,6 +7200,90 @@ static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp,
 		list_add_tail(&scanout->link, &dcp->iomfb.dropped);
 	iomfb_dropped_warn_h17p(dcp);
 	return keep;
+}
+
+/* @peer as a bit of iomfb_scanout_h17p.peer_held, 0 for none. */
+static u8 iomfb_peer_bit_h17p(const struct apple_dcp *peer)
+{
+	if (!peer || WARN_ON_ONCE(peer->index >= BITS_PER_TYPE(u8)))
+		return 0;
+	return BIT(peer->index);
+}
+
+/*
+ * A firmware 27 pair with engine @peer stopped (dcp_peer_probe_quiesce())
+ * after it was sent a paired present. Nothing proves that @peer, or any
+ * other engine sent a paired present since the last stop
+ * (iomfb.sent_peers, for a peer forgotten after a crash), stopped reading
+ * the surfaces it was sent: keep for each of them every framebuffer on
+ * iomfb.dropped that the owner may still read too, and take another
+ * reference to each one of the retained scanout. One kept only for
+ * earlier stopped peers keeps its set: this pair did not send it, unless
+ * the retained scanout holds it. Completions on the owner alone, or of a
+ * pair with another engine, release none of them for those engines
+ * (iomfb_settle_dropped_h17p()): only a displayed present of a later pair
+ * with the same engine that sends the slot does, else they stay pinned
+ * with the list. A framebuffer already kept in a slot is kept once, for
+ * each peer that may read it. A completion of a present sent before the
+ * stop releases nothing.
+ *
+ * @spare: a record allocated before the engines stopped, for the retained
+ * framebuffers that no dropped scanout has room for. Set to NULL when it
+ * is taken; the caller frees it otherwise.
+ */
+void iomfb_peer_stopped_h17p(struct apple_dcp *dcp,
+			     const struct apple_dcp *peer,
+			     struct iomfb_scanout_h17p **spare)
+{
+	struct iomfb_scanout_h17p *retained = dcp->iomfb.scanout;
+	struct iomfb_scanout_h17p *dropped, *into, *kept;
+	struct drm_framebuffer *fb;
+	unsigned int i;
+	u8 bit;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	/*
+	 * A paired send with an unrepresentable peer index records all bits.
+	 * A stop uses all bits when its combined mask is empty.
+	 */
+	bit = (dcp->iomfb.sent_peers | iomfb_peer_bit_h17p(peer)) ?: U8_MAX;
+	dcp->iomfb.sent_peer = 0;
+	dcp->iomfb.sent_peers = 0;
+	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
+		for (i = 0; i < SWAP_SURFACES; i++)
+			if (dropped->fb[i] && !(dropped->peer_only & BIT(i)))
+				dropped->peer_held[i] |= bit;
+	if (!retained)
+		return;
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		fb = retained->fb[i];
+		if (!fb)
+			continue;
+		kept = NULL;
+		into = NULL;
+		list_for_each_entry(dropped, &dcp->iomfb.dropped, link) {
+			if (dropped->fb[i] == fb)
+				kept = dropped;
+			else if (!dropped->fb[i] && !into)
+				into = dropped;
+		}
+		if (kept) {
+			kept->peer_held[i] |= bit;
+			continue;
+		}
+		if (!into) {
+			if (WARN_ON_ONCE(!*spare))
+				return;
+			into = *spare;
+			*spare = NULL;
+			INIT_LIST_HEAD(&into->link);
+			list_add_tail(&into->link, &dcp->iomfb.dropped);
+		}
+		drm_framebuffer_get(fb);
+		into->fb[i] = fb;
+		into->peer_held[i] |= bit;
+		into->peer_only |= BIT(i);
+	}
 }
 
 /*
@@ -7400,14 +7490,19 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 /*
  * Keep the slots a present sends with its swap ID: its completion settles
  * dropped scanouts by them (iomfb_present_slots_h17p()), and must not take
- * them from the swap record, which the next operation rewrites.
+ * them from the swap record, which the next operation rewrites. @peer: the
+ * other engine of the firmware 27 pair it was sent to as well, or NULL.
  */
 void iomfb_present_sent_h17p(struct apple_dcp *dcp,
-			     const struct dcp_swap_submit_req_h17p *request)
+			     const struct dcp_swap_submit_req_h17p *request,
+			     const struct apple_dcp *peer)
 {
 	lockdep_assert_held(&dcp->iomfb.lock);
 	dcp->iomfb.sent_swap_id = request->swap.swap_id;
 	dcp->iomfb.sent_slots = request->swap.swap_enabled & GENMASK(SWAP_SURFACES - 1, 0);
+	dcp->iomfb.sent_peer = iomfb_peer_bit_h17p(peer);
+	if (peer)
+		dcp->iomfb.sent_peers |= dcp->iomfb.sent_peer ?: U8_MAX;
 }
 
 /*
@@ -7443,26 +7538,42 @@ static u32 iomfb_present_slots_h17p(struct apple_dcp *dcp, u32 swap_id)
  * still have left its surface in a slot that this one did not replace
  * (@slots): keep that framebuffer until a later completed present replaces
  * the slot, unless the scanout now retained holds it too.
+ *
+ * One kept for stopped peer engines stays until, for each of them, a
+ * displayed present of a pair with that engine formed again replaces its
+ * slot (@peer, the bit of the engine that displayed this one too, if any);
+ * before that, the owner's completions leave it kept only for the peers.
  */
-static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots)
+static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots,
+				      u8 peer)
 {
 	struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
 	struct iomfb_scanout_h17p *dropped, *next;
 	unsigned int i;
-	bool held;
+	bool held, settled;
 
 	list_for_each_entry_safe(dropped, next, &dcp->iomfb.dropped, link) {
 		held = false;
 		for (i = 0; i < SWAP_SURFACES; i++) {
 			if (!dropped->fb[i])
 				continue;
-			if (!(slots & BIT(i)) &&
-			    (!scanout || scanout->fb[i] != dropped->fb[i])) {
+			settled = (slots & BIT(i)) ||
+				  (scanout && scanout->fb[i] == dropped->fb[i]);
+			if (slots & BIT(i))
+				dropped->peer_held[i] &= ~peer;
+			if (dropped->peer_held[i]) {
+				if (settled)
+					dropped->peer_only |= BIT(i);
+				held = true;
+				continue;
+			}
+			if (!settled) {
 				held = true;
 				continue;
 			}
 			drm_framebuffer_put(dropped->fb[i]);
 			dropped->fb[i] = NULL;
+			dropped->peer_only &= ~BIT(i);
 		}
 		if (held)
 			continue;
@@ -7481,11 +7592,14 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 	u32 slots;
+	u8 peer;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (dcp_is_ext26(dcp))
 		shown = true;
 	slots = shown ? iomfb_present_slots_h17p(dcp, swap_id) : 0;
+	/* Displayed on both engines of a pair (dcp_peer_frame_complete_v27()) */
+	peer = dcp->iomfb.sent_swap_id == swap_id ? dcp->iomfb.sent_peer : 0;
 	if (transaction) {
 		transaction->completed = true;
 		if (transaction->backlight_reserved) {
@@ -7495,7 +7609,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 		if (transaction->brightness_only) {
 			if (shown)
 				iomfb_retire_indicator_h17p(dcp, dcp->iomfb.scanout);
-			iomfb_settle_dropped_h17p(dcp, slots);
+			iomfb_settle_dropped_h17p(dcp, slots, peer);
 			return false;
 		}
 	}
@@ -7503,7 +7617,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
 			       IOMFB_OPAQUE_X_NEEDED);
 	iomfb_scanout_complete_h17p(dcp, shown);
-	iomfb_settle_dropped_h17p(dcp, slots);
+	iomfb_settle_dropped_h17p(dcp, slots, peer);
 	return true;
 }
 
