@@ -126,12 +126,12 @@ fn render(out: &std::path::Path) {
     u.stencil.comp_stride = 2 << 14;
     u.bg.usc = 0x10000; u.eot.usc = 0x20000;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
         user_stamp: [f + 0x800620, f + 0x800630], fw_stamp: [f + 0x4000000, f + 0x4004000],
         uma_mgr: [f + 0x300000, f + 0x300000], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000,
         parameter_id: 3, generation: 254, activity: [f + 0x900004, f + 0xa00008],
-        counter: [4, 3], uma_submitted: 4, uuid: 0x123401, usc_base: 1 << 40,
+        counter: [4, 3], uma_submitted: 4, uuid: 0x123401, usc_base: 1 << 40, event: [0x70, 0x71],
         ..Default::default()
     };
     let p = encode::PassRefs {
@@ -306,6 +306,26 @@ fn compute_work(out: &std::path::Path) {
     bad_idx[fw::graph::manager::INDEX..fw::graph::manager::INDEX + 4]
         .copy_from_slice(&(r_sep.uma_slot + 1).to_le_bytes());
     assert!(encode::validate_compute_descriptor(&r_sep, &bad_idx, r_sep.submitted - 1).is_err());
+    let mut shared_desc = fw::buffer::compute_uma_manager_image(
+        r_sep.descriptor_fw, r_sep.uma_slot, r_sep.pool_state_gva, r_sep.page_list_gva,
+        r_sep.counter_fw, 8192, fw::graph::manager::UNK_1C_VALUE,
+    );
+    shared_desc[fw::graph::manager::COMPLETED..fw::graph::manager::COMPLETED + 8]
+        .copy_from_slice(&(r_sep.submitted - 1).to_le_bytes());
+    assert_eq!(
+        encode::validate_shared_compute_descriptor(&r_sep, &shared_desc, r_sep.submitted - 1),
+        Ok(r_sep.submitted),
+    );
+    assert!(
+        encode::validate_shared_compute_descriptor(&r_sep, &desc, r_sep.submitted - 1).is_err()
+    );
+    let mut bad_shared = shared_desc;
+    bad_shared[fw::graph::manager::INDEX..fw::graph::manager::INDEX + 4]
+        .copy_from_slice(&(r_sep.uma_slot + 1).to_le_bytes());
+    assert!(
+        encode::validate_shared_compute_descriptor(&r_sep, &bad_shared, r_sep.submitted - 1)
+            .is_err()
+    );
     for (name, (w, q)) in ["25g83", "26b123"].iter().zip(&images) {
         let mut all = w.to_vec(); all.extend(q);
         std::fs::write(out.join(format!("compute-{name}.bin")), all).unwrap();
@@ -391,13 +411,13 @@ fn g15s_26b123() {
     u.isp_merge_upper_x = 0x3b213cfb;
     u.isp_merge_upper_y = 0x3ba13cfb;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
         user_stamp: [f + 0x800620, f + 0x800630], fw_stamp: [f + 0x4000000, f + 0x4004000],
         uma_mgr: [f + 0x300000, f + 0x300000], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000,
         pb_init_blocks: 512, parameter_id: 6, generation: 254,
         activity: [f + 0x900004, f + 0xa00008], counter: [4, 3], uma_submitted: 4,
-        uuid: 0x123401, usc_base: 1 << 40, ..Default::default()
+        uuid: 0x123401, usc_base: 1 << 40, event: [0x70, 0x71], ..Default::default()
     };
     let p = encode::PassRefs {
         ta_work: f + 0xb00000, ta_work_gva: g + 0x7000000, fs_work: f + 0xc00000,
