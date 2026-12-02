@@ -275,6 +275,8 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		}
 	}
 
+	sleep_slp_ddr_bind(s);
+
 	{
 		int ret = apple_sleep_read_wake_sources(s);
 
@@ -1222,6 +1224,7 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.ops = &t8112_sleep_ops,
 	.untested = true,
 	.early_context = true,
+	.coproc_slp_ddr = true,
 	.early_cpu_wfi = true,
 	.boot_wfi_delay_ms = 2,
 	.no_pmu_notes = true,
