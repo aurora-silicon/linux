@@ -9428,6 +9428,15 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	void *group;
 	int ret;
 
+	/*
+	 * The restore kernel must not start DCP firmware before the image is
+	 * loaded: freezing a just-bound DCP around the jump leaves the
+	 * coprocessor running against overwritten Linux state.  Defer until
+	 * software_resume() has either jumped or given up.
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
+
 	if (hw->firmware_compat == DCP_FIRMWARE_IBOOT) {
 		/* The port controllers wait for the USB-C display switches. */
 		t8152_typec_register(dev);

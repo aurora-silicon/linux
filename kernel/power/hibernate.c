@@ -183,6 +183,46 @@ void hibernate_set_loading(bool loading)
 	WRITE_ONCE(hibernate_loading, loading);
 }
 
+/*
+ * Set while resume= (or a later /sys/power/resume write) has armed a
+ * resume-from-disk attempt that has not yet given up.  pm_hibernate_is_loading()
+ * is only true once an image has already been found, which is after a restore
+ * kernel may already have bound display firmware; this flag covers the earlier
+ * window so drivers can defer that bind.
+ */
+static bool hibernate_resume_pending;
+
+/**
+ * pm_hibernate_resume_pending - Whether a resume-from-disk attempt is outstanding.
+ *
+ * True from the resume= command-line parameter (or from a write to
+ * /sys/power/resume) until software_resume() has given up.  On a successful
+ * restore this kernel does not continue.  Drivers whose probe would start
+ * firmware or hardware that cannot safely be frozen around the restore jump
+ * should return -EPROBE_DEFER while this is true; software_resume() triggers
+ * deferred probing when it clears the flag after a failed attempt.  The flag
+ * stays set if the resume device is not ready at late_initcall time, so a
+ * later initramfs retry still sees it.
+ */
+bool pm_hibernate_resume_pending(void)
+{
+	return READ_ONCE(hibernate_resume_pending);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_resume_pending);
+
+static void hibernate_set_resume_pending(void)
+{
+	WRITE_ONCE(hibernate_resume_pending, true);
+}
+
+static void hibernate_clear_resume_pending(void)
+{
+	if (!READ_ONCE(hibernate_resume_pending))
+		return;
+	WRITE_ONCE(hibernate_resume_pending, false);
+	driver_deferred_probe_trigger();
+}
+
 #ifdef CONFIG_SUSPEND
 /**
  * pm_hibernation_mode_is_suspend - Check if hibernation has been set to suspend
@@ -1401,6 +1441,7 @@ static int software_resume(void)
  Unlock:
 	mutex_unlock(&system_transition_mutex);
 	pm_pr_dbg("Hibernation image not present or could not be loaded.\n");
+	hibernate_clear_resume_pending();
 	return error;
  Close_Finish:
 	swsusp_close();
@@ -1623,6 +1664,7 @@ static ssize_t resume_store(struct kobject *kobj, struct kobj_attribute *attr,
 	pm_pr_dbg("Configured hibernation resume from disk to %u\n",
 		  swsusp_resume_device);
 	noresume = 0;
+	hibernate_set_resume_pending();
 	software_resume();
 	return n;
 }
@@ -1724,6 +1766,7 @@ static int __init resume_setup(char *str)
 		return 1;
 
 	strscpy(resume_file, str);
+	hibernate_set_resume_pending();
 	return 1;
 }
 
@@ -1744,11 +1787,13 @@ static int __init hibernate_setup(char *str)
 {
 	if (!strncmp(str, "noresume", 8)) {
 		noresume = 1;
+		hibernate_clear_resume_pending();
 	} else if (!strncmp(str, "nocompress", 10)) {
 		nocompress = 1;
 	} else if (!strncmp(str, "no", 2)) {
 		noresume = 1;
 		nohibernate = 1;
+		hibernate_clear_resume_pending();
 	} else if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX)
 		   && !strncmp(str, "protect_image", 13)) {
 		enable_restore_image_protection();
@@ -1759,6 +1804,7 @@ static int __init hibernate_setup(char *str)
 static int __init noresume_setup(char *str)
 {
 	noresume = 1;
+	hibernate_clear_resume_pending();
 	return 1;
 }
 
@@ -1781,6 +1827,7 @@ static int __init nohibernate_setup(char *str)
 {
 	noresume = 1;
 	nohibernate = 1;
+	hibernate_clear_resume_pending();
 	return 1;
 }
 

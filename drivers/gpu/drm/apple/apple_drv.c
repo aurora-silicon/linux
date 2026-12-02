@@ -2803,6 +2803,14 @@ static int apple_platform_probe(struct platform_device *pdev)
 	struct component_match *match = NULL;
 	int num_dcp, ret;
 
+	/*
+	 * Do not bind the display subsystem in a restore kernel while a
+	 * resume-from-disk attempt is still outstanding.  See
+	 * pm_hibernate_resume_pending().
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
+
 	/* add DCP components, handle less than 1 as probe error */
 	num_dcp = add_dcp_components(mdev, &match);
 	if (num_dcp < 1)
