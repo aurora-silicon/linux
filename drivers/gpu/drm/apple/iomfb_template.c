@@ -484,6 +484,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				cb(dcp, NULL, cookie);
 			return;
 		}
+		iomfb_present_sent_h17p(dcp, request);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (dcp->v27_a407) {
 			/* The statements below on the A407 record. */
@@ -925,7 +926,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
-		retire = iomfb_present_complete_h17p(dcp, shown);
+		retire = iomfb_present_complete_h17p(dcp, id, shown);
 	}
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -3246,8 +3247,12 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	kref_get(&cookie->refcount);
 
 #if DCP_FW_H17(DCP_FW_VER)
-	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-	    !dcp_has_panel(dcp))
+	/*
+	 * With the other method profiles the IOMFB queue sends the swap start
+	 * after the presents in flight, whose completions read the swap record
+	 * they sent: dcp_swap_clear_started() prepares the clear when it runs.
+	 */
+	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
 		dcp_prepare_clear_swap(dcp, swap);
 #else
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)

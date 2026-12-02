@@ -7303,22 +7303,38 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 }
 
 /*
- * The slots in which the completed present replaced what the firmware showed:
- * those it sent, and those whose framebuffer it changed, which it sent too
- * (iomfb_scanout_prepare_h17p() changes only the slots of the commit's planes
- * and boot slot zero, and iomfb_flush() sends all of them). Native26 encodes
- * slot zero on every present, the retained one when it is not sent, and no
- * other slot (ext26_encode()).
+ * Keep the slots a present sends with its swap ID: its completion settles
+ * dropped scanouts by them (iomfb_present_slots_h17p()), and must not take
+ * them from the swap record, which the next operation rewrites.
  */
-static u32 iomfb_present_slots_h17p(struct apple_dcp *dcp)
+void iomfb_present_sent_h17p(struct apple_dcp *dcp,
+			     const struct dcp_swap_submit_req_h17p *request)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	dcp->iomfb.sent_swap_id = request->swap.swap_id;
+	dcp->iomfb.sent_slots = request->swap.swap_enabled & GENMASK(SWAP_SURFACES - 1, 0);
+}
+
+/*
+ * The slots in which the completed present @swap_id replaced what the firmware
+ * showed: those it sent, and those whose framebuffer it changed, which it sent
+ * too (iomfb_scanout_prepare_h17p() changes only the slots of the commit's
+ * planes and boot slot zero, and iomfb_flush() sends all of them). Without a
+ * record of what it sent, only the changed ones. Native26 encodes slot zero on
+ * every present, the retained one when it is not sent, and no other slot
+ * (ext26_encode()).
+ */
+static u32 iomfb_present_slots_h17p(struct apple_dcp *dcp, u32 swap_id)
 {
 	const struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
 	const struct iomfb_scanout_h17p *next = dcp->iomfb.next_scanout;
-	u32 slots = dcp->swap.h17p.swap.swap_enabled & GENMASK(SWAP_SURFACES - 1, 0);
+	u32 slots = 0;
 	unsigned int i;
 
 	if (dcp_is_ext26(dcp))
 		return GENMASK(SWAP_SURFACES - 1, 0);
+	if (dcp->iomfb.sent_swap_id == swap_id)
+		slots = dcp->iomfb.sent_slots;
 	if (!next || iomfb_present_brightness_only_h17p(dcp))
 		return slots;
 	for (i = 0; i < SWAP_SURFACES; i++)
@@ -7360,13 +7376,13 @@ static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots)
 	}
 }
 
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 	u32 slots;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
-	slots = iomfb_present_slots_h17p(dcp);
+	slots = iomfb_present_slots_h17p(dcp, swap_id);
 	if (transaction) {
 		transaction->completed = true;
 		if (transaction->backlight_reserved) {

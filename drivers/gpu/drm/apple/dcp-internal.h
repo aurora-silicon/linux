@@ -1848,6 +1848,9 @@ struct apple_dcp {
 		 * at most one per present retired in present_state_h17p.
 		 */
 		struct list_head dropped;
+		/* The swap ID and the slots of the last present sent (iomfb_present_sent_h17p()) */
+		u32 sent_swap_id;
+		u32 sent_slots;
 		/*
 		 * The copy the H17G flush, which sends its present at once, makes of
 		 * its commit (iomfb_flush()). The commits on the CRTC flush one after
@@ -2067,7 +2070,9 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
 bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown);
+void iomfb_present_sent_h17p(struct apple_dcp *dcp,
+			     const struct dcp_swap_submit_req_h17p *request);
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment);
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
