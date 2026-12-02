@@ -4,6 +4,9 @@ obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
 
+obj-$(CONFIG_APPLE_PANEL_NOTCH) += panel-notch.o
+obj-$(CONFIG_APPLE_PANEL_NOTCH_KUNIT_TEST) += panel-notch-test.o
+
 obj-$(CONFIG_APPLE_DBGVIEW) += apple-dbgview.o
 apple-dbgview-y = dbgview.o
 obj-$(CONFIG_APPLE_DBGVIEW_KUNIT_TEST) += dbgview-test.o

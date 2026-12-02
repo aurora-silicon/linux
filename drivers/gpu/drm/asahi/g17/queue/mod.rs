@@ -248,6 +248,7 @@ impl<B: Backend> Queue<B> {
         work: Option<Arc<ChunkWork>>,
         inputs: &[file::SyncItem],
         destinations: Destinations,
+        batch_renders: u16,
     ) -> Result {
         let engine = Engine::of(&command);
         let index = engine.index();
@@ -406,17 +407,17 @@ impl<B: Backend> Queue<B> {
         // either order and must each consume an input's error status before running.
         for sync in inputs {
             if let Some(fence) = &sync.fence {
+                if sources
+                    .as_ref()
+                    .is_some_and(|sources| sources.contains_input(fence))
+                {
+                    continue;
+                }
                 // An input that already signalled without error orders nothing and has no status
                 // left to consume (like a completed frontier producer above). Keeping it would
                 // send the render through the scheduler thread instead of inline publication:
                 // most compositor and client renders carry such already-signalled buffer fences.
                 if job::fence_status(fence) > 0 {
-                    continue;
-                }
-                if sources
-                    .as_ref()
-                    .is_some_and(|sources| sources.contains_input(fence))
-                {
                     continue;
                 }
                 dependencies.push(fence.clone(), GFP_KERNEL)?;
@@ -439,6 +440,7 @@ impl<B: Backend> Queue<B> {
             command,
             order,
             completion,
+            batch_renders,
             checked_inputs,
             firmware,
         )?;
@@ -609,9 +611,14 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
             self.prepare_submission(bytes, objects, &mut scratch)?;
             let Scratch { pending, guards } = &mut scratch;
-            let has_render = pending
-                .iter()
-                .any(|(command, _, _)| matches!(command, Validated::Render { .. }));
+            let batch_renders = u16::try_from(
+                pending
+                    .iter()
+                    .filter(|(command, _, _)| matches!(command, Validated::Render { .. }))
+                    .count(),
+            )
+            .unwrap_or(u16::MAX);
+            let has_render = batch_renders != 0;
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(pending.iter().map(|(cmd, _, _)| cmd.long_job())) {
                 for (command, _, _) in pending.iter_mut() {
@@ -713,6 +720,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     work_states.next(),
                     outputs.inputs(),
                     destinations,
+                    batch_renders,
                 )?;
             }
             Ok(())

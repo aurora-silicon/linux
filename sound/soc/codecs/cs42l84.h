@@ -226,6 +226,8 @@
 #define CS42L84_CLOCK_SWITCH_DELAY_US		150
 #define CS42L84_PLL_LOCK_POLL_US		250
 #define CS42L84_PLL_LOCK_TIMEOUT_US		1250
+#define CS42L84_HP_ADC_EN_TIME_US		20000
+#define CS42L84_MUTE_RAMP_TIME_US		20000
 
 /* Poll interval while a mic-equipped headset is attached, looking for remote button pulses. */
 #define CS42L84_REMOTE_POLL_MS			30

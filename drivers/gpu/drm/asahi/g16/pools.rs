@@ -320,7 +320,7 @@ impl Allocator {
     /// reaching `target` beyond previously retired flights, and matches exact host conservation
     /// when `idle` drains render flights. The descriptor itself is ASC-cached (`FwCoherent`) so
     /// `COMPLETED` is not read by the host: firmware advances `COMPLETED` strictly before
-    /// storing the flight's uncached `FS_STAMP`.
+    /// storing the flight's uncached FS service stamp.
     pub(crate) fn flight_retired(&self, target: u64, renders: u32, idle: bool) -> Result<bool> {
         if target == 0 || renders == 0 {
             return Ok(false);

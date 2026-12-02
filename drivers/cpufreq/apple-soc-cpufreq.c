@@ -7,6 +7,7 @@
  * Based on scpi-cpufreq.c
  */
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/cpu.h>
@@ -85,7 +86,13 @@
  */
 #define APPLE_DVFS_VERIFY_LAZY_NS	(1 * NSEC_PER_MSEC)
 #define APPLE_DVFS_VERIFY_SLACK_NS	(500 * NSEC_PER_USEC)
-#define APPLE_DVFS_TRANSITION_NS	(50 * NSEC_PER_USEC)
+/*
+ * Without an OPP clock-latency-ns, a transition is taken to finish within an
+ * eighth of the SoC's transaction timeout: 50 us of the default 400 us, as
+ * measured on T8140.
+ */
+#define APPLE_DVFS_TRANSITION_DIV	8
+/* First re-check of a transition still busy; doubles up to the above. */
 #define APPLE_DVFS_RETRY_NS		(4 * NSEC_PER_USEC)
 
 /*
@@ -123,8 +130,9 @@
  *
  * The effort has to be sampled, since no interrupt is known to signal a new
  * one under Linux.  While the limit is at the cluster's maximum, every CPU
- * of the cluster has a pinned, deferrable timer that samples the effort once
- * a tick, and the first CPU to run in a tick takes the sample.  Deferrable
+ * of the cluster has a pinned, deferrable timer that samples the effort every
+ * APPLE_FAST_DIE_POLL_MS, and the first busy CPU of the cluster to run in
+ * that window takes the sample.  Deferrable
  * timers do not wake idle CPUs, so only busy CPUs sample, and an idle
  * cluster, which produces no heat, costs nothing.  Once the limit is below
  * the maximum, a per-cluster hrtimer samples every 5 ms whether the cluster
@@ -214,9 +222,14 @@ static int apple_fast_die_hp_state;
 
 struct apple_soc_cpufreq_info {
 	bool has_ps2;
+	/*
+	 * The command register reads back the accepted state, and each
+	 * request is checked against it. Requests from the scheduler's
+	 * fast-switch path are checked by a timer instead of waited for,
+	 * see "Lazy verification".
+	 */
 	bool verify_transition;
-	bool lazy_verify;
-	/* Park an idle cluster at its slowest state; needs lazy_verify. */
+	/* Park an idle cluster at its slowest state. */
 	bool park_idle;
 	/* Fail closed when the DT describes no fast die-temperature limit. */
 	bool needs_thermal_policy;
@@ -256,6 +269,12 @@ struct apple_cpu_priv {
 	/* When the last request was written, and when it times out. */
 	ktime_t write_time;
 	ktime_t verify_deadline;
+	/*
+	 * When a transition should have finished after its write, and the
+	 * current re-check interval for one still busy, see "Lazy verification".
+	 */
+	u64 transition_ns;
+	u64 retry_ns;
 	/* P-state requested while a transition was busy, or -1. */
 	int pending_pstate;
 	/*
@@ -344,15 +363,11 @@ static const struct apple_soc_cpufreq_info soc_t8112_info = {
 /*
  * T8140 uses 5-bit PS1 state IDs starting at 1. The command register reads
  * back the last accepted request, not a measured frequency; each request is
- * verified. Requests from the scheduler's fast-switch path are verified by a
- * timer rather than waited for, so schedutil can switch from the scheduler,
- * see apple_soc_cpufreq_lazy_request(); requests through ->target_index
- * (suspend, the static governors) are still waited for. Voltage, PLL and
- * firmware throttling configuration are left as the bootloader set them.
+ * verified. Voltage, PLL and firmware throttling configuration are left as
+ * the bootloader set them.
  */
 static const struct apple_soc_cpufreq_info soc_t8140_info = {
 	.verify_transition = true,
-	.lazy_verify = true,
 	.needs_thermal_policy = true,
 	.min_pstate = 1,
 	.max_pstate = 31,
@@ -368,7 +383,6 @@ static const struct apple_soc_cpufreq_info soc_t8140_info = {
  */
 static const struct apple_soc_cpufreq_info soc_t8142_info = {
 	.verify_transition = true,
-	.lazy_verify = true,
 	.transition_timeout_us = 2000,
 	.min_pstate = 1,
 	.max_pstate = 31,
@@ -414,7 +428,6 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 /* Command-state readback, not a measurement of the clock frequency. */
 static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
-	.lazy_verify = true,
 	.park_idle = true,
 	.needs_firmware_thermal_control = true,
 	.transition_timeout_us = 2000,
@@ -506,7 +519,8 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 
 	priv = policy->driver_data;
 
-	if (priv->info->lazy_verify) {
+	if (priv->info->verify_transition &&
+	    (priv->info->park_idle || !READ_ONCE(policy->fast_switch_enabled))) {
 		unsigned long flags;
 
 		raw_spin_lock_irqsave(&priv->lock, flags);
@@ -621,11 +635,12 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
 }
 
 /*
- * Lazy verification (lazy_verify SoCs)
+ * Lazy verification (verify_transition SoCs)
  *
- * A transition takes about 50 us. The scheduler's fast-switch path must not
- * wait for one, nor drop a request: schedutil records the frequency it asked
- * for and does not ask again for the same one.
+ * A transition takes tens of microseconds (about 50 us on T8140), longer on
+ * some SoCs. The scheduler's fast-switch path must not wait for one, nor drop
+ * a request: schedutil records the frequency it asked for and does not ask
+ * again for the same one.
  *
  * A request finding the cluster idle requires the accepted state to be the
  * one last written, so verifying the previous request, and is written at
@@ -636,7 +651,12 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
  *
  * A request finding the cluster busy is kept as pending, replacing an older
  * pending one. The timer writes it as soon as the transition has finished,
- * after the same check, and then verifies it as above.
+ * after the same check, and then verifies it as above. It first looks when
+ * the transition should have finished, transition_ns after the write: the
+ * OPP table's clock-latency-ns, or an eighth of the SoC's transaction
+ * timeout. While the transition is still busy it looks again after a delay
+ * that starts at APPLE_DVFS_RETRY_NS and doubles up to transition_ns, so a
+ * slow transition costs a few timer runs, not one every few microseconds.
  *
  * A failure stops all further requests, as for a request that is waited for,
  * and the timer reports it.
@@ -713,6 +733,7 @@ static void apple_soc_cpufreq_lazy_issue(struct apple_cpu_priv *priv, u64 reg,
 	priv->write_time = ktime_get();
 	priv->verify_deadline = ktime_add_us(priv->write_time,
 					     apple_soc_cpufreq_timeout(priv->info));
+	priv->retry_ns = APPLE_DVFS_RETRY_NS;
 }
 
 /*
@@ -912,9 +933,12 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
 
 		if (ktime_after(now, priv->verify_deadline))
 			apple_soc_cpufreq_fail(priv, reg);
-		else if (priv->pending_pstate >= 0)
-			hrtimer_start(timer, ns_to_ktime(APPLE_DVFS_RETRY_NS),
+		else if (priv->pending_pstate >= 0) {
+			hrtimer_start(timer, ns_to_ktime(priv->retry_ns),
 				      HRTIMER_MODE_REL_HARD);
+			priv->retry_ns = min(priv->retry_ns * 2,
+					     priv->transition_ns);
+		}
 		else
 			hrtimer_start(timer, priv->verify_deadline,
 				      HRTIMER_MODE_ABS_HARD);
@@ -973,7 +997,7 @@ static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
 	if (reg & APPLE_DVFS_CMD_BUSY) {
 		/* Retry about when the transition should have finished. */
 		ktime_t now = ktime_get();
-		ktime_t at = ktime_add_ns(priv->write_time, APPLE_DVFS_TRANSITION_NS);
+		ktime_t at = ktime_add_ns(priv->write_time, priv->transition_ns);
 
 		if (ktime_before(at, ktime_add_ns(now, APPLE_DVFS_RETRY_NS)))
 			at = ktime_add_ns(now, APPLE_DVFS_RETRY_NS);
@@ -1060,7 +1084,7 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 }
 
 /*
- * Reconciles a lazy_verify cluster's accepted or pending P-state toward
+ * Reconciles a verify_transition cluster's accepted or pending P-state toward
  * @target, clamped to current policy bounds and thermal cap, updates
  * policy->cur, and records cpufreq_stats when hardware accepts the P-state.
  * Called with priv->lock held.
@@ -1096,9 +1120,9 @@ static int apple_soc_cpufreq_lazy_reconcile(struct apple_cpu_priv *priv,
 
 /*
  * Applies a new fast die-temperature limit, whose highest P-state is @cap at
- * @freq, to a lazy_verify cluster at once. schedutil picks up a lower limit
- * only at its next frequency update, which a nohz_full CPU running with its
- * tick stopped may not have for a long time. The cluster is moved to the
+ * @freq, to a verify_transition cluster at once. schedutil picks up a lower
+ * limit only at its next frequency update, which a nohz_full CPU running with
+ * its tick stopped may not have for a long time. The cluster is moved to the
  * P-state the scheduler last asked for, at most @cap, and later requests are
  * clamped to @cap. That also restores the request when the limit rises
  * again before schedutil has seen it fall: the QoS request is then left
@@ -1327,7 +1351,7 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 		if (!last && ktime_before(now, ktime_add_us(priv->park_time, timeout))) {
 			/* Retry about when the park request should be done. */
 			ktime_t at = ktime_add_ns(priv->park_time,
-						  APPLE_DVFS_TRANSITION_NS);
+						  priv->transition_ns);
 
 			at = max(at, ktime_add_ns(now, APPLE_DVFS_RETRY_NS));
 			hrtimer_start(&priv->verify_timer, at, HRTIMER_MODE_ABS_HARD);
@@ -1575,7 +1599,7 @@ static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
 	if (!policy)
 		return 0;
 	priv = policy->driver_data;
-	if (priv && priv->info->lazy_verify) {
+	if (priv && priv->info->verify_transition) {
 		unsigned long flags;
 		unsigned int requested;
 
@@ -1602,20 +1626,20 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 	struct apple_cpu_priv *priv = policy->driver_data;
 
 	/* A waited-for request replaces a pending one, see "Lazy verification". */
-	if (priv->info->lazy_verify)
+	if (priv->info->verify_transition)
 		apple_soc_cpufreq_drain(priv);
 
 	return apple_soc_cpufreq_request(policy, index);
 }
 
 /*
- * On a lazy_verify SoC policy->cur is the last fast-switch request, which the
- * cluster may not hold: it may still be pending, be lost to a failure that
- * stopped requests, or have been moved since by a fast die-temperature limit,
- * see apple_soc_cpufreq_lazy_cap(). The core skips a suspend frequency equal
- * to policy->cur, so settle the cluster first, writing and verifying the
- * pending request or reporting the failure, and record the state it settled
- * in as policy->cur before the generic suspend.
+ * On a verify_transition SoC policy->cur is the last fast-switch request,
+ * which the cluster may not hold: it may still be pending, be lost to a
+ * failure that stopped requests, or have been moved since by a fast
+ * die-temperature limit, see apple_soc_cpufreq_lazy_cap(). The core skips a
+ * suspend frequency equal to policy->cur, so settle the cluster first,
+ * writing and verifying the pending request or reporting the failure, and
+ * record the state it settled in as policy->cur before the generic suspend.
  */
 static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 {
@@ -1634,7 +1658,7 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		spin_unlock_bh(&fd->lock);
 	}
 
-	if (priv->info->lazy_verify) {
+	if (priv->info->verify_transition) {
 		int pstate = apple_soc_cpufreq_drain(priv);
 		unsigned int old_freq, freq;
 		unsigned long flags;
@@ -1730,7 +1754,7 @@ static unsigned int apple_soc_cpufreq_fast_switch(struct cpufreq_policy *policy,
 
 	if (idx < 0)
 		return 0;
-	if (priv->info->lazy_verify)
+	if (priv->info->verify_transition)
 		return apple_soc_cpufreq_lazy_request(policy, idx);
 	if (apple_soc_cpufreq_request(policy, idx))
 		return 0;
@@ -1829,8 +1853,8 @@ static void apple_fast_die_arm(struct apple_fast_die *fd)
 }
 
 /*
- * Applies @limit to a lazy_verify cluster at once, as its fastest state at or
- * below the limit, see apple_soc_cpufreq_lazy_cap().
+ * Applies @limit to a verify_transition cluster at once, as its fastest state
+ * at or below the limit, see apple_soc_cpufreq_lazy_cap().
  */
 static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 {
@@ -1839,7 +1863,7 @@ static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 	struct cpufreq_frequency_table *pos;
 	unsigned int cap = 0, freq = 0;
 
-	if (!priv->info->lazy_verify)
+	if (!priv->info->verify_transition)
 		return;
 
 	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
@@ -1943,24 +1967,52 @@ static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 	return restart;
 }
 
+static unsigned long apple_fast_die_tick_jiffies(void)
+{
+	return max(1UL, (unsigned long)APPLE_FAST_DIE_POLL_MS * HZ / MSEC_PER_SEC);
+}
+
+static bool apple_fast_die_claim_sample(struct apple_fast_die *fd,
+					unsigned long now, unsigned long step)
+{
+	unsigned long last = READ_ONCE(fd->last_poll);
+
+	while (time_after_eq(now, last + step)) {
+		if (try_cmpxchg(&fd->last_poll, &last, now))
+			return true;
+	}
+
+	return false;
+}
+
 static void apple_fast_die_tick(struct timer_list *t)
 {
 	struct apple_fast_die_timer *ft = timer_container_of(ft, t, timer);
 	struct apple_fast_die *fd = ft->fd;
+	unsigned long step = apple_fast_die_tick_jiffies();
 	unsigned long now = jiffies;
+	bool claimed = apple_fast_die_claim_sample(fd, now, step);
+	unsigned long next;
 
 	/*
-	 * The first busy CPU of the cluster to run in a tick takes the sample,
-	 * unless the non-deferrable timer is sampling.
+	 * The first busy CPU of the cluster to run in a polling window takes
+	 * the sample, unless the non-deferrable timer is sampling.
 	 */
-	if (xchg(&fd->last_poll, now) != now && spin_trylock(&fd->lock)) {
+	if (claimed && spin_trylock(&fd->lock)) {
 		if (!fd->polling) {
 			apple_fast_die_sample(fd);
 			apple_fast_die_arm(fd);
 		}
 		spin_unlock(&fd->lock);
 	}
-	mod_timer(t, now + 1);
+	if (claimed) {
+		next = now + step;
+	} else {
+		next = READ_ONCE(fd->last_poll) + step;
+		if (time_before_eq(next, now))
+			next = now + 1;
+	}
+	mod_timer(t, next);
 }
 
 static int apple_fast_die_cpu_online(unsigned int cpu)
@@ -1972,7 +2024,7 @@ static int apple_fast_die_cpu_online(unsigned int cpu)
 
 	/* Wait for a running sample, which rearms the timer, before arming it. */
 	timer_delete_sync(&ft->timer);
-	ft->timer.expires = jiffies + 1;
+	ft->timer.expires = jiffies + apple_fast_die_tick_jiffies();
 	add_timer_on(&ft->timer, cpu);
 
 	return 0;
@@ -2054,6 +2106,7 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 	fd->max = policy->freq_table[n - 1].frequency;
 	fd->fallback = apple_fast_die_fit(fd, div_u64(fd->power[n - 1], 3));
 	fd->start = jiffies;
+	fd->last_poll = fd->start - apple_fast_die_tick_jiffies();
 
 	if (parsed) {
 		/* The limit is meant to be there, so keep the fallback. */
@@ -2363,12 +2416,18 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	}
 
 	policy->cpuinfo.transition_latency = transition_latency;
+	/* Measured OPP latency if there is one, see "Lazy verification". */
+	priv->transition_ns = dev_pm_opp_get_max_transition_latency(cpu_dev) ?:
+		div_u64((u64)apple_soc_cpufreq_timeout(info) * NSEC_PER_USEC,
+			APPLE_DVFS_TRANSITION_DIV);
+	priv->retry_ns = APPLE_DVFS_RETRY_NS;
 	policy->dvfs_possible_from_any_cpu = true;
-	policy->fast_switch_possible = !info->verify_transition || info->lazy_verify;
+	/* Verified transitions are checked lazily on the fast-switch path. */
+	policy->fast_switch_possible = true;
 	policy->suspend_freq = freq_table[0].frequency;
 
 	/* Uses lazy verification, see "Idle parking". */
-	if (info->park_idle && info->lazy_verify &&
+	if (info->park_idle && info->verify_transition &&
 	    !apple_soc_cpufreq_park_setup(priv))
 		apple_soc_cpufreq_park_publish(priv);
 
