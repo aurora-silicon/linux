@@ -243,6 +243,9 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,smc = <&smc>;
+			apple,low-power-smc-notice;
 			/*
 			 * T8142 GPU busy-share memory-state ladder (shared by
 			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric

@@ -55,6 +55,12 @@ properties:
       Optional package power target in milliwatts (measured from SMC PHPC)
       for the low-power platform profile.
 
+  apple,low-power-smc-notice:
+    type: boolean
+    description:
+      The low-power platform profile tells the SMC (apple,smc) that Low Power
+      Mode is on, in the record that carries High Power mode.
+
 required:
   - compatible
 
