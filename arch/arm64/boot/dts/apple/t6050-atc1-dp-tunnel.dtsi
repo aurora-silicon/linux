@@ -4,9 +4,8 @@
  * (t6050-atc2-dp-tunnel.dtsi): the PHY's DP IN pixel clock sources (dp-clock-source), their four
  * clock gates, the PHY's dp0..dp3 power domains, and the router's DP IN interrupts (ADT
  * atc1-dpin0..3). Without the clock sources a display behind a USB4/Thunderbolt dock or enclosure
- * on this port stays dark. Addresses and interrupts are the T6050's (J714sAP and K114sAP ADT
- * agree). For boards that describe the ATC1 router (acio1): J714s (t6050-j714s-display.dtsi),
- * K114s and K114c (t6050-k114-usb.dtsi).
+ * on this port stays dark. Addresses and interrupts are the T6050's (the J714sAP, K114sAP and
+ * J716sAP ADTs agree). Every board that describes the ATC1 router (acio1) includes it.
  */
 
 &ps_atc1_common_dp_0 {
