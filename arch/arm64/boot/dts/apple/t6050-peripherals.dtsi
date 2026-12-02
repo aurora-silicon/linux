@@ -1324,7 +1324,8 @@
 #else
 &{/soc} {
 #endif
-#if defined(T6050_J714C) || defined(T6050_J716C) || defined(T6050_J775C) || defined(T6050_J775D) || defined(T6050_K114C) || defined(T6050_K116C)
+/* nub-spmi1: an M5 Max bus (t6050-soc-max.dtsi) */
+#ifdef T6050_MAX_PMIC_BUSES
 	nub_spmi1: spmi@28a054000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x8a054000 0x0 0x4000>,
@@ -1337,7 +1338,8 @@
 	};
 #endif
 
-#if defined(T6050_J714C) || defined(T6050_J716C) || defined(T6050_J775C) || defined(T6050_J775D) || defined(T6050_K114C) || defined(T6050_K116C)
+/* nub-spmi4: the other bus of t6050-soc-max.dtsi */
+#ifdef T6050_MAX_PMIC_BUSES
 	nub_spmi4: spmi@28a114000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x8a114000 0x0 0x4000>,
@@ -1468,6 +1470,9 @@
 		reg = <0x2 0x8a1a8000 0x0 0x4000>,
 		      <0x2 0x8a1a4000 0x0 0x4000>,
 		      <0x2 0x8a1a0000 0x0 0x4000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 763 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -1575,7 +1580,8 @@
 
 
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
 	apciec0_dart: iommu@2a4000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xa4000000 0x0 0x20000>;
@@ -1596,7 +1602,8 @@
 		status = "disabled";
 	};
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
 	apciec1_dart: iommu@2ac000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xac000000 0x0 0x20000>;
@@ -1617,7 +1624,8 @@
 		status = "disabled";
 	};
 
-#if !defined(T6050_J714C) && !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_K114C)
+/* With ATC2's USB4 router, t6050-max.dtsi describes this DART with the router instead. */
+#ifndef T6050_ATC2_USB4_ROUTER
 	apciec2_dart: iommu@384000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x3 0x84000000 0x0 0x20000>;
@@ -3243,6 +3251,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x830a0000 0x0 0xc000>,
 		      <0x22 0x830b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3254,6 +3264,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x83080000 0x0 0xc000>,
 		      <0x22 0x83094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3363,6 +3374,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x81020000 0x0 0xc000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 1356 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		#iommu-cells = <1>;

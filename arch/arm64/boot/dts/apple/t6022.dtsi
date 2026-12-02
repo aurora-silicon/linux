@@ -330,6 +330,11 @@
 	compatible = "apple,t6022-ane";
 };
 
+/* The T6022 ADT names its CLPC clpc,t6022 (T6020 and T6021: clpc,t6020). */
+&clpc {
+	compatible = "apple,t6022-clpc", "apple,clpc";
+};
+
 &aic {
 	affinities {
 		e-core-pmu-affinity {
