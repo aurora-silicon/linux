@@ -37,6 +37,9 @@ Failure modes this guards against (written before the code):
     VK_ERROR_DEVICE_LOST; the render pools a queue creates cannot take a queue that later
     reserves the other stage too; or a compute pool is created for fewer than two dispatches
     where a window holds two.
+11. A configuration's render SCS admission changes without a hardware row: T8132 (G16G) and
+    T8122 (G15G, measured on the J615) admit render ray-query scratch, T6030 (G15S) does not
+    (refusing it makes every render-stage ray query a lost device in Mesa).
 """
 from common import kernel_root, output_dir, rustc, flat_bindings
 import hashlib
@@ -110,6 +113,17 @@ assert sorted(names) == sorted(['DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS', 'DR
                                 'DRM_ASAHI_FEATURE_FEW_PRIMITIVES', 'DRM_ASAHI_FEATURE_RENDER_RAY_QUERY',
                                 'DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD']), names
 print(f'feature word {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
+
+hw = (BACKEND / 'hw.rs').read_text()
+render_scs = {}
+for chip in ('t8132', 't8122', 't6030'):
+    module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)
+    assert module, chip
+    flags = re.findall(r'supports_render_scs: (true|false),', module[1])
+    assert len(flags) == 1, (chip, flags)
+    render_scs[chip] = flags[0] == 'true'
+assert render_scs == {'t8132': True, 't8122': True, 't6030': False}, render_scs
+print(f'render SCS admission {render_scs}')
 
 harness = r'''
 #![allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals, unused_imports)]
@@ -309,7 +323,7 @@ fn render_refs() -> (encode::RenderRefs, encode::PassRefs, uapi::drm_asahi_cmd_r
     u.width_px = 64; u.height_px = 64; u.layers = 1; u.samples = 1; u.utile_width_px = 32; u.utile_height_px = 32;
     u.sample_size_B = 4; u.vdm_ctrl_stream_base = g + 0xa00000; u.isp_scissor_base = g + 0xb00000;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000], user_stamp: [f + 0x800620, f + 0x800630],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000], user_stamp: [f + 0x800620, f + 0x800630],
         fw_stamp: [f + 0x4000000, f + 0x4004000], uma_mgr: [f + 0x300000; 2], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000, parameter_id: 1, generation: 1,
         activity: [f + 0x900004, f + 0xa00008], counter: [2, 1], uma_submitted: 2, uuid: 0x123400, usc_base: 1 << 40,

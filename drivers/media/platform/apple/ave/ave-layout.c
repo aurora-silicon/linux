@@ -281,11 +281,12 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 /*
  * The macOS 27.0 (26A428) command layout. The macOS 27.2 (26B123) build
  * keeps every field where 26A428 has it; only the Process commands grow
- * (ave_layout_26b123). rate_copy is the Start's second integer frame rate
- * and hevc_low_delay the HEVC Process low-delay word, 0 where a build's
- * sessions have not been run with them.
+ * (ave_layout_26b123). rate_copy is the Start's second integer frame rate,
+ * hevc_low_delay the HEVC Process low-delay word, and dyn_rc enables the
+ * per-frame rate-control and forced-keyframe Process offsets; each is 0
+ * where a build's sessions have not been run with it.
  */
-#define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay) \
+#define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc) \
 	.abi = &ave_abi_9003, \
 	.kind = AVE_LAYOUT_26A428, \
 	.encode_ready = true, \
@@ -491,6 +492,12 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 		[0] = { \
 			.first_frame = 0xdc0, \
 			.fps_int = 0x1328, \
+			.bitrate = (dyn_rc) ? 0x1338 : 0, \
+			.limits = (dyn_rc) ? 0x1340 : 0, \
+			.limit_bytes = (dyn_rc) ? 0x1348 : 0, \
+			.limit_secs = (dyn_rc) ? 0x1350 : 0, \
+			.force_key = (dyn_rc) ? 0x1370 : 0, \
+			.force_type = (dyn_rc) ? 0x29d8 : 0, \
 			.in_w = 0x5648, \
 			.in_h = 0x564c, \
 			.ordinal = 0x5650, \
@@ -512,6 +519,12 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 		[1] = { \
 			.first_frame = 0x1568, \
 			.fps_int = 0x1ad0, \
+			.bitrate = (dyn_rc) ? 0x1ae0 : 0, \
+			.limits = (dyn_rc) ? 0x1ae8 : 0, \
+			.limit_bytes = (dyn_rc) ? 0x1af0 : 0, \
+			.limit_secs = (dyn_rc) ? 0x1af8 : 0, \
+			.force_key = (dyn_rc) ? 0x1b18 : 0, \
+			.force_type = (dyn_rc) ? 0x3180 : 0, \
 			.in_w = 0x5df0, \
 			.in_h = 0x5df4, \
 			.ordinal = 0x5df8, \
@@ -551,7 +564,7 @@ const struct ave_fw_layout ave_layout_26a428 = {
 	 * +0x320c (60 at 60 fps), and 3 at Process +0xce4 for HEVC without
 	 * B-frames.
 	 */
-	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4)
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 0)
 	/* 60 fps and sessions without B-frames encode on the M5 (J815). */
 	.any_gop = true,
 };
@@ -565,7 +578,7 @@ const struct ave_fw_layout ave_layout_26a428 = {
 const struct ave_fw_layout ave_layout_26b123 = {
 	.name = "26B123",
 	.bytes = { { 0x3b40, 0x6e08 }, { 0x13ee0, 0x78c8 } },
-	AVE_LAYOUT_26A428_FIELDS(0, 0)
+	AVE_LAYOUT_26A428_FIELDS(0, 0, 1)
 	.any_gop = true,
 };
 
