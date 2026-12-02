@@ -7025,7 +7025,27 @@ static void iomfb_null_surface_h17p(struct dcp_swap_submit_req_h17p *request,
 	request->swap.surf_unk[slot] = 0;
 }
 
-/* DPMS-off commits can detach the plane without flushing its retained surface. */
+/*
+ * Whether a dropped present may have left a surface in @slot that the
+ * retained scanout does not hold: the firmware may have taken that present.
+ */
+static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
+{
+	struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
+	struct iomfb_scanout_h17p *dropped;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
+		if (dropped->fb[slot] &&
+		    (!scanout || dropped->fb[slot] != scanout->fb[slot]))
+			return true;
+	return false;
+}
+
+/*
+ * DPMS-off commits can detach the plane without flushing its retained surface,
+ * or the surface of a dropped present.
+ */
 void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
@@ -7037,7 +7057,8 @@ void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
 		return;
 	lockdep_assert_held(&dcp->iomfb.lock);
 	slot = ci->surf;
-	if (request->surf_null[slot] && (!scanout || !scanout->fb[slot]))
+	if (request->surf_null[slot] && (!scanout || !scanout->fb[slot]) &&
+	    !iomfb_dropped_holds_h17p(dcp, slot))
 		return;
 	scoped_guard(spinlock_irqsave, &ci->lock) {
 		if (ci->state.request.mask)
@@ -7215,17 +7236,71 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 	}
 }
 
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
+/*
+ * The slots in which the completed present replaced what the firmware showed:
+ * those it sent, and those whose framebuffer it changed, which it sent too
+ * (iomfb_scanout_prepare_h17p() changes only the slots of the commit's planes
+ * and boot slot zero, and iomfb_flush() sends all of them). Native26 encodes
+ * slot zero on every present, the retained one when it is not sent, and no
+ * other slot (ext26_encode()).
+ */
+static u32 iomfb_present_slots_h17p(struct apple_dcp *dcp)
 {
-	struct iomfb_transaction *transaction = dcp->iomfb.active;
-	struct iomfb_scanout_h17p *dropped, *next;
+	const struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
+	const struct iomfb_scanout_h17p *next = dcp->iomfb.next_scanout;
+	u32 slots = dcp->swap.h17p.swap.swap_enabled & GENMASK(SWAP_SURFACES - 1, 0);
+	unsigned int i;
 
-	lockdep_assert_held(&dcp->iomfb.lock);
-	/* The firmware is past every present before this one. */
+	if (dcp_is_ext26(dcp))
+		return GENMASK(SWAP_SURFACES - 1, 0);
+	if (!next || iomfb_present_brightness_only_h17p(dcp))
+		return slots;
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if (next->fb[i] != (scanout ? scanout->fb[i] : NULL))
+			slots |= BIT(i);
+	return slots;
+}
+
+/*
+ * The firmware is past every present before this one. A dropped present may
+ * still have left its surface in a slot that this one did not replace
+ * (@slots): keep that framebuffer until a later completed present replaces
+ * the slot, unless the scanout now retained holds it too.
+ */
+static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots)
+{
+	struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
+	struct iomfb_scanout_h17p *dropped, *next;
+	unsigned int i;
+	bool held;
+
 	list_for_each_entry_safe(dropped, next, &dcp->iomfb.dropped, link) {
+		held = false;
+		for (i = 0; i < SWAP_SURFACES; i++) {
+			if (!dropped->fb[i])
+				continue;
+			if (!(slots & BIT(i)) &&
+			    (!scanout || scanout->fb[i] != dropped->fb[i])) {
+				held = true;
+				continue;
+			}
+			drm_framebuffer_put(dropped->fb[i]);
+			dropped->fb[i] = NULL;
+		}
+		if (held)
+			continue;
 		list_del(&dropped->link);
 		iomfb_scanout_release_h17p(dropped);
 	}
+}
+
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	u32 slots;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	slots = iomfb_present_slots_h17p(dcp);
 	if (transaction) {
 		transaction->completed = true;
 		if (transaction->backlight_reserved) {
@@ -7234,6 +7309,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
 		}
 		if (transaction->brightness_only) {
 			iomfb_retire_indicator_h17p(dcp, dcp->iomfb.scanout);
+			iomfb_settle_dropped_h17p(dcp, slots);
 			return false;
 		}
 	}
@@ -7241,6 +7317,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
 			       IOMFB_OPAQUE_X_NEEDED);
 	iomfb_scanout_complete_h17p(dcp, shown);
+	iomfb_settle_dropped_h17p(dcp, slots);
 	return true;
 }
 
@@ -7261,8 +7338,10 @@ enum iomfb_retire_result {
  * unplugged-session teardown.  The firmware might still complete or read a
  * retired present: until the firmware completes a later present, a completion
  * of it is ignored, and the framebuffers of the present and those it displaced
- * stay referenced.  Without a completed present for IOMFB_DROPPED_MAX retired
- * ones, returns IOMFB_RETIRE_FULL without modifying queue or watchdog state.
+ * stay referenced until completed presents replaced their slots
+ * (iomfb_settle_dropped_h17p()).  Without a completed present for
+ * IOMFB_DROPPED_MAX retired ones, returns IOMFB_RETIRE_FULL without modifying
+ * queue or watchdog state.
  */
 static enum iomfb_retire_result
 iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
