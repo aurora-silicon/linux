@@ -26,6 +26,7 @@
 #include <drm/drm_plane.h>
 
 #include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/overflow.h>
 #include <linux/types.h>
 
@@ -217,9 +218,9 @@ static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 		}
 
 		if (check_add_overflow(p->offset, p->size, &end) ||
-		    (u64)fb->offsets[i] + p->size > obj->base.size ||
-		    check_add_overflow(*buf_size, p->size, buf_size))
+		    (u64)fb->offsets[i] + p->size > obj->base.size)
 			return -EINVAL;
+		*buf_size = max(*buf_size, end);
 	}
 	if ((u64)fb->offsets[0] + *buf_size > first->base.size)
 		return -EINVAL;
