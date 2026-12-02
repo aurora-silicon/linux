@@ -92,10 +92,11 @@ struct dcp_audio { struct device *dev, *dcp_dev; struct mutex data_lock; bool co
 	unsigned int open_cookie, connection_cookie; struct dma_chan *chan; };
 static const struct snd_pcm_hardware dcp_pcm_hw = { .formats = PLUGGED_FORMATS };
 static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = { .formats = UNPLUGGED_FORMATS };
-static int init_error, info_errors[2], reads, rules, dma_opens;
+static int init_error, info_errors[2], reads, rules, dma_opens, dma_releases;
 static bool replaced, successor_connected;
 static struct dcp_audio *cur;
 static int dcpaud_init_dma(struct dcp_audio *d) { return init_error; }
+static void dcpaud_release_dma(struct dcp_audio *d) { dma_releases++; }
 static int dcpaud_read_remote_info(struct dcp_audio *d) { return info_errors[reads++ ? 1 : 0]; }
 static u64 dcp_audiosrv_instance(struct device *d) { return 4; }
 static bool dcp_audiosrv_replaced(struct device *d, u64 gen)
@@ -135,7 +136,7 @@ static int run(bool connected, int ierr, int e0, int e1, bool repl, bool succ,
 	cur = d;
 	init_error = ierr; info_errors[0] = e0; info_errors[1] = e1;
 	replaced = repl; successor_connected = succ;
-	reads = rules = dma_opens = 0;
+	reads = rules = dma_opens = dma_releases = 0;
 	return dcp_pcm_open(&s);
 }
 
@@ -147,48 +148,48 @@ int main(void)
 
 	name = "plugged";
 	CHECK(run(true, 0, 0, 0, false, false, &d, &rt) == 0);
-	CHECK(!d.open_unplugged && rules == 3 && dma_opens == 1 && reads == 1);
+	CHECK(!d.open_unplugged && rules == 3 && dma_opens == 1 && !dma_releases && reads == 1);
 	CHECK(rt.hw.formats == PLUGGED_FORMATS && dcpaud_connection_up(&d) && !d.data_lock.held);
 
 	name = "unplugged";
 	CHECK(run(false, 0, 0, 0, false, false, &d, &rt) == 0);
-	CHECK(d.open_unplugged && !rules && !reads && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(d.open_unplugged && !rules && !reads && !dma_releases && rt.hw.formats == UNPLUGGED_FORMATS);
 	CHECK(!dcpaud_connection_up(&d));
 
 	name = "replaced, successor plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, true, &d, &rt) == 0);
-	CHECK(!d.open_unplugged && reads == 2 && rules == 3 && dma_opens == 1);
+	CHECK(!d.open_unplugged && reads == 2 && rules == 3 && dma_opens == 1 && !dma_releases);
 	CHECK(rt.hw.formats == PLUGGED_FORMATS && dcpaud_connection_up(&d) && d.open_cookie == 8);
 
 	name = "replaced, successor not yet plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, false, &d, &rt) == 0);
-	CHECK(d.open_unplugged && reads == 1 && !rules && !dcpaud_connection_up(&d));
+	CHECK(d.open_unplugged && reads == 1 && !rules && !dma_releases && !dcpaud_connection_up(&d));
 
 	name = "replaced, successor refuses too";
 	CHECK(run(true, 0, -EINVAL, -EINVAL, true, true, &d, &rt) == -EINVAL);
-	CHECK(!dma_opens);
+	CHECK(!dma_opens && dma_releases == 1);
 
 	name = "stable service refuses";
 	CHECK(run(true, 0, -EINVAL, 0, false, false, &d, &rt) == -EINVAL);
-	CHECK(!dma_opens && reads == 1);
+	CHECK(!dma_opens && dma_releases == 1 && reads == 1);
 
 	name = "persistent error";
 	CHECK(run(true, 0, -ENOMEM, 0, false, false, &d, &rt) == -ENOMEM);
-	CHECK(!dma_opens);
+	CHECK(!dma_opens && dma_releases == 1);
 
 	name = "no memory, a successor published: not waited for";
 	CHECK(run(true, 0, -ENOMEM, 0, true, true, &d, &rt) == -ENOMEM);
-	CHECK(!dma_opens && reads == 1);
+	CHECK(!dma_opens && dma_releases == 1 && reads == 1);
 
 	name = "service gone";
 	CHECK(run(true, 0, -ENODEV, 0, false, false, &d, &rt) == 0);
-	CHECK(d.open_unplugged && !rules && dma_opens == 1 && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(d.open_unplugged && !rules && dma_opens == 1 && !dma_releases && rt.hw.formats == UNPLUGGED_FORMATS);
 	/* hw_free and native start test only this: the sink is not this open's */
 	CHECK(!dcpaud_connection_up(&d) && !d.data_lock.held);
 
 	name = "no-dma";
 	CHECK(run(true, -EPROBE_DEFER_, 0, 0, false, false, &d, &rt) == -EPROBE_DEFER_);
-	CHECK(!dma_opens && !d.data_lock.held);
+	CHECK(!dma_opens && !dma_releases && !d.data_lock.held);
 
 	if (failures)
 		return 1;

@@ -199,7 +199,7 @@
 	label = "USB-C Left Rear";
 };
 
-/* hpm3 is ATC3's port controller; hpm5, the MagSafe port's, is not wired. */
+/* hpm3 is ATC3's port controller. The MagSafe port's, hpm5, is in t8132-laptop.dtsi. */
 &nub_spmi_a1 {
 	status = "okay";
 
@@ -370,6 +370,42 @@
 };
 
 &avd {
+	status = "okay";
+};
+
+&ps_venc_sys {
+	status = "okay";
+};
+
+&ps_venc_dma {
+	status = "okay";
+};
+
+&ps_venc_pipe4 {
+	status = "okay";
+};
+
+&ps_venc_pipe5 {
+	status = "okay";
+};
+
+&ps_venc_me0 {
+	status = "okay";
+};
+
+&ps_venc_me1 {
+	status = "okay";
+};
+
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
 	status = "okay";
 };
 
@@ -643,5 +679,9 @@
 };
 
 &apr {
+	status = "okay";
+};
+
+&aop_spmi1 {
 	status = "okay";
 };

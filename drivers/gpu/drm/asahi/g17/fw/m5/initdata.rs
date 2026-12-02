@@ -42,6 +42,11 @@ pub(crate) enum RootProfile {
     /// policy and status config ([`ABI_ALLOCATION_SIZES_26B123_M5`]).
     J714G17S26B123,
 
+    /// The M5 graph of the macOS 27.3 beta 1 firmware (26C5035r): the 26B123 graph with one more
+    /// HW data word ([`M5_26C5035_HW_DATA_BANDS`]). It takes the same interface version word as
+    /// 26B123's, so only the firmware's identity tells them apart.
+    J714G17S26C5035,
+
     /// The common interface of macOS 27.2 (26B123, RTKit 3514.41.1): the
     /// [`Self::J873G18G26A428`] graph with a longer policy and status config
     /// ([`COMMON26B123_LAYOUTS`]). The J813's G17G build runs it as the J873's G18G one does.
@@ -55,6 +60,7 @@ impl RootProfile {
         match layouts {
             M5Layouts::V26A428 => Self::J714G17S26A428,
             M5Layouts::V26B123 => Self::J714G17S26B123,
+            M5Layouts::V26C5035 => Self::J714G17S26C5035,
         }
     }
 
@@ -63,6 +69,7 @@ impl RootProfile {
         match self {
             Self::J714G17S26A428 => Some(&M5_LAYOUT_26A428),
             Self::J714G17S26B123 => Some(&M5_LAYOUT_26B123),
+            Self::J714G17S26C5035 => Some(&M5_LAYOUT_26C5035),
             Self::J700G17P
             | Self::J813G17G25G76
             | Self::J873G18G26A428
@@ -77,7 +84,7 @@ impl RootProfile {
             Self::J873G18G26A428 => COMMON26_INITDATA_VERSION_WORD,
             Self::J873G18G26B123 => COMMON26B123_INITDATA_VERSION_WORD,
             Self::J714G17S26A428 => M5_INITDATA_VERSION_WORD,
-            Self::J714G17S26B123 => M5_26B123_INITDATA_VERSION_WORD,
+            Self::J714G17S26B123 | Self::J714G17S26C5035 => M5_26B123_INITDATA_VERSION_WORD,
         }
     }
 
@@ -94,14 +101,15 @@ impl RootProfile {
             Self::J700G17P
             | Self::J813G17G25G76
             | Self::J714G17S26A428
-            | Self::J714G17S26B123 => None,
+            | Self::J714G17S26B123
+            | Self::J714G17S26C5035 => None,
         }
     }
 
     pub(crate) const fn root_size(self, role: InstanceRole) -> usize {
         match self {
             Self::J873G18G26A428 | Self::J873G18G26B123 => COMMON26_ROOT_SIZE,
-            Self::J714G17S26A428 | Self::J714G17S26B123 => M5_ROOT_SIZE,
+            Self::J714G17S26A428 | Self::J714G17S26B123 | Self::J714G17S26C5035 => M5_ROOT_SIZE,
             Self::J700G17P | Self::J813G17G25G76 => root_size(role),
         }
     }
@@ -114,12 +122,14 @@ impl RootProfile {
             (Self::J873G18G26A428 | Self::J873G18G26B123, InstanceRole::Secondary) => {
                 COMMON26_CONTROL_OPENING_OPCODE_SECONDARY
             }
-            (Self::J714G17S26A428 | Self::J714G17S26B123, InstanceRole::Primary) => {
-                M5_CONTROL_OPENING_OPCODE_PRIMARY
-            }
-            (Self::J714G17S26A428 | Self::J714G17S26B123, InstanceRole::Secondary) => {
-                M5_CONTROL_OPENING_OPCODE_SECONDARY
-            }
+            (
+                Self::J714G17S26A428 | Self::J714G17S26B123 | Self::J714G17S26C5035,
+                InstanceRole::Primary,
+            ) => M5_CONTROL_OPENING_OPCODE_PRIMARY,
+            (
+                Self::J714G17S26A428 | Self::J714G17S26B123 | Self::J714G17S26C5035,
+                InstanceRole::Secondary,
+            ) => M5_CONTROL_OPENING_OPCODE_SECONDARY,
             (_, InstanceRole::Primary) => CONTROL_OPENING_OPCODE_PRIMARY,
             (_, InstanceRole::Secondary) => CONTROL_OPENING_OPCODE_SECONDARY,
         }
@@ -130,7 +140,8 @@ impl RootProfile {
             Self::J873G18G26A428
             | Self::J873G18G26B123
             | Self::J714G17S26A428
-            | Self::J714G17S26B123 => None,
+            | Self::J714G17S26B123
+            | Self::J714G17S26C5035 => None,
             Self::J700G17P | Self::J813G17G25G76 => Some(CONTROL_OPENING_PRIMARY_REGISTER_OPCODE),
         }
     }
@@ -161,7 +172,11 @@ impl RootProfile {
     pub(crate) const fn region_view_low_addrs(self) -> [u64; 2] {
         match self {
             Self::J873G18G26A428 | Self::J873G18G26B123 => COMMON26_REGION_VIEW_LOW_ADDRS,
-            Self::J714G17S26A428 | Self::J714G17S26B123 | Self::J700G17P | Self::J813G17G25G76 => {
+            Self::J714G17S26A428
+            | Self::J714G17S26B123
+            | Self::J714G17S26C5035
+            | Self::J700G17P
+            | Self::J813G17G25G76 => {
                 REGION_VIEW_LOW_ADDRS
             }
         }
@@ -192,7 +207,7 @@ impl RootProfile {
     /// Status-config layout of the M5 graph built for this profile.
     pub(crate) const fn m5_status_config(self) -> &'static M5StatusConfigMap {
         match self {
-            Self::J714G17S26B123 => &M5_26B123_STATUS_CONFIG,
+            Self::J714G17S26B123 | Self::J714G17S26C5035 => &M5_26B123_STATUS_CONFIG,
             Self::J714G17S26A428
             | Self::J700G17P
             | Self::J813G17G25G76
@@ -960,7 +975,8 @@ pub(crate) fn encode_main_config_for_profile(
                 RootProfile::J873G18G26A428
                 | RootProfile::J873G18G26B123
                 | RootProfile::J714G17S26A428
-                | RootProfile::J714G17S26B123 => COMMON26_MAIN_SECONDARY_KIND,
+                | RootProfile::J714G17S26B123
+                | RootProfile::J714G17S26C5035 => COMMON26_MAIN_SECONDARY_KIND,
             });
             if let Some(layout) = profile.m5_layout() {
 
@@ -1659,12 +1675,142 @@ const fn relative_frequency(states: &[M5PerfState; 14], floor: usize) -> [u32; 1
     values
 }
 
-fn encode_m5_aux_perf_states(board: &Board, out: &mut [u8]) {
+/// The performance rows the HW data carries: the board's tables, or the same states with the
+/// voltages the boot loader read from this part's ADT ([`M5PerfRows::with_loader_voltages`]).
+#[derive(Clone, Copy)]
+pub(crate) struct M5PerfRows {
+    states: [M5PerfState; 14],
+    aux: Option<[M5AuxPerfState; 14]>,
+}
+
+/// One operating point of a loader-filled DT table: Hz, and µV per voltage cell.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LoaderOpp {
+    pub(crate) hz: u64,
+    pub(crate) core_uv: [u32; M5_PERF_LANES],
+    pub(crate) sram_uv: [u32; M5_PERF_LANES],
+    /// Cells of `opp-microvolt`.
+    pub(crate) cells: usize,
+    /// Cells of `opp-microvolt-sram`, 0 where the table has none.
+    pub(crate) sram_cells: usize,
+}
+
+/// Why loader-filled operating points were not taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LoaderOppError {
+    /// The DT tables are still the zero placeholders: no loader filled them.
+    NotFilled,
+    /// A table has the wrong number of states or voltage cells.
+    Shape,
+    /// The state's frequency is not the board's.
+    State(usize),
+    /// The state's voltage is not whole mV or is far from the board's.
+    Voltage(usize),
+}
+
+/// How far a loader voltage may lie from the board's table. Parts of one board differ by a few
+/// steps of 5 mV (the K116s is 15 mV from the J714 table at most); more than this is a table
+/// from another part or a misread ADT, not calibration.
+const LOADER_VOLTAGE_SLACK_MV: u32 = 50;
+
+fn loader_mv(uv: u32, board_mv: u32) -> Option<u32> {
+    let mv = uv / 1000;
+    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV).then_some(mv)
+}
+
+fn loader_opps_unfilled(opps: &[LoaderOpp]) -> bool {
+    opps.iter().all(|opp| opp.hz == 0 && opp.core_uv.iter().chain(&opp.sram_uv).all(|&uv| uv == 0))
+}
+
+impl M5PerfRows {
+    /// The board's own tables.
+    pub(crate) fn of_board(board: &Board) -> Self {
+        Self { states: *board.perf_states, aux: board.aux_perf_states.copied() }
+    }
+
+    /// The board's states with the loader's voltages. `main` is the GPU's operating points (one
+    /// core and one SRAM cell per voltage table); `aux` the CS/AFR domain's (one core cell per
+    /// lane) and its SRAM floor in µV, which a board with CS/AFR domains must have. Every
+    /// frequency must be the board's: only the voltages are per part.
+    pub(crate) fn with_loader_voltages(
+        board: &Board,
+        main: &[LoaderOpp],
+        aux: Option<(&[LoaderOpp], u32)>,
+    ) -> Result<Self, LoaderOppError> {
+        if loader_opps_unfilled(main) {
+            return Err(LoaderOppError::NotFilled);
+        }
+        let mut rows = Self::of_board(board);
+        let used = board.perf_state_count as usize + 1;
+        if main.len() != used {
+            return Err(LoaderOppError::Shape);
+        }
+        for (state, opp) in main.iter().enumerate() {
+            let row = &mut rows.states[state];
+            if opp.cells != board.perf_tables || opp.sram_cells != board.perf_tables {
+                return Err(LoaderOppError::Shape);
+            }
+            if opp.hz != u64::from(row.0) * 1_000_000 {
+                return Err(LoaderOppError::State(state));
+            }
+            for table in 0..board.perf_tables {
+                row.1[table] = loader_mv(opp.core_uv[table], row.1[table])
+                    .ok_or(LoaderOppError::Voltage(state))?;
+                row.2[table] = loader_mv(opp.sram_uv[table], row.2[table])
+                    .ok_or(LoaderOppError::Voltage(state))?;
+            }
+        }
+
+        let Some(board_aux) = rows.aux.as_mut() else {
+            return Ok(rows);
+        };
+        let (opps, floor_uv) = aux.ok_or(LoaderOppError::Shape)?;
+        if opps.len() != board_aux.len() || floor_uv % 1000 != 0 {
+            return Err(LoaderOppError::Shape);
+        }
+        let floor = floor_uv / 1000;
+        let lanes = if board_aux.iter().any(|state| state.1[1] != 0) { 2 } else { 1 };
+        for (state, opp) in opps.iter().enumerate() {
+            let row = &mut board_aux[state];
+            if opp.cells != lanes {
+                return Err(LoaderOppError::Shape);
+            }
+            if opp.hz != u64::from(row.0) * 1_000_000 {
+                return Err(LoaderOppError::State(state));
+            }
+            for lane in 0..lanes {
+                let core = loader_mv(opp.core_uv[lane], row.1[lane])
+                    .ok_or(LoaderOppError::Voltage(state))?;
+                // The SRAM rule the board tables follow: the floor, or the core voltage above it.
+                // A floor far from the board's (zero, or misread) shows in the result.
+                let sram = core.max(floor);
+                if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {
+                    return Err(LoaderOppError::Voltage(state));
+                }
+                row.1[lane] = core;
+                row.2[lane] = sram;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// States whose voltages differ from the board's tables.
+    pub(crate) fn changed_states(&self, board: &Board) -> usize {
+        let main = self.states.iter().zip(board.perf_states.iter()).filter(|(a, b)| a != b);
+        let aux = match (&self.aux, board.aux_perf_states) {
+            (Some(a), Some(b)) => a.iter().zip(b.iter()).filter(|(a, b)| a != b).count(),
+            _ => 0,
+        };
+        main.count() + aux
+    }
+}
+
+fn encode_m5_aux_perf_states(perf: &M5PerfRows, out: &mut [u8]) {
     let table = &mut out[M5_HW_AUX_PERF_STATE..
         M5_HW_AUX_PERF_STATE + M5_HW_AUX_PERF_STATE_SIZE];
     table.fill(0);
     // Without CS/AFR domains (M5) the table stays zero, as in the J813's 25G76 HW data.
-    let Some(aux_perf_states) = board.aux_perf_states else {
+    let Some(aux_perf_states) = perf.aux.as_ref() else {
         return;
     };
     put_u32(table, 0, 13);
@@ -1816,8 +1962,29 @@ const _: () = {
     }
 };
 
-/// The InitData layout of one M5 firmware build: its allocation size table and the packed
-/// clusters derived from it.
+/// The HW data of the 27.3 beta 1 firmware (26C5035r) is 26A428's with one u32 inserted at 0x2720
+/// ([`M5_26C5035_HW_FORCED_IDLE_TIMEOUT`]): every later field moves by 4 (the kick-shared pointer
+/// from 0x27dc to 0x27e0, the last moved word from 0x2846 to 0x284a), and the four zero bytes past
+/// 0x284c fall off the end.
+pub(crate) const M5_26C5035_HW_DATA_BANDS: &[LayoutBand] = &[
+    band(0x0000, 0x2720, 0, Evidence::Inferred),
+    band(0x2720, 0x284c, 4, Evidence::Inferred),
+];
+
+/// The 26C5035r HW data word for the time the GPU may take to reach a forced idle after a sleep
+/// request, ms; 0 disables the wait. 26A428 and 26B123 HW data have no such word.
+pub(crate) const M5_26C5035_HW_FORCED_IDLE_TIMEOUT: usize = 0x2720;
+
+/// The forced-idle wait written to the HW data, in seconds (5000 ms).
+pub(crate) const M5_GPU_TIMEOUT_SECONDS: u32 = 5;
+
+/// The forced-idle word for a wait of `seconds`: seconds x 1000 ms, saturating to u32::MAX.
+pub(crate) const fn m5_forced_idle_timeout_ms(seconds: u32) -> u32 {
+    seconds.saturating_mul(1000)
+}
+
+/// The InitData layout of one M5 firmware build: its allocation size table, the packed clusters
+/// derived from it, and how its HW data differs from the 26A428 encoding.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct M5Layout {
     /// The allocation size table.
@@ -1826,14 +1993,24 @@ pub(crate) struct M5Layout {
     pub(crate) shared: SharedClusterLayout,
     /// The private cluster.
     pub(crate) private: PrivateClusterLayout,
+    /// Moves the 26A428 HW data encoding to this build's offsets; empty where they are the same.
+    pub(crate) hw_data_bands: &'static [LayoutBand],
+    /// Words this build adds to HW data, at this build's offsets.
+    pub(crate) hw_data_words: &'static [(usize, u32)],
 }
 
 impl M5Layout {
-    const fn new(sizes: [usize; 24]) -> Self {
+    const fn new(
+        sizes: [usize; 24],
+        hw_data_bands: &'static [LayoutBand],
+        hw_data_words: &'static [(usize, u32)],
+    ) -> Self {
         Self {
             sizes,
             shared: shared_cluster_layout(&sizes),
             private: private_cluster_layout(&sizes),
+            hw_data_bands,
+            hw_data_words,
         }
     }
 
@@ -1891,25 +2068,51 @@ impl M5Layout {
     pub(crate) const fn status_b_span(&self) -> usize {
         self.private.roles[0].status_a - self.private.status_b
     }
+
+    /// Where this build's HW data holds the field the 26A428 encoding holds at `offset`.
+    pub(crate) const fn hw_data_offset(&self, offset: usize) -> Option<usize> {
+        if self.hw_data_bands.is_empty() {
+            return Some(offset);
+        }
+        relocate_by_bands(self.hw_data_bands, offset)
+    }
 }
 
 /// The 27.0 (26A428) M5 layout.
-pub(crate) const M5_LAYOUT_26A428: M5Layout = M5Layout::new(ABI_ALLOCATION_SIZES_26A428_M5);
+pub(crate) const M5_LAYOUT_26A428: M5Layout =
+    M5Layout::new(ABI_ALLOCATION_SIZES_26A428_M5, &[], &[]);
 
 /// The 27.2 (26B123) M5 layout.
-pub(crate) const M5_LAYOUT_26B123: M5Layout = M5Layout::new(ABI_ALLOCATION_SIZES_26B123_M5);
+pub(crate) const M5_LAYOUT_26B123: M5Layout =
+    M5Layout::new(ABI_ALLOCATION_SIZES_26B123_M5, &[], &[]);
+
+/// The 27.3 beta 1 (26C5035r) M5 layout.
+pub(crate) const M5_LAYOUT_26C5035: M5Layout = M5Layout::new(
+    ABI_ALLOCATION_SIZES_26B123_M5,
+    M5_26C5035_HW_DATA_BANDS,
+    &[(
+        M5_26C5035_HW_FORCED_IDLE_TIMEOUT,
+        m5_forced_idle_timeout_ms(M5_GPU_TIMEOUT_SECONDS),
+    )],
+);
 
 const _: () = {
     // The bundle and the private cluster keep the sizes of their fixed windows.
     assert!(M5_LAYOUT_26B123.shared.total == M5_LAYOUT_26A428.shared.total);
     assert!(M5_LAYOUT_26B123.private.total == M5_LAYOUT_26A428.private.total);
+    assert!(M5_LAYOUT_26C5035.shared.total == M5_LAYOUT_26A428.shared.total);
+    assert!(M5_LAYOUT_26C5035.private.total == M5_LAYOUT_26A428.private.total);
+    assert!(matches!(
+        M5_LAYOUT_26C5035.hw_data_offset(M5_KICK_SHARED_POINTER),
+        Some(0x27e0)
+    ));
 };
 
 const _: () = {
     use super::super::variant::M5Layouts;
     // Every M5 build's policy map and status-config map fill the allocations of its size table,
     // and the policy starts where the encoders write its 26A428 form.
-    let builds = [M5Layouts::V26A428, M5Layouts::V26B123];
+    let builds = [M5Layouts::V26A428, M5Layouts::V26B123, M5Layouts::V26C5035];
     let mut index = 0;
     while index < builds.len() {
         let profile = RootProfile::for_m5_layouts(builds[index]);
@@ -1937,8 +2140,12 @@ pub(crate) const M5_HW_DATA_SIZE: usize = ABI_ALLOCATION_SIZES_26A428_M5[ALLOC_H
 pub(crate) const M5_KICK_SHARED_SIZE: usize = 0x2000;
 pub(crate) const M5_KICK_SHARED_POINTER: usize = 0x27dc;
 
-pub(crate) fn set_m5_kick_shared(board: &Board, out: &mut [u8], address: u64)
-    -> Result<(), InitdataError> {
+pub(crate) fn set_m5_kick_shared(
+    layout: &M5Layout,
+    board: &Board,
+    out: &mut [u8],
+    address: u64,
+) -> Result<(), InitdataError> {
     if out.len() != M5_HW_DATA_SIZE {
         return Err(InitdataError::BufferSize);
     }
@@ -1949,7 +2156,10 @@ pub(crate) fn set_m5_kick_shared(board: &Board, out: &mut [u8], address: u64)
     if address & (UAT_PAGE_SIZE as u64 - 1) != 0 {
         return Err(InitdataError::AddressOutOfRange);
     }
-    put_u64(out, hw_offset(board, M5_KICK_SHARED_POINTER), address);
+    let offset = layout
+        .hw_data_offset(hw_offset(board, M5_KICK_SHARED_POINTER))
+        .ok_or(InitdataError::BufferSize)?;
+    put_u64(out, offset, address);
     Ok(())
 }
 
@@ -2203,6 +2413,7 @@ pub(crate) const fn m5_graph(layouts: M5Layouts) -> &'static Graph {
     match layouts {
         M5Layouts::V26A428 => &M5_GRAPH,
         M5Layouts::V26B123 => &M5_GRAPH_26B123,
+        M5Layouts::V26C5035 => &M5_GRAPH_26C5035,
     }
 }
 
@@ -2222,6 +2433,9 @@ const fn graph_for_m5_layout(layouts: M5Layouts, layout: &M5Layout) -> Graph {
 
 pub(crate) const M5_GRAPH_26B123: Graph =
     graph_for_m5_layout(M5Layouts::V26B123, &M5_LAYOUT_26B123);
+
+pub(crate) const M5_GRAPH_26C5035: Graph =
+    graph_for_m5_layout(M5Layouts::V26C5035, &M5_LAYOUT_26C5035);
 
 /// The common 26A428 build (J873's interface; the J813).
 pub(crate) const COMMON26_GRAPH: Graph = Graph {
@@ -3146,6 +3360,41 @@ pub(crate) fn relayout_m5_policy(
     Ok(())
 }
 
+/// Moves an HW data encoding by `bands`, which are in ascending order and move their bytes up by
+/// non-negative deltas, none smaller than the band before it. The bytes no band moves anything to
+/// are cleared; the bytes past the last band have to be zero, as the move drops them.
+fn relocate_hw_data(bands: &[LayoutBand], out: &mut [u8]) -> Result<(), InitdataError> {
+    let Some(last) = bands.last() else {
+        return Ok(());
+    };
+    let dropped = out.get(last.end..).ok_or(InitdataError::BufferSize)?;
+    if dropped.iter().any(|byte| *byte != 0) {
+        return Err(InitdataError::BufferSize);
+    }
+    let mut floor = (0, 0);
+    for band in bands {
+        let delta = usize::try_from(band.delta).map_err(|_| InitdataError::BufferSize)?;
+        if band.start < floor.0 || band.end < band.start || delta < floor.1 {
+            return Err(InitdataError::BufferSize);
+        }
+        if band.end + delta > out.len() {
+            return Err(InitdataError::BufferSize);
+        }
+        floor = (band.end, delta);
+    }
+    for band in bands.iter().rev() {
+        out.copy_within(band.start..band.end, band.start + band.delta as usize);
+    }
+    let mut moved = 0;
+    for band in bands {
+        let start = band.start + band.delta as usize;
+        out[moved..start].fill(0);
+        moved = band.end + band.delta as usize;
+    }
+    out[moved..].fill(0);
+    Ok(())
+}
+
 pub(crate) const J714_GPU_POWER_SAMPLE_PERIOD_AIC_CLOCKS: u32 = 200_000;
 
 pub(crate) const J714_GPU_PERF_BASE_PSTATE: u32 = 1;
@@ -3493,9 +3742,8 @@ impl Board {
     /// [`super::compute::kick_tuple`] gives them. Any other graph family keeps them off until its
     /// kicks are known to take that form.
     /// - The common interface (the J813) encodes its kicks in its own forms
-    ///   ([`Board::j813_forms`]): it already gives explicit dependencies the completion class,
-    ///   but its kicks carry no submission sequence and no retired-parent relaxation, which the
-    ///   M5 graph's form adds, so its waits stay on the host.
+    ///   ([`Board::j813_forms`]) and has no retired-parent relaxation, which the M5 graph's form
+    ///   adds; its waits stay in firmware by [`Board::firmware_cross_waits`] instead.
     /// - The G17D host encodings ([`Board::g17d_forms`]) run compute only with the qualified
     ///   tuple and the entry-signal gate, and take their firmware waits in the pipelined class
     ///   ([`super::compute::explicit_dependency`]); the counted G17S form's tuple does not apply
@@ -3516,6 +3764,17 @@ impl Board {
     /// forms rather than the M5 Pro's (read out of its own kicks under aura).
     pub(crate) const fn j813_forms(&self) -> bool {
         self.chip_id == 0x8142
+    }
+
+    /// Whether a kick's waits on other queues' and the other engine's kicks stay in firmware
+    /// (the completion class) instead of on the host: the [`Board::completion_inputs`] boards,
+    /// and the J813 forms ([`Board::j813_forms`]), whose compute kicks carry a nonzero
+    /// submission sequence and whose TA and 3D dependencies take the completion class, as
+    /// macOS 27.0's own J813/J815 kicks do (traced under aura). As on the M5 Pro, a
+    /// wait on another queue's compute stays in firmware only for work that declares a visible
+    /// completion (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION); others wait on the host.
+    pub(crate) const fn firmware_cross_waits(&self) -> bool {
+        self.completion_inputs() || self.j813_forms()
     }
 
     /// The board's `index`th register window.
@@ -3596,7 +3855,9 @@ pub(crate) fn encode_m5_register_map(
 }
 
 pub(crate) fn encode_m5_hw_data(
+    layout: &M5Layout,
     board: &Board,
+    perf: &M5PerfRows,
     aliases: [G17PKsmCompletionAliases; M5_25G76_COMPLETION_QUEUE_COUNT],
     qos_high: u64,
     windows: &[M5RegisterWindow],
@@ -3637,7 +3898,7 @@ pub(crate) fn encode_m5_hw_data(
     put_u32(g18, 0x10dc, board.gpu_cores);
     put_u32(g18, 0x283a, 1);
     put_u32(g18, 0x283e, 1);
-    let states = board.perf_states;
+    let states = &perf.states;
     // Off and the board's `perf_state_count` states: the rows above them stay zero, as in macOS
     // 27.0's J813 bundle, whose twelve states leave state 13 empty where the padded table repeats
     // its top state. (Every other board has 13 states, so all fourteen rows.)
@@ -3662,11 +3923,11 @@ pub(crate) fn encode_m5_hw_data(
         put_u32(g18, COMMON26_HW_PERF_INDEX_MAP + index * 4, index as u32);
         let relative = if index < used { board.relative_frequency[index] } else { 0 };
         put_u32(g18, COMMON26_HW_PERF_RELATIVE_B + index * 4, relative);
-        if board.aux_perf_states.is_some() {
+        if perf.aux.is_some() {
             put_u32(g18, M5_HW_AUX_RELATIVE_FREQUENCY + index * 4, relative);
         }
     }
-    encode_m5_aux_perf_states(board, g18);
+    encode_m5_aux_perf_states(perf, g18);
     let table = COMMON26_KSM_COMPLETION_TABLE_OFFSET;
     g18[table..table + completion.len()].copy_from_slice(&completion);
     put_u64(g18, COMMON26_QOS_POINTER_OFFSET, qos_high);
@@ -3700,6 +3961,14 @@ pub(crate) fn encode_m5_hw_data(
     }
     // The inherited J813 minimum parameter-buffer size is replaced per board.
     put_u32(out, hw_offset(board, 0x26b0), board.min_parameter_buffer);
+    // Apply any build-specific HW data layout relocation and inserted words.
+    relocate_hw_data(layout.hw_data_bands, out)?;
+    for &(offset, value) in layout.hw_data_words {
+        if offset + 4 > out.len() {
+            return Err(InitdataError::BufferSize);
+        }
+        put_u32(out, offset, value);
+    }
     Ok(())
 }
 

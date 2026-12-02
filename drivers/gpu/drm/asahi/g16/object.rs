@@ -397,6 +397,8 @@ pub(crate) struct Factory {
     render_cmds: Arc<super::resources::RenderCmds>,
     compute_cmds: Arc<super::resources::ComputeCmds>,
     compute_uma_pool: Arc<super::resources::ComputeUmaPool>,
+    render_uma_pool: Arc<super::resources::RenderUmaPool>,
+    pb_record_pool: Arc<super::resources::PbRecordPool>,
 }
 
 impl Factory {
@@ -419,6 +421,7 @@ impl Factory {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            charges: KVec::new(),
         }
     }
 
@@ -442,6 +445,7 @@ impl Factory {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            charges: KVec::new(),
         }
     }
 
@@ -467,6 +471,7 @@ impl Factory {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            charges: KVec::new(),
         }
     }
 
@@ -493,6 +498,14 @@ impl Factory {
 
     pub(crate) fn compute_uma_pool(&self) -> &Arc<super::resources::ComputeUmaPool> {
         &self.compute_uma_pool
+    }
+
+    pub(crate) fn render_uma_pool(&self) -> &Arc<super::resources::RenderUmaPool> {
+        &self.render_uma_pool
+    }
+
+    pub(crate) fn pb_record_pool(&self) -> &Arc<super::resources::PbRecordPool> {
+        &self.pb_record_pool
     }
 }
 
@@ -522,6 +535,8 @@ pub(crate) struct Objects {
     error: Option<Error>,
     /// Host-window pages backed by objects.
     pages: usize,
+    /// The charges of private objects sized by the VM's client, held as long as their backing.
+    charges: KVec<crate::memacct::Charge>,
 }
 
 impl Objects {
@@ -544,6 +559,7 @@ impl Objects {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            charges: KVec::new(),
         })
     }
 
@@ -553,6 +569,8 @@ impl Objects {
         render_cmds: Arc<super::resources::RenderCmds>,
         compute_cmds: Arc<super::resources::ComputeCmds>,
         compute_uma_pool: Arc<super::resources::ComputeUmaPool>,
+        render_uma_pool: Arc<super::resources::RenderUmaPool>,
+        pb_record_pool: Arc<super::resources::PbRecordPool>,
     ) -> Factory {
         self.sealed = true;
         Factory {
@@ -563,6 +581,8 @@ impl Objects {
             render_cmds,
             compute_cmds,
             compute_uma_pool,
+            render_uma_pool,
+            pb_record_pool,
         }
     }
 
@@ -574,6 +594,7 @@ impl Objects {
         self.alloc_private_in(req, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn alloc_dynamic_client(&mut self, size: usize) -> Result<Arc<FwObject>> {
         self.alloc_private_in(
             Request {
@@ -587,6 +608,46 @@ impl Objects {
             },
             Some(hw::client::DYNAMIC),
         )
+    }
+
+    /// Maps an existing uncached firmware object into this arena's user VM at fixed `gva` inside
+    /// [`hw::client::DYNAMIC`] with a trailing guard page.
+    ///
+    /// Used by [`super::pools::PbEpoch`] to alias a persistent context-0 `Class::Shared` PB page
+    /// list at its record set's immutable `pages_gpu` address while the epoch owns the record set;
+    /// dropping this `Objects` unmaps the client alias before the record lease can be recycled.
+    pub(crate) fn map_client_at(&mut self, object: &Arc<FwObject>, gva: u64) -> Result {
+        if object.cached_cpu || object.offset != 0 {
+            return Err(EINVAL);
+        }
+        let bytes = object.bytes;
+        if bytes == 0 || bytes & (hw::PAGE as usize - 1) != 0 || gva & (hw::PAGE - 1) != 0 {
+            return Err(EINVAL);
+        }
+        let end = gva
+            .checked_add(bytes as u64)
+            .and_then(|end| end.checked_add(hw::PAGE))
+            .ok_or(EOVERFLOW)?;
+        if gva < hw::client::DYNAMIC.start || end > hw::client::DYNAMIC.end {
+            return Err(EINVAL);
+        }
+        let vm = self
+            .private
+            .as_ref()
+            .and_then(|private| private.vm.as_ref())
+            .ok_or(EINVAL)?
+            .clone();
+        self.mappings.reserve(1, GFP_KERNEL)?;
+        let mapping = vm.map_at(
+            gva,
+            bytes,
+            &object.gem(),
+            mmu::Prot::from_pte(pte::LEAF_NC),
+            true,
+        )?;
+        let _ = self.mappings.push_within_capacity(mapping);
+        wmb();
+        Ok(())
     }
 
     fn alloc_private_in(
@@ -635,8 +696,25 @@ impl Objects {
         // A firmware-cached record needs a cacheable host view of the same pages (the host and
         // firmware caches are coherent, as for G13-G15 private objects); every other private
         // class keeps its write-combined view.
+        // A client VM's arena is client memory: admitted against, and counted for, its client
+        // instead of the device's kernel total.
+        let client = self
+            .private
+            .as_ref()
+            .and_then(|private| private.vm.as_ref())
+            .and_then(|vm| vm.memory_client());
+        let charge = match client {
+            Some(client) => {
+                self.charges.reserve(1, GFP_KERNEL)?;
+                let commit = crate::memacct::LEDGER.admit(client, bytes as u64)?;
+                Some(crate::memacct::Charge::user(commit, None))
+            }
+            None => None,
+        };
         let mut backing = if req.class == Class::FwCoherent {
             gem::new_kernel_object(&self.dev, bytes)?
+        } else if charge.is_some() {
+            gem::new_kernel_object_wc_user_charged(&self.dev, bytes)?
         } else {
             gem::new_kernel_object_wc(&self.dev, bytes)?
         };
@@ -750,6 +828,13 @@ impl Objects {
             cached_cpu,
         }));
         let _ = self.retained.push_within_capacity(object.clone());
+        // Held only once nothing can fail any more: an earlier error frees the backing, and a
+        // held charge left behind in a container that lives on would count memory that is gone.
+        // `charges` has room reserved; a charge that could not be kept uncharges on drop.
+        if let Some(charge) = charge {
+            charge.set_held(true);
+            let _ = self.charges.push_within_capacity(charge);
+        }
         self.pages += bytes / hw::PAGE as usize;
         Ok(object)
     }

@@ -33,7 +33,7 @@ use kernel::{
 
 use super::channel::Channel;
 use super::engine::{complete, now_ns, rmb, Flight, Lap};
-use super::fw::graph::{manager, notifier, notifier_page, qstate};
+use super::fw::graph::{manager, qstate};
 use super::job::{self, Completions, Job};
 use super::recovery::logic::{Retirement, ABORT_GRACE_NS};
 use super::regs::EngineState;
@@ -329,16 +329,14 @@ impl Shared {
                 // If an EP 0x20 event retired an older flight while later flights remain active,
                 // or arrived before the oldest receipt became visible, arm a short repoll so
                 // trailing completions never fall back to `resnap_us`. A ready job this
-                // publication left waiting on TA wave or slot headroom repolls as soon as
+                // publication left waiting on slot headroom repolls as soon as
                 // `poll_step()` would rearm it, not a full `resnap_us` later.
                 if let Some(us) = coalesce_us {
                     self.rearm_after(us.min(self.rearm_us(false)));
                 } else {
                     let paced = !firmware.engine.frozen
                         && !firmware.engine.pending.is_empty()
-                        && (firmware.engine.slot_wait
-                            || firmware.engine.ta_wave_wait
-                            || firmware.engine.held_wait);
+                        && (firmware.engine.slot_wait || firmware.engine.held_wait);
                     self.rearm(
                         firmware.engine.chan_wait
                             || restored_event
@@ -740,8 +738,7 @@ impl Firmware {
         // Skip redundant `publish_checked()` walks on busy polls where nothing could have
         // unblocked `engine.pending`. Standby release wakes `Cache::prepare` waiters, which
         // enter `submit_locked()` directly. `publish_woke` covers external state changes
-        // including a closed VM's final reservation release. `ta_wave_ready()` wakes
-        // TA-wave-paced renders when a `0x70` TA pass finishes while FS is still running.
+        // including a closed VM's final reservation release.
         let coalesce_due = self.engine.coalesce_deadline_ns != 0
             && (!evented || now >= self.engine.coalesce_deadline_ns);
         let should_publish = !self.engine.pending.is_empty()
@@ -752,7 +749,6 @@ impl Firmware {
                 || unfrozen
                 || scrub_woke
                 || publish_woke
-                || self.ta_wave_ready()
                 || coalesce_due
                 || housekeeping_due);
         let published = if should_publish {
@@ -776,8 +772,7 @@ impl Firmware {
         published?;
         // A TA-only (0x70) EP 0x20 interrupt while FS is still running does not signal flight
         // retirement: avoid burning the receipt-tail spin or arming a short repoll storm for it,
-        // unless a render queue is actively waiting on TA wave headroom (`ta_wave_wait`) or a
-        // ready job waits behind its own VM's flights (`held_wait`).
+        // unless a ready job waits behind its own VM's flights (`held_wait`).
         let non_terminal_only = !retired_any
             && term_before.is_some()
             && self.events.stage_events != stage_before
@@ -785,7 +780,6 @@ impl Firmware {
             && !self.oldest_stamp_reached()
             && !self.recovery.receipt_fault
             && !recovery_pending
-            && !self.engine.ta_wave_wait
             && !self.engine.held_wait;
         // After an EP 0x20 event, retry up to `EVENT_RETIRE_POLLS` times (outside the device
         // lock) only while no flight has retired yet and flights remain in flight. Once any
@@ -812,16 +806,14 @@ impl Firmware {
         }
         // If a terminal EP 0x20 event arrived with flights outstanding and nothing retired within
         // the trailing polls, or a ready same-VM pending job is blocked on slot/flight/work-ring
-        // or TA-wave headroom, or held behind its own VM's flights, repoll at `repoll_us`
-        // instead of sleeping `resnap_us`.
+        // headroom, or held behind its own VM's flights, repoll at `repoll_us` instead of
+        // sleeping `resnap_us`.
         self.engine.short_repoll = !self.engine.flights.is_empty()
             && !self.engine.frozen
             && !non_terminal_only
             && ((evented && had_flights && !retired_any)
                 || (!self.engine.pending.is_empty()
-                    && (self.engine.slot_wait
-                        || self.engine.ta_wave_wait
-                        || self.engine.held_wait)));
+                    && (self.engine.slot_wait || self.engine.held_wait)));
         Ok(!self.engine.flights.is_empty()
             || self.engine.chan_wait
             || self.recovery.needs_repoll()
@@ -884,15 +876,6 @@ impl Firmware {
         Some((compute, render))
     }
 
-    /// Whether a render job paused by TA wave pacing has enough TA headroom to publish
-    /// the next wave without dribbling 1-pass stub flights.
-    fn ta_wave_ready(&self) -> bool {
-        let cap = self.active_ta_wave_cap();
-        self.engine.ta_wave_wait
-            && self.ta_pending_passes()
-                <= cap.saturating_sub(super::hw::sizes::TA_WAVE_REFILL_HEADROOM)
-    }
-
     /// Cheap single-stage stamp check for the oldest compute pipe 0/1 and oldest render flights'
     /// terminal stages so `submit_locked()` can eagerly retire finished work without scanning
     /// all rings when nothing has completed.
@@ -925,10 +908,7 @@ impl Firmware {
         rmb();
         for p in 0..super::hw::sizes::COMPUTE_PIPES {
             if let Some(f) = oldest_compute[p] {
-                if let Ok(obs) = self.graph.compute[p]
-                    .notifier
-                    .r32(notifier_page::COMPUTE_STAMP)
-                {
+                if let Ok(obs) = self.graph.compute[p].user_stamp.r32(0) {
                     let reached = if compute_behind[p] {
                         stamp_reached(obs, f.target, self.engine.target[p])
                     } else {
@@ -941,7 +921,7 @@ impl Firmware {
             }
         }
         if let Some(f) = oldest_render {
-            if let Ok(obs) = self.graph.render.fw_stamp[1].r32(0) {
+            if let Ok(obs) = self.graph.render.user_stamp[1].r32(0) {
                 let reached = if render_behind {
                     stamp_reached(obs, f.fs_target, self.engine.fs_target)
                 } else {
@@ -1294,23 +1274,26 @@ impl Firmware {
                 || f.rec[2] != self.channels.producer(Channel::Compute);
             let g = &self.graph.compute[pipe];
             // Compute `fw_stamp` is ASC-cached (`FwCached`), matching macOS 26B123; the host
-            // checks the uncached compute service stamp that firmware stores strictly after
-            // updating `fw_stamp` and completing work-item, microsequence, and UMA accesses.
+            // checks the uncached compute service stamp (`user_stamp`) that firmware stores
+            // strictly after updating `fw_stamp` and completing work-item, microsequence, and UMA
+            // accesses.
             if pipe_behind {
                 let tail = self.engine.target[pipe];
-                let stamp = g.notifier.r32(notifier_page::COMPUTE_STAMP)?;
-                if !stamp_reached(stamp, f.target, tail)
+                if !stamp_reached(g.user_stamp.r32(0)?, f.target, tail)
                     || !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
                     || !(f.chan_settled
                         || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
                 {
                     return Ok(Retirement::Pending);
                 }
+                // The service stamp alone authenticates the receipt: its target is this pipe's
+                // own ordinal, and the firmware stores it only after its last access to the
+                // command's work item, microsequence and UMA descriptor. The cached notifier
+                // record's context word is written back only when the record is unlinked, so
+                // the host cannot read it reliably.
                 rmb();
-                full &= stamp != f.target
-                    || g.notifier.r32(notifier_page::COMPUTE_CONTEXT)? == f.job.vm.slot;
             } else {
-                if g.notifier.r32(notifier_page::COMPUTE_STAMP)? != f.target
+                if g.user_stamp.r32(0)? != f.target
                     || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
                     || !(f.chan_settled
                         || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
@@ -1318,7 +1301,6 @@ impl Firmware {
                     return Ok(Retirement::Pending);
                 }
                 rmb();
-                full &= g.notifier.r32(notifier_page::COMPUTE_CONTEXT)? == f.job.vm.slot;
             }
             let count = f.claims.slot_count as usize;
             full &= count != 0 && count == f.computes as usize;
@@ -1384,59 +1366,97 @@ impl Firmware {
                 .is_some();
             let g = &self.graph.render;
             let a = f.pb_slot as usize;
+            // Render `fw_stamp[1]` (FS) is ASC-cached (`FwCoherent`), while `fw_stamp[0]` (TA)
+            // stays uncached (`Class::Shared`) so `ta_pending_passes()` observes per-pass TA
+            // progress across multi-pass batches. Normal flights fail fast on the uncached TA/FS
+            // service stamps (`user_stamp`) written by the notifier service after firmware
+            // descriptor and PB bookkeeping, with zero `fw_stamp` reads. Suspect post-recovery
+            // flights with a stale service stamp sync and check `fw_stamp[1]` (plus uncached
+            // `fw_stamp[0]`) as independent stage-completion witnesses alongside uncached TA/FS
+            // queue receipts so a still-running suspect render never enters abort grace before
+            // both stages pass, while keeping both service stamps required for
+            // `Retirement::Full`. Service stamps are device-wide draw stamps, so a stamp names one
+            // flight; the notifier records are never read.
             if render_behind {
                 let e = &self.engine;
                 // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                if !stamp_reached(g.fw_stamp[1].r32(0)?, f.fs_target, e.fs_target)
-                    || !stamp_reached(g.fw_stamp[0].r32(0)?, f.ta_target, e.ta_target)
-                    || !self.queue_passed(Channel::Ta, &g.qstate[0], &g.qinfo[0], f)?
+                let fs_reached = stamp_reached(g.user_stamp[1].r32(0)?, f.fs_target, e.fs_target);
+                if !f.recovery_suspect && !fs_reached {
+                    return Ok(Retirement::Pending);
+                }
+                let ta_reached = stamp_reached(g.user_stamp[0].r32(0)?, f.ta_target, e.ta_target);
+                if !f.recovery_suspect && !ta_reached {
+                    return Ok(Retirement::Pending);
+                }
+                if f.recovery_suspect {
+                    let fs_stage = fs_reached || {
+                        g.fw_stamp[1].sync_for_cpu(0, 4)?;
+                        stamp_reached(g.fw_stamp[1].r32(0)?, f.fs_target, e.fs_target)
+                    };
+                    if !fs_stage {
+                        return Ok(Retirement::Pending);
+                    }
+                    let ta_stage = ta_reached
+                        || stamp_reached(g.fw_stamp[0].r32(0)?, f.ta_target, e.ta_target);
+                    if !ta_stage {
+                        return Ok(Retirement::Pending);
+                    }
+                }
+                if !self.queue_passed(Channel::Ta, &g.qstate[0], &g.qinfo[0], f)?
                     || !self.queue_passed(Channel::Fs, &g.qstate[1], &g.qinfo[1], f)?
                 {
                     return Ok(Retirement::Pending);
                 }
                 rmb();
-                let fs_stamp = g.notifier.r32(notifier_page::FS_STAMP)?;
-                let ta_stamp = g.notifier.r32(notifier_page::TA_STAMP)?;
-                full &= stamp_reached(fs_stamp, f.fs_target, e.fs_target)
-                    && (fs_stamp != f.fs_target
-                        || g.notifier
-                            .r32(notifier_page::FS_RECORD + notifier::CONTEXT)?
-                            == f.job.vm.slot)
-                    && stamp_reached(ta_stamp, f.ta_target, e.ta_target)
-                    && (ta_stamp != f.ta_target
-                        || g.notifier.r32(notifier::CONTEXT)? == f.job.vm.slot)
+                full &= fs_reached
+                    && ta_reached
                     && f.job
                         .resources
-                        .pb_retired_at(a, f.uma_submitted)?;
+                        .pb_flight_retired(a, f.uma_submitted, f.renders, false)?;
             } else {
                 // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                if g.fw_stamp[1].r32(0)? != f.fs_target
-                    || g.fw_stamp[0].r32(0)? != f.ta_target
-                    || !self.queue_receipt(
-                        Channel::Ta,
-                        &g.qstate[0],
-                        &g.qinfo[0],
-                        f.ta_head,
-                        f.rec[0],
-                    )?
-                    || !self.queue_receipt(
-                        Channel::Fs,
-                        &g.qstate[1],
-                        &g.qinfo[1],
-                        f.fs_head,
-                        f.rec[1],
-                    )?
-                {
+                let fs_reached = g.user_stamp[1].r32(0)? == f.fs_target;
+                if !f.recovery_suspect && !fs_reached {
+                    return Ok(Retirement::Pending);
+                }
+                let ta_reached = g.user_stamp[0].r32(0)? == f.ta_target;
+                if !f.recovery_suspect && !ta_reached {
+                    return Ok(Retirement::Pending);
+                }
+                if f.recovery_suspect {
+                    let fs_stage = fs_reached || {
+                        g.fw_stamp[1].sync_for_cpu(0, 4)?;
+                        g.fw_stamp[1].r32(0)? == f.fs_target
+                    };
+                    if !fs_stage {
+                        return Ok(Retirement::Pending);
+                    }
+                    let ta_stage = ta_reached || g.fw_stamp[0].r32(0)? == f.ta_target;
+                    if !ta_stage {
+                        return Ok(Retirement::Pending);
+                    }
+                }
+                if !self.queue_receipt(
+                    Channel::Ta,
+                    &g.qstate[0],
+                    &g.qinfo[0],
+                    f.ta_head,
+                    f.rec[0],
+                )? || !self.queue_receipt(
+                    Channel::Fs,
+                    &g.qstate[1],
+                    &g.qinfo[1],
+                    f.fs_head,
+                    f.rec[1],
+                )? {
                     return Ok(Retirement::Pending);
                 }
                 rmb();
-                full &= g.notifier.r32(notifier_page::FS_STAMP)? == f.fs_target
-                    && g.notifier.r32(notifier_page::TA_STAMP)? == f.ta_target
-                    && g.notifier.r32(notifier::CONTEXT)? == f.job.vm.slot
-                    && g.notifier
-                        .r32(notifier_page::FS_RECORD + notifier::CONTEXT)?
-                        == f.job.vm.slot
-                    && f.job.resources.pb_retired(a)?;
+                full &= fs_reached
+                    && ta_reached
+                    && f.job
+                        .resources
+                        .pb_flight_retired(a, f.uma_submitted, f.renders, true)?;
             }
             if full {
                 let count = (f.renders as usize).min(f.claims.pass.len());
@@ -1599,6 +1619,12 @@ impl Firmware {
                         .push(super::hw::sizes::COMPUTE_PIPES + 1, f.r_fs_stamp[m]);
                 }
                 let committed = f.pb.as_ref().ok_or(EINVAL).and_then(|epoch| {
+                    f.job.resources.note_pb_retired(
+                        f.pb_slot as usize,
+                        f.uma_submitted,
+                        f.renders,
+                    )?;
+                    epoch.retire_flight();
                     self.pools.retire_flight(
                         f.pb_slot as usize,
                         epoch,
@@ -1713,6 +1739,7 @@ impl Firmware {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
             self.power.utilization.idle(self.engine.stats.idle_from_ns);
+            self.power.note_clpc_idle(self.engine.stats.idle_from_ns);
             self.power.report_work(false);
         }
         // The next prefix on the retired flight's pipe/class starts executing about now.
@@ -1865,9 +1892,7 @@ impl Firmware {
         for p in 0..CP {
             if let Some(f) = fc[p] {
                 next_progress[p] = pending(
-                    g[p].notifier
-                        .r32(notifier_page::COMPUTE_STAMP)
-                        .unwrap_or(0),
+                    g[p].user_stamp.r32(0).unwrap_or(0),
                     f.target,
                     e.target[p],
                 );
@@ -1880,8 +1905,11 @@ impl Firmware {
                 fr.ta_target,
                 e.ta_target,
             );
-            next_progress[CP + 1] =
-                pending(r.fw_stamp[1].r32(0).unwrap_or(0), fr.fs_target, e.fs_target);
+            next_progress[CP + 1] = pending(
+                r.user_stamp[1].r32(0).unwrap_or(0),
+                fr.fs_target,
+                e.fs_target,
+            );
             published[CP] = fr.published_ns;
         }
         let mut compute_moved = [false; CP];
@@ -2160,7 +2188,7 @@ impl Firmware {
             e.ordinal,
             pipe,
             e.target[pipe],
-            rd(&g.notifier, notifier_page::COMPUTE_STAMP),
+            rd(&g.user_stamp, 0),
             rd(&g.qstate, qstate::DONE),
             rd(&g.qstate, qstate::READ),
             rd(&g.qstate, qstate::WRITE),
@@ -2177,7 +2205,7 @@ impl Firmware {
         if f.is_some_and(|f| f.renders != 0) {
             dev_info!(
                 self.graph.dev.as_ref(),
-                "G16:   render: draw={} ta {:#x}/{:#x}/{:#x} done={} read={} write={} head={} ch0={}/{}; fs {:#x}/{:#x}/{:#x} done={} read={} write={} head={} ch1={}/{}; stage events={}/{}\n",
+                "G16:   render: draw={} ta {:#x}/{:#x}/{:#x} done={} read={} write={} head={} ch0={}/{}; fs {:#x}/{:#x} done={} read={} write={} head={} ch1={}/{}; stage events={}/{}\n",
                 e.draw,
                 e.ta_target,
                 rd(&r.user_stamp[0], 0),
@@ -2190,7 +2218,6 @@ impl Firmware {
                 ch.write_cell(Channel::Ta).unwrap_or(0xdeadbeef),
                 e.fs_target,
                 rd(&r.user_stamp[1], 0),
-                rd(&r.fw_stamp[1], 0),
                 rd(&r.qstate[1], qstate::DONE),
                 rd(&r.qstate[1], qstate::READ),
                 rd(&r.qstate[1], qstate::WRITE),
@@ -2319,6 +2346,12 @@ impl Firmware {
             self.slots.tilemap_clear_bytes_total()
         )?;
         writeln!(f, "type0: fs2c {} c2ta {}", s.fs2c0, s.c2ta0)?;
+        writeln!(
+            f,
+            "ta_prev: barriers {} ring_ordered {}",
+            s.ta_prev, s.ta_order
+        )?;
+        writeln!(f, "fs_ring: dep {} order {}", s.fs_dep, s.fs_order)?;
         write!(f, "horizon:")?;
         for n in s.hz.iter() {
             write!(f, " {}", n)?;
