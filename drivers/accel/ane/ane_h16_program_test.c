@@ -8,9 +8,12 @@
 
 #include "ane_h16_boot.h"
 #include "ane_h16_program.h"
+#include "ane_h16_tasks.h"
 
 #include "ane_h16_hwx_test_fixture.h"
 #include "ane_h16_add128_fixture.h"
+#include "ane_h14_add_fixture.h"
+#include "ane_h14_chain_fixture.h"
 #include "ane_h17_mobilenet_fixture.h"
 
 #define FW_IPC_DVA 0x100003d0000ULL
@@ -545,7 +548,8 @@ static struct prog_fw *fw_create_family(struct kunit *test, unsigned int family)
 	f->test = test;
 	init_waitqueue_head(&f->pipeline_wake);
 	f->soc.chip_family = family;
-	f->soc.hwx_subtype = family == 17 ? ANE_HWX_SUBTYPE_H17 : ANE_HWX_SUBTYPE_H16;
+	f->soc.hwx_subtype = family == 17 ? ANE_HWX_SUBTYPE_H17 :
+			     family == 14 ? ANE_HWX_SUBTYPE_H14 : ANE_HWX_SUBTYPE_H16;
 	f->soc.doorbell = 0x1884000;
 	f->soc.irq_status = 0x188c000;
 	f->soc.irq_ack = 0x1890000;
@@ -959,6 +963,270 @@ static void program_add128_hwx_test(struct kunit *test)
 	}
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+}
+
+/* The H14 add program and the sections h16-sections.py builds for it. */
+static struct ane_h16_hwx_snapshot *h14_add(struct kunit *test, const void *aux[],
+					    size_t aux_size[])
+{
+	struct ane_h16_hwx_snapshot *snapshot;
+	u8 *hwx;
+
+	hwx = sparse_bytes(test, h14_add_hwx_runs, ARRAY_SIZE(h14_add_hwx_runs),
+			   H14_ADD_HWX_SIZE);
+	aux[0] = sparse_bytes(test, h14_add_generic_runs, ARRAY_SIZE(h14_add_generic_runs),
+			      H14_ADD_GENERIC_SIZE);
+	aux[1] = sparse_bytes(test, h14_add_operation_runs,
+			      ARRAY_SIZE(h14_add_operation_runs), H14_ADD_OPERATION_SIZE);
+	aux[2] = sparse_bytes(test, h14_add_procedure_runs,
+			      ARRAY_SIZE(h14_add_procedure_runs), H14_ADD_PROCEDURE_SIZE);
+	aux[3] = sparse_bytes(test, h14_add_properties_runs,
+			      ARRAY_SIZE(h14_add_properties_runs), H14_ADD_PROPERTIES_SIZE);
+	aux_size[0] = H14_ADD_GENERIC_SIZE;
+	aux_size[1] = H14_ADD_OPERATION_SIZE;
+	aux_size[2] = H14_ADD_PROCEDURE_SIZE;
+	aux_size[3] = H14_ADD_PROPERTIES_SIZE;
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	if (!hwx || !aux[0] || !aux[1] || !aux[2] || !aux[3] || !snapshot ||
+	    ane_h16_hwx_snapshot_create(hwx, H14_ADD_HWX_SIZE, snapshot) ||
+	    kunit_add_action_or_reset(test, snapshot_free, snapshot))
+		return NULL;
+	return snapshot;
+}
+
+/* Check the operation section of @snapshot against its generic section. */
+static int h14_operation(struct kunit *test, const struct ane_h16_hwx_snapshot *snapshot,
+			 const void *const aux[], const size_t aux_size[])
+{
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch;
+	unsigned int count;
+	int ret;
+
+	ret = ane_h16_process_bindings(&snapshot->info, aux[ANE_H16_AUX_GENERIC],
+				       aux_size[ANE_H16_AUX_GENERIC], bindings, &count,
+				       &scratch);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (ret)
+		return ret;
+	return ane_h16_operation_validate(snapshot, &snapshot->info, aux[ANE_H16_AUX_OPERATION],
+					  aux_size[ANE_H16_AUX_OPERATION], bindings, count,
+					  &scratch);
+}
+
+/*
+ * The H14 container: a 0x890-byte descriptor whose BAR slot table names
+ * every region, eight-word task headers, segments a, b (inputs) then y
+ * (output). Slot 1 is the __TEXT/__const coefficients, slot 4 the first
+ * input, slot 5 the output and slot 6 the second input; slot 3 is empty
+ * without a scratch. A descriptor whose output slot is empty is refused.
+ * The operation section binds those slots, and LOAD then stops before the
+ * firmware sees anything: the DMA bound does not model the H14 register
+ * image.
+ */
+static void program_h14_add_hwx_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 14);
+	struct ane_h16_hwx_snapshot *snapshot, bad = {};
+	struct ane_h16_program *p = NULL;
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	const struct ane_h16_hwx *info;
+	const u8 *descriptor;
+	u8 *copy;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	snapshot = h14_add(test, aux, aux_size);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_MEMEQ(test, snapshot->digest, h14_add_hwx_sha256, SHA256_DIGEST_SIZE);
+	info = &snapshot->info;
+	KUNIT_EXPECT_EQ(test, info->subtype, ANE_HWX_SUBTYPE_H14);
+	KUNIT_EXPECT_EQ(test, info->task_header_words, 8);
+	KUNIT_EXPECT_TRUE(test, info->slot_table);
+	KUNIT_EXPECT_EQ(test, info->tasks, 1);
+	KUNIT_EXPECT_EQ(test, info->kernel.size, 0);
+	KUNIT_EXPECT_EQ(test, info->scratch.size, 0);
+	KUNIT_ASSERT_EQ(test, info->surface_count, 3);
+	KUNIT_EXPECT_EQ(test, info->surfaces[2].direction, 2);
+	descriptor = (const u8 *)snapshot->bytes + info->program_offset;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 0), info->text.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 1), info->constants.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 2), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 3), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 4),
+			info->surfaces[0].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 5),
+			info->surfaces[2].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 6),
+			info->surfaces[1].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 7), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, ANE_HWX_BAR_SLOTS), 0);
+
+	copy = kunit_kmalloc(test, H14_ADD_HWX_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	memcpy(copy, snapshot->bytes, H14_ADD_HWX_SIZE);
+	memset(copy + info->program_offset + 0x60, 0, 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_create(copy, H14_ADD_HWX_SIZE, &bad), -ENOEXEC);
+
+	/* The bindings check out; the DMA bound has no H14 model. */
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, snapshot, aux, aux_size, &p),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, f->maps, 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(f->load, 0, sizeof(f->load)));
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
+ * A two-layer H14 linked convolution: its kernel-DMA records name slot 1
+ * (the __TEXT/__const coefficients) and the layers meet in the __DATA
+ * scratch (slot 3), beside which __TEXT keeps flags 0. The validator takes
+ * both slots from the descriptor's table, and the operation section binds
+ * slot 1 to the kernel resource: the program has no __KERN_0, and LOAD slot
+ * 1 carries those constants. Any other tag on slot 1 is refused.
+ */
+static void program_h14_chain_hwx_test(struct kunit *test)
+{
+	struct ane_h16_hwx_snapshot *snapshot;
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	const struct ane_h16_hwx *info;
+	const u8 *descriptor, *o;
+	unsigned int i, refs;
+	u8 *hwx, *op;
+
+	hwx = sparse_bytes(test, h14_chain_hwx_runs, ARRAY_SIZE(h14_chain_hwx_runs),
+			   H14_CHAIN_HWX_SIZE);
+	aux[0] = sparse_bytes(test, h14_chain_generic_runs,
+			      ARRAY_SIZE(h14_chain_generic_runs), H14_CHAIN_GENERIC_SIZE);
+	aux[1] = sparse_bytes(test, h14_chain_operation_runs,
+			      ARRAY_SIZE(h14_chain_operation_runs), H14_CHAIN_OPERATION_SIZE);
+	aux[2] = sparse_bytes(test, h14_chain_procedure_runs,
+			      ARRAY_SIZE(h14_chain_procedure_runs), H14_CHAIN_PROCEDURE_SIZE);
+	aux[3] = sparse_bytes(test, h14_chain_properties_runs,
+			      ARRAY_SIZE(h14_chain_properties_runs), H14_CHAIN_PROPERTIES_SIZE);
+	aux_size[0] = H14_CHAIN_GENERIC_SIZE;
+	aux_size[1] = H14_CHAIN_OPERATION_SIZE;
+	aux_size[2] = H14_CHAIN_PROCEDURE_SIZE;
+	aux_size[3] = H14_CHAIN_PROPERTIES_SIZE;
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, hwx && aux[0] && aux[1] && aux[2] && aux[3] && snapshot);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, H14_CHAIN_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_MEMEQ(test, snapshot->digest, h14_chain_hwx_sha256, SHA256_DIGEST_SIZE);
+	info = &snapshot->info;
+	KUNIT_EXPECT_EQ(test, info->tasks, 2);
+	KUNIT_EXPECT_EQ(test, info->kernel.size, 0);
+	KUNIT_ASSERT_NE(test, info->scratch.size, 0);
+	KUNIT_ASSERT_EQ(test, info->surface_count, 2);
+	KUNIT_EXPECT_EQ(test, info->surfaces[1].direction, 2);
+	descriptor = (const u8 *)snapshot->bytes + info->program_offset;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 1), info->constants.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 3), info->scratch.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 4),
+			info->surfaces[0].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 5),
+			info->surfaces[1].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 6), 0);
+
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), -EOPNOTSUPP);
+	/* The first operation record binds slot 1 to the kernel resource. */
+	o = aux[ANE_H16_AUX_OPERATION];
+	refs = get_unaligned_le32(o + 4 + 8);
+	for (i = 0; i < refs; i++)
+		if (get_unaligned_le32(o + 4 + 0xc + i * 8) == 1)
+			break;
+	KUNIT_ASSERT_LT(test, i, refs);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(o + 4 + 0x10 + i * 8),
+			ANE_H16_RESOURCE_KERNEL);
+	op = kunit_kmalloc(test, aux_size[1], GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, op);
+	memcpy(op, o, aux_size[1]);
+	put_unaligned_le32(ANE_H16_RESOURCE_TEXT, op + 4 + 0x10 + i * 8);
+	aux[1] = op;
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), -ENOEXEC);
+}
+
+/*
+ * The H14 program is refused where it does not fit: on an H16 session, with
+ * an operation section that binds slot 4 to the second input, with a BAR
+ * record that names a slot no region binds, with a slot table entry that
+ * names the wrong region, with a foreign trailer BAR, with a register
+ * outside the H14 image, and as an H16 object.
+ */
+static void program_h14_add_refused_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_hwx_snapshot *snapshot;
+	struct ane_h16_program *p = NULL;
+	struct ane_h16_hwx *info = kunit_kzalloc(test, sizeof(*info), GFP_KERNEL);
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	u8 *op, *hwx;
+	size_t text, desc;
+	u32 word;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	snapshot = h14_add(test, aux, aux_size);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, snapshot, aux, aux_size, &p),
+			-ENOEXEC);
+	KUNIT_EXPECT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, f->maps, 0);
+
+	/* The operation record pairs from +0x10: slot 4 -> ID 5, swapped to 6. */
+	op = kunit_kmalloc(test, aux_size[1], GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, op);
+	memcpy(op, aux[1], aux_size[1]);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(op + 4 + 0xc), 4);
+	put_unaligned_le32(6, op + 4 + 0x10);
+	aux[1] = op;
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), -ENOEXEC);
+
+	hwx = kunit_kmalloc(test, snapshot->size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	memcpy(hwx, snapshot->bytes, snapshot->size);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), 0);
+	text = info->text.offset;
+	desc = info->program_offset;
+	/* The task's last record is the slot 5 BAR record; name slot 7 instead. */
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(hwx + text + info->text.size - 12),
+			0x22808542);
+	put_unaligned_le32(0x23808542, hwx + text + info->text.size - 12);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	/* Slot 0, the text, binds no buffer a task may name. */
+	put_unaligned_le32(0x20008542, hwx + text + info->text.size - 12);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(0x22808542, hwx + text + info->text.size - 12);
+	/* Slot 4 naming the output segment instead of the first input. */
+	put_unaligned_le64(0x30010000, hwx + desc + 0x50);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le64(0x30000000, hwx + desc + 0x50);
+	put_unaligned_le32(4, hwx + desc + 0x868);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(3, hwx + desc + 0x868);
+	/* The stream opens with 0 on H14. */
+	put_unaligned_le32(1, hwx + text);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(0, hwx + text);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), 0);
+	/* The first record writes 0x1900; 0x4d00 lies in the H16 image only. */
+	word = get_unaligned_le32(hwx + text + 16 + 8 * 4);
+	KUNIT_ASSERT_EQ(test, word & 0x7fff, 0x1900 / 4);
+	put_unaligned_le32((word & ~0x7fffU) | 0x4d00 / 4, hwx + text + 16 + 8 * 4);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(word, hwx + text + 16 + 8 * 4);
+	KUNIT_EXPECT_TRUE(test, ane_h14_register_valid(0x1524 / 4));
+	KUNIT_EXPECT_FALSE(test, ane_h14_register_valid(0x1528 / 4));
+	KUNIT_EXPECT_FALSE(test, ane_h14_register_valid(0x4d00 / 4));
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), 0);
+	/* An H16 task header (nine words) is not an H14 one. */
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H16, hwx + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	/* Nor is an H15 one, which has eight words but no slot table. */
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H15, hwx + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
 }
 
 /* Synthetic HWX with a kernel section: slot 1 is class 3 with index 1007. */
@@ -4518,6 +4786,9 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_add128_slots_test),
 	KUNIT_CASE(program_kernel_slots_test),
 	KUNIT_CASE(program_add128_hwx_test),
+	KUNIT_CASE(program_h14_add_hwx_test),
+	KUNIT_CASE(program_h14_chain_hwx_test),
+	KUNIT_CASE(program_h14_add_refused_test),
 	KUNIT_CASE(program_add128_dma_test),
 	KUNIT_CASE(program_sections_exact_test),
 	KUNIT_CASE(program_replies_test),

@@ -36,6 +36,31 @@ static inline bool ane_h16_register_valid(u32 word)
 	return false;
 }
 
+/*
+ * Byte addresses in the H14 register image, exclusive ends: common, L2, PE,
+ * NE, source tile DMA, destination tile DMA and kernel DMA. H14 objects
+ * keep every block below 0x4000; the destination DMA runs to 0x1524, which
+ * the compiler writes.
+ */
+static inline bool ane_h14_register_valid(u32 word)
+{
+	static const struct {
+		u32 start;
+		u32 end;
+	} blocks[] = {
+		{ 0x0000, 0x004c }, { 0x0500, 0x0564 }, { 0x0900, 0x0914 },
+		{ 0x0d00, 0x0d14 }, { 0x1100, 0x11d4 }, { 0x1500, 0x1528 },
+		{ 0x1900, 0x1a18 },
+	};
+	u32 addr = word * 4;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(blocks); i++)
+		if (addr >= blocks[i].start && addr < blocks[i].end)
+			return true;
+	return false;
+}
+
 /* Values after record header @h: a dense run, or one plus a scatter mask's bits. */
 static inline u32 ane_hx_record_count(u32 h)
 {
@@ -94,20 +119,21 @@ static inline int ane_hx_task_frame(const u8 *p, size_t size, size_t pos,
 
 /*
  * The structural gate over the framing above. Every record names registers
- * of the H16 image. This gate does not replace container/tensor/aperture
- * validation.
+ * of the target's image, as @register_valid says (the H16 image for H15,
+ * H16 and H17, the H14 image for H14). This gate does not replace
+ * container/tensor/aperture validation.
  */
 static inline int
-ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_tasks,
-				u32 prologue, unsigned int header_words,
-				u32 *record_limit, size_t *final_end)
+ane_hx_task_stream_check(const void *text, size_t size, u32 expected_tasks, u32 prologue,
+			 unsigned int header_words, bool (*register_valid)(u32 word),
+			 u32 *record_limit, size_t *final_end)
 {
 	const u8 *p = text;
 	size_t pos = 16, last = 0;
 	u32 tasks = 0, limit = 0;
 
-	if (!p || !expected_tasks || size < 16 || size > ANE_H16_TASK_MAX || (size & 3) ||
-	    get_unaligned_le32(p) != prologue || memchr_inv(p + 4, 0, 12))
+	if (!p || !register_valid || !expected_tasks || size < 16 || size > ANE_H16_TASK_MAX ||
+	    (size & 3) || get_unaligned_le32(p) != prologue || memchr_inv(p + 4, 0, 12))
 		return -ENOEXEC;
 	while (pos < size) {
 		struct ane_hx_task t;
@@ -126,16 +152,15 @@ ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_task
 			u32 base = h & 0x7fff, mask = (h >> 15) & 0xffff, i;
 
 			rec += 4;
-			if (count > (t.end - rec) / 4 || !ane_h16_register_valid(base))
+			if (count > (t.end - rec) / 4 || !register_valid(base))
 				return -ENOEXEC;
 			if (h & BIT(31)) {
 				for (i = 0; i < 16; i++)
-					if ((mask & BIT(i)) &&
-					    !ane_h16_register_valid(base + i + 1))
+					if ((mask & BIT(i)) && !register_valid(base + i + 1))
 						return -ENOEXEC;
 			} else {
 				for (i = 1; i < count; i++)
-					if (!ane_h16_register_valid(base + i))
+					if (!register_valid(base + i))
 						return -ENOEXEC;
 			}
 			rec += count * 4;
@@ -151,6 +176,16 @@ ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_task
 	if (final_end)
 		*final_end = last;
 	return 0;
+}
+
+/* The gate over the H16 register image, with @header_words fixed words per task. */
+static inline int
+ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_tasks,
+				u32 prologue, unsigned int header_words,
+				u32 *record_limit, size_t *final_end)
+{
+	return ane_hx_task_stream_check(text, size, expected_tasks, prologue, header_words,
+					ane_h16_register_valid, record_limit, final_end);
 }
 
 static inline int
