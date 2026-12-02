@@ -99,6 +99,8 @@ def main():
              function(report, "static struct device_node *apple_pmp_report_t6030_entry("),
              function(report, "static int apple_pmp_report_wait_t6030_14("),
              function(report, "int apple_pmp_report_wait_supplier_ready("),
+             function(report, "static struct apple_pmp_report *apple_pmp_report_of_entry("),
+             function(report, "int apple_pmp_report_check_t6030_ack("),
              function(export, "int apple_pmp_link_device("),
              function(export, "int apple_pmp_set_device_power(")]
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', report, re.S)

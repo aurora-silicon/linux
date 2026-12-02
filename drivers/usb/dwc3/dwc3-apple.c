@@ -31,12 +31,11 @@
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/phy.h>
+#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 
 #include "dwc3-apple-state.h"
 
-/* drivers/usb/typec/tipd, through symbol_get(): no load dependency on that module. */
-int tipd_port_replug(struct usb_role_switch *sw, u8 seconds);
 #include "glue.h"
 #include "io.h"
 
@@ -2594,6 +2593,11 @@ static const struct dwc3_apple_hw dwc3_apple_t8142_hw = {
 	.usb3_no_u3 = true,
 };
 
+static const struct dwc3_apple_hw dwc3_apple_t6030_hw = {
+	.usb3_setup_strict = true,
+	.sleep_cio_wait = true,
+};
+
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.usb3_pipe_reset = true,
 	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
@@ -2609,6 +2613,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8132-dwc3", .data = &dwc3_apple_t8132_hw },
 	{ .compatible = "apple,t8140-dwc3", .data = &dwc3_apple_t8140_hw },
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
+	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },
 	{ .compatible = "apple,t8103-dwc3", .data = &dwc3_apple_t8103_hw },

@@ -387,6 +387,56 @@ static void pmp_start_t6030_external_first_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/*
+ * A report that defers requests until an independently started PMP runs:
+ * apple_pmp_report_defer_ready() returns -EIO until the PMP reports ready,
+ * deferred requests have been flushed, and both tgt_read and actual hold the
+ * entry's bit.
+ */
+static void pmp_defer_wait_ready_test(struct kunit *test)
+{
+	struct apple_pmp_report_offsets offs = {
+		.tgt_read = 0x00,
+		.tgt_write = 0x08,
+		.actual = 0x10,
+		.status = 0x18,
+		.defer_requests = true,
+	};
+	struct device dev = {};
+	struct device_node node = {};
+	struct apple_pmp_report rep = {};
+	u64 regs[4] = {};
+
+	dev.of_node = &node;
+	rep.dev = &dev;
+	rep.offsets = &offs;
+	rep.base = (__force void __iomem *)regs;
+	rep.defer = true;
+
+	/* PMP not running yet. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+
+	/* PMP running, but deferred requests not flushed yet. */
+	regs[offs.status / sizeof(u64)] = PMP_REPORT_READY;
+	regs[offs.tgt_read / sizeof(u64)] = BIT_ULL(9);
+	regs[offs.actual / sizeof(u64)] = BIT_ULL(9);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+
+	/* Flushed, but request bit not set or not yet acknowledged. */
+	rep.defer = false;
+	regs[offs.tgt_read / sizeof(u64)] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+	regs[offs.tgt_read / sizeof(u64)] = BIT_ULL(9);
+	regs[offs.actual / sizeof(u64)] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+
+	/* Running, flushed, requested, and acknowledged. */
+	regs[offs.actual / sizeof(u64)] = BIT_ULL(9);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), 0);
+	/* Another bit still unacknowledged returns -EIO. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 10), -EIO);
+}
+
 static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
 	KUNIT_CASE(pmp_start_t6030_external_first_test),
@@ -402,6 +452,7 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_teardown_while_waiting_test),
 	KUNIT_CASE(pmp_start_teardown_idle_test),
 	KUNIT_CASE(pmp_start_entry_teardown_test),
+	KUNIT_CASE(pmp_defer_wait_ready_test),
 	{}
 };
 
