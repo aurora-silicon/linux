@@ -30,6 +30,16 @@
  * and a per-row mean is removed from the rest. The raw image has no
  * baseline, so the driver keeps one per cell, picks local maxima of
  * (baseline - raw), and centroids 3x3.
+ *
+ * The sensor covers the whole panel, notch rows included, and so do the ABS
+ * ranges. While the display hides the notch rows the picture is shorter
+ * than the panel, and a compositor maps the whole ABS range onto it: the
+ * driver then maps the panel below the notch onto the whole range
+ * (panel-notch.h). A contact in the notch band is not reported until it
+ * first reaches the picture (an edge swipe then starts at its top edge);
+ * once reported, a contact that slides into the band stays on the top edge.
+ * When the geometry changes, every contact lifts and touches down again
+ * under the new one.
  */
 
 #include <linux/debugfs.h>
@@ -38,6 +48,7 @@
 #include <linux/input/mt.h>
 #include <linux/module.h>
 #include <linux/property.h>
+#include <linux/soc/apple/panel-notch.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
@@ -57,6 +68,8 @@
 #define KIWI_SAME		200
 /* skipped frames in a row before the baseline is retaken */
 #define KIWI_GLITCH_MAX		10
+/* mismatched hot-map frames in a row before cand_hot is recaptured */
+#define KIWI_HOT_RESYNC		12
 #define KIWI_MISS_MAX		2
 /* the static periphery outliers all live inside this ring */
 #define KIWI_GATE_RING		3
@@ -92,21 +105,26 @@ struct kiwi_contact {
 	int bx, by;	/* birth position: net drift past a cell over a sane hold = phantom */
 	s16 b_sig;	/* signal at the birth cell when born: flatness marks a stuck cell */
 	bool lively;	/* the birth-cell signal moved more than KIWI_STILL_COUNTS */
+	bool shown;	/* has reached the picture (panel-notch.h): reported */
 };
 
 struct kiwi {
 	struct input_dev *input;
 	int size_x, size_y;
 	int res_x, res_y;
+	u32 notch_band;	/* ABS_Y positions hidden above the picture, 0: none */
 	spinlock_t lock;	/* serialises kiwi_raw_event() against kiwi_input_open() */
 	bool have_base;
 	int rowmean[KIWI_ROWS];	/* per-row mean of the last frame, pre-removal */
-	u8 cand_hot[(KIWI_CELLS + 7) / 8];	/* hot-cell map of the first baseline candidate */
+	u8 cand_hot[(KIWI_CELLS + 7) / 8];	/* hot-cell map of the baseline candidate */
 	bool have_hot;
 	u64 drop_hold, drop_still;	/* per-rule drop counters, debugfs */
 	u64 skip_frames, base_retakes;	/* frame gate counters, debugfs */
+	u64 rx_reports, rx_bad;		/* raw HID report counters, debugfs */
+	u64 input_frames, hot_resyncs;	/* emitted frames and hot-map resyncs, debugfs */
 	struct dentry *dbg;
 	int bad;
+	int hot_miss;		/* consecutive hot-map mismatches during retake */
 	int agree;		/* agreeing pairs chained toward a baseline */
 	u32 now;		/* accepted-frame counter, for the hold rule */
 	bool sup;
@@ -170,6 +188,16 @@ static void kiwi_hot_set(const u8 *cells, u8 *hot)
 	}
 }
 
+static void kiwi_drop_base(struct kiwi *k)
+{
+	k->have_base = false;
+	k->bad = 0;
+	k->cand_age = 0;
+	k->agree = 0;
+	k->hot_miss = 0;
+	k->base_retakes++;
+}
+
 static void kiwi_take_base(struct kiwi *k, const u8 *data)
 {
 	const u8 *cells = data + KIWI_HDR_LEN;
@@ -178,12 +206,27 @@ static void kiwi_take_base(struct kiwi *k, const u8 *data)
 	if (!k->have_hot) {
 		kiwi_hot_set(cells, k->cand_hot);
 		k->have_hot = true;
+		k->hot_miss = 0;
 	} else {
 		u8 hot[(KIWI_CELLS + 7) / 8];
 
 		kiwi_hot_set(cells, hot);
-		if (memcmp(hot, k->cand_hot, sizeof(hot)) != 0)
-			return;	/* a touch is down: keep the stale signal, wait for a quiet frame */
+		if (memcmp(hot, k->cand_hot, sizeof(hot)) != 0) {
+			if (++k->hot_miss < KIWI_HOT_RESYNC)
+				return;	/* wait briefly for a transient touch or reference frame */
+			/*
+			 * The panel's static outlier set drifted or cand_hot latched a
+			 * touch/reference frame: recapture from the current panel.
+			 * Interior hot cells still bake at the row's quiet level below.
+			 */
+			memcpy(k->cand_hot, hot, sizeof(k->cand_hot));
+			k->hot_miss = 0;
+			k->cand_age = 0;
+			k->agree = 0;
+			k->hot_resyncs++;
+		} else {
+			k->hot_miss = 0;
+		}
 	}
 	if (k->cand_age == 0) {
 		memcpy(k->cand, cells, sizeof(k->cand));
@@ -240,6 +283,7 @@ static void kiwi_take_base(struct kiwi *k, const u8 *data)
 	}
 	k->have_base = true;
 	k->bad = 0;
+	k->hot_miss = 0;
 }
 
 /*
@@ -294,13 +338,10 @@ static bool kiwi_load(struct kiwi *k, const u8 *data)
 	common = kiwi_common(k->fp, KIWI_CELLS, 1);
 	if (abs(common >> 8) > KIWI_GLITCH) {
 		k->skip_frames++;
-		if (++k->bad >= KIWI_GLITCH_MAX) {
-			k->have_base = false;
-			k->base_retakes++;
-		}
+		if (++k->bad >= KIWI_GLITCH_MAX)
+			kiwi_drop_base(k);
 		return false;
 	}
-	k->bad = 0;
 	/* the shift differs a little from row to row, so remove it per row */
 	rowmax = 0;
 	for (r = 0; r < KIWI_ROWS; r++) {
@@ -345,12 +386,11 @@ static bool kiwi_load(struct kiwi *k, const u8 *data)
 				k->base[r * KIWI_COLS + c] -= step;
 		}
 		k->skip_frames++;
-		if (++k->bad >= KIWI_GLITCH_MAX) {
-			k->have_base = false;
-			k->base_retakes++;
-		}
+		if (++k->bad >= KIWI_GLITCH_MAX)
+			kiwi_drop_base(k);
 		return false;
 	}
+	k->bad = 0;
 	return true;
 }
 
@@ -458,6 +498,7 @@ static void kiwi_centroid(struct kiwi *k, int r, int c, struct kiwi_contact *out
 	out->size = cells;
 	out->on = true;
 	out->miss = 0;
+	out->shown = false;
 
 	/* shape and pressure: weighted second moments over 5x5, cells up to the peak's level */
 	for (dr = -2; dr <= 2; dr++) {
@@ -583,11 +624,22 @@ static void kiwi_sup_mark(struct kiwi *k, int row, int col)
 
 static void kiwi_report(struct kiwi *k)
 {
+	struct apple_panel_notch notch = apple_panel_notch_get();
 	struct input_dev *input = k->input;
+	bool relift = false;
+	u32 band;
 	int j, j2;
+
+	/* a new picture: lift every contact, they touch down again next frame */
+	band = apple_panel_notch_band(&notch, k->size_y);
+	if (band != k->notch_band) {
+		k->notch_band = band;
+		relift = true;
+	}
 
 	for (j = 0; j < KIWI_MAX_SLOTS; j++) {
 		struct kiwi_contact *c = &k->cont[j];
+		bool report;
 		int x, y;
 
 		if (c->on && k->now - c->born >= KIWI_STATIC_FRAMES && !c->lively) {
@@ -651,14 +703,27 @@ static void kiwi_report(struct kiwi *k)
 			k->last_end = k->now;
 		}
 		input_mt_slot(input, j);
-		input_mt_report_slot_state(input, MT_TOOL_FINGER, c->on);
-		if (!c->on)
+		report = c->on;
+		if (c->on) {
+			bool on_picture;
+			u32 py;
+
+			x = div_s64((s64)c->x * k->size_x, KIWI_COLS * KIWI_FP);
+			y = div_s64((s64)c->y * k->size_y, KIWI_ROWS * KIWI_FP);
+			/* Row 0 is the bottom edge of the panel. */
+			x = clamp(x, 0, k->size_x - 1);
+			y = clamp(k->size_y - 1 - y, 0, k->size_y - 1);
+			on_picture = apple_panel_notch_map(k->notch_band, k->size_y, y, &py);
+			y = py;
+			if (relift)
+				c->shown = false;
+			else if (on_picture)
+				c->shown = true;
+			report = c->shown;
+		}
+		input_mt_report_slot_state(input, MT_TOOL_FINGER, report);
+		if (!report)
 			continue;
-		x = div_s64((s64)c->x * k->size_x, KIWI_COLS * KIWI_FP);
-		y = div_s64((s64)c->y * k->size_y, KIWI_ROWS * KIWI_FP);
-		/* Row 0 is the bottom edge of the panel. */
-		x = clamp(x, 0, k->size_x - 1);
-		y = clamp(k->size_y - 1 - y, 0, k->size_y - 1);
 		input_report_abs(input, ABS_MT_POSITION_X, x);
 		input_report_abs(input, ABS_MT_POSITION_Y, y);
 		input_report_abs(input, ABS_MT_TOUCH_MAJOR,
@@ -670,6 +735,7 @@ static void kiwi_report(struct kiwi *k)
 	}
 	input_mt_sync_frame(input);
 	input_sync(input);
+	k->input_frames++;
 }
 
 static void kiwi_track(struct kiwi *k, struct kiwi_contact *found, int n)
@@ -687,6 +753,7 @@ static void kiwi_track(struct kiwi *k, struct kiwi_contact *found, int n)
 			int bx = k->cont[j].bx, by = k->cont[j].by;
 			s16 bs = k->cont[j].b_sig;
 			bool lv = k->cont[j].lively;
+			bool shown = k->cont[j].shown;
 
 			k->cont[j] = found[i];
 			k->cont[j].born = b;
@@ -695,6 +762,7 @@ static void kiwi_track(struct kiwi *k, struct kiwi_contact *found, int n)
 			k->cont[j].b_sig = bs;
 			/* liveliness is sticky: the claim copy must not wipe it */
 			k->cont[j].lively = lv;
+			k->cont[j].shown = shown;	/* still the same touch */
 			if (!k->cont[j].lively) {
 				int d = k->sig[(by / KIWI_FP) * KIWI_COLS + (bx / KIWI_FP)] - bs;
 
@@ -906,11 +974,13 @@ static int kiwi_raw_event(struct hid_device *hdev, struct hid_report *report,
 	struct kiwi *k = hid_get_drvdata(hdev);
 	unsigned long flags;
 
-	if (size == KIWI_FRAME_SIZE && data[0] == KIWI_MAGIC) {
-		spin_lock_irqsave(&k->lock, flags);
+	spin_lock_irqsave(&k->lock, flags);
+	k->rx_reports++;
+	if (size == KIWI_FRAME_SIZE && data[0] == KIWI_MAGIC)
 		kiwi_frame(k, data);
-		spin_unlock_irqrestore(&k->lock, flags);
-	}
+	else
+		k->rx_bad++;
+	spin_unlock_irqrestore(&k->lock, flags);
 	return 0;
 }
 
@@ -922,12 +992,14 @@ static int kiwi_input_open(struct input_dev *input)
 	/* the lock serialises this reset against kiwi_raw_event() -> kiwi_frame() */
 	spin_lock_irqsave(&k->lock, flags);
 	k->have_base = false;
+	k->bad = 0;
 	k->cand_age = 0;
 	k->agree = 0;
 	k->now = 0;
 	k->sup = false;
 	k->had = false;
 	k->have_hot = false;
+	k->hot_miss = 0;
 	k->sup_map_on = false;
 	k->sup_map_clear = 0;
 	memset(k->sup_map, 0, sizeof(k->sup_map));
@@ -1011,6 +1083,10 @@ static int kiwi_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	debugfs_create_u64("skip_frames", 0444, kiwi->dbg, &kiwi->skip_frames);
 	debugfs_create_u64("base_retakes", 0444, kiwi->dbg, &kiwi->base_retakes);
 	debugfs_create_u64("drop_still", 0444, kiwi->dbg, &kiwi->drop_still);
+	debugfs_create_u64("rx_reports", 0444, kiwi->dbg, &kiwi->rx_reports);
+	debugfs_create_u64("rx_bad", 0444, kiwi->dbg, &kiwi->rx_bad);
+	debugfs_create_u64("input_frames", 0444, kiwi->dbg, &kiwi->input_frames);
+	debugfs_create_u64("hot_resyncs", 0444, kiwi->dbg, &kiwi->hot_resyncs);
 
 	return hid_hw_start(hdev, HID_CONNECT_HIDRAW);
 }

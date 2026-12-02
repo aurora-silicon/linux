@@ -43,10 +43,14 @@ static bool dcpavserv_hdr_class(const char *class)
 {
 	return class &&
 		(!strcmp(class, "DCPDP13Service") ||
+		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
-		 !strcmp(class, "AppleDCPMCDP2900"));
+		 !strcmp(class, "AppleDCPMCDP2900") ||
+		 !strcmp(class, "AppleDCPPS186") ||
+		 /* T6050 dcpext0's HDMI converter (dpavservep.c:64-73) */
+		 !strcmp(class, "AppleDCPPS190"));
 }
 
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,
@@ -75,17 +79,21 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 		return (!strcmp(class, "AppleDCPDP2HDMI") ||
 			!strcmp(class, "DCPDP13Service")) && unit == service->channel;
 	/*
-	 * Firmware 27 names an MCDP29xx DP-to-HDMI converter's AV service after
-	 * its part (the M2 Mac mini's HDMI port, USB-C to HDMI adapters) and
-	 * announces it on the classic DPAV endpoint with EPICUnit 0; its
-	 * interface-id (the channel) is dynamic across reconnects. The M3 and
-	 * M4 Airs' external processors announce the generic DCPDP13Service
-	 * there the same way.
+	 * Firmware 27 names DP-to-HDMI converter AV services after their part
+	 * (MCDP29xx on M2 Mac mini HDMI and USB-C adapters, PS186 on USB-C to
+	 * HDMI docks) and announces them on the classic DPAV endpoint with
+	 * EPICUnit 0; the interface-id (the channel) is dynamic across
+	 * reconnects. External display processors announce the generic
+	 * DCPDP13Service (M3/M4 Air), DCPDP2XService (M2 Air Thunderbolt DP
+	 * tunnel), and DCPDPService (M1 dcpext) there the same way.
 	 */
 	return service->ep->endpoint == DPAVSERV_ENDPOINT && unit == 0 &&
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
-		 !strcmp(class, "DCPDP13Service"));
+		 !strcmp(class, "AppleDCPPS186") ||
+		 !strcmp(class, "DCPDP13Service") ||
+		 !strcmp(class, "DCPDP2XService") ||
+		 !strcmp(class, "DCPDPService"));
 }
 
 static bool dcpavserv_admission_current(struct apple_dcp *dcp, u64 generation)
@@ -265,14 +273,6 @@ static int dcpdpserv_prepare(struct apple_epic_service *service, const char *nam
 {
 	/* No production command transport is needed for this H17P service. */
 	return service->ep->wire_v2 ? -EOPNOTSUPP : 0;
-}
-
-static void dcpdpserv_init(struct apple_epic_service *service, const char *name,
-			  const char *class, s64 unit)
-{
-	/* Compact EPIC (desktop 26.x): the firmware's own client never opens it. */
-	if (READ_ONCE(service->ep->compact))
-		service->defer_start = true;
 }
 
 static void dcpdpserv_teardown(struct apple_epic_service *service)
@@ -871,8 +871,9 @@ static const struct apple_epic_service_ops dpavservep_ops[] = {
 		.name = "dcpdp-service-epic",
 		.reusable = true,
 		.optional = true,
+		/* Compact EPIC (desktop 26.x): the firmware's own client never opens it. */
+		.defer_start = true,
 		.prepare = dcpdpserv_prepare,
-		.init = dcpdpserv_init,
 		.teardown = dcpdpserv_teardown,
 		.report = dcpdpserv_report,
 	},

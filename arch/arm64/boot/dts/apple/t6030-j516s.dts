@@ -19,6 +19,10 @@
 	compatible = "apple,j516s", "apple,t6030", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Pro, Nov 2023)";
 
+	aliases {
+		sep = &sep;
+	};
+
 	chosen {
 		asahi,t6030-dispext = "1";
 	};
@@ -43,11 +47,24 @@
 };
 
 &jack_codec {
+	cirrus,sleep-quiesce;
 	reset-gpios = <&pinctrl_nub 21 GPIO_ACTIVE_HIGH>;
 	interrupts-extended = <&pinctrl_ap 196 IRQ_TYPE_LEVEL_LOW>;
 };
 
 &dcp {
+	/*
+	 * Firmware 27.2's display sleep calls on J516s, as macOS sends them to the internal
+	 * DCP (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j516", "apple,panel-mini-led", "apple,panel";
 		width-mm = <346>;
@@ -67,6 +84,30 @@
 	model = "MacBook Pro J516";
 };
 
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
+};
+
 &isp {
 	apple,platform-id = <16>;
 };
@@ -81,9 +122,34 @@
 };
 
 &i2c8 {
+	status = "okay";
+
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6030-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
-		status = "disabled";
 	};
+};
+
+&sep_dart {
+	apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	/*
+	 * macOS 27.2's DART-SEP wake restore order (HV recs 1402240..1402320).
+	 */
+	apple,sleep-restore = <0x210 0x0>, <0x20c 0x9e0001ff>,
+			      <0x220 0xf0f0f>, <0x224 0x80808>,
+			      <0x300 0x1>, <0x308 0x10000000>,
+			      <0x310 0x3fffffff>, <0x318 0x1>,
+			      <0x320 0x1f00000>, <0x328 0x1f0bfff>;
+	apple,sleep-restore-late = <0x80 0x0>, <0x228 0x3f3f3f3f>,
+				   <0x22c 0x1010101>, <0x104 0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
 };
