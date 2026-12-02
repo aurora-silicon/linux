@@ -62,6 +62,27 @@ static void dcp_m4_peer_display_ids(struct iomfb_m4 *dcp, u32 own, u32 related)
 	dev_dbg(dcp->dev, "peer D575 display IDs: own=%u related=%u\n", own, related);
 }
 
+/*
+ * A bond (@peer_reserved on the primary, @peer_owner on its peer) keeps both
+ * DCPs from being powered down while idle; whatever ends it lets them again.
+ */
+static void dcp_m4_peer_idle_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4, peer_idle_work);
+
+	mutex_lock(&dcp->lock);
+	dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	mutex_unlock(&dcp->lock);
+}
+
+/* The bond's locks are a leaf: the idle timer is armed from its own work. */
+static void dcp_m4_peer_idle_release_locked(struct iomfb_m4 *dcp)
+{
+	lockdep_assert_held(&dcp_m4_peer_lock);
+	queue_work(system_freezable_wq, &dcp->peer_idle_work);
+}
+
 static void dcp_m4_peer_drop_locked(struct iomfb_m4 *owner, struct iomfb_m4 *peer)
 {
 	lockdep_assert_held(&dcp_m4_peer_lock);
@@ -74,6 +95,8 @@ static void dcp_m4_peer_drop_locked(struct iomfb_m4 *owner, struct iomfb_m4 *pee
 	peer->peer_owner = NULL;
 	owner->peer_reserved = NULL;
 	owner->peer_active = false;
+	dcp_m4_peer_idle_release_locked(owner);
+	dcp_m4_peer_idle_release_locked(peer);
 }
 
 static void dcp_m4_peer_release(struct iomfb_m4 *dcp)
@@ -109,6 +132,7 @@ static void dcp_m4_peer_forget(struct iomfb_m4 *dcp)
 		list_del_init(&dcp->ext_peer_node);
 	if (dcp->peer_reserved) {
 		dcp->peer_reserved->peer_owner = NULL;
+		dcp_m4_peer_idle_release_locked(dcp->peer_reserved);
 		memset(&dcp->peer_reserved->peer_tiling, 0,
 		       sizeof(dcp->peer_reserved->peer_tiling));
 		dcp->peer_reserved = NULL;
@@ -119,6 +143,7 @@ static void dcp_m4_peer_forget(struct iomfb_m4 *dcp)
 		       sizeof(dcp->peer_owner->peer_tiling));
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
 		dcp->peer_owner->peer_reserved = NULL;
+		dcp_m4_peer_idle_release_locked(dcp->peer_owner);
 		dcp->peer_owner = NULL;
 	}
 	mutex_unlock(&dcp_m4_peer_lock);
@@ -291,6 +316,23 @@ static struct iomfb_m4 *dcp_m4_peer_get_locked(struct iomfb_m4 *dcp,
 		*peer_r_out = peer_r;
 	if (tile_w_out)
 		*tile_w_out = tile_w;
+	return peer;
+}
+
+/*
+ * dcp_m4_peer_get_locked() for a modeset, with the peer's firmware running:
+ * it can have been powered down while idle before the bond held it. One that
+ * does not come back has failed, and leaves the primary its single pipe.
+ */
+static struct iomfb_m4 *dcp_m4_peer_get_awake(struct iomfb_m4 *dcp,
+					      struct dcp_m4_runtime **peer_r_out)
+{
+	struct iomfb_m4 *peer = dcp_m4_peer_get_locked(dcp, peer_r_out, false, NULL);
+
+	if (peer && iomfb_m4_ext_start(peer, true)) {
+		dcp_m4_peer_put_locked(peer);
+		return NULL;
+	}
 	return peer;
 }
 

@@ -324,6 +324,7 @@ struct iomfb_m4 {
 	bool peer_unbinding;
 	u32 peer_mode_timing, peer_mode_color;
 	struct work_struct peer_stop_work;
+	struct work_struct peer_idle_work;
 };
 
 static DEFINE_MUTEX(dcp_m4_peer_lock);
@@ -336,6 +337,7 @@ static bool dcp_m4_peer_is_paired(struct iomfb_m4 *dcp);
 static void dcp_m4_peer_release(struct iomfb_m4 *dcp);
 static void dcp_m4_peer_schedule_stop(struct iomfb_m4 *dcp);
 static void dcp_m4_peer_stop_work(struct work_struct *work);
+static void dcp_m4_peer_idle_work(struct work_struct *work);
 static void dcp_m4_peer_forget(struct iomfb_m4 *dcp);
 static void dcp_m4_peer_put_locked(struct iomfb_m4 *peer);
 
@@ -352,6 +354,7 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp);
 static void iomfb_m4_gate_work(struct work_struct *work);
 static void iomfb_m4_ext_idle_work(struct work_struct *work);
 static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *dcp, unsigned int delay_ms);
+static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime);
 static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word);
 
 static int dcp_m4_dart_check(struct device *dev)
@@ -2891,6 +2894,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	INIT_LIST_HEAD(&dcp->ext_puts);
 	INIT_LIST_HEAD(&dcp->ext_peer_node);
 	INIT_WORK(&dcp->peer_stop_work, dcp_m4_peer_stop_work);
+	INIT_WORK(&dcp->peer_idle_work, dcp_m4_peer_idle_work);
 	INIT_WORK(&dcp->ext_put_work, iomfb_m4_ext_put_work);
 	init_waitqueue_head(&dcp->ext_settle_wq);
 	INIT_DELAYED_WORK(&dcp->idle_cache, iomfb_m4_idle_cache_work);
@@ -4652,7 +4656,7 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 		why = "the mode is not one of the current sink's";
 		goto out;
 	}
-	peer = dcp_m4_peer_get_locked(dcp, &peer_r, false, NULL);
+	peer = dcp_m4_peer_get_awake(dcp, &peer_r);
 	if (peer) {
 		ret = dcp_m4_ext_settle(peer, peer_r, "enable-peer");
 		if (ret)
@@ -6611,6 +6615,12 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 
 static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *dcp, unsigned int delay_ms)
 {
+	/*
+	 * A dual-pipe bond holds both its DCPs. This comes first: a paired
+	 * call's callbacks can run on a worker, its waiter holding the lock.
+	 */
+	if (dcp_m4_peer_is_paired(dcp))
+		return;
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->external || !dcp->ext_idle_capable || dcp->ext_idle_closed ||
 	    dcp->ext_idle_held || dcp->ext_idle_stopping || dcp->ext_stopped ||
@@ -6647,7 +6657,8 @@ static void iomfb_m4_ext_idle_work(struct work_struct *work)
 
 	mutex_lock(&dcp->lock);
 	if (!dcp->ext_idle_armed || dcp->ext_idle_closed || dcp->ext_idle_held ||
-	    dcp->ext_stopped || READ_ONCE(dcp->error) || READ_ONCE(owner->quiescing)) {
+	    dcp->ext_stopped || READ_ONCE(dcp->error) || READ_ONCE(owner->quiescing) ||
+	    dcp_m4_peer_is_paired(dcp)) {
 		dcp->ext_idle_armed = false;
 		goto out;
 	}
@@ -7013,6 +7024,7 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 	/* Wake any RPC waiter before waiting for workers; never recycle its DMA. */
 	dcp_m4_failed(dcp, -ENODEV);
 	disable_work_sync(&dcp->peer_stop_work);
+	disable_work_sync(&dcp->peer_idle_work);
 	cancel_work_sync(&dcp->backlight_work);
 	if (dcp->runtime)
 		flush_workqueue(dcp->runtime->wq);

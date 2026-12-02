@@ -187,6 +187,10 @@ ASAHI_TESTS = {
                                    'peer-allow-same-dart'), []),
     'apple-dcp-m4-peer-tests.py': [([], PASS)]
         + mutations('--mutation', ('width-only', 'no-concurrent-oob'), []),
+    'apple-dcp-m4-peer-idle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-arm-hold', 'no-work-hold', 'no-wake', 'no-owner-release',
+                                   'no-peer-release', 'no-forget-peer-release',
+                                   'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
