@@ -3051,7 +3051,7 @@
 			interrupt-names = "send-empty" , "send-not-empty" , "recv-empty" ,
 				"recv-not-empty" ;
 			#mbox-cells = <0x00>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		aop_dart: iommu@290fc0000 {
@@ -3060,7 +3060,7 @@
 			#iommu-cells = <0x01>;
 			interrupt-parent = <&aic>;
 			interrupts = <0x00 0x00 0x268 0x04>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		admac_base_ns: dma-controller@293800000 {
@@ -3072,7 +3072,7 @@
 			#dma-cells = <0x01>;
 			iommus = <&aop_dart 0x08>;
 			apple,dma-range = <0x110 0x00 0x00 0x10000000>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		aop: aop@290c00000 {
@@ -3083,7 +3083,7 @@
 			mbox-names = "mbox";
 			iommus = <&aop_dart 0x00>;
 			apple,dma-range = <0x110 0x00 0x10 0x00>;
-			status = "disabled";
+			status = "okay";
 
 			aop_audio: audio {
 				compatible = "apple,t6050-aop-audio";
