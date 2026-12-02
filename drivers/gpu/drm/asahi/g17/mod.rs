@@ -1165,7 +1165,12 @@ impl Firmware {
         if self.init.is_m5() {
             return None;
         }
-        let hold_ms = power::IDLE_HOLD_MS.load(Ordering::Relaxed);
+        let hold_ms = power::effective_idle_hold_ms(
+            power::IDLE_HOLD_MS.load(Ordering::Relaxed),
+            self.init.is_t6041() && !power::idle_user_overridden(),
+            self.effort.bound(),
+            self.effort.compute_waited(),
+        );
         for _ in 0..2 {
             match self
                 .hold

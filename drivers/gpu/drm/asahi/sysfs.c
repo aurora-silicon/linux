@@ -379,6 +379,13 @@ EXPORT_SYMBOL_GPL(asahi_sysfs_register);
  * about 1 ms, so userspace may lengthen it on AC power.
  */
 static u32 *asahi_idle_word;
+static bool asahi_idle_user_override;
+
+bool asahi_idle_user_overridden(void)
+{
+	return READ_ONCE(asahi_idle_user_override);
+}
+EXPORT_SYMBOL_GPL(asahi_idle_user_overridden);
 
 static ssize_t idle_off_delay_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -393,6 +400,7 @@ static ssize_t idle_off_delay_ms_store(struct device *dev, struct device_attribu
 	if (kstrtou32(buf, 0, &ms) || ms < 2 || ms > 1000)
 		return -EINVAL;
 	WRITE_ONCE(*asahi_idle_word, ms);
+	WRITE_ONCE(asahi_idle_user_override, true);
 	return count;
 }
 
@@ -405,6 +413,7 @@ int asahi_sysfs_register_idle(struct device *dev, u32 *word)
 	if (!dev || !word)
 		return -ENODEV;
 	asahi_idle_word = word;
+	WRITE_ONCE(asahi_idle_user_override, false);
 	ret = device_create_file(dev, &dev_attr_idle_off_delay_ms);
 	if (ret)
 		asahi_idle_word = NULL;
@@ -429,6 +438,7 @@ void asahi_sysfs_unregister(struct device *dev, void *handle)
 	if (asahi_idle_word) {
 		device_remove_file(dev, &dev_attr_idle_off_delay_ms);
 		asahi_idle_word = NULL;
+		WRITE_ONCE(asahi_idle_user_override, false);
 	}
 	kfree(stats);
 }

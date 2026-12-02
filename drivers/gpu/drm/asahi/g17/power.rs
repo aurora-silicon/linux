@@ -28,6 +28,24 @@ pub(super) fn idle_delay(requested: Option<u32>) -> kernel::error::Result<u32> {
     Ok(delay)
 }
 
+/// Effective host idle hold (ms). When `adaptive` is enabled (T6041 without an explicit
+/// `idle_off_delay_ms` sysfs override) and the configured `hold_ms` exceeds
+/// [`FIRMWARE_IDLE_OFF_MS`], light paced work (`!bound && !compute_waited`) drops back to
+/// [`FIRMWARE_IDLE_OFF_MS`] so the firmware can power-gate the GPU cores between frames, while
+/// `bound || compute_waited` work keeps the full `hold_ms`.
+pub(super) fn effective_idle_hold_ms(
+    hold_ms: u32,
+    adaptive: bool,
+    bound: bool,
+    compute_waited: bool,
+) -> u32 {
+    if adaptive && hold_ms > FIRMWARE_IDLE_OFF_MS && !bound && !compute_waited {
+        FIRMWARE_IDLE_OFF_MS
+    } else {
+        hold_ms
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum IdleAction {
     None,
@@ -931,6 +949,26 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_idle_hold_uses_firmware_delay_for_light_paced_work() {
+        // Adaptive mode (T6041 without sysfs override) drops light paced work to 2 ms.
+        assert_eq!(
+            effective_idle_hold_ms(16, true, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        // Bound or compute-waited work keeps the configured DT hold.
+        assert_eq!(effective_idle_hold_ms(16, true, true, false), 16);
+        assert_eq!(effective_idle_hold_ms(16, true, false, true), 16);
+        assert_eq!(effective_idle_hold_ms(16, true, true, true), 16);
+        // Non-T6041 SoCs or explicit sysfs overrides (adaptive == false) keep hold_ms unchanged.
+        assert_eq!(effective_idle_hold_ms(16, false, false, false), 16);
+        // Hold at or below FIRMWARE_IDLE_OFF_MS stays unchanged.
+        assert_eq!(
+            effective_idle_hold_ms(FIRMWARE_IDLE_OFF_MS, true, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+    }
+
+    #[test]
     fn long_in_flight_command_lifts_beside_light_submitter() {
         const NS_MS: u64 = 1_000_000;
         let mut share = BusyShare::new();
@@ -1168,12 +1206,19 @@ mod tests {
 }
 
 unsafe extern "C" {
+    fn asahi_idle_user_overridden() -> bool;
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_set_busy(gpu: *mut core::ffi::c_void, permille: core::ffi::c_uint);
     fn asahi_clpc_gpu_clear_busy(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_power_cap(gpu: *mut core::ffi::c_void) -> core::ffi::c_uint;
+}
+
+/// Whether userspace explicitly wrote the `idle_off_delay_ms` sysfs attribute.
+pub(super) fn idle_user_overridden() -> bool {
+    // SAFETY: reads a static sysfs boolean via READ_ONCE in sysfs.c.
+    unsafe { asahi_idle_user_overridden() }
 }
 
 /// DT-selected memory-demand provider. Its independent allocation outlives a

@@ -176,6 +176,8 @@ impl WorkPublication<'_> {
 pub(super) struct InitData {
     m5: bool,
     v26b123: bool,
+    /// SoC identifier of the active non-M5 graph ([`Config::chip_id`]).
+    chip_id: u32,
     /// The lowest effort that keeps work above the base performance state
     /// ([`active_effort`]); zero on M5, which has no such table.
     active_effort: u32,
@@ -304,6 +306,7 @@ impl InitData {
         Self {
             m5: false,
             v26b123: false,
+            chip_id: 0,
             active_effort: 0,
             graph: &super::fw::m5::initdata::M5_GRAPH,
             m5_policy: &crate::g17::fw::m5::initdata::M5_26A428_POLICY,
@@ -1183,6 +1186,7 @@ impl InitData {
         active_cores: u32,
         variant: &super::fw::Variant,
     ) -> Result {
+        self.chip_id = cfg.chip_id;
         self.pm_metrics_va = cfg.pm_metrics()?.va;
         self.v26b123 = variant.v26b123;
         self.recovery_slot_keys = cfg.recovery_slot_keys;
@@ -1680,6 +1684,10 @@ impl InitData {
         self.m5
     }
 
+    pub(super) fn is_t6041(&self) -> bool {
+        !self.m5 && self.chip_id == crate::hw::t6041::CHIP_ID
+    }
+
     /// The effort value the firmware is given for a requested `effort`. The firmware takes the
     /// effort as a floor for its performance state, as a fraction of the top state's frequency
     /// (16.16); without one, its own controller raises the state for work that queues up behind
@@ -1705,6 +1713,12 @@ impl InitData {
     /// render waiter doesn't tell paced work from a submit-and-wait loop, because paced work has
     /// one too (the compositor, or the next frame's fence); pure-compute waiters exclude paced
     /// render compositors.
+    ///
+    /// T6041 (M4 Max) jumps directly from the 338 MHz base OPP to 618 MHz with no 492 MHz
+    /// intermediate rung, so publishing [`active_effort`] for light paced compositing holds all
+    /// 40 cores at 618 MHz. On T6041, `!bound && !compute_waited` work publishes 0 (even when
+    /// `waited`, since paced compositors wait on frame fences) so the firmware can sit at the
+    /// 338 MHz base OPP, while `bound || compute_waited` still publishes full `effort`.
     pub(super) fn submission_effort(
         &self,
         effort: u32,
@@ -1717,6 +1731,8 @@ impl InitData {
         }
         if bound || compute_waited {
             effort
+        } else if self.is_t6041() {
+            0
         } else {
             effort.min(self.active_effort)
         }

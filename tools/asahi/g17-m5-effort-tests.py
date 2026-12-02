@@ -99,18 +99,24 @@ enum IdleAction {{ None, Clear, Recheck(u64) }}
 
 struct MockInitData {{
     m5: bool,
+    t6041: bool,
     active_effort: u32,
 }}
 
 impl MockInitData {{
+    fn is_t6041(&self) -> bool {{
+        !self.m5 && self.t6041
+    }}
+
     {sub_fn}
 }}
 
 fn main() {{
-    let m5 = MockInitData {{ m5: true, active_effort: 0 }};
-    let g17p = MockInitData {{ m5: false, active_effort: 0x5555 }};
+    let m5 = MockInitData {{ m5: true, t6041: false, active_effort: 0 }};
+    let g17p = MockInitData {{ m5: false, t6041: false, active_effort: 0x5555 }};
+    let t6041 = MockInitData {{ m5: false, t6041: true, active_effort: 0x5555 }};
 
-    // Direct policy matrix on M5 vs non-M5.
+    // Direct policy matrix on M5 vs non-M5 (and T6041 light-compositing base OPP).
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, false), 0);
     assert_eq!(m5.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
     assert_eq!(m5.submission_effort(FULL_EFFORT, true, false, false), FULL_EFFORT);
@@ -121,6 +127,12 @@ fn main() {{
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, false, false), 0x5555);
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, true, false), FULL_EFFORT);
     assert_eq!(g17p.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
+
+    assert_eq!(t6041.submission_effort(FULL_EFFORT, false, false, false), 0);
+    assert_eq!(t6041.submission_effort(FULL_EFFORT, true, false, false), 0);
+    assert_eq!(t6041.submission_effort(FULL_EFFORT, false, true, false), FULL_EFFORT);
+    assert_eq!(t6041.submission_effort(FULL_EFFORT, false, false, true), FULL_EFFORT);
+    assert_eq!(t6041.submission_effort(0, true, true, true), 0);
 
     // End-to-end pipelined compute loop on M5 without host waiters:
     // 24 MHz clock -> idle_ticks = 2 ms = 48_000 ticks, hold_ticks = 16 ms = 384_000 ticks.
