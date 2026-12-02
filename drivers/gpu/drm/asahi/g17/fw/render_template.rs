@@ -92,7 +92,7 @@ impl Key {
             ray_query,
             resources,
             ordinal: _,
-            pair_idle: _,
+            ta_notify: _,
             ta,
             fragment,
             programs,
@@ -118,7 +118,7 @@ impl Key {
             ray_query,
             resources,
             ordinal: _,
-            pair_idle: _,
+            ta_notify: _,
             ta,
             fragment,
             programs,
@@ -582,10 +582,7 @@ impl TemplateSlot {
         ta.sampler_max = smax;
         ta.stamp_value_2 = stamp;
         ta.unk_8be = 0;
-        ta.first_kick = match args.programs == RegisterPrograms::V25G83 {
-            true => u32::from(args.ordinal == 0 || args.pair_idle),
-            false => u32::from(args.ordinal == 0),
-        };
+        ta.first_kick = u32::from(args.ta_notify);
         ta.completion = 0;
         ta.current_id = r.ta_ids.current.into();
         ta.ordinal = args.ordinal as u32;
@@ -942,7 +939,7 @@ mod template_tests {
             resources,
             ray_query: [ray; 2],
             ordinal,
-            pair_idle: ordinal % 4 == 0,
+            ta_notify: ordinal % 4 == 0,
             ta: RenderStage {
                 qid: 5,
                 descriptor_va: USER_BASE + 0x90_0000 + (ordinal % RING_SLOTS as u64) * 0x1000,

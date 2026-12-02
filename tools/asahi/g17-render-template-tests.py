@@ -317,7 +317,7 @@ mod tests {
             resources,
             ray_query: [ray; 2],
             ordinal,
-            pair_idle: ordinal % 4 == 0,
+            ta_notify: ordinal % 4 == 0,
             ta: RenderStage {
                 qid: 5,
                 descriptor_va: USER_BASE + 0x90_0000 + (ordinal % RING_SLOTS as u64) * 0x1000,
