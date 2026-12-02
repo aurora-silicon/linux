@@ -1970,7 +1970,7 @@ static void dcp_delayed_vblank(struct work_struct *work)
 	crtc = READ_ONCE(dcp->crtc);
 	if (!crtc)
 		return;
-	mdelay(5);
+	fsleep(5000);
 	dcp_drm_crtc_vblank(crtc);
 }
 
