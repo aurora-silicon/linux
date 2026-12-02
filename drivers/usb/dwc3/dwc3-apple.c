@@ -2159,12 +2159,43 @@ static void dwc3_apple_sleep_start_work(struct work_struct *work)
 		dev_err(appledwc->dev, "USB host recovery failed: %d\n", ret);
 }
 
+static int dwc3_apple_set_child_async(struct device *dev, void *data)
+{
+	bool enable = *(bool *)data;
+
+	if (enable)
+		device_enable_async_suspend(dev);
+	else
+		device_disable_async_suspend(dev);
+	device_for_each_child(dev, data, dwc3_apple_set_child_async);
+	return 0;
+}
+
+/*
+ * With async resume the restored tree's hub port resets can race the parent
+ * hub coming back, which showed up as a burst of -ESHUTDOWN port resets after
+ * a hibernation restore. Keep the USB tree ordered for that transition only;
+ * ordinary suspend keeps async resume so the host is not stuck behind the
+ * display.
+ */
+static void dwc3_apple_set_tree_async(struct dwc3_apple *appledwc, bool enable)
+{
+	if (enable)
+		device_enable_async_suspend(appledwc->dev);
+	else
+		device_disable_async_suspend(appledwc->dev);
+	device_for_each_child(appledwc->dev, &enable, dwc3_apple_set_child_async);
+}
+
 /* The blocking notifier chain must never join teardown, even indirectly through a lock. */
 static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_nb);
 	unsigned long flags;
 	bool start = false;
+
+	if (action == PM_POST_HIBERNATION)
+		dwc3_apple_set_tree_async(appledwc, true);
 
 	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
 		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
@@ -2213,6 +2244,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	 * scratch once the restored system runs, as after a deep sleep that lost it.
 	 */
 	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE;
+	if (appledwc->sleep_hibernate)
+		dwc3_apple_set_tree_async(appledwc, false);
 	/* Every admitted epoch must reach device prepare, including a retained host. */
 	dev_pm_syscore_device(appledwc->dev, false);
 	reinit_completion(&appledwc->sleep_stop_done);
