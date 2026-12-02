@@ -83,6 +83,7 @@ struct apple_clpc {
     enum platform_profile_option profile;
     unsigned long power_next, ane_until;
     unsigned low_power_khz, low_power_mw, ane_qos_khz, nr_clusters, agent, mask, saved_floor;
+    unsigned nr_energy_regs;
     struct freq_qos_request ane_qos;
     struct cluster clusters[2];
     struct vote vote[APPLE_CLPC_RAILS];
