@@ -382,16 +382,22 @@ static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
  * The operation section binds BAR slots to resources: per record, a count at
  * +8 and (slot, tag) pairs from +0xc. A tag is a generic-section ID, or the
  * kernel resource index for a __KERN_0 program. BAR slot s takes its base
- * from the program descriptor qword at +0x10 * (s + 1), so every pair must
- * name the resource whose HWX address is that base. Kernel programs must bind
- * the kernel: the legacy tag 2 instead makes the H17 firmware assert and stop
- * answering (H17 harness facts, kernel-table programs).
+ * from the program descriptor qword at +0x10 * (s + 1)
+ * (ane_h16_hwx_slot_base()), so every pair must name the resource whose HWX
+ * address is that base. Kernel programs must bind the kernel: the legacy
+ * tag 2 instead makes the H17 firmware assert and stop answering (H17
+ * harness facts, kernel-table programs). In a slot-table (H14) program
+ * without __KERN_0 the kernel resource is __TEXT/__const, which LOAD slot 1
+ * carries, and its records name it by slot 1.
  *
  * Each DMA base offset in the task stream is taken relative to the DVA of
  * the buffer bound to its slot, so every base must name a bound slot and
  * stay inside that buffer with the extent of its transfer: a surface's
  * declared size, the scratch's __bss size, or the kernel section to the end
- * of its last 16 KiB page, which is what the kernel slot maps.
+ * of its last 16 KiB page, which is what the kernel slot maps (for H14,
+ * the __TEXT/__const size). H15, H16 and H17 tasks write the H16 register
+ * image (ane_hx_task_stream_dma_validate()); H14 tasks write their own
+ * (ane_h14_task_stream_dma_validate()).
  */
 int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			       const struct ane_h16_hwx *hwx, const void *operation,
@@ -444,11 +450,14 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			if (slot >= ANE_HX_DMA_SLOTS || (seen & BIT_ULL(slot)))
 				goto out;
 			seen |= BIT_ULL(slot);
-			base = get_unaligned_le64(c + 0x10 * (slot + 1));
+			base = ane_h16_hwx_slot_base(hwx, c, slot);
 			if (tag == ANE_H16_RESOURCE_KERNEL && hwx->kernel.size) {
 				want = hwx->kernel.vm;
 				size = h16_kernel_reach(hwx);
 				kernel_bound = true;
+			} else if (tag == ANE_H16_RESOURCE_KERNEL && hwx->slot_table) {
+				want = hwx->constants.vm;
+				size = hwx->constants.size;
 			} else if (scratch && hwx->scratch.size && tag == scratch->index) {
 				want = scratch->hwx_vm;
 				size = hwx->scratch.size;
@@ -466,8 +475,14 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 	}
 	if (hwx->kernel.size && !kernel_bound)
 		goto out;
-	ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes + hwx->text.offset,
-					      hwx->text.size, hwx->task_header_words, bound);
+	if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
+		ret = ane_h14_task_stream_dma_validate((const u8 *)snapshot->bytes +
+						       hwx->text.offset, hwx->text.size,
+						       hwx->task_header_words, bound);
+	else
+		ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes +
+						      hwx->text.offset, hwx->text.size,
+						      hwx->task_header_words, bound);
 out:
 	kfree(bound);
 	return ret;
@@ -528,6 +543,9 @@ EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
+ * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
+ * carries a tuple of its own whose meaning to the firmware is not known, so
+ * the firmware keeps its default DSID.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
@@ -888,11 +906,44 @@ static void h16_sync(struct ane_h16_session *s, const struct ane_fw_surface *sur
  * the doorbell (for_device), and the outputs are read fresh after the
  * completion report (!for_device). Caller holds the node lock.
  */
+/*
+ * H14: an input's EXECUTE record covers its declared size, which can extend
+ * past the span userspace copies in (MobileNetV1's input: 0x49800 of a
+ * declared 0x4c000), and an in-place input can be written through its final
+ * page. Zero that tail of every input on each request's pre-device sync,
+ * under the session lock, so the engine never reads stale bytes there. The
+ * declared size was checked against the owned mapping at LOAD.
+ */
+static void h16_pad_inputs(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+
+	if (!s || !p || s->transport->soc->chip_family != 14)
+		return;
+	for (i = 0; i < p->resource_count; i++) {
+		const struct ane_h16_execute_buffer *b = &p->resources[i].buffer;
+		u64 declared = p->declared[i];
+
+		if (p->resources[i].permissions != 1 || !p->surfaces[i] ||
+		    declared <= b->size || b->offset > p->surfaces[i]->size ||
+		    declared > p->surfaces[i]->size - b->offset)
+			continue;
+		memset((u8 *)p->surfaces[i]->cpu + b->offset + b->size, 0, declared - b->size);
+	}
+}
+
+/*
+ * Every EXECUTE entry point (copy, in place, fenced) calls this before and
+ * after the engine, under the session lock. Before it, an H14 input's tail
+ * past the copied span is zeroed first (h16_pad_inputs()).
+ */
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device)
 {
 	unsigned int i;
 
+	if (for_device)
+		h16_pad_inputs(s, p);
 	for (i = 0; i < p->resource_count; i++)
 		if (for_device || p->resources[i].permissions == 2)
 			h16_sync(s, p->surfaces[i], for_device);
@@ -1318,6 +1369,36 @@ static int h16_failed_load(struct ane_h16_session *s, struct ane_h16_program *p,
 	return h16_fail(s, error);
 }
 
+static unsigned int h16_dump_fwlog(struct ane_h16_session *s);
+
+/*
+ * A LOAD or CREATE the firmware refused or answered with something else:
+ * log what it sent back, so a refusal says why. The header (status in its
+ * top 16 bits), the ID words, then the first reply qword that differs from
+ * the request and its offset; then the firmware's own log.
+ */
+static void h16_log_reply(struct ane_h16_session *s, const char *what, const u8 *request,
+			  const u8 *reply, size_t length, size_t id_offset)
+{
+	size_t off;
+
+	if (!reply) {
+		s->ops->log(s->ctx, what, 0, 0);
+		return;
+	}
+	s->transport->ops->read_barrier(s->transport->ctx);
+	s->ops->log(s->ctx, what, get_unaligned_le64(reply),
+		    get_unaligned_le64(reply + id_offset));
+	for (off = 8; off + 8 <= length; off += 8)
+		if (off != id_offset &&
+		    get_unaligned_le64(reply + off) != get_unaligned_le64(request + off))
+			break;
+	if (off + 8 <= length)
+		s->ops->log(s->ctx, "reply differs from the request at", off,
+			    get_unaligned_le64(reply + off));
+	h16_dump_fwlog(s);
+}
+
 /*
  * On this firmware family a direct EXECUTE reuses the BAR context of the
  * program the engine ran last, so the first EXECUTE of a program writes into
@@ -1340,7 +1421,7 @@ static int h16_session_load(struct ane_h16_session *s,
 	struct h16_program_binds binds = {};
 	struct ane_h16_program *p = NULL;
 	u8 *command = NULL;
-	const u8 *reply;
+	const u8 *reply = NULL;
 	unsigned int i;
 	int ret;
 
@@ -1464,11 +1545,14 @@ static int h16_session_load(struct ane_h16_session *s,
 		ret = ane_h16_load_reply(reply, ANE_H16_LOAD_SIZE, command, &p->key.program);
 	if (ret) {
 		s->ops->log(s->ctx, "LOAD refused", (u64)-ret, 0);
+		h16_log_reply(s, "LOAD reply header, ID", command, reply, ANE_H16_LOAD_SIZE,
+			      ANE_H16_LOAD_ID_OFFSET);
 		ret = h16_failed_load(s, p, ret);
 		goto out;
 	}
 	s->ops->log(s->ctx, "LOAD program", p->key.program, p->bar_count);
 	ret = ane_h16_create_encode(command, ANE_H16_CREATE_SIZE, p->key.program);
+	reply = NULL;
 	if (!ret)
 		ret = h16_send_at(s, ANE_FW_IO, command, ANE_H16_CREATE_SIZE,
 				  h16_record_at(s, p, true), &reply);
@@ -1477,6 +1561,8 @@ static int h16_session_load(struct ane_h16_session *s,
 					   &p->key.process);
 	if (ret) {
 		s->ops->log(s->ctx, "CREATE refused", (u64)-ret, 0);
+		h16_log_reply(s, "CREATE reply header, program", command, reply,
+			      ANE_H16_CREATE_SIZE, 8);
 		ret = h16_failed_load(s, p, ret);
 		goto out;
 	}
@@ -1825,6 +1911,15 @@ static void h16_count_begin(struct ane_h16_session *s, bool *counted, u64 *ticke
 	*counted = true;
 }
 
+/* EXECUTE buffer records carry the generic section's declared size (H14, H17). */
+static bool h16_wire_declared(const struct ane_h16_session *s)
+{
+	u16 family = s->transport->soc->chip_family;
+
+	return family >= 17 || family == 14;
+}
+
+
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
 	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES + 1];
@@ -1859,17 +1954,20 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	if (ret)
 		return ret;
 	/*
-	 * H17 checks each descriptor against the size the generic section
-	 * declared for its buffer at LOAD and asserts in its program manager
-	 * when it is smaller (relu64: section 0x1000 of a declared 0x4000
-	 * surface), so H17 descriptors carry the declared size. H16 keeps the
-	 * whole HWX section, which is what ran MobileNet on the J616s; the two
-	 * agree there (0x4c000). The declared size lies between the tensor span
-	 * and the mapped allocation. Userspace still sees and copies the span.
+	 * H17 and the 27.2 H14 firmware check each descriptor against the size
+	 * the generic section declared for its buffer at LOAD and assert in
+	 * their program manager when it is smaller (H17 relu64: section 0x1000
+	 * of a declared 0x4000 surface; H14 MobileNetV1: input section 0x49800
+	 * of a declared 0x4c000), so their descriptors carry the declared size.
+	 * H16 keeps the whole HWX section, which is what ran MobileNet on the
+	 * J616s; the two agree there (0x4c000). The declared size lies between
+	 * the tensor span and the mapped allocation (checked again by the
+	 * encoder against the owned mapping). Userspace still sees and copies
+	 * the span; ane_h16_session_sync() zeroes an input's tail.
 	 */
 	for (i = 0; i < p->resource_count; i++) {
 		buffers[i] = p->resources[i].buffer;
-		buffers[i].size = s->transport->soc->chip_family >= 17 ? p->declared[i] :
+		buffers[i].size = h16_wire_declared(s) ? p->declared[i] :
 				  p->hwx.surfaces[i].section.size;
 	}
 	if (p->has_scratch)
