@@ -384,8 +384,28 @@
 	/delete-property/ apple,dma-range;
 };
 
+&ps_apcie_gp {
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
 &pcie0 {
 	/delete-property/ apple,managed-sids;
+	/* ADT mapper-apcie2 maps the Ethernet requester to DART2 stream 1. */
+	iommu-map = <0x100 &dart_apcie0 1 2>,
+		    <0x200 &dart_apcie2 1 1>;
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&port02 {
+	status = "okay";
 };
 
 #include "hwmon-common.dtsi"
@@ -424,6 +444,76 @@
 };
 
 &avd {
+	status = "okay";
+};
+
+/* Deep sleep, wired as on the J713. */
+&sleep {
+	status = "okay";
+};
+
+/* Deep sleep needs both CPU clusters' power gates; iBoot enables E's only. */
+&cluster_pwrgate {
+	status = "okay";
+};
+
+/* The enclave must take the sleep request, so its driver has to bind. */
+&sep_dart {
+	status = "okay";
+};
+
+/*
+ * Only named: the sleep's last refusal reads its state to see the enclave gate.
+ * The PMGR policy keeps this domain for the J713, so this board states it.
+ */
+&ps_sep {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&sep {
+	/*
+	 * Without a domain the driver tells the enclave at .suspend, and a sleep
+	 * refused after that finds it gated with its mailbox gone. The first
+	 * domain is the one its sleep request is staged against.
+	 */
+	power-domains = <&ps_sep>, <&ps_gpio>;
+	status = "okay";
+};
+
+&ps_venc_sys {
+	status = "okay";
+};
+
+&ps_venc_dma {
+	status = "okay";
+};
+
+&ps_venc_pipe4 {
+	status = "okay";
+};
+
+&ps_venc_pipe5 {
+	status = "okay";
+};
+
+&ps_venc_me0 {
+	status = "okay";
+};
+
+&ps_venc_me1 {
+	status = "okay";
+};
+
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
 	status = "okay";
 };
 
