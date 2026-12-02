@@ -2682,6 +2682,48 @@ static void dcp_on_set_parameter(struct apple_dcp *dcp, void *out, void *cookie)
 }
 #endif
 
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+DCP_THUNK_IN(dcp_s2r_link_sleep_call, dcpep_unnamed_500, u32);
+
+static void dcp_s2r_link_sleep_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_wait_cookie *wait = cookie;
+
+	complete(&wait->done);
+	kref_put(&wait->refcount, release_wait_cookie);
+}
+
+/*
+ * The display firmware's power manager call A500 on 13.x firmware: drains the AP link and
+ * marks it inactive, so that the firmware acknowledges an AP power IDLE; AP power ON after the
+ * wake activates the link again. Its argument is a teardown (which also unregisters the AP
+ * power callbacks), not wanted for a sleep.
+ */
+int DCP_FW_NAME(iomfb_s2r_link_sleep)(struct apple_dcp *dcp)
+{
+	struct dcp_wait_cookie *cookie;
+	unsigned long left;
+	u32 teardown = 0;
+
+	if (!dcp_methods[dcpep_unnamed_500].tag[0])
+		return -EOPNOTSUPP;
+	cookie = kzalloc_obj(*cookie);
+	if (!cookie)
+		return -ENOMEM;
+	init_completion(&cookie->done);
+	kref_init(&cookie->refcount);
+	/* increase refcount to ensure the receiver has a reference */
+	kref_get(&cookie->refcount);
+
+	dcp_s2r_link_sleep_call(dcp, false, &teardown, dcp_s2r_link_sleep_done, cookie);
+
+	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(2000));
+	kref_put(&cookie->refcount, release_wait_cookie);
+
+	return left ? 0 : -ETIMEDOUT;
+}
+#endif
+
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 {
 	struct dcp_wait_cookie *cookie;
