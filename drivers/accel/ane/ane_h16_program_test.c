@@ -2023,6 +2023,33 @@ static void program_pool_recycle_test(struct kunit *test)
 }
 
 /*
+ * Idle power-gating close (gate_hold_ns > 0) reclaims its 64-byte command slot
+ * once acknowledged so thousands of idle gate closes never exhaust the 256 KiB
+ * pool arena.
+ */
+static void program_gate_hold_pool_recycle_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	size_t mark;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->s.gate_hold_ns = 1000;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	mark = ane_fw_transport_mark(&f->t);
+	/* 5000 idle gate closes would leak 320 KiB (> 256 KiB pool) if unfreed. */
+	for (i = 0; i < 5000; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+		f->now += 1000;
+		KUNIT_ASSERT_EQ(test, ane_h16_session_gate_expire(&f->s), 0);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_mark(&f->t), mark);
+	}
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
  * A surface mapped into a process outlives its program's teardown: it goes
  * back to the spares only after the last mapping reference is dropped, so a
  * later program never gets pages a process still maps.
@@ -4946,6 +4973,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_shared_tag_test),
 	KUNIT_CASE(program_pool_test),
 	KUNIT_CASE(program_pool_recycle_test),
+	KUNIT_CASE(program_gate_hold_pool_recycle_test),
 	KUNIT_CASE(program_export_test),
 	KUNIT_CASE(program_h17_hwx_test),
 	KUNIT_CASE(program_h17_sections_test),

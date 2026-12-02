@@ -1078,6 +1078,42 @@ static void v27_rt_bw_short_slot_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, &reply, &before, sizeof(reply));
 }
 
+/*
+ * The HDMI PQ element goes through SDR first only on a 27.x HDMI link that
+ * is not settled or lost its mode, and only when PQ is asked for.
+ */
+static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hdmi_hpd = (struct gpio_desc *)dcp;	/* any non-NULL descriptor */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->pq_requested = true;
+
+	/* Boot, wake or HPD low: not settled. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pq_from_sdr(dcp, false));
+	/* A running link that a compositor switches to HDR. */
+	dcp->hdmi_link_settled = true;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, false));
+	/* The firmware set the link up again itself and dropped the mode. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pq_from_sdr(dcp, true));
+
+	dcp->hdmi_link_settled = false;
+	dcp->pq_requested = false;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
+	dcp->pq_requested = true;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->hdmi_hpd = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
+	dcp->hdmi_hpd = (struct gpio_desc *)dcp;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -1092,6 +1128,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
+	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
 	{}
 };
 

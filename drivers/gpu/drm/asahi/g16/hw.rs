@@ -572,18 +572,17 @@ pub(crate) mod t8122 {
         display_compatible: b"apple,t8122-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
-            // GKTS/ECAP-normalized loaded TEXT, measured on the J615 over three boots
-            // (linux#2781, `m3_firmware::T8122_IMAGES_27`): only the two entropy values are
-            // zeroed, which is this backend's normalization with no boot-filled ranges.
-            name: "Apple GFX 26B123 G15G (C0, entropy zeroed)",
+            // 26B123 (macOS 27.2) G15G C0 image with every range iBoot fills zeroed
+            // (`BOOT_FILLED_26B123`), so all T8122 boards and memory sizes share one digest.
+            name: "Apple GFX 26B123 G15G (C0, iBoot-filled ranges zeroed)",
             text_size: LAYOUT.text_size,
             data_size: LAYOUT.data_size,
             entropy: &[[0x60f60, 0x61043]],
-            boot_filled: &[],
+            boot_filled: BOOT_FILLED_26B123,
             text_sha256: [
-                0x74, 0x06, 0xa5, 0x68, 0x34, 0x28, 0x37, 0xa7, 0x9f, 0x22, 0xc0, 0x3f, 0x7d, 0x45,
-                0x7f, 0x9f, 0x9d, 0x3e, 0x08, 0x8c, 0x4b, 0x78, 0xd7, 0x83, 0xe2, 0xdc, 0xad, 0x76,
-                0x71, 0x6f, 0x16, 0xf5,
+                0x65, 0x33, 0xad, 0xc8, 0x74, 0x51, 0x82, 0x8a, 0x96, 0xe2, 0xe2, 0x2e, 0x05, 0x6b,
+                0xcf, 0x12, 0x41, 0xbf, 0xe6, 0x0a, 0xcb, 0x9b, 0x68, 0x9c, 0x93, 0xce, 0x85, 0x06,
+                0x6f, 0x20, 0xb9, 0x98,
             ],
         }],
         needs_handoff_marker: true,
@@ -598,7 +597,9 @@ pub(crate) mod t8122 {
         axi2af: false,
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
-        deep_sleep: false,
+        // Defer GPU stop to apple-sleep's commit hook (matching the T8122 m3 runtime): a sleep
+        // refused before commit leaves the firmware running, and ps_gfx has no TVM parent.
+        deep_sleep: true,
         sleep_stop: super::SleepStop::Commit,
         sleep_quiet_stop: false,
         sleep_sram: None,
@@ -624,6 +625,62 @@ pub(crate) mod t8122 {
         powered: None,
         ..FW_26B123
     };
+
+    /// What iBoot writes into the 26B123 G15G C0 TEXT it loads, in TEXT order:
+    /// - the header word at 0x224 and the DATA address at 0x23c;
+    /// - the value of each of the 39 boot parameter records the header at 0x22c places from
+    ///   0x60f60 to 0x61191 (carveout addresses below top of DRAM, per-boot slide, entropy);
+    /// - the entry count and 0x2d4-byte body of the two tunable tables at 0x61191 and 0x61469
+    ///   (described by the SNUT/ZNUT records, total 0x5b0 bytes), which iBoot populates per board.
+    ///
+    /// The tags, lengths and table headers remain covered by the digest.
+    pub(crate) const BOOT_FILLED_26B123: &[(u32, u32)] = &[
+        (0x224, 4),
+        (0x23c, 8),
+        (0x60f68, 8),
+        (0x60f78, 8),
+        (0x60f88, 8),
+        (0x60f98, 8),
+        (0x60fa8, 8),
+        (0x60fb8, 8),
+        (0x60fc8, 8),
+        (0x60fd8, 4),
+        (0x60fe4, 1),
+        (0x60fed, 8),
+        (0x60ffd, 8),
+        (0x6100d, 4),
+        (0x61019, 8),
+        (0x61029, 1),
+        (0x61032, 1),
+        (0x6103b, 8),
+        (0x6104b, 8),
+        (0x6105b, 8),
+        (0x6106b, 8),
+        (0x6107b, 8),
+        (0x6108b, 8),
+        (0x6109b, 8),
+        (0x610ab, 8),
+        (0x610bb, 8),
+        (0x610cb, 8),
+        (0x610db, 8),
+        (0x610eb, 1),
+        (0x610f4, 8),
+        (0x61104, 4),
+        (0x61110, 8),
+        (0x61120, 4),
+        (0x6112c, 4),
+        (0x61138, 4),
+        (0x61144, 8),
+        (0x61154, 8),
+        (0x61164, 1),
+        (0x6116d, 8),
+        (0x6117d, 8),
+        (0x6118d, 4),
+        (0x61194, 1),
+        (0x61195, 0x2d4),
+        (0x6146c, 1),
+        (0x6146d, 0x2d4),
+    ];
 }
 
 /// Which part of the loaded image a firmware page-table leaf maps.
