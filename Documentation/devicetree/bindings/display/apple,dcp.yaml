@@ -370,6 +370,15 @@ properties:
       processor's full power ancestry is active. A powered processor must
       have protected inherited roots; this is not an RTKit readiness claim.
 
+  apple,t8122-handoff:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+    description:
+      Set by the boot loader on a T8122 internal display coprocessor once it
+      has verified and locked the inherited DART mappings for handoff. The
+      T8122 display gate enables the internal display nodes only when this
+      marker is present.
+
   apple,t8122-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [1, 2]
