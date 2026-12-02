@@ -1147,6 +1147,35 @@ static bool apple_dart_display_scanout(struct device_node *np)
 	return false;
 }
 
+/*
+ * Locked DARTs whose consumer is a coprocessor the boot loader restarts
+ * (the display pipe, or the PMP): reimport at that consumer's power-up,
+ * not in the DART's own .restore, so the loader's roots are no longer live.
+ */
+static bool apple_dart_hib_defer_reimport(struct device_node *np)
+{
+	struct of_phandle_args args;
+	int i;
+
+	if (apple_dart_display_scanout(np))
+		return true;
+
+	for_each_compatible_node_scoped(pmp, NULL, "apple,t6000-pmp-v2") {
+		if (!of_device_is_available(pmp))
+			continue;
+		for (i = 0; !of_parse_phandle_with_args(pmp, "iommus",
+							"#iommu-cells", i,
+							&args); i++) {
+			bool match = args.np == np;
+
+			of_node_put(args.np);
+			if (match)
+				return true;
+		}
+	}
+	return false;
+}
+
 /* A 16K table page, aligned and inside the output address space. */
 static bool apple_dart_fw_table_page(const struct apple_dart *dart,
 				     phys_addr_t phys, phys_addr_t *end)
@@ -1300,7 +1329,7 @@ static bool apple_dart_fw_slot_mirrors(const struct apple_dart *dart,
 static int apple_dart_publish_root(const struct apple_dart *dart,
 				   u64 *live, u64 *owned, const u64 *ours,
 				   struct apple_dart_fw_root *fw,
-				   size_t entries)
+				   size_t entries, bool adopt)
 {
 	size_t i;
 
@@ -1309,6 +1338,13 @@ static int apple_dart_publish_root(const struct apple_dart *dart,
 		u64 previous = READ_ONCE(owned[i]);
 
 		if (!next && !previous)
+			continue;
+		/*
+		 * Hibernation adopt: owned was forgotten and the boot loader
+		 * filled a new root. A vacant slot is not already published,
+		 * and the pre-image tables need not mirror the loader's slots.
+		 */
+		if (adopt)
 			continue;
 		if (READ_ONCE(live[i]) == previous)
 			continue;
@@ -1323,7 +1359,25 @@ static int apple_dart_publish_root(const struct apple_dart *dart,
 	for (i = 0; i < entries; i++) {
 		u64 next = READ_ONCE(ours[i]);
 		u64 previous = READ_ONCE(owned[i]);
+		u64 live_now = READ_ONCE(live[i]);
 
+		if (adopt && next) {
+			if (apple_dart_fw_slot_owned(fw, live, i) &&
+			    apple_dart_fw_slot_mirrors(dart, fw, next, i,
+						      entries)) {
+				fw->accepted[i] = next;
+				continue;
+			}
+			/* Take the slot: the boot loader's session is over. */
+			if (cmpxchg(&live[i], live_now, next) != live_now)
+				return -EBUSY;
+			WRITE_ONCE(owned[i], next);
+			if (fw && fw->entry)
+				WRITE_ONCE(fw->entry[i], 0);
+			if (fw && fw->accepted)
+				WRITE_ONCE(fw->accepted[i], 0);
+			continue;
+		}
 		if (next == previous)
 			continue;
 		if (!previous && apple_dart_fw_slot_owned(fw, live, i)) {
@@ -1698,7 +1752,7 @@ static int apple_dart_retire_error(struct apple_dart_stream_map *stream_map)
 static int
 apple_dart_hw_sync_locked(struct io_pgtable_cfg *cfg,
 			 struct apple_dart_stream_map *stream_map,
-			 bool defer_unknown)
+			 bool defer_unknown, bool adopt)
 {
 	struct apple_dart *dart = stream_map->dart;
 	unsigned long flags;
@@ -1758,7 +1812,8 @@ apple_dart_hw_sync_locked(struct io_pgtable_cfg *cfg,
 			}
 			ret = apple_dart_publish_root(dart, live, owned, ours,
 						      dart->locked_fw[sid][idx],
-						      dart->pgsize / sizeof(*live));
+						      dart->pgsize / sizeof(*live),
+						      adopt);
 			if (ret)
 				goto out;
 		}
@@ -3082,7 +3137,7 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 		spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
 		if (dark) {
 			ret = stream.dart->locked ?
-				apple_dart_hw_sync_locked(cfg, &stream, true) : 0;
+				apple_dart_hw_sync_locked(cfg, &stream, true, false) : 0;
 			spin_lock_irqsave(&stream.dart->managed_lock, flags);
 			stream.dart->display_dark_writers--;
 			spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
@@ -3095,7 +3150,7 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 		/* Closed for its owner's power cycle: likewise, the owner flushes it. */
 		if (gate == APPLE_DART_WRITER_CLOSED) {
 			ret = stream.dart->locked ?
-				apple_dart_hw_sync_locked(cfg, &stream, true) : 0;
+				apple_dart_hw_sync_locked(cfg, &stream, true, false) : 0;
 			apple_dart_sleep_writer_put(stream.dart, gate);
 			spin_lock_irqsave(&stream.dart->managed_lock, flags);
 			stream.dart->display_writers--;
@@ -3115,7 +3170,7 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 			continue;
 		}
 		ret = stream.dart->locked ?
-			apple_dart_hw_sync_locked(cfg, &stream, true) : 0;
+			apple_dart_hw_sync_locked(cfg, &stream, true, false) : 0;
 		if (ret) {
 			dev_err_ratelimited(stream.dart->dev,
 				"failed to publish host page-table entries: %d\n", ret);
@@ -3709,7 +3764,7 @@ apple_dart_setup_translation_locked(struct apple_dart_domain *domain,
 		if (ret)
 			goto unmap;
 	}
-	ret = apple_dart_hw_sync_locked(cfg, stream_map, false);
+	ret = apple_dart_hw_sync_locked(cfg, stream_map, false, false);
 	if (!ret)
 		ret = stream_map->dart->hw->invalidate_tlb(stream_map);
 	if (!ret)
@@ -8464,7 +8519,7 @@ static int apple_dart_reimport_locked(struct apple_dart *dart)
 		if (!cfg)
 			continue;
 		__set_bit(sid, stream.sidmap);
-		err = apple_dart_hw_sync_locked(cfg, &stream, false);
+		err = apple_dart_hw_sync_locked(cfg, &stream, false, true);
 		if (!err)
 			err = dart->hw->invalidate_tlb(&stream);
 		if (err) {
@@ -8485,10 +8540,16 @@ static int apple_dart_restore(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	int ret;
 
-	/* No register of a block its display consumer took down can be read before it is up. */
-	if (READ_ONCE(dart->display_unpowered)) {
+	/*
+	 * No register of a block its consumer took down can be read before it
+	 * is up. Locked display and PMP DARTs also defer: the boot loader
+	 * still owns those roots until the consumer's power-up. A reimport
+	 * here races with that and fails with -EBUSY.
+	 */
+	if (READ_ONCE(dart->display_unpowered) ||
+	    (dart->locked && apple_dart_hib_defer_reimport(dev->of_node))) {
 		WRITE_ONCE(dart->restore_pending, true);
-		dev_dbg(dev, "hibernation restore deferred to its display's power-up\n");
+		dev_info(dev, "hibernation restore deferred until the consumer is up\n");
 		return 0;
 	}
 	ret = apple_dart_system_resume(dev);
@@ -8541,7 +8602,9 @@ int apple_dart_display_restore(struct device *dev)
 		return ret;
 	ret = apple_dart_reimport_locked(dart);
 	pm_runtime_put(dev);
-	dev_dbg(dev, "deferred hibernation restore at its display's power-up: %d\n", ret);
+	if (ret)
+		WRITE_ONCE(dart->restore_pending, true);
+	dev_info(dev, "hibernation restore at consumer power-up: %d\n", ret);
 #endif
 	return ret;
 }
