@@ -8215,7 +8215,7 @@ static int apple_sleep_restore(struct device *dev)
 		dev_err(dev, "no S2R mailbox of this boot (%d): deep sleep off\n", ret);
 		goto lost;
 	}
-	if (pa == s->mbox_pa)
+	if (pa == s->mbox_pa && !s->mbox_lost)
 		return 0;
 
 	mbox = devm_memremap(dev, pa, sizeof(*mbox), MEMREMAP_WB);
@@ -8236,6 +8236,7 @@ static int apple_sleep_restore(struct device *dev)
 	devm_memunmap(dev, s->mbox);
 	s->mbox = mbox;
 	s->mbox_pa = pa;
+	s->mbox_lost = false;
 	dev_dbg(dev, "S2R mailbox of this boot at %llx\n", pa);
 	return 0;
 

@@ -1354,8 +1354,12 @@ static void aic_syscore_resume(void *data)
 		return;
 	aic_sleep.saved = false;
 
-	/* Otherwise the suspend was refused, and the controller stayed powered. */
-	if (pm_resume_via_firmware()) {
+	/*
+	 * After a firmware-driven suspend or a cold hibernation restore, put back
+	 * the global controller registers and the boot CPU's FIQ mask state.
+	 * Otherwise the suspend was refused and the controller stayed powered.
+	 */
+	if (pm_resume_via_firmware() || pm_hibernate_restored_cold()) {
 		aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
 		aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.cluster_prio);
 		aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
