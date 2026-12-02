@@ -32,6 +32,7 @@ struct dcp_s2r_pmc_test_ctx {
 	int pmc_check_ret;
 	bool pmc_check_override;
 	bool fail_pmc_off;
+	bool pmc_off_rollback_failed;
 	unsigned int fail_disp_streams_off_until;
 	unsigned int map_power_calls;
 	/* The first map_power() call that fails, 0 for none. */
@@ -95,8 +96,13 @@ static int dcp_s2r_pmc_test_pmc_off(struct apple_dcp *dcp)
 	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
 
 	ctx->pmc_off_calls++;
-	if (ctx->fail_pmc_off)
+	if (ctx->fail_pmc_off) {
+		if (ctx->pmc_off_rollback_failed) {
+			ctx->pmc_check_override = true;
+			ctx->pmc_check_ret = -EIO;
+		}
 		return -EIO;
+	}
 	ctx->pmc_check_override = false;
 	return 0;
 }
@@ -108,6 +114,8 @@ static int dcp_s2r_pmc_test_pmc_on(struct apple_dcp *dcp)
 	ctx->pmc_on_calls++;
 	if (ctx->pmc_on_calls <= ctx->fail_pmc_until)
 		return -EIO;
+	ctx->pmc_check_override = false;
+	ctx->pmc_check_ret = 0;
 	return 0;
 }
 
@@ -779,6 +787,114 @@ static void dcp_s2r_pmc_ext_stuck_refuses_start_and_cycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
 }
 
+/*
+ * When clearing BWR and rolling back boost both fail during dcp_s2r_domains_off(),
+ * pmc_check() returns -EIO: s2r_pmc_off stays clear (DISP_SYS is not lowered),
+ * s2r_pmc_restore records the pending restoration, and the next DPMS unblank
+ * restores PMC before starting FE/CPU.
+ */
+static void dcp_s2r_pmc_off_rollback_failure_restores_on_unblank(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->fail_pmc_off = true;
+	ctx->pmc_off_rollback_failed = true;
+	dcp->s2r_domains_up = true;
+	dcp->s2r_fw_down = true;
+	dcp->iomfb.presentation_paused = true;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0xffU | BIT(28);
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4] = 0xffU;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0xffU | BIT(28);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_domains_off(dcp), -EIO);
+	dcp->dpms_powered_off = true;
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_pmc_restore);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_start_stuck);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4],
+			(u32)GENMASK(9, 8));
+
+	/* Repeated domains_off sees -EIO and does not lower DISP_SYS. */
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_off(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+
+	/* Next unblank restores PMC before raising FE/CPU and starting display. */
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_restore);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4], 0xffU);
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4],
+			(u32)(0xffU | BIT(28)));
+}
+
+/*
+ * If PMC restoration fails on the unblank following a failed domains_off rollback,
+ * FE and CPU remain lowered, DISP_SYS stays up, and s2r_start_stuck latches.
+ */
+static void dcp_s2r_pmc_off_rollback_failure_blocks_fe_cpu_if_restore_fails(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 1, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->fail_pmc_off = true;
+	ctx->pmc_off_rollback_failed = true;
+	dcp->s2r_domains_up = true;
+	dcp->s2r_fw_down = true;
+	dcp->iomfb.presentation_paused = true;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0xffU | BIT(28);
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4] = 0xffU;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0xffU | BIT(28);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_domains_off(dcp), -EIO);
+	dcp->dpms_powered_off = true;
+	KUNIT_ASSERT_TRUE(test, dcp->s2r_pmc_restore);
+	KUNIT_ASSERT_FALSE(test, dcp->s2r_pmc_off);
+
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_pmc_restore);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_start_stuck);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4],
+			(u32)GENMASK(9, 8));
+
+	/* Latched stuck: subsequent unblank does not retry or raise FE/CPU. */
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
+			(u32)GENMASK(9, 8));
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4],
+			(u32)GENMASK(9, 8));
+}
+
 static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
@@ -800,6 +916,8 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_restore_failure_keeps_sys_and_latches),
 	KUNIT_CASE(dcp_s2r_pmc_restore_left_on_rollback_failure_latches),
 	KUNIT_CASE(dcp_s2r_pmc_ext_stuck_refuses_start_and_cycle),
+	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_restores_on_unblank),
+	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_blocks_fe_cpu_if_restore_fails),
 	{}
 };
 

@@ -1029,8 +1029,13 @@ struct apple_dcp {
 	struct notifier_block s2r_pm_nb;
 	/* This driver raised the display domains, and nothing has lowered them since. */
 	bool s2r_domains_up;
-	/* This driver cleared the pipe's PMC interface enables in dcp_s2r_domains_off(). */
+	/* This driver confirmed the pipe's PMC interface enables off in dcp_s2r_domains_off(). */
 	bool s2r_pmc_off;
+	/*
+	 * A PMC interface off or partial failure left consumer state needing
+	 * dcp_s2r_pmc_on() before raising DISP_FE or DISP_CPU.
+	 */
+	bool s2r_pmc_restore;
 	/* A failed start left domains up undrained: no restart until the driver binds again. */
 	bool s2r_start_stuck;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)

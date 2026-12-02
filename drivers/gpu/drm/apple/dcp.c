@@ -10665,6 +10665,7 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 		pmc_ret = dcp_s2r_pmc_off(dcp);
 		if (!pmc_ret) {
 			dcp->s2r_pmc_off = true;
+			dcp->s2r_pmc_restore = true;
 		} else {
 			/*
 			 * CPU and FE are already lowered. If PMC rolled back to on
@@ -10675,9 +10676,22 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 
 			if (chk == -EALREADY) {
 				dcp->s2r_pmc_off = true;
+				dcp->s2r_pmc_restore = true;
 				chk = dcp_s2r_pmc_on(dcp);
-				if (!chk)
+				if (!chk) {
 					dcp->s2r_pmc_off = false;
+					dcp->s2r_pmc_restore = false;
+				} else if (dcp_s2r_pmc_check(dcp) != -EALREADY) {
+					dcp->s2r_pmc_off = false;
+				}
+			} else if (chk == -EIO) {
+				/*
+				 * BWR clear and boost rollback both failed: boost
+				 * was cleared while BWR stayed set, so keep
+				 * s2r_pmc_off clear (leaving DISP_SYS up) and
+				 * require PMC restoration on the next power-on.
+				 */
+				dcp->s2r_pmc_restore = true;
 			}
 			if (chk) {
 				dev_err(dcp->dev,
@@ -10751,6 +10765,7 @@ static int dcp_s2r_domains_on_rollback(struct apple_dcp *dcp, const struct dcp_s
 		if (ret)
 			return ret;
 		dcp->s2r_pmc_off = true;
+		dcp->s2r_pmc_restore = true;
 	}
 	/* SYS only with the PMC interface off or absent, as dcp_s2r_domains_off(). */
 	if (!dcp->s2r_pmc_off) {
@@ -10789,7 +10804,7 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 		writel(val | 0xf, ps + l->disp_sys);
 		writel(val | 0xf | BIT(28), ps + l->disp_sys);
 		dcp_s2r_ps_sync(dcp, ps + l->disp_sys);
-		if (dcp->s2r_pmc_off) {
+		if (dcp->s2r_pmc_off || dcp->s2r_pmc_restore) {
 			ret = readl_poll_timeout(ps + l->disp_sys, val,
 						 FIELD_GET(GENMASK(7, 4), val) == 0xf,
 						 100, 50000);
@@ -10799,7 +10814,7 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 			}
 		}
 	}
-	if (dcp->s2r_pmc_off) {
+	if (dcp->s2r_pmc_off || dcp->s2r_pmc_restore) {
 		ret = dcp_s2r_pmc_on(dcp);
 		if (ret) {
 			int chk;
@@ -10808,9 +10823,16 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 			chk = dcp_s2r_pmc_check(dcp);
 			if (!chk && !dcp_s2r_pmc_off(dcp)) {
 				dcp->s2r_pmc_off = true;
+				dcp->s2r_pmc_restore = true;
 				chk = dcp_s2r_pmc_check(dcp);
+				if (chk != -EALREADY)
+					dcp->s2r_pmc_off = false;
 			}
 			if (chk == -EALREADY || dcp_pmc_interface_absent(dcp->dev, chk)) {
+				bool off = chk == -EALREADY;
+
+				dcp->s2r_pmc_off = off;
+				dcp->s2r_pmc_restore = off;
 				if (l->disp_sys)
 					dcp_s2r_ps_lower(dcp, ps + l->disp_sys);
 			} else {
@@ -10822,6 +10844,7 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 			goto out;
 		}
 		dcp->s2r_pmc_off = false;
+		dcp->s2r_pmc_restore = false;
 		pmc_raised = true;
 	}
 	val = readl(ps + l->disp_fe) & ~(GENMASK(9, 8) | GENMASK(3, 0));
