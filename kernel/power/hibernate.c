@@ -1031,7 +1031,13 @@ static int load_image_and_restore(void)
 		goto Unlock;
 	}
 
-	error = swsusp_read(&flags);
+	{
+		ktime_t read_start = ktime_get();
+
+		error = swsusp_read(&flags);
+		pr_info("image read in %lld ms (ret %d)\n",
+			ktime_ms_delta(ktime_get(), read_start), error);
+	}
 	if (!error) {
 		/*
 		 * The image is in memory now. Clear its on-disk signature
@@ -1176,7 +1182,13 @@ int hibernate(void)
 		}
 
 		pr_info("writing hibernation image\n");
-		error = swsusp_write(flags);
+		{
+			ktime_t write_start = ktime_get();
+
+			error = swsusp_write(flags);
+			pr_info("image written in %lld ms (ret %d)\n",
+				ktime_ms_delta(ktime_get(), write_start), error);
+		}
 		swsusp_free();
 		if (!error) {
 			pr_info("image written, powering down\n");
