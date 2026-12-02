@@ -12,8 +12,8 @@
  * It acts only if the boot loader has set apple,t6030-handoff = <1> on the
  * DCP and on the display subsystem, which it does after it has checked and
  * locked the inherited DART mappings; the external display processors get
- * their own markers (see gate_dcpext() below). There is no command-line
- * switch: a boot loader that does not hand the display over leaves no
+ * their own markers (see gate_dcpext() below). A boot loader that does
+ * not hand the internal display over leaves no
  * marker, and the display stays on the boot framebuffer, as it does with
  * nomodeset, which keeps the display driver (and so the PMP start) away.
  * The targets are found through the DCP's and the
@@ -932,6 +932,55 @@ out:
 	return ret;
 }
 
+/*
+ * A GPU linked to its PMP request runs GFX under automatic power, as macOS runs it (J516s: GFX
+ * 0x1f0003ff). The boot loader's 27.2 handoff marks the domain apple,no-auto-pm for a GPU it
+ * finds unlinked (the link is made here, after it); drop that mark with the link, before
+ * the PMGR driver probes the domain, so that it arms automatic power as for any other.
+ */
+static int __init gate_gpu_auto_pm(struct of_changeset *cs, struct device_node *gpu)
+{
+	struct device_node *domain = of_parse_phandle(gpu, "power-domains", 0);
+	struct property *prop = domain ? of_find_property(domain, "apple,no-auto-pm", NULL) : NULL;
+	int ret = 0;
+
+	if (prop)
+		ret = of_changeset_remove_property(cs, domain, prop);
+	of_node_put(domain);
+	return ret;
+}
+
+/*
+ * The T6030 GPU's own PMP request (AGX, report@4), for a GPU linked to the PMP above: the GPU
+ * driver holds it while its firmware runs and withdraws it before GFX goes off, as macOS does.
+ */
+static int __init gate_gpu_agx_entry(struct of_changeset *cs, struct device_node *report)
+{
+	struct device_node *gpu, *child, *agx = NULL;
+	int ret = 0;
+	u32 id;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) || gate_soc != &gate_t6030 || !report)
+		return 0;
+	for_each_child_of_node(report, child) {
+		if (of_node_name_eq(child, "report") && !of_property_read_u32(child, "reg", &id) &&
+		    id == 4) {
+			agx = child;
+			break;
+		}
+	}
+	gpu = gate_find_one("apple,agx-t6030");
+	if (gpu && of_device_is_available(gpu) && agx && agx->phandle &&
+	    !of_property_present(gpu, "apple,pmp-report-entry")) {
+		ret = of_changeset_add_prop_u32(cs, gpu, "apple,pmp-report-entry", agx->phandle);
+		if (!ret)
+			ret = gate_gpu_auto_pm(cs, gpu);
+	}
+	of_node_put(agx);
+	of_node_put(gpu);
+	return ret;
+}
+
 /* Adds the boolean @name to @np unless it is there already. */
 static int __init gate_add_bool(struct of_changeset *cs, struct device_node *np,
 				const char *name)
@@ -1047,6 +1096,8 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
 	/* T8122 and an opted-in T6030 GPU need this Mac's PMP AGX vote. */
 	if (!ret)
 		ret = gate_gpu_pmp_link(&gate_pmp_cs, pmp);
+	if (!ret)
+		ret = gate_gpu_agx_entry(&gate_pmp_cs, report);
 	/* The DART and mailbox interrupt parent lives in the base tree. */
 	if (!ret)
 		ret = of_changeset_add_prop_u32(&gate_pmp_cs, dart, "interrupt-parent",
@@ -1101,19 +1152,22 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
  * (apple,t6030-dispext-handoff). Nothing here touches a processor's CPU: the
  * display driver starts the firmware when a display is first attached.
  *
- * Each processor ends in one of two states:
+ * Each processor has three possible outcomes:
  *  - enabled: the processor, its DART, mailbox, PMP request and Type-C
  *    routes are enabled; its display DART is added to the display
  *    subsystem's iommus, so every framebuffer is mapped for this pipe as on
  *    M1/M2, and a piodma child is added for the DART's PIODMA stream 4. The
  *    processor then joins the main DRM device.
- *  - refused (no memory or display DART handoff, or a check fails):
+ *  - idle-only: an opted-in 27.2 processor starts its firmware without
+ *    scanout, a display DART or Type-C display routes.
+ *  - refused (no required handoff, or a check fails):
  *    everything stays disabled, and so do its Type-C routes, so the USB-C
  *    ports never wait for a display mode switch nobody registers.
- * There is no command-line switch: a boot loader that hands neither over
- * (aura's chosen.asahi,t6030-dcpext and asahi,t6030-dispext) leaves the
- * processor refused.
+ * A boot loader that omits the memory handoff leaves the processor refused.
  */
+
+/* The T6030 DCP image of the 27.2 (26B123) system firmware: the panel's and both dcpext's. */
+#define GATE_T6030_DCP_UUID_27_2	"94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
 
 #define GATE_DCPEXT_MAX		4
 
@@ -1503,8 +1557,8 @@ static int __init gate_ext_piodma(struct of_changeset *cs, struct gate_ext *ext)
 	return ret;
 }
 
-/* Enables @ext's processor with its display DART. */
-static int __init gate_ext_apply(struct gate_ext *ext)
+/* Enable native display, or only the firmware session when @idle is set. */
+static int __init gate_ext_apply(struct gate_ext *ext, bool idle)
 {
 	struct of_changeset *cs = gate_cs_alloc();
 	int ret;
@@ -1527,14 +1581,16 @@ static int __init gate_ext_apply(struct gate_ext *ext)
 		ret = of_changeset_update_prop_string(cs, ext->mbox, "status", "okay");
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, ext->dcp, "status", "okay");
-	/* A processor's routes are usable exactly when the processor is. */
+	if (!ret && idle)
+		ret = gate_set_u32(cs, ext->dcp, "apple,t6030-dcpext-272-idle", 1);
+	/* USB-C must not wait for mode switches from an idle-only processor. */
 	if (!ret)
-		ret = gate_ext_routes(cs, ext->dcp, "okay");
-	if (!ret)
+		ret = gate_ext_routes(cs, ext->dcp, idle ? "disabled" : "okay");
+	if (!ret && !idle)
 		ret = of_changeset_update_prop_string(cs, ext->disp_dart, "status", "okay");
-	if (!ret)
+	if (!ret && !idle)
 		ret = gate_ext_piodma(cs, ext);
-	if (!ret)
+	if (!ret && !idle)
 		ret = gate_display_add_dart(cs, ext->disp_dart);
 	if (!ret)
 		ret = of_changeset_apply(cs);
@@ -1571,9 +1627,23 @@ static bool __init gate_ext_firmware_ok(struct device_node *np)
 	       ver[0] == 14 && ver[1] == 7 && ver[2] == 0;
 }
 
+/* Firmware 27.2 external DCPs use an idle-only session. */
+static bool __init gate_ext_firmware_272(struct device_node *np)
+{
+	const char *uuid;
+	u32 ver[3];
+
+	return of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
+	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
+	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
+	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
+	       !strcmp(uuid, GATE_T6030_DCP_UUID_27_2);
+}
+
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
 {
 	struct gate_ext ext = { .dcp = of_node_get(np) };
+	bool idle = false;
 	int ret;
 
 	if (!gate_disabled(np)) {
@@ -1599,24 +1669,32 @@ static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
 	 * would wait for them.
 	 */
 	if (!gate_ext_firmware_ok(np)) {
-		gate_ext_refuse(np, "its firmware-compat is not 14.7.0");
-		goto put;
+		if (!gate_ext_firmware_272(np)) {
+			gate_ext_refuse(np, "its firmware-compat is not 14.7.0");
+			goto put;
+		}
+		idle = true;
 	}
-	ret = gate_dispext_check(&ext);
-	if (ret && ret != -ENODEV)
-		gate_warn("%pOF: display DART handoff failed validation (%d)\n", np, ret);
-	if (!ext.scanout_ok) {
-		gate_ext_refuse(np, "no usable display DART handoff");
-		goto put;
+	if (!idle) {
+		ret = gate_dispext_check(&ext);
+		if (ret && ret != -ENODEV)
+			gate_warn("%pOF: display DART handoff failed validation (%d)\n", np, ret);
+		if (!ext.scanout_ok) {
+			gate_ext_refuse(np, "no usable display DART handoff");
+			goto put;
+		}
 	}
-	ret = gate_ext_apply(&ext);
+	ret = gate_ext_apply(&ext, idle);
 	if (ret) {
 		gate_warn("%pOF: changeset failed: %d\n", np, ret);
 		gate_ext_refuse(np, "the gate could not enable it");
 		goto put;
 	}
-	gate_info("enabled dcpext%u (%pOF) with PMP DISPEXT%u request, CPU power floor, display DART %pOF and its Type-C routes; started by the display driver on first use\n",
-		  ext.index, np, ext.index, ext.disp_dart);
+	if (idle)
+		gate_info("enabled dcpext%u (%pOF) on the 27.2 image, idle-only\n", ext.index, np);
+	else
+		gate_info("enabled dcpext%u (%pOF) with PMP DISPEXT%u request, CPU power floor, display DART %pOF and its Type-C routes; started by the display driver on first use\n",
+			  ext.index, np, ext.index, ext.disp_dart);
 put:
 	gate_ext_put(&ext);
 }

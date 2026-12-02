@@ -2064,12 +2064,14 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		      ep->dcp->hw.firmware_compat == DCP_FIRMWARE_H17P) ||
 		     ep->dcp->v27_j714s ||
 		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-		      dcp_has_external_output(ep->dcp)) ||
+		      (dcp_has_external_output(ep->dcp) ||
+		       ep->dcp->hw.afk_name_fallback)) ||
 		     (ep->dcp->v27_sleep_transport && !strcmp(name, "md-manager")))) {
 			/*
 			 * H17G and firmware-27 T8142 can omit EPIC identity
 			 * for powerlog-service. J716c's sleep transport
 			 * admits only md-manager by name here.
+			 * hw.afk_name_fallback covers firmware-27 T6030 internal DCP.
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
@@ -2711,6 +2713,11 @@ release:
 	kfree(owned_request);
 	afk_service_put(service);
 reject:
+	if (ep->j516s_panel_service)
+		dev_info_ratelimited(ep->dcp->dev,
+				     "AFKV2[ep:%02x]: panel callback rejected iface=%u type=%#x oob=%u tx=%u rx=%u status=%#x\n",
+				     ep->endpoint, frame->interface, frame->type,
+				     command->oob, command->tx_size, command->rx_size, status);
 	afk_v2_status(ep, frame, command, status);
 }
 
@@ -2736,12 +2743,19 @@ static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 	    !frame.interface)
 		return;
 	if (frame.category == AFKV2_REPORT) {
+		if (ep->j516s_panel_service &&
+		    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+			dev_info_ratelimited(ep->dcp->dev,
+					     "AFKV2[ep:%02x]: sleep/wake report iface=%u type=%#x flags=%#x len=%zu gate=%d\n",
+					     ep->endpoint, frame.interface, frame.type,
+					     frame.interface_flags, frame.payload_size,
+					     READ_ONCE(ep->dcp->sleep_v27_closed));
 		if (frame.type == EPIC_SUBTYPE_ANNOUNCE_H17P)
 			afk_recv_handle_init(ep, frame.interface, (void *)frame.payload,
 					     frame.payload_size);
 		else if ((frame.type == AFKV2_CLOSE && frame.interface_flags == 1) ||
 			 ((ep == ep->dcp->dcpavservep || afk_is_panelav(ep) ||
-			   ep->v27_closed_teardown) &&
+			   ep->v27_closed_teardown || ep->j516s_panel_service) &&
 			  afkv2_closed_report(&frame)))
 			afk_recv_handle_teardown(ep, frame.interface);
 		return;
@@ -3268,7 +3282,8 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	u8 v2_command[AFKV2_COMMAND_SIZE + AFKV2_OOB_SIZE];
 	u8 v2_category = 0;
 	u16 v2_flags = 0;
-	int ret;
+	int gate, ret;
+	bool panel_resume;
 
 	if (published)
 		*published = false;
@@ -3324,9 +3339,16 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	spin_lock_irqsave(&ep->lock, flags);
 	spin_lock(&ep->dcp->afk_tx_lock);
 	ret = afk_tx_failed_under_tx_lock(ep);
-	if (!ret && (READ_ONCE(ep->dcp->sleep_v27_closed) ||
-		     ep->dcp->afk_tx_closed || ep->tx_paused) &&
-	    ecat != EPIC_CAT_REPLY)
+	gate = READ_ONCE(ep->dcp->sleep_v27_closed);
+	panel_resume = gate == DCP_V27_TX_PANEL_OPEN &&
+		       ep->j516s_panel_service && ep->wire_v2 &&
+		       ((etype == EPIC_TYPE_NOTIFY && ecat == EPIC_CAT_REPORT &&
+			 stype == AFKV2_OPEN && !payload_len) ||
+			(ep->inline_v2 && etype == EPIC_TYPE_COMMAND &&
+			 ecat == EPIC_CAT_COMMAND));
+	if (!ret && ecat != EPIC_CAT_REPLY &&
+	    (ep->dcp->afk_tx_closed || ep->tx_paused ||
+	     (gate != DCP_V27_TX_LIVE && !panel_resume)))
 		ret = -EBUSY;
 	spin_unlock(&ep->dcp->afk_tx_lock);
 	if (ret)

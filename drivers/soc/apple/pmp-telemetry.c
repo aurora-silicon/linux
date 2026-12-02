@@ -325,6 +325,12 @@ static const struct hwmon_chip_info apple_pmp_hwmon_chip = {
 	.info = apple_pmp_hwmon_info,
 };
 
+bool apple_pmp_telemetry_supported(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t8132-pmp-v2");
+}
+EXPORT_SYMBOL_GPL(apple_pmp_telemetry_supported);
+
 static void apple_pmp_thermal_unregister(void *data)
 {
 	platform_device_unregister(data);
@@ -351,7 +357,7 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	struct device *hwmon;
 	int ret;
 
-	if (!of_device_is_compatible(dev->of_node, "apple,t8132-pmp-v2"))
+	if (!apple_pmp_telemetry_supported(dev->of_node))
 		return 0;
 	if (size < apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
 			   PMP_TEMP_RECORD_SIZE)
