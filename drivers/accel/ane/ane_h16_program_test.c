@@ -2638,6 +2638,84 @@ static void program_h17_no_custom_bar_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
+/* Load the add128 HWX on @f with input 0's generic declared size set to @declared. */
+static int h14_load_declared(struct prog_fw *f, u64 declared, struct ane_h16_program **p)
+{
+	struct ane_h16_hwx_snapshot *snapshot = fw_snapshot(f->test, false, false);
+	struct ane_h16_hwx hwx;
+	u8 *e = test_aux[ANE_H16_AUX_GENERIC] + ANE_H16_GENERIC_HEADER;
+
+	if (!snapshot || ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &hwx))
+		return -ENOMEM;
+	test_aux_size[ANE_H16_AUX_GENERIC] =
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], &hwx, TEST_GENERIC_BASE);
+	put_unaligned_le64(declared, e + 0x20);
+	test_aux_size[ANE_H16_AUX_OPERATION] =
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, &hwx,
+			       TEST_GENERIC_BASE);
+	fixed_fill(&hwx);
+	return ane_h16_session_load(&f->s, snapshot, test_aux_ptr, test_aux_size, p);
+}
+
+/*
+ * H14 (27.2) checks each EXECUTE buffer record against the size its generic
+ * descriptor declared, as H17 does: an input whose tensor span is smaller
+ * than its declared allocation is sent with the declared size, and the tail
+ * past the copied span is zeroed before the request. A declared size past
+ * the owned mapping is refused at LOAD. The H14 add fixture's exact-size
+ * records (program_h14_add_hwx_test) are the control.
+ */
+static void program_h14_declared_span_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 14), *g = fw_create_family(test, 16);
+	struct ane_h16_program *p = NULL, *q = NULL, *bad = NULL;
+	u64 span, declared;
+	u8 *cpu;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	/* The add128 fixture is an H16 HWX; let this H14 session take it. */
+	f->soc.hwx_subtype = ANE_HWX_SUBTYPE_H16;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	span = p->hwx.surfaces[0].span;
+	declared = p->hwx.surfaces[0].allocation;
+	KUNIT_ASSERT_GT(test, declared, span);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+
+	/* Past the owned mapping: refused before the firmware sees it. */
+	KUNIT_EXPECT_EQ(test, h14_load_declared(f, declared + SZ_16K, &bad), -ENOEXEC);
+	KUNIT_EXPECT_PTR_EQ(test, bad, NULL);
+
+	p = NULL;
+	KUNIT_ASSERT_EQ(test, h14_load_declared(f, declared, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->declared[0], declared);
+	KUNIT_EXPECT_EQ(test, p->resources[0].buffer.size, span);
+	cpu = p->surfaces[0]->cpu;
+	memset(cpu, 0xa5, declared);
+	ane_h16_session_pad_inputs(&f->s, p);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu, 0xa5, span));
+	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu + span, 0, declared - span));
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(f->exec + 0x60 + 0x20), declared);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(f->exec + 0x60 + 0x18), p->surfaces[0]->dva);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(f->exec + 0x90 + 0x20), p->declared[1]);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+
+	/* H16 keeps the HWX section in the record and never pads. */
+	g->soc.hwx_subtype = ANE_HWX_SUBTYPE_H16;
+	KUNIT_ASSERT_EQ(test, h14_load_declared(g, declared, &q), 0);
+	cpu = q->surfaces[0]->cpu;
+	memset(cpu, 0xa5, declared);
+	ane_h16_session_pad_inputs(&g->s, q);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu, 0xa5, declared));
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&g->s, q), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(g->exec + 0x60 + 0x20),
+			q->hwx.surfaces[0].section.size);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&g->s, q), 0);
+}
+
 /*
  * Cached program surfaces: LOAD writes back every mapping it filled, and
  * the per-request sync writes back every surface before the engine and
@@ -4841,6 +4919,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_busy_test),
 	KUNIT_CASE(program_cached_sync_test),
 	KUNIT_CASE(program_h17_no_custom_bar_test),
+	KUNIT_CASE(program_h14_declared_span_test),
 	KUNIT_CASE(program_add128_slots_test),
 	KUNIT_CASE(program_kernel_slots_test),
 	KUNIT_CASE(program_add128_hwx_test),

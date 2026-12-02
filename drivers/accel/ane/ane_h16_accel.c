@@ -727,6 +727,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		else
 			memset(cpu, 0xff, buffers[i].size);
 	}
+	ane_h16_session_pad_inputs(a->session, p);
 	ane_h16_session_sync(a->session, p, true);
 	copied = ktime_get_ns();
 	ret = ane_h16_session_run(a->session, p);

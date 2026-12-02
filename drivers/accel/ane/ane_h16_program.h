@@ -487,6 +487,7 @@ bool ane_h16_program_lost(const struct ane_h16_session *s, const struct ane_h16_
 
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device);
+void ane_h16_session_pad_inputs(struct ane_h16_session *s, struct ane_h16_program *p);
 void ane_h16_session_account(struct ane_h16_session *s, u64 lock_ns, u64 copy_in_ns,
 			     u64 copy_out_ns, u64 ioctl_ns);
 void ane_h16_session_stats(struct ane_h16_session *s, struct ane_h16_exec_stats *out,

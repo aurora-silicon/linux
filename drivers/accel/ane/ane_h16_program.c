@@ -1878,6 +1878,40 @@ static void h16_count_begin(struct ane_h16_session *s, bool *counted, u64 *ticke
 	*counted = true;
 }
 
+/* EXECUTE buffer records carry the generic section's declared size (H14, H17). */
+static bool h16_wire_declared(const struct ane_h16_session *s)
+{
+	u16 family = s->transport->soc->chip_family;
+
+	return family >= 17 || family == 14;
+}
+
+/*
+ * H14: an input's EXECUTE record covers its declared size, which can extend
+ * past the span userspace copies in (MobileNetV1's input: 0x49800 of a
+ * declared 0x4c000). Zero that tail of every input before the request's
+ * write-back, so the engine never reads stale bytes there. The declared size
+ * was checked against the owned mapping at LOAD.
+ */
+void ane_h16_session_pad_inputs(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+
+	if (!s || !p || s->transport->soc->chip_family != 14)
+		return;
+	for (i = 0; i < p->resource_count; i++) {
+		const struct ane_h16_execute_buffer *b = &p->resources[i].buffer;
+		u64 declared = p->declared[i];
+
+		if (p->resources[i].permissions != 1 || !p->surfaces[i] ||
+		    declared <= b->size || b->offset > p->surfaces[i]->size ||
+		    declared > p->surfaces[i]->size - b->offset)
+			continue;
+		memset((u8 *)p->surfaces[i]->cpu + b->offset + b->size, 0, declared - b->size);
+	}
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_pad_inputs);
+
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
 	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES + 1];
@@ -1912,17 +1946,20 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	if (ret)
 		return ret;
 	/*
-	 * H17 checks each descriptor against the size the generic section
-	 * declared for its buffer at LOAD and asserts in its program manager
-	 * when it is smaller (relu64: section 0x1000 of a declared 0x4000
-	 * surface), so H17 descriptors carry the declared size. H16 keeps the
-	 * whole HWX section, which is what ran MobileNet on the J616s; the two
-	 * agree there (0x4c000). The declared size lies between the tensor span
-	 * and the mapped allocation. Userspace still sees and copies the span.
+	 * H17 and the 27.2 H14 firmware check each descriptor against the size
+	 * the generic section declared for its buffer at LOAD and assert in
+	 * their program manager when it is smaller (H17 relu64: section 0x1000
+	 * of a declared 0x4000 surface; H14 MobileNetV1: input section 0x49800
+	 * of a declared 0x4c000), so their descriptors carry the declared size.
+	 * H16 keeps the whole HWX section, which is what ran MobileNet on the
+	 * J616s; the two agree there (0x4c000). The declared size lies between
+	 * the tensor span and the mapped allocation (checked again by the
+	 * encoder against the owned mapping). Userspace still sees and copies
+	 * the span; ane_h16_session_pad_inputs() zeroes an input's tail.
 	 */
 	for (i = 0; i < p->resource_count; i++) {
 		buffers[i] = p->resources[i].buffer;
-		buffers[i].size = s->transport->soc->chip_family >= 17 ? p->declared[i] :
+		buffers[i].size = h16_wire_declared(s) ? p->declared[i] :
 				  p->hwx.surfaces[i].section.size;
 	}
 	if (p->has_scratch)
