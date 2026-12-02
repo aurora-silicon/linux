@@ -394,10 +394,10 @@ static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
  * the buffer bound to its slot, so every base must name a bound slot and
  * stay inside that buffer with the extent of its transfer: a surface's
  * declared size, the scratch's __bss size, or the kernel section to the end
- * of its last 16 KiB page, which is what the kernel slot maps. That bound
- * models the H16 register image of H15, H16 and H17 tasks; an H14 task
- * writes its own image, which it does not model, so an H14 program is
- * refused here (-EOPNOTSUPP) once its bindings check out.
+ * of its last 16 KiB page, which is what the kernel slot maps (for H14,
+ * the __TEXT/__const size). H15, H16 and H17 tasks write the H16 register
+ * image (ane_hx_task_stream_dma_validate()); H14 tasks write their own
+ * (ane_h14_task_stream_dma_validate()).
  */
 int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			       const struct ane_h16_hwx *hwx, const void *operation,
@@ -475,11 +475,14 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 	}
 	if (hwx->kernel.size && !kernel_bound)
 		goto out;
-	ret = -EOPNOTSUPP;
 	if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
-		goto out;
-	ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes + hwx->text.offset,
-					      hwx->text.size, hwx->task_header_words, bound);
+		ret = ane_h14_task_stream_dma_validate((const u8 *)snapshot->bytes +
+						       hwx->text.offset, hwx->text.size,
+						       hwx->task_header_words, bound);
+	else
+		ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes +
+						      hwx->text.offset, hwx->text.size,
+						      hwx->task_header_words, bound);
 out:
 	kfree(bound);
 	return ret;
