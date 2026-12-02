@@ -73,6 +73,21 @@ properties:
       and takes its steps there first while the GPU is busy, before the CPU
       clusters' ceilings.
 
+  apple,low-power-capacity-ceiling:
+    type: boolean
+    description:
+      When the low-power profile holds a package power target, scale each
+      CPU cluster's initial frequency ceiling from
+      apple,low-power-frequency-max-mhz by the ratio of the fastest
+      cluster's capacity-dmips-mhz to that cluster's capacity-dmips-mhz.
+
+  apple,energy-monitor:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional apple,acc-energy node providing hardware CPU and cluster
+      energy accumulators sampled alongside live GPU power every 100 ms in
+      the low-power profile, supplementing the slower SMC power key.
+
 required:
   - compatible
 
