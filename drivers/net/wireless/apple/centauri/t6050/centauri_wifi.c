@@ -3362,8 +3362,12 @@ static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
  * it (firmware status 306) until that association times out.
  *
  * The caller holds the control boot_lock and has not set removing yet. The
- * command gives up after 1.5 s and the disconnect event wait after 1 s; a
- * firmware that has stopped fails both at once.
+ * wiphy lock keeps cfg80211 scan and connect requests out, as for its own
+ * disconnect, until stopping is set; unregister follows, so nothing opens
+ * them again. A join or scan in progress is aborted first, so neither lock
+ * waits on its event poll. The command gives up after 1.5 s and the
+ * disconnect event wait after 1 s; a firmware that has stopped fails both
+ * at once.
  */
 void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 {
@@ -3373,6 +3377,9 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	if (!wifi || !wifi->netdev ||
 	    wifi->netdev->reg_state != NETREG_REGISTERED)
 		return;
+	WRITE_ONCE(wifi->connect_abort, true);
+	WRITE_ONCE(wifi->scan_abort, true);
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	leave = wifi->connected && wifi->configured && !wifi->command_failed &&
 		!wifi->pm_prepared && !wifi->host_sleep_sent &&
@@ -3383,6 +3390,10 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	if (leave)
 		disconnect_bss(wifi, wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
 			       1000);
+	mutex_lock(&wifi->lock);
+	WRITE_ONCE(wifi->stopping, true);
+	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 }
 
 /* Control PM callbacks hold the bound control instance alive. */

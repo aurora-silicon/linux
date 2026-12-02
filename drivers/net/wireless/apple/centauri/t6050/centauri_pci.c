@@ -655,10 +655,15 @@ static int centauri_t6050_probe(struct pci_dev *pdev, const struct pci_device_id
 	return 0;
 }
 
-/* Deauthenticate while commands still pass: quiesce sets removing first. */
+/*
+ * Deauthenticate while commands still pass: quiesce sets removing first.
+ * Best effort: do not wait for boot_lock, which a boot worker can hold for a
+ * 20 s ROM poll; on contention removal goes on without the deauth.
+ */
 static void centauri_t6050_leave(struct centauri_t6050 *c)
 {
-	mutex_lock(&c->boot_lock);
+	if (!mutex_trylock(&c->boot_lock))
+		return;
 	centauri_t6050_wifi_leave(c);
 	mutex_unlock(&c->boot_lock);
 }
