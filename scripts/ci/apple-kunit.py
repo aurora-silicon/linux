@@ -26,6 +26,8 @@ MEDIA = 'drivers/media/platform/apple/'
 SUITES = [
     ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False, ['drivers/accel/ane/', 'include/uapi/drm/ane*'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
+    ('panel-notch', 'drivers/soc/apple/panel-notch.kunitconfig', False,
+     ['drivers/soc/apple/panel-notch*', 'include/linux/soc/apple/panel-notch.h', 'drivers/hid/hid-apple-mtp-kiwi.c'], []),
     ('ane-pm', 'tools/testing/selftests/drivers/ane/pm.kunitconfig', False,
      ['drivers/accel/ane/', 'tools/testing/selftests/drivers/ane/'], []),
     ('dcp-fabric', 'drivers/gpu/drm/apple/tests/.kunitconfig', False, ['drivers/gpu/drm/apple/'], []),

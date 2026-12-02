@@ -392,9 +392,8 @@ struct apple_dart {
 	bool sleep_flushed;
 	/* The firmware 27 display sleep owns it: never replay locked trees. */
 	struct device *m5_sleep_owner;
-	u32 m5_streams, m5_gapf, m5_diag, m5_error_mask, m5_protect, m5_lock;
 	u32 m5_disp_streams;	/* the display pipe's streams before its domain went off */
-	bool m5_released, m5_changed, m5_display, m5_failed;
+	bool m5_display;
 	/* Optional cached evidence; never a sleep-ownership grant. */
 	/*
 	 * Held for as long as a sleep lease lasts: taken by the suspend that claims the lease and
@@ -4904,6 +4903,28 @@ out:
 	return res;
 }
 
+/*
+ * VFIO and iommufd require IOMMU_CAP_CACHE_COHERENCY because they always map
+ * with IOMMU_CACHE and claim exclusive paging/blocked ownership of the group.
+ * APPLE_DART (coherent fabric) and APPLE_DART2 (NO_CACHE PTE bit cleared when
+ * IOMMU_CACHE is set) honor IOMMU_CACHE for DMA-coherent devices, provided
+ * Linux can freely manage paging and blocking on every DART backing the device.
+ */
+static bool apple_dart_supports_cache_coherency(struct apple_dart *dart)
+{
+	return dart->pgsize <= PAGE_SIZE &&
+	       !dart->locked &&
+	       !dart->managed_sids &&
+	       !dart->retained &&
+	       !dart->retained_mtp &&
+	       !dart->live_mtp &&
+	       !dart->cold_ane &&
+	       !dart->isp_host &&
+	       !dart->preserve_display &&
+	       !dart->v27_provider &&
+	       !apple_dart_has_borrowed(dart);
+}
+
 static bool apple_dart_capable(struct device *dev, enum iommu_cap cap)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -4911,6 +4932,14 @@ static bool apple_dart_capable(struct device *dev, enum iommu_cap cap)
 	int i;
 
 	switch (cap) {
+	case IOMMU_CAP_CACHE_COHERENCY:
+		if (!dev_is_dma_coherent(dev) || !cfg ||
+		    !cfg->stream_maps[0].dart)
+			return false;
+		for_each_stream_map(i, cfg, stream_map)
+			if (!apple_dart_supports_cache_coherency(stream_map->dart))
+				return false;
+		return true;
 	case IOMMU_CAP_DEFERRED_FLUSH:
 		/*
 		 * A deferred flush invalidates whole streams. On a T8140 or
@@ -6579,6 +6608,16 @@ static int apple_dart_probe(struct platform_device *pdev)
 		 * streams and four levels.  A T8020 PCIe-C DART is 16 KiB
 		 * pages, a 32-bit IOVA, a 36-bit PA and as many streams as its
 		 * register block describes.
+		 *
+		 * The T8110 PCIe-C DARTs on T8112 (M2) are 32-bit IOVA spaces
+		 * (vm-base 0, vm-size 4 GiB in the ADT; M3 and later start at
+		 * 1 TiB + 2 MiB).  A four-level, 42-bit table there leaves
+		 * every upstream DMA read to be Completer-Aborted without a
+		 * DART fault.  Use the three-level, 32-bit profile on T8112.
+		 * T600x (M1 Pro/Max/Ultra) also has 32-bit PCIe-C DARTs, but
+		 * needs its t600x-pciec.dtsi apple,dma-range updated in the
+		 * same change so the DT window does not override the MSI
+		 * doorbell clamp.
 		 */
 		if (dart->cold_gen3_pcie) {
 			dart->pgsize = SZ_16K;
@@ -6589,12 +6628,14 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->four_level = false;
 			dart->version = 0x300;
 		} else if (dart->hw->type == DART_T8110) {
+			bool iova32 = of_machine_is_compatible("apple,t8112");
+
 			dart->pgsize = 1 << DART_PCIEC_PAGE_SHIFT;
 			dart->supports_bypass = true;
-			dart->ias = DART_PCIEC_ADDR_WIDTH;
+			dart->ias = iova32 ? 32 : DART_PCIEC_ADDR_WIDTH;
 			dart->oas = DART_PCIEC_ADDR_WIDTH;
 			dart->num_streams = DART_PCIEC_STREAMS;
-			dart->four_level = true;
+			dart->four_level = !iova32;
 			/* T8132 PCIe-C DARTs keep per-stream exception records. */
 			if (of_device_is_compatible(dev->of_node, "apple,t8132-dart"))
 				dart->version = 0x0202;
@@ -6663,6 +6704,13 @@ params_done:
 	dart->dma_min = 0;
 	dart->dma_max = DMA_BIT_MASK(dart->ias);
 	dart->dma_offset = 0;
+	/*
+	 * A 32-bit PCIe-C DART shares bus space with the host bridge's MSI
+	 * doorbell at 0xfffff000: an endpoint write there is an MSI, not DMA.
+	 * Keep the last page out of the IOVA space, as the ADT does.
+	 */
+	if (tunneled && dart->ias == 32)
+		dart->dma_max = SZ_4G - dart->pgsize - 1;
 
 	ret = of_property_read_u64_array(dev->of_node, "apple,dma-range", dma_range, 2);
 	if (ret == -EINVAL) {
@@ -9090,6 +9138,84 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_keep);
 
+static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams, bool on,
+					    bool flush)
+{
+	struct apple_dart_stream_map map = { .dart = dart };
+	unsigned long bits = streams;
+	unsigned int sid, idx;
+	u32 error;
+	int ret = 0;
+
+	if (on) {
+		if (!READ_ONCE(dart->host_off) && !READ_ONCE(dart->display_dark))
+			return 0;
+		if (dart->display_saved && !apple_dart_state_retained(dart)) {
+			if (apple_dart_is_locked(dart)) {
+				dev_err(dart->dev, "translations lost at the power-down, and locked\n");
+				return -EIO;
+			}
+			ret = apple_dart_hw_reset(dart);
+			if (ret && ret != -EBUSY)
+				dev_warn(dart->dev, "reset at power-on: %d\n", ret);
+			for_each_set_bit(sid, &bits, dart->num_streams)
+				writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+			for (sid = 0; sid < dart->num_streams; sid++) {
+				for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+					writel(dart->save_ttbr[sid][idx],
+					       dart->regs + DART_TTBR(dart, sid, idx));
+				writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
+			}
+			ret = 0;
+			dev_dbg(dart->dev, "translations put back at power-on\n");
+		}
+		error = readl(dart->regs + DART_T8110_ERROR);
+		if (error & DART_T8110_ERROR_FLAG)
+			writel(error, dart->regs + DART_T8110_ERROR);
+		scoped_guard(spinlock_irqsave, &dart->managed_lock)
+			WRITE_ONCE(dart->display_tlb_stale, true);
+		ret = apple_dart_display_dark_exit(dart);
+		if (ret)
+			return ret;
+		if (dart->display_saved)
+			writel(dart->display_enable & streams,
+			       dart->regs + DART_T8110_ENABLE_STREAMS);
+		else
+			writel(streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+		dart->host_off_slept = false;
+		dart->display_saved = false;
+		dart->sleep_flushed = false;
+		WRITE_ONCE(dart->host_off, false);
+		return 0;
+	}
+
+	if (READ_ONCE(dart->host_off))
+		return 0;
+	if (!READ_ONCE(dart->display_dark)) {
+		apple_dart_save_state(dart);
+		dart->display_enable = readl(dart->regs + DART_T8110_ENABLE_STREAMS);
+		dart->display_saved = true;
+	}
+	ret = apple_dart_display_dark_enter(dart);
+	if (ret)
+		return ret;
+	for_each_set_bit(sid, &bits, dart->num_streams)
+		writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+	if (flush) {
+		for_each_set_bit(sid, &bits, dart->num_streams)
+			set_bit(sid, map.sidmap);
+		ret = dart->hw->invalidate_tlb(&map);
+		if (ret) {
+			dev_err(dart->dev, "flush for a power-down failed: %d\n", ret);
+			return ret;
+		}
+		dart->sleep_flushed = true;
+	}
+	WRITE_ONCE(dart->host_off, true);
+
+	return 0;
+}
+
 int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool flush)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -9100,6 +9226,8 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 
 	if (dart->hw->type == DART_T8020)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
+	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
+		return apple_dart_t8112_display_streams(dart, streams, on, flush);
 
 	if (on) {
 		apple_dart_gapf_protect(dart);
@@ -9334,59 +9462,6 @@ static int apple_dart_m5_idle(struct apple_dart *dart)
 	return 0;
 }
 
-
-int apple_dart_m5_restore(struct device *dev, struct device *owner)
-{
-	struct apple_dart *dart = dev_get_drvdata(dev);
-	u32 status;
-	int ret;
-
-	if (!dart)
-		return -EINVAL;
-	guard(spinlock_irqsave)(&dart->lock);
-	if (dart->m5_sleep_owner != owner)
-		return -EINVAL;
-	if (dart->m5_failed)
-		return -EUCLEAN;
-	if (!dart->m5_changed)
-		goto done;
-	/* Caller proved power up. This is a retained warm path, never a cold
-	 * mapper rebuild, PROTECT unlock, or firmware memory reallocation.
-	 */
-	if (!apple_dart_state_retained(dart) ||
-	    readl(dart->regs + DART_T8110_PROTECT) != dart->m5_protect ||
-	    readl(dart->regs + DART_T8110_PROTECT_LOCK) != dart->m5_lock) {
-		dart->m5_failed = true;
-		return -EUCLEAN;
-	}
-	/* A partial restore is uncertain too; only full readback clears poison. */
-	dart->m5_failed = true;
-	writel(dart->m5_gapf, dart->gapf);
-	if (readl(dart->gapf) != dart->m5_gapf)
-		return -EIO;
-	writel(DART_T8110_TLB_CMD_POWERDOWN, dart->regs + DART_T8110_TLB_CMD);
-	ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
-		!(status & DART_T8110_TLB_CMD_BUSY), 1, DART_T8110_FLUSH_BUSY_TIMEOUT);
-	if (ret)
-		return ret;
-	if (dart->ctc_flush)
-		writel(0, dart->regs + DART_T8110_CTC_FLUSH);
-	writel(dart->m5_diag, dart->regs + DART_T8110_DIAG_LOCK);
-	writel(dart->m5_error_mask, dart->regs + DART_T8110_V2_ERROR_MASK);
-	writel(dart->m5_streams, dart->regs + DART_T8110_ENABLE_STREAMS);
-	if (apple_dart_m5_streams_unowned(dart, dart->m5_streams) ||
-	    readl(dart->regs + DART_T8110_ENABLE_STREAMS) != dart->m5_streams)
-		return -EIO;
-	WRITE_ONCE(dart->display_tlb_stale, false);
-	WRITE_ONCE(dart->display_dark, false);
- done:
-	dart->m5_failed = false;
-	dart->m5_changed = false;
-	dart->m5_released = false;
-	dart->m5_sleep_owner = NULL;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(apple_dart_m5_restore);
 
 /*
  * T6050 (firmware 27): a display coprocessor's DART around a stop and restart of that

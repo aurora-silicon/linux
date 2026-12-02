@@ -99,6 +99,25 @@
 		compatible = "apple,t8112-event-log", "apple,soc-event-log";
 		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
 		apple,wake-latched-sources = <2>;
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380a4>,
+			<0 0 0x76000>,
+			<1 1 0x3c23c>,
+			<2 2 0x28000>,
+			<2 2 0x6c004>,
+			<3 3 0x78000>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0x3ff0>,
+			<9 9 0x3ff0>,
+			<10 10 0x3ff0>,
+			<11 11 0xff0>,
+			<12 12 0x2800>,
+			<13 13 0xff0>,
+			<14 14 0x400c>,
+			<15 15 0x400c>;
 		reg = <0x2 0x3b700000 0x0 0xcc000>,
 			<0x2 0x3d280000 0x0 0x7c000>,
 			<0x2 0x3b000000 0x0 0x70000>,

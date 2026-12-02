@@ -42,6 +42,7 @@ mkdir -p "$O" "$D"
 rm -f "$O/.config"
 
 echo "::group::toolchain"
+printf 'Kernel build parallelism: %s make jobs\n' "$JOBS"
 clang --version | head -1
 ld.lld --version | head -1
 rustc --version
@@ -83,7 +84,9 @@ grep -qx 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"' "$O/.config"
 echo "::endgroup::"
 
 echo "::group::build"
+build_started=$SECONDS
 mk Image.gz modules dtbs
+printf 'Kernel compile and link: %s seconds\n' "$((SECONDS - build_started))"
 echo "::endgroup::"
 
 KREL=$(cat "$O/include/config/kernel.release")
@@ -98,6 +101,7 @@ if [[ $PKGBASE == linux-aurora-edge-bin ]]; then
 fi
 
 ARCH_RUNTIME=
+package_started=$SECONDS
 echo "::group::pacman-pkg"
 if command -v makepkg >/dev/null; then
 	rm -f "$O"/*.pkg.tar.*
@@ -163,4 +167,5 @@ done
 
 (cd "$D" && sha256sum $(ls | grep -v -x SHA256SUMS) > SHA256SUMS)
 cat "$D/SHA256SUMS"
+printf 'Package and verify artifacts: %s seconds\n' "$((SECONDS - package_started))"
 echo "BUILD-OK $KREL"
