@@ -12,6 +12,28 @@ config APPLE_J613_DISPLAY_SYNC
 	  Built-in arbitration between the J613 display handoff and USB PD.
 	  State survives an absent, failed or later-loaded display module.
 
+config APPLE_PANEL_NOTCH
+	bool
+	default DRM_APPLE != n
+	help
+	  Built-in record of the notch geometry the built-in panel scans
+	  out. The display driver publishes it; drivers whose coordinates
+	  span the whole panel, such as the touch screen, map onto the
+	  picture with it. Without a publisher it reads as the whole panel.
+
+config APPLE_PANEL_NOTCH_KUNIT_TEST
+	tristate "KUnit tests for the Apple panel notch geometry" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	select APPLE_PANEL_NOTCH
+	default KUNIT_ALL_TESTS
+	help
+	  Pack and unpack the panel notch record, and map a touch axis
+	  that spans the whole panel onto the picture below a hidden notch:
+	  the band is dropped, the edges stay the axis's edges. The tests
+	  touch no hardware.
+
+	  If unsure, say N.
+
 config APPLE_DBGVIEW
 	tristate "Apple SoC read-only debug register views"
 	depends on ARCH_APPLE || COMPILE_TEST

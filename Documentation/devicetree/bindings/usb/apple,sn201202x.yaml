@@ -104,6 +104,13 @@ properties:
       This controller serves the USB controller's root port, and watches its
       USB2 lines for a remote wakeup during a firmware-driven system sleep.
 
+  apple,no-data-role-swap:
+    type: boolean
+    description:
+      The controller's data role swap commands (SWDF, SWUF) can stay busy
+      without end, as on the J613, so the port keeps the data role it
+      negotiated and refuses a swap.
+
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
 
