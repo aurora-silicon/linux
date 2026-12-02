@@ -277,8 +277,9 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/phandle
         description:
           The SMC, whose package power reading the low-power platform profile
-          holds the CPU clusters to, and which the performance profile tells
-          about High Power mode on Macs that have it.
+          and sustained all-core power limit hold the CPU clusters to, and
+          which the performance profile tells about High Power mode on Macs
+          that have it.
 
       apple,high-power-mode:
         type: boolean
@@ -302,6 +303,31 @@ patternProperties:
           pkg-lpm-power-target. With apple,smc, the profile holds the SMC's
           apple,power-key-id reading at it with the CPU clusters' ceilings
           (and, with apple,low-power-gpu-cap, the GPU's power budget).
+
+      apple,all-core-frequency-max-mhz:
+        minItems: 1
+        maxItems: 2
+        description:
+          Per-cluster-type CPU frequency ceilings in MHz applied outside the
+          low-power platform profile when all online CPUs of a cluster are
+          busy across the 100 ms power window. Each entry applies to any
+          cluster whose cpufreq frequency table contains that frequency.
+
+      apple,slow-cluster-busy-max-mhz:
+        maxItems: 1
+        description:
+          CPU frequency ceiling in MHz applied to the slowest cluster outside
+          the low-power platform profile while a faster cluster is busy.
+
+      apple,sustained-power-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Sustained all-core package power target in milliwatts outside the
+          low-power platform profile. With apple,smc, while all-core load
+          holds a faster cluster, the driver polls the SMC's
+          apple,power-key-id reading every 100 ms and steps faster clusters'
+          frequency ceilings to hold package power near this target, releasing
+          immediately when all-core load ends.
 
       apple,power-key-id:
         $ref: /schemas/types.yaml#/definitions/string
