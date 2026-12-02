@@ -45,6 +45,11 @@
 struct ane_h16_accel {
 	struct drm_device drm;
 	struct ane_h16_session *session;
+	/*
+	 * The static platform of the engine, read once at register. Runtime
+	 * resume rewrites the transport, so unlocked readers use this copy.
+	 */
+	const struct ane_fw_platform *soc;
 	/* Serializes admission, transport traffic and completion dispatch. */
 	struct mutex lock;
 	/* Ordered queue for H16_EXEC_SYNC. */
@@ -214,10 +219,9 @@ static int ane_h16_file_lock(struct ane_h16_accel_file *f, bool nonblock)
  */
 static u32 ane_h16_max_surfaces(const struct ane_h16_accel *a)
 {
-	const struct ane_fw_transport *t = a->session ? a->session->transport : NULL;
 	u32 surfaces, outputs;
 
-	ane_h16_hwx_limits(t && t->soc ? t->soc->hwx_subtype : 0, &surfaces, &outputs);
+	ane_h16_hwx_limits(a->soc ? a->soc->hwx_subtype : 0, &surfaces, &outputs);
 	return surfaces;
 }
 
@@ -225,12 +229,14 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 				  struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
-	const struct ane_fw_platform *soc = a->session->transport->soc;
+	const struct ane_fw_platform *soc = a->soc;
 	struct drm_ane_get_caps *args = data;
 	u32 surfaces, outputs;
 
 	if (args->flags || args->pad)
 		return -EINVAL;
+	if (!soc)
+		return -ENODEV;
 	ane_h16_hwx_limits(soc->hwx_subtype, &surfaces, &outputs);
 	*args = (struct drm_ane_get_caps) {
 		.size = sizeof(*args),
@@ -399,14 +405,15 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	BUILD_BUG_ON(DRM_ANE_H16_SURFACES_MAX != ANE_H16_SURFACES_MAX);
 	if ((args->flags & ~DRM_ANE_H16_LOAD_SURFACES) || args->pad)
 		return -EINVAL;
+	ret = ane_h16_load_admit(a, f, nonblock);
+	if (ret)
+		return ret;
 	/* The parsed HWX it holds is too large for the stack. */
 	snapshot = kzalloc_obj(*snapshot);
-	if (!snapshot)
-		return -ENOMEM;
-	ret = ane_h16_load_admit(a, f, nonblock);
-	if (ret) {
-		kfree(snapshot);
-		return ret;
+	if (!snapshot) {
+		ret = -ENOMEM;
+		mutex_lock(&f->lock);
+		goto unlock;
 	}
 	/*
 	 * No lock of ours is held while user memory is read: faulting it in can
@@ -493,7 +500,7 @@ unlock:
 		pm_runtime_put_autosuspend(a->drm.dev);
 	}
 	/* A consumed snapshot was moved into the program and reads as empty. */
-	if (snapshot->bytes)
+	if (snapshot && snapshot->bytes)
 		ane_h16_hwx_snapshot_destroy(snapshot);
 	kfree(snapshot);
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++)
@@ -1815,6 +1822,7 @@ int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
 	if (IS_ERR(a))
 		return PTR_ERR(a);
 	a->session = session;
+	a->soc = session->transport ? session->transport->soc : NULL;
 	ret = drmm_mutex_init(&a->drm, &a->lock);
 	if (ret)
 		return ret;
