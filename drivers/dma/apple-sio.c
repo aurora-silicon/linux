@@ -219,6 +219,12 @@ struct sio_hw_data {
 	bool stop_at_commit;
 	/* Stopped by the sleep's commit, not in suspend_late */
 	bool commit_stop;
+	/* At commit, stop in firmware and let the power domain stop the ASC. */
+	bool commit_no_cpu_down;
+	/* Order the commit stop ahead of suppliers such as PMP. */
+	bool commit_early;
+	/* Acknowledge OSLog counters so pending logs do not stall AP idle. */
+	bool oslog_echo;
 	/* DMA arrays owned by the driver, if not protocol 9's */
 	const struct sio_dma_arrays *arrays;
 	int (*check_boot_tables)(struct device *dev);
@@ -251,6 +257,7 @@ struct sio_data {
 	bool tables_mismatch;
 	bool commit_registered;
 	bool commit_used;
+	bool rx_held;
 	u32 protocol;
 	/* The channel configuration's threshold and limit words */
 	u32 fifo_threshold;
@@ -723,6 +730,10 @@ static const struct sio_hw_data sio_hw_generic = {
 };
 
 static const struct sio_hw_data sio_hw_t6030 = {
+	.stop_at_commit = true,
+	.commit_no_cpu_down = true,
+	.commit_early = true,
+	.oslog_echo = true,
 	.fifo_threshold = 0x600,
 	.cfg_word4 = 0x800,
 	.clear_period_desc = true,
@@ -2828,11 +2839,16 @@ badprop:
 static int sio_commit_stop(void *data)
 {
 	struct sio_data *sio = data;
+	void __iomem *control = NULL;
 	unsigned int us;
 	int ret;
 
-	ret = apple_rtkit_sleep_idle_polled(sio->rtk, sio->base + REG_CPU_CONTROL, &us);
+	if (!sio->hw->commit_no_cpu_down)
+		control = sio->base + REG_CPU_CONTROL;
+	ret = apple_rtkit_sleep_idle_polled(sio->rtk, control, &us);
 	apple_rtkit_mailbox_recv_off(sio->rtk);
+	if (sio->hw->commit_no_cpu_down)
+		apple_rtkit_mailbox_status(sio->rtk);
 
 	return ret;
 }
@@ -2912,6 +2928,8 @@ static int sio_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
 		goto err_rpm_put;
 	}
+	if (hw->oslog_echo)
+		apple_rtkit_set_oslog_echo(sio->rtk, true);
 	sio_init_tags(sio);
 
 	dma = &sio->dma;
@@ -3020,9 +3038,16 @@ static int sio_probe(struct platform_device *pdev)
 	}
 
 rpm_put:
-	if (hw->stop_at_commit)
-		sio->commit_registered = !apple_sleep_coproc_register(&pdev->dev, sio->base, false,
-								      sio_commit_stop, sio);
+	if (!err && hw->stop_at_commit) {
+		void __iomem *base = hw->commit_no_cpu_down ? NULL : sio->base;
+
+		sio->commit_registered = !apple_sleep_coproc_register(&pdev->dev,
+								      base,
+								      false, sio_commit_stop, sio);
+	}
+	/* Stop SIO before its PMP supplier at sleep commit when the profile requires it. */
+	if (sio->commit_registered && hw->commit_early)
+		apple_sleep_coproc_set_early(&pdev->dev);
 	/*
 	 * Firmware stopped at the sleep commit stays active at runtime: a runtime
 	 * suspend would let its domain go off under live firmware.
@@ -3255,6 +3280,10 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	}
 
 	if (sio->commit_registered && apple_sleep_commit_stops_coprocs()) {
+		if (sio->hw->commit_no_cpu_down) {
+			apple_rtkit_hold_rx(sio->rtk);
+			sio->rx_held = true;
+		}
 		apple_sleep_coproc_set_ready(dev, true);
 		/*
 		 * The commit stops it, through its ASC and mailbox, after the noirq
@@ -3308,6 +3337,10 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 		sio->commit_used = false;
 		apple_sleep_coproc_set_ready(dev, false);
 		if (!pm_resume_via_firmware() && !stopped) {
+			if (sio->rx_held) {
+				sio->rx_held = false;
+				apple_rtkit_resume_rx(sio->rtk);
+			}
 			WRITE_ONCE(sio->asleep, false);
 			return 0;
 		}
@@ -3320,6 +3353,10 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 	 * restarts it (S); if that fails it stays stopped until the next real sleep.
 	 */
 	if (!pm_resume_via_firmware()) {
+		if (sio->rx_held) {
+			sio->rx_held = false;
+			apple_rtkit_resume_rx(sio->rtk);
+		}
 		if (!apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
 			WRITE_ONCE(sio->asleep, false);
 			return 0;
@@ -3340,6 +3377,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 		return 0;
 	}
 	/* Endpoints and parameters stay with the firmware: nothing is sent again. */
+	sio->rx_held = false;
 	ret = apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL);
 	t6050 = sio->hw == &sio_hw_t6050;
 	if (ret) {

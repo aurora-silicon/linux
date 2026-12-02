@@ -203,7 +203,8 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 	ret = wait_for_completion_timeout(&afkep->stopped,
 					  msecs_to_jiffies(afk_timeout_ms(afkep)));
 	if (ret <= 0) {
-		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x", afkep->endpoint);
+		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x\n",
+			afkep->endpoint);
 	}
 
 	spin_lock_irqsave(&afkep->lock, flags);
@@ -818,12 +819,10 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 	return ret;
 }
 
-int afk_start_service(struct apple_epic_service *service)
+static int afk_start_compact_service(struct apple_epic_service *service)
 {
 	int ret;
 
-	if (!service || !service->enabled)
-		return -EINVAL;
 	if (!READ_ONCE(service->ep->compact) || service->started)
 		return 0;
 
@@ -832,6 +831,13 @@ int afk_start_service(struct apple_epic_service *service)
 	if (!ret)
 		service->started = true;
 	return ret;
+}
+
+int afk_start_service(struct apple_epic_service *service)
+{
+	if (!service || !service->enabled)
+		return -EINVAL;
+	return afk_start_compact_service(service);
 }
 
 /* "prefix:name[:suffix]": match on name, cut or not; "*" takes every other service. */
@@ -932,8 +938,21 @@ afk_compact_slot(struct apple_dcp_afkep *ep,
 		afk_service_retire(service);
 		if (service->ops->teardown)
 			service->ops->teardown(service);
-		service->power_gen = gen;
-		return service;
+		/*
+		 * Only reuse the retired slot in place once no caller still
+		 * pins it or waits on a pending command; otherwise keep its
+		 * ops intact until those callers release it and take a free
+		 * slot below.
+		 */
+		spin_lock_irqsave(&service->lock, flags);
+		free = !service->users &&
+		       bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);
+		spin_unlock_irqrestore(&service->lock, flags);
+		if (free) {
+			service->power_gen = gen;
+			return service;
+		}
+		break;
 	}
 
 	for (i = 0; i < ep->num_channels; i++) {
@@ -1016,11 +1035,11 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 	service->cmd_tag = 0;
 	strscpy(service->name, service_name, sizeof(service->name));
 	service->unit = unit;
-	service->defer_start = false;
+	service->defer_start = ops->defer_start;
 	service->started = false;
 	service->torndown = false;
-	/* A service with an admission step is published once admitted. */
-	service->enabled = !ops->prepare;
+	/* Publish only once admission and compact start succeed. */
+	service->enabled = false;
 	spin_unlock_irqrestore(&service->lock, flags);
 
 	if (ops->prepare) {
@@ -1032,9 +1051,20 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 			afk_service_discard(service);
 			return;
 		}
-		afk_service_publish(service);
 	}
 
+	if (!service->defer_start) {
+		ret = afk_start_compact_service(service);
+		if (ret) {
+			dev_err(ep->dcp->dev,
+				"AFK[ep:%02x]: failed to start compact service %u: %d\n",
+				ep->endpoint, channel, ret);
+			afk_service_discard(service);
+			return;
+		}
+	}
+
+	afk_service_publish(service);
 	if (ops->init)
 		ops->init(service, service_name, service_name, unit);
 	wake_up_all(&ep->service_wq);
@@ -1044,14 +1074,6 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 		 ep->endpoint, wire_name, channel,
 		 service->defer_start ? " (deferred)" : "");
 	afk_populate_service_debugfs(service);
-
-	if (!service->defer_start) {
-		ret = afk_start_service(service);
-		if (ret)
-			dev_err(ep->dcp->dev,
-				"AFK[ep:%02x]: failed to start compact service %u: %d\n",
-				ep->endpoint, channel, ret);
-	}
 }
 
 /* IOReturn values of a refused call (IOKit's sys_iokit error space) */
@@ -1889,12 +1911,14 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		      ep->dcp->hw.firmware_compat == DCP_FIRMWARE_H17P) ||
 		     ep->dcp->v27_j714s ||
 		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-		      dcp_has_external_output(ep->dcp)) ||
+		      (dcp_has_external_output(ep->dcp) ||
+		       ep->dcp->hw.afk_name_fallback)) ||
 		     (ep->dcp->v27_sleep_transport && !strcmp(name, "md-manager")))) {
 			/*
 			 * H17G and firmware-27 T8142 can omit EPIC identity
 			 * for powerlog-service. J716c's sleep transport
 			 * admits only md-manager by name here.
+			 * hw.afk_name_fallback covers firmware-27 T6030 internal DCP.
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
@@ -2535,6 +2559,11 @@ release:
 	kfree(owned_request);
 	afk_service_put(service);
 reject:
+	if (ep->j516s_panel_service)
+		dev_info_ratelimited(ep->dcp->dev,
+				     "AFKV2[ep:%02x]: panel callback rejected iface=%u type=%#x oob=%u tx=%u rx=%u status=%#x\n",
+				     ep->endpoint, frame->interface, frame->type,
+				     command->oob, command->tx_size, command->rx_size, status);
 	afk_v2_status(ep, frame, command, status);
 }
 
@@ -2560,12 +2589,19 @@ static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 	    !frame.interface)
 		return;
 	if (frame.category == AFKV2_REPORT) {
+		if (ep->j516s_panel_service &&
+		    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+			dev_info_ratelimited(ep->dcp->dev,
+					     "AFKV2[ep:%02x]: sleep/wake report iface=%u type=%#x flags=%#x len=%zu gate=%d\n",
+					     ep->endpoint, frame.interface, frame.type,
+					     frame.interface_flags, frame.payload_size,
+					     READ_ONCE(ep->dcp->sleep_v27_closed));
 		if (frame.type == EPIC_SUBTYPE_ANNOUNCE_H17P)
 			afk_recv_handle_init(ep, frame.interface, (void *)frame.payload,
 					     frame.payload_size);
 		else if ((frame.type == AFKV2_CLOSE && frame.interface_flags == 1) ||
 			 ((ep == ep->dcp->dcpavservep || afk_is_panelav(ep) ||
-			   ep->v27_closed_teardown) &&
+			   ep->v27_closed_teardown || ep->j516s_panel_service) &&
 			  afkv2_closed_report(&frame)))
 			afk_recv_handle_teardown(ep, frame.interface);
 		return;
@@ -3020,7 +3056,7 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	u8 v2_command[AFKV2_COMMAND_SIZE + AFKV2_OOB_SIZE];
 	u8 v2_category = 0;
 	u16 v2_flags = 0;
-	int ret;
+	int gate, ret;
 
 	/* External H17P services use AFKV2; the internal profile has no EPIC sender. */
 	if (ep->dcp->fw_compat == DCP_FIRMWARE_H17P && !ep->wire_v2) {
@@ -3071,7 +3107,13 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 
 	mutex_lock(&ep->tx_lock);
 	spin_lock_irqsave(&ep->lock, flags);
-	if (READ_ONCE(ep->dcp->sleep_v27_closed) && ecat != EPIC_CAT_REPLY) {
+	gate = READ_ONCE(ep->dcp->sleep_v27_closed);
+	if (gate != DCP_V27_TX_LIVE && ecat != EPIC_CAT_REPLY &&
+	    !(gate == DCP_V27_TX_PANEL_OPEN && ep->j516s_panel_service && ep->wire_v2 &&
+	      ((etype == EPIC_TYPE_NOTIFY && ecat == EPIC_CAT_REPORT &&
+		stype == AFKV2_OPEN && !payload_len) ||
+	       (ep->inline_v2 && etype == EPIC_TYPE_COMMAND &&
+		ecat == EPIC_CAT_COMMAND)))) {
 		ret = -EBUSY;
 		goto out;
 	}

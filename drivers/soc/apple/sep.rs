@@ -31,6 +31,7 @@ mod pm;
 mod pnon;
 mod profile;
 mod proto;
+mod ready;
 mod refkey;
 mod refkey_seal;
 mod registration;
@@ -52,6 +53,8 @@ mod xarm;
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
+
+use ready::Bringup as _;
 
 use kernel::{
     bindings,
@@ -475,24 +478,20 @@ static_assert!(ENROL_STATUS_RETRY != ENROL_STATUS_SENSOR);
 // this, so the stages cannot run out before the budget does.
 const ENROL_MAX_CAPTURES: u32 = 36;
 
-const ENROL_POLL_MS: u32 = 2;
-
-// Interrupt-driven capture blocks on the data-ready line rather than polling
-// SPI status. This is the maximum a single wait blocks before re-reading status
-// as a backstop; the interrupt wakes it far sooner when a frame is ready.
+// Capture blocks on the sensor's data-ready interrupt. This is the longest a
+// single wait blocks before status is read again, which bounds a missed edge;
+// the interrupt wakes it as soon as the sensor has something.
 const ENROL_IRQ_WAIT_MS: u32 = 250;
 
 const ENROL_CAPTURE_TIMEOUT_MS: u32 = 60_000;
-const ENROL_POLL_ATTEMPTS: u32 = ENROL_CAPTURE_TIMEOUT_MS / ENROL_POLL_MS;
-static_assert!(ENROL_POLL_ATTEMPTS * ENROL_POLL_MS == ENROL_CAPTURE_TIMEOUT_MS);
 
 // How long the next capture waits for the last touch's finger to be lifted
 // before it arms anyway: as long as a capture waits for a finger.
 const LIFT_WAIT_MS: u32 = ENROL_CAPTURE_TIMEOUT_MS;
 
-// The backstop interval of that wait. The sensor's interrupt wakes it at the
+// The longest one wait of that blocks on the interrupt, which wakes it at the
 // lift; this bounds a missed edge (macOS arms within 2 ms of the lift).
-const LIFT_POLL_MS: u32 = 20;
+const LIFT_IRQ_WAIT_MS: u32 = 20;
 
 const PATCH_POLL_MS: u32 = 20;
 const PATCH_POLL_ATTEMPTS: u32 = 250;
@@ -3188,7 +3187,8 @@ impl SepData {
                 now
             );
             diag::attach(false);
-            this.finish_bringup(false, false);
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
         dev_info_ratelimited!(
@@ -3209,7 +3209,8 @@ impl SepData {
                 "xarm: out-of-line buffer registration failed ({:?}); the persistent-state exchange cannot run\n",
                 e
             );
-            this.finish_bringup(false, false);
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
 
@@ -3254,37 +3255,38 @@ impl SepData {
         } else {
             this.run_bringup()
         };
-        this.finish_bringup(keystore_open, keystore_only);
+        // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
+        // send nothing at boot on macOS; `skdl` has no Linux receipt or
+        // Apple Pay/FairPlay consumer). Reported before and after the
+        // `PHASE_READY` store, see `ready`. The summary reads the key-store
+        // state `finish_bringup()` sets, so it follows the store.
+        ready::publish(&**this, keystore_open, keystore_only, || {});
         diag::log_summary(&this.dev);
         // As macOS does once the enclave is up.
         Self::queue_stac_online(this.clone());
         // The enclave's account of the LocalPolicy that admitted this boot.
         Self::queue_pnon_digest(this.clone());
-        // As macOS does at boot, these are checked and sent nothing.
-        this.sse_attach();
-        this.hibe_attach();
-        this.skdl_attach();
         Self::arm_settle(this);
     }
 
-    // Publish completion under the same lock that trusted consumers inspect.
-    // PHASE_READY ends discovery/initialisation; it is not proof of success.
-    // Store PHASE_READY before diag/keystore leaves "unknown" (and wakes
-    // poll() waiters) and before waking wait_for_trusted_ready() callers so
-    // userspace that waits on diag/keystore immediately sees the finished
-    // bring-up instead of racing into -EAGAIN.
-    fn finish_bringup(&self, keystore_open: bool, keystore_only: bool) {
-        let _guard = self.endpoints.lock();
-        self.phase.store(PHASE_READY, Release);
-        if keystore_open {
-            diag::keystore_open();
-        }
-        if keystore_only {
-            diag::keystore_ended();
+    /// Finalizes per-endpoint diagnostics when bring-up ends early (no
+    /// endpoints advertised or `xarm` OOL registration failed) so sysfs does
+    /// not stay in `"pending"` for the rest of the boot.
+    fn finalize_failed_bringup_endpoints(&self) {
+        diag::stac(if self.endpoint_present(stac::EP_STAC) {
+            diag::Stac::Failed
         } else {
-            diag::bringup_ended();
-        }
-        self.trusted_ready.notify_all();
+            diag::Stac::Absent
+        });
+        diag::pnon(
+            if self.endpoint_present(pnon::EP_PNON) {
+                diag::Pnon::Failed
+            } else {
+                diag::Pnon::Absent
+            },
+            None,
+        );
+        self.attach_idle_endpoints();
     }
 
     /// Completes the original attach without sending a second registration.
@@ -3479,33 +3481,46 @@ impl SepData {
     }
 
     fn on_discovery(&self, msg: Message, f: proto::Fields) {
-        let mut table = self.endpoints.lock();
-        match f.ty {
-            proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
-                let _ = table.slot(f.param);
-                self.stac_discovered(&f);
-                self.hdcp_discovered(&f);
-                self.pnon_discovered(&f);
-                self.sse_discovered(&f);
-                self.hibe_discovered(&f);
-                self.skdl_discovered(&f);
-                diag::endpoints(table.eps.len());
-                if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
-                    diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+        let mut late_ep = None;
+        {
+            let mut table = self.endpoints.lock();
+            match f.ty {
+                proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
+                    let _ = table.slot(f.param);
+                    self.stac_discovered(&f);
+                    self.hdcp_discovered(&f);
+                    self.pnon_discovered(&f);
+                    self.sse_discovered(&f);
+                    self.hibe_discovered(&f);
+                    self.skdl_discovered(&f);
+                    diag::endpoints(table.eps.len());
+                    if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
+                        diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+                    }
+                    late_ep =
+                        ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
+                    // One summary line follows at the end of the bring-up, and
+                    // diag/endpoint_names lists them; keep the per-message trace
+                    // at debug level.
+                    dev_dbg!(
+                        self.dev,
+                        "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
+                        f.param,
+                        f.ty,
+                        msg.msg0,
+                        table.eps.len()
+                    );
                 }
-                // One summary line follows at the end of the bring-up, and
-                // diag/endpoint_names lists them; keep the per-message trace
-                // at debug level.
-                dev_dbg!(
-                    self.dev,
-                    "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
-                    f.param,
-                    f.ty,
-                    msg.msg0,
-                    table.eps.len()
-                );
+                ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
             }
-            ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
+        }
+        // Refresh attach-only endpoint diagnostics if discovery arrived after
+        // bring-up settled (with `self.endpoints` released).
+        match late_ep {
+            Some(sse::EP_SSE) => self.sse_attach(),
+            Some(hibe::EP_HIBE) => self.hibe_attach(),
+            Some(skdl::EP_SKDL) => self.skdl_attach(),
+            _ => {}
         }
     }
 
@@ -3718,6 +3733,34 @@ unsafe extern "C" fn hwrng_read_trampoline(
     // SAFETY: per the contract above.
     let this = unsafe { &*ctx.cast::<SepData>() };
     this.hwrng_fill(data.cast::<u8>(), max, wait)
+}
+
+impl ready::Bringup for SepData {
+    fn attach_idle_endpoints(&self) {
+        self.sse_attach();
+        self.hibe_attach();
+        self.skdl_attach();
+    }
+
+    // Publish completion under the same lock that trusted consumers inspect.
+    // PHASE_READY ends discovery/initialisation; it is not proof of success.
+    // Store PHASE_READY before diag/keystore leaves "unknown" (and wakes
+    // poll() waiters) and before waking wait_for_trusted_ready() callers so
+    // userspace that waits on diag/keystore immediately sees the finished
+    // bring-up instead of racing into -EAGAIN.
+    fn finish_bringup(&self, keystore_open: bool, keystore_only: bool) {
+        let _guard = self.endpoints.lock();
+        self.phase.store(PHASE_READY, Release);
+        if keystore_open {
+            diag::keystore_open();
+        }
+        if keystore_only {
+            diag::keystore_ended();
+        } else {
+            diag::bringup_ended();
+        }
+        self.trusted_ready.notify_all();
+    }
 }
 
 impl MailCallback for SepData {

@@ -94,6 +94,8 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 			     bool *limits_valid);
 int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
+void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
+void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 
 static int asahi_g16_cooling_max(struct thermal_cooling_device *cdev,
@@ -268,8 +270,12 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 	INIT_DELAYED_WORK(&cooling->zone_poll, asahi_g16_zone_poll_fn);
 	cooling->zone_err = -ENODATA;
 	cooling->pmp_node = of_parse_phandle(dev->of_node, "apple,pmp", 0);
-	/* A disabled PMP node never probes, so it provides no telemetry. */
-	if (cooling->pmp_node && !of_device_is_available(cooling->pmp_node)) {
+	/*
+	 * Only a PMP that registers a telemetry provider supplies telemetry: a
+	 * disabled node never probes, and an unsupported one never registers.
+	 */
+	if (cooling->pmp_node && (!of_device_is_available(cooling->pmp_node) ||
+				  !apple_pmp_telemetry_supported(cooling->pmp_node))) {
 		of_node_put(cooling->pmp_node);
 		cooling->pmp_node = NULL;
 	}
@@ -613,6 +619,16 @@ int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 {
 	apple_clpc_gpu_set_active(gpu, active);
+}
+
+void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille)
+{
+	apple_clpc_gpu_set_busy(gpu, permille);
+}
+
+void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
+{
+	apple_clpc_gpu_clear_busy(gpu);
 }
 
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)
