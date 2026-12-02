@@ -59,6 +59,9 @@ typedef uint64_t u64;
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define time_after_eq(a, b) (!time_before(a, b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define REPLY_SIZE 64
+#define STATS_CHIP_COUNTERS 1
 #define NL80211_BAND_2GHZ 0
 #define NL80211_BAND_5GHZ 1
 #define NL80211_BAND_6GHZ 2
@@ -71,6 +74,7 @@ typedef uint64_t u64;
 #define lockdep_assert_held(l) assert(*(l))
 #define dev_warn(...) ((void)0)
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
 
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
@@ -107,10 +111,14 @@ struct centauri_t6050_wifi {
 	bool station_signal_valid;
 	unsigned long station_signal_at, connected_at;
 	struct net_device_stats station_start;
+	bool configured, transport_paused, command_probe, stats_absent;
+	u64 stats_off, stats_off_slice2;
+	u8 stats_reply[REPLY_SIZE];
 };
 
 static unsigned long jiffies;
 static unsigned int bar_reads, sleep_calls, link_queries, stop_commands;
+static unsigned int stats_queries;
 static unsigned int stop_event_delay, complete_after_drains, drains_seen;
 static unsigned int sleep_step_ms, sleep_sets_host_sleep_at;
 static unsigned int sleep_completes_on_drain_at, fault_reports;
@@ -122,12 +130,15 @@ static struct centauri_t6050_wifi *g_wifi;
 
 static void fill_station(struct centauri_t6050_wifi *wifi,
 			 struct station_info *sinfo);
+static int stats_query(struct centauri_t6050_wifi *wifi, unsigned int bit,
+		       u8 scope, u64 slice, size_t *size);
 
 static void mutex_lock(int *l) { assert(!*l); *l = 1; }
 static void mutex_unlock(int *l) { assert(*l); *l = 0; }
 static void put_unaligned_le16(u16 v, void *p) { memcpy(p, &v, 2); }
 static u32 readl(void *addr) { (void)addr; bar_reads++; return bar_state; }
 static int firmware_band(int band) { return band; }
+static void put_unaligned_le64(u64 v, void *p) { memcpy(p, &v, 8); }
 static int ieee80211_frequency_to_channel(u32 freq)
 {
 	return freq == 2412 ? 1 : 36;
@@ -149,6 +160,27 @@ static int query_link_status(struct centauri_t6050_wifi *wifi)
 	wifi->station_signal_valid = true;
 	wifi->station_signal_at = jiffies;
 	return 0;
+}
+static int command_reply(struct centauri_t6050_wifi *wifi, u32 id,
+			 const void *payload, size_t size, void *reply,
+			 size_t *reply_size, bool *submitted)
+{
+	(void)payload; (void)size; (void)reply; (void)submitted;
+	assert(wifi->lock && wifi->command_probe && id == 0xb0001);
+	stats_queries++;
+	*reply_size = 0;
+	return 0;
+}
+/* The reports' parsing is not modelled; each one goes through stats_query(). */
+static void fill_station_stats(struct centauri_t6050_wifi *wifi,
+			       struct station_info *sinfo)
+{
+	size_t size;
+
+	(void)sinfo;
+	assert(wifi->lock);
+	stats_query(wifi, STATS_CHIP_COUNTERS, 2, 0, &size);
+	assert(!wifi->command_probe);
 }
 static int command(struct centauri_t6050_wifi *wifi, u32 id,
 		   const void *payload, size_t size)
@@ -198,6 +230,7 @@ static void usleep_range(unsigned long a, unsigned long b)
 		fill_station(g_wifi, &sinfo);
 		mutex_unlock(&g_wifi->lock);
 		assert(link_queries == 0);
+		assert(stats_queries == 0);
 		assert(sinfo.filled & BIT_ULL(NL80211_STA_INFO_SIGNAL));
 		assert(sinfo.signal == -61);
 		station_ran_in_sleep = true;
@@ -234,6 +267,7 @@ static void reset_wifi(void)
 	wifi.control = &ctrl;
 	wifi.a.bar = fake_bar;
 	wifi.netdev = &ndev;
+	wifi.configured = true;
 	req.n_channels = 1;
 	req.channels[0] = &ch1;
 	wifi.scan_request = &req;
@@ -250,11 +284,15 @@ static void reset_wifi(void)
 	stop_refuse_342 = stop_refuse_other = false;
 	sleep_sets_abort = sleep_sets_host_sleep = false;
 	sleep_checks_station = station_ran_in_sleep = false;
+	stats_queries = 0;
 }
 
 int main(void)
 {
-	/* 1. Normal scan unlocks during sleep; concurrent fill_station skips FW cmd 20. */
+	/*
+	 * 1. Normal scan unlocks during sleep; concurrent fill_station skips FW
+	 * cmd 20 and the statistics queries.
+	 */
 	reset_wifi();
 	complete_after_drains = 3;
 	sleep_checks_station = true;
@@ -263,7 +301,7 @@ int main(void)
 	mutex_unlock(&wifi.lock);
 	assert(sleep_calls >= 1 && station_ran_in_sleep && link_queries == 0);
 
-	/* Outside a scan, fill_station refreshes link status normally. */
+	/* Outside a scan, fill_station refreshes link status and statistics. */
 	wifi.scan_request = NULL;
 	{
 		struct station_info sinfo = {};
@@ -272,6 +310,7 @@ int main(void)
 		fill_station(&wifi, &sinfo);
 		mutex_unlock(&wifi.lock);
 		assert(link_queries == 1 && sinfo.signal == -52);
+		assert(stats_queries == 1);
 	}
 
 	/* 2. Scan abort sends 65537 and waits for 0x80000005 completion. */
@@ -783,6 +822,7 @@ def main():
             "scan_transport_stopped",
             "scan_stop_chunk",
             "scan_profile27",
+            "stats_query",
             "fill_station",
         )
     )
@@ -820,6 +860,12 @@ def main():
                 "if (!wifi->scan_request &&\n\t    time_after_eq(jiffies, wifi->station_signal_at + HZ))",
                 "if (time_after_eq(jiffies, wifi->station_signal_at + HZ))",
                 "link_queries == 0",
+            ),
+            (
+                "station-stats-during-scan",
+                "if (!wifi->configured || wifi->scan_request || wifi->command_failed ||",
+                "if (!wifi->configured || wifi->command_failed ||",
+                "stats_queries == 0",
             ),
             (
                 "timeout-skips-stop-wait",
