@@ -240,6 +240,7 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		 * control on hardware. A peak of 0 means that default.
 		 */
 		p->rc_mode = AVE_RC_VBR;
+		p->bitrate_peak = ctx->bitrate_peak;
 		p->limit_bytes = (ctx->bitrate_peak ? max(ctx->bitrate_peak, ctx->bitrate) :
 				  2ULL * ctx->bitrate) / 8;
 	}
@@ -1338,14 +1339,15 @@ static void ave_sess_dump(struct ave_ctx *ctx, struct ave_slot *s, const char *w
  */
 #define AVE_FILLER_OVERHEAD 7 /* start code, NAL header, trailing bits */
 
-static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u8 *out, size_t len, size_t room,
-				bool fw_filler)
+static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u32 bitrate, u8 *out,
+				size_t len, size_t room, bool fw_filler)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_params *p = &sess->p;
 	bool hevc = p->codec == AVE_CODEC_HEVC;
-	s64 budget = div_u64((u64)p->bitrate * p->fps_den, 8ULL * p->fps_num);
-	s64 vbv = p->bitrate / 16;	/* 0.5 s of bit rate, in bytes */
+	u32 rate = bitrate ?: p->bitrate;
+	s64 budget = div_u64((u64)rate * p->fps_den, 8ULL * p->fps_num);
+	s64 vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
 	s64 excess, pad;
 	u8 *f;
 
@@ -1531,7 +1533,7 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	s->bframe = ave_au_bframe(out, len, hevc, *keyframe, &sess->hevc_extra_bits);
 	if (!ctx->dst_sequence && !params)
 		ave_sess_dump(ctx, s, "first frame has no parameter sets");
-	len = ave_sess_cbr_fill(ctx, out, len, room, filler);
+	len = ave_sess_cbr_fill(ctx, s->bitrate, out, len, room, filler);
 	vb2_set_plane_payload(&dst->vb2_buf, 0, len);
 	return 0;
 }

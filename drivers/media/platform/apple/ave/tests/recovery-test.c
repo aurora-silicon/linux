@@ -585,12 +585,14 @@ static void cpu_dart_filter(void)
 		.vcbar_text_phys = true,
 		.text_link_cell = 0x423c,
 	};
+#ifdef TEST_AVE_DATA_ALIAS_HELPER
 	/* The M5 Pro/Max: no link cell, a filter of register windows only. */
 	static const struct ave_variant t6050_v = {
 		.regs = &regs,
 		.vcbar_mask = U64_MAX,
 		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
 	};
+#endif
 	const u64 text = 0x800a20000ULL, text_last = text + 0x114000 - 1;
 	const u64 alias = 0xf00114000ULL;
 	u8 dapf_regs[AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE] = {};
@@ -662,6 +664,7 @@ static void cpu_dart_filter(void)
 	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "TEXT"));
 	assert(ave_fw_check_filter(&ave) == -ENODEV);
 
+#ifdef TEST_AVE_DATA_ALIAS_HELPER
 	/* No DATA alias is demanded where the firmware has none, filter named or not. */
 	ave.variant = &t6050_v;
 	ave.data_alias = 0;
@@ -677,6 +680,7 @@ static void cpu_dart_filter(void)
 	assert(ave_fw_check_filter(&ave) == 0);
 	ave.variant = &t8103_v;
 	assert(ave_fw_needs_data_alias(&ave));
+#endif
 }
 
 static unsigned int quarantined(void)

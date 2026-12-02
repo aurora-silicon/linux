@@ -43,11 +43,14 @@ static bool dcpavserv_hdr_class(const char *class)
 {
 	return class &&
 		(!strcmp(class, "DCPDP13Service") ||
+		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
-		 !strcmp(class, "AppleDCPPS186"));
+		 !strcmp(class, "AppleDCPPS186") ||
+		 /* T6050 dcpext0's HDMI converter (dpavservep.c:64-73) */
+		 !strcmp(class, "AppleDCPPS190"));
 }
 
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,
@@ -81,14 +84,15 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 	 * HDMI docks) and announces them on the classic DPAV endpoint with
 	 * EPICUnit 0; the interface-id (the channel) is dynamic across
 	 * reconnects. External display processors announce the generic
-	 * DCPDP13Service (M3/M4 Air) and DCPDPService (M1 dcpext) there the
-	 * same way.
+	 * DCPDP13Service (M3/M4 Air), DCPDP2XService (M2 Air Thunderbolt DP
+	 * tunnel), and DCPDPService (M1 dcpext) there the same way.
 	 */
 	return service->ep->endpoint == DPAVSERV_ENDPOINT && unit == 0 &&
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
 		 !strcmp(class, "AppleDCPPS186") ||
 		 !strcmp(class, "DCPDP13Service") ||
+		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService"));
 }
 

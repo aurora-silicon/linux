@@ -1848,10 +1848,9 @@ int iomfb_v14_7_probe(struct apple_dcp *dcp)
 
 /*
  * The boot framebuffer gives the stride and the panel size. The boot loader
- * either hides the notch rows from it (the default) or keeps them;
- * apple,notch-height is recorded either way. A board with a known panel
- * tells the two apart by the height; any other board is taken to have the
- * notch hidden.
+ * either hides the notch rows from it or keeps them and sets
+ * chosen.asahi,show-notch=1; apple,notch-height is recorded either way. A
+ * board with a known panel also tells the two apart by the height.
  */
 static int dcp_v14_geometry(struct apple_dcp_v14 *v14)
 {
@@ -1876,10 +1875,9 @@ static int dcp_v14_geometry(struct apple_dcp_v14 *v14)
 		return -EINVAL;
 	v14->notch_rows = notch;
 	v14->panel_width = v14->fb_width;
-	v14->panel_height = v14->fb_height + notch;
-	/* The boot loader kept the notch rows: the framebuffer is the whole panel. */
-	if (v14->board->panel_height && notch && v14->fb_height == v14->board->panel_height)
-		v14->panel_height = v14->fb_height;
+	v14->panel_height = dcp_boot_panel_height(v14->fb_height, notch,
+						 v14->board->panel_height,
+						 dcp_boot_show_notch(of_chosen));
 	/* A board with a known panel takes no other. */
 	if (v14->board->panel_width &&
 	    (v14->panel_width != v14->board->panel_width ||
@@ -1952,7 +1950,7 @@ static u64 dcpext_region_iova(struct device_node *np, struct device_node *mem, u
  * handoff, before touching the processor: each region is mapped linearly at
  * the address its iommu-addresses give this processor.
  */
-static int dcpext_verify_memory(struct apple_dcp *dcp)
+int dcpext_verify_memory(struct apple_dcp *dcp)
 {
 	static const char *const names[] = {"asc-firmware", "dcp_data", "heap"};
 	struct device *dev = dcp->dev;

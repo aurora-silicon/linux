@@ -244,6 +244,13 @@ def parse_clpc_dt_gpu_busy(dts_text, node_sig):
     )
 
 
+def parse_t8132_gpu_busy(dts_text):
+    states, busy = parse_clpc_dt_gpu_busy(dts_text, 'clpc: performance-controller@3 {')
+    assert states and busy, \
+        't8132-memory.dtsi clpc node must define both gpu-busy DT properties'
+    return states, busy
+
+
 def parse_t6050_gpu_busy(dts_text):
     states, busy = parse_clpc_dt_gpu_busy(dts_text, 'clpc: performance-controller@1 {')
     assert states and busy, \
@@ -302,6 +309,10 @@ def main():
     assert (dt_states is None) == (dt_busy is None)
     gpu_states = dt_states or [1, 2, 4, 5, 0, 0, 0, 3]
     gpu_busy = dt_busy or [160, 500, 800]
+    # Parse T8132's shared CLPC node directly; both DT properties are required.
+    t8132_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8132-memory.dtsi').read_text()
+    t8132_states, t8132_busy = parse_t8132_gpu_busy(t8132_dts)
+    test_dt_negative_controls(t8132_dts, 't8132', parse_t8132_gpu_busy)
 
     # Parse T6050's shared CLPC node directly; both DT properties are required.
     t6050_dts = (ROOT / 'arch/arm64/boot/dts/apple/t6050-die0.dtsi').read_text()
@@ -316,6 +327,8 @@ def main():
     t6041_dt = (
         'static const u32 t6041_gpu_states[] = {' + ', '.join(str(x) for x in gpu_states) + '};\n'
         'static const u32 t6041_gpu_busy[] = {' + ', '.join(str(x) for x in gpu_busy) + '};\n'
+        'static const u32 t8132_gpu_states[] = {' + ', '.join(str(x) for x in t8132_states) + '};\n'
+        'static const u32 t8132_gpu_busy[] = {' + ', '.join(str(x) for x in t8132_busy) + '};\n'
         'static const u32 t6050_gpu_states[] = {' + ', '.join(str(x) for x in t6050_states) + '};\n'
         'static const u32 t6050_gpu_busy[] = {' + ', '.join(str(x) for x in t6050_busy) + '};\n'
         'static const u32 t8142_gpu_states[] = {' + ', '.join(str(x) for x in t8142_states) + '};\n'
@@ -461,7 +474,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
 // optional ladder warns and falls back to the compatible's static table.
 static struct apple_clpc_hw t6041_dt_hw;
 static void t6041_from_dt(void) {
- static const u8 cpu[2][4] = {{5, 5, 5, 5}, {3, 3, 3, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 1, 2, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
  struct apple_clpc_hw out, bad = apple_clpc_hw_t6040;
  u32 over_4bit[8] = {1, 2, 4, 5, 0, 0, 0, 16};
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
@@ -530,6 +543,45 @@ static void t6041_from_dt(void) {
  busy[0] = 160; busy[1] = 500; busy[2] = 1001;
  assert(apple_clpc_dt_busy(&bad, busy, 3) == -EINVAL);
  assert(apple_clpc_dt_busy(&bad, busy, 2) == -EINVAL);
+}
+static struct apple_clpc_hw t8132_dt_hw;
+static void t8132_from_dt(void) {
+ static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 0, 1, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
+ int prev = dt_warned;
+
+ dt_warned = 0;
+ assert(apple_clpc_dt_apply(NULL, &apple_clpc_hw_t8132, &t8132_dt_hw,
+                            t8132_gpu_states, ARRAY_SIZE(t8132_gpu_states),
+                            t8132_gpu_busy, ARRAY_SIZE(t8132_gpu_busy)));
+ assert(dt_warned == 0);
+ for (int r = 0; r < 2; r++)
+  for (int l = 0; l < 4; l++)
+   assert(t8132_dt_hw.map[r][l] == cpu[r][l] && t8132_dt_hw.gpu_busy[r][l] == gpu[r][l]);
+ dt_warned = prev;
+}
+
+static void check_t8132_busy(void) {
+ struct apple_clpc_gpu gpu = {0};
+ struct apple_clpc c = {.hw = &t8132_dt_hw, .has_pmc = true, .agent = 1, .mask = 3, .gpu = &gpu};
+ assert(c.hw->gpu_busy_mid == 160 && c.hw->gpu_busy_high == 500 && c.hw->gpu_busy_top == 800);
+ read_error = vote_error = 0; pmgr_status = 0xf0; pmp_floor = 0; published = ~0u;
+ gpu.active = true; jiffies = 8000; apple_clpc_sample(&c);
+ assert(published == 0x35 && c.last_reason == 2 && gpu.level == 3);
+ gpu.active = false; jiffies = 8100; apple_clpc_sample(&c); assert(published == 0);
+ gpu.active = true; gpu.busy_valid = true; gpu.busy = 159; jiffies = 8500;
+ apple_clpc_sample(&c); assert(published == 0x01 && gpu.level == 0);
+ gpu.busy = 160; jiffies = 8504; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
+ gpu.busy = 499; jiffies = 8508; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
+ gpu.busy = 500; jiffies = 8512; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
+ gpu.busy = 799; jiffies = 8516; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
+ gpu.busy = 800; jiffies = 8520; apple_clpc_sample(&c); assert(published == 0x35 && gpu.level == 3);
+ gpu.busy = 100;
+ for (jiffies = 8524; jiffies < 8920; jiffies += 4) {
+  apple_clpc_sample(&c); assert(published == 0x35 && gpu.level == 3);
+ }
+ jiffies = 8920; apple_clpc_sample(&c); assert(published == 0x31 && gpu.level == 0);
+ jiffies = 8952; apple_clpc_sample(&c); assert(published == 0x01 && c.last_reason == 2);
+ gpu.active = false; jiffies = 9000; apple_clpc_sample(&c); assert(published == 0 && queued_idle);
 }
 
 static struct apple_clpc_hw t6050_dt_hw;
@@ -870,18 +922,23 @@ static void check_t8142(void) {
  jiffies=132; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }
 
-// T6041 (M4 Max) votes DCS 5 / fabric 3 for CPU and host GPU demand without a
-// streak, samples on time while idle, preserves T6041's DCS 5 / fabric 2 ANE
-// floor, and carries the 2808 MHz Low Power ceiling.
+// T6041 (M4 Max) steps its CPU floor across the quartile ladder after a
+// 3-sample busy streak, votes DCS 5 / fabric 3 for top-quartile CPU and host
+// GPU demand, samples via per-CPU deferrable idle timers, preserves T6041's
+// DCS 5 / fabric 2 ANE floor, and carries the 2808 MHz Low Power ceiling.
 static void check_t6041(const struct apple_clpc_hw *hw) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc_ane ane={0};
  struct apple_clpc c={.hw=hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
- assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==0 && c.hw->idle_on_time);
+ assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
+ assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==2 &&
+        c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
+ assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
+        c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
  assert(!apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
- assert(c.hw->low_power_khz==2808000 && apple_clpc_hw_t6040.low_power_khz==0);
+ assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
  gpu.active=true; jiffies=3004; apple_clpc_sample(&c);
@@ -1001,6 +1058,8 @@ int main(void) {
  jiffies=264; apple_clpc_sample(&c); assert(published==0);
  t6041_from_dt();
  check_t6041_busy();
+ t8132_from_dt();
+ check_t8132_busy();
  t6050_from_dt();
  check_t6050_busy();
  t8142_from_dt();
