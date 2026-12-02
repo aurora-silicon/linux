@@ -1020,6 +1020,21 @@ static void apple_commit_work(struct work_struct *work)
 }
 
 /*
+ * Firmware that blends the fourth byte of XRGB as straight alpha (the H17G
+ * method profile, and T8142/T6041 on firmware 27) gets alpha-only formats on
+ * its primary planes. That breaks a compositor which allocates the buffers of
+ * a second GPU's output against the formats of this device's primary plane
+ * (aquamarine's multi-GPU swapchain): with no XRGB8888 there, the other
+ * output never gets a framebuffer. With primary_xrgb the X formats stay on
+ * the primary planes and are scanned out premultiplied like the alpha ones;
+ * appledrm.primary_xrgb=0 restores the alpha-only list.
+ */
+static bool primary_xrgb = true;
+module_param(primary_xrgb, bool, 0444);
+MODULE_PARM_DESC(primary_xrgb,
+		 "Keep the X formats on primary planes where firmware blends X as alpha (default: true; 0: alpha formats only)");
+
+/*
  * drm_atomic_helper_commit() with apple_wait_for_fences() in place of the
  * helper's unbounded wait. The driver keeps no self-refresh state, so the
  * helper's self-refresh accounting is left out.
@@ -1929,15 +1944,16 @@ static int apple_probe_per_dcp(struct device *dev,
 			 * R = 0 blues and cyans black on the panel).
 			 */
 			bool xrgb_is_alpha =
-				dcp_data->hw.iomfb_method_profile ==
-					DCP_IOMFB_METHODS_H17G ||
-				(dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
-				 (of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t8142-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcpext")));
+				!primary_xrgb &&
+				(dcp_data->hw.iomfb_method_profile ==
+					 DCP_IOMFB_METHODS_H17G ||
+				 (dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
+				  (of_device_is_compatible(dcp_data->dev->of_node,
+							   "apple,t8142-dcp") ||
+				   of_device_is_compatible(dcp_data->dev->of_node,
+							   "apple,t6041-dcp") ||
+				   of_device_is_compatible(dcp_data->dev->of_node,
+							   "apple,t6041-dcpext"))));
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
