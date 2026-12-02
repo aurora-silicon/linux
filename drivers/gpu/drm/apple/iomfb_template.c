@@ -2319,11 +2319,14 @@ static void dcp_present_failed(struct apple_dcp *dcp)
 static bool dcp_present_begin(struct apple_dcp *dcp, u32 swap_id)
 {
 #if DCP_FW_H17(DCP_FW_VER)
-	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G &&
-	    !dcp_present_begin_h17p(&dcp->present_state_h17p, swap_id)) {
-		dev_err(dcp->dev, "overlapping present %u\n", swap_id);
-		dcp->crashed = true;
-		return false;
+	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
+		if (!dcp_present_begin_h17p(&dcp->present_state_h17p, swap_id)) {
+			dev_err(dcp->dev, "overlapping present %u\n", swap_id);
+			dcp->crashed = true;
+			return false;
+		}
+		/* For whom it is (iomfb_end_unplugged_session_h17p()). */
+		WRITE_ONCE(dcp->present_fw_unplugs, dcp_typec_fw_unplugs(dcp));
 	}
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
 	WRITE_ONCE(dcp->desktop->present_id, swap_id);
@@ -2440,6 +2443,15 @@ static void dcp_swap_cleared(struct apple_dcp *dcp, void *data, void *cookie)
 			dcp_drm_crtc_vblank(dcp->crtc);
 		}
 	}
+#if DCP_FW_H17(DCP_FW_VER)
+	/*
+	 * A pipe its display's unplug powered off accepts the clear swap and
+	 * never completes it, and the IOMFB queue holds the power-off behind
+	 * it (iomfb_end_unplugged_session_h17p()): watch it as a present.
+	 */
+	else if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G)
+		dcp_swap_watchdog_arm(dcp);
+#endif
 	if (info) {
 		WRITE_ONCE(info->status, status);
 		complete(&info->done);
@@ -3265,6 +3277,8 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/* The firmware acted on a display change (dcp_typec_fw_display()). */
+	dcp_typec_fw_hotplug(dcp, !!(*connected));
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
 		complete_all(&dcp->typec_iomfb_hpd_ready);
 
@@ -3616,6 +3630,8 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		}
 		return;
 	}
+	/* A rejected swap above keeps the previous frame's notch geometry. */
+	dcp_notch_scanned_out(dcp, READ_ONCE(dcp->notch_swap_y));
 	if (dcp_is_ext26(dcp) && dcp->ext26_early_complete && dcp->ext26_early_id == swap_id) {
 		u64 received = dcp->ext26_rx_ns;
 
@@ -4424,23 +4440,31 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * itself once frames arrive; macOS sends no mode set then, and one
 	 * sent before the link is up waits out the firmware's timeout.
 	 */
-	keep_mode = dcp->v27_j714s && xchg(&dcp->v27_keep_mode, false) &&
-		    dcp->mode.color_mode_id == mode->color_mode_id &&
-		    dcp->mode.timing_mode_id == mode->timing_mode_id;
-	/*
-	 * Firmware 27.2: sent once the panel's video interface is open again and the firmware
-	 * has reported the panel, which it does after the open.
-	 */
-	if (keep_mode && iomfb_v27_methods_renumbered(dcp->v27_methods)) {
-		if (!wait_for_completion_timeout(&dcp->v27_wake_video,
-						 msecs_to_jiffies(V27_WAKE_VIDEO_MS)))
-			dev_warn(dcp->dev, "V27 wake: panel video interface not open after %u ms\n",
-				 V27_WAKE_VIDEO_MS);
-		else if (!wait_for_completion_timeout(&dcp->v27_wake_hotplug,
-						      msecs_to_jiffies(V27_WAKE_HOTPLUG_MS)))
-			dev_warn(dcp->dev, "V27 wake: no hotplug report %u ms after the panel's open\n",
-				 V27_WAKE_HOTPLUG_MS);
-		keep_mode = false;
+	{
+		unsigned long hotplug_timeout = msecs_to_jiffies(V27_WAKE_HOTPLUG_MS);
+		bool wake_wait = (dcp->v27_j714s || dcp->hw.v27_early_stop) &&
+				 xchg(&dcp->v27_keep_mode, false);
+
+		keep_mode = wake_wait &&
+			    dcp->mode.color_mode_id == mode->color_mode_id &&
+			    dcp->mode.timing_mode_id == mode->timing_mode_id;
+		/*
+		 * Firmware 27.2: sent once the panel's video interface is open again and
+		 * the firmware has reported the panel, which it does after the open.
+		 */
+		if (wake_wait && iomfb_v27_methods_renumbered(dcp->v27_methods)) {
+			if (!wait_for_completion_timeout(&dcp->v27_wake_video,
+							 msecs_to_jiffies(V27_WAKE_VIDEO_MS)))
+				dev_warn(dcp->dev,
+					 "V27 wake: panel video interface not open after %u ms\n",
+					 V27_WAKE_VIDEO_MS);
+			else if (!wait_for_completion_timeout(&dcp->v27_wake_hotplug,
+							      hotplug_timeout))
+				dev_warn(dcp->dev,
+					 "V27 wake: no hotplug report %u ms after the panel's open\n",
+					 V27_WAKE_HOTPLUG_MS);
+			keep_mode = false;
+		}
 	}
 #endif
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
@@ -4460,9 +4484,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	dcp->use_timestamps = mode->needs_timestamps && dcp->main_display;
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
-	if (!cookie) {
+	if (!cookie)
 		return -ENOMEM;
-	}
 
 	cookie->status = ~0U;
 	init_completion(&cookie->done);
@@ -4586,6 +4609,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
 		dcp_external_hdr_hints(dcp, dcp->output_hdr);
 	dcp_link_report(dcp, &crtc_state->mode);
+	if (dcp_has_panel(dcp) && dcp_backlight_pending(dcp))
+		schedule_work(&dcp->bl_update_wq);
 
 	return 0;
 }
@@ -4704,7 +4729,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		notch_y = dcp_notch_offset(&crtc_state->mode,
 					   READ_ONCE(dcp->notch_panel_rows),
 					   dcp->notch_rows);
-		WRITE_ONCE(dcp->notch_scanout_y, notch_y);
+		/* Published once the firmware takes the swap (dcp_swapped()). */
+		WRITE_ONCE(dcp->notch_swap_y, notch_y);
 		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
 
 		req->surf_iova[l] = apple_state->iova;

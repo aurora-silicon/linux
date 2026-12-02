@@ -366,6 +366,24 @@ struct isp_format {
 	size_t total_size;
 };
 
+#define ISP_LSC_LEGACY_MAX_GRID_X	23
+#define ISP_LSC_LEGACY_MAX_GRID_Y	17
+#define ISP_LSC_LEGACY_MAX_DATA_SIZE	1564
+#define ISP_LSC_MAX_GRID_X		27
+#define ISP_LSC_MAX_GRID_Y		38
+#define ISP_LSC_MAX_DATA_SIZE		0x2010
+
+struct isp_permodule_lsc {
+	bool valid;
+	u8 num_x;
+	u8 num_y;
+	u8 bit_depth;
+	u16 data_size;
+	u32 x_coords[ISP_LSC_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_MAX_GRID_Y];
+	u8 *data;
+};
+
 struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
@@ -387,6 +405,7 @@ struct apple_isp {
 
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
+	struct isp_permodule_lsc lsc;
 	unsigned int current_ch;
 
 	struct video_device vdev;

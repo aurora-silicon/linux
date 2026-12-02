@@ -634,6 +634,7 @@ struct apple_dcp_afkep {
 	bool match_epic_name;
 	/* Firmware 27: this endpoint's services end with the firmware's closed report. */
 	bool v27_closed_teardown;
+	bool j516s_panel_service;
 };
 
 /*

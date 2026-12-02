@@ -6,6 +6,7 @@
 
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
+#include <linux/soc/apple/panel-notch.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -88,6 +89,22 @@ void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid);
 bool dcp_typec_relink(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
+void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
+void dcp_typec_claim(struct apple_dcp *dcp);
+u32 dcp_typec_fw_unplugs(struct apple_dcp *dcp);
+void dcp_typec_end_unplugged_for_sleep(struct apple_dcp *dcp);
+
+/* The Type-C display of the CRTC's session, as the firmware reported it. */
+enum dcp_typec_fw_display {
+	/* Its unplug not both announced by the Type-C mux and reported */
+	DCP_TYPEC_FW_SESSION,
+	/* Its unplug reported, and no display since */
+	DCP_TYPEC_FW_UNPLUGGED,
+	/* Its unplug reported, and another display since */
+	DCP_TYPEC_FW_REPLACED,
+};
+
+enum dcp_typec_fw_display dcp_typec_fw_display(struct apple_dcp *dcp);
 
 struct dcpav_service_epic;
 
@@ -192,6 +209,24 @@ struct dcp_fb_reference {
 };
 
 #define MAX_NOTCH_HEIGHT 160
+
+struct device_node;
+bool dcp_boot_show_notch(const struct device_node *chosen);
+
+/*
+ * Rows of the panel behind a boot framebuffer of @fb_height rows. A board with
+ * a @known_height (non-zero) already tells whether the boot loader kept the
+ * @notch rows: fb_height == known_height means kept, otherwise hidden. When
+ * @known_height is 0 (unsized board), trust @notch_kept (aura sets
+ * chosen.asahi,show-notch=1 when it keeps the notch rows).
+ */
+static inline u32 dcp_boot_panel_height(u32 fb_height, u32 notch,
+					u32 known_height, bool notch_kept)
+{
+	if (notch && (fb_height == known_height || (!known_height && notch_kept)))
+		return fb_height;
+	return fb_height + notch;
+}
 
 struct dcp_brightness {
 	struct backlight_device *bl_dev;
@@ -403,6 +438,11 @@ struct apple_dcp_hw_data {
 	/* A firmware 27 sleep in progress, and how it ended */
 	bool v27_sleep_protocol;
 	bool v27_sleep_recovery;
+	/*
+	 * Firmware 27 sleep with the DCP stopped at its own suspend (T6030), see
+	 * dcp_v27_early_suspend(). Needs @s2r_layout.
+	 */
+	bool v27_early_stop;
 	/* Required with @s2r */
 	const struct dcp_s2r_layout *s2r_layout;
 	/* @s2r with derived power words: firmware 27.0 only, off with appledrm.s2r_untested=0 */
@@ -429,6 +469,8 @@ struct apple_dcp_hw_data {
 	 * properties after it are not parsed (afk_recv_handle_init()).
 	 */
 	bool afk_announced_names;
+	/* Match firmware-27 AFK services by announced name if identity is missing. */
+	bool afk_name_fallback;
 	/*
 	 * How long AFK waits for the firmware to start or stop an endpoint
 	 * and to answer a command or service call (afk_timeout_ms()); zero
@@ -921,6 +963,22 @@ struct apple_dcp {
 	u64 typec_unplugs;
 	/* typec_unplugs when the CRTC last claimed its display session */
 	u64 crtc_unplugs;
+	/*
+	 * The firmware's own reports of the Type-C display, written by its
+	 * receive path only (dcp_typec_fw_hotplug()), in one word so that it
+	 * is read whole: the unplugs it reported, and whether its last report
+	 * had a display (DCP_TYPEC_FW_CONNECTED).
+	 */
+	u32 typec_fw_state;
+	wait_queue_head_t typec_fw_wq;
+	/* The unplugs in typec_fw_state at the CRTC's claim (dcp_typec_claim()) */
+	u32 crtc_fw_unplugs;
+	/*
+	 * The unplugs in typec_fw_state when the present in flight was begun,
+	 * on the same receive path as the reports: a present begun before the
+	 * last unplug report belongs to a display that went.
+	 */
+	u32 present_fw_unplugs;
 	u64 placeholder_generation;
 	struct delayed_work placeholder_edid_wq;
 	/* replugs replayed for a Type-C sink that lost its link */
@@ -984,12 +1042,22 @@ struct apple_dcp {
 
 	/* A firmware-driven suspend stops the firmware, see dcp_s2r_suspend(). */
 	struct apple_dcp_afkep *sleep_v27_ep[0x20];
+	/* T6030 internal DCP: the service endpoints macOS runs (dcp_v27_early_services_start()) */
+	struct apple_dcp_afkep *v27_early_svc_ep[0x20];
 	/* The J714s normal method table, panel services and swap profile. */
 	bool v27_j714s;
 	/* Sleep endpoint inventory and control replies; not a normal RPC profile. */
 	bool v27_sleep_transport;
 	struct dcp_v27_sleep *sleep_v27;
-	bool sleep_v27_closed;
+	/* Stopped at its own suspend for a firmware 27 sleep, see dcp_v27_early_suspend(). */
+	struct dcp_v27_early *v27_early;
+	/* TEST: a T6030 dcpext on the 27.2 image, idle-only (dcp-t6030-ext272.inc) */
+	struct dcp_ext272 *ext272;
+	enum {
+		DCP_V27_TX_LIVE,
+		DCP_V27_TX_REPLIES,
+		DCP_V27_TX_PANEL_OPEN,
+	} sleep_v27_closed;
 	/*
 	 * Its display on a USB-C port was released for a firmware sleep and the DRM device
 	 * has not resumed since: the CRTC's saved mode is not restored (it resumes disabled,
@@ -1033,6 +1101,8 @@ struct apple_dcp {
 	bool s2r_fw_down;
 	/* Stopped cold for firmware-driven sleep, with no restart until reboot. */
 	bool sleep_cold_stopped;
+	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
+	bool commit_stop_armed;
 	/*
 	 * Its last system suspend left the firmware running and its domains on
 	 * (wakeup path), see dcp_sleep_keeps_firmware(). Cleared by the next
@@ -1133,6 +1203,8 @@ struct apple_dcp {
 	bool notch_owned;
 	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
 	u32 notch_scanout_y;
+	/* The same for the swap being submitted, until the firmware takes it. */
+	u32 notch_swap_y;
 	/* The notch-free geometry is what a compositor is offered now. */
 	bool notch_free_offered;
 
@@ -1200,7 +1272,7 @@ struct apple_dcp {
 	/* Since the V27 wake: the panel's video interface opened, firmware reported the panel */
 	struct completion v27_wake_video, v27_wake_hotplug;
 #define V27_WAKE_VIDEO_MS	1500
-#define V27_WAKE_HOTPLUG_MS	250
+#define V27_WAKE_HOTPLUG_MS	1000
 	/* V27 sleep: the output area of the call being pushed holds this (an in/out word) */
 	const void *push_out_prefill;
 
@@ -1445,6 +1517,18 @@ static inline bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
 }
 
+/*
+ * A frame was swapped in @rows below the notch rows' top (dcp-notch.h): keep
+ * it for debugfs and publish the panel's picture to the touch screen
+ * (panel-notch.h), which maps its whole-panel coordinates onto it.
+ */
+static inline void dcp_notch_scanned_out(struct apple_dcp *dcp, u32 rows)
+{
+	WRITE_ONCE(dcp->notch_scanout_y, rows);
+	if (dcp->notch_rows)
+		apple_panel_notch_publish(READ_ONCE(dcp->notch_panel_rows), rows);
+}
+
 static inline bool iomfb_is_m4(const struct apple_dcp *dcp)
 {
 	return IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132) &&
@@ -1489,6 +1573,9 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
+bool iomfb_uses_queue(struct apple_dcp *dcp);
+bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp);
+void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp);
 bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *request);
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,
@@ -1731,5 +1818,7 @@ static inline void dcp_note_swap_complete(struct apple_dcp *dcp, u32 swap_id, bo
 	smp_mb__before_atomic();	/* pairs with the smp_rmb() in dcp_wake_swap_shown() */
 	atomic_inc(&dcp->shown_swaps);
 }
+
+int dcpext_verify_memory(struct apple_dcp *dcp);
 
 #endif /* __APPLE_DCP_INTERNAL_H__ */
