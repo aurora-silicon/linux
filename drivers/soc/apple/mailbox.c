@@ -916,6 +916,15 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	if (apple_mbox_is_g17(mbox) && consumed == APPLE_G17_MBOX_RX_BUDGET)
 		usleep_range(1000, 2000);
 
+	/*
+	 * ASCWrap v8 cannot acknowledge a receive at the mailbox, so a level
+	 * line that fires with nothing read (PSD not powered, or an empty
+	 * FIFO) fires again at once. Report it unhandled, so that the IRQ
+	 * core disables a line that keeps doing that.
+	 */
+	if (mbox->hw->is_ascwrap_v8 && consumed <= 0)
+		return IRQ_NONE;
+
 	return IRQ_HANDLED;
 }
 
@@ -1042,7 +1051,7 @@ int apple_mbox_start(struct apple_mbox *mbox)
 
 	if (mbox->irq_recv_not_empty >= 0)
 		enable_irq(mbox->irq_recv_not_empty);
-	mbox->active = true;
+	WRITE_ONCE(mbox->active, true);
 
 out_unlock:
 	mutex_unlock(&mbox->lifecycle_lock);
@@ -1055,7 +1064,7 @@ static void apple_mbox_stop_locked(struct apple_mbox *mbox)
 	if (!mbox->active)
 		return;
 
-	mbox->active = false;
+	WRITE_ONCE(mbox->active, false);
 	if (mbox->irq_recv_not_empty >= 0)
 		disable_irq(mbox->irq_recv_not_empty);
 	pm_runtime_mark_last_busy(mbox->dev);
@@ -1163,7 +1172,7 @@ static void apple_mbox_quiesce(void *data)
 	 * inversion. The removal fence prevents any matching restart.
 	 */
 	was_active = mbox->active;
-	mbox->active = false;
+	WRITE_ONCE(mbox->active, false);
 	mutex_unlock(&mbox->lifecycle_lock);
 	if (was_active) {
 		if (mbox->irq_recv_not_empty >= 0)
