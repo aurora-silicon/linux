@@ -14,7 +14,7 @@ use kernel::prelude::*;
 /// The raw-extent owner opens this whole partition (the iBoot system container,
 /// where the gigalocker lives) on the internal ANS NVMe disk and serves the
 /// gigalocker window directly.
-const OWNER_LABEL: &CStr = c"iBootSystemContainer";
+pub(crate) const OWNER_LABEL: &CStr = c"iBootSystemContainer";
 
 const BLOCK_SIZE: usize = 0x1000;
 const SLOT_SIZE: usize = 0x9000;

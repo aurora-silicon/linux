@@ -394,7 +394,7 @@ fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
 /// boot's volume group; `root_key` adds the signed root key.
 fn read_factory_records(root_key: bool) -> FactoryRecords {
     let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
-    let file = shim::StoreFile::open_block(xart_store::OWNER_PATH, false)
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
         .map_err(|_| apfs_read::Refusal::Unavailable)?;
     let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
     sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
