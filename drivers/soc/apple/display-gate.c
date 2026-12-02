@@ -953,8 +953,13 @@ static int __init gate_gpu_auto_pm(struct of_changeset *cs, struct device_node *
 {
 	struct device_node *domain = of_parse_phandle(gpu, "power-domains", 0);
 	struct property *prop = domain ? of_find_property(domain, "apple,no-auto-pm", NULL) : NULL;
+	struct of_changeset_entry *ce;
 	int ret = 0;
 
+	/* gate_gpu_pmp_link() may have dropped it with the link: a second removal would fail. */
+	list_for_each_entry(ce, &cs->entries, node)
+		if (ce->action == OF_RECONFIG_REMOVE_PROPERTY && ce->prop == prop)
+			prop = NULL;
 	if (prop)
 		ret = of_changeset_remove_property(cs, domain, prop);
 	of_node_put(domain);

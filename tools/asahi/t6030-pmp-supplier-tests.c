@@ -13,6 +13,7 @@
 #define EPROBE_DEFER 517
 #define PMP_REPORT_READY 1
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1
+#define OF_RECONFIG_REMOVE_PROPERTY 1
 #define BIT_ULL(n) (1ULL << (n))
 typedef uint64_t u64;
 typedef uint32_t u32;
@@ -42,8 +43,16 @@ struct platform_device {
 struct device_link {
 	int unused;
 };
+
+struct of_changeset_entry {
+	struct of_changeset_entry *next;
+	unsigned long action;
+	struct property *prop;
+};
 struct of_changeset {
-	int unused;
+	struct {
+		struct of_changeset_entry *first;
+	} entries;
 };
 struct gate_soc {
 	int id;
@@ -134,6 +143,7 @@ static const struct gate_soc *gate_soc;
 static struct device_node supplier_node, other_node, gpu, extra_gpu;
 static struct device_node gfx_domain;
 static struct property gfx_hold;
+static struct of_changeset_entry gfx_removal;
 static struct device_node report14, extra_report, report25, entry7, entry17;
 static struct device_node *nodes[9];
 static struct device supplier, consumer;
@@ -288,6 +298,10 @@ static int of_changeset_remove_property(struct of_changeset *cs,
 {
 	assert(cs && node == &gfx_domain && prop == &gfx_hold);
 	assert(add_calls == 1 && !add_result);
+	gfx_removal = (struct of_changeset_entry){
+		.action = OF_RECONFIG_REMOVE_PROPERTY, .prop = prop
+	};
+	cs->entries.first = &gfx_removal;
 	remove_calls++;
 	return 0;
 }
@@ -579,6 +593,7 @@ int main(void)
 	(void)of_property_present;
 	(void)of_find_property;
 	(void)of_changeset_remove_property;
+	(void)gate_gpu_auto_pm;
 	(void)gate_find_one;
 	(void)apple_pmp_report_t6030_entry;
 	(void)apple_pmp_report_wait_t6030_14;
@@ -800,6 +815,26 @@ int main(void)
 	reset();
 	gpu.compatible = NULL;
 	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 && !add_calls);
+	balanced();
+	case_count++;
+	/* A hold the link dropped is not dropped again in that changeset. */
+	reset();
+	cs = (struct of_changeset){ 0 };
+	gpu.has_g16_handoff = true;
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       add_calls == 1 && remove_calls == 1);
+	assert(gate_gpu_auto_pm(&cs, &gpu) == 0 && remove_calls == 1);
+	balanced();
+	case_count++;
+	/* The link left it: dropped once. */
+	reset();
+	cs = (struct of_changeset){ 0 };
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       add_calls == 1 && !remove_calls);
+	assert(gate_gpu_auto_pm(&cs, &gpu) == 0 && remove_calls == 1);
+	assert(gate_gpu_auto_pm(&cs, &gpu) == 0 && remove_calls == 1);
 	balanced();
 	case_count++;
 #else
