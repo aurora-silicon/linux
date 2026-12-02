@@ -75,9 +75,11 @@ static const u32 t6000_acc_regs[T6000_ACCR_N] = {
 	[T6000_ACCR_DVFS] = T6000_ACC_DVFS,
 };
 
-/* ClkGenSOC: five muxes onto the reference clock, in macOS's order (0x160 stays) */
-#define T6000_CLKGEN_MUX		0x28e03815cULL
-#define T6000_CLKGEN_SIZE		0x18
+/*
+ * In "clk-gen" (ClkGenSOC): five muxes from here onto the reference clock, in macOS's order
+ * (0x160 stays for the late steps)
+ */
+#define T6000_CLKGEN_QUIESCE		0x15c
 #define T6000_CLKGEN_MUXES		5
 #define T6000_CLKGEN_ON			BIT(31)
 #define T6000_CLKGEN_BUSY		BIT(30)
@@ -91,9 +93,12 @@ static const u8 t6000_clkgen_mux_off[T6000_CLKGEN_MUXES] = { 0x08, 0x10, 0x0c, 0
 #define T6000_PLL_OFF_MODE		GENMASK(5, 3)
 #define T6000_PLL_BUSY			BIT(31)
 
-/* The memory clock's performance state (_setDCSPerfState) */
-#define T6000_DCS_PS			0x28e20c800ULL
+/*
+ * The memory clock's and the fabric's performance-state words: pmgr_misc's "dcs-ps" and
+ * "fabric-ps" (apple,t6000-pmgr-misc). Fields as drivers/soc/apple/apple-pmgr-misc.c has them.
+ */
 #define T6000_DCS_PS_TARGET		GENMASK(3, 0)
+#define T6000_DCS_PS_ACTUAL		GENMASK(7, 4)
 #define T6000_DCS_PS_BUSY		BIT(31)
 
 /*
@@ -142,13 +147,11 @@ static const u8 t6000_clkgen_mux_off[T6000_CLKGEN_MUXES] = { 0x08, 0x10, 0x0c, 0
 /* The NUB PMGR's power words: they keep their state through the sleep */
 #define T6000_NUB_PS			0x292280000ULL
 
-/* WD1 from the late image to the wake: it keeps counting through the sleep */
+/* WD1 from the late steps to the wake: it keeps counting through the sleep */
 #define T6000_WDT_GO_SECS		120
 /* WD1 from the wake to .end: counted again from 0, for the device resume */
 #define T6000_WDT_WAKE_SECS		170U
 
-/* After the late image, before the S2R timer */
-#define T6000_PS_LATE_MS		200
 /* The wake's power-domain walk: passes, 10 ms apart, while some are still off */
 #define T6000_PSALL_PASSES		30
 #define T6000_PSALL_MAX			256
@@ -185,51 +188,77 @@ static const u64 t6000_zero_pa[] = {
 };
 
 /*
- * The PMGR as macOS has it at the S2R timer, written raw right before it, without polling:
- * address, value. Address 0 waits that many microseconds.
+ * The late steps, right before the S2R timer, exactly as macOS takes them (our hv traces of
+ * macOS on J314s): every word gets the value macOS writes, in its order, with its waits, and
+ * nothing is polled but SIO's CPU word. The PMGR words and their values are the sleep node's
+ * apple,sleep-late-domains, in its order; these steps say where the other words fall between
+ * them. Each of those is a named block's: "clk-gen", pmgr_misc's "fabric-ps", SIO's CPU,
+ * mailbox and DARTs (apple,sio), and one word in the NUB not described yet.
  */
-static const u64 t6000_ps_late[][2] = {
-	{ 0x28e580160, 0x1f0000ff }, { 0x28e580180, 0x1f0000ff }, { 0x0, 0x7d0 },
-	{ 0x2922800d0, 0x300 }, { 0x2922800e0, 0x300 }, { 0x2922800d8, 0x300 },
-	{ 0x292280088, 0x300 }, { 0x292280098, 0x300 }, { 0x292280090, 0x300 },
-	{ 0x2922800a0, 0x300 }, { 0x28e080330, 0x300 }, { 0x28e080340, 0x300 },
-	{ 0x28e080350, 0x300 }, { 0x28e080360, 0x300 }, { 0x28e080238, 0x300 },
-	{ 0x28e0802f8, 0x300 }, { 0x28e080300, 0x300 }, { 0x28e580250, 0x200 },
-	{ 0x28e580258, 0x200 }, { 0x28e580260, 0x200 }, { 0x28e580268, 0x200 },
-	{ 0x28e580270, 0x200 }, { 0x292280078, 0x200 }, { 0x28e080220, 0x1000030f },
-	{ 0x28e580160, 0x1000030f }, { 0x28e580178, 0x1000030f }, { 0x28e080320, 0x1000030f },
-	{ 0x28e080138, 0x1400024f }, { 0x28e080140, 0x1400024f }, { 0x28e0802e8, 0x1f0003ff },
-	{ 0x28e0802f0, 0x1f0003ff }, { 0x28e080148, 0xff }, { 0x28e080120, 0xff },
-	{ 0x28e080130, 0xff }, { 0x28e580188, 0xf0002ff }, { 0x28e580190, 0x2ff },
-	{ 0x28e5801e8, 0xff }, { 0x28e580218, 0x1f0000ff }, { 0x28e580220, 0x1f0000ff },
-	{ 0x28e580228, 0x1f0000ff }, { 0x28e580238, 0xff }, { 0x28e580248, 0xff },
-	{ 0x28e580278, 0x2ff }, { 0x28e5802d0, 0x3ff }, { 0x28e5803b8, 0x1f0003ff },
-	{ 0x28e038104, 0x80100000 }, { 0x28e038108, 0x80100000 }, { 0x28e03810c, 0x80100000 },
-	{ 0x28e038114, 0x8a100100 }, { 0x28e038120, 0x85100100 }, { 0x28e038124, 0x85100100 },
-	{ 0x28e038128, 0x87100100 }, { 0x28e03812c, 0x87100100 }, { 0x28e038130, 0x87100100 },
-	{ 0x28e038134, 0x87100100 }, { 0x28e038138, 0x87100100 }, { 0x28e03813c, 0x87100100 },
-	{ 0x28e038148, 0x80100100 }, { 0x28e03814c, 0x85100100 }, { 0x28e038160, 0x85100100 },
-	{ 0x28e038180, 0x87100000 }, { 0x28e038184, 0x87100000 }, { 0x28e038188, 0x87100000 },
-	{ 0x28e03818c, 0x87100100 }, { 0x292240000, 0x80100010 }, { 0x28e20c000, 0x333 },
-	{ 0x0, 0x7d0 }, { 0x28e580188, 0xf00000f }, { 0x39bc00044, 0x0 },
-	{ 0x39bc08114, 0x0 }, { 0x39b0040fc, 0x0 }, { 0x39b0080fc, 0x0 },
-	{ 0x28e080138, 0x0 }, { 0x28e080320, 0x0 }, { 0x28e038098, 0x0 },
-	{ 0x28e03809c, 0x0 }, { 0x28e0380a0, 0x0 }, { 0x28e0380a4, 0x0 },
-	{ 0x0, 0x64 },
+enum t6000_late_op {
+	T6000_LATE_PS,		/* the next arg words of apple,sleep-late-domains */
+	T6000_LATE_WAIT,	/* arg microseconds */
+	T6000_LATE_CLKGEN,	/* "clk-gen" + arg */
+	T6000_LATE_NUB,		/* T6000_LATE_NUB_PA */
+	T6000_LATE_FABRIC,	/* pmgr_misc's "fabric-ps" */
+	T6000_LATE_SIO,		/* SIO's word arg, written only while SIO's CPU word is on */
 };
 
-#define T6000_PS_LATE_N			ARRAY_SIZE(t6000_ps_late)
-#define T6000_PS_LATE_SIO_CPU_PS	0x28e580188ULL
-#define T6000_PS_LATE_SIO_ASC		0x39bc00000ULL
+enum {
+	T6000_LATE_SIO_ASC,	/* its CPU's control word */
+	T6000_LATE_SIO_MBOX,	/* its mailbox's I2A control */
+	T6000_LATE_SIO_DART0,	/* each DART's stream enables */
+	T6000_LATE_SIO_DART1,
+	T6000_LATE_SIO_N,
+};
+
+static const struct {
+	u8 op;
+	u16 arg;
+	u32 val;
+} t6000_late_steps[] = {
+	{ T6000_LATE_PS, 2 }, { T6000_LATE_WAIT, 2000 },
+	{ T6000_LATE_PS, 42 }, { T6000_LATE_CLKGEN, 0x104, 0x80100000 },
+	{ T6000_LATE_CLKGEN, 0x108, 0x80100000 }, { T6000_LATE_CLKGEN, 0x10c, 0x80100000 },
+	{ T6000_LATE_CLKGEN, 0x114, 0x8a100100 }, { T6000_LATE_CLKGEN, 0x120, 0x85100100 },
+	{ T6000_LATE_CLKGEN, 0x124, 0x85100100 }, { T6000_LATE_CLKGEN, 0x128, 0x87100100 },
+	{ T6000_LATE_CLKGEN, 0x12c, 0x87100100 }, { T6000_LATE_CLKGEN, 0x130, 0x87100100 },
+	{ T6000_LATE_CLKGEN, 0x134, 0x87100100 }, { T6000_LATE_CLKGEN, 0x138, 0x87100100 },
+	{ T6000_LATE_CLKGEN, 0x13c, 0x87100100 }, { T6000_LATE_CLKGEN, 0x148, 0x80100100 },
+	{ T6000_LATE_CLKGEN, 0x14c, 0x85100100 }, { T6000_LATE_CLKGEN, 0x160, 0x85100100 },
+	{ T6000_LATE_CLKGEN, 0x180, 0x87100000 }, { T6000_LATE_CLKGEN, 0x184, 0x87100000 },
+	{ T6000_LATE_CLKGEN, 0x188, 0x87100000 }, { T6000_LATE_CLKGEN, 0x18c, 0x87100100 },
+	{ T6000_LATE_NUB, 0, 0x80100010 }, { T6000_LATE_FABRIC, 0, 0x333 },
+	{ T6000_LATE_WAIT, 2000 }, { T6000_LATE_PS, 1 },
+	{ T6000_LATE_SIO, T6000_LATE_SIO_ASC, 0x0 }, { T6000_LATE_SIO, T6000_LATE_SIO_MBOX, 0x0 },
+	{ T6000_LATE_SIO, T6000_LATE_SIO_DART0, 0x0 }, { T6000_LATE_SIO, T6000_LATE_SIO_DART1, 0x0 },
+	{ T6000_LATE_PS, 2 }, { T6000_LATE_CLKGEN, 0x098, 0x00000000 },
+	{ T6000_LATE_CLKGEN, 0x09c, 0x00000000 }, { T6000_LATE_CLKGEN, 0x0a0, 0x00000000 },
+	{ T6000_LATE_CLKGEN, 0x0a4, 0x00000000 }, { T6000_LATE_WAIT, 100 }
+};
+
+/* After the late steps, before the S2R timer */
+#define T6000_LATE_MS			200
+/* The NUB word macOS writes with the late steps; no node describes it yet */
+#define T6000_LATE_NUB_PA		0x292240000ULL
+
+#define T6000_LATE_MAX			96
+
+/* SIO (apple,sio): its mailbox's I2A control, its DARTs' stream enables */
+#define T6000_MBOX_I2A_CONTROL		0x114
+#define T6000_DART_STREAMS_ENABLE	0xfc
 
 static struct t6000_sleep {
 	void __iomem *ps_east, *spmi_irq, *nco, *ptd;
 	void __iomem *cluster_ps, *afr_ps, *pmp_ps;
-	void __iomem *dcs, *pll, *clkgen, *apcie_8014, *apcie_82bc;
+	void __iomem *dcs, *fabric_ps, *pll, *clkgen_blk, *clkgen, *apcie_8014, *apcie_82bc;
 	void __iomem *acc[T6000_ACCS];
 	void __iomem *amcc[T6000_AMCCS], *dcs_blk[T6000_AMCCS][T6000_DCS_PER_AMCC];
 	void __iomem *zero[ARRAY_SIZE(t6000_zero_pa)];
-	void __iomem *ps_late_reg[T6000_PS_LATE_N];
+	/* SIO's CPU, mailbox and DARTs, and its CPU's power word */
+	void __iomem *sio_asc, *sio_mbox, *sio_dart[2], *sio_cpu_ps;
+	/* The late steps' NUB word */
+	void __iomem *late_nub;
 	/* The PMP, whose stop lets the commit take the memory clock down */
 	struct device_node *pmp_np;
 	/* The boot core, which takes its WFI last */
@@ -270,11 +299,14 @@ static struct t6000_sleep {
 	u32 ptd_sleep_saved;
 	bool ptd_noticed;
 
-	/* The late image's words as Linux had them, for the wake */
-	u32 ps_late_saved[T6000_PS_LATE_N];
-	DECLARE_BITMAP(ps_late_is_ps, T6000_PS_LATE_N);
-	DECLARE_BITMAP(ps_late_has_saved, T6000_PS_LATE_N);
-	bool ps_late_applied;
+	/* The late steps' words, in the order they are written, as Linux had them at .begin */
+	struct t6000_late_word {
+		void __iomem *reg;
+		u8 op;
+		u32 val, saved;
+	} late[T6000_LATE_MAX];
+	unsigned int late_n;
+	bool late_applied;
 
 	/* The display blocks are down for this sleep and come back with a given-up one */
 	bool disp_undo_due;
@@ -298,6 +330,8 @@ static struct t6000_sleep {
 	/* The memory controllers' power words at the first sleep's S2R timer */
 	u32 go_base[T6000_PSALL_MAX];
 	bool go_base_taken;
+	/* DCS words that did not settle within the bound, this sleep (for the wake's report) */
+	u8 go_timeouts;
 } t6000_sleep;
 
 #define T6000_SOCQ_COUNTERS		BIT(0)
@@ -581,15 +615,6 @@ static int t6000_sleep_boot_sleep(void)
 	return ret;
 }
 
-/* The late image touches SIO's CPU, mailbox and DARTs only while SIO's CPU word is on. */
-static bool t6000_ps_late_sio_pa(u64 pa)
-{
-	return (pa >= T6000_PS_LATE_SIO_ASC && pa < T6000_PS_LATE_SIO_ASC + 0x100) ||
-	       (pa >= 0x39bc08100ULL && pa < 0x39bc08120ULL) ||
-	       (pa >= 0x39b004000ULL && pa < 0x39b004200ULL) ||
-	       (pa >= 0x39b008000ULL && pa < 0x39b008200ULL);
-}
-
 /* PMGR registers only, and none that iBoot armed or that must never be touched */
 static bool t6000_restore_pa_ok(u64 pa)
 {
@@ -607,29 +632,6 @@ static bool t6000_restore_pa_ok(u64 pa)
 	    (pa >= 0x292f00000ULL && pa < 0x292f70000ULL))
 		return false;
 	return true;
-}
-
-/* A power word some PMGR power-state node describes */
-static bool t6000_pa_is_ps(u64 pa)
-{
-	struct device_node *np, *parent;
-	struct resource res;
-	bool found = false;
-	u32 off;
-
-	for_each_compatible_node(np, NULL, "apple,pmgr-pwrstate") {
-		if (of_property_read_u32(np, "reg", &off))
-			continue;
-		parent = of_get_parent(np);
-		if (parent && !of_address_to_resource(parent, 0, &res) && res.start + off == pa)
-			found = true;
-		of_node_put(parent);
-		if (found) {
-			of_node_put(np);
-			break;
-		}
-	}
-	return found;
 }
 
 static void __iomem *t6000_psall_map(struct apple_sleep *s, struct device_node *parent,
@@ -691,6 +693,180 @@ static int t6000_psall_init(struct apple_sleep *s)
 		t->psall[t->psall_n].name = label;
 		t->psall[t->psall_n].pa = start + off;
 		t->psall_n++;
+	}
+	return 0;
+}
+
+/* Another node's reg, by index, mapped as the sleep node's own: shared, not claimed */
+static void __iomem *t6000_map_node(struct apple_sleep *s, struct device_node *np, int index)
+{
+	struct resource res;
+
+	if (index < 0 || of_address_to_resource(np, index, &res))
+		return NULL;
+	return t6000_ioremap(s, res.start, resource_size(&res));
+}
+
+static void __iomem *t6000_map_named(struct apple_sleep *s, struct device_node *np,
+				     const char *name)
+{
+	return t6000_map_node(s, np, of_property_match_string(np, "reg-names", name));
+}
+
+/* apple,pmgr-misc: the memory clock's and the fabric's performance-state words */
+static int t6000_pmgr_misc_map(struct apple_sleep *s, struct t6000_sleep *t)
+{
+	struct device_node *misc = of_parse_phandle(s->dev->of_node, "apple,pmgr-misc", 0);
+
+	if (misc) {
+		t->dcs = t6000_map_named(s, misc, "dcs-ps");
+		t->fabric_ps = t6000_map_named(s, misc, "fabric-ps");
+		of_node_put(misc);
+	}
+	if (!t->dcs || !t->fabric_ps)
+		return dev_err_probe(s->dev, -EINVAL,
+				     "apple,pmgr-misc: dcs-ps and fabric-ps must both be mapped\n");
+	return 0;
+}
+
+static int t6000_psall_find(struct t6000_sleep *t, struct device_node *np);
+
+/* A power-state node's word, from the walk of every PMGR word (t6000_psall_init()) */
+static void __iomem *t6000_ps_reg(struct t6000_sleep *t, struct device_node *np)
+{
+	int i = np ? t6000_psall_find(t, np) : -1;
+
+	return i < 0 ? NULL : t->psall[i].reg;
+}
+
+static int t6000_late_add(struct apple_sleep *s, struct t6000_sleep *t, void __iomem *reg,
+			  u8 op, u32 val)
+{
+	if (t->late_n == T6000_LATE_MAX)
+		return dev_err_probe(s->dev, -E2BIG, "more than %u late-step words\n",
+				     T6000_LATE_MAX);
+	t->late[t->late_n].reg = reg;
+	t->late[t->late_n].op = op;
+	t->late[t->late_n].val = val;
+	t->late_n++;
+	return 0;
+}
+
+/* apple,sio: SIO's CPU (its reg), mailbox, two DARTs and CPU power word, by its node */
+static int t6000_sio_map(struct apple_sleep *s, struct t6000_sleep *t)
+{
+	struct device_node *sio = of_parse_phandle(s->dev->of_node, "apple,sio", 0), *np;
+	struct of_phandle_args args;
+	unsigned int i;
+
+	if (!sio)
+		return dev_err_probe(s->dev, -EINVAL, "apple,sio is missing\n");
+	t->sio_asc = t6000_map_node(s, sio, 0);
+	np = of_parse_phandle(sio, "mboxes", 0);
+	if (np) {
+		t->sio_mbox = t6000_map_node(s, np, 0);
+		of_node_put(np);
+	}
+	for (i = 0; i < ARRAY_SIZE(t->sio_dart); i++) {
+		if (of_parse_phandle_with_args(sio, "iommus", "#iommu-cells", i, &args))
+			break;
+		t->sio_dart[i] = t6000_map_node(s, args.np, 0);
+		of_node_put(args.np);
+	}
+	np = of_parse_phandle(sio, "power-domains", 0);
+	t->sio_cpu_ps = t6000_ps_reg(t, np);
+	of_node_put(np);
+	of_node_put(sio);
+	if (!t->sio_asc || !t->sio_mbox || !t->sio_dart[0] || !t->sio_dart[1] || !t->sio_cpu_ps)
+		return dev_err_probe(s->dev, -EINVAL,
+				     "apple,sio: CPU, mailbox, DARTs or power word not mapped\n");
+	return 0;
+}
+
+/* The next n entries of apple,sleep-late-domains: a PMGR power word and the value it gets */
+static int t6000_late_add_ps(struct apple_sleep *s, struct t6000_sleep *t,
+			     struct of_phandle_iterator *it, unsigned int n)
+{
+	void __iomem *reg;
+	u32 val;
+	int ret;
+
+	while (n--) {
+		ret = of_phandle_iterator_next(it);
+		if (ret)
+			return dev_err_probe(s->dev, -EINVAL,
+					     "apple,sleep-late-domains: fewer entries than the steps\n");
+		reg = t6000_ps_reg(t, it->node);
+		if (!reg || of_phandle_iterator_args(it, &val, 1) != 1)
+			ret = dev_err_probe(s->dev, -EINVAL,
+					    "apple,sleep-late-domains: %pOF is not a PMGR power word\n",
+					    it->node);
+		else
+			ret = t6000_late_add(s, t, reg, T6000_LATE_PS, val);
+		if (ret) {
+			of_node_put(it->node);
+			it->node = NULL;
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The late steps from the sleep node: t6000_late_steps[] with each PMGR step's words taken in
+ * order from apple,sleep-late-domains, which must have exactly as many. A missing block or a
+ * phandle that is not a PMGR power word fails the probe.
+ */
+static int t6000_late_init(struct apple_sleep *s, struct t6000_sleep *t)
+{
+	void __iomem *sio_reg[T6000_LATE_SIO_N];
+	struct of_phandle_iterator it;
+	void __iomem *reg;
+	unsigned int i;
+	int ret;
+
+	ret = t6000_sio_map(s, t);
+	if (ret)
+		return ret;
+	sio_reg[T6000_LATE_SIO_ASC] = t->sio_asc + ASC_CPU_CONTROL;
+	sio_reg[T6000_LATE_SIO_MBOX] = t->sio_mbox + T6000_MBOX_I2A_CONTROL;
+	sio_reg[T6000_LATE_SIO_DART0] = t->sio_dart[0] + T6000_DART_STREAMS_ENABLE;
+	sio_reg[T6000_LATE_SIO_DART1] = t->sio_dart[1] + T6000_DART_STREAMS_ENABLE;
+	t->late_nub = t6000_ioremap(s, T6000_LATE_NUB_PA, 4);
+	if (!t->late_nub)
+		return dev_err_probe(s->dev, -ENOMEM, "the late steps' NUB word not mapped\n");
+
+	ret = of_phandle_iterator_init(&it, s->dev->of_node, "apple,sleep-late-domains", NULL, 1);
+	if (ret)
+		return dev_err_probe(s->dev, ret, "apple,sleep-late-domains is missing\n");
+	for (i = 0; i < ARRAY_SIZE(t6000_late_steps); i++) {
+		u8 op = t6000_late_steps[i].op;
+		u16 arg = t6000_late_steps[i].arg;
+		u32 val = t6000_late_steps[i].val;
+
+		switch (op) {
+		case T6000_LATE_PS:
+			ret = t6000_late_add_ps(s, t, &it, arg);
+			break;
+		case T6000_LATE_WAIT:
+			ret = t6000_late_add(s, t, NULL, op, arg);
+			break;
+		default:
+			reg = op == T6000_LATE_CLKGEN ? t->clkgen_blk + arg :
+			      op == T6000_LATE_NUB ? t->late_nub :
+			      op == T6000_LATE_FABRIC ? t->fabric_ps : sio_reg[arg];
+			ret = t6000_late_add(s, t, reg, op, val);
+			break;
+		}
+		if (ret) {
+			of_node_put(it.node);
+			return ret;
+		}
+	}
+	if (of_phandle_iterator_next(&it) != -ENOENT) {
+		of_node_put(it.node);
+		return dev_err_probe(s->dev, -EINVAL,
+				     "apple,sleep-late-domains: more entries than the steps\n");
 	}
 	return 0;
 }
@@ -757,21 +933,21 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	}
 	for (i = 0; i < ARRAY_SIZE(t6000_zero_pa); i++)
 		t->zero[i] = t6000_ioremap(s, t6000_zero_pa[i], 4);
-	t->clkgen = t6000_ioremap(s, T6000_CLKGEN_MUX, T6000_CLKGEN_SIZE);
+	t->clkgen_blk = apple_sleep_map(s->dev, "clk-gen");
+	if (IS_ERR(t->clkgen_blk))
+		return dev_err_probe(s->dev, PTR_ERR(t->clkgen_blk), "clk-gen must be mapped\n");
+	t->clkgen = t->clkgen_blk + T6000_CLKGEN_QUIESCE;
 	t->pll = t6000_ioremap(s, T6000_PLL0, 4);
-	t->dcs = t6000_ioremap(s, T6000_DCS_PS, 4);
+	ret = t6000_pmgr_misc_map(s, t);
+	if (ret)
+		return ret;
 	t->apcie_8014 = t6000_ioremap(s, T6000_APCIE_Q_8014, 4);
 	t->apcie_82bc = t6000_ioremap(s, T6000_APCIE_Q_82BC, 4);
-	for (i = 0; i < T6000_PS_LATE_N; i++) {
-		u64 pa = t6000_ps_late[i][0];
-
-		if ((pa >= 0x28e000000ULL && pa < 0x293000000ULL) || t6000_ps_late_sio_pa(pa))
-			t->ps_late_reg[i] = t6000_ioremap(s, pa & ~3ULL, 4);
-		if (t->ps_late_reg[i] && t6000_restore_pa_ok(pa) && t6000_pa_is_ps(pa))
-			__set_bit(i, t->ps_late_is_ps);
-	}
 
 	ret = t6000_psall_init(s);
+	if (ret)
+		return ret;
+	ret = t6000_late_init(s, t);
 	if (ret)
 		return ret;
 
@@ -801,21 +977,15 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	return t6000_display_map(s);
 }
 
-/* Awake, at .begin: what Linux has in every PMGR register the late image writes */
-static void t6000_ps_late_save(struct t6000_sleep *t)
+/* Awake, at .begin: what Linux has in every word the late steps write */
+static void t6000_late_save(struct t6000_sleep *t)
 {
 	unsigned int i;
 
-	bitmap_zero(t->ps_late_has_saved, T6000_PS_LATE_N);
-	t->ps_late_applied = false;
-	for (i = 0; i < T6000_PS_LATE_N; i++) {
-		u64 pa = t6000_ps_late[i][0];
-
-		if (!pa || !t->ps_late_reg[i] || !t6000_restore_pa_ok(pa))
-			continue;
-		t->ps_late_saved[i] = readl(t->ps_late_reg[i]);
-		__set_bit(i, t->ps_late_has_saved);
-	}
+	t->late_applied = false;
+	for (i = 0; i < t->late_n; i++)
+		if (t->late[i].op != T6000_LATE_WAIT && t->late[i].op != T6000_LATE_SIO)
+			t->late[i].saved = readl(t->late[i].reg);
 }
 
 static void t6000_psall_save(struct t6000_sleep *t)
@@ -882,7 +1052,7 @@ static int t6000_sleep_begin(struct apple_sleep *s)
 	t->afr_cl_valid = false;
 	t6000_display.cycled = 0;
 	t6000_display.gpu_port_down = false;
-	t6000_ps_late_save(t);
+	t6000_late_save(t);
 	t6000_psall_save(t);
 	return t6000_display_own(s, true);
 }
@@ -1251,16 +1421,27 @@ static u32 t6000_go_mask(u32 a, u32 b)
 }
 
 /*
- * 100 us after each of the first eight words put back in a sleep, as the sequence that runs on
- * the hardware has it, and none after the rest.
+ * A DCS word just written has settled once its actual state is its target: the status the
+ * fixed 100 us stood in for, bounded as every other power-word wait in the sleep. One the
+ * PMGR manages (AUTO_ENABLE) is the PMGR's to move, and its actual state is outside the
+ * baseline's compare (t6000_go_mask()): nothing to wait for.
  */
-#define T6000_GO_SETTLE_N	8
+static int t6000_go_settle(void __iomem *reg)
+{
+	u32 v = readl(reg);
+
+	if (v & PS_AUTO_ENABLE)
+		return 0;
+	return readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == FIELD_GET(PS_TARGET, v),
+					 1, PS_OFF_TIMEOUT_US);
+}
 
 static void t6000_go_check(struct t6000_sleep *t)
 {
-	unsigned int i, put_back = 0;
+	unsigned int i;
 	u32 v, base, d;
 
+	t->go_timeouts = 0;
 	for (i = 0; i < t->psall_n; i++) {
 		void __iomem *reg = t->psall[i].reg;
 
@@ -1271,7 +1452,8 @@ static void t6000_go_check(struct t6000_sleep *t)
 			/* A floor there on the first sleep must not end up in the baseline. */
 			if (v & GENMASK(19, 16)) {
 				writel(v & ~(GENMASK(19, 16) | BIT(31) | BIT(9) | BIT(8)), reg);
-				udelay(100);
+				if (t6000_go_settle(reg))
+					t->go_timeouts++;
 				v = readl(reg);
 			}
 			t->go_base[i] = v;
@@ -1284,45 +1466,38 @@ static void t6000_go_check(struct t6000_sleep *t)
 		writel((v & ~(PS_TARGET | PS_AUTO_ENABLE | GENMASK(19, 16) | BIT(31) | BIT(9) |
 			      BIT(8))) |
 		       (base & (PS_TARGET | PS_AUTO_ENABLE | GENMASK(19, 16))), reg);
-		if (put_back++ < T6000_GO_SETTLE_N)
-			udelay(100);
+		if (t6000_go_settle(reg))
+			t->go_timeouts++;
 	}
 	if (t->psall_n)
 		t->go_base_taken = true;
 }
 
-/* The late image, every entry, unconditionally, with its waits; then 200 ms */
-static void t6000_ps_late_write(struct t6000_sleep *t)
+/* The late steps, every word, unconditionally, with their waits; then 200 ms */
+static void t6000_late_write(struct t6000_sleep *t)
 {
-	void __iomem *sio_ps = NULL;
-	unsigned int i, j;
+	unsigned int i, us;
 
-	for (j = 0; j < T6000_PS_LATE_N; j++)
-		if (t6000_ps_late[j][0] == T6000_PS_LATE_SIO_CPU_PS && t->ps_late_reg[j])
-			sio_ps = t->ps_late_reg[j];
+	t->late_applied = t->late_n != 0;
+	for (i = 0; i < t->late_n; i++) {
+		const struct t6000_late_word *w = &t->late[i];
 
-	t->ps_late_applied = !bitmap_empty(t->ps_late_has_saved, T6000_PS_LATE_N);
-	for (i = 0; i < T6000_PS_LATE_N; i++) {
-		if (!t6000_ps_late[i][0]) {
-			udelay(min_t(u64, t6000_ps_late[i][1], 20000));
+		if (w->op == T6000_LATE_WAIT) {
+			udelay(w->val);
 			continue;
 		}
-		if (!t->ps_late_reg[i])
-			continue;
-		if (t6000_ps_late_sio_pa(t6000_ps_late[i][0])) {
-			unsigned int us;
-
+		if (w->op == T6000_LATE_SIO) {
 			/* SIO's word needs a moment after its target is raised */
-			for (us = 0; sio_ps && us < 2000 &&
-			     FIELD_GET(PS_ACTUAL, readl(sio_ps)) != 0xf; us++)
+			for (us = 0; us < 2000 &&
+			     FIELD_GET(PS_ACTUAL, readl(t->sio_cpu_ps)) != 0xf; us++)
 				udelay(1);
-			if (!sio_ps || FIELD_GET(PS_ACTUAL, readl(sio_ps)) != 0xf)
+			if (FIELD_GET(PS_ACTUAL, readl(t->sio_cpu_ps)) != 0xf)
 				continue;
 		}
-		writel((u32)t6000_ps_late[i][1], t->ps_late_reg[i]);
+		writel(w->val, w->reg);
 	}
 	dsb(sy);
-	mdelay(T6000_PS_LATE_MS);
+	mdelay(T6000_LATE_MS);
 }
 
 /* The PMU RTC alarm's vector on, unless its driver has it on already */
@@ -1375,10 +1550,10 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 	t6000_cluster_eacc(t);
 	dsb(sy);
 
-	/* A fabric hang in the raw writes below still ends in a reset */
+	/* A fabric hang in the late steps below still ends in a reset */
 	apple_sleep_set_wd2(s, T6000_WDT_GO_SECS);
 	dsb(sy);
-	t6000_ps_late_write(t);
+	t6000_late_write(t);
 	t6000_spmi_arm(t);
 	/* From here to the wake: it keeps counting through the sleep */
 	apple_sleep_set_wd2(s, T6000_WDT_GO_SECS);
@@ -1575,50 +1750,44 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 }
 
 /*
- * After a sleep, before any device resumes: the late image's registers back as Linux had
- * them. Walked backwards, so parents come back before children, each address once.
+ * After a sleep, before any device resumes: the late steps' words back as Linux had them.
+ * Walked backwards, so parents come back before children, each word once.
  */
-static void t6000_ps_late_put_back(struct apple_sleep *s, struct t6000_sleep *t)
+static void t6000_late_put_back(struct apple_sleep *s, struct t6000_sleep *t)
 {
-	DECLARE_BITMAP(done, T6000_PS_LATE_N);
-	unsigned int i, j, us;
+	unsigned int i, j;
+	u32 v, now;
 
-	if (!t->ps_late_applied)
+	if (!t->late_applied)
 		return;
-	t->ps_late_applied = false;
-	bitmap_zero(done, T6000_PS_LATE_N);
-	for (i = T6000_PS_LATE_N; i-- > 0;) {
-		u64 pa = t6000_ps_late[i][0];
+	t->late_applied = false;
+	if (t->go_timeouts)
+		dev_warn(s->dev, "T6000: %u DCS words missed their bound\n", t->go_timeouts);
+	for (i = t->late_n; i-- > 0;) {
+		const struct t6000_late_word *w = &t->late[i];
 		bool again = false;
-		u32 v;
 
-		if (!test_bit(i, t->ps_late_has_saved))
+		if (w->op == T6000_LATE_WAIT || w->op == T6000_LATE_SIO)
 			continue;
-		for (j = i + 1; j < T6000_PS_LATE_N; j++)
-			if (t6000_ps_late[j][0] == pa && test_bit(j, done))
+		for (j = i + 1; j < t->late_n; j++)
+			if (t->late[j].reg == w->reg)
 				again = true;
 		if (again)
 			continue;
-		__set_bit(i, done);
-		v = t->ps_late_saved[i];
+		v = w->saved;
+		if (w->op != T6000_LATE_PS) {
+			writel(v, w->reg);
+			continue;
+		}
 		/* One Linux had on comes back through the walk below, parents first. */
-		if (test_bit(i, t->ps_late_is_ps) && FIELD_GET(PS_ACTUAL, v))
+		if (FIELD_GET(PS_ACTUAL, v))
 			continue;
-		if (!test_bit(i, t->ps_late_is_ps)) {
-			writel(v, t->ps_late_reg[i]);
-			continue;
-		}
 		/* The was-gated bits are write-one-to-clear, the actual state read only */
-		writel(v & ~(BIT(9) | BIT(8) | PS_ACTUAL), t->ps_late_reg[i]);
-		for (us = 0; us < 10000; us++) {
-			if (FIELD_GET(PS_ACTUAL, readl(t->ps_late_reg[i])) ==
-			    FIELD_GET(PS_TARGET, v))
-				break;
-			udelay(10);
-		}
-		if (us == 10000)
-			dev_warn(s->dev, "T6000: power word %#llx not back at %lu: %#x\n", pa,
-				 FIELD_GET(PS_TARGET, v), readl(t->ps_late_reg[i]));
+		writel(v & ~(PS_FLAGS | PS_ACTUAL), w->reg);
+		if (readl_poll_timeout_atomic(w->reg, now, FIELD_GET(PS_ACTUAL, now) ==
+					      FIELD_GET(PS_TARGET, v), 10, 100000))
+			dev_warn(s->dev, "T6000: late-step word %u not back at %lu: %#x\n", i,
+				 FIELD_GET(PS_TARGET, v), now);
 	}
 }
 
@@ -1773,7 +1942,7 @@ static void t6000_sleep_restart_displays(struct apple_sleep *s)
 }
 
 /*
- * At .wake (and again at .end, when each step has already run): the late image put back, the
+ * At .wake (and again at .end, when each step has already run): the late steps put back, the
  * display blocks back after a sleep that was given up, then every domain that was on, the GPU's
  * port as the commit found it, then the blocks of the parked display coprocessors that the entry
  * did not take down.
@@ -1782,7 +1951,7 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
 
-	t6000_ps_late_put_back(s, t);
+	t6000_late_put_back(s, t);
 	if (t->disp_undo_due) {
 		t->disp_undo_due = false;
 		t6000_sleep_display_undo(s);
