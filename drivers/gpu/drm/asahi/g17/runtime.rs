@@ -1752,15 +1752,19 @@ impl Backend {
         {
             let state = self.shared.state.lock();
             let firmware = state.as_ref().ok_or(ENODEV)?;
-            if firmware.queues.compute(self.owner).is_some()
-                && firmware
-                    .queues
-                    .compute
-                    .iter()
-                    .flatten()
-                    .filter_map(|entry| entry.queue.as_deref())
-                    .filter(|queue| queue.owner() == Some(self.owner))
-                    .all(|queue| queue.pool_fits(required))
+            // Drop the lookup guard before scanning the owner's cells.
+            if firmware.queues.compute(self.owner).is_none() {
+                // Shared away already: build_compute binds a channel, so allocate nothing here.
+                return Err(EAGAIN);
+            }
+            if firmware
+                .queues
+                .compute
+                .iter()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref())
+                .filter(|queue| queue.owner() == Some(self.owner))
+                .all(|queue| queue.pool_fits(required))
             {
                 return Ok(());
             }
@@ -1774,6 +1778,11 @@ impl Backend {
         let mut alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
         let mut deferred = DeferredBatch::publication()?;
         let mut growth = None;
+        // Set when the owner holds no queue any more. Until growth begins, its queue is an idle
+        // channel that another owner's admission may share away (`share_idle`); only
+        // build_compute binds a channel again, so no progress this loop waits for can end that
+        // wait.
+        let mut unbound = false;
         let result = (|| loop {
             // Growth waits for this queue's retirement and for firmware to consume the pool
             // release; both are progress the event worker reports.
@@ -1789,7 +1798,10 @@ impl Backend {
                 // Release sibling channels before growing the primary channel so undersized
                 // sibling pools are detached and later re-acquired at the grown capacity.
                 firmware.queues.drain_compute_siblings(self.owner, &mut retired_siblings)?;
-                let mut queue = firmware.queues.compute_primary(self.owner).ok_or(EAGAIN)?;
+                let Some(mut queue) = firmware.queues.compute_primary(self.owner) else {
+                    unbound = true;
+                    return Err(EAGAIN);
+                };
                 if queue.pool_fits(required) { return Ok(None); }
                 if growth.is_none() {
                     let notify = queue.begin_growth(&firmware.init, required)?;
@@ -1807,6 +1819,8 @@ impl Backend {
             deferred.finish();
             match result {
                 Ok(old) => { drop(old); return Ok(()); }
+                // ensure_compute retries EAGAIN through build_compute, which binds a channel.
+                Err(error) if error == EAGAIN && unbound => return Err(error),
                 Err(error) if error == EAGAIN && lease.is_current() => {
                     self.shared.queue_events();
                     self.wait_release(&self.shared.progress, observed, admission)?;

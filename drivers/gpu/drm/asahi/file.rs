@@ -1233,7 +1233,7 @@ impl File {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
-        let mut bytes = KVec::new();
+        let mut bytes = KVVec::new();
         UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
             .reader()
             .read_all(&mut bytes, GFP_KERNEL)?;
@@ -1302,7 +1302,6 @@ impl File {
             if op.offset.checked_add(accessed).ok_or(EINVAL)? > u64::try_from(object.size())? {
                 return Err(EINVAL);
             }
-            vm.validate_context_binding(op.addr, op.range, single_page)?;
             batch.push_map(vm.prepare_bind_object(
                 &object,
                 op.addr,
