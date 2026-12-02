@@ -601,9 +601,7 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
 pub(crate) fn start<'a>(
     pdev: &'a platform::Device<device::Core<'_>>,
     cfg: &'static hw::HwConfig,
-    registers: &'static [hw::RegisterV27_2],
-    writable: u64,
-    active_mccs: Option<u64>,
+    chip: &'static hw::HwConfigV27_2,
 ) -> Result<Started<'a>> {
     use kernel::dma::{Device as _, DmaMask};
     let dev: &device::Device = pdev.as_ref();
@@ -642,8 +640,8 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, registers, writable, layout,
-        id_unk18: resources.id_unk18(), active_mccs,
+        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        id_unk18: resources.id_unk18(),
     };
 
     // SAFETY: the mask is the UAT's physical width.

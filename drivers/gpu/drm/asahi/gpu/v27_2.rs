@@ -12,7 +12,7 @@ use super::*;
 use kernel::device;
 use crate::g14_v27_2_abi::{self, EventKind, GrowRequest, QueueError};
 use crate::g17::fw::m5::initdata as abi;
-use crate::hw::{RegisterBaseV27_2, RegisterV27_2};
+use crate::hw::RegisterBaseV27_2;
 use crate::m3::m3_init_26 as directory26;
 
 /// Kick message for the compute submission ring the root uses (group 2, compute).
@@ -88,17 +88,12 @@ pub(crate) struct BoardV27_2 {
     pub(crate) sgx_size: u64,
     /// Bytes of the firmware's crash copy buffer (`apple,coredump-copy-buffer`).
     pub(crate) copy_bytes: u32,
-    /// The chip's 27.2 register table.
-    pub(crate) registers: &'static [RegisterV27_2],
-    /// Slots whose stock mode is read-write (bit per slot).
-    pub(crate) writable: u64,
+    /// The SoC's 27.2 register table and memory caches.
+    pub(crate) chip: &'static hw::HwConfigV27_2,
     /// The family's record layout.
     pub(crate) layout: &'static g14_v27_2_abi::Layout,
     /// ID register +0x18 (G14X engine counts).
     pub(crate) id_unk18: u32,
-    /// The memory caches the GPU uses (HwDataB +0x10a8, one bit per MCC), where the chip's
-    /// firmware takes them from the host.
-    pub(crate) active_mccs: Option<u64>,
 }
 
 /// Firmware-visible facts of the root's queue that every compute command names.
@@ -1497,14 +1492,14 @@ impl RootV27_2 {
         use crate::m3::m3_mmio_26::{write_record, RECORD_BYTES, TABLE_OFFSET};
         let mut hardware = alloc.private.array_empty::<u8>(layout.hardware_bytes)?;
         let hw = hardware.as_mut_slice();
-        let mode = |slot: usize| if board.writable & (1 << slot) != 0 { 2 } else { 0 };
+        let mode = |slot: usize| if board.chip.writable & (1 << slot) != 0 { 2 } else { 0 };
         for slot in 0..60 {
             write_record(&mut hw[TABLE_OFFSET + RECORD_BYTES * slot..], 0, 0, 0, 0, 0, mode(slot))
                 .map_err(|_| EINVAL)?;
         }
         let mut register_mappings = KVec::new();
         let mut io_va = IOVA_KERN_MMIO_RANGE.start;
-        for reg in board.registers {
+        for reg in board.chip.registers {
             let physical = match reg.base {
                 RegisterBaseV27_2::Physical(pa) => pa,
                 RegisterBaseV27_2::Sgx(offset) => board.sgx + offset,
@@ -1663,7 +1658,7 @@ impl RootV27_2 {
             }
             // The memory caches the MCW uses: the firmware programs MCW +0x8 from this word
             // when it powers the GPU up, so a zero leaves the MCW without memory caches.
-            if let Some(mask) = board.active_mccs {
+            if let Some(mask) = board.chip.active_mccs {
                 put64(hw, at(0x10a8)?, mask);
             }
             // The core mask at +0x267c: G14G one cluster's 64-bit mask, G14X the 128-bit

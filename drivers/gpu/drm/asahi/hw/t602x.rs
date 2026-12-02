@@ -145,6 +145,8 @@ pub(crate) const HWCONFIG_T6022: super::HwConfig = HwConfig {
     io_mappings: &iomaps(0x6022, 8),
     sram_base: Some(0x404d60000),
     sram_size: Some(0x20000),
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    v27_2: None,
 };
 
 pub(crate) const HWCONFIG_T6021: super::HwConfig = HwConfig {
@@ -179,6 +181,12 @@ pub(crate) const HWCONFIG_T6020: super::HwConfig = HwConfig {
     fast_sensor_mask: [0xc000d00, 0],
     fast_sensor_mask_alt: [0x1d001d00, 0],
     io_mappings: &iomaps(0x6020, MCC_COUNT_T6020),
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    v27_2: Some(HwConfigV27_2 {
+        registers: REGISTERS_V27_2_T6020,
+        writable: WRITABLE_V27_2_T6020,
+        active_mccs: Some(ACTIVE_MCCS_V27_2_T6020),
+    }),
     ..HWCONFIG_T6021
 };
 
@@ -210,7 +218,7 @@ const fn reg(
 /// no static use of MCache, so those stay unmapped as on T8112; slot 9 is mapped apart from
 /// the others.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-pub(crate) const REGISTERS_V27_2_T6020: &[RegisterV27_2] = {
+const REGISTERS_V27_2_T6020: &[RegisterV27_2] = {
     use RegisterBaseV27_2::{Physical, Sgx};
     &[
         reg(0, Physical(0x28e106000), 0x4000, 0, Some(0)), // AIC software interrupt
@@ -240,13 +248,13 @@ pub(crate) const REGISTERS_V27_2_T6020: &[RegisterV27_2] = {
 /// GPU up it programs the MCW (SGX + 0xd40008) with this mask from HwDataB +0x10a8: every MCC
 /// (0xf on T6020), the value the 13.5 firmware wrote there itself.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-pub(crate) const ACTIVE_MCCS_V27_2_T6020: u64 = (1 << MCC_COUNT_T6020) - 1;
+const ACTIVE_MCCS_V27_2_T6020: u64 = (1 << MCC_COUNT_T6020) - 1;
 
 /// Slots of the T6020 27.2 register table whose mode is read-write: the T8112 set, plus
 /// the telemetry configuration window (11) and the AFR clock generator (18), read-write in the
 /// 13.5 T602x mappings. The AIC banked registers (4) stay read-only, as 13.5 maps them.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-pub(crate) const WRITABLE_V27_2_T6020: u64 = {
+const WRITABLE_V27_2_T6020: u64 = {
     let mut mask = 0u64;
     let mut slot = 0;
     while slot < 60 {
