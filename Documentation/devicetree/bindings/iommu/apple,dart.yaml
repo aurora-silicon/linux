@@ -36,6 +36,7 @@ properties:
           - apple,t8152-acio-dart
           - apple,t8152-pciec-dart
           - apple,t8152-avd-dart
+          - apple,t8152-ane-dart
           - apple,t8152-disp-isoc-dart
       - items:
           - const: apple,t8140-ane-dart
@@ -390,6 +391,7 @@ allOf:
               - apple,t8152-acio-dart
               - apple,t8152-pciec-dart
               - apple,t8152-avd-dart
+              - apple,t8152-ane-dart
               - apple,t8152-disp-isoc-dart
     then:
       description:
@@ -404,6 +406,9 @@ allOf:
         inactive streams and are initialized by the operating system.
         The T8152 AVD instance uses the same aperture, starts unlocked with
         inactive streams and is initialized after its PSD domain is on.
+        The T8152 ANE instances (four per engine) use the same aperture,
+        start unlocked with inactive streams, and initialize stream 0 with
+        four-level 42-bit tables after their PSD power domain is on.
       properties:
         reg:
           minItems: 2
@@ -425,7 +430,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8152-avd-dart
+            enum:
+              - apple,t8152-avd-dart
+              - apple,t8152-ane-dart
     then:
       required:
         - power-domains
