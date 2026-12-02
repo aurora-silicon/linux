@@ -1075,3 +1075,70 @@ impl Governor {
         (publish, again)
     }
 }
+
+/// Reason word written alongside a CLPC low-power target in the M5 status config.
+pub(crate) const POWER_TARGET_REASON_LOW_POWER: u32 = 0x3120_0003;
+/// Reason word written when restoring the M5 status config's initial maximum target.
+pub(crate) const POWER_TARGET_REASON_RESTORE: u32 = 0x3000_001d;
+
+/// Fast host power-target controller backed by the M5 status-config words
+/// (`+0x128` enable, `+0x12c` target mW, `+0x144` reason). Keeps low-power
+/// capping decoupled from the slow Region C thermal budget governor.
+pub(crate) struct PowerTarget {
+    maximum_mw: u32,
+    published: Option<(u32, u32)>,
+    pending: bool,
+}
+
+impl PowerTarget {
+    pub(crate) const fn new() -> Self {
+        Self { maximum_mw: 0, published: None, pending: false }
+    }
+
+    /// Captures the initial calibrated status-config target once, and notices
+    /// if the live word diverged from what was last published (for example
+    /// after firmware initdata is re-initialized on wake or recovery).
+    pub(crate) fn set_maximum(&mut self, current_mw: u32) {
+        if self.maximum_mw == 0 && current_mw > 0 {
+            self.maximum_mw = current_mw;
+            self.published = Some((current_mw, POWER_TARGET_REASON_RESTORE));
+        } else if let Some((published_mw, _)) = self.published {
+            if current_mw != published_mw {
+                self.published = None;
+            }
+        }
+    }
+
+    /// Returns `(target_mw, reason)` to publish when the requested CLPC cap
+    /// (`0` for uncapped) changes the desired status-config target or a prior
+    /// write is still owed.
+    pub(crate) fn apply(&mut self, cap_mw: u32) -> Option<(u32, u32)> {
+        if self.maximum_mw == 0 {
+            return None;
+        }
+        let desired = if cap_mw > 0 && cap_mw < self.maximum_mw {
+            (cap_mw, POWER_TARGET_REASON_LOW_POWER)
+        } else {
+            (self.maximum_mw, POWER_TARGET_REASON_RESTORE)
+        };
+        if self.published == Some(desired) && !self.pending {
+            return None;
+        }
+        self.published = Some(desired);
+        self.pending = false;
+        Some(desired)
+    }
+
+    /// Restore the initial status-config maximum if capped or pending.
+    pub(crate) fn restore(&mut self) -> Option<(u32, u32)> {
+        self.apply(0)
+    }
+
+    pub(crate) fn publish_failed(&mut self) {
+        self.pending = true;
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.pending
+    }
+}
