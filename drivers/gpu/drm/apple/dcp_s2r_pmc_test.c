@@ -580,6 +580,7 @@ static void dcp_s2r_pmc_cpu_timeout_rolls_back(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, dcp->s2r_pmc_off);
 	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_start_stuck);
 	KUNIT_EXPECT_FALSE(test, dcp->crashed);
 	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
 			(u32)GENMASK(9, 8));
@@ -598,15 +599,25 @@ static void dcp_s2r_pmc_cpu_timeout_rollback_failure_crashes(struct kunit *test)
 	ctx->cpu_stuck = true;
 	ctx->fail_pmc_off = true;
 	dcp->s2r_pmc_off = true;
-	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
 	KUNIT_EXPECT_FALSE(test, dcp->s2r_pmc_off);
 	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_start_stuck);
 	KUNIT_EXPECT_TRUE(test, dcp->crashed);
 	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
 			(u32)GENMASK(9, 8));
 	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
 			(u32)GENMASK(9, 8));
+
+	ctx->cpu_stuck = false;
+	ctx->fail_pmc_off = false;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_warm_restart(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
 }
 
 /* A PMC interface already on, not raised by this power-on: SYS stays up under it. */

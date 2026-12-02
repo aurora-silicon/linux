@@ -10706,9 +10706,15 @@ out:
 }
 
 /*
- * Exact mirror of the writes in macOS's power-off, measured 3 of 3. DISP_SYS and
- * DISP_FE first, then DISP_CPU with AUTO_ENABLE last.
+ * Domains a failed start could not drain and lower: nothing powers them on or
+ * off again, and the DCP stays crashed, until the driver is bound again.
  */
+static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
+{
+	dcp->s2r_start_stuck = true;
+	WRITE_ONCE(dcp->crashed, true);
+}
+
 /*
  * Undo a power-on whose CPU domain never came up: the PMC word, CPU and FE
  * down, then the PMC interface this power-on raised, then SYS, as
@@ -10754,6 +10760,10 @@ static int dcp_s2r_domains_on_rollback(struct apple_dcp *dcp, const struct dcp_s
 				  100, 50000);
 }
 
+/*
+ * Exact mirror of the writes in macOS's power-off, measured 3 of 3. DISP_SYS and
+ * DISP_FE first, then DISP_CPU with AUTO_ENABLE last.
+ */
 static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 {
 	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
@@ -10821,7 +10831,7 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 		 */
 		if (dcp_s2r_domains_on_rollback(dcp, l, ps, pwrgate, pmc, pmc_raised)) {
 			dev_err(dcp->dev, "display domains left up after a failed power-on\n");
-			WRITE_ONCE(dcp->crashed, true);
+			dcp_s2r_start_stuck(dcp);
 		}
 	} else {
 		dcp->s2r_domains_up = true;
@@ -11095,16 +11105,6 @@ static int dcp_s2r_disp_streams_off(struct apple_dcp *dcp)
 		return 0;
 	return apple_dart_display_streams(dcp->s2r_disp_dart, dcp_s2r_layout(dcp)->disp_streams,
 					  false, true);
-}
-
-/*
- * Domains a failed start could not drain and lower: nothing powers them on or
- * off again, and the DCP stays crashed, until the driver is bound again.
- */
-static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
-{
-	dcp->s2r_start_stuck = true;
-	WRITE_ONCE(dcp->crashed, true);
 }
 
 static void dcp_s2r_unwind_failed_start(struct apple_dcp *dcp)
