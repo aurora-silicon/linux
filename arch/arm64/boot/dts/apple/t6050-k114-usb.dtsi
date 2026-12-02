@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The 14-inch K boards' ports beyond t6050-k114-k116-usb.dtsi: the MagSafe 3 PD controller
+ * The K boards' ports beyond t6050-k114-k116-usb.dtsi: the MagSafe 3 PD controller
  * on nub-spmi-a0, the USB4/Thunderbolt routers of ATC2 (right) and ATC1 (left-front) with
  * their PCIe tunnels and DisplayPort tunnel clocks, and the HDMI port. The live K114s ADT
  * (27.2) and the K114c's have the same nodes and values here, phandles aside.

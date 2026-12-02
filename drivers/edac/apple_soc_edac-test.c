@@ -821,11 +821,13 @@ static void edac_test_open_wake_windows(struct kunit *test)
 	const struct apple_soc_edac_hw *hw =
 		edac_test_hw(test, "apple,t8112-event-log");
 	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
-	struct apple_soc_edac_irq irqs[16] = {};
-	struct apple_soc_edac edac = { .hw = hw, .irqs = irqs };
+	struct apple_soc_edac_irq *irqs;
+	struct apple_soc_edac edac = { .hw = hw };
 	unsigned long before;
 
-	KUNIT_ASSERT_GE(test, ARRAY_SIZE(irqs), hw->num_irqs);
+	irqs = kunit_kcalloc(test, hw->num_irqs, sizeof(*irqs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, irqs);
+	edac.irqs = irqs;
 	irqs[2].source = "event-log";
 	irqs[2].wake_latched = true;
 	irqs[3].source = "event-log";
@@ -839,6 +841,200 @@ static void edac_test_open_wake_windows(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, irqs[3].wake_window);
 	KUNIT_EXPECT_FALSE(test, irqs[5].wake_window);
 	KUNIT_EXPECT_NOT_NULL(test, ctx);
+}
+
+static void edac_test_set_event_logs(struct edac_test_ctx *ctx,
+				     struct apple_soc_edac_event_log *logs,
+				     unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		logs[i].base = (void __iomem __force *)
+			((uintptr_t)&ctx->fake.regs[i] - logs[i].offset);
+	}
+	ctx->irq.event_logs = logs;
+	ctx->irq.nevent_logs = count;
+}
+
+/* Multiple event-log status words on one line are all read and acknowledged. */
+static void edac_test_event_log_status_words(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+	bool cleared = false;
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	ctx->fake.regs[0] = 0x10;
+	ctx->fake.regs[1] = 0x80000001;
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_event_log_status(&ctx->irq, false, &cleared));
+	KUNIT_EXPECT_TRUE(test, cleared);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[1], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.reads, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.writes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.stray, 0U);
+}
+
+/* Zero event-log status words are left alone. */
+static void edac_test_event_log_status_none(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+	bool cleared = false;
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_event_log_status(&ctx->irq, false, &cleared));
+	KUNIT_EXPECT_TRUE(test, cleared);
+	KUNIT_EXPECT_EQ(test, ctx->fake.reads, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.writes, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.stray, 0U);
+}
+
+/* One sticky event-log word among several leaves @cleared false. */
+static void edac_test_event_log_status_sticky(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+	bool cleared = true;
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	ctx->fake.regs[0] = 0x4;
+	ctx->fake.regs[1] = 0x3;
+	ctx->fake.sticky[1] = 0x2;
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_event_log_status(&ctx->irq, false, &cleared));
+	KUNIT_EXPECT_FALSE(test, cleared);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[1], 0x2U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[1], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.stray, 0U);
+}
+
+/* Event-log error acknowledged cleanly: one UE, line stays unmasked. */
+static void edac_test_irq_event_log_error(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	ctx->fake.regs[1] = 0x1;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[1], 1U);
+}
+
+/* Event-log empty status backs off without UE; sticky counts one UE and backs off. */
+static void edac_test_irq_event_log_empty_sticky(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 1U);
+
+	ctx->fake.regs[0] = 0x1;
+	ctx->fake.sticky[0] = 0x1;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
+}
+
+/* Wake-latched event-log source: clear closes window, sticky backs off, quiet closes window. */
+static void edac_test_irq_event_log_wake_window(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8112-event-log");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 2);
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+		{ .reg = 2, .offset = 0x6c004 },
+	};
+
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	ctx->irq.wake_latched = true;
+	ctx->irq.wake_window = true;
+	ctx->irq.armed_jiffies = jiffies;
+
+	/* Cleared inside wake window: counted once, 0 UEs, unmasked, window closes. */
+	ctx->fake.regs[0] = 0x8;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->irq.wake_window);
+
+	/* A second assertion in the same minute is a fresh event and reports a UE. */
+	ctx->fake.regs[0] = 0x1;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+
+	/* Re-open wake window to cover sticky/empty fallback and quiet-minute expiry. */
+	ctx->irq.wake_window = true;
+	ctx->irq.armed_jiffies = jiffies;
+
+	/* Sticky inside wake window: counted once (not twice), 0 UEs, backs off. */
+	ctx->fake.regs[1] = 0x4;
+	ctx->fake.sticky[1] = 0x4;
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->irq.wake_window);
+
+	/* Empty inside wake window: counted once, 0 UEs, backs off. */
+	ctx->fake.regs[1] = 0;
+	ctx->fake.sticky[1] = 0;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx->irq.wake_window);
+
+	/* After a quiet minute, window closes and a real event reports and clears. */
+	ctx->irq.armed_jiffies = jiffies -
+		msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS) - 1;
+	ctx->fake.regs[0] = 0x2;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.wake_events, 3U);
+	KUNIT_EXPECT_FALSE(test, ctx->irq.wake_window);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
 }
 
 /* The rearm work unmasks and restarts the quiet-period clock. */
@@ -882,6 +1078,12 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_no_status),
 	KUNIT_CASE(edac_test_irq_ni_error),
 	KUNIT_CASE(edac_test_irq_ni_empty_sticky),
+	KUNIT_CASE(edac_test_event_log_status_words),
+	KUNIT_CASE(edac_test_event_log_status_none),
+	KUNIT_CASE(edac_test_event_log_status_sticky),
+	KUNIT_CASE(edac_test_irq_event_log_error),
+	KUNIT_CASE(edac_test_irq_event_log_empty_sticky),
+	KUNIT_CASE(edac_test_irq_event_log_wake_window),
 	KUNIT_CASE(edac_test_irq_backoff_limit),
 	KUNIT_CASE(edac_test_irq_backoff_reset),
 	KUNIT_CASE(edac_test_rearm),
