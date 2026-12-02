@@ -173,16 +173,39 @@ u32 avd_ref_buf_gen(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
 	return gen;
 }
 
-/* True while a frame in flight reads @vbuf as a reference. */
-bool avd_ref_buf_pinned(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf)
+/*
+ * True while the next picture must not start writing @vbuf, its destination,
+ * because a frame in flight still reads it as a reference. A codec that
+ * orders that reuse itself (dst_reuse_ordered) lets the picture start, but
+ * only while the pins are on the memory and the layout the picture writes:
+ * the buffer is still published, its compression layout is the context's,
+ * and every pinning frame found the buffer's current generation. Caller
+ * holds queue_mutex, which keeps the frames' owners stable.
+ */
+bool avd_dst_reuse_waits(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf)
 {
-	bool pinned;
+	const struct avd_coded_fmt_ops *ops = ctx->coded_fmt_desc->ops;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&vbuf->vb2_buf);
+	struct avd_dev *avd = ctx->dev;
+	bool pinned, same;
+	unsigned int i, j;
 
 	spin_lock(&ctx->ref_lock);
-	pinned = vb2_to_avd_decoded_buf(&vbuf->vb2_buf)->pins;
+	pinned = buf->pins;
+	same = pinned && ops->dst_reuse_ordered && buf->published &&
+	       !memcmp(&buf->comp, &ctx->comp, sizeof(buf->comp));
+	for (i = 0; same && i < AVD_MAX_FRAMES; i++) {
+		const struct avd_frame *f = &avd->frames[i];
+
+		if (f->ctx != ctx)
+			continue;
+		for (j = 0; j < f->num_refs; j++)
+			if (f->refs[j].buf == buf && f->refs[j].gen != buf->gen)
+				same = false;
+	}
 	spin_unlock(&ctx->ref_lock);
 
-	return pinned;
+	return pinned && !(same && ops->dst_reuse_ordered(ctx, buf));
 }
 
 /*

@@ -2177,6 +2177,22 @@ static void avd_av1_adjust_decoded_fmt(struct avd_ctx *ctx,
 		avd_av1_seg_size(pix_mp->width, pix_mp->height);
 }
 
+/*
+ * Frames in flight may still read @dst as a reference. With banks, PP writes
+ * its pixels after theirs, in submission order, and avd_av1_ready() holds the
+ * picture while a busy bank reads its tail. Check the tail again here: the
+ * job may be a retry, and the pin wait still covers a busy tail.
+ */
+static bool avd_av1_dst_reuse_ordered(struct avd_ctx *ctx,
+				      const struct avd_decoded_buffer *dst)
+{
+	/* Pairs with the release of ctx->priv in avd_av1_run() and _start(). */
+	struct avd_av1_ctx *codec = smp_load_acquire(&ctx->priv);
+
+	return codec && codec->stream->nbanks > 1 &&
+	       !avd_av1_tail_busy(codec->stream, dst);
+}
+
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
 	struct vb2_queue *vq;
@@ -2209,6 +2225,7 @@ const struct avd_coded_fmt_ops avd_av1_fmt_ops = {
 	.done = avd_av1_done,
 	.vp_done = avd_av1_vp_done,
 	.ready = avd_av1_ready,
+	.dst_reuse_ordered = avd_av1_dst_reuse_ordered,
 	.submit = avd_av1_submit,
 	.pp_kicks = avd_av1_pp_kicks,
 	.try_ctrl = avd_av1_try_ctrl,

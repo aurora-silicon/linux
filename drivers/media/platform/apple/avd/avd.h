@@ -188,7 +188,7 @@ void avd_ref_publish(struct avd_ctx *ctx, struct avd_decoded_buffer *buf,
 void avd_ref_forget(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
 void avd_ref_withdraw_all(struct avd_ctx *ctx);
 u32 avd_ref_buf_gen(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
-bool avd_ref_buf_pinned(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf);
+bool avd_dst_reuse_waits(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf);
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp);
 void avd_frame_put_refs(struct avd_frame *f);
@@ -203,6 +203,12 @@ struct avd_coded_fmt_ops {
 	void (*stop)(struct avd_ctx *ctx);
 	/* CAPTURE stopped, queue_mutex held: drop an unfinished held picture. */
 	void (*cap_stop)(struct avd_ctx *ctx);
+	/*
+	 * queue_mutex held: true when the codec orders the next picture's writes
+	 * to @dst after the frames in flight that still read it as a reference.
+	 */
+	bool (*dst_reuse_ordered)(struct avd_ctx *ctx,
+				  const struct avd_decoded_buffer *dst);
 	int (*run)(struct avd_ctx *ctx);
 	void (*done)(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		     struct vb2_v4l2_buffer *dst_buf,

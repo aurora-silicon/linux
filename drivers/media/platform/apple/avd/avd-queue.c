@@ -401,11 +401,12 @@ static void avd_queue_submit_work(struct work_struct *work)
 	/*
 	 * A requeued CAPTURE buffer can still be a reference of an older frame
 	 * in flight. Writing it, or replacing its timestamp and layout, must
-	 * wait until that frame retires. Pins only drop under queue_mutex, so
-	 * this stays true until the retirement that restarts the deferred job.
+	 * wait until that frame retires, unless the codec orders the reuse.
+	 * Pins only drop under queue_mutex, so this stays true until the
+	 * retirement that restarts the deferred job.
 	 */
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	dst_pinned = dst && avd_ref_buf_pinned(ctx, dst);
+	dst_pinned = dst && avd_dst_reuse_waits(ctx, dst);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	if (avd->deferred_ctx == ctx)
 		avd->deferred_ctx = NULL;
