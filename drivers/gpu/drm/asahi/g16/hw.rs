@@ -88,6 +88,13 @@ pub(crate) struct Config {
     pub(crate) host_block_ready: bool,
     /// Whether the TVM gate and firmware warm restart are supported.
     pub(crate) deep_sleep: bool,
+    /// Where a deep sleep stops the firmware.
+    pub(crate) sleep_stop: SleepStop,
+    /// The stop at the commit touches neither the ASC's page nor the GFX word after the idle
+    /// (G15S, where the stop is left to the commit).
+    pub(crate) sleep_quiet_stop: bool,
+    /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
+    pub(crate) sleep_sram: Option<SleepSram>,
     /// Whether render work accepts scratch for ray queries.
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
@@ -96,6 +103,29 @@ pub(crate) struct Config {
     /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
     /// when it reaches [`sizes::TILE_BUFFER_48K`].
     pub(crate) max_tile_buffer: u32,
+}
+
+/// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
+/// restart writes back with GFX on, before the run bit. Offsets in bytes from the window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SleepSram {
+    /// Where the saved range starts.
+    pub(crate) start: usize,
+    /// Bytes saved.
+    pub(crate) save: usize,
+    /// Bytes written back, from `start`.
+    pub(crate) restore: usize,
+}
+
+/// When a deep sleep stops the GPU's firmware and powers its domain off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SleepStop {
+    /// In the sleep's commit, with interrupts off and every refusal behind it. A sleep refused
+    /// before then finds the firmware running; only a real wake restarts it.
+    Commit,
+    /// In `.prepare`, before any other device suspends, as macOS does: the firmware restarts
+    /// warm after every sleep, real or refused.
+    Prepare,
 }
 
 impl Config {
@@ -244,6 +274,9 @@ pub(crate) mod t8132 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: true,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
@@ -404,7 +437,27 @@ pub(crate) mod t6030 {
         // per-pipe host-block control words cleared before endpoints 0x20/0x21 start.
         host_block_zero_order: &[0, 0x1808, 0x3010],
         host_block_ready: false,
-        deep_sleep: false,
+        // macOS 27.2 on J516s stops the GPU in its device sleep, before any display request
+        // goes, 4.1 to 4.5 s before the commit: AP and IOP IDLE, the mailbox's receive off, the
+        // PMP's AGX request withdrawn, then the GFX word off. Its wake raises GFX, makes the
+        // request again and takes the firmware's HELLO. The same in all three full records
+        // (s2r-trace ref/t6030-macos-s2r-{entry,wake}-full-{1,2,3}.tsv). There is no TVM gate:
+        // AFR and the GPU PMGR's other blocks are the sleep controller's.
+        //
+        // With the ASC page and sgx hooked as well (lane A, mac-gpustop-1,
+        // ref/t6030-macos-gpu-stop-asc-sgx.tsv): before the idle macOS saves sgx reg[1]
+        // +0x60000..+0x80000, in order, 64 bits at a time; after the idle it clears the ASC's
+        // CPU_CONTROL (never reading CPU_STATUS) before GFX goes off. Its restart writes back
+        // +0x60000..+0x74000 with GFX on, then sets the run bit and takes the firmware's HELLO.
+        // sgx reg[1] is at "sgx" +0xd00000 (ADT /arm-io/sgx reg[1], 0x290d00000).
+        deep_sleep: true,
+        sleep_stop: super::SleepStop::Prepare,
+        sleep_quiet_stop: true,
+        sleep_sram: Some(super::SleepSram {
+            start: 0xd60000,
+            save: 0x20000,
+            restore: 0x14000,
+        }),
         supports_render_scs: false,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
@@ -546,7 +599,12 @@ pub(crate) mod t8122 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: false,
-        supports_render_scs: false,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
+        // Measured on the J615 (26B123): vertex-, geometry- and fragment-stage ray
+        // queries with render scratch run clean. T6030 is not measured yet.
+        supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
@@ -594,6 +652,15 @@ pub(crate) enum FwAbi {
 }
 
 impl FwAbi {
+    /// The firmware takes the HAL200-form direct compute launch, the thread-invariant spill
+    /// reservation in word 1 included, on a GPU that reports HAL_LEGACY
+    /// (DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH). The G15 27.2 firmware does: measured on the
+    /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
+    /// launch and does not report it.
+    pub(crate) const fn compute_ti_spill_launch(self) -> bool {
+        matches!(self, Self::V26B123G15S)
+    }
+
     /// Offset of the table installed in root[1] after startup, and the
     /// descriptor attributes the firmware uses for it and the shared L2.
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
@@ -1127,6 +1194,32 @@ pub(crate) mod sizes {
     /// Maximum concurrent compute pipes one VM may occupy at once, preserving the render
     /// ring-entry bound (`MAX_RENDER_RING_ENTRIES = 5`) since cross-VM render/compute drains.
     pub(crate) const MAX_VM_COMPUTE_PIPES: usize = 2;
+    /// Firmware TA/FS render queue pairs, each leased to one rendering VM at a time
+    /// (`Firmware::render_pair_for`): two VMs' renders on one pair fault (linux#3201), on two
+    /// pairs they run side by side, as macOS 26B123 gives every Metal process its own TA and FS
+    /// queue. Each pair owns a disjoint `RenderGraph` (TA and FS `qinfo`, work rings, `qstate`,
+    /// stamps, job lists, notifier page, threshold: fourteen objects of one 16 KiB page each,
+    /// 224 KiB, allocated at probe) and its own completion events (`work::render_pair::events`);
+    /// all pairs share `sched_ctx`, the `Channel::Ta`/`Channel::Fs` submit rings and their
+    /// doorbells, as the macOS processes share one doorbell.
+    ///
+    /// Eight: as many as the completion-event block names (`work::render_pair::MAX_PAIRS`), so
+    /// a compositor and seven clients render without a pair handoff. A pair registers with the
+    /// firmware on its first record, and a VM takes the lowest free pair, so pairs beyond the
+    /// clients rendering at once stay unregistered.
+    pub(crate) const RENDER_PAIRS: usize = 8;
+    const _: () = assert!(RENDER_PAIRS >= 1 && RENDER_PAIRS <= 8);
+    /// Per-stage event and recovery-snapshot cells: pair 0 TA/FS at `0`/`1`, compute pipes at
+    /// `2..2 + COMPUTE_PIPES`, then TA/FS of pairs `1..RENDER_PAIRS` ([`render_stage`]).
+    pub(crate) const STAGES: usize = 2 + COMPUTE_PIPES + 2 * (RENDER_PAIRS - 1);
+    /// The [`STAGES`] cell of render pair `pair`'s TA (`stage` 0) or FS (`stage` 1).
+    pub(crate) const fn render_stage(pair: usize, stage: usize) -> usize {
+        if pair == 0 {
+            stage
+        } else {
+            2 + COMPUTE_PIPES + 2 * (pair - 1) + stage
+        }
+    }
     const _: () = assert!(COMPUTE_PIPES >= 2 && COMPUTE_PIPES <= 16);
     const _: () = assert!(MAX_VM_COMPUTE_PIPES >= 2 && MAX_VM_COMPUTE_PIPES <= COMPUTE_PIPES);
     const _: () = assert!(COMPUTE_UNITS - PIPE1_COMPUTE_START >= (COMPUTE_PIPES - 1) * 2);
@@ -1289,10 +1382,14 @@ pub(crate) mod sizes {
     pub(crate) const COALESCE_WINDOW_NS: u64 = (COALESCE_WINDOW_US as u64) * 1000;
     /// Per-queue retired CDM execution EWMA threshold (microseconds) at or above which
     /// barrier-free compute fans out across both CDM pipes instead of staying 1-pipe affine.
-    pub(crate) const COMPUTE_HEAVY_EMA_US: u32 = 200;
+    /// Light dispatches, a few tens of microseconds each, stay well below it and keep folding
+    /// on one pipe; heavy dispatches of about 185 us clear it with room to get faster.
+    pub(crate) const COMPUTE_HEAVY_EMA_US: u32 = 140;
     /// Elapsed wall-clock time (nanoseconds) on a sole active single-command compute flight
     /// that immediately classifies the queue as heavy before its first retirement updates EWMA.
-    pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = 180_000;
+    /// It is the same crossover as [`COMPUTE_HEAVY_EMA_US`], so a queue the probe promotes
+    /// stays heavy once its retired dispatches feed the EWMA.
+    pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = COMPUTE_HEAVY_EMA_US as u64 * 1000;
     /// Jobs admitted to the engine per logical queue: enough to keep deep queues (`d=64`)
     /// queued back to back without scheduler backpressure stalls; exact prior-command
     /// dependencies still gate each one.

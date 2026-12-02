@@ -52,8 +52,26 @@ properties:
   apple,low-power-mw:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
-      Optional package power target in milliwatts (measured from SMC PHPC)
-      for the low-power platform profile.
+      Optional power target in milliwatts for the low-power platform
+      profile, as the boot loader takes it from the ADT's
+      pkg-lpm-power-target. With apple,smc, the profile holds the SMC's
+      apple,power-key-id reading at it with the CPU clusters' ceilings (and,
+      with apple,low-power-gpu-cap, the GPU's power budget).
+
+  apple,power-key-id:
+    $ref: /schemas/types.yaml#/definitions/string
+    pattern: "^[A-Za-z0-9#!]{4}$"
+    description:
+      The four-character SMC key of the power reading (a float in watts)
+      the low-power platform profile holds at apple,low-power-mw. Defaults
+      to PHPC.
+
+  apple,low-power-gpu-cap:
+    type: boolean
+    description:
+      The low-power profile's power limit also caps the GPU's power budget,
+      and takes its steps there first while the GPU is busy, before the CPU
+      clusters' ceilings.
 
 required:
   - compatible

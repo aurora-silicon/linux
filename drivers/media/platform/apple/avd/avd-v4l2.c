@@ -981,8 +981,16 @@ static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
 		goto err_return_buffers;
 	}
 
-	/* The context's instruction FIFO is only used while OUTPUT streams. */
-	ret = avd_buf_alloc(ctx->dev, &ctx->inst, fifo_size());
+	/*
+	 * The context's instruction FIFO is only used while OUTPUT streams.
+	 * Frames are bounded by the CAPTURE format, which can be larger than
+	 * the OUTPUT one.
+	 */
+	ctx->fifo_size = avd_fifo_size(max(ctx->coded_fmt.fmt.pix_mp.width,
+					   ctx->decoded_fmt.fmt.pix_mp.width),
+				       max(ctx->coded_fmt.fmt.pix_mp.height,
+					   ctx->decoded_fmt.fmt.pix_mp.height));
+	ret = avd_buf_alloc(ctx->dev, &ctx->inst, ctx->fifo_size);
 	if (ret)
 		goto err_return_buffers;
 
@@ -1099,6 +1107,11 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 	src_req = run->bufs.src->vb2_buf.req_obj.req;
 	if (src_req)
 		run->setup_err = v4l2_ctrl_request_setup(src_req, &ctx->ctrl_hdl);
+	/* CAPTURE was set larger after STREAMON: the FIFOs are too small. */
+	if (!run->setup_err &&
+	    avd_fifo_size(ctx->decoded_fmt.fmt.pix_mp.width,
+			  ctx->decoded_fmt.fmt.pix_mp.height) > ctx->fifo_size)
+		run->setup_err = -EINVAL;
 	if (run->setup_err)
 		dev_err_ratelimited(ctx->dev->dev,
 				    "request controls not applied (%d), failing the frame\n",
