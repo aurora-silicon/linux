@@ -133,6 +133,8 @@ jobs:
       localversion: ${{ steps.plan.outputs.localversion }}
       pkgbase: ${{ steps.plan.outputs.pkgbase }}
       smoke_shards: '[0,1,2,3,4,5,6,7,8,9,10,11]'
+      # Main release smoke boots its guests on the 32-vCPU GCP pool, like the build.
+      smoke_pool: ${{ vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.pr_number
@@ -436,6 +438,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' }}
     strategy:
       fail-fast: false
+      # The pool's slots are shared with the distro package producers.
+      max-parallel: ${{ needs.plan.outputs.smoke_pool == 'true' && 6 || 12 }}
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.smoke_shards) }}
     outputs:
@@ -451,7 +455,7 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
-    runs-on: ubuntu-26.04-arm
+    runs-on: ${{ needs.plan.outputs.smoke_pool == 'true' && 'aurora-gcp-arm64' || 'ubuntu-26.04-arm' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -477,6 +481,7 @@ jobs:
           path: dist
 
       - name: Install QEMU
+        if: runner.environment == 'github-hosted'
         run: |
           if [ -d /etc/apt/sources.list.d ]; then
             sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
@@ -484,6 +489,25 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 qemu-system-arm busybox-static zstd cpio
           qemu-system-aarch64 --version
+
+      # The pool hosts run different Debian QEMU releases and have no sudo, so
+      # boot from the same Ubuntu 26.04 QEMU and busybox as the hosted runner,
+      # in a rootless container cached per recipe.
+      - name: Prepare QEMU on the GCP pool
+        if: runner.environment == 'self-hosted'
+        env:
+          BASE: docker.io/library/ubuntu@sha256:2431ef40ba297198424288808116592542a461063c4abe97e2bbe048582b8d49 # 26.04
+        run: |
+          set -euo pipefail
+          recipe=$(printf '%s\n' "FROM $BASE" \
+            'RUN apt-get update -o Acquire::Retries=3 && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 qemu-system-arm busybox-static zstd cpio gawk && rm -rf /var/lib/apt/lists/*')
+          image="localhost/aurora-kernel-smoke:$(printf '%s' "$recipe" | sha256sum | cut -c1-16)"
+          if ! podman image exists "$image"; then
+            context=$(mktemp -d -p "$RUNNER_TEMP")
+            printf '%s\n' "$recipe" | TMPDIR="$RUNNER_TEMP" podman build --pull=missing --tag "$image" --file - "$context"
+          fi
+          podman run --rm --network=none "$image" qemu-system-aarch64 --version
+          echo "SMOKE_IMAGE=$image" >> "$GITHUB_ENV"
 
       - name: Boot under QEMU and load this partition
         env:
@@ -494,7 +518,14 @@ jobs:
           test "$(cat dist/source.commit)" = "$REVISION"
           krel=$(cat dist/kernel.release)
           gzip -dc "dist/Image-$krel.gz" > Image
-          .github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" /bin/busybox smoke
+          smoke=(.github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" /bin/busybox smoke)
+          if [[ $RUNNER_ENVIRONMENT == self-hosted ]]; then
+            podman run --rm --network=none --security-opt=no-new-privileges \
+              --volume "$PWD:/smoke" --workdir /smoke \
+              --env SMOKE_SHARDS --env SMOKE_SHARD_INDEX "$SMOKE_IMAGE" "${smoke[@]}"
+          else
+            "${smoke[@]}"
+          fi
 
       - id: raw
         if: ${{ !cancelled() }}
