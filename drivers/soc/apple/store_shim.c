@@ -176,34 +176,26 @@ static int sep_store_find_on_ans(struct device *dev, void *data)
 /*
  * Find the GPT label below ANS, without depending on a userspace device link.
  * Walk the controller's children because block_class is not exported to modules.
+ *
+ * The partition's own /dev node is opened, not its device number: a file from
+ * bdev_file_open_by_dev() skips the open-time LSM check and carries the bdev
+ * filesystem's label, so each later read or write would be checked against that
+ * label and the task doing it.
  */
 void *sep_store_open_internal_block(const char *label, int writable)
 {
 	struct sep_store_partition part = { .label = label };
-	blk_mode_t mode = BLK_OPEN_READ | (writable ? BLK_OPEN_WRITE : 0);
-	const struct cred *old;
-	struct cred *kern;
+	char node[sizeof("/dev/") + BDEVNAME_SIZE];
 	struct file *f;
 
 	bus_for_each_dev(&platform_bus_type, NULL, &part, sep_store_find_on_ans);
 	if (!part.dev)
 		return NULL;
-	kern = prepare_kernel_cred(&init_task);
-	if (!kern) {
-		put_device(part.dev);
-		return NULL;
-	}
-	old = override_creds(kern);
-	f = bdev_file_open_by_dev(part.dev->devt, mode, NULL, NULL);
-	put_cred(revert_creds(old));
-	if (IS_ERR(f)) {
-		put_device(part.dev);
-		return NULL;
-	}
-	/* A removed partition's device number may have been reused during open. */
-	if (file_bdev(f) != dev_to_bdev(part.dev) ||
-	    !sep_store_matches_partition(part.dev, label) ||
-	    (writable && bdev_read_only(file_bdev(f)))) {
+	snprintf(node, sizeof(node), "/dev/%s", dev_name(part.dev));
+	f = sep_store_open_block(node, writable);
+	/* The node is only a name: what it opened must be the partition found. */
+	if (f && (file_bdev(f) != dev_to_bdev(part.dev) ||
+		  !sep_store_matches_partition(part.dev, label))) {
 		filp_close(f, NULL);
 		f = NULL;
 	}
