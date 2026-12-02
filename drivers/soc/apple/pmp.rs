@@ -1058,6 +1058,7 @@ const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
 /// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
 const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
     sram_backup: Some((0x2f000, 0x46000)),
+    confirm_ioreg_len: true,
     ..HW_CFG_DEFAULT
 };
 

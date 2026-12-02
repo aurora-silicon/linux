@@ -132,9 +132,18 @@ static const u32 t8122_ps_wake_order[] = {
 
 static const u32 t8122_ps_aon_wake_order[] = { 0x90 };
 
+/*
+ * Domains that may remain powered at sleep entry (including unbound peripheral
+ * nodes whose PMGR sync_state() stays pending). Children precede parents so
+ * lowering turns children off first and reverse restore raises parents first.
+ */
 static const struct apple_sleep_word t8122_stray[] = {
-	{ "isp_sys", 0x1e8 }, { "i2c1", 0x238 }, { "i2c2", 0x240 }, { "i2c3", 0x248 },
-	{ "spi2", 0x2a8 }, { "qspi", 0x2c8 }, { "sio_cpu", 0x210 }, { "apcie_phy_sw", 0x4a0 },
+	{ "isp_sys", 0x1e8 }, { "fpwm0", 0x218 }, { "i2c1", 0x238 }, { "i2c2", 0x240 },
+	{ "i2c3", 0x248 }, { "i2c4", 0x250 }, { "aes", 0x290 }, { "spi2", 0x2a8 },
+	{ "qspi", 0x2c8 }, { "sio_cpu", 0x210 }, { "venc_me1", 0x8020 }, { "venc_me0", 0x8018 },
+	{ "venc_pipe5", 0x8010 }, { "venc_pipe4", 0x8008 }, { "venc_dma", 0x8000 },
+	{ "venc_sys", 0x418 }, { "scodec_stream", 0x490 }, { "scodec", 0x420 },
+	{ "msr_ase_core", 0x498 }, { "msr", 0x428 }, { "apcie_phy_sw", 0x4a0 },
 };
 
 static const u32 t8122_audio_muxes[] = {
