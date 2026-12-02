@@ -13915,6 +13915,10 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	dcp_backlight_stop(dcp);
+	if (dcp->secure_rtk) {
+		dcp_secure_poll_stop(dcp);
+		dcp->secure_answered = false;
+	}
 
 	/* Endpoint objects stay allocated: their services may be referenced. */
 	afk_quiesce(dcp->systemep);
@@ -14786,6 +14790,7 @@ static int dcp_platform_thaw(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
+	dcp->hib_poweroff_entered = false;
 	/* The image is written, or hibernation failed: the firmware ran on. */
 	dcp_hib_darts(dcp, false);
 	if (dcp->hib_rx_held) {
@@ -14815,8 +14820,8 @@ static int dcp_platform_restore_early(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
-	/* The power-off failed: .restore thaws. */
-	if (!dcp || dcp->hib_poweroff_entered)
+	/* The power-off failed, or an in-place test_resume kept firmware live: .restore thaws. */
+	if (!dcp || dcp->hib_poweroff_entered || !pm_hibernate_restored_cold())
 		return 0;
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead) ||
 	    !dcp_desktop_external(dcp) || !dcp_hib_can_restart(dcp) ||

@@ -3036,6 +3036,20 @@ static int apple_platform_resume(struct device *dev)
  */
 static int apple_platform_freeze(struct device *dev)
 {
+	struct apple_drm_private *apple = dev_get_drvdata(dev);
+
+	if (apple && apple->hib_thaw_skipped)
+		return 0;
+	return apple_drm_sleep(dev, true);
+}
+
+static int apple_platform_poweroff(struct device *dev)
+{
+	struct apple_drm_private *apple = dev_get_drvdata(dev);
+
+	/* Still suspended from .freeze after .thaw kept outputs off for image write. */
+	if (apple && apple->hib_thaw_skipped)
+		return 0;
 	return apple_drm_sleep(dev, true);
 }
 
@@ -3126,7 +3140,7 @@ static const struct dev_pm_ops apple_platform_pm_ops = {
 #ifdef CONFIG_HIBERNATION
 	.freeze		= apple_platform_freeze,
 	.thaw		= apple_platform_thaw,
-	.poweroff	= apple_platform_freeze,
+	.poweroff	= apple_platform_poweroff,
 	.restore	= apple_platform_restore,
 #endif
 	.complete	= apple_platform_complete,
