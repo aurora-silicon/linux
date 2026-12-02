@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Hold the GPU's attached power domain across suspend-to-idle.
+ * Hold the GPU's attached power domain across system sleep when GPU firmware
+ * stays live past genpd's suspend_noirq().
  *
  * When a system sleep does not hand control to platform firmware
  * (!pm_suspend_via_firmware()), the GPU driver leaves its firmware running.
- * genpd would otherwise power the GPU's domain (such as ps_gfx) off in
- * genpd_suspend_noirq(), cutting power under the live coprocessor.
+ * Some backends also keep firmware running across suspend_noirq() during
+ * firmware-driven sleep and defer halting it to the sleep commit hook.
+ * genpd would otherwise power the GPU's domain (such as ps_gfx, or
+ * pmp_report_gfx and its parent ps_gfx) off in genpd_suspend_noirq(), cutting
+ * power under the live coprocessor.
  *
  * Register a temporary GENPD_NOTIFY_PRE_OFF veto notifier on the GPU device's
  * own genpd for the noirq sleep window, matching pcie-apple's consumer-side

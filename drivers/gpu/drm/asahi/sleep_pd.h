@@ -3,6 +3,8 @@
 #ifndef _ASAHI_SLEEP_PD_H
 #define _ASAHI_SLEEP_PD_H
 
+#include <linux/types.h>
+
 struct device;
 
 int asahi_sleep_pd_init(struct device *dev);
