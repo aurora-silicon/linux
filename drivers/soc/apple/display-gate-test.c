@@ -4,14 +4,12 @@
  * Mac's: the gate's own init code decides, applies its changes and adds the
  * PMP from its built-in overlay (T6030), or completes the PMP the test tree
  * describes (T6031, T8122).
- *  - T6030 (t6030-gate-test.dtso): on by default, as before, and
- *    the T6031 switch does not change it. Run first: the T6031 and T8122
+ *  - T6030 (t6030-gate-test.dtso): on by default, as before. Run
+ *    first: the T6031 and T8122
  *    trees describe a PMP, and the T6030 gate refuses to add a second one.
- *  - T6031 (t6031-gate-test.dtso): on by default only on the default board
- *    (the J516C; the cases point it at the test tree's own root to run that
- *    path), otherwise only with apple_t6031_display.enable=1, never with
- *    apple_t6031_display.enable=0; always with the full handoff, and nothing
- *    changed when a check fails.
+ *  - T6031 (t6031-gate-test.dtso): on with the full handoff on any board
+ *    (the test tree's root is no Mac's). Nothing changed when a check
+ *    fails.
  *  - T8122 (t8122-gate-test.dtso): on by default, with the full handoff,
  *    and nothing changed when a check of the handoff or of the reused PMP
  *    topology fails. Its external processor (dcpext) starts on 14.7.0, and
@@ -42,6 +40,8 @@ extern const u8 __dtbo_t8122_gate_test_begin[];
 extern const u8 __dtbo_t8122_gate_test_end[];
 extern const u8 __dtbo_t6041_gate_test_begin[];
 extern const u8 __dtbo_t6041_gate_test_end[];
+extern const u8 __dtbo_t8132_gate_test_begin[];
+extern const u8 __dtbo_t8132_gate_test_end[];
 
 /* One SoC's test tree and what the gate should make of it. */
 struct gt_soc {
@@ -157,9 +157,6 @@ static int gt_live_soc __initdata = -1;
 struct gate_test {
 	const struct gt_soc *s;
 	struct of_changeset cs;	/* this case's own edits to the test tree */
-	bool requested, t6031_requested;
-	int t6031_switch;
-	const char *t6031_board;
 	const char *pmp_uuid;	/* the PMP image the values name: the fixture's unless set */
 };
 
@@ -225,7 +222,7 @@ static void __init gt_run(struct kunit *test)
 	struct gate_test *t = test->priv;
 
 	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
-	gate_run();
+	gate_run(true);
 }
 
 static bool __init gt_okay(struct kunit *test, const char *path)
@@ -415,19 +412,11 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 	test->priv = t;
 	t->s = s;
 	t->pmp_uuid = s->pmp_uuid;
-	/* As the boot left them: the test kernel's command line sets neither. */
-	t->requested = gate_requested;
-	t->t6031_requested = gate_t6031_requested;
-	t->t6031_switch = gate_t6031_switch;
-	t->t6031_board = gate_t6031_board;
 	of_changeset_init(&t->cs);
 	gate_soc = s->soc;
 	gate_pmp_values = NULL;
 	gate_pmp_ovcs = 0;
 	gate_pmp_reused = false;
-	gate_requested = true;
-	gate_t6031_requested = false;
-	gate_t6031_switch = -1;
 	gate_t8122_dcpext_cs = NULL;
 	if (gt_live_soc)
 		kunit_skip(test, "the booted device tree has its own /soc");
@@ -478,124 +467,20 @@ static void __init gt_exit(struct kunit *test)
 	of_changeset_destroy(&t->cs);
 	of_node_put(gate_pmp_values);
 	gate_pmp_values = NULL;
-	gate_requested = t->requested;
-	gate_t6031_requested = t->t6031_requested;
-	gate_t6031_switch = t->t6031_switch;
-	gate_t6031_board = t->t6031_board;
 	gate_soc = NULL;
 }
 
 /* T6031 */
 
-/* The boot defaults, and the T6031 switch apart from the others. */
-static void __init gate_t6031_param(struct kunit *test)
+/* The full handoff on a board the gate has no list for: enabled. */
+static void __init gate_t6031_default_on(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
-
-	KUNIT_EXPECT_FALSE(test, t->t6031_requested);
-	KUNIT_EXPECT_EQ(test, t->t6031_switch, -1);
-	KUNIT_EXPECT_STREQ(test, t->t6031_board, "apple,j516c");
-	KUNIT_EXPECT_TRUE(test, t->requested);
-
-	KUNIT_EXPECT_EQ(test, gate_setup_t6031("1"), 0);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, 1);
-	KUNIT_EXPECT_EQ(test, gate_setup_t6031("0"), 0);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, 0);
-	/* A rejected value sets nothing: neither an explicit 1 nor a reset to unset. */
-	KUNIT_EXPECT_NE(test, gate_setup_t6031("maybe"), 0);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, 0);
-	KUNIT_EXPECT_NE(test, gate_setup_t6031(NULL), 0);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, 0);
-	gate_t6031_switch = -1;
-	KUNIT_EXPECT_NE(test, gate_setup_t6031("maybe"), 0);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, -1);
-
-	/* The T6030 and T8122 escapes do not touch it, nor it them. */
-	KUNIT_EXPECT_EQ(test, gate_setup("0"), 0);
-	KUNIT_EXPECT_FALSE(test, gate_requested);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, -1);
-	KUNIT_EXPECT_EQ(test, gate_setup_t6031("1"), 0);
-	KUNIT_EXPECT_FALSE(test, gate_requested);
-	KUNIT_EXPECT_EQ(test, gate_setup_t8122("1"), 0);
-	KUNIT_EXPECT_TRUE(test, gate_requested);
-	KUNIT_EXPECT_EQ(test, gate_t6031_switch, 1);
-}
-
-/* An explicit 0 or 1 wins; unset, only the default board asks for it. */
-static void __init gate_t6031_resolution(struct kunit *test)
-{
-	KUNIT_EXPECT_TRUE(test, gate_t6031_wanted(-1, true));
-	KUNIT_EXPECT_FALSE(test, gate_t6031_wanted(-1, false));
-	KUNIT_EXPECT_FALSE(test, gate_t6031_wanted(0, true));
-	KUNIT_EXPECT_FALSE(test, gate_t6031_wanted(0, false));
-	KUNIT_EXPECT_TRUE(test, gate_t6031_wanted(1, true));
-	KUNIT_EXPECT_TRUE(test, gate_t6031_wanted(1, false));
-}
-
-/* Points the default board at the test tree's root, so gate_run() takes that path. */
-static void __init gt_default_board(struct kunit *test)
-{
-	const char *root = NULL;
-
-	if (of_property_read_string(of_root, "compatible", &root) || !root)
-		kunit_skip(test, "the test tree's root has no compatible");
-	gate_t6031_board = root;
-}
-
-/* On the default board, the full handoff and no switch: enabled. */
-static void __init gate_t6031_default_board_on(struct kunit *test)
-{
-	gt_default_board(test);
-	gt_run(test);
-	gt_expect_enabled(test);
-}
-
-/* apple_t6031_display.enable=0 still wins on the default board. */
-static void __init gate_t6031_default_board_switched_off(struct kunit *test)
-{
-	gt_default_board(test);
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-/* The default asks for the display; it does not stand in for the handoff. */
-static void __init gate_t6031_default_board_no_marker(struct kunit *test)
-{
-	gt_default_board(test);
-	gt_remove(test, gt_t6031.dcp, "apple,t6031-handoff");
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-/* Off the default board, with a complete handoff and no switch, nothing changes. */
-static void __init gate_t6031_off_by_default(struct kunit *test)
-{
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-static void __init gate_t6031_switched_off(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-/* apple_t6031_display.enable=1 and the full handoff: the T6030 result. */
-static void __init gate_t6031_enabled(struct kunit *test)
-{
-	/* apple_t6030_display.enable=0 is not the T6031 switch. */
-	KUNIT_ASSERT_EQ(test, gate_setup("0"), 0);
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_run(test);
 	gt_expect_enabled(test);
 }
 
 static void __init gate_t6031_no_dcp_marker(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.dcp, "apple,t6031-handoff");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -603,7 +488,6 @@ static void __init gate_t6031_no_dcp_marker(struct kunit *test)
 
 static void __init gate_t6031_no_display_marker(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.display, "apple,t6031-handoff");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -611,7 +495,6 @@ static void __init gate_t6031_no_display_marker(struct kunit *test)
 
 static void __init gate_t6031_marker_not_one(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_u32(test, gt_t6031.dcp, "apple,t6031-handoff", 2);
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -620,7 +503,6 @@ static void __init gate_t6031_marker_not_one(struct kunit *test)
 /* The T6030 marker is not the T6031 one. */
 static void __init gate_t6031_t6030_marker(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.dcp, "apple,t6031-handoff");
 	gt_remove(test, gt_t6031.display, "apple,t6031-handoff");
 	gt_add_u32(test, gt_t6031.dcp, "apple,t6030-handoff", 1);
@@ -632,7 +514,6 @@ static void __init gate_t6031_t6030_marker(struct kunit *test)
 /* No fallback values on T6031. */
 static void __init gate_t6031_no_pmp_values(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_detach(test, gt_t6031.values);
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -640,7 +521,6 @@ static void __init gate_t6031_no_pmp_values(struct kunit *test)
 
 static void __init gate_t6031_incomplete_pmp_values(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.values, "apple,board-id");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -649,7 +529,6 @@ static void __init gate_t6031_incomplete_pmp_values(struct kunit *test)
 /* The T6030 PMP image is not T6031's. */
 static void __init gate_t6031_t6030_pmp_image(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_string(test, gt_t6031.values, "apple,tunable-uuid",
 		      "2F4EB4C4-001B-3ACF-A9A0-68D8E42FC3A7");
 	gt_run(test);
@@ -658,7 +537,6 @@ static void __init gate_t6031_t6030_pmp_image(struct kunit *test)
 
 static void __init gate_t6031_other_pmp_image(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_string(test, gt_t6031.values, "apple,tunable-uuid",
 		      "3B18C886-4C70-349B-B1C4-70F35DE2C5CD");
 	gt_run(test);
@@ -668,7 +546,6 @@ static void __init gate_t6031_other_pmp_image(struct kunit *test)
 /* The DCP on DISP_CPU, as on T6030, is not the T6031 power layout. */
 static void __init gate_t6031_t6030_power_layout(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_u32(test, gt_t6031.dcp, "power-domains",
 		   gt_node(test, gt_t6031.ps[PMP_PS_DISP_CPU])->phandle);
 	gt_run(test);
@@ -677,7 +554,6 @@ static void __init gate_t6031_t6030_power_layout(struct kunit *test)
 
 static void __init gate_t6031_not_inherited_on(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.ps[PMP_PS_DISP_CPU], "apple,inherited-on");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -686,7 +562,6 @@ static void __init gate_t6031_not_inherited_on(struct kunit *test)
 /* The reused PMP topology must be complete and unused. */
 static void __init gate_t6031_no_report_pmp_link(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.report, "apple,pmp");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -694,7 +569,6 @@ static void __init gate_t6031_no_report_pmp_link(struct kunit *test)
 
 static void __init gate_t6031_pmp_enabled(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_string(test, gt_t6031.pmp, "status", "okay");
 	gt_run(test);
 	gt_expect_refused(test);
@@ -702,7 +576,6 @@ static void __init gate_t6031_pmp_enabled(struct kunit *test)
 
 static void __init gate_t6031_pmp_has_values(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_add_u32(test, gt_t6031.pmp, "apple,board-id", 1);
 	gt_run(test);
 	gt_expect_refused(test);
@@ -710,7 +583,6 @@ static void __init gate_t6031_pmp_has_values(struct kunit *test)
 
 static void __init gate_t6031_no_dcp_report_link(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.dcp, "apple,pmp-report");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -719,7 +591,6 @@ static void __init gate_t6031_no_dcp_report_link(struct kunit *test)
 /* The DCP must wait for the display request, not the storage one. */
 static void __init gate_t6031_dcp_links_storage(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_u32(test, gt_t6031.dcp, "apple,pmp-report",
 		   gt_node(test, gt_t6031.ans)->phandle);
 	gt_run(test);
@@ -728,7 +599,6 @@ static void __init gate_t6031_dcp_links_storage(struct kunit *test)
 
 static void __init gate_t6031_disp_not_always_on(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_remove(test, gt_t6031.disp, "apple,always-on");
 	gt_run(test);
 	gt_expect_untouched(test);
@@ -736,7 +606,6 @@ static void __init gate_t6031_disp_not_always_on(struct kunit *test)
 
 static void __init gate_t6031_no_storage_request(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
 	gt_set_string(test, gt_t6031.ans, "status", "disabled");
 	gt_run(test);
 	gt_expect_refused(test);
@@ -745,32 +614,15 @@ static void __init gate_t6031_no_storage_request(struct kunit *test)
 /* Last: the enabled path again, after every refusal was undone. */
 static void __init gate_t6031_enabled_again(struct kunit *test)
 {
-	gate_t6031_enabled(test);
+	gate_t6031_default_on(test);
 }
 
-/* T6030: unchanged */
+/* T6030: on by default */
 
-/* On by default: the T6031 switch, set or not, does not matter. */
 static void __init gate_t6030_default_on(struct kunit *test)
 {
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("0"), 0);
 	gt_run(test);
 	gt_expect_enabled(test);
-}
-
-static void __init gate_t6030_escape(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("1"), 0);
-	KUNIT_ASSERT_EQ(test, gate_setup("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-static void __init gate_t6030_t8122_escape(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t8122("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
 }
 
 static void __init gate_t6030_no_marker(struct kunit *test)
@@ -818,21 +670,6 @@ static void __init gate_t6030_enabled_again(struct kunit *test)
 
 static void __init gate_t8122_default_on(struct kunit *test)
 {
-	gt_run(test);
-	gt_expect_enabled(test);
-}
-
-static void __init gate_t8122_escape(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t8122("0"), 0);
-	gt_run(test);
-	gt_expect_untouched(test);
-}
-
-/* The T6031 switch is not the T8122 one. */
-static void __init gate_t8122_t6031_switch(struct kunit *test)
-{
-	KUNIT_ASSERT_EQ(test, gate_setup_t6031("0"), 0);
 	gt_run(test);
 	gt_expect_enabled(test);
 }
@@ -1042,12 +879,6 @@ static void __init gt_expect_dcpext(struct kunit *test, bool enabled, const u64 
 	gt_expect_dcpext_mode(test, enabled, enabled, window);
 }
 
-static void __init gt_require_display_driver(struct kunit *test)
-{
-	if (!IS_ENABLED(CONFIG_DRM_APPLE))
-		kunit_skip(test, "the gate keeps the dcpext off without the display driver");
-}
-
 /* Without the boot loader's firmware-ready mark the dcpext stays disabled. */
 static void __init gate_t8122_dcpext_not_ready(struct kunit *test)
 {
@@ -1059,7 +890,6 @@ static void __init gate_t8122_dcpext_not_ready(struct kunit *test)
 /* On 14.7.0 it starts with the device tree's windows. */
 static void __init gate_t8122_dcpext_v14_7(struct kunit *test)
 {
-	gt_require_display_driver(test);
 	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
 	gt_run(test);
 	gt_expect_dcpext(test, true, NULL);
@@ -1069,7 +899,6 @@ static void __init gate_t8122_dcpext_v14_7(struct kunit *test)
 /* The boot loader's default marker (<2>) is accepted alongside <1>. */
 static void __init gate_t8122_dcpext_loader_default_marker(struct kunit *test)
 {
-	gt_require_display_driver(test);
 	gt_add_u32(test, GT_T8122_DCPEXT, "apple,t8122-dcpext-firmware-ready", 2);
 	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-version", gt_v14_7, 3);
 	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-compat", gt_v14_7, 3);
@@ -1090,7 +919,6 @@ static void __init gate_t8122_dcpext_other_marker(struct kunit *test)
 /* apple,no-shared-display-dart keeps dispext0_dart out and leaves fbdma on. */
 static void __init gate_t8122_dcpext_board_mirrors(struct kunit *test)
 {
-	gt_require_display_driver(test);
 	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
 	gt_add_bool(test, GT_T8122_DCPEXT, "apple,no-shared-display-dart");
 	gt_run(test);
@@ -1110,7 +938,6 @@ static void __init gate_t8122_dcpext_board_no_fbdma(struct kunit *test)
 /* On 27.2 with apple,no-shared-display-dart, DARTs get the panel window and fbdma stays on. */
 static void __init gate_t8122_dcpext_v27_2_mirrors(struct kunit *test)
 {
-	gt_require_display_driver(test);
 	gt_t8122_dcp_v27_2(test);
 	gt_t8122_dcpext_firmware(test, gt_v27_2, gt_v27_2);
 	gt_add_bool(test, GT_T8122_DCPEXT, "apple,no-shared-display-dart");
@@ -1124,7 +951,6 @@ static void __init gate_t8122_dcpext_v27_2_mirrors(struct kunit *test)
  */
 static void __init gate_t8122_dcpext_v27_2(struct kunit *test)
 {
-	gt_require_display_driver(test);
 	gt_t8122_dcp_v27_2(test);
 	gt_t8122_dcpext_firmware(test, gt_v27_2, gt_v27_2);
 	gt_run(test);
@@ -1173,7 +999,6 @@ static void __init gate_t8122_dcpext_other_firmware(struct kunit *test)
 /* Without the panel's window there is none to give it: nothing changes. */
 static void __init gate_t8122_dcpext_v27_2_no_panel_window(struct kunit *test)
 {
-	gt_require_display_driver(test);
 	gt_t8122_dcp_v27_2(test);
 	gt_t8122_dcpext_firmware(test, gt_v27_2, gt_v27_2);
 	gt_remove(test, "/t8122-soc/iommu@28d30c000", "apple,dma-range");
@@ -1222,14 +1047,7 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 
 /* The case and suite structs outlive init: only the functions are init code. */
 static struct kunit_case gate_t6031_cases[] __refdata = {
-	KUNIT_CASE(gate_t6031_param),
-	KUNIT_CASE(gate_t6031_resolution),
-	KUNIT_CASE(gate_t6031_off_by_default),
-	KUNIT_CASE(gate_t6031_default_board_on),
-	KUNIT_CASE(gate_t6031_default_board_switched_off),
-	KUNIT_CASE(gate_t6031_default_board_no_marker),
-	KUNIT_CASE(gate_t6031_switched_off),
-	KUNIT_CASE(gate_t6031_enabled),
+	KUNIT_CASE(gate_t6031_default_on),
 	KUNIT_CASE(gate_t6031_no_dcp_marker),
 	KUNIT_CASE(gate_t6031_no_display_marker),
 	KUNIT_CASE(gate_t6031_marker_not_one),
@@ -1261,8 +1079,6 @@ static struct kunit_suite gate_t6031_suite __refdata = {
 
 static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_default_on),
-	KUNIT_CASE(gate_t6030_escape),
-	KUNIT_CASE(gate_t6030_t8122_escape),
 	KUNIT_CASE(gate_t6030_no_marker),
 	KUNIT_CASE(gate_t6030_t6031_power_layout),
 	KUNIT_CASE(gate_t6030_other_pmp_image),
@@ -1281,8 +1097,6 @@ static struct kunit_suite gate_t6030_suite __refdata = {
 
 static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_default_on),
-	KUNIT_CASE(gate_t8122_escape),
-	KUNIT_CASE(gate_t8122_t6031_switch),
 	KUNIT_CASE(gate_t8122_no_marker),
 	KUNIT_CASE(gate_t8122_no_pmp_values),
 	KUNIT_CASE(gate_t8122_t6031_pmp_image),
@@ -1440,10 +1254,22 @@ static void __init gt_max_fill(struct kunit *test, unsigned int i)
 static void __init gt_max_expect_chain(struct kunit *test, unsigned int i, bool enabled)
 {
 	const struct gate_staged *st = &t6041_max_stages[i];
-	unsigned int n;
+	struct device_node *routes, *route;
+	unsigned int n, nr_routes = 0;
 
 	for (n = 0; n < st->nr; n++)
 		KUNIT_EXPECT_EQ_MSG(test, gt_okay(test, st->nodes[n]), enabled, "%s", st->nodes[n]);
+	if (!st->dt_routes)
+		return;
+	/* A chain that takes its routes from the tree has every one of them. */
+	routes = staged_routes(st);
+	KUNIT_ASSERT_NOT_NULL(test, routes);
+	for_each_child_of_node(routes, route) {
+		KUNIT_EXPECT_EQ_MSG(test, of_device_is_available(route), enabled, "%pOF", route);
+		nr_routes++;
+	}
+	of_node_put(routes);
+	KUNIT_EXPECT_GT(test, nr_routes, 0);
 }
 
 /*
@@ -1525,6 +1351,67 @@ static void __init gate_t6041_max_all_externals(struct kunit *test)
 	gt_max_expect_display(test, BIT(0) | BIT(1) | BIT(2) | BIT(3));
 }
 
+/*
+ * dcpext3 takes its routes from the tree: with a route to a fourth Type-C port,
+ * as the J575c has, that route comes up with the chain too.
+ */
+static void __init gate_t6041_max_dt_routes(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct device_node *route;
+
+	route = of_changeset_create_node(&t->cs, gt_node(test, "/dcp@306e00000/typec-routes"),
+					 "route@3");
+	KUNIT_ASSERT_NOT_NULL(test, route);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&t->cs, route, "reg", 3), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&t->cs, route, "status", "disabled"), 0);
+	gt_max_fill(test, 3);
+	gt_max_run(test);
+	gt_max_expect_chain(test, 3, true);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/dcp@306e00000/typec-routes/route@3"));
+	gt_max_expect_display(test, BIT(3));
+}
+
+static void __init gt_max_expect_dt_routes_refused(struct kunit *test)
+{
+	const struct gate_staged *st = &t6041_max_stages[3];
+	struct device_node *display = gt_node(test, "/display-subsystem");
+	unsigned int n;
+
+	gt_max_fill(test, 3);
+	gt_max_run(test);
+	for (n = 0; n < st->nr; n++)
+		KUNIT_EXPECT_FALSE_MSG(test, gt_okay(test, st->nodes[n]), "%s", st->nodes[n]);
+	gt_max_expect_display(test, 0);
+
+	/* Direct application refuses it too and leaves the changeset untouched. */
+	if (gt_okay(test, st->nodes[st->nr - 1]))
+		return;
+	KUNIT_EXPECT_EQ(test, t6041_max_apply(3, display), -ENODEV);
+	for (n = 0; n < st->nr; n++)
+		KUNIT_EXPECT_FALSE_MSG(test, gt_okay(test, st->nodes[n]), "%s", st->nodes[n]);
+	gt_max_expect_display(test, 0);
+}
+
+/* A dt_routes stage whose typec-routes container is missing stays off whole. */
+static void __init gate_t6041_max_dt_routes_missing(struct kunit *test)
+{
+	gt_detach(test, "/dcp@306e00000/typec-routes/route@0");
+	gt_detach(test, "/dcp@306e00000/typec-routes/route@1");
+	gt_detach(test, "/dcp@306e00000/typec-routes/route@2");
+	gt_detach(test, "/dcp@306e00000/typec-routes");
+	gt_max_expect_dt_routes_refused(test);
+}
+
+/* A dt_routes stage whose typec-routes container has no routes stays off whole. */
+static void __init gate_t6041_max_dt_routes_empty(struct kunit *test)
+{
+	gt_detach(test, "/dcp@306e00000/typec-routes/route@0");
+	gt_detach(test, "/dcp@306e00000/typec-routes/route@1");
+	gt_detach(test, "/dcp@306e00000/typec-routes/route@2");
+	gt_max_expect_dt_routes_refused(test);
+}
+
 /* The other processor's chain does not wait for one that was refused. */
 static void __init gate_t6041_max_one_processor(struct kunit *test)
 {
@@ -1588,8 +1475,8 @@ static void __init gate_t6041_max_no_display(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
 }
 
-static void __init gt_max_set_dcp_fw(struct kunit *test, const char *path,
-				     const char *uuid, const u32 compat[3])
+static void __init gt_set_dcp_fw(struct kunit *test, const char *path,
+				 const char *uuid, const u32 compat[3])
 {
 	struct device_node *np = gt_node(test, path);
 	struct gate_test *t = test->priv;
@@ -1614,8 +1501,8 @@ static void __init gate_t6041_max_unapproved_firmware27(struct kunit *test)
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
-	gt_max_set_dcp_fw(test, "/dcp@402e00000",
-			  "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
+	gt_set_dcp_fw(test, "/dcp@402e00000",
+		      "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, false);
 	gt_max_expect_chain(test, 1, false);
@@ -1630,10 +1517,10 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
 	gt_max_fill(test, 2);
-	gt_max_set_dcp_fw(test, "/dcp@402e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_max_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_max_set_dcp_fw(test, "/dcp@606e00000",
-			  "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
+	gt_set_dcp_fw(test, "/dcp@402e00000", APPLE_T6041_DCP_26B123_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B123_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@606e00000",
+		      "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, true);
 	gt_max_expect_chain(test, 1, true);
@@ -1646,6 +1533,9 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_no_memory),
 	KUNIT_CASE(gate_t6041_max_second_usbc),
 	KUNIT_CASE(gate_t6041_max_all_externals),
+	KUNIT_CASE(gate_t6041_max_dt_routes),
+	KUNIT_CASE(gate_t6041_max_dt_routes_missing),
+	KUNIT_CASE(gate_t6041_max_dt_routes_empty),
 	KUNIT_CASE(gate_t6041_max_one_processor),
 	KUNIT_CASE(gate_t6041_max_partial_memory),
 	KUNIT_CASE(gate_t6041_max_enabled_by_loader),
@@ -1664,6 +1554,161 @@ static struct kunit_suite gate_t6041_max_suite __refdata = {
 	.test_cases = gate_t6041_max_cases,
 };
 
+static const struct gt_soc gt_t8132 __initconst = {
+	.soc = &gate_t8132,
+	.fixture = __dtbo_t8132_gate_test_begin,
+	.fixture_end = __dtbo_t8132_gate_test_end,
+};
+
+static int gt_fixture_t8132 __initdata = -1;
+
+static int __init gt_t8132_suite_init(struct kunit_suite *suite)
+{
+	return gt_apply_fixture(&gt_t8132, &gt_fixture_t8132);
+}
+
+static int __init gt_t8132_init(struct kunit *test)
+{
+	return gt_init(test, &gt_t8132);
+}
+
+#define M4_TEST "/t8132-gate-test/"
+#define M4_PANEL BIT(0)
+#define M4_EXT0 BIT(1)
+#define M4_EXT1 BIT(2)
+
+static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool typec_driver)
+{
+	static const char * const pipes[] = { "panel", "hdmi", "typec" };
+	static const char * const scanout[] = { "internal-dart", "fixed-dart", "typec-dart" };
+	static const char * const laptop_nodes[] = { "panel", "typec", "typec-fw", "typec-dart",
+						    "typec-mailbox" };
+	struct device_node *display = gt_node(test, M4_TEST "display");
+	struct device_node *internal = gt_node(test, M4_TEST "panel");
+	struct gate_test *t = test->priv;
+	unsigned int expected = handoff & (typec_driver ? ~0U : ~M4_EXT1);
+	unsigned int i, seen = 0;
+	struct of_changeset cs;
+	struct of_phandle_args args;
+	bool laptop = handoff & M4_PANEL;
+	bool hdmi = !laptop && (expected & M4_EXT0);
+	char path[80];
+
+	for (i = 0; i < ARRAY_SIZE(pipes); i++) {
+		if (!(handoff & BIT(i)))
+			continue;
+		snprintf(path, sizeof(path), M4_TEST "%s", laptop && i == 1 ? "typec0" : pipes[i]);
+		gt_set_dcp_fw(test, path, APPLE_T8132_DCP_26B123_UUID, gt_v27_2);
+	}
+	if (laptop && (handoff & M4_EXT0)) {
+		gt_set_string(test, M4_TEST "typec0", "status", "okay");
+		gt_set_string(test, M4_TEST "fixed-mailbox", "status", "okay");
+		gt_set_string(test, M4_TEST "fixed-dart", "status", "okay");
+		gt_set_string(test, M4_TEST "fixed-fw", "status", "okay");
+	}
+	if (laptop) {
+		for (i = 0; i < ARRAY_SIZE(laptop_nodes); i++) {
+			snprintf(path, sizeof(path), M4_TEST "%s", laptop_nodes[i]);
+			gt_set_string(test, path, "status", "okay");
+		}
+	}
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	of_changeset_init(&cs);
+	KUNIT_ASSERT_EQ(test, gate_t8132_prepare(&cs, display, internal, false, true,
+						 typec_driver), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
+	KUNIT_EXPECT_EQ(test, of_device_is_available(display), !!expected);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hdmi"), hdmi);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hdmi/piodma"), hdmi);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "fixed-phy"), hdmi);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "typec/piodma"), !!(expected & M4_EXT1));
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "typec/typec-routes/route"),
+			!!(expected & M4_EXT1));
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "typec0/typec-routes/route"),
+			laptop && (expected & M4_EXT0));
+	if (expected) {
+		KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"),
+				(int)hweight32(expected));
+		for (i = 0; !of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
+							i, &args); i++) {
+			unsigned int j;
+
+			KUNIT_EXPECT_TRUE(test, of_device_is_available(args.np));
+			KUNIT_EXPECT_EQ(test, args.args_count, 1);
+			KUNIT_EXPECT_EQ(test, args.args[0], 0);
+			for (j = 0; j < ARRAY_SIZE(scanout); j++)
+				if (of_node_name_eq(args.np, scanout[j]))
+					seen |= BIT(j);
+			of_node_put(args.np);
+		}
+		KUNIT_EXPECT_EQ(test, seen, expected);
+	} else {
+		KUNIT_EXPECT_FALSE(test, gt_okay(test, M4_TEST "internal-dart"));
+	}
+	of_changeset_revert(&cs);
+	of_changeset_destroy(&cs);
+}
+
+static void __init gate_t8132_usbc_only(struct kunit *test)
+{
+	gt_t8132_check(test, M4_EXT1, true);
+}
+
+static void __init gate_t8132_headless(struct kunit *test)
+{
+	gt_t8132_check(test, 0, true);
+}
+
+static void __init gate_t8132_hdmi_only(struct kunit *test)
+{
+	gt_t8132_check(test, M4_EXT0, true);
+}
+
+static void __init gate_t8132_hdmi_and_usbc(struct kunit *test)
+{
+	gt_t8132_check(test, M4_EXT0 | M4_EXT1, true);
+}
+
+static void __init gate_t8132_panel_and_usbc(struct kunit *test)
+{
+	gt_t8132_check(test, M4_PANEL | M4_EXT1, true);
+}
+
+static void __init gate_t8132_panel_and_two_usbc(struct kunit *test)
+{
+	gt_t8132_check(test, M4_PANEL | M4_EXT0 | M4_EXT1, true);
+}
+
+static void __init gate_t8132_panel_only(struct kunit *test)
+{
+	gt_t8132_check(test, M4_PANEL, true);
+}
+
+static void __init gate_t8132_no_typec_driver(struct kunit *test)
+{
+	gt_t8132_check(test, M4_EXT1, false);
+}
+
+static struct kunit_case gate_t8132_cases[] __refdata = {
+	KUNIT_CASE(gate_t8132_usbc_only),
+	KUNIT_CASE(gate_t8132_headless),
+	KUNIT_CASE(gate_t8132_hdmi_only),
+	KUNIT_CASE(gate_t8132_hdmi_and_usbc),
+	KUNIT_CASE(gate_t8132_panel_and_usbc),
+	KUNIT_CASE(gate_t8132_panel_and_two_usbc),
+	KUNIT_CASE(gate_t8132_panel_only),
+	KUNIT_CASE(gate_t8132_no_typec_driver),
+	{}
+};
+
+static struct kunit_suite gate_t8132_suite __refdata = {
+	.name = "apple-display-gate-t8132",
+	.suite_init = gt_t8132_suite_init,
+	.init = gt_t8132_init,
+	.exit = gt_exit,
+	.test_cases = gate_t8132_cases,
+};
+
 /* T6030 first: the T6031 and T8122 trees describe a PMP, which it refuses. */
 kunit_test_init_section_suites(&gate_t6030_suite, &gate_t6031_suite, &gate_t8122_suite,
-			       &gate_t6041_suite, &gate_t6041_max_suite);
+			       &gate_t6041_suite, &gate_t6041_max_suite, &gate_t8132_suite);

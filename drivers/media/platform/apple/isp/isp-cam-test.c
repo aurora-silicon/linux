@@ -993,6 +993,113 @@ static void isp_test_stream_failure_lights_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 3);
 }
 
+struct isp_test_lsc_wire {
+	bool h17;
+	u8 info_calls;
+	u8 grid_calls;
+};
+
+static int isp_test_lsc_info_stub(struct apple_isp *isp, void *args,
+				  u32 insize, u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_test_lsc_wire *w = test->priv;
+
+	w->info_calls++;
+	if (w->h17) {
+		struct cmd_ch_sensor_lsc_info_h17 *r = isp->cmd_virt;
+
+		KUNIT_EXPECT_EQ(test, insize, 0x14);
+		KUNIT_EXPECT_EQ(test, outsize, 0x14);
+		memcpy(r, args, sizeof(*r));
+		r->num_x = 3;
+		r->num_y = 3;
+		r->bit_depth = 10;
+		r->data_size = 3 * 3 * 4 * 2;
+	} else {
+		struct cmd_ch_sensor_lsc_info_legacy *r = isp->cmd_virt;
+
+		KUNIT_EXPECT_EQ(test, insize, 0x10);
+		KUNIT_EXPECT_EQ(test, outsize, 0x10);
+		memcpy(r, args, sizeof(*r));
+		r->num_x = 3;
+		r->num_y = 3;
+		r->data_size = 3 * 3 * 4;
+	}
+	return 0;
+}
+
+static int isp_test_lsc_grid_stub(struct apple_isp *isp, void *args,
+				  u32 insize, u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_test_lsc_wire *w = test->priv;
+
+	w->grid_calls++;
+	if (w->h17) {
+		struct cmd_ch_sensor_lsc_grid_h17 *h = args;
+
+		KUNIT_EXPECT_EQ(test, insize, 0x114 + 72);
+		h->valid = 1;
+		h->x_coords[0] = 0x00000000;
+		h->x_coords[1] = 0x3f000000;
+		h->x_coords[2] = 0x3f800000;
+		h->y_coords[0] = 0x00000000;
+		h->y_coords[1] = 0x3f000000;
+		h->y_coords[2] = 0x3f800000;
+		memset((u8 *)args + sizeof(*h), 0x42, 72);
+	} else {
+		struct cmd_ch_sensor_lsc_grid_legacy *h = args;
+
+		KUNIT_EXPECT_EQ(test, insize, 0xb0 + 36);
+		h->valid = 1;
+		h->x_coords[0] = 0x00000000;
+		h->x_coords[1] = 0x3f000000;
+		h->x_coords[2] = 0x3f800000;
+		h->y_coords[0] = 0x00000000;
+		h->y_coords[1] = 0x3f000000;
+		h->y_coords[2] = 0x3f800000;
+		memset((u8 *)args + sizeof(*h), 0x55, 36);
+	}
+	return 0;
+}
+
+static void isp_test_permodule_lsc_wire(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.gen = ISP_GEN_T8112, .fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct apple_isp_hw hw_h17 = {
+		.gen = ISP_GEN_T6040, .fw_abi = ISP_FW_ABI_H17,
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_test_lsc_wire w = {};
+
+	isp->cmd_virt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	test->priv = &w;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_lsc_info_stub);
+	kunit_activate_static_stub(test, isp_cmd_send_data, isp_test_lsc_grid_stub);
+
+	isp->hw = &hw_legacy;
+	w.h17 = false;
+	isp_ch_cache_permodule_lsc(isp, 0);
+	KUNIT_EXPECT_TRUE(test, isp->lsc.valid);
+	KUNIT_EXPECT_EQ(test, isp->lsc.bit_depth, 8);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data_size, 36);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data[0], 0x55);
+
+	isp->hw = &hw_h17;
+	w.h17 = true;
+	isp_ch_cache_permodule_lsc(isp, 0);
+	KUNIT_EXPECT_TRUE(test, isp->lsc.valid);
+	KUNIT_EXPECT_EQ(test, isp->lsc.bit_depth, 10);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data_size, 72);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data[0], 0x42);
+	KUNIT_EXPECT_EQ(test, w.info_calls, 2);
+	KUNIT_EXPECT_EQ(test, w.grid_calls, 2);
+}
+
 static void isp_test_failed_fw_stop_lights_off(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
@@ -1006,6 +1113,45 @@ static void isp_test_failed_fw_stop_lights_off(struct kunit *test)
 	apple_isp_stop_capture(isp);
 	KUNIT_EXPECT_EQ(test, trace.fw_stop_at, 0);
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 1);
+}
+
+static void isp_test_setfile_platform_select(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct apple_isp_hw hw_h17 = {
+		.fw_abi = ISP_FW_ABI_H17,
+	};
+	static const struct {
+		const struct apple_isp_hw *hw;
+		u32 version;
+		u32 platform;
+		enum isp_sensor_id expected;
+	} cases[] = {
+		{ &hw_legacy, 0x558, 0x0e, ISP_IMX558_1922_02 },
+		{ &hw_legacy, 0x558, 0x12, ISP_IMX558_1921_01 },
+		{ &hw_legacy, 0x558, 0x03, ISP_IMX558_1921_01 },
+		{ &hw_legacy, 0x558, 0x0f, ISP_IMX558_1921_01 },
+		{ &hw_h17,    0x558, 0x70, ISP_IMX558_1925_03 },
+		{ &hw_h17,    0x558, 0x00, ISP_IMX558_1925_03 },
+		{ &hw_h17,    0x958, 0x05, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0x17, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0xba, ISP_IMX958_2226_01 },
+		{ &hw_h17,    0x958, 0xb9, ISP_IMX958_2224_01 },
+		{ &hw_legacy, 0x364, 0x03, ISP_IMX364_8720_01 },
+		{ &hw_legacy, 0x248, 0x01, ISP_IMX248_1820_01 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		isp->hw = cases[i].hw;
+		isp->platform_id = cases[i].platform;
+		isp_get_format(isp, 0)->version = cases[i].version;
+		KUNIT_EXPECT_EQ(test, isp_ch_get_sensor_id(isp, 0), 0);
+		KUNIT_EXPECT_EQ(test, isp_get_format(isp, 0)->id,
+				cases[i].expected);
+	}
 }
 
 static struct kunit_case isp_cam_test_cases[] = {
@@ -1027,12 +1173,14 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_temporal_filter_off),
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_snf_radial),
+	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_set_fails_still_streams),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
 	KUNIT_CASE(isp_test_no_indicator_still_streams),
 	KUNIT_CASE(isp_test_indicator_on_precedes_stream),
 	KUNIT_CASE(isp_test_stream_failure_lights_off),
 	KUNIT_CASE(isp_test_failed_fw_stop_lights_off),
+	KUNIT_CASE(isp_test_permodule_lsc_wire),
 	{}
 };
 
