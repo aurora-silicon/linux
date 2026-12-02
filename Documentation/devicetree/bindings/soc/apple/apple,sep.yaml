@@ -78,12 +78,6 @@ properties:
       the sensor's SPI bus (a desktop without built-in Touch ID). The SEP
       runs without biometrics.
 
-  apple,sep-sleep-only:
-    type: boolean
-    description:
-      The board uses the SEP's firmware sleep interface only. The kernel
-      leaves the key store, entropy and biometric services inactive.
-
   status: true
 
 required:
