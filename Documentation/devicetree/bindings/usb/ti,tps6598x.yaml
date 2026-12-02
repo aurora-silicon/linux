@@ -62,6 +62,15 @@ properties:
       Tell the controller the system's power state (SSPS) around a
       firmware-driven suspend, S3 before it and S0 after.
 
+  apple,sleep-ssps-rules:
+    type: boolean
+    description:
+      Talk to the controller under the sleep's rules. A controller that does
+      not take S3 refuses the sleep. One that does not take S0 after it is
+      set up again (system power state and interrupt mask) by the driver's
+      controller setup recovery, and the failure is reported. A command found
+      done on a read made past its limit counts as done.
+
   firmware-name:
     description: |
       Should contain the name of the default patch binary
@@ -106,6 +115,7 @@ allOf:
     then:
       properties:
         apple,sleep-ssps: false
+        apple,sleep-ssps-rules: false
 
 additionalProperties: false
 
