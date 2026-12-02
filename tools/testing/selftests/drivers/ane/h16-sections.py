@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build the four host-built H16 LOAD sections for one H16G or H17 HWX.
+"""Build the four host-built H16 LOAD sections for one H15, H16G or H17 HWX.
 
 H16_LOAD (ABI 3) takes the original HWX plus four sections that the host
 builds from it: generic, operation, procedure and text properties. This
@@ -44,8 +44,9 @@ OPERATION_RECORD = 0x40c
 OPERATION_REFS_MAX = (OPERATION_RECORD - 0x0c) // 8
 RESOURCE_KERNEL = 1007
 FIRST_OUTPUT_ID = 4
-# Mach-O CPU subtype to the u32 that opens the task stream.
-PROLOGUE = {7: (1,), 9: (0, 1)}
+# Mach-O CPU subtype to the u32 that opens the task stream and fixed task header words.
+PROLOGUE = {6: (0, 1), 7: (1,), 9: (0, 1)}
+HEADER_WORDS = {6: 8, 7: 9, 9: 9}
 SECTION_NAMES = ("generic.bin", "operation.bin", "procedure.bin", "text-properties.bin")
 # Byte ranges of the H16 register image that task records may name.
 REGISTERS = ((0x0000, 0x005c), (0x4100, 0x41a4), (0x44d0, 0x44d4), (0x4500, 0x453c),
@@ -72,8 +73,8 @@ def cstr(b):
 def parse(hwx):
     """Surfaces in segment order, the text and kernel sections, the program descriptor."""
     if len(hwx) < 32 or u32(hwx, 0) != 0xbeefface or u32(hwx, 8) not in PROLOGUE:
-        raise HwxError("not an H16G or H17 HWX")
-    surfaces, text, kernel, scratch, descriptor, tensors = [], None, None, None, None, {}
+        raise HwxError("not an H15, H16G or H17 HWX")
+    surfaces, text, kernel, constants, scratch, descriptor, tensors = [], None, None, None, None, None, {}
     pos = 32
     for _ in range(u32(hwx, 16)):
         cmd, size = u32(hwx, pos), u32(hwx, pos + 4)
@@ -93,6 +94,8 @@ def parse(hwx):
                     surfaces.append({"vm": svm, "allocation": vmsize, "direction": prot})
                 elif segment == "__TEXT" and name == "__text":
                     text = (svm, ssize, soff)
+                elif segment == "__TEXT" and name == "__const":
+                    constants = svm
                 elif segment == "__KERN_0" and name == "__kern_0":
                     kernel = (svm, ssize, soff)
                 elif segment == "__DATA" and name == "__bss":
@@ -120,14 +123,14 @@ def parse(hwx):
         s["span"] = span
     if sum(s["direction"] == 2 for s in surfaces) != 1:
         raise HwxError("an H16 program has exactly one output")
-    return surfaces, text, kernel, scratch, descriptor
+    return surfaces, text, kernel, constants, scratch, descriptor
 
 
 def register_valid(word):
     return any(start <= word * 4 < end for start, end in REGISTERS)
 
 
-def walk(stream, prologue):
+def walk(stream, prologue, base_header=9):
     """Count the tasks and collect the BAR slots their records reference."""
     if len(stream) < 16 or len(stream) % 4 or u32(stream, 0) not in prologue or any(stream[4:16]):
         raise HwxError("task stream lacks the prologue of its target")
@@ -140,8 +143,10 @@ def walk(stream, prologue):
             pos += 16
             continue
         end = pos + 4 * words
-        header = 10 if (u32(stream, pos + 32) & 3) == 3 else 9
-        if words < header or end > len(stream):
+        if words < base_header or end > len(stream):
+            raise HwxError("task overruns the stream")
+        header = base_header + (1 if (u32(stream, pos + 4 * (base_header - 1)) & 3) == 3 else 0)
+        if words < header:
             raise HwxError("task overruns the stream")
         rec = pos + 4 * header
         while rec < end:
@@ -165,9 +170,10 @@ def walk(stream, prologue):
 
 def build(hwx):
     """Return the four sections, in H16_LOAD kind order, and the buffer IDs."""
-    surfaces, (text_vm, text_size, text_off), kernel, scratch, descriptor = parse(hwx)
+    surfaces, (text_vm, text_size, text_off), kernel, constants, scratch, descriptor = parse(hwx)
     stream = hwx[text_off:text_off + text_size]
-    tasks, slots = walk(stream, PROLOGUE[u32(hwx, 8)])
+    subtype = u32(hwx, 8)
+    tasks, slots = walk(stream, PROLOGUE[subtype], HEADER_WORDS[subtype])
 
     inputs = iter(range(FIRST_OUTPUT_ID + 1, 0x3d))
     for s in surfaces:
@@ -198,7 +204,7 @@ def build(hwx):
             refs.append((slot, hit[0]))
         elif scratch and base == scratch[0]:
             refs.append((slot, scratch_id))
-        elif kernel and base == kernel[0]:
+        elif (kernel and base == kernel[0]) or (not kernel and constants is not None and base == constants):
             refs.append((slot, RESOURCE_KERNEL))
         else:
             raise HwxError("BAR slot %d base %#x names no surface, scratch or kernel" %
