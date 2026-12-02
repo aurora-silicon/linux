@@ -186,6 +186,7 @@ struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp);
 void avd_ref_publish(struct avd_ctx *ctx, struct avd_decoded_buffer *buf,
 		     u64 timestamp);
 void avd_ref_forget(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
+void avd_ref_withdraw(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
 void avd_ref_withdraw_all(struct avd_ctx *ctx);
 u32 avd_ref_buf_gen(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
 bool avd_dst_reuse_waits(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf);
@@ -203,6 +204,12 @@ struct avd_coded_fmt_ops {
 	void (*stop)(struct avd_ctx *ctx);
 	/* CAPTURE stopped, queue_mutex held: drop an unfinished held picture. */
 	void (*cap_stop)(struct avd_ctx *ctx);
+	/*
+	 * FLUSH without OUTPUT, queue_mutex held: m2m is about to return the
+	 * held @dst. True when @dst holds no decoded picture; the codec has
+	 * dropped that picture and the buffer is returned as ERROR.
+	 */
+	bool (*flush_held)(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst);
 	/*
 	 * queue_mutex held: true when the codec orders the next picture's writes
 	 * to @dst after the frames in flight that still read it as a reference.

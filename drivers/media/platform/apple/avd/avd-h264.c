@@ -1317,6 +1317,33 @@ static void avd_h264_abort_picture(struct avd_ctx *ctx,
 	buf->bank = 0;
 }
 
+/*
+ * A held CAPTURE buffer never holds a decoded picture: a picture goes to the
+ * hardware only with its last slice, which clears HOLD, and frame-based mode
+ * rejects HOLD. Drop the picture of the buffer FLUSH returns, so its bank,
+ * slices and marker do not outlive it. The marker goes even when OUTPUT
+ * STREAMOFF already freed the banks, so a later done() of this buffer never
+ * takes a stale index for a bank it owns.
+ */
+static bool avd_h264_flush_held(struct avd_ctx *ctx,
+				struct vb2_v4l2_buffer *dst)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+	struct avd_bank *bank;
+
+	if (h264_ctx) {
+		bank = h264_ctx->b;
+		if (bank->busy && !bank->submitted && bank->dst == buf) {
+			avd_h264_discard_held(ctx, dst);
+			kvfree(ctx->job.segments);
+			ctx->job.segments = NULL;
+		}
+	}
+	buf->bank = 0;
+	return true;
+}
+
 static int avd_h264_run_frame(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
@@ -1746,6 +1773,7 @@ const struct avd_coded_fmt_ops avd_h264_fmt_ops = {
 	.start = avd_h264_start,
 	.stop = avd_h264_stop,
 	.cap_stop = avd_h264_cap_stop,
+	.flush_held = avd_h264_flush_held,
 	.done = avd_h264_done,
 	.run = avd_h264_run,
 	.submit = avd_h264_submit,

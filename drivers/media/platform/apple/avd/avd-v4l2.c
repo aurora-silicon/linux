@@ -933,6 +933,51 @@ static int avd_enum_capture_fmt(struct file *file, void *priv,
 	return 0;
 }
 
+/*
+ * FLUSH with no OUTPUT queued makes the generic helper return the held
+ * CAPTURE buffer as DONE. A codec whose held buffers hold no decoded picture
+ * drops that picture and returns the buffer as ERROR instead, so userspace
+ * never takes stale memory for the last frame. Every ioctl and request queue
+ * runs under vdev_lock, so no OUTPUT buffer can arrive meanwhile; device_run
+ * and retirement change held buffers and codec state only under queue_mutex.
+ */
+static int avd_decoder_cmd(struct file *file, void *priv,
+			   struct v4l2_decoder_cmd *dc)
+{
+	struct avd_ctx *ctx = file_to_ctx(file);
+	const struct avd_coded_fmt_desc *desc = ctx->coded_fmt_desc;
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	struct vb2_v4l2_buffer *cap_vb;
+	int ret;
+
+	if (!desc || !desc->ops->flush_held)
+		return v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
+
+	ret = v4l2_m2m_ioctl_stateless_try_decoder_cmd(file, priv, dc);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * m2m holds the CAPTURE buffer at the head of the queue, the one the
+	 * HOLD slice decoded into, not the last one queued.
+	 */
+	mutex_lock(&ctx->dev->queue_mutex);
+	cap_vb = v4l2_m2m_last_src_buf(m2m_ctx) ? NULL :
+		 v4l2_m2m_next_dst_buf(m2m_ctx);
+	if (cap_vb && cap_vb->is_held && desc->ops->flush_held(ctx, cap_vb)) {
+		/* No picture was decoded into it: no later frame may read it. */
+		avd_ref_withdraw(ctx, vb2_to_avd_decoded_buf(&cap_vb->vb2_buf));
+		cap_vb->is_held = false;
+		v4l2_m2m_dst_buf_remove_by_buf(m2m_ctx, cap_vb);
+		v4l2_m2m_buf_done(cap_vb, VB2_BUF_STATE_ERROR);
+	} else {
+		ret = v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
+	}
+	mutex_unlock(&ctx->dev->queue_mutex);
+
+	return ret;
+}
+
 const struct v4l2_ioctl_ops avd_ioctl_ops = {
 	.vidioc_querycap = avd_querycap,
 	.vidioc_enum_framesizes = avd_enum_framesizes,
@@ -960,7 +1005,7 @@ const struct v4l2_ioctl_ops avd_ioctl_ops = {
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 
-	.vidioc_decoder_cmd = v4l2_m2m_ioctl_stateless_decoder_cmd,
+	.vidioc_decoder_cmd = avd_decoder_cmd,
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_stateless_try_decoder_cmd,
 };
 

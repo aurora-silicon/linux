@@ -151,6 +151,14 @@ void avd_ref_forget(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
 	spin_unlock(&ctx->ref_lock);
 }
 
+/* @buf keeps its memory but holds no decoded picture any more. */
+void avd_ref_withdraw(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
+{
+	spin_lock(&ctx->ref_lock);
+	avd_ref_withdraw_locked(buf);
+	spin_unlock(&ctx->ref_lock);
+}
+
 void avd_ref_withdraw_all(struct avd_ctx *ctx)
 {
 	struct avd_decoded_buffer *buf, *tmp;
