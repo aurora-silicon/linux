@@ -523,6 +523,106 @@ static void ane_h16_test_init_surfaces(struct kunit *test, struct ane_h16_load_n
 	n->f.program = &n->p;
 }
 
+static const struct ane_fw_platform ane_h16_test_soc_h14 = {
+	.chip_family = DRM_ANE_CHIP_H14,
+};
+
+/*
+ * The request as the engine is about to get it: busy(true) runs after the
+ * pre-device sync, right before the EXECUTE. Snapshot the input tail there,
+ * then end the request (the program reads as not created) so this engine-less
+ * session never builds one; busy(false) undoes that.
+ */
+static struct {
+	struct ane_h16_program *p;
+	const u8 *tail;
+	u8 seen[128];
+	unsigned int submits;
+} ane_h16_test_submit;
+
+static void ane_h16_test_submit_busy(void *ctx, bool busy)
+{
+	struct ane_h16_program *p = ane_h16_test_submit.p;
+
+	if (busy) {
+		memcpy(ane_h16_test_submit.seen, ane_h16_test_submit.tail,
+		       sizeof(ane_h16_test_submit.seen));
+		ane_h16_test_submit.submits++;
+	}
+	p->created = !busy;
+}
+
+static u64 ane_h16_test_now(void *ctx)
+{
+	return ktime_get_ns();
+}
+
+static const struct ane_fw_transport_ops ane_h16_test_submit_transport = {
+	.now_ns = ane_h16_test_now,
+};
+
+static const struct ane_h16_session_ops ane_h16_test_submit_ops = {
+	.map = ane_h16_test_dummy_map,
+	.log = ane_h16_test_dummy_log,
+	.busy = ane_h16_test_submit_busy,
+};
+
+/*
+ * H14 sends each input at its declared size, past the span a copy fills, and
+ * an in-place input may be written through its last page. The in-place and
+ * fenced entry points zero that tail on their pre-device sync like the copy
+ * path, and the request carries the zeroed tail when it is submitted; H16
+ * sends the section and leaves the bytes alone.
+ */
+static void ane_h16_test_dirty_tail(struct ane_h16_load_node *n, void *in_cpu,
+				    const struct ane_fw_platform *soc)
+{
+	n->s.transport->soc = soc;
+	n->p.declared[0] = 3 * PAGE_SIZE;
+	n->p.declared[1] = 2 * PAGE_SIZE;
+	memset(in_cpu, 0xa5, 3 * PAGE_SIZE);
+}
+
+static void ane_h16_exec_pad_tail_test(struct kunit *test)
+{
+	static const struct ane_fw_platform *socs[] = {
+		&ane_h16_test_soc_h14, &ane_h16_test_soc,
+	};
+	size_t span = 3 * PAGE_SIZE - 128;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(socs); i++) {
+		struct ane_h16_load_node *n = ane_h16_load_node(test);
+		bool h14 = socs[i] == &ane_h16_test_soc_h14;
+		void *in_cpu, *out_cpu;
+		u8 *tail;
+
+		KUNIT_ASSERT_NOT_NULL(test, n);
+		ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+		tail = (u8 *)in_cpu + span;
+
+		n->s.ops = &ane_h16_test_submit_ops;
+		n->s.transport->ops = &ane_h16_test_submit_transport;
+		ane_h16_test_submit.p = &n->p;
+		ane_h16_test_submit.tail = tail;
+		ane_h16_test_submit.submits = 0;
+
+		ane_h16_test_dirty_tail(n, in_cpu, socs[i]);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_in_place(&n->a, &n->f, 2, false), -EINVAL);
+		KUNIT_EXPECT_EQ(test, ane_h16_test_submit.submits, 1U);
+		KUNIT_EXPECT_FALSE(test, memchr_inv(ane_h16_test_submit.seen, h14 ? 0 : 0xa5, 128));
+		KUNIT_EXPECT_FALSE(test, memchr_inv(in_cpu, 0xa5, span));
+
+		ane_h16_test_dirty_tail(n, in_cpu, socs[i]);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_run(&n->a, &n->p), -EINVAL);
+		KUNIT_EXPECT_EQ(test, ane_h16_test_submit.submits, 2U);
+		KUNIT_EXPECT_FALSE(test, memchr_inv(ane_h16_test_submit.seen, h14 ? 0 : 0xa5, 128));
+		KUNIT_EXPECT_FALSE(test, memchr_inv(in_cpu, 0xa5, span));
+		KUNIT_EXPECT_EQ(test, n->s.active, 0U);
+		KUNIT_EXPECT_TRUE(test, n->p.created);
+	}
+}
+
 static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 {
 	struct ane_h16_load_node *n = ane_h16_load_node(test);
@@ -1211,6 +1311,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_dmabuf_sgt_lifetime_test),
 	KUNIT_CASE(ane_h16_exec_sync_uapi_test),
 	KUNIT_CASE(ane_h16_exec_sync_fence_test),
+	KUNIT_CASE(ane_h16_exec_pad_tail_test),
 	KUNIT_CASE(ane_h16_exec_sync_parked_nonblock_test),
 	KUNIT_CASE(ane_h16_enter_wakes_unlocked_test),
 	KUNIT_CASE(ane_h16_in_fence_nonblock_test),

@@ -6,6 +6,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 
 #include "tps6598x.h"
@@ -281,6 +282,45 @@ static void cd321x_failed_identity_read_recovers_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->cd.update_status.partner_identity.id_header, 0x22U);
 }
 
+static const struct property_entry cd321x_test_status_update_props[] = {
+	PROPERTY_ENTRY_BOOL("apple,irq-status-update"),
+	{}
+};
+
+/*
+ * A port with apple,irq-status-update takes the status-update event in place
+ * of the power-status one. A PD charger plugged in after the probe raises only
+ * that event, which must read the new power status and the partner's
+ * identity for the update.
+ */
+static void cd321x_status_update_reads_power_status_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+	const u16 pd_sink = FIELD_PREP(TPS_POWER_STATUS_CONNECTION_MASK, 1) |
+			    FIELD_PREP(TPS_POWER_STATUS_SOURCESINK_MASK, 1) |
+			    FIELD_PREP(TPS_POWER_STATUS_TYPEC_CURRENT_MASK,
+				       TYPEC_PWR_MODE_PD);
+	int ret;
+
+	ret = device_create_managed_software_node(t->cd.tps.dev,
+						  cd321x_test_status_update_props, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	t->ctrl.pwr_status = pd_sink;
+	t->ctrl.identity.id_header = 0x22;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
+
+	/* An event in the port's mask: no setup check, no revalidation read. */
+	KUNIT_EXPECT_EQ(test, t->cd.pm.phase, CD321X_PM_RUNNING);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
+	/* The event's own reads, queued for the update */
+	KUNIT_EXPECT_EQ(test, t->cd.tps.pwr_status, pd_sink);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.pwr_status, pd_sink);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.partner_identity.id_header, 0x22U);
+}
+
 static void cd321x_failed_clear_recovers_test(struct kunit *test)
 {
 	struct cd321x_test *t = cd321x_test_port(test);
@@ -542,6 +582,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_failed_status_read_recovers_test),
 	KUNIT_CASE(cd321x_failed_read_after_giving_up_test),
 	KUNIT_CASE(cd321x_failed_identity_read_recovers_test),
+	KUNIT_CASE(cd321x_status_update_reads_power_status_test),
 	KUNIT_CASE(cd321x_failed_clear_recovers_test),
 	KUNIT_CASE(cd321x_event_reads_failing_for_long_test),
 	KUNIT_CASE(cd321x_clear_writes_failing_for_long_test),
