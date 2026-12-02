@@ -292,17 +292,6 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     }
 }
 
-/// Suspends backends that stop their coprocessor before platform power suppliers suspend.
-unsafe extern "C" fn sleep_suspend(dev: *mut bindings::device) -> core::ffi::c_int {
-    // SAFETY: Called by the PM core.
-    let data = unsafe { sleep_data(dev) };
-    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
-    if let Some(backend) = data.m3.as_ref() {
-        return kernel::error::from_result(|| backend.sleep_suspend().map(|_| 0));
-    }
-    0
-}
-
 extern "C" {
     fn asahi_sleep_pd_init(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_sleep_pd_suspend_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
@@ -374,7 +363,6 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
-    suspend: Some(sleep_suspend),
     suspend_noirq: Some(sleep_suspend_noirq_driver),
     resume_noirq: Some(sleep_resume_noirq),
     // SAFETY: All-zero is the absence of every other callback.

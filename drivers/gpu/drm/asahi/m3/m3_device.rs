@@ -25,7 +25,6 @@ use crate::m3::m3_soc::Soc;
 const ASC_CPU_CONTROL: usize = 0x44;
 const ASC_CPU_STATUS: usize = 0x48;
 const ASC_CPU_RUN: u32 = 1 << 4;
-const ASC_CPU_STATUS_DOWN: u32 = (1 << 1) | (1 << 5);
 
 pub(crate) struct Device {
     dev: ARef<platform::Device>,
@@ -334,23 +333,6 @@ impl Device {
         let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
         let asc = asc_guard.as_view();
         Ok((asc.read32(ASC_CPU_CONTROL), asc.read32(ASC_CPU_STATUS)))
-    }
-
-    pub(crate) fn wait_asc_idle(&self) -> Result<u32> {
-        let start = Instant::<Monotonic>::now();
-        loop {
-            let status = {
-                let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
-                asc_guard.as_view().read32(ASC_CPU_STATUS)
-            };
-            if status & ASC_CPU_STATUS_DOWN == ASC_CPU_STATUS_DOWN {
-                return Ok(status);
-            }
-            if start.elapsed() >= Delta::from_millis(5) {
-                return Ok(status);
-            }
-            fsleep(Delta::from_micros(50));
-        }
     }
 
     pub(crate) fn require_stopped(&self, pdev: &platform::Device<Core<'_>>) -> Result {

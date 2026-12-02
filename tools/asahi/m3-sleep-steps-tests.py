@@ -1,47 +1,42 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Host tests for the M3 deep-sleep stop: aborted stops stay held until a real firmware wake."""
+"""Host tests for the M3 commit-time deep-sleep state machine."""
 import argparse
 from pathlib import Path
 import subprocess
 
-# Negative controls: each reintroduces a bug in aborted-suspend tracking or recovery.
+# Negative controls: each reintroduces a bug in commit-time abort/hold/restart decisions.
 MUTATIONS = {
-    # Reopen submission when a stop failed before PS_GFX lowered (original #3504 bug).
-    'reopen-on-partial-stop': (
-        'let any = steps & (MAILBOX_OFF | ASC_STOPPED | PMP_RELEASED | PS_LOWERED) != 0;',
-        'let any = steps & PS_LOWERED != 0;',
+    # Hold stopped even when deep sleep aborted before the commit stop ran.
+    'hold-on-pre-commit-abort': (
+        '    if held || stopped {',
+        '    if held || stopped || commit_armed {',
     ),
-    # Record the ASC stop only once the PMP release has also succeeded.
-    'late-asc-mark': (
-        '    if steps.get() & ASC_STOPPED == 0 {\n'
-        '        ops.stop_asc()?;\n'
-        '        steps.mark(ASC_STOPPED);\n'
-        '    }\n'
-        '    if steps.get() & PMP_RELEASED == 0 {\n'
-        '        ops.release_pmp()?;\n'
-        '        steps.mark(PMP_RELEASED);\n'
-        '    }',
-        '    if steps.get() & ASC_STOPPED == 0 {\n'
-        '        ops.stop_asc()?;\n'
-        '    }\n'
-        '    if steps.get() & PMP_RELEASED == 0 {\n'
-        '        ops.release_pmp()?;\n'
-        '        steps.mark(ASC_STOPPED);\n'
-        '        steps.mark(PMP_RELEASED);\n'
-        '    }',
+    # Reopen submission when a sleep aborted after the commit stop ran (!real_wake).
+    'reopen-on-post-commit-abort': (
+        '    if held || stopped {',
+        '    if held {',
     ),
     # Try to warm-restart firmware on an aborted suspend (!real_wake) instead of holding.
     'restart-on-aborted-wake': (
-        '    if !real_wake {\n'
-        '        return Plan::Hold { raise_ps: ps_lowered };\n'
+        '    if real_wake {\n'
+        '        return CompleteAction::Restart;\n'
         '    }',
-        '    let _ = real_wake;',
+        '    if real_wake || stopped {\n'
+        '        return CompleteAction::Restart;\n'
+        '    }',
     ),
-    # Forget to re-raise PS_GFX when holding after a later device aborted post-lower_ps.
+    # Forget to re-raise PS_GFX when holding after lowering it for a held deep sleep.
     'skip-hold-raise-ps': (
-        '        return Plan::Hold { raise_ps: ps_lowered };',
-        '        return Plan::Hold { raise_ps: false };',
+        '            raise_ps: stopped || domain_lowered,',
+        '            raise_ps: stopped,',
+    ),
+    # Lower PS_GFX during an s2idle while already held instead of KeepHeld.
+    'lower-domain-on-s2idle-while-held': (
+        '    } else if deep {\n'
+        '        PrepareAction::LowerHeldDomain',
+        '    } else if deep || held {\n'
+        '        PrepareAction::LowerHeldDomain',
     ),
 }
 

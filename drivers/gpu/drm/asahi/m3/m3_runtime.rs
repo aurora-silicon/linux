@@ -1611,53 +1611,12 @@ impl Runtime {
         self.inner.transport.as_raw()
     }
 
-    /// Idles RTKit (on a fresh stop) and runs any remaining tracked firmware stop steps. Each
-    /// completed step is recorded in `steps`, so an abort or error leaves `.complete()` and the
-    /// next deep sleep the exact state of what already ran.
-    pub(crate) fn sleep_suspend(&mut self, steps: &crate::m3::m3_sleep_steps::Steps) -> Result {
-        let inner: &mut Inner = &mut *self.inner;
-        let started = Instant::<Monotonic>::now();
-        if steps.get() == 0 {
-            let _ = inner.config.performance_request(inner.device.soc().chip_id, false);
-            let idle_start = Instant::<Monotonic>::now();
-            let idle_res = Pin::new(&mut inner.transport).idle();
-            let idle_us = idle_start.elapsed().as_micros_ceil();
-            if let Err(error) = idle_res {
-                dev_warn!(
-                    inner.drm.as_ref(),
-                    "M3 GPU: RTKit idle failed ({:?}) after {} us; stopping ASC directly\n",
-                    error,
-                    idle_us
-                );
-            } else {
-                let status = inner.device.wait_asc_idle().unwrap_or(0);
-                dev_info!(
-                    inner.drm.as_ref(),
-                    "M3 GPU: RTKit idle acknowledged in {} us (status={:#x})\n",
-                    idle_us,
-                    status
-                );
-            }
-        }
-        crate::m3::m3_sleep_steps::stop(&mut SleepStop(inner), steps).inspect_err(|e| {
-            dev_err!(
-                inner.drm.as_ref(),
-                "M3 GPU: sleep stop failed ({:?}) after steps {:#x}\n",
-                e,
-                steps.get()
-            );
-        })?;
-        dev_info!(
-            inner.drm.as_ref(),
-            "M3 GPU: stopped and released PMP GPU device 5 in {} us\n",
-            started.elapsed().as_micros_ceil()
-        );
-        Ok(())
+    pub(crate) fn sleep_drop_perf(&mut self) {
+        let chip = self.inner.device.soc().chip_id;
+        let _ = self.inner.config.performance_request(chip, false);
     }
 
-    /// Brings firmware back after a stop. A stop that failed after detaching the mailbox
-    /// leaves RTKit's RX path down whether or not the ASC stopped, and the warm restart
-    /// re-attaches it.
+    /// Brings firmware back after a commit-time deep-sleep stop.
     pub(crate) fn sleep_warm_restart(&mut self) -> Result {
         let inner: &mut Inner = &mut *self.inner;
         inner.device.restore_sgx_setup().inspect_err(|e| {
@@ -1916,27 +1875,4 @@ fn adopt_uat(drm: &driver::AsahiDrmDevice, soc: &'static crate::m3::m3_soc::Soc,
     // reserved System RAM mapped cacheable.
     window.clean_tables();
     Ok((uat, window))
-}
-
-/// The suspend-time firmware stop on a live runtime.
-struct SleepStop<'a>(&'a mut Inner);
-
-impl crate::m3::m3_sleep_steps::StopOps for SleepStop<'_> {
-    type Error = Error;
-
-    fn mailbox_off(&mut self) {
-        // SAFETY: `transport` is live; detaches RX and drains its workqueue before stopping ASC.
-        unsafe { kernel::bindings::apple_rtkit_mailbox_off(self.0.transport.as_raw()) };
-    }
-
-    fn stop_asc(&mut self) -> Result {
-        self.0.device.stop_asc()
-    }
-
-    fn release_pmp(&mut self) -> Result {
-        // SAFETY: PMP is still live during `.suspend()` because probe linked PMP as supplier.
-        kernel::error::to_result(unsafe {
-            kernel::bindings::apple_pmp_set_device_power(0x0f, 5, 0)
-        })
-    }
 }

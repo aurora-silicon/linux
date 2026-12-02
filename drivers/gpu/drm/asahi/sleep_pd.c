@@ -19,7 +19,6 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pm_domain.h>
-#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
 
@@ -128,17 +127,4 @@ int asahi_sleep_pd_resume_noirq(struct device *dev)
 	dev_pm_genpd_remove_notifier(dev);
 	hold->active = false;
 	return 0;
-}
-
-int asahi_sleep_pd_domain_set(struct device *dev, bool on)
-{
-	struct device_node *np;
-	int ret;
-
-	np = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (!np)
-		return -ENODEV;
-	ret = apple_sleep_domain_set(np, on);
-	of_node_put(np);
-	return ret;
 }

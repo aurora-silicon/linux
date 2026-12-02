@@ -108,10 +108,11 @@ ASAHI_TESTS = {
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
         + mutations('--mutate', (
-            'reopen-on-partial-stop',
-            'late-asc-mark',
+            'hold-on-pre-commit-abort',
+            'reopen-on-post-commit-abort',
             'restart-on-aborted-wake',
             'skip-hold-raise-ps',
+            'lower-domain-on-s2idle-while-held',
         ), out()),
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
