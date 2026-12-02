@@ -273,6 +273,11 @@ static inline u32 ane_hx_record_addr(u32 h, u32 i)
  * exact scratch). The row, plane, depth and group strides follow the base;
  * a zero height, channel, depth or group count is one only with a zero
  * stride (ane_hx_dma_count()).
+ *
+ * With the MAC output transpose (common 0x3c bit 28) the destination swaps
+ * width and channels: channels are the contiguous run and the plane stride
+ * steps over width (an H17 matmul writes M rows of N fp16 channels with a
+ * 2N-byte plane stride). Only interleave 1 is known in that form.
  */
 static inline int ane_hx_dma_tile(const u32 *img, u32 base, u64 *extent)
 {
@@ -281,12 +286,20 @@ static inline int ane_hx_dma_tile(const u32 *img, u32 base, u64 *extent)
 	u32 stride = base + 8, format = dst ? 0x5138 : base == 0x4d10 ? 0x4d68 : 0x4d6c;
 	u32 dim = dst ? 0x14 : 0x4, f = img[ane_hx_dma_index(format)], step;
 	u64 k = max(1U, (f >> 24) & 0xf), n, sum, term;
+	u32 run = dim, across = dim + 8;
 	unsigned int i;
 
-	sum = (u64)max(1U, img[ane_hx_dma_index(dim)]) * bytes[(f >> 12) & 3] * k;
+	if (dst && (img[ane_hx_dma_index(0x3c)] & BIT(28))) {
+		if (k != 1)
+			return -ENOEXEC;
+		swap(run, across);
+	}
+	sum = (u64)max(1U, img[ane_hx_dma_index(run)]) * bytes[(f >> 12) & 3] * k;
 	for (i = 1; i < 5; i++) {
 		step = img[ane_hx_dma_index(stride + 4 * (i - 1))];
-		if (ane_hx_dma_count(img[ane_hx_dma_index(i < 4 ? dim + 4 * i : 0x24)], step, &n))
+		if (ane_hx_dma_count(img[ane_hx_dma_index(i == 2 ? across :
+							   i < 4 ? dim + 4 * i : 0x24)],
+				     step, &n))
 			return -ENOEXEC;
 		if (i == 2)
 			n = DIV_ROUND_UP(n, k);
