@@ -68,13 +68,26 @@ struct ff_effect { int id; struct { struct { u16 hid_usage, intensity; } haptic;
 struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_down, haptic_deep_down, haptic_suspended;
     int haptic_lock;
     struct { bool read; u8 len, body[63]; } fw_click[2];
-    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work;
+    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work, haptic_mode_work;
     struct effect_job *haptic_effects; struct hid_device *hdev;
     struct delayed_work work; bool work_held; };
 typedef int pm_message_t;
+enum magicmouse_click_level {
+    MAGICMOUSE_CLICK_LIGHT = 0,
+    MAGICMOUSE_CLICK_MEDIUM = 1,
+    MAGICMOUSE_CLICK_FIRM = 2,
+};
+#define MAGICMOUSE_PRESS_THRESHOLD_DEFAULT 100
+#define MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT 40
+#define MAGICMOUSE_DEEP_THRESHOLD_DEFAULT 200
+#define MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT 150
 static bool haptic_press;
+static __attribute__((unused)) enum magicmouse_click_level haptic_click_level = MAGICMOUSE_CLICK_MEDIUM;
 static unsigned haptic_press_threshold=100, haptic_release_threshold=40;
 static unsigned haptic_deep_threshold=200, haptic_deep_release_threshold=150;
+static u16 magicmouse_haptic_threshold(unsigned configured, unsigned def, enum magicmouse_click_level level) {
+    (void)def; (void)level; return configured;
+}
 static void cancel_work_sync(struct work_struct *w) { w->cancels++; }
 static bool queue_work(void *q, struct work_struct *w) { (void)q; w->queued++; return true; }
 static void flush_workqueue(void *q) { (void)q; }
@@ -205,6 +218,12 @@ int main(void) {
     effects[0].effect_type=HID_HP_WAVEFORMPRESS; hap.mode=HID_HAPTIC_MODE_HOST;
     assert(!apple_taptic_erase(&input,0) && !effects[0].effect_type && !switches);
     assert(!dockchannel_hid_resume(&d) && !m.haptic_suspended);
+    /* Erasing the last FF effect while awake must keep HOST mode if haptic_press is on. */
+    haptic_press = true; hap.mode = HID_HAPTIC_MODE_HOST; switches = 0;
+    effects[0].effect_type = HID_HP_WAVEFORMPRESS;
+    assert(!apple_taptic_erase(&input, 0) && !effects[0].effect_type);
+    assert(hap.mode == HID_HAPTIC_MODE_HOST && !switches);
+    haptic_press = false;
     /* Default device mode adds no I/O; loaded FF effects still request host. */
     haptic_press=false; hap.mode=HID_HAPTIC_MODE_DEVICE; switches=0;
     assert(!dockchannel_hid_suspend(&d) && !dockchannel_hid_resume(&d) && !switches);
