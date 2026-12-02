@@ -41,6 +41,9 @@ int sep_pm_commit_finish(void *dev);
 int sep_pm_power_on(void *dev);
 void sep_pm_power_release(void *dev);
 int sep_pm_dart_gate(void *dev);
+int sep_pm_dart_ungate(void *dev);
+int sep_pm_dart_island_save(void *dev);
+int sep_pm_dart_island_restore(void *dev);
 void sep_pm_inbox_on(void *mbox);
 extern const struct dev_pm_ops sep_pm_ops;
 

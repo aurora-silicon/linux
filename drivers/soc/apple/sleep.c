@@ -1995,7 +1995,7 @@ static int apple_sleep_enclave_stop(struct apple_sleep *s)
 		return 0;
 	ret = apple_sleep_enclave.stop(apple_sleep_enclave.data);
 	if (ret)
-		dev_err(s->dev, "refused before SEP SLEEP was sent: %d\n", ret);
+		dev_err(s->dev, "refused at SEP sleep step: %d\n", ret);
 
 	return ret;
 }

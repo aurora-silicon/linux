@@ -55,6 +55,9 @@ extern "C" {
     fn sep_pm_power_on(dev: *mut c_void) -> c_int;
     fn sep_pm_power_release(dev: *mut c_void);
     fn sep_pm_dart_gate(dev: *mut c_void) -> c_int;
+    fn sep_pm_dart_ungate(dev: *mut c_void) -> c_int;
+    fn sep_pm_dart_island_save(dev: *mut c_void) -> c_int;
+    fn sep_pm_dart_island_restore(dev: *mut c_void) -> c_int;
     fn sep_pm_inbox_on(mbox: *mut c_void);
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
 }
@@ -98,6 +101,25 @@ impl SleepGate {
 
 /// `SEP_PM_GATE_ACTUAL` in `pm_shim.c`.
 const COMMIT_GATE_ACTUAL: u32 = 1 << 0;
+/// `SEP_PM_ANSWER_RESULT` in `pm_shim.c`.
+const COMMIT_ANSWER_RESULT: u32 = 1 << 1;
+/// `SEP_PM_SOFT_FAIL` in `pm_shim.c`.
+const COMMIT_SOFT_FAIL: u32 = 1 << 2;
+/// `SEP_PM_PS_NONPOSTED` in `pm_shim.c`.
+const COMMIT_PS_NONPOSTED: u32 = 1 << 3;
+
+/// Outcome of a staged sleep request at device resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitFinish {
+    /// No request was staged for this suspend.
+    Unstaged,
+    /// Staged, but SLEEP was never sent (or the enclave refused it and stayed awake).
+    Unsent,
+    /// SLEEP was sent and the enclave gated its domain.
+    Sent,
+    /// SLEEP was sent, then timed out or did not gate (`SEP_PM_SOFT_FAIL`); enclave is lost.
+    Failed,
+}
 
 /// Stages `request` for the irreversible commit, with RX held until physical wake.
 /// Unsupported providers/transports refuse here; device suspend never sends SLEEP.
@@ -110,7 +132,19 @@ pub(crate) fn leave_for_commit(
     mask: u64,
     sleep: &crate::profile::SleepProfile,
 ) -> Result<()> {
-    let flags = if sleep.gate_actual { COMMIT_GATE_ACTUAL } else { 0 };
+    let mut flags = 0;
+    if sleep.gate_actual {
+        flags |= COMMIT_GATE_ACTUAL;
+    }
+    if sleep.answer_result {
+        flags |= COMMIT_ANSWER_RESULT;
+    }
+    if sleep.commit_soft_fail {
+        flags |= COMMIT_SOFT_FAIL;
+    }
+    if sleep.ps_nonposted {
+        flags |= COMMIT_PS_NONPOSTED;
+    }
     // SAFETY: `dev` is the bound SEP device and `mbox` its mailbox, which outlives the sleep:
     // `commit_finish` takes the request back at the resume.
     let rc = unsafe {
@@ -133,14 +167,18 @@ pub(crate) fn leave_for_commit(
 }
 
 /// Finishes a staged request. A sent request requires a real firmware return;
-/// the C boundary terminates an impossible sent-without-sleep unwind. `None` if unstaged.
-pub(crate) fn commit_finish(dev: &kernel::device::Device) -> Option<bool> {
+/// the C boundary terminates an impossible sent-without-sleep unwind.
+pub(crate) fn commit_finish(dev: &kernel::device::Device) -> CommitFinish {
     // SAFETY: `dev` is the bound SEP device.
     let rc = unsafe { sep_pm_commit_finish(dev.as_raw().cast()) };
-    if rc < 0 {
-        None
+    if rc == ENOENT.to_errno() {
+        CommitFinish::Unstaged
+    } else if rc < 0 {
+        CommitFinish::Failed
+    } else if rc == 0 {
+        CommitFinish::Unsent
     } else {
-        Some(rc > 0)
+        CommitFinish::Sent
     }
 }
 
@@ -218,6 +256,37 @@ pub(crate) fn dart_gate(dev: &kernel::device::Device) -> Result<()> {
     Ok(())
 }
 
+/// Allows DART commands again without resetting the DART, after an unsent abort.
+pub(crate) fn dart_ungate(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is the bound SEP device.
+    let rc = unsafe { sep_pm_dart_ungate(dev.as_raw().cast()) };
+    if rc != 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
+/// Saves the enclave's DART before the request, where it goes down with the enclave's island.
+pub(crate) fn dart_island_save(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is the bound SEP device.
+    let rc = unsafe { sep_pm_dart_island_save(dev.as_raw().cast()) };
+    if rc != 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
+/// Allows the DART's commands again, then resets it and puts back what
+/// [`dart_island_save`] saved.
+pub(crate) fn dart_island_restore(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is the bound SEP device.
+    let rc = unsafe { sep_pm_dart_island_restore(dev.as_raw().cast()) };
+    if rc != 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
 /// Attaches every power domain of a multi-domain SEP node and keeps them on
 /// across system sleep; see `pm_shim.c`. Must run before the enclave is first
 /// spoken to.
@@ -279,6 +348,10 @@ unsafe extern "C" fn pm_event(entering: bool) {
     // `unregister` only after `sep_pm_unregister` has waited out any running
     // notifier call, so it is live for this borrow.
     let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
+    // Before the holds go: requests held for the sleep go to an enclave that is back.
+    if !entering && sep.sleep_exit_after_thaw() {
+        SepData::queue_stac_online(sep.into());
+    }
     sleep_event(&*sep, entering);
 }
 

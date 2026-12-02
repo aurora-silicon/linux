@@ -169,6 +169,24 @@ pub(crate) struct SleepProfile {
     /// its minimum state raised, and the enclave is asked through its boot endpoint (TZ0,
     /// then op 8, answered by 0x6c). Otherwise a doorbell wakes it.
     pub(crate) seprom_resume: bool,
+    /// The answer's result says whether the enclave took the request: any but 0 refuses the
+    /// sleep at once, with the enclave still awake. Otherwise any answer is taken.
+    pub(crate) answer_result: bool,
+    /// The enclave's DART goes down with the enclave's own power island: saved before the
+    /// request, its commands gated from then on, and before the enclave
+    /// resumes, reset and its translations put back as a DART that lost its power. Otherwise
+    /// the DART's apple,sleep-restore list does it.
+    pub(crate) dart_island: bool,
+    /// The enclave comes back once the tasks run again (`PM_POST_SUSPEND`),
+    /// so that a SEPROM that doesn't answer holds up only the enclave's users, not the resume;
+    /// otherwise in the device's resume.
+    pub(crate) wake_after_thaw: bool,
+    /// On the commit-staged path, a post-send timeout or no-gate refuses the sleep and marks the
+    /// enclave lost (`EAGAIN`) instead of panicking.
+    pub(crate) commit_soft_fail: bool,
+    /// The commit reads the power-state word through a non-posted mapping where the PMGR's
+    /// bus asks for one; otherwise through a posted one.
+    pub(crate) ps_nonposted: bool,
 }
 
 /// Every SoC but T6000.
@@ -176,15 +194,27 @@ const SLEEP_DEFAULT: SleepProfile = SleepProfile {
     answer_ms: crate::proto::SLEEP_TIMEOUT_MS,
     gate_actual: false,
     seprom_resume: false,
+    answer_result: false,
+    dart_island: false,
+    wake_after_thaw: false,
+    commit_soft_fail: false,
+    ps_nonposted: false,
 };
 
-/// What macOS does on T6000 (AppleSEPManager, AppleSEPBooter, AppleT6000PMGR): it waits 15 s
-/// for the answer and matches it by its tag, polls the actual state to 0 after it, and resumes
-/// sepOS through the SEPROM after the wake.
+/// T6000 deep sleep: the request is staged at device suspend and sent in `.enter` at the
+/// commit boundary, after every returnable refusal, because a T6000 enclave that gated its
+/// own island will not power back on without a SoC power cut (`ps_sep` stays at actual 0).
+/// Waits 15 s for the answer and matches it by its tag, polls actual state to 0 after it,
+/// and resumes sepOS through the SEPROM after the wake.
 const SLEEP_T6000: SleepProfile = SleepProfile {
     answer_ms: 15000,
     gate_actual: true,
     seprom_resume: true,
+    answer_result: true,
+    dart_island: true,
+    wake_after_thaw: true,
+    commit_soft_fail: true,
+    ps_nonposted: true,
 };
 
 pub(crate) struct PlatformProfile {

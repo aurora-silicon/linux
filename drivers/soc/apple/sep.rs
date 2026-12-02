@@ -744,6 +744,8 @@ struct SepData {
     sleep_rx_held: Atomic<bool>,
     /// Told at device suspend (no sleep core commit, T6041) rather than staged for the commit.
     sleep_at_suspend: Atomic<bool>,
+    /// A commit-staged real wake deferred to `PM_POST_SUSPEND` (`wake_after_thaw`).
+    sleep_wake_pending: Atomic<bool>,
     /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
     /// reboot, as a commit over a running enclave resets the SoC.
     sleep_unanswered: Atomic<bool>,
@@ -1322,6 +1324,7 @@ impl SepData {
                 sleep_gate: Atomic::new(pm::SleepGate::Open as u32),
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
+                sleep_wake_pending: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
                 resume_state: Atomic::new(Self::RESUME_IDLE),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
@@ -1656,6 +1659,11 @@ impl SepData {
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
         }
+        // A dark wake's next round comes before the tasks run again: wake the enclave from the
+        // previous real sleep before staging the next one.
+        if self.profile.sleep.wake_after_thaw && self.sleep_wake_pending.xchg(false, Relaxed) {
+            self.sleep_wake_committed();
+        }
         match self.sleep_gate() {
             // A failed earlier wake is not repaired by another precommit attempt.
             pm::SleepGate::Lost => return Err(EIO),
@@ -1695,12 +1703,36 @@ impl SepData {
             return Err(EBUSY);
         }
 
+        if self.profile.sleep.dart_island {
+            if let Err(e) = pm::dart_island_save(&self.dev) {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sleep refused: its DART could not be saved ({:?})\n",
+                    e
+                );
+                self.set_sleep_gate(pm::SleepGate::Open);
+                return Err(e);
+            }
+            if let Err(e) = pm::dart_gate(&self.dev) {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sleep refused: its DART could not be gated ({:?})\n",
+                    e
+                );
+                self.set_sleep_gate(pm::SleepGate::Open);
+                return Err(e);
+            }
+        }
+
         if let Err(e) = self.sleep_leave_for_commit() {
             dev_err_ratelimited!(
                 self.dev,
                 "sleep refused: irreversible request could not be staged ({:?})\n",
                 e
             );
+            if self.profile.sleep.dart_island {
+                let _ = pm::dart_ungate(&self.dev);
+            }
             self.set_sleep_gate(pm::SleepGate::Open);
             return Err(e);
         }
@@ -1955,11 +1987,27 @@ impl SepData {
         if self.sleep_at_suspend.load(Relaxed) {
             return self.sleep_exit_at_suspend();
         }
-        // Staged only: an unsent refusal releases RX without a restart.
+        // Staged only: an unsent refusal releases RX and ungates an island DART without a restart.
         match pm::commit_finish(&self.dev) {
-            Some(true) => self.set_sleep_gate(pm::SleepGate::Told),
-            Some(false) => self.sleep_release_rx(),
-            None => {}
+            pm::CommitFinish::Sent => self.set_sleep_gate(pm::SleepGate::Told),
+            pm::CommitFinish::Unsent => {
+                self.sleep_release_rx();
+                if self.profile.sleep.dart_island {
+                    if let Err(e) = pm::dart_ungate(&self.dev) {
+                        dev_err_ratelimited!(self.dev, "could not ungate the DART ({:?})\n", e);
+                    }
+                }
+            }
+            pm::CommitFinish::Failed => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "the enclave sleep request did not finish; it stays unused until a reboot\n"
+                );
+                self.sleep_hold_rx();
+                self.set_sleep_gate(pm::SleepGate::Lost);
+                return false;
+            }
+            pm::CommitFinish::Unstaged => {}
         }
         let gate = self.sleep_gate();
         if gate == pm::SleepGate::Draining {
@@ -1980,8 +2028,16 @@ impl SepData {
             self.set_sleep_gate(pm::SleepGate::Lost);
             return false;
         }
-        let answered = self.sleep_wake();
-        match answered {
+        if self.profile.sleep.wake_after_thaw {
+            self.sleep_wake_pending.store(true, Relaxed);
+            return false;
+        }
+        self.sleep_wake_committed()
+    }
+
+    /// Wakes an enclave after a real sleep whose request was sent at the commit.
+    fn sleep_wake_committed(&self) -> bool {
+        match self.sleep_wake() {
             Ok(()) => {
                 self.set_sleep_gate(pm::SleepGate::Open);
                 // One line per sleep it was told of: nothing else says it came back.
@@ -1999,6 +2055,16 @@ impl SepData {
                 false
             }
         }
+    }
+
+    /// The wake of an enclave deferred to `PM_POST_SUSPEND` once the tasks run again,
+    /// where the profile says so (T6000). Returns whether the enclave came back from a
+    /// sleep it was told of.
+    pub(crate) fn sleep_exit_after_thaw(&self) -> bool {
+        if !self.profile.sleep.wake_after_thaw {
+            return false;
+        }
+        self.sleep_wake_pending.xchg(false, Relaxed) && self.sleep_wake_committed()
     }
 
     /// Starts the enclave after a real sleep, as the SoC's [`profile::SleepProfile`] says.
@@ -2024,10 +2090,20 @@ impl SepData {
     /// sepOS from RAM: TZ0, and once the ROM reports its status, op 8 in place of the IMG4,
     /// answered by 0x6c. On failure the enclave is left as asleep and its DART gated.
     fn sleep_resume(&self) -> Result<()> {
+        self.sleep_power_on()?;
+        self.sleep_resume_powered()
+    }
+
+    /// The domain on, as macOS's wake does. On failure nothing else was touched.
+    fn sleep_power_on(&self) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
-        pm::power_on(&self.dev)?;
+        pm::power_on(&self.dev)
+    }
+
+    /// The rest of the resume, with the domain on; its minimum state is dropped after.
+    fn sleep_resume_powered(&self) -> Result<()> {
         let ret = self.sleep_resume_handshake();
         self.resume_state.store(Self::RESUME_IDLE, Relaxed);
         if ret.is_err() {
@@ -2043,8 +2119,20 @@ impl SepData {
         ret
     }
 
+    /// The enclave's DART back before the enclave runs again. Where it lost its island, the wake
+    /// ends on an error.
+    fn sleep_dart_back(&self) -> Result<()> {
+        if !self.profile.sleep.dart_island {
+            pm::dart_restore(&self.dev);
+            return Ok(());
+        }
+        pm::dart_island_restore(&self.dev).inspect_err(|e| {
+            dev_err_ratelimited!(self.dev, "could not restore the DART ({:?})\n", e);
+        })
+    }
+
     fn sleep_resume_handshake(&self) -> Result<()> {
-        pm::dart_restore(&self.dev);
+        self.sleep_dart_back()?;
         self.resume_state.store(Self::RESUME_TZ0, Relaxed);
         // As macOS starts the enclave: the inbox, the outbox, then the receive interrupt.
         match self.mbox.lock().as_ref() {
