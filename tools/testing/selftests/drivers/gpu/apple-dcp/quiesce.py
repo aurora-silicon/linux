@@ -90,6 +90,8 @@ static bool dcp_typec_tunnel_held(struct apple_dcp *d) { (void)d;return false; }
 #define DCP_FIRMWARE_V_26_6_DESKTOP 100
 static void __attribute__((unused)) dcp_typec_route_phy_off(struct apple_dcp_typec_route *r)
 { (void)r; /* never powered: the real one returns at once */ }
+static int __attribute__((unused)) dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r) { deactivate_calls++;r->selected=false;return 0; }
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *p) { (void)p; }
 static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }
@@ -150,7 +152,7 @@ static void gpiod_set_value_cansleep(void *p,int v) { (void)p;assert(v==1);gpio_
 enum atcphy_mode { APPLE_ATCPHY_MODE_OFF, APPLE_ATCPHY_MODE_USB2,
  APPLE_ATCPHY_MODE_USB3, APPLE_ATCPHY_MODE_USB3_DP, APPLE_ATCPHY_MODE_DP,
  APPLE_ATCPHY_MODE_TBT, APPLE_ATCPHY_MODE_USB4 };
-enum atcphy_pipehandler_state { ATCPHY_PIPEHANDLER_STATE_DUMMY, ATCPHY_PIPEHANDLER_STATE_USB3 };
+enum atcphy_pipehandler_state { ATCPHY_PIPEHANDLER_STATE_DUMMY, ATCPHY_PIPEHANDLER_STATE_USB3, ATCPHY_PIPEHANDLER_STATE_USB4 };
 GENERATION_ENUM
 struct atcphy_hw { GENERATION_FIELD bool has_usb4,has_t8140_dp,dp_t8122; u32 usb2phy_sig_host; };
 struct apple_atcphy {

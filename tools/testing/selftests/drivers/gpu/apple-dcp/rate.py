@@ -1460,6 +1460,8 @@ static void complete_all(int *p) { (*p)++; }
 #define dcp_mode_hotplug(s,c,p) __extension__ ({ (void)(s);if(p)*(p)=(c);1u; })
 static void dcp_handle_hotplug_actions(struct apple_dcp *d,unsigned action) { (void)d;(void)action; }
 static bool dcp_typec_relink(struct apple_dcp *d) { (void)d;return false; }
+/* Type-C firmware hotplug counting is outside this HPD rate-proof fixture. */
+static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
 /* No T6040 sleep link work runs in this H17P scenario. */
 static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''

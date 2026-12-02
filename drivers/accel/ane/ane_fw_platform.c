@@ -47,6 +47,20 @@ static const u32 ane_t8122_power_words[] = {
 	0x438, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+/* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
+static const char * const ane_t8112_reg_names[] = {
+	"engine", "pmgr", "set", "fuse",
+};
+
+static const u32 ane_t8112_reg_sizes[] = {
+	0x2000000, 0x18000, 0x4000, 0x8,
+};
+
+/* ANE_SYS (+0x4a8), then the seven ANE domains in power-domains order. */
+static const u32 ane_t8112_power_words[] = {
+	0x4a8, 0xc008, 0xc010, 0xc018, 0xc020, 0xc028, 0xc030, 0xc038,
+};
+
 /* Offsets in reg[1]; genpd, never the ANE driver, owns transitions. */
 static const u32 ane_h16_power_words[] = {
 	0x3c0, 0xc008, 0xc000, 0xc010, 0xc018,
@@ -138,6 +152,62 @@ const struct ane_fw_platform ane_t6030_platform = {
 
 const struct ane_fw_platform ane_t6031_platform = {
 	.soc = 0xe0,
+};
+
+/*
+ * M2 (T8112): H14 engine running the macOS 27.2 (26B123) firmware iBoot
+ * preloaded, on the shared H16 AP-direct backend. Selected only when the boot
+ * loader hands the preload over (ane_fw_preload_handoff()); otherwise the
+ * legacy H14 path stages the disk image as before. The ASC wrapper, mailbox,
+ * doorbell and IRQ words are those of the legacy H14 path (SCRATCH0 at
+ * +0x1840048, IPI at +0x1844000); the four DAPF records sit at DART0 +
+ * 0x4000. Seven power domains, the first the CPU domain under ANE_SYS, with
+ * the "set" power gate in front of it. The interrupt line is the ASC
+ * mailbox's, which its own node owns. Cold restart + program replay across
+ * sleep.
+ */
+const struct ane_fw_platform ane_t8112_platform = {
+	.h16_profiles = ane_t8112_profiles_26b123,
+	.h16_profile_count = ARRAY_SIZE(ane_t8112_profiles_26b123),
+	.h16_mmio = ane_h14_mmio_t8112,
+	.h16_mmio_count = ARRAY_SIZE(ane_h14_mmio_t8112),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 4,
+	.soc = 0x8112,
+	.chip_family = 14,
+	.ane_type = 0x80,
+	.hwx_subtype = 5,
+	.task_generation = 14,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_MAILBOX,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t8112_reg_names,
+	.reg_sizes = ane_t8112_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t8112_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840048,
+	.doorbell = 0x1844000,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t8112_power_words,
+	.power_count = ARRAY_SIZE(ane_t8112_power_words),
+	.domain_count = 7,
+	.sys_parent = true,
+	.pwgate_window = "set",
+	.pwgate_offset = 0x8b8,
+	.dart_reattach = true,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x800000000, 0x8000d8000 },
+	.preload_size = { 0xd8000, 0x614000 },
+	.stream_mask = BIT(0),
+	.sleep_cold = true,
+	.boot_qualified = true,
+	.firmware_preloaded = true,
+	.safe_reset = false,
 };
 
 const struct ane_fw_platform ane_h16_platform = {
@@ -599,6 +669,37 @@ const struct ane_fw_platform *ane_fw_platform_build(struct device_node *np,
 	return soc;
 }
 EXPORT_SYMBOL_GPL(ane_fw_platform_build);
+
+/*
+ * Whether the boot loader handed this ANE's preloaded firmware over for the
+ * driver to cold-start: two available firmware-text/firmware-data reserved
+ * regions, their device addresses, the preload marker and the raw-boot
+ * evidence in /chosen. Only the DT is read. A SoC whose ANE also has a legacy
+ * path (T8112) takes the shared backend only with all of them.
+ */
+bool ane_fw_preload_handoff(struct device_node *np)
+{
+	unsigned int i;
+
+	if (!np || !of_property_read_bool(np, "apple,firmware-preloaded") ||
+	    of_property_count_u32_elems(np, "memory-region") != 2 ||
+	    of_property_count_strings(np, "memory-region-names") != 2 ||
+	    of_property_count_u64_elems(np, "apple,firmware-iovas") != 2 ||
+	    !ane_fw_raw_boot())
+		return false;
+	for (i = 0; i < 2; i++) {
+		struct device_node *mem __free(device_node) =
+			of_parse_phandle(np, "memory-region", i);
+		const char *name;
+
+		if (!mem || !of_device_is_available(mem) ||
+		    of_property_read_string_index(np, "memory-region-names", i, &name) ||
+		    strcmp(name, i ? "firmware-data" : "firmware-text"))
+			return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(ane_fw_preload_handoff);
 
 static int ane_fw_preload_check(struct device *dev,
 				const struct ane_fw_platform *soc)

@@ -402,8 +402,10 @@
 		atc0_phy: phy@403000000 {
 			compatible = "apple,t8152-atcphy";
 			reg = <0x4 0x03000000 0x0 0x84000>,
-			      <0x4 0x02414000 0x0 0x4000>;
-			reg-names = "core", "pipehandler";
+			      <0x4 0x02414000 0x0 0x4000>,
+			      <0x4 0x02418000 0x0 0x4000>,
+			      <0x4 0x02448000 0x0 0x4000>;
+			reg-names = "core", "pipehandler", "usb2phy", "usb2evt";
 			#phy-cells = <1>;
 			orientation-switch;
 			mode-switch;
@@ -434,8 +436,10 @@
 		atc1_phy: phy@40b000000 {
 			compatible = "apple,t8152-atcphy";
 			reg = <0x4 0x0b000000 0x0 0x84000>,
-			      <0x4 0x0a414000 0x0 0x4000>;
-			reg-names = "core", "pipehandler";
+			      <0x4 0x0a414000 0x0 0x4000>,
+			      <0x4 0x0a418000 0x0 0x4000>,
+			      <0x4 0x0a448000 0x0 0x4000>;
+			reg-names = "core", "pipehandler", "usb2phy", "usb2evt";
 			#phy-cells = <1>;
 			orientation-switch;
 			mode-switch;
@@ -466,8 +470,10 @@
 		atc3_phy: phy@413000000 {
 			compatible = "apple,t8152-atcphy";
 			reg = <0x4 0x13000000 0x0 0x84000>,
-			      <0x4 0x12414000 0x0 0x4000>;
-			reg-names = "core", "pipehandler";
+			      <0x4 0x12414000 0x0 0x4000>,
+			      <0x4 0x12418000 0x0 0x4000>,
+			      <0x4 0x12448000 0x0 0x4000>;
+			reg-names = "core", "pipehandler", "usb2phy", "usb2evt";
 			#phy-cells = <1>;
 			orientation-switch;
 			mode-switch;

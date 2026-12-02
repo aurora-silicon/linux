@@ -28,6 +28,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,11 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
+    'amdgpu-vm-16k-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
+                                   'drop-rom-nonposted'), out()),
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
@@ -105,6 +111,14 @@ ASAHI_TESTS = {
 
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
+    'm3-sleep-steps-tests.py': [(out(), PASS)]
+        + mutations('--mutate', (
+            'hold-on-pre-commit-abort',
+            'reopen-on-post-commit-abort',
+            'restart-on-aborted-wake',
+            'skip-hold-raise-ps',
+            'lower-domain-on-s2idle-while-held',
+        ), out()),
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
@@ -157,7 +171,8 @@ ASAHI_TESTS = {
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     'apple-dart-dapf-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan'), out()),
+        + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
+                                   'ignore-orphan-r0', 'ignore-r0'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
@@ -180,6 +195,7 @@ ASAHI_TESTS = {
     'asahi-stats-raw-tests.py': [([], PASS)],
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
+    'pcie-apple-msi-slice-tests.py': [([], PASS)],
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
@@ -187,6 +203,9 @@ ASAHI_TESTS = {
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    # The old revision has a fixed 12 MiB FIFO that 7680x4320 AV1 overruns.
+    'avd-fifo-size-tests.py': [([], PASS),
+                               (['--ref', 'a2cc412a8c69b0ace1ef9c56609f987bba95960b'], KILL)],
     # The old revision wraps the PP kick count of 256 and more tiles.
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
@@ -235,7 +254,7 @@ ASAHI_TESTS = {
                                    'resume-order', 'tx-drain', 'lpas-resume',
                                    'wowl-s2idle-only', 'restore-pm', 'resume-join',
                                    'down-error-fence', 'd0-quiesce', 'd0-restore-irq',
-                                   'd0-kick'), out()),
+                                   'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -253,7 +272,7 @@ ASAHI_TESTS = {
                                    'missing-owner-ipc', 'missing-owner-firmware',
                                    'missing-owner-descriptor', 'missing-owner-arena'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
-    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all'), []),
+    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]
@@ -265,8 +284,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
-        + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed', 'no-fabric',
-                                     'no-fabric-lock', 'no-resume-check'), []),
+        + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
+                                     'suspend-ignore-borrowed', 'no-fabric',
+                                     'no-native-unplug-fabric', 'native-unplug-gpio-error',
+                                     'no-fabric-lock', 'no-suspend-fabric-lock',
+                                     'no-resume-check', 'no-suspend-check',
+                                     'no-stale-dptx-release'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
@@ -596,6 +619,14 @@ ASAHI_TESTS = {
         + mutations('--mutant', ('refill-count', 'no-retry', 'no-cancel', 'worker-allocation'), out()),
     'tiled-split-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'tunnel-route-tests.py': [(out(), PASS)],
+    # Touch ID factory records read from the iBoot System Container: every
+    # mutant of the APFS reader or of the record admission fails a test.
+    'sep-factory-records-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-checksum', 'incomplete-checkpoint', 'oldest-version',
+                                   'future-version', 'hashed-nodes', 'encrypted-volume',
+                                   'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
+                                   'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
+                                   'trust-name', 'no-reseal', 'standalone-fscl'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
@@ -635,7 +666,7 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
@@ -727,11 +758,44 @@ def run(job, timeout):
     (d / 'log').write_text(f'$ {shlex.join(cmd)}\n{text}\nexit: {rc}\n')
     if expect == PASS:
         ok = rc == 0
-        why = '' if ok else f'exit {rc}'
+        why = '' if ok else died(rc) or f'exit {rc}'
     else:
         ok = rc not in (0, 'timeout') and KILL_SIGN.search(text) and not BROKEN_SIGN.search(text)
-        why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else f'exit {rc} without a control failure')
+        why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else died(rc) or f'exit {rc} without a control failure')
     return label, bool(ok), why, took, d / 'log'
+
+
+def died(rc):
+    """Name a signal death: SIGKILL with no timeout is most often the out-of-memory killer, not a test failure."""
+    if not isinstance(rc, int) or rc >= 0:
+        return ''
+    try:
+        name = signal.Signals(-rc).name
+    except ValueError:
+        name = f'signal {-rc}'
+    hint = ' (likely the out-of-memory killer: an infrastructure failure, re-run it)' if rc == -signal.SIGKILL else ''
+    return f'killed by {name}{hint}'
+
+
+def case_reasons(log, not_ok, lines=20):
+    """A suite that keeps one '<case>-failure.log' per failing TAP case (apple-dcp) gets its tail printed here."""
+    out = []
+    for line in not_ok:
+        name = line.split(' - ', 1)[1].strip() if ' - ' in line else ''
+        path = log.parent / 'out' / f'{name}-failure.log'
+        if not name or '/' in name:
+            continue
+        # Best effort: a missing, unreadable or non-regular reason file (a FIFO would block the read) must never hide
+        # the normal failure report.
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            text = path.read_text(errors='replace').splitlines()
+        except OSError:
+            continue
+        out.append(f'--- {line}: {path}')
+        out.extend(text[-lines:])
+    return out
 
 
 def main():
@@ -802,6 +866,10 @@ def run_all(args, work):
         if not_ok:
             print(f'\n=== {label}: failing TAP cases ({len(not_ok)})')
             print('\n'.join(not_ok[:40]))
+            reasons = case_reasons(log, not_ok[:10])
+            if reasons:
+                print(f'\n=== {label}: why they failed')
+                print('\n'.join(reasons))
         print(f'\n=== {label}: last lines of {log}')
         print('\n'.join(text[-40:]))
     return failed

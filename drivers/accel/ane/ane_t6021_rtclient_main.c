@@ -3934,15 +3934,33 @@ static struct ane_t6021_pm *ane_rtclient_get_sleep_pm(struct device *dev)
 }
 
 /*
+ * The shared firmware platform a matched ANE binds through, or NULL for the
+ * H13/H14 rtclient: the SoC's own platform, or (T8112) the one the boot
+ * loader's preload hand-off selects. Decided from the DT alone, so probe,
+ * sleep, remove and sysfs always agree.
+ */
+static const struct ane_fw_platform *
+ane_rtclient_platform(struct device_node *np, const struct ane_t602x_soc *soc)
+{
+	if (!soc)
+		return NULL;
+	if (soc->platform)
+		return soc->platform;
+	if (soc->handoff_platform && ane_fw_preload_handoff(np))
+		return soc->handoff_platform;
+	return NULL;
+}
+
+/*
  * One platform driver binds the H13/H14 rtclient and, through the shared
  * firmware platform, the H16 backend, each with its own drvdata. Dispatch by
  * generation: the rtclient sleep path must never see an H16 device.
  */
 static bool ane_rtclient_is_platform(struct device *dev)
 {
-	const struct ane_t602x_soc *soc = of_device_get_match_data(dev);
-
-	return soc && ane_fw_sleep_path(soc->platform) == ANE_SLEEP_FW_BACKEND;
+	return ane_fw_sleep_path(ane_rtclient_platform(dev->of_node,
+						       of_device_get_match_data(dev))) ==
+	       ANE_SLEEP_FW_BACKEND;
 }
 
 static int __maybe_unused ane_rtclient_sleep_pm_suspend(struct device *dev)
@@ -4470,14 +4488,15 @@ err_pm_or_hold:
 static int ane_rtclient_probe(struct platform_device *pdev)
 {
 	const struct ane_t602x_soc *soc = of_device_get_match_data(&pdev->dev);
+	const struct ane_fw_platform *platform = ane_rtclient_platform(pdev->dev.of_node, soc);
 	bool hardware_touched = false;
 	int ret;
 
 	if (!soc)
 		return -ENODEV;
-	/* Later generations cannot enter H14 boot or parameter paths. */
-	if (soc->platform)
-		return ane_fw_platform_probe(pdev, soc->platform);
+	/* Later generations, and a handed-over preload, cannot enter H14 boot paths. */
+	if (platform)
+		return ane_fw_platform_probe(pdev, platform);
 
 	mutex_lock(&ane_rtclient_probe_guard_lock);
 	if (ane_rtclient_probe_failed_dirty || ane_rtclient_active) {
@@ -4512,7 +4531,7 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 	const struct ane_t602x_soc *soc = of_device_get_match_data(&pdev->dev);
 	struct ane_rtclient *ane = platform_get_drvdata(pdev);
 
-	if (soc->platform) {
+	if (ane_rtclient_platform(pdev->dev.of_node, soc)) {
 		ane_fw_platform_remove(pdev);
 		return;
 	}
@@ -4637,7 +4656,7 @@ static umode_t ane_t6021_stats_is_visible(struct kobject *kobj,
 	const struct ane_t602x_soc *soc = of_device_get_match_data(dev);
 	struct ane_rtclient *ane = dev_get_drvdata(dev);
 
-	if (soc->platform || !ane)
+	if (ane_rtclient_platform(dev->of_node, soc) || !ane)
 		return 0;
 	if (attr == &dev_attr_ane_stats.attr && !ane->stats_slots)
 		return 0;
@@ -4680,9 +4699,10 @@ static int __init ane_rtclient_init(void)
 	 */
 	for_each_matching_node_and_match(np, ane_rtclient_of_match, &match) {
 		const struct ane_t602x_soc *soc = match->data;
+		const struct ane_fw_platform *platform = ane_rtclient_platform(np, soc);
 		struct platform_device *pdev;
 
-		if (!soc->platform)
+		if (!platform)
 			continue;
 		if (!of_device_is_available(np))
 			continue;
@@ -4692,13 +4712,13 @@ static int __init ane_rtclient_init(void)
 			pr_info("ane: H16 ANE: firmware transport unvalidated; keeping disabled\n");
 			return -EOPNOTSUPP;
 		}
-		if (ane_fw_platform_staged(soc->platform)) {
-			ret = ane_fw_staged_init(pdev, soc->platform);
+		if (ane_fw_platform_staged(platform)) {
+			ret = ane_fw_staged_init(pdev, platform);
 			/* No loader hand-off: the probe below refuses quietly. */
 			if (ret == -ENODEV)
 				ret = 0;
 		} else {
-			ret = ane_fw_platform_preflight(pdev, soc->platform);
+			ret = ane_fw_platform_preflight(pdev, platform);
 		}
 		put_device(&pdev->dev);
 		if (ret)

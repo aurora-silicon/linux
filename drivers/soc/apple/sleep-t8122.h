@@ -103,7 +103,8 @@ static const u32 t8122_ps_all[] = {
 	0x438, 0x440, 0x448, 0x450, 0x458, 0x460, 0x468, 0x470, 0x478, 0x480,
 	0x488, 0x490, 0x498, 0x4a0, 0x4a8, 0x4b0, 0x4b8, 0x4c0, 0xc00, 0x4000,
 	0x4008, 0x4010, 0x4018, 0x4020, 0x4028, 0x4030, 0x4038, 0x4040, 0x4048, 0x4050,
-	0x4058, 0x4060, 0x8000, 0x8008, 0x8010, 0x8018, 0x8020, 0x10000,
+	0x4058, 0x4060, 0x8000, 0x8008, 0x8010, 0x8018, 0x8020, 0xc000,
+	0xc008, 0xc010, 0xc018, 0x10000,
 };
 
 /*
@@ -132,9 +133,26 @@ static const u32 t8122_ps_wake_order[] = {
 
 static const u32 t8122_ps_aon_wake_order[] = { 0x90 };
 
+/*
+ * Domains that may remain powered at sleep entry (including unbound peripheral
+ * nodes whose PMGR sync_state() stays pending). Children precede parents so
+ * lowering turns children off first and reverse restore raises parents first.
+ */
 static const struct apple_sleep_word t8122_stray[] = {
-	{ "isp_sys", 0x1e8 }, { "i2c1", 0x238 }, { "i2c2", 0x240 }, { "i2c3", 0x248 },
-	{ "spi2", 0x2a8 }, { "qspi", 0x2c8 }, { "sio_cpu", 0x210 }, { "apcie_phy_sw", 0x4a0 },
+	{ "ispsens0", 0x180 }, { "ispsens1", 0x188 }, { "ispsens2", 0x190 },
+	{ "ispsens3", 0x198 }, { "isp_set12", 0x4060 }, { "isp_set11", 0x4058 },
+	{ "isp_set10", 0x4050 }, { "isp_set8", 0x4048 }, { "isp_set7", 0x4040 },
+	{ "isp_set6", 0x4038 }, { "isp_set5", 0x4030 }, { "isp_set9", 0x4028 },
+	{ "isp_set4", 0x4020 }, { "isp_fe", 0x4018 }, { "isp_set2", 0x4010 },
+	{ "isp_set1", 0x4008 }, { "isp_set0", 0x4000 }, { "isp_sys", 0x1e8 },
+	{ "ane_base", 0xc018 }, { "ane_td", 0xc010 }, { "ane_cpu", 0xc008 },
+	{ "ane_mpm", 0xc000 }, { "ane_sys", 0x438 }, { "fpwm0", 0x218 },
+	{ "fpwm1", 0x220 }, { "i2c1", 0x238 }, { "i2c2", 0x240 },
+	{ "i2c3", 0x248 }, { "i2c4", 0x250 }, { "aes", 0x290 }, { "spi2", 0x2a8 },
+	{ "qspi", 0x2c8 }, { "sio_cpu", 0x210 }, { "venc_me1", 0x8020 }, { "venc_me0", 0x8018 },
+	{ "venc_pipe5", 0x8010 }, { "venc_pipe4", 0x8008 }, { "venc_dma", 0x8000 },
+	{ "venc_sys", 0x418 }, { "scodec_stream", 0x490 }, { "scodec", 0x420 },
+	{ "msr_ase_core", 0x498 }, { "msr", 0x428 }, { "apcie_phy_sw", 0x4a0 },
 };
 
 static const u32 t8122_audio_muxes[] = {
@@ -750,6 +768,8 @@ static int t8122_sleep_map_regs(struct apple_sleep *s)
 		return -ENOMEM;
 	if (apple_sleep_alloc_books(s))
 		return -ENOMEM;
+
+	sleep_slp_ddr_bind(s);
 
 	return 0;
 }
@@ -1408,6 +1428,7 @@ static const struct apple_sleep_soc t8122_sleep_soc = {
 	.no_pmu_notes = true,
 	.display_no_restart = true,
 	.early_context = true,
+	.coproc_slp_ddr = true,
 	.stray = t8122_stray,
 	.nstray = ARRAY_SIZE(t8122_stray),
 	.wake_mask = 0x08,
