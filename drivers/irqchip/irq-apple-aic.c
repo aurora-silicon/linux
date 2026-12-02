@@ -373,6 +373,14 @@ static const struct aic_info aic3_t6041_info __initconst = {
 	.fw_suspend = true,
 };
 
+static const struct aic_info aic3_t6030_info __initconst = {
+	.version = 3,
+	.irq_cfg = AIC3_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
+	.fw_suspend = true,
+};
+
 static const struct aic_info aic3_t8132_info __initconst = {
 	.version = 3,
 	.irq_cfg = AIC3_IRQ_CFG,
@@ -429,6 +437,10 @@ static const struct of_device_id aic_info_match[] = {
 	{
 		.compatible = "apple,aic2",
 		.data = &aic2_info,
+	},
+	{
+		.compatible = "apple,t6030-aic3",
+		.data = &aic3_t6030_info,
 	},
 	{
 		.compatible = "apple,t8122-aic3",

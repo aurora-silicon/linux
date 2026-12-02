@@ -44,14 +44,14 @@ pub(super) enum PreparedUserBindOp {
 /// then reclaims them itself, on every path.
 pub(crate) struct PreparedUserBindBatch<'a> {
     vm: &'a Vm,
-    pub(super) ops: KVec<PreparedUserBindOp>,
+    pub(super) ops: KVVec<PreparedUserBindOp>,
 }
 
 impl<'a> PreparedUserBindBatch<'a> {
     pub(crate) fn new(vm: &'a Vm, capacity: usize) -> Result<Self> {
         Ok(Self {
             vm,
-            ops: KVec::with_capacity(capacity, GFP_KERNEL)?,
+            ops: KVVec::with_capacity(capacity, GFP_KERNEL)?,
         })
     }
     pub(crate) fn push_map(&mut self, map: PreparedUserMap) -> Result {

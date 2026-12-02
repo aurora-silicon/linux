@@ -636,3 +636,8 @@
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+};
