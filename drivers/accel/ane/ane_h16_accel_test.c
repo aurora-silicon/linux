@@ -110,7 +110,8 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	n->s.asleep = false;
 	n->filp.f_flags = 0;
 
-	args.flags = 1;
+	/* Bit 0 is DRM_ANE_H16_LOAD_SURFACES; bit 1 is not defined. */
+	args.flags = BIT(1);
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
 }
