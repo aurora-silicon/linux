@@ -61,6 +61,7 @@ struct cs42l84_private {
 	unsigned int remote_btn1_prev;
 	unsigned int remote_short_prev;
 	struct delayed_work remote_poll_work;
+	bool hp_adc_up_pending;
 	bool sleep_reset;
 };
 
@@ -248,10 +249,47 @@ static const struct snd_kcontrol_new cs42l84_dacb_mux_ctrl =
 static const struct snd_kcontrol_new cs42l84_sdout1_mux_ctrl =
 	SOC_DAPM_ENUM("SDOUT1 Select", cs42l84_sdout1_mux_enum);
 
+static void cs42l84_hp_adc_settle_event(struct cs42l84_private *cs42l84, int event)
+{
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		cs42l84->hp_adc_up_pending = true;
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		/*
+		 * Wait once for HP/ADC midrail supply stabilization before the
+		 * subsequent stream unmute starts the PLL and unmutes the DAC,
+		 * matching CS42L42_HP_ADC_EN_TIME_US.
+		 */
+		if (cs42l84->hp_adc_up_pending) {
+			usleep_range(CS42L84_HP_ADC_EN_TIME_US,
+				     CS42L84_HP_ADC_EN_TIME_US + 1000);
+			cs42l84->hp_adc_up_pending = false;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static int cs42l84_hp_adc_ev(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+
+	cs42l84_hp_adc_settle_event(cs42l84, event);
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 	/* Playback Path */
 	SND_SOC_DAPM_OUTPUT("HP"),
-	SND_SOC_DAPM_DAC("DAC", NULL, CS42L84_MSM_BLOCK_EN2, CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0),
+	SND_SOC_DAPM_DAC_E("DAC", NULL, CS42L84_MSM_BLOCK_EN2,
+			   CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0,
+			   cs42l84_hp_adc_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("DACA Select", SND_SOC_NOPM, 0, 0, &cs42l84_daca_mux_ctrl),
 	SND_SOC_DAPM_MUX("DACB Select", SND_SOC_NOPM, 0, 0, &cs42l84_dacb_mux_ctrl),
 	SND_SOC_DAPM_AIF_IN("SDIN1", NULL, 0, CS42L84_ASP_RX_EN, CS42L84_ASP_RX_EN_CH1_SHIFT, 0),
@@ -259,7 +297,10 @@ static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 
 	/* Capture Path */
 	SND_SOC_DAPM_INPUT("HS"),
-	SND_SOC_DAPM_ADC("ADC", NULL, CS42L84_MSM_BLOCK_EN2, CS42L84_MSM_BLOCK_EN2_ADC_SHIFT, 0),
+	SND_SOC_DAPM_ADC_E("ADC", NULL, CS42L84_MSM_BLOCK_EN2,
+			   CS42L84_MSM_BLOCK_EN2_ADC_SHIFT, 0,
+			   cs42l84_hp_adc_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("SDOUT1 Select", SND_SOC_NOPM, 0, 0, &cs42l84_sdout1_mux_ctrl),
 	SND_SOC_DAPM_AIF_OUT("SDOUT1", NULL, 0, CS42L84_ASP_TX_EN, CS42L84_ASP_TX_EN_CH1_SHIFT, 0),
 
@@ -319,7 +360,7 @@ static int cs42l84_component_probe(struct snd_soc_component *component)
 			CS42L84_ASP_CTL_TDM_MODE, 0);
 	snd_soc_component_update_bits(component, CS42L84_HP_VOL_CTL,
 			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS,
-			CS42L84_HP_VOL_CTL_ZERO_CROSS);
+			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS);
 
 	/* TDM settings */
 	snd_soc_component_update_bits(component, CS42L84_ASP_RX_CH1_CTL1,
@@ -648,10 +689,17 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	int ret;
 
 	if (mute) {
-		/* Mute the headphone */
-		if (stream == SNDRV_PCM_STREAM_PLAYBACK)
+		bool playback_active = (stream == SNDRV_PCM_STREAM_PLAYBACK) &&
+			(cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_PLAYBACK));
+
+		/* Mute the headphone and let the soft ramp settle while clocked */
+		if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			snd_soc_component_update_bits(component, CS42L84_DAC_CTL1,
 						      CS42L84_DAC_CTL1_UNMUTE, 0);
+			if (playback_active)
+				usleep_range(CS42L84_MUTE_RAMP_TIME_US,
+					     CS42L84_MUTE_RAMP_TIME_US + 5000);
+		}
 		cs42l84->stream_use &= ~(1 << stream);
 		if (!cs42l84->stream_use) {
 			/* Must disconnect PLL before stopping it */
@@ -1466,6 +1514,100 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 }
 
 /*
+ * Analog HSBIAS ramp-down / discharge settle time after writing
+ * CS42L84_MISC_DET_CTL (0x1474) = 0x03 (HSBIAS_CTL = 0.0 V,
+ * PDN_MIC_LVL_DET = 1). The codec exposes no digital completion bit for
+ * HSBIAS discharge; this mirrors the 10 ms CS42L83 bias settle floor with
+ * margin before masking detect interrupts and powering down MSM_BLOCK_EN1.
+ */
+#define CS42L84_SLEEP_HSBIAS_SETTLE_US		12000
+
+/* HSBIAS_CTL = 0.0 V with mic level detection powered down (0x03). */
+#define CS42L84_SLEEP_MISC_DET_CTL \
+	(FIELD_PREP_CONST(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1) | \
+	 CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET)
+
+/*
+ * Quiesce the codec before asserting reset. The sequence is macOS 27.2's
+ * own: its last transactions to the codec before it holds it in reset for a
+ * sleep, in order and with its values, from a hypervisor capture of a J516s
+ * (t29-mac-t331cap-8B9ClHbz). They run from 4.430 to 4.413 s before the
+ * sleep commit, and the reset follows 0.19 ms after the last write. Like
+ * cs42l42_shutdown_seq[] for the CS42L42, it masks the interrupts, sets
+ * HSBIAS_SC_AUTOCTL and MISC_DET_CTL to 0x03 and turns the blocks off last.
+ *
+ * The writes bypass the cache, so resume restores the operating values, and
+ * each is read back. A value of -1 is one of macOS's reads. The value read
+ * is not used. The reads stay because whether any of them affects the codec
+ * is not known, and the J516s sleep cycles that qualified the sequence ran
+ * with them. -2 waits CS42L84_SLEEP_HSBIAS_SETTLE_US for HSBIAS discharge
+ * after writing CS42L84_MISC_DET_CTL, where macOS pauses for 12.3 ms.
+ */
+static const struct {
+	u16 reg;
+	s16 val;
+} cs42l84_sleep_seq[] = {
+	{ CS42L84_CCM_SAMP_RATE,	-1 },
+	{ CS42L84_TSRS_PLUG_INT_MASK,	-1 },
+	{ CS42L84_TSRS_PLUG_INT_MASK,	0xff },	/* all masked */
+	{ CS42L84_MSM_BLOCK_EN3,	-1 },
+	{ CS42L84_MSM_BLOCK_EN3,	0x20 },	/* TR_SENSE cleared */
+	{ CS42L84_HSBIAS_SC_AUTOCTL,	0x03 },
+	{ CS42L84_WAKE_CTL,		-1 },
+	{ CS42L84_WAKE_CTL,		0xe0 },
+	{ CS42L84_MISC_DET_CTL,		-1 },
+	{ CS42L84_MISC_DET_CTL,		-1 },
+	{ CS42L84_MISC_DET_CTL,		CS42L84_SLEEP_MISC_DET_CTL },
+	{ 0,				-2 },
+	{ CS42L84_DET_INT1_MASK,	-1 },
+	{ CS42L84_DET_INT1_MASK,	0x80 },
+	{ CS42L84_DET_INT2_MASK,	-1 },
+	{ CS42L84_DET_INT2_MASK,	0xff },
+	{ CS42L84_MIC_DET_CTL4,		-1 },
+	{ CS42L84_MIC_DET_CTL4,		0x00 },	/* LATCH_TO_VP cleared */
+	{ CS42L84_MIC_DET_CTL4,		-1 },
+	{ CS42L84_MSM_BLOCK_EN1,	0x00 },
+	{ CS42L84_PLL_LOCK_STATUS,	-1 },
+	{ CS42L84_SLEEP_CTL,		0x01 },
+};
+
+static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device *dev)
+{
+	unsigned int i, v, bad = 0, failed = 0;
+	int ret;
+
+	if (!device_property_read_bool(dev, "cirrus,sleep-quiesce"))
+		return;
+	regcache_cache_bypass(cs42l84->regmap, true);
+	for (i = 0; i < ARRAY_SIZE(cs42l84_sleep_seq); i++) {
+		unsigned int reg = cs42l84_sleep_seq[i].reg;
+		int val = cs42l84_sleep_seq[i].val;
+
+		if (val == -2) {
+			usleep_range(CS42L84_SLEEP_HSBIAS_SETTLE_US,
+				     CS42L84_SLEEP_HSBIAS_SETTLE_US + 1000);
+			continue;
+		}
+		if (val >= 0) {
+			ret = regmap_write(cs42l84->regmap, reg, val);
+			if (!ret)
+				ret = regmap_read(cs42l84->regmap, reg, &v);
+			if (ret)
+				failed++;
+			else if (v != (unsigned int)val)
+				bad++;
+		} else {
+			ret = regmap_read(cs42l84->regmap, reg, &v);
+			if (ret)
+				failed++;
+		}
+	}
+	regcache_cache_bypass(cs42l84->regmap, false);
+	if (bad || failed)
+		dev_warn(dev, "sleep quiesce: %u read-back mismatches, %u failures\n", bad, failed);
+}
+
+/*
  * A firmware-driven system sleep holds the codec in reset, so it comes back
  * with none of its registers and answers nothing until the reset is released.
  * Take it into reset ourselves once nothing uses it, and after the wake
@@ -1490,6 +1632,7 @@ static int cs42l84_suspend(struct device *dev)
 
 	mutex_lock(&cs42l84->irq_lock);
 	cs42l84_remote_stop(cs42l84);
+	cs42l84_sleep_quiesce(cs42l84, dev);
 	regcache_cache_only(cs42l84->regmap, true);
 	regcache_mark_dirty(cs42l84->regmap);
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
@@ -1526,6 +1669,7 @@ static int cs42l84_resume(struct device *dev)
 	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
 			   CS42L84_DAC_CTL1_UNMUTE, 0);
 	cs42l84->stream_use = 0;
+	cs42l84->hp_adc_up_pending = false;
 
 	/* Out of reset, as in probe */
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 1);
