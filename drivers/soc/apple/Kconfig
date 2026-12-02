@@ -493,7 +493,8 @@ config APPLE_CLPC
 
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
-	depends on ARCH_APPLE && OF_DYNAMIC && OF_OVERLAY
+	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)
+	depends on OF_DYNAMIC && OF_OVERLAY
 	default ARCH_APPLE
 	help
 	  The T6030 device tree keeps the internal display nodes disabled so
@@ -572,7 +573,8 @@ config APPLE_DISPLAY_GATE_KUNIT_TEST
 	  that binds late still powers the external displays up. On the
 	  J616c: each external display chain is enabled without a PMP once
 	  its processor has firmware memory, and the display subsystem's
-	  status is never written.
+	  status is never written. On T8132: keep the scanout DARTs of just the
+	  admitted HDMI, Type-C and internal display pipes.
 
 config APPLE_AURORA_BOOT_SECURITY
 	tristate "Report how the boot chain verified this boot"

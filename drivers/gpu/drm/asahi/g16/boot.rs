@@ -904,7 +904,12 @@ fn run(
         scheduler.w32(scheduler_word, 1)?;
     }
     regs::wmb();
-    devctl_op(session, channels, events, init, devctl.start)?;
+    let mut policy = DevCtl::op(devctl.start);
+    if session.adt.layout.powered.is_some() {
+        // Let the firmware manage idle at the normal boot policy boundary (Globals +0x30 = 1).
+        policy.words[1] = 1;
+    }
+    channel::devctl_submit(session, channels, events, init, &policy, true)?;
     wait_boot_control(session, channels, events, init, base + 2, 2000)?;
     let receive_kick = if g15s_channels {
         hw::engine::G15S_RECEIVE_DOORBELL
