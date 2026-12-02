@@ -123,7 +123,7 @@ struct cen_bt {
 	u8 hrb_last_link_type;
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, cold_restored;
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
 	struct {
 		u32 lo, hi;
@@ -1274,6 +1274,10 @@ out:
 static void cen_stop(struct cen_bt *bt)
 {
 	cancel_delayed_work_sync(&bt->poll);
+	if (READ_ONCE(bt->cold_restored)) {
+		dma_free_coherent(&bt->pdev->dev, CEN_ARENA_SIZE, bt->arena, bt->dma);
+		return;
+	}
 	pci_clear_master(bt->pdev);
 	/* Retain any published arena after detaching until a fresh firmware boot. */
 	if (bt->ipc_requested || !pci_wait_for_pending_transaction(bt->pdev))
@@ -1594,6 +1598,7 @@ static int cen_restore(struct device *dev)
 		return cen_resume(dev);
 
 	mutex_lock(&bt->lock);
+	WRITE_ONCE(bt->cold_restored, true);
 	WRITE_ONCE(bt->transport_paused, true);
 	bt->transport_sleep_sent = false;
 	mutex_unlock(&bt->lock);
