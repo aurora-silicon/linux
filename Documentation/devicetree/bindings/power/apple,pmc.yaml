@@ -74,6 +74,15 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: PMP firmware owner that initializes the voter interface.
 
+  apple,pmp-voter:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 31
+    description:
+      Voter agent of the PMP named by apple,pmp, for a PMP whose board values
+      (apple,board-id and apple,dram-vendor-id) the boot loader fills in.
+      When it has not filled them in, the PMP never starts, so the PMC does
+      not wait for it and leaves this agent out of apple,static-voters.
+
   apple,static-voters:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description: Voter agents to enable on every rail.
@@ -343,6 +352,10 @@ patternProperties:
     required:
       - compatible
       - reg
+
+dependentRequired:
+  apple,pmp-voter:
+    - apple,pmp
 
 required:
   - compatible
