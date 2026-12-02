@@ -6,10 +6,11 @@
 #include <linux/kconfig.h>
 
 /*
- * Arm WD2 on the simple-reconfig cold-reset route as a hibernation-restore
- * backstop. @timeout_s of 0 uses the driver's default (capped below the
- * ~178 s U32 wrap). Returns 0 if armed or disabled, or a negative errno
- * if the hardware cannot be programmed.
+ * Arm a hibernation-restore backstop. On wdt-version 2 this programs the
+ * SMC AP deadline (aon-misc+0x08). On version > 2 it arms WD2 on the
+ * simple-reconfig cold-reset route. @timeout_s of 0 uses the driver's
+ * default. Returns 0 if armed or disabled, or a negative errno if the
+ * hardware cannot be programmed.
  */
 #if IS_REACHABLE(CONFIG_APPLE_WATCHDOG)
 int apple_wdt_arm_hibernation_restore(unsigned int timeout_s);
