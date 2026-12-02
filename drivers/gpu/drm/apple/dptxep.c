@@ -236,6 +236,8 @@ int dptxport_release_display_ticket(struct apple_epic_service *service,
 	dcp_180hz_invalidate(service->ep->dcp);
 	dcpavserv_v14_close(service->ep->dcp);
 	dcp_cec_close_port(service->ep->dcp, service);
+	if (!ticket)
+		return afk_service_call(service, 0, 7, NULL, 0, 16, NULL, 0, 16);
 	return afk_service_call_ticket(service, 0, 7, NULL, 0, 16, NULL, 0, 16,
 				       MSEC_PER_SEC, NULL, ticket);
 }
