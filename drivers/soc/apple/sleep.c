@@ -1986,6 +1986,20 @@ static void apple_sleep_coproc_stop(struct apple_sleep *s, struct apple_sleep_co
 	apple_sleep_coproc_run_off(c);
 }
 
+/* After commit-time stops: a coprocessor whose last stop failed in this sleep, or NULL */
+static struct apple_sleep_coproc *apple_sleep_coprocs_stop_failed(void)
+{
+	int i;
+
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
+
+		if (c->dev && c->ready && c->stopped && c->stop_ret)
+			return c;
+	}
+	return NULL;
+}
+
 static void apple_sleep_coprocs_stop(struct apple_sleep *s, bool first)
 {
 	/*
@@ -5345,6 +5359,23 @@ static void sleep_ps_rewake_words(struct apple_sleep *s, const struct apple_slee
 	}
 }
 
+static void sleep_ps_rewake_settle(struct apple_sleep *s)
+{
+	const u32 *all = s->soc->ps_all.offset, *aon = s->soc->ps_aon_all.offset;
+	int i, pass;
+
+	for (pass = 0; pass < PS_REWAKE_PASSES; pass++) {
+		for (i = 0; i < s->soc->ps_all.count; i++)
+			if (s->ps_late[i])
+				s->ps_late[i] = sleep_ps_restore(sleep_power_reg(s, all[i]),
+								 s->ps_commit[i]);
+		for (i = 0; i < s->soc->ps_aon_all.count; i++)
+			if (s->ps_aon_late[i])
+				s->ps_aon_late[i] = sleep_ps_restore(s->ps_aon + aon[i],
+								     s->ps_aon_commit[i]);
+	}
+}
+
 static void sleep_ps_rewake_rest(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
@@ -6658,6 +6689,13 @@ static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 		return -ENODEV;
 	return s->smc.saved_ops->commit_notice(s->smc.data,
 		&s->smc_idle_sent, &s->smc_idle_ack);
+}
+
+static void apple_sleep_smc_until_before_slpa(struct apple_sleep *s, u32 us)
+{
+	if (s->smc.dev && s->smc.held && s->smc.saved_ops &&
+	    s->smc.saved_ops->until_before_slpa)
+		s->smc.saved_ops->until_before_slpa(s->smc.data, us);
 }
 
 static void apple_sleep_enter_cleanup(struct apple_sleep *s)
@@ -10612,6 +10650,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8103.h"
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
+#include "sleep-t6030.h"
 
 /*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a
@@ -10628,6 +10667,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
+	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
 	{ }
 };
 
