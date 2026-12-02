@@ -713,10 +713,11 @@ static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
 	apple_sleep_usb_slp_ddr(true);
 	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
 
-	/* Only T8112 enables coprocessor SLP_DDR votes among matched profiles. */
+	/* Only T8112 and T8122 enable coprocessor SLP_DDR votes among matched profiles. */
 	for (const struct of_device_id *id = apple_sleep_of_match; id->compatible[0]; id++) {
 		const struct apple_sleep_soc *soc = id->data;
-		bool want = !strcmp(id->compatible, "apple,t8112-sleep");
+		bool want = !strcmp(id->compatible, "apple,t8112-sleep") ||
+			    !strcmp(id->compatible, "apple,t8122-sleep");
 
 		KUNIT_EXPECT_EQ_MSG(test, soc->coproc_slp_ddr, want, "%s", id->compatible);
 	}

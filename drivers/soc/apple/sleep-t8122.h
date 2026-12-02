@@ -760,6 +760,8 @@ static int t8122_sleep_map_regs(struct apple_sleep *s)
 	if (apple_sleep_alloc_books(s))
 		return -ENOMEM;
 
+	sleep_slp_ddr_bind(s);
+
 	return 0;
 }
 
@@ -1417,6 +1419,7 @@ static const struct apple_sleep_soc t8122_sleep_soc = {
 	.no_pmu_notes = true,
 	.display_no_restart = true,
 	.early_context = true,
+	.coproc_slp_ddr = true,
 	.stray = t8122_stray,
 	.nstray = ARRAY_SIZE(t8122_stray),
 	.wake_mask = 0x08,
