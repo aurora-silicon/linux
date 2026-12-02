@@ -617,7 +617,7 @@
 			clock-latency-ns = <120000>;
 		};
 
-		opp10 {
+		t6050_p_opp_3648: opp10 {
 			opp-hz = /bits/ 64 <0xd9701000>;
 			opp-level = <0x0a>;
 			clock-latency-ns = <120000>;
@@ -1050,6 +1050,7 @@
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
 				apple,smc = <&smc>;
+				apple,ane-cpu-opp = <&t6050_p_opp_3648>;
 				apple,cpu-busy-floor = <6 3>;
 				/*
 				 * GPU busy-share memory-state ladder split at 160, 500, and
