@@ -121,6 +121,8 @@ impl Shared {
         let mut evented = false;
         let mut tail = 0u32;
         let mut housekeeping_deferred = false;
+        let mut any_done = false;
+        let mut went_idle = false;
         let mut step = 0u32;
         let mut rechecks = 0u32;
 
@@ -168,6 +170,7 @@ impl Shared {
                     // Idle: arm a delayed poll while DVFS utilization is decaying or a CLPC
                     // floor hold is still pending so both expire cleanly to idle power.
                     Ok(false) => {
+                        went_idle = true;
                         self.arm_idle_power_poll(firmware);
                         self.queue_owed_housekeeping(firmware);
                         if firmware.recovery.failed().is_some() {
@@ -189,6 +192,7 @@ impl Shared {
                 scrubs = firmware.slots.stage_and_take_scrubs(allow_stage);
                 self.sync_active_flights(firmware);
             }
+            any_done |= !done.is_empty();
             job::complete_all(done);
             self.enqueue_scrubs(scrubs);
             self.queue_feed();
@@ -237,9 +241,13 @@ impl Shared {
                     self.sync_active_flights(firmware);
                 }
             }
+            any_done |= !done.is_empty();
             job::complete_all(done);
         }
         drop(signalling);
+        if any_done || went_idle {
+            self.arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);
+        }
         self.notify_wedged();
     }
 
@@ -2485,6 +2493,7 @@ impl Firmware {
             }
             writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
         }
+        super::pools::write_uma_shrink_stats(f)?;
         let p = &self.engine.prof;
         writeln!(
             f,

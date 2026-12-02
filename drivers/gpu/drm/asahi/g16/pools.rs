@@ -13,10 +13,13 @@
 #[path = "pools/lifetime.rs"]
 pub(crate) mod lifetime;
 
+#[path = "pools/uma_shrink.rs"]
+pub(crate) mod uma_shrink;
+
 use super::fw::buffer::{self, uma_manager};
 use super::hw::{client, engine, pte, sizes};
 use super::object::{Class, Factory, FwObject, Objects, Request};
-use super::resources::{PbRecordLease, RenderUmaLease};
+use super::resources::{PbRecordLease, RenderUmaLease, UmaPiece, UmaPoolState};
 use super::slots::Placement;
 use super::Firmware;
 use crate::driver::AsahiDrmDevice;
@@ -29,6 +32,37 @@ use kernel::{
     prelude::*,
     sync::{aref::ARef, Arc},
 };
+
+/// Start-full + 5 s idle-shrink render UMA counters:
+/// [0] shrinkable pools built (started full at 8192 = 2048 + 6x1024),
+/// [1] successful idle shrinks (8192 -> 2048), [2] pieces detached (x4 MiB freed),
+/// [3] re-grow operations (2048 -> 8192), [4] pieces re-added, [5] failed alloc/io ops,
+/// [6] unsettled skips (in flight or ring not settled), [7] fw-cache-unsafe skips,
+/// [8] longest shrink/regrow op (ns), [9] last observed ring free count `(w24 - w20) & 0x3fff`.
+pub(crate) static UMA_SHRINK: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Formats the `uma_shrink:` stats line in decimal.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
+    const FIELDS: [(&str, usize); 10] = [
+        ("built", 0),
+        ("shrunk", 1),
+        ("detached", 2),
+        ("regrown", 3),
+        ("readded", 4),
+        ("fails", 5),
+        ("unsettled", 6),
+        ("unsafe_skip", 7),
+        ("max_ns", 8),
+        ("last_free", 9),
+    ];
+    write!(f, "uma_shrink: ms {}", uma_shrink::IDLE_SHRINK_MS)?;
+    for &(name, idx) in &FIELDS {
+        write!(f, " {} {}", name, UMA_SHRINK[idx].load(Ordering::Relaxed))?;
+    }
+    writeln!(f)
+}
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct AllocatorRefs {
@@ -63,6 +97,9 @@ pub(crate) struct Allocator {
     /// uncached `submitted` (`Fw`) across closed-VM reclaim until a later render overwrites
     /// this hardware UMA slot in firmware RAM.
     uma_lease: Arc<RenderUmaLease>,
+    /// Detachable `6 x 4 MiB` render UMA pieces above the permanent 8 MiB base (`None` on SCS
+    /// or non-shrinkable recovery allocators).
+    uma: Option<Arc<UmaPoolState>>,
     published: AtomicBool,
     retired_submitted: AtomicU64,
     id: u32,
@@ -163,6 +200,37 @@ impl Allocator {
         heap: &Arc<FwObject>,
         placement: Placement,
     ) -> Result<Self> {
+        Self::new_at_inner(o, fw_factory, None, local_idx, hw_slot, heap, placement)
+    }
+    /// Base render allocator backed as a permanent 8 MiB (`2048`-page) base plus six detachable
+    /// 4 MiB (`1024`-page) pieces (32 MiB full at creation) for 5 s idle shrink.
+    pub(crate) fn new_at_shrinkable(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        vm: &crate::mmu::Vm,
+        local_idx: u64,
+        hw_slot: u32,
+        heap: &Arc<FwObject>,
+    ) -> Result<Self> {
+        Self::new_at_inner(
+            o,
+            fw_factory,
+            Some(vm),
+            local_idx,
+            hw_slot,
+            heap,
+            Placement::Base,
+        )
+    }
+    fn new_at_inner(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        shrink_vm: Option<&crate::mmu::Vm>,
+        local_idx: u64,
+        hw_slot: u32,
+        heap: &Arc<FwObject>,
+        placement: Placement,
+    ) -> Result<Self> {
         placement.check()?;
         if local_idx >= sizes::MAX_VM_PB_SLOTS as u64 || (hw_slot as usize) >= sizes::PB_SLOTS {
             return Err(EINVAL);
@@ -204,7 +272,22 @@ impl Allocator {
             nc(state_va + client::RENDER_DESCRIPTOR_OFF),
             false,
         )?;
-        let pool = alloc(o, placement.pool_bytes(), Class::Shared, nc(pool_va), false)?;
+        let shrink_vm = shrink_vm.filter(|_| {
+            matches!(placement, Placement::Base) && placement.seeds() == uma_shrink::FULL_PAGES
+        });
+        let base_bytes = if shrink_vm.is_some() {
+            uma_shrink::BASE_BYTES
+        } else {
+            placement.pool_bytes()
+        };
+        let pool = alloc(o, base_bytes, Class::Shared, nc(pool_va), false)?;
+        let uma = if let Some(vm) = shrink_vm {
+            let pieces = Self::alloc_full_detachable_pieces(fw_factory, vm, pool_va)?;
+            UMA_SHRINK[0].fetch_add(1, Ordering::Relaxed);
+            Some(UmaPoolState::new(pool_va, pieces)?)
+        } else {
+            None
+        };
         let state = alloc(
             o,
             placement.freelist_bytes(),
@@ -242,10 +325,15 @@ impl Allocator {
             submitted,
             heap,
             uma_lease,
+            uma,
             published: AtomicBool::new(false),
             retired_submitted: AtomicU64::new(0),
             id: hw_slot,
         })
+    }
+    /// Whether this allocator has ever been published to firmware.
+    pub(crate) fn published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
     }
     /// Device-lifetime lease retaining this allocator's UMA descriptor and submitted counter.
     pub(crate) fn uma_lease(&self) -> Arc<RenderUmaLease> {
@@ -355,6 +443,416 @@ impl Allocator {
     pub(crate) fn heap_gva(&self) -> Result<u64> {
         gva(&self.heap)
     }
+    /// True while this unit owns a shrinkable render UMA pool currently backed above `BASE_PAGES`.
+    pub(crate) fn uma_can_shrink(&self) -> bool {
+        self.uma
+            .as_deref()
+            .is_some_and(|u| u.backed_fast.load(Ordering::Acquire) > uma_shrink::BASE_PAGES)
+    }
+    /// True while this unit owns a shrinkable render UMA pool currently backed below `FULL_PAGES`.
+    pub(crate) fn uma_is_shrunk(&self) -> bool {
+        self.uma
+            .as_deref()
+            .is_some_and(|u| u.backed_fast.load(Ordering::Acquire) < uma_shrink::FULL_PAGES)
+    }
+    /// Allocates and maps one 4 MiB render UMA piece at client GVA `piece_va`.
+    /// Out of line and heap-initialized via `objects_into` so `Objects` never sits on the stack.
+    #[inline(never)]
+    fn new_uma_piece(
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        piece_va: u64,
+    ) -> Result<KBox<UmaPiece>> {
+        let mut objects = KBox::<Objects>::new_uninit(GFP_KERNEL)?;
+        factory.objects_into(vm, &mut objects);
+        // SAFETY: `objects_into` initialized every field of `objects`.
+        let mut objects = unsafe { objects.assume_init() };
+        let pool = alloc(
+            &mut objects,
+            uma_shrink::PIECE_BYTES,
+            Class::Shared,
+            Some((piece_va, pte::LEAF_NC)),
+            false,
+        )?;
+        objects.finish_private()?;
+        Ok(KBox::new(
+            UmaPiece {
+                _pool: pool,
+                _objects: objects,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+    /// Allocates the initial `6 x 4 MiB` detachable pieces at `[pool_va + 8 MiB, pool_va + 32 MiB)`
+    /// for Start-Full (`8192`-page) shrinkable render UMA pools.
+    #[inline(never)]
+    fn alloc_full_detachable_pieces(
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        pool_va: u64,
+    ) -> Result<[Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES]> {
+        let mut pieces: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES] =
+            [const { None }; uma_shrink::DETACH_PIECES];
+        for (i, slot) in pieces.iter_mut().enumerate() {
+            let piece_va = pool_va
+                + u64::from(uma_shrink::BASE_PAGES + (i as u32) * uma_shrink::PIECE_PAGES) * 0x1000;
+            *slot = Some(Self::new_uma_piece(factory, vm, piece_va)?);
+        }
+        Ok(pieces)
+    }
+    /// Rewrites `state[0..BASE_PAGES]` with linear base page addresses `[pool_va, pool_va + 8 MiB)`
+    /// in 64-byte stack chunks.
+    #[inline(never)]
+    fn reset_uma_state_base(&self, pool_va: u64) -> Result {
+        let mut chunk = [0u8; 64];
+        let mut page = 0u32;
+        while page < uma_shrink::BASE_PAGES {
+            for j in 0..8usize {
+                let addr = pool_va + u64::from(page + j as u32) * 0x1000;
+                chunk[j * 8..j * 8 + 8].copy_from_slice(&addr.to_le_bytes());
+            }
+            self.state.write(page as usize * 8, &chunk)?;
+            page += 8;
+        }
+        Ok(())
+    }
+    /// Writes 1024 4 KiB page addresses starting at `piece_va` into the circular `state` ring
+    /// at `(tail + j) & 0x3fff`, handling wrap across 16384 in 64-byte chunks.
+    #[inline(never)]
+    fn write_uma_state_ring(&self, tail: u32, piece_va: u64) -> Result {
+        let mut chunk = [0u8; 64];
+        let mut page_idx = 0u32;
+        for (start, len) in uma_shrink::append_ranges(tail, uma_shrink::PIECE_PAGES) {
+            let mut off = 0u32;
+            while off < len {
+                let n = (len - off).min(8);
+                for j in 0..n as usize {
+                    let addr = piece_va + u64::from(page_idx + j as u32) * 0x1000;
+                    chunk[j * 8..j * 8 + 8].copy_from_slice(&addr.to_le_bytes());
+                }
+                self.state
+                    .write((start + off) as usize * 8, &chunk[..n as usize * 8])?;
+                off += n;
+                page_idx += n;
+            }
+        }
+        Ok(())
+    }
+    /// Shrinks a quiescent, ring-settled, firmware-cache-safe full render UMA pool from `8192`
+    /// pages (32 MiB) down to `2048` pages (8 MiB), detaching and dropping `pieces[0..6]` to
+    /// return 24 MiB of kernel-resident memory per shrunk allocator.
+    ///
+    /// Caller must hold `Cache::ready` and have already verified firmware-cache safety via
+    /// `Shared::uma_slot_shrink_safe`.
+    #[inline(never)]
+    pub(crate) fn uma_shrink_idle(
+        &self,
+        active_render_passes: &AtomicU32,
+        preparing_renders: &AtomicU32,
+        renders_unpublished: bool,
+    ) -> Result<bool> {
+        let Some(uma) = self.uma.as_deref() else {
+            return Ok(false);
+        };
+        if uma.backed_fast.load(Ordering::Acquire) <= uma_shrink::BASE_PAGES {
+            return Ok(false);
+        }
+        if renders_unpublished || preparing_renders.load(Ordering::Acquire) != 0 {
+            UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let start = super::engine::now_ns();
+        let mut detached: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES] =
+            [const { None }; uma_shrink::DETACH_PIECES];
+        let mut freed_pieces = 0u64;
+        {
+            let mut inner = uma.inner.lock();
+            let backed = inner.backed;
+            if backed <= uma_shrink::BASE_PAGES {
+                return Ok(false);
+            }
+            super::regs::rmb();
+            self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+            let submitted = read64(&self.submitted, 0)?;
+            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
+            let render_out = active_render_passes
+                .load(Ordering::Acquire)
+                .saturating_add(preparing_renders.load(Ordering::Acquire));
+            if !uma_shrink::is_quiescent(submitted, completed, render_out) {
+                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            let w20 = self.descriptor.r32(0x20)?;
+            let w24 = self.descriptor.r32(0x24)?;
+            let w2c = self.descriptor.r32(0x2c)?;
+            UMA_SHRINK[9].store(u64::from(uma_shrink::ring_free(w20, w24)), Ordering::Relaxed);
+            if !uma_shrink::can_shrink(w20, w24, w2c, backed) {
+                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+
+            // 1. Rewrite state[0..2048] with base pages and zero list[4..16].
+            self.reset_uma_state_base(uma.pool_va)?;
+            for row_idx in uma_shrink::BASE_ROWS..uma_shrink::FULL_ROWS {
+                self.list
+                    .w64(row_idx * buffer::uma_pools::POOL_TABLE_STRIDE, 0)?;
+            }
+            super::regs::wmb();
+
+            // 2. Reset descriptor head/tail/seed/row_words to 0 / 2048 / 2048 / 32.
+            self.descriptor.w32(0x20, 0)?;
+            self.descriptor.w32(0x24, uma_shrink::BASE_PAGES)?;
+            self.descriptor.w32(0x2c, uma_shrink::BASE_PAGES)?;
+            self.descriptor.w32(
+                super::fw::graph::manager::ROW_WORDS,
+                super::fw::graph::pools::row_words(uma_shrink::BASE_PAGES),
+            )?;
+            super::regs::wmb();
+            self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+
+            // 3. Record shrunk state atomically before releasing backing.
+            inner.backed = uma_shrink::BASE_PAGES;
+            inner.want = uma_shrink::BASE_PAGES;
+            inner.last_w24 = uma_shrink::BASE_PAGES;
+            inner.last_completed = completed;
+            uma.backed_fast
+                .store(uma_shrink::BASE_PAGES, Ordering::Release);
+
+            // 4. Take pieces[0..6] so their UAT unmaps & page drops run outside inner lock.
+            for (dst, src) in detached.iter_mut().zip(inner.pieces.iter_mut()) {
+                if let Some(piece) = src.take() {
+                    *dst = Some(piece);
+                    freed_pieces += 1;
+                }
+            }
+        }
+        drop(detached);
+        let ns = super::engine::now_ns().wrapping_sub(start);
+        UMA_SHRINK[1].fetch_add(1, Ordering::Relaxed);
+        UMA_SHRINK[2].fetch_add(freed_pieces, Ordering::Relaxed);
+        UMA_SHRINK[8].fetch_max(ns, Ordering::Relaxed);
+        Ok(true)
+    }
+    /// Appends one 4 MiB render UMA piece at `backed..backed+1024` during re-grow while the
+    /// shared descriptor is quiescent and its circular ring is settled.
+    #[inline(never)]
+    fn uma_regrow_one(
+        &self,
+        uma: &UmaPoolState,
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        active_render_passes: &AtomicU32,
+        preparing_renders: &AtomicU32,
+        renders_unpublished: bool,
+    ) -> Result<bool> {
+        if renders_unpublished || preparing_renders.load(Ordering::Acquire) != 0 {
+            UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let backed = {
+            let inner = uma.inner.lock();
+            if inner.backed >= uma_shrink::FULL_PAGES {
+                return Ok(false);
+            }
+            super::regs::rmb();
+            self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+            let submitted = read64(&self.submitted, 0)?;
+            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
+            let render_out = active_render_passes
+                .load(Ordering::Acquire)
+                .saturating_add(preparing_renders.load(Ordering::Acquire));
+            if !uma_shrink::is_quiescent(submitted, completed, render_out) {
+                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            let w20 = self.descriptor.r32(0x20)?;
+            let w24 = self.descriptor.r32(0x24)?;
+            let w2c = self.descriptor.r32(0x2c)?;
+            UMA_SHRINK[9].store(u64::from(uma_shrink::ring_free(w20, w24)), Ordering::Relaxed);
+            if !uma_shrink::can_append(w20, w24, w2c, inner.backed) {
+                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            inner.backed
+        };
+
+        let piece_idx = ((backed - uma_shrink::BASE_PAGES) / uma_shrink::PIECE_PAGES) as usize;
+        if piece_idx >= uma_shrink::DETACH_PIECES {
+            return Err(ENOSPC);
+        }
+        let piece_va = uma.pool_va + u64::from(backed) * 0x1000;
+        let piece = Self::new_uma_piece(factory, vm, piece_va)?;
+
+        // Re-verify quiescence and ring cursors under lock after GFP_KERNEL allocation.
+        let mut inner = uma.inner.lock();
+        if inner.backed != backed || inner.pieces[piece_idx].is_some() {
+            return Ok(false);
+        }
+        super::regs::rmb();
+        self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+        let submitted2 = read64(&self.submitted, 0)?;
+        let completed2 = read64(&self.descriptor, uma_manager::COMPLETED)?;
+        let render_out2 = active_render_passes
+            .load(Ordering::Acquire)
+            .saturating_add(preparing_renders.load(Ordering::Acquire));
+        if !uma_shrink::is_quiescent(submitted2, completed2, render_out2) {
+            UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let w20_2 = self.descriptor.r32(0x20)?;
+        let w24_2 = self.descriptor.r32(0x24)?;
+        let w2c_2 = self.descriptor.r32(0x2c)?;
+        if !uma_shrink::can_append(w20_2, w24_2, w2c_2, backed) {
+            UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        inner.pieces[piece_idx] = Some(piece);
+
+        let base_row = (backed / uma_shrink::ROW_PAGES) as usize;
+        for r in 0..uma_shrink::PIECE_ROWS {
+            let row_idx = base_row + r;
+            let row_va = piece_va + (r as u64) * buffer::uma_pools::POOL_SIZE;
+            self.list.w64(
+                row_idx * buffer::uma_pools::POOL_TABLE_STRIDE,
+                buffer::uma_pools::row(row_va),
+            )?;
+        }
+        self.write_uma_state_ring(w24_2, piece_va)?;
+
+        super::regs::wmb();
+        let new_tail = uma_shrink::next_tail(w24_2, uma_shrink::PIECE_PAGES);
+        let new_backed = backed + uma_shrink::PIECE_PAGES;
+        self.descriptor.w32(0x24, new_tail)?;
+        self.descriptor.w32(0x2c, new_backed)?;
+        self.descriptor.w32(
+            super::fw::graph::manager::ROW_WORDS,
+            super::fw::graph::pools::row_words(new_backed),
+        )?;
+        super::regs::wmb();
+        self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+
+        inner.backed = new_backed;
+        inner.last_w24 = new_tail;
+        inner.last_completed = completed2;
+        uma.backed_fast.store(new_backed, Ordering::Release);
+        UMA_SHRINK[4].fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+    /// Fixed proactive re-grow for a shrunk render UMA pool in `SUBMIT` under `Cache::ready`
+    /// (`demand >= 4` / `renders_in_batch >= 4` / extension render tier / PB heap growth /
+    /// per-render ring churn `> backed / 2`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn uma_regrow_step(
+        &self,
+        factory: &Factory,
+        vm: &crate::mmu::Vm,
+        renders_in_batch: usize,
+        demand: usize,
+        ext_render: bool,
+        pb_grown: bool,
+        active_render_passes: &AtomicU32,
+        preparing_renders: &AtomicU32,
+        renders_unpublished: bool,
+    ) -> Result {
+        let Some(uma) = self.uma.as_deref() else {
+            return Ok(());
+        };
+        if uma.backed_fast.load(Ordering::Acquire) >= uma_shrink::FULL_PAGES {
+            return Ok(());
+        }
+
+        let target = {
+            let mut inner = uma.inner.lock();
+            let backed = inner.backed;
+            if backed >= uma_shrink::FULL_PAGES {
+                return Ok(());
+            }
+            let mut want = uma_shrink::want_pages(
+                backed,
+                renders_in_batch,
+                demand,
+                ext_render,
+                pb_grown,
+                0,
+            );
+            if inner.want > want {
+                want = inner.want;
+            }
+
+            super::regs::rmb();
+            self.descriptor.sync_for_cpu(0, uma_manager::SIZE)?;
+            let submitted = read64(&self.submitted, 0)?;
+            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
+            let render_out = active_render_passes
+                .load(Ordering::Acquire)
+                .saturating_add(preparing_renders.load(Ordering::Acquire));
+            if renders_unpublished || !uma_shrink::is_quiescent(submitted, completed, render_out) {
+                if want > backed {
+                    inner.want = inner.want.max(want);
+                    UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+
+            let w24 = self.descriptor.r32(0x24)?;
+            let delta_w24 = if w24 < uma_shrink::RING_CAPACITY {
+                uma_shrink::ring_delta(inner.last_w24, w24)
+            } else {
+                0
+            };
+            let churn = uma_shrink::per_render_churn(delta_w24, completed, inner.last_completed);
+            let churn_want = uma_shrink::want_pages(
+                backed,
+                renders_in_batch,
+                demand,
+                ext_render,
+                pb_grown,
+                churn,
+            );
+            if churn_want > want {
+                want = churn_want;
+            }
+
+            // Always advance last_w24 and last_completed atomically on quiescent observation.
+            if w24 < uma_shrink::RING_CAPACITY {
+                inner.last_w24 = w24;
+            }
+            inner.last_completed = completed;
+
+            if want <= backed {
+                return Ok(());
+            }
+            inner.want = inner.want.max(want);
+            want.min(uma_shrink::FULL_PAGES)
+        };
+
+        let start = super::engine::now_ns();
+        let mut added = 0u32;
+        while uma.backed_fast.load(Ordering::Acquire) < target {
+            match self.uma_regrow_one(
+                uma,
+                factory,
+                vm,
+                active_render_passes,
+                preparing_renders,
+                renders_unpublished,
+            ) {
+                Ok(true) => added += 1,
+                Ok(false) => break,
+                Err(e) => {
+                    UMA_SHRINK[5].fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        if added > 0 {
+            let ns = super::engine::now_ns().wrapping_sub(start);
+            UMA_SHRINK[3].fetch_add(1, Ordering::Relaxed);
+            UMA_SHRINK[8].fetch_max(ns, Ordering::Relaxed);
+        }
+        Ok(())
+    }
 }
 /// Maps one contiguous PB heap extension chunk (`start_block..start_block + blocks`) inside the
 /// VM's 256 MiB [`client::PB_HEAP_SIZE`] window so demand-grown heaps extend seamlessly after the
@@ -388,9 +886,28 @@ impl PoolSet {
     }
     /// Base render allocator units mapped at per-VM local VA indices `0..BASE_PB_SLOTS` and
     /// bound to device-wide physical PB/UMA slots `slots`.
+    #[allow(dead_code)]
     pub(crate) fn new_with_slots(
         o: &mut Objects,
         fw_factory: &Factory,
+        slots: [usize; sizes::BASE_PB_SLOTS],
+    ) -> Result<Self> {
+        Self::new_with_slots_inner(o, fw_factory, None, slots)
+    }
+    /// Base render allocator units started full at 32 MiB (`8 MiB` base + `6 x 4 MiB` detachable
+    /// pieces) so idle VMs can shrink to 8 MiB per base allocator after 5 s of render quiescence.
+    pub(crate) fn new_with_slots_shrinkable(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        vm: &crate::mmu::Vm,
+        slots: [usize; sizes::BASE_PB_SLOTS],
+    ) -> Result<Self> {
+        Self::new_with_slots_inner(o, fw_factory, Some(vm), slots)
+    }
+    fn new_with_slots_inner(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        shrink_vm: Option<&crate::mmu::Vm>,
         slots: [usize; sizes::BASE_PB_SLOTS],
     ) -> Result<Self> {
         // The firmware copes with a full PB without the host (its overflow counters move and
@@ -405,7 +922,16 @@ impl PoolSet {
         )?;
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
         for (local, &hw_slot) in slots.iter().enumerate() {
-            units.push(
+            let unit = if let Some(vm) = shrink_vm {
+                Allocator::new_at_shrinkable(
+                    o,
+                    fw_factory,
+                    vm,
+                    local as u64,
+                    hw_slot as u32,
+                    &heap,
+                )?
+            } else {
                 Allocator::new_at(
                     o,
                     fw_factory,
@@ -413,9 +939,9 @@ impl PoolSet {
                     hw_slot as u32,
                     &heap,
                     Placement::Base,
-                )?,
-                GFP_KERNEL,
-            )?;
+                )?
+            };
+            units.push(unit, GFP_KERNEL)?;
         }
         Ok(Self {
             units,
@@ -662,6 +1188,34 @@ impl Pools {
     #[allow(dead_code)]
     pub(crate) fn slot_inflight(&self, k: usize) -> u32 {
         self.inflight.get(k).copied().unwrap_or(0)
+    }
+    /// Whether physical PB/UMA allocator slot `k` is firmware-cache safe to shrink for
+    /// `uma_lease`: never-published allocators are immediately safe; published allocators require
+    /// `k` to have no active, pending, or quarantined work and either another lease has displaced
+    /// `uma_lease` from `retained_uma[k]` or `gfx_powered_off` is true.
+    #[allow(dead_code)]
+    pub(crate) fn uma_slot_shrink_safe(
+        &self,
+        k: usize,
+        uma_lease: &Arc<RenderUmaLease>,
+        published: bool,
+        gfx_powered_off: bool,
+    ) -> bool {
+        if k >= sizes::PB_SLOTS {
+            return false;
+        }
+        if !published {
+            return true;
+        }
+        let slot_free = !self.quarantined[k]
+            && self.inflight[k] == 0
+            && self.pending_vms[k].is_none()
+            && self.pending_uma[k].is_none();
+        let displaced = !self
+            .retained_uma[k]
+            .as_ref()
+            .is_some_and(|retained| Arc::ptr_eq(retained, uma_lease));
+        uma_shrink::fw_cache_safe(slot_free, displaced, gfx_powered_off)
     }
     /// Whether slot `k` is healthy, idle, and either fresh or displaced: a render of another
     /// slot published after `k`'s newest render retired normally ([`Self::retire_flight`]).

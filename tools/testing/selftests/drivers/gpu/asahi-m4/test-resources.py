@@ -41,12 +41,12 @@ extern crate self as kernel;
 #[derive(Copy,Clone,Debug,Eq,PartialEq)] pub struct Error(i32);
 pub const EINVAL:Error=Error(22); pub const EAGAIN:Error=Error(11); pub const E2BIG:Error=Error(7);
 pub const EBUSY:Error=Error(16); pub const EOVERFLOW:Error=Error(75); pub const EIO:Error=Error(5);
-pub const ENOMEM:Error=Error(12);
+pub const ENOMEM:Error=Error(12); pub const ENOSPC:Error=Error(28);
 pub const ETIMEDOUT:Error=Error(110);pub const ERESTARTSYS:Error=Error(512);
 pub const GFP_KERNEL:u32=0;
 pub type Result<T=()> = std::result::Result<T,Error>;
 macro_rules! init { ($($tt:tt)*) => { $($tt)* }; }
-pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ETIMEDOUT,ERESTARTSYS};}
+pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ENOSPC,ETIMEDOUT,ERESTARTSYS};}
 std::thread_local!{
     pub static FAIL_KBOX_UNINIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub static FAIL_KVEC_RESERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
@@ -66,6 +66,11 @@ impl<T>KBox<T>{
         b.0.write(x);
         // SAFETY: `write` just initialized `b.0`.
         Self(unsafe{Box::from_raw(Box::into_raw(b.0).cast::<T>())})
+    }
+}
+impl<T>KBox<core::mem::MaybeUninit<T>>{
+    pub unsafe fn assume_init(self)->KBox<T>{
+        KBox(unsafe{Box::from_raw(Box::into_raw(self.0).cast::<T>())})
     }
 }
 impl<T>std::ops::Deref for KBox<T>{type Target=T;fn deref(&self)->&T{&self.0}}
@@ -164,6 +169,7 @@ pub mod g16 {
         impl FwObject{
             pub fn view(o:&Arc<Self>,offset:usize,size:usize)->Result<Arc<Self>>{Arc::new(Self{class:o.class,client_leaf:None,va:o.va+offset as u64,gva:None,lower_gva:None,lower_leaf:None,size,mapped:o.mapped,offset:o.offset+offset,data:o.data.clone(),fills:std::sync::Mutex::new(Vec::new()),fail_fill:std::sync::atomic::AtomicBool::new(false),write_bytes:std::sync::atomic::AtomicUsize::new(0),reads:std::sync::atomic::AtomicUsize::new(0)},0)}
             pub fn write(&self,o:usize,b:&[u8])->Result{self.write_bytes.fetch_add(b.len(),std::sync::atomic::Ordering::Relaxed);let mut d=self.data.lock().unwrap();d[self.offset+o..self.offset+o+b.len()].copy_from_slice(b);Ok(())}
+            pub fn sync_for_cpu(&self,_o:usize,_n:usize)->Result{Ok(())}
             pub fn fill(&self,o:usize,v:u8,n:usize)->Result{if self.fail_fill.swap(false,std::sync::atomic::Ordering::Relaxed){return Err(EIO);}self.fills.lock().unwrap().push((o,n));let mut d=self.data.lock().unwrap();d[self.offset+o..self.offset+o+n].fill(v);Ok(())}
             pub fn w32(&self,o:usize,v:u32)->Result{self.write(o,&v.to_le_bytes())}
             pub fn w64(&self,o:usize,v:u64)->Result{self.write(o,&v.to_le_bytes())}
@@ -187,6 +193,7 @@ pub mod g16 {
         }
         impl Factory{
             pub fn objects(&self,_:&super::vm::MockVm)->Objects{Objects::new()}
+            pub fn objects_into(&self,vm:&super::vm::MockVm,dst:&mut core::mem::MaybeUninit<Objects>){dst.write(self.objects(vm));}
             pub fn fw_objects(&self)->Objects{Objects::new()}
             pub fn persistent_objects(&self)->Objects{
                 if let Some(w)=NEXT_PERSISTENT_WINDOW.with(|nw|nw.borrow_mut().take()){
@@ -386,7 +393,45 @@ pub mod g16 {
         use crate::sync::{Arc,UniqueArc};
         use super::object::{Factory,FwObject,Objects};
         __RENDER_PB_POOLS__
+        pub(crate) struct UmaPiece {
+            pub(crate) _pool: Arc<FwObject>,
+            pub(crate) _objects: KBox<Objects>,
+        }
+        pub(crate) struct UmaPoolPieces {
+            pub(crate) backed: u32,
+            pub(crate) want: u32,
+            pub(crate) last_w24: u32,
+            pub(crate) last_completed: u64,
+            pub(crate) pieces: [Option<KBox<UmaPiece>>; super::pools::uma_shrink::DETACH_PIECES],
+        }
+        pub(crate) struct UmaPoolState {
+            pub(crate) pool_va: u64,
+            pub(crate) backed_fast: AtomicU32,
+            pub(crate) inner: crate::sync::Mutex<UmaPoolPieces>,
+        }
+        impl UmaPoolState {
+            pub(crate) fn new(
+                pool_va: u64,
+                pieces: [Option<KBox<UmaPiece>>; super::pools::uma_shrink::DETACH_PIECES],
+            ) -> Result<Arc<Self>> {
+                Arc::new(
+                    Self {
+                        pool_va,
+                        backed_fast: AtomicU32::new(super::pools::uma_shrink::FULL_PAGES),
+                        inner: crate::sync::Mutex::new(UmaPoolPieces {
+                            backed: super::pools::uma_shrink::FULL_PAGES,
+                            want: super::pools::uma_shrink::FULL_PAGES,
+                            last_w24: super::pools::uma_shrink::FULL_PAGES,
+                            last_completed: 0,
+                            pieces,
+                        }),
+                    },
+                    0,
+                )
+            }
+        }
         use super::slots::Placement;
+        use super::engine;
         __SHARED_COMPUTE_UMA__
         __COMPUTE_UMA_OCCUPANCY__
         pub struct PassDirty<'a>{pub tpc:&'a AtomicU64,pub tilemap:&'a AtomicU64,pub tilemap_last:&'a AtomicU64,pub tilemap_clean:&'a AtomicU64,pub heap:&'a AtomicU64}
@@ -466,6 +511,7 @@ pub mod g16 {
 
         pub(crate) mod reservations {
             use super::{ComputeArena as ComputeUnitSet, PoolExtArena, RenderArena};
+            use core::sync::atomic::AtomicU64;
             pub(crate) struct SharedComputeUma;
             use crate::{
                 device::Device,
@@ -508,6 +554,7 @@ pub mod g16 {
                 standby_available: CondVar,
                 closed: AtomicBool,
                 active_render_passes: AtomicU32,
+                render_idle_since_ns: AtomicU64,
                 shared: Arc<Shared>,
             }
             impl Standby {
@@ -527,6 +574,7 @@ pub mod g16 {
                         standby_available: CondVar::new(),
                         closed: AtomicBool::new(false),
                         active_render_passes: AtomicU32::new(0),
+                        render_idle_since_ns: AtomicU64::new(0),
                         shared,
                     }
                 }
@@ -579,6 +627,7 @@ pub mod g16 {
                     standby_available: CondVar::new(),
                     closed: AtomicBool::new(false),
                     active_render_passes: AtomicU32::new(credits),
+                    render_idle_since_ns: AtomicU64::new(0),
                     shared: shared.clone(),
                 }, 0).unwrap();
                 let (vm, released) = MockVm::tracked(cache.clone());
@@ -689,12 +738,24 @@ pub mod g16 {
         }
     }
     pub mod boot {pub fn eproto()->crate::Error{crate::Error(71)}}
+    pub mod regs {
+        pub fn rmb() {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        pub fn wmb() {
+            super::engine::wmb();
+        }
+    }
     pub mod engine {
-        use core::sync::atomic::{AtomicU32, Ordering};
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
         pub static WMB_CALLS: AtomicU32 = AtomicU32::new(0);
+        pub static NOW_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
         pub fn wmb() {
             WMB_CALLS.fetch_add(1, Ordering::SeqCst);
             core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        pub fn now_ns() -> u64 {
+            NOW_NS.fetch_add(1000, Ordering::Relaxed)
         }
     }
     // Arenas here have the two base units.
@@ -4463,6 +4524,78 @@ pub mod g16 {
         drop(uma_a);
     }
 
+    #[test]
+    fn render_uma_start_full_idle_shrink_and_regrow_lifecycle() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use g16::fw::graph;
+        use g16::pools::{uma_shrink, PoolSet, Pools};
+        let mut o = Objects::new();
+        let factory = g16::object::Factory;
+        let vm = g16::vm::MockVm::new();
+        let pools = PoolSet::new_with_slots_shrinkable(&mut o, &factory, &vm, [0, 1]).unwrap();
+        let unit0 = pools.unit(0).unwrap();
+        let unit1 = pools.unit(1).unwrap();
+        assert!(unit0.uma_can_shrink());
+        assert!(!unit0.uma_is_shrunk());
+        assert!(!unit0.published());
+
+        let active = AtomicU32::new(0);
+        let preparing = AtomicU32::new(0);
+        // Active or preparing or unpublished renders block idle shrink.
+        active.store(1, Ordering::Release);
+        assert!(!unit0.uma_shrink_idle(&active, &preparing, false).unwrap());
+        active.store(0, Ordering::Release);
+        preparing.store(1, Ordering::Release);
+        assert!(!unit0.uma_shrink_idle(&active, &preparing, false).unwrap());
+        preparing.store(0, Ordering::Release);
+        assert!(!unit0.uma_shrink_idle(&active, &preparing, true).unwrap());
+
+        // Quiescent shrink reduces 8192 -> 2048 pages and updates descriptor ROW_WORDS (128 -> 32).
+        let desc = find_va(unit0.refs().unwrap().uma_mgr[0]);
+        assert_eq!(desc.r32(0x24).unwrap(), uma_shrink::FULL_PAGES);
+        assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::FULL_PAGES);
+        assert_eq!(desc.r32(graph::manager::ROW_WORDS).unwrap(), 128);
+        assert!(unit0.uma_shrink_idle(&active, &preparing, false).unwrap());
+        assert!(!unit0.uma_can_shrink());
+        assert!(unit0.uma_is_shrunk());
+        assert_eq!(desc.r32(0x20).unwrap(), 0);
+        assert_eq!(desc.r32(0x24).unwrap(), uma_shrink::BASE_PAGES);
+        assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::BASE_PAGES);
+        assert_eq!(desc.r32(graph::manager::ROW_WORDS).unwrap(), 32);
+
+        // Light desktop submits stay at 8 MiB (2048 pages).
+        unit0
+            .uma_regrow_step(&factory, &vm, 1, 2, false, false, &active, &preparing, false)
+            .unwrap();
+        assert!(unit0.uma_is_shrunk());
+        assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::BASE_PAGES);
+
+        // Simulate ring wrap before heavy re-grow trigger (demand >= 4).
+        desc.w32(0x20, 15872).unwrap();
+        desc.w32(0x24, (15872 + uma_shrink::BASE_PAGES) & uma_shrink::RING_MASK)
+            .unwrap();
+        unit0
+            .uma_regrow_step(&factory, &vm, 4, 4, false, false, &active, &preparing, false)
+            .unwrap();
+        assert!(!unit0.uma_is_shrunk());
+        assert!(unit0.uma_can_shrink());
+        assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::FULL_PAGES);
+        assert_eq!(desc.r32(graph::manager::ROW_WORDS).unwrap(), 128);
+        assert_eq!(
+            uma_shrink::ring_free(desc.r32(0x20).unwrap(), desc.r32(0x24).unwrap()),
+            uma_shrink::FULL_PAGES
+        );
+
+        // Firmware-cache safety: unpublished slot is safe even with GFX on; published retained
+        // slot requires displacement or GFX power-off.
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let p = Pools::new(&dev);
+        assert!(p.uma_slot_shrink_safe(1, &unit1.uma_lease(), false, false));
+        assert!(p.uma_slot_shrink_safe(0, &unit0.uma_lease(), true, true));
+        // Displaced (retained_uma[0] is None, not unit0's lease) is also safe.
+        assert!(p.uma_slot_shrink_safe(0, &unit0.uma_lease(), true, false));
+    }
+
 }
 '''
 poll_source = (production/'poll.rs').read_text()
@@ -4721,7 +4854,7 @@ for command in [
     (out/'resource-host.log').write_text(log)
     if result.returncode:
         raise SystemExit(result.returncode)
-files = ['graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
+files = ['graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'pools/uma_shrink.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
 test_count = int(next(line.split()[3] for line in log.splitlines() if line.startswith('test result: ok.')))
 (out/'resource-host.json').write_text(json.dumps({
     'result': 'pass', 'tests': test_count,
