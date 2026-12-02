@@ -8591,20 +8591,25 @@ int apple_dart_display_restore(struct device *dev)
 	if (!dart->restore_pending)
 		return 0;
 	WRITE_ONCE(dart->restore_pending, false);
-	ret = apple_dart_system_resume(dev);
-	if (ret || !dart->locked) {
+	{
+		ktime_t adopt_start = ktime_get();
+
+		ret = apple_dart_system_resume(dev);
+		if (ret || !dart->locked) {
+			if (ret)
+				dev_err(dev, "deferred hibernation restore failed: %d\n", ret);
+			return ret;
+		}
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			return ret;
+		ret = apple_dart_reimport_locked(dart);
+		pm_runtime_put(dev);
 		if (ret)
-			dev_err(dev, "deferred hibernation restore failed: %d\n", ret);
-		return ret;
+			WRITE_ONCE(dart->restore_pending, true);
+		dev_info(dev, "hibernation restore at consumer power-up: %d in %lld us\n",
+			 ret, ktime_to_us(ktime_sub(ktime_get(), adopt_start)));
 	}
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0)
-		return ret;
-	ret = apple_dart_reimport_locked(dart);
-	pm_runtime_put(dev);
-	if (ret)
-		WRITE_ONCE(dart->restore_pending, true);
-	dev_info(dev, "hibernation restore at consumer power-up: %d\n", ret);
 #endif
 	return ret;
 }

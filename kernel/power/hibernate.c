@@ -677,7 +677,16 @@ int hibernation_snapshot(int platform_mode)
 		swsusp_free();
 
 	msg = hibernate_resume_event(error);
-	dpm_resume(msg);
+	if (!in_suspend) {
+		ktime_t devices_start = ktime_get();
+		s64 devices_ms;
+
+		dpm_resume(msg);
+		devices_ms = ktime_ms_delta(ktime_get(), devices_start);
+		pr_info("device restore took %lld ms\n", devices_ms);
+	} else {
+		dpm_resume(msg);
+	}
 
 	if (error || !in_suspend)
 		pm_restore_gfp_mask();

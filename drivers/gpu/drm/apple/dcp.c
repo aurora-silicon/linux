@@ -9,6 +9,7 @@
 #include <linux/completion.h>
 #include <linux/component.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/device/driver.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-fence.h>
@@ -3464,8 +3465,9 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	/* Without a sink the link is configured once one arrives. */
 	left = wait_for_completion_timeout(&dptx->linkcfg_completion,
 					   DPTX_CONNECT_TIMEOUT);
-	if (!left)
-		dev_dbg(dcp->dev, "DPTX port %u: no link configuration yet\n", port);
+	dev_info(dcp->dev, "DPTX port %u: link configuration %s after %u ms\n",
+		 port, left ? "ready" : "not ready",
+		 jiffies_to_msecs(DPTX_CONNECT_TIMEOUT - left));
 
 	usleep_range(5, 10);
 
@@ -12599,23 +12601,23 @@ static void dcp_hib_ext_link_up(struct apple_dcp *dcp, const char *when)
 	display = dcp_hib_ext_has_display(dcp);
 
 	dcp_hib_ext_put(dcp, true, display);
-	if (display &&
-	    !wait_event_timeout(dcp_hib_ext_wq, dcp_hib_ext_settled(),
-				DCP_HIB_READY_TIMEOUT))
-		dev_warn(dcp->dev,
-			 "hibernation %s: other display processors not up after 10 s (%d starting, %d idle), connecting anyway\n",
-			 when, atomic_read(&dcp_hib_ext_starting),
-			 atomic_read(&dcp_hib_ext_idle));
+	{
+		ktime_t link_start = ktime_get();
 
-	dcp_hib_ext_relink(dcp);
-	dcp_hib_ext_put(dcp, false, true);
-	dev_dbg(dcp->dev,
-		"hibernation %s: external link replayed: display %d, route %s, cable %d, DPTX port 0 connected %d\n",
-		when, display,
-		READ_ONCE(dcp->active_typec_route) ? "Type-C" :
-		dcp->fixed_phy ? "fixed" : "none",
-		READ_ONCE(dcp->typec_cable_connected),
-		READ_ONCE(dcp->dptxport[0].connected));
+		if (display &&
+		    !wait_event_timeout(dcp_hib_ext_wq, dcp_hib_ext_settled(),
+					DCP_HIB_READY_TIMEOUT))
+			dev_warn(dcp->dev,
+				 "hibernation %s: other display processors not up after 10 s (%d starting, %d idle), connecting anyway\n",
+				 when, atomic_read(&dcp_hib_ext_starting),
+				 atomic_read(&dcp_hib_ext_idle));
+
+		dcp_hib_ext_relink(dcp);
+		dcp_hib_ext_put(dcp, false, true);
+		dev_info(dcp->dev,
+			 "hibernation %s: external link replayed in %lld ms (display %d)\n",
+			 when, ktime_ms_delta(ktime_get(), link_start), display);
+	}
 }
 
 /*

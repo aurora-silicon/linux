@@ -766,6 +766,7 @@ impl Firmware {
             move |e: &Error| dev_err!(dev.as_ref(), "GPU cold boot failed at {}: {:?}\n", step, e)
         };
         let drm = (*shared.drm.lock()).clone().ok_or(ENODEV)?;
+        let t0 = super::now_ns();
 
         // Everything that can fail without the hardware first.
         let rings = super::channel::Rings::new(
@@ -837,6 +838,7 @@ impl Firmware {
         // zero would clear pool backing, metrics, PB headers and other
         // objects that are still reused. Only the targeted firmware-visible
         // resets belong here: retire, publication cursors, and stamps.
+        let tables_ns = super::now_ns().saturating_sub(t0);
         self.raise().inspect_err(at("raise"))?;
         self.bridge(true).inspect_err(at("bridge"))?;
         self.auto_on().inspect_err(at("auto on"))?;
@@ -893,6 +895,7 @@ impl Firmware {
         }
         let ack = shared.variant.init_ack;
         self.primary.init(self.init.root_va(Role::Primary)?, ack).inspect_err(at("init"))?;
+        let boot_ns = super::now_ns().saturating_sub(t0);
 
         if ack == super::fw::variant::InitAck::Status {
             super::Gpu::wait_for_init_accepted(
@@ -901,6 +904,7 @@ impl Firmware {
                 &self.primary,
             ).inspect_err(at("accepted"))?;
         }
+        let accepted_ns = super::now_ns().saturating_sub(t0);
         if let Some(secondary) = self.secondary.as_mut() {
             secondary.init(self.init.root_va(Role::Secondary)?, ack)?;
         }
@@ -914,6 +918,7 @@ impl Firmware {
                 self.secondary.as_ref(),
             ).inspect_err(at("opening"))?;
         }
+        let opening_ns = super::now_ns().saturating_sub(t0);
         self.uat.activate_render_context(&self._render_global).inspect_err(at("render context"))?;
 
         shared
@@ -932,6 +937,14 @@ impl Firmware {
                 first
             );
         }
+        dev_info!(
+            shared.dev.as_ref(),
+            "GPU cold-boot steps: tables {} us, firmware up {} us, init accepted {} us, opening {} us\n",
+            tables_ns / 1000,
+            boot_ns.saturating_sub(tables_ns) / 1000,
+            accepted_ns.saturating_sub(boot_ns) / 1000,
+            opening_ns.saturating_sub(accepted_ns) / 1000
+        );
         Ok(())
     }
 }
