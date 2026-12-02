@@ -663,7 +663,7 @@ static inline struct dma_fence *__dma_fence_unwrap_merge(unsigned int n,
 }
 
 static struct dma_fence stub_fence = {
-	.status = 1,
+	.signaled = true,
 	.refcount = 1,
 };
 
@@ -691,7 +691,8 @@ static inline struct dma_fence *asahi_g17_barrier_create(struct dma_fence *const
 	mock_barrier_count = count;
 	for (i = 0; i < count; ++i)
 		mock_barrier_children[i] = fences[i];
-	mock_barrier.status = 0;
+	mock_barrier.signaled = false;
+	mock_barrier.error = 0;
 	mock_barrier.refcount = 1;
 	return &mock_barrier;
 }
@@ -838,7 +839,7 @@ int main(void)
 		for (i = 0; i < 4; ++i) {
 			f[i].context = 100 + i;
 			f[i].seqno = 1;
-			f[i].status = 1;
+			f[i].signaled = true;
 			in[i] = &f[i];
 		}
 		mock_barrier_calls = 0;
@@ -848,10 +849,10 @@ int main(void)
 		dma_fence_put(m);
 
 		/* Multiple unsignalled fences on one context coalesce to latest without barrier. */
-		f[0].context = 200; f[0].seqno = 3; f[0].status = 0;
-		f[1].context = 200; f[1].seqno = 9; f[1].status = 0;
-		f[2].context = 200; f[2].seqno = 5; f[2].status = 0;
-		f[3].context = 201; f[3].seqno = 1; f[3].status = 1;
+		f[0].context = 200; f[0].seqno = 3; f[0].signaled = false;
+		f[1].context = 200; f[1].seqno = 9; f[1].signaled = false;
+		f[2].context = 200; f[2].seqno = 5; f[2].signaled = false;
+		f[3].context = 201; f[3].seqno = 1; f[3].signaled = true;
 		in[0] = &f[0]; in[1] = &f[1]; in[2] = &f[2]; in[3] = &f[3]; in[4] = &f[1];
 		m = asahi_g17_merge_fences(in, 5);
 		assert(m == &f[1]);
@@ -859,7 +860,7 @@ int main(void)
 		dma_fence_put(m);
 
 		/* Already-signalled error fence alone -> preserved directly, never dropped. */
-		f[4].context = 300; f[4].seqno = 1; f[4].status = -5;
+		f[4].context = 300; f[4].seqno = 1; f[4].signaled = true; f[4].error = -5;
 		in[0] = &f[3]; in[1] = &f[4];
 		m = asahi_g17_merge_fences(in, 2);
 		assert(m == &f[4]);
@@ -867,9 +868,9 @@ int main(void)
 		dma_fence_put(m);
 
 		/* Already-signalled error fence + unsignalled fences -> barrier includes error + latest per context. */
-		f[5].context = 400; f[5].seqno = 2; f[5].status = 0;
-		f[6].context = 401; f[6].seqno = 7; f[6].status = 0;
-		f[7].context = 401; f[7].seqno = 4; f[7].status = 0;
+		f[5].context = 400; f[5].seqno = 2; f[5].signaled = false;
+		f[6].context = 401; f[6].seqno = 7; f[6].signaled = false;
+		f[7].context = 401; f[7].seqno = 4; f[7].signaled = false;
 		in[0] = &f[3]; in[1] = &f[5]; in[2] = &f[4]; in[3] = &f[6]; in[4] = &f[7];
 		m = asahi_g17_merge_fences(in, 5);
 		assert(m == &mock_barrier);
@@ -890,7 +891,7 @@ int main(void)
 			for (k = 0; k < 70; ++k) {
 				many[k].context = 1000 + (uint64_t)k;
 				many[k].seqno = 1;
-				many[k].status = 0;
+				many[k].signaled = false;
 				many[k].refcount = 1;
 				many_in[k] = &many[k];
 			}
@@ -957,6 +958,7 @@ typedef int64_t ktime_t;
 #define GFP_ATOMIC 0
 #define __GFP_NOWARN 0
 #define ENOENT 2
+#define EINVAL 22
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define READ_ONCE(x) (x)
@@ -1108,6 +1110,25 @@ static int dma_fence_signal(struct dma_fence *f)
 		cb->func(f, cb);
 	}
 	return 0;
+}
+/* Main signals through signal_with_error(): set the error and signal under the lock. */
+static bool dma_fence_begin_signalling(void) { return true; }
+static void dma_fence_end_signalling(bool cookie) { (void)cookie; }
+#define dma_fence_lock_irqsave(f, fl) ((void)(f), (fl) = 0)
+#define dma_fence_unlock_irqrestore(f, fl) ((void)(f), (void)(fl))
+static void dma_fence_set_error(struct dma_fence *f, int error)
+{
+	/* As in the kernel: only before the signal, and only a negative errno. */
+	assert(!(f->flags & 1));
+	assert(error < 0);
+	f->error = error;
+}
+static int dma_fence_signal_locked(struct dma_fence *f)
+{
+	/* Signalling a fence that has already signalled is refused, as in the kernel. */
+	if (f->flags & 1)
+		return -EINVAL;
+	return dma_fence_signal(f);
 }
 static bool dma_fence_is_signaled(struct dma_fence *f)
 {

@@ -183,7 +183,7 @@ struct dma_fence *asahi_g17_merge_fences(struct dma_fence *const *fences, size_t
 
 		if (!f)
 			continue;
-		status = dma_fence_get_status(f);
+		status = asahi_g17_fence_status(f);
 		if (status > 0)
 			continue;
 		if (status < 0) {
