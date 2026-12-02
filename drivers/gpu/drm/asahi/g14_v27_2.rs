@@ -1705,12 +1705,19 @@ impl Runtime {
                       generation, error, slot, &events[..seen], entries, shown, what,
                       blamed.stamps[0], second, blamed.stamps[1],
                       blamed.owner.process(), blamed.owner.pid);
-            for &(flags, target) in shown {
-                dev_warn!(self.dev, "GPU: recovery {}: entry {:#x} -> {:?}, stamp {:#x}\n",
-                          generation, flags, g14_v27_2_abi::snapshot_detail(flags), target);
-            }
-            if work == Stopped::Render {
-                self.log_render_recovery(state);
+            // Clients can cause recoveries: limit the reports that take several lines.
+            let (log, suppressed) = self.graph.fault_log_ratelimit();
+            if log {
+                if suppressed > 0 {
+                    dev_warn!(self.dev, "GPU: (+{} suppressed recovery reports)\n", suppressed);
+                }
+                for &(flags, target) in shown {
+                    dev_warn!(self.dev, "GPU: recovery {}: entry {:#x} -> {:?}, stamp {:#x}\n",
+                              generation, flags, g14_v27_2_abi::snapshot_detail(flags), target);
+                }
+                if work == Stopped::Render {
+                    self.log_render_recovery(state);
+                }
             }
             if stopped_tiler {
                 if let Some(flight) = state.rendering.as_ref() {
@@ -1768,6 +1775,7 @@ impl Runtime {
                     }
                 }
                 if start.elapsed() > Delta::from_millis(RECOVERY_DRAIN_MS) {
+                    // Fails all work, so this is reported once.
                     dev_err!(self.dev, "GPU: stopped work did not leave the queue\n");
                     state.root.log_timeout(&self.dev);
                     if work == Stopped::Render {
