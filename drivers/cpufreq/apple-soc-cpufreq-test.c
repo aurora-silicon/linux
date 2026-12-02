@@ -273,14 +273,7 @@ static void cft_test_layout_invariants(struct kunit *test)
 		if (info->verify_transition)
 			KUNIT_EXPECT_EQ_MSG(test, info->ps1_mask, APPLE_DVFS_CMD_PS1,
 					    "%s", id->compatible);
-		/* Idle parking hands its restore to lazy verification. */
-		if (info->park_idle)
-			KUNIT_EXPECT_TRUE_MSG(test, info->verify_transition, "%s",
-					      id->compatible);
 	}
-	/* The SoCs whose clusters park. */
-	KUNIT_EXPECT_TRUE(test, soc_t6050_info.park_idle);
-	KUNIT_EXPECT_FALSE(test, soc_t8140_info.park_idle);
 }
 
 struct cft_write {
@@ -1584,10 +1577,18 @@ static void cft_cpu1_join(struct kunit *test, struct cft_cpu1 *t)
 }
 
 /* The last CPU to idle parks; the first to wake restores cpufreq's request. */
-static void cft_test_park_restore(struct kunit *test)
+static void cft_check_park_restore(struct kunit *test,
+				   const struct apple_soc_cpufreq_info *info)
 {
-	struct cft_ctx *ctx = cft_park_setup(test);
-	struct apple_cpu_priv *priv = ctx->priv;
+	struct cpumask cpus;
+	struct cft_ctx *ctx;
+	struct apple_cpu_priv *priv;
+
+	cpumask_clear(&cpus);
+	cpumask_set_cpu(0, &cpus);
+	cpumask_set_cpu(1, &cpus);
+	ctx = cft_park_setup_on(test, info, &cpus);
+	priv = ctx->priv;
 
 	KUNIT_EXPECT_TRUE(test, cft_park_enter(ctx, 0, KTIME_MAX, S64_MAX));
 	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
@@ -1609,7 +1610,7 @@ static void cft_test_park_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
 	KUNIT_EXPECT_EQ(test, priv->restores, 1);
 	KUNIT_EXPECT_EQ(test, ktime_us_delta(priv->verify_deadline, priv->write_time),
-			soc_t6050_info.transition_timeout_us);
+			apple_soc_cpufreq_timeout(info));
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
 	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
 	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
@@ -1622,6 +1623,19 @@ static void cft_test_park_restore(struct kunit *test)
 	/* And it parks again. */
 	KUNIT_EXPECT_TRUE(test, cft_park_both(ctx));
 	KUNIT_EXPECT_EQ(test, priv->parks, 2);
+}
+
+static void cft_test_park_restore(struct kunit *test)
+{
+	static const struct apple_soc_cpufreq_info *const park_socs[] = {
+		&soc_t6050_info,
+		&soc_t8140_info,
+		&soc_t8142_info,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(park_socs); i++)
+		cft_check_park_restore(test, park_socs[i]);
 }
 
 /* Both CPUs idle for long, and the cluster must not park, because of @why. */
@@ -2497,15 +2511,31 @@ static void cft_test_get(struct kunit *test)
 /* A parked cluster reports the request it returns to. */
 static void cft_test_get_parked(struct kunit *test)
 {
+	static const struct apple_soc_cpufreq_info *const park_socs[] = {
+		&soc_t6050_info,
+		&soc_t8142_info,
+	};
 	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+	bool prev_fast_switch;
+	unsigned int i;
 
-	cft_live_priv->info = &soc_t6050_info;
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	prev_fast_switch = policy->fast_switch_enabled;
+	policy->fast_switch_enabled = true;
+
 	cft_live_priv->expected_pstate = 10;
 	cft_set_cmd(cft_live_regs, 1);
-	cft_live_priv->parked = true;
-	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_get_rate(cpu), 2400000);
-	cft_live_priv->parked = false;
-	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_get_rate(cpu), 600000);
+	for (i = 0; i < ARRAY_SIZE(park_socs); i++) {
+		cft_live_priv->info = park_socs[i];
+		cft_live_priv->parked = true;
+		KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_get_rate(cpu), 2400000);
+		cft_live_priv->parked = false;
+		KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_get_rate(cpu), 600000);
+	}
+
+	policy->fast_switch_enabled = prev_fast_switch;
+	cpufreq_cpu_put(policy);
 }
 
 /* The thermal driver takes the higher states and gives them back. */

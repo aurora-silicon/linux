@@ -226,11 +226,9 @@ struct apple_soc_cpufreq_info {
 	 * The command register reads back the accepted state, and each
 	 * request is checked against it. Requests from the scheduler's
 	 * fast-switch path are checked by a timer instead of waited for,
-	 * see "Lazy verification".
+	 * see "Lazy verification", which also lets idle clusters park.
 	 */
 	bool verify_transition;
-	/* Park an idle cluster at its slowest state. */
-	bool park_idle;
 	/* Fail closed when the DT describes no fast die-temperature limit. */
 	bool needs_thermal_policy;
 	bool needs_thermal_owner;
@@ -428,7 +426,6 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 /* Command-state readback, not a measurement of the clock frequency. */
 static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
-	.park_idle = true,
 	.needs_firmware_thermal_control = true,
 	.transition_timeout_us = 2000,
 	.max_pstate = 31,
@@ -519,8 +516,7 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 
 	priv = policy->driver_data;
 
-	if (priv->info->verify_transition &&
-	    (priv->info->park_idle || !READ_ONCE(policy->fast_switch_enabled))) {
+	if (priv->info->verify_transition) {
 		unsigned long flags;
 
 		raw_spin_lock_irqsave(&priv->lock, flags);
@@ -1206,7 +1202,7 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
 }
 
 /*
- * Idle parking (park_idle SoCs)
+ * Idle parking (verify_transition SoCs)
  *
  * schedutil only runs from scheduler events on a cluster's CPUs, so an idle
  * cluster keeps the last state it was asked for, and its voltage with it.
@@ -2426,9 +2422,11 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	policy->fast_switch_possible = true;
 	policy->suspend_freq = freq_table[0].frequency;
 
-	/* Uses lazy verification, see "Idle parking". */
-	if (info->park_idle && info->verify_transition &&
-	    !apple_soc_cpufreq_park_setup(priv))
+	/*
+	 * Idle parking needs command-state readback and lazy verification,
+	 * see "Idle parking".
+	 */
+	if (info->verify_transition && !apple_soc_cpufreq_park_setup(priv))
 		apple_soc_cpufreq_park_publish(priv);
 
 	return 0;
