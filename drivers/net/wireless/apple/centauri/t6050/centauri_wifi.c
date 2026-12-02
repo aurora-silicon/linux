@@ -1287,6 +1287,22 @@ static bool command_payload_consumed(struct centauri_t6050_wifi *wifi, u16 slot)
 }
 
 /*
+ * True when @slot is outside the span the firmware has not read yet, so its
+ * payload may be scrubbed even after later commands. Caller holds wifi->lock.
+ */
+static bool command_slot_idle(struct centauri_t6050_wifi *wifi, u16 slot)
+{
+	u16 size = ring_size[1], read = index_read(wifi, 1, 1);
+
+	if (slot >= size || read >= size ||
+	    (slot + size - read) % size <
+	    (wifi->command_head + size - read) % size)
+		return false;
+	dma_rmb();
+	return true;
+}
+
+/*
  * Send one command and wait for its reply. With a reply buffer, the reply's
  * payload is copied there (up to *reply_size bytes) and *reply_size becomes
  * the payload's length. If supplied, submitted records descriptor publication
@@ -2921,6 +2937,7 @@ static bool join_retry_wait(struct centauri_t6050_wifi *wifi)
 	       !READ_ONCE(wifi->tx_paused) && wifi->connecting &&
 	       wifi->configured && !wifi->command_failed &&
 	       !wifi->pm_prepared && !wifi->host_sleep_sent &&
+	       !(wifi->connect_channel->flags & IEEE80211_CHAN_DISABLED) &&
 	       readl(wifi->a.bar + 8) == 2;
 }
 
@@ -2930,6 +2947,7 @@ static void connect_worker(struct work_struct *work)
 		container_of(work, struct centauri_t6050_wifi, connect_work);
 	unsigned long deadline;
 	bool retried = false;
+	int first_slot = -1;
 	u16 slot, status;
 	int ret, timeout = -1;
 
@@ -2984,6 +3002,8 @@ retry:
 			memzero_explicit(wifi->a.window + TX_BUFFER +
 						 slot * BUFFER_SIZE,
 					 BUFFER_SIZE);
+		else
+			first_slot = slot;
 		dev_info(&wifi->control->pdev->dev,
 			 "Wi-Fi connect to %pM: no answer to authentication, retrying in %u ms\n",
 			 wifi->bssid, JOIN_RETRY_MS);
@@ -3043,7 +3063,12 @@ retry:
 		wifi->station_signal_at = jiffies - HZ;
 	}
 
-	if (command_payload_consumed(wifi, slot))
+	/* Other commands may have followed the join during the retry wait. */
+	if (first_slot >= 0 && command_slot_idle(wifi, first_slot))
+		memzero_explicit(wifi->a.window + TX_BUFFER +
+					 first_slot * BUFFER_SIZE,
+				 BUFFER_SIZE);
+	if (command_slot_idle(wifi, slot))
 		memzero_explicit(wifi->a.window + TX_BUFFER +
 					 slot * BUFFER_SIZE,
 				 BUFFER_SIZE);
@@ -4039,6 +4064,13 @@ static void wifi_regulatory(struct wiphy *wiphy,
 		/* cfg80211 has just recomputed the channel flags. */
 		channels_apply(wifi);
 	}
+	/*
+	 * cfg80211 changed the channel flags before this call; a join retry
+	 * waiting on a channel that is now disabled ends here instead.
+	 */
+	if (wifi->connecting && wifi->connect_channel &&
+	    wifi->connect_channel->flags & IEEE80211_CHAN_DISABLED)
+		WRITE_ONCE(wifi->connect_abort, true);
 	mutex_unlock(&wifi->lock);
 }
 

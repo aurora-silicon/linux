@@ -66,6 +66,8 @@ struct wiphy { struct centauri_t6050_wifi *wifi; };
 struct net_device { int unused; };
 struct cfg80211_wowlan { bool any; };
 struct regulatory_request { char alpha2[3]; };
+struct ieee80211_channel { unsigned int flags; };
+#define IEEE80211_CHAN_DISABLED 1
 '''
 
 STUBS = r'''
@@ -83,6 +85,7 @@ struct centauri_t6050_wifi {
     u8 country_deferred[3], hw_channels[4];
     int hw_channels_blob, data_rings_open;
     struct net_device *netdev;
+    struct ieee80211_channel *connect_channel;
     u16 command_head, sequence, reply_capture, reply_sequence, reply_status;
     u32 reply_command;
     u8 *reply_buffer;
