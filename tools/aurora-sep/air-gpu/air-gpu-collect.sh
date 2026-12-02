@@ -88,9 +88,9 @@ RE_REFUSED='M3 G15G start: (refused|not armed)|GPU startup disabled|identity or 
 # The probe ended in an error (the reason when nothing more specific was logged).
 RE_PROBE_FAILED='probe with driver (asahi|aurora) failed'
 # The driver probed the GPU at all (without a boot-loader handoff the GPU node is disabled).
-RE_PROBED='asahi [0-9a-f]+\.gpu: Probing'
+RE_PROBED='(asahi|aurora) [0-9a-f]+\.gpu: Probing'
 # The GPU coprocessor's firmware was started.
-RE_FW_STARTED='asahi [0-9a-f]+\.gpu: RTKit: Initializing|M3: publishing owned initdata'
+RE_FW_STARTED='(asahi|aurora) [0-9a-f]+\.gpu: RTKit: Initializing|M3: publishing owned initdata'
 # The firmware crashed, reported an error, or the GPU faulted: any of these overrides a
 # firmware-running or job-completed verdict, since the firmware did not run cleanly.
 RE_FW_CRASH='\.gpu: RTKit: co-processor has crashed|M3 G15[A-Z]*: firmware crashed|firmware crashed while waiting for init|GPU firmware crashed|M3 firmware error event|M3 bank [0-9]+ fault=0x[0-9a-f]*[1-9a-f]|M3 fault render|M3 fault mapping'

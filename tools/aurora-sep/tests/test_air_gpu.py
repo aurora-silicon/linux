@@ -721,6 +721,17 @@ class CollectVerdictTest(unittest.TestCase):
                 self.assertIn(why, reason)
                 self.assertNotIn("kernel:", reason)
 
+    def test_the_aurora_driver_name(self):
+        # aurora.ko logs its probe and RTKit start as "aurora <addr>.gpu"; read them as asahi's.
+        cmd = ARMED.replace("asahi.t8122_start=1", "aurora.t8122_start=1")
+        for log, want in [
+            (PROBE + RTKIT, "FW-BOOT-FAILED"),
+            (PROBE + RTKIT + PUBLISH + ACCEPT, "FW-RUNNING"),
+        ]:
+            log = log.replace(" asahi 292400000.gpu: ", " aurora 292400000.gpu: ")
+            with self.subTest(want=want):
+                self.assertEqual(self.verdict(log, cmd=cmd)[0], want)
+
     def test_without_the_kernels_verdict_lines(self):
         # A test run on an M3 Pro, or a kernel before them: the structure of the log decides.
         crash = DEV + "RTKit: co-processor has crashed\n"

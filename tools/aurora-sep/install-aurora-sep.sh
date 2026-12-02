@@ -686,7 +686,7 @@ M3_PERSISTENT_MAIN_ARMED=0
 M3_GPU_BIN=/usr/local/bin
 M3_GPU_SCRIPTS=(
   "air-gpu-oneshot.sh bc541a680a80734de6625cf3956c6048394db6ac478985602ce327c6576c0434"
-  "air-gpu-collect.sh 014bebba00047c7719bdd82a47f25decc0cb29e61c128855edeae844aee123f5"
+  "air-gpu-collect.sh 82d92f42c4d5a027ac5db757df67c2117ec5743835de20b1ca64e04aa8296194"
   "air-gpu-job.sh 9a0eb9aab52fd099488054e4ed4846c579b19fc9f78144245242b6975a40da1d"
 )
 # The Mesa prefix air-gpu-job.sh runs with: mesa-m3's (12.4 on; it replaces the separate
