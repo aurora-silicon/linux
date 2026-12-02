@@ -52,6 +52,7 @@
 			/* Scanned out by the internal DCP, handed off or not. */
 			display = <&dcp>;
 			panel = <&panel>;
+			post-init-providers = <&panel>;
 			status = "disabled";
 		};
 	};
