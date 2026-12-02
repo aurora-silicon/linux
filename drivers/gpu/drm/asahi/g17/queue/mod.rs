@@ -264,6 +264,9 @@ impl<B: Backend> Queue<B> {
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
+            // `guard` holds the VM's residency lease, so what this re-arms stays armed until
+            // the command is published, and a refusal comes back before anything is queued.
+            self.backend.provision_render()?;
         }
         self.prune_frontier(index);
         self.prune_frontier(other);

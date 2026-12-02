@@ -610,6 +610,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('recovery-state-eio', 'drop-generation-check',
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
+    'g17-render-rearm-submit-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['no-submit-rearm', 'late-rearm', 'uncharged-rearm', 'no-lease-check',
+                       'publication-rearms', 'pair-rearms'], []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-compute',
                        'charged-kit'], []),

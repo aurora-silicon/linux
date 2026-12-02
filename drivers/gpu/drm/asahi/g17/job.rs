@@ -425,6 +425,9 @@ pub(crate) trait Backend: Send + Sync {
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
     /// Reserve the render pool window of a context that has none, at its render SUBMIT.
     fn reserve_render_window(&self) -> Result { Ok(()) }
+    /// Allocate what a render command's publication would need and its client's earlier
+    /// publications gave back under memory pressure, so a refusal is this SUBMIT's.
+    fn provision_render(&self) -> Result { Ok(()) }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)

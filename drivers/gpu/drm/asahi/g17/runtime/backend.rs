@@ -305,6 +305,11 @@ impl job::Backend for Backend {
         self.compute_capacity(command).and_then(|required| self.provision_compute(required))
     }
 
+    fn provision_render(&self) -> Result {
+        // A render pool that pressure reclaim vacated is re-armed here, not at publication.
+        self.provision_render_pool()
+    }
+
     fn fail_vm(&self, error: Error) {
         self.context.status().record(error);
         let mut deferred = match DeferredBatch::worker() {

@@ -205,6 +205,39 @@ impl super::super::Backend {
         }
     }
 
+    /// Re-arms this context's render pool for a SUBMIT of render work, if pressure reclaim
+    /// vacated it: in the client's ioctl and under its memory cgroup, so the backing's pages are
+    /// charged to the client and a refusal is this SUBMIT's (ENOMEM at the cgroup's limit), before
+    /// the command is queued. The caller holds the job's residency lease, so the pool stays armed
+    /// until publication ([`Context::rearm_render_pool`]).
+    ///
+    /// [`Context::rearm_render_pool`]: crate::g17::context::Context::rearm_render_pool
+    pub(in crate::g17::runtime) fn provision_render_pool(&self) -> Result {
+        if self.context.is_m5() || !self.context.render_pool_vacant() {
+            return Ok(());
+        }
+        // Recovery joins this lease before it replaces the firmware whose VMs the backing maps into.
+        let lease = self.enter_preparation(true)?;
+        let resources = {
+            let state = self.shared.state.lock();
+            let firmware = (*state).as_deref().ok_or(ENODEV)?;
+            if !lease.is_current() {
+                return Err(EAGAIN);
+            }
+            BuildResources::new(firmware)?
+        };
+        let dev = self.shared.drm()?;
+        let alloc = Allocator { dev: &dev, uat: &resources.uat, client: None };
+        let rearm = || self.context.rearm_render_pool(&alloc, &resources.global);
+        // The backing goes in the context's own window: it is full only while the vacated
+        // backing is still being unmapped from it, so that ENOSPC is a retry.
+        match self.context.vm().memory_client() {
+            Some(client) => client.charging(rearm),
+            None => rearm(),
+        }
+        .map_err(|error| if error == ENOSPC { EAGAIN } else { error })
+    }
+
     /// Arms an M5 pool's backing for the pair build. A pool without storage
     /// takes the physical storage of a released identity first, without
     /// evicting a metadata-only owner. The caller holds the pool's pin.
@@ -314,11 +347,6 @@ impl super::super::Backend {
                             }
                             let pool = pair.pool().clone();
                             drop(state);
-                            let alloc = Allocator {
-                                dev: &dev,
-                                uat: &resources.uat,
-                                client: None,
-                            };
                             if resources.uat.is_m5() {
                                 return self.prepare_pool_backing(
                                     &pool,
@@ -327,7 +355,12 @@ impl super::super::Backend {
                                     self.context.vm(),
                                 );
                             }
-                            return pool.ensure_backing(&alloc, &resources.global, self.context.vm());
+                            // The pool of a matching pair is this context's, which its SUBMIT
+                            // re-armed (provision_render_pool) and the job's residency lease has
+                            // kept armed: publication allocates no backing in the worker.
+                            kernel::pr_warn_once!(
+                                "G17: render pool vacant at publication: not re-armed at SUBMIT\n");
+                            return Err(EIO);
                         }
                         if !pair.bindable(self.owner, &self.context)? {
                             return Err(EBUSY);
