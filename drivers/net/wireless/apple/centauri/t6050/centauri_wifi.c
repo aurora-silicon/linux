@@ -3424,9 +3424,9 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	struct centauri_t6050_wifi *wifi = c->wifi;
 	struct device *dev = &c->pdev->dev;
 	u8 bssid[ETH_ALEN];
+	int stage = -1, ret;
+	u16 status;
 	bool leave;
-	u32 stage;
-	int ret;
 
 	if (!wifi || !wifi->netdev ||
 	    wifi->netdev->reg_state != NETREG_REGISTERED) {
@@ -3437,15 +3437,19 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	WRITE_ONCE(wifi->scan_abort, true);
 	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
-	stage = readl(wifi->a.bar + 8);
+	/* No BAR read while the link may be down for a host sleep. */
 	leave = wifi->connected && wifi->configured && !wifi->command_failed &&
 		!wifi->pm_prepared && !wifi->host_sleep_sent &&
 		!READ_ONCE(wifi->stopping) &&
-		!READ_ONCE(wifi->transport_paused) && stage == 2;
+		!READ_ONCE(wifi->transport_paused);
+	if (leave) {
+		stage = readl(wifi->a.bar + 8);
+		leave = stage == 2;
+	}
 	ether_addr_copy(bssid, wifi->bssid);
 	if (!leave)
 		dev_info(dev,
-			 "Wi-Fi leave without deauth: connected=%d configured=%d failed=%d pm=%d host_sleep=%d stopping=%d paused=%d stage=%#x\n",
+			 "Wi-Fi leave without deauth: connected=%d configured=%d failed=%d pm=%d host_sleep=%d stopping=%d paused=%d stage=%d\n",
 			 wifi->connected, wifi->configured,
 			 wifi->command_failed, wifi->pm_prepared,
 			 wifi->host_sleep_sent, READ_ONCE(wifi->stopping),
@@ -3454,8 +3458,12 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	if (leave) {
 		ret = disconnect_bss(wifi, wifi->netdev,
 				     WLAN_REASON_DEAUTH_LEAVING, 1000);
-		dev_info(dev, "Wi-Fi leave: deauthenticated from %pM: %d\n",
-			 bssid, ret);
+		mutex_lock(&wifi->lock);
+		status = wifi->reply_status;
+		mutex_unlock(&wifi->lock);
+		dev_info(dev,
+			 "Wi-Fi leave: deauthenticated from %pM: %d, last firmware status %u\n",
+			 bssid, ret, status);
 	}
 	mutex_lock(&wifi->lock);
 	WRITE_ONCE(wifi->stopping, true);
