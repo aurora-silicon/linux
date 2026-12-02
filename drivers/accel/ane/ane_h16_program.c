@@ -362,20 +362,25 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 }
 EXPORT_SYMBOL_GPL(ane_h16_process_bindings);
 
-/* The kernel slot runs to the end of the section's last 16 KiB page of its region. */
-static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
+/*
+ * Slot 1 carries __KERN_0 (to the end of its last 16 KiB page), or
+ * __TEXT,__const (exact section size) when the program has no kernel section.
+ */
+static u64 h16_section_reach(const struct ane_h16_hwx *hwx, enum ane_h16_region_kind kind,
+			     const struct ane_h16_hwx_section *section, bool pages)
 {
 	unsigned int i;
 
 	for (i = 0; i < hwx->region_count; i++) {
 		const struct ane_h16_hwx_region *r = &hwx->regions[i];
-		u64 offset = hwx->kernel.vm - r->vm;
+		u64 offset = section->vm - r->vm;
 
-		if (r->kind == ANE_H16_REGION_KERNEL && hwx->kernel.vm >= r->vm &&
-		    offset < r->size && hwx->kernel.size <= r->size - offset)
-			return ALIGN(offset + hwx->kernel.size, SZ_16K) - offset;
+		if (r->kind == kind && section->vm >= r->vm &&
+		    offset < r->size && section->size <= r->size - offset)
+			return pages ? ALIGN(offset + section->size, SZ_16K) - offset :
+				       section->size;
 	}
-	return hwx->kernel.size;
+	return section->size;
 }
 
 /*
@@ -447,8 +452,14 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			base = get_unaligned_le64(c + 0x10 * (slot + 1));
 			if (tag == ANE_H16_RESOURCE_KERNEL && hwx->kernel.size) {
 				want = hwx->kernel.vm;
-				size = h16_kernel_reach(hwx);
+				size = h16_section_reach(hwx, ANE_H16_REGION_KERNEL,
+							 &hwx->kernel, true);
 				kernel_bound = true;
+			} else if (tag == ANE_H16_RESOURCE_KERNEL && !hwx->kernel.size &&
+				   hwx->constants.size) {
+				want = hwx->constants.vm;
+				size = h16_section_reach(hwx, ANE_H16_REGION_TEXT,
+							 &hwx->constants, false);
 			} else if (scratch && hwx->scratch.size && tag == scratch->index) {
 				want = scratch->hwx_vm;
 				size = hwx->scratch.size;
