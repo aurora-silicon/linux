@@ -78,7 +78,7 @@ def fragmented_record():
 def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_blocks=1):
     """A minimal valid APFS container whose one file holds record, with its first
     block in 7 and its second in 9. unindexed follows, in no file. more_files gives
-    the extents of further files, and extent_blocks the length of every extent."""
+    the extents of further files, each extent_blocks long."""
     bs = 4096
 
     def seal(block):
@@ -144,9 +144,10 @@ def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_bloc
 
     file_type = extractor.APFS_TYPE_FILE_EXTENT << 60
     blocks[6] = btree_leaf([
-        (struct.pack("<QQ", file_type | (42 + i), n * extent_blocks * bs),
-         struct.pack("<QQ", extent_blocks * bs, block))
+        (struct.pack("<QQ", file_type | (42 + i), n * length),
+         struct.pack("<QQ", length, block))
         for i, file_extents in enumerate((extents, *more_files))
+        for length in [extent_blocks * bs if i else bs]
         for n, block in enumerate(file_extents)
     ])
 
@@ -452,20 +453,42 @@ class CalibrationExtractorTests(unittest.TestCase):
         self.assertEqual(self.scan_image(bytes(image)), (found, found))
 
     def test_apfs_files_larger_than_their_container_are_refused(self):
-        # Files share their blocks, so only the bytes exceed the 11-block container.
+        # Files share their blocks, so only the bytes exceed the 10-block container.
         record = synthetic_record()
         found = [(7 * 4096, record)]
-        for files, indexed in ((5, found), (6, [])):
-            with self.subTest(files=files):
-                image = apfs_image(record, extents=(7,), more_files=((7,),) * (files - 1),
-                                   extent_blocks=2)
-                self.assertEqual(self.scan_image(image), (indexed, found))
+        image = apfs_image(record, extents=(7,), more_files=((7,),) * 4, extent_blocks=2)
+        self.assertEqual(self.scan_image(image), (found, found))
+        image = apfs_image(record, extents=(7,), more_files=((7,),) * 5, extent_blocks=2)
+        with self.assertRaisesRegex(RuntimeError, "exceed their container"):
+            self.scan_image(image)
+
+    def test_apfs_scan_limits_do_not_leave_only_the_linear_record(self):
+        # An indexed fragmented calibration next to an unindexed FSC2 is ambiguous.
+        # Dropping the indexed one at a limit would leave one candidate to accept.
+        record, other = fragmented_record(), synthetic_fsc2_image()
+        for limit, nodes, clones in (("exceed their container", extractor.APFS_MAX_NODES, 8),
+                                     ("more APFS extents", extractor.APFS_MAX_NODES, 16),
+                                     ("node budget", 1, 0)):
+            image = apfs_image(record, other, more_files=((7,),) * clones, extent_blocks=2)
+            with self.subTest(limit), patch.object(extractor, "APFS_MAX_NODES", nodes), \
+                    tempfile.TemporaryDirectory() as directory:
+                source, output = Path(directory) / "isc.img", Path(directory) / "out.bin"
+                source.write_bytes(image)
+                args = extractor.argparse.Namespace(input=source, output=output)
+                with patch.object(extractor, "parse_args", return_value=args), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(extractor.main(), 1)
+                self.assertIn(limit, errors.getvalue())
+                self.assertFalse(output.exists())
 
     def test_apfs_holes_and_excess_extents_are_refused(self):
         record = fragmented_record()
-        for extents in ((7, 0), (7, 99), (7, 9) * 6):
+        for extents in ((7, 0), (7, 99)):
             with self.subTest(extents=extents):
                 self.assertEqual(self.scan_image(apfs_image(record, extents=extents)), ([], []))
+        with self.assertRaisesRegex(RuntimeError, "more APFS extents"):
+            self.scan_image(apfs_image(record, extents=(7, 9) * 6))
 
 
 if __name__ == "__main__":

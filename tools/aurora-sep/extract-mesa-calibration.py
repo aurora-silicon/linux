@@ -414,7 +414,7 @@ def _apfs_omap_lookup(fd, bs, total_blocks, omap_paddr, oid, max_xid, budget):
     prev_level = None
     for _ in range(APFS_MAX_TREE_DEPTH):
         if budget[0] <= 0:
-            raise ValueError("APFS node budget exceeded")
+            raise RuntimeError("APFS node budget exceeded")
         budget[0] -= 1
         node = _apfs_read_block(fd, paddr, bs, total_blocks)
         level, _, entries = _apfs_node_entries(node, bs, 16, 16)
@@ -473,14 +473,14 @@ def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, bud
                 # A node may be reached more than once: bound what it can add.
                 extents += 1
                 if extents > total_blocks:
-                    raise ValueError("more APFS extents than blocks")
+                    raise RuntimeError("more APFS extents than blocks")
                 extents_by_id.setdefault(private_id, []).append((logical, length, phys))
             return
         for _key, val in cur_entries:
             if len(val) < 8:
                 continue
             if budget[0] <= 0:
-                raise ValueError("APFS node budget exceeded")
+                raise RuntimeError("APFS node budget exceeded")
             budget[0] -= 1
             child_ref = struct.unpack_from("<Q", val, 0)[0]
             if physical:
@@ -585,7 +585,7 @@ def scan_apfs_input(path):
                 # Files may share blocks: bound what they add up to.
                 unread -= expected
                 if unread < 0:
-                    raise ValueError("APFS files exceed their container")
+                    raise RuntimeError("APFS files exceed their container")
                 chunks = [os.pread(fd, length, phys * bs) for _logical, length, phys in exts]
                 if sum(len(c) for c in chunks) != expected:
                     continue
@@ -635,7 +635,8 @@ def scan_input(path):
              if start in comb_starts
              or not any(begin < start < end for begin, end in enclosing_ranges)}
     # APFS adds the fragmented records the linear scan misses. It never hides a
-    # linear one: main() still refuses different calibrations.
+    # linear one: main() still refuses different calibrations. A scan that hits a
+    # limit raises RuntimeError, as it could have missed one.
     return sorted(found | set(scan_apfs_input(path)))
 
 
