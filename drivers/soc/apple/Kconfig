@@ -583,18 +583,23 @@ config APPLE_ADT_SYSFS
 	help
 	  aura/m1n1 preserves the original Apple Device Tree (ADT) in a
 	  /reserved-memory node labelled "adt" (compatible = "phram").
-	  This driver maps that read-only region directly and exposes it to
+	  This driver maps that region directly and exposes it read-only to
 	  root at /sys/firmware/apple/adt without depending on the writable
 	  phram MTD driver (which is a loadable module and is blocked under
-	  kernel lockdown).
+	  kernel lockdown). It first zeroes /chosen/random-seed, which the
+	  boot loader used to seed the kernel RNG and KASLR, and skips the
+	  export if the tree is malformed before /chosen.
 
 config APPLE_ADT_SYSFS_KUNIT_TEST
 	tristate "KUnit tests for the Apple ADT sysfs export" if !KUNIT_ALL_TESTS
 	depends on KUNIT && APPLE_ADT_SYSFS
 	default KUNIT_ALL_TESTS
 	help
-	  Unit tests for the Apple ADT size, root header validation and
-	  read-only sysfs attribute helpers. Touches no hardware.
+	  Unit tests for the Apple ADT sysfs export, run on ADTs built in
+	  memory: the size and root header checks, reads through a root-only
+	  read-only binary attribute, and that /chosen/random-seed is zeroed
+	  while every other byte stays the same, with truncated or too-deep
+	  trees refused. Touches no hardware.
 
 	  If unsure, say N.
 

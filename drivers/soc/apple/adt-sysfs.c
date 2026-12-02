@@ -11,12 +11,14 @@
  * and is blocked under kernel lockdown (LOCKDOWN_DEV_MEM).
  */
 #include <kunit/visibility.h>
+#include <linux/align.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
@@ -50,6 +52,125 @@ bool apple_adt_header_valid(const void *buf, size_t size)
 	return size >= min_size;
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_adt_header_valid);
+
+struct apple_adt_cursor {
+	u8 *buf;
+	size_t pos, size;
+};
+
+static u8 *apple_adt_take(struct apple_adt_cursor *c, size_t len)
+{
+	u8 *p;
+
+	if (c->pos > c->size || len > c->size - c->pos)
+		return NULL;
+	p = c->buf + c->pos;
+	c->pos += len;
+	return p;
+}
+
+static u32 apple_adt_prop_len(const u8 *prop)
+{
+	return get_unaligned_le32(prop + APPLE_ADT_PROP_NAME_SIZE) &
+	       APPLE_ADT_PROP_SIZE_MASK;
+}
+
+/* Check the extents of a node's properties and step over them. */
+static int apple_adt_node_props(struct apple_adt_cursor *c, u32 nprops,
+				bool *chosen)
+{
+	*chosen = false;
+	for (u32 i = 0; i < nprops; i++) {
+		const u8 *prop = apple_adt_take(c, APPLE_ADT_PROP_HDR_SIZE);
+		const u8 *value;
+		u32 len;
+
+		if (!prop || !memchr(prop, 0, APPLE_ADT_PROP_NAME_SIZE))
+			return -EINVAL;
+		len = apple_adt_prop_len(prop);
+		value = apple_adt_take(c, ALIGN((size_t)len, APPLE_ADT_ALIGN));
+		if (!value)
+			return -EINVAL;
+		if (!strcmp((const char *)prop, "name") &&
+		    strnlen((const char *)value, len) < len &&
+		    !strcmp((const char *)value, "chosen"))
+			*chosen = true;
+	}
+	return 0;
+}
+
+static int apple_adt_zero_seed(u8 *prop, u32 nprops)
+{
+	int cleared = 0;
+
+	for (u32 i = 0; i < nprops; i++) {
+		u32 len = apple_adt_prop_len(prop);
+
+		if (!strcmp((const char *)prop, "random-seed")) {
+			memset(prop + APPLE_ADT_PROP_HDR_SIZE, 0, len);
+			cleared++;
+		}
+		prop += APPLE_ADT_PROP_HDR_SIZE + ALIGN((size_t)len, APPLE_ADT_ALIGN);
+	}
+	return cleared;
+}
+
+/*
+ * aura/m1n1 seeds the kernel RNG ("rng-seed") and KASLR ("kaslr-seed") from
+ * the ADT's /chosen/random-seed. Linux clears both from the FDT once it has
+ * used them, and macOS zeroes random-seed in its own ADT copy, so zero it
+ * here before the ADT can be read.
+ *
+ * Return: the number of seed properties cleared, or -errno if the tree is
+ * malformed before /chosen is reached.
+ */
+int apple_adt_clear_rng_seed(void *buf, size_t size)
+{
+	struct apple_adt_cursor c = { .buf = buf, .size = size };
+	u32 pending[APPLE_ADT_MAX_DEPTH];
+	unsigned int depth = 0;
+
+	/* Walk the nodes in order: each node's children follow its properties. */
+	pending[0] = 1;
+	for (;;) {
+		const u8 *hdr;
+		u8 *props;
+		u32 nprops, nchildren;
+		bool chosen;
+		int ret;
+
+		if (!pending[depth]) {
+			if (!depth)
+				return 0;
+			depth--;
+			continue;
+		}
+		pending[depth]--;
+
+		hdr = apple_adt_take(&c, APPLE_ADT_HEADER_SIZE);
+		if (!hdr)
+			return -EINVAL;
+		nprops = get_unaligned_le32(hdr);
+		nchildren = get_unaligned_le32(hdr + sizeof(u32));
+		if (nprops > APPLE_ADT_MAX_PROPS || nchildren > APPLE_ADT_MAX_CHILDREN)
+			return -E2BIG;
+
+		props = c.buf + c.pos;
+		ret = apple_adt_node_props(&c, nprops, &chosen);
+		if (ret)
+			return ret;
+
+		if (depth == 1 && chosen)
+			return apple_adt_zero_seed(props, nprops);
+
+		if (nchildren) {
+			if (depth + 1 >= APPLE_ADT_MAX_DEPTH)
+				return -E2BIG;
+			pending[++depth] = nchildren;
+		}
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_adt_clear_rng_seed);
 
 static int apple_adt_find_reserved(struct resource *res)
 {
@@ -105,6 +226,14 @@ static int __init apple_adt_sysfs_init(void)
 
 	if (!apple_adt_header_valid(mapping, size)) {
 		pr_warn("apple-adt: reserved ADT header check failed\n");
+		memunmap(mapping);
+		return 0;
+	}
+
+	ret = apple_adt_clear_rng_seed(mapping, size);
+	if (ret < 0) {
+		pr_warn("apple-adt: cannot clear /chosen/random-seed (%d), not exporting the ADT\n",
+			ret);
 		memunmap(mapping);
 		return 0;
 	}
