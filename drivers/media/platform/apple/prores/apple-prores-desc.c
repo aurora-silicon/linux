@@ -200,10 +200,11 @@ EXPORT_SYMBOL_IF_KUNIT(apr_dc_scale_reg);
 #define D_FH_WIDTH		0x084
 #define D_FH_HEIGHT		0x086
 #define D_FH_FORMAT		0x088
-#define D_FH_PRIMARIES		0x089
-#define D_FH_TRANSFER		0x08a
-#define D_FH_MATRIX		0x08b
-#define D_FH_ALPHA		0x08c
+/* 0x089: aspect and frame rate, both unspecified (zero). */
+#define D_FH_PRIMARIES		0x08a
+#define D_FH_TRANSFER		0x08b
+#define D_FH_MATRIX		0x08c
+#define D_FH_ALPHA		0x08d
 #define D_FH_FLAGS		0x08f
 #define D_FH_BYTES		0x94
 /* Rate control: coefficient budgets in bytes per macroblock, Q3 */
