@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The M5 Max MacBook Pros' right USB-C port router (ATC2): the CIO reset, the PD controller's USB4 port,
+ * The M5 Max MacBook Pros' right USB-C port router (ATC2): the PD controller's USB4 port,
  * the router, NHI, DART and PCIe tunnel tunables. A board file includes this after
  * t6050-peripherals.dtsi, with hpm2 and the ATC2 PHY and DWC3 nodes enabled, and sets its own host
  * DROM (apple,thunderbolt-drom) on &acio2_nhi; the boot loader replaces it.
@@ -12,16 +12,6 @@
  * Until the boot loader fills them, the router, NHI, PHY CIO and DART tunables and the host
  * DROM are this board's, from its ADT (the DROM's router UUID from an earlier boot).
  */
-/* ATC2_CIO_AUSS's other parent; kept as the boot loader leaves it */
-&ps_auss {
-	status = "okay";
-};
-
-/* The CIO reconfig request, port 2 (clock gate CIO2_RECONFIG_V) */
-&cio_reconfig0 {
-	status = "okay";
-};
-
 /* The PHY's CIO80 RX_TOP tunables (ADT tunable_LN0/LN1_RX_TOP_CIO_DFLT); the other three are empty */
 &atc2_phy {
 	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
