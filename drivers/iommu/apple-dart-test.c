@@ -1482,6 +1482,104 @@ static void apple_dart_test_host_power_tables(struct kunit *test)
 }
 #endif
 
+static void apple_dart_test_cache_coherency(struct kunit *test)
+{
+	struct apple_dart_master_cfg cfg = {};
+	struct apple_dart *primary, *secondary;
+	struct apple_dart_dcp *dummy_dcp;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "apple-dart-coherency-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->iommu = kunit_kzalloc(test, sizeof(*dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev->iommu);
+
+	primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
+	secondary = kunit_kzalloc(test, sizeof(*secondary), GFP_KERNEL);
+	dummy_dcp = kunit_kzalloc(test, sizeof(*dummy_dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, primary);
+	KUNIT_ASSERT_NOT_NULL(test, secondary);
+	KUNIT_ASSERT_NOT_NULL(test, dummy_dcp);
+	primary->pgsize = PAGE_SIZE;
+	secondary->pgsize = PAGE_SIZE;
+
+	dev_assign_dma_coherent(dev, true);
+
+	/* Missing or empty master config cannot advertise cache coherency. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	dev->iommu->priv = &cfg;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+
+	/* Coherent device behind ordinary unlocked DARTs (including per_stream/tunneled). */
+	cfg.stream_maps[0].dart = primary;
+	cfg.stream_maps[1].dart = secondary;
+	KUNIT_EXPECT_TRUE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	primary->per_stream = true;
+	secondary->tunneled = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	KUNIT_EXPECT_FALSE(test,
+			   apple_dart_capable(dev, IOMMU_CAP_ENFORCE_CACHE_COHERENCY));
+
+	/* Non-coherent devices must never advertise cache coherency. */
+	dev_assign_dma_coherent(dev, false);
+	if (!dev_is_dma_coherent(dev))
+		KUNIT_EXPECT_FALSE(test,
+				   apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	dev_assign_dma_coherent(dev, true);
+
+	/* Any ineligible DART in a multi-DART stream map must reject the device. */
+	secondary->pgsize = PAGE_SIZE * 2;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->pgsize = PAGE_SIZE;
+
+	secondary->locked = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->locked = false;
+
+	secondary->managed_sids = BIT(1) | BIT(2);
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->managed_sids = 0;
+
+	secondary->retained = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->retained = false;
+
+	secondary->retained_mtp = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->retained_mtp = false;
+
+	secondary->live_mtp = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->live_mtp = false;
+
+	secondary->cold_ane = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->cold_ane = false;
+
+	secondary->isp_host = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->isp_host = false;
+
+	secondary->preserve_display = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->preserve_display = false;
+
+	secondary->v27_provider = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->v27_provider = false;
+
+	secondary->dcp = dummy_dcp;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->dcp = NULL;
+
+	secondary->frontend[0] = dummy_dcp;
+	KUNIT_EXPECT_FALSE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	secondary->frontend[0] = NULL;
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_capable(dev, IOMMU_CAP_CACHE_COHERENCY));
+	dev->iommu = NULL;
+}
+
 /*
  * The J313 encoder CPU DART's filter as its loader programs it: TEXT at its physical
  * address (control 0x11) and the window into the DART (0x33). After a deep sleep the
@@ -1607,20 +1705,23 @@ static u64 *apple_dart_test_reserved_table(struct kunit *test)
  */
 static void apple_dart_test_t8132_fw_mirror_selection(struct kunit *test)
 {
-	struct apple_dart dart = { .locked = true };
+	/* struct apple_dart is larger than a kernel stack: allocate it. */
+	struct apple_dart *dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
 
-	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->locked = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
 	/* A locked T8132 DART no display processor names: the PMP's. */
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, false));
 
-	dart.locked = false;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
-	dart.locked = true;
-	dart.fw_handoff = true;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
-	dart.fw_handoff = false;
-	dart.preserve_display = true;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	dart->locked = false;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
+	dart->locked = true;
+	dart->fw_handoff = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
+	dart->fw_handoff = false;
+	dart->preserve_display = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
 }
 
 /*
@@ -1738,6 +1839,258 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+struct apple_dart_test_t8020_inv {
+	bool dark;
+	u32 tcr0;
+	u32 ttbr0;
+};
+
+struct apple_dart_test_t8020_ctx {
+	struct apple_dart_test_t8020_inv inv[8];
+	unsigned int count;
+};
+
+static int apple_dart_test_t8020_record_inv(struct apple_dart_stream_map *stream_map)
+{
+	struct apple_dart *dart = stream_map->dart;
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dart_test_t8020_ctx *ctx = test ? test->priv : NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_LT(test, ctx->count, (unsigned int)ARRAY_SIZE(ctx->inv));
+	ctx->inv[ctx->count++] = (struct apple_dart_test_t8020_inv){
+		.dark = READ_ONCE(dart->display_dark),
+		.tcr0 = readl(dart->regs + DART_TCR(dart, 0)),
+		.ttbr0 = readl(dart->regs + DART_TTBR(dart, 0, 0)),
+	};
+	return 0;
+}
+
+/*
+ * T8020 display DARTs marked dark before stream stop (dcp_ext_idle_off_work())
+ * must still save TTBR/TCR/enable state, and on wake must restore TTBR/TCR
+ * before display_dark exits so the post-restore TLB invalidation runs.
+ */
+static void apple_dart_test_t8020_display_streams_dark_order(struct kunit *test)
+{
+	const u32 streams = BIT(0) | BIT(4);
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr = DART_T8020_TTBR_VALID | 0x4200;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t8103;
+	struct apple_dart *dart;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t8020-dark-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 8;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 4));
+	writel(saved_ttbr | 0x10, dart->regs + DART_TTBR(dart, 4, 0));
+	writel(streams, dart->regs + dart->hw->enable_streams);
+
+	/* Mark dark before stopping streams (as dcp_ext_idle_off_work() does). */
+	KUNIT_ASSERT_EQ(test, apple_dart_power_dark(dart->dev, true), 0);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(dart->display_dark));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	KUNIT_EXPECT_TRUE(test, dart->display_saved);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_EQ(test, dart->display_enable, streams);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
+
+	/* Power loss clears registers; wake must restore TTBR/TCR before dark exit. */
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	ctx->count = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_tlb_stale));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_FALSE(test, dart->display_saved);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)), saved_ttbr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, streams);
+	/* First invalidation is hw_reset() (pre-restore); second is dark exit (post-restore). */
+	KUNIT_ASSERT_EQ(test, ctx->count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->inv[0].tcr0, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->inv[0].ttbr0, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->inv[1].dark);
+	KUNIT_EXPECT_EQ(test, ctx->inv[1].tcr0, saved_tcr);
+	KUNIT_EXPECT_EQ(test, ctx->inv[1].ttbr0, saved_ttbr);
+
+	/*
+	 * Clearing display_dark prematurely before display_streams(..., true, false)
+	 * would skip the post-restore invalidation and leave display_tlb_stale set.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dart_power_dark(dart->dev, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	ctx->count = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_power_dark(dart->dev, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_EQ(test, ctx->count, 0U);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->display_tlb_stale));
+}
+
+/* A locked four-level stream with one firmware page, as a T6050 boot loader hands it over. */
+struct apple_dart_test_four {
+	struct apple_dart_master_cfg master;
+	struct apple_dart *dart;
+	u64 *root;
+};
+
+static const u64 apple_dart_test_four_dva = 0x10000000000ULL + SZ_16K;
+static const phys_addr_t apple_dart_test_four_pa = 0x80200000ULL;
+
+static void apple_dart_test_four_setup(struct kunit *test, struct apple_dart_test_four *four)
+{
+	const u64 fields = GENMASK_ULL(51, 40) | BIT_ULL(0);
+	struct apple_dart *dart;
+	u64 *mid, *leaf;
+	void *regs;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-four-level-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->version = 0x0204;
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->num_streams = 32;
+	dart->locked = true;
+	dart->fw_mirror = true;
+	dart->fw_tree = true;
+	spin_lock_init(&dart->lock);
+
+	/* Root entry 16 (1 TiB) -> table entry 0 -> page 1: the firmware's buffer. */
+	four->root = apple_dart_test_reserved_table(test);
+	mid = apple_dart_test_reserved_table(test);
+	leaf = apple_dart_test_reserved_table(test);
+	four->root[16] = (virt_to_phys(mid) >> 4) | BIT_ULL(0);
+	mid[0] = (virt_to_phys(leaf) >> 4) | BIT_ULL(0);
+	leaf[1] = fields | (apple_dart_test_four_pa >> 4);
+	writel(((virt_to_phys(four->root) >> dart->hw->ttbr_shift) <<
+		dart->hw->ttbr_addr_field_shift) | dart->hw->ttbr_valid,
+	       dart->regs + DART_TTBR(dart, 23, 0));
+	writel(dart->hw->tcr_4level, dart->regs + DART_TCR(dart, 23));
+
+	four->dart = dart;
+	four->master.stream_maps[0].dart = dart;
+	__set_bit(23, four->master.stream_maps[0].sidmap);
+	/* The display DCPs' window: 3 TiB at 1 TiB. */
+	four->master.dma_min = 0x10000000000ULL;
+	four->master.dma_max = 0x3ffffffffffULL;
+}
+
+static void apple_dart_test_four_teardown(struct apple_dart_test_four *four,
+					  struct apple_dart_domain *domain)
+{
+	apple_dart_free_fw_tree(four->dart, four->dart->locked_fw_tree[23]);
+	four->dart->locked_fw_tree[23] = NULL;
+	free_io_pgtable_ops(domain->pgtbl_ops);
+}
+
+/*
+ * A running co-processor handed over on a locked four-level stream (a T6050
+ * external DCP with its live RTKit session): the boot loader re-exports the
+ * firmware's buffers as iommu-addresses inside the root slot firmware holds.
+ * The domain imports that root when it is finalized, so the firmware's page
+ * already resolves and the core does not copy it into Linux's table, and the
+ * attach then publishes nothing into the firmware slot. A copy there is what
+ * the attach refuses with -EBUSY.
+ */
+static void apple_dart_test_four_level_live_import(struct kunit *test)
+{
+	struct apple_dart_test_four four = {};
+	struct apple_dart_domain *domain;
+	struct io_pgtable_cfg *cfg;
+	struct apple_dart_stream_map stream = {};
+	size_t mapped = 0;
+	u64 slot;
+	int ret;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+	apple_dart_test_four_setup(test, &four);
+	slot = four.root[16];
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	mutex_init(&domain->init_lock);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(domain, &four.master), 0);
+	cfg = &io_pgtable_ops_to_pgtable(domain->pgtbl_ops)->cfg;
+	KUNIT_EXPECT_EQ(test, cfg->apple_dart_cfg.n_levels, 4U);
+	KUNIT_EXPECT_NOT_NULL(test, four.dart->locked_ttbr[23][0]);
+	KUNIT_EXPECT_NOT_NULL(test, four.dart->locked_fw_tree[23]);
+	KUNIT_EXPECT_TRUE(test, test_bit(23, domain->fw_sidmap[0]));
+	/* What iommu_create_device_fw_mappings() asks before it maps a region. */
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&domain->domain, apple_dart_test_four_dva),
+			apple_dart_test_four_pa);
+
+	/* The attach publishes nothing into the slot firmware holds. */
+	stream.dart = four.dart;
+	__set_bit(23, stream.sidmap);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false), 0);
+	KUNIT_EXPECT_EQ(test, four.root[16], slot);
+
+	/* A Linux copy of the same page in that slot is refused, the slot kept. */
+	ret = domain->pgtbl_ops->map_pages(domain->pgtbl_ops, apple_dart_test_four_dva,
+					   apple_dart_test_four_pa, SZ_16K, 1,
+					   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, four.root[16], slot);
+
+	apple_dart_test_four_teardown(&four, domain);
+}
+
+/* A four-level stream whose firmware subtrees are not recorded keeps its root until attach. */
+static void apple_dart_test_four_level_no_tree(struct kunit *test)
+{
+	struct apple_dart_test_four four = {};
+	struct apple_dart_domain *domain;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+	apple_dart_test_four_setup(test, &four);
+	four.dart->fw_tree = false;
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	mutex_init(&domain->init_lock);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(domain, &four.master), 0);
+	KUNIT_EXPECT_NULL(test, four.dart->locked_ttbr[23][0]);
+	KUNIT_EXPECT_FALSE(test, test_bit(23, domain->fw_sidmap[0]));
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&domain->domain, apple_dart_test_four_dva),
+			(phys_addr_t)0);
+	apple_dart_test_four_teardown(&four, domain);
+}
+
 static struct apple_dart *apple_dart_test_keep_dart(struct kunit *test, const char *name)
 {
 	struct apple_dart *dart;
@@ -1798,7 +2151,189 @@ static void apple_dart_test_display_keep(struct kunit *test)
 	}
 }
 
+struct apple_dart_test_dark_writer_ctx {
+	struct delayed_work work;
+	struct apple_dart *dart;
+	bool published;
+};
+
+static struct apple_dart_test_dark_writer_ctx *apple_dart_test_v27_writer_ctx;
+static unsigned int apple_dart_test_v27_flush_calls;
+static bool apple_dart_test_v27_flush_saw_published;
+static unsigned int apple_dart_test_v27_flush_saw_dark_writers;
+
+static void apple_dart_test_dark_writer_fn(struct work_struct *work)
+{
+	struct apple_dart_test_dark_writer_ctx *ctx =
+		container_of(to_delayed_work(work), struct apple_dart_test_dark_writer_ctx, work);
+	unsigned long flags;
+
+	WRITE_ONCE(ctx->published, true);
+	spin_lock_irqsave(&ctx->dart->managed_lock, flags);
+	WRITE_ONCE(ctx->dart->display_tlb_stale, true);
+	ctx->dart->display_dark_writers--;
+	spin_unlock_irqrestore(&ctx->dart->managed_lock, flags);
+}
+
+static int apple_dart_test_v27_cycle_flush_record(struct apple_dart *d)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->managed_lock, flags);
+	apple_dart_test_v27_flush_saw_dark_writers = d->display_dark_writers;
+	spin_unlock_irqrestore(&d->managed_lock, flags);
+	apple_dart_test_v27_flush_saw_published =
+		apple_dart_test_v27_writer_ctx &&
+		READ_ONCE(apple_dart_test_v27_writer_ctx->published);
+	apple_dart_test_v27_flush_calls++;
+	return 0;
+}
+
+static int apple_dart_test_v27_cycle_flush_timeout(struct apple_dart *d)
+{
+	return -ETIMEDOUT;
+}
+
+static int apple_dart_test_v27_cycle_off(struct apple_dart *dart,
+					 struct device *owner,
+					 struct apple_dart_v27_cycle **cycle)
+{
+	struct device *dev = dart->dev;
+	struct device_driver *driver;
+	int ret;
+
+	guard(device)(dev);
+	driver = dev->driver;
+	dev->driver = &apple_dart_driver.driver;
+	ret = apple_dart_v27_cycle_off(dev, owner, cycle);
+	dev->driver = driver;
+
+	return ret;
+}
+
+static void apple_dart_test_v27_cycle_errors(struct kunit *test)
+{
+	struct apple_dart_test_dark_writer_ctx *writer_ctx;
+	struct apple_dart_v27_cycle *cycle = NULL;
+	struct apple_dart *dart;
+	struct device *owner;
+	const u32 busy_cmd = DART_T8110_TLB_CMD_BUSY |
+			     FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID);
+
+	owner = kunit_device_register(test, "apple-dart-v27-cycle-owner");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, owner);
+
+	dart = apple_dart_test_keep_dart(test, "apple-dart-v27-cycle-test");
+	dart->version = 0x0200;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+
+	writer_ctx = kunit_kzalloc(test, sizeof(*writer_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, writer_ctx);
+
+	/* Failed dark-mode entry must abort before gating commands. */
+	dart->display_writers = 1;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), -EBUSY);
+	KUNIT_EXPECT_NULL(test, cycle);
+	KUNIT_EXPECT_FALSE(test, dart->display_dark);
+	KUNIT_EXPECT_FALSE(test, dart->commands_gated);
+	dart->display_writers = 0;
+
+	/*
+	 * Busy TLB command port during cycle_off() rollback must wait for idle
+	 * before issuing FLUSH_ALL, leave the busy command register untouched,
+	 * and keep the DART dark, gated, and marked stale.
+	 */
+	writel(FIELD_PREP(DART_T8110_PARAMS2_READ_PORTS, 1), dart->regs + DART_PARAMS2);
+	writel(busy_cmd, dart->regs + DART_T8110_TLB_CMD);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, cycle);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), busy_cmd);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+
+	/*
+	 * In-flight dark writer during cycle_on() release must drain before the
+	 * final TLB flush runs and before display_dark/commands_gated clear.
+	 */
+	writel(0, dart->regs + DART_T8110_TLB_CMD);
+	dart->display_dark = false;
+	dart->commands_gated = false;
+	dart->display_tlb_stale = false;
+	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cycle);
+	writer_ctx->dart = dart;
+	writer_ctx->published = false;
+	INIT_DELAYED_WORK(&writer_ctx->work, apple_dart_test_dark_writer_fn);
+	apple_dart_test_v27_writer_ctx = writer_ctx;
+	apple_dart_test_v27_flush_calls = 0;
+	apple_dart_test_v27_flush_saw_published = false;
+	apple_dart_test_v27_flush_saw_dark_writers = 99;
+	dart->display_dark_writers = 1;
+	dart->display_tlb_stale = true;
+	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
+				   apple_dart_test_v27_cycle_flush_record);
+	schedule_delayed_work(&writer_ctx->work, usecs_to_jiffies(2000));
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), 0);
+	flush_delayed_work(&writer_ctx->work);
+	apple_dart_test_v27_writer_ctx = NULL;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, apple_dart_test_v27_flush_saw_published);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_saw_dark_writers, 0U);
+	KUNIT_EXPECT_FALSE(test, dart->display_dark);
+	KUNIT_EXPECT_FALSE(test, dart->commands_gated);
+	KUNIT_EXPECT_FALSE(test, dart->display_tlb_stale);
+
+	/*
+	 * A dark writer that fails to drain must leave the DART dark, gated,
+	 * and stale without running the final flush.
+	 */
+	apple_dart_test_v27_flush_calls = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cycle);
+	dart->display_dark_writers = 1;
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+	dart->display_dark_writers = 0;
+
+	/*
+	 * Idle-check rollback whose TLB flush times out must leave the DART
+	 * dark, gated, and marked stale rather than live with a dirty TLB.
+	 */
+	dart->display_dark = false;
+	dart->commands_gated = false;
+	dart->display_tlb_stale = false;
+	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
+				   apple_dart_test_v27_cycle_flush_timeout);
+	writel(0, dart->regs + DART_PARAMS2);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, cycle);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+
+	/*
+	 * Same invariant on cycle_on(): if the post-lit TLB flush fails, the
+	 * DART returns to dark and gated with display_tlb_stale set.
+	 */
+	dart->display_dark = false;
+	dart->commands_gated = false;
+	dart->display_tlb_stale = false;
+	writel(FIELD_PREP(DART_T8110_PARAMS2_READ_PORTS, 1), dart->regs + DART_PARAMS2);
+	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cycle);
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_same),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_replay),
@@ -1815,7 +2350,10 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_firmware_roots),
 	KUNIT_CASE(apple_dart_test_t8132_fw_mirror_selection),
 	KUNIT_CASE(apple_dart_test_fw_mirror_prot),
+	KUNIT_CASE(apple_dart_test_four_level_live_import),
+	KUNIT_CASE(apple_dart_test_four_level_no_tree),
 	KUNIT_CASE(apple_dart_test_display_keep),
+	KUNIT_CASE(apple_dart_test_v27_cycle_errors),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),
 	KUNIT_CASE(apple_dart_test_gated_commands),
 	KUNIT_CASE(apple_dart_test_resume_commands_failure),
@@ -1834,6 +2372,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_resume_reset_retry),
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8103),
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8110),
+	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),
