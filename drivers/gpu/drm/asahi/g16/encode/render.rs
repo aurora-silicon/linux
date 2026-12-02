@@ -8,7 +8,9 @@ use super::*;
 /// Persistent operands of a paired TA/FS submission.
 #[derive(Copy, Clone, Default)]
 pub(crate) struct RenderRefs {
+    /// TA notifier page (uncached) and FS notifier page (ASC-cached), same layout.
     pub(crate) notifier: u64,
+    pub(crate) fs_notifier: u64,
     #[allow(dead_code)]
     pub(crate) legacy_empty: u64,
     pub(crate) qinfo: [u64; 2],
@@ -760,7 +762,7 @@ pub(crate) fn encode_fs_rt(
     put32(w, 0xc, ctx);
     put64(w, 0x14, p.fs_seq);
     put32(w, 0x1c, layout.seq_size as u32);
-    put64(w, 0x20, r.notifier + 0x200);
+    put64(w, 0x20, r.fs_notifier + 0x200);
     put64(w, 0x28, r.pb_mgr);
     put64(w, 0x30, p.scene);
     put64(w, 0x38, p.scene + 0x100);
