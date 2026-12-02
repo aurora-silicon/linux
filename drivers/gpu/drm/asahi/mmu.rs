@@ -139,11 +139,16 @@ pub(crate) use residency::{Gate as ResidencyGate, VmShrinker};
 
 /// PPL magic number for the handoff region
 const PPL_MAGIC: u64 = 0x4b1d000000000002;
-/// Written by the G18G GFX firmware of macOS 27.2 (RTKit 3514.41.1) to the
+/// The handoff magic of GPU firmware 27.2.
+///
+/// The G18G GFX firmware of macOS 27.2 (RTKit 3514.41.1) writes it to the
 /// handoff's firmware magic while it maps the handoff region during its own
-/// boot, whether or not a peer exists. It is not a
-/// PPL handshake reply (that is [`PPL_MAGIC`]); 3514.0.15 writes nothing.
-#[cfg(CONFIG_DRM_ASAHI_G18)]
+/// boot, whether or not a peer exists. It is not a PPL handshake reply (that
+/// is [`PPL_MAGIC`]); 3514.0.15 writes nothing.
+///
+/// On G13G/G14G the same word is the 27.2 handshake: the host announces it in
+/// the AP magic and the firmware answers with it (see `FirmwareWindow`).
+#[cfg(any(CONFIG_DRM_ASAHI_G18, CONFIG_DRM_ASAHI_G14_V27_2))]
 const FW_BOOT_MAGIC_V3: u64 = 0x4b1d000000000003;
 
 /// Number of supported context entries in the TTBAT
@@ -4689,10 +4694,6 @@ mod execution_context_tests {
     }
 }
 
-/// The word GPU firmware 27.2 on G14 exchanges through the handoff region's magic fields.
-#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-const MAGIC_G14_V27_2: u64 = 0x4b1d000000000003;
-
 /// Address bits covered by one second-level (L2) UAT table entry (2048 * 16 KiB = 32 MiB).
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 const UAT_L2_SHIFT: usize = UAT_PGBIT + (UAT_PGBIT - 3);
@@ -4820,13 +4821,13 @@ impl FirmwareWindow {
 
     /// Announces the host to the firmware; call just before starting the ASC.
     pub(crate) fn announce(&self) {
-        self.handoff().magic_ap.store(MAGIC_G14_V27_2, Ordering::Release);
+        self.handoff().magic_ap.store(FW_BOOT_MAGIC_V3, Ordering::Release);
         fence(Ordering::SeqCst);
     }
 
     /// Whether the firmware has answered the announcement.
     pub(crate) fn answered(&self) -> bool {
-        self.handoff().magic_fw.load(Ordering::Acquire) == MAGIC_G14_V27_2
+        self.handoff().magic_fw.load(Ordering::Acquire) == FW_BOOT_MAGIC_V3
     }
 
     /// Whether the firmware still names the shared table and context 0 as installed.

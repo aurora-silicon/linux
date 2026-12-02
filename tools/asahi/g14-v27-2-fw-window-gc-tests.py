@@ -106,7 +106,7 @@ def build_source(mutation: str | None) -> str:
     assert 'if ta_done && fs_done {\n            let flight = state.rendering.take()' in retire_render
 
     l2_shift = extract_line(mmu_src, 'const UAT_L2_SHIFT:')
-    magic_const = extract_line(mmu_src, 'const MAGIC_G14_V27_2:')
+    magic_const = extract_line(mmu_src, 'const FW_BOOT_MAGIC_V3:')
     fw_struct = extract_item(mmu_src, 'pub(crate) struct FirmwareWindow')
     fw_shared_entries = extract_item(mmu_src, 'fn shared_entries(')
     fw_shared = extract_item(mmu_src, 'fn shared(&self)')
