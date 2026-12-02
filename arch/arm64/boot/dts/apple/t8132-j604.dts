@@ -83,6 +83,37 @@
 &dcp {
 	apple,panel-width-mm = <302>;
 	apple,panel-height-mm = <196>;
+	apple,pmc-interface = <&pmc_disp0>;
+};
+
+/*
+ * The DCP powers its display domains down while blanked
+ * (appledrm.power_gate_ms): the clock protection slices of its DARTs, as the
+ * J604 ADT has them (42 and 8), and the consumer-switched display power states.
+ */
+&ps_disp_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_disp_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_disp_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x2504c 0x3 0x3>, <0x25070 0x1 0x0>;
+};
+
+&dcp_dart {
+	apple,clock-protection = <&ps_prot 42>;
+};
+
+&disp0_dart {
+	apple,clock-protection = <&ps_prot 8>;
 };
 
 /*
