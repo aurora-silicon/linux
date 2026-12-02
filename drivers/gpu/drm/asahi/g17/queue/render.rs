@@ -22,7 +22,7 @@ use crate::g17::{
     freelist::RenderPool,
     fw::{
         channels::WorkSlot,
-        kick::{KickDependency, KickTimestamp, McacheTable, RenderRegistration},
+        kick::{KickDependency, KickTimestamp, RenderRegistration},
         queue::DataMaster,
         render as abi,
     },
@@ -53,8 +53,10 @@ pub(crate) struct RenderDependencies {
     pub(crate) render_tiling_count: usize,
     pub(crate) tiling: [KickDependency; 2],
     pub(crate) tiling_count: usize,
-    pub(crate) compute: Option<KickDependency>,
-    pub(crate) fragment_compute: Option<KickDependency>,
+    pub(crate) compute: [KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    pub(crate) compute_count: usize,
+    pub(crate) fragment_compute: [KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    pub(crate) fragment_compute_count: usize,
     /// Fragment kicks of other pairs' overlapping same-VM renders.
     pub(crate) hazards: [KickDependency; crate::g17::hazard::PUBLICATION_BARRIERS],
     pub(crate) hazard_count: usize,
@@ -68,8 +70,10 @@ impl RenderDependencies {
         render_tiling_count: 0,
         tiling: [KickDependency::ZERO; 2],
         tiling_count: 0,
-        compute: None,
-        fragment_compute: None,
+        compute: [KickDependency::ZERO; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+        compute_count: 0,
+        fragment_compute: [KickDependency::ZERO; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+        fragment_compute_count: 0,
         hazards: [KickDependency::ZERO; crate::g17::hazard::PUBLICATION_BARRIERS],
         hazard_count: 0,
     };
@@ -148,7 +152,6 @@ pub(crate) trait Host {
 struct Prepared {
     packet: Arc<Packet>,
     ordinal: u64,
-    mcache: Option<McacheTable>,
     /// M5 kick register arrays and header flags, encoded with the commands.
     register_arrays: Option<[[Option<crate::g17::fw::kick::RegisterArrayBinding>; 4]; 2]>,
     kick_flags: Option<crate::g17::fw::kick::StageKickFlags>,
@@ -172,7 +175,8 @@ struct Active {
     stamp_wait_since: Option<u64>,
     /// The group retired on its pass record without completion stamps and its client has its
     /// result, but the firmware may still store the stamps through its descriptor: the
-    /// descriptor slot stays held until stamps cover the group.
+    /// descriptor slot stays held until stamps cover the group. Also set for a group that
+    /// retired behind such groups: it leaves the pair after them.
     stamps_owed: bool,
 }
 
@@ -186,6 +190,18 @@ pub(crate) enum Registration {
     M5(crate::g17::fw::m5::queue::HardwareSubmission),
 }
 
+/// A tiler heap growth the host makes before publishing a render, to this many blocks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostGrowth {
+    /// The pair is idle: the page list and the PB descriptor are rebuilt. The heap grows
+    /// towards `target`, and the render fails if it stays below `required`.
+    Idle { required: usize, target: usize },
+    /// The pair has work in flight: blocks are only appended to the inventory,
+    /// as for a firmware grow request. The render does not fail if the heap stays below
+    /// `required`: firmware grow requests still serve it.
+    Busy { required: usize, target: usize },
+}
+
 /// Installed kick backing remains owned even when this pair has no logical
 /// owner. Commands retain their exact descriptor and allocation generations.
 pub(crate) struct Pair {
@@ -196,6 +212,11 @@ pub(crate) struct Pair {
     /// acknowledgement: the pair keeps its owner and graph until then.
     channel_error: bool,
     kick_aliases: Option<[Option<mmu::KernelMapping>; 2]>,
+    /// The read-only views of the two kick rings in the VM of the pair's contexts, installed with
+    /// its first graph in that VM. They belong to the pair's time in that VM, not to the VM: they
+    /// go before the pair runs a context of another VM, so its previous owner cannot read the
+    /// new owner's kick entries. Dropped before `kicks`.
+    client_kicks: [Option<mmu::KernelMapping>; 2],
     memory: KBox<memory::Memory>,
     kicks: [kick::Queue; 2],
     free_list: Arc<RenderPool>,
@@ -222,6 +243,14 @@ pub(crate) struct Pair {
     /// Bit `p` set once a work slot of priority class `p` named the pair.
     outer_started: u8,
     quarantined: bool,
+    /// Its groups were released on the guilty proof after its context's kill
+    /// (`Pair::guilty_killed`): the firmware may never consume the ring entries of the groups
+    /// the kill unlinked, so the pair is released and detached on that proof
+    /// (`counts_idle`, `Pair::can_keep`), never parked for reuse while those entries remain.
+    guilty_released: bool,
+    /// The recovery generation of the first restart that blamed this pair's spared work as
+    /// collateral, until a group of it retires (`recovery::Queues::note_collateral`).
+    collateral_at: Option<u64>,
     terminal: Option<(Arc<VmStatus>, Error)>,
     previous: Option<RetiredBinding>,
     displaced: Option<RetiredBinding>,
@@ -255,7 +284,34 @@ pub(crate) struct Pair {
     configured_context: Option<u32>,
     /// QoS slot named by those configurations.
     configured_qos: Option<u8>,
+    /// Failed attempts to settle this pair after the firmware drained it, and when the next
+    /// attempt is due (host ns); see [`Pair::note_drain_failure`].
+    drain_failures: u32,
+    drain_retry_at: u64,
 }
+
+/// First delay after a failed settlement of a drained pair; each further failure doubles it up
+/// to [`DRAIN_RETRY_MAX_NS`].
+const DRAIN_RETRY_MIN_NS: u64 = 1_000_000;
+const DRAIN_RETRY_MAX_NS: u64 = 1_000_000_000;
+/// After this many failed attempts (about 7 s) the pair is left out of service: its clients
+/// already failed with the quarantine, and it is re-checked only every
+/// [`DRAIN_PARKED_RETRY_NS`], silently.
+pub(crate) const DRAIN_RETRY_LIMIT: u32 = 16;
+const DRAIN_PARKED_RETRY_NS: u64 = 10_000_000_000;
+
+/// The wait after the `failures`th consecutive failed settlement of a drained pair.
+pub(crate) fn drain_retry_delay(failures: u32) -> u64 {
+    if failures >= DRAIN_RETRY_LIMIT {
+        DRAIN_PARKED_RETRY_NS
+    } else {
+        DRAIN_RETRY_MIN_NS
+            .checked_shl(failures.saturating_sub(1))
+            .unwrap_or(DRAIN_RETRY_MAX_NS)
+            .min(DRAIN_RETRY_MAX_NS)
+    }
+}
+
 impl Pair {
     #[inline(never)]
     #[expect(
@@ -305,7 +361,8 @@ impl Pair {
         if word == u32::MAX {
             return Err(EINVAL);
         }
-        let layout = m5_render_submission::layout(&first.command, clusters, variant.programs)?;
+        let layout =
+            m5_render_submission::layout(&first.command, clusters, variant.programs, board)?;
         let storage = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let (tiling, ta_alias) = kick::Queue::render(alloc, ids[0], context.vm(), rings)?;
         let (fragment, fragment_alias) = kick::Queue::render(alloc, ids[1], context.vm(), rings)?;
@@ -326,6 +383,7 @@ impl Pair {
         storage.write_init(kernel::try_init!(Self {
             pool_pin,
             kick_aliases: Some([ta_alias, fragment_alias]),
+            client_kicks: [None, None],
             memory,
             kicks: [tiling, fragment],
             free_list,
@@ -349,6 +407,8 @@ impl Pair {
             registered: None,
             outer_started: 0,
             quarantined: false,
+            guilty_released: false,
+            collateral_at: None,
             terminal: None,
             previous: None,
             displaced: None,
@@ -363,6 +423,8 @@ impl Pair {
             configuration: None,
             configured_context: None,
             configured_qos: None,
+            drain_failures: 0,
+            drain_retry_at: 0,
             channel_error: false,
         }))
     }
@@ -454,6 +516,7 @@ impl Pair {
         alloc: &Allocator<'_>,
         packet: &Arc<Packet>,
         addresses: RenderAddresses,
+        backlog: usize,
     ) -> Result {
         if !self.room()
             || self
@@ -467,7 +530,6 @@ impl Pair {
         }
         let Validated::Render {
             pass,
-            attachments,
             ray_query,
             resources: programs,
             plan,
@@ -494,7 +556,8 @@ impl Pair {
         let node = work.node_va()?;
         let word = work.word();
         let layout =
-            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs)?;
+            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
+                self.board)?;
         let deflake_layout = self.deflake;
         let owners = self.memory.owners();
         self.memory
@@ -556,7 +619,7 @@ impl Pair {
             ray_query: *ray_query,
             resources: &resources,
             ordinal,
-            pair_idle: self.active.len() == 0,
+            ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
             ta: abi::RenderStage {
                 qid: qids[0],
                 descriptor_va: self.memory.graph.descriptor_client(0, ordinal)?,
@@ -573,14 +636,10 @@ impl Pair {
             },
             programs: self.variant.programs,
             ta_mode_1: self.variant.ta_mode_1,
+            clusters: self.clusters,
             deflake: deflake_layout,
         };
         self.memory.graph.claim(ordinal)?;
-        // Without an MCache table kick-entry bit 58 stays clear.
-        let attachments = match self.variant.mcache {
-            true => attachments[1].as_slice(),
-            false => &[][..],
-        };
         let result = if self.memory.graph.is_m5() {
             self.memory
                 .write_m5_commands(
@@ -589,13 +648,11 @@ impl Pair {
                     programs.as_ref().and(*plan),
                     programs.as_ref().map_or(0, |p| p.mesh_class()),
                 )
-                .map(|(arrays, flags)| (None, Some(arrays), Some(flags)))
+                .map(|(arrays, flags)| (Some(arrays), Some(flags)))
         } else {
-            self.memory
-                .write_descriptors(&args, attachments, packet.context.id().try_into()?)
-                .map(|mcache| (mcache, None, None))
+            self.memory.write_descriptors(&args).map(|()| (None, None))
         };
-        let (mcache, register_arrays, kick_flags) = match result {
+        let (register_arrays, kick_flags) = match result {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.memory.graph.release(ordinal)?;
@@ -609,7 +666,6 @@ impl Pair {
         self.prepared = Some(Prepared {
             packet: packet.clone(),
             ordinal,
-            mcache,
             register_arrays,
             kick_flags,
         });
@@ -625,17 +681,73 @@ impl Pair {
 /// 1 the tiling encoder, 2 a full channel or compute completion, 3 the
 /// fragment encoder; the last class is the implicit parent's.
 struct RenderBarriers {
-    tiling: [KickDependency; 5],
+    tiling: [KickDependency; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     tiling_count: usize,
-    fragment: [KickDependency; 4 + crate::g17::hazard::PUBLICATION_BARRIERS],
+    fragment: [KickDependency;
+        3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
     fragment_count: usize,
-    tiling_types: [u8; 6],
-    fragment_types: [u8; 5 + crate::g17::hazard::PUBLICATION_BARRIERS],
+    tiling_types: [u8; 5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    fragment_types: [u8;
+        4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
 }
 
-/// The last fragment kick published on any pair: on the J813 the next tiling kick waits for it
-/// (see [`Pair::publish`]).
-static J813_LAST_FRAGMENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The last fragment kick published on any pair, and the last one of a render with an API task
+/// stage. The next tiling kick may wait for one of them ([`CrossPairOrder`]).
+static LAST_FRAGMENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LAST_TASK_FRAGMENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Which earlier fragment kick, published on any pair, a render's tiling kick waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossPairOrder {
+    /// A render with an API task stage waits for the last fragment kick of such a render.
+    TaskAfterTask,
+    /// Every render waits for the last fragment kick of any render.
+    All,
+}
+
+/// A pair holding a task-stage group failed or was quarantined, or the firmware dropped its groups: no
+/// later task-stage render waits for the recorded fragment kick, which may not complete. The order
+/// only sequences tiling and carries no data, so dropping it is always safe; the next task-stage
+/// render may then overlap one still running elsewhere, once. Task-stage renders already published
+/// behind that kick stay ordered behind it in the firmware until it completes or their own
+/// watchdogs end them.
+fn release_task_order() {
+    LAST_TASK_FRAGMENT.store(0, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether `packet` is a render with an API task stage.
+fn packet_uses_task(packet: &Packet) -> bool {
+    matches!(&packet.command, Validated::Render { resources: Some(programs), .. } if programs.uses_task())
+}
+
+impl CrossPairOrder {
+    /// On the J813 macOS 27.0's TA kick for render n names render n - 1's 3D kick (see
+    /// [`Pair::publish`]). Everywhere else a task-stage render's tiling kick waits for the
+    /// previous task-stage render's fragment kick, so that two clients' task-stage tiling
+    /// never runs at once.
+    fn of(j813: bool) -> Self {
+        if j813 { Self::All } else { Self::TaskAfterTask }
+    }
+
+    /// The fragment kick a tiling kick of a render with (`task`) or without an API task stage
+    /// waits for, if any.
+    fn source(self, task: bool) -> Option<&'static core::sync::atomic::AtomicU64> {
+        match self {
+            Self::All => Some(&LAST_FRAGMENT),
+            Self::TaskAfterTask => task.then_some(&LAST_TASK_FRAGMENT),
+        }
+    }
+
+    /// The dependency a tiling kick of the pair `qids` gets from the recorded fragment kick `last`:
+    /// none without one, nor when it is the pair's own previous fragment kick (`qids[1]`), because
+    /// a pair's tiling ring already runs its own kicks in order in the same VM slot, while another
+    /// pair's fragment kick still orders cross-context tiling behind it.
+    fn dependency(self, last: u64, qids: [u8; 2]) -> Option<KickDependency> {
+        let _ = self;
+        KickDependency::from_word(last)
+            .filter(|d| d.word() != 0 && d.qid() != qids[0] && d.qid() != qids[1])
+    }
+}
 
 fn render_barriers(
     fragment_stage: bool,
@@ -645,12 +757,14 @@ fn render_barriers(
     compute_class: u8,
 ) -> RenderBarriers {
     let fragment_stage = fragment_stage || stage_prefixes;
-    let mut tiling_barriers = [KickDependency::ZERO; 5];
+    let mut tiling_barriers = [KickDependency::ZERO; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX];
     let mut tiling_count = 0;
-    let mut fragment_barriers = [own_tiling; 4 + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut fragment_barriers = [own_tiling;
+        3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut fragment_count = 1;
-    let mut tiling_types = [1; 6];
-    let mut fragment_types = [3; 5 + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut tiling_types = [1; 5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX];
+    let mut fragment_types =
+        [3; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     fragment_types[0] = 1;
     for dependency in &dependencies.render_tiling[..dependencies.render_tiling_count] {
         tiling_barriers[tiling_count] = *dependency;
@@ -680,13 +794,13 @@ fn render_barriers(
             }
         }
     }
-    if let Some(compute) = dependencies.compute {
-        tiling_barriers[tiling_count] = compute;
+    for compute in &dependencies.compute[..dependencies.compute_count] {
+        tiling_barriers[tiling_count] = *compute;
         tiling_types[tiling_count] = compute_class;
         tiling_count += 1;
     }
-    if let Some(compute) = dependencies.fragment_compute {
-        fragment_barriers[fragment_count] = compute;
+    for compute in &dependencies.fragment_compute[..dependencies.fragment_compute_count] {
+        fragment_barriers[fragment_count] = *compute;
         fragment_types[fragment_count] = compute_class;
         fragment_count += 1;
     }
@@ -742,7 +856,7 @@ impl Pair {
             },
         };
         use core::sync::atomic::{fence, Ordering};
-        let (epoch, mcache, policy) = self.publication_preflight(&packet, host)?;
+        let (epoch, policy) = self.publication_preflight(&packet, host)?;
         let m5 = self.memory.graph.is_m5();
         let context_id = packet.context.id();
         let qos_slot = packet.context.qos_id();
@@ -877,6 +991,8 @@ impl Pair {
         // The J813's (common 26A428) items carry configuration, descriptor and announcement in
         // one publication; macOS 27.0 never publishes a configuration alone there.
         let j813 = crate::g17::J813_FORMS.load(Ordering::Relaxed);
+        let host_only_render_kicks =
+            m5 && !j813 && self.board.is_some_and(|board| board.host_only_render_kicks);
         if m5 && !j813 && self.registered.is_none() {
             if self.installed == [true; 2] {
                 // The cold-install configuration pair must be consumed first.
@@ -933,11 +1049,12 @@ impl Pair {
         }
         let queues = qids.map(|qid| self.memory.graph.queue_va(qid));
         let Validated::Render {
-            pass, ray_query, ..
+            pass, ray_query, resources, ..
         } = &packet.command
         else {
             return Err(EINVAL);
         };
+        let task = resources.as_ref().is_some_and(|programs| programs.uses_task());
         let own_tiling = KickDependency::new(qids[0], kicks[0]).ok_or(EINVAL)?;
         let mut barriers =
             render_barriers(pass.fragment_barriers, pass.stage_prefixes, dependencies, own_tiling,
@@ -947,13 +1064,16 @@ impl Pair {
         // 3D kick (every such dependency in its captured queues). Without it a TA ran beside
         // another context's 3D, and that 3D fetched its own tile data (ISP parameter fetch,
         // requestor 0x9a) through the TA's VM slot, or slot 0, and faulted.
-        if j813 {
-            let last = KickDependency::from_word(
-                J813_LAST_FRAGMENT.load(core::sync::atomic::Ordering::Acquire),
-            )
-            .filter(|d| d.word() != 0 && d.qid() != qids[0]);
+        // Everywhere else renders with an API task stage are ordered the same way among
+        // themselves: eight clients' task-stage renders run at once started tiling, consumed
+        // their kicks and never ended, and none of them was ever stamped.
+        let order = CrossPairOrder::of(j813);
+        let mut cross_pair_slot = None;
+        if let Some(source) = order.source(task) {
+            let last = order.dependency(source.load(core::sync::atomic::Ordering::Acquire), qids);
             if let Some(last) = last {
                 if barriers.tiling_count < barriers.tiling.len() {
+                    cross_pair_slot = Some(barriers.tiling_count);
                     barriers.tiling[barriers.tiling_count] = last;
                     barriers.tiling_types[barriers.tiling_count] = 2;
                     barriers.tiling_count += 1;
@@ -974,6 +1094,16 @@ impl Pair {
             .copy_from_slice(&barriers.fragment_types[..barriers.fragment_count + 1]);
         fragment_types[barriers.fragment_count + 1] = 1;
         let fragment_typed = barriers.fragment_count + 1 + usize::from(ancestor.is_some());
+        if m5 && j813 {
+            // The J813 forms' firmware cross waits (Board::firmware_cross_waits): every TA and 3D
+            // dependency, explicit or the self-parent, takes the completion class (1), as macOS
+            // 27.0's own J813/J815 kicks do. The cross-client CrossPairOrder TA wait keeps class 2.
+            barriers.tiling_types[..=barriers.tiling_count].fill(1);
+            if let Some(slot) = cross_pair_slot {
+                barriers.tiling_types[slot] = 2;
+            }
+            fragment_types[..fragment_typed].fill(1);
+        }
         let barrier_types = [
             &barriers.tiling_types[..barriers.tiling_count + 1],
             &fragment_types[..fragment_typed],
@@ -984,7 +1114,7 @@ impl Pair {
             (None, None) if !m5 => None,
             _ => return Err(EIO),
         };
-        let args = |stage: usize, barriers, arrays, mcache| KickArgs {
+        let args = |stage: usize, barriers, arrays| KickArgs {
             qid: qids[stage],
             timestamp: kicks[stage],
             parent: parents[stage],
@@ -1001,10 +1131,18 @@ impl Pair {
                     abi::FRAGMENT_QOS_CLASS
                 },
             },
-            mcache,
-            // M5 tiling kicks also retain the last event of the mask, except on the J813, whose
-            // macOS 27.0 TA and 3D kicks name no event at all.
-            event_mask: if m5 && stage == 0 && !j813 {
+            // Render kicks name no MCache table, so kick-entry bit 58 stays
+            // clear. The fragment attachments still order overlapping renders
+            // through their footprints (`Job::footprint`). On the A18 Pro,
+            // naming a pass's attachments made a 2048x2048 RGBA8 upload
+            // rewritten back to back cost 335 us per pass instead of 237 us,
+            // about 6 us per named MiB, while render rows that blend, resolve
+            // or sample their targets did not move. Compute kicks keep naming
+            // their write ranges (`ComputeDescriptor::write_mcache`), which
+            // speeds up fills.
+            mcache: None,
+            // Common 26A428 and the host-only form use an empty tiling event mask.
+            event_mask: if m5 && stage == 0 && !j813 && !host_only_render_kicks {
                 [0, 0, 0, 1u64 << 62]
             } else {
                 abi::RENDER_KICK_EVENT_MASK
@@ -1028,7 +1166,6 @@ impl Pair {
                     self.variant.programs,
                 )?,
             },
-            None,
         );
         let fragment_args = args(
             1,
@@ -1041,7 +1178,6 @@ impl Pair {
                     self.variant.programs,
                 )?,
             },
-            mcache,
         );
         let registration = if m5 {
             Registration::M5(crate::g17::fw::m5::queue::HardwareSubmission::new(
@@ -1061,6 +1197,16 @@ impl Pair {
         let tiling_kick = tiling_kick.prepare_entry(&ta_args)?;
         let fragment_kick = fragment_kick.prepare_entry(&fragment_args)?;
         let memory = &mut *self.memory;
+        // For a firmware that supports host-only kicks, an installed render
+        // pair with work in flight can use the host-port kick alone:
+        // another item-ring notification has no new configuration or lead
+        // command to publish. Keep the ordinary inner publication for the
+        // first command, a drained restart, a rebind, and a class change.
+        let sparse_inner = host_only_render_kicks
+            && self.active.front().is_some() && self.previous.is_none()
+            && self.registered == Some(policy.priority()) && !self.context_update
+            && !self.identity_update && !present.into_iter().any(|value| value)
+            && !leads.into_iter().any(|value| value);
         let lanes = [
             publication::Lane::new(
                 &memory.graph,
@@ -1071,6 +1217,7 @@ impl Pair {
                 present[0],
                 kicks[0],
                 leads[0],
+                sparse_inner,
             )?,
             publication::Lane::new(
                 &memory.graph,
@@ -1081,6 +1228,7 @@ impl Pair {
                 present[1],
                 kicks[1],
                 leads[1],
+                sparse_inner,
             )?,
         ];
         let windows = [lanes[0].window, lanes[1].window];
@@ -1123,6 +1271,7 @@ impl Pair {
         let flist_submission = self.free_list.prepare_submission(2)?;
         let pm_submission = memory.manager.prepare_submission()?;
         let published = host.next_publication()?;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 published,
@@ -1235,7 +1384,10 @@ impl Pair {
         self.ordinal = next_ordinal;
         if let Some(fragment) = KickDependency::new(qids[1], kicks[1]) {
             packet.completion.note_render_publication(fragment);
-            J813_LAST_FRAGMENT.store(fragment.word(), core::sync::atomic::Ordering::Release);
+            LAST_FRAGMENT.store(fragment.word(), core::sync::atomic::Ordering::Release);
+            if task {
+                LAST_TASK_FRAGMENT.store(fragment.word(), core::sync::atomic::Ordering::Release);
+            }
         }
         self.cursors = windows.map(|window| window.target());
         for stage in 0..2 {
@@ -1301,6 +1453,7 @@ impl Pair {
                 true,
                 kicks[0],
                 false,
+                false,
             )?,
             publication::Lane::new(
                 &self.memory.graph,
@@ -1310,6 +1463,7 @@ impl Pair {
                 configs[1],
                 true,
                 kicks[1],
+                false,
                 false,
             )?,
         ];
@@ -1360,13 +1514,12 @@ impl Pair {
     /// Everything that must hold before a publication changes any state: no alias work
     /// pending, a healthy device epoch, room in the active ring, this slot's packet, the
     /// prepared descriptors for this ordinal, a clean completion status and a registration
-    /// class the pair can still take. Returns the epoch, the prepared memory-cache setting
-    /// and the owner's policy.
+    /// class the pair can still take. Returns the epoch and the owner's policy.
     fn publication_preflight(
         &self,
         packet: &Arc<Packet>,
         host: &mut impl Host,
-    ) -> Result<(u64, Option<McacheTable>, crate::g17::fw::queue::Policy)> {
+    ) -> Result<(u64, crate::g17::fw::queue::Policy)> {
         if self.pending_aliases.is_some() || self.kick_aliases.is_some() {
             return Err(EBUSY);
         }
@@ -1399,7 +1552,7 @@ impl Pair {
         {
             return Err(EIO);
         }
-        Ok((epoch, prepared.mcache, policy))
+        Ok((epoch, policy))
     }
 
     /// Records a failed publication on the retained active entry: the terminal status
@@ -1444,6 +1597,8 @@ impl Pair {
         })();
         if let Err(error) = publish {
             self.quarantined = true;
+            // The firmware may never run this kick, and its own watchdog will not end it.
+            self.release_task_order_if_held();
             self.active
                 .back()
                 .ok_or(EIO)?
@@ -1519,8 +1674,8 @@ impl Pair {
         }
     }
 
-    /// Latches when the front group executed and the firmware consumed its ring entries while
-    /// `stamps` still lag it, and reports whether that has held for
+    /// Latches when the oldest unretired group executed and the firmware consumed its ring entries
+    /// while `stamps` still lag it, and reports whether that has held for
     /// [`retirement::STAMP_FALLBACK_NS`] (`now`, host ns). The observation scan then retires it
     /// on its pass record instead of waiting for stamps no later event will move. Not on M5,
     /// whose pass record can precede the group's writes: as for M5 compute, only the stamps
@@ -1534,7 +1689,7 @@ impl Pair {
         if self.quarantined || self.prepared.is_some() || state != 0 || self.memory.graph.is_m5() {
             return Ok(false);
         }
-        let Some(front) = self.active.front_mut() else {
+        let Some(front) = self.active.iter_mut().find(|active| !active.stamps_owed) else {
             return Ok(false);
         };
         if !front.outer_published {
@@ -1580,17 +1735,19 @@ impl Pair {
         }
     }
 
-    /// Whether the front group's stamp wait is latched: the observation scan rechecks the pair
-    /// without a completion notification, which may never come for such a group.
+    /// Whether the oldest unretired group's stamp wait is latched: the observation scan rechecks
+    /// the pair without a completion notification, which may never come for such a group.
     pub(crate) fn stamp_waiting(&self) -> bool {
         self.active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
             .is_some_and(|front| front.stamp_wait_since.is_some())
     }
 
-    /// The watchdog of `packet` expired while it is this pair's front: if the firmware executed
-    /// it and consumed its ring entries while the stamps lag, it retires on its pass record now
-    /// instead of failing. Failing would give up on the stamps as well.
+    /// The watchdog of `packet` expired while it is this pair's oldest group still to retire:
+    /// if the firmware executed it and consumed its ring entries while the stamps lag, it
+    /// retires on its pass record now instead of failing. Failing would give up on the stamps
+    /// as well.
     pub(crate) fn expire_stamp_wait(
         &mut self,
         packet: &Arc<Packet>,
@@ -1599,7 +1756,8 @@ impl Pair {
     ) -> Result<bool> {
         if !self
             .active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
             .is_some_and(|front| Arc::ptr_eq(&front.packet, packet))
         {
             return Ok(false);
@@ -1607,7 +1765,7 @@ impl Pair {
         if !self.note_stamp_wait(stamps, state, crate::g17::now_ns())? && !self.stamp_waiting() {
             return Ok(false);
         }
-        if let Some(front) = self.active.front_mut() {
+        if let Some(front) = self.active.iter_mut().find(|active| !active.stamps_owed) {
             front.stamp_wait_since = Some(0);
         }
         Ok(true)
@@ -1619,14 +1777,24 @@ impl Pair {
     /// started and never finished, which the error alone does not say. The first few groups of a
     /// boot report; the rest would repeat them.
     pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
+        /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
+        const REPORTS: u32 = 8;
         static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 4 {
+        if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= REPORTS {
             return;
         }
-        let Some(front) = self.active.front() else {
+        let Some(front) = self
+            .active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .or_else(|| self.active.front())
+        else {
             return;
         };
         let ordinal = front.ticket.ordinal;
+        // M5: tiling start and end, fragment start and end; which of them were written says
+        // which half of the render stopped.
+        let stages = self.memory.stage_timestamps(ordinal).unwrap_or_default();
         let Ok(snapshot) = observation::snapshot(&self.memory, ordinal) else {
             pr_warn!(
                 "G17: render timeout slot {} ordinal {}: its graph could not be read\n",
@@ -1636,7 +1804,7 @@ impl Pair {
             return;
         };
         pr_warn!(
-            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
+            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
             self.slot,
             ordinal,
             self.qids(),
@@ -1645,6 +1813,10 @@ impl Pair {
             state,
             snapshot.pass[0],
             snapshot.pass[1],
+            stages[0],
+            stages[1],
+            stages[2],
+            stages[3],
             snapshot.cursors[0],
             snapshot.cursors[1],
             if snapshot.job_list_empty { "empty" } else { "not empty" }
@@ -1657,16 +1829,25 @@ impl Pair {
     /// The oldest published group still running, for cross-VM timeout attribution
     /// (crate::g17::timeout). A quarantined pair's work holds the GPU until the firmware drains
     /// it, so it stays visible to other VMs' watchdogs, as compute does, marked as failed.
+    /// Quarantined pairs whose groups all executed unstamped (`Self::executed_unstamped`) or
+    /// that were parked out of service (`DRAIN_RETRY_LIMIT`) no longer hold the GPU, and groups
+    /// that already retired (`Active::stamps_owed`) or were accounted drained are not the head.
     pub(crate) fn timeout_head(&self) -> Option<crate::g17::timeout::Head> {
+        if self.quarantined
+            && (self.drain_failures >= DRAIN_RETRY_LIMIT || self.executed_unstamped())
+        {
+            return None;
+        }
         self.active
             .iter()
             .filter(|active| active.outer_published)
-            .find(|active| active.drained_result.is_none())
+            .find(|active| !active.stamps_owed && active.drained_result.is_none())
             .map(|active| crate::g17::timeout::Head {
                 vm: active.packet.context.vm().id(),
                 published: active.published,
                 finished: false,
                 failed: self.quarantined,
+                excused: active.packet.within_allowance(crate::g17::now_ns()),
             })
     }
 
@@ -1678,6 +1859,12 @@ impl Pair {
                 .prepared
                 .as_ref()
                 .is_some_and(|prepared| Arc::ptr_eq(&prepared.packet, packet))
+    }
+    /// `packet` retired and its group only holds its descriptor (`Active::stamps_owed`).
+    pub(crate) fn retired_held(&self, packet: &Arc<Packet>) -> bool {
+        self.active
+            .iter()
+            .any(|active| active.stamps_owed && Arc::ptr_eq(&active.packet, packet))
     }
     pub(crate) fn replay_contains(&self, packet: &Arc<Packet>) -> bool {
         self.replay.iter().any(|replay| Arc::ptr_eq(replay, packet))
@@ -1693,25 +1880,49 @@ impl Pair {
     }
 
     pub(crate) fn oldest_packet(&self) -> Option<Arc<Packet>> {
-        self.active.front().map(|active| active.packet.clone())
+        self.active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .map(|active| active.packet.clone())
     }
-    /// Sample PM feedback only after this pair's exact retirement. Busy pairs
-    /// keep their current capacity and let firmware request growth as needed.
-    pub(crate) fn host_growth_target(&mut self, packet: &Packet) -> Result<Option<usize>> {
-        let required =
-            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs)?
+    /// Sample PM feedback only after this pair's exact retirement. A busy pair
+    /// grows ahead of the render only by appending blocks to its inventory, as a
+    /// firmware grow request does (`buffer::Manager::busy_target`), and otherwise
+    /// keeps its current capacity and lets firmware request growth as needed.
+    pub(crate) fn host_growth_target(&mut self, packet: &Packet) -> Result<Option<HostGrowth>> {
+        let mut required =
+            m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
+                self.board)?
                 .tvb_blocks;
-        self.memory
-            .manager
-            .note_required(required, crate::g17::now_ns());
+        // A mesh workgroup whose output is in flight when the tiler heap runs out loses part of
+        // it, whether the firmware then grows the heap or partial-renders, and the tile-count
+        // estimate does not see mesh output. Size the heap of a render with mesh shading ahead
+        // of it, to the size its automatic growth reaches after one such render.
+        if matches!(&packet.command, Validated::Render { pass, resources, .. }
+            if pass.mesh_output || resources.as_ref().is_some_and(|p| p.uses_mesh()))
+        {
+            if let Some(floor) = self.memory.manager.mesh_floor() {
+                required = required.max(floor);
+            }
+        }
+        let now = crate::g17::now_ns();
+        self.memory.manager.note_required(required, now);
         if self.in_flight() {
-            return Ok(None);
+            if self.quarantined {
+                return Ok(None);
+            }
+            let client = self.memory.context.vm().memory_client().cloned();
+            return Ok(self
+                .memory
+                .manager
+                .busy_target(required, now, client.as_ref())?
+                .map(|target| HostGrowth::Busy { required, target }));
         }
         if !self.idle_for_context(self.context())? {
             return Err(EBUSY);
         }
         let feedback = if self.ordinal != 0 {
-            self.memory.manager.automatic_target()?.unwrap_or(0)
+            self.memory.manager.automatic_target(now)?.unwrap_or(0)
         } else {
             0
         };
@@ -1720,22 +1931,130 @@ impl Pair {
         // firmware's own requests do (firmware_target), instead of failing the render with
         // ERANGE: a 16384x16384 no-attachment render after smaller ones lost the device
         // (dEQP-GLES31.functional.fbo.no_attachments.maximums.*).
-        let required = required.max(feedback).min(self.memory.manager.max_blocks());
-        Ok((required > self.memory.manager.blocks()).then_some(required))
+        let required = required.min(self.memory.manager.max_blocks());
+        let target = required.max(feedback).min(self.memory.manager.max_blocks());
+        Ok((target > self.memory.manager.blocks())
+            .then_some(HostGrowth::Idle { required, target }))
     }
 
+    /// A quarantined pair, or a closed owner's pair that holds only groups whose stamps are
+    /// owed (`Active::stamps_owed`): those already reported to their clients, and nothing but
+    /// the stamps (or a kill of the context) releases their descriptors.
     pub(crate) fn needs_drain(&self) -> bool {
-        self.quarantined
+        self.quarantined || self.holds_only_owed_stamps()
     }
 
+    fn holds_only_owed_stamps(&self) -> bool {
+        self.owner.is_none()
+            && self.prepared.is_none()
+            && self.active.len() != 0
+            && self.active.iter().all(|active| active.stamps_owed)
+    }
+
+    /// Work no other owner can bind this pair past: a quarantine, or a group whose stamps are
+    /// owed. Only the firmware draining the pair (the stamps, or a kill of its context) or a
+    /// processor stop ends either, so admission holds the slot from every other owner meanwhile.
+    pub(crate) fn unreusable_work(&self) -> bool {
+        self.quarantined || self.active.iter().any(|active| active.stamps_owed)
+    }
+
+    /// Whether a settlement attempt of this drained pair is due at `now`.
+    pub(crate) fn drain_due(&self, now: u64) -> bool {
+        now >= self.drain_retry_at
+    }
+
+    /// Host ns until the next settlement attempt, if one is waiting for its backoff.
+    pub(crate) fn drain_delay(&self, now: u64) -> Option<u64> {
+        (self.drain_failures != 0 && self.drain_retry_at > now).then(|| self.drain_retry_at - now)
+    }
+
+    /// Records a failed settlement at `now` and returns the number of consecutive failures.
+    /// The next attempt waits `DRAIN_RETRY_MIN_NS << (failures - 1)`, at most
+    /// `DRAIN_RETRY_MAX_NS`; from `DRAIN_RETRY_LIMIT` on, `DRAIN_PARKED_RETRY_NS`.
+    pub(crate) fn note_drain_failure(&mut self, now: u64) -> u32 {
+        self.drain_failures = self.drain_failures.saturating_add(1);
+        self.drain_retry_at = now.saturating_add(drain_retry_delay(self.drain_failures));
+        self.drain_failures
+    }
+
+    /// Consecutive failed settlements since the pair last settled.
+    pub(crate) fn drain_failures(&self) -> u32 {
+        self.drain_failures
+    }
+
+    /// One debugfs line for a pair that is quarantined or holds work: what keeps it.
+    pub(crate) fn write_hold(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        if !self.quarantined && self.active.len() == 0 && self.prepared.is_none() {
+            return Ok(());
+        }
+        writeln!(
+            f,
+            "render_pair slot={} context={} owner={} quarantined={} active={} owed={} prepared={} ordinal={} freelist={:?} unstamped={} killed={} kill_published={} drain_failures={}",
+            self.slot,
+            self.context().id(),
+            u8::from(self.owner.is_some()),
+            u8::from(self.quarantined),
+            self.active.len(),
+            self.active.iter().filter(|active| active.stamps_owed).count(),
+            u8::from(self.prepared.is_some()),
+            self.ordinal,
+            self.free_list.counters().ok(),
+            u8::from(self.executed_unstamped()),
+            u8::from(self.context_killed()),
+            u8::from(self.context().kill_published()),
+            self.drain_failures
+        )
+    }
+
+    /// Bounded state of a pair whose settlement failed, for the log.
+    pub(crate) fn report_drain(&self, host: &impl Host) {
+        let stamps = host.stamps(self.qids());
+        pr_warn!(
+            "G17: drained render slot={} qids={:?} owner={} quarantined={} active={} prepared={} stamps={:?} freelist={:?} killed={} unstamped={}\n",
+            self.slot,
+            self.qids(),
+            self.owner.is_some(),
+            self.quarantined,
+            self.active.len(),
+            self.prepared.is_some(),
+            stamps,
+            self.free_list.counters(),
+            self.context_killed(),
+            self.executed_unstamped()
+        );
+        for active in self.active.iter().take(4) {
+            pr_warn!(
+                "G17: drained render slot={} ordinal={} owned={} published={} flist={} qos={} failed={} stamps_owed={} drained={:?}\n",
+                self.slot,
+                active.ticket.ordinal,
+                self.memory.owns(active.ticket.ordinal),
+                active.outer_published,
+                active.flist_completed,
+                active.qos_completed,
+                active.failed,
+                active.stamps_owed,
+                active.drained_result.map(|result| result.err())
+            );
+        }
+    }
+
+    /// A restart before `generation` blamed this pair's spared work as collateral, and none of
+    /// it retired since.
+    pub(crate) fn collateral_before(&self, generation: u64) -> bool {
+        self.collateral_at.is_some_and(|at| at < generation)
+    }
+    pub(crate) fn note_collateral(&mut self, generation: u64) {
+        self.collateral_at.get_or_insert(generation);
+    }
     pub(crate) fn oldest_spared(&self) -> Option<bool> {
         self.active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
             .map(|active| active.packet.completion.spared())
     }
     /// A recovery record names one of this pair's queues and the completion
     /// stamp of the group it interrupted, `(ordinal + 1) << 8` like the pair's
-    /// stamps. Without a stamp match the oldest published group is marked.
+    /// stamps. Without a stamp match the oldest published unretired group is marked.
     pub(crate) fn note_interrupted(&self, stamp: u32) -> recovery::Interrupted {
         let sequence = stamp >> 8;
         if let Some(active) = self
@@ -1744,10 +2063,17 @@ impl Pair {
             .filter(|active| active.outer_published)
             .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)
         {
+            if active.stamps_owed {
+                return recovery::Interrupted::None;
+            }
             active.packet.completion.note_interrupted();
             return recovery::Interrupted::Exact;
         }
-        match self.active.iter().find(|active| active.outer_published) {
+        match self
+            .active
+            .iter()
+            .find(|active| active.outer_published && !active.stamps_owed)
+        {
             Some(active) => {
                 active.packet.completion.note_interrupted();
                 recovery::Interrupted::Oldest
@@ -1760,47 +2086,63 @@ impl Pair {
             visit(active.packet.completion.status());
         }
     }
+    /// The context ID (UAT slot) of every unretired in-flight packet.
+    pub(crate) fn visit_contexts(&self, visit: &mut dyn FnMut(u32)) {
+        for active in self.active.iter().filter(|active| !active.stamps_owed) {
+            visit(active.packet.context.id());
+        }
+    }
     pub(crate) fn classify(&self, classify: &dyn Fn(&Arc<VmStatus>) -> recovery::Class) {
-        for active in self.active.iter() {
+        for active in self.active.iter().filter(|active| !active.stamps_owed) {
             active
                 .packet
                 .completion
                 .classify(classify(active.packet.completion.status()));
         }
     }
-    /// A slot stamp must name retained work before its execution markers are meaningful.
+    /// A slot stamp must name unretired retained work before its execution markers are meaningful.
     pub(crate) fn pass_started(&self, stamp: u64) -> Option<bool> {
         const MASK: u64 = (1 << 40) - 1;
         let ordinal = self
             .active
             .iter()
+            .filter(|active| !active.stamps_owed)
             .map(|active| active.ticket.ordinal)
             .find(|ordinal| ordinal.wrapping_add(1) & MASK == stamp & MASK)?;
         Some(observation::snapshot(&self.memory, ordinal).ok()?.pass[0] != 0)
     }
 
-    /// The oldest published group has neither its tiler start nor its fragment end written.
+    /// The oldest published unretired group has neither its tiler start nor its fragment end
+    /// written.
     pub(crate) fn front_untouched(&self) -> Option<bool> {
-        let front = self.active.iter().find(|active| active.outer_published)?;
+        let front = self
+            .active
+            .iter()
+            .find(|active| active.outer_published && !active.stamps_owed)?;
         Some(observation::snapshot(&self.memory, front.ticket.ordinal).ok()?.untouched())
     }
 
-    /// The owner of a published group whose tiler started and whose fragment end is unwritten.
-    /// Groups an earlier recovery listed or blamed are skipped: a restart drops started groups,
-    /// so their records stay half-written without anything running.
-    pub(crate) fn running_owner(&self) -> Option<&Arc<VmStatus>> {
+    /// A published unretired group whose tiler started and whose fragment end is unwritten, with
+    /// its pass record. Groups an earlier recovery listed or blamed are skipped: a restart drops
+    /// started groups, so their records stay half-written without anything running.
+    fn running(&self) -> Option<(&Active, [u64; 2])> {
         self.active
             .iter()
             .filter(|active| {
                 active.outer_published
+                    && !active.stamps_owed
                     && !active.packet.completion.interrupted()
                     && !active.packet.completion.blamed()
             })
-            .find(|active| {
-                observation::snapshot(&self.memory, active.ticket.ordinal)
-                    .is_ok_and(|snapshot| snapshot.pass[0] != 0 && snapshot.pass[1] == 0)
+            .find_map(|active| {
+                let pass = observation::snapshot(&self.memory, active.ticket.ordinal).ok()?.pass;
+                (pass[0] != 0 && pass[1] == 0).then_some((active, pass))
             })
-            .map(|active| active.packet.completion.status())
+    }
+
+    /// The owner of the `running` group and its tiler start, read while firmware is halted.
+    pub(crate) fn running_start(&self) -> Option<(&Arc<VmStatus>, u64)> {
+        self.running().map(|(active, pass)| (active.packet.completion.status(), pass[0]))
     }
 
     /// Firmware is halted and all graph borrowers have joined before this copy.
@@ -1820,6 +2162,13 @@ impl Pair {
             && Arc::ptr_eq(self.context(), context)
             && context.is_current())
     }
+    /// Releases the task-stage order ([`release_task_order`]) if this pair holds a task-stage group.
+    fn release_task_order_if_held(&self) {
+        if self.active.iter().any(|active| packet_uses_task(&active.packet)) {
+            release_task_order();
+        }
+    }
+
     /// Classification controls VM poisoning. Every failed render fence settles,
     /// while command memory remains owned until paired retirement or stop.
     pub(crate) fn quarantine(
@@ -1827,20 +2176,33 @@ impl Pair {
         error: Error,
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result {
+        // A killed guilty pair released on its proof holds no groups and only waits for its
+        // detach: quarantined again (another queue of its VM failed), it could never park.
+        if self.guilty_released {
+            return Ok(());
+        }
         self.quarantined = true;
+        // Its groups end here, without their own watchdogs: none of their fragment kicks may hold
+        // the task-stage order of other clients.
+        self.release_task_order_if_held();
         // Successors published after recovery can still fail behind its spared
         // head. Classify the whole failing group before any fence can settle.
         if self
             .active
             .iter()
-            .any(|active| active.packet.completion.spared())
+            .any(|active| !active.stamps_owed && active.packet.completion.spared())
         {
-            for active in self.active.iter() {
+            for active in self.active.iter().filter(|active| !active.stamps_owed) {
                 active.packet.completion.classify(recovery::Class::Spared);
             }
         }
         for active in self.active.iter_mut() {
             active.packet.completion.quarantine_render();
+            if active.stamps_owed {
+                // Already reported to its client: only its descriptor is still held.
+                active.failed = true;
+                continue;
+            }
             if !active.failed {
                 defer(Deferred::FailedOwned(
                     active.packet.completion.clone(),
@@ -1905,7 +2267,7 @@ impl Pair {
         &mut self,
         masks: Option<[u64; 2]>,
         state: u32,
-        observed: Option<Observed>,
+        mut observed: Option<Observed>,
         host: &mut impl Host,
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result<bool> {
@@ -1916,77 +2278,93 @@ impl Pair {
         let qos = self.qos_owners();
         let pool = self.free_list.id();
         let buffer = self.buffer_id();
-        let Some(front) = self.active.front_mut() else {
-            return Ok(false);
-        };
-        if !front.outer_published {
-            return Ok(false);
-        }
-        if !Arc::ptr_eq(&front.packet.context, &self.memory.context)
-            || !self.memory.owns(front.ticket.ordinal)
-        {
-            return Err(EIO);
-        }
-        if front.stamps_owed {
-            // Already reported: only the descriptor slot waits for the stamps.
+        // Groups that retired without their stamps keep their place and descriptor slots until
+        // stamps cover them; step past leading owed entries to retire the groups behind them.
+        let mut at = 0;
+        let (stampless, timestamps) = loop {
+            let Some(front) = self.active.get_mut(at) else {
+                return Ok(false);
+            };
+            if !front.outer_published {
+                return Ok(false);
+            }
+            if !Arc::ptr_eq(&front.packet.context, &self.memory.context)
+                || !self.memory.owns(front.ticket.ordinal)
+            {
+                return Err(EIO);
+            }
+            if at == 0 && observed.as_ref().is_some_and(|observed| observed.ticket != front.ticket)
+            {
+                return Err(EIO);
+            }
+            if front.stamps_owed {
+                if at != 0 {
+                    at += 1;
+                    continue;
+                }
+                // Already reported: only the descriptor slot waits for the stamps.
+                let mut observer = Observer {
+                    memory: &self.memory,
+                    qids,
+                    host,
+                };
+                let result = retirement::poll(&mut front.ticket, &mut observer);
+                let ordinal = front.ticket.ordinal;
+                let context_update = front.context_update;
+                match result {
+                    Ok(retirement::Poll::Complete(_)) => {
+                        self.memory.retire(ordinal)?;
+                        self.active.pop().ok_or(EIO)?;
+                        self.note_retirement(ordinal, context_update);
+                        return Ok(true);
+                    }
+                    Ok(retirement::Poll::Pending) | Ok(retirement::Poll::Retry) => {
+                        at += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        self.quarantine(error, defer)?;
+                        return Ok(false);
+                    }
+                }
+            }
+            let stampless = front
+                .stamp_wait_since
+                .is_some_and(|since| Self::stamp_wait_expired(front, since, crate::g17::now_ns()));
             let mut observer = Observer {
                 memory: &self.memory,
                 qids,
                 host,
             };
-            let result = retirement::poll(&mut front.ticket, &mut observer);
-            let ordinal = front.ticket.ordinal;
-            return match result {
-                Ok(retirement::Poll::Complete(_)) => {
-                    self.memory.retire(ordinal)?;
-                    self.active.pop().ok_or(EIO)?;
-                    Ok(true)
+            let result = if let Some(observed) = observed.take().filter(|_| at == 0) {
+                if stampless {
+                    retirement::poll_stampless(&mut front.ticket, &mut observer)
+                } else {
+                    retirement::poll_observed(&mut front.ticket, &mut observer, observed.snapshot)
                 }
-                Ok(_) => Ok(false),
-                Err(error) => {
-                    self.quarantine(error, defer)?;
-                    Ok(false)
-                }
-            };
-        }
-        let stampless = front
-            .stamp_wait_since
-            .is_some_and(|since| Self::stamp_wait_expired(front, since, crate::g17::now_ns()));
-        let mut observer = Observer {
-            memory: &self.memory,
-            qids,
-            host,
-        };
-        let result = if let Some(observed) = observed {
-            if observed.ticket != front.ticket {
-                return Err(EIO);
-            }
-            if stampless {
+            } else if stampless {
                 retirement::poll_stampless(&mut front.ticket, &mut observer)
             } else {
-                retirement::poll_observed(&mut front.ticket, &mut observer, observed.snapshot)
-            }
-        } else if stampless {
-            retirement::poll_stampless(&mut front.ticket, &mut observer)
-        } else {
-            retirement::poll(&mut front.ticket, &mut observer)
-        };
-        let timestamps = match result {
-            Ok(retirement::Poll::Complete(timestamps)) => timestamps,
-            Ok(retirement::Poll::Pending) => return self.replay_abandoned(host, defer, true),
-            Ok(retirement::Poll::Retry) => return Ok(false),
-            Err(error) => {
-                self.quarantine(error, defer)?;
-                return Ok(false);
+                retirement::poll(&mut front.ticket, &mut observer)
+            };
+            match result {
+                Ok(retirement::Poll::Complete(timestamps)) => break (stampless, timestamps),
+                Ok(retirement::Poll::Pending) if at == 0 => {
+                    return self.replay_abandoned(host, defer, true);
+                }
+                Ok(retirement::Poll::Pending) | Ok(retirement::Poll::Retry) => return Ok(false),
+                Err(error) => {
+                    self.quarantine(error, defer)?;
+                    return Ok(false);
+                }
             }
         };
+        let front = self.active.get_mut(at).ok_or(EIO)?;
         let ordinal = front.ticket.ordinal;
         let context_update = front.context_update;
         if stampless {
             retirement::note_stampless(u16::from(self.slot), ordinal);
         }
-        self.note_retirement(ordinal, context_update);
-        let front = self.active.front_mut().ok_or(EIO)?;
         if !front.flist_completed {
             host.complete_render(
                 (!front.qos_completed).then_some(qos),
@@ -1997,7 +2375,7 @@ impl Pair {
             front.qos_completed = true;
             front.flist_completed = true;
         }
-        crate::g17::recovery::note_retired();
+        crate::g17::recovery::note_retired(front.published);
         crate::g17::trace::complete(
             crate::g17::trace::RENDER,
             qids[1],
@@ -2009,15 +2387,23 @@ impl Pair {
             front.packet.completion.clone(),
             front.packet.check_firmware_producers().map(|()| timestamps),
         ))?;
-        if stampless {
+        if stampless || at != 0 {
             // The pass record is no witness that the firmware is done with the descriptor: it
             // can still store the completion stamps through it, and a reused slot names no
-            // stamp target. Keep the slot until stamps cover the group.
+            // stamp target. Keep the slot until stamps cover the group, as well as one that
+            // retired behind such groups so it leaves in order.
+            front.stamp_wait_since = None;
             front.stamps_owed = true;
+            // Work of this pair retires: a later blame on it is collateral again.
+            self.collateral_at = None;
+            self.executed_generation = Some(host.generation());
             return Ok(true);
         }
         self.memory.retire(ordinal)?;
         self.active.pop().ok_or(EIO)?;
+        self.note_retirement(ordinal, context_update);
+        // Work of this pair retires: a later blame on it is collateral again.
+        self.collateral_at = None;
         self.executed_generation = Some(host.generation());
         Ok(true)
     }
@@ -2028,7 +2414,7 @@ impl Pair {
     }
     /// Published work of this pair is still live: in flight and not parked.
     pub(crate) fn live_unparked(&self) -> bool {
-        self.replay.len() == 0 && self.active.len() != 0
+        self.replay.len() == 0 && self.active.iter().any(|active| !active.stamps_owed)
     }
     /// The oldest parked group precedes a command waiting through `through`.
     pub(crate) fn replay_through(&self, through: Option<u64>) -> bool {
@@ -2056,7 +2442,10 @@ impl Pair {
         grace: bool,
     ) -> Result<bool> {
         use retirement::Memory;
-        if self.quarantined || self.active.len() == 0 || self.replay.len() != 0 {
+        if self.quarantined
+            || self.active.front().is_none_or(|front| front.stamps_owed)
+            || self.replay.len() != 0
+        {
             return Ok(false);
         }
         if let Some(progressed) = self.settle_interrupted_front(host, defer, grace)? {
@@ -2147,6 +2536,8 @@ impl Pair {
                 return Ok(false);
             }
         }
+        // The firmware dropped these groups: their fragment kicks may not complete as published.
+        self.release_task_order_if_held();
         if decision == Decision::Fail {
             return self.fail_dropped(host, defer);
         }
@@ -2393,9 +2784,22 @@ impl Pair {
         }
         let counters = self.free_list.counters()?;
         let stamps = host.stamps(self.qids())?;
-        let (_, state) = host.epoch()?;
+        let (generation, state) = host.epoch()?;
         Ok(retirement::drained(self.ordinal, stamps, counters, state)
-            || (state == 0 && self.executed_unstamped() && self.context_killed()))
+            || (state == 0 && self.executed_unstamped() && self.context_killed())
+            || self.guilty_killed(generation, state))
+    }
+
+    /// The pair's groups of a guilty context may go although they never retired: the firmware
+    /// finished the context's kill, and a GPU restart it raised after that has completed
+    /// (`state` 0). The kill unlinks the context's work list, but a group that was running at
+    /// the kill keeps running until a restart drops it, and only then is none of its memory
+    /// reachable. The pair itself, its ring and the context's work list stay held until the
+    /// context's scheduler release is consumed (detach, `release_killed_slots`).
+    fn guilty_killed(&self, generation: u64, state: u32) -> bool {
+        guilty_kill_done(self.guilty_unretired(generation), state, || {
+            self.memory.context.restarted_since_kill(self.context_killed(), generation)
+        })
     }
 
     /// The firmware acknowledged a kill of this pair's context (scheduler page): it no longer
@@ -2412,6 +2816,49 @@ impl Pair {
         Arc::ptr_eq(context, &self.memory.context) && self.executed_unstamped()
     }
 
+    /// A kill of the pair's context releases it with work that never retired: its commands all
+    /// ran unstamped (`executed_unstamped`), or a recovery found its VM guilty
+    /// (`guilty_unretired`). Its memory stays until the kill is done (`firmware_drained`).
+    pub(crate) fn releasable_by_kill(&self, context: &Arc<Context>, generation: u64) -> bool {
+        self.executed_for_kill(context) || self.guilty_for_kill(context, generation)
+    }
+
+    /// The pair's context may be killed although its queued groups did not run: a recovery
+    /// found its VM guilty (`guilty_unretired`).
+    pub(crate) fn guilty_for_kill(&self, context: &Arc<Context>, generation: u64) -> bool {
+        Arc::ptr_eq(context, &self.memory.context) && self.guilty_unretired(generation)
+    }
+
+    /// A GPU recovery failed the pair's VM as guilty (its status records the failure, so every
+    /// later submission and publication of it is refused) and quarantined the pair. Not on M5.
+    pub(crate) fn failed_guilty(&self) -> bool {
+        let status = self.memory.context.status();
+        !self.memory.graph.is_m5() && self.quarantined && status.recovery_guilty() && status.get() != 0
+    }
+
+    /// A closed owner's quarantined pair holding published work of a VM that a GPU recovery
+    /// found guilty. Its started group hangs the GPU again after every restart, with its queued
+    /// groups behind it, so its work never retires like other work: on 25G83 the host cannot
+    /// take published groups back, and only a kill of the context unlinks them. Left alone,
+    /// the restarts reach the storm limit and every client loses the device (11-19 19:12 UTC).
+    ///
+    /// Only once the host accepted a restart (`generation`) since the context's first close:
+    /// the VM stays guilty, and a failed VM's pairs are all quarantined, but its groups queued
+    /// behind the one that hung may run and retire on their stamps. A kill then would unlink
+    /// those with nothing left to hang and so no restart to release them. A guilty group still
+    /// running hangs the GPU again within about 83 ms, which costs at most that one restart.
+    /// Not on M5, which takes published work back through its recovery target.
+    fn guilty_unretired(&self, generation: u64) -> bool {
+        !self.memory.graph.is_m5()
+            && self.memory.context.restarted_since_close(generation)
+            && self.quarantined
+            && self.owner.is_none()
+            && self.prepared.is_none()
+            && self.active.len() != 0
+            && self.active.iter().all(|active| active.outer_published)
+            && self.memory.context.status().recovery_guilty()
+    }
+
     /// Every command of this quarantined pair ran, its ring entries were consumed and its
     /// free-list blocks returned, yet the firmware never stores the stamp of the last one.
     /// On Neo this is the render work of a context whose compute command failed: it runs
@@ -2419,8 +2866,11 @@ impl Pair {
     /// the firmware's job list, so neither the stamp proof nor the abandoned-group proof
     /// ever holds and the pair would stay quarantined, keeping its context, until the
     /// processors stop.
+    ///
+    /// A closed owner's pair that holds only groups whose stamps are owed counts too: they
+    /// ran and were reported, and only the stamps they never got hold their descriptors.
     fn executed_unstamped(&self) -> bool {
-        self.quarantined
+        (self.quarantined || self.holds_only_owed_stamps())
             // Only for a closed owner: a live owner would go on publishing into a context
             // whose work list still links the unstamped node.
             && self.owner.is_none()
@@ -2448,7 +2898,8 @@ impl Pair {
         // Commands the firmware never unlinked are released only after it acknowledged the
         // kill of their context, on every path (see `firmware_drained`).
         let unstamped = self.executed_unstamped();
-        let killed = unstamped && self.context_killed();
+        let (generation, state) = host.epoch()?;
+        let killed = (unstamped && self.context_killed()) || self.guilty_killed(generation, state);
         let Some(active) = self.active.iter_mut().find(|a| !a.flist_completed) else {
             return Ok(false);
         };
@@ -2459,8 +2910,9 @@ impl Pair {
         };
         let result = match retirement::poll(&mut active.ticket, &mut observer)? {
             retirement::Poll::Complete(ticks) => Ok(ticks),
-            // Its commands ran without a stamp (see `executed_unstamped`): they already failed
-            // with the quarantine, and the client sees them cancelled.
+            // Its commands ran without a stamp (see `executed_unstamped`), or its guilty context
+            // was killed (`guilty_killed`): they already failed with the quarantine, and the
+            // client sees them cancelled.
             retirement::Poll::Pending | retirement::Poll::Retry if killed => {
                 crate::g17::trace::teardown(2, u64::from(self.slot), active.ticket.ordinal, 0);
                 Err(ECANCELED)
@@ -2498,24 +2950,58 @@ impl Pair {
 
     /// Fresh proof after asynchronous control publication is the ownership
     /// boundary. A refused deferred item leaves the precise owner available.
+    /// Returns whether the proof held and released every group of the pair.
     pub(crate) fn release_witnessed(
         &mut self,
         host: &impl Host,
         defer: &mut impl FnMut(Deferred) -> Result,
-    ) -> Result {
+    ) -> Result<bool> {
         if self.active.iter().any(|a| !a.flist_completed) || !self.firmware_drained(host)? {
-            return Ok(());
+            return Ok(false);
+        }
+        let (generation, state) = host.epoch()?;
+        let guilty = self.guilty_killed(generation, state);
+        if guilty {
+            pr_warn!("G17: render slot {}: {} groups of a killed guilty context released after a later restart (gen {})\n",
+                self.slot, self.active.len(), generation);
         }
         while let Some(active) = self.active.front() {
-            let result = active.drained_result.ok_or(EIO)?;
-            defer(Deferred::Drained(active.packet.completion.clone(), result))?;
+            // A group retired on its pass record was reported then (`stamps_owed`): the pair-wide
+            // proof above covers its stamps too (or the kill of its context), so only its
+            // descriptor is released. It has no drained result of its own.
+            let owed = active.stamps_owed;
             let ordinal = active.ticket.ordinal;
+            let context_update = active.context_update;
+            if !owed {
+                let result = active.drained_result.ok_or(EIO)?;
+                defer(Deferred::Drained(active.packet.completion.clone(), result))?;
+            }
             self.memory.retire(ordinal)?;
             self.active.pop().ok_or(EIO)?;
+            if owed {
+                self.note_retirement(ordinal, context_update);
+            }
         }
         self.quarantined = false;
+        self.guilty_released |= guilty;
+        self.drain_failures = 0;
+        self.drain_retry_at = 0;
         self.resync();
-        Ok(())
+        Ok(true)
+    }
+
+    /// While the firmware is halted for a restart: a finished kill of this pair's context
+    /// counts as seen done at `generation`, the one before that restart, at the latest.
+    pub(crate) fn note_kill_sighting(&self, generation: u64) {
+        let context = &self.memory.context;
+        if context.kill_published() {
+            context.restarted_since_kill(self.context_killed(), generation);
+        }
+    }
+
+    /// See the `guilty_released` field.
+    pub(crate) fn guilty_released(&self) -> bool {
+        self.guilty_released
     }
 
     /// The registry first polls the completed prefix through this exact Arc.
@@ -2529,9 +3015,14 @@ impl Pair {
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result<bool> {
         use retirement::Memory;
-        if !self.active.iter().any(|a| Arc::ptr_eq(&a.packet, packet)) {
+        if !self
+            .active
+            .iter()
+            .any(|a| !a.stamps_owed && Arc::ptr_eq(&a.packet, packet))
+        {
             return Ok(false);
         }
+        self.release_task_order_if_held();
         // Groups the firmware dropped unexecuted are published again, with their successors.
         if self.replay_abandoned(host, defer, false)? {
             return Ok(true);
@@ -2666,10 +3157,13 @@ impl Pair {
             &mut self.memory,
             &mut self.pending_aliases,
             &mut self.kick_aliases,
+            &mut self.client_kicks,
         )
     }
 }
 
+/// Installs a graph's memory. The new kick ring views in `kick_aliases` go to `views`, the
+/// pair's views in the graph's VM ([`Pair::client_kicks`]).
 fn install_memory(
     alloc: &Allocator<'_>,
     descriptors: &crate::g17::object::KernelObject,
@@ -2677,6 +3171,7 @@ fn install_memory(
     memory: &mut memory::Memory,
     pending_aliases: &mut Option<KVec<mmu::KernelMapping>>,
     kick_aliases: &mut Option<[Option<mmu::KernelMapping>; 2]>,
+    views: &mut [Option<mmu::KernelMapping>; 2],
 ) -> Result {
     use core::sync::atomic::{fence, Ordering};
     if pending_aliases.is_none() && kick_aliases.is_none() {
@@ -2685,8 +3180,6 @@ fn install_memory(
     if !memory.context.is_current() || kick_aliases.is_none() {
         return Err(EIO);
     }
-    let mut driver = KVec::new();
-    driver.reserve(2, GFP_KERNEL)?;
     let aliases = memory.take_persistent(pending_aliases.as_mut().ok_or(EIO)?)?;
     let context = memory.context.clone();
     let vm = context.vm();
@@ -2715,10 +3208,11 @@ fn install_memory(
         }
         fence(Ordering::SeqCst);
         staged = Some(previous);
-        for mapping in kick_aliases.take().ok_or(EIO)?.into_iter().flatten() {
-            driver.push(mapping, GFP_KERNEL)?;
+        for (view, alias) in views.iter_mut().zip(kick_aliases.take().ok_or(EIO)?) {
+            if alias.is_some() {
+                *view = alias;
+            }
         }
-        vm.append_driver_mappings(driver)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -2760,6 +3254,10 @@ pub(crate) struct PreparedBinding {
 /// The registry retains displaced backing until this exact context's release
 /// is acknowledged. A warm binding retains the old context without its graph.
 pub(crate) struct RetiredBinding {
+    /// Views of the kick rings in `context`'s VM that a pair parked after the VM's client
+    /// closed it gave up (`Pair::park`). Only held: declared first, they drop before the
+    /// memory and the context below.
+    _client_kicks: [Option<mmu::KernelMapping>; 2],
     memory: Option<KBox<memory::Memory>>,
     context: Arc<Context>,
     pool: Arc<RenderPool>,
@@ -2800,6 +3298,9 @@ impl Pair {
                 previous.ready = true;
             }
         }
+    }
+    pub(crate) fn graph_started(&self) -> bool {
+        self.graph_started
     }
     pub(crate) fn forget_registration(&mut self) {
         self.registered = None;
@@ -2852,8 +3353,31 @@ impl Pair {
                 .ok_or(EOVERFLOW)? = *dependency;
             dependencies.render_count += 1;
         }
-        if dependencies.render_count != 0
-            && matches!(&packet.command, Validated::Render { pass, .. } if pass.fragment_barriers)
+        let staged =
+            matches!(&packet.command, Validated::Render { pass, .. } if pass.stage_prefixes);
+        if staged {
+            let mut render_tiling = crate::g17::dependency::Frontier::new();
+            self.collect_dependencies(
+                owner,
+                packet.completion.status(),
+                packet.order.tiling_wait_through[0],
+                &mut render_tiling,
+                false,
+            )?;
+            for dependency in render_tiling.as_slice() {
+                *dependencies
+                    .render_tiling
+                    .get_mut(dependencies.render_tiling_count)
+                    .ok_or(EOVERFLOW)? = *dependency;
+                dependencies.render_tiling_count += 1;
+            }
+        }
+        if staged
+            || (dependencies.render_count != 0
+                && matches!(
+                    &packet.command,
+                    Validated::Render { pass, .. } if pass.fragment_barriers
+                ))
         {
             let mut tiling = crate::g17::dependency::Frontier::new();
             self.collect_tiling_dependencies(
@@ -2914,16 +3438,20 @@ impl Pair {
             .into_iter()
             .all(|c| c.done == c.read && c.read == c.write))
     }
-    pub(crate) fn reusable(&self) -> Result<bool> {
+    /// Idle, drained, and free of pending retirement or channel errors so a
+    /// live owner's sibling can be detached or a closed owner's pair reused.
+    pub(crate) fn detachable(&self) -> Result<bool> {
         let previous_ready = self
             .previous
             .as_ref()
             .is_none_or(|p| p.memory.is_none() && self.context_update && !p.ready);
         Ok(!self.channel_error
-            && self.owner.is_none()
             && self.displaced.is_none()
             && previous_ready
             && self.idle_for_context(self.context())?)
+    }
+    pub(crate) fn reusable(&self) -> Result<bool> {
+        Ok(self.owner.is_none() && self.detachable()?)
     }
     /// An M5 pool may be replaced without changing the pair's live logical
     /// owner. Commands already using the pair must drain, and an earlier
@@ -2998,11 +3526,27 @@ impl Pair {
             let buffer_id = buffer_id.ok_or(EINVAL)?;
             let pm_generation = pm_generation.ok_or(EINVAL)?;
             let layout =
-                m5_render_submission::layout(&first.command, self.clusters, self.variant.programs)?;
+                m5_render_submission::layout(&first.command, self.clusters, self.variant.programs,
+                    self.board)?;
+            // A context of another VM gets the rings cleared before its VM is given its view,
+            // so it cannot read the entries earlier owners' commands left, as for a parked pair.
+            // The pair is bindable, hence idle: the firmware consumed every entry.
+            let other_vm = self.context().vm().id() != context.vm().id();
+            if other_vm {
+                for kick in &mut self.kicks {
+                    kick.clear_render_ring()?;
+                }
+            }
             let aliases = [
                 self.kicks[0].prepare_client_alias(context.vm())?,
                 self.kicks[1].prepare_client_alias(context.vm())?,
             ];
+            // A view the VM already has is the one this pair holds for it.
+            for (alias, view) in aliases.iter().zip(&self.client_kicks) {
+                if alias.is_none() && (other_vm || view.is_none()) {
+                    return Err(EFAULT);
+                }
+            }
             let (memory, persistent) = memory::Memory::new(
                 alloc,
                 pool,
@@ -3059,6 +3603,7 @@ impl Pair {
             } else {
                 None
             };
+            let mut views = [None, None];
             let installed = install_memory(
                 alloc,
                 descriptors,
@@ -3066,6 +3611,7 @@ impl Pair {
                 memory,
                 &mut binding.aliases,
                 &mut binding.kicks,
+                &mut views,
             );
             if let Err(error) = installed {
                 if let Some((slot, mappings)) = moved {
@@ -3074,6 +3620,16 @@ impl Pair {
                 return Err(error);
             }
             drop(moved);
+            // The previous VM's views go before the new owner's first kick entry is written.
+            if self.context().vm().id() != binding.context.vm().id() {
+                drop(core::mem::replace(&mut self.client_kicks, views));
+            } else {
+                for (view, alias) in self.client_kicks.iter_mut().zip(views) {
+                    if alias.is_some() {
+                        *view = alias;
+                    }
+                }
+            }
         } else {
             // The same logical context keeps its M5 queue records: their host
             // words already name it, and a rewrite would store firmware-owned
@@ -3092,6 +3648,7 @@ impl Pair {
             .take()
             .map(|memory| core::mem::replace(&mut self.memory, memory));
         let retired = RetiredBinding {
+            _client_kicks: [None, None],
             memory: old_memory,
             context: old_context,
             pool: old_pool,
@@ -3106,6 +3663,9 @@ impl Pair {
             self.previous = Some(retired);
         }
         self.memory.context = binding.context.clone();
+        // The pair is reused in place: the collateral mark of a previous owner, which may have
+        // closed without retiring anything, must not make the next owner's first blame its second.
+        self.collateral_at = rebound_collateral(self.collateral_at, self.owner == Some(binding.owner));
         self.owner = Some(binding.owner);
         self.initial_packet = binding.initial_packet;
         if foreign {
@@ -3123,6 +3683,71 @@ impl Pair {
     }
 }
 
+/// Stride between periodic tiling-completion notifications once a deep
+/// multi-pass render stream fills the upper half of a pair's active window.
+pub(crate) const TA_NOTIFY_STRIDE: u64 = 4;
+
+const _: () = assert!(queues::RENDER_DEPTH >= 2);
+const _: () = assert!(TA_NOTIFY_STRIDE > 0);
+
+/// Decides whether a tiling kick sets [`abi::TaDescriptor::first_kick`] to
+/// request a firmware tiling-completion notification for a pair of capacity
+/// `depth`.
+///
+/// - The first kick of a pair (`ordinal == 0`) and any kick to an idle pair
+///   (`in_flight == 0`) always notify, preserving idle-pair depth-1 latency.
+/// - Single-pass submissions (`batch_renders <= 1`) already complete their own
+///   work-state node and raise a fragment completion event without stalling at
+///   any queued depth (`d4`-`d64`), so queued kicks add no tiling IRQs.
+/// - Small multi-pass frames that fit two frames in flight inside `depth`
+///   (`batch_renders <= depth / 2` and `in_flight + backlog <= depth`, such as
+///   16-pass frames at `RENDER_DEPTH == 32`) retire cleanly on each frame's
+///   fragment completion without blocking on mid-frame slots. Note that
+///   `backlog` is tracked per logical owner while `in_flight` is per pair.
+/// - Larger multi-pass batches (`batch_renders > depth / 2`) or multi-pass
+///   streams overflowing the active window (`batch_renders > 1` with
+///   `in_flight + backlog > depth`) notify once the active ring reaches its
+///   halfway mark (`in_flight >= depth / 2`), on every [`TA_NOTIFY_STRIDE`]-th
+///   ordinal and on the kick that fills the window (`in_flight + 1 >= depth`)
+///   so a 1-3-pass trickle refill near `depth` arms a tiling notification
+///   ahead of `queue_poll()` (which remains the fallback for any edge case).
+pub(crate) const fn ta_notify_for_depth(
+    ordinal: u64,
+    in_flight: usize,
+    batch_renders: u16,
+    backlog: usize,
+    depth: usize,
+) -> bool {
+    if ordinal == 0 || in_flight == 0 {
+        return true;
+    }
+    if batch_renders <= 1 || depth < 2 {
+        return false;
+    }
+    let floor = depth / 2;
+    let deep_batch =
+        (batch_renders as usize) > floor || in_flight.saturating_add(backlog) > depth;
+    deep_batch
+        && in_flight >= floor
+        && (ordinal % TA_NOTIFY_STRIDE == 0 || in_flight.saturating_add(1) >= depth)
+}
+
+/// Tiling-completion notification policy for [`queues::RENDER_DEPTH`].
+pub(crate) const fn ta_notify(
+    ordinal: u64,
+    in_flight: usize,
+    batch_renders: u16,
+    backlog: usize,
+) -> bool {
+    ta_notify_for_depth(
+        ordinal,
+        in_flight,
+        batch_renders,
+        backlog,
+        queues::RENDER_DEPTH as usize,
+    )
+}
+
 /// Whether `masks`, the stamp notifications collected for a pair whose tiling and fragment
 /// queues are `qids`, can mean a finished pass: the fragment queue's bit. A fragment kick starts
 /// only after its fragment barrier saw the tiling stamp, and retirement still checks both stamps
@@ -3130,6 +3755,44 @@ impl Pair {
 pub(crate) fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
     let fragment = usize::from(qids[1]);
     masks[fragment / 64] & (1u64 << (fragment % 64)) != 0
+}
+
+#[kunit_tests(asahi_g17_render_cross_pair_order)]
+mod cross_pair_order_tests {
+    use super::{CrossPairOrder, LAST_FRAGMENT, LAST_TASK_FRAGMENT};
+    use crate::g17::fw::kick::{KickDependency, KickTimestamp};
+
+    fn is(source: Option<&'static core::sync::atomic::AtomicU64>,
+        want: &'static core::sync::atomic::AtomicU64) -> bool {
+        source.is_some_and(|source| core::ptr::eq(source, want))
+    }
+
+    fn word(qid: u8) -> u64 {
+        KickDependency::new(qid, KickTimestamp::FIRST).map_or(0, |d| d.word())
+    }
+
+    #[test]
+    fn the_j813_orders_every_render_and_elsewhere_only_task_stage_ones() {
+        let j813 = CrossPairOrder::of(true);
+        assert!(is(j813.source(false), &LAST_FRAGMENT));
+        assert!(is(j813.source(true), &LAST_FRAGMENT));
+        let other = CrossPairOrder::of(false);
+        assert!(other.source(false).is_none());
+        assert!(is(other.source(true), &LAST_TASK_FRAGMENT));
+    }
+
+    #[test]
+    fn a_task_stage_render_waits_only_for_another_pairs_fragment_kick() {
+        let order = CrossPairOrder::TaskAfterTask;
+        assert!(order.dependency(word(9), [4, 5]).map(|d| d.word()) == Some(word(9)));
+        // Its own pair's previous fragment kick: the tiling ring already orders it.
+        assert!(order.dependency(word(5), [4, 5]).is_none());
+        assert!(order.dependency(0, [4, 5]).is_none());
+        // The J813 order also waits only for another pair's fragment kick, skipping its own pair
+        // so same-context TA/3D can pipeline while preserving cross-context isolation.
+        assert!(CrossPairOrder::All.dependency(word(9), [4, 5]).map(|d| d.word()) == Some(word(9)));
+        assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).is_none());
+    }
 }
 
 #[kunit_tests(asahi_g17_render_completion_noted)]
@@ -3162,5 +3825,221 @@ mod completion_noted_tests {
         let mut both = bit(3);
         both[1] |= bit(68)[1];
         assert!(completion_noted([3, 68], both));
+    }
+}
+
+/// A pair's collateral mark (`Pair::collateral_at`) when it is bound to an owner: kept for the
+/// same owner (a pool rebind), dropped for a new one. Not at the owner's close: an exited
+/// culprit's spared work stays published, and dropping its mark then would cost a restart.
+pub(crate) fn rebound_collateral(mark: Option<u64>, same_owner: bool) -> Option<u64> {
+    mark.filter(|_| same_owner)
+}
+
+/// See `Pair::guilty_killed`: a guilty pair (`guilty`) goes only with no restart in progress
+/// (`state` 0) and once `restarted` (`Context::restarted_since_kill`) holds. `restarted` is only
+/// asked of a guilty pair with no restart in progress, so that its first sighting of the kill
+/// is recorded at a settled generation.
+fn guilty_kill_done(guilty: bool, state: u32, restarted: impl FnOnce() -> bool) -> bool {
+    guilty && state == 0 && restarted()
+}
+
+#[kunit_tests(asahi_g17_render_guilty_kill)]
+mod guilty_kill_tests {
+    use super::guilty_kill_done;
+
+    #[test]
+    fn a_guilty_pair_goes_only_after_its_kill_and_a_later_restart() {
+        // Kill not acknowledged, or acknowledged with no restart since: held.
+        assert!(!guilty_kill_done(true, 0, || false));
+        // A restart in progress: held, and the kill's sighting is not recorded mid-restart.
+        assert!(!guilty_kill_done(true, 1, || panic!("asked during a restart")));
+        assert!(!guilty_kill_done(true, 3, || panic!("asked during a restart")));
+        // Acknowledged, restarted since, restart complete: released.
+        assert!(guilty_kill_done(true, 0, || true));
+        // Not a guilty pair: this proof never applies.
+        assert!(!guilty_kill_done(false, 0, || panic!("asked for an innocent pair")));
+    }
+}
+
+#[kunit_tests(asahi_g17_render_drain_retry)]
+mod drain_retry_tests {
+    use super::{drain_retry_delay, DRAIN_RETRY_LIMIT};
+
+    #[test]
+    fn backoff_doubles_from_a_millisecond_to_a_second() {
+        assert_eq!(drain_retry_delay(1), 1_000_000);
+        assert_eq!(drain_retry_delay(2), 2_000_000);
+        assert_eq!(drain_retry_delay(10), 512_000_000);
+        assert_eq!(drain_retry_delay(11), 1_000_000_000);
+        assert_eq!(drain_retry_delay(DRAIN_RETRY_LIMIT - 1), 1_000_000_000);
+    }
+
+    #[test]
+    fn a_pair_left_out_of_service_is_checked_every_ten_seconds() {
+        assert_eq!(drain_retry_delay(DRAIN_RETRY_LIMIT), 10_000_000_000);
+        assert_eq!(drain_retry_delay(u32::MAX), 10_000_000_000);
+    }
+
+    #[test]
+    fn the_limit_is_reached_within_ten_seconds() {
+        let total: u64 = (1..DRAIN_RETRY_LIMIT).map(drain_retry_delay).sum();
+        assert!(total < 10_000_000_000);
+    }
+}
+
+#[kunit_tests(asahi_g17_render_ta_notify)]
+mod ta_notify_tests {
+    use super::{queues::RENDER_DEPTH, ta_notify, ta_notify_for_depth, TA_NOTIFY_STRIDE};
+
+    #[test]
+    fn cold_start_and_idle_pair_always_notify() {
+        for batch in [0, 1, 16, 32, 64] {
+            for in_flight in [0, 1, 16, usize::from(RENDER_DEPTH) - 1] {
+                assert!(ta_notify(0, in_flight, batch, 0));
+            }
+            for ordinal in [0, 1, 2, 3, 4, 15, 31, 100, u64::MAX - 1] {
+                assert!(ta_notify(ordinal, 0, batch, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_streams_never_notify_while_busy() {
+        let depth = usize::from(RENDER_DEPTH);
+        for ordinal in 1..256 {
+            for in_flight in 1..depth {
+                for backlog in [0, 1, 16, 32, 64] {
+                    assert!(!ta_notify(ordinal, in_flight, 1, backlog));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sixteen_pass_frames_add_no_extra_notifications() {
+        let depth = usize::from(RENDER_DEPTH);
+        let frame_passes: u16 = 16;
+        // Single 16-pass frame from cold start: only ordinal 0 notifies.
+        let mut notified = 0;
+        for pass in 0..usize::from(frame_passes) {
+            if ta_notify(pass as u64, pass, frame_passes, 0) {
+                notified += 1;
+            }
+        }
+        assert_eq!(notified, 1);
+
+        // Two 16-pass frames in flight (frame N already occupies 16 slots,
+        // frame N+1 fills slots 16..31 with total active + backlog <= 32):
+        // zero extra TA notifications across all 16 passes, even under fallback.
+        for pass in 0..usize::from(frame_passes) {
+            let ordinal = 16 + pass as u64;
+            let in_flight = 16 + pass;
+            let remaining = usize::from(frame_passes) - pass;
+            assert!(in_flight + remaining <= depth);
+            assert!(!ta_notify(ordinal, in_flight, frame_passes, 0));
+            assert!(!ta_notify(ordinal, in_flight, frame_passes, remaining));
+        }
+    }
+
+    #[test]
+    fn deep_multi_pass_frames_notify_on_stride_and_window_fill() {
+        let depth = usize::from(RENDER_DEPTH);
+        let floor = depth / 2;
+        for batch in [32u16, 48, 64] {
+            // Below floor (in_flight 1..15): no premature notifications.
+            for pass in 1..floor {
+                assert!(!ta_notify(pass as u64, pass, batch, 0));
+            }
+            // Upper half (in_flight 16..31): stride + window-fill only.
+            let mut count = 0;
+            for pass in floor..depth {
+                let want = (pass as u64) % TA_NOTIFY_STRIDE == 0 || pass + 1 == depth;
+                let got = ta_notify(pass as u64, pass, batch, 0);
+                assert_eq!(got, want);
+                if got {
+                    count += 1;
+                }
+            }
+            // At depth=32, stride=4: passes 16, 20, 24, 28, and 31 notify (5 of 16).
+            assert_eq!(count, 5);
+        }
+    }
+
+    #[test]
+    fn saturated_window_never_refills_without_an_armed_notification() {
+        let depth = usize::from(RENDER_DEPTH);
+        // Simulate 100-pass and 200-pass frames draining 1, 2, 3, 4, or 8 passes
+        // per event wakeup while keeping the window saturated at `depth`.
+        for retire in [1usize, 2, 3, 4, 8] {
+            let mut ordinal = 32u64;
+            for _ in 0..200 {
+                let mut armed = false;
+                for i in 0..retire {
+                    let in_flight = depth - retire + i;
+                    // Also cover the 8-pass tail chunk of a 200-pass frame while
+                    // the next frame sits in backlog (`in_flight + backlog > depth`).
+                    let batch = if ordinal % 200 >= 192 { 8 } else { 64 };
+                    let backlog = 64;
+                    if ta_notify(ordinal, in_flight, batch, backlog) {
+                        armed = true;
+                    }
+                    ordinal += 1;
+                }
+                assert!(armed);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_ioctl_overflow_and_floor_oscillation_stay_live() {
+        let depth = usize::from(RENDER_DEPTH);
+        let floor = depth / 2;
+        // Smaller multi-pass ioctls (e.g. 12 passes) that overflow RENDER_DEPTH
+        // via backlog enable strided + window-fill notifications.
+        assert!(!ta_notify(20, 20, 12, 0));
+        assert!(ta_notify(20, 20, 12, 13));
+        assert!(ta_notify(21, depth - 1, 12, 13));
+
+        // Contiguous runs at or above floor notify within every TA_NOTIFY_STRIDE
+        // kicks, and rapid oscillation around floor (15 <-> 16) continues to
+        // deliver periodic notifications whenever a stride lands at/above floor.
+        let mut contiguous_gap = 0u64;
+        for step in 0..32u64 {
+            let got = ta_notify(101 + step, floor, 64, 32);
+            if got {
+                contiguous_gap = 0;
+            } else {
+                contiguous_gap += 1;
+                assert!(contiguous_gap < TA_NOTIFY_STRIDE);
+            }
+        }
+        let mut oscillating_notifies = 0u32;
+        for step in 0..64u64 {
+            let in_flight = if step % 3 == 0 { floor - 1 } else { floor };
+            let got = ta_notify(100 + step, in_flight, 64, 32);
+            if in_flight < floor {
+                assert!(!got);
+            } else if got {
+                oscillating_notifies += 1;
+            }
+        }
+        assert!(oscillating_notifies >= 10);
+    }
+
+    #[test]
+    fn non_power_of_two_depths_and_boundaries_are_safe() {
+        for depth in [15usize, 24, 30] {
+            let floor = depth / 2;
+            assert!(ta_notify_for_depth(0, depth - 1, 1, 0, depth));
+            assert!(ta_notify_for_depth(7, 0, 1, 0, depth));
+            assert!(!ta_notify_for_depth(8, floor, 1, 64, depth));
+            assert!(!ta_notify_for_depth(8, floor, floor as u16, 0, depth));
+            assert!(ta_notify_for_depth(8, floor, floor as u16 + 1, 0, depth));
+            assert!(ta_notify_for_depth(9, depth - 1, floor as u16 + 1, 0, depth));
+        }
+        // Degenerate depth and saturation boundaries never overflow.
+        assert!(!ta_notify_for_depth(4, 1, 32, 32, 1));
+        assert!(ta_notify_for_depth(u64::MAX - 3, usize::MAX, 64, usize::MAX, 32));
+        assert!(!ta_notify_for_depth(u64::MAX, 1, 1, usize::MAX, 32));
     }
 }

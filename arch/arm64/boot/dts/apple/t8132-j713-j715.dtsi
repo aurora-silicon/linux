@@ -53,6 +53,7 @@
 /* The radio's firmware island: the J713's here, the J715 overrides it. */
 &wifi0 {
 	brcm,board-type = "apple,garden";
+	wakeup-source;
 };
 
 &bluetooth0 {
@@ -131,10 +132,21 @@
 	status = "okay";
 };
 
+/* The SIO itself is described for every M4 Mac in t8132-sio.dtsi. */
+&ps_sio_cpu {
+	status = "okay";
+};
+
+&ps_dpa_p {
+	status = "okay";
+};
+
 /* The J713's full 2560x1664 panel including the notch rows, 224 ppi. */
 &dcp {
 	apple,panel-width-mm = <290>;
 	apple,panel-height-mm = <188>;
+	#address-cells = <2>;
+	#size-cells = <2>;
 };
 
 /* External displays: both pipes, routed to either USB-C port. */
@@ -172,11 +184,13 @@
 
 /*
  * dcpext0's Type-C routes, UFP mux selector 2 on both ATC crossbars
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The ATC PHYs have no DP alt mode:
- * the routes are for DisplayPort tunnels, and DP alt mode is refused. The
- * routes are disabled here; the display gate enables them only for a dcpext
- * the boot loader handed over, since a USB-C port controller waits for every
- * available route.
+ * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
+ * and DP alt mode only on a port whose ATC PHY the board marks
+ * apple,dp-alt-mode (both J713 ports, t8132-j713.dts); elsewhere DP alt mode
+ * is refused. The routes are disabled here; the display gate enables them
+ * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
+ * 27.2: its firmware memory filled), since a USB-C port controller waits for
+ * every available route.
  */
 &dcpext0 {
 	apple,connector-type = "USB-C";
@@ -225,11 +239,13 @@
 
 /*
  * dcpext1's Type-C routes, UFP mux selector 4 on both ATC crossbars
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The ATC PHYs have no DP alt mode:
- * the routes are for DisplayPort tunnels, and DP alt mode is refused. The
- * routes are disabled here; the display gate enables them only for a dcpext
- * the boot loader handed over, since a USB-C port controller waits for every
- * available route.
+ * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
+ * and DP alt mode only on a port whose ATC PHY the board marks
+ * apple,dp-alt-mode (both J713 ports, t8132-j713.dts); elsewhere DP alt mode
+ * is refused. The routes are disabled here; the display gate enables them
+ * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
+ * 27.2: its firmware memory filled), since a USB-C port controller waits for
+ * every available route.
  */
 &dcpext1 {
 	apple,connector-type = "USB-C";
@@ -319,11 +335,64 @@
 #include "t8132-j713-atcphy-tunables.dtsi"
 #include "t8132-j713-usb4.dtsi"
 #include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j713-j715-dpaudio.dtsi"
 
 &avd_dart {
 	status = "okay";
 };
 
 &avd {
+	status = "okay";
+};
+
+/*
+ * t8132-j713-pmgr.dtsi enables the DISP and DISPEXT states on J713 and J715,
+ * so the display DARTs that t8132-dcp.dtsi and t8132-peripherals.dtsi share
+ * with boards that leave them disabled name them here: a DART probes on its
+ * own, and without its block's state it could be read with the block off.
+ */
+&dcp_dart {
+	power-domains = <&ps_disp_cpu>;
+};
+
+&disp0_dart {
+	power-domains = <&ps_disp_cpu>;
+};
+
+&dart_disp0_companion1 {
+	power-domains = <&ps_disp_cpu>;
+	status = "okay";
+};
+
+&dart_dispext0_companion1 {
+	power-domains = <&ps_dispext0_cpu>;
+	status = "okay";
+};
+
+&dart_dispext1_companion1 {
+	power-domains = <&ps_dispext1_cpu>;
+	status = "okay";
+};
+
+/*
+ * t8132-j713-pmgr.dtsi disables SCODEC, and its engines with it. Its DART,
+ * which names that state in t8132-peripherals.dtsi, would wait for it
+ * forever if anything enabled it, so drop the reference here. VENC is
+ * enabled there: the video encoder and its DARTs below.
+ */
+&dart_apr0 {
+	/delete-property/ power-domains;
+};
+
+/* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
 	status = "okay";
 };

@@ -7,6 +7,7 @@
  * Based on scpi-cpufreq.c
  */
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/cpu.h>
@@ -26,6 +27,7 @@
 #include <linux/of_address.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
+#include <linux/sched/topology.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/cpufreq-thermal.h>
@@ -81,7 +83,13 @@
  */
 #define APPLE_DVFS_VERIFY_LAZY_NS	(1 * NSEC_PER_MSEC)
 #define APPLE_DVFS_VERIFY_SLACK_NS	(500 * NSEC_PER_USEC)
-#define APPLE_DVFS_TRANSITION_NS	(50 * NSEC_PER_USEC)
+/*
+ * Without an OPP clock-latency-ns, a transition is taken to finish within an
+ * eighth of the SoC's transaction timeout: 50 us of the default 400 us, as
+ * measured on T8140.
+ */
+#define APPLE_DVFS_TRANSITION_DIV	8
+/* First re-check of a transition still busy; doubles up to the above. */
 #define APPLE_DVFS_RETRY_NS		(4 * NSEC_PER_USEC)
 
 /*
@@ -111,8 +119,9 @@
  *
  * The effort has to be sampled, since no interrupt is known to signal a new
  * one under Linux.  While the limit is at the cluster's maximum, every CPU
- * of the cluster has a pinned, deferrable timer that samples the effort once
- * a tick, and the first CPU to run in a tick takes the sample.  Deferrable
+ * of the cluster has a pinned, deferrable timer that samples the effort every
+ * APPLE_FAST_DIE_POLL_MS, and the first busy CPU of the cluster to run in
+ * that window takes the sample.  Deferrable
  * timers do not wake idle CPUs, so only busy CPUs sample, and an idle
  * cluster, which produces no heat, costs nothing.  Once the limit is below
  * the maximum, a per-cluster hrtimer samples every 5 ms whether the cluster
@@ -202,8 +211,13 @@ static int apple_fast_die_hp_state;
 
 struct apple_soc_cpufreq_info {
 	bool has_ps2;
+	/*
+	 * The command register reads back the accepted state, and each
+	 * request is checked against it. Requests from the scheduler's
+	 * fast-switch path are checked by a timer instead of waited for,
+	 * see "Lazy verification".
+	 */
 	bool verify_transition;
-	bool lazy_verify;
 	/* Fail closed when the DT describes no fast die-temperature limit. */
 	bool needs_thermal_policy;
 	bool needs_thermal_owner;
@@ -220,6 +234,7 @@ struct apple_soc_cpufreq_info {
 };
 
 struct apple_cpu_priv {
+	struct cpufreq_policy *policy;
 	struct apple_fast_die *fast_die;
 	struct device *cpu_dev;
 	void __iomem *reg_base;
@@ -241,6 +256,12 @@ struct apple_cpu_priv {
 	/* When the last request was written, and when it times out. */
 	ktime_t write_time;
 	ktime_t verify_deadline;
+	/*
+	 * When a transition should have finished after its write, and the
+	 * current re-check interval for one still busy, see "Lazy verification".
+	 */
+	u64 transition_ns;
+	u64 retry_ns;
 	/* P-state requested while a transition was busy, or -1. */
 	int pending_pstate;
 	/*
@@ -251,6 +272,9 @@ struct apple_cpu_priv {
 	unsigned int cap_pstate;
 	unsigned int cap_freq;
 	unsigned int asked_pstate;
+	unsigned int policy_min_freq;
+	unsigned int policy_max_freq;
+	bool policy_bounds_valid;
 	bool waited;
 	/* A failure the verify timer has yet to report, and its command. */
 	bool failure_unreported;
@@ -289,15 +313,11 @@ static const struct apple_soc_cpufreq_info soc_t8112_info = {
 /*
  * T8140 uses 5-bit PS1 state IDs starting at 1. The command register reads
  * back the last accepted request, not a measured frequency; each request is
- * verified. Requests from the scheduler's fast-switch path are verified by a
- * timer rather than waited for, so schedutil can switch from the scheduler,
- * see apple_soc_cpufreq_lazy_request(); requests through ->target_index
- * (suspend, the static governors) are still waited for. Voltage, PLL and
- * firmware throttling configuration are left as the bootloader set them.
+ * verified. Voltage, PLL and firmware throttling configuration are left as
+ * the bootloader set them.
  */
 static const struct apple_soc_cpufreq_info soc_t8140_info = {
 	.verify_transition = true,
-	.lazy_verify = true,
 	.needs_thermal_policy = true,
 	.min_pstate = 1,
 	.max_pstate = 31,
@@ -305,19 +325,32 @@ static const struct apple_soc_cpufreq_info soc_t8140_info = {
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
 
-/* T8142 command-state readback; firmware retains CLPC/PMP ownership. */
+/*
+ * T8142 command-state readback; firmware retains CLPC/PMP ownership.
+ * Fast-switch requests are verified asynchronously by timer, as on T8140 and
+ * T6050, so schedutil can switch without per-cluster sugov threads while
+ * ->target_index() paths keep synchronous verification.
+ */
 static const struct apple_soc_cpufreq_info soc_t8142_info = {
 	.verify_transition = true,
+	.transition_timeout_us = 2000,
 	.min_pstate = 1,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
 
-/* T8152 ACC uses state 2 as the first OPP and shares P/M requests. */
+/*
+ * T8152 ACC uses state 2 as the first OPP and shares P/M requests. It has no
+ * PMP fast die-temperature loop, so states above 3 are held back until the
+ * board's thermal policy takes ownership, see
+ * apple_soc_cpufreq_set_thermal_owner(): the SMC thermal zones once they
+ * throttle the cluster (macsmc-hwmon). This bootstrap ceiling is a Linux
+ * restriction, not a firmware thermal or safety limit.
+ */
 static const struct apple_soc_cpufreq_info soc_t8152_info = {
 	.verify_transition = true,
-	.needs_thermal_policy = true,
+	.needs_thermal_owner = true,
 	.transition_timeout_us = 2000,
 	.max_unmanaged_pstate = 3,
 	.min_pstate = 2,
@@ -405,6 +438,8 @@ static u32 apple_soc_cpufreq_timeout(const struct apple_soc_cpufreq_info *info)
 	return info->transition_timeout_us ?: APPLE_DVFS_TRANSITION_TIMEOUT;
 }
 
+static int apple_soc_cpufreq_drop_pending(struct apple_cpu_priv *priv);
+
 static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 {
 	struct cpufreq_policy *policy;
@@ -417,6 +452,15 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 		return 0;
 
 	priv = policy->driver_data;
+
+	if (priv->info->verify_transition && !READ_ONCE(policy->fast_switch_enabled)) {
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&priv->lock, flags);
+		priv->waited = true;
+		apple_soc_cpufreq_drop_pending(priv);
+		raw_spin_unlock_irqrestore(&priv->lock, flags);
+	}
 
 	if (priv->info->cur_pstate_mask) {
 		u32 reg = readl_relaxed(priv->reg_base + APPLE_DVFS_STATUS);
@@ -525,11 +569,12 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
 }
 
 /*
- * Lazy verification (lazy_verify SoCs)
+ * Lazy verification (verify_transition SoCs)
  *
- * A transition takes about 50 us. The scheduler's fast-switch path must not
- * wait for one, nor drop a request: schedutil records the frequency it asked
- * for and does not ask again for the same one.
+ * A transition takes tens of microseconds (about 50 us on T8140), longer on
+ * some SoCs. The scheduler's fast-switch path must not wait for one, nor drop
+ * a request: schedutil records the frequency it asked for and does not ask
+ * again for the same one.
  *
  * A request finding the cluster idle requires the accepted state to be the
  * one last written, so verifying the previous request, and is written at
@@ -540,7 +585,12 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
  *
  * A request finding the cluster busy is kept as pending, replacing an older
  * pending one. The timer writes it as soon as the transition has finished,
- * after the same check, and then verifies it as above.
+ * after the same check, and then verifies it as above. It first looks when
+ * the transition should have finished, transition_ns after the write: the
+ * OPP table's clock-latency-ns, or an eighth of the SoC's transaction
+ * timeout. While the transition is still busy it looks again after a delay
+ * that starts at APPLE_DVFS_RETRY_NS and doubles up to transition_ns, so a
+ * slow transition costs a few timer runs, not one every few microseconds.
  *
  * A failure stops all further requests, as for a request that is waited for,
  * and the timer reports it.
@@ -556,8 +606,8 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
  */
 static void apple_soc_cpufreq_fail(struct apple_cpu_priv *priv, u64 reg)
 {
+	apple_soc_cpufreq_drop_pending(priv);
 	priv->transition_failed = true;
-	priv->pending_pstate = -1;
 	/* The scheduler may hold a runqueue lock: the timer reports it. */
 	priv->failure_unreported = true;
 	priv->failure_command = reg;
@@ -596,6 +646,7 @@ static bool apple_soc_cpufreq_lazy_write(struct apple_cpu_priv *priv, u64 reg,
 	priv->write_time = ktime_get();
 	priv->verify_deadline = ktime_add_us(priv->write_time,
 					     apple_soc_cpufreq_timeout(priv->info));
+	priv->retry_ns = APPLE_DVFS_RETRY_NS;
 	return true;
 }
 
@@ -605,6 +656,143 @@ static void apple_soc_cpufreq_verify_later(struct apple_cpu_priv *priv)
 	hrtimer_start_range_ns(&priv->verify_timer,
 			       ns_to_ktime(APPLE_DVFS_VERIFY_LAZY_NS),
 			       APPLE_DVFS_VERIFY_SLACK_NS, HRTIMER_MODE_REL_HARD);
+}
+
+/* Returns the frequency-table frequency of @pstate, or 0. */
+static unsigned int apple_soc_cpufreq_pstate_freq(struct cpufreq_policy *policy,
+						  unsigned int pstate)
+{
+	struct cpufreq_frequency_table *pos;
+
+	cpufreq_for_each_valid_entry(pos, policy->freq_table)
+		if (pos->driver_data == pstate)
+			return pos->frequency;
+	return 0;
+}
+
+static void apple_soc_cpufreq_record_cur(struct cpufreq_policy *policy,
+					 unsigned int cur, bool record_stats)
+{
+	WRITE_ONCE(policy->cur, cur);
+	if (record_stats) {
+		unsigned long max_freq = arch_scale_freq_ref(policy->cpu) ?:
+					 policy->cpuinfo.max_freq;
+
+		cpufreq_stats_record_transition(policy, cur);
+		if (max_freq && cpumask_available(policy->related_cpus) &&
+		    !cpumask_empty(policy->related_cpus))
+			arch_set_freq_scale(policy->related_cpus, cur, max_freq);
+	}
+}
+
+/* Called with priv->lock held. */
+static void apple_soc_cpufreq_publish_cur(struct apple_cpu_priv *priv,
+					  unsigned int pstate,
+					  bool record_stats)
+{
+	struct cpufreq_policy *policy = priv->policy;
+	unsigned int cur;
+
+	if (!policy || !policy->freq_table)
+		return;
+
+	cur = apple_soc_cpufreq_pstate_freq(policy, pstate);
+	if (!cur && pstate == priv->cap_pstate)
+		cur = priv->cap_freq;
+	if (cur)
+		apple_soc_cpufreq_record_cur(policy, cur, record_stats);
+}
+
+/*
+ * Discards an unaccepted pending request and restores policy->cur to the
+ * accepted hardware state. Called with priv->lock held.
+ */
+static int apple_soc_cpufreq_drop_pending(struct apple_cpu_priv *priv)
+{
+	int pstate = priv->pending_pstate;
+
+	if (pstate >= 0) {
+		priv->pending_pstate = -1;
+		apple_soc_cpufreq_publish_cur(priv, priv->expected_pstate, false);
+	}
+	return pstate;
+}
+
+/*
+ * Clamps a deferred or restored lazy-verify P-state against the current
+ * policy bounds and thermal ceiling using cpufreq's maximum-first OPP
+ * resolution. Called with priv->lock held.
+ */
+static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
+						   unsigned int pstate)
+{
+	struct cpufreq_policy *policy = priv->policy;
+
+	if (policy && policy->freq_table) {
+		unsigned int max_f = priv->policy_bounds_valid ?
+				     priv->policy_max_freq :
+				     READ_ONCE(policy->max);
+		unsigned int min_f = priv->policy_bounds_valid ?
+				     priv->policy_min_freq :
+				     READ_ONCE(policy->min);
+		unsigned int cur_f = apple_soc_cpufreq_pstate_freq(policy, pstate);
+		unsigned int low_f = UINT_MAX, low_p = pstate;
+		unsigned int eff_max_f = 0, eff_max_p = pstate;
+		unsigned int eff_min_f = UINT_MAX, eff_min_p = pstate;
+		struct cpufreq_frequency_table *pos;
+
+		if (policy->constraints.max_freq.default_value) {
+			s32 qos_max = freq_qos_read_value(&policy->constraints,
+							  FREQ_QOS_MAX);
+			s32 qos_min = freq_qos_read_value(&policy->constraints,
+							  FREQ_QOS_MIN);
+
+			if (qos_max >= 0)
+				max_f = policy->cpuinfo.max_freq ?
+					min_t(unsigned int, qos_max,
+					      policy->cpuinfo.max_freq) :
+					(unsigned int)qos_max;
+			if (qos_min >= 0)
+				min_f = max_t(unsigned int, qos_min,
+					      policy->cpuinfo.min_freq);
+		}
+
+		/* Resolve maximum first; a ceiling below all OPPs selects the lowest OPP. */
+		cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+			if (pos->frequency < low_f) {
+				low_f = pos->frequency;
+				low_p = pos->driver_data;
+			}
+			if (pos->frequency <= max_f && pos->frequency >= eff_max_f) {
+				eff_max_f = pos->frequency;
+				eff_max_p = pos->driver_data;
+			}
+		}
+		if (!eff_max_f && low_f != UINT_MAX) {
+			eff_max_f = low_f;
+			eff_max_p = low_p;
+		}
+		if (eff_max_f) {
+			min_f = min(min_f, eff_max_f);
+			cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+				if (pos->frequency >= min_f &&
+				    pos->frequency <= eff_max_f &&
+				    pos->frequency <= eff_min_f) {
+					eff_min_f = pos->frequency;
+					eff_min_p = pos->driver_data;
+				}
+			}
+			if (eff_min_f == UINT_MAX) {
+				eff_min_f = eff_max_f;
+				eff_min_p = eff_max_p;
+			}
+			if (cur_f > eff_max_f)
+				pstate = eff_max_p;
+			else if (cur_f && cur_f < eff_min_f)
+				pstate = eff_min_p;
+		}
+	}
+	return min(pstate, priv->cap_pstate);
 }
 
 static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
@@ -628,20 +816,36 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
 	if (reg & APPLE_DVFS_CMD_BUSY) {
 		ktime_t now = ktime_get();
 
+		if (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled))
+			apple_soc_cpufreq_drop_pending(priv);
+
 		if (ktime_after(now, priv->verify_deadline))
 			apple_soc_cpufreq_fail(priv, reg);
-		else if (priv->pending_pstate >= 0)
-			hrtimer_start(timer, ns_to_ktime(APPLE_DVFS_RETRY_NS),
+		else if (priv->pending_pstate >= 0) {
+			hrtimer_start(timer, ns_to_ktime(priv->retry_ns),
 				      HRTIMER_MODE_REL_HARD);
+			priv->retry_ns = min(priv->retry_ns * 2,
+					     priv->transition_ns);
+		}
 		else
 			hrtimer_start(timer, priv->verify_deadline,
 				      HRTIMER_MODE_ABS_HARD);
 	} else if (priv->pending_pstate >= 0) {
-		unsigned int pstate = priv->pending_pstate;
+		if (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled)) {
+			apple_soc_cpufreq_drop_pending(priv);
+			if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
+				apple_soc_cpufreq_fail(priv, reg);
+		} else {
+			unsigned int pstate =
+				apple_soc_cpufreq_clamp_pstate(priv, priv->pending_pstate);
 
-		priv->pending_pstate = -1;
-		if (apple_soc_cpufreq_lazy_write(priv, reg, pstate))
-			apple_soc_cpufreq_verify_later(priv);
+			if (apple_soc_cpufreq_lazy_write(priv, reg, pstate))
+				apple_soc_cpufreq_verify_later(priv);
+			if (!priv->transition_failed) {
+				priv->pending_pstate = -1;
+				apple_soc_cpufreq_publish_cur(priv, pstate, true);
+			}
+		}
 	} else if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate) {
 		apple_soc_cpufreq_fail(priv, reg);
 	}
@@ -659,13 +863,17 @@ out:
 }
 
 /*
- * Requests @pstate without waiting, see "Lazy verification" above.
- * Called with priv->lock held.
+ * Requests @pstate without waiting, see "Lazy verification" above. Sets
+ * *@accepted to true when hardware accepted @pstate (written immediately or
+ * already matching expected_pstate), and false when queued behind busy DVFS
+ * or on error. Called with priv->lock held.
  */
 static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
-				      unsigned int pstate)
+				      unsigned int pstate, bool *accepted)
 {
 	u64 reg;
+
+	*accepted = false;
 
 	if (priv->transition_failed)
 		return -EIO;
@@ -674,7 +882,7 @@ static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
 	if (reg & APPLE_DVFS_CMD_BUSY) {
 		/* Retry about when the transition should have finished. */
 		ktime_t now = ktime_get();
-		ktime_t at = ktime_add_ns(priv->write_time, APPLE_DVFS_TRANSITION_NS);
+		ktime_t at = ktime_add_ns(priv->write_time, priv->transition_ns);
 
 		if (ktime_before(at, ktime_add_ns(now, APPLE_DVFS_RETRY_NS)))
 			at = ktime_add_ns(now, APPLE_DVFS_RETRY_NS);
@@ -690,7 +898,6 @@ static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
 	}
 
 	/* An idle cluster has accepted, or refused, the previous request. */
-	priv->pending_pstate = -1;
 	if (apple_soc_cpufreq_lazy_write(priv, reg, pstate)) {
 		if (!hrtimer_is_queued(&priv->verify_timer))
 			apple_soc_cpufreq_verify_later(priv);
@@ -699,6 +906,8 @@ static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
 		hrtimer_start(&priv->verify_timer, 0, HRTIMER_MODE_REL_HARD);
 		return -EIO;
 	}
+	priv->pending_pstate = -1;
+	*accepted = true;
 	return 0;
 }
 
@@ -715,6 +924,7 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 	unsigned int pstate = policy->freq_table[index].driver_data;
 	unsigned int freq = policy->freq_table[index].frequency;
 	unsigned long flags;
+	bool accepted;
 	int ret;
 
 	if (pstate < priv->info->min_pstate || pstate > priv->info->max_pstate)
@@ -723,20 +933,56 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 	raw_spin_lock_irqsave(&priv->lock, flags);
 	priv->waited = false;
 	priv->asked_pstate = pstate;
-	if (pstate > priv->cap_pstate) {
-		pstate = priv->cap_pstate;
-		freq = priv->cap_freq;
+	pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
+	if (pstate != priv->asked_pstate) {
+		unsigned int clamped_freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
+
+		if (clamped_freq)
+			freq = clamped_freq;
+		else if (pstate == priv->cap_pstate && priv->cap_freq)
+			freq = priv->cap_freq;
 	}
-	ret = apple_soc_cpufreq_lazy_set(priv, pstate);
+	ret = apple_soc_cpufreq_lazy_set(priv, pstate, &accepted);
+	if (!ret)
+		apple_soc_cpufreq_record_cur(policy, freq, accepted);
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
 	return ret ? 0 : freq;
 }
 
 /*
+ * Reconciles a verify_transition cluster's accepted or pending P-state toward
+ * @target, clamped to current policy bounds and thermal cap, updates
+ * policy->cur, and records cpufreq_stats when hardware accepts the P-state.
+ * Called with priv->lock held.
+ *
+ * Returns the P-state the cluster was moved to, or -1.
+ */
+static int apple_soc_cpufreq_lazy_reconcile(struct apple_cpu_priv *priv,
+					    unsigned int target)
+{
+	unsigned int requested, pstate;
+	bool accepted;
+
+	if (priv->waited ||
+	    (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled)))
+		return -1;
+
+	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
+						priv->expected_pstate;
+	pstate = apple_soc_cpufreq_clamp_pstate(priv, target);
+	if (pstate == requested ||
+	    apple_soc_cpufreq_lazy_set(priv, pstate, &accepted))
+		return -1;
+
+	apple_soc_cpufreq_publish_cur(priv, pstate, accepted);
+	return pstate;
+}
+
+/*
  * Applies a new fast die-temperature limit, whose highest P-state is @cap at
- * @freq, to a lazy_verify cluster at once. schedutil picks up a lower limit
- * only at its next frequency update, which a nohz_full CPU running with its
- * tick stopped may not have for a long time. The cluster is moved to the
+ * @freq, to a verify_transition cluster at once. schedutil picks up a lower
+ * limit only at its next frequency update, which a nohz_full CPU running with
+ * its tick stopped may not have for a long time. The cluster is moved to the
  * P-state the scheduler last asked for, at most @cap, and later requests are
  * clamped to @cap. That also restores the request when the limit rises
  * again before schedutil has seen it fall: the QoS request is then left
@@ -750,19 +996,13 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 static int apple_soc_cpufreq_lazy_cap(struct apple_cpu_priv *priv,
 				      unsigned int cap, unsigned int freq)
 {
-	unsigned int requested, pstate;
 	unsigned long flags;
-	int moved = -1;
+	int moved;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
 	priv->cap_pstate = cap;
 	priv->cap_freq = freq;
-	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
-						priv->expected_pstate;
-	pstate = min(priv->asked_pstate, cap);
-	if (!priv->waited && pstate != requested &&
-	    !apple_soc_cpufreq_lazy_set(priv, pstate))
-		moved = pstate;
+	moved = apple_soc_cpufreq_lazy_reconcile(priv, priv->asked_pstate);
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
 	return moved;
 }
@@ -789,8 +1029,9 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
 	hrtimer_cancel(&priv->verify_timer);
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
-	pstate = priv->pending_pstate;
-	priv->pending_pstate = -1;
+	pstate = apple_soc_cpufreq_drop_pending(priv);
+	if (pstate >= 0)
+		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
 	report = priv->failure_unreported;
 	priv->failure_unreported = false;
 	reg = priv->failure_command;
@@ -802,38 +1043,61 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
 	return pstate;
 }
 
+static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
+{
+	struct cpufreq_policy *policy;
+	struct apple_cpu_priv *priv;
+	int ret;
+
+	ret = cpufreq_generic_frequency_table_verify(data);
+	if (ret)
+		return ret;
+
+	policy = cpufreq_cpu_get_raw(data->cpu);
+	if (!policy)
+		return 0;
+	priv = policy->driver_data;
+	if (priv && priv->info->verify_transition) {
+		unsigned long flags;
+		unsigned int requested;
+
+		raw_spin_lock_irqsave(&priv->lock, flags);
+		priv->policy_min_freq = data->min;
+		priv->policy_max_freq = data->max;
+		priv->policy_bounds_valid = true;
+		/*
+		 * Schedutil skips cpufreq_policy_apply_limits() when
+		 * fast_switch_enabled is set, so reconcile the active or
+		 * pending P-state immediately if new bounds clamp it.
+		 */
+		requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
+							priv->expected_pstate;
+		apple_soc_cpufreq_lazy_reconcile(priv, requested);
+		raw_spin_unlock_irqrestore(&priv->lock, flags);
+	}
+	return 0;
+}
+
 static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 					unsigned int index)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 
 	/* A waited-for request replaces a pending one, see "Lazy verification". */
-	if (priv->info->lazy_verify)
+	if (priv->info->verify_transition)
 		apple_soc_cpufreq_drain(priv);
 
 	return apple_soc_cpufreq_request(policy, index);
 }
 
-/* Returns the frequency-table frequency of @pstate, or 0. */
-static unsigned int apple_soc_cpufreq_pstate_freq(struct cpufreq_policy *policy,
-						  unsigned int pstate)
-{
-	struct cpufreq_frequency_table *pos;
-
-	cpufreq_for_each_valid_entry(pos, policy->freq_table)
-		if (pos->driver_data == pstate)
-			return pos->frequency;
-	return 0;
-}
-
 /*
- * On a lazy_verify SoC policy->cur is the last fast-switch request, which the
- * cluster may not hold: it may still be pending, be lost to a failure that
- * stopped requests, or have been moved since by a fast die-temperature limit,
- * see apple_soc_cpufreq_lazy_cap(). The core skips a suspend frequency equal
- * to policy->cur, so settle the cluster first, writing and verifying the
- * pending request or reporting the failure, and record the state it settled
- * in as policy->cur before the generic suspend.
+ * On a verify_transition SoC policy->cur is the last fast-switch request,
+ * which the cluster may not hold: it may still be pending, be lost to a
+ * failure that stopped requests, or have been moved since by a fast
+ * die-temperature limit, see apple_soc_cpufreq_lazy_cap(). The core skips a
+ * suspend frequency equal to policy->cur, so settle the cluster first,
+ * writing and verifying the pending request or reporting the failure, and
+ * record the state it settled in as policy->cur before the generic suspend.
  */
 static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 {
@@ -852,19 +1116,53 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		spin_unlock_bh(&fd->lock);
 	}
 
-	if (priv->info->lazy_verify) {
+	if (priv->info->verify_transition) {
 		int pstate = apple_soc_cpufreq_drain(priv);
-		unsigned int freq;
+		unsigned int old_freq, freq;
+		unsigned long flags;
 		int ret;
 
+		if (policy->suspend_freq && policy->freq_table) {
+			int idx = cpufreq_table_find_index_h(policy,
+							     policy->suspend_freq,
+							     false);
+			if (idx >= 0)
+				pstate = policy->freq_table[idx].driver_data;
+		}
+		raw_spin_lock_irqsave(&priv->lock, flags);
 		if (pstate < 0)
 			pstate = priv->expected_pstate;
+		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
+		old_freq = apple_soc_cpufreq_pstate_freq(policy,
+							 priv->expected_pstate);
+		if (!old_freq && priv->expected_pstate == priv->cap_pstate)
+			old_freq = priv->cap_freq;
+		raw_spin_unlock_irqrestore(&priv->lock, flags);
+
 		ret = apple_soc_cpufreq_set_pstate(priv, pstate);
-		if (ret)
+		if (ret) {
+			if (policy->suspend_freq) {
+				raw_spin_lock_irqsave(&priv->lock, flags);
+				apple_soc_cpufreq_publish_cur(priv,
+							      priv->expected_pstate,
+							      false);
+				raw_spin_unlock_irqrestore(&priv->lock, flags);
+			}
 			return ret;
+		}
 		freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
-		if (freq)
-			policy->cur = freq;
+		if (policy->suspend_freq && freq && freq != old_freq) {
+			struct cpufreq_freqs freqs = {
+				.old = old_freq ?: READ_ONCE(policy->cur),
+				.new = freq,
+			};
+
+			cpufreq_freq_transition_begin(policy, &freqs);
+			cpufreq_freq_transition_end(policy, &freqs, 0);
+		} else if (freq) {
+			apple_soc_cpufreq_record_cur(policy, freq, true);
+		}
+		return 0;
 	}
 
 	return cpufreq_generic_suspend(policy);
@@ -910,15 +1208,18 @@ static unsigned int apple_soc_cpufreq_fast_switch(struct cpufreq_policy *policy,
 	 * by a concurrent limits update. target_freq is already clamped.
 	 */
 	int idx = cpufreq_table_find_index_l(policy, target_freq, false);
+	unsigned int freq;
 
 	if (idx < 0)
 		return 0;
-	if (priv->info->lazy_verify)
+	if (priv->info->verify_transition)
 		return apple_soc_cpufreq_lazy_request(policy, idx);
 	if (apple_soc_cpufreq_request(policy, idx))
 		return 0;
 
-	return policy->freq_table[idx].frequency;
+	freq = policy->freq_table[idx].frequency;
+	apple_soc_cpufreq_record_cur(policy, freq, true);
+	return freq;
 }
 
 static int apple_soc_cpufreq_find_cluster(struct cpufreq_policy *policy,
@@ -1010,8 +1311,8 @@ static void apple_fast_die_arm(struct apple_fast_die *fd)
 }
 
 /*
- * Applies @limit to a lazy_verify cluster at once, as its fastest state at or
- * below the limit, see apple_soc_cpufreq_lazy_cap().
+ * Applies @limit to a verify_transition cluster at once, as its fastest state
+ * at or below the limit, see apple_soc_cpufreq_lazy_cap().
  */
 static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 {
@@ -1019,9 +1320,8 @@ static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 	struct apple_cpu_priv *priv = policy->driver_data;
 	struct cpufreq_frequency_table *pos;
 	unsigned int cap = 0, freq = 0;
-	int moved;
 
-	if (!priv->info->lazy_verify)
+	if (!priv->info->verify_transition)
 		return;
 
 	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
@@ -1034,15 +1334,10 @@ static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 	if (!freq)
 		return;
 	/*
-	 * For scaling_cur_freq and the statistics until the next fast-switch
-	 * request, which sets policy->cur itself.
+	 * apple_soc_cpufreq_lazy_cap() updates policy->cur under priv->lock
+	 * so a static-governor handoff cannot race with a stale cur write.
 	 */
-	moved = apple_soc_cpufreq_lazy_cap(priv, cap, freq);
-	if (moved < 0)
-		return;
-	freq = apple_soc_cpufreq_pstate_freq(policy, moved);
-	if (freq)
-		WRITE_ONCE(policy->cur, freq);
+	apple_soc_cpufreq_lazy_cap(priv, cap, freq);
 }
 
 /* Take a sample and queue an update if the limit changes.  Call with @lock held. */
@@ -1085,8 +1380,21 @@ static void apple_fast_die_work(struct work_struct *work)
 	int ret;
 
 	ret = freq_qos_update_request(&fd->req, limit);
-	if (ret >= 0)
+	if (ret >= 0) {
+		/*
+		 * Re-apply once the QoS aggregate reflects the lifted limit so
+		 * a tickless cluster whose last fast-switch request
+		 * (asked_pstate) has not been overwritten by a post-reconcile
+		 * capped fast_switch() restores immediately without waiting for
+		 * policy->update or a scheduler utilization callback. Hold
+		 * fd->lock across the limit read and cap update so a concurrent
+		 * lower sample cannot be overwritten by a stale high limit.
+		 */
+		spin_lock_bh(&fd->lock);
+		apple_fast_die_cap(fd, fd->limit);
+		spin_unlock_bh(&fd->lock);
 		return;
+	}
 
 	dev_warn_ratelimited(priv->cpu_dev,
 			     "failed to update the fast die-temperature limit: %d\n", ret);
@@ -1117,24 +1425,52 @@ static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 	return restart;
 }
 
+static unsigned long apple_fast_die_tick_jiffies(void)
+{
+	return max(1UL, (unsigned long)APPLE_FAST_DIE_POLL_MS * HZ / MSEC_PER_SEC);
+}
+
+static bool apple_fast_die_claim_sample(struct apple_fast_die *fd,
+					unsigned long now, unsigned long step)
+{
+	unsigned long last = READ_ONCE(fd->last_poll);
+
+	while (time_after_eq(now, last + step)) {
+		if (try_cmpxchg(&fd->last_poll, &last, now))
+			return true;
+	}
+
+	return false;
+}
+
 static void apple_fast_die_tick(struct timer_list *t)
 {
 	struct apple_fast_die_timer *ft = timer_container_of(ft, t, timer);
 	struct apple_fast_die *fd = ft->fd;
+	unsigned long step = apple_fast_die_tick_jiffies();
 	unsigned long now = jiffies;
+	bool claimed = apple_fast_die_claim_sample(fd, now, step);
+	unsigned long next;
 
 	/*
-	 * The first busy CPU of the cluster to run in a tick takes the sample,
-	 * unless the non-deferrable timer is sampling.
+	 * The first busy CPU of the cluster to run in a polling window takes
+	 * the sample, unless the non-deferrable timer is sampling.
 	 */
-	if (xchg(&fd->last_poll, now) != now && spin_trylock(&fd->lock)) {
+	if (claimed && spin_trylock(&fd->lock)) {
 		if (!fd->polling) {
 			apple_fast_die_sample(fd);
 			apple_fast_die_arm(fd);
 		}
 		spin_unlock(&fd->lock);
 	}
-	mod_timer(t, now + 1);
+	if (claimed) {
+		next = now + step;
+	} else {
+		next = READ_ONCE(fd->last_poll) + step;
+		if (time_before_eq(next, now))
+			next = now + 1;
+	}
+	mod_timer(t, next);
 }
 
 static int apple_fast_die_cpu_online(unsigned int cpu)
@@ -1146,7 +1482,7 @@ static int apple_fast_die_cpu_online(unsigned int cpu)
 
 	/* Wait for a running sample, which rearms the timer, before arming it. */
 	timer_delete_sync(&ft->timer);
-	ft->timer.expires = jiffies + 1;
+	ft->timer.expires = jiffies + apple_fast_die_tick_jiffies();
 	add_timer_on(&ft->timer, cpu);
 
 	return 0;
@@ -1228,6 +1564,7 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 	fd->max = policy->freq_table[n - 1].frequency;
 	fd->fallback = apple_fast_die_fit(fd, div_u64(fd->power[n - 1], 3));
 	fd->start = jiffies;
+	fd->last_poll = fd->start - apple_fast_die_tick_jiffies();
 
 	if (parsed) {
 		/* The limit is meant to be there, so keep the fallback. */
@@ -1498,6 +1835,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		}
 	}
 
+	priv->policy = policy;
 	priv->cpu_dev = cpu_dev;
 	priv->reg_base = reg_base;
 	priv->info = info;
@@ -1536,8 +1874,14 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	}
 
 	policy->cpuinfo.transition_latency = transition_latency;
+	/* Measured OPP latency if there is one, see "Lazy verification". */
+	priv->transition_ns = dev_pm_opp_get_max_transition_latency(cpu_dev) ?:
+		div_u64((u64)apple_soc_cpufreq_timeout(info) * NSEC_PER_USEC,
+			APPLE_DVFS_TRANSITION_DIV);
+	priv->retry_ns = APPLE_DVFS_RETRY_NS;
 	policy->dvfs_possible_from_any_cpu = true;
-	policy->fast_switch_possible = !info->verify_transition || info->lazy_verify;
+	/* Verified transitions are checked lazily on the fast-switch path. */
+	policy->fast_switch_possible = true;
 	policy->suspend_freq = freq_table[0].frequency;
 
 	return 0;
@@ -1606,8 +1950,11 @@ static int apple_soc_cpufreq_offline(struct cpufreq_policy *policy)
 static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.name		= "apple-cpufreq",
 	.flags		= CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
-			  CPUFREQ_NEED_INITIAL_FREQ_CHECK | CPUFREQ_IS_COOLING_DEV,
-	.verify		= cpufreq_generic_frequency_table_verify,
+			  CPUFREQ_NEED_INITIAL_FREQ_CHECK |
+			  CPUFREQ_IS_COOLING_DEV |
+			  CPUFREQ_NEED_UPDATE_LIMITS |
+			  CPUFREQ_DRIVER_UPDATES_CUR,
+	.verify		= apple_soc_cpufreq_verify_policy,
 	.get		= apple_soc_cpufreq_get_rate,
 	.init		= apple_soc_cpufreq_init,
 	.exit		= apple_soc_cpufreq_exit,
@@ -1626,6 +1973,19 @@ static int __init apple_soc_cpufreq_module_init(void)
 
 	if (!of_machine_is_compatible("apple,arm-platform"))
 		return -ENODEV;
+
+	/*
+	 * Boost only means something with turbo-mode OPPs. Without any, no
+	 * policy supports it, and turning it on through the global "boost"
+	 * file fails with -EINVAL; power-profiles-daemon then cannot set its
+	 * profile. Offer no boost control on such SoCs.
+	 */
+	np = of_find_node_with_property(NULL, "turbo-mode");
+	if (np)
+		of_node_put(np);
+	else
+		apple_soc_cpufreq_driver.set_boost = NULL;
+
 	if (of_machine_is_compatible("apple,t8132")) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
 		apple_soc_cpufreq_driver.offline = apple_soc_cpufreq_offline;
@@ -1652,6 +2012,18 @@ static int __init apple_soc_cpufreq_module_init(void)
 			apple_fast_die_hp_state = ret;
 	}
 
+	/*
+	 * Start with boost enabled, so that the turbo-mode states are usable
+	 * without userspace having to turn boost on first. It can still be
+	 * switched off globally or per policy through sysfs.
+	 *
+	 * Not on T8112: there the turbo-mode states do not raise the clock
+	 * the P-cores deliver, they only run them hotter. Boost stays off by
+	 * default and can still be switched on through sysfs.
+	 */
+	if (!of_machine_is_compatible("apple,t8112"))
+		apple_soc_cpufreq_driver.boost_enabled = true;
+
 	ret = cpufreq_register_driver(&apple_soc_cpufreq_driver);
 	if (ret && apple_fast_die_hp_state > 0)
 		cpuhp_remove_state_nocalls(apple_fast_die_hp_state);
@@ -1667,6 +2039,10 @@ static void __exit apple_soc_cpufreq_module_exit(void)
 		cpuhp_remove_state_nocalls(apple_fast_die_hp_state);
 }
 module_exit(apple_soc_cpufreq_module_exit);
+
+#if IS_ENABLED(CONFIG_ARM_APPLE_SOC_CPUFREQ_KUNIT_TEST)
+#include "apple-soc-cpufreq-test.c"
+#endif
 
 MODULE_DEVICE_TABLE(of, apple_soc_cpufreq_of_match);
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");

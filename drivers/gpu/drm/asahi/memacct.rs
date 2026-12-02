@@ -12,13 +12,15 @@
 //! This module closes that gap:
 //!
 //! - Every user object remembers the mm of the process that created it (an `mmgrab`
-//!   reference, which keeps only the `mm_struct` itself). While the GPU holds the
-//!   object's backing, its pages are added to that mm's `MM_SHMEMPAGES` counter.
+//!   reference, which keeps only the `mm_struct` itself). While the object's backing
+//!   is held (by the GPU, a CPU mapping, a dma-buf pin or a kernel vmap), its pages
+//!   are added to that mm's `MM_SHMEMPAGES` counter.
 //!   They are shmem pages, so this is where `oom_badness()`, the OOM report's
 //!   `rss_shmem` column and `RssShmem`/`VmRSS` in `/proc/<pid>/status` look. Pages
-//!   are uncharged when idle reclaim or purge releases the backing and when the
-//!   object is freed; the mm reference is dropped after the last uncharge, so the
-//!   counter is back to its own value before `__mmdrop()` checks it.
+//!   are uncharged when the last holder releases the backing (idle reclaim and purge
+//!   among them) and when the object is freed; the mm reference is dropped after the
+//!   last uncharge, so the counter is back to its own value before `__mmdrop()`
+//!   checks it.
 //! - Each client (DRM file) and the device keep totals of created and held bytes,
 //!   reported in fdinfo (`drm-total-system`, `drm-resident-system`) and in the
 //!   `gpu_memory` sysfs file next to `agx_stats`. The device also totals the bytes of
@@ -101,6 +103,26 @@ fn pct_of(total: u64, pct: u32) -> u64 {
     }
 }
 
+pub(crate) fn total_ram_bytes() -> u64 {
+    // SAFETY: `struct sysinfo` is plain integers, for which all zeroes is a valid value.
+    let mut info: kernel::bindings::sysinfo = unsafe { core::mem::zeroed() };
+    // SAFETY: `si_meminfo()` only fills in the structure it is given.
+    unsafe { kernel::bindings::si_meminfo(&mut info) };
+    (info.totalram as u64).saturating_mul(u64::from(info.mem_unit))
+}
+
+/// Sets both limits from the percentage written through sysfs.
+#[no_mangle]
+pub extern "C" fn asahi_set_mem_limit_pct(pct: u32) {
+    let limits = limits_for(total_ram_bytes(), pct, pct);
+    LEDGER.set_limits(limits);
+    pr_info!(
+        "GPU memory limits set: device {} MiB, per client {} MiB (0 = none)\n",
+        limits.device >> 20,
+        limits.client >> 20
+    );
+}
+
 /// Computes the limits for `total_ram` bytes of RAM.
 ///
 /// A percentage of 0 or 100 and above disables that limit. A per-client limit
@@ -156,13 +178,8 @@ impl Ledger {
 
     /// Sets the limits from the module parameters and the amount of RAM.
     pub(crate) fn configure(&self) {
-        // SAFETY: `struct sysinfo` is plain integers, for which all zeroes is a valid value.
-        let mut info: kernel::bindings::sysinfo = unsafe { core::mem::zeroed() };
-        // SAFETY: `si_meminfo()` only fills in the structure it is given.
-        unsafe { kernel::bindings::si_meminfo(&mut info) };
-        let total = (info.totalram as u64).saturating_mul(u64::from(info.mem_unit));
         let limits = limits_for(
-            total,
+            total_ram_bytes(),
             module_parameters::mem_limit_pct.value(),
             module_parameters::client_mem_limit_pct.value(),
         );
@@ -192,6 +209,17 @@ impl Ledger {
     /// Reserves the bytes against both limits; the returned [`Commit`] gives
     /// them back when it is dropped.
     pub(crate) fn admit(&'static self, client: &Arc<Client>, bytes: u64) -> Result<Commit> {
+        self.reserve(client, bytes)?;
+        Ok(Commit {
+            ledger: self,
+            client: client.clone(),
+            bytes,
+        })
+    }
+
+    /// Adds `bytes` to `client`'s and the device's committed totals if both stay within their
+    /// limits; otherwise counts a refusal and fails with `ENOMEM`, adding nothing.
+    fn reserve(&self, client: &Client, bytes: u64) -> Result {
         let client_limit = self.client_limit.load(Ordering::Relaxed);
         if !try_add_within(&client.committed, bytes, client_limit, 0) {
             self.refused.fetch_add(1, Ordering::Relaxed);
@@ -209,11 +237,74 @@ impl Ledger {
             self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(ENOMEM);
         }
-        Ok(Commit {
-            ledger: self,
-            client: client.clone(),
-            bytes,
-        })
+        Ok(())
+    }
+}
+
+/// Kernel memory that grows with a client's requests and is freed with one of the client's
+/// objects, such as the page tables of a VM: charged to the client as held user memory of the
+/// same size would be, and released in full when this is dropped.
+pub(crate) struct Usage {
+    ledger: &'static Ledger,
+    client: Arc<Client>,
+    bytes: u64,
+}
+
+impl Usage {
+    pub(crate) fn new(ledger: &'static Ledger, client: Arc<Client>) -> Self {
+        Self {
+            ledger,
+            client,
+            bytes: 0,
+        }
+    }
+
+    /// Charges `bytes` more if the client and the device stay within their limits, as a new
+    /// user object of that size would be admitted; otherwise fails with `ENOMEM` and charges
+    /// nothing.
+    pub(crate) fn try_add(&mut self, bytes: u64) -> Result {
+        self.ledger.reserve(&self.client, bytes)?;
+        self.hold(bytes);
+        Ok(())
+    }
+
+    /// Charges `bytes` more whatever the limits, for memory that already exists.
+    pub(crate) fn add(&mut self, bytes: u64) {
+        self.client.committed.fetch_add(bytes, Ordering::AcqRel);
+        self.ledger.user_committed.fetch_add(bytes, Ordering::AcqRel);
+        self.hold(bytes);
+    }
+
+    /// Creates a new [`Usage`] on the same ledger and client holding the same number of bytes,
+    /// without checking limits: used to hand a removed record's charge to a surviving piece right
+    /// before the removed record is dropped.
+    pub(crate) fn transfer_copy(&self) -> Self {
+        let mut copy = Self::new(self.ledger, self.client.clone());
+        copy.add(self.bytes);
+        copy
+    }
+
+    /// Creates a new [`Usage`] on the same ledger and client charged `bytes` if both limits
+    /// admit it; otherwise fails with `ENOMEM` and charges nothing.
+    pub(crate) fn try_fork(&self, bytes: u64) -> Result<Self> {
+        let mut copy = Self::new(self.ledger, self.client.clone());
+        copy.try_add(bytes)?;
+        Ok(copy)
+    }
+
+    fn hold(&mut self, bytes: u64) {
+        self.client.resident.fetch_add(bytes, Ordering::AcqRel);
+        self.ledger.user_resident.fetch_add(bytes, Ordering::AcqRel);
+        self.bytes += bytes;
+    }
+}
+
+impl Drop for Usage {
+    fn drop(&mut self) {
+        sub(&self.client.resident, self.bytes);
+        sub(&self.ledger.user_resident, self.bytes);
+        sub(&self.client.committed, self.bytes);
+        sub(&self.ledger.user_committed, self.bytes);
     }
 }
 
@@ -223,6 +314,8 @@ pub(crate) struct Client {
     committed: AtomicU64,
     /// Size of those whose backing the GPU currently holds.
     resident: AtomicU64,
+    /// Bytes of the device's firmware timestamp window this client's bound buffers hold.
+    timestamp_window: AtomicU64,
 }
 
 impl Client {
@@ -231,6 +324,7 @@ impl Client {
             Self {
                 committed: AtomicU64::new(0),
                 resident: AtomicU64::new(0),
+                timestamp_window: AtomicU64::new(0),
             },
             GFP_KERNEL,
         )?)
@@ -242,6 +336,37 @@ impl Client {
 
     pub(crate) fn resident(&self) -> u64 {
         self.resident.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the firmware timestamp window this client holds.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn timestamp_window(&self) -> u64 {
+        self.timestamp_window.load(Ordering::Relaxed)
+    }
+
+    /// Takes `bytes` of the firmware timestamp window for `client` if its share stays within
+    /// `limit` (which must not be 0); the returned [`WindowShare`] gives them back when dropped.
+    /// Concurrent callers cannot overshoot.
+    pub(crate) fn take_window(client: &Arc<Self>, bytes: u64, limit: u64) -> Option<WindowShare> {
+        if limit == 0 || !try_add_within(&client.timestamp_window, bytes, limit, 0) {
+            return None;
+        }
+        Some(WindowShare {
+            client: client.clone(),
+            bytes,
+        })
+    }
+}
+
+/// Bytes of the firmware timestamp window held by one bound buffer of a client.
+pub(crate) struct WindowShare {
+    client: Arc<Client>,
+    bytes: u64,
+}
+
+impl Drop for WindowShare {
+    fn drop(&mut self) {
+        sub(&self.client.timestamp_window, self.bytes);
     }
 }
 
@@ -275,8 +400,9 @@ enum Kind {
 pub(crate) struct Charge {
     kind: Kind,
     bytes: u64,
-    /// Whether the bytes are currently counted as held by the GPU.
-    held: AtomicBool,
+    /// The bytes currently counted as held: all of them while the object's whole backing is
+    /// held, fewer while only some of its pages are (CPU faults in revocable mappings).
+    held: AtomicU64,
     /// Whether the bytes are currently counted as kept resident.
     kept: AtomicBool,
 }
@@ -293,7 +419,7 @@ impl Charge {
         Self {
             kind: Kind::None,
             bytes: 0,
-            held: AtomicBool::new(false),
+            held: AtomicU64::new(0),
             kept: AtomicBool::new(false),
         }
     }
@@ -303,7 +429,7 @@ impl Charge {
         Self {
             kind: Kind::Kernel(ledger),
             bytes,
-            held: AtomicBool::new(false),
+            held: AtomicU64::new(0),
             kept: AtomicBool::new(false),
         }
     }
@@ -319,7 +445,7 @@ impl Charge {
         Self {
             kind: Kind::User { commit, mm },
             bytes,
-            held: AtomicBool::new(false),
+            held: AtomicU64::new(0),
             kept: AtomicBool::new(false),
         }
     }
@@ -330,33 +456,30 @@ impl Charge {
         Self::user(commit, mm)
     }
 
-    fn pages(&self) -> isize {
-        isize::try_from(self.bytes / PAGE_SIZE as u64).unwrap_or(isize::MAX)
-    }
-
-    fn apply(&self, held: bool) {
+    /// Counts `bytes` more as held (`held`) or as no longer held.
+    fn apply(&self, bytes: u64, held: bool) {
         match &self.kind {
             Kind::None => {}
             Kind::Kernel(ledger) => {
                 if held {
-                    ledger.kernel_resident.fetch_add(self.bytes, Ordering::AcqRel);
+                    ledger.kernel_resident.fetch_add(bytes, Ordering::AcqRel);
                 } else {
-                    sub(&ledger.kernel_resident, self.bytes);
+                    sub(&ledger.kernel_resident, bytes);
                 }
             }
             Kind::User { commit, mm } => {
                 if held {
-                    commit.client.resident.fetch_add(self.bytes, Ordering::AcqRel);
+                    commit.client.resident.fetch_add(bytes, Ordering::AcqRel);
                     commit
                         .ledger
                         .user_resident
-                        .fetch_add(self.bytes, Ordering::AcqRel);
+                        .fetch_add(bytes, Ordering::AcqRel);
                 } else {
-                    sub(&commit.client.resident, self.bytes);
-                    sub(&commit.ledger.user_resident, self.bytes);
+                    sub(&commit.client.resident, bytes);
+                    sub(&commit.ledger.user_resident, bytes);
                 }
                 if let Some(mm) = mm {
-                    let pages = self.pages();
+                    let pages = isize::try_from(bytes / PAGE_SIZE as u64).unwrap_or(isize::MAX);
                     mm.add_rss_counter(RssCounter::Shmem, if held { pages } else { -pages });
                 }
             }
@@ -381,21 +504,32 @@ impl Charge {
             ledger.refused.fetch_add(1, Ordering::Relaxed);
             return Err(ENOMEM);
         }
-        if held {
-            to.resident.fetch_add(bytes, Ordering::AcqRel);
-            sub(&commit.client.resident, bytes);
+        if held != 0 {
+            to.resident.fetch_add(held, Ordering::AcqRel);
+            sub(&commit.client.resident, held);
         }
         sub(&commit.client.committed, bytes);
         commit.client = to.clone();
         Ok(())
     }
 
-    /// Records that the GPU now holds (or no longer holds) the object's backing.
+    /// Records that all of the object's backing is now held (or none of it is).
     ///
     /// Idempotent: only a change of state is counted.
     pub(crate) fn set_held(&self, held: bool) {
-        if self.held.swap(held, Ordering::AcqRel) != held {
-            self.apply(held);
+        self.set_held_bytes(if held { self.bytes } else { 0 });
+    }
+
+    /// Records that `bytes` of the object's backing are now held, at most its size.
+    ///
+    /// Idempotent: only the difference to the bytes counted before is counted.
+    pub(crate) fn set_held_bytes(&self, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        let before = self.held.swap(bytes, Ordering::AcqRel);
+        if bytes > before {
+            self.apply(bytes - before, true);
+        } else if before > bytes {
+            self.apply(before - bytes, false);
         }
     }
 
@@ -531,7 +665,7 @@ mod tests {
         HELD.set_limits(Limits { device: 0, client: 0 });
         let a = Client::new()?;
         let charge = Charge::user(HELD.admit(&a, 8 * MIB)?, None);
-        assert!(!charge.held.load(Ordering::Relaxed));
+        assert_eq!(charge.held.load(Ordering::Relaxed), 0);
         charge.set_held(true);
         charge.set_held(true);
         assert_eq!(a.resident(), 8 * MIB);
@@ -608,11 +742,69 @@ mod tests {
         Ok(())
     }
 
+    static PART: Ledger = Ledger::new();
+
+    #[test]
+    fn some_pages_are_charged_as_they_are_held() -> Result {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        PART.set_limits(Limits { device: 0, client: 0 });
+        let a = Client::new()?;
+        let charge = Charge::user(PART.admit(&a, 8 * PAGE)?, None);
+        // Pages held one by one, as CPU faults in a revocable mapping hold them.
+        charge.set_held_bytes(PAGE);
+        charge.set_held_bytes(2 * PAGE);
+        assert_eq!(a.resident(), 2 * PAGE);
+        assert_eq!(PART.user_resident.load(Ordering::Relaxed), 2 * PAGE);
+        // All of the backing, then some of it again; never more than the object's size.
+        charge.set_held(true);
+        assert_eq!(a.resident(), 8 * PAGE);
+        charge.set_held_bytes(16 * PAGE);
+        assert_eq!(a.resident(), 8 * PAGE);
+        charge.set_held_bytes(3 * PAGE);
+        assert_eq!(a.resident(), 3 * PAGE);
+        charge.set_held_bytes(3 * PAGE);
+        assert_eq!(PART.user_resident.load(Ordering::Relaxed), 3 * PAGE);
+        // Freeing the object uncharges what it held.
+        drop(charge);
+        assert_eq!(a.resident(), 0);
+        assert_eq!(PART.user_resident.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    static USAGE: Ledger = Ledger::new();
+
+    #[test]
+    fn usage_grows_within_the_limits_and_is_released_whole() -> Result {
+        USAGE.set_limits(Limits { device: 100 * MIB, client: 60 * MIB });
+        let a = Client::new()?;
+        let mut usage = Usage::new(&USAGE, a.clone());
+        // Memory that already exists is counted whatever the limits.
+        usage.add(16 * MIB);
+        usage.try_add(40 * MIB)?;
+        // 4 MiB are left under a's limit: refused, and nothing more is counted.
+        assert_eq!(usage.try_add(8 * MIB), Err(ENOMEM));
+        assert_eq!((a.committed(), a.resident()), (56 * MIB, 56 * MIB));
+        assert_eq!(USAGE.refused.load(Ordering::Relaxed), 1);
+        assert_eq!(USAGE.user_resident.load(Ordering::Relaxed), 56 * MIB);
+        // The bytes count against the device limit for other clients as well.
+        let b = Client::new()?;
+        assert!(USAGE.admit(&b, 50 * MIB).is_err());
+        let b1 = USAGE.admit(&b, 44 * MIB)?;
+        // Dropping releases everything it charged.
+        drop(usage);
+        assert_eq!((a.committed(), a.resident()), (0, 0));
+        assert_eq!(USAGE.user_committed.load(Ordering::Relaxed), 44 * MIB);
+        assert_eq!(USAGE.user_resident.load(Ordering::Relaxed), 0);
+        drop(b1);
+        assert_eq!(USAGE.user_committed.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
     #[test]
     fn imports_are_not_counted() {
         let charge = Charge::none();
         charge.set_held(true);
-        assert!(charge.held.load(Ordering::Relaxed));
+        assert_eq!(charge.held.load(Ordering::Relaxed), 0);
         drop(charge);
     }
 

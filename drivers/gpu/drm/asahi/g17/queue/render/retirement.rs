@@ -39,7 +39,7 @@ pub(crate) struct Window {
 
 impl Window {
     pub(crate) fn new(base: u32, count: u32, capacity: u32) -> Result<Self> {
-        if base >= capacity || !(1..=MAX_GROUP_ITEMS).contains(&count) || count >= capacity {
+        if base >= capacity || count > MAX_GROUP_ITEMS || count >= capacity {
             return Err(EINVAL);
         }
         Ok(Self {
@@ -395,6 +395,13 @@ impl<T> Tracker<T> {
         } else {
             self.entries[self.head].as_mut()
         }
+    }
+    /// The entry `index` places behind the front.
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len {
+            return None;
+        }
+        self.entries[(self.head + index) % DEPTH].as_mut()
     }
     pub(crate) fn back(&self) -> Option<&T> {
         if self.len == 0 {

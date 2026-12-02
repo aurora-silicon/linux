@@ -37,6 +37,10 @@ static int dcp_peer_video_call_stream(struct apple_dcp *dcp, bool independent,
 
 	if (out_size > sizeof(wait->reply))
 		return -EINVAL;
+	/* The calls name 27.0 IDs: this engine's build may number them differently. */
+	ret = iomfb_v27_tag(dcp->v27_methods, tag, method.tag);
+	if (ret)
+		return ret;
 	/* An unrelated AP thread gets its own firmware stream. A369/A367/etc.
 	 * must not be mistaken for nested callbacks of the pending A413.
 	 * Stream1 (the driver's OOB context) is independent of stream0.
@@ -46,7 +50,6 @@ static int dcp_peer_video_call_stream(struct apple_dcp *dcp, bool independent,
 	wait = kzalloc(sizeof(*wait), GFP_KERNEL);
 	if (!wait)
 		return -ENOMEM;
-	memcpy(method.tag, tag, sizeof(method.tag));
 	wait->size = out_size;
 	init_completion(&wait->done);
 	kref_init(&wait->refs);
@@ -127,7 +130,7 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 		if (install == 4 && (dcp->peer_tiling.vftg || peer->peer_tiling.vftg)) {
 			u8 power[16] = {1}, response[8];
 
-			ret = dcp_peer_probe_quiesce(dcp, peer);
+			ret = dcp_peer_probe_quiesce(dcp, peer, false);
 			if (ret)
 				return ret;
 			/* A mode-only DRM commit does not call CRTC poweron again. */
@@ -138,7 +141,7 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 		}
 		return -EOPNOTSUPP;
 	}
-	ret = dcp_peer_probe_quiesce(dcp, peer);
+	ret = dcp_peer_probe_quiesce(dcp, peer, false);
 	if (ret)
 		return ret;
 	insert.video = resp.video;
@@ -187,8 +190,6 @@ static ssize_t peer_video_test_store(struct device *dev,
 	if (sscanf(buf, "%u %u %u %c", &timing, &color, &install, &extra) != 3 ||
 	    install > 3 || timing > U32_MAX - 10000 || color > U32_MAX - 10000)
 		return -EINVAL;
-	if (!peer_allocation_probe)
-		return -EOPNOTSUPP;
 	/* Trylocks avoid the sysfs-removal/device-lock inversion. Hold both
 	 * devices across RPC waits so neither devm-backed DCP can be unbound.
 	 */
@@ -236,7 +237,7 @@ static ssize_t peer_link_test_store(struct device *dev,
 
 	if (kstrtobool(buf, &enabled))
 		return -EINVAL;
-	if (!peer_allocation_probe || !device_trylock(dev))
+	if (!device_trylock(dev))
 		return -EBUSY;
 	dcp = dev_get_drvdata(dev);
 	if (!dcp || !dcp->active || dcp->crashed || !dcp->fixed_phy ||

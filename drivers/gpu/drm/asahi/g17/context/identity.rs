@@ -3,8 +3,8 @@
 //! Context-local work-state identities. The low six bits address a node;
 //! the complete sequence distinguishes its owner until exact retirement.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use kernel::prelude::*;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use kernel::{prelude::*, sync::Arc};
 
 pub(super) const FREE: u32 = u32::MAX;
 pub(super) const STATE_COUNT: usize = 63;
@@ -32,6 +32,9 @@ pub(super) struct WorkStates {
     live: [AtomicU32; 64],
     /// Nodes taken by each engine's admissions and not yet released.
     held: [AtomicU32; ENGINES],
+    /// Indices claimed by every context sharing this one's execution context
+    /// (`super::super::exec_share`), whose work keys would otherwise collide.
+    claims: Option<Arc<AtomicU64>>,
 }
 impl WorkStates {
     pub(super) const fn new() -> Self {
@@ -41,7 +44,12 @@ impl WorkStates {
             next: AtomicU32::new(0x40),
             live: [const { AtomicU32::new(FREE) }; 64],
             held: [const { AtomicU32::new(0) }; ENGINES],
+            claims: None,
         }
+    }
+    /// Work states whose indices are unique among `claims`' sharers.
+    pub(super) fn shared(claims: Arc<AtomicU64>) -> Self {
+        Self { claims: Some(claims), ..Self::new() }
     }
     /// Takes a node for `engine`, or none when [`may_take`] refuses. Callers serialize
     /// allocations of one context; releases may run concurrently.
@@ -58,6 +66,12 @@ impl WorkStates {
                     .compare_exchange(FREE, word, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
+                if let Some(claims) = &self.claims {
+                    if claims.fetch_or(1 << index, Ordering::AcqRel) & (1 << index) != 0 {
+                        self.live[index].store(FREE, Ordering::Release);
+                        continue;
+                    }
+                }
                 held.fetch_add(1, Ordering::AcqRel);
                 return Some(word);
             }
@@ -71,6 +85,9 @@ impl WorkStates {
                 .compare_exchange(word, FREE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
         if released {
+            if let Some(claims) = &self.claims {
+                claims.fetch_and(!(1 << index), Ordering::AcqRel);
+            }
             if let Some(held) = self.held.get(engine) {
                 held.fetch_sub(1, Ordering::AcqRel);
             }
@@ -81,7 +98,11 @@ impl WorkStates {
 
 /// How far past the oldest waiting ioctl a new ioctl may be ordered: the ordinals past the
 /// turn remembered for ioctls that left early.
-pub(super) const ORDER_WINDOW: u64 = 1024;
+pub(super) const ORDER_WINDOW: u64 = 2048;
+
+/// Cap for extra work-state splits inside multi-command ioctls, keeping the upper half of
+/// [`ORDER_WINDOW`] permanently reserved for new ioctls.
+pub(super) const ORDER_SPLIT_LIMIT: u64 = ORDER_WINDOW / 2;
 
 /// The order in which a context's ioctls take work-state nodes.
 ///
@@ -101,6 +122,13 @@ pub(super) const ORDER_WINDOW: u64 = 1024;
 /// it. Taking nodes strictly in turn keeps the words in submission order. Each engine admits
 /// from its own scheduler, so the turn costs a scheduler round trip whenever the other engine's
 /// ioctl is ready first.
+/// Which waiters to wake after [`Order::admit`] or [`Order::leave`] advances the turn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct OrderWake {
+    pub(super) publishers: bool,
+    pub(super) submitters: bool,
+}
+
 pub(super) struct Order {
     /// The next ordinal to hand out.
     next: u64,
@@ -108,8 +136,10 @@ pub(super) struct Order {
     turn: u64,
     /// Ordinals past the turn that left, as bits at ordinal % ORDER_WINDOW.
     done: [u64; (ORDER_WINDOW / 64) as usize],
-    /// An ioctl was refused since the turn last moved: its publisher waits for the next move.
+    /// A scheduler publisher was refused since the turn last moved.
     refused: bool,
+    /// A submitter hit the full window since the turn last moved.
+    submitter_waiting: bool,
 }
 impl Order {
     pub(super) const fn new() -> Self {
@@ -118,17 +148,28 @@ impl Order {
             turn: 0,
             done: [0; (ORDER_WINDOW / 64) as usize],
             refused: false,
+            submitter_waiting: false,
         }
     }
     /// The ordinal of a new ioctl, in submission order. None while [`ORDER_WINDOW`] ioctls of
-    /// the context are past the oldest one still waiting for its node.
+    /// the context are past the oldest one still waiting for its node; remembers the refusal
+    /// so the next turn advance wakes blocked submitters.
     pub(super) fn assign(&mut self) -> Option<u64> {
         if self.next - self.turn >= ORDER_WINDOW {
+            self.submitter_waiting = true;
             return None;
         }
         let ordinal = self.next;
         self.next += 1;
         Some(ordinal)
+    }
+    /// The ordinal of an extra work-state split within a multi-command ioctl. None once
+    /// [`ORDER_SPLIT_LIMIT`] ordinals are ahead of the turn so new ioctls keep full headroom.
+    pub(super) fn assign_split(&mut self) -> Option<u64> {
+        if self.next - self.turn >= ORDER_SPLIT_LIMIT {
+            return None;
+        }
+        self.assign()
     }
     /// Whether the ioctl `ordinal` may take its node now: only at its turn. A refusal is
     /// remembered until the turn next moves, so that move wakes the refused publisher.
@@ -137,28 +178,30 @@ impl Order {
         self.refused |= !admits;
         admits
     }
-    /// The ioctl `ordinal` took its node at its turn. Returns whether a refused ioctl may now be
-    /// admitted.
-    pub(super) fn admit(&mut self, ordinal: u64) -> bool {
+    /// The ioctl `ordinal` took its node at its turn. Returns which waiters may now retry.
+    pub(super) fn admit(&mut self, ordinal: u64) -> OrderWake {
         self.finish(ordinal)
     }
     /// The ioctl `ordinal` left without taking a node (it failed or was cancelled first).
-    /// Returns whether a refused ioctl may now be admitted.
-    pub(super) fn leave(&mut self, ordinal: u64) -> bool {
+    /// Returns which waiters may now retry.
+    pub(super) fn leave(&mut self, ordinal: u64) -> OrderWake {
         self.finish(ordinal)
     }
-    fn finish(&mut self, ordinal: u64) -> bool {
+    fn finish(&mut self, ordinal: u64) -> OrderWake {
         if ordinal < self.turn {
-            return false;
+            return OrderWake::default();
         }
         if ordinal == self.turn {
             self.pass();
-            return core::mem::take(&mut self.refused);
+            return OrderWake {
+                publishers: core::mem::take(&mut self.refused),
+                submitters: core::mem::take(&mut self.submitter_waiting),
+            };
         }
         // assign() keeps every ordinal within the window past the turn.
         let bit = ordinal % ORDER_WINDOW;
         self.done[(bit / 64) as usize] |= 1 << (bit % 64);
-        false
+        OrderWake::default()
     }
     /// Moves the turn past the current ordinal and every following one already done.
     fn pass(&mut self) {
@@ -266,6 +309,9 @@ impl WorkStates {
     }
 
     pub(super) fn used(&self) -> usize {
+        if let Some(claims) = &self.claims {
+            return claims.load(Ordering::Acquire).count_ones() as usize;
+        }
         self.live.iter().filter(|word| word.load(Ordering::Acquire) != FREE).count()
     }
 }
@@ -324,13 +370,13 @@ mod tests {
         }
         assert!(order.admits(ordinals[0]));
         // Its admission moves the turn and wakes the refused.
-        assert!(order.admit(ordinals[0]));
+        assert_eq!(order.admit(ordinals[0]), OrderWake { publishers: true, submitters: false });
         assert!(order.admits(ordinals[1]));
         // Nobody was refused since, so the next admission wakes nobody.
-        assert!(!order.admit(ordinals[1]));
+        assert_eq!(order.admit(ordinals[1]), OrderWake::default());
         assert!(!order.admits(ordinals[3]));
         assert!(order.admits(ordinals[2]));
-        assert!(order.admit(ordinals[2]));
+        assert_eq!(order.admit(ordinals[2]), OrderWake { publishers: true, submitters: false });
         assert!(order.admits(ordinals[3]));
     }
 
@@ -344,14 +390,14 @@ mod tests {
             order.assign().unwrap(),
         );
         // b and c fail before their turn; while a waits, d waits too.
-        assert!(!order.leave(b));
-        assert!(!order.leave(c));
+        assert_eq!(order.leave(b), OrderWake::default());
+        assert_eq!(order.leave(c), OrderWake::default());
         assert!(!order.admits(d));
         // Once a takes its node, the turn passes b and c as well, and the refused one may retry.
-        assert!(order.admit(a));
+        assert_eq!(order.admit(a), OrderWake { publishers: true, submitters: false });
         assert!(order.admits(d));
         // An ordinal already passed leaves without effect.
-        assert!(!order.leave(a));
+        assert_eq!(order.leave(a), OrderWake::default());
     }
 
     #[test]
@@ -364,10 +410,24 @@ mod tests {
         }
         assert!(order.assign().is_none());
         // An ioctl leaving far ahead is remembered within the window.
-        assert!(!order.leave(last));
+        assert_eq!(order.leave(last), OrderWake::default());
         assert!(order.admits(first));
-        assert!(!order.admit(first));
+        // Only the refused submitter waiting on the full window is woken once the turn advances.
+        assert_eq!(order.admit(first), OrderWake { publishers: false, submitters: true });
         assert!(order.assign().is_some());
+    }
+
+    #[test]
+    fn split_ordinals_reserve_half_the_window_for_new_ioctls() {
+        let mut order = Order::new();
+        for _ in 0..ORDER_SPLIT_LIMIT {
+            assert!(order.assign_split().is_some());
+        }
+        assert!(order.assign_split().is_none());
+        for _ in ORDER_SPLIT_LIMIT..ORDER_WINDOW {
+            assert!(order.assign().is_some());
+        }
+        assert!(order.assign().is_none());
     }
 
     #[test]
@@ -376,7 +436,7 @@ mod tests {
         for _ in 0..24 {
             let ordinal = order.assign().unwrap();
             assert!(order.admits(ordinal));
-            assert!(!order.admit(ordinal));
+            assert_eq!(order.admit(ordinal), OrderWake::default());
         }
     }
 
