@@ -811,7 +811,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put64(cmd, l->f64_2c0, AVE_F64_NEG | ave_f64(1, 1));
 	ave_start_put64(cmd, l->f64_2c8, AVE_F64_NEG | ave_f64(1, 1));
 	if (cq && fw->kind == AVE_LAYOUT_6070) {
-		min_qp = 0;
+		min_qp = depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
 		max_qp = 51;
 	}
 	ave_start_put32(cmd, l->min_qp, min_qp);
@@ -973,9 +973,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
 	if (fw->kind == AVE_LAYOUT_6070) {
-		cmd[l->hevc_compat_a + 1] = 1;
+		cmd[l->hevc_compat_a + 1] = depth == 8;
 		cmd[l->hevc_compat_a + 2] = 1;
-		cmd[l->hevc_compat_b + 1] = 1;
+		cmd[l->hevc_compat_b + 1] = depth == 8;
 		cmd[l->hevc_compat_b + 2] = 1;
 		cmd[l->hevc_8bit_a] = 1;
 		cmd[l->hevc_8bit_a + 2] = 1;
@@ -1180,9 +1180,9 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 			}
 		}
 		ave_put32(cmd, l->pic_size, 0xf68);
-		if (p->bit_depth == 8) {
+		if (!p->bit_depth || p->bit_depth == 8 || p->bit_depth == 10) {
 			recon = ave_6070_recon_layout(p->width, p->height,
-						      p->bit_depth);
+						      p->bit_depth ?: 8);
 			ave_write_recon_selection(cmd, &l->current_recon,
 						  &sess->ref_a[pic.current_ref], &recon);
 			ave_put64(cmd, l->current_colocated,
