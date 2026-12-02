@@ -97,6 +97,13 @@ static struct centauri_t6050_rewake *centauri_t6050_owner_get(struct pci_dev *fn
 	INIT_DELAYED_WORK(&rw->fault_work, centauri_t6050_fault_worker);
 	rw->bridge = pci_dev_get(fn->bus->self);
 	rw->slot = PCI_SLOT(fn->devfn);
+	/*
+	 * A new owner (first probe, or a module reload in the middle of a
+	 * wake) cannot know whether this wake's host warm reset was already
+	 * used: take it as used, so the next recovery cycles the port. The
+	 * suspend-prepare notifier clears it for the first sleep it sees.
+	 */
+	rw->host_reset_used = true;
 	list_add_tail(&rw->node, &cen_recovery_owners);
 	kref_get(&rw->ref);
 	return rw;
