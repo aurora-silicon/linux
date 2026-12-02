@@ -539,7 +539,8 @@ def scan_apfs_input(path):
 
         nx_omap = struct.unpack_from("<Q", sb, 160)[0]
         fs_oids = [oid for oid in struct.unpack_from("<100Q", sb, 184) if oid]
-        candidates = {}
+        found = set()
+        unread = size
         budget = [APFS_MAX_NODES]
         for fs_oid in fs_oids:
             try:
@@ -581,13 +582,17 @@ def scan_apfs_input(path):
                 head = os.pread(fd, 64, first_phys * bs)
                 if len(head) < 16 or head[0] != 0x30 or (b"comb" not in head and b"IMG4" not in head):
                     continue
+                # Files may share blocks: bound what they add up to.
+                unread -= expected
+                if unread < 0:
+                    raise ValueError("APFS files exceed their container")
                 chunks = [os.pread(fd, length, phys * bs) for _logical, length, phys in exts]
                 if sum(len(c) for c in chunks) != expected:
                     continue
                 data = b"".join(chunks)
                 for start, end in find_calibrations(data):
-                    candidates.setdefault(first_phys * bs + start, bytes(data[start:end]))
-        return sorted(candidates.items())
+                    found.add((first_phys * bs + start, bytes(data[start:end])))
+        return sorted(found)
     except (OSError, ValueError, struct.error):
         return []
     finally:
