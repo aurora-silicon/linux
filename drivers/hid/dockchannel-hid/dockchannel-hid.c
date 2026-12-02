@@ -1206,7 +1206,13 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	}
 
 	snprintf(hid->name, sizeof(hid->name), "Apple MTP %s", iface->name);
-	snprintf(hid->phys, sizeof(hid->phys), "%s.%d (%s)",
+	/*
+	 * Use '-' rather than '.' before the interface index: libinput's
+	 * libinput-device-group strips from the last '.' when no '-' follows
+	 * it, which collapsed non-hyphenated interfaces like 'keyboard' and
+	 * 'kiwi' into one device group while leaving 'multi-touch' separate.
+	 */
+	snprintf(hid->phys, sizeof(hid->phys), "%s-%d (%s)",
 		 dev_name(dchid->dev), iface->index, iface->name);
 	strscpy(hid->uniq, dchid->serial, sizeof(hid->uniq));
 
