@@ -227,6 +227,7 @@
 
 
 #include "t8112-j473-peripherals.dtsi"
+#include "t8112-ane-fw27.dtsi"
 
 /*
  * The 27.2 GPU firmware keeps running through suspend-to-idle. Gating the GFX
