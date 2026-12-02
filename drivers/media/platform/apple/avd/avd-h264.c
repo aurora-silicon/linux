@@ -709,7 +709,7 @@ static int avd_h264_alloc_bufs(struct avd_ctx *ctx, struct avd_bank *bank)
 			    10 :
 			    8;
 
-	ret = avd_buf_alloc(dev, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(dev, &bank->bufs.inst, ctx->fifo_size);
 	if (ret) {
 		return ret;
 	}

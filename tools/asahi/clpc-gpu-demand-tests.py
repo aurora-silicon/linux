@@ -356,6 +356,7 @@ def main():
         'static bool apple_clpc_gpu_input_demand(',
         'static bool apple_clpc_ane_input_demand(',
         'static void apple_clpc_ane_cluster(',
+        'static bool apple_clpc_power_limited(',
         'static void apple_clpc_sample('])
     code = r'''
 #include <assert.h>
@@ -443,6 +444,7 @@ struct apple_clpc {
  bool low_power;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
+ void *smc_np;
  atomic_t idle_armed;
 };
 static unsigned long jiffies;
@@ -1028,7 +1030,10 @@ static void check_low_power(void) {
  c.low_power_khz=2808000;
  jiffies=3004; apple_clpc_sample(&c); assert(published==0 && queued_idle);
  c.low_power_mw=15000;
- jiffies=3008; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
+ // A target without an SMC to read keeps the static ceiling: no polling.
+ jiffies=3008; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ static int smc_np; c.smc_np=&smc_np;
+ jiffies=3010; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
  c.low_power=false;
  jiffies=3012; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }

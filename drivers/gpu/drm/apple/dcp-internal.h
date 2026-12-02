@@ -715,6 +715,10 @@ struct apple_dcp {
 	struct dcp_iboot *iboot;
 	/* Bumped by every iomfb poweron; see afk_compact_slot(). */
 	u32 afk_power_gen;
+	/* Serializes session-wide AFK TX fence, early-RX overflow, and TX commit. */
+	spinlock_t afk_tx_lock;
+	bool afk_tx_closed;
+	bool afk_rx_failed;
 	/*
 	 * AFK endpoints the bootloader left running, bit N for endpoint
 	 * 0x20 + N, from its hand-off: afk_start() stops each before its
@@ -1013,6 +1017,12 @@ struct apple_dcp {
 	bool output_hdr;
 	bool output_edr;
 	bool edr_sent;
+	/*
+	 * Firmware 27.2 acked colour manager mode 0 after this PQ mode set on
+	 * an unpaired external display (dcp_v27_set_cm_mode()); every mode
+	 * set, power off and sleep clears it.
+	 */
+	bool pq_cm_mode0;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after

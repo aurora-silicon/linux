@@ -1523,8 +1523,12 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	/*
 	 * A function that lost its power came back from PERST#, with its port's settle
 	 * time behind it: the FLR, and the wait for the chip after it, add nothing.
+	 * If the chip kept its firmware across sleep (bootstage != 0), still run FLR
+	 * so bcm4377_boot() starts cleanly from bootstage 0.
 	 */
-	if (!bcm4377->power_lost) {
+	if (!bcm4377->power_lost ||
+	    ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		     BCM4377_BAR2_BOOTSTAGE) != 0) {
 		WRITE_ONCE(bcm4377->own_reset, true);
 		ret = pci_reset_function(bcm4377->pdev);
 		WRITE_ONCE(bcm4377->own_reset, false);
