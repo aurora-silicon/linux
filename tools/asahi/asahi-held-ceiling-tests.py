@@ -11,10 +11,12 @@ wired, which KUnit cannot reach without a GPU:
   leaves it before its shrinkers are freed (mmu/residency.rs); evict_idle
   dereferences listed owners, so leaving it late would be a use after free;
 - Ledger::populate fails only with populate's own error: the ceiling starts
-  eviction and refuses nothing (memacct.rs).
+  eviction and refuses nothing (memacct.rs);
+- asahi.mem_limit_pct sets only the threshold, never a refusing device limit
+  (memacct.rs, configured).
 
---mutation skip-populate / no-unregister / late-unregister / refuse inject
-each fault and must be caught.
+--mutation skip-populate / no-unregister / late-unregister / refuse /
+mem-pct-refuses inject each fault and must be caught.
 """
 import argparse
 import sys
@@ -47,6 +49,9 @@ def sources(mutation):
         r = r.replace('                unsafe { kernel::bindings::shrinker_free(raw) };\n            }\n        }\n',
                       '                unsafe { kernel::bindings::shrinker_free(raw) };\n            }\n        }\n' + line, 1)
         files['mmu/residency.rs'] = r
+    elif mutation == 'mem-pct-refuses':
+        files['memacct.rs'] = files['memacct.rs'].replace(
+            'limits_for(total_ram, 0, client_pct)', 'limits_for(total_ram, mem_pct, client_pct)', 1)
     elif mutation == 'refuse':
         files['memacct.rs'] = files['memacct.rs'].replace(
             'evict(held - limit);', 'evict(held - limit);\n            return Err(ENOMEM);', 1)
@@ -68,10 +73,10 @@ def check(files):
     leave = drop.find('IDLE_VMS.lock().retain(|owner| *owner != this);')
     if leave < 0 or leave > drop.find('shrinker_free'):
         failures.append('FAIL line 3: a shrinker owner leaves the eviction list late or never')
-    config = item(files['memacct.rs'], 'pub(crate) fn configure(')
-    if ('let device_pct = module_parameters::mem_limit_pct.value();' not in config
-            or 'limits_for(total, device_pct,' not in config):
-        failures.append('FAIL: configured device cap is lost before admission')
+    configured = item(files['memacct.rs'], 'fn configured(')
+    if ('limits_for(total_ram, 0, client_pct)' not in configured
+            or 'held_ceiling(total_ram, mem_pct)' not in configured):
+        failures.append('FAIL line 5: asahi.mem_limit_pct refuses instead of only moving the threshold')
     if 'IDLE_VMS.try_lock()' not in item(res, 'pub(crate) fn evict_idle('):
         failures.append('FAIL: bind waits behind another reclaim walk')
     populate = item(files['memacct.rs'], 'pub(crate) fn populate<T>(')
@@ -83,7 +88,8 @@ def check(files):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['skip-populate', 'no-unregister', 'late-unregister', 'refuse'])
+    parser.add_argument('--mutation', choices=['skip-populate', 'no-unregister', 'late-unregister', 'refuse',
+                                               'mem-pct-refuses'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

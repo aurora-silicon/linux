@@ -190,15 +190,15 @@ impl Ledger {
     /// Sets the limits and the ceiling on held memory from the module parameters and the amount
     /// of RAM.
     pub(crate) fn configure(&self) {
-        let total = total_ram_bytes();
-        let device_pct = module_parameters::mem_limit_pct.value();
-        let limits = limits_for(total, device_pct, module_parameters::client_mem_limit_pct.value());
+        let (limits, held) = configured(
+            total_ram_bytes(),
+            module_parameters::mem_limit_pct.value(),
+            module_parameters::client_mem_limit_pct.value(),
+        );
         self.set_limits(limits);
-        let held = held_ceiling(total, device_pct);
         self.held_limit.store(held, Ordering::Relaxed);
         pr_info!(
-            "GPU memory: device limit {} MiB, per-client limit {} MiB, idle reclaim above {} MiB held (0 = disabled)\n",
-            limits.device >> 20,
+            "GPU memory: per-client limit {} MiB (0 = none), idle reclaim above {} MiB held (0 = disabled)\n",
             limits.client >> 20,
             held >> 20
         );
@@ -415,6 +415,15 @@ pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
         0 => total_ram / 2,
         pct => pct_of(total_ram, pct),
     }
+}
+
+/// The limits and the held-memory threshold the module parameters set for `total_ram` bytes of
+/// RAM. `asahi.mem_limit_pct` (`mem_pct`) sets only where idle reclaim and eviction start: it
+/// never refuses an allocation. `asahi.client_mem_limit_pct` (`client_pct`) is the opt-in
+/// per-client limit, which does. A device limit that refuses comes only from the
+/// `gpu_mem_limit_pct` sysfs file.
+fn configured(total_ram: u64, mem_pct: u32, client_pct: u32) -> (Limits, u64) {
+    (limits_for(total_ram, 0, client_pct), held_ceiling(total_ram, mem_pct))
 }
 
 /// Bytes of a user object reserved against the limits.
@@ -684,6 +693,30 @@ mod tests {
         assert_eq!(ADMIT.user_committed.load(Ordering::Relaxed), 0);
         Ok(())
     }
+
+    #[test]
+    fn mem_limit_pct_moves_the_threshold_and_never_refuses() {
+        // An explicit percentage moves where reclaim starts and sets no refusing limit.
+        let (limits, held) = configured(48 * GIB, 25, 0);
+        assert_eq!(held, 12 * GIB);
+        assert_eq!(limits, Limits { device: 0, client: 0 });
+        // Admission past the threshold is never refused for it.
+        CONFIGURED.set_limits(limits);
+        CONFIGURED.held_limit.store(held, Ordering::Relaxed);
+        let a = Client::new().unwrap();
+        let big = CONFIGURED.admit(&a, 16 * GIB).unwrap();
+        let mut asked = 0;
+        CONFIGURED.populate(16 * GIB, |over| asked = over, || Ok(())).unwrap();
+        assert_eq!(asked, 4 * GIB);
+        assert_eq!(CONFIGURED.refused.load(Ordering::Relaxed), 0);
+        drop(big);
+        // The per-client limit stays the one that refuses, and is opt-in.
+        let (limits, held) = configured(48 * GIB, 0, 50);
+        assert_eq!(limits, Limits { device: 0, client: 24 * GIB });
+        assert_eq!(held, 24 * GIB);
+    }
+
+    static CONFIGURED: Ledger = Ledger::new();
 
     #[test]
     fn the_held_ceiling_is_half_of_ram_by_default() {
