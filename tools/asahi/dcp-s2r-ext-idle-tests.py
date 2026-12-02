@@ -607,11 +607,14 @@ def main() -> int:
         c_path = Path(directory) / "s2r_ext_idle.c"
         bin_path = Path(directory) / "s2r_ext_idle"
         c_path.write_text(HARNESS % extracted)
-        subprocess.run(
-            ["cc", "-Wall", "-Wextra", "-Werror", "-O2", str(c_path), "-o", str(bin_path)],
-            check=True,
-        )
-        subprocess.run([str(bin_path)], check=True)
+        cc_cmd = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
+        if args.mutation:
+            cc_cmd.append("-Wno-unused-function")
+        cc_cmd.extend([str(c_path), "-o", str(bin_path)])
+        subprocess.run(cc_cmd, check=True)
+        run = subprocess.run([str(bin_path)])
+        if run.returncode != 0:
+            return run.returncode if run.returncode > 0 else 1
 
     print(
         "PASS dcp_s2r_ext_idle: pre-A500/pre-idle quiesce ordered; single idle retry; "
