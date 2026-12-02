@@ -9145,9 +9145,6 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, dcp);
-	ret = dcp_s2r_pm_register(dcp);
-	if (ret)
-		return ret;
 
 	if (iomfb_is_m4(dcp)) {
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
@@ -9395,6 +9392,10 @@ fixed_done:
 			return ret;
 		routes_failed = true;
 	}
+
+	ret = dcp_s2r_pm_register(dcp);
+	if (ret)
+		return ret;
 
 	/*
 	 * The manual T6030 external path is not part of the panel's DRM
@@ -10262,8 +10263,28 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 		complete(&dcp->s2r_dart_done);
 }
 
+/*
+ * A primary DCP driving an external output (fixed DP/HDMI PHY, Type-C display
+ * routes, or an explicit HDMI/DP/USB connector type) has no internal panel:
+ * dcp_poweroff() already turns the display pipe off on DPMS off and DRM
+ * suspend, so deep sleep must not send an internal-panel set_power_state(0)/D572
+ * quiesce or wake it with dcp_s2r_display_on(). Route it through the external
+ * S2R path instead so its link is withdrawn before sleep and reconnected after
+ * wake.
+ */
+static bool dcp_s2r_primary_external(const struct apple_dcp *dcp)
+{
+	return dcp->hw.s2r &&
+	       (dcp_has_external_output(dcp) ||
+		dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA ||
+		dcp->fixed_connector_type == DRM_MODE_CONNECTOR_DisplayPort ||
+		dcp->fixed_connector_type == DRM_MODE_CONNECTOR_USB);
+}
+
 static bool dcp_s2r_capable(struct apple_dcp *dcp)
 {
+	if (dcp_s2r_primary_external(dcp))
+		return false;
 	/*
 	 * Firmware 27.2 and 27.3 run as V_27_0 with their own tables. 27.2's has the AP link's
 	 * release (A550); a table without a tag for it can't stop: an empty tag panics the
@@ -10497,7 +10518,10 @@ static int dcp_s2r_stop_firmware(struct apple_dcp *dcp)
  */
 static bool dcp_s2r_ext_capable(struct apple_dcp *dcp)
 {
-	if (!dcp->hw.s2r_ext || !of_property_present(dcp->dev->of_node, "apple,display-power"))
+	bool ext_hw = dcp->hw.s2r_ext ||
+		      (dcp_s2r_primary_external(dcp) && dcp->hw.s2r_no_secure_port);
+
+	if (!ext_hw || !of_property_present(dcp->dev->of_node, "apple,display-power"))
 		return false;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		/*

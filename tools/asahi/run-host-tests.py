@@ -281,6 +281,11 @@ ASAHI_TESTS = {
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
                                      'no-restore-crtc-off', 'skip-retained', 'skip-split'), []),
+    # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
+    'dcp-s2r-primary-ext-tests.py': [([], PASS)]
+        + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
+                                     'ignore-hdmia', 'ignore-secure-port',
+                                     'early-pm-register'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
