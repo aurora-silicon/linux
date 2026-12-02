@@ -305,6 +305,29 @@ static void ane_cold_sleep_test(struct kunit *test)
 	/* The device callback backstop: refuse with running firmware only. */
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_backstop(true), -EBUSY);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_backstop(false), 0);
+
+	/* Cold-cycling maps hibernation and restore to suspend/post-suspend; warm sleep does not. */
+	{
+		struct ane_fw_cold_soc cold_soc = ane_cold_t8140;
+		struct ane_fw_cold_soc warm_soc = ane_cold_t8140;
+		struct ane_fw_backend b = { .soc = &cold_soc };
+
+		cold_soc.sleep_warm = false;
+		warm_soc.sleep_warm = true;
+		KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(&b, PM_HIBERNATION_PREPARE),
+				PM_SUSPEND_PREPARE);
+		KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(&b, PM_RESTORE_PREPARE),
+				PM_SUSPEND_PREPARE);
+		KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(&b, PM_POST_HIBERNATION),
+				PM_POST_SUSPEND);
+		KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(&b, PM_POST_RESTORE),
+				PM_POST_SUSPEND);
+		b.soc = &warm_soc;
+		KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(&b, PM_HIBERNATION_PREPARE),
+				PM_HIBERNATION_PREPARE);
+		KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(&b, PM_RESTORE_PREPARE),
+				PM_RESTORE_PREPARE);
+	}
 }
 
 /*

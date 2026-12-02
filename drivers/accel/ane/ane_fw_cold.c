@@ -1868,6 +1868,30 @@ static void ane_fw_sleep_unblock(struct ane_fw_backend *b)
 	wake_up_all(&b->session.wake);
 }
 
+/*
+ * The cold cycle powers the engine off and boots the firmware again from the
+ * preload, so nothing of the old firmware has to survive the transition. That
+ * holds for an image as well: hibernation and restore take the suspend path.
+ * A warm sleep keeps firmware state across it that an image cannot carry, so
+ * there they stay refused.
+ */
+static unsigned long ane_fw_cold_sleep_event(const struct ane_fw_backend *b,
+					     unsigned long event)
+{
+	if (ane_fw_sleep_warm(b))
+		return event;
+	switch (event) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		return PM_SUSPEND_PREPARE;
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		return PM_POST_SUSPEND;
+	default:
+		return event;
+	}
+}
+
 static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
 {
 	struct ane_fw_backend *b = container_of(nb, struct ane_fw_backend, pm_notifier);
@@ -1880,6 +1904,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	event = ane_fw_cold_sleep_event(b, event);
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
 		WRITE_ONCE(b->in_sleep, false);
@@ -1924,7 +1949,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 		dev_warn_once(&b->pdev->dev, ANE_FW_SLEEP_REFUSED);
 		return NOTIFY_BAD;
 	}
-	/* Hibernation and restore stay refused. */
+	/* With a warm sleep, hibernation and restore stay refused. */
 	if (ane_fw_sleep_refused_cycle(event, retained, true)) {
 		if (event == PM_SUSPEND_PREPARE)
 			ane_fw_sleep_unblock(b);
