@@ -206,6 +206,23 @@
 };
 
 &{/soc} {
+	cpu_energy: power-monitor@210059000 {
+		compatible = "apple,t8142-acc-energy", "apple,acc-energy";
+		reg = <0x2 0x10059000 0x0 0x10>,
+		      <0x2 0x10159000 0x0 0x10>,
+		      <0x2 0x10259000 0x0 0x10>,
+		      <0x2 0x10359000 0x0 0x10>,
+		      <0x2 0x10459000 0x0 0x10>,
+		      <0x2 0x10559000 0x0 0x10>,
+		      <0x2 0x10e48000 0x0 0x10>,
+		      <0x2 0x11059000 0x0 0x10>,
+		      <0x2 0x11159000 0x0 0x10>,
+		      <0x2 0x11259000 0x0 0x10>,
+		      <0x2 0x11359000 0x0 0x10>,
+		      <0x2 0x11e48000 0x0 0x10>;
+		apple,picojoules-per-tick = <25>;
+	};
+
 	cpufreq_e: performance-controller@210e20000 {
 		compatible = "apple,t8142-cluster-cpufreq";
 		reg = <0x2 0x10e20000 0 0x1000>;
@@ -253,6 +270,8 @@
 			apple,smc = <&smc>;
 			apple,power-key-id = "PPSM";
 			apple,low-power-gpu-cap;
+			apple,low-power-capacity-ceiling;
+			apple,energy-monitor = <&cpu_energy>;
 			/*
 			 * T8142 GPU busy-share memory-state ladder (shared by
 			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric
