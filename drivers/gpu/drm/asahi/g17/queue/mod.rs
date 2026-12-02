@@ -904,7 +904,7 @@ impl<'a> EnqueueOrdering<'a> {
                     if let Some(publication) = entry.pending_publication() {
                         predecessors.push(publication, GFP_KERNEL)?;
                         collect_timestamp_waits(entry, &mut inherited_timestamp_waits)?;
-                    } else if status < 0 {
+                    } else if status < 0 || entry.status() < 0 {
                         // Failed after `prune_frontier()` without an active
                         // publication: keep its already-signalled error fence.
                         push_unique_fence(&mut host, entry.completed())?;
@@ -1419,6 +1419,43 @@ mod tests {
         assert!(plan_c.predecessors.is_empty());
         assert_eq!(plan_c.host_waits.len(), 1);
         assert_eq!(plan_c.host_waits[0].raw(), rend_b_completed);
+
+        // Same sequence with ECANCELED and without an intervening `is_pending()`
+        // probe between Render A succeeding and Render B failing.
+        let (rend_a2, pub_a2) = test_entry(&contexts, &status, Some(true));
+        let pub_a2 = pub_a2.unwrap();
+        PreparedPublication::new(pub_a2.clone(), core::iter::empty())
+            .unwrap()
+            .activate();
+        let (rend_b2, pub_b2) = test_entry(&contexts, &status, Some(false));
+        let pub_b2 = pub_b2.unwrap();
+        let rend_b2_completed = rend_b2.completed.raw();
+        PreparedPublication::new(pub_b2.clone(), core::iter::once(&pub_a2))
+            .unwrap()
+            .activate();
+
+        pub_a2.finish(Ok([1, 2, 0, 0]));
+        pub_b2.finish(Err(ECANCELED));
+        assert!(rend_b2.status() < 0);
+        assert_eq!(rend_a2.status(), 1);
+
+        let render_frontier2 = frontier([(1, rend_b2)]);
+        let plan_c2 = EnqueueOrdering::build(
+            &render_frontier2,
+            &none,
+            Order {
+                sequence: 2,
+                wait_through: [Some(1), None],
+                tiling_wait_through: [None, None],
+            },
+            Engine::Render,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(plan_c2.predecessors.is_empty());
+        assert_eq!(plan_c2.host_waits.len(), 1);
+        assert_eq!(plan_c2.host_waits[0].raw(), rend_b2_completed);
     }
 
     #[test]
