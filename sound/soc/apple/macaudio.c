@@ -304,6 +304,12 @@ struct macaudio_snd_data {
 	/* The lease ran out: the owner's next write is refused with -ETIMEDOUT */
 	bool spk_lapsed;
 	/*
+	 * Another file wrote the speaker route since the last grant decision,
+	 * so the next grant is refused (macaudio_route_check()). Under the
+	 * card's controls_rwsem, which every control write holds.
+	 */
+	bool spk_route_moved;
+	/*
 	 * Between PM_SUSPEND_PREPARE and PM_POST_SUSPEND: no grant. Set
 	 * without spk_mutex (macaudio_pm_notify()), cleared under it.
 	 */
@@ -404,6 +410,8 @@ struct macaudio_snd_data {
 	 */
 	struct macaudio_pm_volume *pm_volumes;
 	unsigned int pm_nr_volumes;
+	/* The system-sleep lock clipped the volumes and its unlock has not come */
+	bool pm_lock_taken;
 	/* Allocated with them, so that setting them again cannot fail */
 	struct snd_ctl_elem_value *pm_uval;
 
@@ -704,6 +712,7 @@ static void macaudio_pm_volumes_drop(struct macaudio_snd_data *ma)
 	ma->pm_volumes = NULL;
 	ma->pm_nr_volumes = 0;
 	ma->pm_uval = NULL;
+	ma->pm_lock_taken = false;
 }
 
 /*
@@ -762,6 +771,7 @@ static void macaudio_pm_volumes_save(struct macaudio_snd_data *ma)
 	ma->pm_volumes = vols;
 	ma->pm_nr_volumes = i;
 	ma->pm_uval = uval;
+	dev_dbg(ma->card.dev, "Kept %u speaker volumes for the system sleep\n", i);
 	return;
 out:
 	kfree(uval);
@@ -781,7 +791,7 @@ static void macaudio_pm_volumes_restore(struct macaudio_snd_data *ma)
 	int ret;
 
 	if (!ma->pm_volumes)
-		return;
+		goto out;
 
 	for (i = 0; i < ma->pm_nr_volumes; i++) {
 		struct snd_kcontrol *kctl = ma->pm_volumes[i].kctl;
@@ -798,6 +808,9 @@ static void macaudio_pm_volumes_restore(struct macaudio_snd_data *ma)
 			snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
 				       &kctl->id);
 	}
+	dev_dbg(ma->card.dev, "Set %u speaker volumes again after the system sleep\n",
+		ma->pm_nr_volumes);
+out:
 	macaudio_pm_volumes_drop(ma);
 }
 
@@ -805,6 +818,7 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 {
 	unsigned int i, j;
 	bool unlock = true;
+	bool quiesced;
 	struct snd_kcontrol *kctl;
 	const char *reason;
 
@@ -822,6 +836,13 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 	/* No protection daemon can hold these speakers: nothing to unlock */
 	if (macaudio_spk_lease_only(ma->cfg))
 		return;
+
+	/*
+	 * macaudio_pm_notify() writes pm_quiesced without volume_lock_mutex:
+	 * read it once, so the lock reason, the lost-lease flag and the kept
+	 * volumes below all see the same value.
+	 */
+	quiesced = READ_ONCE(ma->pm_quiesced);
 
 	/* Only after an explicit selection of the volume lock */
 	if (!ma->spk_legacy_selected) {
@@ -848,7 +869,7 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 	 * Lock the volumes before the freeze instead of when the frozen daemon's
 	 * lease runs out.
 	 */
-	if (ma->pm_quiesced) {
+	if (quiesced) {
 		reason = "System suspend";
 		unlock = false;
 	}
@@ -871,11 +892,33 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 		} else  {
 			dev_info(ma->card.dev, "Speaker volumes locked: %s\n", reason);
 			/* The system-sleep lock is the kernel's own, not a lease the daemon lost */
-			if (!ma->pm_quiesced)
+			if (!quiesced)
 				ma->speaker_volume_was_locked = true;
 		}
 
+		/*
+		 * The system-sleep lock keeps the volumes wherever it is taken.
+		 * With a speaker stream running at suspend-prepare, the stop
+		 * that macaudio_spk_close_gate() queues reaches here through
+		 * lock_update_work before macaudio_vlimit_pm() does; keeping
+		 * them only there left nothing to set again at the unlock, and
+		 * the volumes stayed at the lock's ceiling for the whole boot.
+		 */
+		if (!unlock && quiesced) {
+			macaudio_pm_volumes_save(ma);
+			ma->pm_lock_taken = true;
+		}
 		macaudio_vlimit_unlock(ma, unlock);
+		if (unlock && ma->pm_lock_taken && !ma->pm_volumes) {
+			/*
+			 * Nothing kept: the daemon does not set volumes it
+			 * believes unchanged, so tell it the lock was lost; it
+			 * sets them again from its model.
+			 */
+			dev_warn(ma->card.dev,
+				 "No speaker volumes kept for the system sleep: the daemon sets them again\n");
+			ma->speaker_volume_was_locked = true;
+		}
 		if (unlock)
 			macaudio_pm_volumes_restore(ma);
 		if (!unlock && ma->cfg->amp == AMP_MAX98360A) {
@@ -911,7 +954,6 @@ static void macaudio_vlimit_pm(struct macaudio_snd_data *ma, bool quiesce)
 	if (quiesce) {
 		cancel_delayed_work(&ma->lock_timeout_work);
 		ma->speaker_lock_remain = 0;
-		macaudio_pm_volumes_save(ma);
 	}
 	macaudio_vlimit_update(ma);
 	mutex_unlock(&ma->volume_lock_mutex);
@@ -976,6 +1018,11 @@ static void macaudio_vlimit_timeout_work(struct work_struct *wrk)
 						    struct macaudio_snd_data, lock_timeout_work);
 	ktime_t now, left;
 
+	/*
+	 * An expiry with pm_quiesced set keeps the volumes, which walks the
+	 * card's controls: hold them as macaudio_vlimit_update_work() does.
+	 */
+	down_read(&ma->card.snd_card->controls_rwsem);
 	mutex_lock(&ma->volume_lock_mutex);
 
 	/*
@@ -1000,6 +1047,7 @@ static void macaudio_vlimit_timeout_work(struct work_struct *wrk)
 
 out:
 	mutex_unlock(&ma->volume_lock_mutex);
+	up_read(&ma->card.snd_card->controls_rwsem);
 }
 
 static void macaudio_vlimit_update_work(struct work_struct *wrk)
@@ -1071,6 +1119,16 @@ static void macaudio_sw_gain_stop_work(struct work_struct *work)
  * again; so does an owner that was frozen across a system sleep. Reads
  * return 1 while protection is granted, 0 otherwise, and every change is
  * notified.
+ *
+ * The owner grants for the front-end its engine drives, which it reads on
+ * "Speaker Playback Mux". Under a grant the mux cannot be written. Before
+ * one, any file may write it (the seat's UCM sets it), and a write by
+ * another file between the owner's read and its grant would put another
+ * front-end on the speakers under that grant. Such a write still goes
+ * through, but the next grant is refused with -EBUSY and grants nothing:
+ * the owner reads the route again before it grants again. The kernel cannot
+ * tell when the owner read it, so every such write since the last grant
+ * decision counts.
  *
  * On machines that open the tweeters' playback high-pass while granted, a
  * grant opens it only for an owner that has declared, on the boolean
@@ -2056,6 +2114,13 @@ static int macaudio_spk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	}
 
 	if (!ma->spk_active) {
+		/* Another file re-routed since the owner could have read the route */
+		if (ma->spk_route_moved) {
+			ma->spk_route_moved = false;
+			dev_dbg(ma->card.dev, "Speaker protection not granted: re-routed since the last decision\n");
+			ret = -EBUSY;
+			goto out;
+		}
 		ret = macaudio_spk_grant(ma, ms);
 		goto out;
 	}
@@ -2240,19 +2305,25 @@ static int macaudio_sense_write_check(struct snd_kcontrol *kctl, struct snd_ctl_
  * The speaker route may not change under a grant: the owner admitted the
  * front-end its engine drives, and another one routed to the speakers would
  * reach the amps without protection until the owner noticed. Re-route only
- * while protection is withdrawn.
+ * while protection is withdrawn. A re-route then by any file but the owner's
+ * refuses the next grant (macaudio_spk_put()): the owner may have read the
+ * route before it.
  */
-static int macaudio_route_check(struct macaudio_snd_data *ma)
+static int macaudio_route_check(struct macaudio_snd_data *ma, struct snd_ctl_file *file)
 {
-	/* Pairs with the release in macaudio_spk_grant() */
-	return smp_load_acquire(&ma->spk_granted) ? -EBUSY : 0;
+	/* Under a grant: pairs with the release in macaudio_spk_grant() */
+	if (smp_load_acquire(&ma->spk_granted))
+		return -EBUSY;
+	if (!file || file != ma->spk_owner)
+		ma->spk_route_moved = true;
+	return 0;
 }
 
 static int macaudio_route_write_check(struct snd_kcontrol *kctl, struct snd_ctl_file *file)
 {
 	struct snd_soc_card *card = snd_soc_dapm_to_card(snd_soc_dapm_kcontrol_to_dapm(kctl));
 
-	return macaudio_route_check(snd_soc_card_get_drvdata(card));
+	return macaudio_route_check(snd_soc_card_get_drvdata(card), file);
 }
 
 /*
@@ -4218,7 +4289,7 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	}
 
 	/* Between suspend-prepare and the freeze: the lease starts again after the resume */
-	if (ma->pm_quiesced) {
+	if (READ_ONCE(ma->pm_quiesced)) {
 		mutex_unlock(&ma->volume_lock_mutex);
 		return 0;
 	}

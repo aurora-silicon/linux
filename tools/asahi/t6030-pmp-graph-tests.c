@@ -103,7 +103,8 @@ struct generic_pm_domain {
 struct apple_pmp_report_offsets {
 	u32 tgt_read, tgt_write, actual, status, fast_die, fast_die_lanes;
 	u32 update, dvfs_first, dvfs_count;
-	bool starts_pmp;
+	u64 sleep_keep;
+	bool starts_pmp, start_at_probe;
 	const char *name, *fallback, *pwrstate;
 	bool devices_ordered;
 	/* Request deferral (unused by T6030): any status bit means running. */
@@ -407,6 +408,12 @@ static void cancel_work_sync(struct work_struct *w)
 		pending = NULL;
 	w->pending = false;
 }
+
+static inline bool apple_sleep_pmp_sram_ok(void)
+{
+	return true;
+}
+
 static u64 readq(const void *a)
 {
 	return *(const u64 *)a;
