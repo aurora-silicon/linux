@@ -637,6 +637,7 @@ struct SepData {
     dev: ARef<device::Device>,
 
     profile: &'static profile::PlatformProfile,
+    sleep_only: bool,
 
     // Serialises completion, including concurrent sysfs writers and retries.
     #[pin]
@@ -692,6 +693,8 @@ struct SepData {
     /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
     /// reboot, as a commit over a running enclave resets the SoC.
     sleep_unanswered: Atomic<bool>,
+    control_answered: Atomic<bool>,
+    sleep_ready: Atomic<bool>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -1072,7 +1075,7 @@ unsafe impl Send for SepData {}
 unsafe impl Sync for SepData {}
 
 impl SepData {
-    fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
+    fn new(pdev: &platform::Device<device::Core<'_>>, sleep_only: bool) -> Result<Arc<SepData>> {
         let profile = profile::detect()?;
         let built = shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?;
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
@@ -1122,8 +1125,11 @@ impl SepData {
         let xart_guard =
             xart_guard::level(module_parameters::xart_guard.value(), profile.xart_guard);
         // SEP writes are always on. Only the key-store-only initrd phase opens
-        // the store read-only, until complete_attach reopens it writable.
-        let xart_writes = if keystore_only {
+        // the store read-only, until complete_attach reopens it writable. A
+        // sleep-only enclave never writes to xART either.
+        let xart_writes = if sleep_only {
+            false
+        } else if keystore_only {
             attach::initrd_xart_writes(keystore_user_bags, xart_guard)
         } else {
             true
@@ -1183,7 +1189,7 @@ impl SepData {
             }
         };
 
-        let mut host_store = if keystore_only {
+        let mut host_store = if keystore_only || sleep_only {
             None
         } else {
             match store::Store::open() {
@@ -1210,6 +1216,7 @@ impl SepData {
             try_pin_init!(SepData {
                 dev: ARef::<device::Device>::from(dev),
                 profile,
+                sleep_only,
                 attach_phase <- new_mutex!(attach::Phase::new(keystore_only)),
                 keystore_only: Atomic::new(keystore_only),
                 keystore_user_bags,
@@ -1260,6 +1267,8 @@ impl SepData {
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
+                control_answered: Atomic::new(false),
+                sleep_ready: Atomic::new(false),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),
@@ -1584,6 +1593,14 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        // Before either path: a sleep-only enclave whose bring-up didn't complete isn't slept.
+        if self.sleep_only && !self.sleep_ready.load(Relaxed) {
+            dev_err_ratelimited!(
+                self.dev,
+                "sleep refused: the sleep-only enclave's bring-up did not complete\n"
+            );
+            return Err(EBUSY);
+        }
         // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
@@ -2179,7 +2196,9 @@ impl SepData {
 
     fn control_survey(&self) {
         for param in [0x00u8, 0x01, 0xff] {
-            let _ = self.control_request(&proto::op_nop(param));
+            if let Ok(Some(_)) = self.control_request(&proto::op_nop(param)) {
+                self.control_answered.store(true, Relaxed);
+            }
         }
 
         let _ = self.control_request(&proto::op_security_mode());
@@ -2202,7 +2221,8 @@ impl SepData {
     }
 
     fn tick_ready(this: &Arc<SepData>) {
-        if this.rng.lock().is_some() {
+        // A sleep-only enclave serves nothing else, entropy included.
+        if this.sleep_only || this.rng.lock().is_some() {
             return;
         }
         let used = this.rng_survey_attempts.load(Relaxed);
@@ -3244,6 +3264,22 @@ impl SepData {
             }
         }
 
+        if this.sleep_only {
+            // Discovery, the control survey and the xART buffer only: nothing written, nothing
+            // enrolled. Reached only after the buffer's registration succeeded.
+            this.sleep_ready
+                .store(this.control_answered.load(Relaxed), Relaxed);
+            dev_info_ratelimited!(
+                this.dev,
+                "sleep only ({}): key store, sensor and enrolment not brought up; control answered: {}\n",
+                this.profile.name,
+                this.control_answered.load(Relaxed)
+            );
+            this.finish_bringup(false, false);
+            Self::arm_settle(this);
+            return;
+        }
+
         let keystore_only = this.keystore_only.load(Relaxed);
         let keystore_open = if keystore_only {
             this.run_keystore_bringup()
@@ -3285,6 +3321,10 @@ impl SepData {
 
     /// Completes the original attach without sending a second registration.
     fn complete_attach(&self) -> Result<()> {
+        // A sleep-only enclave never reopens its store writable.
+        if self.sleep_only {
+            return Err(EPERM);
+        }
         self.attach_phase.lock().complete(|| self.finish_attach())
     }
 
@@ -3865,20 +3905,27 @@ impl platform::Driver for SepDriver {
             return Err(e);
         }
 
-        let data = SepData::new(pdev)?;
+        let data = SepData::new(pdev, dt::sleep_only(&sep_node))?;
 
         // As soon as the fixed facts are known, so a tool can watch the attach
         // from "pending" on. Diagnostics are not worth failing the probe for.
         let guard = data.with_store(|store| store.guard_state()).flatten();
         let policy = diag::Policy {
-            trusted_keys: module_parameters::trusted_keys.value() != 0,
-            filevault_api: module_parameters::filevault_api.value() != 0,
+            trusted_keys: !data.sleep_only && module_parameters::trusted_keys.value() != 0,
+            filevault_api: !data.sleep_only && module_parameters::filevault_api.value() != 0,
             xarm_trace: module_parameters::xarm_trace.value() != 0,
             refkey_v2: module_parameters::refkey_v2.value() != 0,
             identity_override: module_parameters::os_uuid_hi.value() != 0
                 || module_parameters::os_uuid_lo.value() != 0,
         };
-        if let Err(e) = diag::register(dev, data.profile, data.xart_writable(), guard, policy) {
+        if let Err(e) = diag::register(
+            dev,
+            data.profile,
+            data.xart_writable(),
+            data.sleep_only,
+            guard,
+            policy,
+        ) {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
@@ -3886,7 +3933,8 @@ impl platform::Driver for SepDriver {
 
         data.attach(&sep_node)?;
 
-        if module_parameters::filevault_api.value() != 0 {
+        // Leave FileVault, HDCP and trusted keys off in sleep-only mode.
+        if module_parameters::filevault_api.value() != 0 && !data.sleep_only {
             if let Err(e) = data.register_fv_kernel() {
                 dev_err_ratelimited!(dev, "could not register the FileVault kernel API: {:?}\n", e);
             }
@@ -3894,11 +3942,13 @@ impl platform::Driver for SepDriver {
 
         // The display driver's HDCP 2.2 transmitter service. Nothing is sent
         // to the endpoint until the display driver starts a session.
-        if let Err(e) = data.register_hdcp_kernel() {
-            dev_warn_ratelimited!(dev, "hdcp: could not register the kernel API: {:?}\n", e);
+        if !data.sleep_only {
+            if let Err(e) = data.register_hdcp_kernel() {
+                dev_warn_ratelimited!(dev, "hdcp: could not register the kernel API: {:?}\n", e);
+            }
         }
 
-        if module_parameters::trusted_keys.value() != 0 {
+        if module_parameters::trusted_keys.value() != 0 && !data.sleep_only {
             if let Err(e) = trusted::register(data.clone()) {
                 dev_warn_ratelimited!(data.dev, "trusted-keys: registration failed ({:?})\n", e);
             }

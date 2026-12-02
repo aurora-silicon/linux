@@ -25,6 +25,7 @@ const REGISTERED_PROP: &CStr = c"apple,sep-shmem-registered-iova";
 const CHOSEN_PATH: &CStr = c"/chosen";
 const PREBOOT_UUID_PROP: &CStr = c"apfs-preboot-uuid";
 const NO_SENSOR_PROP: &CStr = c"apple,no-biometric-sensor";
+const SLEEP_ONLY_PROP: &CStr = c"apple,sep-sleep-only";
 
 pub(crate) struct DtNode(*mut bindings::device_node);
 
@@ -164,6 +165,13 @@ pub(crate) fn sep_node() -> Option<DtNode> {
 /// a disabled sensor node is enabled at the first open of `/dev/sep-bio`.
 pub(crate) fn no_biometric_sensor() -> bool {
     sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP))
+}
+
+/// Whether the board's device tree qualifies only enclave sleep on the SEP
+/// (`apple,sep-sleep-only`). The xART store is opened read-only and the key
+/// store, sensor, enrolment and Linux host-state store stay inactive.
+pub(crate) fn sleep_only(sep: &DtNode) -> bool {
+    sep.has_property(SLEEP_ONLY_PROP)
 }
 
 pub(crate) fn preboot_uuid() -> Option<[u8; 16]> {
