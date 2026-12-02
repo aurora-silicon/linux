@@ -100,6 +100,7 @@ struct cen_bt {
 	int suspend_error;
 	u8 native_startup_steps;
 	bool connection_command_supported, connection_status_pending;
+	bool dup_filter_fallback;
 	u16 sync_pending_wire, sync_pending_orig;
 	struct cen_hrb_conn hrb_conns[CEN_MAX_HRB_CONNS];
 };
@@ -621,6 +622,19 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue, u16 ring,
 		}
 		if (ring == 1 && get_unaligned_le16(skb->data) == HCI_OP_RESET)
 			cen_hrb_clear(bt);
+		/*
+		 * If the firmware refused to reset its duplicate filter, enable
+		 * scans with Filter_Duplicates = 0 (byte 4 of both commands);
+		 * the host copes with repeated reports.
+		 */
+		if (ring == 1 && skb->len >= 5 &&
+		    READ_ONCE(bt->dup_filter_fallback) &&
+		    (get_unaligned_le16(skb->data) ==
+			     HCI_OP_LE_SET_EXT_SCAN_ENABLE ||
+		     get_unaligned_le16(skb->data) ==
+			     HCI_OP_LE_SET_SCAN_ENABLE) &&
+		    descriptor[16 + 3])
+			descriptor[16 + 4] = 0;
 		if (ring == 1 && READ_ONCE(bt->connection_command_supported) &&
 		    get_unaligned_le16(skb->data) == HCI_OP_CREATE_CONN) {
 			u8 *command = descriptor + 16;
@@ -1012,14 +1026,31 @@ static int cen_vendor_command(struct hci_dev *hdev, u16 opcode,
 
 static int cen_hci_reset_dup_filter(struct hci_dev *hdev)
 {
+	struct cen_bt *bt = hci_get_drvdata(hdev);
 	static const u8 flags;
 	int ret;
 
+	if (READ_ONCE(bt->dup_filter_fallback))
+		return 0;
+	/*
+	 * A refusal in Command Complete or Command Status reaches us as a
+	 * negative errno from bt_to_errno(), not as a positive status. Only
+	 * the codes of Unknown Command (0x01), Command Disallowed (0x0c),
+	 * Unsupported Feature (0x11) and Invalid Parameters (0x12) select
+	 * host filtering; send, cancel and timeout errors are passed on.
+	 */
 	ret = __hci_cmd_sync_status(hdev, CEN_OP_FLUSH_DUPLICATES,
 				    sizeof(flags), &flags, HCI_CMD_TIMEOUT);
-	if (ret) {
+	if (ret < 0 && ret != -EBADRQC && ret != -EBUSY &&
+	    ret != -EOPNOTSUPP && ret != -EINVAL) {
 		bt_dev_warn(hdev, "Duplicate filter reset failed: %d", ret);
 		return ret;
+	}
+	if (ret) {
+		bt_dev_warn(hdev,
+			    "Duplicate filter reset refused (%d); falling back to host filtering",
+			    ret);
+		WRITE_ONCE(bt->dup_filter_fallback, true);
 	}
 	return 0;
 }
