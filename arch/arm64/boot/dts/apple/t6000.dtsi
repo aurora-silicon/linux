@@ -57,6 +57,17 @@
 	reg-names = "dart", "dapf";
 };
 
+/*
+ * The camera coprocessor's first DART has an address filter (ADT dart-isp0
+ * reg[5]) that the loader programs. A deep sleep clears it: the DART driver
+ * keeps what the loader programmed and writes it back on resume.
+ */
+&isp_dart0 {
+	reg = <0x3 0x860e8000 0x0 0x4000>,
+	      <0x3 0x860ec000 0x0 0x4000>;
+	reg-names = "dart", "dapf";
+};
+
 &gpu {
 	compatible = "apple,agx-t6000", "apple,agx-g13x";
 };
