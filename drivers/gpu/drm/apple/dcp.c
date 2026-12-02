@@ -14942,9 +14942,9 @@ static void dcp_hib_restore_work(struct work_struct *work)
 			dcp_hib_give_up(dcp, "iomfb-ready", ret);
 			return;
 		}
-		dev_dbg(dcp->dev,
-			"hibernation restore: firmware-27 session up, main display %d\n",
-			dcp->main_display);
+		dev_info(dcp->dev,
+			 "hibernation restore: firmware-27 session up, main display %d\n",
+			 dcp->main_display);
 	} else {
 		/* The firmware-facing start of probe (RTKit wake through set_shmem). */
 		init_completion(&dcp->start_done);
@@ -14972,7 +14972,7 @@ static void dcp_hib_restore_work(struct work_struct *work)
 		dcp_hib_give_up(dcp, "modeset", ret);
 		return;
 	}
-	dev_dbg(dcp->dev, "hibernation restore: display restored\n");
+	dev_info(dcp->dev, "hibernation restore: display restored\n");
 }
 
 /*
@@ -15221,6 +15221,8 @@ static int dcp_platform_restore(struct device *dev)
 
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
 		return 0;
+	if (dcp->external)
+		return dcp_platform_resume(dev);
 	/* Dropped at restore_early (dcp_platform_restore_early()); its DMA now. */
 	if (dcp_desktop_external(dcp) &&
 	    READ_ONCE(dcp->hib_phase) == DCP_HIB_QUIESCED) {
