@@ -514,6 +514,18 @@ static const struct avd_ctrl_desc avd_av1_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
 	},
+	{
+		/* Kept by avd_av1_ready(), see avd_av1_tail_busy(). */
+		.cfg = {
+			.id = V4L2_CID_APPLE_AVD_AV1_REF_REUSE,
+			.name = "AV1 Reference Reuse Ordered",
+			.type = V4L2_CTRL_TYPE_BOOLEAN,
+			.flags = V4L2_CTRL_FLAG_READ_ONLY,
+			.max = 1,
+			.step = 1,
+			.def = 1,
+		},
+	},
 };
 
 static const struct avd_ctrls avd_av1_ctrls = {

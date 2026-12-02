@@ -28,7 +28,7 @@ pre = fixture.PRELUDE
 pre = pre.replace('typedef uint8_t u8;', 'typedef uint8_t u8; typedef uint16_t u16; typedef int8_t s8; typedef int16_t s16; typedef int64_t s64;')
 pre = pre.replace('#define AVD_MAX_INST 512', '#define AVD_MAX_INST 512\n#define AVD_CODEC_HEVC 0')
 pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; };',
-                  'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; struct {void *req;} req_obj; };')
+                  'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; void *dbuf; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; struct {void *req;} req_obj; };')
 header = (AVD / 'avd.h').read_text()
 a = header.index('struct avd_av1_decoded_buffer_info {')
 b = header.index('\n};', a) + 3
@@ -77,6 +77,7 @@ static void *vb2_plane_vaddr(struct vb2_buffer *b,int p){(void)p;return b->cpu;}
 static unsigned long vb2_get_plane_payload(struct vb2_buffer *b,unsigned int p){(void)b;(void)p;return 1UL<<20;}
 static struct vb2_v4l2_buffer *current_src,*current_dst;
 static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(void *m){(void)m;return current_src;}
+static struct vb2_v4l2_buffer *v4l2_m2m_next_dst_buf(void *m){(void)m;return current_dst;}
 struct device;
 struct v4l2_ctrl {unsigned int id; unsigned int elems, elem_size; union {void *p;} p_cur;};
 static void v4l2_ctrl_lock(struct v4l2_ctrl *c){(void)c;}

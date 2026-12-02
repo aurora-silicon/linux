@@ -258,6 +258,8 @@ struct avd_av1_ctx {
 };
 
 #define AVD_AV1_BANKS AVD_MAX_FRAMES
+/* Three motion field sources and the previous segmentation map */
+#define AVD_AV1_TAIL_REFS 4
 
 struct avd_av1_bank {
 	struct avd_av1_ctx codec;
@@ -265,6 +267,9 @@ struct avd_av1_bank {
 	bool prepared;
 	bool vp_done;
 	struct avd_decoded_buffer *dst;
+	/* References whose CAPTURE tail the picture reads, see avd_av1_tail_busy() */
+	struct avd_decoded_buffer *tail_refs[AVD_AV1_TAIL_REFS];
+	unsigned int num_tail_refs;
 	u64 timestamp;
 	u32 flags;
 	u8 seg_flags;
@@ -337,11 +342,59 @@ static bool avd_av1_depends(const struct v4l2_ctrl_av1_frame *frame,
 		       DIV_ROUND_UP(frame->frame_height_minus_1 + 1, 8);
 }
 
+/*
+ * A client may queue a CAPTURE buffer as the destination of a new picture
+ * while earlier pictures still read it as a reference. The firmware starts PP
+ * in submission order on its single PP engine, so the new picture's PP writes
+ * the pixels only after every earlier PP has read them. The tail behind the
+ * pixels has no such order: prepare fills the CDFs and segmentation map from
+ * the host, and VP may write the motion field and map while earlier pictures
+ * are still in PP. Hold the new picture while a busy bank reads that tail.
+ */
+static bool avd_av1_tail_busy(const struct avd_av1_stream *av1_ctx,
+			      const struct avd_decoded_buffer *dst)
+{
+	/* Two CAPTURE indices may share one DMA-BUF, and so one tail. */
+	const struct dma_buf *dbuf = dst->base.vb.vb2_buf.planes[0].dbuf;
+
+	for (unsigned int i = 0; i < av1_ctx->nbanks; i++) {
+		const struct avd_av1_bank *bank = &av1_ctx->bank[i];
+
+		if (!READ_ONCE(bank->busy))
+			continue;
+		for (unsigned int j = 0; j < bank->num_tail_refs; j++) {
+			const struct avd_decoded_buffer *ref = bank->tail_refs[j];
+
+			if (ref == dst ||
+			    (dbuf && ref->base.vb.vb2_buf.planes[0].dbuf == dbuf))
+				return true;
+		}
+	}
+	return false;
+}
+
+/* Record a reference whose CAPTURE tail the picture being built reads by DMA. */
+static void avd_av1_note_tail_ref(struct avd_ctx *ctx,
+				  const struct avd_decoded_buffer *dst,
+				  struct avd_decoded_buffer *ref)
+{
+	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
+	struct avd_av1_bank *bank = av1_ctx->b;
+
+	if (av1_ctx->nbanks < 2 || ref == dst)
+		return;
+	for (unsigned int i = 0; i < bank->num_tail_refs; i++)
+		if (bank->tail_refs[i] == ref)
+			return;
+	if (bank->num_tail_refs < AVD_AV1_TAIL_REFS)
+		bank->tail_refs[bank->num_tail_refs++] = ref;
+}
+
 static bool avd_av1_ready(struct avd_ctx *ctx)
 {
 	struct avd_av1_ctx *codec = smp_load_acquire(&ctx->priv);
 	struct avd_av1_stream *av1_ctx;
-	struct vb2_v4l2_buffer *src;
+	struct vb2_v4l2_buffer *src, *dst;
 	struct v4l2_ctrl_handler *hdl;
 	struct v4l2_ctrl_ref *ref;
 	const struct v4l2_ctrl_av1_frame *frame = NULL;
@@ -382,6 +435,11 @@ static bool avd_av1_ready(struct avd_ctx *ctx)
 			if (READ_ONCE(av1_ctx->bank[i].busy) &&
 			    avd_av1_depends(frame, &av1_ctx->bank[i]))
 				ready = false;
+		/* m2m pairs the next OUTPUT with the next CAPTURE buffer. */
+		dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+		if (ready && dst &&
+		    avd_av1_tail_busy(av1_ctx, vb2_to_avd_decoded_buf(&dst->vb2_buf)))
+			ready = false;
 	}
 	v4l2_ctrl_request_hdl_put(hdl);
 	return ready;
@@ -991,6 +1049,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 					ref->av1.color_size);
 
 			pusha(ref_addr, "r_color", ref_idx);
+			avd_av1_note_tail_ref(ctx, dst, ref);
 		}
 	}
 
@@ -1289,6 +1348,7 @@ static void avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
 			off;
 		prev_seg = vb2_plane_vaddr(&ref->base.vb.vb2_buf, 0) + off;
+		avd_av1_note_tail_ref(ctx, dst, ref);
 	} else {
 		run->addresses.prev_seg = av1_ctx->bufs.no_prev_seg.addr;
 	}
@@ -1893,6 +1953,7 @@ static int avd_av1_run(struct avd_ctx *ctx)
 		WRITE_ONCE(bank->vp_done, false);
 		WRITE_ONCE(bank->busy, true);
 		bank->dst = dst;
+		bank->num_tail_refs = 0;
 		bank->timestamp = run.base.bufs.src->vb2_buf.timestamp;
 		bank->flags = run.frame->flags;
 		bank->seg_flags = run.frame->segmentation.flags;
