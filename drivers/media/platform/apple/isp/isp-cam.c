@@ -457,7 +457,7 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	return 0;
 }
 
-static void isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
 {
 	struct isp_permodule_lsc *lsc = &isp->lsc;
 	u8 num_x, num_y, bit_depth;
@@ -465,12 +465,15 @@ static void isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
 	int err;
 
 	lsc->valid = false;
+	devm_kfree(isp->dev, lsc->data);
+	lsc->data = NULL;
+
 	err = isp_cmd_ch_sensor_lsc_info_get(isp, ch, &num_x, &num_y,
 					     &data_size, &bit_depth);
 	if (err) {
 		dev_dbg(isp->dev, "ch %u: no per-module LSC info (%d)\n",
 			ch, err);
-		return;
+		return READ_ONCE(isp->ipc_error);
 	}
 
 	lsc->num_x = num_x;
@@ -482,11 +485,12 @@ static void isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
 	if (err) {
 		dev_dbg(isp->dev, "ch %u: per-module LSC grid unavailable (%d)\n",
 			ch, err);
-		return;
+		return READ_ONCE(isp->ipc_error);
 	}
 
 	dev_info(isp->dev, "ch %u: per-module LSC %ux%u (%u-bit)\n",
 		 ch, lsc->num_x, lsc->num_y, lsc->bit_depth);
+	return 0;
 }
 
 static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
@@ -546,7 +550,7 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 	if (!err)
 		err = isp_add_call_sizes(isp);
 	if (!err)
-		isp_ch_cache_permodule_lsc(isp, ch);
+		err = isp_ch_cache_permodule_lsc(isp, ch);
 
 exit:
 	kfree(args);
