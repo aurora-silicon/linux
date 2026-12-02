@@ -752,10 +752,15 @@ def case_reasons(log, not_ok, lines=20):
     for line in not_ok:
         name = line.split(' - ', 1)[1].strip() if ' - ' in line else ''
         path = log.parent / 'out' / f'{name}-failure.log'
-        if name and '/' not in name and path.is_file():
+        if not name or '/' in name:
+            continue
+        # Best effort: a missing or unreadable reason file must never hide the normal failure report.
+        try:
             text = path.read_text(errors='replace').splitlines()
-            out.append(f'--- {line}: {path}')
-            out.extend(text[-lines:])
+        except OSError:
+            continue
+        out.append(f'--- {line}: {path}')
+        out.extend(text[-lines:])
     return out
 
 
