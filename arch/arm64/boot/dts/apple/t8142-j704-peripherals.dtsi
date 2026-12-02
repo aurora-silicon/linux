@@ -60,6 +60,7 @@
 		label = "pmp";
 		/* The PMP's SRAM, which the driver reads first. */
 		power-domains = <&ps_pms_sram>;
+		apple,always-on;
 	};
 
 	ps_pms_sram: power-controller@5a0 {
