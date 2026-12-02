@@ -1744,23 +1744,22 @@ impl Backend {
         {
             let state = self.shared.state.lock();
             let firmware = state.as_ref().ok_or(ENODEV)?;
-            match firmware.queues.compute(self.owner) {
+            // Drop the lookup guard before scanning the owner's cells.
+            if firmware.queues.compute(self.owner).is_none() {
                 // Shared away already: build_compute binds a channel, so allocate nothing here.
-                None => return Err(EAGAIN),
-                Some(_)
-                    if firmware
-                        .queues
-                        .compute
-                        .iter()
-                        .flatten()
-                        .filter_map(|entry| entry.queue.as_deref())
-                        .filter(|queue| queue.owner() == Some(self.owner))
-                        .all(|queue| queue.pool_fits(required)) =>
-                {
-                    return Ok(())
-                }
-                Some(_) => {}
-            };
+                return Err(EAGAIN);
+            }
+            if firmware
+                .queues
+                .compute
+                .iter()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref())
+                .filter(|queue| queue.owner() == Some(self.owner))
+                .all(|queue| queue.pool_fits(required))
+            {
+                return Ok(());
+            }
         }
         let lease = self.shared.preparations.enter_until(admission)?;
         let dev = self.shared.drm()?;
