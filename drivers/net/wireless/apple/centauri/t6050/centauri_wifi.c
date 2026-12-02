@@ -3125,9 +3125,10 @@ static void link_worker(struct work_struct *work)
 	mutex_unlock(&wifi->lock);
 }
 
-static int wait_disconnect(struct centauri_t6050_wifi *wifi)
+static int wait_disconnect(struct centauri_t6050_wifi *wifi,
+			   unsigned int timeout_ms)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
 	while (wifi->disconnect_pending) {
 		u32 stage;
@@ -3214,7 +3215,7 @@ static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
 	if (replied)
 		status = wifi->reply_status;
 	if (!ret && wifi->disconnect_pending && (wifi->reply_command & BIT(30)))
-		ret = wait_disconnect(wifi);
+		ret = wait_disconnect(wifi, 5000);
 	else if (ret != -EIO && ret != -ETIMEDOUT)
 		wifi->disconnect_pending = false;
 
@@ -3227,11 +3228,10 @@ static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
 	return ret == -EREMOTEIO && status == 326 ? 0 : ret;
 }
 
-static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
-			   u16 reason)
+static int disconnect_bss(struct centauri_t6050_wifi *wifi,
+			  struct net_device *netdev, u16 reason,
+			  unsigned int wait_ms)
 {
-	struct centauri_t6050_wifi *wifi =
-		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
 	struct centauri_wifi_disconnect_receipt receipt = { .seen = true };
 	u8 payload[16] = {};
 	bool connected;
@@ -3260,7 +3260,7 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	}
 	if (!ret && wifi->disconnect_pending && (wifi->reply_command & BIT(30))) {
 		receipt.waited = true;
-		ret = wait_disconnect(wifi);
+		ret = wait_disconnect(wifi, wait_ms);
 	} else if (ret != -EIO && ret != -ETIMEDOUT) {
 		wifi->disconnect_pending = false;
 	}
@@ -3282,6 +3282,15 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_unlock(&wifi->lock);
 	cancel_work_sync(&wifi->link_work);
 	return receipt.error;
+}
+
+static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
+			   u16 reason)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+
+	return disconnect_bss(wifi, netdev, reason, 5000);
 }
 
 static int deauth_request_check(bool same_netdev, bool connecting,
@@ -3343,6 +3352,37 @@ static int wifi_deauth(struct wiphy *wiphy, struct net_device *netdev,
 static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
 {
 	return wifi_disconnect(wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
+}
+
+/*
+ * Leave the BSS before a removal or shutdown resets N1. The disconnect that
+ * cfg80211 runs from unregister_netdev() comes after stopping is set and
+ * only clears the host state, so without this the AP keeps a protected
+ * association for our address and ignores the next SAE authentication from
+ * it (firmware status 306) until that association times out.
+ *
+ * The caller holds the control boot_lock and has not set removing yet. The
+ * command gives up after 1.5 s and the disconnect event wait after 1 s; a
+ * firmware that has stopped fails both at once.
+ */
+void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
+{
+	struct centauri_t6050_wifi *wifi = c->wifi;
+	bool leave;
+
+	if (!wifi || !wifi->netdev ||
+	    wifi->netdev->reg_state != NETREG_REGISTERED)
+		return;
+	mutex_lock(&wifi->lock);
+	leave = wifi->connected && wifi->configured && !wifi->command_failed &&
+		!wifi->pm_prepared && !wifi->host_sleep_sent &&
+		!READ_ONCE(wifi->stopping) &&
+		!READ_ONCE(wifi->transport_paused) &&
+		readl(wifi->a.bar + 8) == 2;
+	mutex_unlock(&wifi->lock);
+	if (leave)
+		disconnect_bss(wifi, wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
+			       1000);
 }
 
 /* Control PM callbacks hold the bound control instance alive. */

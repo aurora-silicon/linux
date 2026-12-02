@@ -655,12 +655,21 @@ static int centauri_t6050_probe(struct pci_dev *pdev, const struct pci_device_id
 	return 0;
 }
 
+/* Deauthenticate while commands still pass: quiesce sets removing first. */
+static void centauri_t6050_leave(struct centauri_t6050 *c)
+{
+	mutex_lock(&c->boot_lock);
+	centauri_t6050_wifi_leave(c);
+	mutex_unlock(&c->boot_lock);
+}
+
 static void centauri_t6050_remove(struct pci_dev *pdev)
 {
 	struct centauri_t6050 *c = pci_get_drvdata(pdev);
 	struct centauri_t6050_rewake *rw = c->recovery;
 	int ret;
 
+	centauri_t6050_leave(c);
 	ret = centauri_t6050_quiesce(c);
 	/* Independent ownership before devm c is destroyed, including failed fences. */
 	centauri_t6050_detach_ipc(c->ipc);
@@ -1678,8 +1687,10 @@ static void centauri_t6050_shutdown(struct pci_dev *pdev)
 	mutex_lock(&cen_recovery_lock);
 	cen_exiting = true;
 	mutex_unlock(&cen_recovery_lock);
-	if (c)
+	if (c) {
+		centauri_t6050_leave(c);
 		centauri_t6050_quiesce(c);
+	}
 }
 
 static void centauri_t6050_stop_recovery(void)

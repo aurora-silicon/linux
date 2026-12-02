@@ -644,7 +644,7 @@ def main():
         raise RuntimeError("Production receipt structure missing")
     names = ["command_payload_consumed", "command_reply", "wait_disconnect",
              "data_tx_in_flight",
-             "drain_tx_in_flight", "wifi_disconnect",
+             "drain_tx_in_flight", "disconnect_bss", "wifi_disconnect",
              "centauri_t6050_wifi_pm_prepare", "centauri_t6050_wifi_pm_error",
              "centauri_t6050_wifi_pm_disconnected", "centauri_t6050_wifi_wowlan_armed",
              "centauri_t6050_wifi_stalled",
