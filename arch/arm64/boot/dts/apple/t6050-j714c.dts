@@ -51,6 +51,7 @@
 			display = <&dcp>;
 			status = "disabled";
 			panel = <&panel>;
+			post-init-providers = <&panel>;
 		};
 	};
 };
