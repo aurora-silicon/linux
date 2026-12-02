@@ -807,7 +807,42 @@ static int apple_wdt_suspend(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_wdt_pm_ops, apple_wdt_suspend, apple_wdt_resume);
+/*
+ * The image is back in memory and every device has been restored: the SMC AP
+ * deadline armed on hibernation entry (and refreshed by the restore kernel) has
+ * done its job. Left armed it resets the machine at its original expiry, so a
+ * restored session would end a few minutes after it came back. Hand the
+ * everyday watchdog back to WD1, which systemd keeps feeding.
+ */
+static int apple_wdt_restore(struct device *dev)
+{
+	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	if (!(apple_wdt_use_smc_deadline(wdt) && wdt->hib_backstop))
+		return apple_wdt_resume(dev);
+
+	writel_relaxed(0, wdt->deadline);
+	(void)readl(wdt->deadline);
+	wdt->hib_backstop = false;
+	if (watchdog_active(&wdt->wdd)) {
+		apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
+		apple_wdt_start(&wdt->wdd);
+	} else {
+		clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	}
+	dev_info(dev, "hibernation restore complete: SMC AP deadline disarmed%s\n",
+		 watchdog_active(&wdt->wdd) ? ", WD1 running" : "");
+	return 0;
+}
+
+static const struct dev_pm_ops apple_wdt_pm_ops = {
+	.suspend = pm_sleep_ptr(apple_wdt_suspend),
+	.resume = pm_sleep_ptr(apple_wdt_resume),
+	.freeze = pm_sleep_ptr(apple_wdt_suspend),
+	.thaw = pm_sleep_ptr(apple_wdt_resume),
+	.poweroff = pm_sleep_ptr(apple_wdt_suspend),
+	.restore = pm_sleep_ptr(apple_wdt_restore),
+};
 
 static const struct of_device_id apple_wdt_of_match[] = {
 	{ .compatible = "apple,t6041-wdt", .data = &apple_wdt_t6041 },
