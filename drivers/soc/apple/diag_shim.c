@@ -74,7 +74,6 @@ static struct {
 	bool cold;
 	bool sepos13;
 	bool xart;
-	bool sleep_only;
 	bool trusted_keys;
 	bool filevault_api;
 	bool xarm_trace;
@@ -215,13 +214,6 @@ static ssize_t xart_show(struct device *dev, struct device_attribute *attr,
 	return sysfs_emit(buf, "%s\n", READ_ONCE(sep_diag.xart) ? "enabled" : "disabled");
 }
 static DEVICE_ATTR_RO(xart);
-
-static ssize_t sleep_only_show(struct device *dev, struct device_attribute *attr,
-			       char *buf)
-{
-	return sysfs_emit(buf, "%u\n", sep_diag.sleep_only);
-}
-static DEVICE_ATTR_RO(sleep_only);
 
 /*
  * Parameter policy is captured at probe; the identity choice is cached later.
@@ -786,7 +778,6 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_protocol.attr,
 	&dev_attr_xart.attr,
-	&dev_attr_sleep_only.attr,
 	&dev_attr_policy.attr,
 	&dev_attr_attach.attr,
 	&dev_attr_endpoints.attr,
@@ -833,8 +824,7 @@ static const struct attribute_group sep_diag_group = {
  * unset. devres removes the group when the driver unbinds.
  */
 int sep_diag_register(struct device *dev, const char *profile,
-		      size_t profile_len, bool cold, bool sepos13, bool xart,
-		      bool sleep_only)
+		      size_t profile_len, bool cold, bool sepos13, bool xart)
 {
 	struct kernfs_node *diag_kn, *keystore_kn = NULL, *touchid_kn = NULL;
 	unsigned long flags;
@@ -846,7 +836,6 @@ int sep_diag_register(struct device *dev, const char *profile,
 	sep_diag.cold = cold;
 	sep_diag.sepos13 = sepos13;
 	sep_diag.xart = xart;
-	sep_diag.sleep_only = sleep_only;
 	sep_diag.probe_ns = ktime_get_boottime_ns();
 	/* A refusal belongs to the bind that saw it. */
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
