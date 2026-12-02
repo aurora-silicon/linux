@@ -513,9 +513,23 @@ fn log_startup_failure(
     }
 }
 
+#[cfg(CONFIG_APPLE_PMP)]
 unsafe extern "C" {
     /// The PMP driver's T602x AGX device-power vote (drivers/soc/apple/pmp-export.c).
     fn apple_pmp_t602x_agx_vote(enable: bool) -> core::ffi::c_int;
+}
+
+/// Makes the PMP's AGX device-power vote, which stays with this GPU.
+fn vote_pmp_agx() -> Result {
+    #[cfg(CONFIG_APPLE_PMP)]
+    {
+        // SAFETY: the PMP bridge serializes its own state.
+        kernel::error::to_result(unsafe { apple_pmp_t602x_agx_vote(true) })
+    }
+    #[cfg(not(CONFIG_APPLE_PMP))]
+    {
+        Err(ENODEV)
+    }
 }
 
 /// Publishes an idle-policy record and waits until the firmware has consumed and
@@ -628,12 +642,13 @@ pub(crate) fn start<'a>(
         GFP_KERNEL)?;
     let resources = crate::regs::Resources::new(pdev)?;
     if layout.pmp_agx_vote {
-        // SAFETY: The PMP bridge serializes its own state; the vote stays with this GPU.
-        let ret = unsafe { apple_pmp_t602x_agx_vote(true) };
-        if ret != 0 {
-            let err = Error::from_errno(ret);
-            if err == EPROBE_DEFER { return Err(EPROBE_DEFER); }
-            dev_warn!(dev, "GPU firmware 27.2: PMP AGX vote failed: {:?}\n", err);
+        // The PMP grants the GPU clusters only on this vote, and the firmware waits for them
+        // without a timeout: do not start it without the vote.
+        if let Err(err) = vote_pmp_agx() {
+            if err != EPROBE_DEFER {
+                dev_err!(dev, "GPU firmware 27.2: PMP AGX vote failed: {:?}\n", err);
+            }
+            return Err(err);
         }
     }
     let fault = FaultStatus::new(sgx.start(), cfg)?;

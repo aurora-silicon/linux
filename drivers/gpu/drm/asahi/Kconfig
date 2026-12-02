@@ -107,8 +107,9 @@ config DRM_ASAHI_M3_T8122
 config DRM_ASAHI_G14_V27_2
 	bool "Apple G13G/G14G/G14S on GPU firmware 27.2"
 	depends on DRM_ASAHI
-	# The G14S start votes AGX with apple-pmp directly (g14_v27_2.rs).
-	depends on APPLE_PMP=y || (APPLE_PMP=m && DRM_ASAHI=m)
+	# The G14S start votes AGX with apple-pmp directly (g14_v27_2.rs), which a built-in
+	# driver cannot do with a modular apple-pmp. M1 and M2 do not need apple-pmp.
+	depends on APPLE_PMP!=m || DRM_ASAHI=m
 	# The firmware's UAT is adopted through the shared handoff helpers,
 	# as the T8122 runtime does, without needing the G15 backend.
 	select DRM_ASAHI_UAT_ADOPTION
