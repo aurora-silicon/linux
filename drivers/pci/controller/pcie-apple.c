@@ -5582,8 +5582,9 @@ static void apple_pcie_t6050_unpark_cold_early(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 
-	if (t6050_sd_port_wake != 1 || !pcie->t6050_woke || READ_ONCE(pcie->t6050_down) ||
-	    pcie->t6050_lost)
+	/* A dark wake sleeps again without the PM_SUSPEND_PREPARE that parks the ports. */
+	if (pm_dark_wake() || t6050_sd_port_wake != 1 || !pcie->t6050_woke ||
+	    READ_ONCE(pcie->t6050_down) || pcie->t6050_lost)
 		return;
 	list_for_each_entry(port, &pcie->ports, entry)
 		if (pcie->t6050_parked & BIT(port->idx))
@@ -8529,10 +8530,6 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 	if (ret)
 		return ret;
 
-	ret = apple_pcie_hib_save_lnkctl(parent, saved);
-	if (ret)
-		return ret;
-
 	if (dhw->pend_has_timing) {
 		saved->pl_ctl2 = dhw->pend.pl_ctl2;
 		saved->pl_ctl1 = dhw->pend.pl_ctl1;
@@ -8542,6 +8539,20 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 		saved->pl_ctl1 |= dhw->pend.pl_ctl1 & APPLE_PCIE_L1SS_PCIPM_MASK;
 		saved->cl_ctl1 |= dhw->pend.cl_ctl1 & APPLE_PCIE_L1SS_PCIPM_MASK;
 	}
+
+	/*
+	 * Link Control is put back only after an L1SS teardown or an ASPM
+	 * rollback; without either there is nothing to save. After its warm
+	 * reset the T6050 radio can answer only on function 0 until its other
+	 * functions are probed again after thaw.
+	 */
+	if (((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK) ||
+	    dhw->pend_rollback) {
+		ret = apple_pcie_hib_save_lnkctl(parent, saved);
+		if (ret)
+			return ret;
+	}
+
 	if (dhw->pend_rollback) {
 		saved->pl_lnkctl = apple_pcie_hib_merge_aspm(saved->pl_lnkctl,
 							     dhw->pend.pl_lnkctl);
