@@ -1288,7 +1288,7 @@ impl Firmware {
                 // command's work item, microsequence and UMA descriptor. The cached notifier
                 // record's context word is written back only when the record is unlinked, so
                 // the host cannot read it reliably.
-                full &= stamp_reached(g.user_stamp.r32(0)?, f.target, tail);
+                full &= stamp_reached(g.service_stamp().read()?, f.target, tail);
             } else {
                 if g.fw_stamp.r32(0)? != f.target
                     || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
@@ -1298,7 +1298,7 @@ impl Firmware {
                     return Ok(Retirement::Pending);
                 }
                 rmb();
-                full &= g.user_stamp.r32(0)? == f.target;
+                full &= g.service_stamp().read()? == f.target;
             }
             let count = f.claims.slot_count as usize;
             full &= count != 0 && count == f.computes as usize;
@@ -1378,11 +1378,13 @@ impl Firmware {
             if render_behind {
                 let e = &self.engine;
                 // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                let fs_reached = stamp_reached(g.user_stamp[1].r32(0)?, f.fs_target, e.fs_target);
+                let fs_reached =
+                    stamp_reached(g.fs_service_stamp().read()?, f.fs_target, e.fs_target);
                 if !f.recovery_suspect && !fs_reached {
                     return Ok(Retirement::Pending);
                 }
-                let ta_reached = stamp_reached(g.user_stamp[0].r32(0)?, f.ta_target, e.ta_target);
+                let ta_reached =
+                    stamp_reached(g.ta_service_stamp().read()?, f.ta_target, e.ta_target);
                 if !f.recovery_suspect && !ta_reached {
                     return Ok(Retirement::Pending);
                 }
@@ -1413,11 +1415,11 @@ impl Firmware {
                         .pb_flight_retired(a, f.uma_submitted, f.renders, false)?;
             } else {
                 // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                let fs_reached = g.user_stamp[1].r32(0)? == f.fs_target;
+                let fs_reached = g.fs_service_stamp().read()? == f.fs_target;
                 if !f.recovery_suspect && !fs_reached {
                     return Ok(Retirement::Pending);
                 }
-                let ta_reached = g.user_stamp[0].r32(0)? == f.ta_target;
+                let ta_reached = g.ta_service_stamp().read()? == f.ta_target;
                 if !f.recovery_suspect && !ta_reached {
                     return Ok(Retirement::Pending);
                 }
