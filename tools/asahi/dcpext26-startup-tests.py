@@ -95,7 +95,20 @@ struct apple_epic_service;struct apple_dcp_afkep;
 struct apple_epic_service_ops {const char *name;bool reusable,optional,open_later,singleton;int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);};
 struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;bool enabled,torndown,pending_open,defer_start,started;unsigned users;int lock;u32 channel;void *cookie;const char *pending_name,*pending_class;s64 pending_unit;int cmd_map[1];};
 struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected,closed,rebind_allowed;int enable_completion;};
-struct apple_dcp {const void *push_out_prefill;bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext;int fw_compat,index,dptx_controller_ready;struct {unsigned num_dptx_ports;int iomfb_method_profile,firmware_compat;bool afk_announced_names;} hw;struct dptx_port dptxport[2];void *dev,*fixed_phy;u32 nr_typec_routes;struct apple_dcp_afkep *systemep,*ibootep,*dptx_controller_ep,*dcpavservep,*dptxep,*ext26_aux[3];};
+struct apple_dcp {
+ const void *push_out_prefill;
+ bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext;
+ int fw_compat,index,dptx_controller_ready;
+ struct {
+  unsigned num_dptx_ports;
+  int iomfb_method_profile,firmware_compat;
+  bool afk_announced_names,afk_name_fallback;
+ } hw;
+ struct dptx_port dptxport[2];
+ void *dev,*fixed_phy;
+ u32 nr_typec_routes;
+ struct apple_dcp_afkep *systemep,*ibootep,*dptx_controller_ep,*dcpavservep,*dptxep,*ext26_aux[3];
+};
 ''' + fn((A/'dcp-internal.h').read_text(),'dcp_has_external_output') + r'''
 struct apple_dcp_afkep {struct apple_dcp *dcp;u32 endpoint,num_channels;bool wire_v2,stopping,match_epic_name,compact;int lock;void *wq,*service_work;const struct apple_epic_service_ops *ops,*unmatched_ops;struct apple_epic_service services[AFK_MAX_CHANNEL];int service_wq;};
 #define wake_up_all(q) ((void)(q))
@@ -190,6 +203,12 @@ int main(void){
  text(&panel,"compartment");text(&panel,"system");text(&panel,"name");text(&panel,"system");text(&panel,"interface-id");number(&panel,1);
  assert(!parse(panel.p,panel.n,&ctx));assert(!parse_epic_service_init(&ctx,&n,&c,&u,true,false)&&u==1&&!strcmp(n,"system"));free((void *)n);free((void *)c);
  assert(!parse(panel.p,panel.n,&ctx));assert(parse_epic_service_init(&ctx,&n,&c,&u,false,false)==-ENOENT);
+ // A present but malformed identity must not look like an absent one.
+ struct blob malformed={0};
+ put_unaligned_le32(0xd3,malformed.p);malformed.n=4;tag(&malformed,1,1);
+ text(&malformed,"EPICUnit");text(&malformed,"not an integer");
+ assert(!parse(malformed.p,malformed.n,&ctx));
+ assert(parse_epic_service_init(&ctx,&n,&c,&u,false,false)==-EINVAL);
  // A failed OPEN cannot publish a prepared port; closed workqueues are never retried.
  struct apple_dcp_afkep failed={.dcp=&d,.endpoint=0x2a,.wire_v2=true,.ops=port_ops};failed.wq=&failed;
  d.dptxport[0].service=NULL;d.dptxport[0].enabled=false;open_error=-EIO;announce(&failed,1,description("dcpdptx-port-epic","AppleDCPDPTXRemotePort",0,1,false));assert(!d.dptxport[0].service&&!failed.services[0].enabled);

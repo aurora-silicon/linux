@@ -1233,7 +1233,7 @@ impl File {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
-        let mut bytes = KVec::new();
+        let mut bytes = KVVec::new();
         UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
             .reader()
             .read_all(&mut bytes, GFP_KERNEL)?;

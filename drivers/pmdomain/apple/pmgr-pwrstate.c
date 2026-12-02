@@ -84,8 +84,6 @@ struct apple_pmgr_ps {
 	/* Hardware auto-managed domain armed early at boot (apple,auto-managed). */
 	bool auto_managed;
 	bool inherited_on;
-	/* Left clock gated by the boot loader: power gated at sync_state if still unused. */
-	bool boot_clkgated;
 	bool no_auto_enable;
 	bool needs_reset_idle_wait;
 	bool strict_state;
@@ -1103,24 +1101,6 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	}
 
-	/*
-	 * genpd registers a domain that is not on as off, and never powers off a domain it
-	 * holds off. A boot loader can leave one clock gated: still powered, and with no
-	 * consumer to raise it, nothing gates it, through system sleep too. Note a domain
-	 * settled there, both target and actual clock gated and no transition pending; one
-	 * on its way to another state is left as it is. It is gated at sync_state, once its
-	 * consumers have probed (apple_pmgr_ps_sync_state()), not here: a consumer may yet
-	 * take over state the boot loader left in it.
-	 */
-	if (!active && !(ps->genpd.flags & GENPD_FLAG_ALWAYS_ON)) {
-		u32 reg;
-
-		ps->boot_clkgated = !regmap_read(regmap, ps->offset, &reg) &&
-			FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
-			FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
-			!(reg & APPLE_PMGR_BUSY);
-	}
-
 	/* Turn on auto-PM if the domain is already on, unless it must stay off */
 	if (active && !ps->firmware_owned && !ps->inherited_on &&
 	    !ps->no_auto_enable && !ps->auto_managed)
@@ -1792,48 +1772,12 @@ static const struct dev_pm_ops apple_pmgr_ps_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_noirq, apple_pmgr_ps_resume_noirq)
 };
 
-/*
- * All of the domain's direct consumers have probed (fw_devlink). A leaf domain the boot
- * loader left clock gated that no consumer has raised since and that is still clock gated
- * has nothing that uses it: power gate it, so the hardware matches what genpd holds.
- * Skip domains that have subdomains: fw_devlink calls sync_state on a parent as soon as
- * its child apple-pmgr-pwrstate devices probe, before those subdomains' own consumers
- * probe and while a child may still be left clock gated in hardware.
- */
-static void apple_pmgr_ps_sync_state(struct device *dev)
-{
-	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
-	unsigned long flags;
-	u32 reg;
-
-	of_genpd_sync_state(dev->of_node);
-	if (!ps || !ps->boot_clkgated)
-		return;
-
-	spin_lock_irqsave(&ps->genpd.slock, flags);
-	ps->boot_clkgated = false;
-	if (ps->genpd.status == GENPD_STATE_OFF && !atomic_read(&ps->genpd.sd_count) &&
-	    list_empty(&ps->genpd.parent_links) &&
-	    !regmap_read(ps->regmap, ps->offset, &reg) &&
-	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
-	    FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
-	    !(reg & APPLE_PMGR_BUSY)) {
-		dev_dbg(dev, "PS %s: boot clock gated and unused, power gating it\n",
-			ps->genpd.name);
-		if (apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false))
-			dev_warn(dev, "PS %s: cannot power gate it, left as it is\n",
-				 ps->genpd.name);
-	}
-	spin_unlock_irqrestore(&ps->genpd.slock, flags);
-}
-
 static struct platform_driver apple_pmgr_ps_driver = {
 	.probe = apple_pmgr_ps_probe,
 	.driver = {
 		.name = "apple-pmgr-pwrstate",
 		.of_match_table = apple_pmgr_ps_of_match,
 		.pm = pm_sleep_ptr(&apple_pmgr_ps_pm_ops),
-		.sync_state = apple_pmgr_ps_sync_state,
 	},
 };
 

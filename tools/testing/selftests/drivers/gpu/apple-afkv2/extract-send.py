@@ -117,7 +117,9 @@ struct cmd_info {
 };
 struct apple_dcp {
  void *dev; int fw_compat;
- bool quiescing,external,crashed,ext26,afk_tx_closed,afk_rx_failed,sleep_v27_closed;
+ bool quiescing,external,crashed,ext26,afk_tx_closed,afk_rx_failed;
+ enum { DCP_V27_TX_LIVE, DCP_V27_TX_REPLIES,
+        DCP_V27_TX_PANEL_OPEN } sleep_v27_closed;
  int afk_tx_lock; void *rtk;
 };
 static bool dcp_is_ext26(const struct apple_dcp *dcp) { return dcp->ext26; }
@@ -129,6 +131,7 @@ struct afk_ringbuffer {
 struct apple_dcp_afkep {
  struct apple_dcp *dcp;
  bool wire_v2,inline_v2,compact,stopping,tx_paused,rx_paused,rx_failed;
+ bool j516s_panel_service;
  int endpoint,lock,tx_lock; unsigned int tx_active; u16 qe_seq; u8 *command_tags;
  struct afk_ringbuffer txbfr,rxbfr; size_t ext26_command_bytes; unsigned int ext26_command_count;
 };
@@ -404,6 +407,30 @@ int main(void)
  assert(afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received)==-EIO);
  assert(sends==ext_sends+4 && s.users==1);
  free(s.cmds[0].rxbuf);free(s.cmds[0].txbuf);s.cmd_map[0]=0;free(output);
+
+ /* The v27 panel exception only bypasses the sleep gate. */
+ dcp.ext26=false;dcp.crashed=false;timeout=0;
+ ep.inline_v2=true;raw_doorbell_mode=true;
+ tx_rptr=0;tx_wptr=0;
+ ep.j516s_panel_service=true;
+ dcp.sleep_v27_closed=DCP_V27_TX_REPLIES;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-EBUSY);
+ dcp.sleep_v27_closed=DCP_V27_TX_PANEL_OPEN;
+ ep.j516s_panel_service=false;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-EBUSY);
+ assert(!tx_wptr);
+ ep.j516s_panel_service=true;
+ assert(!afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0));
+ u32 panel_wptr=tx_wptr;
+ assert(panel_wptr);
+ ep.tx_paused=true;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-EBUSY);
+ ep.tx_paused=false;dcp.afk_tx_closed=true;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-EBUSY);
+ dcp.afk_rx_failed=true;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-ENOSPC);
+ assert(tx_wptr==panel_wptr);
+ puts("PASS: v27 panel OPEN exception preserves the independent transmit gates");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }
 '''
