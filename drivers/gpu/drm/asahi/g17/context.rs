@@ -450,6 +450,17 @@ impl Context {
     pub(crate) fn status(&self) -> &Arc<VmStatus> {
         &self.status
     }
+
+    /// The firmware this context's VM was created for is gone
+    /// ([`crate::mmu::Vm::outlived_firmware`]). Its client is told, once, that the
+    /// device was lost, as after a restart.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        let outlived = self.vm().outlived_firmware();
+        if outlived && self.status.get() == 0 {
+            self.status.record(EIO);
+        }
+        outlived
+    }
     pub(crate) fn id(&self) -> u32 {
         self.execution.id()
     }

@@ -15,7 +15,7 @@ use crate::g17::{
     job::{Order, Packet},
 };
 use crate::{hw::t8140::queues as cfg, mmu::MAX_EXECUTION_CONTEXTS};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::{
     new_condvar, new_mutex,
     prelude::*,
@@ -924,7 +924,7 @@ pub(crate) struct Pool {
     state: Mutex<State>,
     #[pin]
     released: CondVar,
-    queues: AtomicU32,
+    queues: AtomicU64,
     /// Logical queues admitted at most: each must be able to hold a render pair.
     max_queues: u32,
     /// Logical-queue creation waiting for a returned slot.
@@ -950,7 +950,7 @@ impl Pool {
             pin_init!(Self {
                 state <- new_mutex!(State::new(), "G17 render admission"),
                 released <- new_condvar!("G17 render pair release"),
-                queues: AtomicU32::new(0),
+                queues: AtomicU64::new(0),
                 max_queues,
                 waiters,
                 renders,
@@ -967,7 +967,64 @@ impl Pool {
     }
     /// Logical queues currently counted, including one being created.
     pub(crate) fn queues(&self) -> u32 {
-        self.queues.load(Ordering::Acquire)
+        Self::queue_count(self.queues.load(Ordering::Acquire))
+    }
+
+    fn queue_generation(packed: u64) -> u32 {
+        (packed >> 32) as u32
+    }
+
+    fn queue_count(packed: u64) -> u32 {
+        packed as u32
+    }
+
+    fn pack_queues(generation: u32, count: u32) -> u64 {
+        (u64::from(generation) << 32) | u64::from(count)
+    }
+
+    /// Bump the logical-queue generation and zero the live count. Pre-restore
+    /// [`QueueSlot`] guards keep their old generation and neither inflate
+    /// demand nor subtract from the new counter when they drop.
+    pub(crate) fn reset_queue_slots_after_cold_boot(&self) {
+        loop {
+            let packed = self.queues.load(Ordering::Acquire);
+            let next = Self::pack_queues(Self::queue_generation(packed).wrapping_add(1), 0);
+            if self
+                .queues
+                .compare_exchange(packed, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Subtract one live queue if `generation` is still current. A retired
+    /// slot (generation already bumped) is a no-op, including when the count
+    /// of a later generation is already non-zero.
+    fn release_queue_count(&self, generation: u32) {
+        loop {
+            let packed = self.queues.load(Ordering::Acquire);
+            if Self::queue_generation(packed) != generation {
+                return;
+            }
+            let count = Self::queue_count(packed);
+            if count == 0 {
+                return;
+            }
+            if self
+                .queues
+                .compare_exchange(
+                    packed,
+                    Self::pack_queues(generation, count - 1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
     /// Whether one more logical queue fits, without reserving it. Creators
     /// check before reserving, so a refusal never returns (and notifies) a slot.
@@ -979,7 +1036,7 @@ impl Pool {
     /// pairs.
     pub(crate) fn render_demand(&self, extra_queues: usize) -> usize {
         let state = self.state.lock();
-        let open = self.queues.load(Ordering::Acquire) as usize;
+        let open = self.queues() as usize;
         state.pair_demand(open).saturating_add(extra_queues)
     }
     /// Whether admitting one more logical queue requires reclaiming a warmed
@@ -992,7 +1049,7 @@ impl Pool {
     ) -> bool {
         let state = self.state.lock();
         let cap = render_capacity.min(cfg::RENDER_SLOTS - 1);
-        let open = self.queues.load(Ordering::Acquire) as usize;
+        let open = self.queues() as usize;
         let total = state.total_pair_demand(open).saturating_add(1);
         total > cap && total.saturating_sub(state.reclaimable_siblings_in(reclaimable)) > cap
     }
@@ -1020,9 +1077,10 @@ impl Pool {
         let mut state = self.state.lock();
         state.render_capacity = render_capacity;
         let cap = render_capacity.min(cfg::RENDER_SLOTS - 1);
-        let mut count = self.queues.load(Ordering::Acquire);
+        let mut packed = self.queues.load(Ordering::Acquire);
         let mut reclaimed = false;
         loop {
+            let count = Self::queue_count(packed);
             if count >= self.max_queues {
                 drop(state);
                 if reclaimed {
@@ -1049,19 +1107,20 @@ impl Pool {
                 ));
             }
             match self.queues.compare_exchange(
-                count,
-                count + 1,
+                packed,
+                Self::pack_queues(Self::queue_generation(packed), count + 1),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    let generation = Self::queue_generation(packed);
                     drop(state);
                     if reclaimed {
                         self.returned();
                     }
-                    return Ok(QueueSlot { pool: self.clone() });
+                    return Ok(QueueSlot { pool: self.clone(), generation });
                 }
-                Err(current) => count = current,
+                Err(current) => packed = current,
             }
         }
     }
@@ -1074,7 +1133,7 @@ impl Pool {
         reserve: impl FnOnce(usize) -> Result<(T, bool, usize)>,
     ) -> Result<T> {
         let mut state = self.state.lock();
-        let open = self.queues.load(Ordering::Acquire) as usize;
+        let open = self.queues() as usize;
         let demand = state.pair_demand(open);
         let (value, room, capacity) = reserve(demand)?;
         let grew = (room && !state.build_room) || capacity > state.render_capacity;
@@ -1156,7 +1215,7 @@ impl Pool {
             } else {
                 state.plan(owner, request, ticket)
             };
-            let open_queues = self.queues.load(Ordering::Acquire) as usize;
+            let open_queues = self.queues() as usize;
             if let Some(slot) = state.pick_for(owner, pairs, open_queues, plan) {
                 state.forget_waiter(ticket.take());
                 let record =
@@ -1211,7 +1270,7 @@ impl Pool {
             return Ok(None);
         }
         let plan = state.plan(owner, request, None);
-        let open_queues = self.queues.load(Ordering::Acquire) as usize;
+        let open_queues = self.queues() as usize;
         let Some(slot) = state.pick_for(owner, pairs, open_queues, plan) else {
             return Ok(None);
         };
@@ -1233,7 +1292,7 @@ impl Pool {
             return false;
         }
         let plan = state.plan(owner, request, None);
-        let open_queues = self.queues.load(Ordering::Acquire) as usize;
+        let open_queues = self.queues() as usize;
         state.can_pick_render_for(owner, pairs, open_queues, plan)
     }
     pub(crate) fn warmable_sibling(
@@ -1242,7 +1301,7 @@ impl Pool {
         publishing: u8,
     ) -> Option<RenderLease> {
         let mut state = self.state.lock();
-        let open_queues = self.queues.load(Ordering::Acquire) as usize;
+        let open_queues = self.queues() as usize;
         let candidate = state.warmable_sibling(owner, publishing)?;
         if !state.can_lease_slot(owner, usize::from(candidate), open_queues) {
             return None;
@@ -1338,6 +1397,28 @@ impl Pool {
         state.held = 0;
         drop(state);
         self.returned();
+    }
+
+    /// Bring occupancy back to a fresh probe: every pre-restore tenure is over
+    /// because the firmware is already stopped and the registry has vacated
+    /// the pairs. Marks those owners released, drops leftover lease accounting,
+    /// then reuses [`Self::release_retained_owners_after_processor_stop`].
+    pub(crate) fn reset_occupancy_after_cold_boot(&self) {
+        {
+            let mut state = self.state.lock();
+            for slot in 1..cfg::RENDER_SLOTS {
+                if state.owners[slot] != 0 {
+                    state.released |= 1u64 << slot;
+                }
+            }
+            state.active = 0;
+            state.refs = [0; cfg::RENDER_SLOTS];
+            state.killed_at = [0; cfg::RENDER_SLOTS];
+            state.drained = 0;
+            state.footprints = KVec::new();
+        }
+        self.release_retained_owners_after_processor_stop();
+        self.reset_queue_slots_after_cold_boot();
     }
 
     /// Under the device mutex, each time the runtime puts a pair back: `held` while no other
@@ -1521,19 +1602,23 @@ mod accounting_tests {
             leases.push(pool.reserve_queue().unwrap(), GFP_KERNEL).unwrap();
         }
         assert!(matches!(pool.reserve_queue(), Err(ENOSPC)));
-        assert_eq!(pool.queues.load(Ordering::Acquire), MAX_EXECUTION_CONTEXTS);
+        assert_eq!(pool.queues(), MAX_EXECUTION_CONTEXTS);
         drop(leases.pop());
         let replacement = pool.reserve_queue().unwrap();
         drop(leases);
-        assert_eq!(pool.queues.load(Ordering::Acquire), 1);
+        assert_eq!(pool.queues(), 1);
         drop(replacement);
-        assert_eq!(pool.queues.load(Ordering::Acquire), 0);
+        assert_eq!(pool.queues(), 0);
     }
 }
 
 /// Counted once per userspace logical queue, independently of installed graphs.
 pub(crate) struct QueueSlot {
     pool: Arc<Pool>,
+    /// [`Pool`] generation at reservation. A later cold-boot reset bumps the
+    /// generation, so this slot no longer counts toward demand and drop is a
+    /// no-op on the post-reset counter.
+    generation: u32,
 }
 impl QueueSlot {
     /// The device's admission pool, which lives as long as the firmware session.
@@ -1546,17 +1631,20 @@ impl QueueSlot {
     /// itself.
     ///
     /// [`Availability::notify_own`]: crate::g17::availability::Availability::notify_own
+    #[allow(dead_code)] // Invoked from the kunit tests in this file.
     pub(crate) fn cancel(self, observed: u64) -> u64 {
         let this = core::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is never used or dropped again, so the pool reference moves out once.
+        // SAFETY: `this` is never used or dropped again, so the pool reference
+        // and generation move out once.
         let pool = unsafe { core::ptr::read(&this.pool) };
-        pool.queues.fetch_sub(1, Ordering::AcqRel);
+        let generation = this.generation;
+        pool.release_queue_count(generation);
         pool.waiters.as_ref().map_or(observed, |waiters| waiters.notify_own(observed))
     }
 }
 impl Drop for QueueSlot {
     fn drop(&mut self) {
-        self.pool.queues.fetch_sub(1, Ordering::AcqRel);
+        self.pool.release_queue_count(self.generation);
         if let Some(waiters) = &self.pool.waiters {
             waiters.notify();
         }
@@ -1767,7 +1855,7 @@ impl Pool {
 
 impl Pool {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
-        writeln!(f, "logical_queues used={} total={}", self.queues.load(Ordering::Acquire), self.max_queues)?;
+        writeln!(f, "logical_queues used={} total={}", self.queues(), self.max_queues)?;
         let state = self.state.lock();
         writeln!(f, "render_slots used={} total={} retained={} active={} quarantined={} kill_held={} held={}",
                  state.used().count_ones(), State::MASK.count_ones(), state.retained().count_ones(),
@@ -1877,7 +1965,7 @@ mod fault_capacity_tests {
             assert_eq!(state.active, 0);
             assert_eq!(state.quarantined, 0);
             assert_eq!(state.owners.iter().enumerate().filter(|(slot, id)| **id != 0 && state.released & (1u64 << slot) == 0).count(), 0);
-            assert_eq!(pool.queues.load(Ordering::Acquire), 0);
+            assert_eq!(pool.queues(), 0);
         }
     }
 

@@ -994,7 +994,7 @@ unsafe extern "C" {
 
 /// DT-selected memory-demand provider. Its independent allocation outlives a
 /// detached provider; a device link orders supplier removal and suspend.
-pub(super) struct Demand(*mut core::ffi::c_void);
+pub(super) struct Demand(core::sync::atomic::AtomicPtr<core::ffi::c_void>);
 
 // SAFETY: the provider's leaf spinlock serializes all access; no GPU callback.
 unsafe impl Send for Demand {}
@@ -1009,28 +1009,45 @@ impl Demand {
         if ret < 0 {
             Err(kernel::error::Error::from_errno(ret))
         } else {
-            Ok(Self(out))
+            Ok(Self(core::sync::atomic::AtomicPtr::new(out)))
         }
     }
 
+    /// Moves the provider reference out, leaving this one without a provider. Taking a new
+    /// reference isn't possible while devices resume: it adds a device link.
+    pub(super) fn take(&self) -> Self {
+        Self(core::sync::atomic::AtomicPtr::new(
+            self.0.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel),
+        ))
+    }
+
+    fn ptr(&self) -> *mut core::ffi::c_void {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub(super) fn has_provider(&self) -> bool {
-        !self.0.is_null()
+        !self.ptr().is_null()
     }
 
     pub(super) fn set_active(&self, active: bool) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
-        unsafe { asahi_clpc_gpu_set_active(self.0, active) };
+        unsafe { asahi_clpc_gpu_set_active(self.ptr().cast(), active) };
     }
 
     pub(super) fn set_busy(&self, permille: u32) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
-        unsafe { asahi_clpc_gpu_set_busy(self.0, permille.min(1000) as core::ffi::c_uint) };
+        unsafe {
+            asahi_clpc_gpu_set_busy(
+                self.ptr().cast(),
+                permille.min(1000) as core::ffi::c_uint,
+            )
+        };
     }
 }
 
 impl Drop for Demand {
     fn drop(&mut self) {
         // SAFETY: releases exactly the reference returned by get, clearing demand first.
-        unsafe { asahi_clpc_gpu_put(self.0) };
+        unsafe { asahi_clpc_gpu_put(self.ptr().cast()) };
     }
 }

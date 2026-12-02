@@ -830,6 +830,9 @@ struct Firmware {
     init: initdata::InitData,
     _render_global: mmu::Vm,
     _pm_metrics: Arc<KernelObject>,
+    /// Translation memory a hibernation image needs to boot the firmware again:
+    /// `Some` from `.freeze` until `.thaw` or `.restore` ([`sleep`]).
+    hib: Option<mmu::ReservedCopy>,
     uat: Arc<mmu::Uat>,
 }
 
@@ -861,6 +864,28 @@ impl Drop for Firmware {
 }
 
 impl Firmware {
+    /// Parks every running instance before its CPU stops: the AP side goes
+    /// quiesced and the firmware to sleep, each acknowledged. An instance that
+    /// does not answer in time only gets a warning: its CPU stops anyway.
+    fn park(&mut self) {
+        let dev = self.primary.state.shared.dev.clone();
+        for role in [Role::Secondary, Role::Primary] {
+            let coprocessor = match role {
+                Role::Primary => &mut self.primary,
+                Role::Secondary => match self.secondary.as_mut() {
+                    Some(secondary) => secondary,
+                    None => continue,
+                },
+            };
+            if !coprocessor.running {
+                continue;
+            }
+            if let Err(error) = coprocessor.rtkit.with(|rtkit| rtkit.shutdown()) {
+                dev_warn!(dev.as_ref(), "GPU firmware {:?} did not park: {:?}\n", role, error);
+            }
+        }
+    }
+
     /// The firmware's fixed timestamp window, on the older firmware graph; `None` on M5's graph.
     fn timestamp_window(&self) -> Option<Range<u64>> {
         (!self.uat.is_m5()).then_some(hw::t8140::dynamic::TIMESTAMP_WINDOW)
@@ -1649,6 +1674,8 @@ static BELOW_FULL_COUNT: AtomicU32 = AtomicU32::new(0);
 pub(crate) unsafe fn init() {
     // SAFETY: Single-call module initialization invariant upheld by caller.
     unsafe { EFFORT_TARGETS.init() };
+    // SAFETY: As above.
+    unsafe { sleep::init() };
 }
 
 fn register_effort_target(shared: &Arc<Shared>) {
@@ -1763,6 +1790,21 @@ impl Shared {
     fn queue_events(self: &Arc<Self>) {
         self.housekeeping.store(true, Ordering::Release);
         self.queue_event_records();
+    }
+
+    /// After a hibernation cold boot: the freeze path cancelled the poll, idle
+    /// and housekeeping timers and the rescan hrtimer. Re-arm them the way a
+    /// fresh probe does after `queue_events`.
+    fn rearm_after_cold_boot(self: &Arc<Self>) {
+        self.housekeeping_ns.store(0, Ordering::Release);
+        self.cancel_rescan();
+        self.queue_events();
+        self.queue_poll();
+        self.queue_housekeeping(1_000_000);
+        // wait_render_busy blocks on this same Availability. Advance it after
+        // the cold boot so a sample taken against the pre-image generation does
+        // not wait for a wakeup that belongs to the old epoch.
+        self.renders.notify();
     }
 
     /// Queues the event worker for firmware records alone: completions, or records that arrived
@@ -2022,6 +2064,8 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
     ) -> Result<Arc<Gpu>> {
+        // A probe after an unbind finds the domain off.
+        sleep::power_for_probe(pdev.as_ref())?;
         let calibration = if cfg.chip_id == crate::hw::t6040::CHIP_ID {
             Some(calibration::Calibration::read(dev).inspect_err(|_| {
                 dev_err!(
@@ -2587,6 +2631,7 @@ impl Gpu {
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: session_metrics,
+                hib: None,
                 uat,
             }),
             GFP_KERNEL,
@@ -2794,6 +2839,7 @@ impl Gpu {
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: Arc::new(pm_metrics, GFP_KERNEL)?,
+                hib: None,
                 uat,
             }),
             GFP_KERNEL,

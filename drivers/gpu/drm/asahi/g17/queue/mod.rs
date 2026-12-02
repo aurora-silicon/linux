@@ -586,7 +586,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             if !self.backend.supports_submission() {
                 return Err(ENOTSUPP);
             }
-            if self.context.status().get() != 0 {
+            if self.context.outlived_firmware() || self.context.status().get() != 0 {
                 return Err(EIO);
             }
             self.prepare_submission(bytes, objects, &mut scratch)?;

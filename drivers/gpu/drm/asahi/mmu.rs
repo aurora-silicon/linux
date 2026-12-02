@@ -365,6 +365,33 @@ struct Handoff {
 
 const HANDOFF_SIZE: usize = size_of::<Handoff>();
 
+/// The no-map regions holding page tables, in [`pgtable::ReservedTables`] order. The first holds
+/// the roots the firmware builds while it boots; the second is the table beneath the kernel
+/// window, whose entries name the host's own tables.
+const RESERVED_TABLES: [&CStr; 2] = [c"pagetables", c"l2-pagetables"];
+
+/// The reserved table the host maps the kernel window's objects beneath.
+const KERNEL_WINDOW_TABLE: usize = 1;
+
+/// A copy of the translation memory a hibernation image does not hold: the context table and
+/// the reserved tables. Allocated before the firmware stops, filled at the last step before the
+/// image ([`Uat::save_reserved`]).
+pub(crate) struct ReservedCopy {
+    ttbs: KVVec<u8>,
+    tables: KVec<KVVec<u8>>,
+}
+
+/// Entries of one reserved table after a cold boot, compared with the copy.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ReservedMerge {
+    /// Entries the firmware wrote where the copy has none.
+    pub(crate) added: u32,
+    /// Entries of the copy the boot did not keep, written back.
+    pub(crate) restored: u32,
+    /// Entries the boot set to another value than the copy.
+    pub(crate) conflicts: u32,
+}
+
 /// One VM slot in the TTBAT
 #[repr(C)]
 struct SlotTTBS {
@@ -1240,9 +1267,13 @@ impl VmInner {
         let _mutation = self.mapping_mutation();
         // Allocate detached RAM tables before excluding the firmware. The shadow L2 is not
         // the reserved shared-L2; only final leaf stores below already linked L3s are live.
-        self.page_table.prepare_map(node.start()..end)?;
+        self.page_table.prepare_map(node.start()..end).map_err(|error| {
+            error
+        })?;
         let uat_inner = self.uat_inner.clone();
-        let handoff = uat_inner.lock_m4_upper(self.is_kernel)?;
+        let handoff = uat_inner.lock_m4_upper(self.is_kernel).map_err(|error| {
+            error
+        })?;
         // Refuse a range holding another mapping's leaves before writing anything: the
         // discard below clears the whole range.
         if let Err(error) = self.page_table.ensure_unmapped(node.start()..end) {
@@ -1362,6 +1393,8 @@ pub(crate) struct Vm {
     /// The UAT this VM was created on, the same one [`VmInner`] holds. Kept here so that
     /// [`Vm::mark_binding_published`] reaches it without the VM reservation.
     uat_inner: Arc<UatInner>,
+    /// [`UatInner::firmware_epoch`] when this VM was created.
+    firmware_epoch: u32,
 }
 no_debug!(Vm);
 
@@ -1388,6 +1421,9 @@ struct ExecutionRoot {
     inner: Arc<UatInner>,
     id: u8,
     generation: u8,
+    /// [`UatInner::firmware_epoch`] when this root was published. A later
+    /// rebuild of the firmware has already cleared the slot.
+    epoch: u32,
     low: u64,
     high: u64,
 }
@@ -1453,8 +1489,16 @@ impl ExecutionRoot {
             return;
         }
         let id = usize::from(self.id);
+        // The firmware was rebuilt after this root was published: the context
+        // table was already cleared. Do not touch a slot a new client may own.
+        if self.inner.firmware_epoch.load(Ordering::Acquire) != self.epoch {
+            return;
+        }
         let release = {
             let inner = self.inner.lock();
+            if self.inner.firmware_epoch.load(Ordering::Acquire) != self.epoch {
+                return;
+            }
             inner.handoff_lock();
             let roots = &inner.ttbs()[id];
             let low = roots.ttb0.load(Ordering::Acquire);
@@ -2102,7 +2146,8 @@ impl Drop for KernelMapping {
             }
         };
         let _mutation = owner.mapping_mutation();
-        if owner.page_table.unmap_pages(self.iova_range()).is_err() {
+        let unmap_err = owner.page_table.unmap_pages(self.iova_range()).err();
+        if unmap_err.is_some() {
             if self.0.uat_inner.m4_adopted {
                 self.0.uat_inner.failed.store(true, Ordering::Release);
                 dev_err!(
@@ -2118,6 +2163,9 @@ impl Drop for KernelMapping {
                 self.size()
             );
         }
+        // Invariant: never free a drm_mm node while its leaves are still live.
+        // A leftover leaf on a hole is a silent prepare_map EBUSY. If unmap
+        // could not clear them, keep the VA reserved (no firmware command).
 
         drop(upper_handoff);
 
@@ -2143,7 +2191,8 @@ impl Drop for KernelMapping {
             private.fetch_sub(self.0.mapped_size as u64, Ordering::Relaxed);
         }
         // SAFETY: Every normal path reaches this exactly once, after all GPUVM locks have
-        // been released. Uncertain M4 paths return earlier, retaining the node and its pins.
+        // been released. Uncertain M4 paths, and a live leaf after unmap, return earlier
+        // and retain the node and its pins.
         unsafe { ManuallyDrop::drop(&mut self.0) };
     }
 }
@@ -2277,6 +2326,9 @@ struct UatInner {
     m4_adopted: bool,
     /// An uncertain mapping/root is retained; future M4 allocation and publication fail.
     failed: AtomicBool,
+    /// Moves on when the firmware boots afresh knowing none of the clients' address spaces:
+    /// the VMs created before then run nothing any more ([`Vm::outlived_firmware`]).
+    firmware_epoch: AtomicU32,
     /// Clean page tables to the point of coherency for a walker that does not snoop the CPU
     /// caches: [`Uat::new_adopted`], and [`UatQuirks::clean_tables`] otherwise.
     clean_poc: bool,
@@ -2601,6 +2653,7 @@ impl Vm {
         let dummy_obj = gem::new_kernel_object(&dev, UAT_PGSZ)?;
         let is_kernel = ttb.is_some();
         let narrow_pool_window = uat_inner.quirks.narrow_pool_window;
+        let firmware_epoch = uat_inner.firmware_epoch.load(Ordering::Acquire);
 
         let page_table = if let Some(ttb) = ttb {
             UatPageTable::new_with_ttb(
@@ -2701,6 +2754,7 @@ impl Vm {
             private_bytes: Arc::new(AtomicU64::new(0), GFP_KERNEL)?,
             narrow_pool_window,
             uat_inner,
+            firmware_epoch,
         })
     }
 
@@ -2997,12 +3051,18 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency().map_err(|error| {
+            error
+        })?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
-            let binding = self.device_binding.enter()?;
+            let binding = self.device_binding.enter().map_err(|error| {
+                error
+            })?;
             let dev = binding.device();
-            let lease = crate::gem::held_sg_table(gem, dev)?.into_lease();
+            let lease = crate::gem::held_sg_table(gem, dev).map_err(|error| {
+                error
+            })?.into_lease();
             let bo = self.gpuvm.obtain(
                 gem,
                 pin_init!(VmBoData {
@@ -3753,6 +3813,7 @@ impl Uat {
                 firmware: UatFirmware::Handoff,
                 m4_adopted: !map_kernel_to_user,
                 failed: AtomicBool::new(false),
+                firmware_epoch: AtomicU32::new(0),
                 // The G15 UAT walker does not snoop the CPU caches.
                 clean_poc: true,
                 reserved: None,
@@ -4153,6 +4214,7 @@ impl Uat {
                     inner: self.inner.clone(),
                     id: id as u8,
                     generation,
+                    epoch: self.inner.firmware_epoch.load(Ordering::Acquire),
                     low,
                     high,
                 },
@@ -4214,6 +4276,8 @@ impl Uat {
             crate::hw::t8140::dynamic::upper(range)
         }
     }
+
+
 
     /// Canonical lower objects are aliased into every owning client VM.
     /// Sparse VA reservation has no physical-memory cost.
@@ -4327,6 +4391,188 @@ impl Uat {
         Ok(())
     }
 
+    /// Allocates the copy of the translation memory a hibernation image does not hold.
+    pub(crate) fn reserved_copy(&self) -> Result<ReservedCopy> {
+        let mut tables = KVec::new();
+        if let Some(reserved) = self.inner.reserved.as_deref() {
+            for map in reserved.regions() {
+                tables.push(KVVec::from_elem(0u8, map.size(), GFP_KERNEL)?, GFP_KERNEL)?;
+            }
+        }
+        Ok(ReservedCopy {
+            ttbs: KVVec::from_elem(0u8, SLOTS_SIZE, GFP_KERNEL)?,
+            tables,
+        })
+    }
+
+    /// Copies the context table and the reserved tables, with the firmware stopped and nothing
+    /// mapped or bound any more.
+    pub(crate) fn save_reserved(&self, copy: &mut ReservedCopy) {
+        let inner = self.inner.lock();
+        let ttbs = inner.ttbs().as_ptr().cast::<u8>();
+        pgtable::clean_invalidate_poc(ttbs, SLOTS_SIZE);
+        pgtable::poc_barrier();
+        // SAFETY: Both are `SLOTS_SIZE` bytes and don't overlap.
+        unsafe { core::ptr::copy_nonoverlapping(ttbs, copy.ttbs.as_mut_ptr(), SLOTS_SIZE) };
+        if let Some(reserved) = self.inner.reserved.as_deref() {
+            for (map, buf) in reserved.regions().zip(copy.tables.iter_mut()) {
+                let size = map.size().min(buf.len());
+                pgtable::clean_invalidate_poc(map.ptr(), size);
+                pgtable::poc_barrier();
+                // SAFETY: Both are at least `size` bytes and don't overlap.
+                unsafe { core::ptr::copy_nonoverlapping(map.ptr(), buf.as_mut_ptr(), size) };
+            }
+        }
+    }
+
+    /// The firmware boots afresh and keeps none of the clients' address spaces: every VM
+    /// created until now is lost to its client ([`Vm::outlived_firmware`]).
+    pub(crate) fn outlive_client_vms(&self) {
+        self.inner.firmware_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Before a cold boot on a restored image: the handoff starts afresh, the context table and
+    /// the kernel window's table go back as the image left them, and contexts 0 and 1 name the
+    /// kernel roots again, as [`Uat::new`] leaves them for a boot. The roots stay as this boot
+    /// handed them over: the firmware builds them while booting.
+    pub(crate) fn restore_reserved(&self, copy: &ReservedCopy) -> Result {
+        let ttb0 = self.kernel_lower_vm.ttb();
+        let ttb1 = self.kernel_vm.ttb();
+        let inner = self.inner.lock();
+        inner
+            .handoff()
+            .init(
+                self.inner.firmware,
+                self.inner.quirks.handoff_slot,
+                self.inner.quirks.handoff_unk2,
+            )?;
+        let clean = self.inner.quirks.clean_tables;
+        if clean {
+            pgtable::clean_poc(core::ptr::from_ref(inner.handoff()).cast::<u8>(), HANDOFF_SIZE);
+            pgtable::poc_barrier();
+        }
+        inner.handoff_lock();
+        let ttbs = inner.ttbs();
+        let saved = copy.ttbs.as_ptr().cast::<u64>();
+        for (index, ctx) in ttbs.iter().enumerate() {
+            // SAFETY: The copy holds `UAT_NUM_CTX` pairs of words.
+            let (low, high) = unsafe {
+                (saved.add(2 * index).read_unaligned(), saved.add(2 * index + 1).read_unaligned())
+            };
+            ctx.ttb0.store(low, Ordering::Relaxed);
+            ctx.ttb1.store(high, Ordering::Relaxed);
+        }
+        ttbs[0].ttb0.store(ttb0 | TTBR_VALID, Ordering::SeqCst);
+        ttbs[0].ttb1.store(ttb1 | TTBR_VALID, Ordering::SeqCst);
+        if matches!(self.inner.firmware, UatFirmware::PublishedRoots { .. }) {
+            let alias = &ttbs[KERNEL_ALIAS_CTX];
+            alias.ttb0.store(tagged_root(ttb0, KERNEL_ALIAS_CTX), Ordering::SeqCst);
+            alias.ttb1.store(tagged_root(ttb1, KERNEL_ALIAS_CTX), Ordering::SeqCst);
+        }
+        if clean {
+            pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
+            pgtable::poc_barrier();
+        }
+        inner.handoff_unlock();
+        core::mem::drop(inner);
+        if let Some(reserved) = self.inner.reserved.as_deref() {
+            if let (Some(map), Some(buf)) =
+                (reserved.regions().nth(KERNEL_WINDOW_TABLE), copy.tables.get(KERNEL_WINDOW_TABLE))
+            {
+                let size = map.size().min(buf.len());
+                // SAFETY: The firmware is stopped; both are at least `size` bytes.
+                unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), map.ptr(), size) };
+                pgtable::clean_poc(map.ptr(), size);
+                pgtable::poc_barrier();
+            }
+        }
+        mem::sync();
+        mem::tlbi_all();
+        mem::sync();
+        Ok(())
+    }
+
+    /// After the cold boot built the firmware's tables: compares each reserved table with the
+    /// copy, and writes back the kernel window's entries the boot did not keep. An entry the
+    /// boot set to another value there is a conflict and fails the restore.
+    pub(crate) fn merge_reserved(&self, copy: &ReservedCopy) -> Result<[ReservedMerge; 2]> {
+        let mut result = [ReservedMerge::default(); 2];
+        let Some(reserved) = self.inner.reserved.as_deref() else {
+            return Ok(result);
+        };
+        for (index, (map, buf)) in reserved.regions().zip(copy.tables.iter()).enumerate() {
+            let count = map.size().min(buf.len()) / size_of::<u64>();
+            let window = index == KERNEL_WINDOW_TABLE;
+            let merge = &mut result[index.min(1)];
+            for entry in 0..count {
+                // SAFETY: In bounds of both; table entries are only accessed as atomics.
+                let (live, saved) = unsafe {
+                    (
+                        &*map.ptr().cast::<AtomicU64>().add(entry),
+                        buf.as_ptr().cast::<u64>().add(entry).read_unaligned(),
+                    )
+                };
+                let now = live.load(Ordering::Relaxed);
+                if now == saved {
+                    continue;
+                }
+                if saved == 0 {
+                    merge.added += 1;
+                } else if now == 0 {
+                    merge.restored += 1;
+                    if window {
+                        live.store(saved, Ordering::Relaxed);
+                    }
+                } else {
+                    merge.conflicts += 1;
+                }
+            }
+            if window {
+                pgtable::clean_poc(map.ptr(), count * size_of::<u64>());
+                pgtable::poc_barrier();
+            }
+        }
+        mem::sync();
+        mem::tlbi_all();
+        mem::sync();
+        if result[KERNEL_WINDOW_TABLE].conflicts != 0 {
+            return Err(EIO);
+        }
+        Ok(result)
+    }
+
+
+    /// After the clients' address spaces were declared lost: drop their context-table
+    /// slots, write the table and the handoff back to the point of coherency, and
+    /// invalidate the GPU TLB, so a new client's walk does not see a stale or uncached
+    /// TTB.
+    pub(crate) fn reset_outlived_contexts(&self) {
+        let inner = self.inner.lock();
+        inner.handoff_lock();
+        let ttbs = inner.ttbs();
+        for index in 0..UAT_NUM_CTX {
+            if EXECUTION_CONTEXT_MASK & (1u64 << index) == 0 {
+                continue;
+            }
+            ttbs[index].ttb0.store(0, Ordering::Release);
+            ttbs[index].ttb1.store(0, Ordering::Release);
+        }
+        if inner.quirks.clean_tables || inner.clean_poc {
+            pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
+            pgtable::clean_poc(core::ptr::from_ref(inner.handoff()).cast::<u8>(), HANDOFF_SIZE);
+            pgtable::poc_barrier();
+        }
+        inner.handoff_unlock();
+        core::mem::drop(inner);
+        let mut inner = self.inner.lock();
+        inner.execution_contexts &= !EXECUTION_CONTEXT_MASK;
+        core::mem::drop(inner);
+        mem::sync();
+        mem::tlbi_all();
+        mem::sync();
+    }
+
+
     /// Discards the CPU's cached lines of the no-map table regions after the firmware built its
     /// root there during boot (`UatQuirks::reserved_tables`; see `ReservedTables::invalidate`).
     pub(crate) fn invalidate_reserved_tables(&self) {
@@ -4384,6 +4630,7 @@ impl Uat {
                 firmware,
                 m4_adopted: false,
                 failed: AtomicBool::new(false),
+                firmware_epoch: AtomicU32::new(0),
                 clean_poc: quirks.clean_tables,
                 quirks,
                 reserved,
@@ -4438,7 +4685,7 @@ impl Uat {
         let of_node = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
         let reserved = if quirks.reserved_tables {
             let mut tables = pgtable::ReservedTables::new();
-            for name in [c"pagetables", c"l2-pagetables"] {
+            for name in RESERVED_TABLES {
                 let res = of_node.reserved_mem_region_to_resource_byname(name)?;
                 // SAFETY: The boot loader reserved these regions (no-map) for the firmware's
                 // page tables; they stay reserved until reboot.
@@ -4578,6 +4825,12 @@ impl Drop for Uat {
 }
 
 impl Vm {
+    /// The firmware this VM was created for is gone: firmware booted afresh knows none of the
+    /// address spaces from before it, so nothing of this VM runs any more.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        self.uat_inner.firmware_epoch.load(Ordering::Acquire) != self.firmware_epoch
+    }
+
     /// Diagnostic reservation occupancy (including guards), not a placement promise.
     /// Removal can progress between queries; allocations are excluded by the VM lock.
     pub(crate) fn capacity(&self, range: Range<u64>) -> Result<(u64, u64)> {
