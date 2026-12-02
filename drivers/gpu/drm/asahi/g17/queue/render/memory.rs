@@ -136,7 +136,10 @@ impl Graph {
         pointers: fw::variant::PointerLayout,
         records: usize,
     ) -> Result<Self> {
-        let prot = mmu::PROT_GPU_FW_SHARED_RW;
+        // The kernel's mappings of a pair's command storage and queue records sit in the upper
+        // half, which every execution context includes: only the firmware reaches them there.
+        // The GPU reads command storage only through the read-only aliases below.
+        let prot = mmu::PROT_FW_SHARED_RW;
         let m5 = alloc.uat.is_m5();
         if records < RECORDS || records > RECORDS_MAX || (!m5 && records != RECORDS) {
             return Err(EINVAL);
@@ -148,14 +151,12 @@ impl Graph {
             else { TA_BYTES + FRAGMENT_BYTES };
         let graph_size = if records > RECORDS { GRAPH_SIZE_MAX } else { GRAPH_SIZE };
         let config_size = if records > RECORDS { CONFIG_SIZE_LARGE } else { CONFIG_SIZE };
-        // The GPU reads command storage only through the read-only aliases below. On M5 the
-        // kernel mapping, in the upper half every execution context includes, is firmware-only.
         let descriptors = pool.allocate(
             alloc,
             Family::Descriptor,
             bytes,
             bytes,
-            if m5 { mmu::PROT_FW_SHARED_RW } else { prot },
+            prot,
             cpu,
         )?;
         let ta = Aliases::new(&descriptors, alloc, context.vm(),

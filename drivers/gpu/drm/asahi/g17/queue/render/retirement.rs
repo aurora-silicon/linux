@@ -402,6 +402,14 @@ impl<T> Tracker<T> {
             self.entries[self.head].as_mut()
         }
     }
+    /// The entry `index` places behind the front.
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len {
+            return None;
+        }
+        let cap = self.entries.len();
+        self.entries[(self.head + index) % cap].as_mut()
+    }
     pub(crate) fn back(&self) -> Option<&T> {
         if self.len == 0 {
             None

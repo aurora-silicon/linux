@@ -28,6 +28,9 @@ properties:
       - items:
           - const: apple,t6040-display-power
           - const: apple,t6041-display-power
+      - items:
+          - const: apple,t8112-display-power
+          - const: apple,t8103-display-power
 
   reg:
     minItems: 1
@@ -116,7 +119,8 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,t8103-display-power
+          contains:
+            const: apple,t8103-display-power
     then:
       # T8103's display has no retention words and its PMC no count of the coprocessors.
       properties:
