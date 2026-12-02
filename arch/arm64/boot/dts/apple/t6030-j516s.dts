@@ -19,6 +19,10 @@
 	compatible = "apple,j516s", "apple,t6030", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Pro, Nov 2023)";
 
+	aliases {
+		sep = &sep;
+	};
+
 	chosen {
 		asahi,t6030-dispext = "1";
 	};
@@ -87,4 +91,28 @@
 		compatible = "apple,t6030-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
 	};
+};
+
+&sep_dart {
+	apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	/*
+	 * macOS 27.2's DART-SEP wake restore order (HV recs 1402240..1402320).
+	 */
+	apple,sleep-restore = <0x210 0x0>, <0x20c 0x9e0001ff>,
+			      <0x220 0xf0f0f>, <0x224 0x80808>,
+			      <0x300 0x1>, <0x308 0x10000000>,
+			      <0x310 0x3fffffff>, <0x318 0x1>,
+			      <0x320 0x1f00000>, <0x328 0x1f0bfff>;
+	apple,sleep-restore-late = <0x80 0x0>, <0x228 0x3f3f3f3f>,
+				   <0x22c 0x1010101>, <0x104 0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
 };
