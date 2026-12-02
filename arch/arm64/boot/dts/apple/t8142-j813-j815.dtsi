@@ -270,6 +270,8 @@
 			apple,smc = <&smc>;
 			apple,power-key-id = "PPSM";
 			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
 			apple,low-power-capacity-ceiling;
 			apple,energy-monitor = <&cpu_energy>;
 			/*

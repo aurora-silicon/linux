@@ -289,6 +289,7 @@
 			<AIC_IRQ 943 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr_0 0>;
 		power-domains = <&ps_scodec>;
+		resets = <&ps_scodec>;
 	};
 
 	m2_dart_apr_0: iommu@27d028000 {
