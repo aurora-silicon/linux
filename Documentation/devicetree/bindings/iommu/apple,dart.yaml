@@ -162,6 +162,12 @@ properties:
       The last word of each filter entry, one per range in apple,dapf-ranges.
       1 where absent.
 
+  apple,dapf-r0:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The config word of each filter entry, the one written last, one per
+      range in apple,dapf-ranges. 0x31 where absent.
+
   apple,restore-on-power-up:
     type: boolean
     description:

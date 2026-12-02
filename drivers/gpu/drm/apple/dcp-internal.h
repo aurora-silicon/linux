@@ -715,6 +715,10 @@ struct apple_dcp {
 	struct dcp_iboot *iboot;
 	/* Bumped by every iomfb poweron; see afk_compact_slot(). */
 	u32 afk_power_gen;
+	/* Serializes session-wide AFK TX fence, early-RX overflow, and TX commit. */
+	spinlock_t afk_tx_lock;
+	bool afk_tx_closed;
+	bool afk_rx_failed;
 	/*
 	 * AFK endpoints the bootloader left running, bit N for endpoint
 	 * 0x20 + N, from its hand-off: afk_start() stops each before its
@@ -1014,6 +1018,12 @@ struct apple_dcp {
 	bool output_edr;
 	bool edr_sent;
 	/*
+	 * Firmware 27.2 acked colour manager mode 0 after this PQ mode set on
+	 * an unpaired external display (dcp_v27_set_cm_mode()); every mode
+	 * set, power off and sleep clears it.
+	 */
+	bool pq_cm_mode0;
+	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()).
@@ -1037,6 +1047,22 @@ struct apple_dcp {
 	bool active;
 	/* A successful initial enable keeps the H17P pipe running across DPMS. */
 	bool pipe_enabled_h17p;
+	/* External DCP runtime idle power-gating (when no display/cable attached) */
+	struct mutex ext_idle_lock;
+	struct delayed_work ext_idle_wq;
+	enum {
+		DCP_EXT_IDLE_ON,
+		DCP_EXT_IDLE_OFF,
+		DCP_EXT_IDLE_FAILED,
+		DCP_EXT_IDLE_CLOSED,
+	} ext_idle_state;
+	int ext_idle_err;
+	unsigned int ext_idle_audio_users;
+	bool ext_idle_armed;
+	bool ext_idle_paused;
+	bool ext_idle_domains_off;
+	bool ext_idle_initialized;
+
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
 

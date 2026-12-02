@@ -517,6 +517,36 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 	apple_sleep_wdt_unregister(&st->dev2);
 }
 
+static bool apple_sleep_test_spmi_wake_armed(struct device *dev, unsigned int hwirq)
+{
+	const unsigned long *armed = dev_get_drvdata(dev);
+
+	return test_bit(hwirq, armed);
+}
+
+static void apple_sleep_test_t6050_spmi_ack(struct kunit *test)
+{
+	DECLARE_BITMAP(armed, 32 * T6050_SPMI_SRC_WORDS) = {};
+	struct device bus = { .driver_data = armed };
+	u32 first = BIT(2) | BIT(11) | BIT(15);
+	u32 later = BIT(4) | BIT(31);
+
+	set_bit(2, armed);
+	set_bit(15, armed);
+	set_bit(127, armed);
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(first, 0, &bus,
+						apple_sleep_test_spmi_wake_armed), (u32)BIT(11));
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(later, 3, &bus,
+						apple_sleep_test_spmi_wake_armed), (u32)BIT(4));
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(later, 2, &bus,
+						apple_sleep_test_spmi_wake_armed), later);
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(first, 0, NULL,
+						apple_sleep_test_spmi_wake_armed), first);
+	bitmap_zero(armed, 32 * T6050_SPMI_SRC_WORDS);
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(first, 0, &bus,
+						apple_sleep_test_spmi_wake_armed), first);
+}
+
 struct apple_sleep_test_apcie_child {
 	int devfn;
 	int slot;
@@ -713,13 +743,70 @@ static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
 	apple_sleep_usb_slp_ddr(true);
 	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
 
-	/* Only T8112 enables coprocessor SLP_DDR votes among matched profiles. */
+	/* Only T8112 and T8122 enable coprocessor SLP_DDR votes among matched profiles. */
 	for (const struct of_device_id *id = apple_sleep_of_match; id->compatible[0]; id++) {
 		const struct apple_sleep_soc *soc = id->data;
-		bool want = !strcmp(id->compatible, "apple,t8112-sleep");
+		bool want = !strcmp(id->compatible, "apple,t8112-sleep") ||
+			    !strcmp(id->compatible, "apple,t8122-sleep");
 
 		KUNIT_EXPECT_EQ_MSG(test, soc->coproc_slp_ddr, want, "%s", id->compatible);
 	}
+}
+
+/* T8103 refuses S2R entry when SEP or AOP is unbound or SEP has no stop callback. */
+static void apple_sleep_test_t8103_gates(struct kunit *test)
+{
+	const struct apple_sleep_soc *soc = &t8103_sleep_soc;
+	struct apple_sleep *s;
+	bool saw_sep = false, saw_aop = false;
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
+	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
+	for (i = 0; i < soc->ngate_coprocs; i++) {
+		const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+
+		KUNIT_ASSERT_NOT_NULL(test, g->compatible);
+		KUNIT_EXPECT_TRUE(test, g->strict_unbound);
+		if (!strcmp(g->compatible, "apple,sep"))
+			saw_sep = true;
+		else if (!strcmp(g->compatible, "apple,t8103-aop"))
+			saw_aop = true;
+	}
+	KUNIT_EXPECT_TRUE(test, saw_sep);
+	KUNIT_EXPECT_TRUE(test, saw_aop);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+
+	s->soc = soc;
+	s->gate_count = 2;
+	s->gate[0] = (struct apple_sleep_gate){
+		.name = "sep",
+		.bound = true,
+		.sep = true,
+		.strict_unbound = true,
+	};
+	s->gate[1] = (struct apple_sleep_gate){
+		.name = "aop",
+		.bound = true,
+		.strict_unbound = true,
+	};
+
+	/* SEP bound without registered stop callback must refuse. */
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, false));
+
+	/* Both SEP (with stop callback) and AOP bound must pass. */
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+
+	/* Unbound SEP must refuse even if a stop callback exists. */
+	s->gate[0].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+	s->gate[0].bound = true;
+
+	/* Unbound AOP must refuse. */
+	s->gate[1].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
 }
 
 static struct kunit_case apple_sleep_test_cases[] = {
@@ -736,9 +823,11 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
+	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	{}
 };
 

@@ -3044,7 +3044,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
             '\t\tif ((wanted & PCIE_LINK_STATE_L1_SS_PCIPM) & ~deferred_state) {'),
         'drop-worker-err-rearm-deferred': (
             '\t\tif (!(READ_ONCE(link->aspm_sleep_disable) &\n'
-            '\t\t      PCIE_LINK_STATE_L1SS))\n'
+            '\t\t      (PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1SS)))\n'
             '\t\t\tWRITE_ONCE(parent->aspm_pcipm_deferred, 1);',
             '\t\tif (false)\n'
             '\t\t\tWRITE_ONCE(parent->aspm_pcipm_deferred, 1);'),

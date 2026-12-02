@@ -422,6 +422,7 @@ struct apple_dart {
 	void __iomem *dapf;
 	u64 *dapf_ranges;
 	u32 *dapf_r20;
+	u32 *dapf_r0;
 	unsigned int dapf_count;
 	/*
 	 * T8020 layout: the entries the loader left programmed, read back at probe, and how
@@ -5869,8 +5870,9 @@ static void apple_dart_sleep_cfg_read(struct apple_dart *dart, u32 *cfg)
 /*
  * The DART's address filter, which the loader programs and a real sleep clears: one entry
  * per range, 0x40 apart, written in the order the loader writes them.
- * apple,dapf-ranges gives start and end pairs from the ADT's dapf-instance-0, and the
- * optional apple,dapf-r20 each entry's last word, 1 if absent.
+ * apple,dapf-ranges gives start and end pairs from the ADT's dapf-instance-0, the
+ * optional apple,dapf-r20 each entry's last word, 1 if absent, and the optional
+ * apple,dapf-r0 each entry's config word, DART_DAPF_CONFIG if absent.
  */
 #define DART_DAPF_LOCK		0x208
 #define DART_DAPF_LOCKED	BIT(2)
@@ -5993,6 +5995,7 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 	 */
 	if (!of_property_present(np, "apple,dapf-ranges")) {
 		if (of_property_present(np, "apple,dapf-r20") ||
+		    of_property_present(np, "apple,dapf-r0") ||
 		    of_property_read_bool(np, "apple,restore-on-power-up"))
 			return dev_err_probe(dev, -EINVAL,
 				"DAPF replay requested without apple,dapf-ranges\n");
@@ -6010,13 +6013,18 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 		return PTR_ERR(dart->dapf);
 	dart->dapf_ranges = devm_kcalloc(dev, n, sizeof(*dart->dapf_ranges), GFP_KERNEL);
 	dart->dapf_r20 = devm_kcalloc(dev, dart->dapf_count, sizeof(*dart->dapf_r20), GFP_KERNEL);
-	if (!dart->dapf_ranges || !dart->dapf_r20)
+	dart->dapf_r0 = devm_kcalloc(dev, dart->dapf_count, sizeof(*dart->dapf_r0), GFP_KERNEL);
+	if (!dart->dapf_ranges || !dart->dapf_r20 || !dart->dapf_r0)
 		return -ENOMEM;
 	of_property_read_u64_array(np, "apple,dapf-ranges", dart->dapf_ranges, n);
-	for (i = 0; i < dart->dapf_count; i++)
+	for (i = 0; i < dart->dapf_count; i++) {
 		dart->dapf_r20[i] = 1;
+		dart->dapf_r0[i] = DART_DAPF_CONFIG;
+	}
 	if (of_property_count_u32_elems(np, "apple,dapf-r20") == dart->dapf_count)
 		of_property_read_u32_array(np, "apple,dapf-r20", dart->dapf_r20, dart->dapf_count);
+	if (of_property_count_u32_elems(np, "apple,dapf-r0") == dart->dapf_count)
+		of_property_read_u32_array(np, "apple,dapf-r0", dart->dapf_r0, dart->dapf_count);
 
 	return 0;
 }
@@ -6057,7 +6065,7 @@ static void apple_dart_dapf_replay(struct apple_dart *dart, bool always)
 		writeq(dart->dapf_ranges[2 * i], entry + 0x08);
 		writeq(dart->dapf_ranges[2 * i + 1], entry + 0x10);
 		writel(dart->dapf_r20[i], entry + 0x20);
-		writel(DART_DAPF_CONFIG, entry + 0x00);
+		writel(dart->dapf_r0[i], entry + 0x00);
 	}
 	/* Its consumer's firmware faults on its first access without it: say so plainly. */
 	if (!apple_dart_dapf_holds(dart)) {
@@ -9117,14 +9125,14 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 	 */
 	if (READ_ONCE(dart->host_off))
 		return 0;
-	if (!READ_ONCE(dart->display_dark)) {
+	ret = apple_dart_display_dark_enter(dart);
+	if (ret)
+		return ret;
+	if (!dart->display_saved) {
 		apple_dart_save_state(dart);
 		dart->display_enable = readl(enable);
 		dart->display_saved = true;
 	}
-	ret = apple_dart_display_dark_enter(dart);
-	if (ret)
-		return ret;
 	writel(readl(enable) & ~streams, enable);
 	if (flush) {
 		for_each_set_bit(sid, &bits, dart->num_streams)

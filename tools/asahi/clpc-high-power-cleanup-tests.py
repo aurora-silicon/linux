@@ -20,7 +20,7 @@ DRIVER = 'drivers/soc/apple/clpc.c'
 
 
 def function(source, name):
-    match = re.search(r'^static (?:int|void) ' + name + r'\([^;]*?\n\{', source, re.M)
+    match = re.search(r'^static (?:int|void|bool) ' + name + r'\([^;]*?\n\{', source, re.M)
     if not match:
         raise ValueError('missing production function: ' + name)
     end = source.index('\n}', match.end()) + 2
@@ -63,7 +63,7 @@ struct freq_qos_request { bool active; };
 struct device { void *data; };
 struct apple_smc { int unused; };
 struct device_node { int unused; };
-struct apple_clpc_gpu { int lock; struct delayed_work *wake; };
+struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw; };
 struct apple_clpc_ane { struct delayed_work *wake; };
 struct cluster { struct freq_qos_request max_qos; };
 struct vote { unsigned state; };
@@ -235,7 +235,10 @@ int main(void) {
     /* The record sequence is an eight-bit counter, including during cleanup. */
     reset(); c.high_power_sent = true; c.high_power_seq = 255;
     stop(); record(false, 0); assert(!c.high_power_sent);
-    puts("CLPC High Power: profile state, cleanup ordering, zETM off and SMC failures passed");
+    /* The GPU's reference outlives the device: stop drops a held low-power cap. */
+    reset(); c.low_power = true; gpu.cap_mw = 1250;
+    stop(); assert(gpu.cap_mw == 0);
+    puts("CLPC High Power: profile state, cleanup ordering, zETM off, SMC failures and GPU cap passed");
     return 0;
 }
 '''
@@ -253,8 +256,10 @@ def main():
     assert source.index('devm_add_action_or_reset(dev, apple_clpc_stop, clpc)') < source.index(
         'devm_platform_profile_register(dev,')
     defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE)\s+[^\n]+', source, re.M))
-    body = '\n\n'.join(function(source, n) for n in (
-        'apple_clpc_send_high_power', 'apple_clpc_profile_set', 'apple_clpc_halt', 'apple_clpc_stop'))
+    # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
+    names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
+        'apple_clpc_send_high_power', 'apple_clpc_profile_set', 'apple_clpc_halt', 'apple_clpc_stop']
+    body = '\n\n'.join(function(source, n) for n in names)
     with tempfile.TemporaryDirectory(prefix='clpc-high-power-') as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
