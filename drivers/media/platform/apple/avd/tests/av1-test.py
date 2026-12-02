@@ -196,8 +196,9 @@ static void flag_table(struct avd_av1_bank *b){
   f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));f.reference_frame_ts[5]--;
  }
  f.primary_ref_frame=2;f.flags=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;f.reference_frame_ts[5]=b->timestamp;
- assert(avd_av1_depends(&f,b));f.primary_ref_frame=7;assert(avd_av1_depends(&f,b));
- f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));
+ assert(!avd_av1_depends(&f,b));b->vp_done=false;assert(avd_av1_depends(&f,b));
+ f.primary_ref_frame=7;assert(avd_av1_depends(&f,b));
+ f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));b->vp_done=true;
  puts("PASS: AV1 flag table (primary, consumer/producer CDF flags, segmentation enabled/update_map, every refresh mask), actual slot and MV dependencies");
 }
 int main(int argc,char **argv){
@@ -256,7 +257,9 @@ int main(int argc,char **argv){
  p->bank[0].flags=0;assert(avd_av1_ready(&ctx));p->bank[0].flags=V4L2_AV1_FRAME_FLAG_DISABLE_FRAME_END_UPDATE_CDF;
  p->bank[0].seg_flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED|V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP;
  assert(!avd_av1_ready(&ctx));p->bank[0].seg_flags=0;
- request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;assert(!avd_av1_ready(&ctx));request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
+ request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;assert(avd_av1_ready(&ctx));
+ p->bank[0].vp_done=false;assert(!avd_av1_ready(&ctx));p->bank[0].vp_done=true;
+ request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
  assert(avd_av1_ready(&ctx));params=request_params;
  /* Model adaptive VP output distinct from input and poisoned CAPTURE. */
  assert(p->bank[0].codec.bufs.probs_out.addr!=p->bank[0].codec.bufs.probs.addr);
@@ -341,8 +344,9 @@ int main(int argc,char **argv){
   p->bank[n].seg_flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED|V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP;
   request_params.segmentation.flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED;
   assert(!avd_av1_ready(&ctx));request_params.segmentation.flags=0;p->bank[n].seg_flags=0;
-  request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
-  assert(!avd_av1_ready(&ctx));request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
+  request_params.flags|=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;assert(avd_av1_ready(&ctx));
+  p->bank[n].vp_done=false;assert(!avd_av1_ready(&ctx));p->bank[n].vp_done=true;
+  request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
  }
  /* Reset/error retirement must release the saved bank, irrespective of builder. */
  for(unsigned int n=3;n>0;n--){

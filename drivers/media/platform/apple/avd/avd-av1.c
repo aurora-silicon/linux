@@ -317,18 +317,22 @@ static bool avd_av1_writes_seg(u8 flags)
 
 /*
  * Queued CDF output is private coherent VP storage, published by the tagged
- * VP callback after the queue's dma_rmb(). CAPTURE maps and motion fields
- * retain their PP boundary. Slot timestamps, not refresh order, select inputs.
+ * VP callback after the queue's dma_rmb(). The motion field is written by VP,
+ * so a named reference only needs its VP_DONE before another picture reads it;
+ * CAPTURE segmentation maps retain their PP boundary. Slot timestamps, not
+ * refresh order, select inputs.
  */
 static bool avd_av1_depends(const struct v4l2_ctrl_av1_frame *frame,
 			   const struct avd_av1_bank *bank)
 {
 	/* Preserve same-VP ordering for named references when engines differ. */
-	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++)
-		if (avd_av1_ref_ts(frame, frame->ref_frame_idx[i]) == bank->timestamp &&
-		    (!smp_load_acquire(&bank->vp_done) ||
-		     (frame->flags & V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS)))
+	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		if (avd_av1_ref_ts(frame, frame->ref_frame_idx[i]) != bank->timestamp)
+			continue;
+		/* Pairs with the release of vp_done in avd_av1_vp_done(). */
+		if (!smp_load_acquire(&bank->vp_done))
 			return true;
+	}
 
 	if (frame->primary_ref_frame >= AV1_PRIMARY_REF_NONE ||
 	    avd_av1_ref_ts(frame, frame->ref_frame_idx[frame->primary_ref_frame]) !=
