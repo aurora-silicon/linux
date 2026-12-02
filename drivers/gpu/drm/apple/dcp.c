@@ -14760,6 +14760,10 @@ static int dcp_platform_freeze(struct device *dev)
 		apple_rtkit_hold_rx(dcp->rtk);
 		apple_rtkit_flush_rx(dcp->rtk);
 		dcp->hib_rx_held = true;
+	} else if (!dcp_hib_can_restart(dcp) && dcp->hw.adopt_live_session) {
+		dcp_hold_for_sleep(dcp);
+		if (dcp->rx_held)
+			apple_rtkit_flush_rx(dcp->rtk);
 	}
 	dcp_hib_darts(dcp, true);
 	return 0;
@@ -14788,6 +14792,7 @@ static int dcp_platform_thaw(struct device *dev)
 		dcp->hib_rx_held = false;
 		apple_rtkit_resume_rx(dcp->rtk);
 	}
+	dcp_release_after_sleep(dcp);
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
 		return 0;
 	/*
@@ -14847,6 +14852,10 @@ static int dcp_platform_restore(struct device *dev)
 		return 0;
 	}
 
+	/* In-place test_resume without a cold boot: the firmware never restarted. */
+	if (!pm_hibernate_restored_cold() && !dcp_hib_can_restart(dcp))
+		return dcp_platform_thaw(dev);
+
 	if (dcp_hib_can_restart(dcp) && !dcp_desktop_external(dcp)) {
 		dcp_hib_log_coproc(dcp, "entry");
 		if (!dcp->hib_rx_held)
@@ -14863,6 +14872,7 @@ static int dcp_platform_restore(struct device *dev)
 		dev_err(dev,
 			"hibernation restore: the DCP firmware was restarted by the boot loader and in-place re-adoption is not implemented for this processor. Display left to the boot loader, IOMFB traffic stopped\n");
 
+	WRITE_ONCE(dcp->crashed, true);
 	WRITE_ONCE(dcp->ext_dead, true);
 	return 0;
 }
