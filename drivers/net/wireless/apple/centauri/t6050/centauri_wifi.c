@@ -64,7 +64,7 @@ struct centauri_t6050_station_stats {
 	bool session_valid;
 	unsigned long session;
 	unsigned long counters_at, beacon_at, tx_info_at, phy_dump_at;
-	unsigned long noise_at, cca_at;
+	unsigned long noise_at;
 	u32 tx_retrans, tx_retrans_base, tx_fail, tx_fail_base;
 	bool tx_retrans_valid, tx_retrans_base_valid;
 	bool tx_fail_valid, tx_fail_base_valid;
@@ -78,8 +78,6 @@ struct centauri_t6050_station_stats {
 	u8 chains;
 	s8 noise, phy_noise;
 	bool noise_valid, phy_noise_valid;
-	u64 cca_active_ms, cca_busy_ms, cca_tx_ms;
-	bool cca_valid;
 };
 
 /* A command reply is separate from the uncorrelated disconnect event. */
@@ -2919,31 +2917,6 @@ static_assert(offsetof(struct cen_chip_sta_counters, tx_retrans) == 0x08);
 static_assert(offsetof(struct cen_chip_sta_counters, tx_rate_kbps) == 0x24);
 static_assert(offsetof(struct cen_chip_sta_counters, rx_rate_kbps) == 0xb0);
 
-struct cen_cca_chan_slot {
-	u8 channel;
-	u8 band_flags;
-	u8 bw_primary;
-	u8 reserved;
-} __packed;
-
-#define CEN_CCA_SLOTS 12
-
-struct cen_cca_report {
-	__le32 reserved0[CEN_CCA_SLOTS];
-	__le32 obss_us[CEN_CCA_SLOTS];
-	__le32 interference_us[CEN_CCA_SLOTS];
-	__le32 tx_primary_us[CEN_CCA_SLOTS];
-	__le32 reserved1[CEN_CCA_SLOTS];
-	__le32 rx_self_us[CEN_CCA_SLOTS];
-	__le32 rx_other_us[CEN_CCA_SLOTS];
-	__le32 tx_secondary_us[CEN_CCA_SLOTS];
-	__le32 reserved2[3];
-	struct cen_cca_chan_slot channels[CEN_CCA_SLOTS];
-	__le64 dur_awake_us;
-	__le64 dur_sleep_us;
-} __packed;
-static_assert(sizeof(struct cen_cca_report) == 0x1cc);
-
 struct cen_tx_power_record {
 	u8 reserved0[14];
 	u8 flags[2];
@@ -3045,51 +3018,6 @@ static bool chip_sta_counters_read(const u8 *payload, size_t size, u32 *retrans,
 		*tx_rate_kbps = get_unaligned_le32(&cnt->tx_rate_kbps);
 	if (length >= offsetofend(struct cen_chip_sta_counters, rx_rate_kbps))
 		*rx_rate_kbps = get_unaligned_le32(&cnt->rx_rate_kbps);
-	return true;
-}
-
-static bool cca_survey_read(const u8 *payload, size_t size, u8 primary_chan,
-			    u8 fw_band, u8 bw_primary, bool bw_valid,
-			    u64 *active_ms, u64 *busy_ms, u64 *tx_ms)
-{
-	const struct cen_cca_report *cca;
-	u64 active_us, busy_us, tx_us, act_ms;
-	unsigned int i;
-	int slot = -1;
-	u16 length;
-
-	cca = cen_find_tlv(payload, size, 0xf903, &length);
-	if (!cca || length < sizeof(*cca))
-		return false;
-	for (i = 0; i < CEN_CCA_SLOTS; i++) {
-		const struct cen_cca_chan_slot *ch = &cca->channels[i];
-
-		if (ch->channel != primary_chan ||
-		    (ch->band_flags & 3) != fw_band)
-			continue;
-		if (bw_valid && ch->bw_primary == bw_primary) {
-			slot = i;
-			break;
-		}
-		if (slot < 0)
-			slot = i;
-	}
-	if (slot < 0)
-		return false;
-	/* Survey time is the time the radio was on: awake, not asleep. */
-	active_us = get_unaligned_le64(&cca->dur_awake_us);
-	act_ms = div_u64(active_us, 1000);
-	if (!act_ms)
-		return false;
-	tx_us = (u64)get_unaligned_le32(&cca->tx_primary_us[slot]) +
-		get_unaligned_le32(&cca->tx_secondary_us[slot]);
-	busy_us = (u64)get_unaligned_le32(&cca->obss_us[slot]) +
-		  get_unaligned_le32(&cca->interference_us[slot]) +
-		  get_unaligned_le32(&cca->rx_self_us[slot]) +
-		  get_unaligned_le32(&cca->rx_other_us[slot]) + tx_us;
-	*active_ms = act_ms;
-	*busy_ms = min(div_u64(busy_us, 1000), act_ms);
-	*tx_ms = min(div_u64(tx_us, 1000), *busy_ms);
 	return true;
 }
 
@@ -3353,7 +3281,6 @@ static void stats_session(struct centauri_t6050_wifi *wifi)
 	st->tx_info_at = stale;
 	st->phy_dump_at = stale;
 	st->noise_at = stale;
-	st->cca_at = stale;
 }
 
 static void stats_unusable(struct centauri_t6050_wifi *wifi, unsigned int bit,
@@ -3549,38 +3476,6 @@ static void query_sta_noise(struct centauri_t6050_wifi *wifi)
 	st->noise_valid = true;
 }
 
-/* The CCA report of the band's slice: 1 for 2.4 GHz, else 2, then 1. */
-static void query_cca_survey(struct centauri_t6050_wifi *wifi,
-			     const struct ieee80211_channel *chan, int fw_band)
-{
-	struct centauri_t6050_station_stats *st = &wifi->st;
-	u64 active_ms, busy_ms, tx_ms, slice = fw_band == 0 ? 1 : 2;
-	size_t size;
-	int ret;
-
-	st->cca_valid = false;
-	st->cca_at = jiffies;
-	for (;;) {
-		ret = stats_query(wifi, STATS_CCA, 1, slice, &size);
-		if (ret && (slice == 1 || (ret != -EREMOTEIO && ret != -EOPNOTSUPP)))
-			return;
-		if (!ret &&
-		    cca_survey_read(wifi->stats_reply, size, chan->hw_value,
-				    fw_band, wifi->station_bw_primary,
-				    wifi->station_bw_valid, &active_ms,
-				    &busy_ms, &tx_ms)) {
-			st->cca_active_ms = active_ms;
-			st->cca_busy_ms = busy_ms;
-			st->cca_tx_ms = tx_ms;
-			st->cca_valid = true;
-			return;
-		}
-		if (slice == 1)
-			break;
-		slice = 1;
-	}
-}
-
 /* Caller holds wifi->lock: each report is read at most once a second. */
 static void fill_station_stats(struct centauri_t6050_wifi *wifi,
 			       struct station_info *sinfo)
@@ -3702,7 +3597,13 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return ret;
 }
 
-/* The operating channel only: its noise and, from the CCA report, its load. */
+/*
+ * The operating channel only, and only its noise. The CCA report (TLV
+ * 0xf903) is not used: its per-read deltas are inconsistent (one second
+ * with power save on: primary tx +30.9 ms, summed busy +40.0 ms, awake
+ * time +5.0 ms), so no time base it carries is known to give a valid
+ * busy or tx time.
+ */
 static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
 			    int idx, struct survey_info *survey)
 {
@@ -3725,8 +3626,6 @@ static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
 	stats_session(wifi);
 	if (time_after_eq(jiffies, st->noise_at + HZ))
 		query_sta_noise(wifi);
-	if (time_after_eq(jiffies, st->cca_at + HZ))
-		query_cca_survey(wifi, chan, fw_band);
 	if (!st->noise_valid && time_after_eq(jiffies, st->phy_dump_at + HZ))
 		query_phy_dump(wifi, fw_band);
 	survey->channel = chan;
@@ -3737,13 +3636,6 @@ static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
 	} else if (st->phy_noise_valid) {
 		survey->filled |= SURVEY_INFO_NOISE_DBM;
 		survey->noise = st->phy_noise;
-	}
-	if (st->cca_valid) {
-		survey->filled |= SURVEY_INFO_TIME | SURVEY_INFO_TIME_BUSY |
-				  SURVEY_INFO_TIME_TX;
-		survey->time = st->cca_active_ms;
-		survey->time_busy = st->cca_busy_ms;
-		survey->time_tx = st->cca_tx_ms;
 	}
 out:
 	mutex_unlock(&wifi->lock);
