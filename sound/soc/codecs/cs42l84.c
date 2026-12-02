@@ -1514,6 +1514,69 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 }
 
 /*
+ * Analog HSBIAS ramp-down / discharge settle time after writing
+ * CS42L84_MISC_DET_CTL (0x1474) = 0x03 (HSBIAS_CTL = 0.0 V,
+ * PDN_MIC_LVL_DET = 1). The codec exposes no digital completion bit for
+ * HSBIAS discharge; this mirrors the 10 ms CS42L83 bias settle floor with
+ * margin before masking detect interrupts and powering down MSM_BLOCK_EN1.
+ */
+#define CS42L84_SLEEP_HSBIAS_SETTLE_US		12000
+
+/*
+ * Quiesce the codec before asserting reset. Bypass the cache so resume
+ * restores the operating values. A value of -1 is a read and -2 waits
+ * CS42L84_SLEEP_HSBIAS_SETTLE_US for HSBIAS discharge after writing
+ * CS42L84_MISC_DET_CTL.
+ */
+static const struct {
+	u16 reg;
+	s16 val;
+} cs42l84_sleep_seq[] = {
+	{ 0x0601, -1 }, { 0x0418, -1 }, { 0x0418, 0xff }, { 0x1802, -1 },
+	{ 0x1802, 0x20 }, { 0x1470, 0x03 }, { 0x1471, -1 }, { 0x1471, 0xe0 },
+	{ 0x1474, -1 }, { 0x1474, -1 }, { 0x1474, 0x03 }, { 0, -2 },
+	{ 0x1480, -1 }, { 0x1480, 0x80 }, { 0x1481, -1 }, { 0x1481, 0xff },
+	{ 0x1477, -1 }, { 0x1477, 0x00 },
+	{ 0x1477, -1 }, { 0x1800, 0x00 }, { 0x040e, -1 }, { 0x181c, 0x01 },
+};
+
+static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device *dev)
+{
+	unsigned int i, v, bad = 0, failed = 0;
+	int ret;
+
+	if (!device_property_read_bool(dev, "cirrus,sleep-quiesce"))
+		return;
+	regcache_cache_bypass(cs42l84->regmap, true);
+	for (i = 0; i < ARRAY_SIZE(cs42l84_sleep_seq); i++) {
+		unsigned int reg = cs42l84_sleep_seq[i].reg;
+		int val = cs42l84_sleep_seq[i].val;
+
+		if (val == -2) {
+			usleep_range(CS42L84_SLEEP_HSBIAS_SETTLE_US,
+				     CS42L84_SLEEP_HSBIAS_SETTLE_US + 1000);
+			continue;
+		}
+		if (val >= 0) {
+			ret = regmap_write(cs42l84->regmap, reg, val);
+			if (!ret)
+				ret = regmap_read(cs42l84->regmap, reg, &v);
+			if (ret)
+				failed++;
+			else if (v != (unsigned int)val)
+				bad++;
+		} else {
+			ret = regmap_read(cs42l84->regmap, reg, &v);
+			if (ret)
+				failed++;
+		}
+	}
+	regcache_cache_bypass(cs42l84->regmap, false);
+	if (bad || failed)
+		dev_warn(dev, "sleep quiesce: %u read-back mismatches, %u failures\n", bad, failed);
+}
+
+/*
  * A firmware-driven system sleep holds the codec in reset, so it comes back
  * with none of its registers and answers nothing until the reset is released.
  * Take it into reset ourselves once nothing uses it, and after the wake
@@ -1538,6 +1601,7 @@ static int cs42l84_suspend(struct device *dev)
 
 	mutex_lock(&cs42l84->irq_lock);
 	cs42l84_remote_stop(cs42l84);
+	cs42l84_sleep_quiesce(cs42l84, dev);
 	regcache_cache_only(cs42l84->regmap, true);
 	regcache_mark_dirty(cs42l84->regmap);
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
