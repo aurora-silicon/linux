@@ -1857,7 +1857,8 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 
 	lockdep_assert_held(&dcp->s2r_prewarm_lock);
 	if (system_state != SYSTEM_RUNNING ||
-	    dcp->v27_dpms_pm_suspend || !dcp_v27_dpms_capable(dcp) ||
+	    dcp->v27_dpms_pm_suspend || dcp->dpms_powered_off ||
+	    READ_ONCE(dcp->s2r_fw_down) || !dcp_v27_dpms_capable(dcp) ||
 	    dcp->v27_dpms_soft_off || !READ_ONCE(dcp->pipe_enabled_h17p) ||
 	    READ_ONCE(dcp->crashed))
 		return;

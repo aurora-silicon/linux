@@ -106,6 +106,14 @@ ASAHI_TESTS = {
 
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
+    'm3-sleep-steps-tests.py': [(out(), PASS)]
+        + mutations('--mutate', (
+            'hold-on-pre-commit-abort',
+            'reopen-on-post-commit-abort',
+            'restart-on-aborted-wake',
+            'skip-hold-raise-ps',
+            'lower-domain-on-s2idle-while-held',
+        ), out()),
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
@@ -181,6 +189,7 @@ ASAHI_TESTS = {
     'asahi-stats-raw-tests.py': [([], PASS)],
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
+    'pcie-apple-msi-slice-tests.py': [([], PASS)],
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]

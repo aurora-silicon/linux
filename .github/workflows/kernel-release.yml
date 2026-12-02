@@ -280,6 +280,7 @@ jobs:
           {
             echo "TOOLCHAIN_ROOT=$tc"
             echo "CCACHE_DIR=/var/lib/aurora-ci/ccache"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/linux-ccache-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.stats"
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
             echo "CCACHE_COMPILERCHECK=content"
             echo "CCACHE_NAMESPACE=linux-release"
@@ -391,11 +392,14 @@ jobs:
             if [[ "${CCACHE_RESHARE:-}" == true ]]; then
               export CCACHE_REMOTE_STORAGE="file:$CCACHE_SEED_PATH|update-mtime=true"
             fi
-            export CCACHE_STATSLOG="$RUNNER_TEMP/linux-ccache.stats"
           fi
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
-          if [[ -n "${CCACHE_STATSLOG:-}" && -s "$CCACHE_STATSLOG" ]]; then ccache --show-log-stats; fi
           df -h /
+
+      - name: Report compiler cache statistics for this build
+        if: ${{ always() && env.CCACHE_STATSLOG != '' }}
+        run: |
+          if [[ -s "$CCACHE_STATSLOG" ]]; then ccache --show-log-stats; fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -427,7 +431,7 @@ jobs:
   smoke:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' }}
-    runs-on: ${{ ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.publish == 'none' && inputs.build_runner == 'gcp')) && 'aurora-gcp-arm64' || 'ubuntu-26.04-arm' }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -443,7 +447,6 @@ jobs:
           path: dist
 
       - name: Install QEMU
-        if: runner.environment == 'github-hosted'
         run: |
           if [ -d /etc/apt/sources.list.d ]; then
             sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
@@ -454,7 +457,8 @@ jobs:
 
       - name: Boot under QEMU and load every module
         env:
-          SMOKE_SHARDS: ${{ runner.environment == 'self-hosted' && '16' || '1' }}
+          # One 4-vCPU, 6-GiB guest fits the standard hosted Arm64 runner.
+          SMOKE_SHARDS: '1'
         run: |
           krel=$(cat dist/kernel.release)
           gzip -dc "dist/Image-$krel.gz" > Image
