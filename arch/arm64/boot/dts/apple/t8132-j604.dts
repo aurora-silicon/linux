@@ -685,3 +685,16 @@
 &aop_spmi1 {
 	status = "okay";
 };
+
+/*
+ * All-core and sustained package power limits matching macOS on AC:
+ * P-cluster all-core ceiling 3936 MHz, E-cluster ceiling 2808 MHz
+ * (avoiding the 2892 MHz power cliff while P-cores are busy), and
+ * 15.5 W sustained all-core PHPC ceiling.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,all-core-frequency-max-mhz = <3936 2808>;
+	apple,slow-cluster-busy-max-mhz = <2808>;
+	apple,sustained-power-mw = <15500>;
+};
