@@ -117,10 +117,10 @@ struct macsmc_gpio {
 	DECLARE_BITMAP(output_template_valid, MAX_GPIO);
 	u32 output_template[MAX_GPIO];
 
-	bool j713;
-	struct mutex j713_reg_on_lock;
-	bool j713_reg_on_known;
-	bool j713_reg_on_level;
+	bool radio_reg_on_template;
+	struct mutex radio_reg_on_lock; /* Protects radio_reg_on_* state */
+	bool radio_reg_on_known;
+	bool radio_reg_on_level;
 };
 
 static bool macsmc_gpio_is_j700_pcio(struct macsmc_gpio *smcgp,
@@ -138,10 +138,10 @@ static bool macsmc_gpio_has_output_template(struct macsmc_gpio *smcgp,
 	return test_bit(offset, smcgp->output_template_valid);
 }
 
-static bool macsmc_gpio_is_j713_reg_on(struct macsmc_gpio *smcgp,
-				      unsigned int offset)
+static bool macsmc_gpio_is_radio_reg_on(struct macsmc_gpio *smcgp,
+					unsigned int offset)
 {
-	return smcgp->j713 && smcgp->base_key == (smc_key)_SMC_KEY("gP\0\0") &&
+	return smcgp->radio_reg_on_template && smcgp->base_key == (smc_key)_SMC_KEY("gP\0\0") &&
 	       offset == MACSMC_J713_RADIO_REG_ON_GPIO;
 }
 
@@ -216,7 +216,7 @@ static int macsmc_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
 	int ret;
 
 	if (macsmc_gpio_is_j700_pcio(smcgp, offset) ||
-	    macsmc_gpio_is_j713_reg_on(smcgp, offset) ||
+	    macsmc_gpio_is_radio_reg_on(smcgp, offset) ||
 	    macsmc_gpio_has_output_template(smcgp, offset))
 		return GPIO_LINE_DIRECTION_OUT;
 
@@ -241,10 +241,10 @@ static int macsmc_gpio_get(struct gpio_chip *gc, unsigned int offset)
 	int ret;
 
 	/* No qualified readback: report only the last successful native command. */
-	if (macsmc_gpio_is_j713_reg_on(smcgp, offset)) {
-		mutex_lock(&smcgp->j713_reg_on_lock);
-		ret = smcgp->j713_reg_on_known ? smcgp->j713_reg_on_level : -EOPNOTSUPP;
-		mutex_unlock(&smcgp->j713_reg_on_lock);
+	if (macsmc_gpio_is_radio_reg_on(smcgp, offset)) {
+		mutex_lock(&smcgp->radio_reg_on_lock);
+		ret = smcgp->radio_reg_on_known ? smcgp->radio_reg_on_level : -EOPNOTSUPP;
+		mutex_unlock(&smcgp->radio_reg_on_lock);
 		return ret;
 	}
 
@@ -283,15 +283,15 @@ static int macsmc_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
 	smc_key key = macsmc_gpio_key(smcgp->base_key, offset);
 	int ret;
 
-	if (macsmc_gpio_is_j713_reg_on(smcgp, offset)) {
-		mutex_lock(&smcgp->j713_reg_on_lock);
+	if (macsmc_gpio_is_radio_reg_on(smcgp, offset)) {
+		mutex_lock(&smcgp->radio_reg_on_lock);
 		ret = apple_smc_write_u32(smcgp->smc, key,
 					  MACSMC_J713_RADIO_REG_ON_TEMPLATE | !!value);
 		if (!ret) {
-			smcgp->j713_reg_on_level = !!value;
-			smcgp->j713_reg_on_known = true;
+			smcgp->radio_reg_on_level = !!value;
+			smcgp->radio_reg_on_known = true;
 		}
-		mutex_unlock(&smcgp->j713_reg_on_lock);
+		mutex_unlock(&smcgp->radio_reg_on_lock);
 		if (ret < 0)
 			dev_err_ratelimited(smcgp->dev, "gP13 set to %u failed: %d\n",
 					    !!value, ret);
@@ -527,9 +527,11 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	smcgp->base_key = data ? data->base_key : _SMC_KEY("gP\0\0");
 	smcgp->j700_pcio = of_machine_is_compatible("apple,j700") &&
 				device_is_compatible(&pdev->dev, "apple,smc-gpio");
-	smcgp->j713 = apple_t8132_managed_radio() ||
-		      of_machine_is_compatible("apple,j716s");
-	mutex_init(&smcgp->j713_reg_on_lock);
+	smcgp->radio_reg_on_template = apple_t8132_managed_radio() ||
+				       of_machine_is_compatible("apple,j716s") ||
+				       device_property_read_bool(&pdev->dev,
+								 "apple,radio-reg-on-template");
+	mutex_init(&smcgp->radio_reg_on_lock);
 	ret = macsmc_gpio_parse_templates(smcgp);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
