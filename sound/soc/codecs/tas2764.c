@@ -478,7 +478,7 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	 * below, unless the amp itself shows a reset.
 	 */
 	bool power_on = tas2764->sdz_group &&
-			(pm_resume_via_firmware() || pm_hibernate_is_restored());
+			(pm_resume_via_firmware() || pm_hibernate_restored_cold());
 	int ret;
 
 	if (!tas2764->sdz_group) {
