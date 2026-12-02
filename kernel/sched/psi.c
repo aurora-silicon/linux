@@ -202,11 +202,27 @@ static void psi_avgs_work(struct work_struct *work);
 
 static void poll_timer_fn(struct timer_list *t);
 
+static unsigned long psi_avgs_align_delay(unsigned long delay)
+{
+	unsigned long j0 = jiffies;
+	unsigned long target = j0 + delay;
+	unsigned long rem = target % HZ;
+
+	if (rem)
+		target += HZ - rem;
+
+	return target - j0;
+}
+
 static void group_init(struct psi_group *group)
 {
+	u64 now = sched_clock();
+
 	group->enabled = true;
-	group->avg_last_update = sched_clock();
-	group->avg_next_update = group->avg_last_update + psi_period;
+	group->avg_last_update = now;
+	group->avg_next_update = psi_period ?
+		(div64_u64(now, psi_period) + 1) * psi_period :
+		now + psi_period;
 	mutex_init(&group->avgs_lock);
 
 	/* Init avg trigger-related members */
@@ -603,8 +619,11 @@ static void psi_avgs_work(struct work_struct *work)
 	}
 
 	if (changed_states & PSI_STATE_RESCHEDULE) {
-		schedule_delayed_work(dwork, nsecs_to_jiffies(
-				group->avg_next_update - now) + 1);
+		unsigned long delay;
+
+		delay = nsecs_to_jiffies(group->avg_next_update - now) + 1;
+		queue_delayed_work(system_power_efficient_wq, dwork,
+				   psi_avgs_align_delay(delay));
 	}
 
 	mutex_unlock(&group->avgs_lock);
@@ -879,7 +898,8 @@ static void psi_group_change(struct psi_group *group, int cpu,
 		psi_schedule_rtpoll_work(group, 1, false);
 
 	if (wake_clock && !delayed_work_pending(&group->avgs_work))
-		schedule_delayed_work(&group->avgs_work, PSI_FREQ);
+		queue_delayed_work(system_power_efficient_wq, &group->avgs_work,
+				   psi_avgs_align_delay(PSI_FREQ));
 }
 
 static inline struct psi_group *task_psi_group(struct task_struct *task)
