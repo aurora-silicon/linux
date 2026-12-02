@@ -415,6 +415,7 @@ struct device_node {
 struct device { struct device_node *of_node; };
 struct apple_dcp_hw_data {
     bool adopt_live_session;
+    bool afk_name_fallback;
     const char *iboot_handoff;
     unsigned num_dptx_ports;
     u8 firmware_dma_bits;
