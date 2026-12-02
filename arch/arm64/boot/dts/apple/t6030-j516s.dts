@@ -114,6 +114,5 @@
 };
 
 &sep {
-	apple,sep-sleep-only;
 	status = "okay";
 };
