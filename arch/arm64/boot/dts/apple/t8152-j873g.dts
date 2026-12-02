@@ -544,18 +544,6 @@
 #include "t8152-peripherals.dtsi"
 
 /* Retain the register view published by this board's live hardware capture. */
-&dwc3_0_dart {
-	reg = <0x4 0x3020000 0x0 0xc000>,
-	      <0x4 0x3040000 0x0 0xc000>;
-};
-
-/* Retain the register view published by this board's live hardware capture. */
-&dwc3_3_dart {
-	reg = <0x4 0x13020000 0x0 0xc000>,
-	      <0x4 0x13040000 0x0 0xc000>;
-};
-
-/* Retain the register view published by this board's live hardware capture. */
 &error_handler {
 	reg = <0x2 0x88d80000 0x0 0x40000>,
 	      <0x2 0x88980000 0x0 0x8000>,
