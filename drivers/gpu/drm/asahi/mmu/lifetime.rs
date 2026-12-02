@@ -177,17 +177,6 @@ impl Vm {
         Ok(())
     }
 
-    /// Reserves the complete append before moving aliases into VM ownership.
-    pub(crate) fn append_driver_mappings(&self, mappings: KVec<KernelMapping>) -> Result {
-        let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
-        let mut driver = lifetime.driver.lock();
-        let driver = Option::as_mut(&mut *driver).ok_or(EINVAL)?;
-        driver.mappings.reserve(mappings.len(), GFP_KERNEL)?;
-        for mapping in mappings {
-            driver.mappings.push(mapping, GFP_KERNEL)?;
-        }
-        Ok(())
-    }
     /// Keeps fixed kernel aliases alive while accepted work can still reference them.
     pub(crate) fn retain_mapping(&self, mapping: KernelMapping) -> Result {
         let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
@@ -651,14 +640,8 @@ impl Vm {
             if state.quarantine_gen != gen {
                 continue;
             }
-            // Reserve before accepting any range; a partial deferred batch must
-            // not leave canonical metadata ahead of the accepted cleanup.
+            // Reserve before accepting any range, so a deferred batch is accepted whole.
             state.unmaps.reserve(batch.ops.len() - start, GFP_KERNEL)?;
-            let retired =
-                self.untrack_context_ranges(batch.ops.iter().skip(start).filter_map(|op| match op {
-                    PreparedUserBindOp::Unmap(unmap) => Some(unmap.iova..unmap.iova + unmap.size),
-                    PreparedUserBindOp::Map(_) => None,
-                }));
             // Transfer the preallocated split nodes (and any reserved split charge)
             // along with each accepted range. Already-committed prefix operations
             // must not be replayed: their nodes may have been consumed and another
@@ -675,7 +658,6 @@ impl Vm {
                 }
             }
             drop(state);
-            drop(retired);
             return Ok(true);
         }
     }
@@ -763,10 +745,6 @@ impl Vm {
             }, GFP_KERNEL)?;
         }
         if state.active != 0 || state.draining {
-            // Stop new jobs from selecting this accepted cleanup candidate.
-            // The queued object retains its GEM while the candidate is removed.
-            // Preserve a context view installed by a later bind.
-            self.untrack_context_object_before(gem, bind_sequence);
             return Ok(());
         }
         state.draining = true;
