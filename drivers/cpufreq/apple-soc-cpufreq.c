@@ -1750,10 +1750,11 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 }
 
 /*
- * A firmware-driven sleep powers the cluster down, and it comes back in a performance state
- * of the hardware's choosing, not the one asked for at suspend. Take what it reads as the
- * expected state again, before the governor starts, rather than stopping every request as if
- * someone else owned it.
+ * A firmware-driven sleep or cold hibernation restore powers the cluster down,
+ * and it comes back in a performance state of the hardware's choosing, not the
+ * one asked for at suspend. Take what it reads as the expected state again,
+ * before the governor starts, rather than stopping every request as if someone
+ * else owned it.
  */
 static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 {
@@ -1761,7 +1762,17 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 	unsigned long flags;
 	u64 reg;
 
-	if (!priv->info->verify_transition || !pm_resume_via_firmware())
+	if (pm_hibernate_is_restored() && priv->fast_die) {
+		struct apple_fast_die *fd = priv->fast_die;
+
+		spin_lock_irqsave(&fd->lock, flags);
+		fd->start = jiffies;
+		fd->warned = false;
+		spin_unlock_irqrestore(&fd->lock, flags);
+	}
+
+	if (!priv->info->verify_transition ||
+	    (!pm_resume_via_firmware() && !pm_hibernate_restored_cold()))
 		return 0;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
