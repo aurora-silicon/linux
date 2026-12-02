@@ -70,7 +70,8 @@ struct Inner {
     /// Published batches, oldest first. More than one only with asahi.m3_pipeline_depth > 1.
     active: KVec<Batch>,
     /// Packets from firmware-aborted batches retained until teardown so their
-    /// quarantined VM job guards remain pinned. Failed VMs publish no new work.
+    /// quarantined VM job guards remain pinned. Failed VMs publish no new work, and at most
+    /// `PINNED_VM_LIMIT` distinct VMs are held here (see `recover_extended()`).
     quarantined_packets: KVec<Arc<crate::m3::m3_submit::Packet>>,
     recovery_window_ns: u64,
     recovery_window_count: u32,
@@ -225,6 +226,29 @@ impl Inner {
         }
         self.log_owners(trigger);
         let vm = self.active[0].entries[0].0.vm.clone();
+        // Every stopped packet stays pinned, with its VM job guard, until teardown. Bound the
+        // distinct VMs that hold one, so a fresh client per fault cannot use up the user UAT
+        // contexts. A VM is its own status (VMs of one file share their id).
+        let same_vm = |a: &mmu::Vm, b: &mmu::Vm| match (a.status(), b.status()) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        };
+        let quarantined = &self.quarantined_packets;
+        let pinned = quarantined
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| !quarantined[..*i].iter().any(|q| same_vm(&q.vm, &p.vm)))
+            .count();
+        let already_pinned = quarantined.iter().any(|q| same_vm(&q.vm, &vm));
+        if !rec::admits_pinned_vm(pinned, already_pinned) {
+            dev_err!(
+                self.drm.as_ref(),
+                "M3 GPU quarantine limit reached ({}/{} pinned VMs); fail-stop\n",
+                pinned,
+                rec::PINNED_VM_LIMIT
+            );
+            return Err(EIO);
+        }
         let mut blame_err = trigger;
         let overall = Instant::<Monotonic>::now();
         let mut prev_gen: Option<u64> = None;

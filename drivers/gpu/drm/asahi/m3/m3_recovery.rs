@@ -102,6 +102,16 @@ pub(crate) const fn is_trailing_stats(
     }
 }
 
+/// Distinct VMs whose stopped packets may stay pinned until teardown: half of the 63 user
+/// UAT contexts. Each pinned VM keeps its context bound, so a fresh client per fault would
+/// otherwise use them all up. Further faults of a VM that is already pinned do not count.
+pub(crate) const PINNED_VM_LIMIT: usize = 31;
+
+/// Whether quarantining one more VM keeps the distinct pinned VMs within [`PINNED_VM_LIMIT`].
+pub(crate) const fn admits_pinned_vm(pinned: usize, already_pinned: bool) -> bool {
+    already_pinned || pinned < PINNED_VM_LIMIT
+}
+
 /// A guilty VM pays for the first restart and those its already-published commands
 /// can still cause. As in G17, only restarts beyond its budget enter the device storm
 /// window; unrelated clients do not spend a shared lifetime allowance.
@@ -155,6 +165,17 @@ mod tests {
         assert!(!tiler_only_stop(true, true));
         assert!(!tiler_only_stop(false, true));
         assert!(!tiler_only_stop(false, false));
+    }
+
+    #[test]
+    fn pinned_vms_are_bounded_per_client_not_per_fault() {
+        // A VM that is already pinned may fault again however often.
+        assert!(admits_pinned_vm(PINNED_VM_LIMIT, true));
+        // Fresh clients fill the bound, and the next one fails the device closed.
+        for pinned in 0..PINNED_VM_LIMIT {
+            assert!(admits_pinned_vm(pinned, false));
+        }
+        assert!(!admits_pinned_vm(PINNED_VM_LIMIT, false));
     }
 
     #[test]
