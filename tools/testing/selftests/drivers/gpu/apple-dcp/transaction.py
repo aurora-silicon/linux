@@ -456,6 +456,8 @@ def probe(root):
 #define TPS_MODE_DBMA 3
 #define TPS_REG_VID 0
 #define TPS_REG_INT_MASK1 1
+#define APPLE_CD_REG_INT_POWER_STATUS_UPDATE (1ULL << 9)
+#define APPLE_CD_REG_INT_STATUS_UPDATE (1ULL << 8)
 #define TPS_STATUS_PLUG_PRESENT 1
 #define GPIOD_OUT_LOW 0
 #include <stdint.h>
