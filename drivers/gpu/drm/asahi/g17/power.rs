@@ -1173,6 +1173,7 @@ unsafe extern "C" {
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_set_busy(gpu: *mut core::ffi::c_void, permille: core::ffi::c_uint);
     fn asahi_clpc_gpu_clear_busy(gpu: *mut core::ffi::c_void);
+    fn asahi_clpc_gpu_power_cap(gpu: *mut core::ffi::c_void) -> core::ffi::c_uint;
 }
 
 /// DT-selected memory-demand provider. Its independent allocation outlives a
@@ -1213,6 +1214,13 @@ impl Demand {
     pub(super) fn clear_busy(&self) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
         unsafe { asahi_clpc_gpu_clear_busy(self.0) };
+    }
+
+    /// The power in mW the low-power profile allows the GPU's own budget, 0 for no limit
+    /// (and without a provider).
+    pub(super) fn power_cap_mw(&self) -> u32 {
+        // SAFETY: the retained reference is live; NULL denotes no DT provider.
+        unsafe { asahi_clpc_gpu_power_cap(self.0) }
     }
 }
 
