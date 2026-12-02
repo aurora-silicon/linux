@@ -2572,8 +2572,15 @@ static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 
 	pix->width = clamp_t(u32, pix->width, APR_MIN_W, APR_MAX_W);
 	pix->height = clamp_t(u32, pix->height, APR_MIN_H, APR_MAX_H);
-	if ((u64)pix->width * pix->height > APR_MAX_PIXELS)
+	if (fourcc == V4L2_PIX_FMT_PRORES_RAW) {
+		pix->width = min_t(u32, ALIGN(pix->width, 2), APR_MAX_W - 1);
+		pix->height = min_t(u32, ALIGN(pix->height, 2), APR_MAX_H - 1);
+	}
+	if ((u64)pix->width * pix->height > APR_MAX_PIXELS) {
 		pix->height = APR_MAX_PIXELS / pix->width;
+		if (fourcc == V4L2_PIX_FMT_PRORES_RAW)
+			pix->height &= ~1U;
+	}
 	pix->pixelformat = fourcc;
 	pix->field = V4L2_FIELD_NONE;
 	pix->num_planes = 1;
