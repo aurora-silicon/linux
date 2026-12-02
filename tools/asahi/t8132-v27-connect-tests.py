@@ -714,6 +714,8 @@ static struct apple_dcp *dcp = &((struct { struct apple_dcp d; }){ 0 }).d;
 static void *platform_get_drvdata(struct platform_device *p) { (void)p; return the_dcp; }
 static struct device_node j713_27 = { "apple,t8132-dcpext", true };
 static struct device_node j713_26 = { "apple,t8132-dcpext", false };
+/* A firmware-27 dcpext of another SoC. */
+static struct device_node other_27 = { "apple,t6050-dcpext", true };
 static struct apple_epic_service service = { &dptxep };
 static int binding;
 
@@ -1422,6 +1424,32 @@ static void failed_connect_cases(void)
 	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
 	assert(nrpcs == 1 && dcp->dptxport[0].release_owed && !hpd_high);
 	puts("ok failed connect: a release refused is owed to the next release or connect");
+
+	/*
+	 * On any other processor a failed connect's release is sent once and
+	 * its answer ignored: refused, it keeps neither the detach's route nor
+	 * the next connect.
+	 */
+	setup(&other_27);
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	set_hpd_high_ret = -EIO; release_ret = -EIO;
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
+	assert(rpc_count("release") == 1);
+	assert(!dcp->dptxport[0].connected && !dcp->dptxport[0].release_owed);
+	nrpcs = 0; set_hpd_high_ret = 0;
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == 0);
+	assert(!rpc_seen("release") && hpd_high && dcp->dptxport[0].connected);
+	setup(&other_27);
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	set_hpd_high_ret = -EIO; release_ret = -EIO;
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false) == -EIO);
+	nrpcs = 0;
+	assert(dcp_dptx_disconnect_oob(&pdev, 0) == 0 && !rpc_seen("release"));
+	puts("ok failed connect: another processor's refused release keeps nothing");
 
 	/*
 	 * HPD refused on a live link, the release unanswered: the port is

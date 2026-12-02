@@ -3361,14 +3361,23 @@ out_withdraw:
 	goto out_unlock;
 
 out_release:
-	/*
-	 * Nor is the release of a display requested, which takes the path of
-	 * a detach's, owed from here: on firmware 27 one the firmware has not
-	 * answered holds the port, live link or not, and one not sent or
-	 * refused stays owed to the next release, which a later connect sends
-	 * first.
-	 */
+	/* Nor is the release of a display requested. */
 	dcp_dptx_gate_disarm(dcp);
+	/*
+	 * Sent once and not followed on any other processor: a refusal there
+	 * must not keep the detach's route nor the next connect.
+	 */
+	if (!dcp_t8132_ext_hw(dcp)) {
+		dptxport_release_display(dcp->dptxport[port].service);
+		dcp->dptxport[port].connected = false;
+		goto out_unlock;
+	}
+	/*
+	 * A T8132 dcpext's takes the path of a detach's, owed from here: on
+	 * firmware 27 one the firmware has not answered holds the port, live
+	 * link or not, and one not sent or refused stays owed to the next
+	 * release, which a later connect sends first.
+	 */
 	/* Its display is no longer wanted: owed until a release goes through. */
 	dcp->dptxport[port].release_owed = true;
 	err = dcp_dptx_release_locked(dcp, port);
