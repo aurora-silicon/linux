@@ -68,7 +68,6 @@
 #define APPLE_T8140_GFX1_IOP_VBAR_BASE 0x482850000ULL
 #define APPLE_T6040_GFX_WRAPPER_BASE 0x28a600000ULL
 #define APPLE_T6040_GFX_IOP_VBAR_BASE 0x28a050000ULL
-#define APPLE_T6050_ASCWRAP_BASE_DELTA 0x380000000ULL
 /* T8142 (M5) moves T8140's 0x4... GPU ASC bank to 0x5.... */
 #define APPLE_T8142_ASCWRAP_BASE_DELTA 0x100000000ULL
 
@@ -127,14 +126,16 @@
 #define APPLE_T8152_GFX1_PSD_BASE 0x303a15200ULL
 
 /*
- * Starting or stopping the ASC CPU of a T8152 GPU wrapper changes the GPU's
- * state and is not qualified as a default. Every v8 CPU start/stop request
- * is refused (-EPERM) unless this is set; lifecycle reads are always allowed.
+ * Allow starting or stopping the ASC CPU of a T8152 GPU wrapper by default
+ * once the loader has enabled the GFX/GFX1 mailbox nodes; the provider still
+ * verifies the role's PSD block is powered before touching wrapper MMIO.
+ * Set ascwrap_v8_cpu_control=0 to refuse v8 CPU start/stop writes (-EPERM);
+ * lifecycle reads are always allowed.
  */
-static bool ascwrap_v8_cpu_control;
+static bool ascwrap_v8_cpu_control = true;
 module_param(ascwrap_v8_cpu_control, bool, 0444);
 MODULE_PARM_DESC(ascwrap_v8_cpu_control,
-		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: refuse)");
+		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: allow)");
 
 /*
  * The GFX/GFX1 interrupt assignment has not been observed on hardware, and a
@@ -539,8 +540,9 @@ EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_cpu_stopped);
 
 static bool apple_mbox_is_g17(const struct apple_mbox *mbox)
 {
-	return mbox->ascwrap_v6.role == APPLE_MBOX_ASCWRAP_V6_ROLE_GFX ||
-	       mbox->ascwrap_v6.role == APPLE_MBOX_ASCWRAP_V6_ROLE_GFX1;
+	return (!mbox->hw || !mbox->hw->is_ascwrap_v8) &&
+	       (mbox->ascwrap_v6.role == APPLE_MBOX_ASCWRAP_V6_ROLE_GFX ||
+		mbox->ascwrap_v6.role == APPLE_MBOX_ASCWRAP_V6_ROLE_GFX1);
 }
 int apple_mbox_ascwrap_v6_get_cpu_state(struct apple_mbox *mbox,
 				     u32 *control, u32 *status)
@@ -935,7 +937,7 @@ static void apple_mbox_apply_rx_util_min(struct apple_mbox *mbox)
 
 int apple_mbox_set_rx_util_min(struct apple_mbox *mbox, int util_min)
 {
-	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || !apple_mbox_is_g17(mbox))
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || !mbox->rx_threaded)
 		return -EOPNOTSUPP;
 	if (util_min < -1 || util_min > SCHED_CAPACITY_SCALE)
 		return -EINVAL;
@@ -977,7 +979,7 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	int consumed = 0;
 
 	/* Only the G17 receive handler is threaded (see apple_mbox_probe()). */
-	if (apple_mbox_is_g17(mbox))
+	if (mbox->rx_threaded)
 		apple_mbox_apply_rx_util_min(mbox);
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
@@ -1233,6 +1235,12 @@ int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_ans_idle_status);
 
+u32 apple_mbox_read_status(struct apple_mbox *mbox)
+{
+	return readl(mbox->regs);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_read_status);
+
 /*
  * The mailbox's power domain was off while it stayed started (its consumer
  * powered its co-processor down and up again around it): set the
@@ -1339,14 +1347,14 @@ static void apple_mbox_quiesce(void *data)
 	pm_runtime_barrier(mbox->dev);
 }
 
-struct apple_mbox *apple_mbox_get(struct device *dev, int index)
+struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int index)
 {
 	struct of_phandle_args args;
 	struct platform_device *pdev;
 	struct apple_mbox *mbox;
 	int ret;
 
-	ret = of_parse_phandle_with_args(dev->of_node, "mboxes", "#mbox-cells",
+	ret = of_parse_phandle_with_args(dev->of_node, prop, "#mbox-cells",
 					 index, &args);
 	if (ret || !args.np)
 		return ERR_PTR(ret);
@@ -1372,6 +1380,12 @@ out_put_pdev:
 	put_device(&pdev->dev);
 
 	return mbox;
+}
+EXPORT_SYMBOL(apple_mbox_get_prop);
+
+struct apple_mbox *apple_mbox_get(struct device *dev, int index)
+{
+	return apple_mbox_get_prop(dev, "mboxes", index);
 }
 EXPORT_SYMBOL(apple_mbox_get);
 
@@ -1496,7 +1510,7 @@ static int apple_mbox_probe_ascwrap_v8(struct platform_device *pdev,
 	dev_info(dev,
 		 "%s ASCWrap v8 provider: wrapper %pR, post-office window %pR, PSD %pR; CPU control %s; receive %s\n",
 		 firmware_role, wrapper, window, psd,
-		 ascwrap_v8_cpu_control ? "allowed" : "refused (default)",
+		 ascwrap_v8_cpu_control ? "allowed (default)" : "refused",
 		 ascwrap_v8_rx_irq ? "recv-not-empty IRQ" :
 				     "polled, no IRQ enabled (default)");
 	return 0;
@@ -1630,7 +1644,14 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		if (!irqname)
 			return -ENOMEM;
 
-		if (apple_mbox_is_g17(mbox))
+		/*
+		 * The G17 GPU coprocessors can flood the receive FIFO; their
+		 * receive handler runs in a oneshot IRQ thread and sleeps after
+		 * a saturated batch (see apple_mbox_recv_irq()), the thread a
+		 * clamp applies to.
+		 */
+		mbox->rx_threaded = apple_mbox_is_g17(mbox);
+		if (mbox->rx_threaded)
 			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty, NULL,
 							apple_mbox_recv_irq,
 							IRQF_ONESHOT | IRQF_NO_AUTOEN |
@@ -1881,41 +1902,15 @@ static const struct apple_mbox_hw apple_mbox_t8152_gfx_ascwrap_v8_hw = {
 
 static_assert(0x20 + sizeof(u32) <= APPLE_ASCWRAP_V8_MBOX_SIZE);
 
-/* Retained T6050 wrapper/VBAR alias profile. */
-static const struct apple_mbox_ascwrap_v6_role_desc apple_mbox_t6050_ascwrap_v6_roles[] = {
-	{ "GFX", APPLE_MBOX_ASCWRAP_V6_ROLE_GFX,
-	  APPLE_T8140_GFX_WRAPPER_BASE + APPLE_T6050_ASCWRAP_BASE_DELTA,
-	  APPLE_T8140_GFX_IOP_VBAR_BASE + APPLE_T6050_ASCWRAP_BASE_DELTA },
-	{ "GFX1", APPLE_MBOX_ASCWRAP_V6_ROLE_GFX1,
-	  APPLE_T8140_GFX1_WRAPPER_BASE + APPLE_T6050_ASCWRAP_BASE_DELTA,
-	  APPLE_T8140_GFX1_IOP_VBAR_BASE + APPLE_T6050_ASCWRAP_BASE_DELTA },
-};
-
 /*
  * T6050 at its physical addresses, with both roles in the GPU aperture at
- * 0x2300000000 on die 0. The other T6050 profiles retain their alias windows.
+ * 0x2300000000 on die 0.
  */
 static const struct apple_mbox_ascwrap_v6_role_desc apple_mbox_t6050_j775d_ascwrap_v6_roles[] = {
 	{ "GFX", APPLE_MBOX_ASCWRAP_V6_ROLE_GFX,
 	  APPLE_J775D_GFX_WRAPPER_BASE, APPLE_J775D_GFX_IOP_VBAR_BASE },
 	{ "GFX1", APPLE_MBOX_ASCWRAP_V6_ROLE_GFX1,
 	  APPLE_J775D_GFX1_WRAPPER_BASE, APPLE_J775D_GFX1_IOP_VBAR_BASE },
-};
-
-static const struct apple_mbox_hw apple_mbox_t6050_ascwrap_v6_hw = {
-	.reg_offset = APPLE_ASCWRAP_V6_MBOX_OFFSET,
-	.is_ascwrap_v6 = true,
-	.ascwrap_v6_roles = apple_mbox_t6050_ascwrap_v6_roles,
-	.num_ascwrap_v6_roles = ARRAY_SIZE(apple_mbox_t6050_ascwrap_v6_roles),
-	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
-	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
-	.a2i_control = APPLE_ASC_MBOX_A2I_CONTROL,
-	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
-	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
-	.i2a_control = APPLE_ASC_MBOX_I2A_CONTROL,
-	.i2a_recv0 = APPLE_ASC_MBOX_I2A_RECV0,
-	.i2a_recv1 = APPLE_ASC_MBOX_I2A_RECV1,
-	.has_irq_controls = false,
 };
 
 static const struct apple_mbox_hw apple_mbox_t6050_j775d_ascwrap_v6_hw = {
@@ -1953,14 +1948,14 @@ static const struct apple_mbox_hw apple_mbox_t8152_smc_hw = {
 
 static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,t8152-smc-mailbox", .data = &apple_mbox_t8152_smc_hw },
+	/* The AOP's ASC wrapper mailbox has the SMC mailbox's counted FIFOs. */
+	{ .compatible = "apple,t8152-ascwrap-v8-mailbox", .data = &apple_mbox_t8152_smc_hw },
 	{ .compatible = "apple,t6031-agx-asc-mailbox", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8122-agx-asc-mailbox", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8152-gfx-ascwrap-v8", .data = &apple_mbox_t8152_gfx_ascwrap_v8_hw },
 	{ .compatible = "apple,t6040-ascwrap-v6", .data = &apple_mbox_t6040_ascwrap_v6_hw },
 	{ .compatible = "apple,t8140-ascwrap-v6", .data = &apple_mbox_t8140_ascwrap_v6_hw },
 	{ .compatible = "apple,t8142-ascwrap-v6", .data = &apple_mbox_t8142_ascwrap_v6_hw },
-	{ .compatible = "apple,t6050-ascwrap-v6", .data = &apple_mbox_t6050_ascwrap_v6_hw },
-	{ .compatible = "apple,t6050-x1n1-ascwrap-v6", .data = &apple_mbox_t6050_ascwrap_v6_hw },
 	{ .compatible = "apple,t6050-j775d-ascwrap-v6",
 	  .data = &apple_mbox_t6050_j775d_ascwrap_v6_hw },
 	{ .compatible = "apple,t8140-asc-mailbox", .data = &apple_mbox_t8140_asc_hw },

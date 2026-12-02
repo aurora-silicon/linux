@@ -5,7 +5,7 @@
 
 use super::retirement::Cursors;
 use crate::g17::{
-    buffer::{self, target},
+    buffer::{self, compact::PairObject, target},
     context::Context,
     fw::{
         self, queue,
@@ -39,9 +39,12 @@ const M5_USAGE_PAIR_BYTES: usize = 2 * M5_USAGE_BYTES;
 /// in its slot ([`crate::g17::fw::Variant::lead_commands`]).
 pub(super) const LEAD: usize = 0xc0;
 const DEPTH: usize = queues::RENDER_DEPTH as usize;
-/// Offsets of the priority pair and the policy word in a queue record.
-const PRIORITY: usize = core::mem::offset_of!(queue::QueueRecord, priority);
-const POLICY: usize = core::mem::offset_of!(queue::QueueRecord, policy);
+/// The G17P queue records at the start of a queue-state object, one per QID, in whole pages.
+const RECORD_BYTES: usize = ((fw::kick::QID_MAX as usize + 1) * size_of::<queue::QueueRecord>())
+    .next_multiple_of(mmu::UAT_PGSZ);
+static_assert!(RECORD_BYTES <= POINTERS[0]);
+/// Offset of the work slot in a G17P queue record.
+const WORK_SLOT: usize = core::mem::offset_of!(queue::QueueRecord, unk_38);
 
 struct Aliases {
     client: mmu::KernelMapping,
@@ -104,6 +107,9 @@ pub(super) struct Graph {
     pub(super) owners: [Option<u64>; RECORDS],
     /// Host words of the pointer blocks in this firmware build.
     pub(super) pointers: fw::variant::PointerLayout,
+    /// The work slot both G17P queue records carry, once written for the graph's first
+    /// publication. It never changes after that (see `Memory::bind_work_slot`).
+    pub(super) work_slot: Option<u32>,
     m5: bool,
 }
 impl Graph {
@@ -120,21 +126,22 @@ impl Graph {
         qids: [u8; 2],
         pointers: fw::variant::PointerLayout,
     ) -> Result<Self> {
-        let prot = mmu::PROT_GPU_FW_SHARED_RW;
+        // The kernel's mappings of a pair's command storage and queue records sit in the upper
+        // half, which every execution context includes: only the firmware reaches them there.
+        // The GPU reads command storage only through the read-only aliases below.
+        let prot = mmu::PROT_FW_SHARED_RW;
         let m5 = alloc.uat.is_m5();
         // M5 selects cached firmware attributes at initial mapping creation;
         // write-combined CPU stores also support the uncached capacity fallback.
         let cpu = if m5 { CpuMap::WriteCombined } else { CpuMap::WriteBack };
         let bytes = if m5 { RECORDS * fw::m5::render_assembly::COMMAND_STORAGE_BYTES }
             else { TA_BYTES + FRAGMENT_BYTES };
-        // The GPU reads command storage only through the read-only aliases below. On M5 the
-        // kernel mapping, in the upper half every execution context includes, is firmware-only.
         let descriptors = pool.allocate(
             alloc,
             Family::Descriptor,
             bytes,
             bytes,
-            if m5 { mmu::PROT_FW_SHARED_RW } else { prot },
+            prot,
             cpu,
         )?;
         let ta = Aliases::new(&descriptors, alloc, context.vm(),
@@ -145,11 +152,19 @@ impl Graph {
             context.vm(),
             TA_BYTES..TA_BYTES + FRAGMENT_BYTES,
         )?) };
+        // Firmware-cached G17 lines are not coherent with host stores and cannot be flushed, so
+        // the host never stores to a cached line the firmware may hold. On G17P the queue
+        // records are cached: the host writes each record below, and its work slot before the
+        // graph's first kick (`Memory::bind_work_slot`), never after a kick named it; another
+        // context gets its own graph rather than a retargeted one. The firmware's copy of every
+        // host word is then the value in memory. The pool retains cached queue records until
+        // firmware stop and falls back to uncached allocations once full. The pointer blocks,
+        // job list and item rings stay uncached, as does the whole object on M5.
         let mut queues = pool.allocate(
             alloc,
             Family::QueueState,
             GRAPH_SIZE,
-            0x8000,
+            if m5 { 0 } else { RECORD_BYTES },
             prot,
             CpuMap::WriteCombined,
         )?;
@@ -200,6 +215,7 @@ impl Graph {
             support,
             owners: [None; RECORDS],
             pointers,
+            work_slot: None,
             m5,
         })
     }
@@ -319,23 +335,19 @@ struct Compact {
     address: u64,
     _backing: KernelObject,
 }
-/// The mesh storage chunk: chunk bases are 64 KiB aligned and the storage
-/// register counts 64 KiB chunks.
-const MESH_STORAGE_CHUNK: usize = 0x10000;
 
 impl Compact {
-    /// M5 shared-RW object in the compact window with an explicit VA alignment.
-    fn new_aligned(alloc: &Allocator<'_>, vm: &mmu::Vm, size: usize, align: u64) -> Result<Self> {
-        let size = size.checked_add(mmu::UAT_PGSZ - 1).ok_or(EOVERFLOW)? & !(mmu::UAT_PGSZ - 1);
+    /// M5: a shared-RW object of `size` bytes mapped in the client's compact window as `object`.
+    fn m5(alloc: &Allocator<'_>, vm: &mmu::Vm, object: PairObject, size: usize) -> Result<Self> {
+        let size = size.checked_next_multiple_of(mmu::UAT_PGSZ).ok_or(EOVERFLOW)?;
         let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
-        let mapping = backing.map_range(vm, 0..size, buffer::BlockGeometry::M5_COMPACT,
-            align, mmu::PROT_GPU_SHARED_RW, mmu::UAT_PGSZ)?;
-        if mapping.iova() % align != 0 { return Err(EINVAL); }
+        let mapping = object.map(&backing, vm, 0..size, mmu::PROT_GPU_SHARED_RW)?;
         Ok(Self { address: mapping.iova(), mapping: Some(mapping), _backing: backing })
     }
+    /// Off M5: a shared-RW object of `size` bytes in a compact alias range.
     fn new(alloc: &Allocator<'_>, vm: &mmu::Vm, size: usize) -> Result<Self> {
         if alloc.uat.is_m5() {
-            return Self::new_aligned(alloc, vm, size, cfg::TVB_PAGE);
+            return Err(EINVAL);
         }
         let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
         let mapping = buffer::compact_alias(
@@ -560,12 +572,10 @@ impl Memory {
         let state = Generation::allocate_state(alloc, vm, board)?;
         let (tvb, mappings, scratch, discard) = if m5 {
             let geometry = super::m5_render_submission::parameter_geometry(layout.tvb_blocks)?;
-            let bytes = fw::m5::pool::parameter_scratch_stride(geometry.capacity, 0)
-                .map_err(|_| EINVAL)?.checked_mul(fw::m5::pool::SCENE_TABLE_ENTRIES)
-                .ok_or(EOVERFLOW)?;
+            let bytes = buffer::compact::scratch_bytes(geometry)?;
             let (tvb, mappings) = buffer::Tvb::with_geometry(alloc.dev, vm, layout.tvb_blocks, geometry)?;
-            let scratch = Compact::new(alloc, vm, bytes)?;
-            let discard = Compact::new(alloc, vm, 0x8000)?;
+            let scratch = Compact::m5(alloc, vm, PairObject::Scratch, bytes)?;
+            let discard = Compact::m5(alloc, vm, PairObject::Discard, fw::m5::pool::DISCARD_BYTES)?;
             (tvb, mappings, scratch, discard)
         } else {
             let scratch = Compact::new(alloc, vm, cfg::SCENE_SIZE as usize)?;
@@ -603,6 +613,7 @@ impl Memory {
                 buffer_id: buffer_id.0,
                 generation: pm_generation,
                 first_ordinal: ordinal,
+                normal_blocks: variant.tvb_normal_blocks,
             },
         )?;
         let predecessor = crate::g17::ids::OBJECTS.object()?;
@@ -666,18 +677,17 @@ impl Memory {
         ))
     }
     /// The mesh storage register value of a task-stage kick. The buffer is
-    /// allocated on the queue's first such kick and kept for the queue's lifetime,
+    /// allocated on the pair's first such kick and kept for the pair's lifetime,
     /// so other contexts pay nothing. A failed allocation leaves no partial state.
-    /// A zero chunk parameter disables the binding.
+    /// A zero chunk parameter disables the binding. SUBMIT's compact-window bound
+    /// counts this buffer in every pair while the binding is enabled, since a pair
+    /// keeps it for the passes that follow.
     pub(super) fn mesh_storage_register(&mut self, alloc: &Allocator<'_>) -> Result<u64> {
         if self.mesh_storage.is_none() {
-            let chunks = crate::module_parameters::m5_mesh_storage_chunks.value();
-            if chunks == 0 { return Ok(0); }
-            if chunks > 0xffff { return Err(EINVAL); }
-            let bytes = (chunks as usize).checked_mul(MESH_STORAGE_CHUNK).ok_or(EOVERFLOW)?;
-            let storage = Compact::new_aligned(alloc, self.context.vm(), bytes,
-                MESH_STORAGE_CHUNK as u64)?;
-            self.mesh_storage = Some(storage);
+            let Some((chunks, bytes)) = buffer::compact::mesh_storage()? else { return Ok(0); };
+            let vm = self.context.vm();
+            PairObject::MeshStorage.check_room(vm, bytes, 1)?;
+            self.mesh_storage = Some(Compact::m5(alloc, vm, PairObject::MeshStorage, bytes)?);
             self.mesh_storage_chunks = chunks;
         }
         let storage = self.mesh_storage.as_ref().ok_or(ENOMEM)?;
@@ -822,12 +832,7 @@ impl Memory {
         Ok((encoded.rce, encoded.kick_flags))
     }
 
-    pub(super) fn write_descriptors(
-        &mut self,
-        args: &abi::RenderArgs<'_>,
-        attachments: &[fw::kick::WriteRange],
-        context: u8,
-    ) -> Result<Option<fw::kick::McacheTable>> {
+    pub(super) fn write_descriptors(&mut self, args: &abi::RenderArgs<'_>) -> Result {
         let tiling = self
             .graph
             .descriptors
@@ -861,13 +866,8 @@ impl Memory {
             for array in &fragment.descriptor.arrays {
                 array.entries.get(..(array.size & 0xffff) as usize).ok_or(EINVAL)?;
             }
-            fragment.set_mcache(
-                args.fragment.descriptor_va,
-                args.resources.aux_fb_va,
-                attachments,
-                context,
-            )
         }
+        Ok(())
     }
 }
 
@@ -988,6 +988,10 @@ impl Memory {
 }
 
 impl Memory {
+    /// Binds `ordinal`'s commands to work slot `slot`. On G17P both queue records carry the slot
+    /// as well. They are firmware-cached, so it is written only for the graph's first
+    /// publication, before any kick names them; every later publication must use the same slot,
+    /// which the context's render channel keeps for this pair ([`Graph::work_slot`]).
     pub(super) fn bind_work_slot(&mut self, ordinal: u64, qids: [u8; 2], slot: u32) -> Result {
         if slot >= 4 || !self.owns(ordinal) {
             return Err(EINVAL);
@@ -995,14 +999,19 @@ impl Memory {
         if self.graph.m5 {
             return fw::m5::render_assembly::bind_work_slot(self.graph.m5_storage(ordinal)?, slot);
         }
-        let queues = [
-            self.graph
-                .queues
-                .word(usize::from(qids[1]) * size_of::<queue::QueueRecord>() + 0x38)?,
-            self.graph
-                .queues
-                .word(usize::from(qids[0]) * size_of::<queue::QueueRecord>() + 0x38)?,
-        ];
+        match self.graph.work_slot {
+            Some(bound) if bound != slot => return Err(EINVAL),
+            Some(_) => {}
+            None => {
+                for qid in [qids[1], qids[0]] {
+                    self.graph
+                        .queues
+                        .word(self.graph.queue_offset(qid) + WORK_SLOT)?
+                        .store(slot, Ordering::Relaxed);
+                }
+                self.graph.work_slot = Some(slot);
+            }
+        }
         let ta = self
             .graph
             .descriptors
@@ -1013,9 +1022,6 @@ impl Memory {
             .descriptors
             .pointer(self.graph.offset(1, ordinal), size_of::<abi::FragmentSlot>())?
             .cast::<abi::FragmentSlot>();
-        for word in queues {
-            word.store(slot, Ordering::Relaxed);
-        }
         // SAFETY: The generation owns these prepared, unpublished POD views.
         // Packed fields are assigned by value without an unaligned reference.
         unsafe {
@@ -1026,86 +1032,27 @@ impl Memory {
         Ok(())
     }
 
-    /// Retargets both retired queue records to `context`. A context of another
-    /// scheduling profile also replaces the priority and policy words, after
-    /// the owner fields; the same profile leaves them untouched.
-    /// `rewrite`: store the M5 records even when their host-owned words
-    /// already name `context`; without it that no-op read-modify-write, which
-    /// would also store back firmware-owned words of a possibly running queue,
-    /// is skipped. G17P always retargets.
-    pub(super) fn set_owner(&self, qids: [u8; 2], context: &Context, rewrite: bool) -> Result {
-        if self.graph.m5 {
-            let records = qids.map(|qid| self.graph.queues.pointer(self.graph.queue_offset(qid),
-                size_of::<fw::m5::queue::QueueRecord>()));
-            let [first, second] = records;
-            let pointers = [first?, second?].map(|p| p.cast::<fw::m5::queue::QueueRecord>());
-            // SAFETY: Both complete records are in bounds. The caller owns
-            // retired queues exclusively; build both updates before storing.
-            unsafe {
-                let mut values = pointers.map(|p| p.read_unaligned());
-                if !rewrite {
-                    let mut named = true;
-                    for value in &values {
-                        named &= value.names_owner(context.work_head_va(), context.scheduler_va(),
-                            context.owner_pid(), context.policy())?;
-                    }
-                    if named {
-                        return Ok(());
-                    }
-                }
-                for value in &mut values {
-                    value.set_compute_owner(context.work_head_va(), context.scheduler_va(),
-                        context.owner_pid(), context.policy())?;
-                }
-                for (pointer, value) in pointers.into_iter().zip(values) {
-                    pointer.write_unaligned(value);
-                }
-            }
-            return Ok(());
+    /// Whether both queue records name `context`. A graph is kept only for the context its
+    /// records were written for, so a rebind never retargets them in place.
+    pub(super) fn names_owner(&self, qids: [u8; 2], context: &Context) -> Result<bool> {
+        let (job_list, scheduler, pid, policy) = (context.work_head_va(), context.scheduler_va(),
+            context.owner_pid(), context.policy());
+        let mut named = true;
+        for qid in qids {
+            let at = self.graph.queue_offset(qid);
+            named &= if self.graph.m5 {
+                let record = self.graph.queues.pointer(at, size_of::<fw::m5::queue::QueueRecord>())?;
+                // SAFETY: The complete record is in bounds; it is copied out by value.
+                unsafe { record.cast::<fw::m5::queue::QueueRecord>().read_unaligned() }
+                    .names_owner(job_list, scheduler, pid, policy)?
+            } else {
+                let record = self.graph.queues.pointer(at, size_of::<queue::QueueRecord>())?;
+                // SAFETY: As above.
+                unsafe { record.cast::<queue::QueueRecord>().read_unaligned() }
+                    .names_owner(job_list, scheduler, pid, policy)
+            };
         }
-        let offsets = qids.map(|qid| usize::from(qid) * size_of::<queue::QueueRecord>());
-        let base = self.graph.queues.pointer(0, GRAPH_SIZE)?;
-        // Check every field before the first update, retaining the required
-        // job-head pair, PID pair, then packed scheduler-pointer pair order.
-        for at in offsets {
-            self.graph.queues.pointer(at + 0x10, 8)?;
-            self.graph.queues.pointer(at + 0x48, 4)?;
-            self.graph.queues.pointer(at + 0x9c, 8)?;
-            self.graph.queues.pointer(at + PRIORITY, 8)?;
-            self.graph.queues.pointer(at + POLICY, 4)?;
-        }
-        let policy = context.policy();
-        // SAFETY: Both queues are retired before retargeting. Complete byte
-        // views were checked above; packed scheduler words use unaligned stores.
-        unsafe {
-            for at in offsets {
-                base.add(at + 0x10)
-                    .cast::<u64>()
-                    .write_unaligned(context.work_head_va());
-            }
-            for at in offsets {
-                base.add(at + 0x48)
-                    .cast::<u32>()
-                    .write_unaligned(context.owner_pid());
-            }
-            for at in offsets {
-                base.add(at + 0x9c)
-                    .cast::<u64>()
-                    .write_unaligned(context.scheduler_va());
-            }
-            for at in offsets {
-                let words = base.add(at + PRIORITY).cast::<[u32; 2]>();
-                let priority = [u32::from(policy.priority()); 2];
-                if words.read_unaligned() != priority {
-                    words.write_unaligned(priority);
-                }
-                let word = base.add(at + POLICY).cast::<u32>();
-                if word.read_unaligned() != u32::from(policy.policy()) {
-                    word.write_unaligned(u32::from(policy.policy()));
-                }
-            }
-        }
-        Ok(())
+        Ok(named)
     }
 }
 
