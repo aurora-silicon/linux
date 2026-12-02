@@ -382,8 +382,8 @@ fn main() {
     hw26_none.init(&hw32_legacy, &table, &args_none).unwrap();
     let w26 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     for i in 0..11 {
-        let expected_a = (t6041_25g83::PERF.relative_a[i] as f32).to_bits();
-        let expected_b = (t6041_25g83::PERF.relative_b[i] as f32).to_bits();
+        let expected_a = (hist_perf.relative_a[i] as f32).to_bits();
+        let expected_b = (hist_perf.relative_b[i] as f32).to_bits();
         assert_eq!(w26(&hw26_none.0, 0x19e4 + i * 4), expected_a,
                    "26B123 fallback relative_a[{i}] must be IEEE-754 f32");
         assert_eq!(w26(&hw26_none.0, 0x1a24 + i * 4), expected_b,
