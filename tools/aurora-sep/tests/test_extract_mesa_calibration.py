@@ -5,6 +5,7 @@ import contextlib
 import io
 from pathlib import Path
 import stat
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -317,6 +318,96 @@ class CalibrationExtractorTests(unittest.TestCase):
             extractor.write_private(output, b"sample")
             self.assertEqual(output.read_bytes(), b"sample")
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+
+    def test_reassembles_fragmented_fscl_record_from_apfs_container(self):
+        # Build a minimal valid APFS container whose FSCl comb record spans
+        # 2 non-contiguous physical blocks (with unrelated bytes between them),
+        # so raw linear scanning cannot find it while APFS extent reading does.
+        bs = 4096
+        im4p = tlv(0x30, ia5(b"IM4P") + ia5(b"FSCl") + ia5(b"test")
+                   + tlv(0x04, b"CALB" + b"x" * 5000))
+        img4 = tlv(0x30, ia5(b"IMG4") + im4p + ia5(b"IM4M") + ia5(b"FSCl"))
+        record = wrap_comb(img4)
+        self.assertGreater(len(record), bs)
+
+        def seal(block):
+            b = bytearray(block)
+            struct.pack_into("<Q", b, 0, extractor._apfs_fletcher64(bytes(b)))
+            return bytes(b)
+
+        def btree_leaf(entries, fixed=False):
+            b = bytearray(bs)
+            flags = extractor.APFS_BTNODE_ROOT | 0x2 | (extractor.APFS_BTNODE_FIXED if fixed else 0)
+            struct.pack_into("<HHI", b, 32, flags, 0, len(entries))
+            toc_len = len(entries) * (4 if fixed else 8)
+            struct.pack_into("<HH", b, 40, 0, toc_len)
+            key_start = 56 + toc_len
+            val_end = bs - 40
+            kcur = 0
+            vcur = 0
+            for idx, (k, v) in enumerate(entries):
+                b[key_start + kcur:key_start + kcur + len(k)] = k
+                vcur += len(v)
+                b[val_end - vcur:val_end - vcur + len(v)] = v
+                if fixed:
+                    struct.pack_into("<HH", b, 56 + idx * 4, kcur, vcur)
+                else:
+                    struct.pack_into("<HHHH", b, 56 + idx * 8, kcur, len(k), vcur, len(v))
+                kcur += len(k)
+            return seal(b)
+
+        # Layout:
+        # 0: NXSB, 1: nx_omap, 2: nx_omap_tree, 3: APSB, 4: vol_omap,
+        # 5: vol_omap_tree, 6: fs_root, 7: extent0 (first 4096 bytes),
+        # 8: decoy zeroes, 9: extent1 (remaining bytes)
+        blocks = [bytes(bs) for _ in range(10)]
+
+        nx = bytearray(bs)
+        struct.pack_into("<Q", nx, 16, 1)
+        nx[32:36] = b"NXSB"
+        struct.pack_into("<I", nx, 36, bs)
+        struct.pack_into("<Q", nx, 160, 1)
+        struct.pack_into("<Q", nx, 184, 100)
+        blocks[0] = seal(nx)
+
+        nx_om = bytearray(bs)
+        struct.pack_into("<Q", nx_om, 48, 2)
+        blocks[1] = seal(nx_om)
+        blocks[2] = btree_leaf([
+            (struct.pack("<QQ", 100, 1), struct.pack("<IIQ", 0, bs, 3)),
+        ], fixed=True)
+
+        vol = bytearray(bs)
+        struct.pack_into("<Q", vol, 16, 1)
+        vol[32:36] = b"APSB"
+        struct.pack_into("<QQ", vol, 128, 4, 200)
+        struct.pack_into("<Q", vol, 264, extractor.APFS_FS_UNENCRYPTED)
+        blocks[3] = seal(vol)
+
+        vol_om = bytearray(bs)
+        struct.pack_into("<Q", vol_om, 48, 5)
+        blocks[4] = seal(vol_om)
+        blocks[5] = btree_leaf([
+            (struct.pack("<QQ", 200, 1), struct.pack("<IIQ", 0, bs, 6)),
+        ], fixed=True)
+
+        priv_id = 42
+        blocks[6] = btree_leaf([
+            (struct.pack("<QQ", (extractor.APFS_TYPE_FILE_EXTENT << 60) | priv_id, 0),
+             struct.pack("<QQ", bs, 7)),
+            (struct.pack("<QQ", (extractor.APFS_TYPE_FILE_EXTENT << 60) | priv_id, bs),
+             struct.pack("<QQ", bs, 9)),
+        ], fixed=False)
+
+        blocks[7] = record[:bs]
+        blocks[8] = b"\x55" * bs
+        blocks[9] = record[bs:].ljust(bs, b"\x00")
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fragmented-isc.img"
+            source.write_bytes(b"".join(blocks))
+            self.assertEqual(extractor.scan_apfs_input(source), [(7 * bs, record)])
+            self.assertEqual(extractor.scan_input(source), [(7 * bs, record)])
 
 
 if __name__ == "__main__":

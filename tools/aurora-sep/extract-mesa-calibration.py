@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import struct
 import sys
 import tempfile
 
@@ -22,6 +23,18 @@ SCAN_CHUNK_SIZE = 4 * 1024 * 1024
 SCAN_OVERLAP = 4 * 1024 * 1024
 DER_MAX_DEPTH = 32
 DER_MAX_NODES = 16384
+APFS_FLETCHER_MOD = 0xffffffff
+APFS_FS_UNENCRYPTED = 0x1
+APFS_BTNODE_ROOT = 0x1
+APFS_BTNODE_FIXED = 0x4
+APFS_BTREE_PHYSICAL = 0x10
+APFS_OMAP_VAL_DELETED = 0x1
+APFS_OMAP_VAL_ENCRYPTED = 0x4
+APFS_OMAP_VAL_NOHEADER = 0x8
+APFS_TYPE_FILE_EXTENT = 8
+APFS_MAX_TREE_DEPTH = 16
+APFS_MAX_NODES = 4096
+APFS_MAX_FILE_BYTES = 4 * 1024 * 1024
 
 
 class DERError(ValueError):
@@ -345,11 +358,244 @@ def discover_isc_inputs(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
     return unique
 
 
+def _apfs_fletcher64(buf):
+    s1 = s2 = 0
+    for val in struct.unpack(f"<{len(buf) // 4 - 2}I", buf[8:]):
+        s1 = (s1 + val) % APFS_FLETCHER_MOD
+        s2 = (s2 + s1) % APFS_FLETCHER_MOD
+    c1 = (APFS_FLETCHER_MOD - (s1 + s2) % APFS_FLETCHER_MOD) % APFS_FLETCHER_MOD
+    c2 = (APFS_FLETCHER_MOD - (s1 + c1) % APFS_FLETCHER_MOD) % APFS_FLETCHER_MOD
+    return (c2 << 32) | c1
+
+
+def _apfs_read_block(fd, paddr, bs, total_blocks, verify=True):
+    if paddr < 0 or paddr >= total_blocks:
+        raise ValueError("APFS block out of range")
+    data = os.pread(fd, bs, paddr * bs)
+    if len(data) != bs:
+        raise ValueError("short APFS block read")
+    if verify and struct.unpack_from("<Q", data, 0)[0] != _apfs_fletcher64(data):
+        raise ValueError("APFS checksum mismatch")
+    return data
+
+
+def _apfs_node_entries(buf, bs, fixed_klen=16, fixed_vlen=16):
+    flags, level, count = struct.unpack_from("<HHI", buf, 32)
+    fixed = bool(flags & APFS_BTNODE_FIXED)
+    root = bool(flags & APFS_BTNODE_ROOT)
+    toc_off, toc_len = struct.unpack_from("<HH", buf, 40)
+    start = 56 + toc_off
+    key_start = start + toc_len
+    val_end = bs - (40 if root else 0)
+    stride = 4 if fixed else 8
+    if count > 4096 or start < 56 or start + stride * count > key_start or key_start > val_end:
+        raise ValueError("invalid APFS B-tree table")
+    vlen_fixed = 8 if level > 0 else fixed_vlen
+    entries = []
+    for i in range(count):
+        at = start + i * stride
+        if fixed:
+            koff, voff = struct.unpack_from("<HH", buf, at)
+            klen, vlen = fixed_klen, vlen_fixed
+        else:
+            koff, klen, voff, vlen = struct.unpack_from("<HHHH", buf, at)
+        kbeg, vbeg = key_start + koff, val_end - voff
+        if not (key_start <= kbeg <= kbeg + klen <= val_end
+                and key_start <= vbeg <= vbeg + vlen <= val_end):
+            raise ValueError("invalid APFS B-tree key/value bounds")
+        entries.append((buf[kbeg:kbeg + klen], buf[vbeg:vbeg + vlen]))
+    bt_flags = struct.unpack_from("<I", buf, bs - 40)[0] if root else 0
+    return level, bt_flags, entries
+
+
+def _apfs_omap_lookup(fd, bs, total_blocks, omap_paddr, oid, max_xid, budget):
+    omap = _apfs_read_block(fd, omap_paddr, bs, total_blocks)
+    paddr = struct.unpack_from("<Q", omap, 48)[0]
+    prev_level = None
+    for _ in range(APFS_MAX_TREE_DEPTH):
+        if budget[0] <= 0:
+            raise ValueError("APFS node budget exceeded")
+        budget[0] -= 1
+        node = _apfs_read_block(fd, paddr, bs, total_blocks)
+        level, _, entries = _apfs_node_entries(node, bs, 16, 16)
+        if prev_level is not None and level != prev_level - 1:
+            raise ValueError("APFS omap level jump")
+        prev_level = level
+        best = None
+        for key, val in entries:
+            ko, kx = struct.unpack_from("<QQ", key, 0)
+            if (ko, kx) <= (oid, max_xid):
+                best = (ko, val)
+            else:
+                break
+        if best is None:
+            raise ValueError("object not in APFS omap")
+        if level == 0:
+            if best[0] != oid:
+                raise ValueError("object not in APFS omap")
+            vflags, _size, target = struct.unpack_from("<IIQ", best[1], 0)
+            if vflags & APFS_OMAP_VAL_DELETED:
+                raise ValueError("APFS object deleted")
+            return target, vflags
+        paddr = struct.unpack_from("<Q", best[1], 0)[0]
+    raise ValueError("APFS omap too deep")
+
+
+def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, budget):
+    root_paddr, root_flags = _apfs_omap_lookup(
+        fd, bs, total_blocks, vol_omap, root_oid, vol_xid, budget
+    )
+    if root_flags & APFS_OMAP_VAL_ENCRYPTED:
+        return {}
+    root_buf = _apfs_read_block(
+        fd, root_paddr, bs, total_blocks, verify=not bool(root_flags & APFS_OMAP_VAL_NOHEADER)
+    )
+    level, bt_flags, entries = _apfs_node_entries(root_buf, bs)
+    physical = bool(bt_flags & APFS_BTREE_PHYSICAL)
+    extents_by_id = {}
+
+    def walk(cur_level, cur_entries, depth):
+        if depth > APFS_MAX_TREE_DEPTH:
+            raise ValueError("APFS FS tree too deep")
+        if cur_level == 0:
+            for key, val in cur_entries:
+                if len(key) < 16 or len(val) < 16:
+                    continue
+                hdr = struct.unpack_from("<Q", key, 0)[0]
+                if (hdr >> 60) != APFS_TYPE_FILE_EXTENT:
+                    continue
+                private_id = hdr & ((1 << 60) - 1)
+                logical = struct.unpack_from("<Q", key, 8)[0]
+                len_flags, phys = struct.unpack_from("<QQ", val, 0)
+                length = len_flags & ((1 << 56) - 1)
+                extents_by_id.setdefault(private_id, []).append((logical, length, phys))
+            return
+        for _key, val in cur_entries:
+            if len(val) < 8:
+                continue
+            if budget[0] <= 0:
+                raise ValueError("APFS node budget exceeded")
+            budget[0] -= 1
+            child_ref = struct.unpack_from("<Q", val, 0)[0]
+            if physical:
+                child_buf = _apfs_read_block(fd, child_ref, bs, total_blocks)
+            else:
+                cpaddr, cflags = _apfs_omap_lookup(
+                    fd, bs, total_blocks, vol_omap, child_ref, vol_xid, budget
+                )
+                if cflags & APFS_OMAP_VAL_ENCRYPTED:
+                    continue
+                child_buf = _apfs_read_block(
+                    fd, cpaddr, bs, total_blocks,
+                    verify=not bool(cflags & APFS_OMAP_VAL_NOHEADER),
+                )
+            clevel, _, centries = _apfs_node_entries(child_buf, bs)
+            if clevel != cur_level - 1:
+                raise ValueError("APFS FS tree level jump")
+            walk(clevel, centries, depth + 1)
+
+    walk(level, entries, 0)
+    return extents_by_id
+
+
+def scan_apfs_input(path):
+    """Read Mesa FSCl/FSC2 files through APFS so fragmented files reassemble."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.lseek(fd, 0, os.SEEK_END)
+        if size < 4096:
+            return []
+        probe = os.pread(fd, 4096, 0)
+        if len(probe) < 4096 or probe[32:36] != b"NXSB":
+            return []
+        bs = struct.unpack_from("<I", probe, 36)[0]
+        if bs < 4096 or bs > 65536 or (bs & (bs - 1)) != 0 or size < bs:
+            return []
+        total_blocks = size // bs
+        base = _apfs_read_block(fd, 0, bs, total_blocks)
+        if base[32:36] != b"NXSB":
+            return []
+        best_xid = struct.unpack_from("<Q", base, 16)[0]
+        sb = base
+        desc_base = struct.unpack_from("<Q", base, 112)[0]
+        desc_count = struct.unpack_from("<I", base, 104)[0]
+        if 1 <= desc_count <= 1024 and desc_base + desc_count <= total_blocks:
+            for paddr in range(desc_base, desc_base + desc_count):
+                try:
+                    blk = _apfs_read_block(fd, paddr, bs, total_blocks)
+                except ValueError:
+                    continue
+                if blk[32:36] == b"NXSB" and struct.unpack_from("<I", blk, 36)[0] == bs:
+                    xid = struct.unpack_from("<Q", blk, 16)[0]
+                    if xid >= best_xid:
+                        best_xid = xid
+                        sb = blk
+
+        nx_omap = struct.unpack_from("<Q", sb, 160)[0]
+        fs_oids = [oid for oid in struct.unpack_from("<100Q", sb, 184) if oid]
+        candidates = {}
+        budget = [APFS_MAX_NODES]
+        for fs_oid in fs_oids:
+            try:
+                vol_paddr, vol_flags = _apfs_omap_lookup(
+                    fd, bs, total_blocks, nx_omap, fs_oid, best_xid, budget
+                )
+                if vol_flags & APFS_OMAP_VAL_ENCRYPTED:
+                    continue
+                vol = _apfs_read_block(fd, vol_paddr, bs, total_blocks)
+                if vol[32:36] != b"APSB":
+                    continue
+                if not (struct.unpack_from("<Q", vol, 264)[0] & APFS_FS_UNENCRYPTED):
+                    continue
+                vol_xid = struct.unpack_from("<Q", vol, 16)[0]
+                vol_omap, root_oid = struct.unpack_from("<QQ", vol, 128)
+                extents_by_id = _apfs_collect_extents(
+                    fd, bs, total_blocks, vol_omap, root_oid, vol_xid, budget
+                )
+            except (OSError, ValueError, struct.error):
+                continue
+
+            for exts in extents_by_id.values():
+                exts.sort()
+                if not exts or exts[0][0] != 0:
+                    continue
+                expected = 0
+                valid = True
+                for logical, length, phys in exts:
+                    if (logical != expected or length == 0 or (length % bs) != 0
+                            or expected + length > APFS_MAX_FILE_BYTES
+                            or phys + (length // bs) > total_blocks):
+                        valid = False
+                        break
+                    expected += length
+                if not valid or expected < 64:
+                    continue
+                first_phys = exts[0][2]
+                head = os.pread(fd, 64, first_phys * bs)
+                if len(head) < 16 or head[0] != 0x30 or (b"comb" not in head and b"IMG4" not in head):
+                    continue
+                chunks = [os.pread(fd, length, phys * bs) for _logical, length, phys in exts]
+                if sum(len(c) for c in chunks) != expected:
+                    continue
+                data = b"".join(chunks)
+                for start, end in find_calibrations(data):
+                    candidates.setdefault(first_phys * bs + start, bytes(data[start:end]))
+        return sorted(candidates.items())
+    except (OSError, ValueError, struct.error):
+        return []
+    finally:
+        os.close(fd)
+
+
 def scan_input(path):
     """Scan a file or block device without retaining the whole iSC in memory."""
     mode = path.stat().st_mode
     if not (stat.S_ISREG(mode) or stat.S_ISBLK(mode)):
         raise RuntimeError(f"{path} is not a regular file or block device")
+
+    apfs_candidates = scan_apfs_input(path)
+    if apfs_candidates:
+        return apfs_candidates
 
     candidates = {}
     comb_ranges = set()
