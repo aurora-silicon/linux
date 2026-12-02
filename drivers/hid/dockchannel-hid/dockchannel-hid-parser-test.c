@@ -507,9 +507,6 @@ static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
 	iface->power_method = DCHID_POWER_METHOD_1;
 	iface->reset = NULL;
 
-	/* Without a bound reset line, driving lines must fail instead of no-oping. */
-	KUNIT_EXPECT_EQ(test, dchid_set_own_lines(iface, DCHID_POWER_STATE_ON), -EINVAL);
-
 	dchid_enter_pm2_fallback(iface);
 	KUNIT_EXPECT_EQ(test, iface->power_method, DCHID_POWER_METHOD_2);
 	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);

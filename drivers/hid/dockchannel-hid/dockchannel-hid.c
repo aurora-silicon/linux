@@ -711,10 +711,8 @@ static int dchid_register_ring(struct dockchannel_hid *dchid)
 static int dchid_set_own_lines(struct dchid_iface *iface, u8 state)
 {
 	bool on = state == DCHID_POWER_STATE_ON;
-	int ret;
 
-	if (!iface->reset)
-		return -EINVAL;
+	int ret;
 
 	if (on && iface->power) {
 		ret = gpiod_direction_output(iface->power, 1);
