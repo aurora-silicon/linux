@@ -701,8 +701,15 @@
 		power-domains = <&ps_disp0_cpu0>;
 	};
 
+	dcp_power: display-power@290280000 {
+		compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x90280000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	dcp: dcp@389c00000 {
 		compatible = "apple,t6020-dcp", "apple,dcp";
+		apple,display-power = <&dcp_power>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5 0x100 0x0 0x10 0x0>;
