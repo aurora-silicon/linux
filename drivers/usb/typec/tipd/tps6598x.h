@@ -559,6 +559,8 @@ struct cd321x {
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
 	bool macos_detached;
+	/* The first running update already checked for a missing partner. */
+	bool macos_boot_detach_done;
 	/* A poll asked for a read for a plug state not applied, and which state */
 	bool poll_revalidated;
 	bool poll_revalidated_plug;
