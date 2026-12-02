@@ -2,6 +2,7 @@
 /* Copyright The Asahi Linux Contributors */
 /* Copyright 2026 Aurora Silicon */
 
+#include <linux/align.h>
 #include <linux/unaligned.h>
 #include <linux/spinlock.h>
 #include <kunit/visibility.h>
@@ -451,13 +452,16 @@ static_assert(sizeof(struct dcp_v27_rt_bw_extended_reply) == 0x2c);
 /*
  * D003: encode the bandwidth reply into @out. The request must be complete,
  * and only the short (0x14) and extended (0x2c) reply layouts are filled.
- * The extended reply names an 8-byte slot at @offset in the scratch window,
- * so that slot must lie entirely inside the @window_size bytes mapped.
+ * Without a separate doorbell register, the extended reply also names an
+ * 8-byte aligned slot at @offset inside the @window_size bytes mapped; with
+ * a separate doorbell (a 4-byte PMGR scratch register), leave the extended
+ * slot offset and size clear so firmware does not issue an 8-byte store to
+ * a 4-byte register.
  */
 VISIBLE_IF_KUNIT int dcp_v27_rt_bw_reply(void *out, u32 out_len,
 					 const void *in, u32 in_len,
 					 u64 scratch, u32 offset,
-					 u64 window_size)
+					 u64 window_size, bool has_doorbell)
 {
 	const struct apple_dcp_h17p_rt_bw_request *request = in;
 	struct dcp_v27_rt_bw_extended_reply *reply = out;
@@ -471,10 +475,23 @@ VISIBLE_IF_KUNIT int dcp_v27_rt_bw_reply(void *out, u32 out_len,
 	if (out_len != sizeof(*reply) || le32_to_cpu(request->config_null) & 1)
 		return -EINVAL;
 
-	if (window_size < sizeof(u64) || offset > window_size - sizeof(u64))
+	if (has_doorbell) {
+		if (!IS_ALIGNED(offset, sizeof(u32)) ||
+		    window_size < sizeof(u32) ||
+		    offset > window_size - sizeof(u32))
+			return -EINVAL;
+
+		memset(reply, 0, sizeof(*reply));
+		apple_dcp_h17p_rt_bw_encode(&reply->config, scratch, 0);
+		return 0;
+	}
+
+	if (!IS_ALIGNED(offset, sizeof(u64)) ||
+	    window_size < sizeof(u64) || offset > window_size - sizeof(u64))
 		return -EINVAL;
 
 	/* The extended reply also locates the 8-byte slot relative to its window. */
+	memset(reply, 0, sizeof(*reply));
 	apple_dcp_h17p_rt_bw_encode(&reply->config, scratch, 0);
 	reply->scratch_offset = cpu_to_le32(offset);
 	reply->scratch_size = cpu_to_le32(sizeof(u64));
@@ -494,7 +511,8 @@ static bool trampoline_rt_bandwidth_h17p(struct apple_dcp *dcp, int tag,
 	/* On failure the reply stays as cleared before the callback ran. */
 	if (dcp_v27_rt_bw_reply(out, header->out_len, in, header->in_len,
 				scratch, offset,
-				resource_size(&dcp->disp_bw_scratch_res)))
+				resource_size(&dcp->disp_bw_scratch_res),
+				dcp->disp_bw_doorbell_index != 0))
 		dev_warn(dcp->dev, "D003 bandwidth request is malformed\n");
 	return true;
 }

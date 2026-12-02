@@ -140,10 +140,40 @@ static void dcp_handoff_live_rtkit_buf_valid(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, U64_MAX - SZ_4K + 1, SZ_4K, 1));
 }
 
+/*
+ * Where dcp_start() releases a display handed over running: after
+ * iomfb_start_rtkit() only on a Type-C output, before it on a fixed port.
+ */
+static void dcp_handoff_adopted_release_order(struct kunit *test)
+{
+	struct apple_dcp_typec_route route = {};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* A USB-C connector (T8103 dcpext): after IOMFB has started. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
+
+	/* A fixed HDMI or DP port wired to the DPTX PHY: before. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_DisplayPort;
+	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_Unknown;
+	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
+
+	/* A hybrid whose Type-C route is already bound: after. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->active_typec_route = &route;
+	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
+}
+
 static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
 	KUNIT_CASE(dcp_handoff_live_rtkit_buf_valid),
+	KUNIT_CASE(dcp_handoff_adopted_release_order),
 	{}
 };
 

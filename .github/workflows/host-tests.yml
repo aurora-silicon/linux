@@ -132,10 +132,20 @@ jobs:
       - name: Run the host tests
         run: python3 -I tools/asahi/run-host-tests.py --jobs "$(nproc)" --work "$RUNNER_TEMP/host-tests"
 
+      - name: Show memory and out-of-memory kills after a failure
+        # A test killed by SIGKILL with no timeout is most often the OOM killer (an infrastructure failure, re-run it).
+        if: failure()
+        run: |
+          free -m
+          sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20 || true
+
       - name: Keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: host-test-logs
-          path: ${{ runner.temp }}/host-tests/**/log
+          # A suite's per-case reasons (apple-dcp out/<case>-failure.log) ride along with the run logs.
+          path: |
+            ${{ runner.temp }}/host-tests/**/log
+            ${{ runner.temp }}/host-tests/**/*-failure.log
           retention-days: 14

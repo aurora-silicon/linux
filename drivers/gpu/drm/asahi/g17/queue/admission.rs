@@ -105,6 +105,11 @@ struct State {
     /// QIDs in the `released` state for `bind_owner()` reuse.
     published: u64,
     released: u64,
+    /// Subset of `released`: idle siblings detached from a still-live owner
+    /// with `keep_installed` ([`Self::release_unused_sibling`]) so their
+    /// installed QIDs stay reusable and exit-kill ownership stays synced
+    /// without marking the owner itself closed in [`Self::owner_released`].
+    detached: u64,
     epoch: u64,
     footprints: KVec<InFlight>,
     next_ticket: u64,
@@ -130,6 +135,7 @@ impl State {
             render_capacity: cfg::RENDER_SLOTS - 1,
             published: 0,
             released: 0,
+            detached: 0,
             epoch: 0,
             footprints: KVec::new(),
             next_ticket: 1,
@@ -197,9 +203,14 @@ impl State {
     /// Released means closed: by its client, or by the kernel for a client that keeps it open
     /// (`Firmware::close_failed_owners`), which then never releases it again. A pair taken
     /// back, or a sibling claimed, would clear `released` and leak. Owner IDs are never reused.
+    /// Slots detached from a live owner by `release_unused_sibling(..., true)` keep `owners[slot]`
+    /// and `released` for installed-QID reuse and exit-kill tracking, so `detached` excludes them
+    /// until `release_owner` closes the owner.
     /// Checked where a lease is made only, so `admits_render` lets such a job fail at once.
     fn owner_released(&self, owner: u64) -> bool {
-        (0..cfg::RENDER_SLOTS).any(|slot| self.owners[slot] == owner && self.released & (1u64 << slot) != 0)
+        let closed = self.released & !self.detached;
+        (0..cfg::RENDER_SLOTS)
+            .any(|slot| self.owners[slot] == owner && closed & (1u64 << slot) != 0)
     }
     fn refusal(&self, owner: u64) -> Result {
         if self.exhausted() {
@@ -250,6 +261,7 @@ impl State {
         self.refs[slot] += 1;
         self.active |= 1u64 << slot;
         self.released &= !(1u64 << slot);
+        self.detached &= !(1u64 << slot);
         self.set_owner(slot, owner);
         self.advance(slot);
         slot as u8
@@ -482,6 +494,7 @@ impl State {
             });
         if let Some(slot) = sibling {
             self.released &= !(1u64 << slot);
+            self.detached &= !(1u64 << slot);
             self.published &= !(1u64 << slot);
             self.set_owner(slot, owner);
             // A speculative sibling has no GPU-use recency yet.
@@ -537,14 +550,16 @@ impl State {
         let bit = 1u64 << slot;
         self.set_owner(slot, owner.unwrap_or(0));
         self.released &= !bit;
+        self.detached &= !bit;
         self.published &= !bit;
         self.epochs[slot] = 0;
         true
     }
     /// Reclaims an idle live sibling. When `keep_installed` is true, its
     /// physical slot retains installed render QIDs for reuse, so `owners[slot]`
-    /// stays set with `released` marked (the same invariant as `release_owner`);
-    /// otherwise the slot returns to the unowned state.
+    /// stays set with `released` and `detached` marked (preserving exit-kill
+    /// ownership without marking the live owner closed); otherwise the slot
+    /// returns to the unowned state.
     fn release_unused_sibling(
         &mut self,
         slot: u8,
@@ -564,9 +579,11 @@ impl State {
         }
         if keep_installed {
             self.released |= bit;
+            self.detached |= bit;
         } else {
             self.set_owner(index, 0);
             self.released &= !bit;
+            self.detached &= !bit;
         }
         self.wide &= !bit;
         self.published &= !bit;
@@ -626,6 +643,7 @@ impl State {
         {
             self.set_owner(slot, 0);
             self.released &= !bit;
+            self.detached &= !bit;
             self.published &= !bit;
             self.epochs[slot] = 0;
             true
@@ -1310,6 +1328,7 @@ impl Pool {
             if state.owners[slot] == owner {
                 let bit = 1u64 << slot;
                 state.released |= bit;
+                state.detached &= !bit;
                 state.wide &= !bit;
                 state.published &= !bit;
             }
@@ -1329,6 +1348,7 @@ impl Pool {
             }
         }
         state.released &= !released;
+        state.detached &= !released;
         state.published &= !released;
         state.quarantined &= !released;
         state.spared &= !released;
@@ -2698,6 +2718,104 @@ mod two_pair_tests {
         }
         drop(lease);
         drop(q1);
+    }
+
+    #[test]
+    fn detached_sibling_keeps_live_owner_admissible() {
+        use crate::g17::fw::kick::KickTimestamp;
+
+        crate::g17::pairs::set_sibling_backlog(0);
+        let kick = KickDependency::new(10, KickTimestamp::new(1).unwrap()).unwrap();
+        let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
+        pool.note_build_room(true, 3);
+        let q1 = pool.try_reserve_queue(3).unwrap();
+        let q2 = pool.try_reserve_queue(3).unwrap();
+        let p1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
+        let primary = p1.slot();
+        let sibling = (1..cfg::RENDER_SLOTS)
+            .find(|slot| {
+                *slot != usize::from(primary) && pool.state.lock().owns_live(1, *slot)
+            })
+            .unwrap() as u8;
+        drop(p1);
+        // Reclaiming an idle installed sibling leaves owners[sibling] == 1 and
+        // released set for QID reuse and exit-kill tracking, but owner 1 stays
+        // open on its primary slot and must keep admitting renders.
+        assert!(pool.release_unused_sibling(sibling, Some(1), true));
+        {
+            let state = pool.state.lock();
+            assert_eq!(state.owners[usize::from(sibling)], 1);
+            assert_ne!(state.released & (1u64 << sibling), 0);
+            assert_ne!(state.detached & (1u64 << sibling), 0);
+            assert!(!state.owner_released(1));
+        }
+        let early = pool.try_acquire_render(1, 2, None).unwrap();
+        assert_eq!(early.as_ref().map(RenderLease::slot), Some(primary));
+        drop(early);
+        // With render_capacity == 3 and 2 open queues, acquiring on owner 1
+        // claims a live sibling again; publish on that sibling, then shrink to 2
+        // under compute QID pressure so reserve_compute_with_budget reclaims it
+        // with keep_installed=true.
+        let p1_again = pool
+            .acquire_render(1, 2, None, u64::MAX, || Ok(()))
+            .unwrap();
+        assert_eq!(p1_again.slot(), primary);
+        p1_again.note_publication(kick);
+        let s1_again = pool
+            .acquire_render(1, 2, None, u64::MAX, || Ok(()))
+            .unwrap();
+        let reclaimed_sib = s1_again.slot();
+        assert_ne!(reclaimed_sib, primary);
+        s1_again.note_publication(kick);
+        drop(s1_again);
+        drop(p1_again);
+        pool.reserve_compute_with_budget(State::MASK, State::MASK, |_| Ok(((), false, 2)))
+            .unwrap();
+        let (detached_slot, kept_slot) = {
+            let state = pool.state.lock();
+            let detached_slot = if state.detached & (1u64 << reclaimed_sib) != 0 {
+                reclaimed_sib
+            } else {
+                primary
+            };
+            let kept_slot = if detached_slot == reclaimed_sib {
+                primary
+            } else {
+                reclaimed_sib
+            };
+            assert_eq!(state.owners[usize::from(detached_slot)], 1);
+            assert_ne!(state.released & (1u64 << detached_slot), 0);
+            assert_ne!(state.detached & (1u64 << detached_slot), 0);
+            assert!(state.owns_live(1, usize::from(kept_slot)));
+            assert!(!state.owner_released(1));
+            (detached_slot, kept_slot)
+        };
+        let p1_after_budget = pool
+            .acquire_render(1, 2, None, u64::MAX, || Ok(()))
+            .unwrap();
+        assert_eq!(p1_after_budget.slot(), kept_slot);
+        drop(p1_after_budget);
+        // Closing the owner converts its detached sibling to a closed-owner release.
+        pool.release_owner(1);
+        {
+            let state = pool.state.lock();
+            assert_eq!(state.detached & (1u64 << detached_slot), 0);
+            assert!(state.owner_released(1));
+        }
+        assert!(pool.try_acquire_render(1, 2, None).unwrap().is_none());
+        assert!(matches!(
+            pool.acquire_render(1, 2, None, u64::MAX, || Ok(())),
+            Err(ECANCELED)
+        ));
+        // Another owner still reuses the released slot and clears detached.
+        let p2 = pool.acquire_render(2, 1, None, u64::MAX, || Ok(())).unwrap();
+        assert!(p2.slot() == detached_slot || p2.slot() == kept_slot);
+        assert_eq!(pool.state.lock().detached & (1u64 << p2.slot()), 0);
+        drop(p2);
+        pool.release_owner(2);
+        drop(q2);
+        drop(q1);
+        crate::g17::pairs::set_sibling_backlog(1);
     }
 }
 
