@@ -85,7 +85,7 @@ config DRM_ASAHI_UAT_ADOPTION
 	  T8122 runtime (g15/uat.rs, g15/regs.rs).
 
 config DRM_ASAHI_M3_T8122
-	bool "M3 MacBook Air GPU runtime (T8122, 14.8.3 firmware)"
+	bool "M3 MacBook Air GPU runtime (T8122, 14.8.3 / 26.6.2 firmware)"
 	depends on DRM_ASAHI
 	# The runtime adopts the firmware's UAT as the G15 backend does, without
 	# needing that backend: M3 Pro/Max keep their own setting.
@@ -97,22 +97,23 @@ config DRM_ASAHI_M3_T8122
 	default n
 	help
 	  Build the M3 runtime that starts the GPU of the M3 MacBook Air
-	  (J613, J615) on the 14.8.3 GPU firmware the boot loader leaves
-	  loaded. On the listed Air boards it starts after the boot loader
-	  handed the GPU over and resource/firmware identity checks pass.
-	  asahi.t8122_start=0 keeps startup disabled for recovery. Unknown
-	  boards and firmware do not gain automatic admission. Other GPUs
-	  are not affected.
+	  (J613, J615) on legacy 14.8.3 or J613 26.6.2 GPU firmware left
+	  loaded by the boot loader. On firmware 27.2 (26B123), T8122 runs
+	  on the shared G16 backend instead and does not require this
+	  option. aurora.t8122_start=0 keeps startup disabled for recovery.
+	  Unknown boards and firmware do not gain automatic admission.
+	  Other GPUs are not affected.
 
 config DRM_ASAHI_G14_V27_2
-	bool "Apple G14G on GPU firmware 27.2"
+	bool "Apple G13G/G14G on GPU firmware 27.2"
 	depends on DRM_ASAHI
-	# The firmware's UAT is adopted through the G15 backend's handoff helpers.
-	depends on DRM_ASAHI_G15
+	# The firmware's UAT is adopted through the shared handoff helpers,
+	# as the T8122 runtime does, without needing the G15 backend.
+	select DRM_ASAHI_UAT_ADOPTION
 	default y
 	help
-	  Start an M2 GPU (G14G) whose boot loader reports GPU firmware
-	  27.2, and register a DRM device on it. Clients use
+	  Start an M1 (G13G) or M2 (G14G) GPU whose boot loader reports
+	  GPU firmware 27.2, and register a DRM device on it. Clients use
 	  the shared submission interface for compute and rendering.
 	  Other GPUs and firmware versions are not affected.
 

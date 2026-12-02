@@ -237,12 +237,12 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 u32 apple_dart_enabled_streams(struct device *dev);
 /* A locked display DART's TCR and TTBR words kept across a real sleep (T6041). */
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save);
+/* The display streams turned off read disabled and the DART has nothing in flight. */
+int apple_dart_display_streams_idle(struct device *dev, u32 streams);
 /* A GAPF slice released before its coprocessor's CPU domain comes up after a wake. */
 int apple_dart_gapf_ready(struct device *dev);
 /* A display DART whose domain goes off at runtime while others still map into it. */
 int apple_dart_power_dark(struct device *dev, bool dark);
-/* A DART's state kept across its consumer's own power cycle, outside a system sleep. */
-int apple_dart_m5_restore(struct device *dev, struct device *owner);
 /* T6050: a display coprocessor's DART around its restart, the display pipe's around its domain's. */
 int apple_dart_m5_display_cycle(struct device *dev, bool on);
 int apple_dart_m5_display_snapshot(struct device *dev);
@@ -281,6 +281,11 @@ static inline int apple_dart_display_keep(struct device *dev, u32 streams, bool 
 	return -ENODEV;
 }
 
+static inline int apple_dart_display_streams_idle(struct device *dev, u32 streams)
+{
+	return -ENODEV;
+}
+
 static inline int apple_dart_gapf_ready(struct device *dev)
 {
 	return 0;
@@ -289,11 +294,6 @@ static inline int apple_dart_gapf_ready(struct device *dev)
 static inline int apple_dart_power_dark(struct device *dev, bool dark)
 {
 	return 0;
-}
-
-static inline int apple_dart_m5_restore(struct device *dev, struct device *owner)
-{
-	return -EOPNOTSUPP;
 }
 
 static inline int apple_dart_m5_display_cycle(struct device *dev, bool on) { return -EOPNOTSUPP; }

@@ -20,24 +20,26 @@ def recovery_program(source):
 #include <errno.h>
 struct pci_dev { unsigned refs; };
 struct work_struct { unsigned unused; };
-struct bcm4377_hw { bool disable_aspm; };
+struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; };
 struct ring_state { unsigned value; };
 struct hci_dev;
 struct bcm4377_data {
     unsigned long reset_pending, dma_window_base;struct pci_dev *pdev;struct hci_dev *hdev;
-    const struct bcm4377_hw *hw;bool needs_reset,own_reset;unsigned bootstage,rti_status;
+    const struct bcm4377_hw *hw;char *bar2;bool needs_reset,own_reset,power_lost;unsigned bootstage,rti_status;
     struct ring_state *ring_state;
     struct { unsigned generation,n_entries,head;unsigned long msgids[1];unsigned *events; } control_h2d_ring;
     struct { bool enabled; } control_ack_ring;
 };
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 struct bcm4377_reset_work { struct work_struct work; struct pci_dev *pdev; };
-static unsigned allocations, queued, errors, pci_resets, irq_disables, irq_enables, boots;
+static unsigned allocations, queued, errors, pci_resets, irq_disables, irq_enables, boots, bar2_bootstage;
 static int reset_error;
 static bool fail_alloc;
 static void *allocated, *bcm4377_reset_wq = (void *)1;
 static struct bcm4377_data *resetting;
+#define BCM4377_BAR2_BOOTSTAGE 0x2004UL
 #define HCI_SETUP 1
+static unsigned ioread32(const void *addr) { assert(addr==resetting->bar2+resetting->hw->bar2_offset+BCM4377_BAR2_BOOTSTAGE);return bar2_bootstage; }
 #define hci_get_drvdata(hdev) ((hdev)->data)
 #define hci_dev_test_flag(hdev,flag) ((void)(flag),(hdev)->setup)
 #define test_and_set_bit(bit,p) ({ unsigned long mask=1UL<<(bit); bool old=*(p)&mask; *(p)|=mask; old; })
@@ -102,6 +104,14 @@ int main(void)
     reset_error=-EIO;
     assert(bcm4377_pci_reset(&b)==-EIO && b.needs_reset && !b.own_reset);
     assert(pci_resets==2 && irq_disables==2 && irq_enables==2 && boots==1);
+    /* Back from a power loss with bootstage 0: in reset already, no FLR, just boot. */
+    reset_error=0;b.bar2=(char *)0x1000;bar2_bootstage=0;b.power_lost=true;
+    assert(!bcm4377_pci_reset(&b) && pci_resets==2 && boots==2);
+    assert(!b.power_lost && !b.needs_reset && !b.own_reset);
+    /* Back from sleep with nonzero bootstage: firmware survived, must run FLR before boot. */
+    bar2_bootstage=2;b.power_lost=true;
+    assert(!bcm4377_pci_reset(&b) && pci_resets==3 && boots==3);
+    assert(!b.power_lost && !b.needs_reset && !b.own_reset);
     return 0;
 }
 '''
