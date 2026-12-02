@@ -536,6 +536,14 @@ impl Backend {
                     continue;
                 }
                 Err(error) if !packet.is_published() && [EAGAIN, EBUSY].contains(&error) => {
+                    if !deferred.is_idle() {
+                        deferred.finish();
+                        if sleep {
+                            packet.check_dependencies()?;
+                        } else {
+                            packet.check_firmware_producers()?;
+                        }
+                    }
                     let (recovering, gate) = {
                         let state = self.shared.state.lock();
                         let firmware = (*state).as_deref().ok_or(ENODEV)?;
@@ -783,7 +791,16 @@ impl crate::g17::Firmware {
         if packet.completion.status().get() != 0 {
             return Err(EIO);
         }
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            usize::from(slot),
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
+            return Err(EBUSY);
+        }
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
+        packet.check_firmware_producers()?;
         // Every render publication, with or without the device mutex, holds the
         // port's render lock: the render work rings have one host producer at a
         // time and attachment overlaps are ordered by publication order.
@@ -812,6 +829,7 @@ impl crate::g17::Firmware {
             dependencies.hazard_count = self.queues.admission.publication_barriers(
                 owner,
                 slot,
+                packet.order.sequence,
                 footprint,
                 packet.order.wait_through[0],
                 &mut dependencies.hazards,

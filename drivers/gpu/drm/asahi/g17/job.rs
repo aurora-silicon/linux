@@ -318,9 +318,12 @@ impl Packet {
         self.publication.load(Ordering::Acquire) == 2
     }
     /// A published group retired by firmware without executing is published
-    /// again from the same packet. Publication state returns to "begun".
+    /// again from the same packet. Publication state returns to "begun", and
+    /// its admission hazard record drops the discarded fragment kick until it
+    /// republishes or retires.
     pub(crate) fn reset_publication_for_replay(&self) {
         self.publication.store(1, Ordering::Release);
+        self.completion.note_render_parked_for_replay();
     }
     pub(crate) fn cancel_requested(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)

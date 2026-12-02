@@ -876,6 +876,20 @@ impl Completion {
         }
     }
 
+    /// Called under the device mutex and render lock when recovery parks the render for replay.
+    pub(crate) fn note_render_parked_for_replay(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_parked_for_replay();
+        }
+    }
+
+    /// Called under the device mutex and render lock when an executed render retires normally.
+    pub(crate) fn note_render_executed(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_executed();
+        }
+    }
+
     /// Called under the device mutex before deferring the error signal.
     pub(crate) fn quarantine_render(&self) {
         if let Some(lease) = self.render.lock().as_ref() {
