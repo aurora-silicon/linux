@@ -3530,7 +3530,7 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
  * Names everything wrong, so one boot shows the whole list. A coprocessor that must stop and
  * still runs refuses the sleep; the rest only warns, as a real sleep is the only full test.
  */
-static bool apple_sleep_gate_failed(struct apple_sleep *s)
+static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 {
 	int i, bad = 0, running = 0;
 
@@ -3538,7 +3538,7 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s)
 		struct apple_sleep_gate *g = &s->gate[i];
 
 		/* Even an always-on domain may read actual0: require a prepared protocol. */
-		if (g->sep && (!g->bound || !apple_sleep_enclave.stop)) {
+		if (g->sep && (!g->bound || !sep_prepared)) {
 			dev_err(s->dev, "refused: SEP has no prepared irreversible sleep request\n");
 			bad++;
 			running++;
@@ -3812,7 +3812,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	}
 
 	sleep_note(s, 0x24);
-	if (apple_sleep_gate_failed(s))
+	if (apple_sleep_gate_failed(s, apple_sleep_enclave_registered()))
 		refused = true;
 
 	if (refused)
