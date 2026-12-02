@@ -3946,7 +3946,7 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				 "AFK[ep:%02x]: %s (chan:%u) command type 0x%x tag 0x%04x timed out after %u ms\n",
 				 ep->endpoint, service->ops->name, service->channel,
 				 type, tag, timeout_ms);
-			if (ep->dcp->external && ep->txbfr.ready && ep->rxbfr.ready) {
+			if (ep->txbfr.ready && ep->rxbfr.ready) {
 				/* Diagnostic snapshot of shared RAM, not coprocessor MMIO.
 				 * Unequal TX pointers mean firmware has not drained the queue.
 				 */
