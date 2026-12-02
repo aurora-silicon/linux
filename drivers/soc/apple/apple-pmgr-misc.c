@@ -289,7 +289,7 @@ static void apple_pmgr_gov_force_tier(struct apple_pmgr_gov *gov,
 				      enum apple_pmgr_tier tier, u64 now_ns)
 {
 	if (!gov->initialized) {
-		gov->tier = tier;
+		WRITE_ONCE(gov->tier, tier);
 		gov->tier_since_ns = now_ns;
 		gov->last_full_ns = now_ns;
 		gov->last_light_ns = now_ns;
@@ -299,7 +299,7 @@ static void apple_pmgr_gov_force_tier(struct apple_pmgr_gov *gov,
 	if (gov->tier != tier) {
 		if (now_ns > gov->tier_since_ns)
 			gov->residency_ns[gov->tier] += now_ns - gov->tier_since_ns;
-		gov->tier = tier;
+		WRITE_ONCE(gov->tier, tier);
 		gov->tier_since_ns = now_ns;
 		gov->last_transition_ns = now_ns;
 		gov->transitioned = true;
@@ -411,7 +411,7 @@ apple_pmgr_gov_step(struct apple_pmgr_gov *gov,
 	if (gov->tier == APPLE_PMGR_TIER_FULL && want == APPLE_PMGR_TIER_LIGHT)
 		gov->last_light_ns = now_ns;
 
-	gov->tier = want;
+	WRITE_ONCE(gov->tier, want);
 	gov->tier_since_ns = now_ns;
 	gov->last_transition_ns = now_ns;
 	gov->transitioned = true;
@@ -1277,6 +1277,23 @@ static void apple_pmgr_gpu_snapshot(u64 now, u64 *busy_ns, bool *inflight,
 	*inflight_ms = min_t(u64, div_u64(dur_ns, NSEC_PER_MSEC), UINT_MAX);
 }
 
+/*
+ * Whether GPU work can still raise the governor: only a tiered governor
+ * below FULL. Without tiers, apple_pmgr_gpu_busy_get() confirms the rails
+ * itself. At FULL, where holds and hard voters keep the governor, fabric
+ * and DCS already target their active states.
+ *
+ * Called under apple_pmgr_gpu.lock. The busy edge reads the tier without
+ * misc->lock. An evaluation that lowers the tier then calls
+ * apple_pmgr_queue_work(), which serializes with the edge on that lock, so
+ * an edge that missed the new tier is still sampled at the busy interval.
+ */
+static bool apple_pmgr_gpu_can_raise(const struct apple_pmgr_misc *misc)
+{
+	return misc->tiered_scaling &&
+	       READ_ONCE(misc->gov.tier) != APPLE_PMGR_TIER_FULL;
+}
+
 /**
  * apple_pmgr_fabric_hold() - keep the fabric at its boot p-state
  *
@@ -1396,11 +1413,13 @@ int apple_pmgr_gpu_busy_get(void)
 	confirm_rails = wake && (!wake->tiered_scaling || wake->devices[DEV_DISP].base);
 	if (apple_pmgr_gpu.busy_count++ == 0) {
 		apple_pmgr_gpu.busy_since_ns = now;
-		if (wake && (READ_ONCE(idle_fabric_pstate) || wake->idle_dcs_pstate)) {
+		if (wake && (READ_ONCE(idle_fabric_pstate) || wake->idle_dcs_pstate) &&
+		    apple_pmgr_gpu_can_raise(wake)) {
 			/*
 			 * Not cancel_delayed_work_sync: callers may hold
 			 * locks or run in atomic context. Pull in both a
-			 * deferrable wait and a longer IDLE-tier poll.
+			 * deferrable wait and a longer IDLE-tier poll. An
+			 * edge that cannot raise leaves pending work alone.
 			 */
 			cancel_delayed_work(&wake->idle_work);
 			mod_delayed_work(system_freezable_power_efficient_wq,
@@ -1654,11 +1673,12 @@ static void apple_pmgr_queue_work(struct apple_pmgr_misc *misc,
 	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
 	gpu_busy = atomic_read(&apple_pmgr_gpu_tracked) > 0 &&
 		   apple_pmgr_gpu.busy_count > 0;
-	if (gpu_busy) {
+	if (gpu_busy && apple_pmgr_gpu_can_raise(misc)) {
 		/*
 		 * Do not postpone an immediate prompt already queued by a
 		 * busy edge. After it runs, sample sustained work at a
-		 * nonzero cadence.
+		 * nonzero cadence. Work that cannot raise the governor
+		 * keeps the delay the caller asked for.
 		 */
 		cancel_delayed_work(&misc->idle_work);
 		delay = min(delay, msecs_to_jiffies(APPLE_PMGR_TIER_SAMPLE_MS));

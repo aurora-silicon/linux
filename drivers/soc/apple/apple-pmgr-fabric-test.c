@@ -737,14 +737,15 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 
 	/*
 	 * GPU busy 0 -> 1 edge never takes misc->lock or slams (4, 6)
-	 * synchronously; it pulls idle_work_prompt in immediately while
-	 * recording duty cycle.
+	 * synchronously; below FULL it pulls idle_work_prompt in immediately
+	 * while recording duty cycle.
 	 */
 	scoped_guard(mutex, &misc->lock) {
 		unsigned long sample = msecs_to_jiffies(APPLE_PMGR_TIER_SAMPLE_MS);
 		unsigned long before;
 
 		misc->tiered_scaling = true;
+		misc->gov.tier = APPLE_PMGR_TIER_IDLE;
 		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
 		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
 		KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
@@ -769,9 +770,46 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, time_before_eq(misc->idle_work_prompt.timer.expires,
 						       jiffies + sample));
 		apple_pmgr_gpu_busy_put();
+		misc->gov.tier = APPLE_PMGR_TIER_FULL;
 		misc->tiered_scaling = false;
 		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
 	}
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+
+	/*
+	 * At FULL a busy edge cannot raise anything: it leaves the pending
+	 * deferrable poll alone, and work in flight keeps the delay the
+	 * governor asked for instead of the busy sample interval.
+	 */
+	scoped_guard(mutex, &misc->lock) {
+		unsigned long poll = msecs_to_jiffies(APPLE_PMGR_IDLE_POLL_MS);
+		unsigned long before;
+
+		misc->tiered_scaling = true;
+		apple_pmgr_queue_work(misc, true, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_EQ(test, work_busy(&misc->idle_work_prompt.work), 0U);
+
+		cancel_delayed_work(&misc->idle_work);
+		before = jiffies;
+		apple_pmgr_queue_work(misc, true, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+		KUNIT_EXPECT_TRUE(test, time_after_eq(misc->idle_work.timer.expires,
+						      before + poll));
+		before = jiffies;
+		apple_pmgr_queue_work(misc, false, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+		KUNIT_EXPECT_TRUE(test, time_after_eq(misc->idle_work_prompt.timer.expires,
+						      before + poll));
+		apple_pmgr_gpu_busy_put();
+		misc->tiered_scaling = false;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	}
+	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
 	/* Busy timeout on step_to returns -ETIMEDOUT and leaves BUSY set. */
