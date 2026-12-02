@@ -447,6 +447,7 @@ struct brcmf_pciedev_info {
 	bool irq_wake_enabled;
 	bool wowl_sleeping;
 	bool s2idle_d0;
+	bool s2idle_l1_suppressed;
 	bool wakeup_created;
 	bool wakeup_capable;
 	u8 dma_idx_sz;
@@ -3447,6 +3448,11 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 	brcmf_pcie_release_irq(devinfo);
 
+	if (devinfo->s2idle_l1_suppressed) {
+		devinfo->s2idle_l1_suppressed = false;
+		pcie_aspm_sleep_restore(pdev, PCIE_LINK_STATE_L1);
+	}
+
 	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->bus_priv.pcie);
 	kfree(bus->msgbuf->flowrings);
@@ -3759,7 +3765,55 @@ cleanup:
 }
 
 
+/*
+ * On BCM4378 (Apple M1 / T8103), allowing the PCIe link into ASPM L1 across
+ * s2idle causes a hard SoC reset while the radio transitions through MPC with
+ * the function kept in D0. Suppress ASPM L1 (and its L1SS substates) from
+ * prepare() through complete() so runtime ASPM L1/L1SS savings remain active
+ * while awake.
+ */
+static int brcmf_pcie_pm_prepare(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+	int ret;
+
+	if (!bus)
+		return 0;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo->fwseed ||
+	    devinfo->pdev->device != BRCM_PCIE_4378_DEVICE_ID ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	ret = pcie_aspm_sleep_disable(devinfo->pdev, PCIE_LINK_STATE_L1);
+	if (ret)
+		return ret;
+
+	devinfo->s2idle_l1_suppressed = true;
+	return 0;
+}
+
+static void brcmf_pcie_pm_complete(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+
+	if (!bus)
+		return;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo->s2idle_l1_suppressed)
+		return;
+
+	devinfo->s2idle_l1_suppressed = false;
+	pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);
+}
+
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
+	.prepare = brcmf_pcie_pm_prepare,
+	.complete = brcmf_pcie_pm_complete,
 	.suspend = brcmf_pcie_pm_enter_D3,
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,

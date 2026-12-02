@@ -178,6 +178,16 @@ properties:
       coprocessor's driver writes around a firmware restart, such as an
       apple,t8140-display-power or apple,t6041-display-power node.
 
+  apple,ext-idle-power:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: External display power gate provider.
+          - description: Byte offset of this coprocessor's retention register.
+    description:
+      Register window and retention word for an idle-only external
+      display coprocessor session on T6030.
+
   apple,bw-scratch:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     items:
@@ -359,6 +369,15 @@ properties:
       ASC CPU status and firmware-DART protection. Read only while the
       processor's full power ancestry is active. A powered processor must
       have protected inherited roots; this is not an RTKit readiness claim.
+
+  apple,t8122-handoff:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+    description:
+      Set by the boot loader on a T8122 internal display coprocessor once it
+      has verified and locked the inherited DART mappings for handoff. The
+      T8122 display gate enables the internal display nodes only when this
+      marker is present.
 
   apple,t8122-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32

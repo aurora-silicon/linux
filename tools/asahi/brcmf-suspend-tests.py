@@ -70,9 +70,9 @@ struct brcmf_cfg80211_vif { unsigned long sme_state; struct wireless_dev wdev; s
 struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct net_device *ndev;
  unsigned netif_stop; int netif_stop_lock, bsscfgidx; };
 struct device { void *data; };
-struct pci_dev { struct device dev; int irq; bool state_saved; };
+struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
- bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0;
+ bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
  bool irq_allocated, unmasked, d3_suspended, have_msi;
  int state, mbdata_resp_wait; void *ci; struct pci_dev *pdev;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
@@ -159,9 +159,22 @@ static void cancel_work_sync(struct work_struct *w) {
 static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d,bool on) {d->timer=on;}
 #define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_ON 0
+#define BRCM_PCIE_4378_DEVICE_ID 0x4425
+#define PCIE_LINK_STATE_L1 BIT(1)
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 static bool device_may_wakeup(struct device *d) {(void)d;return true;}
-static int wake_error, save_error; static unsigned d3_informs, d0_informs;
+static int wake_error, save_error, aspm_disable_error;
+static unsigned d3_informs, d0_informs, aspm_disables, aspm_restores;
+static int aspm_suppressed_mask;
+static int pcie_aspm_sleep_disable(struct pci_dev *p, int state) {
+ assert(p == &pdev);
+ if (aspm_disable_error) return aspm_disable_error;
+ aspm_disables++; aspm_suppressed_mask |= state; return 0;
+}
+static void pcie_aspm_sleep_restore(struct pci_dev *p, int state) {
+ assert(p == &pdev);
+ aspm_restores++; aspm_suppressed_mask &= ~state;
+}
 static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
 static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;p->state_saved=true;return 0;}
 static int irq_depth; static unsigned kicks, sync_irqs, bar_reads, resumed_calls;
@@ -303,10 +316,11 @@ static void reset(void) {
  cfg.pub=&pub;cfg.wiphy=&wiphy;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
  static typeof(*devinfo.reginfo) regs;devinfo.reginfo=&regs;
  devinfo.state=BRCMFMAC_PCIE_STATE_UP;devinfo.intr=devinfo.ready=devinfo.timer=true;
- devinfo.irq_allocated=devinfo.unmasked=devinfo.have_msi=true;irq_depth=0;kicks=0;
+ devinfo.irq_allocated=devinfo.unmasked=devinfo.have_msi=true;irq_depth=0;kicks=0;pdev.device=0;
  sync_irqs=bar_reads=resumed_calls=0;last_resumed_err=0;device_present=true;sleep_owned=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
- failure=translation=d0_error=probe_error=wake_error=save_error=0;ack=true;retain=1;d3_informs=d0_informs=0;
+ failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
+ ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;
  pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;
 }
 static void hint(const char *a) {
@@ -537,6 +551,35 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(!brcmf_cfg80211_suspend(&wiphy,NULL) && cfg.suspended);
   assert(link_downs==2 && link_waits==1 && conn.link_down.done && !off.link_down.done);cases++;
  }
+ /* BCM4378 (Apple M1) suppresses ASPM L1 from prepare() through complete()
+  * on s2idle only, leaving runtime ASPM intact while awake and leaving other
+  * chips and non-s2idle sleeps untouched. */
+ for(int fail=0;fail<2;fail++) {
+  reset();devinfo.fwseed=true;pdev.device=BRCM_PCIE_4378_DEVICE_ID;
+  aspm_disable_error=fail?-EIO:0;
+  int ret=brcmf_pcie_pm_prepare(&device);
+  if(fail) {
+   assert(ret==-EIO && !devinfo.s2idle_l1_suppressed && !aspm_suppressed_mask);
+   brcmf_pcie_pm_complete(&device);
+   assert(!aspm_restores);cases++;continue;
+  }
+  assert(!ret && devinfo.s2idle_l1_suppressed && aspm_disables==1);
+  assert(aspm_suppressed_mask==PCIE_LINK_STATE_L1);
+  brcmf_pcie_pm_complete(&device);
+  assert(!devinfo.s2idle_l1_suppressed && aspm_restores==1 && !aspm_suppressed_mask);
+  brcmf_pcie_pm_complete(&device);
+  assert(aspm_restores==1);cases++;
+ }
+ for(int mode=0;mode<3;mode++) {
+  reset();
+  devinfo.fwseed=(mode!=0);
+  pdev.device=(mode==1)?0x4433:BRCM_PCIE_4378_DEVICE_ID;
+  pm_suspend_target_state=(mode==2)?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_pcie_pm_prepare(&device));
+  assert(!devinfo.s2idle_l1_suppressed && !aspm_disables && !aspm_suppressed_mask);
+  brcmf_pcie_pm_complete(&device);
+  assert(!aspm_restores);cases++;
+ }
  /* D3 suspend sets d3_suspended, drains in-flight IRQs, masks the dongle,
   * and short-circuits quick_check_isr without touching BAR0; hot resume
   * clears d3_suspended before re-enabling interrupts. */
@@ -581,6 +624,7 @@ def main():
                                               's2idle-d3', 'wowl-s2idle-only', 'restore-pm',
                                               'resume-join', 'down-error-fence',
                                               'd0-quiesce', 'd0-restore-irq', 'd0-kick',
+                                              's2idle-l1-prepare', 's2idle-l1-complete',
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
@@ -594,7 +638,8 @@ def main():
         'msgbuf': ['brcmf_msgbuf_flowring_worker', 'brcmf_msgbuf_txflow_worker',
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
         'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
-                 'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
+                 'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
+                 'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
     }
     body = ''.join(function(sources[group], name)
                    for group, names in groups.items() for name in names)
@@ -632,6 +677,11 @@ def main():
         body = body.replace('\t\tenable_irq(devinfo->pdev->irq);\n', '')
     elif args.mutation == 'd0-kick':
         body = body.replace('irq_wake_thread(devinfo->pdev->irq, devinfo);', ';')
+    elif args.mutation == 's2idle-l1-prepare':
+        body = body.replace('ret = pcie_aspm_sleep_disable(devinfo->pdev, PCIE_LINK_STATE_L1);',
+                            'ret = 0;')
+    elif args.mutation == 's2idle-l1-complete':
+        body = body.replace('pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);', ';')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
     elif args.mutation == 'd3-absent-bar0':
