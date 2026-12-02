@@ -2261,7 +2261,7 @@ int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			break;
 	}
 
-	if (!parsed_unit || !parsed_name || !parsed_class)
+	if (!ret && (!parsed_unit || !parsed_name || !parsed_class))
 		ret = -ENOENT;
 
 	if (ret) {

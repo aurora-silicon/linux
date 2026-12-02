@@ -121,6 +121,8 @@ static int dcp_external_start_locked(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_relink_wake(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
+static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
+static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
@@ -208,6 +210,10 @@ def harness(tree, source):
                  'static int test_v27_backlight_admission(struct apple_dcp *dcp) {\n'
                  + guard.group() + '\nreturn 0;\n}\n')
     dpms = function(backlight, 'dcp_backlight_dpms').replace('int dcp_backlight_dpms(', 'int production_dcpms(')
+    # The panel LED trigger (apple::logo) is not part of the cold-boot paths under test.
+    if 'static void dcp_panel_led_update(' in backlight:
+        dpms = ('static void dcp_panel_led_update(struct apple_dcp *dcp,bool lit) '
+                '{ (void)dcp; (void)lit; }\n' + dpms)
     adapter = '''
 static int dcp_backlight_dpms(struct apple_dcp *dcp,bool on) {
  dpms_calls++;return forced_error?forced_error:production_dcpms(dcp,on);

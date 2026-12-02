@@ -47,6 +47,7 @@ static void bitmap_release_region(unsigned long *p,unsigned int bit,int order) {
 #define dev_err(...) do { diagnostic_errors++; } while (0)
 #define dev_dbg(dev,fmt,...) do { if(!strcmp(fmt,"DCPAVSERV: legacy EDID service published\n")) legacy_publishes++; } while (0)
 #define dev_info(...) do { diagnostic_information++; } while (0)
+#define dev_info_ratelimited(...) do { diagnostic_information++; } while (0)
 
 static unsigned diagnostic_errors,diagnostic_information,legacy_publishes;
 #define DCP_FIRMWARE_H17P 17
@@ -89,24 +90,25 @@ struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,
 struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u32 retcode;bool done,free_on_ack;int *completion; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;
-    bool lock,enabled,torndown;unsigned int users;u32 channel;u8 cmd_tag;
+    bool lock,enabled,torndown,defer_start,started;unsigned int users;u32 channel;u8 cmd_tag;
     unsigned long cmd_map[1];struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     struct { u64 generation,epoch; } admission;void *cookie;
     bool pending_open;const char *pending_name,*pending_class;s64 pending_unit;
 };
-/* v27_closed_teardown: set only by a J714s firmware 27 sleep. */
-struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops,*unmatched_ops;bool wire_v2,inline_v2,match_epic_name,v27_closed_teardown;u32 endpoint;unsigned int num_channels;int service_wq;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
+/* v27_closed_teardown: set only by a J714s firmware 27 sleep; j516s_panel_service only by a T6030 one. */
+struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops,*unmatched_ops;bool wire_v2,inline_v2,match_epic_name,v27_closed_teardown,j516s_panel_service;u32 endpoint;unsigned int num_channels;int service_wq;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
 #define wake_up_all(q) ((void)(q))
 struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep;struct apple_connector *connector;
     void *desktop;
     bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
-    struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints,afk_announced_names; unsigned int num_dptx_ports; unsigned char dptx_endpoint; } hw; bool ext_dead,external_native;
+    struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints,afk_announced_names,afk_name_fallback; unsigned int num_dptx_ports; unsigned char dptx_endpoint; } hw; bool ext_dead,external_native;
     struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service,*opened;
              u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening;struct work_struct close_wq; } dcpavserv;
     /* A J714s firmware 27 processor's: this one is not. */
     bool v27_j714s, v27_sleep_transport; struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+    enum { DCP_V27_TX_LIVE, DCP_V27_TX_REPLIES, DCP_V27_TX_PANEL_OPEN } sleep_v27_closed;
     /* Not a dcpext and no external output: none of these scenarios is an external processor. */
     bool dcpext; unsigned int nr_typec_routes; void *fixed_phy;
 };
@@ -313,6 +315,9 @@ static void repeated_announcements(void)
     for(u32 channel=1;channel<=13;channel+=4) {
         struct apple_epic_service *s=prepare(channel,0,name,native_class);
         assert(s && "EPICUnit-0 DCPDP13Service must be admitted");afk_service_discard(s);
+        s=prepare(channel,0,name,"DCPDP2XService");
+        assert(s && "EPICUnit-0 DCPDP2XService must be admitted");afk_service_discard(s);
+        assert(!prepare(channel,1,name,"DCPDP2XService") && "nonzero unit DCPDP2XService stays refused");
         assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
@@ -719,6 +724,8 @@ struct apple_dcp {
     /* A J714s firmware 27 processor's: none is one here. */
     bool v27_j714s, v27_sleep_transport, sleep_v27_unhandled;
     struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+    /* The T6030 firmware 27 service endpoints: none is started here. */
+    struct apple_dcp_afkep *v27_early_svc_ep[0x20];
 };
 struct drm_edid { int identity; };
 '''+internal_inline(root,'dcp_is_v14_7_external')+r'''static unsigned int reads, allocations, legacy_reads, receives;
@@ -840,6 +847,13 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
+    /* Firmware 27 T6050 PS190 AV service binds HDR metadata on EP 0x2a with unit 0. */
+    av.endpoint=0x2a; d.hw.iomfb_method_profile=0; s.enabled=true;
+    assert(!dcpavserv_prepare(&s, name, "AppleDCPPS190", 0));
+    dcpavserv_init(&s, name, "AppleDCPPS190", 0);
+    assert(hdr_bound == &s && s.users == 2);
+    dcpavserv_teardown(&s);
+    assert(!hdr_bound && !s.users);
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);
@@ -994,6 +1008,8 @@ struct apple_dcp {
     /* A J714s firmware 27 processor's: this one is not. */
     bool v27_j714s, v27_sleep_transport, sleep_v27_unhandled;
     struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+    /* The T6030 firmware 27 service endpoints: none is started here. */
+    struct apple_dcp_afkep *v27_early_svc_ep[0x20];
 };
 struct afk_receive_message_work { struct apple_dcp_afkep *ep; u64 message; struct work_struct work; };
 struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); };

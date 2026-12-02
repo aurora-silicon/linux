@@ -111,7 +111,9 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       The PMP that publishes this report, on SoCs where the host starts the
-      PMP after a display handoff.
+      PMP after a display handoff, or where the boot loader fills in the
+      PMP's board values (apple,board-id and apple,dram-vendor-id). The
+      report does not wait for an enabled PMP without those values.
 
   apple,pmp-tables:
     $ref: /schemas/types.yaml#/definitions/phandle
