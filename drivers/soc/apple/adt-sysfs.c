@@ -75,10 +75,16 @@ static u32 apple_adt_prop_len(const u8 *prop)
 	       APPLE_ADT_PROP_SIZE_MASK;
 }
 
-/* Check the extents of a node's properties and step over them. */
+/*
+ * Check the extents of a node's properties and step over them. As in aura's
+ * ADT lookup, only the first "name" property names the node, so a later
+ * duplicate cannot make the walk stop at a node aura would not pick.
+ */
 static int apple_adt_node_props(struct apple_adt_cursor *c, u32 nprops,
 				bool *chosen)
 {
+	bool named = false;
+
 	*chosen = false;
 	for (u32 i = 0; i < nprops; i++) {
 		const u8 *prop = apple_adt_take(c, APPLE_ADT_PROP_HDR_SIZE);
@@ -91,10 +97,11 @@ static int apple_adt_node_props(struct apple_adt_cursor *c, u32 nprops,
 		value = apple_adt_take(c, ALIGN((size_t)len, APPLE_ADT_ALIGN));
 		if (!value)
 			return -EINVAL;
-		if (!strcmp((const char *)prop, "name") &&
-		    strnlen((const char *)value, len) < len &&
-		    !strcmp((const char *)value, "chosen"))
-			*chosen = true;
+		if (!named && !strcmp((const char *)prop, "name")) {
+			named = true;
+			*chosen = strnlen((const char *)value, len) < len &&
+				  !strcmp((const char *)value, "chosen");
+		}
 	}
 	return 0;
 }
