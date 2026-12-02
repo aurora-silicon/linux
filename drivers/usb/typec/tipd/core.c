@@ -772,6 +772,16 @@ static u64 cd321x_irq_mask(const struct tps6598x *tps)
 	return mask;
 }
 
+/*
+ * The events after which the power status is read again. A port that takes
+ * the status-update event in place of the power-status one (see
+ * cd321x_irq_mask()) has no event of its own for its power status, so it is
+ * read with the status: a charger or PD partner that comes after the probe
+ * would otherwise keep the power state the probe read.
+ */
+#define CD321X_INT_POWER_EVENTS	(APPLE_CD_REG_INT_POWER_STATUS_UPDATE | \
+				 APPLE_CD_REG_INT_STATUS_UPDATE)
+
 static bool cd321x_dp_hpd(const struct cd321x *cd321x, const struct cd321x_status *st)
 {
 	if (!(st->data_status & CD321X_DATA_STATUS_HPD_LEVEL))
@@ -2417,12 +2427,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	if (event & APPLE_CD_REG_INT_POWER_STATUS_UPDATE) {
+	if (event & CD321X_INT_POWER_EVENTS) {
 		if (!tps->data->read_power_status(tps))
 			goto err_lost;
 	}
 	/* The identity can arrive after the contract, before a mode is entered. */
-	if ((event & (APPLE_CD_REG_INT_POWER_STATUS_UPDATE |
+	if ((event & (CD321X_INT_POWER_EVENTS |
 		      APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 		if (tps6598x_read_partner_identity(tps)) {
