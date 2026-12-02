@@ -37,11 +37,11 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
         write(tmp, 'linux/unaligned.h', '''#pragma once
 #include <string.h>
 #include "types.h"
-static void put_unaligned_le16(u16 v,void*p){u8*b=p;b[0]=v;b[1]=v>>8;}
-static void put_unaligned_le32(u32 v,void*p){u8*b=p;for(int i=0;i<4;i++)b[i]=v>>(8*i);}
-static void put_unaligned_le64(u64 v,void*p){u8*b=p;for(int i=0;i<8;i++)b[i]=v>>(8*i);}
-static u32 get_unaligned_le32(const void*p){const u8*b=p;u32 v=0;for(int i=0;i<4;i++)v|=(u32)b[i]<<(8*i);return v;}
-static u64 get_unaligned_le64(const void*p){const u8*b=p;u64 v=0;for(int i=0;i<8;i++)v|=(u64)b[i]<<(8*i);return v;}
+static inline void put_unaligned_le16(u16 v,void*p){u8*b=p;b[0]=v;b[1]=v>>8;}
+static inline void put_unaligned_le32(u32 v,void*p){u8*b=p;for(int i=0;i<4;i++)b[i]=v>>(8*i);}
+static inline void put_unaligned_le64(u64 v,void*p){u8*b=p;for(int i=0;i<8;i++)b[i]=v>>(8*i);}
+static inline u32 get_unaligned_le32(const void*p){const u8*b=p;u32 v=0;for(int i=0;i<4;i++)v|=(u32)b[i]<<(8*i);return v;}
+static inline u64 get_unaligned_le64(const void*p){const u8*b=p;u64 v=0;for(int i=0;i<8;i++)v|=(u64)b[i]<<(8*i);return v;}
 ''')
         write(tmp, 'profile.c', '''#include <assert.h>
 #include <stdio.h>
@@ -89,7 +89,7 @@ int main(void) {
         # Platform functions are mocked; the bridge's actual decisions and cleanup execute.
         for name in ('device', 'export', 'mutex', 'of'):
             write(tmp, 'linux/'+name+'.h', '#include "mock.h"\n')
-        write(tmp, 'linux/errno.h', '#define EPROBE_DEFER 517\n#define ENODEV 19\n#define EINVAL 22\n#define EBUSY 16\n#define EIO 5\n#define ETIMEDOUT 110\n#define EAGAIN 11\n')
+        write(tmp, 'linux/errno.h', '#define EPROBE_DEFER 517\n#define ENODEV 19\n#define EINVAL 22\n#define EBUSY 16\n#define EIO 5\n#define ETIMEDOUT 110\n#define EAGAIN 11\n#define ERANGE 34\n')
         write(tmp, 'linux/kconfig.h', '#define IS_REACHABLE(x) 1\n#define IS_ENABLED(x) 1\n')
         # The PMP's system-sleep callbacks live in the bridge; this harness never suspends.
         write(tmp, 'linux/pm.h', '#include "mock.h"\n'
@@ -157,8 +157,10 @@ static struct device_link *device_link_add(struct device*c,struct device*s,unsig
 /* This harness exercises the J613/25G83 bridge, not the T6030 GFX report, and has no sleep controller. */
 static struct device_node *of_find_node_by_name(struct device_node*from,const char*name){return NULL;}
 #define for_each_node_by_name(dn,name) for(dn=of_find_node_by_name(NULL,name);dn;dn=of_find_node_by_name(dn,name))
+static struct device_node *of_find_compatible_node(struct device_node*from,const char*type,const char*name){return NULL;}
 static bool of_device_is_available(const struct device_node*n){return true;}
 static bool of_device_is_compatible(const struct device_node*n,const char*name){return false;}
+static const void *of_get_property(const struct device_node*n,const char*name,int*len){assert(!"no T602x PMP here");return NULL;}
 static inline int of_property_match_string(const struct device_node*n,const char*p,const char*s){assert(!"no system sleep here");return -EINVAL;}
 ''')
         write(tmp, 'bridge.c', '''#include <stdio.h>
@@ -177,10 +179,12 @@ int apple_pmp_wake(const void*data){assert(!"no system sleep here");return -EIO;
 int main(void){
  struct device_node n={1},wrong={2}; struct device supplier={&n,true,0},consumer={NULL,false,0}; int data;
  assert(apple_pmp_set_device_power(0xf,8,1)==-ENODEV);
+ assert(apple_pmp_t602x_agx_vote(true)==-ENODEV);
  assert(apple_pmp_link_device(&consumer)==-EINVAL);
  phandle=&n;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);
  assert(apple_pmp_register(&supplier,&data)==0);
  assert(apple_pmp_register(&supplier,&data)==-EBUSY);
+ assert(apple_pmp_t602x_agx_vote(true)==-ENODEV);assert(calls==0);
  supplier.bound=false;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);supplier.bound=true;
  phandle=&wrong;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);phandle=&n;
  link_fail=true;assert(apple_pmp_link_device(&consumer)==-EINVAL);assert(supplier.refs==0);link_fail=false;
