@@ -292,13 +292,41 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
 extern "C" {
     fn asahi_sleep_pd_init(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_sleep_pd_suspend_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_sleep_pd_suspend_noirq_hold(
+        dev: *mut core::ffi::c_void,
+        hold_firmware: bool,
+    ) -> core::ffi::c_int;
     fn asahi_sleep_pd_resume_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
 }
 
-/// Allocates per-device suspend-to-idle power-domain hold state tied to `dev`'s binding.
+/// Allocates per-device sleep power-domain hold state tied to `dev`'s binding.
 fn sleep_pd_init(dev: &kernel::device::Device<Core<'_>>) -> Result {
     // SAFETY: `dev` is being probed, so attaching devres state to its raw device is valid.
     kernel::error::to_result(unsafe { asahi_sleep_pd_init(dev.as_raw().cast()) })
+}
+
+/// Holds the GPU's attached power domain across `suspend_noirq` when the active backend keeps
+/// its firmware alive past `suspend_noirq` (all backends in s2idle, and backends that defer
+/// stopping firmware until commit in firmware-driven sleep).
+unsafe extern "C" fn sleep_suspend_noirq_driver(
+    dev: *mut bindings::device,
+) -> core::ffi::c_int {
+    let hold_firmware = {
+        #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+        {
+            // SAFETY: Called by the PM core with a bound GPU device.
+            let data = unsafe { sleep_data(dev) };
+            data.g14_v27_2
+                .as_ref()
+                .is_some_and(|backend| backend.holds_pd_in_firmware_sleep())
+        }
+        #[cfg(not(CONFIG_DRM_ASAHI_G14_V27_2))]
+        {
+            false
+        }
+    };
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold_firmware) }
 }
 
 /// Holds the GPU's attached power domain across suspend-to-idle while its firmware stays live.
@@ -309,7 +337,7 @@ pub(crate) unsafe extern "C" fn sleep_suspend_noirq(
     unsafe { asahi_sleep_pd_suspend_noirq(dev.cast()) }
 }
 
-/// Releases any suspend-to-idle power-domain hold taken by [`sleep_suspend_noirq`].
+/// Releases any sleep power-domain hold taken during `suspend_noirq`.
 pub(crate) unsafe extern "C" fn sleep_resume_noirq(
     dev: *mut bindings::device,
 ) -> core::ffi::c_int {
@@ -333,7 +361,7 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
-    suspend_noirq: Some(sleep_suspend_noirq),
+    suspend_noirq: Some(sleep_suspend_noirq_driver),
     resume_noirq: Some(sleep_resume_noirq),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
