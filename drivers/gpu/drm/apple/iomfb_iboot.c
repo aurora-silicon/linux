@@ -696,8 +696,11 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 		bool flipped;
 
 		if (disp->phy->detect(disp, &flipped) > 0) {
-			if (disp->phy->select)
-				disp->phy->select(disp);
+			if (disp->phy->select) {
+				ret = disp->phy->select(disp);
+				if (ret)
+					return dev_err_probe(dev, ret, "PHY select failed\n");
+			}
 			disp->phy->set_orientation(disp, flipped);
 		}
 	}

@@ -160,6 +160,40 @@ static void facts(void)
 		ave_sess_free_bufs(&dev, &session);
 		memset(&session, 0, sizeof(session));
 	}
+	dev.layout = &ave_layout_26b123;
+	for (unsigned int codec = 1; codec <= 2; codec++) {
+		u32 d = codec == 1 ? 0 : 0x7a8;
+
+		params(&session.p, codec, 1280, 720);
+		session.p.bframes = false;
+		session.p.reorder_off = true;
+		session.p.refs = 2;
+		session.p.slots = 3;
+		session.p.bitrate = 8000000;
+		session.p.limit_bytes = 2000000;
+		start(&ctx);
+		frame(&ctx, 0, true);
+		assert(wire_len == (codec == 1 ? 0x6e08U : 0x78c8U));
+		assert(get_unaligned_le32(wire + 0x1338 + d) == 8000000U);
+		assert(get_unaligned_le32(wire + 0x1340 + d) == 1U);
+		assert(get_unaligned_le64(wire + 0x1348 + d) == 0x416e848000000000ULL);
+		assert(get_unaligned_le64(wire + 0x1350 + d) == 0x3ff0000000000000ULL);
+		assert(get_unaligned_le32(wire + 0x1370 + d) == 1U);
+		assert(get_unaligned_le32(wire + 0x29d8 + d) == 2U);
+		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
+		assert(ave_cmd_process(&ctx, 1, NULL, 0x8f0000000ULL,
+				       2000000U, false, false) == 0);
+		assert(session.slot[1].bitrate == 2000000U);
+		assert(get_unaligned_le32(wire + 0x1338 + d) == 2000000U);
+		assert(get_unaligned_le32(wire + 0x1340 + d) == 1U);
+		assert(get_unaligned_le64(wire + 0x1348 + d) == 0x414e848000000000ULL);
+		assert(get_unaligned_le32(wire + 0x1370 + d) == 0U);
+		assert(get_unaligned_le32(wire + 0x29d8 + d) == 0U);
+		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
+		ave_sess_free_bufs(&dev, &session);
+		memset(&session, 0, sizeof(session));
+	}
+	dev.layout = &ave_layout_26a428;
 	for (unsigned int codec = 1; codec <= 2; codec++) {
 		params(&session.p, codec, 1920, 1080);
 		session.p.rc_mode = 3;

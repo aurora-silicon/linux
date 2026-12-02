@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define __init
 #define IS_ENABLED(x) (x)
@@ -44,7 +45,11 @@ struct gate_soc {
 struct apple_pmp_report_offsets {
 	unsigned int status, actual, tgt_read, tgt_write;
 	bool starts_pmp, devices_ordered;
+	/* Request deferral (T8112 only): T6030 never sets it. */
+	bool defer_requests;
 	const char *name, *fallback, *pwrstate;
+	bool start_at_probe;
+	u64 sleep_keep;
 };
 struct apple_pmp_report {
 	struct device_node *native_pmp;
@@ -258,7 +263,15 @@ static int of_changeset_add_prop_u32(struct of_changeset *cs,
 	add_calls++;
 	return add_result;
 }
-static struct device_node *of_get_parent(struct device_node *node)
+
+static bool pmp_sram_ok = true;
+
+static bool apple_sleep_pmp_sram_ok(void)
+{
+	return pmp_sram_ok;
+}
+
+static struct device_node *of_get_parent(const struct device_node *node)
 {
 	return of_node_get(node->parent);
 }
@@ -307,8 +320,9 @@ platform_get_drvdata(struct platform_device *pdev)
 }
 static u64 readq(const void *address)
 {
+	assert(pmp_sram_ok);
 	if (!device_locked) {
-		assert(apple_pmp_start_mutex && managed_start.waiters);
+		assert(rcu_depth || (apple_pmp_start_mutex && managed_start.waiters));
 	} else {
 		assert(device_locked == 1 && native_report.dev.refs > 0);
 	}
@@ -400,6 +414,14 @@ static int apple_pmp_report_set_t6030_gfx(struct device *dev, bool enabled)
 	(void)enabled;
 	gfx_set_calls++;
 	return 0;
+}
+/* Only reached for reports that defer requests, which T6030 does not. */
+static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 id)
+{
+	(void)rep;
+	(void)id;
+	fprintf(stderr, "deferred-request path reached on T6030\n");
+	exit(1);
 }
 #include "t6030-pmp-production.h"
 
@@ -531,7 +553,23 @@ int main(void)
 	reset();
 	assert(apple_pmp_offsets_t6030.starts_pmp ==
 	       !!CONFIG_APPLE_T6030_GPU_PMP_LINK);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t6030.tgt_read / 8] = BIT_ULL(7);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	passive_words[apple_pmp_offsets_t6030.status / 8] = 0;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t6030.status / 8] = PMP_REPORT_READY;
+	passive_words[apple_pmp_offsets_t6030.actual / 8] = 0;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t6030.actual / 8] = BIT_ULL(7);
+	pmp_sram_ok = false;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	pmp_sram_ok = true;
+	passive_words[apple_pmp_offsets_t6030.tgt_read / 8] = 0;
 #if CONFIG_APPLE_T6030_GPU_PMP_LINK
+	pmp_sram_ok = false;
+	assert(apple_pmp_report_wait_ready(&entry7, 10000) == -EIO);
+	pmp_sram_ok = true;
 	assert(apple_pmp_report_wait_ready(&entry7, 10000) == 0 &&
 	       start_calls == 1);
 	balanced();

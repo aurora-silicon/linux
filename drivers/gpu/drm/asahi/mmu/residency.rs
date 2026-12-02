@@ -133,6 +133,61 @@ impl Gate {
         }
     }
 
+    /// Acquires `count` residency leases under a single lock acquisition when not evicted.
+    pub(crate) fn enter_many(
+        gate: &Arc<Self>,
+        count: usize,
+        mut restore: impl FnMut() -> Result,
+    ) -> Result<KVec<Lease>> {
+        let mut leases = KVec::with_capacity(count, GFP_KERNEL)?;
+        if count == 0 {
+            return Ok(leases);
+        }
+        loop {
+            let mut state = gate.state.lock();
+            if state.closed {
+                return Err(ENOENT);
+            }
+            while state.busy {
+                if gate.ready.wait_interruptible(&mut state) {
+                    return Err(ERESTARTSYS);
+                }
+            }
+            if state.closed {
+                return Err(ENOENT);
+            }
+            if !state.evicted {
+                state.users = state.users.checked_add(count).ok_or(EOVERFLOW)?;
+                drop(state);
+                for _ in 0..count {
+                    let _ = leases.push_within_capacity(Lease { gate: gate.clone() });
+                }
+                return Ok(leases);
+            }
+            if state.users != 0 {
+                if gate.ready.wait_interruptible(&mut state) {
+                    return Err(ERESTARTSYS);
+                }
+                continue;
+            }
+            state.busy = true;
+            drop(state);
+            let started = now_ns();
+            let result = restore();
+            let mut state = gate.state.lock();
+            state.busy = false;
+            if result.is_ok() {
+                state.evicted = false;
+                let now = now_ns();
+                state.restored_at = now;
+                state.restore_cost = now.saturating_sub(started);
+            }
+            drop(state);
+            gate.ready.notify_all();
+            result?;
+        }
+    }
+
     pub(crate) fn enter_metadata(gate: &Arc<Self>) -> Result<Lease> {
         let mut state = gate.state.lock();
         while state.busy {
@@ -440,6 +495,13 @@ impl Vm {
             .transpose()
     }
 
+    pub(super) fn enter_residency_many(&self, count: usize) -> Result<Option<KVec<Lease>>> {
+        self.residency
+            .as_ref()
+            .map(|gate| Gate::enter_many(gate, count, || self.restore_idle_pages()))
+            .transpose()
+    }
+
     /// The pages reclaim could release now: with `kept`, those of the idle objects userspace
     /// asked to keep resident; without, those of the other idle objects and of every object
     /// whose contents userspace advised away, kept or not.
@@ -463,15 +525,16 @@ impl Vm {
         // this reservation; linked aliases retain their borrowed BO and GEM.
         let _ = unsafe { inner.for_each_private_bo(|_, bo| {
             let object = bo.obj();
-            // Count retained backing on idle VMs, and purgeable contents even if idle
-            // reclaim already released the table. Never wait on the BO mutex under resv.
+            // Count retained backing on idle VMs, including pages that CPU faults populated
+            // after idle reclaim released the table, and purgeable contents even if it did.
+            // Never wait on the BO mutex under resv.
             let Some(segments) = bo.data().segments.try_lock() else { return Ok(true); };
             let advised = object.madv_locked() > 0;
+            let resident = object.resident_pages_locked();
             let releasable = if segments.is_some() {
                 object.sole_sg_lease_releasable_locked()
             } else {
-                (advised || object.has_sg_table_locked())
-                    && object.unleased_pages_releasable_locked()
+                (advised || resident != 0) && object.unleased_pages_releasable_locked()
             };
             let counted = if advised {
                 !kept
@@ -479,7 +542,11 @@ impl Vm {
                 idle && object.keep_resident() == kept
             };
             if object.idle_reclaim_candidate() && counted && releasable {
-                pages = pages.saturating_add(object.size() / kernel::page::PAGE_SIZE);
+                pages = pages.saturating_add(if advised {
+                    object.size() / kernel::page::PAGE_SIZE
+                } else {
+                    resident
+                });
             }
             Ok(true)
         }) };
@@ -621,8 +688,10 @@ impl Vm {
                         object.sole_sg_lease_releasable_locked()
                     } else {
                         // A competing lease may have made the previous release fail after we
-                        // dropped our segments. Retry that table, but do not count empty backing.
-                        object.has_sg_table_locked() && object.unleased_pages_releasable_locked()
+                        // dropped our segments: retry that table. Or CPU faults populated pages
+                        // after an earlier release: revoke them. Do not count empty backing.
+                        object.resident_pages_locked() != 0
+                            && object.unleased_pages_releasable_locked()
                     };
                     if !releasable { return Ok(true); }
                 }
@@ -647,8 +716,9 @@ impl Vm {
                 // Every private GPUVA alias was removed from the device page
                 // tables above. Kernel mappings and other SG owners are excluded;
                 // the C/Rust backing helper rechecks exclusion before release.
+                let resident = object.resident_pages_locked();
                 if object.release_idle_pages_locked().is_ok() {
-                    unpinned = unpinned.saturating_add(object.size() / kernel::page::PAGE_SIZE);
+                    unpinned = unpinned.saturating_add(resident);
                 }
                 Ok(unpinned < target)
             }) };

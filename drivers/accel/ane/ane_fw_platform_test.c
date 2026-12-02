@@ -5,6 +5,8 @@
 #include <linux/platform_device.h>
 
 #include "ane_fw_platform.h"
+#include "ane_h16_boot.h"
+#include "ane_h16_preload.h"
 
 static void ane_preload_ranges_test(struct kunit *test)
 {
@@ -113,6 +115,59 @@ static void ane_t8122_platform_test(struct kunit *test)
 							    ane_t8122_platform.preload_size,
 							    ane_t8122_platform.preload_dva));
 	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, &ane_t8122_platform), -EINVAL);
+	platform_device_put(pdev);
+}
+
+/*
+ * M2 (T8112) 27.2: the legacy H14 windows and seven domains under ANE_SYS,
+ * the "set" power gate, four DAPF records, the mailbox-owned interrupt line,
+ * the J473 preload pin. A node without DT has no hand-off and keeps the
+ * legacy path.
+ */
+static void ane_t8112_platform_test(struct kunit *test)
+{
+	const struct ane_fw_platform *p = &ane_t8112_platform;
+	struct platform_device *pdev = platform_device_alloc("ane-t8112", -1);
+	u64 phys[] = { 0x80093c000, 0x800be8000 };
+	u64 dva[] = { 0x800000000, 0x8000d8000 };
+	u64 size[] = { 0xd8000, 0x614000 };
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_EXPECT_EQ(test, p->soc, 0x8112U);
+	KUNIT_EXPECT_EQ(test, p->chip_family, 14U);
+	KUNIT_EXPECT_EQ(test, p->ane_type, 0x80U);
+	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 5U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 4U);
+	KUNIT_EXPECT_STREQ(test, p->reg_names[2], "set");
+	KUNIT_EXPECT_STREQ(test, p->pwgate_window, "set");
+	KUNIT_EXPECT_EQ(test, p->pwgate_offset, 0x8b8U);
+	KUNIT_EXPECT_EQ(test, p->domain_count, 7);
+	KUNIT_EXPECT_LE(test, p->domain_count, ANE_FW_DOMAINS_MAX);
+	KUNIT_EXPECT_TRUE(test, p->sys_parent);
+	KUNIT_EXPECT_TRUE(test, p->dart_reattach);
+	KUNIT_EXPECT_FALSE(test, ane_t8122_platform.dart_reattach);
+	KUNIT_EXPECT_EQ(test, p->power_count, 8U);
+	KUNIT_EXPECT_EQ(test, p->power_words[0], 0x4a8U);
+	KUNIT_EXPECT_EQ(test, p->irq_role, ANE_FW_IRQ_MAILBOX);
+	KUNIT_EXPECT_EQ(test, p->scratch, 0x1840048U);
+	KUNIT_EXPECT_EQ(test, p->mailbox, 0x1408000U);
+	KUNIT_EXPECT_EQ(test, p->dapf_offset, 0x4000U);
+	KUNIT_EXPECT_EQ(test, p->dapf_count, 4);
+	KUNIT_EXPECT_FALSE(test, p->has_xl);
+	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
+	KUNIT_EXPECT_FALSE(test, p->sleep_warm);
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H14 T8112 27.2 26B123 J473");
+	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->text_size, 0xd8000U);
+	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->data_size, 0x614000U);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys, size, dva));
+	/* Another layout (the T8122's) is not this build. */
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_ranges_valid(p, phys,
+							     ane_t8122_platform.preload_size,
+							     ane_t8122_platform.preload_dva));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(NULL));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node));
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -EINVAL);
 	platform_device_put(pdev);
 }
 
@@ -253,6 +308,7 @@ static void ane_t8142_bridge_ops_test(struct kunit *test)
 static struct kunit_case ane_fw_platform_cases[] = {
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
+	KUNIT_CASE(ane_t8112_platform_test),
 	KUNIT_CASE(ane_t8132_platform_test),
 	KUNIT_CASE(ane_t8132_builds_test),
 	KUNIT_CASE(ane_t6050_builds_test),

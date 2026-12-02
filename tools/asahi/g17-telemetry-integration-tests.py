@@ -101,9 +101,10 @@ mod g17 {
             pub cursors:[[AtomicU32;2];2],
             pub slots:RefCell<[[[u32;18];8];2]>,
             pub m5:bool,
+            pub v26b123:bool,
         }
         impl InitData {
-            pub fn new()->Self { Self { cursors:std::array::from_fn(|_|std::array::from_fn(|_|AtomicU32::new(0))), slots:RefCell::new([[[0;18];8];2]), m5:false } }
+            pub fn new()->Self { Self { cursors:std::array::from_fn(|_|std::array::from_fn(|_|AtomicU32::new(0))), slots:RefCell::new([[[0;18];8];2]), m5:false, v26b123:false } }
             INITDATA_FAMILY
             pub fn push(&self,role:Role,words:[u32;18]) {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -631,6 +632,27 @@ RUST_TESTS = r'''
         init.push(Primary,[0x10,0x1000,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0]);
         rings.drain_statistics(&dev,&init,Primary);
         assert_eq!(rings.read_statistics(1).pstate_status,telemetry::UNAVAILABLE);
+    }
+    #[test]
+    fn v26b123_admits_statistics_tag_32_without_quarantine() {
+        use {channel::Rings,fw::variant::InitGraph,Role::*};
+        let dev=crate::device::Device;
+        let tag32=[32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        let util=[0x13,0,0,25,75,0,50,0,0,0,0,0,0,0,0,0,0,0];
+        let mut init=initdata::InitData::new();
+        let mut rings=Rings::new(InitGraph::V25G83,telemetry::Protocol::NONE,0).unwrap();
+        init.push(Primary,tag32);
+        rings.drain_statistics(&dev,&init,Primary);
+        assert!(report(&rings).contains("quarantine=[[false, true], [false, false]]"));
+
+        init=initdata::InitData::new();
+        init.v26b123=true;
+        rings=Rings::new(InitGraph::V25G83,telemetry::Protocol::NONE,0).unwrap();
+        init.push(Primary,tag32);
+        init.push(Primary,util);
+        rings.drain_statistics(&dev,&init,Primary);
+        assert!(report(&rings).contains("quarantine=[[false, false], [false, false]]"));
+        assert_eq!(rings.read_statistics(1).util_status,telemetry::VALID);
     }
 }
 '''
