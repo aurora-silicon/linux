@@ -258,6 +258,50 @@ VISIBLE_IF_KUNIT bool apple_soc_edac_ni_status(struct apple_soc_edac_irq *irq_da
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_ni_status);
 
+/*
+ * Log and acknowledge an event-log source's status words. Returns whether any
+ * was set; @cleared says whether all set words read back clear. When @expected
+ * is true (a wake-latched source inside its post-wake window), log at debug.
+ */
+VISIBLE_IF_KUNIT bool
+apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
+				bool expected, bool *cleared)
+{
+	struct apple_soc_edac *edac = irq_data->edac;
+	bool found = false;
+	unsigned int i;
+
+	*cleared = true;
+	for (i = 0; i < irq_data->nevent_logs; i++) {
+		const struct apple_soc_edac_event_log *log =
+			&irq_data->event_logs[i];
+		void __iomem *reg = log->base + log->offset;
+		u32 status, left;
+
+		status = apple_soc_edac_read(reg);
+		if (!status)
+			continue;
+		apple_soc_edac_write(reg, status);
+		left = apple_soc_edac_read(reg);
+		if (expected)
+			dev_dbg(edac->dev,
+				"%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+				irq_data->source, irq_data->index,
+				status, log->reg, log->offset, left);
+		else
+			dev_err_ratelimited(edac->dev,
+					    "%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+					    irq_data->source, irq_data->index,
+					    status, log->reg, log->offset, left);
+		found = true;
+		if (left)
+			*cleared = false;
+	}
+
+	return found;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_event_log_status);
+
 VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 {
 	struct apple_soc_edac_irq *irq_data =
@@ -295,11 +339,23 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 {
 	struct apple_soc_edac_irq *irq_data = data;
 	struct apple_soc_edac *edac = irq_data->edac;
-	bool error, cleared, expected;
+	bool error, cleared, expected, reported = false;
 	char msg[64];
 
 	snprintf(msg, sizeof(msg), "%s source %u", irq_data->source,
 		 irq_data->index);
+
+	/*
+	 * A wake-latched line inside its window is the wake's own assertion. One that had stayed
+	 * quiet for a minute after its last unmask had cleared, so this is a new event: the
+	 * window closes and it reports.
+	 */
+	expected = READ_ONCE(irq_data->wake_window);
+	if (expected && time_after(jiffies, irq_data->armed_jiffies +
+					   msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
+		WRITE_ONCE(irq_data->wake_window, false);
+		expected = false;
+	}
 
 	if (edac->hw->num_status_regs &&
 	    apple_soc_edac_t6041_status(irq_data, &error, &cleared)) {
@@ -330,25 +386,42 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 		}
 	}
 
+	if (irq_data->nevent_logs) {
+		if (apple_soc_edac_event_log_status(irq_data, expected, &cleared)) {
+			if (expected) {
+				irq_data->wake_events++;
+				dev_dbg(edac->dev,
+					"%s asserted since the wake (%u), not reported\n",
+					msg, irq_data->wake_events);
+			} else {
+				edac_device_handle_ue(edac->dci, 0, 0, msg);
+				dev_err_ratelimited(edac->dev,
+						    "hardware error: %s (IRQ %d)\n",
+						    msg, irq);
+			}
+			if (cleared) {
+				if (expected)
+					WRITE_ONCE(irq_data->wake_window, false);
+				return IRQ_HANDLED;
+			}
+			reported = true;
+		} else if (!expected) {
+			dev_err_ratelimited(edac->dev, "%s asserted with no status set\n",
+					    msg);
+		}
+	}
+
 	/* No status was pending, or this source has no clear contract. */
 	disable_irq_nosync(irq);
 
-	/*
-	 * A wake-latched line inside its window is the wake's own assertion. One that had stayed
-	 * quiet for a minute after its last unmask had cleared, so this is a new event: the
-	 * window closes and it reports.
-	 */
-	expected = READ_ONCE(irq_data->wake_window);
-	if (expected && time_after(jiffies, irq_data->armed_jiffies +
-					   msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
-		WRITE_ONCE(irq_data->wake_window, false);
-		expected = false;
-	}
 	if (expected) {
-		irq_data->wake_events++;
-		dev_dbg(edac->dev, "%s asserted since the wake (%u), not reported\n", msg,
-			irq_data->wake_events);
-	} else if (!irq_data->ni && (!edac->hw->num_status_regs || irq_data->index < 45)) {
+		if (!reported) {
+			irq_data->wake_events++;
+			dev_dbg(edac->dev, "%s asserted since the wake (%u), not reported\n", msg,
+				irq_data->wake_events);
+		}
+	} else if (!reported && !irq_data->ni && !irq_data->nevent_logs &&
+		   (!edac->hw->num_status_regs || irq_data->index < 45)) {
 		edac_device_handle_ue(edac->dci, 0, 0, msg);
 		dev_err_ratelimited(edac->dev,
 				    "hardware error: %s (IRQ %d)\n", msg, irq);
@@ -379,6 +452,176 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_irq_thread);
+
+static void apple_soc_edac_iounmap(void *base)
+{
+	iounmap((void __iomem *)base);
+}
+
+/*
+ * Event-log reg windows span shared SoC blocks (PMGR, clock muxes, watchdogs,
+ * resets) whose sub-ranges are claimed by other drivers, so map them without
+ * requesting an exclusive memory region while still honoring nonposted-mmio.
+ */
+static void __iomem *apple_soc_edac_map_shared_reg(struct platform_device *pdev,
+						   unsigned int index)
+{
+	struct resource *res;
+	void __iomem *base;
+	int ret;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, index);
+	if (!res)
+		return IOMEM_ERR_PTR(-EINVAL);
+
+	if (res->flags & IORESOURCE_MEM_NONPOSTED)
+		base = ioremap_np(res->start, resource_size(res));
+	else
+		base = ioremap(res->start, resource_size(res));
+	if (!base)
+		return IOMEM_ERR_PTR(-ENOMEM);
+
+	ret = devm_add_action_or_reset(&pdev->dev, apple_soc_edac_iounmap,
+				       (__force void *)base);
+	if (ret)
+		return IOMEM_ERR_PTR(ret);
+
+	return base;
+}
+
+static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
+					   struct apple_soc_edac *edac)
+{
+	struct device_node *np = pdev->dev.of_node;
+	void __iomem **mapped = NULL;
+	unsigned int *counts = NULL;
+	unsigned int *filled = NULL;
+	unsigned int max_reg = 0;
+	unsigned int i, nentries;
+	int n, ret = 0;
+
+	n = of_property_count_u32_elems(np, "apple,event-logs");
+	if (n == -EINVAL || n == -ENODATA || n == 0)
+		return 0;
+	if (n < 0)
+		return n;
+	if (n % 3)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "apple,event-logs length %d is not a multiple of 3\n",
+				     n);
+
+	nentries = n / 3;
+	counts = kcalloc(edac->hw->num_irqs, sizeof(*counts), GFP_KERNEL);
+	filled = kcalloc(edac->hw->num_irqs, sizeof(*filled), GFP_KERNEL);
+	if (!counts || !filled) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < nentries; i++) {
+		struct resource *res;
+		resource_size_t res_size;
+		u32 idx, reg_idx, offset;
+
+		if (of_property_read_u32_index(np, "apple,event-logs", 3 * i, &idx) ||
+		    of_property_read_u32_index(np, "apple,event-logs", 3 * i + 1, &reg_idx) ||
+		    of_property_read_u32_index(np, "apple,event-logs", 3 * i + 2, &offset)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (idx >= edac->hw->num_irqs) {
+			ret = dev_err_probe(&pdev->dev, -EINVAL,
+					    "apple,event-logs entry %u: line %u out of range\n",
+					    i, idx);
+			goto out;
+		}
+		if (!edac->irqs[idx].source)
+			continue;
+		if (offset & 3) {
+			ret = dev_err_probe(&pdev->dev, -EINVAL,
+					    "apple,event-logs entry %u: unaligned offset %#x\n",
+					    i, offset);
+			goto out;
+		}
+		res = platform_get_resource(pdev, IORESOURCE_MEM, reg_idx);
+		if (!res) {
+			ret = dev_err_probe(&pdev->dev, -EINVAL,
+					    "apple,event-logs entry %u: reg %u out of range\n",
+					    i, reg_idx);
+			goto out;
+		}
+		res_size = resource_size(res);
+		if (res_size < sizeof(u32) || offset > res_size - sizeof(u32)) {
+			ret = dev_err_probe(&pdev->dev, -EINVAL,
+					    "apple,event-logs entry %u: offset %#x past reg %u size %pa\n",
+					    i, offset, reg_idx, &res_size);
+			goto out;
+		}
+		counts[idx]++;
+		if (reg_idx >= max_reg)
+			max_reg = reg_idx + 1;
+	}
+
+	if (!max_reg)
+		goto out;
+
+	mapped = kcalloc(max_reg, sizeof(*mapped), GFP_KERNEL);
+	if (!mapped) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < edac->hw->num_irqs; i++) {
+		if (!counts[i])
+			continue;
+		edac->irqs[i].event_logs = devm_kcalloc(&pdev->dev, counts[i],
+							sizeof(*edac->irqs[i].event_logs),
+							GFP_KERNEL);
+		if (!edac->irqs[i].event_logs) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
+	for (i = 0; i < nentries; i++) {
+		struct apple_soc_edac_irq *irq_data;
+		u32 idx, reg_idx, offset;
+
+		of_property_read_u32_index(np, "apple,event-logs", 3 * i, &idx);
+		of_property_read_u32_index(np, "apple,event-logs", 3 * i + 1, &reg_idx);
+		of_property_read_u32_index(np, "apple,event-logs", 3 * i + 2, &offset);
+		irq_data = &edac->irqs[idx];
+		if (!irq_data->source)
+			continue;
+
+		if (!mapped[reg_idx]) {
+			void __iomem *base = apple_soc_edac_map_shared_reg(pdev, reg_idx);
+			if (IS_ERR(base)) {
+				ret = dev_err_probe(&pdev->dev, PTR_ERR(base),
+						    "failed to map event-log reg %u\n",
+						    reg_idx);
+				goto out;
+			}
+			mapped[reg_idx] = base;
+		}
+
+		irq_data->event_logs[filled[idx]] = (struct apple_soc_edac_event_log){
+			.base = mapped[reg_idx],
+			.reg = reg_idx,
+			.offset = offset,
+		};
+		filled[idx]++;
+	}
+
+	for (i = 0; i < edac->hw->num_irqs; i++)
+		edac->irqs[i].nevent_logs = filled[i];
+
+out:
+	kfree(mapped);
+	kfree(filled);
+	kfree(counts);
+	return ret;
+}
 
 static int apple_soc_edac_map_ni(struct platform_device *pdev,
 				 struct apple_soc_edac_irq *irq_data)
@@ -478,16 +721,11 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_del_device;
 		INIT_DELAYED_WORK(&irq_data->rearm, apple_soc_edac_rearm);
-
-		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
-						 apple_soc_edac_irq_thread,
-						 IRQF_ONESHOT | IRQF_NO_AUTOEN,
-						 dev_name(&pdev->dev), irq_data);
-		if (ret)
-			goto err_del_device;
-
-		requested++;
 	}
+
+	ret = apple_soc_edac_parse_event_logs(pdev, edac);
+	if (ret)
+		goto err_del_device;
 
 	n = of_property_count_u32_elems(pdev->dev.of_node, "apple,wake-latched-sources");
 	for (i = 0; n > 0 && i < n; i++) {
@@ -498,6 +736,22 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		    !edac->irqs[idx].source)
 			continue;
 		edac->irqs[idx].wake_latched = true;
+	}
+
+	for (i = 0; i < hw->num_irqs; i++) {
+		struct apple_soc_edac_irq *irq_data = &edac->irqs[i];
+
+		if (!irq_data->source)
+			continue;
+
+		ret = devm_request_threaded_irq(&pdev->dev, irq_data->irq, NULL,
+						apple_soc_edac_irq_thread,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						dev_name(&pdev->dev), irq_data);
+		if (ret)
+			goto err_del_device;
+
+		requested++;
 	}
 
 	for (i = 0; i < hw->num_irqs; i++) {

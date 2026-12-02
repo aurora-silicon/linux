@@ -1192,6 +1192,31 @@ err_remove:
 	return ret;
 }
 
+/* A reset witness, not a request to override another consumer's vote. */
+int apple_pmgr_ps_verify_off(struct device *consumer)
+{
+	struct generic_pm_domain *genpd;
+	struct apple_pmgr_ps *ps;
+	u32 val;
+	int ret;
+
+	if (!consumer->pm_domain)
+		return -ENODEV;
+	genpd = pd_to_genpd(consumer->pm_domain);
+	if (genpd->power_off != apple_pmgr_ps_power_off)
+		return -EOPNOTSUPP;
+	ps = genpd_to_apple_pmgr_ps(genpd);
+	ret = regmap_read(ps->regmap, ps->offset, &val);
+	if (ret)
+		return ret;
+	if (val & (APPLE_PMGR_PS_LEVELS | APPLE_PMGR_BUSY | APPLE_PMGR_AUTO_ENABLE)) {
+		dev_err(consumer, "reset boundary not reached: PMGR %#x\n", val);
+		return -EBUSY;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_off);
+
 static struct platform_driver apple_pmgr_ps_driver;
 
 /* Wait for the masked state word to read @want; @cur gets the last value. */
@@ -1768,11 +1793,12 @@ static const struct dev_pm_ops apple_pmgr_ps_pm_ops = {
 };
 
 /*
- * All of the domain's consumers have probed (fw_devlink). A domain the boot loader left
- * clock gated that no consumer has raised since, with no subdomain on and still clock
- * gated, has nothing that uses it: power gate it, so the hardware matches what genpd
- * holds. A consumer that took over its state raised it first; a domain whose consumer
- * never probes stays as the boot loader left it.
+ * All of the domain's direct consumers have probed (fw_devlink). A leaf domain the boot
+ * loader left clock gated that no consumer has raised since and that is still clock gated
+ * has nothing that uses it: power gate it, so the hardware matches what genpd holds.
+ * Skip domains that have subdomains: fw_devlink calls sync_state on a parent as soon as
+ * its child apple-pmgr-pwrstate devices probe, before those subdomains' own consumers
+ * probe and while a child may still be left clock gated in hardware.
  */
 static void apple_pmgr_ps_sync_state(struct device *dev)
 {
@@ -1787,6 +1813,7 @@ static void apple_pmgr_ps_sync_state(struct device *dev)
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 	ps->boot_clkgated = false;
 	if (ps->genpd.status == GENPD_STATE_OFF && !atomic_read(&ps->genpd.sd_count) &&
+	    list_empty(&ps->genpd.parent_links) &&
 	    !regmap_read(ps->regmap, ps->offset, &reg) &&
 	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
 	    FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
