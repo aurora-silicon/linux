@@ -598,7 +598,9 @@ pub(crate) mod t8122 {
         axi2af: false,
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
-        deep_sleep: false,
+        // Defer GPU stop to apple-sleep's commit hook (matching the T8122 m3 runtime): a sleep
+        // refused before commit leaves the firmware running, and ps_gfx has no TVM parent.
+        deep_sleep: true,
         sleep_stop: super::SleepStop::Commit,
         sleep_quiet_stop: false,
         sleep_sram: None,
