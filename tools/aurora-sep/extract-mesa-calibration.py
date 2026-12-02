@@ -453,8 +453,10 @@ def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, bud
     level, bt_flags, entries = _apfs_node_entries(root_buf, bs)
     physical = bool(bt_flags & APFS_BTREE_PHYSICAL)
     extents_by_id = {}
+    extents = 0
 
     def walk(cur_level, cur_entries, depth):
+        nonlocal extents
         if depth > APFS_MAX_TREE_DEPTH:
             raise ValueError("APFS FS tree too deep")
         if cur_level == 0:
@@ -468,6 +470,10 @@ def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, bud
                 logical = struct.unpack_from("<Q", key, 8)[0]
                 len_flags, phys = struct.unpack_from("<QQ", val, 0)
                 length = len_flags & ((1 << 56) - 1)
+                # A node may be reached more than once: bound what it can add.
+                extents += 1
+                if extents > total_blocks:
+                    raise ValueError("more APFS extents than blocks")
                 extents_by_id.setdefault(private_id, []).append((logical, length, phys))
             return
         for _key, val in cur_entries:
@@ -562,7 +568,8 @@ def scan_apfs_input(path):
                 expected = 0
                 valid = True
                 for logical, length, phys in exts:
-                    if (logical != expected or length == 0 or (length % bs) != 0
+                    # Block 0 is a hole, not the container superblock's bytes.
+                    if (logical != expected or length == 0 or (length % bs) != 0 or phys == 0
                             or expected + length > APFS_MAX_FILE_BYTES
                             or phys + (length // bs) > total_blocks):
                         valid = False
@@ -593,10 +600,6 @@ def scan_input(path):
     if not (stat.S_ISREG(mode) or stat.S_ISBLK(mode)):
         raise RuntimeError(f"{path} is not a regular file or block device")
 
-    apfs_candidates = scan_apfs_input(path)
-    if apfs_candidates:
-        return apfs_candidates
-
     candidates = {}
     comb_ranges = set()
     image_ranges = set()
@@ -623,9 +626,12 @@ def scan_input(path):
                                       for start, blob in candidates.items()}
     # Keep every legacy comb candidate, including pre-existing ambiguity.
     comb_starts = {begin for begin, _ in comb_ranges}
-    return sorted((start, blob) for start, blob in candidates.items()
-                  if start in comb_starts
-                  or not any(begin < start < end for begin, end in enclosing_ranges))
+    found = {(start, blob) for start, blob in candidates.items()
+             if start in comb_starts
+             or not any(begin < start < end for begin, end in enclosing_ranges)}
+    # APFS adds the fragmented records the linear scan misses. It never hides a
+    # linear one: main() still refuses different calibrations.
+    return sorted(found | set(scan_apfs_input(path)))
 
 
 def write_private(path, blob):
