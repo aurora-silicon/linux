@@ -244,6 +244,7 @@ int apple_sleep_domain_check(struct device_node *pd);
 
 /* For the PMGR's driver at the wake: a driver took @pd down and brings it up itself. */
 bool apple_sleep_domain_is_down(struct device_node *pd);
+bool apple_sleep_domain_kept(struct device_node *pd);
 
 /* For the port controller wired to the fixed hub's @port, as it arms USB wake. */
 bool apple_sleep_usb_port_can_wake(unsigned int port);
@@ -528,6 +529,11 @@ static inline int apple_sleep_domain_check(struct device_node *pd)
 }
 
 static inline bool apple_sleep_domain_is_down(struct device_node *pd)
+{
+	return false;
+}
+
+static inline bool apple_sleep_domain_kept(struct device_node *pd)
 {
 	return false;
 }
