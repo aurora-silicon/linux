@@ -114,8 +114,8 @@ impl DescriptorRing {
     /// does render descriptors: the host rewrites a slot only after the kick
     /// that last used it retired (at most `DESCRIPTORS` kicks are in flight),
     /// by when that kick's accounting store is in memory. The hardware reads
-    /// the same pages through an uncached canonical low alias; on M5 the
-    /// kernel mapping, in the upper half every execution context includes, is
+    /// the same pages through an uncached canonical low alias; the kernel
+    /// mapping, in the upper half every execution context includes, is
     /// firmware-only.
     pub(crate) fn new(alloc: &Allocator<'_>, objects: &Arc<Pool>) -> Result<Self> {
         let size = DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
@@ -124,7 +124,7 @@ impl DescriptorRing {
             Family::Descriptor,
             size,
             if alloc.uat.is_m5() { 0 } else { size },
-            if alloc.uat.is_m5() { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW },
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         let low = object.alias_in(
@@ -181,14 +181,19 @@ impl Graph {
         mcache: bool,
     ) -> Result<Self> {
         let page = mmu::UAT_PGSZ as u64;
-        let prot = mmu::PROT_GPU_FW_SHARED_RW;
+        // The kernel's mappings of the queue's records sit in the upper half, which every
+        // execution context includes: only the firmware reaches them there. The GPU reaches the
+        // preemption buffer and usage page through the aliases a binding maps into its VM.
+        let prot = mmu::PROT_FW_SHARED_RW;
+        // The kernel lower VM is context 0's alone.
+        let lower = mmu::PROT_GPU_FW_SHARED_RW;
         let cpu = CpuMap::WriteCombined;
         let ring = DescriptorRing::new(alloc, objects)?;
         let preempt = alloc.kernel(0x4000, page, prot, cpu)?;
         let usage = alloc.kernel(mmu::UAT_PGSZ, page, prot, cpu)?;
-        let operand = alloc.lower(operand_state.size, page, prot, cpu)?;
+        let operand = alloc.lower(operand_state.size, page, lower, cpu)?;
         // The M5 support page is firmware-only; the GPU has no access to it.
-        let support_prot = if m5 { mmu::PROT_FW_SHARED_RW } else { prot };
+        let support_prot = if m5 { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
         let mut support = alloc.kernel(if m5 { mmu::UAT_PGSZ } else { 0xc000 }, page, support_prot, cpu)?;
         if !m5 {
             let support_va = support.gpu_va();
@@ -231,12 +236,13 @@ impl Graph {
             graph.write(0, QueueRecord::new(&record))?;
         }
         let (context_low, context_high) = if m5 { (None, None) } else {
-            (Some(alloc.lower(CONTEXT_SIZE, page, prot, cpu)?),
+            (Some(alloc.lower(CONTEXT_SIZE, page, lower, cpu)?),
              Some(alloc.kernel(CONTEXT_SIZE, page, prot, cpu)?))
         };
         let records = alloc.kernel(RECORD_SLOTS * RECORD_STRIDE, page, prot, cpu)?;
         let m5_timestamps = if m5 {
-            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, prot, cpu)?, GFP_KERNEL)?)
+            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, mmu::PROT_GPU_FW_SHARED_RW, cpu)?,
+                GFP_KERNEL)?)
         } else { None };
         let cached_records = objects.allocate(
             alloc,
@@ -1045,6 +1051,20 @@ impl Queue {
         })
     }
 
+    /// Takes the rest of its allowance from the command at [`Self::timeout_head`] if that is
+    /// `head` ([`crate::g17::timeout::Verdict::forfeits`]). Returns whether it lost one. The
+    /// whole head is compared, so a command whose allowance ended since the verdict (its
+    /// `excused` changed) keeps nothing to lose and is skipped.
+    pub(crate) fn forfeit_head(&self, head: crate::g17::timeout::Head) -> bool {
+        if self.timeout_head() != Some(head) {
+            return false;
+        }
+        self.active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .is_some_and(|active| active.packet.forfeit_allowance())
+    }
+
     pub(crate) fn can_classify_timeout(&self, packet: &Arc<Packet>) -> bool {
         !self.quarantined && self.owns_packet(packet)
     }
@@ -1109,7 +1129,10 @@ impl Queue {
     /// A completion hint can require a second visibility/recordless pass even
     /// when firmware has no more events to send. Do not poll idle or failed queues.
     pub(crate) fn retirement_polling(&self) -> bool {
-        self.configuration.is_some() || (!self.quarantined && self.retire_pending)
+        self.configuration.is_some()
+            || (!self.quarantined
+                && (self.retire_pending
+                    || self.active.front().is_some_and(|a| a.observed.is_some())))
     }
 
     /// A release has no completion event: keep observing the control consumer
@@ -1140,6 +1163,7 @@ impl Queue {
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {
         self.retired_by_teardown
             || self.retire_pending
+            || self.active.front().is_some_and(|a| a.observed.is_some())
             || masks.is_none_or(|m| m[self.qid() as usize / 64] & (1 << (self.qid() % 64)) != 0)
     }
 
@@ -1401,7 +1425,7 @@ impl Queue {
                     // carries a synthesized envelope.
                     let execution = front.observed.map(|record| record.timestamps);
                     if let Some(ticket) = front.ticket {
-                        crate::g17::recovery::note_retired();
+                        crate::g17::recovery::note_retired(front.published);
                         crate::g17::trace::complete(
                             crate::g17::trace::COMPUTE,
                             ticket.qid,
@@ -1487,7 +1511,11 @@ impl Queue {
         for active in self.active.iter_mut() {
             let completion = &active.packet.completion;
             // A command whose stamp is owed ran and has its result.
-            if active.stamps_owed || completion.spared() || completion.guilty() {
+            if active.stamps_owed
+                || completion.spared()
+                || completion.guilty()
+                || completion.forfeited()
+            {
                 continue;
             }
             if dropped {
@@ -2873,8 +2901,8 @@ impl Queue {
         let ordinal = self.ordinal.checked_add(1).ok_or(EOVERFLOW)?;
         let (descriptor_high, descriptor_low) =
             self.graph.descriptor_vas(kick_timestamp.slot() as u8)?;
-        // The kick names the buffers the dispatch writes in an MCache table, as a fragment
-        // kick names its attachments.
+        // The kick names the buffers the dispatch writes in an MCache table, which speeds up
+        // fills. Render kicks name none (`render::Pair::publish`).
         let mcache_writes = if self.graph.mcache && !self.graph.m5 {
             attachments.as_slice()
         } else {
@@ -3027,8 +3055,15 @@ impl Queue {
             common26_tail: board.graph.is_common26(),
             descriptor_va: descriptor_low,
             // M5 Pro's descriptors carry the shared context ordinal as both submit_sequence and
-            // completion_ordinal.
-            submit_sequence: if board.completion_inputs() { u64::from(m5_ordinal) } else { 0 },
+            // completion_ordinal. The J813 forms carry the queue's ordinal one-based, never zero,
+            // for their firmware cross waits (Board::firmware_cross_waits).
+            submit_sequence: if board.completion_inputs() {
+                u64::from(m5_ordinal)
+            } else if board.j813_forms() {
+                u64::from(m5_ordinal) + 1
+            } else {
+                0
+            },
             work_state_va: work_node,
             cdm_end_va: *cdm_end_va, stamp_va: [args.stamp_va, args.aux_stamp_va],
             stamp_value: crate::g17::fw::stamp_value(kick_timestamp.get() as u32), qid: u32::from(qid),
@@ -3080,6 +3115,7 @@ impl Queue {
         };
         let published = host.next_compute_publication()?;
         self.last_published = published;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 packet: packet.clone(),
@@ -3353,6 +3389,8 @@ impl Queue {
                             epoch,
                             published,
                             dependency,
+                            stamp_va: self.graph.support.gpu_va() + STAMP as u64,
+                            execution_share: packet.context.execution_share_id(),
                             readers: self.source_readers.clone(),
                         },
                     );

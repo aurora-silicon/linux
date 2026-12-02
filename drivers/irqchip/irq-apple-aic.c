@@ -319,6 +319,16 @@ static const struct aic_info aic2_info __initconst = {
 	.local_fast_ipi = true,
 };
 
+static const struct aic_info aic2_t8112_info __initconst = {
+	.version	= 2,
+
+	.irq_cfg	= AIC2_IRQ_CFG,
+
+	.fast_ipi	= true,
+	.local_fast_ipi = true,
+	.fw_suspend	= true,
+};
+
 static const struct aic_info aic3_info __initconst = {
 	.version	= 3,
 
@@ -411,6 +421,10 @@ static const struct of_device_id aic_info_match[] = {
 	{
 		.compatible = "apple,aic",
 		.data = &aic1_info,
+	},
+	{
+		.compatible = "apple,t8112-aic",
+		.data = &aic2_t8112_info,
 	},
 	{
 		.compatible = "apple,aic2",
