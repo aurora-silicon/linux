@@ -28,6 +28,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -754,8 +755,11 @@ def case_reasons(log, not_ok, lines=20):
         path = log.parent / 'out' / f'{name}-failure.log'
         if not name or '/' in name:
             continue
-        # Best effort: a missing or unreadable reason file must never hide the normal failure report.
+        # Best effort: a missing, unreadable or non-regular reason file (a FIFO would block the read) must never hide
+        # the normal failure report.
         try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
             text = path.read_text(errors='replace').splitlines()
         except OSError:
             continue
