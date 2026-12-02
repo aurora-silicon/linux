@@ -327,9 +327,9 @@ static void dcp_test_ext_idle_cleanup(void *data)
 }
 
 /*
- * Runtime idle-off must stay disabled on s2r_disp_dart_with_dcp pipelines
- * until the T8020 dark-DART save and wake ordering fixes are in place, while
- * system sleep capability remains active and non-coupled pipelines still arm.
+ * With T8020 dark-DART save and wake ordering fixes in place, runtime idle-off
+ * is enabled and armed on s2r_disp_dart_with_dcp pipelines as well as
+ * non-coupled pipelines.
  */
 static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 {
@@ -366,9 +366,13 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 			0);
 
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
-	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(dcp));
 	dcp_ext_idle_open(dcp);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_ON);
 	dcp_ext_idle_kick(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_idle_wq));
+	dcp_ext_idle_close(dcp, false);
 	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_idle_wq));
 

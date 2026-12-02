@@ -3793,9 +3793,10 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
 		return 0;
 	if (!READ_ONCE(dcp->iomfb_template_pq) || dcp_is_ext26(dcp)) {
-		/* Fixed 8-bit SDR pipes satisfy any default SDR request with max_bpc >= 8. */
+		/* Fixed 8-bit SDR pipes satisfy default or auto BT.2020 SDR with max_bpc >= 8. */
 		if (req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    (req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
+		     req.colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) &&
 		    req.color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
 		    req.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
 		    (!req.max_bpc || req.max_bpc >= 8))
@@ -3984,6 +3985,40 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
 
+/*
+ * A PQ element set straight onto an HDMI link that was set up again, as on
+ * wake from s2idle or after the DP-to-HDMI converter dropped HPD, reaches
+ * the display with the wrong colours (J473 and the Acer QG270 S3: YCbCr PQ
+ * shown magenta and yellow).  The same element set on a link that already
+ * runs an SDR mode shows correctly, and that is how a compositor turning
+ * HDR on reaches it.  Take that path on a link not yet settled (boot, wake,
+ * HPD low) or whose mode the firmware dropped when it set the link up again
+ * itself: SDR first, then PQ.
+ */
+VISIBLE_IF_KUNIT bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hdmi_hpd &&
+	       !dcp_is_typec_output(dcp) && dcp->pq_requested &&
+	       (mode_lost || !READ_ONCE(dcp->hdmi_link_settled));
+}
+
+static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
+				   struct drm_crtc_state *crtc_state)
+{
+	struct dcp_color_request pq = dcp->color_req;
+	int ret;
+
+	dcp->color_req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	dcp->color_req.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	dcp->pq_requested = false;
+	dev_info(dcp->dev, "HDMI link set up again: SDR mode set before PQ\n");
+	ret = iomfb_modeset_v27(dcp, crtc_state);
+	if (ret)
+		dev_warn(dcp->dev, "SDR mode set before PQ failed: %d\n", ret);
+	dcp->color_req = pq;
+	dcp->pq_requested = true;
+}
+
 int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			    struct drm_atomic_commit *commit)
 {
@@ -3992,7 +4027,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state;
 	unsigned int action;
 	int ret = -EIO;
-	bool modeset;
+	bool modeset, mode_lost;
 
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
@@ -4036,8 +4071,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (!crtc_state)
 		return 0;
 
-	modeset = drm_atomic_crtc_needs_modeset(crtc_state) ||
-		  !READ_ONCE(dcp->mode_state.valid);
+	mode_lost = !READ_ONCE(dcp->mode_state.valid);
+	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost;
 
 	if (!modeset)
 		return 0;
@@ -4096,6 +4131,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			drm_atomic_get_new_plane_state(commit, crtc->primary));
 		break;
 	case DCP_FIRMWARE_V_27_0:
+		if (dcp_hdmi_pq_from_sdr(dcp, mode_lost))
+			dcp_hdmi_sdr_before_pq(dcp, crtc_state);
 		ret = iomfb_modeset_v27(dcp, crtc_state);
 		break;
 	default:
@@ -4103,6 +4140,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			  dcp->fw_compat);
 		break;
 	}
+	if (!ret)
+		WRITE_ONCE(dcp->hdmi_link_settled, true);
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);

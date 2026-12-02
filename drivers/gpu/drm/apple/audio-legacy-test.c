@@ -379,9 +379,17 @@ static void dcpaud_legacy_elements_capacity(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, elements[17312], 0);
 }
 
+/*
+ * Free the buffer snd_pcm_set_managed_buffer() preallocated. The ALSA helper
+ * for this, snd_pcm_lib_preallocate_free(), is not exported to modules, and
+ * the test PCM has no substream list for the _for_all() variant to walk.
+ */
 static void dcpaud_legacy_prealloc_free(void *data)
 {
-	snd_pcm_lib_preallocate_free(data);
+	struct snd_pcm_substream *sub = data;
+
+	if (sub->dma_buffer.area)
+		snd_dma_free_pages(&sub->dma_buffer);
 }
 
 /*

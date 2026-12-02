@@ -11,6 +11,7 @@
 #include <linux/ctype.h>
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
+#include <linux/suspend.h>
 #include <linux/acpi.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
@@ -28,6 +29,7 @@
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
 #include <linux/usb/role.h>
+#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
 #include <drm/drm_connector.h>
@@ -483,11 +485,10 @@ static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 	int ret;
 
 	/*
-	 * On the J613 SN201202x, SWDF/SWUF can stay busy forever. Keep the
-	 * negotiated data role rather than wedge the command mailbox.
+	 * On some controllers (the J613's) SWDF/SWUF can stay busy forever.
+	 * Keep the negotiated data role rather than wedge the command mailbox.
 	 */
-	if (of_machine_is_compatible("apple,j613") &&
-	    device_is_compatible(tps->dev, "apple,sn201202x"))
+	if (device_property_read_bool(tps->dev, "apple,no-data-role-swap"))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&tps->lock);
@@ -765,8 +766,21 @@ static u64 cd321x_irq_mask(const struct tps6598x *tps)
 	if (device_is_compatible(tps->dev, "apple,sn201202x") &&
 	    !cd321x_uses_dp_sid(tps))
 		mask &= ~SN201202X_INT_DP_SID_UPDATE;
+	if (device_property_read_bool(tps->dev, "apple,irq-status-update"))
+		mask = (mask & ~APPLE_CD_REG_INT_POWER_STATUS_UPDATE) |
+		       APPLE_CD_REG_INT_STATUS_UPDATE;
 	return mask;
 }
+
+/*
+ * The events after which the power status is read again. A port that takes
+ * the status-update event in place of the power-status one (see
+ * cd321x_irq_mask()) has no event of its own for its power status, so it is
+ * read with the status: a charger or PD partner that comes after the probe
+ * would otherwise keep the power state the probe read.
+ */
+#define CD321X_INT_POWER_EVENTS	(APPLE_CD_REG_INT_POWER_STATUS_UPDATE | \
+				 APPLE_CD_REG_INT_STATUS_UPDATE)
 
 static bool cd321x_dp_hpd(const struct cd321x *cd321x, const struct cd321x_status *st)
 {
@@ -1125,12 +1139,15 @@ static void cd321x_retry_held_mux(struct cd321x *cd321x)
 		cd321x_mux_gave_up(cd321x, retries, held_ms);
 }
 
+static void cd321x_macos_boot_detach(struct cd321x *cd321x);
+
 static void cd321x_update_done(struct cd321x *cd321x)
 {
 	tipd_boot_order_done(&cd321x->tps);
 	if (cd321x_pm_mux_done(&cd321x->pm))
 		dev_info(cd321x->tps.dev, "Type-C mux change went through after retrying\n");
 	cd321x_pm_complete(&cd321x->pm);
+	cd321x_macos_boot_detach(cd321x);
 }
 
 static void cd321x_dp_notify(struct cd321x *cd321x,
@@ -1651,6 +1668,18 @@ static void cd321x_macos_cable(struct cd321x *cd321x, bool attached)
 	cd321x->macos_detached = !attached;
 	cd321x->macos_usbw_due = attached;
 	dev_info(tps->dev, "cable %s: SSPS %#x: %d\n", attached ? "attach" : "detach", state, ret);
+}
+
+/* Apply the detach sequence once to a port that starts without a partner. */
+static void cd321x_macos_boot_detach(struct cd321x *cd321x)
+{
+	lockdep_assert_held(&cd321x->tps.lock);
+	if (cd321x->macos_boot_detach_done || cd321x->pm.phase != CD321X_PM_RUNNING)
+		return;
+	cd321x->macos_boot_detach_done = true;
+	if (!(cd321x->tps.status & TPS_STATUS_PLUG_PRESENT) &&
+	    !cd321x->macos_detached)
+		cd321x_macos_cable(cd321x, false);
 }
 
 static void cd321x_macos_usbw(struct cd321x *cd321x)
@@ -2398,12 +2427,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	if (event & APPLE_CD_REG_INT_POWER_STATUS_UPDATE) {
+	if (event & CD321X_INT_POWER_EVENTS) {
 		if (!tps->data->read_power_status(tps))
 			goto err_lost;
 	}
 	/* The identity can arrive after the contract, before a mode is entered. */
-	if ((event & (APPLE_CD_REG_INT_POWER_STATUS_UPDATE |
+	if ((event & (CD321X_INT_POWER_EVENTS |
 		      APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 		if (tps6598x_read_partner_identity(tps)) {
@@ -2851,9 +2880,98 @@ static int cd321x_tbt_notify(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+/* ACIO -> USB role -> PHY SAFE, before tasks freeze. */
+static int cd321x_session_stop(struct cd321x *cd, bool sleep)
+{
+	struct tps6598x *tps = &cd->tps;
+	struct typec_thunderbolt_switch_data data = {
+		.state = sleep ? TYPEC_THUNDERBOLT_SWITCH_SLEEP :
+			 TYPEC_THUNDERBOLT_SWITCH_OFF,
+	};
+	struct typec_mux_state safe = { .mode = TYPEC_STATE_SAFE };
+	bool active;
+	int ret;
+
+	ret = cd321x_prepare(tps);
+	if (ret)
+		return ret;
+	guard(mutex)(&tps->lock);
+	active = cd->state.mode == TYPEC_MODE_USB4 ||
+		 cd->state.alt == cd->port_altmode_tbt;
+	ret = typec_thunderbolt_switch_set(cd->tbt_switch, &data);
+	if (ret)
+		return ret;
+	cd->session_closed = true;
+	if (sleep && !active)
+		return 0;
+	ret = usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
+	if (!ret)
+		ret = typec_mux_set(cd->mux, &safe);
+	if (ret)
+		dev_err(tps->dev, "session quiesce failed, retaining PHY ownership: %d\n", ret);
+	else
+		dev_info(tps->dev, "USB4 session quiesced before freezer\n");
+	return ret;
+}
+
+static void cd321x_session_restore(struct cd321x *cd)
+{
+	struct typec_thunderbolt_switch_data data = {
+		.state = TYPEC_THUNDERBOLT_SWITCH_WAKE,
+	};
+
+	scoped_guard(mutex, &cd->tps.lock) {
+		typec_thunderbolt_switch_set(cd->tbt_switch, &data);
+		if (cd->session_closed) {
+			atomic_set(&cd->restore_event, 1);
+			cd->session_closed = false;
+		}
+	}
+	cd321x_complete(&cd->tps);
+}
+
+VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct cd321x *cd = container_of(nb, struct cd321x, session_pm);
+	int ret;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		/*
+		 * Only a switch that asked for it is stopped from here, and only
+		 * for a sleep that powers it off: s2idle and freeze keep it up.
+		 */
+		scoped_guard(mutex, &cd->tps.lock)
+			cd->session_pm_armed =
+				typec_thunderbolt_switch_sleep_stop(cd->tbt_switch);
+		if (!cd->session_pm_armed)
+			return NOTIFY_DONE;
+		ret = cd321x_session_stop(cd, true);
+		if (ret) {
+			cd321x_session_restore(cd);
+			/* The PM core skips our POST_SUSPEND after a failed PREPARE. */
+			cd->session_pm_armed = false;
+		}
+		return notifier_from_errno(ret);
+	case PM_POST_SUSPEND:
+		if (cd->session_pm_armed)
+			cd321x_session_restore(cd);
+		cd->session_pm_armed = false;
+		break;
+	}
+	return NOTIFY_OK;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_session_pm);
+
 static void cd321x_ready(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	/* The switch may bind later; each suspend asks it again. */
+	cd321x->session_pm.notifier_call = cd321x_session_pm;
+	cd321x->session_pm.priority = 100;
+	if (!register_pm_notifier(&cd321x->session_pm))
+		cd321x->session_pm_registered = true;
 
 	guard(mutex)(&tps->lock);
 	/* Include failures reported while the port was still being initialized. */
@@ -2867,6 +2985,10 @@ static void cd321x_ready(struct tps6598x *tps)
 
 VISIBLE_IF_KUNIT void cd321x_stop_work(struct cd321x *cd321x)
 {
+	if (cd321x->session_pm_registered) {
+		unregister_pm_notifier(&cd321x->session_pm);
+		cd321x->session_pm_registered = false;
+	}
 	scoped_guard(mutex, &cd321x->tps.lock)
 		cd321x_pm_remove(&cd321x->pm);
 
@@ -4422,6 +4544,27 @@ err_reset_controller:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(tipd_init);
+
+void tipd_shutdown(struct tps6598x *tps)
+{
+	struct cd321x *cd;
+	bool ordered;
+	int ret;
+
+	/* Only a port embedded in a struct cd321x has a USB4 session to stop. */
+	if (tps->data->tps_struct_size < sizeof(struct cd321x))
+		return;
+	cd = container_of(tps, struct cd321x, tps);
+
+	scoped_guard(mutex, &tps->lock)
+		ordered = typec_thunderbolt_switch_pd_ordered_stop(cd->tbt_switch);
+	if (!ordered)
+		return;
+	ret = cd321x_session_stop(cd, false);
+	if (ret)
+		dev_err(tps->dev, "USB4 shutdown incomplete: %d\n", ret);
+}
+EXPORT_SYMBOL_GPL(tipd_shutdown);
 
 void tipd_remove(struct tps6598x *tps)
 {
