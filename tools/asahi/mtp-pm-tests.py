@@ -85,8 +85,10 @@ static bool haptic_press;
 static __attribute__((unused)) enum magicmouse_click_level haptic_click_level = MAGICMOUSE_CLICK_MEDIUM;
 static unsigned haptic_press_threshold=100, haptic_release_threshold=40;
 static unsigned haptic_deep_threshold=200, haptic_deep_release_threshold=150;
-static u16 magicmouse_haptic_threshold(unsigned configured, unsigned def, enum magicmouse_click_level level) {
-    (void)def; (void)level; return configured;
+static __attribute__((unused)) bool haptic_press_threshold_set, haptic_release_threshold_set;
+static __attribute__((unused)) bool haptic_deep_threshold_set, haptic_deep_release_threshold_set;
+static u16 magicmouse_haptic_threshold(unsigned configured, bool explicit, enum magicmouse_click_level level) {
+    (void)explicit; (void)level; return configured;
 }
 static void cancel_work_sync(struct work_struct *w) { w->cancels++; }
 static bool queue_work(void *q, struct work_struct *w) { (void)q; w->queued++; return true; }

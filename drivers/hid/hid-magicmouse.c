@@ -156,12 +156,57 @@ MODULE_PARM_DESC(haptic_release_pulses, "release waveforms played on release, mi
  * 130 and 243 and releases between 26 and 73; these sit just inside that, with
  * enough hysteresis that a click cannot chatter.
  */
-static u16 haptic_press_threshold = 120;
-module_param(haptic_press_threshold, ushort, 0644);
+struct haptic_threshold_param {
+	u16 *val;
+	bool *explicit;
+};
+
+static int param_set_haptic_threshold(const char *val,
+				      const struct kernel_param *kp)
+{
+	const struct haptic_threshold_param *tp = kp->arg;
+	u16 v;
+	int ret;
+
+	ret = kstrtou16(val, 0, &v);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(*tp->val, v);
+	WRITE_ONCE(*tp->explicit, true);
+	return 0;
+}
+
+static int param_get_haptic_threshold(char *buf, const struct kernel_param *kp)
+{
+	const struct haptic_threshold_param *tp = kp->arg;
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(*tp->val));
+}
+
+static const struct kernel_param_ops param_ops_haptic_threshold = {
+	.set = param_set_haptic_threshold,
+	.get = param_get_haptic_threshold,
+};
+
+static u16 haptic_press_threshold = MAGICMOUSE_PRESS_THRESHOLD_DEFAULT;
+static bool haptic_press_threshold_set;
+static const struct haptic_threshold_param haptic_press_threshold_param = {
+	.val = &haptic_press_threshold,
+	.explicit = &haptic_press_threshold_set,
+};
+module_param_cb(haptic_press_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_press_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_press_threshold, "summed finger pressure at which a click starts (default 120)");
 
-static u16 haptic_release_threshold = 75;
-module_param(haptic_release_threshold, ushort, 0644);
+static u16 haptic_release_threshold = MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT;
+static bool haptic_release_threshold_set;
+static const struct haptic_threshold_param haptic_release_threshold_param = {
+	.val = &haptic_release_threshold,
+	.explicit = &haptic_release_threshold_set,
+};
+module_param_cb(haptic_release_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_release_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_release_threshold, "summed finger pressure at which a click ends (default 75)");
 
 /*
@@ -169,8 +214,14 @@ MODULE_PARM_DESC(haptic_release_threshold, "summed finger pressure at which a cl
  * behaves. On a J313 an ordinary click peaks around 250 and a firm press
  * reaches past 1000, so the threshold sits well clear of the first one.
  */
-static u16 haptic_deep_threshold = 500;
-module_param(haptic_deep_threshold, ushort, 0644);
+static u16 haptic_deep_threshold = MAGICMOUSE_DEEP_THRESHOLD_DEFAULT;
+static bool haptic_deep_threshold_set;
+static const struct haptic_threshold_param haptic_deep_threshold_param = {
+	.val = &haptic_deep_threshold,
+	.explicit = &haptic_deep_threshold_set,
+};
+module_param_cb(haptic_deep_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_deep_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_deep_threshold, "summed finger pressure for a deep click, 0 disables (default 500)");
 
 /*
@@ -181,8 +232,14 @@ MODULE_PARM_DESC(haptic_deep_threshold, "summed finger pressure for a deep click
  * finger held near the threshold must not chatter. J613 ordinary clicks peak
  * at 150-270 and firm presses at 700-910, so this sits above the former.
  */
-static u16 haptic_deep_release_threshold = 350;
-module_param(haptic_deep_release_threshold, ushort, 0644);
+static u16 haptic_deep_release_threshold = MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT;
+static bool haptic_deep_release_threshold_set;
+static const struct haptic_threshold_param haptic_deep_release_threshold_param = {
+	.val = &haptic_deep_release_threshold,
+	.explicit = &haptic_deep_release_threshold_set,
+};
+module_param_cb(haptic_deep_release_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_deep_release_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_deep_release_threshold, "summed finger pressure at which a deep click ends, below haptic_deep_threshold (default 350)");
 
 static bool haptic_deep_waveform = true;
@@ -2432,14 +2489,17 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 {
 	enum magicmouse_click_level level = READ_ONCE(haptic_click_level);
 	u16 press_thr = magicmouse_haptic_threshold(
-		haptic_press_threshold, MAGICMOUSE_PRESS_THRESHOLD_DEFAULT, level);
+		READ_ONCE(haptic_press_threshold),
+		READ_ONCE(haptic_press_threshold_set), level);
 	u16 release_thr = magicmouse_haptic_threshold(
-		haptic_release_threshold, MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT, level);
+		READ_ONCE(haptic_release_threshold),
+		READ_ONCE(haptic_release_threshold_set), level);
 	u16 deep_thr = magicmouse_haptic_threshold(
-		haptic_deep_threshold, MAGICMOUSE_DEEP_THRESHOLD_DEFAULT, level);
+		READ_ONCE(haptic_deep_threshold),
+		READ_ONCE(haptic_deep_threshold_set), level);
 	u16 deep_release_thr = magicmouse_haptic_threshold(
-		haptic_deep_release_threshold,
-		MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT, level);
+		READ_ONCE(haptic_deep_release_threshold),
+		READ_ONCE(haptic_deep_release_threshold_set), level);
 	bool host_mode;
 
 	if (!msc->haptics || !msc->haptics->wq)

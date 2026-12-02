@@ -192,26 +192,44 @@ static void test_threshold_scaling_and_hysteresis(struct kunit *test)
 
 	for (lvl = MAGICMOUSE_CLICK_LIGHT; lvl <= MAGICMOUSE_CLICK_FIRM; lvl++) {
 		u16 p = magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
-						    MAGICMOUSE_PRESS_THRESHOLD_DEFAULT, lvl);
+						    false, lvl);
 		u16 r = magicmouse_haptic_threshold(MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT,
-						    MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT, lvl);
+						    false, lvl);
 		u16 dp = magicmouse_haptic_threshold(MAGICMOUSE_DEEP_THRESHOLD_DEFAULT,
-						     MAGICMOUSE_DEEP_THRESHOLD_DEFAULT, lvl);
+						     false, lvl);
 		u16 dr = magicmouse_haptic_threshold(MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT,
-						     MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT, lvl);
+						     false, lvl);
 
 		KUNIT_EXPECT_LT(test, r, p);
 		KUNIT_EXPECT_LT(test, p, dr);
 		KUNIT_EXPECT_LT(test, dr, dp);
 	}
 
-	/* Explicit user threshold override and 0 (disabled) are preserved. */
+	/* Unset default scales with preset (120 -> 102 light, 156 firm). */
 	KUNIT_EXPECT_EQ(test,
-			magicmouse_haptic_threshold(200, MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
+			magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
+						    false, MAGICMOUSE_CLICK_LIGHT),
+			102);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
+						    false, MAGICMOUSE_CLICK_FIRM),
+			156);
+
+	/* Explicit user writes are preserved even when equal to the default. */
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
+						    true, MAGICMOUSE_CLICK_LIGHT),
+			MAGICMOUSE_PRESS_THRESHOLD_DEFAULT);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
+						    true, MAGICMOUSE_CLICK_FIRM),
+			MAGICMOUSE_PRESS_THRESHOLD_DEFAULT);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(200, true,
 						    MAGICMOUSE_CLICK_LIGHT),
 			200);
 	KUNIT_EXPECT_EQ(test,
-			magicmouse_haptic_threshold(0, MAGICMOUSE_DEEP_THRESHOLD_DEFAULT,
+			magicmouse_haptic_threshold(0, true,
 						    MAGICMOUSE_CLICK_FIRM),
 			0);
 }

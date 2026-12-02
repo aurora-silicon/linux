@@ -174,20 +174,20 @@ static inline void magicmouse_haptic_shape_body(u8 *body, size_t len, u16 usage,
 }
 
 static inline u16
-magicmouse_haptic_threshold(u16 configured, u16 def,
+magicmouse_haptic_threshold(u16 configured, bool explicit,
 			    enum magicmouse_click_level level)
 {
-	if (!configured || configured != def)
+	if (explicit || !configured)
 		return configured;
 
 	switch (level) {
 	case MAGICMOUSE_CLICK_LIGHT:
-		return DIV_ROUND_CLOSEST((unsigned int)def * 17, 20);
+		return DIV_ROUND_CLOSEST((unsigned int)configured * 17, 20);
 	case MAGICMOUSE_CLICK_FIRM:
-		return DIV_ROUND_CLOSEST((unsigned int)def * 13, 10);
+		return DIV_ROUND_CLOSEST((unsigned int)configured * 13, 10);
 	case MAGICMOUSE_CLICK_MEDIUM:
 	default:
-		return def;
+		return configured;
 	}
 }
 
