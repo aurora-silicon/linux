@@ -617,9 +617,9 @@ fn validate_render_entry(
 )> {
     let (packet, prefixes) = render_payload(entry.payload)?;
     let cmd = &packet;
-    // The ray-query stages after the historical prefixes (RENDER_RAY_QUERY, G16+ only).
+    // The ray-query stages after the historical prefixes (RENDER_RAY_QUERY, G15+).
     let ray_query = render_ray_query(entry.payload)?;
-    if gpu_generation < 16
+    if gpu_generation < 15
         && ray_query
             .iter()
             .any(|stage| stage.intersection.enabled() || stage.scratch.enabled())
@@ -679,7 +679,7 @@ fn validate_compute_entry(
     let Some(as_build) = super::rt::as_build(cmd.flags & !COMPUTE_NO_QUERY_ACCESS) else {
         return Err(EINVAL);
     };
-    if gpu_generation < 16 && as_build {
+    if gpu_generation < 15 && as_build {
         return Err(EINVAL);
     }
     if cmd.cdm_ctrl_stream_end <= cmd.cdm_ctrl_stream_base
@@ -698,9 +698,9 @@ fn validate_compute_entry(
     {
         return Err(EINVAL);
     }
-    // The G17P scratch layout and intersection tables (RENDER_RAY_QUERY, G16+ only).
+    // The G17P scratch layout and intersection tables (RENDER_RAY_QUERY, G15+).
     let ray = compute_ray(cmd)?;
-    if gpu_generation < 16 && (ray.intersection.enabled() || ray.scratch.enabled()) {
+    if gpu_generation < 15 && (ray.intersection.enabled() || ray.scratch.enabled()) {
         return Err(EINVAL);
     }
     Ok((packet, ray, as_build))
