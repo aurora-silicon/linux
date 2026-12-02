@@ -175,7 +175,8 @@ struct Active {
     stamp_wait_since: Option<u64>,
     /// The group retired on its pass record without completion stamps and its client has its
     /// result, but the firmware may still store the stamps through its descriptor: the
-    /// descriptor slot stays held until stamps cover the group.
+    /// descriptor slot stays held until stamps cover the group. Also set for a group that
+    /// retired behind such groups: it leaves the pair after them.
     stamps_owed: bool,
 }
 
@@ -192,11 +193,13 @@ pub(crate) enum Registration {
 /// A tiler heap growth the host makes before publishing a render, to this many blocks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostGrowth {
-    /// The pair is idle: the page list and the PB descriptor are rebuilt.
-    Idle(usize),
+    /// The pair is idle: the page list and the PB descriptor are rebuilt. The heap grows
+    /// towards `target`, and the render fails if it stays below `required`.
+    Idle { required: usize, target: usize },
     /// The pair has work in flight: blocks are only appended to the inventory,
-    /// as for a firmware grow request.
-    Busy(usize),
+    /// as for a firmware grow request. The render does not fail if the heap stays below
+    /// `required`: firmware grow requests still serve it.
+    Busy { required: usize, target: usize },
 }
 
 /// Installed kick backing remains owned even when this pair has no logical
@@ -513,6 +516,7 @@ impl Pair {
         alloc: &Allocator<'_>,
         packet: &Arc<Packet>,
         addresses: RenderAddresses,
+        backlog: usize,
     ) -> Result {
         if !self.room()
             || self
@@ -595,7 +599,7 @@ impl Pair {
             heapmeta_va: target.heap,
             tpc_va: self.memory.target.tpc_va(),
             tpc_size: layout.tpc_size as u64,
-            gtp_va: self.memory.target.gtp_va(&layout)?,
+            gtp_va: self.memory.target.gtp_va(ordinal, &layout)?,
             deflake_va: deflake,
             ta_status_va: ta_status,
             mesh_storage,
@@ -615,7 +619,7 @@ impl Pair {
             ray_query: *ray_query,
             resources: &resources,
             ordinal,
-            pair_idle: self.active.len() == 0,
+            ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
             ta: abi::RenderStage {
                 qid: qids[0],
                 descriptor_va: self.memory.graph.descriptor_client(0, ordinal)?,
@@ -1670,8 +1674,8 @@ impl Pair {
         }
     }
 
-    /// Latches when the front group executed and the firmware consumed its ring entries while
-    /// `stamps` still lag it, and reports whether that has held for
+    /// Latches when the oldest unretired group executed and the firmware consumed its ring entries
+    /// while `stamps` still lag it, and reports whether that has held for
     /// [`retirement::STAMP_FALLBACK_NS`] (`now`, host ns). The observation scan then retires it
     /// on its pass record instead of waiting for stamps no later event will move. Not on M5,
     /// whose pass record can precede the group's writes: as for M5 compute, only the stamps
@@ -1685,7 +1689,7 @@ impl Pair {
         if self.quarantined || self.prepared.is_some() || state != 0 || self.memory.graph.is_m5() {
             return Ok(false);
         }
-        let Some(front) = self.active.front_mut() else {
+        let Some(front) = self.active.iter_mut().find(|active| !active.stamps_owed) else {
             return Ok(false);
         };
         if !front.outer_published {
@@ -1731,17 +1735,19 @@ impl Pair {
         }
     }
 
-    /// Whether the front group's stamp wait is latched: the observation scan rechecks the pair
-    /// without a completion notification, which may never come for such a group.
+    /// Whether the oldest unretired group's stamp wait is latched: the observation scan rechecks
+    /// the pair without a completion notification, which may never come for such a group.
     pub(crate) fn stamp_waiting(&self) -> bool {
         self.active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
             .is_some_and(|front| front.stamp_wait_since.is_some())
     }
 
-    /// The watchdog of `packet` expired while it is this pair's front: if the firmware executed
-    /// it and consumed its ring entries while the stamps lag, it retires on its pass record now
-    /// instead of failing. Failing would give up on the stamps as well.
+    /// The watchdog of `packet` expired while it is this pair's oldest group still to retire:
+    /// if the firmware executed it and consumed its ring entries while the stamps lag, it
+    /// retires on its pass record now instead of failing. Failing would give up on the stamps
+    /// as well.
     pub(crate) fn expire_stamp_wait(
         &mut self,
         packet: &Arc<Packet>,
@@ -1750,7 +1756,8 @@ impl Pair {
     ) -> Result<bool> {
         if !self
             .active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
             .is_some_and(|front| Arc::ptr_eq(&front.packet, packet))
         {
             return Ok(false);
@@ -1758,7 +1765,7 @@ impl Pair {
         if !self.note_stamp_wait(stamps, state, crate::g17::now_ns())? && !self.stamp_waiting() {
             return Ok(false);
         }
-        if let Some(front) = self.active.front_mut() {
+        if let Some(front) = self.active.iter_mut().find(|active| !active.stamps_owed) {
             front.stamp_wait_since = Some(0);
         }
         Ok(true)
@@ -1776,7 +1783,12 @@ impl Pair {
         if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= REPORTS {
             return;
         }
-        let Some(front) = self.active.front() else {
+        let Some(front) = self
+            .active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .or_else(|| self.active.front())
+        else {
             return;
         };
         let ordinal = front.ticket.ordinal;
@@ -1817,11 +1829,19 @@ impl Pair {
     /// The oldest published group still running, for cross-VM timeout attribution
     /// (crate::g17::timeout). A quarantined pair's work holds the GPU until the firmware drains
     /// it, so it stays visible to other VMs' watchdogs, as compute does, marked as failed.
+    /// Quarantined pairs whose groups all executed unstamped (`Self::executed_unstamped`) or
+    /// that were parked out of service (`DRAIN_RETRY_LIMIT`) no longer hold the GPU, and groups
+    /// that already retired (`Active::stamps_owed`) or were accounted drained are not the head.
     pub(crate) fn timeout_head(&self) -> Option<crate::g17::timeout::Head> {
+        if self.quarantined
+            && (self.drain_failures >= DRAIN_RETRY_LIMIT || self.executed_unstamped())
+        {
+            return None;
+        }
         self.active
             .iter()
             .filter(|active| active.outer_published)
-            .find(|active| active.drained_result.is_none())
+            .find(|active| !active.stamps_owed && active.drained_result.is_none())
             .map(|active| crate::g17::timeout::Head {
                 vm: active.packet.context.vm().id(),
                 published: active.published,
@@ -1840,6 +1860,12 @@ impl Pair {
                 .as_ref()
                 .is_some_and(|prepared| Arc::ptr_eq(&prepared.packet, packet))
     }
+    /// `packet` retired and its group only holds its descriptor (`Active::stamps_owed`).
+    pub(crate) fn retired_held(&self, packet: &Arc<Packet>) -> bool {
+        self.active
+            .iter()
+            .any(|active| active.stamps_owed && Arc::ptr_eq(&active.packet, packet))
+    }
     pub(crate) fn replay_contains(&self, packet: &Arc<Packet>) -> bool {
         self.replay.iter().any(|replay| Arc::ptr_eq(replay, packet))
     }
@@ -1854,7 +1880,10 @@ impl Pair {
     }
 
     pub(crate) fn oldest_packet(&self) -> Option<Arc<Packet>> {
-        self.active.front().map(|active| active.packet.clone())
+        self.active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .map(|active| active.packet.clone())
     }
     /// Sample PM feedback only after this pair's exact retirement. A busy pair
     /// grows ahead of the render only by appending blocks to its inventory, as a
@@ -1887,13 +1916,13 @@ impl Pair {
                 .memory
                 .manager
                 .busy_target(required, now, client.as_ref())?
-                .map(HostGrowth::Busy));
+                .map(|target| HostGrowth::Busy { required, target }));
         }
         if !self.idle_for_context(self.context())? {
             return Err(EBUSY);
         }
         let feedback = if self.ordinal != 0 {
-            self.memory.manager.automatic_target()?.unwrap_or(0)
+            self.memory.manager.automatic_target(now)?.unwrap_or(0)
         } else {
             0
         };
@@ -1902,8 +1931,10 @@ impl Pair {
         // firmware's own requests do (firmware_target), instead of failing the render with
         // ERANGE: a 16384x16384 no-attachment render after smaller ones lost the device
         // (dEQP-GLES31.functional.fbo.no_attachments.maximums.*).
-        let required = required.max(feedback).min(self.memory.manager.max_blocks());
-        Ok((required > self.memory.manager.blocks()).then_some(HostGrowth::Idle(required)))
+        let required = required.min(self.memory.manager.max_blocks());
+        let target = required.max(feedback).min(self.memory.manager.max_blocks());
+        Ok((target > self.memory.manager.blocks())
+            .then_some(HostGrowth::Idle { required, target }))
     }
 
     /// A quarantined pair, or a closed owner's pair that holds only groups whose stamps are
@@ -2017,12 +2048,13 @@ impl Pair {
     }
     pub(crate) fn oldest_spared(&self) -> Option<bool> {
         self.active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
             .map(|active| active.packet.completion.spared())
     }
     /// A recovery record names one of this pair's queues and the completion
     /// stamp of the group it interrupted, `(ordinal + 1) << 8` like the pair's
-    /// stamps. Without a stamp match the oldest published group is marked.
+    /// stamps. Without a stamp match the oldest published unretired group is marked.
     pub(crate) fn note_interrupted(&self, stamp: u32) -> recovery::Interrupted {
         let sequence = stamp >> 8;
         if let Some(active) = self
@@ -2031,10 +2063,17 @@ impl Pair {
             .filter(|active| active.outer_published)
             .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)
         {
+            if active.stamps_owed {
+                return recovery::Interrupted::None;
+            }
             active.packet.completion.note_interrupted();
             return recovery::Interrupted::Exact;
         }
-        match self.active.iter().find(|active| active.outer_published) {
+        match self
+            .active
+            .iter()
+            .find(|active| active.outer_published && !active.stamps_owed)
+        {
             Some(active) => {
                 active.packet.completion.note_interrupted();
                 recovery::Interrupted::Oldest
@@ -2047,45 +2086,51 @@ impl Pair {
             visit(active.packet.completion.status());
         }
     }
-    /// The context ID (UAT slot) of every in-flight packet.
+    /// The context ID (UAT slot) of every unretired in-flight packet.
     pub(crate) fn visit_contexts(&self, visit: &mut dyn FnMut(u32)) {
-        for active in self.active.iter() {
+        for active in self.active.iter().filter(|active| !active.stamps_owed) {
             visit(active.packet.context.id());
         }
     }
     pub(crate) fn classify(&self, classify: &dyn Fn(&Arc<VmStatus>) -> recovery::Class) {
-        for active in self.active.iter() {
+        for active in self.active.iter().filter(|active| !active.stamps_owed) {
             active
                 .packet
                 .completion
                 .classify(classify(active.packet.completion.status()));
         }
     }
-    /// A slot stamp must name retained work before its execution markers are meaningful.
+    /// A slot stamp must name unretired retained work before its execution markers are meaningful.
     pub(crate) fn pass_started(&self, stamp: u64) -> Option<bool> {
         const MASK: u64 = (1 << 40) - 1;
         let ordinal = self
             .active
             .iter()
+            .filter(|active| !active.stamps_owed)
             .map(|active| active.ticket.ordinal)
             .find(|ordinal| ordinal.wrapping_add(1) & MASK == stamp & MASK)?;
         Some(observation::snapshot(&self.memory, ordinal).ok()?.pass[0] != 0)
     }
 
-    /// The oldest published group has neither its tiler start nor its fragment end written.
+    /// The oldest published unretired group has neither its tiler start nor its fragment end
+    /// written.
     pub(crate) fn front_untouched(&self) -> Option<bool> {
-        let front = self.active.iter().find(|active| active.outer_published)?;
+        let front = self
+            .active
+            .iter()
+            .find(|active| active.outer_published && !active.stamps_owed)?;
         Some(observation::snapshot(&self.memory, front.ticket.ordinal).ok()?.untouched())
     }
 
-    /// A published group whose tiler started and whose fragment end is unwritten, with its pass
-    /// record. Groups an earlier recovery listed or blamed are skipped: a restart drops started
-    /// groups, so their records stay half-written without anything running.
+    /// A published unretired group whose tiler started and whose fragment end is unwritten, with
+    /// its pass record. Groups an earlier recovery listed or blamed are skipped: a restart drops
+    /// started groups, so their records stay half-written without anything running.
     fn running(&self) -> Option<(&Active, [u64; 2])> {
         self.active
             .iter()
             .filter(|active| {
                 active.outer_published
+                    && !active.stamps_owed
                     && !active.packet.completion.interrupted()
                     && !active.packet.completion.blamed()
             })
@@ -2145,9 +2190,9 @@ impl Pair {
         if self
             .active
             .iter()
-            .any(|active| active.packet.completion.spared())
+            .any(|active| !active.stamps_owed && active.packet.completion.spared())
         {
-            for active in self.active.iter() {
+            for active in self.active.iter().filter(|active| !active.stamps_owed) {
                 active.packet.completion.classify(recovery::Class::Spared);
             }
         }
@@ -2222,7 +2267,7 @@ impl Pair {
         &mut self,
         masks: Option<[u64; 2]>,
         state: u32,
-        observed: Option<Observed>,
+        mut observed: Option<Observed>,
         host: &mut impl Host,
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result<bool> {
@@ -2233,79 +2278,93 @@ impl Pair {
         let qos = self.qos_owners();
         let pool = self.free_list.id();
         let buffer = self.buffer_id();
-        let Some(front) = self.active.front_mut() else {
-            return Ok(false);
-        };
-        if !front.outer_published {
-            return Ok(false);
-        }
-        if !Arc::ptr_eq(&front.packet.context, &self.memory.context)
-            || !self.memory.owns(front.ticket.ordinal)
-        {
-            return Err(EIO);
-        }
-        if front.stamps_owed {
-            // Already reported: only the descriptor slot waits for the stamps.
+        // Groups that retired without their stamps keep their place and descriptor slots until
+        // stamps cover them; step past leading owed entries to retire the groups behind them.
+        let mut at = 0;
+        let (stampless, timestamps) = loop {
+            let Some(front) = self.active.get_mut(at) else {
+                return Ok(false);
+            };
+            if !front.outer_published {
+                return Ok(false);
+            }
+            if !Arc::ptr_eq(&front.packet.context, &self.memory.context)
+                || !self.memory.owns(front.ticket.ordinal)
+            {
+                return Err(EIO);
+            }
+            if at == 0 && observed.as_ref().is_some_and(|observed| observed.ticket != front.ticket)
+            {
+                return Err(EIO);
+            }
+            if front.stamps_owed {
+                if at != 0 {
+                    at += 1;
+                    continue;
+                }
+                // Already reported: only the descriptor slot waits for the stamps.
+                let mut observer = Observer {
+                    memory: &self.memory,
+                    qids,
+                    host,
+                };
+                let result = retirement::poll(&mut front.ticket, &mut observer);
+                let ordinal = front.ticket.ordinal;
+                let context_update = front.context_update;
+                match result {
+                    Ok(retirement::Poll::Complete(_)) => {
+                        self.memory.retire(ordinal)?;
+                        self.active.pop().ok_or(EIO)?;
+                        self.note_retirement(ordinal, context_update);
+                        return Ok(true);
+                    }
+                    Ok(retirement::Poll::Pending) | Ok(retirement::Poll::Retry) => {
+                        at += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        self.quarantine(error, defer)?;
+                        return Ok(false);
+                    }
+                }
+            }
+            let stampless = front
+                .stamp_wait_since
+                .is_some_and(|since| Self::stamp_wait_expired(front, since, crate::g17::now_ns()));
             let mut observer = Observer {
                 memory: &self.memory,
                 qids,
                 host,
             };
-            let result = retirement::poll(&mut front.ticket, &mut observer);
-            let ordinal = front.ticket.ordinal;
-            return match result {
-                Ok(retirement::Poll::Complete(_)) => {
-                    self.memory.retire(ordinal)?;
-                    self.active.pop().ok_or(EIO)?;
-                    Ok(true)
+            let result = if let Some(observed) = observed.take().filter(|_| at == 0) {
+                if stampless {
+                    retirement::poll_stampless(&mut front.ticket, &mut observer)
+                } else {
+                    retirement::poll_observed(&mut front.ticket, &mut observer, observed.snapshot)
                 }
-                Ok(_) => Ok(false),
-                Err(error) => {
-                    self.quarantine(error, defer)?;
-                    Ok(false)
-                }
-            };
-        }
-        let stampless = front
-            .stamp_wait_since
-            .is_some_and(|since| Self::stamp_wait_expired(front, since, crate::g17::now_ns()));
-        let mut observer = Observer {
-            memory: &self.memory,
-            qids,
-            host,
-        };
-        let result = if let Some(observed) = observed {
-            if observed.ticket != front.ticket {
-                return Err(EIO);
-            }
-            if stampless {
+            } else if stampless {
                 retirement::poll_stampless(&mut front.ticket, &mut observer)
             } else {
-                retirement::poll_observed(&mut front.ticket, &mut observer, observed.snapshot)
-            }
-        } else if stampless {
-            retirement::poll_stampless(&mut front.ticket, &mut observer)
-        } else {
-            retirement::poll(&mut front.ticket, &mut observer)
-        };
-        let timestamps = match result {
-            Ok(retirement::Poll::Complete(timestamps)) => timestamps,
-            Ok(retirement::Poll::Pending) => return self.replay_abandoned(host, defer, true),
-            Ok(retirement::Poll::Retry) => return Ok(false),
-            Err(error) => {
-                self.quarantine(error, defer)?;
-                return Ok(false);
+                retirement::poll(&mut front.ticket, &mut observer)
+            };
+            match result {
+                Ok(retirement::Poll::Complete(timestamps)) => break (stampless, timestamps),
+                Ok(retirement::Poll::Pending) if at == 0 => {
+                    return self.replay_abandoned(host, defer, true);
+                }
+                Ok(retirement::Poll::Pending) | Ok(retirement::Poll::Retry) => return Ok(false),
+                Err(error) => {
+                    self.quarantine(error, defer)?;
+                    return Ok(false);
+                }
             }
         };
+        let front = self.active.get_mut(at).ok_or(EIO)?;
         let ordinal = front.ticket.ordinal;
         let context_update = front.context_update;
         if stampless {
             retirement::note_stampless(u16::from(self.slot), ordinal);
         }
-        self.note_retirement(ordinal, context_update);
-        // Work of this pair retires: a later blame on it is collateral again.
-        self.collateral_at = None;
-        let front = self.active.front_mut().ok_or(EIO)?;
         if !front.flist_completed {
             host.complete_render(
                 (!front.qos_completed).then_some(qos),
@@ -2328,15 +2387,23 @@ impl Pair {
             front.packet.completion.clone(),
             front.packet.check_firmware_producers().map(|()| timestamps),
         ))?;
-        if stampless {
+        if stampless || at != 0 {
             // The pass record is no witness that the firmware is done with the descriptor: it
             // can still store the completion stamps through it, and a reused slot names no
-            // stamp target. Keep the slot until stamps cover the group.
+            // stamp target. Keep the slot until stamps cover the group, as well as one that
+            // retired behind such groups so it leaves in order.
+            front.stamp_wait_since = None;
             front.stamps_owed = true;
+            // Work of this pair retires: a later blame on it is collateral again.
+            self.collateral_at = None;
+            self.executed_generation = Some(host.generation());
             return Ok(true);
         }
         self.memory.retire(ordinal)?;
         self.active.pop().ok_or(EIO)?;
+        self.note_retirement(ordinal, context_update);
+        // Work of this pair retires: a later blame on it is collateral again.
+        self.collateral_at = None;
         self.executed_generation = Some(host.generation());
         Ok(true)
     }
@@ -2347,7 +2414,7 @@ impl Pair {
     }
     /// Published work of this pair is still live: in flight and not parked.
     pub(crate) fn live_unparked(&self) -> bool {
-        self.replay.len() == 0 && self.active.len() != 0
+        self.replay.len() == 0 && self.active.iter().any(|active| !active.stamps_owed)
     }
     /// The oldest parked group precedes a command waiting through `through`.
     pub(crate) fn replay_through(&self, through: Option<u64>) -> bool {
@@ -2375,7 +2442,10 @@ impl Pair {
         grace: bool,
     ) -> Result<bool> {
         use retirement::Memory;
-        if self.quarantined || self.active.len() == 0 || self.replay.len() != 0 {
+        if self.quarantined
+            || self.active.front().is_none_or(|front| front.stamps_owed)
+            || self.replay.len() != 0
+        {
             return Ok(false);
         }
         if let Some(progressed) = self.settle_interrupted_front(host, defer, grace)? {
@@ -2899,13 +2969,18 @@ impl Pair {
             // A group retired on its pass record was reported then (`stamps_owed`): the pair-wide
             // proof above covers its stamps too (or the kill of its context), so only its
             // descriptor is released. It has no drained result of its own.
-            if !active.stamps_owed {
+            let owed = active.stamps_owed;
+            let ordinal = active.ticket.ordinal;
+            let context_update = active.context_update;
+            if !owed {
                 let result = active.drained_result.ok_or(EIO)?;
                 defer(Deferred::Drained(active.packet.completion.clone(), result))?;
             }
-            let ordinal = active.ticket.ordinal;
             self.memory.retire(ordinal)?;
             self.active.pop().ok_or(EIO)?;
+            if owed {
+                self.note_retirement(ordinal, context_update);
+            }
         }
         self.quarantined = false;
         self.guilty_released |= guilty;
@@ -2940,7 +3015,11 @@ impl Pair {
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result<bool> {
         use retirement::Memory;
-        if !self.active.iter().any(|a| Arc::ptr_eq(&a.packet, packet)) {
+        if !self
+            .active
+            .iter()
+            .any(|a| !a.stamps_owed && Arc::ptr_eq(&a.packet, packet))
+        {
             return Ok(false);
         }
         self.release_task_order_if_held();
@@ -3604,6 +3683,71 @@ impl Pair {
     }
 }
 
+/// Stride between periodic tiling-completion notifications once a deep
+/// multi-pass render stream fills the upper half of a pair's active window.
+pub(crate) const TA_NOTIFY_STRIDE: u64 = 4;
+
+const _: () = assert!(queues::RENDER_DEPTH >= 2);
+const _: () = assert!(TA_NOTIFY_STRIDE > 0);
+
+/// Decides whether a tiling kick sets [`abi::TaDescriptor::first_kick`] to
+/// request a firmware tiling-completion notification for a pair of capacity
+/// `depth`.
+///
+/// - The first kick of a pair (`ordinal == 0`) and any kick to an idle pair
+///   (`in_flight == 0`) always notify, preserving idle-pair depth-1 latency.
+/// - Single-pass submissions (`batch_renders <= 1`) already complete their own
+///   work-state node and raise a fragment completion event without stalling at
+///   any queued depth (`d4`-`d64`), so queued kicks add no tiling IRQs.
+/// - Small multi-pass frames that fit two frames in flight inside `depth`
+///   (`batch_renders <= depth / 2` and `in_flight + backlog <= depth`, such as
+///   16-pass frames at `RENDER_DEPTH == 32`) retire cleanly on each frame's
+///   fragment completion without blocking on mid-frame slots. Note that
+///   `backlog` is tracked per logical owner while `in_flight` is per pair.
+/// - Larger multi-pass batches (`batch_renders > depth / 2`) or multi-pass
+///   streams overflowing the active window (`batch_renders > 1` with
+///   `in_flight + backlog > depth`) notify once the active ring reaches its
+///   halfway mark (`in_flight >= depth / 2`), on every [`TA_NOTIFY_STRIDE`]-th
+///   ordinal and on the kick that fills the window (`in_flight + 1 >= depth`)
+///   so a 1-3-pass trickle refill near `depth` arms a tiling notification
+///   ahead of `queue_poll()` (which remains the fallback for any edge case).
+pub(crate) const fn ta_notify_for_depth(
+    ordinal: u64,
+    in_flight: usize,
+    batch_renders: u16,
+    backlog: usize,
+    depth: usize,
+) -> bool {
+    if ordinal == 0 || in_flight == 0 {
+        return true;
+    }
+    if batch_renders <= 1 || depth < 2 {
+        return false;
+    }
+    let floor = depth / 2;
+    let deep_batch =
+        (batch_renders as usize) > floor || in_flight.saturating_add(backlog) > depth;
+    deep_batch
+        && in_flight >= floor
+        && (ordinal % TA_NOTIFY_STRIDE == 0 || in_flight.saturating_add(1) >= depth)
+}
+
+/// Tiling-completion notification policy for [`queues::RENDER_DEPTH`].
+pub(crate) const fn ta_notify(
+    ordinal: u64,
+    in_flight: usize,
+    batch_renders: u16,
+    backlog: usize,
+) -> bool {
+    ta_notify_for_depth(
+        ordinal,
+        in_flight,
+        batch_renders,
+        backlog,
+        queues::RENDER_DEPTH as usize,
+    )
+}
+
 /// Whether `masks`, the stamp notifications collected for a pair whose tiling and fragment
 /// queues are `qids`, can mean a finished pass: the fragment queue's bit. A fragment kick starts
 /// only after its fragment barrier saw the tiling stamp, and retirement still checks both stamps
@@ -3740,5 +3884,162 @@ mod drain_retry_tests {
     fn the_limit_is_reached_within_ten_seconds() {
         let total: u64 = (1..DRAIN_RETRY_LIMIT).map(drain_retry_delay).sum();
         assert!(total < 10_000_000_000);
+    }
+}
+
+#[kunit_tests(asahi_g17_render_ta_notify)]
+mod ta_notify_tests {
+    use super::{queues::RENDER_DEPTH, ta_notify, ta_notify_for_depth, TA_NOTIFY_STRIDE};
+
+    #[test]
+    fn cold_start_and_idle_pair_always_notify() {
+        for batch in [0, 1, 16, 32, 64] {
+            for in_flight in [0, 1, 16, usize::from(RENDER_DEPTH) - 1] {
+                assert!(ta_notify(0, in_flight, batch, 0));
+            }
+            for ordinal in [0, 1, 2, 3, 4, 15, 31, 100, u64::MAX - 1] {
+                assert!(ta_notify(ordinal, 0, batch, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_streams_never_notify_while_busy() {
+        let depth = usize::from(RENDER_DEPTH);
+        for ordinal in 1..256 {
+            for in_flight in 1..depth {
+                for backlog in [0, 1, 16, 32, 64] {
+                    assert!(!ta_notify(ordinal, in_flight, 1, backlog));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sixteen_pass_frames_add_no_extra_notifications() {
+        let depth = usize::from(RENDER_DEPTH);
+        let frame_passes: u16 = 16;
+        // Single 16-pass frame from cold start: only ordinal 0 notifies.
+        let mut notified = 0;
+        for pass in 0..usize::from(frame_passes) {
+            if ta_notify(pass as u64, pass, frame_passes, 0) {
+                notified += 1;
+            }
+        }
+        assert_eq!(notified, 1);
+
+        // Two 16-pass frames in flight (frame N already occupies 16 slots,
+        // frame N+1 fills slots 16..31 with total active + backlog <= 32):
+        // zero extra TA notifications across all 16 passes, even under fallback.
+        for pass in 0..usize::from(frame_passes) {
+            let ordinal = 16 + pass as u64;
+            let in_flight = 16 + pass;
+            let remaining = usize::from(frame_passes) - pass;
+            assert!(in_flight + remaining <= depth);
+            assert!(!ta_notify(ordinal, in_flight, frame_passes, 0));
+            assert!(!ta_notify(ordinal, in_flight, frame_passes, remaining));
+        }
+    }
+
+    #[test]
+    fn deep_multi_pass_frames_notify_on_stride_and_window_fill() {
+        let depth = usize::from(RENDER_DEPTH);
+        let floor = depth / 2;
+        for batch in [32u16, 48, 64] {
+            // Below floor (in_flight 1..15): no premature notifications.
+            for pass in 1..floor {
+                assert!(!ta_notify(pass as u64, pass, batch, 0));
+            }
+            // Upper half (in_flight 16..31): stride + window-fill only.
+            let mut count = 0;
+            for pass in floor..depth {
+                let want = (pass as u64) % TA_NOTIFY_STRIDE == 0 || pass + 1 == depth;
+                let got = ta_notify(pass as u64, pass, batch, 0);
+                assert_eq!(got, want);
+                if got {
+                    count += 1;
+                }
+            }
+            // At depth=32, stride=4: passes 16, 20, 24, 28, and 31 notify (5 of 16).
+            assert_eq!(count, 5);
+        }
+    }
+
+    #[test]
+    fn saturated_window_never_refills_without_an_armed_notification() {
+        let depth = usize::from(RENDER_DEPTH);
+        // Simulate 100-pass and 200-pass frames draining 1, 2, 3, 4, or 8 passes
+        // per event wakeup while keeping the window saturated at `depth`.
+        for retire in [1usize, 2, 3, 4, 8] {
+            let mut ordinal = 32u64;
+            for _ in 0..200 {
+                let mut armed = false;
+                for i in 0..retire {
+                    let in_flight = depth - retire + i;
+                    // Also cover the 8-pass tail chunk of a 200-pass frame while
+                    // the next frame sits in backlog (`in_flight + backlog > depth`).
+                    let batch = if ordinal % 200 >= 192 { 8 } else { 64 };
+                    let backlog = 64;
+                    if ta_notify(ordinal, in_flight, batch, backlog) {
+                        armed = true;
+                    }
+                    ordinal += 1;
+                }
+                assert!(armed);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_ioctl_overflow_and_floor_oscillation_stay_live() {
+        let depth = usize::from(RENDER_DEPTH);
+        let floor = depth / 2;
+        // Smaller multi-pass ioctls (e.g. 12 passes) that overflow RENDER_DEPTH
+        // via backlog enable strided + window-fill notifications.
+        assert!(!ta_notify(20, 20, 12, 0));
+        assert!(ta_notify(20, 20, 12, 13));
+        assert!(ta_notify(21, depth - 1, 12, 13));
+
+        // Contiguous runs at or above floor notify within every TA_NOTIFY_STRIDE
+        // kicks, and rapid oscillation around floor (15 <-> 16) continues to
+        // deliver periodic notifications whenever a stride lands at/above floor.
+        let mut contiguous_gap = 0u64;
+        for step in 0..32u64 {
+            let got = ta_notify(101 + step, floor, 64, 32);
+            if got {
+                contiguous_gap = 0;
+            } else {
+                contiguous_gap += 1;
+                assert!(contiguous_gap < TA_NOTIFY_STRIDE);
+            }
+        }
+        let mut oscillating_notifies = 0u32;
+        for step in 0..64u64 {
+            let in_flight = if step % 3 == 0 { floor - 1 } else { floor };
+            let got = ta_notify(100 + step, in_flight, 64, 32);
+            if in_flight < floor {
+                assert!(!got);
+            } else if got {
+                oscillating_notifies += 1;
+            }
+        }
+        assert!(oscillating_notifies >= 10);
+    }
+
+    #[test]
+    fn non_power_of_two_depths_and_boundaries_are_safe() {
+        for depth in [15usize, 24, 30] {
+            let floor = depth / 2;
+            assert!(ta_notify_for_depth(0, depth - 1, 1, 0, depth));
+            assert!(ta_notify_for_depth(7, 0, 1, 0, depth));
+            assert!(!ta_notify_for_depth(8, floor, 1, 64, depth));
+            assert!(!ta_notify_for_depth(8, floor, floor as u16, 0, depth));
+            assert!(ta_notify_for_depth(8, floor, floor as u16 + 1, 0, depth));
+            assert!(ta_notify_for_depth(9, depth - 1, floor as u16 + 1, 0, depth));
+        }
+        // Degenerate depth and saturation boundaries never overflow.
+        assert!(!ta_notify_for_depth(4, 1, 32, 32, 1));
+        assert!(ta_notify_for_depth(u64::MAX - 3, usize::MAX, 64, usize::MAX, 32));
+        assert!(!ta_notify_for_depth(u64::MAX, 1, 1, usize::MAX, 32));
     }
 }

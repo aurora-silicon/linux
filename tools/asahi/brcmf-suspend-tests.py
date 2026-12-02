@@ -62,14 +62,16 @@ enum brcmf_bus_state { BRCMF_BUS_DOWN, BRCMF_BUS_UP };
 struct net_device { bool stopped; unsigned drains, wakes; };
 struct brcmf_pub;
 struct completion { bool done; };
-struct brcmf_cfg80211_vif { unsigned long sme_state; int wdev; struct brcmf_cfg80211_vif *next;
- struct completion link_down; };
+struct wireless_dev { int iftype; };
+struct brcmf_cfg80211_vif { unsigned long sme_state; struct wireless_dev wdev; struct brcmf_cfg80211_vif *next;
+ struct completion link_down; struct completion join_cancel_done; bool join_canceling, join_reset; };
 struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct net_device *ndev;
  unsigned netif_stop; int netif_stop_lock, bsscfgidx; };
 struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0;
+ bool irq_allocated, unmasked;
  int state, mbdata_resp_wait; void *ci; struct pci_dev *pdev;
  struct { int intmask, mailboxmask; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
@@ -83,7 +85,8 @@ struct brcmf_cfg80211_info { struct brcmf_pub *pub;
  bool suspended, country_pending, force_band_setup; char country_alpha2[2];
 unsigned long scan_status; struct wiphy *wiphy;
 struct {struct brcmf_cfg80211_vif *first;} vif_list;
-struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl; };
+struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl;
+struct {int work, lock;} ps_nap; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct regulatory_request { char alpha2[2]; int initiator; };
 struct brcmf_fil_country_le { char alpha2[2]; __le32 rev; char ccode[4]; };
@@ -159,7 +162,12 @@ static bool device_may_wakeup(struct device *d) {(void)d;return true;}
 static int wake_error, save_error; static unsigned d3_informs, d0_informs;
 static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
 static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;p->state_saved=true;return 0;}
-static void pci_restore_state(struct pci_dev *p) {p->state_saved=false;}
+static int irq_depth; static unsigned kicks;
+static void disable_irq(int irq) {(void)irq;irq_depth++;}
+static void enable_irq(int irq) {(void)irq;assert(irq_depth>0);irq_depth--;}
+static void irq_wake_thread(int irq,void *id) {(void)irq;(void)id;kicks++;}
+/* The function stayed in D0 with its link up: no handler may run during the restore. */
+static void pci_restore_state(struct pci_dev *p) {assert(irq_depth==1);p->state_saved=false;}
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) {d->irq_wake_enabled=false;}
 static int brcmf_pcie_pm_leave_D3(struct device *dev);
 static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
@@ -171,7 +179,11 @@ static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
 }
 static int brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d,int r) {(void)d;(void)r;return retain;}
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d,int c) {(void)d;(void)c;}
-static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *d) {d->intr=true;}
+static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=true;}
+/* Ring servicing off and no handler running: the thread neither services the rings nor unmasks. */
+static void brcmf_pcie_intr_quiesce(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=false;}
+/* The dongle's interrupt only, for the WoWLAN wake: ring servicing stays off. */
+static void brcmf_pcie_intr_unmask(struct brcmf_pciedev_info *d) {assert(d->wowl_sleeping);d->unmasked=true;}
 static void brcmf_pcie_hostready(struct brcmf_pciedev_info *d) {assert(d->intr);d->ready=true;}
 static void brcmf_chip_detach(void *c) {(void)c;}
 static void brcmf_pcie_remove(struct pci_dev *p) {(void)p;removes++;}
@@ -191,20 +203,31 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev);
 CALLBACK_STUBS = r'''
 #define BRCMF_FEAT_WOWL_ARP_ND 1
 #define BRCMF_FEAT_PNO 2
-#define BRCMF_C_SET_PM 1
+#define NL80211_IFTYPE_STATION 2
+#define NL80211_IFTYPE_AP 3
+enum { BRCMF_C_GET_PM, BRCMF_C_DOWN, BRCMF_C_UP, BRCMF_C_SET_PM };
 #define BRCMF_E_PFN_NET_FOUND 1
 #define BRCMF_SCAN_STATUS_BUSY 1
 #define BRCMF_VIF_STATUS_READY 2
 #define BRCMF_VIF_STATUS_CONNECTED 3
 #define WLAN_REASON_UNSPECIFIED 1
 #define test_bit(i,p) ((*(p)&BIT(i))!=0)
+#define BRCMF_VIF_STATUS_CONNECTING 5
+#define WLAN_STATUS_AUTH_TIMEOUT 16
+static bool test_and_clear_bit(int i, unsigned long *p) {bool o=test_bit(i,p);*p&=~BIT(i);return o;}
+struct cfg80211_connect_resp_params {int status;};
+static unsigned connect_failures;
+static void cfg80211_connect_done(struct net_device *n,struct cfg80211_connect_resp_params *r,int g) {(void)n;(void)g;assert(r->status==WLAN_STATUS_AUTH_TIMEOUT);connect_failures++;}
+static void reinit_completion(struct completion *c) {c->done=false;}
+static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *v) {return v->join_canceling;}
+static void brcmf_set_join_canceling(struct brcmf_cfg80211_vif *v,bool b) {v->join_canceling=b;}
 #define list_for_each_entry(v,h,m) for ((v)=(h)->first;(v);(v)=(v)->next)
 struct cfg80211_wowlan {bool any, magic_pkt;};
 #define BRCMF_FEAT_WOWL 3
 #define BRCMF_FEAT_LPAS 4
 #define GFP_KERNEL 0
 static unsigned lpas_restores, wake_reports;
-static void cfg80211_report_wowlan_wakeup(int *w,void *i,int g) {(void)w;(void)i;(void)g;wake_reports++;}
+static void cfg80211_report_wowlan_wakeup(struct wireless_dev *w,void *i,int g) {(void)w;(void)i;(void)g;wake_reports++;}
 static int brcmf_configure_lpas(struct brcmf_cfg80211_info *c,struct brcmf_if *i,struct cfg80211_wowlan *w) {(void)c;(void)i;(void)w;can_command();return 0;}
 static int brcmf_restore_lpas(struct brcmf_cfg80211_info *c,struct brcmf_if *i) {
  (void)i;assert(bus.state==BRCMF_BUS_UP);lpas_restores++;c->wowl.lpas=c->wowl.active=false;return failure==4?-EIO:0;
@@ -219,7 +242,25 @@ static void brcmf_report_wowl_wakeind(struct wiphy *w,struct brcmf_if *i) {(void
 static void brcmf_fil_iovar_int_set(struct brcmf_if *i,const char *s,int n) {(void)i;(void)s;(void)n;can_command();}
 static void brcmf_config_wowl_pattern(struct brcmf_if *i,const char *s,void *p,int n,void *q,int t) {(void)i;(void)s;(void)p;(void)n;(void)q;(void)t;can_command();}
 static void brcmf_configure_arp_nd_offload(struct brcmf_if *i,bool b) {(void)i;(void)b;can_command();}
-static void brcmf_fil_cmd_int_set(struct brcmf_if *i,int c,int n) {(void)i;(void)c;(void)n;can_command();}
+static int reinit_step, fail_step, configured_pm;
+static int observe_reinit(struct brcmf_if *ifp_arg, int cmd) {
+ assert(ifp_arg == &ifp[0] && bus.state == BRCMF_BUS_UP);
+ assert(devinfo.ready && devinfo.intr && cfg.suspended);
+ assert(cmd == reinit_step);
+ return ++reinit_step == fail_step ? -EIO : 0;
+}
+static int brcmf_fil_cmd_int_get(struct brcmf_if *i, int cmd, u32 *value) {
+ *value = configured_pm;
+ return observe_reinit(i, cmd);
+}
+static int brcmf_fil_cmd_int_set(struct brcmf_if *i, int cmd, int value) {
+ if (cfg.wowl.active) {
+  can_command();
+  return 0;
+ }
+ assert(value == (cmd == BRCMF_C_SET_PM ? configured_pm : 1));
+ return observe_reinit(i, cmd);
+}
 static void brcmf_cfg80211_sched_scan_stop(struct wiphy *w,struct net_device *n,int i) {(void)w;(void)n;(void)i;can_command();}
 static void brcmf_fweh_unregister(struct brcmf_pub *p,int e) {(void)p;(void)e;}
 #define brcmf_fweh_register(p,e,f) ((void)(p),(void)(e))
@@ -229,7 +270,6 @@ static void brcmf_bus_wowl_config(struct brcmf_bus *b,bool e) {(void)b;if(!e)wow
 /* A DISASSOC goes out for a connected vif; the firmware's link down event completes its link_down. */
 static unsigned link_downs, link_waits;
 static bool brcmf_link_down(struct brcmf_cfg80211_vif *v,int r,bool b) {bool sent=v->sme_state&BIT(BRCMF_VIF_STATUS_CONNECTED);(void)r;(void)b;can_command();link_downs++;if(sent)v->link_down.done=true;return sent;}
-static void reinit_completion(struct completion *c) {c->done=false;}
 static unsigned long msecs_to_jiffies(unsigned int m) {return m;}
 static unsigned long wait_for_completion_timeout(struct completion *c,unsigned long t) {assert(t==500);link_waits++;return c->done;}
 static void brcmf_delay(int t) {(void)t;}
@@ -237,6 +277,11 @@ static void brcmf_set_mpc(struct brcmf_if *i,int v) {(void)i;(void)v;can_command
 static unsigned wowl_configs;
 static int brcmf_configure_wowl(struct brcmf_cfg80211_info *c,struct brcmf_if *i,struct cfg80211_wowlan *w) {(void)c;(void)i;(void)w;can_command();wowl_configs++;return 0;}
 static void brcmf_keepalive_start(struct brcmf_if *i,int n) {(void)i;(void)n;can_command();}
+/* The nap sampler itself is covered by brcmf-ps-nap-tests.py. */
+#define cancel_delayed_work_sync(w) ((void)(w))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *c,struct brcmf_if *i) {(void)c;(void)i;}
 '''
 
 MAIN = r'''
@@ -250,6 +295,7 @@ static void reset(void) {
  cfg.pub=&pub;cfg.wiphy=&wiphy;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
  static typeof(*devinfo.reginfo) regs;devinfo.reginfo=&regs;
  devinfo.state=BRCMFMAC_PCIE_STATE_UP;devinfo.intr=devinfo.ready=devinfo.timer=true;
+ devinfo.irq_allocated=devinfo.unmasked=true;irq_depth=0;kicks=0;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=0;ack=true;retain=1;d3_informs=d0_informs=0;
  pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;
@@ -259,6 +305,80 @@ static void hint(const char *a) {
 }
 int main(void) {
  unsigned cases=0;
+ /* Non-WoW station resume reinitializes wireless state while preserving PM. */
+ for (int fail = 0; fail <= 4; fail++) {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_STATION,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  reinit_step = 0;
+  fail_step = fail;
+  configured_pm = 2;
+  cfg.suspended = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == (fail ? -EIO : 0));
+  assert(reinit_step == (fail ? fail : 4) && !cfg.suspended);
+  cases++;
+ }
+ /*
+  * The reinit's DOWN ends a pending or cancelled join: its host request fails once, and
+  * the join stays fenced (flag set, reset recorded) for the next connect to release.
+  */
+ for (int state = 0; state < 3; state++) {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY) | (state == 1 ? BIT(BRCMF_VIF_STATUS_CONNECTING) : 0),
+   .wdev.iftype = NL80211_IFTYPE_STATION,
+   .join_canceling = state == 2,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  reinit_step = fail_step = 0;
+  configured_pm = 2;
+  connect_failures = 0;
+  cfg.suspended = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == 0);
+  assert(connect_failures == (state == 1));
+  assert(vif.join_canceling == (state != 0) && vif.join_reset == (state != 0));
+  assert(!test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif.sme_state));
+  cases++;
+ }
+ /*
+  * A DOWN that fails ends no join: a pending join is not fenced and keeps its events,
+  * and a join already being cancelled stays fenced.
+  */
+ for (int state = 1; state < 3; state++) {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY) | (state == 1 ? BIT(BRCMF_VIF_STATUS_CONNECTING) : 0),
+   .wdev.iftype = NL80211_IFTYPE_STATION,
+   .join_canceling = state == 2,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  reinit_step = 0;
+  fail_step = 2;
+  configured_pm = 2;
+  connect_failures = 0;
+  cfg.suspended = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO);
+  assert(reinit_step == 2 && !cfg.suspended && connect_failures == 0);
+  assert(vif.join_canceling == (state == 2) && !vif.join_reset);
+  assert(test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif.sme_state) == (state == 1));
+  cases++;
+ }
+ /* Non-station or not-ready VIF skips non-WoW resume reinitialization. */
+ for (int ap = 0; ap < 2; ap++) {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = ap ? BIT(BRCMF_VIF_STATUS_READY) : 0,
+   .wdev.iftype = ap ? NL80211_IFTYPE_AP : NL80211_IFTYPE_STATION,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  reinit_step = fail_step = 0;
+  cfg.suspended = true;
+  assert(!brcmf_cfg80211_resume(&wiphy) && !reinit_step && !cfg.suspended);
+  cases++;
+ }
 for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  reset();vif_up=up;
  assert(!brcmf_cfg80211_suspend(&wiphy,NULL) && cfg.suspended);
@@ -333,13 +453,16 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(!d3_informs && devinfo.state==BRCMFMAC_PCIE_STATE_UP);
   if(fail) {
    assert(ret==-EINVAL && !devinfo.wowl_sleeping && !devinfo.irq_wake_enabled);
-   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);cases++;continue;
+   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);
+   assert(devinfo.intr && devinfo.unmasked);cases++;continue;
   }
   assert(!ret && devinfo.wowl_sleeping && devinfo.irq_wake_enabled && pdev.state_saved);
   assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && !devinfo.timer && ndev[0].stopped);
-  devinfo.intr=false;
+  /* No ring servicing across the sleep, but the wake interrupt stays unmasked. */
+  assert(!devinfo.intr && devinfo.unmasked);
   assert(!brcmf_pcie_pm_leave_D3(&device));
   assert(!devinfo.wowl_sleeping && !devinfo.irq_wake_enabled && !pdev.state_saved && devinfo.intr);
+  assert(devinfo.unmasked && !irq_depth && kicks==1);
   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);
   assert(!d0_informs && !removes && !probes);cases++;
  }
@@ -352,13 +475,16 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(!d3_informs && devinfo.state==BRCMFMAC_PCIE_STATE_UP && !devinfo.wowl_sleeping);
   if(fail) {
    assert(ret==-EINVAL && !devinfo.s2idle_d0 && !pdev.state_saved);
-   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);cases++;continue;
+   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);
+   assert(devinfo.intr && devinfo.unmasked);cases++;continue;
   }
   assert(!ret && devinfo.s2idle_d0 && pdev.state_saved && !devinfo.irq_wake_enabled);
   assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && !devinfo.timer && ndev[0].stopped);
-  devinfo.intr=false;
+  /* No ring servicing and the dongle masked across the sleep. */
+  assert(!devinfo.intr && !devinfo.unmasked);
   assert(!brcmf_pcie_pm_leave_D3(&device));
   assert(!devinfo.s2idle_d0 && !pdev.state_saved && devinfo.intr);
+  assert(devinfo.unmasked && !irq_depth && kicks==1);
   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);
   assert(msgbuf.flowring_work.queued && msgbuf.txflow_work.queued);
   assert(!d0_informs && !removes && !probes);cases++;
@@ -413,7 +539,9 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutation', choices=['country-gate', 'queue-reasons', 'worker-gate',
                                               'resume-order', 'tx-drain', 'lpas-resume',
-                                              's2idle-d3', 'wowl-s2idle-only'])
+                                              's2idle-d3', 'wowl-s2idle-only', 'restore-pm',
+                                              'resume-join', 'down-error-fence',
+                                              'd0-quiesce', 'd0-restore-irq', 'd0-kick'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -444,12 +572,26 @@ def main():
     elif args.mutation == 'lpas-resume':
         body = body.replace('err = brcmf_restore_lpas(cfg, ifp);\n\t\t\tgoto out;',
                             'return brcmf_restore_lpas(cfg, ifp);')
+    elif args.mutation == 'restore-pm':
+        body = body.replace('BRCMF_C_SET_PM, pm_mode)', 'BRCMF_C_SET_PM, 0)')
+    elif args.mutation == 'resume-join':
+        body = body.replace('\t\t\tifp->vif->join_reset = true;\n', '')
+    elif args.mutation == 'down-error-fence':
+        body = body.replace('\t\t\tif (!was_canceling)\n\t\t\t\tbrcmf_set_join_canceling(ifp->vif, false);\n', '')
     elif args.mutation == 's2idle-d3':
         body = body.replace('if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
                             'if (false)')
     elif args.mutation == 'wowl-s2idle-only':
         body = body.replace('if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&\n\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)',
                             'if (false)')
+    elif args.mutation == 'd0-quiesce':
+        body = body.replace('\t/* Nothing touches the rings until brcmf_pcie_wowl_wake() at resume. */\n'
+                            '\tbrcmf_pcie_intr_quiesce(devinfo);\n', '')
+    elif args.mutation == 'd0-restore-irq':
+        body = body.replace('\t\tdisable_irq(devinfo->pdev->irq);\n', '')
+        body = body.replace('\t\tenable_irq(devinfo->pdev->irq);\n', '')
+    elif args.mutation == 'd0-kick':
+        body = body.replace('irq_wake_thread(devinfo->pdev->irq, devinfo);', ';')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN

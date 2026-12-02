@@ -25,6 +25,8 @@ pub(super) struct DriverMappings {
 struct PoolMappings {
     id: u64,
     blocks: usize,
+    /// `blocks` when the pool was installed: what it holds beyond that is growth.
+    installed: usize,
     mappings: KVec<KernelMapping>,
 }
 
@@ -81,6 +83,8 @@ pub(super) struct VmLifetime {
     changed: CondVar,
     #[pin]
     driver: Mutex<Option<DriverMappings>>,
+    #[pin]
+    retained: Mutex<KVec<KernelMapping>>,
 }
 
 impl VmLifetime {
@@ -106,6 +110,7 @@ impl VmLifetime {
                 closed: AtomicBool::new(false),
                 changed <- new_condvar!("VM mapping admission"),
                 driver <- new_mutex!(None, "VM driver mappings"),
+                retained <- new_mutex!(KVec::new(), "VM retained mappings"),
             }),
             GFP_KERNEL,
         )
@@ -120,7 +125,9 @@ pub(crate) struct VmJobGuard {
 }
 
 impl VmJobGuard {
-    /// Blocks mapping commits before the error fence can become visible to userspace.
+    /// Blocks mapping commits until existing commits drain, before the error fence becomes visible.
+    /// May sleep; callers must run in sleepable context. This runs in the crash callback with no
+    /// timeout, so the mapping-commit window must never wait on the firmware.
     pub(crate) fn quarantine(&self) {
         if let Some(lifetime) = self.vm.lifetime.as_ref() {
             let mut state = lifetime.state.lock();
@@ -170,16 +177,10 @@ impl Vm {
         Ok(())
     }
 
-    /// Reserves the complete append before moving aliases into VM ownership.
-    pub(crate) fn append_driver_mappings(&self, mappings: KVec<KernelMapping>) -> Result {
+    /// Keeps fixed kernel aliases alive while accepted work can still reference them.
+    pub(crate) fn retain_mapping(&self, mapping: KernelMapping) -> Result {
         let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
-        let mut driver = lifetime.driver.lock();
-        let driver = Option::as_mut(&mut *driver).ok_or(EINVAL)?;
-        driver.mappings.reserve(mappings.len(), GFP_KERNEL)?;
-        for mapping in mappings {
-            driver.mappings.push(mapping, GFP_KERNEL)?;
-        }
-        Ok(())
+        Ok(lifetime.retained.lock().push(mapping, GFP_KERNEL)?)
     }
 
     /// Move a drained graph's pool mappings for `slot` out of this VM
@@ -225,6 +226,19 @@ impl Vm {
             .map(|pool| pool.blocks)
     }
 
+    /// The render pools of this VM and the heap blocks they grew by after they were installed.
+    pub(crate) fn render_pool_growth(&self) -> (usize, usize) {
+        let Some(lifetime) = self.lifetime.as_ref() else {
+            return (0, 0);
+        };
+        let driver = lifetime.driver.lock();
+        driver.as_ref().map_or((0, 0), |driver| {
+            driver.render.iter().flatten().fold((0, 0), |(pools, grown), pool| {
+                (pools + 1, grown + pool.blocks.saturating_sub(pool.installed))
+            })
+        })
+    }
+
     /// Retains a new generation after all references to a replaced pool retire.
     pub(crate) fn install_render_pool_mappings(
         &self,
@@ -246,6 +260,7 @@ impl Vm {
         *pool = Some(PoolMappings {
             id,
             blocks,
+            installed: blocks,
             mappings,
         });
         Ok(())
@@ -367,6 +382,7 @@ impl Vm {
         driver.compute = Some(PoolMappings {
             id,
             blocks: 0,
+            installed: 0,
             mappings,
         });
         Ok(())
@@ -389,6 +405,15 @@ impl Vm {
         self.lifetime
             .as_ref()
             .is_some_and(|lifetime| lifetime.closed.load(Ordering::Acquire))
+    }
+
+    /// Track accepted work on the legacy submission path. Called for every backend; a no-op where
+    /// tracking already exists (G15 and later attach it when they create the VM).
+    pub(crate) fn with_job_lifetime(mut self) -> Result<Self> {
+        if self.lifetime.is_none() {
+            self.lifetime = Some(VmLifetime::new()?);
+        }
+        Ok(self)
     }
 
     /// Tests mappings and reservations which userspace must never replace.
@@ -461,6 +486,38 @@ impl Vm {
                     vm: self.clone(),
                     _residency: residency,
                 });
+            }
+            lifetime.changed.wait(&mut state);
+        }
+    }
+
+    /// Acquires `count` additional job references under one residency and lifetime lock acquisition.
+    pub(crate) fn retain_jobs(&self, count: usize, out: &mut KVVec<VmJobGuard>) -> Result {
+        if count == 0 {
+            return Ok(());
+        }
+        out.reserve(count, GFP_KERNEL)?;
+        let mut leases = self.enter_residency_many(count)?;
+        let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
+        let mut state = lifetime.state.lock();
+        loop {
+            if state.closed {
+                return Err(ENOENT);
+            }
+            if state.blocked {
+                return Err(EIO);
+            }
+            if !state.draining {
+                state.active = state.active.checked_add(count).ok_or(EOVERFLOW)?;
+                drop(state);
+                for _ in 0..count {
+                    let lease = leases.as_mut().and_then(|v| v.pop());
+                    let _ = out.push_within_capacity(VmJobGuard {
+                        vm: self.clone(),
+                        _residency: lease,
+                    });
+                }
+                return Ok(());
             }
             lifetime.changed.wait(&mut state);
         }
@@ -583,14 +640,8 @@ impl Vm {
             if state.quarantine_gen != gen {
                 continue;
             }
-            // Reserve before accepting any range; a partial deferred batch must
-            // not leave canonical metadata ahead of the accepted cleanup.
+            // Reserve before accepting any range, so a deferred batch is accepted whole.
             state.unmaps.reserve(batch.ops.len() - start, GFP_KERNEL)?;
-            let retired =
-                self.untrack_context_ranges(batch.ops.iter().skip(start).filter_map(|op| match op {
-                    PreparedUserBindOp::Unmap(unmap) => Some(unmap.iova..unmap.iova + unmap.size),
-                    PreparedUserBindOp::Map(_) => None,
-                }));
             // Transfer the preallocated split nodes (and any reserved split charge)
             // along with each accepted range. Already-committed prefix operations
             // must not be replayed: their nodes may have been consumed and another
@@ -607,7 +658,6 @@ impl Vm {
                 }
             }
             drop(state);
-            drop(retired);
             return Ok(true);
         }
     }
@@ -695,10 +745,6 @@ impl Vm {
             }, GFP_KERNEL)?;
         }
         if state.active != 0 || state.draining {
-            // Stop new jobs from selecting this accepted cleanup candidate.
-            // The queued object retains its GEM while the candidate is removed.
-            // Preserve a context view installed by a later bind.
-            self.untrack_context_object_before(gem, bind_sequence);
             return Ok(());
         }
         state.draining = true;
