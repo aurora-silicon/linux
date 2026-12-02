@@ -2041,6 +2041,23 @@ static int apple_dart_test_v27_cycle_flush_timeout(struct apple_dart *d)
 	return -ETIMEDOUT;
 }
 
+static int apple_dart_test_v27_cycle_off(struct apple_dart *dart,
+					 struct device *owner,
+					 struct apple_dart_v27_cycle **cycle)
+{
+	struct device *dev = dart->dev;
+	struct device_driver *driver;
+	int ret;
+
+	guard(device)(dev);
+	driver = dev->driver;
+	dev->driver = &apple_dart_driver.driver;
+	ret = apple_dart_v27_cycle_off(dev, owner, cycle);
+	dev->driver = driver;
+
+	return ret;
+}
+
 static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 {
 	struct apple_dart_v27_cycle *cycle = NULL;
@@ -2051,14 +2068,13 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, owner);
 
 	dart = apple_dart_test_keep_dart(test, "apple-dart-v27-cycle-test");
-	dart->dev->driver = &apple_dart_driver.driver;
 	dart->version = 0x0200;
 	spin_lock_init(&dart->lock);
 	spin_lock_init(&dart->managed_lock);
 
 	/* Failed dark-mode entry must abort before gating commands. */
 	dart->display_writers = 1;
-	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_off(dart->dev, owner, &cycle), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), -EBUSY);
 	KUNIT_EXPECT_NULL(test, cycle);
 	KUNIT_EXPECT_FALSE(test, dart->display_dark);
 	KUNIT_EXPECT_FALSE(test, dart->commands_gated);
@@ -2071,7 +2087,7 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
 				   apple_dart_test_v27_cycle_flush_timeout);
 	writel(0, dart->regs + DART_PARAMS2);
-	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_off(dart->dev, owner, &cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), -ETIMEDOUT);
 	KUNIT_EXPECT_NULL(test, cycle);
 	KUNIT_EXPECT_TRUE(test, dart->display_dark);
 	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
@@ -2085,13 +2101,12 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	dart->commands_gated = false;
 	dart->display_tlb_stale = false;
 	writel(FIELD_PREP(DART_T8110_PARAMS2_READ_PORTS, 1), dart->regs + DART_PARAMS2);
-	KUNIT_ASSERT_EQ(test, apple_dart_v27_cycle_off(dart->dev, owner, &cycle), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
 	KUNIT_ASSERT_NOT_NULL(test, cycle);
 	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, dart->display_dark);
 	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
 	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
-	dart->dev->driver = NULL;
 }
 
 static struct kunit_case apple_dart_test_cases[] = {
