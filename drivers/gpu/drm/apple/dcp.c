@@ -11397,7 +11397,7 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 		dcp_enable_typec_work(dcp);
 	if (ext && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
 	    !READ_ONCE(dcp->active_typec_route)) {
-		if (dcp->external_native) {
+		if (dcp->external_native || dcp->fixed_phy) {
 			dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
 		} else {
 			if (dcp->hdmi_pwren)

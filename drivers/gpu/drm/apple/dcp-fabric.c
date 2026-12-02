@@ -1497,7 +1497,7 @@ static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
 	int ret = 0;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
-	if (!dcp->external_native || !dcp->fixed_phy || !dcp->hdmi_hpd)
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd)
 		return;
 	dev_info(dcp->dev, "HDMI: setting up the output again (%s)\n", why);
 	if (dcp->hdmi_pwren)
