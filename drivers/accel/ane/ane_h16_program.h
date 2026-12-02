@@ -305,6 +305,13 @@ struct ane_h16_program {
 	 */
 	struct ane_h16_execute_buffer scratch;
 	bool has_scratch;
+	/*
+	 * The EXECUTE buffer list, built once at LOAD before the program is
+	 * published: every surface in HWX order, then the scratch. Requests
+	 * send it as it is; only the key, UUID and queued flag vary.
+	 */
+	struct ane_h16_execute_buffer exec_buffers[ANE_H16_SURFACES_MAX + 1];
+	unsigned int exec_count;
 	struct ane_h16_session *session;
 	/* Session-local identity; firmware program IDs are reused after UNLOAD. */
 	u64 generation;
