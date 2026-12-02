@@ -159,3 +159,8 @@
 &hpm5 {
 	apple,no-data-role-swap;
 };
+
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
+};
