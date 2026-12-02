@@ -577,6 +577,7 @@ static const struct of_device_id apple_clpc_ane_providers[] = {
 	{ .compatible = "apple,t8132-clpc" },
 	{ .compatible = "apple,t8140-clpc" },
 	{ .compatible = "apple,t8142-clpc" },
+	{ .compatible = "apple,t8152-clpc" },
 	{}
 };
 
@@ -2961,6 +2962,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	apple_clpc_gpu_put(gpu);
 }
 
+static const struct apple_clpc_hw apple_clpc_hw_t8152;
 static const struct apple_clpc_hw apple_clpc_hw_t6050;
 
 static void apple_clpc_ane_demand_hold_test(struct kunit *test)
@@ -3039,6 +3041,20 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	apple_clpc_ane_set_active(&ane, false);
 	memset(demand, 0, sizeof(demand));
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	/* T8152 holds DCS 7 and fabric 4 while ANE work is in flight. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_DCS], 7);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_SOC], 4);
+	clpc->hw = &apple_clpc_hw_t8152;
+	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
+	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_ane_set_active(&ane, true);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 4u);
+	apple_clpc_ane_set_active(&ane, false);
+	memset(demand, 0, sizeof(demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
 }
 
 static void apple_clpc_ane_cluster_test(struct kunit *test)
@@ -3061,6 +3077,7 @@ static void apple_clpc_ane_cluster_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.ane_cluster, 1u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.ane_cluster_khz, 4176000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8140.ane_cluster_khz, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane_cluster_khz, 0u);
 }
 
 static void apple_clpc_ane_states_test(struct kunit *test)
@@ -3781,6 +3798,15 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 		[APPLE_CLPC_SOC] = { 1, 2, 3, 4 },
 	},
 	.gpu_input = true,
+	/*
+	 * ANE demand (J873g, H18G; other T8152 boards sharing the compatible
+	 * are untested): DCS 7 and fabric 4, the top states this table already
+	 * uses for CPU and G18 GPU demand. On J873g with CPUs pinned at
+	 * minimum frequency, raising the PMC floor from (0, 0) to (7, 3) cut
+	 * 256x256 FP16 matvec median kernel time 2.2x (643.0 to 290.1 us on
+	 * ane0, 285.7 us on ane1).
+	 */
+	.ane = { [APPLE_CLPC_DCS] = 7, [APPLE_CLPC_SOC] = 4 },
 };
 
 /*
