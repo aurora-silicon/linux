@@ -85,7 +85,7 @@ static struct apr_frame apr_test_frame(void)
 		.luma_stride = 640, .chroma_stride = 640,
 		.luma = 0x10000100000ULL, .chroma = 0x10000200000ULL,
 		.output = 0x10000400000ULL, .output_size = SZ_1M,
-		.primaries = 1, .transfer = 1, .matrix = 1,
+		.primaries = 1, .transfer = 16, .matrix = 9,
 	};
 }
 
@@ -113,8 +113,12 @@ static void apr_test_desc_422(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x84), 320);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x86), 240);
 	KUNIT_EXPECT_EQ(test, d[0x88], 0x80);
-	KUNIT_EXPECT_EQ(test, d[0x89], 1);
-	KUNIT_EXPECT_EQ(test, d[0x8b], 1);
+	KUNIT_EXPECT_EQ(test, d[0x89], 0);
+	KUNIT_EXPECT_EQ(test, d[0x8a], f.primaries);
+	KUNIT_EXPECT_EQ(test, d[0x8b], f.transfer);
+	KUNIT_EXPECT_EQ(test, d[0x8c], f.matrix);
+	KUNIT_EXPECT_EQ(test, d[0x8d], 0);
+	KUNIT_EXPECT_EQ(test, d[0x8e], 0);
 	KUNIT_EXPECT_EQ(test, d[0x8f], 0x03);
 	/* 20 macroblocks per row: two 8-wide slices and one 4-wide. */
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x78), 45);

@@ -53,8 +53,10 @@ const GLOBALS_SHARED1: usize = 0xec;
 const GLOBALS_SHARED2: usize = 0x1b4;
 const SHARED1_BYTES: usize = 0xa8;
 const SHARED2_BYTES: usize = 0x510;
-/// Power-record offset of the 13.5 HwDataShared3 (0x50 bytes).
+/// Offsets of the 13.5 HwDataShared3 in the 27.2 power and controller records.
 const POWER_SHARED3: usize = 0x4f0;
+const CONTROLLER_SHARED3: usize = 0x62ac;
+const CONTROLLER_BYTES: usize = 0x6c48;
 const _: () = {
     assert!(core::mem::size_of::<fw::initdata::raw::HwDataShared1>() == SHARED1_BYTES);
     assert!(core::mem::size_of::<fw::initdata::raw::HwDataShared2>() == SHARED2_BYTES);
@@ -77,7 +79,9 @@ const _: () = {
     assert!(offset_of!(B13, num_frags) + offset_of!(B27, chip_id) - offset_of!(B13, chip_id) == 0x10a4);
     use fw::initdata::raw::HwDataShared3 as S3;
     assert!(core::mem::size_of::<S3>() == 0x50 && offset_of!(S3, table) == 0xc && offset_of!(S3, unk_4c) == 0x4c);
-    assert!(POWER_SHARED3 + 0x50 <= 0x6a0);
+    assert!(POWER_SHARED3 + core::mem::size_of::<S3>() <= 0x6a0);
+    assert!(CONTROLLER_SHARED3 + offset_of!(S3, table) == 0x62b8);
+    assert!(CONTROLLER_SHARED3 + core::mem::size_of::<S3>() <= CONTROLLER_BYTES);
 };
 
 /// Board facts the root needs, read from the device tree at probe.
@@ -430,12 +434,13 @@ impl BootJob {
             for off in (0..size).step_by(8) { map.try_write64(0, off)?; }
             // CDM control stream: one Stream Terminate block (block type 2 in bits 31:29).
             map.try_write32(0x4000_0000, preempt1 + 0x2000)?;
+            crate::pgtable::clean_poc(map.addr.cast(), size);
         }
         let mapping = object.map_at(uat.kernel_lower_vm(), client_va, mmu::PROT_GPU_SHARED_RW, false)?;
         let timestamps = alloc.shared.array_empty::<u8>(0x80)?;
 
         let mut owners = KVec::new();
-        for owner in [&queue_stamps, &pointers, &scheduler] {
+        for owner in [&positions, &queue_stamps, &pointers, &scheduler, &cursor, &timestamps] {
             crate::pgtable::clean_poc(owner.as_slice().as_ptr(), owner.as_slice().len());
         }
         for owner in [queue_stamps, scheduler, cursor] {
@@ -682,6 +687,14 @@ impl RootV27_2 {
         Ok(a.shared_index(at)?.load(Ordering::Acquire))
     }
 
+    /// Fetches a firmware-written word through the CPU-cached mapping.
+    fn firmware_word(a: &fw::types::GpuArray<u8>, at: usize) -> Result<u32> {
+        let word = a.shared_index(at)?;
+        crate::pgtable::clean_invalidate_poc(core::ptr::from_ref(word).cast(), 4);
+        crate::pgtable::poc_barrier();
+        Ok(word.load(Ordering::Acquire))
+    }
+
     /// The queue's identity for client commands, and the stamp value it last reached.
     pub(crate) fn queue(&self) -> (QueueInfo, event::EventValue) {
         (self.boot.info(self.compute_state), self.boot.event.current_noncoherent())
@@ -847,16 +860,22 @@ impl RootV27_2 {
             || !self.commands_installed()? {
             return Err(EAGAIN);
         }
-        let producer = self.channels[2 * SUBMISSION_RING].shared_index(0x20)?;
+        let indices = &self.channels[2 * SUBMISSION_RING];
+        crate::pgtable::clean_invalidate_poc(indices.as_slice().as_ptr(), 0x30);
+        crate::pgtable::clean_invalidate_poc(job.positions.as_slice().as_ptr(), 0x60);
+        crate::pgtable::poc_barrier();
+        let producer = indices.shared_index(0x20)?;
         let head = job.positions.shared_index(0x40)?;
-        if Self::word(&self.status, 0x14)? != 1 || producer.load(Ordering::Acquire) != 0
+        if !self.initialized()? || producer.load(Ordering::Acquire) != 0
             || head.load(Ordering::Acquire) != 0 {
             return Err(EAGAIN);
         }
         crate::pgtable::poc_barrier();
         head.store(1, Ordering::Release);
+        crate::pgtable::clean_poc(job.positions.as_slice()[0x40..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         producer.store(1, Ordering::Release);
+        crate::pgtable::clean_poc(indices.as_slice()[0x20..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         Ok(())
     }
@@ -865,7 +884,9 @@ impl RootV27_2 {
     pub(crate) fn boot_job_complete(&self) -> Result<bool> {
         self.drain()?;
         let job = &self.boot;
-        Ok(Self::word(&self.channels[2 * SUBMISSION_RING], 0)? == 1
+        crate::pgtable::clean_invalidate_poc(job.positions.as_slice().as_ptr(), 0x60);
+        crate::pgtable::poc_barrier();
+        Ok(Self::firmware_word(&self.channels[2 * SUBMISSION_RING], 0)? == 1
             && Self::word(&job.positions, 0x30)? == 1
             && Self::word(&job.positions, 0)? == 1
             && job.event.current_noncoherent().raw() == job.expected_stamp)
@@ -986,10 +1007,13 @@ impl RootV27_2 {
     /// Drain the telemetry rings. The event ring is consumed separately after servicing each event.
     pub(crate) fn drain(&self) -> Result {
         let consume = |state: &fw::types::GpuArray<u8>, base: usize, records: u32| -> Result {
+            crate::pgtable::clean_invalidate_poc(state.as_slice()[base..].as_ptr(), 0x30);
+            crate::pgtable::poc_barrier();
             let write = Self::word(state, base + 0x20)?;
             let read = state.shared_index(base)?;
             if write < records && read.load(Ordering::Acquire) != write {
                 read.store(write, Ordering::Release);
+                crate::pgtable::clean_poc(state.as_slice()[base..].as_ptr(), 4);
                 crate::pgtable::poc_barrier();
             }
             Ok(())
@@ -1004,12 +1028,12 @@ impl RootV27_2 {
 
     /// Shared status +0x14: the firmware sets it to 1 once it has initialized.
     pub(crate) fn initialized(&self) -> Result<bool> {
-        Ok(Self::word(&self.status, 0x14)? == 1)
+        Ok(Self::firmware_word(&self.status, 0x14)? == 1)
     }
 
     /// Shared status +0x10: nonzero while the firmware reports itself running.
     pub(crate) fn firmware_running(&self) -> Result<u32> {
-        Self::word(&self.status, 0x10)
+        Self::firmware_word(&self.status, 0x10)
     }
 
     /// Whether the machine's DT/ADT supplied the GPU power-controller tuning parameters.
@@ -1021,17 +1045,19 @@ impl RootV27_2 {
     /// request (+0x4c24), which the root sets, once powered initialization has copied them.
     /// Engine entries may be published only after that.
     pub(crate) fn commands_installed(&self) -> Result<bool> {
-        Ok(Self::word(&self.control, 0x4c24)? == 0)
+        Ok(Self::firmware_word(&self.control, 0x4c24)? == 0)
     }
 
     pub(crate) fn idle_acknowledgement(&self) -> Result<u32> {
-        Self::word(&self.control, 0xe838)
+        Self::firmware_word(&self.control, 0xe838)
     }
 
     /// Device-control ring consumer, target and producer.
     pub(crate) fn idle_progress(&self) -> Result<[u32; 3]> {
         self.drain()?;
         let ring = &self.channels[2 * crate::m3::DEVICE_CONTROL];
+        crate::pgtable::clean_invalidate_poc(ring.as_slice().as_ptr(), 0x30);
+        crate::pgtable::poc_barrier();
         Ok([Self::word(ring, 0)?, Self::word(ring, 0x10)?, Self::word(ring, 0x20)?])
     }
 
@@ -1039,8 +1065,9 @@ impl RootV27_2 {
     pub(crate) fn publish_idle_policy(&self, allow_off: bool) -> Result<(u32, u32)> {
         let host = self.globals.shared_index(0xe40)?;
         let firmware = self.idle_acknowledgement()?;
-        let producer = self.channels[2 * crate::m3::DEVICE_CONTROL].shared_index(0x20)?;
-        if Self::word(&self.status, 0x14)? != 1 { return Err(EAGAIN); }
+        let state = &self.channels[2 * crate::m3::DEVICE_CONTROL];
+        let producer = state.shared_index(0x20)?;
+        if !self.initialized()? { return Err(EAGAIN); }
         let cursor = crate::m3::idle_cursor(self.idle_progress()?).map_err(|_| EBUSY)?;
         let action = crate::m3::Action::Idle { enabled: allow_off };
         let generation = action.generation(host.load(Ordering::Acquire), firmware).map_err(|_| EOVERFLOW)?;
@@ -1054,9 +1081,11 @@ impl RootV27_2 {
         }
         crate::pgtable::clean_poc(ring.as_slice()[at..].as_ptr(), record.len());
         host.store(generation, Ordering::Release);
+        crate::pgtable::clean_poc(self.globals.as_slice()[0xe40..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         let next = (cursor + 1) % RING_RECORDS;
         producer.store(next, Ordering::Release);
+        crate::pgtable::clean_poc(state.as_slice()[0x20..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         Ok((next, generation))
     }
@@ -1319,7 +1348,7 @@ impl RootV27_2 {
         let mut compute_state = 0;
         let mut render_states = [0; 2];
         for (offset, size) in [(0x10, 0x88), (0x254, 0x678), (0x25c, 0x760),
-                               (0x264, 0x6d0), (0x26c, 0x60), (0x485, 0x6c48)] {
+                               (0x264, 0x6d0), (0x26c, 0x60), (0x485, CONTROLLER_BYTES)] {
             let mut owner = alloc.private.array_empty::<u8>(size)?;
             if offset == 0x485 {
                 Self::controller(owner.as_mut_slice(), graph, &extra, sensors)?;
@@ -1350,6 +1379,10 @@ impl RootV27_2 {
         let low = base.buffer_mgr_ctl_low_mapping.as_ref().ok_or(EINVAL)?;
         let high = base.buffer_mgr_ctl_high_mapping.as_ref().ok_or(EINVAL)?;
         if low.translate_offset(0)? != high.translate_offset(0)? { return Err(EINVAL); }
+        // The legacy graph zeroed this shared backing through a CPU-cached GEM mapping.
+        // Both directory aliases must see those zeros before the parameter manager starts.
+        let buffer_control = base.buffer_mgr_ctl.gem.vmap::<0>()?;
+        crate::pgtable::clean_poc(buffer_control.addr.cast(), base.buffer_mgr_ctl.size());
         put64(bytes, 0x2e0, low.iova());
         put64(bytes, 0x2e8, high.iova());
         bytes[0x3e4] = 0xff;
@@ -1419,9 +1452,8 @@ impl RootV27_2 {
             put32(control.as_mut_slice(), 0x4c24, 1);
             owners.push(flush, GFP_KERNEL)?;
         }
-        // The firmware window mirrors only the kernel page tables that exist when it is
-        // installed. Keep one allocation of the GPU read-write range alive from here, so the
-        // tables that later hold the parameter-buffer lists are already visible to the firmware.
+        // Keep one allocation of the GPU read-write range alive from boot so its first L2
+        // table is present in the initial mirror; subsequent L2 tables are mirrored dynamically.
         owners.push(alloc.gpu.array_empty::<u8>(0x4000)?, GFP_KERNEL)?;
         let mut power = alloc.shared.array_empty::<u8>(0x6a0)?;
         {
@@ -1522,6 +1554,15 @@ impl RootV27_2 {
             },
         )?;
         root.with(|r, _| crate::pgtable::clean_poc(core::ptr::from_ref(r).cast(), core::mem::size_of_val(r)));
+        // Publish all initialized and zero-filled children before the coprocessor starts.
+        // Cleaning only the root pointers leaves dirty CPU lines hiding their contents.
+        for owner in [&root.control, &root.status, &root.boot_page, &root.extra] {
+            crate::pgtable::clean_poc(owner.as_slice().as_ptr(), owner.as_slice().len());
+        }
+        for owner in Iterator::chain(root.channels.iter(), root._owners.iter()) {
+            crate::pgtable::clean_poc(owner.as_slice().as_ptr(), owner.as_slice().len());
+        }
+        crate::pgtable::poc_barrier();
         Ok(root)
     }
 
@@ -1603,9 +1644,9 @@ impl RootV27_2 {
         }
         put64(policy, 0x2f28, sensors);
         put32(policy, 0x3ba8, 1);
-        for (word, value) in policy[0x62b8..0x62f8].chunks_exact_mut(4).zip(cfg.shared3_tab) {
-            word.copy_from_slice(&value.to_le_bytes());
-        }
+        // Keep the controller's per-state table and the words that control its use
+        // together, as in the power record.
+        base.hwdata_a.with(|a, _| put_shared3(policy, CONTROLLER_SHARED3, &a.hws3));
         // Warm-restart operands: base operating point and wake flags.
         for (at, value) in [
             (0x9c, 1),
@@ -1663,7 +1704,9 @@ impl RootV27_2 {
             (0xad8, samples), (0x2200, a.unk_6fc.to_bits()),
             (0xa48, max_state),
             (0xb38, a.perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
-            (0xb44, a.perf_boost_ce_step), (0xb58, a.perf_filter_drop_threshold),
+            (0xb44, a.perf_boost_ce_step), (0xb48, a.perf_reset_iters),
+            (0xb4c, 1), (0xb50, a.unk_774), (0xb54, a.unk_778),
+            (0xb58, a.perf_filter_drop_threshold),
             (0xb5c, a.perf_filter_a_neg.to_bits()), (0xb60, a.perf_filter_a2_neg.to_bits()),
             (0xb64, a.perf_filter_a.to_bits()), (0xb68, a.perf_filter_a2.to_bits()),
             (0xb74, a.perf_integral_min_clamp.to_bits()), (0xb78, a.unk_79c.to_bits()),
