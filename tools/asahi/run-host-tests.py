@@ -250,6 +250,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('bound-only', 'stopped-holds', 'invert-runs', 'no-lock',
                                      'leak-device', 'leak-node', 'ignore-dcp'), out())
         + [(out() + ['--ref', 'a7638d51880ce077cfb3edfa7ff638de2be74c85'], KILL)],
+    'sio-engine-reset-tests.py': [([], PASS)],
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',

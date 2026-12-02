@@ -3129,6 +3129,57 @@ static int sleep_engine_reset_wait(void __iomem *reg, u32 actual)
 					 10, PS_OFF_TIMEOUT_US);
 }
 
+static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, int n)
+{
+	u32 saved[ENGINE_RESET_PS], val, mask;
+	int i, touched = 0, ret;
+
+	for (i = 0; i < n; i++)
+		saved[i] = readl(ps_regs[i]) & ~(PS_FLAGS | PS_RESET | PS_BUSY | PS_ACTUAL);
+
+	for (i = 0; i < n; i++) {
+		touched = i + 1;
+		writel(PS_ENGINE_RESET_4, ps_regs[i]);
+		ret = sleep_engine_reset_wait(ps_regs[i], 4);
+		if (ret)
+			goto rollback;
+		writel(PS_ENGINE_RESET_0, ps_regs[i]);
+		ret = sleep_engine_reset_wait(ps_regs[i], 0);
+		if (ret)
+			goto rollback;
+	}
+
+	usleep_range(1000, 2000);
+	for (i = 0; i < n; i++)
+		writel(0, ps_regs[i]);
+	for (i = n - 1; i >= 0; i--) {
+		writel(PS_TARGET, ps_regs[i]);
+		ret = sleep_engine_reset_wait(ps_regs[i], FIELD_MAX(PS_ACTUAL));
+		if (ret)
+			goto rollback;
+		writel(saved[i], ps_regs[i]);
+	}
+
+	return 0;
+
+rollback:
+	/* Restore parents before children, including the domain that timed out. */
+	mask = PS_RESET | PS_BUSY | PS_AUTO_ENABLE | PS_TARGET;
+	for (i = touched - 1; i >= 0; i--) {
+		u32 target = FIELD_GET(PS_TARGET, saved[i]);
+
+		writel(saved[i], ps_regs[i]);
+		if (readl_poll_timeout_atomic(ps_regs[i], val,
+					      (val & mask) == (saved[i] & mask) &&
+					      ((saved[i] & PS_AUTO_ENABLE) ||
+					       FIELD_GET(PS_ACTUAL, val) == target),
+					      10, PS_OFF_TIMEOUT_US))
+			dev_err(dev, "engine reset rollback failed for domain %d: %#x\n", i, val);
+	}
+
+	return ret;
+}
+
 /* A domain of the PMGR block mapped here as "ps", and its offset in it. */
 static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *offset)
 {
@@ -3199,7 +3250,7 @@ int apple_sleep_engine_reset(struct device *dev)
 	struct device *darts[ENGINE_RESET_DARTS] = {};
 	void __iomem *ps_regs[ENGINE_RESET_PS];
 	void __iomem *pmgr_maps[ENGINE_RESET_PS] = {};
-	u32 saved[ENGINE_RESET_PS], val;
+	u32 val;
 	struct of_phandle_iterator it;
 	void __iomem *asc;
 	int i, n = 0, idx, err, ret = 0;
@@ -3252,27 +3303,7 @@ int apple_sleep_engine_reset(struct device *dev)
 		apple_dart_state_save(darts[i]);
 	}
 
-	for (i = 0; i < n && !ret; i++) {
-		saved[i] = readl(ps_regs[i]);
-		writel(PS_ENGINE_RESET_4, ps_regs[i]);
-		ret = sleep_engine_reset_wait(ps_regs[i], 4);
-		if (!ret) {
-			writel(PS_ENGINE_RESET_0, ps_regs[i]);
-			ret = sleep_engine_reset_wait(ps_regs[i], 0);
-		}
-	}
-	if (!ret) {
-		usleep_range(1000, 2000);
-		for (i = 0; i < n; i++)
-			writel(0, ps_regs[i]);
-		for (i = n - 1; i >= 0 && !ret; i--) {
-			writel(PS_TARGET, ps_regs[i]);
-			ret = sleep_engine_reset_wait(ps_regs[i], FIELD_MAX(PS_ACTUAL));
-			if (!ret)
-				writel(saved[i] & ~(PS_FLAGS | PS_RESET | PS_ACTUAL),
-				       ps_regs[i]);
-		}
-	}
+	ret = sleep_engine_reset_power(dev, ps_regs, n);
 	if (!ret)
 		ret = readl_poll_timeout(asc + ASC_CPU_STATUS, val, val & ASC_CPU_STATUS_READY, 10,
 					 100 * USEC_PER_MSEC);
