@@ -479,6 +479,29 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
 }
 
 /*
+ * After a firmware-27 panel restarts in place from hibernation: clear any
+ * in-flight state that belonged to the old session and, when the CRTC is
+ * active, mark the user's current level dirty so the recommit swap carries it.
+ */
+void dcp_backlight_hib_prepare(struct apple_dcp *dcp, bool active)
+{
+	struct backlight_device *bd = READ_ONCE(dcp->brightness.bl_dev);
+	unsigned long flags;
+
+	if (!dcp_backlight_active(dcp))
+		return;
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	dcp->backlight.state.in_flight = false;
+	dcp->backlight.state.retries = 0;
+	if (active && bd) {
+		dcp_bl_request(&dcp->backlight.state, bd->props.brightness,
+			       false, false);
+		dcp->backlight.state.dirty = true;
+	}
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+}
+
+/*
  * LED trigger "apple-panel": an LED bound to it (the rear Apple logo of the
  * MacBook Pros, apple::logo) is lit while the built-in panel's backlight is
  * on and dark while the panel is off (lid closed, DPMS off, panel disabled),

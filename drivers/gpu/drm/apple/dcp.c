@@ -14084,8 +14084,19 @@ static int dcp_platform_resume(struct device *dev)
  */
 #define DCP_HIB_READY_TIMEOUT	msecs_to_jiffies(10000)
 
+static bool dcp_hib_can_restart_v27(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp->desktop &&
+	       !dcp->external && !dcp->dcpext && !dcp->rtkit_adopted &&
+	       dcp->hw.adopt_live_session && dcp_has_panel(dcp) &&
+	       dcp->v27_methods &&
+	       !IS_ERR_OR_NULL(dcp->rtk) && dcp->coproc_reg && dcp->shmem;
+}
+
 static bool dcp_hib_can_restart(struct apple_dcp *dcp)
 {
+	if (dcp_hib_can_restart_v27(dcp))
+		return true;
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->desktop &&
 	       !dcp->external &&
 	       !dcp->hw.adopt_live_session && !READ_ONCE(dcp->retain_dma) &&
@@ -14196,19 +14207,36 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 	/* Endpoint objects stay allocated: their services may be referenced. */
 	afk_quiesce(dcp->systemep);
 	dcp->systemep = NULL;
-	for (i = 0; i < ARRAY_SIZE(d->graph); i++) {
-		struct apple_dcp_afkep *ep = READ_ONCE(d->graph[i]);
+	if (d) {
+		for (i = 0; i < ARRAY_SIZE(d->graph); i++) {
+			struct apple_dcp_afkep *ep = READ_ONCE(d->graph[i]);
 
-		if (ep) {
-			afk_quiesce(ep);
-			WRITE_ONCE(d->graph[i], NULL);
+			if (ep) {
+				afk_quiesce(ep);
+				WRITE_ONCE(d->graph[i], NULL);
+			}
+		}
+		d->graph_started = 0;
+		d->graph_skipped = 0;
+		d->dpavctrl_av_controller[0] = NULL;
+		d->dpavctrl_av_controller[1] = NULL;
+		d->dpavctrl_late_service = NULL;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(dcp->panelav); i++) {
+			struct apple_dcp_afkep *ep = READ_ONCE(dcp->panelav[i]);
+
+			if (ep) {
+				afk_quiesce(ep);
+				WRITE_ONCE(dcp->panelav[i], NULL);
+			}
+		}
+		if (dcp->avep) {
+			afk_quiesce(dcp->avep);
+			smp_store_release(&dcp->avep, NULL);
 		}
 	}
-	d->graph_started = 0;
-	d->graph_skipped = 0;
-	d->dpavctrl_av_controller[0] = NULL;
-	d->dpavctrl_av_controller[1] = NULL;
-	d->dpavctrl_late_service = NULL;
+
+	iomfb_hib_quiesce(dcp);
 
 	/* Calls in flight on the old session are never answered. */
 	memset(&dcp->ch_cmd, 0, sizeof(dcp->ch_cmd));
@@ -14217,6 +14245,7 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 	memset(&dcp->ch_oobcb, 0, sizeof(dcp->ch_oobcb));
 	memset(&dcp->ch_async, 0, sizeof(dcp->ch_async));
 	memset(&dcp->ch_oobasync, 0, sizeof(dcp->ch_oobasync));
+	atomic_set(&dcp->pending_acks, 0);
 	kfree(dcp->chunks.data);
 	memset(&dcp->chunks, 0, sizeof(dcp->chunks));
 
@@ -14224,14 +14253,28 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 	dcp->surfaces_cleared = false;
 	dcp->have_swap_complete = false;
 	dcp->last_swap_id = 0;
-	d->mode_live = false;
-	d->modeset_active = false;
-	d->modeset_callback_error = false;
-	d->trial_powered = false;
-	d->trial_modeset_ok = false;
-	d->poweron_result = 0;
-	d->present_pending = false;
-	d->vrr_min_sent = 0;
+	if (d) {
+		d->mode_live = false;
+		d->modeset_active = false;
+		d->modeset_callback_error = false;
+		d->trial_powered = false;
+		d->trial_modeset_ok = false;
+		d->poweron_result = 0;
+		d->present_pending = false;
+		d->vrr_min_sent = 0;
+	} else {
+		WRITE_ONCE(dcp->pipe_enabled_h17p, false);
+		WRITE_ONCE(dcp->v27_dpms_soft_off, false);
+		WRITE_ONCE(dcp->v27_dpms_uncertain, false);
+		WRITE_ONCE(dcp->v27_dpms_was_soft_off, false);
+		WRITE_ONCE(dcp->v27_keep_mode, false);
+		WRITE_ONCE(dcp->s2r_fw_down, false);
+		if (dcp_has_panel(dcp))
+			WRITE_ONCE(dcp->boot_surface_pending, true);
+		if (dcp->edr_hm)
+			dcp->edr_restart = true;
+		WRITE_ONCE(dcp->edr_ramping, false);
+	}
 }
 
 /*
@@ -14555,14 +14598,21 @@ static int dcp_hib_recommit(struct apple_dcp *dcp)
 			goto unlock;
 		}
 		if (!powered) {
-			iomfb_poweron_v26_6_desktop(dcp);
+			if (dcp->desktop)
+				iomfb_poweron_v26_6_desktop(dcp);
+			else
+				iomfb_poweron_v27(dcp);
 			powered = true;
 		}
-		if (READ_ONCE(dcp->crashed) || dcp->desktop->poweron_result) {
+		if (READ_ONCE(dcp->crashed) ||
+		    (dcp->desktop ? dcp->desktop->poweron_result :
+				    !READ_ONCE(dcp->pipe_enabled_h17p))) {
 			ret = -EIO;
 			goto unlock;
 		}
 		WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+		if (!dcp->desktop)
+			dcp_backlight_hib_prepare(dcp, false);
 		ret = dcp_backlight_dpms(dcp, false);
 		if (ret)
 			dev_warn(dcp->dev,
@@ -14575,10 +14625,15 @@ static int dcp_hib_recommit(struct apple_dcp *dcp)
 	}
 
 	if (!powered) {
-		iomfb_poweron_v26_6_desktop(dcp);
+		if (dcp->desktop)
+			iomfb_poweron_v26_6_desktop(dcp);
+		else
+			iomfb_poweron_v27(dcp);
 		powered = true;
 	}
-	if (READ_ONCE(dcp->crashed) || dcp->desktop->poweron_result) {
+	if (READ_ONCE(dcp->crashed) ||
+	    (dcp->desktop ? dcp->desktop->poweron_result :
+			    !READ_ONCE(dcp->pipe_enabled_h17p))) {
 		ret = -EIO;
 		goto unlock;
 	}
@@ -14603,6 +14658,8 @@ static int dcp_hib_recommit(struct apple_dcp *dcp)
 		goto put;
 
 	WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+	if (!dcp->desktop)
+		dcp_backlight_hib_prepare(dcp, true);
 	ret = drm_atomic_commit(state);
 	if (!ret)
 		dev_dbg(dcp->dev,
@@ -14833,9 +14890,18 @@ static void dcp_hib_restore_work(struct work_struct *work)
 	dcp_hib_log_coproc(dcp, "firmware restart");
 	/* Before the firmware's first DMA: the .restore deferred at .freeze. */
 	dcp_hib_darts(dcp, false);
-	cpu_ctrl = dcp_coproc_assert_run(dcp);
-	if (!(cpu_ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN))
-		dcp_hib_log_coproc(dcp, "CPU was halted, RUN asserted");
+	if (dcp_hib_can_restart_v27(dcp)) {
+		cpu_ctrl = readl_relaxed(dcp->coproc_reg +
+					 APPLE_DCP_COPROC_CPU_CONTROL);
+		if (!(cpu_ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
+			dcp_hib_give_up(dcp, "coproc-halted", -EOPNOTSUPP);
+			return;
+		}
+	} else {
+		cpu_ctrl = dcp_coproc_assert_run(dcp);
+		if (!(cpu_ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN))
+			dcp_hib_log_coproc(dcp, "CPU was halted, RUN asserted");
+	}
 
 	WRITE_ONCE(dcp->hib_phase, DCP_HIB_RESTARTING);
 	WRITE_ONCE(dcp->crashed, false);
@@ -14850,25 +14916,55 @@ static void dcp_hib_restore_work(struct work_struct *work)
 		return;
 	}
 
-	/* The firmware-facing start of probe (RTKit wake through set_shmem). */
-	init_completion(&dcp->start_done);
-	ret = dcp_start_desktop(dcp);
-	if (ret) {
-		dcp_hib_give_up(dcp, "start", ret);
-		return;
+	if (dcp_hib_can_restart_v27(dcp)) {
+		ret = apple_rtkit_wake(dcp->rtk);
+		if (ret) {
+			dcp_hib_give_up(dcp, "rtkit-wake", ret);
+			return;
+		}
+		if (dcp->secure_rtk) {
+			ret = apple_rtkit_reinit(dcp->secure_rtk);
+			if (ret)
+				dev_warn(dcp->dev,
+					 "hibernation restore: secure port reinit failed: %d\n",
+					 ret);
+			else
+				dcp_secure_port_start(dcp);
+		}
+		ret = dcp_start(pdev);
+		if (ret) {
+			dcp_hib_give_up(dcp, "start", ret);
+			return;
+		}
+		ret = dcp_wait_ready(pdev, DCP_HIB_READY_TIMEOUT);
+		if (ret) {
+			dcp_hib_give_up(dcp, "iomfb-ready", ret);
+			return;
+		}
+		dev_dbg(dcp->dev,
+			"hibernation restore: firmware-27 session up, main display %d\n",
+			dcp->main_display);
+	} else {
+		/* The firmware-facing start of probe (RTKit wake through set_shmem). */
+		init_completion(&dcp->start_done);
+		ret = dcp_start_desktop(dcp);
+		if (ret) {
+			dcp_hib_give_up(dcp, "start", ret);
+			return;
+		}
+		if (dcp_desktop_external(dcp)) {
+			dcp_hib_ext_restore(dcp);
+			return;
+		}
+		ret = dcp_wait_ready(pdev, DCP_HIB_READY_TIMEOUT);
+		if (ret) {
+			dcp_hib_give_up(dcp, "iomfb-ready", ret);
+			return;
+		}
+		dev_dbg(dcp->dev,
+			"hibernation restore: firmware session up, endpoints %#010x, main display %d\n",
+			dcp->desktop->graph_started, dcp->main_display);
 	}
-	if (dcp_desktop_external(dcp)) {
-		dcp_hib_ext_restore(dcp);
-		return;
-	}
-	ret = dcp_wait_ready(pdev, DCP_HIB_READY_TIMEOUT);
-	if (ret) {
-		dcp_hib_give_up(dcp, "iomfb-ready", ret);
-		return;
-	}
-	dev_dbg(dcp->dev,
-		"hibernation restore: firmware session up, endpoints %#010x, main display %d\n",
-		dcp->desktop->graph_started, dcp->main_display);
 
 	ret = dcp_hib_recommit(dcp);
 	if (ret) {
@@ -15027,6 +15123,11 @@ static int dcp_platform_freeze(struct device *dev)
 		dcp_hib_stop_ext_link_work(dcp);
 	if (dcp_hib_can_restart(dcp) && !READ_ONCE(dcp->crashed) &&
 	    !dcp->hib_rx_held) {
+		if (dcp_hib_can_restart_v27(dcp)) {
+			dcp_drain_for_sleep(dcp);
+			if (dcp->secure_rtk)
+				dcp_secure_poll_stop(dcp);
+		}
 		apple_rtkit_hold_rx(dcp->rtk);
 		apple_rtkit_flush_rx(dcp->rtk);
 		dcp->hib_rx_held = true;
@@ -15062,6 +15163,8 @@ static int dcp_platform_thaw(struct device *dev)
 	if (dcp->hib_rx_held) {
 		dcp->hib_rx_held = false;
 		apple_rtkit_resume_rx(dcp->rtk);
+		if (dcp->secure_rtk && dcp->secure_answered)
+			dcp_secure_poll_start(dcp);
 	}
 	dcp_release_after_sleep(dcp);
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
@@ -15123,8 +15226,12 @@ static int dcp_platform_restore(struct device *dev)
 		return 0;
 	}
 
-	/* In-place test_resume without a cold boot: the firmware never restarted. */
-	if (!pm_hibernate_restored_cold() && !dcp_hib_can_restart(dcp))
+	/*
+	 * In-place test_resume without a cold boot: the firmware never
+	 * restarted, so an adopted live session stays attached via thaw.
+	 */
+	if (!pm_hibernate_restored_cold() &&
+	    (!dcp_hib_can_restart(dcp) || dcp->hw.adopt_live_session))
 		return dcp_platform_thaw(dev);
 
 	if (dcp_hib_can_restart(dcp) && !dcp_desktop_external(dcp)) {
