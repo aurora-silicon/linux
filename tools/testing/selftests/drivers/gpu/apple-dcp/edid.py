@@ -316,6 +316,9 @@ static void repeated_announcements(void)
     for(u32 channel=1;channel<=13;channel+=4) {
         struct apple_epic_service *s=prepare(channel,0,name,native_class);
         assert(s && "EPICUnit-0 DCPDP13Service must be admitted");afk_service_discard(s);
+        s=prepare(channel,0,name,"DCPDP2XService");
+        assert(s && "EPICUnit-0 DCPDP2XService must be admitted");afk_service_discard(s);
+        assert(!prepare(channel,1,name,"DCPDP2XService") && "nonzero unit DCPDP2XService stays refused");
         assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;

@@ -385,6 +385,7 @@ struct dcp_fabric_session { u64 generation; u64 cookie; };
 struct dptx_port {
 	struct apple_epic_service *service;
 	bool connected, release_owed, closed, tile_hint;
+	u32 tunnel_drive_count;
 	void *atcphy;
 	struct completion linkcfg_completion;
 };
@@ -400,7 +401,8 @@ struct apple_dcp {
 	struct apple_connector *connector;
 	bool external, external_native, dptx_tunnel, typec_cable_connected, typec_crtc_off,
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
-	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted;
+	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
+	     ext_idle_paused;
 	int fixed_connector_type;
 	void *hdmi_hpd;
 	int connector_type, external_retries;
@@ -515,7 +517,7 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id, co
 	(void)size;
 	return 0;
 }
-static void afk_send(struct apple_dcp_afkep *ep, u64 message) { (void)ep; (void)message; space_waits++; }
+static int afk_send_ret(struct apple_dcp_afkep *ep, u64 message) { (void)ep; (void)message; space_waits++; return 0; }
 static void afk_compact_tx_desync(struct apple_dcp_afkep *ep, int ret) { (void)ep; (void)ret; desyncs++; }
 static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type, u8 category,
 			    const void *payload, size_t payload_size, size_t wire_size);

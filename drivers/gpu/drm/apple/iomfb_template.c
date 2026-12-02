@@ -639,10 +639,6 @@ DCP_THUNK_INOUT(dcp_pipe_cfg_414, dcpep_pipe_cfg_414, u64, u64);
 DCP_THUNK_OUT(dcp_pipe_query_478, dcpep_pipe_query_478, u32);
 DCP_THUNK_OUT(dcp_pipe_query_474, dcpep_pipe_query_474, u32);
 DCP_THUNK_IN(dcp_pipe_set_476, dcpep_pipe_set_476, u32);
-/* Built for 27.0 too, which still dispatches it as A500; the sleep checks the build has it. */
-#if DCP_FW_VER <= DCP_FW_VERSION(27, 0, 0)
-DCP_THUNK_IN(dcp_unnamed_500, dcpep_unnamed_500, u32);
-#endif
 #endif
 DCP_THUNK_INOUT(dcp_set_brightness_correction, iomfbep_set_brightness_correction, u32, u32);
 
@@ -718,6 +714,91 @@ static void dcp_external_hdr_hints(struct apple_dcp *dcp, bool pq)
 				param.param, param.value[0]);
 		kref_put(&cookie->refcount, release_wait_cookie);
 	}
+}
+#endif
+
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+DCP_THUNK_IN(dcp_cm_mode_a007, dcpep_v27_cm_mode_a007, u32);
+
+/*
+ * A007 on its own IOMFB transaction. The transaction's release owns one
+ * reference and the caller the other: a reply that comes after the wait
+ * gave up never touches freed memory, and whichever path drops the
+ * transaction (the queue after the reply, a refused admission, a discard
+ * or a transport reset) frees it once the caller is gone.
+ */
+struct dcp_v27_cm_mode_rpc {
+	struct iomfb_transaction transaction;
+	struct kref ref;
+	struct completion done;
+	u32 mode;
+	bool acked;
+};
+
+static void dcp_v27_cm_mode_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct dcp_v27_cm_mode_rpc, ref));
+}
+
+static void dcp_v27_cm_mode_release(struct iomfb_transaction *transaction)
+{
+	struct dcp_v27_cm_mode_rpc *rpc =
+		container_of(transaction, struct dcp_v27_cm_mode_rpc, transaction);
+
+	kref_put(&rpc->ref, dcp_v27_cm_mode_free);
+}
+
+static void dcp_v27_cm_mode_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_v27_cm_mode_rpc *rpc = cookie;
+
+	/* A007 writes no reply: a non-NULL @out is the firmware's ack. */
+	if (out)
+		WRITE_ONCE(rpc->acked, true);
+	complete(&rpc->done);
+}
+
+static void dcp_v27_cm_mode_start(struct apple_dcp *dcp,
+				  struct iomfb_transaction *transaction)
+{
+	struct dcp_v27_cm_mode_rpc *rpc =
+		container_of(transaction, struct dcp_v27_cm_mode_rpc, transaction);
+
+	dcp_cm_mode_a007(dcp, false, &rpc->mode, dcp_v27_cm_mode_done, rpc);
+}
+
+/*
+ * Set the UPPipe colour manager mode (A007, firmware 27.2 only). A mode
+ * set with a PQ EOTF leaves mode 1. Waits up to 500 ms for the ack, as
+ * the mode set's IOMFB parameters do.
+ */
+static int dcp_v27_set_cm_mode(struct apple_dcp *dcp, u32 mode)
+{
+	struct dcp_v27_cm_mode_rpc *rpc;
+	int ret;
+
+	/* Only queue pipes serialise a transaction against every other call. */
+	if (!dcp_methods[dcpep_v27_cm_mode_a007].tag[0] ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
+		return -EOPNOTSUPP;
+	rpc = kzalloc_obj(*rpc);
+	if (!rpc)
+		return -ENOMEM;
+	kref_init(&rpc->ref);
+	init_completion(&rpc->done);
+	rpc->transaction.start = dcp_v27_cm_mode_start;
+	rpc->transaction.release = dcp_v27_cm_mode_release;
+	rpc->mode = mode;
+	kref_get(&rpc->ref);
+	ret = iomfb_queue(dcp, &rpc->transaction);
+	if (ret)
+		dcp_v27_cm_mode_release(&rpc->transaction);
+	else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(500)))
+		ret = -ETIMEDOUT;
+	else if (!READ_ONCE(rpc->acked))
+		ret = -EIO;
+	kref_put(&rpc->ref, dcp_v27_cm_mode_free);
+	return ret;
 }
 #endif
 
@@ -2795,6 +2876,7 @@ int DCP_FW_NAME(iomfb_s2r_500)(struct apple_dcp *dcp)
 	struct dcp_wait_cookie *cookie;
 	unsigned long left;
 	u32 val = 0xaaaa0000;
+	int ret;
 
 	cookie = kzalloc_obj(*cookie);
 	if (!cookie)
@@ -2804,7 +2886,13 @@ int DCP_FW_NAME(iomfb_s2r_500)(struct apple_dcp *dcp)
 	/* increase refcount to ensure the receiver has a reference */
 	kref_get(&cookie->refcount);
 
-	dcp_unnamed_500(dcp, false, &val, dcp_s2r_500_done, cookie);
+	ret = dcp_push_try(dcp, false, &dcp_methods[dcpep_unnamed_500],
+			   sizeof(val), 0, &val, dcp_s2r_500_done, cookie);
+	if (ret) {
+		kref_put(&cookie->refcount, release_wait_cookie);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		return ret;
+	}
 
 	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
 	kref_put(&cookie->refcount, release_wait_cookie);
@@ -2974,6 +3062,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	 * does not use H17G's single-pipe methods, so stop an active pair
 	 * before applying the guard for the single-pipe path below.
 	 */
+	WRITE_ONCE(dcp->pq_cm_mode0, false);
 	ret = dcp_peer_stop_wait_v27(dcp, 1000);
 	if (ret < 0) {
 		dev_err(dcp->dev, "paired power-off failed: %d\n", ret);
@@ -3201,6 +3290,8 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 		dev_err(dcp->dev, "paired sleep failed: %d\n", ret);
 		return;
 	}
+	/* The firmware comes back from sleep in its own CM mode. */
+	WRITE_ONCE(dcp->pq_cm_mode0, false);
 #endif
 
 #if DCP_FW_H17(DCP_FW_VER)
@@ -4499,6 +4590,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			dcp->active_color.score = -1;
 		dcp->output_pq = cmode && cmode->eotf == DCP_EOTF_ST_2084;
 		dcp->output_hdr = cmode && cmode->eotf != DCP_EOTF_SDR_GAMMA;
+		WRITE_ONCE(dcp->pq_cm_mode0, false);
 	}
 
 	/* Built-in ProMotion panels require timestamps even in fixed-120 mode. */
@@ -4629,6 +4721,30 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
 		dcp_external_hdr_hints(dcp, dcp->output_hdr);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	/*
+	 * On firmware 27.2, every mode set with a PQ EOTF on an unpaired
+	 * external display leaves the output dither off and the sink black
+	 * (colour manager mode 1); mode 0 shows the picture. Set 0 after the
+	 * mode set and its hints, before the next swap. A pair has its own
+	 * sequence (dcp_peer_finish_v27()) and keeps the firmware's mode.
+	 *
+	 * A failed A007 fails the mode set: dcp_mode_finish() then leaves the
+	 * mode state invalid and queued frames held, so recovery sets the CM
+	 * mode and the surface tags together. H17G has no IOMFB queue for it
+	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
+	 */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
+	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
+		ret = dcp_v27_set_cm_mode(dcp, 0);
+		if (ret && ret != -EOPNOTSUPP) {
+			dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
+			return ret;
+		}
+		if (!ret)
+			WRITE_ONCE(dcp->pq_cm_mode0, true);
+	}
+#endif
 	dcp_link_report(dcp, &crtc_state->mode);
 	if (dcp_has_panel(dcp) && dcp_backlight_pending(dcp))
 		schedule_work(&dcp->bl_update_wq);
@@ -4782,6 +4898,17 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			if (dcp->output_pq || dcp->output_edr) {
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
 				req->surf[l].base.xfer_func = DCP_XFER_FUNC_PQ;
+				/*
+				 * In colour manager mode 0, firmware 27.2
+				 * shrinks the primaries of BT.2020 tagged
+				 * surfaces a second time (orange shows as
+				 * red). Untagged, the compositor's BT.2020
+				 * values reach the sink unchanged.
+				 */
+				if (!dcp_has_panel(dcp) && dcp->output_pq &&
+				    READ_ONCE(dcp->pq_cm_mode0))
+					req->surf[l].base.colorspace =
+						DCP_COLORSPACE_UNSPECIFIED;
 			} else if (dcp->output_hdr &&
 				   dcp->active_color.eotf == DCP_EOTF_BT_2100) {
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
