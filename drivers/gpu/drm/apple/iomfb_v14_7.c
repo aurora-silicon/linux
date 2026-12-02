@@ -1950,7 +1950,7 @@ static u64 dcpext_region_iova(struct device_node *np, struct device_node *mem, u
  * handoff, before touching the processor: each region is mapped linearly at
  * the address its iommu-addresses give this processor.
  */
-static int dcpext_verify_memory(struct apple_dcp *dcp)
+int dcpext_verify_memory(struct apple_dcp *dcp)
 {
 	static const char *const names[] = {"asc-firmware", "dcp_data", "heap"};
 	struct device *dev = dcp->dev;
