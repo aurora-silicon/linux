@@ -360,8 +360,8 @@ static int tas2764_apply_init_quirks(struct tas2764_priv *tas2764);
  * Amps outside a group keep the earlier behaviour (SDZ low across sleep) until the change has run
  * on the machines that use them.
  */
-/* BOP_SRC plus software shutdown, leaving the SDZ line high. */
-#define TAS2764_SLEEP_PWR		0x82
+/* BOP_SRC plus software shutdown (0x82), leaving the SDZ line high. */
+#define TAS2764_SLEEP_PWR		(TAS2764_PWR_CTRL_BOP_SRC | TAS2764_PWR_CTRL_SHUTDOWN)
 
 static bool tas2764_sleep_keep_sdz(struct tas2764_priv *tas2764)
 {

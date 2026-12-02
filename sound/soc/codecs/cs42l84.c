@@ -1522,22 +1522,53 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
  */
 #define CS42L84_SLEEP_HSBIAS_SETTLE_US		12000
 
+/* HSBIAS_CTL = 0.0 V with mic level detection powered down (0x03). */
+#define CS42L84_SLEEP_MISC_DET_CTL \
+	(FIELD_PREP_CONST(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1) | \
+	 CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET)
+
 /*
- * Quiesce the codec before asserting reset. Bypass the cache so resume
- * restores the operating values. A value of -1 is a read and -2 waits
- * CS42L84_SLEEP_HSBIAS_SETTLE_US for HSBIAS discharge after writing
- * CS42L84_MISC_DET_CTL.
+ * Quiesce the codec before asserting reset. The sequence is macOS 27.2's
+ * own: its last transactions to the codec before it holds it in reset for a
+ * sleep, in order and with its values, from a hypervisor capture of a J516s
+ * (t29-mac-t331cap-8B9ClHbz). They run from 4.430 to 4.413 s before the
+ * sleep commit, and the reset follows 0.19 ms after the last write. Like
+ * cs42l42_shutdown_seq[] for the CS42L42, it masks the interrupts, sets
+ * HSBIAS_SC_AUTOCTL and MISC_DET_CTL to 0x03 and turns the blocks off last.
+ *
+ * The writes bypass the cache, so resume restores the operating values, and
+ * each is read back. A value of -1 is one of macOS's reads. The value read
+ * is not used. The reads stay because whether any of them affects the codec
+ * is not known, and the J516s sleep cycles that qualified the sequence ran
+ * with them. -2 waits CS42L84_SLEEP_HSBIAS_SETTLE_US for HSBIAS discharge
+ * after writing CS42L84_MISC_DET_CTL, where macOS pauses for 12.3 ms.
  */
 static const struct {
 	u16 reg;
 	s16 val;
 } cs42l84_sleep_seq[] = {
-	{ 0x0601, -1 }, { 0x0418, -1 }, { 0x0418, 0xff }, { 0x1802, -1 },
-	{ 0x1802, 0x20 }, { 0x1470, 0x03 }, { 0x1471, -1 }, { 0x1471, 0xe0 },
-	{ 0x1474, -1 }, { 0x1474, -1 }, { 0x1474, 0x03 }, { 0, -2 },
-	{ 0x1480, -1 }, { 0x1480, 0x80 }, { 0x1481, -1 }, { 0x1481, 0xff },
-	{ 0x1477, -1 }, { 0x1477, 0x00 },
-	{ 0x1477, -1 }, { 0x1800, 0x00 }, { 0x040e, -1 }, { 0x181c, 0x01 },
+	{ CS42L84_CCM_SAMP_RATE,	-1 },
+	{ CS42L84_TSRS_PLUG_INT_MASK,	-1 },
+	{ CS42L84_TSRS_PLUG_INT_MASK,	0xff },	/* all masked */
+	{ CS42L84_MSM_BLOCK_EN3,	-1 },
+	{ CS42L84_MSM_BLOCK_EN3,	0x20 },	/* TR_SENSE cleared */
+	{ CS42L84_HSBIAS_SC_AUTOCTL,	0x03 },
+	{ CS42L84_WAKE_CTL,		-1 },
+	{ CS42L84_WAKE_CTL,		0xe0 },
+	{ CS42L84_MISC_DET_CTL,		-1 },
+	{ CS42L84_MISC_DET_CTL,		-1 },
+	{ CS42L84_MISC_DET_CTL,		CS42L84_SLEEP_MISC_DET_CTL },
+	{ 0,				-2 },
+	{ CS42L84_DET_INT1_MASK,	-1 },
+	{ CS42L84_DET_INT1_MASK,	0x80 },
+	{ CS42L84_DET_INT2_MASK,	-1 },
+	{ CS42L84_DET_INT2_MASK,	0xff },
+	{ CS42L84_MIC_DET_CTL4,		-1 },
+	{ CS42L84_MIC_DET_CTL4,		0x00 },	/* LATCH_TO_VP cleared */
+	{ CS42L84_MIC_DET_CTL4,		-1 },
+	{ CS42L84_MSM_BLOCK_EN1,	0x00 },
+	{ CS42L84_PLL_LOCK_STATUS,	-1 },
+	{ CS42L84_SLEEP_CTL,		0x01 },
 };
 
 static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device *dev)
