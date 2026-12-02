@@ -214,6 +214,20 @@ static int ane_h16_file_lock(struct ane_h16_accel_file *f, bool nonblock)
 	return mutex_trylock(&f->lock) ? 0 : -EAGAIN;
 }
 
+/*
+ * Most surfaces a program on this engine may have: the early bound of every
+ * surface count and index a caller passes, before the loaded program's own
+ * count applies. Engines without a qualified larger limit keep the legacy one.
+ */
+static u32 ane_h16_max_surfaces(const struct ane_h16_accel *a)
+{
+	const struct ane_fw_transport *t = a->session ? a->session->transport : NULL;
+	u32 surfaces, outputs;
+
+	ane_h16_hwx_limits(t && t->soc ? t->soc->hwx_subtype : 0, &surfaces, &outputs);
+	return surfaces;
+}
+
 static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 				  struct drm_file *file)
 {
@@ -727,7 +741,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (drm_dev_is_unplugged(drm))
 		return -ENODEV;
 	if ((args->flags & ~DRM_ANE_H16_EXEC_IN_PLACE) || !args->count ||
-	    args->count > ANE_H16_SURFACES_MAX || (in_place && args->buffers_ptr))
+	    args->count > ane_h16_max_surfaces(a) || (in_place && args->buffers_ptr))
 		return -EINVAL;
 	/*
 	 * Sized by the bounded count before any lock is taken, and checked
@@ -919,7 +933,7 @@ static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 	if (PAGE_SIZE != SZ_16K)
 		return -EOPNOTSUPP;
 	if (!pages || offset & GENMASK_ULL(31, 0) || offset >> 32 < 1 ||
-	    offset >> 32 > ANE_H16_SURFACES_MAX || (vma->vm_flags & VM_EXEC))
+	    offset >> 32 > ane_h16_max_surfaces(a) || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
 	index = (offset >> 32) - 1;
 	pre = kzalloc_obj(*pre);
@@ -1250,7 +1264,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	bool input = false, wake_held = false;
 	int ret;
 
-	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ANE_H16_SURFACES_MAX)
+	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ane_h16_max_surfaces(a))
 		return ERR_PTR(-EINVAL);
 
 	pre = kzalloc_obj(*pre);
@@ -1728,7 +1742,7 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 	if (args->buffers_ptr ||
 	    !(args->flags & DRM_ANE_H16_EXEC_IN_PLACE) ||
 	    (args->flags & ~(DRM_ANE_H16_EXEC_IN_PLACE | DRM_ANE_H16_EXEC_SYNC_OUT_FENCE)) ||
-	    !args->count || args->count > ANE_H16_SURFACES_MAX ||
+	    !args->count || args->count > ane_h16_max_surfaces(a) ||
 	    args->in_fence_fd < -1)
 		return -EINVAL;
 
