@@ -95,6 +95,8 @@ enum apple_clpc_rail {
  *	percent of its maximum frequency
  * @gpu_demand: streaming GPU work requests @gpu
  * @gpu: state of each rail for streaming GPU work
+ * @gpu_max: optional per-rail ceiling for DT GPU busy-share ladders when
+ *	higher than @map top and @gpu; 0 uses @map/@gpu
  * @gpu_sustain_ms: time graphics stays powered without a break before it
  *	counts as streaming, see apple_clpc_gpu_streaming(); 0 counts it at once
  * @pmp_backoff: release that GPU floor while the PMP, voter agent
@@ -141,6 +143,7 @@ struct apple_clpc_hw {
 	u8 map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS];
 	bool gpu_demand;
 	u8 gpu[APPLE_CLPC_RAILS];
+	u8 gpu_max[APPLE_CLPC_RAILS];
 	unsigned int gpu_sustain_ms;
 	bool pmp_backoff;
 	unsigned int pmp_agent;
@@ -1885,8 +1888,9 @@ static int apple_clpc_dt_map(struct apple_clpc_hw *hw, const u32 *cells, int n)
 	if (n != APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS)
 		return -EINVAL;
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
-		u32 top = max(hw->map[rail][APPLE_CLPC_LEVELS - 1],
-			      hw->gpu[rail]);
+		u32 top = max(max(hw->map[rail][APPLE_CLPC_LEVELS - 1],
+				  hw->gpu[rail]),
+			      hw->gpu_max[rail]);
 
 		for (level = 0; level < APPLE_CLPC_LEVELS; level++) {
 			u32 state = cells[rail * APPLE_CLPC_LEVELS + level];
@@ -3409,6 +3413,67 @@ static void apple_clpc_gpu_busy_clear_test(struct kunit *test)
 	kref_put(&gpu->ref, apple_clpc_gpu_free);
 }
 
+static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
+{
+	static const u32 ladder[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
+		1, 2, 4, 6,
+		0, 0, 0, 3,
+	};
+	static const u32 too_high[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
+		1, 2, 4, 6,
+		0, 0, 0, 4,
+	};
+	static const u32 permille[3] = { 160, 500, 800 };
+	struct apple_clpc_hw hw = {};
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	unsigned int demand[APPLE_CLPC_RAILS] = {};
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.gpu[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.gpu[APPLE_CLPC_SOC], 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.gpu_max[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.gpu_max[APPLE_CLPC_SOC], 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.ane[APPLE_CLPC_SOC], 2u);
+
+	/* Without a DT ladder, the fallback GPU floor stays at DCS 6 / fabric 2. */
+	apple_clpc_gpu_set_active(gpu, true);
+	apple_clpc_gpu_set_busy(gpu, 850);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&apple_clpc_hw_t6050,
+							    gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
+
+	KUNIT_EXPECT_TRUE(test, apple_clpc_dt_apply(&dev, &apple_clpc_hw_t6050,
+						    &hw, ladder,
+						    ARRAY_SIZE(ladder),
+						    permille,
+						    ARRAY_SIZE(permille)));
+	/* Saturated GPU work (>= 800 permille) lifts fabric to 3; lighter work stays at 0. */
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_gpu_set_busy(gpu, 600);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
+
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_gpu_set_busy(gpu, 850);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
+
+	/* Fabric state 4 does not exist on T6050 and stays rejected. */
+	KUNIT_EXPECT_FALSE(test, apple_clpc_dt_apply(&dev, &apple_clpc_hw_t6050,
+						     &hw, too_high,
+						     ARRAY_SIZE(too_high),
+						     permille,
+						     ARRAY_SIZE(permille)));
+	kref_put(&gpu->ref, apple_clpc_gpu_free);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3416,6 +3481,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_floor_test),
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
+	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {
@@ -3450,10 +3516,12 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * needed, as on T6040. macOS's CLPC votes from memory stalls instead, which
  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
- * 110 ns against 300 ns at state 0. The GPU driver reports its work in
- * flight and gets DCS 6 and fabric 2 while it has some, the floor macOS's
- * PMP holds for GPU compute: bandwidth-bound GPU work runs about 11% slower
- * at DCS 5, and none runs faster at fabric 3 (the PMP asks for it for fill).
+ * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
+ * fallback GPU floor holds DCS 6 and fabric 2 (matching macOS's PMP floor for
+ * compute: bandwidth-bound GPU work runs about 11% slower at DCS 5). With the
+ * DT ladder, saturated GPU work (>= 800 permille) lifts fabric to 3 (the top
+ * T6050 fabric state, validated against @gpu_max) while lighter work stays at
+ * fabric 0.
  *
  * Sampling stays on time with no vote held. From a deferrable timer, a CPU
  * that went busy after an idle spell waited for the timer's own CPU to wake,
@@ -3475,6 +3543,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 		[APPLE_CLPC_SOC] = { 1, 2, 2, 2 },
 	},
 	.gpu = { [APPLE_CLPC_DCS] = 6, [APPLE_CLPC_SOC] = 2 },
+	.gpu_max = { [APPLE_CLPC_DCS] = 6, [APPLE_CLPC_SOC] = 3 },
 	/*
 	 * ANE demand, measured on J775c (M5 Max, H17): DCS 6 and fabric 2, the
 	 * top states this table already uses. unet-320 (8 tasks, 200 runs)
