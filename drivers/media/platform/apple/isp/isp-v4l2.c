@@ -824,20 +824,19 @@ static int isp_vidioc_querycap(struct file *file, void *priv,
 			       struct v4l2_capability *cap)
 {
 	struct apple_isp *isp = video_drvdata(file);
-	struct device_node *root;
+	struct device_node *root = NULL;
 	const char *model = NULL;
 	bool center_stage = apple_isp_is_center_stage(isp);
 
 	if (center_stage) {
 		root = of_find_node_by_path("/");
-		if (root) {
+		if (root)
 			of_property_read_string(root, "model", &model);
-			of_node_put(root);
-		}
 	}
 
 	apple_isp_format_card_name(model, center_stage,
 				   cap->card, sizeof(cap->card));
+	of_node_put(root);
 	strscpy(cap->driver, APPLE_ISP_DEVICE_NAME, sizeof(cap->driver));
 
 	return 0;
