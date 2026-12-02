@@ -512,6 +512,8 @@ struct hci_dev {
 
 	struct delayed_work	cmd_timer;
 	struct delayed_work	ncmd_timer;
+	bool			cmd_timers_paused;
+	struct delayed_work	*paused_cmd_timer;
 
 	struct work_struct	rx_work;
 	struct work_struct	cmd_work;
@@ -1792,6 +1794,8 @@ void hci_unregister_dev(struct hci_dev *hdev);
 void hci_release_dev(struct hci_dev *hdev);
 int hci_register_suspend_notifier(struct hci_dev *hdev);
 int hci_unregister_suspend_notifier(struct hci_dev *hdev);
+void hci_pause_cmd_timers(struct hci_dev *hdev);
+void hci_resume_cmd_timers(struct hci_dev *hdev, bool retained);
 int hci_suspend_dev(struct hci_dev *hdev);
 int hci_resume_dev(struct hci_dev *hdev);
 int __hci_reset_dev(struct hci_dev *hdev, u8 hw_err_code);

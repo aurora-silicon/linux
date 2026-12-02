@@ -23,6 +23,7 @@
 #include <linux/soc/apple/radio-sleep.h>
 #include <linux/printk.h>
 #include <linux/property.h>
+#include <linux/rcupdate.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 
@@ -609,15 +610,25 @@ struct bcm4377_data {
 	const char *board_type;
 
 	bool needs_reset;
-	/* Fresh from a power loss: in reset already, the next reset skips the FLR */
-	bool power_lost;
-	/* Set while bcm4377_pci_reset() resets the function itself. */
+	/* The ROM was verified in system resume. Consumed on the next open. */
+	bool rom_ready;
+	/* HCI may still be up while cold resume rebuilds the transport. */
+	bool tx_blocked;
+	/* req_lock serializes open/close with PM. RCU drains HCI senders. */
+	bool transport_suspended;
+	bool close_pending;
+	/* A failed system resume blocks interrupt MMIO until rebind. */
+	bool irq_blocked;
+	/* Set while this driver initiates the PCI function reset. */
 	bool own_reset;
+	/* Set with the HCI request lock held during synchronous PM recovery. */
+	bool reset_with_pci_lock;
 	bool cal_needed;
 	bool cal_loaded;
 	bool setup_retry_used;
 	bool setup_retry_pending;
 	bool setup_retry_blocked;
+	bool setup_retry_after_thaw;
 	struct delayed_work setup_retry_work;
 	spinlock_t resume_lock;
 	u64 resume_epoch;
@@ -635,12 +646,14 @@ struct bcm4377_data {
 	wait_queue_head_t event;
 	atomic_t irq_count;
 
-	/* Set once a recovery reprobe has been queued for this binding. */
-	unsigned long reset_pending;
+	struct bcm4377_reset_work *rebind_work;
+	unsigned long reboot_reported;
 
 	/* System sleep: firmware quiesced, or kept running to wake us. */
 	bool quiesced;
 	bool wake_armed;
+	bool thawing;
+	bool powering_off;
 
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
@@ -1034,6 +1047,9 @@ static irqreturn_t bcm4377_irq(int irq, void *data)
 {
 	struct bcm4377_data *bcm4377 = data;
 	u32 bootstage, rti_status;
+
+	if (READ_ONCE(bcm4377->irq_blocked))
+		return IRQ_HANDLED;
 
 	atomic_inc(&bcm4377->irq_count);
 	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
@@ -1497,6 +1513,32 @@ static int bcm4377_init_cfg(struct bcm4377_data *bcm4377);
 static int bcm4377_boot(struct bcm4377_data *bcm4377);
 static int bcm4377_setup_rti(struct bcm4377_data *bcm4377);
 
+static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	struct pci_dev *bridge = pci_locked ? NULL : pci_upstream_bridge(pdev);
+	int ret;
+
+	/* PM and unbind drain HCI work while holding the device lock. */
+	if (bridge && !pci_dev_trylock(bridge))
+		return -EAGAIN;
+	if (!pci_locked && !pci_dev_trylock(pdev)) {
+		ret = -EAGAIN;
+		goto unlock_bridge;
+	}
+
+	WRITE_ONCE(bcm4377->own_reset, true);
+	ret = pci_reset_function_locked(pdev);
+	WRITE_ONCE(bcm4377->own_reset, false);
+	if (!pci_locked)
+		pci_dev_unlock(pdev);
+
+unlock_bridge:
+	if (bridge)
+		pci_dev_unlock(bridge);
+	return ret;
+}
+
 static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 {
 	int ret;
@@ -1520,14 +1562,9 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	if (bcm4377->hw->disable_aspm)
 		bcm4377_disable_aspm(bcm4377);
 
-	/*
-	 * A function that lost its power came back from PERST#, with its port's settle
-	 * time behind it: the FLR, and the wait for the chip after it, add nothing.
-	 */
-	if (!bcm4377->power_lost) {
-		WRITE_ONCE(bcm4377->own_reset, true);
-		ret = pci_reset_function(bcm4377->pdev);
-		WRITE_ONCE(bcm4377->own_reset, false);
+	/* System resume may already have established the boot ROM state. */
+	if (!bcm4377->rom_ready) {
+		ret = bcm4377_reset_function(bcm4377, bcm4377->reset_with_pci_lock);
 		if (ret) {
 			dev_err(&bcm4377->pdev->dev,
 				"function level reset failed: %d\n", ret);
@@ -1536,7 +1573,7 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 
 		msleep(100);
 	}
-	bcm4377->power_lost = false;
+	bcm4377->rom_ready = false;
 
 	pci_set_master(bcm4377->pdev);
 
@@ -1668,12 +1705,12 @@ static bool bcm4377_setup_retry_allowed(struct bcm4377_data *bcm4377)
 	       !hci_dev_test_flag(hdev, HCI_USER_CHANNEL);
 }
 
-static void bcm4377_queue_setup_retry(struct bcm4377_data *bcm4377)
+static void bcm4377_queue_setup_retry(struct bcm4377_data *bcm4377, unsigned long delay)
 {
 	if (READ_ONCE(bcm4377->setup_retry_pending) &&
 	    !READ_ONCE(bcm4377->setup_retry_blocked) &&
 	    bcm4377_setup_retry_allowed(bcm4377))
-		mod_delayed_work(system_freezable_wq, &bcm4377->setup_retry_work, 0);
+		mod_delayed_work(system_freezable_wq, &bcm4377->setup_retry_work, delay);
 }
 
 static void bcm4377_setup_retry_work(struct work_struct *work)
@@ -1793,13 +1830,20 @@ static void bcm4377_resume_recovery_work(struct work_struct *work)
 static void bcm4377_hci_reset(struct hci_dev *hdev);
 static void bcm4377_power_lost_work(struct work_struct *work);
 
+static bool bcm4377_timeout_blocked(struct bcm4377_data *bcm4377)
+{
+	/* Queued HCI commands can arm a fresh timer during image I/O. */
+	return READ_ONCE(bcm4377->thawing) || pm_hibernation_image_pending();
+}
+
 static void bcm4377_hci_timeout(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	unsigned long flags;
 	bool rebind = false;
 
-	if (!bcm4377_resume_recovery_supported(bcm4377))
+	if (bcm4377_timeout_blocked(bcm4377) ||
+	    !bcm4377_resume_recovery_supported(bcm4377))
 		return;
 
 	spin_lock_irqsave(&bcm4377->resume_lock, flags);
@@ -1840,17 +1884,43 @@ static void bcm4377_resume_recovery_stop(struct bcm4377_data *bcm4377)
 	flush_work(&bcm4377->hdev->cmd_sync_work);
 }
 
+static void bcm4377_resume_recovery_start(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	if (!bcm4377_resume_recovery_supported(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->resume_lock, flags);
+	bcm4377->resume_blocked = false;
+	bcm4377->resume_armed = bcm4377->resume_powered &&
+		bcm4377_resume_recovery_allowed(bcm4377->hdev);
+	bcm4377->resume_guarded = bcm4377->resume_armed;
+	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
+}
+
 static int bcm4377_hci_open(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	int ret;
 
+	if (bcm4377->transport_suspended)
+		return -EBUSY;
+
 	if (bcm4377->needs_reset) {
 		dev_info(&bcm4377->pdev->dev,
 			 "device marked for reset, reinitializing hardware before open\n");
 		ret = bcm4377_pci_reset(bcm4377);
-		if (ret)
+		if (ret) {
+			/* PM can hold the PCI lock while draining power_on. */
+			if (ret == -EAGAIN && bcm4377->setup_retry_used &&
+			    bcm4377_setup_retry_allowed(bcm4377)) {
+				WRITE_ONCE(bcm4377->setup_retry_pending, true);
+				/* Prepare can unwind without a freeze or thaw callback. */
+				bcm4377_queue_setup_retry(bcm4377, HZ);
+			}
 			return ret;
+		}
 		bcm4377->cal_needed = true;
 		bcm4377->cal_loaded = false;
 	}
@@ -1872,15 +1942,19 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 			bcm4377->needs_reset = true;
 	}
 
+	if (!ret) {
+		/* A new HCI session starts with fresh command credits. */
+		hci_resume_cmd_timers(hdev, false);
+		/* Publish the initialized rings to bcm4377_hci_send_frame(). */
+		smp_store_release(&bcm4377->tx_blocked, false);
+	}
 	return ret;
 }
 
-static int bcm4377_hci_close(struct hci_dev *hdev)
+static void bcm4377_hci_close_rings(struct bcm4377_data *bcm4377)
 {
-	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	bool reset_requested = bcm4377->needs_reset;
 
-	bcm4377_resume_recovery_invalidate(bcm4377);
 	dev_dbg(&bcm4377->pdev->dev, "destroying rings in hci_close\n");
 
 	if (!bcm4377->needs_reset) {
@@ -1934,7 +2008,18 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		bcm4377->hci_acl_event_ring.enabled = false;
 		bcm4377->hci_acl_ack_ring.enabled = false;
 	}
-	bcm4377_queue_setup_retry(bcm4377);
+}
+
+static int bcm4377_hci_close(struct hci_dev *hdev)
+{
+	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+
+	bcm4377_resume_recovery_invalidate(bcm4377);
+	if (bcm4377->transport_suspended)
+		bcm4377->close_pending = true;
+	else
+		bcm4377_hci_close_rings(bcm4377);
+	bcm4377_queue_setup_retry(bcm4377, 0);
 
 	return 0;
 }
@@ -2127,6 +2212,15 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	struct bcm4377_transfer_ring *ring;
 	int ret;
 
+	ret = -EBUSY;
+	rcu_read_lock();
+	/* Suspend drains admitted sends. Resume publishes the retained rings. */
+	if (smp_load_acquire(&bcm4377->transport_suspended))
+		goto unlock;
+	/* A cold open publishes the new rings after booting the firmware. */
+	if (smp_load_acquire(&bcm4377->tx_blocked))
+		goto unlock;
+
 	switch (hci_skb_pkt_type(skb)) {
 	case HCI_COMMAND_PKT:
 		hdev->stat.cmd_tx++;
@@ -2144,17 +2238,20 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 		break;
 
 	default:
-		return -EILSEQ;
+		ret = -EILSEQ;
+		goto unlock;
 	}
 
 	ret = bcm4377_enqueue(bcm4377, ring, skb->data, skb->len, false);
 	if (ret < 0) {
 		hdev->stat.err_tx++;
-		return ret;
+		goto unlock;
 	}
 
 	hdev->stat.byte_tx += skb->len;
 	kfree_skb(skb);
+unlock:
+	rcu_read_unlock();
 	return ret;
 }
 
@@ -2902,6 +2999,13 @@ struct bcm4377_reset_work {
 	struct pci_dev *pdev;
 };
 
+static void bcm4377_free_rebind_work(void *data)
+{
+	struct bcm4377_data *bcm4377 = data;
+
+	kfree(xchg(&bcm4377->rebind_work, NULL));
+}
+
 static void bcm4377_reset_work(struct work_struct *work)
 {
 	struct bcm4377_reset_work *rw =
@@ -2937,32 +3041,32 @@ static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
 	struct hci_dev *hdev = bcm4377->hdev;
 	struct bcm4377_reset_work *rw;
 
-	if (test_and_set_bit(0, &bcm4377->reset_pending))
-		return;
 	/*
 	 * The shared high-window radio has no qualified DMA-stop boundary.
 	 * Rebinding could fault its retained domain and quarantine Wi-Fi too.
 	 */
 	if (bcm4377->dma_window_base) {
-		bt_dev_err(hdev, "controller recovery requires a platform reboot");
+		if (!test_and_set_bit(0, &bcm4377->reboot_reported))
+			bt_dev_err(hdev, "controller recovery requires a platform reboot");
 		return;
 	}
 
-	rw = kzalloc_obj(*rw);
-	if (!rw) {
-		clear_bit(0, &bcm4377->reset_pending);
+	/* Transfer ownership to the worker once per binding. */
+	rw = xchg(&bcm4377->rebind_work, NULL);
+	if (!rw)
 		return;
-	}
 
 	bt_dev_err(hdev, "%s, rebinding the driver", why);
 	rw->pdev = pci_dev_get(bcm4377->pdev);
-	INIT_WORK(&rw->work, bcm4377_reset_work);
 	queue_work(bcm4377_reset_wq, &rw->work);
 }
 
 static void bcm4377_hci_reset(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+
+	if (bcm4377_timeout_blocked(bcm4377))
+		return;
 
 	/* A timeout while still setting up would only loop probe failures. */
 	if (hci_dev_test_flag(hdev, HCI_SETUP))
@@ -3086,6 +3190,7 @@ static int bcm4377_setup_dma(struct bcm4377_data *bcm4377)
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct bcm4377_data *bcm4377;
+	struct bcm4377_reset_work *rw;
 	struct hci_dev *hdev;
 	int ret, irq;
 
@@ -3102,6 +3207,17 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = bcm4377_setup_dma(bcm4377);
 	if (ret)
 		return ret;
+	if (!bcm4377->dma_window_base) {
+		rw = kzalloc_obj(*rw);
+		if (!rw)
+			return -ENOMEM;
+		INIT_WORK(&rw->work, bcm4377_reset_work);
+		bcm4377->rebind_work = rw;
+		ret = devm_add_action_or_reset(&pdev->dev, bcm4377_free_rebind_work,
+					       bcm4377);
+		if (ret)
+			return ret;
+	}
 	init_waitqueue_head(&bcm4377->event);
 	atomic_set(&bcm4377->irq_count, 0);
 	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_setup_retry_work);
@@ -3237,6 +3353,9 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "RTI handshake failed\n");
 
+	/* PCI resume boots the firmware before HCI can restart discovery. */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+
 	/* Returns the new index on success: hci1 when an earlier hci0 is still held. */
 	ret = hci_register_dev(hdev);
 	if (ret < 0)
@@ -3251,10 +3370,10 @@ static void bcm4377_sleep_finish(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-	bcm4377_queue_setup_retry(bcm4377);
+	bcm4377_queue_setup_retry(bcm4377, 0);
 }
 
-static int bcm4377_resume(struct device *dev);
+static int bcm4377_thaw(struct device *dev);
 
 /*
  * After a sleep that took the function's power. The transport is marked for a reset, so
@@ -3262,25 +3381,52 @@ static int bcm4377_resume(struct device *dev);
  * and sends the calibration again. Only then does the HCI core resume, with commands the
  * controller can answer. A controller that was off boots on its next open.
  */
+static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_locked)
+{
+	struct hci_dev *hdev = bcm4377->hdev;
+	int reset_ret = 0, ret;
+
+	hci_req_sync_lock(hdev);
+	bcm4377->reset_with_pci_lock = pci_locked;
+	/* A close and open may already have booted the firmware. */
+	if (bcm4377->needs_reset && test_bit(HCI_UP, &hdev->flags))
+		reset_ret = hci_reset_dev_sync(hdev);
+	bcm4377->reset_with_pci_lock = false;
+	hci_req_sync_unlock(hdev);
+	if (reset_ret)
+		bt_dev_err(hdev, "firmware not back after the sleep: %d", reset_ret);
+	else if (hdev_is_powered(hdev))
+		bt_dev_info(hdev, "firmware booted again after the sleep");
+	ret = hci_resume_dev(hdev);
+	if (ret)
+		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+	else if (!reset_ret)
+		bcm4377_queue_setup_retry(bcm4377, 0);
+	return reset_ret ?: ret;
+}
+
 static void bcm4377_power_lost_work(struct work_struct *work)
 {
 	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
 						 power_lost_work);
-	struct hci_dev *hdev = bcm4377->hdev;
-	int ret = 0;
 
-	hci_req_sync_lock(hdev);
-	if (test_bit(HCI_UP, &hdev->flags))
-		ret = hci_reset_dev_sync(hdev);
-	hci_req_sync_unlock(hdev);
-	if (ret) {
-		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
-		return;
-	}
-	bt_dev_info(hdev, "firmware booted again after the sleep");
-	ret = hci_resume_dev(hdev);
-	if (ret)
-		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+	bcm4377_recover_power_lost(bcm4377, false);
+	/* A timeout that woke the last resume waiter may still be running. */
+	flush_work(&bcm4377->hdev->cmd_timer.work);
+	/* Even a failed recovery can be followed by a later successful open. */
+	bcm4377_resume_recovery_start(bcm4377);
+}
+
+static int bcm4377_finish_power_lost_locked(struct bcm4377_data *bcm4377)
+{
+	int ret;
+
+	device_lock_assert(&bcm4377->pdev->dev);
+	ret = bcm4377_recover_power_lost(bcm4377, true);
+	/* Join a running timeout without expiring a newly submitted command. */
+	flush_work(&bcm4377->hdev->cmd_timer.work);
+	bcm4377_resume_recovery_start(bcm4377);
+	return ret;
 }
 
 static int bcm4377_suspend(struct device *dev)
@@ -3295,8 +3441,17 @@ static int bcm4377_suspend(struct device *dev)
 	if (apple_radio_sleep_owned(dev) && device_may_wakeup(dev))
 		return -EBUSY;
 
-	/* A firmware boot after the last sleep finishes before this one. */
-	flush_work(&bcm4377->power_lost_work);
+	/*
+	 * A second sleep can arrive before the freezable firmware worker
+	 * runs. Take over pending recovery with the PCI device lock held.
+	 */
+	if (cancel_work_sync(&bcm4377->power_lost_work)) {
+		WRITE_ONCE(bcm4377->thawing, true);
+		ret = bcm4377_finish_power_lost_locked(bcm4377);
+		WRITE_ONCE(bcm4377->thawing, false);
+		if (ret)
+			return ret;
+	}
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
@@ -3307,12 +3462,23 @@ static int bcm4377_suspend(struct device *dev)
 	ret = hci_suspend_dev(bcm4377->hdev);
 	if (ret) {
 		bcm4377->resume_powered = false;
+		flush_work(&bcm4377->hdev->cmd_timer.work);
+		bcm4377_resume_recovery_start(bcm4377);
 		if (!apple_radio_sleep_owned(dev)) {
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-			bcm4377_queue_setup_retry(bcm4377);
+			bcm4377_queue_setup_retry(bcm4377, 0);
 		}
 		return ret;
 	}
+
+	/* Finish open/close and stop new submissions before PCI can lose power. */
+	hci_req_sync_lock(bcm4377->hdev);
+	WRITE_ONCE(bcm4377->transport_suspended, true);
+	hci_req_sync_unlock(bcm4377->hdev);
+	synchronize_rcu();
+	/* An admitted cmd_work can still be arming its timeout after send. */
+	flush_work(&bcm4377->hdev->cmd_work);
+	hci_pause_cmd_timers(bcm4377->hdev);
 
 	if (device_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);
@@ -3322,7 +3488,7 @@ static int bcm4377_suspend(struct device *dev)
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
 			/* The PM core will not resume a device that failed suspend. */
 			bcm4377->resume_powered = false;
-			resume_ret = bcm4377_resume(dev);
+			resume_ret = bcm4377_thaw(dev);
 			if (resume_ret)
 				dev_err(dev, "Failed to undo Bluetooth suspend: %d\n",
 					resume_ret);
@@ -3348,15 +3514,104 @@ static int bcm4377_suspend(struct device *dev)
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
-		bcm4377_resume(dev);
+		bcm4377_thaw(dev);
 	return ret;
 }
 
-static int bcm4377_resume(struct device *dev)
+static int bcm4377_poweroff(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
+
+	ret = bcm4377_suspend(dev);
+	/* The image was saved during .freeze, before setting this flag. */
+	bcm4377->powering_off = !ret;
+	return ret;
+}
+
+static int bcm4377_read_rom_ready(struct bcm4377_data *bcm4377,
+				  const char *phase, bool *ready)
+{
+	void __iomem *regs = bcm4377->bar2 + bcm4377->hw->bar2_offset;
+	u32 stage, rti;
+	u16 command;
+	int ret;
+
+	ret = pci_read_config_word(bcm4377->pdev, PCI_COMMAND, &command);
+	if (ret)
+		return pcibios_err_to_errno(ret);
+	if (command == U16_MAX || !(command & PCI_COMMAND_MEMORY))
+		return -EIO;
+
+	ret = bcm4377_init_cfg(bcm4377);
+	if (ret)
+		return pcibios_err_to_errno(ret);
+
+	stage = ioread32(regs + BCM4377_BAR2_BOOTSTAGE);
+	rti = ioread32(regs + BCM4377_BAR2_RTI_STATUS);
+	if (stage == U32_MAX || rti == U32_MAX)
+		return -EIO;
+
+	*ready = !stage && !rti;
+	dev_info(&bcm4377->pdev->dev, "post-sleep %s: bootstage %u, RTI %u\n",
+		 phase, stage, rti);
+	return 0;
+}
+
+/* Called with the PCI device lock held and HCI suspended. */
+static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	bool ready;
+	int irq, ret;
+
+	device_lock_assert(&pdev->dev);
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+	irq = pci_irq_vector(pdev, 0);
+	if (irq < 0)
+		return irq;
+	disable_irq(irq);
+	ret = bcm4377_read_rom_ready(bcm4377, "before reset", &ready);
+	if (ret || ready)
+		goto out;
+
+	if (bcm4377->hw->disable_aspm)
+		bcm4377_disable_aspm(bcm4377);
+	ret = bcm4377_reset_function(bcm4377, true);
+	if (ret)
+		goto out;
+
+	/* The same post-reset BAR settling time as probe. */
+	msleep(100);
+	ret = bcm4377_read_rom_ready(bcm4377, "after reset", &ready);
+	if (!ret && !ready)
+		ret = -EIO;
+out:
+	if (!ret)
+		WRITE_ONCE(bcm4377->irq_blocked, false);
+	enable_irq(irq);
+	return ret;
+}
+
+/* Called under req_lock once control-ring access or a cold open is safe. */
+static void bcm4377_resume_transport(struct bcm4377_data *bcm4377)
+{
+	if (bcm4377->close_pending) {
+		bcm4377_hci_close_rings(bcm4377);
+		bcm4377->close_pending = false;
+		WRITE_ONCE(bcm4377->tx_blocked, true);
+	} else if (!bcm4377->needs_reset) {
+		/* A cold transport waits for the next successful open. */
+		hci_resume_cmd_timers(bcm4377->hdev, true);
+	}
+	/* Publish the ring state before senders can observe a live transport. */
+	smp_store_release(&bcm4377->transport_suspended, false);
+}
+
+static int bcm4377_resume_common(struct device *dev, bool thaw, bool cold)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
-	unsigned long flags;
 	int ret;
 
 	ret = apple_radio_sleep_endpoint_resume(dev);
@@ -3369,20 +3624,36 @@ static int bcm4377_resume(struct device *dev)
 	}
 
 	/*
-	 * A real sleep took the function's power: the firmware is gone, and every resume command
-	 * would only time out (two times 2 s inside the system resume). Restore the private BAR0
-	 * windows and mark needs_reset so that neither the close before the firmware boots again
-	 * nor a stray frame can write BAR0 through unconfigured reset windows. Skip the resume
-	 * commands here: bcm4377_power_lost_work() boots the firmware and then resumes the HCI
-	 * core, outside the system resume.
+	 * A cold link can come back with either the boot ROM or the previous
+	 * firmware live. Establish the boot ROM before replacing any rings.
 	 */
-	if (pm_resume_via_firmware() && !bcm4377->dma_window_base) {
+	if (cold && !bcm4377->dma_window_base) {
+		hci_req_sync_lock(bcm4377->hdev);
+		WRITE_ONCE(bcm4377->tx_blocked, true);
 		bcm4377->quiesced = false;
 		bcm4377->resume_powered = false;
 		bcm4377->needs_reset = true;
-		bcm4377->power_lost = true;
-		bcm4377_init_cfg(bcm4377);
-		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+		bcm4377->rom_ready = false;
+		ret = bcm4377_prepare_sleep_boot(bcm4377);
+		bcm4377->rom_ready = !ret;
+		if (!ret)
+			bcm4377_resume_transport(bcm4377);
+		hci_req_sync_unlock(bcm4377->hdev);
+		if (ret) {
+			dev_err(dev, "cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
+			bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");
+			return ret;
+		}
+		if (!apple_radio_sleep_owned(dev))
+			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+		if (bcm4377->powering_off) {
+			/* A poweroff retry can arrive with workqueues still frozen. */
+			ret = bcm4377_finish_power_lost_locked(bcm4377);
+			if (ret)
+				bcm4377_queue_rebind(bcm4377, "poweroff rollback recovery failed");
+			return ret;
+		}
+		/* System resume and image restore can wait until workqueues thaw. */
 		queue_work(system_freezable_wq, &bcm4377->power_lost_work);
 		return 0;
 	}
@@ -3394,33 +3665,90 @@ static int bcm4377_resume(struct device *dev)
 		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		bcm4377->quiesced = false;
 	}
-	if (bcm4377_resume_recovery_supported(bcm4377)) {
-		spin_lock_irqsave(&bcm4377->resume_lock, flags);
-		bcm4377->resume_blocked = false;
-		bcm4377->resume_armed = bcm4377->resume_powered &&
-			bcm4377_resume_recovery_allowed(bcm4377->hdev);
-		bcm4377->resume_guarded = bcm4377->resume_armed;
-		spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
-	}
-	bcm4377->resume_powered = false;
+	hci_req_sync_lock(bcm4377->hdev);
+	bcm4377_resume_transport(bcm4377);
+	hci_req_sync_unlock(bcm4377->hdev);
+	if (!thaw)
+		bcm4377_resume_recovery_start(bcm4377);
 
 	ret = hci_resume_dev(bcm4377->hdev);
+	if (thaw) {
+		/* Resume can release a new sender before this callback returns. */
+		flush_work(&bcm4377->hdev->cmd_timer.work);
+		bcm4377_resume_recovery_start(bcm4377);
+	}
+	bcm4377->resume_powered = false;
 	apple_radio_sleep_endpoint_resumed(dev, ret);
 	if (!apple_radio_sleep_owned(dev)) {
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-		if (!ret)
-			bcm4377_queue_setup_retry(bcm4377);
+		if (thaw)
+			bcm4377->setup_retry_after_thaw = !ret;
+		else if (!ret)
+			bcm4377_queue_setup_retry(bcm4377, 0);
 	}
 	return ret;
 }
 
-static int bcm4377_resume_noirq(struct device *dev)
+static int bcm4377_resume(struct device *dev)
+{
+	return bcm4377_resume_common(dev, false, pm_resume_via_firmware());
+}
+
+static int bcm4377_restore(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
+
+	if (!bcm4377->powering_off) {
+		if (pm_hibernation_image_restored())
+			return bcm4377_resume_common(dev, false, true);
+		return bcm4377_thaw(dev);
+	}
+
+	WRITE_ONCE(bcm4377->thawing, true);
+	ret = bcm4377_resume_common(dev, true, true);
+	WRITE_ONCE(bcm4377->thawing, false);
+	bcm4377->powering_off = false;
+	return ret;
+}
+
+static int bcm4377_thaw(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	int ret;
+
+	WRITE_ONCE(bcm4377->thawing, true);
+	/* The platform may set the resume flag while taking the snapshot. */
+	ret = bcm4377_resume_common(dev, true, false);
+	WRITE_ONCE(bcm4377->thawing, false);
+	return ret;
+}
+
+static void bcm4377_complete(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	if (bcm4377->setup_retry_after_thaw) {
+		bcm4377->setup_retry_after_thaw = false;
+		/* Poweroff can cancel this retry while workqueues are frozen. */
+		bcm4377_queue_setup_retry(bcm4377, 0);
+	}
+}
+
+static int bcm4377_resume_noirq_common(struct device *dev, bool cold)
 {
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 	u32 before, after;
 	int ret;
 
-	if (!apple_radio_sleep_owned(dev) || !pm_resume_via_firmware())
+	if (!cold)
+		return 0;
+
+	/* Keep the interrupt handler off the ROM until normal resume. */
+	if (!bcm4377->dma_window_base)
+		WRITE_ONCE(bcm4377->irq_blocked, true);
+
+	if (!apple_radio_sleep_owned(dev))
 		return 0;
 
 	/*
@@ -3441,9 +3769,29 @@ static int bcm4377_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static int bcm4377_resume_noirq(struct device *dev)
+{
+	return bcm4377_resume_noirq_common(dev, pm_resume_via_firmware());
+}
+
+static int bcm4377_restore_noirq(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	return bcm4377_resume_noirq_common(dev, bcm4377->powering_off ||
+					   pm_hibernation_image_restored());
+}
+
 static const struct dev_pm_ops bcm4377_ops = {
-	SYSTEM_SLEEP_PM_OPS(bcm4377_suspend, bcm4377_resume)
-	.resume_noirq = bcm4377_resume_noirq,
+	.complete = pm_sleep_ptr(bcm4377_complete),
+	.suspend = pm_sleep_ptr(bcm4377_suspend),
+	.resume = pm_sleep_ptr(bcm4377_resume),
+	.freeze = pm_sleep_ptr(bcm4377_suspend),
+	.thaw = pm_sleep_ptr(bcm4377_thaw),
+	.poweroff = pm_sleep_ptr(bcm4377_poweroff),
+	.restore = pm_sleep_ptr(bcm4377_restore),
+	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(bcm4377_restore_noirq),
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
@@ -3553,7 +3901,7 @@ static struct pci_driver bcm4377_pci_driver = {
 	.id_table = bcm4377_devid_table,
 	.probe = bcm4377_probe,
 	.err_handler = &bcm4377_err_handler,
-	.driver.pm = &bcm4377_ops,
+	.driver.pm = pm_sleep_ptr(&bcm4377_ops),
 };
 
 static int __init bcm4377_init(void)
@@ -3567,7 +3915,6 @@ static int __init bcm4377_init(void)
 	ret = pci_register_driver(&bcm4377_pci_driver);
 	if (ret)
 		destroy_workqueue(bcm4377_reset_wq);
-
 	return ret;
 }
 module_init(bcm4377_init);

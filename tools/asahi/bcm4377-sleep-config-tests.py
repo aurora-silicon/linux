@@ -10,7 +10,12 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 source = (root / "drivers/bluetooth/hci_bcm4377.c").read_text()
 functions = []
-for name in ("bcm4377_init_cfg", "bcm4377_resume_noirq"):
+for name in (
+    "bcm4377_init_cfg",
+    "bcm4377_resume_noirq_common",
+    "bcm4377_resume_noirq",
+    "bcm4377_restore_noirq",
+):
     match = re.search(
         r"^static int " + name + r"\([^;]+?\{.*?\n\}", source, re.M | re.S
     )

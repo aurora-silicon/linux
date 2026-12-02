@@ -1415,7 +1415,8 @@ static int set_powered(struct sock *sk, struct hci_dev *hdev, void *data,
 		}
 	}
 
-	if (pending_find(MGMT_OP_SET_POWERED, hdev)) {
+	if (hci_dev_test_flag(hdev, HCI_POWER_RESET) ||
+	    pending_find(MGMT_OP_SET_POWERED, hdev)) {
 		err = mgmt_cmd_status(sk, hdev->id, MGMT_OP_SET_POWERED,
 				      MGMT_STATUS_BUSY);
 		goto failed;
@@ -1872,6 +1873,36 @@ unlock:
 	return err;
 }
 
+static int set_link_security_sync(struct hci_dev *hdev, void *data)
+{
+	struct mgmt_pending_cmd *cmd = data;
+	struct mgmt_mode cp;
+	int err;
+
+	mutex_lock(&hdev->mgmt_pending_lock);
+	if (!__mgmt_pending_listed(hdev, cmd)) {
+		mutex_unlock(&hdev->mgmt_pending_lock);
+		return -ECANCELED;
+	}
+	memcpy(&cp, cmd->param, sizeof(cp));
+	mutex_unlock(&hdev->mgmt_pending_lock);
+
+	err = __hci_cmd_sync_result(hdev, HCI_OP_WRITE_AUTH_ENABLE,
+				    sizeof(cp.val), &cp.val, HCI_CMD_TIMEOUT);
+
+	hci_dev_lock(hdev);
+	if (mgmt_pending_valid(hdev, cmd)) {
+		if (err)
+			mgmt_cmd_status(cmd->sk, hdev->id, cmd->opcode, mgmt_status(err));
+		else
+			send_settings_rsp(cmd->sk, cmd->opcode, hdev);
+		mgmt_pending_free(cmd);
+	}
+	hci_dev_unlock(hdev);
+
+	return err;
+}
+
 static int set_link_security(struct sock *sk, struct hci_dev *hdev, void *data,
 			     u16 len)
 {
@@ -1930,11 +1961,9 @@ static int set_link_security(struct sock *sk, struct hci_dev *hdev, void *data,
 		goto failed;
 	}
 
-	err = hci_send_cmd(hdev, HCI_OP_WRITE_AUTH_ENABLE, sizeof(val), &val);
-	if (err < 0) {
+	err = hci_cmd_sync_queue(hdev, set_link_security_sync, cmd, NULL);
+	if (err < 0)
 		mgmt_pending_remove(cmd);
-		goto failed;
-	}
 
 failed:
 	hci_dev_unlock(hdev);
@@ -6085,6 +6114,22 @@ static int start_discovery_sync(struct hci_dev *hdev, void *data)
 	return hci_start_discovery_sync(hdev);
 }
 
+static int queue_start_discovery(struct hci_dev *hdev, struct mgmt_pending_cmd *cmd)
+{
+	int err;
+
+	/* Completion may run before hci_cmd_sync_queue() returns. */
+	hci_discovery_set_state(hdev, DISCOVERY_STARTING);
+	err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,
+				 start_discovery_complete);
+	if (err < 0) {
+		mgmt_pending_remove(cmd);
+		hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
+	}
+
+	return err;
+}
+
 static int start_discovery_internal(struct sock *sk, struct hci_dev *hdev,
 				    u16 op, void *data, u16 len)
 {
@@ -6142,14 +6187,7 @@ static int start_discovery_internal(struct sock *sk, struct hci_dev *hdev,
 		goto failed;
 	}
 
-	err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,
-				 start_discovery_complete);
-	if (err < 0) {
-		mgmt_pending_remove(cmd);
-		goto failed;
-	}
-
-	hci_discovery_set_state(hdev, DISCOVERY_STARTING);
+	err = queue_start_discovery(hdev, cmd);
 
 failed:
 	hci_dev_unlock(hdev);
@@ -6273,14 +6311,7 @@ static int start_service_discovery(struct sock *sk, struct hci_dev *hdev,
 	hdev->discovery.uuid_count = uuid_count;
 	spin_unlock(&hdev->discovery.lock);
 
-	err = hci_cmd_sync_queue(hdev, start_discovery_sync, cmd,
-				 start_discovery_complete);
-	if (err < 0) {
-		mgmt_pending_remove(cmd);
-		goto failed;
-	}
-
-	hci_discovery_set_state(hdev, DISCOVERY_STARTING);
+	err = queue_start_discovery(hdev, cmd);
 
 failed:
 	hci_dev_unlock(hdev);
@@ -10341,33 +10372,6 @@ void mgmt_auth_failed(struct hci_conn *conn, u8 hci_status)
 	}
 }
 
-void mgmt_auth_enable_complete(struct hci_dev *hdev, u8 status)
-{
-	struct cmd_lookup match = { NULL, hdev };
-	bool changed;
-
-	if (status) {
-		u8 mgmt_err = mgmt_status(status);
-		mgmt_pending_foreach(MGMT_OP_SET_LINK_SECURITY, hdev, true,
-				     cmd_status_rsp, &mgmt_err);
-		return;
-	}
-
-	if (test_bit(HCI_AUTH, &hdev->flags))
-		changed = !hci_dev_test_and_set_flag(hdev, HCI_LINK_SECURITY);
-	else
-		changed = hci_dev_test_and_clear_flag(hdev, HCI_LINK_SECURITY);
-
-	mgmt_pending_foreach(MGMT_OP_SET_LINK_SECURITY, hdev, true,
-			     settings_rsp, &match);
-
-	if (changed)
-		new_settings(hdev, match.sk);
-
-	if (match.sk)
-		sock_put(match.sk);
-}
-
 static void sk_lookup(struct mgmt_pending_cmd *cmd, void *data)
 {
 	struct cmd_lookup *match = data;
@@ -10376,6 +10380,30 @@ static void sk_lookup(struct mgmt_pending_cmd *cmd, void *data)
 		match->sk = cmd->sk;
 		sock_hold(match->sk);
 	}
+}
+
+void mgmt_auth_enable_complete(struct hci_dev *hdev, u8 status)
+{
+	struct cmd_lookup match = { NULL, hdev };
+	bool changed;
+
+	if (status)
+		return;
+
+	if (test_bit(HCI_AUTH, &hdev->flags))
+		changed = !hci_dev_test_and_set_flag(hdev, HCI_LINK_SECURITY);
+	else
+		changed = hci_dev_test_and_clear_flag(hdev, HCI_LINK_SECURITY);
+
+	if (!changed)
+		return;
+
+	mgmt_pending_foreach(MGMT_OP_SET_LINK_SECURITY, hdev, false, sk_lookup,
+			     &match);
+	new_settings(hdev, match.sk);
+
+	if (match.sk)
+		sock_put(match.sk);
 }
 
 void mgmt_set_class_of_dev_complete(struct hci_dev *hdev, u8 *dev_class,

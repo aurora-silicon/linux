@@ -155,12 +155,11 @@ static void hci_request_init(struct hci_request *req, struct hci_dev *hdev)
 }
 
 /* This function requires the caller holds hdev->req_lock. */
-struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
-				  const void *param, u8 event, u32 timeout,
-				  struct sock *sk)
+static int hci_cmd_sync_wait(struct hci_dev *hdev, u16 opcode, u32 plen,
+			     const void *param, u8 event, u32 timeout,
+			     struct sock *sk, struct sk_buff **rsp)
 {
 	struct hci_request req;
-	struct sk_buff *skb;
 	int err = 0;
 
 	bt_dev_dbg(hdev, "Opcode 0x%4.4x", opcode);
@@ -173,18 +172,18 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 
 	err = hci_req_sync_run(&req);
 	if (err < 0)
-		return ERR_PTR(err);
+		return err;
 
 	err = wait_event_interruptible_timeout(hdev->req_wait_q,
 					       READ_ONCE(hdev->req_status) != HCI_REQ_PEND,
 					       timeout);
 
 	if (err == -ERESTARTSYS)
-		return ERR_PTR(-EINTR);
+		return -EINTR;
 
 	switch (READ_ONCE(hdev->req_status)) {
 	case HCI_REQ_DONE:
-		err = -bt_to_errno(hdev->req_result);
+		err = hdev->req_result;
 		break;
 
 	case HCI_REQ_CANCELED:
@@ -198,12 +197,37 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 
 	WRITE_ONCE(hdev->req_status, 0);
 	hdev->req_result = 0;
-	skb = hdev->req_rsp;
+	*rsp = hdev->req_rsp;
 	hdev->req_rsp = NULL;
 
 	bt_dev_dbg(hdev, "end: err %d", err);
 
-	if (err < 0) {
+	return err;
+}
+
+/* Return the controller status byte or the negative host error. */
+int __hci_cmd_sync_result(struct hci_dev *hdev, u16 opcode, u32 plen,
+			  const void *param, u32 timeout)
+{
+	struct sk_buff *skb = NULL;
+	int err;
+
+	err = hci_cmd_sync_wait(hdev, opcode, plen, param, 0, timeout, NULL, &skb);
+	kfree_skb(skb);
+	return err;
+}
+
+struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
+				  const void *param, u8 event, u32 timeout,
+				  struct sock *sk)
+{
+	struct sk_buff *skb = NULL;
+	int err;
+
+	err = hci_cmd_sync_wait(hdev, opcode, plen, param, event, timeout, sk, &skb);
+	if (err) {
+		if (err > 0)
+			err = -bt_to_errno(err);
 		kfree_skb(skb);
 		return ERR_PTR(err);
 	}
@@ -5550,7 +5574,7 @@ static int hci_dev_shutdown(struct hci_dev *hdev)
 	return err;
 }
 
-int hci_dev_close_sync(struct hci_dev *hdev)
+static int __hci_dev_close_sync(struct hci_dev *hdev)
 {
 	bool auto_off;
 	int err = 0;
@@ -5702,6 +5726,28 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 
 	hci_dev_put(hdev);
 	return err;
+}
+
+static void hci_clear_suspend_state(struct hci_dev *hdev)
+{
+	lockdep_assert_held(&hdev->req_lock);
+
+	hdev->suspended = false;
+	hdev->suspend_state = BT_RUNNING;
+	hdev->scanning_paused = false;
+	hdev->advertising_paused = false;
+	hdev->advertising_old_state = 0;
+	hdev->discovery_paused = false;
+}
+
+int hci_dev_close_sync(struct hci_dev *hdev)
+{
+	int ret;
+
+	ret = __hci_dev_close_sync(hdev);
+	/* Powering off ends this suspend and any paused activities. */
+	hci_clear_suspend_state(hdev);
+	return ret;
 }
 
 /* This function perform power on HCI command sequence as follows:
@@ -6073,15 +6119,33 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 	return 0;
 }
 
-/* Caller holds req_lock so a power change cannot interleave close and reopen. */
 int hci_reset_dev_sync(struct hci_dev *hdev)
 {
+	bool reopen;
 	int ret;
 
 	lockdep_assert_held(&hdev->req_lock);
-	ret = hci_dev_close_sync(hdev);
-	if (!ret)
+
+	/* Close completes pending power requests and clears HCI_AUTO_OFF.
+	 * Honor an accepted power-off and keep Set Powered from reporting
+	 * the temporary down state while the controller is reopening.
+	 */
+	hci_dev_lock(hdev);
+	hci_dev_set_flag(hdev, HCI_POWER_RESET);
+	reopen = hdev_is_powered(hdev) && !mgmt_powering_down(hdev);
+	hci_dev_unlock(hdev);
+
+	/* Preserve the paused activities for resume if the controller reopens. */
+	ret = __hci_dev_close_sync(hdev);
+	if (!ret && reopen)
 		ret = hci_dev_open_sync(hdev);
+	/* A later open of a closed controller starts with fresh HCI state. */
+	if (!test_bit(HCI_UP, &hdev->flags))
+		hci_clear_suspend_state(hdev);
+
+	hci_dev_lock(hdev);
+	hci_dev_clear_flag(hdev, HCI_POWER_RESET);
+	hci_dev_unlock(hdev);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(hci_reset_dev_sync);
@@ -6378,6 +6442,10 @@ int hci_start_discovery_sync(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "type %u", hdev->discovery.type);
 
+	/* A paused scan can return success without enabling the radio. */
+	if (hdev->suspended)
+		return -EBUSY;
+
 	switch (hdev->discovery.type) {
 	case DISCOV_TYPE_BREDR:
 		return hci_inquiry_sync(hdev, DISCOV_BREDR_INQUIRY_LEN, 0);
@@ -6435,12 +6503,10 @@ static void hci_suspend_monitor_sync(struct hci_dev *hdev)
 /* This function disables discovery and mark it as paused */
 static int hci_pause_discovery_sync(struct hci_dev *hdev)
 {
-	int old_state = hdev->discovery.state;
 	int err;
 
-	/* If discovery already stopped/stopping/paused there nothing to do */
-	if (old_state == DISCOVERY_STOPPED || old_state == DISCOVERY_STOPPING ||
-	    hdev->discovery_paused)
+	/* A queued start still belongs to its management request. */
+	if (!hci_discovery_active(hdev) || hdev->discovery_paused)
 		return 0;
 
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPING);
@@ -6682,6 +6748,7 @@ int hci_resume_sync(struct hci_dev *hdev)
 		return 0;
 
 	hdev->suspended = false;
+	hdev->suspend_state = BT_RUNNING;
 
 	/* Restore event mask */
 	hci_set_event_mask_sync(hdev);
