@@ -227,3 +227,12 @@
 
 
 #include "t8112-j473-peripherals.dtsi"
+#include "t8112-ane-fw27.dtsi"
+
+/*
+ * The 27.2 GPU firmware keeps running through suspend-to-idle. Gating the GFX
+ * domain under it leaves the domain unable to power on at the wake.
+ */
+&ps_gfx {
+	apple,sleep-retained;
+};
