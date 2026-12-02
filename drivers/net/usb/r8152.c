@@ -3257,7 +3257,13 @@ int r8152_submit_rx(struct r8152 *tp, struct rx_agg *agg, gfp_t mem_flags)
 			  (usb_complete_t)read_bulk_callback, agg);
 
 	ret = usb_submit_urb(agg->urb, mem_flags);
-	if (ret == -ENODEV) {
+	if (ret == -ENODEV || ret == -ESHUTDOWN) {
+		/*
+		 * The host controller is gone (its driver is being removed or
+		 * stopped under a bound interface): no resubmission can succeed,
+		 * and rescheduling NAPI for each failure spins until the
+		 * disconnect finally arrives.
+		 */
 		rtl_set_unplug(tp);
 		netif_device_detach(tp->netdev);
 	} else if (ret) {
