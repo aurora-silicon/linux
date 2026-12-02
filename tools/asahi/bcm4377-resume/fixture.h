@@ -16,7 +16,8 @@
 #define HCI_UP_INDEX 5
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
-#define dev_warn(...) ((void)0)
+static unsigned int warnings;
+#define dev_warn(...) ((void)warnings++)
 #define dev_info(...) ((void)0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
@@ -65,7 +66,7 @@ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
-	bool irq_blocked, own_reset, rom_ready;
+	bool irq_blocked, own_reset, rom_ready, reset_with_pci_lock;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
@@ -104,7 +105,21 @@ static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0;
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
-static int bcm4377_pci_reset(struct bcm4377_data *b) { reset_count++;if(active_callback_pause){pthread_barrier_wait(&active_started);pthread_barrier_wait(&active_release);}if(reset_error)return reset_error;b->needs_reset=false;return 0; }
+static int locked_resets;
+static int bcm4377_pci_reset(struct bcm4377_data *b)
+{
+	reset_count++;
+	/* Recovery from a PM callback must not take the PCI device lock again. */
+	locked_resets += b->reset_with_pci_lock;
+	if (active_callback_pause) {
+		pthread_barrier_wait(&active_started);
+		pthread_barrier_wait(&active_release);
+	}
+	if (reset_error)
+		return reset_error;
+	b->needs_reset = false;
+	return 0;
+}
 static int bcm4377_hci_open_rings(struct bcm4377_data *b) { open_count++;return rings_error; }
 static int mod_delayed_work(int wq,struct delayed_work *w,int delay) { w->work.queued=1;return 1; }
 static int queue_work(void *wq,struct work_struct *w) { w->queued=1;queued_count++;return 1; }
@@ -138,8 +153,37 @@ static struct queued request;
 static int hci_cmd_sync_queue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void (*destroy)(struct hci_dev*,void*,int)) {if(producer_pause){pthread_barrier_wait(&producer_captured);pthread_barrier_wait(&producer_release);}if(submit_error)return submit_error;assert(!request.fn);request=(struct queued){fn,destroy,data};h->cmd_sync_work.queued=1;return 0;}
 static int hci_cmd_sync_dequeue(struct hci_dev *h,int (*fn)(struct hci_dev*,void*),void *data,void *destroy) {if(request.fn==fn){request.destroy(h,request.data,-ECANCELED);request=(struct queued){};h->cmd_sync_work.queued=0;return 1;}return 0;}
 static void run_request(struct hci_dev *h) {if(!request.fn)return;struct queued r=request;request=(struct queued){};h->cmd_sync_work.queued=0;req_locked=true;int e=r.fn(h,r.data);r.destroy(h,r.data,e);req_locked=false;}
-static void flush_work(struct work_struct *w) { if(w==&active->hdev->cmd_sync_work){if(active_running){pthread_barrier_wait(&active_release);pthread_join(active_thread,NULL);active_running=false;}else run_request(active->hdev);}else w->queued=0; }
-static void cancel_work_sync(struct work_struct *w) {if(producer_pause){pthread_barrier_wait(&producer_release);pthread_join(producer_thread,NULL);producer_pause=false;}w->queued=0;}
+/* A dark wake suspends again before thaw_processes(): freezable work stays queued. */
+static bool workqueues_frozen;
+static void flush_work(struct work_struct *w)
+{
+	if (w == &active->hdev->cmd_sync_work) {
+		if (active_running) {
+			pthread_barrier_wait(&active_release);
+			pthread_join(active_thread, NULL);
+			active_running = false;
+		} else {
+			run_request(active->hdev);
+		}
+		return;
+	}
+	/* Flushing the frozen firmware worker would wait forever. */
+	assert(w != &active->power_lost_work || !w->queued || !workqueues_frozen);
+	w->queued = 0;
+}
+
+static bool cancel_work_sync(struct work_struct *w)
+{
+	bool pending = w->queued;
+
+	if (w == &active->resume_work && producer_pause) {
+		pthread_barrier_wait(&producer_release);
+		pthread_join(producer_thread, NULL);
+		producer_pause = false;
+	}
+	w->queued = 0;
+	return pending;
+}
 static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hdev->cmd_timer){timer_fences++;if(old_timeout_at_fence){old_timeout_at_fence=false;hci_cmd_timeout(&w->work);}}w->work.queued=0;}
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}

@@ -195,6 +195,51 @@ int main(int argc,char **argv) {
 		assert(reset_count == 1 && hci_resumes == 1 && (h.flags & HCI_UP));
 		assert(!b.needs_reset && flr_count == 1);
 		break;
+	case 52:
+		/* A dark wake suspends again before the firmware worker can run. */
+		firmware_resume = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		resume_cycle(&dev);
+		assert(b.power_lost_work.queued && !reset_count && quiesces == 1);
+		workqueues_frozen = true;
+		firmware_resume = false;
+		assert(!bcm4377_suspend(&dev));
+		assert(!b.power_lost_work.queued && reset_count == 1 && locked_resets == 1);
+		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
+		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
+		/* The next wake verifies the ROM again and boots it after the thaw. */
+		firmware_resume = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && flr_count == 2);
+		workqueues_frozen = false;
+		run_power_lost_work(&b);
+		assert(reset_count == 2 && locked_resets == 1 && hci_resumes == 2);
+		break;
+	case 53:
+		/* A failed recovery during that suspend must not cancel system sleep. */
+		firmware_resume = true;
+		resume_cycle(&dev);
+		workqueues_frozen = true;
+		firmware_resume = false;
+		reset_error = -EIO;
+		assert(!bcm4377_suspend(&dev));
+		assert(warnings == 1 && reset_count == 1 && locked_resets == 1);
+		assert(!hci_resumes && quiesces == 2 && !b.power_lost_work.queued);
+		assert(b.needs_reset && !(h.flags & HCI_UP) && !b.reset_with_pci_lock);
+		break;
+	case 54:
+		/* After a normal thaw the worker has run: suspend does not boot again. */
+		firmware_resume = true;
+		resume_cycle(&dev);
+		run_power_lost_work(&b);
+		assert(reset_count == 1 && !locked_resets && hci_resumes == 1);
+		firmware_resume = false;
+		assert(!bcm4377_suspend(&dev));
+		assert(reset_count == 1 && hci_resumes == 1 && !warnings && quiesces == 2);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||

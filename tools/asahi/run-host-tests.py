@@ -214,8 +214,9 @@ ASAHI_TESTS = {
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
-                                   'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard'),
-                      out(), PASS),
+                                   'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
+                                   'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
+                                   'unlocked-recovery-reset'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),

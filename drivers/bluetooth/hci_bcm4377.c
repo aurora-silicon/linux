@@ -615,6 +615,8 @@ struct bcm4377_data {
 	bool irq_blocked;
 	/* Set while this driver initiates the PCI function reset. */
 	bool own_reset;
+	/* Set under the HCI request lock while a PM callback holds the PCI lock. */
+	bool reset_with_pci_lock;
 	bool cal_needed;
 	bool cal_loaded;
 	bool setup_retry_used;
@@ -1534,7 +1536,10 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	    ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
 		     BCM4377_BAR2_BOOTSTAGE) != 0) {
 		WRITE_ONCE(bcm4377->own_reset, true);
-		ret = pci_reset_function(bcm4377->pdev);
+		if (bcm4377->reset_with_pci_lock)
+			ret = pci_reset_function_locked(bcm4377->pdev);
+		else
+			ret = pci_reset_function(bcm4377->pdev);
 		WRITE_ONCE(bcm4377->own_reset, false);
 		if (ret) {
 			dev_err(&bcm4377->pdev->dev,
@@ -3286,25 +3291,35 @@ static int bcm4377_resume(struct device *dev);
  * and sends the calibration again. Only then does the HCI core resume, with commands the
  * controller can answer. A controller that was off boots on its next open.
  */
-static void bcm4377_power_lost_work(struct work_struct *work)
+static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_locked)
 {
-	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
-						 power_lost_work);
 	struct hci_dev *hdev = bcm4377->hdev;
 	int ret = 0;
 
 	hci_req_sync_lock(hdev);
+	/* A PM callback already holds the device lock that a PCI reset takes. */
+	bcm4377->reset_with_pci_lock = pci_locked;
 	if (test_bit(HCI_UP, &hdev->flags))
 		ret = hci_reset_dev_sync(hdev);
+	bcm4377->reset_with_pci_lock = false;
 	hci_req_sync_unlock(hdev);
 	if (ret) {
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
-		return;
+		return ret;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+	return ret;
+}
+
+static void bcm4377_power_lost_work(struct work_struct *work)
+{
+	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
+						 power_lost_work);
+
+	bcm4377_recover_power_lost(bcm4377, false);
 }
 
 static int bcm4377_suspend(struct device *dev)
@@ -3319,8 +3334,18 @@ static int bcm4377_suspend(struct device *dev)
 	if (apple_radio_sleep_owned(dev) && device_may_wakeup(dev))
 		return -EBUSY;
 
-	/* A firmware boot after the last sleep finishes before this one. */
-	flush_work(&bcm4377->power_lost_work);
+	/*
+	 * A dark wake suspends again with workqueues still frozen, so the
+	 * firmware boot queued by the last resume cannot run. Waiting for it
+	 * would block forever: finish it here, with the PCI device lock held.
+	 * A failed boot leaves the transport marked for reset and must not
+	 * cancel system sleep.
+	 */
+	if (cancel_work_sync(&bcm4377->power_lost_work)) {
+		ret = bcm4377_recover_power_lost(bcm4377, true);
+		if (ret)
+			dev_warn(dev, "recovery from the last sleep failed: %d\n", ret);
+	}
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
