@@ -108,13 +108,17 @@ int main(void) {
               'struct apple_rtkit;\n'
               'static inline int apple_rtkit_sleep_idle_polled(struct apple_rtkit *r, void __iomem *c,\n'
               '\t\t\t\t\t\tunsigned int *us) { assert(!"no system sleep here"); return -EIO; }\n'
-              'static inline void apple_rtkit_mailbox_recv_off(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n')
+              'static inline void apple_rtkit_mailbox_recv_off(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n'
+              'static inline u32 apple_rtkit_mailbox_status(struct apple_rtkit *r) { assert(!"no system sleep here"); return 0; }\n'
+              'static inline void apple_rtkit_hold_rx(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n'
+              'static inline void apple_rtkit_resume_rx(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n')
         write(tmp, 'linux/soc/apple/sleep.h', '#include "mock.h"\n#include <linux/errno.h>\n'
               'static inline int apple_sleep_coproc_register(struct device *d, void __iomem *a, bool p,\n'
               '\t\t\t\t\t      int (*f)(void *), void *x) { assert(!"no system sleep here"); return -EIO; }\n'
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
-              'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n')
+              'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int apple_sleep_coproc_wake_error(struct device *d) { assert(!"no system sleep here"); return -EIO; }\n')
         write(tmp, 'linux/soc/apple/pmp-display.h', '#include <stdbool.h>\nbool apple_pmp_display_retained_board(void);\n')
         write(tmp, 'mock.h', '''#pragma once
 #include <assert.h>

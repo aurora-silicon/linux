@@ -825,3 +825,17 @@
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
+
+/*
+ * The camera has no light the kernel drives here; the DCP draws the software indicator while
+ * the camera streams. DRM owns swap slots 0 and 1 on this DCP (no apple,iomfb-surfaces), so
+ * the indicator takes slot 3, as on J615: in slot 2 it would only show where the desktop is
+ * transparent.
+ */
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
+&isp0 {
+	apple,camera-indicator = <&dcp>;
+};

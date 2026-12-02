@@ -26,6 +26,7 @@
 #include <drm/drm_plane.h>
 
 #include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/overflow.h>
 #include <linux/types.h>
 
@@ -217,9 +218,9 @@ static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 		}
 
 		if (check_add_overflow(p->offset, p->size, &end) ||
-		    (u64)fb->offsets[i] + p->size > obj->base.size ||
-		    check_add_overflow(*buf_size, p->size, buf_size))
+		    (u64)fb->offsets[i] + p->size > obj->base.size)
 			return -EINVAL;
+		*buf_size = max(*buf_size, end);
 	}
 	if ((u64)fb->offsets[0] + *buf_size > first->base.size)
 		return -EINVAL;
@@ -927,6 +928,7 @@ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					 enum drm_plane_type type)
 {
 	struct apple_plane *plane;
+	int ret;
 
 	if (type != DRM_PLANE_TYPE_PRIMARY)
 		return ERR_PTR(-EINVAL);
@@ -937,6 +939,15 @@ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					   format_modifiers_no_ix, type, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);
+
+	/*
+	 * v14.7 sets surface[2] (is_premultiplied) only for opaque XRGB
+	 * formats; ARGB surfaces pass 0 so DCP blends alpha as coverage.
+	 */
+	ret = drm_plane_create_blend_mode_property(&plane->base,
+						   BIT(DRM_MODE_BLEND_COVERAGE));
+	if (ret)
+		return ERR_PTR(ret);
 
 	drm_plane_helper_add(&plane->base, &apple_primary_plane_helper_funcs);
 	plane->iomfb_surf = iomfb_surf;
@@ -988,6 +999,7 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 				      unsigned long possible_crtcs, u32 iomfb_surf)
 {
 	struct apple_plane *plane;
+	int ret;
 
 	plane = drmm_universal_plane_alloc(dev, struct apple_plane, base,
 					   possible_crtcs, &apple_plane_funcs,
@@ -997,6 +1009,16 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 					   DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);
+
+	/*
+	 * v26.6 sets surface[2] (is_premultiplied) only for XRGB8888;
+	 * ARGB8888 surfaces pass 0 so DCP blends alpha as coverage.
+	 */
+	ret = drm_plane_create_blend_mode_property(&plane->base,
+						   BIT(DRM_MODE_BLEND_COVERAGE));
+	if (ret)
+		return ERR_PTR(ret);
+
 	drm_plane_helper_add(&plane->base, &apple_primary_plane_helper_funcs_v26_6);
 	plane->iomfb_surf = iomfb_surf;
 	return &plane->base;

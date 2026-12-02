@@ -126,14 +126,16 @@
 #define APPLE_T8152_GFX1_PSD_BASE 0x303a15200ULL
 
 /*
- * Starting or stopping the ASC CPU of a T8152 GPU wrapper changes the GPU's
- * state and is not qualified as a default. Every v8 CPU start/stop request
- * is refused (-EPERM) unless this is set; lifecycle reads are always allowed.
+ * Allow starting or stopping the ASC CPU of a T8152 GPU wrapper by default
+ * once the loader has enabled the GFX/GFX1 mailbox nodes; the provider still
+ * verifies the role's PSD block is powered before touching wrapper MMIO.
+ * Set ascwrap_v8_cpu_control=0 to refuse v8 CPU start/stop writes (-EPERM);
+ * lifecycle reads are always allowed.
  */
-static bool ascwrap_v8_cpu_control;
+static bool ascwrap_v8_cpu_control = true;
 module_param(ascwrap_v8_cpu_control, bool, 0444);
 MODULE_PARM_DESC(ascwrap_v8_cpu_control,
-		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: refuse)");
+		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: allow)");
 
 /*
  * The GFX/GFX1 interrupt assignment has not been observed on hardware, and a
@@ -912,9 +914,9 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 }
 
 /*
- * Threaded receive handler only (woken on G17 budget saturation): apply the
- * consumer's minimum utilization to this thread so flood throttling does not
- * leave schedutil raising its CPU cluster to the top RT default frequency.
+ * Threaded receive handler only: apply the consumer's minimum utilization to
+ * this thread. As an RT thread it otherwise runs with the RT default, which
+ * makes schedutil raise its CPU cluster to the top frequency on every message.
  */
 static void apple_mbox_apply_rx_util_min(struct apple_mbox *mbox)
 {
@@ -976,6 +978,10 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	unsigned long flags;
 	int consumed = 0;
 
+	/* Only the G17 receive handler is threaded (see apple_mbox_probe()). */
+	if (mbox->rx_threaded)
+		apple_mbox_apply_rx_util_min(mbox);
+
 	spin_lock_irqsave(&mbox->rx_lock, flags);
 	if (likely(!READ_ONCE(mbox->removing)))
 		consumed = apple_mbox_poll_locked(mbox);
@@ -983,38 +989,13 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 		apple_mbox_v8_rx_irq_guard(mbox, consumed);
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t apple_mbox_g17_recv_irq(int irq, void *data)
-{
-	struct apple_mbox *mbox = data;
-	unsigned long flags;
-	int consumed = 0;
-
-	spin_lock_irqsave(&mbox->rx_lock, flags);
-	if (likely(!READ_ONCE(mbox->removing)))
-		consumed = apple_mbox_poll_locked(mbox);
-	spin_unlock_irqrestore(&mbox->rx_lock, flags);
-
-	/*
-	 * Normal completions drain completely in hard IRQ without waking the
-	 * IRQ thread. Only a saturated budget hands off to the oneshot thread
-	 * to sleep with the level line masked so a firmware flood cannot
-	 * monopolize a CPU.
+	/* G17 uses a oneshot threaded IRQ. Leave it masked during this sleep
+	 * so a firmware flood cannot monopolize a CPU at IRQ-thread priority.
+	 * The level condition retriggers after return; no message is discarded.
 	 */
-	if (unlikely(consumed == APPLE_G17_MBOX_RX_BUDGET))
-		return IRQ_WAKE_THREAD;
+	if (apple_mbox_is_g17(mbox) && consumed == APPLE_G17_MBOX_RX_BUDGET)
+		usleep_range(1000, 2000);
 
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t apple_mbox_g17_recv_thread(int irq, void *data)
-{
-	struct apple_mbox *mbox = data;
-
-	apple_mbox_apply_rx_util_min(mbox);
-	usleep_range(1000, 2000);
 	return IRQ_HANDLED;
 }
 
@@ -1253,6 +1234,12 @@ int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_ans_idle_status);
+
+u32 apple_mbox_read_status(struct apple_mbox *mbox)
+{
+	return readl(mbox->regs);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_read_status);
 
 /*
  * The mailbox's power domain was off while it stayed started (its consumer
@@ -1523,7 +1510,7 @@ static int apple_mbox_probe_ascwrap_v8(struct platform_device *pdev,
 	dev_info(dev,
 		 "%s ASCWrap v8 provider: wrapper %pR, post-office window %pR, PSD %pR; CPU control %s; receive %s\n",
 		 firmware_role, wrapper, window, psd,
-		 ascwrap_v8_cpu_control ? "allowed" : "refused (default)",
+		 ascwrap_v8_cpu_control ? "allowed (default)" : "refused",
 		 ascwrap_v8_rx_irq ? "recv-not-empty IRQ" :
 				     "polled, no IRQ enabled (default)");
 	return 0;
@@ -1659,14 +1646,14 @@ static int apple_mbox_probe(struct platform_device *pdev)
 
 		/*
 		 * The G17 GPU coprocessors can flood the receive FIFO; their
-		 * hard handler drains a bounded batch and wakes a thread (see
-		 * apple_mbox_g17_recv_thread()), the thread a clamp applies to.
+		 * receive handler runs in a oneshot IRQ thread and sleeps after
+		 * a saturated batch (see apple_mbox_recv_irq()), the thread a
+		 * clamp applies to.
 		 */
 		mbox->rx_threaded = apple_mbox_is_g17(mbox);
 		if (mbox->rx_threaded)
-			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty,
-							apple_mbox_g17_recv_irq,
-							apple_mbox_g17_recv_thread,
+			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty, NULL,
+							apple_mbox_recv_irq,
 							IRQF_ONESHOT | IRQF_NO_AUTOEN |
 							IRQF_NO_SUSPEND,
 							irqname, mbox);
