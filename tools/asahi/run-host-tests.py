@@ -202,6 +202,9 @@ ASAHI_TESTS = {
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    # The old revision has a fixed 12 MiB FIFO that 7680x4320 AV1 overruns.
+    'avd-fifo-size-tests.py': [([], PASS),
+                               (['--ref', 'a2cc412a8c69b0ace1ef9c56609f987bba95960b'], KILL)],
     # The old revision wraps the PP kick count of 256 and more tiles.
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
