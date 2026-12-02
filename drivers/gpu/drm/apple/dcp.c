@@ -10612,6 +10612,10 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 	u32 val;
 	int ret;
 
+	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+	if (dcp->s2r_start_stuck)
+		return -EIO;
+
 	ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
 	if (ret)
 		goto out;
@@ -10772,6 +10776,10 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 	u32 val;
 	int ret;
 
+	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+	if (dcp->s2r_start_stuck)
+		return -EIO;
+
 	ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
 	if (ret)
 		goto out;
@@ -10794,9 +10802,23 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 	if (dcp->s2r_pmc_off) {
 		ret = dcp_s2r_pmc_on(dcp);
 		if (ret) {
+			int chk;
+
 			dev_err(dcp->dev, "PMC interface on failed: %d\n", ret);
-			if (l->disp_sys)
-				dcp_s2r_ps_lower(dcp, ps + l->disp_sys);
+			chk = dcp_s2r_pmc_check(dcp);
+			if (!chk && !dcp_s2r_pmc_off(dcp)) {
+				dcp->s2r_pmc_off = true;
+				chk = dcp_s2r_pmc_check(dcp);
+			}
+			if (chk == -EALREADY || dcp_pmc_interface_absent(dcp->dev, chk)) {
+				if (l->disp_sys)
+					dcp_s2r_ps_lower(dcp, ps + l->disp_sys);
+			} else {
+				dev_err(dcp->dev,
+					"PMC interface not off (%d); keeping DISP_SYS on\n",
+					chk);
+				dcp_s2r_start_stuck(dcp);
+			}
 			goto out;
 		}
 		dcp->s2r_pmc_off = false;
@@ -10917,6 +10939,9 @@ static int dcp_s2r_ext_start(struct apple_dcp *dcp, bool cycled)
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	int ret;
 
+	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+	if (dcp->s2r_start_stuck)
+		return -EIO;
 	dcp_s2r_forget_crash(dcp);
 	if (!dcp->s2r_dcp_dart)
 		return -ENODEV;
@@ -11044,6 +11069,9 @@ static int dcp_s2r_ext_cycle(struct apple_dcp *dcp)
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	int ret;
 
+	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+	if (dcp->s2r_start_stuck)
+		return -EIO;
 	if (!dcp->s2r_dcp_dart)
 		return -ENODEV;
 	ret = apple_dart_gapf_ready(dcp->s2r_dcp_dart);
@@ -11256,7 +11284,12 @@ out:
 /* Power kept: lowered as DPMS off does. A failed flush left the GAPF slice faulting that. */
 static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 {
-	int ret = dcp->s2r_dcp_dart ? apple_dart_gapf_ready(dcp->s2r_dcp_dart) : -ENODEV;
+	int ret;
+
+	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+	if (dcp->s2r_start_stuck)
+		return -EIO;
+	ret = dcp->s2r_dcp_dart ? apple_dart_gapf_ready(dcp->s2r_dcp_dart) : -ENODEV;
 
 	return ret ?: dcp_s2r_domains_off(dcp);
 }

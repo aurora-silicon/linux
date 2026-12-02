@@ -30,6 +30,7 @@ struct dcp_s2r_pmc_test_ctx {
 	/* ... and reports this one instead (0: whatever it had). */
 	u32 cpu_stuck_state;
 	int pmc_check_ret;
+	bool pmc_check_override;
 	bool fail_pmc_off;
 	unsigned int fail_disp_streams_off_until;
 	unsigned int map_power_calls;
@@ -84,7 +85,9 @@ static int dcp_s2r_pmc_test_pmc_check(struct apple_dcp *dcp)
 {
 	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
 
-	return ctx->pmc_check_ret;
+	if (ctx->pmc_check_override || ctx->pmc_check_ret)
+		return ctx->pmc_check_ret;
+	return dcp->s2r_pmc_off ? -EALREADY : 0;
 }
 
 static int dcp_s2r_pmc_test_pmc_off(struct apple_dcp *dcp)
@@ -92,7 +95,10 @@ static int dcp_s2r_pmc_test_pmc_off(struct apple_dcp *dcp)
 	struct dcp_s2r_pmc_test_ctx *ctx = container_of(dcp, struct dcp_s2r_pmc_test_ctx, dcp);
 
 	ctx->pmc_off_calls++;
-	return ctx->fail_pmc_off ? -EIO : 0;
+	if (ctx->fail_pmc_off)
+		return -EIO;
+	ctx->pmc_check_override = false;
+	return 0;
 }
 
 static int dcp_s2r_pmc_test_pmc_on(struct apple_dcp *dcp)
@@ -679,6 +685,100 @@ static void dcp_s2r_pmc_dpms_fw_already_up(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->s2r_pmc_off);
 }
 
+/*
+ * PMC restore fails without confirming the interface off (e.g. boost stuck on):
+ * DISP_SYS stays up, the failure is latched, and later restarts refuse with -EIO.
+ */
+static void dcp_s2r_pmc_restore_failure_keeps_sys_and_latches(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 1, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp->s2r_pmc_off = true;
+	ctx->pmc_check_ret = -EIO;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_pmc_off);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_start_stuck);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+
+	ctx->pmc_check_ret = 0;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_warm_restart(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+}
+
+/*
+ * When PMC restore fails while leaving the interface reported on, dcp tries to
+ * turn it off before lowering SYS; if that off fails, SYS stays up and latches.
+ */
+static void dcp_s2r_pmc_restore_left_on_rollback_failure_latches(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 2, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp->s2r_pmc_off = true;
+	ctx->pmc_check_override = true;
+	ctx->pmc_check_ret = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_start_stuck);
+	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+
+	ctx->pmc_check_override = true;
+	ctx->fail_pmc_off = true;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(dcp), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_start_stuck);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_NE(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4],
+			(u32)GENMASK(9, 8));
+}
+
+/*
+ * Once s2r_start_stuck is latched, neither external wake start nor the
+ * refused-sleep power-cycle path clears crashed or touches the domains.
+ */
+static void dcp_s2r_pmc_ext_stuck_refuses_start_and_cycle(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp->hw.s2r_ext = true;
+	ctx->cpu_stuck = true;
+	ctx->fail_pmc_off = true;
+	dcp->s2r_pmc_off = true;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_domains_on(dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, dcp->s2r_start_stuck);
+	KUNIT_ASSERT_TRUE(test, dcp->crashed);
+
+	ctx->cpu_stuck = false;
+	ctx->fail_pmc_off = false;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_start(dcp, false), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_start(dcp, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_cycle(dcp), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->pmc_off_calls, 1U);
+}
+
 static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
@@ -697,6 +797,9 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_prewarm_stream_stop_failure_crashes),
 	KUNIT_CASE(dcp_s2r_pmc_prewarm_power_off_failure_crashes),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_fw_already_up),
+	KUNIT_CASE(dcp_s2r_pmc_restore_failure_keeps_sys_and_latches),
+	KUNIT_CASE(dcp_s2r_pmc_restore_left_on_rollback_failure_latches),
+	KUNIT_CASE(dcp_s2r_pmc_ext_stuck_refuses_start_and_cycle),
 	{}
 };
 
