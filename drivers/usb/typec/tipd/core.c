@@ -923,25 +923,26 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 
 		/*
 		 * The sink dropped HPD and raised it again within the debounce
-		 * window, as a monitor does after losing the link. The coalesced
-		 * state looks unchanged, so the display side would never hear of
-		 * it: report the pulse as IRQ_HPD. A port with a displayport
-		 * reference reports the pulse out of band instead, as a
-		 * disconnect and a connect (see cd321x_update_work()).
+		 * window, as a monitor does after losing the link or waking
+		 * from standby. Replay HPD low first so the display route
+		 * disconnects and retrains the link anew, matching an
+		 * uncoalesced HPD drop. A port with a displayport reference
+		 * reports the pulse out of band instead, as a disconnect and
+		 * a connect (see cd321x_update_work()).
 		 */
 		hpd_pulse = !tps->h17_display &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
+			    cd321x->state_valid &&
+			    cd321x->state.alt == cd321x->port_altmode_dp &&
 			    (st->data_status_changed & CD321X_DATA_STATUS_HPD_LEVEL) &&
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
 			    (cd321x->dp_status & DP_STATUS_HPD_STATE);
-		if (hpd_pulse)
-			dp_data.status |= DP_STATUS_IRQ_HPD;
 
 		if (cd321x->state_valid && cd321x->state.alt == cd321x->port_altmode_dp &&
 		    cd321x->state.mode == mode && cd321x->dp_conf == dp_data.conf)
 			send = cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
 		else
-			send = CD321X_DP_SEND;
+			send = hpd_pulse ? CD321X_DP_SEND_EDGE : CD321X_DP_SEND;
 		if (send == CD321X_DP_SEND_NONE)
 			return 0;
 
@@ -953,7 +954,8 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			goto out;
 		if (send == CD321X_DP_SEND_EDGE) {
 			struct typec_displayport_data edge = {
-				.status = dp_data.status & ~DP_STATUS_IRQ_HPD,
+				.status = dp_data.status &
+					  ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD),
 				.conf = dp_data.conf,
 			};
 
@@ -1365,6 +1367,8 @@ static void cd321x_update_work(struct work_struct *work)
 			cd321x->state = old_state;
 			goto retry;
 		}
+		cd321x->dp_status = 0;
+		cd321x->dp_conf = 0;
 		cd321x->display_route_active = false;
 	}
 
@@ -1761,6 +1765,26 @@ static void cd321x_event_lost(struct cd321x *cd321x)
 		mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
 				 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
 }
+
+/**
+ * cd321x_revalidate - Read the cable state afresh and apply it
+ * @tps: The controller
+ *
+ * For a change that the controller signals with no event of its own, such as
+ * a new liquid-detection result read on a retry. The resume work alone does
+ * nothing while the port is running: it reads only in a revalidation.
+ *
+ * Context: tps->lock held.
+ */
+void cd321x_revalidate(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	lockdep_assert_held(&tps->lock);
+	if (cd321x_pm_event_lost(&cd321x->pm))
+		mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
+}
+EXPORT_SYMBOL_GPL(cd321x_revalidate);
 
 /*
  * An attached cable need not generate an IRQ after sleep. Read a fresh
@@ -2283,6 +2307,55 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 }
 EXPORT_SYMBOL_GPL(cd321x_wake_events);
 
+/*
+ * The plug event is an edge: one that never reaches the driver, or that is
+ * acknowledged while the cable state behind it is not applied, leaves the
+ * port without a partner (or with a stale one) until the next replug. A
+ * polled controller has no interrupt line to latch it, so on every poll
+ * without an event compare the plug state, masked as cd321x_connect() masks
+ * it, with both the last snapshot and whether a partner is registered: the
+ * snapshot is taken before the update applies it, and an update that gave
+ * up leaves the two apart. If either differs, read the whole state again.
+ *
+ * Not while a revalidation or an update is already under way: its read
+ * settles the state, and requeueing it every poll would keep pushing it
+ * back. And only once for each plug state not applied: a revalidation that
+ * gives up again waits for the next event or plug change, as before, rather
+ * than being restarted every 500 ms.
+ *
+ * Context: tps->lock held.
+ */
+static void cd321x_poll_plug_level(struct cd321x *cd321x)
+{
+	struct tps6598x *tps = &cd321x->tps;
+	bool plug;
+	u32 status;
+
+	lockdep_assert_held(&tps->lock);
+	if ((cd321x->pm.phase != CD321X_PM_RUNNING &&
+	     cd321x->pm.phase != CD321X_PM_STALE) ||
+	    delayed_work_pending(&cd321x->update_work))
+		return;
+	/* A failed read here is only a missed comparison; the next poll tries again. */
+	if (tps6598x_read32(tps, TPS_REG_STATUS, &status))
+		return;
+	if (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE)
+		status &= ~TPS_STATUS_PLUG_PRESENT;
+	plug = status & TPS_STATUS_PLUG_PRESENT;
+	if (plug == !!(tps->status & TPS_STATUS_PLUG_PRESENT) && plug == !!tps->partner) {
+		cd321x->poll_revalidated = false;
+		return;
+	}
+	if (cd321x->poll_revalidated && cd321x->poll_revalidated_plug == plug)
+		return;
+
+	cd321x->poll_revalidated = true;
+	cd321x->poll_revalidated_plug = plug;
+	dev_info_ratelimited(tps->dev, "plug %s without an event, reading the port again\n",
+			     plug ? "present" : "gone");
+	cd321x_event_lost(cd321x);
+}
+
 static irqreturn_t cd321x_interrupt(int irq, void *data)
 {
 	struct tps6598x *tps = data;
@@ -2303,8 +2376,11 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	}
 	trace_cd321x_irq(event);
 
-	if (!event)
+	if (!event) {
+		if (!irq)
+			cd321x_poll_plug_level(cd321x);
 		goto err_unlock;
+	}
 	/* A cable came or went: a wake's first read is no longer a quiet one, see cd321x_connect() */
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		cd321x->wake_apply = false;
@@ -3104,7 +3180,6 @@ static bool cd321x_display_gate_pending(struct tps6598x *tps)
 static int
 cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 {
-	struct fwnode_handle *connector_fwnode;
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	bool tbt_late;
 	int ret;
@@ -3125,12 +3200,9 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 		goto err_unregister_altmodes;
 	}
 
-	if (fwnode_property_present(fwnode, "displayport"))
-		connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
-	else
-		connector_fwnode = fwnode_handle_get(fwnode);
-	if (!IS_ERR_OR_NULL(connector_fwnode))
-		cd321x->connector_fwnode = connector_fwnode;
+	cd321x->connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
+	if (IS_ERR(cd321x->connector_fwnode))
+		cd321x->connector_fwnode = NULL;
 
 	cd321x->tbt_switch = cd321x_tbt_switch_get(tps->dev, fwnode, &tbt_late);
 	if (IS_ERR(cd321x->tbt_switch)) {
@@ -3736,6 +3808,7 @@ static int __cd321x_reset_inherited_connection(struct tps6598x *tps, const u8 ke
 	u8 delay = 5, result;
 	unsigned long timeout;
 	int ret, lock_ret, mode;
+	u32 fresh;
 
 	mode = tps6598x_check_mode(tps);
 	if (mode != TPS_MODE_APP && mode != TPS_MODE_APP1)
@@ -3775,9 +3848,11 @@ relock:
 				       5000, 0);
 	if (ret || lock_ret)
 		return ret ?: lock_ret;
-	if (!tps6598x_read_status(tps, status))
+	/* Into a copy: a failed read must not replace the status read before. */
+	if (!tps6598x_read_status(tps, &fresh))
 		return -EIO;
-	tps->status = *status;
+	*status = fresh;
+	tps->status = fresh;
 	dev_info(tps->dev, "reinitialized inherited connection\n");
 	return 0;
 }
@@ -3785,6 +3860,7 @@ relock:
 static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 {
 	bool best_effort = true;
+	u32 fresh;
 	u8 key[4];
 	int ret;
 
@@ -3807,9 +3883,37 @@ static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 		return ret;
 
 	dev_warn(tps->dev, "inherited connection not reinitialized: %d\n", ret);
-	if (!tps6598x_read_status(tps, status))
-		return -EIO;
-	tps->status = *status;
+	/*
+	 * Keep the status read before on a bus error: the port's ->ready()
+	 * reads the cable state again anyway, and best effort must not turn
+	 * one failed read into a failed probe. Read into a copy: the Apple
+	 * SPMI controller stores a frame before it checks its parity, so a
+	 * failed read leaves garbage in its buffer.
+	 */
+	if (tps6598x_read_status(tps, &fresh)) {
+		*status = fresh;
+		tps->status = fresh;
+	}
+	return 0;
+}
+
+/*
+ * The power and data status of a plug present at probe. A transient bus error
+ * (on SPMI, a frame that fails its parity check) is retried a few times.
+ */
+#define TIPD_PROBE_READ_TRIES		3
+#define TIPD_PROBE_READ_RETRY_MS	20
+
+static int tipd_read_plug_state(struct tps6598x *tps)
+{
+	unsigned int tries = TIPD_PROBE_READ_TRIES;
+
+	while (!tps->data->read_power_status(tps) ||
+	       !tps->data->read_data_status(tps)) {
+		if (!--tries)
+			return -EIO;
+		msleep(TIPD_PROBE_READ_RETRY_MS);
+	}
 	return 0;
 }
 
@@ -4203,6 +4307,8 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
+	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
+			   of_machine_is_compatible("apple,t8142");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
 		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
@@ -4318,15 +4424,34 @@ int tipd_init(struct tps6598x *tps)
 		goto err_disconnect;
 
 	if (status & TPS_STATUS_PLUG_PRESENT) {
-		ret = -EINVAL;
-		if (!tps->data->read_power_status(tps))
+		ret = tipd_read_plug_state(tps);
+		if (ret && tps->data->ready) {
+			/*
+			 * ->ready() reads the whole cable state again and applies
+			 * it, with its own retries, so this read only delays the
+			 * partner. Failing the probe for it left the port without
+			 * a driver until the next boot: on a J716s, one SPMI parity
+			 * error with a hub plugged in at boot.
+			 */
+			dev_warn(tps->dev,
+				 "port state unreadable at probe: %d, reading it again once ready\n",
+				 ret);
+			/*
+			 * Not applied: if that revalidation gives up too, a
+			 * later read still finds the plug new.
+			 */
+			tps->status &= ~TPS_STATUS_PLUG_PRESENT;
+			/* Not a probe error: the polled path below keeps ret */
+			ret = 0;
+		} else if (ret) {
+			ret = -EINVAL;
 			goto err_disconnect;
-		if (!tps->data->read_data_status(tps))
-			goto err_disconnect;
-		ret = tps->data->connect(tps, status);
-		if (ret) {
-			dev_err(tps->dev, "failed to register partner\n");
-			goto err_disconnect;
+		} else {
+			ret = tps->data->connect(tps, status);
+			if (ret) {
+				dev_err(tps->dev, "failed to register partner\n");
+				goto err_disconnect;
+			}
 		}
 	}
 
@@ -4560,9 +4685,6 @@ EXPORT_SYMBOL_GPL(tipd_suspend);
 int tipd_resume(struct tps6598x *tps)
 {
 	int ret;
-
-	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
-			   of_machine_is_compatible("apple,t8142");
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)

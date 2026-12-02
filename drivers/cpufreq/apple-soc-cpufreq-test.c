@@ -112,7 +112,7 @@ static struct cft_ctx *cft_setup(struct kunit *test,
 	ctx->policy->min = ctx->table[0].frequency;
 	ctx->policy->max = ctx->table[CFT_NR_STATES - 1].frequency;
 	ctx->policy->cur = ctx->table[0].frequency;
-	ctx->policy->fast_switch_enabled = info->lazy_verify;
+	ctx->policy->fast_switch_enabled = info->verify_transition;
 	ctx->policy->driver_data = ctx->priv;
 	ctx->priv->policy = ctx->policy;
 
@@ -1418,7 +1418,6 @@ static void cft_test_t8142_lazy_fast_switch(struct kunit *test)
 	unsigned int freq;
 
 	KUNIT_EXPECT_TRUE(test, soc_t8142_info.verify_transition);
-	KUNIT_EXPECT_TRUE(test, soc_t8142_info.lazy_verify);
 	KUNIT_EXPECT_EQ(test, soc_t8142_info.transition_timeout_us, 2000U);
 
 	cft_set_cmd(ctx->regs, 1);

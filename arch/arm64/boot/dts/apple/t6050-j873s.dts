@@ -156,7 +156,7 @@
  */
 #include "t6050-j714s-left-usb4.dtsi"
 #include "t6050-atc1-dp-tunnel.dtsi"
-#include "t6050-k114-k116-atc0.dtsi"
+#include "t6050-atc0-enable.dtsi"
 
 &atc0_phy {
 	/delete-property/ apple,tunable-lane0-rx-top-cio;

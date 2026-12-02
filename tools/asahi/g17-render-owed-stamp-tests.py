@@ -242,7 +242,7 @@ mod g17 {
 ''' + timeout_src + r'''
     }
     pub(crate) mod recovery {
-        pub(crate) fn note_retired() {}
+        pub(crate) fn note_retired(_published: u64) {}
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Class { Spared, Guilty }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +399,10 @@ pub struct Packet {
     allowance: Cell<bool>,
 }
 impl Packet {
+    // Compute-allowance forfeit (main, after this test was written): the render
+    // cases here have no compute command to forfeit, so nothing is recorded.
+    fn note_first_excuse(&self, _published: u64) {}
+    fn first_excuse(&self) -> u64 { 0 }
     fn engine(&self) -> Engine { Engine::Render }
     fn check_firmware_producers(&self) -> Result { Ok(()) }
     fn within_allowance(&self, _: u64) -> bool { self.allowance.get() }
@@ -642,6 +646,8 @@ pub struct Queues {
     compute_vm_failed: RefCell<Vec<Error>>,
 }
 impl Queues {
+    fn forfeit_blocker(&self, _verdict: &g17::timeout::Verdict, _excuse: g17::timeout::Excuse,
+                       _first: u64) -> Option<g17::timeout::Head> { None }
     fn fail_compute_vm(&mut self, _status: &Arc<VmStatus>, error: Error, _deferred: &mut DeferredBatch) -> Result {
         self.compute_vm_failed.borrow_mut().push(error);
         Ok(())

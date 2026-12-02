@@ -41,6 +41,7 @@ def main():
 #include <string.h>
 #include <errno.h>
 typedef uint32_t u32;
+typedef unsigned long long resource_size_t;
 #define BIT(n) (1U << (n))
 #define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
 #define FIELD_GET(m,v) (((v) & (m)) >> __builtin_ctz(m))
@@ -78,11 +79,14 @@ struct device { struct device_node *of_node; };
 struct platform_device { struct device dev; };
 struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
+struct list_head { struct list_head *next, *prev; };
+static inline bool list_empty(const struct list_head *h) { return h->next == h; }
 struct generic_pm_domain {
     struct dev_pm_domain domain;
     const char *name;
     unsigned flags, status, slock;
     int sd_count;
+    struct list_head parent_links;
     int (*power_on)(struct generic_pm_domain *), (*power_off)(struct generic_pm_domain *);
 };
 struct of_phandle_args { struct device_node *np; int args_count, args[8]; };
@@ -133,6 +137,11 @@ static int of_parse_phandle_with_fixed_args(struct device_node *n, const char *p
 { (void)n; (void)p; (void)c; (void)i; (void)a; return -EINVAL; }
 static int of_address_to_resource(struct device_node *n, int i, struct resource *r)
 { (void)n; (void)i; (void)r; return -EINVAL; }
+struct apple_pmgr_ps;
+/* These nodes carry no consumer-switched policy: no retention words, no bridge. */
+static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pmgr_ps *ps,
+                                         resource_size_t *bridge)
+{ (void)np; (void)ps; *bridge = 0; return 0; }
 static void *devm_ioremap(struct device *d, unsigned long long a, size_t s)
 { (void)d; (void)a; (void)s; return NULL; }
 static int of_count_phandle_with_args(struct device_node *n, const char *p, const char *c)
@@ -160,7 +169,7 @@ static int regmap_update_bits(struct regmap *m, u32 offset, u32 mask, u32 val)
 #define regmap_read_poll_timeout_atomic(m,o,v,cond,delay,bound) \
     (regmap_read(m,o,&v) ?: ((cond) ? 0 : -ETIMEDOUT))
 static int pm_genpd_init(struct generic_pm_domain *g, void *gov, bool off)
-{ (void)g; (void)gov; init_count++; initialized_off=off; return 0; }
+{ (void)gov; g->parent_links.next=&g->parent_links; g->parent_links.prev=&g->parent_links; init_count++; initialized_off=off; return 0; }
 static int of_genpd_add_provider_simple(struct device_node *n, struct generic_pm_domain *g)
 { (void)n; (void)g; provider_count++; return 0; }
 static void pm_genpd_remove_device(struct device *d) { (void)d; }
@@ -269,13 +278,15 @@ int main(void)
     apple_pmgr_ps_sync_state(&pd);
     assert(genpd_sync_count==1 && map.writes==1 && !ps->boot_clkgated);
     apple_pmgr_ps_sync_state(&pd); assert(map.writes==1);
-    /* A consumer raised it, a subdomain is on, or it moved on since probe: left alone. */
-    for (int c=0; c<3; c++) {
+    /* Consumer raised it, subdomain on, subdomain attached (off), or state moved: left alone. */
+    for (int c=0; c<4; c++) {
+        struct list_head child_link;
         assert(!probe(&plain,0x44,0)); ps=driver_data; assert(ps->boot_clkgated);
         ps->genpd.status=GENPD_STATE_OFF;
         if (c==0) ps->genpd.status=1;
         if (c==1) ps->genpd.sd_count=1;
         if (c==2) map.value=0x4f;
+        if (c==3) { ps->genpd.parent_links.next=&child_link; child_link.prev=&ps->genpd.parent_links; }
         apple_pmgr_ps_sync_state(&pd);
         assert(!map.writes && !ps->boot_clkgated);
     }

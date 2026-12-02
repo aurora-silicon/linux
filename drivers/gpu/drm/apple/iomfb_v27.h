@@ -147,7 +147,8 @@ struct dcp_v27_rt_bw_extended_reply {
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int dcp_v27_rt_bw_reply(void *out, u32 out_len, const void *in, u32 in_len,
-			u64 scratch, u32 offset, u64 window_size);
+			u64 scratch, u32 offset, u64 window_size,
+			bool has_doorbell);
 #endif
 
 bool iomfb_v27_callback_size_valid(unsigned int tag, u32 input, u32 output);

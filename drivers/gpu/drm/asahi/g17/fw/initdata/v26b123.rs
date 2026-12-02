@@ -319,7 +319,7 @@ pub(crate) struct HardwareArgs {
     pub(crate) qos_va: u64,
     pub(crate) auxiliary_va: u64,
     /// Native relative-performance calibration words when preserving exact fractions;
-    /// `None` keeps the integer relative ladders encoded from `cfg.perf` in `legacy`.
+    /// `None` converts the integer relative ladders from `legacy` to IEEE-754 `f32` bits.
     pub(crate) relative_words: Option<([u32; 11], [u32; 11])>,
 }
 
@@ -388,11 +388,22 @@ impl HardwareData {
         }
         self.word64(0x27d8, pointers.qos_va);
         self.word64(0x27e0, pointers.auxiliary_va);
-        if let Some((relative_a, relative_b)) = pointers.relative_words {
-            for index in 0..11 {
-                self.word32(0x19e4 + index * 4, relative_a[index]);
-                self.word32(0x1a24 + index * 4, relative_b[index]);
+        let (relative_a, relative_b) = match pointers.relative_words {
+            Some(words) => words,
+            None => {
+                // `HwData25G83` stores integer percent ladders, whereas 26B123
+                // reads IEEE-754 single-precision percentages at +0x19e4/+0x1a24.
+                let legacy_a = legacy.perf_a_relative;
+                let legacy_b = legacy.perf_b_relative;
+                (
+                    legacy_a.map(|v| crate::float::F32::from(v).to_bits()),
+                    legacy_b.map(|v| crate::float::F32::from(v).to_bits()),
+                )
             }
+        };
+        for index in 0..11 {
+            self.word32(0x19e4 + index * 4, relative_a[index]);
+            self.word32(0x1a24 + index * 4, relative_b[index]);
         }
         Ok(())
     }
