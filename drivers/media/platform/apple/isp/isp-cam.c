@@ -457,6 +457,38 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	return 0;
 }
 
+static void isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+{
+	struct isp_permodule_lsc *lsc = &isp->lsc;
+	u8 num_x, num_y, bit_depth;
+	u16 data_size;
+	int err;
+
+	lsc->valid = false;
+	err = isp_cmd_ch_sensor_lsc_info_get(isp, ch, &num_x, &num_y,
+					     &data_size, &bit_depth);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: no per-module LSC info (%d)\n",
+			ch, err);
+		return;
+	}
+
+	lsc->num_x = num_x;
+	lsc->num_y = num_y;
+	lsc->data_size = data_size;
+	lsc->bit_depth = bit_depth;
+
+	err = isp_cmd_ch_sensor_lsc_grid_get(isp, ch, lsc);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: per-module LSC grid unavailable (%d)\n",
+			ch, err);
+		return;
+	}
+
+	dev_info(isp->dev, "ch %u: per-module LSC %ux%u (%u-bit)\n",
+		 ch, lsc->num_x, lsc->num_y, lsc->bit_depth);
+}
+
 static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -513,6 +545,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		err = isp_ch_cache_sensor_configs(isp, ch, args->num_presets);
 	if (!err)
 		err = isp_add_call_sizes(isp);
+	if (!err)
+		isp_ch_cache_permodule_lsc(isp, ch);
 
 exit:
 	kfree(args);
@@ -806,10 +840,45 @@ bad:
 	dev_warn_once(isp->dev, "setfile: noise filter gains not computed, keeping the stock ones\n");
 }
 
+struct isp_lsc_params {
+	u16 ideal_pct;
+	u16 max_gain;
+	bool flip_permodule;
+	bool avg_green;
+};
+
+static struct isp_lsc_params isp_sensor_lsc_params(const struct apple_isp *isp,
+						   u32 sensor_version)
+{
+	struct isp_lsc_params p = {
+		.max_gain = U16_MAX,
+		.avg_green = isp->hw->fw_abi == ISP_FW_ABI_LEGACY,
+	};
+
+	switch (sensor_version) {
+	case 0x364:
+		if (isp->platform_id == 0x0a)
+			p.ideal_pct = 90;
+		break;
+	case 0x558:
+		p.ideal_pct = 84;
+		p.flip_permodule = isp->platform_id != 0x70;
+		break;
+	case 0x958:
+		p.ideal_pct = 84;
+		p.max_gain = 0x4fff;
+		break;
+	default:
+		break;
+	}
+	return p;
+}
+
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
 	const struct isp_setfile *setfile = &isp_setfiles[fmt->id];
+	struct isp_lsc_params lsc_params = isp_sensor_lsc_params(isp, fmt->version);
 	size_t len = setfile->file_size ?: setfile->size;
 	const struct firmware *fw;
 	u32 magic;
@@ -850,6 +919,16 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	memcpy(isp->data_surf->virt, fw->data, len);
 	memset(isp->data_surf->virt + len, 0, setfile->size - len);
 	release_firmware(fw);
+
+	if (lsc_params.ideal_pct) {
+		int pct_err = isp_cmd_ch_lsc_ideal_pct_set(isp, ch,
+							   lsc_params.ideal_pct);
+		if (pct_err)
+			dev_dbg(isp->dev,
+				"ch %u: ideal LSC percent %u rejected (%d), continuing\n",
+				ch, lsc_params.ideal_pct, pct_err);
+	}
+
 	/* Seen on T6040 only; T8140 runs its setfiles as they are. */
 	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);
