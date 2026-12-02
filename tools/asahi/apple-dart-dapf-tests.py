@@ -45,12 +45,14 @@ struct platform_device { struct device dev; };
 struct resource { size_t size; };
 struct apple_dart {
     unsigned dapf_count;
+    bool dapf_has_ctrl;
     void *dapf;
     u64 *dapf_ranges;
     u32 *dapf_ctrl, *dapf_r20;
 };
 static bool has_ranges, has_r20, force_replay, map_failure;
 static int count, ctrl_count, maps, allocations;
+static int r0_count = -1;
 static struct resource region;
 static struct resource *platform_get_resource_byname(struct platform_device *p, int type, const char *name)
 { return &region; }
@@ -61,6 +63,8 @@ static bool of_property_present(struct device_node *n, const char *name)
         return has_ranges;
     if (!strcmp(name, "apple,dapf-ctrl"))
         return ctrl_count >= 0;
+    if (!strcmp(name, "apple,dapf-r0"))
+        return r0_count >= 0;
     assert(!strcmp(name, "apple,dapf-r20"));
     return has_r20;
 }
@@ -79,16 +83,19 @@ static int of_property_count_u32_elems(struct device_node *n, const char *name)
 {
     if (!strcmp(name, "apple,dapf-ctrl"))
         return ctrl_count;
+    if (!strcmp(name, "apple,dapf-r0"))
+        return r0_count;
     assert(!strcmp(name, "apple,dapf-r20"));
     return has_r20 ? count / 2 : -EINVAL;
 }
 static int of_property_read_u32_array(struct device_node *n, const char *name, u32 *values, int nr)
 {
     bool ctrl = !strcmp(name, "apple,dapf-ctrl");
+    bool r0 = !strcmp(name, "apple,dapf-r0");
 
-    assert(ctrl || !strcmp(name, "apple,dapf-r20"));
+    assert(ctrl || r0 || !strcmp(name, "apple,dapf-r20"));
     for (int i = 0; i < nr; ++i)
-        values[i] = ctrl ? 0x33u + 2 * i : 3u;
+        values[i] = ctrl ? 0x33u + 2 * i : (r0 ? 0x35u : 3u);
     return 0;
 }
 '''
@@ -113,8 +120,12 @@ static void row(const char *name, bool ranges, int nr, bool r20, int ctrl, bool 
         assert(dart.dapf_count==(unsigned)nr/2 && allocations==3);
         assert(dart.dapf_ranges[0]==0x1000);
         assert(dart.dapf_r20[0]==(r20 ? 3u : 1u));
-        for (unsigned int i = 0; i < dart.dapf_count; ++i)
-            assert(dart.dapf_ctrl[i] == (ctrl >= 0 ? 0x33u + 2 * i : 0x31u));
+        for (unsigned int i = 0; i < dart.dapf_count; ++i) {
+            u32 expected_ctrl = r0_count == nr / 2 ? 0x35u : 0x31u;
+            if (ctrl >= 0)
+                expected_ctrl = 0x33u + 2 * i;
+            assert(dart.dapf_ctrl[i] == expected_ctrl);
+        }
     }
     free(dart.dapf_ranges);
     free(dart.dapf_ctrl);
@@ -138,6 +149,12 @@ int main(void)
     row("short ctrl array", true, 4, false, 1, false, 0x100, false, -EINVAL, 1);
     row("long ctrl array", true, 4, false, 3, false, 0x100, false, -EINVAL, 1);
     row("explicit replay with valid data", true, 2, false, -1, true, 0x100, false, 0, 1);
+    r0_count = 1;
+    row("orphan r0", false, 0, false, -1, false, 0x100, false, -EINVAL, 0);
+    row("short r0 keeps default", true, 4, false, -1, false, 0x100, false, 0, 1);
+    r0_count = 2;
+    row("r0 config words", true, 4, false, -1, false, 0x100, false, 0, 1);
+    row("ctrl overrides r0", true, 4, false, 2, false, 0x100, false, 0, 1);
     puts("DAPF parser optional/rejection controls passed");
     return 0;
 }
@@ -147,10 +164,12 @@ int main(void)
 MUTATIONS = {
     'ignore-replay': ('of_property_read_bool(np, "apple,restore-on-power-up")', 'false'),
     'ignore-orphan': ('of_property_present(np, "apple,dapf-r20")', 'false'),
+    'ignore-orphan-r0': ('of_property_present(np, "apple,dapf-r0") ||', 'false ||'),
+    'ignore-r0': ('of_property_count_u32_elems(np, "apple,dapf-r0") == dart->dapf_count', 'false'),
     'ignore-orphan-ctrl': ('of_property_present(np, "apple,dapf-ctrl") ||', 'false ||'),
     'skip-ctrl-length': ('of_property_count_u32_elems(np, "apple,dapf-ctrl") != dart->dapf_count',
                          'false'),
-    'ignore-ctrl': ('if (of_property_present(np, "apple,dapf-ctrl"))', 'if (false)'),
+    'ignore-ctrl': ('if (dart->dapf_has_ctrl)', 'if (false)'),
     'wrong-default-ctrl': ('dart->dapf_ctrl[i] = DART_DAPF_CONFIG;', 'dart->dapf_ctrl[i] = 0;'),
 }
 

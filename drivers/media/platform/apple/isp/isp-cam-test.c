@@ -1115,6 +1115,45 @@ static void isp_test_failed_fw_stop_lights_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 1);
 }
 
+static void isp_test_setfile_platform_select(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct apple_isp_hw hw_h17 = {
+		.fw_abi = ISP_FW_ABI_H17,
+	};
+	static const struct {
+		const struct apple_isp_hw *hw;
+		u32 version;
+		u32 platform;
+		enum isp_sensor_id expected;
+	} cases[] = {
+		{ &hw_legacy, 0x558, 0x0e, ISP_IMX558_1922_02 },
+		{ &hw_legacy, 0x558, 0x12, ISP_IMX558_1921_01 },
+		{ &hw_legacy, 0x558, 0x03, ISP_IMX558_1921_01 },
+		{ &hw_legacy, 0x558, 0x0f, ISP_IMX558_1921_01 },
+		{ &hw_h17,    0x558, 0x70, ISP_IMX558_1925_03 },
+		{ &hw_h17,    0x558, 0x00, ISP_IMX558_1925_03 },
+		{ &hw_h17,    0x958, 0x05, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0x17, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0xba, ISP_IMX958_2226_01 },
+		{ &hw_h17,    0x958, 0xb9, ISP_IMX958_2224_01 },
+		{ &hw_legacy, 0x364, 0x03, ISP_IMX364_8720_01 },
+		{ &hw_legacy, 0x248, 0x01, ISP_IMX248_1820_01 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		isp->hw = cases[i].hw;
+		isp->platform_id = cases[i].platform;
+		isp_get_format(isp, 0)->version = cases[i].version;
+		KUNIT_EXPECT_EQ(test, isp_ch_get_sensor_id(isp, 0), 0);
+		KUNIT_EXPECT_EQ(test, isp_get_format(isp, 0)->id,
+				cases[i].expected);
+	}
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -1134,6 +1173,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_temporal_filter_off),
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_snf_radial),
+	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_set_fails_still_streams),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
 	KUNIT_CASE(isp_test_no_indicator_still_streams),

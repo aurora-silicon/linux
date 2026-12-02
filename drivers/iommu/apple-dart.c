@@ -424,6 +424,7 @@ struct apple_dart {
 	u32 *dapf_ctrl;
 	u32 *dapf_r20;
 	unsigned int dapf_count;
+	bool dapf_has_ctrl;
 	/*
 	 * T8020 layout: the entries the loader left programmed, read back at probe, and how
 	 * many of them, through the last enabled one. Written back after a sleep.
@@ -5856,6 +5857,7 @@ static void apple_dart_sleep_cfg_read(struct apple_dart *dart, u32 *cfg)
  * per range, 0x40 apart, written in the order the loader writes them.
  * apple,dapf-ranges gives start and end pairs from the ADT's dapf-instance-0.
  * apple,dapf-ctrl and apple,dapf-r20 give each entry's control and last words.
+ * apple,dapf-r0 provides the same control words when apple,dapf-ctrl is absent.
  */
 #define DART_DAPF_LOCK		0x208
 #define DART_DAPF_LOCKED	BIT(2)
@@ -5976,6 +5978,7 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 	if (!of_property_present(np, "apple,dapf-ranges")) {
 		if (of_property_present(np, "apple,dapf-r20") ||
 		    of_property_present(np, "apple,dapf-ctrl") ||
+		    of_property_present(np, "apple,dapf-r0") ||
 		    of_property_read_bool(np, "apple,restore-on-power-up"))
 			return dev_err_probe(dev, -EINVAL,
 					     "DAPF replay requested without apple,dapf-ranges\n");
@@ -6008,7 +6011,8 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 		dart->dapf_ctrl[i] = DART_DAPF_CONFIG;
 		dart->dapf_r20[i] = 1;
 	}
-	if (of_property_present(np, "apple,dapf-ctrl")) {
+	dart->dapf_has_ctrl = of_property_present(np, "apple,dapf-ctrl");
+	if (dart->dapf_has_ctrl) {
 		if (of_property_count_u32_elems(np, "apple,dapf-ctrl") != dart->dapf_count)
 			return dev_err_probe(dev, -EINVAL,
 					     "apple,dapf-ctrl length must match apple,dapf-ranges\n");
@@ -6016,6 +6020,8 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 						 dart->dapf_count);
 		if (ret)
 			return ret;
+	} else if (of_property_count_u32_elems(np, "apple,dapf-r0") == dart->dapf_count) {
+		of_property_read_u32_array(np, "apple,dapf-r0", dart->dapf_ctrl, dart->dapf_count);
 	}
 	if (of_property_count_u32_elems(np, "apple,dapf-r20") == dart->dapf_count)
 		of_property_read_u32_array(np, "apple,dapf-r20", dart->dapf_r20, dart->dapf_count);
@@ -6026,7 +6032,8 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 /* Entry 0 as written: the end reads back with its low two bits set. */
 static bool apple_dart_dapf_holds(struct apple_dart *dart)
 {
-	return (readl(dart->dapf) & 0xff) == (dart->dapf_ctrl[0] & 0xff) &&
+	return (!dart->dapf_has_ctrl ||
+		(readl(dart->dapf) & 0xff) == (dart->dapf_ctrl[0] & 0xff)) &&
 	       readq(dart->dapf + 0x08) == dart->dapf_ranges[0] &&
 	       (readq(dart->dapf + 0x10) | 3) == (dart->dapf_ranges[1] | 3);
 }
