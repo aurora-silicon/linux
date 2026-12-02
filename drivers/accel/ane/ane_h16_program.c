@@ -1229,6 +1229,31 @@ static int h16_program_bind(const struct ane_h16_program *p,
 	return ret;
 }
 
+/*
+ * Fill the EXECUTE list once the DVAs, the declared sizes and the scratch are
+ * final. H17 checks each descriptor against the size the generic section
+ * declared for its buffer at LOAD and asserts in its program manager when it
+ * is smaller (relu64: section 0x1000 of a declared 0x4000 surface), so H17
+ * descriptors carry the declared size. H16 keeps the whole HWX section, which
+ * is what ran MobileNet on the J616s; the two agree there (0x4c000). The
+ * declared size lies between the tensor span and the mapped allocation.
+ * Userspace still sees and copies the span, kept in p->resources. A replay
+ * reuses the same mappings, so the list stays valid across it.
+ */
+static void h16_exec_buffers(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+
+	for (i = 0; i < p->resource_count; i++) {
+		p->exec_buffers[i] = p->resources[i].buffer;
+		p->exec_buffers[i].size = s->transport->soc->chip_family >= 17 ?
+					  p->declared[i] : p->hwx.surfaces[i].section.size;
+	}
+	if (p->has_scratch)
+		p->exec_buffers[i++] = p->scratch;
+	p->exec_count = i;
+}
+
 static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 			   const void *const aux[ANE_H16_AUX_COUNT],
 			   const size_t aux_size[ANE_H16_AUX_COUNT],
@@ -1307,6 +1332,7 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		};
 		p->has_scratch = true;
 	}
+	h16_exec_buffers(s, p);
 	ret = ane_h16_load_slots(hwx, &p->plan, layout, p->slots);
 	if (ret)
 		return ret;
@@ -1850,7 +1876,6 @@ static void h16_count_begin(struct ane_h16_session *s, bool *counted, u64 *ticke
 
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
-	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES_MAX + 1];
 	struct h16_request r = { .trace.last_state = U32_MAX };
 	struct ane_h16_pending *request = &r.pending;
 	struct h16_execute_trace *trace = &r.trace;
@@ -1859,7 +1884,6 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	size_t length;
 	u8 *command;
 	const u8 *reply = NULL;
-	unsigned int i;
 	u64 deadline, polls, t0, gate_open, t1 = 0, t2 = 0, t3, end;
 	u64 entry = h16_now(s);
 	bool counted = false;
@@ -1881,22 +1905,9 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	ret = ane_h16_resources_validate(&p->hwx, p->resources, p->resource_count);
 	if (ret)
 		return ret;
-	/*
-	 * H17 checks each descriptor against the size the generic section
-	 * declared for its buffer at LOAD and asserts in its program manager
-	 * when it is smaller (relu64: section 0x1000 of a declared 0x4000
-	 * surface), so H17 descriptors carry the declared size. H16 keeps the
-	 * whole HWX section, which is what ran MobileNet on the J616s; the two
-	 * agree there (0x4c000). The declared size lies between the tensor span
-	 * and the mapped allocation. Userspace still sees and copies the span.
-	 */
-	for (i = 0; i < p->resource_count; i++) {
-		buffers[i] = p->resources[i].buffer;
-		buffers[i].size = s->transport->soc->chip_family >= 17 ? p->declared[i] :
-				  p->hwx.surfaces[i].section.size;
-	}
-	if (p->has_scratch)
-		buffers[i++] = p->scratch;
+	/* Built at LOAD (h16_exec_buffers()); nothing is filled per request. */
+	if (p->exec_count != p->resource_count + (p->has_scratch ? 1 : 0))
+		return -EINVAL;
 	length = ANE_H16_EXECUTE_BASE_SIZE + p->bar_count * ANE_H16_CUSTOM_BAR_STRIDE;
 	if (length > sizeof(s->exec_cmd_buf))
 		return -EINVAL;
@@ -1926,8 +1937,8 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	if (ret)
 		goto fail;
 	call.key = request->key;
-	call.buffers = buffers;
-	call.buffer_count = p->resource_count + (p->has_scratch ? 1 : 0);
+	call.buffers = p->exec_buffers;
+	call.buffer_count = p->exec_count;
 	/*
 	 * The first request of a program on the engine, the first one after boot
 	 * included, takes the queued path once: only EXELOOP sets up the BAR
