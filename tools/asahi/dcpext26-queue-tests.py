@@ -76,7 +76,7 @@ struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
  void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
- struct {int lock,timeout,backlight_retry,callback_count;void *owner;unsigned long deadline;unsigned queued;bool presentation_paused,backlight_queued,stopped;struct work_struct work;struct list_head pending,dropped;struct iomfb_transaction *active;struct iomfb_scanout_h17p *scanout,*next_scanout;} iomfb;
+ struct {int lock,timeout,backlight_retry,callback_count;void *owner;unsigned long deadline;unsigned queued;bool presentation_paused,peer_paused,backlight_queued,stopped;struct work_struct work;struct list_head pending,dropped;struct iomfb_transaction *active;struct iomfb_scanout_h17p *scanout,*next_scanout;} iomfb;
  struct {bool pending;} present_state_h17p;struct {bool valid;} mode_state;struct {bool connected;} *connector;
  struct {void *data;} chunks;bool native,crashed,ext26_control_pending,ext26_blanked,ext26_normal,ext26_early_complete;
  unsigned ext26_epochs;u64 ext26_retained_bytes;struct list_head ext26_retained;
@@ -99,8 +99,8 @@ names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_queue_advance', 'iomfb_queue_work', 'iomfb_queue']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
-b = s.index('\nvoid dcp_flush(', a)
-code += '\n' + s[a:b]
+b = s.index('\n}', s.index('iomfb_atomic_release(')) + 2
+code += '\n' + s[a:b] + '\n' + function('iomfb_queue_atomic')
 code += r'''
 static void setup(struct apple_dcp *d){
  INIT_LIST_HEAD(&d->iomfb.pending);INIT_LIST_HEAD(&d->iomfb.dropped);INIT_LIST_HEAD(&d->ext26_retained);

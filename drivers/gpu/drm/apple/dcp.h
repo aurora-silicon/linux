@@ -81,9 +81,11 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);
 int dcp_peer_stop_v27(struct apple_dcp *dcp);
+int dcp_peer_stop_wait_v27(struct apple_dcp *dcp, unsigned int timeout_ms);
 struct apple_dcp *dcp_peer_scanout_v27(struct apple_dcp *dcp);
 void dcp_peer_swap_armed_v27(struct apple_dcp *dcp, u32 id);
 void dcp_peer_swap_failed_v27(struct apple_dcp *dcp);
+void dcp_peer_record_retired_v27(struct apple_dcp *dcp, u32 swap_id);
 bool dcp_peer_swap_complete_v27(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown,
 				void (*report)(struct apple_dcp *, u32, ktime_t, bool));
 int dcp_set_crc(struct drm_crtc *crtc, bool enabled);
@@ -167,7 +169,7 @@ void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
 			unsigned int base_ms);
 void dcp_external_retry_work(struct work_struct *work);
-void dcp_external_sink_irq(struct apple_dcp *dcp);
+void dcp_dptx_sink_irq(struct apple_dcp *dcp);
 void dcp_tb_event_work(struct work_struct *work);
 void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);
@@ -176,6 +178,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
+int dcp_t6041_s2idle(bool start);
 bool dcp_t6040_relinks(void);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);

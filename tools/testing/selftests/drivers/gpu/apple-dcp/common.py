@@ -52,11 +52,14 @@ def tipd_pm_header(root):
     # Host integer types; a repeated identical typedef is valid C11.
     header = header.replace('#include <linux/types.h>',
         '#include <stdint.h>\ntypedef uint32_t u32;')
-    # Units that model probe, not DP status updates, leave cd321x_dp_send() unused.
+    # Units that model probe, not DP status updates, leave DP helpers unused.
     header = header.replace('static inline enum cd321x_dp_send cd321x_dp_send(',
         'static inline __attribute__((unused)) enum cd321x_dp_send cd321x_dp_send(')
-    # The host units need the status bit, not kernel USB declarations.
+    header = header.replace('static inline bool cd321x_dp_sid_coalesced_hpd_low(',
+        'static inline __attribute__((unused)) bool cd321x_dp_sid_coalesced_hpd_low(')
+    # The host units need the status bits, not kernel USB declarations.
     header = header.replace('#include <linux/usb/typec_dp.h>',
+        '#ifndef DP_STATUS_HPD_STATE\n#define DP_STATUS_HPD_STATE (1U << 7)\n#endif\n'
         '#ifndef DP_STATUS_IRQ_HPD\n#define DP_STATUS_IRQ_HPD (1U << 8)\n#endif')
     # Single line: probe-mux-pm-dispatch filters duplicate definitions per line.
     return header.replace('#include <linux/minmax.h>',

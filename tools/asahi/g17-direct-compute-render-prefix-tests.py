@@ -70,9 +70,11 @@ def build_harness(mutation=None):
     )
 
     if mutation == 'bail-on-render-seen':
+        target = 'if bound_count == 0\n            || bound_count > '
+        assert direct_fn.count(target) == 1, 'mutation target missing in compute_direct()'
         direct_fn = direct_fn.replace(
-            'if (has_sources && !m5)\n            || bound_count == 0',
-            'if (has_sources && !m5)\n            || self.context.render_seen()\n            || bound_count == 0',
+            target,
+            'if bound_count == 0\n            || self.context.render_seen()\n            || bound_count > ',
             1,
         )
     elif mutation == 'skip-render-prefix':
