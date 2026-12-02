@@ -1401,20 +1401,26 @@ static void dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	}
 }
 
+int dcp_push_try(struct apple_dcp *dcp, bool oob,
+		 const struct dcp_method_entry *call, u32 in_len, u32 out_len,
+		 void *data, dcp_callback_t cb, void *cookie)
+{
+	/* Reply chains stay on the serialized receiver; callers enqueue copies. */
+	if (iomfb_uses_queue(dcp) && READ_ONCE(dcp->iomfb.owner) != current)
+		return iomfb_queue_command(dcp, oob, call, in_len, out_len,
+					   data, cb, cookie);
+
+	dcp_push_context(dcp, dcp_call_context(dcp, oob), call,
+			 in_len, out_len, data, cb, cookie);
+	return 0;
+}
+
 void dcp_push(struct apple_dcp *dcp, bool oob,
 	      const struct dcp_method_entry *call, u32 in_len, u32 out_len,
 	      void *data, dcp_callback_t cb, void *cookie)
 {
-	/* Reply chains stay on the serialized receiver; callers enqueue copies. */
-	if (iomfb_uses_queue(dcp) && READ_ONCE(dcp->iomfb.owner) != current) {
-		if (iomfb_queue_command(dcp, oob, call, in_len, out_len,
-					data, cb, cookie))
-			WRITE_ONCE(dcp->crashed, true);
-		return;
-	}
-
-	dcp_push_context(dcp, dcp_call_context(dcp, oob), call,
-			 in_len, out_len, data, cb, cookie);
+	if (dcp_push_try(dcp, oob, call, in_len, out_len, data, cb, cookie))
+		WRITE_ONCE(dcp->crashed, true);
 }
 
 /*
@@ -3778,9 +3784,10 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
 		return 0;
 	if (!READ_ONCE(dcp->iomfb_template_pq) || dcp_is_ext26(dcp)) {
-		/* Fixed 8-bit SDR pipes satisfy any default SDR request with max_bpc >= 8. */
+		/* Fixed 8-bit SDR pipes satisfy default or auto BT.2020 SDR with max_bpc >= 8. */
 		if (req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    (req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
+		     req.colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) &&
 		    req.color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
 		    req.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
 		    (!req.max_bpc || req.max_bpc >= 8))
