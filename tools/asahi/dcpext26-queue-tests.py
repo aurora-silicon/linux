@@ -12,6 +12,8 @@ def function(name):
     a = s.index(name + '(')
     if name == 'ext26_scanout_bytes':
         a = s.rindex('static u64 ext26_scanout_bytes(')
+    elif name == 'iomfb_scanout_prepare_h17p':
+        a = s.index('\n' + name + '(struct apple_dcp') + 1
     else:
         a = s.rfind('\n', 0, a) + 1
     b = s.index('\n}', s.index('{', a)) + 2
@@ -25,6 +27,7 @@ pre = r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 typedef uint32_t u32; typedef uint64_t u64;
 #define SWAP_SURFACES 4
@@ -101,6 +104,25 @@ struct drm_crtc_state;
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *s,struct drm_crtc *c){return NULL;}
 static u32 dcp_pace_ns(struct apple_dcp *d,const struct drm_crtc_state *c){return 0;}
 static bool iomfb_pace_hold(struct apple_dcp *d,struct iomfb_transaction *t){return false;}
+#define BIT(n) (1u << (n))
+struct iomfb_atomic_input {unsigned slots,shown;struct drm_framebuffer *fb[SWAP_SURFACES];bool primary_shown;};
+static void iomfb_atomic_input_put(struct iomfb_atomic_input *in)
+{for(int i=0;i<SWAP_SURFACES;i++){if(in->fb[i])drm_framebuffer_put(in->fb[i]);in->fb[i]=NULL;}}
+static int iomfb_atomic_input_get(struct iomfb_atomic_input *in,struct drm_crtc *c,struct drm_atomic_commit *s)
+{
+ memset(in,0,sizeof(*in));
+ for(int i=0;i<s->count;i++){
+  unsigned slot=s->plane[i].iomfb_surf;
+  if(s->old[i].crtc!=c&&s->new[i].crtc!=c)continue;
+  in->slots|=BIT(slot);
+  if(!s->new[i].fb||!s->new[i].visible)continue;
+  if(s->new[i].crtc==c)in->shown|=BIT(slot);
+  in->fb[slot]=s->new[i].fb;drm_framebuffer_get(s->new[i].fb);
+ }
+ return 0;
+}
+static void iomfb_flush_input_h17p(struct apple_dcp *d,const struct iomfb_atomic_input *in){iomfb_flush_h17p(d,NULL,NULL);}
+#define iomfb_flush_input_v27 iomfb_flush_input_h17p
 '''
 names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',

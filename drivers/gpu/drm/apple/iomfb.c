@@ -1685,22 +1685,31 @@ bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb)
 	return fb->funcs != &apple_drm_client_fb_funcs;
 }
 
+bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
+					 const struct drm_display_mode *phys,
+					 const struct dcp_rect *src_rect,
+					 const struct dcp_rect *dst_rect)
+{
+	if (!mode || !phys || !src_rect || !dst_rect)
+		return false;
+	if (!phys->hdisplay || !phys->vdisplay)
+		return false;
+	return mode->hdisplay == phys->hdisplay &&
+	       mode->vdisplay == phys->vdisplay &&
+	       src_rect->w && src_rect->h &&
+	       src_rect->w == dst_rect->w &&
+	       src_rect->h == dst_rect->h;
+}
+
 bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
 					const struct dcp_rect *src_rect,
 					const struct dcp_rect *dst_rect)
 {
-	const struct drm_display_mode *phys;
-
-	if (!crtc_state || !src_rect || !dst_rect)
+	if (!crtc_state)
 		return false;
-	phys = dcp_crtc_phys_mode(crtc_state);
-	if (!phys->hdisplay || !phys->vdisplay)
-		return false;
-	return crtc_state->mode.hdisplay == phys->hdisplay &&
-	       crtc_state->mode.vdisplay == phys->vdisplay &&
-	       src_rect->w && src_rect->h &&
-	       src_rect->w == dst_rect->w &&
-	       src_rect->h == dst_rect->h;
+	return iomfb_v27_idle_cache_modes_eligible(&crtc_state->mode,
+						   dcp_crtc_phys_mode(crtc_state),
+						   src_rect, dst_rect);
 }
 
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
@@ -6937,15 +6946,82 @@ static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
 	kfree(scanout);
 }
 
+void iomfb_atomic_input_put(struct iomfb_atomic_input *in)
+{
+	unsigned int i;
+
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		if (in->fb[i])
+			drm_framebuffer_put(in->fb[i]);
+		in->fb[i] = NULL;
+	}
+	if (in->commit)
+		drm_crtc_commit_put(in->commit);
+	in->commit = NULL;
+}
+
+/*
+ * Copy what iomfb_flush() and iomfb_scanout_prepare_h17p() read of the commit
+ * for @crtc into @in, with references on its framebuffers and its CRTC commit.
+ * iomfb_atomic_input_put() drops them.
+ */
+int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+			   struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+	struct drm_plane_state *old_state, *new_state, *primary;
+	struct drm_plane *plane;
+	unsigned int slot;
+	int index;
+
+	memset(in, 0, sizeof(*in));
+	for_each_oldnew_plane_in_state(commit, plane, old_state, new_state, index) {
+		struct apple_plane_state *apple_state = to_apple_plane_state(new_state);
+
+		if (old_state->crtc != crtc && new_state->crtc != crtc)
+			continue;
+		slot = to_apple_plane(plane)->iomfb_surf;
+		if (slot >= SWAP_SURFACES) {
+			iomfb_atomic_input_put(in);
+			return -EINVAL;
+		}
+		in->slots |= BIT(slot);
+		if (!new_state->fb || !new_state->visible)
+			continue;
+		if (new_state->crtc == crtc)
+			in->shown |= BIT(slot);
+		if (in->fb[slot])
+			drm_framebuffer_put(in->fb[slot]);
+		in->fb[slot] = new_state->fb;
+		drm_framebuffer_get(new_state->fb);
+		in->surf[slot] = apple_state->surf;
+		in->src_rect[slot] = apple_state->src_rect;
+		in->dst_rect[slot] = apple_state->dst_rect;
+		in->iova[slot] = apple_state->iova;
+	}
+	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
+	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
+
+	drm_mode_copy(&in->mode, &crtc_state->mode);
+	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
+	in->enable = crtc_state->enable;
+	in->active = crtc_state->active;
+	in->planes_changed = crtc_state->planes_changed;
+	in->color_mgmt_changed = crtc_state->color_mgmt_changed;
+	if (crtc_state->ctm) {
+		in->has_ctm = true;
+		memcpy(&in->ctm, crtc_state->ctm->data, sizeof(in->ctm));
+	}
+	if (crtc_state->commit)
+		in->commit = drm_crtc_commit_get(crtc_state->commit);
+	return 0;
+}
+
 static struct iomfb_scanout_h17p *
-iomfb_scanout_prepare_h17p(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			   struct drm_atomic_commit *state)
+iomfb_scanout_prepare_h17p(struct apple_dcp *dcp, const struct iomfb_atomic_input *in)
 {
 	struct iomfb_scanout_h17p *scanout;
-	struct drm_plane *plane;
-	struct drm_plane_state *old_state, *new_state;
 	unsigned int i, slot;
-	int index;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	scanout = kzalloc_obj(*scanout);
@@ -6961,35 +7037,25 @@ iomfb_scanout_prepare_h17p(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		}
 	}
 
-	for_each_oldnew_plane_in_state(state, plane, old_state, new_state, index) {
-		if (old_state->crtc != crtc && new_state->crtc != crtc)
+	for (slot = 0; slot < SWAP_SURFACES; slot++) {
+		if (!(in->slots & BIT(slot)))
 			continue;
-		slot = to_apple_plane(plane)->iomfb_surf;
-		if (slot >= SWAP_SURFACES) {
-			iomfb_scanout_release_h17p(scanout);
-			return NULL;
-		}
 		if (scanout->fb[slot])
 			drm_framebuffer_put(scanout->fb[slot]);
 		scanout->fb[slot] = NULL;
-		if (new_state->crtc == crtc && new_state->visible && new_state->fb) {
-			scanout->fb[slot] = new_state->fb;
-			drm_framebuffer_get(new_state->fb);
+		if (in->shown & BIT(slot)) {
+			scanout->fb[slot] = in->fb[slot];
+			drm_framebuffer_get(in->fb[slot]);
 		}
 	}
-	if (dcp->boot_surface_pending && scanout->fb[0]) {
-		struct drm_plane_state *primary = crtc->primary ?
-			drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
-
-		/*
-		 * Match the explicit slot-zero clear in iomfb_flush() when the
-		 * primary plane is disabled; dcp->iomfb.scanout keeps its own
-		 * reference pinned until completion replaces it.
-		 */
-		if (!primary || primary->crtc != crtc || !primary->visible || !primary->fb) {
-			drm_framebuffer_put(scanout->fb[0]);
-			scanout->fb[0] = NULL;
-		}
+	/*
+	 * Match the explicit slot-zero clear in iomfb_flush() when the primary
+	 * plane is disabled; dcp->iomfb.scanout keeps its own reference pinned
+	 * until completion replaces it.
+	 */
+	if (dcp->boot_surface_pending && scanout->fb[0] && !in->primary_shown) {
+		drm_framebuffer_put(scanout->fb[0]);
+		scanout->fb[0] = NULL;
 	}
 	if (dcp_is_ext26(dcp)) {
 		struct iomfb_scanout_h17p *dropped;
@@ -7648,10 +7714,15 @@ int iomfb_configure_backlight_h17p(struct apple_dcp *dcp, u32 maximum,
 
 struct iomfb_atomic_transaction {
 	struct iomfb_transaction transaction;
+	/*
+	 * Keeps the commit's old states, and the framebuffers they displaced,
+	 * until the present retires. Never read: the next commit frees the
+	 * new states, which can be before this present starts.
+	 */
 	struct drm_atomic_commit *state;
-	struct drm_crtc *crtc;
 	struct apple_dcp *dcp;
 	struct iomfb_scanout_h17p *scanout;
+	struct iomfb_atomic_input input;
 };
 
 static void iomfb_atomic_start(struct apple_dcp *dcp,
@@ -7664,7 +7735,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
-	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, atomic->crtc, atomic->state);
+	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
 	if (!atomic->scanout) {
 		/* Only native26 admission refuses unexposed backing nonfatally. */
 		if (!dcp_is_ext26(dcp))
@@ -7680,9 +7751,9 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		dev_info(dcp->dev, "wake: first new frame, backlight back with it\n");
 	}
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
-		iomfb_flush_v27(dcp, atomic->crtc, atomic->state);
+		iomfb_flush_input_v27(dcp, &atomic->input);
 	else
-		iomfb_flush_h17p(dcp, atomic->crtc, atomic->state);
+		iomfb_flush_input_h17p(dcp, &atomic->input);
 }
 
 static void iomfb_atomic_release(struct iomfb_transaction *transaction)
@@ -7691,6 +7762,7 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 					 struct iomfb_atomic_transaction, transaction);
 
 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
+	iomfb_atomic_input_put(&atomic->input);
 	drm_atomic_commit_put(atomic->state);
 	kfree(atomic);
 }
@@ -7716,14 +7788,12 @@ static struct drm_crtc_commit *iomfb_active_commit_locked(struct apple_dcp *dcp)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 	struct iomfb_atomic_transaction *atomic;
-	struct drm_crtc_state *state;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (!transaction || transaction->start != iomfb_atomic_start)
 		return NULL;
 	atomic = container_of(transaction, struct iomfb_atomic_transaction, transaction);
-	state = drm_atomic_get_new_crtc_state(atomic->state, atomic->crtc);
-	return state && state->commit ? drm_crtc_commit_get(state->commit) : NULL;
+	return atomic->input.commit ? drm_crtc_commit_get(atomic->input.commit) : NULL;
 }
 
 /*
@@ -7880,9 +7950,12 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	atomic->transaction.start = iomfb_atomic_start;
 	atomic->transaction.presentation = true;
 	atomic->transaction.release = iomfb_atomic_release;
-	atomic->state = drm_atomic_commit_get(state);
-	atomic->crtc = crtc;
 	atomic->dcp = dcp;
+	if (iomfb_atomic_input_get(&atomic->input, crtc, state)) {
+		kfree(atomic);
+		goto failed;
+	}
+	atomic->state = drm_atomic_commit_get(state);
 	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	atomic->transaction.pace_ns = crtc_state ? dcp_pace_ns(dcp, crtc_state) : 0;
 	ret = iomfb_queue_admit(dcp, &atomic->transaction,
