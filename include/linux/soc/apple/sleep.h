@@ -240,8 +240,8 @@ bool apple_sleep_debug_link_up(void);
  * lid reads closed. If nothing else woke the SoC, the PM core goes back to sleep once every
  * device has resumed, as macOS does from a dark wake.
  */
-void apple_sleep_lid_closed_wake(void);
-void apple_sleep_port_wake(bool lid_closed);
+void apple_sleep_lid_closed_wake(unsigned int irq);
+void apple_sleep_port_wake(bool lid_closed, unsigned int irq);
 
 /*
  * From the SMC's driver, in its noirq resume: the lid as it reads now, after every
@@ -271,7 +271,7 @@ int apple_sleep_radio_woke(void);
  * From the SMC's driver, in its noirq resume: the SMC woke the AP for the port alone. If
  * this sleep cut the debug link and nothing else woke the SoC, it's a dark wake.
  */
-void apple_sleep_debug_link_cut_wake(void);
+void apple_sleep_debug_link_cut_wake(unsigned int irq);
 
 /* The radio's host has its port back after a real sleep, so the next commit may stop it. */
 void apple_sleep_radio_port_up(void);
@@ -519,11 +519,11 @@ static inline bool apple_sleep_debug_link_up(void)
 	return false;
 }
 
-static inline void apple_sleep_lid_closed_wake(void)
+static inline void apple_sleep_lid_closed_wake(unsigned int irq)
 {
 }
 
-static inline void apple_sleep_port_wake(bool lid_closed)
+static inline void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
 }
 
@@ -545,7 +545,7 @@ static inline int apple_sleep_radio_woke(void)
 	return -ENODATA;
 }
 
-static inline void apple_sleep_debug_link_cut_wake(void)
+static inline void apple_sleep_debug_link_cut_wake(unsigned int irq)
 {
 }
 

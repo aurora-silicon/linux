@@ -155,6 +155,7 @@ extern void suspend_set_ops(const struct platform_suspend_ops *ops);
 extern int suspend_valid_only_mem(suspend_state_t state);
 
 extern unsigned int pm_suspend_global_flags;
+extern unsigned int pm_dark_wake_irq;
 
 #define PM_SUSPEND_FLAG_FW_SUSPEND	BIT(0)
 #define PM_SUSPEND_FLAG_FW_RESUME	BIT(1)
@@ -164,6 +165,7 @@ extern unsigned int pm_suspend_global_flags;
 static inline void pm_suspend_clear_flags(void)
 {
 	pm_suspend_global_flags = 0;
+	pm_dark_wake_irq = 0;
 }
 
 static inline void pm_set_suspend_via_firmware(void)
@@ -181,10 +183,19 @@ static inline void pm_set_suspend_no_platform(void)
 	pm_suspend_global_flags |= PM_SUSPEND_FLAG_NO_PLATFORM;
 }
 
-static inline void pm_set_dark_wake(void)
+static inline void pm_set_dark_wake_irq(unsigned int irq)
 {
 	pm_suspend_global_flags |= PM_SUSPEND_FLAG_DARK_WAKE;
+	if (irq)
+		pm_dark_wake_irq = irq;
 }
+
+static inline void pm_set_dark_wake(void)
+{
+	pm_set_dark_wake_irq(0);
+}
+
+void pm_consume_dark_wake(void);
 
 /**
  * pm_suspend_via_firmware - Check if platform firmware will suspend the system.
@@ -314,7 +325,9 @@ static inline void pm_set_resume_via_firmware(void) {}
 static inline bool pm_suspend_via_firmware(void) { return false; }
 static inline bool pm_resume_via_firmware(void) { return false; }
 static inline bool pm_suspend_no_platform(void) { return false; }
+static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
+static inline void pm_consume_dark_wake(void) {}
 static inline bool pm_dark_wake(void) { return false; }
 static inline bool pm_suspend_default_s2idle(void) { return false; }
 

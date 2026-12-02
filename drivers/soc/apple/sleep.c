@@ -4226,14 +4226,14 @@ EXPORT_SYMBOL_GPL(apple_sleep_debug_link_up);
  * macOS takes the wake for a lid closing during the sleep as a dark one: every driver wakes,
  * the display stays off, and the root domain sleeps again as soon as it sees the lid closed.
  */
-void apple_sleep_lid_closed_wake(void)
+void apple_sleep_lid_closed_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
 	if (!s || !s->smc_woke_alone)
 		return;
 	dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
 
@@ -4241,14 +4241,14 @@ EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
  * macOS leaves a wake for a charger or a cable alone a dark one. With the lid closed
  * nothing there is for the user: sleep again.
  */
-void apple_sleep_port_wake(bool lid_closed)
+void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
 	if (!s || !s->smc_woke_alone || !lid_closed)
 		return;
 	dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
 
@@ -4287,14 +4287,14 @@ EXPORT_SYMBOL_GPL(apple_sleep_radio_woke);
  * events. Sleep again. The link stays down until tipd rearms it at a full wake, so the next
  * entry doesn't cut it.
  */
-void apple_sleep_debug_link_cut_wake(void)
+void apple_sleep_debug_link_cut_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
 	if (!s || !s->smc_woke_alone || !READ_ONCE(sleep_debug_link_cut))
 		return;
 	dev_info(s->dev, "debug link: its cut woke the sleep: dark wake\n");
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_cut_wake);
 

@@ -3739,6 +3739,15 @@ int apple_rtkit_mbox_restore(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_mbox_restore);
 
+unsigned int apple_rtkit_rx_irq(struct apple_rtkit *rtk)
+{
+	if (!rtk || !rtk->mbox || rtk->mbox->irq_recv_not_empty <= 0)
+		return 0;
+
+	return rtk->mbox->irq_recv_not_empty;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_rx_irq);
+
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
 	apple_rtkit_stop_rx(rtk);
