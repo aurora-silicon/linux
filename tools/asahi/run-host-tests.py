@@ -286,6 +286,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
                                      'early-pm-register'), []),
+    # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
+    'dcp-s2r-ext-idle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
+                                     'mark-live-crashed', 'skip-idle-undo',
+                                     'skip-fixed-hdmi-reconnect'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
