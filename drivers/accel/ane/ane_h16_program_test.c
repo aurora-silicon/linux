@@ -2693,7 +2693,7 @@ static void program_h14_declared_span_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->resources[0].buffer.size, span);
 	cpu = p->surfaces[0]->cpu;
 	memset(cpu, 0xa5, declared);
-	ane_h16_session_pad_inputs(&f->s, p);
+	ane_h16_session_sync(&f->s, p, true);
 	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu, 0xa5, span));
 	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu + span, 0, declared - span));
 	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
@@ -2708,7 +2708,7 @@ static void program_h14_declared_span_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, h14_load_declared(g, declared, &q), 0);
 	cpu = q->surfaces[0]->cpu;
 	memset(cpu, 0xa5, declared);
-	ane_h16_session_pad_inputs(&g->s, q);
+	ane_h16_session_sync(&g->s, q, true);
 	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu, 0xa5, declared));
 	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&g->s, q), 0);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(g->exec + 0x60 + 0x20),

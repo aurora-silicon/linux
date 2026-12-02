@@ -906,11 +906,44 @@ static void h16_sync(struct ane_h16_session *s, const struct ane_fw_surface *sur
  * the doorbell (for_device), and the outputs are read fresh after the
  * completion report (!for_device). Caller holds the node lock.
  */
+/*
+ * H14: an input's EXECUTE record covers its declared size, which can extend
+ * past the span userspace copies in (MobileNetV1's input: 0x49800 of a
+ * declared 0x4c000), and an in-place input can be written through its final
+ * page. Zero that tail of every input on each request's pre-device sync,
+ * under the session lock, so the engine never reads stale bytes there. The
+ * declared size was checked against the owned mapping at LOAD.
+ */
+static void h16_pad_inputs(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+
+	if (!s || !p || s->transport->soc->chip_family != 14)
+		return;
+	for (i = 0; i < p->resource_count; i++) {
+		const struct ane_h16_execute_buffer *b = &p->resources[i].buffer;
+		u64 declared = p->declared[i];
+
+		if (p->resources[i].permissions != 1 || !p->surfaces[i] ||
+		    declared <= b->size || b->offset > p->surfaces[i]->size ||
+		    declared > p->surfaces[i]->size - b->offset)
+			continue;
+		memset((u8 *)p->surfaces[i]->cpu + b->offset + b->size, 0, declared - b->size);
+	}
+}
+
+/*
+ * Every EXECUTE entry point (copy, in place, fenced) calls this before and
+ * after the engine, under the session lock. Before it, an H14 input's tail
+ * past the copied span is zeroed first (h16_pad_inputs()).
+ */
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device)
 {
 	unsigned int i;
 
+	if (for_device)
+		h16_pad_inputs(s, p);
 	for (i = 0; i < p->resource_count; i++)
 		if (for_device || p->resources[i].permissions == 2)
 			h16_sync(s, p->surfaces[i], for_device);
@@ -1886,31 +1919,6 @@ static bool h16_wire_declared(const struct ane_h16_session *s)
 	return family >= 17 || family == 14;
 }
 
-/*
- * H14: an input's EXECUTE record covers its declared size, which can extend
- * past the span userspace copies in (MobileNetV1's input: 0x49800 of a
- * declared 0x4c000). Zero that tail of every input before the request's
- * write-back, so the engine never reads stale bytes there. The declared size
- * was checked against the owned mapping at LOAD.
- */
-void ane_h16_session_pad_inputs(struct ane_h16_session *s, struct ane_h16_program *p)
-{
-	unsigned int i;
-
-	if (!s || !p || s->transport->soc->chip_family != 14)
-		return;
-	for (i = 0; i < p->resource_count; i++) {
-		const struct ane_h16_execute_buffer *b = &p->resources[i].buffer;
-		u64 declared = p->declared[i];
-
-		if (p->resources[i].permissions != 1 || !p->surfaces[i] ||
-		    declared <= b->size || b->offset > p->surfaces[i]->size ||
-		    declared > p->surfaces[i]->size - b->offset)
-			continue;
-		memset((u8 *)p->surfaces[i]->cpu + b->offset + b->size, 0, declared - b->size);
-	}
-}
-EXPORT_SYMBOL_GPL(ane_h16_session_pad_inputs);
 
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
@@ -1955,7 +1963,7 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	 * J616s; the two agree there (0x4c000). The declared size lies between
 	 * the tensor span and the mapped allocation (checked again by the
 	 * encoder against the owned mapping). Userspace still sees and copies
-	 * the span; ane_h16_session_pad_inputs() zeroes an input's tail.
+	 * the span; ane_h16_session_sync() zeroes an input's tail.
 	 */
 	for (i = 0; i < p->resource_count; i++) {
 		buffers[i] = p->resources[i].buffer;
