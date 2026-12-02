@@ -1423,9 +1423,8 @@ impl RootV27_2 {
             put32(control.as_mut_slice(), 0x4c24, 1);
             owners.push(flush, GFP_KERNEL)?;
         }
-        // The firmware window mirrors only the kernel page tables that exist when it is
-        // installed. Keep one allocation of the GPU read-write range alive from here, so the
-        // tables that later hold the parameter-buffer lists are already visible to the firmware.
+        // Keep one allocation of the GPU read-write range alive from boot so its first L2
+        // table is present in the initial mirror; subsequent L2 tables are mirrored dynamically.
         owners.push(alloc.gpu.array_empty::<u8>(0x4000)?, GFP_KERNEL)?;
         let mut power = alloc.shared.array_empty::<u8>(0x6a0)?;
         {
@@ -1667,7 +1666,9 @@ impl RootV27_2 {
             (0xad8, samples), (0x2200, a.unk_6fc.to_bits()),
             (0xa48, max_state),
             (0xb38, a.perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
-            (0xb44, a.perf_boost_ce_step), (0xb58, a.perf_filter_drop_threshold),
+            (0xb44, a.perf_boost_ce_step), (0xb48, a.perf_reset_iters),
+            (0xb4c, 1), (0xb50, a.unk_774), (0xb54, a.unk_778),
+            (0xb58, a.perf_filter_drop_threshold),
             (0xb5c, a.perf_filter_a_neg.to_bits()), (0xb60, a.perf_filter_a2_neg.to_bits()),
             (0xb64, a.perf_filter_a.to_bits()), (0xb68, a.perf_filter_a2.to_bits()),
             (0xb74, a.perf_integral_min_clamp.to_bits()), (0xb78, a.unk_79c.to_bits()),
