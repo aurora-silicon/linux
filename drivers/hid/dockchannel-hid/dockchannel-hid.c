@@ -18,6 +18,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/dockchannel.h>
 #include <linux/soc/apple/rtkit-helper.h>
 #include <linux/string.h>
@@ -2355,11 +2356,25 @@ static int dockchannel_hid_resume(struct device *dev)
 	return ret;
 }
 
-/* After a restore from disk, also resynchronise the receive ring. */
+/*
+ * After a restore from disk, also resynchronise the receive ring. A cold boot left MTP halted
+ * under its helper: HID is probed again after the helper's own reprobe started MTP.
+ */
 static int dockchannel_hid_restore(struct device *dev)
 {
 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+	int ret;
 
+	if (IS_ENABLED(CONFIG_HIBERNATION) && pm_hibernate_restored_cold() && dchid->helper_link &&
+	    apple_rtkit_helper_halted_underneath(dchid->helper_link->supplier)) {
+		ret = aura_hibernate_reprobe_after_thaw(dev);
+		if (ret)
+			dev_warn(dev, "hibernation restore: MTP halted, HID reprobe not queued (%d)\n",
+				 ret);
+		else
+			dev_info(dev, "hibernation restore: MTP halted (cold boot), re-probing HID after MTP\n");
+		return 0;
+	}
 	if (dchid->use_rx_ring)
 		WRITE_ONCE(dchid->ring_resync, true);
 	return dockchannel_hid_resume(dev);
