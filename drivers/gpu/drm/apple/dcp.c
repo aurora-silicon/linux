@@ -4487,7 +4487,8 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 	 */
 	if (dcp_is_t8132_ext(dcp)) {
 		dcp_t8132_hpd_low(dcp, port);
-	} else if (dptx_service_available(&dcp->dptxport[port])) {
+	} else if (dptx_service_available(&dcp->dptxport[port]) &&
+		   READ_ONCE(dcp->dptxport[port].connected)) {
 		ret = dptxport_set_hpd(dcp->dptxport[port].service, false);
 		if (ret)
 			return ret;
@@ -5969,6 +5970,23 @@ void dcp_typec_end_unplugged_for_sleep(struct apple_dcp *dcp)
 		iomfb_end_unplugged_session_h17p(dcp);
 }
 
+/*
+ * Firmware 27 direct Type-C DP outputs keep their DPTX session across CRTC
+ * DPMS off: IOMFB closes the video interface in _dcp_poweroff(), services sink
+ * IRQ_HPD, parks the PHY link after idle so the monitor enters DPMS standby
+ * cleanly, and retrains the link on the next power-on modeset. Dropping
+ * synthetic HPD and releasing DPTX here instead tears the link down while the
+ * sink is still awake, causing DP Alt Mode monitors to treat it as link loss,
+ * bounce HPD, and step down their advertised link rate/lane count on each
+ * standby cycle.
+ */
+static bool dcp_typec_keep_dptx_on_dpms(struct apple_dcp *dcp)
+{
+	return dcp_is_typec_output(dcp) &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       !dcp_is_usb4_output(dcp);
+}
+
 void dcp_poweroff(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -6054,6 +6072,12 @@ void dcp_poweroff(struct platform_device *pdev)
 			_dcp_poweroff(dcp, pipe_unplugged);
 			return;
 		}
+	}
+
+	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
+		cancel_delayed_work(&dcp->typec_reconnect_wq);
+		_dcp_poweroff(dcp, false);
+		return;
 	}
 
 	/*
