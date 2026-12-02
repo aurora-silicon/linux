@@ -46,6 +46,11 @@
 struct ane_h16_accel {
 	struct drm_device drm;
 	struct ane_h16_session *session;
+	/*
+	 * The static platform of the engine, read once at register. Runtime
+	 * resume rewrites the transport, so unlocked readers use this copy.
+	 */
+	const struct ane_fw_platform *soc;
 	/* Ordered queue for H16_EXEC_SYNC. */
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
@@ -221,10 +226,9 @@ static int ane_h16_file_lock(struct ane_h16_accel_file *f, bool nonblock)
  */
 static u32 ane_h16_max_surfaces(const struct ane_h16_accel *a)
 {
-	const struct ane_fw_transport *t = a->session ? a->session->transport : NULL;
 	u32 surfaces, outputs;
 
-	ane_h16_hwx_limits(t && t->soc ? t->soc->hwx_subtype : 0, &surfaces, &outputs);
+	ane_h16_hwx_limits(a->soc ? a->soc->hwx_subtype : 0, &surfaces, &outputs);
 	return surfaces;
 }
 
@@ -232,7 +236,7 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 				  struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
-	const struct ane_fw_platform *soc = a->session->transport->soc;
+	const struct ane_fw_platform *soc = a->soc;
 	struct drm_ane_get_caps *args = data;
 	u32 surfaces, outputs;
 	int idx;
@@ -242,6 +246,10 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 	if (args->flags || args->pad) {
 		drm_dev_exit(idx);
 		return -EINVAL;
+	}
+	if (!soc) {
+		drm_dev_exit(idx);
+		return -ENODEV;
 	}
 	ane_h16_hwx_limits(soc->hwx_subtype, &surfaces, &outputs);
 	*args = (struct drm_ane_get_caps) {
@@ -420,17 +428,16 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		drm_dev_exit(idx);
 		return -EINVAL;
 	}
+	ret = ane_h16_load_admit(a, f, nonblock);
+	drm_dev_exit(idx);
+	if (ret)
+		return ret;
 	/* The parsed HWX it holds is too large for the stack. */
 	snapshot = kzalloc_obj(*snapshot);
 	if (!snapshot) {
-		drm_dev_exit(idx);
-		return -ENOMEM;
-	}
-	ret = ane_h16_load_admit(a, f, nonblock);
-	drm_dev_exit(idx);
-	if (ret) {
-		kfree(snapshot);
-		return ret;
+		ret = -ENOMEM;
+		mutex_lock(&f->lock);
+		goto unlock;
 	}
 	/*
 	 * No lock or DRM SRCU read-side section is held while user memory is
@@ -528,7 +535,7 @@ unlock:
 	if (entered)
 		drm_dev_exit(idx);
 	/* A consumed snapshot was moved into the program and reads as empty. */
-	if (snapshot->bytes)
+	if (snapshot && snapshot->bytes)
 		ane_h16_hwx_snapshot_destroy(snapshot);
 	kfree(snapshot);
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++)
@@ -2006,6 +2013,7 @@ ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 	if (IS_ERR(a))
 		return a;
 	a->session = session;
+	a->soc = session->transport ? session->transport->soc : NULL;
 	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!a->sync_wq)
 		return ERR_PTR(-ENOMEM);
