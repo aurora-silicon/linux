@@ -4741,7 +4741,8 @@ mod shared_capacity_tests {
         registry.reserve_compute_reclaiming(1002, &mut reclaimed).unwrap();
         assert!(reclaimed.is_some());
         drop(reclaimed);
-        // Compute grows to the full budget left above render_reserve(32) = 114.
+        // Compute grows to one channel per open queue, past the 14 QIDs the
+        // headroom for later queues (render_reserve(32) = 114) alone leaves.
         let mut count = 3usize;
         let mut owner = 1003u64;
         while registry.compute_qid_fits() {
@@ -4751,12 +4752,13 @@ mod shared_capacity_tests {
             count += 1;
             owner += 1;
         }
-        assert_eq!(count, super::super::kick::QID_COUNT - super::super::kick::render_reserve(32));
+        assert_eq!(count, slots.len());
+        assert!(count > super::super::kick::QID_COUNT - super::super::kick::render_reserve(32));
         assert!(matches!(registry.compute_readiness(owner, None), Readiness::Channel));
         let mut spare = None;
         assert!(matches!(registry.reserve_compute_reclaiming(owner, &mut spare), Err(EAGAIN)));
         assert!(spare.is_none());
-        assert!(registry.qids.render_fits(slots.len() + 24));
+        assert!(registry.qids.render_fits(slots.len()));
     }
 }
 

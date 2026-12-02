@@ -32,13 +32,16 @@ pub(super) const QID_COUNT: usize = QID_MAX as usize + 1;
 /// may take a free QID only while every open logical queue, and
 /// [`RENDER_HEADROOM`] queues opened later, can still install a dedicated
 /// pair; logical-queue admission refuses a queue whose pair no longer fits.
+/// The headroom for later queues gives way only to one compute channel per
+/// pair in current demand ([`QueueIds::compute_fits`]).
 pub(super) const fn render_reserve(queues: usize) -> usize {
     let queues = queues + RENDER_HEADROOM;
     let max = crate::mmu::MAX_EXECUTION_CONTEXTS as usize;
     2 * if queues < max { queues } else { max } + 2
 }
 /// Logical queues that may still open after compute growth without losing a
-/// dedicated render pair.
+/// dedicated render pair, unless the open queues need those QIDs for one
+/// compute channel each.
 const RENDER_HEADROOM: usize = 24;
 /// The render reserve with every execution context open.
 const FULL_RENDER_RESERVE: usize = render_reserve(crate::mmu::MAX_EXECUTION_CONTEXTS as usize);
@@ -190,9 +193,16 @@ impl QueueIds {
         // always protect every pair in current demand (`2 * pairs + 2`) so
         // compute cannot strand an open queue when live siblings or
         // teardown-held pairs push demand above `queue_limit(self.floor)`.
+        //
+        // The headroom never holds the QIDs that give each pair in current
+        // demand one compute channel. Without them, open clients that all run
+        // compute take each other's idle channels, and every such handover
+        // releases the pool and builds fresh backing, while QIDs stay free.
         let render = self.render_ids();
         let current = 2 * pairs + 2;
-        let with_headroom = render_reserve(pairs).min(FULL_RENDER_RESERVE - self.floor);
+        let with_headroom = render_reserve(pairs)
+            .min(FULL_RENDER_RESERVE - self.floor)
+            .min((QID_COUNT - self.floor).saturating_sub(pairs));
         let reserve = current.max(with_headroom);
         QID_COUNT - self.floor - self.leased + replacement
             > reserve.saturating_sub(render.saturating_sub(replacement))
@@ -371,6 +381,27 @@ mod accounting_tests {
             assert!(!ids.compute_fits(queues));
             assert!(ids.render_fits(queues));
             assert!(!ids.render_fits(queues + 1));
+        }
+    }
+
+    #[test]
+    fn headroom_leaves_each_open_pair_a_compute_channel() {
+        for floor in [0, 4, 32] {
+            let mut ids = KBox::init(QueueIds::new(floor), GFP_KERNEL).unwrap();
+            // The headroom for later queues alone would stop compute below one
+            // channel per open queue; the open queues' own pairs leave room for it.
+            let queues = 30;
+            let headroom = render_reserve(queues).min(FULL_RENDER_RESERVE - floor);
+            assert!(QID_COUNT - floor - headroom < queues);
+            let mut owner = 1;
+            while ids.compute_fits(queues) {
+                let id = ids.reserve_for(owner, DataMaster::Compute, None, queues).unwrap();
+                ids.publish(id).unwrap();
+                owner += 1;
+            }
+            assert_eq!(ids.leased, queues);
+            assert_eq!(ids.reserve_for(owner, DataMaster::Compute, None, queues), Err(ENOSPC));
+            assert!(ids.render_fits(queues));
         }
     }
 

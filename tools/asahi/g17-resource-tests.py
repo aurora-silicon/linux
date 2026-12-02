@@ -232,6 +232,21 @@ def queue_tests(root, source):
      let mut q=fresh();q.reserve_initial_render().unwrap();let initial=q.initial_render;
      let id=q.reserve(1000,DataMaster::Compute,Some(4)).unwrap();assert_eq!(id.qid,4);assert_eq!(q.initial_render,initial);
      println!("initial reservations: full-namespace compute admission restored; physical count unchanged; published and stale identities plus render minimum protected");
+     // The J714s cross_instance row of linux#1964: 36 installed render pairs, 26 compute
+     // channels taken while fewer queues were open, then 35 open queues that all run compute.
+     // The headroom for 24 later queues alone held compute at 26 with 30 QIDs free.
+     let mut q=fresh();q.reserve_initial_render().unwrap();
+     for owner in 3..73 {let id=q.reserve(owner,if owner%2==0 {DataMaster::Tiling}else{DataMaster::Fragment},None).unwrap();q.publish(id).unwrap();}
+     for owner in 1000..1026 {let id=q.reserve_for(owner,DataMaster::Compute,None,20).unwrap();q.publish(id).unwrap();}
+     let open=35;let mut compute=26;
+     while let Ok(id)=q.reserve_for(1000+compute as u64,DataMaster::Compute,None,open) {q.publish(id).unwrap();compute+=1;}
+     assert_eq!(compute,open,"each open queue keeps a compute channel");
+     assert!((QID_COUNT-q.leased)/2>=10,"ten later queues still get render pairs");
+     // With every execution context open, compute still keeps only its floor.
+     let mut q=fresh();let all=queue_limit(0) as usize;let mut compute=0;
+     while q.reserve_for(2000+compute as u64,DataMaster::Compute,None,all).is_ok() {compute+=1;}
+     assert_eq!(compute,QID_COUNT-FULL_RENDER_RESERVE);
+     println!("compute headroom: open queues each keep a compute channel; full context budget keeps the compute floor");
 
     }
     '''
