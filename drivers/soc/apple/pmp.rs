@@ -1019,9 +1019,10 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
     check_bootargs_uuid: true,
     coreanalytics: Ep7::Always,
     // 26.6.2 firmware (J616C): __DATA at 0x500761000, 0x7d000 bytes; the 27.2 firmware has it at
-    // 0x62000. Kept across a real sleep.
+    // 0x62000, so its offset comes from the SRAM header (word 0x234), as on the T8132. Kept
+    // across a real sleep.
     sram_backup: Some((0x61000, 0x7d000)),
-    sram_backup_data: false,
+    sram_backup_data: true,
     self_ack_start: false,
     confirm_ioreg_len: false,
 };
@@ -1050,6 +1051,15 @@ const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     sram_backup_data: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
+};
+
+/// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
+/// (the ADT's second segment, offset 0x2f000, size 0x46000 on J413) has to be kept. When the
+/// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
+const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
+    sram_backup: Some((0x2f000, 0x46000)),
+    confirm_ioreg_len: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8122: the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
@@ -1085,6 +1095,7 @@ kernel::of_device_table!(
     OF_TABLE,
     <PmpDriver as platform::Driver>::IdInfo,
     [
+        (of::DeviceId::new(c"apple,t8112-pmp-v2"), &HW_CFG_T8112),
         (of::DeviceId::new(c"apple,t8122-pmp-v2"), &HW_CFG_T8122),
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &HW_CFG_T8132),
         (of::DeviceId::new(c"apple,t8140-pmp-v2"), &HW_CFG_T8140),

@@ -51,4 +51,9 @@ int apple_dart_v27_check(struct apple_dart_v27_lease *);
 /* physical initiators stopped by the caller; never disables an unknown SID. */
 int apple_dart_v27_stop_atomic(struct apple_dart_v27_lease *);
 int apple_dart_v27_finish(struct apple_dart_v27_lease *, bool stopped);
+
+struct apple_dart_v27_cycle;
+int apple_dart_v27_cycle_off(struct device *provider, struct device *owner,
+			     struct apple_dart_v27_cycle **cycle);
+int apple_dart_v27_cycle_on(struct apple_dart_v27_cycle *cycle);
 #endif
