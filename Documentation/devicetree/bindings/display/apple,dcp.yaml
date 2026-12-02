@@ -190,6 +190,8 @@ properties:
       PMGR bandwidth scratch resource, display index and offset. On the T8132
       external DCPs it is the pipe's 8-byte realtime bandwidth request slot,
       which lies inside the display register window the index names (disp-4).
+      For the extended firmware-27 bandwidth reply, the slot is also
+      described by its offset from the named firmware display window.
 
   apple,bw-doorbell:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -360,8 +362,13 @@ properties:
 
   apple,t8122-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
-    const: 1
-    description: All external firmware reservations were committed by the loader.
+    enum: [1, 2]
+    description:
+      Set by the boot loader on a T8122 external coprocessor whose firmware
+      it has reserved. 2 is the boot loader's default. 1 is set only when
+      the owner asked for the coprocessor in the boot loader configuration,
+      because kernels that share the display DART unconditionally accept 1
+      and nothing else.
 
   apple,pmp:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -558,6 +565,32 @@ properties:
       - iommus
     additionalProperties: false
 
+  apple,no-shared-display-dart:
+    type: boolean
+    description:
+      The external coprocessor's display DART must stay out of the display
+      subsystem's IOMMU domain. Framebuffers are mirrored through the fbdma
+      child instead, which must be present.
+
+  fbdma:
+    type: object
+    description:
+      The display DART stream an external coprocessor scans framebuffers
+      through, with the display subsystem's DVA window.
+    properties:
+      iommus:
+        maxItems: 1
+      apple,dma-range:
+        $ref: /schemas/types.yaml#/definitions/uint64-array
+        description:
+          Base and size of the display subsystem's DVA window on this stream.
+        minItems: 2
+        maxItems: 2
+    required:
+      - iommus
+      - apple,dma-range
+    additionalProperties: false
+
   panel:
     type: object
     properties:
@@ -582,6 +615,12 @@ properties:
       apple,max-brightness:
         $ref: /schemas/types.yaml#/definitions/uint32
         description: Maximum firmware backlight level.
+      apple,min-brightness:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        minimum: 1
+        description:
+          Lowest level at which the panel shows a lit picture, in the unit
+          of apple,max-brightness.
     required:
       - compatible
     additionalProperties: false
@@ -803,11 +842,21 @@ allOf:
               - required: [route@2]
               - required: [route@3]
     then:
+      description:
+        An empty typec-routes container leaves the Type-C routes to the boot
+        loader. Only a fixed output (an HDMI port's DP PHY and its crossbar
+        output) may be named already; the loader writes the routes after it.
       properties:
-        phys: false
-        phy-names: false
-        mux-controls: false
-        mux-control-names: false
+        phys:
+          maxItems: 1
+        phy-names:
+          items:
+            - const: dp-phy
+        mux-controls:
+          maxItems: 1
+        mux-control-names:
+          items:
+            - const: dp-xbar
         apple,typec-mux-indices: false
         apple,typec-dptx-phys: false
         apple,dptx-die: false
