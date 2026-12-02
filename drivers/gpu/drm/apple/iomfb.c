@@ -7154,6 +7154,11 @@ static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
 	scanout->request.swap.swap_completed &= ~BIT(slot);
 }
 
+/*
+ * Without @shown the firmware completed the present but did not display it
+ * everywhere (a paired firmware 27 present, dcp_peer_frame_complete_v27()): the
+ * scanout it replaced may still be read, and goes to iomfb.dropped.
+ */
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown)
 {
 	struct iomfb_scanout_h17p *scanout = dcp->iomfb.next_scanout;
@@ -7198,7 +7203,10 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown)
 	dcp->iomfb.next_scanout = NULL;
 	if (shown && dcp->camera_ind.has_surf)
 		dcp_indicator_swap_done(dcp, scanout->fb[dcp->camera_ind.surf]);
-	iomfb_scanout_release_h17p(previous);
+	if (!shown && previous)
+		list_add_tail(&previous->link, &dcp->iomfb.dropped);
+	else
+		iomfb_scanout_release_h17p(previous);
 }
 
 bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp)
@@ -7376,13 +7384,21 @@ static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots)
 	}
 }
 
+/*
+ * A present completed without @shown replaced nothing the firmware showed:
+ * every framebuffer it may still read stays referenced, dropped ones and the
+ * camera indicator's, until a displayed present replaces their slots.
+ * Native26 keeps its completion as it was.
+ */
 bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 	u32 slots;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
-	slots = iomfb_present_slots_h17p(dcp, swap_id);
+	if (dcp_is_ext26(dcp))
+		shown = true;
+	slots = shown ? iomfb_present_slots_h17p(dcp, swap_id) : 0;
 	if (transaction) {
 		transaction->completed = true;
 		if (transaction->backlight_reserved) {
@@ -7390,7 +7406,8 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 			transaction->backlight_reserved = false;
 		}
 		if (transaction->brightness_only) {
-			iomfb_retire_indicator_h17p(dcp, dcp->iomfb.scanout);
+			if (shown)
+				iomfb_retire_indicator_h17p(dcp, dcp->iomfb.scanout);
 			iomfb_settle_dropped_h17p(dcp, slots);
 			return false;
 		}
