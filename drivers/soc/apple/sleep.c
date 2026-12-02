@@ -650,6 +650,12 @@ struct apple_sleep_ops {
 	int (*display_stop)(struct apple_sleep *s);
 	/* After the always-on GPU stop, right before SEP's sleep request. */
 	void (*before_enclave)(struct apple_sleep *s);
+	/*
+	 * Optional, for a SoC with early_context and no display_stop: right after the first
+	 * pass of coprocessor stops, past the last refusal. A port that a coprocessor's own
+	 * stop leaves up goes down here. It can't refuse.
+	 */
+	void (*first_stopped)(struct apple_sleep *s);
 	/* After cpu_suspend saved context, before any stopped core loses power. */
 	void (*commit_begin)(struct apple_sleep *s);
 	int (*check)(struct apple_sleep *s);
@@ -6992,8 +6998,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	/* SEP success belongs to irreversible commitment, never cancellation. */
 	s->entry_committed = true;
 	/* No returning error path below this point. */
-	if (!s->soc->ops->display_stop)
+	if (!s->soc->ops->display_stop) {
 		apple_sleep_coprocs_stop(s, true);
+		if (s->soc->ops->first_stopped)
+			s->soc->ops->first_stopped(s);
+	}
 	/* Its driver's stop ran just above; past the last refusal, a failure goes on. */
 	if (late_display) {
 		ret = s->soc->ops->display_off(s);
