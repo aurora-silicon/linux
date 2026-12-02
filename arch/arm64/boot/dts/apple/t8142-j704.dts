@@ -322,6 +322,7 @@
 #include "t8142-j704-peripherals.dtsi"
 #include "t8142-j704-usb.dtsi"
 #include "t8142-j704-avd.dtsi"
+#include "t8142-j813-isp.dtsi"
 #include "t8142-j704-nvme.dtsi"
 #include "t8142-j704-pcie.dtsi"
 #include "t8142-j704-power.dtsi"
