@@ -2036,6 +2036,44 @@ static void apple_dart_test_display_keep(struct kunit *test)
 	}
 }
 
+struct apple_dart_test_dark_writer_ctx {
+	struct delayed_work work;
+	struct apple_dart *dart;
+	bool published;
+};
+
+static struct apple_dart_test_dark_writer_ctx *apple_dart_test_v27_writer_ctx;
+static unsigned int apple_dart_test_v27_flush_calls;
+static bool apple_dart_test_v27_flush_saw_published;
+static unsigned int apple_dart_test_v27_flush_saw_dark_writers;
+
+static void apple_dart_test_dark_writer_fn(struct work_struct *work)
+{
+	struct apple_dart_test_dark_writer_ctx *ctx =
+		container_of(to_delayed_work(work), struct apple_dart_test_dark_writer_ctx, work);
+	unsigned long flags;
+
+	WRITE_ONCE(ctx->published, true);
+	spin_lock_irqsave(&ctx->dart->managed_lock, flags);
+	WRITE_ONCE(ctx->dart->display_tlb_stale, true);
+	ctx->dart->display_dark_writers--;
+	spin_unlock_irqrestore(&ctx->dart->managed_lock, flags);
+}
+
+static int apple_dart_test_v27_cycle_flush_record(struct apple_dart *d)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->managed_lock, flags);
+	apple_dart_test_v27_flush_saw_dark_writers = d->display_dark_writers;
+	spin_unlock_irqrestore(&d->managed_lock, flags);
+	apple_dart_test_v27_flush_saw_published =
+		apple_dart_test_v27_writer_ctx &&
+		READ_ONCE(apple_dart_test_v27_writer_ctx->published);
+	apple_dart_test_v27_flush_calls++;
+	return 0;
+}
+
 static int apple_dart_test_v27_cycle_flush_timeout(struct apple_dart *d)
 {
 	return -ETIMEDOUT;
@@ -2060,9 +2098,12 @@ static int apple_dart_test_v27_cycle_off(struct apple_dart *dart,
 
 static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 {
+	struct apple_dart_test_dark_writer_ctx writer_ctx;
 	struct apple_dart_v27_cycle *cycle = NULL;
 	struct apple_dart *dart;
 	struct device *owner;
+	const u32 busy_cmd = DART_T8110_TLB_CMD_BUSY |
+			     FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID);
 
 	owner = kunit_device_register(test, "apple-dart-v27-cycle-owner");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, owner);
@@ -2081,9 +2122,73 @@ static void apple_dart_test_v27_cycle_errors(struct kunit *test)
 	dart->display_writers = 0;
 
 	/*
+	 * Busy TLB command port during cycle_off() rollback must wait for idle
+	 * before issuing FLUSH_ALL, leave the busy command register untouched,
+	 * and keep the DART dark, gated, and marked stale.
+	 */
+	writel(FIELD_PREP(DART_T8110_PARAMS2_READ_PORTS, 1), dart->regs + DART_PARAMS2);
+	writel(busy_cmd, dart->regs + DART_T8110_TLB_CMD);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, cycle);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), busy_cmd);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+
+	/*
+	 * In-flight dark writer during cycle_on() release must drain before the
+	 * final TLB flush runs and before display_dark/commands_gated clear.
+	 */
+	writel(0, dart->regs + DART_T8110_TLB_CMD);
+	dart->display_dark = false;
+	dart->commands_gated = false;
+	dart->display_tlb_stale = false;
+	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cycle);
+	writer_ctx.dart = dart;
+	writer_ctx.published = false;
+	INIT_DELAYED_WORK(&writer_ctx.work, apple_dart_test_dark_writer_fn);
+	apple_dart_test_v27_writer_ctx = &writer_ctx;
+	apple_dart_test_v27_flush_calls = 0;
+	apple_dart_test_v27_flush_saw_published = false;
+	apple_dart_test_v27_flush_saw_dark_writers = 99;
+	dart->display_dark_writers = 1;
+	dart->display_tlb_stale = true;
+	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
+				   apple_dart_test_v27_cycle_flush_record);
+	schedule_delayed_work(&writer_ctx.work, usecs_to_jiffies(2000));
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), 0);
+	flush_delayed_work(&writer_ctx.work);
+	apple_dart_test_v27_writer_ctx = NULL;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, apple_dart_test_v27_flush_saw_published);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_saw_dark_writers, 0U);
+	KUNIT_EXPECT_FALSE(test, dart->display_dark);
+	KUNIT_EXPECT_FALSE(test, dart->commands_gated);
+	KUNIT_EXPECT_FALSE(test, dart->display_tlb_stale);
+
+	/*
+	 * A dark writer that fails to drain must leave the DART dark, gated,
+	 * and stale without running the final flush.
+	 */
+	apple_dart_test_v27_flush_calls = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_test_v27_cycle_off(dart, owner, &cycle), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cycle);
+	dart->display_dark_writers = 1;
+	KUNIT_EXPECT_EQ(test, apple_dart_v27_cycle_on(cycle), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_v27_flush_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->display_dark);
+	KUNIT_EXPECT_TRUE(test, dart->commands_gated);
+	KUNIT_EXPECT_TRUE(test, dart->display_tlb_stale);
+	dart->display_dark_writers = 0;
+
+	/*
 	 * Idle-check rollback whose TLB flush times out must leave the DART
 	 * dark, gated, and marked stale rather than live with a dirty TLB.
 	 */
+	dart->display_dark = false;
+	dart->commands_gated = false;
+	dart->display_tlb_stale = false;
 	kunit_activate_static_stub(test, apple_dart_v27_cycle_flush,
 				   apple_dart_test_v27_cycle_flush_timeout);
 	writel(0, dart->regs + DART_PARAMS2);

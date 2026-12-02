@@ -574,47 +574,72 @@ static int apple_dart_v27_cycle_flush(struct apple_dart *d)
 	KUNIT_STATIC_STUB_REDIRECT(apple_dart_v27_cycle_flush, d);
 #endif
 	spin_lock_irqsave(&d->lock, flags);
-	writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
-	       d->regs + DART_T8110_TLB_CMD);
 	ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
 					!(val & DART_T8110_TLB_CMD_BUSY), 1,
 					DART_T8110_FLUSH_BUSY_TIMEOUT);
+	if (!ret) {
+		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+		       d->regs + DART_T8110_TLB_CMD);
+		ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
+						!(val & DART_T8110_TLB_CMD_BUSY), 1,
+						DART_T8110_FLUSH_BUSY_TIMEOUT);
+	}
 	spin_unlock_irqrestore(&d->lock, flags);
 	return ret;
 }
 
 /*
- * Back to usable: ungated, then lit, so that maps from now on flush as they go. A map that
- * still found it dark left its invalidation for later: the flush after the store covers it,
- * whether or not it has marked the TLB stale yet.
+ * Back to usable: drain in-flight dark writers and flush the TLB before
+ * clearing display_dark and ungating commands. Any drain or flush failure
+ * leaves the DART dark, gated, and marked stale.
  */
 static int apple_dart_v27_cycle_release(struct apple_dart_v27_cycle *c)
 {
 	struct apple_dart *d = c->dart;
+	unsigned long flags;
+	unsigned int tries;
 	int ret;
 
-	scoped_guard(spinlock_irqsave, &d->lock)
-		WRITE_ONCE(d->commands_gated, false);
-	WRITE_ONCE(d->display_dark, false);
-	smp_mb();
-	WRITE_ONCE(d->display_tlb_stale, false);
-	ret = apple_dart_v27_cycle_flush(d);
-	if (ret) {
-		unsigned long flags;
+	spin_lock_irqsave(&d->managed_lock, flags);
+	WRITE_ONCE(d->display_tlb_stale, true);
+	spin_unlock_irqrestore(&d->managed_lock, flags);
 
-		/*
-		 * Flush failed: the TLB cannot be trusted, so keep the DART
-		 * dark and its commands gated.
-		 */
-		WRITE_ONCE(d->display_tlb_stale, true);
-		if (apple_dart_power_dark(d->dev, true)) {
-			spin_lock_irqsave(&d->managed_lock, flags);
-			WRITE_ONCE(d->display_dark, true);
+	for (tries = 0; tries < 10000; tries++) {
+		bool stale = false;
+
+		spin_lock_irqsave(&d->managed_lock, flags);
+		if (!d->display_dark) {
+			scoped_guard(spinlock, &d->lock)
+				WRITE_ONCE(d->commands_gated, false);
 			spin_unlock_irqrestore(&d->managed_lock, flags);
+			return 0;
 		}
-		apple_dart_quiesce_commands(d->dev);
+		if (!d->display_dark_writers) {
+			stale = READ_ONCE(d->display_tlb_stale);
+			WRITE_ONCE(d->display_tlb_stale, false);
+			if (!stale) {
+				scoped_guard(spinlock, &d->lock)
+					WRITE_ONCE(d->commands_gated, false);
+				WRITE_ONCE(d->display_dark, false);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return 0;
+			}
+		}
+		spin_unlock_irqrestore(&d->managed_lock, flags);
+		if (stale) {
+			ret = apple_dart_v27_cycle_flush(d);
+			if (ret) {
+				spin_lock_irqsave(&d->managed_lock, flags);
+				WRITE_ONCE(d->display_tlb_stale, true);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return ret;
+			}
+			continue;
+		}
+		usleep_range(10, 20);
 	}
-	return ret;
+	dev_err(d->dev, "V27 DART cycle: dark writers did not drain at release\n");
+	return -EBUSY;
 }
 
 int apple_dart_v27_cycle_off(struct device *dev, struct device *owner,
@@ -712,11 +737,16 @@ int apple_dart_v27_cycle_on(struct apple_dart_v27_cycle *c)
 		ret = -EIO;
 		goto out;
 	}
-	writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
-	       d->regs + DART_T8110_TLB_CMD);
 	ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, now,
 					!(now & DART_T8110_TLB_CMD_BUSY), 1,
 					DART_T8110_FLUSH_BUSY_TIMEOUT);
+	if (!ret) {
+		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+		       d->regs + DART_T8110_TLB_CMD);
+		ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, now,
+						!(now & DART_T8110_TLB_CMD_BUSY), 1,
+						DART_T8110_FLUSH_BUSY_TIMEOUT);
+	}
 	if (ret) {
 		dev_err(c->owner, "V27 DART cycle: %s flush: %d\n", dev_name(d->dev), ret);
 		goto out;
