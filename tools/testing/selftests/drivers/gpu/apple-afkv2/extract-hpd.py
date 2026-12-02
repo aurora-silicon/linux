@@ -3,7 +3,7 @@
 """Exercise the production DPTX HPD request with mocked service-call replies.
 
 Covers the legacy, AFK-v2 and compact EPIC replies, the 14.7 AV client close,
-and a request that is not sent again while its timed-out copy is unanswered.
+and a request that is not sent again while the same one still waits unread.
 """
 import pathlib
 import re
@@ -98,16 +98,16 @@ __attribute__((unused)) static void dcp_cec_close_port(struct dcp *dcp,
  assert(dcp == expected_dcp && service != NULL);
  cec_closes++;
 }
-/* The HPD request queued last on the port timed out and is still unanswered. */
-static bool unanswered;
-static unsigned int sends, unanswered_asked;
-bool afk_service_call_unanswered(struct apple_epic_service *service, u16 group,
+/* The HPD request queued last on the port still waits unread. */
+static bool unread;
+static unsigned int sends, unread_asked;
+bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
  u32 command, const void *data, size_t data_len)
 {
  (void)service; (void)data;
  assert(group == 8 && command == 8 && data_len == 20);
- unanswered_asked++;
- return unanswered;
+ unread_asked++;
+ return unread;
 }
 static int afk_send_command_timeout_len(struct apple_epic_service *s, u8 type,
  const void *payload, size_t payload_len, void *output, size_t output_len,
@@ -221,21 +221,21 @@ int main(void)
   }
   ep.compact = false; compact_status = 0;
  }
- /* A copy of an unanswered request is not sent, and fails as the request did. */
+ /* A copy of an unread request is not sent, and fails as the request did. */
  for (int hpd = 0; hpd < 2; hpd++) {
-  unsigned int before = sends, asked = unanswered_asked;
+  unsigned int before = sends, asked = unread_asked;
   int ret;
 
-  unanswered = true;
+  unread = true;
   ret = dptxport_set_hpd_timeout(&service, hpd, 1000);
-  unanswered = false;
-  expect(ret == -ETIMEDOUT && sends == before && unanswered_asked == asked + 1,
-         "copy of an unanswered request not sent", hpd, ret);
+  unread = false;
+  expect(ret == -ETIMEDOUT && sends == before && unread_asked == asked + 1,
+         "copy of an unread request not sent", hpd, ret);
  }
  printf("%d HPD reply checks failed\n", failures);
  if (failures)
   return 1;
- puts("PASS: extracted production DPTX HPD request: short, oversized, wrong-echo and complete replies, legacy, AFK-v2 and compact status, AV client close on HPD low, no copy of an unanswered request");
+ puts("PASS: extracted production DPTX HPD request: short, oversized, wrong-echo and complete replies, legacy, AFK-v2 and compact status, AV client close on HPD low, no copy of an unread request");
  return 0;
 }
 '''

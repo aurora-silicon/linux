@@ -3615,49 +3615,71 @@ static u16 afk_command_tag(struct apple_epic_service *service, u8 slot)
 }
 
 /**
- * afk_service_call_unanswered - whether a standard call is already queued unanswered
+ * afk_service_call_ring_unread - ring again for a call the firmware has not read
  * @service: the service the call is for
  * @group: the call's group
  * @command: the call's command
  * @data: the call's input
  * @data_len: the length of @data
  *
- * True when the command queued last on @service is this call, with the same
- * input, and it timed out with its answer still to come. The call then still
- * waits in the firmware's queue with nothing queued behind it, and a copy
- * would only queue behind it, to the same effect. The copy would also keep a
- * command slot of its own until the firmware answers it, so a caller that
- * repeats such a call to firmware that has stopped answering takes every slot,
- * and the service then refuses all of its calls with -ENOSPC.
+ * When the command queued last on @service is this call, with the same input,
+ * it has gone unanswered and the TX ring still holds unread entries, only ring
+ * the doorbell again and return true: the call itself still waits. A copy would
+ * queue behind it to the same effect, and keep a command slot of its own until
+ * answered, so a caller that repeats a call to firmware that has stopped reading
+ * takes every slot, and the service then refuses all of its calls with -ENOSPC.
  *
- * Compact EPIC keeps its timed-out commands apart (compact_keep_orphans), and
- * is not covered.
+ * A call the sender would refuse gets its error from there. Compact EPIC keeps
+ * its timed-out commands apart, and is not covered.
  */
-bool afk_service_call_unanswered(struct apple_epic_service *service, u16 group,
-				 u32 command, const void *data, size_t data_len)
+bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
+				  u32 command, const void *data, size_t data_len)
 {
 	const struct epic_service_call *call;
 	const struct epic_cmd_info *cmd;
+	struct apple_dcp_afkep *ep;
 	unsigned long flags;
-	bool queued;
+	bool waits;
+	u32 wptr;
 
 	if (!service || !service->ep || READ_ONCE(service->ep->compact))
 		return false;
+	ep = service->ep;
 
 	spin_lock_irqsave(&service->lock, flags);
 	cmd = &service->cmds[service->last_slot];
 	call = cmd->txbuf;
 	/* A set slot bit keeps the buffers: the reply clears it before freeing them. */
-	queued = service->last_valid && test_bit(service->last_slot, service->cmd_map) &&
-		 cmd->tag == service->last_tag && !cmd->done && !cmd->completion &&
-		 cmd->type == EPIC_SUBTYPE_STD_SERVICE && call &&
-		 cmd->txlen >= sizeof(*call) + data_len &&
-		 le32_to_cpu(call->magic) == EPIC_SERVICE_CALL_MAGIC &&
-		 le16_to_cpu(call->group) == group &&
-		 le32_to_cpu(call->command) == command &&
-		 (!data_len || !memcmp(call + 1, data, data_len));
+	waits = service->enabled && !service->torndown &&
+		test_bit(service->last_slot, service->cmd_map) &&
+		!cmd->done && !cmd->completion &&
+		cmd->type == EPIC_SUBTYPE_STD_SERVICE &&
+		cmd->txlen >= sizeof(*call) + data_len &&
+		le32_to_cpu(call->magic) == EPIC_SERVICE_CALL_MAGIC &&
+		le16_to_cpu(call->group) == group &&
+		le32_to_cpu(call->command) == command &&
+		!memcmp(call + 1, data, data_len);
 	spin_unlock_irqrestore(&service->lock, flags);
-	return queued;
+	if (!waits)
+		return false;
+
+	mutex_lock(&ep->tx_lock);
+	spin_lock_irqsave(&ep->lock, flags);
+	waits = !READ_ONCE(ep->dcp->quiescing) && !afk_tx_admit_locked(ep) &&
+		READ_ONCE(*ep->txbfr.rptr) != READ_ONCE(*ep->txbfr.wptr);
+	if (waits)
+		ep->tx_active++;
+	spin_unlock_irqrestore(&ep->lock, flags);
+	if (waits) {
+		wptr = le32_to_cpu(READ_ONCE(*ep->txbfr.wptr));
+		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_SEND) |
+			     FIELD_PREP(SEND_WPTR, wptr));
+		spin_lock_irqsave(&ep->lock, flags);
+		ep->tx_active--;
+		spin_unlock_irqrestore(&ep->lock, flags);
+	}
+	mutex_unlock(&ep->tx_lock);
+	return waits;
 }
 
 static int afk_send_command_common(struct apple_epic_service *service, u8 type,
@@ -3861,8 +3883,6 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	service->cmds[idx].done = false;
 	service->cmds[idx].completion = &completion;
 	service->last_slot = idx;
-	service->last_tag = tag;
-	service->last_valid = true;
 	init_completion(&completion);
 	spin_unlock_irqrestore(&service->lock, flags);
 

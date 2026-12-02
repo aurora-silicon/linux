@@ -259,18 +259,17 @@ int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 		cmd.unk = cpu_to_le32(1);
 
 	/*
-	 * The same HPD level, queued last on the port, timed out and is still
-	 * unanswered: the firmware takes none of the port's calls for now. A
-	 * copy would queue behind it to the same effect, and keep a command
-	 * slot until answered. A port whose Type-C SAFE state is retried
-	 * (dcp_typec_route_prepare()) repeats its HPD low, and would otherwise
-	 * take every slot: the port then refuses all its calls with -ENOSPC,
-	 * the HPD of the next display among them.
+	 * The same HPD level went unanswered and still waits in the firmware's
+	 * queue, with nothing of the port behind it. A copy would change nothing,
+	 * and keep a command slot until answered. A port whose Type-C SAFE state
+	 * is retried (dcp_typec_route_prepare()) repeats its HPD low, and would
+	 * take every slot: the port then refuses all its calls with -ENOSPC, the
+	 * HPD of the next display among them.
 	 */
-	if (afk_service_call_unanswered(service, DCPDPTX_HOTPLUG_GROUP,
-					DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd))) {
+	if (afk_service_call_ring_unread(service, DCPDPTX_HOTPLUG_GROUP,
+					 DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd))) {
 		dev_warn_ratelimited(service->ep->dcp->dev,
-				     "set_hpd(%d): the same request is still unanswered, not sent again\n",
+				     "set_hpd(%d): the same request is still unread, only rang again\n",
 				     hpd);
 		return -ETIMEDOUT;
 	}
