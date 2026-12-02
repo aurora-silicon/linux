@@ -1844,10 +1844,14 @@ struct apple_dcp {
 		struct iomfb_scanout_h17p *scanout;
 		struct iomfb_scanout_h17p *next_scanout;
 		/*
-		 * Presents the firmware dropped, until it completes a later one:
-		 * at most one per present retired in present_state_h17p.
+		 * Scanouts the firmware may still read: of presents it dropped, and
+		 * those a present completed without being displayed replaced. Kept
+		 * until displayed presents replace their slots; no hard bound
+		 * (iomfb_dropped_add_h17p()).
 		 */
 		struct list_head dropped;
+		/* Slots warned of holding over IOMFB_DROPPED_MAX dropped framebuffers */
+		u32 dropped_warned;
 		/* The swap ID and the slots of the last present sent (iomfb_present_sent_h17p()) */
 		u32 sent_swap_id;
 		u32 sent_slots;
