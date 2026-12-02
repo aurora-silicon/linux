@@ -110,6 +110,7 @@ static void node_put(struct device_node **n) { if(*n) node_refs--; }
 #define __free(x) __attribute__((cleanup(node_put)))
 static struct device_node *of_graph_get_endpoint_by_regs(struct device_node *n,int p,int e) { (void)n; assert(p==1&&e==-1); if(graph_missing)return NULL;node_refs++;return &ep_node; }
 static struct device_node *of_graph_get_remote_port_parent(struct device_node *n) { assert(n==&ep_node);node_refs++;return &ctrl_node; }
+static __attribute__((unused)) struct device_node *atcphy_find_usb3_controller(struct apple_atcphy *a) { struct device_node *ep __free(device_node)=of_graph_get_endpoint_by_regs(a->np,1,-1); return ep?of_graph_get_remote_port_parent(ep):NULL; }
 static struct platform_device *of_find_device_by_node(struct device_node *n) { assert(n==&ctrl_node);if(controller_missing)return NULL;controller.dev.refs++;return &controller; }
 static struct device *get_device(struct device *d) { assert(d);d->refs++;return d; }
 static void device_lock(struct device *d) {
@@ -525,8 +526,6 @@ static void *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;muxes++;ret
 static struct fwnode_handle *fwnode_find_reference(struct fwnode_handle *f,const char *s,int n) {
  (void)f;(void)s;(void)n;connector.refs++;return &connector;
 }
-static bool fwnode_property_present(struct fwnode_handle *f,const char *s) { (void)f;(void)s;return true; }
-static struct fwnode_handle *fwnode_handle_get(struct fwnode_handle *f) { assert(!"connector is a displayport reference");return f; }
 static void __attribute__((unused)) fwnode_handle_put(struct fwnode_handle *f) {
  if(f){assert(f->refs>0);f->refs--;}
 }
@@ -570,6 +569,7 @@ static void cd321x_stop_work(struct cd321x *c) {
                               ' struct notifier_block tbt_watch;\n bool tbt_watch_registered;\n', 1)
         mocks = mocks.replace('static void cd321x_stop_work(struct cd321x *c) {\n', r'''#define INIT_WORK(p,fn) ((p)->pending=false)
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 static int watches, watch_error;
 /* Like the real watch, hold the port fwnode until the port is unregistered. */
 static int cd321x_tbt_watch_late(struct cd321x *c,struct fwnode_handle *f) {

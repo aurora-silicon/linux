@@ -107,6 +107,7 @@ struct apple_sleep_smc_policy;
 
 struct apple_smc {
 	struct device *dev;
+	u64 bind_gen;
 
 	u32 key_count;
 	smc_key first_key;
@@ -133,7 +134,6 @@ struct apple_smc {
 	 * resolve only the matching pending ID; timeout never cancels SRAM use.
 	 */
 	bool saved_enabled, saved_blocked, saved_scope, saved_committed;
-	bool port_dark_wake;
 	bool saved_pending, saved_recovery, saved_wake;
 	int saved_fault, saved_notice_error, saved_restore_error;
 	/*
@@ -165,6 +165,8 @@ struct apple_smc {
 	 * radio alone among them, and when the last sleep began.
 	 */
 	unsigned int dark_wakes, radio_dark_wakes;
+	/* MBSW bits that, alone, are a dark wake (apple,dark-wake-reasons) */
+	u64 dark_wake_mask;
 	ktime_t sleep_entry_boot, sleep_entry_mono;
 	/* MBSW's bits as this SoC numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
@@ -222,6 +224,90 @@ int apple_smc_write(struct apple_smc *smc, smc_key key, const void *buf, size_t 
  * Return: Zero on success, negative errno on error
  */
 int apple_smc_write_noirq(struct apple_smc *smc, smc_key key, const void *buf, size_t size);
+
+struct device_node;
+struct platform_device;
+
+#define APPLE_SMC_WARM_RESET_WRITES	4
+
+/**
+ * struct apple_smc_warm_reset - a PCIe endpoint's reset through an SMC key
+ * @smc: the SMC's device (a reference, dropped by apple_smc_warm_reset_put())
+ * @key: the key to write
+ * @count: how many writes
+ * @writes: per write, the key's value (its bytes from the cell's most significant down)
+ *	and the wait after it in microseconds
+ *
+ * Read from a PCIe root port's "apple,function-warm-reset" and "apple,warm-reset-writes"
+ * (bindings/pci/apple,pcie.yaml).
+ */
+struct apple_smc_warm_reset {
+	struct platform_device *smc;
+	smc_key key;
+	unsigned int count;
+	u32 writes[2 * APPLE_SMC_WARM_RESET_WRITES];
+};
+
+/**
+ * apple_smc_warm_reset_parse - read a root port's warm reset
+ * @np: the root port's node
+ * @wr: filled in on success
+ *
+ * Return: Zero on success, -ENODEV when the port describes none or its SMC has no device,
+ * -EINVAL when the writes are malformed.
+ */
+int apple_smc_warm_reset_parse(struct device_node *np, struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_put - drop the reference apple_smc_warm_reset_parse() took
+ * @wr: the parsed reset; cleared
+ */
+void apple_smc_warm_reset_put(struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_ready - report whether the SMC for @wr is bound
+ * @wr: the parsed reset
+ *
+ * Return: True when @wr has a parsed reset and its SMC device is bound.
+ */
+bool apple_smc_warm_reset_ready(const struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_lock - pin the SMC binding across a runtime warm reset
+ * @wr: the parsed reset
+ *
+ * Acquires the SMC device lock and verifies that the SMC driver is bound.
+ * Callers must pair a true return with apple_smc_warm_reset_unlock() and call
+ * apple_smc_warm_reset_locked() while holding it.
+ *
+ * Return: True when locked and bound, false otherwise (unlocked).
+ */
+bool apple_smc_warm_reset_lock(const struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_unlock - release the lock taken by apple_smc_warm_reset_lock()
+ * @wr: the parsed reset
+ */
+void apple_smc_warm_reset_unlock(const struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_locked - give a parsed warm reset with the SMC binding pinned
+ * @wr: the parsed reset
+ * @noirq: from another device's noirq callbacks
+ *
+ * Return: Zero on success, -ENODEV when the SMC isn't bound, or the first write's error.
+ */
+int apple_smc_warm_reset_locked(const struct apple_smc_warm_reset *wr, bool noirq);
+
+/**
+ * apple_smc_warm_reset - give a parsed warm reset
+ * @wr: the parsed reset
+ * @noirq: from another device's noirq callbacks: the replies are polled for and the waits
+ *	busy-wait, as for apple_smc_write_noirq()
+ *
+ * Return: Zero on success, -ENODEV when the SMC isn't bound, or the first write's error.
+ */
+int apple_smc_warm_reset(const struct apple_smc_warm_reset *wr, bool noirq);
 
 /**
  * apple_smc_enter_atomic - Enter atomic mode to be able to use apple_smc_write_atomic

@@ -55,6 +55,7 @@ struct apple_jpeg {
 	struct apple_jpeg_ctx *active;
 	bool broken;
 	u32 status, int_status, bytes;
+	unsigned long deadline;	/* when the active job times out, in jiffies */
 	struct delayed_work watchdog;
 	struct apple_jpeg_write writes[APPLE_JPEG_MAX_WRITES];
 };
@@ -215,7 +216,11 @@ static void aj_watchdog(struct work_struct *work)
 
 	spin_lock_irqsave(&jpeg->hw_lock, flags);
 	ctx = jpeg->active;
-	jpeg->active = NULL;
+	/* An expiry from an earlier job that was already running: not this job's. */
+	if (ctx && time_before(jiffies, jpeg->deadline))
+		ctx = NULL;
+	else
+		jpeg->active = NULL;
 	if (ctx) {
 		aj_write(jpeg, AJ_MAIN_RUN, 0);
 		aj_write(jpeg, AJ_IRQ_MASK, 0);
@@ -301,12 +306,19 @@ static void aj_device_run(void *priv)
 		return;
 	}
 	jpeg->active = ctx;
+	/*
+	 * Arm the watchdog before the start command, so that the completion
+	 * cannot precede it, and give this job its full timeout even if an
+	 * earlier job's expiry is still pending.
+	 */
+	jpeg->deadline = jiffies + msecs_to_jiffies(AJ_JOB_TIMEOUT_MS);
+	mod_delayed_work(system_percpu_wq, &jpeg->watchdog,
+			 msecs_to_jiffies(AJ_JOB_TIMEOUT_MS));
 	/* Buffers must be visible before the start command, the last write. */
 	dma_wmb();
 	for (int i = 0; i < n; i++)
 		writel(jpeg->writes[i].value, jpeg->regs + jpeg->writes[i].offset);
 	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
-	schedule_delayed_work(&jpeg->watchdog, msecs_to_jiffies(AJ_JOB_TIMEOUT_MS));
 }
 
 static const struct v4l2_m2m_ops aj_m2m_ops = {
@@ -370,14 +382,17 @@ static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mp
  * agreed on CAPTURE: a later OUTPUT change may grow the buffers but never
  * shrinks them below it, so REQBUFS allocates at least what S_FMT returned.
  */
-static void aj_fill_coded(struct v4l2_pix_format_mplane *dst,
+static void aj_fill_coded(const struct apple_jpeg *jpeg,
+			  struct v4l2_pix_format_mplane *dst,
 			  const struct v4l2_pix_format_mplane *src, u32 keep)
 {
+	enum apple_jpeg_subsampling s = aj_subsampling(jpeg, src->pixelformat);
+
 	*dst = *src;
 	dst->pixelformat = V4L2_PIX_FMT_JPEG;
 	dst->num_planes = 1;
 	memset(dst->plane_fmt, 0, sizeof(dst->plane_fmt));
-	dst->plane_fmt[0].sizeimage = apple_jpeg_coded_size(src->width, src->height, keep);
+	dst->plane_fmt[0].sizeimage = apple_jpeg_coded_size(src->width, src->height, s, keep);
 }
 
 static int aj_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
@@ -447,7 +462,9 @@ static int aj_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 
 static int aj_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	aj_fill_coded(&f->fmt.pix_mp, &aj_file_to_ctx(file)->src,
+	struct apple_jpeg_ctx *ctx = aj_file_to_ctx(file);
+
+	aj_fill_coded(ctx->jpeg, &f->fmt.pix_mp, &ctx->src,
 		      f->fmt.pix_mp.plane_fmt[0].sizeimage);
 	return 0;
 }
@@ -461,7 +478,7 @@ static int aj_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	aj_fill_raw(ctx->jpeg, &f->fmt.pix_mp);
 	ctx->src = f->fmt.pix_mp;
-	aj_fill_coded(&ctx->dst, &ctx->src, ctx->dst_keep);
+	aj_fill_coded(ctx->jpeg, &ctx->dst, &ctx->src, ctx->dst_keep);
 	return 0;
 }
 
@@ -472,7 +489,7 @@ static int aj_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
 	/* A larger size the client asks for is honoured (bounded) and kept. */
-	aj_fill_coded(&f->fmt.pix_mp, &ctx->src, f->fmt.pix_mp.plane_fmt[0].sizeimage);
+	aj_fill_coded(ctx->jpeg, &f->fmt.pix_mp, &ctx->src, f->fmt.pix_mp.plane_fmt[0].sizeimage);
 	ctx->dst = f->fmt.pix_mp;
 	ctx->dst_keep = ctx->dst.plane_fmt[0].sizeimage;
 	return 0;
@@ -690,7 +707,7 @@ static int aj_open(struct file *file)
 	ctx->src.height = 1080;
 	ctx->src.pixelformat = V4L2_PIX_FMT_NV12;
 	aj_fill_raw(jpeg, &ctx->src);
-	aj_fill_coded(&ctx->dst, &ctx->src, 0);
+	aj_fill_coded(jpeg, &ctx->dst, &ctx->src, 0);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 
 	v4l2_ctrl_handler_init(&ctx->hdl, 2);
@@ -863,9 +880,30 @@ static int aj_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV, "requires a power domain\n");
 	}
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || resource_size(res) != APPLE_JPEG_REG_SIZE)
+	if (!res)
 		return -EINVAL;
-	jpeg->regs = devm_ioremap_resource(dev, res);
+	if (resource_size(res) == 2 * APPLE_JPEG_REG_SIZE &&
+	    (of_device_is_compatible(dev->of_node, "apple,t6031-jpeg") ||
+	     of_device_is_compatible(dev->of_node, "apple,t6032-jpeg"))) {
+		/*
+		 * Shipped T6031/T6032 DTBs declared a 0x8000 window overlapping
+		 * the adjacent dart_jpeg at +0x4000. Trim to the 0x4000 engine
+		 * register block while preserving flags (including
+		 * IORESOURCE_MEM_NONPOSTED).
+		 */
+		struct resource trimmed = {
+			.start = res->start,
+			.end = res->start + APPLE_JPEG_REG_SIZE - 1,
+			.name = res->name,
+			.flags = res->flags,
+		};
+
+		jpeg->regs = devm_ioremap_resource(dev, &trimmed);
+	} else if (resource_size(res) == APPLE_JPEG_REG_SIZE) {
+		jpeg->regs = devm_ioremap_resource(dev, res);
+	} else {
+		return -EINVAL;
+	}
 	if (IS_ERR(jpeg->regs))
 		return PTR_ERR(jpeg->regs);
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(jpeg->variant->layout->dma_addr_bits));

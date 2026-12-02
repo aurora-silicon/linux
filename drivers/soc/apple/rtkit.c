@@ -21,6 +21,10 @@
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 enum {
 	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
 	APPLE_RTKIT_PWR_STATE_SLEEP = 0x01, /* sleeping, can be restarted */
@@ -1483,7 +1487,8 @@ static void apple_rtkit_pmp_aux_rx(struct apple_rtkit *rtk, u64 msg)
 	    msg != (FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
 			       APPLE_RTKIT_BUFFER_REQUEST) |
 		    FIELD_PREP(APPLE_RTKIT_BUFFER_REQUEST_SIZE, 2))) {
-		dev_err_ratelimited(rtk->dev, "RTKit: refused auxiliary buffer request\n");
+		dev_err_ratelimited(rtk->dev, "RTKit: refused auxiliary buffer request %016llx\n",
+				    msg);
 		return;
 	}
 	apple_rtkit_common_rx_get_buffer(rtk, &rtk->pmp_aux_buffer,
@@ -1784,6 +1789,10 @@ int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 	 */
 	dma_wmb();
 
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_send_message, rtk, ep, message,
+				   completion, atomic);
+#endif
 	return apple_mbox_send(rtk->mbox, msg, atomic);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_send_message);
@@ -2548,6 +2557,23 @@ static long apple_rtkit_wait_timeout(struct apple_rtkit *rtk, struct completion 
  * messages queued without another interrupt during bootstrap, so poll it
  * while waiting. Everyone else waits as before.
  */
+/*
+ * How long one handshake wait may take: the handshake timeout, cut short by
+ * the deadline of apple_rtkit_boot_by().
+ */
+static unsigned long apple_rtkit_handshake_jiffies(struct apple_rtkit *rtk)
+{
+	unsigned long t = msecs_to_jiffies(rtk->handshake_timeout_ms);
+	long left;
+
+	if (!rtk->handshake_deadline_set)
+		return t;
+	left = (long)(rtk->handshake_deadline - jiffies);
+	if (left <= 0)
+		return 0;
+	return min_t(unsigned long, t, left);
+}
+
 static int apple_rtkit_wait(struct apple_rtkit *rtk, struct completion *c)
 {
 	unsigned long timeout;
@@ -2557,7 +2583,7 @@ static int apple_rtkit_wait(struct apple_rtkit *rtk, struct completion *c)
 	if (!rtk->sync_syslog_ack && !rtk->poll_waits)
 		return apple_rtkit_wait_for_completion(rtk, c);
 
-	timeout = jiffies + msecs_to_jiffies(rtk->handshake_timeout_ms);
+	timeout = jiffies + apple_rtkit_handshake_jiffies(rtk);
 	do {
 		ret = apple_rtkit_poll(rtk);
 		if (ret < 0)
@@ -2601,9 +2627,12 @@ EXPORT_SYMBOL_GPL(apple_rtkit_init_adopted_with_session);
 static int apple_rtkit_wait_for_completion(struct apple_rtkit *rtk,
 					   struct completion *c)
 {
+	unsigned long timeout = apple_rtkit_handshake_jiffies(rtk);
 	long t;
 
-	t = apple_rtkit_wait_timeout(rtk, c, msecs_to_jiffies(rtk->handshake_timeout_ms));
+	if (!timeout)
+		return try_wait_for_completion(c) ? 0 : -ETIME;
+	t = apple_rtkit_wait_timeout(rtk, c, timeout);
 	if (t < 0)
 		return t;
 	else if (t == 0)
@@ -2676,8 +2705,11 @@ int apple_rtkit_port_restart(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_port_restart);
 
-/* Everything of a firmware session but the mailbox hardware. */
-static void apple_rtkit_reset_session(struct apple_rtkit *rtk)
+/*
+ * Everything of a firmware session but the mailbox hardware and, with
+ * @keep_buffers, the shared buffers and the syslog geometry.
+ */
+static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers)
 {
 	unsigned long flags;
 
@@ -2686,23 +2718,25 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk)
 	flush_workqueue(rtk->wq);
 	cancel_delayed_work_sync(&rtk->crashlog_late_work);
 
-	apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->pmp_aux_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer0);
-	apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer1);
+	if (!keep_buffers) {
+		apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->pmp_aux_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer0);
+		apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer1);
 
-	kfree(rtk->syslog_msg_buffer);
+		kfree(rtk->syslog_msg_buffer);
 
-	rtk->syslog_msg_buffer = NULL;
-	rtk->syslog_n_entries = 0;
-	rtk->syslog_msg_size = 0;
-	rtk->syslog_inherited = false;
-	rtk->crashlog_inherited = false;
-	rtk->oslog_inherited = false;
+		rtk->syslog_msg_buffer = NULL;
+		rtk->syslog_n_entries = 0;
+		rtk->syslog_msg_size = 0;
+		rtk->syslog_inherited = false;
+		rtk->crashlog_inherited = false;
+		rtk->oslog_inherited = false;
+	}
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
@@ -2731,7 +2765,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 {
 	int ret;
 
-	apple_rtkit_reset_session(rtk);
+	apple_rtkit_reset_session(rtk, false);
 	ret = apple_mbox_start(rtk->mbox);
 	if (ret) {
 		apple_rtkit_detach_rx(rtk);
@@ -2740,6 +2774,20 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_reinit);
+
+int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	apple_rtkit_reset_session(rtk, true);
+	ret = apple_mbox_start(rtk->mbox);
+	if (ret) {
+		apple_rtkit_detach_rx(rtk);
+		flush_workqueue(rtk->wq);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_reinit_retaining_buffers);
 
 static int apple_rtkit_set_ap_power_state(struct apple_rtkit *rtk,
 					  unsigned int state)
@@ -2854,6 +2902,23 @@ int apple_rtkit_boot(struct apple_rtkit *rtk)
 	return apple_rtkit_boot_common(rtk, false, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_boot);
+
+/*
+ * apple_rtkit_boot(), with no handshake wait running past @deadline (jiffies):
+ * a caller with an overall budget doesn't overrun it by a handshake timeout
+ * at every step. Returns -ETIME once the deadline has passed.
+ */
+int apple_rtkit_boot_by(struct apple_rtkit *rtk, unsigned long deadline)
+{
+	int ret;
+
+	rtk->handshake_deadline = deadline;
+	rtk->handshake_deadline_set = true;
+	ret = apple_rtkit_boot(rtk);
+	rtk->handshake_deadline_set = false;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_boot_by);
 
 int apple_rtkit_boot_with(struct apple_rtkit *rtk, void (*before_ap)(void *data), void *data)
 {
@@ -3067,7 +3132,7 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
 	int ret;
 
 	/* A fresh boot: no warm or port-only restart may answer its endpoint map. */
-	apple_rtkit_reset_session(rtk);
+	apple_rtkit_reset_session(rtk, false);
 	rtk->warm_restart = false;
 	rtk->port_only = false;
 	rtk->warm_last_mask = U32_MAX;
@@ -3659,6 +3724,21 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake_retained);
 
+/*
+ * After a sleep that took the co-processor's power, its mailbox's enables are gone with
+ * it: set them again before the co-processor is started, or its messages never arrive.
+ * The receive enable is one the boot loader sets on M1, which Linux doesn't set otherwise.
+ */
+int apple_rtkit_mbox_restore(struct apple_rtkit *rtk)
+{
+	int ret = apple_mbox_restore(rtk->mbox);
+
+	if (!ret)
+		apple_mbox_set_recv_enabled(rtk->mbox, true);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_mbox_restore);
+
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
 	apple_rtkit_stop_rx(rtk);
@@ -3741,14 +3821,12 @@ struct apple_rtkit *devm_apple_rtkit_init_m5_saved(struct device *dev, void *coo
 }
 EXPORT_SYMBOL_GPL(devm_apple_rtkit_init_m5_saved);
 
-void devm_apple_rtkit_free(struct device *dev, struct apple_rtkit *rtk)
-{
-	devm_release_action(dev, apple_rtkit_free_wrapper, rtk);
-}
-EXPORT_SYMBOL_GPL(devm_apple_rtkit_free);
-
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
 MODULE_DESCRIPTION("Apple RTKit driver");
 
 #include "rtkit-v27-late.inc"
+
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+#include "rtkit-test.c"
+#endif

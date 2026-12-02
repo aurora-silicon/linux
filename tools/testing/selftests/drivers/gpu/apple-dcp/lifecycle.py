@@ -650,10 +650,8 @@ static int dptxport_request_display(void *s)
 static int dptxport_set_hpd_timeout(void *s, bool on, int t) { (void)t; return dptxport_set_hpd(s, on); }
 /* The pre-split condition: neither a USB4 output nor a T602X tunnel machine here. */
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { return dcp_is_usb4_output(d) && apple_dp_tunnel_t602x(); }
-/* An H17P display is not a T6030 dcpext (dcp->external): no scanout to fault or restore. */
+/* An H17P display is not a T6030 dcpext (dcp->external). */
 #define smp_store_release(p, v) (*(p) = (v))
-static bool dcpext_scanout_terminal(struct apple_dcp *d) { (void)d; return false; }
-static void dcpext_scanout_link_restored(struct apple_dcp *d) { (void)d; assert(!"T6030 dcpext path in an H17P scenario"); }
 static bool iomfb_v14_7_external_ready(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return false; }
 static int iomfb_v14_7_external_open(struct apple_dcp *d) { (void)d; assert(!"T6030 external processor in an H17P scenario"); return -ENODEV; }
 '''
@@ -816,9 +814,11 @@ def poweroff_replug(root):
     poweroff = apple_function(root, 'dcp_poweroff')
     assert poweroff, 'dcp_poweroff'
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
+    claim = apple_function(root, 'dcp_typec_claim')
+    assert claim and 'dcp->crtc_unplugs = dcp->typec_unplugs;' in claim
     iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
     modeset = block(iomfb, iomfb.index('int dcp_crtc_atomic_modeset('))
-    assert 'dcp->crtc_unplugs = dcp->typec_unplugs;' in modeset
+    assert 'dcp_typec_claim(dcp);' in modeset
 
     return r'''
 #include <assert.h>
@@ -856,7 +856,7 @@ struct apple_dcp {
  struct apple_connector *connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output;
- bool typec_cable_connected, typec_crtc_off, external_native;
+ bool typec_cable_connected, typec_crtc_off, external_native, t6040_relinking;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };
@@ -879,7 +879,8 @@ static int dcp_backlight_dpms(struct apple_dcp *d, bool on)
 static void av_service_disconnect(struct apple_dcp *d)
 { (void)d; av_disconnects++; }
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec_output; }
-static void _dcp_poweroff(struct apple_dcp *d) { (void)d; poweroffs++; }
+static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
 static void reinit_completion(struct completion *c) { c->done = 0; }
 static bool dptx_service_available(struct dptx_port *p) { return p->available; }
 static int dptxport_set_hpd(void *service, bool on)
@@ -1286,7 +1287,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext;
+    bool s2r,s2r_ext,external_processor;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -1592,6 +1593,13 @@ static int __attribute__((unused)) iomfb_v14_7_external_prepare(struct apple_dcp
 /* Nor a T6041 dcpext. */
 static bool __attribute__((unused)) dcp_t6041_ext_enabled(void)
 { assert(!"T6041 dcpext in a J700 scenario"); return false; }
+/* Nor a T8132 processor of either backend. */
+static bool __attribute__((unused)) apple_t8132_firmware_path(void)
+{ assert(!"T8132 DCP in a J700 scenario"); return false; }
+static bool __attribute__((unused)) apple_t8132_dcpext_v27_2(const struct device_node *n)
+{ (void)n; assert(!"T8132 dcpext in a J700 scenario"); return false; }
+static bool __attribute__((unused)) apple_t8132_dcp_v27_2(const struct device_node *n)
+{ (void)n; assert(!"T8132 DCP in a J700 scenario"); return false; }
 static void __attribute__((unused)) iomfb_v14_7_external_refuse(struct apple_dcp *d, const char *why)
 { (void)d; (void)why; assert(!"T6030 external processor in a J700 scenario"); }
 struct drm_device { int unused; };
@@ -1620,8 +1628,9 @@ static void apple_drm_flush_start_reports(struct drm_device *drm)
 static bool iomfb_is_m4(struct apple_dcp *dcp) { (void)dcp; return false; }
 #endif
 static void try_bind(void);
-static bool of_machine_is_compatible(const char *s)
-{ assert(!strcmp(s,"apple,j700")); return machine_supported; }
+/* The board must not enter into admission: any call fails the test. */
+static __attribute__((unused)) bool of_machine_is_compatible(const char *s)
+{ (void)s; assert(false); return machine_supported; }
 static int of_property_read_variable_u32_array(struct device_node *n,const char *s,u32 *v,int min,int max)
 {
     assert(min==3 && max==3);
@@ -1637,7 +1646,11 @@ static bool of_device_is_compatible(struct device_node *n, const char *s)
     return n->external && (!strcmp(s, "apple,t8140-dcpext") || !strcmp(s, "apple,dcpext"));
 }
 static bool of_property_present(struct device_node *n, const char *s)
-{ assert(!strcmp(s, "phys")); return n->phys; }
+{
+    if (!strcmp(s, "hdmi-hpd-gpios"))
+        return false; /* No pipeline here has a fixed HDMI output. */
+    assert(!strcmp(s, "phys")); return n->phys;
+}
 #define for_each_matching_node(np, table) \
     for (unsigned int node_i = 0; node_i < 2 && ((np) = &nodes[node_i]); node_i++)
 #define for_each_endpoint_of_node(np, endpoint) \
@@ -1746,10 +1759,11 @@ int main(void)
 {
     assert(apple_dcp_external_bw_valid(0xbc000,0x28000,0x70000));
     assert(apple_dcp_external_clock_window(0x302800000ULL,0xbc000,0x302800000ULL,0xbc000));
-    /* No command line state: exact J700 firmware selects the external profile. */
+    /* No command line state: the exact firmware selects the external profile. */
     initial(true); assert(dcp_h17p_external_supported(&nodes[1]));
+    /* The board does not: the same node and firmware on any machine. */
     machine_supported=false;
-    assert(!dcp_h17p_external_supported(&nodes[1]) && match_providers()==1);
+    assert(dcp_h17p_external_supported(&nodes[1]));
     for(unsigned i=0;i<3;i++) {
         initial(true); nodes[1].firmware[i]++;
         assert(!dcp_h17p_external_supported(&nodes[1]) && match_providers()==1);
@@ -1919,6 +1933,8 @@ static int dcp_crtc_check_hdr(struct apple_dcp *d, struct drm_crtc *c,
 static bool dcp_vrr_live(struct apple_dcp *d)
 { return d->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && d->main_display; }
 static bool iomfb_is_m4(struct apple_dcp *d) { (void)d; return false; }
+static bool __attribute__((unused)) dcp_notch_mode_known(struct apple_dcp *d,
+    const struct drm_display_mode *m) { (void)d; (void)m; assert(false); return false; }
 static bool dcp_has_panel(struct apple_dcp *d) { return d->panel; }
 /* The firmware 27 paired-timing check (dcp-peer-runtime-v27.inc) runs on firmware 27 only. */
 static unsigned int peer_checks;
@@ -1929,7 +1945,7 @@ static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return 
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
 { (void)d; (void)m; assert(false); return -ENODEV; }
 static unsigned drm_plane_mask(void *p) { (void)p; assert(false); return 0; }
-static bool drm_mode_equal(const struct drm_display_mode *a,const struct drm_display_mode *b)
+static bool __attribute__((unused)) drm_mode_equal(const struct drm_display_mode *a,const struct drm_display_mode *b)
 { (void)a; (void)b; assert(false); return false; }
 /* These commits change no colour management, so no gamma table is sized. */
 static int __attribute__((unused)) drm_color_lut_size(const void *blob)
@@ -2221,8 +2237,10 @@ static unsigned acks, case_tag;
 static struct dcp_channel *dcp_get_channel(struct apple_dcp *d, enum dcp_context_id c)
 { (void)c; return &d->channel; }
 static int dcp_parse_tag(char *p) { (void)p; return case_tag; }
-static bool of_machine_is_compatible(const char *n) { (void)n; return machine; }
-static bool of_device_is_compatible(struct device_node *n, const char *s)
+/* Neither the board nor the node decides the D134 reply any more. */
+static __attribute__((unused)) bool of_machine_is_compatible(const char *n)
+{ (void)n; return machine; }
+static __attribute__((unused)) bool of_device_is_compatible(struct device_node *n, const char *s)
 { (void)s; return n->external; }
 static bool iomfb_check_callback_h17p(struct apple_dcp *d, int t, u32 i, u32 o)
 { (void)d; (void)t; (void)i; (void)o; return true; }
@@ -2261,7 +2279,8 @@ int main(void)
             d.hw.iomfb_method_profile = 0;
         case_tag = tag; acks = 0;
         dcpep_handle_cb(&d, context, h, sizeof(*h) + in + out, 0);
-        bool accepted = scope == 7 && tag == 134 && context == 3 && !in && out == 4;
+        /* Only the H17P external method profile (scope bit 2) decides. */
+        bool accepted = (scope & 4) && tag == 134 && context == 3 && !in && out == 4;
         if (scope & 4) {
             assert(acks == accepted && d.crashed != accepted);
             for (unsigned i = 0; i < out; i++)

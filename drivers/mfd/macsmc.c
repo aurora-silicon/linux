@@ -634,12 +634,19 @@ static const struct apple_smc_wake_reason apple_smc_t8132_wake_reasons[] = {
 	{ 44, "USB2_wake" }, { 45, "aupo" }, { 48, "rtc" }, { }
 };
 
-/* The J714s's: T8132's numbering, with the SD reader's and the keyboard's own bits */
-static const struct apple_smc_wake_reason apple_smc_j714s_wake_reasons[] = {
-	{ 0, "pwrbtn" }, { 8, "lid" }, { 9, "sdconn" }, { 11, "charger" }, { 13, "wifibt" },
-	{ 35, "trackpadkeyboard" }, { 40, "acattach" }, { 41, "acdetach" }, { 42, "USB-C_plug" },
-	{ 43, "USB2_plug" }, { 44, "USB2_wake" }, { 45, "aupo" }, { 48, "rtc" }, { }
-};
+/*
+ * The state the RTKit callbacks use. A message can arrive as soon as the
+ * RTKit is initialised, so this is set up before that.
+ */
+static void apple_smc_init_state(struct apple_smc *smc)
+{
+	mutex_init(&smc->mutex);
+	spin_lock_init(&smc->lock);
+	init_completion(&smc->init_done);
+	init_completion(&smc->cmd_done);
+	BLOCKING_INIT_NOTIFIER_HEAD(&smc->event_handlers);
+	smc->boot_stage = APPLE_SMC_BOOTING;
+}
 
 /* A board's own numbering, from its device tree (apple,wake-reasons and their names) */
 static const struct apple_smc_wake_reason *apple_smc_dt_wake_reasons(struct device *dev)
@@ -663,6 +670,31 @@ static const struct apple_smc_wake_reason *apple_smc_dt_wake_reasons(struct devi
 		r[i].bit = bit;
 	}
 	return r;
+}
+
+static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *name);
+
+/* The wake reasons, alone in a wake record, that the board takes as a dark wake. */
+static u64 apple_smc_dt_dark_wakes(struct apple_smc *smc)
+{
+	struct device_node *np = smc->dev->of_node;
+	const char *name;
+	u64 mask = 0;
+	int i, n, bit;
+
+	n = of_property_count_strings(np, "apple,dark-wake-reasons");
+	for (i = 0; i < n; i++) {
+		if (of_property_read_string_index(np, "apple,dark-wake-reasons", i, &name))
+			return 0;
+		bit = apple_smc_wake_reason_bit(smc, name);
+		if (bit < 0) {
+			dev_warn(smc->dev, "dark wake reason %s is not a wake reason here: no dark wakes\n",
+				 name);
+			return 0;
+		}
+		mask |= BIT_ULL(bit);
+	}
+	return mask;
 }
 
 static void apple_smc_write_full_wake(struct apple_smc *smc)
@@ -703,10 +735,11 @@ static void apple_smc_sleep_pmvc_report(struct apple_smc *smc)
 			smc->sleep_pmvc);
 }
 
+static atomic64_t apple_smc_bind_gen;
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	const struct apple_smc_wake_reason *dt_reasons;
 	struct apple_smc *smc;
 	__be32 count = 0;
 	bool t6050;
@@ -715,8 +748,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
 	if (!smc)
 		return -ENOMEM;
-	dt_reasons = apple_smc_dt_wake_reasons(dev);
-	smc->wake_reasons = dt_reasons;
+	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
 	if (!smc->wake_reasons)
 		smc->wake_reasons = of_device_is_compatible(dev->of_node, "apple,t8132-smc") ?
 				    apple_smc_t8132_wake_reasons : apple_smc_t8140_wake_reasons;
@@ -724,17 +756,20 @@ static int apple_smc_probe(struct platform_device *pdev)
 	smc->sleep_pmvc_set = !of_property_read_u32(dev->of_node, "apple,sleep-pmvc",
 						    &smc->sleep_pmvc);
 
-	mutex_init(&smc->mutex);
-	spin_lock_init(&smc->lock);
+	apple_smc_init_state(smc);
 	smc->dev = &pdev->dev;
+	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
 	smc->saved_enabled = apple_t6050_sleep_described() &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-smc");
-	smc->port_dark_wake = smc->saved_enabled && of_machine_is_compatible("apple,j714s");
-	/* A J714s device tree from before apple,wake-reasons */
-	if (smc->port_dark_wake && !dt_reasons)
-		smc->wake_reasons = apple_smc_j714s_wake_reasons;
-	/* J813's late notice needs the bounded, IRQ-independent transport too. */
-	if (of_machine_is_compatible("apple,j813"))
+	if (smc->saved_enabled)
+		smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
+	/*
+	 * J813's late notice needs the bounded, IRQ-independent transport too, as does T8103's:
+	 * its SMC hears last, after SEP and the other coprocessors stopped.
+	 */
+	if (of_machine_is_compatible("apple,j813") ||
+	    of_device_is_compatible(dev->of_node, "apple,t8103-smc") ||
+	    of_device_is_compatible(dev->of_node, "apple,t8112-smc"))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
@@ -747,7 +782,6 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (IS_ERR(smc->rtk))
 		return dev_err_probe(dev, PTR_ERR(smc->rtk), "Failed to initialize RTKit");
 
-	smc->boot_stage = APPLE_SMC_BOOTING;
 	ret = apple_rtkit_wake(smc->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to wake up SMC");
@@ -759,9 +793,6 @@ static int apple_smc_probe(struct platform_device *pdev)
 	ret = apple_rtkit_start_ep(smc->rtk, SMC_ENDPOINT);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to start SMC endpoint");
-
-	init_completion(&smc->init_done);
-	init_completion(&smc->cmd_done);
 
 	ret = apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT,
 				       FIELD_PREP(SMC_MSG, SMC_MSG_INITIALIZE), NULL, false);
@@ -779,7 +810,6 @@ static int apple_smc_probe(struct platform_device *pdev)
 	}
 
 	dev_set_drvdata(&pdev->dev, smc);
-	BLOCKING_INIT_NOTIFIER_HEAD(&smc->event_handlers);
 
 	ret = apple_smc_read(smc, SMC_KEY(#KEY), &count, sizeof(count));
 	if (ret >= 0 && ret != sizeof(count)) {
@@ -915,6 +945,116 @@ int apple_smc_write_noirq(struct apple_smc *smc, smc_key key, const void *buf, s
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_smc_write_noirq);
+
+int apple_smc_warm_reset_parse(struct device_node *np, struct apple_smc_warm_reset *wr)
+{
+	struct of_phandle_args fn;
+	int count, i;
+
+	memset(wr, 0, sizeof(*wr));
+	if (!np || of_parse_phandle_with_fixed_args(np, "apple,function-warm-reset", 2, 0, &fn))
+		return -ENODEV;
+	wr->smc = of_find_device_by_node(fn.np);
+	of_node_put(fn.np);
+	if (!wr->smc)
+		return -ENODEV;
+	count = of_property_count_u32_elems(np, "apple,warm-reset-writes");
+	if (count < 2 || count % 2 || count > ARRAY_SIZE(wr->writes) ||
+	    of_property_read_u32_array(np, "apple,warm-reset-writes", wr->writes, count))
+		goto bad;
+	for (i = 1; i < count; i += 2)
+		if (wr->writes[i] > 100 * USEC_PER_MSEC)
+			goto bad;
+	wr->key = fn.args[0];
+	wr->count = count / 2;
+	return 0;
+bad:
+	apple_smc_warm_reset_put(wr);
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset_parse);
+
+void apple_smc_warm_reset_put(struct apple_smc_warm_reset *wr)
+{
+	if (wr->smc)
+		put_device(&wr->smc->dev);
+	memset(wr, 0, sizeof(*wr));
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset_put);
+
+bool apple_smc_warm_reset_lock(const struct apple_smc_warm_reset *wr)
+{
+	if (!wr || !wr->smc || !wr->count)
+		return false;
+	device_lock(&wr->smc->dev);
+	if (!device_is_bound(&wr->smc->dev) || !platform_get_drvdata(wr->smc)) {
+		device_unlock(&wr->smc->dev);
+		return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset_lock);
+
+void apple_smc_warm_reset_unlock(const struct apple_smc_warm_reset *wr)
+{
+	if (wr && wr->smc)
+		device_unlock(&wr->smc->dev);
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset_unlock);
+
+bool apple_smc_warm_reset_ready(const struct apple_smc_warm_reset *wr)
+{
+	if (!apple_smc_warm_reset_lock(wr))
+		return false;
+	apple_smc_warm_reset_unlock(wr);
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset_ready);
+
+int apple_smc_warm_reset_locked(const struct apple_smc_warm_reset *wr, bool noirq)
+{
+	struct apple_smc *smc;
+	unsigned int i;
+	int ret = 0;
+
+	if (!wr || !wr->smc || !wr->count)
+		return -ENODEV;
+	smc = device_is_bound(&wr->smc->dev) ? platform_get_drvdata(wr->smc) : NULL;
+	if (!smc)
+		return -ENODEV;
+	for (i = 0; i < wr->count && !ret; i++) {
+		__be32 value = cpu_to_be32(wr->writes[2 * i]);
+		u32 wait = wr->writes[2 * i + 1];
+
+		if (noirq) {
+			ret = apple_smc_write_noirq(smc, wr->key, &value, sizeof(value));
+			if (!ret) {
+				mdelay(wait / USEC_PER_MSEC);
+				udelay(wait % USEC_PER_MSEC);
+			}
+		} else {
+			ret = apple_smc_write(smc, wr->key, &value, sizeof(value));
+			if (!ret)
+				fsleep(wait);
+		}
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset_locked);
+
+int apple_smc_warm_reset(const struct apple_smc_warm_reset *wr, bool noirq)
+{
+	int ret;
+
+	if (noirq)
+		return apple_smc_warm_reset_locked(wr, true);
+	if (!apple_smc_warm_reset_lock(wr))
+		return -ENODEV;
+	ret = apple_smc_warm_reset_locked(wr, false);
+	apple_smc_warm_reset_unlock(wr);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_smc_warm_reset);
 
 static void apple_smc_write_mbse(struct apple_smc *smc, smc_key value)
 {
@@ -1137,20 +1277,21 @@ static bool apple_smc_port_reasons_only(const struct apple_smc *smc, u64 record)
 static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
 
 /*
- * J714s: two wakes need nothing from user space, and are dark ones: the system sleeps again with
- * user space frozen and the outputs off.
+ * Wakes that need nothing from user space are dark ones: the system sleeps again with user space
+ * frozen and the outputs off. The device tree names them (apple,dark-wake-reasons): the J714s
+ * both of these, the K116s the radio's.
  *
  * - USB-C_plug alone (MBSW bit 42): the SMC wakes the AP for it about 31 s into many sleeps with a
  *   display, a dock and a charger on the ports (36 of 45 sleeps on 11-18, none of them a cable
  *   plugged or pulled), and nothing changes on any port.
  * - wifibt alone (MBSW bit 13): the N1 radio asking for the AP. No Wi-Fi or Bluetooth wake can be
- *   armed on the J714s (its drivers offer no WoWLAN and take the Bluetooth controller down for the
+ *   armed on the T6050 (its drivers offer no WoWLAN and take the Bluetooth controller down for the
  *   sleep, and the radio is reset before each sleep), so such a wake is never one a user asked for;
  *   it comes within about a second of the entry in some sleeps, most of them the first after a
  *   boot. macOS takes the same SMC wake as a DarkWake. Each re-entry resets the radio again, so at
  *   most SMC_RADIO_DARK_WAKES_MAX of them in a row.
  *
- * Only those bits alone: any other bit (the lid, the power button, the keyboard and trackpad, a
+ * Only a named bit alone: any other bit (the lid, the power button, the keyboard and trackpad, a
  * charger or a plug change of another kind, one this table doesn't name), more than one, or none
  * at all (the PMU's RTC alarm) is a full wake, and so is the wake after SMC_DARK_WAKES_MAX dark
  * ones in a row. The alarm the sleep was admitted with stays armed: the sleep controller checks it
@@ -1161,10 +1302,10 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
 
 static void apple_smc_dark_wake(struct apple_smc *smc)
 {
-	int port = apple_smc_wake_reason_bit(smc, "USB-C_plug");
 	int radio = apple_smc_wake_reason_bit(smc, "wifibt");
 	bool is_radio = radio >= 0 && smc->wake_record == BIT_ULL(radio);
-	const char *why = is_radio ? "wifibt" : "USB-C_plug";
+	const struct apple_smc_wake_reason *r;
+	const char *why = "?";
 	s64 asleep_ms;
 
 	/* Already dark (a port's wake with the lid closed): counted, so the re-entry waits as after ours. */
@@ -1172,11 +1313,13 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->dark_wakes++;
 		return;
 	}
-	/* The J714s's rule alone: other boards with a sleep policy keep these wakes full. */
-	if (!smc->port_dark_wake)
+	/* One reason alone, and one the board names */
+	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||
+	    !(smc->wake_record & smc->dark_wake_mask))
 		return;
-	if (!is_radio && (port < 0 || smc->wake_record != BIT_ULL(port)))
-		return;
+	for (r = smc->wake_reasons; r->name; r++)
+		if (smc->wake_record == BIT_ULL(r->bit))
+			why = r->name;
 	asleep_ms = ktime_ms_delta(ktime_get_boottime(), smc->sleep_entry_boot) -
 		    ktime_ms_delta(ktime_get(), smc->sleep_entry_mono);
 	if (smc->dark_wakes >= SMC_DARK_WAKES_MAX ||
@@ -1345,7 +1488,8 @@ static int apple_smc_saved_drain(struct apple_smc *smc)
 	return -ENOBUFS;
 }
 
-static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 value)
+static int apple_smc_saved_write(struct apple_smc *smc, smc_key key, const void *buf,
+				 size_t size)
 {
 	u64 msg;
 	int ret;
@@ -1361,10 +1505,10 @@ static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 val
 	if (ret)
 		return ret;
 	/* Guard precedes the copy. Timeout keeps both this ID and this SRAM. */
-	memcpy_toio(smc->shmem.iomem, &value, sizeof(value));
+	memcpy_toio(smc->shmem.iomem, buf, size);
 	smc->msg_id = (smc->msg_id + 1) & 0xf;
 	msg = FIELD_PREP(SMC_MSG, SMC_MSG_WRITE_KEY) |
-		FIELD_PREP(SMC_SIZE, sizeof(value)) |
+		FIELD_PREP(SMC_SIZE, size) |
 		FIELD_PREP(SMC_ID, smc->msg_id) | FIELD_PREP(SMC_DATA, key);
 	smp_store_release(&smc->saved_pending, true);
 	ret = apple_rtkit_m5_saved_send(smc->rtk, msg);
@@ -1379,6 +1523,11 @@ static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 val
 		return -EIO;
 	/* The existing write_u32 callers require a zero-length write ACK. */
 	return FIELD_GET(SMC_SIZE, smc->cmd_ret) ? -EPROTO : 0;
+}
+
+static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 value)
+{
+	return apple_smc_saved_write(smc, key, &value, sizeof(value));
 }
 
 static u64 apple_smc_saved_stamp(void)
@@ -1651,9 +1800,11 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
 };
 
 /*
- * J813 retains its existing MBSE/AP sequence and delay floors. The transport
- * is the saved lane: no scheduler, jiffies, IRQ worker or SRAM reuse is needed
- * after the peer stops. Unrelated notifications are retained until resume.
+ * J813 and T8103 retain their existing MBSE/AP sequence and delay floors. The
+ * transport is the saved lane: no scheduler, jiffies, IRQ worker or SRAM reuse
+ * is needed after the peer stops. Unrelated notifications are retained until
+ * resume, except on gen 1, whose are drained once the AP's power-down is
+ * answered.
  */
 static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 {
@@ -1667,14 +1818,26 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		return -EINVAL;
 
 	smc->saved_committed = true;
+	/* Gen 1 (T8103): WKTP between slpw and slpa; this SMC has no pmVC. */
+	if (apple_sleep_smc_gen1_keys()) {
+		u8 wktp = 2;
+
+		ret = apple_smc_saved_write(smc, SMC_KEY(WKTP), &wktp, sizeof(wktp));
+		if (ret)
+			goto out;
+	}
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
 	if (ret)
 		goto out;
 	mdelay(SMC_SLEEP_ARM_MS);
 	smc->ap_notified = true;
 	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
-	if (!ret)
+	if (!ret) {
+		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
+		if (apple_sleep_smc_gen1_keys())
+			apple_smc_saved_drain(smc);
 		mdelay(SMC_SLEEP_IDLE_MS);
+	}
 out:
 	smc->saved_notice_error = ret;
 	return ret;
