@@ -1390,6 +1390,7 @@ mod tests {
                     endpoint: 0,
                 },
                 packets: [KVec::new(), KVec::new(), KVec::new()],
+                protocol: ACCEL.protocol,
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
