@@ -642,7 +642,7 @@ static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 	args.flags = ~0u;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.flags = 0;
-	args.index = ANE_H16_SURFACES;
+	args.index = ANE_H16_SURFACES_MAX;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 
 	/* No loaded program. */
@@ -798,10 +798,10 @@ static void ane_h16_exec_sync_uapi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.flags = DRM_ANE_H16_EXEC_IN_PLACE;
 
-	/* Invalid count (0 or > ANE_H16_SURFACES). */
+	/* Invalid count (0 or > ANE_H16_SURFACES_MAX). */
 	args.count = 0;
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
-	args.count = ANE_H16_SURFACES + 1;
+	args.count = ANE_H16_SURFACES_MAX + 1;
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.count = 1;
 

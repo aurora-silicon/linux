@@ -290,15 +290,15 @@ struct ane_h16_program {
 	struct ane_fw_surface regions[ANE_H16_REGIONS];
 	struct ane_fw_surface aux[ANE_H16_AUX_COUNT];
 	struct ane_h16_load_slot slots[ANE_H16_LOAD_SLOTS];
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_fw_surface *surfaces[ANE_H16_SURFACES];
+	struct ane_h16_resource resources[ANE_H16_SURFACES_MAX];
+	struct ane_fw_surface *surfaces[ANE_H16_SURFACES_MAX];
 	/* Mapped surfaces, by region; the program holds one reference each. */
 	struct ane_h16_export *exports[ANE_H16_REGIONS];
 	struct ane_h16_custom_bar bars[ANE_H16_MAX_CUSTOM_BARS];
 	unsigned int bar_count;
 	unsigned int resource_count;
 	/* Per-surface buffer size from the generic section, sent in EXECUTE. */
-	u64 declared[ANE_H16_SURFACES];
+	u64 declared[ANE_H16_SURFACES_MAX];
 	/*
 	 * The __DATA scratch: a kernel-owned EXECUTE input that carries the
 	 * DRAM edges between tasks. Userspace never sees or fills it.

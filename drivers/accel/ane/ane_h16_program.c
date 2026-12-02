@@ -364,6 +364,11 @@ EXPORT_SYMBOL_GPL(ane_h16_id_reply);
  * kernel IDs 2 and 3. The class follows the round 5 usage mapping (input
  * usage 1, output usage 2).
  *
+ * @hwx comes from ane_h16_hwx_validate(), which held the surfaces to the
+ * limits of its target; the bindings are held to them again here, and to the
+ * legacy limits when the subtype is not a known target. A program has at
+ * least one input and at least one output.
+ *
  * A program with a __DATA scratch has one more entry, last: the scratch,
  * typed as an input (type 0, direction 1) of exactly the __bss size. Linked
  * programs keep the DRAM edges between their tasks there; the measured H17
@@ -377,11 +382,14 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 {
 	const u8 *g = generic;
 	unsigned int i, j, entries;
-	u32 seen[2] = {};
+	u32 seen[2] = {}, max_surfaces, max_outputs;
 
 	if (!hwx || !g || !bindings || !count || hwx->surface_count < 2 ||
-	    hwx->surface_count > ANE_H16_SURFACES || (hwx->scratch.size && !scratch))
+	    hwx->surface_count > ANE_H16_SURFACES_MAX || (hwx->scratch.size && !scratch))
 		return -EINVAL;
+	ane_h16_hwx_limits(hwx->subtype, &max_surfaces, &max_outputs);
+	if (hwx->surface_count > max_surfaces)
+		return -ENOEXEC;
 	entries = hwx->surface_count + !!hwx->scratch.size;
 	/* The firmware reads the whole section: every byte has its one value. */
 	if (generic_size != ANE_H16_GENERIC_HEADER + entries * ANE_H16_GENERIC_ENTRY ||
@@ -433,7 +441,7 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 		};
 		seen[direction - 1]++;
 	}
-	if (!seen[0] || seen[1] != 1)
+	if (!seen[0] || !seen[1] || seen[1] > max_outputs)
 		return -ENOEXEC;
 	if (scratch && !hwx->scratch.size)
 		*scratch = (struct ane_h16_process_binding) {};
@@ -1325,9 +1333,18 @@ static int h16_process_pool_unlocked(struct ane_h16_session *s, bool unlock_sess
 }
 
 struct h16_program_binds {
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES];
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX];
 	struct ane_h16_process_binding scratch;
 	unsigned int count;
+};
+
+/*
+ * LOAD scratch space, allocated before any session lock is taken: it grows
+ * with the surface limit and stays off the stack of the locked phase.
+ */
+struct h16_load_work {
+	struct ane_h16_load_layout layout;
+	struct h16_program_binds binds;
 };
 
 /* Pure checks of the program and its process descriptors; nothing is mapped. */
@@ -1395,9 +1412,10 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		layout->aux_dva[i] = p->aux[i].dva;
 		layout->aux_size[i] = aux_size[i];
 	}
-	ret = ane_h16_load_resources_create(&p->snapshot, layout->regions,
-					    layout->region_count, bindings, count,
-					    p->resources);
+	/* p->hwx and p->plan were parsed from the snapshot that p now holds. */
+	ret = ane_h16_load_resources_build(hwx, &p->plan, layout->regions,
+					   layout->region_count, bindings, count,
+					   p->resources);
 	if (ret)
 		return ret;
 	p->resource_count = count;
@@ -1505,8 +1523,7 @@ static int h16_session_load(struct ane_h16_session *s,
 			    struct ane_h16_program **program,
 			    bool unlock_session)
 {
-	struct ane_h16_load_layout layout = {};
-	struct h16_program_binds binds = {};
+	struct h16_load_work *work = NULL;
 	struct ane_h16_program *p = NULL;
 	u8 *command = NULL;
 	const u8 *reply = NULL;
@@ -1544,14 +1561,16 @@ static int h16_session_load(struct ane_h16_session *s,
 	if (ret)
 		goto relock_free;
 	p = kzalloc_obj(*p);
+	work = kzalloc_obj(*work);
 	command = kzalloc(ANE_H16_CREATE_SIZE, GFP_KERNEL);
-	if (!p || !command) {
+	if (!p || !work || !command) {
 		ret = -ENOMEM;
 		goto relock_free;
 	}
-	ret = ane_h16_load_plan_create(snapshot, &p->plan);
+	/* Parse the authenticated original once; the plan derives from it. */
+	ret = ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &p->hwx);
 	if (!ret)
-		ret = ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &p->hwx);
+		ret = ane_h16_load_plan_build(&p->hwx, &p->plan);
 	/* An HWX runs only on the engine generation it was compiled for. */
 	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype)
 		ret = -ENOEXEC;
@@ -1563,7 +1582,7 @@ static int h16_session_load(struct ane_h16_session *s,
 	 * session owns it: nothing is mapped yet, so it can still be freed and
 	 * the next LOAD is not blocked by it.
 	 */
-	ret = h16_program_bind(p, aux, aux_size, &binds);
+	ret = h16_program_bind(p, aux, aux_size, &work->binds);
 	if (ret)
 		goto relock_free;
 
@@ -1602,7 +1621,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	memset(snapshot, 0, sizeof(*snapshot));
 	p->session = s;
 	s->program = p;
-	ret = h16_program_map(s, p, aux, aux_size, &binds, &layout, unlock_session);
+	ret = h16_program_map(s, p, aux, aux_size, &work->binds, &work->layout,
+			      unlock_session);
 	s->mapping--;
 	wake_up_all(&s->wake);
 
@@ -1663,11 +1683,13 @@ static int h16_session_load(struct ane_h16_session *s,
 out:
 	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	kfree(command);
+	kfree(work);
 	if (unlock_session)
 		mutex_unlock(&s->load_lock);
 	return ret;
 relock_free:
 	kfree(command);
+	kfree(work);
 	kfree(p);
 	if (unlock_session) {
 		mutex_unlock(&s->load_lock);
@@ -1676,6 +1698,7 @@ relock_free:
 	return ret;
 free:
 	kfree(command);
+	kfree(work);
 	kfree(p);
 	if (unlock_session)
 		mutex_unlock(&s->load_lock);
@@ -2307,7 +2330,7 @@ static bool h16_wire_declared(const struct ane_h16_session *s)
 
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
-	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES + 1];
+	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES_MAX + 1];
 	struct h16_request r = { .trace.last_state = U32_MAX };
 	struct ane_h16_pending *request = &r.pending;
 	struct h16_execute_trace *trace = &r.trace;

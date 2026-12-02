@@ -369,7 +369,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
 	struct drm_ane_h16_load *args = data;
-	struct ane_h16_hwx_snapshot snapshot = {};
+	struct ane_h16_hwx_snapshot *snapshot;
 	void *aux[ANE_H16_AUX_COUNT] = {};
 	size_t aux_size[ANE_H16_AUX_COUNT] = {};
 	struct ane_h16_program *program = NULL;
@@ -378,16 +378,25 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	unsigned int i;
 	int idx, ret;
 
+	BUILD_BUG_ON(DRM_ANE_H16_SURFACES != ANE_H16_LEGACY_SURFACES);
 	if (!drm_dev_enter(drm, &idx))
 		return -ENODEV;
 	if (args->flags || args->pad) {
 		drm_dev_exit(idx);
 		return -EINVAL;
 	}
+	/* The parsed HWX it holds is too large for the stack. */
+	snapshot = kzalloc_obj(*snapshot);
+	if (!snapshot) {
+		drm_dev_exit(idx);
+		return -ENOMEM;
+	}
 	ret = ane_h16_load_admit(a, f, nonblock);
 	drm_dev_exit(idx);
-	if (ret)
+	if (ret) {
+		kfree(snapshot);
 		return ret;
+	}
 	/*
 	 * No lock or DRM SRCU read-side section is held while user memory is
 	 * read: faulting it in can wait for as long as whoever backs it likes,
@@ -397,7 +406,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	ret = ane_h16_sections_copy(args, aux, aux_size);
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
-						     args->hwx_size, &snapshot);
+						     args->hwx_size, snapshot);
 	if (ret) {
 		mutex_lock(&f->lock);
 		goto unlock;
@@ -448,7 +457,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	}
 	rpm_held = ret > 0;
 	/* Only this LOAD sets the program while the file is loading. */
-	ret = ane_h16_session_load_unlocked(a->session, &snapshot,
+	ret = ane_h16_session_load_unlocked(a->session, snapshot,
 					    (const void *const *)aux, aux_size, &program);
 	if (!ret) {
 		const struct ane_h16_hwx *hwx = &program->hwx;
@@ -474,8 +483,9 @@ unlock:
 	if (entered)
 		drm_dev_exit(idx);
 	/* A consumed snapshot was moved into the program and reads as empty. */
-	if (snapshot.bytes)
-		ane_h16_hwx_snapshot_destroy(&snapshot);
+	if (snapshot->bytes)
+		ane_h16_hwx_snapshot_destroy(snapshot);
+	kfree(snapshot);
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++)
 		kfree(aux[i]);
 	return ret;
@@ -672,8 +682,8 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
 	struct drm_ane_h16_exec *args = data;
-	struct drm_ane_h16_buffer buffers[ANE_H16_SURFACES];
-	struct ane_h16_user_buffer user[ANE_H16_SURFACES] = {};
+	struct drm_ane_h16_buffer *buffers = NULL;
+	struct ane_h16_user_buffer *user = NULL;
 	struct ane_h16_program *p;
 	u64 start, locked, copied, done;
 	bool wake_held = false;
@@ -686,11 +696,23 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (drm_dev_is_unplugged(drm))
 		return -ENODEV;
 	if ((args->flags & ~DRM_ANE_H16_EXEC_IN_PLACE) || !args->count ||
-	    args->count > ANE_H16_SURFACES || (in_place && args->buffers_ptr))
+	    args->count > ANE_H16_SURFACES_MAX || (in_place && args->buffers_ptr))
 		return -EINVAL;
-	if (!in_place && copy_from_user(buffers, u64_to_user_ptr(args->buffers_ptr),
-					array_size(args->count, sizeof(*buffers))))
-		return -EFAULT;
+	/*
+	 * Sized by the bounded count before any lock is taken, and checked
+	 * against the loaded program below. In place needs neither array.
+	 */
+	if (!in_place) {
+		buffers = memdup_array_user(u64_to_user_ptr(args->buffers_ptr), args->count,
+					    sizeof(*buffers));
+		if (IS_ERR(buffers))
+			return PTR_ERR(buffers);
+		user = kvcalloc(args->count, sizeof(*user), GFP_KERNEL);
+		if (!user) {
+			kfree(buffers);
+			return -ENOMEM;
+		}
+	}
 	start = ktime_get_ns();
 	/*
 	 * Check the buffers against the loaded program, then take them (pin or
@@ -702,7 +724,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	 */
 	ret = ane_h16_file_lock(f, nonblock);
 	if (ret)
-		return ret;
+		goto out;
 	p = f->program;
 	if (!p || args->count != p->resource_count)
 		ret = -EINVAL;
@@ -713,7 +735,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	}
 	mutex_unlock(&f->lock);
 	if (ret)
-		return ret;
+		goto out;
 	for (i = 0; i < args->count && !in_place; i++) {
 		ret = ane_h16_user_get(&user[i], buffers[i].ptr, buffers[i].size,
 				       user[i].write);
@@ -811,6 +833,9 @@ unpin:
 		if (put && !ret)
 			ret = put;
 	}
+out:
+	kfree(buffers);
+	kvfree(user);
 	return ret;
 }
 
@@ -863,7 +888,7 @@ static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 	if (PAGE_SIZE != SZ_16K)
 		return -EOPNOTSUPP;
 	if (!pages || offset & GENMASK_ULL(31, 0) || offset >> 32 < 1 ||
-	    offset >> 32 > ANE_H16_SURFACES || (vma->vm_flags & VM_EXEC))
+	    offset >> 32 > ANE_H16_SURFACES_MAX || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
 	index = (offset >> 32) - 1;
 	pre = kzalloc_obj(*pre);
@@ -1194,7 +1219,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	bool input = false, wake_held = false;
 	int ret;
 
-	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ANE_H16_SURFACES)
+	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ANE_H16_SURFACES_MAX)
 		return ERR_PTR(-EINVAL);
 
 	pre = kzalloc_obj(*pre);
@@ -1672,7 +1697,7 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 	if (args->buffers_ptr ||
 	    !(args->flags & DRM_ANE_H16_EXEC_IN_PLACE) ||
 	    (args->flags & ~(DRM_ANE_H16_EXEC_IN_PLACE | DRM_ANE_H16_EXEC_SYNC_OUT_FENCE)) ||
-	    !args->count || args->count > ANE_H16_SURFACES ||
+	    !args->count || args->count > ANE_H16_SURFACES_MAX ||
 	    args->in_fence_fd < -1)
 		return -EINVAL;
 
