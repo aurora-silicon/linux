@@ -6,6 +6,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 #define AVE_DMA_ERROR_STATUS		0x40
 #define AVE_DMA_ERROR_PENDING		BIT(31)
@@ -51,7 +52,7 @@ static irqreturn_t apple_ave_dma_irq(int irq, void *data)
 static int apple_ave_dma_probe(struct platform_device *pdev)
 {
 	struct apple_ave_dma *dma;
-	int irq;
+	int irq, ret;
 
 	dma = devm_kzalloc(&pdev->dev, sizeof(*dma), GFP_KERNEL);
 	if (!dma)
@@ -66,12 +67,23 @@ static int apple_ave_dma_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 
+	/*
+	 * The apertures only report faults; nothing here needs the block
+	 * powered. Stay runtime-suspended so the encoder and its DARTs alone
+	 * decide when ps_venc_sys is on: the firmware needs the domain
+	 * power-cycled between sessions, and deep sleep needs it off. The
+	 * shared interrupt can only fire while one of those powers it.
+	 */
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret)
+		return ret;
+
 	return devm_request_irq(&pdev->dev, irq, apple_ave_dma_irq,
 				IRQF_SHARED, dev_name(&pdev->dev), dma);
 }
 
 static const struct of_device_id apple_ave_dma_of_match[] = {
-	{ .compatible = "apple,t6000-ave-dma" },
+	{ .compatible = "apple,ave-dma" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_ave_dma_of_match);
