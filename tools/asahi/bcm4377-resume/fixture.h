@@ -34,12 +34,20 @@
 #define BCM4377_BAR0_SLEEP_CONTROL 0
 #define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE 1
 #define BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE 0
+#define PCI_COMMAND 0x04
+#define PCI_COMMAND_MEMORY 0x02
+#define U16_MAX UINT16_MAX
+#define U32_MAX UINT32_MAX
+#define __iomem
+#define bt_dev_info(...) ((void)0)
 #define system_freezable_wq 0
 #define container_of(p,t,m) ((t*)((char*)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 struct work_struct { int queued; };
 struct delayed_work { struct work_struct work; };
 typedef struct { unsigned char b[6]; } bdaddr_t;
+typedef uint16_t u16;
+typedef uint32_t u32;
 static const bdaddr_t zero={};
 #define BDADDR_ANY (&zero)
 static void bacpy(bdaddr_t *a,const bdaddr_t *b) { *a=*b; }
@@ -57,16 +65,16 @@ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
+	bool irq_blocked, own_reset, rom_ready;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
-	char *bar0;
+	char *bar0, *bar2;
 	pthread_mutex_t resume_lock;
 	uint64_t resume_epoch, resume_pending;
 	bool resume_armed, resume_blocked, resume_powered;
-	/* T6041 S2R: zero, so a real sleep's power loss boots the firmware again (not modelled: see below). */
 	uint64_t dma_window_base;
-	bool resume_guarded, resume_recovering, power_lost;
+	bool resume_guarded, resume_recovering;
 	struct work_struct resume_work, power_lost_work;
  struct ring acl_d2h_ring,acl_h2d_ring,sco_d2h_ring,sco_h2d_ring,hci_d2h_ring,hci_h2d_ring,sco_event_ring,sco_ack_ring,hci_acl_event_ring,hci_acl_ack_ring;
 };
@@ -91,7 +99,8 @@ static int send_ptb(struct bcm4377_data *b,const struct firmware *f) { assert(f=
 static const struct firmware *bcm4377_request_blob(struct bcm4377_data *b,const char *suffix) { assert(!strcmp(suffix,"ptb"));return missing_blob?NULL:&fw; }
 static void release_firmware(const struct firmware *f) { assert(f==&fw); }
 static int bcm4377_check_bdaddr(struct bcm4377_data *b) { return 0; }
-static int bcm4377_init_cfg(struct bcm4377_data *b) { (void)b; return 0; }
+static unsigned int rom_cfg_calls;
+static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0; }
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
@@ -111,13 +120,14 @@ static pthread_t producer_thread;
 static void hci_cmd_timeout(struct work_struct *work);
 static struct bcm4377_data *active;
 static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h->flags&HCI_AUTO_OFF);}
-/* The controls model resumes after s2idle; a real sleep's rebind path is not taken. */
-static bool pm_resume_via_firmware(void) { return false; }
-struct bcm4377_data;
+/* Controls choose between a retained (s2idle-like) and a firmware-mediated resume. */
+static bool firmware_resume;
+static bool pm_resume_via_firmware(void) { return firmware_resume; }
+
 static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
 {
-	(void)b; (void)why;
-	assert(0);
+	assert(b == active && why);
+	rebind_count++;
 }
 static bool of_machine_is_compatible(const char *s) {assert(!strcmp(s,"apple,j493"));return board_j493;}
 static void *kmalloc(size_t n,int flags) {return allocation_error?NULL:malloc(n);}
@@ -150,7 +160,70 @@ static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
 static void pci_save_state(struct pci_dev *p) {}
 static int enable_irq_wake(int irq) { return 0; }
 static void disable_irq_wake(int irq) {}
-static int ioread32(void *addr) { return 0; }
+/* Boot ROM state behind BAR2, and the PCI services around the post-sleep FLR. */
+static u32 rom_stage, rom_rti;
+static u16 pci_command = PCI_COMMAND_MEMORY;
+static int flr_error;
+static bool flr_keeps_firmware;
+static unsigned int flr_count, irq_disable_count, irq_enable_count, rom_reads;
+static char rom_regs[BCM4377_BAR2_RTI_STATUS + sizeof(u32)];
+
+#define device_lock_assert(d) assert((d) == &active->pdev->dev)
+static int pci_irq_vector(struct pci_dev *p, unsigned int index)
+{
+	assert(p == active->pdev && !index);
+	return 1;
+}
+
+static void disable_irq(int irq)
+{
+	assert(irq == 1 && irq_disable_count == irq_enable_count);
+	irq_disable_count++;
+}
+
+static void enable_irq(int irq)
+{
+	assert(irq == 1 && irq_disable_count == irq_enable_count + 1);
+	irq_enable_count++;
+}
+
+static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
+{
+	assert(p == active->pdev && where == PCI_COMMAND);
+	*value = pci_command;
+	return 0;
+}
+
+static int pcibios_err_to_errno(int err) { return -EIO; }
+static void bcm4377_disable_aspm(struct bcm4377_data *b) {}
+static int pci_reset_function_locked(struct pci_dev *p)
+{
+	assert(p == active->pdev && active->own_reset);
+	assert(irq_disable_count == irq_enable_count + 1);
+	flr_count++;
+	if (flr_error)
+		return flr_error;
+	if (!flr_keeps_firmware) {
+		rom_stage = 0;
+		rom_rti = 0;
+	}
+	return 0;
+}
+
+static void msleep(unsigned int ms) { assert(ms == 100); }
+static u32 ioread32(void *addr)
+{
+	if (addr == rom_regs + BCM4377_BAR2_BOOTSTAGE ||
+	    addr == rom_regs + BCM4377_BAR2_RTI_STATUS) {
+		/* The interrupt stays off while the ROM is inspected. */
+		assert(irq_disable_count == irq_enable_count + 1);
+		/* Each pair of reads follows a PCI window restore. */
+		assert(rom_cfg_calls > rom_reads / 2);
+		rom_reads++;
+		return addr == rom_regs + BCM4377_BAR2_BOOTSTAGE ? rom_stage : rom_rti;
+	}
+	return 0;
+}
 static int hci_suspend_dev(struct hci_dev *h);
 static int hci_resume_dev(struct hci_dev *h);
 static void hci_unregister_dev(struct hci_dev *h) {assert(!request.fn&&!active->resume_work.queued&&!active_running);h->flags|=HCI_UNREGISTER;unregistered++;}
@@ -158,7 +231,6 @@ static int hci_dev_close_sync(struct hci_dev *h);
 static int hci_dev_open_sync(struct hci_dev *h);
 int hci_reset_dev_sync(struct hci_dev *h);
 
-typedef unsigned short u16;
 static void atomic_set(int *v,int n) {*v=n;}
 static void hci_cmd_sync_cancel_sync(struct hci_dev *h,int error) {}
 static int hci_skb_opcode(int *p) {return *p;}
