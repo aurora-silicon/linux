@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 
 #define NCO_CHANNEL_STRIDE	0x4000
 #define NCO_CHANNEL_REGSIZE	20
@@ -70,6 +71,18 @@ struct applnco_channel {
 	struct clk_hw hw;
 
 	spinlock_t lock;
+#ifdef CONFIG_HIBERNATION
+	u32 saved_ctrl;
+	u32 saved_div;
+	u32 saved_inc1;
+	u32 saved_inc2;
+	bool saved_valid;
+#endif
+};
+
+struct applnco_data {
+	unsigned int nchannels;
+	struct applnco_channel **channels;
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -260,6 +273,7 @@ static int applnco_probe(struct platform_device *pdev)
 	struct clk_parent_data pdata = { .index = 0 };
 	struct clk_init_data init;
 	struct clk_hw_onecell_data *onecell_data;
+	struct applnco_data *nco;
 	void __iomem *base;
 	struct resource *res;
 	struct applnco_tables *tbl;
@@ -274,6 +288,15 @@ static int applnco_probe(struct platform_device *pdev)
 		return -EINVAL;
 	nchannels = (resource_size(res) - NCO_CHANNEL_REGSIZE)
 			/ NCO_CHANNEL_STRIDE + 1;
+
+	nco = devm_kzalloc(&pdev->dev, sizeof(*nco), GFP_KERNEL);
+	if (!nco)
+		return -ENOMEM;
+	nco->channels = devm_kcalloc(&pdev->dev, nchannels,
+				     sizeof(*nco->channels), GFP_KERNEL);
+	if (!nco->channels)
+		return -ENOMEM;
+	nco->nchannels = nchannels;
 
 	onecell_data = devm_kzalloc(&pdev->dev, struct_size(onecell_data, hws,
 							nchannels), GFP_KERNEL);
@@ -295,6 +318,7 @@ static int applnco_probe(struct platform_device *pdev)
 		chan->base = base + NCO_CHANNEL_STRIDE * i;
 		chan->tbl = tbl;
 		spin_lock_init(&chan->lock);
+		nco->channels[i] = chan;
 
 		memset(&init, 0, sizeof(init));
 		init.name = devm_kasprintf(&pdev->dev, GFP_KERNEL,
@@ -315,9 +339,68 @@ static int applnco_probe(struct platform_device *pdev)
 		onecell_data->hws[i] = &chan->hw;
 	}
 
+	platform_set_drvdata(pdev, nco);
+
 	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
 							onecell_data);
 }
+
+#ifdef CONFIG_HIBERNATION
+static int applnco_freeze_noirq(struct device *dev)
+{
+	struct applnco_data *nco = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < nco->nchannels; i++) {
+		struct applnco_channel *chan = nco->channels[i];
+		unsigned long flags;
+
+		spin_lock_irqsave(&chan->lock, flags);
+		chan->saved_ctrl = readl_relaxed(chan->base + REG_CTRL);
+		chan->saved_div = readl_relaxed(chan->base + REG_DIV);
+		chan->saved_inc1 = readl_relaxed(chan->base + REG_INC1);
+		chan->saved_inc2 = readl_relaxed(chan->base + REG_INC2);
+		chan->saved_valid = true;
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+	return 0;
+}
+
+static int applnco_restore_noirq(struct device *dev)
+{
+	struct applnco_data *nco = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	for (i = 0; i < nco->nchannels; i++) {
+		struct applnco_channel *chan = nco->channels[i];
+		unsigned long flags;
+
+		spin_lock_irqsave(&chan->lock, flags);
+		if (chan->saved_valid) {
+			writel_relaxed(chan->saved_ctrl & ~CTRL_ENABLE,
+				       chan->base + REG_CTRL);
+			writel_relaxed(chan->saved_div, chan->base + REG_DIV);
+			writel_relaxed(chan->saved_inc1, chan->base + REG_INC1);
+			writel_relaxed(chan->saved_inc2, chan->base + REG_INC2);
+			writel_relaxed(1U << 31, chan->base + REG_ACCINIT);
+			if (chan->saved_ctrl & CTRL_ENABLE)
+				writel_relaxed(chan->saved_ctrl,
+					       chan->base + REG_CTRL);
+		}
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+	return 0;
+}
+
+static const struct dev_pm_ops applnco_pm_ops = {
+	.freeze_noirq = applnco_freeze_noirq,
+	.poweroff_noirq = applnco_freeze_noirq,
+	.restore_noirq = applnco_restore_noirq,
+};
+#endif
 
 static const struct of_device_id applnco_ids[] = {
 	{ .compatible = "apple,t8103-nco" },
@@ -330,6 +413,9 @@ static struct platform_driver applnco_driver = {
 	.driver = {
 		.name = "apple-nco",
 		.of_match_table = applnco_ids,
+#ifdef CONFIG_HIBERNATION
+		.pm = &applnco_pm_ops,
+#endif
 	},
 	.probe = applnco_probe,
 };
