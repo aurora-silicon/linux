@@ -615,6 +615,46 @@ static void afk_ticket_set(struct epic_cmd_info *cmd, enum afk_ticket_state stat
 		WRITE_ONCE(cmd->ticket->state, state);
 }
 
+/*
+ * Decide the ticket outcome for a late reply under the service's lock.
+ * A ticketed standard service call must pass the same transport status,
+ * reply length, and service-header (magic/group/command) validation as
+ * the synchronous path before reporting AFK_TICKET_DONE.
+ */
+static enum afk_ticket_state
+afk_late_ticket_state(const struct apple_dcp_afkep *ep,
+		      const struct epic_cmd_info *cmd)
+{
+	size_t result_size;
+
+	if (cmd->retcode)
+		return AFK_TICKET_REFUSED;
+	if (!cmd->ticket || !cmd->service_call)
+		return AFK_TICKET_DONE;
+	if (!cmd->rxbuf || cmd->rxlen < 64)
+		return AFK_TICKET_REFUSED;
+	if (ep->wire_v2) {
+		size_t min_len = cmd->require_full_reply ? cmd->rxlen : 64;
+
+		if (cmd->reply_length < min_len || cmd->reply_length > cmd->rxlen)
+			return AFK_TICKET_REFUSED;
+	}
+	dma_rmb();
+	if (ep->wire_v2 && !cmd->require_full_reply) {
+		if (afkv2_service_reply_size(cmd->rxbuf, cmd->reply_length,
+					     cmd->service_group,
+					     cmd->service_command,
+					     cmd->rxlen - 64, &result_size))
+			return AFK_TICKET_REFUSED;
+		return AFK_TICKET_DONE;
+	}
+	if (!afkv2_service_header_ok(cmd->rxbuf,
+				     ep->wire_v2 ? cmd->reply_length : cmd->rxlen,
+				     cmd->service_group, cmd->service_command))
+		return AFK_TICKET_REFUSED;
+	return AFK_TICKET_DONE;
+}
+
 /* Wake the waiters for @ep's late replies, to check what else they wait for. */
 void afk_late_replies_wake(struct apple_dcp_afkep *ep)
 {
@@ -2219,9 +2259,19 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 	if (service->cmds[idx].completion)
 		complete(service->cmds[idx].completion);
 	/* What its sender follows: see struct afk_ticket. */
-	if (late)
-		afk_ticket_set(&service->cmds[idx], service->cmds[idx].retcode ?
-			       AFK_TICKET_REFUSED : AFK_TICKET_DONE);
+	if (late) {
+		enum afk_ticket_state state =
+			afk_late_ticket_state(ep, &service->cmds[idx]);
+
+		if (state == AFK_TICKET_REFUSED && !service->cmds[idx].retcode)
+			dev_warn(ep->dcp->dev,
+				 "AFK[ep:%02x]: %s (chan:%u) late service call reply invalid (group %u cmd %u)\n",
+				 ep->endpoint, service->ops->name,
+				 service->channel,
+				 service->cmds[idx].service_group,
+				 service->cmds[idx].service_command);
+		afk_ticket_set(&service->cmds[idx], state);
+	}
 	service->cmds[idx].ticket = NULL;
 
 	spin_unlock_irqrestore(&service->lock, flags);
@@ -3436,7 +3486,8 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				   const void *payload, size_t payload_len,
 				   void *output, size_t output_len, u32 *retcode,
 				   unsigned int timeout_ms, size_t *received,
-				   size_t *reply_len, struct afk_ticket *ticket);
+				   size_t *reply_len, struct afk_ticket *ticket,
+				   bool service_call);
 
 static int afk_send_command_timeout_len(struct apple_epic_service *service, u8 type,
 					const void *payload, size_t payload_len,
@@ -3445,7 +3496,7 @@ static int afk_send_command_timeout_len(struct apple_epic_service *service, u8 t
 {
 	return afk_send_command_common(service, type, payload, payload_len,
 				       output, output_len, retcode, timeout_ms,
-				       received, NULL, NULL);
+				       received, NULL, NULL, false);
 }
 
 /* As afk_send_command_timeout_len(), followed by @ticket (struct afk_ticket). */
@@ -3453,11 +3504,11 @@ static int afk_send_command_ticket(struct apple_epic_service *service, u8 type,
 				   const void *payload, size_t payload_len,
 				   void *output, size_t output_len, u32 *retcode,
 				   unsigned int timeout_ms, size_t *received,
-				   struct afk_ticket *ticket)
+				   struct afk_ticket *ticket, bool service_call)
 {
 	return afk_send_command_common(service, type, payload, payload_len,
 				       output, output_len, retcode, timeout_ms,
-				       received, NULL, ticket);
+				       received, NULL, ticket, service_call);
 }
 
 int afk_send_command_timeout(struct apple_epic_service *service, u8 type,
@@ -3495,6 +3546,10 @@ struct afk_command_send {
 	struct completion *completion;
 	/* follows the command if set (struct afk_ticket) */
 	struct afk_ticket *ticket;
+	bool service_call;
+	bool require_full_reply;
+	u16 service_group;
+	u32 service_command;
 	/* the slot taken, and its tag */
 	int idx;
 	u16 tag;
@@ -3550,6 +3605,10 @@ static int afk_command_enqueue(void *data)
 	service->cmds[idx].done = false;
 	service->cmds[idx].completion = c->completion;
 	service->cmds[idx].ticket = c->ticket;
+	service->cmds[idx].service_call = c->service_call;
+	service->cmds[idx].require_full_reply = c->require_full_reply;
+	service->cmds[idx].service_group = c->service_group;
+	service->cmds[idx].service_command = c->service_command;
 	if (c->ticket) {
 		service->cmds[idx].ticket_seq = ++c->ticket->seq;
 		WRITE_ONCE(c->ticket->state, AFK_TICKET_SENT);
@@ -3593,7 +3652,8 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				   const void *payload, size_t payload_len,
 				   void *output, size_t output_len, u32 *retcode,
 				   unsigned int timeout_ms, size_t *received,
-				   size_t *reply_len, struct afk_ticket *ticket)
+				   size_t *reply_len, struct afk_ticket *ticket,
+				   bool service_call)
 {
 	struct epic_cmd cmd;
 	struct afk_command_send send;
@@ -3604,6 +3664,8 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	unsigned long flags;
 	int ret, idx;
 	struct apple_dcp_afkep *ep;
+	u16 service_group = 0;
+	u32 service_command = 0;
 	DECLARE_COMPLETION_ONSTACK(completion);
 
 	if (received)
@@ -3654,6 +3716,17 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 			    (payload_len && !payload))) {
 		ret = -EINVAL;
 		goto err_put_service;
+	}
+	if (service_call) {
+		const struct epic_service_call *call = payload;
+
+		if (!payload || payload_len < sizeof(*call) ||
+		    output_len < sizeof(*call)) {
+			ret = -EINVAL;
+			goto err_put_service;
+		}
+		service_group = le16_to_cpu(call->group);
+		service_command = le32_to_cpu(call->command);
 	}
 
 	if (dcp_is_ext26(ep->dcp)) {
@@ -3721,6 +3794,10 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		.rxbuf = rxbuf, .txbuf = txbuf,
 		.rxbuf_dma = rxbuf_dma, .txbuf_dma = txbuf_dma,
 		.completion = &completion, .ticket = ticket,
+		.service_call = service_call,
+		.require_full_reply = !received,
+		.service_group = service_group,
+		.service_command = service_command,
 	};
 	/* As the compact path: tx_lock before the gate's locks. */
 	mutex_lock(&ep->tx_lock);
@@ -3901,7 +3978,7 @@ int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
 	ret = afk_send_command_ticket(service, EPIC_SUBTYPE_STD_SERVICE, bfr,
 				      service->ep->inline_v2 ? sizeof(*call) + data_len :
 				      bfr_len, bfr, bfr_len, &retcode, timeout_ms,
-				      received ? &wire_received : NULL, ticket);
+				      received ? &wire_received : NULL, ticket, true);
 	if (ret) {
 		dev_warn(service->ep->dcp->dev,
 			 "AFK[ep:%02x]: %s (chan:%u) service call group %u cmd %u failed to complete: %d\n",
@@ -3926,9 +4003,7 @@ int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
 			goto out;
 		*received = min(result_size, output_len);
 	}
-	if (le32_to_cpu(call->magic) != EPIC_SERVICE_CALL_MAGIC ||
-	    le16_to_cpu(call->group) != group ||
-	    le32_to_cpu(call->command) != command) {
+	if (!afkv2_service_header_ok(call, sizeof(*call), group, command)) {
 		dev_warn(service->ep->dcp->dev,
 			 "AFK[ep:%02x]: %s (chan:%u) service call reply mismatch: sent magic 0x%08x group %u cmd %u, got magic 0x%08x group %u cmd %u\n",
 			 service->ep->endpoint, service->ops->name,
@@ -3964,7 +4039,7 @@ int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		return -EINVAL;
 	return afk_send_command_common(service, type, payload, payload_len,
 				       output, output_len, retcode, MSEC_PER_SEC,
-				       NULL, reply_len, NULL);
+				       NULL, reply_len, NULL, false);
 }
 
 int afk_service_call_with_reply_len(struct apple_epic_service *service,
@@ -4006,7 +4081,7 @@ int afk_service_call_with_reply_len(struct apple_epic_service *service,
 
 	ret = afk_send_command_common(service, EPIC_SUBTYPE_STD_SERVICE, bfr,
 				      bfr_len, bfr, bfr_len, &retcode,
-				      MSEC_PER_SEC, NULL, &received, NULL);
+				      MSEC_PER_SEC, NULL, &received, NULL, false);
 	if (ret)
 		goto out;
 	if (retcode) {
@@ -4016,9 +4091,7 @@ int afk_service_call_with_reply_len(struct apple_epic_service *service,
 	ret = afk_reply_size_valid(true, received, bfr_len, sizeof(*call));
 	if (ret)
 		goto out;
-	if (le32_to_cpu(call->magic) != EPIC_SERVICE_CALL_MAGIC ||
-	    le16_to_cpu(call->group) != group ||
-	    le32_to_cpu(call->command) != command) {
+	if (!afkv2_service_header_ok(call, sizeof(*call), group, command)) {
 		ret = -EINVAL;
 		goto out;
 	}

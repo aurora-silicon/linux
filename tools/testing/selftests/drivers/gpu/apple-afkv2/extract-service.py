@@ -47,11 +47,13 @@ static int error_status, malformed, short_header, too_long, wire_error;
 struct afk_ticket;
 static int afk_send_command_ticket(struct apple_epic_service *s, u8 type,
  const void *payload, size_t payload_len, void *output, size_t output_len,
- u32 *retcode, unsigned int timeout_ms, size_t *received, struct afk_ticket *ticket)
+ u32 *retcode, unsigned int timeout_ms, size_t *received, struct afk_ticket *ticket,
+ bool service_call)
 {
  struct epic_service_call *call=output;
  (void)payload;
  assert(!ticket);
+ assert(service_call);
  assert(payload_len==(s->ep->inline_v2?68:output_len));
  assert(call->data_len==(s->ep->inline_v2?4:4100));
  assert(type==0xc0 && timeout_ms==1000 && output_len>=68);

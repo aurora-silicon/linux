@@ -51,6 +51,11 @@ struct epic_cmd_info {
 	/* The ticket following this command, and its number there (afk_ticket_set()) */
 	struct afk_ticket *ticket;
 	u32 ticket_seq;
+	/* Standard service call envelope expected on a late ticketed reply */
+	bool service_call;
+	bool require_full_reply;
+	u16 service_group;
+	u32 service_command;
 };
 
 struct apple_epic_service {

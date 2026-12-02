@@ -102,9 +102,11 @@ __attribute__((unused)) static void dcp_cec_close_port(struct dcp *dcp,
 }
 static int afk_send_command_ticket(struct apple_epic_service *s, u8 type,
  const void *payload, size_t payload_len, void *output, size_t output_len,
- u32 *retcode, unsigned int timeout_ms, size_t *received, struct afk_ticket *ticket)
+ u32 *retcode, unsigned int timeout_ms, size_t *received, struct afk_ticket *ticket,
+ bool service_call)
 {
  assert(!ticket);
+ assert(service_call);
  struct epic_service_call *call = output;
  u8 *body = (u8 *)output + sizeof(*call);
  u32 echo;

@@ -42,9 +42,15 @@ prefix = r'''
 #define MAX_PENDING_CMDS 16
 #define AFKV2_INTERFACES (1U << 16)
 #define lockdep_assert_held(l) ((void)(l))
+#define cpu_to_le16(x) (x)
+#define le16_to_cpu(x) (x)
 #define cpu_to_le32(x) (x)
 #define le32_to_cpu(x) (x)
 #define cpu_to_le64(x) (x)
+#define EPIC_SERVICE_CALL_MAGIC 0x69706378
+struct epic_service_call {
+ u8 _pad0[2]; u16 group; u32 command, data_len, magic; u8 _pad1[48];
+};
 #define kmalloc(n,f) malloc(n)
 #define kfree(p) free(p)
 #define READ_ONCE(x) (x)
@@ -78,6 +84,7 @@ struct cmd_info {
  size_t reply_len; bool reply_len_valid;
  bool done,free_on_ack; int *completion;
  struct afk_ticket *ticket; u32 ticket_seq;
+ bool service_call, require_full_reply; u16 service_group; u32 service_command;
 };
 #define epic_cmd_info cmd_info
 struct dcp { void *dev; bool quiescing,external,crashed,ext26; void *rtk; };
@@ -280,18 +287,18 @@ int main(void)
   * follows now writes it.
   */
  struct afk_ticket ticket={0};
- assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket)==-ETIMEDOUT);
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket,false)==-ETIMEDOUT);
  assert(ticket.state==AFK_TICKET_LATE && ticket.seq==1 && s.cmds[0].ticket==&ticket);
  reply.retcode=0xe00002bc;
  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
  assert(!s.cmd_map[0] && ticket.state==AFK_TICKET_REFUSED && late_work.queued==2 && !s.cmds[0].ticket);
  reply.retcode=0;
- assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket)==-ETIMEDOUT);
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket,false)==-ETIMEDOUT);
  assert(ticket.state==AFK_TICKET_LATE && ticket.seq==2);
  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
  assert(ticket.state==AFK_TICKET_DONE && late_work.queued==3);
  /* The late reply of a command the ticket no longer follows leaves it alone. */
- assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket)==-ETIMEDOUT);
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket,false)==-ETIMEDOUT);
  ticket.seq++;ticket.state=AFK_TICKET_SENT;
  reply.retcode=0xe00002bc;
  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
@@ -303,8 +310,58 @@ int main(void)
  assert(ticket.state==AFK_TICKET_LATE && !s.cmd_map[0]);
  reply.retcode=0;timeout=0;
  /* Answered in time: the call returns it, the ticket stays as sent. */
- assert(!afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket));
+ assert(!afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket,false));
  assert(ticket.state==AFK_TICKET_SENT && !s.cmd_map[0] && !s.cmds[0].ticket);
+ /* Late service calls: check reply length and magic/group/command before AFK_TICKET_DONE. */
+ struct epic_service_call svc_req={.group=0,.command=7,.data_len=16,.magic=EPIC_SERVICE_CALL_MAGIC};
+ memcpy(request,&svc_req,sizeof(svc_req));
+ timeout=1;
+ /* Valid late reply (strict caller, NULL received): full buffer + matching header -> DONE. */
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,NULL,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=32888;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_DONE && !s.cmd_map[0]);
+ /* Zero transport status with wrong magic -> REFUSED. */
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,NULL,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=32888;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ ((struct epic_service_call *)s.cmds[0].rxbuf)->magic=0;
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_REFUSED && !s.cmd_map[0]);
+ /* Zero transport status with wrong group -> REFUSED. */
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,NULL,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=32888;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ ((struct epic_service_call *)s.cmds[0].rxbuf)->group=1;
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_REFUSED && !s.cmd_map[0]);
+ /* Zero transport status with wrong command -> REFUSED. */
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,NULL,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=32888;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ ((struct epic_service_call *)s.cmds[0].rxbuf)->command=6;
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_REFUSED && !s.cmd_map[0]);
+ /* Zero transport status with short reply_length (< rxlen on strict caller) -> REFUSED. */
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,NULL,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=64;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_REFUSED && !s.cmd_map[0]);
+ /* Length-aware caller: short valid service reply -> DONE; truncated body -> REFUSED. */
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=80;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_DONE && !s.cmd_map[0]);
+ assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&ticket,true)==-ETIMEDOUT);
+ s.cmds[0].reply_length=72;
+ memcpy(s.cmds[0].rxbuf,&svc_req,sizeof(svc_req));
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&reply,sizeof(reply));
+ assert(ticket.state==AFK_TICKET_REFUSED && !s.cmd_map[0]);
+ request[0]=0x5a;
+ timeout=0;
  /* Gated: refused, nothing queued, no slot kept; allowed, queued under the gate. */
  unsigned int gate_sends=sends,gate_frees=frees;
  gate_mode=1;
@@ -353,6 +410,7 @@ def struct(name):
 
 
 bodies = [function(r"static void afk_ticket_set", "ticket record"),
+          function(r"static enum afk_ticket_state\nafk_late_ticket_state", "late ticket validator"),
           function(r"static u32 afk_compact_next_status", "compact status allocator"),
           function(r"static u16 afk_command_tag", "interface tag allocator"),
           struct("afk_command_send").replace("struct completion *completion;", "int *completion;"),
