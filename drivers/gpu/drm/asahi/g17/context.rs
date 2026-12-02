@@ -295,13 +295,15 @@ impl Context {
             mmu::PROT_GPU_FW_SHARED_RW
         };
         let exposure = Arc::new(Exposure::new(), GFP_KERNEL)?;
+        // The scheduler page sits in the upper half, which every execution context includes,
+        // and only the firmware reads and writes it: it is firmware-only.
         let mut scheduler = if alloc.uat.is_m5() {
             let mut object = pool.allocate(
                 alloc,
                 Family::Scheduler,
                 UAT_PGSZ,
                 0,
-                kernel_prot,
+                mmu::PROT_FW_SHARED_RW,
                 CpuMap::WriteCombined,
             )?;
             object.defer_once_exposed(&exposure);
@@ -310,7 +312,7 @@ impl Context {
             SchedulerStorage::Ordinary(alloc.kernel(
                 UAT_PGSZ,
                 UAT_PGSZ as u64,
-                mmu::PROT_GPU_FW_SHARED_RW,
+                mmu::PROT_FW_SHARED_RW,
                 CpuMap::WriteCombined,
             )?)
         };
@@ -510,6 +512,10 @@ impl Context {
             Some(share) => share.release_execution(),
             None => self.execution.release(),
         }
+    }
+    /// Non-zero identity shared by contexts in the same `exec_share`, or `0` when unshared.
+    pub(crate) fn execution_share_id(&self) -> u64 {
+        self.share.as_ref().map_or(0, |share| share.id())
     }
     /// `other` runs in this context's shared execution context.
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {

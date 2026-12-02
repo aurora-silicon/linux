@@ -95,8 +95,25 @@ struct apple_pmp_power_policy {
 	unsigned int level[3];
 };
 
+/* Gated hold and idle tracker: their resume behaviour is covered by KUnit. */
+struct apple_pmp_gated_hold { u64 valid_ns; };
+struct apple_pmp_idle_tracker { u64 window_ns; };
+static unsigned int hold_resumes;
+static void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h, u64 now)
+{
+	(void)h;
+	(void)now;
+	hold_resumes++;
+}
+static void apple_pmp_idle_tracker_reset(struct apple_pmp_idle_tracker *t)
+{
+	t->window_ns = 0;
+}
+
 static struct {
 	const void *sensors;
+	struct apple_pmp_gated_hold hold;
+	struct apple_pmp_idle_tracker idle;
 	struct mutex lock;
 	struct mutex lifecycle_lock;
 	spinlock_t poll_lock;
@@ -104,6 +121,7 @@ static struct {
 	struct apple_pmp_power_policy power;
 	struct delayed_work power_work;
 	struct delayed_work slow_poll_work;
+	u64 rail_ns;
 	u64 gpu_epoch;
 	bool power_polling;
 	struct hrtimer poll_timer;
@@ -213,6 +231,7 @@ static void reset_live(bool fast)
 	pmp_thermal.poll_armed = true;
 	pmp_thermal.fast_poll = fast;
 	pmp_thermal.power.last_ns = 500000000ULL;
+	pmp_thermal.rail_ns = 900000000ULL;
 	pmp_thermal.power.active = BIT(0) | BIT(1) | BIT(2);
 	pmp_thermal.power.level[2] = 3;
 	timer_active = fast;
@@ -240,6 +259,7 @@ int main(void)
 	assert(pmp_thermal.poll_armed && pmp_thermal.fast_timer_armed);
 	assert(timer_active && power_work_pending);
 	assert(pmp_thermal.power.last_ns == mock_now_ns);
+	assert(pmp_thermal.rail_ns == 0);
 	assert(gpu_publishes == 1);
 	assert(apple_pmp_poll_timer(&pmp_thermal.poll_timer) == HRTIMER_RESTART);
 	assert(poll_work_queued == 1 && timer_active && pmp_thermal.fast_timer_armed);
@@ -250,6 +270,7 @@ int main(void)
 	assert(pmp_thermal.sleep_paused && !timer_active && !slow_work_pending && !power_work_pending);
 	apple_pmp_thermal_complete(&dev);
 	assert(!pmp_thermal.sleep_paused && timer_active && power_work_pending);
+	assert(pmp_thermal.rail_ns == 0);
 	assert(apple_pmp_poll_timer(&pmp_thermal.poll_timer) == HRTIMER_NORESTART);
 	assert(!pmp_thermal.fast_timer_armed && slow_work_pending);
 

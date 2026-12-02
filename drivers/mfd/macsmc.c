@@ -768,7 +768,8 @@ static int apple_smc_probe(struct platform_device *pdev)
 	 * its SMC hears last, after SEP and the other coprocessors stopped.
 	 */
 	if (of_machine_is_compatible("apple,j813") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8103-smc"))
+	    of_device_is_compatible(dev->of_node, "apple,t8103-smc") ||
+	    of_device_is_compatible(dev->of_node, "apple,t8112-smc"))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
