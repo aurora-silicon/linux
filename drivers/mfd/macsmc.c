@@ -121,13 +121,15 @@ static int apple_smc_add_described_devices(struct apple_smc *smc, const struct m
 
 /*
  * T8152: temperatures and fans (hwmon; the fan keys are read-only unless the
- * unsafe fan_control parameter is set) and power off/restart (reboot, which
- * only writes the MBSE key). Notifications, GPIO and the power supply are not
+ * unsafe fan_control parameter is set), power off/restart (reboot, which only
+ * writes the MBSE key), and the wall clock (rtc, which reads CLKT and the
+ * PMU rtc_offset cell). Notifications, GPIO and the power supply are not
  * qualified there yet.
  */
 static const struct mfd_cell apple_smc_telemetry_devs[] = {
 	MFD_CELL_OF("macsmc-hwmon", NULL, NULL, 0, 0, "apple,smc-hwmon"),
 	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,smc-reboot"),
+	MFD_CELL_OF("macsmc-rtc", NULL, NULL, 0, 0, "apple,smc-rtc"),
 };
 
 static void apple_smc_read_sram(struct apple_smc *smc, void *buf, size_t size)
@@ -1226,6 +1228,11 @@ static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *na
 	return -1;
 }
 
+static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
+{
+	return apple_rtkit_rx_irq(smc->rtk);
+}
+
 /*
  * Tell the sleep driver where the lid is now, for the display. Woken for the lid alone,
  * which the SMC reports for the lid opening and for it closing: also if it's closed now.
@@ -1255,7 +1262,7 @@ static void apple_smc_lid_wake(struct apple_smc *smc)
 		return;
 	dev_info(smc->dev, "woken for the lid, which is %s\n", lid ? "closed" : "open");
 	if (lid)
-		apple_sleep_lid_closed_wake();
+		apple_sleep_lid_closed_wake(apple_smc_wake_irq(smc));
 }
 
 /* Only what a cable pulled and plugged back reports: what the debug link's cut makes. */
@@ -1334,7 +1341,7 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 	dev_info(smc->dev, "woken for %s alone after %lld.%03lld s asleep: dark wake %u (at most %u in a row)\n",
 		 why, asleep_ms / 1000, asleep_ms % 1000, smc->dark_wakes,
 		 is_radio ? SMC_RADIO_DARK_WAKES_MAX : SMC_DARK_WAKES_MAX);
-	pm_set_dark_wake();
+	pm_set_dark_wake_irq(apple_smc_wake_irq(smc));
 }
 
 /*
@@ -1392,14 +1399,15 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	smc->sleep_warned = false;
 	apple_smc_lid_wake(smc);
 	if (apple_smc_port_reasons_only(smc, smc->wake_record))
-		apple_sleep_port_wake(apple_sleep_lid_closed_at_wake() > 0);
+		apple_sleep_port_wake(apple_sleep_lid_closed_at_wake() > 0,
+				      apple_smc_wake_irq(smc));
 	/* With a sleep policy (the J714s), the record is named, the lid read, a port or the radio alone dark. */
 	if (smc->sleep_policy) {
 		apple_smc_dark_wake(smc);
 		return;
 	}
 	if (apple_smc_port_reasons_only(smc, smc->wake_record))
-		apple_sleep_debug_link_cut_wake();
+		apple_sleep_debug_link_cut_wake(apple_smc_wake_irq(smc));
 	/* A dark wake sleeps again, and its commit writes the key anyway. */
 	if (!pm_dark_wake())
 		apple_smc_wake_full(smc);

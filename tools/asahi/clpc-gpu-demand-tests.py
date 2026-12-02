@@ -356,6 +356,7 @@ def main():
         'static bool apple_clpc_gpu_input_demand(',
         'static bool apple_clpc_ane_input_demand(',
         'static void apple_clpc_ane_cluster(',
+        'static bool apple_clpc_power_limited(',
         'static void apple_clpc_sample('])
     code = r'''
 #include <assert.h>
@@ -443,6 +444,7 @@ struct apple_clpc {
  bool low_power;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
+ void *smc_np;
  atomic_t idle_armed;
 };
 static unsigned long jiffies;
@@ -474,7 +476,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
 // optional ladder warns and falls back to the compatible's static table.
 static struct apple_clpc_hw t6041_dt_hw;
 static void t6041_from_dt(void) {
- static const u8 cpu[2][4] = {{5, 5, 5, 5}, {3, 3, 3, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 1, 2, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
  struct apple_clpc_hw out, bad = apple_clpc_hw_t6040;
  u32 over_4bit[8] = {1, 2, 4, 5, 0, 0, 0, 16};
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
@@ -922,18 +924,23 @@ static void check_t8142(void) {
  jiffies=132; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }
 
-// T6041 (M4 Max) votes DCS 5 / fabric 3 for CPU and host GPU demand without a
-// streak, samples on time while idle, preserves T6041's DCS 5 / fabric 2 ANE
-// floor, and carries the 2808 MHz Low Power ceiling.
+// T6041 (M4 Max) steps its CPU floor across the quartile ladder after a
+// 3-sample busy streak, votes DCS 5 / fabric 3 for top-quartile CPU and host
+// GPU demand, samples via per-CPU deferrable idle timers, preserves T6041's
+// DCS 5 / fabric 2 ANE floor, and carries the 2808 MHz Low Power ceiling.
 static void check_t6041(const struct apple_clpc_hw *hw) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc_ane ane={0};
  struct apple_clpc c={.hw=hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
- assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==0 && c.hw->idle_on_time);
+ assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
+ assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==2 &&
+        c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
+ assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
+        c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
  assert(!apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
- assert(c.hw->low_power_khz==2808000 && apple_clpc_hw_t6040.low_power_khz==0);
+ assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
  gpu.active=true; jiffies=3004; apple_clpc_sample(&c);
@@ -1023,7 +1030,10 @@ static void check_low_power(void) {
  c.low_power_khz=2808000;
  jiffies=3004; apple_clpc_sample(&c); assert(published==0 && queued_idle);
  c.low_power_mw=15000;
- jiffies=3008; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
+ // A target without an SMC to read keeps the static ceiling: no polling.
+ jiffies=3008; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ static int smc_np; c.smc_np=&smc_np;
+ jiffies=3010; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
  c.low_power=false;
  jiffies=3012; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }
