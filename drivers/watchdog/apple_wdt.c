@@ -16,7 +16,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/of_device.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/watchdog.h>
 #include <linux/watchdog.h>
 
 /*
@@ -65,6 +67,8 @@
 #define APPLE_WDT_REBOOT_DELAY_MS	40
 
 #define APPLE_WDT_TIMEOUT_DEFAULT	30
+/* Default restore backstop: under the ~178 s U32 wrap at 24 MHz. */
+#define APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT	120
 
 struct apple_wdt {
 	struct watchdog_device wdd;
@@ -72,6 +76,35 @@ struct apple_wdt {
 	void __iomem *reconfig;
 	unsigned long clk_rate;
 };
+
+/*
+ * Simple-reconfig physical address, used only when the DT has no named
+ * "reconfig" resource. Addresses are the AON_WDT_SLEEP / wdt-aux + 0x2c
+ * register already documented by the sleep driver for that SoC.
+ */
+struct apple_wdt_match {
+	u64 reconfig_pa;
+};
+
+static const struct apple_wdt_match apple_wdt_t6041 = {
+	.reconfig_pa = 0x50833002c,
+};
+
+static const struct apple_wdt_match apple_wdt_t6050 = {
+	.reconfig_pa = 0x28833002c,
+};
+
+static const struct apple_wdt_match apple_wdt_t8142 = {
+	.reconfig_pa = 0x3882b802c,
+};
+
+static unsigned int hibernation_restore_timeout =
+	APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT;
+module_param(hibernation_restore_timeout, uint, 0644);
+MODULE_PARM_DESC(hibernation_restore_timeout,
+		 "Hibernation-restore WD2 backstop timeout in seconds (0 = disable, default 120, capped by max_hw_heartbeat_ms)");
+
+static struct apple_wdt *apple_wdt_instance;
 
 static struct apple_wdt *to_apple_wdt(struct watchdog_device *wdd)
 {
@@ -321,6 +354,19 @@ static int apple_wdt_probe(struct platform_device *pdev)
 					     resource_size(reconfig_res));
 		if (!wdt->reconfig)
 			return -ENOMEM;
+	} else {
+		const struct apple_wdt_match *match;
+
+		match = of_device_get_match_data(dev);
+		if (match && match->reconfig_pa) {
+			wdt->reconfig = devm_ioremap(dev, match->reconfig_pa,
+						     sizeof(u32));
+			if (!wdt->reconfig)
+				return -ENOMEM;
+			dev_info(dev,
+				 "simple-reconfig at %#llx (SoC match data)\n",
+				 (unsigned long long)match->reconfig_pa);
+		}
 	}
 
 	clk = devm_clk_get_enabled(dev, NULL);
@@ -402,7 +448,50 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	watchdog_stop_on_unregister(&wdt->wdd);
 	watchdog_set_restart_priority(&wdt->wdd, 128);
 
+	apple_wdt_instance = wdt;
+
 	return devm_watchdog_register_device(dev, &wdt->wdd);
+}
+
+int apple_wdt_arm_hibernation_restore(unsigned int timeout_s)
+{
+	struct apple_wdt *wdt = apple_wdt_instance;
+	unsigned int max_s, s;
+
+	if (!wdt)
+		return -ENODEV;
+	if (!wdt->reconfig) {
+		pr_err("hibernation restore backstop needs simple-reconfig\n");
+		return -ENODEV;
+	}
+
+	s = timeout_s ? timeout_s : hibernation_restore_timeout;
+	if (!s)
+		return 0;
+
+	max_s = wdt->wdd.max_hw_heartbeat_ms / 1000;
+	if (s > max_s)
+		s = max_s;
+	if (!s)
+		return -EINVAL;
+
+	apple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));
+	set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	pr_info("hibernation restore: WD2 simple-reconfig cold-reset in %u s\n", s);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_wdt_arm_hibernation_restore);
+
+static bool apple_wdt_hw_armed(struct apple_wdt *wdt)
+{
+	u32 ctrl;
+
+	if (wdt->reconfig) {
+		ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD2_CTRL);
+		return !!(ctrl & APPLE_WDT_CTRL_IRQ_EN);
+	}
+	ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
+	return !!(ctrl & APPLE_WDT_CTRL_RESET_EN);
 }
 
 static int apple_wdt_resume(struct device *dev)
@@ -411,6 +500,21 @@ static int apple_wdt_resume(struct device *dev)
 
 	if (wdt->reconfig && apple_sleep_wdt_active(dev))
 		return 0;
+
+	/*
+	 * The restore-kernel backstop keeps ticking across the image jump.
+	 * Adopt it so a successful restore is not reset once the timeout elapses.
+	 */
+	if (apple_wdt_hw_armed(wdt)) {
+		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+		if (!watchdog_active(&wdt->wdd)) {
+			apple_wdt_stop(&wdt->wdd);
+			clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+			dev_info(dev, "adopted hibernation-restore WD2 and stopped it\n");
+			return 0;
+		}
+		dev_info(dev, "adopted hibernation-restore WD2; refreshing timeout\n");
+	}
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
@@ -434,6 +538,9 @@ static int apple_wdt_suspend(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_wdt_pm_ops, apple_wdt_suspend, apple_wdt_resume);
 
 static const struct of_device_id apple_wdt_of_match[] = {
+	{ .compatible = "apple,t6041-wdt", .data = &apple_wdt_t6041 },
+	{ .compatible = "apple,t6050-wdt", .data = &apple_wdt_t6050 },
+	{ .compatible = "apple,t8142-wdt", .data = &apple_wdt_t8142 },
 	{ .compatible = "apple,t8103-wdt" },
 	{ .compatible = "apple,wdt" },
 	{},

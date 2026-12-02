@@ -33,7 +33,9 @@
 #include <linux/ktime.h>
 #include <linux/security.h>
 #include <linux/secretmem.h>
+#include <linux/file.h>
 #include <linux/of.h>
+#include <linux/soc/apple/watchdog.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -759,6 +761,17 @@ int hibernation_restore(int platform_mode)
 	console_suspend_all();
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
+		/*
+		 * Arm WD2 after the restore-kernel has quiesced devices (so the
+		 * driver's suspend callback cannot stop it) and after the image is
+		 * already in memory. The counter survives the jump; a hang in
+		 * restore_noirq then cold-resets within the programmed bound.
+		 */
+		int wdt_err = apple_wdt_arm_hibernation_restore(0);
+
+		if (wdt_err)
+			pr_err("WD2 restore backstop failed (%d); continuing\n",
+			       wdt_err);
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
@@ -910,6 +923,45 @@ exit:
 	error = swsusp_unmark();
 	if (error)
 		pr_err("Swap will be unusable! Try swapon -a.\n");
+}
+
+/*
+ * Persistent breadcrumb for a restore that hangs after the image is found.
+ * pstore/ramoops is compiled in on some platforms but has no reserved-memory
+ * in the firmware DT, so a file on the root fs is what a later default-kernel
+ * boot can still read. Written before filesystems_freeze().
+ */
+static void hibernation_write_crumb(const char *what)
+{
+	static const char * const paths[] = {
+		"/var/log/hibernate-restore.crumb",
+		"/boot/hibernate-restore.crumb",
+	};
+	char buf[256];
+	int i, n;
+
+	n = snprintf(buf, sizeof(buf), "%llu %s\n",
+		     (unsigned long long)ktime_get_real_seconds(), what);
+	if (n <= 0)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(paths); i++) {
+		struct file *f;
+		loff_t pos = 0;
+		ssize_t w;
+
+		f = filp_open(paths[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		if (IS_ERR(f))
+			continue;
+		w = kernel_write(f, buf, n, &pos);
+		vfs_fsync(f, 0);
+		filp_close(f, NULL);
+		if (w == n) {
+			pr_info("wrote restore crumb to %s\n", paths[i]);
+			return;
+		}
+	}
+	pr_warn("could not write a restore crumb\n");
 }
 
 static int load_image_and_restore(void)
@@ -1296,6 +1348,8 @@ static int software_resume(void)
 	}
 
 	pr_info("resume from hibernation\n");
+	hibernation_write_crumb(
+		"image found; will load, then arm WD2 backstop before jump");
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE);
 	if (error)
