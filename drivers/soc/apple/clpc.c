@@ -171,6 +171,8 @@ struct apple_clpc_hw {
 struct apple_clpc_cluster {
 	unsigned int policy_cpu;
 	cpumask_var_t cpus;
+	/* DT capacity-dmips-mhz of this cluster's CPUs (0 when absent) */
+	u32 capacity_dmips;
 	unsigned int busy;
 	/* Busy share since the last package power reading the profile acted on */
 	unsigned int power_busy;
@@ -311,6 +313,9 @@ struct apple_clpc {
 	smc_key power_key;
 	/* apple,low-power-gpu-cap: the limit caps the GPU's power budget first */
 	bool gpu_power_cap;
+	/* apple,low-power-capacity-ceiling: scale ceiling by capacity-dmips-mhz */
+	bool low_power_capacity_ceiling;
+	u32 max_capacity_dmips;
 	/* The performance profile is sent to the SMC as High Power mode */
 	bool high_power;
 	u8 high_power_seq;
@@ -672,8 +677,18 @@ static void apple_clpc_find_clusters(struct apple_clpc *clpc)
 			if (clpc->clusters[i].policy_cpu == policy->cpu)
 				break;
 		if (i == clpc->nr_clusters && i < APPLE_CLPC_MAX_CLUSTERS) {
+			struct device_node *cpu_np = of_get_cpu_node(policy->cpu, NULL);
+			u32 dmips = 0;
+
+			if (cpu_np) {
+				of_property_read_u32(cpu_np, "capacity-dmips-mhz", &dmips);
+				of_node_put(cpu_np);
+			}
 			cl = &clpc->clusters[clpc->nr_clusters++];
 			cl->policy_cpu = policy->cpu;
+			cl->capacity_dmips = dmips;
+			if (dmips > clpc->max_capacity_dmips)
+				clpc->max_capacity_dmips = dmips;
 		}
 		if (i < clpc->nr_clusters) {
 			cl = &clpc->clusters[i];
@@ -1167,6 +1182,24 @@ static unsigned int apple_clpc_step_khz(struct cpufreq_policy *policy,
 }
 
 /*
+ * Scale @low_power_khz from the highest-capacity cluster's per-MHz throughput
+ * (capacity-dmips-mhz) to a cluster with @cl_dmips. A lower-IPC efficiency
+ * cluster needs a higher frequency for the same single-thread performance; if
+ * that exceeds its top OPP, apple_clpc_low_power_top_khz() leaves it at
+ * cpuinfo.max_freq so the package power limiter caps it only under load.
+ */
+static unsigned int apple_clpc_cluster_low_power_khz(unsigned int low_power_khz,
+						     u32 cl_dmips, u32 max_dmips)
+{
+	u64 scaled;
+
+	if (!low_power_khz || !cl_dmips || !max_dmips || cl_dmips >= max_dmips)
+		return low_power_khz;
+	scaled = DIV_ROUND_UP_ULL((u64)low_power_khz * max_dmips, cl_dmips);
+	return scaled > UINT_MAX ? UINT_MAX : (unsigned int)scaled;
+}
+
+/*
  * The low-power platform-profile frequency ceiling for @policy: the first
  * table frequency at or above @low_power_khz (matching macOS Low Power Mode's
  * round-up), or policy max if the cluster is slower or @low_power_khz is 0.
@@ -1385,8 +1418,17 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 		    freq_qos_add_request(&policy[i]->constraints, &cl->max_qos, FREQ_QOS_MAX,
 					 FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
 			clpc->update_errors++;
-		cl->top_khz = apple_clpc_low_power_top_khz(policy[i],
-							   clpc->low_power_khz);
+		{
+			unsigned int target_khz = clpc->low_power_khz;
+
+			if (clpc->low_power_capacity_ceiling &&
+			    apple_clpc_power_limited(clpc))
+				target_khz = apple_clpc_cluster_low_power_khz(
+					target_khz, cl->capacity_dmips,
+					clpc->max_capacity_dmips);
+			cl->top_khz = apple_clpc_low_power_top_khz(policy[i],
+								   target_khz);
+		}
 		if (!low)
 			cl->max_khz = 0;
 		else if (!cl->max_khz || !clpc->low_power_mw ||
@@ -2164,6 +2206,9 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		}
 		clpc->gpu_power_cap = of_property_read_bool(dev->of_node,
 							    "apple,low-power-gpu-cap");
+		clpc->low_power_capacity_ceiling =
+			of_property_read_bool(dev->of_node,
+					      "apple,low-power-capacity-ceiling");
 		clpc->power_mw = -1;
 		clpc->high_power = clpc->smc_np && high_power;
 	}
@@ -3552,6 +3597,45 @@ static void apple_clpc_gpu_busy_clear_test(struct kunit *test)
 	kref_put(&gpu->ref, apple_clpc_gpu_free);
 }
 
+static void apple_clpc_capacity_ceiling_test(struct kunit *test)
+{
+	struct cpufreq_frequency_table e_table[] = {
+		{ .frequency = 1020000 },
+		{ .frequency = 2352000 },
+		{ .frequency = 2964000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table p_table[] = {
+		{ .frequency = 1260000 },
+		{ .frequency = 2220000 },
+		{ .frequency = 4464000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_policy e_pol = {
+		.freq_table = e_table,
+		.cpuinfo = { .min_freq = 1020000, .max_freq = 2964000 },
+	};
+	struct cpufreq_policy p_pol = {
+		.freq_table = p_table,
+		.cpuinfo = { .min_freq = 1260000, .max_freq = 4464000 },
+	};
+	unsigned int target;
+
+	/* P-cluster (1024/1024) stays at 2220 MHz. */
+	target = apple_clpc_cluster_low_power_khz(2220000, 1024, 1024);
+	KUNIT_EXPECT_EQ(test, target, 2220000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_low_power_top_khz(&p_pol, target), 2220000u);
+
+	/* E-cluster (671 vs 1024) needs 3388 MHz (> 2964 max) -> uncapped at 2964 MHz. */
+	target = apple_clpc_cluster_low_power_khz(2220000, 671, 1024);
+	KUNIT_EXPECT_GT(test, target, 2964000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_low_power_top_khz(&e_pol, target), 2964000u);
+
+	/* Missing capacity metadata falls back to the raw frequency ceiling. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_low_power_khz(2220000, 0, 1024), 2220000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_low_power_khz(2220000, 671, 0), 2220000u);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3559,6 +3643,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_floor_test),
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
+	KUNIT_CASE(apple_clpc_capacity_ceiling_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {
