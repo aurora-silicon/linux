@@ -9986,9 +9986,10 @@ static int dcp_platform_prepare(struct device *dev)
 	 * here, before the DPMS prepare can power the pipe on for it: a failed prepare
 	 * gets no complete to undo that.
 	 */
-	if (deep_v27 && dcp_v27_sleep_known(dcp)) {
+	ret = deep_v27 ? dcp_v27_sleep_known(dcp) : 0;
+	if (ret) {
 		dcp_v27_sleep_invalidate(dcp);
-		return dcp_v27_sleep_known(dcp);
+		return ret;
 	}
 
 	if (dcp) {

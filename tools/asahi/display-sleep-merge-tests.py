@@ -53,18 +53,22 @@ prefix = prefix[:prefix.index('\t/*\n\t * J713:')]
 v27 = re.search(r'\tif \((?:deep_v27|pm_suspend_via_firmware\(\) && dcp_v27_sleep_selected\(dcp\))\) \{.*?\n\t\}', prefix, re.S)[0]
 native = re.search(r'\tif \(dcp_is_ext26\(dcp\)\) \{.*?\n\t\}', prefix, re.S)[0]
 assert prefix.index(v27) < prefix.index(native)
+known_call = '\tret = deep_v27 ? dcp_v27_sleep_known(dcp) : 0;\n'
+refusal = re.search(re.escape(known_call) + r'\tif \(ret\) \{.*?\n\t\}\n', prefix, re.S)[0]
+dpms_block = re.search(r'\tif \(dcp\) \{\n\t\tret = dcp_v27_dpms_prepare\(.*?\n\t\}\n', prefix, re.S)[0]
+assert prefix.index(refusal) < prefix.index(dpms_block) < prefix.index(v27)
 pre = common + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 struct apple_dcp { bool v27, v27_known, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; };
 struct device { struct apple_dcp *d; };
-static int invalidations, cancellations, disables, dpms; static bool firmware;
+static int invalidations, cancellations, disables, dpms, known; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool dcp_v27_sleep_selected(struct apple_dcp *d) { return d->v27; }
 static int dcp_v27_dpms_prepare(struct apple_dcp *d, bool deep) { (void)d; (void)deep; dpms++; return 0; }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *d) { invalidations++; }
-static int dcp_v27_sleep_known(struct apple_dcp *d) { return d->v27_known ? 0 : -EOPNOTSUPP; }
+static int dcp_v27_sleep_known(struct apple_dcp *d) { known++; return d->v27_known ? 0 : -EOPNOTSUPP; }
 static bool dcp_is_ext26(struct apple_dcp *d) { return d->native26; }
 static void cancel_work_sync(int *w) { cancellations++; }
 static void dcp_disable_typec_work(struct apple_dcp *d, bool sync) { disables++; }
@@ -75,6 +79,8 @@ int main(void) {
  assert(dcp_platform_prepare(&dev)==0 && invalidations==1 && cancellations==0 && !d.ext26_pm_preparing);
  /* A deep sleep whose display sleep the build's table does not carry: refused before the DPMS prepare, nothing else runs. */
  d.v27_known=false; assert(dcp_platform_prepare(&dev)==-EOPNOTSUPP && invalidations==2 && cancellations==0 && dpms==1);
+ /* Asked once per prepare: the refusal's warning is logged once. */
+ assert(known==2);
  d.v27=false; d.crashed=true; assert(dcp_platform_prepare(&dev)==-EIO && cancellations==0);
  d.crashed=false; assert(dcp_platform_prepare(&dev)==0 && cancellations==1 && disables==1 && d.ext26_pm_work_off);
  d.native26=false; d.v27=true; firmware=false; assert(dcp_platform_prepare(&dev)==42 && invalidations==2);
@@ -84,7 +90,9 @@ int main(void) {
 '''
 for label, body, negative in [('prepare', prefix, False),
                               ('prepare-drop-v27', prefix.replace(v27, ''), True),
-                              ('prepare-ignore-known', prefix.replace('return dcp_v27_sleep_known(dcp);', 'return 0;'), True),
+                              ('prepare-ignore-known', prefix.replace(known_call, '\tret = 0;\n'), True),
+                              ('prepare-known-twice', prefix.replace(known_call, known_call.replace(';\n', ';\n\tif (ret)\n\t\tret = dcp_v27_sleep_known(dcp);\n')), True),
+                              ('prepare-dpms-first', prefix.replace(refusal, '').replace(dpms_block, dpms_block + '\n' + refusal), True),
                               ('prepare-drop-native', prefix.replace(native, ''), True),
                               ('prepare-reverse-order', prefix.replace(v27, '').replace(native, native + '\n' + v27), True)]:
     run(label, pre + body + '\nreturn 42;\n}\n' + tests, negative)
@@ -315,5 +323,5 @@ for label, body, version, negative in [('mode26', mode, 26, False), ('mode27', m
     code = pre + 'static int evaluate(struct apple_dcp *dcp,bool keep_mode,struct cookie *cookie) { int ret;\n' + body + '{ modesets++; }\nreturn 0;\n}\n' + tests
     run(label, code, negative, extra=(f'-DDCP_FW_VER={version}',))
 
-assert len(results) == 23
-print('PASS: 23 compiled merge-boundary runs, including runtime controls', flush=True)
+assert len(results) == 25
+print('PASS: 25 compiled merge-boundary runs, including runtime controls', flush=True)
