@@ -10603,6 +10603,16 @@ static int dcp_s2r_pmc_on(struct apple_dcp *dcp)
 	return apple_pmc_interface_consumer_on(dcp->dev);
 }
 
+/*
+ * Domains a failed start could not drain and lower: nothing powers them on or
+ * off again, and the DCP stays crashed, until the driver is bound again.
+ */
+static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
+{
+	dcp->s2r_start_stuck = true;
+	WRITE_ONCE(dcp->crashed, true);
+}
+
 /* macOS's power-off, measured 3 of 3 on T8140. The firmware is stopped and its DARTs are off. */
 static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 {
@@ -10610,6 +10620,7 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 	void __iomem *ps, *pwrgate, *pmc;
 	bool pmc_present = false, lower_sys = true;
 	u32 val;
+	int pmc_err = 0;
 	int ret;
 
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
@@ -10668,9 +10679,10 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 			dcp->s2r_pmc_restore = true;
 		} else {
 			/*
-			 * CPU and FE are already lowered. If PMC rolled back to on
-			 * (or restores cleanly), keep DISP_SYS and PMC on so the
-			 * CPU still finishes its power cycle and can restart safely.
+			 * CPU and FE are already lowered. Keep DISP_SYS up even
+			 * if PMC restoration or state verification fails, and
+			 * still poll DISP_CPU off below so a later start never
+			 * runs over a CPU that failed to power-cycle.
 			 */
 			int chk = dcp_s2r_pmc_check(dcp);
 
@@ -10697,12 +10709,12 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 				dev_err(dcp->dev,
 					"PMC interface off failed (%d) and state check failed (%d)\n",
 					pmc_ret, chk);
-				ret = pmc_ret;
-				goto out;
+				pmc_err = pmc_ret;
+			} else {
+				dev_warn(dcp->dev,
+					 "PMC interface off failed (%d); keeping DISP_SYS and PMC on\n",
+					 pmc_ret);
 			}
-			dev_warn(dcp->dev,
-				 "PMC interface off failed (%d); keeping DISP_SYS and PMC on\n",
-				 pmc_ret);
 			lower_sys = false;
 		}
 	}
@@ -10712,8 +10724,12 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 
 	ret = readl_poll_timeout(ps + l->disp_cpu, val, !FIELD_GET(GENMASK(7, 4), val), 100,
 				 50000);
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "DISP_CPU did not power off: %#x\n", val);
+		dcp_s2r_start_stuck(dcp);
+	} else {
+		ret = pmc_err;
+	}
 	dev_dbg(dcp->dev, "display domains off: CPU %#x FE %#x SYS %#x\n",
 		readl(ps + l->disp_cpu), readl(ps + l->disp_fe),
 		l->disp_sys ? readl(ps + l->disp_sys) : 0);
@@ -10721,16 +10737,6 @@ out:
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
 
 	return ret;
-}
-
-/*
- * Domains a failed start could not drain and lower: nothing powers them on or
- * off again, and the DCP stays crashed, until the driver is bound again.
- */
-static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
-{
-	dcp->s2r_start_stuck = true;
-	WRITE_ONCE(dcp->crashed, true);
 }
 
 /*
