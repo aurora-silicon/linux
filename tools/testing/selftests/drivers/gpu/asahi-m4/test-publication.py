@@ -178,6 +178,20 @@ assert (
 ), 'the final boot control must follow the power policy the idle check reads'
 note_gpu_idle_fn = item('fn note_gpu_idle_if_any(')
 assert 'self.session.idle_power_off()' in note_gpu_idle_fn, note_gpu_idle_fn
+# A shared manager runs under the in-flight hold, and no seeded freelist is trusted past a firmware
+# restart or a recovery: both callers come before the firmware can run work again.
+assert publish_prefix_body_fn.count('shared.counter.w64(0, tail_sub.saturating_add(1))?;') == 1
+sleep_restart_fn = item_in((production.parent / 'sleep.rs').read_text(), 'fn sleep_restart(')
+assert (
+    sleep_restart_fn.index('self.slots.restart_compute_uma();')
+    < sleep_restart_fn.index('self.session.rtkit.warm_restart()?;')
+), sleep_restart_fn
+recover_fn = item_in((production.parent / 'recovery.rs').read_text(), 'fn recover(')
+assert (
+    recover_fn.index('RecoveryAction::MarkAndAcknowledge => {')
+    < recover_fn.index('self.slots.restart_compute_uma();')
+    < recover_fn.index('self.firmware_w32(self.init.firmware_data().phase, 2)?;')
+), recover_fn
 
 
 harness = r'''
