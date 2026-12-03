@@ -233,8 +233,6 @@ struct sio_hw_data {
 };
 
 struct sio_data {
-	/* Stopped for a hibernation image: booted again at thaw or restore. */
-	bool hib_stopped;
 	const struct sio_hw_data *hw;
 	void __iomem *base;
 	struct dma_device dma;
@@ -3457,16 +3455,18 @@ static int sio_restart_after_restore(struct sio_data *sio)
 }
 
 /*
- * Hibernation: the firmware stops before the image is taken, so that nothing it writes lands
- * after the snapshot, and again before the power goes off. A busy channel or a refused stop
- * refuses the hibernation, the firmware still running.
+ * Hibernation: nothing may be in flight when the image is taken, so a busy channel refuses it.
+ * On the hibernating kernel the firmware is left as runtime PM has it, and .thaw returns it the
+ * same way: the hibernation goes on in this kernel once the image is taken, written or not. The
+ * kernel that loads an image stops it before the jump, so that the restored kernel can boot it
+ * again.
  */
 static __maybe_unused int sio_hib_freeze(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (sio->hw->commit_stop || sio->hib_stopped)
+	if (sio->hw->commit_stop)
 		return sio_system_suspend(dev);
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i])) {
@@ -3474,55 +3474,51 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 			return -EBUSY;
 		}
 	}
+	if (!pm_hibernate_is_loading())
+		return sio_system_suspend(dev);
+
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	pm_runtime_put_noidle(dev);
 	if (ret) {
-		dev_err(dev, "firmware did not stop for the hibernation: %d\n", ret);
+		dev_err(dev, "firmware did not stop before the image: %d\n", ret);
 		return ret;
 	}
-	sio->hib_stopped = true;
 
-	return sio_system_suspend(dev);
+	return 0;
 }
 
-/* After the image is written, a failed hibernation or a restore: the firmware boots again. */
-static __maybe_unused int sio_hib_start(struct device *dev, bool restore)
+/*
+ * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
+ * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
+ * off and runtime PM's stop is forgotten, so that the runtime resume doesn't start the firmware
+ * first.
+ */
+static __maybe_unused int sio_restore(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
 
+	WRITE_ONCE(sio->rpm_stopped, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
 	ret = sio_system_resume(dev);
 	if (ret)
 		return ret;
-	if (!sio->hib_stopped && !restore)
-		return 0;
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
+	apple_rtkit_mailbox_off(sio->rtk);
 	ret = sio_restart_after_restore(sio);
 	pm_runtime_put(dev);
 	if (ret) {
 		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
 		return 0;
 	}
-	sio->hib_stopped = false;
-	dev_info(dev, "firmware booted again after the hibernation%s\n",
-		 restore ? " restore" : "");
+	dev_info(dev, "firmware booted again after the hibernation restore\n");
 
 	return 0;
-}
-
-static __maybe_unused int sio_hib_thaw(struct device *dev)
-{
-	return sio_hib_start(dev, false);
-}
-
-static __maybe_unused int sio_restore(struct device *dev)
-{
-	return sio_hib_start(dev, true);
 }
 
 static const struct dev_pm_ops sio_pm_ops = {
@@ -3531,7 +3527,7 @@ static const struct dev_pm_ops sio_pm_ops = {
 	.suspend = pm_sleep_ptr(sio_system_suspend),
 	.resume = pm_sleep_ptr(sio_system_resume),
 	.freeze = pm_sleep_ptr(sio_hib_freeze),
-	.thaw = pm_sleep_ptr(sio_hib_thaw),
+	.thaw = pm_sleep_ptr(sio_system_resume),
 	.poweroff = pm_sleep_ptr(sio_hib_freeze),
 	.restore = pm_sleep_ptr(sio_restore),
 	LATE_SYSTEM_SLEEP_PM_OPS(sio_suspend_late, sio_resume_early)
