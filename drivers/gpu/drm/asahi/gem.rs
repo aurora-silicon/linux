@@ -154,11 +154,12 @@ pub(crate) fn held_user_sg_table<'a>(
     {
         return Err(EACCES);
     }
-    if !gem.charge.adds_held() {
+    let adds = gem.charge.adds_held();
+    if adds == 0 {
         return mapped_sg_table(gem, dev);
     }
     // Populating the pages for the GPU first evicts idle backing past the ceiling on held memory.
-    memacct::LEDGER.populate(gem.size() as u64, mmu::evict_idle, || mapped_sg_table(gem, dev))
+    memacct::LEDGER.populate(adds, mmu::evict_idle, || mapped_sg_table(gem, dev))
 }
 
 /// Takes the SG table of `gem` for a device mapping that [`held_sg_table`] or

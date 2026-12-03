@@ -38,7 +38,7 @@ def item(source, signature):
 def sources(mutation):
     files = {n: (ASAHI / n).read_text() for n in ('gem.rs', 'mmu/residency.rs', 'memacct.rs')}
     if mutation == 'skip-populate':
-        files['gem.rs'] = files['gem.rs'].replace('if !gem.charge.adds_held() {', 'if true {', 1)
+        files['gem.rs'] = files['gem.rs'].replace('if adds == 0 {', 'if true {', 1)
     elif mutation == 'no-unregister':
         files['mmu/residency.rs'] = files['mmu/residency.rs'].replace(
             'IDLE_VMS.lock().retain(|owner| *owner != this);', '', 1)
@@ -61,8 +61,8 @@ def sources(mutation):
 def check(files):
     failures = []
     bind = item(files['gem.rs'], 'pub(crate) fn held_user_sg_table')
-    guard = bind.find('if !gem.charge.adds_held()')
-    via = bind.find('memacct::LEDGER.populate(gem.size() as u64, mmu::evict_idle,')
+    guard = bind.find('let adds = gem.charge.adds_held();\n    if adds == 0 {')
+    via = bind.find('memacct::LEDGER.populate(adds, mmu::evict_idle,')
     if guard < 0 or via < 0 or 'return mapped_sg_table' not in bind[guard:via]:
         failures.append('FAIL line 1: a user bind does not populate through Ledger::populate')
     res = files['mmu/residency.rs']

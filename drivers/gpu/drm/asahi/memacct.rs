@@ -512,10 +512,14 @@ impl Charge {
         Self::user(commit, mm)
     }
 
-    /// Whether populating the object for the GPU adds held memory: a user object whose pages are
-    /// not all held yet. Imports and user-memory objects never add any.
-    pub(crate) fn adds_held(&self) -> bool {
-        matches!(self.kind, Kind::User { .. }) && self.held.load(Ordering::Acquire) < self.bytes
+    /// The bytes that populating the object for the GPU adds to held memory: those of a user
+    /// object that are not held yet (CPU faults may have populated some of its pages before).
+    /// Imports and user-memory objects never add any.
+    pub(crate) fn adds_held(&self) -> u64 {
+        match self.kind {
+            Kind::User { .. } => self.bytes.saturating_sub(self.held.load(Ordering::Acquire)),
+            _ => 0,
+        }
     }
 
     /// Counts `bytes` more as held (`held`) or as no longer held.
@@ -773,16 +777,21 @@ mod tests {
     }
 
     #[test]
-    fn only_unheld_user_objects_add_held_memory() -> Result {
+    fn only_the_unheld_part_of_user_objects_adds_held_memory() -> Result {
         let a = Client::new()?;
-        let user = Charge::user(CEILING.admit(&a, MIB)?, None);
-        assert!(user.adds_held());
+        let user = Charge::user(UNHELD.admit(&a, MIB)?, None);
+        assert_eq!(user.adds_held(), MIB);
+        // Pages that CPU faults populated are held already.
+        user.set_held_bytes(MIB / 4);
+        assert_eq!(user.adds_held(), MIB * 3 / 4);
         user.set_held(true);
-        assert!(!user.adds_held());
-        assert!(!Charge::none().adds_held());
-        assert!(!Charge::kernel(&CEILING, MIB).adds_held());
+        assert_eq!(user.adds_held(), 0);
+        assert_eq!(Charge::none().adds_held(), 0);
+        assert_eq!(Charge::kernel(&UNHELD, MIB).adds_held(), 0);
         Ok(())
     }
+
+    static UNHELD: Ledger = Ledger::new();
 
     static KERNEL: Ledger = Ledger::new();
 
