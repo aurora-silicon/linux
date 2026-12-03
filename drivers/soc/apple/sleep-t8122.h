@@ -1552,9 +1552,13 @@ static void t8122_extra_ports_wake(struct apple_sleep *s, int rc_ret)
 	int ret;
 
 	for (i = 1; i < T8122_APCIE_PORTS; i++) {
-		if (!t8122.apcie_port[i].saved)
+		if (!t8122.apcie_port[i].port)
 			continue;
-		ret = rc_ret ?: t8122_extra_port_wake(i);
+		/* The entry didn't take it down (a failed raise, a lane that was off). */
+		if (!t8122.apcie_port[i].saved)
+			ret = -ENODATA;
+		else
+			ret = rc_ret ?: t8122_extra_port_wake(i);
 		if (!ret)
 			continue;
 		apple_dart_host_wake_failed(t8122.apcie_port[i].dart);

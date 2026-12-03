@@ -180,7 +180,19 @@ int main(void)
     assert(!port_writes[1] && !port_writes[2] && !port_reads[1] && !port_reads[2]);
     assert(darts[1].commands_gated && darts[2].commands_gated);
     assert(apple_sleep_t8122_failed_ports() == (BIT(1) | BIT(2)));
-    puts("T8122 PHY timeout, ready timeout, and shared root-complex timeout: PASS");
+
+    reset();
+    t8122.apcie_port[1].saved = false;
+    t8122_extra_ports_wake(&sleep_state, 0);
+    assert(!port_writes[1] && !port_reads[1] && darts[1].commands_gated);
+    assert(!darts[2].commands_gated && apple_sleep_t8122_failed_ports() == BIT(1));
+
+    reset();
+    t8122.apcie_port[2].port = NULL; /* Not enabled on this board. */
+    t8122.apcie_port[2].saved = false;
+    t8122_extra_ports_wake(&sleep_state, -ETIMEDOUT);
+    assert(!darts[2].commands_gated && apple_sleep_t8122_failed_ports() == BIT(1));
+    puts("T8122 PHY, ready, root-complex timeouts and an unsaved port: PASS");
     return 0;
 }
 """

@@ -112,7 +112,6 @@ ASAHI_TESTS = {
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
-    't8122-apcie-wake-tests.py': [([], PASS)],
         + mutations('--mutate', (
             'hold-on-pre-commit-abort',
             'reopen-on-post-commit-abort',
@@ -120,6 +119,7 @@ ASAHI_TESTS = {
             'skip-hold-raise-ps',
             'lower-domain-on-s2idle-while-held',
         ), out()),
+    't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
