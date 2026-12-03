@@ -830,6 +830,8 @@ int hibernation_restore(int platform_mode)
 		BUG_ON(!error);
 	}
 	dpm_resume_end(PMSG_RECOVER);
+	/* The image was not restored: this kernel goes on booting. */
+	apple_wdt_disarm_hibernation_backstop();
 	console_resume_all();
 	pm_restore_console();
 	return error;
@@ -1250,6 +1252,12 @@ int hibernate(void)
 	pm_restore_console();
 	hibernate_release();
  Unlock:
+	/*
+	 * Back in the running system: the image was not written or this is a
+	 * test resume. After a real restore the watchdog's restore callback
+	 * has already disarmed the backstop.
+	 */
+	apple_wdt_disarm_hibernation_backstop();
 	unlock_system_sleep(sleep_flags);
 	pr_info("hibernation exit\n");
 

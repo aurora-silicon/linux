@@ -747,6 +747,27 @@ int apple_wdt_arm_hibernation_restore(unsigned int timeout_s)
 }
 EXPORT_SYMBOL_GPL(apple_wdt_arm_hibernation_restore);
 
+void apple_wdt_disarm_hibernation_backstop(void)
+{
+	struct apple_wdt *wdt = apple_wdt_instance;
+
+	if (!wdt || !wdt->hib_backstop)
+		return;
+
+	if (apple_wdt_use_smc_deadline(wdt))
+		apple_wdt_deadline_disarm(wdt);
+	else
+		writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
+	wdt->hib_backstop = false;
+	if (watchdog_active(&wdt->wdd))
+		apple_wdt_start(&wdt->wdd);
+	else
+		clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	pr_info("hibernation backstop disarmed: the system kept running%s\n",
+		watchdog_active(&wdt->wdd) ? ", watchdog running" : "");
+}
+EXPORT_SYMBOL_GPL(apple_wdt_disarm_hibernation_backstop);
+
 static bool apple_wdt_hw_armed(struct apple_wdt *wdt)
 {
 	u32 ctrl;
