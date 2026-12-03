@@ -163,23 +163,18 @@ const fn cross_engine_barrier_type(producer_initbm: bool, consumer_initbm: bool)
     BarrierType::from_stamp_only(!producer_initbm && !consumer_initbm)
 }
 
-/// Whether a compute command of `vm` that runs shader-context scratch (SCS) work (`scs`), or
-/// does not, must wait for compute flight `f` to retire before it is published.
-///
-/// SCS compute (ray queries, and every compute command of a job with SCS scratch) shares the
-/// compute engine only with SCS compute of its own VM. Each compute work item sets the
-/// engine's SCS state in its register list, enabled for SCS work and disabled otherwise. An
-/// SCS item that other compute overlaps is reported complete while its stores are still in
-/// flight, and they land after its fence has signalled, also after its VM is gone.
-fn scs_compute_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, scs: bool) -> bool {
-    f.computes != 0 && (f.rt_compute != scs || (scs && !Arc::ptr_eq(&f.job.vm, vm)))
+/// Whether publishing the next compute work item conflicts with the START_SCS state of a
+/// live flight. Mixing enabled and disabled work in either order can signal the SCS
+/// fence before its stores reach memory. Enabled work only overlaps within one VM.
+fn scs_compute_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, wire_scs: bool) -> bool {
+    f.computes != 0 && (f.wire_scs != wire_scs || (wire_scs && !Arc::ptr_eq(&f.job.vm, vm)))
 }
 
-/// Whether a compute command of `vm` using hardware compute UMA slots `uma_mask` must wait
-/// for active compute flight `f` to retire because another VM currently owns a conflicting
-/// hardware compute UMA slot (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`).
-fn compute_uma_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, uma_mask: u32) -> bool {
-    f.computes != 0 && !Arc::ptr_eq(&f.job.vm, vm) && (f.compute_uma_mask & uma_mask) != 0
+/// Distinct descriptors may share a physical UMA slot, even within one VM.
+fn compute_uma_conflict(f: &Flight, resources: &super::resources::Prepared) -> bool {
+    f.computes != 0
+        && (f.compute_uma_mask & resources.compute_uma_mask()) != 0
+        && !f.job.resources.shares_compute_uma(resources)
 }
 
 /// Whether a render of `vm`, multisampled when `msaa`, must wait for render flight `f` to
@@ -395,6 +390,8 @@ pub(crate) struct Flight {
     pub(crate) has_timestamps: bool,
     /// Whether this flight runs ray-tracing or SCS-scratch compute (pinned to compute pipe 0).
     pub(crate) rt_compute: bool,
+    /// START_SCS value written by every compute command in this flight.
+    wire_scs: bool,
     /// Bitmask of hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`) active in this flight.
     pub(crate) compute_uma_mask: u32,
     /// Whether this flight includes a multisampled render pass; its VM is marked
@@ -443,9 +440,28 @@ impl Flight {
             initbm: false,
             has_timestamps: false,
             rt_compute: false,
+            wire_scs: false,
             compute_uma_mask: 0,
             msaa: false,
         }
+    }
+
+    pub(crate) fn has_queue(&self, queue: &Arc<super::queue::QueueState>) -> bool {
+        Arc::ptr_eq(&self.job.queue, queue)
+            || self.group.iter().any(|j| Arc::ptr_eq(&j.queue, queue))
+    }
+
+    pub(crate) fn count_queue(&self, queue: &Arc<super::queue::QueueState>) -> u32 {
+        u32::from(Arc::ptr_eq(&self.job.queue, queue))
+            + self
+                .group
+                .iter()
+                .filter(|j| Arc::ptr_eq(&j.queue, queue))
+                .count() as u32
+    }
+
+    pub(crate) fn any_waits_on_queue(&self, queue: &Arc<super::queue::QueueState>) -> bool {
+        self.job.waits_on_queue(queue) || self.group.iter().any(|j| j.waits_on_queue(queue))
     }
 }
 
@@ -527,7 +543,7 @@ impl HoldCause {
 }
 
 /// Engine statistics, printed by `aurora-g16/stats`.
-#[derive(Default, Zeroable)]
+#[derive(Zeroable)]
 pub(crate) struct Stats {
     pub(crate) pub_ns: u64,
     pub(crate) idle_from_ns: u64,
@@ -593,7 +609,7 @@ pub(crate) struct Stats {
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
 /// (`Debug1`); printed as the `prof:` line of `aurora-g16/stats`. A measurement aid: nothing is
 /// timed while the flag is off.
-#[derive(Default, Zeroable)]
+#[derive(Zeroable)]
 pub(crate) struct Prof {
     /// Published prefixes timed.
     pub(crate) prefixes: u64,
@@ -671,6 +687,35 @@ fn image<const N: usize>(v: &mut KVec<u8>) -> Result<&mut [u8; N]> {
     <&mut [u8; N]>::try_from(&mut v[..]).map_err(|_| EINVAL)
 }
 
+/// Pre-allocated buffer of authenticated per-command GPU tick tuples captured during
+/// [`Firmware::retired_snapshot_at`] so multi-command flights reuse those reads in
+/// accounting and timestamp publication without re-reading uncached WC cells or repeating
+/// `sync_for_cpu` invalidations.
+#[derive(Default)]
+pub(crate) struct RetiredTicks {
+    entries: KVec<[u64; 4]>,
+}
+
+impl RetiredTicks {
+    fn with_capacity(cap: usize) -> Result<Self> {
+        Ok(Self {
+            entries: KVec::with_capacity(cap, GFP_KERNEL)?,
+        })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn push(&mut self, ticks: [u64; 4]) {
+        let _ = self.entries.push_within_capacity(ticks);
+    }
+
+    pub(crate) fn as_slice(&self) -> &[[u64; 4]] {
+        &self.entries
+    }
+}
+
 /// Engine state.
 pub(crate) struct Engine {
     /// Runnable jobs of every queue, in arrival order.
@@ -691,6 +736,8 @@ pub(crate) struct Engine {
     /// flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
     /// render), reused by accounting without re-reading WC cells.
     pub(crate) retired_ticks: [u64; 4],
+    /// Pre-allocated per-command authenticated tick tuples for the most recently retired flight.
+    pub(crate) retired_batch: RetiredTicks,
     /// Host compute ordinal, per-pipe compute ordinals, and draw ordinal of the last publication.
     pub(crate) ordinal: u64,
     pub(crate) pipe_ordinal: [u64; sizes::COMPUTE_PIPES],
@@ -733,6 +780,9 @@ pub(crate) struct Engine {
     /// failure, a cross-VM overlap or a failed dependency: one of those flights retiring is
     /// what releases it, so repoll soon instead of after `resnap_us`.
     pub(crate) held_wait: bool,
+    /// Start timestamp (`ktime_get_ns`) of the current busy-state micro-coalescing hold (0 when
+    /// no batch is held), bounding total wait when consecutive submits slide the idle deadline.
+    pub(crate) coalesce_start_ns: u64,
     /// Absolute deadline (`ktime_get_ns`) for busy-state same-queue horizon micro-coalescing
     /// (0 when no batch is held).
     pub(crate) coalesce_deadline_ns: u64,
@@ -761,6 +811,9 @@ impl Engine {
             turn: 0,
             shared: None,
             retired_ticks: [0; 4],
+            retired_batch: RetiredTicks::with_capacity(
+                sizes::COMPUTE_SLOTS.max(sizes::RENDER_SLOTS),
+            )?,
             ordinal: 0,
             pipe_ordinal: [0; sizes::COMPUTE_PIPES],
             draw: 0,
@@ -785,6 +838,7 @@ impl Engine {
             short_repoll: false,
             housekeeping_owed: false,
             held_wait: false,
+            coalesce_start_ns: 0,
             coalesce_deadline_ns: 0,
             progress_flight: [0; sizes::COMPUTE_PIPES + 1],
             progress: [None; sizes::COMPUTE_PIPES + 2],
@@ -806,8 +860,7 @@ impl Engine {
     fn queue_published(&self, job: &Job) -> u32 {
         self.flights
             .iter()
-            .filter(|f| Arc::ptr_eq(&f.job.queue, &job.queue))
-            .map(|f| 1 + f.group.len() as u32)
+            .map(|f| f.count_queue(&job.queue))
             .sum()
     }
 
@@ -861,6 +914,12 @@ pub(crate) fn complete(done: &mut Completions, job: &Arc<Job>, result: Result) {
     }
     done.push(job, result);
 }
+
+/// Minimum commands in a newly enqueued job to hand off pipelined publication (when flights
+/// are already active) or trailing passes after pass-0 (when idle) to the high-priority
+/// unbound worker instead of synchronously WC-writing all passes in SUBMIT ioctl context.
+/// Single-pass and small (1-3 command) jobs stay strictly inline.
+pub(crate) const ASYNC_PUBLISH_MIN_CMDS: u32 = 4;
 
 impl Firmware {
     /// Registers the one shared scheduling context using the proven queue-0 zero-stamp
@@ -947,10 +1006,14 @@ impl Firmware {
     /// reset after first publication, including across client VM switches and recovery.
     pub(crate) fn recovery_snapshot(&self) -> Result<[u32; 2 + sizes::COMPUTE_PIPES]> {
         let mut stage = [0u32; 2 + sizes::COMPUTE_PIPES];
+        // Finalize may have reached the TA stage before the service stamp is written.
+        self.graph.render.fw_stamp[0].sync_for_cpu(0, 4)?;
         stage[0] = self.graph.render.fw_stamp[0].r32(0)?;
         stage[1] = self.graph.render.user_stamp[1].r32(0)?;
-        for (p, compute) in self.graph.compute.iter().enumerate() {
-            stage[2 + p] = compute.fw_stamp.r32(0)?;
+        for (p, g) in self.graph.compute.iter().enumerate() {
+            // Finalize may have reached the flight before the service stamp is written.
+            g.fw_stamp.sync_for_cpu(0, 4)?;
+            stage[2 + p] = g.fw_stamp.r32(0)?;
         }
         Ok(stage)
     }
@@ -1109,10 +1172,50 @@ impl Firmware {
         self.publish_checked(done)
     }
 
+    fn compute_mask_exhausted(&self, job: &Job) -> bool {
+        job.resources.compute_slot_mask().is_ok_and(|mask| {
+            self.slots.compute_exhausted_in_mask(mask)
+                && !(job.resources.compute_scs()
+                    && job
+                        .resources
+                        .rebind_scs(self.slots.unavailable_compute_mask()))
+        })
+    }
+
     /// [`Self::publish`] for a fast submit or poll pass that already drained/retired under this
     /// device lock; verifies RTKit/transport liveness without repeating the 1 ms `Session::check`
     /// register and UAT table walk on every command.
     pub(crate) fn publish_checked(&mut self, done: &mut Completions) -> Result {
+        self.publish_checked_limit(done, u64::MAX)
+    }
+
+    /// Publishes at most one prefix and immediately rings its doorbell(s), leaving any remaining
+    /// commands in `engine.pending` for asynchronous worker publication.
+    pub(crate) fn publish_one_checked(&mut self, done: &mut Completions) -> Result {
+        self.publish_checked_limit(done, 1)
+    }
+
+    /// Whether a newly enqueued multi-pass job may defer full publication (when flights are
+    /// already active) or trailing passes after pass-0 (when idle) to the high-priority
+    /// unbound worker instead of synchronously WC-writing all passes in SUBMIT context.
+    pub(crate) fn can_defer_async_publish(&self, job_cmds: u32) -> bool {
+        job_cmds >= ASYNC_PUBLISH_MIN_CMDS
+            && self.recovery.failed().is_none()
+            && !self.engine.frozen
+            && !self.engine.chan_wait
+            && !self
+                .engine
+                .flights
+                .iter()
+                .any(|f| f.doomed || f.recovery_suspect || f.initbm)
+    }
+
+    /// Whether any active flight is a cold `InitBM` render that must drain before later work.
+    pub(crate) fn has_initbm_flight(&self) -> bool {
+        self.engine.flights.iter().any(|f| f.initbm)
+    }
+
+    fn publish_checked_limit(&mut self, done: &mut Completions, max_prefixes: u64) -> Result {
         if self
             .session
             .shared
@@ -1133,8 +1236,10 @@ impl Firmware {
         self.engine.slot_wait = false;
         self.engine.held_wait = false;
         self.engine.handoff_avoid_pipes = 0;
+        self.engine.coalesce_start_ns = 0;
         self.engine.coalesce_deadline_ns = 0;
-        while self.recovery.failed().is_none()
+        while batch_published < max_prefixes
+            && self.recovery.failed().is_none()
             && !self.engine.frozen
             && !self.engine.pending.is_empty()
         {
@@ -1238,14 +1343,11 @@ impl Firmware {
                 }
                 None => None,
             };
-            // A VM whose own units were all quarantined (without the class being exhausted)
-            // cannot run compute again: cancel its queue like an exhausted class would.
+            // At idle, the last retirement on each pipe can pin a prepared job's entire
+            // selection. Try its backed SCS replacements before canceling the queue.
             if class_error.is_none()
                 && matches!(command(&job, job.progress.sent()), Some(Command::Compute(_)))
-                && job
-                    .resources
-                    .compute_slot_mask()
-                    .is_ok_and(|mask| self.slots.compute_exhausted_in_mask(mask))
+                && self.compute_mask_exhausted(&job)
             {
                 self.engine.unpend(&job);
                 let _ = job.mark_terminal_retired();
@@ -1427,22 +1529,15 @@ impl Firmware {
         let cmd = command(job, job.progress.sent());
         let is_render = matches!(cmd, Some(Command::Render(_)));
         let is_compute = matches!(cmd, Some(Command::Compute(_)));
-        let is_rt_compute = is_compute
-            && (job.resources.compute_scs()
-                || matches!(cmd, Some(Command::Compute(c)) if c.is_rt()));
-        let uma_mask = if is_compute {
-            job.resources.compute_uma_mask()
-        } else {
-            0
-        };
+        let wire_scs = matches!(cmd, Some(Command::Compute(c)) if c.wire_scs());
         let is_msaa_render = matches!(cmd, Some(Command::Render(r)) if r.is_multisampled());
         job.vm.status.get() != 0
             || self.engine.flights.iter().any(|f| {
                 f.doomed
                     || f.recovery_suspect
                     || f.initbm
-                    || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
-                    || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
+                    || (is_compute && scs_compute_conflict(f, &job.vm, wire_scs))
+                    || (is_compute && compute_uma_conflict(f, &job.resources))
                     || (is_render && msaa_render_conflict(f, &job.vm, is_msaa_render))
                     || (((is_compute && f.renders != 0) || (is_render && f.computes != 0))
                         && !Arc::ptr_eq(&f.job.vm, &job.vm))
@@ -1536,14 +1631,16 @@ impl Firmware {
         match command(job, sent) {
             Some(Command::Compute(c)) => {
                 let compute_count: usize = e.flights.iter().map(|f| f.computes as usize).sum();
-                let scs = job.resources.compute_scs() || c.is_rt();
+                let rt_compute = job.resources.compute_scs() || c.is_rt();
                 compute_count > 0
                     && !self.slots.compute_exhausted()
                     && (compute_count >= params::compute_flights()
                         || job
                             .resources
                             .compute_slot_mask()
-                            .is_ok_and(|mask| !self.has_compute_pipe_for_vm(&job.vm, mask, scs)))
+                            .is_ok_and(|mask| {
+                                !self.has_compute_pipe_for_vm(&job.vm, mask, rt_compute)
+                            }))
             }
             Some(Command::Render(_)) => {
                 let render_count: usize = e.flights.iter().map(|f| f.renders as usize).sum();
@@ -1602,42 +1699,43 @@ impl Firmware {
                 // G16 publishes timestamp results into user query-pool BOs on CPU during flight
                 // retirement, so dispatches without DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS must wait
                 // for prior timestamped flights in their dependency prefix to retire first.
+                let flight_matches_ts = |f: &Flight,
+                                         class: usize,
+                                         queue: &Arc<super::queue::QueueState>,
+                                         last: u64| {
+                    let matches_class = if class == super::command::RENDER {
+                        f.renders != 0
+                    } else {
+                        f.computes != 0
+                    };
+                    if !matches_class || !f.has_timestamps {
+                        return false;
+                    }
+                    (Arc::ptr_eq(&f.job.queue, queue)
+                        && f.job
+                            .command_order(f.first as u32)
+                            .is_none_or(|fo| fo.sequence <= last))
+                        || f.group.iter().any(|j2| {
+                            Arc::ptr_eq(&j2.queue, queue)
+                                && j2.command_order(0).is_none_or(|fo| fo.sequence <= last)
+                        })
+                };
                 let waits_for_timestamps = c.query_access
                     && (job.command_order(sent).is_some_and(|o| {
                         let waits_class = |class: usize| {
                             o.wait_through[class].is_some_and(|last| {
-                                e.flights.iter().any(|f| {
-                                    let matches_class = if class == super::command::RENDER {
-                                        f.renders != 0
-                                    } else {
-                                        f.computes != 0
-                                    };
-                                    matches_class
-                                        && f.has_timestamps
-                                        && Arc::ptr_eq(&f.job.queue, &job.queue)
-                                        && f.job
-                                            .command_order(f.first as u32)
-                                            .is_none_or(|fo| fo.sequence <= last)
-                                })
+                                e.flights
+                                    .iter()
+                                    .any(|f| flight_matches_ts(f, class, &job.queue, last))
                             })
                         };
                         waits_class(super::command::COMPUTE) || waits_class(super::command::RENDER)
                     }) || job.fw_waits.iter().any(|w| {
                         (0..2).any(|class| {
                             w.last_ordinal[class].is_some_and(|last| {
-                                e.flights.iter().any(|f| {
-                                    let matches_class = if class == super::command::RENDER {
-                                        f.renders != 0
-                                    } else {
-                                        f.computes != 0
-                                    };
-                                    matches_class
-                                        && f.has_timestamps
-                                        && Arc::ptr_eq(&f.job.queue, &w.queue)
-                                        && f.job
-                                            .command_order(f.first as u32)
-                                            .is_none_or(|fo| fo.sequence <= last)
-                                })
+                                e.flights
+                                    .iter()
+                                    .any(|f| flight_matches_ts(f, class, &w.queue, last))
                             })
                         })
                     }));
@@ -1645,16 +1743,16 @@ impl Firmware {
                     .flights
                     .iter()
                     .any(|f| f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
-                let scs = job.resources.compute_scs() || c.is_rt();
+                let rt_compute = job.resources.compute_scs() || c.is_rt();
                 let uma_mask = job.resources.compute_uma_mask();
                 let scs_conflict = e
                     .flights
                     .iter()
-                    .any(|f| scs_compute_conflict(f, &job.vm, scs));
+                    .any(|f| scs_compute_conflict(f, &job.vm, c.wire_scs()));
                 let uma_conflict = e
                     .flights
                     .iter()
-                    .any(|f| compute_uma_conflict(f, &job.vm, uma_mask));
+                    .any(|f| compute_uma_conflict(f, &job.resources));
                 let compute_count: usize = e.flights.iter().map(|f| f.computes as usize).sum();
                 !cross_vm_render
                     && !scs_conflict
@@ -1667,7 +1765,7 @@ impl Firmware {
                     && job
                         .resources
                         .compute_slot_mask()
-                        .is_ok_and(|mask| self.has_compute_pipe_for_vm(&job.vm, mask, scs))
+                        .is_ok_and(|mask| self.has_compute_pipe_for_vm(&job.vm, mask, rt_compute))
             }
             Some(Command::Render(r)) => {
                 let cross_vm_compute = e
@@ -1692,9 +1790,28 @@ impl Firmware {
         }
     }
 
-    /// Whether `self.engine.pending` is an eligible single-queue, single-VM busy horizon
-    /// batch that can accumulate more same-queue commands before publishing.
-    fn can_defer_busy_coalesce(&self, now: u64) -> bool {
+    /// Whether every live compute flight of `queue` is already on `pipe`, so same-queue
+    /// compute-to-compute waits require no cross-pipe ring barrier when folding into `pipe`.
+    fn queue_compute_single_pipe(
+        &self,
+        queue: &Arc<super::queue::QueueState>,
+        pipe: usize,
+    ) -> bool {
+        self.engine
+            .flights
+            .iter()
+            .all(|fl| fl.computes == 0 || !fl.has_queue(queue) || fl.compute_pipe as usize == pipe)
+    }
+
+    /// Whether `self.engine.pending` is an eligible single-VM busy horizon batch that can
+    /// accumulate more commands before publishing.
+    pub(crate) fn can_defer_busy_coalesce(&self, now: u64) -> bool {
+        self.busy_coalesce_window_us(now).is_some()
+    }
+
+    /// Coalescing `(idle_us, max_us)` windows for an eligible busy horizon batch, or `None` when
+    /// the pending batch should publish immediately.
+    fn busy_coalesce_window_us(&self, now: u64) -> Option<(u32, u32)> {
         if self.recovery.failed().is_some()
             || self.engine.frozen
             || self.engine.flights.is_empty()
@@ -1709,7 +1826,7 @@ impl Firmware {
                 .iter()
                 .any(|f| f.doomed || f.recovery_suspect || f.initbm)
         {
-            return false;
+            return None;
         }
         let head = &self.engine.pending[0];
         let head_sent = head.progress.sent();
@@ -1720,101 +1837,260 @@ impl Firmware {
                 .engine
                 .flights
                 .iter()
-                .any(|fl| !Arc::ptr_eq(&fl.job.queue, &head.queue))
+                .any(|fl| !Arc::ptr_eq(&fl.job.vm, &head.vm))
             || self
                 .engine
                 .pending
                 .iter()
-                .any(|j| !Arc::ptr_eq(&j.queue, &head.queue) || !Arc::ptr_eq(&j.vm, &head.vm))
+                .any(|j| !Arc::ptr_eq(&j.vm, &head.vm))
         {
-            return false;
+            return None;
         }
         let Some(head_order) = head.command_order(head_sent) else {
-            return false;
+            return None;
         };
         match command(head, head_sent) {
             Some(Command::Compute(c)) => {
                 if head.resources.compute_scs()
                     || c.is_rt()
-                    || head_order.wait_through != [None, None]
-                    || !head.fw_waits.is_empty()
+                    || head_order.wait_through[super::command::RENDER].is_some()
+                    || (head_order.wait_through[super::command::COMPUTE].is_some()
+                        && c.query_access)
+                    || (!head.fw_waits.is_empty() && c.query_access)
+                    || self.engine.flights.iter().any(|fl| fl.renders != 0)
                     || self.compute_queue_is_heavy(&head.queue, now)
                 {
-                    return false;
+                    return None;
                 }
-                let queue_active: usize = self
-                    .engine
-                    .flights
-                    .iter()
-                    .filter(|fl| fl.computes != 0 && Arc::ptr_eq(&fl.job.queue, &head.queue))
-                    .map(|fl| fl.computes as usize)
-                    .sum();
-                if queue_active < 2 {
-                    return false;
-                }
-                let Some(mut next_seq) = head_order.sequence.checked_add(1) else {
-                    return false;
-                };
-                let mut pending_cmds = 1usize;
-                for k in (head_sent + 1)..head.progress.count() {
-                    let Some(Command::Compute(c2)) = command(head, k) else {
-                        return false;
-                    };
-                    if c2.is_rt() || !head.can_fold_horizon_cmd(k, next_seq) {
-                        return false;
-                    }
-                    let Some(s) = next_seq.checked_add(1) else {
-                        return false;
-                    };
-                    next_seq = s;
-                    pending_cmds += 1;
-                }
-                for j in &self.engine.pending[1..] {
-                    let n = j.progress.count();
-                    if j.long()
-                        || j.resources.compute_scs()
-                        || !j.can_fold_horizon_job(next_seq)
-                        || (0..n).any(|k| {
-                            matches!(command(j, k), Some(Command::Compute(c2)) if c2.is_rt())
-                        })
-                    {
-                        return false;
-                    }
-                    let Some(s) = next_seq.checked_add(u64::from(n)) else {
-                        return false;
-                    };
-                    next_seq = s;
-                    pending_cmds += n as usize;
-                }
-                let active_computes: usize = self
-                    .engine
-                    .flights
-                    .iter()
-                    .map(|fl| fl.computes as usize)
-                    .sum();
                 let Ok(slot_mask) = head.resources.compute_slot_mask() else {
-                    return false;
+                    return None;
+                };
+                let Ok(c_waits) = self.wait_compute_stamps_for(
+                    head,
+                    head_order.wait_through[super::command::COMPUTE],
+                ) else {
+                    return None;
                 };
                 let Some(pipe) = self.choose_compute_pipe(
                     &head.queue,
                     &head.vm,
-                    [None; sizes::COMPUTE_PIPES],
+                    c_waits,
                     slot_mask,
                     false,
                     false,
                 ) else {
-                    return false;
+                    return None;
                 };
+                if self
+                    .engine
+                    .flights
+                    .iter()
+                    .any(|fl| fl.computes != 0 && fl.compute_pipe as usize != pipe)
+                {
+                    return None;
+                }
+                let allow_same_pipe_wait = self.queue_compute_single_pipe(&head.queue, pipe);
+                if head_order.wait_through[super::command::COMPUTE].is_some()
+                    && !allow_same_pipe_wait
+                {
+                    return None;
+                }
+                for w in head.fw_waits.iter() {
+                    if w.is_failed() || w.last_ordinal[super::command::RENDER].is_some() {
+                        return None;
+                    }
+                    if let Some(seq) = w.last_ordinal[super::command::COMPUTE] {
+                        if w.queue
+                            .cancelled_through(super::command::COMPUTE, seq)
+                            .is_err()
+                        {
+                            return None;
+                        }
+                        if !w.queue.is_compute_retired(seq)
+                            && (!self.queue_compute_single_pipe(&w.queue, pipe)
+                                || w.queue.published[super::command::COMPUTE]
+                                    .load(Ordering::Acquire)
+                                    < seq)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                let mut multi_queue = self
+                    .engine
+                    .flights
+                    .iter()
+                    .any(|fl| {
+                        !Arc::ptr_eq(&fl.job.queue, &head.queue)
+                            || fl
+                                .group
+                                .iter()
+                                .any(|j| !Arc::ptr_eq(&j.queue, &head.queue))
+                    })
+                    || self
+                        .engine
+                        .pending
+                        .iter()
+                        .any(|j| !Arc::ptr_eq(&j.queue, &head.queue));
+                if multi_queue && !head.resources.has_shared_compute_uma() {
+                    return None;
+                }
+                let vm_active: usize = self
+                    .engine
+                    .flights
+                    .iter()
+                    .filter(|fl| fl.computes != 0)
+                    .map(|fl| fl.computes as usize)
+                    .sum();
+                if vm_active < 2 {
+                    return None;
+                }
+                let Some(mut next_seq) = head_order.sequence.checked_add(1) else {
+                    return None;
+                };
+                let mut pending_cmds = 1usize;
+                for k in (head_sent + 1)..head.progress.count() {
+                    let Some(Command::Compute(c2)) = command(head, k) else {
+                        return None;
+                    };
+                    if c2.is_rt()
+                        || !head.can_fold_horizon_cmd(k, next_seq, allow_same_pipe_wait)
+                    {
+                        return None;
+                    }
+                    let Some(s) = next_seq.checked_add(1) else {
+                        return None;
+                    };
+                    next_seq = s;
+                    pending_cmds += 1;
+                }
+                let mut q_seqs: [Option<(*const super::queue::QueueState, u64)>; 8] = [None; 8];
+                q_seqs[0] = Some((Arc::as_ptr(&head.queue), next_seq - 1));
+                let mut q_len = 1usize;
+                for j in &self.engine.pending[1..] {
+                    let n = j.progress.count();
+                    let same_q = Arc::ptr_eq(&j.queue, &head.queue);
+                    if !same_q {
+                        multi_queue = true;
+                        if j.fw_waits.is_empty()
+                            || !head.resources.shares_compute_uma(&j.resources)
+                            || self.compute_queue_is_heavy(&j.queue, now)
+                        {
+                            return None;
+                        }
+                    } else if !j.fw_waits.is_empty()
+                        && !head.resources.shares_compute_uma(&j.resources)
+                    {
+                        return None;
+                    }
+                    let q_ptr = Arc::as_ptr(&j.queue);
+                    let q_slot = q_seqs[..q_len]
+                        .iter()
+                        .position(|entry| entry.is_some_and(|(p, _)| p == q_ptr));
+                    let expected = match q_slot {
+                        Some(pos) => match q_seqs[pos].and_then(|(_, s)| s.checked_add(1)) {
+                            Some(v) => v,
+                            None => return None,
+                        },
+                        None => match j.queue.published[super::command::COMPUTE]
+                            .load(Ordering::Acquire)
+                            .checked_add(1)
+                        {
+                            Some(v) => v,
+                            None => return None,
+                        },
+                    };
+                    let q_single_pipe = self.queue_compute_single_pipe(&j.queue, pipe);
+                    if !q_single_pipe
+                        || j.long()
+                        || j.resources.compute_scs()
+                        || !j.can_fold_chained_compute_job(expected, q_single_pipe)
+                        || (0..n).any(|k| {
+                            matches!(command(j, k), Some(Command::Compute(c2)) if c2.is_rt())
+                        })
+                    {
+                        return None;
+                    }
+                    for w in j.fw_waits.iter() {
+                        if let Some(seq) = w.last_ordinal[super::command::COMPUTE] {
+                            let w_ptr = Arc::as_ptr(&w.queue);
+                            let folded = q_seqs[..q_len]
+                                .iter()
+                                .flatten()
+                                .find(|(p, _)| *p == w_ptr)
+                                .map_or(0, |(_, s)| *s);
+                            let pub_or_folded = w.queue.published[super::command::COMPUTE]
+                                .load(Ordering::Acquire)
+                                .max(folded);
+                            if !w.queue.is_compute_retired(seq)
+                                && (!self.queue_compute_single_pipe(&w.queue, pipe)
+                                    || pub_or_folded < seq)
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                    let end_seq = expected + u64::from(n - 1);
+                    if let Some(pos) = q_slot {
+                        q_seqs[pos] = Some((q_ptr, end_seq));
+                    } else if q_len < q_seqs.len() {
+                        q_seqs[q_len] = Some((q_ptr, end_seq));
+                        q_len += 1;
+                    } else {
+                        return None;
+                    }
+                    pending_cmds += n as usize;
+                }
                 let free_c = self.slots.free_compute_in_mask_for_pipe(slot_mask, pipe) as usize;
-                let cap = super::hw::sizes::COALESCE_MAX_CMDS
+                let (target_cap, idle_us, max_us) = if multi_queue {
+                    (2usize, 16u32, 16u32)
+                } else if vm_active >= 16 {
+                    (
+                        super::hw::sizes::COALESCE_MAX_CMDS,
+                        super::hw::sizes::COALESCE_WINDOW_US,
+                        super::hw::sizes::COMPUTE_COALESCE_WINDOW_US,
+                    )
+                } else if vm_active >= 8 {
+                    (
+                        super::hw::sizes::COMPUTE_COALESCE_MID_CMDS,
+                        super::hw::sizes::COALESCE_WINDOW_US,
+                        super::hw::sizes::COMPUTE_COALESCE_MID_WINDOW_US,
+                    )
+                } else if vm_active >= 4 {
+                    (
+                        super::hw::sizes::COMPUTE_COALESCE_BASE_CMDS,
+                        super::hw::sizes::COALESCE_WINDOW_US,
+                        super::hw::sizes::COMPUTE_COALESCE_BASE_WINDOW_US,
+                    )
+                } else {
+                    (
+                        super::hw::sizes::COMPUTE_COALESCE_BASE_CMDS,
+                        super::hw::sizes::COALESCE_WINDOW_US,
+                        super::hw::sizes::COALESCE_WINDOW_US,
+                    )
+                };
+                let cap = target_cap
                     .min(free_c)
-                    .min(params::compute_flights().saturating_sub(active_computes))
+                    .min(params::compute_flights().saturating_sub(vm_active))
                     .min(super::hw::sizes::COMPUTE_SLOTS);
-                cap > 1 && pending_cmds < cap
+                (cap > 1 && pending_cmds < cap).then_some((idle_us, max_us))
             }
             Some(Command::Render(_)) => {
-                if head.resources.render_scs() || !head.fw_waits.is_empty() {
-                    return false;
+                if head.resources.render_scs()
+                    || !head.fw_waits.is_empty()
+                    || self.engine.flights.iter().any(|fl| fl.computes != 0)
+                    || self
+                        .engine
+                        .flights
+                        .iter()
+                        .any(|fl| !Arc::ptr_eq(&fl.job.queue, &head.queue))
+                    || self
+                        .engine
+                        .pending
+                        .iter()
+                        .any(|j| !Arc::ptr_eq(&j.queue, &head.queue))
+                {
+                    return None;
                 }
                 let queue_active: usize = self
                     .engine
@@ -1824,18 +2100,18 @@ impl Firmware {
                     .map(|fl| fl.renders as usize)
                     .sum();
                 if queue_active < 2 {
-                    return false;
+                    return None;
                 }
                 let Some(mut next_seq) = head_order.sequence.checked_add(1) else {
-                    return false;
+                    return None;
                 };
                 let mut pending_cmds = 1usize;
                 for k in (head_sent + 1)..head.progress.count() {
                     if !head.can_fold_render_cmd(k, next_seq) {
-                        return false;
+                        return None;
                     }
                     let Some(s) = next_seq.checked_add(1) else {
-                        return false;
+                        return None;
                     };
                     next_seq = s;
                     pending_cmds += 1;
@@ -1846,10 +2122,10 @@ impl Firmware {
                         || j.resources.render_scs()
                         || !j.can_fold_render_horizon_job(next_seq)
                     {
-                        return false;
+                        return None;
                     }
                     let Some(s) = next_seq.checked_add(u64::from(n)) else {
-                        return false;
+                        return None;
                     };
                     next_seq = s;
                     pending_cmds += n as usize;
@@ -1860,35 +2136,72 @@ impl Firmware {
                     .iter()
                     .map(|fl| fl.renders as usize)
                     .sum();
-                let cap = super::hw::sizes::COALESCE_MAX_CMDS
-                    .min(params::render_flights().saturating_sub(active_renders))
-                    .min(super::hw::sizes::RENDER_SLOTS);
-                cap > 1 && pending_cmds < cap
+                let fs_done = self.graph.render.user_stamp[1].r32(0).unwrap_or(0);
+                let remaining_renders: usize = self
+                    .engine
+                    .flights
+                    .iter()
+                    .filter(|fl| fl.renders != 0 && Arc::ptr_eq(&fl.job.queue, &head.queue))
+                    .map(|fl| {
+                        fl.r_fs_stamp[..(fl.renders as usize).min(fl.r_fs_stamp.len())]
+                            .iter()
+                            .filter(|&&st| {
+                                !super::poll::stamp_reached(fs_done, st, self.engine.fs_target)
+                            })
+                            .count()
+                    })
+                    .sum();
+                let min_cushion = if queue_active >= 4 { 2 } else { 1 };
+                if remaining_renders <= min_cushion {
+                    return None;
+                }
+                let target_cap = queue_active.clamp(2, super::hw::sizes::RENDER_COALESCE_MAX_CMDS);
+                let max_us =
+                    (target_cap as u32 * 20).clamp(48, super::hw::sizes::RENDER_COALESCE_WINDOW_US);
+                let headroom = params::render_flights().saturating_sub(active_renders);
+                let cap = if active_renders >= target_cap {
+                    target_cap
+                } else {
+                    target_cap.min(headroom)
+                }
+                .min(super::hw::sizes::RENDER_SLOTS);
+                (cap > 1 && pending_cmds < cap)
+                    .then_some((super::hw::sizes::RENDER_COALESCE_IDLE_US, max_us))
             }
-            None => false,
+            None => None,
         }
     }
 
-    /// Defers immediate publication for up to `COALESCE_WINDOW_US` while a single queue already
-    /// has `>= 2` active commands in flight so consecutive same-queue `SUBMIT` ioctls accumulate
-    /// into one multi-command flight (up to `COALESCE_MAX_CMDS`), cutting `SubmitRecord`s, WC
-    /// producer updates, and doorbells without delaying `d=1`/`d=2`, barriered streams, RT/SCS
-    /// work, or multi-queue/cross-VM handoffs.
+    /// Defers immediate publication while a single queue already has `>= 2` active commands in
+    /// flight so consecutive same-queue `SUBMIT` ioctls accumulate into one multi-command flight,
+    /// cutting `SubmitRecord`s, WC producer updates, and doorbells without delaying `d=1`/`d=2`,
+    /// barriered streams, RT/SCS work, or multi-queue/cross-VM handoffs. Each new submit slides
+    /// the short inter-submit idle deadline forward up to the tier's total cap window so bursts
+    /// coalesce to the achievable half-depth cap while stalled clients flush promptly.
     pub(crate) fn defer_busy_coalesce(&mut self, now: u64) -> Option<u32> {
-        if !self.can_defer_busy_coalesce(now) {
+        let Some((idle_us, max_us)) = self.busy_coalesce_window_us(now) else {
+            self.engine.coalesce_start_ns = 0;
+            self.engine.coalesce_deadline_ns = 0;
+            return None;
+        };
+        if self.engine.coalesce_start_ns == 0 {
+            self.engine.coalesce_start_ns = now;
+        }
+        let max_deadline = self
+            .engine
+            .coalesce_start_ns
+            .saturating_add(u64::from(max_us) * 1000);
+        if now >= max_deadline {
+            self.engine.coalesce_start_ns = 0;
             self.engine.coalesce_deadline_ns = 0;
             return None;
         }
-        if self.engine.coalesce_deadline_ns == 0 {
-            self.engine.coalesce_deadline_ns =
-                now.saturating_add(super::hw::sizes::COALESCE_WINDOW_NS);
-        }
-        if now >= self.engine.coalesce_deadline_ns {
-            self.engine.coalesce_deadline_ns = 0;
-            return None;
-        }
-        let rem_ns = self.engine.coalesce_deadline_ns.saturating_sub(now);
-        Some((rem_ns.div_ceil(1000) as u32).clamp(1, super::hw::sizes::COALESCE_WINDOW_US))
+        let slid = now
+            .saturating_add(u64::from(idle_us) * 1000)
+            .min(max_deadline);
+        self.engine.coalesce_deadline_ns = slid;
+        let rem_ns = slid.saturating_sub(now);
+        Some((rem_ns.div_ceil(1000) as u32).clamp(1, idle_us))
     }
 
     /// Resolves the newest in-flight target stamp and producer `InitBM` state for `class`
@@ -1934,24 +2247,22 @@ impl Firmware {
         if count == 0 {
             return Ok(None);
         }
-        let mut newest: Option<WaitTarget> = None;
         let scan_flight = |flight: &Flight,
-                           targets: &mut [Option<(&Arc<super::queue::QueueState>, u64, bool)>],
-                           newest: &mut Option<WaitTarget>|
-         -> Result {
+                           targets: &mut [Option<(&Arc<super::queue::QueueState>, u64, bool)>]| {
+            let mut newest = None;
             if class == super::command::COMPUTE {
                 if flight.computes == 0 {
-                    return Ok(());
+                    return None;
                 }
             } else if flight.renders == 0 {
-                return Ok(());
+                return None;
             }
             if !targets
                 .iter()
                 .flatten()
-                .any(|(q, _, _)| Arc::ptr_eq(&flight.job.queue, q))
+                .any(|(q, _, _)| flight.has_queue(q))
             {
-                return Ok(());
+                return None;
             }
             let max_members = if class == super::command::COMPUTE {
                 (flight.computes as usize).min(flight.cstamp.len())
@@ -1973,7 +2284,7 @@ impl Firmware {
                                 } else {
                                     flight.r_fs_stamp[member]
                                 };
-                                *newest = Some(WaitTarget {
+                                newest = Some(WaitTarget {
                                     stamp,
                                     initbm: flight.initbm,
                                 });
@@ -1991,14 +2302,14 @@ impl Firmware {
                     if let Some(fo) = j2.command_order(k) {
                         if fo.engine == class {
                             for (q, last, found) in targets.iter_mut().flatten() {
-                                if Arc::ptr_eq(&flight.job.queue, q) && fo.sequence == *last {
+                                if Arc::ptr_eq(&j2.queue, q) && fo.sequence == *last {
                                     *found = true;
                                     let stamp = if class == super::command::COMPUTE {
                                         flight.cstamp[member]
                                     } else {
                                         flight.r_fs_stamp[member]
                                     };
-                                    *newest = Some(WaitTarget {
+                                    newest = Some(WaitTarget {
                                         stamp,
                                         initbm: flight.initbm,
                                     });
@@ -2009,18 +2320,20 @@ impl Firmware {
                     member += 1;
                 }
             }
-            Ok(())
+            newest
         };
-        for flight in &self.engine.flights {
-            scan_flight(flight, &mut targets[..count], &mut newest)?;
+        // The in-progress prefix follows all published flights. Search newest first and
+        // stop once every queue's ordinal has a producer, retaining the latest barrier.
+        let mut newest = None;
+        for flight in Iterator::chain(current.into_iter(), self.engine.flights.iter().rev()) {
+            if let Some(target) = scan_flight(flight, &mut targets[..count]) {
+                newest.get_or_insert(target);
+                if targets[..count].iter().flatten().all(|(_, _, found)| *found) {
+                    return Ok(newest);
+                }
+            }
         }
-        if let Some(cur) = current {
-            scan_flight(cur, &mut targets[..count], &mut newest)?;
-        }
-        if targets[..count].iter().flatten().any(|(_, _, found)| !*found) {
-            return Err(EAGAIN);
-        }
-        Ok(newest)
+        Err(EAGAIN)
     }
 
     /// Resolves a same-queue or cross-queue target stamp for `class` across published flights.
@@ -2095,7 +2408,7 @@ impl Firmware {
                 || !targets[..count]
                     .iter()
                     .flatten()
-                    .any(|(q, _, _)| Arc::ptr_eq(&flight.job.queue, q))
+                    .any(|(q, _, _)| flight.has_queue(q))
             {
                 continue;
             }
@@ -2132,7 +2445,7 @@ impl Firmware {
                         if fo.engine == super::command::COMPUTE {
                             let mut matched = false;
                             for (q, last, found) in targets[..count].iter_mut().flatten() {
-                                if Arc::ptr_eq(&flight.job.queue, q) && fo.sequence <= *last {
+                                if Arc::ptr_eq(&j2.queue, q) && fo.sequence <= *last {
                                     if fo.sequence == *last {
                                         *found = true;
                                     }
@@ -2170,6 +2483,12 @@ impl Firmware {
         if queue.compute_ewma_us.load(Ordering::Relaxed) >= super::hw::sizes::COMPUTE_HEAVY_EMA_US {
             return true;
         }
+        // When render flights are also in flight, a lone compute flight's age since publication
+        // includes waiting behind render work rather than long CDM execution; rely on the
+        // retired CDM EWMA above instead of breaking 1-pipe affinity on queueing jitter.
+        if self.engine.flights.iter().any(|fl| fl.renders != 0) {
+            return false;
+        }
         let mut pipe_flights = [0usize; super::hw::sizes::COMPUTE_PIPES];
         for fl in &self.engine.flights {
             if fl.computes != 0 {
@@ -2206,8 +2525,8 @@ impl Firmware {
         let Ok(slot_mask) = job.resources.compute_slot_mask() else {
             return None;
         };
-        let scs = job.resources.compute_scs() || c.is_rt();
-        if self.has_compute_pipe_for_vm(&job.vm, slot_mask, scs) {
+        let rt_compute = job.resources.compute_scs() || c.is_rt();
+        if self.has_compute_pipe_for_vm(&job.vm, slot_mask, rt_compute) {
             return None;
         }
         let mut other_load = [0usize; sizes::COMPUTE_PIPES];
@@ -2217,7 +2536,7 @@ impl Firmware {
                 other_load[p] += fl.computes as usize;
             }
         }
-        let limit = if scs { 1 } else { sizes::COMPUTE_PIPES };
+        let limit = if rt_compute { 1 } else { sizes::COMPUTE_PIPES };
         let mut best: Option<(usize, usize)> = None;
         for (p, &load) in other_load.iter().enumerate().take(limit) {
             if load == 0 {
@@ -2226,7 +2545,7 @@ impl Firmware {
             let allowed = if p == 0 {
                 slot_mask
             } else {
-                slot_mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+                slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
             };
             if allowed == 0 || self.slots.compute_exhausted_in_mask(allowed) {
                 continue;
@@ -2244,7 +2563,7 @@ impl Firmware {
     fn has_compute_pipe_for_vm(
         &self,
         vm: &Arc<super::vm::VmState>,
-        slot_mask: u32,
+        slot_mask: u64,
         rt_compute: bool,
     ) -> bool {
         let avoid = self.engine.handoff_avoid_pipes;
@@ -2262,12 +2581,13 @@ impl Firmware {
                 any_rt |= fl.rt_compute;
             }
         }
+        let vm_active_pipes = active_same.iter().filter(|&&a| a).count();
         if any_rt {
             return (avoid & 1) == 0
                 && !active_other[0]
+                && (active_same[0] || vm_active_pipes < sizes::MAX_VM_COMPUTE_PIPES)
                 && self.slots.compute_available_in_mask_for_pipe(slot_mask, 0);
         }
-        let vm_active_pipes = active_same.iter().filter(|&&a| a).count();
         for p in 0..sizes::COMPUTE_PIPES {
             if (avoid & (1u32 << p)) != 0 || active_other[p] {
                 continue;
@@ -2288,7 +2608,7 @@ impl Firmware {
         &self,
         vm: &Arc<super::vm::VmState>,
         pipe: usize,
-        slot_mask: u32,
+        slot_mask: u64,
     ) -> Option<usize> {
         let mut active_same = [0usize; sizes::COMPUTE_PIPES];
         let mut active_other = [false; sizes::COMPUTE_PIPES];
@@ -2341,7 +2661,7 @@ impl Firmware {
         queue: &Arc<super::queue::QueueState>,
         vm: &Arc<super::vm::VmState>,
         waits: [Option<WaitTarget>; sizes::COMPUTE_PIPES],
-        slot_mask: u32,
+        slot_mask: u64,
         rt_compute: bool,
         heavy_compute: bool,
     ) -> Option<usize> {
@@ -2388,7 +2708,7 @@ impl Firmware {
         if wait_count == 0 && !heavy_compute {
             let mut q_pipe: Option<usize> = None;
             for fl in &self.engine.flights {
-                if fl.computes != 0 && Arc::ptr_eq(&fl.job.queue, queue) {
+                if fl.computes != 0 && fl.has_queue(queue) {
                     let p = (fl.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
                     match q_pipe {
                         None => q_pipe = Some(p),
@@ -2468,7 +2788,7 @@ impl Firmware {
             }
             None
         };
-        let has_secondary = (slot_mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
+        let has_secondary = (slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
         let prefer_secondary = has_secondary && active_other.iter().any(|&a| a);
         if vm_active_pipes < sizes::MAX_VM_COMPUTE_PIPES {
             if let Some(p) = pick_idle(prefer_secondary) {
@@ -2877,12 +3197,14 @@ impl Firmware {
                     .min(ring_more)
                     .min(pipe_fold_cap);
                 let rt_head = job.resources.compute_scs() || c.is_rt();
-                // Fold trailing barrier-free compute commands of the base job first.
+                let allow_same_pipe_wait = self.queue_compute_single_pipe(&job.queue, compute_pipe);
+                // Fold trailing ready compute commands of the base job first (including
+                // same-pipe `NO_QUERY_ACCESS` compute-to-compute waits that the CDM ring orders).
                 while !rt_head && more_slots > 0 && end < job.progress.count() {
                     let Some(next_seq) = last_seq.and_then(|s| s.checked_add(1)) else {
                         break;
                     };
-                    if !job.can_fold_horizon_cmd(end, next_seq)
+                    if !job.can_fold_horizon_cmd(end, next_seq, allow_same_pipe_wait)
                         || super::recovery::logic::next_ordinal(prefix.n).is_none()
                     {
                         break;
@@ -2907,16 +3229,39 @@ impl Firmware {
                     end += 1;
                     more_slots -= 1;
                 }
-                // Compute horizon: fold subsequent ready, barrier-free compute-only jobs of
-                // the same queue and VM into the same CDM producer advance and doorbell.
-                // Any non-qualifying job of this queue ends the scan so no later job overtakes it.
+                // Compute horizon: fold subsequent ready compute-only jobs of the same queue
+                // (or cross-queue compute-only `fw_waits`-chained jobs of the same VM sharing
+                // the same compute UMA) into one CDM producer advance and doorbell.
                 if !rt_head && !job.long() && end == job.progress.count() {
                     hz_stop = Some(0);
+                    let mut q_seqs: [Option<(*const super::queue::QueueState, u64)>; 8] = [None; 8];
+                    let mut q_len = 0usize;
+                    if let Some(s) = last_seq {
+                        q_seqs[0] = Some((Arc::as_ptr(&job.queue), s));
+                        q_len = 1;
+                    }
+                    let mut skipped: [*const super::queue::QueueState; 8] = [core::ptr::null(); 8];
+                    let mut skipped_len = 0usize;
                     let mut idx = 0;
                     while idx < self.engine.pending.len() {
                         let j2 = self.engine.pending[idx].clone();
                         idx += 1;
-                        if Arc::ptr_eq(&j2, job) || !Arc::ptr_eq(&j2.queue, &job.queue) {
+                        if Arc::ptr_eq(&j2, job) || !Arc::ptr_eq(&j2.vm, &job.vm) {
+                            continue;
+                        }
+                        let same_q = Arc::ptr_eq(&j2.queue, &job.queue);
+                        let q_ptr = Arc::as_ptr(&j2.queue);
+                        if skipped[..skipped_len].contains(&q_ptr) {
+                            continue;
+                        }
+                        // Only fold another queue when it is explicitly chained by compute-only
+                        // `fw_waits` so independent multi-queue compute can still fan out across
+                        // pipes.
+                        if !same_q && j2.fw_waits.is_empty() {
+                            if skipped_len < skipped.len() {
+                                skipped[skipped_len] = q_ptr;
+                                skipped_len += 1;
+                            }
                             continue;
                         }
                         if 1 + f.group.len() >= sizes::HORIZON_JOBS as usize {
@@ -2924,22 +3269,92 @@ impl Firmware {
                             break;
                         }
                         let n2 = j2.progress.count();
-                        let Some(first_seq) = last_seq.and_then(|s| s.checked_add(1)) else {
-                            hz_stop = Some(3);
-                            break;
+                        let q_slot = q_seqs[..q_len]
+                            .iter()
+                            .position(|entry| entry.is_some_and(|(p, _)| p == q_ptr));
+                        let first_seq = match q_slot {
+                            Some(pos) => q_seqs[pos].and_then(|(_, s)| s.checked_add(1)),
+                            None => j2.queue.published[super::command::COMPUTE]
+                                .load(Ordering::Acquire)
+                                .checked_add(1),
                         };
-                        if !Arc::ptr_eq(&j2.vm, &job.vm)
-                            || j2.progress.sent() != 0
+                        let Some(first_seq) = first_seq else {
+                            if same_q {
+                                hz_stop = Some(3);
+                                break;
+                            }
+                            if skipped_len < skipped.len() {
+                                skipped[skipped_len] = q_ptr;
+                                skipped_len += 1;
+                            }
+                            continue;
+                        };
+                        let q_single_pipe = if same_q {
+                            allow_same_pipe_wait
+                        } else {
+                            self.queue_compute_single_pipe(&j2.queue, compute_pipe)
+                        };
+                        let fw_waits_ok = j2.fw_waits.is_empty()
+                            || (q_single_pipe
+                                && j2.fw_waits.iter().all(|w| {
+                                    if w.is_failed()
+                                        || w.last_ordinal[super::command::RENDER].is_some()
+                                    {
+                                        return false;
+                                    }
+                                    match w.last_ordinal[super::command::COMPUTE] {
+                                        None => true,
+                                        Some(seq) => {
+                                            if w.queue
+                                                .cancelled_through(super::command::COMPUTE, seq)
+                                                .is_err()
+                                            {
+                                                return false;
+                                            }
+                                            if w.queue.is_compute_retired(seq) {
+                                                return true;
+                                            }
+                                            let w_ptr = Arc::as_ptr(&w.queue);
+                                            let folded = q_seqs[..q_len]
+                                                .iter()
+                                                .flatten()
+                                                .find(|(p, _)| *p == w_ptr)
+                                                .map_or(0, |(_, s)| *s);
+                                            let pub_or_folded = w.queue.published
+                                                [super::command::COMPUTE]
+                                                .load(Ordering::Acquire)
+                                                .max(folded);
+                                            self.queue_compute_single_pipe(&w.queue, compute_pipe)
+                                                && pub_or_folded >= seq
+                                        }
+                                    }
+                                }));
+                        let can_fold_job = if j2.fw_waits.is_empty() {
+                            j2.can_fold_horizon_job(first_seq, q_single_pipe)
+                        } else {
+                            j2.can_fold_chained_compute_job(first_seq, q_single_pipe)
+                        };
+                        if j2.progress.sent() != 0
                             || n2 == 0
                             || j2.long()
                             || j2.resources.compute_scs()
+                            || !job.resources.shares_compute_uma(&j2.resources)
+                            || !fw_waits_ok
                             || (0..n2).any(|k| {
                                 matches!(command(&j2, k), Some(Command::Compute(c2)) if c2.is_rt())
                             })
-                            || !j2.can_fold_horizon_job(first_seq)
+                            || !can_fold_job
+                            || (q_slot.is_none() && q_len >= q_seqs.len())
                         {
-                            hz_stop = Some(3);
-                            break;
+                            if same_q {
+                                hz_stop = Some(3);
+                                break;
+                            }
+                            if skipped_len < skipped.len() {
+                                skipped[skipped_len] = q_ptr;
+                                skipped_len += 1;
+                            }
+                            continue;
                         }
                         let n2_usize = n2 as usize;
                         if n2_usize > more_slots {
@@ -2982,7 +3397,16 @@ impl Firmware {
                                 Command::Render(_) => return Err(EINVAL),
                             }
                         }
-                        last_seq = Some(first_seq + u64::from(n2 - 1));
+                        let end_seq = first_seq + u64::from(n2 - 1);
+                        if let Some(pos) = q_slot {
+                            q_seqs[pos] = Some((q_ptr, end_seq));
+                        } else {
+                            q_seqs[q_len] = Some((q_ptr, end_seq));
+                            q_len += 1;
+                        }
+                        if same_q {
+                            last_seq = Some(end_seq);
+                        }
                         more_slots -= n2_usize;
                         let _ = f.group.push_within_capacity(j2);
                     }
@@ -3373,6 +3797,7 @@ impl Firmware {
                 if let Some(shared) = job.resources.shared_compute_uma() {
                     if f.claims.slot_count != 0 {
                         let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
+                        shared.uma_lease.publish();
                         shared.submitted.store(tail_sub, Ordering::Release);
                         shared.counter.w64(0, tail_sub)?;
                     }
@@ -3617,7 +4042,8 @@ impl Firmware {
             work_gva: s.work.lower_gva.ok_or(EINVAL)?,
             // Separate device-lifetime firmware-cached microsequence record for this unit index.
             seq: s.seq.va,
-            // Separate per-VM uncached UMA manager descriptor inside `uma_lease`.
+            // Separate UMA manager descriptor inside `uma_lease` (ASC-cached for shared compute
+            // UMA; uncached for private/SCS units).
             descriptor_fw,
             preempt_gva: s.preempt.gva.ok_or(EINVAL)?,
             its: s.its.va,
@@ -3631,8 +4057,8 @@ impl Firmware {
             usc_base: job.queue.usc_base,
             record_fw: g.notifier.va + notifier_page::COMPUTE_RECORD as u64,
             binding_generation: generation,
-            // Non-SCS units share one hardware UMA slot per VM (serialized across VMs by
-            // `compute_uma_conflict`); SCS units retain per-unit slots.
+            // Compute units share a hardware UMA slot within each descriptor generation.
+            // Distinct descriptors on the same slot serialize through `compute_uma_conflict`.
             uma_slot,
             event: work::compute::EVENTS[pipe],
             // Preserve the already qualified packet bytes while expressing the native
@@ -3645,6 +4071,10 @@ impl Firmware {
             submitted,
         };
         let rt = compute_rt(&cmd.ray, seeds);
+        if member != 0 && f.wire_scs != rt.scs {
+            return Err(EINVAL);
+        }
+        f.wire_scs = rt.scs;
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let w = image(&mut scratch.cw)?;
         let q = image(&mut scratch.cq)?;
@@ -3654,7 +4084,7 @@ impl Firmware {
             self.init.abi.compute(),
             &refs,
             &cmd.cmd,
-            &cmd.attachments,
+            cmd.attachments.slice(&job.attachments),
             &[0; 2],
             job.vm.slot,
             n,
@@ -3664,23 +4094,21 @@ impl Firmware {
             q,
         )
         .map_err(|_| EINVAL)?;
-        s.seq.write(0, q)?;
+        s.seq.write_no_barrier(0, q)?;
         let full_work = self.slots.compute_needs_full_work(index) || before == 0;
         if full_work {
             if before != 0 {
                 if let Some(shared) = resources.shared_compute_uma() {
-                    // Validate the VM-shared UMA descriptor at idle boundaries (when no other
-                    // flight of this VM is mutating `COMPLETED`).
-                    if pf.uma_delta == 1 && before == shared.retired.load(Ordering::Acquire) {
-                        let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
-                        shared.descriptor.read(0, &mut descriptor)?;
-                        if encode::validate_shared_compute_descriptor(&refs, &descriptor, before)
-                            .is_err()
-                        {
-                            self.slots.quarantine(&mut f.claims);
-                            self.sync_quarantine_hints();
-                            return Err(EIO);
-                        }
+                    // The shared UMA descriptor is ASC-cached (`FwCoherent`) so the host does
+                    // not read firmware-cached completion words; verify the uncached host
+                    // submission counter matches `before` at idle boundaries.
+                    if pf.uma_delta == 1
+                        && before == shared.retired.load(Ordering::Acquire)
+                        && shared.counter.r64(0)? != before
+                    {
+                        self.slots.quarantine(&mut f.claims);
+                        self.sync_quarantine_hints();
+                        return Err(EIO);
                     }
                 } else {
                     // Slots::claim_compute proved a different fully retired unit displaced this
@@ -3697,14 +4125,16 @@ impl Firmware {
                     }
                 }
             }
-            s.work.write(0, &w[..work::compute::BODY_ACTIVE_END])?;
+            s.work
+                .write_no_barrier(0, &w[..work::compute::BODY_ACTIVE_END])?;
         } else {
             // Clean same-VM reuse: `s.descriptor` stays intact in place and was authenticated on
             // retirement for this exact unit and VM, static NOTIFIER (0xc00..0xd18) and tail
             // (0xee0..0xf08) remain intact in place, and the live microsequence lives in
             // firmware-cached `s.seq`. Write only the active head and body before `SEQ_EMBEDDED`.
-            s.work.write(0, &w[..work::compute::HEAD_ACTIVE_SIZE])?;
-            s.work.write(
+            s.work
+                .write_no_barrier(0, &w[..work::compute::HEAD_ACTIVE_SIZE])?;
+            s.work.write_no_barrier(
                 work::compute::BODY_ACTIVE_START,
                 &w[work::compute::BODY_ACTIVE_START..work::compute::SEQ_EMBEDDED],
             )?;
@@ -3728,7 +4158,7 @@ impl Firmware {
                 0,
                 bar_type,
             );
-            s.barrier.write(0, &bar)?;
+            s.barrier.write_no_barrier(0, &bar)?;
             Some((wait_fs.stamp, bar_type))
         } else {
             None
@@ -3751,7 +4181,7 @@ impl Firmware {
                     bar_type,
                 );
                 let off = (1 + p_idx) * work::barrier::SIZE;
-                s.barrier.write(off, &bar)?;
+                s.barrier.write_no_barrier(off, &bar)?;
                 c2c_mask |= 1u32 << p_idx;
             }
         }
@@ -3759,6 +4189,7 @@ impl Firmware {
         f.csubmitted[member] = submitted;
         f.has_timestamps |= !cmd.timestamp_outputs.is_empty();
         f.rt_compute |= resources.compute_scs() || cmd.is_rt();
+        s.work.flush_clean();
         wmb();
         if let Some((wait_fs, bar_type)) = fs2c_bar {
             g.ring.w64(8 * pf.c_head as usize, s.barrier.va)?;
@@ -3978,12 +4409,16 @@ impl Firmware {
             image(&mut scratch.fs)?,
             &mut scratch.fss[..],
         );
-        encode::render_attachments(&mut scratch.tas[..], 0, &cmd.vertex_attachments);
+        encode::render_attachments(
+            &mut scratch.tas[..],
+            0,
+            cmd.vertex_attachments.slice(&job.attachments),
+        );
         encode::render_attachments_for(
             &mut scratch.fss[..],
             1,
             self.init.abi.fs().finalize,
-            &cmd.fragment_attachments,
+            cmd.fragment_attachments.slice(&job.attachments),
         );
         let full_work = self.slots.render_needs_full_work(k);
         if full_work {
@@ -3997,24 +4432,24 @@ impl Firmware {
                 init_buffer,
                 &mut scratch.scene[..],
             );
-            p.ta_work.write(0, &scratch.ta[..])?;
-            p.fs_work.write(0, &scratch.fs[..])?;
+            p.ta_work.write_no_barrier(0, &scratch.ta[..])?;
+            p.fs_work.write_no_barrier(0, &scratch.fs[..])?;
         } else {
             p.ta_work
-                .write(0, &scratch.ta[..work::ta::HEAD_ACTIVE_SIZE])?;
-            p.ta_work.write(
+                .write_no_barrier(0, &scratch.ta[..work::ta::HEAD_ACTIVE_SIZE])?;
+            p.ta_work.write_no_barrier(
                 work::ta::TAIL_ACTIVE_START,
                 &scratch.ta[work::ta::TAIL_ACTIVE_START..],
             )?;
             p.fs_work
-                .write(0, &scratch.fs[..work::fs::HEAD_ACTIVE_SIZE])?;
-            p.fs_work.write(
+                .write_no_barrier(0, &scratch.fs[..work::fs::HEAD_ACTIVE_SIZE])?;
+            p.fs_work.write_no_barrier(
                 work::fs::TAIL_ACTIVE_START,
                 &scratch.fs[work::fs::TAIL_ACTIVE_START..],
             )?;
         }
-        p.ta_seq.write(0, &scratch.tas[..])?;
-        p.fs_seq.write(0, &scratch.fss[..])?;
+        p.ta_seq.write_no_barrier(0, &scratch.tas[..])?;
+        p.fs_seq.write_no_barrier(0, &scratch.fss[..])?;
         if full_work {
             p.scene.write(0, &scratch.scene[..])?;
         } else {
@@ -4073,7 +4508,7 @@ impl Firmware {
                 work::barrier::RENDER_WAIT_UUID,
                 render_bar,
             );
-            p.prev_barrier.write(0, &prev)?;
+            p.prev_barrier.write_no_barrier(0, &prev)?;
             r.ring[0].w64(8 * pf.ta_head as usize, p.prev_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
             pf.ta_prev += 1;
@@ -4087,7 +4522,7 @@ impl Firmware {
                 work::barrier::RENDER_WAIT_UUID,
                 render_bar,
             );
-            p.ta_fs_barrier.write(0, &ta_fs)?;
+            p.ta_fs_barrier.write_no_barrier(0, &ta_fs)?;
             r.ring[0].w64(8 * pf.ta_head as usize, p.ta_fs_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
         }
@@ -4104,7 +4539,7 @@ impl Firmware {
                     work::barrier::RENDER_WAIT_UUID,
                     render_bar,
                 );
-                p.fs_dep.write(0, &dep)?;
+                p.fs_dep.write_no_barrier(0, &dep)?;
                 r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
                 pf.fs_head = (pf.fs_head + 1) % cap;
                 pf.fs_dep += 1;
@@ -4124,7 +4559,7 @@ impl Firmware {
                     work::barrier::RENDER_WAIT_UUID,
                     render_bar,
                 );
-                p.compute_barrier.write(off, &cbar)?;
+                p.compute_barrier.write_no_barrier(off, &cbar)?;
                 r.ring[0].w64(8 * pf.ta_head as usize, p.compute_barrier.va + off as u64)?;
                 pf.ta_head = (pf.ta_head + 1) % cap;
                 if render_bar == BarrierType::Stamp {
@@ -4140,7 +4575,7 @@ impl Firmware {
                     work::barrier::RENDER_WAIT_UUID,
                     render_bar,
                 );
-                p.fs_compute_barrier.write(off, &fcbar)?;
+                p.fs_compute_barrier.write_no_barrier(off, &fcbar)?;
                 r.ring[1].w64(8 * pf.fs_head as usize, p.fs_compute_barrier.va + off as u64)?;
                 pf.fs_head = (pf.fs_head + 1) % cap;
                 if render_bar == BarrierType::Stamp {
@@ -4157,7 +4592,8 @@ impl Firmware {
             refs.uuid,
             BarrierType::Stamp,
         );
-        p.own_barrier.write(0, &own)?;
+        p.own_barrier.write_no_barrier(0, &own)?;
+        p.own_barrier.flush_clean();
         r.ring[0].w64(8 * pf.ta_head as usize, p.ta_work.va)?;
         pf.ta_head = (pf.ta_head + 1) % cap;
         r.ring[1].w64(8 * pf.fs_head as usize, p.own_barrier.va)?;

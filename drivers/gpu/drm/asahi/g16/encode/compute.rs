@@ -228,6 +228,7 @@ pub(crate) fn validate_compute_descriptor(
 /// Validates a retained VM-shared compute UMA manager descriptor at an idle boundary before reuse.
 /// Unlike a per-unit descriptor whose `WORK` header holds the unit's work image VA, a VM-shared
 /// descriptor anchors `WORK` to its own `descriptor_fw` VA (matching render's shared UMA manager).
+#[allow(dead_code)]
 pub(crate) fn validate_shared_compute_descriptor(
     r: &ComputeRefs,
     old: &[u8; compute::DESCRIPTOR_SIZE],

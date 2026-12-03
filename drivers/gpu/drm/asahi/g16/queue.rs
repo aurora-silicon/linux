@@ -305,9 +305,29 @@ impl Queue {
         }
         // Allocate and map private backing before a fence or accepted ordinal exists.
         // No GPU completion lock is held; reclaim can wait for earlier hardware work.
+        let quarantined_compute_mask = self.shared.quarantined_compute_mask.load(Ordering::Acquire);
+        // Only SCS spilling out of the pipe-0-exclusive range needs a ledger snapshot.
+        let unavailable_scs_mask =
+            if quarantined_compute_mask & ((1 << hw::sizes::SCS_COMPUTE_UNITS) - 1) != 0
+                && submission
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, command::Command::Compute(_)) && cmd.scs().needed != 0)
+            {
+                self.shared
+                    .state
+                    .lock()
+                    .as_ref()
+                    .ok_or(EIO)?
+                    .slots
+                    .unavailable_compute_mask()
+            } else {
+                0
+            };
         let hints = super::resources::PrepareHints {
             expand_compute_ext: self.shared.base_compute_quarantined.load(Ordering::Acquire),
-            quarantined_compute_mask: self.shared.quarantined_compute_mask.load(Ordering::Acquire),
+            quarantined_compute_mask,
+            unavailable_scs_mask,
             quarantined_compute_uma_mask: self
                 .shared
                 .quarantined_compute_uma_mask
@@ -349,6 +369,7 @@ impl Queue {
             self.state.clone(),
             self.vm.clone(),
             submission.commands,
+            submission.attachments,
             submission.orders,
             resources,
             fence,

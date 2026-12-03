@@ -144,6 +144,15 @@
 	apple,always-on;
 };
 
+/*
+ * The M4 Air PMGR policy disables ps_dptx_phy; J773g wires lpdptx_phy and
+ * its boot framebuffer to it, so keep the domain enabled for HDMI and
+ * prevent dcpext0 from deferring the display subsystem.
+ */
+&ps_dptx_phy {
+	status = "okay";
+};
+
 &dcpext0_mbox {
 	/delete-property/ power-domains;
 };

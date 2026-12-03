@@ -19,6 +19,9 @@ pub(crate) const LINGER_NS: u64 = 8_000_000;
 /// EWMA busy-sum ceiling (~8x 600 us incremental flight time) below which overlapping
 /// pipelined (`d >= 2`) flights are still host-recording-bound rather than GPU-bound.
 pub(crate) const SHORT_PIPELINE_BUSY_SUM_NS: u64 = 4_800_000;
+/// EWMA busy-sum ceiling (~8x 200 us flight time) below which back-to-back non-overlapping
+/// (`d=1`) bursts remain latency-sensitive CPU round-trips rather than GPU-bound work.
+pub(crate) const SHORT_BURST_BUSY_SUM_NS: u64 = 1_600_000;
 
 /// Lock-free refill-gap detector shared between completion retirement and the feed worker.
 pub(crate) struct Detector {
@@ -111,6 +114,7 @@ impl Detector {
         }
         if idle_sum.saturating_mul(4) >= busy_sum
             || (overlapped && busy_sum <= SHORT_PIPELINE_BUSY_SUM_NS)
+            || busy_sum <= SHORT_BURST_BUSY_SUM_NS
         {
             self.until
                 .store(now_ns.saturating_add(LINGER_NS), Ordering::Release);

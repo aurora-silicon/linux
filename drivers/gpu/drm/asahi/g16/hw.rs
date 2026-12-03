@@ -952,16 +952,20 @@ pub(crate) mod client {
     pub(crate) const COMPACT_WINDOW: Range<u64> = 0x1000000000..0x9000000000;
 
     // Persistent compute units reused across application queues. Units 0 and 1 keep their
-    // original 64 MiB placement below the render allocators; extension units (2..COMPUTE_UNITS)
-    // pack at a 40 MiB stride from 0x7080000000 up to the SCS compute records (0x70b8000000),
-    // clear of [`DYNAMIC`] and [`SCS_POOLS`] and leaving 7.25 MiB guard above each unit's
-    // 32.75 MiB footprint (`0x20c0000`). Every alias is inside Mesa's reserved hole.
-    pub(crate) const EXT_COMPUTE_STRIDE: u64 = 0x02800000;
+    // original 64 MiB placement below the render allocators; extension SharedComputeUma pools
+    // pack at a 33 MiB stride (`EXT_COMPUTE_POOL_STRIDE`) from 0x7080000000 below
+    // `EXT_COMPUTE_REC_BASE` (0x70b4000000), while extension compute unit records (preempt,
+    // aux, context-store) pack at a 1 MiB stride (`EXT_COMPUTE_REC_STRIDE`) from
+    // `EXT_COMPUTE_REC_BASE` up to the SCS compute records (0x70b8000000). Every alias is
+    // inside Mesa's reserved hole.
+    pub(crate) const EXT_COMPUTE_POOL_STRIDE: u64 = 0x02100000;
+    pub(crate) const EXT_COMPUTE_REC_BASE: u64 = 0x70b4000000;
+    pub(crate) const EXT_COMPUTE_REC_STRIDE: u64 = 0x00100000;
     pub(crate) const fn compute_base(k: u64) -> u64 {
         if k < 2 {
             0x7001000000 + k * 0x04000000
         } else {
-            0x7080000000 + (k - 2) * EXT_COMPUTE_STRIDE
+            0x7080000000 + (k - 2) * EXT_COMPUTE_POOL_STRIDE
         }
     }
     pub(crate) const fn compute_pool(k: u64) -> u64 {
@@ -974,30 +978,67 @@ pub(crate) mod client {
         compute_base(k) + 0x2020000
     }
     pub(crate) const fn compute_preempt(k: u64) -> u64 {
-        compute_base(k) + 0x2030000
+        if k < 2 {
+            compute_base(k) + 0x2030000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE
+        }
     }
     pub(crate) const fn compute_aux(k: u64) -> u64 {
-        compute_base(k) + 0x2040000
+        if k < 2 {
+            compute_base(k) + 0x2040000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x10000
+        }
     }
     pub(crate) const fn compute_context(k: u64) -> u64 {
-        compute_base(k) + 0x2080000
+        if k < 2 {
+            compute_base(k) + 0x2080000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x40000
+        }
     }
     pub(crate) const WORK_PAGE: u64 = 0x7000100000;
     pub(crate) const WORK_OFF: u64 = 0;
     pub(crate) const CWORK_STRIDE: u64 = 0x4000;
 
-    // SCS-capable compute units (ray-query scratch), one 64 MiB interval each after the last
-    // compute unit (0x70b7000000) and below the PB heap (0x70c0000000), holding the unit's
-    // list, preempt, auxiliary and context records at the base units' offsets from their
-    // state. Its UMA pool and freelist are in its SCS pool window ([`scs_compute_pool`]).
+    // Each SCS compute ledger index has a 1 MiB interval for its per-VM records, disjoint
+    // from the base units and PB heap. The UMA pool and freelist live in scs_compute_pool().
+    pub(crate) const SCS_COMPUTE_RECORD_STRIDE: u64 = 0x100000;
     pub(crate) const fn scs_compute_records(k: u64) -> u64 {
-        0x70b8000000 + k * 0x04000000
+        0x70b8000000 + k * SCS_COMPUTE_RECORD_STRIDE
     }
-    /// Offsets of a compute unit's records from its state.
+
+    /// Offsets and sizes of a compute unit's records from its state.
     pub(crate) const COMPUTE_LIST_OFF: u64 = compute_list(0) - compute_state(0);
+    pub(crate) const COMPUTE_LIST_SIZE: u64 = 0x4000;
     pub(crate) const COMPUTE_PREEMPT_OFF: u64 = compute_preempt(0) - compute_state(0);
+    pub(crate) const COMPUTE_PREEMPT_SIZE: u64 = 0x4000;
     pub(crate) const COMPUTE_AUX_OFF: u64 = compute_aux(0) - compute_state(0);
+    pub(crate) const COMPUTE_AUX_SIZE: u64 = 0x4000;
     pub(crate) const COMPUTE_CONTEXT_OFF: u64 = compute_context(0) - compute_state(0);
+    pub(crate) const COMPUTE_CONTEXT_SIZE: u64 = 0x40000;
+
+    const _: () = assert!(
+        COMPUTE_LIST_OFF + COMPUTE_LIST_SIZE <= COMPUTE_PREEMPT_OFF
+            && COMPUTE_PREEMPT_OFF + COMPUTE_PREEMPT_SIZE <= COMPUTE_AUX_OFF
+            && COMPUTE_AUX_OFF + COMPUTE_AUX_SIZE <= COMPUTE_CONTEXT_OFF
+            && COMPUTE_CONTEXT_OFF + COMPUTE_CONTEXT_SIZE <= SCS_COMPUTE_RECORD_STRIDE
+    );
+    const _: () = assert!(
+        (scs_compute_records(0)
+            | SCS_COMPUTE_RECORD_STRIDE
+            | COMPUTE_LIST_OFF
+            | COMPUTE_LIST_SIZE
+            | COMPUTE_PREEMPT_OFF
+            | COMPUTE_PREEMPT_SIZE
+            | COMPUTE_AUX_OFF
+            | COMPUTE_AUX_SIZE
+            | COMPUTE_CONTEXT_OFF
+            | COMPUTE_CONTEXT_SIZE)
+            & 0x3fff
+            == 0
+    );
 
     // Render allocator units contain one 32 MiB UMA pool and its persistent lists in a
     // 64 MiB stride. Per-VM local slots 0..4 live in 0x7010000000..0x7020000000; local slots
@@ -1035,7 +1076,8 @@ pub(crate) mod client {
     pub(crate) const DYNAMIC: Range<u64> = 0x7040000000..0x7060000000;
     /// SCS pool windows, after [`DYNAMIC`] and up to the CT window: each holds one
     /// SCS-capable UMA pool and, right after it, its freelist (`rt::window_bytes`). Windows 0
-    /// and 1 are the SCS compute units', 2 and 3 the SCS render allocators'.
+    /// and 1 are the VM's shared SCS compute UMA pool and quarantine-migration window, 2 and 3
+    /// the SCS render allocators'.
     pub(crate) const SCS_POOLS: u64 = 0x7060000000;
     pub(crate) const SCS_POOL_WINDOW: u64 = 0x8000000;
     pub(crate) const SCS_POOL_WINDOWS: u64 = 4;
@@ -1132,9 +1174,9 @@ pub(crate) mod sizes {
     /// `notifier`, `threshold`, `job_list`) and completion event (`work::compute::EVENTS`) so
     /// concurrent compute VMs lease disjoint workqueues instead of mixing ASIDs in one active
     /// `qinfo`. Pipe 0 exclusively owns `0..PIPE1_COMPUTE_START` for base-only and SCS VMs;
-    /// secondary pipes `1..COMPUTE_PIPES` share `PIPE1_COMPUTE_START..COMPUTE_UNITS` (18 units
-    /// for 7 secondary pipes, leaving 11 active units beyond the 7 undisplaced retired leases).
-    pub(crate) const COMPUTE_PIPES: usize = 8;
+    /// secondary pipes `1..COMPUTE_PIPES` share `PIPE1_COMPUTE_START..COMPUTE_UNITS` (58 units
+    /// for 15 secondary pipes, leaving 43 active units beyond the 15 undisplaced retired leases).
+    pub(crate) const COMPUTE_PIPES: usize = 16;
     /// Maximum concurrent compute pipes one VM may occupy at once, preserving the render
     /// ring-entry bound (`MAX_RENDER_RING_ENTRIES = 5`) since cross-VM render/compute drains.
     pub(crate) const MAX_VM_COMPUTE_PIPES: usize = 2;
@@ -1186,7 +1228,7 @@ pub(crate) mod sizes {
     /// queue/recovery capacities: `47` in-flight passes consume at most `47 * 4 = 188` entries of
     /// each 256-entry TA/FS work ring (`QUEUE_CAP = 256`, 255 usable, ring cap `63`), use
     /// per-allocator hardware UMA slots `RENDER_UMA_SLOT + slot` (`33..38`, strictly inside the
-    /// firmware render slot range `33..64`), post at most `FLIGHTS = 32` `SubmitRecord`s (vs
+    /// firmware render slot range `33..64`), post at most `FLIGHTS = 64` `SubmitRecord`s (vs
     /// `AHEAD_RECORDS = 128` / `RING_SLOTS = 256`), and stay far below the firmware recovery
     /// `snapshot_entries = 448` limit.
     pub(crate) const RENDER_SLOTS: usize = 48;
@@ -1215,55 +1257,63 @@ pub(crate) mod sizes {
     pub(crate) const PB_GROW_STEP: u32 = 10;
     /// Published prefixes at most. Warm render commands may pipeline across VMs on disjoint
     /// hardware UMA slots, compute only behind its own VM's work, while cold `InitBM` renders
-    /// and recovery paths drain.
-    pub(crate) const FLIGHTS: usize = 32;
-    /// Retained compute units per VM at most; each unit owns its own hardware UMA slot
-    /// (`COMPUTE_UMA_SLOT + index`, fitting in `1..RENDER_UMA_SLOT = 33`). A unit is reused
-    /// only after a later publication retired (it displaced the unit), so `n` units keep up to
-    /// `n - 1` compute commands in flight (`23 * 2 = 46` entries of the 256-entry compute work
-    /// ring `QUEUE_CAP`, well inside `AHEAD_RECORDS = 128`, `RING_SLOTS = 256`, and recovery
-    /// `snapshot_entries = 448`).
-    pub(crate) const COMPUTE_UNITS: usize = 24;
+    /// and recovery paths drain. Bounded by channel ahead limit (`AHEAD_RECORDS = 128`).
+    pub(crate) const FLIGHTS: usize = 64;
+    /// Retained compute units per VM at most. Non-SCS compute VMs share one UMA descriptor,
+    /// pool, and hardware UMA slot (`1..=32`) across all units, so unit count is bounded by
+    /// the 26B123 compute work ring (`(COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < 256`,
+    /// `63 * 3 = 189 < 256`), the `u64` slot mask (`<= 64`), `SCHEDULER_CREDITS = 64`, and
+    /// recovery `snapshot_entries = 448`. With `COMPUTE_PIPES = 16` holding up to 16
+    /// undisplaced retired owners, 64 units leave 48 reusable units (3 per VM at 16 processes).
+    pub(crate) const COMPUTE_UNITS: usize = 64;
+    /// Disjoint per-VM client VA windows for `SharedComputeUma` pool/freelist/list allocation
+    /// (2 base windows + 24 extension windows below `EXT_COMPUTE_REC_BASE`).
+    pub(crate) const COMPUTE_UMA_WINDOWS: usize = 26;
     /// Device-wide hardware compute UMA manager slots (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`,
-    /// slots `1..=32`). Non-SCS compute VMs share one UMA descriptor, pool, and hardware slot
-    /// across all of their compute units and pipes so firmware skips UMA teardown and rebind
-    /// while any command of the VM remains queued or active.
+    /// slots `1..=32`). Each compute mode (non-SCS and SCS) shares one UMA descriptor, pool,
+    /// and hardware slot per VM across its compute units so firmware skips UMA teardown and
+    /// rebind while any command of the VM remains queued or active.
     pub(crate) const COMPUTE_UMA_SLOTS: usize =
         (super::engine::RENDER_UMA_SLOT - super::engine::COMPUTE_UMA_SLOT) as usize;
     const _: () = assert!(COMPUTE_UMA_SLOTS == 32);
-    const _: () = assert!(COMPUTE_UNITS >= 2);
+    const _: () = assert!(COMPUTE_UNITS >= 2 && COMPUTE_UNITS <= 64);
     const _: () = assert!((COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < QUEUE_CAP as usize);
+    const _: () =
+        assert!(super::client::compute_list(2) + 0x4000 <= super::client::compute_base(3));
     const _: () = assert!(
-        super::client::compute_context(2) + 0x40000 <= super::client::compute_base(3)
+        super::client::compute_base(COMPUTE_UMA_WINDOWS as u64)
+            <= super::client::EXT_COMPUTE_REC_BASE
     );
+    const _: () =
+        assert!(super::client::compute_context(2) + 0x40000 <= super::client::compute_preempt(3));
     const _: () = assert!(
-        super::client::compute_base(COMPUTE_UNITS as u64) <= super::client::PB_HEAP
+        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + 0x40000
+            <= super::client::scs_compute_records(0)
     );
-    const _: () = assert!(
-        super::engine::COMPUTE_UMA_SLOT + (COMPUTE_UNITS as u32)
-            <= super::engine::RENDER_UMA_SLOT
-    );
-    /// SCS-capable compute units per VM, bound dynamically to healthy compute ledger indices
-    /// (and UMA slots) preferring pipe-0-exclusive indices `0..PIPE1_COMPUTE_START`.
-    pub(crate) const SCS_COMPUTE_UNITS: usize = 2;
+    /// Per-VM SCS compute UMA pool VA windows. Quarantine migration can reuse a window once
+    /// its old generation has released the mappings.
+    pub(crate) const SCS_COMPUTE_UMA_WINDOWS: usize = 2;
+    /// SCS-capable compute units per VM, sharing one per-VM SCS
+    /// [`super::resources::SharedComputeUma`] pool and bound dynamically to healthy compute
+    /// ledger indices preferring pipe-0-exclusive indices `0..PIPE1_COMPUTE_START`. Six units
+    /// keep up to five SCS compute commands in flight on pipe 0 across displacement without
+    /// CPU-drain bubbles.
+    pub(crate) const SCS_COMPUTE_UNITS: usize = 6;
     /// First hardware compute ledger index usable by secondary compute pipes (`pipe >= 1`).
     /// Keeping `0..PIPE1_COMPUTE_START` exclusive to pipe 0 guarantees that pipe 1 never holds
-    /// an undisplaced lease on those units, so 2-unit base-only and SCS compute VMs always have
-    /// at least one claimable unit across up to `PIPE1_COMPUTE_START - 2` permanent quarantines.
+    /// an undisplaced lease on those units, so 2-unit base-only and SCS compute VMs keep
+    /// pipe-0-exclusive capacity.
     pub(crate) const PIPE1_COMPUTE_START: usize = 6;
     const _: () = assert!(
         PIPE1_COMPUTE_START >= SCS_COMPUTE_UNITS && PIPE1_COMPUTE_START + 2 <= COMPUTE_UNITS
     );
+    const _: () = assert!(SCS_COMPUTE_UMA_WINDOWS <= SCS_COMPUTE_UNITS);
     /// Bytes of a base UMA pool (its seeds of 4 KiB).
     pub(crate) const POOL_BYTES: u64 = 0x2000000;
     const _: () = assert!(
-        super::client::compute_base(COMPUTE_UNITS as u64) <= super::client::scs_compute_records(0)
-            && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
-                + super::client::COMPUTE_CONTEXT_OFF
-                + 0x40000
-                <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
-            && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
-                <= super::client::PB_HEAP
+        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + 0x40000
+            <= super::client::scs_compute_records(0)
+            && super::client::scs_compute_records(COMPUTE_UNITS as u64) <= super::client::PB_HEAP
             && super::client::WORK_PAGE
                 + (COMPUTE_UNITS + SCS_COMPUTE_UNITS) as u64 * super::client::CWORK_STRIDE
                 <= super::client::compute_base(0)
@@ -1278,11 +1328,11 @@ pub(crate) mod sizes {
                 + 0x4000
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
-    // One window per SCS compute unit and render allocator, between the dynamic range and the
-    // CT window.
+    // Two SCS compute UMA pool windows (initial + migration) and one window per SCS render
+    // allocator, between the dynamic range and the CT window.
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
-            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64)
+            && super::client::scs_compute_pool(SCS_COMPUTE_UMA_WINDOWS as u64)
                 == super::client::scs_render_pool(0)
             && super::client::scs_render_pool(BASE_PB_SLOTS as u64)
                 == super::client::SCS_POOLS
@@ -1293,10 +1343,21 @@ pub(crate) mod sizes {
     /// Maximum jobs folded into one barrier-free compute horizon prefix.
     pub(crate) const HORIZON_JOBS: u32 = COMPUTE_UNITS as u32;
     /// Maximum commands accumulated in a busy-state horizon micro-coalescing batch before
-    /// immediate publication, and maximum hold window (18 us) while a queue already has >= 2
-    /// active commands in flight.
-    pub(crate) const COALESCE_MAX_CMDS: usize = 6;
-    pub(crate) const COALESCE_WINDOW_US: u32 = 18;
+    /// immediate publication, and sliding inter-submit idle / total cap windows while a queue
+    /// already has >= 2 active commands in flight. Compute keeps achievable half-depth tiers
+    /// (`4/8/16`); render tiers on total (`queue_active + pending_cmds`) up to `22` so two
+    /// full batches (`44 <= render_flights() = 47`) stay in flight without fragmenting into
+    /// tiny tail flushes or hitting slot holds at `d=64`.
+    pub(crate) const COALESCE_MAX_CMDS: usize = 16;
+    pub(crate) const COMPUTE_COALESCE_BASE_CMDS: usize = 4;
+    pub(crate) const COMPUTE_COALESCE_MID_CMDS: usize = 8;
+    pub(crate) const COMPUTE_COALESCE_BASE_WINDOW_US: u32 = 64;
+    pub(crate) const COMPUTE_COALESCE_MID_WINDOW_US: u32 = 128;
+    pub(crate) const COMPUTE_COALESCE_WINDOW_US: u32 = 220;
+    pub(crate) const COALESCE_WINDOW_US: u32 = 24;
+    pub(crate) const RENDER_COALESCE_IDLE_US: u32 = 20;
+    pub(crate) const RENDER_COALESCE_MAX_CMDS: usize = 22;
+    pub(crate) const RENDER_COALESCE_WINDOW_US: u32 = 420;
     pub(crate) const COALESCE_WINDOW_NS: u64 = (COALESCE_WINDOW_US as u64) * 1000;
     /// Per-queue retired CDM execution EWMA threshold (microseconds) at or above which
     /// barrier-free compute fans out across both CDM pipes instead of staying 1-pipe affine.

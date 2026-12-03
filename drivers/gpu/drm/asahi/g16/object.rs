@@ -182,6 +182,26 @@ impl FwObject {
         }
     }
 
+    /// Completes prior [`Self::write_no_barrier`] PoC cleans with one barrier.
+    pub(crate) fn flush_clean(&self) {
+        if self.clean {
+            crate::pgtable::poc_barrier();
+        }
+    }
+
+    /// Copies bytes and queues PoC cache cleaning without issuing the trailing barrier;
+    /// caller must invoke [`Self::flush_clean`] before publishing the command.
+    pub(crate) fn write_no_barrier(&self, offset: usize, bytes: &[u8]) -> Result {
+        let p = self.ptr(offset, bytes.len())?;
+        // SAFETY: `p` is valid for `bytes.len()` bytes of the object's mapping, which no Rust
+        // reference aliases.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+        if self.clean {
+            crate::pgtable::clean_poc(p, bytes.len());
+        }
+        Ok(())
+    }
+
     /// Invalidates CPU cache lines covering `len` bytes at `offset` when this object uses a
     /// cacheable host mapping (`Class::FwCoherent`), ensuring subsequent CPU reads observe
     /// firmware- or GPU-written words (e.g. 26B123 compute `work_ticks`) after publication.
@@ -279,6 +299,17 @@ impl FwObject {
         }
         rmb();
         Ok(())
+    }
+
+    /// Naturally aligned 64-bit load when the caller has already executed a read barrier
+    /// (`rmb()`). Falls back to [`Self::r64`] if unaligned.
+    pub(crate) fn r64_no_barrier(&self, offset: usize) -> Result<u64> {
+        let p = self.ptr(offset, 8)?;
+        if p as usize % 8 == 0 {
+            // SAFETY: ptr() bounds this naturally aligned 64-bit volatile receipt.
+            return Ok(u64::from_le(unsafe { (p as *const u64).read_volatile() }));
+        }
+        self.r64(offset)
     }
 
     /// A stable 64-bit receipt, including unaligned packed firmware descriptors. Two equal
@@ -396,6 +427,7 @@ pub(crate) struct Factory {
     firmware: core::ops::Range<u64>,
     render_cmds: Arc<super::resources::RenderCmds>,
     compute_cmds: Arc<super::resources::ComputeCmds>,
+    compute_uma_pool: Arc<super::resources::ComputeUmaPool>,
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
 }
@@ -495,6 +527,10 @@ impl Factory {
         self.compute_cmds.get(self, k)
     }
 
+    pub(crate) fn compute_uma_pool(&self) -> &Arc<super::resources::ComputeUmaPool> {
+        &self.compute_uma_pool
+    }
+
     pub(crate) fn render_uma_pool(&self) -> &Arc<super::resources::RenderUmaPool> {
         &self.render_uma_pool
     }
@@ -563,6 +599,7 @@ impl Objects {
         &mut self,
         render_cmds: Arc<super::resources::RenderCmds>,
         compute_cmds: Arc<super::resources::ComputeCmds>,
+        compute_uma_pool: Arc<super::resources::ComputeUmaPool>,
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
     ) -> Factory {
@@ -574,6 +611,7 @@ impl Objects {
             firmware: self.fw_next..hw::va::FW_ALLOC.end,
             render_cmds,
             compute_cmds,
+            compute_uma_pool,
             render_uma_pool,
             pb_record_pool,
         }

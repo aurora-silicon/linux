@@ -156,14 +156,253 @@ impl ComputeCmds {
 /// With PB epoch reuse most renders never expose a fresh epoch; keeping a
 /// shared per-VM standby pool instead of attaching one epoch per queued job
 /// avoids allocating and mapping fresh epochs whenever submission depth rises.
-const SPARE_EPOCHS: usize = 32;
+/// Sized to 64 (1/4 of `budget::LIMIT`) so deep d=64 render pipelines retain
+/// their standby epochs in steady state without per-submit eviction and
+/// client-VA remap churn while shallow VMs still allocate only their actual
+/// depth and `Cache::close()` drains all surplus epochs immediately.
+const SPARE_EPOCHS: usize = 64;
+const _: () = assert!(SPARE_EPOCHS <= super::budget::LIMIT as usize);
 
-/// Per-VM shared compute UMA manager descriptor, submission counter, and 32 MiB backing pool.
+/// Firmware-cached descriptor and uncached submission counter of one shared compute UMA slot
+/// ([`SharedComputeUma`]), kept for the device lifetime because ASC-cached mappings have no
+/// qualified teardown.
+pub(crate) struct ComputeUmaRecordSet {
+    pub(crate) descriptor: Arc<FwObject>,
+    /// Uncached submission counter written by the host at every compute publication.
+    pub(crate) counter: Arc<FwObject>,
+}
+
+struct ComputeUmaEntry {
+    set: ComputeUmaRecordSet,
+    in_use: AtomicBool,
+}
+
+/// Partially constructed or unsynced compute UMA record set retained inside [`ComputeUmaPool`]
+/// so neither mid-set allocation failure nor `finish_private()` failure can strand mapped
+/// `FwCoherent` records.
+struct PendingComputeUma {
+    objects: core::mem::ManuallyDrop<Objects>,
+    counter: Option<Arc<FwObject>>,
+    descriptor: Option<Arc<FwObject>>,
+    finished: bool,
+}
+
+struct ComputeUmaPoolInner {
+    entries: KVec<Arc<ComputeUmaEntry>>,
+    pending: Option<PendingComputeUma>,
+}
+
+/// Device-lifetime pool of ASC-cached compute UMA descriptor/counter record sets.
 ///
-/// All non-SCS compute units (`0..COMPUTE_UNITS`) of a VM reference this single descriptor and
-/// hardware UMA slot (`COMPUTE_UMA_SLOT + uma_slot_idx`), matching macOS 26B123 so firmware keeps
-/// the hardware UMA slot bound across consecutive and multi-pipe compute dispatches while
-/// `*counter > COMPLETED` instead of tearing down and rebinding UMA on every dispatch.
+/// A set returns to the pool only when every flight published on it retired normally (firmware
+/// cleans the descriptor on idle strictly before storing the flight's uncached service stamp),
+/// it was never quarantined, and the last holder (the VM's [`SharedComputeUma`] and
+/// [`super::slots::Slots`]'s hardware-slot retention lease) drops. A set that carried an aborted
+/// or quarantined flight stays out of the pool forever.
+#[pin_data]
+pub(crate) struct ComputeUmaPool {
+    #[pin]
+    inner: Mutex<ComputeUmaPoolInner>,
+}
+
+impl ComputeUmaPool {
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                inner <- new_mutex!(
+                    ComputeUmaPoolInner {
+                        entries: KVec::new(),
+                        pending: None,
+                    },
+                    "g16::ComputeUmaPool"
+                ),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take(&self, factory: &Factory) -> Result<(Arc<ComputeUmaLease>, bool)> {
+        self.take_with_window(factory, None)
+    }
+
+    fn take_with_window(
+        &self,
+        factory: &Factory,
+        window: Option<ScsComputeWindow>,
+    ) -> Result<(Arc<ComputeUmaLease>, bool)> {
+        let window = window.map(crate::cleanup::Deferred::new).transpose()?;
+        // Pre-allocate the lease wrapper before claiming any idle entry so reuse is
+        // infallible after taking ownership and can never double-release on OOM.
+        let lease_slot = UniqueArc::<ComputeUmaLease>::new_uninit(GFP_KERNEL)?;
+        let mut inner = self.inner.lock();
+        if let Some(entry) = inner
+            .entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .in_use
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .cloned()
+        {
+            drop(inner);
+            let lease = Arc::from(lease_slot.write(ComputeUmaLease {
+                entry,
+                published_flights: AtomicU64::new(0),
+                retired_flights: AtomicU64::new(0),
+                quarantined: AtomicBool::new(false),
+                _window: window,
+            }));
+            return Ok((lease, true));
+        }
+        // Reserve tracking storage and pre-allocate the entry wrapper before creating or
+        // publishing any permanent ASC-cached mapping so insertion is infallible afterwards.
+        inner.entries.reserve(1, GFP_KERNEL)?;
+        let entry_slot = UniqueArc::<ComputeUmaEntry>::new_uninit(GFP_KERNEL)?;
+        let pending = inner.pending.get_or_insert_with(|| PendingComputeUma {
+            objects: core::mem::ManuallyDrop::new(factory.persistent_objects()),
+            counter: None,
+            descriptor: None,
+            finished: false,
+        });
+        if pending.counter.is_none() {
+            pending.counter = Some(super::graph::alloc(
+                &mut pending.objects,
+                0x80,
+                super::object::Class::Fw,
+                None,
+                0,
+                false,
+            )?);
+        }
+        if pending.descriptor.is_none() {
+            pending.descriptor = Some(super::graph::alloc(
+                &mut pending.objects,
+                super::fw::work::compute::DESCRIPTOR_SIZE,
+                super::object::Class::FwCoherent,
+                None,
+                0,
+                false,
+            )?);
+        }
+        if !pending.finished {
+            pending.objects.finish_private()?;
+            pending.finished = true;
+        }
+        let Some(pending) = inner.pending.take() else {
+            return Err(EINVAL);
+        };
+        let (Some(counter), Some(descriptor)) = (pending.counter, pending.descriptor) else {
+            return Err(EINVAL);
+        };
+        let _ = pending.objects;
+        let entry = Arc::from(entry_slot.write(ComputeUmaEntry {
+            set: ComputeUmaRecordSet {
+                descriptor,
+                counter,
+            },
+            in_use: AtomicBool::new(true),
+        }));
+        let _ = inner.entries.push_within_capacity(entry.clone());
+        let lease = Arc::from(lease_slot.write(ComputeUmaLease {
+            entry,
+            published_flights: AtomicU64::new(0),
+            retired_flights: AtomicU64::new(0),
+            quarantined: AtomicBool::new(false),
+            _window: window,
+        }));
+        Ok((lease, false))
+    }
+}
+
+/// Lease on one [`ComputeUmaPool`] record set, shared by [`SharedComputeUma`] and
+/// [`super::slots::Slots`] until firmware's hardware UMA slot is overwritten by another owner.
+pub(crate) struct ComputeUmaLease {
+    entry: Arc<ComputeUmaEntry>,
+    published_flights: AtomicU64,
+    retired_flights: AtomicU64,
+    quarantined: AtomicBool,
+    // Released off-lock only after the table lease and all client arenas have dropped.
+    _window: Option<crate::cleanup::Deferred<ScsComputeWindow>>,
+}
+
+impl ComputeUmaLease {
+    /// Records a published compute flight using this descriptor.
+    pub(crate) fn publish(&self) {
+        self.published_flights.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Records a normal full retirement of a compute flight using this descriptor.
+    pub(crate) fn retire(&self) {
+        self.retired_flights.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Permanently prevents this record set from returning to [`ComputeUmaPool`].
+    pub(crate) fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
+    }
+
+    /// Whether every flight published on this descriptor retired normally and it was never
+    /// quarantined.
+    pub(crate) fn settled(&self) -> bool {
+        !self.quarantined.load(Ordering::Acquire)
+            && self.published_flights.load(Ordering::Acquire)
+                == self.retired_flights.load(Ordering::Acquire)
+    }
+}
+
+impl core::ops::Deref for ComputeUmaLease {
+    type Target = ComputeUmaRecordSet;
+    fn deref(&self) -> &Self::Target {
+        &self.entry.set
+    }
+}
+
+impl Drop for ComputeUmaLease {
+    fn drop(&mut self) {
+        if self.settled() {
+            self.entry.in_use.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Holds one SCS pool VA window through table displacement and deferred unmapping.
+pub(crate) struct ScsComputeWindow {
+    used: Arc<AtomicU32>,
+    index: usize,
+}
+
+impl ScsComputeWindow {
+    fn acquire(used: &Arc<AtomicU32>) -> Result<Self> {
+        // Cache::ready serializes acquisition; deferred destruction can only clear bits.
+        let occupied = used.load(Ordering::Acquire);
+        let index = occupied.trailing_ones() as usize;
+        if index >= super::hw::sizes::SCS_COMPUTE_UMA_WINDOWS {
+            return Err(EAGAIN);
+        }
+        used.fetch_or(1 << index, Ordering::AcqRel);
+        Ok(Self {
+            used: used.clone(),
+            index,
+        })
+    }
+}
+
+impl Drop for ScsComputeWindow {
+    fn drop(&mut self) {
+        self.used.fetch_and(!(1 << self.index), Ordering::Release);
+    }
+}
+
+/// Per-VM shared compute UMA manager descriptor, submission counter, and backing pool.
+///
+/// Compute units of a VM in one compute mode (non-SCS `0..COMPUTE_UNITS` or SCS
+/// `0..SCS_COMPUTE_UNITS`) reference a single descriptor and hardware UMA slot
+/// (`COMPUTE_UMA_SLOT + uma_slot_idx`), matching macOS 26B123 so firmware keeps the hardware UMA
+/// slot bound across consecutive compute dispatches while `*counter > COMPLETED` instead of
+/// tearing down and rebinding UMA on every dispatch.
 pub(crate) struct SharedComputeUma(crate::cleanup::Deferred<SharedComputeUmaInner>);
 impl core::ops::Deref for SharedComputeUma {
     type Target = SharedComputeUmaInner;
@@ -177,13 +416,14 @@ pub(crate) struct SharedComputeUmaInner {
     pub(crate) pool: Arc<FwObject>,
     pub(crate) pool_state: Arc<FwObject>,
     pub(crate) page_list: Arc<FwObject>,
-    pub(crate) uma_lease: Arc<super::object::FwLease>,
     pub(crate) uma_slot: u32,
     pub(crate) uma_slot_idx: usize,
     pub(crate) seeds: u32,
     pub(crate) submitted: AtomicU64,
     pub(crate) retired: AtomicU64,
+    aborted: AtomicU64,
     _objects: Objects,
+    pub(crate) uma_lease: Arc<ComputeUmaLease>,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
 }
@@ -197,23 +437,74 @@ impl SharedComputeUma {
         uma_slot_idx: usize,
         pool_va_idx: usize,
     ) -> Result<Arc<Self>> {
+        Self::new_with_placement(
+            factory,
+            bind,
+            vm,
+            live,
+            uma_slot_idx,
+            pool_va_idx,
+            Placement::Base,
+            None,
+        )
+    }
+
+    fn new_scs(
+        factory: &Factory,
+        bind: &mmu::VmBind,
+        vm: &mmu::Vm,
+        live: &Arc<super::vm::LiveToken>,
+        uma_slot_idx: usize,
+        window: ScsComputeWindow,
+        seeds: u32,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_placement(
+            factory,
+            bind,
+            vm,
+            live,
+            uma_slot_idx,
+            window.index,
+            Placement::Scs { seeds },
+            Some(window),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Constructs one VM-shared compute UMA pool at Base or SCS placement."
+    )]
+    fn new_with_placement(
+        factory: &Factory,
+        bind: &mmu::VmBind,
+        vm: &mmu::Vm,
+        live: &Arc<super::vm::LiveToken>,
+        uma_slot_idx: usize,
+        pool_va_idx: usize,
+        placement: Placement,
+        scs_window: Option<ScsComputeWindow>,
+    ) -> Result<Arc<Self>> {
+        placement.check()?;
         if uma_slot_idx >= super::hw::sizes::COMPUTE_UMA_SLOTS
-            || pool_va_idx >= super::hw::sizes::COMPUTE_UNITS
+            || pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS
         {
             return Err(EIO);
         }
-        let placement = Placement::Base;
+        let outer = UniqueArc::<Self>::new_uninit(GFP_KERNEL)?;
         let sh = super::object::Class::Shared;
         let va_idx = pool_va_idx as u64;
         let state = placement.state(va_idx);
         let seeds = placement.seeds();
         let uma_slot = super::hw::engine::COMPUTE_UMA_SLOT + uma_slot_idx as u32;
-        let mut fw = factory.fw_objects();
-        let uma_page =
-            super::graph::alloc(&mut fw, 0x200, super::object::Class::Fw, None, 0, false)?;
-        let descriptor = FwObject::view(&uma_page, 0, super::fw::work::compute::DESCRIPTOR_SIZE)?;
-        let counter = FwObject::view(&uma_page, 0x100, 0x80)?;
-        let uma_lease = super::object::FwLease::new(fw)?;
+        let (uma_lease, used) = factory
+            .compute_uma_pool()
+            .take_with_window(factory, scs_window)?;
+        let descriptor = uma_lease.descriptor.clone();
+        let counter = uma_lease.counter.clone();
+        if used {
+            counter.fill(0, 0, counter.size)?;
+            descriptor.fill(0, 0, super::fw::work::compute::DESCRIPTOR_SIZE)?;
+        }
         let mut objects = factory.objects(vm);
         let pool = objects.alloc(super::object::Request {
             size: placement.pool_bytes(),
@@ -234,7 +525,7 @@ impl SharedComputeUma {
         )?;
         let page_list = super::graph::alloc(
             &mut objects,
-            0x4000,
+            super::hw::client::COMPUTE_LIST_SIZE as usize,
             sh,
             super::graph::Client::nc(state + super::hw::client::COMPUTE_LIST_OFF),
             0,
@@ -254,8 +545,8 @@ impl SharedComputeUma {
                 super::rt::freelist_records(seeds),
             ),
         )?;
-        Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(SharedComputeUmaInner {
+        Ok(Arc::from(outer.write(Self(crate::cleanup::Deferred::new(
+            SharedComputeUmaInner {
                 descriptor,
                 counter,
                 pool,
@@ -267,12 +558,12 @@ impl SharedComputeUma {
                 seeds,
                 submitted: AtomicU64::new(0),
                 retired: AtomicU64::new(0),
+                aborted: AtomicU64::new(0),
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
-            })?),
-            GFP_KERNEL,
-        )?)
+            },
+        )?))))
     }
 }
 
@@ -816,9 +1107,7 @@ impl PbRecordLease {
             return;
         }
         if self.entry.bound_blocks.load(Ordering::Acquire) == 0 {
-            self.entry
-                .bound_heap_gva
-                .store(heap_gva, Ordering::Relaxed);
+            self.entry.bound_heap_gva.store(heap_gva, Ordering::Relaxed);
             self.entry
                 .bound_layout_id_a
                 .store(layout_id_a, Ordering::Relaxed);
@@ -899,6 +1188,7 @@ const BURST_COMMANDS: usize = 3;
 
 impl ComputeArena {
     /// Freelist entries of the unit's UMA pool.
+    #[allow(dead_code)]
     pub(crate) fn seeds(&self) -> u32 {
         self.unit
             .private_uma
@@ -923,9 +1213,10 @@ impl ComputeArena {
         shared_uma: bool,
     ) -> Result<Arc<Self>> {
         let cmds = factory.compute_cmds(hw_slot)?;
+        let arena = UniqueArc::<Self>::new_uninit(GFP_KERNEL)?;
         let mut objects = factory.objects(vm);
         let unit = if shared_uma {
-            ComputeSlot::new_shared_in(&mut objects, local as u64, &cmds)?
+            ComputeSlot::new_shared_placed(&mut objects, local as u64, placement, &cmds)?
         } else {
             ComputeSlot::new_in(
                 &mut objects,
@@ -937,15 +1228,14 @@ impl ComputeArena {
             )?
         };
         objects.finish_private()?;
-        Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(ComputeInner {
+        Ok(Arc::from(arena.write(Self(crate::cleanup::Deferred::new(
+            ComputeInner {
                 unit,
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
-            })?),
-            GFP_KERNEL,
-        )?)
+            },
+        )?))))
     }
 }
 
@@ -956,9 +1246,8 @@ impl ComputeArena {
 /// CDM pipe retains one undisplaced last-retired unit until displacement.
 pub(crate) struct ComputeUnitSet {
     units: KVec<Arc<ComputeArena>>,
-    /// Device-wide compute ledger indices bound to local SCS units `0..SCS_COMPUTE_UNITS`, or
-    /// `None` for contiguous base/extension sets whose local index equals the ledger index.
-    hw_slots: Option<[usize; super::hw::sizes::SCS_COMPUTE_UNITS]>,
+    /// SCS arenas are stored in ascending order of their backed ledger indices.
+    binding: Option<ScsBinding>,
 }
 impl ComputeUnitSet {
     /// Units `range` in shared-UMA mode (`shared_uma == true`) or owning per-unit UMA pools.
@@ -981,49 +1270,61 @@ impl ComputeUnitSet {
         Ok(Arc::new(
             Self {
                 units,
-                hw_slots: None,
+                binding: None,
             },
             GFP_KERNEL,
         )?)
     }
-    /// SCS-capable compute units mapped at local VA indices `0..SCS_COMPUTE_UNITS` and bound to
-    /// device-wide healthy compute ledger indices `hw_slots`.
+    /// SCS arenas use their ledger index for VA placement. A replacement gets its own
+    /// addresses, while older snapshots and their live units retain their original arenas.
     fn new_scs(
         factory: &Factory,
         bind: &mmu::VmBind,
         vm: &mmu::Vm,
         live: &Arc<super::vm::LiveToken>,
-        hw_slots: [usize; super::hw::sizes::SCS_COMPUTE_UNITS],
+        binding: ScsBinding,
         seeds: u32,
+        arenas: &mut [Option<Arc<ComputeArena>>; super::hw::sizes::COMPUTE_UNITS],
     ) -> Result<Arc<Self>> {
-        let mut units = KVec::with_capacity(super::hw::sizes::SCS_COMPUTE_UNITS, GFP_KERNEL)?;
-        for (local, &hw_slot) in hw_slots.iter().enumerate() {
-            units.push(
-                ComputeArena::new(
+        let mut units = KVec::with_capacity(binding.backed.count_ones() as usize, GFP_KERNEL)?;
+        for (slot, arena) in arenas.iter_mut().enumerate() {
+            if binding.backed & (1 << slot) == 0 {
+                continue;
+            }
+            // A retry can reuse completed arenas while deferred destruction is pending.
+            if arena.is_none() {
+                *arena = Some(ComputeArena::new(
                     factory,
                     bind,
                     vm,
                     live,
-                    local,
-                    hw_slot,
+                    slot,
+                    slot,
                     Placement::Scs { seeds },
-                    false,
-                )?,
-                GFP_KERNEL,
-            )?;
+                    true,
+                )?);
+            }
+            units.push(arena.as_ref().ok_or(EINVAL)?.clone(), GFP_KERNEL)?;
         }
         Ok(Arc::new(
             Self {
                 units,
-                hw_slots: Some(hw_slots),
+                binding: Some(binding),
             },
             GFP_KERNEL,
         )?)
     }
+
+    fn scs_arena(&self, slot: usize) -> Option<Arc<ComputeArena>> {
+        let local = self.binding?.index(slot)?;
+        self.arena(local)
+    }
+
     fn len(&self) -> usize {
         self.units.len()
     }
     /// Freelist entries of the set's UMA pools (all its units share a placement).
+    #[allow(dead_code)]
     pub(crate) fn seeds(&self) -> u32 {
         self.units.first().map_or(0, |arena| arena.seeds())
     }
@@ -1080,17 +1381,19 @@ const _: () = assert!(
 /// `BASE_RENDER_SLOTS` holds only one active render once displacement occupies a slot.
 const RENDER_BURST_COMMANDS: usize = BASE_RENDER_SLOTS;
 
-/// Device-wide hints read locklessly in `SUBMIT` to size per-VM extension backing.
+/// Device-wide placement hints for per-VM backing at submit time.
 #[derive(Copy, Clone)]
 pub(crate) struct PrepareHints<'a> {
     /// A base compute unit (`0..BASE_COMPUTE_UNITS`) is quarantined: allocate extension units.
     pub(crate) expand_compute_ext: bool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: u32,
+    pub(crate) quarantined_compute_mask: u64,
+    /// Currently unavailable ledger indices when SCS must spill beyond the base units.
+    pub(crate) unavailable_scs_mask: u64,
     /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) quarantined_compute_uma_mask: u32,
     /// Round-robin cursor assigning a VM's shared compute UMA slot in `0..COMPUTE_UMA_SLOTS`.
-    pub(crate) next_compute_uma_slot: &'a AtomicU32,
+    pub(crate) next_compute_uma_slot: &'a Mutex<u32>,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: &'a Arc<[AtomicU32; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
     /// A base render pass slot (`0..BASE_RENDER_SLOTS`) is quarantined: allocate extension slots.
@@ -1105,13 +1408,29 @@ pub(crate) struct PrepareHints<'a> {
 
 /// Live-VM occupancy lease on one hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
 ///
-/// Held only by an open VM's [`Ready`] cache and released immediately on [`Cache::close`],
-/// [`Ready::drop`], or quarantine migration so closed or migrated VMs never pin slot occupancy.
+/// Reserved before mapping and transferred to the VM's [`Ready`] cache on success.
+/// Failure, close, and migration release the occupancy count.
 struct ComputeUmaOccupancy {
     users: Arc<[AtomicU32; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
     slot_idx: usize,
 }
 impl ComputeUmaOccupancy {
+    fn commit(self, cursor: &Mutex<u32>) -> Self {
+        let mut start = cursor.lock();
+        *start = start.wrapping_add(1);
+        self
+    }
+
+    fn reserve(
+        cursor: &Mutex<u32>,
+        mask: u32,
+        users: &Arc<[AtomicU32; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
+    ) -> Result<Self> {
+        let start = cursor.lock();
+        let slot = pick_compute_uma_slot(*start as usize, mask, users)?;
+        Ok(Self::acquire(users, slot))
+    }
+
     fn acquire(
         users: &Arc<[AtomicU32; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
         slot_idx: usize,
@@ -1158,38 +1477,55 @@ fn pick_compute_uma_slot(
     best.map(|(slot, _)| slot).ok_or(EIO)
 }
 
-/// Selects `SCS_COMPUTE_UNITS` distinct hardware compute ledger indices for a VM's SCS compute
-/// set, skipping permanently quarantined units in `quarantined_mask`. Scans from `0` up so
-/// pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back to
-/// `PIPE1_COMPUTE_START..max_units`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScsBinding {
+    preferred: u64,
+    backed: u64,
+}
+
+impl ScsBinding {
+    fn select(healthy: u64, unavailable: u64) -> u64 {
+        let mut mask = 0u64;
+        for mut tier in [healthy & !unavailable, healthy & unavailable] {
+            while tier != 0 && mask.count_ones() < super::hw::sizes::SCS_COMPUTE_UNITS as u32 {
+                let bit = 1 << tier.trailing_zeros();
+                mask |= bit;
+                tier &= !bit;
+            }
+        }
+        mask
+    }
+
+    fn index(self, slot: usize) -> Option<usize> {
+        let bit = 1u64.checked_shl(slot.try_into().ok()?)?;
+        (self.backed & bit != 0).then_some((self.backed & (bit - 1)).count_ones() as usize)
+    }
+}
+
+/// Prefer claimable pipe-0 indices, then other healthy indices. If secondary
+/// retirements could pin the entire selection while an input fence is pending,
+/// back one more index than there are pipes. At idle each pipe can pin only one.
 fn pick_scs_compute_slots(
-    quarantined_mask: u32,
+    quarantined_mask: u64,
+    unavailable_mask: u64,
     max_units: usize,
-) -> [usize; super::hw::sizes::SCS_COMPUTE_UNITS] {
-    let limit = max_units
-        .min(super::hw::sizes::COMPUTE_UNITS)
-        .max(super::hw::sizes::SCS_COMPUTE_UNITS);
-    let mut out = [0usize; super::hw::sizes::SCS_COMPUTE_UNITS];
-    let mut found = 0usize;
-    for k in 0..limit {
-        if (quarantined_mask & (1u32 << k)) == 0 {
-            out[found] = k;
-            found += 1;
-            if found == out.len() {
-                return out;
+) -> ScsBinding {
+    use super::hw::sizes;
+    const { assert!(sizes::COMPUTE_UNITS <= u64::BITS as usize) };
+    let limit = max_units.clamp(sizes::SCS_COMPUTE_UNITS, sizes::COMPUTE_UNITS);
+    let healthy = (u64::MAX >> (u64::BITS as usize - limit)) & !quarantined_mask;
+    let preferred = ScsBinding::select(healthy, unavailable_mask);
+    let exclusive = (1u64 << sizes::PIPE1_COMPUTE_START) - 1;
+    let mut backed = preferred;
+    if (preferred & exclusive).count_ones() < 2 {
+        for k in (0..limit).filter(|k| healthy & (1 << k) != 0) {
+            if backed.count_ones() as usize > sizes::COMPUTE_PIPES {
+                break;
             }
+            backed |= 1 << k;
         }
     }
-    for k in 0..limit {
-        if !out[..found].contains(&k) {
-            out[found] = k;
-            found += 1;
-            if found == out.len() {
-                return out;
-            }
-        }
-    }
-    out
+    ScsBinding { preferred, backed }
 }
 
 /// Selects `[home, alt]` distinct physical PB/UMA allocator slots for a new `RenderArena`,
@@ -1236,14 +1572,17 @@ fn pick_base_pb_slots(start: usize, quarantined_mask: u32) -> [usize; BASE_PB_SL
 /// Updates the consecutive-compute burst counter and reports whether this submission
 /// qualifies to allocate extension compute units (`compute_ext`).
 ///
-/// If a base compute unit (`0..BASE_COMPUTE_UNITS`) has been permanently quarantined, fresh
-/// single-command VMs must expand immediately so they can claim a healthy extension unit and
-/// displace the remaining retired base unit rather than hitting `compute_exhausted_within(2)`.
+/// If a base compute unit (`0..BASE_COMPUTE_UNITS`) has been permanently quarantined, a VM
+/// overlaps an in-flight compute submission (`active_computes != 0`), submits multiple compute
+/// commands in one submission (`computes >= BASE_COMPUTE_UNITS`), or sustains a sub-2 ms burst,
+/// expand immediately so the VM never deadlocks on the 2-unit displacement ceiling (1 retired
+/// pinned + 1 published = max 1 in flight).
 fn should_expand_compute_ext(
     last_compute_ns: &mut u64,
     burst: &mut u32,
     now: u64,
     computes: usize,
+    active_computes: u32,
     base_quarantined: bool,
 ) -> bool {
     *burst = if *last_compute_ns != 0 && now.wrapping_sub(*last_compute_ns) < BURST_GAP_NS {
@@ -1252,7 +1591,11 @@ fn should_expand_compute_ext(
         0
     };
     *last_compute_ns = now;
-    base_quarantined || *burst >= BURST_SUBMITS || computes >= BURST_COMMANDS
+    base_quarantined
+        || active_computes != 0
+        || *burst >= BURST_SUBMITS
+        || computes >= BASE_COMPUTE_UNITS
+        || computes >= BURST_COMMANDS
 }
 
 /// Updates the consecutive-render burst counter and returns the target render pass slot count
@@ -1673,6 +2016,14 @@ impl PassOwnerArena {
     }
 }
 
+struct ScsComputeArenas([Option<Arc<ComputeArena>>; super::hw::sizes::COMPUTE_UNITS]);
+
+impl Default for ScsComputeArenas {
+    fn default() -> Self {
+        Self([const { None }; super::hw::sizes::COMPUTE_UNITS])
+    }
+}
+
 #[derive(Default)]
 struct Ready {
     compute: Option<Arc<ComputeUnitSet>>,
@@ -1686,6 +2037,17 @@ struct Ready {
     compute_uma_va_idx: usize,
     /// SCS-capable units, for jobs with compute scratch.
     compute_scs: Option<Arc<ComputeUnitSet>>,
+    /// Prepared per-index arenas, including units staged before an allocation failure.
+    scs_arenas: ScsComputeArenas,
+    /// Monotonic quarantine snapshots guard against concurrent prepares with stale hints.
+    scs_quarantined_units: u64,
+    scs_quarantined_uma: u32,
+    /// Single VM-shared SCS compute UMA descriptor, counter, and sized pool.
+    compute_scs_uma: Option<Arc<SharedComputeUma>>,
+    /// Live-VM occupancy lease for `compute_scs_uma`; released on close, drop, or migration.
+    compute_scs_uma_occ: Option<ComputeUmaOccupancy>,
+    /// In-use SCS pool windows, including generations retained beyond this cache.
+    scs_windows: Option<Arc<AtomicU32>>,
     render: Option<Arc<RenderArena>>,
     /// Demand-grown extension render pass tiers (`EXT_RENDER_TIERS`).
     render_ext: [Option<Arc<RenderExtArena>>; EXT_RENDER_TIERS.len()],
@@ -1837,6 +2199,8 @@ pub(crate) struct Cache {
     standby_available: CondVar,
     /// The VM's client closed: no arena or surplus spare is kept here any more.
     closed: AtomicBool,
+    /// Non-SCS compute commands across prepared jobs on this VM that have not yet dropped.
+    active_compute_cmds: AtomicU32,
     /// Render passes across prepared jobs on this VM that have not yet retired and dropped.
     active_render_passes: AtomicU32,
     pub(crate) factory: Factory,
@@ -1867,6 +2231,7 @@ impl Cache {
             ),
             standby_available <- new_condvar!(),
             closed: AtomicBool::new(false),
+            active_compute_cmds: AtomicU32::new(0),
             active_render_passes: AtomicU32::new(0),
             factory, bind, live, budget, shared }),
             GFP_KERNEL,
@@ -1907,7 +2272,11 @@ impl Cache {
                 super::budget::LIMIT as usize
             };
             if standby.epochs.len() < keep {
-                standby.epochs.push_within_capacity(epoch).err().map(|e| e.0)
+                standby
+                    .epochs
+                    .push_within_capacity(epoch)
+                    .err()
+                    .map(|e| e.0)
             } else {
                 Some(epoch)
             }
@@ -1971,6 +2340,11 @@ impl Cache {
         }
     }
 
+    fn release_compute_cmds(&self, count: u32) {
+        let previous = self.active_compute_cmds.fetch_sub(count, Ordering::AcqRel);
+        debug_assert!(previous >= count);
+    }
+
     fn release_render_passes(&self, count: u32) {
         let previous = self.active_render_passes.fetch_sub(count, Ordering::AcqRel);
         debug_assert!(previous >= count);
@@ -2014,6 +2388,9 @@ impl Cache {
                 ready.compute_uma.take(),
                 ready.compute_uma_occ.take(),
                 ready.compute_scs.take(),
+                core::mem::take(&mut ready.scs_arenas),
+                ready.compute_scs_uma.take(),
+                ready.compute_scs_uma_occ.take(),
                 ready.render.take(),
                 core::mem::take(&mut ready.render_ext),
                 core::mem::take(&mut ready.pb_heap_ext),
@@ -2021,6 +2398,85 @@ impl Cache {
             )
         };
         drop(ready);
+    }
+
+    /// Stage the new unit set and pool before committing either to the VM cache.
+    fn prepare_scs_compute(
+        &self,
+        vm: &VmState,
+        seeds: super::rt::ScsSeeds,
+        hints: PrepareHints<'_>,
+    ) -> Result<(Arc<ComputeUnitSet>, Arc<SharedComputeUma>)> {
+        let mut ready = self.ready.lock();
+        if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
+            return Err(EIO);
+        }
+        ready.scs_quarantined_units |= hints.quarantined_compute_mask;
+        ready.scs_quarantined_uma |= hints.quarantined_compute_uma_mask;
+        let unit_mask = ready.scs_quarantined_units;
+        let uma_mask = ready.scs_quarantined_uma;
+        let old_uma = ready.compute_scs_uma.clone();
+        let pool_seeds = old_uma.as_ref().map_or(seeds.pool, |uma| uma.seeds);
+        if pool_seeds < seeds.needed {
+            return Err(E2BIG);
+        }
+
+        let binding = pick_scs_compute_slots(
+            unit_mask,
+            hints.unavailable_scs_mask,
+            super::params::compute_units(),
+        );
+        if binding.preferred == 0 {
+            return Err(EIO);
+        }
+        let units = match ready.compute_scs.as_ref() {
+            Some(units) if units.binding == Some(binding) => units.clone(),
+            _ => ComputeUnitSet::new_scs(
+                &self.factory,
+                &self.bind,
+                &vm.vm,
+                &self.live,
+                binding,
+                pool_seeds,
+                &mut ready.scs_arenas.0,
+            )?,
+        };
+        let uma =
+            if let Some(uma) = old_uma.filter(|uma| (uma_mask & (1u32 << uma.uma_slot_idx)) == 0) {
+                uma
+            } else {
+                let occ = ComputeUmaOccupancy::reserve(
+                    hints.next_compute_uma_slot,
+                    uma_mask,
+                    hints.compute_uma_slot_users,
+                )?;
+                let windows = match &ready.scs_windows {
+                    Some(windows) => windows,
+                    None => ready
+                        .scs_windows
+                        .insert(Arc::new(AtomicU32::new(0), GFP_KERNEL)?),
+                };
+                let window = ScsComputeWindow::acquire(windows)?;
+                let uma = SharedComputeUma::new_scs(
+                    &self.factory,
+                    &self.bind,
+                    &vm.vm,
+                    &self.live,
+                    occ.slot_idx,
+                    window,
+                    pool_seeds,
+                )?;
+                ready.compute_scs_uma = Some(uma.clone());
+                ready.compute_scs_uma_occ = Some(occ.commit(hints.next_compute_uma_slot));
+                uma
+            };
+        ready.compute_scs = Some(units.clone());
+        for (slot, arena) in ready.scs_arenas.0.iter_mut().enumerate() {
+            if unit_mask & (1 << slot) != 0 {
+                *arena = None;
+            }
+        }
+        Ok((units, uma))
     }
 
     pub(crate) fn prepare(
@@ -2069,13 +2525,11 @@ impl Cache {
                 });
                 if needs_uma {
                     let pool_va_idx = ready.compute_uma_va_idx;
-                    if pool_va_idx >= super::hw::sizes::COMPUTE_UNITS {
+                    if pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS {
                         return Err(EIO);
                     }
-                    let start =
-                        hints.next_compute_uma_slot.fetch_add(1, Ordering::Relaxed) as usize;
-                    let slot_idx = pick_compute_uma_slot(
-                        start,
+                    let occ = ComputeUmaOccupancy::reserve(
+                        hints.next_compute_uma_slot,
                         hints.quarantined_compute_uma_mask,
                         hints.compute_uma_slot_users,
                     )?;
@@ -2084,13 +2538,12 @@ impl Cache {
                         &self.bind,
                         &vm.vm,
                         &self.live,
-                        slot_idx,
+                        occ.slot_idx,
                         pool_va_idx,
                     )?;
-                    let occ = ComputeUmaOccupancy::acquire(hints.compute_uma_slot_users, slot_idx);
                     ready.compute_uma_va_idx = pool_va_idx + 1;
                     ready.compute_uma = Some(fresh);
-                    ready.compute_uma_occ = Some(occ);
+                    ready.compute_uma_occ = Some(occ.commit(hints.next_compute_uma_slot));
                 }
                 if ready.compute.is_none() {
                     ready.compute = Some(ComputeUnitSet::new(
@@ -2104,38 +2557,19 @@ impl Cache {
                     )?);
                 }
             }
-            if compute_scs {
-                match ready.compute_scs.as_ref().map(|set| set.seeds()) {
-                    None => {
-                        let hw_slots = pick_scs_compute_slots(
-                            hints.quarantined_compute_mask,
-                            super::params::compute_units(),
-                        );
-                        ready.compute_scs = Some(ComputeUnitSet::new_scs(
-                            &self.factory,
-                            &self.bind,
-                            &vm.vm,
-                            &self.live,
-                            hw_slots,
-                            compute_seeds.pool,
-                        )?);
-                    }
-                    // The units cannot grow once the hardware may hold them.
-                    Some(seeds) if seeds < compute_seeds.needed => return Err(E2BIG),
-                    Some(_) => {}
-                }
-            }
             if compute && !compute_scs && ready.compute_ext.is_none() {
                 let units = super::params::compute_units();
                 if units > BASE_COMPUTE_UNITS {
                     // SAFETY: ktime_get has no preconditions.
                     let now = unsafe { kernel::bindings::ktime_get() } as u64;
                     let state = &mut *ready;
+                    let active_computes = self.active_compute_cmds.load(Ordering::Acquire);
                     if should_expand_compute_ext(
                         &mut state.last_compute_ns,
                         &mut state.burst,
                         now,
                         computes,
+                        active_computes,
                         hints.expand_compute_ext,
                     ) {
                         // Best effort: without them the VM keeps the base compute units.
@@ -2195,8 +2629,7 @@ impl Cache {
                                 break;
                             }
                             let hw_slot = super::hw::sizes::WARM_PB_SLOTS + idx;
-                            if ready.pb_ext[idx].is_some()
-                                || (quarantined & (1u32 << hw_slot)) != 0
+                            if ready.pb_ext[idx].is_some() || (quarantined & (1u32 << hw_slot)) != 0
                             {
                                 continue;
                             }
@@ -2270,8 +2703,7 @@ impl Cache {
                     let base_blocks = base.pools.heap_blocks();
                     let single_slots = ready.single_vm_render_slots;
                     for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
-                        if single_slots < EXT_RENDER_TIERS[idx].1
-                            || ready.render_ext[idx].is_none()
+                        if single_slots < EXT_RENDER_TIERS[idx].1 || ready.render_ext[idx].is_none()
                         {
                             break;
                         }
@@ -2313,10 +2745,10 @@ impl Cache {
                 [const { None }; EXT_PB_SLOTS]
             };
             (
-                match (compute, compute_scs) {
-                    (true, true) => ready.compute_scs.clone(),
-                    (true, false) => ready.compute.clone(),
-                    (false, _) => None,
+                if compute && !compute_scs {
+                    ready.compute.clone()
+                } else {
+                    None
                 },
                 if compute && !compute_scs {
                     ready.compute_ext.clone()
@@ -2451,6 +2883,19 @@ impl Cache {
                 }
             }
         }
+        let (compute, compute_uma) = if compute_scs {
+            match self.prepare_scs_compute(vm, compute_seeds, hints) {
+                Ok((units, uma)) => (Some(units), Some(uma)),
+                Err(err) => {
+                    if render {
+                        self.release_reserved(render_count, target_heap_blocks);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            (compute, compute_uma)
+        };
         // A concurrent fault or close retains even newly constructed backing in this VM cache.
         if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
             if render {
@@ -2458,14 +2903,30 @@ impl Cache {
             }
             return Err(EIO);
         }
-        let cache = if render_count != 0 {
+        let compute_count = if compute.is_some() && !compute_scs {
+            computes.try_into()?
+        } else {
+            0u32
+        };
+        if compute_count != 0 {
+            self.active_compute_cmds
+                .fetch_add(compute_count, Ordering::AcqRel);
+        }
+        if render_count != 0 {
             self.active_render_passes
                 .fetch_add(render_count, Ordering::AcqRel);
+        }
+        let cache = if render_count != 0 || compute_count != 0 {
             Some(self.clone())
         } else {
             None
         };
+        let scs_mask = compute
+            .as_ref()
+            .and_then(|set| set.binding)
+            .map_or(0, |b| b.preferred);
         Ok(Prepared {
+            scs_mask: AtomicU64::new(scs_mask),
             compute,
             compute_ext,
             compute_uma,
@@ -2475,6 +2936,7 @@ impl Cache {
             render_ext,
             pb_heap_ext,
             pb_ext,
+            active_computes: AtomicU32::new(compute_count),
             active_renders: AtomicU32::new(render_count),
             unpublished_renders: AtomicU32::new(render_count),
             pb_heap_blocks: target_heap_blocks,
@@ -2485,10 +2947,12 @@ impl Cache {
 
 /// Immutable references carried by an accepted job. No fallible lazy work in the engine.
 pub(crate) struct Prepared {
+    /// Job-local selection within the immutable set of backed SCS arenas.
+    scs_mask: AtomicU64,
     pub(crate) compute: Option<Arc<ComputeUnitSet>>,
     /// The VM's extension compute units when the job was prepared.
     pub(crate) compute_ext: Option<Arc<ComputeUnitSet>>,
-    /// The VM's shared non-SCS compute UMA descriptor/pool when the job was prepared.
+    /// The VM's shared compute UMA descriptor and pool when the job was prepared.
     pub(crate) compute_uma: Option<Arc<SharedComputeUma>>,
     /// The job's computes use the VM's SCS-capable compute arena (`0..SCS_COMPUTE_UNITS`).
     compute_scs: bool,
@@ -2501,6 +2965,8 @@ pub(crate) struct Prepared {
     pub(crate) pb_heap_ext: [Option<Arc<PbHeapExtArena>>; PB_HEAP_EXT_TIERS.len()],
     /// The VM's lazily allocated recovery PB/UMA allocator slots when the job was prepared.
     pub(crate) pb_ext: [Option<Arc<PoolExtArena>>; EXT_PB_SLOTS],
+    /// Non-SCS compute commands still accounted against `Cache::active_compute_cmds`.
+    active_computes: AtomicU32,
     /// Render commands still accounted against `Cache::active_render_passes`.
     active_renders: AtomicU32,
     /// Render commands of this job whose standby reservation has not yet been committed.
@@ -2516,7 +2982,14 @@ impl Drop for Prepared {
         let Some(cache) = &self.cache else {
             return;
         };
-        cache.release_render_passes(*self.active_renders.get_mut());
+        let active_computes = *self.active_computes.get_mut();
+        if active_computes != 0 {
+            cache.release_compute_cmds(active_computes);
+        }
+        let active_renders = *self.active_renders.get_mut();
+        if active_renders != 0 {
+            cache.release_render_passes(active_renders);
+        }
         cache.release_reserved(*self.unpublished_renders.get_mut(), self.pb_heap_blocks);
     }
 }
@@ -2538,34 +3011,43 @@ impl Prepared {
     pub(crate) fn compute(&self) -> Result<&ComputeUnitSet> {
         self.compute.as_deref().ok_or(EINVAL)
     }
-    /// Compute units this job can use.
+    /// Number of backed compute arenas, including any idle SCS replacements.
     #[allow(dead_code)]
     pub(crate) fn compute_units(&self) -> Result<usize> {
         Ok(self.compute()?.len() + self.compute_ext.as_deref().map_or(0, ComputeUnitSet::len))
     }
     /// Hardware compute ledger bitmask (bit `k` -> unit `k`) this job can use.
-    pub(crate) fn compute_slot_mask(&self) -> Result<u32> {
+    pub(crate) fn compute_slot_mask(&self) -> Result<u64> {
         let base = self.compute()?;
-        if let Some(slots) = base.hw_slots {
-            let mut mask = 0u32;
-            for slot in slots {
-                mask |= 1u32 << slot;
-            }
-            return Ok(mask);
+        if base.binding.is_some() {
+            return Ok(self.scs_mask.load(Ordering::Relaxed));
         }
         let total = self.compute_units()?.min(super::hw::sizes::COMPUTE_UNITS);
-        Ok(if total >= 32 {
-            u32::MAX
+        Ok(if total >= 64 {
+            u64::MAX
         } else {
-            (1u32 << total) - 1
+            (1u64 << total) - 1
         })
     }
+    /// Select backed arenas against the current idle ledger before canceling a
+    /// delayed job. The engine lock serializes this with claims and publication.
+    pub(crate) fn rebind_scs(&self, unavailable: u64) -> bool {
+        let Some(binding) = self.compute.as_ref().and_then(|set| set.binding) else {
+            return false;
+        };
+        if binding.backed & !unavailable == 0 {
+            return false;
+        }
+        let next = ScsBinding::select(binding.backed, unavailable);
+        self.scs_mask.store(next, Ordering::Relaxed);
+        true
+    }
+
     /// The per-unit arena holding compute unit `k`.
     pub(crate) fn compute_arena(&self, k: usize) -> Option<Arc<ComputeArena>> {
         let base = self.compute.as_ref()?;
-        if let Some(slots) = base.hw_slots {
-            let local = slots.iter().position(|&slot| slot == k)?;
-            return base.arena(local);
+        if base.binding.is_some() {
+            return base.scs_arena(k);
         }
         if k < base.len() {
             base.arena(k)
@@ -2579,7 +3061,7 @@ impl Prepared {
     pub(crate) fn compute_scs(&self) -> bool {
         self.compute_scs
     }
-    /// The VM's shared compute UMA descriptor/pool for non-SCS compute jobs.
+    /// The VM's shared compute UMA descriptor and pool for this job.
     pub(crate) fn shared_compute_uma(&self) -> Option<&Arc<SharedComputeUma>> {
         self.compute_uma.as_ref()
     }
@@ -2603,33 +3085,53 @@ impl Prepared {
         if let Some(uma) = &self.compute_uma {
             1u32 << uma.uma_slot_idx
         } else {
-            self.compute_slot_mask().unwrap_or(0)
+            self.compute_slot_mask().unwrap_or(0) as u32
         }
     }
-    /// Whether the VM's shared compute UMA descriptor has completed at least `count` additional
-    /// commands beyond previously retired flights, and matches the host counter exactly when
-    /// `last_vm_flight` drains the VM idle.
-    pub(crate) fn compute_uma_retired(&self, count: u32, last_vm_flight: bool) -> Result<bool> {
+    /// Whether both jobs refer to the same generation of a shared compute UMA descriptor.
+    pub(crate) fn shares_compute_uma(&self, other: &Self) -> bool {
+        self.compute_uma
+            .as_ref()
+            .zip(other.compute_uma.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// Whether the VM's shared compute UMA submission counter accounts for at least `count`
+    /// additional commands beyond retired commands and passed aborts, and matches host conservation
+    /// when `last_uma_flight` drains the VM idle. The descriptor itself is ASC-cached
+    /// (`FwCoherent`)
+    /// so its completion count is not read by the host: firmware advances `COMPLETED` and cleans
+    /// the descriptor on idle strictly before storing the flight's uncached service stamp
+    /// (`user_stamp`).
+    pub(crate) fn compute_uma_retired(&self, count: u32, last_uma_flight: bool) -> Result<bool> {
         let Some(uma) = &self.compute_uma else {
             return Ok(false);
         };
         let needed = uma
             .retired
             .load(Ordering::Acquire)
+            .saturating_add(uma.aborted.load(Ordering::Acquire))
             .saturating_add(u64::from(count));
         let counter = uma.counter.r64(0)?;
-        let completed = uma.descriptor.r64(super::fw::graph::manager::COMPLETED)?;
-        Ok(counter >= needed
-            && completed >= needed
-            && (!last_vm_flight || completed == counter)
-            && uma.descriptor.r64(super::fw::graph::manager::COUNTER)? == uma.counter.va)
+        Ok(counter >= needed && (!last_uma_flight || needed == counter))
     }
+
     /// Records `count` cleanly retired compute commands against the VM's shared UMA descriptor.
     pub(crate) fn note_compute_uma_retired(&self, count: u32) {
         if let Some(uma) = &self.compute_uma {
             uma.retired.fetch_add(u64::from(count), Ordering::AcqRel);
+            uma.uma_lease.retire();
         }
     }
+
+    /// Accounts for a passed abort without giving it clean retirement or reuse credit.
+    pub(crate) fn note_compute_uma_aborted(&self, count: u32) {
+        if let Some(uma) = &self.compute_uma {
+            uma.uma_lease.quarantine();
+            uma.aborted.fetch_add(u64::from(count), Ordering::AcqRel);
+        }
+    }
+
     /// Whether this job's renders use SCS-capable render allocators.
     pub(crate) fn render_scs(&self) -> bool {
         self.render_scs
@@ -2665,7 +3167,9 @@ impl Prepared {
         if self.render_scs {
             return Err(EINVAL);
         }
-        let idx = k.checked_sub(super::hw::sizes::WARM_PB_SLOTS).ok_or(EINVAL)?;
+        let idx = k
+            .checked_sub(super::hw::sizes::WARM_PB_SLOTS)
+            .ok_or(EINVAL)?;
         self.pb_ext
             .get(idx)
             .and_then(|slot| slot.as_deref())
@@ -2817,8 +3321,8 @@ impl Prepared {
     /// Compute unit `k`: the VM's base/SCS units, then its extension units.
     pub(crate) fn compute_unit(&self, k: usize) -> Result<&ComputeSlot> {
         let base = self.compute()?;
-        if let Some(slots) = base.hw_slots {
-            let local = slots.iter().position(|&slot| slot == k).ok_or(EINVAL)?;
+        if let Some(binding) = base.binding {
+            let local = binding.index(k).ok_or(EINVAL)?;
             return base.unit(local).ok_or(EINVAL);
         }
         match base.unit(k) {
@@ -2850,11 +3354,12 @@ impl Prepared {
             return;
         }
         if let Some(cache) = &self.cache {
-            if let Ok(prev) = self.unpublished_renders.fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |n| Some(n.saturating_sub(count)),
-            ) {
+            if let Ok(prev) =
+                self.unpublished_renders
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        Some(n.saturating_sub(count))
+                    })
+            {
                 let released = prev.min(count);
                 if released != 0 {
                     cache.release_reserved(released, self.pb_heap_blocks);

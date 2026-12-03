@@ -180,8 +180,8 @@ pub(crate) struct RenderCommand {
     /// Retained timestamp destinations, published after full command retirement.
     pub(crate) timestamp_outputs: crate::timestamp::Destinations,
     /// Explicit hardware attachments in effect for each render engine.
-    pub(crate) vertex_attachments: KVec<uapi::drm_asahi_attachment>,
-    pub(crate) fragment_attachments: KVec<uapi::drm_asahi_attachment>,
+    pub(crate) vertex_attachments: AttachmentRange,
+    pub(crate) fragment_attachments: AttachmentRange,
 }
 
 impl RenderCommand {
@@ -201,7 +201,7 @@ pub(crate) struct ComputeCommand {
     /// DRM_ASAHI_COMPUTE_AS_BUILD.
     pub(crate) as_build: bool,
     /// The compute attachments in effect (validated writable).
-    pub(crate) attachments: KVec<uapi::drm_asahi_attachment>,
+    pub(crate) attachments: AttachmentRange,
     /// Retained timestamp destinations, published after full command retirement.
     pub(crate) timestamp_outputs: crate::timestamp::Destinations,
     /// False when userspace asserts this dispatch neither copies nor resets timestamp queries.
@@ -209,9 +209,34 @@ pub(crate) struct ComputeCommand {
 }
 
 impl ComputeCommand {
+    /// Whether this dispatch writes START_SCS enabled.
+    pub(crate) fn wire_scs(&self) -> bool {
+        self.ray.scratch.enabled()
+    }
+
     /// Whether this compute command uses ray-tracing or SCS-scratch state.
     pub(crate) fn is_rt(&self) -> bool {
         self.as_build || self.ray.intersection.enabled() || self.scs.needed != 0
+    }
+}
+
+/// Half-open slice into a submission's flat attachment array.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentRange {
+    offset: u32,
+    len: u32,
+}
+
+impl AttachmentRange {
+    pub(crate) const EMPTY: Self = Self { offset: 0, len: 0 };
+
+    pub(crate) fn slice<'a>(
+        self,
+        attachments: &'a [uapi::drm_asahi_attachment],
+    ) -> &'a [uapi::drm_asahi_attachment] {
+        let start = self.offset as usize;
+        let end = start.saturating_add(self.len as usize);
+        attachments.get(start..end).unwrap_or(&[])
     }
 }
 
@@ -354,6 +379,8 @@ impl core::ops::Deref for Orders {
 pub(crate) struct Submission {
     /// The commands, in submission order.
     pub(crate) commands: Commands,
+    /// Flat array of validated hardware attachments referenced by [`AttachmentRange`]s.
+    pub(crate) attachments: KVec<uapi::drm_asahi_attachment>,
     /// Exact per-command queue-local ordinals, allocated before scheduler acceptance.
     pub(crate) orders: Orders,
     /// Render and compute commands, for the queue's accepted-command accounting.
@@ -378,6 +405,7 @@ pub(crate) struct Context<'a> {
 /// spans are checked ([`Prepared::validate`]).
 pub(crate) struct Prepared {
     commands: Commands,
+    attachments: KVec<uapi::drm_asahi_attachment>,
     orders: Orders,
     counts: [u64; 2],
     gpu_generation: u32,
@@ -829,12 +857,20 @@ impl ProofCache {
     }
 
     fn record_slice(&mut self, epoch: Option<u64>, ranges: &[(u64, u64, u8)]) {
+        self.record_ranges(epoch, ranges.iter().copied());
+    }
+
+    fn record_ranges(
+        &mut self,
+        epoch: Option<u64>,
+        ranges: impl Iterator<Item = (u64, u64, u8)> + Clone,
+    ) {
         if epoch.is_none() {
             self.invalidate();
             return;
         }
         if self.epoch == epoch && !self.overflow {
-            for &req in ranges {
+            for req in ranges.clone() {
                 self.insert_entry(req);
             }
             if !self.overflow {
@@ -844,7 +880,7 @@ impl ProofCache {
         self.epoch = epoch;
         self.count = 0;
         self.overflow = false;
-        for &req in ranges {
+        for req in ranges {
             self.insert_entry(req);
         }
     }
@@ -854,7 +890,6 @@ impl ProofCache {
 /// stages kilobytes of span/command arrays on the kernel stack.
 struct ValidateScratch {
     batch: SpanBatch,
-    missing: [(u64, u64, u8); 48],
     vdm_vas: [u64; MAX_COMMANDS as usize],
     cdm_ranges: [(u64, u64); MAX_COMMANDS as usize],
 }
@@ -863,7 +898,6 @@ impl ValidateScratch {
     const fn new() -> Self {
         Self {
             batch: SpanBatch::new(),
-            missing: [(0, 0, 0); 48],
             vdm_vas: [0; MAX_COMMANDS as usize],
             cdm_ranges: [(0, 0); MAX_COMMANDS as usize],
         }
@@ -907,22 +941,29 @@ impl SpanProof {
     }
 }
 
+/// Capacity of the heap-resident validation [`SpanBatch`], matching [`MAX_PROOF_RANGES`].
+const SPAN_BATCH_CAP: usize = MAX_PROOF_RANGES;
+
 /// Batches page-aligned GPUVM coverage checks under one `gpuvm.lock_inner()` hold while
 /// preserving exact per-span `ENOENT` / `EACCES` / `EINVAL` error reporting on failure.
 struct SpanBatch {
-    ranges: [(u64, u64, u8); 48],
+    ranges: [(u64, u64, u8); SPAN_BATCH_CAP],
+    missing: [(u64, u64, u8); SPAN_BATCH_CAP],
     len: usize,
+    overflow: KVVec<(u64, u64, u8)>,
 }
 
 impl SpanBatch {
     const fn new() -> Self {
         Self {
-            ranges: [(0, 0, 0); 48],
+            ranges: [(0, 0, 0); SPAN_BATCH_CAP],
+            missing: [(0, 0, 0); SPAN_BATCH_CAP],
             len: 0,
+            overflow: KVVec::new(),
         }
     }
 
-    fn push(&mut self, vm: &mmu::Vm, start: u64, end: u64, read: bool, write: bool) -> Result {
+    fn push(&mut self, start: u64, end: u64, read: bool, write: bool) -> Result {
         let (first, size) = align_span(start, end)?;
         let access = u8::from(read) | (u8::from(write) << 1);
         if self.ranges[..self.len]
@@ -932,19 +973,29 @@ impl SpanBatch {
             return Ok(());
         }
         if self.len == self.ranges.len() {
-            self.flush(vm)?;
+            return self.push_overflow(first, size, access);
         }
         self.ranges[self.len] = (first, size, access);
         self.len += 1;
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, first: u64, size: u64, access: u8) -> Result {
+        // Keep the whole submission so validation can use a single VM reservation.
+        self.overflow.push((first, size, access), GFP_KERNEL)?;
+        Ok(())
+    }
+
     fn report_failure(vm: &mmu::Vm, ranges: &[(u64, u64, u8)]) -> Result {
+        // A mapping change may have repaired the batch. Recheck it in one VM epoch.
+        let mut guard = vm.read_lock()?;
         for &(first, size, access) in ranges {
             let read = access & 1 != 0;
             let write = access & 2 != 0;
-            if !vm.covers_range(first, size, read, write) {
-                return if vm.covers_range(first, size, false, false) {
+            if !guard.covers_range(first, size, read, write) {
+                return if guard.covers_range(first, size, false, false) {
                     Err(EACCES)
                 } else {
                     Err(ENOENT)
@@ -954,28 +1005,18 @@ impl SpanBatch {
         Ok(())
     }
 
-    fn flush(&mut self, vm: &mmu::Vm) -> Result {
-        let n = self.len;
-        if n == 0 {
-            return Ok(());
-        }
-        self.len = 0;
-        if vm.covers_ranges_batch(&self.ranges[..n]).0 {
-            return Ok(());
-        }
-        Self::report_failure(vm, &self.ranges[..n])
-    }
-
     fn clear(&mut self) {
         self.len = 0;
+        self.overflow = KVVec::new();
     }
 
-    fn flush_with_proof_parts(
-        &mut self,
-        vm: &mmu::Vm,
-        cache: &mut ProofCache,
-        missing: &mut [(u64, u64, u8); 48],
-    ) -> Result {
+    fn flush_with_cache(&mut self, vm: &mmu::Vm, cache: &mut ProofCache) -> Result {
+        if !self.overflow.is_empty() {
+            let mut guard = vm.read_lock()?;
+            let epoch = guard.epoch();
+            return self.flush_locked_with_cache(&mut guard, epoch, cache);
+        }
+
         let n = self.len;
         if n == 0 {
             return Ok(());
@@ -986,14 +1027,14 @@ impl SpanBatch {
             let mut missing_len = 0usize;
             for &req in &self.ranges[..n] {
                 if !cache.covers_entry(req) {
-                    missing[missing_len] = req;
+                    self.missing[missing_len] = req;
                     missing_len += 1;
                 }
             }
             if missing_len == 0 {
                 return Ok(());
             }
-            let (mut covered, mut walked) = vm.covers_ranges_batch(&missing[..missing_len]);
+            let (mut covered, mut walked) = vm.covers_ranges_batch(&self.missing[..missing_len]);
             if covered && walked != cache.epoch {
                 (covered, walked) = vm.covers_ranges_batch(&self.ranges[..n]);
             }
@@ -1015,7 +1056,7 @@ impl SpanBatch {
 
     #[allow(dead_code)]
     fn flush_with_proof(&mut self, vm: &mmu::Vm, proof: &mut SpanProof) -> Result {
-        self.flush_with_proof_parts(vm, &mut proof.cache, &mut proof.scratch.missing)
+        self.flush_with_cache(vm, &mut proof.cache)
     }
 
     fn flush_locked_with_cache(
@@ -1029,8 +1070,10 @@ impl SpanBatch {
             return Ok(());
         }
         self.len = 0;
+        let overflow = core::mem::take(&mut self.overflow);
+        let ranges = Iterator::chain(self.ranges[..n].iter(), overflow.iter()).copied();
         let mut had_miss = false;
-        for &(first, size, access) in &self.ranges[..n] {
+        for (first, size, access) in ranges.clone() {
             if cache.covers_aligned(epoch, first, size, access) {
                 continue;
             }
@@ -1047,7 +1090,7 @@ impl SpanBatch {
             }
         }
         if had_miss {
-            cache.record_slice(epoch, &self.ranges[..n]);
+            cache.record_ranges(epoch, ranges);
         }
         Ok(())
     }
@@ -1066,7 +1109,6 @@ impl SpanBatch {
 /// Attachment spans, 128-byte granular, actually mapped with `write` or read access.
 fn check_attachments(
     batch: &mut SpanBatch,
-    vm: &mmu::Vm,
     list: &[uapi::drm_asahi_attachment],
     write: bool,
 ) -> Result {
@@ -1083,33 +1125,44 @@ fn check_attachments(
         if (last - first) / 128 > u64::from(u32::MAX) {
             return Err(EINVAL);
         }
-        batch.push(vm, first, last, true, write)?;
+        batch.push(first, last, true, write)?;
     }
     Ok(())
 }
 
-/// Parses the attachment list of a SET_*_ATTACHMENTS command, validating every entry in one pass.
-fn attachment_list_checked(
-    bytes: &[u8],
-    range: &Range<u64>,
-) -> Result<KVec<uapi::drm_asahi_attachment>> {
-    let mut list = KVec::with_capacity(bytes.len() / ATTACHMENT_SIZE, GFP_KERNEL)?;
-    for bytes in bytes.chunks_exact(ATTACHMENT_SIZE) {
-        let attachment: uapi::drm_asahi_attachment = Reader::new(bytes).read()?;
+/// Parses the attachment list of a SET_*_ATTACHMENTS command, validating every entry in one pass
+/// without allocating. Validated entries are appended lazily into the submission's flat attachment
+/// pool when first consumed by a command.
+fn validate_attachments_slice(bytes: &[u8], range: &Range<u64>) -> Result {
+    for chunk in bytes.chunks_exact(ATTACHMENT_SIZE) {
+        let attachment: uapi::drm_asahi_attachment = Reader::new(chunk).read()?;
         validate_attachment(&attachment, range)?;
-        list.push(attachment, GFP_KERNEL)?;
     }
-    Ok(list)
+    Ok(())
 }
 
-fn copy_list(lists: &[&[uapi::drm_asahi_attachment]]) -> Result<KVec<uapi::drm_asahi_attachment>> {
-    let mut copy = KVec::with_capacity(lists.iter().map(|list| list.len()).sum(), GFP_KERNEL)?;
-    for list in lists {
-        for attachment in list.iter() {
-            copy.push(*attachment, GFP_KERNEL)?;
-        }
+/// Appends a previously validated attachment payload into `pool`, returning its flat slice range.
+fn append_validated_attachments(
+    pool: &mut KVec<uapi::drm_asahi_attachment>,
+    bytes: &[u8],
+    stream_len: usize,
+) -> Result<AttachmentRange> {
+    let count = bytes.len() / ATTACHMENT_SIZE;
+    if count == 0 {
+        return Ok(AttachmentRange::EMPTY);
     }
-    Ok(copy)
+    if pool.is_empty() && stream_len > 1024 {
+        pool.reserve(count.max(32), GFP_KERNEL)?;
+    } else {
+        pool.reserve(count, GFP_KERNEL)?;
+    }
+    let offset = u32::try_from(pool.len()).map_err(|_| EINVAL)?;
+    let len = u32::try_from(count).map_err(|_| EINVAL)?;
+    for chunk in bytes.chunks_exact(ATTACHMENT_SIZE) {
+        let attachment: uapi::drm_asahi_attachment = Reader::new(chunk).read()?;
+        let _ = pool.push_within_capacity(attachment);
+    }
+    Ok(AttachmentRange { offset, len })
 }
 
 /// Checks that `[start, end)` (rounded out to pages) is user memory mapped with the requested
@@ -1160,7 +1213,6 @@ fn compact(gva: u64) -> bool {
 /// byte distance (the C HAL200 contract).
 fn check_zls_plane(
     batch: &mut SpanBatch,
-    context: &Context<'_>,
     cmd: &uapi::drm_asahi_cmd_render,
     stencil: bool,
 ) -> Result {
@@ -1200,7 +1252,6 @@ fn check_zls_plane(
             .and_then(|bytes| bytes.checked_add(1))
             .ok_or(EINVAL)?;
         batch.push(
-            context.vm,
             z.base,
             z.base.checked_add(minimum).ok_or(EINVAL)?,
             true,
@@ -1214,7 +1265,6 @@ fn check_zls_plane(
             .and_then(|bytes| bytes.checked_add(1))
             .ok_or(EINVAL)?;
         batch.push(
-            context.vm,
             z.comp_base,
             z.comp_base.checked_add(minimum).ok_or(EINVAL)?,
             true,
@@ -1251,7 +1301,6 @@ fn check_render_for(
     gpu_generation: u32,
 ) -> Result {
     check_render_helpers(cmd)?;
-    let vm = context.vm;
     let allowed = PROCESS_EMPTY_TILES
         | RSRC_SPEC_HI
         | DBIAS_IS_INT
@@ -1296,9 +1345,8 @@ fn check_render_for(
     if vdm & 3 != 0 || !compact(vdm) || scissor == 0 || scissor & 3 != 0 {
         return Err(EINVAL);
     }
-    batch.push(vm, vdm, vdm + 4, true, false)?;
+    batch.push(vdm, vdm + 4, true, false)?;
     batch.push(
-        vm,
         scissor,
         scissor.checked_add(4).ok_or(EINVAL)?,
         true,
@@ -1309,7 +1357,12 @@ fn check_render_for(
         if base & 3 != 0 {
             return Err(EINVAL);
         }
-        batch.push(vm, base, base.checked_add(4).ok_or(EINVAL)?, true, false)?;
+        batch.push(
+            base,
+            base.checked_add(4).ok_or(EINVAL)?,
+            true,
+            false,
+        )?;
     } else if cmd.flags & DBIAS_IS_INT != 0 {
         return Err(EINVAL);
     }
@@ -1318,7 +1371,12 @@ fn check_render_for(
             return Err(EINVAL);
         }
         let base = cmd.isp_oclqry_base;
-        batch.push(vm, base, base.checked_add(8).ok_or(EINVAL)?, true, true)?;
+        batch.push(
+            base,
+            base.checked_add(8).ok_or(EINVAL)?,
+            true,
+            true,
+        )?;
     }
     for program in [&cmd.bg, &cmd.eot, &cmd.partial_bg, &cmd.partial_eot] {
         if program.usc == 0 {
@@ -1329,17 +1387,16 @@ fn check_render_for(
             .checked_add(u64::from(program.usc & !63))
             .ok_or(EINVAL)?;
         batch.push(
-            vm,
             address,
             address.checked_add(64).ok_or(EINVAL)?,
             true,
             false,
         )?;
     }
-    check_zls_plane(batch, context, cmd, false)?;
-    check_zls_plane(batch, context, cmd, true)?;
-    check_attachments(batch, vm, vertex, true)?;
-    check_attachments(batch, vm, fragment, true)?;
+    check_zls_plane(batch, cmd, false)?;
+    check_zls_plane(batch, cmd, true)?;
+    check_attachments(batch, vertex, true)?;
+    check_attachments(batch, fragment, true)?;
     Ok(())
 }
 
@@ -1347,17 +1404,21 @@ fn check_render_for(
 /// be mapped readable, as on the M4 Pro.
 fn check_intersection(
     batch: &mut SpanBatch,
-    vm: &mmu::Vm,
     tables: &super::rt::IntersectionTables,
 ) -> Result {
     if !tables.enabled() {
         return Ok(());
     }
     let end = tables.pool.checked_add(tables.pool_bytes).ok_or(EINVAL)?;
-    batch.push(vm, tables.pool, end, true, false)?;
+    batch.push(tables.pool, end, true, false)?;
     let code = tables.default_code();
     if code != 0 {
-        batch.push(vm, code, code.checked_add(64).ok_or(EINVAL)?, true, false)?;
+        batch.push(
+            code,
+            code.checked_add(64).ok_or(EINVAL)?,
+            true,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -1372,7 +1433,7 @@ fn check_render_ray(
     stages: &[super::rt::RayQueryStage; 2],
 ) -> Result<super::rt::ScsSeeds> {
     for stage in stages {
-        check_intersection(batch, context.vm, &stage.intersection)?;
+        check_intersection(batch, &stage.intersection)?;
     }
     if !stages.iter().any(|stage| stage.scratch.enabled()) {
         return Ok(super::rt::ScsSeeds::NONE);
@@ -1394,7 +1455,7 @@ fn check_compute_ray(
     context: &Context<'_>,
     ray: &super::rt::ComputeRay,
 ) -> Result<super::rt::ScsSeeds> {
-    check_intersection(batch, context.vm, &ray.intersection)?;
+    check_intersection(batch, &ray.intersection)?;
     if !ray.scratch.enabled() {
         return Ok(super::rt::ScsSeeds::NONE);
     }
@@ -1408,11 +1469,9 @@ fn check_compute_ray(
 /// Per-command compute admission.
 fn check_compute(
     batch: &mut SpanBatch,
-    context: &Context<'_>,
     cmd: &uapi::drm_asahi_cmd_compute,
     attachments: &[uapi::drm_asahi_attachment],
 ) -> Result<(u64, u64)> {
-    let vm = context.vm;
     let (base, end) = (cmd.cdm_ctrl_stream_base, cmd.cdm_ctrl_stream_end);
     if super::rt::as_build(cmd.flags & !COMPUTE_NO_QUERY_ACCESS).is_none()
         || cmd.sampler_count != 0
@@ -1425,8 +1484,8 @@ fn check_compute(
     {
         return Err(EINVAL);
     }
-    batch.push(vm, base, end, true, false)?;
-    check_attachments(batch, vm, attachments, true)?;
+    batch.push(base, end, true, false)?;
+    check_attachments(batch, attachments, true)?;
     Ok((base, end))
 }
 
@@ -1481,17 +1540,37 @@ impl core::ops::Deref for OrderMetas {
     }
 }
 
-/// Tracks the active attachment list during single-pass parsing so the first consuming command
-/// takes ownership without copying, while later commands sharing the same list clone from it.
-enum AttachmentState {
+/// Tracks the active attachment list during single-pass parsing: validated payloads stay
+/// borrowed until first consumed, then are stored once in the flat attachment pool and shared
+/// by [`AttachmentRange`] across later commands without copying.
+enum PendingAttachments<'a> {
     Empty,
-    Fresh(KVec<uapi::drm_asahi_attachment>),
-    FromCommand(usize),
+    Raw(&'a [u8]),
+    Stored(AttachmentRange),
+}
+
+impl PendingAttachments<'_> {
+    fn materialize(
+        &mut self,
+        pool: &mut KVec<uapi::drm_asahi_attachment>,
+        stream_len: usize,
+    ) -> Result<AttachmentRange> {
+        match *self {
+            Self::Empty => Ok(AttachmentRange::EMPTY),
+            Self::Stored(range) => Ok(range),
+            Self::Raw(bytes) => {
+                let range = append_validated_attachments(pool, bytes, stream_len)?;
+                *self = Self::Stored(range);
+                Ok(range)
+            }
+        }
+    }
 }
 
 /// A structurally valid, decoded command stream before timestamp/ordinal resolution and VM checks.
 pub(crate) struct ParsedStream {
     commands: Commands,
+    attachments: KVec<uapi::drm_asahi_attachment>,
     meta: OrderMetas,
     counts: [u64; 2],
     gpu_generation: u32,
@@ -1516,21 +1595,22 @@ pub(crate) fn parse_stream_for(
     let range = hw::USER_RANGE;
     let mut counts = [0u32; 2];
     let mut commands = Commands::new();
+    let mut attachments = KVec::new();
     let mut meta = OrderMetas::new();
-    let mut vertex = AttachmentState::Empty;
-    let mut fragment = AttachmentState::Empty;
-    let mut compute = AttachmentState::Empty;
+    let mut vertex = PendingAttachments::Empty;
+    let mut fragment = PendingAttachments::Empty;
+    let mut compute = PendingAttachments::Empty;
 
     for entry in stream(bytes) {
         let entry = entry?;
         match entry.kind {
             SET_VERTEX_ATTACHMENTS | SET_FRAGMENT_ATTACHMENTS | SET_COMPUTE_ATTACHMENTS => {
                 validate_attachments_header(&entry)?;
-                let list = attachment_list_checked(entry.payload, &range)?;
-                let state = if list.is_empty() {
-                    AttachmentState::Empty
+                validate_attachments_slice(entry.payload, &range)?;
+                let state = if entry.payload.is_empty() {
+                    PendingAttachments::Empty
                 } else {
-                    AttachmentState::Fresh(list)
+                    PendingAttachments::Raw(entry.payload)
                 };
                 match entry.kind {
                     SET_VERTEX_ATTACHMENTS => vertex = state,
@@ -1548,7 +1628,6 @@ pub(crate) fn parse_stream_for(
         {
             return Err(EINVAL);
         }
-        let next_idx = commands.len();
         match entry.kind {
             CMD_RENDER => {
                 let (packet, prefixes, ray_query) = validate_render_entry(
@@ -1562,31 +1641,8 @@ pub(crate) fn parse_stream_for(
                 if counts[RENDER] + counts[COMPUTE] > MAX_COMMANDS {
                     return Err(EINVAL);
                 }
-                let take_render = |state: &mut AttachmentState, is_fragment: bool| {
-                    match core::mem::replace(state, AttachmentState::Empty) {
-                        AttachmentState::Empty => Ok(KVec::new()),
-                        AttachmentState::Fresh(list) => {
-                            *state = AttachmentState::FromCommand(next_idx);
-                            Ok(list)
-                        }
-                        AttachmentState::FromCommand(prev_idx) => {
-                            *state = AttachmentState::FromCommand(prev_idx);
-                            match &commands[prev_idx] {
-                                Command::Render(prev) => {
-                                    let src = if is_fragment {
-                                        &prev.fragment_attachments
-                                    } else {
-                                        &prev.vertex_attachments
-                                    };
-                                    copy_list(&[src])
-                                }
-                                Command::Compute(_) => Err(EINVAL),
-                            }
-                        }
-                    }
-                };
-                let vertex_attachments = take_render(&mut vertex, false)?;
-                let fragment_attachments = take_render(&mut fragment, true)?;
+                let vertex_attachments = vertex.materialize(&mut attachments, bytes.len())?;
+                let fragment_attachments = fragment.materialize(&mut attachments, bytes.len())?;
                 commands.push(Command::Render(KBox::new(
                     RenderCommand {
                         cmd: packet,
@@ -1610,27 +1666,14 @@ pub(crate) fn parse_stream_for(
                 if counts[RENDER] + counts[COMPUTE] > MAX_COMMANDS {
                     return Err(EINVAL);
                 }
-                let attachments = match core::mem::replace(&mut compute, AttachmentState::Empty) {
-                    AttachmentState::Empty => KVec::new(),
-                    AttachmentState::Fresh(list) => {
-                        compute = AttachmentState::FromCommand(next_idx);
-                        list
-                    }
-                    AttachmentState::FromCommand(prev_idx) => {
-                        compute = AttachmentState::FromCommand(prev_idx);
-                        match &commands[prev_idx] {
-                            Command::Compute(prev) => copy_list(&[&prev.attachments])?,
-                            Command::Render(_) => return Err(EINVAL),
-                        }
-                    }
-                };
+                let compute_attachments = compute.materialize(&mut attachments, bytes.len())?;
                 commands.push(Command::Compute(KBox::new(
                     ComputeCommand {
                         cmd: packet,
                         ray,
                         scs: super::rt::ScsSeeds::NONE,
                         as_build,
-                        attachments,
+                        attachments: compute_attachments,
                         timestamp_outputs: crate::timestamp::Destinations::empty(),
                         query_access: packet.flags & COMPUTE_NO_QUERY_ACCESS == 0,
                     },
@@ -1649,6 +1692,7 @@ pub(crate) fn parse_stream_for(
     }
     Ok(ParsedStream {
         commands,
+        attachments,
         meta,
         counts: [u64::from(counts[RENDER]), u64::from(counts[COMPUTE])],
         gpu_generation,
@@ -1698,6 +1742,7 @@ impl ParsedStream {
         }
         Ok(Prepared {
             commands: self.commands,
+            attachments: self.attachments,
             orders,
             counts: self.counts,
             gpu_generation: self.gpu_generation,
@@ -1721,9 +1766,10 @@ impl SpanProof {
                 scratch <- init!(ValidateScratch {
                     batch <- init!(SpanBatch {
                         ranges <- ::pin_init::init_array_from_fn(|_| (0, 0, 0)),
+                        missing <- ::pin_init::init_array_from_fn(|_| (0, 0, 0)),
                         len: 0,
+                        overflow: KVVec::new(),
                     }),
-                    missing <- ::pin_init::init_array_from_fn(|_| (0, 0, 0)),
                     vdm_vas <- ::pin_init::init_array_from_fn(|_| 0),
                     cdm_ranges <- ::pin_init::init_array_from_fn(|_| (0, 0)),
                 }),
@@ -1743,6 +1789,7 @@ impl Prepared {
     ) -> Result<Submission> {
         let Prepared {
             mut commands,
+            attachments,
             orders,
             counts,
             gpu_generation,
@@ -1762,12 +1809,15 @@ impl Prepared {
                             &mut scratch.batch,
                             context,
                             &render.cmd,
-                            &render.vertex_attachments,
-                            &render.fragment_attachments,
+                            render.vertex_attachments.slice(&attachments),
+                            render.fragment_attachments.slice(&attachments),
                             gpu_generation,
                         )?;
-                        render.scs =
-                            check_render_ray(&mut scratch.batch, context, &render.ray_query)?;
+                        render.scs = check_render_ray(
+                            &mut scratch.batch,
+                            context,
+                            &render.ray_query,
+                        )?;
                         if vdm_count >= scratch.vdm_vas.len() {
                             return Err(EINVAL);
                         }
@@ -1777,12 +1827,14 @@ impl Prepared {
                     Command::Compute(compute) => {
                         let range = check_compute(
                             &mut scratch.batch,
-                            context,
                             &compute.cmd,
-                            &compute.attachments,
+                            compute.attachments.slice(&attachments),
                         )?;
-                        compute.scs =
-                            check_compute_ray(&mut scratch.batch, context, &compute.ray)?;
+                        compute.scs = check_compute_ray(
+                            &mut scratch.batch,
+                            context,
+                            &compute.ray,
+                        )?;
                         if cdm_count >= scratch.cdm_ranges.len() {
                             return Err(EINVAL);
                         }
@@ -1825,13 +1877,28 @@ impl Prepared {
             }
         } else {
             let SpanProof { cache, scratch } = proof;
-            scratch
-                .batch
-                .flush_with_proof_parts(context.vm, cache, &mut scratch.missing)?;
+            scratch.batch.flush_with_cache(context.vm, cache)?;
+        }
+        let job_compute_scratch = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::Compute(c) if c.ray.scratch.enabled() => Some(c.ray.scratch),
+                _ => None,
+            })
+            .min_by_key(|scratch| scratch.pages());
+        if let Some(scratch) = job_compute_scratch {
+            for cmd in commands.iter_mut() {
+                if let Command::Compute(c) = cmd {
+                    if !c.ray.scratch.enabled() {
+                        c.ray.scratch = scratch;
+                    }
+                }
+            }
         }
         Ok(Submission {
             counts,
             commands,
+            attachments,
             orders,
         })
     }

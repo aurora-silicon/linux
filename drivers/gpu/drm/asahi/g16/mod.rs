@@ -251,6 +251,11 @@ pub(crate) struct Shared {
     pub(crate) crashed: AtomicBool,
     /// Set by the firmware's EP 0x20 event message; consumed by the poll work.
     pub(crate) evented: AtomicBool,
+    /// Serializes bound (`FAST_POLL_WORK`) and unbound (`UNBOUND_POLL_WORK`) poll passes so they
+    /// never contend on `Shared::state` when `active_flights` transitions across the threshold.
+    pub(crate) poll_running: AtomicBool,
+    /// Set when a second poll kick arrives while a poll pass is already running.
+    pub(crate) poll_again: AtomicBool,
     /// Set by external state changes (VM teardown, unstarted queue cancellation) so the next
     /// `poll_step()` re-evaluates `publish_checked()` even while unrelated flights are active.
     pub(crate) publish_wake: AtomicBool,
@@ -293,16 +298,20 @@ pub(crate) struct Shared {
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
     /// registers and nothing is published.
     pub(crate) sleeping: AtomicBool,
+    /// Serializes sleep transitions with poll work enqueues from any context.
+    #[pin]
+    poll_lock: poll::PollLock,
     /// Firmware recovery is active under `Shared::state` (may sleep up to 1000 ms).
     pub(crate) recovering: AtomicBool,
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) has been quarantined.
     pub(crate) base_compute_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: AtomicU32,
+    pub(crate) quarantined_compute_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) quarantined_compute_uma_mask: AtomicU32,
-    /// Round-robin cursor assigning each non-SCS compute VM a slot in `0..COMPUTE_UMA_SLOTS`.
-    pub(crate) next_compute_uma_slot: AtomicU32,
+    /// Serializes physical UMA selection and reservation across all VM caches.
+    #[pin]
+    pub(crate) next_compute_uma_slot: Mutex<u32>,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: Arc<[AtomicU32; hw::sizes::COMPUTE_UMA_SLOTS]>,
     /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) has been quarantined.
@@ -421,9 +430,8 @@ impl WorkItem<UNBOUND_POLL_WORK> for Shared {
 
 impl Shared {
     /// Records the submitting CPU and burst cadence for completion placement and wait hints.
-    /// Runs in process context during SUBMIT; keeps `events_unbound` pinned to the submitter's
-    /// CPU cluster so pipelined completion polls stay on the same cluster (avoiding E-core
-    /// wake bounces while still sparing the submitter CPU itself).
+    /// Runs in process context during SUBMIT. Restricts `events_unbound` on a best-effort basis
+    /// to the submitter's CPU cluster, which includes the submitting CPU.
     pub(crate) fn note_submitter(&self) {
         let cpu = kernel::cpu::CpuId::current();
         self.submitter.store(cpu.as_u32(), Ordering::Relaxed);
@@ -671,6 +679,8 @@ impl Gpu {
                 wedged_notified: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 evented: AtomicBool::new(false),
+                poll_running: AtomicBool::new(false),
+                poll_again: AtomicBool::new(false),
                 publish_wake: AtomicBool::new(false),
                 closed_vm_reclaim: AtomicBool::new(false),
                 submitter: AtomicU32::new(u32::MAX),
@@ -689,11 +699,12 @@ impl Gpu {
                 rtkit_buffer: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
+                poll_lock <- poll::PollLock::new(),
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
-                quarantined_compute_mask: AtomicU32::new(0),
+                quarantined_compute_mask: AtomicU64::new(0),
                 quarantined_compute_uma_mask: AtomicU32::new(0),
-                next_compute_uma_slot: AtomicU32::new(0),
+                next_compute_uma_slot <- new_mutex!(0, "g16::compute_uma_slot"),
                 compute_uma_slot_users,
                 base_render_quarantined: AtomicBool::new(false),
                 quarantined_pb_mask: AtomicU32::new(0),
@@ -786,11 +797,13 @@ impl Firmware {
             let recovery = recovery::Recovery::new()?;
             let render_cmds = resources::RenderCmds::new()?;
             let compute_cmds = resources::ComputeCmds::new()?;
+            let compute_uma_pool = resources::ComputeUmaPool::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
+                compute_uma_pool,
                 render_uma_pool,
                 pb_record_pool,
             );

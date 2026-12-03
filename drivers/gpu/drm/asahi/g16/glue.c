@@ -32,6 +32,24 @@
 
 #include "glue.h"
 
+void asahi_g16_poll_lock_init(raw_spinlock_t *lock)
+{
+	raw_spin_lock_init(lock);
+}
+
+unsigned long asahi_g16_poll_lock(raw_spinlock_t *lock)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(lock, flags);
+	return flags;
+}
+
+void asahi_g16_poll_unlock(raw_spinlock_t *lock, unsigned long flags)
+{
+	raw_spin_unlock_irqrestore(lock, flags);
+}
+
 bool asahi_g16_board(void);
 int asahi_g16_hold_power(struct device *dev);
 bool asahi_g16_ram_disjoint(u64 start, u64 size);

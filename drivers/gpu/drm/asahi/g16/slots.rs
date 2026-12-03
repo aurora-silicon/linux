@@ -126,7 +126,7 @@ pub(crate) struct ComputeSlot {
     pub(crate) barrier: Arc<FwObject>,
     pub(crate) context_store: Arc<FwObject>,
     pub(crate) aux: Arc<FwObject>,
-    /// Per-unit UMA manager/pool for SCS units; `None` for non-SCS units using `SharedComputeUma`.
+    /// Per-unit UMA manager and pool, absent when the VM supplies a shared descriptor.
     pub(crate) private_uma: Option<PrivateComputeUma>,
 }
 
@@ -243,6 +243,7 @@ impl ComputeSlot {
 
     /// Unit `k` at `placement` bound to hardware ledger slot `hw_slot`, around the device-lifetime
     /// command records `cmds` of `hw_slot`.
+    #[allow(dead_code)]
     pub(crate) fn new_in(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -281,7 +282,7 @@ impl ComputeSlot {
         )?;
         let page_list = alloc(
             o,
-            0x4000,
+            client::COMPUTE_LIST_SIZE as usize,
             sh,
             Client::nc(state + client::COMPUTE_LIST_OFF),
             0,
@@ -306,7 +307,7 @@ impl ComputeSlot {
             its: alloc(o, 16, sh, None, 0, false)?,
             preempt: alloc(
                 o,
-                0x4000,
+                client::COMPUTE_PREEMPT_SIZE as usize,
                 sh,
                 Client::nc(state + client::COMPUTE_PREEMPT_OFF),
                 0,
@@ -317,7 +318,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                client::COMPUTE_CONTEXT_SIZE as usize,
                 sh,
                 Client::nc(state + client::COMPUTE_CONTEXT_OFF),
                 0,
@@ -325,7 +326,7 @@ impl ComputeSlot {
             )?,
             aux: alloc(
                 o,
-                0x4000,
+                client::COMPUTE_AUX_SIZE as usize,
                 sh,
                 Client::nc(state + client::COMPUTE_AUX_OFF),
                 0,
@@ -344,19 +345,27 @@ impl ComputeSlot {
         })
     }
 
-    /// Unit `k` sharing its VM's [`super::resources::SharedComputeUma`] descriptor and pool.
-    /// Keeps no reference to any specific UMA slot so the VM can migrate on quarantine without
-    /// rebuilding per-unit arenas.
-    pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
+    /// Unit `k` at `placement` sharing its VM's [`super::resources::SharedComputeUma`]
+    /// descriptor and pool. Keeps no reference to any specific UMA slot so the VM can migrate on
+    /// quarantine without rebuilding per-unit arenas.
+    pub(crate) fn new_shared_placed(
+        o: &mut Objects,
+        k: u64,
+        placement: Placement,
+        cmds: &UnitCmds,
+    ) -> Result<Self> {
+        placement.check()?;
         let sh = Class::Shared;
-        let state = Placement::Base.state(k);
         Ok(Self {
             its: alloc(o, 16, sh, None, 0, false)?,
             preempt: alloc(
                 o,
-                0x4000,
+                client::COMPUTE_PREEMPT_SIZE as usize,
                 sh,
-                Client::nc(state + client::COMPUTE_PREEMPT_OFF),
+                Client::nc(match placement {
+                    Placement::Base => client::compute_preempt(k),
+                    Placement::Scs { .. } => placement.state(k) + client::COMPUTE_PREEMPT_OFF,
+                }),
                 0,
                 false,
             )?,
@@ -365,9 +374,12 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                client::COMPUTE_CONTEXT_SIZE as usize,
                 sh,
-                Client::nc(state + client::COMPUTE_CONTEXT_OFF),
+                Client::nc(match placement {
+                    Placement::Base => client::compute_context(k),
+                    Placement::Scs { .. } => placement.state(k) + client::COMPUTE_CONTEXT_OFF,
+                }),
                 0,
                 false,
             )?,
@@ -375,12 +387,22 @@ impl ComputeSlot {
                 o,
                 0x4000,
                 sh,
-                Client::nc(state + client::COMPUTE_AUX_OFF),
+                Client::nc(match placement {
+                    Placement::Base => client::compute_aux(k),
+                    Placement::Scs { .. } => placement.state(k) + client::COMPUTE_AUX_OFF,
+                }),
                 0,
                 false,
             )?,
             private_uma: None,
         })
+    }
+
+    /// Base-placed unit `k` sharing its VM's [`super::resources::SharedComputeUma`] descriptor
+    /// and pool.
+    #[allow(dead_code)]
+    pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
+        Self::new_shared_placed(o, k, Placement::Base, cmds)
     }
 
     /// Per-unit UMA manager/pool for SCS units (`EINVAL` on shared-UMA units).
@@ -542,14 +564,7 @@ impl PassSlot {
             alloc(o, 0x4000, sh, Client::nc(client::PRE2_PAGE + off), 0, false)?,
             GFP_KERNEL,
         )?;
-        let tpc = alloc(
-            o,
-            tpc as usize,
-            sh,
-            Client::nc(client::TPC + off),
-            0,
-            false,
-        )?;
+        let tpc = alloc(o, tpc as usize, sh, Client::nc(client::TPC + off), 0, false)?;
         let tilemap = alloc(
             o,
             tilemap as usize,
@@ -791,16 +806,11 @@ pub(crate) struct ComputeOwners {
     /// VM-free firmware leases keeping each hardware compute UMA slot's `descriptor` + `counter`
     /// mapped in context-0 UAT across closed-VM reclaim until a later compute retirement
     /// overwrites firmware `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
-    retained_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UMA_SLOTS],
-    pending_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UNITS],
+    retained_uma: [Option<ComputeUmaRetain>; sizes::COMPUTE_UMA_SLOTS],
+    pending_uma: [Option<ComputeUmaRetain>; sizes::COMPUTE_UNITS],
     pending_uma_slot: [usize; sizes::COMPUTE_UNITS],
-    /// In-flight VM-shared compute UMA backing (`None` for private/SCS units). Dropped on clean
-    /// retirement (`retained_uma[slot]` keeps the VM-free `FwLease`) and moved into
-    /// `quarantined_shared_uma[slot]` on abort so an aborted flight's 32 MiB pool stays mapped
-    /// until reboot while the VM migrates to a fresh slot.
+    /// Held through publication, or permanently on an aborted ledger entry.
     pending_shared_uma: [Option<Arc<super::resources::SharedComputeUma>>; sizes::COMPUTE_UNITS],
-    quarantined_shared_uma:
-        [Option<Arc<super::resources::SharedComputeUma>>; sizes::COMPUTE_UMA_SLOTS],
     /// Last retired hardware compute UMA slot index on each unit (`COMPUTE_UMA_SLOTS` = unset),
     /// forcing a full work write when a VM migrates to a fresh UMA slot.
     owner_uma_slot: [usize; sizes::COMPUTE_UNITS],
@@ -810,6 +820,22 @@ pub(crate) struct ComputeOwners {
     scrub_full: [bool; sizes::COMPUTE_UNITS],
     /// Whether the most recent claim of each compute unit required a full scrub/work write.
     last_full: [bool; sizes::COMPUTE_UNITS],
+}
+
+/// Hardware compute UMA descriptor/counter retention lease keeping firmware's global
+/// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]` mapped across closed-VM reclaim until overwritten.
+enum ComputeUmaRetain {
+    #[allow(dead_code)]
+    Private(Arc<FwLease>),
+    Shared(Arc<super::resources::ComputeUmaLease>),
+}
+
+impl ComputeUmaRetain {
+    fn quarantine(&self) {
+        if let Self::Shared(lease) = self {
+            lease.quarantine();
+        }
+    }
 }
 
 /// Bitmask of valid hardware compute UMA slot indices (`0..sizes::COMPUTE_UMA_SLOTS`).
@@ -1089,7 +1115,6 @@ impl Slots {
                     pending_uma: [const { None }; sizes::COMPUTE_UNITS],
                     pending_uma_slot: [sizes::COMPUTE_UMA_SLOTS; sizes::COMPUTE_UNITS],
                     pending_shared_uma: [const { None }; sizes::COMPUTE_UNITS],
-                    quarantined_shared_uma: [const { None }; sizes::COMPUTE_UMA_SLOTS],
                     owner_uma_slot: [sizes::COMPUTE_UMA_SLOTS; sizes::COMPUTE_UNITS],
                     uma_quarantined: 0,
                     scrub_full: [true; sizes::COMPUTE_UNITS],
@@ -1152,11 +1177,11 @@ impl Slots {
         self.compute.lifetime.exhausted_within(n)
     }
     /// Whether none of the compute units in `mask` (bit `k` -> unit `k`) can ever be claimed.
-    pub(crate) fn compute_exhausted_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn compute_exhausted_in_mask(&self, mask: u64) -> bool {
         self.compute.lifetime.exhausted_in_mask(mask)
     }
     /// Bitmask of permanently quarantined compute units (`0..COMPUTE_UNITS`).
-    pub(crate) fn quarantined_compute_mask(&self) -> u32 {
+    pub(crate) fn quarantined_compute_mask(&self) -> u64 {
         self.compute.lifetime.quarantined_mask()
     }
     pub(crate) fn render_exhausted(&self) -> bool {
@@ -1179,15 +1204,23 @@ impl Slots {
             .any_quarantined_within(super::resources::BASE_RENDER_SLOTS)
     }
     pub(crate) fn lifetime_counts(&self) -> [super::pools::lifetime::Counts; 2] {
-        [self.compute.lifetime.counts(), self.render.lifetime.counts()]
+        [
+            self.compute.lifetime.counts(),
+            self.render.lifetime.counts(),
+        ]
     }
     /// Whether one of the first `n` compute units can be claimed now.
     #[allow(dead_code)]
     pub(crate) fn compute_available(&self, n: usize) -> bool {
         (0..n.min(sizes::COMPUTE_UNITS)).any(|k| self.compute.lifetime.available(k))
     }
+    pub(crate) fn unavailable_compute_mask(&self) -> u64 {
+        (0..sizes::COMPUTE_UNITS).fold(0, |mask, k| {
+            mask | (u64::from(!self.compute.lifetime.available(k)) << k)
+        })
+    }
     /// Whether any compute unit in `mask` can be claimed now.
-    pub(crate) fn compute_available_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn compute_available_in_mask(&self, mask: u64) -> bool {
         let mut rem = mask;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
@@ -1202,11 +1235,11 @@ impl Slots {
     /// Pipe 0 may claim any bit in `mask`; secondary pipes stay in
     /// `PIPE1_COMPUTE_START..COMPUTE_UNITS` so `0..PIPE1_COMPUTE_START` only ever hold pipe-0
     /// leases.
-    pub(crate) fn compute_available_in_mask_for_pipe(&self, mask: u32, pipe: usize) -> bool {
+    pub(crate) fn compute_available_in_mask_for_pipe(&self, mask: u64, pipe: usize) -> bool {
         let allowed = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         self.compute_available_in_mask(allowed)
     }
@@ -1214,10 +1247,10 @@ impl Slots {
     #[allow(dead_code)]
     pub(crate) fn compute_available_for_pipe(&self, n: usize, pipe: usize) -> bool {
         let limit = n.min(sizes::COMPUTE_UNITS);
-        let mask = if limit >= 32 {
-            u32::MAX
+        let mask = if limit >= 64 {
+            u64::MAX
         } else {
-            (1u32 << limit) - 1
+            (1u64 << limit) - 1
         };
         self.compute_available_in_mask_for_pipe(mask, pipe)
     }
@@ -1428,11 +1461,11 @@ impl Slots {
         self.free_compute_in_for_pipe(n, 0)
     }
     /// Available compute units in `mask` eligible for `pipe`.
-    pub(crate) fn free_compute_in_mask_for_pipe(&self, mask: u32, pipe: usize) -> u32 {
+    pub(crate) fn free_compute_in_mask_for_pipe(&self, mask: u64, pipe: usize) -> u32 {
         let mut rem = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         let mut count = 0u32;
         while rem != 0 {
@@ -1448,10 +1481,10 @@ impl Slots {
     #[allow(dead_code)]
     pub(crate) fn free_compute_in_for_pipe(&self, n: usize, pipe: usize) -> u32 {
         let limit = n.min(sizes::COMPUTE_UNITS);
-        let mask = if limit >= 32 {
-            u32::MAX
+        let mask = if limit >= 64 {
+            u64::MAX
         } else {
-            (1u32 << limit) - 1
+            (1u64 << limit) - 1
         };
         self.free_compute_in_mask_for_pipe(mask, pipe)
     }
@@ -1527,18 +1560,18 @@ impl Slots {
         let allowed = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         if allowed == 0 {
             return Ok(None);
         }
         let n = sizes::COMPUTE_UNITS;
         let base_cursor = (self.cursor as usize) % n;
-        let p0_mask = (1u32 << sizes::PIPE1_COMPUTE_START) - 1;
+        let p0_mask = (1u64 << sizes::PIPE1_COMPUTE_START) - 1;
         // On pipe 0, prefer pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) before spilling
         // into secondary-pipe units (`PIPE1_COMPUTE_START..COMPUTE_UNITS`) so concurrent
         // secondary pipes keep maximum unit headroom.
-        let tiers: [u32; 2] = if pipe == 0 {
+        let tiers: [u64; 2] = if pipe == 0 {
             [allowed & p0_mask, allowed & !p0_mask]
         } else {
             [allowed, 0]
@@ -1552,7 +1585,7 @@ impl Slots {
                 }
                 for i in 0..n {
                     let k = (base_cursor + i) % n;
-                    if (tier & (1u32 << k)) != 0
+                    if (tier & (1u64 << k)) != 0
                         && !self.compute.scrub_full[k]
                         && self.compute.owner[k]
                             .as_ref()
@@ -1572,7 +1605,7 @@ impl Slots {
                     }
                     for i in 0..n {
                         let k = (base_cursor + i) % n;
-                        if (tier & (1u32 << k)) != 0
+                        if (tier & (1u64 << k)) != 0
                             && self.compute.owner[k].is_none()
                             && self.compute.lifetime.claim(k)
                         {
@@ -1591,7 +1624,7 @@ impl Slots {
                 }
                 for i in 0..n {
                     let k = (base_cursor + i) % n;
-                    if (tier & (1u32 << k)) != 0 && self.compute.lifetime.claim(k) {
+                    if (tier & (1u64 << k)) != 0 && self.compute.lifetime.claim(k) {
                         chosen = Some(k);
                         break 'any;
                     }
@@ -1972,7 +2005,7 @@ impl Slots {
         self.compute.pending_owner[k] = Some(vm.clone());
         self.compute.pending_arena[k] = resources.compute_arena(k);
         if let Some(shared) = resources.shared_compute_uma() {
-            self.compute.pending_uma[k] = Some(shared.uma_lease.clone());
+            self.compute.pending_uma[k] = Some(ComputeUmaRetain::Shared(shared.uma_lease.clone()));
             self.compute.pending_uma_slot[k] = shared.uma_slot_idx;
             self.compute.pending_shared_uma[k] = Some(shared.clone());
         } else if let Some(private) = resources
@@ -1980,7 +2013,7 @@ impl Slots {
             .ok()
             .and_then(|unit| unit.private_uma.as_ref())
         {
-            self.compute.pending_uma[k] = Some(private.uma_lease());
+            self.compute.pending_uma[k] = Some(ComputeUmaRetain::Private(private.uma_lease()));
             self.compute.pending_uma_slot[k] = private.uma_slot_idx();
             self.compute.pending_shared_uma[k] = None;
         } else {
@@ -2111,7 +2144,7 @@ impl Slots {
             }
             if let Some(cell) = self.compute.pending_uma.get_mut(k as usize) {
                 if let Some(shared) = resources.shared_compute_uma() {
-                    *cell = Some(shared.uma_lease.clone());
+                    *cell = Some(ComputeUmaRetain::Shared(shared.uma_lease.clone()));
                     self.compute.pending_uma_slot[k as usize] = shared.uma_slot_idx;
                     self.compute.pending_shared_uma[k as usize] = Some(shared.clone());
                 } else if let Some(private) = resources
@@ -2119,7 +2152,7 @@ impl Slots {
                     .ok()
                     .and_then(|unit| unit.private_uma.as_ref())
                 {
-                    *cell = Some(private.uma_lease());
+                    *cell = Some(ComputeUmaRetain::Private(private.uma_lease()));
                     self.compute.pending_uma_slot[k as usize] = private.uma_slot_idx();
                     self.compute.pending_shared_uma[k as usize] = None;
                 } else {
@@ -2242,12 +2275,17 @@ impl Slots {
             self.compute.lifetime.quarantine(k as usize);
             let slot = self.compute.pending_uma_slot[k as usize];
             if slot < sizes::COMPUTE_UMA_SLOTS {
+                // A passed abort cannot displace the proven table owner. Keep its
+                // retained lease and this permanently quarantined unit's pending leases.
                 self.compute.uma_quarantined |= 1u32 << slot;
-                if let Some(lease) = self.compute.pending_uma[k as usize].take() {
-                    self.compute.retained_uma[slot] = Some(lease);
+                if let Some(retained) = &self.compute.retained_uma[slot] {
+                    retained.quarantine();
                 }
-                if let Some(shared) = self.compute.pending_shared_uma[k as usize].take() {
-                    self.compute.quarantined_shared_uma[slot] = Some(shared);
+                if let Some(lease) = &self.compute.pending_uma[k as usize] {
+                    lease.quarantine();
+                }
+                if let Some(shared) = &self.compute.pending_shared_uma[k as usize] {
+                    shared.uma_lease.quarantine();
                 }
             }
             self.compute.pending_retarget[k as usize] = None;

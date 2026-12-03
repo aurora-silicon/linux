@@ -127,6 +127,10 @@ pub(crate) struct ComputeGraph {
     /// Uncached service stamp cell the firmware stores each finished command's target into
     /// (work +0x800); the host reads completions here, never from the cached notifier page.
     pub(crate) user_stamp: Arc<FwObject>,
+    /// ASC-cached (`Class::FwCoherent`) internal firmware stage stamp, matching macOS 26B123.
+    /// Normal host completion polling and diagnostics read uncached `user_stamp`. The watchdog
+    /// and phase-1 recovery synchronize `fw_stamp`, as do post-recovery suspect flights whose
+    /// service stamp has not settled.
     pub(crate) fw_stamp: Arc<FwObject>,
 }
 
@@ -137,6 +141,7 @@ struct QueueSession {
     fw_stamp: Option<Arc<FwObject>>,
 }
 impl QueueSession {
+    #[allow(dead_code)]
     fn new(o: &mut Objects) -> Result<Self> {
         Self::new_with(o, Some(Class::Shared))
     }
@@ -233,7 +238,7 @@ impl ComputeGraphSession {
             notifier: alloc(o, 0x1000, Class::FwCached, None, 0, false)?,
             threshold: alloc(o, 24, Class::Fw, None, 0, false)?,
             job_list: alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
-            q: QueueSession::new(o)?,
+            q: QueueSession::new_with(o, None)?,
         })
     }
     fn finish(self, rings: &mut Objects, sched_ctx: Arc<FwObject>) -> Result<ComputeGraph> {
@@ -287,6 +292,10 @@ pub(crate) struct RenderGraph {
     /// TA and FS service stamp cells, uncached and apart from the notifier page: the firmware
     /// stores the stamp of the newest finished draw here, and render receipts read them.
     pub(crate) user_stamp: [Arc<FwObject>; 2],
+    /// ASC-cached (`Class::FwCoherent`) internal TA and FS firmware stage stamps, matching
+    /// macOS 26B123. Normal host completion polling and diagnostics read uncached
+    /// `user_stamp`. The watchdog and phase-1 recovery snapshots synchronize the TA stamp.
+    /// Post-recovery suspect flights synchronize either stage whose service stamp is pending.
     pub(crate) fw_stamp: [Arc<FwObject>; 2],
     pub(crate) sched_ctx: Arc<FwObject>,
     /// Whole page: TA record +0, FS +0x200. TA work names this page's TA record, which stays
@@ -314,7 +323,7 @@ struct RenderGraphSession {
 impl RenderGraphSession {
     fn new(o: &mut Objects) -> Result<Self> {
         Ok(Self {
-            ta: QueueSession::new(o)?,
+            ta: QueueSession::new_with(o, None)?,
             fs: QueueSession::new_with(o, None)?,
             notifier: alloc(o, 0x1000, Class::Fw, None, 0, false)?,
             fs_notifier: alloc(o, 0x1000, Class::FwCached, None, 0, false)?,

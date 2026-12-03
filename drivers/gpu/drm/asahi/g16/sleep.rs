@@ -102,6 +102,8 @@ impl Shared {
 
     /// With the sleeping flag set, joins whatever may be reading the firmware's registers.
     fn join_workers(self: &Arc<Self>) {
+        // set_poll_sleeping() closed all poll enqueues and released the lock before we
+        // wait for callbacks, which may have tried to enqueue another poll.
         // Dropping the handle cancels an expiry that's still pending.
         self.cancel_resnap();
         // SAFETY: An initialized, pinned delayed work of this Shared. A pending callback owned
@@ -200,13 +202,13 @@ impl Shared {
         }
         if self.crashed.load(Ordering::Acquire) {
             // Nothing to save: the domain only has to be off for the sleep.
-            self.sleeping.store(true, Ordering::Release);
+            self.set_poll_sleeping(true);
             self.join_workers();
             self.lower_domain();
             return Ok(());
         }
         self.wait_quiet(now_ns().saturating_add(DRAIN_NS))?;
-        self.sleeping.store(true, Ordering::Release);
+        self.set_poll_sleeping(true);
         self.join_workers();
         let left = {
             let mut state = self.state.lock();
@@ -230,7 +232,7 @@ impl Shared {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.feed.resume();
-                self.sleeping.store(false, Ordering::Release);
+                self.set_poll_sleeping(false);
                 self.poll_now();
                 Err(error)
             }
@@ -262,7 +264,7 @@ impl Shared {
                 _ => self.raise_domain(),
             }
         };
-        self.sleeping.store(false, Ordering::Release);
+        self.set_poll_sleeping(false);
         match result {
             Ok(()) => {
                 dev_info!(
@@ -309,7 +311,7 @@ impl Gpu {
                 "sleep refused before the commit: GPU firmware never stopped\n"
             );
             self.shared.feed.resume();
-            self.shared.sleeping.store(false, Ordering::Release);
+            self.shared.set_poll_sleeping(false);
             self.shared.poll_now();
             return;
         }

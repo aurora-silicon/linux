@@ -31,10 +31,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
-    c_str,
-    cpu::CpuId,
-    cpumask::Cpumask,
-    device,
+    c_str, device,
     dma_fence::Fence,
     drm::sched,
     new_mutex,
@@ -98,6 +95,8 @@ pub(crate) struct Job {
     pub(crate) vm: Arc<VmState>,
     /// Validated commands, in submission order (at most 64).
     pub(crate) commands: Commands,
+    /// Flat validated attachment pool indexed by each command's `AttachmentRange`.
+    pub(crate) attachments: KVec<kernel::uapi::drm_asahi_attachment>,
     /// Any command traces rays or builds acceleration structures (`Command::long`).
     long: bool,
     pub(crate) resources: super::resources::Prepared,
@@ -142,6 +141,7 @@ impl Job {
         queue: Arc<QueueState>,
         vm: Arc<VmState>,
         commands: Commands,
+        attachments: KVec<kernel::uapi::drm_asahi_attachment>,
         orders: Orders,
         resources: super::resources::Prepared,
         fence: JobFence,
@@ -165,6 +165,7 @@ impl Job {
                 queue,
                 vm,
                 commands,
+                attachments,
                 long,
                 orders,
                 resources,
@@ -338,31 +339,60 @@ impl Job {
         self.orders.get(index as usize).copied()
     }
 
-    /// Whether command `index` is a ready, barrier-free compute command continuing a compute
-    /// horizon at queue-local compute ordinal `expected`.
-    pub(crate) fn can_fold_horizon_cmd(&self, index: u32, expected: u64) -> bool {
+    /// The next 64 ordinals, starting at the oldest unfinished command, fit in the
+    /// retirement window even if all but that command retire on another pipe.
+    fn compute_in_retirement_window(completed: u64, sequence: u64) -> bool {
+        sequence > completed && sequence - completed <= u64::from(u64::BITS)
+    }
+
+    /// Whether command `index` is a ready compute command continuing a compute horizon at
+    /// queue-local compute ordinal `expected`. When `allow_same_pipe_wait` is true, a same-queue
+    /// compute-to-compute barrier (`wait_through[COMPUTE] < expected`) on a `NO_QUERY_ACCESS`
+    /// dispatch also folds because the CDM ring executes consecutive commands on one pipe in
+    /// strict FIFO order.
+    pub(crate) fn can_fold_horizon_cmd(
+        &self,
+        index: u32,
+        expected: u64,
+        allow_same_pipe_wait: bool,
+    ) -> bool {
         if !self.fw_waits.is_empty()
             || self.terminal_retired.load(Ordering::Acquire)
             || self.vm.status.get() != 0
         {
             return false;
         }
-        let Some(Command::Compute(_)) = self.commands.get(index as usize) else {
+        let Some(Command::Compute(c)) = self.commands.get(index as usize) else {
             return false;
         };
         let Some(order) = self.orders.get(index as usize) else {
             return false;
         };
+        let wait_ok = order.wait_through[super::command::RENDER].is_none()
+            && (order.wait_through[super::command::COMPUTE].is_none()
+                || (allow_same_pipe_wait
+                    && !c.query_access
+                    && order.wait_through[super::command::COMPUTE]
+                        .is_some_and(|last| last < expected)));
         order.engine == super::command::COMPUTE
             && order.sequence == expected
-            && order.wait_through == [None, None]
+            && Self::compute_in_retirement_window(
+                self.queue.completed[super::command::COMPUTE].load(Ordering::Acquire),
+                expected,
+            )
+            && wait_ok
             && self.queue.check(order).is_ok()
             && super::fence::check_dependencies(&self.inputs).is_ok()
     }
 
-    /// Whether every command of this job is a ready, barrier-free compute command continuing
-    /// sequentially from `first_expected`.
-    pub(crate) fn can_fold_horizon_job(&self, first_expected: u64) -> bool {
+    /// Whether every command of this job is a ready compute command continuing sequentially from
+    /// `first_expected` (allowing same-pipe `NO_QUERY_ACCESS` compute-to-compute waits when
+    /// `allow_same_pipe_wait` is set).
+    pub(crate) fn can_fold_horizon_job(
+        &self,
+        first_expected: u64,
+        allow_same_pipe_wait: bool,
+    ) -> bool {
         let count = self.progress.count();
         if count == 0
             || !self.fw_waits.is_empty()
@@ -373,19 +403,92 @@ impl Job {
         {
             return false;
         }
+        let completed = self.queue.completed[super::command::COMPUTE].load(Ordering::Acquire);
         for k in 0..count {
             let Some(expected) = first_expected.checked_add(u64::from(k)) else {
                 return false;
             };
-            let Some(Command::Compute(_)) = self.commands.get(k as usize) else {
+            let Some(Command::Compute(c)) = self.commands.get(k as usize) else {
                 return false;
             };
             let Some(order) = self.orders.get(k as usize) else {
                 return false;
             };
+            let wait_ok = order.wait_through[super::command::RENDER].is_none()
+                && (order.wait_through[super::command::COMPUTE].is_none()
+                    || (allow_same_pipe_wait
+                        && !c.query_access
+                        && order.wait_through[super::command::COMPUTE]
+                            .is_some_and(|last| last < expected)));
             if order.engine != super::command::COMPUTE
                 || order.sequence != expected
-                || order.wait_through != [None, None]
+                || !Self::compute_in_retirement_window(completed, expected)
+                || !wait_ok
+                || self.queue.check(order).is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether every command of this job is a ready compute command continuing sequentially from
+    /// `first_expected` on its queue, allowing compute-only cross-queue `fw_waits` when every
+    /// command opts out of query access (caller verifies every `fw_wait` is satisfied on the
+    /// same CDM pipe).
+    pub(crate) fn can_fold_chained_compute_job(
+        &self,
+        first_expected: u64,
+        allow_same_pipe_wait: bool,
+    ) -> bool {
+        let count = self.progress.count();
+        if count == 0
+            || self.progress.sent() != 0
+            || self.terminal_retired.load(Ordering::Acquire)
+            || self.vm.status.get() != 0
+            || super::fence::check_dependencies(&self.inputs).is_err()
+        {
+            return false;
+        }
+        let has_fw_waits = !self.fw_waits.is_empty();
+        for wait in self.fw_waits.iter() {
+            if wait.is_failed() || wait.last_ordinal[super::command::RENDER].is_some() {
+                return false;
+            }
+            if let Some(seq) = wait.last_ordinal[super::command::COMPUTE] {
+                if wait
+                    .queue
+                    .cancelled_through(super::command::COMPUTE, seq)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        let completed = self.queue.completed[super::command::COMPUTE].load(Ordering::Acquire);
+        for k in 0..count {
+            let Some(expected) = first_expected.checked_add(u64::from(k)) else {
+                return false;
+            };
+            let Some(Command::Compute(c)) = self.commands.get(k as usize) else {
+                return false;
+            };
+            if has_fw_waits && c.query_access {
+                return false;
+            }
+            let Some(order) = self.orders.get(k as usize) else {
+                return false;
+            };
+            let wait_ok = order.wait_through[super::command::RENDER].is_none()
+                && (order.wait_through[super::command::COMPUTE].is_none()
+                    || (allow_same_pipe_wait
+                        && !c.query_access
+                        && order.wait_through[super::command::COMPUTE]
+                            .is_some_and(|last| last < expected)));
+            if order.engine != super::command::COMPUTE
+                || order.sequence != expected
+                || !Self::compute_in_retirement_window(completed, expected)
+                || !wait_ok
                 || self.queue.check(order).is_err()
             {
                 return false;
@@ -522,7 +625,13 @@ impl Job {
             .published
             .each_ref()
             .map(|value| value.load(Ordering::Acquire));
-        if !order.ready(completed, published) {
+        if !order.ready(completed, published)
+            || (order.engine == super::command::COMPUTE
+                && !Self::compute_in_retirement_window(
+                    completed[super::command::COMPUTE],
+                    order.sequence,
+                ))
+        {
             return Err(EAGAIN);
         }
         Ok(())
@@ -557,7 +666,7 @@ impl Job {
         // sequence order. Record published out-of-order full receipts above `completed + 1`
         // in `compute_ooo` and advance `completed[COMPUTE]` across contiguous retired runs.
         let completed = self.queue.completed[super::command::COMPUTE].load(Ordering::Acquire);
-        if order.sequence <= completed {
+        if !Self::compute_in_retirement_window(completed, order.sequence) {
             return Err(EIO);
         }
         if order.sequence == completed + 1 {
@@ -578,7 +687,7 @@ impl Job {
         }
         let published = self.queue.published[super::command::COMPUTE].load(Ordering::Acquire);
         let shift = order.sequence - completed - 2;
-        if order.sequence > published || shift >= 64 {
+        if order.sequence > published {
             return Err(EIO);
         }
         let bit = 1u64 << shift;
@@ -794,12 +903,10 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     pub(crate) fn new(dev: &device::Device) -> Result<Self> {
-        // Keep drm_sched run/free work in the creating CPU's cluster (matching g17/job.rs).
-        // Completion work still follows the per-submit submitter_cpu, not queue creation, and
-        // an unbound workqueue restricted via apply_workqueue_attrs() falls back to
-        // wq_unbound_cpumask if the cluster goes offline (failing soft if restrict() errors).
-        let submit = workqueue::OwnedQueue::new_ordered_reclaim(c_str!("aurora_g16"))?;
-        let _ = submit.restrict(Cpumask::cluster_of(CpuId::current()));
+        // Run drm_sched's submit worker at WQ_HIGHPRI without pinning it to the queue-creation
+        // CPU cluster so queues created cold on an efficiency core are not trapped there when
+        // host-signalled dependencies wake from a performance core.
+        let submit = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?;
         let scheduler = sched::Scheduler::new_with_queues(
             dev,
             1,

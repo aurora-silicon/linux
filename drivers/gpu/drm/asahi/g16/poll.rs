@@ -28,6 +28,7 @@ use kernel::{
         },
         Delta, Jiffies, Monotonic,
     },
+    types::{NotThreadSafe, Opaque, ScopeGuard},
     workqueue::RawWorkItem,
 };
 
@@ -47,13 +48,64 @@ const HOUSEKEEPING_NS: u64 = 1_000_000;
 const ACTIVE_HOUSEKEEPING_NS: u64 = 5_000_000;
 /// Minimum interval between auxiliary log/ktrace/stats ring drains while flights are active.
 const AUX_DRAIN_NS: u64 = 10_000_000;
-/// Maximum trailing receipt polls after an EP 0x20 event (stepped 1/2/3/4/5 us, 45 us total).
-const EVENT_RETIRE_POLLS: u32 = 11;
+/// Maximum trailing receipt polls after an EP 0x20 event (300/500/750 ns + 1/2/3/4/5 us, ~46 us total).
+const EVENT_RETIRE_POLLS: u32 = 14;
 /// Maximum consecutive in-place EP 0x20 rechecks in `run_poll()` before yielding back to
 /// the workqueue so short bursts avoid extra worker round-trips without starving housekeeping.
 const MAX_EVENT_RECHECKS: u32 = 8;
 /// Minimum interval between 1-jiffy delayed-work safety backup rearms (2 ms).
 const BACKUP_REARM_NS: u64 = 2_000_000;
+
+/// Hardware classes that retired at least one flight during a `retire_once()` pass.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct RetiredClasses {
+    pub(crate) compute: bool,
+    pub(crate) render: bool,
+}
+
+impl RetiredClasses {
+    pub(crate) fn any(self) -> bool {
+        self.compute || self.render
+    }
+}
+
+extern "C" {
+    fn asahi_g16_poll_lock_init(lock: *mut bindings::raw_spinlock_t);
+    fn asahi_g16_poll_lock(lock: *mut bindings::raw_spinlock_t) -> c_ulong;
+    fn asahi_g16_poll_unlock(lock: *mut bindings::raw_spinlock_t, flags: c_ulong);
+}
+
+/// IRQ-safe lock used by the completion hrtimer and the sleep transition.
+#[pin_data]
+pub(super) struct PollLock {
+    #[pin]
+    inner: Opaque<bindings::raw_spinlock_t>,
+}
+
+// SAFETY: The pinned C raw spinlock can be owned by any task.
+unsafe impl Send for PollLock {}
+// SAFETY: The C raw spinlock supports concurrent use and is only accessed through its API.
+unsafe impl Sync for PollLock {}
+
+impl PollLock {
+    pub(super) fn new() -> impl PinInit<Self> {
+        pin_init!(Self {
+            inner <- Opaque::ffi_init(|lock| {
+                // SAFETY: `lock` points to uninitialized, pinned storage.
+                unsafe { asahi_g16_poll_lock_init(lock) };
+            }),
+        })
+    }
+
+    fn lock(&self) -> impl Drop + '_ {
+        // SAFETY: The lock is pinned and initialized.
+        let flags = unsafe { asahi_g16_poll_lock(self.inner.get()) };
+        ScopeGuard::new_with_data(NotThreadSafe, move |_| {
+            // SAFETY: The guard owns the lock and is dropped on the acquiring task.
+            unsafe { asahi_g16_poll_unlock(self.inner.get(), flags) };
+        })
+    }
+}
 
 impl_has_hr_timer! {
     impl HasHrTimer<Self> for Shared {
@@ -83,43 +135,82 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 impl Shared {
-    /// Schedules a delayed poll while idle so DVFS utilization decays to S1 and a held CLPC
-    /// memory/fabric floor expires cleanly after all flights drain.
-    fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
+    fn idle_power_poll_ms(firmware: &Firmware) -> Option<u32> {
         if firmware.recovery.failed().is_some() {
-            return;
+            return None;
         }
         let delay_ns = if firmware.power.clpc_holding() {
             super::power::policy::CLPC_IDLE_HOLD_NS
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
         } else {
-            return;
+            return None;
         };
-        self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
+        Some((delay_ns / 1_000_000) as u32)
     }
 
-    /// Queues the backup poll for idle housekeeping that a pass skipped inside its cadence, at
-    /// the end of that cadence. It may replace a later idle power poll: that pass runs the
-    /// housekeeping, including `service_power()`, and arms the power poll again.
-    fn queue_owed_housekeeping(self: &Arc<Self>, firmware: &Firmware) {
+    fn owed_housekeeping_ms(firmware: &Firmware) -> Option<u32> {
         if !firmware.engine.housekeeping_owed || firmware.recovery.failed().is_some() {
-            return;
+            return None;
         }
         let elapsed = now_ns().wrapping_sub(firmware.last_housekeeping_ns);
-        let ms = HOUSEKEEPING_NS.saturating_sub(elapsed).div_ceil(1_000_000) as u32;
-        self.mod_poll(kernel::time::msecs_to_jiffies(ms).max(1));
+        Some(HOUSEKEEPING_NS.saturating_sub(elapsed).div_ceil(1_000_000) as u32)
     }
 
-    /// One poll pass (the poll work item).
+    /// Schedules a delayed poll while idle so DVFS utilization decays to S1 and a held CLPC
+    /// memory/fabric floor expires cleanly after all flights drain.
+    fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
+        if let Some(ms) = Self::idle_power_poll_ms(firmware) {
+            self.mod_poll(kernel::time::msecs_to_jiffies(ms).max(1));
+        }
+    }
+
+    /// Serialized poll entry point: ensures bound (`FAST_POLL_WORK`) and unbound
+    /// (`UNBOUND_POLL_WORK`) workers never run concurrently and contend on `Shared::state`.
     pub(crate) fn run_poll(self: Arc<Self>) {
         // The domain may be off. The sleep's end queues a pass.
         if self.sleeping.load(Ordering::Acquire) {
             return;
         }
+        loop {
+            if self.poll_running.swap(true, Ordering::SeqCst) {
+                self.poll_again.store(true, Ordering::SeqCst);
+                if self.poll_running.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+            }
+            self.poll_again.store(false, Ordering::SeqCst);
+            self.run_poll_once();
+            self.poll_running.store(false, Ordering::SeqCst);
+            if self.sleeping.load(Ordering::Acquire) || self.crashed.load(Ordering::Acquire) {
+                break;
+            }
+            if !self.poll_again.swap(false, Ordering::SeqCst)
+                && !self.evented.load(Ordering::Acquire)
+                && !self.publish_wake.load(Ordering::Acquire)
+            {
+                break;
+            }
+        }
+    }
+
+    /// One serialized poll pass (the poll work item).
+    fn run_poll_once(self: &Arc<Self>) {
+        enum PostAction {
+            None,
+            RearmAfter(u32),
+            Rearm(bool),
+            Idle {
+                power_ms: Option<u32>,
+                owed_hk_ms: Option<u32>,
+                cancel_resnap: bool,
+            },
+            CancelResnap,
+        }
+
         let signalling = kernel::dma_fence::SignallingGuard::new();
         let mut evented = false;
-        let mut tail = 0u32;
+        let mut tail_start = None;
         let mut housekeeping_deferred = false;
         let mut step = 0u32;
         let mut rechecks = 0u32;
@@ -132,6 +223,7 @@ impl Shared {
             let mut scrubs = super::slots::ScrubBatch::new();
             let mut retry_tail = false;
             let mut poll_ok = true;
+            let mut post_action = PostAction::None;
             if let Some(firmware) = self.state.lock().as_deref_mut() {
                 if self.sleeping.load(Ordering::Acquire) {
                     return;
@@ -141,11 +233,11 @@ impl Shared {
                 }
                 if step == 0 {
                     evented = self.evented.swap(false, Ordering::AcqRel);
-                    tail = if evented { EVENT_RETIRE_POLLS } else { 0 };
+                    tail_start = evented.then_some(firmware.engine.stats.prefixes);
                 }
                 match firmware.poll_step(
                     evented,
-                    tail,
+                    tail_start,
                     &mut retry_tail,
                     &mut housekeeping_deferred,
                     &mut done,
@@ -154,31 +246,31 @@ impl Shared {
                     Ok(true) => {
                         let soon = firmware.engine.chan_wait || firmware.engine.short_repoll;
                         if firmware.engine.coalesce_deadline_ns != 0 && !soon {
+                            let max_us = super::hw::sizes::RENDER_COALESCE_WINDOW_US
+                                .max(super::hw::sizes::COALESCE_WINDOW_US);
                             let rem_us = (firmware
                                 .engine
                                 .coalesce_deadline_ns
                                 .saturating_sub(now_ns())
                                 .div_ceil(1000) as u32)
-                                .clamp(1, super::hw::sizes::COALESCE_WINDOW_US);
-                            self.rearm_after(rem_us.min(self.rearm_us(false)));
+                                .clamp(1, max_us);
+                            post_action = PostAction::RearmAfter(rem_us);
                         } else {
-                            self.rearm(soon);
+                            post_action = PostAction::Rearm(soon);
                         }
                     }
                     // Idle: arm a delayed poll while DVFS utilization is decaying or a CLPC
                     // floor hold is still pending so both expire cleanly to idle power.
                     Ok(false) => {
-                        self.arm_idle_power_poll(firmware);
-                        self.queue_owed_housekeeping(firmware);
-                        if firmware.recovery.failed().is_some() {
-                            self.cancel_resnap();
-                        } else {
-                            self.idle_resnap();
-                        }
+                        post_action = PostAction::Idle {
+                            power_ms: Self::idle_power_poll_ms(firmware),
+                            owed_hk_ms: Self::owed_housekeeping_ms(firmware),
+                            cancel_resnap: firmware.recovery.failed().is_some(),
+                        };
                     }
                     Err(error) => {
                         poll_ok = false;
-                        self.cancel_resnap();
+                        post_action = PostAction::CancelResnap;
                         firmware.fail_stop(error, &mut done);
                         self.fail_stop(error);
                     }
@@ -189,7 +281,40 @@ impl Shared {
                 scrubs = firmware.slots.stage_and_take_scrubs(allow_stage);
                 self.sync_active_flights(firmware);
             }
+            // Signal retired fences before timer/hrtimer/workqueue bookkeeping so waiters wake
+            // as soon as `Shared::state` drops.
             job::complete_all(done);
+            match post_action {
+                PostAction::None => {}
+                PostAction::RearmAfter(rem_us) => {
+                    self.rearm_after(rem_us.min(self.rearm_us(false)));
+                }
+                PostAction::Rearm(soon) => {
+                    self.rearm(soon);
+                }
+                PostAction::Idle {
+                    power_ms,
+                    owed_hk_ms,
+                    cancel_resnap,
+                } => {
+                    if self.active_flights.load(Ordering::Acquire) == 0 {
+                        if let Some(ms) = power_ms {
+                            self.mod_poll(kernel::time::msecs_to_jiffies(ms).max(1));
+                        }
+                        if let Some(ms) = owed_hk_ms {
+                            self.mod_poll(kernel::time::msecs_to_jiffies(ms).max(1));
+                        }
+                        if cancel_resnap {
+                            self.cancel_resnap();
+                        } else {
+                            self.idle_resnap();
+                        }
+                    }
+                }
+                PostAction::CancelResnap => {
+                    self.cancel_resnap();
+                }
+            }
             self.enqueue_scrubs(scrubs);
             self.queue_feed();
             if !retry_tail {
@@ -202,23 +327,34 @@ impl Shared {
                         rechecks += 1;
                         step = 0;
                         evented = false;
-                        tail = 0;
                         continue;
                     }
                     self.poll_now();
                 }
                 break;
             }
-            let delay_us = match step {
-                0 => 1,
-                1 => 2,
-                2 => 3,
-                3 => 4,
-                _ => 5,
+            let delay_ns: u64 = match step {
+                0 => 300,
+                1 => 500,
+                2 => 750,
+                3 => 1_000,
+                4 => 2_000,
+                5 => 3_000,
+                6 => 4_000,
+                _ => 5_000,
             };
-            tail -= 1;
             step += 1;
-            delay::udelay(Delta::from_micros(delay_us));
+            if step == EVENT_RETIRE_POLLS {
+                tail_start = None;
+            }
+            if delay_ns < 1_000 {
+                let until = now_ns().saturating_add(delay_ns);
+                while now_ns() < until {
+                    core::hint::spin_loop();
+                }
+            } else {
+                delay::udelay(Delta::from_micros((delay_ns / 1_000) as i64));
+            }
         }
 
         if housekeeping_deferred && !self.sleeping.load(Ordering::Acquire) {
@@ -252,6 +388,7 @@ impl Shared {
         if firmware.engine.shared.is_none() {
             firmware.engine.shared = Some(self.clone());
         }
+        let job_cmds = job.progress.count();
         let accepted = firmware.enqueue(job);
         if accepted.is_ok() && !self.sleeping.load(Ordering::Acquire) {
             let now = now_ns();
@@ -261,9 +398,9 @@ impl Shared {
             } else {
                 HOUSEKEEPING_NS
             };
-            let housekeeping_due =
+            let mut housekeeping_due =
                 now.wrapping_sub(firmware.last_housekeeping_ns) >= housekeeping_interval;
-            let was_evented = had_flights && self.evented.swap(false, Ordering::AcqRel);
+            let was_evented = self.evented.swap(false, Ordering::AcqRel) && had_flights;
             let recovery_pending = firmware.recovery_pending().unwrap_or(true);
             let mut retired_any = false;
             let mut restored_event = false;
@@ -272,15 +409,28 @@ impl Shared {
                 && (was_evented || recovery_pending || firmware.oldest_stamp_reached())
             {
                 let stage_before = firmware.events.stage_events;
+                let c_ev_before = firmware.events.compute_events;
+                let fs_ev_before = firmware.events.fs_events;
                 let term_before = firmware.oldest_terminal_events();
                 pub_res = firmware.session.transport().and_then(|()| {
-                    retired_any = firmware.retire_once(done)?;
+                    let retired = firmware.retire_once(done)?;
+                    retired_any = retired.any();
                     firmware.answer_growth()?;
                     if firmware.recovery.receipt_fault || recovery_pending {
                         firmware.check_hangs(done)?;
                     }
-                    if was_evented && !retired_any && !firmware.engine.flights.is_empty() {
-                        let non_terminal_only = term_before.is_some()
+                    let unretired_terminal_ev = (!retired.compute
+                        && firmware.events.compute_events != c_ev_before
+                        && firmware.engine.flights.iter().any(|f| f.computes != 0))
+                        || (!retired.render
+                            && firmware.events.fs_events != fs_ev_before
+                            && firmware.engine.flights.iter().any(|f| f.renders != 0));
+                    if was_evented
+                        && !firmware.engine.flights.is_empty()
+                        && (!retired_any || unretired_terminal_ev)
+                    {
+                        let non_terminal_only = !unretired_terminal_ev
+                            && term_before.is_some()
                             && firmware.events.stage_events != stage_before
                             && firmware.oldest_terminal_events() == term_before
                             && !firmware.oldest_stamp_reached()
@@ -295,24 +445,49 @@ impl Shared {
                 });
             }
             let mut coalesce_us = None;
+            let mut defer_async = false;
             if pub_res.is_ok() {
                 if retired_any || !had_flights {
                     firmware.reclaim_closed_vm_slots();
                 }
-                if !recovery_pending && !retired_any && !restored_event && had_flights {
+                if !recovery_pending && !restored_event && had_flights {
                     coalesce_us = firmware.defer_busy_coalesce(now);
                 }
                 if coalesce_us.is_none() {
-                    pub_res = if recovery_pending {
+                    let async_eligible = !recovery_pending
+                        && !firmware.engine.frozen
+                        && firmware.can_defer_async_publish(job_cmds);
+                    if async_eligible && !firmware.engine.flights.is_empty() {
+                        // GPU is already running an earlier flight: hand multi-pass encode and
+                        // WC-write publication to the high-priority unbound worker so SUBMIT
+                        // returns immediately without stalling the submitter thread.
+                        defer_async = true;
+                    } else if recovery_pending {
                         let r = firmware.publish(done);
                         if r.is_ok() {
                             firmware.last_housekeeping_ns = now;
                             firmware.last_aux_drain_ns = now;
                         }
-                        r
+                        pub_res = r;
+                    } else if async_eligible {
+                        // Idle GPU with a multi-pass job: publish and ring the doorbell for the
+                        // first prefix inline so the GPU starts immediately, then hand trailing
+                        // passes off to the high-priority unbound worker.
+                        pub_res = firmware.publish_one_checked(done);
+                        if pub_res.is_ok()
+                            && !firmware.engine.flights.is_empty()
+                            && !firmware.engine.pending.is_empty()
+                            && !firmware.engine.frozen
+                            && !firmware.engine.slot_wait
+                            && !firmware.engine.held_wait
+                            && !firmware.engine.chan_wait
+                            && !firmware.has_initbm_flight()
+                        {
+                            defer_async = true;
+                        }
                     } else {
-                        firmware.publish_checked(done)
-                    };
+                        pub_res = firmware.publish_checked(done);
+                    }
                 }
             }
             if pub_res.is_ok()
@@ -325,6 +500,14 @@ impl Shared {
                 firmware.fail_stop(error, done);
                 self.fail_stop(error);
             }
+            if !had_flights && !firmware.engine.flights.is_empty() {
+                // On an idle-to-active transition, let the upcoming EP 0x20 completion (or the
+                // already-armed `resnap` hrtimer for long flights) drive deferred housekeeping
+                // after waking userspace instead of kicking an immediate `FAST_POLL_WORK` onto the
+                // submitter CPU that contends on `Shared::state` while the single flight runs.
+                housekeeping_due = false;
+            }
+            self.sync_active_flights(firmware);
             if !firmware.engine.flights.is_empty() || firmware.engine.chan_wait {
                 // If an EP 0x20 event retired an older flight while later flights remain active,
                 // or arrived before the oldest receipt became visible, arm a short repoll so
@@ -334,7 +517,8 @@ impl Shared {
                 if let Some(us) = coalesce_us {
                     self.rearm_after(us.min(self.rearm_us(false)));
                 } else {
-                    let paced = !firmware.engine.frozen
+                    let paced = !defer_async
+                        && !firmware.engine.frozen
                         && !firmware.engine.pending.is_empty()
                         && (firmware.engine.slot_wait || firmware.engine.held_wait);
                     self.rearm(
@@ -348,10 +532,13 @@ impl Shared {
                 firmware.power.report_work(false);
                 self.arm_idle_power_poll(firmware);
             }
-            if pub_res.is_ok()
-                && (restored_event || (housekeeping_due && !recovery_pending))
-            {
-                self.poll_now();
+            if pub_res.is_ok() {
+                if defer_async {
+                    self.publish_wake.store(true, Ordering::Release);
+                    self.poll_unbound();
+                } else if restored_event || (housekeeping_due && !recovery_pending) {
+                    self.poll_now();
+                }
             }
         }
         accepted
@@ -470,16 +657,45 @@ impl Shared {
     }
 
     /// Publishes the active flight depth for lock-free completion worker placement.
+    /// Treats active coalescing, queued pending jobs, and multi-command batches as pipelined
+    /// (`>= 2`) so a completion arriving while the next batch is still coalescing stays unbound
+    /// instead of preempting the submitter CPU mid-refill.
     fn sync_active_flights(&self, firmware: &Firmware) {
-        self.active_flights
-            .store(firmware.engine.flights.len() as u32, Ordering::Release);
+        let pipelined = firmware.engine.flights.len() >= 2
+            || firmware.engine.coalesce_deadline_ns != 0
+            || !firmware.engine.pending.is_empty()
+            || firmware
+                .engine
+                .flights
+                .iter()
+                .any(|f| f.renders > 1 || f.computes > 1);
+        let count = if pipelined {
+            firmware.engine.flights.len().max(2)
+        } else {
+            firmware.engine.flights.len()
+        };
+        self.active_flights.store(count as u32, Ordering::Release);
     }
 
-    /// Queues fast completion polling: pinned to the submitting CPU for single-flight (`d=1`)
-    /// wakeups so the sleeping waiter stays cache-hot, and unbound when pipelined (`d>=2`) so
-    /// completion polling does not preempt an actively recording submitter.
+    /// Queues immediate publication/poll work on the high-priority unbound workqueue.
+    pub(crate) fn poll_unbound(self: &Arc<Self>) {
+        self.enqueue_poll(true);
+    }
+
+    /// Queues fast completion polling: pinned to the submitting CPU for a sole in-flight
+    /// command (`active_flights <= 1`) so a single-threaded waiter stays cache-hot on its P-core,
+    /// and unbound when pipelined (`active_flights >= 2`) so completion polling runs on a free
+    /// CPU without preempting the submitter.
     pub(crate) fn poll_now(self: &Arc<Self>) {
-        if self.active_flights.load(Ordering::Acquire) >= 2 {
+        self.enqueue_poll(self.active_flights.load(Ordering::Acquire) >= 2);
+    }
+
+    fn enqueue_poll(self: &Arc<Self>, unbound: bool) {
+        let _lock = self.poll_lock.lock();
+        if self.sleeping.load(Ordering::Acquire) {
+            return;
+        }
+        if unbound {
             let _ = self
                 .events_unbound
                 .enqueue::<Arc<Shared>, UNBOUND_POLL_WORK>(self.clone());
@@ -493,6 +709,12 @@ impl Shared {
                 .events
                 .enqueue::<Arc<Shared>, FAST_POLL_WORK>(self.clone()),
         };
+    }
+
+    /// Changes the sleep gate without waiting for any work or taking `Shared::state`.
+    pub(super) fn set_poll_sleeping(&self, sleeping: bool) {
+        let _lock = self.poll_lock.lock();
+        self.sleeping.store(sleeping, Ordering::Release);
     }
 
     /// Disarms the completion hrtimer when idle or entering system sleep.
@@ -527,6 +749,10 @@ impl Shared {
     /// Queues the backup poll on `system_highpri_wq` after `delay` jiffies, or moves an already
     /// pending one to that expiry.
     fn mod_poll(self: &Arc<Self>, delay: Jiffies) {
+        let _lock = self.poll_lock.lock();
+        if self.sleeping.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: The closure returns false only when `mod_delayed_work_on` found the work
         // already pending (it then only modified its timer), so the queue keeps the reference
         // it took when it was queued; otherwise the work is queued and owns this reference.
@@ -554,6 +780,12 @@ impl Shared {
         let repoll = params::repoll_us();
         if soon {
             return repoll;
+        }
+        // For a sole in-flight command (`d=1`), EP 0x20 drives completion; arming the backup
+        // timer at `ewma / 2` fires wasted mid-flight poll passes on the submitter CPU that can
+        // delay the real completion interrupt.
+        if self.active_flights.load(Ordering::Acquire) <= 1 {
+            return resnap;
         }
         let ewma = self.ewma_flight_us.load(Ordering::Relaxed);
         if ewma != 0 && ewma < resnap.saturating_mul(2) {
@@ -655,7 +887,7 @@ impl Firmware {
     pub(crate) fn poll_step(
         &mut self,
         evented: bool,
-        tail: u32,
+        tail_start: Option<[u64; 3]>,
         retry_tail: &mut bool,
         housekeeping_deferred: &mut bool,
         done: &mut Completions,
@@ -715,10 +947,19 @@ impl Firmware {
         }
         let was_frozen = self.engine.frozen;
         let stage_before = self.events.stage_events;
+        let c_ev_before = self.events.compute_events;
+        let fs_ev_before = self.events.fs_events;
         let term_before = self.oldest_terminal_events();
         let mut lap = Lap::start();
         let start = lap.on().then(now_ns);
-        let retired_any = self.retire_once(done)?;
+        let retired = self.retire_once(done)?;
+        let retired_any = retired.any();
+        let unretired_terminal_ev = (!retired.compute
+            && self.events.compute_events != c_ev_before
+            && self.engine.flights.iter().any(|f| f.computes != 0))
+            || (!retired.render
+                && self.events.fs_events != fs_ev_before
+                && self.engine.flights.iter().any(|f| f.renders != 0));
         lap.lap(&mut self.engine.prof.retire_ns);
         self.answer_growth()?;
         let recovery_pending = self.recovery.receipt_fault || self.recovery_pending()?;
@@ -739,9 +980,16 @@ impl Firmware {
         // unblocked `engine.pending`. Standby release wakes `Cache::prepare` waiters, which
         // enter `submit_locked()` directly. `publish_woke` covers external state changes
         // including a closed VM's final reservation release.
-        let coalesce_due = self.engine.coalesce_deadline_ns != 0
-            && (!evented || now >= self.engine.coalesce_deadline_ns);
+        let hold_coalesce = self.engine.coalesce_deadline_ns != 0
+            && now < self.engine.coalesce_deadline_ns
+            && !recovery_pending
+            && !unfrozen
+            && !self.engine.chan_wait
+            && !self.engine.flights.is_empty()
+            && self.can_defer_busy_coalesce(now);
+        let coalesce_due = self.engine.coalesce_deadline_ns != 0 && !hold_coalesce;
         let should_publish = !self.engine.pending.is_empty()
+            && !hold_coalesce
             && (retired_any
                 || !had_flights
                 || self.engine.flights.is_empty()
@@ -774,6 +1022,7 @@ impl Firmware {
         // retirement: avoid burning the receipt-tail spin or arming a short repoll storm for it,
         // unless a ready job waits behind its own VM's flights (`held_wait`).
         let non_terminal_only = !retired_any
+            && !unretired_terminal_ev
             && term_before.is_some()
             && self.events.stage_events != stage_before
             && self.oldest_terminal_events() == term_before
@@ -782,13 +1031,16 @@ impl Firmware {
             && !recovery_pending
             && !self.engine.held_wait;
         // After an EP 0x20 event, retry up to `EVENT_RETIRE_POLLS` times (outside the device
-        // lock) only while no flight has retired yet and flights remain in flight. Once any
-        // flight retires, stop spinning so deeper queues do not burn tail waits per interrupt.
+        // lock) while no flight has retired yet OR while another active class received a terminal
+        // event on the same drain without settling its receipt yet.
         if evented
             && had_flights
-            && !retired_any
-            && !non_terminal_only
-            && tail != 0
+            && ((!retired_any
+                && !non_terminal_only
+                // A submitter or another poll worker may have retired the event's work
+                // while run_poll dropped the device lock for the previous delay.
+                && tail_start == Some(self.engine.stats.prefixes))
+                || (unretired_terminal_ev && tail_start.is_some()))
             && !self.engine.flights.is_empty()
             && !self.recovery.receipt_fault
             && !self.engine.frozen
@@ -805,13 +1057,13 @@ impl Firmware {
             }
         }
         // If a terminal EP 0x20 event arrived with flights outstanding and nothing retired within
-        // the trailing polls, or a ready same-VM pending job is blocked on slot/flight/work-ring
-        // headroom, or held behind its own VM's flights, repoll at `repoll_us` instead of
-        // sleeping `resnap_us`.
+        // the trailing polls (or another active class's terminal event did not settle), or a ready
+        // same-VM pending job is blocked on slot/flight/work-ring headroom, or held behind its
+        // own VM's flights, repoll at `repoll_us` instead of sleeping `resnap_us`.
         self.engine.short_repoll = !self.engine.flights.is_empty()
             && !self.engine.frozen
             && !non_terminal_only
-            && ((evented && had_flights && !retired_any)
+            && ((evented && had_flights && (!retired_any || unretired_terminal_ev))
                 || (!self.engine.pending.is_empty()
                     && (self.engine.slot_wait || self.engine.held_wait)));
         Ok(!self.engine.flights.is_empty()
@@ -908,7 +1160,7 @@ impl Firmware {
         rmb();
         for p in 0..super::hw::sizes::COMPUTE_PIPES {
             if let Some(f) = oldest_compute[p] {
-                if let Ok(obs) = self.graph.compute[p].fw_stamp.r32(0) {
+                if let Ok(obs) = self.graph.compute[p].user_stamp.r32(0) {
                     let reached = if compute_behind[p] {
                         stamp_reached(obs, f.target, self.engine.target[p])
                     } else {
@@ -938,7 +1190,7 @@ impl Firmware {
     /// Drains the event/stats rings and retires all currently complete oldest compute and render
     /// flights independently without sleeping. Returns whether at least one flight retired. A
     /// receipt fault is left in `Recovery::receipt_fault` for the hang checks.
-    pub(crate) fn retire_once(&mut self, done: &mut Completions) -> Result<bool> {
+    pub(crate) fn retire_once(&mut self, done: &mut Completions) -> Result<RetiredClasses> {
         let mut lap = Lap::start();
         self.drain_events_and_stats()?;
         lap.lap(&mut self.engine.prof.drain_ns);
@@ -947,19 +1199,24 @@ impl Firmware {
             self.check_hangs(done)?;
         }
         if self.engine.flights.is_empty() {
-            return Ok(false);
+            return Ok(RetiredClasses::default());
         }
-        let mut retired_any = false;
+        let mut retired = RetiredClasses::default();
         let (mut check_compute, mut check_render) = ([true; super::hw::sizes::COMPUTE_PIPES], true);
         let mut ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         while let Ok(Some((index, receipt))) = ret {
+            let (is_compute, is_render) = (
+                self.engine.flights[index].computes != 0,
+                self.engine.flights[index].renders != 0,
+            );
             let outcome = self.retire_outcome_at(index, receipt);
             self.retire_oldest(index, receipt, outcome, done);
-            retired_any = true;
+            retired.compute |= is_compute;
+            retired.render |= is_render;
             ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         }
         self.recovery.receipt_fault = ret.is_err();
-        Ok(retired_any)
+        Ok(retired)
     }
 
     #[allow(dead_code)]
@@ -1245,266 +1502,319 @@ impl Firmware {
     }
 
     fn retired_snapshot_at(&mut self, index: usize) -> Result<Retirement> {
-        let Some(f) = self.engine.flights.get(index) else {
-            return Ok(Retirement::Pending);
-        };
-        rmb();
-        let mut full = true;
-        let mut ticks = [0u64; 4];
-        // Later flights of the same pipe/class queued behind this one: that pipe's queue and
-        // stamp cells already moved on, so its receipt is "passed", in order; the newest flight
-        // of a pipe keeps its exact queue receipt while Channel::Compute is checked independently
-        // against the shared submit-channel producer frontier.
-        if f.computes != 0 {
-            let pipe = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
-            let pipe_behind = self
-                .engine
-                .flights
-                .iter()
-                .filter(|o| o.computes != 0 && o.compute_pipe == f.compute_pipe)
-                .nth(1)
-                .is_some();
-            let chan_behind = self
-                .engine
-                .flights
-                .iter()
-                .filter(|o| o.computes != 0)
-                .nth(1)
-                .is_some()
-                || f.rec[2] != self.channels.producer(Channel::Compute);
-            let g = &self.graph.compute[pipe];
-            if pipe_behind {
-                let tail = self.engine.target[pipe];
-                if !stamp_reached(g.fw_stamp.r32(0)?, f.target, tail)
-                    || !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
-                    return Ok(Retirement::Pending);
-                }
-                rmb();
-                // The service stamp alone authenticates the receipt: its target is this pipe's
-                // own ordinal, and the firmware stores it only after its last access to the
-                // command's work item, microsequence and UMA descriptor. The cached notifier
-                // record's context word is written back only when the record is unlinked, so
-                // the host cannot read it reliably.
-                full &= stamp_reached(g.user_stamp.r32(0)?, f.target, tail);
-            } else {
-                if g.fw_stamp.r32(0)? != f.target
-                    || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
-                    return Ok(Retirement::Pending);
-                }
-                rmb();
-                full &= g.user_stamp.r32(0)? == f.target;
-            }
-            let count = f.claims.slot_count as usize;
-            full &= count != 0 && count == f.computes as usize;
-            if full {
-                if f.job.resources.has_shared_compute_uma() {
-                    let last_vm_flight = !self.engine.flights.iter().enumerate().any(|(idx, o)| {
-                        idx != index && o.computes != 0 && Arc::ptr_eq(&o.job.vm, &f.job.vm)
-                    });
-                    if !f
-                        .job
-                        .resources
-                        .compute_uma_retired(f.computes, last_vm_flight)?
-                    {
-                        full = false;
+        let mut batch = core::mem::take(&mut self.engine.retired_batch);
+        batch.clear();
+        let result = (|| -> Result<Retirement> {
+            let Some(f) = self.engine.flights.get(index) else {
+                return Ok(Retirement::Pending);
+            };
+            rmb();
+            let mut full = true;
+            let mut ticks = [0u64; 4];
+            // Later flights of the same pipe/class queued behind this one: that pipe's queue and
+            // stamp cells already moved on, so its receipt is "passed", in order; the newest flight
+            // of a pipe keeps its exact queue receipt while Channel::Compute is checked independently
+            // against the shared submit-channel producer frontier.
+            if f.computes != 0 {
+                let pipe = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
+                let pipe_behind = self
+                    .engine
+                    .flights
+                    .iter()
+                    .filter(|o| o.computes != 0 && o.compute_pipe == f.compute_pipe)
+                    .nth(1)
+                    .is_some();
+                let chan_behind = self
+                    .engine
+                    .flights
+                    .iter()
+                    .filter(|o| o.computes != 0)
+                    .nth(1)
+                    .is_some()
+                    || f.rec[2] != self.channels.producer(Channel::Compute);
+                let g = &self.graph.compute[pipe];
+                // Compute `fw_stamp` is ASC-cached (`FwCoherent`), matching macOS 26B123. Normal
+                // flights fail fast on the uncached service stamp (`user_stamp`) written by the
+                // notifier service strictly after updating `fw_stamp` and completing work-item,
+                // microsequence, and UMA descriptor accesses, with zero `fw_stamp` reads. Suspect
+                // post-recovery flights with a stale service stamp sync and check `fw_stamp` as an
+                // independent stage-completion witness alongside uncached queue/channel receipts so
+                // a still-running suspect compute flight never enters abort grace before its stage
+                // passes, while keeping `user_stamp` required for `Retirement::Full`.
+                if pipe_behind {
+                    let tail = self.engine.target[pipe];
+                    let user_reached = stamp_reached(g.user_stamp.r32(0)?, f.target, tail);
+                    if !f.recovery_suspect && !user_reached {
+                        return Ok(Retirement::Pending);
                     }
-                    if full {
+                    if f.recovery_suspect {
+                        let stage_passed = user_reached || {
+                            g.fw_stamp.sync_for_cpu(0, 4)?;
+                            stamp_reached(g.fw_stamp.r32(0)?, f.target, tail)
+                        };
+                        if !stage_passed {
+                            return Ok(Retirement::Pending);
+                        }
+                    }
+                    if !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
+                        || !(f.chan_settled
+                            || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
+                    {
+                        return Ok(Retirement::Pending);
+                    }
+                    rmb();
+                    // The service stamp alone authenticates the receipt: its target is this pipe's
+                    // own ordinal, and the firmware stores it only after its last access to the
+                    // command's work item, microsequence and UMA descriptor. The cached notifier
+                    // record's context word is written back only when the record is unlinked, so
+                    // the host cannot read it reliably.
+                    full &= user_reached;
+                } else {
+                    let user_reached = g.user_stamp.r32(0)? == f.target;
+                    if !f.recovery_suspect && !user_reached {
+                        return Ok(Retirement::Pending);
+                    }
+                    if f.recovery_suspect {
+                        let stage_passed = user_reached || {
+                            g.fw_stamp.sync_for_cpu(0, 4)?;
+                            g.fw_stamp.r32(0)? == f.target
+                        };
+                        if !stage_passed {
+                            return Ok(Retirement::Pending);
+                        }
+                    }
+                    if !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
+                        || !(f.chan_settled
+                            || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
+                    {
+                        return Ok(Retirement::Pending);
+                    }
+                    rmb();
+                    full &= user_reached;
+                }
+                let count = f.claims.slot_count as usize;
+                full &= count != 0 && count == f.computes as usize;
+                if full {
+                    if f.job.resources.has_shared_compute_uma() {
+                        let last_uma_flight = !self.engine.flights.iter().enumerate().any(|(idx, o)| {
+                            idx != index
+                                && o.computes != 0
+                                && f.job.resources.shares_compute_uma(&o.job.resources)
+                        });
+                        if !f
+                            .job
+                            .resources
+                            .compute_uma_retired(f.computes, last_uma_flight)?
+                        {
+                            full = false;
+                        }
+                        if full {
+                            for m in 0..count {
+                                let k = f.claims.slot[m] as usize;
+                                let unit = f.job.resources.compute_unit(k)?;
+                                let (start, end) = self.compute_ticks(unit)?;
+                                if start == 0 || end < start {
+                                    full = false;
+                                    break;
+                                }
+                                let t = [start, end, 0, 0];
+                                batch.push(t);
+                                if m == 0 && count == 1 {
+                                    ticks = t;
+                                }
+                            }
+                        }
+                    } else {
                         for m in 0..count {
                             let k = f.claims.slot[m] as usize;
                             let unit = f.job.resources.compute_unit(k)?;
+                            let uma = unit.private_uma()?;
+                            let submitted = f.csubmitted[m];
+                            if submitted == 0
+                                || uma.counter.r64(0)? != submitted
+                                || uma.descriptor.r64(manager::COMPLETED)? != submitted
+                                || uma.descriptor.r64(manager::COUNTER)? != uma.counter.va
+                            {
+                                full = false;
+                                break;
+                            }
                             let (start, end) = self.compute_ticks(unit)?;
                             if start == 0 || end < start {
                                 full = false;
                                 break;
                             }
+                            let t = [start, end, 0, 0];
+                            batch.push(t);
                             if m == 0 && count == 1 {
-                                ticks = [start, end, 0, 0];
+                                ticks = t;
                             }
                         }
                     }
-                } else {
-                    for m in 0..count {
-                        let k = f.claims.slot[m] as usize;
-                        let unit = f.job.resources.compute_unit(k)?;
-                        let uma = unit.private_uma()?;
-                        let submitted = f.csubmitted[m];
-                        if submitted == 0
-                            || uma.counter.r64(0)? != submitted
-                            || uma.descriptor.r64(manager::COMPLETED)? != submitted
-                            || uma.descriptor.r64(manager::COUNTER)? != uma.counter.va
-                        {
-                            full = false;
-                            break;
-                        }
-                        let (start, end) = self.compute_ticks(unit)?;
-                        if start == 0 || end < start {
-                            full = false;
-                            break;
-                        }
-                        if m == 0 && count == 1 {
-                            ticks = [start, end, 0, 0];
-                        }
-                    }
                 }
             }
-        }
-        if f.renders != 0 {
-            let render_behind = self
-                .engine
-                .flights
-                .iter()
-                .filter(|o| o.renders != 0)
-                .nth(1)
-                .is_some();
-            let g = &self.graph.render;
-            let a = f.pb_slot as usize;
-            // Render `fw_stamp[1]` (FS) is ASC-cached (`FwCoherent`), while `fw_stamp[0]` (TA)
-            // stays uncached (`Class::Shared`) so `ta_pending_passes()` observes per-pass TA
-            // progress across multi-pass batches. Normal flights fail fast on the uncached TA/FS
-            // service stamps (`user_stamp`) written by the notifier service after firmware
-            // descriptor and PB bookkeeping, with zero `fw_stamp` reads. Suspect post-recovery
-            // flights with a stale service stamp sync and check `fw_stamp[1]` (plus uncached
-            // `fw_stamp[0]`) as independent stage-completion witnesses alongside uncached TA/FS
-            // queue receipts so a still-running suspect render never enters abort grace before
-            // both stages pass, while keeping both service stamps required for
-            // `Retirement::Full`. Service stamps are device-wide draw stamps, so a stamp names one
-            // flight; the notifier records are never read.
-            if render_behind {
-                let e = &self.engine;
-                // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                let fs_reached = stamp_reached(g.user_stamp[1].r32(0)?, f.fs_target, e.fs_target);
-                if !f.recovery_suspect && !fs_reached {
-                    return Ok(Retirement::Pending);
-                }
-                let ta_reached = stamp_reached(g.user_stamp[0].r32(0)?, f.ta_target, e.ta_target);
-                if !f.recovery_suspect && !ta_reached {
-                    return Ok(Retirement::Pending);
-                }
-                if f.recovery_suspect {
-                    let fs_stage = fs_reached || {
-                        g.fw_stamp[1].sync_for_cpu(0, 4)?;
-                        stamp_reached(g.fw_stamp[1].r32(0)?, f.fs_target, e.fs_target)
-                    };
-                    if !fs_stage {
+            if f.renders != 0 {
+                let render_behind = self
+                    .engine
+                    .flights
+                    .iter()
+                    .filter(|o| o.renders != 0)
+                    .nth(1)
+                    .is_some();
+                let g = &self.graph.render;
+                let a = f.pb_slot as usize;
+                // Render `fw_stamp[0]` (TA) and `fw_stamp[1]` (FS) are ASC-cached (`FwCoherent`),
+                // matching macOS 26B123. Normal flights fail fast on the uncached TA/FS service
+                // stamps (`user_stamp`) written by the notifier service after firmware descriptor
+                // and PB bookkeeping, with zero `fw_stamp` reads. Suspect post-recovery flights
+                // with a stale service stamp sync and check the corresponding `fw_stamp` as an
+                // independent stage-completion witness alongside uncached TA/FS queue receipts so a
+                // still-running suspect render never enters abort grace before both stages pass,
+                // while keeping both service stamps required for `Retirement::Full`. Service stamps
+                // are device-wide draw stamps, so a stamp names one flight; the notifier records
+                // are never read.
+                if render_behind {
+                    let e = &self.engine;
+                    // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
+                    let fs_reached = stamp_reached(g.user_stamp[1].r32(0)?, f.fs_target, e.fs_target);
+                    if !f.recovery_suspect && !fs_reached {
                         return Ok(Retirement::Pending);
                     }
-                    let ta_stage = ta_reached
-                        || stamp_reached(g.fw_stamp[0].r32(0)?, f.ta_target, e.ta_target);
-                    if !ta_stage {
+                    let ta_reached = stamp_reached(g.user_stamp[0].r32(0)?, f.ta_target, e.ta_target);
+                    if !f.recovery_suspect && !ta_reached {
                         return Ok(Retirement::Pending);
                     }
-                }
-                if !self.queue_passed(Channel::Ta, &g.qstate[0], &g.qinfo[0], f)?
-                    || !self.queue_passed(Channel::Fs, &g.qstate[1], &g.qinfo[1], f)?
-                {
-                    return Ok(Retirement::Pending);
-                }
-                rmb();
-                full &= fs_reached
-                    && ta_reached
-                    && f.job
-                        .resources
-                        .pb_flight_retired(a, f.uma_submitted, f.renders, false)?;
-            } else {
-                // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
-                let fs_reached = g.user_stamp[1].r32(0)? == f.fs_target;
-                if !f.recovery_suspect && !fs_reached {
-                    return Ok(Retirement::Pending);
-                }
-                let ta_reached = g.user_stamp[0].r32(0)? == f.ta_target;
-                if !f.recovery_suspect && !ta_reached {
-                    return Ok(Retirement::Pending);
-                }
-                if f.recovery_suspect {
-                    let fs_stage = fs_reached || {
-                        g.fw_stamp[1].sync_for_cpu(0, 4)?;
-                        g.fw_stamp[1].r32(0)? == f.fs_target
-                    };
-                    if !fs_stage {
+                    if f.recovery_suspect {
+                        let fs_stage = fs_reached || {
+                            g.fw_stamp[1].sync_for_cpu(0, 4)?;
+                            stamp_reached(g.fw_stamp[1].r32(0)?, f.fs_target, e.fs_target)
+                        };
+                        if !fs_stage {
+                            return Ok(Retirement::Pending);
+                        }
+                        let ta_stage = ta_reached || {
+                            g.fw_stamp[0].sync_for_cpu(0, 4)?;
+                            stamp_reached(g.fw_stamp[0].r32(0)?, f.ta_target, e.ta_target)
+                        };
+                        if !ta_stage {
+                            return Ok(Retirement::Pending);
+                        }
+                    }
+                    if !self.queue_passed(Channel::Ta, &g.qstate[0], &g.qinfo[0], f)?
+                        || !self.queue_passed(Channel::Fs, &g.qstate[1], &g.qinfo[1], f)?
+                    {
                         return Ok(Retirement::Pending);
                     }
-                    let ta_stage = ta_reached || g.fw_stamp[0].r32(0)? == f.ta_target;
-                    if !ta_stage {
+                    rmb();
+                    full &= fs_reached
+                        && ta_reached
+                        && f.job
+                            .resources
+                            .pb_flight_retired(a, f.uma_submitted, f.renders, false)?;
+                } else {
+                    // Check FS (terminal stage) before TA so running renders fail fast on 1 WC read.
+                    let fs_reached = g.user_stamp[1].r32(0)? == f.fs_target;
+                    if !f.recovery_suspect && !fs_reached {
                         return Ok(Retirement::Pending);
                     }
+                    let ta_reached = g.user_stamp[0].r32(0)? == f.ta_target;
+                    if !f.recovery_suspect && !ta_reached {
+                        return Ok(Retirement::Pending);
+                    }
+                    if f.recovery_suspect {
+                        let fs_stage = fs_reached || {
+                            g.fw_stamp[1].sync_for_cpu(0, 4)?;
+                            g.fw_stamp[1].r32(0)? == f.fs_target
+                        };
+                        if !fs_stage {
+                            return Ok(Retirement::Pending);
+                        }
+                        let ta_stage = ta_reached || {
+                            g.fw_stamp[0].sync_for_cpu(0, 4)?;
+                            g.fw_stamp[0].r32(0)? == f.ta_target
+                        };
+                        if !ta_stage {
+                            return Ok(Retirement::Pending);
+                        }
+                    }
+                    if !self.queue_receipt(
+                        Channel::Ta,
+                        &g.qstate[0],
+                        &g.qinfo[0],
+                        f.ta_head,
+                        f.rec[0],
+                    )? || !self.queue_receipt(
+                        Channel::Fs,
+                        &g.qstate[1],
+                        &g.qinfo[1],
+                        f.fs_head,
+                        f.rec[1],
+                    )? {
+                        return Ok(Retirement::Pending);
+                    }
+                    rmb();
+                    full &= fs_reached
+                        && ta_reached
+                        && f.job
+                            .resources
+                            .pb_flight_retired(a, f.uma_submitted, f.renders, true)?;
                 }
-                if !self.queue_receipt(
-                    Channel::Ta,
-                    &g.qstate[0],
-                    &g.qinfo[0],
-                    f.ta_head,
-                    f.rec[0],
-                )? || !self.queue_receipt(
-                    Channel::Fs,
-                    &g.qstate[1],
-                    &g.qinfo[1],
-                    f.fs_head,
-                    f.rec[1],
-                )? {
-                    return Ok(Retirement::Pending);
+                if full {
+                    let count = (f.renders as usize).min(f.claims.pass.len());
+                    for m in 0..count {
+                        let k = f.claims.pass[m] as usize;
+                        let unit = f.job.resources.render_pass(k)?;
+                        let ta_start = unit.scene.r64_no_barrier(0x600)?;
+                        let ta_end = unit.scene.r64_no_barrier(0x608)?;
+                        let fs_start = unit.scene.r64_no_barrier(0x620)?;
+                        let fs_end = unit.scene.r64_no_barrier(0x628)?;
+                        let t = [ta_start, ta_end, fs_start, fs_end];
+                        full &= ta_start != 0
+                            && ta_end >= ta_start
+                            && fs_start != 0
+                            && fs_end >= fs_start;
+                        if !full {
+                            break;
+                        }
+                        batch.push(t);
+                        if count == 1 && f.computes == 0 {
+                            ticks = t;
+                        }
+                    }
                 }
-                rmb();
-                full &= fs_reached
-                    && ta_reached
-                    && f.job
-                        .resources
-                        .pb_flight_retired(a, f.uma_submitted, f.renders, true)?;
             }
             if full {
-                let count = (f.renders as usize).min(f.claims.pass.len());
-                for m in 0..count {
-                    let k = f.claims.pass[m] as usize;
-                    let unit = f.job.resources.render_pass(k)?;
-                    let ta_start = unit.scene.r64(0x600)?;
-                    let ta_end = unit.scene.r64(0x608)?;
-                    let fs_start = unit.scene.r64(0x620)?;
-                    let fs_end = unit.scene.r64(0x628)?;
-                    if count == 1 && f.computes == 0 {
-                        ticks = [ta_start, ta_end, fs_start, fs_end];
-                    }
-                    full &= ta_start != 0
-                        && ta_end >= ta_start
-                        && fs_start != 0
-                        && fs_end >= fs_start;
-                    if !full {
-                        break;
-                    }
-                }
+                self.engine.retired_ticks = ticks;
+                return Ok(Retirement::Full);
             }
-        }
-        if full {
-            self.engine.retired_ticks = ticks;
-            return Ok(Retirement::Full);
-        }
-        if f.recovery_suspect {
-            // Queues, pipes and every participating stage passed the retained command, yet normal
-            // receipts have not settled. Measure the abort grace from this first gate-passed poll
-            // and require a second unsettled poll so an innocent suspect flight finishing > 20 ms
-            // after recovery cannot race a transient WC/notifier write into a false abort.
-            let now = now_ns();
-            let aborted = if let Some(f) = self.engine.flights.get_mut(index) {
-                let first = *f.gate_passed_ns.get_or_insert(now);
-                f.unsettled_polls = f.unsettled_polls.saturating_add(1);
-                if f.unsettled_polls >= 2 && now.saturating_sub(first) >= ABORT_GRACE_NS {
-                    f.doomed = true;
-                    true
+            if f.recovery_suspect {
+                // Queues, pipes and every participating stage passed the retained command, yet normal
+                // receipts have not settled. Measure the abort grace from this first gate-passed poll
+                // and require a second unsettled poll so an innocent suspect flight finishing > 20 ms
+                // after recovery cannot race a transient WC/notifier write into a false abort.
+                let now = now_ns();
+                let aborted = if let Some(f) = self.engine.flights.get_mut(index) {
+                    let first = *f.gate_passed_ns.get_or_insert(now);
+                    f.unsettled_polls = f.unsettled_polls.saturating_add(1);
+                    if f.unsettled_polls >= 2 && now.saturating_sub(first) >= ABORT_GRACE_NS {
+                        f.doomed = true;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
+                };
+                if aborted {
+                    return Ok(Retirement::Aborted);
                 }
-            } else {
-                false
-            };
-            if aborted {
-                return Ok(Retirement::Aborted);
             }
+            Ok(Retirement::Pending)
+        })();
+        if !matches!(result, Ok(Retirement::Full)) {
+            batch.clear();
         }
-        Ok(Retirement::Pending)
+        self.engine.retired_batch = batch;
+        result
     }
 
     /// Logs the fault bank of `state` when it holds a fault.
@@ -1575,8 +1885,9 @@ impl Firmware {
         let timestamp_claims = f.claims;
         let retired_ticks = self.engine.retired_ticks;
         self.engine.retired_ticks = [0; 4];
+        let retired_batch = core::mem::take(&mut self.engine.retired_batch);
         if result.is_ok() {
-            self.stat_retire(&f, retired_ticks);
+            self.stat_retire(&f, retired_ticks, retired_batch.as_slice());
             if let Some(shared) = &self.engine.shared {
                 let now = now_ns();
                 shared.feed.note_flight(f.published_ns, now);
@@ -1586,6 +1897,9 @@ impl Firmware {
                 }
             }
         }
+        // Keep the pre-allocated tick buffer available on `self.engine` during `publish_timestamps`
+        // and preserve its capacity across all return paths.
+        self.engine.retired_batch = retired_batch;
         if receipt.owner_retired() {
             if let Err(error) = self.slots.retire(&mut f.claims) {
                 self.slots.quarantine(&mut f.claims);
@@ -1668,6 +1982,9 @@ impl Firmware {
         } else {
             // Only an actual passed abort lacks the full owner receipt. An affected job
             // with a full normal receipt fails its fence without poisoning healthy storage.
+            if f.computes != 0 {
+                f.job.resources.note_compute_uma_aborted(f.computes);
+            }
             if f.renders != 0 {
                 // Quarantine the aborted allocator slot permanently and retain the aborted
                 // flight's epoch alongside the prior slot owner.
@@ -1689,6 +2006,7 @@ impl Firmware {
         }
         if result.is_ok() {
             if let Err(error) = self.publish_timestamps(&f, &timestamp_claims) {
+                self.engine.retired_batch.clear();
                 self.retain(&f.job);
                 complete(done, &f.job, Err(error));
                 for j2 in f.group.iter() {
@@ -1699,6 +2017,7 @@ impl Firmware {
                 core::mem::forget(f);
                 return;
             }
+            self.engine.retired_batch.clear();
             // Publish queue-local EXACT_PRIOR frontiers only after every normal hardware
             // receipt and owner-ledger retirement succeeded. No callbacks or allocations.
             for index in f.first..f.first + f.count {
@@ -1752,14 +2071,17 @@ impl Firmware {
         let p = &job.progress;
         p.next.store(p.next() + f.count as u32, Ordering::Relaxed);
         if result.is_err() {
-            // Later commands of this queue, and any cross-queue flights transitively waiting
-            // on it via firmware handoff, fail with it so no dependent command reports success
-            // after an upstream failure.
+            // Later commands of any queue in this flight, and any cross-queue flights
+            // transitively waiting on them via firmware handoff, fail with it so no
+            // dependent command reports success after an upstream failure.
             let mut changed = false;
             for later in self.engine.flights.iter_mut() {
                 if !later.doomed
-                    && (Arc::ptr_eq(&later.job.queue, &job.queue)
-                        || later.job.waits_on_queue(&job.queue))
+                    && (later.has_queue(&job.queue)
+                        || later.any_waits_on_queue(&job.queue)
+                        || f.group.iter().any(|m| {
+                            later.has_queue(&m.queue) || later.any_waits_on_queue(&m.queue)
+                        }))
                 {
                     later.doomed = true;
                     changed = true;
@@ -1773,8 +2095,12 @@ impl Firmware {
                     }
                     let dep_doomed = self.engine.flights.iter().any(|other| {
                         other.doomed
-                            && (Arc::ptr_eq(&other.job.queue, &self.engine.flights[i].job.queue)
-                                || self.engine.flights[i].job.waits_on_queue(&other.job.queue))
+                            && (self.engine.flights[i].has_queue(&other.job.queue)
+                                || self.engine.flights[i].any_waits_on_queue(&other.job.queue)
+                                || other.group.iter().any(|m| {
+                                    self.engine.flights[i].has_queue(&m.queue)
+                                        || self.engine.flights[i].any_waits_on_queue(&m.queue)
+                                }))
                     });
                     if dep_doomed {
                         self.engine.flights[i].doomed = true;
@@ -1858,10 +2184,9 @@ impl Firmware {
         }
     }
 
-    /// Progress of the oldest compute pipes and oldest render flights: a FW stamp of a pipe on
-    /// which its oldest flight still has unreached work moved since the last poll. Renews the
-    /// deadline; the first call for a flight only records its position.
-    /// [`Self::check_hangs`] calls it while no firmware recovery notification is pending.
+    /// Samples the oldest flight on each compute pipe and the oldest render flight for the
+    /// watchdog. A stage stamp that has moved renews the deadline; the first sample for a
+    /// flight only records its position.
     pub(crate) fn progress(&mut self) {
         if self.engine.flights.is_empty() {
             return;
@@ -1889,20 +2214,26 @@ impl Firmware {
         let mut published = [0u64; CP + 1];
         for p in 0..CP {
             if let Some(f) = fc[p] {
-                next_progress[p] = pending(
-                    g[p].fw_stamp.r32(0).unwrap_or(0),
-                    f.target,
-                    e.target[p],
-                );
+                // Compute Finalize can advance before the service stamp. Preserve that
+                // progress for the watchdog by synchronizing the cached stamp before sampling it.
+                let stamp = &g[p].fw_stamp;
+                let observed = stamp
+                    .sync_for_cpu(0, 4)
+                    .and_then(|()| stamp.r32(0))
+                    .unwrap_or(0);
+                next_progress[p] = pending(observed, f.target, e.target[p]);
                 published[p] = f.published_ns;
             }
         }
         if let Some(fr) = fr {
-            next_progress[CP] = pending(
-                r.fw_stamp[0].r32(0).unwrap_or(0),
-                fr.ta_target,
-                e.ta_target,
-            );
+            // TA Finalize can advance before either service stamp. Preserve that progress
+            // for the watchdog by synchronizing the cached TA stamp before sampling it.
+            let ta = &r.fw_stamp[0];
+            let observed = ta
+                .sync_for_cpu(0, 4)
+                .and_then(|()| ta.r32(0))
+                .unwrap_or(0);
+            next_progress[CP] = pending(observed, fr.ta_target, e.ta_target);
             next_progress[CP + 1] = pending(
                 r.user_stamp[1].r32(0).unwrap_or(0),
                 fr.fs_target,
@@ -1937,6 +2268,9 @@ impl Firmware {
     fn publish_timestamps(&self, flight: &Flight, claims: &super::slots::Claims) -> Result {
         let mut compute = 0;
         let mut render = 0;
+        let cached = self.engine.retired_batch.as_slice();
+        let compute_cached = cached.len() == (flight.computes as usize) + (flight.renders as usize);
+        let render_offset = flight.computes as usize;
         let end = flight.first.checked_add(flight.count).ok_or(EOVERFLOW)?;
         let commands = flight.job.commands.get(flight.first..end).ok_or(EINVAL)?;
         let slots = claims
@@ -1949,9 +2283,13 @@ impl Firmware {
                 super::command::Command::Compute(command) => {
                     let index = *slots.get(compute).ok_or(EINVAL)? as usize;
                     if !command.timestamp_outputs.is_empty() {
-                        let unit = flight.job.resources.compute_unit(index)?;
-                        let (start, end) = self.compute_ticks(unit)?;
-                        let ticks = [start, end, 0, 0];
+                        let ticks = if compute_cached {
+                            cached[compute]
+                        } else {
+                            let unit = flight.job.resources.compute_unit(index)?;
+                            let (start, end) = self.compute_ticks(unit)?;
+                            [start, end, 0, 0]
+                        };
                         command
                             .timestamp_outputs
                             .publish(ticks, super::hw::COMMAND_TIMESTAMP_HZ);
@@ -1961,13 +2299,17 @@ impl Firmware {
                 super::command::Command::Render(command) => {
                     let index = *passes.get(render).ok_or(EINVAL)? as usize;
                     if !command.timestamp_outputs.is_empty() {
-                        let pass = flight.job.resources.render_pass(index)?;
-                        let ticks = [
-                            pass.scene.r64(0x600)?,
-                            pass.scene.r64(0x608)?,
-                            pass.scene.r64(0x620)?,
-                            pass.scene.r64(0x628)?,
-                        ];
+                        let ticks = if compute_cached {
+                            cached[render_offset + render]
+                        } else {
+                            let pass = flight.job.resources.render_pass(index)?;
+                            [
+                                pass.scene.r64(0x600)?,
+                                pass.scene.r64(0x608)?,
+                                pass.scene.r64(0x620)?,
+                                pass.scene.r64(0x628)?,
+                            ]
+                        };
                         command
                             .timestamp_outputs
                             .publish(ticks, super::hw::COMMAND_TIMESTAMP_HZ);
@@ -1982,9 +2324,13 @@ impl Firmware {
                     super::command::Command::Compute(command) => {
                         let index = *slots.get(compute).ok_or(EINVAL)? as usize;
                         if !command.timestamp_outputs.is_empty() {
-                            let unit = flight.job.resources.compute_unit(index)?;
-                            let (start, end) = self.compute_ticks(unit)?;
-                            let ticks = [start, end, 0, 0];
+                            let ticks = if compute_cached {
+                                cached[compute]
+                            } else {
+                                let unit = flight.job.resources.compute_unit(index)?;
+                                let (start, end) = self.compute_ticks(unit)?;
+                                [start, end, 0, 0]
+                            };
                             command
                                 .timestamp_outputs
                                 .publish(ticks, super::hw::COMMAND_TIMESTAMP_HZ);
@@ -1994,13 +2340,17 @@ impl Firmware {
                     super::command::Command::Render(command) => {
                         let index = *passes.get(render).ok_or(EINVAL)? as usize;
                         if !command.timestamp_outputs.is_empty() {
-                            let pass = flight.job.resources.render_pass(index)?;
-                            let ticks = [
-                                pass.scene.r64(0x600)?,
-                                pass.scene.r64(0x608)?,
-                                pass.scene.r64(0x620)?,
-                                pass.scene.r64(0x628)?,
-                            ];
+                            let ticks = if compute_cached {
+                                cached[render_offset + render]
+                            } else {
+                                let pass = flight.job.resources.render_pass(index)?;
+                                [
+                                    pass.scene.r64(0x600)?,
+                                    pass.scene.r64(0x608)?,
+                                    pass.scene.r64(0x620)?,
+                                    pass.scene.r64(0x628)?,
+                                ]
+                            };
                             command
                                 .timestamp_outputs
                                 .publish(ticks, super::hw::COMMAND_TIMESTAMP_HZ);
@@ -2015,7 +2365,7 @@ impl Firmware {
 
     /// A retired prefix: publication to retirement (including any wait behind its
     /// predecessor), event times, internal stage times of its members.
-    fn stat_retire(&mut self, f: &Flight, ticks: [u64; 4]) {
+    fn stat_retire(&mut self, f: &Flight, ticks: [u64; 4], batch: &[[u64; 4]]) {
         let now = now_ns();
         let d = now.wrapping_sub(f.published_ns);
         let kind = if f.computes != 0 && f.renders != 0 {
@@ -2069,6 +2419,21 @@ impl Firmware {
                 cdm_flight_ticks = ticks[1] - ticks[0];
                 cdm_counted = 1;
             }
+        } else if batch.len() == (f.computes as usize) + (f.renders as usize) {
+            // Reuse authenticated ticks captured in `retired_snapshot_at` without re-reading
+            // uncached WC cells or repeating `sync_for_cpu` invalidations.
+            let c_len = f.computes as usize;
+            for t in &batch[..c_len] {
+                add_interval(t[0], t[1], &mut s.cdm_ticks, crate::usage::Engine::Compute);
+                if t[0] != 0 && t[1] >= t[0] {
+                    cdm_flight_ticks = cdm_flight_ticks.saturating_add(t[1] - t[0]);
+                    cdm_counted += 1;
+                }
+            }
+            for t in &batch[c_len..] {
+                add_interval(t[0], t[1], &mut s.ta_ticks, crate::usage::Engine::Vertex);
+                add_interval(t[2], t[3], &mut s.fs_ticks, crate::usage::Engine::Fragment);
+            }
         } else {
             // Multi-command prefix fallback: read each member's internal timestamp cells.
             let mut stage = |o: &super::object::FwObject,
@@ -2120,6 +2485,11 @@ impl Firmware {
                 / super::hw::COMMAND_TIMESTAMP_HZ)
                 .clamp(1, 100_000) as u32;
             f.job.queue.note_compute_us(per_cmd_us);
+            for j2 in f.group.iter() {
+                if !Arc::ptr_eq(&j2.queue, &f.job.queue) {
+                    j2.queue.note_compute_us(per_cmd_us);
+                }
+            }
         }
         if hi > lo {
             s.span_ticks = s.span_ticks.saturating_add(hi - lo);
@@ -2179,7 +2549,7 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.vm.slot),
             e.flights.len(),
@@ -2187,7 +2557,6 @@ impl Firmware {
             pipe,
             e.target[pipe],
             rd(&g.user_stamp, 0),
-            rd(&g.fw_stamp, 0),
             rd(&g.qstate, qstate::DONE),
             rd(&g.qstate, qstate::READ),
             rd(&g.qstate, qstate::WRITE),
@@ -2204,11 +2573,10 @@ impl Firmware {
         if f.is_some_and(|f| f.renders != 0) {
             dev_info!(
                 self.graph.dev.as_ref(),
-                "G16:   render: draw={} ta {:#x}/{:#x}/{:#x} done={} read={} write={} head={} ch0={}/{}; fs {:#x}/{:#x} done={} read={} write={} head={} ch1={}/{}; stage events={}/{}\n",
+                "G16:   render: draw={} ta {:#x}/{:#x} done={} read={} write={} head={} ch0={}/{}; fs {:#x}/{:#x} done={} read={} write={} head={} ch1={}/{}; stage events={}/{}\n",
                 e.draw,
                 e.ta_target,
                 rd(&r.user_stamp[0], 0),
-                rd(&r.fw_stamp[0], 0),
                 rd(&r.qstate[0], qstate::DONE),
                 rd(&r.qstate[0], qstate::READ),
                 rd(&r.qstate[0], qstate::WRITE),
