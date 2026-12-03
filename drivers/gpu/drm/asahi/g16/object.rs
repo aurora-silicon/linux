@@ -502,6 +502,15 @@ impl Factory {
     pub(crate) fn pb_record_pool(&self) -> &Arc<super::resources::PbRecordPool> {
         &self.pb_record_pool
     }
+
+    /// The device-lifetime UMA manager records of hardware compute UMA slot `k`, shared by every
+    /// VM whose shared compute UMA uses slot `k`.
+    pub(crate) fn compute_uma_records(
+        &self,
+        k: usize,
+    ) -> Result<[Arc<FwObject>; super::slots::UMA_RECORDS]> {
+        self.compute_cmds.uma_records(self, k)
+    }
 }
 
 /// The firmware object allocator and the set of retained objects.
