@@ -1322,28 +1322,44 @@ impl Firmware {
                 complete(done, &job, Err(ECANCELED));
                 continue;
             }
-            // A VM whose render pass slots were all quarantined, or that cannot acquire a
-            // physical PB allocator slot because the alternate slot is quarantined and the
-            // active slot belongs to another VM, cannot render again: cancel its queue
-            // immediately instead of spinning on EAGAIN and stalling unrelated compute.
+            // A VM whose render pass slots were all quarantined cannot render again: cancel its
+            // queue immediately instead of spinning on EAGAIN and stalling unrelated compute.
+            // One left without a physical PB allocator slot it can take (its alternate slot
+            // quarantined, its active slot not yet displaced) first gets a recovery slot, also
+            // for a render accepted before the quarantine; it is cancelled if none can be added.
             if class_error.is_none()
                 && matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
-                && (job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
-                    self.pools.exhausted_for_mask_mode(
-                        &job.vm,
-                        mask,
-                        home,
-                        job.resources.render_scs(),
-                    )
-                }) || job
+            {
+                let passes_gone = job
                     .resources
                     .render_passes()
-                    .is_ok_and(|n| self.slots.render_exhausted_within(n)))
-            {
-                self.engine.unpend(&job);
-                let _ = job.mark_terminal_retired();
-                complete(done, &job, Err(ECANCELED));
-                continue;
+                    .is_ok_and(|n| self.slots.render_exhausted_within(n));
+                let pb_stranded = !passes_gone
+                    && job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
+                        self.pools.exhausted_for_mask_mode(
+                            &job.vm,
+                            mask,
+                            home,
+                            job.resources.render_scs(),
+                        )
+                    });
+                if pb_stranded {
+                    match job.resources.pb_stranded(&job.vm) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            self.engine.handoff_avoid_pipes = 0;
+                            self.engine.handoff_avoid_pairs = 0;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if passes_gone || pb_stranded {
+                    self.engine.unpend(&job);
+                    let _ = job.mark_terminal_retired();
+                    complete(done, &job, Err(ECANCELED));
+                    continue;
+                }
             }
             if let Some((class, error)) = class_error {
                 self.mark_class_unavailable(class, error);

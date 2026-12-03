@@ -137,6 +137,8 @@ pub mod sync {
         pub fn write(self,v:T)->InitUniqueArc<T>{InitUniqueArc(v)}
     }
     impl<T>From<InitUniqueArc<T>>for Arc<T>{fn from(v:InitUniqueArc<T>)->Self{Self{inner:std::sync::Arc::new(v.0)}}}
+    pub struct SetOnce<T>(std::sync::OnceLock<T>);
+    impl<T>SetOnce<T>{pub fn new()->Self{Self(std::sync::OnceLock::new())}pub fn as_ref(&self)->Option<&T>{self.0.get()}pub fn populate(&self,v:T)->bool{self.0.set(v).is_ok()}}
     pub mod aref {pub struct ARef<T>(T);impl From<&crate::device::Device>for ARef<crate::device::Device>{fn from(v:&crate::device::Device)->Self{Self(v.clone())}}}
 }
 pub mod mmu {
@@ -494,7 +496,7 @@ pub mod g16 {
                 device::Device,
                 driver::AsahiDrmDevice,
                 g16::{budget::Budget, object::Factory, pools::{PbEpoch, Pools}, slots::Slots, vm::{MockVm, VmState}},
-                sync::{Arc, CondVar, Mutex},
+                sync::{Arc, CondVar, Mutex, SetOnce},
                 EINVAL, KVec, Result,
             };
             use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -639,7 +641,11 @@ pub mod g16 {
                     render_scs: false,
                     render_ext: [],
                     pb_heap_ext: [],
-                    pb_ext: [Some(Arc::new(PoolExtArena, 0).unwrap())],
+                    pb_ext: [{
+                        let ext = SetOnce::new();
+                        ext.populate(Arc::new(PoolExtArena, 0).unwrap());
+                        ext
+                    }],
                 };
                 (firmware, cache, vm, epoch, released, prepared)
             }
@@ -701,7 +707,7 @@ pub mod g16 {
                 assert_eq!(Arc::strong_count(&old_epoch), 1, "vm_last released the displaced epoch");
                 assert_eq!(fw.pools.quarantined_mask(), 1 << 1);
                 assert_eq!(Arc::strong_count(&aborted), 2);
-                assert!(retained.pb_ext[0].is_some(), "retained job still owns its arena");
+                assert!(retained.pb_ext[0].as_ref().is_some(), "retained job still owns its arena");
                 drop(old_epoch);
                 drop(aborted);
                 drop(vm);
