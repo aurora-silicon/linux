@@ -543,6 +543,17 @@ static void __init gate_t6031_other_pmp_image(struct kunit *test)
 	gt_expect_untouched(test);
 }
 
+/* The 27.2 (26B123) T6031 PMP image is taken as well. */
+static void __init gate_t6031_pmp_image_27_2(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	t->pmp_uuid = "5135AF78-00F4-3217-9DA3-B33A2B9CCA70";
+	gt_set_string(test, gt_t6031.values, "apple,tunable-uuid", t->pmp_uuid);
+	gt_run(test);
+	gt_expect_enabled(test);
+}
+
 /* The DCP on DISP_CPU, as on T6030, is not the T6031 power layout. */
 static void __init gate_t6031_t6030_power_layout(struct kunit *test)
 {
@@ -1056,6 +1067,7 @@ static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_incomplete_pmp_values),
 	KUNIT_CASE(gate_t6031_t6030_pmp_image),
 	KUNIT_CASE(gate_t6031_other_pmp_image),
+	KUNIT_CASE(gate_t6031_pmp_image_27_2),
 	KUNIT_CASE(gate_t6031_t6030_power_layout),
 	KUNIT_CASE(gate_t6031_not_inherited_on),
 	KUNIT_CASE(gate_t6031_no_report_pmp_link),
