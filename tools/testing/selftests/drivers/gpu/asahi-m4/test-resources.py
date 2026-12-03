@@ -4730,6 +4730,35 @@ pub mod g16 {
         uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
     }
 
+    // A second render on a slot whose first is still in flight fails before it is visible. The
+    // first one still needs what the slot holds for it, or it retires without its descriptor.
+    #[test]
+    fn failed_pipelined_publication_keeps_the_hold_of_the_render_in_flight() {
+        use g16::pools::{PoolSet, Pools};
+        let mut o = Objects::new();
+        let factory = g16::object::Factory;
+        let pools = PoolSet::new(&mut o, &factory).unwrap();
+        let earlier = PoolSet::new(&mut o, &factory).unwrap();
+        let (unit, other) = (pools.unit(0).unwrap(), earlier.unit(0).unwrap());
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let mut fw = Pools::new(&dev);
+        let (vm_a, vm_b) = (vm(1), vm(2));
+        let (ep_a, ep_b) = (uma_epoch(&vm_a), uma_epoch(&vm_b));
+        let flight = uma_publish(&mut fw, other, &vm_b);
+        uma_retire(&mut fw, other, &ep_b, flight);
+        let flight = uma_publish(&mut fw, unit, &vm_a);
+        fw.hold_alloc(0, &vm_a, None, Some(unit.uma_lease())).unwrap();
+        fw.cancel_alloc(0);
+        uma_retire(&mut fw, unit, &ep_a, flight);
+        assert!(!fw.uma_slot_fw_safe(0, &unit.uma_lease(), unit.published()));
+
+        // With nothing in flight the cancelled candidate goes.
+        let held = sync::Arc::strong_count(&unit.uma_lease());
+        fw.hold_alloc(0, &vm_a, None, Some(unit.uma_lease())).unwrap();
+        fw.cancel_alloc(0);
+        assert_eq!(sync::Arc::strong_count(&unit.uma_lease()), held);
+    }
+
 }
 '''
 poll_source = (production/'poll.rs').read_text()

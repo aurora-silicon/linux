@@ -1417,10 +1417,11 @@ impl Pools {
         self.pending_uma[k] = uma_lease;
         Ok(())
     }
-    /// Cancels unpublished candidate retention for allocator slot `k`.
+    /// Cancels unpublished candidate retention for allocator slot `k`. Renders still in flight on
+    /// the slot are of the same VM and descriptor and retire through it, so it stays for them.
     #[allow(dead_code)]
     pub(crate) fn cancel_alloc(&mut self, k: usize) {
-        if k < sizes::PB_SLOTS {
+        if k < sizes::PB_SLOTS && self.inflight[k] == 0 {
             self.pending_vms[k] = None;
             self.pending_arenas[k] = None;
             self.pending_uma[k] = None;
