@@ -1079,11 +1079,7 @@
 			<AIC_IRQ 0 1149 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1142 IRQ_TYPE_LEVEL_HIGH>;
 		mboxes = <&agx_mbox>;
-		#ifdef APPLE_USE_PMP
-		power-domains = <&pmp_report_gfx>;
-		#else
 		power-domains = <&ps_gfx>;
-		#endif
 		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
 				<&gpu_hw_cal_a>, <&gpu_hw_cal_b>, <&gpu_globals>;
 		memory-region-names = "ttbs", "pagetables", "handoff",

@@ -33,6 +33,9 @@
 &gpu {
 	compatible = "apple,agx-t6020", "apple,agx-g14x", "apple,agx-g14s";
 
+	/* The 27.2 firmware waits for the GPU clusters, which the PMP grants on request. */
+	power-domains = <&pmp_report_gfx>;
+
 	apple,avg-power-filter-tc-ms = <302>;
 	apple,avg-power-ki-only = <2.6375>;
 	apple,avg-power-kp = <0.18>;
