@@ -66,7 +66,6 @@ static struct {
 	struct delayed_work power_work;
 	struct device *power_hwmon;
 	unsigned int rail_mw[3];
-	u64 rail_ns;
 	u64 validated_smc_gen;
 	int power_error;
 	u64 gpu_epoch;
@@ -75,9 +74,8 @@ static struct {
 	bool enabled;
 	long cached_mc;
 	int cached_error;
-	/* Gated-sensor hold state, GPU gate, CPU idle tracker, and zone-notify state. */
+	/* Gated-sensor hold state, CPU idle tracker, and zone-notify state. */
 	struct apple_pmp_gated_hold hold;
-	struct apple_pmp_gpu_gate gpu_gate;
 	struct apple_pmp_idle_tracker idle;
 	struct apple_pmp_zone_notify zone_notify;
 	bool fault_disabled;
@@ -249,10 +247,8 @@ static void apple_pmp_power_work(struct work_struct *work)
 			  now - pmp_thermal.cooling.last_ns > 500000000ULL))
 		ret = -EAGAIN;
 	pmp_thermal.power_error = ret;
-	if (!ret) {
+	if (!ret)
 		memcpy(pmp_thermal.rail_mw, mw, sizeof(mw));
-		pmp_thermal.rail_ns = now;
-	}
 	if (pmp_thermal.gpu_epoch != epoch) {
 		pmp_thermal.gpu_epoch = epoch;
 		p->level[2] = 8;
@@ -463,32 +459,21 @@ static int apple_pmp_sample(bool cpus_idle)
 {
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
-	long value = 0, prev_valid_mc;
-	bool was_confirmed, gpu_idle;
+	long value = 0;
+	bool was_confirmed;
 	unsigned int old_level, level, poll_ms, i;
-	int old_reason, channel = -1, raw_ret, ret, guard_ret;
+	int old_reason, channel = -1, ret, guard_ret;
 	const char *reason;
-	u64 cap_ns;
 
 	guard(mutex)(&pmp_thermal.lock);
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
-	raw_ret = apple_pmp_sample_all(&snapshot, &value);
-	prev_valid_mc = pmp_thermal.hold.valid_mc;
-	gpu_idle = apple_pmp_gpu_gate_idle(&pmp_thermal.gpu_gate,
-					   pmp_thermal.power_error,
-					   pmp_thermal.rail_ns,
-					   pmp_thermal.rail_mw[2],
-					   snapshot.finished_ns,
-					   prev_valid_mc,
-					   raw_ret == -ENODATA &&
-					   pmp_thermal.hold.real_valid_ns != 0);
-	cap_ns = gpu_idle ? apple_pmp_gated_hold_ns(prev_valid_mc) :
-			    APPLE_PMP_GATED_HOLD_NS;
-	ret = apple_pmp_gated_hold_sample_capped(&pmp_thermal.hold,
-						 snapshot.finished_ns, &value,
-						 raw_ret,
-						 cpus_idle && gpu_idle, cap_ns);
+	ret = apple_pmp_sample_all(&snapshot, &value);
+	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
+					  snapshot.finished_ns, &value, ret,
+					  apple_pmp_die_idle(cpus_idle,
+							     pmp_thermal.power_error,
+							     pmp_thermal.rail_mw[2]));
 	was_confirmed = pmp_thermal.critical.confirmed;
 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
 				      snapshot.finished_ns);
@@ -709,7 +694,6 @@ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
 	pmp_thermal.failed_reader = NULL;
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
-	apple_pmp_gpu_gate_reset(&pmp_thermal.gpu_gate);
 	apple_pmp_cooling_init(&pmp_thermal.cooling);
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
 	WRITE_ONCE(pmp_thermal.slow_poll_ms, APPLE_PMP_SLOW_POLL_MS);
@@ -842,9 +826,7 @@ static void apple_pmp_thermal_cleanup(void)
 		c->policy = NULL;
 	}
 
-	pmp_thermal.rail_ns = 0;
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
-	apple_pmp_gpu_gate_reset(&pmp_thermal.gpu_gate);
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
@@ -1141,9 +1123,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	pmp_thermal.sensors = sensors;
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
-	pmp_thermal.rail_ns = 0;
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
-	apple_pmp_gpu_gate_reset(&pmp_thermal.gpu_gate);
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
@@ -1191,13 +1171,6 @@ static void apple_pmp_thermal_complete(struct device *dev)
 	scoped_guard(mutex, &pmp_thermal.lock) {
 		u64 now = ktime_get_ns();
 
-		/*
-		 * CLOCK_MONOTONIC stops over sleep, so a pre-sleep rail read
-		 * would look fresh: clear rail_ns and debounce state until
-		 * the rail is read again.
-		 */
-		pmp_thermal.rail_ns = 0;
-		apple_pmp_gpu_gate_reset(&pmp_thermal.gpu_gate);
 		/* The sleep is no telemetry gap, nor cool time to refill the bucket. */
 		if (p->last_ns)
 			p->last_ns = now;

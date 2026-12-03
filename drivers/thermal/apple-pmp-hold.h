@@ -27,68 +27,12 @@
 #define APPLE_PMP_IDLE_BUSY_PERMILLE	250U
 /*
  * Absolute fail-closed cap on time without a real PMP SRAM temperature sample,
- * even while CPUs and GPU appear idle. Bounds non-CPU workloads (GPU, ANE,
- * media engines with gated CPU clusters) so thermal fault detection can never
- * be suppressed indefinitely while avoiding false expiry storms on quiet idle
- * desktops.
+ * even while CPUs appear idle (~4x the longest observed 3.8 s benign idle
+ * all-dark stretch at 100 ms polling on T8132). Bounds non-CPU workloads
+ * (GPU, ANE, media engines with gated CPU clusters) so thermal fault detection
+ * can never be suppressed indefinitely.
  */
-#define APPLE_PMP_GATED_IDLE_CAP_NS	APPLE_PMP_GATED_HOLD_MAX_NS
-/*
- * Require two consecutive fresh PP1b >= 50 mW samples before collapsing an
- * active cool (< 75 C) dark hold from up to 30 s back to 2 s, filtering brief
- * single-sample compositor/cursor blips while failing closed immediately on
- * warm dies, sustained GPU load, or stale/failed SMC reads.
- */
-#define APPLE_PMP_GPU_BUSY_DEBOUNCE	2U
-
-struct apple_pmp_gpu_gate {
-	u64 last_rail_ns;
-	unsigned int busy_samples;
-	bool had_idle;
-};
-
-static inline void apple_pmp_gpu_gate_reset(struct apple_pmp_gpu_gate *g)
-{
-	g->last_rail_ns = 0;
-	g->busy_samples = 0;
-	g->had_idle = false;
-}
-
-static inline bool
-apple_pmp_gpu_gate_idle(struct apple_pmp_gpu_gate *g, int rail_error,
-			u64 rail_ns, unsigned int gpu_mw, u64 now_ns,
-			long valid_mc, bool in_dark_spell)
-{
-	if (rail_error || !rail_ns || now_ns < rail_ns ||
-	    now_ns - rail_ns > APPLE_PMP_GATED_GPU_AGE_NS) {
-		g->had_idle = false;
-		g->busy_samples = 0;
-		return false;
-	}
-
-	if (rail_ns != g->last_rail_ns) {
-		g->last_rail_ns = rail_ns;
-		if (gpu_mw < APPLE_PMP_GATED_GPU_IDLE_MW) {
-			g->busy_samples = 0;
-			g->had_idle = true;
-		} else {
-			if (g->busy_samples < APPLE_PMP_GPU_BUSY_DEBOUNCE)
-				g->busy_samples++;
-			if (g->busy_samples >= APPLE_PMP_GPU_BUSY_DEBOUNCE)
-				g->had_idle = false;
-		}
-	}
-
-	if (gpu_mw < APPLE_PMP_GATED_GPU_IDLE_MW)
-		return true;
-
-	if (!in_dark_spell || !g->had_idle ||
-	    valid_mc >= APPLE_PMP_GATED_WARM_MC ||
-	    g->busy_samples >= APPLE_PMP_GPU_BUSY_DEBOUNCE)
-		return false;
-
-	return true;
-}
+#define APPLE_PMP_GATED_IDLE_CAP_NS	15000000000ULL
 
 struct apple_pmp_gated_hold {
 	u64 valid_ns;
@@ -222,15 +166,35 @@ static inline bool apple_pmp_idle_finish(struct apple_pmp_idle_tracker *t,
 }
 
 /*
+ * GPU rail (PP1b) power that counts as GPU work, which can heat the die while
+ * every die record is dark. A J773g reads 0-43 mW idling on a display, and
+ * 1630 mW under a light GPU load (gpubench compute.light). This is the middle of
+ * that gap on a log scale, so idle rail noise doesn't end a hold.
+ */
+#define APPLE_PMP_GPU_BUSY_MW		250U
+
+/*
+ * Whether nothing measured heats the die. A failed rail read says nothing about
+ * the GPU, and the power policy already keeps the CPUs and GPU at their floor
+ * for it.
+ */
+static inline bool apple_pmp_die_idle(bool cpus_idle, int rail_error,
+				      unsigned int gpu_mw)
+{
+	return cpus_idle && (rail_error || gpu_mw < APPLE_PMP_GPU_BUSY_MW);
+}
+
+/*
  * Resolve a raw PMP hotspot sample against the power-gated sensor hold.
  *
  * PMP marks a cluster's die sensors invalid (-ENODATA) while the cluster is
  * power-gated in WFI. While the last real valid reading was cool
  * (< APPLE_PMP_GATED_HOLD_MC) and within APPLE_PMP_GATED_IDLE_CAP_NS:
- * - When the CPUs are idle, hold the last valid reading and advance valid_ns
- *   so the APPLE_PMP_GATED_HOLD_NS timeout starts when CPU work begins.
- * - When the CPUs are busy (or idle state is unconfirmed), hold only for up
- *   to APPLE_PMP_GATED_HOLD_NS.
+ * - When @idle (see apple_pmp_die_idle()), hold the last valid reading and
+ *   advance valid_ns so the APPLE_PMP_GATED_HOLD_NS timeout starts when CPU or
+ *   GPU work begins.
+ * - When the CPUs or the GPU are busy (or CPU idle state is unconfirmed), hold
+ *   only for up to APPLE_PMP_GATED_HOLD_NS.
  *
  * A warmer reading below passive throttling is held only across a single
  * transient PMP SRAM refresh glitch (APPLE_PMP_TRANSIENT_HOLD_NS after the
@@ -238,13 +202,10 @@ static inline bool apple_pmp_idle_finish(struct apple_pmp_idle_tracker *t,
  * clears both valid_ns and real_valid_ns so fault recovery always requires a
  * fresh valid sensor sample from PMP SRAM.
  */
-static inline int
-apple_pmp_gated_hold_sample_capped(struct apple_pmp_gated_hold *h,
-				   u64 now, long *mc, int ret,
-				   bool idle, u64 cap_ns)
+static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
+					      u64 now, long *mc, int ret,
+					      bool idle)
 {
-	if (cap_ns > APPLE_PMP_GATED_IDLE_CAP_NS)
-		cap_ns = APPLE_PMP_GATED_IDLE_CAP_NS;
 	if (!ret) {
 		h->valid_ns = now;
 		h->real_valid_ns = now;
@@ -253,7 +214,7 @@ apple_pmp_gated_hold_sample_capped(struct apple_pmp_gated_hold *h,
 	}
 	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
 	    now >= h->real_valid_ns &&
-	    now - h->real_valid_ns < cap_ns) {
+	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS) {
 		/* A cool reading: ride out the dark sensors as described above. */
 		if (apple_pmp_hold_nodata(h->valid_ns, h->valid_mc, now, idle)) {
 			*mc = h->valid_mc;
@@ -271,14 +232,6 @@ apple_pmp_gated_hold_sample_capped(struct apple_pmp_gated_hold *h,
 	h->valid_ns = 0;
 	h->real_valid_ns = 0;
 	return ret;
-}
-
-static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
-					      u64 now, long *mc, int ret,
-					      bool idle)
-{
-	return apple_pmp_gated_hold_sample_capped(h, now, mc, ret, idle,
-						  APPLE_PMP_GATED_IDLE_CAP_NS);
 }
 
 /*

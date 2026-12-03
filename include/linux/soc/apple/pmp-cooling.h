@@ -34,44 +34,10 @@
  */
 #define APPLE_PMP_FAST_POLL_MC 95000
 #define APPLE_PMP_POLL_MS 5U
-/* Inside the cooling slope window (50-250 ms); 100 ms warm (90-95 C), 200 ms cool (< 90 C). */
+/* Inside the cooling slope window (50-250 ms); 100 ms at 90-95 C, 200 ms below 90 C. */
 #define APPLE_PMP_SLOW_POLL_MS 100U
 #define APPLE_PMP_COOL_POLL_MS 200U
 #define APPLE_PMP_COOL_POLL_MC 90000
-
-/*
- * On a quiet idle desktop, both CPU clusters can stay power-gated past the
- * fixed 2 s hold. For a warm reading (75..90 C), the GPU-gated hold lasts as
- * long as a 4 C/s rise stays under the passive trip (106 C): 7.75 s at 75 C,
- * 5.25 s at 85 C, 4.06 s at 89.75 C. For a cool idle die (< 75 C) with all
- * CPU clusters gated and the GPU rail idle (< 50 mW, <= 1 s fresh), a 2 C/s
- * budget applies up to APPLE_PMP_GATED_HOLD_MAX_NS (30 s): 30.0 s at <= 46 C,
- * 26.0 s at 54 C, 18.0 s at 70 C. At or above 90 C, or when GPU/CPU work is
- * active, the hold falls back immediately to APPLE_PMP_GATED_HOLD_NS (2 s).
- */
-#define APPLE_PMP_GATED_HOLD_MAX_NS 30000000000ULL
-#define APPLE_PMP_GATED_WARM_MC 75000
-#define APPLE_PMP_GATED_SCALED_MAX_MC 90000
-#define APPLE_PMP_GATED_NS_PER_MC \
-	(2 * APPLE_PMP_GATED_HOLD_NS / (APPLE_PMP_PASSIVE_MC - APPLE_PMP_GATED_SCALED_MAX_MC))
-#define APPLE_PMP_GATED_COOL_NS_PER_MC (2 * APPLE_PMP_GATED_NS_PER_MC)
-#define APPLE_PMP_GATED_GPU_IDLE_MW 50U
-#define APPLE_PMP_GATED_GPU_AGE_NS 1000000000ULL
-
-static inline unsigned long long apple_pmp_gated_hold_ns(long valid_mc)
-{
-	unsigned long long hold, ns_per_mc;
-
-	if (valid_mc >= APPLE_PMP_GATED_SCALED_MAX_MC)
-		return APPLE_PMP_GATED_HOLD_NS;
-	ns_per_mc = valid_mc < APPLE_PMP_GATED_WARM_MC ?
-		    APPLE_PMP_GATED_COOL_NS_PER_MC : APPLE_PMP_GATED_NS_PER_MC;
-	hold = (unsigned long long)(APPLE_PMP_PASSIVE_MC - valid_mc) *
-	       ns_per_mc;
-	if (hold < APPLE_PMP_GATED_HOLD_NS)
-		return APPLE_PMP_GATED_HOLD_NS;
-	return hold > APPLE_PMP_GATED_HOLD_MAX_NS ? APPLE_PMP_GATED_HOLD_MAX_NS : hold;
-}
 
 static inline bool apple_pmp_hold_nodata(unsigned long long valid_ns,
 					 long valid_mc,
@@ -115,8 +81,8 @@ static inline bool apple_pmp_cooling_fast(const struct apple_pmp_cooling *s,
 /*
  * Select the next poll cadence in milliseconds:
  * - 5 ms hrtimer on error, cooling/recovery, or >= 95 C.
- * - 100 ms workqueue poll while warm (90..94.9 C) to preserve the 100 ms
- *   transient SRAM glitch hold and tight ramp tracking.
+ * - 100 ms workqueue poll while warm (90..94.9 C) for tighter ramp tracking
+ *   approaching the 95 C fast-poll threshold.
  * - 200 ms workqueue poll while cool (< 90 C), staying inside the 50-250 ms
  *   cooling slope window and Level-0 timer wheel at HZ=250.
  */
