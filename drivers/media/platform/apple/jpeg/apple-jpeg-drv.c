@@ -987,17 +987,21 @@ static int aj_decoder_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
 	if (ret)
 		return ret;
-	if (dc->cmd != V4L2_DEC_CMD_STOP) {
-		ret = v4l2_m2m_ioctl_decoder_cmd(file, priv, dc);
-		if (!ret)
-			vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
-		return ret;
-	}
 	spin_lock_irqsave(&ctx->drain_lock, flags);
 	ret = v4l2_m2m_decoder_cmd(file, ctx->fh.m2m_ctx, dc);
-	if (!ret && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
-		v4l2_event_queue_fh(&ctx->fh, &aj_eos);
+	if (!ret) {
+		if (dc->cmd == V4L2_DEC_CMD_START) {
+			ctx->cap_restart = false;
+			ctx->change_last = false;
+		} else if (v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)) {
+			v4l2_event_queue_fh(&ctx->fh, &aj_eos);
+		}
+	}
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+	if (!ret && dc->cmd == V4L2_DEC_CMD_START) {
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+		v4l2_m2m_try_schedule(ctx->fh.m2m_ctx);
+	}
 	return ret;
 }
 
@@ -1076,7 +1080,8 @@ static int aj_dec_buf_prepare_out(struct vb2_buffer *vb)
 	unsigned long len = vb2_get_plane_payload(vb, 0);
 	void *data = vb2_plane_vaddr(vb, 0);
 
-	if (vb2_dma_contig_plane_dma_addr(vb, 0) & 31)
+	/* The decoder consumes a padded input buffer from the plane base. */
+	if (vb->planes[0].data_offset || (vb2_dma_contig_plane_dma_addr(vb, 0) & 31))
 		return -EINVAL;
 	if (!len || len > vb2_plane_size(vb, 0) || !data)
 		return -EINVAL;
