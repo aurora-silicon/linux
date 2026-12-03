@@ -109,7 +109,9 @@
 		/*
 		 * PMP soc-device "GFX_" (position 10 of /arm-io/pmp/iop-pmp-nub
 		 * soc-device on T6020, T6021 and T6022). The PMP grants the GPU clusters
-		 * only while it is requested; the G14S 27.2 firmware waits for them.
+		 * only while it is requested; the G14S 27.2 firmware waits for them, so
+		 * on T6020 the boot loader moves the GPU from ps_gfx to this entry (by
+		 * its label) when it hands over that firmware.
 		 */
 		pmp_report_gfx: report@a {
 			compatible = "apple,t6020-pmp-v2-report-entry",
