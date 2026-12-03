@@ -564,16 +564,15 @@ allOf:
         compatible:
           contains:
             enum:
-              - apple,t8122-ane
               - apple,t6030-ane
               - apple,t6031-ane
     then:
       properties:
         reg:
-          minItems: 3
+          minItems: 5
           maxItems: 6
         reg-names:
-          minItems: 3
+          minItems: 5
           maxItems: 6
           items:
             enum: [engine, pmgr, aux-0, aux-1, aux-2, aux-3, aux-4]
@@ -585,22 +584,12 @@ allOf:
         memory-region: false
         memory-region-names: false
         apple,firmware-iovas: false
-        apple,firmware-preloaded: false
         apple,exclave-assigned: false
         apple,dapf-ranges: false
       required:
         - mboxes
         - apple,ane-type
-  - if:
-      properties:
-        compatible:
-          const: apple,t8122-ane
-    then:
-      properties:
-        reg:
-          maxItems: 3
-        apple,ane-type:
-          const: 0xb0
+        - apple,firmware-preloaded
   - if:
       properties:
         compatible:
