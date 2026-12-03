@@ -88,8 +88,10 @@ impl Firmware {
     /// The run bit and the RTKit handshake, with the firmware's state as it was left. `held`:
     /// the stop masked the mailbox's receive interrupt, which comes back with the receive path.
     fn sleep_restart(&mut self, held: bool) -> Result {
-        // Start the next render on each pass slot fresh after the firmware restarts.
+        // Start the next render on each pass slot fresh after the firmware restarts, and the
+        // next compute of every UMA manager left bound from a reloaded record.
         self.pools.invalidate();
+        self.slots.restart_compute_uma();
         self.session.rtkit.warm_restart()?;
         if held {
             // SAFETY: The RTKit handle lasts until reboot; the stop masked the interrupt once.

@@ -396,7 +396,6 @@ pub(crate) struct Factory {
     firmware: core::ops::Range<u64>,
     render_cmds: Arc<super::resources::RenderCmds>,
     compute_cmds: Arc<super::resources::ComputeCmds>,
-    compute_uma_pool: Arc<super::resources::ComputeUmaPool>,
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
 }
@@ -496,16 +495,21 @@ impl Factory {
         self.compute_cmds.get(self, k)
     }
 
-    pub(crate) fn compute_uma_pool(&self) -> &Arc<super::resources::ComputeUmaPool> {
-        &self.compute_uma_pool
-    }
-
     pub(crate) fn render_uma_pool(&self) -> &Arc<super::resources::RenderUmaPool> {
         &self.render_uma_pool
     }
 
     pub(crate) fn pb_record_pool(&self) -> &Arc<super::resources::PbRecordPool> {
         &self.pb_record_pool
+    }
+
+    /// The device-lifetime UMA manager records of hardware compute UMA slot `k`, shared by every
+    /// VM whose shared compute UMA uses slot `k`.
+    pub(crate) fn compute_uma_records(
+        &self,
+        k: usize,
+    ) -> Result<[Arc<FwObject>; super::slots::UMA_RECORDS]> {
+        self.compute_cmds.uma_records(self, k)
     }
 }
 
@@ -568,7 +572,6 @@ impl Objects {
         &mut self,
         render_cmds: Arc<super::resources::RenderCmds>,
         compute_cmds: Arc<super::resources::ComputeCmds>,
-        compute_uma_pool: Arc<super::resources::ComputeUmaPool>,
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
     ) -> Factory {
@@ -580,7 +583,6 @@ impl Objects {
             firmware: self.fw_next..hw::va::FW_ALLOC.end,
             render_cmds,
             compute_cmds,
-            compute_uma_pool,
             render_uma_pool,
             pb_record_pool,
         }

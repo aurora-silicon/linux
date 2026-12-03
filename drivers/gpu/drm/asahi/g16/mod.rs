@@ -797,13 +797,11 @@ impl Firmware {
             let recovery = recovery::Recovery::new()?;
             let render_cmds = resources::RenderCmds::new()?;
             let compute_cmds = resources::ComputeCmds::new()?;
-            let compute_uma_pool = resources::ComputeUmaPool::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
-                compute_uma_pool,
                 render_uma_pool,
                 pb_record_pool,
             );
