@@ -13,6 +13,7 @@
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
+#include <linux/unaligned.h>
 
 /* Join removal and serialize the firmware's untagged power reply stream. */
 static DEFINE_MUTEX(pmp_lock);
@@ -106,6 +107,70 @@ int apple_pmp_set_device_power(u8 command, u16 device_id, u32 enabled)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_set_device_power);
+
+/* The ADT's iop-pmp-nub soc-device records: u32 ID at 0, the device's name at 116. */
+#define PMP_SOC_DEVICE_BYTES	0x7c
+#define PMP_SOC_DEVICE_NAME	116
+
+/* The ID of the first soc-device record named @name in the PMP's apple,tunable-soc-device. */
+static int apple_pmp_soc_device_id(const struct device_node *np, const char *name, u16 *id)
+{
+	char want[8] = {};
+	const u8 *table;
+	int len, i;
+
+	if (strlen(name) > sizeof(want))
+		return -EINVAL;
+	memcpy(want, name, strlen(name));
+	table = of_get_property(np, "apple,tunable-soc-device", &len);
+	if (!table || len <= 0 || len % PMP_SOC_DEVICE_BYTES)
+		return -ENODEV;
+	for (i = 0; i < len; i += PMP_SOC_DEVICE_BYTES) {
+		u32 rec_id;
+
+		if (memcmp(table + i + PMP_SOC_DEVICE_NAME, want, sizeof(want)))
+			continue;
+		rec_id = get_unaligned_le32(table + i);
+		/* The device-power command carries a four-bit ID. */
+		if (rec_id > 15)
+			return -ERANGE;
+		*id = rec_id;
+		return 0;
+	}
+	return -ENODEV;
+}
+
+/*
+ * T602x (M2 Pro, Max and Ultra) GPU firmware 27.2: the PMP grants the GPU clusters on the RTKit
+ * device-power vote for the soc-device record named AGX (ID 11 on T6020/T6021, the record whose
+ * PTD request bit the pmp-gfx report entry sets), as T6030's firmware needs its AGX vote. The
+ * caller owns the vote. Returns -EPROBE_DEFER until an available PMP has registered.
+ */
+int apple_pmp_t602x_agx_vote(bool enable)
+{
+	struct device_node *np;
+	bool available;
+	u16 id;
+	int ret;
+
+	scoped_guard(mutex, &pmp_lock) {
+		if (pmp_data) {
+			if (pmp_asleep)
+				return -EAGAIN;
+			if (!of_device_is_compatible(pmp_device->of_node, "apple,t6020-pmp-v2"))
+				return -ENODEV;
+			ret = apple_pmp_soc_device_id(pmp_device->of_node, "AGX", &id);
+			if (ret)
+				return ret;
+			return apple_pmp_send_power_command(pmp_data, 0x0f, id, enable);
+		}
+	}
+	np = of_find_compatible_node(NULL, NULL, "apple,t6020-pmp-v2");
+	available = np && of_device_is_available(np);
+	of_node_put(np);
+	return available ? -EPROBE_DEFER : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_t602x_agx_vote);
 
 /* Reassert after startup, including a report left set by an earlier failure. */
 int apple_pmp_t6030_gpu_ready(void)
