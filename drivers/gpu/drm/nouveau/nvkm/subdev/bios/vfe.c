@@ -86,6 +86,12 @@ nvbios_f32_to_s32(u32 a)
 	return neg ? -(s32)val : (s32)val;
 }
 
+static bool
+nvbios_f32_is_finite(u32 a)
+{
+	return ((a >> 23) & 0xff) != 0xff;
+}
+
 static int
 nvbios_f32_cmp(u32 a, u32 b)
 {
@@ -203,42 +209,69 @@ nvbios_f32_add(u32 a, u32 b)
 	return sa | ((u32)er << 23) | ((u32)res & 0x7fffffU);
 }
 
-static u32
+static int
 nvbios_vfe_eval_equ(struct nvkm_bios *bios, u32 ebase, u8 esz, u8 ecnt,
-		    u8 idx, const u32 *vars, u8 vcnt, int depth)
+		    u8 idx, const u32 *vars, const bool *var_valid, u8 vcnt,
+		    int depth, u32 *out)
 {
 	u32 total = 0;
 	int hops = 0;
 
-	if (depth > NVBIOS_VFE_MAX_DEPTH)
-		return 0;
+	if (depth > NVBIOS_VFE_MAX_DEPTH || idx == 0xff || idx >= ecnt)
+		return -EINVAL;
 
-	while (idx != 0xff && idx < ecnt && hops++ < NVBIOS_VFE_MAX_HOPS) {
-		u32 e = ebase + (u32)idx * esz;
-		u8 typ  = nvbios_rd08(bios, e + 0x00);
-		u8 vidx = nvbios_rd08(bios, e + 0x01);
-		u8 nxt  = nvbios_rd08(bios, e + 0x02);
-		u32 omin = nvbios_rd32(bios, e + 0x03);
-		u32 omax = nvbios_rd32(bios, e + 0x07);
-		u32 p0   = nvbios_rd32(bios, e + 0x0b);
-		u32 p1   = nvbios_rd32(bios, e + 0x0f);
-		u32 p2   = nvbios_rd32(bios, e + 0x13);
-		u32 r = 0;
+	while (idx != 0xff) {
+		u32 e, omin, omax, p0, p1, p2, r;
+		u8 typ, vidx, nxt;
+		int ret;
+
+		if (idx >= ecnt || hops++ >= NVBIOS_VFE_MAX_HOPS)
+			return -EINVAL;
+
+		e    = ebase + (u32)idx * esz;
+		typ  = nvbios_rd08(bios, e + 0x00);
+		vidx = nvbios_rd08(bios, e + 0x01);
+		nxt  = nvbios_rd08(bios, e + 0x02);
+		omin = nvbios_rd32(bios, e + 0x03);
+		omax = nvbios_rd32(bios, e + 0x07);
+		p0   = nvbios_rd32(bios, e + 0x0b);
+		p1   = nvbios_rd32(bios, e + 0x0f);
+		p2   = nvbios_rd32(bios, e + 0x13);
+
+		if (!nvbios_f32_is_finite(omin) || !nvbios_f32_is_finite(omax))
+			return -EINVAL;
 
 		if (typ == NVBIOS_VFE_EQU_QUAD) {
-			u32 x = (vidx < vcnt) ? vars[vidx] : 0;
-			u32 x2 = nvbios_f32_mul(x, x);
+			u32 x, x2;
 
+			if (vidx >= vcnt || !var_valid[vidx])
+				return -EINVAL;
+			if (!nvbios_f32_is_finite(p0) ||
+			    !nvbios_f32_is_finite(p1) ||
+			    !nvbios_f32_is_finite(p2))
+				return -EINVAL;
+
+			x = vars[vidx];
+			x2 = nvbios_f32_mul(x, x);
 			r = nvbios_f32_add(nvbios_f32_add(p0, nvbios_f32_mul(p1, x)),
 					   nvbios_f32_mul(p2, x2));
 		} else if (typ == NVBIOS_VFE_EQU_MINMAX) {
 			u8 e0 = p0 & 0xff;
 			u8 e1 = (p0 >> 8) & 0xff;
 			bool is_max = !!(p0 & BIT(16));
-			u32 r0 = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, e0,
-						     vars, vcnt, depth + 1);
-			u32 r1 = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, e1,
-						     vars, vcnt, depth + 1);
+			u32 r0, r1;
+
+			ret = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, e0,
+						  vars, var_valid, vcnt,
+						  depth + 1, &r0);
+			if (ret)
+				return ret;
+
+			ret = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, e1,
+						  vars, var_valid, vcnt,
+						  depth + 1, &r1);
+			if (ret)
+				return ret;
 
 			r = is_max ? (nvbios_f32_cmp(r0, r1) >= 0 ? r0 : r1)
 				   : (nvbios_f32_cmp(r0, r1) <= 0 ? r0 : r1);
@@ -246,15 +279,29 @@ nvbios_vfe_eval_equ(struct nvkm_bios *bios, u32 ebase, u8 esz, u8 ecnt,
 			u8 et = p1 & 0xff;
 			u8 ef = (p1 >> 8) & 0xff;
 			u8 op = (p1 >> 16) & 0x7f;
-			u32 x = (vidx < vcnt) ? vars[vidx] : 0;
-			int cmp = nvbios_f32_cmp(x, p0);
-			bool cond = (op == 0) ? (cmp == 0)
-				  : (op == 1 ? (cmp >= 0) : (cmp > 0));
+			int cmp;
+			bool cond;
 
-			r = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt,
-						cond ? et : ef, vars, vcnt,
-						depth + 1);
+			if (vidx >= vcnt || !var_valid[vidx] || op > 2 ||
+			    !nvbios_f32_is_finite(p0))
+				return -EINVAL;
+
+			cmp = nvbios_f32_cmp(vars[vidx], p0);
+			cond = (op == 0) ? (cmp == 0)
+			     : (op == 1 ? (cmp >= 0) : (cmp > 0));
+
+			ret = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt,
+						  cond ? et : ef, vars,
+						  var_valid, vcnt, depth + 1,
+						  &r);
+			if (ret)
+				return ret;
+		} else {
+			return -EINVAL;
 		}
+
+		if (!nvbios_f32_is_finite(r))
+			return -EINVAL;
 
 		if (nvbios_f32_cmp(r, omin) < 0)
 			r = omin;
@@ -262,10 +309,14 @@ nvbios_vfe_eval_equ(struct nvkm_bios *bios, u32 ebase, u8 esz, u8 ecnt,
 			r = omax;
 
 		total = nvbios_f32_add(total, r);
+		if (!nvbios_f32_is_finite(total))
+			return -EINVAL;
+
 		idx = nxt;
 	}
 
-	return total;
+	*out = total;
+	return 0;
 }
 
 static int
@@ -325,6 +376,7 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 	struct bit_entry bit_P;
 	u32 vfe, vbase, ebase, f2_f32;
 	u32 vars[NVBIOS_VFE_MAX_VARS] = {};
+	bool var_valid[NVBIOS_VFE_MAX_VARS] = {};
 	u8 ver, hsz, vsz, vcnt, esz, ecnt, vfe_idx, i;
 	u16 fmax_mhz = 0;
 	s32 mhz2;
@@ -351,11 +403,10 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 	if (ver != 0x30 || vsz < 0x11 || esz < 0x17 || vfe_idx >= ecnt)
 		return -EINVAL;
 
+	vbase = vfe + hsz;
+	ebase = vbase + (u32)vcnt * vsz;
 	if (vcnt > NVBIOS_VFE_MAX_VARS)
 		vcnt = NVBIOS_VFE_MAX_VARS;
-
-	vbase = vfe + hsz;
-	ebase = vbase + (u32)nvbios_rd08(bios, vfe + 0x03) * vsz;
 
 	/*
 	 * Populate single variables first; use conservative worst-bin
@@ -370,14 +421,17 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 		switch (typ) {
 		case NVBIOS_VFE_VAR_VOLT:
 			vars[i] = nvbios_f32_from_s64(uv);
+			var_valid[i] = true;
 			break;
 		case NVBIOS_VFE_VAR_TEMP:
 			vars[i] = nvbios_f32_from_s64(temp_c);
+			var_valid[i] = true;
 			break;
 		case NVBIOS_VFE_VAR_FUSE:
 			/* Only use finite positive lower bound (e.g. speedo). */
 			if (!(rmin & BIT(31)) && ((rmin >> 23) & 0xff) < 0xfe)
 				vars[i] = rmin;
+			var_valid[i] = true;
 			break;
 		default:
 			break;
@@ -392,17 +446,24 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 		u8 i0 = p0 & 0xff;
 		u8 i1 = (p0 >> 8) & 0xff;
 
-		if (i0 >= vcnt || i1 >= vcnt)
+		if (typ != NVBIOS_VFE_VAR_PROD && typ != NVBIOS_VFE_VAR_SUM)
+			continue;
+		if (i0 >= vcnt || i1 >= vcnt ||
+		    !var_valid[i0] || !var_valid[i1])
 			continue;
 
 		if (typ == NVBIOS_VFE_VAR_PROD)
 			vars[i] = nvbios_f32_mul(vars[i0], vars[i1]);
-		else if (typ == NVBIOS_VFE_VAR_SUM)
+		else
 			vars[i] = nvbios_f32_add(vars[i0], vars[i1]);
+		var_valid[i] = nvbios_f32_is_finite(vars[i]);
 	}
 
-	f2_f32 = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, vfe_idx,
-				     vars, vcnt, 0);
+	ret = nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, vfe_idx,
+				  vars, var_valid, vcnt, 0, &f2_f32);
+	if (ret)
+		return ret;
+
 	mhz2 = nvbios_f32_to_s32(f2_f32);
 	if (mhz2 <= 0)
 		return -EINVAL;
