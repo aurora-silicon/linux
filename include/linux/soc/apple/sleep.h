@@ -38,6 +38,23 @@ static inline bool apple_t6050_sleep_described(void)
 }
 
 /*
+ * Whether the device tree marks an available @compat sleep controller as
+ * tested (apple,sleep-tested), matching sleep.c's per-board gate for SoCs
+ * with apple_sleep_soc.untested = true.
+ */
+static inline bool apple_sleep_tested(const char *compat)
+{
+	struct device_node *np;
+	bool ret;
+
+	np = of_find_compatible_node(NULL, NULL, compat);
+	ret = np && of_device_is_available(np) &&
+	      of_property_read_bool(np, "apple,sleep-tested");
+	of_node_put(np);
+	return ret;
+}
+
+/*
  * A sleep controller in the device tree that takes the SMC through its saved-context policy
  * (apple,smc-sleep-policy): the SMC's last notices go out with interrupts off, on the
  * transport that runs without them.
