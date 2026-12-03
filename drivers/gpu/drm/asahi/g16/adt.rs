@@ -250,7 +250,7 @@ pub(crate) fn read(dev: &device::Device, cfg: &Config) -> Result<KBox<GpuAdt>> {
         regions[index] = start..end;
     }
     let (copy, source_pa) = performance_source(&regions)?;
-    let performance = perf::parse(&copy, cfg.adt_compatible).map_err(|error| {
+    let performance = perf::parse(&copy, cfg.adt_compatible, cfg.perf_tables).map_err(|error| {
         dev_err!(
             dev,
             "M4 original ADT performance data rejected: {:?}\n",

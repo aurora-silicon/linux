@@ -1009,7 +1009,7 @@ pub(crate) fn start(
             return Err(Error::from_errno(ret));
         }
     }
-    let id = regs.identity()?;
+    let id = regs.identity(cfg)?;
     dev_info!(
         d,
         "T{:x}: power acknowledged, version={:#x} counts={:#x} core-mask={:#x}\n",

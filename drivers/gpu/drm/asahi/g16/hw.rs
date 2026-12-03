@@ -61,6 +61,8 @@ pub(crate) struct Config {
     pub(crate) hw_ids: &'static [HwId],
     /// Compatible of the original ADT SGX node.
     pub(crate) adt_compatible: &'static [u8],
+    /// Voltage tables in that node's performance states: one for the GPU, or one per cluster.
+    pub(crate) perf_tables: usize,
     /// NUL-terminated compatible of the native display subsystem supplier.
     pub(crate) display_compatible: &'static [u8],
     /// Qualified boot-loader handoffs.
@@ -154,6 +156,7 @@ pub(crate) mod t8132 {
             ..HwId::EXACT
         }],
         adt_compatible: b"gpu,t8132",
+        perf_tables: 1,
         display_compatible: b"apple,t8132-display-subsystem\0",
         layouts: &[&FW_25G83, &FW_26B123],
         firmware: &[
@@ -411,6 +414,7 @@ pub(crate) mod t6030 {
             ..HwId::EXACT
         }],
         adt_compatible: b"gpu,t6030",
+        perf_tables: 1,
         display_compatible: b"apple,t6030-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
@@ -569,6 +573,7 @@ pub(crate) mod t8122 {
             counts_mask: 0x000fff00,
         }],
         adt_compatible: b"gpu,t8122",
+        perf_tables: 1,
         display_compatible: b"apple,t8122-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
