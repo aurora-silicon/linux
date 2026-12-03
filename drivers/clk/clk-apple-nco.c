@@ -82,9 +82,8 @@ struct applnco_channel {
 
 	spinlock_t lock;
 
-	struct applnco_regs boot;	/* as found at probe */
 	struct applnco_regs saved;	/* over a system sleep */
-	bool parked;
+	bool suspended;
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -290,12 +289,11 @@ static void applnco_write_regs(struct applnco_channel *chan, const struct applnc
 }
 
 /*
- * Enter a sleep through the firmware with every channel as it was at probe. On
- * T6020 the wake stalls if a channel has been programmed and then disabled, and
- * completes with the probe-time registers back in place. Which register matters
- * isn't known, so all of them are put back. applnco_resume_early() restores the
- * live ones, so a consumer that keeps its clock enabled finds it running at its
- * rate when it resumes.
+ * Enter a sleep through the firmware with every channel running. On T6020 the
+ * wake stalls if one has been programmed and then disabled, and the T8103, T8112
+ * and T8122 sleep code enables stopped channels for the same sleep. The sleep can
+ * reset the registers (it does on T8122), so applnco_resume_early() puts all of
+ * them back, with the channel running only if it was.
  */
 static int applnco_suspend_late(struct device *dev)
 {
@@ -311,8 +309,8 @@ static int applnco_suspend_late(struct device *dev)
 
 		spin_lock_irqsave(&chan->lock, flags);
 		applnco_read_regs(chan, &chan->saved);
-		applnco_write_regs(chan, &chan->boot);
-		chan->parked = true;
+		applnco_enable_nolock(&chan->hw);
+		chan->suspended = true;
 		spin_unlock_irqrestore(&chan->lock, flags);
 	}
 
@@ -329,9 +327,9 @@ static int applnco_resume_early(struct device *dev)
 		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
 
 		spin_lock_irqsave(&chan->lock, flags);
-		if (chan->parked)
+		if (chan->suspended)
 			applnco_write_regs(chan, &chan->saved);
-		chan->parked = false;
+		chan->suspended = false;
 		spin_unlock_irqrestore(&chan->lock, flags);
 	}
 
@@ -383,7 +381,6 @@ static int applnco_probe(struct platform_device *pdev)
 		chan->base = base + NCO_CHANNEL_STRIDE * i;
 		chan->tbl = tbl;
 		spin_lock_init(&chan->lock);
-		applnco_read_regs(chan, &chan->boot);
 
 		memset(&init, 0, sizeof(init));
 		init.name = devm_kasprintf(&pdev->dev, GFP_KERNEL,
