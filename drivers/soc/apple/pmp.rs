@@ -1093,13 +1093,12 @@ const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
     ..HW_CFG_DEFAULT
 };
 
-/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132: the ADT's
-/// second segment on J414s (27.2), 0xa4000 bytes at offset 0x58000, its offset read from the
-/// SRAM header (word 0x234). When the boot loader supplies `apple,sram-keep`, both offset and
-/// size come from the DT instead. This firmware stops in suspend_late (pmp-export.c).
+/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, with the offset and size supplied from
+/// the live ADT by the boot loader via `apple,sram-keep` (matching T8142 and T6050). This
+/// firmware stops in suspend_late (pmp-export.c).
 const HW_CFG_T6020: PmpHwConfig = PmpHwConfig {
-    sram_backup: Some((0x58000, 0xa4000)),
-    sram_backup_data: true,
+    sram_backup: None,
+    sram_backup_data: false,
     ..HW_CFG_DEFAULT
 };
 
