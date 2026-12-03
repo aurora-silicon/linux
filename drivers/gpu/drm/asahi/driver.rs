@@ -792,7 +792,7 @@ impl AsahiPlatformDriver {
             )
         });
         if !has_25g76 {
-            return Self::probe_g17(pdev, regs::G17Resources::new(pdev)?, &hw::t8142::CONFIG);
+            return Self::probe_g17(pdev, regs::G17Resources::new(pdev)?, hw::t8142::config());
         }
         // SAFETY: The M5 UAT has 42 output bits.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
