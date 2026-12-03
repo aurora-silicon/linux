@@ -20,10 +20,13 @@
 //! `pw1 `, `idle`, each confirmed through property 200): `pw1 ` powers the audio fabric, the ADMAC
 //! included, and `pwrd` runs the serializer clocks. The ADMAC registers only answer with the fabric
 //! powered, so the back-end startup raises `pw1 ` before a front-end requests its channel (DPCM
-//! starts the back-end first), and every front-end holds its own reference until it has released
-//! the channel (DPCM shuts the back-end down before it closes the front-end). `pwrd` is requested
-//! in the back-end prepare, before the amps unmute, and dropped in hw_free, after they muted: the
-//! clocks run whenever an amp may be active.
+//! starts the back-end first), and every DMA-backed front-end holds its own reference until it has
+//! released the channel (DPCM shuts the back-end down before it closes the front-end). Ring-backed
+//! speaker sense capture (`j616-pcm-2`, `spkr` capture) allocates no DMA channel of its own and
+//! transfers no frames while playback is closed, so it does not hold `pw1 ` and lets `spkr` return
+//! to `idle` between playback sessions. `pwrd` is requested in the back-end prepare, before the
+//! amps unmute, and dropped in hw_free, after they muted: the clocks run whenever an amp may be
+//! active.
 //!
 //! Alignment. Neither slot stream carries a frame marker: a channel lines up with its slots only
 //! when its DMA meets a serializer that starts afresh (Asahi's MCA driver resets the serializer on
@@ -129,7 +132,7 @@ impl AudioGetDeviceProp {
 /// A firmware audio service: attachment, power-state users and whether the serializer runs.
 struct ServiceState {
     attached: bool,
-    /// back-end directions started plus front-ends holding a DMA channel
+    /// non-ring back-end directions started plus front-ends holding a DMA channel
     users: u32,
     running: bool,
     /// The serializer ran when the system suspended: resume brings it back.
@@ -946,6 +949,23 @@ impl AsocContext {
     }
 }
 
+/// Whether a back-end DAI and stream direction drives its own serializer (and therefore needs
+/// `pw1 ` from back-end startup through shutdown). Speaker capture rides on playback's `pwrd` via
+/// the sense ring and does not pin `pw1 ` while playback is closed.
+const fn be_runs_serializer(dai_id: u32, playback: bool) -> bool {
+    match dai_id {
+        BE_DAI_ID_JACK => true,
+        _ => playback,
+    }
+}
+
+/// Whether a front-end stream holds a service `pw1 ` reference across open..close: DMA-backed
+/// front-ends need the audio fabric powered for their ADMAC channel, whereas ring-backed sense
+/// capture allocates no channel of its own.
+const fn fe_needs_power(stream: &FeStream, has_ring: bool) -> bool {
+    !(stream.ring && has_ring)
+}
+
 /// The service behind a back-end DAI and direction, and whether its prepare runs the serializer:
 /// the speaker sense rides on the playback's `pwrd`, the jack's directions are separate services.
 ///
@@ -964,11 +984,13 @@ unsafe fn be_service<'a>(
             is_playback(substream),
         )
     };
-    match (id, playback) {
-        (BE_DAI_ID_JACK, true) => (&ctx.cout, true),
-        (BE_DAI_ID_JACK, false) => (&ctx.cin, true),
-        (_, playback) => (&ctx.spkr, playback),
-    }
+    let runs = be_runs_serializer(id, playback);
+    let svc = match (id, playback) {
+        (BE_DAI_ID_JACK, true) => &ctx.cout,
+        (BE_DAI_ID_JACK, false) => &ctx.cin,
+        _ => &ctx.spkr,
+    };
+    (svc, runs)
 }
 
 /// The front-end stream of a runtime and substream, `None` for a back-end or a stream this machine
@@ -1114,17 +1136,18 @@ unsafe extern "C" fn pcm_open(
         return ENODEV.to_errno();
     };
     let svc = ctx.service(stream.svc);
+    if !fe_needs_power(stream, svc.ring.is_some()) {
+        if let Some(ring) = &svc.ring {
+            let ret = sense_open(substream);
+            if ret < 0 {
+                return ret;
+            }
+            ring.attach(substream);
+            return 0;
+        }
+    }
     if let Err(e) = svc.get() {
         return e.to_errno();
-    }
-    if let (true, Some(ring)) = (stream.ring, &svc.ring) {
-        let ret = sense_open(substream);
-        if ret < 0 {
-            svc.put();
-            return ret;
-        }
-        ring.attach(substream);
-        return 0;
     }
     // SAFETY: the device is live and the name NUL-terminated.
     let chan = match from_err_ptr(unsafe {
@@ -1238,11 +1261,12 @@ unsafe extern "C" fn pcm_close(
         return 0;
     };
     let svc = ctx.service(stream.svc);
-    if let (true, Some(ring)) = (stream.ring, &svc.ring) {
-        // SAFETY: the attached sense front-end, in its close.
-        unsafe { ring.detach(substream) };
-        svc.put();
-        return 0;
+    if !fe_needs_power(stream, svc.ring.is_some()) {
+        if let Some(ring) = &svc.ring {
+            // SAFETY: the attached sense front-end, in its close.
+            unsafe { ring.detach(substream) };
+            return 0;
+        }
     }
     // A stop still deferred (no hw_free ran) ends before the channel is released, after the
     // serializer is down.
@@ -1472,7 +1496,9 @@ unsafe extern "C" fn dai_set_bclk_ratio(_dai: *mut bindings::snd_soc_dai, _ratio
     0
 }
 
-/// Back-end startup: `pw1 ` (the first user attaches the service).
+/// Back-end startup: `pw1 ` for directions that drive a serializer (the first user attaches the
+/// service). Speaker sense capture rides on playback's `pwrd` and leaves `spkr` idle until
+/// playback opens.
 ///
 /// # Safety
 ///
@@ -1482,7 +1508,11 @@ unsafe extern "C" fn be_startup(
     dai: *mut bindings::snd_soc_dai,
 ) -> i32 {
     // SAFETY: by the caller's contract.
-    match unsafe { be_service(dai, substream) }.0.get() {
+    let (svc, runs) = unsafe { be_service(dai, substream) };
+    if !runs {
+        return 0;
+    }
+    match svc.get() {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -1555,7 +1585,10 @@ unsafe extern "C" fn be_shutdown(
     dai: *mut bindings::snd_soc_dai,
 ) {
     // SAFETY: by the caller's contract.
-    unsafe { be_service(dai, substream) }.0.put();
+    let (svc, runs) = unsafe { be_service(dai, substream) };
+    if runs {
+        svc.put();
+    }
 }
 
 struct DaiOps {
@@ -1948,5 +1981,26 @@ mod tests {
     fn the_ring_is_80_ms_of_2_5_ms_periods() {
         assert_eq!(SENSE_RING_NS, 80_000_000);
         assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+    }
+
+    #[test]
+    fn ring_sense_capture_defers_service_power() {
+        // Speaker playback and both jack directions run serializers and require pw1.
+        assert!(be_runs_serializer(BE_DAI_ID_SPKR, true));
+        assert!(be_runs_serializer(BE_DAI_ID_JACK, true));
+        assert!(be_runs_serializer(BE_DAI_ID_JACK, false));
+        // Speaker sense capture rides on playback's ring and does not pin pw1 while idle.
+        assert!(!be_runs_serializer(BE_DAI_ID_SPKR, false));
+
+        // Only the ring-backed speaker sense front-end (j616-pcm-2 capture) defers pw1.
+        let spkr_play = FE_STREAMS[1][0].as_ref().unwrap();
+        let spkr_sense = FE_STREAMS[2][1].as_ref().unwrap();
+        let jack_play = FE_STREAMS[3][0].as_ref().unwrap();
+        let jack_cap = FE_STREAMS[3][1].as_ref().unwrap();
+        assert!(fe_needs_power(spkr_play, true));
+        assert!(!fe_needs_power(spkr_sense, true));
+        assert!(fe_needs_power(spkr_sense, false));
+        assert!(fe_needs_power(jack_play, false));
+        assert!(fe_needs_power(jack_cap, false));
     }
 }
