@@ -3758,6 +3758,14 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 	SET_NETDEV_DEV(wifi->netdev, &c->pdev->dev);
 	strscpy(wifi->netdev->name, "wlan%d", IFNAMSIZ);
 	wifi->netdev->max_mtu = ETH_DATA_LEN;
+	/*
+	 * TX copies each frame into its ring slot with skb_copy_bits(), which
+	 * reads paged data as well as linear, so paged frames need no
+	 * linearizing first. No segmentation offload: a slot holds one frame
+	 * of at most BUFFER_SIZE bytes.
+	 */
+	wifi->netdev->hw_features = NETIF_F_SG;
+	wifi->netdev->features = NETIF_F_SG;
 
 	ret = register_netdev(wifi->netdev);
 	if (ret)
