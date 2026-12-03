@@ -371,6 +371,18 @@ impl<T> KVec<T> {{
         self.0.push(v);
         Ok(())
     }}
+    pub fn reserve(&mut self, additional: usize, _: GfpKernel) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        self.0.reserve(additional);
+        Ok(())
+    }}
+    pub fn insert_within_capacity(&mut self, i: usize, v: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        if i <= self.0.len() && self.0.len() < self.0.capacity() {{
+            self.0.insert(i, v);
+            Ok(())
+        }} else {{
+            Err(kernel::alloc::AllocError)
+        }}
+    }}
     pub fn pop(&mut self) -> Option<T> {{ self.0.pop() }}
     pub fn remove(&mut self, i: usize) -> Result<T> {{
         if i < self.0.len() {{ Ok(self.0.remove(i)) }} else {{ Err(EINVAL) }}
@@ -384,6 +396,10 @@ impl<T> KVec<T> {{
 impl<T> core::ops::Index<usize> for KVec<T> {{
     type Output = T;
     fn index(&self, i: usize) -> &T {{ &self.0[i] }}
+}}
+impl<T> core::ops::Index<core::ops::RangeFrom<usize>> for KVec<T> {{
+    type Output = [T];
+    fn index(&self, r: core::ops::RangeFrom<usize>) -> &[T] {{ &self.0[r] }}
 }}
 impl<T> core::ops::IndexMut<usize> for KVec<T> {{
     fn index_mut(&mut self, i: usize) -> &mut T {{ &mut self.0[i] }}
@@ -884,6 +900,7 @@ impl GpuVa {{
 
 struct Packet {{
     vm: mmu::Vm,
+    urgency: u8,
     commands: Vec<Command>,
     preempt: Option<Preempt>,
     render_queue: Option<Arc<render::QueueRender>>,
@@ -897,6 +914,7 @@ impl Packet {{
     fn compute(vm: mmu::Vm, count: usize) -> Arc<Self> {{
         Arc::new(Self {{
             vm,
+            urgency: 1,
             commands: vec![Command::Compute(Default::default()); count],
             preempt: Some(Preempt(0xdead_0000)),
             render_queue: None,
@@ -910,6 +928,7 @@ impl Packet {{
     fn render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
         Arc::new(Self {{
             vm,
+            urgency: 1,
             commands: vec![Command::Render {{ command: Default::default(), usc: 0x1000 }}],
             preempt: None,
             render_queue: Some(rq),
