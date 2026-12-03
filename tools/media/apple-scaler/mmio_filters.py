@@ -11,7 +11,7 @@ filter alike; only the storage differs.
 
 Each bin holds phases f = p/32, p = 0..16, of its 9-tap kernel, tap k at
 x = k - 4 - f. The driver expands them into the engine's banks (see
-asc_emit_filter() in apple-scaler-hw.c): 32 phase slots per tap, slot s
+asc_emit_axis() in apple-scaler-hw.c): 32 phase slots per tap, slot s
 being f = s/32 for s < 16 and f = (s - 32)/32 otherwise; a negative phase is
 the mirror image of the positive one (tap k of -f is tap 8 - k of f).
 The MSR23 1:1 bin is not used: an MMIO axis at 1:1 runs no filter.

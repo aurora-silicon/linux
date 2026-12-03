@@ -120,6 +120,7 @@ struct apple_scaler_ctx {
 	 * whichever queue is set first.
 	 */
 	u32 dst_ycbcr_req, dst_quant_req;
+	u32 dst_width_req, dst_height_req;
 	u32 sequence;
 
 	/* MSR23 geometry: the source region read, the destination region written. */
@@ -457,8 +458,8 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 	return !f->msr23_only;
 }
 
-static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
-		     const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
+static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
+		    const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
 	const struct asc_format *f = asc_find_format(pix->pixelformat);
 	const struct asc_format *rf = ref ? asc_find_format(ref->pixelformat) : NULL;
@@ -477,6 +478,8 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 	} else if (ref && (f->lossless || (rf && rf->lossless))) {
 		w = ref->width;
 		h = ref->height;
+		if (!IS_ALIGNED(w, f->hsub) || !IS_ALIGNED(h, f->vsub))
+			return -EINVAL;
 	} else {
 		if (ref) {
 			w = clamp(w, DIV_ROUND_UP(ref->width, ASC_MAX_SCALE),
@@ -537,6 +540,7 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 	}
 	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
 		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+	return 0;
 }
 
 static struct v4l2_rect asc_full_rect(const struct v4l2_pix_format_mplane *pix)
@@ -617,59 +621,64 @@ static int asc_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 static int asc_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	asc_fill(asc_file_to_ctx(file)->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
-	return 0;
+	return asc_fill(asc_file_to_ctx(file)->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
 }
 
 static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 
-	asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
-	return 0;
+	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
 }
 
 static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
-	u32 w, h;
+	struct v4l2_pix_format_mplane dst = ctx->dst;
+	int ret;
 
 	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	asc_fill(asc_file_to_ctx(file)->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
-	w = ctx->src.width;
-	h = ctx->src.height;
-	ctx->src = f->fmt.pix_mp;
-	asc_fit_rect(&ctx->crop, w, h, &ctx->src);
+	asc_fill(ctx->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
 	/*
-	 * Re-derive CAPTURE from the new source, with the matrix and range it was asked for: a
-	 * CAPTURE format set before this (v4l2-ctl sets CAPTURE first) took them from the previous
-	 * source, the open-time NV12 default.
+	 * Reapply the original CAPTURE request against the new OUTPUT format.
+	 * The old OUTPUT may have supplied different bounds or colorimetry.
 	 */
-	ctx->dst.ycbcr_enc = ctx->dst_ycbcr_req;
-	ctx->dst.quantization = ctx->dst_quant_req;
-	w = ctx->dst.width;
-	h = ctx->dst.height;
-	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
-	asc_fit_rect(&ctx->compose, w, h, &ctx->dst);
+	dst.ycbcr_enc = ctx->dst_ycbcr_req;
+	dst.quantization = ctx->dst_quant_req;
+	if (!ctx->asc->variant->fw_fronted) {
+		dst.width = ctx->dst_width_req ?: f->fmt.pix_mp.width;
+		dst.height = ctx->dst_height_req ?: f->fmt.pix_mp.height;
+	}
+	ret = asc_fill(ctx->asc, &dst, &f->fmt.pix_mp, V4L2_PIX_FMT_ARGB32);
+	if (ret)
+		return ret;
+
+	asc_fit_rect(&ctx->crop, ctx->src.width, ctx->src.height, &f->fmt.pix_mp);
+	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &dst);
+	ctx->src = f->fmt.pix_mp;
+	ctx->dst = dst;
 	return 0;
 }
 
 static int asc_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
-	u32 w, h;
+	struct v4l2_pix_format_mplane req = f->fmt.pix_mp;
+	int ret;
 
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	ctx->dst_ycbcr_req = f->fmt.pix_mp.ycbcr_enc;
-	ctx->dst_quant_req = f->fmt.pix_mp.quantization;
-	asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
-	w = ctx->dst.width;
-	h = ctx->dst.height;
+	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	if (ret)
+		return ret;
+	ctx->dst_ycbcr_req = req.ycbcr_enc;
+	ctx->dst_quant_req = req.quantization;
+	ctx->dst_width_req = req.width;
+	ctx->dst_height_req = req.height;
+	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &f->fmt.pix_mp);
 	ctx->dst = f->fmt.pix_mp;
-	asc_fit_rect(&ctx->compose, w, h, &ctx->dst);
 	return 0;
 }
 
