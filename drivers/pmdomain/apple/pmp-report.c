@@ -3331,7 +3331,7 @@ int apple_pmp_report_entry_request(const struct device_node *entry, bool enable)
 EXPORT_SYMBOL_GPL(apple_pmp_report_entry_request);
 
 /*
- * After a T6030 wake vote, require live READY, target and acknowledge
+ * After a T6030 or T8122 wake vote, require live READY, target and acknowledge
  * before starting its firmware. The cold-start supplier wait needs only
  * READY and acknowledge.
  */
