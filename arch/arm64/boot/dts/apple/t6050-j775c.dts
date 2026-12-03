@@ -3012,6 +3012,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <0x00 0x00 0x3ba 0x04>, <0x00 0x00 0x3c7 0x04>;
 			iommus = <&ane_dart0 0x00>, <&ane_dart1 0x00>, <&ane_dart2 0x00>;
+			dma-coherent;
 			power-domains = <&ps_ane_sys>;
 			memory-region = <&ane_fw_text>, <&ane_fw_data>;
 			memory-region-names = "firmware-text", "firmware-data";
