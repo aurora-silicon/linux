@@ -893,35 +893,15 @@ static bool apple_nvme_has_stale(struct apple_nvme *anv)
 	return iter.found;
 }
 
-static void apple_nvme_submit_cmd_t8015(struct apple_nvme_queue *q,
-					struct nvme_command *cmd,
-					struct request *req)
+/*
+ * The linear submission queue has a TCB and a queue entry per tag, so filling
+ * them needs no lock. The command is issued by apple_nvme_ring_locked().
+ */
+static void apple_nvme_fill_tcb(struct apple_nvme_queue *q,
+				struct request *req)
 {
-	struct apple_nvme *anv = queue_to_apple_nvme(q);
-
-	spin_lock_irq(&anv->lock);
-
-	if (q->is_adminq)
-		memcpy(&q->sqes[q->sq_tail], cmd, sizeof(*cmd));
-	else
-		memcpy((void *)q->sqes + (q->sq_tail << APPLE_NVME_IOSQES),
-			cmd, sizeof(*cmd));
-
-	if (++q->sq_tail == apple_nvme_queue_depth(q))
-		q->sq_tail = 0;
-
-	apple_nvme_account_irq_submit(q, req);
-	writel(q->sq_tail, q->sq_db);
-	spin_unlock_irq(&anv->lock);
-}
-
-
-static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
-				  struct nvme_command *cmd,
-				  struct request *req)
-{
-	struct apple_nvme *anv = queue_to_apple_nvme(q);
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_command *cmd = &iod->cmd;
 	u32 tag = nvme_tag_from_cid(cmd->common.command_id);
 	struct apple_nvmmu_tcb *tcb = &q->tcbs[tag];
 
@@ -950,20 +930,55 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 		memcpy(tcb->_aes_unk + 16, key + 16, 48);
 	}
 	memcpy(&q->sqes[tag], cmd, sizeof(*cmd));
+}
 
-	/*
-	 * This lock here doesn't make much sense at a first glance but
-	 * removing it will result in occasional missed completion
-	 * interrupts even though the commands still appear on the CQ.
-	 * It's unclear why this happens but our best guess is that
-	 * there is a bug in the firmware triggered when a new command
-	 * is issued while we're inside the irq handler between the
-	 * NVMMU invalidation (and making the tag available again)
-	 * and the final CQ update.
-	 */
-	spin_lock_irq(&anv->lock);
+/*
+ * The doorbell is written under anv->lock. On the linear submission queue the
+ * lock looks unneeded at first glance, but removing it results in occasional
+ * missed completion interrupts even though the commands still appear on the
+ * CQ. It's unclear why this happens but our best guess is that there is a bug
+ * in the firmware triggered when a new command is issued while we're inside
+ * the irq handler between the NVMMU invalidation (and making the tag
+ * available again) and the final CQ update.
+ */
+static void apple_nvme_ring_locked(struct apple_nvme_queue *q,
+				   struct request *req)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_command *cmd = &iod->cmd;
+
+	lockdep_assert_held(&anv->lock);
+
+	if (anv->hw->has_lsq_nvmmu) {
+		apple_nvme_account_irq_submit(q, req);
+		writel(nvme_tag_from_cid(cmd->common.command_id), q->sq_db);
+		return;
+	}
+
+	if (q->is_adminq)
+		memcpy(&q->sqes[q->sq_tail], cmd, sizeof(*cmd));
+	else
+		memcpy((void *)q->sqes + (q->sq_tail << APPLE_NVME_IOSQES),
+		       cmd, sizeof(*cmd));
+
+	if (++q->sq_tail == apple_nvme_queue_depth(q))
+		q->sq_tail = 0;
+
 	apple_nvme_account_irq_submit(q, req);
-	writel(tag, q->sq_db);
+	writel(q->sq_tail, q->sq_db);
+}
+
+static void apple_nvme_submit_cmd(struct apple_nvme_queue *q,
+				  struct request *req)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+
+	if (anv->hw->has_lsq_nvmmu)
+		apple_nvme_fill_tcb(q, req);
+
+	spin_lock_irq(&anv->lock);
+	apple_nvme_ring_locked(q, req);
 	spin_unlock_irq(&anv->lock);
 }
 
@@ -1535,24 +1550,17 @@ out:
 	return false;
 }
 
-static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
-					const struct blk_mq_queue_data *bd)
+/*
+ * Sets up the command of req, maps its data and starts it. The caller issues
+ * it with apple_nvme_submit_cmd(), or apple_nvme_fill_tcb() and
+ * apple_nvme_ring_locked(), unless apple_nvme_delayed_flush() completes it.
+ */
+static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
+				       struct request *req)
 {
-	struct nvme_ns *ns = hctx->queue->queuedata;
-	struct apple_nvme_queue *q = hctx->driver_data;
-	struct apple_nvme *anv = queue_to_apple_nvme(q);
-	struct request *req = bd->rq;
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
 	struct nvme_command *cmnd = &iod->cmd;
 	blk_status_t ret;
-
-	/* nvme_start_ctrl() may unquiesce internally. Only the PM owner may
-	 * publish I/O after the complete rebuild, and terminal admin is fenced.
-	 */
-	if (apple_nvme_m5_fenced(anv))
-		return BLK_STS_IOERR;
-	if (!q->is_adminq && READ_ONCE(anv->m5.rebuild_active))
-		return BLK_STS_RESOURCE;
 
 	iod->npages = -1;
 	iod->nents = 0;
@@ -1560,17 +1568,7 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	iod->tcb_aes = false;
 	iod->tcb_stale = false;
 
-	/*
-	 * We should not need to do this, but we're still using this to
-	 * ensure we can drain requests on a dying queue.
-	 */
-	if (unlikely(!apple_nvme_queue_enabled(q)))
-		return BLK_STS_IOERR;
-
-	if (!nvme_check_ready(&anv->ctrl, req, true))
-		return nvme_fail_nonready_command(&anv->ctrl, req);
-
-	ret = nvme_setup_cmd(ns, req);
+	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
 		return ret;
 	if (unlikely(req->crypt_ctx)) {
@@ -1597,22 +1595,123 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	if (anv->hw->m5_sleep)
 		atomic64_inc(&anv->m5.submissions);
 	nvme_start_request(req);
-
-	if (apple_nvme_delayed_flush(anv, ns, req)) {
-                blk_mq_complete_request(req);
-                return BLK_STS_OK;
-        }
-
-	if (anv->hw->has_lsq_nvmmu)
-		apple_nvme_submit_cmd_t8103(q, cmnd, req);
-	else
-		apple_nvme_submit_cmd_t8015(q, cmnd, req);
-
 	return BLK_STS_OK;
 
 out_free_cmd:
 	nvme_cleanup_cmd(req);
 	return ret;
+}
+
+static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
+					const struct blk_mq_queue_data *bd)
+{
+	struct nvme_ns *ns = hctx->queue->queuedata;
+	struct apple_nvme_queue *q = hctx->driver_data;
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct request *req = bd->rq;
+	blk_status_t ret;
+
+	/* nvme_start_ctrl() may unquiesce internally. Only the PM owner may
+	 * publish I/O after the complete rebuild, and terminal admin is fenced.
+	 */
+	if (apple_nvme_m5_fenced(anv))
+		return BLK_STS_IOERR;
+	if (!q->is_adminq && READ_ONCE(anv->m5.rebuild_active))
+		return BLK_STS_RESOURCE;
+
+	/*
+	 * We should not need to do this, but we're still using this to
+	 * ensure we can drain requests on a dying queue.
+	 */
+	if (unlikely(!apple_nvme_queue_enabled(q)))
+		return BLK_STS_IOERR;
+
+	if (!nvme_check_ready(&anv->ctrl, req, true))
+		return nvme_fail_nonready_command(&anv->ctrl, req);
+
+	ret = apple_nvme_prep_rq(anv, req);
+	if (ret)
+		return ret;
+
+	if (apple_nvme_delayed_flush(anv, ns, req)) {
+		blk_mq_complete_request(req);
+		return BLK_STS_OK;
+	}
+
+	apple_nvme_submit_cmd(q, req);
+	return BLK_STS_OK;
+}
+
+/*
+ * Each command still gets its own doorbell write; a batch only takes
+ * anv->lock once for all of them.
+ */
+static void apple_nvme_submit_cmds(struct apple_nvme_queue *q,
+				   struct rq_list *rqlist)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct request *req;
+
+	if (rq_list_empty(rqlist))
+		return;
+
+	spin_lock_irq(&anv->lock);
+	while ((req = rq_list_pop(rqlist)))
+		apple_nvme_ring_locked(q, req);
+	spin_unlock_irq(&anv->lock);
+}
+
+/*
+ * Returns false for a request that apple_nvme_queue_rq() has to handle on its
+ * own: it fails or defers it, as it would without a batch.
+ */
+static bool apple_nvme_prep_rq_batch(struct apple_nvme_queue *q,
+				     struct request *req)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+
+	if (apple_nvme_m5_fenced(anv) ||
+	    (!q->is_adminq && READ_ONCE(anv->m5.rebuild_active)))
+		return false;
+	if (unlikely(!apple_nvme_queue_enabled(q)))
+		return false;
+	if (!nvme_check_ready(&anv->ctrl, req, true))
+		return false;
+
+	return apple_nvme_prep_rq(anv, req) == BLK_STS_OK;
+}
+
+static void apple_nvme_queue_rqs(struct rq_list *rqlist)
+{
+	struct rq_list submit_list = { };
+	struct rq_list requeue_list = { };
+	struct apple_nvme_queue *q = NULL;
+	struct request *req;
+
+	while ((req = rq_list_pop(rqlist))) {
+		struct apple_nvme *anv;
+
+		if (q && q != req->mq_hctx->driver_data)
+			apple_nvme_submit_cmds(q, &submit_list);
+		q = req->mq_hctx->driver_data;
+		anv = queue_to_apple_nvme(q);
+
+		if (!apple_nvme_prep_rq_batch(q, req)) {
+			rq_list_add_tail(&requeue_list, req);
+			continue;
+		}
+		if (apple_nvme_delayed_flush(anv, req->q->queuedata, req)) {
+			blk_mq_complete_request(req);
+			continue;
+		}
+		if (anv->hw->has_lsq_nvmmu)
+			apple_nvme_fill_tcb(q, req);
+		rq_list_add_tail(&submit_list, req);
+	}
+
+	if (q)
+		apple_nvme_submit_cmds(q, &submit_list);
+	*rqlist = requeue_list;
 }
 
 static int apple_nvme_init_hctx(struct blk_mq_hw_ctx *hctx, void *data,
@@ -2106,6 +2205,7 @@ static const struct blk_mq_ops apple_nvme_mq_admin_ops = {
 
 static const struct blk_mq_ops apple_nvme_mq_ops = {
 	.queue_rq = apple_nvme_queue_rq,
+	.queue_rqs = apple_nvme_queue_rqs,
 	.complete = apple_nvme_complete_rq,
 	.init_hctx = apple_nvme_init_hctx,
 	.init_request = apple_nvme_init_request,
