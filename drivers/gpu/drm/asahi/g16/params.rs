@@ -97,13 +97,27 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
         | if gpu.cfg.gpu_generation >= 16 {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
-                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
+        } else {
+            0
+        }
+        // G15 (M3) has the ray-tracing unit, and its 26B123 register lists carry the same
+        // intersection-table, SCS and stack words as G16G.
+        | if gpu.cfg.gpu_generation >= 15 {
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
         } else {
             0
         }
         | if gpu.cfg.max_tile_buffer >= hw::sizes::TILE_BUFFER_48K {
             crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K
+        } else {
+            0
+        }
+        // The G15 27.2 firmware takes the HAL200-form direct compute launch, spill word
+        // included, while the GPU's HAL generation stays HAL_LEGACY: report the launch on its
+        // own (hw::FwAbi::compute_ti_spill_launch).
+        | if gpu.abi.compute_ti_spill_launch() {
+            crate::file::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
         } else {
             0
         }

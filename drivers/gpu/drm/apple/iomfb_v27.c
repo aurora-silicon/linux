@@ -2,8 +2,10 @@
 /* Copyright The Asahi Linux Contributors */
 /* Copyright 2026 Aurora Silicon */
 
+#include <linux/align.h>
 #include <linux/unaligned.h>
 #include <linux/spinlock.h>
+#include <kunit/visibility.h>
 
 #include "dcp-link.h"
 #include "iomfb_v27.h"
@@ -254,6 +256,12 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
 	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
 	IOMFB_METHOD("A499", dcpep_v27_peer_a449),
+	/*
+	 * UPPipe A007: 4 bytes in, 0 out. One 32-bit word, the colour
+	 * manager mode, and no reply. After a mode set with a PQ EOTF the
+	 * firmware runs mode 1; A007(0) sets mode 0 (dcp_v27_set_cm_mode()).
+	 */
+	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
 };
 
 /*
@@ -445,15 +453,72 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #include "iomfb_template.c"
 
+static_assert(sizeof(struct dcp_v27_rt_bw_extended_reply) == 0x2c);
+
+/*
+ * D003: encode the bandwidth reply into @out. The request must be complete,
+ * and only the short (0x14) and extended (0x2c) reply layouts are filled.
+ * Without a separate doorbell register, the extended reply also names an
+ * 8-byte aligned slot at @offset inside the @window_size bytes mapped; with
+ * a separate doorbell (a 4-byte PMGR scratch register), leave the extended
+ * slot offset and size clear so firmware does not issue an 8-byte store to
+ * a 4-byte register.
+ */
+VISIBLE_IF_KUNIT int dcp_v27_rt_bw_reply(void *out, u32 out_len,
+					 const void *in, u32 in_len,
+					 u64 scratch, u32 offset,
+					 u64 window_size, bool has_doorbell)
+{
+	const struct apple_dcp_h17p_rt_bw_request *request = in;
+	struct dcp_v27_rt_bw_extended_reply *reply = out;
+
+	if (in_len < sizeof(*request))
+		return -EINVAL;
+
+	if (out_len == sizeof(struct apple_dcp_h17p_rt_bw_reply))
+		return apple_dcp_h17p_rt_bw_encode_reply(request, out, scratch, 0);
+
+	if (out_len != sizeof(*reply) || le32_to_cpu(request->config_null) & 1)
+		return -EINVAL;
+
+	if (has_doorbell) {
+		if (!IS_ALIGNED(offset, sizeof(u32)) ||
+		    window_size < sizeof(u32) ||
+		    offset > window_size - sizeof(u32))
+			return -EINVAL;
+
+		memset(reply, 0, sizeof(*reply));
+		apple_dcp_h17p_rt_bw_encode(&reply->config, scratch, 0);
+		return 0;
+	}
+
+	if (!IS_ALIGNED(offset, sizeof(u64)) ||
+	    window_size < sizeof(u64) || offset > window_size - sizeof(u64))
+		return -EINVAL;
+
+	/* The extended reply also locates the 8-byte slot relative to its window. */
+	memset(reply, 0, sizeof(*reply));
+	apple_dcp_h17p_rt_bw_encode(&reply->config, scratch, 0);
+	reply->scratch_offset = cpu_to_le32(offset);
+	reply->scratch_size = cpu_to_le32(sizeof(u64));
+	reply->status = cpu_to_le32(0);
+	return 0;
+}
+
 static bool trampoline_rt_bandwidth_h17p(struct apple_dcp *dcp, int tag,
 					 void *out, void *in)
 {
+	const struct dcp_packet_header *header = in - sizeof(*header);
+	u32 offset = dcp->disp_bw_scratch_offset;
 	u64 scratch = dcp->disp_firmware_base[dcp->disp_bw_scratch_index] +
-		      dcp->disp_bw_scratch_offset;
-	u64 clock_request = 0;
+		      offset;
 
 	trace_iomfb_callback(dcp, tag, __func__);
-	if (apple_dcp_h17p_rt_bw_encode_reply(in, out, scratch, clock_request))
+	/* On failure the reply stays as cleared before the callback ran. */
+	if (dcp_v27_rt_bw_reply(out, header->out_len, in, header->in_len,
+				scratch, offset,
+				resource_size(&dcp->disp_bw_scratch_res),
+				dcp->disp_bw_doorbell_index != 0))
 		dev_warn(dcp->dev, "D003 bandwidth request is malformed\n");
 	return true;
 }
@@ -514,7 +579,7 @@ static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
 		memcpy(out, request->tiled_display,
 		       sizeof(request->tiled_display));
 	/* The V27 wake's mode set waits for the firmware's report of the panel */
-	if (request->connected && dcp->v27_j714s)
+	if (request->connected && (dcp->v27_j714s || dcp->hw.v27_early_stop))
 		complete(&dcp->v27_wake_hotplug);
 	return trampoline_hotplug(dcp, tag, out, in);
 }

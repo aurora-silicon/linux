@@ -47,6 +47,7 @@
 #include "iomfb_m4.h"
 #include "dcpext26-lifecycle.h"
 #include "parser.h"
+#include "dcp-refresh.h"
 #include "trace.h"
 
 struct dcp_identity_trace {
@@ -371,7 +372,7 @@ static u8 dcp_pop_depth(u8 *depth)
 /* Older firmware and the H17G method profile retain their existing transport. */
 static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout);
 
-static bool iomfb_uses_queue(struct apple_dcp *dcp)
+bool iomfb_uses_queue(struct apple_dcp *dcp)
 {
 	return (dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
@@ -387,6 +388,22 @@ bool iomfb_channels_idle(struct apple_dcp *dcp)
 	       !smp_load_acquire(&dcp->ch_async.depth) &&
 	       !smp_load_acquire(&dcp->ch_oobasync.depth) &&
 	       !atomic_read_acquire(&dcp->pending_acks);
+}
+
+static void iomfb_channels_idle_wake(struct apple_dcp *dcp)
+{
+	/* The barrier in wq_has_sleeper() orders the depth and ACK updates before the check. */
+	if (wq_has_sleeper(&dcp->channels_idle_wq))
+		wake_up_all(&dcp->channels_idle_wq);
+}
+
+/* 0 once every channel is idle, -ETIMEDOUT if one is still busy after @timeout_ms. */
+int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int timeout_ms)
+{
+	if (!wait_event_timeout(dcp->channels_idle_wq, iomfb_channels_idle(dcp),
+				msecs_to_jiffies(timeout_ms)))
+		return -ETIMEDOUT;
+	return 0;
 }
 
 enum iomfb_opaque_x_state {
@@ -484,9 +501,6 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 				if (delay)
 					mod_delayed_work(system_dfl_wq, &dcp->iomfb.backlight_retry,
 							 msecs_to_jiffies(delay));
-				else
-					dev_warn_ratelimited(dcp->dev,
-							     "backlight retry limit reached\n");
 			}
 		}
 		transaction->release(transaction);
@@ -730,6 +744,7 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	dcp->present_state_h17p.pending = false;
 	dcp->present_state_h17p.accepted = false;
 	mutex_unlock(&dcp->iomfb.lock);
+	iomfb_channels_idle_wake(dcp);
 }
 
 /*
@@ -830,11 +845,40 @@ void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause)
 	}
 }
 
+/*
+ * Pause presentation independently of sleep/DPMS presentation_paused while a
+ * firmware-27 paired stop or modeset quiesces both engines.
+ */
+void iomfb_pause_peer(struct apple_dcp *dcp, bool pause)
+{
+	guard(mutex)(&dcp->iomfb.lock);
+	WRITE_ONCE(dcp->iomfb.peer_paused, pause);
+}
+
+/*
+ * What a queue that did not settle waits for, for the refusal it causes. The
+ * channel depths, ACKs and callbacks change outside the IOMFB lock: they are
+ * samples from the settle's last pass.
+ */
+static void iomfb_queue_report_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	dev_info_ratelimited(dcp->dev,
+			     "IOMFB queue not settled: active %d, queued %u, pending %d, present %d/%d swap %u; sampled: channels cmd %u oobcmd %u cb %u oobcb %u async %u oobasync %u, acks %d, callbacks %u\n",
+			     !!dcp->iomfb.active, dcp->iomfb.queued, !list_empty(&dcp->iomfb.pending),
+			     dcp->present_state_h17p.pending, dcp->present_state_h17p.accepted,
+			     dcp->present_state_h17p.swap_id, READ_ONCE(dcp->ch_cmd.depth),
+			     READ_ONCE(dcp->ch_oobcmd.depth), READ_ONCE(dcp->ch_cb.depth),
+			     READ_ONCE(dcp->ch_oobcb.depth), READ_ONCE(dcp->ch_async.depth),
+			     READ_ONCE(dcp->ch_oobasync.depth), atomic_read(&dcp->pending_acks),
+			     READ_ONCE(dcp->iomfb.callback_count));
+}
+
 /* A dead transport is not proof that DMA or a pending present has stopped. */
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
-	bool idle;
+	bool idle, expired;
 
 	for (;;) {
 		mutex_lock(&dcp->iomfb.lock);
@@ -845,12 +889,15 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 		idle = !dcp->iomfb.active && !dcp->iomfb.queued &&
 		       list_empty(&dcp->iomfb.pending) &&
 		       !dcp->present_state_h17p.pending && iomfb_channels_idle(dcp) &&
-		       (!READ_ONCE(dcp->sleep_v27_closed) ||
+		       ((!READ_ONCE(dcp->sleep_v27_closed) && !dcp->iomfb.peer_paused) ||
 			!READ_ONCE(dcp->iomfb.callback_count));
+		expired = !idle && time_after_eq(jiffies, deadline);
+		if (expired)
+			iomfb_queue_report_locked(dcp);
 		mutex_unlock(&dcp->iomfb.lock);
 		if (idle)
 			return 0;
-		if (time_after_eq(jiffies, deadline))
+		if (expired)
 			return -ETIMEDOUT;
 		usleep_range(2000, 4000);
 	}
@@ -869,7 +916,8 @@ int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
 	} else if (READ_ONCE(dcp->sleep_v27_closed) &&
 		   transaction->start != iomfb_v27_sleep_start) {
 		ret = -EBUSY;
-	} else if (transaction->presentation && dcp->iomfb.presentation_paused) {
+	} else if (transaction->presentation &&
+		   (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused)) {
 		ret = -EAGAIN;
 	} else if (transaction->brightness_only && dcp->iomfb.backlight_queued) {
 		ret = -EALREADY;
@@ -1226,7 +1274,8 @@ void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id)
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (!READ_ONCE(dcp->crc_enabled) || READ_ONCE(dcp->crashed) ||
-	    dcp->iomfb.stopped || dcp->iomfb.presentation_paused || dcp->iomfb.queued >= 32)
+	    dcp->iomfb.stopped || dcp->iomfb.presentation_paused ||
+	    dcp->iomfb.peer_paused || dcp->iomfb.queued >= 32)
 		return;
 	crc = kzalloc_obj(*crc);
 	if (!crc)
@@ -1386,20 +1435,26 @@ static void dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	}
 }
 
+int dcp_push_try(struct apple_dcp *dcp, bool oob,
+		 const struct dcp_method_entry *call, u32 in_len, u32 out_len,
+		 void *data, dcp_callback_t cb, void *cookie)
+{
+	/* Reply chains stay on the serialized receiver; callers enqueue copies. */
+	if (iomfb_uses_queue(dcp) && READ_ONCE(dcp->iomfb.owner) != current)
+		return iomfb_queue_command(dcp, oob, call, in_len, out_len,
+					   data, cb, cookie);
+
+	dcp_push_context(dcp, dcp_call_context(dcp, oob), call,
+			 in_len, out_len, data, cb, cookie);
+	return 0;
+}
+
 void dcp_push(struct apple_dcp *dcp, bool oob,
 	      const struct dcp_method_entry *call, u32 in_len, u32 out_len,
 	      void *data, dcp_callback_t cb, void *cookie)
 {
-	/* Reply chains stay on the serialized receiver; callers enqueue copies. */
-	if (iomfb_uses_queue(dcp) && READ_ONCE(dcp->iomfb.owner) != current) {
-		if (iomfb_queue_command(dcp, oob, call, in_len, out_len,
-					data, cb, cookie))
-			WRITE_ONCE(dcp->crashed, true);
-		return;
-	}
-
-	dcp_push_context(dcp, dcp_call_context(dcp, oob), call,
-			 in_len, out_len, data, cb, cookie);
+	if (dcp_push_try(dcp, oob, call, in_len, out_len, data, cb, cookie))
+		WRITE_ONCE(dcp->crashed, true);
 }
 
 /*
@@ -1501,6 +1556,7 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	/* Order dcp_send_message() before publishing pending_acks == 0. */
 	smp_mb__before_atomic();
 	atomic_dec(&dcp->pending_acks);
+	iomfb_channels_idle_wake(dcp);
 }
 
 /*
@@ -1563,6 +1619,9 @@ static int dcp_set_crtc_active(struct drm_crtc *crtc,
 	return ret;
 }
 
+static bool dcp_mode_settable(struct apple_dcp *dcp,
+			      const struct drm_display_mode *mode);
+
 /*
  * @power_cycle: the firmware powered the pipe down with the lost link, so a
  * modeset alone cannot bring it back. Turn the CRTC off and on instead, which
@@ -1604,6 +1663,15 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
+	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
+		   !dcp_mode_settable(dcp, &crtc->state->mode) &&
+		   !dcp_typec_follows_crtc(dcp)) {
+		/*
+		 * The display's mode list lacks the CRTC's mode: a sink just woken
+		 * lists its base modes first. Its own HPD pulse or the link recovery
+		 * reads the full list; until then a reset is refused by mode_fixup.
+		 */
+		ret = -ENOENT;
 	} else if (crtc && crtc->state && crtc->state->active &&
 		   dcp_crtc_can_retrain(crtc, connector) && power_cycle) {
 		/* A commit that held the locks first may have set the mode. */
@@ -2026,6 +2094,13 @@ void dcp_hotplug(struct work_struct *work)
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
 		dcp->tunnel_power_cycles = 0;
+	/*
+	 * T604x: HPD went low, as when a sink just woken asserts it again with its full
+	 * mode list: the plug that follows reads that list, so a link recovery
+	 * pending for the old one would only take the new link down.
+	 */
+	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks())
+		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
 		if (READ_ONCE(connector->dcp) == pdev)
@@ -2079,6 +2154,8 @@ void dcp_hotplug(struct work_struct *work)
 		    */
 		   !READ_ONCE(dcp->typec_enable_pending) &&
 		   !READ_ONCE(dcp->mode_state.changing) &&
+		   /* T6040 S2R: applied again once the link work is through. */
+		   !READ_ONCE(dcp->t6040_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
 		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
 		bool power_cycle = dcp_uses_t6020_tunnel_flow(dcp);
@@ -2101,7 +2178,10 @@ void dcp_hotplug(struct work_struct *work)
 		 * callback has completed.
 		 */
 		ret = dcp_retrain_active_crtc(connector, dcp, power_cycle);
-		if (ret) {
+		if (ret == -ENOENT) {
+			dev_dbg(dcp->dev, "active CRTC mode not listed yet, retrain deferred\n");
+			dcp_link_recovery_schedule(dcp);
+		} else if (ret) {
 			dev_warn(dcp->dev,
 				 "failed to retrain active CRTC after hotplug: %d\n",
 				 ret);
@@ -2293,6 +2373,7 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	}
 
 	dcp_pop_depth(&ch->depth);
+	iomfb_channels_idle_wake(dcp);
 
 	cb = ch->callbacks[ch->depth];
 	cookie = ch->cookies[ch->depth];
@@ -2345,6 +2426,8 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 
 	if (cb)
 		cb(dcp, out, cookie);
+	/* The reply may have ended a present a waiter checks for. */
+	iomfb_channels_idle_wake(dcp);
 }
 
 static void dcpep_got_msg(struct apple_dcp *dcp, u64 message)
@@ -2470,6 +2553,55 @@ struct dcp_display_mode *dcp_modes_dup(struct apple_dcp *dcp,
 	return modes;
 }
 
+/* Notch-free twins in a catalogue; dcp_notch_add_twins() puts them last. */
+static unsigned int dcp_notch_twin_count(const struct dcp_display_mode *modes,
+					 unsigned int count)
+{
+	unsigned int i, twins = 0;
+
+	for (i = 0; modes && i < count; i++)
+		twins += modes[i].notch_free;
+	return twins;
+}
+
+/*
+ * Give every full-panel timing of a panel with @rows notch rows its
+ * notch-free twin (dcp-notch.h), after the full ones, and report the full
+ * panel's active rows in @panel_rows.  The automatic 180 Hz exception is an
+ * external display's and gets none.
+ */
+static int dcp_notch_add_twins(struct dcp_display_mode **modes, unsigned int *count,
+			       u32 rows, u32 *panel_rows)
+{
+	struct dcp_display_mode *all;
+	unsigned int i, n = *count, twins = 0;
+
+	*panel_rows = 0;
+	if (!rows || !n)
+		return 0;
+	all = krealloc_array(*modes, 2 * n, sizeof(**modes), GFP_KERNEL | __GFP_NOWARN);
+	if (!all)
+		return -ENOMEM;
+	*modes = all;
+	for (i = 0; i < n; i++) {
+		struct dcp_display_mode *twin = &all[n + twins];
+
+		if (all[i].notch_free || all[i].automatic_rgb8_quirk)
+			continue;
+		if (all[i].mode.vdisplay > *panel_rows)
+			*panel_rows = all[i].mode.vdisplay;
+		*twin = all[i];
+		if (!dcp_notch_free_mode(&twin->mode, rows))
+			continue;
+		twin->notch_free = true;
+		drm_mode_set_name(&twin->mode);
+		all[i].notch_twin = true;
+		twins++;
+	}
+	*count = n + twins;
+	return 0;
+}
+
 /*
  * A display came to @dcp from another pipeline without being unplugged:
  * offer the modes it had there until the firmware here describes it.
@@ -2494,6 +2626,7 @@ void dcp_modes_adopt(struct apple_dcp *dcp, struct apple_connector *connector,
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
 	dcp->modes = modes;
 	dcp->nr_modes = count;
+	dcp->nr_notch_twins = dcp_notch_twin_count(modes, count);
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	dcp->modes_admitted = true;
 	dcp->modes_provisional = true;
@@ -2531,7 +2664,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	unsigned int nr_modes = 0, i;
 	unsigned long flags;
 	bool provisional;
-	u32 entries = 0;
+	u32 entries = 0, panel_rows = 0;
 	int ret = 0;
 
 	/* A stale transfer is refused before it is parsed, as it is published. */
@@ -2560,7 +2693,12 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		ctx->pq_dsc = READ_ONCE(dcp->iomfb_template_pq) &&
 			      !dcp_has_panel(dcp);
 	}
-	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
+	/*
+	 * Desktop 26.6 and 13.5 (J314s) publish both range fields as zero for
+	 * an internal ProMotion panel that runs adaptive at up to 120 Hz.
+	 */
+	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+				      dcp->fw_compat == DCP_FIRMWARE_V_13_5;
 	ctx->internal_present_deadline = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP &&
 	    smp_load_acquire(&dcp->dptxport[0].tile_hint)) {
@@ -2582,6 +2720,16 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		kfree(modes);
 		return -EINVAL;
 	} else {
+		/* A notched panel offers both geometries of its timings. */
+		if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
+		    dcp->notch_rows && dcp_notch_dynamic(dcp)) {
+			ret = dcp_notch_add_twins(&modes, &nr_modes, dcp->notch_rows,
+						  &panel_rows);
+			if (ret) {
+				kfree(modes);
+				return ret;
+			}
+		}
 		for (i = 0; i < nr_modes; i++)
 			if (modes[i].automatic_rgb8_quirk) {
 				modes[i].unsafe_rgb8_ticket = rate_ticket;
@@ -2606,6 +2754,9 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 			modes[i].automatic_catalog_sequence = dcp->rate_proof.catalog_sequence;
 	dcp->modes = modes;
 	dcp->nr_modes = nr_modes;
+	dcp->nr_notch_twins = dcp_notch_twin_count(modes, nr_modes);
+	if (panel_rows)
+		WRITE_ONCE(dcp->notch_panel_rows, panel_rows);
 	/* Only a complete receipt for a current cable is that cable's catalogue. */
 	dcp->metadata.catalog_ticket = rate_ticket;
 	dcp->metadata.catalog_ticket.associated &= nr_modes > 0;
@@ -2678,15 +2829,18 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 {
 	int width_mm, height_mm, ret, i;
 	bool backlight_control = false, ext;
+	u32 bl_min, bl_max;
 
 	scoped_guard(mutex, &dcp->modes_lock) {
 		if (generation != dcp->modes_generation)
 			return -ESTALE;
 		ret = parse_display_attributes(handle, &width_mm, &height_mm,
-					       &backlight_control);
+					       &backlight_control, &bl_min, &bl_max);
 		if (!ret) {
 			dcp->width_mm = width_mm;
 			dcp->height_mm = height_mm;
+			WRITE_ONCE(dcp->ext_bl_min, bl_min);
+			WRITE_ONCE(dcp->ext_bl_max, bl_max);
 			if (!width_mm || !height_mm) {
 				width_mm = dcp->panel.width_mm;
 				height_mm = dcp->panel.height_mm;
@@ -2739,6 +2893,7 @@ void dcp_modes_release(void *data)
 	kfree(dcp->modes);
 	dcp->modes = NULL;
 	dcp->nr_modes = 0;
+	dcp->nr_notch_twins = 0;
 }
 /* Under mode_config.mutex, in get_modes: the identity of the EDID being published. */
 static void dcp_note_edid(struct apple_connector *connector, const struct drm_edid *drm_edid)
@@ -2815,9 +2970,12 @@ int dcp_get_modes(struct drm_connector *connector)
 	struct dcp_display_mode *modes;
 	unsigned int nr_modes, published = 0;
 	u16 min_vfreq = 0, max_vfreq = 0;
-	bool vrr_capable = false;
+	bool vrr_capable = false, adaptive, fw27_panel;
+	u32 low, high;
 	bool physical_edid;
 	bool pending_180hz = false, published_180hz = false;
+	enum dcp_notch_policy effective;
+	bool full_fits;
 	u64 edid_generation = 0;
 	u64 service_epoch = 0;
 	unsigned int i;
@@ -2833,20 +2991,57 @@ int dcp_get_modes(struct drm_connector *connector)
 		return 0;
 	}
 	dcp = platform_get_drvdata(pdev);
+	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_has_panel(dcp);
 	if (iomfb_is_m4(dcp)) {
-		struct drm_display_mode fixed;
+		struct drm_display_mode fixed, free;
+		bool preferred;
+		int n = 0;
 
 		if (iomfb_m4_get_mode(dcp, &fixed))
 			return 0;
-		mode = drm_mode_duplicate(dev, &fixed);
-		if (!mode)
-			return 0;
-		drm_mode_probed_add(connector, mode);
+		/* Its panel timing, in both notch geometries (dcp-notch.h). */
+		free = fixed;
+		if (dcp->notch_rows && dcp_notch_free_mode(&free, dcp->notch_rows)) {
+			WRITE_ONCE(dcp->notch_panel_rows, fixed.vdisplay);
+			drm_mode_set_name(&free);
+			effective = dcp_notch_effective(READ_ONCE(dcp->notch_policy),
+							READ_ONCE(dcp->notch_owned));
+			full_fits = dcp_notch_full_fits(apple_connector->probe_max_y,
+							fixed.vdisplay);
+			preferred = true;
+			if (dcp_notch_offer(false, effective, full_fits, &preferred)) {
+				mode = drm_mode_duplicate(dev, &fixed);
+				if (mode) {
+					drm_mode_probed_add(connector, mode);
+					n++;
+				}
+			}
+			preferred = true;
+			mode = NULL;
+			if (dcp_notch_offer(true, effective, full_fits, &preferred)) {
+				if (!preferred)
+					free.type &= ~DRM_MODE_TYPE_PREFERRED;
+				mode = drm_mode_duplicate(dev, &free);
+			}
+		} else {
+			mode = drm_mode_duplicate(dev, &fixed);
+		}
+		if (mode) {
+			drm_mode_probed_add(connector, mode);
+			n++;
+		}
 		of_property_read_u32(dcp->dev->of_node, "apple,panel-width-mm",
 				     &connector->display_info.width_mm);
 		of_property_read_u32(dcp->dev->of_node, "apple,panel-height-mm",
 				     &connector->display_info.height_mm);
-		return 1;
+		/* The physical size follows the geometry this probe offers. */
+		if (free.vdisplay < fixed.vdisplay &&
+		    dcp_notch_free_only(effective, full_fits))
+			connector->display_info.height_mm =
+				dcp_notch_free_mm(connector->display_info.height_mm,
+						  dcp->panel.adj_height_mm, fixed.vdisplay,
+						  free.vdisplay);
+		return n;
 	}
 	modes = dcp_modes_snapshot(dcp, apple_connector, &nr_modes);
 
@@ -2985,7 +3180,10 @@ int dcp_get_modes(struct drm_connector *connector)
 		u32 defaults = 0;
 		bool panel = dcp->panel_identity && dcp_has_panel(dcp);
 		const struct drm_edid *derived = nr_modes ?
-			(panel ? dcp_panel_edid_snapshot(dcp, modes, nr_modes, &generation) :
+			/* The panel's EDID lists its timings, not their notch-free twins. */
+			(panel ? dcp_panel_edid_snapshot(dcp, modes, nr_modes -
+							 dcp_notch_twin_count(modes, nr_modes),
+							 &generation) :
 			 dcp_firmware_edid(dcp, &generation, &defaults)) : ERR_PTR(-ENODATA);
 
 		if (!IS_ERR(derived)) {
@@ -3037,29 +3235,60 @@ edid_done:
 			modes = dcp_modes_snapshot(dcp, apple_connector, &nr_modes);
 	}
 	/* Publish after a possibly delayed raw read, under its physical generation. */
+	effective = dcp_notch_effective(READ_ONCE(dcp->notch_policy),
+					READ_ONCE(dcp->notch_owned));
+	full_fits = dcp_notch_full_fits(apple_connector->probe_max_y,
+					READ_ONCE(dcp->notch_panel_rows));
+	/* What this probe offers sets the reported physical size. */
+	if (dcp->notch_rows && dcp_notch_dynamic(dcp))
+		WRITE_ONCE(dcp->notch_free_offered,
+			   dcp_notch_free_only(effective, full_fits));
 	for (i = 0; i < nr_modes; ++i) {
+		bool preferred = modes[i].mode.type & DRM_MODE_TYPE_PREFERRED;
+
+		/* A timing without a twin is offered as it is. */
+		if ((modes[i].notch_free || modes[i].notch_twin) &&
+		    !dcp_notch_offer(modes[i].notch_free, effective, full_fits, &preferred))
+			continue;
+
 		mode = drm_mode_duplicate(dev, &modes[i].mode);
 		if (!mode) {
 			dev_err(dev->dev, "Failed to duplicate display mode\n");
 			published = 0;
 			goto modes_done;
 		}
+		if (!preferred)
+			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+		/* The notch-free geometry is physically shorter too. */
+		if (modes[i].notch_free)
+			mode->height_mm = dcp_notch_free_mm(mode->height_mm,
+							    dcp->panel.adj_height_mm,
+							    READ_ONCE(dcp->notch_panel_rows),
+							    mode->vdisplay);
 		pending_180hz |= modes[i].automatic_rgb8_quirk &&
 			dcp_180hz_pending(dcp, &modes[i]);
 		if (!dcp_publish_mode(dcp, connector, &modes[i], mode))
 			continue;
 		published_180hz |= modes[i].automatic_rgb8_quirk;
 		published++;
-		if (modes[i].vrr) {
-			u16 lo = DIV_ROUND_UP(modes[i].min_vrr, 1U << 16);
-			u16 hi = modes[i].max_vrr >> 16;
+		adaptive = modes[i].vrr;
+		low = modes[i].min_vrr;
+		high = modes[i].max_vrr;
+		/* @mode belongs to the connector now: use the driver's copy. */
+		if (!adaptive)
+			adaptive = dcp_refresh_swap_paced(
+				(u32)drm_mode_vrefresh(&modes[i].mode) << 16,
+				false, fw27_panel, &low, &high);
+		if (adaptive) {
+			u16 lo = DIV_ROUND_UP(low, 1U << 16);
+			u16 hi = high >> 16;
 
 			if (!min_vfreq || lo < min_vfreq)
 				min_vfreq = lo;
 			if (hi > max_vfreq)
 				max_vfreq = hi;
 		}
-		vrr_capable |= modes[i].vrr;
+		vrr_capable |= adaptive;
 	}
 	drm_connector_set_vrr_capable_property(connector, vrr_capable);
 modes_done:
@@ -3119,11 +3348,6 @@ static int dcp_desktop_modeset(struct apple_dcp *dcp,
 	}
 	return iomfb_modeset_v26_6_desktop(dcp, crtc_state);
 }
-
-static bool takeover_adopt = true;
-module_param(takeover_adopt, bool, 0444);
-MODULE_PARM_DESC(takeover_adopt,
-		 "Desktop 26.x panel takeover: present on the loader's live mode instead of setting it again (default: on)");
 
 /*
  * The loader leaves the panel running, and the firmware keeps that pipe when
@@ -3240,7 +3464,7 @@ int dcp_takeover_trial(struct platform_device *pdev, const char **reason)
 		goto out;
 	}
 
-	for (k = 0; takeover_adopt && k < n; k++) {
+	for (k = 0; k < n; k++) {
 		if (!dcp_takeover_adopt(dcp, &cand[k])) {
 			win = k;
 			break;
@@ -3611,9 +3835,10 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
 		return 0;
 	if (!READ_ONCE(dcp->iomfb_template_pq) || dcp_is_ext26(dcp)) {
-		/* Fixed 8-bit SDR pipes satisfy any default SDR request with max_bpc >= 8. */
+		/* Fixed 8-bit SDR pipes satisfy default or auto BT.2020 SDR with max_bpc >= 8. */
 		if (req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    (req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
+		     req.colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) &&
 		    req.color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
 		    req.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
 		    (!req.max_bpc || req.max_bpc >= 8))
@@ -3624,6 +3849,34 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	if (!mode)
 		return -EINVAL;
 	return dcp_select_color_mode(mode, &req, &selected);
+}
+
+/*
+ * Panel rows above a frame of @mode on the M4 pipe: the notch rows for the
+ * notch-free twin of the panel timing, else 0.  From the timing the firmware
+ * reports, as iomfb_m4_plane_frame() checks the frame against.
+ */
+static u32 dcp_m4_notch_y(struct apple_dcp *dcp, const struct drm_display_mode *mode)
+{
+	struct drm_display_mode fixed;
+
+	if (!dcp->notch_rows || iomfb_m4_get_mode(dcp, &fixed))
+		return 0;
+	WRITE_ONCE(dcp->notch_panel_rows, fixed.vdisplay);
+	return dcp_notch_twin_of(&fixed, mode, dcp->notch_rows) ? dcp->notch_rows : 0;
+}
+
+/* @mode is one of the panel's own, in either notch geometry (dcp-notch.h). */
+bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode)
+{
+	struct drm_display_mode fixed;
+
+	if (!iomfb_is_m4(dcp))
+		return lookup_mode(dcp, mode, NULL);
+	if (iomfb_m4_get_mode(dcp, &fixed))
+		return false;
+	return drm_mode_match(mode, &fixed, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK) ||
+	       dcp_notch_twin_of(&fixed, mode, dcp->notch_rows);
 }
 
 static const struct dcp_display_mode *
@@ -3691,13 +3944,14 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 		return dcp_mode->mode.type & DRM_MODE_TYPE_PREFERRED;
 
 	/*
-	 * The T6050 internal DCP (M5 Max, K114s) crashes on a mode set away
-	 * from the timing iBoot left the panel at: 120 -> 60 Hz, and 60 ->
-	 * 120 Hz when macOS left it at 60 Hz.  Offer only the rate the
-	 * firmware reported at start (dcp_rtk_syslog_boot_rate()), 120 Hz
-	 * when it reported none.
+	 * The T6050 (M5 Max, K114s) and firmware-27 T6031 (M3 Max) internal
+	 * DCPs crash on a mode set away from the timing iBoot left the panel
+	 * at: 120 -> 60 Hz, and 60 -> 120 Hz when macOS left it at 60 Hz.
+	 * Offer only the rate the firmware reported at start
+	 * (dcp_rtk_syslog_boot_rate()), 120 Hz when it reported none.
 	 */
 	if (dcp->hw.only_120hz_modes &&
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    drm_mode_vrefresh(mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
@@ -3754,7 +4008,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
 
-		return !iomfb_m4_get_mode(dcp, &fixed) && drm_mode_equal(mode, &fixed) ?
+		/* The panel's timing, full or notch-free (dcp-notch.h). */
+		return !iomfb_m4_get_mode(dcp, &fixed) && dcp_notch_mode_known(dcp, mode) ?
 			MODE_OK : MODE_BAD;
 	}
 
@@ -3773,6 +4028,40 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
 
+/*
+ * A PQ element set straight onto an HDMI link that was set up again, as on
+ * wake from s2idle or after the DP-to-HDMI converter dropped HPD, reaches
+ * the display with the wrong colours (J473 and the Acer QG270 S3: YCbCr PQ
+ * shown magenta and yellow).  The same element set on a link that already
+ * runs an SDR mode shows correctly, and that is how a compositor turning
+ * HDR on reaches it.  Take that path on a link not yet settled (boot, wake,
+ * HPD low) or whose mode the firmware dropped when it set the link up again
+ * itself: SDR first, then PQ.
+ */
+VISIBLE_IF_KUNIT bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hdmi_hpd &&
+	       !dcp_is_typec_output(dcp) && dcp->pq_requested &&
+	       (mode_lost || !READ_ONCE(dcp->hdmi_link_settled));
+}
+
+static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
+				   struct drm_crtc_state *crtc_state)
+{
+	struct dcp_color_request pq = dcp->color_req;
+	int ret;
+
+	dcp->color_req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	dcp->color_req.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	dcp->pq_requested = false;
+	dev_info(dcp->dev, "HDMI link set up again: SDR mode set before PQ\n");
+	ret = iomfb_modeset_v27(dcp, crtc_state);
+	if (ret)
+		dev_warn(dcp->dev, "SDR mode set before PQ failed: %d\n", ret);
+	dcp->color_req = pq;
+	dcp->pq_requested = true;
+}
+
 int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			    struct drm_atomic_commit *commit)
 {
@@ -3781,7 +4070,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state;
 	unsigned int action;
 	int ret = -EIO;
-	bool modeset;
+	bool modeset, mode_lost;
 
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
@@ -3790,8 +4079,18 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		if (!crtc_state || !crtc_state->active)
 			return 0;
 		ret = iomfb_m4_get_mode(dcp, &fixed);
-		return ret ? ret : drm_mode_equal(&crtc_state->mode, &fixed) ? 0 : -EINVAL;
+		return ret ? ret : dcp_notch_mode_known(dcp, &crtc_state->mode) ? 0 : -EINVAL;
 	}
+
+	/*
+	 * T6040 S2R: the external link is not back yet, and a mode set now
+	 * leaves the pipe off ("Modeset done, but pipe not enabled") and
+	 * fails.  dcp_poweron() and the flips leave the firmware alone until
+	 * then too; the hotplug worker sets the mode of the CRTC that is
+	 * still active once the link work is through (dcp_t6040_plug_done()).
+	 */
+	if (READ_ONCE(dcp->t6040_relinking))
+		return 0;
 
 	/* Disconnect cannot pass the admission check before these RPCs finish. */
 	guard(mutex)(&dcp->external_lock);
@@ -3815,8 +4114,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (!crtc_state)
 		return 0;
 
-	modeset = drm_atomic_crtc_needs_modeset(crtc_state) ||
-		  !READ_ONCE(dcp->mode_state.valid);
+	mode_lost = !READ_ONCE(dcp->mode_state.valid);
+	modeset = drm_atomic_crtc_needs_modeset(crtc_state) || mode_lost;
 
 	if (!modeset)
 		return 0;
@@ -3875,6 +4174,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			drm_atomic_get_new_plane_state(commit, crtc->primary));
 		break;
 	case DCP_FIRMWARE_V_27_0:
+		if (dcp_hdmi_pq_from_sdr(dcp, mode_lost))
+			dcp_hdmi_sdr_before_pq(dcp, crtc_state);
 		ret = iomfb_modeset_v27(dcp, crtc_state);
 		break;
 	default:
@@ -3882,14 +4183,14 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			  dcp->fw_compat);
 		break;
 	}
+	if (!ret)
+		WRITE_ONCE(dcp->hdmi_link_settled, true);
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
-	if (!ret && dcp_is_typec_output(dcp)) {
-		scoped_guard(mutex, &dcp->hpd_mutex)
-			dcp->crtc_unplugs = dcp->typec_unplugs;
-	}
+	if (!ret && dcp_is_typec_output(dcp))
+		dcp_typec_claim(dcp);
 	/* An external mode set that failed leaves the CRTC without a link too. */
 	if (ret && dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		action |= DCP_HOTPLUG_NOTIFY;
@@ -3983,7 +4284,7 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
 
-		return !iomfb_m4_get_mode(dcp, &fixed) && drm_mode_equal(mode, &fixed);
+		return !iomfb_m4_get_mode(dcp, &fixed) && dcp_notch_mode_known(dcp, mode);
 	}
 
 	/*
@@ -3996,6 +4297,41 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 	return dcp_mode_settable(dcp, mode) || dcp_typec_follows_crtc(dcp);
 }
 
+
+/*
+ * Desktop 26.x external display replugged while the compositor kept its CRTC
+ * active: no atomic enable follows, and the firmware, which powered the pipe
+ * off with the unplug, swallows every swap.  Run the power-on and mode set the
+ * enable would have run, once.
+ *
+ * Only for a mode the display lists again: a mode whose link has to be proven
+ * first, such as the 180 Hz exception mode, is missing from the list for a
+ * while after the link comes back, and setting it then fails with no match.
+ * The hotplug that lists it sets it (dcp_retrain_active_crtc()), and
+ * userspace may pick another mode meanwhile.
+ */
+static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				    struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *cs;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
+	    !dcp->desktop->ext_pipe_off || dcp->main_display ||
+	    READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
+	    !READ_ONCE(dcp->connector->connected))
+		return;
+	cs = drm_atomic_get_new_crtc_state(commit, crtc);
+	if (!cs || !cs->active || !cs->mode.hdisplay)
+		return;
+	if (!dcp_mode_settable(dcp, &cs->mode)) {
+		dev_dbg(dcp->dev, "external pipe stays off until " DRM_MODE_FMT " is listed\n",
+			DRM_MODE_ARG(&cs->mode));
+		return;
+	}
+	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
+	dcp_poweron(to_apple_crtc(crtc)->dcp);
+	dcp_crtc_atomic_modeset(crtc, commit);
+}
 
 static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
 {
@@ -4295,6 +4631,12 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 	return true;
 }
 
+enum iomfb_retire_result {
+	IOMFB_RETIRE_NONE,
+	IOMFB_RETIRE_FULL,
+	IOMFB_RETIRE_DONE,
+};
+
 /*
  * The firmware accepts presents while an external pipe is not enabled, for
  * instance after a mode set that failed because the sink went away, and then
@@ -4302,30 +4644,43 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
  * would hold the queue until its timeout declares the coprocessor crashed,
  * and a teardown waiting for the queue to settle would fail.
  *
- * Called by the swap watchdog: retire the present.  The firmware might still
- * complete it or read it: until the firmware completes a later present, a
- * completion of it is ignored, and the framebuffers of the present and those
- * it displaced stay referenced.  Without a completed present for
- * IOMFB_DROPPED_MAX retired ones, the queue is left to its timeout.  Returns
- * false if the present ended or a newer one re-armed the watchdog in the
- * meantime.  Other firmware has no present state.
+ * Shared retirement path for the swap watchdog, paired-stop quiesce, and
+ * unplugged-session teardown.  The firmware might still complete or read a
+ * retired present: until the firmware completes a later present, a completion
+ * of it is ignored, and the framebuffers of the present and those it displaced
+ * stay referenced.  Without a completed present for IOMFB_DROPPED_MAX retired
+ * ones, returns IOMFB_RETIRE_FULL without modifying queue or watchdog state.
  */
-bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
+static enum iomfb_retire_result
+iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
+				 bool check_deadline,
+				 bool check_channels_idle,
+				 bool cancel_watchdog,
+				 u32 *retired_swap_id)
 {
 	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
 	u32 swap_id;
 
-	if (!iomfb_uses_queue(dcp))
-		return true;
-
-	guard(mutex)(&dcp->iomfb.lock);
+	lockdep_assert_held(&dcp->iomfb.lock);
 	swap_id = state->swap_id;
-	if (time_before(jiffies, dcp->swap_watchdog_deadline) ||
+	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped ||
 	    !state->pending || !state->accepted)
-		return false;
+		return IOMFB_RETIRE_NONE;
+	if (check_deadline && time_before(jiffies, dcp->swap_watchdog_deadline))
+		return IOMFB_RETIRE_NONE;
+	if (check_channels_idle && !iomfb_channels_idle(dcp))
+		return IOMFB_RETIRE_NONE;
 	if (!dcp_present_retire_h17p(state, swap_id))
-		return true;
+		return IOMFB_RETIRE_FULL;
 
+	*retired_swap_id = swap_id;
+	/*
+	 * Cancel the retired present's watchdog before the queue moves on: the
+	 * next transaction starts from the queue's work under this lock, and
+	 * the acceptance of a present it sends may arm the watchdog again.
+	 */
+	if (cancel_watchdog)
+		dcp_swap_watchdog_cancel(dcp);
 	iomfb_present_failed_h17p(dcp);
 	if (!iomfb_present_brightness_only_h17p(dcp)) {
 		dcp_unarm_retained_framebuffers(dcp, swap_id);
@@ -4336,7 +4691,50 @@ bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
 		}
 	}
 	iomfb_queue_advance(dcp);
-	return true;
+	return IOMFB_RETIRE_DONE;
+}
+
+bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp)
+{
+	enum iomfb_retire_result res;
+	u32 swap_id = 0;
+
+	if (!iomfb_uses_queue(dcp))
+		return true;
+
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		res = iomfb_retire_present_locked_h17p(dcp, true, false, false,
+						       &swap_id);
+	if (res == IOMFB_RETIRE_DONE)
+		dcp_peer_record_retired_v27(dcp, swap_id);
+	return res != IOMFB_RETIRE_NONE;
+}
+
+/*
+ * Retire an accepted present whose completion was lost after a sink went away
+ * while the swap watchdog was already cancelled (for example during CRTC
+ * power-off). Scanout DMA references stay pinned on dcp->iomfb.dropped until
+ * the pair stops and the pipe is shut down. When the retired-present table is
+ * full, leave the present in flight (without recording a peer retired ID or
+ * signalling vblank) but still return true so the caller can run its follow-up
+ * settle in case a late completion arrives and clears the table.
+ */
+bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
+{
+	enum iomfb_retire_result res;
+	u32 swap_id = 0;
+
+	if (!iomfb_uses_queue(dcp))
+		return false;
+
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		res = iomfb_retire_present_locked_h17p(dcp, false, true, true,
+						       &swap_id);
+	if (res == IOMFB_RETIRE_DONE) {
+		dcp_peer_record_retired_v27(dcp, swap_id);
+		dcp_drm_crtc_vblank(dcp->crtc);
+	}
+	return res != IOMFB_RETIRE_NONE;
 }
 
 /* Release a present's scanout unless it is displayed or was dropped. */
@@ -4542,13 +4940,162 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 	kfree(atomic);
 }
 
+/*
+ * How long the firmware may take to answer a present already sent when its
+ * display's unplug powered the pipe off. It answers calls then; a present
+ * still unanswered by this time is left to the swap watchdog and the queue's
+ * timeout.
+ */
+#define IOMFB_UNPLUG_REPLY_MS	500
+
+/* A present on its way to the firmware, or its reply still to be handled. */
+static bool iomfb_present_unanswered(struct apple_dcp *dcp)
+{
+	return !iomfb_channels_idle(dcp) ||
+	       (READ_ONCE(dcp->present_state_h17p.pending) &&
+		!READ_ONCE(dcp->present_state_h17p.accepted));
+}
+
+/* The commit of the compositor's present in flight, referenced, if it is one. */
+static struct drm_crtc_commit *iomfb_active_commit_locked(struct apple_dcp *dcp)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	struct iomfb_atomic_transaction *atomic;
+	struct drm_crtc_state *state;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!transaction || transaction->start != iomfb_atomic_start)
+		return NULL;
+	atomic = container_of(transaction, struct iomfb_atomic_transaction, transaction);
+	state = drm_atomic_get_new_crtc_state(atomic->state, atomic->crtc);
+	return state && state->commit ? drm_crtc_commit_get(state->commit) : NULL;
+}
+
+/*
+ * The firmware reported the unplug of the CRTC's display, and powered the
+ * pipe off with it (dcp_typec_fw_display()). It still answers calls, but it
+ * completes no present of that display any more. A present it accepted stays
+ * in flight, and the queue holds every later call behind it until the
+ * queue's timeout declares the coprocessor crashed: a clear swap and the
+ * power-off behind it, or a sleep.
+ *
+ * End the departing session's present: one already sent gets its reply first.
+ * One the firmware accepted is retired as the swap watchdog would retire it
+ * (iomfb_retire_dropped_present_h17p()), its framebuffers kept until a later
+ * present completes, and its own flip is finished as failed. Presents still
+ * queued are not sent to the gone display (iomfb_atomic_start()).
+ *
+ * Returns true when the pipe is to be sent nothing: no scanout of ours is
+ * left to stop. False when it is powered off as before: on firmware without
+ * the queue, for another display the firmware reported on the pipe since,
+ * and for a pair, which stops through its own sequence. A present that still
+ * holds the queue keeps the swap watchdog armed, which retires it in turn.
+ */
+bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(IOMFB_UNPLUG_REPLY_MS);
+	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
+	struct drm_crtc_commit *commit = NULL;
+	enum iomfb_retire_result res = IOMFB_RETIRE_NONE;
+	enum dcp_typec_fw_display display;
+	bool held = false, gone;
+	u32 swap_id = 0;
+
+	if (!iomfb_uses_queue(dcp))
+		return false;
+
+	for (;;) {
+		long left = deadline - jiffies;
+
+		if (left > 0)
+			wait_event_timeout(dcp->channels_idle_wq,
+					   !iomfb_present_unanswered(dcp), left);
+		mutex_lock(&dcp->iomfb.lock);
+		/* A reply's callback can send the next call of its present. */
+		if (!iomfb_present_unanswered(dcp) || time_after_eq(jiffies, deadline))
+			break;
+		mutex_unlock(&dcp->iomfb.lock);
+	}
+
+	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
+		mutex_unlock(&dcp->iomfb.lock);
+		return true;
+	}
+	display = dcp_typec_fw_display(dcp);
+	swap_id = state->swap_id;
+	/*
+	 * A present accepted for a display that went: with none on the pipe
+	 * any more, or begun before the firmware's last unplug report. One
+	 * begun for a display reported on the pipe since is that display's,
+	 * and completes as usual.
+	 */
+	gone = display == DCP_TYPEC_FW_UNPLUGGED ||
+	       READ_ONCE(dcp->present_fw_unplugs) != dcp_typec_fw_unplugs(dcp);
+	if (state->pending && gone) {
+		if (state->accepted && iomfb_channels_idle(dcp)) {
+			commit = iomfb_active_commit_locked(dcp);
+			res = iomfb_retire_present_locked_h17p(dcp, false, true,
+							       true, &swap_id);
+			if (res != IOMFB_RETIRE_DONE) {
+				if (res == IOMFB_RETIRE_FULL)
+					dev_warn(dcp->dev,
+						 "present %u of the unplugged display not retired: no room\n",
+						 swap_id);
+				if (commit)
+					drm_crtc_commit_put(commit);
+				commit = NULL;
+				held = true;
+			}
+		} else {
+			dev_warn(dcp->dev, "present %u of the unplugged display unanswered\n",
+				 swap_id);
+			held = true;
+		}
+	}
+	mutex_unlock(&dcp->iomfb.lock);
+
+	/* The swap watchdog stays the recovery of a present still held. */
+	if (held) {
+		dcp_swap_watchdog_arm(dcp);
+	} else if (res == IOMFB_RETIRE_DONE) {
+		dcp_peer_record_retired_v27(dcp, swap_id);
+		if (commit && dcp->crtc)
+			dcp_drm_crtc_flip_lost(dcp->crtc, &commit->flip_done, -ENODEV);
+		if (commit)
+			drm_crtc_commit_put(commit);
+	}
+	/*
+	 * Another display's pipe, and a pair (active or transitioning), are
+	 * powered off as before.
+	 */
+	if (smp_load_acquire(&dcp->peer_transition_active) ||
+	    smp_load_acquire(&dcp->peer_frames.active) ||
+	    display == DCP_TYPEC_FW_REPLACED)
+		return false;
+	return true;
+}
+
+/*
+ * The firmware reported the Type-C display unplugged (dcp_typec_fw_hotplug()),
+ * having powered its pipe off: a present it accepted will not complete, even
+ * if the CRTC never turns off. Have the swap watchdog retire it.
+ */
+void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp)
+{
+	if (iomfb_uses_queue(dcp) && dcp_is_typec_output(dcp) &&
+	    READ_ONCE(dcp->present_state_h17p.pending) &&
+	    READ_ONCE(dcp->present_state_h17p.accepted))
+		dcp_swap_watchdog_arm(dcp);
+}
+
 static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
 {
 	struct iomfb_atomic_transaction *atomic;
 	int ret;
 
-	if (READ_ONCE(dcp->iomfb.presentation_paused)) {
+	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
+	    READ_ONCE(dcp->iomfb.peer_paused)) {
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -4592,9 +5139,14 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		ret = iomfb_m4_error(dcp);
 		/* A CRTC-only commit publishes no new framebuffer. */
 		if (!ret && plane) {
+			/* A notch-free mode is scanned out below the notch rows. */
+			u32 dst_y = dcp_m4_notch_y(dcp, &new->mode);
+
 			obj = plane->fb ? drm_fb_dma_get_gem_obj(plane->fb, 0) : NULL;
-			ret = obj ? iomfb_m4_present(dcp, plane->fb, obj->dma_addr,
-						       obj->base.size) : -EINVAL;
+			ret = obj ? iomfb_m4_present_at(dcp, plane->fb, obj->dma_addr,
+							obj->base.size, dst_y) : -EINVAL;
+			if (!ret)
+				dcp_notch_scanned_out(dcp, dst_y);
 		}
 		if (ret)
 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);
@@ -4608,24 +5160,13 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
-	/*
-	 * Desktop 26.x external display replugged while the compositor kept
-	 * its CRTC active: no atomic enable follows, and the firmware, which
-	 * powered the pipe off with the unplug, swallows every swap.  Run the
-	 * power-on and mode set the enable would have run, once.
-	 */
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    dcp->desktop->ext_pipe_off && !dcp->main_display &&
-	    !READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
-	    READ_ONCE(dcp->connector->connected)) {
-		struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(commit, crtc);
-
-		if (cs && cs->active && cs->mode.hdisplay) {
-			dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
-			dcp_poweron(pdev);
-			dcp_crtc_atomic_modeset(crtc, commit);
-		}
+	/* T6040 S2R: no swap until the external link work is through. */
+	if (READ_ONCE(dcp->t6040_relinking)) {
+		schedule_work(&dcp->vblank_wq);
+		return;
 	}
+
+	dcp_desktop_ext_repower(dcp, crtc, commit);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_14_7) {
 		iomfb_v14_7_flush(dcp, crtc, commit);
 		return;
