@@ -1469,6 +1469,12 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	}
 	if (apple_smc_port_reasons_only(smc, smc->wake_record))
 		apple_sleep_debug_link_cut_wake(apple_smc_wake_irq(smc));
+	/*
+	 * Without a sleep policy only the sleep driver makes a wake dark. Count it
+	 * so apple_smc_prepare_guard() waits for the wake's commands on re-entry.
+	 */
+	if (pm_dark_wake())
+		smc->dark_wakes++;
 	/* A dark wake sleeps again, and its commit writes the key anyway. */
 	if (!pm_dark_wake())
 		apple_smc_wake_full(smc);
