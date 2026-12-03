@@ -1143,6 +1143,7 @@ static blk_status_t apple_nvme_setup_prp_simple(struct apple_nvme *anv,
 	iod->dma_len = bv->bv_len;
 
 	cmnd->dptr.prp1 = cpu_to_le64(iod->first_dma);
+	cmnd->dptr.prp2 = 0;
 	if (bv->bv_len > first_prp_len)
 		cmnd->dptr.prp2 = cpu_to_le64(iod->first_dma + first_prp_len);
 	return BLK_STS_OK;
@@ -1158,8 +1159,10 @@ static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 
 	if (blk_rq_nr_phys_segments(req) == 1) {
 		struct bio_vec bv = req_bvec(req);
+		unsigned int offset = bv.bv_offset & (NVME_CTRL_PAGE_SIZE - 1);
 
-		if (bv.bv_offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
+		if (!is_zone_device_page(bv.bv_page) &&
+		    offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
 			return apple_nvme_setup_prp_simple(anv, req, &cmnd->rw,
 							   &bv);
 	}
