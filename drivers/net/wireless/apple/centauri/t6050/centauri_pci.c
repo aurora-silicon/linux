@@ -930,6 +930,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 {
 	struct pci_dev *fn = pci_get_slot(rw->bridge->subordinate, PCI_DEVFN(rw->slot, 0));
 	struct centauri_t6050 *c;
+	bool fault;
 	int ret = 0;
 
 	if (!fn)
@@ -946,6 +947,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 	}
 	c = fn->dev.driver == &centauri_t6050_driver.driver ? pci_get_drvdata(fn) : NULL;
 	mutex_lock(&cen_recovery_lock);
+	fault = rw->fault_only;
 	if (rw->fault_only) {
 		unsigned int expected = rw->fault_gen;
 		bool stalled = false;
@@ -994,6 +996,14 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 		}
 	}
 	mutex_unlock(&cen_recovery_lock);
+	/*
+	 * Quiesce unregisters Wi-Fi; tell the AP first, as remove does, or the
+	 * next join after a Bluetooth reload or a sleep recovery finds the old
+	 * association and fails with status 306. A fault restart skips it: the
+	 * firmware is stopped and the leave would only wait out its timeouts.
+	 */
+	if (c && !fault)
+		centauri_t6050_leave(c);
 	if (c)
 		ret = centauri_t6050_quiesce(c);
 	/* F0 may have unbound already; the independent owner holds its resources. */
