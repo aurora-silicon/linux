@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by pcie-apple.c. J713 BCM4388 firmware retention and host recovery. */
+/*
+ * Included by pcie-apple.c. T8132 BCM4388 firmware retention and host recovery, brought up on
+ * the J713. A host takes it by what its device tree describes: the managed radio contract on a
+ * single radio port with the radio's PERST# and CLKREQ#, and the loader's tables.
+ */
 
 #define RADIO_PHY_RESET BIT(4)
 #define RADIO_PORT_TIMEOUT_US 50000
@@ -53,7 +57,7 @@ static struct apple_radio_sleep *apple_radio_active;
 
 static void __noreturn apple_radio_terminal(void)
 {
-	panic("J713 radio recovery failed; DMA remains blocked");
+	panic("T8132 radio recovery failed; DMA remains blocked");
 }
 
 static bool apple_radio_writer_closed(struct apple_pcie *pcie)
@@ -709,8 +713,7 @@ static void apple_radio_register(struct platform_device *pdev, struct apple_pcie
 
 	if (!pcie->managed_sids)
 		return;
-	if (!of_machine_is_compatible("apple,j713") ||
-	    !of_device_is_compatible(pcie->dev->of_node, "apple,t8132-pcie") ||
+	if (!of_device_is_compatible(pcie->dev->of_node, "apple,t8132-pcie") ||
 	    pcie->managed_sids != (BIT(1) | BIT(2)) || pcie->piodma_supplier ||
 	    !list_is_singular(&pcie->ports) || pcie->nvecs != 32 || !pcie->hw->port_msiaddr_hi ||
 	    !pcie->hw->port_msimap)
