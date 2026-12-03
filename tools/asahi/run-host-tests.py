@@ -68,6 +68,10 @@ ASAHI_TESTS = {
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
+    'xe-16k-nonposted-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
+                                   'emit-pte-page-size', 'query-min-align-4k',
+                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
@@ -219,7 +223,10 @@ ASAHI_TESTS = {
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board'), out(), PASS),
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+                                   'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
+                                   'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
+                                   'unlocked-recovery-reset'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
@@ -306,6 +313,21 @@ ASAHI_TESTS = {
                                      'no-fabric-lock', 'no-suspend-fabric-lock',
                                      'no-resume-check', 'no-suspend-check',
                                      'no-stale-dptx-release'), []),
+    # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
+    'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
+                                     'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
+                                     'skip-split'), []),
+    # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
+    'dcp-s2r-primary-ext-tests.py': [([], PASS)]
+        + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
+                                     'ignore-hdmia', 'ignore-secure-port',
+                                     'early-pm-register'), []),
+    # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
+    'dcp-s2r-ext-idle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
+                                     'mark-live-crashed', 'skip-idle-undo',
+                                     'skip-fixed-hdmi-reconnect'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
@@ -422,6 +444,10 @@ ASAHI_TESTS = {
     'g17-m5-direct-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-pre-recovery-drain', 'direct-debits-published',
                                    'scope-allows-reserve'), []),
+    'g17-direct-compute-render-prefix-tests.py': [([], PASS)]
+        + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
+                                   'ignore-replay-parked', 'drop-active-dec',
+                                   'drop-count-on-park'), []),
     'g17-m5-multiqueue-contention-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-claim-outer', 'raw-compute-scope',
                                    'raw-render-scope', 'unlocked-scope-drop',
@@ -634,7 +660,9 @@ ASAHI_TESTS = {
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
+    't8132-sleep-refuse-tests.py': [([], PASS)],
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],

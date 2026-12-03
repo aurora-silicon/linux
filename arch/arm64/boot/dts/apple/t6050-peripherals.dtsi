@@ -3398,6 +3398,7 @@
 		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
 		power-domains = <&ps_ane_sys>;
 		clocks = <&peripheral_clocks 335>, <&peripheral_clocks 334>, <&peripheral_clocks 381>;
 		apple,firmware-preloaded;

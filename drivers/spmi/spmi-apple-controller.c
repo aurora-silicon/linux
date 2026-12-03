@@ -77,7 +77,6 @@ struct apple_spmi_hw {
 	u32 num_irqs;
 	u32 irq_mask;
 	u32 irq_ack;
-	bool keep_pending;
 };
 
 static const struct apple_spmi_hw apple_spmi_gen1 = {
@@ -89,19 +88,6 @@ static const struct apple_spmi_hw apple_spmi_gen1 = {
 	.num_irqs = 256,
 	.irq_mask = APPLE_SPMI_GEN1_IRQ_MASK,
 	.irq_ack = APPLE_SPMI_GEN1_IRQ_ACK,
-};
-
-/* M3 Pro (T6030): preserve masked pending sources owned by firmware sleep */
-static const struct apple_spmi_hw apple_spmi_t6030 = {
-	.status = SPMI_STATUS_REG,
-	.command = SPMI_CMD_REG,
-	.reply = SPMI_RSP_REG,
-	.rx_empty = SPMI_RX_FIFO_EMPTY,
-	.legacy_irqs = true,
-	.num_irqs = 256,
-	.irq_mask = APPLE_SPMI_GEN1_IRQ_MASK,
-	.irq_ack = APPLE_SPMI_GEN1_IRQ_ACK,
-	.keep_pending = true,
 };
 
 /* M1 Pro, Max and Ultra: 192 peripheral interrupts, notification at 192 */
@@ -141,6 +127,7 @@ struct apple_spmi {
 	/* The sources a driver uses, enabled or not. */
 	DECLARE_BITMAP(irq_used, SPMI_MAX_PERIPHERAL_IRQS);
 	int irq;
+	bool keep_pending;
 	bool notify_irq;
 	bool notify_parked;
 	bool prev_fail;
@@ -547,7 +534,7 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 	}
 	/* Other queues' responses, such as the sleep's own commands at the debug link's cut. */
 	val &= ~BIT(notify % 32);
-	if (val && spmi->hw->keep_pending) {
+	if (val && spmi->keep_pending) {
 		u32 enabled = readl(spmi->regs + spmi->hw->irq_mask + (notify / 32) * 4);
 
 		/* The sleep driver can enable controller sources outside this driver. */
@@ -572,7 +559,7 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 		 * pending for its unmask: it isn't a bad interrupt either.
 		 */
 		stray = val & ~spmi->irq_used[offset / sizeof(val)];
-		if (stray && spmi->hw->keep_pending) {
+		if (stray && spmi->keep_pending) {
 			void __iomem *mask = spmi->regs + spmi->hw->irq_mask + offset;
 			u64 enabled = readl(mask);
 
@@ -607,18 +594,24 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 	 */
 	if (handled) {
 		spmi->held_spurious = 0;
-	} else if (held && spmi->hw->keep_pending) {
+	} else if (held && spmi->keep_pending) {
 		/*
 		 * Masked pending bits should not re-assert the parent IRQ; if they
-		 * ever do, bound retries and ack stuck masked bits to prevent a storm.
+		 * ever do, bound retries and ack stuck unowned masked bits without
+		 * dropping driver-requested interrupts or the RX notify vector.
 		 */
 		if (++spmi->held_spurious >= 8) {
+			u32 used_words[SPMI_MAX_PERIPHERAL_IRQS / 32];
+
 			dev_warn_once(spmi->dev,
-				      "stuck masked pending SPMI interrupt; acknowledging\n");
+				      "stuck masked pending SPMI interrupt; acknowledging unowned bits\n");
+			bitmap_to_arr32(used_words, spmi->irq_used, notify);
 			for (offset = 0; offset <= (notify / 32) * 4; offset += 4) {
 				u32 pend = readl(spmi->regs + spmi->hw->irq_ack + offset);
 				u32 mask = readl(spmi->regs + spmi->hw->irq_mask + offset);
-				u32 stuck = pend & ~mask;
+				u32 owned = (offset < (notify / 32) * 4) ?
+					    used_words[offset / 4] : BIT(notify % 32);
+				u32 stuck = pend & ~mask & ~owned;
 
 				if (stuck)
 					writel(stuck, spmi->regs + spmi->hw->irq_ack + offset);
@@ -666,10 +659,10 @@ static int apple_spmi_init_irq(struct platform_device *pdev,
 	for (size_t offset = 0; offset < spmi->num_irqs / 8 + (spmi->hw->legacy_irqs ? 4 : 0);
 	     offset += 4) {
 		writel(0, spmi->regs + spmi->hw->irq_mask + offset);
-		if (!spmi->hw->keep_pending)
+		if (!spmi->keep_pending)
 			writel(U32_MAX, spmi->regs + spmi->hw->irq_ack + offset);
 	}
-	if (spmi->hw->keep_pending)
+	if (spmi->keep_pending)
 		apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
 
 	spmi->irqd = devm_irq_domain_instantiate(&pdev->dev, &info);
@@ -787,6 +780,8 @@ static int apple_spmi_probe(struct platform_device *pdev)
 	spmi->hw = device_get_match_data(&pdev->dev);
 	if (!spmi->hw)
 		return -EINVAL;
+	spmi->keep_pending = of_property_read_bool(pdev->dev.of_node,
+						   "apple,keep-pending-irqs");
 	spmi->num_irqs = spmi->hw->num_irqs;
 	if (spmi->hw->legacy_irqs) {
 		u32 response_vector;
@@ -851,7 +846,6 @@ static int apple_spmi_probe(struct platform_device *pdev)
 
 static const struct of_device_id apple_spmi_match_table[] = {
 	{ .compatible = "apple,t8142-spmi", .data = &apple_spmi_gen4 },
-	{ .compatible = "apple,t6030-spmi", .data = &apple_spmi_t6030 },
 	{ .compatible = "apple,t8103-spmi", .data = &apple_spmi_gen1 },
 	{ .compatible = "apple,t6000-spmi", .data = &apple_spmi_t6000 },
 	{ .compatible = "apple,spmi", .data = &apple_spmi_gen1 },

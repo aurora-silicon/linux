@@ -2,6 +2,11 @@
 /*
  * Apple T6030 general-purpose PCIe root complex and PHY wake-up sequence.
  * Register blocks are mapped from the apple,pcie-host DT phandle.
+ *
+ * Captured from the macOS 27.2 (26B123) deep-sleep wake sequence on J516s
+ * (T6030). Kept here because the boot loader's pcie_apcie_tables_fdt()
+ * currently exports apple,tunable-* properties only for Post-M4 ANS
+ * controllers, not T6030 general-purpose PCIe.
  */
 
 enum {

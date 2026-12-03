@@ -232,8 +232,8 @@ static void apple_sleep_test_layout(struct kunit *test)
 		KUNIT_EXPECT_GT(test, soc->cpu_start_stride, 0);
 		KUNIT_EXPECT_LE(test, soc->nclk_mux_parked, SLEEP_CLK_MUX_MAX);
 		KUNIT_EXPECT_LE(test, soc->ncllt, SLEEP_CLLT_MAX);
-		/* Providers without own_wake step their memory controller via the shared MCC list. */
-		if (!soc->own_wake)
+		/* T6030 steps its memory controller via DT sequences rather than the shared MCC list. */
+		if (soc->ops != &t6030_sleep_ops)
 			KUNIT_EXPECT_GE(test, soc->nmcc, 1);
 		KUNIT_EXPECT_LE(test, soc->nmcc, MCC_CHANNELS);
 		KUNIT_EXPECT_LE(test, soc->namcc, SLEEP_AMCC_MAX);

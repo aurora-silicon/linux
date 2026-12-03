@@ -2520,6 +2520,10 @@ static DEFINE_SIMPLE_DEV_PM_OPS(apple_clpc_pm_ops, apple_clpc_suspend,
  * T6040, and gets the M5/F3 floor (or DT busy-share ladder where present)
  * while it has work in flight. Without that floor, rendering is about 45%
  * slower.
+ *
+ * Idle sampling uses per-CPU deferrable timers (idle_on_time), matching
+ * T6041, T6050, and T8142, so idle NO_HZ CPUs take zero CLPC wakeups while
+ * active cores still sample on time without waiting on an idle CPU's timer.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
@@ -2541,6 +2545,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 	 * that plateau as the cluster floor.
 	 */
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 3 },
+	.idle_on_time = true,
 };
 
 /*
@@ -2852,6 +2857,8 @@ static void apple_clpc_t8132_gpu_input_test(struct kunit *test)
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8132.gpu_demand);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8132.gpu_input);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8132.idle_on_time);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.sustain, 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_DCS][0], 1u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.map[APPLE_CLPC_DCS][1], 2u);

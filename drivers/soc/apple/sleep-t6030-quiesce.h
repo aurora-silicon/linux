@@ -2,6 +2,8 @@
 /*
  * Apple T6030 peripheral quiesce register sequences run at display power-down
  * before firmware sleep entry. Register blocks are mapped from DT phandles.
+ * Values are captured from the macOS 27.2 (26B123) J516s sleep entry sequence;
+ * PCIe PERST# pins are resolved from DT reset-gpios rather than hardcoded here.
  */
 
 enum t6030_qblk {
@@ -28,14 +30,16 @@ struct t6030_quiesce_write {
 	u32 delay_us;
 };
 
-static const struct t6030_quiesce_write t6030_quiesce_sd[] = {
+static const struct t6030_quiesce_write t6030_quiesce_sd_pre[] = {
 	{ T6030_QBLK_PCIE_PHY1, 0x0, 0xc00066f, 0 },
 	{ T6030_QBLK_PCIE_INTR1, 0x20, 0x7, 434 },
 	{ T6030_QBLK_PCIE_PORT1, 0x104, 0xff5527f0, 33 },
 	{ T6030_QBLK_PCIE_PORT1, 0x100, 0xf0, 2 },
 	{ T6030_QBLK_PCIE_PORT1, 0x800, 0x100101, 9 },
 	{ T6030_QBLK_PCIE_PORT1, 0x88, 0x11, 2 },
-	{ T6030_QBLK_PINCTRL, 0x2a0, 0x76a02, 2559 },
+};
+
+static const struct t6030_quiesce_write t6030_quiesce_sd_post[] = {
 	{ T6030_QBLK_PCIE_PHY1, 0x0, 0xc00066f, 5 },
 	{ T6030_QBLK_PCIE_DART1, 0x104, 0xffffffff, 29 },
 	{ T6030_QBLK_PCIE_DART1, 0x100, 0xe00000, 4 },
@@ -69,7 +73,7 @@ static const struct t6030_quiesce_write t6030_quiesce_sd[] = {
 	{ T6030_QBLK_PCIE_PORT1, 0x100, 0x30004200, 8 },
 };
 
-static const struct t6030_quiesce_write t6030_quiesce_wifi[] = {
+static const struct t6030_quiesce_write t6030_quiesce_wifi_pre[] = {
 	{ T6030_QBLK_PCIE_DART0, 0x80, 0x10f, 0 },
 	{ T6030_QBLK_PCIE_DART0, 0x80, 0x10f, 30 },
 	{ T6030_QBLK_PCIE_DART0, 0x80, 0x10f, 25 },
@@ -195,7 +199,9 @@ static const struct t6030_quiesce_write t6030_quiesce_wifi[] = {
 	{ T6030_QBLK_PCIE_PORT0, 0x100, 0xf0, 5 },
 	{ T6030_QBLK_PCIE_PORT0, 0x800, 0x100101, 23 },
 	{ T6030_QBLK_PCIE_PORT0, 0x88, 0x11, 2 },
-	{ T6030_QBLK_PINCTRL, 0x29c, 0x76a02, 2438 },
+};
+
+static const struct t6030_quiesce_write t6030_quiesce_wifi_post[] = {
 	{ T6030_QBLK_PCIE_PHY0, 0x0, 0xc00066f, 37 },
 	{ T6030_QBLK_PCIE_DART0, 0x104, 0xffffffff, 16 },
 	{ T6030_QBLK_PCIE_DART0, 0x100, 0xe00000, 7 },
