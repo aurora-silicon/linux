@@ -203,20 +203,26 @@ gp100_clk_read(struct nvkm_clk *base, enum nv_clk_src src)
 }
 
 static void
-gp100_clk_restore_boot(struct gp100_clk *clk)
+gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 {
 	struct nvkm_device *device = clk->base.subdev.device;
 
 	if (!clk->boot_saved || !clk->gpc_writable)
 		return;
 
-	mutex_lock(&clk->lock);
 	nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL, clk->boot_nafll_sel);
 	(void)nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
 	usleep_range(20, 50);
 	nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC, clk->boot_alt_src);
 	nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV, clk->boot_alt_div);
 	(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
+}
+
+static void
+gp100_clk_restore_boot(struct gp100_clk *clk)
+{
+	mutex_lock(&clk->lock);
+	gp100_clk_restore_boot_locked(clk);
 	mutex_unlock(&clk->lock);
 }
 
@@ -470,7 +476,8 @@ gp100_clk_plan_gpc(struct gp100_clk *clk, u32 req_khz,
 }
 
 static int
-gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan)
+gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
+		     bool check_pin)
 {
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
@@ -479,14 +486,21 @@ gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan)
 	if (!clk->gpc_writable || !clk->boot_saved)
 		return -EOPNOTSUPP;
 
+	mutex_lock(&clk->lock);
+
+	if (check_pin && (READ_ONCE(clk->base.ustate_ac) >= 0 ||
+			  READ_ONCE(clk->base.ustate_dc) >= 0)) {
+		mutex_unlock(&clk->lock);
+		return -EBUSY;
+	}
+
 	if (plan->use_nafll) {
-		gp100_clk_restore_boot(clk);
+		gp100_clk_restore_boot_locked(clk);
+		mutex_unlock(&clk->lock);
 		nvkm_debug(subdev, "GPC reclock -> boot NAFLL (%u kHz)\n",
 			   plan->khz);
 		return 0;
 	}
-
-	mutex_lock(&clk->lock);
 
 	div_val = (clk->boot_alt_div & ~GP100_TRIM_GPC_ALT_DIV_MASK) |
 		  (plan->ddiv & GP100_TRIM_GPC_ALT_DIV_MASK);
@@ -558,7 +572,7 @@ gp100_clk_prog(struct nvkm_clk *base)
 		return 0;
 	clk->staged.valid = false;
 
-	return gp100_clk_apply_plan(clk, &clk->staged);
+	return gp100_clk_apply_plan(clk, &clk->staged, false);
 }
 
 static void
@@ -578,7 +592,7 @@ gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz)
 	if (ret)
 		return ret;
 
-	ret = gp100_clk_apply_plan(clk, &plan);
+	ret = gp100_clk_apply_plan(clk, &plan, true);
 	if (ret)
 		return ret;
 

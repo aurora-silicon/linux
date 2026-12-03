@@ -213,7 +213,7 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 	base = df->clk;
 
 	/* Respect explicit user pstate pins from debugfs or NvClkMode. */
-	if (base->ustate_ac >= 0 || base->ustate_dc >= 0) {
+	if (READ_ONCE(base->ustate_ac) >= 0 || READ_ONCE(base->ustate_dc) >= 0) {
 		ret = gp100_devfreq_get_cur_freq(dev, freq);
 		if (!ret)
 			*freq = gp100_devfreq_account_opp(df, *freq);
@@ -222,6 +222,12 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 
 	gpc2_req_khz = (u32)div_u64(*freq, 500U);
 	ret = gp100_clk_set_gpc_khz(base, gpc2_req_khz, &actual_khz);
+	if (ret == -EBUSY) {
+		ret = gp100_devfreq_get_cur_freq(dev, freq);
+		if (!ret)
+			*freq = gp100_devfreq_account_opp(df, *freq);
+		return ret;
+	}
 	if (ret)
 		return ret;
 
