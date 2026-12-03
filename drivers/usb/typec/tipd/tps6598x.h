@@ -416,9 +416,6 @@ struct tps6598x {
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
-	/* The unlock key of a replug queued for a kept attach (cd321x_replug_kept_attach()). */
-	u8 kept_attach_key[4];
-	bool kept_attach_replug;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
@@ -686,6 +683,7 @@ static inline void tipd_debugfs_exit(void) { }
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct device_node;
+int tipd_board_lock_key(const char *compatible, u8 key[4]);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

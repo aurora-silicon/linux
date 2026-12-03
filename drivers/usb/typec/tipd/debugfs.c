@@ -15,8 +15,9 @@
  *	read-only register access: pread() with the register as offset
  *	(0x00..0x7f) and the length (1..64 bytes) as count.
  * /sys/kernel/debug/usb/tipd/<device>/replug
- *	Only on a port tipd can replug its partner on (an SN201202x whose DT
- *	gives apple,debug-lock-key, with a USB role switch).
+ *	Only on a port tipd can replug its partner on (an SN201202x or CD321x
+ *	with a connector, whose LOCK key is known from apple,debug-lock-key
+ *	or from the board number in the machine's compatible).
  *	write: the seconds (1..10) the partner is disconnected for. One replug,
  *	       queued as the driver queues its own after a sleep (see
  *	       tipd_port_replug()); -EBUSY while one is queued and not yet
@@ -316,7 +317,7 @@ void tipd_debugfs_register(struct tps6598x *tps)
 				    &tipd_debugfs_command_fops);
 	debugfs_create_file("regs", 0400, dbg->dentry, tps,
 			    &tipd_debugfs_regs_fops);
-	if (tipd_replug_supported(tps) && tps->role_sw)
+	if (tipd_replug_supported(tps))
 		debugfs_create_file("replug", 0200, dbg->dentry, tps,
 				    &tipd_debugfs_replug_fops);
 }
