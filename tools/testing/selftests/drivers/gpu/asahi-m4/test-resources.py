@@ -399,6 +399,7 @@ pub mod g16 {
         }
         pub(crate) struct UmaPoolPieces {
             pub(crate) backed: u32,
+            pub(crate) high_water: u32,
             pub(crate) want: u32,
             pub(crate) last_w24: u32,
             pub(crate) last_completed: u64,
@@ -407,6 +408,7 @@ pub mod g16 {
         pub(crate) struct UmaPoolState {
             pub(crate) pool_va: u64,
             pub(crate) backed_fast: AtomicU32,
+            pub(crate) high_water_fast: AtomicU32,
             pub(crate) inner: crate::sync::Mutex<UmaPoolPieces>,
         }
         impl UmaPoolState {
@@ -418,9 +420,11 @@ pub mod g16 {
                     Self {
                         pool_va,
                         backed_fast: AtomicU32::new(super::pools::uma_shrink::FULL_PAGES),
+                        high_water_fast: AtomicU32::new(super::pools::uma_shrink::BASE_PAGES),
                         inner: crate::sync::Mutex::new(UmaPoolPieces {
                             backed: super::pools::uma_shrink::FULL_PAGES,
-                            want: super::pools::uma_shrink::FULL_PAGES,
+                            high_water: super::pools::uma_shrink::BASE_PAGES,
+                            want: super::pools::uma_shrink::BASE_PAGES,
                             last_w24: super::pools::uma_shrink::FULL_PAGES,
                             last_completed: 0,
                             pieces,
@@ -4528,11 +4532,11 @@ pub mod g16 {
     fn render_uma_start_full_idle_shrink_and_regrow_lifecycle() {
         use core::sync::atomic::{AtomicU32, Ordering};
         use g16::fw::graph;
-        use g16::pools::{uma_shrink, PoolSet, Pools};
+        use g16::pools::{uma_shrink, PoolSet, Pools, UmaUnitShrink, UMA_SHRINK};
         let mut o = Objects::new();
         let factory = g16::object::Factory;
-        let vm = g16::vm::MockVm::new();
-        let pools = PoolSet::new_with_slots_shrinkable(&mut o, &factory, &vm, [0, 1]).unwrap();
+        let mock_vm = g16::vm::MockVm::new();
+        let pools = PoolSet::new_with_slots_shrinkable(&mut o, &factory, &mock_vm, [0, 1]).unwrap();
         let unit0 = pools.unit(0).unwrap();
         let unit1 = pools.unit(1).unwrap();
         assert!(unit0.uma_can_shrink());
@@ -4541,21 +4545,58 @@ pub mod g16 {
 
         let active = AtomicU32::new(0);
         let preparing = AtomicU32::new(0);
-        // Active or preparing or unpublished renders block idle shrink.
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let mut fw_pools = Pools::new(&dev);
+
+        // Active, preparing, or unpublished renders block idle shrink.
         active.store(1, Ordering::Release);
-        assert!(!unit0.uma_shrink_idle(&active, &preparing, false).unwrap());
+        assert_eq!(
+            unit0
+                .uma_shrink_idle(&active, &preparing, false, |f| f().map(Some))
+                .unwrap(),
+            UmaUnitShrink::Unsettled
+        );
         active.store(0, Ordering::Release);
         preparing.store(1, Ordering::Release);
-        assert!(!unit0.uma_shrink_idle(&active, &preparing, false).unwrap());
+        assert_eq!(
+            unit0
+                .uma_shrink_idle(&active, &preparing, false, |f| f().map(Some))
+                .unwrap(),
+            UmaUnitShrink::Unsettled
+        );
         preparing.store(0, Ordering::Release);
-        assert!(!unit0.uma_shrink_idle(&active, &preparing, true).unwrap());
+        assert_eq!(
+            unit0
+                .uma_shrink_idle(&active, &preparing, true, |f| f().map(Some))
+                .unwrap(),
+            UmaUnitShrink::Unsettled
+        );
 
-        // Quiescent shrink reduces 8192 -> 2048 pages and updates descriptor ROW_WORDS (128 -> 32).
+        // Firmware-cache retained gate (`None`) blocks shrink without touching descriptor.
+        let skip_before = UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed);
+        assert_eq!(
+            unit0
+                .uma_shrink_idle(&active, &preparing, false, |_f| Ok(None))
+                .unwrap(),
+            UmaUnitShrink::FwRetained
+        );
+        assert_eq!(
+            UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed),
+            skip_before + 1
+        );
+        assert!(unit0.uma_can_shrink());
+
+        // Quiescent displaced shrink reduces 8192 -> 2048 pages and updates ROW_WORDS (128 -> 32).
         let desc = find_va(unit0.refs().unwrap().uma_mgr[0]);
         assert_eq!(desc.r32(0x24).unwrap(), uma_shrink::FULL_PAGES);
         assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::FULL_PAGES);
         assert_eq!(desc.r32(graph::manager::ROW_WORDS).unwrap(), 128);
-        assert!(unit0.uma_shrink_idle(&active, &preparing, false).unwrap());
+        assert_eq!(
+            unit0
+                .uma_shrink_idle(&active, &preparing, false, |f| f().map(Some))
+                .unwrap(),
+            UmaUnitShrink::Shrunk
+        );
         assert!(!unit0.uma_can_shrink());
         assert!(unit0.uma_is_shrunk());
         assert_eq!(desc.r32(0x20).unwrap(), 0);
@@ -4563,19 +4604,65 @@ pub mod g16 {
         assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::BASE_PAGES);
         assert_eq!(desc.r32(graph::manager::ROW_WORDS).unwrap(), 32);
 
-        // Light desktop submits stay at 8 MiB (2048 pages).
+        // Light desktop submits without heavy history stay at 8 MiB (2048 pages).
         unit0
-            .uma_regrow_step(&factory, &vm, 1, 2, false, false, &active, &preparing, false)
+            .uma_regrow_step(
+                &factory,
+                &mock_vm,
+                1,
+                2,
+                false,
+                false,
+                &active,
+                &preparing,
+                false,
+                |f| f().map(Some),
+            )
             .unwrap();
         assert!(unit0.uma_is_shrunk());
         assert_eq!(desc.r32(0x2c).unwrap(), uma_shrink::BASE_PAGES);
 
-        // Simulate ring wrap before heavy re-grow trigger (demand >= 4).
+        // Retained FwCoherent descriptor blocks re-grow even on heavy demand (no descriptor write).
+        let writes_before = desc.write_bytes.load(Ordering::Relaxed);
+        let skip_before_rg = UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed);
+        unit0
+            .uma_regrow_step(
+                &factory,
+                &mock_vm,
+                4,
+                4,
+                false,
+                false,
+                &active,
+                &preparing,
+                false,
+                |_f| Ok(None),
+            )
+            .unwrap();
+        assert!(unit0.uma_is_shrunk());
+        assert_eq!(desc.write_bytes.load(Ordering::Relaxed), writes_before);
+        assert_eq!(
+            UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed),
+            skip_before_rg + 1
+        );
+
+        // Once displaced, re-grow across ring wrap restores 8192 pages and ROW_WORDS 128.
         desc.w32(0x20, 15872).unwrap();
         desc.w32(0x24, (15872 + uma_shrink::BASE_PAGES) & uma_shrink::RING_MASK)
             .unwrap();
         unit0
-            .uma_regrow_step(&factory, &vm, 4, 4, false, false, &active, &preparing, false)
+            .uma_regrow_step(
+                &factory,
+                &mock_vm,
+                1,
+                1,
+                false,
+                false,
+                &active,
+                &preparing,
+                false,
+                |f| f().map(Some),
+            )
             .unwrap();
         assert!(!unit0.uma_is_shrunk());
         assert!(unit0.uma_can_shrink());
@@ -4586,14 +4673,78 @@ pub mod g16 {
             uma_shrink::FULL_PAGES
         );
 
-        // Firmware-cache safety: unpublished slot is safe even with GFX on; published retained
-        // slot requires displacement or GFX power-off.
-        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
-        let p = Pools::new(&dev);
-        assert!(p.uma_slot_shrink_safe(1, &unit1.uma_lease(), false, false));
-        assert!(p.uma_slot_shrink_safe(0, &unit0.uma_lease(), true, true));
-        // Displaced (retained_uma[0] is None, not unit0's lease) is also safe.
-        assert!(p.uma_slot_shrink_safe(0, &unit0.uma_lease(), true, false));
+        // Pre-shrink heavy high-water mark: unit1 records heavy demand while full, shrinks at
+        // idle, then immediately pre-grows back to 32 MiB on its very first light submit (1, 1).
+        unit1.note_uma_demand(1, 4, false, false);
+        assert_eq!(
+            unit1
+                .uma_shrink_idle(&active, &preparing, false, |f| f().map(Some))
+                .unwrap(),
+            UmaUnitShrink::Shrunk
+        );
+        assert!(unit1.uma_is_shrunk());
+        unit1
+            .uma_regrow_step(
+                &factory,
+                &mock_vm,
+                1,
+                1,
+                false,
+                false,
+                &active,
+                &preparing,
+                false,
+                |f| f().map(Some),
+            )
+            .unwrap();
+        assert!(!unit1.uma_is_shrunk());
+        assert!(unit1.uma_can_shrink());
+
+        // Firmware-cache safety & event-driven displacement tracking on Pools:
+        // unpublished is safe; published retained lease is unsafe until another lease displaces it.
+        assert!(fw_pools.uma_slot_fw_safe(1, &unit1.uma_lease(), false));
+        let vm_a = vm(1);
+        let vm_b = vm(2);
+        let budget = g16::budget::Budget::new().unwrap();
+        let ep_a = g16::pools::PbEpoch::new(
+            &factory,
+            &vm_a,
+            g16::budget::Budget::reserve(&budget, 1).unwrap().take().unwrap(),
+        )
+        .unwrap();
+        ep_a.prepare(0, 0x70c0_0000_00, 2048).unwrap();
+        ep_a.expose();
+        let ep_b = g16::pools::PbEpoch::new(
+            &factory,
+            &vm_b,
+            g16::budget::Budget::reserve(&budget, 1).unwrap().take().unwrap(),
+        )
+        .unwrap();
+        ep_b.prepare(0, 0x70c0_0000_00, 2048).unwrap();
+        ep_b.expose();
+        fw_pools
+            .hold_alloc(0, &vm_a, None, Some(unit0.uma_lease()))
+            .unwrap();
+        let seq_a = fw_pools.publish_flight(0);
+        let bind_a = fw_pools.bind(0, false);
+        fw_pools
+            .retire_flight(0, seq_a, &ep_a, bind_a, true)
+            .unwrap();
+        assert!(!fw_pools.take_uma_displaced());
+        assert!(!fw_pools.uma_slot_fw_safe(0, &unit0.uma_lease(), true));
+        // Retiring another lease on slot 0 displaces unit0 and raises take_uma_displaced().
+        fw_pools
+            .hold_alloc(0, &vm_b, None, Some(unit1.uma_lease()))
+            .unwrap();
+        let seq_b = fw_pools.publish_flight(0);
+        let bind_b = fw_pools.bind(0, false);
+        fw_pools
+            .retire_flight(0, seq_b, &ep_b, bind_b, true)
+            .unwrap();
+        assert!(fw_pools.take_uma_displaced());
+        assert!(!fw_pools.take_uma_displaced());
+        assert!(fw_pools.uma_slot_fw_safe(0, &unit0.uma_lease(), true));
+        assert!(!fw_pools.uma_slot_fw_safe(0, &unit1.uma_lease(), true));
     }
 
 }

@@ -2,20 +2,21 @@
 
 //! Start-full render UMA pool backing (`2048`-page permanent base + `6 x 1024`-page
 //! detachable pieces = `8192` pages / 32 MiB), 5 s idle shrink (`8192 -> 2048`),
-//! firmware-cache safety invariants, circular free-list re-grow math, and fixed
-//! proactive re-grow triggers (pure functions).
+//! firmware-cache safety invariants, circular free-list re-grow math, and
+//! high-water / proactive re-grow policy (pure functions).
 //!
-//! Hardware layout (G16G):
+//! Hardware layout (G16G / T8132 and shared `Placement::Base` on G15S / T6030, G15G / T8122):
 //! - `state` is a 16384-entry u64 circular ring buffer (`0x20000` bytes).
 //! - UMA descriptor `+0x1c` = 16384 (ring capacity), `+0x20` = consumer/head index (mod 16384),
 //!   `+0x24` = producer/tail index (mod 16384), `+0x2c` = total seeded page count,
 //!   `+0x48` = valid pool-table row words (`8 * rows`), `+0x54` = ASC completion count
 //!   (advances by +2 per render alongside `submitted`).
 //! - Hardware DUPM + PTC reserves consume `3 * 96 + 1024 = 1312` pages (5.125 MiB).
-//! - Starting full at `8192` pages guarantees Render #1 of any newly opened heavy client never
-//!   hits recovery `0x70`. After [`IDLE_SHRINK_MS`] (5000 ms) of VM render quiescence, shrinking
-//!   safe base pools to `2048` pages returns 24 MiB per shrunk allocator while staying safely
-//!   above the 1312-page reserve floor.
+//! - Starting full at `8192` pages (matching `uma_manager::SEEDS`) guarantees the first heavy
+//!   render pass has full parameter-buffer headroom (avoiding TA-stage starvation that stalled
+//!   the first render pair's `0x70` TA event on smaller initial pools). After [`IDLE_SHRINK_MS`]
+//!   (5000 ms) of VM render quiescence, shrinking displaced base pools to `2048` pages returns
+//!   24 MiB per shrunk allocator while staying safely above the 1312-page reserve floor.
 
 /// Idle render quiescence delay in milliseconds before shrinking a full 32 MiB base render UMA
 /// pool down to 8 MiB.
@@ -101,20 +102,14 @@ pub(crate) const fn remaining_idle_ms(since: u64, now: u64, ms: u32) -> u32 {
     }
 }
 
-/// Firmware-cache safety invariant required before shrinking a published render UMA descriptor
-/// and unmapping `[pool_va + 8 MiB, pool_va + 32 MiB)`:
+/// Firmware-cache safety invariant required before host stores to a published (`FwCoherent`,
+/// ASC-cached) render UMA descriptor (both shrink and re-grow):
 /// - The physical PB/UMA allocator slot has no in-flight, pending, or quarantined work
 ///   (`slot_free`).
-/// - Either another lease has displaced this descriptor in firmware's global UMA table
-///   (`slot_displaced`), OR GPU idle core power-off has powered the GFX domain off
-///   (`gfx_powered_off`) so ASC cold-reloads descriptor `+0x20/+0x24/+0x2c/+0x48` and `list`
-///   on next wake.
-pub(crate) const fn fw_cache_safe(
-    slot_free: bool,
-    slot_displaced: bool,
-    gfx_powered_off: bool,
-) -> bool {
-    slot_free && (slot_displaced || gfx_powered_off)
+/// - Another lease has displaced this descriptor in firmware's global UMA table
+///   (`slot_displaced`), so firmware no longer names or caches this descriptor.
+pub(crate) const fn fw_cache_safe(slot_free: bool, slot_displaced: bool) -> bool {
+    slot_free && slot_displaced
 }
 
 /// Verifies that the circular `state` ring is settled and valid before shrinking `backed`
@@ -171,16 +166,22 @@ pub(crate) const fn per_render_churn(delta_w24: u32, completed: u64, last_comple
     }
 }
 
+/// Whether per-render UMA ring churn exceeds half of [`BASE_PAGES`], requiring [`FULL_PAGES`].
+pub(crate) const fn churn_needs_full(render_churn: u32) -> bool {
+    render_churn > BASE_PAGES / 2
+}
+
 /// Fixed proactive re-grow policy for a shrunk render UMA pool.
 ///
-/// - Normal single/double/triple-buffered desktop compositor frames (`renders_in_batch <= 3`,
-///   `demand <= 3`, no extension render tier, no PB heap growth, per-render churn
-///   `<= backed / 2`): stay at `backed` (`2048` pages = 8 MiB).
-/// - Heavy signals (`pb_grown || ext_render || renders_in_batch >= 4 || demand >= 4
-///   || render_churn > backed / 2`): re-grow directly to [`FULL_PAGES`] (8192 pages = 32 MiB)
-///   using circular-ring append.
+/// - Normal single/double/triple-buffered desktop compositor frames with no heavy history
+///   (`high_water <= BASE_PAGES`, `renders_in_batch <= 3`, `demand <= 3`, no extension render
+///   tier, no PB heap growth, per-render churn `<= backed / 2`): stay at `backed` (`2048` pages).
+/// - Pre-shrink heavy history (`high_water > BASE_PAGES`) or heavy signals (`pb_grown ||
+///   ext_render || renders_in_batch >= 4 || demand >= 4 || render_churn > backed / 2`): pre-grow
+///   directly to [`FULL_PAGES`] (8192 pages = 32 MiB) via circular-ring append before publishing.
 pub(crate) const fn want_pages(
     backed: u32,
+    high_water: u32,
     renders_in_batch: usize,
     demand: usize,
     ext_render: bool,
@@ -190,7 +191,8 @@ pub(crate) const fn want_pages(
     if backed >= FULL_PAGES {
         return FULL_PAGES;
     }
-    if pb_grown
+    if high_water > BASE_PAGES
+        || pb_grown
         || ext_render
         || renders_in_batch >= 4
         || demand >= 4
@@ -240,12 +242,11 @@ mod tests {
     }
 
     #[test]
-    fn fw_cache_safety_enforces_slot_free_and_displacement_or_power_off() {
-        assert!(!fw_cache_safe(false, true, true));
-        assert!(!fw_cache_safe(true, false, false));
-        assert!(fw_cache_safe(true, true, false));
-        assert!(fw_cache_safe(true, false, true));
-        assert!(fw_cache_safe(true, true, true));
+    fn fw_cache_safety_requires_slot_free_and_displacement() {
+        assert!(!fw_cache_safe(false, true));
+        assert!(!fw_cache_safe(false, false));
+        assert!(!fw_cache_safe(true, false));
+        assert!(fw_cache_safe(true, true));
     }
 
     #[test]
@@ -280,19 +281,24 @@ mod tests {
     }
 
     #[test]
-    fn want_pages_ignores_double_buffered_compositor_and_grows_on_heavy_work() {
-        // Double-buffered and triple-buffered desktop frames stay at 2048.
-        assert_eq!(want_pages(2048, 1, 1, false, false, 0), 2048);
-        assert_eq!(want_pages(2048, 1, 2, false, false, 400), 2048);
-        assert_eq!(want_pages(2048, 2, 2, false, false, 400), 2048);
-        assert_eq!(want_pages(2048, 1, 3, false, false, 1024), 2048);
+    fn want_pages_preserves_high_water_and_ignores_light_compositor() {
+        // Double-buffered and triple-buffered desktop frames without heavy history stay at 2048.
+        assert_eq!(want_pages(2048, 2048, 1, 1, false, false, 0), 2048);
+        assert_eq!(want_pages(2048, 2048, 1, 2, false, false, 400), 2048);
+        assert_eq!(want_pages(2048, 2048, 2, 2, false, false, 400), 2048);
+        assert_eq!(want_pages(2048, 2048, 1, 3, false, false, 1024), 2048);
+        assert!(!churn_needs_full(1024));
+        assert!(churn_needs_full(1025));
+
+        // Pre-shrink heavy history (high_water == FULL_PAGES) pre-grows on first submit.
+        assert_eq!(want_pages(2048, 8192, 1, 1, false, false, 0), 8192);
 
         // Heavy signals re-grow directly to FULL_PAGES (8192).
-        assert_eq!(want_pages(2048, 1, 4, false, false, 0), 8192);
-        assert_eq!(want_pages(2048, 4, 4, false, false, 0), 8192);
-        assert_eq!(want_pages(2048, 1, 1, true, false, 0), 8192);
-        assert_eq!(want_pages(2048, 1, 1, false, true, 0), 8192);
-        assert_eq!(want_pages(2048, 1, 1, false, false, 1025), 8192);
+        assert_eq!(want_pages(2048, 2048, 1, 4, false, false, 0), 8192);
+        assert_eq!(want_pages(2048, 2048, 4, 4, false, false, 0), 8192);
+        assert_eq!(want_pages(2048, 2048, 1, 1, true, false, 0), 8192);
+        assert_eq!(want_pages(2048, 2048, 1, 1, false, true, 0), 8192);
+        assert_eq!(want_pages(2048, 2048, 1, 1, false, false, 1025), 8192);
     }
 
     #[test]
