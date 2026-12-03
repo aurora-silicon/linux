@@ -763,7 +763,7 @@ static void apple_pmp_test_cool_poll_interval(struct kunit *test)
 
 static void apple_pmp_test_cool_dark_idle_rate(struct kunit *test)
 {
-	const u64 start = 10 * NSEC_PER_SEC, dark = 14 * NSEC_PER_SEC;
+	const u64 start = 10ULL * NSEC_PER_SEC, dark = 14ULL * NSEC_PER_SEC;
 	unsigned int polls = 0, errors = 0, poll_ms = APPLE_PMP_POLL_MS;
 	struct apple_pmp_cooling cooling;
 	struct apple_pmp_gated_hold hold;
@@ -772,7 +772,7 @@ static void apple_pmp_test_cool_dark_idle_rate(struct kunit *test)
 
 	apple_pmp_gated_hold_reset(&hold);
 	apple_pmp_cooling_init(&cooling);
-	while (now < start + 600 * NSEC_PER_SEC) {
+	while (now < start + 600ULL * NSEC_PER_SEC) {
 		bool valid = now < start || now - real >= dark;
 		int ret;
 
