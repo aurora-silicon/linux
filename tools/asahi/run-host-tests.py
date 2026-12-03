@@ -507,6 +507,11 @@ ASAHI_TESTS = {
                                    'running-owner-includes-owed',
                                    'park-outside-render-lock', 'park-keeps-kick',
                                    'executed-outside-render-lock', 'executed-not-noted'), []),
+    'g17-render-parked-dependency-tests.py': [([], PASS)]
+        + mutations('--mutation', ('spin', 'renewed-clock', 'short-bound', 'render-domain',
+                                   'no-event-pass', 'ioctl-waits', 'busy-waits-here',
+                                   'parked-unseen', 'failed-unseen', 'batch-kept',
+                                   'batch-unchecked'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',

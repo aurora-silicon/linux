@@ -299,6 +299,30 @@ impl Backend {
         self.wait_domain(&self.shared.renders, sample, deadline, packet)
     }
 
+    /// A compute command this render waits for has no kick to name: it is parked for replay, or
+    /// failed and its fence is not signalled yet (`compute::Queue::dependency_checked`). Only an
+    /// event pass, which needs the device mutex, republishes or fails it, and then signals
+    /// `progress`. A compute publication behind the same command waits there too, and as long.
+    fn wait_compute_dependency(
+        &self,
+        clock: &mut WaitClock,
+        observed: &mut Option<u64>,
+        sleep: bool,
+        packet: &Packet,
+    ) -> Result {
+        if !sleep {
+            return Err(FALLBACK);
+        }
+        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;
+        // Sample, then retry once: only a refusal after the sample waits.
+        let Some(sample) = observed.take() else {
+            *observed = Some(self.shared.progress.observe());
+            return Ok(());
+        };
+        self.shared.queue_events();
+        self.wait_domain(&self.shared.progress, sample, deadline, packet)
+    }
+
     /// Render capacity is short: return what idle owners hold, then block until
     /// a pair, lease or owner returns. No packet is firmware-visible here, and
     /// neither the device mutex nor a preparation lease is held while waiting.
@@ -454,6 +478,8 @@ impl Backend {
         let mut states = None;
         let mut outer_wait = None;
         let mut channel = WaitClock::default();
+        let mut parked = WaitClock::default();
+        let mut progress = None;
         loop {
             if packet.cancel_requested() {
                 return Err(ECANCELED);
@@ -576,8 +602,8 @@ impl Backend {
                         self.wait_domain(&domain, observed, deadline, packet)?;
                     } else if error == EBUSY {
                         self.wait_render_busy(&mut busy, &mut seen, sleep, packet)?;
-                    } else if !sleep {
-                        return Err(FALLBACK);
+                    } else {
+                        self.wait_compute_dependency(&mut parked, &mut progress, sleep, packet)?;
                     }
                 }
                 result => return result,
