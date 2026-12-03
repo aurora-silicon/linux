@@ -83,6 +83,7 @@ struct gp100_clk {
 	u32 hw_max_khz;
 
 	/* Staged target computed by calc() for prog(). */
+	bool next_valid;
 	bool next_use_nafll;
 	u32 next_ddiv;
 	u32 next_khz;
@@ -216,7 +217,8 @@ gp100_clk_restore_boot(struct gp100_clk *clk)
 }
 
 static u32
-gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 *ddiv_out)
+gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 min_khz,
+			    u32 *ddiv_out)
 {
 	u32 ddiv;
 
@@ -232,7 +234,7 @@ gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 *ddiv_out)
 		u32 actual_khz = (sppll0_khz * 2) / (2 + ddiv);
 
 		if (actual_khz <= target_khz) {
-			if (actual_khz < GP100_GPC2CLK_MIN_KHZ)
+			if (actual_khz < min_khz)
 				return 0;
 			if (ddiv_out)
 				*ddiv_out = ddiv;
@@ -334,6 +336,7 @@ gp100_clk_init(struct nvkm_clk *base)
 			u32 ceiling_khz = min(clk->sppll0_khz, clk->vfe_max_khz);
 			u32 sppll_max = gp100_clk_select_sppll0_khz(clk->sppll0_khz,
 								    ceiling_khz,
+								    GP100_GPC2CLK_MIN_KHZ,
 								    NULL);
 			u32 boot_max = (clk->boot_gpc_khz >= GP100_GPC2CLK_MIN_KHZ &&
 					clk->boot_gpc_khz <= ceiling_khz)
@@ -420,9 +423,34 @@ gp100_clk_calc_gpc(struct gp100_clk *clk, u32 req_khz)
 	}
 
 	actual_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz, target_khz,
-						 &ddiv);
-	if (!actual_khz)
-		return -EINVAL;
+						 GP100_GPC2CLK_MIN_KHZ, &ddiv);
+	if (!actual_khz) {
+		/*
+		 * Never fail and leave a previously programmed higher rate
+		 * active when the live ceiling drops below GP100_GPC2CLK_MIN_KHZ:
+		 * step down to the highest divider <= target_khz (or lowest
+		 * divider ddiv=62 if ceiling permits it), falling back to boot
+		 * NAFLL only if even ddiv=62 exceeds the live ceiling.
+		 */
+		actual_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz,
+							 target_khz, 1, &ddiv);
+		if (!actual_khz) {
+			u32 min_div_khz = (clk->sppll0_khz * 2) / 64;
+
+			if (min_div_khz && min_div_khz <= ceiling_khz) {
+				ddiv = 62;
+				actual_khz = min_div_khz;
+			} else {
+				nvkm_warn(subdev,
+					  "live GPC ceiling %u kHz below SPPLL0 divider range: restoring boot NAFLL\n",
+					  ceiling_khz);
+				clk->next_use_nafll = true;
+				clk->next_ddiv = 0;
+				clk->next_khz = clk->boot_gpc_khz;
+				return 0;
+			}
+		}
+	}
 
 	clk->next_use_nafll = false;
 	clk->next_ddiv = ddiv;
@@ -435,11 +463,16 @@ gp100_clk_calc(struct nvkm_clk *base, struct nvkm_cstate *cstate)
 {
 	struct gp100_clk *clk = gp100_clk(base);
 	u32 req_khz = cstate->domain[nv_clk_src_gpc];
+	int ret;
 
+	clk->next_valid = false;
 	if (!req_khz)
 		return 0;
 
-	return gp100_clk_calc_gpc(clk, req_khz);
+	ret = gp100_clk_calc_gpc(clk, req_khz);
+	if (!ret)
+		clk->next_valid = true;
+	return ret;
 }
 
 static int
@@ -449,6 +482,10 @@ gp100_clk_prog(struct nvkm_clk *base)
 	struct nvkm_subdev *subdev = &base->subdev;
 	struct nvkm_device *device = subdev->device;
 	u32 nafll, div_val, rb;
+
+	if (!clk->next_valid)
+		return 0;
+	clk->next_valid = false;
 
 	if (!clk->gpc_writable || !clk->boot_saved)
 		return -EOPNOTSUPP;
@@ -509,6 +546,7 @@ gp100_clk_prog(struct nvkm_clk *base)
 static void
 gp100_clk_tidy(struct nvkm_clk *base)
 {
+	gp100_clk(base)->next_valid = false;
 }
 
 /*
