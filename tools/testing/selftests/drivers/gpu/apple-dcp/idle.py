@@ -39,8 +39,6 @@ typedef uint64_t u64; typedef int64_t s64; typedef int64_t ktime_t;
 #define lock_map_acquire_try(x) ((void)0)
 #define lock_map_release(x) ((void)0)
 #define trace_suspend_resume(...) ((void)0)
-#define WARN_ON(x) ((x)?(warnings++,1):0)
-#define WARN_ON_ONCE(x) WARN_ON(x)
 #define pr_err(...) ((void)0)
 #define for_each_cpu(cpu,mask) for(cpu=0;cpu<(mask)->count;cpu++)
 #define per_cpu(v,cpu) v[cpu]
@@ -53,6 +51,13 @@ struct cpuidle_device {int cpu; ktime_t next_hrtimer; struct cpuidle_state_usage
 static struct cpumask possible={6}; static const struct cpumask *cpu_possible_mask=&possible;
 static struct cpuidle_device cpuidle_dev[6];
 static int current, irq[6], warnings, wfi, deep, pm, pm_fail, reg_fail=-1, drv_fail;
+static bool warn_on(bool condition)
+{
+    warnings += condition;
+    return condition;
+}
+#define WARN_ON(x) warn_on(x)
+#define WARN_ON_ONCE(x) WARN_ON(x)
 static int registered[6], unregistered, rcu[6], frozen, stopped[6], online=6;
 static int tick_freeze_depth, tick_freeze_lock, tick_freeze_map, system_state;
 static int tk_suspend, tk_resume, local_suspend, local_resume, sched_suspend, sched_resume;
