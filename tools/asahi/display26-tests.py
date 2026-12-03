@@ -30,6 +30,7 @@ def main():
 #include <stddef.h>
 #include <stdbool.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef u64 dma_addr_t; typedef u64 phys_addr_t;
 ''')
         write(tmp, 'linux/string.h', '#include <string.h>\n')
         write(tmp, 'linux/bitops.h', '#pragma once\n#define BIT(x) (1U << (x))\nstatic int fls(unsigned x){return x?32-__builtin_clz(x):0;}\n')
@@ -90,6 +91,9 @@ int main(void) {
         for name in ('device', 'export', 'mutex', 'of'):
             write(tmp, 'linux/'+name+'.h', '#include "mock.h"\n')
         write(tmp, 'linux/errno.h', '#define EPROBE_DEFER 517\n#define ENODEV 19\n#define EINVAL 22\n#define EBUSY 16\n#define EIO 5\n#define ETIMEDOUT 110\n#define EAGAIN 11\n')
+        # The bridge takes the real DART header; only a T6030 PMP marks its DART for a system sleep.
+        write(tmp, 'linux/bits.h', '#define BIT(n) (1UL << (n))\n')
+        write(tmp, 'linux/err.h', '#pragma once\n#define ERR_PTR(e) ((void *)(long)(e))\n')
         write(tmp, 'linux/kconfig.h', '#define IS_REACHABLE(x) 1\n#define IS_ENABLED(x) 1\n')
         # The PMP's system-sleep callbacks live in the bridge; this harness never suspends.
         write(tmp, 'linux/pm.h', '#include "mock.h"\n'
@@ -108,13 +112,17 @@ int main(void) {
               'struct apple_rtkit;\n'
               'static inline int apple_rtkit_sleep_idle_polled(struct apple_rtkit *r, void __iomem *c,\n'
               '\t\t\t\t\t\tunsigned int *us) { assert(!"no system sleep here"); return -EIO; }\n'
-              'static inline void apple_rtkit_mailbox_recv_off(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n')
+              'static inline void apple_rtkit_mailbox_recv_off(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n'
+              'static inline u32 apple_rtkit_mailbox_status(struct apple_rtkit *r) { assert(!"no system sleep here"); return 0; }\n'
+              'static inline void apple_rtkit_hold_rx(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n'
+              'static inline void apple_rtkit_resume_rx(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n')
         write(tmp, 'linux/soc/apple/sleep.h', '#include "mock.h"\n#include <linux/errno.h>\n'
               'static inline int apple_sleep_coproc_register(struct device *d, void __iomem *a, bool p,\n'
               '\t\t\t\t\t      int (*f)(void *), void *x) { assert(!"no system sleep here"); return -EIO; }\n'
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
-              'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n')
+              'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int apple_sleep_coproc_wake_error(struct device *d) { assert(!"no system sleep here"); return -EIO; }\n')
         write(tmp, 'linux/soc/apple/pmp-display.h', '#include <stdbool.h>\nbool apple_pmp_display_retained_board(void);\n')
         write(tmp, 'mock.h', '''#pragma once
 #include <assert.h>
@@ -165,6 +173,7 @@ int apple_pmp_send_power_command(const void*data,u8 command,u16 id,u32 enabled){
 int apple_pmp_report_check_t6030_gfx(struct device*d){assert(!"unexpected T6030 report on J613");return -EIO;}
 int apple_pmp_report_set_t6030_gfx(struct device*d,bool enabled){assert(!"unexpected T6030 report on J613");return -EIO;}
 bool apple_pmp_display_retained_board(void){return false;}
+int apple_dart_set_pmp_sleep(struct device_node*n){assert(!"unexpected T6030 sleep on J613");return -EIO;}
 void apple_pmp_report_sleep(struct device*d,bool at_commit){assert(!"no system sleep here");}
 void apple_pmp_report_wake(struct device*d,bool real){assert(!"no system sleep here");}
 int apple_pmp_sleep(const void*data){assert(!"no system sleep here");return -EIO;}
