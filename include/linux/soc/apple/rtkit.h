@@ -586,7 +586,8 @@ size_t apple_rtkit_ioreport_size(struct apple_rtkit *rtk);
 /*
  * Trigger an on-demand IOReport sample refresh on APPLE_RTKIT_EP_IOREPORT
  * and copy the shared buffer into @dst. Returns 0 on success with the byte
- * count stored in @out_size.
+ * count stored in @out_size, -ETIMEDOUT if firmware does not reply in time,
+ * or -EBUSY while an earlier timed-out request has not yet drained.
  */
 int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
 				  size_t max_size, size_t *out_size);

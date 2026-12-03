@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
 #define APPLE_RTKIT_APP_ENDPOINT_START 0x20
@@ -38,6 +39,12 @@ struct apple_rtkit_crashlog_header {
 
 static_assert(sizeof(struct apple_rtkit_crashlog_header) == 0x20);
 
+enum apple_rtkit_ioreport_state {
+	APPLE_RTKIT_IOREPORT_IDLE = 0,
+	APPLE_RTKIT_IOREPORT_WAITING,
+	APPLE_RTKIT_IOREPORT_TIMED_OUT,
+};
+
 struct apple_rtkit {
 	void *cookie;
 	const struct apple_rtkit_ops *ops;
@@ -54,6 +61,10 @@ struct apple_rtkit {
 
 	/* Serializes IOReport snapshot requests and shared buffer reads. */
 	struct mutex ioreport_lock;
+	/* Serializes ioreport_state transitions and ioreport_completion. */
+	spinlock_t ioreport_state_lock;
+	enum apple_rtkit_ioreport_state ioreport_state;
+	unsigned int ioreport_timeout_ms;
 	bool strict_idle_waiting, strict_idle_poisoned, strict_retained_buffers;
 	/* Firmware 27 sleep callbacks accepted, including queued work and reply ACKs. */
 	atomic_t v27_jobs;
