@@ -64,7 +64,6 @@ static struct {
 	struct apple_pmp_power_policy power;
 	struct delayed_work setup_work;
 	struct delayed_work power_work;
-	struct delayed_work slow_poll_work;
 	struct device *power_hwmon;
 	unsigned int rail_mw[3];
 	u64 rail_ns;
@@ -88,7 +87,7 @@ static struct {
 	struct apple_pmp_confirmation critical;
 	bool shutdown_requested;
 	struct hrtimer poll_timer;
-	struct work_struct poll_work;
+	struct delayed_work poll_work;
 	bool polling;
 	bool poll_armed;
 	bool fast_timer_armed;
@@ -610,11 +609,30 @@ static void apple_pmp_poll_ensure_fast(void)
 	if (!pmp_thermal.poll_armed || !READ_ONCE(pmp_thermal.fast_poll) ||
 	    pmp_thermal.fast_timer_armed)
 		return;
-	cancel_delayed_work(&pmp_thermal.slow_poll_work);
+	cancel_delayed_work(&pmp_thermal.poll_work);
 	pmp_thermal.fast_timer_armed = true;
 	hrtimer_start(&pmp_thermal.poll_timer,
 		      ms_to_ktime(APPLE_PMP_POLL_MS),
 		      HRTIMER_MODE_REL);
+}
+
+static void apple_pmp_poll_reschedule(void)
+{
+	unsigned int delay_ms;
+
+	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
+	if (!pmp_thermal.poll_armed || pmp_thermal.fast_timer_armed)
+		return;
+	if (READ_ONCE(pmp_thermal.fast_poll)) {
+		pmp_thermal.fast_timer_armed = true;
+		hrtimer_start(&pmp_thermal.poll_timer,
+			      ms_to_ktime(APPLE_PMP_POLL_MS),
+			      HRTIMER_MODE_REL);
+		return;
+	}
+	delay_ms = READ_ONCE(pmp_thermal.slow_poll_ms) ?: APPLE_PMP_SLOW_POLL_MS;
+	queue_delayed_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work,
+			   msecs_to_jiffies(delay_ms));
 }
 
 static void apple_pmp_poll_stop(void)
@@ -624,8 +642,7 @@ static void apple_pmp_poll_stop(void)
 	hrtimer_cancel(&pmp_thermal.poll_timer);
 	scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock)
 		pmp_thermal.fast_timer_armed = false;
-	cancel_delayed_work_sync(&pmp_thermal.slow_poll_work);
-	cancel_work_sync(&pmp_thermal.poll_work);
+	cancel_delayed_work_sync(&pmp_thermal.poll_work);
 }
 
 static void apple_pmp_poll_work(struct work_struct *work)
@@ -647,40 +664,16 @@ static void apple_pmp_poll_work(struct work_struct *work)
 		ret = thermal_zone_device_enable(pmp_thermal.zone);
 		if (!ret)
 			pr_info_ratelimited("apple-pmp-thermal: sensor sampling recovered; thermal zone re-enabled\n");
-		return;
-	}
-	if (action == APPLE_PMP_ZONE_UPDATE) {
+	} else if (action == APPLE_PMP_ZONE_UPDATE) {
 		pmp_thermal.governor_count++;
 		thermal_zone_device_update(pmp_thermal.zone,
 					   THERMAL_EVENT_UNSPECIFIED);
 	}
-	apple_pmp_poll_ensure_fast();
-}
-
-static void apple_pmp_slow_poll_work(struct work_struct *work)
-{
-	unsigned int delay_ms;
-
-	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
-	if (!pmp_thermal.poll_armed || pmp_thermal.fast_timer_armed)
-		return;
-	queue_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work);
-	if (READ_ONCE(pmp_thermal.fast_poll)) {
-		pmp_thermal.fast_timer_armed = true;
-		hrtimer_start(&pmp_thermal.poll_timer,
-			      ms_to_ktime(APPLE_PMP_POLL_MS),
-			      HRTIMER_MODE_REL);
-		return;
-	}
-	delay_ms = READ_ONCE(pmp_thermal.slow_poll_ms) ?: APPLE_PMP_SLOW_POLL_MS;
-	queue_delayed_work(system_dfl_wq, &pmp_thermal.slow_poll_work,
-			   msecs_to_jiffies(delay_ms));
+	apple_pmp_poll_reschedule();
 }
 
 static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
 {
-	unsigned int delay_ms;
-
 	/* Sampling/QoS may sleep, so never perform either in timer context.
 	 * One work item coalesces missed ticks; no burst of stale confirmations.
 	 */
@@ -689,16 +682,13 @@ static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
 		pmp_thermal.fast_timer_armed = false;
 		return HRTIMER_NORESTART;
 	}
-	queue_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work);
+	queue_delayed_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work, 0);
 	if (READ_ONCE(pmp_thermal.fast_poll)) {
 		hrtimer_forward_now(timer, ms_to_ktime(APPLE_PMP_POLL_MS));
 		pmp_thermal.fast_timer_armed = true;
 		return HRTIMER_RESTART;
 	}
 	pmp_thermal.fast_timer_armed = false;
-	delay_ms = READ_ONCE(pmp_thermal.slow_poll_ms) ?: APPLE_PMP_SLOW_POLL_MS;
-	queue_delayed_work(system_dfl_wq, &pmp_thermal.slow_poll_work,
-			   msecs_to_jiffies(delay_ms));
 	return HRTIMER_NORESTART;
 }
 
@@ -1165,8 +1155,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	WRITE_ONCE(pmp_thermal.slow_poll_ms, APPLE_PMP_SLOW_POLL_MS);
 	INIT_DELAYED_WORK(&pmp_thermal.setup_work, apple_pmp_thermal_setup_work);
 	INIT_DELAYED_WORK(&pmp_thermal.power_work, apple_pmp_power_work);
-	INIT_DELAYED_WORK(&pmp_thermal.slow_poll_work, apple_pmp_slow_poll_work);
-	INIT_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
+	INIT_DELAYED_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
 	hrtimer_setup(&pmp_thermal.poll_timer, apple_pmp_poll_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	schedule_delayed_work(&pmp_thermal.setup_work, 0);
