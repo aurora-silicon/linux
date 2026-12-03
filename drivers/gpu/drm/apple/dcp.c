@@ -3658,6 +3658,8 @@ void dcp_hdmi_yield_link(struct apple_dcp *dcp)
 {
 	int tries = 5, ret;
 
+	/* The yield reports the display gone: an unplug held for it is moot. */
+	dcp_hdmi_drop_hold(dcp, "the HDMI display yields");
 	disconnected_hpd_event(dcp->connector);
 	/* A link the firmware keeps retrying is released between attempts. */
 	while ((ret = dcp_dptx_disconnect(dcp, 0)) && --tries)
@@ -3672,7 +3674,7 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	bool connected;
 	int ret;
 
-	msleep(500);
+	msleep(DCP_HDMI_HPD_DEBOUNCE_MS);
 	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	dev_dbg(dcp->dev, "DP2HDMI HPD irq, connected:%d after 500 ms\n", connected);
 	if (!connected) {
@@ -5976,8 +5978,11 @@ void dcp_poweron(struct platform_device *pdev)
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
 		/* A yielded hybrid is about to take a Type-C display. */
-		if (connected && !READ_ONCE(dcp->hdmi_yielded))
+		if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
+			/* The converter may blink HPD as it powers up now. */
+			dcp_hdmi_powered_on(dcp);
 			dcp_dptx_connect(dcp, 0);
+		}
 	}
 
 	switch (dcp->fw_compat) {
