@@ -457,6 +457,23 @@ static bool barrier_enable_signaling(struct dma_fence *fence)
 	return !barrier_signaled(fence);
 }
 
+struct dma_fence *asahi_g17_barrier_child(struct dma_fence *fence,
+					  unsigned int index)
+{
+	struct asahi_g17_barrier *b = to_barrier(fence);
+	struct dma_fence *child = NULL;
+	unsigned long flags;
+
+	if (index >= b->num_children)
+		return NULL;
+	/* Children are dropped under this lock, and only after the signal. */
+	spin_lock_irqsave(&fence->inline_lock, flags);
+	if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
+		child = dma_fence_get(b->entries[index].child);
+	spin_unlock_irqrestore(&fence->inline_lock, flags);
+	return child;
+}
+
 static void barrier_drop_children(struct asahi_g17_barrier *b)
 {
 	struct dma_fence *batch[16];
@@ -578,6 +595,11 @@ static const struct dma_fence_ops barrier_ops = {
 	.set_deadline = barrier_set_deadline,
 };
 
+bool asahi_g17_is_barrier(struct dma_fence *fence)
+{
+	return fence && rcu_access_pointer(fence->ops) == &barrier_ops;
+}
+
 struct dma_fence *asahi_g17_barrier_create(struct dma_fence *const *fences,
 					   size_t count)
 {
@@ -591,7 +613,7 @@ struct dma_fence *asahi_g17_barrier_create(struct dma_fence *const *fences,
 	if (count > (size_t)INT_MAX - 1)
 		return NULL;
 
-	b = kzalloc(struct_size(b, entries, count), GFP_KERNEL);
+	b = kzalloc(struct_size(b, entries, count), GFP_KERNEL | __GFP_NOWARN);
 	if (!b)
 		return NULL;
 
