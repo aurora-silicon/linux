@@ -715,6 +715,7 @@ struct apple_dcp {
     struct dcp_display_mode *modes;
     struct { bool holding, stopped; } announce;
     bool ext_backlight, has_panel, iomfb_template_pq;
+    u32 ext_bl_min, ext_bl_max;
     /* External pipes carry no internal panel identity. */
     void *panel_identity;
 };

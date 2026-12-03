@@ -52,7 +52,7 @@ pub(crate) struct Prepared {
     pool_pin: Option<crate::g17::freelist::PoolPin>,
     memory: Option<KBox<memory::Memory>>,
     active: Option<Tracker<super::Active>>,
-    replay: Option<Tracker<Arc<Packet>>>,
+    replay: Option<Tracker<super::ParkedReplay>>,
     pool: Arc<RenderPool>,
     aliases: Option<KVec<mmu::KernelMapping>>,
     kicks: Option<[Option<mmu::KernelMapping>; 2]>,
