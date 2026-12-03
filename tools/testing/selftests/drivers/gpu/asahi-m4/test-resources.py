@@ -357,7 +357,7 @@ pub mod g16 {
                 let released = std::sync::Arc::new(AtomicBool::new(false));
                 let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
                 let bind = mmu::VmBind { live, released: released.clone() };
-                let token = Arc::new(LiveToken { registry, bind: Some(bind), file_id: 0, process: 0 }, 0).unwrap();
+                let token = Arc::new(LiveToken { registry, bind: Some(bind), _place: Arc::new(FilePlace, 0).unwrap(), process: 0 }, 0).unwrap();
                 (Self { cache: Some(cache), _live: Some(token), ..Self::new() }, released)
             }
             pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
@@ -372,7 +372,8 @@ pub mod g16 {
                     || self.vm.cache.as_ref().is_some_and(|cache| cache.renders_unpublished())
             }
         }
-        pub struct Registry{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_file:u64,_process:usize){self.live.fetch_sub(1,Ordering::AcqRel);}}
+        pub struct Registry{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_process:usize){self.live.fetch_sub(1,Ordering::AcqRel);}}
+        pub struct FilePlace;
         __LIVE_TOKEN__
         __LIVE_DROP__
         // A VM's live token charged to one file's admission count `live`.
@@ -381,7 +382,7 @@ pub mod g16 {
             let released = std::sync::Arc::new(AtomicBool::new(false));
             let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
             let bind = mmu::VmBind { live: live.clone(), released: released.clone() };
-            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), file_id: 0, process: 0 }, 0).unwrap();
+            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), _place: Arc::new(FilePlace, 0).unwrap(), process: 0 }, 0).unwrap();
             (bind, token, released)
         }
         pub fn test_live_token() -> (mmu::VmBind, Arc<LiveToken>, std::sync::Arc<AtomicBool>) {
@@ -389,14 +390,14 @@ pub mod g16 {
             let released = std::sync::Arc::new(AtomicBool::new(false));
             let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
             let bind = mmu::VmBind { live, released: released.clone() };
-            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), file_id: 0, process: 0 }, 0).unwrap();
+            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), _place: Arc::new(FilePlace, 0).unwrap(), process: 0 }, 0).unwrap();
             (bind, token, released)
         }
         #[test]fn accounting_outlives_deferred_arenas_and_releases_binding_first(){
             use std::sync::atomic::{AtomicU32,AtomicBool};
             let count=std::sync::Arc::new(AtomicU32::new(1));let released=std::sync::Arc::new(AtomicBool::new(false));
             let registry=Arc::new(Registry{live:count.clone()},0).unwrap();
-            let token=Arc::new(LiveToken{registry,file_id:0,process:0,bind:Some(mmu::VmBind{live:count.clone(),released:released.clone()})},0).unwrap();
+            let token=Arc::new(LiveToken{registry,_place:Arc::new(FilePlace,0).unwrap(),process:0,bind:Some(mmu::VmBind{live:count.clone(),released:released.clone()})},0).unwrap();
             let deferred_arena=token.clone();drop(token);
             assert_eq!(count.load(Ordering::Acquire),1);assert!(!released.load(Ordering::Acquire));
             drop(deferred_arena);assert!(released.load(Ordering::Acquire));assert_eq!(count.load(Ordering::Acquire),0);
@@ -434,14 +435,14 @@ pub mod g16 {
         }
         impl ComputeArena{
             pub fn compute_units(&self)->Result<usize>{Ok(self.compute.len())}
-            pub fn compute_slot_mask(&self)->Result<u32>{
+            pub fn compute_slot_mask(&self)->Result<u64>{
                 if let Some(slots)=self.hw_slots {
-                    let mut mask=0u32;
-                    for slot in slots { mask |= 1u32 << slot; }
+                    let mut mask=0u64;
+                    for slot in slots { mask |= 1u64 << slot; }
                     return Ok(mask);
                 }
                 let n=self.compute.len().min(super::hw::sizes::COMPUTE_UNITS);
-                Ok(if n>=32 { u32::MAX } else { (1u32 << n) - 1 })
+                Ok(if n>=64 { u64::MAX } else { (1u64 << n) - 1 })
             }
             pub fn compute_unit(&self,k:usize)->Result<&super::slots::ComputeSlot>{
                 if let Some(slots)=self.hw_slots {
@@ -949,12 +950,14 @@ pub mod g16 {
         let rg = RenderGraph::new(&mut session, &mut rings, ctx).unwrap();
         let all_persistent = [
             &cg0.ring,
+            &cg0.fw_stamp,
             &cg1.ring,
+            &cg1.fw_stamp,
             &rg.ring[0],
             &rg.ring[1],
             &rg.fw_stamp[1],
         ];
-        assert_eq!(rings.objects.len(), 5);
+        assert_eq!(rings.objects.len(), 7);
         assert_eq!(rg.fw_stamp[0].class, Class::Shared);
         for obj in all_persistent {
             assert_eq!(obj.class, Class::FwCoherent);
@@ -1305,9 +1308,11 @@ pub mod g16 {
         assert_eq!(p0.heap.fills.lock().unwrap().last(),Some(&(0,0x4000)));
     }
 
-    #[test]fn forty_eight_render_passes_and_twenty_four_compute_units_are_disjoint_in_mesa_hole(){
+    #[test]fn forty_eight_render_passes_and_sixty_four_compute_units_are_disjoint_in_mesa_hole(){
         assert_eq!(g16::hw::sizes::RENDER_SLOTS, 48);
-        assert_eq!(g16::hw::sizes::COMPUTE_UNITS, 24);
+        assert_eq!(g16::hw::sizes::COMPUTE_UNITS, 64);
+        assert_eq!(g16::hw::sizes::COMPUTE_PIPES, 16);
+        assert_eq!(g16::hw::sizes::FLIGHTS, 64);
         let mut o=Objects::new();
         let pools=PoolSet::new(&mut o,&g16::object::Factory).unwrap();
         for idx in 0..g16::hw::sizes::EXT_PB_SLOTS {
@@ -1317,7 +1322,13 @@ pub mod g16 {
             assert_eq!(ext.refs().unwrap().parameter_id,hw_slot);
         }
         for k in 0..g16::hw::sizes::COMPUTE_UNITS as u64 {
-            g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
+            g16::slots::ComputeSlot::new_shared_in(&mut o,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
+        }
+        let pl=g16::slots::Placement::Base;
+        for w in 0..g16::hw::sizes::COMPUTE_UMA_WINDOWS as u64 {
+            o.alloc(g16::object::Request{size:pl.pool_bytes(),class:g16::object::Class::Shared,placement:g16::object::Placement::Anywhere,offset:0,client:Some((pl.pool(w),g16::hw::pte::LEAF_NC)),lower:None,cpu:false}).unwrap();
+            g16::graph::alloc(&mut o,pl.freelist_bytes(),g16::object::Class::Shared,g16::graph::Client::nc(pl.freelist(w)),0,false).unwrap();
+            g16::graph::alloc(&mut o,0x4000,g16::object::Class::Shared,g16::graph::Client::nc(pl.state(w)+g16::hw::client::COMPUTE_LIST_OFF),0,false).unwrap();
         }
         let mut scene_lists=Vec::new();
         let count_client=|objs:&Objects|objs.objects.iter().filter(|a|a.gva.is_some()).count();
@@ -2329,7 +2340,7 @@ pub mod g16 {
         let mut c=Claims::new();
         assert_eq!(s.claim_compute_for_pipe(&prep_full,&mut c,Some(bad.id),0).unwrap(),Some(0));
         s.hold_vm(&c,&bad).unwrap();s.publish(&mut c).unwrap();s.quarantine(&mut c);
-        assert_eq!(s.quarantined_compute_mask(), 1u32 << 0);
+        assert_eq!(s.quarantined_compute_mask(), 1u64 << 0);
         // Pipe 1 runs concurrent non-SCS compute on PIPE1_COMPUTE_START..COMPUTE_UNITS.
         let mut c_p1=Claims::new();
         assert_eq!(s.claim_compute_for_pipe(&prep_full,&mut c_p1,Some(other.id),1).unwrap(),Some(p1_start));
@@ -2343,7 +2354,7 @@ pub mod g16 {
         }
         let prep_scs=g16::resources::ComputeArena{compute:scs_units,render:None,hw_slots:Some(scs_slots),shared_uma:None};
         let scs_mask = prep_scs.compute_slot_mask().unwrap();
-        assert_eq!(scs_mask, (1u32 << 1) | (1u32 << 2));
+        assert_eq!(scs_mask, (1u64 << 1) | (1u64 << 2));
         // Execute two back-to-back SCS compute commands (e.g. rt.scene p_rt + p_comp) repeatedly:
         // must never hit compute_exhausted_in_mask and must ping-pong cleanly across [1, 2].
         for expected in [1usize, 2, 1, 2] {
@@ -2716,7 +2727,7 @@ pub mod g16 {
         assert_eq!(c1.qinfo.class, Class::FwCached);
         assert_eq!(c1.qstate.class, Class::Fw);
         assert_eq!(c1.ring.class, Class::FwCoherent);
-        assert_eq!(c1.fw_stamp.class, Class::Shared);
+        assert_eq!(c1.fw_stamp.class, Class::FwCoherent);
         assert_eq!(c.qinfo.class, Class::FwCached);
         assert_eq!(c.qscratch.class, Class::FwCached);
         assert_eq!(c.job_list.class, Class::FwCached);
@@ -2726,7 +2737,7 @@ pub mod g16 {
         assert_eq!(c.threshold.class, Class::Fw);
         assert_eq!(c.ring.class, Class::FwCoherent);
         assert_eq!(c.user_stamp.class, Class::Shared);
-        assert_eq!(c.fw_stamp.class, Class::Shared);
+        assert_eq!(c.fw_stamp.class, Class::FwCoherent);
         for stage in 0..2 {
             assert_eq!(r.qinfo[stage].class, Class::FwCached);
             assert_eq!(r.qscratch[stage].class, Class::FwCached);
@@ -4616,10 +4627,17 @@ pub mod g16 {
         s.publish(&mut cb1).unwrap();
         s.retire(&mut cb1).unwrap();
         let lease_b1 = uma_b1.uma_lease.clone();
-        // Exhausting pool_va_idx >= COMPUTE_UNITS returns EIO.
+        // Exhausting pool_va_idx >= COMPUTE_UMA_WINDOWS returns EIO.
         assert!(
-            SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, s2, COMPUTE_UNITS)
-                .is_err()
+            SharedComputeUma::new(
+                &factory,
+                &bind_b,
+                &vm_b.vm,
+                &live_b,
+                s2,
+                g16::hw::sizes::COMPUTE_UMA_WINDOWS,
+            )
+            .is_err()
         );
         drop(bind_b);
         drop(prep_b);
