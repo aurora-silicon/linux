@@ -2862,9 +2862,11 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
+/* T6030's firmware doesn't come back from a runtime suspend. */
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables;
+	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	       !sio->hw->commit_no_cpu_down;
 }
 
 static int sio_probe(struct platform_device *pdev)

@@ -475,6 +475,7 @@ struct sio_hw_data {
 	bool firmware_without_tables;
 	bool stop_at_commit;
 	bool commit_stop;
+	bool commit_no_cpu_down;
 };
 
 struct sio_chan {
@@ -1411,7 +1412,8 @@ int main(void)
 
 	/*
 	 * 10. T6041 stop_at_commit allows runtime suspend;
-	 *     firmware_without_tables and commit_stop do not.
+	 *     firmware_without_tables, commit_stop and T6030's
+	 *     commit_no_cpu_down do not.
 	 */
 	reset_env(&sio, &dev, &hw);
 	hw.stop_at_commit = true;
@@ -1420,6 +1422,9 @@ int main(void)
 	assert(!sio_can_runtime_suspend(&sio));
 	hw.firmware_without_tables = false;
 	hw.commit_stop = true;
+	assert(!sio_can_runtime_suspend(&sio));
+	hw.commit_stop = false;
+	hw.commit_no_cpu_down = true;
 	assert(!sio_can_runtime_suspend(&sio));
 
 	printf("all 10 SIO runtime PM issue lifecycle scenarios passed\n");
