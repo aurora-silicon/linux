@@ -1773,21 +1773,15 @@ impl File {
             return Err(EINVAL);
         }
 
-        // REALTIME stays reserved. HIGH needs CAP_SYS_NICE or DRM master, as amdgpu and
-        // panthor require for raised queue priority; EACCES lets userspace fall back to MEDIUM.
+        // REALTIME stays reserved. HIGH needs CAP_SYS_NICE, DRM master on this device, or active
+        // KMS master on a display card (split KMS/render compositors open the render node); EACCES
+        // lets unprivileged userspace fall back to MEDIUM.
         if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
             cls_pr_debug!(Errors, "queue_create: Invalid priority\n");
             return Err(EINVAL);
         }
-        // Keep support tied to a backend and admitted profile. G13/G14 and
-        // unqualified M3 profiles retain their previous rejection.
-        let high_supported = reg_data.gpu.as_any().is::<crate::g17::Gpu>();
-        #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
-        let high_supported = high_supported || reg_data.gpu.as_any()
-            .downcast_ref::<crate::m3::m3_drm::Backend>()
-            .is_some_and(|gpu| gpu.supports_high_priority());
         if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH
-            && !high_supported
+            && !reg_data.gpu.supports_high_priority()
         {
             cls_pr_debug!(
                 Errors,
@@ -1799,10 +1793,11 @@ impl File {
             // SAFETY: capable() reads the current ioctl task's credentials.
             && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }
             && !file.is_current_master()
+            && !drm::file::current_is_kms_master()
         {
             cls_pr_debug!(
                 Errors,
-                "queue_create: HIGH priority needs CAP_SYS_NICE or DRM master\n"
+                "queue_create: HIGH priority needs CAP_SYS_NICE, DRM master, or KMS master\n"
             );
             return Err(EACCES);
         }

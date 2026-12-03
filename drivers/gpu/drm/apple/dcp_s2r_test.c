@@ -13,6 +13,7 @@ enum dcp_s2r_test_op {
 	DCP_S2R_TEST_EXT_RTKIT_CYCLED,
 	DCP_S2R_TEST_EXT_RTKIT_SLEEP,
 	DCP_S2R_TEST_WARM_RTKIT_BOOT,
+	DCP_S2R_TEST_EXT_WITHDRAW_DPTX,
 };
 
 struct dcp_s2r_test_ctx {
@@ -25,6 +26,8 @@ struct dcp_s2r_test_ctx {
 	u32 dcp_streams;
 	u32 disp_streams;
 	unsigned int nops;
+	bool withdraw_saw_hpd_done;
+	bool withdraw_saw_crtc_off;
 };
 
 static struct dcp_s2r_test_ctx *dcp_s2r_test_current(struct kunit **out_test)
@@ -126,6 +129,18 @@ static int dcp_s2r_test_warm_rtkit_boot(struct apple_dcp *dcp)
 	return 0;
 }
 
+static int dcp_s2r_test_ext_withdraw_dptx(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->withdraw_saw_hpd_done = completion_done(&dcp->typec_iomfb_hpd_ready);
+	ctx->withdraw_saw_crtc_off = READ_ONCE(dcp->typec_crtc_off);
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_EXT_WITHDRAW_DPTX);
+	return 0;
+}
+
 static struct dcp_s2r_test_ctx *dcp_s2r_test_setup(struct kunit *test,
 						   const struct apple_dcp_hw_data *hw)
 {
@@ -157,6 +172,8 @@ static struct dcp_s2r_test_ctx *dcp_s2r_test_setup(struct kunit *test,
 				   dcp_s2r_test_display_streams);
 	kunit_activate_static_stub(test, dcp_s2r_ext_rtkit_wake, dcp_s2r_test_ext_rtkit_wake);
 	kunit_activate_static_stub(test, dcp_s2r_warm_rtkit_boot, dcp_s2r_test_warm_rtkit_boot);
+	kunit_activate_static_stub(test, dcp_external_withdraw_dptx_locked,
+				   dcp_s2r_test_ext_withdraw_dptx);
 
 	return ctx;
 }
@@ -222,10 +239,84 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->disp_streams, dcp_s2r_t8103.disp_streams);
 }
 
+/*
+ * T8142 DCPExt (V27 Type-C): DPMS power-off keeps DPTX up, so deep-sleep
+ * dcp_external_stop_locked() is what drops the link. It must reinitialize
+ * typec_iomfb_hpd_ready and mark typec_crtc_off before lowering HPD so
+ * resume waits for IOMFB's fresh VideoInterface/HPD before powering on and
+ * setting the mode, and the synthetic unplug does not drop the connector.
+ */
+static void dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8142_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	complete_all(&dcp->typec_iomfb_hpd_ready);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].connected = true;
+
+	scoped_guard(mutex, &dcp->external_lock)
+		KUNIT_ASSERT_EQ(test, dcp_external_stop_locked(dcp, dcp->external_generation), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_EXT_WITHDRAW_DPTX);
+	KUNIT_EXPECT_FALSE(test, ctx->withdraw_saw_hpd_done);
+	KUNIT_EXPECT_TRUE(test, ctx->withdraw_saw_crtc_off);
+	KUNIT_EXPECT_FALSE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_TRUE(test, dcp->external_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->typec_crtc_off);
+}
+
+/*
+ * Retained external H17P pipes handle unplugs through dcp_external_hotplug()
+ * while presentation is paused; link withdrawal must not pre-set
+ * typec_crtc_off or disturb typec_iomfb_hpd_ready.
+ */
+static void dcp_s2r_t8140_retained_ext_stop_unchanged(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8140_external);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	complete_all(&dcp->typec_iomfb_hpd_ready);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].connected = true;
+
+	scoped_guard(mutex, &dcp->external_lock)
+		KUNIT_ASSERT_EQ(test, dcp_external_stop_locked(dcp, dcp->external_generation), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_EXT_WITHDRAW_DPTX);
+	KUNIT_EXPECT_TRUE(test, ctx->withdraw_saw_hpd_done);
+	KUNIT_EXPECT_FALSE(test, ctx->withdraw_saw_crtc_off);
+	KUNIT_EXPECT_TRUE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_TRUE(test, dcp->external_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->typec_crtc_off);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
+	KUNIT_CASE(dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready),
+	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
 	{}
 };
 

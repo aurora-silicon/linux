@@ -2790,15 +2790,18 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 {
 	int width_mm, height_mm, ret, i;
 	bool backlight_control = false, ext;
+	u32 bl_min, bl_max;
 
 	scoped_guard(mutex, &dcp->modes_lock) {
 		if (generation != dcp->modes_generation)
 			return -ESTALE;
 		ret = parse_display_attributes(handle, &width_mm, &height_mm,
-					       &backlight_control);
+					       &backlight_control, &bl_min, &bl_max);
 		if (!ret) {
 			dcp->width_mm = width_mm;
 			dcp->height_mm = height_mm;
+			WRITE_ONCE(dcp->ext_bl_min, bl_min);
+			WRITE_ONCE(dcp->ext_bl_max, bl_max);
 			if (!width_mm || !height_mm) {
 				width_mm = dcp->panel.width_mm;
 				height_mm = dcp->panel.height_mm;
@@ -3902,13 +3905,14 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 		return dcp_mode->mode.type & DRM_MODE_TYPE_PREFERRED;
 
 	/*
-	 * The T6050 internal DCP (M5 Max, K114s) crashes on a mode set away
-	 * from the timing iBoot left the panel at: 120 -> 60 Hz, and 60 ->
-	 * 120 Hz when macOS left it at 60 Hz.  Offer only the rate the
-	 * firmware reported at start (dcp_rtk_syslog_boot_rate()), 120 Hz
-	 * when it reported none.
+	 * The T6050 (M5 Max, K114s) and firmware-27 T6031 (M3 Max) internal
+	 * DCPs crash on a mode set away from the timing iBoot left the panel
+	 * at: 120 -> 60 Hz, and 60 -> 120 Hz when macOS left it at 60 Hz.
+	 * Offer only the rate the firmware reported at start
+	 * (dcp_rtk_syslog_boot_rate()), 120 Hz when it reported none.
 	 */
 	if (dcp->hw.only_120hz_modes &&
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    drm_mode_vrefresh(mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 

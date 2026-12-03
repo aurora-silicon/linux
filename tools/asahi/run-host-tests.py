@@ -68,6 +68,10 @@ ASAHI_TESTS = {
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
+    'xe-16k-nonposted-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
+                                   'emit-pte-page-size', 'query-min-align-4k',
+                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
@@ -170,6 +174,10 @@ ASAHI_TESTS = {
                                    'no-t6050-wake-restore'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
+    # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
+    'apple-dart-attach-undo-tests.py': [([], PASS),
+                                        (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'],
+                                         KILL)],
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
                                    'ignore-orphan-r0', 'ignore-r0', 'ignore-orphan-ctrl',
@@ -215,7 +223,10 @@ ASAHI_TESTS = {
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board'), out(), PASS),
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+                                   'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
+                                   'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
+                                   'unlocked-recovery-reset'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
@@ -401,6 +412,9 @@ ASAHI_TESTS = {
                                    'count-owed-twice', 'forfeit-spared', 'forfeit-unclassified'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
+    'g17-render-template-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip_ta_vdm_patch',
+                                   'skip_frag_eot_patch', 'skip_key_width_check'), []),
     'g17-compute-retired-tests.py': [([], PASS)]
         + mutations('--mutation', ('queue-under-lock', 'binding-under-lock', 'drain-under-lock',
                                    'drain-local-on-eagain', 'finish-stops-at-error',
@@ -415,6 +429,10 @@ ASAHI_TESTS = {
     'g17-m5-direct-compute-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-pre-recovery-drain', 'direct-debits-published',
                                    'scope-allows-reserve'), []),
+    'g17-direct-compute-render-prefix-tests.py': [([], PASS)]
+        + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
+                                   'ignore-replay-parked', 'drop-active-dec',
+                                   'drop-count-on-park'), []),
     'g17-m5-multiqueue-contention-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-claim-outer', 'raw-compute-scope',
                                    'raw-render-scope', 'unlocked-scope-drop',
@@ -625,7 +643,9 @@ ASAHI_TESTS = {
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
+    't8132-sleep-refuse-tests.py': [([], PASS)],
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],

@@ -487,6 +487,19 @@ struct apple_dcp_hw_data {
 	 * D572 turns it off first, and the stop's power-down resets it (T8103).
 	 */
 	bool s2r_disp_dart_with_dcp;
+	/*
+	 * Keep the external processor out of runtime idle power-off
+	 * (dcp_ext_idle_capable()) while hot-plug wake from idle-off is
+	 * untested; system-sleep s2r_ext stop and wake still run.
+	 */
+	bool no_ext_idle;
+	/*
+	 * Save and restore display/DCP DART TTBR/TCR across this DCP's
+	 * stop/wake (apple_dart_display_streams_saved()), gated in the
+	 * caller so other firmware paths sharing the DART compatible stay
+	 * untouched.
+	 */
+	bool s2r_dart_save_restore;
 };
 
 enum dcp_test_point {
@@ -1231,6 +1244,8 @@ struct apple_dcp {
 	int width_mm, height_mm;
 	/* an external display whose backlight DCP can drive */
 	bool ext_backlight;
+	/* The external backlight's range, 16.16 cd/m², 0 if not reported */
+	u32 ext_bl_min, ext_bl_max;
 
 	/*
 	 * Rows hidden for the whole boot, on the pipes that keep one notch
@@ -1683,6 +1698,7 @@ int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
+bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
 bool dcp_has_panel(struct apple_dcp *dcp);
 extern int fw27_panel_boot_mode;
 extern int notify_clients_form;
