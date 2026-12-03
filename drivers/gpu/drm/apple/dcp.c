@@ -13656,12 +13656,17 @@ static int dcp_platform_suspend(struct device *dev)
 	/*
 	 * A firmware parked for the sleep drives no PHY, so the PHY's power domain is left to
 	 * genpd: off before the commit, on again after its parents at the wake. Held on, it
-	 * would keep its state while the commit lowers those parents under it.
+	 * would keep its state while the commit lowers those parents under it. The crossbar of
+	 * a Type-C display's route shares that domain and wakes with its output lost, while the
+	 * mux core still holds the selection: take the output down while it has power, and
+	 * resume selects it again before the link connects, as for an s2r_ext DCP.
 	 */
 	dcp->s2r_park_due = dcp_s2r_park_selected(dcp);
 	dcp->s2r_phys_unheld = dcp->s2r_park_due;
 	if (!dcp->s2r_park_due)
 		dcp_sleep_hold_phys(dcp);
+	else
+		dcp_typec_route_park(dcp);
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
 	/* hw.s2r_park: parked in the late suspend and restarted warm, never stopped cold. */
@@ -13795,7 +13800,7 @@ static int dcp_platform_resume(struct device *dev)
 	dcp_release_after_sleep(dcp);
 	iomfb_v14_7_backlight_resume(dcp);
 	/* Its crossbar output, parked by the suspend, before the link connects again. */
-	if (dcp_is_external_h17p(dcp))
+	if (dcp_is_external_h17p(dcp) || dcp->s2r_phys_unheld)
 		dcp_typec_route_unpark(dcp);
 	dcp_enable_typec_work(dcp);
 	/* The HDMI output's PHY and crossbar may have lost their setup in sleep. */
