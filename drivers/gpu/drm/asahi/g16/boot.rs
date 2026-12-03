@@ -560,7 +560,12 @@ impl Session {
     pub(crate) fn set_generation(&self, value: u32) -> Result {
         // On G15S this word belongs to submit channel 0. The device-control
         // producer is supplied by its separate InitData pointer.
-        if self.adt.layout.initdata.tx == super::fw::initdata::TxLayout::RingHeader {
+        if self
+            .adt
+            .layout
+            .initdata
+            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
+        {
             return Ok(());
         }
         if !self.booted {
@@ -651,15 +656,14 @@ pub(crate) fn admit(
             dev_err!(dev, "native display not admitted: {:?}\n", e);
         }
     })?;
-    let adt = adt::read(dev, cfg)
+    let regions = adt::regions(dev, cfg)
         .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
-    crate::fwid::identify(
-        dev,
-        adt.text.clone(),
-        adt.data.end - adt.data.start,
-        cfg.firmware,
-    )
-    .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    // Name the loaded image before the tree's performance data can be refused.
+    let (text, data_size) = regions.image();
+    crate::fwid::identify(dev, text, data_size, cfg.firmware)
+        .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    let adt = adt::read(dev, cfg, regions)
+        .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
     dev_info!(
         dev,
         "M4: firmware identity accepted ({} layout)\n",
@@ -1017,7 +1021,7 @@ pub(crate) fn start(
             return Err(Error::from_errno(ret));
         }
     }
-    let id = regs.identity()?;
+    let id = regs.identity(cfg)?;
     dev_info!(
         d,
         "T{:x}: power acknowledged, version={:#x} counts={:#x} core-mask={:#x}\n",

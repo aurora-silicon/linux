@@ -7,7 +7,7 @@ extern crate self as kernel;
 pub mod prelude { pub type Result<T=()> = core::result::Result<T,i32>; pub const E2BIG:i32=7; }
 mod uapi {include!("public-uapi.rs");}
 mod hw {
-    pub enum GpuVariant {G, S}
+    pub enum GpuVariant {G, S, C}
     pub mod engine {pub const COMPUTE_SEED:u32=0x100;}
     pub mod client {pub const PB_HEAP_SIZE:u64=0x10000000;}
     pub(crate) use super::backend_hw::FwAbi;
@@ -541,7 +541,7 @@ fn catalog() {
     assert_eq!((a.import_globals, a.start, a.nop, a.grow_reply), (0x34, 0x0a, 0x1a, 7));
     assert_eq!((b.import_globals, b.start, b.nop, b.grow_reply), (0x35, 0x0a, 0x19, 7));
     // FirmwareData, selectors, register map.
-    let (v25, v26) = (FW_25G83.initdata, FW_26B123.initdata);
+    let (v25, v26) = (FW_25G83.initdata.unwrap(), FW_26B123.initdata.unwrap());
     let (d25, d26) = (&v25.firmware_data, &v26.firmware_data);
     assert_eq!((d25.fwctl, d25.generation, d25.phase, d25.scheduler, d25.snapshot), (0x4f88, 0x4fa0, 0x4fb0, 0x4fd4, 0x40b8));
     assert_eq!((d26.fwctl, d26.generation, d26.phase, d26.scheduler, d26.snapshot), (0x5168, 0x5180, 0x5190, 0x51b4, 0x4298));
@@ -628,6 +628,32 @@ fn catalog() {
     assert!(!wire::layout_fits(&bad_main));
 }
 
+/// T6031 is admitted by its handoff and image and refused before a start; every other row starts.
+fn t6031_is_refused() {
+    use backend_hw::{t6030, t6031, t8122, t8132};
+    let cfg = &t6031::CONFIG;
+    assert_eq!(cfg.core_slots(), 40);
+    assert!(cfg.needs_handoff_marker);
+    assert_eq!(cfg.firmware_compat, &[[27, 2, 0]]);
+    assert_eq!(cfg.handoff_property, t6030::CONFIG.handoff_property);
+    let [layout] = cfg.layouts else {
+        panic!("one T6031 layout");
+    };
+    // The same three segments as G15S, in aura's version-2 handoff.
+    assert!(layout.matches(2, &[UPPER, UPPER + 0x60000, UPPER + 0x18c000], &[1, 0x10, 0]));
+    assert!(!layout.matches(1, &[UPPER, UPPER + 0x60000], &[1, 0]));
+    assert_eq!(layout.segment_vas, t6030::CONFIG.layouts[0].segment_vas);
+    assert!(layout.initdata.is_none());
+    assert!(layout.unknown().next().unwrap().starts_with("the InitData"));
+    assert_eq!(layout.unknown().count(), 1 + layout.unmeasured.len());
+    for cfg in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
+        assert_eq!(cfg.perf_tables, 1);
+        for layout in cfg.layouts {
+            assert_eq!(layout.unknown().count(), 0);
+        }
+    }
+}
+
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
     catalog();
@@ -668,12 +694,13 @@ fn main() {
     compute_work(&out);
     queues(&out);
     for layout in backend_hw::t8132::CONFIG.layouts {
-        ring_test::check(layout.initdata.tx, 7, 7);
+        ring_test::check(layout.initdata.unwrap().tx, 7, 7);
         let pb = fw::buffer::pb_manager_image_for(layout.abi.pb_manager(), 3, 0, 0, 0, 0, 0, 1);
         assert_eq!((r32(&pb, 0x0c), r32(&pb, 0x10)), (3, 3));
     }
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
     assert!(!backend_hw::t6030::CONFIG.supports_render_scs);
+    t6031_is_refused();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();
     println!("26B123 layout catalog, InitData ({} / {} bytes), TA/FS/compute work and queue info encode; 25G83 entry points equal the 25G83 layouts", v25.len(), v26.len());
