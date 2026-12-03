@@ -62,8 +62,6 @@ app_knob!(knob_pool_test, "g18_app_pool_test", 0,
     "Pool replacement E2E: arm 1 before the first compute. Starts with the qualified 8-MiB pool, then runs original non-spill commands with 30,40,30-MiB shared pools; internal phases 2-4 replace only after verified retirement. Checks staged-owner rollback and reused addresses. Does not admit scratch shaders");
 app_knob!(knob_preempt_mode, "g18_app_preempt_mode", 1,
     "Application compute 0x1a510 object: 1 (default) = fresh zeroed 0xc000 bytes mapped only in the job VM at 0x1100000000 (driver arena); 0 = candidate160 16 KiB page at 0x7050000000. Other values refuse the submission");
-app_knob!(knob_fastpath, "g18_app_fastpath", 1,
-    "Application compute fastpath: 1 (default) = monotonic high-water-mark compute pool, same-VM cached UAT aliases and reused re-zeroed driver_preempt; 0 = exact-plan pool replacement and per-job remap. Other values refuse the submission");
 app_knob!(knob_d62a, "g18_app_d62a", 1,
     "Application compute desc+0x62a (0x1a458 0x14c08a60 texture mode instead of 0x10c08860): 1 (default) = from the command's DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE flag, as native; 0 = never; 2 = always. Other values refuse the submission");
 
@@ -79,7 +77,6 @@ pub(crate) struct ApplicationComputeKnobs {
     sma_units: u32,
     metadata_plan: bool,
     preempt_mode: u32,
-    fastpath: u32,
     fastpath_active: bool,
     d62a_mode: u32,
     preempt: u64,
@@ -99,7 +96,6 @@ impl ApplicationComputeKnobs {
             sma_units: knob_sma_units::VALUE.load(Ordering::Relaxed),
             metadata_plan: false,
             preempt_mode: knob_preempt_mode::VALUE.load(Ordering::Relaxed),
-            fastpath: knob_fastpath::VALUE.load(Ordering::Relaxed),
             fastpath_active: false,
             d62a_mode: knob_d62a::VALUE.load(Ordering::Relaxed),
             preempt: 0, preempt_bytes: 0, pool_slot: 0,
@@ -148,9 +144,6 @@ impl ApplicationComputeKnobs {
         } else if self.preempt_mode > 1 {
             Some(("g18_app_preempt_mode", self.preempt_mode,
                 "admitted 0 (0x7050000000 page) or 1 (driver arena)"))
-        } else if self.fastpath > 1 {
-            Some(("g18_app_fastpath", self.fastpath,
-                "admitted 0 (per-job remap) or 1 (monotonic pool and cached VM aliases)"))
         } else if self.d62a_mode > 2 {
             Some(("g18_app_d62a", self.d62a_mode,
                 "admitted 0 (never), 1 (from the command flag) or 2 (always)"))
@@ -173,7 +166,7 @@ impl kernel::fmt::Display for ApplicationComputeKnobs {
             (self.pool_slot as i32 as i64 as u64) | u64::from(self.sma_units) << 16,
             self.preempt_mode, self.preempt, self.preempt_bytes,
             u8::from(self.texture_state), self.d62a_mode, self.d62a, u8::from(self.metadata_plan),
-            self.fastpath)
+            u8::from(self.fastpath_active))
     }
 }
 
@@ -292,7 +285,7 @@ impl G18FirmwareMemory {
             }
             job.pool.verify_replacement_rollback(dev, &self.uat, pool_plan.ok_or(EINVAL)?)?;
         }
-        knobs.fastpath_active = knobs.fastpath != 0 && diagnostic == 0 && pool_test == 0;
+        knobs.fastpath_active = diagnostic == 0 && pool_test == 0;
         let replacement = if let Some(plan) = metadata_plan {
             let job = self.application_compute.as_ref().ok_or(EIO)?;
             if knobs.fastpath_active {
