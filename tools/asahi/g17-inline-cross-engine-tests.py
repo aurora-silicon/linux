@@ -8,7 +8,7 @@ dependency filtering in `queue/mod.rs`, and the early-publication guards in
 (`runtime/render/submit.rs`) to prove:
 1. Already-inline-published or already-scheduled cross-engine producers do not
    add `scheduled` waits to `dependencies`, so consumers stay eligible for
-   inline publication while retaining firmware completion ordering.
+   inline publication while retaining producer failure tracking.
 2. Unpublished cross-engine producers still add their `scheduled` fence to
    `dependencies` so the consumer waits for producer publication in `drm_sched`.
 3. `try_compute_early()` and `try_render_early()` gate on host dependencies
@@ -17,7 +17,7 @@ dependency filtering in `queue/mod.rs`, and the early-publication guards in
    `drm_sched`.
 4. Failed firmware producers are caught by `check_firmware_producers()` in both
    `try_compute_early()` and `try_render_early()`, failing the consumer
-   unpublished with the producer's error before any hardware publication.
+   unpublished before any hardware publication.
 """
 import argparse
 import os
@@ -61,12 +61,13 @@ def build_harness(mutation=None):
     comp_early_fn = item(runtime_src, 'pub(super) fn try_compute_early(')
     rend_early_fn = item(submit_src, 'pub(in crate::g17) fn try_render_early(')
 
-    # Extract the exact producer-wait loop from Queue::enqueue().
-    loop_sig = 'for ((scheduled, completed), published) in ordering_firmware_waits'
-    assert queue_src.count(loop_sig) == 1, loop_sig
-    loop_start = queue_src.index(loop_sig)
-    loop_end = queue_src.index('producer_waits.finish(', loop_start)
-    loop_block = queue_src[loop_start:loop_end]
+    # Extract the producer-wait loop and the decision to keep checking the log.
+    loop_sig = 'for ((scheduled, _), published) in ordering_firmware_waits'
+    loop_block = item(queue_src, loop_sig)
+    check_start = queue_src.index('let producer_check =')
+    check_end = queue_src.index(';', check_start) + 1
+    producer_check = queue_src[check_start:check_end]
+    producer_check = producer_check.replace('order.wait_through[other]', 'prefix')
 
     # Extract the exact inline_published expression from Scheduler::enqueue().
     inline_pub_sig = '            inline_published: '
@@ -116,10 +117,9 @@ def build_harness(mutation=None):
     rend_guard = rend_early_fn[rend_guard_start:rend_guard_end]
 
     # Normalize loop_block for std Vec instead of KVec(..., GFP_KERNEL)?.
-    loop_std = (
-        loop_block
-        .replace('Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)', '{ dependencies.push(fence.clone()); Ok::<(), i32>(()) }')
-        .replace('firmware.push(completed.clone(), GFP_KERNEL)?;', 'firmware.push(completed.clone());')
+    loop_std = loop_block.replace(
+        'Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)',
+        '{ dependencies.push(fence.clone()); Ok::<(), i32>(()) }',
     )
 
     return f'''
@@ -127,7 +127,6 @@ use std::cell::Cell;
 use std::sync::atomic::{{AtomicUsize, Ordering}};
 
 const ECANCELED: i32 = -125;
-const EIO: i32 = -5;
 type Result<T = ()> = std::result::Result<T, i32>;
 
 #[derive(Clone, Copy)]
@@ -175,8 +174,7 @@ impl Completion {{
 
 struct Packet {{
     inputs: Vec<Fence>,
-    firmware: Vec<Fence>,
-    producer_err: Option<i32>,
+    producers: Option<Result>,
     began: Cell<bool>,
     published: Cell<bool>,
     early_result: Cell<Option<Result>>,
@@ -187,10 +185,7 @@ impl Packet {{
     {has_deps_fn.replace('pub(crate) ', '')}
     {has_host_fn.replace('pub(crate) ', '')}
     fn check_firmware_producers(&self) -> Result {{
-        match self.producer_err {{
-            Some(err) => Err(err),
-            None => Ok(()),
-        }}
+        self.producers.unwrap_or(Ok(()))
     }}
     fn begin_publication(&self) -> bool {{
         let ok = !self.began.get();
@@ -232,23 +227,24 @@ impl Backend {{
 fn filter_producers(
     ordering_firmware_waits: &[(Fence, Fence)],
     ordering_firmware_published: &[bool],
-) -> (Vec<Fence>, Vec<Fence>) {{
+) -> (Vec<Fence>, Option<(u64, Option<u64>)>) {{
     let mut dependencies: Vec<Fence> = Vec::new();
-    let mut firmware: Vec<Fence> = Vec::new();
     let mut producer_waits = ProducerWaits::new();
     let _: Result = (|| {{
         {loop_std}
         producer_waits.finish(|fence| {{ dependencies.push(fence.clone()); Ok(()) }})?;
         Ok(())
     }})();
-    (dependencies, firmware)
+    let since = 3;
+    let prefix = Some(10);
+    {producer_check}
+    (dependencies, producer_check)
 }}
 
-fn pkt(inputs: Vec<Fence>, firmware: Vec<Fence>, producer_err: Option<i32>) -> Packet {{
+fn pkt(inputs: Vec<Fence>, producers: Option<Result>) -> Packet {{
     Packet {{
         inputs,
-        firmware,
-        producer_err,
+        producers,
         began: Cell::new(false),
         published: Cell::new(false),
         early_result: Cell::new(None),
@@ -263,22 +259,25 @@ fn main() {{
     let sched_done = Fence {{ id: 11, status: 1 }};
     let comp_pending = Fence {{ id: 20, status: 0 }};
 
-    // 1. Producer published inline: no scheduled dependency, firmware completion kept.
-    let (deps, fw) = filter_producers(&[(sched_pending, comp_pending)], &[true]);
+    // 1. Producer published inline: no scheduled dependency, failure log tracked.
+    let (deps, check) = filter_producers(&[(sched_pending, comp_pending)], &[true]);
     assert!(deps.is_empty(), "inline-published producer must not add scheduled dependency");
-    assert_eq!(fw.len(), 1);
-    assert_eq!(fw[0].id, 20);
+    assert_eq!(check, Some((3, Some(10))));
 
-    // 2. Producer already scheduled via drm_sched: no scheduled dependency, firmware kept.
-    let (deps, fw) = filter_producers(&[(sched_done, comp_pending)], &[false]);
+    // 2. Producer already scheduled via drm_sched: no scheduled dependency, log tracked.
+    let (deps, check) = filter_producers(&[(sched_done, comp_pending)], &[false]);
     assert!(deps.is_empty(), "already-scheduled producer must not add scheduled dependency");
-    assert_eq!(fw.len(), 1);
+    assert_eq!(check, Some((3, Some(10))));
 
     // 3. Producer neither inline-published nor scheduled: MUST wait on scheduled fence.
-    let (deps, fw) = filter_producers(&[(sched_pending, comp_pending)], &[false]);
+    let (deps, check) = filter_producers(&[(sched_pending, comp_pending)], &[false]);
     assert_eq!(deps.len(), 1, "unpublished producer must add scheduled dependency");
     assert_eq!(deps[0].id, 10);
-    assert_eq!(fw.len(), 1);
+    assert_eq!(check, Some((3, Some(10))));
+
+    let (deps, check) = filter_producers(&[], &[]);
+    assert!(deps.is_empty());
+    assert_eq!(check, None);
 
     // 4. Early guards allow firmware-only cross-engine dependencies, block host waits.
     let b = Backend {{
@@ -286,28 +285,28 @@ fn main() {{
         compute_backlog: AtomicUsize::new(0),
         traversal_ok: true,
     }};
-    let p_fw_c = pkt(vec![], vec![comp_pending], None);
+    let p_fw_c = pkt(vec![], Some(Ok(())));
     assert!(b.run_compute_early_guard(&p_fw_c), "compute must publish inline with firmware-only deps");
     assert!(p_fw_c.completion.failed_unpublished.get().is_none());
 
-    let p_fw_r = pkt(vec![], vec![comp_pending], None);
+    let p_fw_r = pkt(vec![], Some(Ok(())));
     assert!(b.run_render_early_guard(&p_fw_r), "render must publish inline with firmware-only deps");
     assert!(p_fw_r.completion.failed_unpublished.get().is_none());
 
-    let p_host = pkt(vec![sched_pending], vec![comp_pending], None);
+    let p_host = pkt(vec![sched_pending], Some(Ok(())));
     assert!(!b.run_compute_early_guard(&p_host), "compute with host dep must stay on drm_sched");
     assert!(!b.run_render_early_guard(&p_host), "render with host dep must stay on drm_sched");
 
     // 5. Failed firmware producer fails consumer unpublished in both compute and render.
-    let p_err_c = pkt(vec![], vec![comp_pending], Some(EIO));
+    let p_err_c = pkt(vec![], Some(Err(ECANCELED)));
     assert!(b.run_compute_early_guard(&p_err_c));
-    assert_eq!(p_err_c.completion.failed_unpublished.get(), Some(EIO), "compute must catch failed producer");
-    assert_eq!(p_err_c.early_result.get(), Some(Err(EIO)));
+    assert_eq!(p_err_c.completion.failed_unpublished.get(), Some(ECANCELED), "compute must catch failed producer");
+    assert_eq!(p_err_c.early_result.get(), Some(Err(ECANCELED)));
 
-    let p_err_r = pkt(vec![], vec![comp_pending], Some(EIO));
+    let p_err_r = pkt(vec![], Some(Err(ECANCELED)));
     assert!(b.run_render_early_guard(&p_err_r));
-    assert_eq!(p_err_r.completion.failed_unpublished.get(), Some(EIO), "render must catch failed producer");
-    assert_eq!(p_err_r.early_result.get(), Some(Err(EIO)));
+    assert_eq!(p_err_r.completion.failed_unpublished.get(), Some(ECANCELED), "render must catch failed producer");
+    assert_eq!(p_err_r.early_result.get(), Some(Err(ECANCELED)));
 
     // 6. Early failed producer (try_early returned true without hardware publication)
     //    followed by a cross-engine consumer: inline_published MUST be false so the
@@ -315,13 +314,13 @@ fn main() {{
     assert!(!p_err_c.is_published(), "early failed producer was never published to firmware");
     let prod_inline_pub = compute_inline_published(true, &p_err_c);
     assert!(!prod_inline_pub, "inline_published must be false when try_early failed unpublished");
-    let (deps, fw) = filter_producers(&[(sched_pending, comp_pending)], &[prod_inline_pub]);
+    let (deps, check) = filter_producers(&[(sched_pending, comp_pending)], &[prod_inline_pub]);
     assert_eq!(deps.len(), 1, "consumer after early-failed producer must keep scheduled wait");
     assert_eq!(deps[0].id, 10);
-    assert_eq!(fw.len(), 1);
+    assert_eq!(check, Some((3, Some(10))));
 
     // Confirm a genuinely firmware-published inline producer sets inline_published = true.
-    let p_ok = pkt(vec![], vec![], None);
+    let p_ok = pkt(vec![], None);
     p_ok.published.set(true);
     assert!(compute_inline_published(true, &p_ok));
     assert!(!compute_inline_published(false, &p_ok));

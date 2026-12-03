@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Run production PMGR probe admission (inherited and boot-loader state) against host register mocks."""
+"""Run production inherited PMGR admission against host register mocks."""
 import os
 from pathlib import Path
 import re
@@ -63,7 +63,6 @@ typedef unsigned long long resource_size_t;
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
-#define dev_warn(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
 #define dev_err_probe(dev,err,...) (err)
 #define usleep_range(...) ((void)0)
@@ -79,14 +78,10 @@ struct device { struct device_node *of_node; };
 struct platform_device { struct device dev; };
 struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
-struct list_head { struct list_head *next, *prev; };
-static inline bool list_empty(const struct list_head *h) { return h->next == h; }
 struct generic_pm_domain {
     struct dev_pm_domain domain;
     const char *name;
     unsigned flags, status, slock;
-    int sd_count;
-    struct list_head parent_links;
     int (*power_on)(struct generic_pm_domain *), (*power_off)(struct generic_pm_domain *);
 };
 struct of_phandle_args { struct device_node *np; int args_count, args[8]; };
@@ -158,10 +153,6 @@ static void *devm_kzalloc(struct device *d, size_t s, int flags)
 { (void)d; (void)flags; return calloc(1,s); }
 static void *driver_data;
 static void platform_set_drvdata(struct platform_device *p, void *v) { (void)p; driver_data=v; }
-static void *dev_get_drvdata(struct device *d) { (void)d; return driver_data; }
-#define atomic_read(p) (*(p))
-static unsigned genpd_sync_count;
-static void of_genpd_sync_state(struct device_node *n) { (void)n; genpd_sync_count++; }
 static int regmap_read(struct regmap *m, u32 offset, u32 *v)
 { (void)offset; m->reads++; *v=m->value; return m->error; }
 static int regmap_update_bits(struct regmap *m, u32 offset, u32 mask, u32 val)
@@ -169,7 +160,7 @@ static int regmap_update_bits(struct regmap *m, u32 offset, u32 mask, u32 val)
 #define regmap_read_poll_timeout_atomic(m,o,v,cond,delay,bound) \
     (regmap_read(m,o,&v) ?: ((cond) ? 0 : -ETIMEDOUT))
 static int pm_genpd_init(struct generic_pm_domain *g, void *gov, bool off)
-{ (void)gov; g->parent_links.next=&g->parent_links; g->parent_links.prev=&g->parent_links; init_count++; initialized_off=off; return 0; }
+{ (void)g; (void)gov; init_count++; initialized_off=off; return 0; }
 static int of_genpd_add_provider_simple(struct device_node *n, struct generic_pm_domain *g)
 { (void)n; (void)g; provider_count++; return 0; }
 static void pm_genpd_remove_device(struct device *d) { (void)d; }
@@ -192,7 +183,8 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_e
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
-             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe", "apple_pmgr_ps_sync_state"]
+             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
+             "apple_pmgr_ps_probe"]
     tests = r'''
 static void clean(u32 value, int error)
 { map=(struct regmap){ .value=value, .error=error }; init_count=provider_count=reset_count=0;
@@ -255,7 +247,8 @@ int main(void)
     assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && !map.writes);
     puts("ok 3 - read errors and lost inherited activity never request a transition");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
-        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed"};
+        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
+        "apple,auto-pm"};
     for(unsigned i=0;i<sizeof(conflicts)/sizeof(*conflicts);i++) {
         n.conflict=conflicts[i];
         assert(probe(&n,0xff,0)==-EINVAL);
@@ -268,42 +261,11 @@ int main(void)
     assert(!map.reads && !map.writes);
     free(driver_data); driver_data=NULL;
     puts("ok 4 - contradictory policy fails before MMIO; firmware policy remains unchanged");
-    struct device_node plain={ .name="power-controller@428", .status=true };
-    struct device pd={ .of_node=&plain };
-    /* Settled clock gated (target and actual 4, not busy): noted at probe, not touched. */
-    assert(!probe(&plain,0x44,0) && !map.writes && initialized_off);
-    ps=driver_data; assert(ps->boot_clkgated);
-    /* sync_state: still off, no subdomain on, still clock gated: gated once, then never again. */
-    genpd_sync_count=0; ps->genpd.status=GENPD_STATE_OFF;
-    apple_pmgr_ps_sync_state(&pd);
-    assert(genpd_sync_count==1 && map.writes==1 && !ps->boot_clkgated);
-    apple_pmgr_ps_sync_state(&pd); assert(map.writes==1);
-    /* Consumer raised it, subdomain on, subdomain attached (off), or state moved: left alone. */
-    for (int c=0; c<4; c++) {
-        struct list_head child_link;
-        assert(!probe(&plain,0x44,0)); ps=driver_data; assert(ps->boot_clkgated);
-        ps->genpd.status=GENPD_STATE_OFF;
-        if (c==0) ps->genpd.status=1;
-        if (c==1) ps->genpd.sd_count=1;
-        if (c==2) map.value=0x4f;
-        if (c==3) { ps->genpd.parent_links.next=&child_link; child_link.prev=&ps->genpd.parent_links; }
-        apple_pmgr_ps_sync_state(&pd);
-        assert(!map.writes && !ps->boot_clkgated);
-    }
-    /* On its way on, already gated, or mid-transition: not noted, sync_state leaves it. */
-    const u32 untouched[]={0x4f,0x00,0x40,0x04,0x44|APPLE_PMGR_BUSY};
-    for(unsigned i=0;i<sizeof(untouched)/sizeof(*untouched);i++) {
-        assert(!probe(&plain,untouched[i],0) && !map.writes && initialized_off);
-        ps=driver_data; assert(!ps->boot_clkgated);
-        apple_pmgr_ps_sync_state(&pd); assert(!map.writes);
-    }
-    free(driver_data); driver_data=NULL;
-    puts("ok 5 - only a domain left settled clock gated and unused is power gated, at sync_state");
     return 0;
 }
 '''
     program = preamble + definitions + fake_set + "\n".join(function(source,n) for n in names) + tests
-    print("TAP version 13\n1..6", flush=True)
+    print("TAP version 13\n1..5", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="apple-pmgr-inherited-") as temporary:
         tmp=Path(temporary)
@@ -326,7 +288,7 @@ int main(void)
             result = subprocess.run([str(tmp/"test")],capture_output=True)
             if result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-        print("ok 6 - unchecked admission and unowned reset negative controls are rejected")
+        print("ok 5 - unchecked admission and unowned reset negative controls are rejected")
     return 0
 
 

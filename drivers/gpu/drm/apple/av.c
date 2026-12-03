@@ -310,9 +310,13 @@ int dcp_audiosrv_stoplink(struct device *dev)
 
 int dcp_audiosrv_unprepare(struct device *dev)
 {
-	struct apple_dcp *dcp = dev_get_drvdata(dev);
-	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct apple_dcp *dcp;
+	struct audiosrv_data *asrv;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_unprepare, dev);
+	dcp = dev_get_drvdata(dev);
+	asrv = dcp->audiosrv;
 
 	down_write(&asrv->srv_rwsem);
 	ret = afk_service_call(asrv->srv, 0, asrv->cmds.unprepare, NULL, 0, 64,

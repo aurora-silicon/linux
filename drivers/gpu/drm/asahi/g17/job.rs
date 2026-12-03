@@ -132,7 +132,9 @@ pub(crate) struct Packet {
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVec<Fence>,
-    firmware: KVec<Fence>,
+    /// The other engine's producers this packet waits for in firmware, checked for failure
+    /// through that engine's failure log instead of one fence each.
+    producers: Option<Producers>,
     publication: AtomicU8,
     cancelled: AtomicBool,
     early: AtomicI32,
@@ -165,7 +167,7 @@ impl Packet {
         completion: Arc<Completion>,
         batch_renders: u16,
         inputs: KVec<Fence>,
-        firmware: KVec<Fence>,
+        producers: Option<Producers>,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
             Validated::Render { attachments, pass, .. } => {
@@ -185,7 +187,7 @@ impl Packet {
                 footprint,
                 batch_renders,
                 inputs,
-                firmware,
+                producers,
                 publication: AtomicU8::new(0),
                 cancelled: AtomicBool::new(false),
                 early: AtomicI32::new(0),
@@ -237,7 +239,7 @@ impl Packet {
         for fence in &self.inputs {
             super::dependency::replay_status(fence_status(fence))?;
         }
-        for fence in &self.firmware { check_status(fence)?; }
+        self.check_firmware_producers()?;
         self.completion.check_source_inputs()?;
         Ok(())
     }
@@ -280,15 +282,17 @@ impl Packet {
     /// publication, and again at retirement: a producer that fails after this
     /// packet was published fails it too, although the firmware ran it.
     pub(crate) fn check_firmware_producers(&self) -> Result {
-        for fence in &self.firmware {
-            check_status(fence)?;
+        match &self.producers {
+            Some(producers) if producers.log.failed(producers.since, producers.prefix) => {
+                Err(super::dependency::PRODUCER_FAILED)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Dependency-bearing packets remain on the scheduler publication path.
     pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || !self.firmware.is_empty()
+        !self.inputs.is_empty() || self.producers.is_some()
     }
 
     /// Host-waited inputs keep a packet on the scheduler publication path;
@@ -357,6 +361,15 @@ impl Packet {
     pub(crate) fn take_backlog(&self) -> bool {
         self.backlog.swap(false, Ordering::AcqRel)
     }
+}
+
+/// The other engine's producers a packet waits for in firmware: every command of that engine
+/// within `prefix` that had not finished when the packet was accepted. Any of them failing after
+/// `since` failures had been noted in `log` fails the packet, as checking each one's fence did.
+pub(crate) struct Producers {
+    pub(crate) log: Arc<super::dependency::FailureLog>,
+    pub(crate) since: u64,
+    pub(crate) prefix: Option<u64>,
 }
 
 pub(crate) fn fence_status(fence: &Fence) -> i32 {
@@ -634,6 +647,9 @@ pub(crate) struct Fences {
     /// own timestamps (covered by `completed`) or have no pending timestamp
     /// ancestors.
     pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
+    /// `(since, prefix)` of [`Producers`] when the command waits for the other engine's
+    /// producers in firmware: what that engine's failure log must keep for it.
+    pub(crate) producers: Option<(u64, Option<u64>)>,
     pub(crate) owner: Arc<Completion>,
     /// True when `Scheduler::enqueue()` already published this command inline
     /// before returning, so later cross-engine consumers can publish inline too
@@ -775,6 +791,7 @@ impl<B: Backend> Scheduler<B> {
             completed,
             publication: host_publication,
             timestamp_waits: None,
+            producers: None,
             owner: packet.completion.clone(),
             inline_published: inline && packet.is_published(),
         })
