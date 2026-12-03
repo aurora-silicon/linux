@@ -535,6 +535,8 @@ allOf:
                 - apple,t8122-ane
                 - apple,t8142-ane
                 - apple,t8132-ane
+                - apple,t6030-ane
+                - apple,t6031-ane
     then:
       properties:
         memory-region:
