@@ -143,16 +143,25 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 static unsigned long
 gp100_devfreq_snap_opp(const struct gp100_devfreq *df, unsigned long hz)
 {
+	unsigned long best = hz;
+	unsigned long best_diff = ULONG_MAX;
 	unsigned int i;
 
+	/*
+	 * Always map reported rates (TRIM jitter, live VFE throttling, or
+	 * emergency boot-NAFLL thermal fallback) to the nearest registered OPP
+	 * so devfreq transition accounting never sees an unregistered rate.
+	 */
 	for (i = 0; i < df->nr_opps; i++) {
 		unsigned long opp = df->opp_hz[i];
 		unsigned long diff = (hz > opp) ? (hz - opp) : (opp - hz);
 
-		if (diff * 100UL <= opp * 2UL)
-			return opp;
+		if (diff < best_diff) {
+			best_diff = diff;
+			best = opp;
+		}
 	}
-	return hz;
+	return best;
 }
 
 static int
