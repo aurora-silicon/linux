@@ -10,13 +10,13 @@
  * driver builds each job's register image and queues it to the firmware.
  *
  * The OUTPUT queue takes the source image, the CAPTURE queue the result.
- * The MMIO engines convert between formats at the same size: Y'CbCr <->
- * R'G'B' with the colorimetry of the Y'CbCr side, chroma resampling and
- * alpha fill. MSR23 converts and scales (up to 4x either way per axis). It
- * also reads a crop of the source (OUTPUT crop selection), writes into a
- * rectangle of the destination (CAPTURE compose selection), rotates in
- * quarter turns and mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors
- * apply to the rotated picture).
+ * Every engine converts (Y'CbCr <-> R'G'B' with the colorimetry of the
+ * Y'CbCr side, chroma resampling, alpha fill) and scales, up to 4x either
+ * way per axis, with generated polyphase filters. MSR23 also reads a crop
+ * of the source (OUTPUT crop selection), writes into a rectangle of the
+ * destination (CAPTURE compose selection), rotates in quarter turns and
+ * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
+ * rotated picture).
  */
 #include <linux/crc32.h>
 #include <linux/delay.h>
@@ -427,8 +427,9 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
 /* ---- formats ---------------------------------------------------------- */
 
 /*
- * Fill in a format the engine can take. The CAPTURE side has the OUTPUT
- * size (no scaling yet). The Y'CbCr side of a conversion carries the
+ * Fill in a format the engine can take. The CAPTURE side keeps its own size
+ * within the scale range of the OUTPUT size (the lossless layout only at
+ * the OUTPUT size). The Y'CbCr side of a conversion carries the
  * colorimetry; the R'G'B' side is full range with the same primaries and
  * transfer function, since the engine converts only the encoding.
  */
@@ -460,9 +461,8 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 		     const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
 	const struct asc_format *f = asc_find_format(pix->pixelformat);
-	/* MSR23 scales: its CAPTURE side keeps its own size. */
-	bool own = asc->variant->fw_fronted || !ref;
-	u32 w = own ? pix->width : ref->width, h = own ? pix->height : ref->height;
+	const struct asc_format *rf = ref ? asc_find_format(ref->pixelformat) : NULL;
+	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
 	if (!asc_fmt_ok(asc, f) && asc->variant->fw_fronted)
@@ -474,7 +474,16 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 		/* the builder's range: even sizes, 64 to 4096 */
 		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
 		h = clamp_t(u32, ALIGN(h, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
+	} else if (ref && (f->lossless || (rf && rf->lossless))) {
+		w = ref->width;
+		h = ref->height;
 	} else {
+		if (ref) {
+			w = clamp(w, DIV_ROUND_UP(ref->width, ASC_MAX_SCALE),
+				  ref->width * ASC_MAX_SCALE);
+			h = clamp(h, DIV_ROUND_UP(ref->height, ASC_MAX_SCALE),
+				  ref->height * ASC_MAX_SCALE);
+		}
 		w = clamp_t(u32, ALIGN(w, f->hsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
 		h = clamp_t(u32, ALIGN(h, f->vsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
 	}
@@ -2021,7 +2030,7 @@ static int asc_register_video(struct apple_scaler *asc)
 	vdev->v4l2_dev = &asc->v4l2_dev;
 	vdev->vfl_dir = VFL_DIR_M2M;
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
-	/* crop and compose: MSR23 only (the MMIO engines convert at the same size) */
+	/* crop and compose: MSR23 only (the MMIO engines read and write whole pictures) */
 	if (!asc->variant->fw_fronted) {
 		v4l2_disable_ioctl(vdev, VIDIOC_G_SELECTION);
 		v4l2_disable_ioctl(vdev, VIDIOC_S_SELECTION);
