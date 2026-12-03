@@ -8,7 +8,8 @@ whereas non-retained firmware-27 external pipes (e.g. T8112/T8103/T8132-v27
 dcpext) have no retained epoch: they must give HPD-low the firmware-27
 withdrawal timeout, still call dcp_dptx_disconnect() if HPD-low fails, restore
 typec_crtc_off on failure, and never latch dcp->external_error so later
-suspends can retry cleanly.
+suspends can retry cleanly. A Type-C pipe also rearms typec_iomfb_hpd_ready
+before HPD goes low: dcp_poweron() waits on it after the wake.
 
 --mutation names a production-code defect that the test matrix must kill.
 """
@@ -42,6 +43,11 @@ MUTATIONS = {
     "no-restore-crtc-off": (
         "\tif (set_crtc_off)\n\t\tWRITE_ONCE(dcp->typec_crtc_off, prev_crtc_off);\n",
         "\tif (0 && set_crtc_off)\n\t\tWRITE_ONCE(dcp->typec_crtc_off, prev_crtc_off);\n",
+    ),
+    # Leave the hotplug completion signaled from before the sleep.
+    "no-hpd-rearm": (
+        "\t\treinit_completion(&dcp->typec_iomfb_hpd_ready);\n\t\tprev_crtc_off =",
+        "\t\tprev_crtc_off =",
     ),
     # Bypass retained-external routing for H17P.
     "skip-retained": (
@@ -91,6 +97,7 @@ typedef uint32_t u32;
 #define scoped_guard(kind, lock) for (int _once = (assert(!*(lock)), *(lock) = 1, 1); _once; *(lock) = 0, _once = 0)
 
 struct device { int unused; };
+struct completion { bool done; };
 struct apple_epic_service { u32 port; };
 struct dptx_port {
 	struct apple_epic_service *service;
@@ -107,6 +114,7 @@ struct apple_dcp {
 	bool typec_output;
 	bool typec_cable_connected;
 	bool typec_crtc_off;
+	struct completion typec_iomfb_hpd_ready;
 	bool external_stopped;
 	int external_error;
 };
@@ -119,6 +127,7 @@ static int external_disconnect_ret;
 static int hpd_ret_for_port[2];
 static int disconnect_ret_for_port[2];
 static bool hpd_saw_crtc_off[2];
+static bool hpd_saw_ready[2];
 
 static void note(const char *s)
 {
@@ -138,9 +147,11 @@ static void reset_mocks(struct apple_dcp *dcp)
 	memset(hpd_ret_for_port, 0, sizeof(hpd_ret_for_port));
 	memset(disconnect_ret_for_port, 0, sizeof(disconnect_ret_for_port));
 	memset(hpd_saw_crtc_off, 0, sizeof(hpd_saw_crtc_off));
+	memset(hpd_saw_ready, 0, sizeof(hpd_saw_ready));
 	external_disconnect_ret = 0;
 }
 
+static void reinit_completion(struct completion *c) { c->done = false; }
 static bool dcp_is_retained_external(struct apple_dcp *dcp) { return dcp->retained_external; }
 static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->typec_output; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service != NULL; }
@@ -166,6 +177,7 @@ static int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd
 	assert(active_dcp->hpd_mutex == 0);
 	last_hpd_ms[service->port] = timeout_ms;
 	hpd_saw_crtc_off[service->port] = active_dcp->typec_crtc_off;
+	hpd_saw_ready[service->port] = active_dcp->typec_iomfb_hpd_ready.done;
 	snprintf(buf, sizeof(buf), "H%u", service->port);
 	note(buf);
 	return hpd_ret_for_port[service->port];
@@ -207,11 +219,13 @@ int main(void)
 			.retained_external = true,
 			.typec_output = true,
 			.typec_cable_connected = true,
+			.typec_iomfb_hpd_ready = { .done = true },
 			.dptxport = { { .service = &svc0, .connected = true } },
 		};
 		reset_mocks(&dcp);
 		assert(suspend_disconnect_call(&dcp) == 0);
 		assert(strcmp(trace, "E") == 0);
+		assert(dcp.typec_iomfb_hpd_ready.done);
 		assert(dcp.external_stopped);
 		assert(dcp.external_error == 0);
 
@@ -222,7 +236,10 @@ int main(void)
 		assert(dcp.external_error == -ETIMEDOUT);
 	}
 
-	/* 2. Non-retained fw 27.2 Type-C: 15 s HPD-low timeout, typec_crtc_off set first. */
+	/*
+	 * 2. Non-retained fw 27.2 Type-C: 15 s HPD-low timeout, typec_crtc_off set and
+	 * typec_iomfb_hpd_ready rearmed first.
+	 */
 	{
 		struct apple_dcp dcp = {
 			.dev = &dev,
@@ -230,6 +247,7 @@ int main(void)
 			.avep = &av_tok,
 			.typec_output = true,
 			.typec_cable_connected = true,
+			.typec_iomfb_hpd_ready = { .done = true },
 			.dptxport = { { .service = &svc0, .connected = true } },
 		};
 		reset_mocks(&dcp);
@@ -237,7 +255,9 @@ int main(void)
 		assert(strcmp(trace, "AH0D0") == 0);
 		assert(last_hpd_ms[0] == 15000U);
 		assert(hpd_saw_crtc_off[0]);
+		assert(!hpd_saw_ready[0]);
 		assert(dcp.typec_crtc_off);
+		assert(!dcp.typec_iomfb_hpd_ready.done);
 		assert(!dcp.dptxport[0].connected);
 		assert(!dcp.external_stopped);
 		assert(dcp.external_error == 0);
@@ -297,6 +317,7 @@ int main(void)
 			.split = { .active = true },
 			.typec_output = true,
 			.typec_cable_connected = true,
+			.typec_iomfb_hpd_ready = { .done = true },
 			.dptxport = {
 				{ .service = &svc0, .connected = true },
 				{ .service = &svc1, .connected = true },
@@ -306,6 +327,7 @@ int main(void)
 		assert(suspend_disconnect_call(&dcp) == 0);
 		assert(strcmp(trace, "H1D1H0D0") == 0);
 		assert(last_hpd_ms[1] == 15000U && last_hpd_ms[0] == 15000U);
+		assert(!hpd_saw_ready[1] && !hpd_saw_ready[0]);
 		assert(!dcp.dptxport[0].connected && !dcp.dptxport[1].connected);
 	}
 
@@ -324,19 +346,21 @@ int main(void)
 		assert(!dcp.external_stopped);
 	}
 
-	/* 7. Non-Type-C output withdraws link without touching typec_crtc_off. */
+	/* 7. Non-Type-C output withdraws link without touching the Type-C state. */
 	{
 		struct apple_dcp dcp = {
 			.dev = &dev,
 			.fw_compat = DCP_FIRMWARE_V_27_0,
 			.typec_output = false,
 			.typec_cable_connected = false,
+			.typec_iomfb_hpd_ready = { .done = true },
 			.dptxport = { { .service = &svc0, .connected = true } },
 		};
 		reset_mocks(&dcp);
 		assert(suspend_disconnect_call(&dcp) == 0);
 		assert(strcmp(trace, "H0D0") == 0);
 		assert(!dcp.typec_crtc_off);
+		assert(dcp.typec_iomfb_hpd_ready.done);
 		assert(!dcp.dptxport[0].connected);
 	}
 
@@ -385,7 +409,8 @@ def main():
             sys.exit(1)
 
     print("PASS dcp_s2r_ext_disconnect: retained-external preserved; fw27 15 s HPD-low, "
-          "release after HPD error, no external_error latch, crtc_off restore, split port order")
+          "release after HPD error, no external_error latch, crtc_off restore, "
+          "hotplug wait rearmed, split port order")
 
 
 if __name__ == "__main__":

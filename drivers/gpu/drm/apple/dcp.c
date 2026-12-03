@@ -10877,6 +10877,8 @@ static int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
 		av_service_disconnect(dcp);
 
 	if (dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected)) {
+		/* dcp_poweron() must wait for the hotplug after the wake, not an older one. */
+		reinit_completion(&dcp->typec_iomfb_hpd_ready);
 		prev_crtc_off = READ_ONCE(dcp->typec_crtc_off);
 		WRITE_ONCE(dcp->typec_crtc_off, true);
 		set_crtc_off = true;

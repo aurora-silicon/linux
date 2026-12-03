@@ -309,7 +309,8 @@ ASAHI_TESTS = {
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
-                                     'no-restore-crtc-off', 'skip-retained', 'skip-split'), []),
+                                     'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
+                                     'skip-split'), []),
     # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
