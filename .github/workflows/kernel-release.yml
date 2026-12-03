@@ -360,7 +360,12 @@ jobs:
           curl -fsSL --retry 3 -o "$scratch/llvm.tar.xz" \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-ARM64.tar.xz"
           printf '%s  %s\n' "$LLVM_SHA256" "$scratch/llvm.tar.xz" | sha256sum -c -
-          tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1
+          # The whole release is 11.8 GB. Unpack only what the kernel build and
+          # bindgen use (about 1 GB); tar fails if a pattern matches nothing.
+          tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1 --wildcards \
+            '*/bin/clang' '*/bin/clang++' '*/bin/clang-[0-9]*' '*/bin/ld.lld' '*/bin/lld' \
+            '*/bin/llvm-'{ar,config,link,nm,objcopy,objdump,readelf,readobj,strip} \
+            '*/lib/libclang.so*' '*/lib/clang/*'
           rm "$scratch/llvm.tar.xz"
           git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
             https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$scratch/pahole"

@@ -1533,6 +1533,7 @@ struct apr_ctx {
 	struct v4l2_pix_format_mplane dst_fmt;
 	const struct apr_fmt *raw;
 	bool decode;
+	bool raw_decode;
 	bool source_valid;
 	bool decode_444;
 	/* LAST went out for a resolution change: wait for CAPTURE to restart. */
@@ -1804,6 +1805,64 @@ static int apr_fill_decode_frame(struct apr_ctx *ctx,
 		.input = sg_dma_address(b->sgt->sgl),
 		.luma = output,
 		.chroma = output + (u64)luma_stride * d->height,
+	};
+	return 0;
+}
+
+static u32 apr_raw_bayer_plane_size(u32 stride, u32 height)
+{
+	return stride * ALIGN(height / 2, 16);
+}
+
+static int apr_fill_raw_decode_frame(struct apr_ctx *ctx,
+				     struct vb2_v4l2_buffer *src,
+				     struct vb2_v4l2_buffer *dst,
+				     struct apr_bounce *b,
+				     struct apr_raw_decode_frame *f)
+{
+	const struct v4l2_pix_format_mplane *d = &ctx->dst_fmt;
+	struct apr_dev *apr = ctx->apr;
+	struct apr_raw_info info;
+	u32 offset = src->vb2_buf.planes[0].data_offset;
+	u32 payload = vb2_get_plane_payload(&src->vb2_buf, 0);
+	u32 stride, plane_size;
+	dma_addr_t output;
+	u8 *data;
+	int ret;
+
+	ret = to_apr_buf(src)->parse_err;
+	if (ret)
+		return ret;
+	if (vb2_plane_size(&dst->vb2_buf, 0) < d->plane_fmt[0].sizeimage)
+		return -EINVAL;
+	data = vb2_plane_vaddr(&src->vb2_buf, 0);
+	if (!data || offset > payload)
+		return -EINVAL;
+	ret = apr_bounce_reserve(apr, b, payload - offset);
+	if (ret)
+		return ret;
+	memcpy(b->vaddr, data + offset, payload - offset);
+	ret = apr_parse_raw_frame(b->vaddr, payload - offset, &info);
+	if (ret)
+		return ret;
+	if (info.width != d->width || info.height != d->height)
+		return -EINVAL;
+	dma_sync_sgtable_for_device(apr->dev, b->sgt, DMA_TO_DEVICE);
+
+	stride = d->plane_fmt[0].bytesperline;
+	plane_size = apr_raw_bayer_plane_size(stride, d->height);
+	output = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+	*f = (struct apr_raw_decode_frame){
+		.width = info.width,
+		.height = info.height,
+		.stride = stride,
+		.input = sg_dma_address(b->sgt->sgl),
+		.planes = {
+			output,
+			output + (u64)plane_size,
+			output + (u64)plane_size * 2,
+			output + (u64)plane_size * 3,
+		},
 	};
 	return 0;
 }
@@ -2140,6 +2199,9 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 static bool apr_decode_differs(const struct apr_ctx *ctx,
 			       const struct apr_prores_info *info)
 {
+	if (ctx->raw_decode)
+		return info->width != ctx->dst_fmt.width ||
+		       info->height != ctx->dst_fmt.height;
 	return info->width != ctx->dst_fmt.width ||
 	       info->height != ctx->dst_fmt.height ||
 	       (info->chroma == 3) != ctx->raw->is444;
@@ -2220,6 +2282,7 @@ static void apr_device_run(void *priv)
 	struct vb2_v4l2_buffer *src, *dst;
 	struct apr_frame f;
 	struct apr_decode_frame decode;
+	struct apr_raw_decode_frame raw_decode;
 	struct apr_job *job;
 	u8 desc[APR_ENCODE_DESC_BYTES];
 	u32 desc_bytes;
@@ -2253,9 +2316,17 @@ static void apr_device_run(void *priv)
 	slot = (apr->job_first + apr->njobs) % APR_MAX_INFLIGHT;
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
 	if (ctx->decode) {
-		ret = apr_fill_decode_frame(ctx, src, dst, &apr->bounce[slot],
-					    &decode);
-		desc_bytes = APR_DECODE_DESC_BYTES;
+		if (ctx->raw_decode) {
+			ret = apr_fill_raw_decode_frame(ctx, src, dst,
+							&apr->bounce[slot],
+							&raw_decode);
+			desc_bytes = APR_RAW_DECODE_DESC_BYTES;
+		} else {
+			ret = apr_fill_decode_frame(ctx, src, dst,
+						    &apr->bounce[slot],
+						    &decode);
+			desc_bytes = APR_DECODE_DESC_BYTES;
+		}
 	} else {
 		apr_fill_frame(ctx, src, dst, &f);
 		ret = 0;
@@ -2298,10 +2369,17 @@ static void apr_device_run(void *priv)
 		apr_finish_job(apr, ctx, -EBUSY);
 		return;
 	}
-	if (ctx->decode)
-		decode.job_id = apr->next_id;
-	ret = ctx->decode ? apr_build_decode_desc(&decode, desc) :
-			    apr->variant->build_desc(&f, desc);
+	if (ctx->decode) {
+		if (ctx->raw_decode) {
+			raw_decode.job_id = apr->next_id;
+			ret = apr_build_raw_decode_desc(&raw_decode, desc);
+		} else {
+			decode.job_id = apr->next_id;
+			ret = apr_build_decode_desc(&decode, desc);
+		}
+	} else {
+		ret = apr->variant->build_desc(&f, desc);
+	}
 	if (ret) {
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
 		apr_finish_job(apr, ctx, ret);
@@ -2456,15 +2534,54 @@ static void apr_fill_coded(struct v4l2_pix_format_mplane *dst,
 	dst->plane_fmt[0].sizeimage = apr_coded_size(src->width, src->height, is444);
 }
 
+static void apr_fill_raw_bayer(struct v4l2_pix_format_mplane *pix)
+{
+	u32 width = clamp_t(u32, pix->width, APR_MIN_W, APR_MAX_W);
+	u32 height = clamp_t(u32, pix->height, APR_MIN_H, APR_MAX_H);
+	u32 min_stride, stride;
+
+	width = min_t(u32, ALIGN(width, 2), APR_MAX_W - 1);
+	height = min_t(u32, ALIGN(height, 2), APR_MAX_H - 1);
+	if ((u64)width * height > APR_MAX_PIXELS)
+		height = (APR_MAX_PIXELS / width) & ~1U;
+	min_stride = ALIGN(width, 64);
+	stride = ALIGN(pix->plane_fmt[0].bytesperline, 64);
+	if (stride < min_stride || stride > 2 * min_stride)
+		stride = min_stride;
+	pix->pixelformat = V4L2_PIX_FMT_SRGGB16P;
+	pix->width = width;
+	pix->height = height;
+	pix->field = V4L2_FIELD_NONE;
+	pix->num_planes = 1;
+	pix->flags = 0;
+	memset(pix->reserved, 0, sizeof(pix->reserved));
+	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
+	pix->plane_fmt[0].bytesperline = stride;
+	pix->plane_fmt[0].sizeimage = apr_raw_bayer_plane_size(stride, height) * 4;
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+}
+
 static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 {
 	u32 size = pix->plane_fmt[0].sizeimage;
+	u32 fourcc = pix->pixelformat == V4L2_PIX_FMT_PRORES_RAW ?
+		     V4L2_PIX_FMT_PRORES_RAW : V4L2_PIX_FMT_PRORES;
 
 	pix->width = clamp_t(u32, pix->width, APR_MIN_W, APR_MAX_W);
 	pix->height = clamp_t(u32, pix->height, APR_MIN_H, APR_MAX_H);
-	if ((u64)pix->width * pix->height > APR_MAX_PIXELS)
+	if (fourcc == V4L2_PIX_FMT_PRORES_RAW) {
+		pix->width = min_t(u32, ALIGN(pix->width, 2), APR_MAX_W - 1);
+		pix->height = min_t(u32, ALIGN(pix->height, 2), APR_MAX_H - 1);
+	}
+	if ((u64)pix->width * pix->height > APR_MAX_PIXELS) {
 		pix->height = APR_MAX_PIXELS / pix->width;
-	pix->pixelformat = V4L2_PIX_FMT_PRORES;
+		if (fourcc == V4L2_PIX_FMT_PRORES_RAW)
+			pix->height &= ~1U;
+	}
+	pix->pixelformat = fourcc;
 	pix->field = V4L2_FIELD_NONE;
 	pix->num_planes = 1;
 	pix->flags = 0;
@@ -2506,9 +2623,12 @@ static int apr_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *
 	struct apr_ctx *ctx = apr_file_to_ctx(file);
 
 	if (ctx->decode) {
-		if (f->index)
+		if (f->index == 0)
+			f->pixelformat = V4L2_PIX_FMT_PRORES;
+		else if (f->index == 1)
+			f->pixelformat = V4L2_PIX_FMT_PRORES_RAW;
+		else
 			return -EINVAL;
-		f->pixelformat = V4L2_PIX_FMT_PRORES;
 		/* Size and chroma changes are reported with SOURCE_CHANGE. */
 		f->flags = V4L2_FMT_FLAG_COMPRESSED | V4L2_FMT_FLAG_DYN_RESOLUTION;
 		return 0;
@@ -2524,6 +2644,12 @@ static int apr_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *
 	struct apr_ctx *ctx = apr_file_to_ctx(file);
 
 	if (ctx->decode) {
+		if (ctx->raw_decode) {
+			if (f->index)
+				return -EINVAL;
+			f->pixelformat = V4L2_PIX_FMT_SRGGB16P;
+			return 0;
+		}
 		if (f->index >= ARRAY_SIZE(apr_raw_fmts))
 			return -EINVAL;
 		f->pixelformat = apr_raw_fmts[f->index].fourcc;
@@ -2542,12 +2668,19 @@ static int apr_enum_framesizes(struct file *file, void *priv,
 	const struct apr_fmt *fmt = apr_find_raw(fs->pixel_format);
 
 	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_PRORES &&
+			  fs->pixel_format != V4L2_PIX_FMT_PRORES_RAW &&
+			  fs->pixel_format != V4L2_PIX_FMT_SRGGB16P &&
 			  !fmt))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
-		APR_MIN_W, APR_MAX_W, fmt && !fmt->is444 ? 2 : 1,
-		APR_MIN_H, APR_MAX_H, 1,
+		APR_MIN_W, APR_MAX_W,
+		(fs->pixel_format == V4L2_PIX_FMT_PRORES_RAW ||
+		 fs->pixel_format == V4L2_PIX_FMT_SRGGB16P ||
+		 (fmt && !fmt->is444)) ? 2 : 1,
+		APR_MIN_H, APR_MAX_H,
+		(fs->pixel_format == V4L2_PIX_FMT_PRORES_RAW ||
+		 fs->pixel_format == V4L2_PIX_FMT_SRGGB16P) ? 2 : 1,
 	};
 	return 0;
 }
@@ -2599,14 +2732,19 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (ctx->decode) {
 		unsigned long flags;
-		bool valid, is444;
+		bool valid, is444, is_raw;
 
 		spin_lock_irqsave(&ctx->apr->hw_lock, flags);
 		valid = ctx->source_valid;
 		is444 = ctx->decode_444;
+		is_raw = ctx->raw_decode;
 		f->fmt.pix_mp.width = ctx->src_fmt.width;
 		f->fmt.pix_mp.height = ctx->src_fmt.height;
 		spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+		if (is_raw) {
+			apr_fill_raw_bayer(&f->fmt.pix_mp);
+			return 0;
+		}
 		fmt = apr_find_raw(f->fmt.pix_mp.pixelformat);
 		if (!fmt || (valid && fmt->is444 != is444))
 			fmt = &apr_raw_fmts[is444 ? 3 : 1];
@@ -2627,8 +2765,19 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	apr_try_fmt_out(file, priv, f);
 	ctx->src_fmt = f->fmt.pix_mp;
-	if (ctx->decode)
+	if (ctx->decode) {
+		ctx->raw_decode = ctx->src_fmt.pixelformat ==
+				  V4L2_PIX_FMT_PRORES_RAW;
+		ctx->source_valid = false;
+		ctx->dst_fmt.width = ctx->src_fmt.width;
+		ctx->dst_fmt.height = ctx->src_fmt.height;
+		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
+		if (ctx->raw_decode)
+			apr_fill_raw_bayer(&ctx->dst_fmt);
+		else
+			apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 		return 0;
+	}
 	ctx->raw = apr_find_raw(ctx->src_fmt.pixelformat);
 	apr_fill_coded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw->is444);
 	/* Keep the profile consistent with the chroma format. */
@@ -2647,7 +2796,7 @@ static int apr_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	apr_try_fmt_cap(file, priv, f);
 	ctx->dst_fmt = f->fmt.pix_mp;
-	if (ctx->decode)
+	if (ctx->decode && !ctx->raw_decode)
 		ctx->raw = apr_find_raw(ctx->dst_fmt.pixelformat);
 	return 0;
 }
@@ -2829,9 +2978,27 @@ static int apr_buf_prepare(struct vb2_buffer *vb)
 			if (payload < 28 || offset > payload)
 				return -EINVAL;
 			/* A frame that does not parse fails its job, not QBUF. */
-			buf->parse_err = data ?
-				apr_parse_frame(data + offset, payload - offset,
-						&buf->info) : -EINVAL;
+			if (ctx->raw_decode) {
+				struct apr_raw_info raw_info;
+
+				buf->parse_err = data ?
+					apr_parse_raw_frame(data + offset,
+							    payload - offset,
+							    &raw_info) : -EINVAL;
+				if (!buf->parse_err) {
+					buf->info = (struct apr_prores_info){
+						.frame_size = raw_info.frame_size,
+						.width = raw_info.width,
+						.height = raw_info.height,
+						.pictures = 1,
+					};
+				}
+			} else {
+				buf->parse_err = data ?
+					apr_parse_frame(data + offset,
+							payload - offset,
+							&buf->info) : -EINVAL;
+			}
 		} else {
 			/* The encoder always reads the whole padded surface. */
 			vb2_set_plane_payload(vb, 0, size);
@@ -2865,7 +3032,10 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
 	ctx->dst_fmt.width = info->width;
 	ctx->dst_fmt.height = info->height;
-	apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+	if (ctx->raw_decode)
+		apr_fill_raw_bayer(&ctx->dst_fmt);
+	else
+		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 }
 
 /*
