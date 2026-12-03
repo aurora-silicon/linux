@@ -9,12 +9,10 @@
 
 &smc_hwmon {
 	fan-F0Ac {
-		apple,fan-manual-control;
 		label = "Fan 1";
 	};
 
 	fan-F1Ac {
-		apple,fan-manual-control;
 		apple,key-id = "F1Ac";
 		label = "Fan 2";
 		apple,fan-minimum = "F1Mn";
