@@ -7287,6 +7287,18 @@ int apple_dart_quiesce_commands(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_quiesce_commands);
 
+void apple_dart_host_wake_failed(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (WARN_ON_ONCE(!dart))
+		return;
+	guard(spinlock_irqsave)(&dart->lock);
+	dart->host_resumes = true;
+	WRITE_ONCE(dart->commands_gated, true);
+}
+EXPORT_SYMBOL_GPL(apple_dart_host_wake_failed);
+
 int apple_dart_resume_commands(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);

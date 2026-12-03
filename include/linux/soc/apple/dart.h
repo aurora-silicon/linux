@@ -161,6 +161,13 @@ static inline void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size
 }
 #endif
 
+/* The host port failed to wake. Gate commands without accessing the DART or sleeping. */
+#if IS_REACHABLE(CONFIG_APPLE_DART)
+void apple_dart_host_wake_failed(struct device *dev);
+#else
+static inline void apple_dart_host_wake_failed(struct device *dev) {}
+#endif
+
 /*
  * The tunneled PCIe IOMMU shares the port clock. Stop issuing commands
  * before that clock is gated, and allow them again once it is back.

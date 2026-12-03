@@ -4616,20 +4616,11 @@ static void sleep_apcie_port_stop_once(struct apple_sleep *s)
 	}
 }
 
-/*
- * A port that no host sets up again after a real sleep (one without the managed radio
- * contract) gets its clocks back as the loader set them at boot: the DART in its unit is
- * clocked by the port and its resume reads it. PERST# and the link stay as the wake left them.
- * It stops before the reset release when a clock doesn't ack: the wake's report names the port.
- */
-static int sleep_apcie_port_clock(void __iomem *port, void __iomem *phy)
+static int sleep_apcie_phy_clock(void __iomem *phy)
 {
 	u32 val;
 	int ret;
 
-	if (!port || !phy)
-		return 0;
-	writel(readl(port + APCIE_PORT_APPCLK) | APCIE_PORT_APPCLK_EN, port + APCIE_PORT_APPCLK);
 	writel(readl(phy) & ~(APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ), phy);
 	writel(readl(phy) | APCIE_PHY_CTRL_CLK0REQ, phy);
 	ret = readl_poll_timeout_atomic(phy, val, val & APCIE_PHY_CTRL_CLK0ACK, 1, APCIE_POLL_US);
@@ -4643,6 +4634,20 @@ static int sleep_apcie_port_clock(void __iomem *port, void __iomem *phy)
 	writel(readl(phy) | APCIE_PORT_PHY_EN0, phy);
 	writel(readl(phy) | APCIE_PORT_PHY_EN1, phy);
 	return 0;
+}
+
+/*
+ * A port that no host sets up again after a real sleep (one without the managed radio
+ * contract) gets its clocks back as the loader set them at boot: the DART in its unit is
+ * clocked by the port and its resume reads it. PERST# and the link stay as the wake left them.
+ * It stops before the reset release when a clock doesn't ack: the wake's report names the port.
+ */
+static int sleep_apcie_port_clock(void __iomem *port, void __iomem *phy)
+{
+	if (!port || !phy)
+		return 0;
+	writel(readl(port + APCIE_PORT_APPCLK) | APCIE_PORT_APPCLK_EN, port + APCIE_PORT_APPCLK);
+	return sleep_apcie_phy_clock(phy);
 }
 
 /* A poll here only paces the steps: the power goes next whatever it reads. */

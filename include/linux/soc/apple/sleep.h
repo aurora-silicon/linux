@@ -317,6 +317,9 @@ void apple_sleep_apcie_ports_owned(bool owned);
 /* One APCIe port's host has that port back after a real sleep, so the next commit may stop it. */
 void apple_sleep_apcie_port_up(unsigned int idx);
 
+/* Extra T8122 ports whose clocks did not return and must stay disconnected. */
+unsigned long apple_sleep_t8122_failed_ports(void);
+
 /*
  * T6050: from the radio host's noirq suspend, with its DART saved and gated: the port's link
  * shutdown. An error means nothing was written and the sleep must be refused.
@@ -603,6 +606,11 @@ static inline void apple_sleep_apcie_ports_owned(bool owned)
 
 static inline void apple_sleep_apcie_port_up(unsigned int idx)
 {
+}
+
+static inline unsigned long apple_sleep_t8122_failed_ports(void)
+{
+	return 0;
 }
 
 static inline bool apple_sleep_radio_port_ready(void)

@@ -123,6 +123,7 @@ ASAHI_TESTS = {
             'skip-hold-raise-ps',
             'lower-domain-on-s2idle-while-held',
         ), out()),
+    't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
