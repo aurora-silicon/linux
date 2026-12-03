@@ -3666,6 +3666,8 @@ bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 	mutex_lock(&ep->tx_lock);
 	spin_lock_irqsave(&ep->lock, flags);
 	waits = !READ_ONCE(ep->dcp->quiescing) && !afk_tx_admit_locked(ep) &&
+		READ_ONCE(ep->dcp->sleep_v27_closed) == DCP_V27_TX_LIVE &&
+		ep->txbfr.ready &&
 		READ_ONCE(*ep->txbfr.rptr) != READ_ONCE(*ep->txbfr.wptr);
 	if (waits)
 		ep->tx_active++;

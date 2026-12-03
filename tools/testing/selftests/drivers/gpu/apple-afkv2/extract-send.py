@@ -190,9 +190,9 @@ static void *dma_alloc_coherent(void *dev,size_t n,dma_addr_t *address,int flags
 static void dma_free_coherent(void *dev,size_t n,void *p,dma_addr_t a)
 { (void)dev;(void)n;assert((uintptr_t)p==a);free(p);frees++; }
 static int bitmap_find_free_region(unsigned long *map,unsigned int n,int order)
-{ (void)n;(void)order;assert(!*map);*map=1;return 0; }
+{ assert(!order);for(unsigned int i=0;i<n;i++) if(!(*map&(1ul<<i))) { *map|=1ul<<i;return i; } return -1; }
 static void bitmap_release_region(unsigned long *map,int i,int order)
-{ (void)i;(void)order;*map=0; }
+{ (void)order;*map&=~(1ul<<i); }
 static void complete_active_command(struct apple_dcp_afkep *ep)
 {
  struct epic_cmd_info *c=&active->cmds[0];
@@ -464,6 +464,10 @@ int main(void)
   ep.stopping=true;assert(!RING(8,8,low));ep.stopping=false;
   dcp.quiescing=true;assert(!RING(8,8,low));dcp.quiescing=false;
   dcp.crashed=true;assert(!RING(8,8,low));dcp.crashed=false;
+  dcp.sleep_v27_closed=DCP_V27_TX_REPLIES;assert(!RING(8,8,low));
+  dcp.sleep_v27_closed=DCP_V27_TX_PANEL_OPEN;assert(!RING(8,8,low));
+  dcp.sleep_v27_closed=DCP_V27_TX_LIVE;
+  ep.txbfr.ready=false;assert(!RING(8,8,low));ep.txbfr.ready=true;
   s.enabled=false;assert(!RING(8,8,low));s.enabled=true;
   ep.compact=true;assert(!RING(8,8,low));ep.compact=false;
   /* Nor one its caller still waits for, or that is answered with the slot kept. */
@@ -476,6 +480,17 @@ int main(void)
   afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&late,sizeof(late));
   assert(!s.cmd_map[0] && !RING(8,8,low) && sends==rung+33);
  }
+ /* With both levels unread, only the one queued last is the port's: an edge is never swallowed. */
+ tx_rptr=tx_wptr;
+ assert(SEND(low)==-ETIMEDOUT && RING(8,8,low) && !RING(8,8,high));
+ assert(SEND(high)==-ETIMEDOUT && s.cmd_map[0]==3 && RING(8,8,high) && !RING(8,8,low));
+ assert(SEND(low)==-ETIMEDOUT && s.cmd_map[0]==7 && RING(8,8,low) && !RING(8,8,high));
+ /* The last one is answered: the one before it, the other level, is not taken for it. */
+ struct epic_cmd answer={0};
+ afk_recv_handle_reply(&ep,4,s.cmds[2].tag,&answer,sizeof(answer));
+ assert(s.cmd_map[0]==3 && !RING(8,8,low) && !RING(8,8,high));
+ for(int i=0;i<2;i++) afk_recv_handle_reply(&ep,4,s.cmds[i].tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0]);
  puts("PASS: the repeat of an unread call rings again and takes no second slot");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }
