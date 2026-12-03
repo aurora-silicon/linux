@@ -1367,8 +1367,7 @@ static int apple_dart_publish_root(const struct apple_dart *dart,
 
 		if (adopt && next) {
 			if (apple_dart_fw_slot_owned(fw, live, i) &&
-			    apple_dart_fw_slot_mirrors(dart, fw, next, i,
-						      entries)) {
+			    apple_dart_fw_slot_mirrors(dart, fw, next, i, entries)) {
 				fw->accepted[i] = next;
 				continue;
 			}
