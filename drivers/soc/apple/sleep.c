@@ -7417,7 +7417,7 @@ static int apple_sleep_begin(suspend_state_t state)
 		apple_sleep->smc_woke_alone = false;
 		sleep_pins_save(apple_sleep);
 	}
-	/* Before apple_wdt's suspend stops it: what user space had, for .end */
+	/* Before the sleep takes WD1 over: what user space had, for .end */
 	if (apple_sleep->soc->wdt_wd1 && !apple_sleep->wd1_saved) {
 		apple_sleep->wd1_saved_ctl = readl(apple_sleep->wdt + WDT_WD1_CTL);
 		apple_sleep->wd1_saved_bite = readl(apple_sleep->wdt + WDT_WD1_BITE);
@@ -7762,8 +7762,8 @@ static int apple_sleep_prepare(void)
 	/* Every device .suspend has run: no owner registers after this. */
 	sleep_ans_late_close();
 	/*
-	 * WD1 on its own (T8103): apple_wdt's .suspend stopped it, and nothing else would reset
-	 * a hang between here and the commit, which arms it again.
+	 * WD1 has run since .begin (apple_wdt leaves it to the sleep): the rest of the entry, up
+	 * to the commit, gets the whole timeout too.
 	 */
 	if (s && s->soc->wdt_wd1 && pm_suspend_via_firmware())
 		apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
