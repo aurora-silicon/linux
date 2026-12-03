@@ -26,9 +26,9 @@ mutations={
  'board':('bcm4377_resume_recovery_supported','of_machine_is_compatible("apple,j493")','true',13),
  'rom-reset':('bcm4377_prepare_sleep_boot','ret = pci_reset_function_locked(pdev);','ret = 0;',47),
  'rom-recheck':('bcm4377_prepare_sleep_boot','if (!ret && !ready)\n\t\tret = -EIO;','',50),
- 'rom-rebind':('bcm4377_resume','bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");','',48),
- 'flush-frozen-firmware':('bcm4377_suspend','if (cancel_work_sync(&bcm4377->power_lost_work)) {','flush_work(&bcm4377->power_lost_work);\n\tif (0) {',52),
- 'fail-sleep-on-recovery-error':('bcm4377_suspend','dev_warn(dev, "recovery from the last sleep failed: %d\\n", ret);','return ret;',53),
+ 'rom-rebind':('bcm4377_resume','bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable", true);','',48),
+ 'flush-frozen-firmware':('__bcm4377_suspend','if (cancel_work_sync(&bcm4377->power_lost_work)) {','flush_work(&bcm4377->power_lost_work);\n\tif (0) {',52),
+ 'fail-sleep-on-recovery-error':('__bcm4377_suspend','dev_warn(dev, "recovery from the last sleep failed: %d\\n", ret);','return ret;',53),
  'unlocked-recovery-reset':('bcm4377_recover_power_lost','bcm4377->reset_with_pci_lock = pci_locked;','bcm4377->reset_with_pci_lock = false;',52),
  'rom-irq-guard':('bcm4377_prepare_sleep_boot','if (!ret)\n\t\tWRITE_ONCE(bcm4377->irq_blocked, false);','',46),
 }

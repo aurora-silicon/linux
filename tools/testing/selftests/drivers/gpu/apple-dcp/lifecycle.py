@@ -1610,7 +1610,7 @@ struct work_struct { int unused; };
 struct apple_dcp {
     bool external_prepared, quiescing, crashed, external_native, ext_dead;
     enum dcp_firmware_version fw_compat;
-    struct { int iomfb_method_profile; } hw;
+    struct { int iomfb_method_profile; unsigned int ready_timeout_ms; } hw;
     struct work_struct external_audio_work;
 };
 /* This readiness fixture has no AV owner or native audio initializer. */

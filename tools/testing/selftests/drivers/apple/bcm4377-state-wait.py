@@ -50,6 +50,8 @@ static unsigned ioread32(const void *addr) { assert(addr==resetting->bar2+resett
 #define test_and_set_bit(bit,p) ({ unsigned long mask=1UL<<(bit); bool old=*(p)&mask; *(p)|=mask; old; })
 #define xchg(ptr, value) ({ __typeof__(*(ptr)) old = *(ptr); *(ptr) = (value); old; })
 static void bt_dev_err(struct hci_dev *h,const char *fmt,...) { assert(h && h->data->hdev==h && fmt);errors++; }
+/* A restore from hibernation rebinds without an error. */
+static void bt_dev_info(struct hci_dev *h,const char *fmt,...) { assert(h && h->data->hdev==h && fmt); }
 static struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refs++;return p; }
 static void queue_work(void *q, struct work_struct *w)
 {

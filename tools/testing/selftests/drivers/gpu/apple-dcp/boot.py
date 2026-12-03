@@ -427,6 +427,8 @@ struct apple_dcp_hw_data {
     u8 firmware_dma_bits;
     /* Set in the T6030/T6031 profiles, not read by dcp_apply_dt_profile(). */
     bool afk_name_fallback, v27_early_stop, only_120hz_modes;
+    /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
+    unsigned int ready_timeout_ms;
     const struct dcp_s2r_layout *s2r_layout;
 };
 struct apple_dcp {
