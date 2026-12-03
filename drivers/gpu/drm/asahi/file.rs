@@ -352,18 +352,18 @@ impl SyncItem {
         first: usize,
         anchor: Option<usize>,
     ) -> Result<Option<usize>> {
-        let mergeable = |&(index, sync): &(usize, &SyncItem)| {
-            index >= first && sync.timeline && Some(index) != anchor
-        };
-        let count = syncs.iter().enumerate().filter(mergeable).count();
-        if count < 2 {
+        let outputs = |&(index, _): &(usize, &SyncItem)| index >= first && Some(index) != anchor;
+        let timeline = |(_, sync): &(usize, &SyncItem)| sync.timeline;
+        let named = syncs.iter().enumerate().filter(outputs);
+        if named.filter(timeline).count() < 2 {
             return Ok(anchor);
         }
-        let mut named = KVec::with_capacity(count, GFP_KERNEL)?;
-        for (index, sync) in syncs.iter().enumerate().filter(mergeable) {
+        let mut named = KVVec::with_capacity(syncs.len() - first, GFP_KERNEL_ACCOUNT)?;
+        for (index, sync) in syncs.iter().enumerate().filter(outputs) {
+            let point = sync.timeline.then_some(sync.timeline_value);
             named.push(
-                (sync.syncobj.as_raw() as usize, index, sync.timeline_value),
-                GFP_KERNEL,
+                (sync.syncobj.as_raw() as usize, index, point),
+                GFP_KERNEL_ACCOUNT,
             )?;
         }
         let merged = coalesce_timeline_outputs(&mut named)?;
@@ -371,7 +371,9 @@ impl SyncItem {
             return Ok(anchor);
         }
         for &(_, index, point) in named.iter() {
-            syncs[index].timeline_value = point;
+            if let Some(point) = point {
+                syncs[index].timeline_value = point;
+            }
         }
         let anchor = anchor
             .map(|anchor| anchor - merged.iter().take_while(|&&index| index < anchor).count());
@@ -390,14 +392,16 @@ impl SyncItem {
 /// submission's fence. Installing each walks the syncobj's unsignalled fence chain, which
 /// every installation lengthens, so N of them would walk it N times. They merge into the
 /// last of them, at the highest of their points: a wait for any of those points still
-/// resolves to the submission's fence.
+/// resolves to the submission's fence. A binary output of the same syncobj between two of
+/// them replaces the chain, points and all, so nothing merges across it.
 ///
-/// `named` holds each mergeable output's syncobj, index and point. Leaves each kept output's
-/// entry with its merged point and returns the merged-away outputs' indices, in order.
-fn coalesce_timeline_outputs(named: &mut [(usize, usize, u64)]) -> Result<KVec<usize>> {
+/// `named` holds each output's syncobj, index and point, `None` for a binary output. Leaves
+/// each kept output's entry with its merged point and returns the merged-away outputs'
+/// indices, in order.
+fn coalesce_timeline_outputs(named: &mut [(usize, usize, Option<u64>)]) -> Result<KVec<usize>> {
     named.sort_unstable_by_key(|&(syncobj, index, _)| (syncobj, index));
     let mut merged = KVec::new();
-    for group in named.chunk_by_mut(|a, b| a.0 == b.0) {
+    for group in named.chunk_by_mut(|a, b| a.0 == b.0 && a.2.is_some() && b.2.is_some()) {
         let Some(((_, _, point), earlier)) = group.split_last_mut() else {
             continue;
         };
@@ -414,7 +418,7 @@ fn coalesce_timeline_outputs(named: &mut [(usize, usize, u64)]) -> Result<KVec<u
 mod output_tests {
     use super::*;
 
-    fn merge(outputs: &[(usize, u64)]) -> (KVec<usize>, KVec<(usize, u64)>) {
+    fn merge_any(outputs: &[(usize, Option<u64>)]) -> (KVec<usize>, KVec<(usize, Option<u64>)>) {
         let mut named = KVec::new();
         for (index, &(syncobj, point)) in outputs.iter().enumerate() {
             named.push((syncobj, index, point), GFP_KERNEL).unwrap();
@@ -427,6 +431,20 @@ mod output_tests {
             }
         }
         kept.sort_unstable();
+        (merged, kept)
+    }
+
+    /// Timeline outputs only.
+    fn merge(outputs: &[(usize, u64)]) -> (KVec<usize>, KVec<(usize, u64)>) {
+        let mut timelines = KVec::new();
+        for &(syncobj, point) in outputs {
+            timelines.push((syncobj, Some(point)), GFP_KERNEL).unwrap();
+        }
+        let (merged, any) = merge_any(&timelines);
+        let mut kept = KVec::new();
+        for &(index, point) in any.iter() {
+            kept.push((index, point.unwrap()), GFP_KERNEL).unwrap();
+        }
         (merged, kept)
     }
 
@@ -450,6 +468,32 @@ mod output_tests {
         let (merged, kept) = merge(&[(4, 9), (4, 3), (4, 7)]);
         assert_eq!(&merged[..], &[0, 1]);
         assert_eq!(&kept[..], &[(2, 9)]);
+    }
+
+    #[test]
+    fn a_binary_output_of_the_same_syncobj_ends_a_merge() {
+        // The binary output replaces the chain: the syncobj ends at 7, not at 9.
+        let outputs = [(4, Some(9)), (4, None), (4, Some(7))];
+        let (merged, kept) = merge_any(&outputs);
+        assert!(merged.is_empty());
+        assert_eq!(&kept[..], &[(0, Some(9)), (1, None), (2, Some(7))]);
+        // Either side still merges, around repeated binary outputs too, and another syncobj's
+        // binary output ends nothing.
+        let outputs = [
+            (4, Some(9)),
+            (4, Some(8)),
+            (4, None),
+            (4, None),
+            (4, Some(3)),
+            (5, None),
+            (4, Some(5)),
+        ];
+        let (merged, kept) = merge_any(&outputs);
+        assert_eq!(&merged[..], &[0, 4]);
+        assert_eq!(
+            &kept[..],
+            &[(1, Some(9)), (2, None), (3, None), (5, None), (6, Some(5))]
+        );
     }
 
     #[test]
