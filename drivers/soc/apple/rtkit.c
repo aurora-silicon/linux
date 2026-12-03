@@ -2838,6 +2838,8 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 
 	apple_rtkit_reset_session(rtk, false);
 	ret = apple_mbox_start(rtk->mbox);
+	if (!ret)
+		ret = apple_mbox_restore(rtk->mbox);
 	if (ret) {
 		apple_rtkit_detach_rx(rtk);
 		flush_workqueue(rtk->wq);
@@ -2852,6 +2854,8 @@ int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
 
 	apple_rtkit_reset_session(rtk, true);
 	ret = apple_mbox_start(rtk->mbox);
+	if (!ret)
+		ret = apple_mbox_restore(rtk->mbox);
 	if (ret) {
 		apple_rtkit_detach_rx(rtk);
 		flush_workqueue(rtk->wq);
