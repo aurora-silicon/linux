@@ -107,6 +107,13 @@ struct audiosrv_data {
 	struct rw_semaphore srv_rwsem;
 	/* Workqueue for starting the audio service */
 	struct work_struct start_av_service_wq;
+	/*
+	 * An instance replaced while it was open, with its owner pin
+	 * (plug_lock): the start work closes it (av_audiosrv_held()).
+	 */
+	struct apple_epic_service *replaced;
+	/* The replaced instance whose Close the start work is sending (plug_lock) */
+	struct apple_epic_service *closing;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/* The 14.7 external role: let a terminated audio interface go. */
 	struct work_struct terminate_wq;
@@ -182,6 +189,29 @@ static void av_interface_teardown(struct apple_epic_service *service)
 	mutex_unlock(&asrv->plug_lock);
 }
 
+/*
+ * The firmware keeps an audio instance its client has opened, and the
+ * display's link with it, until the client closes it, also once it has
+ * announced the instance's successor (a display that drops and comes back
+ * before the host turned it off). Its successor does not retire such an
+ * instance: av_audiosrv_init() has it closed first. Nor does a later
+ * successor retire it before its Close has been sent.
+ */
+static bool av_audiosrv_held(struct apple_epic_service *service)
+{
+	struct audiosrv_data *asrv = service->ep->dcp->audiosrv;
+	bool held;
+
+	if (!asrv)
+		return false;
+	guard(mutex)(&asrv->plug_lock);
+	if (service == asrv->replaced || service == asrv->closing)
+		return true;
+	scoped_guard(rwsem_read, &asrv->srv_rwsem)
+		held = asrv->is_open && asrv->srv == service;
+	return held;
+}
+
 static void av_audiosrv_init(struct apple_epic_service *service, const char *name,
 			     const char *class, s64 unit)
 {
@@ -208,6 +238,15 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	wake_up_all(&asrv->gen_wq);
 #endif
+	if (old && old != service && asrv->is_open) {
+		if (!asrv->replaced && queue_start) {
+			/* The start work closes it before it opens @service. */
+			asrv->replaced = old;
+			old = NULL;
+		} else {
+			afk_service_retire_channel(old, old->channel);
+		}
+	}
 	if (old)
 		afk_service_put(old);
 
@@ -1132,6 +1171,7 @@ static const struct apple_epic_service_ops avep_ops[] = {
 		.name = "DCPAVAudioInterface",
 		.reusable = true,
 		.singleton = true,
+		.held = av_audiosrv_held,
 		.init = av_audiosrv_init,
 		.report = av_audiosrv_report,
 		.teardown = av_audiosrv_teardown,
@@ -1443,12 +1483,44 @@ static void av_work_service_terminate(struct work_struct *work)
 }
 #endif
 
+/* Close the instance replaced while it was open, then retire it. */
+static void av_audiosrv_close_replaced(struct audiosrv_data *asrv)
+{
+	struct apple_epic_service *old;
+	struct device *dev;
+	u32 channel;
+	int ret;
+
+	scoped_guard(mutex, &asrv->plug_lock) {
+		old = asrv->replaced;
+		asrv->replaced = NULL;
+		asrv->closing = old;
+	}
+	if (!old)
+		return;
+	dev = old->ep->dcp->dev;
+	channel = old->channel;
+	ret = afk_service_call(old, 0, asrv->cmds.close, NULL, 0, 16, NULL, 0, 16);
+	if (ret == -ENODEV)
+		dev_dbg(dev, "replaced audio service on channel %u already gone\n", channel);
+	else if (ret)
+		dev_err(dev, "error closing the replaced audio service on channel %u: %d\n",
+			channel, ret);
+	else
+		dev_info(dev, "closed the replaced audio service on channel %u\n", channel);
+	scoped_guard(mutex, &asrv->plug_lock)
+		asrv->closing = NULL;
+	afk_service_retire_channel(old, channel);
+	afk_service_put(old);
+}
+
 static void av_work_service_start(struct work_struct *work)
 {
 	struct audiosrv_data *audiosrv_data;
 	struct apple_dcp *dcp;
 
 	audiosrv_data = container_of(work, struct audiosrv_data, start_av_service_wq);
+	av_audiosrv_close_replaced(audiosrv_data);
 
 	scoped_guard(rwsem_read, &audiosrv_data->srv_rwsem) {
 		if (!audiosrv_data->srv ||
@@ -1494,6 +1566,7 @@ static void av_audiosrv_flush_owner(struct audiosrv_data *asrv)
 /* Drain the captured owner, without following a later dcp publication. */
 static bool av_audiosrv_drain_owner(struct audiosrv_data *asrv)
 {
+	struct apple_epic_service *old;
 	bool first_stop;
 
 	if (!asrv || !asrv->works_live)
@@ -1519,6 +1592,15 @@ static bool av_audiosrv_drain_owner(struct audiosrv_data *asrv)
 #endif
 	} else {
 		av_audiosrv_flush_owner(asrv);
+	}
+	/* A replaced instance whose start work never ran keeps no pin. */
+	scoped_guard(mutex, &asrv->plug_lock) {
+		old = asrv->replaced;
+		asrv->replaced = NULL;
+	}
+	if (old) {
+		afk_service_retire_channel(old, old->channel);
+		afk_service_put(old);
 	}
 	return true;
 }
