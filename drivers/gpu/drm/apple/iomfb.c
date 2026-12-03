@@ -515,20 +515,16 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		schedule_work(&dcp->iomfb.work);
 }
 
-static void iomfb_queue_work(struct work_struct *work)
+/* Start the first pending transaction if nothing holds the queue; true if one started. */
+static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = container_of(work, struct apple_dcp, iomfb.work);
 	struct iomfb_transaction *transaction;
 
-	mutex_lock(&dcp->iomfb.lock);
-	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
-		iomfb_discard_pending(dcp);
-		goto unlock;
-	}
+	lockdep_assert_held(&dcp->iomfb.lock);
 	if (dcp->iomfb.active || !iomfb_channels_idle(dcp) ||
 	    dcp->present_state_h17p.pending || READ_ONCE(dcp->iomfb.callback_count) ||
 	    list_empty(&dcp->iomfb.pending))
-		goto unlock;
+		return false;
 
 	transaction = list_first_entry(&dcp->iomfb.pending,
 				       struct iomfb_transaction, link);
@@ -541,7 +537,18 @@ static void iomfb_queue_work(struct work_struct *work)
 	transaction->start(dcp, transaction);
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
-unlock:
+	return true;
+}
+
+static void iomfb_queue_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, iomfb.work);
+
+	mutex_lock(&dcp->iomfb.lock);
+	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped)
+		iomfb_discard_pending(dcp);
+	else
+		iomfb_start_next_locked(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
@@ -872,7 +879,13 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 				  struct iomfb_transaction *transaction);
 
-int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+/*
+ * With @direct the caller may sleep and holds no lock the start can wait on:
+ * a transaction that finds the queue empty and idle starts in the caller,
+ * without the round trip through the queue's worker.
+ */
+static int iomfb_queue_admit(struct apple_dcp *dcp, struct iomfb_transaction *transaction,
+			     bool direct)
 {
 	int ret = 0;
 
@@ -890,14 +903,21 @@ int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
 	} else if (dcp->iomfb.queued >= 32) {
 		ret = -EBUSY;
 	} else {
+		direct = direct && list_empty(&dcp->iomfb.pending);
 		if (transaction->brightness_only)
 			dcp->iomfb.backlight_queued = true;
 		dcp->iomfb.queued++;
 		list_add_tail(&transaction->link, &dcp->iomfb.pending);
-		schedule_work(&dcp->iomfb.work);
+		if (!direct || !iomfb_start_next_locked(dcp))
+			schedule_work(&dcp->iomfb.work);
 	}
 	mutex_unlock(&dcp->iomfb.lock);
 	return ret;
+}
+
+int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	return iomfb_queue_admit(dcp, transaction, false);
 }
 
 /* Firmware 27 sleep RPCs have no callback chain after a timed-out wait. The queue
@@ -5040,6 +5060,25 @@ void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp)
 		dcp_swap_watchdog_arm(dcp);
 }
 
+/*
+ * A nonblocking commit's own worker may sleep and holds no DRM lock. A start
+ * can wait for mailbox space, which would hold back every later CRTC's flush,
+ * so only a commit that flushes one active CRTC starts its present directly.
+ */
+static bool iomfb_commit_starts_direct(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new;
+	struct drm_crtc *crtc;
+	unsigned int active = 0;
+	int i;
+
+	if (current_work() != &state->commit_work)
+		return false;
+	for_each_new_crtc_in_state(state, crtc, new, i)
+		active += new->active;
+	return active == 1;
+}
+
 static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
 {
@@ -5060,7 +5099,8 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	atomic->state = drm_atomic_commit_get(state);
 	atomic->crtc = crtc;
 	atomic->dcp = dcp;
-	ret = iomfb_queue(dcp, &atomic->transaction);
+	ret = iomfb_queue_admit(dcp, &atomic->transaction,
+				iomfb_commit_starts_direct(state));
 	if (!ret)
 		return;
 	iomfb_atomic_release(&atomic->transaction);
