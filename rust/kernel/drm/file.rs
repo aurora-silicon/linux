@@ -91,6 +91,12 @@ impl<T: DriverFile> File<T> {
         unsafe { bindings::drm_is_current_master(self.as_raw()) }
     }
 
+    /// Whether the calling task holds DRM master on an active KMS display device.
+    pub fn current_is_kms_master(&self) -> bool {
+        // SAFETY: `drm_current_is_kms_master()` inspects `current->files` under its own lock.
+        unsafe { bindings::drm_current_is_kms_master() }
+    }
+
     /// Tag recent feeder work for temporary capacity hints during syncobj waits.
     /// User scheduling attributes and CPU affinity remain unchanged.
     pub fn set_syncobj_wait_hint(&self, util_min: u32, duration_ms: u32) {
