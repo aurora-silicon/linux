@@ -1874,6 +1874,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	enum drm_plane_type plane_type;
 	bool interchange;
 	bool supports_interchange;
+	bool element_geometry = dcp_surface_element_geometry(dcp_data);
 
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
@@ -1944,7 +1945,9 @@ static int apple_probe_per_dcp(struct device *dev,
 							supports_xrgb2101010,
 							xrgb_is_alpha,
 							plane_type, interchange,
-							supports_premultiplied, dcp_is_ext26(dcp_data));
+							supports_premultiplied,
+							dcp_is_ext26(dcp_data),
+							element_geometry);
 		}
 		if (IS_ERR(planes[zpos]))
 			return PTR_ERR(planes[zpos]);
@@ -1965,7 +1968,8 @@ static int apple_probe_per_dcp(struct device *dev,
 						     DCP_IOMFB_METHODS_H17G,
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
-					     dcp_is_ext26(dcp_data));
+					     dcp_is_ext26(dcp_data),
+					     element_geometry);
 		if (IS_ERR(ind_plane))
 			return PTR_ERR(ind_plane);
 		ret = drm_plane_create_zpos_immutable_property(ind_plane, zpos++);
