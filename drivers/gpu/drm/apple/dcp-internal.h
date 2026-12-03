@@ -138,6 +138,8 @@ struct iomfb_transaction {
 	bool completed;
 	/* A paced rate's frame time (dcp_paced_rates()); 0 sends at once. */
 	u32 pace_ns;
+	/* Completed and displayed on every engine it was sent to */
+	bool shown;
 };
 struct apple_dcp_typec_port;
 
@@ -809,6 +811,8 @@ struct apple_dcp {
 	atomic64_t cursor_seq;
 	u64 cursor_seq_done;
 	bool cursor_resync;
+	/* Cursor presents sent again since one was displayed (iomfb.lock). */
+	u8 cursor_retries;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
 	struct iomfb_m4 *v26_6;
 	/* An adopted session has no confirmed firmware DMA stop boundary. */

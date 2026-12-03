@@ -82,7 +82,8 @@ static bool queue_work(struct workqueue_struct *wq,struct work_struct *w){w->sch
 #define current NULL
 static unsigned long jiffies;
 struct apple_dcp;
-struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,backlight_failed;u32 pace_ns;};
+struct apple_crtc {struct drm_crtc base;};
+struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,shown,backlight_failed;u32 pace_ns;};
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
  void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
@@ -92,6 +93,7 @@ struct apple_dcp {
  unsigned ext26_epochs;u64 ext26_retained_bytes;struct list_head ext26_retained;
  int fw_compat;bool boot_surface_pending;struct work_struct vblank_wq,bl_update_wq;
  bool cursor_has_surf,cursor_off,cursor_resync;u64 cursor_seq_done;
+ u8 cursor_retries;struct apple_crtc *crtc;
 };
 static unsigned cursor_resyncs;
 static void apple_cursor_resync_later(struct drm_crtc *c){cursor_resyncs++;}
@@ -142,7 +144,7 @@ names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_cursor_record_h17p', 'iomfb_cursor_skipped_h17p']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
-b = s.index('\n}', s.index('iomfb_atomic_release(')) + 2
+b = s.index('\n}', s.index('static void iomfb_atomic_release(')) + 2
 code += '\n' + s[a:b] + '\n' + function('iomfb_queue_atomic')
 code += r'''
 static void setup(struct apple_dcp *d){
@@ -205,20 +207,29 @@ int main(void){
  assert(!cursor_resyncs);
  /* A cursor change its present carried is done; one no present carried is owed. */
  struct apple_dcp y={0};setup(&y);y.cursor_has_surf=true;
+ struct apple_crtc yc={0};y.crtc=&yc;
  iomfb_queue_atomic(&y,&c,&s,1,false);iomfb_queue_work(&y.iomfb.work);
  assert(y.cursor_seq_done==1&&!y.cursor_off&&!y.cursor_resync);
+ y.iomfb.active->completed=y.iomfb.active->shown=true;
  y.iomfb.scanout=y.iomfb.next_scanout;y.iomfb.next_scanout=NULL;
  y.present_state_h17p.pending=false;iomfb_queue_advance(&y);
- assert(!y.iomfb.active&&s.refs==1);
+ assert(!iomfb_ext26_retain_epoch(&y));
+ assert(!y.iomfb.active&&s.refs==1&&!y.cursor_resync&&!cursor_resyncs);
+ /* Completed but not shown on every engine: sent again by a commit of its own. */
+ iomfb_queue_atomic(&y,&c,&s,2,false);iomfb_queue_work(&y.iomfb.work);
+ y.iomfb.active->completed=true;
+ y.iomfb.scanout=y.iomfb.next_scanout;y.iomfb.next_scanout=NULL;
+ y.present_state_h17p.pending=false;iomfb_queue_advance(&y);
+ assert(!iomfb_ext26_retain_epoch(&y));
+ assert(y.cursor_resync&&cursor_resyncs==1&&y.cursor_retries==1);
  y.iomfb.presentation_paused=true;
- iomfb_queue_atomic(&y,&c,&s,2,false);
- assert(y.cursor_seq_done==2&&y.cursor_resync);
+ iomfb_queue_atomic(&y,&c,&s,3,false);
+ assert(y.cursor_seq_done==3&&y.cursor_resync);
  /* An older order cannot undo a newer one. */
  iomfb_queue_atomic(&y,&c,&s,1,true);
- assert(y.cursor_seq_done==2&&!y.cursor_off);
+ assert(y.cursor_seq_done==3&&!y.cursor_off);
  assert(!y.iomfb.active&&!y.iomfb.queued);
  list_for_each_entry_safe(f,n,&y.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
- if(y.iomfb.scanout&&list_empty(&y.iomfb.scanout->link))iomfb_scanout_release_h17p(y.iomfb.scanout);
  assert(fb.refs==1&&s.refs==1);
 }
 '''
@@ -234,4 +245,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS production queue/start/prepare/advance/release: 30 epochs, budget refusal, inherited refs, native/classic allocation failure, exposed failed present, cursor order')
+print('PASS production queue/start/prepare/advance/release: 30 epochs, budget refusal, inherited refs, native/classic allocation failure, exposed failed present, cursor order and retry')

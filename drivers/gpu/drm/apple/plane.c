@@ -37,7 +37,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-array.h>
-#include <linux/dma-fence-chain.h>
+#include <linux/dma-fence-unwrap.h>
 #include <linux/dma-resv.h>
 #include <linux/iosys-map.h>
 #include <linux/math.h>
@@ -698,7 +698,8 @@ static struct dcp_rect drm_to_dcp_rect_fp(const struct drm_rect *fp_rect)
  * screen. DCP takes no surface with less than APPLE_CURSOR_MIN pixels on
  * screen. A paired-engine mode gives each engine @split pixels
  * (dcp_peer_split_swap_v27()), [0, @split) and [@split, 2 * @split); an odd
- * last column is on neither, and is left out. Where the image has less than
+ * last column is on neither, and is left out. One engine (@split 0) takes
+ * all of [0, @size). Where the image has less than
  * the minimum on an engine, take in pixels around it: a cursor across
  * @split grows to the minimum on both sides, any other grows within its own
  * side, leaving the other engine nothing. Those pixels are the transparent
@@ -742,16 +743,18 @@ static bool apple_cursor_axis(int d1, int d2, int size, int split,
  * that is at least 32x32 on each engine and wholly on screen. *@fits: the
  * image alone gives that, so DCP can scan out the fb itself; otherwise the
  * rect takes in the transparent border of a shadow copy. @direct: give
- * @src in the fb, not in the shadow. The split is taken on every output:
- * on one engine it changes only which way the padding grows, and leaves out
- * an odd last column. False: nothing to show, on an output under 32x32 too.
+ * @src in the fb, not in the shadow. Only a mode the engine pair scans out
+ * (@paired) is split in half; one engine takes the whole width, an odd last
+ * column too. False: nothing to show, on an output under 32x32 too.
  */
 static bool apple_cursor_rects(const struct drm_plane_state *base,
-			       const struct drm_display_mode *mode, bool direct,
-			       bool *fits, struct dcp_rect *src, struct dcp_rect *dst)
+			       const struct drm_display_mode *mode, bool paired,
+			       bool direct, bool *fits, struct dcp_rect *src,
+			       struct dcp_rect *dst)
 {
 	const struct drm_rect *d = &base->dst;
-	int split = mode->hdisplay / 2 >= APPLE_CURSOR_MIN ? mode->hdisplay / 2 : 0;
+	int split = paired && mode->hdisplay / 2 >= APPLE_CURSOR_MIN ?
+		    mode->hdisplay / 2 : 0;
 	/* Where the image's first pixel is: the fb's source origin, or past the border. */
 	int ox = direct ? base->src_x >> 16 : APPLE_CURSOR_PAD;
 	int oy = direct ? base->src_y >> 16 : APPLE_CURSOR_PAD;
@@ -772,6 +775,15 @@ static bool apple_cursor_rects(const struct drm_plane_state *base,
 	};
 	*dst = (struct dcp_rect){ .x = dx, .y = dy, .w = w, .h = h };
 	return true;
+}
+
+/* Whether the engine pair scans out @mode on @crtc (dcp_peer_needs_pair_v27()). */
+static bool apple_cursor_paired(struct drm_crtc *crtc,
+				const struct drm_display_mode *mode)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+	return dcp_peer_needs_pair_v27(dcp, mode->clock);
 }
 
 static u32 drm_format_to_dcp(u32 drm, enum drm_color_range range)
@@ -906,10 +918,14 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 	new_state->dst_rect = new_state->has_scaled_dst ?
 			      new_state->scaled_dst :
 			      drm_to_dcp_rect(&base->dst);
-	if (to_apple_plane(plane)->cursor && base->visible)
-		apple_cursor_rects(base, &drm_atomic_get_new_crtc_state(commit, base->crtc)->mode,
+	if (to_apple_plane(plane)->cursor && base->visible) {
+		const struct drm_display_mode *mode =
+			&drm_atomic_get_new_crtc_state(commit, base->crtc)->mode;
+
+		apple_cursor_rects(base, mode, apple_cursor_paired(base->crtc, mode),
 				   new_state->direct, NULL, &new_state->src_rect,
 				   &new_state->dst_rect);
+	}
 
 	new_state->surf = (struct dcp_surface){
 		.is_premultiplied = is_premultiplied,
@@ -1045,34 +1061,68 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 }
 
 /*
- * A cursor shadow: its own buffer, freed with the framebuffer once no plane
- * state, copy job or retained scanout refers to it. The plane's copy job
- * (apple_cursor_copy_work()) fills it in, holding a reference to it, to the
- * cursor framebuffer and to the fence it waits for. @ready is 0 until then,
- * then 1, or -1 if it could not; DCP is given only a ready shadow, and a
- * ready shadow is never written. @ready and @missed are under the queue's
- * lock.
+ * The copy job's reference to a client's framebuffer. The last put of an
+ * imported one detaches it from its DMA-BUF under the buffer's reservation
+ * lock, with no bound, and the job ends where an unbind may wait for it
+ * (apple_cursor_quiesce()): so it goes to the cursor workqueue instead
+ * (apple_cursor_ref_put_later()), which holds the device until it is done.
+ * Module exit drains it (destroy_workqueue()). Allocated with the
+ * reference, in the ioctl.
  */
+struct apple_cursor_ref {
+	struct work_struct work;
+	struct drm_framebuffer *fb;
+};
+
 /*
- * The unmap of an imported cursor image, done on the cursor workqueue: it
- * takes the buffer's reservation lock, with no bound, so neither the copy
- * job nor an unbind that waits for the job does it. Module exit drains it
- * (destroy_workqueue()). Allocated with the mapping, in the ioctl.
+ * The kernel mapping of an imported cursor image and its unmap, done on the
+ * cursor workqueue with the final put of the framebuffer's GEM object (@obj)
+ * and of the device (@dev): the unmap and the release of the import both
+ * take the buffer's reservation lock, with no bound, so no framebuffer put
+ * does them. Module exit drains it (destroy_workqueue()).
  */
 struct apple_cursor_unmap {
 	struct work_struct work;
 	struct dma_buf *dmabuf;
 	struct iosys_map map;
+	struct drm_gem_object *obj;
+	struct drm_device *dev;
 };
 
+/*
+ * A client framebuffer of an imported image small enough for the cursor
+ * plane, mapped before it is registered (apple_cursor_src_fb_create()):
+ * the exporter's map takes the buffer's reservation lock with no bound,
+ * and there no modeset lock is held, so no commit, publish work or unbind
+ * waits for it. An image the exporter has CPU access hooks for, or cannot
+ * map, takes the plain GEM framebuffer, which the cursor plane refuses.
+ */
+struct apple_cursor_src_fb {
+	struct drm_framebuffer base;
+	struct apple_cursor_unmap *unmap;
+};
+
+#define to_apple_cursor_src_fb(x) container_of(x, struct apple_cursor_src_fb, base)
+
+/*
+ * A cursor shadow: its own buffer, freed with the framebuffer once no plane
+ * state, copy job or present scanout refers to it. The plane's copy job
+ * (apple_cursor_copy_work()) fills it in from @map, holding a reference to
+ * it, to the cursor framebuffer (@src), which keeps @map, and to the fences
+ * it waits for: the image's producer (@fence) and the fences
+ * drm_gem_plane_helper_prepare_fb() took for the commit (@prepared), each
+ * checked for an error even once signalled. @ready is 0 until then, then 1,
+ * or -1 if it could not; DCP is given only a ready shadow, and a ready
+ * shadow is never written. @ready and @missed are under the queue's lock.
+ */
 struct apple_cursor_fb {
 	struct drm_framebuffer base;
 	struct completion done;
-	struct drm_framebuffer *src;
+	struct apple_cursor_ref *src;
 	struct drm_rect rect;
 	struct iosys_map map;
-	struct apple_cursor_unmap *unmap;
 	struct dma_fence *fence;
+	struct dma_fence *prepared;
 	enum dma_resv_usage usage;
 	int ready;
 	/* A commit of this shadow gave up waiting for it. */
@@ -1089,15 +1139,12 @@ struct apple_cursor_fb {
  * that DCP still has to get (apple_cursor_resync_later()). @closed: no new
  * job, as the device goes away (apple_cursor_quiesce()).
  *
- * @held_fb, @held_fence: the last in-fence the plane got, and its image. A
- * commit of that image with no in-fence of its own (a move, or a state the
- * kernel duplicated for a modeset) depends on it still
- * (apple_cursor_prepare_fb()).
+ * @resync_crtc: the CRTC that @resync commits.
  */
 struct apple_cursor_queue {
 	/*
-	 * Protects @next, @late, @resync, @closed, @held_fb, @held_fence, and
-	 * each shadow's @ready and @missed.
+	 * Protects @next, @late, @resync, @resync_crtc, @closed, and each
+	 * shadow's @ready and @missed.
 	 */
 	spinlock_t lock;
 	struct drm_plane *plane;
@@ -1105,8 +1152,7 @@ struct apple_cursor_queue {
 	struct work_struct publish;
 	struct apple_cursor_fb *next;
 	struct apple_cursor_fb *late;
-	struct drm_framebuffer *held_fb;
-	struct dma_fence *held_fence;
+	struct drm_crtc *resync_crtc;
 	bool resync;
 	bool closed;
 };
@@ -1116,11 +1162,48 @@ struct apple_cursor_queue {
 /* How long a commit waits for its copy; past it, the copy shows it later. */
 #define APPLE_CURSOR_PUBLISH_MS		100
 
+static void apple_cursor_ref_work(struct work_struct *work)
+{
+	struct apple_cursor_ref *ref = container_of(work, struct apple_cursor_ref, work);
+	struct drm_device *dev = ref->fb->dev;
+
+	drm_framebuffer_put(ref->fb);
+	kfree(ref);
+	drm_dev_put(dev);
+}
+
+static struct apple_cursor_ref *apple_cursor_ref_get(struct drm_framebuffer *fb)
+{
+	struct apple_cursor_ref *ref = kzalloc_obj(*ref);
+
+	if (!ref)
+		return NULL;
+	INIT_WORK(&ref->work, apple_cursor_ref_work);
+	drm_framebuffer_get(fb);
+	ref->fb = fb;
+	return ref;
+}
+
+/* On the cursor workqueue, with the device held: an unbind may wait here. */
+static void apple_cursor_ref_put_later(struct apple_cursor_ref *ref)
+{
+	if (!ref)
+		return;
+	drm_dev_get(ref->fb->dev);
+	queue_work(apple_cursor_wq(), &ref->work);
+}
+
+/* A shadow that failed before its job ran still holds what the job would drop. */
 static void apple_cursor_fb_destroy(struct drm_framebuffer *fb)
 {
+	struct apple_cursor_fb *cfb = to_apple_cursor_fb(fb);
+
+	dma_fence_put(cfb->fence);
+	dma_fence_put(cfb->prepared);
+	apple_cursor_ref_put_later(cfb->src);
 	drm_gem_object_put(fb->obj[0]);
 	drm_framebuffer_cleanup(fb);
-	kfree(to_apple_cursor_fb(fb));
+	kfree(cfb);
 }
 
 static const struct drm_framebuffer_funcs apple_cursor_fb_funcs = {
@@ -1150,27 +1233,86 @@ static void apple_plane_drop_shadow(struct apple_plane_state *state)
 }
 
 /*
- * Whether signalled @fence failed: a chain link and an array signal with no
- * error of their own when a fence in them failed, so look at those too.
+ * Whether signalled @fence failed: a chain and an array signal with no
+ * error of their own when a fence in them failed, so look at each fence
+ * they hold too.
  */
 static bool apple_cursor_fence_failed(struct dma_fence *fence)
 {
-	struct dma_fence_array *array;
-	unsigned int i;
+	struct dma_fence_unwrap iter;
+	struct dma_fence *f;
+	bool failed = false;
 
-	fence = dma_fence_chain_contained(fence);
 	if (dma_fence_get_status(fence) < 0)
 		return true;
-	array = to_dma_fence_array(fence);
-	for (i = 0; array && i < array->num_fences; i++)
-		if (dma_fence_get_status(dma_fence_chain_contained(array->fences[i])) < 0)
-			return true;
-	return false;
+	/* The walk drops its reference to the fence it holds only at its end. */
+	dma_fence_unwrap_for_each(f, &iter, fence)
+		if (dma_fence_get_status(f) < 0)
+			failed = true;
+	return failed;
 }
 
 /*
- * Wait for @fences until @deadline. False if one still runs then or, with
- * @check, signalled an error: such a fence never drew the image.
+ * @fence as the fences it is made of now, each held in an array of its own:
+ * a chain drops a link once it signals (dma_fence_chain_walk()), and with
+ * it the error of one that failed, where an array keeps every fence it got.
+ * A fence that holds no others, or one that cannot be copied, is taken as
+ * it is.
+ */
+static struct dma_fence *apple_cursor_fence_snapshot(struct dma_fence *fence)
+{
+	struct dma_fence_array *array;
+	struct dma_fence_unwrap iter;
+	unsigned int count = 0, i = 0;
+	struct dma_fence **fences;
+	struct dma_fence *f;
+
+	if (!fence || !dma_fence_is_container(fence))
+		return dma_fence_get(fence);
+	/* Each walk runs to its end, which drops its reference. */
+	dma_fence_unwrap_for_each(f, &iter, fence)
+		count++;
+	fences = count ? kmalloc_objs(*fences, count) : NULL;
+	if (!fences)
+		return dma_fence_get(fence);
+	/* A chain only loses links: the second walk finds no more. */
+	dma_fence_unwrap_for_each(f, &iter, fence)
+		if (i < count)
+			fences[i++] = dma_fence_get(f);
+	array = i ? dma_fence_array_create(i, fences, dma_fence_context_alloc(1), 1) : NULL;
+	if (array)
+		return &array->base;
+	while (i)
+		dma_fence_put(fences[--i]);
+	kfree(fences);
+	return dma_fence_get(fence);
+}
+
+/*
+ * Whether @resv holds a write that still runs, not counting the kernel's
+ * own fences (DMA_RESV_USAGE_KERNEL), such as a move of the buffer.
+ */
+static bool apple_cursor_resv_writer(struct dma_resv *resv)
+{
+	struct dma_resv_iter cursor;
+	struct dma_fence *fence;
+	bool writer = false;
+
+	dma_resv_iter_begin(&cursor, resv, DMA_RESV_USAGE_WRITE);
+	dma_resv_for_each_fence_unlocked(&cursor, fence) {
+		if (dma_resv_iter_is_restarted(&cursor))
+			writer = false;
+		if (dma_resv_iter_usage(&cursor) == DMA_RESV_USAGE_WRITE)
+			writer = true;
+	}
+	dma_resv_iter_end(&cursor);
+	return writer;
+}
+
+/*
+ * Wait for @fences until @deadline, skipping a NULL one. False if one still
+ * runs then or, with @check, signalled an error: such a fence never drew
+ * the image.
  */
 static bool apple_cursor_fences_done(struct dma_fence **fences, unsigned int count,
 				     unsigned long deadline, bool check)
@@ -1180,6 +1322,8 @@ static bool apple_cursor_fences_done(struct dma_fence **fences, unsigned int cou
 	int status;
 
 	for (i = 0; i < count; i++) {
+		if (!fences[i])
+			continue;
 		left = (long)(deadline - jiffies);
 		if (!dma_fence_is_signaled(fences[i]) && left > 0)
 			dma_fence_wait_timeout(fences[i], false, left);
@@ -1216,22 +1360,23 @@ static bool apple_cursor_resv_done(struct dma_resv *resv, enum dma_resv_usage us
  * for it, takes at most that long and the copy. The job does not call
  * dma_buf_begin_cpu_access(): its wait for the buffer's writers has no
  * bound, and a writer added after the wait here would hold the job. An
- * imported cursor comes only from an exporter with no CPU access hooks
- * (apple_cursor_atomic_check()), for which that call only waits for the
+ * imported cursor is mapped only from an exporter with no CPU access hooks
+ * (apple_cursor_src_fb_create()), for which that call only waits for the
  * buffer's writers: the wait for DMA_RESV_USAGE_WRITE here does the same
  * within the bound. A CPU read needs no wait for other readers.
  */
 static int apple_cursor_copy(struct apple_cursor_fb *cfb)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(APPLE_CURSOR_FENCE_TIMEOUT_MS);
-	struct drm_framebuffer *fb = cfb->src;
+	struct drm_framebuffer *fb = cfb->src->fb;
 	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
 	const struct drm_rect *src = &cfb->rect;
 	u8 *dst = to_drm_gem_dma_obj(cfb->base.obj[0])->vaddr;
 	u32 cpp = fb->format->cpp[0];
 	int y;
 
-	if ((cfb->fence && !apple_cursor_fences_done(&cfb->fence, 1, deadline, true)) ||
+	if (!apple_cursor_fences_done(&cfb->fence, 1, deadline, true) ||
+	    !apple_cursor_fences_done(&cfb->prepared, 1, deadline, true) ||
 	    !apple_cursor_resv_done(obj->resv, cfb->usage, deadline, true) ||
 	    (drm_gem_is_imported(obj) &&
 	     !apple_cursor_resv_done(obj->resv, DMA_RESV_USAGE_WRITE, deadline, false)))
@@ -1251,34 +1396,153 @@ static void apple_cursor_unmap_work(struct work_struct *work)
 {
 	struct apple_cursor_unmap *u = container_of(work, struct apple_cursor_unmap, work);
 
+	struct drm_device *dev = u->dev;
+
 	dma_buf_vunmap_unlocked(u->dmabuf, &u->map);
 	dma_buf_put(u->dmabuf);
+	drm_gem_object_put(u->obj);
 	kfree(u);
+	drm_dev_put(dev);
+}
+
+/*
+ * drm_gem_fb_destroy() without its put of the GEM object: the cleanup drops
+ * the handle reference drm_framebuffer_init() took on @fb->obj[0] while the
+ * framebuffer's own reference still holds it, then the work takes that
+ * reference.
+ */
+static void apple_cursor_src_fb_destroy(struct drm_framebuffer *fb)
+{
+	struct apple_cursor_src_fb *sfb = to_apple_cursor_src_fb(fb);
+	struct apple_cursor_unmap *u = sfb->unmap;
+
+	drm_framebuffer_cleanup(fb);
+	u->obj = fb->obj[0];
+	u->dev = fb->dev;
+	drm_dev_get(u->dev);
+	kfree(sfb);
+	queue_work(apple_cursor_wq(), &u->work);
+}
+
+static const struct drm_framebuffer_funcs apple_cursor_src_fb_funcs = {
+	.destroy	= apple_cursor_src_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+};
+
+static const struct drm_framebuffer_funcs apple_cursor_src_fb_funcs_dirty = {
+	.destroy	= apple_cursor_src_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+	.dirty		= drm_atomic_helper_dirtyfb,
+};
+
+/*
+ * For drm_mode_config_funcs.fb_create, with a cursor plane: an imported
+ * single-plane image of at most APPLE_CURSOR_MAX square, whose exporter
+ * lets the kernel map it, gets a framebuffer that keeps a kernel mapping of
+ * it (struct apple_cursor_src_fb). The mapping is made from the object the
+ * handle names before the framebuffer that holds that object is
+ * registered, as drm_gem_fb_init_with_funcs() would, so no lookup finds it
+ * unmapped. NULL for any other image, which takes the plain GEM
+ * framebuffer, as does one these checks refuse, for its own checks.
+ */
+struct drm_framebuffer *
+apple_cursor_src_fb_create(struct drm_device *dev, struct drm_file *file,
+			   const struct drm_format_info *info,
+			   const struct drm_mode_fb_cmd2 *mode_cmd, bool dirty)
+{
+	struct apple_cursor_src_fb *sfb = NULL;
+	struct apple_cursor_unmap *u = NULL;
+	struct drm_gem_object *obj;
+	struct dma_buf *dmabuf;
+	u64 min_size;
+	int ret = 0;
+
+	if (info->num_planes != 1 || mode_cmd->width > APPLE_CURSOR_MAX ||
+	    mode_cmd->height > APPLE_CURSOR_MAX || !mode_cmd->height ||
+	    !drm_any_plane_has_format(dev, mode_cmd->pixel_format,
+				      mode_cmd->modifier[0]))
+		return NULL;
+	obj = drm_gem_object_lookup(file, mode_cmd->handles[0]);
+	if (!obj)
+		return NULL;
+	min_size = (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
+		   drm_format_info_min_pitch(info, 0, mode_cmd->width) +
+		   mode_cmd->offsets[0];
+	if (!drm_gem_is_imported(obj) || obj->size < min_size)
+		goto put_obj;
+	dmabuf = obj->import_attach->dmabuf;
+	/* The copy does not call them (apple_cursor_copy()). */
+	if (dmabuf->ops->begin_cpu_access || dmabuf->ops->end_cpu_access)
+		goto put_obj;
+
+	sfb = kzalloc_obj(*sfb);
+	u = kzalloc_obj(*u);
+	if (!sfb || !u) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	if (dma_buf_vmap_unlocked(dmabuf, &u->map))
+		goto free;
+	INIT_WORK(&u->work, apple_cursor_unmap_work);
+	get_dma_buf(dmabuf);
+	u->dmabuf = dmabuf;
+	sfb->unmap = u;
+
+	drm_helper_mode_fill_fb_struct(dev, &sfb->base, info, mode_cmd);
+	sfb->base.obj[0] = obj;
+	ret = drm_framebuffer_init(dev, &sfb->base,
+				   dirty ? &apple_cursor_src_fb_funcs_dirty :
+					   &apple_cursor_src_fb_funcs);
+	if (!ret)
+		return &sfb->base;
+	dma_buf_vunmap_unlocked(dmabuf, &u->map);
+	dma_buf_put(dmabuf);
+free:
+	kfree(u);
+	kfree(sfb);
+put_obj:
+	drm_gem_object_put(obj);
+	return ret ? ERR_PTR(ret) : NULL;
+}
+
+/*
+ * The kernel mapping of @fb's image, for the copy: a local buffer's own, or
+ * the one an imported image got with its framebuffer. False if it has none.
+ */
+static bool apple_cursor_src_map(struct drm_framebuffer *fb, struct iosys_map *map)
+{
+	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
+
+	iosys_map_clear(map);
+	if (!obj)
+		return false;
+	if (!drm_gem_is_imported(obj))
+		iosys_map_set_vaddr(map, to_drm_gem_dma_obj(obj)->vaddr);
+	else if (fb->funcs == &apple_cursor_src_fb_funcs ||
+		 fb->funcs == &apple_cursor_src_fb_funcs_dirty)
+		*map = to_apple_cursor_src_fb(fb)->unmap->map;
+	return !iosys_map_is_null(map);
 }
 
 /*
  * Drop what the copy of @cfb holds, and give its result: to the commit
  * waiting for it, or, if that commit gave up on it, to the publish work.
- * Nothing here waits: an imported image is unmapped later
- * (apple_cursor_unmap_work()).
+ * Nothing here waits: the cursor framebuffer, and with it the mapping of an
+ * imported image, is put later (apple_cursor_ref_work()).
  */
 static void apple_cursor_copy_finish(struct apple_cursor_queue *q,
 				     struct apple_cursor_fb *cfb, int ready)
 {
-	struct drm_framebuffer *fb = cfb->src;
 	struct apple_cursor_fb *put = cfb;
 	bool publish = false;
 
-	if (cfb->unmap) {
-		cfb->unmap->map = cfb->map;
-		iosys_map_clear(&cfb->map);
-		queue_work(apple_cursor_wq(), &cfb->unmap->work);
-		cfb->unmap = NULL;
-	}
+	iosys_map_clear(&cfb->map);
 	dma_fence_put(cfb->fence);
 	cfb->fence = NULL;
+	dma_fence_put(cfb->prepared);
+	cfb->prepared = NULL;
+	apple_cursor_ref_put_later(cfb->src);
 	cfb->src = NULL;
-	drm_framebuffer_put(fb);
 
 	spin_lock(&q->lock);
 	cfb->ready = ready;
@@ -1321,29 +1585,34 @@ static void apple_cursor_copy_work(struct work_struct *work)
 /*
  * A copy done after its commit gave up on it: show it with a commit of the
  * plane as it is, if the plane still asks for that shadow and it is not on
- * screen yet. The commit makes no new copy (apple_cursor_needs_copy()).
- * For @resync, commit the plane as it is in any case: that commit carries
- * the cursor to DCP again.
+ * screen yet. For @resync, commit the cursor plane, the CRTC and its
+ * primary plane as they are, while DCP still lacks a cursor change and the
+ * CRTC is on, shown or hidden: that present carries the cursor, or the null
+ * slot of a hidden one, to DCP again. Neither commit makes a new copy
+ * (apple_cursor_needs_copy()), so neither maps an image while the device
+ * is held.
  */
 static void apple_cursor_publish_work(struct work_struct *work)
 {
 	struct apple_cursor_queue *q = container_of(work, struct apple_cursor_queue, publish);
 	struct drm_plane *plane = q->plane;
 	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
 	struct drm_atomic_commit *state;
 	struct apple_plane_state *as;
 	struct apple_cursor_fb *cfb;
 	struct drm_plane_state *ps;
+	struct drm_crtc *crtc;
 	bool publish, resync;
 	int idx, ret;
 
 	spin_lock(&q->lock);
 	cfb = q->late;
 	q->late = NULL;
-	resync = q->resync;
+	crtc = q->resync ? q->resync_crtc : NULL;
 	q->resync = false;
 	spin_unlock(&q->lock);
-	if (!cfb && !resync)
+	if (!cfb && !crtc)
 		return;
 	if (!drm_dev_enter(plane->dev, &idx))
 		goto put;
@@ -1354,18 +1623,32 @@ static void apple_cursor_publish_work(struct work_struct *work)
 	state->acquire_ctx = &ctx;
 retry:
 	ret = drm_modeset_lock(&plane->mutex, &ctx);
+	if (!ret && crtc)
+		ret = drm_modeset_lock(&crtc->mutex, &ctx);
 	if (ret)
 		goto out;
 	as = to_apple_plane_state(plane->state);
-	publish = cfb && as->shadow == &cfb->base && !as->shadow_live && !as->direct;
-	if ((!publish && !resync) || !plane->state->crtc || !plane->state->visible)
+	publish = cfb && as->shadow == &cfb->base && !as->shadow_live && !as->direct &&
+		  plane->state->crtc && plane->state->visible;
+	resync = crtc && crtc->state->active &&
+		 dcp_cursor_resync(to_apple_crtc(crtc)->dcp);
+	if (!publish && !resync)
 		goto out;
+	if (resync) {
+		crtc_state = drm_atomic_get_crtc_state(state, crtc);
+		ps = IS_ERR(crtc_state) || !crtc->primary ? ERR_CAST(crtc_state) :
+			drm_atomic_get_plane_state(state, crtc->primary);
+		if (IS_ERR(ps)) {
+			ret = PTR_ERR(ps);
+			goto out;
+		}
+	}
 	ps = drm_atomic_get_plane_state(state, plane);
 	if (IS_ERR(ps)) {
 		ret = PTR_ERR(ps);
 		goto out;
 	}
-	to_apple_plane_state(ps)->publish = publish;
+	to_apple_plane_state(ps)->publish = true;
 	ret = drm_atomic_commit(state);
 out:
 	if (ret == -EDEADLK) {
@@ -1404,7 +1687,10 @@ void apple_cursor_resync_later(struct drm_crtc *crtc)
 			continue;
 		spin_lock(&q->lock);
 		queue = !q->closed;
-		q->resync |= queue;
+		if (queue) {
+			q->resync = true;
+			q->resync_crtc = crtc;
+		}
 		spin_unlock(&q->lock);
 		if (queue)
 			queue_work(apple_cursor_wq(), &q->publish);
@@ -1418,8 +1704,6 @@ void apple_cursor_resync_later(struct drm_crtc *crtc)
 void apple_cursor_quiesce(struct drm_device *dev)
 {
 	struct apple_cursor_fb *next, *late;
-	struct drm_framebuffer *held_fb;
-	struct dma_fence *held_fence;
 	struct apple_cursor_queue *q;
 	struct drm_plane *plane;
 
@@ -1441,16 +1725,9 @@ void apple_cursor_quiesce(struct drm_device *dev)
 		spin_lock(&q->lock);
 		late = q->late;
 		q->late = NULL;
-		held_fb = q->held_fb;
-		held_fence = q->held_fence;
-		q->held_fb = NULL;
-		q->held_fence = NULL;
 		spin_unlock(&q->lock);
 		if (late)
 			drm_framebuffer_put(&late->base);
-		if (held_fb)
-			drm_framebuffer_put(held_fb);
-		dma_fence_put(held_fence);
 	}
 }
 
@@ -1482,6 +1759,15 @@ static struct drm_framebuffer *apple_cursor_shadow_fb(struct drm_plane *plane,
 				       drm_get_format_info(drm, format, cmd.modifier[0]),
 				       &cmd);
 	cfb->base.obj[0] = &obj->base;
+	/*
+	 * DRM has no way to set up a framebuffer without an id: only
+	 * drm_framebuffer_init() sets the release that drm_framebuffer_put()
+	 * calls and the list drm_framebuffer_cleanup() leaves, and it
+	 * registers the id. Until the unregister below, a privileged client
+	 * that names that id can take a handle to the shadow's buffer (GETFB2),
+	 * as with the camera indicator (dcp_indicator_attach_plane()); it
+	 * could already write the cursor image the shadow copies.
+	 */
 	ret = drm_framebuffer_init(drm, &cfb->base, &apple_cursor_fb_funcs);
 	if (ret) {
 		kfree(cfb);
@@ -1502,7 +1788,10 @@ err_put:
  * in-fence, or a write to the buffer that is still running), or when the
  * commit damages it. As in DRM, a commit without FB_DAMAGE_CLIPS damages all
  * of it; only clips that miss the cursor let a move of the same buffer keep
- * the shadow it has. The kernel's commit of a late copy keeps it too.
+ * the shadow it has. A kernel commit of the plane as it is (@publish) never
+ * copies: it may run while the device is held, and a copy maps the image,
+ * which may wait for its exporter. A shadow it lacks, or one that failed,
+ * hides the cursor until the next commit of the client.
  */
 static bool apple_cursor_needs_copy(struct drm_plane_state *old,
 				    struct drm_plane_state *state,
@@ -1511,78 +1800,62 @@ static bool apple_cursor_needs_copy(struct drm_plane_state *old,
 	struct apple_plane_state *as = to_apple_plane_state(state);
 	struct drm_rect damage;
 
+	if (as->publish)
+		return false;
 	if (!as->shadow || as->shadow_src != state->fb ||
 	    !drm_rect_equals(&as->shadow_rect, src) ||
 	    READ_ONCE(to_apple_cursor_fb(as->shadow)->ready) < 0)
 		return true;
-	if (as->publish)
-		return false;
 	return state->fence || !old || drm_atomic_helper_damage_merged(old, state, &damage);
 }
 
 /*
- * Everything a copy can fail on, in the ioctl: the shadow and the mapping
- * of the cursor image. The copy itself waits for @fence and for the
- * buffer's fences of @usage, as drm_gem_plane_helper_prepare_fb() took
- * them, in the plane's job; the commit tail takes the shadow only once it
- * is ready (apple_cursor_commit_tail()).
+ * Everything a copy can fail on, in the ioctl: the shadow, and the mapping
+ * of the cursor image, which apple_cursor_atomic_check() made sure of and
+ * the framebuffer keeps. Nothing here waits for the exporter. The copy
+ * itself waits for @fence and for the fences of the commit, as
+ * drm_gem_plane_helper_prepare_fb() took them (@prepared), in the
+ * plane's job: its own references, as a reservation drops a fence once it
+ * signalled, and with it the error of one that failed. The commit tail
+ * takes the shadow only once it is ready (apple_cursor_commit_tail()).
  */
 static int apple_cursor_prepare_copy(struct drm_plane *plane,
 				     struct drm_plane_state *old,
 				     struct drm_plane_state *state,
 				     struct dma_fence *fence,
+				     struct dma_fence *prepared,
 				     enum dma_resv_usage usage)
 {
 	struct apple_plane_state *as = to_apple_plane_state(state);
 	struct drm_framebuffer *fb = state->fb;
 	struct apple_cursor_fb *cfb;
 	struct drm_framebuffer *shadow;
-	struct drm_gem_object *obj;
 	struct drm_rect src;
-	int ret;
 
 	drm_rect_init(&src, state->src_x >> 16, state->src_y >> 16,
 		      state->src_w >> 16, state->src_h >> 16);
 	if (!apple_cursor_needs_copy(old, state, &src))
 		return 0;
 
-	obj = drm_gem_fb_get_obj(fb, 0);
-	if (!obj)
-		return -EINVAL;
 	shadow = apple_cursor_shadow_fb(plane, fb->format->format,
 					drm_rect_width(&src), drm_rect_height(&src));
 	if (IS_ERR(shadow))
 		return PTR_ERR(shadow);
 	cfb = to_apple_cursor_fb(shadow);
-	if (drm_gem_is_imported(obj)) {
-		cfb->unmap = kzalloc_obj(*cfb->unmap);
-		if (!cfb->unmap) {
-			drm_framebuffer_put(shadow);
-			return -ENOMEM;
-		}
-		ret = dma_buf_vmap_unlocked(obj->import_attach->dmabuf, &cfb->map);
-		if (ret) {
-			kfree(cfb->unmap);
-			cfb->unmap = NULL;
-			drm_framebuffer_put(shadow);
-			return ret;
-		}
-		INIT_WORK(&cfb->unmap->work, apple_cursor_unmap_work);
-		get_dma_buf(obj->import_attach->dmabuf);
-		cfb->unmap->dmabuf = obj->import_attach->dmabuf;
-	} else {
-		iosys_map_set_vaddr(&cfb->map, to_drm_gem_dma_obj(obj)->vaddr);
-		if (iosys_map_is_null(&cfb->map)) {
-			drm_framebuffer_put(shadow);
-			return -EINVAL;
-		}
+	if (!apple_cursor_src_map(fb, &cfb->map)) {
+		drm_framebuffer_put(shadow);
+		return -EINVAL;
+	}
+	/* The job's own references: it may outlive this commit. */
+	cfb->src = apple_cursor_ref_get(fb);
+	if (!cfb->src) {
+		drm_framebuffer_put(shadow);
+		return -ENOMEM;
 	}
 
-	/* The job's own references: it may outlive this commit. */
-	drm_framebuffer_get(fb);
-	cfb->src = fb;
 	cfb->rect = src;
 	cfb->fence = dma_fence_get(fence);
+	cfb->prepared = dma_fence_get(prepared);
 	cfb->usage = usage;
 	drm_framebuffer_get(shadow);
 	/* Queued once the commit swapped its state (apple_cursor_queue_job()). */
@@ -1709,94 +1982,81 @@ void apple_cursor_commit_tail(struct drm_plane *plane,
 					apple_plane_scanout_fb(new_state)));
 }
 
-/*
- * Keep @fb's in-fence @explicit as the one its image depends on, or, with
- * none, take the one it still depends on: a producer that failed or has not
- * signalled yet still keeps a move of the same image off screen.
- */
-static void apple_cursor_hold_producer(struct apple_cursor_queue *q,
-				       struct drm_framebuffer *fb,
-				       struct dma_fence **explicit)
+/* Make @fence the producer of @fb's image in @as, or drop the one it has. */
+static void apple_cursor_set_producer(struct apple_plane_state *as,
+				      struct dma_fence *fence,
+				      struct drm_framebuffer *fb)
 {
-	struct drm_framebuffer *put_fb = NULL;
-	struct dma_fence *put_fence = NULL;
-
-	if (*explicit)
-		drm_framebuffer_get(fb);
-	spin_lock(&q->lock);
-	if (*explicit && !q->closed) {
-		put_fb = q->held_fb;
-		put_fence = q->held_fence;
-		q->held_fb = fb;
-		q->held_fence = dma_fence_get(*explicit);
-	} else if (*explicit) {
-		put_fb = fb;
-	} else if (q->held_fb == fb) {
-		*explicit = dma_fence_get(q->held_fence);
-	}
-	spin_unlock(&q->lock);
-	if (put_fb)
-		drm_framebuffer_put(put_fb);
-	dma_fence_put(put_fence);
+	dma_fence_put(as->producer);
+	if (as->producer_fb)
+		drm_framebuffer_put(as->producer_fb);
+	as->producer = dma_fence_get(fence);
+	as->producer_fb = fence ? fb : NULL;
+	if (as->producer_fb)
+		drm_framebuffer_get(as->producer_fb);
 }
 
+/*
+ * The image's producer is this commit's in-fence or, with none, the writer
+ * of the buffer the commit waits for. With neither, as no writer of the
+ * buffer still runs as the commit is prepared, it is the one the
+ * same image came with (@producer of @producer_fb, kept in the plane state
+ * as it is duplicated): a producer that failed or has not signalled yet
+ * keeps a move or replay of the same image, or a state the kernel
+ * duplicated for a modeset or a resume, off screen too. A new writer the
+ * commit waits for replaces it; a fence of the kernel's own, such as a
+ * move of the buffer, does not, and the commit and the copy wait for it as
+ * well. Only a commit that swapped its state in makes its in-fence the
+ * plane's. Each fence is kept as the fences it is made of at prepare
+ * (apple_cursor_fence_snapshot()), so that none that fails later is lost.
+ *
+ * DCP reads a direct image as any plane's fb, and a shadow as its own: the
+ * scanouts of the presents hold both until the firmware is past them
+ * (iomfb_scanout_prepare_h17p()), so the plane takes no retirement entry.
+ */
 static int apple_cursor_prepare_fb(struct drm_plane *plane,
 				   struct drm_plane_state *state)
 {
 	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state->state, plane);
 	struct apple_plane_state *as = to_apple_plane_state(state);
 	/* The in-fence itself: the helper chains it, and a chain hides its error. */
-	struct dma_fence *explicit = dma_fence_get(state->fence);
+	struct dma_fence *explicit = apple_cursor_fence_snapshot(state->fence);
 	/* An in-fence overrules implicit fencing (drm_gem_plane_helper_prepare_fb()). */
 	enum dma_resv_usage usage = explicit ? DMA_RESV_USAGE_KERNEL :
 					       DMA_RESV_USAGE_WRITE;
-	struct dcp_fb_reference *entry = NULL;
+	struct drm_gem_object *obj = state->fb ? drm_gem_fb_get_obj(state->fb, 0) : NULL;
+	struct dma_fence *prepared = NULL;
+	bool writer;
 	int ret;
 
+	/* Before the helper: a writer it takes but this misses is still waited for. */
+	writer = !explicit && obj && apple_cursor_resv_writer(obj->resv);
 	ret = drm_gem_plane_helper_prepare_fb(plane, state);
 	if (ret)
 		goto out;
-	if (state->fb && to_apple_plane(plane)->cursor_q)
-		apple_cursor_hold_producer(to_apple_plane(plane)->cursor_q,
-					   state->fb, &explicit);
-
-	/*
-	 * DCP reads a direct cursor's fb as any plane's: keep it until its
-	 * successor is on screen. A shadow takes no entry: each present's
-	 * scanout holds the ones it shows until the firmware is past them
-	 * (iomfb_scanout_prepare_h17p()), and one never shown goes with its
-	 * plane state and its copy job.
-	 */
-	if (old && old->crtc && old->fb && to_apple_plane_state(old)->direct &&
-	    (!as->direct || old->fb != state->fb)) {
-		entry = kzalloc_obj(*entry);
-		if (!entry) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
+	prepared = apple_cursor_fence_snapshot(state->fence);
+	/* With no in-fence, the writer the helper took (@prepared) produced it. */
+	if (explicit || writer || as->producer_fb != state->fb)
+		apple_cursor_set_producer(as, explicit ?: prepared, state->fb);
+	else
+		explicit = dma_fence_get(as->producer);
 
 	if (as->direct || !state->fb || !state->visible)
 		apple_plane_drop_shadow(as);
 	else
-		ret = apple_cursor_prepare_copy(plane, old, state,
-						explicit ?: state->fence, usage);
-	if (ret) {
-		kfree(entry);
+		ret = apple_cursor_prepare_copy(plane, old, state, explicit, prepared,
+						usage);
+	if (ret)
 		goto out;
-	}
 	/* The commit tail checks them (apple_cursor_direct_ready()). */
 	if (as->direct && state->fb && state->visible) {
-		as->wait_fence = dma_fence_get(state->fence);
+		as->wait_fence = prepared;
 		as->in_fence = explicit;
+		prepared = NULL;
 		explicit = NULL;
 	}
-	if (entry) {
-		drm_framebuffer_get(old->fb);
-		entry->fb = old->fb;
-		as->retirement = entry;
-	}
 out:
+	dma_fence_put(prepared);
 	dma_fence_put(explicit);
 	return ret;
 }
@@ -1828,13 +2088,16 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 	struct apple_plane_state *as = to_apple_plane_state(state);
 	struct drm_crtc_state *crtc_state;
 	struct platform_device *pdev;
-	struct drm_gem_object *obj;
 	struct apple_dcp *target;
 	struct dcp_rect src, dst;
+	struct iosys_map map;
 	bool fits;
 	int ret;
 
 	as->direct = false;
+	/* The helper would keep it: drm_gem_plane_helper_prepare_fb(). */
+	if (!state->fb && state->fence)
+		return -EINVAL;
 	if (!state->crtc)
 		return 0;
 
@@ -1871,22 +2134,21 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 
 	/*
-	 * The copy reads an imported image without the exporter's CPU access
-	 * hooks, which may wait without a bound (apple_cursor_copy()). Refuse
-	 * an exporter that has them, wherever the cursor is, so that a cursor
-	 * never fails the check for its position.
+	 * The copy reads the image through a kernel mapping: a local buffer's
+	 * own, or the one an imported image got as its framebuffer was made
+	 * (apple_cursor_src_fb_create()), not in a commit, as the exporter's
+	 * map may wait without a bound. Refuse an image without one, wherever
+	 * the cursor is, so that a cursor never fails a commit for its
+	 * position.
 	 */
-	obj = drm_gem_fb_get_obj(state->fb, 0);
-	if (!obj)
-		return -EINVAL;
-	if (drm_gem_is_imported(obj) &&
-	    (obj->import_attach->dmabuf->ops->begin_cpu_access ||
-	     obj->import_attach->dmabuf->ops->end_cpu_access))
+	if (!apple_cursor_src_map(state->fb, &map))
 		return -EINVAL;
 
 	/* Nothing on screen that DCP can take: on no engine, or too small an output. */
 	if (state->visible &&
-	    !apple_cursor_rects(state, &crtc_state->mode, false, &fits, &src, &dst))
+	    !apple_cursor_rects(state, &crtc_state->mode,
+				apple_cursor_paired(state->crtc, &crtc_state->mode),
+				false, &fits, &src, &dst))
 		state->visible = false;
 	else if (state->visible && fits)
 		as->direct = apple_cursor_fb_direct(state);
@@ -1931,6 +2193,7 @@ static void apple_plane_reset(struct drm_plane *plane)
 		apple_plane_cleanup_fb(plane, &state->base);
 		apple_cursor_release_commit(state);
 		apple_plane_drop_shadow(state);
+		apple_cursor_set_producer(state, NULL, NULL);
 		__drm_atomic_helper_plane_destroy_state(&state->base);
 	}
 
@@ -1969,6 +2232,8 @@ apple_plane_duplicate_state(struct drm_plane *plane)
 		drm_framebuffer_get(apple_plane_state->shadow);
 	if (apple_plane_state->shadow_src)
 		drm_framebuffer_get(apple_plane_state->shadow_src);
+	apple_cursor_set_producer(apple_plane_state, old_apple_plane_state->producer,
+				  old_apple_plane_state->producer_fb);
 
 	return &apple_plane_state->base;
 }
@@ -1979,6 +2244,7 @@ static void apple_plane_destroy_state(struct drm_plane *plane,
 	apple_plane_cleanup_fb(plane, state);
 	apple_cursor_release_commit(to_apple_plane_state(state));
 	apple_plane_drop_shadow(to_apple_plane_state(state));
+	apple_cursor_set_producer(to_apple_plane_state(state), NULL, NULL);
 	drm_atomic_helper_plane_destroy_state(plane, state);
 }
 

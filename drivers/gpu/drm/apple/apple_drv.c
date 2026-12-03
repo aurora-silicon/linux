@@ -1377,10 +1377,12 @@ static int apple_atomic_check(struct drm_device *dev,
 
 	/*
 	 * A cursor change that no present carried (iomfb_cursor_record_h17p()):
-	 * the next commit of the CRTC carries the cursor plane as it is now.
+	 * the next commit of the CRTC carries the cursor plane as it is now,
+	 * with no new copy of its image (apple_cursor_needs_copy()).
 	 */
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 		struct drm_plane_state *cursor;
+		bool added;
 
 		if (t8132_ext_crtc(crtc) || !crtc_state->active ||
 		    !dcp_cursor_resync(to_apple_crtc(crtc)->dcp))
@@ -1389,16 +1391,23 @@ static int apple_atomic_check(struct drm_device *dev,
 			if (t8132_ext_plane(plane) || !to_apple_plane(plane)->cursor ||
 			    !(plane->possible_crtcs & drm_crtc_mask(crtc)))
 				continue;
+			added = !drm_atomic_get_new_plane_state(state, plane);
 			cursor = drm_atomic_get_plane_state(state, plane);
 			if (IS_ERR(cursor))
 				return PTR_ERR(cursor);
+			if (added)
+				to_apple_plane_state(cursor)->publish = true;
 		}
 	}
 
 	/*
-	 * A commit that hides the cursor and holds no other surface would
-	 * clear the whole display (iomfb_flush()). With the primary plane in
-	 * it, the cursor's slot alone goes null.
+	 * A commit that takes the cursor off a CRTC and holds no other surface
+	 * would clear the whole display (iomfb_flush()). With the primary plane
+	 * in it, the cursor's slot alone goes null. A cursor that stays on its
+	 * CRTC with an image (a move, a new image) leaves the primary out, so
+	 * that its fences are not taken again: if the cursor ends up off screen
+	 * or not ready, the present keeps the primary of the retained scanout
+	 * (iomfb_scanout_keeps_surface_h17p()).
 	 */
 	for_each_oldnew_plane_in_state(state, plane, old_plane_state,
 				       new_plane_state, i) {
@@ -1413,7 +1422,8 @@ static int apple_atomic_check(struct drm_device *dev,
 			struct drm_crtc *target = targets[t];
 			struct drm_plane_state *primary;
 
-			if (!target || !target->primary)
+			if (!target || !target->primary ||
+			    (new_plane_state->crtc == target && new_plane_state->fb))
 				continue;
 			crtc_state = drm_atomic_get_crtc_state(state, target);
 			if (IS_ERR(crtc_state))
@@ -1479,6 +1489,17 @@ static bool apple_fb_needs_dirty(struct drm_device *dev)
 			return true;
 	}
 
+	return false;
+}
+
+/* Whether apple_probe_per_dcp() gave any DCP a cursor plane. */
+static bool apple_has_cursor_plane(struct drm_device *dev)
+{
+	struct drm_plane *plane;
+
+	drm_for_each_plane(plane, dev)
+		if (plane->type == DRM_PLANE_TYPE_CURSOR)
+			return true;
 	return false;
 }
 
@@ -1603,10 +1624,20 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 					       const struct drm_format_info *info,
 					       const struct drm_mode_fb_cmd2 *mode_cmd)
 {
+	struct drm_framebuffer *fb;
+
 	if (info->format == DRM_FORMAT_P030 &&
 	    mode_cmd->flags & DRM_MODE_FB_MODIFIERS &&
 	    mode_cmd->modifier[0] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
 		return apple_fb_create_ix_p030(dev, file, info, mode_cmd);
+
+	/* An imported cursor image is mapped here, outside any modeset lock. */
+	if (!apple_fb_is_client(file) && apple_has_cursor_plane(dev)) {
+		fb = apple_cursor_src_fb_create(dev, file, info, mode_cmd,
+						apple_fb_needs_dirty(dev));
+		if (fb)
+			return fb;
+	}
 
 	if (apple_fb_needs_dirty(dev))
 		return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);

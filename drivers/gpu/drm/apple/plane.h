@@ -33,6 +33,9 @@ struct drm_format_info;
 struct drm_mode_fb_cmd2;
 struct apple_cursor_fb;
 struct dma_fence;
+struct drm_file;
+struct drm_format_info;
+struct drm_mode_fb_cmd2;
 
 struct apple_plane_state {
 	struct drm_plane_state base;
@@ -51,7 +54,10 @@ struct apple_plane_state {
 	bool shadow_live;
 	/* Cursor only: DCP scans out the fb itself, no shadow needed. */
 	bool direct;
-	/* Cursor only: a kernel commit that shows a shadow copied too late. */
+	/*
+	 * Cursor only: a kernel commit of the plane as it is, which makes no
+	 * new copy: a shadow copied too late, or a cursor change DCP lacks.
+	 */
 	bool publish;
 	/* Cursor only: the copy job, queued once the commit swapped its state. */
 	struct apple_cursor_fb *job;
@@ -60,6 +66,9 @@ struct apple_plane_state {
 	struct dma_fence *in_fence;
 	/* Cursor only, direct: a fence failed or did not signal in time. */
 	bool unready;
+	/* Cursor only: the in-fence the plane's image came with, and that image. */
+	struct dma_fence *producer;
+	struct drm_framebuffer *producer_fb;
 };
 
 #define to_apple_plane_state(x) container_of(x, struct apple_plane_state, base)
@@ -73,6 +82,10 @@ void apple_cursor_commit_tail(struct drm_plane *plane,
 			      struct drm_plane_state *new_state);
 void apple_cursor_quiesce(struct drm_device *dev);
 void apple_cursor_resync_later(struct drm_crtc *crtc);
+struct drm_framebuffer *
+apple_cursor_src_fb_create(struct drm_device *dev, struct drm_file *file,
+			   const struct drm_format_info *info,
+			   const struct drm_mode_fb_cmd2 *mode_cmd, bool dirty);
 
 struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   unsigned long possible_crtcs,
