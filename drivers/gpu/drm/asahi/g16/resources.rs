@@ -2310,8 +2310,8 @@ impl Cache {
         let compute_scs = compute_seeds.needed != 0;
         let render_scs = render_seeds.needed != 0;
         let (compute, compute_ext, compute_uma, render_arena, render_ext, pb_heap_ext, pb_ext) = {
-            // Never held by publication, completion, recovery, fence signalling or
-            // standby waits, so Cache::close() and same-VM compute SUBMITs never block.
+            // Never held by publication, completion, recovery or standby waits, so close() and
+            // SUBMITs never block. A held render waits for it (add_late_pb): no GPU wait under it.
             let mut ready = self.ready.lock();
             if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
                 return Err(EIO);
