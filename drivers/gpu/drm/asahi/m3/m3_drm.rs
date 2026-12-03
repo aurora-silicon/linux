@@ -538,6 +538,7 @@ impl gpu::Gpu for Backend {
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
+    fn supports_high_priority(&self) -> bool { Self::supports_high_priority(self) }
     /// The features the 7.1.12 file layer reported for the M3 runtime: VM status (not its
     /// mirror), scheduled queues, and the SoC's optional render and compute features.
     fn feature_flags(&self) -> u64 {

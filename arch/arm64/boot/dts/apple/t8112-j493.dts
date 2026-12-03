@@ -222,6 +222,16 @@
 	};
 };
 
+&aop {
+	accel {
+		compatible = "apple,t8112-aop-accel", "apple,aop-accel";
+	};
+
+	gyro {
+		compatible = "apple,t8112-aop-gyro", "apple,aop-gyro";
+	};
+};
+
 &aop_audio {
 	apple,chassis-name = "J493";
 	apple,machine-kind = "MacBook Pro";
@@ -300,7 +310,9 @@
 #include "hwmon-fan.dtsi"
 /*
  * SPI2 uses native chip select. The sensor power line is AP GPIO 178,
- * active high; the data-ready line is omitted so captures use polling.
+ * active high, and the data-ready line is AP GPIO 177. The data-ready edge
+ * only wakes the capture early; every frame is still gated on the sensor's
+ * SPI status.
  */
 &spi2 {
 	status = "okay";
@@ -309,6 +321,8 @@
 &mesa {
 	status = "okay";
 	enable-gpios = <&pinctrl_ap 178 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <177 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/* Factory calibration is extracted from this Mac's iBoot container. */
