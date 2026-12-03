@@ -1465,13 +1465,18 @@ static void t6030_mem_perf(struct apple_sleep *s)
 
 static void t6030_mem_config_apply(struct apple_sleep *s)
 {
+	u32 perf_before, perf_after;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(t6030_mem_config); i++)
 		if (!t6030.blk[t6030_mem_config[i].blk])
 			return;
 	t6030_mem_config_run(0, ARRAY_SIZE(t6030_mem_config));
+	perf_before = readl(s->clk_perf + CLK_PERF_SOC);
 	t6030_mem_perf(s);
+	perf_after = readl(s->clk_perf + CLK_PERF_SOC);
+	dev_info(s->dev, "T6030: OS firmware 27.2 SoC perf %#x -> %#x\n",
+		 perf_before, perf_after);
 	t6030.mem_configured = true;
 }
 
@@ -1889,7 +1894,12 @@ static void t6030_boot_replay(struct apple_sleep *s)
 		}
 	}
 
-	/* ATC2_PCIE, then ATC1_PCIE */
+	/*
+	 * ATC2_PCIE, then ATC1_PCIE. Built-in apple-sleep relies on drivers/Makefile
+	 * link order (drivers/soc/ before drivers/pmdomain/, drivers/spmi/, and
+	 * loadable thunderbolt_apple) so no power domain, ATC PHY, or USB4 tunnel
+	 * is active yet, except a tunnel left up by a kexec'd kernel.
+	 */
 	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC2_PCIE, "ATC2_PCIE", 15200);
 	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC1_PCIE, "ATC1_PCIE", 8400);
 }
@@ -1920,6 +1930,18 @@ static void t6030_boot_auto_probe(struct apple_sleep *s)
 	}
 }
 
+/* The boot writes and the sleep tables were measured on this OS firmware only. */
+static bool t6030_firmware_ok(struct apple_sleep *s)
+{
+	const char *fw = NULL;
+
+	if (!of_property_read_string(of_chosen, "asahi,os-fw-version", &fw) &&
+	    !strcmp(fw, "27.2"))
+		return true;
+	dev_info(s->dev, "OS firmware %s is not 27.2: no deep sleep\n", fw ?: "unknown");
+	return false;
+}
+
 static int t6030_sleep_map_regs(struct apple_sleep *s)
 {
 	static const struct {
@@ -1944,6 +1966,9 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 	u32 v[6];
 	unsigned int i;
 	int ret;
+
+	if (!t6030_firmware_ok(s))
+		return -ENODEV;
 
 	memset(&t6030, 0, sizeof(t6030));
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
