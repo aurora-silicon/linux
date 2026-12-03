@@ -214,17 +214,22 @@ static inline struct workqueue_struct *psi_avgs_work_wq(void)
 /*
  * Align avgs_work expirations to a single timer-wheel bucket boundary across
  * all active cgroups.  Choose a power-of-two period >= PSI_FREQ (512 jiffies
- * = 2.048 s at HZ=250) that is a multiple of LVL_GRAN(2) (64 jiffies), and
- * target (K * period - 1): calc_index() rounds ((expires >> LVL_SHIFT(lvl))
- * + 1) << LVL_SHIFT(lvl), so Level 0, Level 1, and Level 2 timers all land
- * in the exact same K * period bucket instead of splitting across wheel
- * levels or skipping a 2 s period when delay == PSI_FREQ (2*HZ + 1).
+ * = 2.048 s at HZ=250, 2048 jiffies = 2.048 s at HZ=1000) that is a multiple
+ * of LVL_GRAN(2) (64 jiffies), and always target the next (K * period - 1) at
+ * least 64 jiffies (LVL_SIZE) ahead of jiffies: calc_index() rounds
+ * ((expires >> LVL_SHIFT(lvl)) + 1) << LVL_SHIFT(lvl) for Level >= 1, so every
+ * cgroup lands in the exact same K * period bucket without skipping a period
+ * when re-arming from psi_avgs_work().
+ *
+ * psi_period uses the same rounded period so update_averages() stays in lockstep
+ * with the timer cadence and never drifts into spurious missed_periods; the
+ * EXP_* decay constants remain for 2 s (2.4% shorter than 2.048 s at HZ=250/1000).
  */
-static unsigned long psi_avgs_align_delay(unsigned long delay)
+static unsigned long psi_avgs_align_delay(void)
 {
 	unsigned long period = roundup_pow_of_two(PSI_FREQ);
 	unsigned long j0 = jiffies;
-	unsigned long target = round_up(j0 + delay + 1, period) - 1;
+	unsigned long target = round_up(j0 + 64 + 1, period) - 1;
 
 	return target - j0;
 }
@@ -236,7 +241,7 @@ static void group_init(struct psi_group *group)
 	group->enabled = true;
 	group->avg_last_update = now;
 	group->avg_next_update = psi_period ?
-		(div64_u64(now, psi_period) + 1) * psi_period :
+		now + jiffies_to_nsecs(psi_avgs_align_delay()) :
 		now + psi_period;
 	mutex_init(&group->avgs_lock);
 
@@ -267,7 +272,7 @@ void __init psi_init(void)
 	if (!cgroup_psi_enabled())
 		static_branch_disable(&psi_cgroups_enabled);
 
-	psi_period = jiffies_to_nsecs(PSI_FREQ);
+	psi_period = jiffies_to_nsecs(roundup_pow_of_two(PSI_FREQ));
 	group_init(&psi_system);
 }
 
@@ -649,13 +654,9 @@ static void psi_avgs_work(struct work_struct *work)
 		group->avg_next_update = update_averages(group, now);
 	}
 
-	if (changed_states & PSI_STATE_RESCHEDULE) {
-		unsigned long delay;
-
-		delay = nsecs_to_jiffies(group->avg_next_update - now) + 1;
+	if (changed_states & PSI_STATE_RESCHEDULE)
 		queue_delayed_work(psi_avgs_work_wq(), dwork,
-				   psi_avgs_align_delay(delay));
-	}
+				   psi_avgs_align_delay());
 
 	mutex_unlock(&group->avgs_lock);
 }
@@ -930,7 +931,7 @@ static void psi_group_change(struct psi_group *group, int cpu,
 
 	if (wake_clock && !delayed_work_pending(&group->avgs_work))
 		queue_delayed_work(psi_avgs_work_wq(), &group->avgs_work,
-				   psi_avgs_align_delay(PSI_FREQ));
+				   psi_avgs_align_delay());
 }
 
 static inline struct psi_group *task_psi_group(struct task_struct *task)
