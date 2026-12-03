@@ -158,3 +158,12 @@
 };
 
 #include "t6050-k114s-pmp-tunables.dtsi"
+
+/*
+ * As on t6050-j714s.dts and t6050-k116s.dts: put the GPU on the PMP's GFX
+ * report entry (report@f, on ps_gfx), so the PMP is told the GPU is on only
+ * while it is powered.
+ */
+&sgx {
+	power-domains = <&pmp0_gfx>;
+};
