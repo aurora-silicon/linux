@@ -619,9 +619,35 @@ static int asc_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
+			    struct v4l2_pix_format_mplane *src,
+			    struct v4l2_pix_format_mplane *dst)
+{
+	int ret;
+
+	ret = asc_fill(ctx->asc, src, NULL, V4L2_PIX_FMT_NV12M);
+	if (ret)
+		return ret;
+
+	/*
+	 * Reapply the original CAPTURE request against the new OUTPUT format.
+	 * The old OUTPUT may have supplied different bounds or colorimetry.
+	 */
+	*dst = ctx->dst;
+	dst->ycbcr_enc = ctx->dst_ycbcr_req;
+	dst->quantization = ctx->dst_quant_req;
+	if (!ctx->asc->variant->fw_fronted) {
+		dst->width = ctx->dst_width_req ?: src->width;
+		dst->height = ctx->dst_height_req ?: src->height;
+	}
+	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ARGB32);
+}
+
 static int asc_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	return asc_fill(asc_file_to_ctx(file)->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
+	struct v4l2_pix_format_mplane dst;
+
+	return asc_try_fmt_pair(asc_file_to_ctx(file), &f->fmt.pix_mp, &dst);
 }
 
 static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
@@ -634,24 +660,13 @@ static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
-	struct v4l2_pix_format_mplane dst = ctx->dst;
+	struct v4l2_pix_format_mplane dst;
 	int ret;
 
 	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	asc_fill(ctx->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
-	/*
-	 * Reapply the original CAPTURE request against the new OUTPUT format.
-	 * The old OUTPUT may have supplied different bounds or colorimetry.
-	 */
-	dst.ycbcr_enc = ctx->dst_ycbcr_req;
-	dst.quantization = ctx->dst_quant_req;
-	if (!ctx->asc->variant->fw_fronted) {
-		dst.width = ctx->dst_width_req ?: f->fmt.pix_mp.width;
-		dst.height = ctx->dst_height_req ?: f->fmt.pix_mp.height;
-	}
-	ret = asc_fill(ctx->asc, &dst, &f->fmt.pix_mp, V4L2_PIX_FMT_ARGB32);
+	ret = asc_try_fmt_pair(ctx, &f->fmt.pix_mp, &dst);
 	if (ret)
 		return ret;
 
