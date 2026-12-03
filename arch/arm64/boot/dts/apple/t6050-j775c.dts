@@ -1053,10 +1053,10 @@
 				apple,cpu-busy-floor = <6 3>;
 				/*
 				 * GPU busy-share memory-state ladder split at 160, 500, and
-				 * 800 permille; top column matches apple_clpc_hw_t6050's
-				 * DCS 6 / fabric 2 floor.
+				 * 800 permille; top column uses T6050's top DCS 6 / fabric 3
+				 * states.
 				 */
-				apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 2>;
+				apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 3>;
 				apple,gpu-busy-permille = <160 500 800>;
 			};
 		};
@@ -3012,6 +3012,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <0x00 0x00 0x3ba 0x04>, <0x00 0x00 0x3c7 0x04>;
 			iommus = <&ane_dart0 0x00>, <&ane_dart1 0x00>, <&ane_dart2 0x00>;
+			dma-coherent;
 			power-domains = <&ps_ane_sys>;
 			memory-region = <&ane_fw_text>, <&ane_fw_data>;
 			memory-region-names = "firmware-text", "firmware-data";

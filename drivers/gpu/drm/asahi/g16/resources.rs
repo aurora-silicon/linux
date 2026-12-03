@@ -87,6 +87,14 @@ struct PersistentUnitCmds {
     finished: bool,
 }
 
+/// One hardware compute UMA slot's device-lifetime manager records and the allocator that maps
+/// them, never dropped for the same reason as [`PersistentPassCmds`].
+struct PersistentUmaRecords {
+    objects: core::mem::ManuallyDrop<Objects>,
+    records: [Option<Arc<FwObject>>; super::slots::UMA_RECORDS],
+    finished: bool,
+}
+
 /// The firmware-cached compute command records (work image, microsequence, and barrier records)
 /// of every hardware compute unit (`0..COMPUTE_UNITS`), created on first use and kept until
 /// reboot. A hardware compute unit is device-global and claimed by one flight at a time, so every
@@ -96,6 +104,9 @@ struct PersistentUnitCmds {
 pub(crate) struct ComputeCmds {
     #[pin]
     sets: Mutex<[Option<KBox<PersistentUnitCmds>>; super::hw::sizes::COMPUTE_UNITS]>,
+    /// The ASC-cached UMA manager records of every hardware compute UMA slot.
+    #[pin]
+    uma: Mutex<[Option<KBox<PersistentUmaRecords>>; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
 }
 
 impl ComputeCmds {
@@ -105,6 +116,10 @@ impl ComputeCmds {
                 sets <- new_mutex!(
                     [const { None }; super::hw::sizes::COMPUTE_UNITS],
                     "g16::compute_cmds"
+                ),
+                uma <- new_mutex!(
+                    [const { None }; super::hw::sizes::COMPUTE_UMA_SLOTS],
+                    "g16::compute_uma_records"
                 ),
             }),
             GFP_KERNEL,
@@ -149,6 +164,50 @@ impl ComputeCmds {
         set.finished = true;
         Ok(cmds)
     }
+
+    /// The manager records of hardware compute UMA slot `slot`, allocated from `factory` on
+    /// first use: each alone on its own ASC-cached page (`Class::FwCoherent`, leaf 0x443).
+    pub(crate) fn uma_records(
+        &self,
+        factory: &Factory,
+        slot: usize,
+    ) -> Result<[Arc<FwObject>; super::slots::UMA_RECORDS]> {
+        let mut sets = self.uma.lock();
+        let entry = sets.get_mut(slot).ok_or(EINVAL)?;
+        if entry.is_none() {
+            let set = KBox::<PersistentUmaRecords>::new_uninit(GFP_KERNEL)?;
+            *entry = Some(KBox::write(
+                set,
+                PersistentUmaRecords {
+                    objects: core::mem::ManuallyDrop::new(factory.persistent_objects()),
+                    records: [const { None }; super::slots::UMA_RECORDS],
+                    finished: false,
+                },
+            ));
+        }
+        let set: &mut PersistentUmaRecords = &mut **entry.as_mut().ok_or(EINVAL)?;
+        if !set.finished {
+            // A partial failure keeps what was mapped; a retry finishes the set.
+            for record in set.records.iter_mut() {
+                if record.is_none() {
+                    *record = Some(super::graph::alloc(
+                        &mut set.objects,
+                        super::fw::work::compute::DESCRIPTOR_SIZE,
+                        super::object::Class::FwCoherent,
+                        None,
+                        0,
+                        false,
+                    )?);
+                }
+            }
+            set.objects.finish_private()?;
+            set.finished = true;
+        }
+        Ok([
+            set.records[0].clone().ok_or(EINVAL)?,
+            set.records[1].clone().ok_or(EINVAL)?,
+        ])
+    }
 }
 
 /// Never-exposed PB epochs an open VM keeps on standby after bursts drain.
@@ -158,13 +217,21 @@ impl ComputeCmds {
 /// avoids allocating and mapping fresh epochs whenever submission depth rises.
 const SPARE_EPOCHS: usize = 32;
 
-/// Per-VM shared compute UMA manager descriptor, submission counter, and 32 MiB backing pool.
+/// Per-VM shared compute UMA manager: submission counter, freelist and 32 MiB backing pool.
 ///
-/// All non-SCS compute units (`0..COMPUTE_UNITS`) of a VM reference this single descriptor and
-/// hardware UMA slot (`COMPUTE_UMA_SLOT + uma_slot_idx`), matching macOS 26B123 so firmware keeps
-/// the hardware UMA slot bound across consecutive and multi-pipe compute dispatches while
-/// `*counter > COMPLETED` instead of tearing down and rebinding UMA on every dispatch.
+/// All non-SCS compute units (`0..COMPUTE_UNITS`) of a VM use one manager in one hardware UMA
+/// slot (`COMPUTE_UMA_SLOT + uma_slot_idx`), matching macOS 26B123, so the firmware keeps the
+/// slot bound across consecutive and multi-pipe compute dispatches while `*counter > COMPLETED`
+/// instead of tearing down and rebinding UMA on every dispatch.
+///
+/// The manager words themselves live in the slot's device-lifetime ASC-cached records
+/// ([`super::slots::Slots::bind_compute_uma`]), as macOS 26B123 maps its compute managers: in the
+/// J773g procs-d8 snapshot every manager is alone on its own page with leaf 0x443 and its counter
+/// is on a separate page. The host-written counter stays on an uncached page of its own.
 pub(crate) struct SharedComputeUma(crate::cleanup::Deferred<SharedComputeUmaInner>);
+
+/// Identity of a [`SharedComputeUma`] in the slot records it was initialised in (0: none).
+static NEXT_SHARED_UMA_ID: AtomicU64 = AtomicU64::new(1);
 impl core::ops::Deref for SharedComputeUma {
     type Target = SharedComputeUmaInner;
     fn deref(&self) -> &Self::Target {
@@ -172,7 +239,15 @@ impl core::ops::Deref for SharedComputeUma {
     }
 }
 pub(crate) struct SharedComputeUmaInner {
-    pub(crate) descriptor: Arc<FwObject>,
+    /// The device-lifetime manager records of hardware slot `uma_slot_idx`.
+    pub(crate) records: [Arc<FwObject>; super::slots::UMA_RECORDS],
+    /// This manager's identity in those records.
+    pub(crate) id: u64,
+    /// Set once a record was first initialised for this manager.
+    bound: AtomicBool,
+    /// The slot ledger's seed generation when `init_record` last seeded or checked the
+    /// freelist.
+    seed_gen: AtomicU64,
     pub(crate) counter: Arc<FwObject>,
     pub(crate) pool: Arc<FwObject>,
     pub(crate) pool_state: Arc<FwObject>,
@@ -182,7 +257,8 @@ pub(crate) struct SharedComputeUmaInner {
     pub(crate) uma_slot_idx: usize,
     pub(crate) seeds: u32,
     pub(crate) submitted: AtomicU64,
-    pub(crate) retired: AtomicU64,
+    /// Commands published and not yet cleanly retired (changed under the device lock).
+    outstanding: AtomicU32,
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -208,11 +284,9 @@ impl SharedComputeUma {
         let state = placement.state(va_idx);
         let seeds = placement.seeds();
         let uma_slot = super::hw::engine::COMPUTE_UMA_SLOT + uma_slot_idx as u32;
+        let records = factory.compute_uma_records(uma_slot_idx)?;
         let mut fw = factory.fw_objects();
-        let uma_page =
-            super::graph::alloc(&mut fw, 0x200, super::object::Class::Fw, None, 0, false)?;
-        let descriptor = FwObject::view(&uma_page, 0, super::fw::work::compute::DESCRIPTOR_SIZE)?;
-        let counter = FwObject::view(&uma_page, 0x100, 0x80)?;
+        let counter = super::graph::alloc(&mut fw, 8, super::object::Class::Fw, None, 0, false)?;
         let uma_lease = super::object::FwLease::new(fw)?;
         let mut objects = factory.objects(vm);
         let pool = objects.alloc(super::object::Request {
@@ -242,21 +316,12 @@ impl SharedComputeUma {
         )?;
         objects.finish_private()?;
         super::slots::init_uma_pool(&pool_state, &page_list, pool.gva.ok_or(EINVAL)?, seeds)?;
-        descriptor.write(
-            0,
-            &super::fw::buffer::compute_uma_manager_image(
-                descriptor.va,
-                uma_slot,
-                pool_state.gva.ok_or(EINVAL)?,
-                page_list.gva.ok_or(EINVAL)?,
-                counter.va,
-                seeds,
-                super::rt::freelist_records(seeds),
-            ),
-        )?;
         Ok(Arc::new(
             Self(crate::cleanup::Deferred::new(SharedComputeUmaInner {
-                descriptor,
+                records,
+                id: NEXT_SHARED_UMA_ID.fetch_add(1, Ordering::Relaxed),
+                bound: AtomicBool::new(false),
+                seed_gen: AtomicU64::new(0),
                 counter,
                 pool,
                 pool_state,
@@ -266,7 +331,7 @@ impl SharedComputeUma {
                 uma_slot_idx,
                 seeds,
                 submitted: AtomicU64::new(0),
-                retired: AtomicU64::new(0),
+                outstanding: AtomicU32::new(0),
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -867,6 +932,70 @@ impl Drop for PbRecordLease {
         if self.settled() {
             self.entry.in_use.store(false, Ordering::Release);
         }
+    }
+}
+
+impl SharedComputeUmaInner {
+    /// Commands of this manager published and not yet cleanly retired.
+    pub(crate) fn outstanding(&self) -> u32 {
+        self.outstanding.load(Ordering::Acquire)
+    }
+
+    /// `count` commands were published.
+    pub(crate) fn note_published(&self, count: u32) {
+        self.outstanding.fetch_add(count, Ordering::AcqRel);
+    }
+
+    /// `count` commands retired cleanly; returns whether that drained the manager.
+    pub(crate) fn note_retired(&self, count: u32) -> bool {
+        let left = self.outstanding().saturating_sub(count);
+        self.outstanding.store(left, Ordering::Release);
+        left == 0
+    }
+
+    /// Initialises slot record `rec` for this manager, which has no command in flight: the
+    /// manager image with the allocator cursors at their seed and COMPLETED at the host's
+    /// submission count, so the firmware's next completion lines up with the next submission.
+    /// The firmware never writes a displaced or lost binding back (it saves a manager only at a
+    /// completion with COMPLETED equal to `*counter`, which the in-flight hold prevents), so the
+    /// hardware cursors of a manager that ran before are gone. Its pool is drained, and cursors
+    /// at their seed describe its freelist exactly while the freelist still holds the seed
+    /// ([`super::slots::uma_seed_intact`]) and the slot ledger's seed generation `seed_gen`
+    /// has not advanced since the last seed or check. Otherwise seed the freelist afresh with
+    /// the cursors. The pool rows are rewritten either way. Returns whether the freelist was
+    /// seeded.
+    pub(crate) fn init_record(&self, rec: usize, seed_gen: u64) -> Result<bool> {
+        let record = self.records.get(rec).ok_or(EINVAL)?;
+        let pool_state = self.pool_state.gva.ok_or(EINVAL)?;
+        let page_list = self.page_list.gva.ok_or(EINVAL)?;
+        let pool = self.pool.gva.ok_or(EINVAL)?;
+        let reseed = if !self.bound.swap(true, Ordering::AcqRel) {
+            // `new` seeded the freelist and pool rows, and nothing ran on them since.
+            false
+        } else if self.seed_gen.load(Ordering::Acquire) == seed_gen
+            && super::slots::uma_seed_intact(&self.pool_state, pool, self.seeds)?
+        {
+            super::slots::init_uma_rows(&self.page_list, pool, self.seeds)?;
+            false
+        } else {
+            super::slots::reseed_uma_pool(&self.pool_state, &self.page_list, pool, self.seeds)?;
+            true
+        };
+        self.seed_gen.store(seed_gen, Ordering::Release);
+        let mut image = super::fw::buffer::compute_uma_manager_image(
+            record.va,
+            self.uma_slot,
+            pool_state,
+            page_list,
+            self.counter.va,
+            self.seeds,
+            super::rt::freelist_records(self.seeds),
+        );
+        let completed = super::fw::graph::manager::COMPLETED;
+        image[completed..completed + 8]
+            .copy_from_slice(&self.submitted.load(Ordering::Acquire).to_le_bytes());
+        record.write(0, &image)?;
+        Ok(reseed)
     }
 }
 
@@ -2604,30 +2733,6 @@ impl Prepared {
             1u32 << uma.uma_slot_idx
         } else {
             self.compute_slot_mask().unwrap_or(0)
-        }
-    }
-    /// Whether the VM's shared compute UMA descriptor has completed at least `count` additional
-    /// commands beyond previously retired flights, and matches the host counter exactly when
-    /// `last_vm_flight` drains the VM idle.
-    pub(crate) fn compute_uma_retired(&self, count: u32, last_vm_flight: bool) -> Result<bool> {
-        let Some(uma) = &self.compute_uma else {
-            return Ok(false);
-        };
-        let needed = uma
-            .retired
-            .load(Ordering::Acquire)
-            .saturating_add(u64::from(count));
-        let counter = uma.counter.r64(0)?;
-        let completed = uma.descriptor.r64(super::fw::graph::manager::COMPLETED)?;
-        Ok(counter >= needed
-            && completed >= needed
-            && (!last_vm_flight || completed == counter)
-            && uma.descriptor.r64(super::fw::graph::manager::COUNTER)? == uma.counter.va)
-    }
-    /// Records `count` cleanly retired compute commands against the VM's shared UMA descriptor.
-    pub(crate) fn note_compute_uma_retired(&self, count: u32) {
-        if let Some(uma) = &self.compute_uma {
-            uma.retired.fetch_add(u64::from(count), Ordering::AcqRel);
         }
     }
     /// Whether this job's renders use SCS-capable render allocators.

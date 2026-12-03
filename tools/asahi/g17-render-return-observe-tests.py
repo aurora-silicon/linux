@@ -165,6 +165,7 @@ def build(mutation=None):
         'pub(in crate::g17) fn owner_parked_other_through(', 'pub(in crate::g17) fn replay_parked(',
     ]))
     order_fns = host(item(job, 'pub(crate) fn contains('))
+    parked_replay = item(queue, 'struct ParkedReplay {')
     pair_fns = host('\n'.join(item(queue, signature) for signature in [
         'pub(crate) fn replay_front(', 'pub(crate) fn replay_through(', 'pub(crate) fn replay_frontier(',
     ]))
@@ -211,7 +212,7 @@ def build(mutation=None):
     checks = '\n'.join(f'    assert!({str(ok).lower()}, "structure: {name}");' for name, ok in structure.items())
     return (TEMPLATE.replace('@@OUTCOME@@', outcome).replace('@@NOTED@@', noted).replace('@@STATE@@', state_fns)
             .replace('@@ORDER@@', order_fns).replace('@@PAIR@@', pair_fns)
-            .replace('@@REGISTRY@@', registry_fns).replace('@@FIRMWARE@@', firmware_fns)
+            .replace('@@PARKED_REPLAY@@', parked_replay).replace('@@REGISTRY@@', registry_fns).replace('@@FIRMWARE@@', firmware_fns)
             .replace('@@STRUCTURE@@', checks))
 
 
@@ -267,10 +268,11 @@ impl DeferredBatch {
 
 pub struct Observed { ordinal: u64 }
 pub struct Host;
+@@PARKED_REPLAY@@
 /// A render pair: its published commands in order and the fragment stamp the GPU writes.
 pub struct Pair {
     slot: u8, qids: [u8; 2], owner: Option<u64>, active: VecDeque<u64>, retired: Vec<u64>,
-    replay: VecDeque<Arc<Packet>>,
+    replay: VecDeque<ParkedReplay>,
     quarantined: bool, terminal: Option<(Arc<VmStatus>, i32)>, fault_at: Option<u64>,
 }
 impl Pair {
@@ -485,7 +487,7 @@ fn main() {
                 1 => e2.pending_timeout = true,
                 2 => e2.closed = true,
                 3 => e2.growing = true,
-                4 => e2.pair.as_mut().unwrap().replay.push_back(packet(1)),
+                4 => e2.pair.as_mut().unwrap().replay.push_back(ParkedReplay { packet: packet(1) }),
                 5 => fw.recovery.pending = true,
                 _ => room = 1,
             }
@@ -511,7 +513,7 @@ fn main() {
     const OTHER: u64 = 4;
     let mut fw = firmware(vec![None, Some(entry(1, qids, &[])), Some(entry(2, other, &[]))]);
     for ordinal in [5, 6] {
-        fw.queues.render.entries[1].as_mut().unwrap().pair.as_mut().unwrap().replay.push_back(packet(ordinal));
+        fw.queues.render.entries[1].as_mut().unwrap().pair.as_mut().unwrap().replay.push_back(ParkedReplay { packet: packet(ordinal) });
     }
     assert!(matches!(fw.queues.render.take_pair(1, OWNER, &packet(7)), Err(EBUSY)),
         "a pair with parked replays is not lent");
