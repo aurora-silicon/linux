@@ -227,6 +227,14 @@ impl crate::g17::Firmware {
         if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
             return Ok(None);
         }
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            usize::from(slot),
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
+            return Ok(None);
+        }
         let Ok(entry) = self.queues.render.entry_mut(slot) else {
             return Ok(None);
         };
@@ -507,6 +515,7 @@ impl Backend {
                 dependencies.hazard_count = self.admission.publication_barriers(
                     self.owner,
                     slot,
+                    packet.order.sequence,
                     footprint,
                     packet.order.wait_through[0],
                     &mut dependencies.hazards,

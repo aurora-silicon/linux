@@ -2315,7 +2315,7 @@ impl DeferredBatch {
         }
     }
     /// Holds nothing: finished, or never used.
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         !self.has_source_completions
             && self.values.is_empty()
             && self.bindings.is_empty()
@@ -2710,6 +2710,7 @@ impl super::Firmware {
                 &mut combined,
             )?;
         }
+        packet.check_firmware_producers()?;
         if packet.completion.sources().is_some() {
             self.publish_compute_inputs(owner, qid, packet, combined.as_slice(), deferred)
         } else {
@@ -4132,6 +4133,10 @@ impl Backend {
                     bound = false;
                     drop(state);
                     drop(lease);
+                    if !deferred.is_idle() {
+                        deferred.finish();
+                        packet.check_dependencies()?;
+                    }
                     continue;
                 }
                 if !sibling_tried
@@ -4161,6 +4166,10 @@ impl Backend {
                             Some(false) => {
                                 drop(state);
                                 drop(lease);
+                                if !deferred.is_idle() {
+                                    deferred.finish();
+                                    packet.check_dependencies()?;
+                                }
                                 if self.try_add_compute_sibling(required, &admission)? {
                                     self.sibling_backoff_until.store(0, Ordering::Relaxed);
                                 } else {
@@ -4192,6 +4201,10 @@ impl Backend {
                     // free it.
                     drop(state);
                     drop(lease);
+                    if !deferred.is_idle() {
+                        deferred.finish();
+                        packet.check_dependencies()?;
+                    }
                     self.shared.queue_events();
                     admission.timed(AdmissionWait::OuterRoom, || {
                         self.wait_release(domain, claimed, &admission)
@@ -4216,6 +4229,14 @@ impl Backend {
                     }
                     drop(state);
                     drop(lease);
+                    if !deferred.is_idle() {
+                        // Inline `replay_compute` above may have queued a failed
+                        // predecessor's fence signal in this batch; drain it off-lock
+                        // and revalidate dependencies before waiting or retrying.
+                        deferred.finish();
+                        packet.check_dependencies()?;
+                        continue;
+                    }
                     self.shared.queue_events();
                     let wait = if recovering { AdmissionWait::Recovery } else { AdmissionWait::Publication };
                     admission.timed(wait, || self.wait_release(progress, observed, &admission))?;
