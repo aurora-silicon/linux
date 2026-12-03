@@ -1984,7 +1984,7 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 	t6030.slc_multicast[1] = t6030.blk[T6030_BLK_AMCC1_MC];
 
 	t6030_gp_map(s);
-	t6030.pmp_mbox = t6030_map_phandle(s, "apple,pmp-mbox", 0);
+	t6030.pmp_mbox = t6030_map_node_name(s, np, "pmp-mbox");
 	t6030.dart_sep = t6030_map_phandle(s, "apple,sep-dart", 0);
 	t6030.mtp_dart = t6030_map_phandle(s, "apple,mtp-dart", 0);
 	t6030.qblk[T6030_QBLK_PINCTRL] = t6030_map_phandle(s, "apple,pinctrl", 0);

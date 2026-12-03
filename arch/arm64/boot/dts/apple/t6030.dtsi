@@ -1018,8 +1018,6 @@
 			status = "disabled";
 		};
 
-		#endif /* APPLE_USE_PMP */
-
 		pmp_mbox: mbox@350c08000 {
 			compatible = "apple,t6030-asc-mailbox", "apple,asc-mailbox-v4";
 			reg = <0x3 0x50c08000 0x0 0x4000>;
@@ -1032,10 +1030,9 @@
 			                  "recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
 			power-domains = <&ps_pmp>, <&ps_pms_sram>;
-#ifndef APPLE_USE_PMP
-			status = "disabled";
-#endif
 		};
+
+		#endif /* APPLE_USE_PMP */
 
 		aic: interrupt-controller@351000000 {
 			compatible = "apple,t6030-aic3", "apple,t8122-aic3";
@@ -1136,20 +1133,20 @@
 			      <0x2 0x22800000 0x0 0x1000>,
 			      <0x2 0x22a00000 0x0 0x1000>,
 			      <0x2 0x22c00000 0x0 0x1000>,
-			      <0x2 0x22e00000 0x0 0x1000>;
+			      <0x2 0x22e00000 0x0 0x1000>,
+			      <0x3 0x50c08000 0x0 0x4000>;
 			reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
 				    "commit", "wdt", "wake", "spmi", "ps-aon", "spmi-a0",
 				    "clk-mux", "clk-perf", "ps-gpu", "amcc0", "amcc1",
 				    "dcs0", "ptd", "cpm-e", "cpm-p", "amcc0-mc", "amcc1-mc",
 				    "dcs0-ch1", "dcs0-ch2", "dcs0-ch3", "dcs0-ch4", "dcs0-ch5",
 				    "dcs1-ch0", "dcs1-ch1", "dcs1-ch2", "dcs1-ch3", "dcs1-ch4",
-				    "dcs1-ch5";
+				    "dcs1-ch5", "pmp-mbox";
 			apple,display-coprocessors = <&dcp>, <&dcpext>, <&dcpext1>;
 			apple,display-darts = <&dcp_dart>, <&dcpext_dart>, <&dcpext1_dart>;
 			apple,pcie-host = <&pcie0>;
 			apple,pcie-darts = <&pcie0_dart_0>, <&pcie0_dart_1>;
 			apple,pinctrl = <&pinctrl_ap>;
-			apple,pmp-mbox = <&pmp_mbox>;
 			apple,sep-dart = <&sep_dart>;
 			apple,mtp-dart = <&mtp_dart>;
 			/* The ADT's pmgr ap-wake-sources */
