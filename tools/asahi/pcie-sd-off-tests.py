@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Run the card-reader port logic of drivers/pci/controller/pcie-apple.c on the host.
+"""Run the card-reader port logic of pcie-apple.c and apple-dart.c on the host.
 
-The real SD card-detect helpers are cut out of drivers/pci/controller/pcie-apple.c and built
-against a host fixture covering:
+The real SD card-detect helpers are cut out of drivers/pci/controller/pcie-apple.c
+and the retained-reset DART helpers and sleep gates out of drivers/iommu/apple-dart.c,
+then built against a host fixture covering:
   - apple_pcie_sd_work() slot-power decision (6 cases);
   - apple_pcie_sd_pm_notify() sleep prepare/post success and restore-failure unwind;
   - apple_pcie_sd_power_down() root-port RPM, pci_save_state() and DART hold failures;
-  - apple_pcie_sd_stop() / apple_pcie_sd_hold_dart() / apple_pcie_sd_start() retained DART
-    ownership across failed remove, repeated off/remove cycles, and reprobe recovery.
+  - normal modular unload (CONFIG_PCIE_APPLE=m) of a healthy powered-down SD port;
+  - failed restore during modular unload / remove(): handoff to apple-dart, clean
+    pcie-apple notifier teardown, sleep rejection and apple-dart module pinning
+    across pcie-apple unload, idempotent repeated failures, and reprobe recovery.
 
 --mutation NAME rebuilds with one known defect, and the run must then fail:
-  empty-kept-up               an empty slot does not power the port down
-  cd-inverted                 the card-detect level is read the wrong way round
-  read-error                  a failed card-detect read counts as an empty slot
-  pm-ignore-restore-err       suspend prepare ignores a failed port restore
-  rp-rpm-fail-continues       power-down continues when root-port RPM get fails
-  rp-save-fail-continues      power-down ignores a failed pci_save_state()
-  remove-drops-dart           remove drops the DART ref instead of retaining ownership
-  retained-allows-suspend     suspend prepare ignores retained/stopping DART holds
-  unlist-drops-nb-on-retained notifier sync ignores retained DARTs on last-port remove
-  hold-skips-module-get       DART hold fails to pin the driver module
+  empty-kept-up                 an empty slot does not power the port down
+  cd-inverted                   the card-detect level is read the wrong way round
+  read-error                    a failed card-detect read counts as an empty slot
+  pm-ignore-restore-err         suspend prepare ignores a failed port restore
+  rp-rpm-fail-continues         power-down continues when root-port RPM get fails
+  rp-save-fail-continues        power-down ignores a failed pci_save_state()
+  remove-drops-dart             remove drops the DART ref instead of handing to apple-dart
+  stopping-allows-suspend       suspend prepare ignores in-flight apple_pcie_sd_stop()
+  dart-retain-skips-module-get  apple-dart reset hold fails to pin apple-dart module
+  dart-suspend-ignores-hold     apple-dart system suspend ignores port_reset_held
 """
 
 import argparse
@@ -32,14 +35,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / "drivers/pci/controller/pcie-apple.c"
+DART_DRIVER = ROOT / "drivers/iommu/apple-dart.c"
 
-FUNCTIONS = (
-    "apple_pcie_sd_put_dart_hold",
-    "apple_pcie_sd_has_any_retained_dart",
-    "apple_pcie_sd_has_retained_dart",
-    "apple_pcie_sd_reclaim_dart",
+DART_FUNCTIONS = (
+    "apple_dart_retain_reset_hold",
+    "apple_dart_release_reset_hold",
+    "apple_dart_system_suspend",
+    "apple_dart_sys_suspend_noirq",
+)
+
+PCIE_FUNCTIONS = (
+    "apple_pcie_sd_find_dart",
     "apple_pcie_sd_retain_dart",
-    "apple_pcie_sd_release_retained_dart",
     "apple_pcie_sd_hold_dart",
     "apple_pcie_sd_power_down",
     "apple_pcie_sd_release_rp",
@@ -110,33 +117,28 @@ MUTATIONS = {
         "\tpci_save_state(port->sd_rp_held);\n",
     ),
     "remove-drops-dart": (
-        "\tif (!duplicate)\n"
-        "\t\tlist_add_tail(&hold->entry, &apple_pcie_sd_retained_darts);\n",
-        "\tif (!duplicate) {\n"
-        "\t\tput_device(hold->dart);\n"
-        "\t\tof_node_put(hold->port_np);\n"
-        "\t\tkfree(hold);\n"
-        "\t}\n",
+        "\tret = apple_dart_retain_reset_hold(dart);\n",
+        "\tret = 0;\n",
     ),
-    "retained-allows-suspend": (
-        "\t\tif (apple_pcie_sd_stopping || apple_pcie_sd_has_any_retained_dart()) {\n"
+    "stopping-allows-suspend": (
+        "\t\tif (apple_pcie_sd_stopping) {\n"
         "\t\t\tmutex_unlock(&apple_pcie_sd_lock);\n"
         "\t\t\treturn notifier_from_errno(-EBUSY);\n"
         "\t\t}\n",
-        "\t\t(void)apple_pcie_sd_has_any_retained_dart;\n",
+        "\t\t(void)apple_pcie_sd_stopping;\n",
     ),
-    "unlist-drops-nb-on-retained": (
-        "\tneed = !list_empty(&apple_pcie_sd_ports) || apple_pcie_sd_stopping ||\n"
-        "\t       !list_empty(&apple_pcie_sd_retained_darts);\n",
-        "\tneed = !list_empty(&apple_pcie_sd_ports);\n",
-    ),
-    "hold-skips-module-get": (
+    "dart-retain-skips-module-get": (
         "\tif (!try_module_get(THIS_MODULE)) {\n"
-        "\t\tkfree(hold);\n"
-        "\t\tput_device(&pdev->dev);\n"
+        "\t\tmutex_unlock(&apple_dart_port_reset_lock);\n"
         "\t\treturn -ENODEV;\n"
         "\t}\n",
         "\t(void)THIS_MODULE;\n",
+    ),
+    "dart-suspend-ignores-hold": (
+        "\tif (READ_ONCE(dart->port_reset_held))\n"
+        "\t\treturn -EBUSY;\n"
+        "\tif (!dart->live_mtp)\n",
+        "\tif (!dart->live_mtp)\n",
     ),
 }
 
@@ -151,15 +153,21 @@ FIXTURE = r"""
 
 typedef uint32_t u32;
 
+#define __maybe_unused __attribute__((unused))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define READ_ONCE(x) (x)
-#define GFP_KERNEL 0
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define BIT(n) (1U << (n))
 #define PORT_LINKSTS 0x00208
 #define PORT_LINKSTS_UP BIT(0)
 #define APPLE_PCIE_SD_DEBOUNCE_MS 200
 #define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
 #define PCI_DEVID(bus, devfn) ((((u32)(bus)) << 8) | (devfn))
+
+static inline void *ERR_PTR(long err) { return (void *)(intptr_t)err; }
+static inline long PTR_ERR(const void *p) { return (long)(intptr_t)p; }
+static inline bool IS_ERR(const void *p) { return (uintptr_t)p >= (uintptr_t)-4095L; }
+static inline bool IS_ERR_OR_NULL(const void *p) { return !p || IS_ERR(p); }
 
 #define NOTIFY_OK 0x0001
 #define NOTIFY_STOP_MASK 0x8000
@@ -179,6 +187,7 @@ static inline int notifier_to_errno(int ret)
 #define PM_POST_HIBERNATION    0x0002
 #define PM_SUSPEND_PREPARE     0x0003
 #define PM_POST_SUSPEND        0x0004
+#define PM_SUSPEND_TO_IDLE     1
 
 struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD_INIT(name) { &(name), &(name) }
@@ -209,11 +218,6 @@ static inline void list_del_init(struct list_head *entry)
 	entry->prev->next = entry->next;
 	INIT_LIST_HEAD(entry);
 }
-static inline void list_move_tail(struct list_head *list, struct list_head *head)
-{
-	list_del_init(list);
-	list_add_tail(list, head);
-}
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 #define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
@@ -222,11 +226,6 @@ static inline void list_move_tail(struct list_head *list, struct list_head *head
 	for (pos = list_first_entry(head, typeof(*pos), member); \
 	     !list_entry_is_head(pos, head, member); \
 	     pos = list_next_entry(pos, member))
-#define list_for_each_entry_safe(pos, n, head, member) \
-	for (pos = list_first_entry(head, typeof(*pos), member), \
-	     n = list_next_entry(pos, member); \
-	     !list_entry_is_head(pos, head, member); \
-	     pos = n, n = list_next_entry(n, member))
 #define list_for_each_entry_safe_reverse(pos, n, head, member) \
 	for (pos = list_entry((head)->prev, typeof(*pos), member), \
 	     n = list_entry(pos->member.prev, typeof(*pos), member); \
@@ -238,18 +237,36 @@ static inline void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked =
 static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 
 struct device_node { int refs; };
-static struct device_node *of_node_get(struct device_node *np) { if (np) np->refs++; return np; }
 static void of_node_put(struct device_node *np) { if (np) { assert(np->refs > 0); np->refs--; } }
 
+struct device_driver { const char *name; };
 struct device {
 	struct device_node *of_node;
+	struct device_driver *driver;
+	void *drvdata;
 	int dev_refs;
 	int rpm_refs;
 	int rpm_get_ret;
 };
 struct platform_device { struct device dev; };
+struct platform_driver { struct device_driver driver; };
 struct of_phandle_args { struct device_node *np; };
 struct notifier_block { int unused; };
+
+static void *dev_get_drvdata(const struct device *dev) { return dev->drvdata; }
+static struct device *get_device(struct device *dev)
+{
+	if (dev)
+		dev->dev_refs++;
+	return dev;
+}
+static void put_device(struct device *dev)
+{
+	if (dev) {
+		assert(dev->dev_refs > 0);
+		dev->dev_refs--;
+	}
+}
 
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; int queued; int cancelled; };
@@ -292,12 +309,6 @@ struct pci_host_bridge {
 	struct apple_pcie *pcie;
 };
 
-struct apple_pcie_sd_dart_hold {
-	struct list_head entry;
-	struct device_node *port_np;
-	struct device *dart;
-};
-
 struct apple_pcie {
 	struct device *dev;
 	struct mutex lock;
@@ -321,10 +332,36 @@ struct apple_pcie_port {
 	struct list_head sd_entry;
 	bool sd_off;
 	struct pci_dev *sd_rp_held;
-	struct apple_pcie_sd_dart_hold *sd_dart;
+	struct device *sd_dart;
 	int power_up_ret;
 	int power_up_calls;
 };
+
+struct module {
+	int refs;
+	bool going;
+};
+static struct module pcie_module;
+static struct module dart_module;
+static inline __attribute__((unused)) bool try_module_get(struct module *m)
+{
+	if (m->going)
+		return false;
+	m->refs++;
+	return true;
+}
+static inline __attribute__((unused)) void module_put(struct module *m)
+{
+	assert(m->refs > 0);
+	m->refs--;
+}
+static int try_stop_module(struct module *m)
+{
+	if (m->refs != 0)
+		return -EWOULDBLOCK;
+	m->going = true;
+	return 0;
+}
 
 static LIST_HEAD(apple_pcie_sd_ports);
 static struct mutex apple_pcie_sd_lock;
@@ -332,8 +369,7 @@ static bool apple_pcie_sd_sleeping;
 static unsigned int apple_pcie_sd_stopping;
 static struct mutex apple_pcie_sd_nb_lock;
 static bool apple_pcie_sd_pm_nb_registered;
-static LIST_HEAD(apple_pcie_sd_retained_darts);
-static struct mutex apple_pcie_sd_dart_lock;
+static struct mutex apple_dart_port_reset_lock;
 
 static struct notifier_block apple_pcie_sd_pm_nb;
 static bool pm_nb_registered;
@@ -354,26 +390,6 @@ static int unregister_pm_notifier(struct notifier_block *nb)
 	pm_nb_registered = false;
 	pm_nb_unreg_calls++;
 	return 0;
-}
-
-struct module { int unused; };
-static struct module this_module_obj;
-#define THIS_MODULE (&this_module_obj)
-static int module_refs;
-static bool module_going;
-static inline __attribute__((unused)) bool try_module_get(struct module *m)
-{
-	assert(m == THIS_MODULE);
-	if (module_going)
-		return false;
-	module_refs++;
-	return true;
-}
-static inline __attribute__((unused)) void module_put(struct module *m)
-{
-	assert(m == THIS_MODULE);
-	assert(module_refs > 0);
-	module_refs--;
 }
 
 static int irq_disabled_depth[8];
@@ -442,13 +458,38 @@ static int pm_runtime_put(struct device *dev)
 	dev->rpm_refs--;
 	return 0;
 }
-static void put_device(struct device *dev)
+
+struct apple_dart_hw { u32 tcr_bypass; };
+struct apple_dart {
+	const struct apple_dart_hw *hw;
+	bool live_mtp;
+	bool live_mtp_sleep;
+	bool port_reset_held;
+	bool m5_sleep_owner;
+	bool display_dark;
+	bool v27_noirq_skip;
+};
+static struct platform_driver apple_dart_driver = { .driver = { .name = "apple-dart" } };
+static struct apple_dart_hw dart_hw = { .tcr_bypass = 0x100 };
+static struct apple_dart dart_state;
+
+static bool fw_sleep;
+static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+static int dart_force_suspend_calls;
+static bool pm_suspend_via_firmware(void) { return fw_sleep; }
+static int pm_runtime_force_suspend(struct device *dev)
 {
-	if (dev) {
-		assert(dev->dev_refs > 0);
-		dev->dev_refs--;
-	}
+	(void)dev;
+	dart_force_suspend_calls++;
+	return 0;
 }
+static u32 apple_dart_readl(struct apple_dart *dart, u32 reg)
+{
+	(void)reg;
+	return dart->hw->tcr_bypass;
+}
+#define DART_TCR(d, s) ((u32)(s))
+static void device_set_awake_path(struct device *dev) { (void)dev; }
 
 static struct device_node dart_np;
 static struct platform_device dart_pdev;
@@ -473,10 +514,9 @@ static struct platform_device *of_find_device_by_node(struct device_node *np)
 	return &dart_pdev;
 }
 
-static void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
-static void kfree(const void *p) { free((void *)p); }
 #define dev_warn(dev, fmt, ...) do { (void)(dev); } while (0)
 #define dev_info(dev, fmt, ...) do { (void)(dev); } while (0)
+#define dev_dbg(dev, fmt, ...) do { (void)(dev); } while (0)
 
 static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 reg)
 {
@@ -496,6 +536,8 @@ static void apple_pcie_sd_port_off(struct apple_pcie *pcie, struct apple_pcie_po
 static void apple_pcie_sd_pm_nb_sync_locked(void);
 static void apple_pcie_sd_release_rp(struct apple_pcie_port *port);
 static int apple_pcie_sd_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
+int apple_dart_retain_reset_hold(struct device *dev);
+void apple_dart_release_reset_hold(struct device *dev);
 static int system_prepare(unsigned long action)
 {
 	if (!pm_nb_registered)
@@ -512,6 +554,8 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
 	if (port->power_up_ret)
 		return port->power_up_ret;
 	port->sd_off = false;
+	if (port->sd_dart)
+		apple_dart_release_reset_hold(port->sd_dart);
 	apple_pcie_sd_release_rp(port);
 	return 0;
 }
@@ -531,17 +575,18 @@ TESTS = r"""
 static void reset_globals(void)
 {
 	INIT_LIST_HEAD(&apple_pcie_sd_ports);
-	INIT_LIST_HEAD(&apple_pcie_sd_retained_darts);
 	apple_pcie_sd_lock.locked = 0;
 	apple_pcie_sd_nb_lock.locked = 0;
-	apple_pcie_sd_dart_lock.locked = 0;
+	apple_dart_port_reset_lock.locked = 0;
 	apple_pcie_sd_sleeping = false;
 	apple_pcie_sd_stopping = 0;
 	apple_pcie_sd_pm_nb_registered = false;
 	pm_nb_registered = false;
 	pm_nb_reg_calls = pm_nb_unreg_calls = 0;
-	module_refs = 0;
-	module_going = false;
+	pcie_module = (struct module){0};
+	dart_module = (struct module){0};
+	fw_sleep = false;
+	dart_force_suspend_calls = 0;
 	power_up_hook = NULL;
 	rescan_locked = 0;
 	downs = ups = 0;
@@ -550,7 +595,13 @@ static void reset_globals(void)
 	iommu_map_ret = 0;
 	iommu_has_dart = true;
 	dart_np = (struct device_node){0};
-	dart_pdev = (struct platform_device){0};
+	dart_state = (struct apple_dart){ .hw = &dart_hw };
+	dart_pdev = (struct platform_device){
+		.dev = {
+			.driver = &apple_dart_driver.driver,
+			.drvdata = &dart_state,
+		},
+	};
 	for (int i = 0; i < 8; i++)
 		irq_disabled_depth[i] = irq_disable_calls[i] = irq_enable_calls[i] = 0;
 }
@@ -732,30 +783,19 @@ static void test_power_down_errors(void)
 	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
 	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
 
-	/* 5. Module teardown (try_module_get fails) releases RP hold and keeps reader powered */
-	reset_globals();
-	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
-	module_going = true;
-	real_apple_pcie_sd_power_down(&pcie, &port);
-	assert(!port.sd_off && !port.sd_rp_held && !port.sd_dart);
-	assert(rp.save_calls == 1 && ep.removed == 0);
-	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
-	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
-	assert(module_refs == 0);
-
-	/* 6. Normal power-down succeeds and holds RP, DART, and module ref */
+	/* 5. Normal power-down holds RP and DART without pinning pcie-apple or apple-dart */
 	reset_globals();
 	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
 	real_apple_pcie_sd_power_down(&pcie, &port);
-	assert(port.sd_off && port.sd_rp_held == &rp && port.sd_dart != NULL);
+	assert(port.sd_off && port.sd_rp_held == &rp && port.sd_dart == &dart_pdev.dev);
 	assert(rp.save_calls == 1 && ep.removed == 1);
 	assert(rp.dev.dev_refs == 1 && rp.dev.rpm_refs == 1);
 	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
-	assert(module_refs == 1);
+	assert(pcie_module.refs == 0 && dart_module.refs == 0);
 	apple_pcie_sd_release_rp(&port);
 	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
 	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
-	assert(module_refs == 0);
+	assert(pcie_module.refs == 0 && dart_module.refs == 0);
 	assert(port_np.refs == 1);
 }
 
@@ -767,7 +807,7 @@ static void check_suspend_during_stop(struct apple_pcie_port *port)
 	mid_stop_prepare_rc = system_prepare(PM_SUSPEND_PREPARE);
 }
 
-static void test_remove_retained_dart_recovery(void)
+static void test_modular_unload_and_retained_dart_recovery(void)
 {
 	struct device host_dev;
 	struct device_node port_np;
@@ -778,100 +818,116 @@ static void test_remove_retained_dart_recovery(void)
 	struct gpio_desc cd = { .level = 0 };
 	int rc;
 
-	/* Cycle 1: remove() of the last SD-managed port fails to restore */
+	/* Control: healthy empty SD slot allows normal CONFIG_PCIE_APPLE=m unload */
 	reset_globals();
 	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
 	port.card_detect = &cd;
 	apple_pcie_sd_list(&port);
 	assert(pm_nb_registered);
 	real_apple_pcie_sd_power_down(&pcie, &port);
-	assert(port.sd_off && port.sd_dart != NULL);
-	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
-	assert(module_refs == 1);
+	assert(port.sd_off && port.sd_dart == &dart_pdev.dev);
+	assert(pcie_module.refs == 0 && dart_module.refs == 0);
+	assert(!dart_state.port_reset_held);
 
+	rc = try_stop_module(&pcie_module);
+	assert(rc == 0 && pcie_module.going);
+	apple_pcie_sd_stop(&pcie);
+	apple_pcie_sd_unlist(&port);
+	assert(port.power_up_calls == 1 && !port.sd_off);
+	assert(!dart_state.port_reset_held);
+	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
+	assert(pcie_module.refs == 0 && dart_module.refs == 0);
+	assert(!pm_nb_registered && !apple_pcie_sd_pm_nb_registered);
+	assert(system_prepare(PM_SUSPEND_PREPARE) == NOTIFY_OK);
+	assert(apple_dart_system_suspend(&dart_pdev.dev) == 0);
+	assert(try_stop_module(&dart_module) == 0);
+
+	/*
+	 * Cycle 1: failed restore DURING final modular unload (pcie_module in GOING state):
+	 * ownership and sleep protection transfer to apple-dart, while pcie-apple unregisters
+	 * its notifier cleanly and finishes unloading without UAF.
+	 */
+	reset_globals();
+	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
+	port.card_detect = &cd;
+	apple_pcie_sd_list(&port);
+	real_apple_pcie_sd_power_down(&pcie, &port);
+	assert(pcie_module.refs == 0 && dart_module.refs == 0);
+	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
+
+	rc = try_stop_module(&pcie_module);
+	assert(rc == 0 && pcie_module.going);
 	port.power_up_ret = -ETIMEDOUT;
 	mid_stop_prepare_rc = 0;
 	power_up_hook = check_suspend_during_stop;
 	apple_pcie_sd_stop(&pcie);
 	power_up_hook = NULL;
+	apple_pcie_sd_unlist(&port);
+
+	/* Mid-stop prepare was rejected by pcie-apple's notifier */
 	assert(mid_stop_prepare_rc & NOTIFY_STOP_MASK);
 	assert(notifier_to_errno(mid_stop_prepare_rc) == -EBUSY);
+	/* pcie-apple finished teardown cleanly with no dangling notifier */
 	assert(port.sd_off && port.sd_dart == NULL && port.sd_rp_held == NULL);
 	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
-	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
-	assert(module_refs == 1);
 	assert(list_empty(&apple_pcie_sd_ports));
-	assert(apple_pcie_sd_has_retained_dart(&port_np));
-	assert(pm_nb_registered && apple_pcie_sd_pm_nb_registered);
+	assert(!pm_nb_registered && !apple_pcie_sd_pm_nb_registered);
+	assert(pcie_module.refs == 0);
 
-	/* devres cleanup (apple_pcie_sd_unlist) after .remove must keep notifier armed */
-	apple_pcie_sd_unlist(&port);
-	assert(pm_nb_registered && apple_pcie_sd_pm_nb_registered);
+	/* apple-dart now owns the DART hold, pins itself, and blocks every sleep path */
+	assert(dart_state.port_reset_held);
+	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
+	assert(dart_module.refs == 1);
+	assert(try_stop_module(&dart_module) == -EWOULDBLOCK);
+	fw_sleep = false;
+	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
+	assert(dart_force_suspend_calls == 0);
+	fw_sleep = true;
+	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
+	assert(apple_dart_sys_suspend_noirq(&dart_pdev.dev) == -EBUSY);
+	assert(dart_force_suspend_calls == 0);
 
-	/* System suspend and hibernation prepare must be blocked while DART is retained */
-	rc = system_prepare(PM_SUSPEND_PREPARE);
-	assert((rc & NOTIFY_STOP_MASK) && notifier_to_errno(rc) == -EBUSY);
-	rc = system_prepare(PM_HIBERNATION_PREPARE);
-	assert((rc & NOTIFY_STOP_MASK) && notifier_to_errno(rc) == -EBUSY);
-	rc = system_prepare(PM_POST_SUSPEND);
-	assert(rc == NOTIFY_OK && pm_nb_registered);
-
-	/* Reprobe with link still down must keep retained DART, module ref, and sleep block */
+	/* Reload pcie-apple and reprobe with link still DOWN: apple-dart keeps hold & sleep block */
+	pcie_module.going = false;
 	port.sd_started = false;
 	port.sd_off = false;
 	port.link_failed = false;
 	port.linksts = 0;
 	apple_pcie_sd_list(&port);
 	apple_pcie_sd_start(&pcie);
-	assert(apple_pcie_sd_has_retained_dart(&port_np));
+	assert(dart_state.port_reset_held);
 	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
-	assert(module_refs == 1 && pm_nb_registered);
-	rc = system_prepare(PM_SUSPEND_PREPARE);
-	assert((rc & NOTIFY_STOP_MASK) && notifier_to_errno(rc) == -EBUSY);
+	assert(dart_module.refs == 1);
+	fw_sleep = false;
+	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
 
-	/* Cycle 2: second off/remove reclaims retained hold without stacking refs */
+	/* Cycle 2: second off/remove reuses apple-dart's retained hold without stacking refs */
 	INIT_LIST_HEAD(&ep.bus_list);
 	list_add_tail(&ep.bus_list, &sub_bus.devices);
 	real_apple_pcie_sd_power_down(&pcie, &port);
-	assert(port.sd_off && port.sd_dart != NULL);
-	assert(!apple_pcie_sd_has_retained_dart(&port_np));
-	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
-	assert(module_refs == 1);
+	assert(port.sd_off && port.sd_dart == &dart_pdev.dev);
+	assert(dart_pdev.dev.dev_refs == 2 && dart_pdev.dev.rpm_refs == 2);
+	assert(dart_module.refs == 1 && pcie_module.refs == 0);
 
 	port.power_up_ret = -ETIMEDOUT;
 	apple_pcie_sd_stop(&pcie);
-	assert(apple_pcie_sd_has_retained_dart(&port_np));
+	assert(dart_state.port_reset_held);
 	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
-	assert(module_refs == 1 && pm_nb_registered);
-	rc = system_prepare(PM_SUSPEND_PREPARE);
-	assert((rc & NOTIFY_STOP_MASK) && notifier_to_errno(rc) == -EBUSY);
+	assert(dart_module.refs == 1 && !pm_nb_registered);
+	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
 
-	/* Reprobe with link UP balances and releases DART, module ref, and sleep notifier */
+	/* Reload/reprobe with link UP releases apple-dart's hold, module ref, and sleep block */
 	port.sd_started = false;
 	port.sd_off = false;
 	port.link_failed = false;
 	port.linksts = PORT_LINKSTS_UP;
 	apple_pcie_sd_start(&pcie);
-	assert(!apple_pcie_sd_has_retained_dart(&port_np));
+	assert(!dart_state.port_reset_held);
 	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
-	assert(module_refs == 0);
+	assert(dart_module.refs == 0 && pcie_module.refs == 0);
 	assert(port_np.refs == 1);
-	assert(!pm_nb_registered && !apple_pcie_sd_pm_nb_registered);
-	assert(system_prepare(PM_SUSPEND_PREPARE) == NOTIFY_OK);
-
-	/* Control: successful restore on last-port remove drops DART, module ref, and notifier */
-	reset_globals();
-	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
-	port.card_detect = &cd;
-	apple_pcie_sd_list(&port);
-	real_apple_pcie_sd_power_down(&pcie, &port);
-	assert(module_refs == 1 && pm_nb_registered);
-	apple_pcie_sd_stop(&pcie);
-	assert(!port.sd_off && !apple_pcie_sd_has_retained_dart(&port_np));
-	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
-	assert(module_refs == 0);
-	assert(!pm_nb_registered && !apple_pcie_sd_pm_nb_registered);
-	assert(system_prepare(PM_SUSPEND_PREPARE) == NOTIFY_OK);
+	assert(apple_dart_system_suspend(&dart_pdev.dev) == 0);
+	assert(try_stop_module(&dart_module) == 0);
 }
 
 int main(void)
@@ -879,7 +935,7 @@ int main(void)
 	test_work_decisions();
 	test_pm_notify();
 	test_power_down_errors();
-	test_remove_retained_dart_recovery();
+	test_modular_unload_and_retained_dart_recovery();
 	puts("pcie sd-off tests: all cases passed");
 	return 0;
 }
@@ -887,8 +943,12 @@ int main(void)
 
 
 def cut(text, name):
-    m = re.search(r"\n(static[^\n;]*(?:\n)?\b%s\([^;]*?\n\{\n.*?\n\}\n)" % re.escape(name),
-                  text, re.S)
+    m = re.search(
+        r"\n((?:static\s+(?:__maybe_unused\s+)?|(?:int|void)\s+)[^\n;]*(?:\n)?\b%s\([^;]*?\n\{\n.*?\n\}\n)"
+        % re.escape(name),
+        text,
+        re.S,
+    )
     assert m, name
     return m.group(1)
 
@@ -898,13 +958,20 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--mutation", choices=sorted(MUTATIONS))
     args = ap.parse_args()
-    driver = DRIVER.read_text()
-    body = "".join(cut(driver, name) for name in FUNCTIONS)
-    body = body.replace(
+    dart_src = DART_DRIVER.read_text()
+    pcie_src = DRIVER.read_text()
+    dart_body = "\n#define THIS_MODULE (&dart_module)\n" + "".join(
+        cut(dart_src, name) for name in DART_FUNCTIONS
+    ) + "\n#undef THIS_MODULE\n"
+    pcie_body = "\n#define THIS_MODULE (&pcie_module)\n" + "".join(
+        cut(pcie_src, name) for name in PCIE_FUNCTIONS
+    ) + "\n#undef THIS_MODULE\n"
+    pcie_body = pcie_body.replace(
         "static void apple_pcie_sd_power_down(",
         "static void real_apple_pcie_sd_power_down(",
         1,
     )
+    body = dart_body + pcie_body
     if args.mutation:
         a, b = MUTATIONS[args.mutation]
         assert body.count(a) == 1, args.mutation

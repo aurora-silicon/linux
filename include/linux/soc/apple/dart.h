@@ -183,6 +183,12 @@ void apple_dart_clear_host_resumes(struct device *dev);
 int apple_dart_host_resume(struct device *dev);
 /* The same after a sleep entry that stopped its streams: always the whole reset and restore. */
 int apple_dart_host_restart(struct device *dev);
+/*
+ * Retain an active runtime PM hold and block suspend on a DART whose PCIe port
+ * stayed in reset after a failed restore during host removal.
+ */
+int apple_dart_retain_reset_hold(struct device *dev);
+void apple_dart_release_reset_hold(struct device *dev);
 #else
 static inline int apple_dart_quiesce_commands(struct device *dev) { return 0; }
 static inline int apple_dart_resume_commands(struct device *dev) { return 0; }
@@ -198,6 +204,8 @@ static inline int apple_dart_set_host_resumes(struct device *dev) { return -EOPN
 static inline void apple_dart_clear_host_resumes(struct device *dev) {}
 static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
+static inline int apple_dart_retain_reset_hold(struct device *dev) { return -EOPNOTSUPP; }
+static inline void apple_dart_release_reset_hold(struct device *dev) {}
 #endif
 
 /*
