@@ -2119,6 +2119,7 @@ static int t6030_sleep_begin(struct apple_sleep *s)
 	t6030.pcie_host_owned = t6030_pcie_darts_host_owned(s);
 	if (!t6030.pcie_host_owned)
 		return -EBUSY;
+	t6030_first_deep_init(s);
 	return 0;
 }
 
@@ -2162,25 +2163,8 @@ static int t6030_sleep_final_check(struct apple_sleep *s)
 
 static int t6030_sleep_display_off(struct apple_sleep *s)
 {
-	bool first = !t6030.first_entry_done;
-	u32 dwi_before = first ? readl(s->ps + T6030_PS_DWI) : 0;
-
-	t6030_first_deep_init(s);
 	s->regs_staged = true;
 	t6030_ps_at_display_off(s);
-	if (first) {
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(t6030_ps_on_order); i++) {
-			const struct t6030_ps_entry *e =
-				&t6030_ps_entries[t6030_ps_on_order[i]];
-
-			if (!e->aon && e->off == T6030_PS_DWI) {
-				t6030.ps_on_saved[i] = dwi_before;
-				break;
-			}
-		}
-	}
 	return 0;
 }
 
