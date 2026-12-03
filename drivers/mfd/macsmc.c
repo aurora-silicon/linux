@@ -761,8 +761,9 @@ static int apple_smc_probe(struct platform_device *pdev)
 	apple_smc_init_state(smc);
 	smc->dev = &pdev->dev;
 	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
-	smc->saved_enabled = apple_t6050_sleep_described() &&
-		of_device_is_compatible(dev->of_node, "apple,t6050-smc");
+	smc->saved_enabled = (apple_t6050_sleep_described() &&
+		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
+		apple_sleep_smc_policy_described();
 	if (smc->saved_enabled)
 		smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
 	/*
@@ -1797,6 +1798,19 @@ static int apple_smc_sleep_saved_pmvc(void *data)
 	return 0;
 }
 
+static void apple_smc_sleep_until_before_slpa(void *data, u32 us)
+{
+	struct apple_smc *smc = data;
+	const struct apple_sleep_smc_policy *p = smc->sleep_policy;
+	u64 answered;
+
+	if (!p || !smc->sleep_warned)
+		return;
+	answered = smc->saved_pmvc_sent ? smc->saved_pmvc_at : smc->sleep_pmvc_at;
+	if (p->pmvc_to_slpa_us > us)
+		apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us - us);
+}
+
 static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
 	.begin = apple_smc_sleep_saved_begin,
 	.check = apple_smc_sleep_saved_check,
@@ -1805,6 +1819,7 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
 	.end = apple_smc_sleep_saved_end,
 	.woken = apple_smc_sleep_saved_woken,
 	.pmvc = apple_smc_sleep_saved_pmvc,
+	.until_before_slpa = apple_smc_sleep_until_before_slpa,
 };
 
 /*
@@ -1884,6 +1899,7 @@ static int apple_smc_prepare_policy(struct apple_smc *smc)
 	ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), p->pmvc);
 	if (ret)
 		return ret;
+	smc->sleep_pmvc_at = __arch_counter_get_cntpct();
 	return apple_sleep_smc_register_saved(smc->dev, &apple_smc_saved_ops, smc);
 }
 

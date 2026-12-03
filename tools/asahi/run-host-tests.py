@@ -313,6 +313,21 @@ ASAHI_TESTS = {
                                      'no-fabric-lock', 'no-suspend-fabric-lock',
                                      'no-resume-check', 'no-suspend-check',
                                      'no-stale-dptx-release'), []),
+    # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
+    'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
+                                     'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
+                                     'skip-split'), []),
+    # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
+    'dcp-s2r-primary-ext-tests.py': [([], PASS)]
+        + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
+                                     'ignore-hdmia', 'ignore-secure-port',
+                                     'early-pm-register'), []),
+    # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
+    'dcp-s2r-ext-idle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
+                                     'mark-live-crashed', 'skip-idle-undo',
+                                     'skip-fixed-hdmi-reconnect'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
@@ -638,6 +653,8 @@ ASAHI_TESTS = {
     't6030-pmp-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6030-pmp-graph-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-pmp-supplier-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    't6030-sleep-qblk-tests.py': [([], PASS)]
+        + mutations('--mutation', ('pcie-dart-offset',), []),
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],

@@ -618,6 +618,12 @@ struct apple_sleep_ops {
 	void (*cpu_down)(struct apple_sleep *s, u64 mpidr);
 	/* Optional: past the point of no return, between ANS's stop and SIO's */
 	void (*after_ans)(struct apple_sleep *s);
+	/* Optional: past the point of no return, between SIO's stop and the PMP's */
+	void (*after_early)(struct apple_sleep *s);
+	/* Optional: if the boot core's last WFI returns, re-issue the commit sequence */
+	void (*wfi_again)(struct apple_sleep *s);
+	/* Optional: power domain kept across sleep by the SoC provider */
+	bool (*domain_kept)(struct apple_sleep *s, int off);
 
 	/* Pure bounded planning only; no register read/write or entry authorization. */
 	int (*plan_complex_request)(u32 observed, u32 *request);
@@ -700,6 +706,17 @@ struct apple_sleep_soc {
 	 */
 	bool display_no_restart;
 	bool strict_gate_inventory;
+	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
+	bool gate_fail_closed;
+	/* Write all CPU cluster start words (BIT(core) to target, 0 to others). */
+	bool cpu_start_every_cluster;
+	/* APCIE_SYS_GP is the GP PCIe host's own domain, separate from ANS (APCIE_SYS_ST). */
+	bool gp_host_apart;
+	/*
+	 * A failed commit-time coprocessor stop leaves its run bit alone for the profile to
+	 * halt on.
+	 */
+	bool failed_stop_ends_sleep;
 	/*
 	 * No PMP runs and its report is disabled: the PTD entries the commit drops have no
 	 * report driver to take them from. A board whose report is enabled still takes them.
@@ -1990,17 +2007,34 @@ static void apple_sleep_coproc_stop(struct apple_sleep *s, struct apple_sleep_co
 	c->stop_ret = c->last_stop ? c->last_stop(c->data) : 0;
 	if (s->soc->regions && c->pcie_ans && c->stop_ret)
 		s->ans_m5_wake_error = -EIO;
+	if (c->stop_ret && s->soc->failed_stop_ends_sleep) {
+		c->stopped = true;
+		return;
+	}
 	apple_sleep_coproc_run_off(c);
+}
+
+/* After commit-time stops: a coprocessor whose last stop failed in this sleep, or NULL */
+static struct apple_sleep_coproc *apple_sleep_coprocs_stop_failed(void)
+{
+	int i;
+
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
+
+		if (c->dev && c->ready && c->stopped && c->stop_ret)
+			return c;
+	}
+	return NULL;
 }
 
 static void apple_sleep_coprocs_stop(struct apple_sleep *s, bool first)
 {
 	/*
-	 * Slot order, except that T6050's second pass stops ANS before the rest, as macOS
-	 * does on the M5.
-	 * The ANS owner registers at its .suspend, after the PMP's probe-time slot.
+	 * Slot order, except that the second pass of T6050, or of a SoC with an after_early
+	 * step, stops ANS, then the early ones (SIO), then the rest (PMP), as macOS does.
 	 */
-	bool ans_first = s->soc->regions && !first;
+	bool ans_first = (s->soc->regions || s->soc->ops->after_early) && !first;
 	int pass, i;
 
 	if (first)
@@ -2009,6 +2043,8 @@ static void apple_sleep_coprocs_stop(struct apple_sleep *s, bool first)
 	for (pass = ans_first ? 0 : 2; pass < 3; pass++) {
 		if (ans_first && pass == 1 && s->soc->ops->after_ans)
 			s->soc->ops->after_ans(s);
+		if (ans_first && pass == 2 && s->soc->ops->after_early)
+			s->soc->ops->after_early(s);
 		for (i = 0; i < SLEEP_COPROCS; i++) {
 			struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
 
@@ -3015,7 +3051,14 @@ static int sleep_cpu_on(u64 mpidr)
 	}
 
 	writel(sleep_cpu_start_bit(s, mpidr), s->cpu_start + CPU_START_SYS);
-	writel(BIT(core), s->cpu_start + CPU_START_CLUSTER(cluster));
+	if (s->soc->cpu_start_every_cluster) {
+		unsigned int c;
+
+		for (c = 0; c < s->soc->cpu_clusters; c++)
+			writel(c == cluster ? BIT(core) : 0, s->cpu_start + CPU_START_CLUSTER(c));
+	} else {
+		writel(BIT(core), s->cpu_start + CPU_START_CLUSTER(cluster));
+	}
 
 	if (!trace)
 		return 0;
@@ -3269,6 +3312,20 @@ bool apple_sleep_domain_is_down(struct device_node *pd)
 	return down && test_bit(bit, down);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_domain_is_down);
+
+bool apple_sleep_domain_kept(struct device_node *pd)
+{
+	struct apple_sleep *s = apple_sleep;
+	int off;
+
+	if (!s || !s->soc->ops->domain_kept || !pm_suspend_via_firmware())
+		return false;
+	off = sleep_ps_offset(s, pd);
+	if (off < 0)
+		return false;
+	return s->soc->ops->domain_kept(s, off);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_domain_kept);
 
 /*
  * After a refused sleep, the sleep engine's own restart of a firmware's CPU whose domain shares
@@ -3630,9 +3687,9 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 		if (!c) {
 			dev_warn(s->dev, "%s isn't in this tree\n",
 				 coprocs[i].path ?: coprocs[i].compatible);
-			if (s->soc->strict_gate_inventory) {
+			if (s->soc->strict_gate_inventory || s->soc->gate_fail_closed) {
 				g = &s->gate[s->gate_count++];
-				g->name = coprocs[i].compatible;
+				g->name = coprocs[i].path ?: coprocs[i].compatible;
 				g->bound = false;
 				g->strict_unbound = true;
 			}
@@ -3712,6 +3769,11 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 				dev_err(s->dev, "%s runs unbound: control %#x status %#x\n", g->name,
 					readl(g->asc + ASC_CPU_CONTROL),
 					readl(g->asc + ASC_CPU_STATUS));
+				running++;
+			} else if (g->must_stop && s->soc->gate_fail_closed &&
+				   (!g->asc || !g->ps)) {
+				dev_err(s->dev, "%s unbound and run state cannot be read\n",
+					g->name);
 				running++;
 			}
 			if (g->strict_unbound)
@@ -3903,17 +3965,33 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	}
 
 	sleep_note(s, 0x22);
-	/* ANS's link needs these after a real power loss. */
-	if (idled && !s->soc->regions && !s->apcie_phy_tunable) {
-		dev_err(s->dev, "refused: no tunables to bring ANS's PCIe block back\n");
-		refused = true;
-	}
+	if (s->soc->gp_host_apart) {
+		dev_dbg(s->dev, "ANS %#x, APCIE_SYS_GP %#x\n",
+			readl(sleep_power_reg(s, d->ans)),
+			readl(sleep_power_reg(s, d->apcie_sys_gp)));
+		if (!idled) {
+			if (d->ans && sleep_ps_on(s, d->ans)) {
+				dev_err(s->dev, "refused: ANS is on with no driver to stop it\n");
+				refused = true;
+			}
+		} else if (d->ans && !sleep_ps_on(s, d->ans) && !s->apcie_phy_tunable) {
+			dev_err(s->dev,
+				"refused: ANS's link has no verified restore after a real sleep\n");
+			refused = true;
+		}
+	} else {
+		/* ANS's link needs these after a real power loss. */
+		if (idled && !s->soc->regions && !s->apcie_phy_tunable) {
+			dev_err(s->dev, "refused: no tunables to bring ANS's PCIe block back\n");
+			refused = true;
+		}
 
-	/* Only ANS's driver can stop it, and it doesn't come back without a real sleep. */
-	if (!idled && ((d->ans && sleep_ps_on(s, d->ans)) ||
-		       (d->apcie_sys_gp && sleep_ps_on(s, d->apcie_sys_gp)))) {
-		dev_err(s->dev, "refused: ANS or PCIe is on with no driver to stop it\n");
-		refused = true;
+		/* Only ANS's driver can stop it, and it doesn't come back without a real sleep. */
+		if (!idled && ((d->ans && sleep_ps_on(s, d->ans)) ||
+			       (d->apcie_sys_gp && sleep_ps_on(s, d->apcie_sys_gp)))) {
+			dev_err(s->dev, "refused: ANS or PCIe is on with no driver to stop it\n");
+			refused = true;
+		}
 	}
 
 	sleep_note(s, 0x23);
@@ -5284,17 +5362,18 @@ static bool sleep_ps_dropped(u32 saved, u32 woke)
  * macOS's wake words first, in its order, whatever they read, if Linux had them on. Then
  * any other domain the wake left otherwise, a second time for one whose parent came later.
  */
-static void sleep_ps_rewake(struct apple_sleep *s)
+/* In a wake order: a word of "ps-aon"; the others are of "ps" */
+#define SLEEP_PS_WAKE_AON	BIT(31)
+
+static void sleep_ps_rewake_begin(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
 	const u32 *all = soc->ps_all.offset, *aon = soc->ps_aon_all.offset;
 	unsigned int n = soc->ps_all.count, naon = soc->ps_aon_all.count;
-	bool *redo = s->ps_late, *redo_aon = s->ps_aon_late;
-	bool *done = s->ps_done, *done_aon = s->ps_aon_done;
-	int i, j, pass;
+	int i;
 
-	memset(done, 0, n * sizeof(*done));
-	memset(done_aon, 0, naon * sizeof(*done_aon));
+	memset(s->ps_done, 0, n * sizeof(*s->ps_done));
+	memset(s->ps_aon_done, 0, naon * sizeof(*s->ps_aon_done));
 	memset(s->ps_late, 0, n * sizeof(*s->ps_late));
 	memset(s->ps_aon_late, 0, naon * sizeof(*s->ps_aon_late));
 	s->ps_rewoken = 0;
@@ -5303,25 +5382,63 @@ static void sleep_ps_rewake(struct apple_sleep *s)
 		s->ps_woke[i] = readl(sleep_power_reg(s, all[i]));
 	for (i = 0; i < naon; i++)
 		s->ps_aon_woke[i] = readl(s->ps_aon + aon[i]);
+}
 
-	for (j = 0; j < soc->ps_wake_order.count; j++) {
-		i = sleep_ps_find(all, n, soc->ps_wake_order.offset[j]);
-		if (i < 0 || !FIELD_GET(PS_TARGET, s->ps_commit[i]))
-			continue;
-		done[i] = true;
-		s->ps_rewoken++;
-		if (sleep_ps_restore(sleep_power_reg(s, all[i]), s->ps_commit[i]))
-			redo[i] = true;
+static void sleep_ps_rewake_words(struct apple_sleep *s, const struct apple_sleep_words *order,
+				  bool aon)
+{
+	const struct apple_sleep_soc *soc = s->soc;
+	int i, j;
+
+	for (j = 0; j < order->count; j++) {
+		u32 offset = order->offset[j] & ~SLEEP_PS_WAKE_AON;
+
+		if (aon || (order->offset[j] & SLEEP_PS_WAKE_AON)) {
+			i = sleep_ps_find(soc->ps_aon_all.offset, soc->ps_aon_all.count, offset);
+			if (i < 0 || s->ps_aon_done[i] ||
+			    !FIELD_GET(PS_TARGET, s->ps_aon_commit[i]))
+				continue;
+			s->ps_aon_done[i] = true;
+			s->ps_rewoken++;
+			if (sleep_ps_restore(s->ps_aon + offset, s->ps_aon_commit[i]))
+				s->ps_aon_late[i] = true;
+		} else {
+			i = sleep_ps_find(soc->ps_all.offset, soc->ps_all.count, offset);
+			if (i < 0 || s->ps_done[i] || !FIELD_GET(PS_TARGET, s->ps_commit[i]))
+				continue;
+			s->ps_done[i] = true;
+			s->ps_rewoken++;
+			if (sleep_ps_restore(sleep_power_reg(s, offset), s->ps_commit[i]))
+				s->ps_late[i] = true;
+		}
 	}
-	for (j = 0; j < soc->ps_aon_wake_order.count; j++) {
-		i = sleep_ps_find(aon, naon, soc->ps_aon_wake_order.offset[j]);
-		if (i < 0 || !FIELD_GET(PS_TARGET, s->ps_aon_commit[i]))
-			continue;
-		done_aon[i] = true;
-		s->ps_rewoken++;
-		if (sleep_ps_restore(s->ps_aon + aon[i], s->ps_aon_commit[i]))
-			redo_aon[i] = true;
+}
+
+static void sleep_ps_rewake_settle(struct apple_sleep *s)
+{
+	const u32 *all = s->soc->ps_all.offset, *aon = s->soc->ps_aon_all.offset;
+	int i, pass;
+
+	for (pass = 0; pass < PS_REWAKE_PASSES; pass++) {
+		for (i = 0; i < s->soc->ps_all.count; i++)
+			if (s->ps_late[i])
+				s->ps_late[i] = sleep_ps_restore(sleep_power_reg(s, all[i]),
+								 s->ps_commit[i]);
+		for (i = 0; i < s->soc->ps_aon_all.count; i++)
+			if (s->ps_aon_late[i])
+				s->ps_aon_late[i] = sleep_ps_restore(s->ps_aon + aon[i],
+								     s->ps_aon_commit[i]);
 	}
+}
+
+static void sleep_ps_rewake_rest(struct apple_sleep *s)
+{
+	const struct apple_sleep_soc *soc = s->soc;
+	const u32 *all = soc->ps_all.offset, *aon = soc->ps_aon_all.offset;
+	unsigned int n = soc->ps_all.count, naon = soc->ps_aon_all.count;
+	bool *redo = s->ps_late, *redo_aon = s->ps_aon_late;
+	bool *done = s->ps_done, *done_aon = s->ps_aon_done;
+	int i, pass;
 
 	for (pass = 0; pass < PS_REWAKE_PASSES; pass++) {
 		for (i = 0; i < n; i++) {
@@ -5351,6 +5468,14 @@ static void sleep_ps_rewake(struct apple_sleep *s)
 		s->ps_rewake_timeouts += redo[i];
 	for (i = 0; i < naon; i++)
 		s->ps_rewake_timeouts += redo_aon[i];
+}
+
+static void sleep_ps_rewake(struct apple_sleep *s)
+{
+	sleep_ps_rewake_begin(s);
+	sleep_ps_rewake_words(s, &s->soc->ps_wake_order, false);
+	sleep_ps_rewake_words(s, &s->soc->ps_aon_wake_order, true);
+	sleep_ps_rewake_rest(s);
 }
 
 /*
@@ -6080,6 +6205,8 @@ static void __noreturn sleep_boot_wfi(struct apple_sleep *s)
 			t8142_wfi_returned(s, t0, &noted);
 		s->soc->ops->aic_ack();
 		write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+		if (s->soc->ops->wfi_again)
+			s->soc->ops->wfi_again(s);
 	}
 }
 
@@ -6619,6 +6746,13 @@ static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 		&s->smc_idle_sent, &s->smc_idle_ack);
 }
 
+static void apple_sleep_smc_until_before_slpa(struct apple_sleep *s, u32 us)
+{
+	if (s->smc.dev && s->smc.held && s->smc.saved_ops &&
+	    s->smc.saved_ops->until_before_slpa)
+		s->smc.saved_ops->until_before_slpa(s->smc.data, us);
+}
+
 static void apple_sleep_enter_cleanup(struct apple_sleep *s)
 {
 	if (s->regs_staged)
@@ -6745,6 +6879,10 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (ret)
 			panic("Apple SEP refused after the always-on GPU stop: %d", ret);
 	} else if (!ret) {
+		if (s->soc->ops->before_enclave) {
+			s->regs_staged = true;
+			s->soc->ops->before_enclave(s);
+		}
 		ret = apple_sleep_enclave_stop(s);
 	}
 	if (ret) {
@@ -8409,8 +8547,12 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 		missing++;
 	}
 
-	/* Only the region-based SoCs bring ANS's PCIe block back without them. */
-	if (!s->soc->regions && s->soc->ps.ans && !s->apcie_phy_tunable) {
+	/*
+	 * Only the region-based SoCs bring ANS's PCIe block back without them. One with its GP
+	 * PCIe host apart needs them for an ANS that is off, which apple_sleep_refuse() checks.
+	 */
+	if (!s->soc->regions && !s->soc->gp_host_apart && s->soc->ps.ans &&
+	    !s->apcie_phy_tunable) {
 		dev_warn(s->dev, "deep sleep: no PCIe tunables for ANS, its PCIe block can't come back\n");
 		missing++;
 	}
@@ -10686,6 +10828,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8103.h"
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
+#include "sleep-t6030.h"
 
 /*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a
@@ -10702,6 +10845,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
+	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
 	{ }
 };
 

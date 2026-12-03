@@ -31,6 +31,7 @@ struct apple_sleep_domains {
 struct apple_sleep_soc {
 	unsigned int ndisp;
 	bool display_power_dt;
+	bool gp_host_apart;
 	const void *regions;
 	struct apple_sleep_domains ps;
 };

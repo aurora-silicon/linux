@@ -133,7 +133,7 @@ int main(void){
     check(apple_idle_driver.state_count==(EXPECT_FIXED?2:1));
     check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==expected);
     check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==expected);
-    check(tick_freeze_depth==0&&!frozen);check(deep==0&&pm==0);
+    check(tick_freeze_depth==0&&!frozen&&system_state==SYSTEM_RUNNING);check(deep==0&&pm==0);
     check(local_suspend==expected&&local_resume==expected);
     if(EXPECT_FIXED){
         check(apple_idle_driver.states[1].enter==apple_enter_wfi_park);

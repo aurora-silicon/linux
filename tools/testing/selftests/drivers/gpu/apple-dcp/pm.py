@@ -512,7 +512,8 @@ struct cd321x {
 static struct fwnode_handle connector;
 static int mux_error, notifier_error, switch_error;
 static bool mux_transient;
-static int ports,altmodes,muxes,switches,notifiers,stop_calls;
+static int ports,altmodes,muxes,switches,notifiers;
+static int stop_calls __attribute__((unused));
 struct typec_thunderbolt_switch;
 static bool keep_waiting=true;
 static bool cd321x_tbt_switch_keep_waiting(struct device *d) { (void)d;return keep_waiting; }
