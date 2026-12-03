@@ -946,19 +946,17 @@ impl SharedComputeUmaInner {
         self.outstanding.fetch_add(count, Ordering::AcqRel);
     }
 
-    /// `count` commands retired cleanly; returns whether that drained the manager.
-    pub(crate) fn note_retired(&self, count: u32) -> bool {
+    /// `count` commands retired cleanly.
+    pub(crate) fn note_retired(&self, count: u32) {
         let left = self.outstanding().saturating_sub(count);
         self.outstanding.store(left, Ordering::Release);
-        left == 0
     }
 
     /// Initialises slot record `rec` for this manager, which has no command in flight: the
     /// manager image with the allocator cursors at their seed and COMPLETED at the host's
     /// submission count, so the firmware's next completion lines up with the next submission.
-    /// The firmware never writes a displaced or lost binding back (it saves a manager only at a
-    /// completion with COMPLETED equal to `*counter`, which the in-flight hold prevents), so the
-    /// hardware cursors of a manager that ran before are gone. Its pool is drained, and cursors
+    /// The cursors the firmware saved into a record another manager displaced since are not
+    /// host-readable, so they are not carried over. The pool is drained, and cursors
     /// at their seed describe its freelist exactly while the freelist still holds the seed
     /// ([`super::slots::uma_seed_intact`]) and the slot ledger's seed generation `seed_gen`
     /// has not advanced since the last seed or check. Otherwise seed the freelist afresh with

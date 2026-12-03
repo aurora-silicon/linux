@@ -1662,35 +1662,12 @@ impl Firmware {
             }
             if f.computes != 0 {
                 // UMA residency: this manager's commands (or this flight's private units) are
-                // done. A drained manager drops `*counter` from the in-flight hold to its
-                // submissions, so an idle manager's counter equals COMPLETED; it stays bound
-                // until another record or descriptor takes the slot (`Slots::bind_compute_uma`).
-                let drained = f.job.resources.shared_compute_uma().is_some_and(|shared| {
+                // done. The firmware saves and unbinds a manager with its last command.
+                if let Some(shared) = f.job.resources.shared_compute_uma() {
                     self.slots
-                        .retire_compute_uma(&timestamp_claims, shared, f.computes)
-                });
-                self.slots.retire_private_uma(&timestamp_claims);
-                let released = f
-                    .job
-                    .resources
-                    .shared_compute_uma()
-                    .filter(|_| drained)
-                    .map(|shared| {
-                        shared
-                            .counter
-                            .w64(0, shared.submitted.load(Ordering::Acquire))
-                    });
-                if let Some(Err(error)) = released {
-                    self.retain(&f.job);
-                    complete(done, &f.job, Err(error));
-                    for j2 in f.group.iter() {
-                        self.retain(j2);
-                        complete(done, j2, Err(error));
-                    }
-                    self.fail_stop(error, done);
-                    core::mem::forget(f);
-                    return;
+                        .retire_compute_uma(&timestamp_claims, shared, f.computes);
                 }
+                self.slots.retire_private_uma(&timestamp_claims);
                 let p = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
                 for &stamp in &f.cstamp[..(f.computes as usize).min(f.cstamp.len())] {
                     self.recovery.last_retired.push(p, stamp);

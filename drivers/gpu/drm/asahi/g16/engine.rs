@@ -2270,19 +2270,20 @@ impl Firmware {
         Ok(waits)
     }
 
-    /// Once per publication pass, before anything is posted. A compute UMA manager left bound
-    /// under the in-flight hold keeps its allocator cursors only in the hardware
-    /// (`Slots::bind_compute_uma`), so a GPU power-off drops them.
+    /// Once per publication pass, before anything is posted. The firmware saves a compute UMA
+    /// manager's allocator cursors into its record when it drains (`Slots::bind_compute_uma`).
+    /// A GPU power-off between its jobs still makes the host rebuild the record rather than rely
+    /// on that save.
     ///
-    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false),
-    /// the GPU cannot lose a bound manager while idle: nothing is invalidated here, and only a
-    /// system sleep or a recovery invalidates. When the firmware may power the GPU off on its
-    /// own, there is no qualified witness of a power loss yet (such as a firmware power-loss
-    /// generation, or a power hold spanning this check through the firmware's consumption of
-    /// the next kick). So every pass that finds nothing in flight, after retiring what it can,
-    /// with a shared manager held, invalidates them all, and their next commands rebuild their
-    /// records. A flight in flight keeps the GPU busy, so a pass with work in flight
-    /// invalidates nothing, nor does one while no shared manager is held (render-only work).
+    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false)
+    /// nothing is invalidated here, and only a system sleep or a recovery invalidates. When the
+    /// firmware may power the GPU off on its own, there is no qualified witness of a power loss
+    /// yet (such as a firmware power-loss generation, or a power hold spanning this check through
+    /// the firmware's consumption of the next kick). So every pass that finds nothing in flight,
+    /// after retiring what it can, with a shared manager used since the last invalidation,
+    /// invalidates them all, and their next commands rebuild their records. A flight in flight
+    /// keeps the GPU busy, so a pass with work in flight invalidates nothing, nor does one
+    /// without shared compute (render-only work).
     fn note_gpu_idle_if_any(&mut self) {
         if !self.session.idle_power_off()
             || !self.engine.flights.is_empty()
@@ -3559,15 +3560,15 @@ impl Firmware {
                     if f.claims.slot_count != 0 {
                         let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
                         shared.submitted.store(tail_sub, Ordering::Release);
-                        // The in-flight hold keeps the manager bound between its jobs: *counter
-                        // stays one past the submissions, so the firmware does not save and
-                        // unbind the manager when this command finishes, and its next job finds
-                        // the cursors still in the hardware (`Slots::bind_compute_uma`).
-                        // `retire_oldest` writes the counter back once the manager drained, so
-                        // an idle manager's counter equals COMPLETED, as in the macOS 26B123
-                        // procs-d8 snapshot (all eight managers). `prefix_compute` reserved the
-                        // count.
-                        shared.counter.w64(0, tail_sub.saturating_add(1))?;
+                        // *counter is the submission count. A later queued command keeps the
+                        // manager bound; its last command completes with COMPLETED equal to
+                        // *counter, so the firmware saves and unbinds it. Never hold the counter
+                        // past the submissions: that leaves a drained manager bound after its VM
+                        // is idle or gone, and the slot's next user (a private SCS unit, or
+                        // another VM) then displaces it without a save (linux#3707). An idle
+                        // manager's counter equals COMPLETED on macOS 26B123 too (procs-d8
+                        // snapshot, all eight managers).
+                        shared.counter.w64(0, tail_sub)?;
                     }
                 } else {
                     for m in 0..f.claims.slot_count as usize {
@@ -3803,8 +3804,6 @@ impl Firmware {
             let base = shared.submitted.load(Ordering::Acquire);
             pf.uma_delta = pf.uma_delta.checked_add(1).ok_or(EOVERFLOW)?;
             let submitted = base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?;
-            // Room for the in-flight hold on top of this submission (publication below).
-            submitted.checked_add(1).ok_or(EOVERFLOW)?;
             (
                 base,
                 submitted,
