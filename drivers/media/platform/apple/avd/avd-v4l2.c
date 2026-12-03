@@ -37,11 +37,15 @@ static bool avd_image_fmt_changed(struct avd_ctx *ctx,
 	return ctx->image_fmt != image_fmt;
 }
 
-/* The Apple frame-params backend has no Interchange output path. */
+/*
+ * The Apple frame-params backend has no Interchange output path, and only
+ * decoders with a measured Interchange layout offer it.
+ */
 static bool avd_capture_fmt_supported(struct avd_ctx *ctx, u32 fourcc)
 {
 	return !avd_fmt_is_interchange(fourcc) ||
-	       !avd_backend_is_apple(ctx->dev);
+	       (ctx->dev->variant->interchange &&
+		!avd_backend_is_apple(ctx->dev));
 }
 
 /*

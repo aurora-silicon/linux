@@ -277,6 +277,12 @@ struct avd_variant {
 	u32 submit_queue_max_offset;
 	u32 submit_queue_status_offset;
 	unsigned int quirks;
+	/*
+	 * The Interchange (AX12, AX03) tile and metadata sizes in fill_ix_comp()
+	 * were measured on this decoder. Other decoders do not offer the formats
+	 * until a capture there confirms the layout.
+	 */
+	bool interchange;
 };
 
 struct avd_dev {
