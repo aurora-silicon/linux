@@ -9327,14 +9327,14 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 
 	if (READ_ONCE(dart->host_off))
 		return 0;
-	ret = apple_dart_display_dark_enter(dart);
-	if (ret)
-		return ret;
-	if (!dart->display_saved) {
+	if (!READ_ONCE(dart->display_dark)) {
 		apple_dart_save_state(dart);
 		dart->display_enable = readl(dart->regs + DART_T8110_ENABLE_STREAMS);
 		dart->display_saved = true;
 	}
+	ret = apple_dart_display_dark_enter(dart);
+	if (ret)
+		return ret;
 	for_each_set_bit(sid, &bits, dart->num_streams)
 		writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
 	if (flush) {
@@ -9352,6 +9352,16 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 	return 0;
 }
 
+int apple_dart_display_streams_saved(struct device *dev, u32 streams, bool on, bool flush)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (!dart)
+		return -ENODEV;
+	return apple_dart_t8112_display_streams(dart, streams, on, flush);
+}
+EXPORT_SYMBOL_GPL(apple_dart_display_streams_saved);
+
 int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool flush)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -9362,8 +9372,7 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 
 	if (dart->hw->type == DART_T8020)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
-	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8122-dart"))
+	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
 		return apple_dart_t8112_display_streams(dart, streams, on, flush);
 
 	if (on) {
