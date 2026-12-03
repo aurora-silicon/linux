@@ -211,15 +211,20 @@ static inline struct workqueue_struct *psi_avgs_work_wq(void)
 	return wq ? wq : system_power_efficient_wq;
 }
 
+/*
+ * Align avgs_work expirations to a single timer-wheel bucket boundary across
+ * all active cgroups.  Choose a power-of-two period >= PSI_FREQ (512 jiffies
+ * = 2.048 s at HZ=250) that is a multiple of LVL_GRAN(2) (64 jiffies), and
+ * target (K * period - 1): calc_index() rounds ((expires >> LVL_SHIFT(lvl))
+ * + 1) << LVL_SHIFT(lvl), so Level 0, Level 1, and Level 2 timers all land
+ * in the exact same K * period bucket instead of splitting across wheel
+ * levels or skipping a 2 s period when delay == PSI_FREQ (2*HZ + 1).
+ */
 static unsigned long psi_avgs_align_delay(unsigned long delay)
 {
-	unsigned long period = 2 * HZ;
+	unsigned long period = roundup_pow_of_two(PSI_FREQ);
 	unsigned long j0 = jiffies;
-	unsigned long target = j0 + delay;
-	unsigned long rem = target % period;
-
-	if (rem)
-		target += period - rem;
+	unsigned long target = round_up(j0 + delay + 1, period) - 1;
 
 	return target - j0;
 }
