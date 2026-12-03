@@ -68,6 +68,10 @@ ASAHI_TESTS = {
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
+    'xe-16k-nonposted-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
+                                   'emit-pte-page-size', 'query-min-align-4k',
+                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
