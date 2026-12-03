@@ -22,8 +22,19 @@
 	firmware-name = "apple/tpmtfw-j516c.bin";
 };
 
+&port00 {
+	/* CLKREQ# routed on AP GPIO 0 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
+&port01 {
+	/* CLKREQ# routed on AP GPIO 1 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
 &wifi0 {
 	brcm,board-type = "apple,jura";
+	wakeup-source;
 };
 
 &bluetooth0 {
@@ -71,5 +82,75 @@
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6031-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
+	};
+};
+
+&smc {
+	apple,sleep-wake-type;
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
+};
+
+&jack_codec {
+	cirrus,sleep-quiesce;
+};
+
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&hpm0 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
 	};
 };

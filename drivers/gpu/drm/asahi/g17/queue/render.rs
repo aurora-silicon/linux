@@ -180,6 +180,33 @@ struct Active {
     stamps_owed: bool,
 }
 
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.packet.context.dec_render_active();
+    }
+}
+
+/// A render packet parked for replay after GPU recovery. Holds the context's
+/// `render_active` count across `active -> replay -> republish/fail/drop` so
+/// `compute_direct()` never mistakes a context with parked replay renders for
+/// render-idle.
+struct ParkedReplay {
+    packet: Arc<Packet>,
+}
+
+impl ParkedReplay {
+    fn new(packet: Arc<Packet>) -> Self {
+        packet.context.inc_render_active();
+        Self { packet }
+    }
+}
+
+impl Drop for ParkedReplay {
+    fn drop(&mut self) {
+        self.packet.context.dec_render_active();
+    }
+}
+
 /// A firmware-retired, unexecuted group must hold on two observations this far
 /// apart before it is republished; a single sample may straddle an update.
 const ABANDON_GRACE_NS: u64 = 2_000_000;
@@ -257,7 +284,7 @@ pub(crate) struct Pair {
     context_update: bool,
     /// Retired, never-executed groups awaiting republication on this pair, in
     /// their original order. Nothing else is prepared on the pair before them.
-    replay: Tracker<Arc<Packet>>,
+    replay: Tracker<ParkedReplay>,
     /// Recovery generation of this pair's last executed retirement.
     executed_generation: Option<u64>,
     /// When the oldest parked group was parked or the last one republished.
@@ -484,13 +511,13 @@ impl Pair {
         self.replay.len() != 0 && crate::g17::timeout::background_stalled(self.replay_since, now)
     }
     pub(crate) fn replay_front(&self) -> Option<Arc<Packet>> {
-        self.replay.front().cloned()
+        self.replay.front().map(|parked| parked.packet.clone())
     }
     pub(crate) fn finish_replay(&mut self, packet: &Arc<Packet>) -> Result {
         if !self
             .replay
             .front()
-            .is_some_and(|front| Arc::ptr_eq(front, packet))
+            .is_some_and(|front| Arc::ptr_eq(&front.packet, packet))
         {
             return Err(EIO);
         }
@@ -522,7 +549,7 @@ impl Pair {
             || self
                 .replay
                 .front()
-                .is_some_and(|front| !Arc::ptr_eq(front, packet))
+                .is_some_and(|front| !Arc::ptr_eq(&front.packet, packet))
             || !Arc::ptr_eq(&self.memory.context, &packet.context)
             || !packet.context.is_current()
         {
@@ -599,7 +626,7 @@ impl Pair {
             heapmeta_va: target.heap,
             tpc_va: self.memory.target.tpc_va(),
             tpc_size: layout.tpc_size as u64,
-            gtp_va: self.memory.target.gtp_va(&layout)?,
+            gtp_va: self.memory.target.gtp_va(ordinal, &layout)?,
             deflake_va: deflake,
             ta_status_va: ta_status,
             mesh_storage,
@@ -885,8 +912,10 @@ impl Pair {
         let parents = self.kicks.each_ref().map(kick::Queue::parent);
         let work = packet.completion.work_state()?;
         // A channel moves to this pair only after every publication made through it is
-        // visible on both of its rings (the stamps cover ordinal + 1).
-        let work_slot = work.render_channel(self.slot, |old, published| {
+        // visible on both of its rings (the stamps cover ordinal + 1). Once the G17P queue
+        // records carry a work slot, only that channel serves this graph.
+        let required = self.memory.graph.work_slot;
+        let work_slot = work.render_channel(self.slot, required, |old, published| {
             host.stamps(old).is_ok_and(|stamps| {
                 stamps.into_iter().all(|stamp| retirement::stamp_covers(stamp, published))
             })
@@ -1272,6 +1301,7 @@ impl Pair {
         let pm_submission = memory.manager.prepare_submission()?;
         let published = host.next_publication()?;
         packet.note_ordinal(published);
+        packet.context.inc_render_active();
         self.active
             .push(Active {
                 published,
@@ -1867,7 +1897,9 @@ impl Pair {
             .any(|active| active.stamps_owed && Arc::ptr_eq(&active.packet, packet))
     }
     pub(crate) fn replay_contains(&self, packet: &Arc<Packet>) -> bool {
-        self.replay.iter().any(|replay| Arc::ptr_eq(replay, packet))
+        self.replay
+            .iter()
+            .any(|replay| Arc::ptr_eq(&replay.packet, packet))
     }
     pub(crate) fn take_deferred_timeout(&self) -> Option<(Arc<Packet>, Error)> {
         self.active.iter().find_map(|active| {
@@ -2418,9 +2450,9 @@ impl Pair {
     }
     /// The oldest parked group precedes a command waiting through `through`.
     pub(crate) fn replay_through(&self, through: Option<u64>) -> bool {
-        self.replay
-            .front()
-            .is_some_and(|packet| crate::g17::job::Order::contains(through, packet.order.sequence))
+        self.replay.front().is_some_and(|parked| {
+            crate::g17::job::Order::contains(through, parked.packet.order.sequence)
+        })
     }
 
     /// Every retained group was retired and unlinked by firmware without
@@ -2587,11 +2619,12 @@ impl Pair {
                 self.active.pop().ok_or(EIO)?;
                 continue;
             }
+            let parked = ParkedReplay::new(packet.clone());
             self.memory.retire(ordinal)?;
             self.active.pop().ok_or(EIO)?;
             packet.reset_publication_for_replay();
             self.published_completions = None;
-            self.replay.push(packet).map_err(|_| EIO)?;
+            self.replay.push(parked).map_err(|_| EIO)?;
         }
         Ok(true)
     }
@@ -2723,7 +2756,7 @@ impl Pair {
         self.replay_since = None;
         // A descriptor prepared for the front and never published goes with it, or the pair
         // would take no work again.
-        if let Some(front) = self.replay.front().cloned() {
+        if let Some(front) = self.replay.front().map(|parked| parked.packet.clone()) {
             if self
                 .prepared
                 .as_ref()
@@ -2732,8 +2765,8 @@ impl Pair {
                 self.discard_prepared(&front)?;
             }
         }
-        while let Some(packet) = self.replay.pop() {
-            defer(Deferred::Retired(packet.completion.clone(), Err(error)))?;
+        while let Some(parked) = self.replay.pop() {
+            defer(Deferred::Retired(parked.packet.completion.clone(), Err(error)))?;
         }
         Ok(())
     }
@@ -2752,9 +2785,9 @@ impl Pair {
             self.slot,
             self.replay.len()
         );
-        for packet in self.replay.iter() {
-            if !packet.completion.guilty() {
-                packet.completion.classify(recovery::Class::Spared);
+        for parked in self.replay.iter() {
+            if !parked.packet.completion.guilty() {
+                parked.packet.completion.classify(recovery::Class::Spared);
             }
         }
         self.fail_replay(ENODATA, defer)
@@ -3132,8 +3165,8 @@ impl Pair {
             self.active.pop().ok_or(EIO)?;
         }
         self.replay_since = None;
-        while let Some(packet) = self.replay.pop() {
-            defer(Deferred::Drained(packet.completion.clone(), Err(EIO)))?;
+        while let Some(parked) = self.replay.pop() {
+            defer(Deferred::Drained(parked.packet.completion.clone(), Err(EIO)))?;
         }
         if let Some(previous) = self.previous.as_mut() {
             previous.ready = true;
@@ -3508,14 +3541,10 @@ impl Pair {
             return Err(EBUSY);
         }
         alloc.uat.vm_context_mask(context.vm())?;
-        // On M5 only the same logical context (a pool rebind) keeps the graph:
-        // any other context gets its own graph and queue records, and a live
-        // queue record is never retargeted.
-        let keep_graph = if self.memory.graph.is_m5() {
-            Arc::ptr_eq(self.context(), &context)
-        } else {
-            Arc::ptr_eq(self.context().status(), context.status())
-        };
+        // Only the same logical context (a pool rebind) keeps the graph: any
+        // other context, even of the same VM, gets its own graph and queue
+        // records, so a queue record is never retargeted in place.
+        let keep_graph = Arc::ptr_eq(self.context(), &context);
         let (memory, aliases, kicks) = if keep_graph {
             if metrics.is_some() || buffer_id.is_some() || pm_generation.is_some() {
                 return Err(EINVAL);
@@ -3594,11 +3623,11 @@ impl Pair {
         let foreign = binding.memory.is_some();
         let same_context = Arc::ptr_eq(self.context(), &binding.context);
         if let Some(memory) = binding.memory.as_mut() {
-            // A VM holds one graph's pool mappings per slot. On M5 a new
-            // context of the same VM gets its own graph: move the drained
-            // outgoing graph's mappings out first, and back if the install fails.
+            // A VM holds one graph's pool mappings per slot. A new context of
+            // the same VM gets its own graph: move the drained outgoing graph's
+            // mappings out first, and back if the install fails.
             let same_vm = Arc::ptr_eq(self.context().status(), binding.context.status());
-            let moved = if self.memory.graph.is_m5() && same_vm {
+            let moved = if same_vm {
                 self.memory.take_pool_mappings()
             } else {
                 None
@@ -3630,11 +3659,11 @@ impl Pair {
                     }
                 }
             }
-        } else {
-            // The same logical context keeps its M5 queue records: their host
-            // words already name it, and a rewrite would store firmware-owned
-            // words back while the previous kick may still execute.
-            self.memory.set_owner(self.qids(), &binding.context, !same_context)?;
+        } else if !self.memory.names_owner(self.qids(), &binding.context)? {
+            // The same logical context keeps its queue records, which already
+            // name it. They are never rewritten: a store could revert, or be
+            // missed by, a firmware-cached line of a queue that ran before.
+            return Err(EINVAL);
         }
         let wait_for_pool_release = self.memory.graph.is_m5()
             && same_context

@@ -426,6 +426,106 @@ pub(crate) const fn startup_idle_policy(
     }
 }
 
+/// Hardware PMGR `ps_gfx` auto-PM state tracked independently from firmware `idle_off_allowed`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AutoPmMode {
+    #[default]
+    Disabled,
+    Enabled,
+    /// Consumer is not attached through a supported PMGR auto-PM domain (`-EOPNOTSUPP`).
+    Unsupported,
+    /// Clear failed or timed out after register mutation; hardware state is unconfirmed.
+    Uncertain,
+}
+
+/// Deep-sleep abort action after `AutoPmState` tracking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeepAbortAction {
+    /// PMGR state is known (`Disabled`, `Enabled`, or `Unsupported`): restore and reopen.
+    Reopen,
+    /// PMGR state is unconfirmed (`Uncertain`): fail-stop without reopening submissions.
+    FailStop,
+}
+
+/// Tracks PMGR `ps_gfx` hardware automatic PM state independently from firmware `idle_off_allowed`,
+/// so startup, deep-sleep prepare, rollback/wake, and teardown stay exact on partial failures.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AutoPmState {
+    mode: AutoPmMode,
+}
+
+impl AutoPmState {
+    /// Probes initial PMGR auto-PM support by clearing auto-PM before MMIO/firmware bring-up.
+    /// An `unsupported_err` (`-EOPNOTSUPP`) records `Unsupported` and allows probe to proceed;
+    /// any other error refuses bring-up.
+    pub(crate) fn probe_clear<E: Copy + PartialEq>(
+        probe_res: Result<(), E>,
+        unsupported_err: E,
+    ) -> Result<Self, E> {
+        match probe_res {
+            Ok(()) => Ok(Self { mode: AutoPmMode::Disabled }),
+            Err(err) if err == unsupported_err => Ok(Self { mode: AutoPmMode::Unsupported }),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) const fn is_enabled(self) -> bool {
+        matches!(self.mode, AutoPmMode::Enabled)
+    }
+
+    pub(crate) const fn is_unsupported(self) -> bool {
+        matches!(self.mode, AutoPmMode::Unsupported)
+    }
+
+    pub(crate) const fn is_uncertain(self) -> bool {
+        matches!(self.mode, AutoPmMode::Uncertain)
+    }
+
+    pub(crate) const fn abort_action(self) -> DeepAbortAction {
+        match self.mode {
+            AutoPmMode::Disabled | AutoPmMode::Enabled | AutoPmMode::Unsupported => {
+                DeepAbortAction::Reopen
+            }
+            AutoPmMode::Uncertain => DeepAbortAction::FailStop,
+        }
+    }
+
+    /// Enables PMGR auto-PM only when `idle_off_allowed` is set and state is `Disabled`,
+    /// updating state only if `set_auto_pm(true)` succeeds. Refuses while `Unsupported` or
+    /// `Uncertain`.
+    pub(crate) fn ensure_enabled<E>(
+        &mut self,
+        idle_off_allowed: bool,
+        set_auto_pm: impl FnOnce() -> Result<(), E>,
+    ) {
+        if idle_off_allowed && self.mode == AutoPmMode::Disabled && set_auto_pm().is_ok() {
+            self.mode = AutoPmMode::Enabled;
+        }
+    }
+
+    /// Clears PMGR auto-PM before deep-sleep commit or hardware teardown. Marks state `Uncertain`
+    /// and propagates `Err(e)` if `set_auto_pm(false)` fails so callers refuse commit/teardown and
+    /// fail-stop rather than reopening submissions without confirmed `ACTIVE` hardware state.
+    pub(crate) fn clear_for_transition<E>(
+        &mut self,
+        set_auto_pm: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if matches!(self.mode, AutoPmMode::Disabled | AutoPmMode::Unsupported) {
+            return Ok(());
+        }
+        match set_auto_pm() {
+            Ok(()) => {
+                self.mode = AutoPmMode::Disabled;
+                Ok(())
+            }
+            Err(err) => {
+                self.mode = AutoPmMode::Uncertain;
+                Err(err)
+            }
+        }
+    }
+}
+
 #[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
@@ -840,5 +940,91 @@ mod tests {
             startup_idle_policy(true, Err(true)),
             StartupIdlePolicy::FailUncertain
         );
+    }
+
+    #[test]
+    fn auto_pm_state_tracks_failures_and_transitions_independently() {
+        const EOPNOTSUPP_ERR: i32 = -95;
+
+        // Unsupported provider topology (-EOPNOTSUPP) proceeds with probe, never enables PMGR
+        // auto-PM later, and leaves deep-sleep prepare/abort/stop as clean no-ops.
+        let mut unsupported = AutoPmState::probe_clear(Err(EOPNOTSUPP_ERR), EOPNOTSUPP_ERR)
+            .expect("unsupported provider topology must not fail probe");
+        assert!(unsupported.is_unsupported());
+        assert!(!unsupported.is_enabled());
+        assert_eq!(unsupported.abort_action(), DeepAbortAction::Reopen);
+        let mut unsupported_calls = 0usize;
+        unsupported.ensure_enabled(true, || {
+            unsupported_calls += 1;
+            Ok::<(), i32>(())
+        });
+        assert_eq!(
+            unsupported.clear_for_transition(|| {
+                unsupported_calls += 1;
+                Err(-5)
+            }),
+            Ok(())
+        );
+        assert_eq!(unsupported_calls, 0);
+
+        // Managed-domain transition failures on probe (-EIO, -EBUSY, -ETIMEDOUT) refuse probe.
+        assert_eq!(AutoPmState::probe_clear(Err(-5), EOPNOTSUPP_ERR), Err(-5));
+        assert_eq!(AutoPmState::probe_clear(Err(-16), EOPNOTSUPP_ERR), Err(-16));
+        assert_eq!(AutoPmState::probe_clear(Err(-110), EOPNOTSUPP_ERR), Err(-110));
+
+        let mut auto_pm = AutoPmState::probe_clear(Ok(()), EOPNOTSUPP_ERR).unwrap();
+        assert!(!auto_pm.is_enabled());
+        assert!(!auto_pm.is_unsupported());
+        assert!(!auto_pm.is_uncertain());
+        assert_eq!(auto_pm.abort_action(), DeepAbortAction::Reopen);
+
+        // Startup failure keeps PMGR auto-PM Disabled even when firmware allow-off is active.
+        auto_pm.ensure_enabled(true, || Err(-5));
+        assert!(!auto_pm.is_enabled());
+
+        // Clearing when already Disabled does not invoke hardware PMGR transition.
+        let mut called = false;
+        assert_eq!(
+            auto_pm.clear_for_transition(|| {
+                called = true;
+                Err(-5)
+            }),
+            Ok(())
+        );
+        assert!(!called);
+
+        // Successful startup enablement sets Enabled.
+        auto_pm.ensure_enabled(true, || Ok::<(), i32>(()));
+        assert!(auto_pm.is_enabled());
+
+        // Partial PMGR clear (write cleared AUTO_ENABLE, ACTIVE timed out with -ETIMEDOUT)
+        // must transition to Uncertain, never falsely claim Enabled, refuse reopening submissions,
+        // and refuse re-enabling without reprobe/recovery.
+        assert_eq!(auto_pm.clear_for_transition(|| Err(-110)), Err(-110));
+        assert!(!auto_pm.is_enabled());
+        assert!(auto_pm.is_uncertain());
+        assert_eq!(auto_pm.abort_action(), DeepAbortAction::FailStop);
+        let mut reenable_called = false;
+        auto_pm.ensure_enabled(true, || {
+            reenable_called = true;
+            Ok::<(), i32>(())
+        });
+        assert!(!reenable_called);
+        assert!(auto_pm.is_uncertain());
+
+        // Clearing from Uncertain still invokes hardware clear: a register write failure (-EIO)
+        // stays Uncertain and refuses teardown; a subsequent clean clear reaches Disabled.
+        assert_eq!(auto_pm.clear_for_transition(|| Err(-5)), Err(-5));
+        assert!(auto_pm.is_uncertain());
+        assert_eq!(auto_pm.clear_for_transition(|| Ok::<(), i32>(())), Ok(()));
+        assert!(!auto_pm.is_enabled());
+        assert!(!auto_pm.is_uncertain());
+        assert_eq!(auto_pm.abort_action(), DeepAbortAction::Reopen);
+
+        auto_pm.ensure_enabled(false, || Ok::<(), i32>(()));
+        assert!(!auto_pm.is_enabled());
+
+        auto_pm.ensure_enabled(true, || Ok::<(), i32>(()));
+        assert!(auto_pm.is_enabled());
     }
 }

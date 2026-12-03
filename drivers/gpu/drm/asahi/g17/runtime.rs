@@ -618,15 +618,18 @@ impl Registry {
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .filter(|queue| queue.owner() == Some(owner))
-            .min_by_key(|queue| {
-                (
+            // Compare keys, not guards: a kept guard would be held while the next cell is locked.
+            .map(|queue| {
+                let key = (
                     queue.configuring(),
                     queue.active_len(),
                     queue.last_published(),
                     queue.channel_index(),
-                )
+                );
+                (key, queue.qid())
             })
-            .map(|queue| queue.qid())
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, qid)| qid)
     }
 
     /// Appends covered active compute kicks from every compute channel of `owner` other than
@@ -1441,8 +1444,9 @@ impl Backend {
             };
             // The new context may reuse a pooled scheduler page: clear released QoS rows first.
             firmware.queues.qos_ids.forget_released(|ids| firmware.port.qos_forget(ids));
-            // G17P queues of one VM join its live execution context (super::exec_share).
-            let joined = if firmware.uat.is_m5() { None } else { super::exec_share::join(vm) };
+            // Queues of one VM share its live execution context (super::exec_share)
+            // so caches tagged by context ID stay coherent across queues of a client.
+            let joined = super::exec_share::join(vm);
             let attempt = if let Some((execution, share)) = joined {
                 Ok((
                     execution,
@@ -1462,7 +1466,16 @@ impl Backend {
                     reclaimable,
                     installed,
                 )?;
-                firmware.uat.new_execution_context(vm, super::channel::control_witnessed()).map(|execution| (execution, slot, None))
+                match firmware.uat.new_execution_context(vm, super::channel::control_witnessed()) {
+                    Ok(execution) => match super::exec_share::offer(vm, &execution) {
+                        Ok(share) => Ok((execution, slot, Some(share))),
+                        Err(error) => {
+                            execution.release();
+                            Err(error)
+                        }
+                    },
+                    Err(error) => Err(error),
+                }
             } else {
                 Err(ENOSPC)
             };
@@ -1483,8 +1496,7 @@ impl Backend {
                     break result;
                 }
                 Err(error) if error == ENOSPC => {
-                    // Every open queue holds one context; this one holds no
-                    // slot or context any more.
+                    // This creator holds no slot or execution context any more.
                     let open = firmware.queues.admission.queues();
                     let closing = firmware.uat.execution_contexts_used().saturating_sub(open);
                     if closing == 0 || now_ns().saturating_sub(started) >= RETAINED_CONTEXT_WAIT_NS {
@@ -1514,11 +1526,6 @@ impl Backend {
         };
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
-        let share = match share {
-            Some(share) => Some(share),
-            None if !uat.is_m5() => Some(super::exec_share::offer(vm, &execution)?),
-            None => None,
-        };
         let context = Arc::new(
             Context::new(
                 &alloc,
@@ -1744,15 +1751,19 @@ impl Backend {
         {
             let state = self.shared.state.lock();
             let firmware = state.as_ref().ok_or(ENODEV)?;
-            if firmware.queues.compute(self.owner).is_some()
-                && firmware
-                    .queues
-                    .compute
-                    .iter()
-                    .flatten()
-                    .filter_map(|entry| entry.queue.as_deref())
-                    .filter(|queue| queue.owner() == Some(self.owner))
-                    .all(|queue| queue.pool_fits(required))
+            // Drop the lookup guard before scanning the owner's cells.
+            if firmware.queues.compute(self.owner).is_none() {
+                // Shared away already: build_compute binds a channel, so allocate nothing here.
+                return Err(EAGAIN);
+            }
+            if firmware
+                .queues
+                .compute
+                .iter()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref())
+                .filter(|queue| queue.owner() == Some(self.owner))
+                .all(|queue| queue.pool_fits(required))
             {
                 return Ok(());
             }
@@ -1766,6 +1777,11 @@ impl Backend {
         let mut alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
         let mut deferred = DeferredBatch::publication()?;
         let mut growth = None;
+        // Set when the owner holds no queue any more. Until growth begins, its queue is an idle
+        // channel that another owner's admission may share away (`share_idle`); only
+        // build_compute binds a channel again, so no progress this loop waits for can end that
+        // wait.
+        let mut unbound = false;
         let result = (|| loop {
             // Growth waits for this queue's retirement and for firmware to consume the pool
             // release; both are progress the event worker reports.
@@ -1781,7 +1797,10 @@ impl Backend {
                 // Release sibling channels before growing the primary channel so undersized
                 // sibling pools are detached and later re-acquired at the grown capacity.
                 firmware.queues.drain_compute_siblings(self.owner, &mut retired_siblings)?;
-                let mut queue = firmware.queues.compute_primary(self.owner).ok_or(EAGAIN)?;
+                let Some(mut queue) = firmware.queues.compute_primary(self.owner) else {
+                    unbound = true;
+                    return Err(EAGAIN);
+                };
                 if queue.pool_fits(required) { return Ok(None); }
                 if growth.is_none() {
                     let notify = queue.begin_growth(&firmware.init, required)?;
@@ -1799,6 +1818,8 @@ impl Backend {
             deferred.finish();
             match result {
                 Ok(old) => { drop(old); return Ok(()); }
+                // ensure_compute retries EAGAIN through build_compute, which binds a channel.
+                Err(error) if error == EAGAIN && unbound => return Err(error),
                 Err(error) if error == EAGAIN && lease.is_current() => {
                     self.shared.queue_events();
                     self.wait_release(&self.shared.progress, observed, admission)?;
@@ -3303,8 +3324,7 @@ impl Backend {
         let m5 = self.context.is_m5();
         let has_sources = packet.completion.sources().is_some();
         let bound_count = self.context.compute_binding_count() as usize;
-        if self.context.render_seen()
-            || bound_count == 0
+        if bound_count == 0
             || bound_count > super::pairs::COMPUTE_CHANNELS_MAX
             || (bound_count > 1 && packet.order.wait_through[1].is_some())
             || packet.cancel_requested()
@@ -3312,6 +3332,9 @@ impl Backend {
             || self.admission_open().is_err()
         {
             return None;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            return Some(Err(error));
         }
         let cells = self.direct.lock().clone();
         let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
@@ -3325,12 +3348,39 @@ impl Backend {
             return None;
         }
         let generation = port.generation();
-        let (direct_frontier, direct_native, direct_holds, cross_qid_mask) =
+        let (mut direct_frontier, direct_native, direct_holds, cross_qid_mask) =
             if let Some(sources) = packet.completion.sources() {
                 self.resolve_direct_sources(port, generation, target_qid, m5, sources)?
             } else {
                 (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
             };
+        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
+        // (and skip the mutex altogether when no render of this context is in flight), then keep
+        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
+        if self.context.render_seen()
+            && packet.order.wait_through[0].is_some()
+            && self.context.render_active() != 0
+        {
+            let render_frontier = {
+                let state = self.shared.state.lock();
+                let firmware = (*state).as_deref()?;
+                if !lease.is_current()
+                    || firmware.recovery.pending()
+                    || firmware.queues.render.replay_parked()
+                {
+                    return None;
+                }
+                match firmware.queues.render_prefix(self.owner, packet) {
+                    Ok(frontier) => frontier,
+                    Err(error) => return Some(Err(error)),
+                }
+            };
+            for dep in render_frontier.as_slice() {
+                if direct_frontier.insert(0, *dep).is_err() {
+                    return None;
+                }
+            }
+        }
         // Only an independent kick without input sources of an owner whose primary channel runs
         // sustained heavy work may leave the primary ring ([`Self::fans_out`]); the primary
         // cell's lock-free hint answers that without a lock.
