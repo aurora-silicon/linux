@@ -658,6 +658,11 @@ struct apple_sleep_soc {
 	 */
 	bool display_power_dt;
 	/*
+	 * The wake leaves the APCIe ports to their host: without the managed radio contract, one
+	 * that has said it sets them up again, see sleep_apcie_ports_orphaned().
+	 */
+	bool apcie_ports_host;
+	/*
 	 * apple_sleep.dispext: the external displays (index 1 and up) are lowered only with it on,
 	 * and a missing phandle for one is no error. Each one's PS write-disable bit (offset, bit;
 	 * offset 0 = none) is cleared before its lowering, as macOS's SPTM leaves it.
@@ -1026,6 +1031,8 @@ struct apple_sleep {
 	bool apcie_port_stopped;
 	/* Ports no host sets up again after a real sleep: no managed radio contract */
 	bool apcie_ports_unowned;
+	/* s2idle is the default only for want of the ports' host */
+	bool apcie_default_held;
 	struct {
 		void __iomem *port;
 		void __iomem *phy;
@@ -1429,10 +1436,43 @@ EXPORT_SYMBOL_GPL(apple_sleep_debug_link_cut_peek);
 
 /* Kept out of struct apple_sleep so pcie-apple and apple-sleep may probe in either order. */
 static bool apcie_ports_host_owned;
+static DEFINE_MUTEX(apcie_ports_lock);
+
+/*
+ * No host sets the ports up again after a real sleep: its driver isn't there, or the probe
+ * couldn't get what that takes. The DARTs in the ports' units then have no clock when the
+ * resume reads them: an SError, and the machine resets.
+ */
+static bool sleep_apcie_ports_orphaned(const struct apple_sleep *s)
+{
+	return s->soc->apcie_ports_host && s->apcie_ports_unowned &&
+	       !READ_ONCE(apcie_ports_host_owned);
+}
+
+/* Deep sleep is the default only with that host, unless mem_sleep_default= asks for it. */
+static void sleep_apcie_ports_default(struct apple_sleep *s)
+{
+	bool orphaned = sleep_apcie_ports_orphaned(s);
+
+	lockdep_assert_held(&apcie_ports_lock);
+	if (orphaned && mem_sleep_current == PM_SUSPEND_MEM &&
+	    mem_sleep_default != PM_SUSPEND_MEM) {
+		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+		s->apcie_default_held = true;
+		dev_info(s->dev, "s2idle is the default until the PCIe ports have a host that sets them up again after a deep sleep\n");
+	} else if (!orphaned && s->apcie_default_held) {
+		mem_sleep_current = PM_SUSPEND_MEM;
+		s->apcie_default_held = false;
+		dev_info(s->dev, "deep sleep is the default: the PCIe ports have their host\n");
+	}
+}
 
 void apple_sleep_apcie_ports_owned(bool owned)
 {
+	guard(mutex)(&apcie_ports_lock);
 	WRITE_ONCE(apcie_ports_host_owned, owned);
+	if (apple_sleep)
+		sleep_apcie_ports_default(apple_sleep);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
 
@@ -7209,6 +7249,12 @@ static int apple_sleep_begin(suspend_state_t state)
 	if (ret)
 		return ret;
 
+	/* User space is frozen, so the host can't go from here on, and no device has suspended. */
+	if (sleep_apcie_ports_orphaned(apple_sleep)) {
+		dev_err(apple_sleep->dev, "refused: no host sets the PCIe ports up again after a deep sleep\n");
+		return -EBUSY;
+	}
+
 	apple_sleep->dry_run = apple_sleep->untested && !READ_ONCE(sleep_untested_commit);
 
 	if (apple_sleep->soc->ops->begin) {
@@ -8940,6 +8986,9 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
 		dev_warn(dev, "deep sleep needs the parts named above: s2idle stays the default\n");
 	}
+	/* Last: it only ever gives back what it took. */
+	scoped_guard(mutex, &apcie_ports_lock)
+		sleep_apcie_ports_default(s);
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 mem_sleep_current == PM_SUSPEND_MEM ? "is the default" :
@@ -9306,6 +9355,7 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 	.ndisp = 3,
 	.lower_unbound_displays = true,
 	.display_power_dt = true,
+	.apcie_ports_host = true,
 	/* ADT dart-dcp, dart-dcpext0 and dart-dcpext1 clock-protection slices */
 	.disp_prot_slice = { 42, 5, 30 },
 	.display_order = { 1, 2, 0 },
