@@ -192,6 +192,8 @@ impl Completion {
     fn status(&self) -> &Arc<Status> { &self.status }
     fn report(&self, _: Error) {}
     fn signal_terminal(&self, result: Result<[u64; 4]>) { *self.result.lock() = Some(result); }
+    /// The real one also notes a failure in the engine's failure log around the signals.
+    fn signal_result(&self, result: Result<[u64; 4]>) { self.signal_terminal(result); }
     /// The lease handling of the real complete_with_compute (checked against it above).
     fn complete(&self, result: Result<[u64; 4]>) -> bool { self.complete_with_compute(result, None) }
     fn complete_with_compute(&self, result: Result<[u64; 4]>, _: Option<[u64; 2]>) -> bool {

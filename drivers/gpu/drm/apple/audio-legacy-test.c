@@ -379,9 +379,17 @@ static void dcpaud_legacy_elements_capacity(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, elements[17312], 0);
 }
 
+/*
+ * Free the buffer snd_pcm_set_managed_buffer() preallocated. The ALSA helper
+ * for this, snd_pcm_lib_preallocate_free(), is not exported to modules, and
+ * the test PCM has no substream list for the _for_all() variant to walk.
+ */
 static void dcpaud_legacy_prealloc_free(void *data)
 {
-	snd_pcm_lib_preallocate_free(data);
+	struct snd_pcm_substream *sub = data;
+
+	if (sub->dma_buffer.area)
+		snd_dma_free_pages(&sub->dma_buffer);
 }
 
 /*
@@ -674,6 +682,8 @@ static void dcpaud_legacy_plugged_close_unplug_reopen_vmalloc(struct kunit *test
 #if IS_ENABLED(CONFIG_DMADEVICES)
 	KUNIT_ASSERT_EQ(test, kunit_platform_driver_register(test, &dcpaud_legacy_dma_driver), 0);
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, dma_pdev), 0);
+	/* As on apple-sio: keeps dmaengine_get() users (async_tx) off the channel */
+	dma_cap_set(DMA_PRIVATE, t->dma.cap_mask);
 	dma_cap_set(DMA_SLAVE, t->dma.cap_mask);
 	dma_cap_set(DMA_CYCLIC, t->dma.cap_mask);
 	t->dma.directions = BIT(DMA_MEM_TO_DEV);

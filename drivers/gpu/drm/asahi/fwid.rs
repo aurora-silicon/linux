@@ -660,10 +660,15 @@ mod tests {
             let at = filled.len() - 4 + 2 * i;
             assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x2d4)]);
         }
-        let found = measured(builds, 0xbc000, &[[gkts, ecap]], build.text_sha256).unwrap();
-        assert!(core::ptr::eq(found, build));
-        assert!(measured(builds, 0xb8000, &[[gkts, ecap]], build.text_sha256).is_none());
-        assert!(measured(builds, 0xbc000, &[[gkts, ecap]], [0; 32]).is_none());
+        // `measured` stands for a 0x60000 TEXT; this one is larger.
+        let at = |data_size, digest| {
+            lookup(builds, build.text_size, data_size, |b| {
+                (b.entropy == [[gkts, ecap]]).then_some(digest)
+            })
+        };
+        assert!(core::ptr::eq(at(0xbc000, build.text_sha256).unwrap(), build));
+        assert!(at(0xb8000, build.text_sha256).is_none());
+        assert!(at(0xbc000, [0; 32]).is_none());
     }
 
     #[test]

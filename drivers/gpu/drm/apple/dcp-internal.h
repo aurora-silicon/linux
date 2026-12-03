@@ -488,6 +488,19 @@ struct apple_dcp_hw_data {
 	 */
 	bool s2r_disp_dart_with_dcp;
 	/*
+	 * Keep the external processor out of runtime idle power-off
+	 * (dcp_ext_idle_capable()) while hot-plug wake from idle-off is
+	 * untested; system-sleep s2r_ext stop and wake still run.
+	 */
+	bool no_ext_idle;
+	/*
+	 * Save and restore display/DCP DART TTBR/TCR across this DCP's
+	 * stop/wake (apple_dart_display_streams_saved()), gated in the
+	 * caller so other firmware paths sharing the DART compatible stay
+	 * untouched.
+	 */
+	bool s2r_dart_save_restore;
+	/*
 	 * Firmware 27 static-frame idle caching ("replay"): enabled only on
 	 * shared hardware profiles where active replay (state 4) has been
 	 * verified. Firmware on other platforms (such as T6050) can accept
