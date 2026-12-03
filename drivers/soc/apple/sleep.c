@@ -8520,8 +8520,12 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 		missing++;
 	}
 
-	/* Only the region-based SoCs bring ANS's PCIe block back without them. */
-	if (!s->soc->regions && s->soc->ps.ans && !s->apcie_phy_tunable) {
+	/*
+	 * Only the region-based SoCs bring ANS's PCIe block back without them. One with its GP
+	 * PCIe host apart needs them for an ANS that is off, which apple_sleep_refuse() checks.
+	 */
+	if (!s->soc->regions && !s->soc->gp_host_apart && s->soc->ps.ans &&
+	    !s->apcie_phy_tunable) {
 		dev_warn(s->dev, "deep sleep: no PCIe tunables for ANS, its PCIe block can't come back\n");
 		missing++;
 	}
