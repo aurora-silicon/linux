@@ -5,6 +5,9 @@
 
 struct gp100_devfreq;
 
+#define GP100_GPC2CLK_MIN_KHZ		400000
+
+u32 gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 *ddiv_out);
 int gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz);
 u32 gp100_clk_boot_gpc_khz(struct nvkm_clk *base);
 u32 gp100_clk_sppll0_khz(struct nvkm_clk *base);

@@ -35,7 +35,7 @@
 #define GP100_PMU_IDLE_CTRL_ALWAYS	0x3U
 #define GP100_PMU_IDLE_MASK_GR_CE2	(BIT(0) | BIT(21))
 
-#define GP100_DEVFREQ_MAX_OPPS		4U
+#define GP100_DEVFREQ_MAX_OPPS		8U
 
 struct gp100_devfreq {
 	struct devfreq *devfreq;
@@ -222,6 +222,19 @@ gp100_devfreq_get_dev_status(struct device *dev,
 	return 0;
 }
 
+static u32
+gp100_devfreq_resolve_khz(u32 cand_khz, u32 sppll0_khz, u32 boot_khz,
+			  u32 max_khz)
+{
+	u32 target_khz = min(cand_khz, max_khz);
+
+	if (boot_khz && boot_khz <= max_khz &&
+	    abs((int)target_khz - (int)boot_khz) <= 25000)
+		return boot_khz;
+
+	return gp100_clk_select_sppll0_khz(sppll0_khz, target_khz, NULL);
+}
+
 static void
 gp100_devfreq_add_opp_khz(struct gp100_devfreq *df, struct device *dev,
 			  u32 gpc2_khz, u32 max_khz)
@@ -272,15 +285,36 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 
 	df->clk = base;
 
-	/* Register strictly VBIOS-bounded SPPLL0 + boot NAFLL operating points. */
+	/*
+	 * Register strictly selectable hardware rates (SPPLL0 half-step
+	 * dividers and boot NAFLL when within ceiling) so every published OPP
+	 * is achievable without exceeding the VBIOS VFE ceiling.
+	 */
 	if (sppll0_khz) {
-		gp100_devfreq_add_opp_khz(df, device->dev, sppll0_khz / 2,
-					  max_khz);
-		gp100_devfreq_add_opp_khz(df, device->dev,
-					  (sppll0_khz * 2) / 3, max_khz);
+		u32 floor_khz = (max_khz > sppll0_khz / 2)
+				? (sppll0_khz / 2)
+				: GP100_GPC2CLK_MIN_KHZ;
+		u32 ddiv;
+
+		for (ddiv = 0; ddiv <= 62; ddiv++) {
+			u32 rate_khz = (sppll0_khz * 2) / (2 + ddiv);
+			u32 resolved_khz;
+
+			if (rate_khz > max_khz)
+				continue;
+			if (rate_khz < floor_khz)
+				break;
+
+			resolved_khz = gp100_devfreq_resolve_khz(rate_khz,
+								 sppll0_khz,
+								 boot_khz,
+								 max_khz);
+			gp100_devfreq_add_opp_khz(df, device->dev, resolved_khz,
+						  max_khz);
+		}
 	}
-	gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
-	gp100_devfreq_add_opp_khz(df, device->dev, max_khz, max_khz);
+	if (boot_khz >= GP100_GPC2CLK_MIN_KHZ && boot_khz <= max_khz)
+		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
 
 	if (!df->nr_opps) {
 		kfree(df);
@@ -296,12 +330,19 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	gp100_devfreq_reset(df);
 
 	cur_khz = nvkm_clk_read(base, nv_clk_src_gpc);
+	if (cur_khz <= 0 || (u32)cur_khz > max_khz) {
+		u32 actual_khz = 0;
+
+		if (!gp100_clk_set_gpc_khz(base, max_khz, &actual_khz) &&
+		    actual_khz)
+			cur_khz = actual_khz;
+	}
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
 	df->profile.polling_ms = 50;
 	df->profile.initial_freq =
 		gp100_devfreq_snap_opp(df, (cur_khz > 0)
 					   ? (unsigned long)cur_khz * 500UL
-					   : (unsigned long)boot_khz * 500UL);
+					   : max_hz);
 	df->profile.target = gp100_devfreq_target;
 	df->profile.get_cur_freq = gp100_devfreq_get_cur_freq;
 	df->profile.get_dev_status = gp100_devfreq_get_dev_status;

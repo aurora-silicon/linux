@@ -65,7 +65,6 @@
 
 /* Hard thermal ceiling above which clocks fall back to boot NAFLL. */
 #define GP100_THERM_THROTTLE_C		83
-#define GP100_GPC2CLK_MIN_KHZ		400000
 
 struct gp100_clk_plan {
 	bool use_nafll;
@@ -220,7 +219,7 @@ gp100_clk_restore_boot(struct gp100_clk *clk)
 	mutex_unlock(&clk->lock);
 }
 
-static u32
+u32
 gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 *ddiv_out)
 {
 	u32 ddiv;
