@@ -94,7 +94,11 @@ impl Shared {
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
         } else {
-            return;
+            let ms = firmware.power.startup_poll_ms();
+            if ms == 0 {
+                return;
+            }
+            u64::from(ms) * 1_000_000
         };
         self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
     }
