@@ -138,8 +138,11 @@ static void initial(struct fixture *f, unsigned int gen, bool fixed, bool pm)
 	generic_warnings = 0;
 	host_exits = clocks_disabled = callback_calls = gadget_exits =
 		event_cleanups = 0;
-	legacy_suspends = core_mode_exits = free_buffers = starts = deasserts =
-		setup_cio = root_refs = 0;
+	core_mode_exits = 0;
+	free_buffers = 0;
+	starts = 0;
+	deasserts = 0;
+	root_refs = 0;
 	host_init_error = gadget_init_error = core_init_error = reset_error =
 		other_off_error = 0;
 	init_cleanup_fault = false;

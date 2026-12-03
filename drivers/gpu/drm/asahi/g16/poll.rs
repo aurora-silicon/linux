@@ -94,7 +94,11 @@ impl Shared {
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
         } else {
-            return;
+            let ms = firmware.power.startup_poll_ms();
+            if ms == 0 {
+                return;
+            }
+            u64::from(ms) * 1_000_000
         };
         self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
     }
@@ -910,7 +914,7 @@ impl Firmware {
         rmb();
         for p in 0..super::hw::sizes::COMPUTE_PIPES {
             if let Some(f) = oldest_compute[p] {
-                if let Ok(obs) = self.graph.compute[p].fw_stamp.r32(0) {
+                if let Ok(obs) = self.graph.compute[p].user_stamp.r32(0) {
                     let reached = if compute_behind[p] {
                         stamp_reached(obs, f.target, self.engine.target[p])
                     } else {
@@ -1321,33 +1325,48 @@ impl Firmware {
                 .is_some()
                 || f.rec[2] != self.channels.producer(Channel::Compute);
             let g = &self.graph.compute[pipe];
-            if pipe_behind {
-                let tail = self.engine.target[pipe];
-                if !stamp_reached(g.fw_stamp.r32(0)?, f.target, tail)
-                    || !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+            let tail = self.engine.target[pipe];
+            let reached = |stamp: u32| {
+                if pipe_behind {
+                    stamp_reached(stamp, f.target, tail)
+                } else {
+                    stamp == f.target
+                }
+            };
+            // Compute `fw_stamp` is ASC-cached (`FwCoherent`), matching macOS 26B123. Normal
+            // flights fail fast on the uncached compute service stamp (`user_stamp`) and never
+            // read it. The service stamp alone authenticates the receipt: its target is this
+            // pipe's own ordinal, and the firmware stores it only after updating `fw_stamp` and
+            // after its last access to the command's work item, microsequence and UMA
+            // descriptor. The cached notifier record's context word is written back only when
+            // the record is unlinked, so the host cannot read it reliably. A command a recovery
+            // aborted may never get its service stamp: a suspect flight whose service stamp is
+            // stale syncs and checks `fw_stamp` as an independent stage witness, as suspect
+            // renders do below, so that it reaches the abort grace once its stage and queues
+            // passed, and not while it still runs.
+            let served = reached(g.service_stamp().read()?);
+            if !served {
+                if !f.recovery_suspect {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
-                // The service stamp alone authenticates the receipt: its target is this pipe's
-                // own ordinal, and the firmware stores it only after its last access to the
-                // command's work item, microsequence and UMA descriptor. The cached notifier
-                // record's context word is written back only when the record is unlinked, so
-                // the host cannot read it reliably.
-                full &= stamp_reached(g.service_stamp().read()?, f.target, tail);
-            } else {
-                if g.fw_stamp.r32(0)? != f.target
-                    || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+                g.fw_stamp.sync_for_cpu(0, 4)?;
+                if !reached(g.fw_stamp.r32(0)?) {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
-                full &= g.service_stamp().read()? == f.target;
             }
+            let ring = if pipe_behind {
+                self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
+            } else {
+                self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
+            };
+            if !ring
+                || !(f.chan_settled
+                    || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
+            {
+                return Ok(Retirement::Pending);
+            }
+            rmb();
+            full &= served;
             let count = f.claims.slot_count as usize;
             full &= count != 0 && count == f.computes as usize;
             if full {
@@ -1603,8 +1622,8 @@ impl Firmware {
                 Ordering::Release,
             );
             shared
-                .base_render_quarantined
-                .store(self.slots.base_render_quarantined(), Ordering::Release);
+                .quarantined_render_mask
+                .store(self.slots.quarantined_render_mask(), Ordering::Release);
             shared
                 .quarantined_pb_mask
                 .store(self.pools.quarantined_mask(), Ordering::Release);
@@ -1658,35 +1677,12 @@ impl Firmware {
             }
             if f.computes != 0 {
                 // UMA residency: this manager's commands (or this flight's private units) are
-                // done. A drained manager drops `*counter` from the in-flight hold to its
-                // submissions, so an idle manager's counter equals COMPLETED; it stays bound
-                // until another record or descriptor takes the slot (`Slots::bind_compute_uma`).
-                let drained = f.job.resources.shared_compute_uma().is_some_and(|shared| {
+                // done. The firmware saves and unbinds a manager with its last command.
+                if let Some(shared) = f.job.resources.shared_compute_uma() {
                     self.slots
-                        .retire_compute_uma(&timestamp_claims, shared, f.computes)
-                });
-                self.slots.retire_private_uma(&timestamp_claims);
-                let released = f
-                    .job
-                    .resources
-                    .shared_compute_uma()
-                    .filter(|_| drained)
-                    .map(|shared| {
-                        shared
-                            .counter
-                            .w64(0, shared.submitted.load(Ordering::Acquire))
-                    });
-                if let Some(Err(error)) = released {
-                    self.retain(&f.job);
-                    complete(done, &f.job, Err(error));
-                    for j2 in f.group.iter() {
-                        self.retain(j2);
-                        complete(done, j2, Err(error));
-                    }
-                    self.fail_stop(error, done);
-                    core::mem::forget(f);
-                    return;
+                        .retire_compute_uma(&timestamp_claims, shared, f.computes);
                 }
+                self.slots.retire_private_uma(&timestamp_claims);
                 let p = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
                 for &stamp in &f.cstamp[..(f.computes as usize).min(f.cstamp.len())] {
                     self.recovery.last_retired.push(p, stamp);
@@ -1982,7 +1978,7 @@ impl Firmware {
         for p in 0..CP {
             if let Some(f) = fc[p] {
                 next_progress[p] = pending(
-                    g[p].fw_stamp.r32(0).unwrap_or(0),
+                    g[p].user_stamp.r32(0).unwrap_or(0),
                     f.target,
                     e.target[p],
                 );
@@ -2279,7 +2275,7 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.vm.slot),
             e.flights.len(),
@@ -2287,7 +2283,6 @@ impl Firmware {
             pipe,
             e.target[pipe],
             rd(&g.user_stamp, 0),
-            rd(&g.fw_stamp, 0),
             rd(&g.qstate, qstate::DONE),
             rd(&g.qstate, qstate::READ),
             rd(&g.qstate, qstate::WRITE),

@@ -215,7 +215,12 @@ impl ComputeCmds {
 /// With PB epoch reuse most renders never expose a fresh epoch; keeping a
 /// shared per-VM standby pool instead of attaching one epoch per queued job
 /// avoids allocating and mapping fresh epochs whenever submission depth rises.
-const SPARE_EPOCHS: usize = 32;
+/// Sized to 64 (1/4 of `budget::LIMIT`) so deep d=64 render pipelines retain
+/// their standby epochs in steady state without per-submit eviction and
+/// client-VA remap churn while shallow VMs still allocate only their actual
+/// depth and `Cache::close()` drains all surplus epochs immediately.
+const SPARE_EPOCHS: usize = 64;
+const _: () = assert!(SPARE_EPOCHS <= super::budget::LIMIT as usize);
 
 /// Per-VM shared compute UMA manager: submission counter, freelist and 32 MiB backing pool.
 ///
@@ -274,7 +279,7 @@ impl SharedComputeUma {
         pool_va_idx: usize,
     ) -> Result<Arc<Self>> {
         if uma_slot_idx >= super::hw::sizes::COMPUTE_UMA_SLOTS
-            || pool_va_idx >= super::hw::sizes::COMPUTE_UNITS
+            || pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS
         {
             return Err(EIO);
         }
@@ -946,19 +951,17 @@ impl SharedComputeUmaInner {
         self.outstanding.fetch_add(count, Ordering::AcqRel);
     }
 
-    /// `count` commands retired cleanly; returns whether that drained the manager.
-    pub(crate) fn note_retired(&self, count: u32) -> bool {
+    /// `count` commands retired cleanly.
+    pub(crate) fn note_retired(&self, count: u32) {
         let left = self.outstanding().saturating_sub(count);
         self.outstanding.store(left, Ordering::Release);
-        left == 0
     }
 
     /// Initialises slot record `rec` for this manager, which has no command in flight: the
     /// manager image with the allocator cursors at their seed and COMPLETED at the host's
     /// submission count, so the firmware's next completion lines up with the next submission.
-    /// The firmware never writes a displaced or lost binding back (it saves a manager only at a
-    /// completion with COMPLETED equal to `*counter`, which the in-flight hold prevents), so the
-    /// hardware cursors of a manager that ran before are gone. Its pool is drained, and cursors
+    /// The cursors the firmware saved into a record another manager displaced since are not
+    /// host-readable, so they are not carried over. The pool is drained, and cursors
     /// at their seed describe its freelist exactly while the freelist still holds the seed
     /// ([`super::slots::uma_seed_intact`]) and the slot ledger's seed generation `seed_gen`
     /// has not advanced since the last seed or check. Otherwise seed the freelist afresh with
@@ -1215,15 +1218,16 @@ pub(crate) struct PrepareHints<'a> {
     /// A base compute unit (`0..BASE_COMPUTE_UNITS`) is quarantined: allocate extension units.
     pub(crate) expand_compute_ext: bool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: u32,
+    pub(crate) quarantined_compute_mask: u64,
     /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) quarantined_compute_uma_mask: u32,
     /// Round-robin cursor assigning a VM's shared compute UMA slot in `0..COMPUTE_UMA_SLOTS`.
     pub(crate) next_compute_uma_slot: &'a AtomicU32,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: &'a Arc<[AtomicU32; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
-    /// A base render pass slot (`0..BASE_RENDER_SLOTS`) is quarantined: allocate extension slots.
-    pub(crate) expand_render_ext: bool,
+    /// Bitmask of permanently quarantined device-wide render pass slots (`0..RENDER_SLOTS`): back
+    /// extension tiers until enough slots outside it are backed.
+    pub(crate) quarantined_render_mask: u64,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) quarantined_pb_mask: u32,
     /// Round-robin cursor assigning a VM's `[home, alt]` base PB/UMA slots in `0..WARM_PB_SLOTS`.
@@ -1292,16 +1296,17 @@ fn pick_compute_uma_slot(
 /// pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back to
 /// `PIPE1_COMPUTE_START..max_units`.
 fn pick_scs_compute_slots(
-    quarantined_mask: u32,
+    quarantined_mask: u64,
     max_units: usize,
 ) -> [usize; super::hw::sizes::SCS_COMPUTE_UNITS] {
     let limit = max_units
         .min(super::hw::sizes::COMPUTE_UNITS)
+        .min(super::hw::sizes::COMPUTE_UMA_SLOTS)
         .max(super::hw::sizes::SCS_COMPUTE_UNITS);
     let mut out = [0usize; super::hw::sizes::SCS_COMPUTE_UNITS];
     let mut found = 0usize;
     for k in 0..limit {
-        if (quarantined_mask & (1u32 << k)) == 0 {
+        if (quarantined_mask & (1u64 << k)) == 0 {
             out[found] = k;
             found += 1;
             if found == out.len() {
@@ -1437,6 +1442,29 @@ fn target_render_slots(
     target.min(super::hw::sizes::RENDER_SLOTS)
 }
 
+/// The fewest backed render pass slots, `backed` or a higher tier's end, of which `want` are not in
+/// `quarantined`; when no tier gets there, the fewest that hold the most such slots.
+///
+/// A quarantined slot is never claimed again: it only stops counting as capacity here. Without
+/// this, a VM backed up to a tier whose slots are all quarantined could never render
+/// (`Slots::render_exhausted_within`), though higher tiers have free slots.
+fn skip_quarantined_render_slots(backed: usize, want: usize, quarantined: u64) -> usize {
+    if quarantined == 0 {
+        return backed;
+    }
+    let healthy = |n: usize| (0..n).filter(|&k| quarantined & (1u64 << k) == 0).count();
+    let mut target = backed;
+    for &(_, end) in &EXT_RENDER_TIERS {
+        if healthy(target) >= want {
+            break;
+        }
+        if healthy(end) > healthy(target) {
+            target = end;
+        }
+    }
+    target
+}
+
 /// Like [`target_render_slots`], returning `(effective_target, single_vm_target)`.
 ///
 /// When `active_render_vms` reaches Tier 0's pass-slot ceiling (`EXT_RENDER_TIERS[0].1 == 8`)
@@ -1445,17 +1473,22 @@ fn target_render_slots(
 /// keep a warm pass slot without cross-VM full-scrub thrashing. Steady 60/120 Hz single-pass
 /// clients stay at `BASE_RENDER_SLOTS`, and `single_vm_target` keeps `PB_HEAP_EXT_TIERS` gated
 /// on actual single-VM pass demand so multi-VM light renders do not expand to 256 MiB PB heaps.
+///
+/// `effective_target` then counts only the slots outside `quarantined` against the live passes,
+/// this submission and one displacement slot ([`skip_quarantined_render_slots`]): two slots outside
+/// it are enough for one of them to become claimable once the engine drains.
 fn target_render_slots_for(
     last_render_ns: &mut u64,
     render_burst: &mut u32,
     now: u64,
     render_count: usize,
     active_passes: u32,
-    base_quarantined: bool,
+    quarantined: u64,
     current_slots: usize,
     single_vm_slots: usize,
     active_render_vms: u32,
 ) -> (usize, usize) {
+    let base_quarantined = quarantined & ((1u64 << BASE_RENDER_SLOTS) - 1) != 0;
     let single = target_render_slots(
         last_render_ns,
         render_burst,
@@ -1479,7 +1512,15 @@ fn target_render_slots_for(
             }
         }
     }
-    (target.min(super::hw::sizes::RENDER_SLOTS), single)
+    let live_need = (active_passes as usize)
+        .saturating_add(render_count)
+        .saturating_add(1);
+    let target = skip_quarantined_render_slots(
+        target.min(super::hw::sizes::RENDER_SLOTS),
+        live_need,
+        quarantined,
+    );
+    (target, single)
 }
 
 pub(crate) struct RenderArena(crate::cleanup::Deferred<RenderInner>);
@@ -2198,7 +2239,7 @@ impl Cache {
                 });
                 if needs_uma {
                     let pool_va_idx = ready.compute_uma_va_idx;
-                    if pool_va_idx >= super::hw::sizes::COMPUTE_UNITS {
+                    if pool_va_idx >= super::hw::sizes::COMPUTE_UMA_WINDOWS {
                         return Err(EIO);
                     }
                     let start =
@@ -2369,7 +2410,7 @@ impl Cache {
                         now,
                         render_count as usize,
                         active_passes,
-                        hints.expand_render_ext,
+                        hints.quarantined_render_mask,
                         current_slots,
                         state.single_vm_render_slots,
                         active_vms,
@@ -2673,20 +2714,20 @@ impl Prepared {
         Ok(self.compute()?.len() + self.compute_ext.as_deref().map_or(0, ComputeUnitSet::len))
     }
     /// Hardware compute ledger bitmask (bit `k` -> unit `k`) this job can use.
-    pub(crate) fn compute_slot_mask(&self) -> Result<u32> {
+    pub(crate) fn compute_slot_mask(&self) -> Result<u64> {
         let base = self.compute()?;
         if let Some(slots) = base.hw_slots {
-            let mut mask = 0u32;
+            let mut mask = 0u64;
             for slot in slots {
-                mask |= 1u32 << slot;
+                mask |= 1u64 << slot;
             }
             return Ok(mask);
         }
         let total = self.compute_units()?.min(super::hw::sizes::COMPUTE_UNITS);
-        Ok(if total >= 32 {
-            u32::MAX
+        Ok(if total >= 64 {
+            u64::MAX
         } else {
-            (1u32 << total) - 1
+            (1u64 << total) - 1
         })
     }
     /// The per-unit arena holding compute unit `k`.
@@ -2732,7 +2773,7 @@ impl Prepared {
         if let Some(uma) = &self.compute_uma {
             1u32 << uma.uma_slot_idx
         } else {
-            self.compute_slot_mask().unwrap_or(0)
+            self.compute_slot_mask().unwrap_or(0) as u32
         }
     }
     /// Whether this job's renders use SCS-capable render allocators.
