@@ -35,7 +35,7 @@
 #define GP100_PMU_IDLE_CTRL_ALWAYS	0x3U
 #define GP100_PMU_IDLE_MASK_GR_CE2	(BIT(0) | BIT(21))
 
-#define GP100_DEVFREQ_MAX_OPPS		8U
+#define GP100_DEVFREQ_MAX_OPPS		12U
 
 struct gp100_devfreq {
 	struct devfreq *devfreq;
@@ -222,19 +222,6 @@ gp100_devfreq_get_dev_status(struct device *dev,
 	return 0;
 }
 
-static u32
-gp100_devfreq_resolve_khz(u32 cand_khz, u32 sppll0_khz, u32 boot_khz,
-			  u32 max_khz)
-{
-	u32 target_khz = min(cand_khz, max_khz);
-
-	if (boot_khz && boot_khz <= max_khz &&
-	    abs((int)target_khz - (int)boot_khz) <= 25000)
-		return boot_khz;
-
-	return gp100_clk_select_sppll0_khz(sppll0_khz, target_khz, NULL);
-}
-
 static void
 gp100_devfreq_add_opp_khz(struct gp100_devfreq *df, struct device *dev,
 			  u32 gpc2_khz, u32 max_khz)
@@ -286,30 +273,23 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	df->clk = base;
 
 	/*
-	 * Register strictly selectable hardware rates (SPPLL0 half-step
-	 * dividers and boot NAFLL when within ceiling) so every published OPP
-	 * is achievable without exceeding the VBIOS VFE ceiling.
+	 * Register every selectable SPPLL0 half-step divider down to
+	 * GP100_GPC2CLK_MIN_KHZ (plus boot NAFLL when within the ceiling) so
+	 * every attainable frequency remains accounted for even if the live
+	 * VBIOS VFE ceiling drops at runtime.
 	 */
 	if (sppll0_khz) {
-		u32 floor_khz = (max_khz > sppll0_khz / 2)
-				? (sppll0_khz / 2)
-				: GP100_GPC2CLK_MIN_KHZ;
 		u32 ddiv;
 
 		for (ddiv = 0; ddiv <= 62; ddiv++) {
 			u32 rate_khz = (sppll0_khz * 2) / (2 + ddiv);
-			u32 resolved_khz;
 
 			if (rate_khz > max_khz)
 				continue;
-			if (rate_khz < floor_khz)
+			if (rate_khz < GP100_GPC2CLK_MIN_KHZ)
 				break;
 
-			resolved_khz = gp100_devfreq_resolve_khz(rate_khz,
-								 sppll0_khz,
-								 boot_khz,
-								 max_khz);
-			gp100_devfreq_add_opp_khz(df, device->dev, resolved_khz,
+			gp100_devfreq_add_opp_khz(df, device->dev, rate_khz,
 						  max_khz);
 		}
 	}
