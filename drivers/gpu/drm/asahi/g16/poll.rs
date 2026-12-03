@@ -2386,8 +2386,11 @@ impl Firmware {
         )?;
         writeln!(
             f,
-            "compute_uma: rebuilds {} invalidations {} idle_invalidations {}",
-            slots.uma_rebuilds, slots.uma_invalidations, s.uma_idle_invalidations
+            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {}",
+            slots.uma_rebuilds,
+            slots.uma_invalidations,
+            s.uma_idle_invalidations,
+            slots.uma_reseeds
         )?;
         writeln!(
             f,

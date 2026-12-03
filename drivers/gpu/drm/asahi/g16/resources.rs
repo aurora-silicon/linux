@@ -245,6 +245,9 @@ pub(crate) struct SharedComputeUmaInner {
     pub(crate) id: u64,
     /// Set once a record was first initialised for this manager.
     bound: AtomicBool,
+    /// The slot ledger's seed generation when `init_record` last seeded or checked the
+    /// freelist.
+    seed_gen: AtomicU64,
     pub(crate) counter: Arc<FwObject>,
     pub(crate) pool: Arc<FwObject>,
     pub(crate) pool_state: Arc<FwObject>,
@@ -318,6 +321,7 @@ impl SharedComputeUma {
                 records,
                 id: NEXT_SHARED_UMA_ID.fetch_add(1, Ordering::Relaxed),
                 bound: AtomicBool::new(false),
+                seed_gen: AtomicU64::new(0),
                 counter,
                 pool,
                 pool_state,
@@ -954,20 +958,30 @@ impl SharedComputeUmaInner {
     /// submission count, so the firmware's next completion lines up with the next submission.
     /// The firmware never writes a displaced or lost binding back (it saves a manager only at a
     /// completion with COMPLETED equal to `*counter`, which the in-flight hold prevents), so the
-    /// freelist of a manager that ran before no longer matches any record. Its pool is drained:
-    /// seed the freelist and pool rows afresh with the cursors.
-    pub(crate) fn init_record(&self, rec: usize) -> Result {
+    /// hardware cursors of a manager that ran before are gone. Its pool is drained, and cursors
+    /// at their seed describe its freelist exactly while the freelist still holds the seed
+    /// ([`super::slots::uma_seed_intact`]) and the slot ledger's seed generation `seed_gen`
+    /// has not advanced since the last seed or check. Otherwise seed the freelist afresh with
+    /// the cursors. The pool rows are rewritten either way. Returns whether the freelist was
+    /// seeded.
+    pub(crate) fn init_record(&self, rec: usize, seed_gen: u64) -> Result<bool> {
         let record = self.records.get(rec).ok_or(EINVAL)?;
         let pool_state = self.pool_state.gva.ok_or(EINVAL)?;
         let page_list = self.page_list.gva.ok_or(EINVAL)?;
-        if self.bound.swap(true, Ordering::AcqRel) {
-            super::slots::init_uma_pool(
-                &self.pool_state,
-                &self.page_list,
-                self.pool.gva.ok_or(EINVAL)?,
-                self.seeds,
-            )?;
-        }
+        let pool = self.pool.gva.ok_or(EINVAL)?;
+        let reseed = if !self.bound.swap(true, Ordering::AcqRel) {
+            // `new` seeded the freelist and pool rows, and nothing ran on them since.
+            false
+        } else if self.seed_gen.load(Ordering::Acquire) == seed_gen
+            && super::slots::uma_seed_intact(&self.pool_state, pool, self.seeds)?
+        {
+            super::slots::init_uma_rows(&self.page_list, pool, self.seeds)?;
+            false
+        } else {
+            super::slots::reseed_uma_pool(&self.pool_state, &self.page_list, pool, self.seeds)?;
+            true
+        };
+        self.seed_gen.store(seed_gen, Ordering::Release);
         let mut image = super::fw::buffer::compute_uma_manager_image(
             record.va,
             self.uma_slot,
@@ -980,7 +994,8 @@ impl SharedComputeUmaInner {
         let completed = super::fw::graph::manager::COMPLETED;
         image[completed..completed + 8]
             .copy_from_slice(&self.submitted.load(Ordering::Acquire).to_le_bytes());
-        record.write(0, &image)
+        record.write(0, &image)?;
+        Ok(reseed)
     }
 }
 

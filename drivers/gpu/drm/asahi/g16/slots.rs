@@ -201,10 +201,10 @@ const _: () = assert!(
         && super::rt::window_bytes(super::rt::MAX_SCS_SEEDS) <= client::SCS_POOL_WINDOW
 );
 
-/// Initializes the private pool exactly once, before it is exposed. Never called on reuse.
-/// `seeds` 4-KiB freelist entries and their 2-MiB pool-table rows; 8192 is the 32 MiB pool
-/// every unit had before SCS. The freelist `state` holds every seed, the pool table `list`
-/// every row.
+/// Initializes a pool before it is first exposed, or reseeds a drained shared pool
+/// ([`reseed_uma_pool`]). `seeds` 4-KiB freelist entries and their 2-MiB pool-table rows; 8192
+/// is the 32 MiB pool every unit had before SCS. The freelist `state` holds every seed in its
+/// first `seeds` records, the pool table `list` every row.
 pub(crate) fn init_uma_pool(state: &FwObject, list: &FwObject, pool: u64, seeds: u32) -> Result {
     let seeds = seeds as usize;
     let rows = seeds / super::rt::SEEDS_PER_ROW as usize;
@@ -224,8 +224,57 @@ pub(crate) fn init_uma_pool(state: &FwObject, list: &FwObject, pool: u64, seeds:
         }
         state.write(first * 8, &chunk)?;
     }
+    init_uma_rows(list, pool, seeds as u32)
+}
+
+/// Writes the pool-table rows of a pool of `seeds` entries at `pool` into `list`.
+pub(crate) fn init_uma_rows(list: &FwObject, pool: u64, seeds: u32) -> Result {
+    use super::fw::buffer::uma_pools::{row, POOL_SIZE, POOL_TABLE_STRIDE};
+    let rows = (seeds / super::rt::SEEDS_PER_ROW) as usize;
+    if rows * POOL_TABLE_STRIDE > list.size {
+        return Err(EINVAL);
+    }
     for i in 0..rows {
-        list.w64(i * 64, (1u64 << 61) | (pool + i as u64 * 0x200000))?;
+        list.w64(i * POOL_TABLE_STRIDE, row(pool + i as u64 * POOL_SIZE))?;
+    }
+    Ok(())
+}
+
+/// Byte offset of the last record of the freelist of a pool of `seeds` entries.
+const fn last_uma_record(seeds: u32) -> usize {
+    (super::rt::freelist_records(seeds) as usize - 1) * super::rt::RECORD_BYTES as usize
+}
+
+/// Whether the freelist `state` of a drained pool of `seeds` entries at `pool` still holds its
+/// seed in its first `seeds` records. Then allocator cursors restarted at their seed (head 0,
+/// tail `seeds`) name every page of the pool exactly once, wherever the hardware cursors were.
+///
+/// The freelist is a ring of [`super::rt::freelist_records`] records, more than the pool's
+/// seeds. The hardware takes pages at the head cursor (+0x20) and returns them at the tail
+/// cursor (+0x24). Both wrap at the record count (+0x1c) that bind loads with them. Only a
+/// return writes a record. So after a restart, returns fill the records from `seeds` upwards,
+/// and none reaches the first `seeds` records before one has written the last record of the
+/// ring. That record reads zero until then: the freelist is zeroed when it is allocated,
+/// [`reseed_uma_pool`] clears it, the seed stops short of it, and a returned record holds the
+/// address of a page.
+///
+/// The first record is checked too. Every restart puts the head on it, so if taking a page
+/// wrote its record, the first record would show it.
+///
+/// What the hardware held when its cursors were lost (pages it had taken, returns it had not
+/// written yet) does not matter: the first `seeds` records hold every page exactly once either
+/// way, and with no command in flight no page is in use.
+pub(crate) fn uma_seed_intact(state: &FwObject, pool: u64, seeds: u32) -> Result<bool> {
+    Ok(state.r64(last_uma_record(seeds))? == 0 && state.r64(0)? == pool)
+}
+
+/// Seeds a drained pool afresh ([`init_uma_pool`]), and clears the last record of its
+/// freelist if returns reached it, so that [`uma_seed_intact`] can trust the seed again.
+pub(crate) fn reseed_uma_pool(state: &FwObject, list: &FwObject, pool: u64, seeds: u32) -> Result {
+    init_uma_pool(state, list, pool, seeds)?;
+    let last = last_uma_record(seeds);
+    if state.r64(last)? != 0 {
+        state.w64(last, 0)?;
     }
     Ok(())
 }
@@ -821,9 +870,11 @@ pub(crate) struct SlotStats {
     pub(crate) tpc_clear_bytes: u64,
     pub(crate) tilemap_clear_bytes: u64,
     pub(crate) pass_scrubs: u64,
-    /// Shared compute UMA manager records rebuilt (freelist reseeded) and residency
-    /// invalidations ([`Slots::bind_compute_uma`], [`Slots::invalidate_compute_uma`]).
+    /// Shared compute UMA manager records rebuilt, those of them that reseeded their freelist,
+    /// and residency invalidations ([`Slots::bind_compute_uma`],
+    /// [`Slots::invalidate_compute_uma`]).
     pub(crate) uma_rebuilds: u64,
+    pub(crate) uma_reseeds: u64,
     pub(crate) uma_invalidations: u64,
 }
 
@@ -855,6 +906,11 @@ pub(crate) struct ComputeOwners {
     uma_live_gen: u64,
     /// A shared manager was bound since the last advance of [`Self::uma_live_gen`].
     uma_held: bool,
+    /// Advanced whenever no drained shared freelist is trusted to hold its seed, whatever it
+    /// shows ([`super::resources::SharedComputeUmaInner::init_record`]): after a system sleep
+    /// or a recovery ([`Slots::restart_compute_uma`]), or a shared command that failed
+    /// ([`Slots::mark_dirty`]) or was aborted ([`Slots::quarantine`]).
+    uma_seed_gen: u64,
     pending_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UNITS],
     pending_uma_slot: [usize; sizes::COMPUTE_UNITS],
     /// In-flight VM-shared compute UMA backing (`None` for private/SCS units). Dropped on clean
@@ -1155,6 +1211,7 @@ impl Slots {
                     uma_private_flights: [0; sizes::COMPUTE_UMA_SLOTS],
                     uma_live_gen: 0,
                     uma_held: false,
+                    uma_seed_gen: 0,
                     pending_uma: [const { None }; sizes::COMPUTE_UNITS],
                     pending_uma_slot: [sizes::COMPUTE_UMA_SLOTS; sizes::COMPUTE_UNITS],
                     pending_shared_uma: [const { None }; sizes::COMPUTE_UNITS],
@@ -1535,9 +1592,13 @@ impl Slots {
         self.scrub.clear_all_clean();
     }
 
-    /// Forces a full scrub on the next claim of the units in `f` (after an affected error).
+    /// Forces a full scrub on the next claim of the units in `f` (after an affected error) and,
+    /// if `f` ran shared compute commands, a reseed at the next rebuild of every shared manager.
     #[allow(dead_code)]
     pub(crate) fn mark_dirty(&mut self, f: &Claims) {
+        if f.uma_rec != NO_UMA_RECORD {
+            self.distrust_compute_uma_seeds();
+        }
         for &k in &f.slot[..(f.slot_count as usize).min(f.slot.len())] {
             if let Some(dirty) = self.compute.scrub_full.get_mut(k as usize) {
                 *dirty = true;
@@ -2019,8 +2080,9 @@ impl Slots {
     ///   at the same time (the engine's UMA conflict check).
     /// - Otherwise its cursors are gone (displaced, or lost over an idle power-down, a sleep or
     ///   a recovery): rebuild a record the slot table does not name
-    ///   ([`super::resources::SharedComputeUmaInner::init_record`] reseeds the drained freelist
-    ///   and pool rows and restarts the cursors and COMPLETED together).
+    ///   ([`super::resources::SharedComputeUmaInner::init_record`] restarts the cursors and
+    ///   COMPLETED together, and reseeds the drained freelist only if it may no longer hold
+    ///   its seed).
     pub(crate) fn bind_compute_uma(
         &mut self,
         shared: &Arc<super::resources::SharedComputeUma>,
@@ -2041,8 +2103,11 @@ impl Slots {
         let rec = (0..UMA_RECORDS)
             .find(|&r| c.uma_bound[slot] != UmaBound::Record(r as u8))
             .ok_or(EINVAL)?;
-        shared.init_record(rec)?;
+        let reseeded = shared.init_record(rec, c.uma_seed_gen)?;
         self.stats.uma_rebuilds = self.stats.uma_rebuilds.saturating_add(1);
+        if reseeded {
+            self.stats.uma_reseeds = self.stats.uma_reseeds.saturating_add(1);
+        }
         Ok(Some(rec))
     }
 
@@ -2131,15 +2196,26 @@ impl Slots {
         }
     }
 
-    /// The hardware allocator state of bound shared managers may be gone: the GPU powered down
-    /// while idle, a system sleep restarted the firmware, or a recovery reloaded or abandoned
-    /// slots. Trust none of them: each rebuilds a record the slot table does not name, with a
-    /// reseeded freelist, once its own commands have retired.
+    /// The hardware allocator state of bound shared managers may be gone: the GPU may have
+    /// powered down while idle. Trust none of them: each rebuilds a record the slot table does
+    /// not name once its own commands have retired.
     pub(crate) fn invalidate_compute_uma(&mut self) {
         let c = &mut self.compute;
         c.uma_live_gen = c.uma_live_gen.wrapping_add(1);
         c.uma_held = false;
         self.stats.uma_invalidations = self.stats.uma_invalidations.saturating_add(1);
+    }
+
+    /// A system sleep restarted the firmware, or a recovery reloaded or abandoned slots: as
+    /// [`Self::invalidate_compute_uma`], and each manager's rebuild also reseeds its freelist.
+    pub(crate) fn restart_compute_uma(&mut self) {
+        self.invalidate_compute_uma();
+        self.distrust_compute_uma_seeds();
+    }
+
+    /// Makes the next rebuild of every shared manager reseed its freelist, whatever it shows.
+    fn distrust_compute_uma_seeds(&mut self) {
+        self.compute.uma_seed_gen = self.compute.uma_seed_gen.wrapping_add(1);
     }
 
     /// Whether a shared manager may be bound with its cursors only in the hardware: one was
@@ -2452,6 +2528,10 @@ impl Slots {
         Ok(())
     }
     pub(crate) fn quarantine(&mut self, f: &mut Claims) {
+        // The aborted manager stays quarantined with its slot; no other rebuild trusts a seed.
+        if f.uma_rec != NO_UMA_RECORD {
+            self.distrust_compute_uma_seeds();
+        }
         for &k in &f.slot[..f.slot_count as usize] {
             self.compute.lifetime.quarantine(k as usize);
             let slot = self.compute.pending_uma_slot[k as usize];
