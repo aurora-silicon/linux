@@ -916,17 +916,31 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 	return &plane->base;
 }
 
-/* The formats the T6030 (14.x firmware) scanout was qualified with. */
+/* The formats the T6030 (14.x firmware) external and 26.6 scanout were qualified with. */
+static const u32 dcp_primary_formats_14_7_8bit[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+};
+
+/* The formats the T6030 (14.7 firmware) internal panel scanout was qualified with. */
 static const u32 dcp_primary_formats_14_7[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XRGB2101010,
+	DRM_FORMAT_ARGB2101010,
 };
 
 struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					 unsigned long possible_crtcs,
 					 u32 iomfb_surf,
-					 enum drm_plane_type type)
+					 enum drm_plane_type type,
+					 bool internal_v14_7)
 {
+	const u32 *formats = internal_v14_7 ? dcp_primary_formats_14_7 :
+					      dcp_primary_formats_14_7_8bit;
+	unsigned int format_count = internal_v14_7 ?
+				    ARRAY_SIZE(dcp_primary_formats_14_7) :
+				    ARRAY_SIZE(dcp_primary_formats_14_7_8bit);
 	struct apple_plane *plane;
 	int ret;
 
@@ -934,8 +948,7 @@ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 		return ERR_PTR(-EINVAL);
 
 	plane = drmm_universal_plane_alloc(dev, struct apple_plane, base, possible_crtcs,
-					   &apple_plane_funcs, dcp_primary_formats_14_7,
-					   ARRAY_SIZE(dcp_primary_formats_14_7),
+					   &apple_plane_funcs, formats, format_count,
 					   format_modifiers_no_ix, type, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);
