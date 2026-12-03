@@ -14,6 +14,8 @@ predicate = (root / 'drivers/gpu/drm/asahi/m3/m3_drm.rs').read_text().split('pub
 submit = (root / 'drivers/gpu/drm/asahi/m3/m3_submit.rs').read_text()
 ordering = submit.split('        let urgency=', 1)[1].split('        Ok(Self', 1)[0]
 ordering = 'let urgency=' + ordering
+arm_push = submit.split('let mut job=job.arm();', 1)[1].split('job.push();', 1)[0]
+assert 'set_dont_pipeline()' in arm_push, 'm3_submit must set DRM_SCHED_FENCE_DONT_PIPELINE between arm() and push()'
 assert 'uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority' in s
 unit = r'''
 #![allow(dead_code, non_upper_case_globals)]
@@ -28,6 +30,10 @@ mod bindings { pub const CAP_SYS_NICE:u32=23;
  pub unsafe fn capable(_:i32)->bool { CAP.with(|c|c.get()) }
  thread_local! {pub static CAP:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 }
+mod drm { pub mod file {
+ pub fn current_is_kms_master()->bool { KMS_MASTER.with(|c|c.get()) }
+ thread_local! {pub static KMS_MASTER:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
+}}
 mod g17 {pub struct Gpu;}
 mod m3 {pub mod m3_drm {
  #[derive(PartialEq)] pub enum Profile {Legacy, Extended}
@@ -41,10 +47,9 @@ impl Gpu {
 }
 struct Reg {gpu:Gpu}
 struct Data {flags:u32,priority:u32}
-struct File {master:bool, kms_master:bool}
+struct File {master:bool}
 impl File {
  fn is_current_master(&self)->bool {self.master}
- fn current_is_kms_master(&self)->bool {self.kms_master}
 }
 fn admit(reg_data:&Reg,data:&Data,file:&File)->Result<(),i32> { GATE Ok(()) }
 mod sched {
@@ -71,13 +76,14 @@ fn main() {
     for kms_master in [false,true] {
      let reg=Reg{gpu:Gpu(high_supported)};
      bindings::CAP.with(|c|c.set(cap));
+     drm::file::KMS_MASTER.with(|c|c.set(kms_master));
      for flags in [0,1,u32::MAX] { for priority in [0,1,2,3,4,u32::MAX] {
       // The async flag passes this gate; a backend without it refuses it later.
       let expected=if flags&!1!=0 || priority>=3 {Err(EINVAL)}
        else if priority!=2 {Ok(())}
        else if !high_supported {Err(EINVAL)}
        else if cap||master||kms_master {Ok(())} else {Err(EACCES)};
-      assert_eq!(admit(&reg,&Data{flags,priority},&File{master,kms_master}),expected,
+      assert_eq!(admit(&reg,&Data{flags,priority},&File{master}),expected,
        "high_supported={high_supported} cap={cap} master={master} kms_master={kms_master} flags={flags} priority={priority}"); n+=1;
      }}
     }

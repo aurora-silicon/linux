@@ -1685,10 +1685,6 @@ extern "C" {
 
 #[versions(AGX)]
 impl Gpu for GpuManager::ver {
-    fn supports_high_priority(&self) -> bool {
-        true
-    }
-
     /// Render commands may make only their fragment half wait for earlier
     /// renders (DRM_ASAHI_RENDER_FRAGMENT_BARRIERS), and the fragment half
     /// does wait for them (DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS).

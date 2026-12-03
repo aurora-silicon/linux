@@ -1793,11 +1793,11 @@ impl File {
             // SAFETY: capable() reads the current ioctl task's credentials.
             && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }
             && !file.is_current_master()
-            && !file.current_is_kms_master()
+            && !drm::file::current_is_kms_master()
         {
             cls_pr_debug!(
                 Errors,
-                "queue_create: HIGH priority needs CAP_SYS_NICE or DRM master\n"
+                "queue_create: HIGH priority needs CAP_SYS_NICE, DRM master, or KMS master\n"
             );
             return Err(EACCES);
         }

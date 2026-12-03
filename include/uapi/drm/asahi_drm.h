@@ -1254,8 +1254,9 @@ enum drm_asahi_priority {
 	/**
 	 * @DRM_ASAHI_PRIORITY_HIGH: High priority queue.
 	 *
-	 * Requires CAP_SYS_NICE or DRM master; otherwise queue creation fails
-	 * with -EACCES.
+	 * Requires CAP_SYS_NICE, DRM master on this device, or active DRM
+	 * master on a KMS display card; otherwise queue creation fails with
+	 * -EACCES.
 	 */
 	DRM_ASAHI_PRIORITY_HIGH = 2,
 

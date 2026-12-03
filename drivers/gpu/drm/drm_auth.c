@@ -131,13 +131,12 @@ static int drm_match_kms_master_fd(const void *data, struct file *filp,
  * KMS primary node while opening the GPU render node. Checking whether the
  * calling task currently owns an active KMS master fd lets render-only GPU
  * drivers grant elevated queue priority to the active compositor without
- * requiring CAP_SYS_NICE.
+ * requiring CAP_SYS_NICE. Any live DRIVER_MODESET primary node counts, and
+ * priority is checked at queue creation so existing queues retain their
+ * priority across a VT switch or DROP_MASTER (matching amdgpu).
  */
 bool drm_current_is_kms_master(void)
 {
-	if (!current->files)
-		return false;
-
 	return iterate_fd(current->files, 0, drm_match_kms_master_fd, NULL) != 0;
 }
 EXPORT_SYMBOL(drm_current_is_kms_master);
