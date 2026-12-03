@@ -298,3 +298,32 @@
 		status = "disabled";
 	};
 };
+
+&mcc {
+	apple,boot-dma-devices = <&pmp>;
+	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Firmware 27.2's display sleep calls, as on the J613 and J615 with the
+	 * same internal DCP ABI (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+};
+
+&sleep {
+	/* ADT /arm-io/gpio0 no-restore-gpio-pins */
+	apple,pinctrl-skip-pins = <5 6 37>;
+};
+
+/* As on the Airs: the MTP firmware is handed over running. */
+&mtp {
+	apple,rtkit-keep-running;
+};
