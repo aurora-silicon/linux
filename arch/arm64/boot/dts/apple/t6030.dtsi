@@ -1148,6 +1148,8 @@
 			apple,pcie-host = <&pcie0>;
 			apple,pcie-darts = <&pcie0_dart_0>, <&pcie0_dart_1>;
 			apple,pinctrl = <&pinctrl_ap>;
+			/* From the T6030 ADT gpio0 no-restore-gpio-pins */
+			apple,pinctrl-skip-pins = <5 6 17>;
 			apple,sep-dart = <&sep_dart>;
 			apple,mtp-dart = <&mtp_dart>;
 			apple,i2c6 = <&i2c6>;
