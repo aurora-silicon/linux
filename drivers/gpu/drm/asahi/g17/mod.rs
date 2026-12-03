@@ -3253,16 +3253,25 @@ impl gpu::Gpu for Gpu {
             fw::m5::queue::scheduling_policy(priority)?
         } else { scheduling_policy(priority)? };
         let admission_started = now_ns();
+        let limit = u64::from(job::TIMEOUT_MS) * 1_000_000;
         let (backend, slot) = loop {
             let observed = self.shared.queues.observe();
             match runtime::Backend::new(&self.shared, &vm, owner, policy) {
-                Err(error) if error == EAGAIN => continue,
+                // A recovery replaced the preparation epoch during construction. Retry at
+                // once, but within the same window, and let a signalled creator go.
+                Err(error) if error == EAGAIN => {
+                    if now_ns().saturating_sub(admission_started) >= limit {
+                        return Err(EBUSY);
+                    }
+                    if kernel::current!().signal_pending() {
+                        return Err(ERESTARTSYS);
+                    }
+                }
                 Err(error) if error == ENOSPC => {
                     // Closed logical queues can still own execution/QoS IDs
                     // until the scheduler release is consumed and reclaimed.
                     // Backend construction has rolled back all temporary leases.
                     let waited = now_ns().saturating_sub(admission_started);
-                    let limit = u64::from(job::TIMEOUT_MS) * 1_000_000;
                     if waited >= limit {
                         return Err(EBUSY);
                     }

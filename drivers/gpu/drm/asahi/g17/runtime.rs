@@ -1383,6 +1383,8 @@ impl Backend {
         // sleeping, and nothing of the new queue is visible yet.
         const RETAINED_CONTEXT_WAIT_NS: u64 = 4 * WORK_RING_WAIT_NS;
         let started = now_ns();
+        // Warmed-sibling passes of this call; see the retry below.
+        let mut sibling_passes = 0usize;
         let (lease, uat, pool, qos, execution, slot, share, render_id) = loop {
             let observed = shared.queues.observe();
             let lease = shared.preparations.enter(true)?;
@@ -1428,9 +1430,18 @@ impl Backend {
                     .admission
                     .needs_warmed_sibling_reclaim(render_capacity, reclaimable)
                 {
+                    // Each pass gives back a different idle sibling, so a creator needs at
+                    // most one pass per render slot. More passes mean two-pair owners took
+                    // siblings back in between: refuse, holding nothing, so the creator
+                    // sleeps until a queue slot returns instead of retrying without a bound.
+                    sibling_passes += 1;
+                    let refuse = sibling_passes >= crate::hw::t8140::queues::RENDER_SLOTS;
                     drop(state);
                     drop(reclaimed);
                     drop(lease);
+                    if refuse {
+                        return Err(super::capacity::refused(super::capacity::Site::LogicalQueues));
+                    }
                     continue;
                 }
             }
