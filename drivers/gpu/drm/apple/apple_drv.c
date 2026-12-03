@@ -34,6 +34,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
@@ -1154,6 +1155,126 @@ const struct drm_framebuffer_funcs apple_drm_client_fb_funcs = {
 	.create_handle	= drm_gem_fb_create_handle,
 };
 
+static bool apple_fb_needs_dirty(struct drm_device *dev)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, dev) {
+		/* The T8132 external CRTCs are not apple_crtcs. */
+		if (!t8132_ext_crtc(crtc) &&
+		    dcp_caches_scanout(to_apple_crtc(crtc)->dcp))
+			return true;
+	}
+
+	return false;
+}
+
+/* In-kernel DRM clients have a headless drm_file (file->filp == NULL). */
+static bool apple_fb_is_client(const struct drm_file *file)
+{
+	return !file || !file->filp;
+}
+
+static const struct drm_framebuffer_funcs apple_ix_fb_funcs = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+};
+
+static const struct drm_framebuffer_funcs apple_ix_fb_funcs_dirty = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+	.dirty		= drm_atomic_helper_dirtyfb,
+};
+
+/*
+ * A P030 Interchange surface is one GEM object that holds each plane's
+ * dense tiles and metadata. Its pitches count P030's padded block, and
+ * the GEM helper, which sizes every plane as height * pitch, can refuse
+ * an object that holds exactly the tiles. Check the object against the
+ * tile layout the plane check uses instead.
+ */
+static struct drm_framebuffer *
+apple_fb_create_ix_p030(struct drm_device *dev, struct drm_file *file,
+			const struct drm_format_info *info,
+			const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	struct drm_gem_object *objs[DRM_FORMAT_MAX_PLANES] = {};
+	const struct drm_framebuffer_funcs *funcs;
+	struct drm_framebuffer *fb;
+	unsigned int i;
+	u64 end;
+	int ret;
+
+	if (!drm_any_plane_has_format(dev, mode_cmd->pixel_format,
+				      mode_cmd->modifier[0]))
+		return ERR_PTR(-EINVAL);
+
+	ret = apple_plane_fb_extent(info, mode_cmd, &end);
+	if (ret)
+		return ERR_PTR(ret);
+
+	/*
+	 * DCP reads the whole surface from one object. Planes may name it by
+	 * different handles, but not name another object. A repeated handle
+	 * reuses the first lookup, so a handle closed and reused meanwhile
+	 * cannot give the planes different objects.
+	 */
+	objs[0] = drm_gem_object_lookup(file, mode_cmd->handles[0]);
+	if (!objs[0])
+		return ERR_PTR(-ENOENT);
+	for (i = 1; i < info->num_planes; i++) {
+		if (mode_cmd->handles[i] == mode_cmd->handles[0]) {
+			drm_gem_object_get(objs[0]);
+			objs[i] = objs[0];
+			continue;
+		}
+		objs[i] = drm_gem_object_lookup(file, mode_cmd->handles[i]);
+		if (!objs[i]) {
+			ret = -ENOENT;
+			goto err_put;
+		}
+		if (objs[i] != objs[0]) {
+			ret = -EINVAL;
+			goto err_put;
+		}
+	}
+	if (end > objs[0]->size) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	fb = kzalloc_obj(*fb);
+	if (!fb) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+
+	/* drm_gem_fb_destroy() drops one reference per plane. */
+	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
+	for (i = 0; i < info->num_planes; i++)
+		fb->obj[i] = objs[i];
+
+	if (apple_fb_needs_dirty(dev))
+		funcs = &apple_ix_fb_funcs_dirty;
+	else if (apple_fb_is_client(file))
+		funcs = &apple_drm_client_fb_funcs;
+	else
+		funcs = &apple_ix_fb_funcs;
+
+	ret = drm_framebuffer_init(dev, fb, funcs);
+	if (ret) {
+		kfree(fb);
+		goto err_put;
+	}
+
+	return fb;
+
+err_put:
+	for (i = 0; i < info->num_planes; i++)
+		drm_gem_object_put(objs[i]);
+	return ERR_PTR(ret);
+}
+
 /*
  * A firmware interface that caches scanout (dcp_caches_scanout(): the M4 idle
  * cache or firmware 27 static-frame idle caching) keeps presenting a copy of a
@@ -1169,22 +1290,20 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 					       const struct drm_format_info *info,
 					       const struct drm_mode_fb_cmd2 *mode_cmd)
 {
-	struct drm_crtc *crtc;
+	if (info->format == DRM_FORMAT_P030 &&
+	    mode_cmd->flags & DRM_MODE_FB_MODIFIERS &&
+	    mode_cmd->modifier[0] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
+		return apple_fb_create_ix_p030(dev, file, info, mode_cmd);
 
-	drm_for_each_crtc(crtc, dev) {
-		/* The T8132 external CRTCs are not apple_crtcs. */
-		if (!t8132_ext_crtc(crtc) &&
-		    dcp_caches_scanout(to_apple_crtc(crtc)->dcp))
-			return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
-	}
+	if (apple_fb_needs_dirty(dev))
+		return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
 
 	/*
-	 * In-kernel DRM clients allocate a headless drm_file (file->filp == NULL),
-	 * whereas userspace KMS opens always attach a struct file. Tag headless
-	 * client framebuffers with immutable framebuffer funcs so idle-cache
-	 * eligibility never dereferences dev->fb_helper during DRM unplug.
+	 * Tag headless client framebuffers with immutable framebuffer funcs
+	 * so idle-cache eligibility never dereferences dev->fb_helper during
+	 * DRM unplug.
 	 */
-	if (!file || !file->filp)
+	if (apple_fb_is_client(file))
 		return drm_gem_fb_create_with_funcs(dev, file, info, mode_cmd,
 						    &apple_drm_client_fb_funcs);
 

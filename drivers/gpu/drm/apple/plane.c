@@ -238,9 +238,9 @@ static bool apple_plane_element_geometry(struct drm_crtc *crtc)
 }
 
 /*
- * Lay out every plane relative to plane 0. The atomic check and the
- * surface update both use this, so the buffer that was admitted is the
- * buffer DCP is told about.
+ * Lay out every plane relative to plane 0. Framebuffer creation, the
+ * atomic check and the surface update all use this, so the buffer that
+ * was admitted is the buffer DCP is told about.
  *
  * Interchange planes do not use the pitches: each plane is its tiles
  * followed by its metadata, sized from the tile layout. They must follow
@@ -307,6 +307,24 @@ static int apple_plane_layout(const struct drm_format_info *fmt, u32 width,
 		prev_end = end;
 		*buf_size = max(*buf_size, end);
 	}
+
+	return 0;
+}
+
+/* The end of the surface in its GEM object, for framebuffer creation. */
+int apple_plane_fb_extent(const struct drm_format_info *fmt,
+			  const struct drm_mode_fb_cmd2 *mode_cmd, u64 *end)
+{
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	u32 buf_size;
+	int ret;
+
+	ret = apple_plane_layout(fmt, mode_cmd->width, mode_cmd->height,
+				 mode_cmd->modifier[0], mode_cmd->pitches,
+				 mode_cmd->offsets, false, layouts, &buf_size);
+	if (ret)
+		return ret;
+	*end = (u64)mode_cmd->offsets[0] + buf_size;
 
 	return 0;
 }
