@@ -41,7 +41,8 @@ config DRM_ASAHI_G16
 	  leaves the firmware loaded and publishes its handoff. A native
 	  display, if handed over, starts before the GPU. T8132 also
 	  retains its PMP supplier. The firmware session is retained until
-	  reboot and stays running across suspend-to-idle.
+	  reboot and stays running across suspend-to-idle. The M3 Max
+	  (T6031) GPU is checked on 26B123 and not started yet.
 	  A rendering VM pins about 0.7 GiB. An aborted receipt disables
 	  that command class until reboot.
 
