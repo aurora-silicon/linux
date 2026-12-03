@@ -312,9 +312,21 @@ static int apple_pmp_commit_prepare(struct device *dev)
 	return 0;
 }
 
+/*
+ * T6020: at the sleep's commit, interrupts off, the firmware answers no idle request
+ * (SET_AP_PWR_STATE(IDLE) unanswered for 200 ms on two J414s, aurora-silicon/linux#3336),
+ * and the commit after it never reaches the sleep. The same stop here, interrupts on, idles
+ * it in about 22 ms, and both units slept and woke with it. Its stop stays in suspend_late:
+ * a sleep refused after this leaves the firmware stopped until the next real sleep.
+ */
+static bool apple_pmp_stop_late(struct device *dev)
+{
+	return of_device_is_compatible(dev->of_node, "apple,t6020-pmp-v2");
+}
+
 static int apple_pmp_suspend_late(struct device *dev)
 {
-	bool at_commit;
+	bool at_commit = false;
 	int ret;
 
 	if (!pm_suspend_via_firmware())
@@ -323,11 +335,26 @@ static int apple_pmp_suspend_late(struct device *dev)
 	guard(mutex)(&pmp_lock);
 	if (pmp_device != dev || pmp_asleep)
 		return 0;
-	at_commit = apple_pmp_commit_available(dev);
-	/* Idled any earlier, a refusal after it would leave it stopped. */
-	if (!at_commit && apple_sleep_commit_stops_coprocs()) {
-		dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
-		return -EBUSY;
+	if (apple_pmp_stop_late(dev)) {
+		/*
+		 * A dry run stops before the commit, and nothing restarts a stopped firmware
+		 * without a real sleep: it stays running, and what its stop needs is checked.
+		 */
+		if (apple_sleep_dry_run()) {
+			ret = apple_pmp_sleep_prepare(pmp_data, &pmp_commit);
+			if (ret)
+				return dev_err_probe(dev, ret, "firmware can't stop for sleep\n");
+			dev_info(dev, "dry run: firmware left running, %zu bytes of SRAM to keep\n",
+				 pmp_commit.count * sizeof(u32));
+			return 0;
+		}
+	} else {
+		at_commit = apple_pmp_commit_available(dev);
+		/* Idled any earlier, a refusal after it would leave it stopped. */
+		if (!at_commit && apple_sleep_commit_stops_coprocs()) {
+			dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
+			return -EBUSY;
+		}
 	}
 	apple_pmp_report_sleep(dev, at_commit);
 	ret = at_commit ? apple_pmp_commit_prepare(dev) : apple_pmp_sleep(pmp_data);
