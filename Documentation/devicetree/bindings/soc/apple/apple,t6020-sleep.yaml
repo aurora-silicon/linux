@@ -74,6 +74,16 @@ properties:
       the ADT's /arm-io/pmgr ap-wake-sources lists them for the board. The
       PMU's RTC alarm (54) must be among them.
 
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC's sleep path. On a SoC whose
+      sleep data the driver still marks untested, deep sleep is then offered,
+      is the default and commits, with no opt-in. Without it, such a SoC's
+      deep sleep is offered only on request and stops before the commit
+      unless that is requested too.
+
 required:
   - compatible
   - reg
