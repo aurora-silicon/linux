@@ -112,8 +112,8 @@ enum apple_clpc_rail {
  * @gpu_dense: submissions per sampling period that make light GPU work
  *	dense, see apple_clpc_gpu_dense(); 0 for none
  * @ane: state of each rail while ANE work is in flight; all zero disables input
- * @ane_cluster: /cpus/cpu-map cluster whose CPUs' frequency the ANE engine
- *	speed follows
+ * @ane_cluster: the /cpus/cpu-map cluster whose CPUs' frequency the ANE
+ *	engine speed follows, used only without the node's apple,ane-cpu-opp
  * @ane_cluster_khz: minimum frequency of that cluster while ANE work is in
  *	flight; 0 for none
  * @ane_cluster_machine: the machine compatible the cluster floor was
@@ -316,8 +316,12 @@ struct apple_clpc {
 	bool gpu_power_cap;
 	/* The performance profile is sent to the SMC as High Power mode */
 	bool high_power;
-	u8 high_power_seq;
+	/* apple,low-power-smc-notice: the low-power profile is sent to the SMC too */
+	bool low_power_notice;
+	/* zETM records written, and what the last one that the SMC took said */
+	u8 zetm_seq;
 	bool high_power_sent;
+	bool low_power_sent;
 	unsigned long power_next;
 	unsigned long power_reads, power_updates;
 	int power_mw;
@@ -574,8 +578,10 @@ static const struct of_device_id apple_clpc_ane_providers[] = {
 	{ .compatible = "apple,t6050-clpc" },
 	{ .compatible = "apple,t6041-max-clpc" },
 	{ .compatible = "apple,t6041-clpc" },
+	{ .compatible = "apple,t8132-clpc" },
 	{ .compatible = "apple,t8140-clpc" },
 	{ .compatible = "apple,t8142-clpc" },
+	{ .compatible = "apple,t8152-clpc" },
 	{}
 };
 
@@ -1646,9 +1652,10 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   clpc->low_power_mw,
 				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0);
 	}
-	if (clpc->high_power)
-		seq_printf(s, "smc high power: %s (%u records sent)\n",
-			   clpc->high_power_sent ? "on" : "off", clpc->high_power_seq);
+	if (clpc->high_power || clpc->low_power_notice)
+		seq_printf(s, "smc power mode: high power %s, low power %s (%u records sent)\n",
+			   clpc->high_power_sent ? "on" : "off",
+			   clpc->low_power_sent ? "on" : "off", clpc->zetm_seq);
 	if (clpc->gpu_pmgr) {
 		seq_printf(s, "gpu: powered %u for %u ms, pmp limited ", clpc->gpu_on,
 			   clpc->gpu_on ? jiffies_to_msecs(jiffies - clpc->gpu_on_since) : 0);
@@ -1781,7 +1788,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	clpc->ane_until = jiffies;
 }
 
-static int apple_clpc_send_high_power(struct apple_clpc *clpc, bool on);
+static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high);
 
 static void apple_clpc_stop(void *data)
 {
@@ -1816,8 +1823,9 @@ static void apple_clpc_stop(void *data)
 		WRITE_ONCE(clpc->gpu->cap_mw, 0);
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
-	if (clpc->high_power && clpc->high_power_sent)
-		apple_clpc_send_high_power(clpc, false);
+	if ((clpc->high_power && clpc->high_power_sent) ||
+	    (clpc->low_power_notice && clpc->low_power_sent))
+		apple_clpc_send_mode(clpc, false, false);
 	mutex_unlock(&clpc->sample_lock);
 	if (clpc->policy_nb_added)
 		cpufreq_unregister_notifier(&clpc->policy_nb, CPUFREQ_POLICY_NOTIFIER);
@@ -1863,6 +1871,59 @@ static int apple_clpc_policy_notify(struct notifier_block *nb, unsigned long eve
 	return NOTIFY_OK;
 }
 
+/* Called once apple_clpc_stop() is set to undo it. */
+static void apple_clpc_policy_nb_register(struct apple_clpc *clpc)
+{
+	if (clpc->policy_nb_added)
+		return;
+	clpc->policy_nb.notifier_call = apple_clpc_policy_notify;
+	clpc->policy_nb_added = !cpufreq_register_notifier(&clpc->policy_nb,
+							   CPUFREQ_POLICY_NOTIFIER);
+}
+
+/*
+ * The CPU whose frequency the ANE engine speed follows and the floor to hold
+ * it at while ANE work is in flight, from the CLPC node's apple,ane-cpu-opp:
+ * an OPP of that CPU cluster's table. A CPU that uses the OPP's table, or
+ * -ENOENT without the property, -ENODEV when no CPU uses it or it gives no
+ * frequency a frequency QoS request can hold (1 kHz to S32_MAX kHz).
+ */
+static int apple_clpc_ane_cpu_opp(const struct device_node *np, unsigned int *khz)
+{
+	struct device_node *opp, *table;
+	int cpu, found = -ENODEV;
+	u64 hz;
+
+	opp = of_parse_phandle(np, "apple,ane-cpu-opp", 0);
+	if (!opp)
+		return -ENOENT;
+	table = of_get_parent(opp);
+	if (!table || of_property_read_u64(opp, "opp-hz", &hz) || hz < 1000 ||
+	    div_u64(hz, 1000) > S32_MAX)
+		goto out;
+	for_each_possible_cpu(cpu) {
+		struct device_node *cpu_np = of_cpu_device_node_get(cpu);
+		struct device_node *cpu_table;
+		bool match;
+
+		if (!cpu_np)
+			continue;
+		cpu_table = of_parse_phandle(cpu_np, "operating-points-v2", 0);
+		of_node_put(cpu_np);
+		match = cpu_table == table;
+		of_node_put(cpu_table);
+		if (match) {
+			found = cpu;
+			*khz = div_u64(hz, 1000);
+			break;
+		}
+	}
+out:
+	of_node_put(table);
+	of_node_put(opp);
+	return found;
+}
+
 /* The first CPU of /cpus/cpu-map/cluster@index, or -ENODEV. */
 static int apple_clpc_cluster_cpu(unsigned int index)
 {
@@ -1894,32 +1955,38 @@ static int apple_clpc_cluster_cpu(unsigned int index)
 /*
  * macOS tells the SMC its power mode through thermalmonitord's 120-byte zETM
  * record, written at every mode change: a record type (0x1d), a version (1), a
- * count of the writes, zeros, and at byte 112 a float that is 1.0 while High
- * Power mode is on and 0.0 otherwise. With it on, the SMC lets the fans run up
- * to their maximum under a sustained load; in Automatic they level off well
- * below it, whatever the temperature. No other SMC key changes with the mode.
+ * count of the writes, zeros, and two floats that are 1.0 while their mode is
+ * on and 0.0 otherwise: at byte 76 Low Power Mode, at byte 112 High Power
+ * mode. With High Power on, the SMC lets the fans run up to their maximum
+ * under a sustained load; in Automatic they level off well below it, whatever
+ * the temperature. Each record states the whole mode, so one write carries
+ * both. No other SMC key changes with the mode.
  */
 #define APPLE_CLPC_ZETM_SIZE		120
 #define APPLE_CLPC_ZETM_TYPE		0x1d
 #define APPLE_CLPC_ZETM_VERSION		1
+#define APPLE_CLPC_ZETM_LOW_POWER	76
 #define APPLE_CLPC_ZETM_HIGH_POWER	112
 #define APPLE_CLPC_FLOAT_ONE		0x3f800000
 
-static int apple_clpc_send_high_power(struct apple_clpc *clpc, bool on)
+static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high)
 {
 	u8 rec[APPLE_CLPC_ZETM_SIZE] = { APPLE_CLPC_ZETM_TYPE, APPLE_CLPC_ZETM_VERSION };
 	int ret;
 
 	if (!IS_ENABLED(CONFIG_MFD_MACSMC) || !apple_clpc_smc(clpc))
 		return -ENODEV;
-	rec[2] = ++clpc->high_power_seq;
-	put_unaligned_le32(on ? APPLE_CLPC_FLOAT_ONE : 0, rec + APPLE_CLPC_ZETM_HIGH_POWER);
+	rec[2] = ++clpc->zetm_seq;
+	put_unaligned_le32(low ? APPLE_CLPC_FLOAT_ONE : 0, rec + APPLE_CLPC_ZETM_LOW_POWER);
+	put_unaligned_le32(high ? APPLE_CLPC_FLOAT_ONE : 0, rec + APPLE_CLPC_ZETM_HIGH_POWER);
 	ret = apple_smc_write(clpc->smc, SMC_KEY(zETM), rec, sizeof(rec));
-	if (ret < 0)
-		dev_warn(clpc->dev, "High Power mode %s not sent to the SMC: %d\n",
-			 on ? "on" : "off", ret);
-	else
-		clpc->high_power_sent = on;
+	if (ret < 0) {
+		dev_warn(clpc->dev, "power mode (low power %s, High Power %s) not sent to the SMC: %d\n",
+			 low ? "on" : "off", high ? "on" : "off", ret);
+	} else {
+		clpc->low_power_sent = low;
+		clpc->high_power_sent = high;
+	}
 	return ret < 0 ? ret : 0;
 }
 
@@ -1942,15 +2009,21 @@ static int apple_clpc_profile_get(struct device *dev, enum platform_profile_opti
 static int apple_clpc_profile_set(struct device *dev, enum platform_profile_option profile)
 {
 	struct apple_clpc *clpc = dev_get_drvdata(dev);
-	bool high_power = profile == PLATFORM_PROFILE_PERFORMANCE;
+	bool high = clpc->high_power && profile == PLATFORM_PROFILE_PERFORMANCE;
+	bool low = clpc->low_power_notice && profile == PLATFORM_PROFILE_LOW_POWER;
 	bool need_work;
 
 	mutex_lock(&clpc->sample_lock);
-	/* Performance is macOS's High Power mode; the other two are its Automatic. */
-	if (clpc->high_power && high_power != clpc->high_power_sent) {
-		int ret = apple_clpc_send_high_power(clpc, high_power);
+	/*
+	 * Performance is macOS's High Power mode, low-power its Low Power Mode,
+	 * balanced its Automatic. High Power mode is the SMC's alone, so without
+	 * the write the profile change fails; the Low Power notice is advisory,
+	 * and the profile's ceilings and limit apply without it.
+	 */
+	if (high != clpc->high_power_sent || low != clpc->low_power_sent) {
+		int ret = apple_clpc_send_mode(clpc, low, high);
 
-		if (ret) {
+		if (ret && high != clpc->high_power_sent) {
 			mutex_unlock(&clpc->sample_lock);
 			return ret;
 		}
@@ -2100,7 +2173,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *gpu = NULL;
 	struct apple_clpc *clpc;
-	unsigned int rail, i;
+	unsigned int rail, i, ane_khz = 0;
 	bool high_power, has_profile;
 	const char *key;
 	u32 mhz, mw;
@@ -2179,6 +2252,8 @@ static int apple_clpc_probe(struct platform_device *pdev)
 							    "apple,low-power-gpu-cap");
 		clpc->power_mw = -1;
 		clpc->high_power = clpc->smc_np && high_power;
+		clpc->low_power_notice = clpc->smc_np && clpc->low_power_khz &&
+			of_property_read_bool(dev->of_node, "apple,low-power-smc-notice");
 	}
 	/* High Power mode alone needs the SMC; without it there is no profile. */
 	has_profile = (clpc->low_power_khz || clpc->high_power) &&
@@ -2215,21 +2290,14 @@ static int apple_clpc_probe(struct platform_device *pdev)
 				return ret;
 			for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 				clpc->ane_states[rail] = clpc->hw->ane[rail];
-		}
-		if (clpc->ane && clpc->hw->ane_cluster_khz &&
-		    of_machine_is_compatible(clpc->hw->ane_cluster_machine)) {
-			clpc->ane_cpu = apple_clpc_cluster_cpu(clpc->hw->ane_cluster);
-			if (clpc->ane_cpu >= 0) {
-				clpc->policy_nb.notifier_call = apple_clpc_policy_notify;
-				if (!cpufreq_register_notifier(&clpc->policy_nb,
-							       CPUFREQ_POLICY_NOTIFIER)) {
-					clpc->policy_nb_added = true;
-					clpc->ane_cluster_khz = clpc->hw->ane_cluster_khz;
-				}
+
+			/* The OPP phandle selects the CPU and floor when present. */
+			clpc->ane_cpu = apple_clpc_ane_cpu_opp(dev->of_node, &ane_khz);
+			if (clpc->ane_cpu == -ENOENT && clpc->hw->ane_cluster_khz &&
+			    of_machine_is_compatible(clpc->hw->ane_cluster_machine)) {
+				clpc->ane_cpu = apple_clpc_cluster_cpu(clpc->hw->ane_cluster);
+				ane_khz = clpc->hw->ane_cluster_khz;
 			}
-			if (!clpc->ane_cluster_khz)
-				dev_dbg(dev, "no ANE cluster floor (cpu-map cluster%u)\n",
-					clpc->hw->ane_cluster);
 		}
 		/* The property is optional: without it, CPU demand alone sets the floors. */
 		if (clpc->hw->gpu_demand)
@@ -2343,24 +2411,34 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	if (clpc->ane)
 		debugfs_create_file("ane_states", 0600, clpc->debugfs, clpc,
 				    &apple_clpc_ane_states_fops);
-	if (clpc->ane && clpc->ane_cpu >= 0)
-		debugfs_create_u32("ane_cluster_khz", 0600, clpc->debugfs,
-				   &clpc->ane_cluster_khz);
 
+	/*
+	 * apple_clpc_stop() unregisters the policy notifier, so register it
+	 * only once that action is in place: a probe error before then frees
+	 * clpc, which must not be left on the notifier chain.
+	 */
 	ret = devm_add_action_or_reset(dev, apple_clpc_stop, clpc);
 	if (ret)
 		return ret;
+
+	if (clpc->ane_cpu >= 0) {
+		apple_clpc_policy_nb_register(clpc);
+		if (clpc->policy_nb_added) {
+			clpc->ane_cluster_khz = ane_khz;
+			debugfs_create_u32("ane_cluster_khz", 0600, clpc->debugfs,
+					   &clpc->ane_cluster_khz);
+		}
+	}
+	if (clpc->ane && !clpc->ane_cluster_khz)
+		dev_dbg(dev, "no ANE cluster floor (%d)\n", clpc->ane_cpu);
 
 	clpc->profile = PLATFORM_PROFILE_BALANCED;
 	clpc->power_next = jiffies;
 	if (has_profile) {
 		struct device *ppdev;
 
-		if (clpc->low_power_khz && !clpc->policy_nb_added) {
-			clpc->policy_nb.notifier_call = apple_clpc_policy_notify;
-			clpc->policy_nb_added = !cpufreq_register_notifier(&clpc->policy_nb,
-									   CPUFREQ_POLICY_NOTIFIER);
-		}
+		if (clpc->low_power_khz)
+			apple_clpc_policy_nb_register(clpc);
 		/*
 		 * "apple-clpc" budgets the low-power profile itself; "apple-smc"
 		 * only carries High Power mode, and userspace keeps the CPU budget.
@@ -2452,6 +2530,17 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
+	/*
+	 * ANE work gets the same M5/F3 floor while it is in flight, and, as on
+	 * T6040, the engine runs at a speed set by the P cluster's frequency
+	 * (cpu-map cluster1), whatever runs on it. Measured on J713 with
+	 * MobileNetV1: no floor 0.92 ms an EXECUTE (firmware 0.70 ms), M5/F3
+	 * 0.68 ms (0.45 ms); then firmware time by P cluster frequency 0.44 ms
+	 * up to 1.512 GHz, 0.32 ms at 2.616 GHz and 0.29-0.31 ms from there to
+	 * 4.104 GHz. The device tree's apple,ane-cpu-opp names the start of
+	 * that plateau as the cluster floor.
+	 */
+	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 3 },
 };
 
 /*
@@ -2893,6 +2982,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	apple_clpc_gpu_put(gpu);
 }
 
+static const struct apple_clpc_hw apple_clpc_hw_t8152;
 static const struct apple_clpc_hw apple_clpc_hw_t6050;
 
 static void apple_clpc_ane_demand_hold_test(struct kunit *test)
@@ -2934,6 +3024,14 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
 	KUNIT_EXPECT_GT(test, ane.updated_ns, 0ull);
 	KUNIT_EXPECT_EQ(test, ane.sequence, 4ull);
+	/*
+	 * T8132 holds its top qualified DCS and fabric states for the ANE; its
+	 * cluster floor comes from the device tree only.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane[APPLE_CLPC_DCS], 5);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane[APPLE_CLPC_SOC], 3);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane_cluster_khz, 0u);
+	KUNIT_EXPECT_NULL(test, apple_clpc_hw_t8132.ane_cluster_machine);
 	/* T6040 holds its top qualified DCS and fabric states for the ANE. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.ane[APPLE_CLPC_DCS], 5);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.ane[APPLE_CLPC_SOC], 2);
@@ -2963,6 +3061,20 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	apple_clpc_ane_set_active(&ane, false);
 	memset(demand, 0, sizeof(demand));
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	/* T8152 holds DCS 7 and fabric 4 while ANE work is in flight. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_DCS], 7);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_SOC], 4);
+	clpc->hw = &apple_clpc_hw_t8152;
+	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
+	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_ane_set_active(&ane, true);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 4u);
+	apple_clpc_ane_set_active(&ane, false);
+	memset(demand, 0, sizeof(demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
 }
 
 static void apple_clpc_ane_cluster_test(struct kunit *test)
@@ -2985,6 +3097,7 @@ static void apple_clpc_ane_cluster_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.ane_cluster, 1u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.ane_cluster_khz, 4176000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8140.ane_cluster_khz, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane_cluster_khz, 0u);
 }
 
 static void apple_clpc_ane_states_test(struct kunit *test)
@@ -3027,7 +3140,6 @@ static void apple_clpc_ane_no_provider_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132.ane[APPLE_CLPC_DCS], 0);
 }
 
 static void apple_clpc_ane_wake_removal_test(struct kunit *test)
@@ -3706,6 +3818,15 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 		[APPLE_CLPC_SOC] = { 1, 2, 3, 4 },
 	},
 	.gpu_input = true,
+	/*
+	 * ANE demand (J873g, H18G; other T8152 boards sharing the compatible
+	 * are untested): DCS 7 and fabric 4, the top states this table already
+	 * uses for CPU and G18 GPU demand. On J873g with CPUs pinned at
+	 * minimum frequency, raising the PMC floor from (0, 0) to (7, 3) cut
+	 * 256x256 FP16 matvec median kernel time 2.2x (643.0 to 290.1 us on
+	 * ane0, 285.7 us on ane1).
+	 */
+	.ane = { [APPLE_CLPC_DCS] = 7, [APPLE_CLPC_SOC] = 4 },
 };
 
 /*

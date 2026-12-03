@@ -56,6 +56,8 @@
 
 	dcp: dcp@30ae00000 {
 		compatible = "apple,t8132-dcp";
+		#address-cells = <2>;
+		#size-cells = <2>;
 		reg = <0x3 0x0ae00000 0x0 0x4000>,
 		      <0x3 0x08000000 0x0 0xc20000>,
 		      <0x3 0x0a240000 0x0 0x10000>,
