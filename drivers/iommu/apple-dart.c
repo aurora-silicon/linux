@@ -9352,6 +9352,16 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 	return 0;
 }
 
+int apple_dart_display_streams_saved(struct device *dev, u32 streams, bool on, bool flush)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (!dart)
+		return -ENODEV;
+	return apple_dart_t8112_display_streams(dart, streams, on, flush);
+}
+EXPORT_SYMBOL_GPL(apple_dart_display_streams_saved);
+
 int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool flush)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);

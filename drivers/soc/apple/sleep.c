@@ -653,6 +653,11 @@ struct apple_sleep_soc {
 	unsigned int ndisp;
 	bool lower_unbound_displays;
 	/*
+	 * The first display's driver stops it for a sleep only with the power words of its
+	 * apple,display-power: without them its firmware keeps running.
+	 */
+	bool display_power_dt;
+	/*
 	 * apple_sleep.dispext: the external displays (index 1 and up) are lowered only with it on,
 	 * and a missing phandle for one is no error. Each one's PS write-disable bit (offset, bit;
 	 * offset 0 = none) is cleared before its lowering, as macOS's SPTM leaves it.
@@ -1640,16 +1645,26 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 				int (*last_stop)(void *data), void *data)
 {
 	struct apple_sleep_coproc *c;
+	struct device_node *np;
+	u32 ps = 0;
 
 	if (!is_kernel_in_hyp_mode())
 		return -ENODEV;
 
+	np = of_parse_phandle(dev->of_node, "power-domains", 0);
+	if (np)
+		of_property_read_u32(np, "reg", &ps);
+
 	guard(mutex)(&apple_sleep_coprocs_lock);
-	if (apple_sleep_coproc_find(dev))
+	if (apple_sleep_coproc_find(dev)) {
+		of_node_put(np);
 		return -EEXIST;
+	}
 	c = apple_sleep_coproc_find(NULL);
-	if (!c)
+	if (!c) {
+		of_node_put(np);
 		return -ENOSPC;
+	}
 	c->asc = asc;
 	c->pcie_ans = pcie_ans;
 	c->last_check = NULL;
@@ -1659,7 +1674,8 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 	c->stopped = false;
 	c->first = false;
 	c->early = false;
-	c->ps = 0;
+	c->ps = ps;
+	c->domain = np;
 	c->dev = dev;
 
 	return 0;
@@ -1681,28 +1697,18 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 				      void *data)
 {
 	struct apple_sleep_coproc *c;
-	struct device_node *np;
-	u32 ps = 0;
 	int ret;
 
 	if (!last_stop)
 		return -EINVAL;
-	np = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (np) {
-		of_property_read_u32(np, "reg", &ps);
-		of_node_put(np);
-	}
 	ret = apple_sleep_coproc_register(dev, NULL, false, last_stop, data);
 	if (ret)
 		return ret;
 
 	guard(mutex)(&apple_sleep_coprocs_lock);
 	c = apple_sleep_coproc_find(dev);
-	if (c) {
+	if (c)
 		c->first = true;
-		c->ps = ps;
-		c->domain = of_parse_phandle(dev->of_node, "power-domains", 0);
-	}
 
 	return 0;
 }
@@ -1882,17 +1888,19 @@ static void apple_sleep_coproc_run_off(struct apple_sleep_coproc *c)
 	c->stopped = true;
 }
 
-/* A power word that a ready coprocessor's last stop lowers: on until the commit. */
+/*
+ * A power word owned by a ready commit-stopped coprocessor: must stay on until
+ * its last stop runs at the commit.
+ */
 static bool apple_sleep_coproc_lowers(u32 ps)
 {
 	int i;
 
 	for (i = 0; i < SLEEP_COPROCS; i++)
 		if (apple_sleep_coprocs[i].dev && apple_sleep_coprocs[i].ready &&
-		    apple_sleep_coprocs[i].first &&
 		    ((apple_sleep->soc->regions && apple_sleep_coprocs[i].domain) ?
 		     sleep_ps_offset(apple_sleep, apple_sleep_coprocs[i].domain) == ps :
-		     apple_sleep_coprocs[i].ps == ps))
+		     apple_sleep_coprocs[i].ps && apple_sleep_coprocs[i].ps == ps))
 			return true;
 	return false;
 }
@@ -8325,6 +8333,72 @@ static void apple_sleep_map_debug_port(struct apple_sleep *s)
 	s->hpm_np = np;
 }
 
+/*
+ * The parts of the machine every deep sleep needs that its device tree leaves out. Each one
+ * missing has every deep sleep refused once the devices have suspended, so the suspend fails
+ * and s2idle, which needs none of them, never runs: deep sleep can't be the default there.
+ * Each is named; deep sleep stays offered for whoever asks for it.
+ */
+static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
+{
+	struct device_node *disp = s->soc->ndisp ? s->display[0].np : NULL;
+	struct device_node *host, *port, *radio = NULL;
+	unsigned int missing = 0;
+
+	/*
+	 * An internal display coprocessor that is available needs its driver bound and its
+	 * power described. A desktop that disables it (J773g, the external DCP drives the
+	 * display) has apple_sleep_refuse() wait for the external ones instead, which have
+	 * their own drivers: nothing is missing from the tree then.
+	 */
+	if (disp && of_device_is_available(disp) && s->soc->display_power_dt &&
+	    !of_property_present(disp, "apple,display-power")) {
+		dev_warn(s->dev, "deep sleep: %pOF has no apple,display-power, its firmware keeps running\n",
+			 disp);
+		missing++;
+	}
+
+	/* Only the region-based SoCs bring ANS's PCIe block back without them. */
+	if (!s->soc->regions && s->soc->ps.ans && !s->apcie_phy_tunable) {
+		dev_warn(s->dev, "deep sleep: no PCIe tunables for ANS, its PCIe block can't come back\n");
+		missing++;
+	}
+
+	/*
+	 * A host with the managed radio contract refuses a deep sleep unless it can recover the
+	 * radio after it, which takes the radio port's PERST# and CLKREQ# (pcie-apple-radio.c).
+	 */
+	host = of_parse_phandle(s->dev->of_node, "apple,apcie", 0);
+	if (host && of_device_is_available(host) &&
+	    of_property_present(host, "apple,managed-sids")) {
+		const char *what = "radio port";
+
+		for_each_available_child_of_node(host, port) {
+			int devfn = of_pci_get_devfn(port);
+
+			if (devfn >= 0 && !PCI_SLOT(devfn)) {
+				radio = port;
+				break;
+			}
+		}
+		if (radio && !of_property_present(radio, "reset-gpios"))
+			what = "reset-gpios";
+		else if (radio && !of_property_present(radio, "clkreq-gpios"))
+			what = "clkreq-gpios";
+		else if (radio)
+			what = NULL;
+		if (what) {
+			dev_warn(s->dev, "deep sleep: %pOF has no %s, its host can't recover the radio\n",
+				 radio ?: host, what);
+			missing++;
+		}
+		of_node_put(radio);
+	}
+	of_node_put(host);
+
+	return missing;
+}
+
 /* The books kept for each word of the SoC's lists */
 static int apple_sleep_alloc_books(struct apple_sleep *s)
 {
@@ -8801,7 +8875,10 @@ static int apple_sleep_probe(struct platform_device *pdev)
 
 	/* Last: the exported helpers take it as a probed driver, and a failure frees s. */
 	apple_sleep = s;
-	/* Deep becomes the default sleep state, unless mem_sleep_default= chose another. */
+	/*
+	 * Deep becomes the default sleep state, unless mem_sleep_default= chose another or the
+	 * device tree leaves out a part it needs.
+	 */
 	suspend_set_ops(s->soc->early_context ? &apple_sleep_early_ops : &apple_sleep_ops);
 	/*
 	 * Off on a binned part: there a wake has been seen to leave the SD reader and the PMP
@@ -8845,6 +8922,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 			 READ_ONCE(sleep_deep) ? "offered (apple_sleep.deep=1)" : "off (apple_sleep.deep=1 offers it)",
 			 READ_ONCE(sleep_untested_commit) ? "the commit is allowed" :
 			 "a sleep stops before the commit (dry run)");
+	if (!s->soc->derived && apple_sleep_undescribed(s) &&
+	    mem_sleep_current == PM_SUSPEND_MEM && mem_sleep_default != PM_SUSPEND_MEM) {
+		/* Every deep sleep would be refused: not the default, unless asked for by name. */
+		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+		dev_warn(dev, "deep sleep needs the parts named above: s2idle stays the default\n");
+	}
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 mem_sleep_current == PM_SUSPEND_MEM ? "is the default" :
@@ -9210,6 +9293,7 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 	/* DCP, DISPEXT0, DISPEXT1, each with its own pwrgate pair, measured in macOS's trace. */
 	.ndisp = 3,
 	.lower_unbound_displays = true,
+	.display_power_dt = true,
 	/* ADT dart-dcp, dart-dcpext0 and dart-dcpext1 clock-protection slices */
 	.disp_prot_slice = { 42, 5, 30 },
 	.display_order = { 1, 2, 0 },
