@@ -2202,6 +2202,18 @@
 #include "t6041-j575c-hdmi.dtsi"
 
 /*
+ * Deep sleep, as on the J614c and J616c: the four GP PCIe ports (ADT
+ * /arm-io/apcie pci-bridge0..3: Wi-Fi/BT, the SD reader, the 10 Gb
+ * Ethernet and the ASM3142 USB controller) and the four ATC PHYs behind
+ * the back Type-C ports. A desktop has no lid; the wake masks
+ * come from iBoot, which t6041-sleep saves and restores.
+ */
+&t6041_sleep {
+	apple,apcie = <&pcie0>;
+	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
+};
+
+/*
  * The SEP, as on the J614c and J616c: iBoot hands it over booted (ADT sep
  * sepfw-booted, iop-sep,ascwrap-v6) at the t604x.dtsi addresses and
  * interrupts, behind dart-sep with the same vm-base and vm-size. The sep

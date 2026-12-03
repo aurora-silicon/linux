@@ -718,7 +718,7 @@ allOf:
                   properties:
                     reg:
                       minItems: 4
-                      maxItems: 9
+                      maxItems: 11
                     reg-names:
                       oneOf:
                         - minItems: 4
@@ -732,14 +732,21 @@ allOf:
                             - const: clkgen
                             - const: phy-block
                             - const: phy-ip
-                        # A board that uses the third port lists it instead.
-                        - items:
+                        # A board that uses the third port lists it before the
+                        # shared windows.
+                        - minItems: 6
+                          items:
                             - const: config
                             - const: rc
                             - const: port0
                             - const: phy0
                             - const: port2
                             - const: phy2
+                            - const: axi2af
+                            - const: cio3pll
+                            - const: clkgen
+                            - const: phy-block
+                            - const: phy-ip
                     interrupts:
                       maxItems: 3
                 else:

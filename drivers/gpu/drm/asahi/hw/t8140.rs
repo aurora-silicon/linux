@@ -47,6 +47,7 @@ pub(crate) const CONFIG: Config = Config {
     }),
     recovery_slot_keys: Some(recovery::SLOT_KEYS),
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     windows: &REGISTER_WINDOWS,
     reserved_slots: &RESERVED_REGISTER_SLOTS,
     perf: Some(&PERF),
@@ -405,34 +406,6 @@ pub(crate) mod resources {
         Some(ranges)
     }
 }
-
-/// Canonical userspace resource and its presentation in an execution context.
-#[derive(Clone, Copy)]
-pub(crate) struct ContextView {
-    pub(crate) source: u64,
-    pub(crate) low: u64,
-    pub(crate) size: usize,
-    pub(crate) write: bool,
-}
-
-const fn context_view(low: u64, size: usize, write: bool) -> ContextView {
-    ContextView {
-        source: 0x10_0000_0000 + low,
-        low,
-        size,
-        write,
-    }
-}
-
-pub(crate) const CONTEXT_VIEWS: [ContextView; 7] = [
-    context_view(0, 0x10000, false),
-    context_view(0x18000, 0x8000, false),
-    context_view(0x28000, 0x8000, false),
-    context_view(0x38000, 0x8000, false),
-    context_view(0x48000, 0x8000, false),
-    context_view(0x58000, 0x8000, true),
-    context_view(0x68000, 0xc000, true),
-];
 
 /// Scheduler accounting policy and its firmware clock domain.
 pub(crate) mod qos {
