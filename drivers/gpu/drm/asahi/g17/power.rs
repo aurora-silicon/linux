@@ -28,7 +28,7 @@ pub(super) fn idle_delay(requested: Option<u32>) -> kernel::error::Result<u32> {
     Ok(delay)
 }
 
-/// Effective host idle hold (ms). When `adaptive` is enabled (T6041 without an explicit
+/// Effective host idle hold (ms). When `adaptive` is enabled (a coarse base OPP with no explicit
 /// `idle_off_delay_ms` sysfs override) and the configured `hold_ms` exceeds
 /// [`FIRMWARE_IDLE_OFF_MS`], light paced work (`!bound && !compute_waited`) drops back to
 /// [`FIRMWARE_IDLE_OFF_MS`] so the firmware can power-gate the GPU cores between frames, while
@@ -959,7 +959,7 @@ mod tests {
         assert_eq!(effective_idle_hold_ms(16, true, true, false), 16);
         assert_eq!(effective_idle_hold_ms(16, true, false, true), 16);
         assert_eq!(effective_idle_hold_ms(16, true, true, true), 16);
-        // Non-T6041 SoCs or explicit sysfs overrides (adaptive == false) keep hold_ms unchanged.
+        // Small OPP gaps and explicit sysfs overrides keep hold_ms unchanged.
         assert_eq!(effective_idle_hold_ms(16, false, false, false), 16);
         // Hold at or below FIRMWARE_IDLE_OFF_MS stays unchanged.
         assert_eq!(

@@ -1167,7 +1167,7 @@ impl Firmware {
         }
         let hold_ms = power::effective_idle_hold_ms(
             power::IDLE_HOLD_MS.load(Ordering::Relaxed),
-            self.init.is_t6041() && !power::idle_user_overridden(),
+            self.init.uses_base_for_light_work() && !power::idle_user_overridden(),
             self.effort.bound(),
             self.effort.compute_waited(),
         );
