@@ -934,12 +934,14 @@ pub mod g16 {
         let rg = RenderGraph::new(&mut session, &mut rings, ctx).unwrap();
         let all_persistent = [
             &cg0.ring,
+            &cg0.fw_stamp,
             &cg1.ring,
+            &cg1.fw_stamp,
             &rg.ring[0],
             &rg.ring[1],
             &rg.fw_stamp[1],
         ];
-        assert_eq!(rings.objects.len(), 5);
+        assert_eq!(rings.objects.len(), 7);
         assert_eq!(rg.fw_stamp[0].class, Class::Shared);
         for obj in all_persistent {
             assert_eq!(obj.class, Class::FwCoherent);
@@ -2595,7 +2597,7 @@ pub mod g16 {
         assert_eq!(c1.qinfo.class, Class::FwCached);
         assert_eq!(c1.qstate.class, Class::Fw);
         assert_eq!(c1.ring.class, Class::FwCoherent);
-        assert_eq!(c1.fw_stamp.class, Class::FwCached);
+        assert_eq!(c1.fw_stamp.class, Class::FwCoherent);
         assert_eq!(c.qinfo.class, Class::FwCached);
         assert_eq!(c.qscratch.class, Class::FwCached);
         assert_eq!(c.job_list.class, Class::FwCached);
@@ -2605,7 +2607,7 @@ pub mod g16 {
         assert_eq!(c.threshold.class, Class::Fw);
         assert_eq!(c.ring.class, Class::FwCoherent);
         assert_eq!(c.user_stamp.class, Class::Shared);
-        assert_eq!(c.fw_stamp.class, Class::FwCached);
+        assert_eq!(c.fw_stamp.class, Class::FwCoherent);
         for stage in 0..2 {
             assert_eq!(r.qinfo[stage].class, Class::FwCached);
             assert_eq!(r.qscratch[stage].class, Class::FwCached);

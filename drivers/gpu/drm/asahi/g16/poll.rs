@@ -1321,35 +1321,48 @@ impl Firmware {
                 .is_some()
                 || f.rec[2] != self.channels.producer(Channel::Compute);
             let g = &self.graph.compute[pipe];
-            // Compute `fw_stamp` is ASC-cached (`FwCached`), matching macOS 26B123; the host
-            // checks the uncached compute service stamp (`user_stamp`) that firmware stores
-            // strictly after updating `fw_stamp` and completing work-item, microsequence, and UMA
-            // accesses.
-            if pipe_behind {
-                let tail = self.engine.target[pipe];
-                if !stamp_reached(g.service_stamp().read()?, f.target, tail)
-                    || !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+            let tail = self.engine.target[pipe];
+            let reached = |stamp: u32| {
+                if pipe_behind {
+                    stamp_reached(stamp, f.target, tail)
+                } else {
+                    stamp == f.target
+                }
+            };
+            // Compute `fw_stamp` is ASC-cached (`FwCoherent`), matching macOS 26B123. Normal
+            // flights fail fast on the uncached compute service stamp (`user_stamp`) and never
+            // read it. The service stamp alone authenticates the receipt: its target is this
+            // pipe's own ordinal, and the firmware stores it only after updating `fw_stamp` and
+            // after its last access to the command's work item, microsequence and UMA
+            // descriptor. The cached notifier record's context word is written back only when
+            // the record is unlinked, so the host cannot read it reliably. A command a recovery
+            // aborted may never get its service stamp: a suspect flight whose service stamp is
+            // stale syncs and checks `fw_stamp` as an independent stage witness, as suspect
+            // renders do below, so that it reaches the abort grace once its stage and queues
+            // passed, and not while it still runs.
+            let served = reached(g.service_stamp().read()?);
+            if !served {
+                if !f.recovery_suspect {
                     return Ok(Retirement::Pending);
                 }
-                // The service stamp alone authenticates the receipt: its target is this pipe's
-                // own ordinal, and the firmware stores it only after its last access to the
-                // command's work item, microsequence and UMA descriptor. The cached notifier
-                // record's context word is written back only when the record is unlinked, so
-                // the host cannot read it reliably.
-                rmb();
-            } else {
-                if g.service_stamp().read()? != f.target
-                    || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+                g.fw_stamp.sync_for_cpu(0, 4)?;
+                if !reached(g.fw_stamp.r32(0)?) {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
             }
+            let ring = if pipe_behind {
+                self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
+            } else {
+                self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
+            };
+            if !ring
+                || !(f.chan_settled
+                    || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
+            {
+                return Ok(Retirement::Pending);
+            }
+            rmb();
+            full &= served;
             let count = f.claims.slot_count as usize;
             full &= count != 0 && count == f.computes as usize;
             if full {

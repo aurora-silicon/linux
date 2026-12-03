@@ -130,7 +130,7 @@ for va in ('user_stamp.va', 'user_stamp[0].va', 'user_stamp[1].va'):
     assert va not in source, va
 assert source.count('user_stamp: g.service_stamp().va(),') == 1
 assert source.count('user_stamp: [r.ta_service_stamp().va(), r.fs_service_stamp().va()],') == 2
-assert poll_src.count('g.service_stamp().read()?') == 2
+assert poll_src.count('g.service_stamp().read()?') == 1
 assert poll_src.count('g.fs_service_stamp().read()?') == 2
 assert poll_src.count('g.ta_service_stamp().read()?') == 2
 # Cross-pipe compute->compute barriers wait on the producer pipe's service stamp as well.
