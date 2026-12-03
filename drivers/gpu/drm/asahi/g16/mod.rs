@@ -805,11 +805,13 @@ impl Firmware {
             let compute_cmds = resources::ComputeCmds::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
+            let compute_layout = booted.init.abi.compute();
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                compute_layout,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;

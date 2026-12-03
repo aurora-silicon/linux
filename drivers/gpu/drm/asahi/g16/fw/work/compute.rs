@@ -83,8 +83,16 @@ pub(crate) struct Layout {
     pub(crate) has_usc_base_reg: bool,
     /// Four sub-offsets inside `context_store_gva` written at `StartCompute +0x188..+0x1a0`.
     pub(crate) context_store_offsets: [u64; 4],
+    /// Bytes of the context store [`Self::context_store_offsets`] point into.
+    pub(crate) context_store_size: usize,
     /// Pool threshold words written at compute work `+0x873` and `+0x87b`.
     pub(crate) pool_words: [u64; 2],
+    /// Packed compute UMA page-table cache (PTC) policy word (`0xa599`): min, mid and max
+    /// entries in bits 15:0, 31:16 and 63:32.
+    pub(crate) uma_ptc: u64,
+    /// Packed compute DUPM resource-control word (`0xd411`): low and high limits in bits 31:0
+    /// and 63:32.
+    pub(crate) dupm: u64,
 }
 
 pub(crate) const V25G83: Layout = Layout {
@@ -98,7 +106,10 @@ pub(crate) const V25G83: Layout = Layout {
     has_reg_12091: false,
     has_usc_base_reg: true,
     context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
+    context_store_size: CONTEXT_STORE_SIZE,
     pool_words: [0x1588000, 0xef8000],
+    uma_ptc: 0x20 | (0x40 << 16) | (0x132 << 32),
+    dupm: 1 | (2 << 32),
 };
 
 pub(crate) const V26B123: Layout = Layout {
@@ -112,7 +123,10 @@ pub(crate) const V26B123: Layout = Layout {
     has_reg_12091: false,
     has_usc_base_reg: true,
     context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
+    context_store_size: CONTEXT_STORE_SIZE,
     pool_words: [0x1588000, 0xef8000],
+    uma_ptc: 0x20 | (0x40 << 16) | (0x132 << 32),
+    dupm: 1 | (2 << 32),
 };
 
 pub(crate) const V26B123_G15S: Layout = Layout {
@@ -126,7 +140,10 @@ pub(crate) const V26B123_G15S: Layout = Layout {
     has_reg_12091: true,
     has_usc_base_reg: false,
     context_store_offsets: [0, 0x1e400, 0x3c800, 0x3d800],
+    context_store_size: CONTEXT_STORE_SIZE,
     pool_words: [0x31cc000, 0x2308000],
+    uma_ptc: 0x20 | (0x40 << 16) | (0x132 << 32),
+    dupm: 1 | (2 << 32),
 };
 
 const fn valid(l: &Layout) -> bool {
@@ -137,7 +154,7 @@ const fn valid(l: &Layout) -> bool {
         && l.cached <= SEQ_EMBEDDED
         && SEQ_EMBEDDED + SEQ_SIZE <= NOTIFIER
         && l.preempt_tail + 0x20 <= PREEMPT_SIZE as u64
-        && l.context_store_offsets[3] + 0x1000 <= CONTEXT_STORE_SIZE as u64
+        && l.context_store_offsets[3] + 0x1000 <= l.context_store_size as u64
 }
 const _: () = assert!(
     valid(&V25G83)
