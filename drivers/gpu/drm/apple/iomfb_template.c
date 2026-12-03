@@ -3997,6 +3997,7 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 #if DCP_FW_H17(DCP_FW_VER)
 	iomfb_prepare_indicator_h17p(dcp);
+	iomfb_prepare_cursor_h17p(dcp);
 #endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (dcp_peer_start_second(dcp, resp))
@@ -5333,10 +5334,17 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			return;
 		}
 
-		/* Set black background */
-		req->swap.swap_enabled |= IOMFB_SET_BACKGROUND;
-		req->swap.bg_color = 0xFF000000;
-		req->clear = 1;
+		/*
+		 * Set black background, unless a surface this present leaves
+		 * alone stays on screen: with a cursor plane, hiding one plane
+		 * leaves the others shown.
+		 */
+		if (!dcp->cursor_has_surf ||
+		    !iomfb_scanout_keeps_surface_h17p(dcp, req->swap.swap_enabled)) {
+			req->swap.swap_enabled |= IOMFB_SET_BACKGROUND;
+			req->swap.bg_color = 0xFF000000;
+			req->clear = 1;
+		}
 	}
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)

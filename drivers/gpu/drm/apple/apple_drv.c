@@ -1189,6 +1189,22 @@ static int apple_reserve_scanouts(struct drm_atomic_commit *state)
 }
 
 /*
+ * Firmware 27 blends swap surface 1 above the desktop in surface 0 and below
+ * the camera indicator; surface 2 blends below surface 0, so a cursor there
+ * would show only where the desktop is transparent. A DCP that can scan out
+ * a cursor gets its cursor plane on surface 1 (apple_dcp_cursor_plane()).
+ */
+#define APPLE_CURSOR_SURF	1
+
+/* Copies cursor images into their shadows, and puts what a copy held (plane.c). */
+static struct workqueue_struct *apple_cursor_copy_wq;
+
+struct workqueue_struct *apple_cursor_wq(void)
+{
+	return apple_cursor_copy_wq;
+}
+
+/*
  * drm_atomic_helper_commit() with apple_wait_for_fences() in place of the
  * helper's unbounded wait. The driver keeps no self-refresh state, so the
  * helper's self-refresh accounting is left out.
@@ -1196,7 +1212,9 @@ static int apple_reserve_scanouts(struct drm_atomic_commit *state)
 static int apple_atomic_commit(struct drm_device *dev,
 			       struct drm_atomic_commit *state, bool nonblock)
 {
-	int ret;
+	struct drm_plane_state *new_plane_state;
+	struct drm_plane *plane;
+	int ret, i;
 
 	if (state->async_update) {
 		ret = drm_atomic_helper_prepare_planes(dev, state);
@@ -1239,6 +1257,10 @@ static int apple_atomic_commit(struct drm_device *dev,
 	 */
 	apple_commit_scaling_mode(state);
 	apple_commit_connector_underscan(state);
+	/* Only now may a cursor copy replace the one waiting (plane.c). */
+	for_each_new_plane_in_state(state, plane, new_plane_state, i)
+		if (!t8132_ext_plane(plane))
+			apple_cursor_queue_job(plane, new_plane_state);
 
 	drm_atomic_commit_get(state);
 	if (nonblock)
@@ -1350,6 +1372,57 @@ static int apple_atomic_check(struct drm_device *dev,
 			crtc_state = drm_atomic_get_crtc_state(state, target);
 			if (IS_ERR(crtc_state))
 				return PTR_ERR(crtc_state);
+		}
+	}
+
+	/*
+	 * A cursor change that no present carried (iomfb_cursor_record_h17p()):
+	 * the next commit of the CRTC carries the cursor plane as it is now.
+	 */
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		struct drm_plane_state *cursor;
+
+		if (t8132_ext_crtc(crtc) || !crtc_state->active ||
+		    !dcp_cursor_resync(to_apple_crtc(crtc)->dcp))
+			continue;
+		drm_for_each_plane(plane, dev) {
+			if (t8132_ext_plane(plane) || !to_apple_plane(plane)->cursor ||
+			    !(plane->possible_crtcs & drm_crtc_mask(crtc)))
+				continue;
+			cursor = drm_atomic_get_plane_state(state, plane);
+			if (IS_ERR(cursor))
+				return PTR_ERR(cursor);
+		}
+	}
+
+	/*
+	 * A commit that hides the cursor and holds no other surface would
+	 * clear the whole display (iomfb_flush()). With the primary plane in
+	 * it, the cursor's slot alone goes null.
+	 */
+	for_each_oldnew_plane_in_state(state, plane, old_plane_state,
+				       new_plane_state, i) {
+		struct drm_crtc *targets[2] = {
+			old_plane_state->crtc,
+			new_plane_state->crtc,
+		};
+
+		if (t8132_ext_plane(plane) || !to_apple_plane(plane)->cursor)
+			continue;
+		for (int t = 0; t < ARRAY_SIZE(targets); t++) {
+			struct drm_crtc *target = targets[t];
+			struct drm_plane_state *primary;
+
+			if (!target || !target->primary)
+				continue;
+			crtc_state = drm_atomic_get_crtc_state(state, target);
+			if (IS_ERR(crtc_state))
+				return PTR_ERR(crtc_state);
+			if (!crtc_state->enable || !crtc_state->active)
+				continue;
+			primary = drm_atomic_get_plane_state(state, target->primary);
+			if (IS_ERR(primary))
+				return PTR_ERR(primary);
 		}
 	}
 
@@ -1633,6 +1706,8 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 
 		if (t8132_ext_plane(plane))
 			continue;
+		/* After the fence wait, before the swap: see plane.c. */
+		apple_cursor_commit_tail(plane, state, old, new);
 		apple_state = to_apple_plane_state(new);
 		entry = apple_state->retirement;
 		if (!entry)
@@ -2659,6 +2734,32 @@ err_free:
 	return ret;
 }
 
+/*
+ * Whether @dcp scans out a cursor plane on APPLE_CURSOR_SURF, in place of the
+ * overlay plane there. It takes an engine on firmware 27 with the present
+ * queue: the cursor's shadows are held by the queue's scanouts (plane.c),
+ * and surface 1 blends above surface 0 in that firmware's swap. The device
+ * tree must give surfaces 0 and APPLE_CURSOR_SURF as the userspace surfaces,
+ * with none above the cursor's but the camera indicator, so that the cursor
+ * sits between the primary plane and the indicator.
+ */
+static bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
+				   const unsigned long *iomfb_surfaces,
+				   unsigned long top_surf)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !iomfb_uses_queue(dcp) ||
+	    iomfb_is_m4(dcp) || dcp_is_ext26(dcp))
+		return false;
+	if (!test_bit(0, iomfb_surfaces) || !test_bit(APPLE_CURSOR_SURF, iomfb_surfaces) ||
+	    top_surf != APPLE_CURSOR_SURF ||
+	    (dcp->camera_ind.has_surf && dcp->camera_ind.surf <= APPLE_CURSOR_SURF)) {
+		dev_dbg(dev, "no cursor plane: surface %d is off or not the top userspace surface\n",
+			APPLE_CURSOR_SURF);
+		return false;
+	}
+	return true;
+}
+
 static int apple_probe_per_dcp(struct device *dev,
 			       struct drm_device *drm,
 			       struct platform_device *dcp,
@@ -2683,6 +2784,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	bool interchange;
 	bool supports_interchange;
 	bool element_geometry = dcp_surface_element_geometry(dcp_data);
+	bool cursor;
 
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
@@ -2697,6 +2799,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
 		return dev_err_probe(dev, -EINVAL, "No usable display surfaces\n");
+	cursor = apple_dcp_cursor_plane(dev, dcp_data, iomfb_surfaces, top_surf);
 
 	if (dcp_fw_compat_is_14_7(dcp)) {
 		planes[0] = apple_plane_init_v14_7(drm, 1U << num, 0,
@@ -2723,7 +2826,9 @@ static int apple_probe_per_dcp(struct device *dev,
 		if (dcp_fw_compat_is_14_7(dcp))
 			break;
 		plane_type = (zpos == 0) ? DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
-		if (iomfb_is_m4(dcp_data)) {
+		if (cursor && surf == APPLE_CURSOR_SURF) {
+			planes[zpos] = apple_plane_init_cursor(drm, 1U << num, surf);
+		} else if (iomfb_is_m4(dcp_data)) {
 			if (zpos || surf)
 				return dev_err_probe(dev, -EINVAL,
 						     "T8132 panel needs surface 0 only\n");
@@ -2759,6 +2864,12 @@ static int apple_probe_per_dcp(struct device *dev,
 		if (ret)
 			return ret;
 
+		/* The swap path nulls it while off (iomfb_prepare_cursor_h17p()). */
+		if (cursor && surf == APPLE_CURSOR_SURF) {
+			dcp_data->cursor_surf = surf;
+			dcp_data->cursor_has_surf = true;
+		}
+
 		zpos++;
 	}
 
@@ -2786,7 +2897,10 @@ static int apple_probe_per_dcp(struct device *dev,
 	 * Even though we have an overlay plane, we cannot expose it to legacy
 	 * userspace for cursors as we cannot make the same guarantees as ye olde
 	 * hardware cursor planes such userspace would expect us to. Modern userspace
-	 * knows what to do with overlays.
+	 * knows what to do with overlays. A DCP that can scan out a cursor
+	 * gets a cursor plane for atomic clients, but not as the CRTC's: the
+	 * legacy cursor ioctls complete their flips at once, while DCP still
+	 * queues a full swap for each.
 	 */
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
 	if (!crtc)
@@ -3439,6 +3553,7 @@ static int apple_drm_init(struct device *dev)
 	struct apple_drm_private *apple;
 	struct resource fb_r;
 	struct drm_crtc *crtc;
+	struct drm_plane *plane;
 	resource_size_t fb_size;
 	bool retained_modeset = false;
 	int ret;
@@ -3507,6 +3622,15 @@ static int apple_drm_init(struct device *dev)
 	ret = apple_drm_init_dcp(dev);
 	if (ret)
 		goto err_unbind;
+
+	/* The size of the shadow a cursor plane copies into (plane.c). */
+	drm_for_each_plane(plane, &apple->drm) {
+		if (plane->type != DRM_PLANE_TYPE_CURSOR)
+			continue;
+		apple->drm.mode_config.cursor_width = 256;
+		apple->drm.mode_config.cursor_height = 256;
+		break;
+	}
 
 	drm_mode_config_reset(&apple->drm);
 	if (IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)) {
@@ -3626,6 +3750,8 @@ err_unlock:
 	if (retained_modeset)
 		drm_modeset_unlock_all(&apple->drm);
 err_unbind:
+	/* Commits may have run since the registration. */
+	apple_cursor_quiesce(&apple->drm);
 	disable_work_sync(&apple->notch_hotplug);
 	disable_work_sync(&apple->notch_console);
 	t8132_ext_drm_fini(&apple->drm);
@@ -3657,6 +3783,8 @@ static void apple_drm_uninit(struct device *dev)
 	t8132_ext_drm_fini(&apple->drm);
 	apple_drm_quiesce_connectors(&apple->drm);
 	drm_dev_unplug(&apple->drm);
+	/* Cursor copies hold framebuffers of this device. */
+	apple_cursor_quiesce(&apple->drm);
 	drm_atomic_helper_shutdown(&apple->drm);
 	/* No sysfs write, commit or master change queues them now. */
 	disable_work_sync(&apple->notch_hotplug);
@@ -4107,9 +4235,14 @@ static int __init appledrm_register(void)
 		ret = -ENOMEM;
 		goto destroy_wq;
 	}
+	apple_cursor_copy_wq = alloc_workqueue("appledrm-cursor", WQ_UNBOUND, 0);
+	if (!apple_cursor_copy_wq) {
+		ret = -ENOMEM;
+		goto destroy_commit_wq;
+	}
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
-		goto destroy_commit_wq;
+		goto destroy_cursor_wq;
 	ret = dcp_fabric_pm_register();
 	if (ret)
 		goto unregister_pm;
@@ -4119,6 +4252,8 @@ static int __init appledrm_register(void)
 	dcp_fabric_pm_unregister();
 unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
+destroy_cursor_wq:
+	destroy_workqueue(apple_cursor_copy_wq);
 destroy_commit_wq:
 	destroy_workqueue(apple_commit_wq);
 destroy_wq:
@@ -4146,6 +4281,7 @@ static void __exit appledrm_unregister(void)
 	platform_driver_unregister(&apple_platform_driver);
 	dcp_fabric_pm_unregister();
 	unregister_pm_notifier(&apple_drm_pm_nb);
+	destroy_workqueue(apple_cursor_copy_wq);
 	destroy_workqueue(apple_commit_wq);
 	destroy_workqueue(apple_drm_pm_wq);
 }

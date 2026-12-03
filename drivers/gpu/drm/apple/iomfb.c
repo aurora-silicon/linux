@@ -6977,6 +6977,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 	struct drm_plane_state *old_state, *new_state, *primary;
+	struct drm_framebuffer *fb;
 	struct drm_plane *plane;
 	unsigned int slot;
 	int index;
@@ -6993,14 +6994,16 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 			return -EINVAL;
 		}
 		in->slots |= BIT(slot);
-		if (!new_state->fb || !new_state->visible)
+		/* A cursor plane scans out its copy, not its own framebuffer. */
+		fb = apple_plane_scanout_fb(new_state);
+		if (!fb || !new_state->visible)
 			continue;
 		if (new_state->crtc == crtc)
 			in->shown |= BIT(slot);
 		if (in->fb[slot])
 			drm_framebuffer_put(in->fb[slot]);
-		in->fb[slot] = new_state->fb;
-		drm_framebuffer_get(new_state->fb);
+		in->fb[slot] = fb;
+		drm_framebuffer_get(fb);
 		in->surf[slot] = apple_state->surf;
 		in->src_rect[slot] = apple_state->src_rect;
 		in->dst_rect[slot] = apple_state->dst_rect;
@@ -7389,9 +7392,176 @@ void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
 	request->swap.swap_completed |= BIT(slot);
 }
 
-/* Only a completed null-layer update of @slot retires its retained framebuffer. */
+/*
+ * Whether the cursor is off, for the presents that do not carry it: wake and
+ * brightness replays of the retained scanout, and presents of other planes.
+ *
+ * Each commit that changes the cursor takes its order (@seq) in the commit
+ * tail, before its present is queued (iomfb_cursor_seq_h17p()). A present
+ * that carries the cursor records it as it starts (@sent); a commit with no
+ * present (CRTC off, flip completed locally, present dropped) records it
+ * with none. Only a newer order counts, so a present that starts late (its
+ * flip given up as lost) cannot undo what a later commit did. While the
+ * cursor is on and its slot may not show the plane's state (a change no
+ * present carried, or an older present sent after it), the next commit of
+ * the CRTC carries the cursor plane again (apple_atomic_check()).
+ */
+static void iomfb_cursor_record_h17p(struct apple_dcp *dcp, u64 seq, bool off,
+				     bool sent)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!seq)
+		return;
+	if (seq <= dcp->cursor_seq_done) {
+		if (sent && !dcp->cursor_off)
+			WRITE_ONCE(dcp->cursor_resync, true);
+		return;
+	}
+	dcp->cursor_seq_done = seq;
+	dcp->cursor_off = off;
+	WRITE_ONCE(dcp->cursor_resync, !sent && !off);
+}
+
+/*
+ * The order of @state among the commits that change the cursor of @crtc,
+ * and in @off whether it leaves the cursor off; 0 for any other commit.
+ */
+static u64 iomfb_cursor_seq_h17p(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				 struct drm_atomic_commit *state, bool *off)
+{
+	struct drm_plane_state *old_state, *new_state;
+	struct drm_plane *plane;
+	int i;
+
+	*off = false;
+	if (!dcp->cursor_has_surf)
+		return 0;
+	for_each_oldnew_plane_in_state(state, plane, old_state, new_state, i) {
+		if (plane->type != DRM_PLANE_TYPE_CURSOR ||
+		    (old_state->crtc != crtc && new_state->crtc != crtc))
+			continue;
+		*off = !(new_state->crtc == crtc && new_state->visible &&
+			 apple_plane_scanout_fb(new_state));
+		return atomic64_inc_return(&dcp->cursor_seq);
+	}
+	return 0;
+}
+
+/* A commit of the cursor that sends no present: its CRTC is off. */
+void iomfb_cursor_off_h17p(struct apple_dcp *dcp, bool off)
+{
+	if (!dcp->cursor_has_surf)
+		return;
+	guard(mutex)(&dcp->iomfb.lock);
+	iomfb_cursor_record_h17p(dcp, atomic64_inc_return(&dcp->cursor_seq), off,
+				 false);
+}
+
+/*
+ * A present the firmware accepted but never completed (iomfb.dropped) may
+ * be what it shows in @slot, if that is not what the retained scanout has.
+ * A framebuffer kept only for a stopped peer engine does not count.
+ * Until a completed present sets the slot again, every present sets it.
+ */
+static bool iomfb_slot_uncertain_h17p(struct apple_dcp *dcp, unsigned int slot)
+{
+	struct iomfb_scanout_h17p *retained = dcp->iomfb.scanout, *dropped;
+	struct drm_framebuffer *fb = retained ? retained->fb[slot] : NULL;
+
+	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
+		if (!(dropped->peer_only & BIT(slot)) && dropped->fb[slot] != fb)
+			return true;
+	return false;
+}
+
+/* Send @slot of the retained present @from again. */
+static void iomfb_copy_surface_h17p(struct dcp_swap_submit_req_h17p *request,
+				    const struct dcp_swap_submit_req_h17p *from,
+				    unsigned int slot)
+{
+	request->surf_null[slot] = false;
+	request->surf_iova[slot] = from->surf_iova[slot];
+	request->surf[slot] = from->surf[slot];
+	request->swap.src_rect[slot] = from->swap.src_rect[slot];
+	request->swap.dst_rect[slot] = from->swap.dst_rect[slot];
+	request->swap.surf_ids[slot] = from->swap.surf_ids[slot];
+	request->swap.surf_flags[slot] = from->swap.surf_flags[slot];
+	request->swap.surf_unk[slot] = from->swap.surf_unk[slot];
+}
+
+/*
+ * As the indicator: a cursor detached while the CRTC was off, or hidden,
+ * stays in the retained scanout that wake and brightness presents send
+ * again; null its slot in every present while it is off. While the slot is
+ * uncertain, a present that does not carry the cursor sends the retained
+ * one again, or a null one, so the firmware lets go of what a dropped
+ * present gave it before that present's buffers are freed.
+ */
+void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp)
+{
+	struct dcp_swap_submit_req_h17p *request = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *retained = dcp->iomfb.scanout;
+	unsigned int slot = dcp->cursor_surf;
+	bool uncertain;
+
+	if (!dcp->cursor_has_surf)
+		return;
+	lockdep_assert_held(&dcp->iomfb.lock);
+	uncertain = iomfb_slot_uncertain_h17p(dcp, slot);
+	if (dcp->cursor_off) {
+		if (request->surf_null[slot] && (!retained || !retained->fb[slot]) &&
+		    !uncertain)
+			return;
+		iomfb_null_surface_h17p(request, slot);
+	} else {
+		if ((request->swap.swap_enabled & BIT(slot)) || !uncertain)
+			return;
+		if (retained && retained->fb[slot])
+			iomfb_copy_surface_h17p(request, &retained->request, slot);
+		else
+			iomfb_null_surface_h17p(request, slot);
+	}
+	request->swap.swap_enabled |= BIT(slot);
+	request->swap.swap_completed |= BIT(slot);
+}
+
+/*
+ * Whether a present with no surface of its own still leaves one on screen:
+ * a slot it does not set (@swap_enabled) that its scanout, the retained one
+ * with this present's slots (dcp->iomfb.next_scanout), holds, and that the
+ * swap start does not null (the cursor while off, the indicator while not
+ * wanted). Then the present clears nothing.
+ */
+bool iomfb_scanout_keeps_surface_h17p(struct apple_dcp *dcp, u32 swap_enabled)
+{
+	struct iomfb_scanout_h17p *scanout = dcp->iomfb.next_scanout;
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned int i;
+	bool wanted;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!scanout)
+		return false;
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		if (!scanout->fb[i] || (swap_enabled & BIT(i)))
+			continue;
+		if (dcp->cursor_has_surf && i == dcp->cursor_surf && dcp->cursor_off)
+			continue;
+		if (ci->has_surf && i == ci->surf) {
+			scoped_guard(spinlock_irqsave, &ci->lock)
+				wanted = ci->state.request.mask;
+			if (!wanted)
+				continue;
+		}
+		return true;
+	}
+	return false;
+}
+
+/* Only a completed null-layer update of @slot retires its retained surface. */
 static void iomfb_retire_slot_h17p(struct apple_dcp *dcp,
-				   struct iomfb_scanout_h17p *scanout, unsigned int slot)
+				   struct iomfb_scanout_h17p *scanout,
+				   unsigned int slot)
 {
 	const struct dcp_swap_submit_req_h17p *sent = &dcp->swap.h17p;
 
@@ -7406,11 +7576,14 @@ static void iomfb_retire_slot_h17p(struct apple_dcp *dcp,
 	scanout->request.swap.swap_completed &= ~BIT(slot);
 }
 
-static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
-					struct iomfb_scanout_h17p *scanout)
+/* The indicator and the cursor stay in the retained scanout until nulled. */
+static void iomfb_retire_overlays_h17p(struct apple_dcp *dcp,
+				       struct iomfb_scanout_h17p *scanout)
 {
 	if (dcp->camera_ind.has_surf)
 		iomfb_retire_slot_h17p(dcp, scanout, dcp->camera_ind.surf);
+	if (dcp->cursor_has_surf)
+		iomfb_retire_slot_h17p(dcp, scanout, dcp->cursor_surf);
 }
 
 /*
@@ -7431,7 +7604,7 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown)
 
 	/* Keep common present arguments, including the null output pointers. */
 	scanout->request = *request;
-	iomfb_retire_indicator_h17p(dcp, scanout);
+	iomfb_retire_overlays_h17p(dcp, scanout);
 	/* Preserve unchanged planes when only a subset was presented. */
 	for (i = 0; i < SWAP_SURFACES; i++) {
 		if (!(request->swap.swap_enabled & BIT(i)) && previous) {
@@ -8144,6 +8317,11 @@ struct iomfb_atomic_transaction {
 	struct iomfb_reservation *resv;
 	struct iomfb_scanout_h17p *scanout;
 	struct iomfb_atomic_input input;
+	/* The cursor change it carries (iomfb_cursor_record_h17p()), until recorded. */
+	u64 cursor_seq;
+	/* That change, once its present went out with it. */
+	u64 cursor_sent;
+	bool cursor_off;
 };
 
 static void iomfb_reservation_drop_locked(struct iomfb_reservation *resv)
@@ -8185,6 +8363,16 @@ static void iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input
 	}
 }
 
+/* Record the cursor change of @atomic once: carried by its present, or not. */
+static void iomfb_atomic_cursor(struct apple_dcp *dcp,
+				struct iomfb_atomic_transaction *atomic, bool sent)
+{
+	iomfb_cursor_record_h17p(dcp, atomic->cursor_seq, atomic->cursor_off, sent);
+	if (sent)
+		atomic->cursor_sent = atomic->cursor_seq;
+	atomic->cursor_seq = 0;
+}
+
 static void iomfb_atomic_start(struct apple_dcp *dcp,
 			       struct iomfb_transaction *transaction)
 {
@@ -8195,6 +8383,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 	iomfb_reservation_drop_locked(atomic->resv);
 	atomic->resv = NULL;
 	if (!READ_ONCE(dcp->mode_state.valid) || !dcp->connector || !dcp->connector->connected) {
+		iomfb_atomic_cursor(dcp, atomic, false);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -8205,10 +8394,12 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		/* Only native26 admission refuses unexposed backing nonfatally. */
 		if (!dcp_is_ext26(dcp))
 			WRITE_ONCE(dcp->crashed, true);
+		iomfb_atomic_cursor(dcp, atomic, false);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 	dcp->iomfb.next_scanout = atomic->scanout;
+	iomfb_atomic_cursor(dcp, atomic, true);
 	/* The first frame since the wake, the compositor's: the held level goes with it. */
 	WRITE_ONCE(dcp->s2r_scanout_stale, false);
 	if (READ_ONCE(dcp->s2r_scanout_hold)) {
@@ -8227,6 +8418,20 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 					 struct iomfb_atomic_transaction, transaction);
 
 	iomfb_reservation_drop_locked(atomic->resv);
+	/* Discarded before it started: under iomfb.lock, as the queue releases. */
+	if (atomic->cursor_seq)
+		iomfb_atomic_cursor(atomic->dcp, atomic, false);
+	/*
+	 * Its present carried the cursor and did not complete (rejected,
+	 * failed or dropped): DCP may still show the one before. If no newer
+	 * cursor change came, the next commit carries the cursor again.
+	 */
+	if (atomic->cursor_sent && !transaction->completed) {
+		lockdep_assert_held(&atomic->dcp->iomfb.lock);
+		if (atomic->cursor_sent == atomic->dcp->cursor_seq_done &&
+		    !atomic->dcp->cursor_off)
+			WRITE_ONCE(atomic->dcp->cursor_resync, true);
+	}
 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
 	iomfb_atomic_input_put(&atomic->input);
 	drm_atomic_commit_put(atomic->state);
@@ -8484,8 +8689,18 @@ iomfb_reservation_take(struct apple_dcp *dcp, struct drm_atomic_commit *commit)
 	return NULL;
 }
 
+/* A cursor change of a commit whose flip completes with no present. */
+static void iomfb_cursor_skipped_h17p(struct apple_dcp *dcp, u64 seq, bool off)
+{
+	if (!seq)
+		return;
+	guard(mutex)(&dcp->iomfb.lock);
+	iomfb_cursor_record_h17p(dcp, seq, off, false);
+}
+
 static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			       struct drm_atomic_commit *state)
+			       struct drm_atomic_commit *state, u64 cursor_seq,
+			       bool cursor_off)
 {
 	struct iomfb_atomic_transaction *atomic;
 	struct drm_crtc_state *crtc_state;
@@ -8493,9 +8708,17 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 
 	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
 	    READ_ONCE(dcp->iomfb.peer_paused)) {
+		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/*
+	 * A cursor change still owed to DCP, and a commit checked while
+	 * presents were held or paused (dcp_cursor_resync()), so without the
+	 * cursor: a commit of its own carries it.
+	 */
+	if (!cursor_seq && dcp->cursor_has_surf && READ_ONCE(dcp->cursor_resync))
+		apple_cursor_resync_later(crtc);
 	atomic = kzalloc_obj(*atomic);
 	if (!atomic)
 		goto failed;
@@ -8503,6 +8726,8 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	atomic->transaction.presentation = true;
 	atomic->transaction.release = iomfb_atomic_release;
 	atomic->dcp = dcp;
+	atomic->cursor_seq = cursor_seq;
+	atomic->cursor_off = cursor_off;
 	if (iomfb_atomic_input_get(&atomic->input, crtc, state)) {
 		kfree(atomic);
 		goto failed;
@@ -8520,21 +8745,39 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		iomfb_reservation_drop_locked(atomic->resv);
 		atomic->resv = NULL;
 	}
+	/* Not queued: recorded here, under the lock the release does not hold. */
+	atomic->cursor_seq = 0;
 	iomfb_atomic_release(&atomic->transaction);
 	if (ret == -EAGAIN) {
+		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 failed:
+	iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 	WRITE_ONCE(dcp->crashed, true);
 	schedule_work(&dcp->vblank_wq);
+}
+
+/*
+ * For apple_atomic_check(): the cursor plane goes into the next commit. Not
+ * while presentation is paused, which would only take a copy per frame.
+ */
+bool dcp_cursor_resync(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	return dcp->cursor_has_surf && READ_ONCE(dcp->cursor_resync) &&
+	       !READ_ONCE(dcp->iomfb.presentation_paused) &&
+	       !READ_ONCE(dcp->iomfb.peer_paused);
 }
 
 void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	bool route_ready;
+	bool route_ready, cursor_off;
+	u64 cursor_seq;
 
 	if (iomfb_is_m4(dcp)) {
 		struct drm_plane_state *plane = drm_atomic_get_new_plane_state(commit,
@@ -8584,6 +8827,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
+	/* Before the present is queued, in the order of the commit tails. */
+	cursor_seq = iomfb_cursor_seq_h17p(dcp, crtc, commit, &cursor_off);
+
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6) {
 		iomfb_v26_6_flush(dcp, crtc, commit);
 		return;
@@ -8591,6 +8837,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 
 	/* T6040 S2R: no swap until the external link work is through. */
 	if (READ_ONCE(dcp->ext_relinking)) {
+		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -8601,6 +8848,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	 * flip without a swap; the restart re-commits the mode and the frame.
 	 */
 	if (dcp_hib_gated(dcp)) {
+		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -8625,7 +8873,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 
 	if (iomfb_uses_queue(dcp)) {
-		iomfb_queue_atomic(dcp, crtc, commit);
+		iomfb_queue_atomic(dcp, crtc, commit, cursor_seq, cursor_off);
 		return;
 	}
 	/*

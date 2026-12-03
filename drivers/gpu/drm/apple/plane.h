@@ -7,6 +7,7 @@
 #define __APPLE_PLANE_H__
 
 #include <drm/drm_plane.h>
+#include <drm/drm_rect.h>
 
 #include <linux/types.h>
 
@@ -19,6 +20,10 @@ struct apple_plane {
 	bool indicator;
 	/* The kernel commit in flight, compared by pointer only. */
 	const struct drm_atomic_commit *indicator_commit;
+	/* A cursor: DCP scans out its fb, or a padded shadow copy (see plane.c). */
+	bool cursor;
+	/* Cursor only: the plane's copy job and its late publication. */
+	struct apple_cursor_queue *cursor_q;
 };
 
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
@@ -26,6 +31,8 @@ struct apple_plane {
 struct dcp_fb_reference;
 struct drm_format_info;
 struct drm_mode_fb_cmd2;
+struct apple_cursor_fb;
+struct dma_fence;
 
 struct apple_plane_state {
 	struct drm_plane_state base;
@@ -36,9 +43,36 @@ struct apple_plane_state {
 	bool has_scaled_dst;
 	u64 iova;
 	struct dcp_fb_reference *retirement;
+	/* Cursor only: the padded copy, and the fb and source rect it was made from. */
+	struct drm_framebuffer *shadow;
+	struct drm_framebuffer *shadow_src;
+	struct drm_rect shadow_rect;
+	/* Cursor only: the shadow was ready when this state was committed. */
+	bool shadow_live;
+	/* Cursor only: DCP scans out the fb itself, no shadow needed. */
+	bool direct;
+	/* Cursor only: a kernel commit that shows a shadow copied too late. */
+	bool publish;
+	/* Cursor only: the copy job, queued once the commit swapped its state. */
+	struct apple_cursor_fb *job;
+	/* Cursor only, direct: the fences the commit waits for, and the in-fence. */
+	struct dma_fence *wait_fence;
+	struct dma_fence *in_fence;
+	/* Cursor only, direct: a fence failed or did not signal in time. */
+	bool unready;
 };
 
 #define to_apple_plane_state(x) container_of(x, struct apple_plane_state, base)
+
+struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state);
+void apple_cursor_queue_job(struct drm_plane *plane,
+			    struct drm_plane_state *new_state);
+void apple_cursor_commit_tail(struct drm_plane *plane,
+			      struct drm_atomic_commit *commit,
+			      struct drm_plane_state *old_state,
+			      struct drm_plane_state *new_state);
+void apple_cursor_quiesce(struct drm_device *dev);
+void apple_cursor_resync_later(struct drm_crtc *crtc);
 
 struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   unsigned long possible_crtcs,
@@ -56,6 +90,10 @@ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					 u32 iomfb_surf,
 					 enum drm_plane_type type,
 					 bool internal_v14_7);
+
+struct drm_plane *apple_plane_init_cursor(struct drm_device *dev,
+					  unsigned long possible_crtcs,
+					  u32 iomfb_surf);
 
 /* T8132 internal panel: the qualified single-surface firmware profile. */
 struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,

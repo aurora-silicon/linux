@@ -797,6 +797,18 @@ struct dcp_s2r_test_ops;
 
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
+	/* The cursor plane's swap surface, and whether it is off (iomfb.lock). */
+	bool cursor_has_surf;
+	u32 cursor_surf;
+	bool cursor_off;
+	/*
+	 * The order of the commits that change the cursor (cursor_seq), the
+	 * last one cursor_off follows, and whether the cursor plane's state
+	 * still waits for a present (iomfb.lock; iomfb_cursor_record_h17p()).
+	 */
+	atomic64_t cursor_seq;
+	u64 cursor_seq_done;
+	bool cursor_resync;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
 	struct iomfb_m4 *v26_6;
 	/* An adopted session has no confirmed firmware DMA stop boundary. */
@@ -2112,6 +2124,9 @@ const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 					 u32 *defaults);
 
 void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp);
+void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp);
+void iomfb_cursor_off_h17p(struct apple_dcp *dcp, bool off);
+bool iomfb_scanout_keeps_surface_h17p(struct apple_dcp *dcp, u32 swap_enabled);
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);

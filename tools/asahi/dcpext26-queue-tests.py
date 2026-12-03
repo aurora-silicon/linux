@@ -14,6 +14,8 @@ def function(name):
         a = s.rindex('static u64 ext26_scanout_bytes(')
     elif name == 'iomfb_scanout_prepare_h17p':
         a = s.index('\n' + name + '(struct apple_dcp') + 1
+    elif name == 'iomfb_queue_atomic':
+        a = s.index('static void ' + name + '(')
     else:
         a = s.rfind('\n', 0, a) + 1
     b = s.index('\n}', s.index('{', a)) + 2
@@ -89,7 +91,10 @@ struct apple_dcp {
  struct {void *data;} chunks;bool native,crashed,ext26_control_pending,ext26_blanked,ext26_normal,ext26_early_complete;
  unsigned ext26_epochs;u64 ext26_retained_bytes;struct list_head ext26_retained;
  int fw_compat;bool boot_surface_pending;struct work_struct vblank_wq,bl_update_wq;
+ bool cursor_has_surf,cursor_off,cursor_resync;u64 cursor_seq_done;
 };
+static unsigned cursor_resyncs;
+static void apple_cursor_resync_later(struct drm_crtc *c){cursor_resyncs++;}
 static void iomfb_v27_sleep_start(struct apple_dcp *d, struct iomfb_transaction *t) { }
 #define DCP_FIRMWARE_V_27_0 27
 static bool dcp_is_ext26(struct apple_dcp *d){return d->native;}
@@ -133,7 +138,8 @@ names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',
          'iomfb_ext26_retain_epoch', 'iomfb_discard_pending',
          'iomfb_queue_advance', 'iomfb_start_next_locked', 'iomfb_queue_work',
-         'iomfb_admit_locked', 'iomfb_queue_admit', 'iomfb_queue']
+         'iomfb_admit_locked', 'iomfb_queue_admit', 'iomfb_queue',
+         'iomfb_cursor_record_h17p', 'iomfb_cursor_skipped_h17p']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
 b = s.index('\n}', s.index('iomfb_atomic_release(')) + 2
@@ -156,7 +162,7 @@ int main(void){
  struct drm_atomic_commit s={.refs=1,.count=1,.new={{.crtc=&c,.visible=true,.fb=&fb}}};
  d.s2r_scanout_stale=d.s2r_scanout_hold=true;
  for(unsigned i=0;i<30;i++){
-  iomfb_queue_atomic(&d,&c,&s);assert(s.refs==2&&d.iomfb.queued==1);
+  iomfb_queue_atomic(&d,&c,&s,0,false);assert(s.refs==2&&d.iomfb.queued==1);
   iomfb_queue_work(&d.iomfb.work);assert(d.present_state_h17p.pending&&flushed==i+1);
   assert(!d.s2r_scanout_stale&&!d.s2r_scanout_hold);
   /* Mock the firmware completion publication; the queue/release bodies are real. */
@@ -167,33 +173,52 @@ int main(void){
  }
  assert(d.ext26_epochs==30&&d.ext26_retained_bytes==(960ULL<<20));
  d.s2r_scanout_stale=d.s2r_scanout_hold=true;
- iomfb_queue_atomic(&d,&c,&s);iomfb_queue_work(&d.iomfb.work);
+ iomfb_queue_atomic(&d,&c,&s,0,false);iomfb_queue_work(&d.iomfb.work);
  assert(!d.crashed&&!d.iomfb.active&&!d.iomfb.next_scanout&&!d.iomfb.queued);
  assert(s.refs==1&&fb.refs==31&&flushed==30&&d.vblank_wq.scheduled);
  assert(d.s2r_scanout_stale&&d.s2r_scanout_hold); /* refusal is not a new frame */
  /* Partial prepare replaces inherited refs, then rejects without exposing. */
  struct iomfb_scanout_h17p *old=calloc(1,sizeof(*old));INIT_LIST_HEAD(&old->link);
  old->fb[0]=&fb;drm_framebuffer_get(&fb);d.iomfb.scanout=old;
- iomfb_queue_atomic(&d,&c,&s);iomfb_queue_work(&d.iomfb.work);
+ iomfb_queue_atomic(&d,&c,&s,0,false);iomfb_queue_work(&d.iomfb.work);
  assert(!d.crashed&&fb.refs==32&&s.refs==1&&d.iomfb.scanout==old&&flushed==30);
  d.iomfb.scanout=NULL;iomfb_scanout_release_h17p(old);
  /* Allocation failure at preparation: native survives; classic retains fatal policy. */
  for(unsigned native=0;native<2;native++){
   struct apple_dcp x={0};setup(&x);x.native=native;
-  iomfb_queue_atomic(&x,&c,&s);fail_alloc=1;iomfb_queue_work(&x.iomfb.work);
+  iomfb_queue_atomic(&x,&c,&s,0,false);fail_alloc=1;iomfb_queue_work(&x.iomfb.work);
   assert(x.crashed==!native&&x.vblank_wq.scheduled&&!x.iomfb.next_scanout);
   if(x.iomfb.active){x.iomfb.active->release(x.iomfb.active);x.iomfb.active=NULL;}
   assert(s.refs==1&&fb.refs==31);
  }
  /* Exposed failed presents remain retained, not put. */
  struct apple_dcp x={0};setup(&x);
- iomfb_queue_atomic(&x,&c,&s);iomfb_queue_work(&x.iomfb.work);
+ iomfb_queue_atomic(&x,&c,&s,0,false);iomfb_queue_work(&x.iomfb.work);
  x.present_state_h17p.pending=false;iomfb_queue_advance(&x);
  assert(x.ext26_retained_bytes==(32ULL<<20)&&fb.refs==32&&!x.iomfb.next_scanout);
  /* Fixture-only teardown; this is not a production DMA-retirement claim. */
  struct iomfb_scanout_h17p *f,*n;
  list_for_each_entry_safe(f,n,&x.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
  list_for_each_entry_safe(f,n,&d.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
+ assert(fb.refs==1&&s.refs==1);
+ /* No cursor plane: no commit is sent again for it. */
+ assert(!cursor_resyncs);
+ /* A cursor change its present carried is done; one no present carried is owed. */
+ struct apple_dcp y={0};setup(&y);y.cursor_has_surf=true;
+ iomfb_queue_atomic(&y,&c,&s,1,false);iomfb_queue_work(&y.iomfb.work);
+ assert(y.cursor_seq_done==1&&!y.cursor_off&&!y.cursor_resync);
+ y.iomfb.scanout=y.iomfb.next_scanout;y.iomfb.next_scanout=NULL;
+ y.present_state_h17p.pending=false;iomfb_queue_advance(&y);
+ assert(!y.iomfb.active&&s.refs==1);
+ y.iomfb.presentation_paused=true;
+ iomfb_queue_atomic(&y,&c,&s,2,false);
+ assert(y.cursor_seq_done==2&&y.cursor_resync);
+ /* An older order cannot undo a newer one. */
+ iomfb_queue_atomic(&y,&c,&s,1,true);
+ assert(y.cursor_seq_done==2&&!y.cursor_off);
+ assert(!y.iomfb.active&&!y.iomfb.queued);
+ list_for_each_entry_safe(f,n,&y.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
+ if(y.iomfb.scanout&&list_empty(&y.iomfb.scanout->link))iomfb_scanout_release_h17p(y.iomfb.scanout);
  assert(fb.refs==1&&s.refs==1);
 }
 '''
@@ -209,4 +234,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS production queue/start/prepare/advance/release: 30 epochs, budget refusal, inherited refs, native/classic allocation failure, exposed failed present')
+print('PASS production queue/start/prepare/advance/release: 30 epochs, budget refusal, inherited refs, native/classic allocation failure, exposed failed present, cursor order')
