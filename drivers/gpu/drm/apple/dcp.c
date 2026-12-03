@@ -10165,7 +10165,8 @@ static void dcp_s2r_park_unhold(struct apple_dcp *dcp)
 	dcp->s2r_unheld = true;
 }
 
-static void dcp_s2r_park(struct apple_dcp *dcp)
+/* 0 once parked, or with no running firmware to park; else why it is still running */
+static int dcp_s2r_park(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	u32 ctrl;
@@ -10173,7 +10174,7 @@ static void dcp_s2r_park(struct apple_dcp *dcp)
 
 	if (dcp->hw.adopt_live_session || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg ||
 	    READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
-		return;
+		return 0;
 
 	dcp_s2r_park_unhold(dcp);
 	ret = iomfb_s2r_link_sleep_v13_3(dcp);
@@ -10190,9 +10191,10 @@ static void dcp_s2r_park(struct apple_dcp *dcp)
 		 * through the mailbox.
 		 */
 		if (dcp->s2r_ap_idle) {
-			ret = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
-			if (ret)
-				dev_err(dcp->dev, "s2r: AP not back ON after a failed park: %d\n", ret);
+			int err = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
+
+			if (err)
+				dev_err(dcp->dev, "s2r: AP not back ON after a failed park: %d\n", err);
 			dcp->s2r_ap_idle = false;
 		}
 		if (dcp->s2r_unheld) {
@@ -10200,7 +10202,7 @@ static void dcp_s2r_park(struct apple_dcp *dcp)
 			dcp->rx_held = true;
 			dcp->s2r_unheld = false;
 		}
-		return;
+		return ret;
 	}
 	apple_rtkit_detach_keep(dcp->rtk);
 	ctrl = readl_relaxed(control);
@@ -10209,6 +10211,7 @@ static void dcp_s2r_park(struct apple_dcp *dcp)
 	dcp->sleep_fw_runs = false;
 	apple_sleep_display_quiesced(dcp->dev, true);
 	dev_dbg(dcp->dev, "s2r: parked, cpu control %#x\n", ctrl);
+	return 0;
 }
 
 /*
@@ -13627,14 +13630,21 @@ static int dcp_platform_suspend(struct device *dev)
 /*
  * hw.s2r_park: a parked firmware only starts again once its block lost power. So it is parked
  * after every device's suspend: when one of those refuses the sleep, nothing has stopped it.
+ * A firmware that could not be parked refuses the sleep: the sleep driver checks only the
+ * internal DCP's CPU before the commit, and the display blocks go down under a running one.
  */
 static int dcp_platform_suspend_late(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	int ret = 0;
 
 	if (dcp->s2r_park_due)
-		dcp_s2r_park(dcp);
+		ret = dcp_s2r_park(dcp);
 	dcp->s2r_park_due = false;
+	if (ret) {
+		dev_err(dev, "display firmware not parked (%d), refusing deep sleep\n", ret);
+		return -EBUSY;
+	}
 
 	return 0;
 }
