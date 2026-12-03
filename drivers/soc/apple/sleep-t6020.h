@@ -1242,14 +1242,27 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 	writel(t6020.sio_cpu & ~T6020_PS_BACK_CLEAR,
 	       t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SIO_CPU));
 
-	/* SEP on, without the device-disable a power cut leaves */
+	/*
+	 * Restore SEP without the device-disable a power cut leaves. When
+	 * AUTO_ENABLE is set, hardware gates SEP while it idles so PS_ACTUAL
+	 * stays 0 until SEP wakes; only poll PS_ACTUAL when AUTO_ENABLE is
+	 * clear.
+	 */
 	v = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
-	writel(((t6020.sep ?: v) & ~(BIT(31) | PS_DEV_DISABLE | PS_TARGET)) | PS_TARGET,
-	       t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
-	t6020.sep_ret = readl_poll_timeout_atomic(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP), v,
-						  FIELD_GET(PS_ACTUAL, v) == FIELD_MAX(PS_ACTUAL),
-						  10, T6020_SEP_WAKE_US);
-	t6020.sep_woke = v;
+	v = ((t6020.sep ?: v) & ~(BIT(31) | PS_DEV_DISABLE | PS_TARGET)) | PS_TARGET;
+	writel(v, t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
+	if (v & PS_AUTO_ENABLE) {
+		t6020.sep_woke = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
+		t6020.sep_ret = 0;
+	} else {
+		t6020.sep_ret = readl_poll_timeout_atomic(t6020_ps_reg(T6020_PS_EAST,
+								       T6020_PSE_SEP),
+							  v,
+							  FIELD_GET(PS_ACTUAL, v) ==
+							  FIELD_MAX(PS_ACTUAL),
+							  10, T6020_SEP_WAKE_US);
+		t6020.sep_woke = v;
+	}
 
 	/* The audio clocks: the NCO channels first, running, for their muxes to switch to. */
 	for (i = 0; t6020.nco && i < t6020.nco_chans; i++) {

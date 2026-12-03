@@ -2115,6 +2115,28 @@ static void fabric_per_dpin_slot_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_slot(&port, 3, true), -EBUSY);
 }
 
+/* A pipeline whose services are gone never takes a direct DP-alt stream. */
+static void fabric_direct_services_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+
+	/* Pipeline 1 would win, also as the port's last one. */
+	fabric_init(&f, false);
+	f.port[0].preferred = &f.route[0][1];
+	f.pipeline[1].services_ready = false;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    &f.route[0][0]);
+	/* Its peer drives another display: the stream waits. */
+	f.pipeline[0].owned = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    NULL);
+	/* A modeset does not move the stream there either. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][0], &f.route[0][1],
+					  NULL, NULL, false, &f.policy),
+			DCP_FABRIC_FOLLOW_REFUSE);
+}
+
 /* A tunnel-only route never takes a direct DP-alt stream. */
 static void fabric_tunnel_only_test(struct kunit *test)
 {
@@ -2667,6 +2689,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t6030_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),
+	KUNIT_CASE(fabric_direct_services_test),
 	KUNIT_CASE(fabric_tunnel_only_test),
 	KUNIT_CASE(fabric_tunnel_only_first_test),
 	KUNIT_CASE(fabric_reclaim_transaction_test),
