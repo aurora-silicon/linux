@@ -115,8 +115,12 @@ struct epic_cmd_info {
  u16 tag; u8 type; size_t reply_length; void *rxbuf,*txbuf;
  dma_addr_t rxbuf_dma,txbuf_dma; size_t rxlen,txlen; u32 retcode;
  size_t reply_len; bool reply_len_valid;
- bool done,free_on_ack; int *completion; u64 tx_end;
+ bool done,free_on_ack; int *completion; struct { u64 end; } tx[1];
 };
+/* A retry must leave tx_end alone while the first call's sender, who writes it unlocked, has the slot. */
+static bool retrying;
+static int tx_end_index(void) { assert(!retrying); return 0; }
+#define tx_end tx[tx_end_index()].end
 struct apple_dcp {
  void *dev; int fw_compat;
  bool quiescing,external,crashed,ext26,afk_tx_closed,afk_rx_failed;
@@ -156,6 +160,9 @@ static size_t owned_reply_size=32888;
 static bool real_reply;
 static u32 legacy_rxlen;
 static void afk_recv_handle_reply(struct apple_dcp_afkep *ep,u32 channel,u16 tag,void *payload,size_t payload_size);
+/* The input of a call to retry from its own doorbell, before its sender has gone on. */
+static const u8 *retry;
+bool afk_service_call_ring_unread(struct apple_epic_service *s,u16 group,u32 command,const void *data,size_t len);
 /* Compact EPIC goes inline through the ring; this mock stands for that transport. */
 static bool compact_echo;
 static u32 compact_reply,compact_request;
@@ -220,6 +227,10 @@ static int dcp_send_message_ret(struct apple_dcp *dcp,u8 endpoint,u64 message)
   if(!raw_doorbell_mode) assert(active_ep->tx_lock && active_ep->lock);
  }
  sends++;last_doorbell=message;
+ if(retry) {
+  retrying=true;assert(!afk_service_call_ring_unread(active,8,8,retry,20));
+  retrying=false;retry=NULL;
+ }
  if(raw_doorbell_mode) return wire_fail;
 
  assert((message >> 48)==RBEP_SEND);
@@ -450,8 +461,8 @@ int main(void)
  /* Delivered and timed out, then with its doorbell lost. */
  for(int lost=0;lost<2;lost++) {
   struct epic_cmd late={0};
-  tx_rptr=tx_wptr;wire_fail=lost?-ETIMEDOUT:0;
-  assert(SEND(low)==-ETIMEDOUT && s.cmd_map[0] && tx_rptr!=tx_wptr);
+  tx_rptr=tx_wptr;wire_fail=lost?-ETIMEDOUT:0;retry=low.data;
+  assert(SEND(low)==-ETIMEDOUT && !retry && s.cmd_map[0] && tx_rptr!=tx_wptr);
   wire_fail=0;
   u32 queued=tx_wptr;unsigned int rung=sends;
   for(int i=0;i<32;i++) assert(RING(8,8,low));

@@ -3670,7 +3670,8 @@ bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 		le16_to_cpu(call->group) == group &&
 		le32_to_cpu(call->command) == command &&
 		!memcmp(call + 1, data, data_len);
-	end = cmd->tx_end;
+	/* Its sender writes this without the lock until it gives its slot up. */
+	end = waits ? cmd->tx_end : 0;
 	spin_unlock_irqrestore(&service->lock, flags);
 	if (!waits)
 		return false;
