@@ -2190,6 +2190,7 @@ impl Cache {
             if let Some(counter) = ready.render_vm_counter.take() {
                 counter.fetch_sub(1, Ordering::AcqRel);
             }
+            let pb_ext = core::mem::take(&mut *self.pb_ext.lock());
             (
                 ready.compute.take(),
                 ready.compute_ext.take(),
@@ -2199,7 +2200,7 @@ impl Cache {
                 ready.render.take(),
                 core::mem::take(&mut ready.render_ext),
                 core::mem::take(&mut ready.pb_heap_ext),
-                core::mem::take(&mut *self.pb_ext.lock()),
+                pb_ext,
             )
         };
         drop(ready);
