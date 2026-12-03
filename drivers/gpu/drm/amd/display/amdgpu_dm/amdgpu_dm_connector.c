@@ -936,13 +936,19 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
 			drm_warn_once(connector->dev, "Failed to setup avi infoframe on connector %s: %zd\n",
 				      connector->name, err);
 		timing_out->vic = avi_frame.video_code;
-		err = drm_hdmi_vendor_infoframe_from_display_mode(&hv_frame,
-								  (struct drm_connector *)connector,
-								  mode_in);
-		if (err < 0)
-			drm_warn_once(connector->dev, "Failed to setup vendor infoframe on connector %s: %zd\n",
-				      connector->name, err);
-		timing_out->hdmi_vic = hv_frame.vic;
+		if (info->has_hdmi_infoframe) {
+			struct drm_connector *conn =
+				(struct drm_connector *)connector;
+
+			err = drm_hdmi_vendor_infoframe_from_display_mode(&hv_frame,
+									  conn,
+									  mode_in);
+			if (err < 0)
+				drm_warn_once(connector->dev,
+					      "Failed to setup vendor infoframe on connector %s: %zd\n",
+					      connector->name, err);
+			timing_out->hdmi_vic = hv_frame.vic;
+		}
 	}
 
 	if (aconnector && amdgpu_dm_is_freesync_video_mode(mode_in, aconnector)) {
