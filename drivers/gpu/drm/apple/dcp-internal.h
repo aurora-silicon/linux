@@ -487,6 +487,19 @@ struct apple_dcp_hw_data {
 	 * D572 turns it off first, and the stop's power-down resets it (T8103).
 	 */
 	bool s2r_disp_dart_with_dcp;
+	/*
+	 * Keep the external processor out of runtime idle power-off
+	 * (dcp_ext_idle_capable()) while hot-plug wake from idle-off is
+	 * untested; system-sleep s2r_ext stop and wake still run.
+	 */
+	bool no_ext_idle;
+	/*
+	 * Save and restore display/DCP DART TTBR/TCR across this DCP's
+	 * stop/wake (apple_dart_display_streams_saved()), gated in the
+	 * caller so other firmware paths sharing the DART compatible stay
+	 * untouched.
+	 */
+	bool s2r_dart_save_restore;
 };
 
 enum dcp_test_point {
@@ -1013,6 +1026,11 @@ struct apple_dcp {
 	struct dcp_color_request color_req;
 	struct dcp_color_mode active_color;
 	bool pq_requested;
+	/*
+	 * The HDMI link runs a mode this driver set, and was not set up again
+	 * since (DCP power-off, converter HPD low): see dcp_hdmi_pq_from_sdr().
+	 */
+	bool hdmi_link_settled;
 	bool output_pq;
 	bool output_hdr;
 	bool output_edr;
@@ -1655,6 +1673,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
+bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 #endif
 
 int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev);

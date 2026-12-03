@@ -109,6 +109,7 @@ struct aura_s2r_mailbox {
 /* PS word */
 #define PS_AUTO_ENABLE		BIT(28)
 #define PS_UNLATCH		BIT(12)
+#define PS_BUSY			BIT(11)
 #define PS_DEV_DISABLE		BIT(10)
 #define PS_FLAGS		GENMASK(9, 8)
 #define PS_ACTUAL		GENMASK(7, 4)
@@ -1639,16 +1640,26 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 				int (*last_stop)(void *data), void *data)
 {
 	struct apple_sleep_coproc *c;
+	struct device_node *np;
+	u32 ps = 0;
 
 	if (!is_kernel_in_hyp_mode())
 		return -ENODEV;
 
+	np = of_parse_phandle(dev->of_node, "power-domains", 0);
+	if (np)
+		of_property_read_u32(np, "reg", &ps);
+
 	guard(mutex)(&apple_sleep_coprocs_lock);
-	if (apple_sleep_coproc_find(dev))
+	if (apple_sleep_coproc_find(dev)) {
+		of_node_put(np);
 		return -EEXIST;
+	}
 	c = apple_sleep_coproc_find(NULL);
-	if (!c)
+	if (!c) {
+		of_node_put(np);
 		return -ENOSPC;
+	}
 	c->asc = asc;
 	c->pcie_ans = pcie_ans;
 	c->last_check = NULL;
@@ -1658,7 +1669,8 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 	c->stopped = false;
 	c->first = false;
 	c->early = false;
-	c->ps = 0;
+	c->ps = ps;
+	c->domain = np;
 	c->dev = dev;
 
 	return 0;
@@ -1680,28 +1692,18 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 				      void *data)
 {
 	struct apple_sleep_coproc *c;
-	struct device_node *np;
-	u32 ps = 0;
 	int ret;
 
 	if (!last_stop)
 		return -EINVAL;
-	np = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (np) {
-		of_property_read_u32(np, "reg", &ps);
-		of_node_put(np);
-	}
 	ret = apple_sleep_coproc_register(dev, NULL, false, last_stop, data);
 	if (ret)
 		return ret;
 
 	guard(mutex)(&apple_sleep_coprocs_lock);
 	c = apple_sleep_coproc_find(dev);
-	if (c) {
+	if (c)
 		c->first = true;
-		c->ps = ps;
-		c->domain = of_parse_phandle(dev->of_node, "power-domains", 0);
-	}
 
 	return 0;
 }
@@ -1881,17 +1883,19 @@ static void apple_sleep_coproc_run_off(struct apple_sleep_coproc *c)
 	c->stopped = true;
 }
 
-/* A power word that a ready coprocessor's last stop lowers: on until the commit. */
+/*
+ * A power word owned by a ready commit-stopped coprocessor: must stay on until
+ * its last stop runs at the commit.
+ */
 static bool apple_sleep_coproc_lowers(u32 ps)
 {
 	int i;
 
 	for (i = 0; i < SLEEP_COPROCS; i++)
 		if (apple_sleep_coprocs[i].dev && apple_sleep_coprocs[i].ready &&
-		    apple_sleep_coprocs[i].first &&
 		    ((apple_sleep->soc->regions && apple_sleep_coprocs[i].domain) ?
 		     sleep_ps_offset(apple_sleep, apple_sleep_coprocs[i].domain) == ps :
-		     apple_sleep_coprocs[i].ps == ps))
+		     apple_sleep_coprocs[i].ps && apple_sleep_coprocs[i].ps == ps))
 			return true;
 	return false;
 }
@@ -3051,7 +3055,7 @@ static u32 sleep_ps_lower_start(struct apple_sleep *s, u32 offset)
 	u32 val = readl(reg);
 
 	if (val & PS_AUTO_ENABLE) {
-		val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+		val &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
 		writel(val, reg);
 	}
 
@@ -3060,12 +3064,33 @@ static u32 sleep_ps_lower_start(struct apple_sleep *s, u32 offset)
 
 static void sleep_ps_lower_finish(struct apple_sleep *s, u32 offset, u32 val)
 {
-	writel((val & ~PS_TARGET) | PS_FLAGS, sleep_power_reg(s, offset));
+	writel((val & ~(PS_TARGET | PS_BUSY)) | PS_FLAGS, sleep_power_reg(s, offset));
+}
+
+/* A domain the hardware idled under AUTO_ENABLE comes back once that's cleared. */
+static bool sleep_ps_wait_on(struct apple_sleep *s, u32 offset, u32 val)
+{
+	u32 target = FIELD_GET(PS_TARGET, val);
+
+	if (!target)
+		return false;
+
+	return !readl_poll_timeout_atomic(sleep_power_reg(s, offset), val,
+					  FIELD_GET(PS_ACTUAL, val) == target, 1,
+					  PS_OFF_TIMEOUT_US);
 }
 
 static void sleep_ps_lower(struct apple_sleep *s, u32 offset)
 {
-	sleep_ps_lower_finish(s, offset, sleep_ps_lower_start(s, offset));
+	void __iomem *reg = sleep_power_reg(s, offset);
+	u32 val = readl(reg);
+
+	if (val & PS_AUTO_ENABLE) {
+		val &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
+		writel(val, reg);
+		sleep_ps_wait_on(s, offset, val);
+	}
+	sleep_ps_lower_finish(s, offset, val);
 }
 
 /*
@@ -3098,16 +3123,6 @@ static int sleep_ps_raise(struct apple_sleep *s, u32 offset)
 	sleep_ps_raise_finish(s, offset);
 
 	return ret;
-}
-
-/* A domain the hardware idled under AUTO_ENABLE comes back once that's cleared. */
-static bool sleep_ps_wait_on(struct apple_sleep *s, u32 offset, u32 val)
-{
-	if (!FIELD_GET(PS_TARGET, val))
-		return false;
-
-	return !readl_poll_timeout_atomic(sleep_power_reg(s, offset), val, FIELD_GET(PS_ACTUAL, val), 1,
-					  PS_OFF_TIMEOUT_US);
 }
 
 static int sleep_ps_wait_off(struct apple_sleep *s, u32 offset)
@@ -3237,7 +3252,6 @@ EXPORT_SYMBOL_GPL(apple_sleep_domain_is_down);
  * target 4 and 0, released with the domain off, then raised again, its DARTs' state kept. The
  * caller has cleared the run bit, and starts the firmware after.
  */
-#define PS_BUSY			BIT(11)
 #define PS_RESET		BIT(31)
 #define PS_ENGINE_RESET_4	0x8f000244
 #define PS_ENGINE_RESET_0	0x80000000
@@ -4684,21 +4698,39 @@ static void apple_sleep_lower_apcie_gen4(struct apple_sleep *s)
 static void apple_sleep_lower_apcie(struct apple_sleep *s)
 {
 	const struct apple_sleep_domains *d = &s->soc->ps;
-	u32 val;
+	u32 st_val, gp_val, phy_val;
+	bool st_on, gp_on, phy_on;
 
 	if (s->soc->apcie_gen4) {
 		apple_sleep_lower_apcie_gen4(s);
 		return;
 	}
-	sleep_apcie_port_stop_once(s);
-	/* The PHY's registers need both domains on. */
-	if (s->apcie_phy && sleep_ps_on(s, d->apcie_phy_sw) && sleep_ps_on(s, d->apcie_sys_st))
-		sleep_apcie_phy_off(s);
-	sleep_ps_lower(s, d->apcie_phy_sw);
 
-	if (s->apcie_clkgen && sleep_ps_on(s, d->apcie_sys_st))
+	/*
+	 * Clear AUTO_ENABLE and wait for full power on apcie_sys_st,
+	 * apcie_sys_gp, and apcie_phy_sw before touching port, PHY, clkgen,
+	 * or AXI registers. Under hardware auto-PM an idle domain reads
+	 * PS_ACTUAL=0 (skipping PHY/clkgen teardown) or can auto-gate
+	 * mid-MMIO, and lowering directly from an auto-gated state can
+	 * latch BUSY.
+	 */
+	st_val = sleep_ps_lower_start(s, d->apcie_sys_st);
+	st_on = sleep_ps_wait_on(s, d->apcie_sys_st, st_val);
+	gp_val = sleep_ps_lower_start(s, d->apcie_sys_gp);
+	gp_on = sleep_ps_wait_on(s, d->apcie_sys_gp, gp_val);
+	phy_val = sleep_ps_lower_start(s, d->apcie_phy_sw);
+	phy_on = sleep_ps_wait_on(s, d->apcie_phy_sw, phy_val);
+
+	if (phy_on)
+		sleep_apcie_port_stop_once(s);
+	/* The PHY's registers need both domains on. */
+	if (s->apcie_phy && phy_on && st_on)
+		sleep_apcie_phy_off(s);
+	sleep_ps_lower_finish(s, d->apcie_phy_sw, phy_val);
+
+	if (s->apcie_clkgen && st_on)
 		sleep_apcie_clk_off(s);
-	sleep_ps_lower(s, d->apcie_sys_st);
+	sleep_ps_lower_finish(s, d->apcie_sys_st, st_val);
 	sleep_ps_lower(s, d->apcie_st);
 
 	/*
@@ -4706,12 +4738,11 @@ static void apple_sleep_lower_apcie(struct apple_sleep *s)
 	 * before clearing them: powered off with them set, SoC NI 1 latches a PCIe receive
 	 * link error once the block's last domain goes off.
 	 */
-	val = sleep_ps_lower_start(s, d->apcie_sys_gp);
-	if (s->apcie_axi && sleep_ps_wait_on(s, d->apcie_sys_gp, val)) {
+	if (s->apcie_axi && gp_on) {
 		writel(readl(s->apcie_axi + APCIE_AXI_EN0) & ~BIT(0), s->apcie_axi + APCIE_AXI_EN0);
 		writel(readl(s->apcie_axi + APCIE_AXI_EN1) & ~BIT(0), s->apcie_axi + APCIE_AXI_EN1);
 	}
-	sleep_ps_lower_finish(s, d->apcie_sys_gp, val);
+	sleep_ps_lower_finish(s, d->apcie_sys_gp, gp_val);
 
 	sleep_ps_lower(s, d->apcie_gp);
 	sleep_ps_lower(s, d->ans);
