@@ -61,6 +61,8 @@ pub(crate) struct Config {
     pub(crate) hw_ids: &'static [HwId],
     /// Compatible of the original ADT SGX node.
     pub(crate) adt_compatible: &'static [u8],
+    /// Voltage tables in that node's performance states: one for the GPU, or one per cluster.
+    pub(crate) perf_tables: usize,
     /// NUL-terminated compatible of the native display subsystem supplier.
     pub(crate) display_compatible: &'static [u8],
     /// Qualified boot-loader handoffs.
@@ -154,6 +156,7 @@ pub(crate) mod t8132 {
             ..HwId::EXACT
         }],
         adt_compatible: b"gpu,t8132",
+        perf_tables: 1,
         display_compatible: b"apple,t8132-display-subsystem\0",
         layouts: &[&FW_25G83, &FW_26B123],
         firmware: &[
@@ -411,6 +414,7 @@ pub(crate) mod t6030 {
             ..HwId::EXACT
         }],
         adt_compatible: b"gpu,t6030",
+        perf_tables: 1,
         display_compatible: b"apple,t6030-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
@@ -469,7 +473,7 @@ pub(crate) mod t6030 {
         text_size: 0x60000,
         data_size: 0x134000,
         abi: super::FwAbi::V26B123G15S,
-        initdata: &initdata::G15S_26B123,
+        initdata: Some(&initdata::G15S_26B123),
         scratch: Scratch {
             register: HOST_BLOCK,
             // The G15S scratch window leaves an unmapped guard page at VA +0x14000 while the
@@ -535,7 +539,148 @@ pub(crate) mod t6030 {
     ];
 }
 
-/// The handoff marker aura publishes for the T8132 and T6030 GPUs.
+/// T6031 (G15C, M3 Max) on 26B123: admission only. The handoff, the loaded image, the hardware
+/// identity and the shape of the ADT's performance states are known, and [`LAYOUT`] refuses the
+/// start until the rest is. The 14.x firmware stays with the G15 backend, which needs no handoff
+/// marker.
+///
+/// The image is build b000 of `armfw_g15c.im4p` in Apple's 26B123 restore image, the build a J516c
+/// reports as loaded (LC_UUID 72FEEEBD-EBEE-3556-99FE-9CF5922235F2). Its segments have the G15S
+/// image's sizes and its boot-filled records the same shape. `tools/asahi/agx-firmware-digest.py`
+/// prints the digest from the same file.
+pub(crate) mod t6031 {
+    use super::{Config, FirmwareBuild, FwLayout, HwId, Scratch, FW_26B123, HOST_BLOCK, UPPER};
+
+    pub(crate) const CONFIG: Config = Config {
+        chip_id: 0x6031,
+        gpu_generation: 15,
+        gpu_hal_generation: kernel::uapi::drm_asahi_gpu_hal_generation_DRM_ASAHI_GPU_HAL_LEGACY,
+        gpu_variant: crate::hw::GpuVariant::C,
+        gpu_revision: 0x12,
+        uat_ias: 42,
+        uat_oas: 42,
+        num_clusters: 4,
+        num_cores_per_cluster: 10,
+        // As the G15 backend reads a J516c.
+        hw_ids: &[HwId {
+            version: 0x07041100,
+            counts: 0x0021040a,
+            ..HwId::EXACT
+        }],
+        adt_compatible: b"gpu,t6031",
+        perf_tables: 4,
+        display_compatible: b"apple,t6031-display-subsystem\0",
+        layouts: &[&LAYOUT],
+        firmware: &[FirmwareBuild {
+            name: "Apple GFX 26B123 G15C (build b000, iBoot-filled ranges zeroed)",
+            text_size: LAYOUT.text_size,
+            data_size: LAYOUT.data_size,
+            entropy: &[[0x5c30a, 0x5c3ed]],
+            boot_filled: BOOT_FILLED_B000,
+            text_sha256: [
+                0xa1, 0x58, 0xcd, 0x77, 0x1a, 0x00, 0xe6, 0xb7, 0x40, 0xaa, 0x46, 0x6e, 0xcd, 0x34,
+                0x86, 0x7a, 0xb7, 0xe4, 0x27, 0xf1, 0x9f, 0x27, 0xdc, 0xc7, 0x03, 0x09, 0x0c, 0x65,
+                0xff, 0x3a, 0xe4, 0xa1,
+            ],
+        }],
+        needs_handoff_marker: true,
+        handoff_property: super::G16_HANDOFF_PROPERTY,
+        firmware_compat: &[[27, 2, 0]],
+        prepare_pmp: false,
+        // `ps_gfx` in t6031-pmgr.dtsi.
+        power_offset: 0x110,
+        // Not known on this GPU, and unused while `LAYOUT` refuses the start.
+        fault_banks: 0,
+        axi2af: false,
+        host_block_zero_order: &[],
+        host_block_ready: false,
+        deep_sleep: false,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
+        supports_render_scs: false,
+        cross_engine_hold: true,
+        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+    };
+
+    /// Only what identifies the handoff and the image: the rest of a start is not known.
+    pub(crate) const LAYOUT: FwLayout = FwLayout {
+        name: "26B123 G15C",
+        segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
+        text_size: 0x60000,
+        data_size: 0x134000,
+        abi: super::FwAbi::V26B123G15S,
+        initdata: None,
+        scratch: Scratch {
+            register: HOST_BLOCK,
+            spans: &[],
+            pointer: 0,
+        },
+        powered: None,
+        // Not taken over from the T6030's 26B123 values: the first two differ between T6030 and
+        // T6031 on 14.x (`g15::board::record`, `g15::hw::t6031`), the third was never compared.
+        unmeasured: &[
+            "how HW data takes the four clusters' voltages and the CS and AFR states",
+            "the compute and render register values that scale with the cluster count",
+            "the host block, fault banks and sleep sequence of this GPU",
+        ],
+        ..FW_26B123
+    };
+
+    /// What iBoot writes into the 26B123 G15C b000 TEXT it loads: the two header fields, the
+    /// values of the 39 boot parameter records from 0x5c30a to 0x5c53b, and the entry count and
+    /// body of the two tunable tables at 0x5c53b and 0x5c813. The same records as on G15S
+    /// and G15G; the tags, lengths and table headers stay in the digest.
+    pub(crate) const BOOT_FILLED_B000: &[(u32, u32)] = &[
+        (0x224, 4),
+        (0x23c, 8),
+        (0x5c312, 8),
+        (0x5c322, 8),
+        (0x5c332, 8),
+        (0x5c342, 8),
+        (0x5c352, 8),
+        (0x5c362, 8),
+        (0x5c372, 8),
+        (0x5c382, 4),
+        (0x5c38e, 1),
+        (0x5c397, 8),
+        (0x5c3a7, 8),
+        (0x5c3b7, 4),
+        (0x5c3c3, 8),
+        (0x5c3d3, 1),
+        (0x5c3dc, 1),
+        (0x5c3e5, 8),
+        (0x5c3f5, 8),
+        (0x5c405, 8),
+        (0x5c415, 8),
+        (0x5c425, 8),
+        (0x5c435, 8),
+        (0x5c445, 8),
+        (0x5c455, 8),
+        (0x5c465, 8),
+        (0x5c475, 8),
+        (0x5c485, 8),
+        (0x5c495, 1),
+        (0x5c49e, 8),
+        (0x5c4ae, 4),
+        (0x5c4ba, 8),
+        (0x5c4ca, 4),
+        (0x5c4d6, 4),
+        (0x5c4e2, 4),
+        (0x5c4ee, 8),
+        (0x5c4fe, 8),
+        (0x5c50e, 1),
+        (0x5c517, 8),
+        (0x5c527, 8),
+        (0x5c537, 4),
+        (0x5c53e, 1),
+        (0x5c53f, 0x2d4),
+        (0x5c816, 1),
+        (0x5c817, 0x2d4),
+    ];
+}
+
+/// The handoff marker aura publishes for the T8132, T6030 and T6031 GPUs.
 pub(crate) const G16_HANDOFF_PROPERTY: &core::ffi::CStr = c"apple,g16-handoff-version";
 
 /// T8122 (G15G), qualified with the C0 image the macOS 27.2 boot chain loads (26B123).
@@ -569,21 +714,21 @@ pub(crate) mod t8122 {
             counts_mask: 0x000fff00,
         }],
         adt_compatible: b"gpu,t8122",
+        perf_tables: 1,
         display_compatible: b"apple,t8122-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
-            // GKTS/ECAP-normalized loaded TEXT, measured on the J615 over three boots
-            // (linux#2781, `m3_firmware::T8122_IMAGES_27`): only the two entropy values are
-            // zeroed, which is this backend's normalization with no boot-filled ranges.
-            name: "Apple GFX 26B123 G15G (C0, entropy zeroed)",
+            // 26B123 (macOS 27.2) G15G C0 image with every range iBoot fills zeroed
+            // (`BOOT_FILLED_26B123`), so all T8122 boards and memory sizes share one digest.
+            name: "Apple GFX 26B123 G15G (C0, iBoot-filled ranges zeroed)",
             text_size: LAYOUT.text_size,
             data_size: LAYOUT.data_size,
             entropy: &[[0x60f60, 0x61043]],
-            boot_filled: &[],
+            boot_filled: BOOT_FILLED_26B123,
             text_sha256: [
-                0x74, 0x06, 0xa5, 0x68, 0x34, 0x28, 0x37, 0xa7, 0x9f, 0x22, 0xc0, 0x3f, 0x7d, 0x45,
-                0x7f, 0x9f, 0x9d, 0x3e, 0x08, 0x8c, 0x4b, 0x78, 0xd7, 0x83, 0xe2, 0xdc, 0xad, 0x76,
-                0x71, 0x6f, 0x16, 0xf5,
+                0x65, 0x33, 0xad, 0xc8, 0x74, 0x51, 0x82, 0x8a, 0x96, 0xe2, 0xe2, 0x2e, 0x05, 0x6b,
+                0xcf, 0x12, 0x41, 0xbf, 0xe6, 0x0a, 0xcb, 0x9b, 0x68, 0x9c, 0x93, 0xce, 0x85, 0x06,
+                0x6f, 0x20, 0xb9, 0x98,
             ],
         }],
         needs_handoff_marker: true,
@@ -617,7 +762,7 @@ pub(crate) mod t8122 {
         name: "26B123 G15G",
         segment_vas: &[UPPER, UPPER + 0x64000, UPPER + 0x118000],
         data_size: 0xbc000,
-        initdata: &initdata::G15G_26B123,
+        initdata: Some(&initdata::G15G_26B123),
         // The G15 family's 26B123 protocol: the J615 firmware installs root[1] at root + 3
         // pages with 0x403 attributes, the G15S convention, not G16G's.
         abi: super::FwAbi::V26B123G15S,
@@ -626,6 +771,62 @@ pub(crate) mod t8122 {
         powered: None,
         ..FW_26B123
     };
+
+    /// What iBoot writes into the 26B123 G15G C0 TEXT it loads, in TEXT order:
+    /// - the header word at 0x224 and the DATA address at 0x23c;
+    /// - the value of each of the 39 boot parameter records the header at 0x22c places from
+    ///   0x60f60 to 0x61191 (carveout addresses below top of DRAM, per-boot slide, entropy);
+    /// - the entry count and 0x2d4-byte body of the two tunable tables at 0x61191 and 0x61469
+    ///   (described by the SNUT/ZNUT records, total 0x5b0 bytes), which iBoot populates per board.
+    ///
+    /// The tags, lengths and table headers remain covered by the digest.
+    pub(crate) const BOOT_FILLED_26B123: &[(u32, u32)] = &[
+        (0x224, 4),
+        (0x23c, 8),
+        (0x60f68, 8),
+        (0x60f78, 8),
+        (0x60f88, 8),
+        (0x60f98, 8),
+        (0x60fa8, 8),
+        (0x60fb8, 8),
+        (0x60fc8, 8),
+        (0x60fd8, 4),
+        (0x60fe4, 1),
+        (0x60fed, 8),
+        (0x60ffd, 8),
+        (0x6100d, 4),
+        (0x61019, 8),
+        (0x61029, 1),
+        (0x61032, 1),
+        (0x6103b, 8),
+        (0x6104b, 8),
+        (0x6105b, 8),
+        (0x6106b, 8),
+        (0x6107b, 8),
+        (0x6108b, 8),
+        (0x6109b, 8),
+        (0x610ab, 8),
+        (0x610bb, 8),
+        (0x610cb, 8),
+        (0x610db, 8),
+        (0x610eb, 1),
+        (0x610f4, 8),
+        (0x61104, 4),
+        (0x61110, 8),
+        (0x61120, 4),
+        (0x6112c, 4),
+        (0x61138, 4),
+        (0x61144, 8),
+        (0x61154, 8),
+        (0x61164, 1),
+        (0x6116d, 8),
+        (0x6117d, 8),
+        (0x6118d, 4),
+        (0x61194, 1),
+        (0x61195, 0x2d4),
+        (0x6146c, 1),
+        (0x6146d, 0x2d4),
+    ];
 }
 
 /// Which part of the loaded image a firmware page-table leaf maps.
@@ -770,8 +971,9 @@ pub(crate) struct FwLayout {
     pub(crate) data_size: u64,
     /// The firmware ABI of the builds this layout holds.
     pub(crate) abi: FwAbi,
-    /// InitData wire layout, including the version word of this firmware image.
-    pub(crate) initdata: &'static super::fw::initdata::Layout,
+    /// InitData wire layout, including the version word of this firmware image; `None` until
+    /// known, which refuses the firmware.
+    pub(crate) initdata: Option<&'static super::fw::initdata::Layout>,
     pub(crate) scratch: Scratch,
     /// Every leaf the boot loader builds in the firmware's own page tables, in VA order, and
     /// the only leaves cold admission accepts (none: the firmware builds its own tree at
@@ -788,6 +990,8 @@ pub(crate) struct FwLayout {
     /// firmware that powers it down while idle; `None` for one that keeps it powered while it
     /// runs. While that byte is 0 the host reads no GPU register.
     pub(crate) powered: Option<usize>,
+    /// What else a start of this firmware needs that is not measured yet, which refuses it.
+    pub(crate) unmeasured: &'static [&'static str],
 }
 
 impl FwLayout {
@@ -800,6 +1004,9 @@ impl FwLayout {
     /// firmware can be started.
     pub(crate) fn unknown(&self) -> impl Iterator<Item = &'static str> {
         [
+            self.initdata
+                .is_none()
+                .then_some("the InitData version, HW data and register map the firmware takes"),
             self.leaves
                 .is_none()
                 .then_some("the leaves the boot loader builds in the firmware page tables"),
@@ -813,6 +1020,7 @@ impl FwLayout {
         ]
         .into_iter()
         .flatten()
+        .chain(self.unmeasured.iter().copied())
     }
 }
 
@@ -825,7 +1033,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     text_size: 0x60000,
     data_size: 0x13c000,
     abi: FwAbi::V25G83,
-    initdata: &super::fw::initdata::V25G83,
+    initdata: Some(&super::fw::initdata::V25G83),
     scratch: T8132_SCRATCH,
     leaves: Some(&[
         Leaves {
@@ -864,6 +1072,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     start: Start::Wake25G83,
     // The GPU stays powered from START until the firmware stops.
     powered: None,
+    unmeasured: &[],
 };
 
 /// 26B123 (macOS 27.2, also 26B131): __TEXT 0x64000, __DATA 0xd0000 and a __DATA_SHARED_RO
@@ -888,7 +1097,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     text_size: 0x64000,
     data_size: 0xd8000,
     abi: FwAbi::V26B123,
-    initdata: &super::fw::initdata::V26B123,
+    initdata: Some(&super::fw::initdata::V26B123),
     scratch: T8132_SCRATCH,
     // The firmware builds its own tree at start; admit only an empty tree.
     leaves: Some(&[]),
@@ -903,6 +1112,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     // the next work, under the PPL handoff lock, and sets this byte to 1 after each power-up
     // and to 0 after each power-down.
     powered: Some(0x648),
+    unmeasured: &[],
 };
 
 /// User VA range reported as `vm_start..vm_end`: 42 bits with the final two pages excluded.

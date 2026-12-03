@@ -385,6 +385,10 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 	dcp_ext_idle_close(dcp, false);
 	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_idle_wq));
+
+	dcp->hw.no_ext_idle = true;
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
 }
 
 /*
