@@ -31,10 +31,44 @@ if '--keep-on-unplug' in sys.argv:
     mutate('dcp.c', 'return dcp_dptx_drop_oob(pdev, port, true);',
            'return dcp_dptx_drop_oob(pdev, port, false);')
 if '--release-on-sleep' in sys.argv:
-    mutate('dcp-fabric.c', 'if (pm_suspend_target_state != PM_SUSPEND_ON)\n', 'if (false)\n')
+    mutate('dcp-fabric.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n', '\t\tif (false)\n')
+if '--release-at-prepare' in sys.argv:
+    mutate('dcp-fabric.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n',
+           '\t\tif (pm_suspend_target_state != PM_SUSPEND_ON)\n')
+if '--keep-after-sleep' in sys.argv:
+    mutate('dcp-fabric.c', 'WRITE_ONCE(dcp_fabric_sleeping, false);', '')
+if '--keep-on-safe' in sys.argv:
+    # The call in the port's SAFE state: the first of the fabric's unplug calls.
+    src['dcp-fabric.c'] = src['dcp-fabric.c'].replace('dcp_dptx_unplug_oob(', 'dcp_dptx_disconnect_oob(', 1)
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
+
+# Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
+        'dcp_hybrid_work', 'dcp_tb_release_locked'}
+KEEPS = {'dcp_dptx_sink_irq', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
+         'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
+         'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
+         'dcp_fabric_sleep_release', 'dcp_typec_test_link'}
+for f, text in src.items():
+    starts = [(m.start(), m.group(1))
+              for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
+    for m in re.finditer(r'\bdcp_dptx_(unplug|disconnect)_oob\((?!struct)', text):
+        if '*' in text[text.rfind('\n', 0, m.start()):m.start()]:
+            continue        # a comment
+        caller = [name for at, name in starts if at < m.start()][-1]
+        caller = caller.replace('dcp_external_sink_irq', 'dcp_dptx_sink_irq')
+        if caller not in (ENDS if m.group(1) == 'unplug' else KEEPS):
+            print(f'FAIL line {text.count(chr(10), 0, m.start()) + 1} of {f}: {caller}() calls {m.group(0)}...)',
+                  file=sys.stderr)
+            sys.exit(1)
+
+# The port drivers' notifiers take tunnels down at PREPARE: this one has to come first.
+if not re.search(r'dcp_fabric_pm_nb = \{\s*\.notifier_call = dcp_fabric_pm_notify,\s*\.priority = INT_MAX,',
+                 src['dcp-fabric.c']):
+    print('FAIL line 0: dcp_fabric_pm_nb does not come first', file=sys.stderr)
+    sys.exit(1)
 
 # The sink IRQ handler was renamed; take the one this tree has.
 sink_irq = 'dcp_dptx_sink_irq' if 'void dcp_dptx_sink_irq(' in src['dcp.c'] else 'dcp_external_sink_irq'
@@ -79,6 +113,11 @@ typedef uint64_t u64;
 #define DPTX_RECONNECT_DELAY 1
 enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
 static int pm_suspend_target_state = PM_SUSPEND_ON;
+enum { PM_HIBERNATION_PREPARE = 1, PM_POST_HIBERNATION, PM_SUSPEND_PREPARE, PM_POST_SUSPEND,
+       PM_RESTORE_PREPARE, PM_POST_RESTORE };
+#define NOTIFY_DONE 0
+struct notifier_block { int unused; };
+static bool dcp_fabric_sleeping;
 
 struct device { int unused; };
 struct apple_dcp;
@@ -141,7 +180,7 @@ static struct drm_connector_state state;
 static struct platform_device pdev;
 static struct drm_encoder encoder;
 static struct apple_epic_service service;
-static struct apple_connector con;
+static struct apple_connector con, other;
 static struct apple_dcp dcp;
 static int releases, hotplugs, detaches, connects;
 
@@ -266,6 +305,7 @@ static int dcp_dptx_connect_oob(struct platform_device *p, u32 port)
 '''
 for f, name in (('dcp.c', sink_irq), ('dcp.c', 'dcp_link_recovery_work'),
                 ('dcp.c', 'dcp_typec_relink_work'),
+                ('dcp-fabric.c', 'dcp_fabric_pm_notify'),
                 ('dcp-fabric.c', 'dcp_tb_release_locked'),
                 ('apple_drv.c', 'apple_connector_oob_hotplug')):
     body += function(f, name) + '\n'
@@ -283,6 +323,7 @@ static void reset(void)
 	during_wait = NULL;
 	locks_busy = false;
 	pm_suspend_target_state = PM_SUSPEND_ON;
+	dcp_fabric_sleeping = false;
 	state.crtc = &crtc;
 	con = (struct apple_connector){
 		.base = { .name = "DP-1", .dev = &drm, .state = &state },
@@ -331,6 +372,13 @@ int main(void)
 	reset(); locks_busy = true; unplug(); during_wait = unlock; replug();
 	check("a replug before the worker got the modeset locks keeps it", kept());
 
+	reset(); locks_busy = true; unplug(); con.connected = true; unlock(); run_worker();
+	check("a display reported again before the worker got the modeset locks keeps it",
+	      !releases && state.crtc);
+	reset(); locks_busy = true; unplug(); dcp.connector = &other; dcp.typec_cable_connected = true;
+	unlock();
+	check("an unplug whose pipeline drives another port by then gives it back", released());
+
 	/* The cable stays, and the worker runs while the recovery waits. */
 	reset(); dcp_typec_relink_work(&dcp.typec_relink_wq.work);
 	check("a relink keeps it", kept());
@@ -346,9 +394,19 @@ int main(void)
 	reset(); port.slots[0] = &route;
 	check("a Thunderbolt display's tunnel that goes gives it back",
 	      !dcp_tb_release_locked(&port, 0) && released());
-	reset(); port.slots[0] = &route; pm_suspend_target_state = PM_SUSPEND_MEM;
+	/* A port that is powered off for the sleep: before the target state is set. */
+	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+	check("one taken down at a system sleep's PREPARE keeps it",
+	      !dcp_tb_release_locked(&port, 0) && !con.release_crtc_wq.pending && !releases);
+	/* A router that sleeps in place: from its device's suspend. */
+	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
 	check("one taken down for a system sleep keeps it",
 	      !dcp_tb_release_locked(&port, 0) && !con.release_crtc_wq.pending && !releases);
+	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+	dcp_fabric_pm_notify(NULL, PM_POST_SUSPEND, NULL);
+	check("one that goes after the sleep gives it back",
+	      !dcp_tb_release_locked(&port, 0) && released());
 	return failed;
 }
 '''.replace('SINK_IRQ', sink_irq)

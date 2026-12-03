@@ -92,6 +92,46 @@ static bool dcp_typec_hybrid_first(void)
 /* J714s: how long a tunnel's last pipeline is held for its return, in running time */
 #define DCP_TB_STICKY_MS	20000
 
+/*
+ * Set from the PREPARE event of a system sleep to its POST event. A Thunderbolt
+ * port that is powered off for the sleep takes its tunnels down at PREPARE,
+ * before pm_suspend_target_state is set.
+ */
+static bool dcp_fabric_sleeping;
+
+static int dcp_fabric_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		WRITE_ONCE(dcp_fabric_sleeping, true);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		WRITE_ONCE(dcp_fabric_sleeping, false);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+/* Ahead of the port drivers' notifiers; refuses nothing, so each PREPARE gets its POST. */
+static struct notifier_block dcp_fabric_pm_nb = {
+	.notifier_call = dcp_fabric_pm_notify,
+	.priority = INT_MAX,
+};
+
+int dcp_fabric_pm_register(void)
+{
+	return register_pm_notifier(&dcp_fabric_pm_nb);
+}
+
+void dcp_fabric_pm_unregister(void)
+{
+	unregister_pm_notifier(&dcp_fabric_pm_nb);
+}
+
 struct apple_dcp_typec_port {
 	struct dcp_fabric_port core;
 	struct dcp_fabric_plan plan;
@@ -3474,7 +3514,7 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	    READ_ONCE(dcp->typec_cable_connected) || READ_ONCE(dcp->dptxport[0].connected) :
 	    port->hpd || dcp->typec_cable_connected) {
 		/* A system sleep takes down the tunnel of an attached display. */
-		if (pm_suspend_target_state != PM_SUSPEND_ON)
+		if (READ_ONCE(dcp_fabric_sleeping))
 			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
 		else
 			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);

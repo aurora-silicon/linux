@@ -3082,9 +3082,14 @@ static int __init appledrm_register(void)
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
 		goto destroy_wq;
+	ret = dcp_fabric_pm_register();
+	if (ret)
+		goto unregister_pm;
 	ret = platform_driver_register(&apple_platform_driver);
 	if (!ret)
 		return 0;
+	dcp_fabric_pm_unregister();
+unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
 destroy_wq:
 	destroy_workqueue(apple_drm_pm_wq);
@@ -3106,6 +3111,7 @@ static void __exit appledrm_unregister(void)
 #endif
 	dcp_unregister();
 	platform_driver_unregister(&apple_platform_driver);
+	dcp_fabric_pm_unregister();
 	unregister_pm_notifier(&apple_drm_pm_nb);
 	destroy_workqueue(apple_drm_pm_wq);
 }
