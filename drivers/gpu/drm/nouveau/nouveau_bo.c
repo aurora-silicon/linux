@@ -1400,11 +1400,15 @@ vm_fault_t nouveau_ttm_fault_reserve_notify(struct ttm_buffer_object *bo)
 		/*
 		 * Behind a non-posted BAR, userspace VRAM mappings use
 		 * Device-nGnRnE attributes which fault on arm64 memset(0)
-		 * (dc zva). Migrate unpinned BOs to GART when allowed.
+		 * (dc zva). Serve unpinned BOs from GART. A pushbuf moves the
+		 * BO back to its own domain, but EXEC only revalidates evicted
+		 * BOs, so one with VM_BIND mappings has to stay mappable by
+		 * the GPU in GART.
 		 */
 		if (nvkm_device_bar_nonposted(device, NVKM_BAR1_FB) &&
 		    !bo->pin_count &&
-		    (nvbo->valid_domains & NOUVEAU_GEM_DOMAIN_GART)) {
+		    (nvbo->page <= PAGE_SHIFT ||
+		     list_empty(&bo->base.gpuva.list))) {
 			nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_GART, 0);
 		} else {
 			/* make sure bo is in mappable vram */

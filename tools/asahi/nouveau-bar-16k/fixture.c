@@ -74,7 +74,21 @@ struct ttm_place {
 	u32 lpfn;
 };
 
+struct list_head {
+	struct list_head *next, *prev;
+};
+
+static __attribute__((unused)) bool list_empty(const struct list_head *head)
+{
+	return head->next == head;
+}
+
 struct ttm_buffer_object {
+	struct {
+		struct {
+			struct list_head list;
+		} gpuva;
+	} base;
 	void *bdev;
 	struct ttm_resource *resource;
 	u32 pin_count;
@@ -83,7 +97,7 @@ struct ttm_buffer_object {
 struct nouveau_bo {
 	struct ttm_buffer_object bo;
 	u8 kind;
-	u32 valid_domains;
+	u8 page;
 	u32 placed_domain;
 	struct {
 		int num_placement;
@@ -291,10 +305,27 @@ static void test_fault_migrate_nonposted(void)
 	struct ttm_resource res = { .mem_type = TTM_PL_VRAM, .start = 0, .size = PAGE_SIZE };
 	struct nouveau_bo nvbo = {
 		.bo = { .bdev = &drm, .resource = &res, .pin_count = 0 },
-		.valid_domains = NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART,
+		.page = 16,
 	};
+	struct list_head *gpuva = &nvbo.bo.base.gpuva.list;
+	struct list_head vm_bo = { gpuva, gpuva };
 
+	/* No VM_BIND mappings: any page size is served from GART. */
+	gpuva->next = gpuva->prev = gpuva;
 	validate_calls = 0;
+	assert(nouveau_ttm_fault_reserve_notify(&nvbo.bo) == 0);
+	assert(nvbo.placed_domain == NOUVEAU_GEM_DOMAIN_GART);
+	assert(validate_calls == 1);
+
+	/* VM_BIND mappings with a page host memory can't use: stays in VRAM */
+	gpuva->next = gpuva->prev = &vm_bo;
+	nvbo.placed_domain = 0;
+	validate_calls = 0;
+	assert(nouveau_ttm_fault_reserve_notify(&nvbo.bo) == 0);
+	assert(nvbo.placed_domain == 0 && validate_calls == 0);
+
+	/* VM_BIND mappings with 4 KiB GPU pages can follow the BO to GART */
+	nvbo.page = 12;
 	assert(nouveau_ttm_fault_reserve_notify(&nvbo.bo) == 0);
 	assert(nvbo.placed_domain == NOUVEAU_GEM_DOMAIN_GART);
 	assert(validate_calls == 1);

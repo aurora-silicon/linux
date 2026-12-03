@@ -36,10 +36,14 @@ def mutate(code, name):
         assert old in code, "addr nonposted target missing"
         return code.replace(old, new, 1)
     if name == "drop-nonposted-fault-migrate":
-        old = "\t\tif (nvkm_device_bar_nonposted(device, NVKM_BAR1_FB) &&\n\t\t    !bo->pin_count &&\n\t\t    (nvbo->valid_domains & NOUVEAU_GEM_DOMAIN_GART)) {"
+        old = "\t\tif (nvkm_device_bar_nonposted(device, NVKM_BAR1_FB) &&\n\t\t    !bo->pin_count &&\n\t\t    (nvbo->page <= PAGE_SHIFT ||\n\t\t     list_empty(&bo->base.gpuva.list))) {"
         new = "\t\tif (0) {"
         assert old in code, "fault migrate target missing"
         return code.replace(old, new, 1)
+    if name == "drop-vm-bind-page-check":
+        old = "(nvbo->page <= PAGE_SHIFT ||\n\t\t     list_empty(&bo->base.gpuva.list))"
+        assert old in code, "VM_BIND page check target missing"
+        return code.replace(old, "(nvbo->page || list_empty(&bo->base.gpuva.list))", 1)
     if name == "drop-push-iomem":
         old = (
             "\tif (_p->is_iomem)                                        \\\n"
@@ -65,6 +69,7 @@ def main():
         "old-page-mask",
         "drop-addr-nonposted",
         "drop-nonposted-fault-migrate",
+        "drop-vm-bind-page-check",
         "drop-push-iomem",
         "drop-acquire-iomap-np",
     ))
