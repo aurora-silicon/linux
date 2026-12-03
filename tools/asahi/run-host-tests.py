@@ -112,6 +112,7 @@ ASAHI_TESTS = {
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
+    't8122-apcie-wake-tests.py': [([], PASS)],
         + mutations('--mutate', (
             'hold-on-pre-commit-abort',
             'reopen-on-post-commit-abort',

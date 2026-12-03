@@ -220,15 +220,23 @@ static struct {
 	struct {
 		void __iomem *port;
 		void __iomem *phy;
+		struct device *dart;
 		bool saved;
 		u32 port_saved[ARRAY_SIZE(t8122_port_words)];
 		u32 lane_saved[ARRAY_SIZE(t8122_phy_ip_words)];
 	} apcie_port[T8122_APCIE_PORTS];
+	unsigned long apcie_failed;
 	u32 apcie_axi_ports;	/* The AXI bridge's word with each port's bits */
 	u32 notify_saved[2];
 	bool notify_staged;
 	bool matched;
 } t8122;
+
+unsigned long apple_sleep_t8122_failed_ports(void)
+{
+	return READ_ONCE(t8122.apcie_failed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_t8122_failed_ports);
 
 static __always_inline bool t8122_is_pcore(void)
 {
@@ -759,17 +767,66 @@ static void t8122_map_ports(struct apple_sleep *s)
 	}
 }
 
+static int t8122_get_port_dart(struct apple_sleep *s, struct device_node *host,
+			       unsigned int i)
+{
+	struct device_node *port __free(device_node) =
+		of_pci_find_child_device(host, PCI_DEVFN(i, 0));
+	struct of_phandle_args iommu;
+	struct platform_device *pdev;
+	u32 bus;
+	int ret;
+
+	if (t8122.apcie_port[i].dart)
+		return dev_get_drvdata(t8122.apcie_port[i].dart) ? 0 : -ENODEV;
+	if (!IS_REACHABLE(CONFIG_APPLE_DART))
+		return -EOPNOTSUPP;
+	if (!port || of_property_read_u32(port, "bus-range", &bus) || bus > U8_MAX)
+		return -EINVAL;
+	ret = of_map_iommu_id(host, PCI_DEVID(bus, 0), &iommu);
+	if (ret)
+		return ret;
+	pdev = of_find_device_by_node(iommu.np);
+	of_node_put(iommu.np);
+	if (!pdev)
+		return -ENODEV;
+	if (!dev_get_drvdata(&pdev->dev)) {
+		put_device(&pdev->dev);
+		return -ENODEV;
+	}
+	ret = devm_add_action_or_reset(s->dev, apple_sleep_put_device, &pdev->dev);
+	if (ret)
+		return ret;
+	t8122.apcie_port[i].dart = &pdev->dev;
+	return 0;
+}
+
 static int t8122_sleep_begin(struct apple_sleep *s)
 {
 	unsigned long ports = t8122_extra_ports();
+	struct device_node *host __free(device_node) = NULL;
 	unsigned int i;
+	int ret;
 
+	if (apple_sleep_t8122_failed_ports())
+		return -EIO;
+	if (!ports)
+		return 0;
+	host = of_find_compatible_node(NULL, NULL, "apple,t8122-pcie");
 	for_each_set_bit(i, &ports, BITS_PER_LONG) {
-		if (i < T8122_APCIE_PORTS && t8122.apcie_port[i].port)
-			continue;
-		dev_err(s->dev, "refused: no registers to bring PCIe port %u back after a sleep\n",
-			i);
-		return -EOPNOTSUPP;
+		if (i >= T8122_APCIE_PORTS || !t8122.apcie_port[i].port) {
+			dev_err(s->dev,
+				"refused: no registers to bring PCIe port %u back after a sleep\n",
+				i);
+			return -EOPNOTSUPP;
+		}
+		ret = t8122_get_port_dart(s, host, i);
+		if (ret) {
+			dev_err(s->dev,
+				"refused: cannot gate PCIe port %u's DART after failed wake: %d\n",
+				i, ret);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -1464,21 +1521,47 @@ static void t8122_port0_wake(struct apple_sleep *s)
  * The ports past port 0: their setup as before the sleep and their clocks, for their DART's
  * and host's restore. The host trains the link again, with the interrupts and the SID map.
  */
-static void t8122_extra_ports_wake(void)
+static int t8122_extra_port_wake(unsigned int i)
 {
-	unsigned int i, w;
+	void __iomem *port = t8122.apcie_port[i].port;
+	unsigned int w;
+	u32 val;
+	int ret;
+
+	/* Turn APPCLK on without reading the port. Restore it only once its PHY answers. */
+	writel(0x00100101, port + APCIE_PORT_APPCLK);
+	ret = sleep_apcie_phy_clock(t8122.apcie_port[i].phy);
+	if (ret)
+		return ret;
+	for (w = 0; w < ARRAY_SIZE(t8122_port_words); w++)
+		writel(t8122.apcie_port[i].port_saved[w], port + t8122_port_words[w]);
+	writel(~0U, port + APCIE_PORT_INTMSK);
+	writel(~0U, port + APCIE_PORT_INTSTAT);
+	writel(1, port + APCIE_PORT_PERST);
+	ret = readl_poll_timeout_atomic(port + 0x804, val, val & BIT(0), 1, APCIE_POLL_US);
+	if (ret)
+		return ret;
+	writel(0x00100001, port + APCIE_PORT_APPCLK);
+	writel(3, port + T8122_APCIE_PORT_INTR2AXI);
+	return 0;
+}
+
+static void t8122_extra_ports_wake(struct apple_sleep *s, int rc_ret)
+{
+	unsigned int i;
+	int ret;
 
 	for (i = 1; i < T8122_APCIE_PORTS; i++) {
-		void __iomem *port = t8122.apcie_port[i].port;
-
 		if (!t8122.apcie_port[i].saved)
 			continue;
-		for (w = 0; w < ARRAY_SIZE(t8122_port_words); w++)
-			writel(t8122.apcie_port[i].port_saved[w], port + t8122_port_words[w]);
-		writel(~0U, port + APCIE_PORT_INTMSK);
-		writel(~0U, port + APCIE_PORT_INTSTAT);
-		t8122_port_start(port);
-		sleep_apcie_port_clock(port, t8122.apcie_port[i].phy);
+		ret = rc_ret ?: t8122_extra_port_wake(i);
+		if (!ret)
+			continue;
+		apple_dart_host_wake_failed(t8122.apcie_port[i].dart);
+		set_bit(i, &t8122.apcie_failed);
+		dev_err(s->dev,
+			"PCIe port %u failed to wake: %d, leaving it and its DART offline\n",
+			i, ret);
 	}
 }
 
@@ -1552,10 +1635,11 @@ static void t8122_sleep_wake(struct apple_sleep *s)
 	}
 
 	if (t8122.apcie_axi) {
-		if (!t8122_raise_apcie(s) && t8122.apcie_port[0].port && t8122.apcie_phy) {
+		int ret = t8122_raise_apcie(s);
+
+		if (!ret && t8122.apcie_port[0].port && t8122.apcie_phy)
 			t8122_port0_wake(s);
-			t8122_extra_ports_wake();
-		}
+		t8122_extra_ports_wake(s, ret);
 		sleep_ps_raise_finish(s, T8122_PS_APCIE);
 		sleep_ps_raise_finish(s, T8122_PS_ANS);
 		sleep_ps_raise_finish(s, T8122_PS_APCIE_GP);
