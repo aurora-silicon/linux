@@ -108,13 +108,17 @@ int main(void) {
               'struct apple_rtkit;\n'
               'static inline int apple_rtkit_sleep_idle_polled(struct apple_rtkit *r, void __iomem *c,\n'
               '\t\t\t\t\t\tunsigned int *us) { assert(!"no system sleep here"); return -EIO; }\n'
-              'static inline void apple_rtkit_mailbox_recv_off(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n')
+              'static inline void apple_rtkit_mailbox_recv_off(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n'
+              'static inline u32 apple_rtkit_mailbox_status(struct apple_rtkit *r) { assert(!"no system sleep here"); return 0; }\n'
+              'static inline void apple_rtkit_hold_rx(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n'
+              'static inline void apple_rtkit_resume_rx(struct apple_rtkit *r) { assert(!"no system sleep here"); }\n')
         write(tmp, 'linux/soc/apple/sleep.h', '#include "mock.h"\n#include <linux/errno.h>\n'
               'static inline int apple_sleep_coproc_register(struct device *d, void __iomem *a, bool p,\n'
               '\t\t\t\t\t      int (*f)(void *), void *x) { assert(!"no system sleep here"); return -EIO; }\n'
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
-              'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n')
+              'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int apple_sleep_coproc_wake_error(struct device *d) { assert(!"no system sleep here"); return -EIO; }\n')
         write(tmp, 'linux/soc/apple/pmp-display.h', '#include <stdbool.h>\nbool apple_pmp_display_retained_board(void);\n')
         write(tmp, 'mock.h', '''#pragma once
 #include <assert.h>
@@ -150,8 +154,10 @@ static bool device_is_bound(struct device*d){return d->bound;}
 static struct device *get_device(struct device*d){d->refs++;return d;}
 static void put_device(struct device*d){d->refs--;}
 static struct device_link *device_link_add(struct device*c,struct device*s,unsigned flags){static struct device_link l;assert(flags==1);return link_fail?NULL:&l;}
-/* This harness exercises the J613/25G83 bridge, not the T6030 GFX report. */
-static bool of_machine_is_compatible(const char *name){return !strcmp(name,"apple,t8132");}
+/* This harness exercises the J613/25G83 bridge, not the T6030 GFX report, and has no sleep controller. */
+static struct device_node *of_find_node_by_name(struct device_node*from,const char*name){return NULL;}
+#define for_each_node_by_name(dn,name) for(dn=of_find_node_by_name(NULL,name);dn;dn=of_find_node_by_name(dn,name))
+static bool of_device_is_available(const struct device_node*n){return true;}
 static bool of_device_is_compatible(const struct device_node*n,const char*name){return false;}
 static inline int of_property_match_string(const struct device_node*n,const char*p,const char*s){assert(!"no system sleep here");return -EINVAL;}
 ''')

@@ -67,7 +67,7 @@ static bool of_machine_is_compatible(const char *compatible)
 	assert(!strcmp(compatible, "apple,t6030"));
 	return t6030;
 }
-/* Production: of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcpext"). */
+/* Production: an M4-adopted apple,t8132-dcpext (dcp_t8132_ext_m4_node()). */
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
 {
 	return t8132_ext;
@@ -88,10 +88,6 @@ static bool dcp_typec_safe_held(struct apple_dcp *d)
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *d)
 {
 	return DCP_FABRIC_ABSENT;
-}
-static bool dcpext_scanout_terminal(struct apple_dcp *d)
-{
-	return false;
 }
 static bool dcp_tb_services_ready(struct apple_dcp *d)
 {

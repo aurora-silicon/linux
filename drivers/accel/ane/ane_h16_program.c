@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 
 #include "ane_h16_program.h"
+#include "ane_h16_tasks.h"
 
 /*
  * The one LOAD slot table. Slot 1 carries the HWX kernel section, or the
@@ -302,10 +303,12 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 	    hwx->surface_count > ANE_H16_SURFACES || (hwx->scratch.size && !scratch))
 		return -EINVAL;
 	entries = hwx->surface_count + !!hwx->scratch.size;
+	/* The firmware reads the whole section: every byte has its one value. */
 	if (generic_size != ANE_H16_GENERIC_HEADER + entries * ANE_H16_GENERIC_ENTRY ||
 	    get_unaligned_le32(g) != ANE_H16_GENERIC_MAGIC ||
 	    !get_unaligned_le32(g + 4) ||
 	    get_unaligned_le32(g + 4) > ANE_H16_GENERIC_VERSION ||
+	    memchr_inv(g + 8, 0, ANE_H16_GENERIC_COUNT - 8) ||
 	    get_unaligned_le32(g + ANE_H16_GENERIC_COUNT) != entries)
 		return -ENOEXEC;
 	for (i = 0; i < entries; i++) {
@@ -320,7 +323,11 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 		if (get_unaligned_le32(e) != 1 || id == 2 || id == 3 ||
 		    id > ANE_H16_GENERIC_ID_MAX ||
 		    get_unaligned_le32(e + 8) != direction - 1 ||
-		    get_unaligned_le32(e + 0x10) != direction)
+		    get_unaligned_le32(e + 0xc) ||
+		    get_unaligned_le32(e + 0x10) != direction ||
+		    memchr_inv(e + 0x14, 0, 0xc) ||
+		    get_unaligned_le32(e + 0x28) != ANE_H16_GENERIC_ENTRY_TAIL ||
+		    get_unaligned_le32(e + 0x2c))
 			return -ENOEXEC;
 		/* The scratch entry may round __bss up to its 16 KiB mapping. */
 		if (is_scratch ? bytes < hwx->scratch.size ||
@@ -355,14 +362,42 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 }
 EXPORT_SYMBOL_GPL(ane_h16_process_bindings);
 
+/* The kernel slot runs to the end of the section's last 16 KiB page of its region. */
+static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
+{
+	unsigned int i;
+
+	for (i = 0; i < hwx->region_count; i++) {
+		const struct ane_h16_hwx_region *r = &hwx->regions[i];
+		u64 offset = hwx->kernel.vm - r->vm;
+
+		if (r->kind == ANE_H16_REGION_KERNEL && hwx->kernel.vm >= r->vm &&
+		    offset < r->size && hwx->kernel.size <= r->size - offset)
+			return ALIGN(offset + hwx->kernel.size, SZ_16K) - offset;
+	}
+	return hwx->kernel.size;
+}
+
 /*
  * The operation section binds BAR slots to resources: per record, a count at
  * +8 and (slot, tag) pairs from +0xc. A tag is a generic-section ID, or the
  * kernel resource index for a __KERN_0 program. BAR slot s takes its base
- * from the program descriptor qword at +0x10 * (s + 1), so every pair must
- * name the resource whose HWX address is that base. Kernel programs must bind
- * the kernel: the legacy tag 2 instead makes the H17 firmware assert and stop
- * answering (H17 harness facts, kernel-table programs).
+ * from the program descriptor qword at +0x10 * (s + 1)
+ * (ane_h16_hwx_slot_base()), so every pair must name the resource whose HWX
+ * address is that base. Kernel programs must bind the kernel: the legacy
+ * tag 2 instead makes the H17 firmware assert and stop answering (H17
+ * harness facts, kernel-table programs). In a slot-table (H14) program
+ * without __KERN_0 the kernel resource is __TEXT/__const, which LOAD slot 1
+ * carries, and its records name it by slot 1.
+ *
+ * Each DMA base offset in the task stream is taken relative to the DVA of
+ * the buffer bound to its slot, so every base must name a bound slot and
+ * stay inside that buffer with the extent of its transfer: a surface's
+ * declared size, the scratch's __bss size, or the kernel section to the end
+ * of its last 16 KiB page, which is what the kernel slot maps (for H14,
+ * the __TEXT/__const size). H15, H16 and H17 tasks write the H16 register
+ * image (ane_hx_task_stream_dma_validate()); H14 tasks write their own
+ * (ane_h14_task_stream_dma_validate()).
  */
 int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			       const struct ane_h16_hwx *hwx, const void *operation,
@@ -374,6 +409,7 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 	const u8 *o = operation, *c;
 	unsigned int r, records, i, j;
 	bool kernel_bound = false;
+	u64 *bound;
 	int ret;
 
 	if (!hwx || !o || !bindings || count != hwx->surface_count ||
@@ -390,42 +426,115 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 		return -ENOEXEC;
 	records = get_unaligned_le32(o);
 	if (!records || records > ANE_H16_OPERATION_RECORDS_MAX ||
-	    operation_size != 4 + (size_t)records * ANE_H16_OPERATION_RECORD)
+	    operation_size != 4 + (size_t)records * ANE_H16_OPERATION_RECORD ||
+	    hwx->text.offset > snapshot->size || hwx->text.size > snapshot->size - hwx->text.offset)
 		return -ENOEXEC;
+	bound = kcalloc(ANE_HX_DMA_SLOTS, sizeof(*bound), GFP_KERNEL);
+	if (!bound)
+		return -ENOMEM;
+	ret = -ENOEXEC;
 	for (r = 0; r < records; r++) {
 		const u8 *rec = o + 4 + r * ANE_H16_OPERATION_RECORD;
 		u32 refs = get_unaligned_le32(rec + 8);
 		u64 seen = 0;
 
 		if (get_unaligned_le32(rec) || get_unaligned_le32(rec + 4) ||
-		    refs > ANE_H16_OPERATION_REFS_MAX)
-			return -ENOEXEC;
+		    refs > ANE_H16_OPERATION_REFS_MAX ||
+		    memchr_inv(rec + 0xc + refs * 8, 0, ANE_H16_OPERATION_RECORD - 0xc - refs * 8))
+			goto out;
 		for (i = 0; i < refs; i++) {
 			u32 slot = get_unaligned_le32(rec + 0xc + i * 8);
 			u32 tag = get_unaligned_le32(rec + 0x10 + i * 8);
-			u64 base, want = 0;
+			u64 base, want = 0, size = 0;
 
-			if (slot >= 64 || (seen & BIT_ULL(slot)))
-				return -ENOEXEC;
+			if (slot >= ANE_HX_DMA_SLOTS || (seen & BIT_ULL(slot)))
+				goto out;
 			seen |= BIT_ULL(slot);
-			base = get_unaligned_le64(c + 0x10 * (slot + 1));
+			base = ane_h16_hwx_slot_base(hwx, c, slot);
 			if (tag == ANE_H16_RESOURCE_KERNEL && hwx->kernel.size) {
 				want = hwx->kernel.vm;
+				size = h16_kernel_reach(hwx);
 				kernel_bound = true;
+			} else if (tag == ANE_H16_RESOURCE_KERNEL && hwx->slot_table) {
+				want = hwx->constants.vm;
+				size = hwx->constants.size;
 			} else if (scratch && hwx->scratch.size && tag == scratch->index) {
 				want = scratch->hwx_vm;
+				size = hwx->scratch.size;
 			} else {
 				for (j = 0; j < count; j++)
-					if (tag == bindings[j].index)
+					if (tag == bindings[j].index) {
 						want = bindings[j].hwx_vm;
+						size = bindings[j].bytes;
+					}
 			}
 			if (!want || base != want)
-				return -ENOEXEC;
+				goto out;
+			bound[slot] = size;
 		}
 	}
-	return hwx->kernel.size && !kernel_bound ? -ENOEXEC : 0;
+	if (hwx->kernel.size && !kernel_bound)
+		goto out;
+	if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
+		ret = ane_h14_task_stream_dma_validate((const u8 *)snapshot->bytes +
+						       hwx->text.offset, hwx->text.size,
+						       hwx->task_header_words, bound);
+	else
+		ret = ane_hx_task_stream_dma_validate((const u8 *)snapshot->bytes +
+						      hwx->text.offset, hwx->text.size,
+						      hwx->task_header_words, bound);
+out:
+	kfree(bound);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ane_h16_operation_validate);
+
+/*
+ * The procedure and text-properties sections have one form each, which the
+ * kernel derives from the validated program: one procedure, and one text
+ * segment of the whole task stream with its task count. The firmware takes
+ * the stream's framing (segment offset, size, task count) from the text
+ * properties, so any other form would describe a stream other than the one
+ * the task validator checked.
+ */
+void ane_h16_fixed_sections(const struct ane_h16_hwx *hwx,
+			    u8 procedure[ANE_H16_PROCEDURE_SIZE],
+			    u8 properties[ANE_H16_PROPERTIES_SIZE])
+{
+	static const u32 call[] = { 1, 3, 0, 0, 1, 0, U32_MAX, 4 };
+	unsigned int i;
+
+	memset(procedure, 0, ANE_H16_PROCEDURE_SIZE);
+	put_unaligned_le32(1, procedure);
+	put_unaligned_le64(0x18, procedure + 8);
+	put_unaligned_le64(sizeof(call), procedure + 0x10);
+	for (i = 0; i < ARRAY_SIZE(call); i++)
+		put_unaligned_le32(call[i], procedure + 0x18 + i * 4);
+	memset(properties, 0, ANE_H16_PROPERTIES_SIZE);
+	put_unaligned_le32(1, properties);
+	put_unaligned_le32(hwx->tasks, properties + 0xc);
+	put_unaligned_le64(hwx->text.size, properties + 0x20);
+}
+EXPORT_SYMBOL_GPL(ane_h16_fixed_sections);
+
+int ane_h16_fixed_sections_validate(const struct ane_h16_hwx *hwx,
+				    const void *const aux[ANE_H16_AUX_COUNT],
+				    const size_t aux_size[ANE_H16_AUX_COUNT])
+{
+	u8 procedure[ANE_H16_PROCEDURE_SIZE], properties[ANE_H16_PROPERTIES_SIZE];
+
+	if (!hwx || !aux || !aux_size || !aux[ANE_H16_AUX_PROCEDURE] ||
+	    !aux[ANE_H16_AUX_TEXT_PROPERTIES])
+		return -EINVAL;
+	ane_h16_fixed_sections(hwx, procedure, properties);
+	if (aux_size[ANE_H16_AUX_PROCEDURE] != sizeof(procedure) ||
+	    aux_size[ANE_H16_AUX_TEXT_PROPERTIES] != sizeof(properties) ||
+	    memcmp(aux[ANE_H16_AUX_PROCEDURE], procedure, sizeof(procedure)) ||
+	    memcmp(aux[ANE_H16_AUX_TEXT_PROPERTIES], properties, sizeof(properties)))
+		return -ENOEXEC;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
 
 /*
  * The mcache custom-BAR records come from the program descriptor relocation
@@ -434,6 +543,9 @@ EXPORT_SYMBOL_GPL(ane_h16_operation_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
+ * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
+ * carries a tuple of its own whose meaning to the firmware is not known, so
+ * the firmware keeps its default DSID.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
@@ -448,12 +560,35 @@ int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 	ret = ane_h16_hwx_snapshot_check(snapshot);
 	if (ret)
 		return ret;
-	if (!hwx->program_offset || snapshot->size < 0x8a0 ||
-	    hwx->program_offset > snapshot->size - 0x8a0)
+	if (!hwx->program_offset || snapshot->size < 0x890 ||
+	    hwx->program_offset > snapshot->size - 0x890)
 		return -ENOEXEC;
 	c = (const u8 *)snapshot->bytes + hwx->program_offset;
 	*count = 0;
 	length = get_unaligned_le32(c + 4);
+	if (length == 0x890)
+		return 0;
+	if (length == 0x8b0) {
+		if (snapshot->size < 0x8b0 || hwx->program_offset > snapshot->size - 0x8b0)
+			return -ENOEXEC;
+		bar = get_unaligned_le16(c + 0x890);
+		offset = c[0x893];
+		width = c[0x894];
+		if (!width || width > 16 || offset > 64 - width || dsid >= BIT(width))
+			return -ENOEXEC;
+		bars[0] = (struct ane_h16_custom_bar) {
+			.configuration = 1,
+			.value_type = 1,
+			.bar = bar,
+			.bit_offset = offset,
+			.bit_width = width,
+			.value = dsid,
+		};
+		*count = 1;
+		return 0;
+	}
+	if (snapshot->size < 0x8a0 || hwx->program_offset > snapshot->size - 0x8a0)
+		return -ENOEXEC;
 	bar = get_unaligned_le32(c + 0x868);
 	offset = get_unaligned_le32(c + 0x878);
 	width = get_unaligned_le32(c + 0x87c);
@@ -512,6 +647,19 @@ static void h16_drain(struct ane_h16_session *s)
 	wake_up_all(&s->wake);
 }
 
+/* Sleep/park waits for both active EXECUTEs and unlocked LOAD mappings. */
+static void h16_drain_sleep(struct ane_h16_session *s)
+{
+	if (!s->active && !s->mapping)
+		return;
+	s->draining++;
+	mutex_unlock(s->lock);
+	wait_event(s->wake, !READ_ONCE(s->active) && !READ_ONCE(s->mapping));
+	mutex_lock(s->lock);
+	s->draining--;
+	wake_up_all(&s->wake);
+}
+
 static int h16_session_init(struct ane_h16_session *s, struct ane_fw_transport *transport,
 			    const struct ane_h16_session_ops *ops, void *ctx,
 			    u64 timeout_ns, bool parked)
@@ -527,11 +675,14 @@ static int h16_session_init(struct ane_h16_session *s, struct ane_fw_transport *
 	s->dsid = ANE_H16_MCACHE_DSID;
 	s->settle_ns = ANE_H16_SETTLE_QUIET_NS;
 	s->depth = clamp(execute_depth, 1U, 4U);
+	mutex_init(&s->load_lock);
 	init_waitqueue_head(&s->wake);
 	INIT_LIST_HEAD(&s->deferred);
 	INIT_LIST_HEAD(&s->programs);
 	INIT_LIST_HEAD(&s->held);
 	spin_lock_init(&s->stats_lock);
+	ane_stats_counters_init(&s->sysfs_ctrs, &s->sysfs_ring, 0);
+	s->sysfs_ring.slots = &s->sysfs_slot;
 	INIT_DELAYED_WORK(&s->gate_work, h16_gate_work);
 	spin_lock_init(&s->export_lock);
 	INIT_LIST_HEAD(&s->exports_done);
@@ -563,7 +714,7 @@ static int h16_fail(struct ane_h16_session *s, int error)
 	if (!s->error)
 		s->error = error;
 	if (!s->quarantined) {
-		s->quarantined = true;
+		WRITE_ONCE(s->quarantined, true);
 		ane_h16_pending_fail_all(&s->pending, s->error);
 		wake_up_all(&s->wake);
 		s->ops->log(s->ctx, "program quarantine", (u64)-s->error, 0);
@@ -578,16 +729,20 @@ static u64 h16_now(struct ane_h16_session *s)
 	return s->transport->ops->now_ns(s->transport->ctx);
 }
 
-/* Publish one command and wait for its transport reply, kept in the pool. */
-static int h16_send(struct ane_h16_session *s, unsigned int ch, const void *command,
-		    size_t length, const u8 **reply)
+/*
+ * Publish one command at arena offset at (ANE_FW_ARENA: the arena's end) and
+ * wait for its transport reply, kept in the pool.
+ */
+static int h16_send_at(struct ane_h16_session *s, unsigned int ch, const void *command,
+		       size_t length, size_t at, const u8 **reply)
 {
 	struct ane_fw_transport *t = s->transport;
 	int ret;
 
 	if (ane_fw_command_denied(get_unaligned_le16((const u8 *)command + 4)))
 		return -EPERM;
-	ret = ane_fw_transport_publish(t, ch, command, length, h16_now(s) + s->timeout_ns);
+	ret = ane_fw_transport_publish_at(t, ch, command, length,
+					  h16_now(s) + s->timeout_ns, at);
 	if (ret)
 		return ret;
 	ret = ane_fw_transport_wait(t, ch);
@@ -595,11 +750,21 @@ static int h16_send(struct ane_h16_session *s, unsigned int ch, const void *comm
 	return ret;
 }
 
+static int h16_send(struct ane_h16_session *s, unsigned int ch, const void *command,
+		    size_t length, const u8 **reply)
+{
+	return h16_send_at(s, ch, command, length, ANE_FW_ARENA, reply);
+}
+
 /*
- * The transport copies commands into a pool arena. LOAD and CREATE stay in
- * it; each EXECUTE sequence gives its space back once the firmware reported
- * the request complete. Refuse a sequence up front when it cannot fit, so
- * running out of arena is a clean -ENOSPC and never a half-sent sequence.
+ * The transport copies commands into a pool arena. A program's LOAD and
+ * CREATE stay in its own record (h16_record_get()) until the firmware
+ * acknowledged its UNLOAD. Everything else goes to the end of the arena and
+ * is given back as soon as the firmware is done with it: each EXECUTE
+ * sequence once the firmware reported the request complete, a gate or a
+ * TERMINATE and UNLOAD outside a request once acknowledged. Refuse a
+ * sequence up front when it cannot fit, so running out of arena is a clean
+ * -ENOSPC and never a half-sent sequence.
  */
 static int h16_pool_room(struct ane_h16_session *s, const size_t *lengths,
 			 unsigned int count)
@@ -617,6 +782,118 @@ static int h16_pool_room(struct ane_h16_session *s, const size_t *lengths,
 	return 0;
 }
 
+/*
+ * Every CREATE makes the firmware ask for a 2 MiB EXPP process pool by
+ * SHAREDMALLOC and wait for it before it answers; a pool it could not get
+ * leaves the CREATE stalled and the engine quarantined, and with it every
+ * other program of the session. Take the pool before LOAD instead
+ * (ane_fw_transport_shared_reserve()), so that without memory or quota the
+ * LOAD fails cleanly, before any traffic. A FREE of a torn-down program's
+ * pool may still be posted (it can come after the post-UNLOAD settle):
+ * serve it and try once more before giving up.
+ */
+static int h16_process_pool(struct ane_h16_session *s)
+{
+	int ret = ane_fw_transport_shared_reserve(s->transport, SZ_2M, ANE_FW_SHARED_EXPP);
+
+	if (ret == -ENOSPC) {
+		ret = ane_fw_transport_settle(s->transport, s->settle_ns,
+					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+		if (ret < 0)
+			return h16_fail(s, ret);
+		ret = ane_fw_transport_shared_reserve(s->transport, SZ_2M,
+						      ANE_FW_SHARED_EXPP);
+	}
+	if (ret && s->transport->error)
+		return h16_fail(s, ret);
+	if (ret)
+		s->ops->log(s->ctx, "LOAD: no process pool", (u64)-ret,
+			    s->transport->shared_bytes);
+	return ret;
+}
+
+/*
+ * Outside a request batch, the commands published since mark were all
+ * acknowledged and the firmware keeps no pointer into them: give their
+ * arena back. A batch gives back its own commands, and those published
+ * while it ran, when it ends; a quarantined session keeps everything.
+ */
+static void h16_pool_release(struct ane_h16_session *s, size_t mark)
+{
+	int ret;
+
+	if (s->running || s->quarantined)
+		return;
+	ret = ane_fw_transport_release(s->transport, mark);
+	if (ret)
+		s->ops->log(s->ctx, "command arena kept", (u64)-ret, mark);
+}
+
+/*
+ * Each program's LOAD and CREATE get a record of their own, freed at its
+ * UNLOAD, so a program that stays loaded never keeps another program's
+ * commands in the arena, and EXECUTE batches never wait for program
+ * lifetimes. The records are taken at the first LOAD of a firmware boot,
+ * before any EXECUTE batch.
+ */
+static int h16_records_ready(struct ane_h16_session *s)
+{
+	if (s->transport->placed_size)
+		return 0;
+	/* A new placed range: no record of it is in use. */
+	bitmap_zero(s->records, ANE_H16_RECORDS);
+	return ane_fw_transport_reserve(s->transport, ANE_H16_RECORDS * ANE_H16_RECORD_SIZE);
+}
+
+/* Room for one more program: a free record, and its teardown at the arena's end. */
+static int h16_load_room(struct ane_h16_session *s)
+{
+	static const size_t teardown[] = {
+		ANE_H16_GATE_SIZE, ANE_H16_TERMINATE_SIZE, ANE_H16_UNLOAD_SIZE,
+	};
+	int ret = h16_records_ready(s);
+
+	if (ret)
+		return ret;
+	if (bitmap_full(s->records, ANE_H16_RECORDS))
+		return -ENOSPC;
+	return h16_pool_room(s, teardown, ARRAY_SIZE(teardown));
+}
+
+static int h16_record_get(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+	int ret = h16_records_ready(s);
+
+	if (ret)
+		return ret;
+	i = find_first_zero_bit(s->records, ANE_H16_RECORDS);
+	if (i >= ANE_H16_RECORDS)
+		return -ENOSPC;
+	__set_bit(i, s->records);
+	p->record = i;
+	return 0;
+}
+
+/*
+ * The firmware acknowledged the program's UNLOAD, after which it keeps no
+ * pointer into its LOAD and CREATE: the record serves the next program.
+ */
+static void h16_record_put(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	if (p->record >= 0 && p->epoch == s->epoch)
+		__clear_bit(p->record, s->records);
+	p->record = -1;
+}
+
+/* Arena offset of the program's LOAD, or with create of its CREATE. */
+static size_t h16_record_at(const struct ane_h16_session *s, const struct ane_h16_program *p,
+			    bool create)
+{
+	return s->transport->placed + p->record * ANE_H16_RECORD_SIZE +
+	       (create ? ALIGN(ANE_H16_LOAD_SIZE, ANE_FW_SLOT_SIZE) : 0);
+}
+
 static void h16_sync(struct ane_h16_session *s, const struct ane_fw_surface *surface,
 		     bool for_device)
 {
@@ -629,16 +906,80 @@ static void h16_sync(struct ane_h16_session *s, const struct ane_fw_surface *sur
  * the doorbell (for_device), and the outputs are read fresh after the
  * completion report (!for_device). Caller holds the node lock.
  */
+/*
+ * H14: an input's EXECUTE record covers its declared size, which can extend
+ * past the span userspace copies in (MobileNetV1's input: 0x49800 of a
+ * declared 0x4c000), and an in-place input can be written through its final
+ * page. Zero that tail of every input on each request's pre-device sync,
+ * under the session lock, so the engine never reads stale bytes there. The
+ * declared size was checked against the owned mapping at LOAD.
+ */
+static void h16_pad_inputs(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+
+	if (!s || !p || s->transport->soc->chip_family != 14)
+		return;
+	for (i = 0; i < p->resource_count; i++) {
+		const struct ane_h16_execute_buffer *b = &p->resources[i].buffer;
+		u64 declared = p->declared[i];
+
+		if (p->resources[i].permissions != 1 || !p->surfaces[i] ||
+		    declared <= b->size || b->offset > p->surfaces[i]->size ||
+		    declared > p->surfaces[i]->size - b->offset)
+			continue;
+		memset((u8 *)p->surfaces[i]->cpu + b->offset + b->size, 0, declared - b->size);
+	}
+}
+
+/*
+ * Every EXECUTE entry point (copy, in place, fenced) calls this before and
+ * after the engine, under the session lock. Before it, an H14 input's tail
+ * past the copied span is zeroed first (h16_pad_inputs()).
+ */
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device)
 {
 	unsigned int i;
 
+	if (for_device)
+		h16_pad_inputs(s, p);
 	for (i = 0; i < p->resource_count; i++)
 		if (for_device || p->resources[i].permissions == 2)
 			h16_sync(s, p->surfaces[i], for_device);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_sync);
+
+/*
+ * Spare memory can go back to the backend: it has ops->unmap and the engine
+ * is up, so the DART invalidation that comes with the unmap reaches it.
+ */
+static bool h16_can_unmap(const struct ane_h16_session *s)
+{
+	return s->ops->unmap && !s->asleep && !s->parked;
+}
+
+static struct ane_fw_surface h16_spare_remove(struct ane_h16_session *s, unsigned int i)
+{
+	struct ane_fw_surface surface = s->spares[i].surface;
+
+	s->spare_bytes -= surface.size;
+	s->spare_count--;
+	memmove(&s->spares[i], &s->spares[i + 1], (s->spare_count - i) * sizeof(s->spares[0]));
+	return surface;
+}
+
+/* Free the oldest spares until at most @count entries and @bytes remain. */
+static void h16_spares_trim(struct ane_h16_session *s, unsigned int count, size_t bytes)
+{
+	if (!h16_can_unmap(s))
+		return;
+	while (s->spare_count && (s->spare_count > count || s->spare_bytes > bytes)) {
+		struct ane_fw_surface surface = h16_spare_remove(s, 0);
+
+		s->ops->unmap(s->ctx, &surface);
+	}
+}
 
 static bool h16_take_spare(struct ane_h16_session *s, size_t size, bool write,
 			   struct ane_fw_surface *out)
@@ -648,8 +989,7 @@ static bool h16_take_spare(struct ane_h16_session *s, size_t size, bool write,
 	for (i = 0; i < s->spare_count; i++) {
 		if (s->spares[i].surface.size != size || s->spares[i].write != write)
 			continue;
-		*out = s->spares[i].surface;
-		s->spares[i] = s->spares[--s->spare_count];
+		*out = h16_spare_remove(s, i);
 		/* Zeroed like new memory; LOAD writes it back after filling it. */
 		memset(out->cpu, 0, size);
 		return true;
@@ -660,12 +1000,20 @@ static bool h16_take_spare(struct ane_h16_session *s, size_t size, bool write,
 static void h16_give_spare(struct ane_h16_session *s, struct ane_fw_surface *surface,
 			   bool write)
 {
-	/* A full table keeps the surface mapped and unused until reset. */
-	if (surface->cpu && s->spare_count < ANE_H16_SPARES)
+	if (!surface->cpu) {
+		memset(surface, 0, sizeof(*surface));
+		return;
+	}
+	if (s->spare_count < ANE_H16_SPARES) {
 		s->spares[s->spare_count++] = (struct ane_h16_spare) {
 			.surface = *surface,
 			.write = write,
 		};
+		s->spare_bytes += surface->size;
+	} else if (h16_can_unmap(s)) {
+		s->ops->unmap(s->ctx, surface);
+	}
+	/* Otherwise a full table keeps the surface mapped and unused until reset. */
 	memset(surface, 0, sizeof(*surface));
 }
 
@@ -684,6 +1032,7 @@ static void h16_export_work(struct work_struct *work)
 		h16_give_spare(s, &e->surface, e->write);
 		kfree(e);
 	}
+	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	mutex_unlock(s->lock);
 }
 
@@ -697,10 +1046,13 @@ EXPORT_SYMBOL_GPL(ane_h16_session_flush_exports);
 /*
  * A process maps surface @index of @p. The first mapping of a surface
  * creates its export, held by the program; each call returns one more
- * reference for the caller's mapping. Caller holds the node lock.
+ * reference for the caller's mapping. If @prealloc is non-NULL and points to
+ * a caller-allocated struct ane_h16_export, it is consumed instead of
+ * allocating under the node lock. Caller holds the node lock.
  */
-int ane_h16_session_export(struct ane_h16_session *s, struct ane_h16_program *p,
-			   unsigned int index, struct ane_h16_export **out)
+int ane_h16_session_export_with(struct ane_h16_session *s, struct ane_h16_program *p,
+				unsigned int index, struct ane_h16_export **prealloc,
+				struct ane_h16_export **out)
 {
 	struct ane_h16_export *e;
 	unsigned int j;
@@ -713,9 +1065,14 @@ int ane_h16_session_export(struct ane_h16_session *s, struct ane_h16_program *p,
 		return -EINVAL;
 	e = p->exports[j];
 	if (!e) {
-		e = kzalloc_obj(*e);
-		if (!e)
-			return -ENOMEM;
+		if (prealloc && *prealloc) {
+			e = *prealloc;
+			*prealloc = NULL;
+		} else {
+			e = kzalloc_obj(*e);
+			if (!e)
+				return -ENOMEM;
+		}
 		refcount_set(&e->ref, 1);
 		e->session = s;
 		e->surface = p->regions[j];
@@ -727,6 +1084,13 @@ int ane_h16_session_export(struct ane_h16_session *s, struct ane_h16_program *p,
 	*out = e;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(ane_h16_session_export_with);
+
+int ane_h16_session_export(struct ane_h16_session *s, struct ane_h16_program *p,
+			   unsigned int index, struct ane_h16_export **out)
+{
+	return ane_h16_session_export_with(s, p, index, NULL, out);
+}
 EXPORT_SYMBOL_GPL(ane_h16_session_export);
 
 void ane_h16_export_get(struct ane_h16_export *e)
@@ -737,8 +1101,14 @@ EXPORT_SYMBOL_GPL(ane_h16_export_get);
 
 /*
  * Drop a reference. The last one returns a released surface to the spares
- * from a work item: a mapping's last put runs under the process mmap lock,
- * which an EXECUTE may wait for while holding the node lock.
+ * from a work item, because the spares need the node lock and the last put
+ * can come from two places that cannot take it: h16_give_back(), which
+ * already holds it, and a mapping's close in munmap() or process exit, which
+ * would then wait under the process mmap lock for a running request to end.
+ * Taking the node lock under the mmap lock is the order ane_h16_mmap() uses;
+ * the order that must not happen is the reverse, so nothing that faults user
+ * memory or takes the mmap lock runs under the node lock (EXECUTE pins or
+ * bounces its buffers before taking it).
  */
 void ane_h16_export_put(struct ane_h16_export *e)
 {
@@ -775,17 +1145,94 @@ static void h16_give_back(struct ane_h16_session *s, struct ane_h16_program *p)
 		h16_give_spare(s, &p->aux[i], false);
 	memset(p->surfaces, 0, sizeof(p->surfaces));
 	p->released = true;
+	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 }
 
 static int h16_map(struct ane_h16_session *s, size_t size, bool write,
-		   struct ane_fw_surface *out)
+		   bool unlock_session, struct ane_fw_surface *out)
 {
-	int ret = h16_take_spare(s, size, write, out) ? 0 : s->ops->map(s->ctx, size, write, out);
+	int ret = 0;
 
+	if (!h16_take_spare(s, size, write, out)) {
+		if (unlock_session)
+			mutex_unlock(s->lock);
+		ret = s->ops->map(s->ctx, size, write, out);
+		if (unlock_session)
+			mutex_lock(s->lock);
+		/* No DVA range or memory left: free every spare and try once more. */
+		if ((ret == -ENOSPC || ret == -ENOMEM) && s->spare_count && h16_can_unmap(s)) {
+			h16_spares_trim(s, 0, 0);
+			if (unlock_session)
+				mutex_unlock(s->lock);
+			ret = s->ops->map(s->ctx, size, write, out);
+			if (unlock_session)
+				mutex_lock(s->lock);
+		}
+	}
 	if (ret)
 		return ret;
 	if (!ane_fw_surface_valid(out) || out->size != size || !IS_ALIGNED(out->dva, SZ_16K))
 		return -EPROTO;
+	return 0;
+}
+
+/*
+ * Reserve the process pool without holding s->lock during backend allocation,
+ * so dma_fence signaling paths taking s->lock never depend on direct reclaim.
+ * Caller holds s->lock, s->load_lock, and s->mapping > 0 when @unlock_session
+ * is true.
+ */
+static int h16_process_pool_unlocked(struct ane_h16_session *s, bool unlock_session)
+{
+	struct ane_fw_transport *t = s->transport;
+	struct ane_fw_surface surf = {};
+	unsigned int i;
+	int ret;
+
+	if (!unlock_session)
+		return h16_process_pool(s);
+	if (t->error)
+		return h16_fail(s, t->error);
+	if (ane_fw_shared_reusable(t, SZ_2M, ANE_FW_SHARED_EXPP) < t->shared_count)
+		return 0;
+	if (t->shared_count + t->shared_reserved_count >= ANE_FW_SHARED_MAX ||
+	    SZ_2M > ANE_FW_SHARED_TOTAL - t->shared_bytes - t->shared_reserved_bytes) {
+		ret = ane_fw_transport_settle(t, s->settle_ns,
+					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+		if (ret < 0)
+			return h16_fail(s, ret);
+		if (ane_fw_shared_reusable(t, SZ_2M, ANE_FW_SHARED_EXPP) < t->shared_count)
+			return 0;
+		if (t->shared_count + t->shared_reserved_count >= ANE_FW_SHARED_MAX ||
+		    SZ_2M > ANE_FW_SHARED_TOTAL - t->shared_bytes - t->shared_reserved_bytes) {
+			s->ops->log(s->ctx, "LOAD: no process pool", (u64)ENOSPC,
+				    t->shared_count);
+			return -ENOSPC;
+		}
+	}
+	t->shared_reserved_count++;
+	t->shared_reserved_bytes += SZ_2M;
+	mutex_unlock(s->lock);
+	ret = t->ops->alloc(t->ctx, SZ_2M, ANE_FW_SHARED_EXPP, &surf);
+	mutex_lock(s->lock);
+	t->shared_reserved_count--;
+	t->shared_reserved_bytes -= SZ_2M;
+	if (ret) {
+		s->ops->log(s->ctx, "LOAD: no process pool", (u64)-ret, t->shared_count);
+		return ret;
+	}
+	ret = ane_fw_shared_register(t, SZ_2M, ANE_FW_SHARED_EXPP, &surf, true, &i);
+	if (ret == -EPROTO) {
+		ane_fw_transport_fail(t, ret);
+		return h16_fail(s, ret);
+	}
+	if (ret) {
+		s->ops->log(s->ctx, "LOAD: no process pool", (u64)-ret, t->shared_count);
+		return ret;
+	}
+	ane_fw_shared_note(t, "reserve", i);
+	if (t->error)
+		return h16_fail(s, t->error);
 	return 0;
 }
 
@@ -803,9 +1250,11 @@ static int h16_program_bind(const struct ane_h16_program *p,
 {
 	int ret;
 
-	ret = ane_h16_process_bindings(&p->hwx, aux[ANE_H16_AUX_GENERIC],
-				       aux_size[ANE_H16_AUX_GENERIC], b->bindings,
-				       &b->count, &b->scratch);
+	ret = ane_h16_fixed_sections_validate(&p->hwx, aux, aux_size);
+	if (!ret)
+		ret = ane_h16_process_bindings(&p->hwx, aux[ANE_H16_AUX_GENERIC],
+					       aux_size[ANE_H16_AUX_GENERIC], b->bindings,
+					       &b->count, &b->scratch);
 	if (!ret)
 		ret = ane_h16_operation_validate(&p->snapshot, &p->hwx,
 						 aux[ANE_H16_AUX_OPERATION],
@@ -818,7 +1267,8 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 			   const void *const aux[ANE_H16_AUX_COUNT],
 			   const size_t aux_size[ANE_H16_AUX_COUNT],
 			   struct h16_program_binds *b,
-			   struct ane_h16_load_layout *layout)
+			   struct ane_h16_load_layout *layout,
+			   bool unlock_session)
 {
 	struct ane_h16_process_binding *bindings = b->bindings, scratch = b->scratch;
 	const struct ane_h16_hwx *hwx = &p->hwx;
@@ -832,7 +1282,8 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		    r->file_offset > p->snapshot.size ||
 		    r->file_size > p->snapshot.size - r->file_offset)
 			return -ENOEXEC;
-		ret = h16_map(s, p->plan.allocation[i], r->permissions & 2, &p->regions[i]);
+		ret = h16_map(s, p->plan.allocation[i], r->permissions & 2,
+			      unlock_session, &p->regions[i]);
 		if (ret)
 			return ret;
 		memcpy(p->regions[i].cpu, (const u8 *)p->snapshot.bytes + r->file_offset,
@@ -847,7 +1298,8 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 	}
 	layout->region_count = p->plan.count;
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++) {
-		ret = h16_map(s, ALIGN(aux_size[i], SZ_16K), false, &p->aux[i]);
+		ret = h16_map(s, ALIGN(aux_size[i], SZ_16K), false,
+			      unlock_session, &p->aux[i]);
 		if (ret)
 			return ret;
 		memcpy(p->aux[i].cpu, aux[i], aux_size[i]);
@@ -904,9 +1356,48 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 	return ane_h16_custom_bars(&p->snapshot, hwx, s->dsid, p->bars, &p->bar_count);
 }
 
-static const size_t h16_load_sequence[] = {
-	ANE_H16_LOAD_SIZE, ANE_H16_CREATE_SIZE, ANE_H16_TERMINATE_SIZE, ANE_H16_UNLOAD_SIZE,
-};
+/*
+ * LOAD or CREATE failed with the firmware holding the program, maybe: the
+ * session is quarantined and the program is kept, memory and all, with
+ * those closed while quarantined, until a verified power cycle gives them
+ * back (ane_h16_session_recovered()).
+ */
+static int h16_failed_load(struct ane_h16_session *s, struct ane_h16_program *p, int error)
+{
+	p->closed = true;
+	list_add_tail(&p->node, &s->held);
+	return h16_fail(s, error);
+}
+
+static unsigned int h16_dump_fwlog(struct ane_h16_session *s);
+
+/*
+ * A LOAD or CREATE the firmware refused or answered with something else:
+ * log what it sent back, so a refusal says why. The header (status in its
+ * top 16 bits), the ID words, then the first reply qword that differs from
+ * the request and its offset; then the firmware's own log.
+ */
+static void h16_log_reply(struct ane_h16_session *s, const char *what, const u8 *request,
+			  const u8 *reply, size_t length, size_t id_offset)
+{
+	size_t off;
+
+	if (!reply) {
+		s->ops->log(s->ctx, what, 0, 0);
+		return;
+	}
+	s->transport->ops->read_barrier(s->transport->ctx);
+	s->ops->log(s->ctx, what, get_unaligned_le64(reply),
+		    get_unaligned_le64(reply + id_offset));
+	for (off = 8; off + 8 <= length; off += 8)
+		if (off != id_offset &&
+		    get_unaligned_le64(reply + off) != get_unaligned_le64(request + off))
+			break;
+	if (off + 8 <= length)
+		s->ops->log(s->ctx, "reply differs from the request at", off,
+			    get_unaligned_le64(reply + off));
+	h16_dump_fwlog(s);
+}
 
 /*
  * On this firmware family a direct EXECUTE reuses the BAR context of the
@@ -915,26 +1406,29 @@ static const size_t h16_load_sequence[] = {
  * queues the first EXECUTE whenever the engine last ran another program, the
  * first one after boot included (see ane_h16_session_execute()). A LOAD is
  * serialized with in-flight EXECUTEs. The transport also requeues on every
- * program or process change, so a session may hold several programs. Every
- * program's firmware-visible memory stays mapped until reset.
+ * program or process change, so a session may hold several programs. A
+ * program's firmware-visible memory goes back to the spares once the
+ * firmware no longer uses it (see h16_give_back()).
  */
-int ane_h16_session_load(struct ane_h16_session *s,
-			 struct ane_h16_hwx_snapshot *snapshot,
-			 const void *const aux[ANE_H16_AUX_COUNT],
-			 const size_t aux_size[ANE_H16_AUX_COUNT],
-			 struct ane_h16_program **program)
+static int h16_session_load(struct ane_h16_session *s,
+			    struct ane_h16_hwx_snapshot *snapshot,
+			    const void *const aux[ANE_H16_AUX_COUNT],
+			    const size_t aux_size[ANE_H16_AUX_COUNT],
+			    struct ane_h16_program **program,
+			    bool unlock_session)
 {
 	struct ane_h16_load_layout layout = {};
 	struct h16_program_binds binds = {};
-	struct ane_h16_program *p;
-	u8 *command;
-	const u8 *reply;
+	struct ane_h16_program *p = NULL;
+	u8 *command = NULL;
+	const u8 *reply = NULL;
 	unsigned int i;
 	int ret;
 
 	if (!s || !snapshot || !aux || !aux_size || !program)
 		return -EINVAL;
-	h16_drain(s);
+	if (!s->lock)
+		unlock_session = false;
 	if (s->asleep)
 		return -EAGAIN;
 	if (s->quarantined)
@@ -943,17 +1437,29 @@ int ane_h16_session_load(struct ane_h16_session *s,
 		if (!aux[i] || aux_size[i] < ANE_H16_AUX_MIN ||
 		    aux_size[i] > ANE_H16_AUX_MAX || !IS_ALIGNED(aux_size[i], 4))
 			return -EINVAL;
+	ret = h16_load_room(s);
+	if (ret)
+		return ret;
+
+	/*
+	 * When @unlock_session is set (caller holds s->lock), drop s->lock
+	 * while validating the snapshot, allocating p/command, and mapping
+	 * program regions so concurrent dma_fence signaling paths taking
+	 * s->lock never depend on reclaim-capable allocations.
+	 */
+	if (unlock_session) {
+		mutex_unlock(s->lock);
+		mutex_lock(&s->load_lock);
+	}
+
 	ret = ane_h16_hwx_snapshot_check(snapshot);
 	if (ret)
-		return ret;
-	ret = h16_pool_room(s, h16_load_sequence, ARRAY_SIZE(h16_load_sequence));
-	if (ret)
-		return ret;
+		goto relock_free;
 	p = kzalloc_obj(*p);
 	command = kzalloc(ANE_H16_CREATE_SIZE, GFP_KERNEL);
 	if (!p || !command) {
 		ret = -ENOMEM;
-		goto free;
+		goto relock_free;
 	}
 	ret = ane_h16_load_plan_create(snapshot, &p->plan);
 	if (!ret)
@@ -962,7 +1468,7 @@ int ane_h16_session_load(struct ane_h16_session *s,
 	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype)
 		ret = -ENOEXEC;
 	if (ret)
-		goto free;
+		goto relock_free;
 	p->snapshot = *snapshot;
 	/*
 	 * Refuse a program whose process descriptors do not validate before the
@@ -971,11 +1477,35 @@ int ane_h16_session_load(struct ane_h16_session *s,
 	 */
 	ret = h16_program_bind(p, aux, aux_size, &binds);
 	if (ret)
+		goto relock_free;
+
+	if (unlock_session)
+		mutex_lock(s->lock);
+	if (s->asleep) {
+		ret = -EAGAIN;
 		goto free;
+	}
+	if (s->quarantined) {
+		ret = -EIO;
+		goto free;
+	}
+	ret = h16_load_room(s);
+	if (ret)
+		goto free;
+
+	/* Pin the engine awake across unlocked EXPP and region allocations. */
+	s->mapping++;
+	ret = h16_process_pool_unlocked(s, unlock_session);
+	if (ret) {
+		s->mapping--;
+		wake_up_all(&s->wake);
+		goto free;
+	}
+	p->record = -1;
 	/*
-	 * From the first mapping on, firmware-visible memory exists that is never
-	 * released before reset, so the program becomes the session's here and
-	 * is never freed.
+	 * From the first mapping on, firmware-visible memory exists, so the
+	 * program becomes the session's here; it is freed only once that memory
+	 * went back (ane_h16_session_put()).
 	 */
 	p->generation = ++s->generation;
 	p->epoch = s->epoch;
@@ -984,35 +1514,56 @@ int ane_h16_session_load(struct ane_h16_session *s,
 	memset(snapshot, 0, sizeof(*snapshot));
 	p->session = s;
 	s->program = p;
-	ret = h16_program_map(s, p, aux, aux_size, &binds, &layout);
+	ret = h16_program_map(s, p, aux, aux_size, &binds, &layout, unlock_session);
+	s->mapping--;
+	wake_up_all(&s->wake);
+
+	if (!ret) {
+		h16_drain(s);
+		if (s->asleep)
+			ret = -EAGAIN;
+		else if (s->quarantined)
+			ret = -EIO;
+		else
+			ret = h16_load_room(s);
+	}
 	if (!ret)
 		ret = ane_h16_load_encode(command, ANE_H16_LOAD_SIZE, p->slots);
+	if (!ret)
+		ret = h16_record_get(s, p);
 	if (ret) {
-		/*
-		 * Firmware never saw this program. It keeps its mappings until
-		 * reset, but it must not hold the session against the next LOAD.
-		 */
+		/* Firmware never saw this program: its memory goes back now. */
 		p->closed = true;
+		h16_give_back(s, p);
+		ane_h16_session_put(s, p);
 		goto out;
 	}
-	ret = h16_send(s, ANE_FW_IO, command, ANE_H16_LOAD_SIZE, &reply);
+	/* A refused LOAD or CREATE keeps the record, like the rest, until reset. */
+	ret = h16_send_at(s, ANE_FW_IO, command, ANE_H16_LOAD_SIZE, h16_record_at(s, p, false),
+			  &reply);
 	if (!ret)
 		ret = ane_h16_load_reply(reply, ANE_H16_LOAD_SIZE, command, &p->key.program);
 	if (ret) {
 		s->ops->log(s->ctx, "LOAD refused", (u64)-ret, 0);
-		ret = h16_fail(s, ret);
+		h16_log_reply(s, "LOAD reply header, ID", command, reply, ANE_H16_LOAD_SIZE,
+			      ANE_H16_LOAD_ID_OFFSET);
+		ret = h16_failed_load(s, p, ret);
 		goto out;
 	}
 	s->ops->log(s->ctx, "LOAD program", p->key.program, p->bar_count);
 	ret = ane_h16_create_encode(command, ANE_H16_CREATE_SIZE, p->key.program);
+	reply = NULL;
 	if (!ret)
-		ret = h16_send(s, ANE_FW_IO, command, ANE_H16_CREATE_SIZE, &reply);
+		ret = h16_send_at(s, ANE_FW_IO, command, ANE_H16_CREATE_SIZE,
+				  h16_record_at(s, p, true), &reply);
 	if (!ret)
 		ret = ane_h16_create_reply(reply, ANE_H16_CREATE_SIZE, p->key.program,
 					   &p->key.process);
 	if (ret) {
 		s->ops->log(s->ctx, "CREATE refused", (u64)-ret, 0);
-		ret = h16_fail(s, ret);
+		h16_log_reply(s, "CREATE reply header, program", command, reply,
+			      ANE_H16_CREATE_SIZE, 8);
+		ret = h16_failed_load(s, p, ret);
 		goto out;
 	}
 	/* Each validated program has exactly one procedure. */
@@ -1022,17 +1573,50 @@ int ane_h16_session_load(struct ane_h16_session *s,
 	s->ops->log(s->ctx, "CREATE process", p->key.program, p->key.process);
 	*program = p;
 out:
+	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	kfree(command);
+	if (unlock_session)
+		mutex_unlock(&s->load_lock);
+	return ret;
+relock_free:
+	kfree(command);
+	kfree(p);
+	if (unlock_session) {
+		mutex_unlock(&s->load_lock);
+		mutex_lock(s->lock);
+	}
 	return ret;
 free:
 	kfree(command);
 	kfree(p);
+	if (unlock_session)
+		mutex_unlock(&s->load_lock);
 	return ret;
+}
+
+int ane_h16_session_load(struct ane_h16_session *s,
+			 struct ane_h16_hwx_snapshot *snapshot,
+			 const void *const aux[ANE_H16_AUX_COUNT],
+			 const size_t aux_size[ANE_H16_AUX_COUNT],
+			 struct ane_h16_program **program)
+{
+	return h16_session_load(s, snapshot, aux, aux_size, program, false);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_load);
 
+int ane_h16_session_load_unlocked(struct ane_h16_session *s,
+				  struct ane_h16_hwx_snapshot *snapshot,
+				  const void *const aux[ANE_H16_AUX_COUNT],
+				  const size_t aux_size[ANE_H16_AUX_COUNT],
+				  struct ane_h16_program **program)
+{
+	return h16_session_load(s, snapshot, aux, aux_size, program, true);
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_load_unlocked);
+
 static int h16_gate(struct ane_h16_session *s, u32 value)
 {
+	size_t mark = ane_fw_transport_mark(s->transport);
 	u8 command[ANE_H16_GATE_SIZE];
 	const u8 *reply;
 	int ret = ane_h16_gate_encode(command, sizeof(command), value);
@@ -1041,6 +1625,8 @@ static int h16_gate(struct ane_h16_session *s, u32 value)
 		ret = h16_send(s, ANE_FW_DATA_CHAIN, command, sizeof(command), &reply);
 	if (!ret)
 		ret = ane_h16_id_reply(reply, sizeof(command), command);
+	if (!ret)
+		h16_pool_release(s, mark);
 	return ret;
 }
 
@@ -1222,12 +1808,9 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 {
 	struct ane_fw_transport *t = s->transport;
 	u64 start = h16_now(s), now;
-	u8 *report;
+	u8 *report = s->report_buf;
 	int ret;
 
-	report = kmalloc(ANE_H16_REPORT_MAX, GFP_KERNEL);
-	if (!report)
-		return -ENOMEM;
 	for (;;) {
 		size_t size;
 		u32 pending;
@@ -1294,7 +1877,6 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 			t->ops->relax(t->ctx, now - start);
 		}
 	}
-	kfree(report);
 	return ret;
 }
 
@@ -1316,6 +1898,28 @@ static int h16_execute_room(struct ane_h16_session *s, struct ane_h16_program *p
  * barrier before the caller reads outputs. Any uncertain outcome quarantines
  * the session and keeps every mapping.
  */
+/*
+ * A request counts in ane_stats from its first firmware traffic (the opening
+ * gate, or the EXECUTE itself when the gate is already open) until it ends
+ * either way. A refusal or local failure before that point reached nothing.
+ */
+static void h16_count_begin(struct ane_h16_session *s, bool *counted, u64 *ticket)
+{
+	if (*counted)
+		return;
+	*ticket = ane_stats_begin(&s->sysfs_ctrs, &s->sysfs_ring, ktime_get_ns(), 1);
+	*counted = true;
+}
+
+/* EXECUTE buffer records carry the generic section's declared size (H14, H17). */
+static bool h16_wire_declared(const struct ane_h16_session *s)
+{
+	u16 family = s->transport->soc->chip_family;
+
+	return family >= 17 || family == 14;
+}
+
+
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
 	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES + 1];
@@ -1330,6 +1934,8 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	unsigned int i;
 	u64 deadline, polls, t0, gate_open, t1 = 0, t2 = 0, t3, end;
 	u64 entry = h16_now(s);
+	bool counted = false;
+	u64 ticket = 0;
 	int ret;
 
 	if (!s || !p || p->session != s)
@@ -1348,34 +1954,39 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	if (ret)
 		return ret;
 	/*
-	 * H17 checks each descriptor against the size the generic section
-	 * declared for its buffer at LOAD and asserts in its program manager
-	 * when it is smaller (relu64: section 0x1000 of a declared 0x4000
-	 * surface), so H17 descriptors carry the declared size. H16 keeps the
-	 * whole HWX section, which is what ran MobileNet on the J616s; the two
-	 * agree there (0x4c000). The declared size lies between the tensor span
-	 * and the mapped allocation. Userspace still sees and copies the span.
+	 * H17 and the 27.2 H14 firmware check each descriptor against the size
+	 * the generic section declared for its buffer at LOAD and assert in
+	 * their program manager when it is smaller (H17 relu64: section 0x1000
+	 * of a declared 0x4000 surface; H14 MobileNetV1: input section 0x49800
+	 * of a declared 0x4c000), so their descriptors carry the declared size.
+	 * H16 keeps the whole HWX section, which is what ran MobileNet on the
+	 * J616s; the two agree there (0x4c000). The declared size lies between
+	 * the tensor span and the mapped allocation (checked again by the
+	 * encoder against the owned mapping). Userspace still sees and copies
+	 * the span; ane_h16_session_sync() zeroes an input's tail.
 	 */
 	for (i = 0; i < p->resource_count; i++) {
 		buffers[i] = p->resources[i].buffer;
-		buffers[i].size = s->transport->soc->chip_family >= 17 ? p->declared[i] :
+		buffers[i].size = h16_wire_declared(s) ? p->declared[i] :
 				  p->hwx.surfaces[i].section.size;
 	}
 	if (p->has_scratch)
 		buffers[i++] = p->scratch;
 	length = ANE_H16_EXECUTE_BASE_SIZE + p->bar_count * ANE_H16_CUSTOM_BAR_STRIDE;
+	if (length > sizeof(s->exec_cmd_buf))
+		return -EINVAL;
 	ret = h16_execute_room(s, p);
 	if (ret)
 		return ret;
-	command = kzalloc(length, GFP_KERNEL);
-	if (!command)
-		return -ENOMEM;
+	command = s->exec_cmd_buf;
+	memset(command, 0, length);
 	/* Inputs and poisoned outputs must reach memory before any doorbell. */
 	s->transport->ops->write_barrier(s->transport->ctx);
 	polls = s->transport->polls;
 	trace->step = H16_STEP_GATE_OPEN;
 	t0 = h16_now(s);
 	if (!s->gate_held) {
+		h16_count_begin(s, &counted, &ticket);
 		ret = h16_gate(s, 0);
 		if (ret)
 			goto fail;
@@ -1410,6 +2021,8 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 					      ANE_FW_DATA_CHAIN);
 	if (!ret) {
 		trace->step = H16_STEP_SEND;
+		/* With the gate already open, the request itself is the first traffic. */
+		h16_count_begin(s, &counted, &ticket);
 		t1 = h16_now(s);
 		ret = h16_send(s, ANE_FW_DATA_CHAIN, command, length, &reply);
 	}
@@ -1449,10 +2062,12 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	x->ns[ANE_H16_T_GATE_CLOSE] = end - t3;
 	x->ns[ANE_H16_T_FIRMWARE] = end - t0;
 	x->polls = s->transport->polls - polls;
-	kfree(command);
 	x->ns[ANE_H16_T_FINISH] = h16_now(s) - end;
+	ane_stats_complete(&s->sysfs_ctrs, &s->sysfs_ring, ticket, ktime_get_ns(), 0, 0);
 	return 0;
 fail:
+	if (counted)
+		ane_stats_complete(&s->sysfs_ctrs, &s->sysfs_ring, ticket, ktime_get_ns(), ret, 0);
 	s->ops->log(s->ctx, "EXECUTE failed", (u64)-ret, request->key.uuid);
 	/*
 	 * Step 1 opening gate, 2 channel-7 ack, 3 report wait, 4 closing gate.
@@ -1468,7 +2083,6 @@ fail:
 			h16_dump_rows("EXECUTE ack", reply, 0x40);
 	}
 	s->fwlog_lines = h16_dump_fwlog(s);
-	kfree(command);
 	return h16_fail(s, ret);
 }
 
@@ -1486,17 +2100,42 @@ static bool h16_available(struct ane_h16_session *s, struct ane_h16_program *p)
 	       !READ_ONCE(p->executing) && READ_ONCE(s->active) < s->depth;
 }
 
-/* Own one program's surfaces, and one bounded session slot, through copy-out. */
-int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p)
+enum h16_acquire_mode {
+	/* Wait for the surfaces, across system sleep too. */
+	H16_ACQUIRE_WAIT,
+	/* Wait for requests holding them, but leave once the session sleeps. */
+	H16_ACQUIRE_LEAVE_ASLEEP,
+	/* Never wait. */
+	H16_ACQUIRE_NONBLOCK,
+};
+
+static int h16_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
+		       enum h16_acquire_mode mode)
 {
+	const bool leave = mode == H16_ACQUIRE_LEAVE_ASLEEP;
 	int ret;
 
 	if (!s || !p || p->session != s)
 		return -EINVAL;
 	while (!s->quarantined && !h16_available(s, p)) {
+		if (mode == H16_ACQUIRE_NONBLOCK)
+			return -EAGAIN;
+		if (leave && s->asleep)
+			return -EINPROGRESS;
 		mutex_unlock(s->lock);
-		ret = wait_event_freezable(s->wake,
-					   READ_ONCE(s->quarantined) || h16_available(s, p));
+		/*
+		 * A caller that leaves for sleep holds its file lock here, so it
+		 * must not be frozen in this wait (a cgroup freezer can freeze it
+		 * without closing the session): the freezer's signal sends it
+		 * back with -ERESTARTSYS instead, and the ioctl restarts.
+		 */
+		if (leave)
+			ret = wait_event_interruptible(s->wake,
+						       READ_ONCE(s->quarantined) ||
+						       h16_available(s, p) || READ_ONCE(s->asleep));
+		else
+			ret = wait_event_freezable(s->wake, READ_ONCE(s->quarantined) ||
+						   h16_available(s, p));
 		mutex_lock(s->lock);
 		if (ret)
 			return ret;
@@ -1511,7 +2150,47 @@ int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p
 	s->active++;
 	return 0;
 }
+
+/*
+ * Own one program's surfaces, and one bounded session slot, through copy-out.
+ * A blocking caller waits for the requests holding them, which finish, but
+ * not for system sleep: once the session sleeps (which wakes this wait before
+ * any task is frozen) it gets -EINPROGRESS, so it can drop its own locks and
+ * wait in ane_h16_session_enter() with none held. O_NONBLOCK gets -EAGAIN
+ * rather than waiting: another request, a fenced one included, may hold them.
+ */
+int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
+			    bool nonblock)
+{
+	return h16_acquire(s, p, nonblock ? H16_ACQUIRE_NONBLOCK : H16_ACQUIRE_LEAVE_ASLEEP);
+}
 EXPORT_SYMBOL_GPL(ane_h16_session_acquire);
+
+/* Non-freezable acquire for dma_fence signaling paths; fails if sleep/park intervenes. */
+int ane_h16_session_acquire_sync(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	if (!s || !p || p->session != s)
+		return -EINVAL;
+	while (!s->quarantined && !s->asleep && !s->parked && !h16_available(s, p)) {
+		mutex_unlock(s->lock);
+		wait_event(s->wake,
+			   READ_ONCE(s->quarantined) || READ_ONCE(s->asleep) ||
+			   READ_ONCE(s->parked) || h16_available(s, p));
+		mutex_lock(s->lock);
+	}
+	if (s->quarantined)
+		return -EIO;
+	if (s->asleep || s->parked)
+		return -ECANCELED;
+	if (ane_h16_program_lost(s, p))
+		return -ENODEV;
+	if (!p->created || p->closed)
+		return -EINVAL;
+	p->executing = true;
+	s->active++;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_acquire_sync);
 
 void ane_h16_session_release(struct ane_h16_session *s, struct ane_h16_program *p)
 {
@@ -1576,7 +2255,7 @@ EXPORT_SYMBOL_GPL(ane_h16_session_run);
 
 int ane_h16_session_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
-	int ret = ane_h16_session_acquire(s, p);
+	int ret = h16_acquire(s, p, H16_ACQUIRE_WAIT);
 
 	if (ret)
 		return ret;
@@ -1698,11 +2377,15 @@ int ane_h16_session_stats_show(struct seq_file *m, struct ane_h16_session *s)
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_stats_show);
 
-/* TERMINATE then UNLOAD. The mappings stay until reset; a new LOAD may follow. */
+/*
+ * TERMINATE then UNLOAD; once acknowledged, the program's memory goes back
+ * to the spares and its commands give their arena back.
+ */
 int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p)
 {
 	u8 command[ANE_H16_TERMINATE_SIZE];
 	const u8 *reply;
+	size_t mark;
 	int ret;
 
 	if (!s || !p || p->session != s)
@@ -1737,6 +2420,8 @@ int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p)
 		list_add_tail(&p->node, &s->held);
 		return -EIO;
 	}
+	/* Nothing runs after the drain: every command from here on is ours. */
+	mark = ane_fw_transport_mark(s->transport);
 	/* TERMINATE and UNLOAD run with gating on, as without the hold. */
 	ret = h16_gate_release(s);
 	if (ret) {
@@ -1769,9 +2454,12 @@ int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p)
 	}
 	/*
 	 * The firmware acknowledged TERMINATE and UNLOAD, so it no longer
-	 * reads or writes this program's memory: later programs may reuse it.
+	 * reads or writes this program's memory or its commands: later
+	 * programs may reuse them.
 	 */
 	h16_give_back(s, p);
+	h16_record_put(s, p);
+	h16_pool_release(s, mark);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_close);
@@ -1785,6 +2473,23 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 {
 	int ret;
 
+	/*
+	 * O_NONBLOCK never invokes synchronous wake or waits for sleep/park
+	 * transitions; verify both flags under s->lock before admitting. Only
+	 * try the lock: a sleep or runtime park holds it while the firmware
+	 * releases gating.
+	 */
+	if (nonblock) {
+		if (READ_ONCE(s->asleep) || READ_ONCE(s->parked))
+			return -EAGAIN;
+		if (!mutex_trylock(s->lock))
+			return -EAGAIN;
+		if (!s->asleep && !s->parked)
+			return 0;
+		mutex_unlock(s->lock);
+		return -EAGAIN;
+	}
+
 	for (;;) {
 		/* A parked engine comes up for its first request. */
 		if (READ_ONCE(s->parked) && s->ops->wake) {
@@ -1792,9 +2497,6 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 			if (ret && ret != -EAGAIN)
 				return ret;
 		}
-		/* O_NONBLOCK: a clean -EAGAIN while the engine is cycled. */
-		if (nonblock && READ_ONCE(s->asleep))
-			return -EAGAIN;
 		ret = wait_event_freezable(s->wake, !READ_ONCE(s->asleep) ||
 					   (READ_ONCE(s->parked) && s->ops->wake &&
 					    !READ_ONCE(s->wake_blocked)));
@@ -1819,8 +2521,10 @@ void ane_h16_session_sleep(struct ane_h16_session *s, bool asleep)
 	mutex_lock(s->lock);
 	/* Close admission before dropping the lock to drain every owner. */
 	WRITE_ONCE(s->asleep, asleep);
-	if (asleep)
-		h16_drain(s);
+	if (asleep) {
+		wake_up_all(&s->wake);
+		h16_drain_sleep(s);
+	}
 	/* The firmware is suspended or powered off with gating on. */
 	if (asleep && s->gate_held && h16_gate_release(s))
 		s->ops->log(s->ctx, "gate release before sleep failed", (u64)-s->error, 0);
@@ -1850,6 +2554,8 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 {
 	s->epoch++;
 	s->program = NULL;
+	/* The new firmware knows no command of the old one. */
+	bitmap_zero(s->records, ANE_H16_RECORDS);
 	/* A firmware booted again from the preload starts with gating on. */
 	s->gate_held = false;
 	s->executed = 0;
@@ -1871,7 +2577,7 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 {
 	struct ane_h16_program *p, *n;
 
-	s->quarantined = false;
+	WRITE_ONCE(s->quarantined, false);
 	s->pending.quarantined = false;
 	s->pending.error = 0;
 	s->error = 0;
@@ -1900,15 +2606,30 @@ static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 	unsigned int i;
 	int ret;
 
-	ret = h16_pool_room(s, h16_load_sequence, 2);
+	ret = h16_process_pool(s);
 	if (ret)
 		return ret;
 	command = kzalloc(ANE_H16_CREATE_SIZE, GFP_KERNEL);
 	if (!command)
 		return -ENOMEM;
+	/* The old firmware's record went with it (ane_h16_session_restart()). */
+	p->record = -1;
+	ret = h16_record_get(s, p);
+	if (ret) {
+		kfree(command);
+		return ret;
+	}
 	for (i = 0; i < p->plan.count; i++) {
 		const struct ane_h16_hwx_region *r = &p->plan.regions[i];
 
+		/*
+		 * Live surface regions exported via mmap or dma-buf may already
+		 * hold producer writes or have an external DMA producer writing
+		 * ahead of an input fence; preserve their contents across cold
+		 * replay rather than zeroing or racing them.
+		 */
+		if (r->kind == ANE_H16_REGION_SURFACE && p->exports[i])
+			continue;
 		memset(p->regions[i].cpu, 0, p->regions[i].size);
 		memcpy(p->regions[i].cpu, (const u8 *)p->snapshot.bytes + r->file_offset,
 		       r->file_size);
@@ -1916,7 +2637,8 @@ static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 	}
 	ret = ane_h16_load_encode(command, ANE_H16_LOAD_SIZE, p->slots);
 	if (!ret)
-		ret = h16_send(s, ANE_FW_IO, command, ANE_H16_LOAD_SIZE, &reply);
+		ret = h16_send_at(s, ANE_FW_IO, command, ANE_H16_LOAD_SIZE,
+				  h16_record_at(s, p, false), &reply);
 	if (!ret)
 		ret = ane_h16_load_reply(reply, ANE_H16_LOAD_SIZE, command, &p->key.program);
 	if (!ret) {
@@ -1924,7 +2646,8 @@ static int h16_replay(struct ane_h16_session *s, struct ane_h16_program *p)
 		ret = ane_h16_create_encode(command, ANE_H16_CREATE_SIZE, p->key.program);
 	}
 	if (!ret)
-		ret = h16_send(s, ANE_FW_IO, command, ANE_H16_CREATE_SIZE, &reply);
+		ret = h16_send_at(s, ANE_FW_IO, command, ANE_H16_CREATE_SIZE,
+				  h16_record_at(s, p, true), &reply);
 	if (!ret)
 		ret = ane_h16_create_reply(reply, ANE_H16_CREATE_SIZE, p->key.program,
 					   &p->key.process);
@@ -1957,7 +2680,7 @@ int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 		ret = h16_replay(s, p);
 		if (ret) {
 			s->ops->log(s->ctx, "PROGRAM REPLAY FAILED", p->key.program, (u64)-ret);
-			return ret;
+			return h16_fail(s, ret);
 		}
 		if (!(*replayed)++)
 			*first_ns = h16_now(s);

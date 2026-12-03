@@ -15,6 +15,10 @@
 struct apple_plane {
 	struct drm_plane base;
 	u32 iomfb_surf;
+	/* Reserved for the kernel camera indicator; userspace may not use it. */
+	bool indicator;
+	/* The kernel commit in flight, compared by pointer only. */
+	const struct drm_atomic_commit *indicator_commit;
 };
 
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
@@ -44,7 +48,8 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					 unsigned long possible_crtcs,
 					 u32 iomfb_surf,
-					 enum drm_plane_type type);
+					 enum drm_plane_type type,
+					 bool internal_v14_7);
 
 /* T8132 internal panel: the qualified single-surface firmware profile. */
 struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
