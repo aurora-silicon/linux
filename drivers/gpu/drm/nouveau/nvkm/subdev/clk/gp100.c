@@ -80,7 +80,6 @@ enum gp100_clk_apply_mode {
 };
 
 struct gp100_clk_plan {
-	bool valid;
 	bool use_nafll;
 	u32 ddiv;
 	u32 khz;
@@ -106,8 +105,9 @@ struct gp100_clk {
 	u32 hw_max_khz;
 	int therm_throttle_c;
 
-	/* Staged target computed by calc() for prog(). */
-	struct gp100_clk_plan staged;
+	/* Staged request validated by calc() and re-planned under lock in prog(). */
+	bool staged_valid;
+	u32 staged_req_khz;
 };
 
 static bool
@@ -246,34 +246,90 @@ gp100_clk_read(struct nvkm_clk *base, enum nv_clk_src src)
 	}
 }
 
-static void
+static int
 gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 {
-	struct nvkm_device *device = clk->base.subdev.device;
+	struct nvkm_subdev *subdev = &clk->base.subdev;
+	struct nvkm_device *device = subdev->device;
+	u32 rb;
 
 	if (!clk->boot_saved || !clk->gpc_writable)
-		return;
+		return 0;
 
 	if (clk->boot_nafll_sel & GP100_TRIM_GPC_NAFLL_SEL_EN) {
 		nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 			  clk->boot_nafll_sel);
-		(void)nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
+		rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
+		if (!(rb & GP100_TRIM_GPC_NAFLL_SEL_EN)) {
+			nvkm_error(subdev,
+				   "failed to restore GPC NAFLL select (0x%08x)\n",
+				   rb);
+			return -EIO;
+		}
 		usleep_range(20, 50);
 		nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV, clk->boot_alt_div);
 		nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC, clk->boot_alt_src);
 		(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
 	} else {
-		nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV, clk->boot_alt_div);
-		(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
-		nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC, clk->boot_alt_src);
-		(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
+		if ((clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK) !=
+		    GP100_TRIM_GPC_ALT_SRC_SPPLL0) {
+			/*
+			 * Boot source is non-SPPLL0 (e.g. XTAL with div=0):
+			 * switch source away from SPPLL0 before restoring the
+			 * divider to avoid an undivided SPPLL0 transient.
+			 */
+			nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC,
+				  clk->boot_alt_src);
+			rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
+			if ((rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
+			    (clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK)) {
+				nvkm_error(subdev,
+					   "failed to restore GPC ALT_SRC (0x%08x != 0x%08x)\n",
+					   rb, clk->boot_alt_src);
+				return -EIO;
+			}
+			nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV,
+				  clk->boot_alt_div);
+			(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
+		} else {
+			nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV,
+				  clk->boot_alt_div);
+			rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
+			if ((rb & (GP100_TRIM_GPC_ALT_DIV_EN |
+				   GP100_TRIM_GPC_ALT_DIV_MASK)) !=
+			    (clk->boot_alt_div &
+			     (GP100_TRIM_GPC_ALT_DIV_EN |
+			      GP100_TRIM_GPC_ALT_DIV_MASK))) {
+				nvkm_error(subdev,
+					   "failed to restore GPC ALT_DIV (0x%08x != 0x%08x)\n",
+					   rb, clk->boot_alt_div);
+				return -EIO;
+			}
+			nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC,
+				  clk->boot_alt_src);
+			rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
+			if ((rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
+			    (clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK)) {
+				nvkm_error(subdev,
+					   "failed to restore GPC ALT_SRC (0x%08x != 0x%08x)\n",
+					   rb, clk->boot_alt_src);
+				return -EIO;
+			}
+		}
 		nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 			  clk->boot_nafll_sel);
-		(void)nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
+		rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
+		if (rb & GP100_TRIM_GPC_NAFLL_SEL_EN) {
+			nvkm_error(subdev,
+				   "failed to restore GPC NAFLL select (0x%08x)\n",
+				   rb);
+			return -EIO;
+		}
 		usleep_range(20, 50);
 	}
 	WRITE_ONCE(clk->reclocked, false);
 	WRITE_ONCE(clk->cur_khz, clk->boot_gpc_khz);
+	return 0;
 }
 
 static void
@@ -371,8 +427,8 @@ gp100_clk_plan_safe_stepdown(struct gp100_clk *clk, u32 req_khz,
 }
 
 static int
-gp100_clk_plan_gpc(struct gp100_clk *clk, u32 req_khz,
-		   struct gp100_clk_plan *plan)
+gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
+			  struct gp100_clk_plan *plan)
 {
 	static DEFINE_RATELIMIT_STATE(therm_rs, 5 * HZ, 1);
 	static DEFINE_RATELIMIT_STATE(vfe_rs, 5 * HZ, 1);
@@ -477,27 +533,26 @@ gp100_clk_plan_gpc(struct gp100_clk *clk, u32 req_khz,
 }
 
 static int
-gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
-		     enum gp100_clk_apply_mode mode)
+gp100_clk_apply_plan_locked(struct gp100_clk *clk,
+			    const struct gp100_clk_plan *plan,
+			    enum gp100_clk_apply_mode mode)
 {
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
 	u32 nafll, div_val, rb;
+	int ret;
 
 	if (!clk->gpc_writable || !clk->boot_saved)
 		return -EOPNOTSUPP;
 
-	mutex_lock(&clk->lock);
-
 	if (mode == GP100_APPLY_GUARD && clk->cur_khz &&
-	    plan->khz >= clk->cur_khz) {
-		mutex_unlock(&clk->lock);
+	    plan->khz >= clk->cur_khz)
 		return 0;
-	}
 
 	if (plan->use_nafll) {
-		gp100_clk_restore_boot_locked(clk);
-		mutex_unlock(&clk->lock);
+		ret = gp100_clk_restore_boot_locked(clk);
+		if (ret)
+			return ret;
 		nvkm_debug(subdev, "GPC reclock -> boot NAFLL (%u kHz)\n",
 			   plan->khz);
 		return 0;
@@ -519,7 +574,6 @@ gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
 	if ((rb & (GP100_TRIM_GPC_ALT_DIV_EN | GP100_TRIM_GPC_ALT_DIV_MASK)) !=
 	    (div_val & (GP100_TRIM_GPC_ALT_DIV_EN |
 			GP100_TRIM_GPC_ALT_DIV_MASK))) {
-		mutex_unlock(&clk->lock);
 		nvkm_error(subdev,
 			   "GPC ALT_DIV readback mismatch (0x%08x != 0x%08x)\n",
 			   rb, div_val);
@@ -531,7 +585,6 @@ gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
 	rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
 	if ((rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
 	    GP100_TRIM_GPC_ALT_SRC_SPPLL0) {
-		mutex_unlock(&clk->lock);
 		nvkm_error(subdev,
 			   "GPC ALT_SRC readback mismatch (0x%08x)\n", rb);
 		return -EIO;
@@ -542,7 +595,6 @@ gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
 			  clk->boot_nafll_sel & ~GP100_TRIM_GPC_NAFLL_SEL_EN);
 		rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
 		if (rb & GP100_TRIM_GPC_NAFLL_SEL_EN) {
-			mutex_unlock(&clk->lock);
 			nvkm_error(subdev,
 				   "failed to clear GPC NAFLL select (0x%08x)\n",
 				   rb);
@@ -553,7 +605,6 @@ gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
 	WRITE_ONCE(clk->reclocked, true);
 	WRITE_ONCE(clk->cur_khz, plan->khz);
 	usleep_range(20, 50);
-	mutex_unlock(&clk->lock);
 
 	nvkm_debug(subdev, "GPC reclock -> SPPLL0 ddiv=%u (%u kHz, core %u MHz)\n",
 		   plan->ddiv, plan->khz, plan->khz / 2000);
@@ -566,15 +617,18 @@ gp100_clk_enforce_guard(struct gp100_clk *clk)
 	struct nvkm_device *device = clk->base.subdev.device;
 	struct nvkm_bios *bios = device->bios;
 	struct gp100_clk_plan plan;
-	u32 cur_khz = READ_ONCE(clk->cur_khz);
-	u32 ceiling_khz = 0;
+	u32 cur_khz, ceiling_khz = 0;
 	int temp = 50, uv = -ENODEV;
 	bool need_stepdown = false;
 
+	mutex_lock(&clk->lock);
+
 	if (!clk->gpc_writable || !clk->sppll0_khz || !clk->boot_saved)
-		return;
-	if (!READ_ONCE(clk->reclocked) && !gp100_clk_is_pinned(&clk->base))
-		return;
+		goto out_unlock;
+	if (!clk->reclocked && !gp100_clk_is_pinned(&clk->base))
+		goto out_unlock;
+
+	cur_khz = clk->cur_khz;
 
 	if (device->therm) {
 		temp = nvkm_therm_temp_get(device->therm);
@@ -595,11 +649,13 @@ gp100_clk_enforce_guard(struct gp100_clk *clk)
 		}
 	}
 
-	if (!need_stepdown)
-		return;
+	if (need_stepdown &&
+	    !gp100_clk_plan_gpc_locked(clk, cur_khz ? cur_khz : clk->sppll0_khz,
+				       &plan))
+		gp100_clk_apply_plan_locked(clk, &plan, GP100_APPLY_GUARD);
 
-	if (!gp100_clk_plan_gpc(clk, cur_khz ? cur_khz : clk->sppll0_khz, &plan))
-		gp100_clk_apply_plan(clk, &plan, GP100_APPLY_GUARD);
+out_unlock:
+	mutex_unlock(&clk->lock);
 }
 
 static void
@@ -765,15 +821,19 @@ gp100_clk_calc(struct nvkm_clk *base, struct nvkm_cstate *cstate)
 {
 	struct gp100_clk *clk = gp100_clk(base);
 	u32 req_khz = cstate->domain[nv_clk_src_gpc];
-	int ret;
+	struct gp100_clk_plan plan;
+	int ret = 0;
 
-	clk->staged.valid = false;
-	if (!req_khz)
-		return 0;
-
-	ret = gp100_clk_plan_gpc(clk, req_khz, &clk->staged);
-	if (!ret)
-		clk->staged.valid = true;
+	mutex_lock(&clk->lock);
+	clk->staged_valid = false;
+	if (req_khz) {
+		ret = gp100_clk_plan_gpc_locked(clk, req_khz, &plan);
+		if (!ret) {
+			clk->staged_req_khz = req_khz;
+			clk->staged_valid = true;
+		}
+	}
+	mutex_unlock(&clk->lock);
 	return ret;
 }
 
@@ -781,18 +841,34 @@ static int
 gp100_clk_prog(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
+	struct gp100_clk_plan plan;
+	u32 req_khz;
+	int ret;
 
-	if (!clk->staged.valid)
+	mutex_lock(&clk->lock);
+	if (!clk->staged_valid) {
+		mutex_unlock(&clk->lock);
 		return 0;
-	clk->staged.valid = false;
+	}
+	req_khz = clk->staged_req_khz;
+	clk->staged_valid = false;
 
-	return gp100_clk_apply_plan(clk, &clk->staged, GP100_APPLY_MANUAL);
+	ret = gp100_clk_plan_gpc_locked(clk, req_khz, &plan);
+	if (!ret)
+		ret = gp100_clk_apply_plan_locked(clk, &plan,
+						  GP100_APPLY_MANUAL);
+	mutex_unlock(&clk->lock);
+	return ret;
 }
 
 static void
 gp100_clk_tidy(struct nvkm_clk *base)
 {
-	gp100_clk(base)->staged.valid = false;
+	struct gp100_clk *clk = gp100_clk(base);
+
+	mutex_lock(&clk->lock);
+	clk->staged_valid = false;
+	mutex_unlock(&clk->lock);
 }
 
 /*
