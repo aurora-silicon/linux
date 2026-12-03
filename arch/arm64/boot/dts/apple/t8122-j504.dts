@@ -12,6 +12,7 @@
 #include "t8122.dtsi"
 #include "t8122-usbpd-i2c.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-j613-qspi.dtsi"
 #include <dt-bindings/leds/common.h>
 
 / {
@@ -326,4 +327,9 @@
 /* As on the Airs: the MTP firmware is handed over running. */
 &mtp {
 	apple,rtkit-keep-running;
+};
+
+/* No NVRAM write entry exists for this board yet: keep it read-only. */
+&nvram_qspi {
+	read-only;
 };

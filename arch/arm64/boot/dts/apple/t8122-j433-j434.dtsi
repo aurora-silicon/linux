@@ -11,6 +11,7 @@
 
 #include "t8122-usbpd-i2c.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-j613-qspi.dtsi"
 
 / {
 	chassis-type = "all-in-one";
@@ -108,4 +109,9 @@
 						   0x01 0x00 0x00 0x00>;
 	apple,panel-video-open-delay-us = <10000>;
 	apple,panel-hdcp-open-arg = <3>;
+};
+
+/* No NVRAM write entry exists for this board yet: keep it read-only. */
+&nvram_qspi {
+	read-only;
 };
