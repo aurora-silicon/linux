@@ -42,16 +42,16 @@ gp100_volt_get(struct nvkm_volt *base)
 	period = nvkm_rd32(device, GP100_THERM_VID0_PWM_PERIOD) &
 		 GP100_THERM_VID_PWM_MASK;
 	if (!period)
-		period = volt->period;
-	if (!period)
 		return -ENODEV;
 
 	duty = nvkm_rd32(device, GP100_THERM_VID0_PWM_DUTY) &
 	       GP100_THERM_VID_PWM_MASK;
+	if (duty > period)
+		return -EINVAL;
 
 	uv = volt->psv.base_uv +
 	     div_s64((s64)duty * volt->psv.scale_uv, period);
-	if (uv < 0)
+	if (uv <= 0 || uv > INT_MAX)
 		return -EINVAL;
 
 	return (int)uv;
@@ -204,7 +204,7 @@ gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type,
 
 	ret = nvbios_volt_psv_parse(device->bios, &psv);
 	if (ret)
-		return 0;
+		return -ENODEV;
 
 	volt = kzalloc_obj(*volt);
 	if (!volt)
