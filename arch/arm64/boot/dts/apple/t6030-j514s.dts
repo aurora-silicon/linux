@@ -243,6 +243,18 @@
 	apple,no-auto-pm;
 };
 
+&nub_spmi {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a0 {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a1 {
+	apple,keep-pending-irqs;
+};
+
 &ps_atc0_usb {
 	apple,sleep-retained;
 };
