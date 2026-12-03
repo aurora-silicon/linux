@@ -470,6 +470,15 @@
 	status = "okay";
 };
 
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x56-0x59). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+	status = "okay";
+};
+
 /* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
 &hpm0 {
 	apple,sleep-ssps-rules;
