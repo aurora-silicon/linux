@@ -976,6 +976,7 @@ struct apple_sleep {
 		bool bound;
 		bool quiesced;
 	} display[SLEEP_DISPLAYS_MAX];
+	struct device_node *gpu_np;
 
 	/* Filled in for the report after a return. */
 	u32 wake_status[WAKE_WORDS];
@@ -8368,6 +8369,7 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	struct device_node *disp = s->soc->ndisp ? s->display[0].np : NULL;
 	struct device_node *host, *port, *radio = NULL;
 	unsigned int missing = 0;
+	u32 fw[3];
 
 	/*
 	 * An internal display coprocessor that is available needs its driver bound and its
@@ -8379,6 +8381,31 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	    !of_property_present(disp, "apple,display-power")) {
 		dev_warn(s->dev, "deep sleep: %pOF has no apple,display-power, its firmware keeps running\n",
 			 disp);
+		missing++;
+	}
+
+	/*
+	 * Legacy 12.x/13.x display firmware has no deep-sleep wake restart path: the commit
+	 * stops the coprocessor cold and the panel stays off until reboot.
+	 */
+	if (disp && of_device_is_available(disp) &&
+	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
+	    fw[0] < 14) {
+		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
+			 disp, fw[0], fw[1], fw[2]);
+		missing++;
+	}
+
+	/*
+	 * On SoCs whose GPU driver supports deep sleep only on the 27.2 firmware handoff,
+	 * older firmware-compat routes to the legacy backend which refuses every deep sleep
+	 * with -EBUSY in prepare.
+	 */
+	if (s->gpu_np && of_device_is_available(s->gpu_np) &&
+	    !of_property_read_u32_array(s->gpu_np, "apple,firmware-compat", fw, 3) &&
+	    fw[0] < 27) {
+		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep GPU backend\n",
+			 s->gpu_np, fw[0], fw[1], fw[2]);
 		missing++;
 	}
 

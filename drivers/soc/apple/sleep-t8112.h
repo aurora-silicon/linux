@@ -304,8 +304,10 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 	{
 		struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,agx-t8112");
 		if (np) {
+			if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
+				return -ENOMEM;
+			s->gpu_np = np;
 			t8112.gpu = of_find_device_by_node(np);
-			of_node_put(np);
 		}
 		if (t8112.gpu &&
 		    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t8112.gpu->dev))
