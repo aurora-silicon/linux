@@ -223,6 +223,8 @@ int apple_dart_sleep_prepare(struct device *dev);
 void apple_dart_sleep_restore(struct device *dev);
 /* A display DART's streams around a display power cycle, see the DART driver. */
 int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool flush);
+/* Same, saving and restoring TTBR/TCR when the DART loses state across power-off. */
+int apple_dart_display_streams_saved(struct device *dev, u32 streams, bool on, bool flush);
 /* The streams 0 to 31 a display DART has enabled; 0 if any stream above 31 is on. */
 u32 apple_dart_enabled_streams(struct device *dev);
 /* A locked display DART's TCR and TTBR words kept across a real sleep (T6041). */
@@ -257,6 +259,12 @@ static inline void apple_dart_sleep_restore(struct device *dev)
 
 static inline int apple_dart_display_streams(struct device *dev, u32 streams, bool on,
 					     bool flush)
+{
+	return -ENODEV;
+}
+
+static inline int apple_dart_display_streams_saved(struct device *dev, u32 streams, bool on,
+						   bool flush)
 {
 	return -ENODEV;
 }
