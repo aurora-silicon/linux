@@ -683,6 +683,13 @@ int pm_suspend(suspend_state_t state)
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
 
+	/* Before anything is frozen: suspend-to-idle needs nothing from the platform. */
+	if (state == PM_SUSPEND_MEM && suspend_ops && suspend_ops->deep_vetoed &&
+	    suspend_ops->deep_vetoed()) {
+		pr_info("deep sleep vetoed by the platform, suspending to idle\n");
+		state = PM_SUSPEND_TO_IDLE;
+	}
+
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
 	error = enter_state(state);
 	dpm_save_errno(error);
