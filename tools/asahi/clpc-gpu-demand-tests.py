@@ -299,8 +299,9 @@ def main():
         'struct apple_clpc_hw {', 'struct apple_clpc_vote {'])
     tables = '\n'.join(item(source, 'static const struct apple_clpc_hw ' + n + ' =') + ';'
                        for n in ['apple_clpc_hw_t8132', 'apple_clpc_hw_t8140',
-                                 'apple_clpc_hw_t8142', 'apple_clpc_hw_t6040',
-                                 'apple_clpc_hw_t6041', 'apple_clpc_hw_t6050'])
+                                 'apple_clpc_hw_t8142', 'apple_clpc_hw_t8152',
+                                 'apple_clpc_hw_t6040', 'apple_clpc_hw_t6041',
+                                 'apple_clpc_hw_t6050'])
 
     # When t6041.dtsi supplies the GPU busy-share properties, parse and test them directly;
     # otherwise exercise the DT parsers and ladder against the reference values.
@@ -705,6 +706,24 @@ static void check_t6050_ane(void) {
  jiffies=3040; apple_clpc_sample(&c); assert(published==0 && c.last_reason==0 && queued_idle);
 }
 
+// T8152 ANE work holds DCS 7 and fabric 4 while it runs, sees a sub-sample
+// request once, and releases after HOLD_MS.
+static void check_t8152_ane(void) {
+ struct apple_clpc_ane ane={0};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8152,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
+ c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
+ c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
+ assert(c.hw->ane[APPLE_CLPC_DCS]==7 && c.hw->ane[APPLE_CLPC_SOC]==4 && !c.hw->ane_cluster_khz);
+ read_error=vote_error=0; pmgr_status=0; pmp_floor=0; jiffies=4000; published=~0u;
+ apple_clpc_sample(&c); assert(published==0 && c.last_reason==0);
+ ane.active=true; jiffies=4004; apple_clpc_sample(&c);
+ assert(published==0x47 && c.last_reason==32);
+ ane.active=false; ane.pending=true; jiffies=4008; apple_clpc_sample(&c);
+ assert(published==0x47 && c.last_reason==32 && !ane.pending);
+ jiffies=4039; apple_clpc_sample(&c); assert(published==0x47 && c.last_reason==16);
+ jiffies=4040; apple_clpc_sample(&c); assert(published==0 && c.last_reason==0 && queued_idle);
+}
+
 // T6040 ANE work also holds the second P cluster at its qualified frequency,
 // added on first use, for the vote hold after the last request, then drops it.
 static void check_t6040_ane(void) {
@@ -897,7 +916,7 @@ static void check_t6041_paced_24fps(void) {
 static void check_t8132(void) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t8132,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu};
- assert(!c.hw->gpu_demand && c.hw->sustain==3);
+ assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
  assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==2 &&
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==0 &&
@@ -944,7 +963,7 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
- assert(!apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
+ assert(apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
  assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
@@ -1086,6 +1105,7 @@ int main(void) {
  check_t8140_dense();
  check_t8140_ane();
  check_t6050_ane();
+ check_t8152_ane();
  check_low_power();
  check_t6040_ane();
  puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, streaming, dense work, read errors and PMP backoff; idle release");

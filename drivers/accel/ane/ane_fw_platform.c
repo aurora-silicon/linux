@@ -193,6 +193,23 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.safe_reset = false,
 };
 
+/*
+ * M3 Pro (T6030) and M3 Max (T6031, also the T6034 package and both dies of
+ * T6032): the H15 engine, preloaded like T8122. T6030 DAPF records, PWGATE
+ * sequencing (aux-0 + 0x2b6c), 7 MiB firmware span, and J514s preload pin are
+ * captured and verified through cold-boot READY; full backend qualification
+ * lands separately, so the platform stays unqualified here: preflight refuses
+ * the start before resources, power or MMIO, logs the refusal, and leaves the
+ * engine idle.
+ */
+const struct ane_fw_platform ane_t6030_platform = {
+	.soc = 0xc0,
+};
+
+const struct ane_fw_platform ane_t6031_platform = {
+	.soc = 0xe0,
+};
+
 const struct ane_fw_platform ane_h16_platform = {
 	.h16_profiles = ane_h16_profiles,
 	.h16_profile_count = ARRAY_SIZE(ane_h16_profiles),
@@ -362,6 +379,7 @@ const struct ane_fw_platform ane_h17_platform = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\

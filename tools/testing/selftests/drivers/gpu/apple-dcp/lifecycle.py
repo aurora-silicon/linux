@@ -34,6 +34,9 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
+    withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
+                if re.search(r'^static \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
     # The DisplayPort hotplug decisions live in cd321x-dp.h when present.
     dp_header = r / 'drivers/usb/typec/tipd/cd321x-dp.h'
     dp = ''
@@ -55,6 +58,7 @@ def disconnect(root):
         ('drivers/gpu/drm/apple/iomfb.c', 'iomfb_pause_presentation'),
         (dcp, 'dcp_external_report_disconnected'),
         (dcp, 'dcp_external_publish_generation'),
+        *((dcp, n) for n in withdraw),
         (dcp, 'dcp_external_stop_locked'),
         (dcp, 'dcp_external_disconnect'),
         (dcp, 'dcp_external_stop_work'),
@@ -139,6 +143,7 @@ struct apple_dcp {
  bool external_stop_deferred; unsigned int external_stop_retries;
  struct delayed_work external_stop_retry_wq;
  bool external_cable, typec_cable_connected, typec_crtc_off, pipe_enabled_h17p;
+ int typec_iomfb_hpd_ready;
  bool external_physically_absent, external_prepared, placeholder_retried;
  int typec_reconnect_tries;
  bool external_hotplug_pending, external_hotplug_connected, quiescing;
@@ -189,6 +194,9 @@ static void dcp_firmware_metadata_announced(struct apple_dcp *d) { (void)d; }
 static void dcp_announce_end(struct dcp_announce *a) { a->ends++; }
 static int dcp_external_disconnect(struct apple_dcp *, bool);
 static struct apple_dcp display;
+/* Only a non-retained Type-C stop rearms IOMFB HPD; an H17P display is retained. */
+static void __attribute__((unused)) reinit_completion(int *c)
+{ assert(c != &display.typec_iomfb_hpd_ready); *c = 0; }
 static void drm_connector_oob_hotplug_event(void *node, int status)
 { assert(node); if (!status) dcp_external_disconnect(&display, true); }
 enum drm_connector_status { connector_status_disconnected, connector_status_connected,
@@ -636,7 +644,6 @@ static void mutex_lock(int *m) { (void)m; }
 static void mutex_unlock(int *m) { (void)m; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { (void)d; return false; }
 static bool apple_dp_tunnel_t602x(void) { return false; }
-static void reinit_completion(int *c) { *c = 0; }
 /* The firmware configures the link only while a sink answers it. */
 static unsigned long wait_for_completion_timeout(int *c, unsigned long t)
 { if (link_trains) *c = 1; return *c ? t : 0; }
@@ -899,6 +906,7 @@ static int dcp_external_stop_locked(struct apple_dcp *d, u64 generation)
 static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { return d->soft_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
+static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
 static void dcp_dpms_power_off(struct apple_dcp *d) { (void)d; }
 static bool __attribute__((unused)) dcp_has_panel(struct apple_dcp *d) { return !d->typec_output; }
 static void __attribute__((unused)) iomfb_blank_h17p(struct apple_dcp *d)
@@ -1035,7 +1043,9 @@ def dropped(root):
          '{ (void)d; settles++; if (settle_error) return settle_error;\n'
          ' if (powered) { powered = false; if (after_power_error) return after_power_error; }\n'
          ' if (pending && retire_at >= 0 && now + t >= retire_at) {\n'
-         '  if (now < retire_at) now = retire_at; pending = false; }\n'
+         '  if (now < retire_at) now = retire_at;\n'
+         '  pending = false;\n'
+         ' }\n'
          ' if (pending && now + t >= crash_at) { if (now < crash_at) now = crash_at; crashed = true; }\n'
          ' if (crashed) return -EIO;\n'
          ' if (pending) { now += t; return -ETIMEDOUT; }\n'
@@ -1344,6 +1354,14 @@ typedef uint8_t u8; typedef uint16_t u16;
 #define cpu_to_le64(v) (v)
 #define IORESOURCE_MEM 1
 #define MAX_DISP_REGISTERS 7
+/* Model only the disp-N resource names that this fixture provides. */
+static int format_disp_name(char *out, size_t size, const char *format, int index)
+{
+    assert(!strcmp(format, "disp-%d"));
+    assert(index >= 0 && index < MAX_DISP_REGISTERS);
+    return snprintf(out, size, "disp-%d", (u8)index);
+}
+#define snprintf format_disp_name
 #define DCP_FIRMWARE_H17P 3
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DEFINE_RES_MEM(s,n) { .start=(s), .end=(s)+(n)-1 }
@@ -1596,7 +1614,9 @@ def readiness(root):
         ('#include <stddef.h>\n'
          'static void (*queued_start_fn)(struct work_struct *);\n'
          '#define INIT_WORK_ONSTACK(w, f) ((void)(w), queued_start_fn = (f))\n'
-         '#define queue_work(wq, w) (queued_start_fn(w), true)\n'
+         'static bool queue_start_work(struct work_struct *work)\n'
+         '{ queued_start_fn(work); return true; }\n'
+         '#define queue_work(wq, w) queue_start_work(w)\n'
          '#define flush_work(w) ((void)(w))\n'
          '#define destroy_work_on_stack(w) ((void)(w))\n'
          '#ifndef container_of\n'

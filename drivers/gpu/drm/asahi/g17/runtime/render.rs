@@ -49,6 +49,8 @@ struct Entry {
     pending_owner_closed: bool,
     borrowed_active: bool,
     borrowed_dependencies: Option<crate::g17::queue::render::Dependencies>,
+    /// Owner and oldest parked sequence of a borrowed pair, if any.
+    borrowed_replay: Option<(u64, u64)>,
     /// `Pair::switch_in_flight` of a borrowed pair. A borrowed pair publishes
     /// nothing, so the snapshot can only be stale towards an older switch.
     borrowed_switch: Option<u64>,
@@ -191,8 +193,14 @@ impl RenderState {
         if !pair.matches(owner, &packet.context)? {
             return Err(EIO);
         }
+        // Refuse to loan a pair with parked replay work so its parked frontier
+        // stays resident and ordered ahead of any new preparation on it.
+        if pair.replay_front().is_some() {
+            return Err(EBUSY);
+        }
         entry.borrowed_active = pair.published_in_flight();
         entry.borrowed_dependencies = Some(pair.dependency_snapshot());
+        entry.borrowed_replay = pair.replay_frontier();
         entry.borrowed_switch = pair.switch_in_flight();
         entry.preparing = Some(packet.clone());
         entry.pair.take().ok_or(EIO)
@@ -213,6 +221,7 @@ impl RenderState {
         }
         entry.pair = pair.take();
         entry.borrowed_dependencies = None;
+        entry.borrowed_replay = None;
         entry.borrowed_switch = None;
         entry.preparing = None;
         Ok(())
@@ -663,6 +672,7 @@ impl Registry {
                 pending_owner_closed: false,
                 borrowed_active: false,
                 borrowed_dependencies: None,
+                borrowed_replay: None,
                 borrowed_switch: None,
                 event_masks: [0; 2],
                 missed_event: false,
@@ -906,6 +916,10 @@ fn render_doorbell_message(m5: bool, priority: u8) -> u64 {
 impl crate::g17::queue::render::Host for Host<'_> {
     fn generation(&self) -> u64 {
         self.firmware.recovery.generation()
+    }
+    fn with_render_lock(&self, f: impl FnOnce()) {
+        let _render = self.firmware.port.render_lock();
+        f();
     }
     fn epoch(&self) -> Result<(u64, u32)> {
         Ok((

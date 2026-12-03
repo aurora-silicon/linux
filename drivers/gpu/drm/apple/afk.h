@@ -616,8 +616,6 @@ struct apple_dcp_afkep {
 	u32 rx_admitted; /* lock: prefix of rx_ring admitted before rx_paused. */
 	bool rx_work_queued; /* lock */
 	bool rx_failed; /* lock: early RX ring overflowed; never reopen TX. */
-	int compact_start_err; /* lock: first compact protocol start failure. */
-	u32 compact_rebind_gen; /* power_gen authorized to retire same-channel services. */
 
 	/* Compact EPIC, detected from the first compact message (desktop 26.x). */
 	bool compact;
