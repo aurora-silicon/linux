@@ -536,6 +536,13 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
+    /// own while idle. False while the firmware holds the GPU powered, so it cannot cycle power
+    /// between commands.
+    pub(crate) fn idle_power_off(&self) -> bool {
+        self.adt.layout.powered.is_some()
+    }
+
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
     pub(crate) fn engine_state(&self) -> Result<Option<regs::EngineState>> {
         self.while_powered(regs::Regs::engine_state)
@@ -909,8 +916,9 @@ fn run(
     }
     regs::wmb();
     let mut policy = DevCtl::op(devctl.start);
-    if session.adt.layout.powered.is_some() {
+    if session.idle_power_off() {
         // Let the firmware manage idle at the normal boot policy boundary (Globals +0x30 = 1).
+        // Held compute UMA managers follow the same policy (`Firmware::note_gpu_idle_if_any`).
         policy.words[1] = 1;
     }
     channel::devctl_submit(session, channels, events, init, &policy, true)?;
