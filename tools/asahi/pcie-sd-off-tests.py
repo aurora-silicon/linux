@@ -137,8 +137,8 @@ MUTATIONS = {
     "dart-suspend-ignores-hold": (
         "\tif (READ_ONCE(dart->port_reset_held))\n"
         "\t\treturn -EBUSY;\n"
-        "\tif (!dart->live_mtp)\n",
-        "\tif (!dart->live_mtp)\n",
+        "\tif (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))\n",
+        "\tif (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))\n",
     ),
 }
 
@@ -465,6 +465,8 @@ struct apple_dart {
 	bool live_mtp;
 	bool live_mtp_sleep;
 	bool port_reset_held;
+	bool pmp_sleep_managed;
+	bool pmp_wake_gated;
 	bool m5_sleep_owner;
 	bool display_dark;
 	bool v27_noirq_skip;

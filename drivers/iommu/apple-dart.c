@@ -483,6 +483,8 @@ struct apple_dart {
 	/* Powered down by its DCP across a real sleep: see apple_dart_host_power_on(). */
 	u32 host_off_slept : 1;
 	bool commands_gated;
+	bool pmp_sleep_managed;
+	bool pmp_wake_gated;
 	/* TLB commands written, counted under the lock: see apple_dart_t8110_tlb_wait(). */
 	unsigned long tlb_commands;
 	/* A locked DART a display subsystem scans out through: apple_dart_display_scanout(). */
@@ -1766,7 +1768,7 @@ apple_dart_t8020_hw_stream_command(struct apple_dart_stream_map *stream_map,
 	u32 command_reg;
 
 	spin_lock_irqsave(&dart->lock, flags);
-	if (dart->commands_gated) {
+	if (dart->commands_gated || dart->pmp_wake_gated) {
 		spin_unlock_irqrestore(&dart->lock, flags);
 		return -EHOSTDOWN;
 	}
@@ -1864,7 +1866,7 @@ static int apple_dart_t8110_tlb_wait(struct apple_dart *dart, unsigned long *fla
 	if (issued)
 		return 0;
 	/* Not yet written: another command may have gone in meanwhile. */
-	if (dart->commands_gated)
+	if (dart->commands_gated || dart->pmp_wake_gated)
 		return -EHOSTDOWN;
 	return read_poll_timeout_atomic(apple_dart_readl, *status,
 		!(*status & DART_T8110_TLB_CMD_BUSY), 1,
@@ -1883,7 +1885,7 @@ apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
 	int sid, ret = 0;
 
 	spin_lock_irqsave(&dart->lock, flags);
-	if (dart->commands_gated) {
+	if (dart->commands_gated || dart->pmp_wake_gated) {
 		spin_unlock_irqrestore(&dart->lock, flags);
 		return -EHOSTDOWN;
 	}
@@ -5714,13 +5716,13 @@ static irqreturn_t apple_dart_irq(int irq, void *dev)
 	 * faulting. Its line can be shared or still pending, so leave it alone;
 	 * apple_dart_host_power_off() waits for a handler already past this.
 	 */
-	if (READ_ONCE(dart->commands_gated) || READ_ONCE(dart->host_off) ||
-	    READ_ONCE(dart->display_dark))
+	if (READ_ONCE(dart->commands_gated) || READ_ONCE(dart->pmp_wake_gated) ||
+	    READ_ONCE(dart->host_off) || READ_ONCE(dart->display_dark))
 		return IRQ_NONE;
 	if (pm_runtime_resume_and_get(dart->dev) < 0)
 		return IRQ_NONE;
-	if (!READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->host_off) &&
-	    !READ_ONCE(dart->display_dark))
+	if (!READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated) &&
+	    !READ_ONCE(dart->host_off) && !READ_ONCE(dart->display_dark))
 		ret = dart->hw->irq_handler(irq, dev);
 	pm_runtime_put(dart->dev);
 	return ret;
@@ -7287,6 +7289,18 @@ int apple_dart_quiesce_commands(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_quiesce_commands);
 
+void apple_dart_host_wake_failed(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (WARN_ON_ONCE(!dart))
+		return;
+	guard(spinlock_irqsave)(&dart->lock);
+	dart->host_resumes = true;
+	WRITE_ONCE(dart->commands_gated, true);
+}
+EXPORT_SYMBOL_GPL(apple_dart_host_wake_failed);
+
 int apple_dart_resume_commands(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -7425,7 +7439,8 @@ static void apple_dart_remove(struct platform_device *pdev)
 	 * block after that clock is running again.
 	 */
 	if (!dart->locked && !dart->retained_mtp && !dart->live_mtp &&
-	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->port_reset_held)) {
+	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated) &&
+	    !READ_ONCE(dart->port_reset_held)) {
 		if (pm_runtime_resume_and_get(&pdev->dev) >= 0) {
 			apple_dart_hw_reset(dart);
 			pm_runtime_put_sync(&pdev->dev);
@@ -7820,7 +7835,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	/* Its consumer saved this already and restores it: see apple_dart_sleep_prepare(). */
 	if (dart->sleep_saved)
 		return 0;
-	if (READ_ONCE(dart->commands_gated))
+	if (READ_ONCE(dart->commands_gated) || READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 	/*
 	 * The cold ANE DARTs belong to the ANE backend: it deactivates them
@@ -8259,7 +8274,8 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	 * state. Resetting one here is unnecessary; DART access must remain
 	 * ordered after PCIe-C port resume.
 	 */
-	if (dart->power_retained || dart->retained_mtp || READ_ONCE(dart->commands_gated))
+	if (dart->power_retained || dart->retained_mtp ||
+	    READ_ONCE(dart->commands_gated) || READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 
 	/* Locked DARTs can't be restored, and they should not need it */
@@ -8437,6 +8453,14 @@ void apple_dart_clear_host_resumes(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_clear_host_resumes);
 
+bool apple_dart_is_host_resumed(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart && dart->host_resumes;
+}
+EXPORT_SYMBOL_GPL(apple_dart_is_host_resumed);
+
 /* The host's port is up again: ungate the DART and restore what it saved. */
 int apple_dart_host_resume(struct device *dev)
 {
@@ -8495,6 +8519,31 @@ int apple_dart_state_restore(struct device *dev)
 	return apple_dart_resume(dev);
 }
 EXPORT_SYMBOL_GPL(apple_dart_state_restore);
+
+int apple_dart_set_pmp_sleep(struct device_node *np)
+{
+	struct platform_device *pdev;
+	struct apple_dart *dart;
+
+	if (!np)
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+	if (pdev->dev.driver != &apple_dart_driver.driver) {
+		put_device(&pdev->dev);
+		return -EPROBE_DEFER;
+	}
+	dart = platform_get_drvdata(pdev);
+	if (!dart) {
+		put_device(&pdev->dev);
+		return -EPROBE_DEFER;
+	}
+	dart->pmp_sleep_managed = true;
+	put_device(&pdev->dev);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_set_pmp_sleep);
 
 /*
  * A firmware-driven sleep takes the DARTs in the noirq phase, which every device finishes
@@ -8578,6 +8627,8 @@ static int apple_dart_system_suspend(struct device *dev)
 
 	if (READ_ONCE(dart->port_reset_held))
 		return -EBUSY;
+	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
+		return 0;
 	if (!dart->live_mtp)
 		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_suspend(dev);
 	/*
@@ -8600,6 +8651,8 @@ static int apple_dart_system_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
+		return 0;
 	if (!dart->live_mtp)
 		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_resume(dev);
 	if (!dart->live_mtp_sleep)
@@ -8624,7 +8677,8 @@ static __maybe_unused int apple_dart_sys_suspend_noirq(struct device *dev)
 		return 0;
 	}
 	/* Kept running by .suspend above: no runtime suspend, which refuses a live MTP. */
-	if (dart->live_mtp_sleep)
+	if (dart->live_mtp_sleep ||
+	    (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated)))
 		return 0;
 
 	return pm_suspend_via_firmware() ? pm_runtime_force_suspend(dev) : 0;
@@ -8640,6 +8694,21 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 	}
 	if (dart->live_mtp_sleep)
 		return 0;
+	if (dart->pmp_sleep_managed) {
+		int ret = apple_sleep_pmp_wake_error();
+
+		/*
+		 * Keep the original suspend snapshot and runtime PM reference
+		 * until a later firmware wake restores the PMP power words.
+		 */
+		if (ret) {
+			scoped_guard(spinlock_irqsave, &dart->lock)
+				WRITE_ONCE(dart->pmp_wake_gated, true);
+			return pm_resume_via_firmware() ? ret : 0;
+		}
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			WRITE_ONCE(dart->pmp_wake_gated, false);
+	}
 	return pm_suspend_via_firmware() ? apple_dart_resume_noirq(dev) : 0;
 }
 

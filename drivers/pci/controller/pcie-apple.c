@@ -648,6 +648,7 @@ struct apple_radio_sleep;
 struct apple_pcie {
 	struct mutex		lock;
 	struct device		*dev;
+	bool			t8122_native;
 	void __iomem            *base;
 	void __iomem		*fabric_base;
 	void __iomem		*debug_base;
@@ -791,6 +792,7 @@ struct apple_pcie_port {
 	bool			started;
 	bool			needs_stop;
 	bool			link_failed;
+	bool			sleep_clock_failed;
 	bool			irq_disabled;
 	void __iomem		*intr2axi;	/* adopt_link: this port's */
 	u8			adopted_bus;	/* adopt_link: the secondary bus */
@@ -1420,7 +1422,7 @@ static void apple_pcie_port_enable_irq(struct apple_pcie_port *port)
 {
 	unsigned long flags;
 
-	if (!port->irq_disabled)
+	if (!port->irq_disabled || port->sleep_clock_failed)
 		return;
 
 	raw_spin_lock_irqsave(&port->irq_lock, flags);
@@ -4741,6 +4743,8 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 	port = apple_pcie_get_port(pdev);
 	if (!port)
 		return 0;
+	if (port->sleep_clock_failed)
+		return -ENODEV;
 
 	dev_dbg(&pdev->dev, "added to bus %s, index %d\n",
 		pci_name(pdev->bus->self), port->idx);
@@ -4830,7 +4834,7 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 	int idx;
 
 	port = apple_pcie_get_port(pdev);
-	if (!port || port->pcie->hw->adopt_link)
+	if (!port || port->pcie->hw->adopt_link || port->sleep_clock_failed)
 		return;
 
 	mutex_lock(&port->pcie->lock);
@@ -4868,6 +4872,7 @@ static int apple_pcie_init(struct pci_config_window *cfg)
 	if (WARN_ON(!pcie))
 		return -ENOENT;
 	pcie->cfg = cfg;
+	pcie->t8122_native = of_device_is_compatible(dev->of_node, "apple,t8122-pcie");
 
 	for_each_available_child_of_node_scoped(dev->of_node, of_port) {
 		ret = apple_pcie_setup_port(pcie, of_port);
@@ -4885,6 +4890,23 @@ static int apple_pcie_init(struct pci_config_window *cfg)
 	apple_pcie_tunnel_wait_ready(pcie);
 
 	return 0;
+}
+
+static bool apple_pcie_t8122_config_blocked(struct apple_pcie *pcie, struct pci_bus *bus,
+					    unsigned int devfn)
+{
+	unsigned long failed;
+
+	if (!pcie->t8122_native)
+		return false;
+	failed = apple_sleep_t8122_failed_ports();
+	if (!failed)
+		return false;
+	while (bus->parent) {
+		devfn = bus->self->devfn;
+		bus = bus->parent;
+	}
+	return failed & BIT(PCI_SLOT(devfn));
 }
 
 /*
@@ -4917,6 +4939,8 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 	struct apple_pcie_port *port;
 
 	if (READ_ONCE(pcie->cio_changed))
+		return NULL;
+	if (apple_pcie_t8122_config_blocked(pcie, bus, devfn))
 		return NULL;
 	if (!apple_radio_config_allowed(pcie))
 		return NULL;
@@ -9030,6 +9054,38 @@ static int apple_pcie_resume_early(struct device *dev)
 	return 0;
 }
 
+static void apple_pcie_disconnect_failed_t8122_ports(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_port *port;
+	unsigned long failed;
+
+	if (!pcie->t8122_native)
+		return;
+	failed = apple_sleep_t8122_failed_ports();
+	if (!failed)
+		return;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct pci_dev *root;
+
+		if (!(failed & BIT(port->idx)))
+			continue;
+		port->sleep_clock_failed = true;
+		port->hib_link_up = false;
+		port->hib_cold = false;
+		apple_pcie_port_disable_irq(port);
+		if (!bridge->bus)
+			continue;
+		root = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+		if (!root)
+			continue;
+		pci_dev_set_disconnected(root, NULL);
+		if (root->subordinate)
+			pci_walk_bus(root->subordinate, pci_dev_set_disconnected, NULL);
+		pci_dev_put(root);
+	}
+}
+
 static int apple_pcie_resume_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -9038,6 +9094,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 
 	/* The domain's hold for the sleep ends first, whatever follows. */
 	apple_pcie_release_domains(pcie);
+	apple_pcie_disconnect_failed_t8122_ports(pcie);
 	if (pcie->cio_prepared) {
 		ret = apple_pcie_cio_resume(pcie);
 		if (!ret)
@@ -10877,6 +10934,8 @@ static int apple_pcie_resume(struct device *dev)
 		return 0;
 	}
 	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port->sleep_clock_failed)
+			continue;
 		if (!port->hib_link_up) {
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
@@ -10931,6 +10990,9 @@ static int apple_pcie_prepare(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	int ret;
+
+	if (pcie && pcie->t8122_native && apple_sleep_t8122_failed_ports())
+		return -EIO;
 
 	/*
 	 * A host-owned PCIe-C DART sleeps only inside the NHI's deep-sleep
