@@ -111,7 +111,7 @@ struct gp100_clk {
 	struct gp100_clk_plan staged;
 };
 
-static bool
+bool
 gp100_clk_is_pinned(struct nvkm_clk *base)
 {
 	int ustate = power_supply_is_system_supplied()
@@ -566,7 +566,7 @@ gp100_clk_apply_plan(struct gp100_clk *clk, const struct gp100_clk_plan *plan,
 	return 0;
 }
 
-static void
+void
 gp100_clk_enforce_guard(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);

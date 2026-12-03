@@ -130,7 +130,7 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 		norm = GP100_PMU_BUSY_NORM_MAX;
 		nvkm_wr32(device, GP100_PMU_IDLE_INTR_STATUS, 1);
 	} else if (!total_cycles || busy_cycles > total_cycles) {
-		norm = 0;
+		norm = GP100_PMU_BUSY_NORM_MAX;
 	} else {
 		norm = (u32)div64_u64(busy_cycles * GP100_PMU_BUSY_NORM_MAX,
 				      total_cycles);
@@ -212,8 +212,12 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 
 	base = df->clk;
 
-	/* Respect explicit user pstate pins from debugfs or NvClkMode. */
-	if (READ_ONCE(base->ustate_ac) >= 0 || READ_ONCE(base->ustate_dc) >= 0) {
+	/*
+	 * Respect an explicit user pstate pin for the active power source
+	 * only, while keeping the thermal and live VFE ceiling guard running.
+	 */
+	if (gp100_clk_is_pinned(base)) {
+		gp100_clk_enforce_guard(base);
 		ret = gp100_devfreq_get_cur_freq(dev, freq);
 		if (!ret)
 			*freq = gp100_devfreq_account_opp(df, *freq);
@@ -223,6 +227,7 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 	gpc2_req_khz = (u32)div_u64(*freq, 500U);
 	ret = gp100_clk_set_gpc_khz(base, gpc2_req_khz, &actual_khz);
 	if (ret == -EBUSY) {
+		gp100_clk_enforce_guard(base);
 		ret = gp100_devfreq_get_cur_freq(dev, freq);
 		if (!ret)
 			*freq = gp100_devfreq_account_opp(df, *freq);
