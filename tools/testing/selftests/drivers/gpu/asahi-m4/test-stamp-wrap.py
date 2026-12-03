@@ -987,13 +987,13 @@ mod queue_proof {
         descriptor.set(manager::COUNTER,counter.va);
         SharedComputeUma{counter,descriptor}
     };
-    // Two flights of one manager across pipes 0 and 1 (counter 3 under the hold, COMPLETED
+    // Two flights of one manager across pipes 0 and 1 (counter 2, COMPLETED
     // lagging at 1 as a cached record can): the pipe-1 flight retires Full while pipe 0 runs.
     let mut f=firmware(false,1);
-    f.engine.flights[0].job.resources.compute_uma=Some(mk_uma(3,1));
+    f.engine.flights[0].job.resources.compute_uma=Some(mk_uma(2,1));
     let mut second=firmware(false,2).engine.flights.pop().unwrap();
     second.compute_pipe=1;
-    second.job.resources.compute_uma=Some(mk_uma(3,1));
+    second.job.resources.compute_uma=Some(mk_uma(2,1));
     f.graph.compute[1].fw_stamp.set(0,u64::from(second.target));
     f.graph.compute[1].user_stamp.set(0,u64::from(second.target));
     f.engine.target[1]=second.target;

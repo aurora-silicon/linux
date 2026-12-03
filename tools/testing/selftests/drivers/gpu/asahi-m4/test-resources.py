@@ -4652,8 +4652,8 @@ pub mod g16 {
 
     // Compute UMA residency (slots.rs `bind_compute_uma`): the 26B123 firmware binds a manager by
     // loading its record only, never writes a displaced binding back, and saves a manager (copying
-    // the hardware cursors into its record) only at a completion with COMPLETED == *counter, which
-    // the in-flight hold prevents for shared managers.
+    // the hardware cursors into its record) only at a completion with COMPLETED == *counter. The
+    // counter is the submission count, so a drained manager is saved and unbound.
     mod uma_residency {
         use super::*;
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -4677,7 +4677,7 @@ pub mod g16 {
             let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, slot, 0).unwrap();
             (u, v, bind, live)
         }
-        // prefix_compute + the publication closure (counter under the in-flight hold) +
+        // prefix_compute + the publication closure (counter at the submissions) +
         // note_compute_uma_published.
         pub(super) fn publish(s: &mut Slots, u: &Uma, count: u32) -> Option<Claims> {
             let rec = s.bind_compute_uma(u).unwrap()?;
@@ -4685,19 +4685,15 @@ pub mod g16 {
             c.uma_rec = rec as u8;
             c.uma_slot = u.uma_slot_idx as u8;
             let sub = u.submitted.load(Ordering::Acquire).checked_add(u64::from(count)).unwrap();
-            let held = sub.checked_add(1).unwrap();
             u.submitted.store(sub, Ordering::Release);
-            u.counter.w64(0, held).unwrap();
+            u.counter.w64(0, sub).unwrap();
             s.note_compute_uma_published(&c, u, count);
             Some(c)
         }
-        // poll::retire_oldest: a drained manager drops its counter to its submissions.
+        // poll::retire_oldest; whether that drained the manager.
         pub(super) fn retire(s: &mut Slots, u: &SharedComputeUma, c: &Claims, count: u32) -> bool {
-            let drained = s.retire_compute_uma(c, u, count);
-            if drained {
-                u.counter.w64(0, u.submitted.load(Ordering::Acquire)).unwrap();
-            }
-            drained
+            s.retire_compute_uma(c, u, count);
+            u.outstanding() == 0
         }
         // The record the host built for `u` before publishing `published` commands: the manager
         // image with the cursors at their seed and COMPLETED at the earlier submissions.
@@ -4749,16 +4745,15 @@ pub mod g16 {
             let mut s = Slots::new().unwrap();
             let (a, _va, _ba, _la) = new_uma(3001, 5);
             let (b, _vb, _bb, _lb) = new_uma(3002, 5);
-            // A runs under the hold: the firmware keeps it bound and never saves it. Its
-            // returns wrap around the ring into the seed.
+            // A's returns wrap around the ring into the seed.
             let ca = publish(&mut s, &a, 2).unwrap();
             let ra = ca.uma_rec;
             assert_rebuilt(&a, ra as usize, 2);
-            assert_eq!(rd64(&a.counter, 0), 3);
+            assert_eq!(rd64(&a.counter, 0), 2);
             wrap_on_gpu(&a, 64);
             a.page_list.w64(0, 0).unwrap();
             assert!(retire(&mut s, &a, &ca, 2), "drained");
-            assert_eq!(rd64(&a.counter, 0), 2, "counter back at the submissions");
+            assert_eq!(rd64(&a.counter, 0), 2, "counter at the submissions");
             // B (a 33rd VM sharing the slot) binds a record the slot table does not name,
             // displacing A's binding: A's cursors are lost with it.
             let cb = publish(&mut s, &b, 1).unwrap();
@@ -4775,7 +4770,7 @@ pub mod g16 {
             assert_eq!(writes(&a.pool_state) - before.0, a.seeds as usize * 8 + 8, "whole freelist reseeded");
             assert_eq!(writes(&a.page_list) - before.1, (a.seeds / g16::rt::SEEDS_PER_ROW) as usize * 8, "every pool row");
             assert_eq!(rd64(&a.pool_state, (g16::rt::freelist_records(a.seeds) as usize - 1) * 8), 0);
-            assert_eq!(rd64(&a.counter, 0), 4);
+            assert_eq!(rd64(&a.counter, 0), 3);
             assert!(retire(&mut s, &a, &ca2, 1));
             // B returns after A: rebuilt as well. Its returns stayed short of the end of the
             // ring, so its freelist still holds the seed and only its record and rows are
@@ -4801,17 +4796,17 @@ pub mod g16 {
             let c2 = publish(&mut s, &a, 3).unwrap();
             assert_eq!(c2.uma_rec, c1.uma_rec);
             assert_eq!(uma_writes(&a), w);
-            assert_eq!(rd64(&a.counter, 0), 5);
+            assert_eq!(rd64(&a.counter, 0), 4);
             assert!(!retire(&mut s, &a, &c1, 1));
-            assert_eq!(rd64(&a.counter, 0), 5, "still held while commands run");
+            assert_eq!(rd64(&a.counter, 0), 4, "past COMPLETED while commands run");
             assert!(retire(&mut s, &a, &c2, 3));
             assert_eq!(rd64(&a.counter, 0), 4);
-            // Drained and still bound in this residency generation: one job at a time keeps
-            // the binding with no host write to the record, freelist or pool rows.
+            // Drained and current in this residency generation: one job at a time keeps
+            // the record with no host write to the record, freelist or pool rows.
             for n in 0..4u64 {
                 let c = publish(&mut s, &a, 1).unwrap();
                 assert_eq!(c.uma_rec, c1.uma_rec);
-                assert_eq!(rd64(&a.counter, 0), 6 + n);
+                assert_eq!(rd64(&a.counter, 0), 5 + n);
                 assert!(retire(&mut s, &a, &c, 1));
                 assert_eq!(rd64(&a.counter, 0), 5 + n);
             }
@@ -5054,18 +5049,18 @@ pub mod g16 {
             let mut f1 = publish(&mut s, &a, 1).unwrap();
             f1.uma_private = 1u32 << 6;
             s.note_private_uma_published(&f1);
-            assert_eq!(rd64(&a.counter, 0), 2);
+            assert_eq!(rd64(&a.counter, 0), 1);
             // Flight 2: one more shared command of A.
             let f2 = publish(&mut s, &a, 1).unwrap();
             assert_eq!(f2.uma_rec, f1.uma_rec);
             assert_eq!(a.outstanding(), 2);
-            assert_eq!(rd64(&a.counter, 0), 3);
+            assert_eq!(rd64(&a.counter, 0), 2);
             assert!(!s.compute_uma_private_ready(1), "A's commands are in flight in slot 1");
             assert!(s.compute_uma_private_ready(6));
             assert_eq!(s.bind_compute_uma(&c).unwrap(), None, "the SCS unit holds slot 6");
             // Flight 2 retires first (another pipe): A is not drained, its counter stays.
             assert!(!retire(&mut s, &a, &f2, 1));
-            assert_eq!((a.outstanding(), rd64(&a.counter, 0)), (1, 3));
+            assert_eq!((a.outstanding(), rd64(&a.counter, 0)), (1, 2));
             assert!(!s.compute_uma_private_ready(1));
             // Flight 1 retires: A drains, the SCS unit leaves slot 6.
             assert!(retire(&mut s, &a, &f1, 1));

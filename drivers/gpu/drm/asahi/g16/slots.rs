@@ -780,8 +780,8 @@ enum UmaBound {
     Private,
 }
 
-/// The shared manager bound in a slot. Its commands run under the in-flight hold, so the
-/// firmware never saves it: its allocator cursors are only in the hardware, never in its record.
+/// The shared manager that last ran in a slot: its record holds its allocator cursors, saved when
+/// its last command completed, and nothing replaced it in the slot since.
 #[derive(Copy, Clone)]
 struct UmaLive {
     id: u64,
@@ -886,17 +886,17 @@ pub(crate) struct ComputeOwners {
     /// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
     retained_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UMA_SLOTS],
     /// Compute UMA residency per hardware slot ([`Slots::bind_compute_uma`]): what the firmware
-    /// slot table names, the shared manager bound there with its cursors in the hardware, and
-    /// the shared and private (SCS) commands in flight there. Only identities and counts are
-    /// kept: no VM storage stays alive for the ledger.
+    /// slot table named last, the shared manager that ran there last, and the shared and private
+    /// (SCS) commands in flight there. Only identities and counts are kept: no VM storage stays
+    /// alive for the ledger.
     uma_bound: [UmaBound; sizes::COMPUTE_UMA_SLOTS],
     uma_live: [Option<UmaLive>; sizes::COMPUTE_UMA_SLOTS],
     uma_shared_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
     uma_private_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
-    /// Advanced whenever the hardware allocator state of bound managers may be gone
+    /// Advanced whenever the saved cursors of shared managers are no longer used
     /// ([`Slots::invalidate_compute_uma`]).
     uma_live_gen: u64,
-    /// A shared manager was bound since the last advance of [`Self::uma_live_gen`].
+    /// A shared manager ran since the last advance of [`Self::uma_live_gen`].
     uma_held: bool,
     /// Advanced whenever no drained shared freelist is trusted to hold its seed, whatever it
     /// shows ([`super::resources::SharedComputeUmaInner::init_record`]): after a system sleep
@@ -2059,17 +2059,16 @@ impl Slots {
     /// retirement on the slot repolls publication). [`Self::note_compute_uma_published`]
     /// records the use once it is visible.
     ///
-    /// Every shared command is published under the in-flight hold, so the firmware never saves a
-    /// shared manager: while it is bound its allocator cursors are only in the hardware, and
-    /// binding another record or descriptor in the slot drops them. So, in order:
-    /// - The manager is still bound in this residency generation (its own commands are in
-    ///   flight, or it drained and nothing since could have dropped the hardware state: see
+    /// The firmware saves and unbinds a shared manager when its last command completes, so a
+    /// slot whose commands all retired holds no binding: its next user binds afresh. So, in order:
+    /// - The manager's record is current in this residency generation (its own commands are in
+    ///   flight, or it drained and nothing since displaced or invalidated it: see
     ///   [`Self::invalidate_compute_uma`]): keep its record and write nothing.
     /// - Commands of another user of the slot (a private SCS unit, or this manager while its
     ///   binding is uncertain) are in flight: wait. Another VM's manager never runs in the slot
     ///   at the same time (the engine's UMA conflict check).
-    /// - Otherwise its cursors are gone (displaced, or lost over an idle power-down, a sleep or
-    ///   a recovery): rebuild a record the slot table does not name
+    /// - Otherwise its saved cursors are not used (displaced, or an idle power-down, a sleep or
+    ///   a recovery since): rebuild a record the slot table did not name last
     ///   ([`super::resources::SharedComputeUmaInner::init_record`] restarts the cursors and
     ///   COMPLETED together, and reseeds the drained freelist only if it may no longer hold
     ///   its seed).
@@ -2135,7 +2134,7 @@ impl Slots {
     }
 
     /// Records a visible publication of private (SCS) commands in the slots `f.uma_private`:
-    /// each binds its own descriptor there, displacing the shared manager bound there.
+    /// each binds its own descriptor there, after the shared manager there was saved.
     pub(crate) fn note_private_uma_published(&mut self, f: &Claims) {
         let c = &mut self.compute;
         let mut mask = f.uma_private & COMPUTE_UMA_MASK;
@@ -2148,26 +2147,23 @@ impl Slots {
         }
     }
 
-    /// Records the clean retirement of a flight whose `count` commands used `shared`. Returns
-    /// whether that drained the manager, so its counter has to drop from the in-flight hold to
-    /// its submission count. The manager stays bound, with its cursors in the hardware, until
-    /// another record or descriptor takes the slot. Aborted flights never come here: their slot
-    /// stays quarantined with the manager and their commands stay counted for good, so
-    /// `publish_prefix_body` fails a job naming a quarantined slot before it waits on these
-    /// counts, and no shared or private command publishes there again.
+    /// Records the clean retirement of a flight whose `count` commands used `shared`. Aborted
+    /// flights never come here: their slot stays quarantined with the manager and their commands
+    /// stay counted for good, so `publish_prefix_body` fails a job naming a quarantined slot
+    /// before it waits on these counts, and no shared or private command publishes there again.
     pub(crate) fn retire_compute_uma(
         &mut self,
         f: &Claims,
         shared: &super::resources::SharedComputeUma,
         count: u32,
-    ) -> bool {
+    ) {
         let (slot, rec) = (f.uma_slot as usize, f.uma_rec as usize);
         if rec >= UMA_RECORDS || slot >= sizes::COMPUTE_UMA_SLOTS || slot != shared.uma_slot_idx {
-            return false;
+            return;
         }
         let c = &mut self.compute;
         c.uma_shared_flights[slot] = c.uma_shared_flights[slot].saturating_sub(count);
-        shared.note_retired(count)
+        shared.note_retired(count);
     }
 
     /// Records the clean retirement of a flight with private (SCS) commands in the slots
@@ -2186,9 +2182,8 @@ impl Slots {
         }
     }
 
-    /// The hardware allocator state of bound shared managers may be gone: the GPU may have
-    /// powered down while idle. Trust none of them: each rebuilds a record the slot table does
-    /// not name once its own commands have retired.
+    /// The GPU may have powered down while idle. Trust no shared manager's saved cursors: each
+    /// rebuilds a record the slot table did not name last once its own commands have retired.
     pub(crate) fn invalidate_compute_uma(&mut self) {
         let c = &mut self.compute;
         c.uma_live_gen = c.uma_live_gen.wrapping_add(1);
@@ -2208,8 +2203,7 @@ impl Slots {
         self.compute.uma_seed_gen = self.compute.uma_seed_gen.wrapping_add(1);
     }
 
-    /// Whether a shared manager may be bound with its cursors only in the hardware: one was
-    /// bound since the last [`Self::invalidate_compute_uma`].
+    /// Whether a shared manager ran since the last [`Self::invalidate_compute_uma`].
     pub(crate) fn compute_uma_held(&self) -> bool {
         self.compute.uma_held
     }
