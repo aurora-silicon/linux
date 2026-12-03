@@ -26,6 +26,7 @@
 #include <linux/minmax.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_fourcc.h>
@@ -48,7 +49,10 @@
 
 #include "afk.h"
 #include "dcp.h"
+#include "dcp-sdr-edid.h"
+#include "dptx-service.h"
 #include "dptxep.h"
+#include "epic/dpavservep.h"
 #include "iomfb_m4.h"
 
 #include "dcp-m4-profile.h"
@@ -183,6 +187,16 @@ struct iomfb_m4 {
 	bool external; /* an adopted external DCP: no panel */
 	/* AFK endpoints started on an adopted external DCP, by endpoint - 0x20. */
 	struct apple_dcp_afkep *probe_ep[0x20];
+	/*
+	 * The sink's dcpav-service-epic on EP 0x28, the one last announced,
+	 * and how many were: the firmware announces a new one for each sink
+	 * and after each restart (state_lock)
+	 */
+	struct apple_epic_service *ext_avserv;
+	unsigned int ext_avserv_gen;
+	/* Probes again while the firmware has not read the sink yet (state_lock). */
+	struct delayed_work ext_edid_retry;
+	unsigned int ext_edid_retries;
 	bool display_off; /* setPowerState(0) while blanked, until the next frame */
 	u64 display_off_cycles;
 	s64 display_off_us, display_off_us_max, display_on_us, display_on_us_max;
@@ -194,9 +208,19 @@ struct iomfb_m4 {
 	 */
 	bool gate_capable;
 	bool gated;
-	/* External: its firmware (0) and display (1) DARTs, and stopped for a deep sleep. */
+	/* External: its firmware (0) and display (1) DARTs, and stopped for sleep or idle. */
 	struct apple_dart_cio *ext_darts[2];
 	bool ext_stopped;
+	struct delayed_work ext_idle_work;
+	bool ext_idle_capable;
+	bool ext_idle_armed;
+	bool ext_idle_held;
+	bool ext_idle_stopping;
+	bool ext_idle_stopped;
+	bool ext_dptx_live;
+	bool ext_route_ready;
+	bool ext_idle_closed;
+	unsigned int ext_idle_delay_ms;
 	struct delayed_work gate_work;
 	u64 gate_cycles;
 	s64 gate_off_us, gate_on_us;
@@ -222,6 +246,28 @@ struct iomfb_m4 {
 	bool ext_dart_down;
 	/* ... since a system sleep (no D572(1) since) */
 	bool ext_dart_since_sleep;
+	/*
+	 * Its display was released for a deep sleep with the cable left in
+	 * (dcp.c), and is connected again after the wake in the background:
+	 * the DRM replay waits for that (iomfb_m4_ext_relink_wait()).
+	 * Meanwhile, until iomfb_m4_ext_relink_end(), its connector stays as
+	 * it was: connected, its hotplugs held, its modes those of the link it
+	 * had (ext_hold_capacity).
+	 */
+	bool ext_relink;
+	u64 ext_hold_capacity;
+	/*
+	 * Its reconnect under way after the wake (armed), and the display
+	 * found gone meanwhile (lost): the replay stops waiting for it. Both
+	 * set under the owner's hpd_mutex, as its cable state is.
+	 */
+	bool ext_relink_armed, ext_relink_lost;
+	/*
+	 * From PM_SUSPEND_PREPARE, the DRM layer ends a hold for this sleep
+	 * at PM_POST_SUSPEND (iomfb_m4_ext_relink_own()); without that, no
+	 * hold starts.
+	 */
+	bool ext_relink_owned;
 	/* The external PIODMA child, kept once created; ->piodma once usable */
 	struct platform_device *ext_piodma;
 	/* The display DART's state was found lost after a D572(1) */
@@ -238,6 +284,14 @@ struct iomfb_m4 {
 	struct mutex ext_modes_lock; /* ext_modes, ext_mode_count, ext_pref*, ext_logged_* */
 	struct iomfb_m4_ext_mode *ext_modes;
 	unsigned int ext_mode_count;
+	/*
+	 * Its EDID as the connector publishes it (iomfb_m4_ext_edid()), with
+	 * the link generation (ext_link_gen) and the AV service it was read
+	 * in, also under ext_modes_lock
+	 */
+	const struct drm_edid *ext_edid;
+	int ext_edid_link_gen;
+	unsigned int ext_edid_avserv_gen;
 	/*
 	 * The sink generation, which a released route moves on (words received
 	 * before carry the old one and publish nothing); whether a
@@ -259,6 +313,10 @@ struct iomfb_m4 {
 	int ext_logged_pick;
 };
 
+/* Power down an unused external DCP after this long with no active route. */
+#define DCP_M4_EXT_IDLE_DELAY_MS	5000
+#define DCP_M4_EXT_IDLE_MAX_DELAY_MS	60000
+
 static void dcp_m4_runtime_wake(struct iomfb_m4 *dcp);
 struct dcp_m4_runtime;
 static void dcp_m4_ext_async_work(struct work_struct *work);
@@ -266,6 +324,8 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on);
 static int iomfb_m4_power_gate(struct iomfb_m4 *dcp);
 static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp);
 static void iomfb_m4_gate_work(struct work_struct *work);
+static void iomfb_m4_ext_idle_work(struct work_struct *work);
+static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *dcp, unsigned int delay_ms);
 static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word);
 
 static int dcp_m4_dart_check(struct device *dev)
@@ -323,8 +383,12 @@ static bool dcp_m4_reserved(struct iomfb_m4 *dcp, u64 pa, size_t size, bool oslo
 	return found;
 }
 
+static void iomfb_m4_ext_afk_block_tx(struct iomfb_m4 *dcp, unsigned int count);
+
 static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 {
+	/* Pairs with smp_store_release() in dptxep_init_desktop(). */
+	struct apple_dcp_afkep *dptxep = smp_load_acquire(&dcp->owner->dptxep);
 	unsigned long flags;
 	bool first;
 
@@ -333,12 +397,20 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 	if (first)
 		dcp->error = error;
 	dcp->ready = false;
+	spin_lock(&dcp->owner->afk_tx_lock);
 	WRITE_ONCE(dcp->owner->crashed, true);
+	dcp->owner->afk_tx_closed = true;
+	spin_unlock(&dcp->owner->afk_tx_lock);
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (dcp->external)
+		iomfb_m4_ext_afk_block_tx(dcp,
+					  ARRAY_SIZE(dcp->probe_ep) + 1);
 	if (first)
 		dev_err(dcp->dev, "Retained DCP session quarantined: %d\n", error);
 	complete_all(&dcp->reply);
 	dcp_m4_runtime_wake(dcp);
+	if (dptxep)
+		wake_up_all(&dptxep->service_wq);
 }
 
 static int dcp_m4_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -423,7 +495,12 @@ static void dcp_m4_crashed(void *cookie, const void *log, size_t size)
 	dcp_m4_failed(dcp, -EIO);
 }
 
-static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
+/*
+ * Handle all application endpoints synchronously in RTKit's early receive path
+ * into pre-allocated rings so RTKit never allocates per-message receive work
+ * (which could silently drop an AFK or IOMFB word under GFP_ATOMIC pressure).
+ */
+static bool dcp_m4_receive_early(void *cookie, u8 endpoint, u64 message)
 {
 	struct iomfb_m4 *dcp = cookie;
 	unsigned long flags;
@@ -433,20 +510,25 @@ static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
 	if (endpoint != DCP_M4_ENDPOINT) {
 		struct apple_dcp_afkep *ep = NULL;
 
-		if (dcp->external && endpoint == DPTX_ENDPOINT)
-			ep = READ_ONCE(dcp->owner->dptxep);
-		else if (dcp->external && endpoint >= 0x20 && endpoint < 0x40)
-			ep = READ_ONCE(dcp->probe_ep[endpoint - 0x20]);
+		if (dcp->external && endpoint == DPTX_ENDPOINT) {
+			/* Pairs with smp_store_release() in dptxep_init_desktop(). */
+			ep = smp_load_acquire(&dcp->owner->dptxep);
+		} else if (dcp->external && endpoint >= 0x20 && endpoint < 0x40) {
+			/* Pairs with smp_store_release() in dcp_m4_probe_endpoints(). */
+			ep = smp_load_acquire(&dcp->probe_ep[endpoint - 0x20]);
+		}
 		if (ep) {
-			afk_receive_message(ep, message);
-			return;
+			ret = afk_receive_message_early(ep, message);
+			if (ret && ret != -ESHUTDOWN)
+				dcp_m4_failed(dcp, ret);
+			return true;
 		}
 		dcp_m4_failed(dcp, -EPROTO);
-		return;
+		return true;
 	}
 	if (READ_ONCE(dcp->runtime)) {
 		dcp_m4_runtime_receive(dcp, message);
-		return;
+		return true;
 	}
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	ret = dcp_m4_ready_notification(message, dcp->init_sent, dcp->ready_word);
@@ -457,10 +539,17 @@ static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
 		dcp_m4_failed(dcp, ret);
 	else if (ret == 1)
 		complete_all(&dcp->reply);
+	return true;
+}
+
+static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
+{
+	dcp_m4_receive_early(cookie, endpoint, message);
 }
 
 static const struct apple_rtkit_ops dcp_m4_rtkit_ops = {
 	.recv_message = dcp_m4_receive,
+	.recv_message_early = dcp_m4_receive_early,
 	.crashed = dcp_m4_crashed,
 	.shmem_setup = dcp_m4_shmem_setup,
 	.shmem_destroy = dcp_m4_shmem_destroy,
@@ -805,9 +894,10 @@ out:
  * confirmed swap shows it (given-up swaps that may still show it are in
  * ext_lost_swap); pinned: its unmap failed, kept until reboot.
  */
-#define DCP_M4_EXT_WINDOWS	6
+#define DCP_M4_EXT_WINDOWS	8
 struct dcp_m4_ext_window {
 	u64 dva;
+	size_t cap;
 	void *key;
 	void (*put)(void *key);
 	unsigned int count;
@@ -1686,8 +1776,14 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 			WRITE_ONCE(r->ext_restore_dart, on);
 		WRITE_ONCE(r->dcp->ext_dart_down, !on);
 		/* A sleep's preparation may wait for it (iomfb_m4_ext_sleep_prepare()). */
-		if (!on)
+		if (!on) {
 			wake_up_all(&r->dcp->ext_settle_wq);
+			if (!r->ext_sleeping && !r->dcp->ext_idle_armed &&
+			    !r->dcp->ext_idle_stopping) {
+				r->dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+				iomfb_m4_ext_idle_arm_locked(r->dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			}
+		}
 		if (on)
 			r->dcp->ext_dart_since_sleep = false;
 		dev_dbg(r->dcp->dev, "D572 powerUpDART(%u)\n", on);
@@ -1814,6 +1910,9 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 			WRITE_ONCE(r->dcp->ext_sink, !!connected);
 			t8132_ext_drm_hotplug(r->dcp->dev);
 		}
+		/* A replay waiting for the link (iomfb_m4_ext_relink_wait()). */
+		if (connected)
+			wake_up_all(&r->dcp->ext_settle_wq);
 		return 0;
 	}
 
@@ -2162,7 +2261,7 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	     !r->power_done || !r->background_done || !dcp->scanout))
 		return -EINVAL;
 	if ((primary && frame && (check(frame) || frame->width != width ||
-				  frame->height != height)) ||
+				  frame->height + frame->dst_y != height)) ||
 	    (upper && dcp_m4_upper_check_on(upper, width, height)))
 		return -EINVAL;
 	/*
@@ -2625,6 +2724,15 @@ static int iomfb_m4_ext_bind_dart(struct iomfb_m4 *dcp, struct device_node *cons
 	return ret;
 }
 
+/* The sink's EDID was not read yet (iomfb_m4_ext_edid()): probe again. */
+static void iomfb_m4_ext_edid_retry_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4,
+					    ext_edid_retry);
+
+	t8132_ext_drm_hotplug(dcp->dev);
+}
+
 int iomfb_m4_init(struct apple_dcp *owner)
 {
 	struct platform_device *pdev = to_platform_device(owner->dev);
@@ -2670,7 +2778,12 @@ int iomfb_m4_init(struct apple_dcp *owner)
 		return -ENOMEM;
 	dcp->owner = owner;
 	dcp->dev = dev;
-	dcp->bw_mailbox = dcp_m4_bw_mailbox(dev);
+	/*
+	 * The 26.6.2 panel path runs without the realtime bandwidth mailbox;
+	 * the slot the DT gives the internal DCP is the firmware-27 backend's.
+	 */
+	if (external)
+		dcp->bw_mailbox = dcp_m4_bw_mailbox(dev);
 	mutex_init(&dcp->lock);
 	mutex_init(&dcp->ext_modes_lock);
 	spin_lock_init(&dcp->state_lock);
@@ -2682,6 +2795,8 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	init_waitqueue_head(&dcp->ext_settle_wq);
 	INIT_DELAYED_WORK(&dcp->idle_cache, iomfb_m4_idle_cache_work);
 	INIT_DELAYED_WORK(&dcp->gate_work, iomfb_m4_gate_work);
+	INIT_DELAYED_WORK(&dcp->ext_idle_work, iomfb_m4_ext_idle_work);
+	INIT_DELAYED_WORK(&dcp->ext_edid_retry, iomfb_m4_ext_edid_retry_work);
 	if (!request_mem_region(res->start, resource_size(res), dev_name(dev))) {
 		ret = -EBUSY;
 		goto release;
@@ -2718,6 +2833,8 @@ int iomfb_m4_init(struct apple_dcp *owner)
 		if (ret)
 			dev_info(dev, "deep sleep with an external display not supported here: %d\n",
 				 ret);
+		dcp->ext_idle_capable = dcp->ext_darts[0] && dcp->ext_darts[1] &&
+					!apple_pmgr_ps_consumer_check(dev);
 	}
 	/* The internal display's power-down: its PMC interface names the rest. */
 	dcp->gate_capable = !external && apple_pmp_j713_board() &&
@@ -2735,8 +2852,9 @@ release:
 
 /*
  * The auxiliary endpoints of an external DCP are started so that the
- * firmware finds them up, but none of their services is used: each one
- * announced is only noted.
+ * firmware finds them up. Of their services only the sink's AV service on
+ * EP 0x28 is used (dcp_m4_avserv_init()); every other one announced is only
+ * noted.
  */
 static void dcp_m4_probe_init(struct apple_epic_service *service, const char *name,
 			      const char *class, s64 unit)
@@ -2746,7 +2864,42 @@ static void dcp_m4_probe_init(struct apple_epic_service *service, const char *na
 		service->ep->endpoint, service->channel, name ?: "", class ?: "", unit);
 }
 
+/* The sink's AV service, which reads its EDID (iomfb_m4_ext_edid()). */
+static void dcp_m4_avserv_init(struct apple_epic_service *service, const char *name,
+			       const char *class, s64 unit)
+{
+	struct iomfb_m4 *dcp = service->ep->dcp->v26_6;
+	unsigned long flags;
+
+	dcp_m4_probe_init(service, name, class, unit);
+	if (service->ep->endpoint != DPAVSERV_ENDPOINT)
+		return;
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	dcp->ext_avserv = service;
+	dcp->ext_avserv_gen++;
+	dcp->ext_edid_retries = 0;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	/* get_modes may already have run without it. */
+	t8132_ext_drm_hotplug(dcp->dev);
+}
+
+static void dcp_m4_avserv_teardown(struct apple_epic_service *service)
+{
+	struct iomfb_m4 *dcp = service->ep->dcp->v26_6;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	if (dcp->ext_avserv == service)
+		dcp->ext_avserv = NULL;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+}
+
 static const struct apple_epic_service_ops dcp_m4_probe_ops[] = {
+	{
+		.name = "dcpav-service-epic",
+		.init = dcp_m4_avserv_init,
+		.teardown = dcp_m4_avserv_teardown,
+	},
 	{
 		.name = "*",
 		.init = dcp_m4_probe_init,
@@ -2784,7 +2937,8 @@ static void dcp_m4_probe_endpoints(struct iomfb_m4 *dcp)
 				 PTR_ERR(ep));
 			continue;
 		}
-		WRITE_ONCE(dcp->probe_ep[eps[i] - 0x20], ep);
+		/* Pairs with smp_load_acquire() in early RX dispatch. */
+		smp_store_release(&dcp->probe_ep[eps[i] - 0x20], ep);
 		ret = afk_start(ep);
 		if (ret)
 			dev_warn(dcp->dev, "endpoint %02x start failed: %d\n", eps[i], ret);
@@ -2792,8 +2946,13 @@ static void dcp_m4_probe_endpoints(struct iomfb_m4 *dcp)
 
 	/* The DPTX port services live on EP 0x2a on this firmware. */
 	ret = dptxep_init_desktop(dcp->owner, DPTX_ENDPOINT);
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "DPTX ports on EP %#x: %d\n", DPTX_ENDPOINT, ret);
+	} else {
+		dcp->ext_dptx_live = true;
+		/* Pairs with smp_load_acquire() in iomfb_m4_ext_route_ready(). */
+		smp_store_release(&dcp->ext_route_ready, true);
+	}
 	dev_dbg(dcp->dev, "DPTX port0 %s, port1 %s\n",
 		dcp->owner->dptxport[0].service ? "bound" : "absent",
 		dcp->owner->dptxport[1].service ? "bound" : "absent");
@@ -2999,6 +3158,9 @@ int iomfb_m4_ext_detect(struct apple_dcp *owner)
 
 	if (!dcp || !dcp->external)
 		return -ENODEV;
+	/* Released for a deep sleep: connected as it was until it is back. */
+	if (READ_ONCE(dcp->ext_relink))
+		return 1;
 	/* A tunnel whose pixel clock was refused cannot show. */
 	return iomfb_m4_external_ready(owner) && READ_ONCE(dcp->ext_sink) &&
 	       !READ_ONCE(owner->tb_clock_refused);
@@ -3017,9 +3179,13 @@ int iomfb_m4_ext_detect(struct apple_dcp *owner)
 /* The DPTX link's capacity in kbit/s at 8b/10b, 0 while not known. */
 static u64 dcp_m4_ext_capacity(struct apple_dcp *owner)
 {
+	struct iomfb_m4 *dcp = owner->v26_6;
 	u32 lanes = READ_ONCE(owner->dptxport[0].lane_count);
 	u32 rate = READ_ONCE(owner->dptxport[0].link_rate);
 
+	/* Released for a deep sleep: the link it had until it is back. */
+	if (dcp && READ_ONCE(dcp->ext_relink))
+		return READ_ONCE(dcp->ext_hold_capacity);
 	return (u64)lanes * rate * 270 * 1000 * 8 / 10;
 }
 
@@ -3229,6 +3395,125 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 }
 
 /*
+ * The EDID the connector publishes, as native26's (dcp_edid_sdr()): this
+ * scanout is 8-bpc RGB SDR, so the sink's colour capabilities, deep colour
+ * and 4:2:0 timings go. The last would otherwise make the probe helper prune
+ * the catalog's mode of a timing the sink lists as 4:2:0 only.
+ */
+static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
+{
+	const struct edid *raw = drm_edid_raw(edid);
+	const struct drm_edid *sdr;
+	size_t size;
+	u8 *copy;
+
+	if (!raw)
+		return ERR_PTR(-EPROTO);
+	size = (raw->extensions + 1) * EDID_LENGTH;
+	copy = kmemdup(raw, size, GFP_KERNEL);
+	if (!copy)
+		return ERR_PTR(-ENOMEM);
+	size = dcp_edid_sdr(copy, size);
+	sdr = size ? drm_edid_alloc(copy, size) : ERR_PTR(-EPROTO);
+	kfree(copy);
+	return sdr ?: ERR_PTR(-ENOMEM);
+}
+
+/* A copy of the sink's kept EDID if it was read on link @link_gen, else NULL. */
+static const struct drm_edid *iomfb_m4_ext_edid_kept(struct iomfb_m4 *dcp, int link_gen)
+{
+	lockdep_assert_held(&dcp->ext_modes_lock);
+	if (!dcp->ext_edid || dcp->ext_edid_link_gen != link_gen)
+		return NULL;
+	return drm_edid_dup(dcp->ext_edid) ?: ERR_PTR(-ENOMEM);
+}
+
+/*
+ * The sink's EDID for the connector's properties: its name, size and the
+ * like. Its modes stay the firmware's catalog (iomfb_m4_ext_get_modes()).
+ * It is read once for each announcement of the sink's AV service and kept
+ * while the sink's link stays (ext_link_gen): when a read fails, or there is
+ * no service (none yet after a restart, or a stopped or failed session,
+ * which nothing is read from), the kept one is given, so that a relink or a
+ * resume does not take it from the connector meanwhile. -ENODEV with
+ * neither; the firmware may also not have read the sink yet.
+ */
+const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	struct apple_epic_service *service = NULL;
+	const struct drm_edid *edid, *read, *old = NULL;
+	struct dcp_m4_runtime *r;
+	unsigned int avserv_gen;
+	unsigned long flags;
+	int link_gen;
+
+	/* Pairs with the release store of dcp->runtime in startup. */
+	r = dcp && dcp->external ? smp_load_acquire(&dcp->runtime) : NULL;
+	if (!r)
+		return ERR_PTR(-ENODEV);
+	link_gen = atomic_read(&r->ext_link_gen);
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	avserv_gen = dcp->ext_avserv_gen;
+	if (!dcp->error && !READ_ONCE(dcp->gated))
+		service = afk_service_get(dcp->ext_avserv);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+
+	mutex_lock(&dcp->ext_modes_lock);
+	edid = (!service || dcp->ext_edid_avserv_gen == avserv_gen) ?
+	       iomfb_m4_ext_edid_kept(dcp, link_gen) : NULL;
+	mutex_unlock(&dcp->ext_modes_lock);
+	if (edid || !service) {
+		if (service)
+			afk_service_put(service);
+		return edid ?: ERR_PTR(-ENODEV);
+	}
+
+	read = dcpavserv_read_edid(service);
+	afk_service_put(service);
+	if (IS_ERR(read))
+		edid = read;
+	else if (!drm_edid_valid(read))
+		edid = ERR_PTR(-EPROTO);
+	else
+		edid = iomfb_m4_ext_edid_sdr(read);
+	if (!IS_ERR(read))
+		drm_edid_free(read);
+	/*
+	 * No EDID bytes yet: the firmware announces the service before it has
+	 * read the sink (after resume, as on the Neo). Probe again shortly.
+	 */
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	if (!IS_ERR(edid)) {
+		dcp->ext_edid_retries = 0;
+	} else if (PTR_ERR(edid) == -ENODATA &&
+		   dcp->ext_edid_retries < DCPAVSERV_EDID_RETRIES) {
+		dcp->ext_edid_retries++;
+		mod_delayed_work(system_freezable_wq, &dcp->ext_edid_retry,
+				 msecs_to_jiffies(DCPAVSERV_EDID_RETRY_MS));
+	}
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+
+	mutex_lock(&dcp->ext_modes_lock);
+	if (atomic_read(&r->ext_link_gen) != link_gen) {
+		/* The sink went during the read: nothing of it is kept or given. */
+		old = IS_ERR(edid) ? NULL : edid;
+		edid = ERR_PTR(-ENODEV);
+	} else if (!IS_ERR(edid)) {
+		old = dcp->ext_edid;
+		dcp->ext_edid = edid;
+		dcp->ext_edid_link_gen = link_gen;
+		dcp->ext_edid_avserv_gen = avserv_gen;
+		edid = drm_edid_dup(edid) ?: ERR_PTR(-ENOMEM);
+	} else {
+		edid = iomfb_m4_ext_edid_kept(dcp, link_gen) ?: edid;
+	}
+	mutex_unlock(&dcp->ext_modes_lock);
+	drm_edid_free(old);
+	return edid;
+}
+
+/*
  * An adopted external DCP whose IOMFB session opened (A401, open, drain
  * and a healthy runtime) and has not failed since. Lock-free: the runtime is
  * published once and the session is retained until reboot.
@@ -3346,8 +3631,9 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	return ret;
 }
 
-int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
-		     dma_addr_t dva, size_t mapped)
+/* As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. */
+int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+			dma_addr_t dva, size_t mapped, u32 dst_y)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	struct drm_framebuffer *retire = NULL;
@@ -3359,8 +3645,9 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
 	     fb->format->format != DRM_FORMAT_ARGB8888))
 		return -EINVAL;
-	ret = dcp_m4_direct_frame(&frame, dva, mapped, fb->width, fb->height,
-				  fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888);
+	ret = dcp_m4_direct_frame_at(&frame, dva, mapped, fb->width, fb->height,
+				     fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888,
+				     dst_y);
 	if (ret)
 		return ret;
 	/* A power-down not yet started is not needed; one under way finishes first. */
@@ -3406,6 +3693,12 @@ out:
 	if (retire)
 		drm_framebuffer_put(retire);
 	return ret;
+}
+
+int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+		     dma_addr_t dva, size_t mapped)
+{
+	return iomfb_m4_present_at(owner, fb, dva, mapped, 0);
 }
 
 int iomfb_m4_blank(struct apple_dcp *owner)
@@ -3861,6 +4154,8 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 	dcp->ext_pref_count = 0;
 	mutex_unlock(&dcp->ext_modes_lock);
 	kfree(old);
+	/* A replay waiting for the sink's modes (iomfb_m4_ext_relink_wait()). */
+	wake_up_all(&dcp->ext_settle_wq);
 	dev_dbg(dcp->dev, "%u of %u timing(s) with an 8-bpc RGB SDR colour: %d\n",
 		kept, count, ret);
 	return true;
@@ -4065,20 +4360,25 @@ static int dcp_m4_ext_scanout_gate(struct iomfb_m4 *dcp)
 }
 
 /*
- * Two host-written XRGB8888 surfaces in the display DART's SID0, each allocated
- * once for the largest mode (3840x2160) and reused for every mode, so that
- * mode changes never use up the SID0 arena. Both are stale: the next two
- * frames are copied whole.
+ * Two host-written XRGB8888 surfaces in the display DART's SID0: sized once
+ * for 3840x2160 (one 32-MiB slice) for modes up to 4K, or 5120x2880 (two
+ * contiguous 32-MiB slices) once a larger mode is requested, and reused for
+ * every smaller mode so that mode changes do not exhaust the SID0 arena. Both
+ * are stale: the next two frames are copied whole.
  */
 static int dcp_m4_ext_drm_buffers(struct dcp_m4_runtime *r)
 {
 	struct iomfb_m4 *dcp = r->dcp;
 	u32 width = r->ext_width, height = r->ext_height;
 	u32 stride = ALIGN(width * 4, 64);
-	size_t size = PAGE_ALIGN((size_t)ALIGN(3840 * 4, 64) * 2160);
+	size_t need = PAGE_ALIGN((size_t)stride * height);
+	size_t tier1 = PAGE_ALIGN((size_t)ALIGN(3840 * 4, 64) * 2160);
+	size_t tier2 = PAGE_ALIGN((size_t)ALIGN(DCP_M4_EXT_MAX_WIDTH * 4, 64) *
+				  DCP_M4_EXT_MAX_HEIGHT);
+	size_t size = need > tier1 ? tier2 : tier1;
 	int ret;
 
-	if (!width || !height || width > 3840 || height > 2160)
+	if (!width || !height || width > DCP_M4_EXT_MAX_WIDTH || height > DCP_M4_EXT_MAX_HEIGHT)
 		return -EINVAL;
 	ret = dcp_m4_ext_scanout_ok(dcp, "DRM buffers");
 	if (ret)
@@ -4622,15 +4922,29 @@ static int dcp_m4_ext_win_get(struct dcp_m4_runtime *r, const struct iomfb_m4_ex
 	struct dcp_m4_ext_window *w;
 	phys_addr_t *phys = NULL;
 	unsigned int count = 0;
+	size_t bytes, want;
 	int pick = -1, ret;
 
 	for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
 		if (r->ext_win[i].key == fb->key) {
+			if ((size_t)r->ext_win[i].count * SZ_16K < need)
+				return -EOPNOTSUPP;
 			r->ext_win[i].used = jiffies;
 			return i;
 		}
-	for (int i = 0; pick < 0 && i < DCP_M4_EXT_WINDOWS; i++)
-		if (r->ext_win[i].dva && !r->ext_win[i].key && !r->ext_win[i].pinned)
+	ret = fb->pages(fb->key, &phys, &count);
+	if (ret)
+		return -EOPNOTSUPP;
+	bytes = (size_t)count * SZ_16K;
+	if (bytes < need || bytes > SZ_64M) {
+		kfree(phys);
+		return -EOPNOTSUPP;
+	}
+	want = bytes > SZ_32M ? SZ_64M : SZ_32M;
+	for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
+		if (r->ext_win[i].dva && !r->ext_win[i].key && !r->ext_win[i].pinned &&
+		    r->ext_win[i].cap >= want &&
+		    (pick < 0 || r->ext_win[i].cap < r->ext_win[pick].cap))
 			pick = i;
 	/*
 	 * A new slice only once the copy surfaces have theirs: the copy
@@ -4642,36 +4956,36 @@ static int dcp_m4_ext_win_get(struct dcp_m4_runtime *r, const struct iomfb_m4_ex
 
 		if (r->ext_win[i].dva)
 			continue;
-		ret = apple_dart_dcp_dispext_window_claim(piodma, &dva);
+		ret = apple_dart_dcp_dispext_window_claim(piodma, want, &dva);
 		/* Not confirmed since sleep: the frame waits (no window, no copy). */
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN) {
+			kfree(phys);
 			return ret;
+		}
 		if (ret)
 			break;
 		r->ext_win[i].dva = dva;
-		dev_dbg(dcp->dev, "window %d claimed at DVA %#llx\n", i, dva);
+		r->ext_win[i].cap = want;
+		dev_dbg(dcp->dev, "window %d (%zu MiB) claimed at DVA %#llx\n", i, want >> 20, dva);
 		pick = i;
 	}
 	if (pick < 0) {
 		for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
-			if (dcp_m4_ext_win_idle(r, i) &&
+			if (dcp_m4_ext_win_idle(r, i) && r->ext_win[i].cap >= want &&
 			    (pick < 0 || time_before(r->ext_win[i].used, r->ext_win[pick].used)))
 				pick = i;
-		if (pick < 0)
+		if (pick < 0) {
+			kfree(phys);
 			return -ENOSPC;
+		}
 		/* A failed unmap is a hardware error, not a reason to copy. */
 		ret = dcp_m4_ext_win_release(r, pick);
-		if (ret)
+		if (ret) {
+			kfree(phys);
 			return ret;
+		}
 	}
 	w = &r->ext_win[pick];
-	ret = fb->pages(fb->key, &phys, &count);
-	if (ret)
-		return -EOPNOTSUPP;
-	if ((size_t)count * SZ_16K < need || count > SZ_32M / SZ_16K) {
-		kfree(phys);
-		return -EOPNOTSUPP;
-	}
 	/* The reference first: a failed mapping keeps the pages until reboot. */
 	fb->get(fb->key);
 	w->key = fb->key;
@@ -4906,7 +5220,7 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 	ret = -EOPNOTSUPP;
 	need = PAGE_ALIGN((size_t)fb->pitch * fb->height);
 	if (fb->width != r->ext_width || fb->height != r->ext_height ||
-	    fb->pitch < fb->width * 4 || fb->pitch % 64 || need > SZ_32M)
+	    fb->pitch < fb->width * 4 || fb->pitch % 64 || need > SZ_64M)
 		goto out;
 	/* Last before the DART is touched; no callback is handled until the swap. */
 	ret = dcp_m4_ext_scanout_gate(dcp);
@@ -5146,7 +5460,146 @@ void iomfb_m4_ext_sleep_wake(struct apple_dcp *owner)
 		if (kept)
 			dev_dbg(dcp->dev, "sleep: no suspend since it began: the display DART stays confirmed\n");
 	}
+	if (!dcp->ext_idle_armed) {
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+		iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	}
 	mutex_unlock(&dcp->lock);
+}
+
+/*
+ * PM_SUSPEND_PREPARE: the DRM layer ends a hold of this output's connector at
+ * PM_POST_SUSPEND (iomfb_m4_ext_relink_end()), if this sleep starts one.
+ */
+void iomfb_m4_ext_relink_own(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (dcp && dcp->external)
+		WRITE_ONCE(dcp->ext_relink_owned, true);
+}
+
+/*
+ * A dcpext's display released for a deep sleep with the cable left in: it is
+ * connected again after the wake, by the type-C work, in the background. Its
+ * connector is held meanwhile only for a DRM layer that ends the hold
+ * (iomfb_m4_ext_relink_own()).
+ */
+void iomfb_m4_ext_relink_expect(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink_owned))
+		return;
+	/* The link's capacity before it goes down: its modes meanwhile. */
+	WRITE_ONCE(dcp->ext_hold_capacity, dcp_m4_ext_capacity(owner));
+	WRITE_ONCE(dcp->ext_relink_armed, false);
+	WRITE_ONCE(dcp->ext_relink_lost, false);
+	WRITE_ONCE(dcp->ext_relink, true);
+}
+
+/*
+ * After the wake, its reconnect queued, under the owner's hpd_mutex with
+ * @cable read under it: from now on, the display found gone (the cable
+ * already gone, or iomfb_m4_ext_relink_lost()) ends the replay's wait for it.
+ */
+void iomfb_m4_ext_relink_arm(struct apple_dcp *owner, bool cable)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	lockdep_assert_held(&owner->hpd_mutex);
+	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink))
+		return;
+	WRITE_ONCE(dcp->ext_relink_armed, true);
+	if (!cable) {
+		WRITE_ONCE(dcp->ext_relink_lost, true);
+		wake_up_all(&dcp->ext_settle_wq);
+	}
+}
+
+/*
+ * Its display unplugged after the wake, under the owner's hpd_mutex as its
+ * cable goes: nothing comes back to wait for.
+ */
+void iomfb_m4_ext_relink_lost(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	lockdep_assert_held(&owner->hpd_mutex);
+	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink) ||
+	    !READ_ONCE(dcp->ext_relink_armed))
+		return;
+	WRITE_ONCE(dcp->ext_relink_lost, true);
+	wake_up_all(&dcp->ext_settle_wq);
+}
+
+/* Whether its connector is held for a reconnect after a deep sleep. */
+bool iomfb_m4_ext_relinking(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	return dcp && dcp->external && READ_ONCE(dcp->ext_relink);
+}
+
+/*
+ * Its display connected again, the sink's modes in; or found gone; or the
+ * session failed.
+ */
+static bool dcp_m4_ext_relinked(struct iomfb_m4 *dcp)
+{
+	/* Pairs with the release store of dcp->runtime in startup. */
+	struct dcp_m4_runtime *r = smp_load_acquire(&dcp->runtime);
+
+	if (READ_ONCE(dcp->error) || READ_ONCE(dcp->ext_relink_lost))
+		return true;
+	/* Pairs with the release store of r->done in startup. */
+	return r && smp_load_acquire(&r->done) && READ_ONCE(r->ext_connected) &&
+	       READ_ONCE(dcp->ext_sink) && READ_ONCE(dcp->ext_catalog_open);
+}
+
+/*
+ * PM_POST_SUSPEND, before the DRM replay: after iomfb_m4_ext_relink_expect(),
+ * the display connected again (until @deadline at most, in jiffies), so that
+ * the replay's enable finds a link instead of failing on one not up yet (and
+ * leaving the compositor a hotplug to set the mode again); or found gone
+ * (unplugged during the sleep), at once; or the session failed. Its
+ * connector stays held: iomfb_m4_ext_relink_end() ends that.
+ */
+void iomfb_m4_ext_relink_wait(struct apple_dcp *owner, unsigned long deadline)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	long left = (long)(deadline - jiffies);
+
+	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink) || left <= 0)
+		return;
+	wait_event_timeout(dcp->ext_settle_wq, dcp_m4_ext_relinked(dcp), left);
+}
+
+/*
+ * PM_POST_SUSPEND after iomfb_m4_ext_relink_wait(), or a sleep refused at
+ * PM_SUSPEND_PREPARE, or the DRM device going: the hold of its connector ends,
+ * and the DRM layer's part in one with it. 0 if none was kept or the display
+ * is back; -ENOLINK if it was found gone; the session's error if it failed;
+ * -ETIMEDOUT if it is not back otherwise. The DRM layer sends the hotplug
+ * held meanwhile once its replay is done (t8132_ext_drm.c).
+ */
+int iomfb_m4_ext_relink_end(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int ret;
+
+	if (!dcp || !dcp->external)
+		return 0;
+	WRITE_ONCE(dcp->ext_relink_owned, false);
+	if (!READ_ONCE(dcp->ext_relink))
+		return 0;
+	WRITE_ONCE(dcp->ext_relink, false);
+	if (READ_ONCE(dcp->ext_relink_lost))
+		return -ENOLINK;
+	ret = READ_ONCE(dcp->error);
+	if (ret)
+		return ret;
+	return dcp_m4_ext_relinked(dcp) ? 0 : -ETIMEDOUT;
 }
 
 /* A replay ends unchecked (it failed, or nothing to replay). */
@@ -5291,10 +5744,246 @@ static int iomfb_m4_ext_dart_off(struct apple_dart_cio *dart)
  * refusal before RTKit idles changes nothing, and a failure after the CPU
  * stopped is undone in reverse. Either way the sleep is refused.
  */
-static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
+#define DCP_M4_EXT_AFK_SLOTS	(ARRAY_SIZE(((struct iomfb_m4 *)0)->probe_ep) + 1)
+
+static struct apple_dcp_afkep *iomfb_m4_ext_afk_ep(struct iomfb_m4 *dcp, unsigned int idx)
+{
+	if (idx < ARRAY_SIZE(dcp->probe_ep))
+		return READ_ONCE(dcp->probe_ep[idx]);
+	if (idx == ARRAY_SIZE(dcp->probe_ep)) {
+		if (!dcp->ext_dptx_live)
+			return NULL;
+		/* Pairs with smp_store_release() in dptxep_init_desktop(). */
+		return smp_load_acquire(&dcp->owner->dptxep);
+	}
+	return NULL;
+}
+
+static void iomfb_m4_ext_afk_block_tx(struct iomfb_m4 *dcp, unsigned int count)
+{
+	for (unsigned int i = 0; i < count; i++)
+		afk_block_tx(iomfb_m4_ext_afk_ep(dcp, i));
+}
+
+static int iomfb_m4_ext_afk_resume_tx(struct iomfb_m4 *dcp, unsigned int count)
+{
+	for (unsigned int i = 0; i < count; i++) {
+		int ret = afk_resume_tx(iomfb_m4_ext_afk_ep(dcp, i));
+
+		if (ret) {
+			iomfb_m4_ext_afk_block_tx(dcp, i);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int iomfb_m4_ext_afk_open_tx(struct iomfb_m4 *dcp, unsigned int afk_count,
+				    bool clear_gated)
+{
+	unsigned long flags;
+	int ret;
+
+	/*
+	 * Keep the session-wide afk_tx_closed fence closed while reopening each
+	 * endpoint, then atomically check the failure latches and reopen under
+	 * state_lock -> afk_tx_lock so neither early RX overflow nor TX commit
+	 * can race across endpoints.
+	 */
+	ret = iomfb_m4_ext_afk_resume_tx(dcp, afk_count);
+	if (ret)
+		return READ_ONCE(dcp->error) ?: ret;
+
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	spin_lock(&dcp->owner->afk_tx_lock);
+	ret = dcp->error ?: (dcp->owner->afk_rx_failed ? -ENOSPC :
+			     READ_ONCE(dcp->owner->crashed) ? -EIO : 0);
+	if (!ret) {
+		if (clear_gated)
+			WRITE_ONCE(dcp->gated, false);
+		dcp->owner->afk_tx_closed = false;
+	}
+	spin_unlock(&dcp->owner->afk_tx_lock);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (ret) {
+		iomfb_m4_ext_afk_block_tx(dcp, afk_count);
+		return ret;
+	}
+	return 0;
+}
+
+static int iomfb_m4_ext_afk_pause_tx(struct iomfb_m4 *dcp, unsigned int *paused)
+{
+	unsigned long flags;
+	int ret;
+
+	*paused = 0;
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	spin_lock(&dcp->owner->afk_tx_lock);
+	ret = dcp->error ?: (dcp->owner->afk_rx_failed ? -ENOSPC :
+			     READ_ONCE(dcp->owner->crashed) ? -EIO : 0);
+	if (!ret)
+		dcp->owner->afk_tx_closed = true;
+	spin_unlock(&dcp->owner->afk_tx_lock);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (ret)
+		return ret;
+
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		ret = afk_pause_tx(iomfb_m4_ext_afk_ep(dcp, i));
+		if (ret) {
+			iomfb_m4_ext_afk_open_tx(dcp, *paused, false);
+			*paused = 0;
+			return ret;
+		}
+		*paused = i + 1;
+	}
+	return 0;
+}
+
+static int iomfb_m4_ext_afk_recheck(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		int ret = afk_pause_recheck(iomfb_m4_ext_afk_ep(dcp, i));
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_pause_rx(iomfb_m4_ext_afk_ep(dcp, i));
+}
+
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		int ret = afk_pause_rx_check(iomfb_m4_ext_afk_ep(dcp, i));
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *dcp, bool replay)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_resume_rx(iomfb_m4_ext_afk_ep(dcp, i), replay);
+}
+
+static bool iomfb_m4_ext_dptx0_started(struct iomfb_m4 *dcp, u32 gen)
+{
+	struct dptx_port *port = &dcp->owner->dptxport[0];
+	struct apple_epic_service *service;
+
+	if (!dptx_service_available(port))
+		return false;
+	service = READ_ONCE(port->service);
+	return service && READ_ONCE(service->power_gen) == gen &&
+	       READ_ONCE(service->started);
+}
+
+static bool iomfb_m4_ext_dptx0_ready(struct iomfb_m4 *dcp,
+				     struct apple_dcp_afkep *dptxep, u32 gen)
+{
+	return READ_ONCE(dcp->error) ||
+	       READ_ONCE(dptxep->compact_start_err) ||
+	       iomfb_m4_ext_dptx0_started(dcp, gen);
+}
+
+static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r)
+{
+	if (!r)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(r->ext_lost_swap); i++)
+		r->ext_lost_swap[i] = (struct dcp_m4_ext_lost){ .win = -1 };
+	memset(r->ext_early, 0, sizeof(r->ext_early));
+	r->ext_hold_id = 0;
+	r->ext_hold_probe = false;
+	r->ext_orphan_start = 0;
+	r->ext_buf_lost[0] = 0;
+	r->ext_buf_lost[1] = 0;
+	r->ext_front = -1;
+	r->ext_buf_stale[0] = true;
+	r->ext_buf_stale[1] = true;
+	r->ext_done = (struct dcp_m4_ext_done){};
+	r->ext_swap_shown = false;
+	for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
+		r->ext_win[i].on_screen = false;
+}
+
+static int iomfb_m4_ext_reset_finish(struct iomfb_m4 *dcp)
+{
+	struct apple_dcp_afkep *dptxep =
+		iomfb_m4_ext_afk_ep(dcp, ARRAY_SIZE(dcp->probe_ep));
+	bool wait_dptx = dptxep && READ_ONCE(dptxep->compact);
+	unsigned long flags;
+	u32 gen;
+
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	dcp->ext_avserv = NULL;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	dcp_m4_ext_reset_swap_state(dcp->runtime);
+	if (dptxep) {
+		afk_compact_orphans_drop(dptxep);
+		spin_lock_irqsave(&dptxep->lock, flags);
+		WRITE_ONCE(dptxep->compact_start_err, 0);
+		spin_unlock_irqrestore(&dptxep->lock, flags);
+	}
+	WRITE_ONCE(dcp->owner->t8132_release_late, false);
+	gen = READ_ONCE(dcp->owner->afk_power_gen) + 1;
+	WRITE_ONCE(dcp->owner->afk_power_gen, gen);
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		struct apple_dcp_afkep *ep = iomfb_m4_ext_afk_ep(dcp, i);
+
+		if (ep) {
+			afk_compact_rx_reset(ep);
+			WRITE_ONCE(ep->compact_rebind_gen, gen);
+		}
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(dcp->owner->dptxport); i++) {
+		struct dptx_port *port = &dcp->owner->dptxport[i];
+
+		if (wait_dptx) {
+			/* Pairs with smp_load_acquire() in dptx_service_available(). */
+			smp_store_release(&port->enabled, false);
+			WRITE_ONCE(port->connected, false);
+			reinit_completion(&port->enable_completion);
+		}
+		WRITE_ONCE(port->rebind_allowed, true);
+	}
+	/* Replay new-session AFK words deferred during retained wake once RTKit is ON. */
+	iomfb_m4_ext_afk_resume_rx(dcp, true);
+	if (wait_dptx) {
+		long left = wait_event_timeout(dptxep->service_wq,
+					       iomfb_m4_ext_dptx0_ready(dcp, dptxep, gen),
+					       msecs_to_jiffies(1000));
+		int err;
+
+		afk_flush_rx(dptxep);
+		err = READ_ONCE(dcp->error);
+		if (!err)
+			err = READ_ONCE(dptxep->compact_start_err);
+		if (err)
+			return err;
+		if (!iomfb_m4_ext_dptx0_started(dcp, gen))
+			return left ? -EIO : -ETIMEDOUT;
+	} else {
+		afk_flush_rx(dptxep);
+	}
+	return READ_ONCE(dcp->error);
+}
+
+static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 {
 	struct dcp_m4_runtime *r = dcp->runtime;
+	ktime_t start = ktime_get();
 	bool prepared[2] = {}, rx_held = false, cpu_off = false, cpu_reset;
+	unsigned int afk_paused = 0;
 	unsigned long flags;
 	__le32 zero = 0;
 	const char *step = "DART owner";
@@ -5314,9 +6003,14 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 		step = "PMGR";
 		ret = apple_pmgr_ps_consumer_check(dcp->dev);
 	}
+	if (!ret) {
+		step = "AFK pause";
+		ret = iomfb_m4_ext_afk_pause_tx(dcp, &afk_paused);
+	}
 	for (unsigned int i = 0; !ret && i < 2; i++) {
 		step = "DART owner";
-		ret = apple_dart_cio_prepare(dcp->ext_darts[i]);
+		ret = runtime ? apple_dart_cio_prepare_runtime(dcp->ext_darts[i]) :
+				apple_dart_cio_prepare(dcp->ext_darts[i]);
 		prepared[i] = !ret;
 	}
 	if (ret)
@@ -5330,7 +6024,36 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 		if (ret > 0 || (!ret && r->count))
 			ret = -EBUSY;
 	}
-	/* Nothing has changed yet: the session stays, the sleep is refused. */
+	/*
+	 * Callbacks drained above (such as D572(1) or an error) can invalidate
+	 * stop preconditions before RTKit idles: recheck while still recoverable.
+	 */
+	if (!ret) {
+		step = "precondition";
+		if (r->ext_qn || dcp->transaction.calls ||
+		    !READ_ONCE(dcp->ext_dart_down))
+			ret = -EBUSY;
+		else
+			ret = dcp_m4_runtime_live(r);
+	}
+	if (!ret) {
+		step = "AFK drain";
+		ret = iomfb_m4_ext_afk_recheck(dcp);
+	}
+	if (!ret) {
+		/*
+		 * Defer incoming AFK RX and let admitted endpoint workers finish
+		 * before RTKit idles so no queued reply or GETBUF runs after the
+		 * DCP stops accepting doorbells. If anything arrived in the
+		 * window, replay it and back out cleanly.
+		 */
+		step = "AFK RX pause";
+		iomfb_m4_ext_afk_pause_rx(dcp);
+		ret = iomfb_m4_ext_afk_rx_check(dcp);
+		if (ret)
+			iomfb_m4_ext_afk_resume_rx(dcp, true);
+	}
+	/* Nothing has changed yet: the session stays, the stop is refused. */
 	if (ret)
 		goto unprepare;
 	step = "RTKit idle";
@@ -5347,12 +6070,21 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 	ret = apple_rtkit_poll(dcp->rtkit);
 	if (ret >= 0) {
 		apple_rtkit_flush_rx(dcp->rtkit);
+		ret = READ_ONCE(dcp->error);
+		if (ret)
+			goto fail;
 		spin_lock_irqsave(&dcp->state_lock, flags);
 		ret = r->count ? -EBUSY : 0;
 		spin_unlock_irqrestore(&dcp->state_lock, flags);
+	} else {
+		goto fail;
+	}
+	if (!ret) {
+		step = "late AFK";
+		ret = iomfb_m4_ext_afk_rx_check(dcp);
 	}
 	if (ret)
-		goto fail;
+		goto unwind;
 	/* From here on nothing may use the DCP's or its DARTs' registers. */
 	WRITE_ONCE(dcp->gated, true);
 	dcp->ext_stopped = true;
@@ -5370,17 +6102,51 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 	}
 	if (ret)
 		goto unwind;
-	dev_info(dcp->dev, "external DCP stopped for sleep\n");
+	/*
+	 * Publish ext_idle_stopped before clearing port->enabled so route
+	 * selection never observes a gap while the DCP transitions to idle.
+	 */
+	smp_store_release(&dcp->ext_idle_stopped, runtime);
+	/* The restarted firmware announces the sink's AV and DPTX services anew. */
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	dcp->ext_avserv = NULL;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (dcp->owner->dptxep && READ_ONCE(dcp->owner->dptxep->compact)) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(dcp->owner->dptxport); i++) {
+			struct dptx_port *port = &dcp->owner->dptxport[i];
+
+			/* Pairs with smp_load_acquire() in dptx_service_available(). */
+			smp_store_release(&port->enabled, false);
+			WRITE_ONCE(port->connected, false);
+		}
+	}
+	dcp->gate_cycles++;
+	dcp->gate_off_us = ktime_us_delta(ktime_get(), start);
+	if (runtime) {
+		if (dcp->owner->dptxep)
+			afk_compact_orphans_drop(dcp->owner->dptxep);
+		WRITE_ONCE(dcp->owner->t8132_release_late, false);
+		dev_dbg(dcp->dev, "external DCP powered down while idle (%lld us)\n",
+			dcp->gate_off_us);
+	} else {
+		dev_info(dcp->dev, "external DCP stopped for sleep\n");
+	}
 	return 0;
 unwind:
-	dev_err(dcp->dev, "external DCP stop failed at %s: %d; restarting it\n", step, ret);
+	if (runtime && ret == -EBUSY && !cpu_off)
+		dev_dbg(dcp->dev, "external DCP idle stop interrupted at %s: %d; resuming it\n",
+			step, ret);
+	else
+		dev_err(dcp->dev, "external DCP stop failed at %s: %d; restarting it\n",
+			step, ret);
 	/* Only a CPU whose own domain went off starts from reset. */
 	cpu_reset = cpu_off && apple_pmgr_ps_consumer_is_off(dcp->dev);
 	recover = cpu_off ? apple_pmgr_ps_consumer_on(dcp->dev) : 0;
 	recover = recover ?: apple_dart_cio_on(dcp->ext_darts[0]) ?:
 		  apple_dart_cio_on(dcp->ext_darts[1]);
 	if (!recover && cpu_reset) {
-		/* Start it as after the sleep. */
+		/* Start it as after the sleep; keep AFK RX deferred until RTKit is ON. */
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		recover = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	} else if (!recover) {
 		/* A CPU only stopped resumes where it idled. */
@@ -5390,15 +6156,28 @@ unwind:
 	}
 	for (unsigned int i = 0; i < 2; i++)
 		recover = apple_dart_cio_finish(dcp->ext_darts[i]) ?: recover;
+	if (!recover) {
+		apple_rtkit_flush_rx(dcp->rtkit);
+		recover = READ_ONCE(dcp->error);
+	}
 	dcp->ext_stopped = false;
+	if (!recover) {
+		if (cpu_reset)
+			recover = iomfb_m4_ext_reset_finish(dcp);
+		else
+			iomfb_m4_ext_afk_resume_rx(dcp, true);
+	}
+	if (!recover)
+		recover = iomfb_m4_ext_afk_open_tx(dcp, afk_paused, true);
 	if (recover) {
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		dev_err(dcp->dev, "external DCP restart failed: %d\n", recover);
 		dcp_m4_failed(dcp, recover);
 		return ret;
 	}
-	WRITE_ONCE(dcp->gated, false);
 	return ret;
 fail:
+	iomfb_m4_ext_afk_pause_rx(dcp);
 	dev_err(dcp->dev, "external DCP stop failed at %s: %d\n", step, ret);
 	dcp_m4_failed(dcp, ret);
 	/* Its CPU still runs, or was never left: the DARTs were not touched. */
@@ -5408,22 +6187,29 @@ fail:
 		apple_dart_cio_finish(dcp->ext_darts[i]);
 	return ret;
 unprepare:
-	dev_warn(dcp->dev, "external DCP stop refused at %s: %d\n", step, ret);
+	iomfb_m4_ext_afk_open_tx(dcp, afk_paused, false);
+	if (runtime && (ret == -EBUSY || ret == -EAGAIN))
+		dev_dbg(dcp->dev, "external DCP idle stop refused at %s: %d\n", step, ret);
+	else
+		dev_warn(dcp->dev, "external DCP stop refused at %s: %d\n", step, ret);
 	for (unsigned int i = 0; i < 2; i++)
 		if (prepared[i])
 			apple_dart_cio_finish(dcp->ext_darts[i]);
-	return -EBUSY;
+	if (!runtime)
+		return -EBUSY;
+	return ret == -EAGAIN ? -EBUSY : ret;
 }
 
 /*
- * After the sleep: the firmware DART and the display DART as they were, then
- * the CPU from its reset vector on the firmware image it kept, through
- * RTKit's retained wake. The display comes back with its next enable. The
- * DART transactions end whatever happens; a DART that did not come back
- * stays closed, and the session is failed.
+ * After the sleep or on route activation: the firmware DART and the display
+ * DART as they were, then the CPU from its reset vector on the firmware image
+ * it kept, through RTKit's retained wake. The display comes back with its next
+ * enable. The DART transactions end whatever happens; a DART that did not come
+ * back stays closed, and the session is failed.
  */
-static int iomfb_m4_ext_start(struct iomfb_m4 *dcp)
+static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 {
+	ktime_t start = ktime_get();
 	const char *step = "CPU domain";
 	int ret, finish;
 
@@ -5443,6 +6229,8 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp)
 	}
 	if (!ret) {
 		step = "RTKit wake";
+		/* Keep AFK RX deferred through the management handshake until RTKit is ON. */
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		ret = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	}
 	for (unsigned int i = 0; i < 2; i++) {
@@ -5452,15 +6240,235 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp)
 			ret = finish;
 		}
 	}
+	if (!ret) {
+		apple_rtkit_flush_rx(dcp->rtkit);
+		ret = READ_ONCE(dcp->error);
+		if (ret)
+			step = "RX";
+	}
 	dcp->ext_stopped = false;
+	if (!ret) {
+		step = "DPTX ready";
+		ret = iomfb_m4_ext_reset_finish(dcp);
+	}
+	if (!ret) {
+		step = "TX commit";
+		ret = iomfb_m4_ext_afk_open_tx(dcp, DCP_M4_EXT_AFK_SLOTS, true);
+	}
 	if (ret) {
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		dev_err(dcp->dev, "external DCP restart failed at %s: %d\n", step, ret);
 		dcp_m4_failed(dcp, ret);
+		WRITE_ONCE(dcp->ext_idle_stopped, false);
 		return ret;
 	}
-	WRITE_ONCE(dcp->gated, false);
-	dev_info(dcp->dev, "external DCP restarted after sleep\n");
+	WRITE_ONCE(dcp->ext_idle_stopped, false);
+	dcp->gate_on_us = ktime_us_delta(ktime_get(), start);
+	if (runtime)
+		dev_dbg(dcp->dev, "external DCP powered up on demand (%lld us)\n",
+			dcp->gate_on_us);
+	else
+		dev_info(dcp->dev, "external DCP restarted after sleep\n");
 	return 0;
+}
+
+static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *dcp, unsigned int delay_ms)
+{
+	lockdep_assert_held(&dcp->lock);
+	if (!dcp->external || !dcp->ext_idle_capable || dcp->ext_idle_closed ||
+	    dcp->ext_idle_held || dcp->ext_idle_stopping || dcp->ext_stopped ||
+	    READ_ONCE(dcp->error) || READ_ONCE(dcp->owner->quiescing) || !dcp->runtime)
+		return;
+	if (!dcp->ext_dptx_live || !dptx_service_available(&dcp->owner->dptxport[0]))
+		return;
+	/* Pairs with the release store of r->done in startup. */
+	if (!smp_load_acquire(&dcp->runtime->done))
+		return;
+	dcp->ext_idle_armed = true;
+	mod_delayed_work(system_freezable_wq, &dcp->ext_idle_work,
+			 msecs_to_jiffies(delay_ms ?: DCP_M4_EXT_IDLE_DELAY_MS));
+}
+
+static void iomfb_m4_ext_idle_retry_locked(struct iomfb_m4 *dcp)
+{
+	unsigned int delay_ms;
+
+	lockdep_assert_held(&dcp->lock);
+	delay_ms = clamp(dcp->ext_idle_delay_ms, (unsigned int)DCP_M4_EXT_IDLE_DELAY_MS,
+			 (unsigned int)DCP_M4_EXT_IDLE_MAX_DELAY_MS);
+	dcp->ext_idle_delay_ms = min(delay_ms * 2, (unsigned int)DCP_M4_EXT_IDLE_MAX_DELAY_MS);
+	iomfb_m4_ext_idle_arm_locked(dcp, delay_ms);
+}
+
+static void iomfb_m4_ext_idle_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4,
+					    ext_idle_work);
+	struct apple_dcp *owner = dcp->owner;
+	struct dcp_m4_runtime *r;
+	int ret;
+
+	mutex_lock(&dcp->lock);
+	if (!dcp->ext_idle_armed || dcp->ext_idle_closed || dcp->ext_idle_held ||
+	    dcp->ext_stopped || READ_ONCE(dcp->error) || READ_ONCE(owner->quiescing)) {
+		dcp->ext_idle_armed = false;
+		goto out;
+	}
+	r = dcp->runtime;
+	/* Pairs with the release store of r->done in startup. */
+	if (!r || !smp_load_acquire(&r->done) || r->ext_sleeping ||
+	    READ_ONCE(owner->active_typec_route) ||
+	    READ_ONCE(owner->typec_cable_connected) ||
+	    READ_ONCE(owner->dptxport[0].connected)) {
+		dcp->ext_idle_armed = false;
+		goto out;
+	}
+	if (work_busy(&owner->typec_reconnect_wq.work) ||
+	    work_busy(&owner->tb_event_work) ||
+	    r->ext_qn || dcp->transaction.calls) {
+		iomfb_m4_ext_idle_retry_locked(dcp);
+		goto out;
+	}
+	if (!READ_ONCE(dcp->ext_dart_down)) {
+		/* Wait for the firmware's D572(0) callback to re-arm. */
+		dcp->ext_idle_armed = false;
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+		goto out;
+	}
+	dcp->ext_idle_armed = false;
+	dcp->ext_idle_stopping = true;
+	ret = iomfb_m4_ext_stop(dcp, true);
+	dcp->ext_idle_stopping = false;
+	if (!ret) {
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	} else if (ret == -EBUSY && !READ_ONCE(dcp->error)) {
+		if (READ_ONCE(dcp->ext_dart_down))
+			iomfb_m4_ext_idle_retry_locked(dcp);
+		else
+			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	}
+out:
+	mutex_unlock(&dcp->lock);
+}
+
+void iomfb_m4_ext_idle_kick(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->lock);
+	dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	mutex_unlock(&dcp->lock);
+}
+
+bool iomfb_m4_ext_route_ready(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external || READ_ONCE(dcp->error) ||
+	    READ_ONCE(dcp->ext_idle_closed) ||
+	    READ_ONCE(owner->dptxport[0].closed))
+		return false;
+	/* Pairs with smp_store_release() after initial DPTX startup succeeds. */
+	return smp_load_acquire(&dcp->ext_route_ready);
+}
+
+int iomfb_m4_ext_idle_wake(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int ret = 0;
+
+	if (!dcp || !dcp->external)
+		return 0;
+	mutex_lock(&dcp->lock);
+	if (dcp->ext_idle_closed) {
+		mutex_unlock(&dcp->lock);
+		return -ENODEV;
+	}
+	ret = READ_ONCE(dcp->error);
+	if (ret) {
+		mutex_unlock(&dcp->lock);
+		return ret;
+	}
+	dcp->ext_idle_armed = false;
+	cancel_delayed_work(&dcp->ext_idle_work);
+	dcp->ext_idle_held = true;
+	if (dcp->ext_stopped) {
+		ret = iomfb_m4_ext_start(dcp, true);
+		if (ret)
+			dcp->ext_idle_held = false;
+	}
+	if (!ret && !dptx_service_available(&owner->dptxport[0])) {
+		dcp->ext_idle_held = false;
+		ret = -ENODEV;
+	}
+	mutex_unlock(&dcp->lock);
+	return ret;
+}
+
+void iomfb_m4_ext_idle_release(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->lock);
+	dcp->ext_idle_held = false;
+	dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	mutex_unlock(&dcp->lock);
+}
+
+void iomfb_m4_ext_idle_close(struct apple_dcp *owner, bool wake)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->lock);
+	WRITE_ONCE(dcp->ext_idle_closed, true);
+	dcp->ext_idle_armed = false;
+	mutex_unlock(&dcp->lock);
+	cancel_delayed_work_sync(&dcp->ext_idle_work);
+	if (!wake)
+		return;
+	mutex_lock(&dcp->lock);
+	if (dcp->ext_stopped)
+		iomfb_m4_ext_start(dcp, true);
+	mutex_unlock(&dcp->lock);
+}
+
+/* An external DCP stopped for a deep sleep, its CPU to start from reset after it. */
+bool iomfb_m4_ext_stopped(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	bool stopped;
+
+	if (!dcp || !dcp->external)
+		return false;
+	mutex_lock(&dcp->lock);
+	stopped = dcp->ext_stopped;
+	mutex_unlock(&dcp->lock);
+	return stopped;
+}
+
+/*
+ * Its CPU is down for the sleep: an external DCP stopped for a deep sleep, or
+ * an internal one powered down with its domains (iomfb_m4_power_gate()).
+ */
+bool iomfb_m4_sleep_stopped(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	bool stopped;
+
+	if (!dcp)
+		return false;
+	mutex_lock(&dcp->lock);
+	stopped = dcp->ext_stopped || dcp->gated;
+	mutex_unlock(&dcp->lock);
+	return stopped;
 }
 
 /* apple-drm, a consumer of this device, has blanked the panel before this. */
@@ -5474,27 +6482,36 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 	 * off (the firmware's last D572 was 0) and nothing in flight; else the
 	 * sleep is refused, and the outputs are restored after it.
 	 */
-	if (dcp && dcp->external && dcp->runtime && smp_load_acquire(&dcp->runtime->done)) {
-		const char *why = NULL;
-
-		mutex_lock(&dcp->lock);
-		if (!READ_ONCE(dcp->ext_dart_down))
-			why = "the display DART is on (last D572 was 1)";
-		else if (dcp->runtime->ext_qn)
-			why = "a swap is under way";
-		mutex_unlock(&dcp->lock);
-		if (why) {
-			dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
-			return -EBUSY;
-		}
-	}
 	if (dcp && dcp->external) {
+		bool stopped;
+
+		cancel_delayed_work_sync(&dcp->ext_idle_work);
+		mutex_lock(&dcp->lock);
+		dcp->ext_idle_armed = false;
+		stopped = dcp->ext_stopped;
+		/* Pairs with the release store of r->done in startup. */
+		if (!stopped && dcp->runtime && smp_load_acquire(&dcp->runtime->done)) {
+			const char *why = NULL;
+
+			if (!READ_ONCE(dcp->ext_dart_down))
+				why = "the display DART is on (last D572 was 1)";
+			else if (dcp->runtime->ext_qn)
+				why = "a swap is under way";
+			if (why) {
+				dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+				iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+				mutex_unlock(&dcp->lock);
+				dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
+				return -EBUSY;
+			}
+		}
+		mutex_unlock(&dcp->lock);
 		/*
 		 * Every message RTKit received so far is dispatched, and stamped
 		 * with the old epoch, before the epoch moves on: its receive work
 		 * takes no lock held here (only state_lock, then queue_work).
 		 */
-		if (dcp->rtkit)
+		if (!stopped && dcp->rtkit)
 			apple_rtkit_flush_rx(dcp->rtkit);
 		mutex_lock(&dcp->lock);
 		atomic_inc(&dcp->ext_pm_epoch);
@@ -5502,12 +6519,17 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		dcp->ext_dart_since_sleep = true;
 		ret = 0;
 		/* A deep sleep powers it off: stop it first, if it has a session. */
-		if (pm_suspend_target_state == PM_SUSPEND_MEM && dcp->runtime) {
+		if (!dcp->ext_stopped && pm_suspend_target_state == PM_SUSPEND_MEM &&
+		    dcp->runtime) {
 			/* Pairs with the release store of r->done in startup. */
 			bool session = smp_load_acquire(&dcp->runtime->done);
 
 			if (session)
-				ret = iomfb_m4_ext_stop(dcp);
+				ret = iomfb_m4_ext_stop(dcp, false);
+		}
+		if (ret) {
+			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+			iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
 		}
 		mutex_unlock(&dcp->lock);
 		/*
@@ -5516,7 +6538,7 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		 * counts as fresh and the output stays dark.
 		 */
 		if (ret) {
-			if (dcp->rtkit)
+			if (!stopped && dcp->rtkit)
 				apple_rtkit_flush_rx(dcp->rtkit);
 			atomic_inc(&dcp->ext_pm_epoch);
 		}
@@ -5563,10 +6585,22 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 	 * every one RTKit received before is dispatched with the old one first.
 	 */
 	if (dcp && dcp->external) {
+		bool stopped;
+
 		mutex_lock(&dcp->lock);
-		ret = iomfb_m4_ext_start(dcp);
+		if (dcp->ext_stopped && dcp->ext_idle_stopped) {
+			/* Powered down while idle already: stays down until a route needs it. */
+			ret = 0;
+		} else {
+			ret = iomfb_m4_ext_start(dcp, false);
+			if (!ret) {
+				dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+				iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			}
+		}
+		stopped = dcp->ext_stopped;
 		mutex_unlock(&dcp->lock);
-		if (dcp->rtkit)
+		if (!stopped && dcp->rtkit)
 			apple_rtkit_flush_rx(dcp->rtkit);
 		atomic_inc(&dcp->ext_pm_epoch);
 		return ret;
@@ -5646,6 +6680,8 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 	/* After the flush, as drained callbacks can queue it. */
 	cancel_delayed_work_sync(&dcp->idle_cache);
 	cancel_delayed_work_sync(&dcp->gate_work);
+	iomfb_m4_ext_idle_close(owner, false);
+	cancel_delayed_work_sync(&dcp->ext_edid_retry);
 }
 
 static int iomfb_m4_status_show(struct seq_file *s, void *unused)
@@ -5667,8 +6703,8 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 		   !dcp->gated && !!(readl(dcp->coproc + DCP_M4_CPU_CONTROL) & DCP_M4_CPU_RUN),
 		   health);
 	seq_printf(s, "gate_capable=%u gated=%u gate_cycles=%llu gate_off_us=%lld gate_on_us=%lld\n",
-		   dcp->gate_capable, dcp->gated, dcp->gate_cycles, dcp->gate_off_us,
-		   dcp->gate_on_us);
+		   dcp->gate_capable || dcp->ext_idle_capable, dcp->gated, dcp->gate_cycles,
+		   dcp->gate_off_us, dcp->gate_on_us);
 	seq_printf(s, "startup=%u background=%u power=%u scanout=%u callbacks=%u\n",
 		   r && r->done, r && r->background_done, r && r->power_done,
 		   r && r->scanout_done, r ? r->callbacks : 0);

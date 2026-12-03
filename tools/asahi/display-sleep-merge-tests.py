@@ -50,18 +50,19 @@ common = '#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n#inclu
 dcp = (A / 'dcp.c').read_text()
 prefix = dcp[dcp.index('static int dcp_platform_prepare('):]
 prefix = prefix[:prefix.index('\t/*\n\t * J713:')]
-v27 = re.search(r'\tif \(pm_suspend_via_firmware\(\) && dcp_v27_sleep_selected\(dcp\)\) \{.*?\n\t\}', prefix, re.S)[0]
+v27 = re.search(r'\tif \((?:deep_v27|pm_suspend_via_firmware\(\) && dcp_v27_sleep_selected\(dcp\))\) \{.*?\n\t\}', prefix, re.S)[0]
 native = re.search(r'\tif \(dcp_is_ext26\(dcp\)\) \{.*?\n\t\}', prefix, re.S)[0]
 assert prefix.index(v27) < prefix.index(native)
 pre = common + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
-struct apple_dcp { bool v27, native26, crashed, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; };
+struct apple_dcp { bool v27, native26, crashed, sleep_cold_stopped, ext26_blocked, ext26_pm_preparing, ext26_pm_work_off; int ext26_blank_work; struct dcp_ext272 *ext272; };
 struct device { struct apple_dcp *d; };
 static int invalidations, cancellations, disables; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool dcp_v27_sleep_selected(struct apple_dcp *d) { return d->v27; }
+static int dcp_v27_dpms_prepare(struct apple_dcp *d, bool deep) { (void)d; (void)deep; return 0; }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *d) { invalidations++; }
 static bool dcp_is_ext26(struct apple_dcp *d) { return d->native26; }
 static void cancel_work_sync(int *w) { cancellations++; }
@@ -74,6 +75,7 @@ int main(void) {
  d.v27=false; d.crashed=true; assert(dcp_platform_prepare(&dev)==-EIO && cancellations==0);
  d.crashed=false; assert(dcp_platform_prepare(&dev)==0 && cancellations==1 && disables==1 && d.ext26_pm_work_off);
  d.native26=false; d.v27=true; firmware=false; assert(dcp_platform_prepare(&dev)==42 && invalidations==1);
+ d.sleep_cold_stopped=true; firmware=true; assert(dcp_platform_prepare(&dev)==0 && invalidations==1 && cancellations==1);
 }
 '''
 for label, body, negative in [('prepare', prefix, False),
@@ -113,6 +115,7 @@ typedef uint8_t u8; typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define IS_ENABLED(x) 1
 #define dev_warn(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define APPLE_RTKIT_EP_MGMT 0
@@ -135,6 +138,8 @@ static u64 ktime_get_ns(void) { clock_calls++; return 37; }
 STUB(apple_rtkit_management_rx) STUB(apple_rtkit_crashlog_rx) STUB(apple_rtkit_syslog_rx)
 STUB(apple_rtkit_ioreport_rx) STUB(apple_rtkit_kdebug_rx) STUB(apple_rtkit_pmp_aux_rx)
 STUB(apple_rtkit_coreanalytics_rx) STUB(apple_rtkit_oslog_rx)
+static bool apple_rtkit_ep7_served(struct apple_rtkit *r) { return false; }
+static void apple_rtkit_unserved_ep_msg(struct apple_rtkit *r,u8 e,u64 m) {}
 static void timed_cb(void *c,u8 e,u64 m,u64 ns) { assert(e==0x2a && m==0x1234); timed++; observed=ns; }
 static void legacy_cb(void *c,u8 e,u64 m) { assert(e==0x2a && m==0x1234); legacy++; }
 '''
