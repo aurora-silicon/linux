@@ -279,6 +279,13 @@ pub(crate) mod fs {
         uma_ptc: 0x20 | (0x40 << 16) | (0x9f << 32),
     };
 
+    /// G15C: the G15S work with the PTC word of the fragment passes a J516C runs on 14.x
+    /// (`g15::encode`). T6030 is measured with more entries on 26B123; T6031 is not.
+    pub(crate) const V26B123_G15C: Layout = Layout {
+        uma_ptc: 0x20 | (0x40 << 16) | (0x60 << 32),
+        ..V26B123_G15S
+    };
+
     const fn valid(l: &Layout) -> bool {
         l.completion == GENERATION + l.generation_bytes
             && l.auxiliary == l.completion + 0x10
