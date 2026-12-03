@@ -13802,6 +13802,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	/* Firmware 27.2's sleep: only with the DT's sleep arguments and display power words */
 	.v27_early_stop = true,
 	.s2r_layout = &dcp_s2r_t8122,
+	.v27_idle_cache = true,
 };
 
 /* The internal panel only, through the 14.x or 27.2 IOMFB, as on T6030. */
