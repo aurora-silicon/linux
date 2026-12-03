@@ -82,7 +82,9 @@
 #define T6020_PSE_DISP0_PPP	0x2c0
 #define T6020_PSE_DISP0_BLC	0x2c8
 #define T6020_PSE_DISP0_BRC	0x2d0
+#define T6020_PSE_APCIE_GPSHR	0x3f8
 #define T6020_PSE_APCIE_GP_SYS	0x418
+#define T6020_PSE_APCIE_PHY_SW	0x428
 #define T6020_PSE_SEP		0xc00
 
 /* "ps-aon": PMGR_MINI */
@@ -138,9 +140,12 @@ struct t6020_mem_write {
 #define T6020_PS_AUTO_ON	0x1000030fU
 #define T6020_PS_POLL_US	10000
 #define T6020_PS_OFF_US		2000
+#define T6020_AFR_SETTLE_US	1000
+#define T6020_APCIE_SETTLE_US	100
 #define T6020_PS_WAKE_US	1000
 #define T6020_PS_WAKE_PASSES	6
 #define T6020_SEP_WAKE_US	500000
+#define T6020_SEP_GATE_US	500000
 
 /* "cluster": E, P0 and P1, the ANE's, the display's and the AVE/MSR complex's words */
 #define T6020_CLUSTER_E		0x00
@@ -195,6 +200,7 @@ static const u32 t6020_clk_park[] = { 0x160, 0x168, 0x164, 0x158, 0x16c };
 #define T6020_ASC_CPU_CONTROL	0x44
 #define T6020_ASC_I2A_CONTROL	0x8114
 #define T6020_ASC_I2A_RECV_EN	BIT(0)
+#define T6020_ASC_CPU_RUN	BIT(4)
 
 static const struct {
 	phys_addr_t asc;
@@ -209,8 +215,13 @@ static const struct {
 	{ 0x389c00000ULL, 0, T6020_PS_EAST, T6020_PSE_DISP0_CPU0 },
 };
 
-/* Held by their drivers or by iBoot: the display complexes and the USB hosts, children first */
+/*
+ * Held by their drivers or by iBoot: the GPU, the display complexes and the USB hosts, children
+ * first
+ */
 static const struct t6020_ps_word t6020_held_off[] = {
+	/* Before AFR, which reaches its power word */
+	{ T6020_PS_GFX, false, T6020_PSG_GFX },
 	{ T6020_PS, false, T6020_PS_DISPEXT0_DSC },
 	{ T6020_PS, false, T6020_PS_DISPEXT0_DP },
 	{ T6020_PS, false, T6020_PS_DISPEXT0_PPP },
@@ -270,6 +281,9 @@ static const u32 t6020_pmp_off[] = { T6020_PS_PMP, T6020_PS_PMS_SRAM };
 #define T6020_APCIE_PORT	0x59c000400ULL
 static const u32 t6020_apcie_rc_down[] = { 0x1f0c383, 0x1f0c381, 0x1f0c380, 0x1f0c080 };
 #define T6020_APCIE_PORT_DOWN	0xc0f00010U
+static const u16 t6020_apcie_up[] = {
+	T6020_PSE_APCIE_GPSHR, T6020_PSE_APCIE_GP_SYS, T6020_PSE_APCIE_PHY_SW,
+};
 
 /* nub-spmi0: the PMU's response vectors (its RTC alarm is bit 2), as T8103's */
 #define T6020_SPMI_VEC_WORDS	8
@@ -352,6 +366,18 @@ static inline void __iomem *t6020_ps_reg(u8 bank, u32 offset)
 	return t6020.bank[bank] + offset;
 }
 
+static void __iomem *t6020_dcpext_asc[2];
+
+/* ANE's, ISP's and the encoder's own words, with their parents: all off at macOS's commit */
+static const struct {
+	u8 bank, n;
+	u16 offset, parent;
+} t6020_sub_off[] = {
+	{ T6020_PS, 7, 0x4000, 0x260 },
+	{ T6020_PS_EAST, 7, 0x4000, 0x1c8 },
+	{ T6020_PS_EAST, 5, 0x8000, 0x3e0 },
+};
+
 static void __iomem *t6020_map(struct apple_sleep *s, const char *name, resource_size_t min,
 			       struct resource *out)
 {
@@ -429,6 +455,8 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 		if (!t6020.asc[i])
 			return -ENOMEM;
 	}
+	t6020_dcpext_asc[0] = t8103_ioremap(s, 0x289c00000ULL, T6020_ASC_I2A_CONTROL + 4);
+	t6020_dcpext_asc[1] = t8103_ioremap(s, 0x315c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020.apcie_rc = t8103_ioremap(s, T6020_APCIE_RC, 8);
 	t6020.apcie_port = t8103_ioremap(s, T6020_APCIE_PORT, 4);
 	if (!t6020.apcie_rc || !t6020.apcie_port)
@@ -557,6 +585,23 @@ static bool t6020_ps_down(void __iomem *reg, u32 *saved, unsigned int us)
 	return readl_poll_timeout_atomic(reg, val, !FIELD_GET(PS_ACTUAL, val), 1, us);
 }
 
+static bool t6020_ps_on(void __iomem *reg)
+{
+	return FIELD_GET(PS_ACTUAL, readl(reg)) == FIELD_MAX(PS_ACTUAL);
+}
+
+/* Fully on without AUTO_ENABLE, if its target is on; bounded, a parent may be off. */
+static void t6020_ps_up(void __iomem *reg, unsigned int us)
+{
+	u32 val = readl(reg);
+
+	if (FIELD_GET(PS_TARGET, val) != FIELD_MAX(PS_TARGET))
+		return;
+	writel(val & ~(PS_AUTO_ENABLE | T6020_PS_BACK_CLEAR), reg);
+	readl_poll_timeout_atomic(reg, val, FIELD_GET(PS_ACTUAL, val) == FIELD_MAX(PS_ACTUAL),
+				  1, us);
+}
+
 /* Which cores take their deep WFI after the commit, and the last of each P cluster */
 static void t6020_wfi_plan(void)
 {
@@ -591,9 +636,11 @@ static void t6020_wfi_plan(void)
  */
 static void t6020_sleep_commit_regs(struct apple_sleep *s)
 {
+	static const u16 ext_ps[] = { T6020_PS_DISPEXT0_CPU0, T6020_PS_DISPEXT1_CPU0 };
 	bool pcore = t8112_is_pcore();
 	u64 hid4 = t8112_read_hid4(pcore);
-	unsigned int i;
+	unsigned int i, n;
+	u32 phy_sw;
 	int pass;
 	u32 v;
 
@@ -626,6 +673,21 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 		t6020.asc_halted |= BIT(i);
 	}
 
+	/* The external displays' coprocessors, if their driver left one running */
+	for (i = 0; i < ARRAY_SIZE(ext_ps); i++) {
+		void __iomem *asc = t6020_dcpext_asc[i];
+
+		v = readl(t6020_ps_reg(T6020_PS, ext_ps[i]));
+		if (!asc || FIELD_GET(PS_ACTUAL, v) != FIELD_MAX(PS_ACTUAL))
+			continue;
+		if (!(readl(asc + T6020_ASC_CPU_CONTROL) & T6020_ASC_CPU_RUN))
+			continue;
+		writel(readl(asc + T6020_ASC_I2A_CONTROL) & ~T6020_ASC_I2A_RECV_EN,
+		       asc + T6020_ASC_I2A_CONTROL);
+		writel(0, asc + T6020_ASC_CPU_CONTROL);
+		dsb(sy);
+	}
+
 	/* The display complexes and the USB hosts left on, children first */
 	for (i = 0; i < ARRAY_SIZE(t6020_held_off); i++) {
 		void __iomem *reg = t6020_ps_reg(t6020_held_off[i].bank, t6020_held_off[i].offset);
@@ -642,8 +704,9 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	t6020.sio_cpu = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SIO_CPU));
 	if ((readl(t6020.aon_cfg) & T6020_AON_AFR_KEEP) != T6020_AON_AFR_KEEP) {
 		writel(0, t6020_ps_reg(T6020_PS_GFX, T6020_PSG_AFR));
-		readl_poll_timeout_atomic(t6020_ps_reg(T6020_PS_GFX, T6020_PSG_AFR), v,
-					  !FIELD_GET(PS_ACTUAL, v), 1, T6020_PS_POLL_US);
+		/* Nothing reads or writes this block after it, as on macOS on T6030 */
+		dsb(sy);
+		udelay(T6020_AFR_SETTLE_US);
 	}
 	writel(t6020.sio & ~PS_AUTO_ENABLE, t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SIO));
 	readl_poll_timeout_atomic(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SIO), v,
@@ -658,8 +721,13 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	for (i = 0; i < ARRAY_SIZE(t6020_atc_off); i++)
 		t6020_ps_down(t6020_ps_reg(T6020_PS, t6020_atc_off[i]), &t6020.atc[i],
 			      T6020_PS_POLL_US);
-	if (FIELD_GET(PS_ACTUAL, readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_APCIE_GP_SYS))) ==
-	    FIELD_MAX(PS_ACTUAL)) {
+	/* The link's idle state may have gated its words: up for the teardown, as macOS has them */
+	phy_sw = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_APCIE_PHY_SW));
+	for (i = 0; i < ARRAY_SIZE(t6020_apcie_up); i++)
+		t6020_ps_up(t6020_ps_reg(T6020_PS_EAST, t6020_apcie_up[i]), T6020_PS_POLL_US);
+	udelay(T6020_APCIE_SETTLE_US);
+	if (t6020_ps_on(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_APCIE_GP_SYS)) &&
+	    t6020_ps_on(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_APCIE_PHY_SW))) {
 		for (i = 0; i < ARRAY_SIZE(t6020_apcie_rc_down); i++)
 			writel(t6020_apcie_rc_down[i], t6020.apcie_rc);
 		writel(1, t6020.apcie_rc + 4);
@@ -667,12 +735,29 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 		writel(T6020_APCIE_PORT_DOWN, t6020.apcie_port);
 		dsb(sy);
 	}
+	if (phy_sw & PS_AUTO_ENABLE)
+		writel(phy_sw & ~T6020_PS_BACK_CLEAR,
+		       t6020_ps_reg(T6020_PS_EAST, T6020_PSE_APCIE_PHY_SW));
 	for (i = 0; i < ARRAY_SIZE(t6020_aon_off); i++)
 		t6020_ps_down(t6020_ps_reg(T6020_PS_AON, t6020_aon_off[i]), &t6020.aon[i],
 			      T6020_PS_POLL_US);
 	for (i = 0; i < ARRAY_SIZE(t6020_pmp_off); i++)
 		t6020_ps_down(t6020_ps_reg(T6020_PS, t6020_pmp_off[i]), &t6020.pmp[i],
 			      T6020_PS_POLL_US);
+
+	/* Their children first, while a parent is still on */
+	for (i = 0; i < ARRAY_SIZE(t6020_sub_off); i++) {
+		bool up = FIELD_GET(PS_ACTUAL, readl(t6020_ps_reg(t6020_sub_off[i].bank,
+								  t6020_sub_off[i].parent)));
+
+		for (n = t6020_sub_off[i].n; up && n-- > 0;) {
+			void __iomem *reg = t6020_ps_reg(t6020_sub_off[i].bank,
+							 t6020_sub_off[i].offset + 8 * n);
+
+			if (readl(reg) & (PS_ACTUAL | PS_TARGET))
+				t6020_ps_down(reg, NULL, T6020_PS_OFF_US);
+		}
+	}
 
 	/* Every word macOS has off at its commit, last first, twice: children before parents */
 	for (pass = 0; pass < 2; pass++) {
@@ -681,7 +766,8 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 		for (i = ARRAY_SIZE(t6020_ps_words); i-- > 0;) {
 			void __iomem *reg;
 
-			if (!t6020_ps_words[i].macos_off)
+			if (!t6020_ps_words[i].macos_off ||
+			    t6020_ps_words[i].bank == T6020_PS_GFX)
 				continue;
 			reg = t6020_ps_reg(t6020_ps_words[i].bank, t6020_ps_words[i].offset);
 			if (!(readl(reg) & (PS_ACTUAL | PS_TARGET)))
@@ -699,9 +785,12 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	writel(T6020_PS_AUTO_ON, t6020_ps_reg(T6020_PS, T6020_PS_AFNC1_LW2));
 	writel(T6020_PS_AUTO_ON, t6020_ps_reg(T6020_PS_EAST, T6020_PSE_AFNC2_LW1));
 	writel(T6020_PS_AUTO_ON, t6020_ps_reg(T6020_PS_EAST, T6020_PSE_APCIE_GP_SYS));
-	v = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
-	if ((v & GENMASK(31, 24)) == PS_AUTO_ENABLE) {
+	if (!readl_poll_timeout_atomic(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP), v,
+				       (v & GENMASK(31, 24)) == PS_AUTO_ENABLE, 100,
+				       T6020_SEP_GATE_US)) {
 		writel(T6020_PS_AUTO_ON, t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
+		dsb(sy);
+		udelay(1000);
 		v = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SEP));
 	}
 	t6020.sep_commit = v;
@@ -748,8 +837,6 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	for (i = 0; i < s->soc->wake_words; i++)
 		t6020.wake_entry[i] = readl(s->wake + s->soc->wake_status + 4 * i);
 	t6020.saved = true;
-	aic_sleep_mask_all();
-	aic_sleep_ack();
 
 	t8103_pac_saved[0] = read_sysreg_s(sys_reg(3, 4, 15, 0, 4));
 	t8103_pac_saved[1] = read_sysreg_s(sys_reg(3, 6, 15, 12, 2));
@@ -762,14 +849,13 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	 */
 	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DC_MASK);
 	t8132_clean_ram();
-	t8112_dcache_clean_all_levels();
-	t8112_clean_range_slc((unsigned long)t8103_pac_saved,
-			      (unsigned long)(t8103_pac_saved + ARRAY_SIZE(t8103_pac_saved)));
-	t8112_clean_range_slc((unsigned long)s, (unsigned long)(s + 1));
-	t8112_clean_range_slc((unsigned long)&t6020, (unsigned long)(&t6020 + 1));
-	t8112_clean_range_slc((unsigned long)current, (unsigned long)current + sizeof(*current));
-	t8112_clean_range_slc((unsigned long)task_stack_page(current),
-			      (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	dcache_clean_poc((unsigned long)t8103_pac_saved,
+			 (unsigned long)(t8103_pac_saved + ARRAY_SIZE(t8103_pac_saved)));
+	dcache_clean_poc((unsigned long)current, (unsigned long)current + sizeof(*current));
+	dcache_clean_poc((unsigned long)task_stack_page(current),
+			 (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	dcache_clean_poc((unsigned long)s, (unsigned long)(s + 1));
+	dcache_clean_poc((unsigned long)&t6020, (unsigned long)(&t6020 + 1));
 	dsb(sy);
 	t8112_write_hid4(pcore, hid4);
 
@@ -807,14 +893,23 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	writel(0, s->wdt + WDT_WD1_COUNT);
 }
 
+/* After the commit word, which has to be out before the lines go quiet */
+static void t6020_aic_mask_all(void)
+{
+	dsb(sy);
+	aic_sleep_mask_all();
+}
+
 /* The mailbox's resume address, just written, to DRAM past the caches */
 static void t6020_sleep_pre_commit(struct apple_sleep *s)
 {
 	bool pcore = t8112_is_pcore();
 	u64 hid4 = t8112_read_hid4(pcore);
 
-	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DISABLE_DC_MVA);
-	t8112_clean_range_slc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
+	if (!s->mbox)
+		return;
+	t8112_write_hid4(pcore, hid4 & ~T8112_HID4_DC_MASK);
+	dcache_clean_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
 	dsb(sy);
 	t8112_write_hid4(pcore, hid4);
 }
@@ -1142,7 +1237,7 @@ static const u32 t6020_wake_required[] = { 54 };
 static const struct apple_sleep_ops t6020_sleep_ops = {
 	.deep_wfi_arm = t6020_deep_wfi_arm,
 	.resume = t8103_resume_stub,
-	.aic_mask_all = t8112_aic_mask_noop,
+	.aic_mask_all = t6020_aic_mask_all,
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,
 	.map_regs = t6020_sleep_map_regs,
