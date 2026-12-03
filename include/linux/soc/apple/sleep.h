@@ -37,6 +37,24 @@ static inline bool apple_t6050_sleep_described(void)
 	return apple_t6050_sleep_property(NULL);
 }
 
+/*
+ * A sleep controller in the device tree that takes the SMC through its saved-context policy
+ * (apple,smc-sleep-policy): the SMC's last notices go out with interrupts off, on the
+ * transport that runs without them.
+ */
+static inline bool apple_sleep_smc_policy_described(void)
+{
+	struct device_node *np;
+
+	for_each_node_with_property(np, "apple,smc-sleep-policy") {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
 struct apple_sleep_smc_policy {
 	u32 pmvc;
@@ -62,6 +80,12 @@ struct apple_sleep_smc_saved_ops {
 	void (*woken)(void *data);
 	/* Optional, after the irreversible stops: pmVC alone, before late_notice (which then skips it). */
 	int (*pmvc)(void *data);
+	/*
+	 * Optional: busy-wait until @us before the earliest slpa the policy allows (its pmVC to
+	 * slpa spacing from the last pmVC's answer), so steps a SoC takes just before slpa can
+	 * be taken there too.
+	 */
+	void (*until_before_slpa)(void *data, u32 us);
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -224,6 +248,7 @@ int apple_sleep_domain_check(struct device_node *pd);
 
 /* For the PMGR's driver at the wake: a driver took @pd down and brings it up itself. */
 bool apple_sleep_domain_is_down(struct device_node *pd);
+bool apple_sleep_domain_kept(struct device_node *pd);
 
 /* For the port controller wired to the fixed hub's @port, as it arms USB wake. */
 bool apple_sleep_usb_port_can_wake(unsigned int port);
@@ -510,6 +535,11 @@ static inline int apple_sleep_domain_check(struct device_node *pd)
 }
 
 static inline bool apple_sleep_domain_is_down(struct device_node *pd)
+{
+	return false;
+}
+
+static inline bool apple_sleep_domain_kept(struct device_node *pd)
 {
 	return false;
 }

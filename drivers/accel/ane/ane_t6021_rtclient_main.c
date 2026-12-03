@@ -4553,6 +4553,14 @@ static const struct ane_t602x_soc ane_t8122_soc = {
 	.platform = &ane_t8122_platform,
 };
 
+static const struct ane_t602x_soc ane_t6030_soc = {
+	.platform = &ane_t6030_platform,
+};
+
+static const struct ane_t602x_soc ane_t6031_soc = {
+	.platform = &ane_t6031_platform,
+};
+
 static const struct ane_t602x_soc ane_h16_soc = {
 	.platform = &ane_h16_platform,
 };
@@ -4584,6 +4592,8 @@ static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t8140-ane", .data = &ane_h17_soc },
 	{ .compatible = "apple,t6050-ane", .data = &ane_t6050_soc },
 	{ .compatible = "apple,t8142-ane", .data = &ane_t8142_soc },
+	{ .compatible = "apple,t6030-ane", .data = &ane_t6030_soc },
+	{ .compatible = "apple,t6031-ane", .data = &ane_t6031_soc },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ane_rtclient_of_match);

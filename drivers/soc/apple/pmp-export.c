@@ -10,6 +10,7 @@
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 
@@ -207,6 +208,18 @@ static bool apple_pmp_commit_available(struct device *dev)
 			iounmap(asc);
 		return false;
 	}
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+		struct device_node *dart_np = of_parse_phandle(dev->of_node, "iommus", 0);
+
+		if (dart_np) {
+			int ret = apple_dart_set_pmp_sleep(dart_np);
+
+			of_node_put(dart_np);
+			if (ret)
+				dev_warn(dev, "could not mark PMP DART for sleep gating: %d\n",
+					 ret);
+		}
+	}
 	pmp_commit_registered = true;
 
 	return true;
@@ -301,11 +314,12 @@ static int apple_pmp_resume_early(struct device *dev)
 		bool stopped = apple_sleep_coproc_stopped(dev);
 		int wake_err = apple_sleep_coproc_wake_error(dev);
 
+		/* Keep the coprocessor stopped and RX held until a real wake restores power. */
+		if (wake_err)
+			return pm_resume_via_firmware() ? wake_err : 0;
+
 		pmp_commit_used = false;
 		apple_sleep_coproc_set_ready(dev, false);
-		/* The PMP registers are inaccessible until its power words are on. */
-		if (pm_resume_via_firmware() && wake_err)
-			return wake_err;
 		if (!pm_resume_via_firmware() && !stopped) {
 			if (pmp_rx_held) {
 				pmp_rx_held = false;
