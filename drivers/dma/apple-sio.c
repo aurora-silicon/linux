@@ -3310,7 +3310,7 @@ static __maybe_unused int sio_park_kept_suspend_late(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
 
-	/* Still stopped from a sleep that was given up, or left alone */
+	/* Still stopped from a sleep whose restart failed, or left alone */
 	if (sio->fw_state != SIO_FW_RUNNING)
 		return 0;
 
@@ -3339,10 +3339,19 @@ static __maybe_unused int sio_park_kept_resume(struct device *dev)
 	if (sio->fw_state != SIO_FW_PARKED)
 		return 0;
 
-	/* Given up on the way down: stopped it stays, until a sleep that cuts the power */
+	/*
+	 * Given up on the way down, the power was not cut, and a stopped firmware only
+	 * starts again from reset: pulse the engine reset, as the runtime resume does,
+	 * then start it as after the power cut.
+	 */
 	if (!pm_resume_via_firmware()) {
-		dev_warn(dev, "no DisplayPort sound until the next sleep: this one was given up\n");
-		return 0;
+		ret = apple_sleep_engine_reset(dev);
+		if (ret) {
+			dev_err(dev, "sleep given up and the firmware not reset (%d): no DisplayPort sound until the next sleep\n",
+				ret);
+			return 0;
+		}
+		dev_info(dev, "sleep given up: firmware reset, starting it again\n");
 	}
 
 	ret = apple_rtkit_reinit_keep(sio->rtk);
@@ -3379,9 +3388,9 @@ static __maybe_unused int sio_system_resume(struct device *dev)
 
 	/*
 	 * As this sleep's late suspend went: sio_park_kept() holds for the whole suspend
-	 * cycle. A firmware still parked by an earlier, refused deep sleep stays stopped
-	 * through an s2idle or a dry run, sends nothing (-ESHUTDOWN) and starts again after
-	 * the next power cut.
+	 * cycle. A firmware still parked by an earlier deep sleep whose restart failed stays
+	 * stopped through an s2idle or a dry run, sends nothing (-ESHUTDOWN) and starts again
+	 * after the next power cut.
 	 */
 	if (sio_park_kept(sio))
 		return sio_park_kept_resume(dev);

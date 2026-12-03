@@ -3527,7 +3527,10 @@ static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *
 	return ours;
 }
 
-/* Map a PMGR power-state word directly when apple_sleep is not bound on this board. */
+/*
+ * Map a PMGR power-state word directly: when apple_sleep is not bound on this board, or
+ * the domain is in another PMGR block than the one mapped here as "ps".
+ */
 static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem **map)
 {
 	struct device_node *parent;
@@ -3592,11 +3595,10 @@ int apple_sleep_engine_reset(struct device *dev)
 		void __iomem *map = NULL;
 		void __iomem *reg;
 
-		if (s) {
-			if (!sleep_ps_domain(s, it.node, &val))
-				continue;
+		if (s && sleep_ps_domain(s, it.node, &val)) {
 			reg = sleep_power_reg(s, val);
 		} else {
+			/* No sleep engine here, or a domain outside its block (T6000 SIO: east) */
 			reg = sleep_map_pmgr_domain(it.node, &map);
 			if (!reg)
 				continue;
