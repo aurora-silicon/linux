@@ -3405,20 +3405,14 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 }
 
 /*
- * After a hibernation restore the firmware runs as the boot that loaded the image started it,
- * with that kernel's buffers and parameters. Reset the engine and boot the firmware again as
- * probe does, on this kernel's buffers. The channels are idle: user space was frozen.
+ * After a hibernation restore the boot loader has staged the firmware anew and left it halted:
+ * boot it as probe does, on this kernel's buffers. The channels are idle: user space was frozen.
  */
 static int sio_restart_after_restore(struct sio_data *sio)
 {
 	size_t size = SIO_SHMEM_SIZE;
 	int err;
 
-	err = apple_sleep_engine_reset(sio->dev);
-	if (err) {
-		dev_err(sio->dev, "engine reset after the hibernation: %d\n", err);
-		return err;
-	}
 	err = apple_rtkit_reinit(sio->rtk);
 	if (err)
 		return err;
@@ -3457,9 +3451,12 @@ static int sio_restart_after_restore(struct sio_data *sio)
 /*
  * Hibernation: nothing may be in flight when the image is taken, so a busy channel refuses it.
  * On the hibernating kernel the firmware is left as runtime PM has it, and .thaw returns it the
- * same way: the hibernation goes on in this kernel once the image is taken, written or not. The
- * kernel that loads an image stops it before the jump, so that the restored kernel can boot it
- * again.
+ * same way: the hibernation goes on in this kernel once the image is taken, written or not.
+ *
+ * A firmware that a kernel has started does not take a second boot before the next reboot: it
+ * answers the handshake and then refuses its parameters. A kernel that loads an image and has
+ * started the firmware idles it before the jump, so that it stops writing into memory the image
+ * overwrites, and leaves its run bit set, which tells the restored kernel that it cannot boot it.
  */
 static __maybe_unused int sio_hib_freeze(struct device *dev)
 {
@@ -3480,12 +3477,14 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
-	pm_runtime_put_noidle(dev);
+	ret = apple_rtkit_idle(sio->rtk);
 	if (ret) {
-		dev_err(dev, "firmware did not stop before the image: %d\n", ret);
+		pm_runtime_put_noidle(dev);
+		dev_err(dev, "firmware did not idle before the image: %d\n", ret);
 		return ret;
 	}
+	apple_rtkit_mailbox_off(sio->rtk);
+	pm_runtime_put_noidle(dev);
 
 	return 0;
 }
@@ -3494,7 +3493,8 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
  * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
  * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
  * off and runtime PM's stop is forgotten, so that the runtime resume doesn't start the firmware
- * first.
+ * first. With the run bit set, the kernel that loaded the image started the firmware: it cannot
+ * boot again, and the SIO stays off until the next boot.
  */
 static __maybe_unused int sio_restore(struct device *dev)
 {
@@ -3510,9 +3510,16 @@ static __maybe_unused int sio_restore(struct device *dev)
 	if (ret < 0)
 		return ret;
 	apple_rtkit_mailbox_off(sio->rtk);
+	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		pm_runtime_put(dev);
+		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot\n");
+		return 0;
+	}
 	ret = sio_restart_after_restore(sio);
 	pm_runtime_put(dev);
 	if (ret) {
+		WRITE_ONCE(sio->rtk_unavailable, true);
 		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
 		return 0;
 	}
