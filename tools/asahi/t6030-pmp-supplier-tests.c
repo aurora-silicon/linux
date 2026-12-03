@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define __init
 #define IS_ENABLED(x) (x)
@@ -44,14 +45,20 @@ struct gate_soc {
 struct apple_pmp_report_offsets {
 	unsigned int status, actual, tgt_read, tgt_write;
 	bool starts_pmp, devices_ordered;
+	/* Request deferral (T8112 only): T6030 never sets it. */
+	bool defer_requests;
 	const char *name, *fallback, *pwrstate;
+	bool start_at_probe;
+	u64 sleep_keep;
 };
+
+struct apple_pmp_start;
 struct apple_pmp_report {
 	struct device_node *native_pmp;
 	void *base;
 	const struct apple_pmp_report_offsets *offsets;
 	struct device *dev;
-	void *start;
+	struct apple_pmp_start *start;
 	struct apple_pmp_report *next;
 };
 struct completion {
@@ -60,6 +67,7 @@ struct completion {
 struct apple_pmp_start {
 	struct apple_pmp_report *rep;
 	struct apple_pmp_start *next;
+	struct device_node *pmp;
 	bool stopping;
 	unsigned int waiters;
 	bool queued;
@@ -85,13 +93,20 @@ static void rcu_read_unlock(void)
 {
 	assert(rcu_depth-- == 1);
 }
+
+static u32 record_override_bit;
 static int apple_pmp_report_record(struct device_node *pmp,
-                                  struct device_node *entry, u32 *id, bool *record)
+				   const struct device_node *entry, u32 *id, bool *record)
 {
-        (void)pmp;
-        *id = entry->reg;
-        *record = false;
-        return 0;
+	(void)pmp;
+	if (record_override_bit) {
+		*id = record_override_bit;
+		*record = true;
+		return 0;
+	}
+	*id = entry->reg;
+	*record = false;
+	return 0;
 }
 static int apple_pmp_report_bit(struct apple_pmp_start *st,
 				struct device_node *entry, u32 *id,
@@ -258,7 +273,15 @@ static int of_changeset_add_prop_u32(struct of_changeset *cs,
 	add_calls++;
 	return add_result;
 }
-static struct device_node *of_get_parent(struct device_node *node)
+
+static bool pmp_sram_ok = true;
+
+static bool apple_sleep_pmp_sram_ok(void)
+{
+	return pmp_sram_ok;
+}
+
+static struct device_node *of_get_parent(const struct device_node *node)
 {
 	return of_node_get(node->parent);
 }
@@ -307,8 +330,9 @@ platform_get_drvdata(struct platform_device *pdev)
 }
 static u64 readq(const void *address)
 {
+	assert(pmp_sram_ok);
 	if (!device_locked) {
-		assert(apple_pmp_start_mutex && managed_start.waiters);
+		assert(rcu_depth || (apple_pmp_start_mutex && managed_start.waiters));
 	} else {
 		assert(device_locked == 1 && native_report.dev.refs > 0);
 	}
@@ -400,6 +424,14 @@ static int apple_pmp_report_set_t6030_gfx(struct device *dev, bool enabled)
 	(void)enabled;
 	gfx_set_calls++;
 	return 0;
+}
+/* Only reached for reports that defer requests, which T6030 does not. */
+static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 id)
+{
+	(void)rep;
+	(void)id;
+	fprintf(stderr, "deferred-request path reached on T6030\n");
+	exit(1);
 }
 #include "t6030-pmp-production.h"
 
@@ -531,7 +563,38 @@ int main(void)
 	reset();
 	assert(apple_pmp_offsets_t6030.starts_pmp ==
 	       !!CONFIG_APPLE_T6030_GPU_PMP_LINK);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t6030.tgt_read / 8] = BIT_ULL(7);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	passive_words[apple_pmp_offsets_t6030.status / 8] = 0;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t6030.status / 8] = PMP_REPORT_READY;
+	passive_words[apple_pmp_offsets_t6030.actual / 8] = 0;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t6030.actual / 8] = BIT_ULL(7);
+	pmp_sram_ok = false;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	pmp_sram_ok = true;
+	passive_rep.offsets = &apple_pmp_offsets_t8122;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = BIT_ULL(7);
+	passive_words[apple_pmp_offsets_t8122.actual / 8] = BIT_ULL(7);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	record_override_bit = 11;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = BIT_ULL(11);
+	passive_words[apple_pmp_offsets_t8122.actual / 8] = BIT_ULL(11);
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == 0);
+	record_override_bit = 0;
+	passive_words[apple_pmp_offsets_t8122.actual / 8] = 0;
+	assert(apple_pmp_report_check_t6030_ack(&entry7) == -EIO);
+	passive_words[apple_pmp_offsets_t8122.tgt_read / 8] = 0;
+	passive_rep.offsets = &apple_pmp_offsets_t6030;
+	passive_words[apple_pmp_offsets_t6030.tgt_read / 8] = 0;
 #if CONFIG_APPLE_T6030_GPU_PMP_LINK
+	pmp_sram_ok = false;
+	assert(apple_pmp_report_wait_ready(&entry7, 10000) == -EIO);
+	pmp_sram_ok = true;
 	assert(apple_pmp_report_wait_ready(&entry7, 10000) == 0 &&
 	       start_calls == 1);
 	balanced();

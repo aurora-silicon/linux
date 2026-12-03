@@ -12,6 +12,7 @@
 #include <linux/of_net.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <net/cfg80211.h>
@@ -91,10 +92,6 @@ MODULE_PARM_DESC(data_tx_native_prepare, "Use native packet preparation value 4;
 static bool station_link_addresses;
 module_param(station_link_addresses, bool, 0400);
 MODULE_PARM_DESC(station_link_addresses, "Diagnostic: use the netdev address for each firmware link in this single-link WPA2 client");
-
-static bool alpha_sleep_untested;
-module_param(alpha_sleep_untested, bool, 0600);
-MODULE_PARM_DESC(alpha_sleep_untested, "TEST ONLY: J813 Alpha host-power and ACIPC sleep handshake");
 
 struct centauri_rx_snapshot {
 	__le32 version, count;
@@ -1574,6 +1571,9 @@ static int command_reply_control(struct centauri_wifi *wifi, u32 id, const void 
 	do {
 		drain_control(wifi, pm_command);
 		if (readl(wifi->a.bar + 8) != 2) {
+			dev_warn_ratelimited(&wifi->control->pdev->dev,
+					     "Alpha execution stage %#x\n",
+					     readl(wifi->a.bar + 8));
 			centauri_recovery_request(wifi->control, "command: Alpha stage");
 			ret = -EIO;
 			goto out;
@@ -2248,6 +2248,7 @@ static void scan_worker(struct work_struct *work)
 	struct cfg80211_scan_info info = {};
 	struct cfg80211_scan_request *request;
 	u32 channels_start, beacons_start;
+	bool alpha_halted;
 	int ret = 0;
 
 	mutex_lock(&wifi->lock);
@@ -2261,11 +2262,16 @@ static void scan_worker(struct work_struct *work)
 		ret = run_scan_tlvs(wifi, wifi->scan_request);
 	else
 		ret = run_scan_legacy(wifi);
+	/* Alpha can leave stage 2 without a fault interrupt: restart it. */
+	alpha_halted = !READ_ONCE(wifi->stopping) && !wifi->transport_paused &&
+		       readl(wifi->a.bar + 8) != 2;
 	info.aborted = !!ret || READ_ONCE(wifi->scan_abort) ||
 		       scan_transport_stopped(wifi);
 	request = wifi->scan_request;
 	wifi->scan_request = NULL;
 	mutex_unlock(&wifi->lock);
+	if (alpha_halted)
+		centauri_recovery_request(wifi->control, "scan: Alpha stage");
 	dev_dbg(&wifi->control->pdev->dev,
 		"Wi-Fi scan finished: rc=%d channels=%u beacons=%u\n",
 		ret, wifi->channels_seen - channels_start,
@@ -2934,7 +2940,7 @@ static void connect_worker(struct work_struct *work)
 static void link_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(to_delayed_work(work), struct centauri_wifi, link_work);
-	bool disconnected, local = false;
+	bool disconnected, alpha_halted, local = false;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
 
 	mutex_lock(&wifi->lock);
@@ -2943,8 +2949,9 @@ static void link_worker(struct work_struct *work)
 		return;
 	}
 	drain(wifi);
+	alpha_halted = !READ_ONCE(wifi->stopping) && readl(wifi->a.bar + 8) != 2;
 	disconnected = wifi->disconnect_event || READ_ONCE(wifi->stopping) ||
-		readl(wifi->a.bar + 8) != 2;
+		alpha_halted;
 	if (disconnected) {
 		reason = wifi->disconnect_reason ?: WLAN_REASON_UNSPECIFIED;
 		local = wifi->disconnect_local;
@@ -2981,6 +2988,12 @@ static void link_worker(struct work_struct *work)
 		cfg80211_disconnected(wifi->netdev, reason, NULL, 0, local, GFP_KERNEL);
 	} else {
 		schedule_delayed_work(&wifi->link_work, msecs_to_jiffies(20));
+	}
+	if (alpha_halted) {
+		dev_warn_ratelimited(&wifi->control->pdev->dev,
+				     "Alpha execution stage %#x\n",
+				     readl(wifi->a.bar + 8));
+		centauri_recovery_request(wifi->control, "link: Alpha stage");
 	}
 }
 
@@ -4913,12 +4926,17 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 	return 0;
 }
 
+/*
+ * The host-power and ACIPC sleep requests are the N1 firmware's own protocol, the same on
+ * every board this driver binds (one board entry each, same PCI functions). Resume only
+ * undoes what suspend sent, so it needs no gate of its own.
+ */
 int centauri_wifi_resume(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
 	int ret;
 
-	if (!wifi || !of_machine_is_compatible("apple,j813"))
+	if (!wifi)
 		return 0;
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
@@ -4931,8 +4949,13 @@ int centauri_wifi_suspend(struct centauri *c)
 	struct centauri_wifi *wifi = c->wifi;
 	int ret, restore;
 
-	if (!wifi || !of_machine_is_compatible("apple,j813") ||
-	    !READ_ONCE(alpha_sleep_untested))
+	/*
+	 * Alpha's host-power and ACIPC sleep handshake, only for a deep sleep: across s2idle the
+	 * firmware keeps running as before. Without it the firmware never hears the host is going
+	 * to sleep and aborts the deep sleep about a minute in; it runs through full deep sleeps
+	 * and wakes on J813 and J815 (MacBook Air 13" and 15" M5).
+	 */
+	if (!wifi || !pm_suspend_via_firmware())
 		return 0;
 	mutex_lock(&wifi->lock);
 	if (wifi->transport_paused || wifi->connected || wifi->connecting || wifi->scan_request ||

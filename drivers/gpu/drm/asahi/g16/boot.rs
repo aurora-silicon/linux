@@ -536,6 +536,13 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
+    /// own while idle. False while the firmware holds the GPU powered, so it cannot cycle power
+    /// between commands.
+    pub(crate) fn idle_power_off(&self) -> bool {
+        self.adt.layout.powered.is_some()
+    }
+
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
     pub(crate) fn engine_state(&self) -> Result<Option<regs::EngineState>> {
         self.while_powered(regs::Regs::engine_state)
@@ -553,7 +560,12 @@ impl Session {
     pub(crate) fn set_generation(&self, value: u32) -> Result {
         // On G15S this word belongs to submit channel 0. The device-control
         // producer is supplied by its separate InitData pointer.
-        if self.adt.layout.initdata.tx == super::fw::initdata::TxLayout::RingHeader {
+        if self
+            .adt
+            .layout
+            .initdata
+            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
+        {
             return Ok(());
         }
         if !self.booted {
@@ -644,15 +656,14 @@ pub(crate) fn admit(
             dev_err!(dev, "native display not admitted: {:?}\n", e);
         }
     })?;
-    let adt = adt::read(dev, cfg)
+    let regions = adt::regions(dev, cfg)
         .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
-    crate::fwid::identify(
-        dev,
-        adt.text.clone(),
-        adt.data.end - adt.data.start,
-        cfg.firmware,
-    )
-    .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    // Name the loaded image before the tree's performance data can be refused.
+    let (text, data_size) = regions.image();
+    crate::fwid::identify(dev, text, data_size, cfg.firmware)
+        .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    let adt = adt::read(dev, cfg, regions)
+        .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
     dev_info!(
         dev,
         "M4: firmware identity accepted ({} layout)\n",
@@ -904,7 +915,13 @@ fn run(
         scheduler.w32(scheduler_word, 1)?;
     }
     regs::wmb();
-    devctl_op(session, channels, events, init, devctl.start)?;
+    let mut policy = DevCtl::op(devctl.start);
+    if session.idle_power_off() {
+        // Let the firmware manage idle at the normal boot policy boundary (Globals +0x30 = 1).
+        // Held compute UMA managers follow the same policy (`Firmware::note_gpu_idle_if_any`).
+        policy.words[1] = 1;
+    }
+    channel::devctl_submit(session, channels, events, init, &policy, true)?;
     wait_boot_control(session, channels, events, init, base + 2, 2000)?;
     let receive_kick = if g15s_channels {
         hw::engine::G15S_RECEIVE_DOORBELL
@@ -1004,7 +1021,7 @@ pub(crate) fn start(
             return Err(Error::from_errno(ret));
         }
     }
-    let id = regs.identity()?;
+    let id = regs.identity(cfg)?;
     dev_info!(
         d,
         "T{:x}: power acknowledged, version={:#x} counts={:#x} core-mask={:#x}\n",

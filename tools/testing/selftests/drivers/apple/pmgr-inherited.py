@@ -41,6 +41,7 @@ def main():
 #include <string.h>
 #include <errno.h>
 typedef uint32_t u32;
+typedef unsigned long long resource_size_t;
 #define BIT(n) (1U << (n))
 #define GENMASK(h,l) ((~0U << (l)) & (~0U >> (31-(h))))
 #define FIELD_GET(m,v) (((v) & (m)) >> __builtin_ctz(m))
@@ -131,6 +132,11 @@ static int of_parse_phandle_with_fixed_args(struct device_node *n, const char *p
 { (void)n; (void)p; (void)c; (void)i; (void)a; return -EINVAL; }
 static int of_address_to_resource(struct device_node *n, int i, struct resource *r)
 { (void)n; (void)i; (void)r; return -EINVAL; }
+struct apple_pmgr_ps;
+/* These nodes carry no consumer-switched policy: no retention words, no bridge. */
+static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pmgr_ps *ps,
+                                         resource_size_t *bridge)
+{ (void)np; (void)ps; *bridge = 0; return 0; }
 static void *devm_ioremap(struct device *d, unsigned long long a, size_t s)
 { (void)d; (void)a; (void)s; return NULL; }
 static int of_count_phandle_with_args(struct device_node *n, const char *p, const char *c)
@@ -177,7 +183,8 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_e
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
-             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe"]
+             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
+             "apple_pmgr_ps_probe"]
     tests = r'''
 static void clean(u32 value, int error)
 { map=(struct regmap){ .value=value, .error=error }; init_count=provider_count=reset_count=0;
@@ -240,7 +247,8 @@ int main(void)
     assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && !map.writes);
     puts("ok 3 - read errors and lost inherited activity never request a transition");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
-        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed"};
+        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
+        "apple,auto-pm"};
     for(unsigned i=0;i<sizeof(conflicts)/sizeof(*conflicts);i++) {
         n.conflict=conflicts[i];
         assert(probe(&n,0xff,0)==-EINVAL);
