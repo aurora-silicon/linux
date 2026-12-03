@@ -12824,7 +12824,8 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * brought back. The processor stays as it is until a reboot.
 	 */
 	if (action == PM_SUSPEND_PREPARE && dcp_j714s_ext(dcp->dev) &&
-	    !pm_suspend_default_s2idle() && READ_ONCE(dcp->crashed)) {
+	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
+	    READ_ONCE(dcp->crashed)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}
