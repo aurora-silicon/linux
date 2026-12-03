@@ -388,6 +388,11 @@ ASAHI_TESTS = {
                                    'no-retry-arm', 'no-bind-timeout', 'poison-vm-on-timeout',
                                    'prepare-before-bind', 'keep-waiting-bind-on-withdraw',
                                    'keep-waiting-bind-across-sleep'), out()),
+    'g14-v27-2-pump-ebusy-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('dead-render-ebusy', 'poison-vm-on-fail-pub',
+                                   'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
+                                   'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
+                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
