@@ -6324,6 +6324,7 @@ static void iomfb_m4_ext_idle_work(struct work_struct *work)
 		goto out;
 	}
 	if (work_busy(&owner->typec_reconnect_wq.work) ||
+	    work_busy(&owner->hdmi_sync_wq.work) ||
 	    work_busy(&owner->tb_event_work) ||
 	    r->ext_qn || dcp->transaction.calls) {
 		iomfb_m4_ext_idle_retry_locked(dcp);
