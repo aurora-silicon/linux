@@ -23,6 +23,7 @@
  * steps up to the next arm are given, and the wake arms it once more for the resume.
  */
 #define T6000_WDT_WAKE_SECS		170
+#define T6000_WDT_RESUME_SECS		90
 
 /* "wake": seven mask words (205 valid sources), then seven status words */
 #define T6000_WAKE_MASK			0x08
@@ -617,8 +618,6 @@ static struct t6000_sleep {
 	u32 pll_saved;
 	bool pll_done, dcs_done, afr_done, mcc_done, zeros_done, apcie_done, acc_done, relock_done;
 
-	u32 wdt_saved_ctl, wdt_saved_bite;
-	bool wdt_saved;
 	bool aic_masked;
 
 	u32 nco_saved[T6000_NCO_CHANNELS][T6000_NCO_WORDS];
@@ -947,34 +946,11 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	return apple_sleep_alloc_books(s);
 }
 
-/* @secs from now. What WD1 had before the first arm of a sleep is kept for .finish. */
+/* @secs from now. Core wdt_wd1 saves WD1 at .begin and restores it at .end. */
 static void t6000_wdt_arm(struct apple_sleep *s, unsigned int secs)
 {
-	struct t6000_sleep *t = &t6000_sleep;
-
-	if (!t->wdt_saved) {
-		t->wdt_saved_ctl = readl(s->wdt + WDT_WD1_CTL);
-		t->wdt_saved_bite = readl(s->wdt + WDT_WD1_BITE);
-		t->wdt_saved = true;
-	}
-	writel(0, s->wdt + WDT_WD1_CTL);
-	writel(0, s->wdt + WDT_WD1_COUNT);
-	writel(secs * WDT_TICKS_PER_S, s->wdt + WDT_WD1_BITE);
-	writel(WDT_WD1_RESET_EN, s->wdt + WDT_WD1_CTL);
+	apple_sleep_set_wd2(s, secs);
 	dsb(sy);
-}
-
-static void t6000_wdt_restore(struct apple_sleep *s)
-{
-	struct t6000_sleep *t = &t6000_sleep;
-
-	if (!t->wdt_saved)
-		return;
-	writel(0, s->wdt + WDT_WD1_CTL);
-	writel(0, s->wdt + WDT_WD1_COUNT);
-	writel(t->wdt_saved_bite, s->wdt + WDT_WD1_BITE);
-	writel(t->wdt_saved_ctl, s->wdt + WDT_WD1_CTL);
-	t->wdt_saved = false;
 }
 
 /*
@@ -2022,7 +1998,9 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 		t->ptd_written = false;
 	}
 
-	t6000_wdt_restore(s);
+	/* Keep WD1 armed through Linux device resume until apple_sleep_end() restores it. */
+	if (s->returned)
+		t6000_wdt_arm(s, T6000_WDT_RESUME_SECS);
 
 	t6000_report_incomplete(s);
 	if (t->dcs_floors) {
@@ -2075,8 +2053,8 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 static const struct apple_sleep_soc t6000_sleep_soc = {
 	.ops = &t6000_sleep_ops,
 	.early_context = true,
-	/* The safety net is WD1, armed by the operations themselves. */
-	.no_wd2 = true,
+	/* The safety net is WD1, owned from .begin through .end. */
+	.wdt_wd1 = true,
 	.no_pmu_notes = true,
 	.smc_gen1_keys = true,
 	.smc_before_peers = true,
