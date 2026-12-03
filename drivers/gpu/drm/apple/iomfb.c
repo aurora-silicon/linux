@@ -1244,10 +1244,25 @@ static bool iomfb_v27_idle_surface_span(const struct dcp_surface *surf,
 	if (surf->plane_cnt > DCP_SURF_MAX_PLANES ||
 	    surf->plane_cnt2 > DCP_SURF_MAX_PLANES)
 		return false;
-	if (check_mul_overflow((u64)surf->stride, (u64)surf->height, &end) ||
-	    check_add_overflow((u64)surf->offset, end, &end))
-		return false;
-	max_end = max_t(u64, surf->buf_size, end);
+	/*
+	 * A surface spans stride * height bytes when its stride is a pixel
+	 * row, as for linear surfaces and for RGB and NV12 Interchange. A
+	 * compressed p420 surface, dense 10-bit Interchange, gives DCP the
+	 * stride of a row of tiles instead, so stride * height overstates
+	 * it by the tile height. Bound that one by buf_size, the extent of
+	 * its tiles and metadata that the plane check bounded, and by its
+	 * plane and compression extents below.
+	 */
+	max_end = surf->buf_size;
+	if (!surf->has_compr_info ||
+	    (surf->format != DCP_FORMAT_P420 &&
+	     surf->format != DCP_FORMAT_PF20)) {
+		if (check_mul_overflow((u64)surf->stride, (u64)surf->height,
+				       &end) ||
+		    check_add_overflow((u64)surf->offset, end, &end))
+			return false;
+		max_end = max(max_end, end);
+	}
 
 	planes = max(surf->plane_cnt, surf->plane_cnt2);
 	if (surf->has_planes) {
