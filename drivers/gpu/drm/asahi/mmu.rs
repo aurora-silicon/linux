@@ -2748,6 +2748,11 @@ impl Vm {
         self.id
     }
 
+    /// True when `self` and `other` refer to the same VM instance.
+    pub(crate) fn same_as(&self, other: &Vm) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding)
+    }
+
     /// Created by an M5 GPU's UAT ([`Uat::is_m5`]).
     pub(crate) fn is_m5(&self) -> bool {
         self.m5
