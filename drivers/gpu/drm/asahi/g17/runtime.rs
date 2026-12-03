@@ -618,15 +618,18 @@ impl Registry {
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .filter(|queue| queue.owner() == Some(owner))
-            .min_by_key(|queue| {
-                (
+            // Compare keys, not guards: a kept guard would be held while the next cell is locked.
+            .map(|queue| {
+                let key = (
                     queue.configuring(),
                     queue.active_len(),
                     queue.last_published(),
                     queue.channel_index(),
-                )
+                );
+                (key, queue.qid())
             })
-            .map(|queue| queue.qid())
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, qid)| qid)
     }
 
     /// Appends covered active compute kicks from every compute channel of `owner` other than
