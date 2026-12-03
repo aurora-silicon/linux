@@ -5299,6 +5299,32 @@ absent:
 	dev_warn(dev, "no deep sleep: the loader didn't publish what this host needs\n");
 }
 
+/*
+ * T8132 port reset values, in the order m1n1 and macOS write them at bring-up. The managed
+ * radio (pcie-apple-radio.c) and the hosts that own all of their ports use the same ones.
+ */
+static const struct apple_pcie_reset_reg apple_pcie_t8132_port_regs[] = {
+	{ 0x088, 0x00000110 },
+	{ 0x100, 0xffffffff },
+	{ 0x148, 0xffffffff },
+	{ 0x210, 0xffffffff },
+	{ 0x080, 0x00000000 },
+	{ 0x084, 0x00000000 },
+	{ 0x104, 0xffffffff },
+	{ 0x124, 0x00000100 },
+	{ 0x16c, 0x00000000 },
+	{ 0x13c, 0x00000010 },
+	{ 0x800, 0x00100100 },
+	{ 0x808, 0x001000ff },
+	{ 0x82c, 0x00000000 },
+	{ 0x130, 0x03000000 },
+	{ 0x140, 0x00000010 },
+	{ 0x144, 0x00253770 },
+	{ 0x21c, 0x00000000 },
+	{ 0x834, 0x00000000 },
+	{ 0x83c, 0x00000000 },
+};
+
 #include "pcie-apple-radio.c"
 
 /*
