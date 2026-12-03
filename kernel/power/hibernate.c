@@ -33,9 +33,7 @@
 #include <linux/ktime.h>
 #include <linux/security.h>
 #include <linux/secretmem.h>
-#include <linux/file.h>
 #include <linux/of.h>
-#include <linux/soc/apple/watchdog.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -274,6 +272,38 @@ void hibernation_set_platform_check(bool (*blocked)(void), const char *reason)
 		return;
 	hibernation_platform_blocked_reason = reason;
 	hibernation_platform_blocked_fn = blocked;
+}
+
+static const struct hibernation_backstop *hibernation_backstop;
+
+/**
+ * hibernation_set_backstop - Register a hardware timer for hung hibernations.
+ * @backstop: The timer's operations, or NULL to remove them.
+ */
+void hibernation_set_backstop(const struct hibernation_backstop *backstop)
+{
+	WRITE_ONCE(hibernation_backstop, backstop);
+}
+EXPORT_SYMBOL_GPL(hibernation_set_backstop);
+
+static void hibernation_backstop_arm(const char *when)
+{
+	const struct hibernation_backstop *backstop = READ_ONCE(hibernation_backstop);
+	int error;
+
+	if (!backstop)
+		return;
+	error = backstop->arm();
+	if (error)
+		pr_err("%s backstop not armed (%d); continuing\n", when, error);
+}
+
+static void hibernation_backstop_disarm(void)
+{
+	const struct hibernation_backstop *backstop = READ_ONCE(hibernation_backstop);
+
+	if (backstop)
+		backstop->disarm();
 }
 
 static bool hibernation_platform_blocked(void)
@@ -811,16 +841,12 @@ int hibernation_restore(int platform_mode)
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
 		/*
-		 * Arm WD2 after the restore-kernel has quiesced devices (so the
-		 * driver's suspend callback cannot stop it) and after the image is
-		 * already in memory. The counter survives the jump; a hang in
-		 * restore_noirq then cold-resets within the programmed bound.
+		 * Arm the backstop once the devices are quiesced (so no driver
+		 * callback stops it) and the image is in memory. It runs on
+		 * across the jump, so a hang in the restore then resets the
+		 * machine within its bound.
 		 */
-		int wdt_err = apple_wdt_arm_hibernation_restore(0);
-
-		if (wdt_err)
-			pr_err("WD2 restore backstop failed (%d); continuing\n",
-			       wdt_err);
+		hibernation_backstop_arm("restore");
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
@@ -831,7 +857,7 @@ int hibernation_restore(int platform_mode)
 	}
 	dpm_resume_end(PMSG_RECOVER);
 	/* The image was not restored: this kernel goes on booting. */
-	apple_wdt_disarm_hibernation_backstop();
+	hibernation_backstop_disarm();
 	console_resume_all();
 	pm_restore_console();
 	return error;
@@ -976,49 +1002,6 @@ exit:
 		pr_err("Swap will be unusable! Try swapon -a.\n");
 }
 
-/*
- * Persistent breadcrumb for a restore that hangs after the image is found.
- * pstore/ramoops is compiled in on some platforms but has no reserved-memory
- * in the firmware DT, so a file on the root fs is what a later default-kernel
- * boot can still read. Written before filesystems_freeze().
- */
-static void hibernation_write_crumb(const char *what)
-{
-	static const char * const paths[] = {
-		"/var/log/hibernate-restore.crumb",
-		"/var/lib/hibernate-restore.crumb",
-		"/boot/hibernate-restore.crumb",
-	};
-	char buf[256];
-	int i, n;
-
-	n = snprintf(buf, sizeof(buf), "%llu %s\n",
-		     (unsigned long long)ktime_get_real_seconds(), what);
-	if (n <= 0)
-		return;
-
-	for (i = 0; i < ARRAY_SIZE(paths); i++) {
-		struct file *f;
-		loff_t pos = 0;
-		ssize_t w;
-
-		f = filp_open(paths[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-		if (IS_ERR(f)) {
-			pr_warn("crumb %s open failed (%ld)\n",
-				paths[i], PTR_ERR(f));
-			continue;
-		}
-		w = kernel_write(f, buf, n, &pos);
-		vfs_fsync(f, 0);
-		filp_close(f, NULL);
-		if (w == n) {
-			pr_info("wrote restore crumb to %s\n", paths[i]);
-			return;
-		}
-	}
-	pr_warn("could not write a restore crumb\n");
-}
-
 static int load_image_and_restore(void)
 {
 	int error;
@@ -1116,16 +1099,7 @@ int hibernate(void)
 	}
 
 	pr_info("hibernation entry\n");
-	{
-		int wdt_err = apple_wdt_arm_hibernation_restore(0);
-
-		if (wdt_err)
-			pr_err("WD2 entry backstop failed (%d); continuing\n",
-			       wdt_err);
-		hibernation_write_crumb(
-			wdt_err ? "hibernation entry; WD2 backstop FAILED"
-				: "hibernation entry; WD2 backstop armed, about to snapshot/write");
-	}
+	hibernation_backstop_arm("entry");
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION);
 	if (error)
@@ -1257,7 +1231,7 @@ int hibernate(void)
 	 * test resume. After a real restore the watchdog's restore callback
 	 * has already disarmed the backstop.
 	 */
-	apple_wdt_disarm_hibernation_backstop();
+	hibernation_backstop_disarm();
 	unlock_system_sleep(sleep_flags);
 	pr_info("hibernation exit\n");
 
@@ -1434,8 +1408,6 @@ static int software_resume(void)
 	}
 
 	pr_info("resume from hibernation\n");
-	hibernation_write_crumb(
-		"image found; will load, then arm WD2 backstop before jump");
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE);
 	if (error)

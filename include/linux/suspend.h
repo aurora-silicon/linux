@@ -436,6 +436,20 @@ extern int hibernate(void);
 extern bool system_entering_hibernation(void);
 extern bool hibernation_available(void);
 void hibernation_set_platform_check(bool (*blocked)(void), const char *reason);
+
+/**
+ * struct hibernation_backstop - Hardware timer that resets a hung hibernation.
+ * @arm: Start it. Called before the image is created, and on the loading
+ *	kernel once its devices are quiesced, before the jump into the image.
+ * @disarm: Stop it: the hibernation ended with this kernel still running.
+ *	After a restore, the platform stops it from its own restore path.
+ */
+struct hibernation_backstop {
+	int (*arm)(void);
+	void (*disarm)(void);
+};
+
+void hibernation_set_backstop(const struct hibernation_backstop *backstop);
 asmlinkage int swsusp_save(void);
 extern struct pbe *restore_pblist;
 int pfn_is_nosave(unsigned long pfn);
@@ -471,6 +485,8 @@ static inline void hibernation_set_ops(const struct platform_hibernation_ops *op
 static inline int hibernate(void) { return -ENOSYS; }
 static inline bool system_entering_hibernation(void) { return false; }
 static inline bool hibernation_available(void) { return false; }
+struct hibernation_backstop;
+static inline void hibernation_set_backstop(const struct hibernation_backstop *backstop) {}
 
 static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
 	return -ENOTSUPP;
