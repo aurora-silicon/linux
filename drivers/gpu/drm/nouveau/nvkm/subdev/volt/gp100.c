@@ -21,8 +21,6 @@
 #define GP100_THERM_VID0_PLM		0x020384
 #define GP100_THERM_VID_PLM_W_L0	BIT(4)
 
-/* Conservative absolute ceiling if a VBIOS lacks VFE reliability bounds. */
-#define GP100_VOLT_FALLBACK_MAX_UV	1068750
 #define GP100_VOLT_XTAL4X_HZ		108000000
 
 #define gp100_volt(p) container_of((p), struct gp100_volt, base)
@@ -67,7 +65,8 @@ gp100_volt_calc_duty(const struct nvbios_volt_psv *psv, u32 period,
 	s64 delta_min, delta_max, delta;
 	u32 scale_uv;
 
-	if (!period || psv->scale_uv <= 0 || min_uv > max_uv)
+	if (!period || psv->scale_uv <= 0 || !min_uv || !max_uv ||
+	    min_uv > max_uv)
 		return -EINVAL;
 
 	scale_uv = (u32)psv->scale_uv;
@@ -154,6 +153,43 @@ gp100_volt_func = {
 	.set_id = gp100_volt_set_id,
 };
 
+static bool
+gp100_volt_bounds_init(const struct nvbios_volt_psv *psv, u32 period, u32 plm,
+		       u32 *min_uv_out, u32 *max_uv_out)
+{
+	u32 min_uv, max_uv, duty;
+	bool have_floor, have_ceil;
+
+	min_uv = max(psv->min_uv, psv->vmin_uv);
+	have_floor = min_uv > 0;
+
+	if (psv->max_uv && psv->rel_max_uv) {
+		max_uv = min(psv->max_uv, psv->rel_max_uv);
+		have_ceil = true;
+	} else {
+		max_uv = psv->rel_max_uv ? psv->rel_max_uv : psv->max_uv;
+		have_ceil = false;
+	}
+
+	if (min_uv && max_uv && min_uv > max_uv) {
+		*min_uv_out = 0;
+		*max_uv_out = 0;
+		return false;
+	}
+
+	*min_uv_out = min_uv;
+	*max_uv_out = max_uv;
+
+	if (!(plm & GP100_THERM_VID_PLM_W_L0) || !period)
+		return false;
+
+	if (!have_floor || !have_ceil)
+		return false;
+
+	return !gp100_volt_calc_duty(psv, period, min_uv, max_uv, min_uv,
+				     &duty);
+}
+
 int
 gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type,
 	       int inst, struct nvkm_volt **pvolt)
@@ -185,19 +221,8 @@ gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type,
 	volt->period = period;
 
 	plm = nvkm_rd32(device, GP100_THERM_VID0_PLM);
-	volt->writable = !!(plm & GP100_THERM_VID_PLM_W_L0);
-
-	min_uv = max(psv.min_uv, psv.vmin_uv);
-	if (min_uv < 600000)
-		min_uv = 600000;
-
-	max_uv = psv.rel_max_uv ? min(psv.max_uv, psv.rel_max_uv)
-				: min_t(u32, psv.max_uv,
-					GP100_VOLT_FALLBACK_MAX_UV);
-	if (max_uv < min_uv) {
-		volt->writable = false;
-		min_uv = max_uv;
-	}
+	volt->writable = gp100_volt_bounds_init(&volt->psv, volt->period, plm,
+						&min_uv, &max_uv);
 
 	volt->base.min_uv = min_uv;
 	volt->base.max_uv = max_uv;
