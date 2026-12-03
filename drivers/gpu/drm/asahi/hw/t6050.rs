@@ -43,6 +43,7 @@ pub(crate) const CONFIG: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     // The firmware in `fw-text` must be one of these builds. iBoot loads the G17S build of both
     // roles back to back: the primary's text at 0x50000 of `fw-text`, then the secondary's at
     // 0x54000, with the same entropy records and boot-filled ranges as the M5 Max (27.2 moves the
@@ -175,6 +176,7 @@ pub(crate) const CONFIG_MAX: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     // As on the M5 Ultra, the firmware in `fw-text` must be one of these builds. The boot loader
     // loads the G17C build of both roles back to back: the primary's TEXT 0x50000, then the
     // secondary's 0x54000. The digest is that of the firmware's TEXT with the boot-filled ranges
@@ -317,6 +319,7 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     // On bare metal nothing vouches for the firmware the boot loader left in `fw-text`: it
     // must be this build, or the GPU is refused before anything is written to it.
     firmware: crate::g17::fw::variant::Firmware::Identified(&[crate::g17::fw::variant::Build {

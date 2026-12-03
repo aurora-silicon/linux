@@ -589,6 +589,10 @@ impl Firmware {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_CMDBUF
     }

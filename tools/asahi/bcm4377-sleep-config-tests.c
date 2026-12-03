@@ -8,6 +8,7 @@
 typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define dev_info(...) ((void)0)
+#define WRITE_ONCE(x, v) ((x) = (v))
 struct device {
 	int unused;
 };
@@ -21,10 +22,12 @@ struct hardware {
 struct bcm4377_data {
 	struct pci_dev *pdev;
 	struct hardware *hw;
+	uint64_t dma_window_base;
+	bool irq_blocked;
 };
 static struct pci_dev pci;
 static struct hardware hw = { 0x18002000, 0x18109000, 0x18106000, true, false };
-static struct bcm4377_data data = { &pci, &hw };
+static struct bcm4377_data data = { .pdev = &pci, .hw = &hw };
 static bool owned, physical, ignore_window;
 static unsigned int ops, writes, fail;
 static u32 cfg[64];
@@ -72,6 +75,8 @@ static void fresh(void)
 {
 	owned = physical = true;
 	ignore_window = false;
+	data.dma_window_base = 0;
+	data.irq_blocked = false;
 	ops = writes = fail = 0;
 	memset(cfg, 0, sizeof(cfg));
 	cfg[0x88 / 4] = BIT(19) | 0x80;
@@ -83,6 +88,8 @@ int main(void)
 	fresh();
 
 	assert(!bcm4377_resume_noirq(&dev));
+	/* Pending MSIs stay out until normal resume verifies the boot ROM. */
+	assert(data.irq_blocked);
 	assert(cfg[0x80 / 4] == hw.bar0_window1);
 	assert(cfg[0x70 / 4] == hw.bar0_window2);
 	assert(cfg[0x74 / 4] == 0x18011000);
@@ -95,11 +102,16 @@ int main(void)
 
 	owned = false;
 	assert(!bcm4377_resume_noirq(&dev));
-	assert(!ops);
+	assert(!ops && data.irq_blocked);
 	fresh();
 	physical = false;
 	assert(!bcm4377_resume_noirq(&dev));
-	assert(!ops);
+	assert(!ops && !data.irq_blocked);
+	/* The shared high-window radio keeps its firmware: no ROM check follows. */
+	fresh();
+	data.dma_window_base = 1ULL << 40;
+	assert(!bcm4377_resume_noirq(&dev));
+	assert(!data.irq_blocked && ops == count);
 	for (unsigned int i = 1; i <= count; i++) {
 		fresh();
 		fail = i;
@@ -115,6 +127,6 @@ int main(void)
 		bcm4377_resume_noirq(&dev);
 		assert(0);
 	}
-	puts("PASS: private PCI windows, retained-path skip and restore failures");
+	puts("PASS: private PCI windows, MSI guard, retained-path skip and restore failures");
 	return 0;
 }

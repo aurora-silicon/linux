@@ -220,6 +220,11 @@ enum dcpep_method {
 	dcpep_v27_peer_a372,
 	dcpep_v27_peer_a373,
 	dcpep_v27_peer_a449,
+	/*
+	 * Firmware 27.2 UPPipe colour manager mode (dcp_methods_27_2 only),
+	 * see dcp_v27_set_cm_mode(). No 27.0 ID, so it is never required.
+	 */
+	dcpep_v27_cm_mode_a007,
 	dcpep_num_methods
 };
 

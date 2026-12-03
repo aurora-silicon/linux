@@ -242,6 +242,20 @@ struct drm_asahi_params_global {
 	 * buffer: older kernels leave these optional tail fields untouched.
 	 */
 	__u64 client_memory_limit;
+
+	/**
+	 * @max_mesh_workgroups: Upper bound on the mesh shader workgroups the
+	 * GPU runs at once, across all its cores, whatever their shape.
+	 * Userspace may size per-workgroup storage from it; a workgroup that
+	 * finds no free slot still makes progress once another one finishes,
+	 * so the bound decides speed, not correctness. Zero means unknown.
+	 * Older kernels leave it untouched, so userspace must zero-initialize
+	 * the reply buffer.
+	 */
+	__u32 max_mesh_workgroups;
+
+	/** @pad: MBZ */
+	__u32 pad;
 };
 
 /**
@@ -291,10 +305,6 @@ enum drm_asahi_feature {
 	 * toggled. Therefore, it is exposed as a feature bit and not a
 	 * userspace-settable flag on the VM. When soft fault is enabled,
 	 * userspace can speculate memory accesses more aggressively.
-	 *
-	 * On G17 GPUs the first 0x74000 bytes of a VM are not unmapped memory:
-	 * they hold the views of the execution context, which the kernel and
-	 * userspace map there. Loads from them return the context's data.
 	 */
 	DRM_ASAHI_FEATURE_SOFT_FAULTS = (1UL) << 0,
 
@@ -483,6 +493,14 @@ enum drm_asahi_feature {
 	 */
 	DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH = (1ULL) << 31,
 };
+
+/*
+ * DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH: scheduled queues accept
+ * DRM_ASAHI_RENDER_VERTEX_SCRATCH and program the vertex helper for it.
+ * On the AGX2 render ABI, queues without DRM_ASAHI_FEATURE_SCHEDULED_QUEUES
+ * have always accepted vertex scratch.
+ */
+#define DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH ((1ULL) << 51)
 
 /*
  * DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES: G18: single-sample,
@@ -1250,8 +1268,9 @@ enum drm_asahi_priority {
 	/**
 	 * @DRM_ASAHI_PRIORITY_HIGH: High priority queue.
 	 *
-	 * Requires CAP_SYS_NICE or DRM master; otherwise queue creation fails
-	 * with -EACCES.
+	 * Requires CAP_SYS_NICE, DRM master on this device, or active DRM
+	 * master on a KMS display card; otherwise queue creation fails with
+	 * -EACCES.
 	 */
 	DRM_ASAHI_PRIORITY_HIGH = 2,
 

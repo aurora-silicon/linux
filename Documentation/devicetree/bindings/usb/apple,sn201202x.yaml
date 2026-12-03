@@ -17,10 +17,11 @@ description: |
 
   The controller can be polled when interrupt resources are not supplied.
 
-  T8132 omits the register-selection interrupt, so selection is polled while
-  event, standby and wakeup notifications use interrupts. The T8152
-  controllers work as the T8132 ones do: no register-selection interrupt, and
-  the payload length of a selected register in register 0x1f.
+  Controllers that omit the register-selection interrupt poll register
+  selection and read the payload length of a selected register from register
+  0x1f, while event, standby and wakeup notifications use interrupts. Legacy
+  device trees also carry `apple,t8132-sn201202x` or `apple,t8152-sn201202x`
+  compatibles for those controllers.
 
 properties:
   compatible:
@@ -46,6 +47,12 @@ properties:
     maxItems: 4
 
   wakeup-source: true
+
+  apple,irq-status-update:
+    type: boolean
+    description:
+      Enable status-update interrupts in place of power-status-update
+      interrupts on controllers configured for that event mask.
 
   apple,sleep-ssps:
     type: boolean
@@ -88,7 +95,10 @@ properties:
       the J714s) that the controller's LOCK command takes to unlock the
       commands that need it. These are its debug mode, for rearming the
       debug link after a sleep ended it, and a disconnect and reattach of
-      its partner (DISC).
+      its partner (DISC). It marks a port that may carry a debug link, and
+      whose partner the OS may replug on its own after a sleep. A port
+      without it needs no key here for a replug the user asks for, the key
+      is then the board number of the machine's compatible, reversed.
 
   apple,event-irq-in-sleep:
     type: boolean
@@ -102,6 +112,13 @@ properties:
     description:
       This controller serves the USB controller's root port, and watches its
       USB2 lines for a remote wakeup during a firmware-driven system sleep.
+
+  apple,no-data-role-swap:
+    type: boolean
+    description:
+      The controller's data role swap commands (SWDF, SWUF) can stay busy
+      without end, as on the J613, so the port keeps the data role it
+      negotiated and refuses a swap.
 
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
@@ -133,23 +150,13 @@ required:
 
 allOf:
   - if:
+      required:
+        - interrupt-names
       properties:
-        compatible:
-          contains:
-            const: apple,t8132-sn201202x
-    then:
-      properties:
-        interrupts:
-          items:
-            - description: Primary irq used for tps6598x events
-            - description: Standby command completed
-            - description: Wakeup command completed
         interrupt-names:
-          items:
-            - const: irq
-            - const: sleep
-            - const: wake
-    else:
+          contains:
+            const: select
+    then:
       properties:
         interrupts:
           items:
@@ -161,6 +168,18 @@ allOf:
           items:
             - const: irq
             - const: select
+            - const: sleep
+            - const: wake
+    else:
+      properties:
+        interrupts:
+          items:
+            - description: Primary irq used for tps6598x events
+            - description: Standby command completed
+            - description: Wakeup command completed
+        interrupt-names:
+          items:
+            - const: irq
             - const: sleep
             - const: wake
 

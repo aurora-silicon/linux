@@ -197,6 +197,15 @@ impl Config {
     pub(crate) fn region_c(&self) -> Result<&'static fw::initdata::RegionCConfig> {
         self.region_c.ok_or(EINVAL)
     }
+
+    /// Whether a 25G83-graph configuration requires loader calibration from DT
+    /// (no static power ceiling or leakage fallback).
+    pub(crate) const fn requires_calibration(&self) -> bool {
+        match self.chip {
+            Some(chip) => !chip.has_static_power(),
+            None => true,
+        }
+    }
 }
 
 impl FirmwareProfile {
@@ -258,6 +267,9 @@ pub(crate) struct Config {
     pub(crate) recovery_slot_keys: Option<u64>,
     /// GPU generation reported to userspace.
     pub(crate) gpu_generation: hw::GpuGen,
+    /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
+    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
+    pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
     /// Layouts of the command buffers that follow the GPU's core layout.
@@ -812,8 +824,8 @@ struct Firmware {
     bridge: Bridge,
     /// Publication state shared with publishers that do not hold the device mutex.
     port: Arc<port::Port>,
-    /// Fast-path submissions already accounted by the idle check.
-    seen_submissions: u64,
+    /// Fast-path submission admissions and exits already accounted by the idle check.
+    direct_idle: power::DirectIdle,
     rings: channel::Rings,
     recovery: recovery::State,
     effort: power::Effort,
@@ -851,7 +863,7 @@ impl Drop for Firmware {
             secondary.stop();
         }
         self.primary.stop();
-        self.port.set_effort_full(false);
+        self.port.clear_effort_and_busy();
         self.primary.state.shared.set_full_effort_published(false);
         self.pool.stop_after_firmware();
         // RTKit destruction releases the mailbox power references. Clear the bridge while
@@ -972,14 +984,21 @@ impl Firmware {
         if self.effort.applied() != 0 && thermal::requested() {
             self.governor.note_activity(now);
         }
+        // The low-power profile's GPU power cap (CLPC), applied while the GPU is busy.
+        let cap = self.port.power_cap_mw();
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
-        // gone) only the fan assistance runs (FanBoost::apply). A budget the controller left
-        // below the calibrated maximum goes back, and a failed write is retried.
+        // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
+        // controller left below the calibrated maximum (or the cap) goes back, and a failed write
+        // is retried.
         if !thermal::enabled() {
-            if let Some(budget) = self.governor.restore() {
+            let busy = thermal::requested() && self.governor.recent_activity(now);
+            let cap = if busy { cap } else { 0 };
+            if let Ok(current) = self.init.m5_power_budget() {
+                self.governor.set_maximum(current);
+            }
+            if let Some(budget) = self.governor.restore_capped(cap) {
                 self.publish_budget(budget);
             }
-            let busy = thermal::requested() && self.governor.recent_activity(now);
             let again = busy || fans || self.governor.pending();
             return Some((again, thermal::CpuAdvice::Release, busy));
         }
@@ -989,7 +1008,7 @@ impl Firmware {
         self.governor.set_maximum(current);
         let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
-        let (publish, again) = self.governor.tick(temp_mc, power, clamped, now);
+        let (publish, again) = self.governor.tick(temp_mc, power, clamped, cap, now);
         if let Some(budget) = publish {
             self.publish_budget(budget);
         }
@@ -1073,13 +1092,20 @@ impl Firmware {
         );
     }
 
-    fn idle_check(&mut self, now_ns: u64, in_flight: bool) -> Result<Option<u64>> {
-        let submissions = self.port.submissions();
-        let submitted = submissions != self.seen_submissions;
-        self.seen_submissions = submissions;
-        if submitted {
-            self.effort.submit();
-        }
+    fn idle_check(
+        &mut self,
+        now_ns: u64,
+        in_flight: bool,
+        direct: port::DirectSnapshot,
+    ) -> Result<Option<u64>> {
+        let direct_publishing = direct.publishing || self.port.direct_publishing();
+        let active = self.direct_idle.observe(
+            &mut self.effort,
+            direct.submissions,
+            direct.exits,
+            in_flight,
+            direct_publishing,
+        );
         // A waiter or a busy run that began or ended since the last note moves the effort while
         // work streams. Skip a redundant Region C drop right before Effort::idle clears it to 0.
         if self.effort.streaming() {
@@ -1091,17 +1117,24 @@ impl Firmware {
             if self.effort.bound() {
                 self.port.lift_busy_if_below_top(now_ns);
             }
-            let active = in_flight || submitted;
             if (waiters || compute_waiters || bound) && !self.effort.will_clear(now_ns, active) {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
-        let effort = match self.effort.idle(now_ns, in_flight) {
+        let effort = match self.effort.idle(now_ns, active) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
-                self.port.set_effort_full(false);
-                if self.port.submissions() != submissions {
-                    self.port.set_effort_full(true);
+                // Close direct admission before checking for late publishers so a failed
+                // validation never drops CLPC demand, discards the busy-share window, or
+                // opens admission when effort was already off.
+                let was_open = self.port.direct_admission_open();
+                if was_open {
+                    self.port.close_direct_admission();
+                }
+                if self.port.submissions() != direct.submissions || self.port.direct_publishing() {
+                    if was_open {
+                        self.port.reopen_direct_admission();
+                    }
                     self.effort.submit();
                     return Ok(Some(power::IDLE_HOLD_NS));
                 }
@@ -1117,13 +1150,17 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, in_flight);
-        Ok([effort, hold, busy_recheck].into_iter().flatten().min())
+        let hold = self.idle_hold(now_ns, active, direct.submissions);
+        let direct_recheck = power::DirectIdle::recheck_delay(direct_publishing);
+        Ok([effort, hold, busy_recheck, direct_recheck]
+            .into_iter()
+            .flatten()
+            .min())
     }
 
     /// Drives the idle hold (see power::Hold); returns the delay in ns for its next check. A
     /// refused control (recovery in progress) is retried on a later check.
-    fn idle_hold(&mut self, now_ns: u64, in_flight: bool) -> Option<u64> {
+    fn idle_hold(&mut self, now_ns: u64, active: bool, submissions: u64) -> Option<u64> {
         const RETRY_NS: u64 = 1_000_000;
         // The M5 firmware powers the cores for work by its own policy, and under a host
         // hold J775D's core-power witness reads unpowered until the hold is released. M5
@@ -1135,7 +1172,7 @@ impl Firmware {
         for _ in 0..2 {
             match self
                 .hold
-                .step(now_ns, in_flight, self.effort.submissions(), hold_ms)
+                .step(now_ns, active, self.effort.submissions(), hold_ms)
             {
                 power::HoldAction::None => return None,
                 power::HoldAction::Recheck(delay) => return Some(delay),
@@ -1146,7 +1183,28 @@ impl Firmware {
                     self.hold.asserted();
                 }
                 power::HoldAction::Release => {
-                    if self.set_idle_control(true).is_err() {
+                    // Close direct admission through validation and control publication so a
+                    // lockless publisher cannot enter while AllowPowerOff is issued, even when
+                    // the hold delay was lowered back to the native firmware delay.
+                    let was_open = self.port.direct_admission_open();
+                    if was_open {
+                        self.port.close_direct_admission();
+                    }
+                    if self.port.submissions() != submissions || self.port.direct_publishing() {
+                        if was_open {
+                            self.port.reopen_direct_admission();
+                        }
+                        return Some(if hold_ms > power::FIRMWARE_IDLE_OFF_MS {
+                            u64::from(hold_ms) * 1_000_000
+                        } else {
+                            RETRY_NS
+                        });
+                    }
+                    let res = self.set_idle_control(true);
+                    if was_open {
+                        self.port.reopen_direct_admission();
+                    }
+                    if res.is_err() {
                         return Some(RETRY_NS);
                     }
                     self.hold.released();
@@ -1921,7 +1979,7 @@ impl Shared {
 
     fn queue_governor(self: &Arc<Self>) {
         if !self.governor_armed.swap(true, Ordering::AcqRel) {
-            let _ = workqueue::system_unbound().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
+            let _ = workqueue::system_dfl().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
                 self.clone(), msecs_to_jiffies(thermal::PERIOD_MS));
         }
     }
@@ -2022,26 +2080,49 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
     ) -> Result<Arc<Gpu>> {
-        let calibration = if cfg.chip_id == crate::hw::t6040::CHIP_ID {
-            Some(calibration::Calibration::read(dev).inspect_err(|_| {
-                dev_err!(
-                    dev.as_ref(),
-                    "Missing or invalid T6040 GPU calibration handoff\n"
-                );
-            })?)
-        } else {
-            None
-        };
         let id = regs.get_g17_id()?;
         let active_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
         let (variant, build_cfg) =
             Self::firmware_variant(dev, &cfg.firmware, (id.num_clusters, active_cores))?;
         // A build with its own configuration of the SoC runs with that one.
         let cfg = build_cfg.unwrap_or(cfg);
-        if let Some(calibration) = calibration {
-            calibration.check_cores(&id.core_masks)?;
-            calibration.check_opps(&initdata::InitData::opps(dev, cfg.opps, id.num_clusters)?)?;
-        }
+        let calibration = if variant.graph == fw::variant::InitGraph::V25G83 {
+            let calibration = if cfg.requires_calibration() {
+                Some(
+                    calibration::Calibration::read(dev, id.num_clusters).inspect_err(|_| {
+                        dev_err!(
+                            dev.as_ref(),
+                            "Missing or invalid v2 GPU calibration ({} clusters, {:#x})\n",
+                            id.num_clusters,
+                            cfg.chip_id
+                        );
+                    })?,
+                )
+            } else {
+                calibration::Calibration::read_opt(dev, id.num_clusters).inspect_err(|_| {
+                    dev_err!(
+                        dev.as_ref(),
+                        "Invalid GPU calibration handoff for {}-cluster chip {:#x}\n",
+                        id.num_clusters,
+                        cfg.chip_id
+                    );
+                })?
+            };
+            if let Some(ref calibration) = calibration {
+                calibration.check_cores(&id.core_masks)?;
+                let mut windows = KVec::with_capacity(cfg.windows.len(), GFP_KERNEL)?;
+                windows.extend_from_slice(cfg.windows, GFP_KERNEL)?;
+                calibration.apply_mcc(&mut windows)?;
+                calibration.check_opps(&initdata::InitData::opps(
+                    dev,
+                    cfg.opps,
+                    id.num_clusters,
+                )?)?;
+            }
+            calibration
+        } else {
+            None
+        };
         if id.family != cfg.identity.family
             || id.variant != cfg.identity.variant
             || id.num_dies != cfg.identity.num_dies
@@ -2176,7 +2257,8 @@ impl Gpu {
         // The bare-metal M5 boot runs both engines; other M5 profiles take no submission.
         let submits = !m5 || cfg.profile == FirmwareProfile::M5PublishedRoots;
         let events = Arc::new(Shared::new_events_queue(m5)?, GFP_KERNEL)?;
-        let frequencies = Self::state_frequencies(dev, cfg, variant, id.num_clusters)?;
+        let frequencies =
+            Self::state_frequencies(dev, cfg, variant, id.num_clusters, calibration.as_ref())?;
         let max_pstate = frequencies
             .as_ref()
             .map_or(0, stats::StateFrequencies::max_pstate);
@@ -2436,6 +2518,7 @@ impl Gpu {
         cfg: &'static Config,
         variant: &fw::variant::Variant,
         clusters: u32,
+        calibration: Option<&calibration::Calibration>,
     ) -> Result<Option<stats::StateFrequencies>> {
         if !stats::reports_pstate(variant.telemetry_protocol) {
             return Ok(None);
@@ -2445,7 +2528,10 @@ impl Gpu {
                 board.perf_states.iter().map(|state| state.0),
             ));
         }
-        let perf = cfg.perf()?;
+        let perf = match calibration {
+            Some(calibration) => &calibration.perf,
+            None => cfg.perf()?,
+        };
         let opps = initdata::InitData::opps(dev, cfg.opps, clusters)?;
         let mut mhz = [0u32; fw::initdata::PERF_STATES];
         for (slot, &index) in mhz.iter_mut().zip(perf.states_a.iter()) {
@@ -2561,7 +2647,7 @@ impl Gpu {
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
                 )?,
-                seen_submissions: 0,
+                direct_idle: power::DirectIdle::new(),
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
@@ -2768,7 +2854,7 @@ impl Gpu {
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
                 )?,
-                seen_submissions: 0,
+                direct_idle: power::DirectIdle::new(),
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
@@ -2956,6 +3042,10 @@ impl Gpu {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
     }
@@ -3064,6 +3154,7 @@ impl gpu::Gpu for Gpu {
         params.max_frequency_khz = self.max_frequency_khz;
         params.usc_generation = self.cfg.identity.usc_generation;
         params.gpu_hal_generation = self.cfg.identity.hal_generation;
+        params.max_mesh_workgroups = self.cfg.max_mesh_workgroups;
 
         for (i, mask) in self.id.core_masks.iter().enumerate() {
             *(params.core_masks.get_mut(i).ok_or(EIO)?) = (*mask).into();
@@ -3088,9 +3179,7 @@ impl gpu::Gpu for Gpu {
     /// with no fault reported (measured on the M4 Pro, firmware 25G83). The driver gives every
     /// queue of the family the same fault setting, 1 in `QueueConfig::unk_66`, the word the M5
     /// firmware names soft_fault_enabled, so this is not a per-SoC property. Advertise it unless
-    /// fault_control asks for anything else. The first 0x74000 bytes of a client VM are mapped,
-    /// not unmapped memory: they hold the execution context's views (`CONTEXT_VIEWS`, the null
-    /// view at address 0).
+    /// fault_control asks for anything else.
     fn supports_soft_faults(&self) -> bool {
         crate::module_parameters::fault_control.value() == 0xb
     }
