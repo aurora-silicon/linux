@@ -86,14 +86,10 @@
  * processor has that memory and the display subsystem is enabled, before any
  * device exists (see gate_t6041_max_run()).
  *
- * On T8132 (apple,t8132) off the M4 26.6.2 firmware path (first the Mac mini,
- * J773g, on macOS 27.2), aura hands over external display processors as on the
- * J575c: it fills their firmware memory, adds their firmware clocks, and
- * enables the display subsystem on iBoot's boot framebuffer. For any
- * apple,t8132-dcpext with a fixed dp-phy running the pinned 27.2 image, the
- * gate derives the chain from its phandles and enables it in one changeset
- * (see gate_t8132_run()). On the M4 26.6.2 firmware path (and on M4 Airs) the
- * J713 dcpext routes below apply instead.
+ * On T8132 the firmware-27 handoff supplies the image identity, firmware
+ * memory and clocks of each external processor. Enable each complete HDMI
+ * or Type-C chain with its scanout mapping. The 26.6.2 firmware-ready
+ * handoff keeps its own Type-C route policy.
  */
 
 #define pr_fmt(fmt) fmt
@@ -118,7 +114,6 @@
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
-#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/string.h>
@@ -2058,7 +2053,7 @@ put:
 	of_node_put(dart);
 }
 
-static void __init gate_t8122_dcpext(bool panel)
+static void __init gate_t8122_dcpext(bool panel, bool display_driver)
 {
 	struct device_node *np;
 
@@ -2070,7 +2065,7 @@ static void __init gate_t8122_dcpext(bool panel)
 		 * driver's mode switches: without a display driver that would
 		 * take USB from both ports of a J613.
 		 */
-		else if (!IS_ENABLED(CONFIG_DRM_APPLE))
+		else if (!display_driver)
 			gate_ext_refuse(np, "the display driver is not built");
 		else if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
 			gate_ext_refuse(np, "nomodeset is on the command line");
@@ -2079,7 +2074,7 @@ static void __init gate_t8122_dcpext(bool panel)
 	}
 }
 
-static void __init gate_run(void)
+static void __init gate_run(bool display_driver)
 {
 	struct device_node *np[GATE_NR_NODES] = {};
 	struct device_node *ps[PMP_PS_NR] = {};
@@ -2100,7 +2095,7 @@ static void __init gate_run(void)
 	if (gate_soc->dcpext)
 		gate_dcpext(panel ? NULL : "the internal display was not handed over");
 	if (gate_soc == &gate_t8122)
-		gate_t8122_dcpext(panel);
+		gate_t8122_dcpext(panel, display_driver);
 	gate_reuse_put();
 	of_node_put(aic);
 	for (i = 0; i < PMP_PS_NR; i++)
@@ -3528,54 +3523,6 @@ static void __init gate_j713_dcpext_routes(void)
 		gate_cs_free(cs);
 }
 
-/*
- * A T8132 dcpext on its Type-C routes handed over with the 27.2 image (the
- * MacBook Air's (J713) dcpext0 and dcpext1 on macOS 27.2): aura hands it over
- * as it hands over the J773g's (its firmware memory, the 26B123 image and its
- * pipe's firmware clocks) beside the internal display, and writes no
- * apple,t8132-dcpext-firmware-ready: it runs the firmware-27 backend as a
- * pipe of the internal display's DRM device (apple_t8132_dcpext_v27_2()),
- * not the M4 one. Its node and DARTs are enabled in the tree already.
- *
- * Enable the Type-C routes and the PIODMA child of each such dcpext, and add
- * its display DART (its PIODMA's) to the display subsystem's iommus, in one
- * changeset: the scanout of every pipe goes through the display subsystem's
- * domain. Only
- * once the internal handoff has enabled the display subsystem; a dcpext
- * without firmware memory or with another image is left as it is.
- */
-static int __init gate_t8132_v27_dispext_dart(struct device_node *dcp, struct device_node **dart)
-{
-	struct of_phandle_args args;
-	struct device_node *piodma;
-	int ret;
-
-	piodma = of_get_child_by_name(dcp, "piodma");
-	if (!piodma)
-		return -ENODEV;
-	ret = of_parse_phandle_with_args(piodma, "iommus", "#iommu-cells", 0, &args);
-	of_node_put(piodma);
-	if (ret)
-		return ret;
-	*dart = args.np;
-	return 0;
-}
-
-/* Its PIODMA child is disabled in the SoC tree, as for the J773g: enable it. */
-static int __init gate_t8132_v27_piodma(struct of_changeset *cs, struct device_node *dcp)
-{
-	struct device_node *piodma;
-	int ret = 0;
-
-	piodma = of_get_child_by_name(dcp, "piodma");
-	if (!piodma)
-		return -ENODEV;
-	if (!of_device_is_available(piodma))
-		ret = of_changeset_update_prop_string(cs, piodma, "status", "okay");
-	of_node_put(piodma);
-	return ret;
-}
-
 static bool __init gate_t8132_v27_memory(struct device_node *dcp)
 {
 	struct device_node *region;
@@ -3608,14 +3555,14 @@ static bool __init gate_has_typec_routes(struct device_node *dcp)
 }
 
 /*
- * The display subsystem's iommus with each display DART in @darts that it
- * does not name yet appended once, on the stream ID the subsystem uses on its
- * own display DART (its first entry): the scanout of every pipe has the same
- * stream layout.
+ * Every pipe scans out on the same stream. A laptop keeps its existing
+ * scanout DARTs. Without the internal pipe, replace its unusable mapping
+ * with exactly the DARTs of the admitted external pipes.
  */
 static int __init gate_t8132_v27_display_iommus(struct of_changeset *cs,
 						struct device_node *display,
-						struct device_node *const *darts, unsigned int n)
+						struct device_node *const *darts, unsigned int n,
+						bool keep_scanout)
 {
 	bool present[2] = {};
 	struct of_phandle_args args;
@@ -3636,7 +3583,7 @@ static int __init gate_t8132_v27_display_iommus(struct of_changeset *cs,
 		if (one_cell && !i)
 			sid = args.args[0];
 		for (k = 0; k < n; k++)
-			if (args.np == darts[k])
+			if (keep_scanout && args.np == darts[k])
 				present[k] = true;
 		of_node_put(args.np);
 		if (!one_cell)
@@ -3650,6 +3597,8 @@ static int __init gate_t8132_v27_display_iommus(struct of_changeset *cs,
 	if (!nr || of_count_phandle_with_args(display, "iommus", "#iommu-cells") != (int)nr ||
 	    old->length != 2 * nr * sizeof(*value))
 		return -EINVAL;
+	if (!keep_scanout)
+		nr = 0;
 	for (k = 0; k < n; k++) {
 		if (!darts[k]->phandle)
 			return -EINVAL;
@@ -3670,7 +3619,7 @@ static int __init gate_t8132_v27_display_iommus(struct of_changeset *cs,
 		kfree(value);
 		return -ENOMEM;
 	}
-	memcpy(value, old->value, old->length);
+	memcpy(value, old->value, 2 * nr * sizeof(*value));
 	for (i = 2 * nr, k = 0; k < n; k++) {
 		if (present[k])
 			continue;
@@ -3693,440 +3642,148 @@ static int __init gate_t8132_v27_display_iommus(struct of_changeset *cs,
 }
 
 /*
- * Selected by its nodes alone, on any board and either firmware path: an
- * available T8132 dcpext handed over with the 27.2 image
- * (apple_t8132_dcpext_v27_2()) that has Type-C routes, its text, data and
- * heap firmware memory, and an enabled display subsystem. A fixed-PHY dcpext
- * (the J773g's HDMI dcpext0) has no Type-C routes and keeps its own chain.
+ * A panel-less Stage 2 leaves each external chain disabled. Laptops can
+ * supply an already enabled Type-C processor and providers. In both cases
+ * its PIODMA and routes become usable only with the scanout domain.
  */
-static void __init gate_t8132_dcpext_v27(void)
+static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *dcp,
+				 struct device_node **scanout, bool typec)
 {
-	struct device_node *darts[2] = {}, *display, *np;
-	const char *why = NULL;
-	struct of_changeset *cs;
+	enum { FW_DART, DISP_DART, MBOX, PHY, PIODMA, DCP, NR_NODES };
+	struct device_node *nodes[NR_NODES] = {};
+	struct of_phandle_args args;
+	bool available = of_device_is_available(dcp);
+	int phy, i, j, ret = -ENODEV;
+
+	if (!gate_t8132_v27_memory(dcp) || !of_property_present(dcp, "apple,clock-ids"))
+		return -ENODEV;
+	if (!typec) {
+		phy = of_property_match_string(dcp, "phy-names", "dp-phy");
+		if (available || phy < 0 ||
+		    of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy, &args))
+			return -ENODEV;
+		nodes[PHY] = args.np;
+	}
+	if (of_parse_phandle_with_args(dcp, "mboxes", "#mbox-cells", 0, &args))
+		goto out;
+	nodes[MBOX] = args.np;
+	nodes[DCP] = of_node_get(dcp);
+	nodes[PIODMA] = of_get_child_by_name(dcp, "piodma");
+	/* apple-dart mirrors locked roots for DARTs named by this clocked DCP. */
+	nodes[FW_DART] = gate_target(dcp, "iommus", "#iommu-cells", 1, 23, "apple,t8132-dart");
+	nodes[DISP_DART] = gate_target(nodes[PIODMA], "iommus", "#iommu-cells", 1, 16,
+				       "apple,t8132-dart");
+
+	for (i = 0; i < NR_NODES; i++) {
+		/* Type-C PHYs also serve USB. Only a fixed PHY belongs to this chain. */
+		if (i == PHY && typec)
+			continue;
+		if (!nodes[i] || (!of_device_is_available(nodes[i]) &&
+				 of_property_match_string(nodes[i], "status", "disabled") < 0))
+			goto out;
+		/* A pre-enabled laptop pipe can still have its PIODMA disabled. */
+		if (of_device_is_available(nodes[i]) != available && !(i == PIODMA && available))
+			goto out;
+		for (j = 0; j < i; j++)
+			if (nodes[i] == nodes[j])
+				goto out;
+	}
+
+	for (i = 0; i < NR_NODES; i++) {
+		if (!nodes[i] || of_device_is_available(nodes[i]))
+			continue;
+		ret = of_changeset_update_prop_string(cs, nodes[i], "status", "okay");
+		if (ret)
+			goto out;
+	}
+	ret = typec ? gate_ext_routes(cs, dcp, "okay") : 0;
+	if (!ret)
+		*scanout = of_node_get(nodes[DISP_DART]);
+out:
+	for (i = 0; i < NR_NODES; i++)
+		of_node_put(nodes[i]);
+	return ret;
+}
+
+/* Build one changeset so no enabled pipe can precede its scanout mapping. */
+static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node *display,
+				     struct device_node *internal, bool legacy,
+				     bool modeset, bool typec_driver)
+{
+	struct device_node *darts[2] = {};
+	struct of_phandle_args args;
+	bool panel = legacy || (of_device_is_available(internal) &&
+				apple_t8132_dcp_v27_2(internal));
 	unsigned int n = 0, i;
 	int ret = 0;
 
-	display = of_find_compatible_node(NULL, NULL, "apple,t8132-display-subsystem");
-	if (!display)
-		return;
-	/*
-	 * As for the J613 (gate_t8122_dcpext()): enabled routes make the
-	 * Type-C port controllers wait for the display driver's mode switches.
-	 * Without a T8132 display driver, not built or kept off by nomodeset,
-	 * none registers and USB is lost on both ports.
-	 */
-	if (!IS_ENABLED(CONFIG_DRM_APPLE) || !IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132))
-		why = "the T8132 display driver is not built";
-	else if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
-		why = "nomodeset is on the command line";
-	if (why) {
-		pr_info("apple-t8132-display: 27.2 dcpext Type-C routes left disabled: %s\n", why);
-		of_node_put(display);
-		return;
-	}
-	cs = gate_cs_alloc();
-	if (!cs) {
-		of_node_put(display);
-		return;
-	}
-	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
-		if (!of_device_is_available(np) || !apple_t8132_dcpext_v27_2(np))
+	if (!of_device_is_available(display))
+		return 0;
+	for_each_compatible_node_scoped(dcp, NULL, "apple,t8132-dcpext") {
+		bool typec = gate_has_typec_routes(dcp);
+
+		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) || (typec && !typec_driver) ||
+		    (legacy && (!typec || !of_device_is_available(dcp))))
 			continue;
-		/* A fixed-PHY (HDMI) dcpext has its own chain. */
-		if (!gate_has_typec_routes(np))
-			continue;
-		if (!gate_t8132_v27_memory(np)) {
-			pr_info("apple-t8132-display: %pOF: 27.2 image without firmware memory, left off\n",
-				np);
-			continue;
-		}
-		if (!of_device_is_available(display)) {
-			pr_info("apple-t8132-display: %pOF: display subsystem not enabled, left off\n",
-				np);
-			continue;
-		}
 		if (n == ARRAY_SIZE(darts)) {
 			ret = -E2BIG;
-			of_node_put(np);
-			break;
+			goto out;
 		}
-		ret = gate_t8132_v27_dispext_dart(np, &darts[n]);
-		if (!ret)
-			ret = gate_t8132_v27_piodma(cs, np);
-		if (!ret)
-			ret = gate_ext_routes(cs, np, "okay");
-		if (ret) {
-			of_node_put(np);
-			break;
+		ret = gate_t8132_pipe(cs, dcp, &darts[n], typec);
+		if (ret == -ENODEV) {
+			pr_info("apple-t8132-display: incomplete handoff for %pOF\n", dcp);
+			ret = 0;
+			continue;
 		}
+		if (ret)
+			goto out;
 		n++;
 	}
-	if (!ret && n)
-		ret = gate_t8132_v27_display_iommus(cs, display, darts, n);
-	if (!ret && n)
-		ret = of_changeset_apply(cs);
-
-	for (i = 0; i < ARRAY_SIZE(darts); i++)
+	if (n) {
+		ret = gate_t8132_v27_display_iommus(cs, display, darts, n, panel);
+	} else if (!panel) {
+		ret = of_changeset_update_prop_string(cs, display, "status", "disabled");
+		/* The parked internal processor can still own its PIODMA DART. */
+		for (i = 0; !ret && !of_device_is_available(internal) &&
+		     !of_parse_phandle_with_args(display, "iommus", "#iommu-cells", i, &args);
+		     i++) {
+			if (of_device_is_available(args.np))
+				ret = of_changeset_update_prop_string(cs, args.np, "status",
+							      "disabled");
+			of_node_put(args.np);
+		}
+	}
+out:
+	for (i = 0; i < n; i++)
 		of_node_put(darts[i]);
-	of_node_put(display);
-	if (ret)
-		pr_err("apple-t8132-display: 27.2 dcpext Type-C routes left disabled: %d\n", ret);
-	else if (n)
-		pr_info("apple-t8132-display: 27.2: Type-C routes and display DARTs enabled for %u dcpext(s)\n",
-			n);
-	/* Applied, it stays: the live tree refers to it. */
-	if (ret || !n)
-		gate_cs_free(cs);
+	return ret;
 }
 
-/* The display subsystem's iommus become <@dart 0>, whatever they were. */
-static int __init gate_iommus_set(struct of_changeset *cs, struct device_node *display,
-				  struct device_node *dart)
-{
-	struct property *prop;
-	__be32 *value;
-
-	if (!dart->phandle)
-		return -EINVAL;
-	prop = kzalloc_obj(*prop);
-	value = kmalloc(2 * sizeof(*value), GFP_KERNEL);
-	if (!prop || !value) {
-		kfree(prop);
-		kfree(value);
-		return -ENOMEM;
-	}
-	value[0] = cpu_to_be32(dart->phandle);
-	value[1] = cpu_to_be32(0);
-	prop->name = "iommus";
-	prop->length = 2 * sizeof(*value);
-	prop->value = value;
-	return of_changeset_update_property(cs, display, prop);
-}
-
-enum {
-	T8132_HDMI_PHY,
-	T8132_HDMI_FW_DART,
-	T8132_HDMI_DISP_DART,
-	T8132_HDMI_MBOX,
-	T8132_HDMI_PIODMA,
-	T8132_HDMI_DCP,
-	T8132_HDMI_NR,
-};
-
-/*
- * Check that every memory-region of @np is an available apple,asc-mem node,
- * as staged_firmware_memory() does for path-addressed stages.
- */
-static bool __init staged_node_firmware_memory(struct device_node *np)
-{
-	struct device_node *chosen, *region;
-	int i, n;
-	u32 record[2];
-
-	n = of_count_phandle_with_args(np, "memory-region", NULL);
-	for (i = 0; i < n; i++) {
-		region = of_parse_phandle(np, "memory-region", i);
-		if (region && of_device_is_available(region) &&
-		    of_device_is_compatible(region, "apple,asc-mem")) {
-			of_node_put(region);
-			continue;
-		}
-		of_node_put(region);
-		n = -ENODEV;
-		break;
-	}
-	if (n > 0)
-		return true;
-	chosen = of_find_node_by_path("/chosen");
-	if (chosen && !of_property_read_u32_array(chosen, "m4,dcpext", record, 2))
-		staged_err("%pOF: no firmware memory (loader record <%u %u>), nothing enabled\n",
-			   np, record[0], record[1]);
-	else
-		staged_err("%pOF: no firmware memory, nothing enabled\n", np);
-	of_node_put(chosen);
-	return false;
-}
-
-/*
- * A T8132 internal display processor handed over with the 27.2 (26B123) image
- * and firmware-27 clock metadata (apple,clock-ids): present on a laptop with
- * an internal panel (e.g. a 14-inch MacBook Pro), absent on a headless Mac
- * mini whose main DCP is left running idle.
- */
-static bool __init gate_t8132_dcp_v27_2(const struct device_node *np)
-{
-	return apple_dcp_image_v27_2(np, "apple,t8132-dcp",
-				     APPLE_T8132_DCP_26B123_UUID) &&
-	       of_property_present(np, "apple,clock-ids");
-}
-
-static void __init gate_t8132_put_nodes(struct device_node *nodes[T8132_HDMI_NR])
-{
-	unsigned int i;
-
-	for (i = 0; i < T8132_HDMI_NR; i++) {
-		of_node_put(nodes[i]);
-		nodes[i] = NULL;
-	}
-}
-
-/*
- * Derive a fixed-DP T8132 dcpext's chain from its own DT phandles: the dp-phy
- * PHY, firmware DART (iommus), display DART (piodma's iommus), mailbox
- * (mboxes), piodma child, then the dcpext node itself.
- */
-static int __init gate_t8132_resolve_fixed_dp(struct device_node *dcp,
-					      int phy_idx,
-					      struct device_node *nodes[T8132_HDMI_NR])
-{
-	struct of_phandle_args args;
-
-	memset(nodes, 0, T8132_HDMI_NR * sizeof(*nodes));
-
-	if (of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy_idx, &args))
-		goto fail;
-	nodes[T8132_HDMI_PHY] = args.np;
-
-	if (of_parse_phandle_with_args(dcp, "iommus", "#iommu-cells", 0, &args))
-		goto fail;
-	nodes[T8132_HDMI_FW_DART] = args.np;
-
-	if (of_parse_phandle_with_args(dcp, "mboxes", "#mbox-cells", 0, &args))
-		goto fail;
-	nodes[T8132_HDMI_MBOX] = args.np;
-
-	nodes[T8132_HDMI_PIODMA] = of_get_child_by_name(dcp, "piodma");
-	if (!nodes[T8132_HDMI_PIODMA])
-		goto fail;
-
-	if (of_parse_phandle_with_args(nodes[T8132_HDMI_PIODMA], "iommus",
-				       "#iommu-cells", 0, &args))
-		goto fail;
-	nodes[T8132_HDMI_DISP_DART] = args.np;
-
-	nodes[T8132_HDMI_DCP] = of_node_get(dcp);
-	return 0;
-
-fail:
-	gate_t8132_put_nodes(nodes);
-	return -EINVAL;
-}
-
-/* Every node of @nodes is distinct and still disabled, and its processor has firmware memory. */
-static bool __init gate_t8132_fixed_dp_ready(struct device_node *nodes[T8132_HDMI_NR])
-{
-	unsigned int i, j;
-
-	if (!staged_node_firmware_memory(nodes[T8132_HDMI_DCP]))
-		return false;
-	for (i = 0; i < T8132_HDMI_NR; i++) {
-		if (!nodes[i])
-			return false;
-		for (j = 0; j < i; j++) {
-			if (nodes[j] == nodes[i]) {
-				staged_err("%pOF: duplicate node in chain, nothing enabled\n",
-					   nodes[i]);
-				return false;
-			}
-		}
-		if (of_device_is_available(nodes[i])) {
-			staged_err("%pOF: already enabled, nothing changed\n", nodes[i]);
-			return false;
-		}
-	}
-	/*
-	 * The processor runs on through the handover, behind DARTs the boot
-	 * loader leaves locked: adopting it needs apple-dart to keep their
-	 * firmware roots. Off that, the firmware DART's probe fails (-EBUSY on
-	 * the J773g), the processor and its PHY never probe, and the display
-	 * subsystem never binds.
-	 */
-	if (!apple_dart_keeps_locked_roots(nodes[T8132_HDMI_FW_DART]) ||
-	    !apple_dart_keeps_locked_roots(nodes[T8132_HDMI_DISP_DART])) {
-		staged_info("%pOF: the firmware roots of %pOF and %pOF are not kept, HDMI left off\n",
-			    nodes[T8132_HDMI_DCP], nodes[T8132_HDMI_FW_DART],
-			    nodes[T8132_HDMI_DISP_DART]);
-		return false;
-	}
-	return true;
-}
-
-/*
- * A headless T8132 (no internal display processor handed over on 27.2) whose
- * HDMI chain stays off: the display subsystem the boot loader enabled for it
- * has no processor left to bind, since the main DCP is the M4 backend's on its
- * firmware path only (apple_dcp_usable()). Left enabled it never registers,
- * and the GPU, whose first start follows a handed-over display, waits for it
- * for good. Disable it, as when the boot loader hands over no display: the
- * boot framebuffer stays, and the GPU starts on it. Its DART (disp0's), which
- * the boot loader enabled with it, goes too unless the main DCP, whose piodma
- * also maps through it, is enabled.
- */
-static void __init gate_t8132_display_off(void)
-{
-	struct device_node *display, *internal;
-	struct of_phandle_args args;
-	struct of_changeset *cs;
-	bool panel, internal_on;
-	int i, ret;
-
-	display = of_find_node_by_path("disp0");
-	if (!display)
-		display = of_find_compatible_node(NULL, NULL, gate_soc->display_compat);
-	if (!display || !of_device_is_compatible(display, gate_soc->display_compat) ||
-	    !of_device_is_available(display)) {
-		of_node_put(display);
-		return;
-	}
-	internal = of_find_node_by_path("dcp");
-	if (!internal)
-		internal = of_find_compatible_node(NULL, NULL, gate_soc->dcp_compat);
-	panel = gate_t8132_dcp_v27_2(internal);
-	internal_on = of_device_is_available(internal);
-	of_node_put(internal);
-	if (panel) {
-		of_node_put(display);
-		return;
-	}
-
-	cs = gate_cs_alloc();
-	if (!cs) {
-		staged_err("%pOF: could not allocate changeset\n", display);
-		of_node_put(display);
-		return;
-	}
-	ret = of_changeset_update_prop_string(cs, display, "status", "disabled");
-	for (i = 0; !ret && !internal_on &&
-	     !of_parse_phandle_with_args(display, "iommus", "#iommu-cells", i, &args); i++) {
-		if (of_device_is_available(args.np))
-			ret = of_changeset_update_prop_string(cs, args.np, "status", "disabled");
-		of_node_put(args.np);
-	}
-	if (!ret)
-		ret = of_changeset_apply(cs);
-	if (ret) {
-		gate_cs_free(cs);
-		staged_err("%pOF: could not disable it without HDMI: %d\n", display, ret);
-	} else {
-		staged_info("no HDMI chain and no internal display: %pOF disabled, boot framebuffer kept\n",
-			    display);
-	}
-	of_node_put(display);
-}
-
-/*
- * T8132 on macOS 27.2 (off the M4 26.6.2 firmware path): any apple,t8132-dcpext
- * wired to a fixed DP PHY (phy-names = "dp-phy", e.g. the J773g HDMI port)
- * runs through the firmware-27 backend (apple_t8132_dcpext_v27_2()). Its chain
- * is derived from its DT phandles and enabled in one changeset once aura has
- * given it firmware memory and enabled the display subsystem, and only for the
- * pinned 27.2 image.
- *
- * When the main DCP is also handed over on 27.2 (a T8132 laptop with an
- * internal panel), dispext's display DART is appended to the display
- * subsystem's iommus so the internal panel keeps its DART. When the main DCP
- * is not handed over (a headless Mac mini), disp0's DART is left unprobed by
- * apple-dart and would hold the display subsystem's probe forever, so iommus
- * is replaced with dispext's DART instead.
- *
- * With no chain enabled (no handover, a refused one, or nomodeset), a headless
- * T8132 boots as without this gate: see gate_t8132_display_off().
- */
 static void __init gate_t8132_run(void)
 {
-	struct device_node *display = NULL, *internal, *dcp;
-	struct device_node *nodes[T8132_HDMI_NR];
-	bool append_dart = false;
-	bool display_checked = false;
-	bool enabled = false;
-	unsigned int i;
-	int phy_idx, ret;
+	struct device_node *display __free(device_node) =
+		of_find_compatible_node(NULL, NULL, gate_t8132.display_compat);
+	struct device_node *internal __free(device_node) =
+		of_find_compatible_node(NULL, NULL, gate_t8132.dcp_compat);
+	struct of_changeset *cs;
+	bool modeset;
+	int ret;
 
-	staged_prefix = gate_soc->prefix;
-	if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only()) {
-		gate_t8132_display_off();
+	if (!of_device_is_available(display))
 		return;
-	}
-
-	for_each_compatible_node(dcp, NULL, "apple,t8132-dcpext") {
-		struct of_changeset *cs;
-
-		phy_idx = of_property_match_string(dcp, "phy-names", "dp-phy");
-		if (phy_idx < 0)
-			continue;
-
-		if (!apple_t8132_dcpext_v27_2(dcp)) {
-			if (of_property_present(dcp, "apple,firmware-compat"))
-				staged_info("%pOF: not the 27.2 (26B123) image, HDMI left off\n",
-					    dcp);
-			continue;
-		}
-
-		if (!display_checked) {
-			display_checked = true;
-			display = of_find_node_by_path("disp0");
-			if (!display)
-				display = of_find_compatible_node(NULL, NULL,
-								  gate_soc->display_compat);
-			if (!display || !of_device_is_compatible(display,
-								 gate_soc->display_compat)) {
-				staged_err("no display subsystem, HDMI left off\n");
-				of_node_put(display);
-				of_node_put(dcp);
-				return;
-			}
-			if (!of_device_is_available(display)) {
-				staged_info("display subsystem not enabled, HDMI left off\n");
-				of_node_put(display);
-				of_node_put(dcp);
-				return;
-			}
-			internal = of_find_node_by_path("dcp");
-			if (!internal)
-				internal = of_find_compatible_node(NULL, NULL,
-								   gate_soc->dcp_compat);
-			append_dart = gate_t8132_dcp_v27_2(internal);
-			of_node_put(internal);
-		}
-
-		if (gate_t8132_resolve_fixed_dp(dcp, phy_idx, nodes)) {
-			staged_err("%pOF: incomplete fixed-DP chain, HDMI left off\n", dcp);
-			continue;
-		}
-		if (!gate_t8132_fixed_dp_ready(nodes)) {
-			gate_t8132_put_nodes(nodes);
-			continue;
-		}
-
-		cs = gate_cs_alloc();
-		if (!cs) {
-			staged_err("%pOF: could not allocate changeset\n", dcp);
-			gate_t8132_put_nodes(nodes);
-			continue;
-		}
-		ret = append_dart ?
-		      gate_iommus_append(cs, display, nodes[T8132_HDMI_DISP_DART]) :
-		      gate_iommus_set(cs, display, nodes[T8132_HDMI_DISP_DART]);
-		for (i = 0; !ret && i < T8132_HDMI_NR; i++)
-			ret = of_changeset_update_prop_string(cs, nodes[i], "status", "okay");
-		if (!ret)
-			ret = of_changeset_apply(cs);
-		if (ret) {
-			gate_cs_free(cs);
-			staged_err("%pOF: could not enable the HDMI chain: %d\n", dcp, ret);
-		} else {
-			staged_info("%pOF enabled for HDMI; display subsystem %s %pOF\n", dcp,
-				    append_dart ? "appended" : "on",
-				    nodes[T8132_HDMI_DISP_DART]);
-			append_dart = true;
-			enabled = true;
-		}
-		gate_t8132_put_nodes(nodes);
-	}
-	of_node_put(display);
-	if (!enabled)
-		gate_t8132_display_off();
+	cs = gate_cs_alloc();
+	if (!cs)
+		return;
+	modeset = IS_ENABLED(CONFIG_DRM_APPLE) &&
+		  !(IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only());
+	ret = gate_t8132_prepare(cs, display, internal, apple_t8132_firmware_path(), modeset,
+				 IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132));
+	if (!ret && !list_empty(&cs->entries))
+		ret = of_changeset_apply(cs);
+	if (ret)
+		pr_err("apple-t8132-display: could not apply display handoff: %d\n", ret);
+	if (ret || list_empty(&cs->entries))
+		gate_cs_free(cs);
 }
 
 static void __init apple_display_gate_soc(void)
@@ -4135,6 +3792,7 @@ static void __init apple_display_gate_soc(void)
 
 	if (apple_t8132_firmware_path()) {
 		gate_j713_dcpext_routes();
+		gate_t8132_run();
 		return;
 	}
 
@@ -4157,19 +3815,13 @@ static void __init apple_display_gate_soc(void)
 	if (gate_soc->run)
 		gate_soc->run();
 	else
-		gate_run();
+		gate_run(IS_ENABLED(CONFIG_DRM_APPLE));
 }
 
 /* Runs before of_platform_default_populate_init() at arch_initcall_sync. */
 static int __init apple_display_gate(void)
 {
 	apple_display_gate_soc();
-	/*
-	 * After the SoC's own gate, which may set the display subsystem's
-	 * iommus (the J773g's HDMI chain): the 27.2 Type-C dcpexts' display
-	 * DARTs are appended to whatever it left.
-	 */
-	gate_t8132_dcpext_v27();
 	return 0;
 }
 arch_initcall(apple_display_gate);
