@@ -264,7 +264,7 @@ pub(crate) struct Context {
     /// profile in every record, ring, doorbell and registration.
     policy: Policy,
     /// This logical queue's use of the execution context its VM's queues share
-    /// (`super::exec_share`); `None` on M5.
+    /// (`super::exec_share`).
     share: Option<super::exec_share::Use>,
 }
 impl Context {
