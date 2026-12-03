@@ -1607,8 +1607,8 @@ impl Firmware {
                 Ordering::Release,
             );
             shared
-                .base_render_quarantined
-                .store(self.slots.base_render_quarantined(), Ordering::Release);
+                .quarantined_render_mask
+                .store(self.slots.quarantined_render_mask(), Ordering::Release);
             shared
                 .quarantined_pb_mask
                 .store(self.pools.quarantined_mask(), Ordering::Release);
