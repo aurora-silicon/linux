@@ -131,3 +131,8 @@
 &ane {
 	status = "okay";
 };
+
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2, as on J613 and J615. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
