@@ -454,7 +454,11 @@ impl queue::Queue for Queue {
             vm_job:KBox::pin_init(new_mutex!(Some(vm_job)),GFP_KERNEL)?},GFP_KERNEL)?;
         let mut job=self.entity.new_job(1,Job{shared:self.shared.clone(),packet})?;
         for sync in syncs.drain(0..in_sync_count) {if let Some(f)=sync.fence {job.add_dependency(f)?;}}
-        let mut job=job.arm();let finished=job.fences().finished();job.push();
+        let mut job=job.arm();let finished=job.fences().finished();
+        // All queues share one scheduler, and a more urgent packet is published first. It must
+        // not reach the runtime before a job of another queue that it depends on has finished.
+        job.dont_pipeline();
+        job.push();
         for mut sync in syncs {if let Some(chain)=sync.chain_fence.take() {
             sync.syncobj.add_point(chain,&finished,sync.timeline_value);
         } else {sync.syncobj.replace_fence(Some(&finished));}}

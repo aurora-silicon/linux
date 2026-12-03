@@ -328,6 +328,22 @@ impl<'a, T: JobImpl> ArmedJob<'a, T> {
         JobFences(unsafe { &mut *self.0.job.s_fence })
     }
 
+    /// Makes jobs of other entities that depend on this job wait until it has finished.
+    ///
+    /// By default, when both jobs run on the same scheduler, the dependent job only waits until
+    /// this one was passed to [`JobImpl::run`]. A driver that may reorder jobs after that must
+    /// call this. Jobs of the same entity still don't wait for each other.
+    pub fn dont_pipeline(&mut self) {
+        // SAFETY: `s_fence` is a valid `drm_sched_fence`, initialized by arming the job, and the
+        // flags of a fence are only accessed atomically once it is initialized.
+        unsafe {
+            bindings::set_bit(
+                bindings::DRM_SCHED_FENCE_DONT_PIPELINE,
+                &raw mut (*self.0.job.s_fence).finished.flags,
+            )
+        };
+    }
+
     /// Push the job for execution into the scheduler
     pub fn push(self) {
         // After this point, the job is submitted and owned by the scheduler
