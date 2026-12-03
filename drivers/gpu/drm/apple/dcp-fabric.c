@@ -1600,8 +1600,8 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 				  dcp_typec_safe_held(dcp);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
-		pipeline->services_ready = !tunnel ||
-					   dcp_tb_services_ready(dcp);
+		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
+						    !iomfb_m4_ext_failed(dcp);
 		pipeline->external = dcp->external;
 		route->core.pipeline = pipeline;
 		route->core.tunnel = route->tunnel;
@@ -2098,7 +2098,7 @@ static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
 	port->busy_noted = true;
 	of_property_read_string(port->connector_np, "label", &label);
 	dev_info(dcp->dev,
-		 "display on %s waits for a free external display pipeline (each one drives another display); it lights up on its own when one of those displays is unplugged\n",
+		 "display on %s waits for a free external display pipeline (each one drives another display or has failed); it lights up on its own when one of those displays is unplugged\n",
 		 label ?: "a USB-C port");
 	return -ENOSPC;
 }
