@@ -170,10 +170,11 @@ assert 'let pipe_fold_cap = if heavy_compute && c_waits == [None; sizes::COMPUTE
 # policy, so held compute UMA managers are invalidated whenever that policy lets the firmware
 # power the GPU off on its own (`note_gpu_idle_if_any`).
 boot_run_fn = item_in((production.parent / 'boot.rs').read_text(), 'fn run(')
-assert boot_run_fn.count('.words[1] = ') == 1, boot_run_fn
+assert boot_run_fn.count('DevCtl::idle_power_off(') == 1, boot_run_fn
 assert (
-    boot_run_fn.index('if session.idle_power_off() {')
-    < boot_run_fn.index('policy.words[1] = 1;')
+    boot_run_fn.index('let allow_idle = session.idle_power_off();')
+    < boot_run_fn.index('u32::from(allow_idle),')
+    < boot_run_fn.index('&DevCtl::idle_power_off(allow_idle),')
     < boot_run_fn.index('wait_boot_control(session, channels, events, init, base + 2')
 ), 'the final boot control must follow the power policy the idle check reads'
 note_gpu_idle_fn = item('fn note_gpu_idle_if_any(')

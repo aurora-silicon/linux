@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit tests for CD321x interrupt event acknowledgment
+ * KUnit tests for CD321x interrupt event acknowledgment and controller resets
  */
 
 #include <kunit/device.h>
@@ -11,9 +11,13 @@
 
 #include "tps6598x.h"
 
+#define TEST_REG_CMD1		0x08
+#define TEST_REG_DATA1		0x09
 #define TEST_REG_INT_EVENT1	0x14
+#define TEST_REG_INT_MASK1	0x16
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
+#define TEST_REG_SYSTEM_POWER_STATE 0x20
 #define TEST_REG_POWER_STATUS	0x3f
 #define TEST_REG_RX_IDENTITY_SOP 0x48
 
@@ -32,6 +36,21 @@ struct cd321x_test_ctrl {
 	u32 status;
 	u16 pwr_status;
 	struct usb_pd_identity identity;
+	/* A reset puts these at their defaults */
+	u8 power_state;
+	u64 int_mask;
+	char mode[4];
+	/* CMD1 as read: 0, or a command that has not ended or is not known */
+	char cmd1[4];
+	bool no_reset_command;
+	/* What the command ends with instead of a reset */
+	u8 reset_task;
+	bool cmd1_write_fails;
+	bool mode_read_fails;
+	u8 data1;
+	/* DATA1 as read */
+	u8 task;
+	unsigned int resets;
 };
 
 struct cd321x_test {
@@ -67,6 +86,23 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		}
 		memcpy(val, &ctrl->status, min(val_size, sizeof(ctrl->status)));
 		break;
+	case TPS_REG_MODE:
+		if (ctrl->mode_read_fails)
+			return -ETIMEDOUT;
+		memcpy(val, ctrl->mode, min(val_size, sizeof(ctrl->mode)));
+		break;
+	case TEST_REG_DATA1:
+		memcpy(val, &ctrl->task, 1);
+		break;
+	case TEST_REG_CMD1:
+		memcpy(val, ctrl->cmd1, min(val_size, sizeof(ctrl->cmd1)));
+		break;
+	case TEST_REG_SYSTEM_POWER_STATE:
+		memcpy(val, &ctrl->power_state, 1);
+		break;
+	case TEST_REG_INT_MASK1:
+		memcpy(val, &ctrl->int_mask, min(val_size, sizeof(ctrl->int_mask)));
+		break;
 	case TEST_REG_POWER_STATUS:
 		memcpy(val, &ctrl->pwr_status, min(val_size, sizeof(ctrl->pwr_status)));
 		break;
@@ -84,19 +120,52 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 	return 0;
 }
 
+static void cd321x_test_command(struct cd321x_test_ctrl *ctrl, const char *cmd)
+{
+	if (!memcmp(cmd, "SSPS", 4)) {
+		ctrl->power_state = ctrl->data1;
+	} else if (!memcmp(cmd, "Gaid", 4)) {
+		if (ctrl->no_reset_command) {
+			memcpy(ctrl->cmd1, "!CMD", 4);
+			return;
+		}
+		if (ctrl->reset_task) {
+			ctrl->task = ctrl->reset_task;
+			return;
+		}
+		ctrl->resets++;
+		ctrl->power_state = 7;
+		ctrl->int_mask = 0x0507;
+	}
+}
+
 static int cd321x_test_write(void *context, const void *data, size_t count)
 {
 	struct cd321x_test_ctrl *ctrl = context;
 	const u8 *buf = data;
 	u64 clear = 0;
 
-	if (buf[0] == TEST_REG_INT_CLEAR1) {
+	switch (buf[0]) {
+	case TEST_REG_INT_CLEAR1:
 		if (ctrl->failing_clear_writes) {
 			ctrl->failing_clear_writes--;
 			return -ETIMEDOUT;
 		}
 		memcpy(&clear, buf + 1, min(count - 1, sizeof(clear)));
 		ctrl->latched &= ~clear;
+		break;
+	case TEST_REG_INT_MASK1:
+		ctrl->int_mask = 0;
+		memcpy(&ctrl->int_mask, buf + 1, min(count - 1, sizeof(ctrl->int_mask)));
+		break;
+	case TEST_REG_DATA1:
+		ctrl->data1 = buf[1];
+		break;
+	case TEST_REG_CMD1:
+		if (ctrl->cmd1_write_fails)
+			return -EIO;
+		cd321x_test_command(ctrl, buf + 1);
+		break;
 	}
 
 	return 0;
@@ -119,6 +188,10 @@ static void cd321x_test_stop(void *data)
 	cancel_delayed_work_sync(&cd->update_work);
 }
 
+static void cd321x_test_no_replug(struct work_struct *work)
+{
+}
+
 static struct cd321x_test *cd321x_test_port(struct kunit *test)
 {
 	struct cd321x_test *t;
@@ -137,6 +210,9 @@ static struct cd321x_test *cd321x_test_port(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->cd.tps.regmap);
 	dev_set_drvdata(dev, &t->cd.tps);
 
+	memcpy(t->ctrl.mode, "APP ", sizeof(t->ctrl.mode));
+	t->ctrl.int_mask = t->cd.tps.data->irq_mask1;
+	INIT_WORK(&t->cd.tps.replug_work, cd321x_test_no_replug);
 	cd321x_init_work(&t->cd);
 	t->cd.pm.phase = CD321X_PM_RUNNING;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, cd321x_test_stop, &t->cd), 0);
@@ -576,6 +652,125 @@ static void cd321x_poll_status_read_fails_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->cd.pm.phase, CD321X_PM_RUNNING);
 }
 
+static int cd321x_test_cold_reset(struct cd321x_test *t)
+{
+	guard(mutex)(&t->cd.tps.lock);
+	return cd321x_cold_reset(&t->cd.tps);
+}
+
+/* A port set up again after a reset: its controller, and a state read to be applied. */
+static void cd321x_test_expect_set_up(struct kunit *test, struct cd321x_test *t)
+{
+	flush_delayed_work(&t->cd.resume_work);
+	guard(mutex)(&t->cd.tps.lock);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, t->cd.tps.data->irq_mask1);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.phase, CD321X_PM_APPLY);
+	/* What was connected before is not taken for what is now */
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_FALSE(test, t->cd.state_valid);
+}
+
+/* A reset through debugfs leaves a controller that works, with its port to be connected again. */
+static void cd321x_cold_reset_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.state_valid = true;
+	t->cd.macos_detached = true;
+	t->cd.macos_boot_detach_done = true;
+	KUNIT_ASSERT_EQ(test, cd321x_test_cold_reset(t), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.resets, 1U);
+	KUNIT_EXPECT_FALSE(test, t->cd.macos_detached);
+	KUNIT_EXPECT_FALSE(test, t->cd.macos_boot_detach_done);
+	cd321x_test_expect_set_up(test, t);
+
+	/* Its events reach the port again. */
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
+}
+
+/* One whose setup attempts are used up, after a reset it came out of late, is recovered too. */
+static void cd321x_cold_reset_after_setup_gave_up_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.power_state = 7;
+	t->cd.pm.setup_pending = true;
+	t->cd.pm.setup_attempts_left = 0;
+	mod_delayed_work(system_freezable_wq, &t->cd.resume_work, 0);
+	flush_delayed_work(&t->cd.resume_work);
+	KUNIT_ASSERT_TRUE(test, t->cd.pm.setup_pending);
+
+	KUNIT_ASSERT_EQ(test, cd321x_test_cold_reset(t), 0);
+	cd321x_test_expect_set_up(test, t);
+}
+
+/* A controller that does not come back in time is still set up, once it answers. */
+static void cd321x_cold_reset_late_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	memcpy(t->ctrl.mode, "BOOT", sizeof(t->ctrl.mode));
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->ctrl.resets, 1U);
+	cd321x_test_expect_set_up(test, t);
+}
+
+/* What must not be reset is not, and its port stays as it is. */
+static void cd321x_cold_reset_refused_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct tps6598x *tps = &t->cd.tps;
+
+	/* Debug mode: the boot loader's, and as the controller reports it */
+	tps->dbma_at_probe = 1;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EBUSY);
+	tps->dbma_at_probe = 0;
+	memcpy(t->ctrl.mode, "DBMa", sizeof(t->ctrl.mode));
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EBUSY);
+	memcpy(t->ctrl.mode, "APP ", sizeof(t->ctrl.mode));
+	/* A command that runs */
+	memcpy(t->ctrl.cmd1, "LDCM", sizeof(t->ctrl.cmd1));
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EBUSY);
+	memset(t->ctrl.cmd1, 0, sizeof(t->ctrl.cmd1));
+	/* System sleep, and a port that goes away */
+	t->cd.pm.phase = CD321X_PM_PREPARED;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EBUSY);
+	t->cd.pm.phase = CD321X_PM_REMOVED;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EBUSY);
+	t->cd.pm.phase = CD321X_PM_RUNNING;
+	/* A controller whose port is no struct cd321x */
+	tps->data = tipd_hw_variants[TIPD_VARIANT_TPS6598X];
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EOPNOTSUPP);
+	tps->data = tipd_hw_variants[TIPD_VARIANT_CD321X];
+	/* A bus that times out before it: no reset whose end was not seen */
+	t->ctrl.mode_read_fails = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
+	t->ctrl.mode_read_fails = false;
+	/* A bus error at the write, with a controller that then reads as it did before */
+	t->ctrl.cmd1_write_fails = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
+	t->ctrl.cmd1_write_fails = false;
+	/* A firmware that rejects the command, one that gives up on it, and one without it */
+	t->ctrl.reset_task = TPS_TASK_REJECTED;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EPERM);
+	t->ctrl.reset_task = TPS_TASK_TIMEOUT;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
+	t->ctrl.reset_task = 0;
+	t->ctrl.task = 0;
+	t->ctrl.no_reset_command = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, t->ctrl.resets, 0U);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.phase, CD321X_PM_RUNNING);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
+}
+
 static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_irq_acknowledges_events_test),
 	KUNIT_CASE(cd321x_failed_event_read_recovers_test),
@@ -597,6 +792,10 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_poll_plug_without_partner_test),
 	KUNIT_CASE(cd321x_poll_revalidates_once_test),
 	KUNIT_CASE(cd321x_poll_status_read_fails_test),
+	KUNIT_CASE_SLOW(cd321x_cold_reset_test),
+	KUNIT_CASE_SLOW(cd321x_cold_reset_after_setup_gave_up_test),
+	KUNIT_CASE_SLOW(cd321x_cold_reset_late_test),
+	KUNIT_CASE_SLOW(cd321x_cold_reset_refused_test),
 	{}
 };
 

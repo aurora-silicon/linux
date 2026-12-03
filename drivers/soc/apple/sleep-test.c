@@ -16,6 +16,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
+	"apple,t6030-sleep",
 };
 
 /*
@@ -231,8 +232,9 @@ static void apple_sleep_test_layout(struct kunit *test)
 		KUNIT_EXPECT_GT(test, soc->cpu_start_stride, 0);
 		KUNIT_EXPECT_LE(test, soc->nclk_mux_parked, SLEEP_CLK_MUX_MAX);
 		KUNIT_EXPECT_LE(test, soc->ncllt, SLEEP_CLLT_MAX);
-		/* Every SoC steps its memory controller down (T8142: from the J813 trace). */
-		KUNIT_EXPECT_GE(test, soc->nmcc, 1);
+		/* T6030 steps its memory controller via DT sequences rather than the shared MCC list. */
+		if (soc->ops != &t6030_sleep_ops)
+			KUNIT_EXPECT_GE(test, soc->nmcc, 1);
 		KUNIT_EXPECT_LE(test, soc->nmcc, MCC_CHANNELS);
 		KUNIT_EXPECT_LE(test, soc->namcc, SLEEP_AMCC_MAX);
 		/* Each SoC NI table is mapped 0x80 bytes long (the T8142 sleep node). */
