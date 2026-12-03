@@ -4,10 +4,6 @@
  * the same Avalanche/Blizzard generation, so the cache maintenance helpers, the PAC resume
  * stub and the core power controls are T8112's and T8103's.
  *
- * Untested here, as T8112: deep sleep is offered only with apple_sleep.deep=1 and is never the
- * default, and a sleep is a dry run that refuses after every check and before the first stop
- * unless apple_sleep.untested_commit=1.
- *
  * The commit and the wake are the J414s sequence that two J414s units slept and woke with
  * (aurora-silicon/linux#3336): macOS's sleep entry as traced under a hypervisor, replayed in
  * its order. Where T6020 differs from T8112:
@@ -1400,7 +1396,6 @@ static const struct apple_sleep_ops t6020_sleep_ops = {
 
 static const struct apple_sleep_soc t6020_sleep_soc = {
 	.ops = &t6020_sleep_ops,
-	.untested = true,
 	.early_context = true,
 	.commit_stops_cpus = true,
 	.no_pmu_notes = true,
