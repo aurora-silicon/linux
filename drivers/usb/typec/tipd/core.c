@@ -4165,7 +4165,10 @@ int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 #define CD321X_RESET_UP_MS	2000
 #define CD321X_RESET_POLL_MS	50
 
-/* 0 once the reset is on its way, or an error with nothing reset. */
+/*
+ * 0 once the command is written, or an error with nothing reset. From there on a failed read is
+ * none: a controller that restarts need not answer.
+ */
 static int cd321x_send_reset(struct tps6598x *tps)
 {
 	char mode[4];
@@ -4177,33 +4180,37 @@ static int cd321x_send_reset(struct tps6598x *tps)
 		ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
 	if (ret)
 		return ret;
-	if (!memcmp(mode, modes[TPS_MODE_DBMA], sizeof(mode)))
+	if (!memcmp(mode, modes[TPS_MODE_DBMA], sizeof(mode)) || (val && !INVALID_CMD(val)))
 		return -EBUSY;
-
-	ret = tps6598x_exec_cmd_gap(tps, "Gaid", 0, NULL, 0, NULL, 2000, 0,
-				    CD321X_SSPS_READ_GAP_US);
-	/* Another command still runs, or the firmware does not have this one */
-	if (ret == -EBUSY || ret == -EINVAL)
-		return ret;
-	/* A controller that restarts need not answer the reads for the command's end */
-	if (ret)
-		dev_dbg(tps->dev, "reset command: %d\n", ret);
-	return 0;
+	return tps6598x_write_4cc(tps, TPS_REG_CMD1, "Gaid");
 }
 
+/*
+ * The firmware runs again once the mode is APP with no command left in CMD1. A firmware that does
+ * not have the command, or rejects it, says so and keeps running: -EINVAL or -EPERM, nothing reset.
+ */
 static int cd321x_wait_reset(struct tps6598x *tps)
 {
 	unsigned long timeout;
 	char mode[4];
+	u32 cmd;
+	u8 task;
 
 	msleep(CD321X_RESET_MS);
 	timeout = jiffies + msecs_to_jiffies(CD321X_RESET_UP_MS);
 	do {
 		if ((!tps->wake || !tps->wake(tps)) &&
-		    !tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode)) &&
-		    (!memcmp(mode, modes[TPS_MODE_APP], sizeof(mode)) ||
-		     !memcmp(mode, modes[TPS_MODE_APP1], sizeof(mode))))
-			return 0;
+		    !tps6598x_read32(tps, TPS_REG_CMD1, &cmd)) {
+			if (INVALID_CMD(cmd))
+				return -EINVAL;
+			if (!cmd && !tps6598x_read8(tps, TPS_REG_DATA1, &task) &&
+			    task == TPS_TASK_REJECTED)
+				return -EPERM;
+			if (!cmd && !tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode)) &&
+			    (!memcmp(mode, modes[TPS_MODE_APP], sizeof(mode)) ||
+			     !memcmp(mode, modes[TPS_MODE_APP1], sizeof(mode))))
+				return 0;
+		}
 		msleep(CD321X_RESET_POLL_MS);
 	} while (time_before(jiffies, timeout));
 	return -ETIMEDOUT;
@@ -4225,13 +4232,14 @@ static int cd321x_wait_reset(struct tps6598x *tps)
  * Context: tps->lock held, for several seconds.
  * Return: 0 once the firmware runs again, or -ETIMEDOUT if it does not in time, with the port to
  * be set up all the same. Otherwise nothing was reset: -EBUSY for debug mode, a command or a
- * replug in progress, or system sleep, -EINVAL for a firmware without the command, -EOPNOTSUPP
- * for other controllers than CD321x and SN201202x, or the error of a controller that can't be
- * read.
+ * replug in progress, or system sleep, -EINVAL for a firmware without the command, -EPERM for one
+ * that rejects it, -EOPNOTSUPP for other controllers than CD321x and SN201202x, or the error of
+ * the bus up to the write of the command (-EIO for its timeout).
  */
 int cd321x_cold_reset(struct tps6598x *tps)
 {
 	struct cd321x *cd321x;
+	bool sent;
 	int ret;
 
 	lockdep_assert_held(&tps->lock);
@@ -4245,12 +4253,15 @@ int cd321x_cold_reset(struct tps6598x *tps)
 	/* No idle sleep while the firmware starts */
 	pm_runtime_get_noresume(tps->dev);
 	ret = cd321x_send_reset(tps);
-	if (ret) {
-		pm_runtime_put_autosuspend(tps->dev);
-		return ret;
-	}
-	ret = cd321x_wait_reset(tps);
+	sent = !ret;
+	if (sent)
+		ret = cd321x_wait_reset(tps);
 	pm_runtime_put_autosuspend(tps->dev);
+	/* -ETIMEDOUT is kept for a reset whose end was not seen */
+	if (!sent)
+		return ret == -ETIMEDOUT ? -EIO : ret;
+	if (ret && ret != -ETIMEDOUT)
+		return ret;
 
 	if (ret)
 		dev_warn(tps->dev, "controller not up %u ms after its reset\n",

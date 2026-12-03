@@ -43,7 +43,12 @@ struct cd321x_test_ctrl {
 	/* CMD1 as read: 0, or a command that has not ended or is not known */
 	char cmd1[4];
 	bool no_reset_command;
+	bool reset_rejected;
+	bool cmd1_write_fails;
+	bool mode_read_fails;
 	u8 data1;
+	/* DATA1 as read */
+	u8 task;
 	unsigned int resets;
 };
 
@@ -81,7 +86,12 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		memcpy(val, &ctrl->status, min(val_size, sizeof(ctrl->status)));
 		break;
 	case TPS_REG_MODE:
+		if (ctrl->mode_read_fails)
+			return -ETIMEDOUT;
 		memcpy(val, ctrl->mode, min(val_size, sizeof(ctrl->mode)));
+		break;
+	case TEST_REG_DATA1:
+		memcpy(val, &ctrl->task, 1);
 		break;
 	case TEST_REG_CMD1:
 		memcpy(val, ctrl->cmd1, min(val_size, sizeof(ctrl->cmd1)));
@@ -118,6 +128,10 @@ static void cd321x_test_command(struct cd321x_test_ctrl *ctrl, const char *cmd)
 			memcpy(ctrl->cmd1, "!CMD", 4);
 			return;
 		}
+		if (ctrl->reset_rejected) {
+			ctrl->task = TPS_TASK_REJECTED;
+			return;
+		}
 		ctrl->resets++;
 		ctrl->power_state = 7;
 		ctrl->int_mask = 0x0507;
@@ -147,6 +161,8 @@ static int cd321x_test_write(void *context, const void *data, size_t count)
 		ctrl->data1 = buf[1];
 		break;
 	case TEST_REG_CMD1:
+		if (ctrl->cmd1_write_fails)
+			return -EIO;
 		cd321x_test_command(ctrl, buf + 1);
 		break;
 	}
@@ -729,7 +745,19 @@ static void cd321x_cold_reset_refused_test(struct kunit *test)
 	tps->data = tipd_hw_variants[TIPD_VARIANT_TPS6598X];
 	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EOPNOTSUPP);
 	tps->data = tipd_hw_variants[TIPD_VARIANT_CD321X];
-	/* A firmware without the command */
+	/* A bus that times out before it: no reset whose end was not seen */
+	t->ctrl.mode_read_fails = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
+	t->ctrl.mode_read_fails = false;
+	/* A bus error at the write, with a controller that then reads as it did before */
+	t->ctrl.cmd1_write_fails = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
+	t->ctrl.cmd1_write_fails = false;
+	/* A firmware that rejects the command, and one without it */
+	t->ctrl.reset_rejected = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EPERM);
+	t->ctrl.reset_rejected = false;
+	t->ctrl.task = 0;
 	t->ctrl.no_reset_command = true;
 	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EINVAL);
 
@@ -764,7 +792,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE_SLOW(cd321x_cold_reset_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_after_setup_gave_up_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_late_test),
-	KUNIT_CASE(cd321x_cold_reset_refused_test),
+	KUNIT_CASE_SLOW(cd321x_cold_reset_refused_test),
 	{}
 };
 
