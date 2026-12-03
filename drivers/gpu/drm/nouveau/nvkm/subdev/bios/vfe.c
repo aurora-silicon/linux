@@ -238,7 +238,9 @@ nvbios_vfe_eval_equ(struct nvkm_bios *bios, u32 ebase, u8 esz, u8 ecnt,
 		p1   = nvbios_rd32(bios, e + 0x0f);
 		p2   = nvbios_rd32(bios, e + 0x13);
 
-		if (!nvbios_f32_is_finite(omin) || !nvbios_f32_is_finite(omax))
+		if (!nvbios_f32_is_finite(omin) ||
+		    !nvbios_f32_is_finite(omax) ||
+		    nvbios_f32_cmp(omin, omax) > 0)
 			return -EINVAL;
 
 		if (typ == NVBIOS_VFE_EQU_QUAD) {
@@ -466,12 +468,12 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 		return ret;
 
 	mhz2 = nvbios_f32_to_s32(f2_f32);
-	if (mhz2 <= 0)
+	if (mhz2 <= 0 || (u32)mhz2 > U32_MAX / 1000U)
 		return -EINVAL;
 
 	if (fmax_mhz && mhz2 > fmax_mhz)
 		mhz2 = fmax_mhz;
 
-	*gpc2_khz = (u32)mhz2 * 1000;
+	*gpc2_khz = (u32)mhz2 * 1000U;
 	return 0;
 }
