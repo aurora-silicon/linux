@@ -94,7 +94,11 @@ impl Shared {
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
         } else {
-            return;
+            let ms = firmware.power.startup_poll_ms();
+            if ms == 0 {
+                return;
+            }
+            u64::from(ms) * 1_000_000
         };
         self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
     }
@@ -1618,8 +1622,8 @@ impl Firmware {
                 Ordering::Release,
             );
             shared
-                .base_render_quarantined
-                .store(self.slots.base_render_quarantined(), Ordering::Release);
+                .quarantined_render_mask
+                .store(self.slots.quarantined_render_mask(), Ordering::Release);
             shared
                 .quarantined_pb_mask
                 .store(self.pools.quarantined_mask(), Ordering::Release);

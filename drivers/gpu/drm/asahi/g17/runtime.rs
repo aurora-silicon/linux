@@ -618,15 +618,18 @@ impl Registry {
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .filter(|queue| queue.owner() == Some(owner))
-            .min_by_key(|queue| {
-                (
+            // Compare keys, not guards: a kept guard would be held while the next cell is locked.
+            .map(|queue| {
+                let key = (
                     queue.configuring(),
                     queue.active_len(),
                     queue.last_published(),
                     queue.channel_index(),
-                )
+                );
+                (key, queue.qid())
             })
-            .map(|queue| queue.qid())
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, qid)| qid)
     }
 
     /// Appends covered active compute kicks from every compute channel of `owner` other than
@@ -1441,8 +1444,9 @@ impl Backend {
             };
             // The new context may reuse a pooled scheduler page: clear released QoS rows first.
             firmware.queues.qos_ids.forget_released(|ids| firmware.port.qos_forget(ids));
-            // G17P queues of one VM join its live execution context (super::exec_share).
-            let joined = if firmware.uat.is_m5() { None } else { super::exec_share::join(vm) };
+            // Queues of one VM share its live execution context (super::exec_share)
+            // so caches tagged by context ID stay coherent across queues of a client.
+            let joined = super::exec_share::join(vm);
             let attempt = if let Some((execution, share)) = joined {
                 Ok((
                     execution,
@@ -1462,7 +1466,16 @@ impl Backend {
                     reclaimable,
                     installed,
                 )?;
-                firmware.uat.new_execution_context(vm, super::channel::control_witnessed()).map(|execution| (execution, slot, None))
+                match firmware.uat.new_execution_context(vm, super::channel::control_witnessed()) {
+                    Ok(execution) => match super::exec_share::offer(vm, &execution) {
+                        Ok(share) => Ok((execution, slot, Some(share))),
+                        Err(error) => {
+                            execution.release();
+                            Err(error)
+                        }
+                    },
+                    Err(error) => Err(error),
+                }
             } else {
                 Err(ENOSPC)
             };
@@ -1483,8 +1496,7 @@ impl Backend {
                     break result;
                 }
                 Err(error) if error == ENOSPC => {
-                    // Every open queue holds one context; this one holds no
-                    // slot or context any more.
+                    // This creator holds no slot or execution context any more.
                     let open = firmware.queues.admission.queues();
                     let closing = firmware.uat.execution_contexts_used().saturating_sub(open);
                     if closing == 0 || now_ns().saturating_sub(started) >= RETAINED_CONTEXT_WAIT_NS {
@@ -1514,11 +1526,6 @@ impl Backend {
         };
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
-        let share = match share {
-            Some(share) => Some(share),
-            None if !uat.is_m5() => Some(super::exec_share::offer(vm, &execution)?),
-            None => None,
-        };
         let context = Arc::new(
             Context::new(
                 &alloc,

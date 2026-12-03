@@ -123,6 +123,7 @@ ASAHI_TESTS = {
             'skip-hold-raise-ps',
             'lower-domain-on-s2idle-while-held',
         ), out()),
+    't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
@@ -313,6 +314,21 @@ ASAHI_TESTS = {
                                      'no-fabric-lock', 'no-suspend-fabric-lock',
                                      'no-resume-check', 'no-suspend-check',
                                      'no-stale-dptx-release'), []),
+    # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
+    'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
+                                     'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
+                                     'skip-split'), []),
+    # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
+    'dcp-s2r-primary-ext-tests.py': [([], PASS)]
+        + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
+                                     'ignore-hdmia', 'ignore-secure-port',
+                                     'early-pm-register'), []),
+    # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
+    'dcp-s2r-ext-idle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
+                                     'mark-live-crashed', 'skip-idle-undo',
+                                     'skip-fixed-hdmi-reconnect'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
@@ -372,6 +388,11 @@ ASAHI_TESTS = {
                                    'no-retry-arm', 'no-bind-timeout', 'poison-vm-on-timeout',
                                    'prepare-before-bind', 'keep-waiting-bind-on-withdraw',
                                    'keep-waiting-bind-across-sleep'), out()),
+    'g14-v27-2-pump-ebusy-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('dead-render-ebusy', 'poison-vm-on-fail-pub',
+                                   'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
+                                   'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
+                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -637,13 +658,17 @@ ASAHI_TESTS = {
     't6030-pmp-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6030-pmp-graph-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-pmp-supplier-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    't6030-sleep-qblk-tests.py': [([], PASS)]
+        + mutations('--mutation', ('pcie-dart-offset',), []),
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
+    't8132-sleep-refuse-tests.py': [([], PASS)],
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],

@@ -2357,7 +2357,10 @@ impl Gpu {
         )?;
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
-                g17_reader: Some(stats::Reader(shared.clone(), frequencies)),
+                qualified_reader: Some(crate::stats::QualifiedReader::G17(stats::Reader(
+                    shared.clone(),
+                    frequencies,
+                ))),
                 ..Default::default()
             },
             GFP_KERNEL,
@@ -3042,6 +3045,10 @@ impl Gpu {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
     }

@@ -37,6 +37,24 @@ static inline bool apple_t6050_sleep_described(void)
 	return apple_t6050_sleep_property(NULL);
 }
 
+/*
+ * A sleep controller in the device tree that takes the SMC through its saved-context policy
+ * (apple,smc-sleep-policy): the SMC's last notices go out with interrupts off, on the
+ * transport that runs without them.
+ */
+static inline bool apple_sleep_smc_policy_described(void)
+{
+	struct device_node *np;
+
+	for_each_node_with_property(np, "apple,smc-sleep-policy") {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
 struct apple_sleep_smc_policy {
 	u32 pmvc;
@@ -62,6 +80,12 @@ struct apple_sleep_smc_saved_ops {
 	void (*woken)(void *data);
 	/* Optional, after the irreversible stops: pmVC alone, before late_notice (which then skips it). */
 	int (*pmvc)(void *data);
+	/*
+	 * Optional: busy-wait until @us before the earliest slpa the policy allows (its pmVC to
+	 * slpa spacing from the last pmVC's answer), so steps a SoC takes just before slpa can
+	 * be taken there too.
+	 */
+	void (*until_before_slpa)(void *data, u32 us);
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -70,6 +94,10 @@ const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void);
 bool apple_sleep_smc_defer_notice(void);
 /* Gen 1 (T8103): the SMC gets WKTP between slpw and slpa */
 bool apple_sleep_smc_gen1_keys(void);
+/* How long the SMC works on slpa after its answer, or 0 for the driver's own wait */
+unsigned int apple_sleep_smc_settle_ms(void);
+/* The enclave's power word sets DEV_DISABLE once it is down, and only that counts */
+bool apple_sleep_sep_dev_disable(void);
 int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data);
 void apple_sleep_smc_unregister(struct device *dev);
@@ -220,6 +248,7 @@ int apple_sleep_domain_check(struct device_node *pd);
 
 /* For the PMGR's driver at the wake: a driver took @pd down and brings it up itself. */
 bool apple_sleep_domain_is_down(struct device_node *pd);
+bool apple_sleep_domain_kept(struct device_node *pd);
 
 /* For the port controller wired to the fixed hub's @port, as it arms USB wake. */
 bool apple_sleep_usb_port_can_wake(unsigned int port);
@@ -292,6 +321,9 @@ void apple_sleep_apcie_ports_owned(bool owned);
 /* One APCIe port's host has that port back after a real sleep, so the next commit may stop it. */
 void apple_sleep_apcie_port_up(unsigned int idx);
 
+/* Extra T8122 ports whose clocks did not return and must stay disconnected. */
+unsigned long apple_sleep_t8122_failed_ports(void);
+
 /*
  * T6050: from the radio host's noirq suspend, with its DART saved and gated: the port's link
  * shutdown. An error means nothing was written and the sleep must be refused.
@@ -338,6 +370,8 @@ bool apple_sleep_wdt_active(struct device *dev);
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
 static inline bool apple_sleep_smc_gen1_keys(void) { return false; }
+static inline unsigned int apple_sleep_smc_settle_ms(void) { return 0; }
+static inline bool apple_sleep_sep_dev_disable(void) { return false; }
 static inline int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data) { return -EOPNOTSUPP; }
 static inline void apple_sleep_smc_unregister(struct device *dev) {}
@@ -508,6 +542,11 @@ static inline bool apple_sleep_domain_is_down(struct device_node *pd)
 	return false;
 }
 
+static inline bool apple_sleep_domain_kept(struct device_node *pd)
+{
+	return false;
+}
+
 static inline bool apple_sleep_usb_port_can_wake(unsigned int port)
 {
 	return false;
@@ -573,6 +612,11 @@ static inline void apple_sleep_apcie_ports_owned(bool owned)
 
 static inline void apple_sleep_apcie_port_up(unsigned int idx)
 {
+}
+
+static inline unsigned long apple_sleep_t8122_failed_ports(void)
+{
+	return 0;
 }
 
 static inline bool apple_sleep_radio_port_ready(void)

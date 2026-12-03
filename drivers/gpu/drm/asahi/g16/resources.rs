@@ -1222,8 +1222,9 @@ pub(crate) struct PrepareHints<'a> {
     pub(crate) next_compute_uma_slot: &'a AtomicU32,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: &'a Arc<[AtomicU32; super::hw::sizes::COMPUTE_UMA_SLOTS]>,
-    /// A base render pass slot (`0..BASE_RENDER_SLOTS`) is quarantined: allocate extension slots.
-    pub(crate) expand_render_ext: bool,
+    /// Bitmask of permanently quarantined device-wide render pass slots (`0..RENDER_SLOTS`): back
+    /// extension tiers until enough slots outside it are backed.
+    pub(crate) quarantined_render_mask: u64,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) quarantined_pb_mask: u32,
     /// Round-robin cursor assigning a VM's `[home, alt]` base PB/UMA slots in `0..WARM_PB_SLOTS`.
@@ -1438,6 +1439,29 @@ fn target_render_slots(
     target.min(super::hw::sizes::RENDER_SLOTS)
 }
 
+/// The fewest backed render pass slots, `backed` or a higher tier's end, of which `want` are not in
+/// `quarantined`; when no tier gets there, the fewest that hold the most such slots.
+///
+/// A quarantined slot is never claimed again: it only stops counting as capacity here. Without
+/// this, a VM backed up to a tier whose slots are all quarantined could never render
+/// (`Slots::render_exhausted_within`), though higher tiers have free slots.
+fn skip_quarantined_render_slots(backed: usize, want: usize, quarantined: u64) -> usize {
+    if quarantined == 0 {
+        return backed;
+    }
+    let healthy = |n: usize| (0..n).filter(|&k| quarantined & (1u64 << k) == 0).count();
+    let mut target = backed;
+    for &(_, end) in &EXT_RENDER_TIERS {
+        if healthy(target) >= want {
+            break;
+        }
+        if healthy(end) > healthy(target) {
+            target = end;
+        }
+    }
+    target
+}
+
 /// Like [`target_render_slots`], returning `(effective_target, single_vm_target)`.
 ///
 /// When `active_render_vms` reaches Tier 0's pass-slot ceiling (`EXT_RENDER_TIERS[0].1 == 8`)
@@ -1446,17 +1470,22 @@ fn target_render_slots(
 /// keep a warm pass slot without cross-VM full-scrub thrashing. Steady 60/120 Hz single-pass
 /// clients stay at `BASE_RENDER_SLOTS`, and `single_vm_target` keeps `PB_HEAP_EXT_TIERS` gated
 /// on actual single-VM pass demand so multi-VM light renders do not expand to 256 MiB PB heaps.
+///
+/// `effective_target` then counts only the slots outside `quarantined` against the live passes,
+/// this submission and one displacement slot ([`skip_quarantined_render_slots`]): two slots outside
+/// it are enough for one of them to become claimable once the engine drains.
 fn target_render_slots_for(
     last_render_ns: &mut u64,
     render_burst: &mut u32,
     now: u64,
     render_count: usize,
     active_passes: u32,
-    base_quarantined: bool,
+    quarantined: u64,
     current_slots: usize,
     single_vm_slots: usize,
     active_render_vms: u32,
 ) -> (usize, usize) {
+    let base_quarantined = quarantined & ((1u64 << BASE_RENDER_SLOTS) - 1) != 0;
     let single = target_render_slots(
         last_render_ns,
         render_burst,
@@ -1480,7 +1509,15 @@ fn target_render_slots_for(
             }
         }
     }
-    (target.min(super::hw::sizes::RENDER_SLOTS), single)
+    let live_need = (active_passes as usize)
+        .saturating_add(render_count)
+        .saturating_add(1);
+    let target = skip_quarantined_render_slots(
+        target.min(super::hw::sizes::RENDER_SLOTS),
+        live_need,
+        quarantined,
+    );
+    (target, single)
 }
 
 pub(crate) struct RenderArena(crate::cleanup::Deferred<RenderInner>);
@@ -2370,7 +2407,7 @@ impl Cache {
                         now,
                         render_count as usize,
                         active_passes,
-                        hints.expand_render_ext,
+                        hints.quarantined_render_mask,
                         current_slots,
                         state.single_vm_render_slots,
                         active_vms,

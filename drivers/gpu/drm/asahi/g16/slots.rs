@@ -1291,11 +1291,9 @@ impl Slots {
             .lifetime
             .any_quarantined_within(super::resources::BASE_COMPUTE_UNITS)
     }
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) is permanently quarantined.
-    pub(crate) fn base_render_quarantined(&self) -> bool {
-        self.render
-            .lifetime
-            .any_quarantined_within(super::resources::BASE_RENDER_SLOTS)
+    /// Bitmask of permanently quarantined render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) fn quarantined_render_mask(&self) -> u64 {
+        self.render.lifetime.quarantined_mask()
     }
     pub(crate) fn lifetime_counts(&self) -> [super::pools::lifetime::Counts; 2] {
         [self.compute.lifetime.counts(), self.render.lifetime.counts()]
