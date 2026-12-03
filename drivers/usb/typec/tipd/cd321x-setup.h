@@ -27,11 +27,7 @@ static inline int cd321x_setup_run(struct cd321x_pm_state *pm, u64 event,
 	if (!pm->setup_pending) {
 		if (!(event & ~expected_mask))
 			return 0;
-		pm->setup_pending = true;
-		pm->setup_attempts_left =
-			pm->phase == CD321X_PM_PREPARED ||
-			pm->phase == CD321X_PM_INITIALIZING ? 0 :
-			CD321X_RESUME_ATTEMPTS;
+		cd321x_pm_controller_reset(pm);
 	}
 	/* IRQs can still arrive between prepare and device suspend. */
 	if (pm->phase == CD321X_PM_PREPARED || pm->phase == CD321X_PM_INITIALIZING)

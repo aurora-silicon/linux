@@ -2090,7 +2090,7 @@ static void cd321x_rearm_recover_contract(struct cd321x *cd321x)
 	if (ms < CD321X_CONTRACT_MS)
 		dev_info(tps->dev, "debug link: contract back %d ms after reset %u\n",
 			 CD321X_RESET_MS + ms, cd321x->rearm_resets);
-	cd321x->pm.setup_pending = true;
+	cd321x_pm_controller_reset(&cd321x->pm);
 	cd321x->reset_by_cut = true;
 	cd321x->state_valid = false;
 	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
