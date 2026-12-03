@@ -55,6 +55,24 @@ pub(crate) struct Prepared {
     pub(crate) resume_authorization: [u8; RESUME_AUTH_LEN],
 }
 
+impl Prepared {
+    /// Scrubs the wrapped key and resume authorisation in place so sensitive
+    /// material does not outlive a hibernation attempt or abort.
+    #[allow(dead_code)]
+    pub(crate) fn wipe(&mut self) {
+        image::wipe(&mut self.wrapped_image_key);
+        // SAFETY: `boot_word` is uniquely borrowed and valid.
+        unsafe { core::ptr::write_volatile(&mut self.boot_word, 0) };
+        image::wipe(&mut self.resume_authorization);
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// Splits a prepare reply at its fixed boundaries. `None` unless `bytes` is
 /// exactly one reply long: the layout has no length field to trust.
 pub(crate) fn split_prepare_reply(bytes: &[u8]) -> Option<Prepared> {
@@ -77,8 +95,7 @@ pub(crate) fn split_prepare_reply(bytes: &[u8]) -> Option<Prepared> {
 
 /// The endpoint's two exchanges, named by the opcode the enclave reads from
 /// `ty` (byte 2 of `msg0`). A reply carries its status in the same field;
-/// `0` is success. Recovered from the enclave's own hibernation client, not
-/// guessed: the prepare opcode is `0`, the resume opcode `1`.
+/// `0` is success. The prepare opcode is `0`, the resume opcode `1`.
 pub(crate) const HIBE_OP_PREPARE: u8 = 0x00;
 pub(crate) const HIBE_OP_RESUME: u8 = 0x01;
 pub(crate) const HIBE_STATUS_OK: u8 = 0x00;
@@ -386,9 +403,8 @@ mod tests {
         assert_eq!(prepare_request().msg0, EP_HIBE as u64);
         assert_eq!(prepare_request().msg1, 0);
 
-        // Resume: endpoint in ep, opcode 1 in ty. The opcode sits in byte 2,
-        // matching the enclave client's inline word (0x1_0000 before the
-        // endpoint byte is added).
+        // Resume: endpoint in ep, opcode 1 in ty. The opcode sits in byte 2
+        // (0x1_0000 before the endpoint byte is added).
         let r = decode(&resume_request());
         assert_eq!(r.ep, EP_HIBE);
         assert_eq!(r.ty, HIBE_OP_RESUME);
@@ -409,5 +425,18 @@ mod tests {
         // A reply naming another endpoint is not ours.
         let other = decode(&Message { msg0: EP_SKS as u64, msg1: 0 });
         assert!(!hibe_reply_ok(&other));
+    }
+
+    #[test]
+    fn prepared_material_is_wiped() {
+        let mut r = [0u8; PREPARE_REPLY_LEN];
+        r[..WRAPPED_KEY_LEN].fill(0xaa);
+        r[WRAPPED_KEY_LEN..WRAPPED_KEY_LEN + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        r[WRAPPED_KEY_LEN + 4..].fill(0x55);
+        let mut p = split_prepare_reply(&r).unwrap();
+        p.wipe();
+        assert_eq!(p.wrapped_image_key, [0u8; WRAPPED_KEY_LEN]);
+        assert_eq!(p.boot_word, 0);
+        assert_eq!(p.resume_authorization, [0u8; RESUME_AUTH_LEN]);
     }
 }

@@ -637,6 +637,7 @@ impl Shared {
                         }
                         firmware.rings.invalidate_statistics();
                         firmware.port.statistics_epoch_bump();
+                        firmware.port.clear_effort_and_busy();
                     }
                     result
                 }
@@ -827,7 +828,7 @@ impl Firmware {
         self.uat.reset_outlived_contexts();
         let contexts_ns = super::now_ns().saturating_sub(t0);
 
-        self.seen_submissions = 0;
+        self.direct_idle = super::power::DirectIdle::new();
         // The firmware starts at its own effort, as at probe.
         self.effort = super::power::Effort::new();
         shared.set_full_effort_published(false);

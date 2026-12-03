@@ -506,6 +506,9 @@
 };
 
 #define T6050_J775D
+/* ADT /arm-io/acio0 and acio1: rear ports 1 and 2's USB4/Thunderbolt routers (end of file) */
+#define T6050_ATC0_USB4_ROUTER
+#define T6050_ATC1_USB4_ROUTER
 /* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
 #include "t6050-soc-max.dtsi"
 #include "t6050-peripherals.dtsi"
@@ -544,3 +547,32 @@
 };
 
 #include "t6050-j775d-gpu.dtsi"
+
+/*
+ * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
+ * the debug port) itself, as on the Mac mini (J873s). The J775d ADT's acio0-3, acio-cpu0-3,
+ * dart-acio0-3 and apciec0-3 have the J775c's interrupts, and the T6050 boards' router, NHI, DART
+ * and tunnel tunables and host DROM body are the same on every board checked. Rear port 1's PHY
+ * gets its tables from the boot loader on a normal boot (aura#574). The CIO RX_TOP values are not
+ * in hand for this board and are left unset. Rear port 3's router waits for aura's dcpext0
+ * display handoff, which enables that port's USB chain; rear port 4's (acio3, hpm3) for its own
+ * port check.
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+
+&atc0_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+&atc1_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+/* The LSTX pins of the two routers: 77 (acio0) and 79 (acio1) */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+};

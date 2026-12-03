@@ -414,8 +414,8 @@ MODULE_PARM_DESC(flush_interval,
 		 "Grace period in msecs between flushes (ignored on post-M4 ANS)");
 
 /*
- * Stop ANS for a deep sleep on a controller whose sleep path was never run (T8142). Off by
- * default: the root disk stays up through a sleep the SoC refuses.
+ * Stop ANS for a deep sleep on a controller whose sleep path was never run. Off by default:
+ * the root disk stays up through a sleep the SoC refuses.
  */
 static bool sleep_untested;
 module_param(sleep_untested, bool, 0444);
@@ -2345,7 +2345,14 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		if (!anv->hw->needs_ioq_registers)
 			apple_nvme_reset_fenced(anv);
 
-		ret = apple_rtkit_reinit(anv->rtk);
+		/*
+		 * ANS was idled for the sleep, not shut down, and comes back with the
+		 * buffers it had: it logs to its syslog buffer without asking again.
+		 */
+		if (fw_sleep)
+			ret = apple_rtkit_reinit_retaining_buffers(anv->rtk);
+		else
+			ret = apple_rtkit_reinit(anv->rtk);
 		if (ret)
 			goto out;
 
@@ -3879,6 +3886,11 @@ static int apple_nvme_suspend(struct device *dev)
 			 * after its power-on it then brings its flash links back itself.
 			 * In IDLE it gates its SART, so the SART's entries and the word
 			 * that gates it are read before that.
+			 *
+			 * An idled ANS keeps its state, and after the wake it goes on
+			 * writing to the buffers it was given without asking for them
+			 * again. They stay allocated and in the SART: only the session's
+			 * handshake state is reset.
 			 */
 			anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 			if (anv->sart)
@@ -3886,7 +3898,7 @@ static int apple_nvme_suspend(struct device *dev)
 			anv->fw_sleep_idled = true;
 			ret = apple_rtkit_idle(anv->rtk);
 			if (!ret)
-				ret = apple_rtkit_reinit(anv->rtk);
+				ret = apple_rtkit_reinit_retaining_buffers(anv->rtk);
 		} else {
 			ret = apple_nvme_rtkit_shutdown(anv);
 		}
@@ -4089,9 +4101,8 @@ static const struct apple_nvme_hw apple_nvme_t8142_hw = {
 	.has_separate_nvmmu = true,
 	.needs_ioq_registers = true,
 	.max_queue_depth = 64,
-	/* T8140's values, as T8132 runs them: never run on T8142. */
+	/* T8140's values, as T8132 runs them; through deep sleeps on J813 and J815. */
 	.sleep_traced = true,
-	.sleep_untested = true,
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
@@ -4152,6 +4163,7 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 };
 
 static const struct of_device_id apple_nvme_of_match[] = {
+	{ .compatible = "apple,t6030-nvme-ans3", .data = &apple_nvme_t8122_hw },
 	{ .compatible = "apple,t6041-nvme-ans2", .data = &apple_nvme_t6040_hw },
 	{ .compatible = "apple,t6050-nvme-ans2", .data = &apple_nvme_t6050_hw },
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },
