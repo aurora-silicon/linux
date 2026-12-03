@@ -612,6 +612,15 @@
 	status = "okay";
 };
 
+/*
+ * The radio's CLKREQ# (ADT /arm-io/apcie/pci-bridge0 function-clkreq, AP GPIO
+ * 160). A deep sleep takes the pin's setup with it, and the host gives it back
+ * before it sets this port up again.
+ */
+&port00 {
+	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+};
+
 &port02 {
 	status = "okay";
 };
