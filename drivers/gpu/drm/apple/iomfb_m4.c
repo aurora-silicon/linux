@@ -6290,6 +6290,14 @@ void iomfb_m4_ext_idle_kick(struct apple_dcp *owner)
 	mutex_unlock(&dcp->lock);
 }
 
+/* An external DCP whose session was quarantined: no display until a reboot. */
+bool iomfb_m4_ext_failed(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	return dcp && dcp->external && READ_ONCE(dcp->error);
+}
+
 bool iomfb_m4_ext_route_ready(struct apple_dcp *owner)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
