@@ -43,7 +43,8 @@ struct cd321x_test_ctrl {
 	/* CMD1 as read: 0, or a command that has not ended or is not known */
 	char cmd1[4];
 	bool no_reset_command;
-	bool reset_rejected;
+	/* What the command ends with instead of a reset */
+	u8 reset_task;
 	bool cmd1_write_fails;
 	bool mode_read_fails;
 	u8 data1;
@@ -128,8 +129,8 @@ static void cd321x_test_command(struct cd321x_test_ctrl *ctrl, const char *cmd)
 			memcpy(ctrl->cmd1, "!CMD", 4);
 			return;
 		}
-		if (ctrl->reset_rejected) {
-			ctrl->task = TPS_TASK_REJECTED;
+		if (ctrl->reset_task) {
+			ctrl->task = ctrl->reset_task;
 			return;
 		}
 		ctrl->resets++;
@@ -753,10 +754,12 @@ static void cd321x_cold_reset_refused_test(struct kunit *test)
 	t->ctrl.cmd1_write_fails = true;
 	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
 	t->ctrl.cmd1_write_fails = false;
-	/* A firmware that rejects the command, and one without it */
-	t->ctrl.reset_rejected = true;
+	/* A firmware that rejects the command, one that gives up on it, and one without it */
+	t->ctrl.reset_task = TPS_TASK_REJECTED;
 	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EPERM);
-	t->ctrl.reset_rejected = false;
+	t->ctrl.reset_task = TPS_TASK_TIMEOUT;
+	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EIO);
+	t->ctrl.reset_task = 0;
 	t->ctrl.task = 0;
 	t->ctrl.no_reset_command = true;
 	KUNIT_EXPECT_EQ(test, cd321x_test_cold_reset(t), -EINVAL);
