@@ -36,6 +36,12 @@
 //! - Opt-in limits (none by default) admit a new user object only while its client,
 //!   and the device, stay within a fraction of RAM. A refused allocation fails with
 //!   `ENOMEM`, which userspace reports as out-of-device-memory.
+//! - What idle reclaim never releases stays within fixed fractions of RAM, per client
+//!   and for the device: pinned user memory, shareable objects, the kernel memory that
+//!   grows with a client's requests and, where user VMs have no idle reclaim, every
+//!   user object ([`Ledger::admit`], [`Ledger::admit_reclaimable`]). Most of it is
+//!   charged to no process, so the OOM killer could not find its owner, and user
+//!   memory is pinned without `RLIMIT_MEMLOCK`.
 //!
 //! Imported dma-bufs are charged to their exporter and are not counted here.
 //! Kernel objects (firmware structures, per-queue buffers and the global heaps)
@@ -81,6 +87,12 @@ pub(crate) struct Ledger {
     /// Held bytes, user and kernel resident together, past which idle backing is evicted
     /// before more is populated (0: none).
     pub(crate) held_limit: AtomicU64,
+    /// Committed user bytes that idle reclaim never releases.
+    pub(crate) user_unreclaimable: AtomicU64,
+    /// Device-wide limit on those plus kernel resident bytes (0: none).
+    pub(crate) unreclaimable_limit: AtomicU64,
+    /// Per-client limit on those (0: none).
+    pub(crate) client_unreclaimable_limit: AtomicU64,
 }
 
 // Keep the Rust half of the C sysfs layout contract checked as well.
@@ -89,11 +101,17 @@ const _: () = {
     assert!(core::mem::offset_of!(Ledger, client_limit) == 40);
     assert!(core::mem::offset_of!(Ledger, user_kept) == 48);
     assert!(core::mem::offset_of!(Ledger, held_limit) == 56);
-    assert!(core::mem::size_of::<Ledger>() == 64);
+    assert!(core::mem::offset_of!(Ledger, client_unreclaimable_limit) == 80);
+    assert!(core::mem::size_of::<Ledger>() == 88);
 };
 
 /// The ledger of the (single) AGX GPU.
 pub(crate) static LEDGER: Ledger = Ledger::new();
+
+/// The shares of RAM, in percent, that memory idle reclaim never releases may take by default:
+/// in all, and per client.
+const UNRECLAIMABLE_PCT: u32 = 67;
+const CLIENT_UNRECLAIMABLE_PCT: u32 = 50;
 
 /// The limits that follow from the amount of RAM and two percentages.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -121,11 +139,13 @@ pub(crate) fn total_ram_bytes() -> u64 {
     (info.totalram as u64).saturating_mul(u64::from(info.mem_unit))
 }
 
-/// Sets both limits from the percentage written through sysfs.
+/// Sets every limit, on all objects and on what idle reclaim never releases, from the percentage
+/// written through sysfs.
 #[no_mangle]
 pub extern "C" fn asahi_set_mem_limit_pct(pct: u32) {
     let limits = limits_for(total_ram_bytes(), pct, pct);
     LEDGER.set_limits(limits);
+    LEDGER.set_unreclaimable_limits(limits);
     pr_info!(
         "GPU memory limits set: device {} MiB, per client {} MiB (0 = none)\n",
         limits.device >> 20,
@@ -165,6 +185,25 @@ fn try_add_within(counter: &AtomicU64, bytes: u64, limit: u64, extra: u64) -> bo
     }
 }
 
+/// Adds `bytes` to a client's and the device's counter if both stay within `limits`, the
+/// device's together with `extra`; otherwise adds nothing. Returns whether the bytes were added.
+fn try_add_both(
+    client: &AtomicU64,
+    device: &AtomicU64,
+    bytes: u64,
+    limits: Limits,
+    extra: u64,
+) -> bool {
+    if !try_add_within(client, bytes, limits.client, 0) {
+        return false;
+    }
+    if !try_add_within(device, bytes, limits.device, extra) {
+        sub(client, bytes);
+        return false;
+    }
+    true
+}
+
 fn sub(counter: &AtomicU64, bytes: u64) {
     let prev = counter.fetch_sub(bytes, Ordering::AcqRel);
     if prev < bytes {
@@ -184,22 +223,31 @@ impl Ledger {
             client_limit: AtomicU64::new(0),
             user_kept: AtomicU64::new(0),
             held_limit: AtomicU64::new(0),
+            user_unreclaimable: AtomicU64::new(0),
+            unreclaimable_limit: AtomicU64::new(0),
+            client_unreclaimable_limit: AtomicU64::new(0),
         }
     }
 
     /// Sets the limits and the ceiling on held memory from the module parameters and the amount
     /// of RAM.
     pub(crate) fn configure(&self) {
+        let ram = total_ram_bytes();
+        let client_pct = module_parameters::client_mem_limit_pct.value();
         let (limits, held) = configured(
-            total_ram_bytes(),
+            ram,
             module_parameters::mem_limit_pct.value(),
-            module_parameters::client_mem_limit_pct.value(),
+            client_pct,
         );
+        let unreclaimable = unreclaimable_limits_for(ram, client_pct);
         self.set_limits(limits);
+        self.set_unreclaimable_limits(unreclaimable);
         self.held_limit.store(held, Ordering::Relaxed);
         pr_info!(
-            "GPU memory: per-client limit {} MiB (0 = none), idle reclaim above {} MiB held (0 = disabled)\n",
+            "GPU memory: per-client limit {} MiB (0 = none), unreclaimable limits device {} MiB, per client {} MiB, idle reclaim above {} MiB held (0 = disabled)\n",
             limits.client >> 20,
+            unreclaimable.device >> 20,
+            unreclaimable.client >> 20,
             held >> 20
         );
     }
@@ -227,8 +275,24 @@ impl Ledger {
         populate()
     }
 
-    /// Admission capacities exported in the optional GET_PARAMS tail.
-    pub(crate) fn limits(&self) -> Limits {
+    /// Admission capacities exported in the optional GET_PARAMS tail: the limits on an object
+    /// created for a VM that has idle reclaim (`reclaimable`), and otherwise on every object.
+    pub(crate) fn exported_limits(&self, reclaimable: bool) -> Limits {
+        let limits = self.limits();
+        if reclaimable {
+            return limits;
+        }
+        let unreclaimable = self.unreclaimable_limits();
+        // 0 is no limit: the smaller of those there are.
+        let tighter = |a: u64, b: u64| if a == 0 || b == 0 { a.max(b) } else { a.min(b) };
+        Limits {
+            device: tighter(limits.device, unreclaimable.device),
+            client: tighter(limits.client, unreclaimable.client),
+        }
+    }
+
+    /// The limits on everything admitted.
+    fn limits(&self) -> Limits {
         Limits {
             device: self.limit.load(Ordering::Relaxed),
             client: self.client_limit.load(Ordering::Relaxed),
@@ -240,40 +304,85 @@ impl Ledger {
         self.client_limit.store(limits.client, Ordering::Relaxed);
     }
 
-    /// Admits a new user object of `bytes` for `client`.
+    /// The limits on what idle reclaim never releases.
+    fn unreclaimable_limits(&self) -> Limits {
+        Limits {
+            device: self.unreclaimable_limit.load(Ordering::Relaxed),
+            client: self.client_unreclaimable_limit.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn set_unreclaimable_limits(&self, limits: Limits) {
+        self.unreclaimable_limit.store(limits.device, Ordering::Relaxed);
+        self.client_unreclaimable_limit
+            .store(limits.client, Ordering::Relaxed);
+    }
+
+    /// Admits `bytes` for `client` that idle reclaim never releases.
     ///
-    /// Reserves the bytes against both limits; the returned [`Commit`] gives
+    /// Reserves the bytes against the limits; the returned [`Commit`] gives
     /// them back when it is dropped.
     pub(crate) fn admit(&'static self, client: &Arc<Client>, bytes: u64) -> Result<Commit> {
-        self.reserve(client, bytes)?;
+        self.commit(client, bytes, false)
+    }
+
+    /// Admits a new user object of `bytes` for `client`, as [`Self::admit`], whose backing idle
+    /// reclaim of its VM releases: only the opt-in limits apply to it.
+    pub(crate) fn admit_reclaimable(
+        &'static self,
+        client: &Arc<Client>,
+        bytes: u64,
+    ) -> Result<Commit> {
+        self.commit(client, bytes, true)
+    }
+
+    fn commit(
+        &'static self,
+        client: &Arc<Client>,
+        bytes: u64,
+        reclaimable: bool,
+    ) -> Result<Commit> {
+        self.reserve(client, bytes, reclaimable)?;
         Ok(Commit {
             ledger: self,
             client: client.clone(),
             bytes,
+            reclaimable,
         })
     }
 
-    /// Adds `bytes` to `client`'s and the device's committed totals if both stay within their
-    /// limits; otherwise counts a refusal and fails with `ENOMEM`, adding nothing.
-    fn reserve(&self, client: &Client, bytes: u64) -> Result {
-        let client_limit = self.client_limit.load(Ordering::Relaxed);
-        if !try_add_within(&client.committed, bytes, client_limit, 0) {
-            self.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(ENOMEM);
-        }
-        // Kernel objects share the device limit but are never refused.
+    /// Adds `bytes` to `client`'s and the device's committed totals, and to their unreclaimable
+    /// ones unless `reclaimable`, if all stay within their limits; otherwise counts a refusal and
+    /// fails with `ENOMEM`, adding nothing.
+    fn reserve(&self, client: &Client, bytes: u64, reclaimable: bool) -> Result {
+        // Kernel objects share the device limits but are never refused.
         let kernel = self.kernel_resident.load(Ordering::Relaxed);
-        if !try_add_within(
-            &self.user_committed,
-            bytes,
-            self.limit.load(Ordering::Relaxed),
-            kernel,
-        ) {
-            sub(&client.committed, bytes);
-            self.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(ENOMEM);
+        if try_add_both(&client.committed, &self.user_committed, bytes, self.limits(), kernel) {
+            if reclaimable
+                || try_add_both(
+                    &client.unreclaimable,
+                    &self.user_unreclaimable,
+                    bytes,
+                    self.unreclaimable_limits(),
+                    kernel,
+                )
+            {
+                return Ok(());
+            }
+            self.release(client, bytes, true);
         }
-        Ok(())
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        Err(ENOMEM)
+    }
+
+    /// Takes back what [`Self::reserve`] added.
+    fn release(&self, client: &Client, bytes: u64, reclaimable: bool) {
+        sub(&client.committed, bytes);
+        sub(&self.user_committed, bytes);
+        if !reclaimable {
+            sub(&client.unreclaimable, bytes);
+            sub(&self.user_unreclaimable, bytes);
+        }
     }
 }
 
@@ -299,15 +408,21 @@ impl Usage {
     /// user object of that size would be admitted; otherwise fails with `ENOMEM` and charges
     /// nothing.
     pub(crate) fn try_add(&mut self, bytes: u64) -> Result {
-        self.ledger.reserve(&self.client, bytes)?;
+        self.ledger.reserve(&self.client, bytes, false)?;
         self.hold(bytes);
         Ok(())
     }
 
     /// Charges `bytes` more whatever the limits, for memory that already exists.
     pub(crate) fn add(&mut self, bytes: u64) {
-        self.client.committed.fetch_add(bytes, Ordering::AcqRel);
-        self.ledger.user_committed.fetch_add(bytes, Ordering::AcqRel);
+        for counter in [
+            &self.client.committed,
+            &self.ledger.user_committed,
+            &self.client.unreclaimable,
+            &self.ledger.user_unreclaimable,
+        ] {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
         self.hold(bytes);
     }
 
@@ -339,8 +454,7 @@ impl Drop for Usage {
     fn drop(&mut self) {
         sub(&self.client.resident, self.bytes);
         sub(&self.ledger.user_resident, self.bytes);
-        sub(&self.client.committed, self.bytes);
-        sub(&self.ledger.user_committed, self.bytes);
+        self.ledger.release(&self.client, self.bytes, false);
     }
 }
 
@@ -348,6 +462,8 @@ impl Drop for Usage {
 pub(crate) struct Client {
     /// Size of the live user objects this client created.
     committed: AtomicU64,
+    /// The part of `committed` that idle reclaim never releases.
+    unreclaimable: AtomicU64,
     /// Size of those whose backing the GPU currently holds.
     resident: AtomicU64,
     /// Bytes of the device's firmware timestamp window this client's bound buffers hold.
@@ -359,6 +475,7 @@ impl Client {
         Ok(Arc::new(
             Self {
                 committed: AtomicU64::new(0),
+                unreclaimable: AtomicU64::new(0),
                 resident: AtomicU64::new(0),
                 timestamp_window: AtomicU64::new(0),
             },
@@ -420,10 +537,20 @@ pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
 /// The limits and the held-memory threshold the module parameters set for `total_ram` bytes of
 /// RAM. `asahi.mem_limit_pct` (`mem_pct`) sets only where idle reclaim and eviction start: it
 /// never refuses an allocation. `asahi.client_mem_limit_pct` (`client_pct`) is the opt-in
-/// per-client limit, which does. A device limit that refuses comes only from the
+/// per-client limit, which does. A device limit on every object comes only from the
 /// `gpu_mem_limit_pct` sysfs file.
 fn configured(total_ram: u64, mem_pct: u32, client_pct: u32) -> (Limits, u64) {
     (limits_for(total_ram, 0, client_pct), held_ceiling(total_ram, mem_pct))
+}
+
+/// The limits on what idle reclaim never releases, for `total_ram` bytes of RAM:
+/// `asahi.client_mem_limit_pct` (`client_pct`), if set, replaces the default per client.
+fn unreclaimable_limits_for(total_ram: u64, client_pct: u32) -> Limits {
+    let client_pct = match client_pct {
+        0 => CLIENT_UNRECLAIMABLE_PCT,
+        pct => pct,
+    };
+    limits_for(total_ram, UNRECLAIMABLE_PCT, client_pct)
 }
 
 /// Bytes of a user object reserved against the limits.
@@ -431,12 +558,14 @@ pub(crate) struct Commit {
     ledger: &'static Ledger,
     client: Arc<Client>,
     bytes: u64,
+    /// Whether idle reclaim releases the object's backing.
+    reclaimable: bool,
 }
 
 impl Drop for Commit {
     fn drop(&mut self) {
-        sub(&self.client.committed, self.bytes);
-        sub(&self.ledger.user_committed, self.bytes);
+        self.ledger
+            .release(&self.client, self.bytes, self.reclaimable);
     }
 }
 
@@ -553,7 +682,7 @@ impl Charge {
     }
 
     /// Moves a user object's charge to `to`, the client now using it: its committed bytes,
-    /// within `to`'s limit, and its held bytes. The device totals and the process attribution
+    /// within `to`'s limits, and its held bytes. The device totals and the process attribution
     /// stay as they are. A refusal fails with `ENOMEM` and leaves the charge where it was.
     /// Other kinds are attributed to no client and are left alone.
     pub(crate) fn transfer(&mut self, to: &Arc<Client>) -> Result {
@@ -566,7 +695,17 @@ impl Charge {
             return Ok(());
         }
         let ledger = commit.ledger;
-        if !try_add_within(&to.committed, bytes, ledger.client_limit.load(Ordering::Relaxed), 0) {
+        let reclaimable = commit.reclaimable;
+        let unreclaimable_limit = ledger.unreclaimable_limits().client;
+        let mut moved = try_add_within(&to.committed, bytes, ledger.limits().client, 0);
+        if moved
+            && !reclaimable
+            && !try_add_within(&to.unreclaimable, bytes, unreclaimable_limit, 0)
+        {
+            sub(&to.committed, bytes);
+            moved = false;
+        }
+        if !moved {
             ledger.refused.fetch_add(1, Ordering::Relaxed);
             return Err(ENOMEM);
         }
@@ -575,6 +714,9 @@ impl Charge {
             sub(&commit.client.resident, held);
         }
         sub(&commit.client.committed, bytes);
+        if !reclaimable {
+            sub(&commit.client.unreclaimable, bytes);
+        }
         commit.client = to.clone();
         Ok(())
     }
@@ -705,6 +847,76 @@ mod tests {
         assert_eq!(c.committed(), 0);
         assert_eq!(ADMIT.user_committed.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+
+    static UNRECLAIMABLE: Ledger = Ledger::new();
+
+    #[test]
+    fn unreclaimable_memory_is_bounded_by_default() -> Result {
+        let default = unreclaimable_limits_for(8 * GIB, 0);
+        assert_eq!(default, Limits { device: 8 * GIB * 67 / 100, client: 4 * GIB });
+        // The per-client parameter moves it, within the device's share.
+        assert_eq!(unreclaimable_limits_for(8 * GIB, 25).client, 2 * GIB);
+        assert_eq!(unreclaimable_limits_for(8 * GIB, 100).client, default.device);
+        // As configured by default: no limit on what idle reclaim releases.
+        let (limits, _) = configured(8 * GIB, 0, 0);
+        UNRECLAIMABLE.set_limits(limits);
+        UNRECLAIMABLE.set_unreclaimable_limits(default);
+        let a = Client::new()?;
+        let idle = UNRECLAIMABLE.admit_reclaimable(&a, 7 * GIB)?;
+        let more = UNRECLAIMABLE.admit_reclaimable(&a, GIB)?;
+        assert_eq!(UNRECLAIMABLE.refused.load(Ordering::Relaxed), 0);
+        // The rest of a client's memory has its own share, which those did not use up.
+        let pinned = UNRECLAIMABLE.admit(&a, 4 * GIB)?;
+        assert_eq!(UNRECLAIMABLE.admit(&a, 4096).err(), Some(ENOMEM));
+        let mut usage = Usage::new(&UNRECLAIMABLE, a.clone());
+        assert_eq!(usage.try_add(4096), Err(ENOMEM));
+        assert_eq!(a.committed(), 12 * GIB);
+        // Other clients stay within the device's share, together with kernel objects.
+        let b = Client::new()?;
+        let kernel = Charge::kernel(&UNRECLAIMABLE, GIB);
+        kernel.set_held(true);
+        assert_eq!(UNRECLAIMABLE.admit(&b, GIB).err(), Some(ENOMEM));
+        assert_eq!(b.committed(), 0);
+        drop(kernel);
+        let shared = UNRECLAIMABLE.admit(&b, GIB)?;
+        // A charge moves to another client within that client's share only.
+        let mut moving = Charge::user(pinned, None);
+        assert_eq!(moving.transfer(&b), Err(ENOMEM));
+        drop(shared);
+        moving.transfer(&b)?;
+        let again = UNRECLAIMABLE.admit(&a, MIB)?;
+        assert_eq!(UNRECLAIMABLE.admit(&b, MIB).err(), Some(ENOMEM));
+        drop((idle, more, moving, again, usage));
+        for counter in [
+            &a.committed,
+            &a.unreclaimable,
+            &b.committed,
+            &b.unreclaimable,
+            &UNRECLAIMABLE.user_committed,
+            &UNRECLAIMABLE.user_unreclaimable,
+        ] {
+            assert_eq!(counter.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exported_limits_follow_idle_reclaim() {
+        static EXPORTED: Ledger = Ledger::new();
+        let none = Limits { device: 0, client: 0 };
+        let default = unreclaimable_limits_for(8 * GIB, 0);
+        EXPORTED.set_unreclaimable_limits(default);
+        assert_eq!(EXPORTED.exported_limits(true), none);
+        assert_eq!(EXPORTED.exported_limits(false), default);
+        // Opt-in limits apply to both; the smaller limit is the one that refuses.
+        EXPORTED.set_limits(Limits { device: 0, client: 2 * GIB });
+        assert_eq!(EXPORTED.exported_limits(true).client, 2 * GIB);
+        assert_eq!(EXPORTED.exported_limits(false).client, 2 * GIB);
+        EXPORTED.set_limits(Limits { device: 7 * GIB, client: 7 * GIB });
+        assert_eq!(EXPORTED.exported_limits(false), default);
+        EXPORTED.set_unreclaimable_limits(none);
+        assert_eq!(EXPORTED.exported_limits(false).device, 7 * GIB);
     }
 
     #[test]

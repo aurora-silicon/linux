@@ -47,6 +47,9 @@ struct asahi_gpu_memory {
 	u64 client_limit;
 	u64 user_kept;
 	u64 held_limit;
+	u64 user_unreclaimable;
+	u64 unreclaimable_limit;
+	u64 client_unreclaimable_limit;
 };
 
 struct asahi_stats_attribute {
@@ -246,6 +249,12 @@ static ssize_t gpu_memory_show(struct device *dev,
 		       (unsigned long long)READ_ONCE(mem->user_kept));
 	n += scnprintf(buf + n, PAGE_SIZE - n, "held_limit %llu\n",
 		       (unsigned long long)READ_ONCE(mem->held_limit));
+	n += scnprintf(buf + n, PAGE_SIZE - n, "user_unreclaimable %llu\n",
+		       (unsigned long long)READ_ONCE(mem->user_unreclaimable));
+	n += scnprintf(buf + n, PAGE_SIZE - n, "unreclaimable_limit %llu\n",
+		       (unsigned long long)READ_ONCE(mem->unreclaimable_limit));
+	n += scnprintf(buf + n, PAGE_SIZE - n, "client_unreclaimable_limit %llu\n",
+		       (unsigned long long)READ_ONCE(mem->client_unreclaimable_limit));
 
 	return n;
 }
@@ -258,7 +267,8 @@ static ssize_t gpu_mem_limit_pct_show(struct device *dev,
 	struct asahi_stats_attribute *stats =
 		container_of(attr, struct asahi_stats_attribute, limit_attr);
 	u64 total = (u64)totalram_pages() << PAGE_SHIFT;
-	u64 client = READ_ONCE(stats->memory->client_limit);
+	u64 client = READ_ONCE(stats->memory->client_limit) ?:
+		     READ_ONCE(stats->memory->client_unreclaimable_limit);
 
 	return sysfs_emit(buf, "%llu\n",
 			  client ? (unsigned long long)div64_u64(client * 100 + total / 2, total) : 0);
@@ -302,7 +312,8 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, client_limit) != 40);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, user_kept) != 48);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, held_limit) != 56);
-	BUILD_BUG_ON(sizeof(struct asahi_gpu_memory) != 64);
+	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, client_unreclaimable_limit) != 80);
+	BUILD_BUG_ON(sizeof(struct asahi_gpu_memory) != 88);
 
 	BUILD_BUG_ON(offsetof(struct asahi_stats_snapshot, pstate) != 16);
 	BUILD_BUG_ON(offsetof(struct asahi_stats_snapshot, busy_ns) != 40);

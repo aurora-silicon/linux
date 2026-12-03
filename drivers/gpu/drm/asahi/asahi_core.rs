@@ -251,7 +251,7 @@ module! {
         },
         client_mem_limit_pct: u32 {
             default: 0,
-            description: "Per-client GPU memory limit in percent of RAM (0: none)",
+            description: "Per-client GPU memory limit in % of RAM (0: 50, unreclaimable only)",
         },
         oom_attribution: u8 {
             default: 1,
