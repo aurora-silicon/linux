@@ -82,16 +82,20 @@ static LIST_HEAD(apple_pcie_sd_ports);
 static DEFINE_MUTEX(apple_pcie_sd_lock);
 /* Under apple_pcie_sd_lock: from the sleep notifier's PREPARE to its POST. */
 static bool apple_pcie_sd_sleeping;
+/* Under apple_pcie_sd_lock: ports currently being restored/stopped in apple_pcie_sd_stop(). */
+static unsigned int apple_pcie_sd_stopping;
 /*
  * Serialises the sleep notifier's registration. The notifier takes apple_pcie_sd_lock with the
  * notifier chain held, so the chain is never entered with apple_pcie_sd_lock held.
  */
 static DEFINE_MUTEX(apple_pcie_sd_nb_lock);
+static bool apple_pcie_sd_pm_nb_registered;
 
 /*
- * DART runtime PM holds retained across a failed restore during remove(): kept owned here until
- * a later reprobe brings the port back up or a later power-down reclaims the same hold instead
- * of stacking another reference.
+ * DART runtime PM holds retained across a failed restore during remove(): kept owned here
+ * (with a module reference so final driver teardown cannot discard the list or its sleep
+ * notifier) until a later reprobe brings the port back up or a later power-down reclaims the
+ * same hold instead of stacking another reference.
  */
 struct apple_pcie_sd_dart_hold {
 	struct list_head	entry;
@@ -3317,6 +3321,8 @@ static int apple_pcie_port_reset_endpoint(struct apple_pcie *pcie,
  */
 #define APPLE_PCIE_SD_DEBOUNCE_MS	200
 
+static void apple_pcie_sd_pm_nb_sync_locked(void);
+
 static void apple_pcie_sd_put_dart_hold(struct apple_pcie_sd_dart_hold *hold)
 {
 	if (!hold)
@@ -3325,6 +3331,17 @@ static void apple_pcie_sd_put_dart_hold(struct apple_pcie_sd_dart_hold *hold)
 	put_device(hold->dart);
 	of_node_put(hold->port_np);
 	kfree(hold);
+	module_put(THIS_MODULE);
+}
+
+static bool apple_pcie_sd_has_any_retained_dart(void)
+{
+	bool empty;
+
+	mutex_lock(&apple_pcie_sd_dart_lock);
+	empty = list_empty(&apple_pcie_sd_retained_darts);
+	mutex_unlock(&apple_pcie_sd_dart_lock);
+	return !empty;
 }
 
 static bool apple_pcie_sd_has_retained_dart(struct device_node *port_np)
@@ -3370,6 +3387,7 @@ static void apple_pcie_sd_retain_dart(struct apple_pcie_port *port)
 		return;
 	port->sd_dart = NULL;
 
+	mutex_lock(&apple_pcie_sd_nb_lock);
 	mutex_lock(&apple_pcie_sd_dart_lock);
 	list_for_each_entry(cur, &apple_pcie_sd_retained_darts, entry) {
 		if (cur->port_np == hold->port_np && cur->dart == hold->dart) {
@@ -3380,6 +3398,8 @@ static void apple_pcie_sd_retain_dart(struct apple_pcie_port *port)
 	if (!duplicate)
 		list_add_tail(&hold->entry, &apple_pcie_sd_retained_darts);
 	mutex_unlock(&apple_pcie_sd_dart_lock);
+	apple_pcie_sd_pm_nb_sync_locked();
+	mutex_unlock(&apple_pcie_sd_nb_lock);
 
 	if (duplicate)
 		apple_pcie_sd_put_dart_hold(hold);
@@ -3390,12 +3410,15 @@ static void apple_pcie_sd_release_retained_dart(struct device_node *port_np)
 	struct apple_pcie_sd_dart_hold *hold, *tmp;
 	LIST_HEAD(release);
 
+	mutex_lock(&apple_pcie_sd_nb_lock);
 	mutex_lock(&apple_pcie_sd_dart_lock);
 	list_for_each_entry_safe(hold, tmp, &apple_pcie_sd_retained_darts, entry) {
 		if (hold->port_np == port_np)
 			list_move_tail(&hold->entry, &release);
 	}
 	mutex_unlock(&apple_pcie_sd_dart_lock);
+	apple_pcie_sd_pm_nb_sync_locked();
+	mutex_unlock(&apple_pcie_sd_nb_lock);
 
 	list_for_each_entry_safe(hold, tmp, &release, entry) {
 		list_del_init(&hold->entry);
@@ -3446,8 +3469,18 @@ static int apple_pcie_sd_hold_dart(struct apple_pcie *pcie, struct apple_pcie_po
 		put_device(&pdev->dev);
 		return -ENOMEM;
 	}
+	/*
+	 * Pin the module while this DART hold is alive so final driver teardown cannot run
+	 * while the port is in reset or drop a retained hold and its sleep notifier.
+	 */
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(hold);
+		put_device(&pdev->dev);
+		return -ENODEV;
+	}
 	ret = pm_runtime_resume_and_get(&pdev->dev);
 	if (ret < 0) {
+		module_put(THIS_MODULE);
 		kfree(hold);
 		put_device(&pdev->dev);
 		return ret;
@@ -3665,6 +3698,10 @@ static int apple_pcie_sd_pm_notify(struct notifier_block *nb, unsigned long acti
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
 		mutex_lock(&apple_pcie_sd_lock);
+		if (apple_pcie_sd_stopping || apple_pcie_sd_has_any_retained_dart()) {
+			mutex_unlock(&apple_pcie_sd_lock);
+			return notifier_from_errno(-EBUSY);
+		}
 		apple_pcie_sd_sleeping = true;
 		list_for_each_entry(port, &apple_pcie_sd_ports, sd_entry) {
 			if (port->sd_started && !port->sd_asleep) {
@@ -3718,39 +3755,72 @@ static struct notifier_block apple_pcie_sd_pm_nb = {
 	.notifier_call = apple_pcie_sd_pm_notify,
 };
 
+/* Under apple_pcie_sd_nb_lock: keep the sleep notifier armed while any port or DART needs it. */
+static void apple_pcie_sd_pm_nb_sync_locked(void)
+{
+	bool need;
+
+	mutex_lock(&apple_pcie_sd_lock);
+	mutex_lock(&apple_pcie_sd_dart_lock);
+	need = !list_empty(&apple_pcie_sd_ports) || apple_pcie_sd_stopping ||
+	       !list_empty(&apple_pcie_sd_retained_darts);
+	mutex_unlock(&apple_pcie_sd_dart_lock);
+	mutex_unlock(&apple_pcie_sd_lock);
+
+	if (need && !apple_pcie_sd_pm_nb_registered) {
+		if (!register_pm_notifier(&apple_pcie_sd_pm_nb))
+			apple_pcie_sd_pm_nb_registered = true;
+	} else if (!need && apple_pcie_sd_pm_nb_registered) {
+		unregister_pm_notifier(&apple_pcie_sd_pm_nb);
+		apple_pcie_sd_pm_nb_registered = false;
+		mutex_lock(&apple_pcie_sd_lock);
+		if (list_empty(&apple_pcie_sd_ports))
+			apple_pcie_sd_sleeping = false;
+		mutex_unlock(&apple_pcie_sd_lock);
+	}
+}
+
 static void apple_pcie_sd_list(struct apple_pcie_port *port)
 {
-	bool first;
-
 	mutex_lock(&apple_pcie_sd_nb_lock);
 	mutex_lock(&apple_pcie_sd_lock);
-	first = list_empty(&apple_pcie_sd_ports);
 	list_add_tail(&port->sd_entry, &apple_pcie_sd_ports);
 	mutex_unlock(&apple_pcie_sd_lock);
-	if (first)
-		register_pm_notifier(&apple_pcie_sd_pm_nb);
+	apple_pcie_sd_pm_nb_sync_locked();
 	mutex_unlock(&apple_pcie_sd_nb_lock);
 }
 
 /* Off the sleep notifier's list; a second call does nothing. */
 static void apple_pcie_sd_unlist(struct apple_pcie_port *port)
 {
-	bool last = false;
-
 	mutex_lock(&apple_pcie_sd_nb_lock);
 	mutex_lock(&apple_pcie_sd_lock);
-	if (!list_empty(&port->sd_entry)) {
+	if (!list_empty(&port->sd_entry))
 		list_del_init(&port->sd_entry);
-		last = list_empty(&apple_pcie_sd_ports);
-	}
 	mutex_unlock(&apple_pcie_sd_lock);
-	if (last) {
-		unregister_pm_notifier(&apple_pcie_sd_pm_nb);
-		mutex_lock(&apple_pcie_sd_lock);
-		if (list_empty(&apple_pcie_sd_ports))
-			apple_pcie_sd_sleeping = false;
-		mutex_unlock(&apple_pcie_sd_lock);
-	}
+	apple_pcie_sd_pm_nb_sync_locked();
+	mutex_unlock(&apple_pcie_sd_nb_lock);
+}
+
+static void apple_pcie_sd_stop_begin(struct apple_pcie_port *port)
+{
+	mutex_lock(&apple_pcie_sd_nb_lock);
+	mutex_lock(&apple_pcie_sd_lock);
+	if (!list_empty(&port->sd_entry))
+		list_del_init(&port->sd_entry);
+	apple_pcie_sd_stopping++;
+	mutex_unlock(&apple_pcie_sd_lock);
+	apple_pcie_sd_pm_nb_sync_locked();
+	mutex_unlock(&apple_pcie_sd_nb_lock);
+}
+
+static void apple_pcie_sd_stop_end(void)
+{
+	mutex_lock(&apple_pcie_sd_nb_lock);
+	mutex_lock(&apple_pcie_sd_lock);
+	apple_pcie_sd_stopping--;
+	mutex_unlock(&apple_pcie_sd_lock);
+	apple_pcie_sd_pm_nb_sync_locked();
 	mutex_unlock(&apple_pcie_sd_nb_lock);
 }
 
@@ -3862,8 +3932,11 @@ static void apple_pcie_sd_stop(struct apple_pcie *pcie)
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->card_detect)
 			continue;
-		/* Off the notifier's list first, so only this code owns the interrupt. */
-		apple_pcie_sd_unlist(port);
+		/*
+		 * Off the notifier's list first, so only this code owns the interrupt, while
+		 * keeping the notifier armed until restore finishes or its DART hold is retained.
+		 */
+		apple_pcie_sd_stop_begin(port);
 		if (port->sd_started && !port->sd_asleep)
 			disable_irq(port->sd_irq);
 		port->sd_started = false;
@@ -3872,14 +3945,15 @@ static void apple_pcie_sd_stop(struct apple_pcie *pcie)
 		if (port->sd_off && apple_pcie_sd_power_up(pcie, port)) {
 			/*
 			 * Still in reset: retain ownership of the DART hold so the DART stays
-			 * active while the port is down, and a later reprobe or hold can balance
-			 * or reclaim it.
+			 * active and system sleep stays blocked while the port is down, and a
+			 * later reprobe or hold can balance or reclaim it.
 			 */
 			dev_warn(pcie->dev, "port %pOF: reader stays down, its DART stays active\n",
 				 port->np);
 			apple_pcie_sd_retain_dart(port);
 		}
 		apple_pcie_sd_release_rp(port);
+		apple_pcie_sd_stop_end();
 	}
 }
 

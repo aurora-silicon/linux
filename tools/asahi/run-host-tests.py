@@ -232,7 +232,9 @@ ASAHI_TESTS = {
     'pcie-sd-off-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('cd-inverted', 'empty-kept-up', 'read-error',
                                    'pm-ignore-restore-err', 'rp-rpm-fail-continues',
-                                   'rp-save-fail-continues', 'remove-drops-dart'), out(), PASS),
+                                   'rp-save-fail-continues', 'remove-drops-dart',
+                                   'retained-allows-suspend', 'unlist-drops-nb-on-retained',
+                                   'hold-skips-module-get'), out(), PASS),
     'macsmc-gpio-irq-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-ack', 'stale-mode', 'any-event'), out(), PASS),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
