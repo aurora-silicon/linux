@@ -310,6 +310,18 @@ impl<T> KVec<T> {{
         self.0.push(v);
         Ok(())
     }}
+    pub fn reserve(&mut self, additional: usize, _: GfpKernel) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        self.0.reserve(additional);
+        Ok(())
+    }}
+    pub fn insert_within_capacity(&mut self, i: usize, v: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        if i <= self.0.len() && self.0.len() < self.0.capacity() {{
+            self.0.insert(i, v);
+            Ok(())
+        }} else {{
+            Err(kernel::alloc::AllocError)
+        }}
+    }}
     pub fn pop(&mut self) -> Option<T> {{ self.0.pop() }}
     pub fn remove(&mut self, i: usize) -> Result<T> {{
         if i < self.0.len() {{ Ok(self.0.remove(i)) }} else {{ Err(EINVAL) }}
@@ -317,6 +329,7 @@ impl<T> KVec<T> {{
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
+    pub fn first_mut(&mut self) -> Option<&mut T> {{ self.0.first_mut() }}
     pub fn iter(&self) -> core::slice::Iter<'_, T> {{ self.0.iter() }}
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {{ self.0.iter_mut() }}
 }}
@@ -326,6 +339,10 @@ impl<T> core::ops::Index<usize> for KVec<T> {{
 }}
 impl<T> core::ops::IndexMut<usize> for KVec<T> {{
     fn index_mut(&mut self, i: usize) -> &mut T {{ &mut self.0[i] }}
+}}
+impl<T> core::ops::Index<core::ops::RangeFrom<usize>> for KVec<T> {{
+    type Output = [T];
+    fn index(&self, r: core::ops::RangeFrom<usize>) -> &[T] {{ &self.0[r] }}
 }}
 
 mod mmu {{
@@ -728,6 +745,7 @@ struct Packet {{
     guard_quarantined: AtomicBool,
     finish_state: AtomicU8,
     result: StdMutex<Option<Result>>,
+    urgency: u8,
 }}
 impl Packet {{
     fn compute(vm: mmu::Vm, count: usize) -> Arc<Self> {{
@@ -743,6 +761,7 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             finish_state: AtomicU8::new(0),
             result: StdMutex::new(None),
+            urgency: 1,
         }})
     }}
     fn compute_no_preempt(vm: mmu::Vm) -> Arc<Self> {{
@@ -758,6 +777,7 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             finish_state: AtomicU8::new(0),
             result: StdMutex::new(None),
+            urgency: 1,
         }})
     }}
     fn render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
@@ -773,6 +793,7 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             finish_state: AtomicU8::new(0),
             result: StdMutex::new(None),
+            urgency: 1,
         }})
     }}
     fn compute_then_render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
@@ -791,6 +812,7 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             finish_state: AtomicU8::new(0),
             result: StdMutex::new(None),
+            urgency: 1,
         }})
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
@@ -886,6 +908,11 @@ impl FaultStatus {{
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
+fn set_gpu_auto_pm(_dev: &(), _enable: bool) -> Result {{ Ok(()) }}
+trait DevAsRef {{
+    fn as_ref(&self) -> &() {{ &() }}
+}}
+impl DevAsRef for () {{}}
 fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> Result {{
     let _ = done()?;
     Ok(())
@@ -958,6 +985,16 @@ mod g14_v27_2_abi {{
         pub fn report_answered(&mut self) -> bool {{ false }}
         pub fn last(&self) -> Option<u64> {{ None }}
     }}
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct AutoPmState;
+    impl AutoPmState {{
+        pub fn clear_for_transition<F: FnOnce() -> super::Result>(
+            &mut self,
+            _f: F,
+        ) -> super::Result {{
+            Ok(())
+        }}
+    }}
 }}
 
 struct Inflight {{
@@ -999,6 +1036,8 @@ struct State {{
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
     gpu_busy_held: bool,
+    auto_pm: g14_v27_2_abi::AutoPmState,
+    idle_off_allowed: bool,
     published: u64,
     late: u64,
     busy: u64,
@@ -1072,6 +1111,8 @@ impl Runtime {{
                 waiting_bind: None,
                 waiting_ring: None,
                 gpu_busy_held: false,
+                auto_pm: g14_v27_2_abi::AutoPmState,
+                idle_off_allowed: false,
                 published: 0,
                 late: 0,
                 busy: 0,
