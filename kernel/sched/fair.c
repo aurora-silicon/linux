@@ -87,6 +87,13 @@ static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
 
 __read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
 
+/*
+ * misfit_rotate_mult: multiple of sysctl_sched_base_slice a misfit task must
+ * run on a smaller CPU before MISFIT_ROTATE swaps it onto a bigger CPU.
+ * Clamped to [1, 256] when read; write 4 in debugfs for the prior cadence.
+ */
+__read_mostly unsigned int sysctl_sched_misfit_rotate_mult	= 16;
+
 static int __init setup_sched_thermal_decay_shift(char *str)
 {
 	pr_warn("Ignoring the deprecated sched_thermal_decay_shift= option\n");
@@ -15314,7 +15321,8 @@ static void misfit_rotate_trigger(struct rq *rq)
 
 	/* Preemption must not restart a CPU-bound task's misfit interval. */
 	if (p->se.sum_exec_runtime - p->misfit_runtime <
-	    4ULL * sysctl_sched_base_slice)
+	    (u64)clamp(READ_ONCE(sysctl_sched_misfit_rotate_mult), 1U, 256U) *
+	    sysctl_sched_base_slice)
 		return;
 
 	if (READ_ONCE(rq->misfit_rotate_p))
