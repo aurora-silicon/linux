@@ -727,31 +727,21 @@ impl super::Gpu {
 }
 
 impl Firmware {
-    /// Stops the firmware for a hibernation image, from a process context: each instance is told
-    /// to idle and its acknowledgments are waited for, its mailbox goes off and its CPU stops,
-    /// then the domain is lowered as for a sleep. Told to idle, the firmware can't carry on, so
-    /// the stop goes on whatever an instance answers.
-    fn hib_stop(&mut self) {
-        let shared = self.primary.state.shared.clone();
+    /// On the restored kernel, before the cold boot: the boot that loaded the image left the
+    /// firmware halted, while the image holds the books of the firmware that ran when it was
+    /// taken. Each mailbox goes off and each CPU is marked stopped, without a register write
+    /// to the CPU.
+    fn hib_forget_running(&mut self) {
         for role in [Role::Secondary, Role::Primary] {
             let Ok(coprocessor) = self.coprocessor(role) else {
                 continue;
             };
-            // An instance asleep with its memory kept answers EALREADY: as good as idle here.
-            match coprocessor.rtkit.with(|rtkit| rtkit.idle()) {
-                Ok(()) | Err(EALREADY) => {}
-                Err(error) => {
-                    dev_warn!(shared.dev.as_ref(), "GPU firmware {:?} idle: {:?}\n", role, error)
-                }
-            }
-            // SAFETY: The instance was told to idle; a restart or a cold boot follows.
+            // SAFETY: Nothing runs on this instance; a cold boot follows.
             coprocessor
                 .rtkit
                 .with(|rtkit| unsafe { bindings::apple_rtkit_mailbox_off(rtkit.as_raw()) });
-            coprocessor.stop();
+            coprocessor.stopped_at_commit();
         }
-        // The domain stays up with its request: the PMP still runs until the image is written,
-        // and reads the GPU's registers while it does.
     }
 
     /// Boots the firmware cold on this session's objects, on a restored image. The boot that
@@ -964,9 +954,10 @@ impl Shared {
             .is_some_and(|firmware| firmware.hib.is_some())
     }
 
-    /// Closes publication, waits for quiet and stops the firmware; `tables` is filled at the last
-    /// step before the image. A refusal changes nothing; a device already lost has nothing to
-    /// carry and doesn't refuse.
+    /// Closes publication and waits for quiet; `tables` is filled at the last step before the
+    /// image. The firmware stays running, idle: once a kernel started it, it doesn't start again
+    /// before a reboot, and every hibernation goes on in this kernel after the image is taken.
+    /// A refusal changes nothing; a device already lost has nothing to carry and doesn't refuse.
     fn hib_freeze(self: &Arc<Self>, tables: mmu::ReservedCopy) -> Result {
         if self.sleeping() {
             return Err(EBUSY);
@@ -987,7 +978,6 @@ impl Shared {
                 if !firmware.sleep_quiet(super::now_ns())? {
                     return Err(EBUSY);
                 }
-                firmware.hib_stop();
                 firmware.hib = Some(tables);
                 Ok(())
             });
@@ -1015,14 +1005,14 @@ impl Shared {
         }
     }
 
-    /// The image is written or the hibernation failed: the firmware's memory is as it left it.
+    /// The image is taken, written or not: the firmware never stopped, so publication reopens.
     fn hib_thaw(self: &Arc<Self>) {
         let carried = match (*self.state.lock()).as_deref_mut() {
             Some(firmware) => firmware.hib.take().is_some(),
             None => false,
         };
         if carried && self.sleeping() {
-            let _ = self.sleep_up();
+            self.sleep_cancel(false);
         }
     }
 
@@ -1035,14 +1025,17 @@ impl Shared {
         let started = super::now_ns();
         let result = match (*self.state.lock()).as_deref_mut() {
             Some(firmware) if !self.crashed.load(Ordering::Acquire) => match firmware.hib.take() {
-                Some(tables) => firmware.hib_cold_boot(cfg, &tables).inspect_err(|_| {
-                    // Leave nothing running for a device that is lost. The domain stays as it
-                    // is: the PMP runs, and reads the GPU's registers.
-                    if let Some(secondary) = firmware.secondary.as_mut() {
-                        secondary.stop();
-                    }
-                    firmware.primary.stop();
-                }),
+                Some(tables) => {
+                    firmware.hib_forget_running();
+                    firmware.hib_cold_boot(cfg, &tables).inspect_err(|_| {
+                        // Leave nothing running for a device that is lost. The domain stays as
+                        // it is: the PMP runs, and reads the GPU's registers.
+                        if let Some(secondary) = firmware.secondary.as_mut() {
+                            secondary.stop();
+                        }
+                        firmware.primary.stop();
+                    })
+                }
                 None => Err(ENODATA),
             },
             _ => Err(ENODEV),
