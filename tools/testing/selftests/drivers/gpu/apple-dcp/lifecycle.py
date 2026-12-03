@@ -157,7 +157,6 @@ struct apple_dcp {
  bool sleep_v27_torn;
 };
 #define atomic_set(p, v) (*(p) = (v))
-static void __attribute__((unused)) reinit_completion(int *c) { *c = 0; }
 struct platform_device { struct apple_dcp *data; };
 static struct apple_dcp *platform_get_drvdata(struct platform_device *p) { return p->data; }
 static int raw_error, raw_links;
@@ -195,6 +194,9 @@ static void dcp_firmware_metadata_announced(struct apple_dcp *d) { (void)d; }
 static void dcp_announce_end(struct dcp_announce *a) { a->ends++; }
 static int dcp_external_disconnect(struct apple_dcp *, bool);
 static struct apple_dcp display;
+/* Only a non-retained Type-C stop rearms IOMFB HPD; an H17P display is retained. */
+static void __attribute__((unused)) reinit_completion(int *c)
+{ assert(c != &display.typec_iomfb_hpd_ready); *c = 0; }
 static void drm_connector_oob_hotplug_event(void *node, int status)
 { assert(node); if (!status) dcp_external_disconnect(&display, true); }
 enum drm_connector_status { connector_status_disconnected, connector_status_connected,
