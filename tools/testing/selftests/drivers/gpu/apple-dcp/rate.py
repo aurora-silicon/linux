@@ -911,7 +911,11 @@ struct apple_connector {''')
 /* The rate/HPD fixture is an external H17P sink; it never selects M4. */
 #define iomfb_is_v26_6(dcp) false
 #define iomfb_v26_6_get_mode(dcp,mode) (-ENODEV)
-#define of_property_read_u32(node,name,value) (-EINVAL)
+static int missing_u32_property(void)
+{
+    return -EINVAL;
+}
+#define of_property_read_u32(...) missing_u32_property()
 #define WRITE_ONCE(p,v) ((p)=(v))
 #define platform_device apple_dcp
 #define platform_get_drvdata(p) ((struct apple_dcp *)(p))
@@ -1007,7 +1011,10 @@ static void dcp_firmware_metadata_attributes(struct apple_dcp *d,const struct dc
 static void __attribute__((unused)) dcp_set_dimensions(struct apple_dcp *d) { (void)d; }
 struct dcp_set_dcpav_prop_end_req { char key[64]; };
 static void rate_scoped_unlock(struct rate_guard *g) { if(g->lock) rate_unlock(g); }
-#define scoped_guard(kind,l) for(struct rate_guard _scoped __attribute__((cleanup(rate_scoped_unlock)))=rate_lock(l);_scoped.lock;rate_unlock(&_scoped),_scoped.lock=NULL)
+#define scoped_guard(kind, l) \
+    for (bool once = true; once; once = false) \
+        for (struct rate_guard _scoped __attribute__((cleanup(rate_scoped_unlock))) = rate_lock(l); \
+             once; once = false)
 #define atomic_read(p) (*(p))
 #define atomic_or(v,p) (*(p)|=(v))
 #define SZ_16M (16*1024*1024)

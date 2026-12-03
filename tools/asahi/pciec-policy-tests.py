@@ -413,7 +413,7 @@ struct apple_pcie {
     bool hib_l1ss_closing;
     struct notifier_block hib_l1ss_pci_nb;
     struct pci_host_bridge *bridge;
-    bool power_retained, kernel_init, tunnel_cold_init;
+    bool power_retained, kernel_init, tunnel_cold_init, t8122_native;
     bool bus_stopped, resume_failed, link_kept;
     struct apple_pcie_pd *pds;
     unsigned int num_pds, pd_held;
@@ -428,6 +428,7 @@ static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 static bool suspend_via_firmware;
 static bool link_healthy = true;
 static unsigned int radio_prepare_calls, radio_complete_calls, warn_calls;
+static unsigned long t8122_failed_ports;
 static u32 readl(const void *addr)
 {
     u32 v;
@@ -460,6 +461,10 @@ static bool apple_pcie_tunnel_link_healthy(struct apple_pcie *pcie)
 {
     (void)pcie;
     return link_healthy;
+}
+static unsigned long apple_sleep_t8122_failed_ports(void)
+{
+    return t8122_failed_ports;
 }
 static int apple_radio_prepare(struct device *dev)
 {
@@ -1018,6 +1023,15 @@ int main(void)
     assert(notifier_to_errno(nret) == -EBUSY && pd.vetoed == 1);
     apple_pcie_release_domains(&pcie);
     assert(pcie.pd_held == 0 && dev.genpd_nb == NULL && dev.remove_calls == 1);
+
+    /* A port lost in a T8122 wake refuses the T8122 host's next sleep, and no other host's. */
+    reset_host(&dev, &pcie, &pd, t8132, &cio_dart);
+    t8122_failed_ports = 2;
+    assert(apple_pcie_prepare(&dev) == 0 && radio_prepare_calls == 1);
+    pcie.t8122_native = true;
+    assert(apple_pcie_prepare(&dev) == -EIO && radio_prepare_calls == 1);
+    t8122_failed_ports = 0;
+    assert(apple_pcie_prepare(&dev) == 0 && radio_prepare_calls == 2);
 
     /* Non-retained T8132 cio_dart host (kernel_init) also passes prepare and holds domain. */
     reset_host(&dev, &pcie, &pd, t8132, &cio_dart);

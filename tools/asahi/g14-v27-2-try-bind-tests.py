@@ -391,6 +391,7 @@ impl<T> KVec<T> {{
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
+    pub fn first_mut(&mut self) -> Option<&mut T> {{ self.0.first_mut() }}
     pub fn iter(&self) -> core::slice::Iter<'_, T> {{ self.0.iter() }}
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {{ self.0.iter_mut() }}
 }}

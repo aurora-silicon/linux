@@ -56,7 +56,10 @@ struct lock_guard { int *lock; };
 static struct lock_guard lock_take(int *lock) { assert(!*lock); *lock=1; return (struct lock_guard){lock}; }
 static void lock_release(struct lock_guard *g) { if(g->lock) { assert(*g->lock==1); *g->lock=0; } }
 #define guard(kind) struct lock_guard __attribute__((cleanup(lock_release))) _guard = lock_take
-#define scoped_guard(kind, ptr) for (struct lock_guard __attribute__((cleanup(lock_release))) _scope = lock_take(ptr); _scope.lock; lock_release(&_scope), _scope.lock=NULL)
+#define scoped_guard(kind, ptr) \
+    for (bool once = true; once; once = false) \
+        for (struct lock_guard _scope __attribute__((cleanup(lock_release))) = lock_take(ptr); \
+             once; once = false)
 ''')
     # Basic USB/device APIs are modeled, but get/put/wrapper and all parking/
     # restoration bodies are extracted verbatim from the chosen public source.

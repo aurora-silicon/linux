@@ -988,7 +988,9 @@ def dropped(root):
          '{ (void)d; settles++; if (settle_error) return settle_error;\n'
          ' if (powered) { powered = false; if (after_power_error) return after_power_error; }\n'
          ' if (pending && retire_at >= 0 && now + t >= retire_at) {\n'
-         '  if (now < retire_at) now = retire_at; pending = false; }\n'
+         '  if (now < retire_at) now = retire_at;\n'
+         '  pending = false;\n'
+         ' }\n'
          ' if (pending && now + t >= crash_at) { if (now < crash_at) now = crash_at; crashed = true; }\n'
          ' if (crashed) return -EIO;\n'
          ' if (pending) { now += t; return -ETIMEDOUT; }\n'
@@ -1297,6 +1299,14 @@ typedef uint8_t u8; typedef uint16_t u16;
 #define cpu_to_le64(v) (v)
 #define IORESOURCE_MEM 1
 #define MAX_DISP_REGISTERS 7
+/* Model only the disp-N resource names that this fixture provides. */
+static int format_disp_name(char *out, size_t size, const char *format, int index)
+{
+    assert(!strcmp(format, "disp-%d"));
+    assert(index >= 0 && index < MAX_DISP_REGISTERS);
+    return snprintf(out, size, "disp-%d", (u8)index);
+}
+#define snprintf format_disp_name
 #define DCP_FIRMWARE_H17P 3
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DEFINE_RES_MEM(s,n) { .start=(s), .end=(s)+(n)-1 }
@@ -1549,7 +1559,9 @@ def readiness(root):
         ('#include <stddef.h>\n'
          'static void (*queued_start_fn)(struct work_struct *);\n'
          '#define INIT_WORK_ONSTACK(w, f) ((void)(w), queued_start_fn = (f))\n'
-         '#define queue_work(wq, w) (queued_start_fn(w), true)\n'
+         'static bool queue_start_work(struct work_struct *work)\n'
+         '{ queued_start_fn(work); return true; }\n'
+         '#define queue_work(wq, w) queue_start_work(w)\n'
          '#define flush_work(w) ((void)(w))\n'
          '#define destroy_work_on_stack(w) ((void)(w))\n'
          '#ifndef container_of\n'
