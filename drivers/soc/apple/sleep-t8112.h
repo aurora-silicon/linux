@@ -121,6 +121,13 @@ static const u32 t8112_ps_aon_wake_order[] = {
 #define T8112_PS_ISP_SYS	0x438
 #define T8112_PS_ATC0_PCIE	0x460
 #define T8112_PS_ATC1_PCIE	0x488
+#define T8112_PS_DPTX_EXT_PHY	0x3d8
+#define T8112_PS_ATC0_CIO	0x468
+#define T8112_PS_ATC0_CIO_PCIE	0x470
+#define T8112_PS_ATC0_CIO_USB	0x478
+#define T8112_PS_ATC1_CIO	0x490
+#define T8112_PS_ATC1_CIO_PCIE	0x498
+#define T8112_PS_ATC1_CIO_USB	0x4a0
 
 /* Domains lowered children-before-parents at commit (GFX first while PMP is running). */
 static const u32 t8112_commit_off[] = {
@@ -131,9 +138,16 @@ static const u32 t8112_commit_off[] = {
 	T8112_PS_DISPEXT_CPU0,
 	T8112_PS_DISPEXT_FE,
 	T8112_PS_DISPEXT_SYS,
+	T8112_PS_DPTX_EXT_PHY,
 	T8112_PS_ISP_SYS,
+	T8112_PS_ATC1_CIO_USB,
+	T8112_PS_ATC1_CIO_PCIE,
+	T8112_PS_ATC1_CIO,
 	T8112_PS_ATC1_PCIE,
 	T8112_PS_ATC1_COMMON,
+	T8112_PS_ATC0_CIO_USB,
+	T8112_PS_ATC0_CIO_PCIE,
+	T8112_PS_ATC0_CIO,
 	T8112_PS_ATC0_PCIE,
 	T8112_PS_ATC0_COMMON,
 	T8112_PS_RMX0,
