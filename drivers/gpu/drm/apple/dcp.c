@@ -13043,6 +13043,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	/* Firmware 27.2's sleep: only with the DT's sleep arguments and display power words */
 	.v27_early_stop = true,
 	.s2r_layout = &dcp_s2r_t6030,
+	/* Firmware 27: the boot timing only, as on T6050 and T6031, see dcp_mode_settable(). */
+	.only_120hz_modes = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
@@ -13054,10 +13056,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	.s2r_layout = &dcp_s2r_t8122,
 };
 
-/* The internal panel only, through the 14.x IOMFB, as on T6030. */
+/* The internal panel only, through the 14.x or 27.2 IOMFB, as on T6030. */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 	.iboot_handoff = "apple,t6031-handoff",
 	.num_dptx_ports = 1,
+	.afk_name_fallback = true,
+	.only_120hz_modes = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
@@ -13100,6 +13104,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
+	.afk_name_fallback = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {

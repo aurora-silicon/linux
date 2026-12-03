@@ -960,7 +960,20 @@ impl Runtime {
         let state = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
         if !self.healthy() { return Err(EIO); }
         if !state.accepting { return Err(ENODEV); }
-        state.pending.push((packet, 0), GFP_KERNEL)?;
+        let start = usize::from(
+            state.pending.first().is_some_and(|(_, idx)| *idx != 0)
+                || state.waiting_bind.is_some(),
+        );
+        let at = start
+            + state.pending[start..]
+                .iter()
+                .position(|(p, _)| p.urgency < packet.urgency)
+                .unwrap_or(state.pending.len() - start);
+        state.pending.reserve(1, GFP_KERNEL)?;
+        state
+            .pending
+            .insert_within_capacity(at, (packet, 0))
+            .map_err(|_| ENOMEM)?;
         self.pump(state);
         Ok(())
     }
@@ -2451,6 +2464,7 @@ impl gpu::Gpu for Backend {
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
+    fn supports_high_priority(&self) -> bool { true }
     fn feature_flags(&self) -> u64 {
         uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS as u64
             | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64

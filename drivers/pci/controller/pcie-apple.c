@@ -293,6 +293,8 @@ struct hw_info {
 	bool tunneled;
 	bool tunnel_intr2axi;
 	bool t8132_reset;
+	/* Set up again after a deep sleep, see apple_pcie_t8132_resume_noirq() */
+	bool t8132_sleep;
 	bool msimap_by_vector;
 	/*
 	 * In suspend-to-idle a tunnel host whose power domain is not always-on
@@ -371,6 +373,19 @@ static const struct hw_info t6041_hw = {
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
 	.s2r_noirq		= true,
+};
+
+/* T8132: the T602x layout, with ports set up again in the noirq resume after a deep sleep. */
+static const struct hw_info t8132_hw = {
+	.phy_lane_ctl		= 0,
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi	= PORT_T602X_MSIADDR_HI,
+	.port_refclk		= 0,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
+	.t8132_sleep		= true,
 };
 
 /*
@@ -701,6 +716,9 @@ struct apple_pcie {
 	bool			neo_rc_down;
 	/* Down already when the sleep began: a failed wake left it unprogrammed */
 	bool			neo_rc_was_down;
+	/* T8132 host without the managed radio: it sets its ports up again after a deep sleep */
+	bool			t8132_sleep;
+	bool			t8132_sleep_down;
 	const struct hw_info	*hw;
 	unsigned long		*bitmap;
 	struct list_head	ports;
@@ -764,6 +782,20 @@ struct apple_pcie_port {
 	bool			powered;	/* cold train: pwren raised, port not parked yet */
 	struct device		*cold_dart;	/* a parked port's DART: gated while the port is parked */
 	struct pci_saved_state	*cold_rp_state;	/* a parked port's root port, as it was before the park */
+	/* t8132_sleep: what a deep sleep takes from the port, and what sets it up again */
+	struct gpio_desc	*sleep_perst;
+	struct gpio_desc	*sleep_clkreq;
+	struct device		*sleep_dart;
+	struct apple_tunable	*sleep_tables[4];
+	u32			*saved_msimap;
+	u32			saved_appclk;
+	u32			saved_msicfg;
+	u32			saved_msibase;
+	u32			saved_msiaddr;
+	u32			saved_msiaddr_hi;
+	u32			saved_link_mode;
+	u32			saved_link_width;
+	u32			saved_lnkcap;
 };
 
 static bool apple_radio_writer_closed(struct apple_pcie *pcie);
@@ -4264,6 +4296,23 @@ static int apple_pcie_init(struct pci_config_window *cfg)
  * Only a successful owned bootstrap and typed ECAM checks open functions0/1.
  * Generic config callbacks retain their normal native widths and locking.
  */
+/* A port that didn't come back from a deep sleep: neither it nor what's behind it answers. */
+static bool apple_pcie_t8132_port_lost(struct apple_pcie *pcie, struct pci_bus *bus,
+				       unsigned int devfn)
+{
+	struct apple_pcie_port *port;
+
+	for (; !pci_is_root_bus(bus); bus = bus->parent) {
+		if (!bus->self)
+			return false;
+		devfn = bus->self->devfn;
+	}
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (port->idx == PCI_SLOT(devfn))
+			return READ_ONCE(port->link_failed);
+	return false;
+}
+
 static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 				      unsigned int devfn, int where)
 {
@@ -4304,6 +4353,8 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 		}
 		return NULL;
 	}
+	if (pcie->t8132_sleep && apple_pcie_t8132_port_lost(pcie, bus, devfn))
+		return NULL;
 	if (!pcie->hw->root_bus_only)
 		return pci_ecam_map_bus(bus, devfn, where);
 
@@ -5376,6 +5427,427 @@ static void apple_pcie_neo_sleep_probe(struct platform_device *pdev, struct appl
 
 absent:
 	dev_warn(dev, "no deep sleep: the loader didn't publish what this host needs\n");
+}
+
+/*
+ * T8132 port reset values, in the order m1n1 and macOS write them at bring-up. The managed
+ * radio (pcie-apple-radio.c) and the hosts that own all of their ports use the same ones.
+ */
+static const struct apple_pcie_reset_reg apple_pcie_t8132_port_regs[] = {
+	{ 0x088, 0x00000110 },
+	{ 0x100, 0xffffffff },
+	{ 0x148, 0xffffffff },
+	{ 0x210, 0xffffffff },
+	{ 0x080, 0x00000000 },
+	{ 0x084, 0x00000000 },
+	{ 0x104, 0xffffffff },
+	{ 0x124, 0x00000100 },
+	{ 0x16c, 0x00000000 },
+	{ 0x13c, 0x00000010 },
+	{ 0x800, 0x00100100 },
+	{ 0x808, 0x001000ff },
+	{ 0x82c, 0x00000000 },
+	{ 0x130, 0x03000000 },
+	{ 0x140, 0x00000010 },
+	{ 0x144, 0x00253770 },
+	{ 0x21c, 0x00000000 },
+	{ 0x834, 0x00000000 },
+	{ 0x83c, 0x00000000 },
+};
+
+static void apple_pcie_t8132_put_dart(void *data)
+{
+	struct apple_pcie_port *port = data;
+	struct device *dart = port->sleep_dart;
+
+	apple_dart_clear_host_resumes(dart);
+	device_link_remove(port->pcie->dev, dart);
+	put_device(dart);
+	port->sleep_dart = NULL;
+}
+
+/*
+ * The port's DART sits in the port's unit and is clocked by it: after a deep sleep it reads
+ * nothing until the port is set up again. It's the host's to resume from then on, after it.
+ */
+static int apple_pcie_t8132_get_dart(struct apple_pcie_port *port)
+{
+	struct device *dev = port->pcie->dev;
+	struct of_phandle_args iommu = {};
+	struct platform_device *pdev;
+	u32 bus;
+	int ret;
+
+	ret = of_property_read_u32_index(port->np, "bus-range", 0, &bus);
+	if (ret)
+		return ret;
+	ret = of_map_iommu_id(dev->of_node, PCI_DEVID(bus, 0), &iommu);
+	if (ret || !iommu.np)
+		return ret ?: -ENODEV;
+	pdev = of_find_device_by_node(iommu.np);
+	of_node_put(iommu.np);
+	if (!pdev)
+		return -ENODEV;
+	if (!device_link_add(dev, &pdev->dev, DL_FLAG_STATELESS)) {
+		ret = -EINVAL;
+		goto put;
+	}
+	ret = apple_dart_set_host_resumes(&pdev->dev);
+	if (ret) {
+		device_link_remove(dev, &pdev->dev);
+		goto put;
+	}
+	port->sleep_dart = &pdev->dev;
+	return devm_add_action_or_reset(dev, apple_pcie_t8132_put_dart, port);
+
+put:
+	put_device(&pdev->dev);
+	return ret;
+}
+
+/* What one port's recovery needs. Nothing outside the port's own data changes yet. */
+static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
+					 struct apple_pcie_port *port)
+{
+	static const char *const tables[] = {
+		"apple,tunable-port", "apple,tunable-rc",
+		"apple,tunable-rc-gen3", "apple,tunable-rc-gen4",
+	};
+	struct fwnode_handle *fwnode = of_fwnode_handle(port->np);
+	struct device *dev = &pdev->dev;
+	struct gpio_desc *gpio;
+	char name[16];
+
+	if (!port->phy)
+		return -ENODEV;
+
+	gpio = port->perst_gpio;
+	if (!gpio)
+		gpio = devm_fwnode_gpiod_get(dev, fwnode, "reset", GPIOD_ASIS, "PERST#");
+	if (IS_ERR(gpio))
+		return PTR_ERR(gpio);
+	/* The ports come back before the interrupts do. */
+	if (gpiod_cansleep(gpio))
+		return -EINVAL;
+	port->sleep_perst = gpio;
+
+	gpio = devm_fwnode_gpiod_get(dev, fwnode, "clkreq", GPIOD_ASIS, "CLKREQ#");
+	if (PTR_ERR(gpio) == -ENOENT)
+		gpio = NULL;
+	if (IS_ERR(gpio))
+		return PTR_ERR(gpio);
+	if (gpio && gpiod_cansleep(gpio))
+		return -EINVAL;
+	port->sleep_clkreq = gpio;
+
+	port->saved_msimap = devm_kcalloc(dev, port->pcie->nvecs, sizeof(*port->saved_msimap),
+					  GFP_KERNEL);
+	if (!port->saved_msimap)
+		return -ENOMEM;
+
+	snprintf(name, sizeof(name), "port%d", port->idx);
+	for (unsigned int i = 0; i < ARRAY_SIZE(tables); i++) {
+		struct apple_tunable *table;
+		struct resource *res;
+
+		/* The loader's, from the ADT's entry for this very port. */
+		if (!of_property_present(port->np, tables[i]))
+			continue;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "config" : name);
+		if (!res)
+			return -ENODEV;
+		table = devm_apple_tunable_parse(dev, port->np, tables[i], res);
+		if (IS_ERR(table))
+			return PTR_ERR(table);
+		port->sleep_tables[i] = table;
+	}
+	return 0;
+}
+
+static void apple_pcie_t8132_disown(void *data)
+{
+	struct apple_pcie *pcie = data;
+
+	pcie->t8132_sleep = false;
+	apple_sleep_apcie_ports_owned(false);
+}
+
+/*
+ * The host owns its ports across a deep sleep: apple-sleep stops them before it lowers APCIe,
+ * and they're set up and trained again here. It's all of them or none: a port left out would
+ * leave its DART to be read by the IOMMU core's resume without a clock, an SError.
+ */
+static void apple_pcie_t8132_sleep_probe(struct platform_device *pdev, struct apple_pcie *pcie)
+{
+	struct device *dev = &pdev->dev;
+	struct apple_pcie_port *port;
+	void *group;
+	int ret;
+
+	/* The managed radio has its own recovery, and only that port. */
+	if (!pcie->hw->t8132_sleep || pcie->managed_sids || list_empty(&pcie->ports))
+		return;
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	if (!group)
+		return;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		ret = apple_pcie_t8132_port_prepare(pdev, port);
+		if (ret)
+			goto release;
+	}
+	/* Claimed only once every port can come back. */
+	list_for_each_entry(port, &pcie->ports, entry) {
+		ret = apple_pcie_t8132_get_dart(port);
+		if (ret)
+			goto release;
+	}
+	ret = devm_add_action_or_reset(dev, apple_pcie_t8132_disown, pcie);
+	if (ret)
+		goto release;
+	devres_remove_group(dev, group);
+	pcie->t8132_sleep = true;
+	apple_sleep_apcie_ports_owned(true);
+	dev_info(dev, "T8132 multi-port deep sleep recovery registered\n");
+	return;
+
+release:
+	devres_release_group(dev, group);
+	dev_warn(dev, "no deep sleep recovery: %pe\n", ERR_PTR(ret));
+}
+
+/* The root port's config space, reached without the PCI core. */
+static void __iomem *apple_pcie_t8132_dbi(struct apple_pcie_port *port)
+{
+	return port->pcie->cfg->win + PCIE_ECAM_OFFSET(0, PCI_DEVFN(port->idx, 0), 0);
+}
+
+static int apple_pcie_t8132_suspend_noirq(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+	int i;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		void __iomem *dbi = apple_pcie_t8132_dbi(port);
+
+		/* Lost in an earlier sleep, its registers with it: what was saved then stays. */
+		if (READ_ONCE(port->link_failed))
+			continue;
+		apple_pcie_port_disable_irq(port);
+		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
+		port->saved_appclk = apple_pcie_port_readl(port, PORT_APPCLK);
+		port->saved_msicfg = apple_pcie_port_readl(port, PORT_MSICFG);
+		port->saved_msibase = apple_pcie_port_readl(port, PORT_MSIBASE);
+		port->saved_msiaddr = apple_pcie_port_readl(port, pcie->hw->port_msiaddr);
+		port->saved_msiaddr_hi = apple_pcie_port_readl(port, pcie->hw->port_msiaddr_hi);
+		for (i = 0; i < port->sid_map_sz; i++)
+			port->saved_rid2sid[i] =
+				apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
+		for (i = 0; i < pcie->nvecs; i++)
+			port->saved_msimap[i] =
+				apple_pcie_port_readl(port, pcie->hw->port_msimap + 4 * i);
+		/* The loader's limits for the link */
+		port->saved_link_mode = FIELD_GET(NEO_DBI_PORT_LINK_MODE,
+						  readl(dbi + NEO_DBI_PORT_LINK_CONTROL));
+		port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
+						   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
+		port->saved_lnkcap = readl(dbi + NEO_DBI_CAP_LNKCAP);
+	}
+
+	pcie->t8132_sleep_down = true;
+	/* As for other hosts: a refused sleep must find the block powered. The commit lowers it. */
+	device_set_awake_path(pcie->dev);
+	return 0;
+}
+
+/* The time the managed radio's link gets (pcie-apple-radio.c) */
+#define T8132_LINK_UP_US		500000
+
+/* Reset values, tunables and clocks, until the port's core answers. */
+static int apple_pcie_t8132_port_clock(struct apple_pcie_port *port)
+{
+	void __iomem *lane = port->phy + PHY_LANE_CFG;
+	u32 val;
+	int ret;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(apple_pcie_t8132_port_regs); i++)
+		apple_pcie_port_writel(port, apple_pcie_t8132_port_regs[i].value,
+				       apple_pcie_t8132_port_regs[i].offset);
+	if (port->sleep_tables[0])
+		apple_tunable_apply(port->base, port->sleep_tables[0]);
+	apple_pcie_port_rmw_set(port, PORT_APPCLK_EN, PORT_APPCLK);
+
+	rmw_clear(PHY_LANE_CFG_REFCLK0REQ | PHY_LANE_CFG_REFCLK1REQ, lane);
+	rmw_set(PHY_LANE_CFG_REFCLK0REQ, lane);
+	ret = readl_poll_timeout(lane, val, val & PHY_LANE_CFG_REFCLK0ACK, 100, NEO_PHY_POLL_US);
+	if (ret)
+		return ret;
+	rmw_set(PHY_LANE_CFG_REFCLK1REQ, lane);
+	ret = readl_poll_timeout(lane, val, val & PHY_LANE_CFG_REFCLK1ACK, 100, NEO_PHY_POLL_US);
+	if (ret)
+		return ret;
+	rmw_clear(PHY_LANE_CFG_REFBUF_OFF, lane);
+	rmw_set(PHY_LANE_CFG_REFCLKEN, lane);
+
+	apple_pcie_port_rmw_set(port, PORT_PERST_OFF, port->pcie->hw->port_perst);
+	ret = readl_poll_timeout(port->base + PORT_STATUS, val, val & PORT_STATUS_READY,
+				 100, NEO_RC_POLL_US);
+	if (ret)
+		return ret;
+	/* The clock gating the port had before the sleep. */
+	val = apple_pcie_port_readl(port, PORT_APPCLK) & ~PORT_APPCLK_CGDIS;
+	apple_pcie_port_writel(port, val | (port->saved_appclk & PORT_APPCLK_CGDIS), PORT_APPCLK);
+	rmw_set(PHY_LANE_CFG_REFCLKCGEN, lane);
+	return readl_poll_timeout(port->base + PORT_LINKSTS, val, !(val & PORT_LINKSTS_BUSY),
+				  100, NEO_RC_POLL_US);
+}
+
+/* The root port's tunables and link limits. */
+static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port)
+{
+	void __iomem *dbi = apple_pcie_t8132_dbi(port);
+	u32 speed = FIELD_GET(PCI_EXP_LNKCAP_SLS, port->saved_lnkcap);
+	u32 val;
+
+	rmw_set(NEO_DBI_RO_WR_EN, dbi + NEO_DBI_RO_WR);
+	for (unsigned int i = 1; i < ARRAY_SIZE(port->sleep_tables); i++)
+		if (port->sleep_tables[i])
+			apple_tunable_apply(dbi, port->sleep_tables[i]);
+	val = readl(dbi + NEO_DBI_CAP_LNKCAP) & ~(PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW);
+	writel(val | (port->saved_lnkcap & (PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW)),
+	       dbi + NEO_DBI_CAP_LNKCAP);
+	if (speed) {
+		val = readl(dbi + NEO_DBI_CAP_LNKCAP2) & ~NEO_DBI_LNKCAP2_SLS;
+		writel(val | FIELD_PREP(NEO_DBI_LNKCAP2_SLS, GENMASK(speed - 1, 0)),
+		       dbi + NEO_DBI_CAP_LNKCAP2);
+		writew((readw(dbi + NEO_DBI_CAP_LNKCTL2) & ~PCI_EXP_LNKCTL2_TLS) | speed,
+		       dbi + NEO_DBI_CAP_LNKCTL2);
+		rmw_set(NEO_DBI_SPEED_CHANGE, dbi + NEO_DBI_WIDTH_SPEED_CONTROL);
+	}
+	val = readl(dbi + NEO_DBI_PORT_LINK_CONTROL) & ~NEO_DBI_PORT_LINK_MODE;
+	writel(val | FIELD_PREP(NEO_DBI_PORT_LINK_MODE, port->saved_link_mode),
+	       dbi + NEO_DBI_PORT_LINK_CONTROL);
+	val = readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL) & ~NEO_DBI_LINK_WIDTH;
+	writel(val | FIELD_PREP(NEO_DBI_LINK_WIDTH, port->saved_link_width),
+	       dbi + NEO_DBI_WIDTH_SPEED_CONTROL);
+	rmw_clear(NEO_DBI_RO_WR_EN, dbi + NEO_DBI_RO_WR);
+}
+
+static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port)
+{
+	struct apple_pcie *pcie = port->pcie;
+	int i;
+
+	apple_pcie_port_writel(port, port->saved_msicfg & ~PORT_MSICFG_EN, PORT_MSICFG);
+	for (i = 0; i < port->sid_map_sz; i++)
+		apple_pcie_rid2sid_write(port, i, port->saved_rid2sid[i]);
+	for (i = 0; i < pcie->nvecs; i++)
+		apple_pcie_port_writel(port, port->saved_msimap[i],
+				       pcie->hw->port_msimap + 4 * i);
+	apple_pcie_port_writel(port, port->saved_msibase, PORT_MSIBASE);
+	apple_pcie_port_writel(port, port->saved_msiaddr, pcie->hw->port_msiaddr);
+	apple_pcie_port_writel(port, port->saved_msiaddr_hi, pcie->hw->port_msiaddr_hi);
+	apple_pcie_port_writel(port, port->saved_msicfg, PORT_MSICFG);
+}
+
+static int apple_pcie_t8132_port_restore(struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
+	struct pci_dev *rp;
+	u32 val;
+	int ret;
+
+	/* These restore the pins' function and direction as well. */
+	ret = gpiod_direction_output(port->sleep_perst, 1);
+	if (!ret && port->sleep_clkreq)
+		ret = gpiod_direction_input(port->sleep_clkreq);
+	if (!ret)
+		ret = apple_pcie_t8132_port_clock(port);
+	if (ret)
+		return ret;
+	apple_pcie_t8132_port_limits(port);
+	apple_pcie_t8132_port_routes(port);
+	/* The DART before anything behind the port can reach it. */
+	ret = apple_dart_host_resume(port->sleep_dart);
+	if (ret)
+		return ret;
+	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+	if (rp) {
+		pci_restore_state(rp);
+		pci_dev_put(rp);
+	}
+
+	/* The reference clock before the endpoints leave reset. */
+	msleep(PCIE_T_PVPERL_MS);
+	ret = gpiod_set_value(port->sleep_perst, 0);
+	if (ret)
+		return ret;
+	/* As for the managed radio: the endpoint is out of reset before its link trains. */
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+	apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	ret = readl_poll_timeout(port->base + PORT_LINKSTS, val, val & PORT_LINKSTS_UP,
+				 1000, T8132_LINK_UP_US);
+	if (ret)
+		return ret;
+	/* Before configuration requests (PCIe r5.0, 6.6.1) */
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+
+	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+	apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
+	apple_pcie_port_enable_irq(port);
+	return 0;
+}
+
+/*
+ * The endpoint goes back into reset, and nothing reads the port or what's behind it any more:
+ * their state didn't survive, and a port without its clocks doesn't answer. It stays so, with
+ * its interrupt off, until a restart. The other ports are not affected.
+ */
+static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
+	struct pci_dev *rp;
+
+	gpiod_direction_output(port->sleep_perst, 1);
+	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	WRITE_ONCE(port->link_failed, true);
+	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+	if (rp) {
+		if (rp->subordinate)
+			pci_walk_bus(rp->subordinate, pci_dev_set_disconnected, NULL);
+		pci_dev_set_disconnected(rp, NULL);
+		pci_dev_put(rp);
+	}
+	dev_err(port->pcie->dev,
+		"port %d: not back after deep sleep: %d; its functions are out of reach until a restart\n",
+		port->idx, err);
+}
+
+static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+	int ret;
+
+	pcie->t8132_sleep_down = false;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (READ_ONCE(port->link_failed))
+			continue;
+		/* A refused sleep took nothing. */
+		if (!pm_resume_via_firmware()) {
+			apple_pcie_port_enable_irq(port);
+			continue;
+		}
+		ret = apple_pcie_t8132_port_restore(port);
+		if (ret) {
+			apple_pcie_t8132_port_failed(port, ret);
+			continue;
+		}
+		/* Only a port that's up is apple-sleep's to stop in the next sleep. */
+		apple_sleep_apcie_port_up(port->idx);
+		dev_info(pcie->dev, "port %d: link restored after deep sleep\n", port->idx);
+	}
+	return 0;
 }
 
 #include "pcie-apple-radio.c"
@@ -6466,6 +6938,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		pci_walk_bus(bridge->bus, apple_pcie_tunnel_keep_d0, NULL);
 	if (pcie->hw->adopt_link)
 		apple_pcie_t6050_sleep_probe(pdev, pcie);
+	apple_pcie_t8132_sleep_probe(pdev, pcie);
 
 	apple_radio_register(pdev, pcie);
 	return 0;
@@ -7469,6 +7942,8 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			ret = apple_pcie_t6050_reset_for_sleep(pcie);
 		return ret;
 	}
+	if (pcie->t8132_sleep && pm_suspend_via_firmware())
+		return apple_pcie_t8132_suspend_noirq(pcie);
 	if (!pcie->hw->tunneled) {
 		bool s2r_reinit = apple_pcie_s2r_reinit(pcie) && pm_suspend_via_firmware();
 
@@ -7975,6 +8450,8 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		return apple_radio_resume_noirq(pcie);
 	if (pcie->neo_sleep_armed)
 		return apple_pcie_neo_resume_noirq(pcie);
+	if (pcie->t8132_sleep_down)
+		return apple_pcie_t8132_resume_noirq(pcie);
 	if (pcie->hw->adopt_link) {
 		/* Also after a sleep that was abandoned: the link is down either way */
 		if (READ_ONCE(pcie->t6050_down)) {
@@ -9974,8 +10451,8 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t8112-pciec",	.data = &t8112_pciec_hw },
 	{ .compatible = "apple,t8103-pciec",	.data = &t8103_pciec_hw },
 	{ .compatible = "apple,t6000-pciec",	.data = &t8112_pciec_hw },
-	/* T8132 currently inherits controller and PHY setup from m1n1. */
-	{ .compatible = "apple,t8132-pcie",	.data = &t602x_hw },
+	/* T8132 inherits controller and PHY setup from m1n1, and its ports at boot. */
+	{ .compatible = "apple,t8132-pcie",	.data = &t8132_hw },
 	{ .compatible = "apple,t8152-pcie",	.data = &t8152_hw },
 	{ .compatible = "apple,t6041-pcie",	.data = &t6041_hw },
 	{ .compatible = "apple,t6030-pcie",	.data = &t6030_hw },
