@@ -1640,16 +1640,26 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 				int (*last_stop)(void *data), void *data)
 {
 	struct apple_sleep_coproc *c;
+	struct device_node *np;
+	u32 ps = 0;
 
 	if (!is_kernel_in_hyp_mode())
 		return -ENODEV;
 
+	np = of_parse_phandle(dev->of_node, "power-domains", 0);
+	if (np)
+		of_property_read_u32(np, "reg", &ps);
+
 	guard(mutex)(&apple_sleep_coprocs_lock);
-	if (apple_sleep_coproc_find(dev))
+	if (apple_sleep_coproc_find(dev)) {
+		of_node_put(np);
 		return -EEXIST;
+	}
 	c = apple_sleep_coproc_find(NULL);
-	if (!c)
+	if (!c) {
+		of_node_put(np);
 		return -ENOSPC;
+	}
 	c->asc = asc;
 	c->pcie_ans = pcie_ans;
 	c->last_check = NULL;
@@ -1659,7 +1669,8 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
 	c->stopped = false;
 	c->first = false;
 	c->early = false;
-	c->ps = 0;
+	c->ps = ps;
+	c->domain = np;
 	c->dev = dev;
 
 	return 0;
@@ -1681,28 +1692,18 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 				      void *data)
 {
 	struct apple_sleep_coproc *c;
-	struct device_node *np;
-	u32 ps = 0;
 	int ret;
 
 	if (!last_stop)
 		return -EINVAL;
-	np = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (np) {
-		of_property_read_u32(np, "reg", &ps);
-		of_node_put(np);
-	}
 	ret = apple_sleep_coproc_register(dev, NULL, false, last_stop, data);
 	if (ret)
 		return ret;
 
 	guard(mutex)(&apple_sleep_coprocs_lock);
 	c = apple_sleep_coproc_find(dev);
-	if (c) {
+	if (c)
 		c->first = true;
-		c->ps = ps;
-		c->domain = of_parse_phandle(dev->of_node, "power-domains", 0);
-	}
 
 	return 0;
 }
@@ -1882,17 +1883,19 @@ static void apple_sleep_coproc_run_off(struct apple_sleep_coproc *c)
 	c->stopped = true;
 }
 
-/* A power word that a ready coprocessor's last stop lowers: on until the commit. */
+/*
+ * A power word owned by a ready commit-stopped coprocessor: must stay on until
+ * its last stop runs at the commit.
+ */
 static bool apple_sleep_coproc_lowers(u32 ps)
 {
 	int i;
 
 	for (i = 0; i < SLEEP_COPROCS; i++)
 		if (apple_sleep_coprocs[i].dev && apple_sleep_coprocs[i].ready &&
-		    apple_sleep_coprocs[i].first &&
 		    ((apple_sleep->soc->regions && apple_sleep_coprocs[i].domain) ?
 		     sleep_ps_offset(apple_sleep, apple_sleep_coprocs[i].domain) == ps :
-		     apple_sleep_coprocs[i].ps == ps))
+		     apple_sleep_coprocs[i].ps && apple_sleep_coprocs[i].ps == ps))
 			return true;
 	return false;
 }
