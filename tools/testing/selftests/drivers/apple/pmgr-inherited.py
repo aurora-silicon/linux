@@ -183,7 +183,8 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_e
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
-             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe"]
+             "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
+             "apple_pmgr_ps_probe"]
     tests = r'''
 static void clean(u32 value, int error)
 { map=(struct regmap){ .value=value, .error=error }; init_count=provider_count=reset_count=0;
@@ -246,7 +247,8 @@ int main(void)
     assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && !map.writes);
     puts("ok 3 - read errors and lost inherited activity never request a transition");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
-        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed"};
+        "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
+        "apple,auto-pm"};
     for(unsigned i=0;i<sizeof(conflicts)/sizeof(*conflicts);i++) {
         n.conflict=conflicts[i];
         assert(probe(&n,0xff,0)==-EINVAL);
