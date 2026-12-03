@@ -81,15 +81,23 @@ def build_harness(mutation=None):
     busy_run_struct = item(power_src, 'struct BusyRun ')
     busy_run_impl = item(power_src, 'impl BusyRun ')
     busy_impl = item(power_src, 'impl BusyRuns')
+    decode_fn = item(power_src, 'pub(super) const fn decode_idle_hold_policy(').replace('pub(super) ', '')
+    eff_hold_fn = item(power_src, 'pub(super) fn effective_idle_hold_ms(').replace('pub(super) ', '')
+    idle_hold_fn = item(mod_src, 'fn idle_hold(')
+    assert 'power::idle_hold_policy()' in idle_hold_fn, idle_hold_fn
 
     parts = '\n'.join([
         effort_struct, effort_impl, direct_idle_struct, direct_idle_impl,
         busy_run_struct, busy_run_impl, busy_struct, busy_impl,
+        decode_fn, eff_hold_fn,
     ]).replace('pub(super) ', '')
 
     return f'''
 const FULL_EFFORT: u32 = 0x10000;
 const IDLE_HOLD_NS: u64 = 16_000_000;
+const FIRMWARE_IDLE_OFF_MS: u32 = 2;
+const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
+const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
 const CLIENT_RUNS: usize = 16;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -210,6 +218,19 @@ fn main() {{
         assert_eq!(busy.idle(5_000_000, {idle_args[0]}), IdleAction::None,
                    "idle_check() must keep the effort while work is in flight");
         assert!({hold_args[0]}, "idle_hold() must see the work in flight");
+    }}
+
+    // Atomic idle-hold snapshot: transitioning DT 16 ms -> sysfs 2 ms never tears into (16, true).
+    {{
+        let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
+        assert_eq!((dt_ms, dt_ov), (16, false));
+        assert_eq!(effective_idle_hold_ms(dt_ms, !dt_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        let (u2_ms, u2_ov) = decode_idle_hold_policy(2 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((u2_ms, u2_ov), (2, true));
+        assert_eq!(effective_idle_hold_ms(u2_ms, !u2_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        let (u16_ms, u16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((u16_ms, u16_ov), (16, true));
+        assert_eq!(effective_idle_hold_ms(u16_ms, !u16_ov, false, false), 16);
     }}
 
     println!("PASS g17-m5-effort-tests");

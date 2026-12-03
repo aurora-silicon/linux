@@ -723,7 +723,8 @@ static int emit(char *buf,size_t size,const char *fmt,...) {
 #define sysfs_emit_at(buf,at,...) emit(buf+at,PAGE_SIZE-(at),__VA_ARGS__)
 static ssize_t gpu_memory_show(struct device *dev,struct device_attribute *attr,char *buf) { (void)dev;(void)attr;(void)buf;return 0; }
 static u32 *asahi_idle_word;
-static bool asahi_idle_user_override;
+#define ASAHI_IDLE_USER_OVERRIDE_BIT (1U << 31)
+#define ASAHI_IDLE_MS_MASK (~ASAHI_IDLE_USER_OVERRIDE_BIT)
 static struct device_attribute dev_attr_idle_off_delay_ms;
 '''
 C_TESTS = r'''

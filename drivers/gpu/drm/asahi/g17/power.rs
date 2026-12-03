@@ -13,10 +13,31 @@ pub(super) const IDLE_HOLD_NS: u64 = 16_000_000;
 pub(crate) const FIRMWARE_IDLE_OFF_MS: u32 = 2;
 
 /// Idle policy initialized from the existing DT `apple,idle-off-delay-ms` property.
-/// The existing `idle_off_delay_ms` sysfs attribute may override it. Above
-/// [`FIRMWARE_IDLE_OFF_MS`] the driver keeps the GPU cores powered until it has been idle
-/// this long ([`Hold`]).
+/// The existing `idle_off_delay_ms` sysfs attribute may override it, setting bit 31
+/// ([`IDLE_HOLD_USER_OVERRIDE_BIT`]) in the same 32-bit atomic word so readers observe
+/// `(hold_ms, user_overridden)` as one coherent snapshot. Above [`FIRMWARE_IDLE_OFF_MS`]
+/// the driver keeps the GPU cores powered until it has been idle this long ([`Hold`]).
+pub(crate) const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
+pub(crate) const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
 pub(crate) static IDLE_HOLD_MS: AtomicU32 = AtomicU32::new(FIRMWARE_IDLE_OFF_MS);
+
+/// Decode a single atomic [`IDLE_HOLD_MS`] snapshot into `(hold_ms, user_overridden)`.
+pub(super) const fn decode_idle_hold_policy(raw: u32) -> (u32, bool) {
+    (
+        raw & IDLE_HOLD_MS_MASK,
+        (raw & IDLE_HOLD_USER_OVERRIDE_BIT) != 0,
+    )
+}
+
+/// Read `(hold_ms, user_overridden)` as one coherent atomic snapshot.
+pub(super) fn idle_hold_policy() -> (u32, bool) {
+    decode_idle_hold_policy(IDLE_HOLD_MS.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Read the configured idle hold delay (ms) without the user-override flag bit.
+pub(super) fn idle_hold_ms() -> u32 {
+    idle_hold_policy().0
+}
 
 /// Use the same bounds as the existing idle-delay attribute. Missing DT policy
 /// preserves the native delay; malformed or out-of-range values fail probe.
@@ -966,6 +987,24 @@ mod tests {
             effective_idle_hold_ms(FIRMWARE_IDLE_OFF_MS, true, false, false),
             FIRMWARE_IDLE_OFF_MS
         );
+        // Atomic snapshot decodes delay and explicit-override bit together so
+        // transitioning from DT 16 ms to sysfs 2 ms never tears into (16, true).
+        let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
+        assert_eq!((dt_ms, dt_ov), (16, false));
+        assert_eq!(
+            effective_idle_hold_ms(dt_ms, !dt_ov, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        let (usr2_ms, usr2_ov) =
+            decode_idle_hold_policy(FIRMWARE_IDLE_OFF_MS | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((usr2_ms, usr2_ov), (FIRMWARE_IDLE_OFF_MS, true));
+        assert_eq!(
+            effective_idle_hold_ms(usr2_ms, !usr2_ov, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        let (usr16_ms, usr16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((usr16_ms, usr16_ov), (16, true));
+        assert_eq!(effective_idle_hold_ms(usr16_ms, !usr16_ov, false, false), 16);
     }
 
     #[test]
@@ -1206,19 +1245,12 @@ mod tests {
 }
 
 unsafe extern "C" {
-    fn asahi_idle_user_overridden() -> bool;
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_set_busy(gpu: *mut core::ffi::c_void, permille: core::ffi::c_uint);
     fn asahi_clpc_gpu_clear_busy(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_power_cap(gpu: *mut core::ffi::c_void) -> core::ffi::c_uint;
-}
-
-/// Whether userspace explicitly wrote the `idle_off_delay_ms` sysfs attribute.
-pub(super) fn idle_user_overridden() -> bool {
-    // SAFETY: reads a static sysfs boolean via READ_ONCE in sysfs.c.
-    unsafe { asahi_idle_user_overridden() }
 }
 
 /// DT-selected memory-demand provider. Its independent allocation outlives a
