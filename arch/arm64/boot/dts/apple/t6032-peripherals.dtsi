@@ -565,9 +565,9 @@
 	/*
 	 * The first die's ANE, the T6031 engine (ADT ane0, ane-type 0xe0).
 	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. The driver does not bind H15 yet: keep
-	 * this, its mailbox and its DARTs disabled until it does (enabled ANE DART
-	 * nodes were reported to hang an M3 Pro at boot).
+	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6031
+	 * the way it does on T8122, so the node marks itself preloaded; the driver
+	 * stays unqualified on T603x and refuses to start, logging the refusal.
 	 */
 	ultra_ane0: ane@3c8000000 {
 		compatible = "apple,t6031-ane";
@@ -585,6 +585,7 @@
 				<&ps_ane_td>, <&ps_ane_base>;
 		mboxes = <&ultra_ane0_mbox>;
 		apple,ane-type = <0xe0>;
+		apple,firmware-preloaded;
 		status = "disabled";
 	};
 };
@@ -959,9 +960,9 @@
 	 * the first die's window (0x2903c0000), which this bus cannot address;
 	 * it is left out.
 	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. The driver does not bind H15 yet: keep
-	 * this, its mailbox and its DARTs disabled until it does (enabled ANE DART
-	 * nodes were reported to hang an M3 Pro at boot).
+	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6031
+	 * the way it does on T8122, so the node marks itself preloaded; the driver
+	 * stays unqualified on T603x and refuses to start, logging the refusal.
 	 */
 	ultra_ane1: ane@3c8000000 {
 		compatible = "apple,t6031-ane";
@@ -978,6 +979,7 @@
 				<&ps_ane_td_die1>, <&ps_ane_base_die1>;
 		mboxes = <&ultra_ane1_mbox>;
 		apple,ane-type = <0xe0>;
+		apple,firmware-preloaded;
 		status = "disabled";
 	};
 };
