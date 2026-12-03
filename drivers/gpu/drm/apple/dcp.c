@@ -9119,6 +9119,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		return ret;
 	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
 	dcp_apply_dt_profile(dcp);
+	/*
+	 * v27_early_stop's layout has no DART streams: firmware 26.6's sleep takes
+	 * them from its own (dcp_v26_find_darts()).
+	 */
+	if (dcp->hw.v27_early_stop && fw_compat != DCP_FIRMWARE_V_27_0)
+		dcp->hw.s2r_layout = NULL;
 	/* The link report: on the board it has run on (dcp_j714s_ext()). */
 	if (!dcp_j714s_ext(dev))
 		dcp->hw.link_report = false;
@@ -9144,6 +9150,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.num_dptx_ports = 2;
 		dcp->hw.fw_14_7_endpoints = false;
 		dcp->hw.adopt_live_session = false;
+		/* Its stop and start are this firmware's, not 14.7's or 26.6's. */
+		dcp->hw.s2r_ext = true;
+		dcp->hw.s2r_dart_save_restore = true;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
@@ -10347,6 +10356,29 @@ static const struct dcp_s2r_layout dcp_s2r_t6030 = {
 	.pmc_dcp = false,
 };
 
+/*
+ * T8122's internal and external display power words from the ADT/PMGR
+ * (DISP_CPU/FE/SYS with its flip-flop and SRAM retention words, and
+ * DISPEXT_CPU/FE/SYS with its DART streams). No pmc-dcp word.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t8122 = {
+	.disp_cpu = 0x10000,
+	.disp_fe = 0x208,
+	.disp_sys = 0x1d8,
+	.ret_ff = 0xcac,
+	.ret_mem = 0xcd0,
+	.pmc_dcp = false,
+};
+
+static const struct dcp_s2r_layout dcp_s2r_t8122_ext = {
+	.disp_cpu = 0x488,
+	.disp_fe = 0x480,
+	.disp_sys = 0x410,
+	.dcp_streams = BIT(5),
+	.disp_streams = BIT(0) | BIT(4),
+	.pmc_dcp = false,
+};
+
 /* TEST: J813 external processors, ADT DISPEXT0/1 power words. */
 static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 	{ .disp_cpu = 0x428, .disp_fe = 0x418, .disp_sys = 0x308,
@@ -10643,13 +10675,23 @@ static int dcp_s2r_stop_streams(struct apple_dcp *dcp)
 	if (!dcp->s2r_dcp_dart)
 		return -ENODEV;
 	if (dcp->hw.s2r_disp_dart_with_dcp && dcp->s2r_disp_dart) {
-		ret = apple_dart_display_streams(dcp->s2r_disp_dart,
-						 dcp_s2r_layout(dcp)->disp_streams, false, true);
+		ret = dcp->hw.s2r_dart_save_restore ?
+		      apple_dart_display_streams_saved(dcp->s2r_disp_dart,
+						       dcp_s2r_layout(dcp)->disp_streams,
+						       false, true) :
+		      apple_dart_display_streams(dcp->s2r_disp_dart,
+						 dcp_s2r_layout(dcp)->disp_streams,
+						 false, true);
 		if (ret)
 			return ret;
 	}
 
-	return apple_dart_display_streams(dcp->s2r_dcp_dart, dcp_s2r_layout(dcp)->dcp_streams,
+	return dcp->hw.s2r_dart_save_restore ?
+	       apple_dart_display_streams_saved(dcp->s2r_dcp_dart,
+						dcp_s2r_layout(dcp)->dcp_streams,
+						false, true) :
+	       apple_dart_display_streams(dcp->s2r_dcp_dart,
+					  dcp_s2r_layout(dcp)->dcp_streams,
 					  false, true);
 }
 
@@ -11204,6 +11246,14 @@ static int dcp_s2r_dart_display_streams(struct device *dev, u32 streams, bool on
 	return apple_dart_display_streams(dev, streams, on, flush);
 }
 
+static int dcp_s2r_dart_streams(struct apple_dcp *dcp, struct device *dev, u32 streams,
+				bool on, bool flush)
+{
+	if (dcp->hw.s2r_dart_save_restore)
+		return apple_dart_display_streams_saved(dev, streams, on, flush);
+	return dcp_s2r_dart_display_streams(dev, streams, on, flush);
+}
+
 static int dcp_s2r_ext_rtkit_wake(struct apple_dcp *dcp, void __iomem *control, bool cycled)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_rtkit_wake, dcp, control, cycled);
@@ -11231,14 +11281,13 @@ static int dcp_s2r_wake_darts(struct apple_dcp *dcp)
 	}
 	/* After the domains, whose writes it would reject, the DART protects them again. */
 	if (dcp->s2r_dcp_dart) {
-		ret = dcp_s2r_dart_display_streams(dcp->s2r_dcp_dart, l->dcp_streams, true, false);
+		ret = dcp_s2r_dart_streams(dcp, dcp->s2r_dcp_dart, l->dcp_streams, true, false);
 		if (ret)
 			return ret;
 	}
 	/* Set up again before the firmware runs, which uses it right away. */
 	if (dcp->hw.s2r_disp_dart_with_dcp && dcp->s2r_disp_dart)
-		return dcp_s2r_dart_display_streams(dcp->s2r_disp_dart, l->disp_streams, true,
-						    false);
+		return dcp_s2r_dart_streams(dcp, dcp->s2r_disp_dart, l->disp_streams, true, false);
 
 	return 0;
 }
@@ -11647,6 +11696,7 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 static bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 {
 	return dcp_s2r_ext_capable(dcp) &&
+	       !dcp->hw.no_ext_idle &&
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->fixed_connector_type == DRM_MODE_CONNECTOR_USB &&
 	       !dcp->hdmi_hpd;
@@ -12998,12 +13048,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	.iboot_handoff = "apple,t8122-handoff",
 	.num_dptx_ports = 2,
+	.afk_name_fallback = true,
+	/* Firmware 27.2's sleep: only with the DT's sleep arguments and display power words */
+	.v27_early_stop = true,
+	.s2r_layout = &dcp_s2r_t8122,
 };
 
-/* The internal panel only, through the 14.x IOMFB, as on T6030. */
+/* The internal panel only, through the 14.x or 27.2 IOMFB, as on T6030. */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 	.iboot_handoff = "apple,t6031-handoff",
 	.num_dptx_ports = 1,
+	.afk_name_fallback = true,
+	.only_120hz_modes = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
@@ -13015,6 +13071,11 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.fw_14_7_endpoints = true,
+	/* For firmware 27's s2r_ext, see dcp_platform_probe_pipe(). */
+	.no_ext_idle = true,
+	.s2r_no_secure_port = true,
+	.s2r_disp_dart_with_dcp = true,
+	.s2r_layout = &dcp_s2r_t8122_ext,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {

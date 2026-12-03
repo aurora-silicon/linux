@@ -9,7 +9,7 @@
 
 use super::Output;
 use crate::g17::{dependency::PRODUCER_FAILED, status::VmStatus};
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use kernel::{new_mutex, prelude::*, sync::{Arc, Mutex}};
 
 type Links = Option<KBox<Link>>;
@@ -101,6 +101,12 @@ pub(crate) struct Publication {
     // Single-atomic phase (`PHASE_*`), written only under `state` with Release
     // ordering and read locklessly with Acquire ordering.
     phase: AtomicU8,
+    /// For each engine (`Engine::index`), how far this publication's ancestors reach: every
+    /// publication of that engine up to this sequence which a later command could still link to
+    /// (unfinished, publication pending) when this one was accepted is an ancestor of this one
+    /// ([`Self::set_reach`]). Written once, before activation, under the queue's lock, and read
+    /// under it.
+    reach: [AtomicU64; 2],
     #[pin]
     state: Mutex<State>,
 }
@@ -117,6 +123,7 @@ impl Publication {
                 status,
                 has_outputs,
                 phase: AtomicU8::new(PHASE_PENDING),
+                reach: [AtomicU64::new(0), AtomicU64::new(0)],
                 state <- new_mutex!(State {
                     deferred_links: KVec::new(),
                     // Acceptance installs deferred links before releasing this sentinel.
@@ -137,6 +144,18 @@ impl Publication {
 
     pub(super) fn output(&self) -> &Output {
         &self.output
+    }
+
+    /// How far this publication's ancestors reach on `engine` (`Engine::index`), see `reach`.
+    pub(crate) fn reach(&self, engine: usize) -> u64 {
+        self.reach[engine].load(Ordering::Relaxed)
+    }
+
+    /// Records how far this publication's ancestors reach, once its links are chosen.
+    pub(crate) fn set_reach(&self, reach: [u64; 2]) {
+        for (slot, value) in self.reach.iter().zip(reach) {
+            slot.store(value, Ordering::Relaxed);
+        }
     }
 
     /// Whether this command itself writes host timestamps.
@@ -576,6 +595,8 @@ impl Publication {
         let handle = kernel::dma_fence::Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (crate::g17::dependency::FailureLog::new()?, 1),
+            open_failure: AtomicU64::new(0),
             member: crate::g17::fence::Aggregate::test_member(contexts)?,
             destinations: super::Destinations::empty(),
         };
@@ -604,6 +625,8 @@ mod tests {
         let handle = Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (crate::g17::dependency::FailureLog::new().unwrap(), 1),
+            open_failure: AtomicU64::new(0),
             member: Aggregate::test_member(contexts).unwrap(),
             destinations: Destinations::empty(),
         };
@@ -630,7 +653,12 @@ mod tests {
         assert_eq!(fence_status(&cons_fence), 0);
         assert_eq!(fence_status(&down_fence), 0);
 
+        let (log, sequence) = &consumer.output.failure_log;
+        let since = log.since();
+        assert!(!log.failed(since, Some(*sequence)));
         producer.finish(Err(EIO));
+        assert!(log.failed(since, Some(*sequence)));
+        assert_eq!(log.since(), since + 1);
         assert_eq!(fence_status(&prod_fence), EIO.to_errno());
         assert_eq!(fence_status(&cons_fence), PRODUCER_FAILED.to_errno());
         assert_eq!(fence_status(&down_fence), PRODUCER_FAILED.to_errno());
