@@ -671,6 +671,53 @@ mod tests {
         assert!(at(0xbc000, [0; 32]).is_none());
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t6031_26b123_zeroes_what_iboot_fills() {
+        use crate::g16::hw::{t6030, t6031};
+        let builds = t6031::CONFIG.firmware;
+        let [build] = builds else {
+            panic!("the J516c's build is the only one");
+        };
+        let filled = build.boot_filled;
+        assert_eq!(filled, t6031::BOOT_FILLED_B000);
+        let [gkts, ecap] = build.entropy[0];
+        // The header's per-boot word and DATA address, then one value per parameter record:
+        // each follows its 8-byte tag and length, back to back from the GKTS record.
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert_eq!(next, gkts + 0x231);
+        assert!(filled.contains(&(gkts + 8, 8)));
+        assert!(filled.contains(&(ecap + 8, 8)));
+        // Then each tunable table's count byte and body, 0x2d8 bytes from its header.
+        for (i, table) in [next, next + 0x2d8].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x2d4)]);
+        }
+        // The G15S records, value for value, at this image's place.
+        let g15s = &t6030::CONFIG.firmware[0];
+        assert_eq!(filled.len(), g15s.boot_filled.len());
+        let moved = gkts - g15s.entropy[0][0];
+        for (&(off, len), &(g15s_off, g15s_len)) in filled[2..].iter().zip(&g15s.boot_filled[2..]) {
+            assert_eq!((off, len), (g15s_off + moved, g15s_len));
+        }
+        assert_eq!(
+            (build.text_size, build.data_size),
+            (g15s.text_size, g15s.data_size)
+        );
+        let at = &[[gkts, ecap]];
+        let found = measured(builds, build.data_size, at, build.text_sha256).unwrap();
+        assert!(core::ptr::eq(found, build));
+        assert!(measured(builds, build.data_size, at, g15s.text_sha256).is_none());
+        assert!(measured(builds, 0x12c000, at, build.text_sha256).is_none());
+        let other = t6030::CONFIG.firmware;
+        assert!(measured(other, build.data_size, at, build.text_sha256).is_none());
+    }
+
     #[test]
     fn t6050_admits_only_its_pinned_image() {
         for cfg in [
