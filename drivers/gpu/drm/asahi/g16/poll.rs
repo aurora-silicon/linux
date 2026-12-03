@@ -123,7 +123,6 @@ impl Shared {
         let mut housekeeping_deferred = false;
         let mut any_done = false;
         let mut went_idle = false;
-        let mut uma_displaced = false;
         let mut step = 0u32;
         let mut rechecks = 0u32;
 
@@ -191,7 +190,6 @@ impl Shared {
                     && !firmware.engine.frozen
                     && !self.sleeping.load(Ordering::Acquire);
                 scrubs = firmware.slots.stage_and_take_scrubs(allow_stage);
-                uma_displaced |= firmware.pools.take_uma_displaced();
                 self.sync_active_flights(firmware);
             }
             any_done |= !done.is_empty();
@@ -240,7 +238,6 @@ impl Shared {
                     } else if firmware.engine.flights.is_empty() {
                         self.arm_idle_power_poll(firmware);
                     }
-                    uma_displaced |= firmware.pools.take_uma_displaced();
                     self.sync_active_flights(firmware);
                 }
             }
@@ -248,9 +245,8 @@ impl Shared {
             job::complete_all(done);
         }
         drop(signalling);
-        if uma_displaced {
-            self.arm_uma_shrink(1);
-        } else if any_done || went_idle {
+        // A render that displaces another VM's UMA pool ends in one of these too.
+        if any_done || went_idle {
             self.arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);
         }
         self.notify_wedged();

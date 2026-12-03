@@ -434,31 +434,23 @@ impl WorkItem<UMA_SHRINK_WORK> for Shared {
 }
 
 impl Shared {
-    /// Runs `f` while holding `self.state` iff the device is healthy and `hw_slot` is
-    /// firmware-cache safe (`!published` or `slot_free && displaced` in `fw.pools.retained_uma`).
-    /// Holding `self.state` across the callback prevents another VM's submit from publishing to
-    /// `hw_slot` or waking firmware on this descriptor mid-rewrite.
-    ///
-    /// Returns `Ok(None)` without running `f` when the descriptor is still retained in firmware
-    /// or the device is sleeping/crashed/failed.
+    /// Runs `f` under `self.state` if the device is healthy and firmware can't reach `unit`'s
+    /// render UMA descriptor (`Pools::uma_slot_fw_safe()`). The lock keeps every publication out
+    /// until `f` is done. `Ok(None)`, without running `f`, otherwise.
     pub(crate) fn with_uma_fw_safe<T>(
         &self,
-        hw_slot: usize,
-        uma_lease: &Arc<resources::RenderUmaLease>,
-        published: bool,
+        unit: &pools::Allocator,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        if self.sleeping.load(Ordering::Acquire) || self.crashed.load(Ordering::Acquire) {
-            return Ok(None);
-        }
         let state = self.state.lock();
         let Some(fw) = state.as_deref() else {
             return Ok(None);
         };
-        if fw.recovery.failed().is_some() {
+        if self.crashed.load(Ordering::Acquire) || fw.recovery.failed().is_some() {
             return Ok(None);
         }
-        if !fw.pools.uma_slot_fw_safe(hw_slot, uma_lease, published) {
+        let (slot, lease) = (unit.id() as usize, unit.uma_lease());
+        if !fw.pools.uma_slot_fw_safe(slot, &lease, unit.published()) {
             return Ok(None);
         }
         f().map(Some)
@@ -479,11 +471,10 @@ impl Shared {
             .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
     }
 
-    /// Runs on `system_unbound` outside `self.state`: snapshots open VMs and shrinks any
-    /// render VM whose base UMA pools have been idle for at least `IDLE_SHRINK_MS` (5 s) and
-    /// whose published hardware UMA slot has been displaced.
-    /// Re-arms only for VMs still counting down their initial 5 s idle window; undisplaced VMs
-    /// return `WaitEvent` and are re-armed from slot displacement in `run_poll()` (0 Hz idle).
+    /// Runs on `system_unbound` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
+    /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
+    /// for the rest, so an idle GPU runs it at most once more.
     #[inline(never)]
     fn run_uma_shrink(self: Arc<Self>) {
         let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;
@@ -509,13 +500,8 @@ impl Shared {
             let Some(cache) = vm.resources.as_ref() else {
                 continue;
             };
-            match cache.shrink_idle_uma(vm, &self, now, shrink_ms) {
-                resources::UmaShrinkOutcome::Done
-                | resources::UmaShrinkOutcome::Shrunk
-                | resources::UmaShrinkOutcome::WaitEvent => {}
-                resources::UmaShrinkOutcome::RetryAfter(ms) => {
-                    next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
-                }
+            if let Some(ms) = cache.shrink_idle_uma(vm, &self, now, shrink_ms) {
+                next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
             }
         }
         if let Some(delay_ms) = next_ms {

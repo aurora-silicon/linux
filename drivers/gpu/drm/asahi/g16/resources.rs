@@ -467,57 +467,35 @@ impl Drop for RenderUmaLease {
     }
 }
 
-/// One detachable/re-growable 4 MiB render UMA piece and the heap-allocated object set that maps
-/// it into the client VM's render UMA pool window.
+/// One detachable 4 MiB render UMA piece and the heap-allocated object set that maps it into the
+/// client VM's render UMA pool window.
 pub(crate) struct UmaPiece {
     pub(crate) _pool: Arc<FwObject>,
     pub(crate) _objects: KBox<Objects>,
 }
 
-/// Mutable backing state of a Start-Full + Idle-Shrink render UMA pool, guarded by
-/// [`UmaPoolState::inner`].
-pub(crate) struct UmaPoolPieces {
-    pub(crate) backed: u32,
-    pub(crate) high_water: u32,
-    pub(crate) want: u32,
-    pub(crate) last_w24: u32,
-    pub(crate) last_completed: u64,
-    pub(crate) pieces: [Option<KBox<UmaPiece>>; super::pools::uma_shrink::DETACH_PIECES],
-}
+/// The detachable pieces of a full pool, all absent while it is shrunk.
+pub(crate) type UmaPieces = [Option<KBox<UmaPiece>>; super::pools::uma_shrink::DETACH_PIECES];
 
 /// Heap-allocated shrinkable render UMA pool state (`2048`-page permanent base +
-/// `6 x 1024`-page detachable pieces = `8192` pages / 32 MiB).
+/// `6 x 1024`-page detachable pieces = `8192` pages / 32 MiB). Changed under `Cache::ready`.
 #[pin_data]
 pub(crate) struct UmaPoolState {
     pub(crate) pool_va: u64,
-    pub(crate) backed_fast: AtomicU32,
-    pub(crate) high_water_fast: AtomicU32,
+    /// Pages the descriptor offers: `FULL_PAGES`, or `BASE_PAGES` while shrunk.
+    pub(crate) backed: AtomicU32,
     #[pin]
-    pub(crate) inner: Mutex<UmaPoolPieces>,
+    pub(crate) pieces: Mutex<UmaPieces>,
 }
 
 impl UmaPoolState {
     #[inline(never)]
-    pub(crate) fn new(
-        pool_va: u64,
-        pieces: [Option<KBox<UmaPiece>>; super::pools::uma_shrink::DETACH_PIECES],
-    ) -> Result<Arc<Self>> {
+    pub(crate) fn new(pool_va: u64, pieces: UmaPieces) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 pool_va,
-                backed_fast: AtomicU32::new(super::pools::uma_shrink::FULL_PAGES),
-                high_water_fast: AtomicU32::new(super::pools::uma_shrink::BASE_PAGES),
-                inner <- new_mutex!(
-                    UmaPoolPieces {
-                        backed: super::pools::uma_shrink::FULL_PAGES,
-                        high_water: super::pools::uma_shrink::BASE_PAGES,
-                        want: super::pools::uma_shrink::BASE_PAGES,
-                        last_w24: super::pools::uma_shrink::FULL_PAGES,
-                        last_completed: 0,
-                        pieces,
-                    },
-                    "g16::uma_pool"
-                ),
+                backed: AtomicU32::new(super::pools::uma_shrink::FULL_PAGES),
+                pieces <- new_mutex!(pieces, "g16::uma_pool"),
             }),
             GFP_KERNEL,
         )
@@ -1524,29 +1502,8 @@ impl RenderArena {
         (0..BASE_PB_SLOTS)
             .any(|k| self.pools.unit(k).is_some_and(|u| u.uma_can_shrink()))
     }
-    /// True when any base allocator unit owns a shrunk render UMA pool currently below 32 MiB.
-    pub(crate) fn uma_is_shrunk(&self) -> bool {
-        (0..BASE_PB_SLOTS)
-            .any(|k| self.pools.unit(k).is_some_and(|u| u.uma_is_shrunk()))
-    }
-    /// Records heavy render demand even while base UMA pools are still full so the pre-shrink
-    /// high-water mark triggers pre-grow before the first render after idle.
-    fn note_uma_demand(
-        &self,
-        renders_in_batch: usize,
-        ext_render: bool,
-        pb_grown: bool,
-        active_render_passes: &AtomicU32,
-    ) {
-        let demand = active_render_passes.load(Ordering::Acquire) as usize + renders_in_batch;
-        for k in 0..BASE_PB_SLOTS {
-            if let Some(unit) = self.pools.unit(k) {
-                unit.note_uma_demand(renders_in_batch, demand, ext_render, pb_grown);
-            }
-        }
-    }
     /// Shrinks every firmware-cache-safe shrinkable base render UMA pool on this arena from
-    /// 32 MiB down to 8 MiB. Caller holds `Cache::ready`. Returns `(shrunk, wait_event)`.
+    /// 32 MiB down to 8 MiB. Caller holds `Cache::ready`.
     #[inline(never)]
     fn shrink_uma(
         &self,
@@ -1554,89 +1511,39 @@ impl RenderArena {
         active_render_passes: &AtomicU32,
         preparing_renders: &AtomicU32,
         renders_unpublished: bool,
-    ) -> (bool, bool) {
-        let mut shrunk = false;
-        let mut wait_event = false;
+    ) {
         for k in 0..BASE_PB_SLOTS {
             let Some(unit) = self.pools.unit(k) else {
                 continue;
             };
-            if !unit.uma_can_shrink() {
-                continue;
-            }
-            let hw_slot = unit.id() as usize;
-            let lease = unit.uma_lease();
-            match unit.uma_shrink_idle(
+            let result = unit.uma_shrink_idle(
                 active_render_passes,
                 preparing_renders,
                 renders_unpublished,
-                |f| shared.with_uma_fw_safe(hw_slot, &lease, unit.published(), f),
-            ) {
-                Ok(super::pools::UmaUnitShrink::Shrunk) => shrunk = true,
-                Ok(super::pools::UmaUnitShrink::AlreadyShrunk) => {}
-                Ok(
-                    super::pools::UmaUnitShrink::FwRetained
-                    | super::pools::UmaUnitShrink::Unsettled,
-                ) => wait_event = true,
-                Err(_) => {
-                    super::pools::UMA_SHRINK.fails.fetch_add(1, Ordering::Relaxed);
-                    wait_event = true;
-                }
+                |f| shared.with_uma_fw_safe(unit, f),
+            );
+            if result.is_err() {
+                super::pools::UMA_SHRINK.fails.fetch_add(1, Ordering::Relaxed);
             }
         }
-        (shrunk, wait_event)
     }
-    /// Re-grows any shrunk base render UMA pool in `SUBMIT` under `Cache::ready` when pre-shrink
-    /// heavy history (`high_water`) or heavy workload signals fire, verifying firmware-cache
-    /// safety under `shared.state` before any descriptor read/write. Out of line so
-    /// `Cache::prepare` keeps its stack frame small.
+    /// Restores every shrunk base render UMA pool. Caller holds `Cache::ready` and accepts no
+    /// render after an error. Out of line so `Cache::prepare` keeps its stack frame small.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn grow_uma(
-        &self,
-        shared: &Shared,
-        factory: &Factory,
-        vm: &mmu::Vm,
-        renders_in_batch: usize,
-        ext_render: bool,
-        pb_grown: bool,
-        active_render_passes: &AtomicU32,
-        preparing_renders: &AtomicU32,
-        renders_unpublished: bool,
-    ) {
-        let demand = active_render_passes.load(Ordering::Acquire) as usize + renders_in_batch;
+    fn regrow_uma(&self, shared: &Shared, factory: &Factory, vm: &mmu::Vm) -> Result {
         for k in 0..BASE_PB_SLOTS {
-            if let Some(unit) = self.pools.unit(k) {
-                let hw_slot = unit.id() as usize;
-                let lease = unit.uma_lease();
-                let _ = unit.uma_regrow_step(
-                    factory,
-                    vm,
-                    renders_in_batch,
-                    demand,
-                    ext_render,
-                    pb_grown,
-                    active_render_passes,
-                    preparing_renders,
-                    renders_unpublished,
-                    |f| shared.with_uma_fw_safe(hw_slot, &lease, unit.published(), f),
-                );
-            }
+            let Some(unit) = self.pools.unit(k) else {
+                continue;
+            };
+            unit.uma_regrow(factory, vm, |f| shared.with_uma_fw_safe(unit, f))
+                .inspect_err(|_| {
+                    super::pools::UMA_SHRINK
+                        .fails
+                        .fetch_add(1, Ordering::Relaxed);
+                })?;
         }
+        Ok(())
     }
-}
-
-/// Outcome of an idle render UMA shrink attempt for one VM.
-pub(crate) enum UmaShrinkOutcome {
-    /// No shrinkable full UMA pool remains on this VM (or VM is closed/faulted/active).
-    Done,
-    /// Shrink succeeded and returned detached 4 MiB pieces (none left to shrink).
-    Shrunk,
-    /// VM is idle and has not yet reached the 5 s threshold; one-shot retry after `ms`.
-    RetryAfter(u32),
-    /// VM is idle >= 5 s, but its published slot is still retained in firmware; wait for a
-    /// slot displacement event in `run_poll()` (no periodic polling timer).
-    WaitEvent,
 }
 
 /// One demand-grown tier of extension render pass slots (`slots`), allocated lazily so idle,
@@ -2174,9 +2081,10 @@ impl Cache {
         }
     }
 
-    /// Checks whether this VM has been render-idle for at least `shrink_ms` and shrinks its
-    /// Start-Full (`8192`-page / 32 MiB) base render UMA pools down to `2048` pages (8 MiB)
-    /// when quiescent, ring-settled, and firmware-cache safe.
+    /// Shrinks this VM's full (`8192`-page / 32 MiB) base render UMA pools to `2048` pages (8 MiB)
+    /// once it has been render-idle for `shrink_ms`, where firmware can't reach the descriptor.
+    /// Returns the milliseconds left of that time if the VM is still counting it down. A pool
+    /// that can't shrink yet is tried again `shrink_ms` after later GPU work (`run_poll()`).
     ///
     /// Lock order: `self.ready` -> `shared.state` (matching `prepare()`).
     #[inline(never)]
@@ -2186,50 +2094,37 @@ impl Cache {
         shared: &Shared,
         now: u64,
         shrink_ms: u32,
-    ) -> UmaShrinkOutcome {
-        if shrink_ms == 0
-            || vm.status.get() != 0
-            || vm.vm.is_closed()
-            || self.closed.load(Ordering::Acquire)
-        {
-            return UmaShrinkOutcome::Done;
-        }
+    ) -> Option<u32> {
         let ready = self.ready.lock();
         if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
-            return UmaShrinkOutcome::Done;
+            return None;
         }
-        let Some(arena) = ready.render.as_ref() else {
-            return UmaShrinkOutcome::Done;
-        };
+        let arena = ready.render.as_ref()?;
         if !arena.uma_can_shrink() {
-            return UmaShrinkOutcome::Done;
+            return None;
         }
         let renders_unpublished = self.renders_unpublished();
-        if self.active_render_passes.load(Ordering::Acquire) != 0
+        // Zero until the VM's first render retires.
+        let since = self.render_idle_since_ns.load(Ordering::Acquire);
+        if since == 0
+            || self.active_render_passes.load(Ordering::Acquire) != 0
             || self.preparing_renders.load(Ordering::Acquire) != 0
             || renders_unpublished
         {
-            // Render completion in `run_poll()` will arm the 5 s timer once idle.
-            return UmaShrinkOutcome::Done;
+            return None;
         }
-        let since = self.render_idle_since_ns.load(Ordering::Acquire);
         if !super::pools::uma_shrink::idle_long(since, now, shrink_ms) {
-            let rem = super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms);
-            return UmaShrinkOutcome::RetryAfter(rem.max(50));
+            return Some(
+                super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms).max(50),
+            );
         }
-        let (shrunk, wait_event) = arena.shrink_uma(
+        arena.shrink_uma(
             shared,
             &self.active_render_passes,
             &self.preparing_renders,
             renders_unpublished,
         );
-        if wait_event && arena.uma_can_shrink() {
-            UmaShrinkOutcome::WaitEvent
-        } else if shrunk {
-            UmaShrinkOutcome::Shrunk
-        } else {
-            UmaShrinkOutcome::Done
-        }
+        None
     }
 
     /// Whether accepted renders still hold standby reservations, that is, are not yet
@@ -2553,27 +2448,11 @@ impl Cache {
                         }
                     }
                 }
-                if let Some(base) = ready.render.as_ref() {
-                    let ext_render = ready.render_ext[0].is_some();
-                    let pb_grown = ready.pb_heap_ext[0].is_some();
-                    base.note_uma_demand(
-                        render_count as usize,
-                        ext_render,
-                        pb_grown,
-                        &self.active_render_passes,
-                    );
-                    if base.uma_is_shrunk() {
-                        base.grow_uma(
-                            &self.shared,
-                            &self.factory,
-                            &vm.vm,
-                            render_count as usize,
-                            ext_render,
-                            pb_grown,
-                            &self.active_render_passes,
-                            &self.preparing_renders,
-                            self.renders_unpublished(),
-                        );
+                // Not only for heavy renders: once published the pool can't grow, and this job may
+                // be the last chance before that. SCS renders use their own allocators.
+                if !render_scs {
+                    if let Some(base) = ready.render.as_ref() {
+                        base.regrow_uma(&self.shared, &self.factory, &vm.vm)?;
                     }
                 }
                 _render_prep = Some(RenderPrepGuard::enter(self));
