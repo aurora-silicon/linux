@@ -686,6 +686,9 @@ ASAHI_TESTS = {
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
+    # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
+    'sleep-deep-veto-tests.py': [([], PASS)]
+        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
