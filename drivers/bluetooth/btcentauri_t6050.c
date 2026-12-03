@@ -83,6 +83,9 @@ struct cen_bt {
 	dma_addr_t dma;
 	struct mutex lock;
 	struct work_struct io_work;
+	/* Beta's firmware left execution state 2; the N1 restart is reported once. */
+	struct delayed_work fault_work;
+	bool faulted;
 	unsigned int irq_count;
 	bool irq_vectors;
 	struct sk_buff_head txq;
@@ -788,14 +791,16 @@ static void cen_io_work(struct work_struct *work)
 	struct sk_buff *skb;
 	u16 tail;
 	u8 *descriptor;
-	u32 length;
+	u32 length, exec = 0, ipc;
 	int budget = CEN_RX_SLOTS;
 
 	mutex_lock(&bt->lock);
 	if (!bt->running || READ_ONCE(bt->transport_paused))
 		goto unlock;
-	if (readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2) {
-		if (readl(bt->bar) == 2)
+	exec = readl(bt->bar + 0x18);
+	ipc = readl(bt->bar);
+	if (exec != 2 || ipc != 2) {
+		if (ipc == 2)
 			cen_aux_drain(bt, false);
 		goto protocol_error;
 	}
@@ -946,8 +951,49 @@ protocol_error:
 	dev_err(&bt->pdev->dev,
 		"Beta transport stopped (exec=%u ipc=%u); interrupt processing stopped\n",
 		readl(bt->bar + 0x18), readl(bt->bar));
+	/*
+	 * Act on the exec value that stopped the transport, not a later read.
+	 * ipc != 2 alone means the host gave up IPC ownership, which teardown
+	 * handles. A firmware that left execution state 2 never comes back by
+	 * itself, so check again and have the N1 restarted.
+	 */
+	if (exec != 2 && !bt->quiescing && !bt->faulted) {
+		bt->faulted = true;
+		queue_delayed_work(system_freezable_wq, &bt->fault_work, 2 * HZ);
+	}
 unlock:
 	mutex_unlock(&bt->lock);
+}
+
+/*
+ * The rings cannot be restarted without the firmware, so restart the N1 even
+ * if exec reads 2 again; the second read only goes to the log. The HCI reset
+ * closes the hdev so bluetoothd drops its links, and cen_hci_open() keeps it
+ * down until the N1 restart rebinds this function.
+ */
+static void cen_fault_work(struct work_struct *work)
+{
+	struct cen_bt *bt = container_of(to_delayed_work(work), struct cen_bt,
+					 fault_work);
+	bool registered;
+
+	/*
+	 * No BAR read here: the link may have dropped since the stop, and a
+	 * direct MMIO read does not see the root port's link-failed state.
+	 * cen_io_work() logged the stopped state already.
+	 */
+	mutex_lock(&bt->lock);
+	if (bt->quiescing || !bt->arena) {
+		mutex_unlock(&bt->lock);
+		return;
+	}
+	registered = bt->hci_registered;
+	mutex_unlock(&bt->lock);
+	dev_err(&bt->pdev->dev,
+		"Beta transport stopped 2 s ago; requesting an N1 restart\n");
+	if (registered)
+		hci_reset_dev(bt->hdev);
+	apple_centauri_beta_fault(bt->pdev, "Bluetooth transport stopped");
 }
 
 static int cen_hci_open(struct hci_dev *hdev)
@@ -955,7 +1001,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 
 	mutex_lock(&bt->lock);
-	if (bt->quiescing || !bt->arena) {
+	if (bt->quiescing || !bt->arena || bt->faulted) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
@@ -1347,6 +1393,8 @@ static int cen_quiesce(void *data)
 		bt->running = false;
 	WRITE_ONCE(bt->transport_paused, false);
 	mutex_unlock(&bt->lock);
+	/* The fault work uses the hdev; it finds quiescing set if it runs now. */
+	cancel_delayed_work_sync(&bt->fault_work);
 	if (bt->hci_registered) {
 		hci_unregister_dev(bt->hdev);
 		bt->hci_registered = false;
@@ -1487,6 +1535,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	skb_queue_head_init(&bt->sco_txq);
 	skb_queue_head_init(&bt->iso_txq);
 	INIT_WORK(&bt->io_work, cen_io_work);
+	INIT_DELAYED_WORK(&bt->fault_work, cen_fault_work);
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return ret;

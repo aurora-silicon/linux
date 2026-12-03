@@ -715,7 +715,8 @@ struct cen_bt {
 	u16 tx_head, rx_head, rx_post;
 	u16 le_rx_head, le_rx_post;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
-	bool running, transport_paused;
+	bool running, transport_paused, quiescing, faulted;
+	int fault_work;
 	bool connection_command_supported, connection_status_pending;
 	u16 sync_pending_wire, sync_pending_orig;
 };
@@ -733,6 +734,9 @@ static u32 get_unaligned_le32(const void *p) { u32 v; memcpy(&v, p, 4); return v
 static void put_unaligned_le16(u16 v, void *p) { memcpy(p, &v, 2); }
 static bool skb_queue_empty(const struct sk_buff_head *q) { return q->len == 0; }
 static void schedule_work(struct work_struct *w) { (void)w; reschedules++; }
+static int system_freezable_wq;
+#define HZ 100
+static bool queue_delayed_work(int wq, int *w, unsigned long d) { (void)wq; (void)w; (void)d; return true; }
 static u16 cen_tail(struct cen_bt *bt, u16 ring) { (void)bt; return mock_tail[ring]; }
 static int cen_aux_drain(struct cen_bt *bt, bool repost) { (void)bt; (void)repost; return 0; }
 static int cen_receive_acl(struct cen_bt *bt, const u8 *d, u32 l) { (void)bt; (void)d; (void)l; return 0; }

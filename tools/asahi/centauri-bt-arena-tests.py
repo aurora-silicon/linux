@@ -58,7 +58,8 @@ struct cen_bt {
     uintptr_t dma;
     int lock, io_work, txq, acl_txq, le_txq, sco_txq, iso_txq;
     unsigned int irq_count;
-    bool irq_vectors, running, quiescing, host_quiesced;
+    bool irq_vectors, running, quiescing, host_quiesced, faulted;
+    int fault_work;
     bool hci_registered, ipc_requested, asleep, sleep_registered;
     bool transport_paused, transport_sleep_sent;
     int suspend_error;
@@ -75,6 +76,7 @@ static bool sleep_reboot;
 static void mutex_lock(int *p) { (void)p; }
 static void mutex_unlock(int *p) { (void)p; }
 static void cancel_work_sync(int *p) { *p = 0; }
+static void cancel_delayed_work_sync(int *p) { *p = 0; }
 static void schedule_work(int *p) { *p = 1; }
 static int work_busy(int *p) { return *p; }
 static void skb_queue_purge(int *p) { *p = 0; }
@@ -315,6 +317,7 @@ struct pci_host_bridge { struct device dev; };
 #define HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED 1
 #define HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN 2
 #define INIT_WORK(work, fn) (*(work) = 0)
+#define INIT_DELAYED_WORK(work, fn) (*(work) = 0)
 #define SET_HCIDEV_DEV(hdev, dev) ((void)(hdev), (void)(dev))
 #define dev_err(...) ((void)0)
 #define dev_err_probe(dev, error, ...) (error)
