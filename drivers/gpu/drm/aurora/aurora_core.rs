@@ -5334,6 +5334,19 @@ mod tests {
         }
     }
     #[test]
+    fn test_failed_output_with_live_children() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(6);
+        let (child, stamp) = ok!(slot.push(true));
+        let out = ok!(shim::OutFence::new()).defer();
+        shim::out_resolve(&out, &[child.raw()], Some(EIO));
+        checks!(!shim::fence_is_signaled(out.raw()));
+        eqs!(shim::fence_leaves(&out, &mut [None]) => None,
+             slot.retire_hardirq(stamp, 1) => 1,
+             shim::fence_leaves(&out, &mut [None]) => None,
+             shim::fence_error(out.raw()) => EIO.to_errno());
+    }
+    #[test]
     fn test_out_fence() {
         use kernel::dma_fence::RawDmaFence;
         use shim::{fence_is_signaled as is_sig, fence_leaves as leaves, out_resolve as res};

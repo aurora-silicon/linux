@@ -2304,6 +2304,17 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 				continue;
 			/* @b is non-zero only for @f itself, a kept fence not resolved. */
 			m = aurora_out_expand(f, sub, &b, &s);
+			/* Resolve can publish an error with otherwise healthy children.
+			 * Check again after taking the snapshot under the output lock.
+			 */
+			if (m && READ_ONCE(f->error) < 0) {
+				while (m)
+					dma_fence_put(sub[--m]);
+				dma_fence_put(iter.chain);
+				dma_fence_put(cur);
+				ret = -ECANCELED;
+				goto err_cleanup;
+			}
 			if (!m) {
 				sub[0] = dma_fence_get(f);
 				m = 1;
