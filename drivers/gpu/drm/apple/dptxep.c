@@ -844,8 +844,9 @@ dptxport_call_activate(struct apple_epic_service *service,
 		ret = dcp_tunnel_dpin_activate(dcp, dptx->unit, true);
 		if (ret)
 			dev_err(dcp->dev, "DPTX tunnel activation failed: %d\n", ret);
-		/* T6030 14.7: report a failed tunnel activation to DCP. */
-		if (ret && dcp->fw_compat == DCP_FIRMWARE_V_14_7) {
+		/* T6030 14.7 and firmware 27: report a failed tunnel activation to DCP. */
+		if (ret && (dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    dcp->fw_compat == DCP_FIRMWARE_V_27_0)) {
 			if (reply_size < sizeof(__le32))
 				return -EINVAL;
 			memcpy(reply, data, min(reply_size, data_size));
@@ -953,15 +954,17 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			if (xret)
 				dev_err(service->ep->dcp->dev,
 					"DPTX tunnel crossbar up failed: %d\n", xret);
-			/* T6030 14.7: fail the link config without a crossbar. */
-			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7)
+			/* T6030 14.7 and firmware 27: fail the link config without a crossbar. */
+			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 				ret = xret;
 		} else if (!ret && dptx->link_rate) {
 			dcp_direct_crossbar_link(service->ep->dcp, true);
 		}
 		if (!ret)
 			dcp_hdmi_link_configured(service->ep->dcp, dptx->link_rate);
-		if (ret && service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 &&
+		if (ret && (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 		    service->ep->dcp->dptx_tunnel && reply_size >= sizeof(__le32)) {
 			put_unaligned_le32(1, reply);
 			return 0;
