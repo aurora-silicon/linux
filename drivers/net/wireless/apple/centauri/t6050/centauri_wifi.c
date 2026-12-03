@@ -162,7 +162,7 @@ struct centauri_t6050_wifi {
 	u8 tx_defaults_applied;
 	struct ieee80211_supported_band bands[3];
 	struct ieee80211_channel channels[CEN_CHANNELS];
-	/* The station's HE capabilities per band: 2.4, 5 and 6 GHz. */
+	/* The station's HE and EHT capabilities per band: 2.4, 5 and 6 GHz. */
 	struct ieee80211_sband_iftype_data iftype_data[3];
 	/* The firmware's own reports, read at bring-up (system commands 19 and 8). */
 	u8 hw_channels[REPLY_SIZE], system_caps[REPLY_SIZE];
@@ -1349,8 +1349,10 @@ static void channels_apply(struct centauri_t6050_wifi *wifi)
 			channel->flags |= IEEE80211_CHAN_NO_HT40;
 		if (!channel_entry(list, size, band, 2, channel->hw_value))
 			channel->flags |= IEEE80211_CHAN_NO_80MHZ;
+		/* 320 MHz spans two 160 MHz channels: none without 160. */
 		if (!channel_entry(list, size, band, 3, channel->hw_value))
-			channel->flags |= IEEE80211_CHAN_NO_160MHZ;
+			channel->flags |= IEEE80211_CHAN_NO_160MHZ |
+					  IEEE80211_CHAN_NO_320MHZ;
 		if (!(channel->flags & IEEE80211_CHAN_DISABLED))
 			counted[band]++;
 	}
@@ -1372,21 +1374,150 @@ static void country_set(struct centauri_t6050_wifi *wifi, const u8 country[3])
 }
 
 /*
- * The station's HT, VHT and HE capabilities as the firmware reports them
+ * The size of the PPE thresholds of an EHT capabilities element whose MCS map
+ * field holds @mcs bytes, or -1 when the element is not exactly the size its
+ * fields give.
+ */
+static int eht_elem_ppe_size(const u8 *elem, unsigned int mcs)
+{
+	const struct ieee80211_eht_cap_elem_fixed *fixed =
+		(const void *)(elem + 3);
+	unsigned int len = elem[1] - 1, ppe = 0;
+
+	if (len < sizeof(*fixed) + mcs)
+		return -1;
+	if (fixed->phy_cap_info[5] & IEEE80211_EHT_PHY_CAP5_PPE_THRESHOLD_PRESENT) {
+		if (len < sizeof(*fixed) + mcs + 2)
+			return -1;
+		ppe = ieee80211_eht_ppe_size(get_unaligned_le16(elem + 3 +
+								sizeof(*fixed) +
+								mcs),
+					     fixed->phy_cap_info);
+	}
+	return len == sizeof(*fixed) + mcs + ppe ? ppe : -1;
+}
+
+/*
+ * Read an EHT capabilities element against the HE capabilities it came with.
+ * The size of its MCS map field follows the 5 and 6 GHz channel widths (80,
+ * 160 and 320 MHz, or a 20 MHz-only map without any). Without a 5 or 6 GHz
+ * width it follows 40 MHz on 2.4 GHz instead, when HE lists that, whose map
+ * has the layout of the 80 MHz one. Only an element of exactly the size its
+ * fields give, with widths that build on each other and with spatial streams
+ * both ways in its base MCS range, is taken. Returns the size of the MCS map field, or 0 when
+ * the element is not usable.
+ */
+static unsigned int eht_caps_from_elem(const struct ieee80211_he_cap_elem *he,
+				       const u8 *elem,
+				       struct ieee80211_sta_eht_cap *eht)
+{
+	const struct ieee80211_eht_cap_elem_fixed *fixed =
+		(const void *)(elem + 3);
+	const u8 *map = elem + 3 + sizeof(*fixed);
+	struct ieee80211_he_cap_elem he_5ghz = *he;
+	unsigned int mcs;
+	u8 width;
+	int ppe;
+
+	he_5ghz.phy_cap_info[0] &=
+		~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+		  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G);
+	width = he_5ghz.phy_cap_info[0];
+	if ((width & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G &&
+	     !(width & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G)) ||
+	    (fixed->phy_cap_info[0] & IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ &&
+	     !(width & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)))
+		return 0;
+	mcs = ieee80211_eht_mcs_nss_size(&he_5ghz, fixed, false);
+	/* No 5 or 6 GHz width: 40 MHz on 2.4 GHz picks the 80 MHz layout. */
+	if (mcs == 4 &&
+	    he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G)
+		mcs = 3;
+	ppe = eht_elem_ppe_size(elem, mcs);
+	/* MCS 0-7 in the 20 MHz-only map, MCS 0-9 in the others. */
+	if (ppe < 0 || ppe > sizeof(eht->eht_ppe_thres) ||
+	    !(map[0] & IEEE80211_EHT_MCS_NSS_RX) ||
+	    !(map[0] & IEEE80211_EHT_MCS_NSS_TX))
+		return 0;
+
+	memset(eht, 0, sizeof(*eht));
+	eht->has_eht = true;
+	eht->eht_cap_elem = *fixed;
+	memcpy(&eht->eht_mcs_nss_supp, map, mcs);
+	memcpy(eht->eht_ppe_thres, map + mcs, ppe);
+	return mcs;
+}
+
+/*
+ * Fit the firmware's EHT capabilities to band @band (0 for 2.4 GHz, 1 for 5,
+ * 2 for 6): 160 MHz only where the band's HE capabilities list it, the MCS
+ * maps of the widths left, the 6 GHz duplicate mode on 6 GHz only and the
+ * maximum MPDU length on 2.4 GHz only (5 and 6 GHz take it from VHT and HE).
+ * No band gets 320 MHz: the channel list (channels_apply()) describes widths
+ * up to 160 MHz, so it cannot say which 6 GHz channels take 320 MHz. A band
+ * whose map layout the element does not carry (20 MHz only against a wider
+ * one) gets no EHT.
+ */
+static void eht_band_caps(struct ieee80211_sband_iftype_data *data,
+			  const struct ieee80211_sta_eht_cap *base,
+			  unsigned int base_mcs, unsigned int band)
+{
+	struct ieee80211_sta_eht_cap *eht = &data->eht_cap;
+	u8 *phy = eht->eht_cap_elem.phy_cap_info;
+	bool narrow, base_narrow = base_mcs == 4;
+	unsigned int mcs;
+
+	*eht = *base;
+	phy[0] &= ~IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ;
+	phy[1] &= ~IEEE80211_EHT_PHY_CAP1_BEAMFORMEE_SS_320MHZ_MASK;
+	phy[2] &= ~IEEE80211_EHT_PHY_CAP2_SOUNDING_DIM_320MHZ_MASK;
+	phy[3] &= ~IEEE80211_EHT_PHY_CAP3_SOUNDING_DIM_320MHZ_MASK;
+	phy[6] &= ~IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_320MHZ;
+	phy[7] &= ~(IEEE80211_EHT_PHY_CAP7_NON_OFDMA_UL_MU_MIMO_320MHZ |
+		    IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_320MHZ);
+	if (band != 2)
+		phy[6] &= ~IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP;
+	if (band != 0)
+		eht->eht_cap_elem.mac_cap_info[0] &=
+			~IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK;
+	if (!(data->he_cap.he_cap_elem.phy_cap_info[0] &
+	      IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)) {
+		phy[1] &= ~IEEE80211_EHT_PHY_CAP1_BEAMFORMEE_SS_160MHZ_MASK;
+		phy[2] &= ~IEEE80211_EHT_PHY_CAP2_SOUNDING_DIM_160MHZ_MASK;
+		phy[6] &= ~IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_160MHZ;
+		phy[7] &= ~(IEEE80211_EHT_PHY_CAP7_NON_OFDMA_UL_MU_MIMO_160MHZ |
+			    IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_160MHZ);
+	}
+	mcs = ieee80211_eht_mcs_nss_size(&data->he_cap.he_cap_elem,
+					 &eht->eht_cap_elem, false);
+	narrow = mcs == 4;
+	if (narrow != base_narrow || mcs > base_mcs) {
+		memset(eht, 0, sizeof(*eht));
+		return;
+	}
+	memset((u8 *)&eht->eht_mcs_nss_supp + mcs, 0,
+	       sizeof(eht->eht_mcs_nss_supp) - mcs);
+}
+
+/*
+ * The station's HT, VHT, HE and EHT capabilities as the firmware reports them
  * (system command 8): the HT element at offset 87 of TLV 262, the VHT element
- * (TLV 0xbf) and the HE capabilities element (TLV 0xff). HT applies to 2.4 and
- * 5 GHz, VHT to 5 GHz and HE to all three bands, without 40 MHz on 2.4 GHz
- * where the firmware does not list it and without 160 MHz there. The 6 GHz
- * band capabilities come from the VHT element. A band keeps what it has when
- * its element is missing; without HE, 6 GHz is not registered.
+ * (TLV 0xbf) and the HE and EHT capabilities elements (TLV 0xff each). HT
+ * applies to 2.4 and 5 GHz, VHT to 5 GHz and HE to all three bands, without
+ * 40 MHz on 2.4 GHz where the firmware does not list it and without 160 MHz
+ * there. EHT follows HE, without 320 MHz. The 6 GHz band capabilities come
+ * from the VHT element. A band keeps what it has when its element is
+ * missing; without HE, 6 GHz is not registered and EHT is ignored.
  */
 static bool band_caps_from_firmware(struct centauri_t6050_wifi *wifi)
 {
 	const u8 *caps = wifi->system_caps;
 	const u8 *ht_elem = NULL, *vht_elem = NULL, *he_elem = NULL;
+	const u8 *eht_elem = NULL;
 	size_t size = wifi->system_caps_blob.size, pos = 0, mcs, ppe;
 	struct ieee80211_sta_he_cap base_he = {};
-	unsigned int band;
+	struct ieee80211_sta_eht_cap base_eht = {};
+	unsigned int band, eht_mcs = 0;
 	u32 vht_cap = 0;
 	u8 ampdu_density = 0;
 
@@ -1412,6 +1543,11 @@ static bool band_caps_from_firmware(struct centauri_t6050_wifi *wifi)
 		    value[2] == WLAN_EID_EXT_HE_CAPABILITY &&
 		    ieee80211_he_capa_size_ok(value + 3, value[1] - 1))
 			he_elem = value;
+		if (tag == WLAN_EID_EXTENSION &&
+		    length >= 3 + sizeof(struct ieee80211_eht_cap_elem_fixed) &&
+		    value[0] == WLAN_EID_EXTENSION && value[1] == length - 2 &&
+		    value[2] == WLAN_EID_EXT_EHT_CAPABILITY)
+			eht_elem = value;
 		pos += 4 + length;
 	}
 
@@ -1462,6 +1598,9 @@ static bool band_caps_from_firmware(struct centauri_t6050_wifi *wifi)
 		       he_elem + 3 + sizeof(base_he.he_cap_elem) + mcs,
 		       min(ppe, sizeof(base_he.ppe_thres)));
 	base_he.has_he = true;
+	if (eht_elem)
+		eht_mcs = eht_caps_from_elem(&base_he.he_cap_elem, eht_elem,
+					     &base_eht);
 
 	for (band = 0; band < ARRAY_SIZE(wifi->iftype_data); band++) {
 		struct ieee80211_sband_iftype_data *data =
@@ -1507,6 +1646,8 @@ static bool band_caps_from_firmware(struct centauri_t6050_wifi *wifi)
 					 IEEE80211_HE_6GHZ_CAP_RX_ANTPAT_CONS : 0) |
 				(vht_cap & IEEE80211_VHT_CAP_TX_ANTENNA_PATTERN ?
 					 IEEE80211_HE_6GHZ_CAP_TX_ANTPAT_CONS : 0));
+		if (eht_mcs)
+			eht_band_caps(data, &base_eht, eht_mcs, band);
 		_ieee80211_set_sband_iftype_data(&wifi->bands[band], data, 1);
 	}
 	return true;
