@@ -62,6 +62,8 @@ def main():
                                     'APPLE_PS_PROT_SLICE(s->slice), ~0U,'),
         'prepare-skips-check': ('ret = apple_dart_cio_check(s, false);', 'ret = 0;'),
         'skip-v24-error-enables': ('apple_dart_t8110_enable_errors(s->dart);', '(void)0;'),
+        'leak-gapf-protect': ('if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {',
+                              'if (false) {'),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():

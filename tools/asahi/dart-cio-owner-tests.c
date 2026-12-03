@@ -341,7 +341,15 @@ int main(void)
 	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
 	assert(gapf.value == (BIT(1) | BIT(7)));
 	lose_power();
-	/* After the sleep the slice word reads zero: it is written back. */
+	/* After the sleep the slice word reads zero: restored, protection back off. */
+	gapf.value = 0;
+	assert(!apple_dart_cio_on(&state) && gapf.value == (BIT(1) | BIT(7)));
+	assert(!apple_dart_cio_finish(&state));
+	cases++;
+	/* Active slice lost across sleep: BIT(4) stays restored after wake. */
+	reset_owner(5, false);
+	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
+	lose_power();
 	gapf.value = 0;
 	assert(!apple_dart_cio_on(&state) && gapf.value == (BIT(1) | BIT(4) | BIT(7)));
 	assert(!apple_dart_cio_finish(&state));

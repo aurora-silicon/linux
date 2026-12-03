@@ -354,6 +354,21 @@ int apple_dart_cio_on(struct apple_dart_cio *s)
 		dev_err(s->dart->dev, "CIO DART reopen failed: %d\n", ret);
 		return ret;
 	}
+	/*
+	 * A display DART whose firmware left clock protection off before sleep
+	 * only needed it raised for restore and flush; drop it back so the
+	 * slice returns to its pre-sleep state and later consumer power-downs
+	 * of the shared PMGR domain do not fault.
+	 */
+	if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {
+		ret = apple_dart_cio_gapf(s, false);
+		if (ret) {
+			dev_err(s->dart->dev,
+				"CIO DART slice %u release failed: %d\n",
+				s->slice, ret);
+			return ret;
+		}
+	}
 	s->restored = true;
 	/* TEST (sv6t7): the guard the wake leaves on, until the DART is removed. */
 	regmap_read(s->gapf, APPLE_PS_PROT_SLICE(s->slice), &test_word);
