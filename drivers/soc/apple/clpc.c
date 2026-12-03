@@ -1660,7 +1660,7 @@ static void apple_clpc_e_cap(struct apple_clpc *clpc,
  * cap. Outside the low-power profile, optional board DT ceilings apply while
  * all online CPUs of a cluster are busy across the 100 ms window (with 200 ms
  * release hysteresis), while a faster cluster is busy (slow-cluster cap), and
- * while all-core load holds a faster cluster (sustained SMC package power).
+ * while all-core load holds a faster cluster (sustained CPU rail power).
  */
 static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 {
@@ -2683,8 +2683,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	if (!high_power && clpc->hw->high_power_machine)
 		high_power = of_machine_is_compatible(clpc->hw->high_power_machine);
 	if (((clpc->low_power_khz || high_power) &&
-	     IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) ||
-	    (clpc->sustained_mw && clpc->nr_sustained_keys)) {
+	     IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) || clpc->nr_sustained_keys) {
 		/*
 		 * The SMC is optional: without it (no apple,smc phandle, or a
 		 * kernel without the SMC driver) the low-power profile has only
@@ -2699,29 +2698,24 @@ static int apple_clpc_probe(struct platform_device *pdev)
 					return ret;
 			}
 		}
-		clpc->power_mw = -1;
-	clpc->sustained_power_mw = -1;
-		if ((clpc->low_power_khz || high_power) &&
-		    IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) {
-			/*
-			 * The SMC key whose power reading the low-power profile
-			 * holds at its target: the board's, else PHPC.
-			 */
-			if (!of_property_read_string(dev->of_node, "apple,power-key-id", &key)) {
-				if (strlen(key) != 4)
-					return dev_err_probe(dev, -EINVAL,
-							     "invalid apple,power-key-id \"%s\"\n",
-							     key);
-				clpc->power_key = _SMC_KEY(key);
-			} else {
-				clpc->power_key = SMC_KEY(PHPC);
-			}
-			clpc->gpu_power_cap = of_property_read_bool(dev->of_node,
-								    "apple,low-power-gpu-cap");
-			clpc->high_power = clpc->smc_np && high_power;
-			clpc->low_power_notice = clpc->smc_np && clpc->low_power_khz &&
-				of_property_read_bool(dev->of_node, "apple,low-power-smc-notice");
+		/*
+		 * The SMC key whose power reading the low-power profile holds
+		 * at its target: the board's, else PHPC.
+		 */
+		if (!of_property_read_string(dev->of_node, "apple,power-key-id", &key)) {
+			if (strlen(key) != 4)
+				return dev_err_probe(dev, -EINVAL,
+						     "invalid apple,power-key-id \"%s\"\n", key);
+			clpc->power_key = _SMC_KEY(key);
+		} else {
+			clpc->power_key = SMC_KEY(PHPC);
 		}
+		clpc->gpu_power_cap = of_property_read_bool(dev->of_node,
+							    "apple,low-power-gpu-cap");
+		clpc->power_mw = -1;
+		clpc->high_power = clpc->smc_np && high_power;
+		clpc->low_power_notice = clpc->smc_np && clpc->low_power_khz &&
+			of_property_read_bool(dev->of_node, "apple,low-power-smc-notice");
 	}
 	/* High Power mode alone needs the SMC; without it there is no profile. */
 	has_profile = (clpc->low_power_khz || clpc->high_power) &&
