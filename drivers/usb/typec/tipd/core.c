@@ -16,6 +16,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
 #include <linux/soc/apple/j613-display.h>
+#include <linux/pm_runtime.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/reboot.h>
@@ -4159,6 +4160,115 @@ int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 		return -ENODEV;
 	return tipd_replug_queue(tps, seconds);
 }
+
+/* How long a restarted controller may take to run, after its first second (CD321X_RESET_MS). */
+#define CD321X_RESET_UP_MS	2000
+#define CD321X_RESET_POLL_MS	50
+
+/* 0 once the reset is on its way, or an error with nothing reset. */
+static int cd321x_send_reset(struct tps6598x *tps)
+{
+	char mode[4];
+	u32 val;
+	int ret;
+
+	ret = tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode));
+	if (!ret)
+		ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
+	if (ret)
+		return ret;
+	if (!memcmp(mode, modes[TPS_MODE_DBMA], sizeof(mode)))
+		return -EBUSY;
+
+	ret = tps6598x_exec_cmd_gap(tps, "Gaid", 0, NULL, 0, NULL, 2000, 0,
+				    CD321X_SSPS_READ_GAP_US);
+	/* Another command still runs, or the firmware does not have this one */
+	if (ret == -EBUSY || ret == -EINVAL)
+		return ret;
+	/* A controller that restarts need not answer the reads for the command's end */
+	if (ret)
+		dev_dbg(tps->dev, "reset command: %d\n", ret);
+	return 0;
+}
+
+static int cd321x_wait_reset(struct tps6598x *tps)
+{
+	unsigned long timeout;
+	char mode[4];
+
+	msleep(CD321X_RESET_MS);
+	timeout = jiffies + msecs_to_jiffies(CD321X_RESET_UP_MS);
+	do {
+		if ((!tps->wake || !tps->wake(tps)) &&
+		    !tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode)) &&
+		    (!memcmp(mode, modes[TPS_MODE_APP], sizeof(mode)) ||
+		     !memcmp(mode, modes[TPS_MODE_APP1], sizeof(mode))))
+			return 0;
+		msleep(CD321X_RESET_POLL_MS);
+	} while (time_before(jiffies, timeout));
+	return -ETIMEDOUT;
+}
+
+/**
+ * cd321x_cold_reset - Restart the firmware of a running port's controller ("Gaid")
+ * @tps: The controller
+ *
+ * Asked for through debugfs, for a controller that is stuck. Its partner is detached and attaches
+ * again, and its interrupt mask, system power state, lock and liquid mitigation are back at their
+ * defaults. The port is set up again as after a reset the driver finds out about itself
+ * (cd321x_check_setup()), and what was connected is taken down and connected again from a fresh
+ * read.
+ *
+ * A controller in the "DBMa" debug mode is left alone: the route in it is its owner's, such as
+ * the boot loader's debug link.
+ *
+ * Context: tps->lock held, for several seconds.
+ * Return: 0 once the firmware runs again, or -ETIMEDOUT if it does not in time, with the port to
+ * be set up all the same. Otherwise nothing was reset: -EBUSY for debug mode, a command or a
+ * replug in progress, or system sleep, -EINVAL for a firmware without the command, -EOPNOTSUPP
+ * for other controllers than CD321x and SN201202x, or the error of a controller that can't be
+ * read.
+ */
+int cd321x_cold_reset(struct tps6598x *tps)
+{
+	struct cd321x *cd321x;
+	int ret;
+
+	lockdep_assert_held(&tps->lock);
+	if (tps->data->tps_struct_size < sizeof(*cd321x))
+		return -EOPNOTSUPP;
+	cd321x = container_of(tps, struct cd321x, tps);
+	if (cd321x->pm.phase == CD321X_PM_PREPARED || cd321x->pm.phase == CD321X_PM_REMOVED ||
+	    tps->dbma_at_probe || tipd_debugfs_dbma_held(tps) || work_busy(&tps->replug_work))
+		return -EBUSY;
+
+	/* No idle sleep while the firmware starts */
+	pm_runtime_get_noresume(tps->dev);
+	ret = cd321x_send_reset(tps);
+	if (ret) {
+		pm_runtime_put_autosuspend(tps->dev);
+		return ret;
+	}
+	ret = cd321x_wait_reset(tps);
+	pm_runtime_put_autosuspend(tps->dev);
+
+	if (ret)
+		dev_warn(tps->dev, "controller not up %u ms after its reset\n",
+			 CD321X_RESET_MS + CD321X_RESET_UP_MS);
+	else
+		dev_info(tps->dev, "controller reset\n");
+	cd321x_pm_controller_reset(&cd321x->pm);
+	cd321x->pm.force_reconnect = true;
+	cd321x->state_valid = false;
+	cd321x->wake_apply = false;
+	/* macOS's no-partner state is gone too: a port without a partner gets it as at boot */
+	cd321x->macos_usbw_due = false;
+	cd321x->macos_detached = false;
+	cd321x->macos_boot_detach_done = false;
+	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_cold_reset);
 
 /*
  * SN201202x: a port controller found outside S0 at the probe (in its boot power state) leaves it as

@@ -33,10 +33,11 @@ config TYPEC_TPS6598X_DEBUG_COMMANDS
 	depends on TYPEC_TPS6598X_CORE && DEBUG_FS
 	help
 	  Add a root-only debugfs file, usb/tipd/<device>/command, that sends
-	  a few controller commands (LOCK, DBMa, VDMs, DVEn and DISC) to the
-	  USB Power Delivery controller. Tools such as tuxvdmtool use it to
+	  a few controller commands (LOCK, DBMa, VDMs, DVEn, DISC and Gaid) to
+	  the USB Power Delivery controller. Tools such as tuxvdmtool use it to
 	  send Apple VDMs (reboot, DFU, serial, Debug USB) to a Mac connected
-	  to the port, or to enable the local end of a debug route.
+	  to the port, to enable the local end of a debug route, or to restart
+	  a stuck controller.
 
 	  These commands can disconnect the port or reboot the connected
 	  device. The read-only register file, usb/tipd/<device>/regs, is

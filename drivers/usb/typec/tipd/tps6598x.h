@@ -657,6 +657,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
 		       u32 *data_status);
 void cd321x_revalidate(struct tps6598x *tps);
+int cd321x_cold_reset(struct tps6598x *tps);
 void tipd_usb_wake(struct tps6598x *tps, bool asleep);
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
 			  size_t in_len, const u8 *in_data,
