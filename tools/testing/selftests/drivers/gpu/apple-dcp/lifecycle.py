@@ -34,6 +34,9 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
+    withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
+                if re.search(r'^static \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
     # The DisplayPort hotplug decisions live in cd321x-dp.h when present.
     dp_header = r / 'drivers/usb/typec/tipd/cd321x-dp.h'
     dp = ''
@@ -55,6 +58,7 @@ def disconnect(root):
         ('drivers/gpu/drm/apple/iomfb.c', 'iomfb_pause_presentation'),
         (dcp, 'dcp_external_report_disconnected'),
         (dcp, 'dcp_external_publish_generation'),
+        *((dcp, n) for n in withdraw),
         (dcp, 'dcp_external_stop_locked'),
         (dcp, 'dcp_external_disconnect'),
         (dcp, 'dcp_external_stop_work'),
@@ -139,6 +143,7 @@ struct apple_dcp {
  bool external_stop_deferred; unsigned int external_stop_retries;
  struct delayed_work external_stop_retry_wq;
  bool external_cable, typec_cable_connected, typec_crtc_off, pipe_enabled_h17p;
+ int typec_iomfb_hpd_ready;
  bool external_physically_absent, external_prepared, placeholder_retried;
  int typec_reconnect_tries;
  bool external_hotplug_pending, external_hotplug_connected, quiescing;
@@ -152,6 +157,7 @@ struct apple_dcp {
  bool sleep_v27_torn;
 };
 #define atomic_set(p, v) (*(p) = (v))
+static void __attribute__((unused)) reinit_completion(int *c) { *c = 0; }
 struct platform_device { struct apple_dcp *data; };
 static struct apple_dcp *platform_get_drvdata(struct platform_device *p) { return p->data; }
 static int raw_error, raw_links;
@@ -160,6 +166,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *d, u32 port, bool *waiting)
  if (!raw_error) d->dptxport[0].connected = true;
  return raw_error; }
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
+static int __attribute__((unused)) dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static int __attribute__((unused)) dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; return 0; }
 #define DPTX_RECONNECT_DELAY 500
 static int settle_error, power_error, hpd_error, release_error;
@@ -593,11 +601,11 @@ def bounce(root):
         unit = unit.replace(old, new)
 
     swap(' struct { bool connected; void *service; } dptxport[1];',
-         ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; } dptxport[1];\n'
+         ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; u32 tunnel_drive_count; } dptxport[1];\n'
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted;\n'
-         ' bool typec_work_enabled;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool typec_work_enabled, ext_idle_paused;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -634,7 +642,6 @@ static void mutex_lock(int *m) { (void)m; }
 static void mutex_unlock(int *m) { (void)m; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { (void)d; return false; }
 static bool apple_dp_tunnel_t602x(void) { return false; }
-static void reinit_completion(int *c) { *c = 0; }
 /* The firmware configures the link only while a sink answers it. */
 static unsigned long wait_for_completion_timeout(int *c, unsigned long t)
 { if (link_trains) *c = 1; return *c ? t : 0; }

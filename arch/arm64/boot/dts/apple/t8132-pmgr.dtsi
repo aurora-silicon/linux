@@ -844,6 +844,7 @@
 		#reset-cells = <0>;
 		label = "apcie_sys_st";
 		power-domains = <&ps_ans>, <&ps_apcie_st>;
+		apple,auto-pm;
 	};
 
 	ps_apcie_phy_sw: power-controller@550 {
@@ -853,6 +854,7 @@
 		#reset-cells = <0>;
 		label = "apcie_phy_sw";
 		power-domains = <&ps_apcie_sys_st>, <&ps_apcie_sys_gp>;
+		apple,auto-pm;
 	};
 
 	ps_msr: power-controller@560 {

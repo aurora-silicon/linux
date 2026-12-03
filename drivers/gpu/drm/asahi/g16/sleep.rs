@@ -68,6 +68,10 @@ extern "C" {
         dev: *mut core::ffi::c_void,
         post_suspend: unsafe extern "C" fn(*mut bindings::device),
     ) -> core::ffi::c_int;
+    fn asahi_sleep_pd_suspend_noirq_hold(
+        dev: *mut core::ffi::c_void,
+        hold_firmware: bool,
+    ) -> core::ffi::c_int;
 }
 
 impl Firmware {
@@ -514,10 +518,23 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     }
 }
 
+/// Holds the GPU's attached power domain across `suspend_noirq` whenever firmware stays live
+/// past `suspend_noirq` (always in s2idle, and in firmware-driven sleep while a commit-time stop
+/// is armed).
+unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let hold_firmware = unsafe { sleep_gpu(dev) }.is_some_and(|gpu| {
+        gpu.cfg.sleep_stop == SleepStop::Commit
+            && !gpu.shared.sleep_commit.load(Ordering::Acquire).is_null()
+    });
+    // SAFETY: `dev` is a bound GPU device with sleep_pd initialized at probe.
+    unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold_firmware) }
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
-    suspend_noirq: Some(crate::driver::sleep_suspend_noirq),
+    suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(crate::driver::sleep_resume_noirq),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
