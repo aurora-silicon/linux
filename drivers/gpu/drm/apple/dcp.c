@@ -13616,6 +13616,7 @@ static int dcp_platform_suspend(struct device *dev)
 	 * would keep its state while the commit lowers those parents under it.
 	 */
 	dcp->s2r_park_due = dcp_s2r_park_selected(dcp);
+	dcp->s2r_phys_unheld = dcp->s2r_park_due;
 	if (!dcp->s2r_park_due)
 		dcp_sleep_hold_phys(dcp);
 	/* Last: the steps above still talk to the coprocessor. */
@@ -13727,6 +13728,16 @@ static int dcp_platform_resume(struct device *dev)
 	/* The HDMI output's PHY and crossbar may have lost their setup in sleep. */
 	if (dcp->external_native)
 		dcp_fabric_hdmi_reinit(dcp, "after system sleep");
+	/*
+	 * hw.s2r_park: the PHYs were not held, so a deep sleep took the fixed HDMI output's PHY
+	 * and crossbar down with their power domain, and the crossbar driver keeps no state
+	 * across it. Set them up again, a display attached or not, as main does after a deep
+	 * sleep for an s2r_ext DCP. Also after a sleep given up: there it only repeats the
+	 * setup.
+	 */
+	else if (dcp->s2r_phys_unheld)
+		dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
+	dcp->s2r_phys_unheld = false;
 	/* Before the HPD IRQ comes back: an edge from now on is replayed. */
 	if (dcp->hdmi_hpd_irq)
 		dcp_hdmi_unplugged_in_sleep(dcp);
