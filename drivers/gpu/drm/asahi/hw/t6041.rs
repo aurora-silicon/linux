@@ -64,7 +64,8 @@ pub(super) const BASE: Config = Config {
 };
 
 /// The 40-core M4 Max. 25F84 runs this configuration; 25G83 runs [`CONFIG_25G83`], 26B123 runs
-/// [`BASE`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and 26B123.
+/// [`CONFIG_26B123`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and
+/// 26B123.
 pub(crate) const CONFIG: Config = Config {
     firmware: fw::variant::Firmware::Identified(&BUILDS),
     ..BASE
@@ -83,7 +84,7 @@ const BUILDS: [fw::variant::Build; 5] = [
         ..BUILD_25G83_32CORE
     },
     fw::variant::Build {
-        config: Some(&BASE),
+        config: Some(&CONFIG_26B123),
         ..BUILD_26B123
     },
     fw::variant::Build {
@@ -319,6 +320,13 @@ const CONFIG_25G83: Config = Config {
     reserved_slots: &[],
     chip: Some(&CHIP_25G83),
     firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
+    // The GPU is restarted after a real sleep, as on the 32-core part.
+    sleep_restart: true,
+    ..BASE
+};
+
+/// The 40-core M4 Max on 26B123: the 25F84 configuration.
+const CONFIG_26B123: Config = Config {
     // The GPU is restarted after a real sleep, as on the 32-core part.
     sleep_restart: true,
     ..BASE

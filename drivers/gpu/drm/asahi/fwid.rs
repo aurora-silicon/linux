@@ -615,8 +615,11 @@ mod tests {
         assert_eq!(g83_32.windows.len(), map.len());
         let b123_40 = builds[3].config.unwrap();
         assert_eq!(b123_40.core_layout.cores, Some((4, 40)));
+        // Both restart the GPU after a real sleep; without it every deep sleep is refused.
+        assert!(b123_40.sleep_restart);
         let b123_32 = builds[4].config.unwrap();
         assert_eq!(b123_32.core_layout.cores, Some((4, 32)));
+        assert!(b123_32.sleep_restart);
         assert_eq!(b123_32.windows.len(), map.len());
     }
 
