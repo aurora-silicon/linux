@@ -260,6 +260,37 @@ pub(crate) struct Identity {
     measured: Option<(Records, [u8; 32])>,
 }
 
+/// Where an image-info header can be in TEXT: the 14.x images, and the later ones.
+const IMAGE_INFO: [usize; 2] = [0x4200, 0x200];
+
+/// The UUID in `text`'s image-info header (a branch, the magic `uuid`, version 5), if it has one.
+fn image_uuid(text: &[u8]) -> Option<&[u8; 16]> {
+    IMAGE_INFO.into_iter().find_map(|at| {
+        let header = text.get(at..at + 0x24)?;
+        (header[4..12] == *b"uuid\x05\0\0\0")
+            .then(|| header[0x14..].try_into().ok())
+            .flatten()
+    })
+}
+
+/// The UUID of a loaded image, as a load command or the original ADT prints it.
+struct Uuid<'a>(Option<&'a [u8; 16]>);
+
+impl fmt::Display for Uuid<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(uuid) = self.0 else {
+            return f.write_str("unknown");
+        };
+        for (i, b) in uuid.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                f.write_str("-")?;
+            }
+            write!(f, "{:02X}", b)?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TEXT {:#x} DATA {:#x}", self.text_size, self.data_size)?;
@@ -299,15 +330,20 @@ pub(crate) fn identify(
             dev_err!(dev, "GPU firmware TEXT changed while it was measured\n");
         }
     })?;
-    if let Some(build) = measured.find(builds) {
+    let found = measured.find(builds);
+    // Normalized as the build it is, else as `identity()` reports an unknown one.
+    let identity = measured.identity(found.map_or(builds, core::slice::from_ref));
+    dev_info!(
+        dev,
+        "GPU firmware image: UUID {}, {}\n",
+        Uuid(image_uuid(&measured.text)),
+        identity
+    );
+    if let Some(build) = found {
         dev_info!(dev, "GPU firmware build: {}\n", build.name);
         return Ok(build);
     }
-    dev_err!(
-        dev,
-        "unsupported GPU firmware build: {}\n",
-        measured.identity(builds)
-    );
+    dev_err!(dev, "unsupported GPU firmware build: {}\n", identity);
     for build in builds {
         dev_err!(dev, "supported: {}\n", build.name);
     }
@@ -422,6 +458,23 @@ mod tests {
         assert_eq!(digest_at(&mut image, &[[0, 32]], &[]), None);
         assert_eq!(image, original);
         assert!(Records::find(&image).is_none());
+    }
+
+    #[test]
+    fn the_image_uuid_is_read_from_either_header() {
+        let uuid: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+        for at in IMAGE_INFO {
+            let mut text = KVVec::from_elem(0u8, 0x4300, GFP_KERNEL).unwrap();
+            assert!(image_uuid(&text).is_none());
+            text[at + 4..at + 12].copy_from_slice(b"uuid\x05\0\0\0");
+            text[at + 0x14..at + 0x24].copy_from_slice(&uuid);
+            assert_eq!(image_uuid(&text), Some(&uuid));
+            // Another header version, and a TEXT that ends inside the header.
+            text[at + 8] = 6;
+            assert!(image_uuid(&text).is_none());
+            text[at + 8] = 5;
+            assert!(image_uuid(&text[..at + 0x23]).is_none());
+        }
     }
 
     fn measured(

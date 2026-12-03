@@ -649,15 +649,14 @@ pub(crate) fn admit(
             dev_err!(dev, "native display not admitted: {:?}\n", e);
         }
     })?;
-    let adt = adt::read(dev, cfg)
+    let regions = adt::regions(dev, cfg)
         .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
-    crate::fwid::identify(
-        dev,
-        adt.text.clone(),
-        adt.data.end - adt.data.start,
-        cfg.firmware,
-    )
-    .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    // Name the loaded image before the tree's performance data can be refused.
+    let (text, data_size) = regions.image();
+    crate::fwid::identify(dev, text, data_size, cfg.firmware)
+        .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    let adt = adt::read(dev, cfg, regions)
+        .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
     dev_info!(
         dev,
         "M4: firmware identity accepted ({} layout)\n",
