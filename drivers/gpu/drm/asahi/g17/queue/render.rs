@@ -590,10 +590,7 @@ impl Pair {
             m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
                 self.board)?;
         let deflake_layout = self.deflake;
-        let owners = self.memory.owners()?;
-        self.memory
-            .target
-            .ensure_capacity(alloc.dev, packet.context.vm(), &layout, &owners)?;
+        self.memory.ensure_target(alloc, packet.context.vm(), &layout)?;
         let target = self.memory.target.prepare(ordinal, &layout)?;
         let scene = self.memory.manager.prepare_scene(ordinal)?;
         self.memory

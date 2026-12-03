@@ -790,12 +790,19 @@ impl Memory {
             self.timestamps.dword(offset + 24)?.load(Ordering::Relaxed),
         ])
     }
-    pub(super) fn owners(&self) -> Result<KVec<Option<u64>>> {
-        let mut owners = KVec::with_capacity(self.generation_count, GFP_KERNEL)?;
-        for generation in &self.generations {
-            owners.push(generation.as_ref().and_then(|g| g.ordinal()), GFP_KERNEL)?;
-        }
-        Ok(owners)
+    /// Grows the target objects to fit `layout`. A render that fits allocates nothing here: a
+    /// replay prepares under the device lock, and an allocation failure would fail its groups.
+    pub(super) fn ensure_target(
+        &mut self,
+        alloc: &Allocator<'_>,
+        vm: &mmu::Vm,
+        layout: &target::Layout,
+    ) -> Result<bool> {
+        let owners = self
+            .generations
+            .iter()
+            .map(|generation| generation.as_ref().and_then(|g| g.ordinal()));
+        self.target.ensure_capacity(alloc.dev, vm, layout, owners)
     }
     pub(super) fn retire(&mut self, ordinal: u64) -> Result {
         if !self.owns(ordinal) {

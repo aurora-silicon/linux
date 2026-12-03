@@ -476,7 +476,7 @@ impl Target {
         dev: &AsahiDrmDevice,
         vm: &mmu::Vm,
         layout: &Layout,
-        owners: &[Option<u64>],
+        owners: impl ExactSizeIterator<Item = Option<u64>> + Clone,
     ) -> Result<bool> {
         let tpc = layout.tpc_capacity()?;
         let stride = layout.record_stride()?;
@@ -490,7 +490,7 @@ impl Target {
                 dev,
                 vm,
                 tpc,
-                owners,
+                owners.clone(),
                 self.m5.then_some(PairObject::Tpc),
             )?;
             self.tpc_stride = tpc;
@@ -500,7 +500,9 @@ impl Target {
         if meta > self.meta_stride {
             let size = meta.checked_mul(self.depth).ok_or(EOVERFLOW)?;
             match self.meta.as_mut() {
-                Some(old) => Self::replace(&mut self.retired, old, dev, vm, size, owners, None)?,
+                Some(old) => {
+                    Self::replace(&mut self.retired, old, dev, vm, size, owners.clone(), None)?
+                }
                 None => self.meta = Some(Object::new(dev, vm, size, None)?),
             }
             self.meta_stride = meta;
@@ -528,15 +530,15 @@ impl Target {
         dev: &AsahiDrmDevice,
         vm: &mmu::Vm,
         size: usize,
-        owners: &[Option<u64>],
+        owners: impl ExactSizeIterator<Item = Option<u64>> + Clone,
         m5: Option<PairObject>,
     ) -> Result {
-        let retain = owners.iter().any(Option::is_some);
+        let retain = owners.clone().any(|owner| owner.is_some());
         let retained_owners = if retain {
             retired.reserve(1, GFP_KERNEL)?;
             let mut copy = KVec::with_capacity(owners.len(), GFP_KERNEL)?;
             for owner in owners {
-                copy.push(*owner, GFP_KERNEL)?;
+                copy.push(owner, GFP_KERNEL)?;
             }
             Some(copy)
         } else {
