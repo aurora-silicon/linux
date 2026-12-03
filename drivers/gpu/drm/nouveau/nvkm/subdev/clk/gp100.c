@@ -7,7 +7,7 @@
  * clock muxes (0x132844, 0x137160, 0x1371d0).
  */
 #define gp100_clk(p) container_of((p), struct gp100_clk, base)
-#include "priv.h"
+#include "gp100.h"
 
 #include <linux/delay.h>
 #include <linux/jiffies.h>
@@ -71,11 +71,11 @@
 
 /* Matches nvkm_therm_temp_set_defaults() down-clock threshold if VBIOS omits it. */
 #define GP100_THERM_DEFAULT_THROTTLE_C	95
-#define GP100_GPC2CLK_MIN_KHZ		400000
 #define GP100_GUARD_POLL_MS		1000
 
 enum gp100_clk_apply_mode {
 	GP100_APPLY_MANUAL,
+	GP100_APPLY_AUTO,
 	GP100_APPLY_GUARD,
 };
 
@@ -90,6 +90,7 @@ struct gp100_clk {
 	struct mutex lock; /* serializes TRIM counter and mux accesses */
 	struct delayed_work guard_work;
 	bool guard_active;
+	struct gp100_devfreq *devfreq;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
 	bool gpc_writable;
@@ -110,7 +111,7 @@ struct gp100_clk {
 	u32 staged_req_khz;
 };
 
-static bool
+bool
 gp100_clk_is_pinned(struct nvkm_clk *base)
 {
 	int ustate = power_supply_is_system_supplied()
@@ -545,6 +546,8 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	if (!clk->gpc_writable || !clk->boot_saved)
 		return -EOPNOTSUPP;
 
+	if (mode == GP100_APPLY_AUTO && gp100_clk_is_pinned(&clk->base))
+		return -EBUSY;
 	if (mode == GP100_APPLY_GUARD && clk->cur_khz &&
 	    plan->khz >= clk->cur_khz)
 		return 0;
@@ -611,10 +614,11 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	return 0;
 }
 
-static void
-gp100_clk_enforce_guard(struct gp100_clk *clk)
+void
+gp100_clk_enforce_guard(struct nvkm_clk *base)
 {
-	struct nvkm_device *device = clk->base.subdev.device;
+	struct gp100_clk *clk = gp100_clk(base);
+	struct nvkm_device *device = base->subdev.device;
 	struct nvkm_bios *bios = device->bios;
 	struct gp100_clk_plan plan;
 	u32 cur_khz, ceiling_khz = 0;
@@ -625,7 +629,7 @@ gp100_clk_enforce_guard(struct gp100_clk *clk)
 
 	if (!clk->gpc_writable || !clk->sppll0_khz || !clk->boot_saved)
 		goto out_unlock;
-	if (!clk->reclocked && !gp100_clk_is_pinned(&clk->base))
+	if (!clk->reclocked && !gp100_clk_is_pinned(base))
 		goto out_unlock;
 
 	cur_khz = clk->cur_khz;
@@ -667,7 +671,7 @@ gp100_clk_guard_work(struct work_struct *work)
 	if (!READ_ONCE(clk->guard_active))
 		return;
 
-	gp100_clk_enforce_guard(clk);
+	gp100_clk_enforce_guard(&clk->base);
 
 	if (READ_ONCE(clk->guard_active))
 		schedule_delayed_work(&clk->guard_work,
@@ -799,6 +803,7 @@ gp100_clk_init(struct nvkm_clk *base)
 		WRITE_ONCE(clk->guard_active, true);
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
+		gp100_devfreq_init(base, &clk->devfreq);
 		if (gp100_clk_is_pinned(base))
 			nvkm_clk_pwrsrc(device);
 	}
@@ -811,6 +816,7 @@ gp100_clk_fini(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
 
+	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
 	cancel_delayed_work_sync(&clk->guard_work);
 	gp100_clk_restore_boot(clk);
@@ -869,6 +875,56 @@ gp100_clk_tidy(struct nvkm_clk *base)
 	mutex_lock(&clk->lock);
 	clk->staged_valid = false;
 	mutex_unlock(&clk->lock);
+}
+
+int
+gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	struct gp100_clk_plan plan;
+	int ret;
+
+	mutex_lock(&clk->lock);
+
+	if (gp100_clk_is_pinned(base)) {
+		mutex_unlock(&clk->lock);
+		return -EBUSY;
+	}
+
+	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, &plan);
+	if (!ret)
+		ret = gp100_clk_apply_plan_locked(clk, &plan, GP100_APPLY_AUTO);
+
+	mutex_unlock(&clk->lock);
+
+	if (!ret && actual_khz)
+		*actual_khz = plan.khz;
+
+	return ret;
+}
+
+u32
+gp100_clk_boot_gpc_khz(struct nvkm_clk *base)
+{
+	return gp100_clk(base)->boot_gpc_khz;
+}
+
+u32
+gp100_clk_sppll0_khz(struct nvkm_clk *base)
+{
+	return gp100_clk(base)->sppll0_khz;
+}
+
+u32
+gp100_clk_max_gpc_khz(struct nvkm_clk *base)
+{
+	return gp100_clk(base)->hw_max_khz;
+}
+
+struct gp100_devfreq *
+gp100_clk_get_devfreq(struct nvkm_clk *base)
+{
+	return gp100_clk(base)->devfreq;
 }
 
 /*
