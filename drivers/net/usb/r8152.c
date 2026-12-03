@@ -2355,7 +2355,7 @@ static void intr_callback(struct urb *urb)
 
 resubmit:
 	res = usb_submit_urb(urb, GFP_ATOMIC);
-	if (res == -ENODEV) {
+	if (res == -ENODEV || res == -ESHUTDOWN) {
 		rtl_set_unplug(tp);
 		netif_device_detach(tp->netdev);
 	} else if (res) {
@@ -3183,7 +3183,7 @@ static void tx_bottom(struct r8152 *tp)
 		if (!res)
 			continue;
 
-		if (res == -ENODEV) {
+		if (res == -ENODEV || res == -ESHUTDOWN) {
 			rtl_set_unplug(tp);
 			netif_device_detach(netdev);
 		} else {
