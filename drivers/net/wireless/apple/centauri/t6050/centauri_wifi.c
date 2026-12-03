@@ -3451,7 +3451,7 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	u8 bssid[ETH_ALEN];
 	int stage = -1, ret;
 	u16 status;
-	bool leave;
+	bool leave, present = false;
 
 	if (!wifi || !wifi->netdev ||
 	    wifi->netdev->reg_state != NETREG_REGISTERED) {
@@ -3462,11 +3462,23 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	WRITE_ONCE(wifi->scan_abort, true);
 	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
-	/* No BAR read while the link may be down for a host sleep. */
-	leave = wifi->connected && wifi->configured && !wifi->command_failed &&
+	/*
+	 * No BAR read while the link may be down for a host sleep. Not gated
+	 * on connected: a join aborted above may already have associated in
+	 * the firmware. With no BSS the firmware answers 326.
+	 */
+	leave = wifi->configured && !wifi->command_failed &&
 		!wifi->pm_prepared && !wifi->host_sleep_sent &&
 		!READ_ONCE(wifi->stopping) &&
 		!READ_ONCE(wifi->transport_paused);
+	/*
+	 * After a link loss the host refuses config reads but not MMIO; check
+	 * through config space that Alpha answers before reading its BAR.
+	 */
+	if (leave) {
+		present = pci_device_is_present(wifi->a.pdev);
+		leave = present;
+	}
 	if (leave) {
 		stage = readl(wifi->a.bar + 8);
 		leave = stage == 2;
@@ -3474,11 +3486,11 @@ void centauri_t6050_wifi_leave(struct centauri_t6050 *c)
 	ether_addr_copy(bssid, wifi->bssid);
 	if (!leave)
 		dev_info(dev,
-			 "Wi-Fi leave without deauth: connected=%d configured=%d failed=%d pm=%d host_sleep=%d stopping=%d paused=%d stage=%d\n",
+			 "Wi-Fi leave without deauth: connected=%d configured=%d failed=%d pm=%d host_sleep=%d stopping=%d paused=%d present=%d stage=%d\n",
 			 wifi->connected, wifi->configured,
 			 wifi->command_failed, wifi->pm_prepared,
 			 wifi->host_sleep_sent, READ_ONCE(wifi->stopping),
-			 READ_ONCE(wifi->transport_paused), stage);
+			 READ_ONCE(wifi->transport_paused), present, stage);
 	mutex_unlock(&wifi->lock);
 	if (leave) {
 		ret = disconnect_bss(wifi, wifi->netdev,
