@@ -951,19 +951,19 @@ static void cd321x_reset_by_driver_test(struct kunit *test)
 	for (i = 0; i < CD321X_RESUME_ATTEMPTS + 1; i++)
 		KUNIT_ASSERT_EQ(test, cd321x_setup_run(&pm, 1, 0x602,
 						    &cd321x_fake_setup_ops, &f), -EIO);
-	cd321x_pm_controller_reset(&pm);
+	cd321x_setup_restart(&pm);
 	KUNIT_EXPECT_EQ(test, cd321x_setup_run(&pm, 0, 0x602,
 						    &cd321x_fake_setup_ops, &f), 1);
 	KUNIT_EXPECT_FALSE(test, pm.setup_pending);
 
 	/* A sleeping port gets them on its resume, one not ready yet once it is. */
 	cd321x_pm_prepare(&pm);
-	cd321x_pm_controller_reset(&pm);
+	cd321x_setup_restart(&pm);
 	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, 0U);
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_resume(&pm));
 	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);
 	cd321x_pm_init(&pm);
-	cd321x_pm_controller_reset(&pm);
+	cd321x_setup_restart(&pm);
 	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, 0U);
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_ready(&pm));
 	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);

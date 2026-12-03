@@ -2091,7 +2091,7 @@ static void cd321x_rearm_recover_contract(struct cd321x *cd321x)
 	if (ms < CD321X_CONTRACT_MS)
 		dev_info(tps->dev, "debug link: contract back %d ms after reset %u\n",
 			 CD321X_RESET_MS + ms, cd321x->rearm_resets);
-	cd321x_pm_controller_reset(&cd321x->pm);
+	cd321x_setup_restart(&cd321x->pm);
 	cd321x->reset_by_cut = true;
 	cd321x->state_valid = false;
 	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
@@ -4257,7 +4257,7 @@ int cd321x_cold_reset(struct tps6598x *tps)
 			 CD321X_RESET_MS + CD321X_RESET_UP_MS);
 	else
 		dev_info(tps->dev, "controller reset\n");
-	cd321x_pm_controller_reset(&cd321x->pm);
+	cd321x_setup_restart(&cd321x->pm);
 	cd321x->pm.force_reconnect = true;
 	cd321x->state_valid = false;
 	cd321x->wake_apply = false;

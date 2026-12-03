@@ -59,18 +59,6 @@ static inline void cd321x_pm_new_connection(struct cd321x_pm_state *pm)
 	pm->provider_busy = false;
 }
 
-/*
- * The controller was reset: set it up again, with a whole budget of attempts.
- * A port that initializes or sleeps gets them once it is ready or resumes.
- */
-static inline void cd321x_pm_controller_reset(struct cd321x_pm_state *pm)
-{
-	pm->setup_pending = true;
-	pm->setup_attempts_left = pm->phase == CD321X_PM_PREPARED ||
-				  pm->phase == CD321X_PM_INITIALIZING ?
-				  0 : CD321X_RESUME_ATTEMPTS;
-}
-
 static inline void cd321x_pm_init(struct cd321x_pm_state *pm)
 {
 	pm->phase = CD321X_PM_INITIALIZING;
