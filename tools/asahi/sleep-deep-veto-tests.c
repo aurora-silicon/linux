@@ -220,7 +220,7 @@ static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio
 {
 	/* Under both of the port's locks, as the teardown looks it up. */
 	assert(acio->lock.held && acio->pcie_tunnel_lock.held);
-	if (!tunnel_host_found)
+	if (!acio->pcie_tunnel_populated || !tunnel_host_found)
 		return NULL;
 	tunnel_refs++;
 	return &tunnel_host;
@@ -329,7 +329,8 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "disk in use behind the port: s2idle");
 	acio.pcie_tunnel_populated = false;
 	acio.pcie_tunnel_requested = true;
-	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "tunnel asked for, not up yet: s2idle");
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "tunnel asked for, not up yet: deep");
+	acio.pcie_tunnel_populated = true;
 	tunnel_host_found = false;
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "no tunnelled host: deep");
 	tunnel_host_found = true;

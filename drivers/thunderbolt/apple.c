@@ -4638,8 +4638,6 @@ static bool apple_cio_deep_vetoed(struct device *dev)
 	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return false;
 	guard(mutex)(&acio->pcie_tunnel_lock);
-	if (!READ_ONCE(acio->pcie_tunnel_requested) && !acio->pcie_tunnel_populated)
-		return false;
 	pcie = apple_cio_find_pcie_tunnel(acio);
 	if (pcie) {
 		ret = apple_pcie_tunnel_removable(&pcie->dev, false);
