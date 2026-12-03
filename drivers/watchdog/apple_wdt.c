@@ -31,29 +31,22 @@
  * reconfig register, WD1 triggers a normal machine reset via
  * APPLE_WDT_CTRL_RESET_EN when CUR_TIME >= BITE_TIME.
  *
- * On SoCs with simple-reconfig-wdog-support the runtime reset path depends
- * on firmware wdt-version (AppleARMWatchdogTimer):
+ * On SoCs with a "reconfig" routing register the runtime reset path depends
+ * on the generation:
  *
- *  version 2 (t6041): the AP watchdog is the SMC deadline at
- *  aon-misc+0x08 (wdt reg[2], AON_AP_DEADLINE). Firmware
- *  _armWatchdogMechanism writes (continuous time + timeout) in
- *  seconds. The SMC 1 s timer enters the AP-watchdog-logger when SMC
- *  uptime > deadline - 1, then bites the AP WDT block (PMU reset_in_1).
- *  A write of 0 disarms (the SMC and Linux sleep.c both zero it).
- *  WD2 bark is the sleep/ICC reconfig path (enableAONWatchdogForReconfig),
- *  not the runtime cold-reset route.
+ *  With an optional "deadline" register (t6041): the AP watchdog is the SMC
+ *  deadline, an absolute time in seconds of the continuous timer. The SMC
+ *  checks it once a second and resets the AP once its uptime passes
+ *  deadline - 1. Writing 0 disarms it (the SMC and the sleep driver both
+ *  zero it). The WD2 bark there only serves the sleep reconfig path, not
+ *  the runtime cold-reset route.
  *
- *  version > 2: _armWatchdogMechanism programs WD2 bark (IRQ_EN, BITE
- *  unused) and _writeApWatchdogConfiguration sets reconfig bit 4
- *  (bits 5:4 = 01) as the runtime route.
+ *  Without one (t6050 and later): WD2 bark (IRQ_EN, BITE unused) with
+ *  reconfig bits 5:4 = 01 is the runtime route.
  *
- * _writeApWatchdogConfiguration replaces the low 8 bits of the reconfig
- * register: bit 0 = halt-on-expiration, bit 3 if !AWL, bit 4 only when
- * version > 2. Linux never sets the halt bit.
- *
- * AON_AP_DEADLINE is aon-misc+0x08 and AON_WDT_SLEEP / reconfig is
- * aon-misc+0x2c, so deadline_pa = reconfig_pa - 0x24. That layout is
- * already used by the sleep driver; it is not a T6040 special case.
+ * The firmware owns the low 8 bits of the reconfig register: bit 0 =
+ * halt-on-expiration, bit 3 if !AWL, bit 4 only on the WD2 route. Linux
+ * never sets the halt bit.
  *
  * APPLE_WDT_WDx_CUR_TIME is a simple counter incremented for each tick of the
  * reference clock. It can also be overwritten to any value.
@@ -80,8 +73,7 @@
 #define APPLE_WDT_CTRL_RESET_EN		BIT(2)
 
 /*
- * Reconfig (aon-misc+0x2c) low-8-bit policy from
- * AppleARMWatchdogTimer::_writeApWatchdogConfiguration. Bits 8+ are
+ * Reconfig low-8-bit policy, as the firmware programs it. Bits 8+ are
  * preserved, including bit 17 (SMC ignores the WD2 IRQ when it is set).
  */
 #define APPLE_WDT_RECONFIG_LOW_MASK	0xff
@@ -90,10 +82,7 @@
 #define APPLE_WDT_RECONFIG_MASK		GENMASK(5, 4)
 #define APPLE_WDT_RECONFIG_WD2		BIT(4)
 
-/* aon-misc+0x2c minus aon-misc+0x08 */
-#define APPLE_WDT_DEADLINE_OFF_FROM_RECONFIG	0x24
-
-/* ~40 ms bark delay before version>2 simple-reconfig cold reset */
+/* ~40 ms bark delay before a WD2 simple-reconfig cold reset */
 #define APPLE_WDT_REBOOT_DELAY_MS	40
 
 #define APPLE_WDT_TIMEOUT_DEFAULT	30
@@ -109,35 +98,9 @@ struct apple_wdt {
 	struct watchdog_device wdd;
 	void __iomem *regs;
 	void __iomem *reconfig;
-	void __iomem *deadline;	/* AON_AP_DEADLINE, wdt-version 2 */
+	void __iomem *deadline;	/* optional SMC AP deadline */
 	unsigned long clk_rate;
-	u8 wdt_version;
 	bool hib_backstop;
-};
-
-/*
- * Simple-reconfig physical address, used only when the DT has no named
- * "reconfig" resource. Addresses are the AON_WDT_SLEEP / wdt-aux + 0x2c
- * register already documented by the sleep driver for that SoC.
- * wdt_version is the firmware wdt-version for that compatible (0 = unknown;
- * keep the version>2 WD2 bark path).
- */
-struct apple_wdt_match {
-	u64 reconfig_pa;
-	u8 wdt_version;
-};
-
-static const struct apple_wdt_match apple_wdt_t6041 = {
-	.reconfig_pa = 0x50833002c,
-	.wdt_version = 2, /* t6041, firmware wdt-version 2 */
-};
-
-static const struct apple_wdt_match apple_wdt_t6050 = {
-	.reconfig_pa = 0x28833002c,
-};
-
-static const struct apple_wdt_match apple_wdt_t8142 = {
-	.reconfig_pa = 0x3882b802c,
 };
 
 static unsigned int hibernation_restore_timeout =
@@ -155,7 +118,7 @@ static struct apple_wdt *to_apple_wdt(struct watchdog_device *wdd)
 
 static bool apple_wdt_use_smc_deadline(const struct apple_wdt *wdt)
 {
-	return wdt->deadline && wdt->wdt_version == 2;
+	return wdt->deadline;
 }
 
 static u32 apple_wdt_timeout_ticks(struct apple_wdt *wdt, unsigned int s)
@@ -177,7 +140,7 @@ static void apple_wdt_write_ap_config(struct apple_wdt *wdt, u32 lo)
 static void apple_wdt_enable_reconfig(struct apple_wdt *wdt)
 {
 	/*
-	 * Version > 2: replace the low 8 bits with !AWL | bit 4, preserving
+	 * WD2 route: replace the low 8 bits with !AWL | bit 4, preserving
 	 * bits 8+. Do not RMW only bits 5:4, which can leave a leftover
 	 * halt-on-expiration bit.
 	 */
@@ -241,15 +204,12 @@ static void apple_wdt_wd2_arm(struct apple_wdt *wdt, u32 bark_ticks)
 	/*
 	 * Disarm WD2, program safe BITE/CUR/BARK, and clear any latched
 	 * IRQ_STATUS before routing WD2 bark to cold reset and enabling IRQ_EN.
+	 * Drain the disarm first: while IRQ_EN is set the block ignores a
+	 * CUR_TIME update, and a sleep or hibernation restore re-programs an
+	 * already-running counter (start and ping use the same sequence).
 	 * Read back WD2_CTRL to order the watchdog-block writes before touching
 	 * the separate AON reconfig mapping; apple_wdt_enable_reconfig() reads
 	 * back reconfig before the final IRQ_EN write.
-	 */
-	/*
-	 * Disarm first and drain that write: while IRQ_EN is set the block
-	 * ignores a CUR_TIME update, and a posted disarm is not enough.
-	 * A sleep or hibernation restore has to re-program an already-running
-	 * counter; the same sequence is used at start and at ping.
 	 */
 	writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 	(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -269,7 +229,7 @@ static int apple_wdt_start(struct watchdog_device *wdd)
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 
 	/*
-	 * Everyday systemd pings stay on WD1 for wdt-version 2. The SMC
+	 * Everyday systemd pings stay on WD1 next to an SMC deadline. The SMC
 	 * deadline is only the hibernation/restart backstop; programming
 	 * it from start() would also make a timebase mistake take the
 	 * machine down on first /dev/watchdog0 open.
@@ -517,21 +477,20 @@ static void apple_wdt_sleep_unregister(void *data)
 }
 
 static int apple_wdt_map_deadline(struct device *dev, struct apple_wdt *wdt,
-				  u64 reconfig_pa)
+				  const struct resource *res)
 {
-	u64 deadline_pa = reconfig_pa - APPLE_WDT_DEADLINE_OFF_FROM_RECONFIG;
-
-	wdt->deadline = devm_ioremap(dev, deadline_pa, sizeof(u32));
+	if (resource_size(res) < sizeof(u32))
+		return -EINVAL;
+	wdt->deadline = devm_ioremap(dev, res->start, resource_size(res));
 	if (!wdt->deadline)
 		return -ENOMEM;
-	dev_info(dev, "SMC AP deadline at %#llx (aon-misc+0x08, wdt-version %u)\n",
-		 (unsigned long long)deadline_pa, wdt->wdt_version);
+	dev_info(dev, "SMC AP deadline at %pR\n", res);
 	return 0;
 }
 
 /*
- * The hibernation backstop: on wdt-version 2 the SMC AP deadline, on later
- * versions WD2 on the simple-reconfig cold-reset route, for
+ * The hibernation backstop: the SMC AP deadline where the DT provides one,
+ * otherwise WD2 on the simple-reconfig cold-reset route, for
  * hibernation_restore_timeout seconds.
  */
 static int apple_wdt_hib_arm(void)
@@ -612,8 +571,7 @@ static void apple_wdt_hib_unregister(void *data)
 static int apple_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct resource *wdt_res, *reconfig_res;
-	const struct apple_wdt_match *match;
+	struct resource *wdt_res, *reconfig_res, *deadline_res;
 	struct apple_wdt *wdt;
 	struct clk *clk;
 	u32 wdt_ctrl;
@@ -627,10 +585,6 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(wdt->regs))
 		return PTR_ERR(wdt->regs);
 
-	match = of_device_get_match_data(dev);
-	if (match)
-		wdt->wdt_version = match->wdt_version;
-
 	reconfig_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "reconfig");
 	if (reconfig_res) {
 		if (resource_size(reconfig_res) < sizeof(u32))
@@ -639,24 +593,14 @@ static int apple_wdt_probe(struct platform_device *pdev)
 					     resource_size(reconfig_res));
 		if (!wdt->reconfig)
 			return -ENOMEM;
-		if (wdt->wdt_version == 2) {
-			ret = apple_wdt_map_deadline(dev, wdt, reconfig_res->start);
-			if (ret)
-				return ret;
-		}
-	} else if (match && match->reconfig_pa) {
-		wdt->reconfig = devm_ioremap(dev, match->reconfig_pa,
-					     sizeof(u32));
-		if (!wdt->reconfig)
-			return -ENOMEM;
-		dev_info(dev,
-			 "simple-reconfig at %#llx (SoC match data)\n",
-			 (unsigned long long)match->reconfig_pa);
-		if (wdt->wdt_version == 2) {
-			ret = apple_wdt_map_deadline(dev, wdt, match->reconfig_pa);
-			if (ret)
-				return ret;
-		}
+	}
+
+	/* The SMC deadline replaces the WD2 route; it needs a reconfig register. */
+	deadline_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "deadline");
+	if (deadline_res && wdt->reconfig) {
+		ret = apple_wdt_map_deadline(dev, wdt, deadline_res);
+		if (ret)
+			return ret;
 	}
 
 	clk = devm_clk_get_enabled(dev, NULL);
@@ -884,9 +828,6 @@ static const struct dev_pm_ops apple_wdt_pm_ops = {
 };
 
 static const struct of_device_id apple_wdt_of_match[] = {
-	{ .compatible = "apple,t6041-wdt", .data = &apple_wdt_t6041 },
-	{ .compatible = "apple,t6050-wdt", .data = &apple_wdt_t6050 },
-	{ .compatible = "apple,t8142-wdt", .data = &apple_wdt_t8142 },
 	{ .compatible = "apple,t8103-wdt" },
 	{ .compatible = "apple,wdt" },
 	{},
