@@ -102,6 +102,7 @@ int main(void) {
         write(tmp, 'linux/suspend.h', '#include <stdbool.h>\n'
               'static inline bool pm_suspend_via_firmware(void) { return false; }\n'
               'static inline bool pm_resume_via_firmware(void) { return false; }\n'
+              'static inline bool pm_hibernate_restored_cold(void) { return false; }\n'
               '#define PM_HIBERNATION_PREPARE 1\n#define PM_POST_HIBERNATION 2\n#define PM_POST_RESTORE 6\n')
         # The bridge restarts the PMP after a resume from disk; this harness only counts the notifier.
         write(tmp, 'linux/notifier.h', '#pragma once\n#define NOTIFY_DONE 0\n'

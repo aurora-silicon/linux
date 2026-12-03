@@ -9,7 +9,7 @@
 //! Copyright (C) The Asahi Linux Contributors
 
 use core::mem;
-use core::sync::atomic::{fence, AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 mod pmp_alloc;
 mod pmp_bootargs;
@@ -202,6 +202,8 @@ struct PmpData {
     self_ack_start: bool,
     /// See [`PmpHwConfig::confirm_ioreg_len`].
     confirm_ioreg_len: bool,
+    /// Whether `apple,pio-ranges` have already been mapped into this device's IOMMU domain.
+    pio_mapped: AtomicBool,
     /// See [`PmpHwConfig::check_bootargs_uuid`], for the hibernation restore's
     /// boot-argument patching (the boot loader cold-restarts the PMP on a
     /// resume from disk and nothing else replays the probe-time bring-up).
@@ -247,6 +249,7 @@ impl PmpData {
                     sram_backup_data,
                     self_ack_start: cfg.self_ack_start,
                     confirm_ioreg_len: cfg.confirm_ioreg_len,
+                    pio_mapped: AtomicBool::new(false),
                     check_bootargs_uuid: cfg.check_bootargs_uuid,
                     register_ack_index: cfg.register_ack_index,
                     commit_cpu_down: cfg.commit_cpu_down,
@@ -406,21 +409,25 @@ impl PmpData {
         let bound_dev = unsafe { self.dev.as_bound() };
         let mut table = CoherentBox::<[IovaTableEntry]>::zeroed_slice(bound_dev, 170, GFP_KERNEL)?;
 
+        let already_mapped = self.pio_mapped.load(Ordering::Acquire);
         let domain = unsafe { bindings::iommu_get_domain_for_dev(self.dev.as_raw()) };
+        let prot = (bindings::IOMMU_READ | bindings::IOMMU_WRITE | bindings::IOMMU_MMIO) as i32;
         for i in 0..n_entries {
             let host_addr = ranges[i * 2];
             let size = ranges[i * 2 + 1];
-            unsafe {
-                let err = bindings::iommu_map(
-                    domain,
-                    pio_base as usize,
-                    host_addr,
-                    size as usize,
-                    (bindings::IOMMU_READ | bindings::IOMMU_WRITE | bindings::IOMMU_MMIO) as i32,
-                    bindings::GFP_KERNEL,
-                );
-                if err != 0 {
-                    return Err(Error::from_errno(err));
+            if !already_mapped {
+                unsafe {
+                    let err = bindings::iommu_map(
+                        domain,
+                        pio_base as usize,
+                        host_addr,
+                        size as usize,
+                        prot,
+                        bindings::GFP_KERNEL,
+                    );
+                    if err != 0 {
+                        return Err(Error::from_errno(err));
+                    }
                 }
             }
             table[i] = IovaTableEntry {
@@ -429,6 +436,9 @@ impl PmpData {
                 _size: size,
             };
             pio_base += PIO_GRANULARITY;
+        }
+        if !already_mapped {
+            self.pio_mapped.store(true, Ordering::Release);
         }
         let table: Coherent<[IovaTableEntry]> = table.into();
         let msg = (OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address();

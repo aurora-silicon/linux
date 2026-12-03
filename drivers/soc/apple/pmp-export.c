@@ -87,7 +87,8 @@ static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 					 "hibernation: DART restore failed: %d\n", ret);
 			put_device(dart);
 		}
-		apple_pmp_restore(pmp_data);
+		if (!apple_pmp_restore(pmp_data) && pm_hibernate_restored_cold())
+			apple_pmp_report_wake(pmp_device, false);
 	}
 	return NOTIFY_DONE;
 }
