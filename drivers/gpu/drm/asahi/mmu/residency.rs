@@ -62,6 +62,11 @@ pub(crate) fn evict_idle(bytes: u64) {
     let mut target =
         usize::try_from(bytes.div_ceil(kernel::page::PAGE_SIZE as u64)).unwrap_or(usize::MAX);
     let Some(owners) = IDLE_VMS.try_lock() else { return };
+    // The check above keeps a bind within the quiet time off the lock. It can be stale by now:
+    // another bind may have looked, come up short and set the time under the lock meanwhile.
+    if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {
+        return;
+    }
     for &owner in owners.iter() {
         if target == 0 {
             break;

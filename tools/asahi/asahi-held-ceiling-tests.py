@@ -11,14 +11,17 @@ wired, which KUnit cannot reach without a GPU:
   leaves it before its shrinkers are freed (mmu/residency.rs); evict_idle
   dereferences listed owners, so leaving it late would be a use after free;
 - a look for idle backing that came up short is not repeated by the next bind:
-  a look visits every mapping of every user VM (mmu/residency.rs, evict_idle);
+  a look visits every mapping of every user VM (mmu/residency.rs, evict_idle).
+  A bind checks before it takes the list lock (the cheap path), and again under
+  it, since another bind may have looked between its first check and the lock;
 - Ledger::populate fails only with populate's own error: the ceiling starts
   eviction and refuses nothing (memacct.rs);
 - asahi.mem_limit_pct sets only the threshold, never a refusing device limit
   (memacct.rs, configured).
 
 --mutation skip-populate / no-unregister / late-unregister / every-bind-looks /
-refuse / mem-pct-refuses inject each fault and must be caught.
+unlocked-look-check / refuse / mem-pct-refuses inject each fault and must be
+caught.
 """
 import argparse
 import sys
@@ -54,6 +57,12 @@ def sources(mutation):
     elif mutation == 'every-bind-looks':
         files['mmu/residency.rs'] = files['mmu/residency.rs'].replace(
             'NEXT_LOOK.store(next_look(now_ns(), target), Ordering::Relaxed);', '', 1)
+    elif mutation == 'unlocked-look-check':
+        # Only the check before the lock: a bind that passed it looks again after another's look.
+        r = files['mmu/residency.rs']
+        look = r.index('IDLE_VMS.try_lock()')
+        files['mmu/residency.rs'] = r[:look] + r[look:].replace(
+            'if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {\n        return;\n    }\n', '', 1)
     elif mutation == 'mem-pct-refuses':
         files['memacct.rs'] = files['memacct.rs'].replace(
             'limits_for(total_ram, 0, client_pct)', 'limits_for(total_ram, mem_pct, client_pct)', 1)
@@ -85,10 +94,16 @@ def check(files):
     evict = item(res, 'pub(crate) fn evict_idle(')
     if 'IDLE_VMS.try_lock()' not in evict:
         failures.append('FAIL: bind waits behind another reclaim walk')
-    skip = evict.find('if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {\n        return;')
+    check = 'if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {\n        return;'
+    skip = evict.find(check)
+    lock = evict.find('IDLE_VMS.try_lock()')
+    recheck = evict.find(check, max(lock, 0))
+    look = evict.find('for &owner in owners.iter()')
     again = evict.find('NEXT_LOOK.store(next_look(now_ns(), target), Ordering::Relaxed);')
-    if not 0 <= skip < evict.find('IDLE_VMS.try_lock()') < again:
+    if not 0 <= skip < lock < again:
         failures.append('FAIL line 6: every bind past the ceiling looks for idle backing again')
+    if not 0 <= lock < recheck < look:
+        failures.append('FAIL line 7: a bind that checked before another looked repeats the look')
     populate = item(files['memacct.rs'], 'pub(crate) fn populate<T>(')
     body = populate[populate.index('{'):]
     if 'Err(' in body or '?' in body or not body.rstrip('}').rstrip().endswith('populate()'):
@@ -99,7 +114,8 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['skip-populate', 'no-unregister', 'late-unregister',
-                                               'every-bind-looks', 'refuse', 'mem-pct-refuses'])
+                                               'every-bind-looks', 'unlocked-look-check', 'refuse',
+                                               'mem-pct-refuses'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:
