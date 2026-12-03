@@ -630,7 +630,6 @@ static struct t6030_sleep {
 	void __iomem *slc_multicast[2];
 	void __iomem *qblk[T6030_QBLK_COUNT];
 
-	bool first_entry_done;
 	bool pcie_host_owned;
 	bool mem_configured;
 	bool slc_disabled;
@@ -997,7 +996,7 @@ static int t6030_pmu_xfer(struct apple_sleep *s, u32 mask, u8 opcode, u16 addres
 	return t6030_spmi_xfer(s->spmi, s->soc->pmu_usid, mask, opcode, address, wr, rd, len);
 }
 
-/* Read and clear boot PMU stage/status latches on the first deep-sleep entry */
+/* Read and clear boot PMU stage/status latches at probe */
 static void t6030_last_pmu_boot(struct apple_sleep *s)
 {
 	u32 runtime = readl(s->spmi + SPMI_NOTIFY_ENABLE);
@@ -1746,7 +1745,7 @@ static void t6030_slc_on(struct apple_sleep *s)
 }
 
 /*
- * DT resource mapping (probe performs no hardware writes)
+ * DT resource mapping and one-time boot hardware setup
  */
 static u32 t6030_block(struct apple_sleep *s, u32 b)
 {
@@ -1848,31 +1847,20 @@ static bool t6030_replay_actual(void __iomem *va, u32 actual, unsigned int us)
 {
 	u32 v;
 
-	return !readl_poll_timeout_atomic(va, v, FIELD_GET(PS_ACTUAL, v) == actual, 20, us);
+	return !readl_poll_timeout(va, v, FIELD_GET(PS_ACTUAL, v) == actual, 20, us);
 }
 
 static void t6030_replay_pulse(struct device *dev, void __iomem *ps, u32 off,
-			       u32 parent_off, const char *name, unsigned int hold_us)
+			       const char *name, unsigned int hold_us)
 {
 	void __iomem *va = ps + off;
-	u32 v = readl(va);
-	u32 pv = readl(ps + parent_off);
-
-	/*
-	 * Skip if a tunnel/driver already has this domain active, or if genpd
-	 * has already gated its parent ATCn_COMMON domain off.
-	 */
-	if (FIELD_GET(PS_ACTUAL, v) || FIELD_GET(PS_TARGET, v))
-		return;
-	if (FIELD_GET(PS_ACTUAL, pv) != 0xf)
-		return;
 
 	writel(0xf, va);
 	if (!t6030_replay_actual(va, 0xf, 10000))
 		dev_warn(dev, "T6030 boot replay: %s not on: %#x\n", name, readl(va));
 	writel(0x1000000f, va);
 	readl(va);
-	t6030_delay_us(hold_us);
+	fsleep(hold_us);
 	writel(0x3f0, va);
 	if (!t6030_replay_actual(va, 0, 10000))
 		dev_warn(dev, "T6030 boot replay: %s not off: %#x\n", name, readl(va));
@@ -1885,7 +1873,7 @@ static void t6030_boot_replay(struct apple_sleep *s)
 	/* DWI boot pulse */
 	writel(0x340, s->ps + T6030_PS_DWI);
 	readl(s->ps + T6030_PS_DWI);
-	t6030_delay_us(8500);
+	fsleep(8500);
 	writel(0xf, s->ps + T6030_PS_DWI);
 	if (!t6030_replay_actual(s->ps + T6030_PS_DWI, 0xf, 10000))
 		dev_warn(s->dev, "T6030 boot replay: DWI not on: %#x\n",
@@ -1902,10 +1890,8 @@ static void t6030_boot_replay(struct apple_sleep *s)
 	}
 
 	/* ATC2_PCIE, then ATC1_PCIE */
-	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC2_PCIE,
-			   T6030_PS_ATC0_COMMON + 2 * 8, "ATC2_PCIE", 15200);
-	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC1_PCIE,
-			   T6030_PS_ATC0_COMMON + 1 * 8, "ATC1_PCIE", 8400);
+	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC2_PCIE, "ATC2_PCIE", 15200);
+	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC1_PCIE, "ATC1_PCIE", 8400);
 }
 
 static void t6030_ps_auto_set(void __iomem *reg)
@@ -2034,14 +2020,9 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 		t6030_dc_reblock(hid4);
 	}
 
-	return apple_sleep_read_wake_sources(s);
-}
-
-static void t6030_first_deep_init(struct apple_sleep *s)
-{
-	if (t6030.first_entry_done)
-		return;
-	t6030.first_entry_done = true;
+	ret = apple_sleep_read_wake_sources(s);
+	if (ret)
+		return ret;
 
 	t6030_boot_replay(s);
 	t6030_pwrgate_init(s);
@@ -2049,6 +2030,8 @@ static void t6030_first_deep_init(struct apple_sleep *s)
 	t6030_boot_auto_probe(s);
 	t6030_mem_config_apply(s);
 	t6030_last_pmu_boot(s);
+
+	return 0;
 }
 
 /*
@@ -2119,7 +2102,6 @@ static int t6030_sleep_begin(struct apple_sleep *s)
 	t6030.pcie_host_owned = t6030_pcie_darts_host_owned(s);
 	if (!t6030.pcie_host_owned)
 		return -EBUSY;
-	t6030_first_deep_init(s);
 	return 0;
 }
 

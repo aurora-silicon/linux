@@ -219,6 +219,24 @@
 	apple,output-templates = <19 0x00800000>;
 };
 
+&ps_spi2 {
+	apple,always-on;
+	apple,no-auto-pm;
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	enable-gpios = <&pinctrl_nub 33 GPIO_ACTIVE_HIGH>;
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j516s.bin";
+	status = "okay";
+};
+
 &nub_spmi {
 	apple,keep-pending-irqs;
 };
@@ -227,8 +245,17 @@
 	apple,keep-pending-irqs;
 };
 
+&nub_spmi_a1 {
+	apple,keep-pending-irqs;
+};
+
 &ps_atc0_usb {
 	apple,sleep-retained;
+};
+
+&ps_i2c6 {
+	apple,always-on;
+	apple,no-auto-pm;
 };
 
 &mtp_hid {
