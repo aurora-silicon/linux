@@ -143,14 +143,31 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 static unsigned long
 gp100_devfreq_snap_opp(const struct gp100_devfreq *df, unsigned long hz)
 {
+	unsigned int i;
+
+	/* Snap minor (+/-2%) TRIM counter jitter to the matching OPP. */
+	for (i = 0; i < df->nr_opps; i++) {
+		unsigned long opp = df->opp_hz[i];
+		unsigned long diff = (hz > opp) ? (hz - opp) : (opp - hz);
+
+		if (diff * 100UL <= opp * 2UL)
+			return opp;
+	}
+	return hz;
+}
+
+static unsigned long
+gp100_devfreq_account_opp(const struct gp100_devfreq *df, unsigned long hz)
+{
 	unsigned long best = hz;
 	unsigned long best_diff = ULONG_MAX;
 	unsigned int i;
 
 	/*
-	 * Always map reported rates (TRIM jitter, live VFE throttling, or
-	 * emergency boot-NAFLL thermal fallback) to the nearest registered OPP
-	 * so devfreq transition accounting never sees an unregistered rate.
+	 * Transition accounting requires a frequency present in devfreq's OPP
+	 * table. Normal selectable rates already match within 2%; an
+	 * out-of-table thermal/VFE boot-NAFLL fallback maps to the nearest
+	 * registered OPP here without altering get_cur_freq().
 	 */
 	for (i = 0; i < df->nr_opps; i++) {
 		unsigned long opp = df->opp_hz[i];
@@ -196,15 +213,20 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 	base = df->clk;
 
 	/* Respect explicit user pstate pins from debugfs or NvClkMode. */
-	if (base->ustate_ac >= 0 || base->ustate_dc >= 0)
-		return gp100_devfreq_get_cur_freq(dev, freq);
+	if (base->ustate_ac >= 0 || base->ustate_dc >= 0) {
+		ret = gp100_devfreq_get_cur_freq(dev, freq);
+		if (!ret)
+			*freq = gp100_devfreq_account_opp(df, *freq);
+		return ret;
+	}
 
 	gpc2_req_khz = (u32)div_u64(*freq, 500U);
 	ret = gp100_clk_set_gpc_khz(base, gpc2_req_khz, &actual_khz);
 	if (ret)
 		return ret;
 
-	*freq = gp100_devfreq_snap_opp(df, (unsigned long)actual_khz * 500UL);
+	*freq = gp100_devfreq_account_opp(df,
+					  (unsigned long)actual_khz * 500UL);
 	return 0;
 }
 
@@ -329,9 +351,9 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
 	df->profile.polling_ms = 50;
 	df->profile.initial_freq =
-		gp100_devfreq_snap_opp(df, (cur_khz > 0)
-					   ? (unsigned long)cur_khz * 500UL
-					   : max_hz);
+		gp100_devfreq_account_opp(df, (cur_khz > 0)
+					      ? (unsigned long)cur_khz * 500UL
+					      : max_hz);
 	df->profile.target = gp100_devfreq_target;
 	df->profile.get_cur_freq = gp100_devfreq_get_cur_freq;
 	df->profile.get_dev_status = gp100_devfreq_get_dev_status;
