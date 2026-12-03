@@ -40,11 +40,15 @@
 };
 
 &avd {
-	power-domains = <&ps_avd_sys>, <&pmc_soc_max>;
-	power-domain-names = "core", "perf";
 	status = "okay";
 };
 #endif
+
+/* The die-0 decoder on every board, the J775D's included. */
+&avd {
+	power-domains = <&ps_avd_sys>, <&pmc_soc_max>;
+	power-domain-names = "core", "perf";
+};
 
 /*
  * The ProRes engine (apr0) and its DART, in the SCODEC power state. Its
