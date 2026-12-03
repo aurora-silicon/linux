@@ -4574,7 +4574,8 @@ impl Uat {
                 (reserved.regions().nth(KERNEL_WINDOW_TABLE), copy.tables.get(KERNEL_WINDOW_TABLE))
             {
                 let size = map.size().min(buf.len());
-                // SAFETY: The firmware is stopped; both are at least `size` bytes and do not overlap.
+                // SAFETY: The firmware is stopped; both are at least `size` bytes and do not
+                // overlap.
                 unsafe { pgtable::copy_and_clean_poc(map.ptr(), buf.as_ptr(), size) };
                 pgtable::poc_barrier();
                 pr_info!("asahi: restored kernel-window tables ({} bytes)\n", size);
