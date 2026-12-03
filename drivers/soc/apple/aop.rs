@@ -1787,7 +1787,11 @@ impl AopData {
         if let Some(mut rtkit) = rtkit {
             match Pin::new(&mut rtkit).shutdown() {
                 Ok(()) => dev_info!(self.dev, "firmware shut down before the image is restored\n"),
-                Err(e) => dev_warn!(self.dev, "firmware shutdown before the image unconfirmed ({:?})\n", e),
+                Err(e) => dev_warn!(
+                    self.dev,
+                    "firmware shutdown before the image unconfirmed ({:?})\n",
+                    e
+                ),
             }
             self.rtkit.lock().as_mut().set(Some(rtkit));
         }
@@ -2298,7 +2302,11 @@ impl AopData {
         if len >= 0 {
             for r in FW_CUR.iter().take(len as usize) {
                 set.push(
-                    (r[0].load(CoreOrd::Relaxed), r[1].load(CoreOrd::Relaxed), r[2].load(CoreOrd::Relaxed)),
+                    (
+                        r[0].load(CoreOrd::Relaxed),
+                        r[1].load(CoreOrd::Relaxed),
+                        r[2].load(CoreOrd::Relaxed),
+                    ),
                     GFP_KERNEL,
                 )?;
             }
@@ -2492,7 +2500,11 @@ impl AopData {
                 if back == phys + off {
                     // SAFETY: As above; the page was mapped for this region.
                     let done = unsafe {
-                        bindings::iommu_unmap(domain, (iova + off) as usize, FW_REGION_PAGE as usize)
+                        bindings::iommu_unmap(
+                            domain,
+                            (iova + off) as usize,
+                            FW_REGION_PAGE as usize,
+                        )
                     };
                     if done != FW_REGION_PAGE as usize {
                         dev_err!(dev, "Could not unmap IOVA {:#x} of the old boot", iova + off);
