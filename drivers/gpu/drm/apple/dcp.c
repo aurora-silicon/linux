@@ -5618,6 +5618,22 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	}
 }
 
+/*
+ * hw.s2r_park: the HDMI display released for a deep sleep (dcp_hdmi_sleep_release()), or one
+ * whose release was refused. Its HPD stayed high, so no edge connects it. As main's
+ * dcp_s2r_restart_done() does for an s2r_ext DCP, but from a work, as the T6040 link work runs
+ * after its wake: the connect of a converter output waits out the link configuration this
+ * firmware does not send for it (dcp_dptx_connect_raw()), which the resume must not wait for.
+ * A display unplugged meanwhile is reported gone instead.
+ */
+static void dcp_s2r_hdmi_link_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, s2r_hdmi_link_work);
+
+	dev_dbg(dcp->dev, "HDMI: connecting the display released for the sleep\n");
+	dcp_fixed_hdmi_reconnect(dcp, false);
+}
+
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	if (dcp_is_typec_output(dcp)) {
@@ -9281,6 +9297,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_prewarm_work);
 	INIT_WORK(&dcp->t6040_link_work, dcp_t6040_link_work);
 	INIT_DELAYED_WORK(&dcp->t6040_plug_wq, dcp_t6040_plug_work);
+	INIT_WORK(&dcp->s2r_hdmi_link_work, dcp_s2r_hdmi_link_work);
 	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_prewarm_off_work);
 	mutex_init(&dcp->s2r_prewarm_lock);
 	INIT_WORK(&dcp->bl_register_wq, dcp_work_register_backlight);
@@ -9862,6 +9879,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
 	if (dcp) {
 		cancel_work_sync(&dcp->s2r_prewarm_work);
 		cancel_work_sync(&dcp->t6040_link_work);
+		cancel_work_sync(&dcp->s2r_hdmi_link_work);
 		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
@@ -13588,13 +13606,38 @@ static int dcp_platform_suspend(struct device *dev)
 		av_service_disconnect(dcp);
 
 	if (dcp->hdmi_hpd_irq) {
+		int ret = 0;
+
+		/* A display still being connected after the last wake first. */
+		flush_work(&dcp->s2r_hdmi_link_work);
 		disable_irq(dcp->hdmi_hpd_irq);
 		/*
-		 * The firmware runs through this sleep, so the HDMI output
-		 * keeps its link as through DPMS off (see dcp_poweroff()), and
-		 * resume lights it again through dcp_poweron(). Only a display
-		 * that is gone is reported and released here. Releasing one
-		 * that stays attached reports it unplugged, and nothing
+		 * hw.s2r_park: a firmware parked for a deep sleep drives no link,
+		 * so an attached display is released and its converter powered
+		 * down (dcp_hdmi_sleep_release()); resume connects it again. A
+		 * link that cannot be released refuses the sleep here, before
+		 * anything is parked or powered down. The firmware may have
+		 * dropped the display on the way (dcp_hdmi_link_release()): it is
+		 * connected again as after a wake, and kept as it is otherwise.
+		 */
+		if (dcp_s2r_park_selected(dcp))
+			ret = dcp_hdmi_sleep_release(dcp);
+		if (ret < 0) {
+			dev_err(dev, "HDMI link not released (%d), refusing deep sleep\n", ret);
+			enable_irq(dcp->hdmi_hpd_irq);
+			if (dcp->avep)
+				av_service_connect(dcp);
+			dcp_enable_typec_work(dcp);
+			queue_work(system_dfl_wq, &dcp->s2r_hdmi_link_work);
+			return -EBUSY;
+		}
+		dcp->s2r_hdmi_released = ret > 0;
+		/*
+		 * Otherwise the firmware runs through this sleep, so the HDMI
+		 * output keeps its link as through DPMS off (see dcp_poweroff()),
+		 * and resume lights it again through dcp_poweron(). Only a
+		 * display that is gone is reported and released here. Releasing
+		 * one that stays attached reports it unplugged, and nothing
 		 * connects it again after the wake: its HPD stays high, so no
 		 * edge comes, and a CRTC userspace turned off for the unplug
 		 * never runs dcp_poweron(). A T6030 native output's resume sets
@@ -13656,6 +13699,33 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp)
 	dcp_dptx_disconnect(dcp, 0);
 }
 
+/*
+ * As dcp_hdmi_disconnect(), but reported gone only once the firmware has released the link.
+ * In a release the firmware reports the display unplugged and sets the PHY rate to 0
+ * (SET_LINK_RATE) before it answers: a call that timed out after both has released the link,
+ * and only its answer is late (AFK frees it then). A release that timed out is still asked
+ * for and goes on in the firmware, so the port takes a connect again either way.
+ * Returns 0 once released.
+ */
+int dcp_hdmi_link_release(struct apple_dcp *dcp)
+{
+	struct dptx_port *port = &dcp->dptxport[0];
+	u32 unplugs = dcp_typec_fw_unplugs(dcp);
+	int ret = dcp_dptx_disconnect(dcp, 0);
+
+	if (ret == -ETIMEDOUT) {
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			port->connected = false;
+		if (dcp_typec_fw_unplugs(dcp) != unplugs && !READ_ONCE(port->link_rate)) {
+			dev_info(dcp->dev, "HDMI: link down before the release was answered\n");
+			ret = 0;
+		}
+	}
+	if (!ret)
+		disconnected_hpd_event(dcp->connector);
+	return ret;
+}
+
 static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -13704,6 +13774,9 @@ static int dcp_platform_resume(struct device *dev)
 	if (READ_ONCE(dcp->ext_dead))
 		return 0;
 
+	/* A released display's converter first: it starts up while the firmware restarts. */
+	if (dcp->s2r_hdmi_released && dcp->dp2hdmi_pwren)
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 	dcp_s2r_unpark(dcp);
 	dcp->link_recovery_tries = 0;
 	if (dcp_is_ext26(dcp)) {
@@ -13738,6 +13811,11 @@ static int dcp_platform_resume(struct device *dev)
 	else if (dcp->s2r_phys_unheld)
 		dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
 	dcp->s2r_phys_unheld = false;
+	/* The display released for the sleep, on the output just set up; not in the resume. */
+	if (dcp->s2r_hdmi_released) {
+		dcp->s2r_hdmi_released = false;
+		queue_work(system_dfl_wq, &dcp->s2r_hdmi_link_work);
+	}
 	/* Before the HPD IRQ comes back: an edge from now on is replayed. */
 	if (dcp->hdmi_hpd_irq)
 		dcp_hdmi_unplugged_in_sleep(dcp);

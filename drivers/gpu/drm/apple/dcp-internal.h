@@ -1095,6 +1095,10 @@ struct apple_dcp {
 	bool s2r_park_due;
 	/* hw.s2r_park: the PHYs were left to genpd for the sleep, see dcp_platform_resume() */
 	bool s2r_phys_unheld;
+	/* hw.s2r_park: an HDMI display released for the sleep, see dcp_hdmi_sleep_release() */
+	bool s2r_hdmi_released;
+	/* hw.s2r_park: connects that display again after the wake or a refused release */
+	struct work_struct s2r_hdmi_link_work;
 	/* hw.s2r_park, a Type-C output: its Type-C work stopped at PM_SUSPEND_PREPARE */
 	bool s2r_typec_off;
 	/* hw.s2r_park: parked for the sleep (IDLE, CPU stopped), restarted by resume */

@@ -1385,6 +1385,34 @@ void dcp_hdmi_suspend(struct apple_dcp *dcp)
 }
 
 /*
+ * hw.s2r_park: an HDMI display whose link is up as its firmware is parked for a deep sleep.
+ * The sleep cuts the PHY and the display block under the parked firmware, and with the link
+ * still up there the SoC resets. Release the link while the firmware runs, as for a T6030
+ * native output, and power the converter down, as macOS keeps it in sleep.
+ * dcp_platform_resume() sets the output up again and connects the display, also after a
+ * sleep given up. A display that is gone is left to dcp_hdmi_suspend(). Returns 1 if the
+ * link was released, 0 if none was up, or the error that kept it up.
+ */
+int dcp_hdmi_sleep_release(struct apple_dcp *dcp)
+{
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+
+	if (dcp->active_typec_route || !READ_ONCE(dcp->dptxport[0].connected) ||
+	    !dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0)
+		return 0;
+
+	ret = dcp_hdmi_link_release(dcp);
+	if (ret)
+		return ret;
+	if (dcp->dp2hdmi_pwren)
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+	dev_dbg(dcp->dev, "HDMI: link released and converter off for the deep sleep\n");
+	return 1;
+}
+
+/*
  * Release a fixed HDMI link unplugged while its HPD IRQ was masked. Hold
  * the fabric lock from the ownership check through the presence update so
  * a Type-C route cannot take the same DPTX port during the release.
