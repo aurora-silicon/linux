@@ -340,8 +340,11 @@ static inline void ane_hx_dma_dims(const u32 *img, bool h15, bool dst, u32 dims[
  * With the MAC output transpose (common 0x3c bit 28 of the H16/H17 image) the
  * destination swaps width and channels: channels are the contiguous run and
  * the plane stride steps over width (an H17 matmul writes M rows of N fp16
- * channels with a 2N-byte plane stride). Only interleave 1 is known in that
- * form. The H15 common block is laid out differently and is not read so.
+ * channels with a 2N-byte plane stride). Two interleaves are measured in that
+ * form: 1 (H17 matmul, H16G linear compute, the Whisper transpose) and 8
+ * (H16G wide linear staging, whose DIV_ROUND_UP(width, 8) planes of
+ * channels * 16 bytes fill its scratch). Others are refused. The H15 common
+ * block is laid out differently and is not read so.
  */
 static inline int ane_hx_dma_tile(const u32 *img, u32 base, bool h15, u64 *extent)
 {
@@ -354,7 +357,7 @@ static inline int ane_hx_dma_tile(const u32 *img, u32 base, bool h15, u64 *exten
 
 	ane_hx_dma_dims(img, h15, dst, dims);
 	if (dst && !h15 && (img[ane_hx_dma_index(0x3c)] & BIT(28))) {
-		if (k != 1)
+		if (k != 1 && k != 8)
 			return -ENOEXEC;
 		swap(dims[0], dims[2]);
 	}
