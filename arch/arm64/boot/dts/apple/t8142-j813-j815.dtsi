@@ -253,6 +253,8 @@
 			apple,smc = <&smc>;
 			apple,power-key-id = "PPSM";
 			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
 			/*
 			 * T8142 GPU busy-share memory-state ladder (shared by
 			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric

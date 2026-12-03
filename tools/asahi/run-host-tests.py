@@ -170,9 +170,14 @@ ASAHI_TESTS = {
                                    'no-t6050-wake-restore'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
+    # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
+    'apple-dart-attach-undo-tests.py': [([], PASS),
+                                        (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'],
+                                         KILL)],
     'apple-dart-dapf-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('missing-guard', 'ignore-replay', 'ignore-orphan',
-                                   'ignore-orphan-r0', 'ignore-r0'), out()),
+                                   'ignore-orphan-r0', 'ignore-r0', 'ignore-orphan-ctrl',
+                                   'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
@@ -214,7 +219,10 @@ ASAHI_TESTS = {
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board'), out(), PASS),
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+                                   'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
+                                   'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
+                                   'unlocked-recovery-reset'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
@@ -254,7 +262,7 @@ ASAHI_TESTS = {
                                    'resume-order', 'tx-drain', 'lpas-resume',
                                    'wowl-s2idle-only', 'restore-pm', 'resume-join',
                                    'down-error-fence', 'd0-quiesce', 'd0-restore-irq',
-                                   'd0-kick'), out()),
+                                   'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -272,13 +280,24 @@ ASAHI_TESTS = {
                                    'missing-owner-ipc', 'missing-owner-firmware',
                                    'missing-owner-descriptor', 'missing-owner-arena'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
-    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all'), []),
+    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('bound-only', 'stopped-holds', 'invert-runs', 'no-lock',
                                      'leak-device', 'leak-node', 'ignore-dcp'), out())
         + [(out() + ['--ref', 'a7638d51880ce077cfb3edfa7ff638de2be74c85'], KILL)],
+    'sio-engine-reset-tests.py': [([], PASS)],
+    'sio-rpm-issue-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
+                                     'drop-tx-pm-early', 'skip-issue-flush',
+                                     'skip-remove-cancel', 'strand-on-resume-fail',
+                                     'late-issue-rearms-tasklet',
+                                     'clear-errors-on-start',
+                                     'skip-remove-mailbox-off',
+                                     'skip-remove-shutdown',
+                                     'admit-after-suspend-double-fail'), out())
+        + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
     # A DCP whose firmware runs through the sleep holds its DP PHYs' domains.
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
@@ -320,6 +339,7 @@ ASAHI_TESTS = {
                                    'split-teardown-no-clear-clock-held'), []),
     'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
+    'clpc-ane-cpu-opp-tests.py': [([], PASS)] + mutations('--mutation', ('any-cpu', 'hz', 'leak', 'u32', 'no-parent'), []),
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
         (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS)],
     # The old policy always disabled compute preemption.
@@ -388,6 +408,9 @@ ASAHI_TESTS = {
                                    'count-owed-twice', 'forfeit-spared', 'forfeit-unclassified'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
+    'g17-render-template-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip_ta_vdm_patch',
+                                   'skip_frag_eot_patch', 'skip_key_width_check'), []),
     'g17-compute-retired-tests.py': [([], PASS)]
         + mutations('--mutation', ('queue-under-lock', 'binding-under-lock', 'drain-under-lock',
                                    'drain-local-on-eagain', 'finish-stops-at-error',
@@ -483,8 +506,10 @@ ASAHI_TESTS = {
     'g17-object-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('overrun-full-family', 'unmap-uncached', 'reap-early', 'stop-keeps-deferred',
                                    'unseen-strict', 'retain-not-sticky', 'node-unmarked', 'no-release',
-                                   'm5-cached-nodes', 'm5-cached-descriptors', 'cached-queue-records',
-                                   'uncached-g17p-nodes', 'defer-unexposed', 'unexposed-head'), []),
+                                   'm5-cached-nodes', 'm5-cached-descriptors', 'm5-cached-queue-records',
+                                   'uncached-g17p-queue-records', 'rebound-work-slot', 'retarget-same-vm',
+                                   'unbound-channel', 'uncached-g17p-nodes', 'defer-unexposed',
+                                   'unexposed-head'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),
@@ -619,6 +644,14 @@ ASAHI_TESTS = {
         + mutations('--mutant', ('refill-count', 'no-retry', 'no-cancel', 'worker-allocation'), out()),
     'tiled-split-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'tunnel-route-tests.py': [(out(), PASS)],
+    # Touch ID factory records read from the iBoot System Container: every
+    # mutant of the APFS reader or of the record admission fails a test.
+    'sep-factory-records-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-checksum', 'incomplete-checkpoint', 'oldest-version',
+                                   'future-version', 'hashed-nodes', 'encrypted-volume',
+                                   'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
+                                   'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
+                                   'trust-name', 'no-reseal', 'standalone-fscl'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
@@ -658,7 +691,7 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']

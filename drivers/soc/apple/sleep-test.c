@@ -743,11 +743,10 @@ static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
 	apple_sleep_usb_slp_ddr(true);
 	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
 
-	/* Only T8112 and T8122 enable coprocessor SLP_DDR votes among matched profiles. */
+	/* Only T8112 enables coprocessor SLP_DDR votes among matched profiles. */
 	for (const struct of_device_id *id = apple_sleep_of_match; id->compatible[0]; id++) {
 		const struct apple_sleep_soc *soc = id->data;
-		bool want = !strcmp(id->compatible, "apple,t8112-sleep") ||
-			    !strcmp(id->compatible, "apple,t8122-sleep");
+		bool want = !strcmp(id->compatible, "apple,t8112-sleep");
 
 		KUNIT_EXPECT_EQ_MSG(test, soc->coproc_slp_ddr, want, "%s", id->compatible);
 	}
@@ -809,6 +808,58 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
 }
 
+struct apple_sleep_test_coproc_state {
+	struct apple_sleep *saved_sleep;
+	struct apple_sleep_coproc saved_coprocs[SLEEP_COPROCS];
+	struct apple_sleep_soc soc;
+	struct apple_sleep sleep;
+	struct device dummy_dev;
+};
+
+static void apple_sleep_test_coproc_restore(void *data)
+{
+	struct apple_sleep_test_coproc_state *st = data;
+
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	apple_sleep = st->saved_sleep;
+	memcpy(apple_sleep_coprocs, st->saved_coprocs, sizeof(apple_sleep_coprocs));
+}
+
+static void apple_sleep_test_coproc_lowers(struct kunit *test)
+{
+	struct apple_sleep_test_coproc_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->sleep.soc = &st->soc;
+		apple_sleep = &st->sleep;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	/* Ready second-pass coprocessor (e.g. SIO) must keep its power domain up. */
+	apple_sleep_coprocs[0].dev = &st->dummy_dev;
+	apple_sleep_coprocs[0].ready = true;
+	apple_sleep_coprocs[0].first = false;
+	apple_sleep_coprocs[0].ps = T8122_PS_SIO_CPU;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_lowers(T8122_PS_SIO_CPU));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(0x218));
+
+	/* An unready coprocessor does not block stray lowering. */
+	apple_sleep_coprocs[0].ready = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(T8122_PS_SIO_CPU));
+
+	/* A ready coprocessor without a power domain (ps == 0) never matches offset 0. */
+	apple_sleep_coprocs[0].ready = true;
+	apple_sleep_coprocs[0].ps = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(0));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -828,6 +879,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
+	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	{}
 };
 
