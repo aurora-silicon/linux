@@ -249,6 +249,23 @@ static int parse_bool_or_skip(struct dcp_parse_ctx *handle, bool *b)
 	return skip(handle);
 }
 
+/*
+ * For an optional value: one of another type or out of [@min, @max] reads as
+ * -1 instead of failing the whole dictionary, as an unknown key would not.
+ */
+static int parse_int_bound_or_skip(struct dcp_parse_ctx *handle, s64 *value,
+				   s64 min, s64 max)
+{
+	struct dcp_parse_ctx at = *handle;
+
+	if (!parse_int_bound(handle, value, min, max))
+		return 0;
+
+	*handle = at;
+	*value = -1;
+	return skip(handle);
+}
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 static int parse_blob(struct dcp_parse_ctx *handle, size_t size, u8 const **blob)
 {
@@ -1617,14 +1634,21 @@ int replace_modes(struct dcp_parse_ctx *handle,
 	return 0;
 }
 
+/*
+ * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
+ * (BacklightLuminanceMin/Max), 0 when the display does not report it.
+ */
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control)
+			     int *height_mm, bool *backlight_control,
+			     u32 *bl_min, u32 *bl_max)
 {
 	int ret = 0;
 	struct iterator it;
-	s64 width_cm = 0, height_cm = 0;
+	s64 width_cm = 0, height_cm = 0, lum_min = -1, lum_max = -1;
 
 	*backlight_control = false;
+	*bl_min = 0;
+	*bl_max = 0;
 
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
@@ -1641,6 +1665,10 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			ret = parse_int_bound(it.handle, &height_cm, 0, INT_MAX / 10);
 		else if (!strcmp(key, "SupportsBacklightControl"))
 			ret = parse_bool_or_skip(it.handle, backlight_control);
+		else if (!strcmp(key, "BacklightLuminanceMin"))
+			ret = parse_int_bound_or_skip(it.handle, &lum_min, 0, U32_MAX);
+		else if (!strcmp(key, "BacklightLuminanceMax"))
+			ret = parse_int_bound_or_skip(it.handle, &lum_max, 0, U32_MAX);
 		else
 			ret = skip(it.handle);
 
@@ -1651,11 +1679,32 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			return ret;
 	}
 
+	/* A range is only usable whole: both ends, the top above the bottom. */
+	if (lum_min >= 0 && lum_max > lum_min) {
+		*bl_min = lum_min;
+		*bl_max = lum_max;
+	}
+
 	/* 1cm = 10mm */
 	*width_mm = 10 * width_cm;
 	*height_mm = 10 * height_cm;
 
 	return 0;
+}
+
+/*
+ * The backlight range of parse_display_attributes() (16.16 cd/m², 0 when not
+ * reported) in whole nits, rounded inwards. None without control of the
+ * backlight, or without a range of at least one whole nit above zero.
+ */
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max)
+{
+	u32 min = ((u64)bl_min + 0xffff) >> 16, max = bl_max >> 16;
+
+	if (!backlight_control || !min || min >= max)
+		return (struct dcp_display_backlight){};
+	return (struct dcp_display_backlight){ .min_nits = min, .max_nits = max };
 }
 
 /* Metadata strings must fit an EDID text descriptor without hidden suffixes. */

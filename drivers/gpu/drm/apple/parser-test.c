@@ -1165,6 +1165,46 @@ static void parser_attribute_epoch(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+/* The external backlight's range is read whole or not at all. */
+static void parser_attributes_backlight_range(struct kunit *test)
+{
+	static const struct {
+		bool has_min, has_max;
+		s64 min, max;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, true, 4 << 16, 600 << 16, 4 << 16, 600 << 16 },
+		{ false, true, 0, 600 << 16, 0, 0 },
+		{ true, false, 4 << 16, 0, 0, 0 },
+		{ true, true, 600 << 16, 600 << 16, 0, 0 },
+		{ true, true, 600 << 16, 4 << 16, 0, 0 },
+		{ true, true, 4 << 16, (s64)U32_MAX + 1, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 1 + cases[i].has_min + cases[i].has_max);
+		blob_bool(blob, "SupportsBacklightControl", true);
+		if (cases[i].has_min)
+			blob_int(blob, "BacklightLuminanceMin", cases[i].min);
+		if (cases[i].has_max)
+			blob_int(blob, "BacklightLuminanceMax", cases[i].max);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
 static void parser_attributes_malformed(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -1553,6 +1593,54 @@ static void parser_panel_color_target(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, panel_color_coord(raw, 1), 317U);
 	KUNIT_EXPECT_EQ(test, panel_color_coord(raw, 6), 321U);
 	KUNIT_EXPECT_EQ(test, raw->gamma, 0xff);
+}
+
+/* parse_display_attributes()'s backlight range in whole nits. */
+static void parser_display_backlight(struct kunit *test)
+{
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_display_backlight bl;
+	struct dcp_parse_ctx ctx;
+	int width_mm, height_mm;
+	bool control;
+	u32 min, max;
+
+	/* A Studio Display: 4 to 600 nits, as the M4 outputs read it. */
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 1, 4);
+	blob_int(blob, "MaxHorizontalImageSize", 60);
+	blob_bool(blob, "SupportsBacklightControl", true);
+	blob_int(blob, "BacklightLuminanceMin", 0x40000);
+	blob_int(blob, "BacklightLuminanceMax", 0x2580000);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	KUNIT_ASSERT_EQ(test, parse_display_attributes(&ctx, &width_mm, &height_mm, &control,
+						       &min, &max), 0);
+	bl = dcp_display_backlight_nits(control, min, max);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 4U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 600U);
+	/* Rounded inwards, without overflow at the top of the range. */
+	bl = dcp_display_backlight_nits(true, 0x8000, 0x2588000);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 1U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 600U);
+	bl = dcp_display_backlight_nits(true, U32_MAX - 1, U32_MAX);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0x10000, U32_MAX);
+	KUNIT_EXPECT_EQ(test, bl.min_nits, 1U);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0xffffU);
+	/* No backlight without control of it, or without a range. */
+	bl = dcp_display_backlight_nits(false, 0x40000, 0x2580000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0, 0);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0, 0x2580000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	bl = dcp_display_backlight_nits(true, 0x2580000, 0x40000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
+	/* Nor without a whole nit between its ends. */
+	bl = dcp_display_backlight_nits(true, 0x48000, 0x4c000);
+	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
 }
 
 static size_t parser_adt_property(u8 *out, size_t capacity, const char *name,
@@ -2426,6 +2514,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_identity_stable),
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
+	KUNIT_CASE(parser_display_backlight),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(parser_score_presence),
@@ -2451,6 +2540,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_route_retirement),
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
+	KUNIT_CASE(parser_attributes_backlight_range),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),

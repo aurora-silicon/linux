@@ -2781,15 +2781,18 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 {
 	int width_mm, height_mm, ret, i;
 	bool backlight_control = false, ext;
+	u32 bl_min, bl_max;
 
 	scoped_guard(mutex, &dcp->modes_lock) {
 		if (generation != dcp->modes_generation)
 			return -ESTALE;
 		ret = parse_display_attributes(handle, &width_mm, &height_mm,
-					       &backlight_control);
+					       &backlight_control, &bl_min, &bl_max);
 		if (!ret) {
 			dcp->width_mm = width_mm;
 			dcp->height_mm = height_mm;
+			WRITE_ONCE(dcp->ext_bl_min, bl_min);
+			WRITE_ONCE(dcp->ext_bl_max, bl_max);
 			if (!width_mm || !height_mm) {
 				width_mm = dcp->panel.width_mm;
 				height_mm = dcp->panel.height_mm;
