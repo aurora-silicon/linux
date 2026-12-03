@@ -583,9 +583,7 @@ allOf:
           maxItems: 5
         memory-region: false
         memory-region-names: false
-        apple,firmware-iovas: false
         apple,exclave-assigned: false
-        apple,dapf-ranges: false
       required:
         - mboxes
         - apple,ane-type
@@ -600,6 +598,10 @@ allOf:
           minItems: 6
         apple,ane-type:
           const: 0xc0
+        apple,dapf-ranges:
+          minItems: 5
+      required:
+        - apple,dapf-ranges
   - if:
       properties:
         compatible:
@@ -610,6 +612,8 @@ allOf:
           minItems: 5
         apple,ane-type:
           const: 0xe0
+        apple,firmware-iovas: false
+        apple,dapf-ranges: false
 
   - if:
       properties:

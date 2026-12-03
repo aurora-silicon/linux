@@ -195,10 +195,12 @@ const struct ane_fw_platform ane_t8112_platform = {
 
 /*
  * M3 Pro (T6030) and M3 Max (T6031, also the T6034 package and both dies of
- * T6032): the H15 engine, preloaded like T8122. No cross-boot preload pin,
- * DAPF record set or power sequencing has been captured on T603x yet, so the
- * platform stays unqualified: preflight refuses the start before resources,
- * power or MMIO, the refusal is logged, and the engine stays idle.
+ * T6032): the H15 engine, preloaded like T8122. T6030 DAPF records, PWGATE
+ * sequencing (aux-0 + 0x2b6c), 7 MiB firmware span, and J514s preload pin are
+ * captured and verified through cold-boot READY; full backend qualification
+ * lands separately, so the platform stays unqualified here: preflight refuses
+ * the start before resources, power or MMIO, logs the refusal, and leaves the
+ * engine idle.
  */
 const struct ane_fw_platform ane_t6030_platform = {
 	.soc = 0xc0,
