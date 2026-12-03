@@ -1223,7 +1223,12 @@ impl platform::Driver for PmpDriver {
         // The firmware's own header describes what a sleep keeps; refuse an image it doesn't.
         let sram = data.sram_range(&pmp_mmio)?;
         if sram.is_none() && cfg.sram_keep_needs_dt {
-            dev_warn!(dev, "no apple,sram-keep in the DT: deep sleep refused\n");
+            dev_warn!(
+                dev,
+                "no apple,sram-keep in the DT: deep sleep goes to s2idle\n"
+            );
+            // SAFETY: `dev` is the device being probed; the veto ends when its driver unbinds.
+            to_result(unsafe { bindings::apple_pmp_veto_deep(dev.as_raw()) })?;
         }
         let node = dev.fwnode().ok_or(EIO)?;
         let dvid = node

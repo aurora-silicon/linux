@@ -36,6 +36,11 @@ int apple_pmp_register(struct device *dev, const void *data)
 	return ret;
 }
 
+int apple_pmp_veto_deep(struct device *dev)
+{
+	return devm_apple_sleep_deep_veto(dev, NULL);
+}
+
 void apple_pmp_unregister(const void *data)
 {
 	guard(mutex)(&pmp_lock);
