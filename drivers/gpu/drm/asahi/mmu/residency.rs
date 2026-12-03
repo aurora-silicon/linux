@@ -35,11 +35,30 @@ pub(crate) unsafe fn init() {
     unsafe { IDLE_VMS.init() };
 }
 
+/// When [`evict_idle`] looks for idle backing again (monotonic nanoseconds).
+static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// When to look again after a look at `now` that left `missing` of the pages it was asked for.
+///
+/// A look visits every mapping of every user VM and holds a VM's reservation meanwhile. While
+/// everything held is in use, the binds of a client past the ceiling would each repeat it for
+/// nothing. A VM in use is not idle before [`RECLAIM_QUIET_NS`] after its last job, so binds that
+/// follow within that time populate right away.
+fn next_look(now: u64, missing: usize) -> u64 {
+    match missing {
+        0 => 0,
+        _ => now.saturating_add(RECLAIM_QUIET_NS),
+    }
+}
+
 /// Releases up to `bytes` of the idle backing of every user VM, as the first of a VM's
 /// shrinkers would under memory pressure: for population past the ceiling on held memory
 /// (`memacct::Ledger::populate`). Objects userspace asked to keep resident stay: the ceiling
 /// only starts eviction, and only reclaim that nothing else relieves releases those.
 pub(crate) fn evict_idle(bytes: u64) {
+    if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {
+        return;
+    }
     let mut target =
         usize::try_from(bytes.div_ceil(kernel::page::PAGE_SIZE as u64)).unwrap_or(usize::MAX);
     let Some(owners) = IDLE_VMS.try_lock() else { return };
@@ -51,6 +70,7 @@ pub(crate) fn evict_idle(bytes: u64) {
         let owner = unsafe { &*(owner as *const VmShrinker) };
         target = target.saturating_sub(owner.vm.reclaim_idle_pages(target, false));
     }
+    NEXT_LOOK.store(next_look(now_ns(), target), Ordering::Relaxed);
 }
 
 /// `DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM` for a backend whose user VMs have idle reclaim (a
@@ -75,6 +95,13 @@ fn idle_vm_reclaim_feature_for(held_limit: u64) -> u64 {
 #[kernel::macros::kunit_tests(asahi_idle_vm_reclaim_feature)]
 mod feature_tests {
     use super::*;
+
+    #[test]
+    fn a_look_that_came_up_short_is_not_repeated_at_once() {
+        assert_eq!(next_look(5, 0), 0);
+        assert_eq!(next_look(5, 1), 5 + RECLAIM_QUIET_NS);
+        assert_eq!(next_look(u64::MAX, 1), u64::MAX);
+    }
 
     #[test]
     fn reported_only_with_a_ceiling() {
