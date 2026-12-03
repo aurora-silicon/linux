@@ -1056,6 +1056,23 @@ static bool apple_clpc_power_limited(const struct apple_clpc *clpc)
 	       READ_ONCE(clpc->low_power);
 }
 
+/*
+ * Whether a ceiling of the board's DT limits is held. It has to be sampled on
+ * time, as a held vote, so that it drops once the load that set it stops: a
+ * deferrable sample could leave it on until an idle CPU wakes.
+ */
+static bool apple_clpc_board_limited(const struct apple_clpc *clpc)
+{
+	unsigned int i;
+
+	if (!clpc->has_all_core || READ_ONCE(clpc->low_power))
+		return false;
+	for (i = 0; i < clpc->nr_clusters; i++)
+		if (clpc->clusters[i].max_khz)
+			return true;
+	return false;
+}
+
 static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 {
 	if (READ_ONCE(clpc->stopped))
@@ -1864,13 +1881,15 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	apple_clpc_profile_limit(clpc);
 
 	/*
-	 * Sample on time while graphics is powered, to see it power off, and in
-	 * low power when an SMC package power target is active. A static
-	 * ceiling is applied synchronously on profile change and a High Power
-	 * only profile has nothing to poll at idle, so both stay deferrable.
+	 * Sample on time while graphics is powered, to see it power off, while
+	 * a board ceiling is held, and in low power when an SMC package power
+	 * target is active. A static ceiling is applied synchronously on profile
+	 * change and a High Power only profile has nothing to poll at idle, so
+	 * both stay deferrable.
 	 */
 	apple_clpc_queue(clpc, !floor && !clpc->gpu_on &&
 			 !clpc->ane_qos_khz &&
+			 !apple_clpc_board_limited(clpc) &&
 			 !apple_clpc_power_limited(clpc));
 }
 
@@ -2964,7 +2983,8 @@ static int apple_clpc_resume(struct device *dev)
 		WRITE_ONCE(clpc->gpu->cap_mw, clpc->low_power_mw);
 	clpc->power_next = jiffies;
 	WRITE_ONCE(clpc->stopped, false);
-	apple_clpc_queue(clpc, true);
+	/* A board ceiling held into the sleep drops at the first sample. */
+	apple_clpc_queue(clpc, !clpc->has_all_core);
 	mutex_unlock(&clpc->sample_lock);
 	return 0;
 }
@@ -4328,6 +4348,16 @@ static void apple_clpc_all_core_and_e_cap_test(struct kunit *test)
 	clpc->clusters[0].max_khz = 2000000;
 	apple_clpc_e_cap(clpc, policies);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2000000u);
+
+	/* A held ceiling is sampled on time until it drops; low power has its own rule. */
+	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
+	clpc->has_all_core = true;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_board_limited(clpc));
+	clpc->low_power = true;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
+	clpc->low_power = false;
+	clpc->clusters[0].max_khz = 0;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
 }
 
 static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
