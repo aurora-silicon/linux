@@ -2256,19 +2256,26 @@ static bool apple_sleep_wdt_same_block(const struct resource *sleep_wdt,
 	return sleep_wdt->start == wdt->start;
 }
 
-static bool apple_sleep_dt_owns_wdt(const struct resource *wdt)
+/*
+ * The sleep's safety net (WD1 with .wdt_wd1, else WD2) is the timer the watchdog drives: WD2
+ * where its node has a "reconfig" region, WD1 otherwise.
+ */
+static bool apple_sleep_dt_owns_wdt(struct device *dev, const struct resource *wdt)
 {
+	bool wd1 = of_property_match_string(dev->of_node, "reg-names", "reconfig") < 0;
+	const struct of_device_id *match;
 	struct device_node *np = NULL;
 	bool found = false;
 
 	if (!wdt)
 		return false;
 
-	for_each_matching_node(np, apple_sleep_of_match) {
+	for_each_matching_node_and_match(np, apple_sleep_of_match, &match) {
+		const struct apple_sleep_soc *soc = match->data;
 		struct resource res;
 		int idx;
 
-		if (!of_device_is_available(np))
+		if (!of_device_is_available(np) || soc->wdt_wd1 != wd1)
 			continue;
 		idx = of_property_match_string(np, "reg-names", "wdt");
 		if (idx < 0 || of_address_to_resource(np, idx, &res))
@@ -2312,7 +2319,7 @@ int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 	if (!dev || !wdt || !restore)
 		return -EINVAL;
 
-	return apple_sleep_wdt_register_matched(dev, apple_sleep_dt_owns_wdt(wdt),
+	return apple_sleep_wdt_register_matched(dev, apple_sleep_dt_owns_wdt(dev, wdt),
 						restore, data);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_wdt_register);
