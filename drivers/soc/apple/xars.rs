@@ -576,10 +576,8 @@ impl SepData {
             BarrierResult::Unavailable => {
                 dev_dbg!(
                     self.dev,
-                    "xars: shutdown barrier unavailable (phase {}, offered {}, writable {})\n",
-                    self.phase.load(Relaxed),
-                    self.xars_offered(),
-                    self.xart_writable()
+                    "xars: shutdown barrier unavailable (phase {})\n",
+                    self.phase.load(Relaxed)
                 );
             }
             BarrierResult::Completed => {

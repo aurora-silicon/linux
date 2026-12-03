@@ -3364,6 +3364,7 @@ impl SepData {
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                drop(store);
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
