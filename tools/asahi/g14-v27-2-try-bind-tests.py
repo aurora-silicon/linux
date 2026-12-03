@@ -104,6 +104,13 @@ def build_harness(mutation=None):
         extract_line(g14_src, 'const EVENT_HISTORY:'),
     ])
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
+    # The fabric/DCS busy hooks: their apple-pmgr-misc calls are configured out on the host.
+    pmgr_hooks = '\n'.join([
+        extract_item(g14_src, 'fn pmgr_gpu_tracking_start() {'),
+        extract_item(g14_src, 'fn pmgr_gpu_tracking_stop() {'),
+        extract_item(g14_src, 'fn pmgr_gpu_busy_get() -> Result {'),
+        extract_item(g14_src, 'fn pmgr_gpu_busy_put() {'),
+    ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),
         extract_item(g14_src, 'impl FirmwareWait {'),
@@ -217,6 +224,7 @@ pub struct Error(pub i32);
 pub type Result<T = ()> = core::result::Result<T, Error>;
 
 pub const EIO: Error = Error(-5);
+pub const EAGAIN: Error = Error(-11);
 pub const ENOMEM: Error = Error(-12);
 pub const EBUSY: Error = Error(-16);
 pub const ENODEV: Error = Error(-19);
@@ -965,6 +973,11 @@ impl FaultStatus {{
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
+fn set_gpu_auto_pm(_dev: &(), _enable: bool) -> Result {{ Ok(()) }}
+trait DevAsRef {{
+    fn as_ref(&self) -> &() {{ &() }}
+}}
+impl DevAsRef for () {{}}
 fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> Result {{
     let _ = done()?;
     Ok(())
@@ -1019,6 +1032,7 @@ impl DelayedWork {{
 {fw_wait}
 {publish_error}
 {vm_failed_fn}
+{pmgr_hooks}
 
 mod g14_v27_2_abi {{
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1037,6 +1051,16 @@ mod g14_v27_2_abi {{
     impl RecoveryLedger {{
         pub fn report_answered(&mut self) -> bool {{ false }}
         pub fn last(&self) -> Option<u64> {{ None }}
+    }}
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct AutoPmState;
+    impl AutoPmState {{
+        pub fn clear_for_transition<F: FnOnce() -> super::Result>(
+            &mut self,
+            _f: F,
+        ) -> super::Result {{
+            Ok(())
+        }}
     }}
 }}
 
@@ -1092,6 +1116,7 @@ struct State {{
     accepting: bool,
     submitted: u64,
     retired: u64,
+    auto_pm: g14_v27_2_abi::AutoPmState,
     firmware_error: Option<(Error, i32)>,
     ledger: g14_v27_2_abi::RecoveryLedger,
     events: [u32; EVENT_HISTORY],
@@ -1100,6 +1125,8 @@ struct State {{
     kept_compute: KVec<Inflight>,
     kept_renders: KVec<RenderFlight>,
     hardware_unreachable: bool,
+    idle_off_allowed: bool,
+    gpu_busy_held: bool,
 }}
 
 {state_impl}
@@ -1165,6 +1192,7 @@ impl Runtime {{
                 accepting: true,
                 submitted: 0,
                 retired: 0,
+                auto_pm: g14_v27_2_abi::AutoPmState,
                 firmware_error: None,
                 ledger: g14_v27_2_abi::RecoveryLedger::default(),
                 events: [0; EVENT_HISTORY],
@@ -1173,6 +1201,8 @@ impl Runtime {{
                 kept_compute: KVec::new(),
                 kept_renders: KVec::new(),
                 hardware_unreachable: false,
+                idle_off_allowed: false,
+                gpu_busy_held: false,
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
@@ -1373,6 +1403,29 @@ fn test_render_bind_busy_does_not_prepare_or_mutate() {{
     rt.service();
     assert_eq!(pkt_r.outcome(), Some(Ok(())));
     assert_eq!(vm_r.vm_status.count(), 0);
+}}
+
+fn test_publish_eagain_retries_without_failing() {{
+    // EAGAIN (fabric/DCS bandwidth unavailable while the system sleeps) keeps the packet
+    // pending and arms a retry instead of failing it.
+    reset_clock();
+    module_parameters::robust_isolation.set(1);
+    let rt = Runtime::new(4, mmu::UatFirmware::Handoff);
+    let vm_r = mmu::Vm::new(4);
+    let rq = render::QueueRender::new();
+    *rq.fail_prepare.lock().unwrap() = Some(EAGAIN);
+    let pkt_r = Packet::render(vm_r.clone(), rq.clone());
+
+    assert_eq!(rt.submit(pkt_r.clone()), Ok(()));
+    assert_eq!(pkt_r.outcome(), None, "EAGAIN must not fail the packet");
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.pending.len(), 1);
+        assert!(s.waiting_bind.is_none());
+        assert!(!s.gpu_busy_held);
+        assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1, "EAGAIN must arm retry");
+    }}
 }}
 
 fn test_render_prepare_enospc_not_misclassified_as_bind_busy() {{
@@ -1601,13 +1654,14 @@ fn main() {{
     test_robust_isolation_compute_concurrent_no_deadlock();
     test_same_vm_pipelining_under_robust_isolation();
     test_render_bind_busy_does_not_prepare_or_mutate();
+    test_publish_eagain_retries_without_failing();
     test_render_prepare_enospc_not_misclassified_as_bind_busy();
     test_idle_external_hold_bounded_retry_recovers();
     test_idle_external_hold_deadline_fails_cleanly_without_poisoning();
     test_withdraw_front_and_nonfront_during_bind_wait();
     test_sleep_prepare_and_sleep_complete_during_bind_wait();
     test_stop_during_bind_wait_no_deadlock();
-    println!("g14-v27-2-try-bind-tests: all 10 cases passed");
+    println!("g14-v27-2-try-bind-tests: all 11 cases passed");
 }}
 '''
 

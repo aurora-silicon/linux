@@ -14,6 +14,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t8103-sleep",
+	"apple,t8112-sleep",
 	"apple,t8122-sleep",
 };
 
@@ -76,6 +77,14 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
+			KUNIT_EXPECT_TRUE(test, soc->derived);
+			/* T8142 has run full deep sleeps and wakes; T8122 has not yet. */
+			KUNIT_EXPECT_EQ(test, (int)soc->untested,
+					!strcmp(id->compatible, "apple,t8122-sleep"));
+		} else if (!strcmp(id->compatible, "apple,t8112-sleep")) {
+			const struct apple_sleep_soc *soc = id->data;
+
+			KUNIT_ASSERT_NOT_NULL(test, soc);
 			KUNIT_EXPECT_TRUE(test, soc->untested);
 		}
 	}
@@ -107,8 +116,8 @@ static void apple_sleep_test_words(struct kunit *test)
 		for (i = 0; i < ARRAY_SIZE(named); i++)
 			if (named[i])
 				apple_sleep_test_in(test, c, "named", all, named[i]);
-		/* An untested SoC only reads its debug switch, outside the lists. */
-		if (!soc->untested)
+		/* A SoC with derived data only reads its debug switch, outside the lists. */
+		if (!soc->derived)
 			apple_sleep_test_in(test, c, "debug switch", aon, soc->ps_aon_debug_switch);
 		apple_sleep_test_list_in(test, c, "ps_macos_on", all, &soc->ps_macos_on);
 		apple_sleep_test_list_in(test, c, "ps_macos_off", all, &soc->ps_macos_off);
@@ -508,6 +517,113 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 	apple_sleep_wdt_unregister(&st->dev2);
 }
 
+static bool apple_sleep_test_spmi_wake_armed(struct device *dev, unsigned int hwirq)
+{
+	const unsigned long *armed = dev_get_drvdata(dev);
+
+	return test_bit(hwirq, armed);
+}
+
+static void apple_sleep_test_t6050_spmi_ack(struct kunit *test)
+{
+	DECLARE_BITMAP(armed, 32 * T6050_SPMI_SRC_WORDS) = {};
+	struct device bus = { .driver_data = armed };
+	u32 first = BIT(2) | BIT(11) | BIT(15);
+	u32 later = BIT(4) | BIT(31);
+
+	set_bit(2, armed);
+	set_bit(15, armed);
+	set_bit(127, armed);
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(first, 0, &bus,
+						apple_sleep_test_spmi_wake_armed), (u32)BIT(11));
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(later, 3, &bus,
+						apple_sleep_test_spmi_wake_armed), (u32)BIT(4));
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(later, 2, &bus,
+						apple_sleep_test_spmi_wake_armed), later);
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(first, 0, NULL,
+						apple_sleep_test_spmi_wake_armed), first);
+	bitmap_zero(armed, 32 * T6050_SPMI_SRC_WORDS);
+	KUNIT_EXPECT_EQ(test, t6050_spmi_ack_mask(first, 0, &bus,
+						apple_sleep_test_spmi_wake_armed), first);
+}
+
+struct apple_sleep_test_apcie_child {
+	int devfn;
+	int slot;
+};
+
+static void apple_sleep_test_apcie_children(struct kunit *test, struct apple_sleep *s,
+					    const struct apple_sleep_test_apcie_child *c,
+					    unsigned int n)
+{
+	static u32 fake_port[APCIE_SLEEP_PORTS_MAX], fake_phy[APCIE_SLEEP_PORTS_MAX];
+	unsigned int i;
+	int slot;
+
+	/* What apple_sleep_map_apcie() does per available child, with the blocks mapped. */
+	for (i = 0; i < n; i++) {
+		slot = apple_sleep_apcie_slot(s, c[i].devfn);
+		KUNIT_EXPECT_EQ_MSG(test, slot, c[i].slot, "child %u (devfn %d)", i, c[i].devfn);
+		if (slot >= 0)
+			apple_sleep_apcie_add_port(s, slot,
+					(void __iomem __force *)&fake_port[s->napcie_ports],
+					(void __iomem __force *)&fake_phy[s->napcie_ports], true);
+	}
+}
+
+/*
+ * Ports are keyed by the PCI slot, decoded as the PERST# lookup decodes it: two functions
+ * of one slot are one port, mapped and stopped once, and a second function never takes
+ * another port's entry.
+ */
+static void apple_sleep_test_apcie_slots(struct kunit *test)
+{
+	/* Radio in slot 0 with two functions, Ethernet in slot 2 (J773g-like). */
+	static const struct apple_sleep_test_apcie_child two_fn[] = {
+		{ PCI_DEVFN(0, 0), 0 },
+		{ PCI_DEVFN(0, 1), -EEXIST },
+		{ PCI_DEVFN(2, 0), 2 },
+	};
+	/* Extra functions come before the fourth port: the array still holds all four. */
+	static const struct apple_sleep_test_apcie_child full[] = {
+		{ PCI_DEVFN(0, 0), 0 },
+		{ PCI_DEVFN(0, 1), -EEXIST },
+		{ PCI_DEVFN(2, 0), 2 },
+		{ PCI_DEVFN(2, 3), -EEXIST },
+		{ -EINVAL, -EINVAL },
+		{ PCI_DEVFN(1, 0), 1 },
+		{ PCI_DEVFN(0, 2), -EEXIST },
+		{ PCI_DEVFN(3, 0), 3 },
+		{ PCI_DEVFN(3, 1), -EEXIST },
+		{ PCI_DEVFN(4, 0), -ENOSPC },
+	};
+	static const int full_order[] = { 0, 2, 1, 3 };
+	struct apple_sleep *s;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	apple_sleep_test_apcie_children(test, s, two_fn, ARRAY_SIZE(two_fn));
+	KUNIT_ASSERT_EQ(test, s->napcie_ports, 2u);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[0].idx, 0);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[1].idx, 2);
+	KUNIT_EXPECT_PTR_NE(test, s->apcie_ports[0].port, s->apcie_ports[1].port);
+	/* PERST# from the slot 2 node lands on that port only. */
+	apple_sleep_set_apcie_perst(s, PCI_SLOT(PCI_DEVFN(2, 0)), 17, true);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[0].perst, -1);
+	KUNIT_EXPECT_EQ(test, s->apcie_ports[1].perst, 17);
+	KUNIT_EXPECT_TRUE(test, s->apcie_ports[1].perst_low);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	apple_sleep_test_apcie_children(test, s, full, ARRAY_SIZE(full));
+	KUNIT_ASSERT_EQ(test, s->napcie_ports, (unsigned int)APCIE_SLEEP_PORTS_MAX);
+	for (i = 0; i < ARRAY_SIZE(full_order); i++) {
+		KUNIT_EXPECT_EQ(test, s->apcie_ports[i].idx, full_order[i]);
+		KUNIT_EXPECT_TRUE(test, s->apcie_ports[i].enabled);
+	}
+}
+
 static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 {
 	struct resource full = DEFINE_RES_MEM(T6040_WDT_PA, 0x4000);
@@ -525,6 +641,174 @@ static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&elsewhere));
 }
 
+struct apple_sleep_test_slp_ddr_saved {
+	bool usb;
+	unsigned int coproc;
+	bool coproc_en;
+	void __iomem *word;
+	bool crashed;
+	bool deep_once;
+};
+
+struct apple_sleep_test_slp_ddr_state {
+	u32 fake_wake;
+	struct apple_sleep_soc soc;
+	struct apple_sleep sleep;
+	struct apple_sleep_test_slp_ddr_saved saved;
+};
+
+static void apple_sleep_test_slp_ddr_restore(void *data)
+{
+	struct apple_sleep_test_slp_ddr_saved *saved = data;
+
+	guard(spinlock_irqsave)(&sleep_slp_ddr_lock);
+	sleep_slp_ddr_usb = saved->usb;
+	sleep_slp_ddr_coproc = saved->coproc;
+	sleep_slp_ddr_coproc_en = saved->coproc_en;
+	sleep_slp_ddr_word = saved->word;
+	sleep_slp_ddr_crashed = saved->crashed;
+	sleep_slp_ddr_deep_once = saved->deep_once;
+}
+
+static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
+{
+	struct apple_sleep_test_slp_ddr_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	scoped_guard(spinlock_irqsave, &sleep_slp_ddr_lock) {
+		st->saved.usb = sleep_slp_ddr_usb;
+		st->saved.coproc = sleep_slp_ddr_coproc;
+		st->saved.coproc_en = sleep_slp_ddr_coproc_en;
+		st->saved.word = sleep_slp_ddr_word;
+		st->saved.crashed = sleep_slp_ddr_crashed;
+		st->saved.deep_once = sleep_slp_ddr_deep_once;
+		sleep_slp_ddr_usb = false;
+		sleep_slp_ddr_coproc = 0;
+		sleep_slp_ddr_coproc_en = false;
+		sleep_slp_ddr_word = NULL;
+		sleep_slp_ddr_crashed = false;
+		sleep_slp_ddr_deep_once = false;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_slp_ddr_restore,
+						  &st->saved), 0);
+
+	st->fake_wake = 0xdead0000U;
+	st->sleep.soc = &st->soc;
+	st->sleep.wake = (void __iomem __force *)&st->fake_wake;
+
+	/* A coprocessor vote taken before sleep probes stays deferred until bind. */
+	apple_sleep_coproc_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	/* A SoC without coproc_slp_ddr ignores coprocessor votes (USB still works). */
+	st->soc.coproc_slp_ddr = false;
+	sleep_slp_ddr_bind(&st->sleep);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	apple_sleep_usb_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+	apple_sleep_usb_slp_ddr(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	/* A SoC with coproc_slp_ddr applies the deferred vote and preserves other bits. */
+	st->soc.coproc_slp_ddr = true;
+	sleep_slp_ddr_bind(&st->sleep);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+
+	/* Coprocessor votes are refcounted and guard against underflow. */
+	apple_sleep_coproc_slp_ddr(true);
+	apple_sleep_coproc_slp_ddr(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+	apple_sleep_coproc_slp_ddr(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+	apple_sleep_coproc_slp_ddr(false);
+	apple_sleep_coproc_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+
+	/* deep_once overrides active votes for one sleep and restores on clear. */
+	sleep_slp_ddr_set_deep_once(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+	sleep_slp_ddr_set_deep_once(false);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U | WAKE_SLP_DDR_USB);
+
+	/* A crashed unmanaged coprocessor permanently clears bit 0. */
+	scoped_guard(spinlock_irqsave, &sleep_slp_ddr_lock) {
+		sleep_slp_ddr_crashed = true;
+		sleep_slp_ddr_write();
+	}
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+	apple_sleep_usb_slp_ddr(true);
+	KUNIT_EXPECT_EQ(test, st->fake_wake, 0xdead0000U);
+
+	/* Only T8112 and T8122 enable coprocessor SLP_DDR votes among matched profiles. */
+	for (const struct of_device_id *id = apple_sleep_of_match; id->compatible[0]; id++) {
+		const struct apple_sleep_soc *soc = id->data;
+		bool want = !strcmp(id->compatible, "apple,t8112-sleep") ||
+			    !strcmp(id->compatible, "apple,t8122-sleep");
+
+		KUNIT_EXPECT_EQ_MSG(test, soc->coproc_slp_ddr, want, "%s", id->compatible);
+	}
+}
+
+/* T8103 refuses S2R entry when SEP or AOP is unbound or SEP has no stop callback. */
+static void apple_sleep_test_t8103_gates(struct kunit *test)
+{
+	const struct apple_sleep_soc *soc = &t8103_sleep_soc;
+	struct apple_sleep *s;
+	bool saw_sep = false, saw_aop = false;
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
+	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
+	for (i = 0; i < soc->ngate_coprocs; i++) {
+		const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+
+		KUNIT_ASSERT_NOT_NULL(test, g->compatible);
+		KUNIT_EXPECT_TRUE(test, g->strict_unbound);
+		if (!strcmp(g->compatible, "apple,sep"))
+			saw_sep = true;
+		else if (!strcmp(g->compatible, "apple,t8103-aop"))
+			saw_aop = true;
+	}
+	KUNIT_EXPECT_TRUE(test, saw_sep);
+	KUNIT_EXPECT_TRUE(test, saw_aop);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+
+	s->soc = soc;
+	s->gate_count = 2;
+	s->gate[0] = (struct apple_sleep_gate){
+		.name = "sep",
+		.bound = true,
+		.sep = true,
+		.strict_unbound = true,
+	};
+	s->gate[1] = (struct apple_sleep_gate){
+		.name = "aop",
+		.bound = true,
+		.strict_unbound = true,
+	};
+
+	/* SEP bound without registered stop callback must refuse. */
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, false));
+
+	/* Both SEP (with stop callback) and AOP bound must pass. */
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+
+	/* Unbound SEP must refuse even if a stop callback exists. */
+	s->gate[0].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+	s->gate[0].bound = true;
+
+	/* Unbound AOP must refuse. */
+	s->gate[1].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -539,7 +823,11 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
+	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
+	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
+	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	{}
 };
 

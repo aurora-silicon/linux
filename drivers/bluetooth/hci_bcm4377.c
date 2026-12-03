@@ -517,6 +517,9 @@ struct bcm4377_data;
  *                               reserved bits of Primary/Secondary_PHY inside
  *                               LE Extended Advertising Report events which
  *                               have to be ignored
+ * broken_codecs_v2_layout: Set to true if HCI_OP_READ_LOCAL_CODECS_V2 replies
+ *                          send separate ID and transport arrays instead of
+ *                          interleaved (id, transport) records
  * send_calibration: Optional callback to send calibration data
  * send_ptb: Callback to send "PTB" regulatory/calibration data
  */
@@ -538,6 +541,7 @@ struct bcm4377_hw {
 	unsigned long broken_mws_transport_config : 1;
 	unsigned long broken_le_coded : 1;
 	unsigned long broken_le_ext_adv_report_phy : 1;
+	unsigned long broken_codecs_v2_layout : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -663,6 +667,66 @@ struct bcm4377_data {
 	struct bcm4377_transfer_ring acl_d2h_ring;
 };
 
+/*
+ * BCM4388 firmware encodes HCI_OP_READ_LOCAL_CODECS_V2 return parameters as
+ * separate ID and transport arrays instead of the Bluetooth Core Spec
+ * interleaved (id, transport) pairs and (cid, vid, transport) tuples.
+ * Re-interleave the reply in place before handing it to hci_recv_frame().
+ */
+static void bcm4377_fixup_codecs_v2(struct sk_buff *skb)
+{
+	const struct hci_event_hdr *hdr;
+	const struct hci_ev_cmd_complete *cc;
+	u8 *rp, *std_ids, *std_trs, *vnd_ids, *vnd_trs;
+	u8 num_std, num_vnd;
+	size_t rp_len, std_len, vnd_len, i;
+	u8 tmp[U8_MAX];
+
+	if (skb->len < sizeof(*hdr) + sizeof(*cc) + 3)
+		return;
+
+	hdr = hci_event_hdr(skb);
+	if (hdr->evt != HCI_EV_CMD_COMPLETE)
+		return;
+	if (hdr->plen < sizeof(*cc) + 3 || skb->len < sizeof(*hdr) + hdr->plen)
+		return;
+
+	cc = (const struct hci_ev_cmd_complete *)(skb->data + sizeof(*hdr));
+	if (le16_to_cpu(cc->opcode) != HCI_OP_READ_LOCAL_CODECS_V2)
+		return;
+
+	rp = skb->data + sizeof(*hdr) + sizeof(*cc);
+	rp_len = hdr->plen - sizeof(*cc);
+	if (rp[0] != 0)
+		return;
+
+	num_std = rp[1];
+	std_len = (size_t)num_std * sizeof(struct hci_std_codec_v2);
+	if (rp_len < 3 + std_len)
+		return;
+
+	num_vnd = rp[2 + std_len];
+	vnd_len = (size_t)num_vnd * sizeof(struct hci_vnd_codec_v2);
+	if (rp_len < 3 + std_len + vnd_len)
+		return;
+
+	std_ids = rp + 2;
+	std_trs = std_ids + num_std;
+	for (i = 0; i < num_std; i++) {
+		tmp[2 * i] = std_ids[i];
+		tmp[2 * i + 1] = std_trs[i];
+	}
+	memcpy(std_ids, tmp, std_len);
+
+	vnd_ids = rp + 3 + std_len;
+	vnd_trs = vnd_ids + (size_t)num_vnd * 4;
+	for (i = 0; i < num_vnd; i++) {
+		memcpy(tmp + 5 * i, vnd_ids + 4 * i, 4);
+		tmp[5 * i + 4] = vnd_trs[i];
+	}
+	memcpy(vnd_ids, tmp, vnd_len);
+}
+
 static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
 				  u16 val)
 {
@@ -761,6 +825,9 @@ static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 
 	memcpy(skb_put(skb, len), payload, len);
 	hci_skb_pkt_type(skb) = type;
+	if (type == HCI_EVENT_PKT && bcm4377->hw &&
+	    bcm4377->hw->broken_codecs_v2_layout)
+		bcm4377_fixup_codecs_v2(skb);
 	hci_recv_frame(bcm4377->hdev, skb);
 
 out:
@@ -1456,8 +1523,12 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	/*
 	 * A function that lost its power came back from PERST#, with its port's settle
 	 * time behind it: the FLR, and the wait for the chip after it, add nothing.
+	 * If the chip kept its firmware across sleep (bootstage != 0), still run FLR
+	 * so bcm4377_boot() starts cleanly from bootstage 0.
 	 */
-	if (!bcm4377->power_lost) {
+	if (!bcm4377->power_lost ||
+	    ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		     BCM4377_BAR2_BOOTSTAGE) != 0) {
 		WRITE_ONCE(bcm4377->own_reset, true);
 		ret = pci_reset_function(bcm4377->pdev);
 		WRITE_ONCE(bcm4377->own_reset, false);
@@ -2759,6 +2830,36 @@ static int bcm4377_probe_dmi(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
+static void bcm4377_release_cal_fw(void *fw)
+{
+	release_firmware(fw);
+}
+
+/*
+ * The M3 and M4 Macs' ADT carries no Taurus calibration: the installer copies
+ * the machine's factory Bluetooth calibration into the vendor firmware. Load
+ * it from there when the loader put none in the device tree.
+ */
+static const void *bcm4377_request_cal_fw(struct bcm4377_data *bcm4377,
+					  const char *name, int *size)
+{
+	struct device *dev = &bcm4377->pdev->dev;
+	const struct firmware *fw;
+
+	if (firmware_request_nowarn(&fw, name, dev))
+		return NULL;
+	if (!fw->size || fw->size > INT_MAX) {
+		release_firmware(fw);
+		return NULL;
+	}
+	if (devm_add_action_or_reset(dev, bcm4377_release_cal_fw, (void *)fw))
+		return NULL;
+
+	*size = fw->size;
+	dev_info(dev, "using %s (%zu bytes)\n", name, fw->size);
+	return fw->data;
+}
+
 static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 {
 	struct device_node *np = bcm4377->pdev->dev.of_node;
@@ -2777,6 +2878,11 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 	bcm4377->taurus_beamforming_cal_blob =
 		of_get_property(np, "brcm,taurus-bf-cal-blob",
 				&bcm4377->taurus_beamforming_cal_size);
+	if (!bcm4377->taurus_beamforming_cal_blob)
+		bcm4377->taurus_beamforming_cal_blob =
+			bcm4377_request_cal_fw(bcm4377,
+					       "apple/bluetooth-taurus-calibration-bf.bin",
+					       &bcm4377->taurus_beamforming_cal_size);
 	if (!bcm4377->taurus_beamforming_cal_blob) {
 		dev_err(&bcm4377->pdev->dev,
 			"no brcm,taurus-bf-cal-blob property\n");
@@ -3459,6 +3565,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_mws_transport_config = true,
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
+		.broken_codecs_v2_layout = true,
 		.send_calibration = bcm4388_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
@@ -3523,6 +3630,7 @@ MODULE_FIRMWARE("brcm/brcmbt4387*.bin");
 MODULE_FIRMWARE("brcm/brcmbt4387*.ptb");
 MODULE_FIRMWARE("brcm/brcmbt4388*.bin");
 MODULE_FIRMWARE("brcm/brcmbt4388*.ptb");
+MODULE_FIRMWARE("apple/bluetooth-taurus-calibration-bf.bin");
 
 #if IS_ENABLED(CONFIG_BT_HCIBCM4377_KUNIT_TEST)
 #include "hci_bcm4377_test.c"
