@@ -173,6 +173,27 @@ static const u32 t6020_cluster_off[] = {
 
 /* "clk-mux": the SoC clocks the commit parks, in macOS's order; "pll": its PLL's off word */
 static const u32 t6020_clk_park[] = { 0x160, 0x168, 0x164, 0x158, 0x16c };
+
+/*
+ * "clk-mux": the MCA clock muxes, whose source the boot loader sets (aura's
+ * clk_set_mca_muxes(), from /arm-io/mca-switch's reg[2]). Deep sleep parks them on
+ * the 24 MHz bypass, as measured on T8122, so the audio clocks are too fast after
+ * the wake until their source is selected again. A mux only completes the switch,
+ * clearing T6020_CLK_BUSY, while that source (an NCO channel) runs.
+ */
+static const u32 t6020_clk_mca[] = { 0x7c, 0x80, 0x84, 0x88, 0x8c, 0x90 };
+#define T6020_CLK_SEL		(BIT(31) | GENMASK(27, 24))
+#define T6020_NCO_COMPATIBLE	"apple,t6020-nco"
+#define T6020_NCO_CHANS		5
+#define T6020_NCO_REGSIZE	20
+#define T6020_NCO_STRIDE	0x4000
+#define T6020_NCO_CTRL		0x00
+#define T6020_NCO_DIV		0x04
+#define T6020_NCO_INC1		0x08
+#define T6020_NCO_INC2		0x0c
+#define T6020_NCO_ACCINIT	0x10
+#define T6020_NCO_CTRL_EN	BIT(31)
+
 #define T6020_CLK_KEEP		0x70ffffffU
 #define T6020_CLK_PARK		BIT(31)
 #define T6020_CLK_BUSY		BIT(30)
@@ -299,6 +320,7 @@ static struct {
 	void __iomem *clk_mux;
 	void __iomem *pll;
 	void __iomem *aon_cfg;
+	void __iomem *nco;
 	void __iomem *spmi1;
 	void __iomem *apcie_rc;
 	void __iomem *apcie_port;
@@ -316,6 +338,10 @@ static struct {
 	u32 cluster[ARRAY_SIZE(t6020_cluster_off)];
 	u32 cluster_e;
 	u32 clk[ARRAY_SIZE(t6020_clk_park)];
+	u32 clk_mca[ARRAY_SIZE(t6020_clk_mca)];
+	u32 nco_saved[T6020_NCO_CHANS][5];
+	u8 nco_chans;
+	u8 clk_mca_stuck;
 	u32 pll_saved;
 	u32 amcc_saved[T6020_AMCC_PLANES][2];
 	u32 spmi_vec[T6020_SPMI_VEC_WORDS];
@@ -417,6 +443,23 @@ static int t6020_sleep_begin(struct apple_sleep *s)
 	return 0;
 }
 
+/* The NCO block, shared with its clock driver: mapped, not requested, as on T8122. */
+static void __iomem *t6020_map_nco(struct apple_sleep *s, u8 *chans)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, T6020_NCO_COMPATIBLE);
+	void __iomem *base = NULL;
+	struct resource res;
+
+	if (np && of_device_is_available(np) && !of_address_to_resource(np, 0, &res) &&
+	    resource_size(&res) >= T6020_NCO_REGSIZE) {
+		*chans = min_t(resource_size_t, T6020_NCO_CHANS,
+			       (resource_size(&res) - T6020_NCO_REGSIZE) / T6020_NCO_STRIDE + 1);
+		base = t8103_ioremap(s, res.start, resource_size(&res));
+	}
+	of_node_put(np);
+	return base;
+}
+
 static void __iomem *t6020_map(struct apple_sleep *s, const char *name, resource_size_t min,
 			       struct resource *out)
 {
@@ -476,6 +519,7 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 	t6020.clk_mux = t6020_map(s, "clk-mux", 0x170, NULL);
 	t6020.pll = t6020_map(s, "pll", 4, NULL);
 	t6020.aon_cfg = t6020_map(s, "aon-cfg", 4, NULL);
+	t6020.nco = t6020_map_nco(s, &t6020.nco_chans);
 	if (IS_ERR(t6020.bank[T6020_PS_EAST]) || IS_ERR(t6020.bank[T6020_PS_GFX]) ||
 	    IS_ERR(t6020.clk_mux) || IS_ERR(t6020.pll) || IS_ERR(t6020.aon_cfg))
 		return dev_err_probe(s->dev, -ENODEV, "a T6020 PMGR block is missing\n");
@@ -848,6 +892,19 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	t6020.cluster_e = readl(s->cluster + T6020_CLUSTER_E);
 	writel(t6020.cluster_e & ~T6020_CLUSTER_TARGET, s->cluster + T6020_CLUSTER_E);
 
+	/* The audio clocks, for the wake */
+	for (i = 0; t6020.nco && i < t6020.nco_chans; i++) {
+		void __iomem *ch = t6020.nco + i * T6020_NCO_STRIDE;
+
+		t6020.nco_saved[i][0] = readl(ch + T6020_NCO_CTRL);
+		t6020.nco_saved[i][1] = readl(ch + T6020_NCO_DIV);
+		t6020.nco_saved[i][2] = readl(ch + T6020_NCO_INC1);
+		t6020.nco_saved[i][3] = readl(ch + T6020_NCO_INC2);
+		t6020.nco_saved[i][4] = readl(ch + T6020_NCO_ACCINIT);
+	}
+	for (i = 0; i < ARRAY_SIZE(t6020_clk_mca); i++)
+		t6020.clk_mca[i] = readl(t6020.clk_mux + t6020_clk_mca[i]);
+
 	/* The SoC clocks parked, then the PLL to its off mode */
 	for (i = 0; i < ARRAY_SIZE(t6020_clk_park); i++) {
 		void __iomem *reg = t6020.clk_mux + t6020_clk_park[i];
@@ -1194,6 +1251,36 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 						  10, T6020_SEP_WAKE_US);
 	t6020.sep_woke = v;
 
+	/* The audio clocks: the NCO channels first, running, for their muxes to switch to. */
+	for (i = 0; t6020.nco && i < t6020.nco_chans; i++) {
+		void __iomem *ch = t6020.nco + i * T6020_NCO_STRIDE;
+
+		writel(t6020.nco_saved[i][0] & ~T6020_NCO_CTRL_EN, ch + T6020_NCO_CTRL);
+		writel(t6020.nco_saved[i][1], ch + T6020_NCO_DIV);
+		writel(t6020.nco_saved[i][2], ch + T6020_NCO_INC1);
+		writel(t6020.nco_saved[i][3], ch + T6020_NCO_INC2);
+		writel(t6020.nco_saved[i][4], ch + T6020_NCO_ACCINIT);
+		writel(t6020.nco_saved[i][0] | T6020_NCO_CTRL_EN, ch + T6020_NCO_CTRL);
+	}
+	t6020.clk_mca_stuck = 0;
+	for (i = 0; t6020.nco && i < ARRAY_SIZE(t6020_clk_mca); i++) {
+		void __iomem *reg = t6020.clk_mux + t6020_clk_mca[i];
+
+		if (!(t6020.clk_mca[i] & BIT(31)) ||
+		    !((readl(reg) ^ t6020.clk_mca[i]) & T6020_CLK_SEL))
+			continue;
+		writel(t6020.clk_mca[i] & ~T6020_CLK_BUSY, reg);
+		if (readl_poll_timeout_atomic(reg, v, !(v & T6020_CLK_BUSY), 1, T6020_PS_POLL_US))
+			t6020.clk_mca_stuck++;
+	}
+	/* A channel that was stopped: stopped again */
+	for (i = 0; t6020.nco && i < t6020.nco_chans; i++) {
+		void __iomem *ch = t6020.nco + i * T6020_NCO_STRIDE;
+
+		if (!(t6020.nco_saved[i][0] & T6020_NCO_CTRL_EN))
+			writel(t6020.nco_saved[i][0], ch + T6020_NCO_CTRL);
+	}
+
 pins:
 	s->pins_lost = s->pins_saved_valid;
 	apple_sleep_restore_pins();
@@ -1214,6 +1301,9 @@ static void t6020_sleep_finish(struct apple_sleep *s)
 	if (!t6020.committed)
 		return;
 	t6020.committed = false;
+	if (t6020.clk_mca_stuck)
+		dev_warn(s->dev, "T6020: %u audio clock muxes did not switch back after the wake\n",
+			 t6020.clk_mca_stuck);
 	dev_info(s->dev, "T6020: wake status %08x %08x %08x %08x %08x %08x %08x %08x %08x (entry %08x %08x %08x %08x %08x %08x %08x %08x %08x)\n",
 		 s->wake_status[0], s->wake_status[1], s->wake_status[2], s->wake_status[3],
 		 s->wake_status[4], s->wake_status[5], s->wake_status[6], s->wake_status[7],
