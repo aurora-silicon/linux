@@ -577,4 +577,18 @@ struct apple_rtkit *devm_apple_rtkit_init_m5_saved(struct device *dev, void *coo
  */
 void apple_rtkit_adopt_ep(struct apple_rtkit *rtk, u8 ep);
 
+/*
+ * Return the size in bytes of the mapped IOReport shared buffer, or 0 if
+ * none has been allocated for this session.
+ */
+size_t apple_rtkit_ioreport_size(struct apple_rtkit *rtk);
+
+/*
+ * Trigger an on-demand IOReport sample refresh on APPLE_RTKIT_EP_IOREPORT
+ * and copy the shared buffer into @dst. Returns 0 on success with the byte
+ * count stored in @out_size.
+ */
+int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
+				  size_t max_size, size_t *out_size);
+
 #endif /* _LINUX_APPLE_RTKIT_H_ */

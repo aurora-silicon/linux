@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/kfifo.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/rtkit.h>
@@ -46,9 +47,13 @@ struct apple_rtkit {
 
 	struct completion epmap_completion;
 	struct completion coreanalytics_completion;
+	struct completion ioreport_completion;
 	struct completion iop_pwr_ack_completion;
 	struct completion ap_pwr_ack_completion;
 	struct completion strict_idle_done;
+
+	/* Serializes IOReport snapshot requests and shared buffer reads. */
+	struct mutex ioreport_lock;
 	bool strict_idle_waiting, strict_idle_poisoned, strict_retained_buffers;
 	/* Firmware 27 sleep callbacks accepted, including queued work and reply ACKs. */
 	atomic_t v27_jobs;
