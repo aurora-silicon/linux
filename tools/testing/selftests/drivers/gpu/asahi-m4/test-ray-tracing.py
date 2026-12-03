@@ -28,6 +28,8 @@ Failure modes this guards against (written before the code):
     (zero) deadline, or shortens a deadline already longer than 10 s.
  7. A compute flag other than AS_BUILD is accepted; scratch alone counts as ray traversal.
  8. The feature word loses a bit or gains another than RENDER_RAY_QUERY and BOUNDED_AS_BUILD.
+    Or RENDER_RAY_QUERY is advertised on a configuration whose queues refuse a render scratch
+    reservation (or missing on one that takes it), or BOUNDED_AS_BUILD follows it.
  9. A UMA manager image or compute descriptor reports seeds that are not whole rows inside the
     freelist, a freelist (+0x1c) that does not hold its pool or is smaller than a base one, an
     SCS pool's freelist other than macOS's 0x80000 records, or row words (+0x48) other than 8
@@ -38,8 +40,9 @@ Failure modes this guards against (written before the code):
     reserves the other stage too; or a compute pool is created for fewer than two dispatches
     where a window holds two.
 11. A configuration's render SCS admission changes without a hardware row: T8132 (G16G) and
-    T8122 (G15G, measured on the J615) admit render ray-query scratch, T6030 (G15S) does not
-    (refusing it makes every render-stage ray query a lost device in Mesa).
+    T8122 (G15G, measured on the J615) admit render ray-query scratch, T6030 (G15S) and T6031
+    (G15C) do not (refusing it while RENDER_RAY_QUERY is advertised makes every render-stage ray
+    query a lost device in Mesa).
 """
 from common import kernel_root, output_dir, rustc, flat_bindings
 import hashlib
@@ -95,7 +98,9 @@ for text in ('admission', 'conversion', 'long'):
 params = (BACKEND / 'params.rs').read_text()
 statement = params[params.index('params.features |='):]
 statement = statement[:statement.index(';')]
-names = re.findall(r'drm_asahi_feature_(DRM_ASAHI_FEATURE_\w+)', statement)
+assert '| ray_tracing_features(gpu.cfg)' in statement, statement
+rt_features = function(params, 'ray_tracing_features')
+names = re.findall(r'drm_asahi_feature_(DRM_ASAHI_FEATURE_\w+)', statement + rt_features)
 with tempfile.TemporaryDirectory(prefix='m4-rt-features-') as name:
     directory = pathlib.Path(name)
     source = directory / 'features.c'
@@ -115,15 +120,23 @@ assert sorted(names) == sorted(['DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS', 'DR
 print(f'feature word {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
 
 hw = (BACKEND / 'hw.rs').read_text()
-render_scs = {}
-for chip in ('t8132', 't8122', 't6030'):
+render_scs, generations = {}, {}
+# Every configuration, so that a new one has to be listed here.
+for chip in re.findall(r'^pub\(crate\) mod (t\d+) \{', hw, re.M):
     module = re.search(r'pub\(crate\) mod ' + chip + r' \{(.*?)\n\}', hw, re.S)
     assert module, chip
     flags = re.findall(r'supports_render_scs: (true|false),', module[1])
     assert len(flags) == 1, (chip, flags)
     render_scs[chip] = flags[0] == 'true'
-assert render_scs == {'t8132': True, 't8122': True, 't6030': False}, render_scs
+    generation = re.findall(r'gpu_generation: (\d+),', module[1])
+    assert len(generation) == 1, (chip, generation)
+    generations[chip] = int(generation[0])
+assert render_scs == {'t8132': True, 't8122': True, 't6030': False, 't6031': False}, render_scs
+assert generations == {'t8132': 16, 't8122': 15, 't6030': 15, 't6031': 15}, generations
 print(f'render SCS admission {render_scs}')
+as_build_bit = re.search(r'DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD = \(1UL\) << (\d+),',
+                         (ROOT / 'include/uapi/drm/asahi_drm.h').read_text())[1]
+configs = ', '.join(f'("{chip}", {generations[chip]}, {str(render_scs[chip]).lower()})' for chip in render_scs)
 
 harness = r'''
 #![allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals, unused_imports)]
@@ -164,17 +177,60 @@ impl SpanBatch {
 struct Context<'a> { vm: &'a mmu::Vm, usc_base: u64, active_cores: u32, render_scs: [u16; 2] }
 mod queue_test {
     use super::*;
-    struct Config { supports_render_scs: bool }
+    mod hw { pub struct Config { pub gpu_generation: u32, pub supports_render_scs: bool } }
+    // The flat bindings predate BOUNDED_AS_BUILD: its bit is the header's.
+    mod uapi {
+        pub use crate::uapi::*;
+        pub const drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD: u32 = 1 << @AS_BUILD_BIT@;
+    }
+    use hw::Config;
     struct Queue { cfg: Config, accepted: [u64; 2], active_cores: u32, render_scs: [u16; 2] }
     const EBUSY: i32 = -16;
     struct Error;
     impl Error { fn from_errno(code: i32) -> i32 { code } }
     impl Queue { @RESERVE@ }
+    @RT_FEATURES@
+
+    const RENDER_RAY_QUERY: u64 = uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY as u64;
+    const BOUNDED_AS_BUILD: u64 = uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD as u64;
+
+    /// RENDER_RAY_QUERY is advertised on a configuration exactly when its queues take a render
+    /// scratch reservation; BOUNDED_AS_BUILD does not depend on it.
+    #[test]
+    fn render_ray_query_is_advertised_where_queues_take_its_scratch() {
+        let (layout, _) = LAYOUTS[0];
+        let configs = [@CONFIGS@];
+        let any = configs.iter().map(|&(_, generation, scs)| (generation, scs))
+            .chain([13, 14, 15, 16].into_iter().flat_map(|g| [(g, false), (g, true)]));
+        for (gpu_generation, supports_render_scs) in any {
+            let cfg = Config { gpu_generation, supports_render_scs };
+            let features = ray_tracing_features(&cfg);
+            assert_eq!(features & !(RENDER_RAY_QUERY | BOUNDED_AS_BUILD), 0);
+            assert_eq!(features & BOUNDED_AS_BUILD != 0, gpu_generation >= 15);
+            for request in [[layout, 0], [0, layout], [layout, layout]] {
+                let cfg = Config { gpu_generation, supports_render_scs };
+                let mut q = Queue { cfg, accepted: [0; 2], active_cores: 10, render_scs: [0; 2] };
+                let reserved = q.reserve_render_scs(request);
+                assert!(matches!(reserved, Ok(()) | Err(-95)));
+                assert_eq!(features & RENDER_RAY_QUERY != 0, reserved.is_ok(), "{gpu_generation} {supports_render_scs}");
+            }
+        }
+        // The shipped configurations. Nothing in a feature word depends on the chip itself.
+        for (chip, gpu_generation, supports_render_scs) in configs {
+            let features = ray_tracing_features(&Config { gpu_generation, supports_render_scs });
+            let expected = match chip {
+                "t8132" | "t8122" => RENDER_RAY_QUERY | BOUNDED_AS_BUILD,
+                "t6030" | "t6031" => BOUNDED_AS_BUILD,
+                _ => panic!("{chip}"),
+            };
+            assert_eq!(features, expected, "{chip}");
+        }
+    }
 
     #[test]
     fn reserve_scratch() {
         let mut q = Queue {
-            cfg: Config { supports_render_scs: false },
+            cfg: Config { gpu_generation: 15, supports_render_scs: false },
             accepted: [0; 2], active_cores: 10, render_scs: [0; 2],
         };
         let (layout, pages) = LAYOUTS[0];
@@ -622,7 +678,8 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
     (staged / 'encode.rs').write_text(encode_source + gates)
     source = harness
     for key, value in {'@FLAT@': str(FLAT), '@ADMISSION@': admission, '@CONVERSION@': conversion,
-                       '@RESERVE@': reserve, '@LONG@': long, '@CLIENT@': client}.items():
+                       '@RESERVE@': reserve, '@RT_FEATURES@': rt_features, '@CONFIGS@': configs,
+                       '@AS_BUILD_BIT@': as_build_bit, '@LONG@': long, '@CLIENT@': client}.items():
         source = source.replace(key, value)
     source = source.replace('#[path = "@BACKEND@/encode.rs"]', '#[path = "' + str(staged / 'encode.rs') + '"]')
     source = source.replace('@BACKEND@', str(BACKEND))

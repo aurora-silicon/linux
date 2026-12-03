@@ -7,8 +7,8 @@
 //! `INDEPENDENT_QUEUES` from `queue_limits`), G16 advertises per-command input readiness/errors,
 //! exact queue-local historical prefixes, fragment-only and staged render barriers
 //! (`RENDER_STAGE_PREFIXES_V2`), independent logical queues, `FEW_PRIMITIVES`,
-//! `COMPUTE_NO_QUERY_ACCESS`, render ray queries (`RENDER_RAY_QUERY`) and bounded AS builds
-//! (`BOUNDED_AS_BUILD`).
+//! `COMPUTE_NO_QUERY_ACCESS`, render ray queries (`RENDER_RAY_QUERY`, where render queues take
+//! their scratch) and bounded AS builds (`BOUNDED_AS_BUILD`).
 
 use kernel::{prelude::*, uapi};
 
@@ -89,6 +89,23 @@ pub(crate) fn early_tiling() -> bool {
     true
 }
 
+/// The ray-tracing bits of the feature word.
+///
+/// A queue that runs ray queries in a render stage reserves the stage's scratch when it is created
+/// (`render_scs_layout`), so RENDER_RAY_QUERY goes only where `Queue::reserve_render_scs` takes the
+/// reservation. AS builds are plain compute commands with a longer allowance: they need no scratch,
+/// and BOUNDED_AS_BUILD follows the ray-tracing unit, which G15 (M3) has too.
+fn ray_tracing_features(cfg: &hw::Config) -> u64 {
+    let mut features = 0;
+    if cfg.supports_render_scs {
+        features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
+    }
+    if cfg.gpu_generation >= 15 {
+        features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD);
+    }
+    features
+}
+
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
@@ -100,14 +117,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         } else {
             0
         }
-        // G15 (M3) has the ray-tracing unit, and its 26B123 register lists carry the same
-        // intersection-table, SCS and stack words as G16G.
-        | if gpu.cfg.gpu_generation >= 15 {
-            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
-                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
-        } else {
-            0
-        }
+        | ray_tracing_features(gpu.cfg)
         | if gpu.cfg.max_tile_buffer >= hw::sizes::TILE_BUFFER_48K {
             crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K
         } else {

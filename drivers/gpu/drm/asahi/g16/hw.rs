@@ -97,7 +97,8 @@ pub(crate) struct Config {
     pub(crate) sleep_quiet_stop: bool,
     /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
     pub(crate) sleep_sram: Option<SleepSram>,
-    /// Whether render work accepts scratch for ray queries.
+    /// Whether render work accepts scratch for ray queries: `render_scs_layout` at queue creation,
+    /// and with it RENDER_RAY_QUERY in the feature word.
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
     pub(crate) cross_engine_hold: bool,
