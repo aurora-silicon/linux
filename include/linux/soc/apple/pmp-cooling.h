@@ -29,44 +29,6 @@
 #define APPLE_PMP_GATED_HOLD_NS 2000000000ULL
 #define APPLE_PMP_GATED_HOLD_MC 100000
 #define APPLE_PMP_TRANSIENT_HOLD_NS 100000000ULL
-/*
- * On the J604, with the cool poll slowed to 50-100 ms, an idle desktop stays
- * dark past the fixed 2 s hold every 8 to 10 s. Each expiry trips a sensor
- * error that caps CPU clusters at their floor and accelerates polling for ~2 s
- * of recovery. A dark spell ends as soon as any cluster wakes and publishes a
- * valid record. For a cool last reading, allow the hold to extend at 8 C/s of
- * headroom below APPLE_PMP_PASSIVE_MC (clamped to [2 s, 10 s]: 8.25 s at 40 C,
- * 6.5 s at 54 C, 2 s at >= 90 C), gated past 2 s on apple_pmp_gated_gpu_idle()
- * so an active GPU cannot heat the die unseen while CPU clusters are dark.
- */
-#define APPLE_PMP_GATED_HOLD_MAX_NS 10000000000ULL
-#define APPLE_PMP_GATED_NS_PER_MC 125000ULL
-#define APPLE_PMP_GATED_GPU_IDLE_MW 50
-#define APPLE_PMP_GATED_GPU_AGE_NS 1000000000ULL
-
-static inline unsigned long long apple_pmp_gated_hold_ns(long valid_mc)
-{
-	unsigned long long hold;
-
-	if (valid_mc >= APPLE_PMP_GATED_HOLD_MC)
-		return APPLE_PMP_GATED_HOLD_NS;
-	hold = (unsigned long long)(APPLE_PMP_PASSIVE_MC - valid_mc) *
-	       APPLE_PMP_GATED_NS_PER_MC;
-	if (hold < APPLE_PMP_GATED_HOLD_NS)
-		return APPLE_PMP_GATED_HOLD_NS;
-	return hold > APPLE_PMP_GATED_HOLD_MAX_NS ? APPLE_PMP_GATED_HOLD_MAX_NS : hold;
-}
-
-static inline bool apple_pmp_gated_gpu_idle(int rail_error,
-					    unsigned long long rail_ns,
-					    unsigned int gpu_mw,
-					    unsigned long long now_ns)
-{
-	if (rail_error || !rail_ns || now_ns < rail_ns ||
-	    now_ns - rail_ns > APPLE_PMP_GATED_GPU_AGE_NS)
-		return false;
-	return gpu_mw < APPLE_PMP_GATED_GPU_IDLE_MW;
-}
 /* Below this hotspot, with no fault, recovery or cooling in force, nothing
  * acts until prediction starts at 105 C, so the slow cadence is enough.
  */

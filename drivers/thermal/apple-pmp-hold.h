@@ -25,6 +25,14 @@
  * all cores (~2.5% per core on a 10-core T8132) to count as idle.
  */
 #define APPLE_PMP_IDLE_BUSY_PERMILLE	250U
+/*
+ * Absolute fail-closed cap on time without a real PMP SRAM temperature sample,
+ * even while CPUs appear idle (~4x the longest observed 3.8 s benign idle
+ * all-dark stretch at 100 ms polling on T8132). Bounds non-CPU workloads
+ * (GPU, ANE, media engines with gated CPU clusters) so thermal fault detection
+ * can never be suppressed indefinitely.
+ */
+#define APPLE_PMP_GATED_IDLE_CAP_NS	15000000000ULL
 
 struct apple_pmp_gated_hold {
 	u64 valid_ns;
@@ -158,18 +166,35 @@ static inline bool apple_pmp_idle_finish(struct apple_pmp_idle_tracker *t,
 }
 
 /*
+ * GPU rail (PP1b) power that counts as GPU work, which can heat the die while
+ * every die record is dark. A J773g reads 0-43 mW idling on a display, and
+ * 1630 mW under a light GPU load (gpubench compute.light). This is the middle of
+ * that gap on a log scale, so idle rail noise doesn't end a hold.
+ */
+#define APPLE_PMP_GPU_BUSY_MW		250U
+
+/*
+ * Whether nothing measured heats the die. A failed rail read says nothing about
+ * the GPU, and the power policy already keeps the CPUs and GPU at their floor
+ * for it.
+ */
+static inline bool apple_pmp_die_idle(bool cpus_idle, int rail_error,
+				      unsigned int gpu_mw)
+{
+	return cpus_idle && (rail_error || gpu_mw < APPLE_PMP_GPU_BUSY_MW);
+}
+
+/*
  * Resolve a raw PMP hotspot sample against the power-gated sensor hold.
  *
  * PMP marks a cluster's die sensors invalid (-ENODATA) while the cluster is
  * power-gated in WFI. While the last real valid reading was cool
- * (< APPLE_PMP_GATED_HOLD_MC) and within apple_pmp_gated_hold_ns(valid_mc)
- * (8 C/s of headroom below APPLE_PMP_PASSIVE_MC, clamped to
- * [APPLE_PMP_GATED_HOLD_NS, APPLE_PMP_GATED_HOLD_MAX_NS]):
- * - When @idle is true (CPUs idle and GPU rail confirmed idle), hold the last
- *   valid reading and advance valid_ns so the APPLE_PMP_GATED_HOLD_NS timeout
- *   starts when CPU or GPU work begins.
- * - When @idle is false (busy or unconfirmed), hold only for up to
- *   APPLE_PMP_GATED_HOLD_NS.
+ * (< APPLE_PMP_GATED_HOLD_MC) and within APPLE_PMP_GATED_IDLE_CAP_NS:
+ * - When @idle (see apple_pmp_die_idle()), hold the last valid reading and
+ *   advance valid_ns so the APPLE_PMP_GATED_HOLD_NS timeout starts when CPU or
+ *   GPU work begins.
+ * - When the CPUs or the GPU are busy (or CPU idle state is unconfirmed), hold
+ *   only for up to APPLE_PMP_GATED_HOLD_NS.
  *
  * A warmer reading below passive throttling is held only across a single
  * transient PMP SRAM refresh glitch (APPLE_PMP_TRANSIENT_HOLD_NS after the
@@ -189,7 +214,7 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 	}
 	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
 	    now >= h->real_valid_ns &&
-	    now - h->real_valid_ns < apple_pmp_gated_hold_ns(h->valid_mc)) {
+	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS) {
 		/* A cool reading: ride out the dark sensors as described above. */
 		if (apple_pmp_hold_nodata(h->valid_ns, h->valid_mc, now, idle)) {
 			*mc = h->valid_mc;
