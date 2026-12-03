@@ -537,6 +537,10 @@ pub(crate) trait Gpu: Send + Sync {
     /// Release the backend's handle owner after closing user mapping admission.
     /// Accepted jobs and firmware resource leases retain their own references.
     fn vm_closed(&self, _vm: &mmu::Vm) {}
+    /// Whether this GPU backend schedules `DRM_ASAHI_PRIORITY_HIGH` queues.
+    fn supports_high_priority(&self) -> bool {
+        false
+    }
     /// Create a new user command queue.
     fn new_queue(
         &self,
@@ -1681,6 +1685,10 @@ extern "C" {
 
 #[versions(AGX)]
 impl Gpu for GpuManager::ver {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     /// Render commands may make only their fragment half wait for earlier
     /// renders (DRM_ASAHI_RENDER_FRAGMENT_BARRIERS), and the fragment half
     /// does wait for them (DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS).
