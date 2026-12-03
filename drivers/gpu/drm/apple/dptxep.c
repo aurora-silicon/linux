@@ -1120,19 +1120,12 @@ static int dptxport_prepare(struct apple_epic_service *service, const char *name
 	 * without a class.  Unit 0 is opened last, see dptxep_init_desktop().
 	 */
 	if (READ_ONCE(service->ep->compact)) {
-		bool rebind;
-
 		/* Bind by name: another service on this endpoint is not a port. */
 		if ((unit != 0 && unit != 1) || !name || strcmp(name, "dcpdptx-port-epic"))
 			return -EINVAL;
-		rebind = READ_ONCE(dcp->dptxport[unit].rebind_allowed);
-		if (!unit && !rebind)
+		if (!unit)
 			service->defer_start = true;
 		trace_dptxport_init(dcp, unit);
-		if (rebind) {
-			WRITE_ONCE(dcp->dptxport[unit].rebind_allowed, false);
-			return dptx_service_rebind(service, &dcp->dptxport[unit], unit);
-		}
 		return dptx_service_bind(service, &dcp->dptxport[unit], unit);
 	}
 

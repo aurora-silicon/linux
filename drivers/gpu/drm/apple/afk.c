@@ -1127,24 +1127,11 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 			ep->endpoint);
 		return;
 	}
-	service = afk_epic_find_service(ep, channel);
-	if (service) {
-		u32 gen = READ_ONCE(ep->dcp->afk_power_gen);
-
-		if (service->power_gen == gen ||
-		    READ_ONCE(ep->compact_rebind_gen) != gen) {
-			dev_warn(ep->dcp->dev,
-				 "AFK[ep:%02x]: duplicate compact service on interface %u\n",
-				 ep->endpoint, channel);
-			return;
-		}
-		dev_info(ep->dcp->dev,
-			 "AFK[ep:%02x]: retiring stale compact service %s on interface %u\n",
-			 ep->endpoint, service->name, channel);
-		afk_remove_service_debugfs(service);
-		afk_service_retire(service);
-		if (service->ops->teardown)
-			service->ops->teardown(service);
+	if (afk_epic_find_service(ep, channel)) {
+		dev_warn(ep->dcp->dev,
+			 "AFK[ep:%02x]: duplicate compact service on interface %u\n",
+			 ep->endpoint, channel);
+		return;
 	}
 	memcpy(wire_name, payload, AFK_COMPACT_NAME_LEN);
 	wire_name[AFK_COMPACT_NAME_LEN] = '\0';
@@ -1206,12 +1193,7 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 			dev_err(ep->dcp->dev,
 				"AFK[ep:%02x]: failed to start compact service %u: %d\n",
 				ep->endpoint, channel, ret);
-			spin_lock_irqsave(&ep->lock, flags);
-			if (!ep->compact_start_err)
-				WRITE_ONCE(ep->compact_start_err, ret);
-			spin_unlock_irqrestore(&ep->lock, flags);
 			afk_service_discard(service);
-			wake_up_all(&ep->service_wq);
 			return;
 		}
 	}
