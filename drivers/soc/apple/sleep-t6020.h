@@ -366,7 +366,24 @@ static inline void __iomem *t6020_ps_reg(u8 bank, u32 offset)
 	return t6020.bank[bank] + offset;
 }
 
-static void __iomem *t6020_dcpext_asc[2];
+/*
+ * SIO's AXI2AF bridge: its fabric idle settings (from JJRPF's T6020 port, linux#3336), without
+ * which AFNC2 doesn't gate on its own at the commit. Only with SIO's domain on.
+ */
+#define T6020_AXI2AF		0x39a000000ULL
+static void __iomem *t6020_axi2af, *t6020_dcpext_asc[2];
+static const struct {
+	u32 off, mask, val;
+} t6020_axi2af_tunables[] = {
+	{ 0x000, 0x3, 0x1 }, { 0x00c, 0xfffff, 0xd }, { 0x010, 0xfffff, 0xc },
+	{ 0x014, 0xfff, 0x1 }, { 0x018, 0xfff, 0x1 }, { 0x01c, 0xfff, 0x3 },
+	{ 0x020, 0xfff, 0x3 }, { 0x024, 0xfff, 0x3 }, { 0x028, 0xfff, 0x3 },
+	{ 0x02c, 0xfff, 0x3 }, { 0x108, 0x3, 0x1 }, { 0x10c, 0xfffff, 0xd },
+	{ 0x110, 0xfffff, 0xc }, { 0x114, 0xfff, 0x1 }, { 0x118, 0xfff, 0x1 },
+	{ 0x11c, 0xfff, 0x3 }, { 0x120, 0xfff, 0x3 }, { 0x124, 0xfff, 0x3 },
+	{ 0x128, 0xfff, 0x3 }, { 0x12c, 0xfff, 0x3 }, { 0x400, 0xc00103ff, 0xc0010010 },
+	{ 0xa00, 0x1ffffff, 0x1ffffff },
+};
 
 /* ANE's, ISP's and the encoder's own words, with their parents: all off at macOS's commit */
 static const struct {
@@ -377,6 +394,28 @@ static const struct {
 	{ T6020_PS_EAST, 7, 0x4000, 0x1c8 },
 	{ T6020_PS_EAST, 5, 0x8000, 0x3e0 },
 };
+
+static void t6020_axi2af_tune(void)
+{
+	unsigned int i;
+
+	if (!t6020_axi2af ||
+	    FIELD_GET(PS_ACTUAL, readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_SIO))) !=
+	    FIELD_MAX(PS_ACTUAL))
+		return;
+	for (i = 0; i < ARRAY_SIZE(t6020_axi2af_tunables); i++) {
+		void __iomem *reg = t6020_axi2af + t6020_axi2af_tunables[i].off;
+
+		writel((readl(reg) & ~t6020_axi2af_tunables[i].mask) |
+		       t6020_axi2af_tunables[i].val, reg);
+	}
+}
+
+static int t6020_sleep_begin(struct apple_sleep *s)
+{
+	t6020_axi2af_tune();
+	return 0;
+}
 
 static void __iomem *t6020_map(struct apple_sleep *s, const char *name, resource_size_t min,
 			       struct resource *out)
@@ -455,6 +494,7 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 		if (!t6020.asc[i])
 			return -ENOMEM;
 	}
+	t6020_axi2af = t8103_ioremap(s, T6020_AXI2AF, 0x1000);
 	t6020_dcpext_asc[0] = t8103_ioremap(s, 0x289c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020_dcpext_asc[1] = t8103_ioremap(s, 0x315c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020.apcie_rc = t8103_ioremap(s, T6020_APCIE_RC, 8);
@@ -1241,6 +1281,7 @@ static const struct apple_sleep_ops t6020_sleep_ops = {
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,
 	.map_regs = t6020_sleep_map_regs,
+	.begin = t6020_sleep_begin,
 	.final_check = t6020_sleep_final_check,
 	.display_off = t6020_sleep_display_off,
 	.prepare_regs = t6020_sleep_prepare_regs,
