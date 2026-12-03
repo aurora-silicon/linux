@@ -653,8 +653,9 @@ impl Gpu {
         res: shared_regs::G16Resources,
     ) -> Result<Arc<Gpu>> {
         // Admission (probe-time checks), then the firmware start to READY.
-        let power = power::Power::new(dev.as_ref().as_ref())?;
+        let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -757,6 +758,9 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if sample_at_startup {
+            gpu.shared.poll_now();
+        }
         if cfg.deep_sleep {
             if let Err(error) = sleep::register_pm_notify(&gpu.shared) {
                 dev_warn!(dev.as_ref(), "G16: no sleep PM notifier ({:?})\n", error);
