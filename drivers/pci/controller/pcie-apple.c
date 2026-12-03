@@ -7213,7 +7213,9 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_remove_orderly);
  * @dev: the tunnelled host
  * @in_use_too: also when a disk below it is open
  *
- * Changes nothing. Returns 0, or the error apple_pcie_tunnel_remove_orderly() would return.
+ * Changes nothing.
+ *
+ * Return: 0, or the error apple_pcie_tunnel_remove_orderly() would return.
  */
 int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too)
 {
