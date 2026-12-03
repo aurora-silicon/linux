@@ -429,9 +429,10 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 			break;
 		case NVBIOS_VFE_VAR_FUSE:
 			/* Only use finite positive lower bound (e.g. speedo). */
-			if (!(rmin & BIT(31)) && ((rmin >> 23) & 0xff) < 0xfe)
+			if (!(rmin & BIT(31)) && ((rmin >> 23) & 0xff) < 0xfe) {
 				vars[i] = rmin;
-			var_valid[i] = true;
+				var_valid[i] = true;
+			}
 			break;
 		default:
 			break;
