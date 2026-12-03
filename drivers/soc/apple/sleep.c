@@ -1031,8 +1031,6 @@ struct apple_sleep {
 	bool apcie_port_stopped;
 	/* Ports no host sets up again after a real sleep: no managed radio contract */
 	bool apcie_ports_unowned;
-	/* s2idle is the default only for want of the ports' host */
-	bool apcie_default_held;
 	struct {
 		void __iomem *port;
 		void __iomem *phy;
@@ -1436,7 +1434,6 @@ EXPORT_SYMBOL_GPL(apple_sleep_debug_link_cut_peek);
 
 /* Kept out of struct apple_sleep so pcie-apple and apple-sleep may probe in either order. */
 static bool apcie_ports_host_owned;
-static DEFINE_MUTEX(apcie_ports_lock);
 
 /*
  * No host sets the ports up again after a real sleep: its driver isn't there, or the probe
@@ -1449,30 +1446,9 @@ static bool sleep_apcie_ports_orphaned(const struct apple_sleep *s)
 	       !READ_ONCE(apcie_ports_host_owned);
 }
 
-/* Deep sleep is the default only with that host, unless mem_sleep_default= asks for it. */
-static void sleep_apcie_ports_default(struct apple_sleep *s)
-{
-	bool orphaned = sleep_apcie_ports_orphaned(s);
-
-	lockdep_assert_held(&apcie_ports_lock);
-	if (orphaned && mem_sleep_current == PM_SUSPEND_MEM &&
-	    mem_sleep_default != PM_SUSPEND_MEM) {
-		mem_sleep_current = PM_SUSPEND_TO_IDLE;
-		s->apcie_default_held = true;
-		dev_info(s->dev, "s2idle is the default until the PCIe ports have a host that sets them up again after a deep sleep\n");
-	} else if (!orphaned && s->apcie_default_held) {
-		mem_sleep_current = PM_SUSPEND_MEM;
-		s->apcie_default_held = false;
-		dev_info(s->dev, "deep sleep is the default: the PCIe ports have their host\n");
-	}
-}
-
 void apple_sleep_apcie_ports_owned(bool owned)
 {
-	guard(mutex)(&apcie_ports_lock);
 	WRITE_ONCE(apcie_ports_host_owned, owned);
-	if (apple_sleep)
-		sleep_apcie_ports_default(apple_sleep);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
 
@@ -8986,9 +8962,6 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
 		dev_warn(dev, "deep sleep needs the parts named above: s2idle stays the default\n");
 	}
-	/* Last: it only ever gives back what it took. */
-	scoped_guard(mutex, &apcie_ports_lock)
-		sleep_apcie_ports_default(s);
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 mem_sleep_current == PM_SUSPEND_MEM ? "is the default" :

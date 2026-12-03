@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* A T8132 deep sleep without a host that sets the PCIe ports up again: refused, not the default. */
+/* A T8132 deep sleep without a host that sets the PCIe ports up again: refused. */
 #include <assert.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -10,10 +10,8 @@
 
 typedef uint32_t u32;
 typedef int suspend_state_t;
-#define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
-#define PM_SUSPEND_MAX 4
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define __iomem
@@ -43,7 +41,7 @@ struct apple_sleep_soc {
 struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
-	bool untested, dry_run, apcie_ports_unowned, apcie_default_held;
+	bool untested, dry_run, apcie_ports_unowned;
 	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, wd1_saved;
 	u32 wd1_saved_ctl, wd1_saved_bite;
 	char *wdt;
@@ -63,10 +61,9 @@ struct apple_pcie {
 	int ports;
 };
 
-static suspend_state_t mem_sleep_current, mem_sleep_default;
+static suspend_state_t mem_sleep_current;
 static struct apple_sleep *apple_sleep;
 static bool apcie_ports_host_owned;
-static int apcie_ports_lock;
 static bool sleep_debug_link_cut, sleep_deep_requested, sleep_untested_commit;
 static int sleep_lid_closed, sleep_radio_woke;
 static int sleep_cpus_awake;
@@ -81,15 +78,6 @@ static struct apple_sleep the_sleep;
 #define WDT_WD1_BITE 8
 #define WDT_SUSPEND_SECS 120
 
-static int locked;
-
-static void unlock(int *unused)
-{
-	locked--;
-}
-
-#define guard(type) int held __attribute__((cleanup(unlock), unused)) = locked++; (void)
-#define lockdep_assert_held(l) ((void)(l), assert(locked == 1))
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define cpumask_copy(d, s) ((void)(d), (void)(s))
@@ -232,11 +220,9 @@ static struct device dev;
 static struct platform_device pdev;
 static struct apple_pcie host;
 
-static void boot(suspend_state_t by_name)
+static void boot(void)
 {
-	assert(!locked);
-	mem_sleep_default = by_name;
-	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	mem_sleep_current = PM_SUSPEND_MEM;
 	apple_sleep = NULL;
 	apcie_ports_host_owned = false;
 	fail_prepare = fail_dart = fail_group = fail_action = prepared = darts = 0;
@@ -248,28 +234,18 @@ static void boot(suspend_state_t by_name)
 	host.ports = PORTS;
 }
 
-/* The end of apple_sleep_probe(); @undescribed: the tree leaves something else out. */
-static void sleep_probe(const struct apple_sleep_soc *soc, bool managed, bool undescribed)
+static void sleep_probe(const struct apple_sleep_soc *soc, bool managed)
 {
 	memset(&the_sleep, 0, sizeof(the_sleep));
 	the_sleep.soc = soc;
 	the_sleep.dev = &dev;
 	the_sleep.apcie_ports_unowned = !managed;
 	apple_sleep = &the_sleep;
-	/* suspend_set_ops() */
-	if (mem_sleep_default >= PM_SUSPEND_MEM)
-		mem_sleep_current = PM_SUSPEND_MEM;
-	if (undescribed && mem_sleep_current == PM_SUSPEND_MEM &&
-	    mem_sleep_default != PM_SUSPEND_MEM)
-		mem_sleep_current = PM_SUSPEND_TO_IDLE;
-	guard(mutex)(&apcie_ports_lock);
-	sleep_apcie_ports_default(&the_sleep);
 }
 
 static void pcie_probe(void)
 {
 	apple_pcie_t8132_sleep_probe(&pdev, &host);
-	assert(!locked);
 }
 
 /* A driver that goes takes its devres with it. */
@@ -320,134 +296,101 @@ static void admitted(void)
 static void test_registered(void)
 {
 	/* The host first */
-	boot(PM_SUSPEND_MAX);
+	boot();
 	pcie_probe();
 	assert(host.t8132_sleep && apcie_ports_host_owned);
-	sleep_probe(&t8132, false, false);
-	assert(mem_sleep_current == PM_SUSPEND_MEM && !the_sleep.apcie_default_held);
+	sleep_probe(&t8132, false);
 	admitted();
 
 	/* The host later, as the J773g boots */
-	boot(PM_SUSPEND_MAX);
-	sleep_probe(&t8132, false, false);
-	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	boot();
+	sleep_probe(&t8132, false);
 	refused();
 	pcie_probe();
-	assert(mem_sleep_current == PM_SUSPEND_MEM && !the_sleep.apcie_default_held);
 	admitted();
 
 	/* And gone, and back */
 	pcie_remove();
-	assert(!host.t8132_sleep && mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	assert(!host.t8132_sleep);
 	refused();
 	pcie_probe();
-	assert(mem_sleep_current == PM_SUSPEND_MEM);
 	admitted();
+
+	/* The choice in /sys/power/mem_sleep stays the user's, whatever the host does. */
+	for (int state = PM_SUSPEND_TO_IDLE; state <= PM_SUSPEND_MEM; state += 2) {
+		boot();
+		sleep_probe(&t8132, false);
+		mem_sleep_current = state;
+		pcie_probe();
+		assert(mem_sleep_current == state);
+		pcie_remove();
+		assert(mem_sleep_current == state);
+	}
 }
 
 static void one_unregistered(bool host_first)
 {
 	if (host_first)
 		pcie_probe();
-	sleep_probe(&t8132, false, false);
+	sleep_probe(&t8132, false);
 	if (!host_first)
 		pcie_probe();
 	assert(!host.t8132_sleep && !apcie_ports_host_owned && !darts);
-	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
 	refused();
-	/* Asked for by hand, as the sysfs file lets anyone */
-	mem_sleep_current = PM_SUSPEND_MEM;
-	refused();
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
 }
 
 static void test_unregistered(void)
 {
 	for (int host_first = 0; host_first < 2; host_first++) {
 		for (int port = 1; port <= PORTS; port++) {
-			boot(PM_SUSPEND_MAX);
+			boot();
 			fail_prepare = port;
 			one_unregistered(host_first);
-			boot(PM_SUSPEND_MAX);
+			boot();
 			fail_dart = port;
 			one_unregistered(host_first);
 		}
-		boot(PM_SUSPEND_MAX);
+		boot();
 		fail_group = 1;
 		one_unregistered(host_first);
-		boot(PM_SUSPEND_MAX);
+		boot();
 		fail_action = 1;
 		one_unregistered(host_first);
-		boot(PM_SUSPEND_MAX);
+		boot();
 		host.ports = 0;
 		one_unregistered(host_first);
 		/* Another host's data, as a tree with a compatible of its own gets */
-		boot(PM_SUSPEND_MAX);
+		boot();
 		host.hw = &other_hw;
 		one_unregistered(host_first);
 	}
 	/* No driver for the host at all */
-	boot(PM_SUSPEND_MAX);
-	sleep_probe(&t8132, false, false);
-	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	boot();
+	sleep_probe(&t8132, false);
 	refused();
 }
 
 static void test_untouched(void)
 {
 	/* The managed radio contract (J713, J715, J604): its host refuses by itself. */
-	boot(PM_SUSPEND_MAX);
+	boot();
 	host.managed_sids = true;
-	sleep_probe(&t8132, true, false);
-	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	sleep_probe(&t8132, true);
 	admitted();
 	pcie_probe();
-	assert(!host.t8132_sleep && mem_sleep_current == PM_SUSPEND_MEM);
+	assert(!host.t8132_sleep);
 	admitted();
 
 	/* A SoC whose wake has another way back for the ports */
-	boot(PM_SUSPEND_MAX);
-	sleep_probe(&other, false, false);
-	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	boot();
+	sleep_probe(&other, false);
 	admitted();
 
 	/* No sleep driver */
-	boot(PM_SUSPEND_MAX);
+	boot();
 	pcie_probe();
-	assert(host.t8132_sleep && mem_sleep_current == PM_SUSPEND_TO_IDLE);
-}
-
-static void test_default(void)
-{
-	/* mem_sleep_default=deep keeps its default, but not its sleep. */
-	boot(PM_SUSPEND_MEM);
-	sleep_probe(&t8132, false, false);
-	assert(mem_sleep_current == PM_SUSPEND_MEM && !the_sleep.apcie_default_held);
-	refused();
-	pcie_probe();
-	assert(mem_sleep_current == PM_SUSPEND_MEM);
-	admitted();
-
-	/* mem_sleep_default=s2idle: a host that registers doesn't make deep sleep the default. */
-	boot(PM_SUSPEND_TO_IDLE);
-	sleep_probe(&t8132, false, false);
-	pcie_probe();
-	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
-	admitted();
-
-	/* Nor where the tree leaves out another part a deep sleep needs. */
-	boot(PM_SUSPEND_MAX);
-	sleep_probe(&t8132, false, true);
-	pcie_probe();
-	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
-
-	/* Chosen by hand meanwhile: still deep once the host is there. */
-	boot(PM_SUSPEND_MAX);
-	sleep_probe(&t8132, false, false);
-	mem_sleep_current = PM_SUSPEND_MEM;
-	refused();
-	pcie_probe();
-	assert(mem_sleep_current == PM_SUSPEND_MEM);
-	admitted();
+	assert(host.t8132_sleep);
 }
 
 int main(void)
@@ -455,7 +398,6 @@ int main(void)
 	test_registered();
 	test_unregistered();
 	test_untouched();
-	test_default();
 	puts("T8132 deep-sleep refusal: PASS");
 	return 0;
 }

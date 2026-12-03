@@ -21,7 +21,6 @@ actual = [
     function(sleep, name)
     for name in (
         "sleep_apcie_ports_orphaned",
-        "sleep_apcie_ports_default",
         "apple_sleep_apcie_ports_owned",
         "apple_sleep_begin",
         "apple_sleep_end",
@@ -31,11 +30,8 @@ actual = [
     for name in ("apple_pcie_t8132_disown", "apple_pcie_t8132_sleep_probe")
 ]
 
-# The default is decided after everything else that takes it away.
-probe = function(sleep, "apple_sleep_probe")
-decided = probe.index("sleep_apcie_ports_default(s);")
-assert probe.rindex("mem_sleep_current = PM_SUSPEND_TO_IDLE;") < decided
-assert decided < probe.index("boot object resumes")
+# What the user, or the command line, chose stays chosen.
+assert "mem_sleep" not in function(sleep, "apple_sleep_apcie_ports_owned")
 
 # Only T8132's wake leaves the ports down for a host to find.
 socs = re.findall(r"^static const struct apple_sleep_soc (\w+) = \{(.*?)^\};", sleep, re.M | re.S)
