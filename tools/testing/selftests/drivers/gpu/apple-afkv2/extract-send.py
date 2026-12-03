@@ -115,7 +115,7 @@ struct epic_cmd_info {
  u16 tag; u8 type; size_t reply_length; void *rxbuf,*txbuf;
  dma_addr_t rxbuf_dma,txbuf_dma; size_t rxlen,txlen; u32 retcode;
  size_t reply_len; bool reply_len_valid;
- bool done,free_on_ack; int *completion;
+ bool done,free_on_ack; int *completion; u64 tx_end;
 };
 struct apple_dcp {
  void *dev; int fw_compat;
@@ -134,7 +134,7 @@ struct apple_dcp_afkep {
  struct apple_dcp *dcp;
  bool wire_v2,inline_v2,compact,stopping,tx_paused,rx_paused,rx_failed;
  bool j516s_panel_service;
- int endpoint,lock,tx_lock; unsigned int tx_active; u16 qe_seq; u8 *command_tags;
+ int endpoint,lock,tx_lock; unsigned int tx_active; u16 qe_seq; u64 tx_published; u8 *command_tags;
  struct afk_ringbuffer txbfr,rxbfr; size_t ext26_command_bytes; unsigned int ext26_command_count;
 };
 struct ops { const char *name; };
@@ -480,6 +480,38 @@ int main(void)
   afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&late,sizeof(late));
   assert(!s.cmd_map[0] && !RING(8,8,low) && sends==rung+33);
  }
+ /* Read without an answer, and the unread entry behind it is another's: the next one is sent. */
+#define OTHER() assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)))
+ struct epic_cmd gone={0};u8 note[4]={0};
+ tx_rptr=tx_wptr;
+ assert(SEND(low)==-ETIMEDOUT && RING(8,8,low));
+ u32 behind=tx_wptr;
+ OTHER();
+ unsigned int before=sends;
+ assert(RING(8,8,low) && sends==before+1 && last_doorbell==((RBEP_SEND<<48)|tx_wptr));
+ tx_rptr=behind;
+ assert(tx_rptr!=tx_wptr && !RING(8,8,low) && sends==before+1);
+ /* Nor is the entry that comes to lie where it was, a lap of the ring later. */
+ for(u32 at=tx_wptr,lap=0;lap<sizeof(tx_ring_buf);at=tx_wptr) {
+  tx_rptr=tx_wptr;OTHER();
+  lap+=tx_wptr>at?tx_wptr-at:sizeof(tx_ring_buf)-at+tx_wptr;
+  assert(!RING(8,8,low));
+ }
+ assert(sends>before+1 && s.cmd_map[0]==1);
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&gone,sizeof(gone));
+ assert(!s.cmd_map[0]);
+ /* The same wherever in the ring the entries lie, around its end too. */
+ for(int i=0;i<64;i++) {
+  tx_rptr=tx_wptr;
+  assert(SEND(low)==-ETIMEDOUT);behind=tx_wptr;
+  assert(RING(8,8,low));
+  OTHER();
+  assert(RING(8,8,low));
+  tx_rptr=behind;assert(tx_rptr!=tx_wptr && !RING(8,8,low));
+  tx_rptr=tx_wptr;assert(!RING(8,8,low));
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&gone,sizeof(gone));
+  assert(!s.cmd_map[0]);
+ }
  /* With both levels unread, only the one queued last is the port's: an edge is never swallowed. */
  tx_rptr=tx_wptr;
  assert(SEND(low)==-ETIMEDOUT && RING(8,8,low) && !RING(8,8,high));
@@ -501,6 +533,7 @@ bodies = [function(r"static bool afk_send_may_sleep", "sleepability check"),
           function(r"static int afk_send_raw_locked", "locked doorbell helper"),
           function(r"static int afk_send_ret", "doorbell helper"),
           function(r"static void afk_send", "control doorbell"),
+          function(r"static void afk_tx_published_locked", "TX publish count"),
           function(r"static int afk_send_epic_token", "EPIC ring sender"),
           function(r"static int afk_send_epic_published", "published EPIC sender"),
           function(r"int afk_send_epic", "EPIC sender"),

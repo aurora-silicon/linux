@@ -43,6 +43,9 @@ struct epic_cmd_info {
 	size_t reply_len;
 	bool reply_len_valid;
 
+	/* Where its TX ring entry ends, as tx_published; 0 before it is published. */
+	u64 tx_end;
+
 	u32 retcode;
 	bool done;
 	bool free_on_ack;
@@ -601,6 +604,8 @@ struct apple_dcp_afkep {
 	/* Serializes TX ring writes and mailbox doorbells outside ep->lock. */
 	struct mutex tx_lock;
 	u16 qe_seq;
+	/* lock: bytes the host has advanced the TX write pointer by, ever. */
+	u64 tx_published;
 	bool stopping; /* lock: no new receive work after shutdown. */
 	bool tx_paused; /* lock: no new host commands while stopping/stopped. */
 	bool rx_paused; /* lock: defer incoming RX words while stopping/stopped. */
