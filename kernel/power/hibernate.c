@@ -1866,10 +1866,15 @@ static const char * const comp_alg_enabled[] = {
 static int hibernate_compressor_param_set(const char *compressor,
 		const struct kernel_param *kp)
 {
+	unsigned int sleep_flags;
 	int index, ret;
 
-	if (!mutex_trylock(&system_transition_mutex))
-		return -EBUSY;
+	/*
+	 * Wait for a holder of the transition lock (another sleep transition, or
+	 * a driver loading firmware under lock_system_sleep()) instead of
+	 * failing with -EBUSY, as the other hibernation knobs in sysfs do.
+	 */
+	sleep_flags = lock_system_sleep();
 
 	index = sysfs_match_string(comp_alg_enabled, compressor);
 	if (index >= 0) {
@@ -1880,7 +1885,7 @@ static int hibernate_compressor_param_set(const char *compressor,
 		ret = index;
 	}
 
-	mutex_unlock(&system_transition_mutex);
+	unlock_system_sleep(sleep_flags);
 
 	if (ret)
 		pr_debug("Cannot set specified compressor %s\n",
