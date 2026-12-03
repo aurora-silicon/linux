@@ -21,8 +21,6 @@
 #define GP100_THERM_VID0_PLM		0x020384
 #define GP100_THERM_VID_PLM_W_L0	BIT(4)
 
-/* Conservative absolute ceiling if a VBIOS lacks VFE reliability bounds. */
-#define GP100_VOLT_FALLBACK_MAX_UV	1068750
 #define GP100_VOLT_XTAL4X_HZ		108000000
 
 #define gp100_volt(p) container_of((p), struct gp100_volt, base)
@@ -60,17 +58,60 @@ gp100_volt_get(struct nvkm_volt *base)
 }
 
 static int
+gp100_volt_calc_duty(const struct nvbios_volt_psv *psv, u32 period,
+		     u32 min_uv, u32 max_uv, u32 req_uv, u32 *duty_out)
+{
+	u64 min_duty, max_duty, duty;
+	s64 delta_min, delta_max, delta;
+	u32 scale_uv;
+
+	if (!period || psv->scale_uv <= 0 || !min_uv || !max_uv ||
+	    min_uv > max_uv)
+		return -EINVAL;
+
+	scale_uv = (u32)psv->scale_uv;
+
+	/*
+	 * Bound duty to the exact integer sub-range of [0..period] whose
+	 * encoded voltage base_uv + duty * scale_uv / period stays within
+	 * [min_uv, max_uv]. Refuse the write if no representable duty fits.
+	 */
+	delta_max = (s64)max_uv - psv->base_uv;
+	if (delta_max < 0)
+		return -EINVAL;
+	max_duty = min_t(u64, period,
+			 div_u64((u64)delta_max * period, scale_uv));
+
+	delta_min = (s64)min_uv - psv->base_uv;
+	if (delta_min <= 0)
+		min_duty = 0;
+	else
+		min_duty = DIV_ROUND_UP_ULL((u64)delta_min * period, scale_uv);
+
+	if (min_duty > max_duty)
+		return -EINVAL;
+
+	req_uv = clamp(req_uv, min_uv, max_uv);
+	delta = (s64)req_uv - psv->base_uv;
+	if (delta <= 0)
+		duty = min_duty;
+	else
+		duty = DIV_ROUND_UP_ULL((u64)delta * period, scale_uv);
+
+	*duty_out = (u32)clamp(duty, min_duty, max_duty);
+	return 0;
+}
+
+static int
 gp100_volt_set(struct nvkm_volt *base, u32 uv)
 {
 	struct gp100_volt *volt = gp100_volt(base);
 	struct nvkm_device *device = base->subdev.device;
 	u32 period, duty;
-	s64 delta;
+	int ret;
 
 	if (!volt->writable)
 		return -EACCES;
-
-	uv = clamp(uv, base->min_uv, base->max_uv);
 
 	period = nvkm_rd32(device, GP100_THERM_VID0_PWM_PERIOD) &
 		 GP100_THERM_VID_PWM_MASK;
@@ -79,14 +120,10 @@ gp100_volt_set(struct nvkm_volt *base, u32 uv)
 	if (!period)
 		return -ENODEV;
 
-	delta = (s64)uv - volt->psv.base_uv;
-	if (delta < 0)
-		duty = 0;
-	else
-		duty = DIV_ROUND_UP_ULL((u64)delta * period,
-					(u32)volt->psv.scale_uv);
-
-	duty = min(duty, period);
+	ret = gp100_volt_calc_duty(&volt->psv, period, base->min_uv,
+				   base->max_uv, uv, &duty);
+	if (ret)
+		return ret;
 
 	nvkm_wr32(device, GP100_THERM_VID0_PWM_DUTY,
 		  GP100_THERM_VID_PWM_TRIGGER | duty);
@@ -115,6 +152,43 @@ gp100_volt_func = {
 	.volt_set = gp100_volt_set,
 	.set_id = gp100_volt_set_id,
 };
+
+static bool
+gp100_volt_bounds_init(const struct nvbios_volt_psv *psv, u32 period, u32 plm,
+		       u32 *min_uv_out, u32 *max_uv_out)
+{
+	u32 min_uv, max_uv, duty;
+	bool have_floor, have_ceil;
+
+	min_uv = max(psv->min_uv, psv->vmin_uv);
+	have_floor = min_uv > 0;
+
+	if (psv->max_uv && psv->rel_max_uv) {
+		max_uv = min(psv->max_uv, psv->rel_max_uv);
+		have_ceil = true;
+	} else {
+		max_uv = psv->rel_max_uv ? psv->rel_max_uv : psv->max_uv;
+		have_ceil = false;
+	}
+
+	if (min_uv && max_uv && min_uv > max_uv) {
+		*min_uv_out = 0;
+		*max_uv_out = 0;
+		return false;
+	}
+
+	*min_uv_out = min_uv;
+	*max_uv_out = max_uv;
+
+	if (!(plm & GP100_THERM_VID_PLM_W_L0) || !period)
+		return false;
+
+	if (!have_floor || !have_ceil)
+		return false;
+
+	return !gp100_volt_calc_duty(psv, period, min_uv, max_uv, min_uv,
+				     &duty);
+}
 
 int
 gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type,
@@ -147,17 +221,8 @@ gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type,
 	volt->period = period;
 
 	plm = nvkm_rd32(device, GP100_THERM_VID0_PLM);
-	volt->writable = !!(plm & GP100_THERM_VID_PLM_W_L0);
-
-	min_uv = max(psv.min_uv, psv.vmin_uv);
-	if (min_uv < 600000)
-		min_uv = 600000;
-
-	max_uv = psv.rel_max_uv ? min(psv.max_uv, psv.rel_max_uv)
-				: min_t(u32, psv.max_uv,
-					GP100_VOLT_FALLBACK_MAX_UV);
-	if (max_uv < min_uv)
-		max_uv = min_uv;
+	volt->writable = gp100_volt_bounds_init(&volt->psv, volt->period, plm,
+						&min_uv, &max_uv);
 
 	volt->base.min_uv = min_uv;
 	volt->base.max_uv = max_uv;

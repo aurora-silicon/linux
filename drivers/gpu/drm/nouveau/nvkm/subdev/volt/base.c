@@ -85,11 +85,10 @@ nvkm_volt_set_uv(struct nvkm_volt *volt, u32 uv, int condition)
 
 	if (!volt)
 		return -ENODEV;
+	if (!volt->min_uv || !volt->max_uv || volt->min_uv > volt->max_uv)
+		return -EINVAL;
 
-	if (volt->min_uv && uv < volt->min_uv)
-		uv = volt->min_uv;
-	if (volt->max_uv && uv > volt->max_uv)
-		uv = volt->max_uv;
+	uv = clamp(uv, volt->min_uv, volt->max_uv);
 
 	prev = nvkm_volt_get(volt);
 	if (!condition || prev < 0 ||

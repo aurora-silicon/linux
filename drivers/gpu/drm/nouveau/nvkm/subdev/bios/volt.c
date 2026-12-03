@@ -210,7 +210,12 @@ nvbios_vfe_3x_equ_bounds(struct nvkm_bios *bios, u8 equ_idx,
 	entry = ebase + (u32)equ_idx * esz;
 	*out_min = nvbios_f32_to_u32(nvbios_rd32(bios, entry + 0x03));
 	*out_max = nvbios_f32_to_u32(nvbios_rd32(bios, entry + 0x07));
-	return *out_max > 0;
+	if (!*out_max || (*out_min && *out_min > *out_max)) {
+		*out_min = 0;
+		*out_max = 0;
+		return false;
+	}
+	return true;
 }
 
 int
