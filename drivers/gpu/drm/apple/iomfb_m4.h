@@ -12,6 +12,7 @@ struct device;
 struct dentry;
 struct drm_connector;
 struct drm_edid;
+struct edid;
 struct drm_display_mode;
 struct drm_rect;
 struct iosys_map;
@@ -55,7 +56,7 @@ int iomfb_m4_ext_detect(struct apple_dcp *dcp);
 int iomfb_m4_ext_get_modes(struct apple_dcp *dcp, struct drm_connector *connector);
 const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *dcp);
 /* The EDID its connector now publishes, NULL for none: the gamut of its frames. */
-void iomfb_m4_ext_edid_published(struct apple_dcp *dcp, const struct drm_edid *edid);
+void iomfb_m4_ext_edid_published(struct apple_dcp *dcp, const struct edid *edid);
 /* DRM drives the external output: modeset, copied frames, disable. */
 int iomfb_m4_ext_mode_ids(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 			  struct iomfb_m4_ext_ids *ids);
@@ -125,7 +126,7 @@ static inline const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *dcp)
 }
 
 static inline void iomfb_m4_ext_edid_published(struct apple_dcp *dcp,
-					       const struct drm_edid *edid)
+					       const struct edid *edid)
 {
 }
 

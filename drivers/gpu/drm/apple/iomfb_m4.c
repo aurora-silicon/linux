@@ -3465,11 +3465,10 @@ const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *owner)
  * of the EDID the connector publishes, so a Display P3 one's frames are tagged
  * Display P3, as the panel's are, and any other's stay untagged.
  */
-void iomfb_m4_ext_edid_published(struct apple_dcp *owner, const struct drm_edid *edid)
+void iomfb_m4_ext_edid_published(struct apple_dcp *owner, const struct edid *edid)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
-	bool p3 = edid && dcp_edid_has_color_space(drm_edid_raw(edid),
-						   dcp_color_space_lookup("display-p3"));
+	bool p3 = edid && dcp_edid_has_color_space(edid, dcp_color_space_lookup("display-p3"));
 
 	if (dcp && dcp->external)
 		WRITE_ONCE(dcp->ext_colorspace,

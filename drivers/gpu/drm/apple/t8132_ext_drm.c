@@ -640,6 +640,7 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 {
 	struct t8132_ext_out *out = container_of(connector, struct t8132_ext_out, connector);
 	struct apple_dcp *owner = t8132_ext_owner(out);
+	const struct drm_property_blob *blob;
 	const struct drm_edid *edid;
 	int count;
 
@@ -652,10 +653,10 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 			    connector->base.id, connector->name, edid);
 		edid = NULL;
 	}
-	if (drm_edid_connector_update(connector, edid))
-		iomfb_m4_ext_edid_published(owner, NULL);
-	else
-		iomfb_m4_ext_edid_published(owner, edid);
+	drm_edid_connector_update(connector, edid);
+	/* A failed update may have left the previous EDID published. */
+	blob = connector->edid_blob_ptr;
+	iomfb_m4_ext_edid_published(owner, blob ? blob->data : NULL);
 	drm_edid_free(edid);
 	return count;
 }
