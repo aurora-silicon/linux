@@ -215,6 +215,34 @@ gp100_clk_restore_boot(struct gp100_clk *clk)
 	mutex_unlock(&clk->lock);
 }
 
+static u32
+gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 *ddiv_out)
+{
+	u32 ddiv;
+
+	if (!sppll0_khz)
+		return 0;
+
+	/*
+	 * Pick the smallest half-step divider ddiv in [0..62] such that
+	 * sppll0_khz * 2 / (2 + ddiv) <= target_khz (never rounding up past
+	 * the VFE ceiling).
+	 */
+	for (ddiv = 0; ddiv <= 62; ddiv++) {
+		u32 actual_khz = (sppll0_khz * 2) / (2 + ddiv);
+
+		if (actual_khz <= target_khz) {
+			if (actual_khz < GP100_GPC2CLK_MIN_KHZ)
+				return 0;
+			if (ddiv_out)
+				*ddiv_out = ddiv;
+			return actual_khz;
+		}
+	}
+
+	return 0;
+}
+
 static void
 gp100_clk_update_pstates(struct gp100_clk *clk)
 {
@@ -301,12 +329,24 @@ gp100_clk_init(struct nvkm_clk *base)
 
 	if (bios && uv > 0 &&
 	    !nvbios_vfe_gpc_max_khz(bios, uv, temp, &clk->vfe_max_khz)) {
-		if (clk->gpc_writable && clk->sppll0_khz &&
-		    clk->vfe_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
-			clk->hw_max_khz = min(clk->sppll0_khz, clk->vfe_max_khz);
+		clk->hw_max_khz = 0;
+		if (clk->gpc_writable && clk->sppll0_khz) {
+			u32 ceiling_khz = min(clk->sppll0_khz, clk->vfe_max_khz);
+			u32 sppll_max = gp100_clk_select_sppll0_khz(clk->sppll0_khz,
+								    ceiling_khz,
+								    NULL);
+			u32 boot_max = (clk->boot_gpc_khz >= GP100_GPC2CLK_MIN_KHZ &&
+					clk->boot_gpc_khz <= ceiling_khz)
+				       ? clk->boot_gpc_khz : 0;
+
+			clk->hw_max_khz = max(sppll_max, boot_max);
+		}
+
+		if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
 			gp100_clk_update_pstates(clk);
 		} else {
+			clk->hw_max_khz = 0;
 			base->allow_reclock = false;
 		}
 
@@ -368,32 +408,20 @@ gp100_clk_calc_gpc(struct gp100_clk *clk, u32 req_khz)
 	target_khz = min(req_khz, ceiling_khz);
 
 	/*
-	 * Stay on boot NAFLL whenever the requested target matches boot clock
-	 * within 25 MHz (e.g. P8 = 1215 MHz gpc2clk / 607.5 MHz core).
+	 * Stay on boot NAFLL whenever boot itself fits within the live
+	 * ceiling and the requested target matches boot clock within 25 MHz
+	 * (e.g. P8 = 1215 MHz gpc2clk / 607.5 MHz core).
 	 */
-	if (clk->boot_gpc_khz &&
+	if (clk->boot_gpc_khz && clk->boot_gpc_khz <= ceiling_khz &&
 	    abs((int)target_khz - (int)clk->boot_gpc_khz) <= 25000) {
 		clk->next_use_nafll = true;
 		clk->next_khz = clk->boot_gpc_khz;
 		return 0;
 	}
 
-	/*
-	 * Pick the smallest half-step divider ddiv in [0..62] such that
-	 * sppll0_khz * 2 / (2 + ddiv) <= target_khz (never rounding up past
-	 * the VFE ceiling).
-	 */
-	for (ddiv = 0; ddiv <= 62; ddiv++) {
-		actual_khz = (clk->sppll0_khz * 2) / (2 + ddiv);
-		if (actual_khz <= target_khz)
-			break;
-	}
-
-	if (ddiv > 62)
-		return -EINVAL;
-
-	actual_khz = (clk->sppll0_khz * 2) / (2 + ddiv);
-	if (actual_khz < GP100_GPC2CLK_MIN_KHZ)
+	actual_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz, target_khz,
+						 &ddiv);
+	if (!actual_khz)
 		return -EINVAL;
 
 	clk->next_use_nafll = false;
