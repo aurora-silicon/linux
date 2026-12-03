@@ -416,9 +416,6 @@ struct tps6598x {
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
-	/* The unlock key of a replug queued for a kept attach (cd321x_replug_kept_attach()). */
-	u8 kept_attach_key[4];
-	bool kept_attach_replug;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
@@ -657,6 +654,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
 		       u32 *data_status);
 void cd321x_revalidate(struct tps6598x *tps);
+int cd321x_cold_reset(struct tps6598x *tps);
 void tipd_usb_wake(struct tps6598x *tps, bool asleep);
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
 			  size_t in_len, const u8 *in_data,
@@ -686,6 +684,7 @@ static inline void tipd_debugfs_exit(void) { }
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct device_node;
+int tipd_board_lock_key(const char *compatible, u8 key[4]);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

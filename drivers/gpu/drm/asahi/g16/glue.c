@@ -417,8 +417,9 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
  * genpd never turned the GFX domain's TVM gate off, so a sleep that lost it goes
  * unnoticed: the domain then doesn't come on. Enabled here if it's found clear.
  *
- * Only a GFX domain whose parent is such a gate has one. T6030's GFX hangs off two
- * PMGR words instead (GPX and AFR), which the sleep controller lowers and raises.
+ * Only a GFX domain whose parent is such a gate has one. T8122's GFX has no
+ * parent domain, and T6030's hangs off two PMGR words instead (GPX and AFR),
+ * which the sleep controller lowers and raises.
  */
 int asahi_g16_tvm_enable(struct device *dev);
 int asahi_g16_tvm_enable(struct device *dev)
@@ -434,7 +435,7 @@ int asahi_g16_tvm_enable(struct device *dev)
 	tvm = of_parse_phandle(gfx, "power-domains", 0);
 	of_node_put(gfx);
 	if (!tvm)
-		return -EINVAL;
+		return 0;
 	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;

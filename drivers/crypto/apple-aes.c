@@ -704,6 +704,7 @@ static const struct apple_sio_aes_data apple_sio_aes_v5 = {
 static const struct of_device_id apple_sio_aes_of_match[] = {
 	{ .compatible = "apple,t6000-aes", .data = &apple_sio_aes_v3 },
 	{ .compatible = "apple,t8112-aes", .data = &apple_sio_aes_v3 },
+	{ .compatible = "apple,t8122-aes", .data = &apple_sio_aes_v5 },
 	{ .compatible = "apple,t6041-aes", .data = &apple_sio_aes_v5 },
 	{ .compatible = "apple,t8140-aes", .data = &apple_sio_aes_v5 },
 	{ .compatible = "apple,t8142-aes", .data = &apple_sio_aes_v5 },
