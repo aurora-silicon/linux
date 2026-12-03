@@ -48,6 +48,7 @@ extern "C" {
     fn sep_diag_set_sensor_result(bind: c_uint, online: bool);
     fn sep_diag_set_bio_published();
     fn sep_diag_set_touchid(started: bool);
+    fn sep_diag_set_touchid_absent();
     fn sep_diag_set_sensor_attach(state: c_int);
     fn sep_diag_set_restore(state: c_int);
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
@@ -73,6 +74,8 @@ extern "C" {
     fn sep_diag_sse_event() -> c_uint;
     fn sep_diag_xarm_failed() -> c_uint;
     fn sep_diag_unhandled() -> c_uint;
+    fn sep_diag_sensor_bringup_failed() -> c_uint;
+    fn sep_diag_capture_frame_error() -> c_uint;
     fn sep_diag_log_summary(dev: *mut c_void);
 }
 
@@ -255,6 +258,12 @@ pub(crate) fn bio_published() {
 pub(crate) fn touchid(started: bool) {
     // SAFETY: no preconditions; stores one word.
     unsafe { sep_diag_set_touchid(started) };
+}
+
+/// The machine has no fingerprint sensor: `/dev/sep-bio` is not published.
+pub(crate) fn touchid_absent() {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_touchid_absent() };
 }
 
 /// How far the attach of the sensor got, `SEP_DIAG_SENSOR_ATTACH_*`.
@@ -501,6 +510,21 @@ pub(crate) fn xarm_failed() -> u32 {
 pub(crate) fn unhandled() -> u32 {
     // SAFETY: no preconditions; updates one word.
     unsafe { sep_diag_unhandled() }
+}
+
+/// One sensor bring-up attempt failed, whether or not another follows.
+/// Returns how many have since probe, this one included.
+pub(crate) fn sensor_bringup_failed() -> u32 {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_sensor_bringup_failed() }
+}
+
+/// A capture's frame was refused for a bad checksum or an unusable length,
+/// and the user was asked to touch again. Returns how many have since
+/// probe, this one included.
+pub(crate) fn capture_frame_error() -> u32 {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_capture_frame_error() }
 }
 
 /// Logs the one-line summary of the boot-time bring-up. Call it after

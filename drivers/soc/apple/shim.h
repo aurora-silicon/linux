@@ -250,6 +250,7 @@ unsigned int sep_diag_sensor_bind(void);
 void sep_diag_set_sensor_result(unsigned int bind, bool online);
 void sep_diag_set_bio_published(void);
 void sep_diag_set_touchid(bool started);
+void sep_diag_set_touchid_absent(void);
 void sep_diag_set_sensor_attach(int state);
 void sep_diag_set_restore(int state);
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
@@ -270,6 +271,8 @@ void sep_diag_set_offer(u8 endpoint, int state);
 unsigned int sep_diag_sse_event(void);
 unsigned int sep_diag_xarm_failed(void);
 unsigned int sep_diag_unhandled(void);
+unsigned int sep_diag_sensor_bringup_failed(void);
+unsigned int sep_diag_capture_frame_error(void);
 void sep_diag_sleep(bool entering);
 void sep_diag_log_summary(struct device *dev);
 

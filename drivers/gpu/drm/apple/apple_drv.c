@@ -56,6 +56,7 @@
 #include "apple_resume.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp.h"
+#include "dcp-ddc.h"
 #include "plane.h"
 #include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
@@ -685,7 +686,8 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 		apple_crtc->fabric_held = true;
 	}
 	if (crtc_state->active &&
-	    (crtc_state->active_changed || dcp_crtc_needs_route_start(dcp))) {
+	    (crtc_state->active_changed || dcp_crtc_needs_route_start(dcp) ||
+	     dcp_external_pipe_off(apple_crtc->dcp))) {
 		/* The HPD of the link dcp_poweron() reconnects precedes our mode set. */
 		WRITE_ONCE(dcp->typec_enable_pending, true);
 		dcp_poweron(apple_crtc->dcp);
@@ -1140,13 +1142,40 @@ static int apple_atomic_check(struct drm_device *dev,
 	return 0;
 }
 
+/*
+ * A firmware interface that caches scanout (dcp_caches_scanout(): the M4 idle
+ * cache) keeps presenting a copy of a frame that has stopped flipping, so a
+ * client that draws into the scanout buffer without a flip (fbcon, a DIRTYFB
+ * caller) is not seen. Give such devices framebuffers with the dirty hook:
+ * the damage becomes a commit, and the fbdev emulation takes its shadowed,
+ * deferred-I/O path. Interfaces that scan the buffer out already show that
+ * drawing; they keep the plain framebuffers, with no shadow copy and no
+ * commit per console update.
+ */
+static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
+					       struct drm_file *file,
+					       const struct drm_format_info *info,
+					       const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, dev) {
+		/* The T8132 external CRTCs are not apple_crtcs. */
+		if (!t8132_ext_crtc(crtc) &&
+		    dcp_caches_scanout(to_apple_crtc(crtc)->dcp))
+			return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
+	}
+
+	return drm_gem_fb_create(dev, file, info, mode_cmd);
+}
+
 static const struct drm_mode_config_funcs apple_mode_config_funcs = {
 	.atomic_state_alloc	= apple_atomic_state_alloc,
 	.atomic_state_clear	= apple_atomic_state_clear,
 	.atomic_state_free	= apple_atomic_state_free,
 	.atomic_check		= apple_atomic_check,
 	.atomic_commit		= apple_atomic_commit,
-	.fb_create		= drm_gem_fb_create,
+	.fb_create		= apple_fb_create,
 };
 
 /*
@@ -1227,6 +1256,7 @@ static void appledrm_connector_cleanup(struct drm_connector *connector)
 	cancel_work_sync(&apple_connector->bl_commit_wq);
 	mutex_destroy(&apple_connector->bl_lock);
 	drm_connector_cleanup(connector);
+	apple_ddc_destroy(apple_connector->ddc);
 	kvfree(apple_connector->color_elements.data);
 	kvfree(apple_connector->timing_elements.data);
 	kvfree(apple_connector->display_attributes.data);
@@ -1742,8 +1772,17 @@ static int apple_connector_create(struct drm_device *drm,
 	if (attach_fwnode)
 		connector->base.fwnode = fwnode_handle_get(dcp->dev.fwnode);
 
-	ret = drm_connector_init(drm, &connector->base, &apple_connector_funcs,
-				 connector_type);
+	if (connector_type == DRM_MODE_CONNECTOR_DisplayPort ||
+	    connector_type == DRM_MODE_CONNECTOR_HDMIA) {
+		connector->ddc = apple_ddc_create(drm, connector, dev_name(&dcp->dev));
+		if (IS_ERR(connector->ddc)) {
+			ret = PTR_ERR(connector->ddc);
+			connector->ddc = NULL;
+			goto err_free;
+		}
+	}
+	ret = drm_connector_init_with_ddc(drm, &connector->base, &apple_connector_funcs,
+					  connector_type, connector->ddc);
 	if (ret)
 		goto err_free;
 	ret = drm_connector_attach_vrr_capable_property(&connector->base);
@@ -1770,10 +1809,12 @@ static int apple_connector_create(struct drm_device *drm,
 
 err_cleanup:
 	drm_connector_cleanup(&connector->base);
+	apple_ddc_destroy(connector->ddc);
 	kfree(connector);
 	return ret;
 err_free:
 	fwnode_handle_put(connector->base.fwnode);
+	apple_ddc_destroy(connector->ddc);
 	kfree(connector);
 	return ret;
 }
@@ -1816,7 +1857,8 @@ static int apple_probe_per_dcp(struct device *dev,
 
 	if (dcp_fw_compat_is_14_7(dcp)) {
 		planes[0] = apple_plane_init_v14_7(drm, 1U << num, 0,
-						    DRM_PLANE_TYPE_PRIMARY);
+						    DRM_PLANE_TYPE_PRIMARY,
+						    dcp_v14_7_is_internal(dcp));
 		if (IS_ERR(planes[0]))
 			return PTR_ERR(planes[0]);
 		ret = drm_plane_create_zpos_immutable_property(planes[0], 0);
@@ -2038,6 +2080,7 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		struct platform_device *pipeline = fixed ? dcp[idx / nr_ports] : NULL;
 		unsigned int port_idx = idx % nr_ports;
 		bool secondary = idx >= nr_ports;
+		char port[16];
 		u32 mask = 0;
 
 		/* Only a failed T8122 dcpext could drive it: no connector. */
@@ -2087,10 +2130,20 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		drm_connector_helper_add(&connector->base,
 					 &apple_connector_helper_funcs);
 
-		ret = drm_connector_init(drm, &connector->base,
-					 &apple_connector_funcs,
-					 DRM_MODE_CONNECTOR_DisplayPort);
+		snprintf(port, sizeof(port), "typec%u%s", port_idx,
+			 secondary ? "b" : "");
+		connector->ddc = apple_ddc_create(drm, connector, port);
+		if (IS_ERR(connector->ddc)) {
+			ret = PTR_ERR(connector->ddc);
+			kfree(connector);
+			return ret;
+		}
+		ret = drm_connector_init_with_ddc(drm, &connector->base,
+						  &apple_connector_funcs,
+						  DRM_MODE_CONNECTOR_DisplayPort,
+						  connector->ddc);
 		if (ret) {
+			apple_ddc_destroy(connector->ddc);
 			kfree(connector);
 			return ret;
 		}
@@ -2333,48 +2386,61 @@ static int apple_drm_init_dcp(struct device *dev)
 	struct device_node *np;
 	u64 timeout;
 	int i, ret, num_dcp = 0;
+	int pass;
 
-	for_each_matching_node(np, apple_dcp_id_tbl) {
-		bool dcp_ext;
-		if (!apple_dcp_usable(np))
-			continue;
-		dcp_ext = of_device_is_compatible(np, "apple,dcpext") ||
-		          of_device_is_compatible(np, "apple,t8140-dcpext") ||
-		          of_property_present(np, "phys");
+	/*
+	 * The pipeline with a fixed HDMI output gets its CRTC last. A Type-C
+	 * display cannot move onto that pipeline while an HDMI display is
+	 * connected, also when that display is off and its CRTC is free. A
+	 * compositor that gives an arriving display the first free CRTC of
+	 * its connector then lands on one the display can use.
+	 */
+	for (pass = 0; pass < 2; pass++) {
+		for_each_matching_node(np, apple_dcp_id_tbl) {
+			bool dcp_ext;
 
-		/* component_bind_all() established the matched provider lifetime. */
-		if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
-		    !dcp_h17p_external_ready(np)) {
-			of_node_put(np);
-			return -ENODEV;
-		}
+			if (!apple_dcp_usable(np))
+				continue;
+			if (of_property_present(np, "hdmi-hpd-gpios") != !!pass)
+				continue;
+			dcp_ext = of_device_is_compatible(np, "apple,dcpext") ||
+				  of_device_is_compatible(np, "apple,t8140-dcpext") ||
+				  of_property_present(np, "phys");
 
-		dcp[num_dcp] = of_find_device_by_node(np);
-		if (!dcp[num_dcp])
-			continue;
-		/* A failed T8122 dcpext: bound, but no pipeline. */
-		if (dcp_ext_unusable(dcp[num_dcp])) {
-			dev_warn(dev, "%s: external display processor unusable, skipped\n",
-				 dev_name(&dcp[num_dcp]->dev));
-			put_device(&dcp[num_dcp]->dev);
-			continue;
-		}
-
-		device_link_add(dev, &dcp[num_dcp]->dev, DL_FLAG_AUTOREMOVE_SUPPLIER);
-
-		ret = apple_probe_per_dcp(dev, &apple->drm, dcp[num_dcp],
-					  num_dcp, dcp_ext, &encoder[num_dcp],
-					  &crtc_mask[num_dcp]);
-		if (ret) {
-			if (of_device_is_compatible(np, "apple,t8140-dcpext")) {
-				put_device(&dcp[num_dcp]->dev);
+			/* component_bind_all() established the matched provider lifetime. */
+			if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
+			    !dcp_h17p_external_ready(np)) {
 				of_node_put(np);
-				return ret;
+				return -ENODEV;
 			}
-			continue;
-		}
 
-		num_dcp++;
+			dcp[num_dcp] = of_find_device_by_node(np);
+			if (!dcp[num_dcp])
+				continue;
+			/* A failed T8122 dcpext: bound, but no pipeline. */
+			if (dcp_ext_unusable(dcp[num_dcp])) {
+				dev_warn(dev, "%s: external display processor unusable, skipped\n",
+					 dev_name(&dcp[num_dcp]->dev));
+				put_device(&dcp[num_dcp]->dev);
+				continue;
+			}
+
+			device_link_add(dev, &dcp[num_dcp]->dev, DL_FLAG_AUTOREMOVE_SUPPLIER);
+
+			ret = apple_probe_per_dcp(dev, &apple->drm, dcp[num_dcp],
+						  num_dcp, dcp_ext, &encoder[num_dcp],
+						  &crtc_mask[num_dcp]);
+			if (ret) {
+				if (of_device_is_compatible(np, "apple,t8140-dcpext")) {
+					put_device(&dcp[num_dcp]->dev);
+					of_node_put(np);
+					return ret;
+				}
+				continue;
+			}
+
+			num_dcp++;
+		}
 	}
 
 	if (num_dcp < 1)
@@ -2825,13 +2891,18 @@ static bool apple_drm_firmware_stopped(struct apple_drm_private *apple)
 	return stopped;
 }
 
+static void apple_drm_resume_outputs(struct apple_drm_private *apple);
+
 static int apple_platform_suspend(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	/* Still suspended from before a dark wake. */
-	if (apple && apple->dark_held)
+	if (apple && apple->dark_held) {
+		if (pm_suspend_via_firmware())
+			return dcp_t6041_s2r_all(false);
 		return 0;
+	}
 
 	if (pm_suspend_via_firmware()) {
 		int ret = dcp_t6041_s2r_all(false);
@@ -2849,6 +2920,16 @@ static int apple_platform_suspend(struct device *dev)
 				dcp_t6041_s2r_all(true);
 				return ret;
 			}
+		}
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		int ret = dcp_t6041_s2idle(false);
+
+		if (ret) {
+			if (apple && !apple->aborted && !apple->s2r_skipped)
+				apple_drm_resume_outputs(apple);
+			return ret;
 		}
 	}
 
@@ -2877,6 +2958,9 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	struct drm_crtc *crtc;
 	u32 dropped = 0;
 
+	if (dcp_t6041_s2idle(true))
+		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
+
 	apple->dark_held = false;
 	if (apple->drm.mode_config.suspend_state)
 		dropped = apple_drm_drop_stale_crtcs(apple->drm.mode_config.suspend_state);
@@ -2901,8 +2985,11 @@ static int apple_platform_resume(struct device *dev)
 	if (dcp_t6041_s2r_all(true))
 		dev_err(dev, "T6041 S2R display resume failed\n");
 
-	if (!apple || apple->aborted || apple->s2r_skipped)
+	if (!apple || apple->aborted || apple->s2r_skipped) {
+		if (dcp_t6041_s2idle(true))
+			dev_err(dev, "T6041 s2idle display resume failed\n");
 		return 0;
+	}
 
 	/* A dark wake goes back to sleep with user space frozen: nothing is lit for it. */
 	if (pm_dark_wake()) {

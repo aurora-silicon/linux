@@ -16,7 +16,7 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	struct {
-		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy;
+		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt;
 	} regs;
 	struct reset_controller_dev rcdev;
 	void *dev;
@@ -27,8 +27,8 @@ struct apple_atcphy {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
-	bool fixed_usb2, fixed_usb3, cio_only, host_active, mode_dirty, ss_tunables, dp_tunables,
-		aux_power_requested;
+	bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, mode_dirty, ss_tunables,
+		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
 	unsigned int dp_usb_context_valid, dp_usb_context_dirty;
 	u32 dp_usb_context[2][27];
@@ -92,8 +92,17 @@ struct dwc3 {
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
+
+/* What the match data sets apart; not a T8132 controller, so none of it is set. */
+struct dwc3_apple_hw {
+	bool host_first, usb2_host_latch;
+};
+
+static const struct dwc3_apple_hw dwc3_apple_fixture_hw;
+
 struct dwc3_apple {
 	struct dwc3 dwc;
+	const struct dwc3_apple_hw *hw;
 	enum dwc3_apple_state state;
 	struct reset_controller_dev *reset;
 	int lock;
@@ -273,6 +282,10 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
 { (void)p; assert(false); }
 
 
+static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p)
+{
+	(void)p;
+}
 /* Model the USB2 power-on boundary's running state. */
 static unsigned int usb2_starts;
 static void atcphy_usb2_power_on(struct apple_atcphy *p)
