@@ -219,7 +219,10 @@ ASAHI_TESTS = {
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board'), out(), PASS),
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+                                   'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
+                                   'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
+                                   'unlocked-recovery-reset'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
@@ -405,6 +408,9 @@ ASAHI_TESTS = {
                                    'count-owed-twice', 'forfeit-spared', 'forfeit-unclassified'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
+    'g17-render-template-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip_ta_vdm_patch',
+                                   'skip_frag_eot_patch', 'skip_key_width_check'), []),
     'g17-compute-retired-tests.py': [([], PASS)]
         + mutations('--mutation', ('queue-under-lock', 'binding-under-lock', 'drain-under-lock',
                                    'drain-local-on-eagain', 'finish-stops-at-error',

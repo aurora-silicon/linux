@@ -1942,6 +1942,73 @@ static void cft_test_park_restore_qos(struct kunit *test)
 	freq_qos_remove_request(&req);
 }
 
+/*
+ * A minimum frequency floor above the park state unparks an idle cluster
+ * immediately, prevents parking while held, and lets an already-idle cluster
+ * re-park once the floor drops back to the park state.
+ */
+static void cft_test_park_min_floor(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_park_setup(test);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned long flags;
+	unsigned int requested;
+	int moved;
+
+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
+
+	/* Raising policy_min_freq above park_pstate unparks immediately. */
+	local_irq_save(flags);
+	priv->policy_min_freq = 1800000;
+	priv->policy_max_freq = 2400000;
+	priv->policy_bounds_valid = true;
+	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
+						priv->expected_pstate;
+	moved = apple_soc_cpufreq_lazy_reconcile(priv, requested);
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_EQ(test, moved, 10);
+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 10);
+	KUNIT_EXPECT_EQ(test, priv->restores, 1);
+
+	/* While verify completes with the floor still held, the cluster stays unparked. */
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
+
+	/* A fresh idle entry also refuses to park while the floor is held. */
+	cft_park_wake(ctx);
+	cft_park_enter(ctx, 1, KTIME_MAX, S64_MAX);
+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
+
+	/* Lowering the floor back while all CPUs remain idle re-parks at once. */
+	local_irq_save(flags);
+	priv->policy_min_freq = 600000;
+	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
+						priv->expected_pstate;
+	moved = apple_soc_cpufreq_lazy_reconcile(priv, requested);
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_EQ(test, moved, -1);
+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
+	KUNIT_EXPECT_EQ(test, priv->parks, 2);
+
+	/* Re-raise, drop before verify completes, and confirm verify() re-parks. */
+	local_irq_save(flags);
+	priv->policy_min_freq = 1800000;
+	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
+						priv->expected_pstate;
+	apple_soc_cpufreq_lazy_reconcile(priv, requested);
+	priv->policy_min_freq = 600000;
+	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
+	KUNIT_EXPECT_EQ(test, priv->parks, 3);
+}
+
 /* A refused park stops parking; the request is written once all the same. */
 static void cft_test_park_refused(struct kunit *test)
 {
@@ -2311,6 +2378,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_park_drain_unlocked),
 	KUNIT_CASE(cft_test_park_limit),
 	KUNIT_CASE(cft_test_park_restore_qos),
+	KUNIT_CASE(cft_test_park_min_floor),
 	KUNIT_CASE(cft_test_park_refused),
 	KUNIT_CASE(cft_test_park_busy),
 	KUNIT_CASE(cft_test_park_timeout),

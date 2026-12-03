@@ -107,7 +107,8 @@ pub(crate) fn build(
     objects: &mut Objects,
 ) -> Result<(InitData, Channels, u32)> {
     let abi = adt.layout.abi;
-    let layout = adt.layout.initdata;
+    // Admission refused a layout without one.
+    let layout = adt.layout.initdata.ok_or(ENOTSUPP)?;
     let performance = board::qualify(dev, adt)?;
     // The top row of the qualified table, excluding the off state.
     let ceiling = performance.count as u32 - 1;

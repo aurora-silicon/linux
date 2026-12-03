@@ -362,6 +362,7 @@ const struct ane_fw_platform ane_h17_platform = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\

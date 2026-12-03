@@ -247,6 +247,7 @@ static void ane_t6050_builds_test(struct kunit *test)
 		const struct ane_fw_platform *b = builds[i];
 
 		KUNIT_EXPECT_EQ(test, b->soc, 0x6050U);
+		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
 		KUNIT_EXPECT_NOT_NULL(test, b->text_code_pin);
 		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
 		KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,

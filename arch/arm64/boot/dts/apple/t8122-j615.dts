@@ -240,3 +240,7 @@
 	};
 };
 
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
+};

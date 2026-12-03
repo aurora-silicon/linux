@@ -469,7 +469,6 @@ impl Rtkit {
 
 /// The result of admission: everything probe-time checks established, nothing written.
 pub(crate) struct Admitted {
-    pub(super) allow_idle: bool,
     pub(crate) regs: regs::Regs,
     pub(crate) adt: KBox<GpuAdt>,
 }
@@ -537,6 +536,14 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
+    /// own while idle. False while the firmware holds the GPU powered, so it cannot cycle power
+    /// between commands. A retained genpd vote keeps the target active; automatic mode, where
+    /// PMGR has it enabled, lets the firmware change the actual state behind that vote.
+    pub(crate) fn idle_power_off(&self) -> bool {
+        self.adt.layout.powered.is_some()
+    }
+
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
     pub(crate) fn engine_state(&self) -> Result<Option<regs::EngineState>> {
         self.while_powered(regs::Regs::engine_state)
@@ -554,7 +561,12 @@ impl Session {
     pub(crate) fn set_generation(&self, value: u32) -> Result {
         // On G15S this word belongs to submit channel 0. The device-control
         // producer is supplied by its separate InitData pointer.
-        if self.adt.layout.initdata.tx == super::fw::initdata::TxLayout::RingHeader {
+        if self
+            .adt
+            .layout
+            .initdata
+            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
+        {
             return Ok(());
         }
         if !self.booted {
@@ -645,15 +657,14 @@ pub(crate) fn admit(
             dev_err!(dev, "native display not admitted: {:?}\n", e);
         }
     })?;
-    let adt = adt::read(dev, cfg)
+    let regions = adt::regions(dev, cfg)
         .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
-    crate::fwid::identify(
-        dev,
-        adt.text.clone(),
-        adt.data.end - adt.data.start,
-        cfg.firmware,
-    )
-    .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    // Name the loaded image before the tree's performance data can be refused.
+    let (text, data_size) = regions.image();
+    crate::fwid::identify(dev, text, data_size, cfg.firmware)
+        .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    let adt = adt::read(dev, cfg, regions)
+        .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
     dev_info!(
         dev,
         "M4: firmware identity accepted ({} layout)\n",
@@ -701,10 +712,7 @@ pub(crate) fn admit(
         cfg.chip_id,
         regs.asc_control()?
     );
-    // A retained genpd vote keeps the target active. Automatic mode, where PMGR has it
-    // enabled, lets the firmware change the actual state behind that vote.
-    let allow_idle = adt.layout.powered.is_some();
-    Ok(KBox::init(init!(Admitted { regs, adt, allow_idle }), GFP_KERNEL)?)
+    Ok(KBox::init(init!(Admitted { regs, adt }), GFP_KERNEL)?)
 }
 
 /// Wait for one boot control to retire, requiring stable consumer+completion indices.
@@ -781,7 +789,6 @@ fn run(
     built: &mut (InitData, Channels, u32),
     cfg: &Config,
     log_buffer: Option<(u64, usize)>,
-    allow_idle: bool,
 ) -> Result {
     let dev = session.dev.clone();
     let (init, channels, _) = built;
@@ -907,6 +914,8 @@ fn run(
     // Bootstrap needs the GPU awake while the host publishes its channel indices.
     // Release that hold only where the runtime guards powered-register accesses.
     // Keep the backing policy in sync so a firmware re-import preserves idle gating.
+    // Held compute UMA managers follow the same policy (`Firmware::note_gpu_idle_if_any`).
+    let allow_idle = session.idle_power_off();
     init.globals.as_ref().ok_or(ENODEV)?.w32(
         super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
         u32::from(allow_idle),
@@ -999,7 +1008,7 @@ pub(crate) fn start(
     cfg: &'static Config,
     shared: &Arc<Shared>,
 ) -> Result<KBox<Booted>> {
-    let Admitted { regs, adt, allow_idle } = KBox::into_inner(admitted);
+    let Admitted { regs, adt } = KBox::into_inner(admitted);
     let d: ARef<device::Device> = shared.dev.clone();
     // Cold ownership must hold before the PMP vote as well as immediately before RUN.
     if regs.asc_control()? & regs::ASC_RUN != 0 {
@@ -1019,7 +1028,7 @@ pub(crate) fn start(
             return Err(Error::from_errno(ret));
         }
     }
-    let id = regs.identity()?;
+    let id = regs.identity(cfg)?;
     dev_info!(
         d,
         "T{:x}: power acknowledged, version={:#x} counts={:#x} core-mask={:#x}\n",
@@ -1122,7 +1131,7 @@ pub(crate) fn start(
             cfg,
             &session.regs,
             id.cores.count_ones(),
-            allow_idle,
+            session.idle_power_off(),
             &mut objects,
         )?);
         if let Some((init, _, _)) = built.as_ref() {
@@ -1165,7 +1174,6 @@ pub(crate) fn start(
             built.as_mut().ok_or(EINVAL)?,
             cfg,
             log_buffer,
-            allow_idle,
         )?;
         session.booted = true;
         Ok(())
