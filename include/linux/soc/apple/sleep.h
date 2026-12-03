@@ -70,6 +70,10 @@ const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void);
 bool apple_sleep_smc_defer_notice(void);
 /* Gen 1 (T8103): the SMC gets WKTP between slpw and slpa */
 bool apple_sleep_smc_gen1_keys(void);
+/* How long the SMC works on slpa after its answer, or 0 for the driver's own wait */
+unsigned int apple_sleep_smc_settle_ms(void);
+/* The enclave's power word sets DEV_DISABLE once it is down, and only that counts */
+bool apple_sleep_sep_dev_disable(void);
 int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data);
 void apple_sleep_smc_unregister(struct device *dev);
@@ -338,6 +342,8 @@ bool apple_sleep_wdt_active(struct device *dev);
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
 static inline bool apple_sleep_smc_gen1_keys(void) { return false; }
+static inline unsigned int apple_sleep_smc_settle_ms(void) { return 0; }
+static inline bool apple_sleep_sep_dev_disable(void) { return false; }
 static inline int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data) { return -EOPNOTSUPP; }
 static inline void apple_sleep_smc_unregister(struct device *dev) {}

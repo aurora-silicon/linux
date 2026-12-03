@@ -1167,6 +1167,10 @@ static const struct apple_sleep_soc t6020_sleep_soc = {
 	.no_pmu_notes = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	/* What the sequence that woke J414s waits after slpa, as the entry in Aura does */
+	.smc_settle_ms = 500,
+	/* Under AUTO_ENABLE the actual state may read 0 before the enclave is down */
+	.sep_dev_disable = true,
 	.boot_mpidr = 0x0,
 	.cpu_count = T6020_CLUSTERS * T6020_CORES,
 	.cpu_cluster_affinity = 1,

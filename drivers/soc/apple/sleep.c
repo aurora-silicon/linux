@@ -855,6 +855,10 @@ struct apple_sleep_soc {
 	bool wdt_wd1;
 	/* The SMC gets pmVC and WKTP before slpa (gen 1, as t6000 has them) */
 	bool smc_gen1_keys;
+	/* The wait after the SMC's answer to slpa, if not the driver's */
+	unsigned int smc_settle_ms;
+	/* SEP's word: DEV_DISABLE, and not an actual state of 0, says that it is down */
+	bool sep_dev_disable;
 	/* Live coprocessors with DRAM buffers require WAKE_SLP_DDR across sleep. */
 	bool coproc_slp_ddr;
 	/*
@@ -2125,6 +2129,18 @@ bool apple_sleep_smc_gen1_keys(void)
 	return apple_sleep && apple_sleep->soc->smc_gen1_keys && pm_suspend_via_firmware();
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_gen1_keys);
+
+unsigned int apple_sleep_smc_settle_ms(void)
+{
+	return apple_sleep && pm_suspend_via_firmware() ? apple_sleep->soc->smc_settle_ms : 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_smc_settle_ms);
+
+bool apple_sleep_sep_dev_disable(void)
+{
+	return apple_sleep && apple_sleep->soc->sep_dev_disable;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_sep_dev_disable);
 
 int apple_sleep_smc_register_saved(struct device *dev,
 		const struct apple_sleep_smc_saved_ops *ops, void *data)
