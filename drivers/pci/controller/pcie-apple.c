@@ -7126,6 +7126,30 @@ static int apple_pcie_tunnel_other_driver(struct pci_dev *pdev, void *data)
 	return 1;
 }
 
+/*
+ * Why the hierarchy can't be removed in order now, under pci_lock_rescan_remove(): -EOPNOTSUPP
+ * for a function driven by *@other, -EBUSY while a disk below it is open and @in_use_too is
+ * false. A probe by udev right after the disk appeared closes again within moments.
+ */
+static int apple_pcie_tunnel_kept(struct pci_host_bridge *bridge, bool in_use_too,
+				  struct apple_pcie_tunnel_use *use, const char **other)
+{
+	unsigned int tries;
+
+	pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, other);
+	if (*other)
+		return -EOPNOTSUPP;
+	for (tries = 0; tries < 10; tries++) {
+		use->disks = 0;
+		use->open = 0;
+		pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, use);
+		if (!use->open || in_use_too)
+			return 0;
+		msleep(50);
+	}
+	return -EBUSY;
+}
+
 /**
  * apple_pcie_tunnel_remove_orderly - remove a tunnelled hierarchy that is still reachable
  * @dev: the tunnelled host
@@ -7150,7 +7174,7 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	struct pci_dev *pdev, *tmp;
 	struct apple_pcie *pcie;
 	const char *other = NULL;
-	unsigned int tries;
+	int ret;
 
 	if (!bridge || !bridge->bus)
 		return -ENODEV;
@@ -7163,25 +7187,16 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 		pci_unlock_rescan_remove();
 		return 0;
 	}
-	pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, &other);
-	if (other) {
+	ret = apple_pcie_tunnel_kept(bridge, in_use_too, &use, &other);
+	if (ret) {
 		pci_unlock_rescan_remove();
-		dev_info(dev, "PCIe-C: a function driven by %s is not removed for the sleep\n", other);
-		return -EOPNOTSUPP;
-	}
-	/* A probe by udev right after the disk appeared closes again within moments. */
-	for (tries = 0; tries < 10; tries++) {
-		use.disks = use.open = 0;
-		pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, &use);
-		if (!use.open || in_use_too)
-			break;
-		msleep(50);
-	}
-	if (use.open && !in_use_too) {
-		pci_unlock_rescan_remove();
-		dev_warn(dev, "PCIe-C: %u of %u disk(s) behind the tunnel in use: not removed for the sleep\n",
-			 use.open, use.disks);
-		return -EBUSY;
+		if (other)
+			dev_info(dev, "PCIe-C: a function driven by %s is not removed for the sleep\n",
+				 other);
+		else
+			dev_warn(dev, "PCIe-C: %u of %u disk(s) behind the tunnel in use: not removed for the sleep\n",
+				 use.open, use.disks);
+		return ret;
 	}
 	list_for_each_entry_safe(pdev, tmp, &bridge->bus->devices, bus_list)
 		pci_stop_and_remove_bus_device(pdev);
@@ -7198,8 +7213,7 @@ EXPORT_SYMBOL_GPL(apple_pcie_tunnel_remove_orderly);
  * @dev: the tunnelled host
  * @in_use_too: also when a disk below it is open
  *
- * Changes nothing, and doesn't wait: a disk that udev holds open for a moment counts as in
- * use. Returns 0, or the error apple_pcie_tunnel_remove_orderly() would return.
+ * Changes nothing. Returns 0, or the error apple_pcie_tunnel_remove_orderly() would return.
  */
 int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too)
 {
@@ -7207,6 +7221,7 @@ int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too)
 	struct apple_pcie_tunnel_use use = { .bridge = bridge };
 	struct apple_pcie *pcie;
 	const char *other = NULL;
+	int ret = 0;
 
 	if (!bridge || !bridge->bus)
 		return -ENODEV;
@@ -7215,16 +7230,10 @@ int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too)
 		return -EINVAL;
 
 	pci_lock_rescan_remove();
-	if (!pcie->bus_stopped) {
-		pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, &other);
-		if (!other && !in_use_too)
-			pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, &use);
-	}
+	if (!pcie->bus_stopped)
+		ret = apple_pcie_tunnel_kept(bridge, in_use_too, &use, &other);
 	pci_unlock_rescan_remove();
-
-	if (other)
-		return -EOPNOTSUPP;
-	return use.open ? -EBUSY : 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_removable);
 
