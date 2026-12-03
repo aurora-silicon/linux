@@ -429,8 +429,9 @@ gp100_clk_calc_gpc(struct gp100_clk *clk, u32 req_khz)
 		 * Never fail and leave a previously programmed higher rate
 		 * active when the live ceiling drops below GP100_GPC2CLK_MIN_KHZ:
 		 * step down to the highest divider <= target_khz (or lowest
-		 * divider ddiv=62 if ceiling permits it), falling back to boot
-		 * NAFLL only if even ddiv=62 exceeds the live ceiling.
+		 * divider ddiv=62 if ceiling permits it), using boot NAFLL only
+		 * when boot itself fits within the live ceiling; otherwise fail
+		 * without staging a higher-rate write.
 		 */
 		actual_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz,
 							 target_khz, 1, &ddiv);
@@ -440,14 +441,17 @@ gp100_clk_calc_gpc(struct gp100_clk *clk, u32 req_khz)
 			if (min_div_khz && min_div_khz <= ceiling_khz) {
 				ddiv = 62;
 				actual_khz = min_div_khz;
-			} else {
-				nvkm_warn(subdev,
-					  "live GPC ceiling %u kHz below SPPLL0 divider range: restoring boot NAFLL\n",
-					  ceiling_khz);
+			} else if (clk->boot_gpc_khz &&
+				   clk->boot_gpc_khz <= ceiling_khz) {
 				clk->next_use_nafll = true;
 				clk->next_ddiv = 0;
 				clk->next_khz = clk->boot_gpc_khz;
 				return 0;
+			} else {
+				nvkm_warn(subdev,
+					  "live GPC ceiling %u kHz below selectable range (min %u kHz)\n",
+					  ceiling_khz, min_div_khz);
+				return -EINVAL;
 			}
 		}
 	}
