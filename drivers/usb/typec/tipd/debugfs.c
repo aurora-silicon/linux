@@ -8,8 +8,11 @@
  *	       executed as a whole under the driver's lock. Only a small set
  *	       of commands used to talk to a connected Apple device (as
  *	       tuxvdmtool does) is accepted.
+ *	       "Gaid" restarts the controller, which detaches the partner, and
+ *	       returns once its firmware runs again; the driver then sets the
+ *	       port up. It is refused with -EBUSY in "DBMa".
  *	read:  the 64 bytes of DATA1 that the last completed command of this
- *	       open file left behind.
+ *	       open file left behind. There is none after a "Gaid".
  *
  * /sys/kernel/debug/usb/tipd/<device>/regs
  *	read-only register access: pread() with the register as offset
@@ -69,6 +72,7 @@ static const struct tipd_debugfs_cmd tipd_debugfs_cmds[] = {
 	{ "VDMs", 5, 29, 200 },		/* SOP type/count + 1..7 VDOs */
 	{ "DVEn", 4, 28, 1000 },	/* local end of a serial/debug route */
 	{ "DISC", 0, 1, 1000 },		/* simulated disconnect */
+	{ "Gaid", 0, 0, 0 },		/* cold reset, see cd321x_cold_reset() */
 };
 
 struct tipd_debugfs_file {
@@ -193,6 +197,12 @@ static ssize_t tipd_debugfs_command_write(struct file *file,
 	    (!memcmp(cmd->cmd, "LOCK", 4) && !memchr_inv(buf + 4, 0, 4) &&
 	     (tps->dbma_at_probe || tps->debugfs->dbma_holders)))
 		return -EBUSY;
+
+	if (!memcmp(cmd->cmd, "Gaid", 4)) {
+		f->have_result = false;
+		ret = cd321x_cold_reset(tps);
+		return ret ?: count;
+	}
 
 	ret = tps6598x_exec_cmd_tmo(tps, cmd->cmd, len, len ? &buf[4] : NULL,
 				    sizeof(out), out, cmd->timeout_ms, 0);

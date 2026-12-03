@@ -16,6 +16,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
 #include <linux/soc/apple/j613-display.h>
+#include <linux/pm_runtime.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/reboot.h>
@@ -2090,7 +2091,7 @@ static void cd321x_rearm_recover_contract(struct cd321x *cd321x)
 	if (ms < CD321X_CONTRACT_MS)
 		dev_info(tps->dev, "debug link: contract back %d ms after reset %u\n",
 			 CD321X_RESET_MS + ms, cd321x->rearm_resets);
-	cd321x->pm.setup_pending = true;
+	cd321x_setup_restart(&cd321x->pm);
 	cd321x->reset_by_cut = true;
 	cd321x->state_valid = false;
 	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
@@ -4166,6 +4167,130 @@ int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 		return -EOPNOTSUPP;
 	return tipd_replug_queue(tps, seconds);
 }
+
+/* How long a restarted controller may take to run, after its first second (CD321X_RESET_MS). */
+#define CD321X_RESET_UP_MS	2000
+#define CD321X_RESET_POLL_MS	50
+
+/*
+ * 0 once the command is written, or an error with nothing reset. From there on a failed read is
+ * none: a controller that restarts need not answer.
+ */
+static int cd321x_send_reset(struct tps6598x *tps)
+{
+	char mode[4];
+	u32 val;
+	int ret;
+
+	ret = tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode));
+	if (!ret)
+		ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
+	if (ret)
+		return ret;
+	if (!memcmp(mode, modes[TPS_MODE_DBMA], sizeof(mode)) || (val && !INVALID_CMD(val)))
+		return -EBUSY;
+	return tps6598x_write_4cc(tps, TPS_REG_CMD1, "Gaid");
+}
+
+/*
+ * The firmware runs again once the mode is APP with no command left in CMD1. A firmware that does
+ * not have the command, rejects it or gives up on it says so and keeps running, with nothing
+ * reset: -EINVAL, -EPERM or -EIO.
+ */
+static int cd321x_wait_reset(struct tps6598x *tps)
+{
+	unsigned long timeout;
+	char mode[4];
+	u32 cmd;
+	u8 task;
+
+	msleep(CD321X_RESET_MS);
+	timeout = jiffies + msecs_to_jiffies(CD321X_RESET_UP_MS);
+	do {
+		if ((!tps->wake || !tps->wake(tps)) &&
+		    !tps6598x_read32(tps, TPS_REG_CMD1, &cmd)) {
+			if (INVALID_CMD(cmd))
+				return -EINVAL;
+			if (!cmd && !tps6598x_read8(tps, TPS_REG_DATA1, &task)) {
+				if (task == TPS_TASK_REJECTED)
+					return -EPERM;
+				if (task == TPS_TASK_TIMEOUT)
+					return -EIO;
+			}
+			if (!cmd && !tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode)) &&
+			    (!memcmp(mode, modes[TPS_MODE_APP], sizeof(mode)) ||
+			     !memcmp(mode, modes[TPS_MODE_APP1], sizeof(mode))))
+				return 0;
+		}
+		msleep(CD321X_RESET_POLL_MS);
+	} while (time_before(jiffies, timeout));
+	return -ETIMEDOUT;
+}
+
+/**
+ * cd321x_cold_reset - Restart the firmware of a running port's controller ("Gaid")
+ * @tps: The controller
+ *
+ * Asked for through debugfs, for a controller that is stuck. Its partner is detached and attaches
+ * again, and its interrupt mask, system power state, lock and liquid mitigation are back at their
+ * defaults. The port is set up again as after a reset the driver finds out about itself
+ * (cd321x_check_setup()), and what was connected is taken down and connected again from a fresh
+ * read.
+ *
+ * A controller in the "DBMa" debug mode is left alone: the route in it is its owner's, such as
+ * the boot loader's debug link.
+ *
+ * Context: tps->lock held, for several seconds.
+ * Return: 0 once the firmware runs again, or -ETIMEDOUT if it does not in time, with the port to
+ * be set up all the same. Otherwise nothing was reset: -EBUSY for debug mode, a command or a
+ * replug in progress, or system sleep, -EINVAL for a firmware without the command, -EPERM for one
+ * that rejects it, -EIO for one that gives up on it, -EOPNOTSUPP for other controllers than CD321x
+ * and SN201202x, or the error of the bus up to the write of the command (-EIO for its timeout).
+ */
+int cd321x_cold_reset(struct tps6598x *tps)
+{
+	struct cd321x *cd321x;
+	bool sent;
+	int ret;
+
+	lockdep_assert_held(&tps->lock);
+	if (tps->data->tps_struct_size < sizeof(*cd321x))
+		return -EOPNOTSUPP;
+	cd321x = container_of(tps, struct cd321x, tps);
+	if (cd321x->pm.phase == CD321X_PM_PREPARED || cd321x->pm.phase == CD321X_PM_REMOVED ||
+	    tps->dbma_at_probe || tipd_debugfs_dbma_held(tps) || work_busy(&tps->replug_work))
+		return -EBUSY;
+
+	/* No idle sleep while the firmware starts */
+	pm_runtime_get_noresume(tps->dev);
+	ret = cd321x_send_reset(tps);
+	sent = !ret;
+	if (sent)
+		ret = cd321x_wait_reset(tps);
+	pm_runtime_put_autosuspend(tps->dev);
+	/* -ETIMEDOUT is kept for a reset whose end was not seen */
+	if (!sent)
+		return ret == -ETIMEDOUT ? -EIO : ret;
+	if (ret && ret != -ETIMEDOUT)
+		return ret;
+
+	if (ret)
+		dev_warn(tps->dev, "controller not up %u ms after its reset\n",
+			 CD321X_RESET_MS + CD321X_RESET_UP_MS);
+	else
+		dev_info(tps->dev, "controller reset\n");
+	cd321x_setup_restart(&cd321x->pm);
+	cd321x->pm.force_reconnect = true;
+	cd321x->state_valid = false;
+	cd321x->wake_apply = false;
+	/* macOS's no-partner state is gone too: a port without a partner gets it as at boot */
+	cd321x->macos_usbw_due = false;
+	cd321x->macos_detached = false;
+	cd321x->macos_boot_detach_done = false;
+	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_cold_reset);
 
 /*
  * SN201202x: a port controller found outside S0 at the probe (in its boot power state) leaves it as
