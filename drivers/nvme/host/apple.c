@@ -1393,6 +1393,9 @@ static bool apple_nvme_handle_cq(struct apple_nvme_queue *q, bool force)
 
 	spin_lock_irqsave(&anv->lock, flags);
 	found = apple_nvme_drain_cq(q, force, &iob, &direct);
+	/* Let a completion interrupt waiting for these entries claim them. */
+	if (found && !force)
+		anv->polled_cqes = true;
 	spin_unlock_irqrestore(&anv->lock, flags);
 
 	apple_nvme_finish_completions(&iob, &direct);
@@ -1421,21 +1424,53 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
 static bool apple_nvme_wait_late_cqe(struct apple_nvme *anv,
 				     struct io_comp_batch *iob,
 				     struct rq_list *direct)
+	__must_hold(&anv->lock)
 {
+	bool claimed = false;
 	ktime_t end;
 
+	lockdep_assert_held(&anv->lock);
 	if (!apple_nvme_queue_enabled(&anv->ioq) &&
 	    !apple_nvme_queue_enabled(&anv->adminq))
 		return false;
 
 	end = ktime_add_us(ktime_get(), APPLE_NVME_LATE_CQE_US);
 	do {
+		/*
+		 * Nothing has been reaped yet, so let submitters and pollers
+		 * take the lock while the entry lands. Interrupts stay off.
+		 * A stop or a sleep may disable the queues meanwhile, and a
+		 * poller may reap the entry: check both once the lock is back.
+		 */
+		spin_unlock(&anv->lock);
 		udelay(1);
+		spin_lock(&anv->lock);
+		if (apple_nvme_m5_fenced(anv) ||
+		    (!apple_nvme_queue_enabled(&anv->ioq) &&
+		     !apple_nvme_queue_enabled(&anv->adminq))) {
+			if (anv->polled_cqes) {
+				anv->polled_cqes = false;
+				claimed = true;
+			}
+			return claimed;
+		}
 		if (apple_nvme_handle_queues(anv, iob, direct))
+			return true;
+		/*
+		 * A poller or a timeout reap may have taken an entry this
+		 * interrupt was raised for. Claim the interrupt, but keep
+		 * waiting while an interrupt-driven or admin command is in
+		 * flight: its entry may be the one still landing.
+		 */
+		if (anv->polled_cqes) {
+			anv->polled_cqes = false;
+			claimed = true;
+		}
+		if (claimed && !anv->irq_inflight)
 			return true;
 	} while (ktime_before(ktime_get(), end));
 
-	return false;
+	return claimed;
 }
 
 static irqreturn_t apple_nvme_irq(int irq, void *data)
