@@ -81,10 +81,10 @@ const RENDER_CACHE_CONFIG: u64 = 0x8860;
 const FS_ISP_CTRL_DEFAULT: u64 = 0x10_0000;
 /// Default ZLS per-lane sample mask written to FS `0x15349` and mirrored at FS work `+0x940`.
 const FS_ZLS_SAMPLE_MASK_DEFAULT: u64 = 0x0404_0404;
-/// UMA page-table cache (PTC) policy words for G16G render (`0xa5a1`/`0xa5a9`) and G15S TA/FS.
-const G16G_RENDER_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x60);
+/// UMA page-table cache (PTC) policy words for G16G and G15S TA (`0xa5a1`); the FS word is its
+/// layout's.
+const G16G_TA_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x60);
 const G15S_TA_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x7f);
-const G15S_FS_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x9f);
 
 /// Write the macOS 27.2 J773g SCS enable pair (`0x017e1 = 1` before `at`, `0x017d9 = 1` at the
 /// end) in the register list of a render stage with scratch: `0x017e1 = 1` first in the TA list
@@ -352,7 +352,7 @@ pub(crate) fn encode_ta_rt(
                 compact(scene_list_va(r, p)),
                 compact(scene_list_va(r, p)),
                 scratch_word,
-                G16G_RENDER_UMA_PTC,
+                G16G_TA_UMA_PTC,
                 DEFAULT_DUPM_CONTROL,
                 u64::from(r.uuid),
                 u64::from(r.uuid),
@@ -660,7 +660,7 @@ pub(crate) fn encode_fs_rt(
                 rt.size,
                 rt.tail,
                 rt.stack,
-                G16G_RENDER_UMA_PTC,
+                layout.uma_ptc,
                 DEFAULT_DUPM_CONTROL,
                 u64::from(r.uuid),
                 u64::from(r.uuid),
@@ -750,7 +750,7 @@ pub(crate) fn encode_fs_rt(
                 rt.stack,
                 u64::from(r.parameter_id),
                 compact(scene_list_va(r, p)),
-                G15S_FS_UMA_PTC,
+                layout.uma_ptc,
                 DEFAULT_DUPM_CONTROL,
                 u64::from(r.uuid),
                 u64::from(r.uuid),
