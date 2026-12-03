@@ -3294,7 +3294,7 @@ bool apple_sleep_domain_kept(struct device_node *pd)
 	struct apple_sleep *s = apple_sleep;
 	int off;
 
-	if (!s || !s->soc->ops->domain_kept)
+	if (!s || !s->soc->ops->domain_kept || !pm_suspend_via_firmware())
 		return false;
 	off = sleep_ps_offset(s, pd);
 	if (off < 0)

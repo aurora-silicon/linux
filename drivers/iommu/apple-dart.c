@@ -8438,6 +8438,14 @@ void apple_dart_clear_host_resumes(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_clear_host_resumes);
 
+bool apple_dart_is_host_resumed(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart && dart->host_resumes;
+}
+EXPORT_SYMBOL_GPL(apple_dart_is_host_resumed);
+
 /* The host's port is up again: ungate the DART and restore what it saved. */
 int apple_dart_host_resume(struct device *dev)
 {

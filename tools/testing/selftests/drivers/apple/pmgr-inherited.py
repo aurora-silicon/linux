@@ -114,6 +114,8 @@ struct sleep_soc { const struct sleep_ops *ops; };
 struct apple_sleep { const struct sleep_soc *soc; };
 static struct apple_sleep *apple_sleep;
 static int sleep_offset;
+static bool suspend_via_firmware = true;
+static bool pm_suspend_via_firmware(void) { return suspend_via_firmware; }
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 { (void)s; (void)pd; return sleep_offset; }
 static struct device_node *of_parse_phandle(struct device_node *n, const char *p, int i)
@@ -267,14 +269,17 @@ int main(void)
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==2);
     soc.ops=&hook;
     assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && map.writes==2);
-    sleep_offset=-ENODEV;
+    suspend_via_firmware=false;
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==3);
-    sleep_offset=0x430;
+    suspend_via_firmware=true;
+    sleep_offset=-ENODEV;
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==4);
-    sleep_offset=0x428; ps->system_sleep=false;
+    sleep_offset=0x430;
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==5);
+    sleep_offset=0x428; ps->system_sleep=false;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==6);
     apple_sleep=NULL;
-    puts("ok 4 - a domain the sleep provider keeps stays on through a system sleep only");
+    puts("ok 4 - a domain the sleep provider keeps stays on through firmware sleep only");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
         "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
         "apple,auto-pm"};
@@ -311,6 +316,8 @@ int main(void)
                 "ps->firmware_owned || ps->inherited_on", "ps->firmware_owned", 1),
             "kept-domain-gated": program.replace(
                 " ||\n\t     apple_sleep_domain_kept(ps->dev->of_node)", "", 1),
+            "s2idle-keeps-domain": program.replace(
+                " || !pm_suspend_via_firmware()", "", 1),
         }
         for name, negative in controls.items():
             assert negative != program

@@ -11,12 +11,12 @@
  * Register block indices matching the reg-names order in apple,t6030-sleep.yaml.
  */
 enum t6030_reg_blk {
-	T6030_BLK_PS = 0,
+	T6030_BLK_COMMIT = 0,
 	T6030_BLK_PWRGATE = 1,
 	T6030_BLK_CPU_START = 2,
 	T6030_BLK_CLLT = 3,
 	T6030_BLK_CLUSTER = 4,
-	T6030_BLK_COMMIT = 5,
+	T6030_BLK_PS = 5,
 	T6030_BLK_WDT = 6,
 	T6030_BLK_WAKE = 7,
 	T6030_BLK_SPMI = 8,
@@ -625,11 +625,13 @@ static struct t6030_sleep {
 	int gp_park_ret;
 
 	void __iomem *ptd_read, *ptd_update, *ptd_ctrl;
-	void __iomem *pmp_mbox, *mtp_dart, *dart_sep, *i2c6;
+	void __iomem *pmp_mbox, *mtp_dart, *dart_sep, *i2c6, *mca_switch;
 	void __iomem *cpm[2];
 	void __iomem *slc_multicast[2];
 	void __iomem *qblk[T6030_QBLK_COUNT];
 
+	bool first_entry_done;
+	bool pcie_host_owned;
 	bool mem_configured;
 	bool slc_disabled;
 	u32 atc_saved[T6030_ATC_WORDS];
@@ -995,7 +997,7 @@ static int t6030_pmu_xfer(struct apple_sleep *s, u32 mask, u8 opcode, u16 addres
 	return t6030_spmi_xfer(s->spmi, s->soc->pmu_usid, mask, opcode, address, wr, rd, len);
 }
 
-/* Read and clear boot PMU stage/status latches at probe */
+/* Read and clear boot PMU stage/status latches on the first deep-sleep entry */
 static void t6030_last_pmu_boot(struct apple_sleep *s)
 {
 	u32 runtime = readl(s->spmi + SPMI_NOTIFY_ENABLE);
@@ -1061,7 +1063,9 @@ static void t6030_last_alarm_disarm(struct apple_sleep *s)
 }
 
 /*
- * CPM, cluster power-gate, and AMCC/DCS memory configuration
+ * CPM, cluster power-gate, and AMCC/DCS memory configuration.
+ * Table values are captured from the macOS 27.2 (26B123) J516s (T6030)
+ * boot and deep-sleep reference traces.
  */
 static const u16 t6030_cpm_table[] = {
 	0x8a0f, 0x800f, 0x8c0f, 0x9c0f, 0x9e0f, 0x810f, 0xb90f, 0xbe0f, 0xbf0f, 0xd40f, 0x980f,
@@ -1155,6 +1159,10 @@ struct t6030_mem_write {
 	u64 val;
 };
 
+/*
+ * AMCC/DCS memory controller sleep-config register writes captured from the
+ * macOS 27.2 (26B123) J516s (T6030) boot and deep-sleep wake traces.
+ */
 static const struct t6030_mem_write t6030_mem_config[] = {
 	{ T6030_BLK_AMCC0, 0x24010, 64, 0x110000100501000ULL },
 	{ T6030_BLK_AMCC0, 0x24018, 64, 0xff000000000ULL },
@@ -1468,13 +1476,23 @@ static void t6030_mem_config_apply(struct apple_sleep *s)
 	t6030.mem_configured = true;
 }
 
+static void t6030_delay_us(unsigned int us)
+{
+	while (us) {
+		unsigned int chunk = min(us, 1000U);
+
+		udelay(chunk);
+		us -= chunk;
+	}
+}
+
 /*
  * Peripheral quiesce sequences run at display power-down
  */
 static void t6030_quiesce_run(const struct t6030_quiesce_write *w, unsigned int n,
 			      const bool skip_disp[3])
 {
-	unsigned int i, d;
+	unsigned int i;
 
 	for (i = 0; i < n; i++) {
 		void __iomem *base = t6030.qblk[w[i].blk];
@@ -1487,11 +1505,23 @@ static void t6030_quiesce_run(const struct t6030_quiesce_write *w, unsigned int 
 		    w[i].blk <= T6030_QBLK_DISP_DART2 &&
 		    skip_disp[w[i].blk - T6030_QBLK_DISP_DART0])
 			continue;
-		for (d = w[i].delay_us; d; d -= min(d, 1000U))
-			udelay(min(d, 1000U));
+		t6030_delay_us(w[i].delay_us);
 		writel(w[i].val, base + w[i].off);
 		readl(base + w[i].off);
 	}
+}
+
+static void t6030_perst_assert(struct apple_sleep *s, unsigned int port, unsigned int delay_us)
+{
+	void __iomem *pinctrl = t6030.qblk[T6030_QBLK_PINCTRL];
+
+	if (!pinctrl || port >= T6030_GP_PERST_PORTS || !t6030.perst_valid[port] ||
+	    !sleep_ps_on(s, T6030_PS_GPIO))
+		return;
+	t6030_delay_us(delay_us);
+	/* Keep PERST# asserted (DATA=0, OUTPUT=1) while quiescing the port PHY/DART. */
+	writel(0x76a02, pinctrl + 4 * t6030.perst_pin[port]);
+	readl(pinctrl + 4 * t6030.perst_pin[port]);
 }
 
 static void t6030_quiesce_at_display_off(struct apple_sleep *s)
@@ -1505,8 +1535,14 @@ static void t6030_quiesce_at_display_off(struct apple_sleep *s)
 	};
 
 	if (pcie_on) {
-		t6030_quiesce_run(t6030_quiesce_sd, ARRAY_SIZE(t6030_quiesce_sd), NULL);
-		t6030_quiesce_run(t6030_quiesce_wifi, ARRAY_SIZE(t6030_quiesce_wifi), NULL);
+		t6030_quiesce_run(t6030_quiesce_sd_pre, ARRAY_SIZE(t6030_quiesce_sd_pre), NULL);
+		t6030_perst_assert(s, 1, 2559);
+		t6030_quiesce_run(t6030_quiesce_sd_post, ARRAY_SIZE(t6030_quiesce_sd_post), NULL);
+		t6030_quiesce_run(t6030_quiesce_wifi_pre, ARRAY_SIZE(t6030_quiesce_wifi_pre),
+				  NULL);
+		t6030_perst_assert(s, 0, 2438);
+		t6030_quiesce_run(t6030_quiesce_wifi_post, ARRAY_SIZE(t6030_quiesce_wifi_post),
+				  NULL);
 	}
 	t6030_quiesce_run(t6030_quiesce_disp, ARRAY_SIZE(t6030_quiesce_disp), skip_disp);
 	t6030_quiesce_run(t6030_quiesce_pins, ARRAY_SIZE(t6030_quiesce_pins), NULL);
@@ -1760,8 +1796,7 @@ static void __iomem *t6030_map_phandle(struct apple_sleep *s, const char *prop, 
 static void t6030_gp_map(struct apple_sleep *s)
 {
 	struct device_node *host = of_parse_phandle(s->dev->of_node, "apple,pcie-host", 0);
-	struct device_node *port;
-	unsigned int idx = 0;
+	struct device_node *pinctrl_np, *port;
 
 	if (!host)
 		return;
@@ -1780,23 +1815,25 @@ static void t6030_gp_map(struct apple_sleep *s)
 	t6030.qblk[T6030_QBLK_PCIE_PHY0] = t6030_map_node_name(s, host, "phy0");
 	t6030.qblk[T6030_QBLK_PCIE_PHY1] = t6030_map_node_name(s, host, "phy1");
 
-	struct device_node *pinctrl_np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
+	pinctrl_np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
 
 	for_each_child_of_node(host, port) {
 		struct of_phandle_args args;
+		unsigned int slot;
+		u32 reg0;
 
-		if (idx >= T6030_GP_PERST_PORTS) {
-			of_node_put(port);
-			break;
-		}
+		if (of_property_read_u32_index(port, "reg", 0, &reg0))
+			continue;
+		slot = (reg0 >> 11) & 0x1f;
+		if (slot >= T6030_GP_PERST_PORTS)
+			continue;
 		if (!of_parse_phandle_with_args(port, "reset-gpios", "#gpio-cells", 0, &args)) {
 			if (pinctrl_np && args.np == pinctrl_np && args.args_count >= 1) {
-				t6030.perst_pin[idx] = args.args[0];
-				t6030.perst_valid[idx] = true;
+				t6030.perst_pin[slot] = args.args[0];
+				t6030.perst_valid[slot] = true;
 			}
 			of_node_put(args.np);
 		}
-		idx++;
 	}
 	of_node_put(pinctrl_np);
 
@@ -1811,20 +1848,31 @@ static bool t6030_replay_actual(void __iomem *va, u32 actual, unsigned int us)
 {
 	u32 v;
 
-	return !readl_poll_timeout(va, v, FIELD_GET(PS_ACTUAL, v) == actual, 20, us);
+	return !readl_poll_timeout_atomic(va, v, FIELD_GET(PS_ACTUAL, v) == actual, 20, us);
 }
 
 static void t6030_replay_pulse(struct device *dev, void __iomem *ps, u32 off,
-			       const char *name, unsigned int hold_us)
+			       u32 parent_off, const char *name, unsigned int hold_us)
 {
 	void __iomem *va = ps + off;
+	u32 v = readl(va);
+	u32 pv = readl(ps + parent_off);
+
+	/*
+	 * Skip if a tunnel/driver already has this domain active, or if genpd
+	 * has already gated its parent ATCn_COMMON domain off.
+	 */
+	if (FIELD_GET(PS_ACTUAL, v) || FIELD_GET(PS_TARGET, v))
+		return;
+	if (FIELD_GET(PS_ACTUAL, pv) != 0xf)
+		return;
 
 	writel(0xf, va);
 	if (!t6030_replay_actual(va, 0xf, 10000))
 		dev_warn(dev, "T6030 boot replay: %s not on: %#x\n", name, readl(va));
 	writel(0x1000000f, va);
 	readl(va);
-	fsleep(hold_us);
+	t6030_delay_us(hold_us);
 	writel(0x3f0, va);
 	if (!t6030_replay_actual(va, 0, 10000))
 		dev_warn(dev, "T6030 boot replay: %s not off: %#x\n", name, readl(va));
@@ -1832,18 +1880,12 @@ static void t6030_replay_pulse(struct device *dev, void __iomem *ps, u32 off,
 
 static void t6030_boot_replay(struct apple_sleep *s)
 {
-	static bool done;
-	void __iomem *mca;
 	unsigned int i;
-
-	if (done)
-		return;
-	done = true;
 
 	/* DWI boot pulse */
 	writel(0x340, s->ps + T6030_PS_DWI);
 	readl(s->ps + T6030_PS_DWI);
-	fsleep(8500);
+	t6030_delay_us(8500);
 	writel(0xf, s->ps + T6030_PS_DWI);
 	if (!t6030_replay_actual(s->ps + T6030_PS_DWI, 0xf, 10000))
 		dev_warn(s->dev, "T6030 boot replay: DWI not on: %#x\n",
@@ -1852,18 +1894,18 @@ static void t6030_boot_replay(struct apple_sleep *s)
 	readl(s->ps + T6030_PS_DWI);
 
 	/* MCA audio-clock switches */
-	mca = ioremap_np(0x350040000ULL, 0x1000);
-	if (mca) {
+	if (t6030.mca_switch) {
 		for (i = 0; i < 4; i++) {
-			writel(0, mca + 0xc0 + 4 * i);
-			readl(mca + 0xc0 + 4 * i);
+			writel(0, t6030.mca_switch + 4 * i);
+			readl(t6030.mca_switch + 4 * i);
 		}
-		iounmap(mca);
 	}
 
 	/* ATC2_PCIE, then ATC1_PCIE */
-	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC2_PCIE, "ATC2_PCIE", 15200);
-	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC1_PCIE, "ATC1_PCIE", 8400);
+	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC2_PCIE,
+			   T6030_PS_ATC0_COMMON + 2 * 8, "ATC2_PCIE", 15200);
+	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC1_PCIE,
+			   T6030_PS_ATC0_COMMON + 1 * 8, "ATC1_PCIE", 8400);
 }
 
 static void t6030_ps_auto_set(void __iomem *reg)
@@ -1912,7 +1954,7 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 		{ "clk-mux", offsetof(struct apple_sleep, clk_mux) },
 		{ "clk-perf", offsetof(struct apple_sleep, clk_perf) },
 	};
-	struct device_node *np = s->dev->of_node, *i2c_np;
+	struct device_node *np = s->dev->of_node;
 	u32 v[6];
 	unsigned int i;
 	int ret;
@@ -1970,13 +2012,10 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 
 	t6030_gp_map(s);
 	t6030.pmp_mbox = t6030_map_node_name(s, np, "pmp-mbox");
+	t6030.mca_switch = t6030_map_node_name(s, np, "mca-switch");
 	t6030.dart_sep = t6030_map_phandle(s, "apple,sep-dart", 0);
 	t6030.mtp_dart = t6030_map_phandle(s, "apple,mtp-dart", 0);
-	i2c_np = of_find_node_by_path("/soc/i2c@289028000");
-	if (i2c_np) {
-		t6030.i2c6 = t6030_map_node_reg(s, i2c_np, 0);
-		of_node_put(i2c_np);
-	}
+	t6030.i2c6 = t6030_map_phandle(s, "apple,i2c6", 0);
 	t6030.qblk[T6030_QBLK_PINCTRL] = t6030_map_phandle(s, "apple,pinctrl", 0);
 	t6030.qblk[T6030_QBLK_PWRGATE] = s->pwrgate;
 	static_assert(T6030_QBLK_DISP_DART1 - T6030_QBLK_DISP_DART0 == 1);
@@ -1995,14 +2034,92 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 		t6030_dc_reblock(hid4);
 	}
 
+	return apple_sleep_read_wake_sources(s);
+}
+
+static void t6030_first_deep_init(struct apple_sleep *s)
+{
+	if (t6030.first_entry_done)
+		return;
+	t6030.first_entry_done = true;
+
 	t6030_boot_replay(s);
 	t6030_pwrgate_init(s);
 	t6030_cpm_init();
 	t6030_boot_auto_probe(s);
 	t6030_mem_config_apply(s);
 	t6030_last_pmu_boot(s);
+}
 
-	return apple_sleep_read_wake_sources(s);
+/*
+ * Deep sleep resets the GP PCIe complex and its DARTs. Refuse deep sleep
+ * unless pcie-apple is bound and has claimed host-resumed ownership of every
+ * available GP PCIe DART (otherwise apple-dart noirq resume touches unclocked
+ * DART MMIO and triggers an SError).
+ */
+static bool t6030_pcie_darts_host_owned(struct apple_sleep *s)
+{
+	struct device_node *np = s->dev->of_node;
+	struct device_node *host_np, *dart_np;
+	struct platform_device *pdev;
+	bool bound;
+	int i;
+
+	host_np = of_parse_phandle(np, "apple,pcie-host", 0);
+	if (host_np) {
+		if (of_device_is_available(host_np)) {
+			pdev = of_find_device_by_node(host_np);
+			if (!pdev) {
+				of_node_put(host_np);
+				dev_err(s->dev,
+					"T6030 sleep: refusing deep sleep without PCIe host device\n");
+				return false;
+			}
+			device_lock(&pdev->dev);
+			bound = pdev->dev.driver != NULL;
+			device_unlock(&pdev->dev);
+			put_device(&pdev->dev);
+			if (!bound) {
+				of_node_put(host_np);
+				dev_err(s->dev,
+					"T6030 sleep: refusing deep sleep without PCIe host driver bound\n");
+				return false;
+			}
+		}
+		of_node_put(host_np);
+	}
+
+	for (i = 0; (dart_np = of_parse_phandle(np, "apple,pcie-darts", i)); i++) {
+		bool resumed = false;
+
+		if (!of_device_is_available(dart_np)) {
+			of_node_put(dart_np);
+			continue;
+		}
+		pdev = of_find_device_by_node(dart_np);
+		if (pdev) {
+			resumed = apple_dart_is_host_resumed(&pdev->dev);
+			put_device(&pdev->dev);
+		}
+		if (!resumed) {
+			dev_err(s->dev,
+				"T6030 sleep: refusing deep sleep while %pOF is not host-resumed\n",
+				dart_np);
+			of_node_put(dart_np);
+			return false;
+		}
+		of_node_put(dart_np);
+	}
+
+	return true;
+}
+
+static int t6030_sleep_begin(struct apple_sleep *s)
+{
+	t6030.pcie_host_owned = t6030_pcie_darts_host_owned(s);
+	if (!t6030.pcie_host_owned)
+		return -EBUSY;
+	return 0;
 }
 
 /*
@@ -2027,6 +2144,10 @@ static int t6030_sleep_final_check(struct apple_sleep *s)
 {
 	int ret;
 
+	if (!t6030.pcie_host_owned) {
+		dev_dbg(s->dev, "final check: PCIe DARTs not host-resumed\n");
+		return -EBUSY;
+	}
 	if (!s->smc.held || !s->smc.saved_ops || !s->smc.saved_ops->check) {
 		dev_dbg(s->dev, "final check: SMC scope held %d\n", s->smc.held);
 		return -EBUSY;
@@ -2041,8 +2162,25 @@ static int t6030_sleep_final_check(struct apple_sleep *s)
 
 static int t6030_sleep_display_off(struct apple_sleep *s)
 {
+	bool first = !t6030.first_entry_done;
+	u32 dwi_before = first ? readl(s->ps + T6030_PS_DWI) : 0;
+
+	t6030_first_deep_init(s);
 	s->regs_staged = true;
 	t6030_ps_at_display_off(s);
+	if (first) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(t6030_ps_on_order); i++) {
+			const struct t6030_ps_entry *e =
+				&t6030_ps_entries[t6030_ps_on_order[i]];
+
+			if (!e->aon && e->off == T6030_PS_DWI) {
+				t6030.ps_on_saved[i] = dwi_before;
+				break;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -2140,6 +2278,7 @@ static void t6030_sleep_undo_regs(struct apple_sleep *s)
 		t6030.dart_sep_staged = false;
 	}
 	t6030_ps_undo_display_off(s);
+	t6030.pcie_host_owned = false;
 }
 
 static void t6030_sleep_after_ans(struct apple_sleep *s)
@@ -2527,6 +2666,10 @@ static const struct t6030_wake_write t6030_wake_lowered[] = {
 	{ T6030_AON(0xc0), 0x3f0 }, { T6030_AON(0xb8), 0x3f0 },
 };
 
+/*
+ * GPU PMGR wake restore writes captured from the macOS 27.2 (26B123) J516s
+ * (T6030) deep-sleep wake trace.
+ */
 static const struct t6030_wake_write t6030_wake_gpu[] = {
 	{ 0x10834, 0x0 }, { 0x10820, 0x4 }, { 0x10874, 0x1 }, { 0x10860, 0x4 },
 	{ 0x10854, 0x1 }, { 0x10840, 0x4 }, { 0x10110, 0x0 }, { 0x10114, 0x0 },
@@ -2688,6 +2831,10 @@ static void t6030_gp_rw(void __iomem *base, u32 off, u32 val)
 	writel(val, base + off);
 }
 
+/*
+ * GP PCIe AXI2AF / CIO3PLL / CLKGEN wake restore sequence captured from the
+ * macOS 27.2 (26B123) J516s (T6030) deep-sleep wake trace.
+ */
 static void t6030_gp_clocks_wake(void)
 {
 	void __iomem *a = t6030.gp_axi2af;
@@ -2777,8 +2924,10 @@ static void t6030_apcie_wake(struct apple_sleep *s)
 	t6030_apcie_ps_step(s, T6030_PS_APCIE_SYS_ST, 0xf00000f, 0x1f00000f, 0xf);
 	t6030_apcie_ps_step(s, T6030_PS_APCIE_PHY_SW, 0xf000340, 0, 0);
 	/*
-	 * Hold PHY_SW low for 10.7 ms, then drive PERST# low (0x76802) and
-	 * release it high (0x76a02) on each GP PCIe port.
+	 * Hold PHY_SW low for 10.7 ms, then re-program the GP PCIe PERST#
+	 * pins while keeping PERST# asserted low (DATA=0, OUTPUT=1; bit 9
+	 * matches the macOS 27.2 wake trace) until pcie-apple deasserts
+	 * reset-gpios during host resume.
 	 */
 	mdelay(10);
 	udelay(700);
@@ -3024,6 +3173,7 @@ static void t6030_sleep_wake(struct apple_sleep *s)
 	}
 	t6030.ptd_sleep_ctrl_staged = false;
 	t6030.dart_sep_staged = false;
+	t6030.pcie_host_owned = false;
 
 	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
 	t6030_sleep_wake_check_ps(s, "at the end");
@@ -3152,6 +3302,7 @@ static const struct apple_sleep_ops t6030_sleep_ops = {
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,
 	.map_regs = t6030_sleep_map_regs,
+	.begin = t6030_sleep_begin,
 	.display_off = t6030_sleep_display_off,
 	.before_enclave = t6030_sleep_before_enclave,
 	.final_check = t6030_sleep_final_check,
