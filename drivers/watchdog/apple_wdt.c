@@ -780,14 +780,21 @@ static int apple_wdt_suspend(struct device *dev)
 	if (wdt->reconfig && apple_sleep_wdt_active(dev))
 		return 0;
 
-	/* Leave a hibernation backstop ticking through snapshot, write, and reboot. */
-	if (wdt->hib_backstop)
-		return 0;
-
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);
 
 	return 0;
+}
+
+/* Leave a hibernation backstop ticking through snapshot, write, and reboot. */
+static int apple_wdt_freeze(struct device *dev)
+{
+	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	if (wdt->hib_backstop)
+		return 0;
+
+	return apple_wdt_suspend(dev);
 }
 
 /*
@@ -821,9 +828,9 @@ static int apple_wdt_restore(struct device *dev)
 static const struct dev_pm_ops apple_wdt_pm_ops = {
 	.suspend = pm_sleep_ptr(apple_wdt_suspend),
 	.resume = pm_sleep_ptr(apple_wdt_resume),
-	.freeze = pm_sleep_ptr(apple_wdt_suspend),
+	.freeze = pm_sleep_ptr(apple_wdt_freeze),
 	.thaw = pm_sleep_ptr(apple_wdt_resume),
-	.poweroff = pm_sleep_ptr(apple_wdt_suspend),
+	.poweroff = pm_sleep_ptr(apple_wdt_freeze),
 	.restore = pm_sleep_ptr(apple_wdt_restore),
 };
 
