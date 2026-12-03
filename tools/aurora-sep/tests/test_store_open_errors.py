@@ -152,11 +152,27 @@ static int device_for_each_child(struct device *dev, void *data,
 {
     return walk(dev->children, data, fn);
 }
-static int bus_for_each_dev(struct bus_type *bus, struct device *start, void *data,
-                            int (*fn)(struct device *, void *))
+static struct device_driver *platform_drivers[2];
+static int driver_for_each_device(struct device_driver *drv, struct device *start, void *data,
+                                  int (*fn)(struct device *, void *))
 {
+    int ret = 0;
+
     (void)start;
-    return bus == &platform_bus_type ? walk(platform_devices, data, fn) : 0;
+    for (struct device *dev = platform_devices; dev && !ret; dev = dev->next)
+        if (dev->driver == drv)
+            ret = fn(dev, data);
+    return ret;
+}
+static int bus_for_each_drv(struct bus_type *bus, struct device_driver *start, void *data,
+                            int (*fn)(struct device_driver *, void *))
+{
+    int ret = 0;
+
+    (void)start;
+    for (unsigned i = 0; bus == &platform_bus_type && i < 2 && !ret; i++)
+        ret = fn(platform_drivers[i], data);
+    return ret;
 }
 
 /* /dev: what each name opens. Opening any other name is ENOENT. */
@@ -185,7 +201,7 @@ static struct file *open_as_kernel(const char *path, int flags, mode_t mode)
 BLOCK_RUNNER = r'''
 #define LABEL "iBootSystemContainer"
 static const struct class block = { "block" };
-static const struct device_driver ans_driver = { "nvme-apple" }, usb_driver = { "xhci-hcd" };
+static struct device_driver ans_driver = { "nvme-apple" }, usb_driver = { "xhci-hcd" };
 
 /* host (platform) -> ctrl -> disk -> a partition with another label, then @part. */
 struct chain {
@@ -226,6 +242,8 @@ static void reset(const char *name)
     chain(&ans, &ans_driver, "nvme0n1", "nvme0n1p1", "nvme0n1p5");
     usb.host.next = &ans.host;
     platform_devices = &usb.host;
+    platform_drivers[0] = &usb_driver;
+    platform_drivers[1] = &ans_driver;
     part_node = (struct file){ .ino = { S_IFBLK }, .bdev = &ans.part };
     other_node = (struct file){ .ino = { S_IFBLK }, .bdev = &ans.other };
     decoy_node = (struct file){ .ino = { S_IFBLK }, .bdev = &usb.part };

@@ -164,13 +164,12 @@ static int sep_store_find_partition(struct device *dev, void *data)
 	return device_for_each_child(dev, data, sep_store_find_partition);
 }
 
-static int sep_store_find_on_ans(struct device *dev, void *data)
+/* Runs under bus_for_each_drv(), which holds off the driver's unregistration. */
+static int sep_store_find_on_ans(struct device_driver *drv, void *data)
 {
-	const struct device_driver *drv = READ_ONCE(dev->driver);
-
-	if (!drv || strcmp(drv->name, SEP_STORE_ANS_DRIVER))
+	if (strcmp(drv->name, SEP_STORE_ANS_DRIVER))
 		return 0;
-	return device_for_each_child(dev, data, sep_store_find_partition);
+	return driver_for_each_device(drv, NULL, data, sep_store_find_partition);
 }
 
 /*
@@ -188,7 +187,7 @@ void *sep_store_open_internal_block(const char *label, int writable)
 	char node[sizeof("/dev/") + BDEVNAME_SIZE];
 	struct file *f;
 
-	bus_for_each_dev(&platform_bus_type, NULL, &part, sep_store_find_on_ans);
+	bus_for_each_drv(&platform_bus_type, NULL, &part, sep_store_find_on_ans);
 	if (!part.dev)
 		return NULL;
 	snprintf(node, sizeof(node), "/dev/%s", dev_name(part.dev));
