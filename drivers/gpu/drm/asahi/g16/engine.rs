@@ -1075,6 +1075,11 @@ impl Firmware {
 
     /// A command unfinished when recovery started may have been aborted without appearing
     /// in the snapshot. Keep it until either its full receipt or its passed-abort proof.
+    ///
+    /// A render unfinished at the halt on a failed render's queue pair fails as well,
+    /// whatever its VM. While it recovers, the firmware completes the notifier records of the
+    /// render work it aborts as if that work had finished, and moves the service stamps to its
+    /// targets, so no later receipt proves that the render ran.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
         stage: [u32; sizes::STAGES],
@@ -1087,21 +1092,21 @@ impl Firmware {
             self.engine.ta_target,
             self.engine.fs_target,
         );
+        let render_unfinished = |renders: u32, ta: u32, fs: u32, pair: usize| {
+            renders != 0
+                && (!reached(stage[sizes::render_stage(pair, 0)], ta, ta_target[pair])
+                    || !reached(stage[sizes::render_stage(pair, 1)], fs, fs_target[pair]))
+        };
+        // The queue pairs of the renders this recovery fails.
+        let mut failed_pairs = 0u32;
         // Every unfinished flight, including compute queued behind the oldest on either pipe.
         for f in self.engine.flights.iter_mut() {
             let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            // `recovery_prepare` failed the flights the snapshot names.
+            let mut failed = f.doomed && f.recovery_suspect;
             let unfinished = (f.computes != 0 && !reached(stage[2 + pipe], f.target, target[pipe]))
-                || (f.renders != 0
-                    && (!reached(
-                        stage[sizes::render_stage(pair, 0)],
-                        f.ta_target,
-                        ta_target[pair],
-                    ) || !reached(
-                        stage[sizes::render_stage(pair, 1)],
-                        f.fs_target,
-                        fs_target[pair],
-                    )));
+                || render_unfinished(f.renders, f.ta_target, f.fs_target, pair);
             if unfinished {
                 f.recovery_suspect = true;
                 f.recovery_started_ns = now_ns();
@@ -1109,7 +1114,19 @@ impl Firmware {
                 f.unsettled_polls = 0;
                 if fault_asid.is_some_and(|asid| asid >= 1 && asid == f.job.vm.slot) {
                     f.doomed = true;
+                    failed = true;
                 }
+            }
+            if failed && f.renders != 0 {
+                failed_pairs |= 1 << pair;
+            }
+        }
+        for f in self.engine.flights.iter_mut() {
+            let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            if failed_pairs & (1 << pair) != 0
+                && render_unfinished(f.renders, f.ta_target, f.fs_target, pair)
+            {
+                f.doomed = true;
             }
         }
         Ok(())
