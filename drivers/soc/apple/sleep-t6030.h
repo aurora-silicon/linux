@@ -605,6 +605,7 @@ static const u32 t6030_ps_aon_wake_order[] = { T6030_AON_NUB_GPIO };
 static const struct apple_sleep_words t6030_wake_early_words = SLEEP_WORDS(t6030_ps_wake_early);
 static const struct apple_sleep_words t6030_wake_mid_words = SLEEP_WORDS(t6030_ps_wake_mid);
 static const struct apple_sleep_words t6030_wake_late_words = SLEEP_WORDS(t6030_ps_wake_late);
+static const u32 t6030_i2c6_regs[] = { 0x38, 0x30, 0x2c };
 
 struct t6030_ps_wake_sample {
 	u32 before, saved, active, after;
@@ -624,7 +625,7 @@ static struct t6030_sleep {
 	int gp_park_ret;
 
 	void __iomem *ptd_read, *ptd_update, *ptd_ctrl;
-	void __iomem *pmp_mbox, *mtp_dart, *dart_sep;
+	void __iomem *pmp_mbox, *mtp_dart, *dart_sep, *i2c6;
 	void __iomem *cpm[2];
 	void __iomem *slc_multicast[2];
 	void __iomem *qblk[T6030_QBLK_COUNT];
@@ -633,6 +634,10 @@ static struct t6030_sleep {
 	bool slc_disabled;
 	u32 atc_saved[T6030_ATC_WORDS];
 	u32 atc_lowered;
+	u32 i2c6_ps_saved;
+	u32 i2c6_regs_saved[ARRAY_SIZE(t6030_i2c6_regs)];
+	bool i2c6_ps_staged;
+	bool i2c6_saved;
 
 	u32 notify_saved[2];
 	bool notify_staged;
@@ -1827,13 +1832,8 @@ static void t6030_replay_pulse(struct device *dev, void __iomem *ps, u32 off,
 
 static void t6030_boot_replay(struct apple_sleep *s)
 {
-	static const struct { u32 off, value; } i2c6[] = {
-		{ 0x38, 0x476673a9 }, { 0x30, 0x46340020 }, { 0x2c, 0x46336020 },
-	};
 	static bool done;
-	struct device_node *i2c_np;
-	struct resource res;
-	void __iomem *mca = NULL, *i2c = NULL;
+	void __iomem *mca;
 	unsigned int i;
 
 	if (done)
@@ -1864,21 +1864,6 @@ static void t6030_boot_replay(struct apple_sleep *s)
 	/* ATC2_PCIE, then ATC1_PCIE */
 	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC2_PCIE, "ATC2_PCIE", 15200);
 	t6030_replay_pulse(s->dev, s->ps, T6030_PS_ATC1_PCIE, "ATC1_PCIE", 8400);
-
-	/* I2C6 ADT tunables while I2C6 is powered */
-	i2c_np = of_find_node_by_path("/soc/i2c@289028000");
-	if (i2c_np && !of_address_to_resource(i2c_np, 0, &res))
-		i2c = ioremap_np(res.start, 0x1000);
-	of_node_put(i2c_np);
-	if (i2c) {
-		if (FIELD_GET(PS_ACTUAL, readl(s->ps + T6030_PS_I2C6)) == 0xf) {
-			for (i = 0; i < ARRAY_SIZE(i2c6); i++) {
-				writel(i2c6[i].value, i2c + i2c6[i].off);
-				readl(i2c + i2c6[i].off);
-			}
-		}
-		iounmap(i2c);
-	}
 }
 
 static void t6030_ps_auto_set(void __iomem *reg)
@@ -1927,7 +1912,7 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 		{ "clk-mux", offsetof(struct apple_sleep, clk_mux) },
 		{ "clk-perf", offsetof(struct apple_sleep, clk_perf) },
 	};
-	struct device_node *np = s->dev->of_node;
+	struct device_node *np = s->dev->of_node, *i2c_np;
 	u32 v[6];
 	unsigned int i;
 	int ret;
@@ -1987,6 +1972,11 @@ static int t6030_sleep_map_regs(struct apple_sleep *s)
 	t6030.pmp_mbox = t6030_map_node_name(s, np, "pmp-mbox");
 	t6030.dart_sep = t6030_map_phandle(s, "apple,sep-dart", 0);
 	t6030.mtp_dart = t6030_map_phandle(s, "apple,mtp-dart", 0);
+	i2c_np = of_find_node_by_path("/soc/i2c@289028000");
+	if (i2c_np) {
+		t6030.i2c6 = t6030_map_node_reg(s, i2c_np, 0);
+		of_node_put(i2c_np);
+	}
 	t6030.qblk[T6030_QBLK_PINCTRL] = t6030_map_phandle(s, "apple,pinctrl", 0);
 	t6030.qblk[T6030_QBLK_PWRGATE] = s->pwrgate;
 	static_assert(T6030_QBLK_DISP_DART1 - T6030_QBLK_DISP_DART0 == 1);
@@ -2154,6 +2144,7 @@ static void t6030_sleep_undo_regs(struct apple_sleep *s)
 
 static void t6030_sleep_after_ans(struct apple_sleep *s)
 {
+	unsigned int i;
 	u64 ack = 0;
 
 	t6030_sleep_check_stops();
@@ -2177,6 +2168,14 @@ static void t6030_sleep_after_ans(struct apple_sleep *s)
 	writel(0, s->wdt + WDT_WD1_COUNT);
 	sleep_pmu_write(s, s->soc->pmu_sleep_reg, s->soc->pmu_sleep_val);
 	t6030_last_pmu_reads(s);
+	t6030.i2c6_ps_saved = readl(s->ps + T6030_PS_I2C6);
+	t6030.i2c6_ps_staged = FIELD_GET(PS_ACTUAL, t6030.i2c6_ps_saved) == 0xf;
+	t6030.i2c6_saved = false;
+	if (t6030.i2c6 && t6030.i2c6_ps_staged) {
+		for (i = 0; i < ARRAY_SIZE(t6030_i2c6_regs); i++)
+			t6030.i2c6_regs_saved[i] = readl(t6030.i2c6 + t6030_i2c6_regs[i]);
+		t6030.i2c6_saved = true;
+	}
 	writel(T6030_LAST_I2C6, s->ps + T6030_PS_I2C6);
 	readl(s->ps + T6030_PS_I2C6);
 	t6030.notify_saved[0] = readl(s->spmi_a0 + SPMI_NOTIFY_ENABLE);
@@ -2951,6 +2950,10 @@ static void t6030_sleep_wake(struct apple_sleep *s)
 			t6030_sleep_unstage(s, t6030_auto_off[i], t6030.auto_off_saved[i]);
 	for (i = 0; i < t6030.nlowered; i++)
 		t6030_sleep_unstage(s, t6030_lowered[i], t6030.lowered_saved[i]);
+	if (t6030.i2c6_ps_staged) {
+		t6030_sleep_unstage(s, T6030_PS_I2C6, t6030.i2c6_ps_saved);
+		t6030.i2c6_ps_staged = false;
+	}
 	t6030_ps_unstage_display_off(s);
 	t6030.auto_staged = false;
 	t6030.nlowered = 0;
@@ -3003,6 +3006,16 @@ static void t6030_sleep_wake(struct apple_sleep *s)
 
 	sleep_ps_rewake_words(s, &t6030_wake_late_words, false);
 	sleep_ps_rewake_rest(s);
+	if (t6030.i2c6_saved) {
+		t6030.i2c6_saved = false;
+		if (t6030.i2c6 && FIELD_GET(PS_ACTUAL, readl(s->ps + T6030_PS_I2C6)) == 0xf) {
+			for (i = 0; i < ARRAY_SIZE(t6030_i2c6_regs); i++) {
+				writel(t6030.i2c6_regs_saved[i],
+				       t6030.i2c6 + t6030_i2c6_regs[i]);
+				readl(t6030.i2c6 + t6030_i2c6_regs[i]);
+			}
+		}
+	}
 	t6030_ps_aon_back(s);
 	t6030_ps_finish_display_off(s);
 	if (t6030.gate_dispext1_staged) {
