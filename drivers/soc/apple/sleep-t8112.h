@@ -1242,6 +1242,7 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.pwrgate_wake = { 0x000, 0x040 },
 	.pwrgate_cpm = { T8112_PWRGATE_E, T8112_PWRGATE_P },
 	.ndisp = 1,
+	.display_legacy_no_wake = true,
 	.nmcc = 4,
 	.pmu_usid = 0xe,
 	/* Stowe PMU on nub-spmi0:0e (info-leg_scrpad = 0xf700, boot-stage = 0xf701). */

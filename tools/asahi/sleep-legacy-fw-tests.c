@@ -31,6 +31,7 @@ struct apple_sleep_domains {
 struct apple_sleep_soc {
 	unsigned int ndisp;
 	bool display_power_dt;
+	bool display_legacy_no_wake;
 	bool gp_host_apart;
 	const void *regions;
 	struct apple_sleep_domains ps;
@@ -110,7 +111,8 @@ int main(void)
 {
 	struct device_node sleep_np = { .name = "sleep", .available = true };
 	struct device dev = { .of_node = &sleep_np };
-	struct apple_sleep_soc soc = { .ndisp = 1 };
+	struct apple_sleep_soc soc = { .ndisp = 1, .display_legacy_no_wake = true };
+	struct apple_sleep_soc t6000_soc = { .ndisp = 1 };
 	struct device_node disp, gpu;
 	struct apple_sleep s;
 
@@ -160,7 +162,20 @@ int main(void)
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
 
+	/* SoC with working 13.x DCP wake path (e.g. T6000, display_legacy_no_wake = false): unaffected. */
+	disp.available = true;
+	disp.has_fw_compat = true;
+	disp.fw_compat[0] = 13;
+	disp.fw_compat[1] = 5;
+	disp.fw_compat[2] = 0;
+	s.soc = &t6000_soc;
+	s.gpu_np = NULL;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 0);
+	assert(warn_count == 0);
+
 	/* Newer SoC (no gpu_np tracked, 27.0 display): unaffected. */
+	s.soc = &soc;
 	disp.available = true;
 	disp.fw_compat[0] = 27;
 	disp.fw_compat[1] = 0;

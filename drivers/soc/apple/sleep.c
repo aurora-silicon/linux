@@ -705,6 +705,11 @@ struct apple_sleep_soc {
 	 * it. A dry run leaves it running and doesn't count it among the refusals.
 	 */
 	bool display_no_restart;
+	/*
+	 * Legacy (< 14) internal display firmware has no deep-sleep wake restart path on this SoC:
+	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14.
+	 */
+	bool display_legacy_no_wake;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -8523,10 +8528,10 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	}
 
 	/*
-	 * Legacy 12.x/13.x display firmware has no deep-sleep wake restart path: the commit
-	 * stops the coprocessor cold and the panel stays off until reboot.
+	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
+	 * the commit stops the coprocessor cold and the panel stays off until reboot.
 	 */
-	if (disp && of_device_is_available(disp) &&
+	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
 	    fw[0] < 14) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",

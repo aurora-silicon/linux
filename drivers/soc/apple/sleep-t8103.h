@@ -1773,6 +1773,7 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.cluster_cpu = { T8103_CLUSTER_E, T8103_CLUSTER_P },
 	.ncluster_cpu = 2,
 	.ndisp = 1,
+	.display_legacy_no_wake = true,
 	.stray = t8103_stray,
 	.nstray = ARRAY_SIZE(t8103_stray),
 	.pmu_usid = T8103_PMU_USID,
