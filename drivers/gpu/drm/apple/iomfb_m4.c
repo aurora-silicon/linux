@@ -416,8 +416,6 @@ static void iomfb_m4_ext_afk_block_tx(struct iomfb_m4 *dcp, unsigned int count);
 
 static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 {
-	/* Pairs with smp_store_release() in dptxep_init_desktop(). */
-	struct apple_dcp_afkep *dptxep = smp_load_acquire(&dcp->owner->dptxep);
 	unsigned long flags;
 	bool first;
 
@@ -438,8 +436,6 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 		dev_err(dcp->dev, "Retained DCP session quarantined: %d\n", error);
 	complete_all(&dcp->reply);
 	dcp_m4_runtime_wake(dcp);
-	if (dptxep)
-		wake_up_all(&dptxep->service_wq);
 }
 
 static int dcp_m4_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -6216,26 +6212,6 @@ static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *dcp, bool replay)
 		afk_resume_rx(iomfb_m4_ext_afk_ep(dcp, i), replay);
 }
 
-static bool iomfb_m4_ext_dptx0_started(struct iomfb_m4 *dcp, u32 gen)
-{
-	struct dptx_port *port = &dcp->owner->dptxport[0];
-	struct apple_epic_service *service;
-
-	if (!dptx_service_available(port))
-		return false;
-	service = READ_ONCE(port->service);
-	return service && READ_ONCE(service->power_gen) == gen &&
-	       READ_ONCE(service->started);
-}
-
-static bool iomfb_m4_ext_dptx0_ready(struct iomfb_m4 *dcp,
-				     struct apple_dcp_afkep *dptxep, u32 gen)
-{
-	return READ_ONCE(dcp->error) ||
-	       READ_ONCE(dptxep->compact_start_err) ||
-	       iomfb_m4_ext_dptx0_started(dcp, gen);
-}
-
 static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r)
 {
 	if (!r)
@@ -6257,65 +6233,29 @@ static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r)
 		r->ext_win[i].on_screen = false;
 }
 
+/*
+ * The CPU came from reset, but its firmware goes on with the image it kept:
+ * the AFK endpoints and the DPTX port services on them are as they were, and
+ * are not announced again. A sink's AV service is, once its link is back.
+ */
 static int iomfb_m4_ext_reset_finish(struct iomfb_m4 *dcp)
 {
 	struct apple_dcp_afkep *dptxep =
 		iomfb_m4_ext_afk_ep(dcp, ARRAY_SIZE(dcp->probe_ep));
-	bool wait_dptx = dptxep && READ_ONCE(dptxep->compact);
 	unsigned long flags;
-	u32 gen;
 
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	dcp->ext_avserv = NULL;
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
 	dcp_m4_ext_reset_swap_state(dcp->runtime);
-	if (dptxep) {
+	if (dptxep)
 		afk_compact_orphans_drop(dptxep);
-		spin_lock_irqsave(&dptxep->lock, flags);
-		WRITE_ONCE(dptxep->compact_start_err, 0);
-		spin_unlock_irqrestore(&dptxep->lock, flags);
-	}
 	WRITE_ONCE(dcp->owner->t8132_release_late, false);
-	gen = READ_ONCE(dcp->owner->afk_power_gen) + 1;
-	WRITE_ONCE(dcp->owner->afk_power_gen, gen);
-	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
-		struct apple_dcp_afkep *ep = iomfb_m4_ext_afk_ep(dcp, i);
-
-		if (ep) {
-			afk_compact_rx_reset(ep);
-			WRITE_ONCE(ep->compact_rebind_gen, gen);
-		}
-	}
-	for (unsigned int i = 0; i < ARRAY_SIZE(dcp->owner->dptxport); i++) {
-		struct dptx_port *port = &dcp->owner->dptxport[i];
-
-		if (wait_dptx) {
-			/* Pairs with smp_load_acquire() in dptx_service_available(). */
-			smp_store_release(&port->enabled, false);
-			WRITE_ONCE(port->connected, false);
-			reinit_completion(&port->enable_completion);
-		}
-		WRITE_ONCE(port->rebind_allowed, true);
-	}
-	/* Replay new-session AFK words deferred during retained wake once RTKit is ON. */
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_compact_rx_reset(iomfb_m4_ext_afk_ep(dcp, i));
+	/* Replay AFK words deferred during retained wake once RTKit is ON. */
 	iomfb_m4_ext_afk_resume_rx(dcp, true);
-	if (wait_dptx) {
-		long left = wait_event_timeout(dptxep->service_wq,
-					       iomfb_m4_ext_dptx0_ready(dcp, dptxep, gen),
-					       msecs_to_jiffies(1000));
-		int err;
-
-		afk_flush_rx(dptxep);
-		err = READ_ONCE(dcp->error);
-		if (!err)
-			err = READ_ONCE(dptxep->compact_start_err);
-		if (err)
-			return err;
-		if (!iomfb_m4_ext_dptx0_started(dcp, gen))
-			return left ? -EIO : -ETIMEDOUT;
-	} else {
-		afk_flush_rx(dptxep);
-	}
+	afk_flush_rx(dptxep);
 	return READ_ONCE(dcp->error);
 }
 
@@ -6443,24 +6383,11 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	}
 	if (ret)
 		goto unwind;
-	/*
-	 * Publish ext_idle_stopped before clearing port->enabled so route
-	 * selection never observes a gap while the DCP transitions to idle.
-	 */
-	smp_store_release(&dcp->ext_idle_stopped, runtime);
-	/* The restarted firmware announces the sink's AV and DPTX services anew. */
+	WRITE_ONCE(dcp->ext_idle_stopped, runtime);
+	/* The restarted firmware announces the sink's AV service anew. */
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	dcp->ext_avserv = NULL;
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
-	if (dcp->owner->dptxep && READ_ONCE(dcp->owner->dptxep->compact)) {
-		for (unsigned int i = 0; i < ARRAY_SIZE(dcp->owner->dptxport); i++) {
-			struct dptx_port *port = &dcp->owner->dptxport[i];
-
-			/* Pairs with smp_load_acquire() in dptx_service_available(). */
-			smp_store_release(&port->enabled, false);
-			WRITE_ONCE(port->connected, false);
-		}
-	}
 	dcp->gate_cycles++;
 	dcp->gate_off_us = ktime_us_delta(ktime_get(), start);
 	if (runtime) {
@@ -6589,7 +6516,7 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 	}
 	dcp->ext_stopped = false;
 	if (!ret) {
-		step = "DPTX ready";
+		step = "AFK resume";
 		ret = iomfb_m4_ext_reset_finish(dcp);
 	}
 	if (!ret) {
@@ -6709,6 +6636,14 @@ void iomfb_m4_ext_idle_kick(struct apple_dcp *owner)
 	dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
 	iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
 	mutex_unlock(&dcp->lock);
+}
+
+/* An external DCP whose session was quarantined: no display until a reboot. */
+bool iomfb_m4_ext_failed(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	return dcp && dcp->external && READ_ONCE(dcp->error);
 }
 
 bool iomfb_m4_ext_route_ready(struct apple_dcp *owner)

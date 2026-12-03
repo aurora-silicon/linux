@@ -41,6 +41,8 @@ extern "C" {
     fn asahi_g16_clpc_gpu_set_busy(gpu: *mut c_void, permille: core::ffi::c_uint);
     fn asahi_g16_clpc_gpu_clear_busy(gpu: *mut c_void);
     fn asahi_g16_clpc_gpu_put(gpu: *mut c_void);
+    fn asahi_g16_cooling_arm_startup(cooling: *mut core::ffi::c_void) -> bool;
+    fn asahi_g16_cooling_startup_poll_ms(cooling: *const core::ffi::c_void) -> u32;
     fn asahi_g16_cooling_register(dev: *mut c_void) -> *mut c_void;
     fn asahi_g16_cooling_unregister(cooling: *mut c_void);
     fn asahi_g16_cooling_has_pmp(cooling: *const c_void) -> bool;
@@ -330,6 +332,17 @@ impl Power {
             self.clpc.set_active(false);
         }
         self.clpc.clear_busy();
+    }
+
+    /// Arm the PMP startup check before autonomous GPU idle can stop its notifications.
+    pub(crate) fn arm_startup_sampling(&mut self) -> bool {
+        // SAFETY: the cooling object is live and the firmware state is still unpublished.
+        unsafe { asahi_g16_cooling_arm_startup(self.cooling.inner.as_ptr()) }
+    }
+
+    pub(crate) fn startup_poll_ms(&self) -> u32 {
+        // SAFETY: Cooling owns this allocation and the device mutex serializes the policy.
+        unsafe { asahi_g16_cooling_startup_poll_ms(self.cooling.inner.as_ptr()) }
     }
 
     /// Whether the CLPC floor is held across an idle gap awaiting expiry.

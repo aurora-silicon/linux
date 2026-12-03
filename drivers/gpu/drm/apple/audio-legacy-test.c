@@ -682,6 +682,8 @@ static void dcpaud_legacy_plugged_close_unplug_reopen_vmalloc(struct kunit *test
 #if IS_ENABLED(CONFIG_DMADEVICES)
 	KUNIT_ASSERT_EQ(test, kunit_platform_driver_register(test, &dcpaud_legacy_dma_driver), 0);
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, dma_pdev), 0);
+	/* As on apple-sio: keeps dmaengine_get() users (async_tx) off the channel */
+	dma_cap_set(DMA_PRIVATE, t->dma.cap_mask);
 	dma_cap_set(DMA_SLAVE, t->dma.cap_mask);
 	dma_cap_set(DMA_CYCLIC, t->dma.cap_mask);
 	t->dma.directions = BIT(DMA_MEM_TO_DEV);

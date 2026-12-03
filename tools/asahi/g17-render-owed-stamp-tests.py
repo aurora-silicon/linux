@@ -389,6 +389,9 @@ pub struct Vm(u64);
 impl Vm { fn id(&self) -> u64 { self.0 } }
 pub struct Context { vm: Vm, id: u32 }
 impl Context {
+    // A parked replay holds the context's render-active count (#3429); nothing here reads it.
+    fn inc_render_active(&self) {}
+    fn dec_render_active(&self) {}
     fn vm(&self) -> &Vm { &self.vm }
     fn id(&self) -> u32 { self.id }
 }
@@ -558,6 +561,12 @@ fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
 
 ''' + item(render_src, 'struct Active {') + r'''
 
+''' + '\n'.join(item(render_src, sig) for sig in [
+    'struct ParkedReplay {',
+    'impl ParkedReplay {',
+    'impl Drop for ParkedReplay {',
+]) + r'''
+
 pub struct Pair {
     slot: u8,
     qids: [u8; 2],
@@ -568,7 +577,7 @@ pub struct Pair {
     collateral_at: Option<u64>,
     prepared: Option<Prepared>,
     active: Tracker<Active>,
-    replay: Tracker<Arc<Packet>>,
+    replay: Tracker<ParkedReplay>,
     replay_since: Option<u64>,
     published_completions: Option<[u64; 2]>,
     memory: RenderMemory,
