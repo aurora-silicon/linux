@@ -108,6 +108,16 @@ properties:
       running across the commit and restored on wake, so the muxes can switch
       back to them.
 
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC's sleep path. On a SoC whose
+      sleep data the driver still marks untested, deep sleep is then offered,
+      is the default and commits, with no opt-in. Without it, such a SoC's
+      deep sleep is offered only on request and stops before the commit
+      unless that is requested too.
+
 required:
   - compatible
   - reg

@@ -11,10 +11,16 @@
 
 #include "t8122.dtsi"
 #include "t8122-j613-j615.dtsi"
+#include "t8122-j613-qspi.dtsi"
 
 / {
 	compatible = "apple,j613", "apple,t8122", "apple,arm-platform";
 	model = "Apple MacBook Air (13-inch, M3, 2024)";
+};
+
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2: CPU copy 21 -> 92 GB/s. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
 &dcp {
@@ -145,4 +151,38 @@
 /* The J613 MTP firmware cannot be restarted once quiesced: hand it over running. */
 &mtp {
 	apple,rtkit-keep-running;
+};
+
+/* SWDF/SWUF can stay busy without end on these controllers. */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+&hpm5 {
+	apple,no-data-role-swap;
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
 };

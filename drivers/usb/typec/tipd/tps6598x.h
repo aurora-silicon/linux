@@ -416,9 +416,6 @@ struct tps6598x {
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
-	/* The unlock key of a replug queued for a kept attach (cd321x_replug_kept_attach()). */
-	u8 kept_attach_key[4];
-	bool kept_attach_replug;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
@@ -508,6 +505,10 @@ struct cd321x_status {
 };
 
 struct cd321x {
+	struct notifier_block session_pm;
+	bool session_pm_registered;
+	bool session_pm_armed;
+	bool session_closed;
 	struct tps6598x tps;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
@@ -555,6 +556,8 @@ struct cd321x {
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
 	bool macos_detached;
+	/* The first running update already checked for a missing partner. */
+	bool macos_boot_detach_done;
 	/* A poll asked for a read for a plug state not applied, and which state */
 	bool poll_revalidated;
 	bool poll_revalidated_plug;
@@ -621,6 +624,7 @@ int tipd_init(struct tps6598x *tps);
 void tipd_remove(struct tps6598x *tps);
 bool tipd_replug_supported(struct tps6598x *tps);
 int tipd_replug_request(struct tps6598x *tps, u8 seconds);
+void tipd_shutdown(struct tps6598x *tps);
 int tipd_prepare(struct device *dev);
 void tipd_complete(struct device *dev);
 int tipd_suspend(struct tps6598x *tps);
@@ -650,6 +654,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
 		       u32 *data_status);
 void cd321x_revalidate(struct tps6598x *tps);
+int cd321x_cold_reset(struct tps6598x *tps);
 void tipd_usb_wake(struct tps6598x *tps, bool asleep);
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
 			  size_t in_len, const u8 *in_data,
@@ -679,6 +684,7 @@ static inline void tipd_debugfs_exit(void) { }
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct device_node;
+int tipd_board_lock_key(const char *compatible, u8 key[4]);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
@@ -688,6 +694,7 @@ void cd321x_stop_work(struct cd321x *cd321x);
 int cd321x_reboot_close(struct cd321x *cd321x);
 int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
+int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
