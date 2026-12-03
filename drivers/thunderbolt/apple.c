@@ -110,6 +110,7 @@
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
@@ -4622,6 +4623,34 @@ static int apple_cio_sleep_release_displays(struct apple_cio *acio, bool pause)
 	return hweight32(asked);
 }
 
+/*
+ * Asked before a deep sleep starts. The PCIe functions behind this port that the teardown
+ * can't remove (a driver it doesn't remove, or a disk in use) would have it refuse that sleep
+ * at PM_SUSPEND_PREPARE; s2idle keeps the port and its functions up.
+ */
+static bool apple_cio_deep_vetoed(struct device *dev)
+{
+	struct apple_cio *acio = dev_get_drvdata(dev);
+	struct platform_device *pcie;
+	int ret = 0;
+
+	guard(mutex)(&acio->lock);
+	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
+		return false;
+	guard(mutex)(&acio->pcie_tunnel_lock);
+	if (!READ_ONCE(acio->pcie_tunnel_requested) && !acio->pcie_tunnel_populated)
+		return false;
+	pcie = apple_cio_find_pcie_tunnel(acio);
+	if (pcie) {
+		ret = apple_pcie_tunnel_removable(&pcie->dev, false);
+		put_device(&pcie->dev);
+	}
+	if (ret)
+		dev_info(dev, "PCIe devices behind this port can't be removed for a deep sleep (%d)\n",
+			 ret);
+	return ret;
+}
+
 static int apple_cio_sleep_teardown(struct apple_cio *acio)
 {
 	ktime_t start = ktime_get(), stop;
@@ -5111,6 +5140,13 @@ static int apple_cio_probe(struct platform_device *pdev)
 		acio->hw = &apple_cio_t8103_hw;
 	if (!acio->hw)
 		return -EINVAL;
+
+	/* A deep sleep takes this port down, and its teardown may refuse that. */
+	if (acio->hw->sleep_removes_domains && !acio->hw->strict_power_cycle) {
+		ret = devm_apple_sleep_deep_veto(dev, apple_cio_deep_vetoed);
+		if (ret)
+			return ret;
+	}
 
 	acio->type7 = acio->hw->type7;
 	if (acio->type7 &&

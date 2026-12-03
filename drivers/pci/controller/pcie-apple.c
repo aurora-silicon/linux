@@ -7193,6 +7193,41 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 }
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_remove_orderly);
 
+/**
+ * apple_pcie_tunnel_removable - whether apple_pcie_tunnel_remove_orderly() would remove now
+ * @dev: the tunnelled host
+ * @in_use_too: also when a disk below it is open
+ *
+ * Changes nothing, and doesn't wait: a disk that udev holds open for a moment counts as in
+ * use. Returns 0, or the error apple_pcie_tunnel_remove_orderly() would return.
+ */
+int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie_tunnel_use use = { .bridge = bridge };
+	struct apple_pcie *pcie;
+	const char *other = NULL;
+
+	if (!bridge || !bridge->bus)
+		return -ENODEV;
+	pcie = pci_host_bridge_priv(bridge);
+	if (!pcie->hw->tunneled)
+		return -EINVAL;
+
+	pci_lock_rescan_remove();
+	if (!pcie->bus_stopped) {
+		pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, &other);
+		if (!other && !in_use_too)
+			pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, &use);
+	}
+	pci_unlock_rescan_remove();
+
+	if (other)
+		return -EOPNOTSUPP;
+	return use.open ? -EBUSY : 0;
+}
+EXPORT_SYMBOL_GPL(apple_pcie_tunnel_removable);
+
 /*
  * Bring the tunneled host back after apple_pcie_tunnel_quiesce(). The ports
  * need the restart that resume performs, and the hierarchy below them has to be
