@@ -177,6 +177,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 524 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
+		dma-coherent;
 		power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_mpm>,
 				<&ps_ane_td>, <&ps_ane_base>;
 		apple,ane-type = <0xb0>;

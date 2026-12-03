@@ -22,6 +22,8 @@ use kernel::{prelude::*, sync::Arc};
 use crate::g17::fw::m5::initdata::Board;
 
 pub(super) const RECORDS: usize = 32;
+// The render template tracks each descriptor slot by `ordinal % RING_SLOTS`.
+const _: () = assert!(fw::render_template::RING_SLOTS == RECORDS);
 pub(super) const TA_BYTES: usize = 0x14000;
 pub(super) const FRAGMENT_BYTES: usize = 0x48000;
 pub(super) const GRAPH_SIZE: usize = 0x1c000;
@@ -39,9 +41,12 @@ const M5_USAGE_PAIR_BYTES: usize = 2 * M5_USAGE_BYTES;
 /// in its slot ([`crate::g17::fw::Variant::lead_commands`]).
 pub(super) const LEAD: usize = 0xc0;
 const DEPTH: usize = queues::RENDER_DEPTH as usize;
-/// Offsets of the priority pair and the policy word in a queue record.
-const PRIORITY: usize = core::mem::offset_of!(queue::QueueRecord, priority);
-const POLICY: usize = core::mem::offset_of!(queue::QueueRecord, policy);
+/// The G17P queue records at the start of a queue-state object, one per QID, in whole pages.
+const RECORD_BYTES: usize = ((fw::kick::QID_MAX as usize + 1) * size_of::<queue::QueueRecord>())
+    .next_multiple_of(mmu::UAT_PGSZ);
+static_assert!(RECORD_BYTES <= POINTERS[0]);
+/// Offset of the work slot in a G17P queue record.
+const WORK_SLOT: usize = core::mem::offset_of!(queue::QueueRecord, unk_38);
 
 struct Aliases {
     client: mmu::KernelMapping,
@@ -104,6 +109,9 @@ pub(super) struct Graph {
     pub(super) owners: [Option<u64>; RECORDS],
     /// Host words of the pointer blocks in this firmware build.
     pub(super) pointers: fw::variant::PointerLayout,
+    /// The work slot both G17P queue records carry, once written for the graph's first
+    /// publication. It never changes after that (see `Memory::bind_work_slot`).
+    pub(super) work_slot: Option<u32>,
     m5: bool,
 }
 impl Graph {
@@ -146,14 +154,19 @@ impl Graph {
             context.vm(),
             TA_BYTES..TA_BYTES + FRAGMENT_BYTES,
         )?) };
-        // Both firmware and host write queue records (in-place retargeting and
-        // work-slot binding on G17P, and zeroing on pool reuse everywhere). Keep
-        // the whole queue-state object uncached while retaining it in the pool.
+        // Firmware-cached G17 lines are not coherent with host stores and cannot be flushed, so
+        // the host never stores to a cached line the firmware may hold. On G17P the queue
+        // records are cached: the host writes each record below, and its work slot before the
+        // graph's first kick (`Memory::bind_work_slot`), never after a kick named it; another
+        // context gets its own graph rather than a retargeted one. The firmware's copy of every
+        // host word is then the value in memory. The pool retains cached queue records until
+        // firmware stop and falls back to uncached allocations once full. The pointer blocks,
+        // job list and item rings stay uncached, as does the whole object on M5.
         let mut queues = pool.allocate(
             alloc,
             Family::QueueState,
             GRAPH_SIZE,
-            0,
+            if m5 { 0 } else { RECORD_BYTES },
             prot,
             CpuMap::WriteCombined,
         )?;
@@ -204,6 +217,7 @@ impl Graph {
             support,
             owners: [None; RECORDS],
             pointers,
+            work_slot: None,
             m5,
         })
     }
@@ -405,6 +419,10 @@ impl Generation {
     }
 }
 
+/// G17P fragment status page holds a single 64-bit status word at +0;
+/// clear the first 64-byte cache line rather than all 16 KiB of WC storage.
+const FRAGMENT_STATUS_CLEAR_BYTES: usize = 64;
+
 pub(super) struct NeoGeneration {
     deflake: mmu::KernelMapping,
     fragment_client: mmu::KernelMapping,
@@ -488,7 +506,7 @@ impl NeoGeneration {
             // and unpublished; no prior command can access it until reassigned.
             unsafe { viewport.apply(&mut *destination) };
         }
-        self.fragment.bytes_mut().fill(0);
+        self.fragment.bytes_mut()[..FRAGMENT_STATUS_CLEAR_BYTES].fill(0);
         self.ordinal = Some(ordinal);
         Ok(())
     }
@@ -525,6 +543,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
+    render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
     /// The M5 board ([`crate::g17::Shared::m5_board`]); `None` off M5.
@@ -633,6 +652,11 @@ impl Memory {
             // SAFETY: The entire value was initialized above.
             Some(unsafe { workspace.assume_init() })
         } else { None };
+        let render_template = if m5 {
+            None
+        } else {
+            Some(fw::render_template::TemplateSlot::new_box()?)
+        };
         let fragment_view = if m5 { None } else { Some(graph.descriptors.map_range(
             vm,
             TA_BYTES..TA_BYTES + mmu::UAT_PGSZ,
@@ -657,6 +681,7 @@ impl Memory {
                 _fragment_view: fragment_view,
                 registers: registers,
                 m5_workspace,
+                render_template,
                 context,
                 installed_pool: None,
                 board,
@@ -842,18 +867,24 @@ impl Memory {
         {
             return Err(EINVAL);
         }
+        let template = self.render_template.as_deref_mut().ok_or(EIO)?;
         // SAFETY: Both complete integer-only views lie in the retained mapping,
         // are aligned and disjoint. The full ordinal has an exclusive slot
         // claim and no producer refers to this command yet.
-        unsafe {
-            (&mut *tiling).write(args)?;
-            let fragment = &mut *fragment;
-            fragment.write(args)?;
-            // Kick entries bind the arrays embedded in this descriptor
-            // (register_bindings); the client register page is never read.
-            for array in &fragment.descriptor.arrays {
-                array.entries.get(..(array.size & 0xffff) as usize).ok_or(EINVAL)?;
-            }
+        let path = unsafe {
+            fw::render_template::encode(
+                &mut *tiling,
+                &mut *fragment,
+                args,
+                template,
+            )?
+        };
+        if let fw::render_template::Path::Mismatch { stage, offset } = path {
+            kernel::pr_warn_once!(
+                "G17: a render descriptor template differed from the full encoding (stage {}, byte {:#x}); such renders encode in full\n",
+                stage,
+                offset
+            );
         }
         Ok(())
     }
@@ -976,6 +1007,10 @@ impl Memory {
 }
 
 impl Memory {
+    /// Binds `ordinal`'s commands to work slot `slot`. On G17P both queue records carry the slot
+    /// as well. They are firmware-cached, so it is written only for the graph's first
+    /// publication, before any kick names them; every later publication must use the same slot,
+    /// which the context's render channel keeps for this pair ([`Graph::work_slot`]).
     pub(super) fn bind_work_slot(&mut self, ordinal: u64, qids: [u8; 2], slot: u32) -> Result {
         if slot >= 4 || !self.owns(ordinal) {
             return Err(EINVAL);
@@ -983,14 +1018,19 @@ impl Memory {
         if self.graph.m5 {
             return fw::m5::render_assembly::bind_work_slot(self.graph.m5_storage(ordinal)?, slot);
         }
-        let queues = [
-            self.graph
-                .queues
-                .word(usize::from(qids[1]) * size_of::<queue::QueueRecord>() + 0x38)?,
-            self.graph
-                .queues
-                .word(usize::from(qids[0]) * size_of::<queue::QueueRecord>() + 0x38)?,
-        ];
+        match self.graph.work_slot {
+            Some(bound) if bound != slot => return Err(EINVAL),
+            Some(_) => {}
+            None => {
+                for qid in [qids[1], qids[0]] {
+                    self.graph
+                        .queues
+                        .word(self.graph.queue_offset(qid) + WORK_SLOT)?
+                        .store(slot, Ordering::Relaxed);
+                }
+                self.graph.work_slot = Some(slot);
+            }
+        }
         let ta = self
             .graph
             .descriptors
@@ -1001,9 +1041,6 @@ impl Memory {
             .descriptors
             .pointer(self.graph.offset(1, ordinal), size_of::<abi::FragmentSlot>())?
             .cast::<abi::FragmentSlot>();
-        for word in queues {
-            word.store(slot, Ordering::Relaxed);
-        }
         // SAFETY: The generation owns these prepared, unpublished POD views.
         // Packed fields are assigned by value without an unaligned reference.
         unsafe {
@@ -1014,88 +1051,27 @@ impl Memory {
         Ok(())
     }
 
-    /// Retargets both retired queue records to `context`. A context of another
-    /// scheduling profile also replaces the priority and policy words, after
-    /// the owner fields; the same profile leaves them untouched.
-    /// `rewrite`: store the M5 records even when their host-owned words
-    /// already name `context`; without it that no-op read-modify-write, which
-    /// would also store back firmware-owned words of a possibly running queue,
-    /// is skipped. G17P always retargets.
-    pub(super) fn set_owner(&self, qids: [u8; 2], context: &Context, rewrite: bool) -> Result {
-        if self.graph.m5 {
-            let records = qids.map(|qid| self.graph.queues.pointer(self.graph.queue_offset(qid),
-                size_of::<fw::m5::queue::QueueRecord>()));
-            let [first, second] = records;
-            let pointers = [first?, second?].map(|p| p.cast::<fw::m5::queue::QueueRecord>());
-            // SAFETY: Both complete records are in bounds. The caller owns
-            // retired queues exclusively; build both updates before storing.
-            unsafe {
-                let mut values = pointers.map(|p| p.read_unaligned());
-                if !rewrite {
-                    let mut named = true;
-                    for value in &values {
-                        named &= value.names_owner(context.work_head_va(), context.scheduler_va(),
-                            context.owner_pid(), context.policy())?;
-                    }
-                    if named {
-                        return Ok(());
-                    }
-                }
-                for value in &mut values {
-                    value.set_compute_owner(context.work_head_va(), context.scheduler_va(),
-                        context.owner_pid(), context.policy())?;
-                }
-                for (pointer, value) in pointers.into_iter().zip(values) {
-                    pointer.write_unaligned(value);
-                }
-            }
-            core::sync::atomic::fence(Ordering::Release);
-            return Ok(());
+    /// Whether both queue records name `context`. A graph is kept only for the context its
+    /// records were written for, so a rebind never retargets them in place.
+    pub(super) fn names_owner(&self, qids: [u8; 2], context: &Context) -> Result<bool> {
+        let (job_list, scheduler, pid, policy) = (context.work_head_va(), context.scheduler_va(),
+            context.owner_pid(), context.policy());
+        let mut named = true;
+        for qid in qids {
+            let at = self.graph.queue_offset(qid);
+            named &= if self.graph.m5 {
+                let record = self.graph.queues.pointer(at, size_of::<fw::m5::queue::QueueRecord>())?;
+                // SAFETY: The complete record is in bounds; it is copied out by value.
+                unsafe { record.cast::<fw::m5::queue::QueueRecord>().read_unaligned() }
+                    .names_owner(job_list, scheduler, pid, policy)?
+            } else {
+                let record = self.graph.queues.pointer(at, size_of::<queue::QueueRecord>())?;
+                // SAFETY: As above.
+                unsafe { record.cast::<queue::QueueRecord>().read_unaligned() }
+                    .names_owner(job_list, scheduler, pid, policy)
+            };
         }
-        let offsets = qids.map(|qid| usize::from(qid) * size_of::<queue::QueueRecord>());
-        let base = self.graph.queues.pointer(0, GRAPH_SIZE)?;
-        // Check every field before the first update, retaining the required
-        // job-head pair, PID pair, then packed scheduler-pointer pair order.
-        for at in offsets {
-            self.graph.queues.pointer(at + 0x10, 8)?;
-            self.graph.queues.pointer(at + 0x48, 4)?;
-            self.graph.queues.pointer(at + 0x9c, 8)?;
-            self.graph.queues.pointer(at + PRIORITY, 8)?;
-            self.graph.queues.pointer(at + POLICY, 4)?;
-        }
-        let policy = context.policy();
-        // SAFETY: Both queues are retired before retargeting. Complete byte
-        // views were checked above; packed scheduler words use unaligned stores.
-        unsafe {
-            for at in offsets {
-                base.add(at + 0x10)
-                    .cast::<u64>()
-                    .write_unaligned(context.work_head_va());
-            }
-            for at in offsets {
-                base.add(at + 0x48)
-                    .cast::<u32>()
-                    .write_unaligned(context.owner_pid());
-            }
-            for at in offsets {
-                base.add(at + 0x9c)
-                    .cast::<u64>()
-                    .write_unaligned(context.scheduler_va());
-            }
-            for at in offsets {
-                let words = base.add(at + PRIORITY).cast::<[u32; 2]>();
-                let priority = [u32::from(policy.priority()); 2];
-                if words.read_unaligned() != priority {
-                    words.write_unaligned(priority);
-                }
-                let word = base.add(at + POLICY).cast::<u32>();
-                if word.read_unaligned() != u32::from(policy.policy()) {
-                    word.write_unaligned(u32::from(policy.policy()));
-                }
-            }
-        }
-        core::sync::atomic::fence(Ordering::Release);
-        Ok(())
+        Ok(named)
     }
 }
 

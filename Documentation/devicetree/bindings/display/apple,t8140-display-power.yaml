@@ -23,6 +23,7 @@ properties:
           - apple,t6030-display-power
           - apple,t6030-dispext-power
           - apple,t8103-display-power
+          - apple,t8122-display-power
           - apple,t6041-display-power
           - apple,t8132-display-power
           - apple,t8140-display-power
@@ -130,7 +131,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t6030-display-power
+            enum:
+              - apple,t6030-display-power
+              - apple,t8122-display-power
     then:
       properties:
         reg:

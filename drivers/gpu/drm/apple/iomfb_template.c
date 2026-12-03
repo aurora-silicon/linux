@@ -639,10 +639,6 @@ DCP_THUNK_INOUT(dcp_pipe_cfg_414, dcpep_pipe_cfg_414, u64, u64);
 DCP_THUNK_OUT(dcp_pipe_query_478, dcpep_pipe_query_478, u32);
 DCP_THUNK_OUT(dcp_pipe_query_474, dcpep_pipe_query_474, u32);
 DCP_THUNK_IN(dcp_pipe_set_476, dcpep_pipe_set_476, u32);
-/* Built for 27.0 too, which still dispatches it as A500; the sleep checks the build has it. */
-#if DCP_FW_VER <= DCP_FW_VERSION(27, 0, 0)
-DCP_THUNK_IN(dcp_unnamed_500, dcpep_unnamed_500, u32);
-#endif
 #endif
 DCP_THUNK_INOUT(dcp_set_brightness_correction, iomfbep_set_brightness_correction, u32, u32);
 
@@ -2864,6 +2860,7 @@ int DCP_FW_NAME(iomfb_s2r_500)(struct apple_dcp *dcp)
 	struct dcp_wait_cookie *cookie;
 	unsigned long left;
 	u32 val = 0xaaaa0000;
+	int ret;
 
 	cookie = kzalloc_obj(*cookie);
 	if (!cookie)
@@ -2873,7 +2870,13 @@ int DCP_FW_NAME(iomfb_s2r_500)(struct apple_dcp *dcp)
 	/* increase refcount to ensure the receiver has a reference */
 	kref_get(&cookie->refcount);
 
-	dcp_unnamed_500(dcp, false, &val, dcp_s2r_500_done, cookie);
+	ret = dcp_push_try(dcp, false, &dcp_methods[dcpep_unnamed_500],
+			   sizeof(val), 0, &val, dcp_s2r_500_done, cookie);
+	if (ret) {
+		kref_put(&cookie->refcount, release_wait_cookie);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		return ret;
+	}
 
 	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
 	kref_put(&cookie->refcount, release_wait_cookie);
@@ -3779,6 +3782,18 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 		if (carries)
 			dcp_swap_set_brightness(&DCP_FW_SWAP(dcp).swap, nits);
 		dcp_edr_prepare(dcp, &DCP_FW_SWAP(dcp).swap, carries, nits);
+	} else if (xchg(&dcp->brightness.update, false)) {
+		struct DCP_FW_NAME(dcp_swap) *swap = &DCP_FW_SWAP(dcp).swap;
+		u64 nits;
+
+		/* An external display's chosen level (dcp_ext_backlight_nits()). */
+		if (dcp_ext_backlight_nits(dcp, &nits)) {
+			swap->bl_update = 1;
+			put_unaligned_le64(nits, &swap->bl_nits);
+		} else if (dcp->connector && READ_ONCE(dcp->connector->bl_level) >= 0) {
+			/* DisplayAttributes may still be on their way. */
+			smp_store_release(&dcp->brightness.update, true);
+		}
 	}
 #endif
 	trace_iomfb_swap_submit(dcp, resp->swap_id);
@@ -4985,8 +5000,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
-	/* The shared ramp is encoded after swap_start, at submission time. */
-	dcp->brightness.update = false;
+	/*
+	 * The shared ramp is encoded after swap_start, at submission time.
+	 * An external display's level is too: dcp_swap_started() takes the
+	 * flag then, so leave it set for one.
+	 */
+	if (dcp_has_panel(dcp))
+		dcp->brightness.update = false;
 #else
 	/* update brightness if changed */
 	update_brightness = dcp_has_panel(dcp) && dcp->brightness.update;
