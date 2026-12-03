@@ -216,6 +216,12 @@ struct apple_nvme_iod {
 	struct scatterlist *sg;
 	bool irq_counted;
 	/*
+	 * The TCB of this request holds an AES key and IV, to be scrubbed when
+	 * the request is unmapped. Kept here so that a completion does not
+	 * have to read the TCB from coherent memory to find out.
+	 */
+	bool tcb_aes;
+	/*
 	 * The NVMMU reported that this request's TCB was not invalidated: the
 	 * TCB may still authorize DMA to its buffers and PRP lists. The request
 	 * stays in flight, never completed, until a controller stop is counted
@@ -915,6 +921,7 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 				  struct request *req)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
 	u32 tag = nvme_tag_from_cid(cmd->common.command_id);
 	struct apple_nvmmu_tcb *tcb = &q->tcbs[tag];
 
@@ -936,6 +943,7 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 		__le64 dun_le = cpu_to_le64(req->crypt_ctx->bc_dun[0]);
 
 		tcb->dma_flags |= APPLE_ANS_TCB_AES;
+		iod->tcb_aes = true;
 		memcpy(tcb->aes_iv, &dun_le, sizeof(dun_le));
 		memset(tcb->_aes_unk, 0, sizeof(tcb->_aes_unk));
 		memcpy(tcb->_aes_unk, key, 4);
@@ -1202,16 +1210,15 @@ static __always_inline void apple_nvme_unmap_rq(struct request *req)
 
 	if (blk_rq_nr_phys_segments(req))
 		apple_nvme_unmap_data(anv, req);
-	if (!anv->hw->has_lsq_nvmmu)
+	if (likely(!iod->tcb_aes))
 		return;
 
 	tag = nvme_tag_from_cid(iod->cmd.common.command_id);
 	tcb = &iod->q->tcbs[tag];
-	if (unlikely(tcb->dma_flags & APPLE_ANS_TCB_AES)) {
-		memzero_explicit(tcb->aes_iv, sizeof(tcb->aes_iv));
-		memzero_explicit(tcb->_aes_unk, sizeof(tcb->_aes_unk));
-		tcb->dma_flags &= ~APPLE_ANS_TCB_AES;
-	}
+	memzero_explicit(tcb->aes_iv, sizeof(tcb->aes_iv));
+	memzero_explicit(tcb->_aes_unk, sizeof(tcb->_aes_unk));
+	tcb->dma_flags &= ~APPLE_ANS_TCB_AES;
+	iod->tcb_aes = false;
 }
 
 static void apple_nvme_complete_rq(struct request *req)
@@ -1550,6 +1557,7 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	iod->npages = -1;
 	iod->nents = 0;
 	iod->irq_counted = false;
+	iod->tcb_aes = false;
 	iod->tcb_stale = false;
 
 	/*
