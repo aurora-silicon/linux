@@ -151,6 +151,7 @@ bool apple_sleep_request_deep_once(void);
 /*
  * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
  * asked before each one starts (always when NULL). Such a sleep goes to s2idle instead.
+ * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
  */
 int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
 
