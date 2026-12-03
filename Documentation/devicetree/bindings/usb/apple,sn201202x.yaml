@@ -48,6 +48,12 @@ properties:
 
   wakeup-source: true
 
+  apple,irq-status-update:
+    type: boolean
+    description:
+      Enable status-update interrupts in place of power-status-update
+      interrupts on controllers configured for that event mask.
+
   apple,sleep-ssps:
     type: boolean
     description:
