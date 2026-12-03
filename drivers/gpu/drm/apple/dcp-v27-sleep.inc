@@ -271,6 +271,7 @@ static int dcp_v27_warm_restart(struct apple_dcp *dcp, bool strict)
 		if (ret)
 			dev_warn(dcp->dev, "V27 wake: secure port restart: %d\n", ret);
 	}
+	iomfb_v27_idle_cache_reset(dcp);
 	return strict ? apple_rtkit_warm_restart_strict(dcp->rtk) :
 			apple_rtkit_warm_restart_stopped(dcp->rtk);
 }
@@ -481,7 +482,7 @@ static int dcp_v27_step(struct dcp_v27_sleep *s, const char *what, int ret)
  * its own wait on the DP device, 10 s; the call's usual 1 s wait gives up before it and
  * refuses the sleep.
  */
-#define V27_EXT_WITHDRAW_MS	15000
+#define V27_EXT_WITHDRAW_MS	DCP_V27_EXT_WITHDRAW_MS
 
 /*
  * An external display processor's display on a USB-C port goes before the sleep, as macOS

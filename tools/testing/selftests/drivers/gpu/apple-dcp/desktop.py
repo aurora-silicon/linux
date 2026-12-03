@@ -274,8 +274,7 @@ static const int dcp_backlight_ops;
 static void *bl_get_data(struct backlight_device *bd) {return bd->data;}
 static bool iomfb_is_m4(struct apple_dcp *d) {(void)d;return false;}
 bool dcp_backlight_active(struct apple_dcp *d) {(void)d;return false;}
-static unsigned notify_count;
-static void dcp_backlight_notify(struct apple_dcp *d) {(void)d;notify_count++;}
+static void dcp_backlight_notify(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_desktop_kick(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_kick(struct apple_dcp *d) {(void)d;}
 static unsigned fades;
@@ -452,7 +451,7 @@ struct apple_dcp {
     struct dcp_panel_identity *panel_identity;
     struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
-static unsigned notifications;
+static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
 static void dcp_queue_hotplug(void *con) {assert(con);notifications++;}
 ''' + helpers + dictionary + '\nstatic const u8 attributes[]={'+','.join(map(str,raw))+'};\n' + 'static const u8 product[]={'+','.join(map(str,product))+'};\n' + 'static const u8 minimal[]={'+','.join(map(str,minimal))+'};\n' + r'''

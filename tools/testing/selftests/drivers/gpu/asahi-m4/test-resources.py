@@ -357,7 +357,7 @@ pub mod g16 {
                 let released = std::sync::Arc::new(AtomicBool::new(false));
                 let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
                 let bind = mmu::VmBind { live, released: released.clone() };
-                let token = Arc::new(LiveToken { registry, bind: Some(bind), file_id: 0, process: 0 }, 0).unwrap();
+                let token = Arc::new(LiveToken { registry, bind: Some(bind), _place: Arc::new(FilePlace, 0).unwrap(), process: 0 }, 0).unwrap();
                 (Self { cache: Some(cache), _live: Some(token), ..Self::new() }, released)
             }
             pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
@@ -372,7 +372,8 @@ pub mod g16 {
                     || self.vm.cache.as_ref().is_some_and(|cache| cache.renders_unpublished())
             }
         }
-        pub struct Registry{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_file:u64,_process:usize){self.live.fetch_sub(1,Ordering::AcqRel);}}
+        pub struct Registry{pub live:std::sync::Arc<std::sync::atomic::AtomicU32>}impl Registry{fn release(&self,_process:usize){self.live.fetch_sub(1,Ordering::AcqRel);}}
+        pub struct FilePlace;
         __LIVE_TOKEN__
         __LIVE_DROP__
         // A VM's live token charged to one file's admission count `live`.
@@ -381,7 +382,7 @@ pub mod g16 {
             let released = std::sync::Arc::new(AtomicBool::new(false));
             let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
             let bind = mmu::VmBind { live: live.clone(), released: released.clone() };
-            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), file_id: 0, process: 0 }, 0).unwrap();
+            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), _place: Arc::new(FilePlace, 0).unwrap(), process: 0 }, 0).unwrap();
             (bind, token, released)
         }
         pub fn test_live_token() -> (mmu::VmBind, Arc<LiveToken>, std::sync::Arc<AtomicBool>) {
@@ -389,14 +390,14 @@ pub mod g16 {
             let released = std::sync::Arc::new(AtomicBool::new(false));
             let registry = Arc::new(Registry { live: live.clone() }, 0).unwrap();
             let bind = mmu::VmBind { live, released: released.clone() };
-            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), file_id: 0, process: 0 }, 0).unwrap();
+            let token = Arc::new(LiveToken { registry, bind: Some(bind.clone()), _place: Arc::new(FilePlace, 0).unwrap(), process: 0 }, 0).unwrap();
             (bind, token, released)
         }
         #[test]fn accounting_outlives_deferred_arenas_and_releases_binding_first(){
             use std::sync::atomic::{AtomicU32,AtomicBool};
             let count=std::sync::Arc::new(AtomicU32::new(1));let released=std::sync::Arc::new(AtomicBool::new(false));
             let registry=Arc::new(Registry{live:count.clone()},0).unwrap();
-            let token=Arc::new(LiveToken{registry,file_id:0,process:0,bind:Some(mmu::VmBind{live:count.clone(),released:released.clone()})},0).unwrap();
+            let token=Arc::new(LiveToken{registry,_place:Arc::new(FilePlace,0).unwrap(),process:0,bind:Some(mmu::VmBind{live:count.clone(),released:released.clone()})},0).unwrap();
             let deferred_arena=token.clone();drop(token);
             assert_eq!(count.load(Ordering::Acquire),1);assert!(!released.load(Ordering::Acquire));
             drop(deferred_arena);assert!(released.load(Ordering::Acquire));assert_eq!(count.load(Ordering::Acquire),0);
@@ -434,14 +435,14 @@ pub mod g16 {
         }
         impl ComputeArena{
             pub fn compute_units(&self)->Result<usize>{Ok(self.compute.len())}
-            pub fn compute_slot_mask(&self)->Result<u32>{
+            pub fn compute_slot_mask(&self)->Result<u64>{
                 if let Some(slots)=self.hw_slots {
-                    let mut mask=0u32;
-                    for slot in slots { mask |= 1u32 << slot; }
+                    let mut mask=0u64;
+                    for slot in slots { mask |= 1u64 << slot; }
                     return Ok(mask);
                 }
                 let n=self.compute.len().min(super::hw::sizes::COMPUTE_UNITS);
-                Ok(if n>=32 { u32::MAX } else { (1u32 << n) - 1 })
+                Ok(if n>=64 { u64::MAX } else { (1u64 << n) - 1 })
             }
             pub fn compute_unit(&self,k:usize)->Result<&super::slots::ComputeSlot>{
                 if let Some(slots)=self.hw_slots {
@@ -949,12 +950,14 @@ pub mod g16 {
         let rg = RenderGraph::new(&mut session, &mut rings, ctx).unwrap();
         let all_persistent = [
             &cg0.ring,
+            &cg0.fw_stamp,
             &cg1.ring,
+            &cg1.fw_stamp,
             &rg.ring[0],
             &rg.ring[1],
             &rg.fw_stamp[1],
         ];
-        assert_eq!(rings.objects.len(), 5);
+        assert_eq!(rings.objects.len(), 7);
         assert_eq!(rg.fw_stamp[0].class, Class::Shared);
         for obj in all_persistent {
             assert_eq!(obj.class, Class::FwCoherent);
@@ -1305,9 +1308,11 @@ pub mod g16 {
         assert_eq!(p0.heap.fills.lock().unwrap().last(),Some(&(0,0x4000)));
     }
 
-    #[test]fn forty_eight_render_passes_and_twenty_four_compute_units_are_disjoint_in_mesa_hole(){
+    #[test]fn forty_eight_render_passes_and_sixty_four_compute_units_are_disjoint_in_mesa_hole(){
         assert_eq!(g16::hw::sizes::RENDER_SLOTS, 48);
-        assert_eq!(g16::hw::sizes::COMPUTE_UNITS, 24);
+        assert_eq!(g16::hw::sizes::COMPUTE_UNITS, 64);
+        assert_eq!(g16::hw::sizes::COMPUTE_PIPES, 16);
+        assert_eq!(g16::hw::sizes::FLIGHTS, 64);
         let mut o=Objects::new();
         let pools=PoolSet::new(&mut o,&g16::object::Factory).unwrap();
         for idx in 0..g16::hw::sizes::EXT_PB_SLOTS {
@@ -1317,7 +1322,13 @@ pub mod g16 {
             assert_eq!(ext.refs().unwrap().parameter_id,hw_slot);
         }
         for k in 0..g16::hw::sizes::COMPUTE_UNITS as u64 {
-            g16::slots::ComputeSlot::new(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
+            g16::slots::ComputeSlot::new_shared_in(&mut o,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
+        }
+        let pl=g16::slots::Placement::Base;
+        for w in 0..g16::hw::sizes::COMPUTE_UMA_WINDOWS as u64 {
+            o.alloc(g16::object::Request{size:pl.pool_bytes(),class:g16::object::Class::Shared,placement:g16::object::Placement::Anywhere,offset:0,client:Some((pl.pool(w),g16::hw::pte::LEAF_NC)),lower:None,cpu:false}).unwrap();
+            g16::graph::alloc(&mut o,pl.freelist_bytes(),g16::object::Class::Shared,g16::graph::Client::nc(pl.freelist(w)),0,false).unwrap();
+            g16::graph::alloc(&mut o,0x4000,g16::object::Class::Shared,g16::graph::Client::nc(pl.state(w)+g16::hw::client::COMPUTE_LIST_OFF),0,false).unwrap();
         }
         let mut scene_lists=Vec::new();
         let count_client=|objs:&Objects|objs.objects.iter().filter(|a|a.gva.is_some()).count();
@@ -2329,7 +2340,7 @@ pub mod g16 {
         let mut c=Claims::new();
         assert_eq!(s.claim_compute_for_pipe(&prep_full,&mut c,Some(bad.id),0).unwrap(),Some(0));
         s.hold_vm(&c,&bad).unwrap();s.publish(&mut c).unwrap();s.quarantine(&mut c);
-        assert_eq!(s.quarantined_compute_mask(), 1u32 << 0);
+        assert_eq!(s.quarantined_compute_mask(), 1u64 << 0);
         // Pipe 1 runs concurrent non-SCS compute on PIPE1_COMPUTE_START..COMPUTE_UNITS.
         let mut c_p1=Claims::new();
         assert_eq!(s.claim_compute_for_pipe(&prep_full,&mut c_p1,Some(other.id),1).unwrap(),Some(p1_start));
@@ -2343,7 +2354,7 @@ pub mod g16 {
         }
         let prep_scs=g16::resources::ComputeArena{compute:scs_units,render:None,hw_slots:Some(scs_slots),shared_uma:None};
         let scs_mask = prep_scs.compute_slot_mask().unwrap();
-        assert_eq!(scs_mask, (1u32 << 1) | (1u32 << 2));
+        assert_eq!(scs_mask, (1u64 << 1) | (1u64 << 2));
         // Execute two back-to-back SCS compute commands (e.g. rt.scene p_rt + p_comp) repeatedly:
         // must never hit compute_exhausted_in_mask and must ping-pong cleanly across [1, 2].
         for expected in [1usize, 2, 1, 2] {
@@ -2411,7 +2422,7 @@ pub mod g16 {
     }
 
     #[test]fn base_render_quarantine_expands_fresh_vm_and_recovers_displacement(){
-        use crate::g16::resources::{BASE_RENDER_SLOTS, EXT_RENDER_TIERS, target_render_slots};
+        use crate::g16::resources::{BASE_RENDER_SLOTS, EXT_RENDER_TIERS, target_render_slots_for};
         let mut o=Objects::new();let mut s=Slots::new().unwrap();
         let mut passes=KVec::new();
         for k in 0..4u64 {
@@ -2428,14 +2439,14 @@ pub mod g16 {
         let mut c1=Claims::new();c1.pass[0]=1;c1.pass_count=1;c1.pass_mask=1<<1;
         s.claim_pass_in(&prep,1,Some(a.id),0x1000).unwrap();
         s.hold_vm(&c1,&a).unwrap();s.publish(&mut c1).unwrap();s.quarantine(&mut c1);
-        assert!(s.base_render_quarantined());
+        assert_eq!(s.quarantined_render_mask(), 1 << 1);
         assert!(s.render_exhausted_within(2));
         assert!(!s.render_exhausted_within(4));
         // Fresh single-pass VM expands Tier 0 RenderExtArena immediately because a base pass slot is quarantined.
         let mut last=0u64;let mut burst=0u32;
         assert_eq!(
-            target_render_slots(&mut last,&mut burst,10_000_000,1,0,s.base_render_quarantined(),BASE_RENDER_SLOTS),
-            EXT_RENDER_TIERS[0].1
+            target_render_slots_for(&mut last,&mut burst,10_000_000,1,0,s.quarantined_render_mask(),BASE_RENDER_SLOTS,BASE_RENDER_SLOTS,1),
+            (EXT_RENDER_TIERS[0].1, EXT_RENDER_TIERS[0].1)
         );
         // Expanded VM picks and retires pass slot 2, displacing base pass slot 0 back to reusable.
         let k=s.pick_pass_in(&prep,&geo,0).unwrap();
@@ -2444,6 +2455,120 @@ pub mod g16 {
         s.claim_pass_in(&prep,k,Some(b.id),0x1000).unwrap();
         s.hold_vm(&c2,&b).unwrap();s.publish(&mut c2).unwrap();s.retire(&mut c2).unwrap();
         assert!(!s.render_exhausted_within(2));
+    }
+
+    // A firmware recovery quarantines the pass slots of the flights it aborts, forever. Each `k` is
+    // published by a faulting VM and aborted.
+    fn quarantine_passes(s:&mut Slots,prep:&g16::resources::Prepared,slots:impl Iterator<Item=usize>){
+        let bad=vm(900);
+        for k in slots {
+            let mut c=Claims::new();c.pass[0]=k as u32;c.pass_count=1;c.pass_mask=1u64<<k;
+            s.claim_pass_in(prep,k,Some(bad.id),0x1000).unwrap();
+            s.hold_vm(&c,&bad).unwrap();s.publish(&mut c).unwrap();s.quarantine(&mut c);
+        }
+    }
+    fn all_passes(n:usize)->g16::resources::Prepared{
+        let mut o=Objects::new();let mut passes=KVec::new();
+        for k in 0..n {
+            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let render=sync::Arc::new(render_arena(passes),0).unwrap();
+        g16::resources::Prepared{compute:KVec::new(),render:Some(render),hw_slots:None,shared_uma:None}
+    }
+    /// Slots a fresh VM backs for its first, single-pass render.
+    fn fresh_vm_slots(quarantined:u64)->(usize,usize){
+        use crate::g16::resources::{BASE_RENDER_SLOTS, target_render_slots_for};
+        let (mut last,mut burst)=(0u64,0u32);
+        target_render_slots_for(&mut last,&mut burst,10_000_000,1,0,quarantined,BASE_RENDER_SLOTS,BASE_RENDER_SLOTS,1)
+    }
+
+    #[test]fn quarantined_tier0_backs_a_fresh_vm_from_a_higher_tier(){
+        use crate::g16::resources::EXT_RENDER_TIERS;
+        let tier0=EXT_RENDER_TIERS[0].1;let tier1=EXT_RENDER_TIERS[1].1;
+        let mut s=Slots::new().unwrap();
+        quarantine_passes(&mut s,&all_passes(g16::hw::sizes::RENDER_SLOTS),0..tier0);
+        // The engine cancels (ECANCELED) a job whose backed pass slots can never be claimed again.
+        assert!(s.render_exhausted_within(tier0));
+        assert!(!s.render_exhausted());
+        let (backed,single)=fresh_vm_slots(s.quarantined_render_mask());
+        assert!(!s.render_exhausted_within(backed),"a fresh VM backs {backed} slots, all quarantined: ECANCELED");
+        // The smallest tier that holds healthy slots; the PB heap still follows the VM's own demand.
+        assert_eq!((backed,single),(tier1,tier0));
+        // The VM renders from the healthy slots, again and again, and never from a quarantined one.
+        let prep=all_passes(backed);let b=vm(2);
+        let geo=g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x1000};
+        for _ in 0..3*tier1 {
+            assert!(s.pass_available(backed));
+            let k=s.pick_pass_in_for(&prep,&geo,0,Some(b.id)).unwrap();
+            assert!((tier0..tier1).contains(&k),"picked quarantined slot {k}");
+            let mut c=Claims::new();c.pass[0]=k as u32;c.pass_count=1;c.pass_mask=1u64<<k;
+            s.claim_pass_in(&prep,k,Some(b.id),0x1000).unwrap();
+            s.hold_vm(&c,&b).unwrap();s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();
+            assert!(!s.render_exhausted_within(backed));
+        }
+        // Every faulted slot is still quarantined and can't be claimed, with or without the fix.
+        assert_eq!(s.quarantined_render_mask(),(1u64<<tier0)-1);
+        assert_eq!(s.lifetime_counts()[1].quarantined as usize,tier0);
+        for k in 0..tier0 {
+            assert!(s.claim_pass_in(&prep,k,Some(b.id),0x1000).is_err());
+        }
+    }
+
+    #[test]fn render_tiers_count_only_slots_outside_quarantine(){
+        use crate::g16::resources::{BASE_RENDER_SLOTS, EXT_RENDER_TIERS, target_render_slots_for};
+        let ends=EXT_RENDER_TIERS.map(|(_,end)|end);let total=g16::hw::sizes::RENDER_SLOTS;
+        let low=|n:usize|u64::MAX>>(64-n);
+        assert_eq!(fresh_vm_slots(0),(BASE_RENDER_SLOTS,BASE_RENDER_SLOTS));
+        // Slots above the ones a VM needs don't matter to it.
+        assert_eq!(fresh_vm_slots(low(total)&!low(BASE_RENDER_SLOTS)),(BASE_RENDER_SLOTS,BASE_RENDER_SLOTS));
+        // One render and the slot that displaces it: two healthy slots are enough, one is not, as the
+        // last slot published stays with its owner until another one retires.
+        assert_eq!(fresh_vm_slots(low(6)).0,ends[0]);
+        assert_eq!(fresh_vm_slots(low(7)).0,ends[1]);
+        assert_eq!(fresh_vm_slots(low(8)).0,ends[1]);
+        assert_eq!(fresh_vm_slots(low(16)).0,ends[1]);
+        assert_eq!(fresh_vm_slots(low(17)).0,ends[2]);
+        assert_eq!(fresh_vm_slots(low(18)).0,ends[2]);
+        assert_eq!(fresh_vm_slots(low(32)).0,ends[3]);
+        // A tier with no healthy slot of its own is passed over, not stopped at.
+        assert_eq!(fresh_vm_slots(low(total)&!(0b11<<18)).0,ends[2]);
+        // Ten passes at once need 11 healthy slots: 18 hold them, 10 healthy of 18 do not.
+        let need=|quarantined:u64,count:usize,active:u32|{
+            let (mut last,mut burst)=(0u64,0u32);
+            target_render_slots_for(&mut last,&mut burst,10_000_000,count,active,quarantined,BASE_RENDER_SLOTS,BASE_RENDER_SLOTS,1).0
+        };
+        assert_eq!((need(0,10,0),need(low(7),10,0),need(low(8),10,0)),(ends[1],ends[1],ends[2]));
+        assert_eq!((need(0,4,6),need(low(7),4,6),need(low(8),4,6)),(ends[1],ends[1],ends[2]));
+        // The J516s after 11 recoveries: 15 slots quarantined, every base and Tier 0 slot among them.
+        let j516s=low(8)|(0x7f<<8);
+        assert_eq!(j516s.count_ones(),15);
+        assert_eq!(fresh_vm_slots(j516s).0,ends[1]);
+        // Too few healthy slots anywhere: the ones there are, and no tier without any.
+        assert_eq!(need(low(40),20,0),ends[3]);
+        assert_eq!(fresh_vm_slots(low(total)&!(1<<9)).0,ends[1]);
+        assert_eq!(fresh_vm_slots(low(total)).0,ends[0]);
+        // A VM that already has more slots keeps them.
+        let (mut last,mut burst)=(0u64,0u32);
+        assert_eq!(target_render_slots_for(&mut last,&mut burst,10_000_000,1,0,low(8),ends[2],BASE_RENDER_SLOTS,1).0,ends[2]);
+        // Without a quarantine no demand changes: the target holds the demand, or is every slot.
+        for count in 1..=total { for active in 0..total as u32 {
+            let t=need(0,count,active);
+            assert!(t==total||t>=count+active as usize+1);
+            assert!(t==BASE_RENDER_SLOTS||ends.contains(&t));
+        }}
+    }
+
+    #[test]fn all_render_slots_quarantined_stays_exhausted(){
+        let total=g16::hw::sizes::RENDER_SLOTS;
+        let mut s=Slots::new().unwrap();let prep=all_passes(total);
+        quarantine_passes(&mut s,&prep,0..total);
+        assert_eq!(s.quarantined_render_mask(),u64::MAX>>(64-total));
+        assert!(s.render_exhausted());
+        let (backed,_)=fresh_vm_slots(s.quarantined_render_mask());
+        assert!(s.render_exhausted_within(backed)&&s.render_exhausted_within(total));
+        assert!(!s.pass_available(total));
+        let geo=g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x1000};
+        assert!(s.pick_pass_in(&prep,&geo,0).is_none());
     }
 
     #[test]fn async_scrub_queue_and_recovery_generation_guard(){
@@ -2602,7 +2727,7 @@ pub mod g16 {
         assert_eq!(c1.qinfo.class, Class::FwCached);
         assert_eq!(c1.qstate.class, Class::Fw);
         assert_eq!(c1.ring.class, Class::FwCoherent);
-        assert_eq!(c1.fw_stamp.class, Class::Shared);
+        assert_eq!(c1.fw_stamp.class, Class::FwCoherent);
         assert_eq!(c.qinfo.class, Class::FwCached);
         assert_eq!(c.qscratch.class, Class::FwCached);
         assert_eq!(c.job_list.class, Class::FwCached);
@@ -2612,7 +2737,7 @@ pub mod g16 {
         assert_eq!(c.threshold.class, Class::Fw);
         assert_eq!(c.ring.class, Class::FwCoherent);
         assert_eq!(c.user_stamp.class, Class::Shared);
-        assert_eq!(c.fw_stamp.class, Class::Shared);
+        assert_eq!(c.fw_stamp.class, Class::FwCoherent);
         for stage in 0..2 {
             assert_eq!(r.qinfo[stage].class, Class::FwCached);
             assert_eq!(r.qscratch[stage].class, Class::FwCached);
@@ -2833,11 +2958,11 @@ pub mod g16 {
         use g16::resources::{BASE_RENDER_SLOTS, EXT_RENDER_TIERS, target_render_slots_for};
         // Steady 60 Hz depth-1 VM stays at BASE_RENDER_SLOTS even when 16 render VMs are active.
         let (mut last, mut burst) = (0u64, 0u32);
-        let (eff, single) = target_render_slots_for(&mut last, &mut burst, 10_000_000, 1, 0, false, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 16);
+        let (eff, single) = target_render_slots_for(&mut last, &mut burst, 10_000_000, 1, 0, 0, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 16);
         assert_eq!((eff, single), (BASE_RENDER_SLOTS, BASE_RENDER_SLOTS));
         // Bursting VM with 4 active render VMs stays at Tier 0 (8 slots).
         for step in 1..=3u64 {
-            let (e, s) = target_render_slots_for(&mut last, &mut burst, 10_000_000 + step * 500_000, 1, 0, false, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 4);
+            let (e, s) = target_render_slots_for(&mut last, &mut burst, 10_000_000 + step * 500_000, 1, 0, 0, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 4);
             if step < 3 {
                 assert_eq!((e, s), (BASE_RENDER_SLOTS, BASE_RENDER_SLOTS));
             } else {
@@ -2846,12 +2971,12 @@ pub mod g16 {
         }
         // Once active_render_vms reaches 8 or 16, a bursting VM expands effective target to Tier 1
         // (18 slots) while keeping single_vm_target at Tier 0 (8) so PB_HEAP_EXT_TIERS[1] stays off.
-        let (eff8, single8) = target_render_slots_for(&mut last, &mut burst, 12_000_000, 1, 0, false, EXT_RENDER_TIERS[0].1, EXT_RENDER_TIERS[0].1, 8);
+        let (eff8, single8) = target_render_slots_for(&mut last, &mut burst, 12_000_000, 1, 0, 0, EXT_RENDER_TIERS[0].1, EXT_RENDER_TIERS[0].1, 8);
         assert_eq!((eff8, single8), (EXT_RENDER_TIERS[1].1, EXT_RENDER_TIERS[0].1));
-        let (eff16, single16) = target_render_slots_for(&mut last, &mut burst, 12_500_000, 1, 0, false, eff8, single8, 16);
+        let (eff16, single16) = target_render_slots_for(&mut last, &mut burst, 12_500_000, 1, 0, 0, eff8, single8, 16);
         assert_eq!((eff16, single16), (EXT_RENDER_TIERS[1].1, EXT_RENDER_TIERS[0].1));
         // Heavy single-VM multi-pass (8 passes) still advances single_vm_target to Tier 1.
-        let (eff_heavy, single_heavy) = target_render_slots_for(&mut last, &mut burst, 13_000_000, 8, 0, false, eff16, single16, 16);
+        let (eff_heavy, single_heavy) = target_render_slots_for(&mut last, &mut burst, 13_000_000, 8, 0, 0, eff16, single16, 16);
         assert_eq!((eff_heavy, single_heavy), (EXT_RENDER_TIERS[1].1, EXT_RENDER_TIERS[1].1));
 
         // 16 concurrent VMs across 18 pass slots stay on 16 disjoint warm pass slots with 0 cross-VM retargets.
@@ -4502,10 +4627,17 @@ pub mod g16 {
         s.publish(&mut cb1).unwrap();
         s.retire(&mut cb1).unwrap();
         let lease_b1 = uma_b1.uma_lease.clone();
-        // Exhausting pool_va_idx >= COMPUTE_UNITS returns EIO.
+        // Exhausting pool_va_idx >= COMPUTE_UMA_WINDOWS returns EIO.
         assert!(
-            SharedComputeUma::new(&factory, &bind_b, &vm_b.vm, &live_b, s2, COMPUTE_UNITS)
-                .is_err()
+            SharedComputeUma::new(
+                &factory,
+                &bind_b,
+                &vm_b.vm,
+                &live_b,
+                s2,
+                g16::hw::sizes::COMPUTE_UMA_WINDOWS,
+            )
+            .is_err()
         );
         drop(bind_b);
         drop(prep_b);
@@ -4520,8 +4652,8 @@ pub mod g16 {
 
     // Compute UMA residency (slots.rs `bind_compute_uma`): the 26B123 firmware binds a manager by
     // loading its record only, never writes a displaced binding back, and saves a manager (copying
-    // the hardware cursors into its record) only at a completion with COMPLETED == *counter, which
-    // the in-flight hold prevents for shared managers.
+    // the hardware cursors into its record) only at a completion with COMPLETED == *counter. The
+    // counter is the submission count, so a drained manager is saved and unbound.
     mod uma_residency {
         use super::*;
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -4545,7 +4677,7 @@ pub mod g16 {
             let u = SharedComputeUma::new(&g16::object::Factory, &bind, &v.vm, &live, slot, 0).unwrap();
             (u, v, bind, live)
         }
-        // prefix_compute + the publication closure (counter under the in-flight hold) +
+        // prefix_compute + the publication closure (counter at the submissions) +
         // note_compute_uma_published.
         pub(super) fn publish(s: &mut Slots, u: &Uma, count: u32) -> Option<Claims> {
             let rec = s.bind_compute_uma(u).unwrap()?;
@@ -4553,19 +4685,15 @@ pub mod g16 {
             c.uma_rec = rec as u8;
             c.uma_slot = u.uma_slot_idx as u8;
             let sub = u.submitted.load(Ordering::Acquire).checked_add(u64::from(count)).unwrap();
-            let held = sub.checked_add(1).unwrap();
             u.submitted.store(sub, Ordering::Release);
-            u.counter.w64(0, held).unwrap();
+            u.counter.w64(0, sub).unwrap();
             s.note_compute_uma_published(&c, u, count);
             Some(c)
         }
-        // poll::retire_oldest: a drained manager drops its counter to its submissions.
+        // poll::retire_oldest; whether that drained the manager.
         pub(super) fn retire(s: &mut Slots, u: &SharedComputeUma, c: &Claims, count: u32) -> bool {
-            let drained = s.retire_compute_uma(c, u, count);
-            if drained {
-                u.counter.w64(0, u.submitted.load(Ordering::Acquire)).unwrap();
-            }
-            drained
+            s.retire_compute_uma(c, u, count);
+            u.outstanding() == 0
         }
         // The record the host built for `u` before publishing `published` commands: the manager
         // image with the cursors at their seed and COMPLETED at the earlier submissions.
@@ -4617,16 +4745,15 @@ pub mod g16 {
             let mut s = Slots::new().unwrap();
             let (a, _va, _ba, _la) = new_uma(3001, 5);
             let (b, _vb, _bb, _lb) = new_uma(3002, 5);
-            // A runs under the hold: the firmware keeps it bound and never saves it. Its
-            // returns wrap around the ring into the seed.
+            // A's returns wrap around the ring into the seed.
             let ca = publish(&mut s, &a, 2).unwrap();
             let ra = ca.uma_rec;
             assert_rebuilt(&a, ra as usize, 2);
-            assert_eq!(rd64(&a.counter, 0), 3);
+            assert_eq!(rd64(&a.counter, 0), 2);
             wrap_on_gpu(&a, 64);
             a.page_list.w64(0, 0).unwrap();
             assert!(retire(&mut s, &a, &ca, 2), "drained");
-            assert_eq!(rd64(&a.counter, 0), 2, "counter back at the submissions");
+            assert_eq!(rd64(&a.counter, 0), 2, "counter at the submissions");
             // B (a 33rd VM sharing the slot) binds a record the slot table does not name,
             // displacing A's binding: A's cursors are lost with it.
             let cb = publish(&mut s, &b, 1).unwrap();
@@ -4643,7 +4770,7 @@ pub mod g16 {
             assert_eq!(writes(&a.pool_state) - before.0, a.seeds as usize * 8 + 8, "whole freelist reseeded");
             assert_eq!(writes(&a.page_list) - before.1, (a.seeds / g16::rt::SEEDS_PER_ROW) as usize * 8, "every pool row");
             assert_eq!(rd64(&a.pool_state, (g16::rt::freelist_records(a.seeds) as usize - 1) * 8), 0);
-            assert_eq!(rd64(&a.counter, 0), 4);
+            assert_eq!(rd64(&a.counter, 0), 3);
             assert!(retire(&mut s, &a, &ca2, 1));
             // B returns after A: rebuilt as well. Its returns stayed short of the end of the
             // ring, so its freelist still holds the seed and only its record and rows are
@@ -4669,17 +4796,17 @@ pub mod g16 {
             let c2 = publish(&mut s, &a, 3).unwrap();
             assert_eq!(c2.uma_rec, c1.uma_rec);
             assert_eq!(uma_writes(&a), w);
-            assert_eq!(rd64(&a.counter, 0), 5);
+            assert_eq!(rd64(&a.counter, 0), 4);
             assert!(!retire(&mut s, &a, &c1, 1));
-            assert_eq!(rd64(&a.counter, 0), 5, "still held while commands run");
+            assert_eq!(rd64(&a.counter, 0), 4, "past COMPLETED while commands run");
             assert!(retire(&mut s, &a, &c2, 3));
             assert_eq!(rd64(&a.counter, 0), 4);
-            // Drained and still bound in this residency generation: one job at a time keeps
-            // the binding with no host write to the record, freelist or pool rows.
+            // Drained and current in this residency generation: one job at a time keeps
+            // the record with no host write to the record, freelist or pool rows.
             for n in 0..4u64 {
                 let c = publish(&mut s, &a, 1).unwrap();
                 assert_eq!(c.uma_rec, c1.uma_rec);
-                assert_eq!(rd64(&a.counter, 0), 6 + n);
+                assert_eq!(rd64(&a.counter, 0), 5 + n);
                 assert!(retire(&mut s, &a, &c, 1));
                 assert_eq!(rd64(&a.counter, 0), 5 + n);
             }
@@ -4922,18 +5049,18 @@ pub mod g16 {
             let mut f1 = publish(&mut s, &a, 1).unwrap();
             f1.uma_private = 1u32 << 6;
             s.note_private_uma_published(&f1);
-            assert_eq!(rd64(&a.counter, 0), 2);
+            assert_eq!(rd64(&a.counter, 0), 1);
             // Flight 2: one more shared command of A.
             let f2 = publish(&mut s, &a, 1).unwrap();
             assert_eq!(f2.uma_rec, f1.uma_rec);
             assert_eq!(a.outstanding(), 2);
-            assert_eq!(rd64(&a.counter, 0), 3);
+            assert_eq!(rd64(&a.counter, 0), 2);
             assert!(!s.compute_uma_private_ready(1), "A's commands are in flight in slot 1");
             assert!(s.compute_uma_private_ready(6));
             assert_eq!(s.bind_compute_uma(&c).unwrap(), None, "the SCS unit holds slot 6");
             // Flight 2 retires first (another pipe): A is not drained, its counter stays.
             assert!(!retire(&mut s, &a, &f2, 1));
-            assert_eq!((a.outstanding(), rd64(&a.counter, 0)), (1, 3));
+            assert_eq!((a.outstanding(), rd64(&a.counter, 0)), (1, 2));
             assert!(!s.compute_uma_private_ready(1));
             // Flight 1 retires: A drains, the SCS unit leaves slot 6.
             assert!(retire(&mut s, &a, &f1, 1));
@@ -5356,6 +5483,7 @@ render_burst_lines = (
     + '\npub(crate) ' + item(resources_source, 'fn pick_base_pb_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn should_expand_compute_ext(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots(')
+    + '\npub(crate) ' + item(resources_source, 'fn skip_quarantined_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots_for(')
 )
 source = source.replace('__CMD_CLASSES__', '\n'.join(item(graph_source, decl) for decl in ('pub(crate) const fn graph_fw(', 'pub(crate) const fn qinfo_cached(', 'pub(crate) const fn cmd_fw(', 'pub(crate) const fn cmd_shared('))).replace('__SET_DIRTY__',item(resources_source,'pub(crate) fn set_dirty(')).replace('__RENDER_BURST__', render_burst_lines)

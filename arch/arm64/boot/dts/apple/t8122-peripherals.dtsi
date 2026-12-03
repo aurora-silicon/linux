@@ -125,11 +125,6 @@
 		power-domains = <&ps_isp_sys>;
 	};
 
-	dart_isp_companion5: filter@2a64ac000 {
-		compatible = "apple,t8122-dapf", "apple,dapf";
-		reg = <0x2 0xa64ac000 0x0 0x4000>;
-	};
-
 	ane_dart0: iommu@311800000 {
 		compatible = "apple,t8122-dart", "apple,t8110-dart";
 		reg = <0x3 0x11800000 0x0 0x4000>;

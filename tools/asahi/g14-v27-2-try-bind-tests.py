@@ -131,6 +131,7 @@ def build_harness(mutation=None):
         'free_slots': extract_item(rt_impl, '    fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {'),
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm)'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
+        'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
@@ -194,7 +195,7 @@ def build_harness(mutation=None):
             1,
         )
     elif mutation == 'keep-waiting-bind-on-withdraw':
-        old = '            if front_removed {\n                state.waiting_bind = None;\n            }'
+        old = '                state.waiting_bind = None;\n'
         assert old in rt_methods['withdraw']
         rt_methods['withdraw'] = rt_methods['withdraw'].replace(old, '', 1)
     elif mutation == 'keep-waiting-bind-across-sleep':
@@ -391,6 +392,7 @@ impl<T> KVec<T> {{
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
+    pub fn first_mut(&mut self) -> Option<&mut T> {{ self.0.first_mut() }}
     pub fn iter(&self) -> core::slice::Iter<'_, T> {{ self.0.iter() }}
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {{ self.0.iter_mut() }}
 }}
@@ -773,6 +775,8 @@ mod gpu {{
                 self.compute_retired.load(Ordering::SeqCst),
             ))
         }}
+        pub fn check_compute(&self) -> Result {{ Ok(()) }}
+        pub fn check_render(&self) -> Result {{ Ok(()) }}
         pub fn stage_compute(&self, _cmd: u64) -> Result<Submission> {{
             if let Some(err) = self.stage_compute_err {{
                 return Err(err);
@@ -1127,6 +1131,7 @@ struct State {{
     waiting_unlink: Option<FirmwareWait>,
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
+    waiting_ring: Option<FirmwareWait>,
     published: u64,
     late: u64,
     busy: u64,
@@ -1203,6 +1208,7 @@ impl Runtime {{
                 waiting_unlink: None,
                 waiting_control: None,
                 waiting_bind: None,
+                waiting_ring: None,
                 published: 0,
                 late: 0,
                 busy: 0,

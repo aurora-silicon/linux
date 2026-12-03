@@ -369,6 +369,8 @@ impl super::super::Backend {
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
                         entry.snapshot_dependencies();
+                        entry.borrowed_replay =
+                            entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
                             entry.pair.as_ref().and_then(|pair| pair.switch_in_flight());
                         Build::Rebind {
@@ -753,6 +755,7 @@ impl super::super::Backend {
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
             entry.clear_dependencies();
+            entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.
             firmware.queues.sync_render_holds();

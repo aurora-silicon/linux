@@ -306,15 +306,15 @@ pub(crate) struct Shared {
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) has been quarantined.
     pub(crate) base_compute_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: AtomicU32,
+    pub(crate) quarantined_compute_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) quarantined_compute_uma_mask: AtomicU32,
     /// Round-robin cursor assigning each non-SCS compute VM a slot in `0..COMPUTE_UMA_SLOTS`.
     pub(crate) next_compute_uma_slot: AtomicU32,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: Arc<[AtomicU32; hw::sizes::COMPUTE_UMA_SLOTS]>,
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) has been quarantined.
-    pub(crate) base_render_quarantined: AtomicBool,
+    /// Bitmask of permanently quarantined device-wide render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) quarantined_render_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) quarantined_pb_mask: AtomicU32,
     /// Round-robin cursor assigning each rendering VM a `[home, alt]` pair in `0..WARM_PB_SLOTS`.
@@ -653,8 +653,9 @@ impl Gpu {
         res: shared_regs::G16Resources,
     ) -> Result<Arc<Gpu>> {
         // Admission (probe-time checks), then the firmware start to READY.
-        let power = power::Power::new(dev.as_ref().as_ref())?;
+        let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -700,11 +701,11 @@ impl Gpu {
                 sleep_dark_held: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
-                quarantined_compute_mask: AtomicU32::new(0),
+                quarantined_compute_mask: AtomicU64::new(0),
                 quarantined_compute_uma_mask: AtomicU32::new(0),
                 next_compute_uma_slot: AtomicU32::new(0),
                 compute_uma_slot_users,
-                base_render_quarantined: AtomicBool::new(false),
+                quarantined_render_mask: AtomicU64::new(0),
                 quarantined_pb_mask: AtomicU32::new(0),
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
@@ -757,6 +758,9 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if sample_at_startup {
+            gpu.shared.poll_now();
+        }
         if cfg.deep_sleep {
             if let Err(error) = sleep::register_pm_notify(&gpu.shared) {
                 dev_warn!(dev.as_ref(), "G16: no sleep PM notifier ({:?})\n", error);
