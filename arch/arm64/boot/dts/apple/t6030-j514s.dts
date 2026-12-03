@@ -226,10 +226,11 @@
 
 &smc {
 	apple,sleep-wake-type;
-	apple,wake-reasons = <0 8 9 11 13 35 40 41 42 43 44 45 48>;
-	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "wifibt",
-				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
-				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+	/* The SMC PMU's event names (J514s ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 };
 
