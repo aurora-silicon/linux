@@ -189,7 +189,7 @@
 };
 
 &ps_aes {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_spi0 {

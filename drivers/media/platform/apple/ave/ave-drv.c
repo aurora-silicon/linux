@@ -397,6 +397,30 @@ static const struct ave_variant ave_t8142 = {
  * start the coprocessor or encode. No segment sizes are pinned, as the M3
  * Pro, Max and Ultra builds have not been seen.
  */
+/*
+ * The M3 Pro (T6030) with the macOS 27.2 (26B123) stub: TEXT 0x154000 (CRC
+ * be797089, constant across boots) and DATA 0x12c000. Uses the 6070
+ * coprocessor register layout, device 18 (handshake type 18), and the
+ * shared 26B123 command layout. DATA is restored from the boot snapshot
+ * before every start.
+ */
+const struct ave_variant ave_t6030 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0x154000,
+	.fw_data_size = 0x12c000,
+	.boot_device_id = 18,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 18,
+	.lfs_ref_scale = 2,
+	.text_crc = AVE_FW_TEXT_CRC_T6030_26B123,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.boot_qualified = true,
+};
+
 const struct ave_variant ave_m3 = {
 	.lfs_ref_scale = 1,
 };
@@ -874,7 +898,7 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
-	{ .compatible = "apple,t6030-ave", .data = &ave_m3 },
+	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },
 	{ .compatible = "apple,t6032-ave", .data = &ave_m3 },
 	{ .compatible = "apple,t6041-ave", .data = &ave_t6041 },
