@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 
@@ -65,24 +66,25 @@ struct applnco_tables {
 	u16 inv[LFSR_TBLSIZE];
 };
 
+/* A channel's registers, REG_CTRL last when written back */
+struct applnco_regs {
+	u32 ctrl;
+	u32 div;
+	u32 inc1;
+	u32 inc2;
+	u32 accinit;
+};
+
 struct applnco_channel {
 	void __iomem *base;
 	struct applnco_tables *tbl;
 	struct clk_hw hw;
 
 	spinlock_t lock;
-#ifdef CONFIG_HIBERNATION
-	u32 saved_ctrl;
-	u32 saved_div;
-	u32 saved_inc1;
-	u32 saved_inc2;
-	bool saved_valid;
-#endif
-};
 
-struct applnco_data {
-	unsigned int nchannels;
-	struct applnco_channel **channels;
+	struct applnco_regs saved;	/* over a system sleep */
+	bool suspended;
+	struct applnco_regs hib_saved;	/* over a hibernation */
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -267,13 +269,129 @@ static const struct clk_ops applnco_ops = {
 	.is_enabled = applnco_is_enabled,
 };
 
+static void applnco_read_regs(struct applnco_channel *chan, struct applnco_regs *regs)
+{
+	regs->ctrl = readl_relaxed(chan->base + REG_CTRL);
+	regs->div = readl_relaxed(chan->base + REG_DIV);
+	regs->inc1 = readl_relaxed(chan->base + REG_INC1);
+	regs->inc2 = readl_relaxed(chan->base + REG_INC2);
+	regs->accinit = readl_relaxed(chan->base + REG_ACCINIT);
+}
+
+/* Stopped while the divider changes, as in applnco_set_rate() */
+static void applnco_write_regs(struct applnco_channel *chan, const struct applnco_regs *regs)
+{
+	writel_relaxed(regs->ctrl & ~CTRL_ENABLE, chan->base + REG_CTRL);
+	writel_relaxed(regs->div, chan->base + REG_DIV);
+	writel_relaxed(regs->inc1, chan->base + REG_INC1);
+	writel_relaxed(regs->inc2, chan->base + REG_INC2);
+	writel_relaxed(regs->accinit, chan->base + REG_ACCINIT);
+	writel_relaxed(regs->ctrl, chan->base + REG_CTRL);
+}
+
+/*
+ * Enter a sleep through the firmware with every channel running. On T6020 the
+ * wake stalls if one has been programmed and then disabled, and the T8103, T8112
+ * and T8122 sleep code enables stopped channels for the same sleep. The sleep can
+ * reset the registers (it does on T8122), so applnco_resume_early() puts all of
+ * them back, with the channel running only if it was.
+ */
+static int applnco_suspend_late(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pm_suspend_via_firmware())
+		return 0;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_read_regs(chan, &chan->saved);
+		applnco_enable_nolock(&chan->hw);
+		chan->suspended = true;
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static int applnco_resume_early(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		if (chan->suspended)
+			applnco_write_regs(chan, &chan->saved);
+		chan->suspended = false;
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+/*
+ * A cold boot resets the channels before a hibernation image is restored,
+ * while MCA and ASoC resume expecting an enabled channel to keep its divider
+ * and increments. Save them once the clock users are frozen and write them
+ * back when the restore went through a boot.
+ */
+static int applnco_freeze_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_read_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static int applnco_restore_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_write_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops applnco_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(applnco_suspend_late, applnco_resume_early)
+	.freeze_noirq = applnco_freeze_noirq,
+	.restore_noirq = applnco_restore_noirq,
+};
+
 static int applnco_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct clk_parent_data pdata = { .index = 0 };
 	struct clk_init_data init;
 	struct clk_hw_onecell_data *onecell_data;
-	struct applnco_data *nco;
 	void __iomem *base;
 	struct resource *res;
 	struct applnco_tables *tbl;
@@ -288,15 +406,6 @@ static int applnco_probe(struct platform_device *pdev)
 		return -EINVAL;
 	nchannels = (resource_size(res) - NCO_CHANNEL_REGSIZE)
 			/ NCO_CHANNEL_STRIDE + 1;
-
-	nco = devm_kzalloc(&pdev->dev, sizeof(*nco), GFP_KERNEL);
-	if (!nco)
-		return -ENOMEM;
-	nco->channels = devm_kcalloc(&pdev->dev, nchannels,
-				     sizeof(*nco->channels), GFP_KERNEL);
-	if (!nco->channels)
-		return -ENOMEM;
-	nco->nchannels = nchannels;
 
 	onecell_data = devm_kzalloc(&pdev->dev, struct_size(onecell_data, hws,
 							nchannels), GFP_KERNEL);
@@ -318,7 +427,6 @@ static int applnco_probe(struct platform_device *pdev)
 		chan->base = base + NCO_CHANNEL_STRIDE * i;
 		chan->tbl = tbl;
 		spin_lock_init(&chan->lock);
-		nco->channels[i] = chan;
 
 		memset(&init, 0, sizeof(init));
 		init.name = devm_kasprintf(&pdev->dev, GFP_KERNEL,
@@ -339,68 +447,11 @@ static int applnco_probe(struct platform_device *pdev)
 		onecell_data->hws[i] = &chan->hw;
 	}
 
-	platform_set_drvdata(pdev, nco);
+	platform_set_drvdata(pdev, onecell_data);
 
 	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
 							onecell_data);
 }
-
-#ifdef CONFIG_HIBERNATION
-static int applnco_freeze_noirq(struct device *dev)
-{
-	struct applnco_data *nco = dev_get_drvdata(dev);
-	unsigned int i;
-
-	for (i = 0; i < nco->nchannels; i++) {
-		struct applnco_channel *chan = nco->channels[i];
-		unsigned long flags;
-
-		spin_lock_irqsave(&chan->lock, flags);
-		chan->saved_ctrl = readl_relaxed(chan->base + REG_CTRL);
-		chan->saved_div = readl_relaxed(chan->base + REG_DIV);
-		chan->saved_inc1 = readl_relaxed(chan->base + REG_INC1);
-		chan->saved_inc2 = readl_relaxed(chan->base + REG_INC2);
-		chan->saved_valid = true;
-		spin_unlock_irqrestore(&chan->lock, flags);
-	}
-	return 0;
-}
-
-static int applnco_restore_noirq(struct device *dev)
-{
-	struct applnco_data *nco = dev_get_drvdata(dev);
-	unsigned int i;
-
-	if (!pm_hibernate_restored_cold())
-		return 0;
-
-	for (i = 0; i < nco->nchannels; i++) {
-		struct applnco_channel *chan = nco->channels[i];
-		unsigned long flags;
-
-		spin_lock_irqsave(&chan->lock, flags);
-		if (chan->saved_valid) {
-			writel_relaxed(chan->saved_ctrl & ~CTRL_ENABLE,
-				       chan->base + REG_CTRL);
-			writel_relaxed(chan->saved_div, chan->base + REG_DIV);
-			writel_relaxed(chan->saved_inc1, chan->base + REG_INC1);
-			writel_relaxed(chan->saved_inc2, chan->base + REG_INC2);
-			writel_relaxed(1U << 31, chan->base + REG_ACCINIT);
-			if (chan->saved_ctrl & CTRL_ENABLE)
-				writel_relaxed(chan->saved_ctrl,
-					       chan->base + REG_CTRL);
-		}
-		spin_unlock_irqrestore(&chan->lock, flags);
-	}
-	return 0;
-}
-
-static const struct dev_pm_ops applnco_pm_ops = {
-	.freeze_noirq = applnco_freeze_noirq,
-	.poweroff_noirq = applnco_freeze_noirq,
-	.restore_noirq = applnco_restore_noirq,
-};
-#endif
 
 static const struct of_device_id applnco_ids[] = {
 	{ .compatible = "apple,t8103-nco" },
@@ -413,9 +464,7 @@ static struct platform_driver applnco_driver = {
 	.driver = {
 		.name = "apple-nco",
 		.of_match_table = applnco_ids,
-#ifdef CONFIG_HIBERNATION
-		.pm = &applnco_pm_ops,
-#endif
+		.pm = pm_sleep_ptr(&applnco_pm_ops),
 	},
 	.probe = applnco_probe,
 };

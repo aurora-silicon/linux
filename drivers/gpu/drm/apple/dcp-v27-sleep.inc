@@ -271,6 +271,7 @@ static int dcp_v27_warm_restart(struct apple_dcp *dcp, bool strict)
 		if (ret)
 			dev_warn(dcp->dev, "V27 wake: secure port restart: %d\n", ret);
 	}
+	iomfb_v27_idle_cache_reset(dcp);
 	return strict ? apple_rtkit_warm_restart_strict(dcp->rtk) :
 			apple_rtkit_warm_restart_stopped(dcp->rtk);
 }
@@ -3108,6 +3109,7 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		step = "RTKit";
 		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_PANEL_OPEN);
 		dcp_s2r_forget_crash(dcp);
+		iomfb_v27_idle_cache_reset(dcp);
 		ret = apple_rtkit_warm_restart(dcp->rtk);
 		if (ret)
 			goto lost;

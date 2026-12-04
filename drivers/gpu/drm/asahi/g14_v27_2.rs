@@ -14,7 +14,7 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! the device-control ring. These changes need not generate a notification.
+//! a submission or device-control ring. These changes need not generate a notification.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -827,6 +827,7 @@ struct State {
     waiting_unlink: Option<FirmwareWait>,
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
+    waiting_ring: Option<FirmwareWait>,
     /// Publications and retirements counted on the queue's position block.
     published: u64,
     /// Completion stamps seen before the retired position they precede.
@@ -896,7 +897,7 @@ impl State {
             if g14_v27_2_abi::guard_releasable(false, self.kept(packet)) {
                 packet.release_guard();
             }
-            packet.finish(Err(err));
+            packet.fail_packet(err);
         }
     }
 
@@ -1088,10 +1089,12 @@ impl Runtime {
             }
             if front_removed {
                 state.waiting_bind = None;
+                state.waiting_ring = None;
             }
             if state.pending.is_empty() {
                 state.waiting_unlink = None;
                 state.waiting_bind = None;
+                state.waiting_ring = None;
                 if !state.running() {
                     self.idle.notify_all();
                 }
@@ -1105,6 +1108,7 @@ impl Runtime {
         self.healthy.store(false, Ordering::Release);
         self.idle.notify_all();
         state.waiting_bind = None;
+        state.waiting_ring = None;
         while let Some((packet, _)) = state.pending.pop() {
             if !state.owns(&packet) {
                 packet.release_guard();
@@ -1202,6 +1206,49 @@ impl Runtime {
         false
     }
 
+    /// Handle transient `EBUSY` from submission-ring staging without failing the packet
+    /// immediately. Arms a bounded delayed retry capped at `COMMAND_TIMEOUT_MS`; returns `true`
+    /// once the wait expires and the front packet has been failed so `pump()` can continue.
+    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {
+        match FirmwareWait::kick_due(&mut state.waiting_ring) {
+            Ok(true) => {
+                let kick_err = if paired {
+                    [FRAGMENT, TILER]
+                        .into_iter()
+                        .filter(|&dm| state.root.render_queue_announced(dm))
+                        .try_for_each(|dm| {
+                            state
+                                .peer
+                                .as_mut()
+                                .send_message(EP_DOORBELL, RootV27_2::render_kick(dm))
+                        })
+                } else {
+                    state
+                        .peer
+                        .as_mut()
+                        .send_message(EP_DOORBELL, gpu::COMPUTE_KICK)
+                };
+                if let Err(err) = kick_err {
+                    self.fail_all(state, err);
+                    return false;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                state.waiting_ring = None;
+                dev_err!(
+                    self.dev,
+                    "GPU: submission ring busy for {} ms\n",
+                    COMMAND_TIMEOUT_MS
+                );
+                state.fail_publication(packet, EBUSY);
+                return true;
+            }
+        }
+        self.notify.retry();
+        false
+    }
+
     /// Compute commands may pipeline. A render pair is a scheduling boundary so its buffer,
     /// timestamps and dependencies remain owned until both data masters retire.
     fn pump(&self, state: &mut State) {
@@ -1214,17 +1261,22 @@ impl Runtime {
             if vm_failed(&packet) {
                 // Queued before its VM failed: none of it is published from now on.
                 state.waiting_bind = None;
+                state.waiting_ring = None;
                 state.fail_publication(&packet, EIO);
                 continue;
             }
             let command = packet.commands[index];
             let paired = matches!(command, Command::Render { .. });
-            if paired && state.running() { return; }
+            if paired && state.running() {
+                state.waiting_ring = None;
+                return;
+            }
             let count = if paired { 2 } else { 1 };
             let slots = match self.free_slots(state, count) {
                 Ok(Some(slots)) => slots,
                 Ok(None) => {
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     return;
                 }
                 Err(err) => {
@@ -1252,9 +1304,11 @@ impl Runtime {
             match result {
                 Ok(()) => {
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     if paired || !self.healthy() { return; }
                 }
                 Err(PublishError::BindBusy) => {
+                    state.waiting_ring = None;
                     if !self.handle_bind_busy(state, &packet) {
                         return;
                     }
@@ -1262,15 +1316,19 @@ impl Runtime {
                 Err(PublishError::Error(EAGAIN)) => {
                     // Fabric/DCS bandwidth unavailable while the system sleeps.
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     self.notify.retry();
                     return;
                 }
-                Err(PublishError::Error(EBUSY)) if state.running() => {
+                Err(PublishError::Error(EBUSY)) => {
                     state.waiting_bind = None;
-                    return;
+                    if !self.handle_ring_busy(state, &packet, paired) {
+                        return;
+                    }
                 }
                 Err(PublishError::Error(err)) => {
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     dev_err!(self.dev, "GPU: command publication failed {:?}\n", err);
                     state.fail_publication(&packet, err);
                 }
@@ -1283,6 +1341,7 @@ impl Runtime {
         control: crate::m3::agx_compute::Control, last: bool, slot: usize,
     ) -> core::result::Result<(), PublishError> {
         let preempt = packet.preempt.as_ref().ok_or(EINVAL)?.gpu_va().get();
+        state.root.check_compute()?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let stamp = state.last.next();
         let job = ComputeJob {
@@ -1341,6 +1400,7 @@ impl Runtime {
         command: &crate::m3::agx_uapi::UapiRenderCommand, usc: u64, last: bool, slots: [usize; 2],
     ) -> core::result::Result<(), PublishError> {
         let queue = packet.render_queue.as_ref().ok_or(EINVAL)?;
+        state.root.check_render()?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let scene = queue.prepare(command, usc)?;
         let context = bind.slot();
@@ -1502,6 +1562,7 @@ impl Runtime {
             let _ = state.pending.remove(i);
             if i == 0 {
                 state.waiting_bind = None;
+                state.waiting_ring = None;
             }
         }
         // Record it even if a racing scheduler timeout already claimed the fence (as fail_all).
@@ -1768,6 +1829,7 @@ impl Runtime {
                     // Work behind the stopped command waited out the recovery: restart its clocks.
                     let now = Instant::now();
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
                     if let Some(flight) = state.rendering.as_mut() { flight.started = now; }
                     dev_err!(self.dev,
@@ -1950,8 +2012,13 @@ impl Runtime {
                         self.fail_doomed(state, &done.packet, err);
                         self.keep(&mut state.kept_compute, done);
                     } else if let Some(err) = done.publication_error {
-                        done.packet.release_guard();
-                        done.packet.finish(Err(err));
+                        if g14_v27_2_abi::guard_releasable(
+                            state.live(&done.packet),
+                            state.kept(&done.packet),
+                        ) {
+                            done.packet.release_guard();
+                        }
+                        done.packet.fail_packet(err);
                     } else if done.last {
                         done.packet.retired();
                     } else if !state.owns(&done.packet) && !state.pending(&done.packet) {
@@ -2047,6 +2114,7 @@ impl Runtime {
         self.asleep.store(true, Ordering::Release);
         if let Some(state) = Option::as_mut(&mut *guard) {
             state.waiting_bind = None;
+            state.waiting_ring = None;
         }
         let mut remaining = msecs_to_jiffies(STOP_DRAIN_MS);
         loop {
@@ -2242,6 +2310,7 @@ impl Runtime {
                 self.asleep.store(false, Ordering::Release);
                 state.waiting_unlink = None;
                 state.waiting_bind = None;
+                state.waiting_ring = None;
                 if self.healthy() {
                     self.pump(state);
                     self.notify.wake();
@@ -2294,6 +2363,7 @@ impl Runtime {
             state.waiting_unlink = None;
             state.waiting_control = None;
             state.waiting_bind = None;
+            state.waiting_ring = None;
             match restart {
                 Ok(idle_off_allowed) => {
                     state.idle_off_allowed = idle_off_allowed;
@@ -2324,6 +2394,7 @@ impl Runtime {
                   state.root.firmware_running(), state.pending.len());
         state.waiting_unlink = None;
         state.waiting_bind = None;
+        state.waiting_ring = None;
         if self.healthy() { self.pump(state); }
     }
 
@@ -2504,6 +2575,7 @@ impl Backend {
             waiting_unlink: None,
             waiting_control: None,
             waiting_bind: None,
+            waiting_ring: None,
             published: 0,
             late: 0,
             busy: 0,

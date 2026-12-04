@@ -280,7 +280,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
 
-	if (wdt->reconfig && apple_sleep_wdt_active(wdd->parent))
+	if (apple_sleep_wdt_active(wdd->parent))
 		return 0;
 
 	if (wdt->hib_backstop && apple_wdt_use_smc_deadline(wdt))
@@ -621,22 +621,21 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	watchdog_set_nowayout(&wdt->wdd, WATCHDOG_NOWAYOUT);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
 
+	/*
+	 * Register the sleep handoff before touching watchdog registers so a
+	 * registration failure cannot leave the watchdog armed, and so devm
+	 * unwinds watchdog_unregister_device() before unregistering here.
+	 */
+	ret = apple_sleep_wdt_register(dev, wdt_res, apple_wdt_sleep_restore, wdt);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);
+	if (ret)
+		return ret;
+
 	if (wdt->reconfig) {
 		u32 wd1_ctrl, wd2_ctrl, deadline;
 		bool armed;
-
-		/*
-		 * Register the sleep handoff before touching watchdog registers
-		 * so a registration failure cannot leave WD2 armed, and so devm
-		 * unwinds watchdog_unregister_device() before unregistering here.
-		 */
-		ret = apple_sleep_wdt_register(dev, wdt_res,
-					       apple_wdt_sleep_restore, wdt);
-		if (ret)
-			return ret;
-		ret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);
-		if (ret)
-			return ret;
 
 		wd1_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
 		wd2_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -748,7 +747,7 @@ static int apple_wdt_resume(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->reconfig && apple_sleep_wdt_active(dev))
+	if (apple_sleep_wdt_active(dev))
 		return 0;
 
 	/*
@@ -777,7 +776,8 @@ static int apple_wdt_suspend(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->reconfig && apple_sleep_wdt_active(dev))
+	/* The sleep's safety net: a hang in a later .suspend still resets. */
+	if (apple_sleep_wdt_active(dev))
 		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))

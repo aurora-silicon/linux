@@ -102,6 +102,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/phy/phy.h>
@@ -110,6 +111,7 @@
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
@@ -404,6 +406,13 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
  */
 #define APPLE_CIO_LINK_LOST_MS 3000
 #define APPLE_CIO_LINK_LOST_CYCLES 3
+/*
+ * Recovery policy: three automatic port cycles per one-minute window, even
+ * when a flapping peer completes discovery between link losses. A loss past
+ * the limit is checked again when the window ends, so a peer that settles
+ * still gets its link back without a replug.
+ */
+#define APPLE_CIO_LINK_LOST_INTERVAL (60 * HZ)
 
 static bool resume_recovery;
 module_param(resume_recovery, bool, 0644);
@@ -621,9 +630,11 @@ struct apple_cio {
 	unsigned int start_gen; /* protected by lock: bumped by every start */
 	unsigned int link_lost_gen; /* start_gen when the peer went away */
 	unsigned int link_lost_cycles; /* protected by lock */
+	struct ratelimit_state link_lost_limit; /* survives domain rebuilds */
 	u64 link_lost_cycle_activity; /* remote activity of this domain at the last cycle */
 	bool link_lost_restart; /* protected by lock: cycle requested */
 	struct notifier_block pm_notifier;
+	struct notifier_block pm_notifier_check;
 	struct notifier_block reboot_notifier;
 	/*
 	 * T6050: the displays behind this port go at the start of the sleep's entry, before any
@@ -4278,6 +4289,20 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 			acio->sleep_peer_wanted = false;
 			return;
 		}
+		/* Discovery refills the consecutive budget, not this rate limit. */
+		if (!__ratelimit(&acio->link_lost_limit)) {
+			dev_warn(acio->dev,
+				 "peer link keeps dropping, next port restart check in %d s\n",
+				 APPLE_CIO_LINK_LOST_INTERVAL / HZ);
+			acio->sleep_peer_wanted = false;
+			/*
+			 * Look again once the window is over: a peer that has
+			 * settled by then gets its port restart.
+			 */
+			mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+					 APPLE_CIO_LINK_LOST_INTERVAL);
+			return;
+		}
 		acio->link_lost_cycles++;
 		WRITE_ONCE(acio->link_lost_cycle_activity, activity);
 		acio->link_lost_restart = true;
@@ -4556,7 +4581,8 @@ static bool apple_cio_t6050_sleep(struct apple_cio *acio)
 	return (of_machine_is_compatible("apple,j714s") ||
 		of_machine_is_compatible("apple,j716c")) &&
 	       READ_ONCE(t6050_sleep_teardown) && acio->hw == &apple_cio_t6050_hw &&
-	       apple_sleep_v27_late() && !pm_suspend_default_s2idle();
+	       apple_sleep_v27_late() && !pm_suspend_default_s2idle() &&
+	       !pm_suspend_no_platform();
 }
 
 /*
@@ -4642,6 +4668,32 @@ static int apple_cio_sleep_release_displays(struct apple_cio *acio, bool pause)
 	return hweight32(asked);
 }
 
+/*
+ * Asked before a deep sleep starts. The PCIe functions behind this port that the teardown
+ * can't remove (a driver it doesn't remove, or a disk in use) would have it refuse that sleep
+ * at PM_SUSPEND_PREPARE; s2idle keeps the port and its functions up.
+ */
+static bool apple_cio_deep_vetoed(struct device *dev)
+{
+	struct apple_cio *acio = dev_get_drvdata(dev);
+	struct platform_device *pcie;
+	int ret = 0;
+
+	guard(mutex)(&acio->lock);
+	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
+		return false;
+	guard(mutex)(&acio->pcie_tunnel_lock);
+	pcie = apple_cio_find_pcie_tunnel(acio);
+	if (pcie) {
+		ret = apple_pcie_tunnel_can_remove_orderly(&pcie->dev, false);
+		put_device(&pcie->dev);
+	}
+	if (ret)
+		dev_info(dev, "PCIe devices behind this port can't be removed for a deep sleep (%d)\n",
+			 ret);
+	return ret;
+}
+
 static int apple_cio_sleep_teardown(struct apple_cio *acio)
 {
 	ktime_t start = ktime_get(), stop;
@@ -4690,6 +4742,13 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio)
 				put_device(&pcie->dev);
 			}
 			if (ret) {
+				if (removes && (ret == -EOPNOTSUPP || ret == -EBUSY)) {
+					dev_info(acio->dev,
+						 "PCIe devices behind this port stay for the sleep (%d): falling back to s2idle\n",
+						 ret);
+					pm_set_suspend_fallback_s2idle();
+					return ret;
+				}
 				dev_warn(acio->dev,
 					 "PCIe devices behind this port stay for the sleep (%d): the port is not powered off\n",
 					 ret);
@@ -4802,6 +4861,55 @@ static bool apple_cio_sleep_tears_down(struct apple_cio *acio)
 static bool apple_cio_tbt_switch_sleep_stop(struct typec_thunderbolt_switch_dev *sw)
 {
 	return apple_cio_sleep_tears_down(typec_thunderbolt_switch_get_drvdata(sw));
+}
+
+/*
+ * Non-destructive pre-check ahead of every port and PD teardown: if any port
+ * whose deep sleep removes CIO domains carries a PCIe-C function that cannot
+ * be removed cleanly (such as a Thunderbolt eGPU or an open disk), refuse deep
+ * sleep before sibling ports are touched and ask enter_state() to fall back to
+ * s2idle, where the tunnel and PCIe-C link stay up.
+ */
+static int apple_cio_check_pcie_sleep(struct apple_cio *acio)
+{
+	struct platform_device *pcie;
+	int ret = 0;
+
+	guard(mutex)(&acio->lock);
+	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
+		return 0;
+
+	guard(mutex)(&acio->pcie_tunnel_lock);
+	if (!READ_ONCE(acio->pcie_tunnel_requested) && !acio->pcie_tunnel_populated)
+		return 0;
+
+	pcie = apple_cio_find_pcie_tunnel(acio);
+	if (pcie) {
+		ret = apple_pcie_tunnel_can_remove_orderly(&pcie->dev, false);
+		put_device(&pcie->dev);
+	}
+	if (ret == -EOPNOTSUPP || ret == -EBUSY) {
+		dev_info(acio->dev,
+			 "PCIe devices behind this port stay for the sleep (%d): falling back to s2idle\n",
+			 ret);
+		pm_set_suspend_fallback_s2idle();
+		return ret;
+	}
+	return 0;
+}
+
+static int apple_cio_pm_check_notify(struct notifier_block *nb,
+				     unsigned long event, void *unused)
+{
+	struct apple_cio *acio = container_of(nb, struct apple_cio,
+					      pm_notifier_check);
+	int ret;
+
+	if (event != PM_SUSPEND_PREPARE || !apple_cio_sleep_removes_domains(acio))
+		return NOTIFY_DONE;
+
+	ret = apple_cio_check_pcie_sleep(acio);
+	return ret ? notifier_from_errno(ret) : NOTIFY_DONE;
 }
 
 static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
@@ -5115,6 +5223,9 @@ static int apple_cio_probe(struct platform_device *pdev)
 			  apple_cio_pcie_tunnel_work);
 	INIT_DELAYED_WORK(&acio->resume_link_work, apple_cio_resume_link_work);
 	INIT_DELAYED_WORK(&acio->link_lost_work, apple_cio_link_lost_work);
+	ratelimit_state_init(&acio->link_lost_limit, APPLE_CIO_LINK_LOST_INTERVAL,
+			     APPLE_CIO_LINK_LOST_CYCLES);
+	ratelimit_set_flags(&acio->link_lost_limit, RATELIMIT_MSG_ON_RELEASE);
 	INIT_DELAYED_WORK(&acio->sleep_restart_work, apple_cio_sleep_restart_work);
 	INIT_WORK(&acio->sleep_dp_undo_work, apple_cio_sleep_dp_undo_work);
 	init_completion(&acio->nhi_boot_completion);
@@ -5131,6 +5242,13 @@ static int apple_cio_probe(struct platform_device *pdev)
 		acio->hw = &apple_cio_t8103_hw;
 	if (!acio->hw)
 		return -EINVAL;
+
+	/* A deep sleep takes this port down, and its teardown may refuse that. */
+	if (acio->hw->sleep_removes_domains && !acio->hw->strict_power_cycle) {
+		ret = devm_apple_sleep_deep_veto(dev, apple_cio_deep_vetoed);
+		if (ret)
+			return ret;
+	}
 
 	acio->type7 = acio->hw->type7;
 	if (acio->type7 &&
@@ -5369,6 +5487,10 @@ static int apple_cio_probe(struct platform_device *pdev)
 	if (acio->hw->phy_shared_with_dwc3)
 		acio->pm_notifier.priority = 40;
 	register_pm_notifier(&acio->pm_notifier);
+	/* Ahead of CD321x (100) and port teardown (40): pre-check non-removable PCIe-C. */
+	acio->pm_notifier_check.notifier_call = apple_cio_pm_check_notify;
+	acio->pm_notifier_check.priority = 120;
+	register_pm_notifier(&acio->pm_notifier_check);
 	/* Before the notifiers of the default priority, after the port controllers' (30). */
 	acio->pm_notifier_dp.notifier_call = apple_cio_dp_pm_notify;
 	acio->pm_notifier_dp.priority = 20;
@@ -5410,6 +5532,7 @@ static void apple_cio_remove(struct platform_device *pdev)
 
 	apple_pcie_tunnel_unregister_notifier(&acio->pcie_notifier);
 	unregister_pm_notifier(&acio->pm_notifier_dp);
+	unregister_pm_notifier(&acio->pm_notifier_check);
 	unregister_pm_notifier(&acio->pm_notifier);
 	disable_work_sync(&acio->sleep_dp_undo_work);
 	disable_delayed_work_sync(&acio->sleep_restart_work);

@@ -1508,6 +1508,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x148 0x04>;
 				label = "atc0-usb-aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -1542,6 +1543,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x160 0x04>;
 				label = "atc1_usb_aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -1576,6 +1578,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x178 0x04>;
 				label = "atc2_usb_aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -1610,6 +1613,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x190 0x04>;
 				label = "atc3_usb_aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
