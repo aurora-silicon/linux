@@ -4665,7 +4665,7 @@ static bool apple_cio_deep_vetoed(struct device *dev)
 	guard(mutex)(&acio->pcie_tunnel_lock);
 	pcie = apple_cio_find_pcie_tunnel(acio);
 	if (pcie) {
-		ret = apple_pcie_tunnel_removable(&pcie->dev, false);
+		ret = apple_pcie_tunnel_can_remove_orderly(&pcie->dev, false);
 		put_device(&pcie->dev);
 	}
 	if (ret)

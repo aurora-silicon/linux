@@ -7192,30 +7192,6 @@ int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
 }
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_can_remove_orderly);
 
-/*
- * Why the hierarchy can't be removed in order now, under pci_lock_rescan_remove(): -EOPNOTSUPP
- * for a function driven by *@other, -EBUSY while a disk below it is open and @in_use_too is
- * false. A probe by udev right after the disk appeared closes again within moments.
- */
-static int apple_pcie_tunnel_kept(struct pci_host_bridge *bridge, bool in_use_too,
-				  struct apple_pcie_tunnel_use *use, const char **other)
-{
-	unsigned int tries;
-
-	pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, other);
-	if (*other)
-		return -EOPNOTSUPP;
-	for (tries = 0; tries < 10; tries++) {
-		use->disks = 0;
-		use->open = 0;
-		pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, use);
-		if (!use->open || in_use_too)
-			return 0;
-		msleep(50);
-	}
-	return -EBUSY;
-}
-
 /**
  * apple_pcie_tunnel_remove_orderly - remove a tunnelled hierarchy that is still reachable
  * @dev: the tunnelled host
@@ -7266,37 +7242,6 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pcie_tunnel_remove_orderly);
-
-/**
- * apple_pcie_tunnel_removable - whether apple_pcie_tunnel_remove_orderly() would remove now
- * @dev: the tunnelled host
- * @in_use_too: also when a disk below it is open
- *
- * Changes nothing.
- *
- * Return: 0, or the error apple_pcie_tunnel_remove_orderly() would return.
- */
-int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too)
-{
-	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
-	struct apple_pcie_tunnel_use use = { .bridge = bridge };
-	struct apple_pcie *pcie;
-	const char *other = NULL;
-	int ret = 0;
-
-	if (!bridge || !bridge->bus)
-		return -ENODEV;
-	pcie = pci_host_bridge_priv(bridge);
-	if (!pcie->hw->tunneled)
-		return -EINVAL;
-
-	pci_lock_rescan_remove();
-	if (!pcie->bus_stopped)
-		ret = apple_pcie_tunnel_kept(bridge, in_use_too, &use, &other);
-	pci_unlock_rescan_remove();
-	return ret;
-}
-EXPORT_SYMBOL_GPL(apple_pcie_tunnel_removable);
 
 /*
  * Bring the tunneled host back after apple_pcie_tunnel_quiesce(). The ports

@@ -20,7 +20,6 @@ int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel);
 int apple_pcie_tunnel_quiesce(struct device *dev);
 int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too);
 int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too);
-int apple_pcie_tunnel_removable(struct device *dev, bool in_use_too);
 int apple_pcie_tunnel_restore(struct device *dev);
 int apple_pcie_tunnel_check_state(struct device *dev);
 bool apple_pcie_tunnel_link_kept(struct device *dev);
