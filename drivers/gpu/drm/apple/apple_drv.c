@@ -916,6 +916,7 @@ static struct drm_atomic_commit *apple_atomic_state_alloc(struct drm_device *dev
 		kfree(state);
 		return NULL;
 	}
+	INIT_LIST_HEAD(&state->reservations);
 	return &state->base;
 }
 
@@ -1167,6 +1168,27 @@ struct workqueue_struct *apple_iomfb_wq(void)
 }
 
 /*
+ * Count what each active CRTC is to show in the budget of its slots
+ * (dcp_reserve_scanout()) before the commit is swapped in, so that a commit
+ * refused for it changes no state and arms no flip.
+ */
+static int apple_reserve_scanouts(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new;
+	struct drm_crtc *crtc;
+	int i, ret;
+
+	for_each_new_crtc_in_state(state, crtc, new, i) {
+		if (t8132_ext_crtc(crtc) || !new->active)
+			continue;
+		ret = dcp_reserve_scanout(crtc, state);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
  * drm_atomic_helper_commit() with apple_wait_for_fences() in place of the
  * helper's unbounded wait. The driver keeps no self-refresh state, so the
  * helper's self-refresh accounting is left out.
@@ -1203,6 +1225,10 @@ static int apple_atomic_commit(struct drm_device *dev,
 			goto err;
 	}
 
+	ret = apple_reserve_scanouts(state);
+	if (ret)
+		goto err;
+
 	ret = drm_atomic_helper_swap_state(state, true);
 	if (ret)
 		goto err;
@@ -1223,6 +1249,7 @@ static int apple_atomic_commit(struct drm_device *dev,
 	return 0;
 
 err:
+	dcp_release_scanouts(state);
 	drm_atomic_helper_unprepare_planes(dev, state);
 	return ret;
 }
@@ -1619,6 +1646,8 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_modeset_enables(state->dev, state);
 	drm_atomic_helper_commit_planes(state->dev, state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	/* What a CRTC's flush did not take for its present */
+	dcp_release_scanouts(state);
 	notch_changed = apple_commit_notch(state);
 	scaling_changed = apple_scaling_mode_changed(state);
 	drm_atomic_helper_fake_vblank(state);

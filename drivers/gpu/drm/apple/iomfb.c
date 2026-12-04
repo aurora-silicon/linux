@@ -966,6 +966,7 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->iomfb.lock);
 	INIT_LIST_HEAD(&dcp->iomfb.pending);
 	INIT_LIST_HEAD(&dcp->iomfb.dropped);
+	INIT_LIST_HEAD(&dcp->iomfb.reserved);
 	INIT_WORK(&dcp->iomfb.work, iomfb_queue_work);
 	spin_lock_init(&dcp->iomfb.callback_lock);
 	INIT_LIST_HEAD(&dcp->iomfb.callbacks);
@@ -1207,6 +1208,29 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 				  struct iomfb_transaction *transaction);
 
+/* Whether @transaction may join the queue now, and add it if so. */
+static int iomfb_admit_locked(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped)
+		return -EIO;
+	if (READ_ONCE(dcp->sleep_v27_closed) &&
+	    transaction->start != iomfb_v27_sleep_start)
+		return -EBUSY;
+	if (transaction->presentation &&
+	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused))
+		return -EAGAIN;
+	if (transaction->brightness_only && dcp->iomfb.backlight_queued)
+		return -EALREADY;
+	if (dcp->iomfb.queued >= 32)
+		return -EBUSY;
+	if (transaction->brightness_only)
+		dcp->iomfb.backlight_queued = true;
+	dcp->iomfb.queued++;
+	list_add_tail(&transaction->link, &dcp->iomfb.pending);
+	return 0;
+}
+
 /*
  * With @direct the caller may sleep and holds no lock the start can wait on:
  * a transaction that finds the queue empty and idle starts in the caller,
@@ -1215,31 +1239,14 @@ static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 static int iomfb_queue_admit(struct apple_dcp *dcp, struct iomfb_transaction *transaction,
 			     bool direct)
 {
-	int ret = 0;
+	int ret;
 
 	mutex_lock(&dcp->iomfb.lock);
-	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
-		ret = -EIO;
-	} else if (READ_ONCE(dcp->sleep_v27_closed) &&
-		   transaction->start != iomfb_v27_sleep_start) {
-		ret = -EBUSY;
-	} else if (transaction->presentation &&
-		   (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused)) {
-		ret = -EAGAIN;
-	} else if (transaction->brightness_only && dcp->iomfb.backlight_queued) {
-		ret = -EALREADY;
-	} else if (dcp->iomfb.queued >= 32) {
-		ret = -EBUSY;
-	} else {
-		direct = direct && list_empty(&dcp->iomfb.pending);
-		if (transaction->brightness_only)
-			dcp->iomfb.backlight_queued = true;
-		dcp->iomfb.queued++;
-		list_add_tail(&transaction->link, &dcp->iomfb.pending);
-		/* The worker of the commit tail's priority (apple_iomfb_wq()). */
-		if (!direct || !iomfb_start_next_locked(dcp))
-			queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
-	}
+	direct = direct && list_empty(&dcp->iomfb.pending);
+	ret = iomfb_admit_locked(dcp, transaction);
+	/* The worker of the commit tail's priority (apple_iomfb_wq()). */
+	if (!ret && (!direct || !iomfb_start_next_locked(dcp)))
+		queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 	mutex_unlock(&dcp->iomfb.lock);
 	return ret;
 }
@@ -7109,37 +7116,114 @@ static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
 	return false;
 }
 
-/*
- * Warn once each time the framebuffers kept in a slot on iomfb.dropped, other
- * than the retained one, rise past IOMFB_DROPPED_MAX. Nothing is released for
- * it: a release could free a framebuffer the firmware may still read, as no
- * H17 path confirms that scanout stopped (dcp_power_stop_confirmed()). The
- * list grows only while the firmware reports no displayed present that
- * replaces the slot and the compositor keeps supplying new framebuffers.
- */
-static void iomfb_dropped_warn_h17p(struct apple_dcp *dcp)
+/* @peer as a bit of iomfb_scanout_h17p.peer_held, 0 for none. */
+static u8 iomfb_peer_bit_h17p(const struct apple_dcp *peer)
 {
-	struct iomfb_scanout_h17p *retained = dcp->iomfb.scanout;
-	struct iomfb_scanout_h17p *dropped;
-	unsigned int i, count;
+	if (!peer || WARN_ON_ONCE(peer->index >= BITS_PER_TYPE(u8)))
+		return 0;
+	return BIT(peer->index);
+}
 
-	for (i = 0; i < SWAP_SURFACES; i++) {
-		count = 0;
+/*
+ * Distinct framebuffers. Past the array they are only counted, and one there
+ * is taken for new: that refuses, it never admits.
+ */
+struct iomfb_kept_h17p {
+	const struct drm_framebuffer *fb[2 * IOMFB_DROPPED_MAX];
+	unsigned int count;
+};
+
+static bool iomfb_kept_has_h17p(const struct iomfb_kept_h17p *kept,
+				const struct drm_framebuffer *fb)
+{
+	unsigned int i;
+
+	for (i = 0; i < min_t(unsigned int, kept->count, ARRAY_SIZE(kept->fb)); i++)
+		if (kept->fb[i] == fb)
+			return true;
+	return false;
+}
+
+static void iomfb_kept_add_h17p(struct iomfb_kept_h17p *kept,
+				const struct drm_framebuffer *fb)
+{
+	if (!fb || iomfb_kept_has_h17p(kept, fb))
+		return;
+	if (kept->count < ARRAY_SIZE(kept->fb))
+		kept->fb[kept->count] = fb;
+	kept->count++;
+}
+
+/* Whether showing @fb, NULL for one not kept yet, keeps @kept within the budget. */
+static bool iomfb_kept_room_h17p(const struct iomfb_kept_h17p *kept,
+				 const struct drm_framebuffer *fb)
+{
+	return kept->count < IOMFB_DROPPED_MAX || (fb && iomfb_kept_has_h17p(kept, fb));
+}
+
+/*
+ * The peer engines a present sent now may reach: with a firmware 27 pair, its
+ * peer and every engine sent a paired present since the last stop, as
+ * iomfb_peer_stopped_h17p() holds for them. None without a pair.
+ */
+static u8 iomfb_peers_h17p(struct apple_dcp *dcp)
+{
+	struct apple_dcp *peer;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+		return 0;
+	peer = dcp_peer_scanout_v27(dcp);
+	if (IS_ERR_OR_NULL(peer))
+		return 0;
+	return dcp->iomfb.sent_peers | (iomfb_peer_bit_h17p(peer) ?: U8_MAX);
+}
+
+/*
+ * Whether @slot has room to show @fb, or one it does not keep yet for NULL.
+ * Nothing releases a framebuffer the firmware may read before a displayed
+ * present replaces its slot: no H17 path confirms that scanout stopped
+ * (dcp_power_stop_confirmed()). So each slot is bounded before exposure: the
+ * framebuffers the owner may read there (the retained scanout's, the present
+ * in flight's, those reserved for queued commits and those on iomfb.dropped
+ * not kept only for peers) stay within IOMFB_DROPPED_MAX, and for each engine
+ * of @peers so do those with the ones held for it. A framebuffer already
+ * counted always fits, so a swapchain is not held back.
+ *
+ * Holds of a peer engine not in @peers do not count: an engine that left
+ * does not hold the owner back, and its holds stay bounded until it pairs
+ * again, when its count includes them.
+ */
+static bool iomfb_slot_fits_h17p(struct apple_dcp *dcp, unsigned int slot,
+				 const struct drm_framebuffer *fb, u8 peers)
+{
+	struct iomfb_scanout_h17p *dropped;
+	struct iomfb_reservation *resv;
+	struct iomfb_kept_h17p owner = {}, kept;
+	unsigned long bits = peers;
+	unsigned int bit;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (dcp->iomfb.scanout)
+		iomfb_kept_add_h17p(&owner, dcp->iomfb.scanout->fb[slot]);
+	if (dcp->iomfb.next_scanout)
+		iomfb_kept_add_h17p(&owner, dcp->iomfb.next_scanout->fb[slot]);
+	list_for_each_entry(resv, &dcp->iomfb.reserved, link)
+		iomfb_kept_add_h17p(&owner, resv->fb[slot]);
+	list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
+		if (!(dropped->peer_only & BIT(slot)))
+			iomfb_kept_add_h17p(&owner, dropped->fb[slot]);
+	if (!iomfb_kept_room_h17p(&owner, fb))
+		return false;
+	for_each_set_bit(bit, &bits, BITS_PER_TYPE(u8)) {
+		kept = owner;
 		list_for_each_entry(dropped, &dcp->iomfb.dropped, link)
-			if (dropped->fb[i] &&
-			    (!retained || dropped->fb[i] != retained->fb[i]))
-				count++;
-		if (count <= IOMFB_DROPPED_MAX) {
-			dcp->iomfb.dropped_warned &= ~BIT(i);
-			continue;
-		}
-		if (dcp->iomfb.dropped_warned & BIT(i))
-			continue;
-		dcp->iomfb.dropped_warned |= BIT(i);
-		dev_warn_ratelimited(dcp->dev,
-				     "slot %u: %u framebuffers kept: the firmware has not displayed a present that replaces them\n",
-				     i, count);
+			if (dropped->peer_held[slot] & BIT(bit))
+				iomfb_kept_add_h17p(&kept, dropped->fb[slot]);
+		if (!iomfb_kept_room_h17p(&kept, fb))
+			return false;
 	}
+	return true;
 }
 
 /*
@@ -7148,8 +7232,8 @@ static void iomfb_dropped_warn_h17p(struct apple_dcp *dcp)
  * A framebuffer that the retained scanout or a dropped one already holds in
  * the same slot is put: settling treats every reference to it in that slot
  * alike, and that one stays until it does. The others fill free slots of
- * dropped scanouts, so the list holds each framebuffer kept in a slot once:
- * few with a swapchain, but with no hard bound (iomfb_dropped_warn_h17p()).
+ * dropped scanouts, so the list holds each framebuffer kept in a slot once,
+ * within the budget of iomfb_slot_fits_h17p().
  * One kept only for a stopped peer engine counts as dropped again unless
  * the retained scanout holds it. Native26 keeps its scanouts as they are.
  *
@@ -7198,16 +7282,7 @@ static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp,
 	}
 	if (keep)
 		list_add_tail(&scanout->link, &dcp->iomfb.dropped);
-	iomfb_dropped_warn_h17p(dcp);
 	return keep;
-}
-
-/* @peer as a bit of iomfb_scanout_h17p.peer_held, 0 for none. */
-static u8 iomfb_peer_bit_h17p(const struct apple_dcp *peer)
-{
-	if (!peer || WARN_ON_ONCE(peer->index >= BITS_PER_TYPE(u8)))
-		return 0;
-	return BIT(peer->index);
 }
 
 /*
@@ -7314,14 +7389,13 @@ void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
 	request->swap.swap_completed |= BIT(slot);
 }
 
-/* Only a completed null-layer update retires the retained indicator. */
-static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
-				      struct iomfb_scanout_h17p *scanout)
+/* Only a completed null-layer update of @slot retires its retained framebuffer. */
+static void iomfb_retire_slot_h17p(struct apple_dcp *dcp,
+				   struct iomfb_scanout_h17p *scanout, unsigned int slot)
 {
 	const struct dcp_swap_submit_req_h17p *sent = &dcp->swap.h17p;
-	unsigned int slot = dcp->camera_ind.surf;
 
-	if (!dcp->camera_ind.has_surf || !scanout || !scanout->fb[slot] ||
+	if (!scanout || !scanout->fb[slot] ||
 	    !(sent->swap.swap_enabled & BIT(slot)) || !sent->surf_null[slot])
 		return;
 
@@ -7330,6 +7404,13 @@ static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
 	iomfb_null_surface_h17p(&scanout->request, slot);
 	scanout->request.swap.swap_enabled &= ~BIT(slot);
 	scanout->request.swap.swap_completed &= ~BIT(slot);
+}
+
+static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
+					struct iomfb_scanout_h17p *scanout)
+{
+	if (dcp->camera_ind.has_surf)
+		iomfb_retire_slot_h17p(dcp, scanout, dcp->camera_ind.surf);
 }
 
 /*
@@ -7591,6 +7672,8 @@ static void iomfb_settle_dropped_h17p(struct apple_dcp *dcp, u32 slots,
 bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	struct iomfb_scanout_h17p *scanout;
+	unsigned int i;
 	u32 slots;
 	u8 peer;
 
@@ -7607,8 +7690,10 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 			transaction->backlight_reserved = false;
 		}
 		if (transaction->brightness_only) {
-			if (shown)
-				iomfb_retire_indicator_h17p(dcp, dcp->iomfb.scanout);
+			scanout = dcp->iomfb.scanout;
+			/* The indicator's slot, or one a clear sent nothing in */
+			for (i = 0; shown && i < SWAP_SURFACES; i++)
+				iomfb_retire_slot_h17p(dcp, scanout, i);
 			iomfb_settle_dropped_h17p(dcp, slots, peer);
 			return false;
 		}
@@ -7871,6 +7956,105 @@ static void iomfb_backlight_kick(struct apple_dcp *dcp)
 		kfree(transaction);
 }
 
+struct iomfb_clear {
+	struct iomfb_transaction transaction;
+	struct apple_dcp *dcp;
+};
+
+/*
+ * The slots commits found full (dcp_reserve_scanout()), brightness only. Each
+ * one still full sends its retained framebuffer again, or nothing where none
+ * is retained or the wake holds the frame from before the sleep back: that
+ * frame is not shown again. Displayed, the present replaces those slots: the
+ * framebuffers kept for them go (iomfb_settle_dropped_h17p()), as does a
+ * retained one in a slot sent nothing (iomfb_retire_slot_h17p()), which
+ * makes room for the compositor's next frame. Sent to a pair and displayed
+ * on both engines, it releases the peer's holds of those slots too.
+ */
+static void iomfb_clear_start(struct apple_dcp *dcp,
+			      struct iomfb_transaction *transaction)
+{
+	struct iomfb_scanout_h17p *scanout = dcp->iomfb.scanout;
+	struct dcp_swap_submit_req_h17p *request = &dcp->swap.h17p;
+	bool hold = READ_ONCE(dcp->s2r_scanout_hold);
+	u32 slots = dcp->iomfb.clear_slots;
+	unsigned int i;
+	u8 peers;
+
+	dcp->iomfb.clear_slots = 0;
+	dcp->iomfb.clear = NULL;
+	if (!READ_ONCE(dcp->mode_state.valid) ||
+	    !dcp->connector || !dcp->connector->connected)
+		return;
+	peers = iomfb_peers_h17p(dcp);
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if ((slots & BIT(i)) && iomfb_slot_fits_h17p(dcp, i, NULL, peers))
+			slots &= ~BIT(i);
+	if (!slots)
+		return;
+	if (scanout) {
+		*request = scanout->request;
+	} else {
+		memset(request, 0, sizeof(*request));
+		request->unknown_pointer_null = true;
+		request->unknown_output_null = true;
+	}
+	/* Only these slots carry a surface, the brightness block too. */
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if (!(slots & BIT(i)) || hold || !scanout || !scanout->fb[i])
+			iomfb_null_surface_h17p(request, i);
+	request->swap.swap_enabled = slots;
+	request->swap.swap_completed = slots;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		if (dcp_v27_idle_cache_supported(dcp))
+			iomfb_v27_idle_cache_kick(dcp);
+		iomfb_present_backlight_v27(dcp);
+	} else {
+		iomfb_present_backlight_h17p(dcp);
+	}
+}
+
+static void iomfb_clear_release(struct iomfb_transaction *transaction)
+{
+	struct iomfb_clear *clear = container_of(transaction, struct iomfb_clear,
+						 transaction);
+
+	lockdep_assert_held(&clear->dcp->iomfb.lock);
+	if (clear->dcp->iomfb.clear == transaction)
+		clear->dcp->iomfb.clear = NULL;
+	kfree(clear);
+}
+
+/*
+ * Queue iomfb_clear_start() for @slots too, through the queue's admission
+ * (iomfb_admit_locked()), unless one is queued. A clear not admitted now,
+ * for a sleep, a pause or a brightness-only present queued, keeps its slots
+ * for the next refused commit.
+ */
+static void iomfb_clear_queue_locked(struct apple_dcp *dcp, u32 slots)
+{
+	struct iomfb_clear *clear;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	dcp->iomfb.clear_slots |= slots;
+	if (dcp->iomfb.clear)
+		return;
+	clear = kzalloc_obj(*clear);
+	if (!clear)
+		return;
+	clear->dcp = dcp;
+	clear->transaction.start = iomfb_clear_start;
+	clear->transaction.release = iomfb_clear_release;
+	clear->transaction.brightness_only = true;
+	clear->transaction.presentation = true;
+	if (iomfb_admit_locked(dcp, &clear->transaction)) {
+		kfree(clear);
+		return;
+	}
+	dcp->iomfb.clear = &clear->transaction;
+	queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
+}
+
 /*
  * A firmware 27 panel's EDR ramp short of its target with no frame for a
  * while: present the frame again, brightness only, and its swap takes the
@@ -7956,9 +8140,50 @@ struct iomfb_atomic_transaction {
 	 */
 	struct drm_atomic_commit *state;
 	struct apple_dcp *dcp;
+	/* The commit's count in the slots' budget until the start (dcp_reserve_scanout()) */
+	struct iomfb_reservation *resv;
 	struct iomfb_scanout_h17p *scanout;
 	struct iomfb_atomic_input input;
 };
+
+static void iomfb_reservation_drop_locked(struct iomfb_reservation *resv)
+{
+	unsigned int slot;
+
+	if (!resv)
+		return;
+	lockdep_assert_held(&resv->dcp->iomfb.lock);
+	list_del(&resv->link);
+	for (slot = 0; slot < SWAP_SURFACES; slot++)
+		if (resv->fb[slot])
+			drm_framebuffer_put(resv->fb[slot]);
+	kfree(resv);
+}
+
+/*
+ * A firmware 27 pair formed since the commit was counted, in its own mode set
+ * (dcp_peer_modeset_v27()), sends its present to a peer engine as well. A
+ * framebuffer that would take that engine past the budget of its slot is
+ * sent as nothing: displayed on both engines, the present then releases the
+ * peer's holds of that slot.
+ */
+static void iomfb_peer_fit_h17p(struct apple_dcp *dcp, struct iomfb_atomic_input *in)
+{
+	u8 peers = iomfb_peers_h17p(dcp);
+	unsigned int slot;
+
+	for (slot = 0; peers && slot < SWAP_SURFACES; slot++) {
+		if (!in->fb[slot] ||
+		    iomfb_slot_fits_h17p(dcp, slot, in->fb[slot], peers))
+			continue;
+		dev_warn_ratelimited(dcp->dev,
+				     "slot %u sent empty: the peer keeps %u framebuffers it may read\n",
+				     slot, IOMFB_DROPPED_MAX);
+		drm_framebuffer_put(in->fb[slot]);
+		in->fb[slot] = NULL;
+		in->shown &= ~BIT(slot);
+	}
+}
 
 static void iomfb_atomic_start(struct apple_dcp *dcp,
 			       struct iomfb_transaction *transaction)
@@ -7966,10 +8191,15 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 	struct iomfb_atomic_transaction *atomic = container_of(transaction,
 					 struct iomfb_atomic_transaction, transaction);
 
+	/* From here the present's own scanout counts for it. */
+	iomfb_reservation_drop_locked(atomic->resv);
+	atomic->resv = NULL;
 	if (!READ_ONCE(dcp->mode_state.valid) || !dcp->connector || !dcp->connector->connected) {
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	if (!dcp_is_ext26(dcp))
+		iomfb_peer_fit_h17p(dcp, &atomic->input);
 	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
 	if (!atomic->scanout) {
 		/* Only native26 admission refuses unexposed backing nonfatally. */
@@ -7996,6 +8226,7 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 	struct iomfb_atomic_transaction *atomic = container_of(transaction,
 					 struct iomfb_atomic_transaction, transaction);
 
+	iomfb_reservation_drop_locked(atomic->resv);
 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
 	iomfb_atomic_input_put(&atomic->input);
 	drm_atomic_commit_put(atomic->state);
@@ -8167,6 +8398,92 @@ static bool iomfb_commit_starts_direct(struct drm_atomic_commit *state)
 	return active == 1;
 }
 
+/*
+ * Count what @commit shows on @crtc in the budget of its slots
+ * (iomfb_slot_fits_h17p()) before the commit is swapped in
+ * (apple_atomic_commit()), until its present starts. A commit that would show
+ * a framebuffer a slot has no room for is refused with -EBUSY, before its
+ * state is used or a flip is armed: the compositor may try again, and the
+ * slots it found full are sent again or cleared (iomfb_clear_start()) to make
+ * room. Native26 keeps its byte budget, and transports without the queue
+ * keep no framebuffer this way.
+ */
+int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+	struct iomfb_reservation *resv;
+	struct drm_plane_state *state;
+	struct drm_plane *plane;
+	unsigned int slot;
+	u32 full = 0;
+	u8 peers;
+	int i;
+
+	if (!dcp || !iomfb_uses_queue(dcp) || dcp_is_ext26(dcp))
+		return 0;
+	resv = kzalloc_obj(*resv);
+	if (!resv)
+		return -ENOMEM;
+	resv->dcp = dcp;
+	for_each_new_plane_in_state(commit, plane, state, i) {
+		slot = to_apple_plane(plane)->iomfb_surf;
+		if (state->crtc == crtc && state->visible && state->fb &&
+		    slot < SWAP_SURFACES)
+			resv->fb[slot] = state->fb;
+	}
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		peers = iomfb_peers_h17p(dcp);
+		for (slot = 0; slot < SWAP_SURFACES; slot++)
+			if (resv->fb[slot] &&
+			    !iomfb_slot_fits_h17p(dcp, slot, resv->fb[slot], peers))
+				full |= BIT(slot);
+		if (full) {
+			iomfb_clear_queue_locked(dcp, full);
+			break;
+		}
+		for (slot = 0; slot < SWAP_SURFACES; slot++)
+			if (resv->fb[slot])
+				drm_framebuffer_get(resv->fb[slot]);
+		list_add_tail(&resv->link, &dcp->iomfb.reserved);
+		list_add_tail(&resv->commit_link,
+			      &to_apple_atomic_state(commit)->reservations);
+		return 0;
+	}
+	dev_warn_ratelimited(dcp->dev,
+			     "commit refused: slots %#x keep %u framebuffers the firmware may read\n",
+			     full, IOMFB_DROPPED_MAX);
+	kfree(resv);
+	return -EBUSY;
+}
+
+/* Release what dcp_reserve_scanout() counted for @commit and no flush took. */
+void dcp_release_scanouts(struct drm_atomic_commit *commit)
+{
+	struct apple_atomic_state *state = to_apple_atomic_state(commit);
+	struct iomfb_reservation *resv, *next;
+
+	list_for_each_entry_safe(resv, next, &state->reservations, commit_link) {
+		list_del(&resv->commit_link);
+		scoped_guard(mutex, &resv->dcp->iomfb.lock)
+			iomfb_reservation_drop_locked(resv);
+	}
+}
+
+static struct iomfb_reservation *
+iomfb_reservation_take(struct apple_dcp *dcp, struct drm_atomic_commit *commit)
+{
+	struct apple_atomic_state *state = to_apple_atomic_state(commit);
+	struct iomfb_reservation *resv;
+
+	list_for_each_entry(resv, &state->reservations, commit_link) {
+		if (resv->dcp == dcp) {
+			list_del(&resv->commit_link);
+			return resv;
+		}
+	}
+	return NULL;
+}
+
 static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
 {
@@ -8191,12 +8508,18 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		goto failed;
 	}
 	atomic->state = drm_atomic_commit_get(state);
+	atomic->resv = iomfb_reservation_take(dcp, state);
 	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	atomic->transaction.pace_ns = crtc_state ? dcp_pace_ns(dcp, crtc_state) : 0;
 	ret = iomfb_queue_admit(dcp, &atomic->transaction,
 				iomfb_commit_starts_direct(state));
 	if (!ret)
 		return;
+	if (atomic->resv) {
+		guard(mutex)(&dcp->iomfb.lock);
+		iomfb_reservation_drop_locked(atomic->resv);
+		atomic->resv = NULL;
+	}
 	iomfb_atomic_release(&atomic->transaction);
 	if (ret == -EAGAIN) {
 		schedule_work(&dcp->vblank_wq);

@@ -80,6 +80,20 @@ struct iomfb_scanout_h17p {
 };
 
 /*
+ * The framebuffers a commit shows on a firmware 27 or H17P CRTC, counted in
+ * the budget of their slots from the commit's swap until its present starts
+ * (dcp_reserve_scanout()). Referenced.
+ */
+struct iomfb_reservation {
+	/* On iomfb.reserved, under iomfb.lock */
+	struct list_head link;
+	/* On apple_atomic_state.reservations until the commit's flush takes it */
+	struct list_head commit_link;
+	struct apple_dcp *dcp;
+	struct drm_framebuffer *fb[SWAP_SURFACES];
+};
+
+/*
  * What a queued present reads of its atomic commit, copied in the commit tail
  * before hw_done. The next commit on the CRTC takes over this commit's new
  * plane and CRTC states when it swaps its own in, and frees them when it is
@@ -1854,12 +1868,20 @@ struct apple_dcp {
 		/*
 		 * Scanouts the firmware may still read: of presents it dropped, and
 		 * those a present completed without being displayed replaced. Kept
-		 * until displayed presents replace their slots; no hard bound
-		 * (iomfb_dropped_add_h17p()).
+		 * until displayed presents replace their slots; at most
+		 * IOMFB_DROPPED_MAX per slot for the owner, and for each peer
+		 * engine, with the other scanouts (iomfb_slot_fits_h17p()).
 		 */
 		struct list_head dropped;
-		/* Slots warned of holding over IOMFB_DROPPED_MAX dropped framebuffers */
-		u32 dropped_warned;
+		/* Of commits swapped in whose presents have not started (dcp_reserve_scanout()) */
+		struct list_head reserved;
+		/*
+		 * Slots commits found full, to be sent again or cleared by a
+		 * brightness-only present (iomfb_clear_start()), and that
+		 * present while it is queued
+		 */
+		u32 clear_slots;
+		struct iomfb_transaction *clear;
 		/* The swap ID and the slots of the last present sent (iomfb_present_sent_h17p()) */
 		u32 sent_swap_id;
 		u32 sent_slots;
