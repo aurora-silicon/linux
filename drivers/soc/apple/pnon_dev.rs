@@ -165,7 +165,7 @@ impl SepData {
         req[4..8].copy_from_slice(&OP_RESET_LOCAL.to_le_bytes());
         match self.pnon_user_call(&mut req) {
             Ok((Kind::Reply, _, _)) => {}
-            r => dev_err!(
+            r => dev_err_ratelimited!(
                 self.dev,
                 "pnon: could not reset the nonce transaction left open ({:?}); reset it before anything else\n",
                 r.map(|(k, s, _)| (k, s))
@@ -179,7 +179,7 @@ impl SepData {
         if let Some(handle) = self.pnon_owner.lock().take() {
             use crate::key::ContextDelete;
             if self.delete_context(&handle).is_err() {
-                dev_warn!(self.dev, "pnon: could not delete the owner context\n");
+                dev_warn_ratelimited!(self.dev, "pnon: could not delete the owner context\n");
             }
         }
     }
