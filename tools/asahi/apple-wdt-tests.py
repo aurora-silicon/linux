@@ -760,9 +760,12 @@ int main(void)
 	assert(wdd->ops->get_timeleft(wdd) == 60u);
 	assert(mmio_regs[0x2c / 4] == 0);
 	teardown_pdev(&pdev);
-	assert(teardown_order_len == 2);
+	/* The watchdog, then the hibernation backstop, then the sleep handoff */
+	assert(teardown_order_len == 3);
 	assert(teardown_order[0] == DEVM_WDT);
 	assert(teardown_order[1] == DEVM_ACTION);
+	assert(teardown_order[2] == DEVM_ACTION);
+	assert(mock_backstop == NULL);
 	assert(mock_sleep_owner == NULL);
 
 	/*
