@@ -148,6 +148,7 @@ pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
     fast_sensor_mask_alt: [0x90909090, 0],
     fast_die0_sensor_present: 0x0f,
     io_mappings: &iomaps(8, false),
+    fw_park_for_sleep: true,
     ..HWCONFIG_T6002
 };
 
