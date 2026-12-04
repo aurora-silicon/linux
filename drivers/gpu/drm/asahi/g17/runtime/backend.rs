@@ -305,7 +305,7 @@ impl job::Backend for Backend {
         self.compute_capacity(command).and_then(|required| self.provision_compute(required))
     }
 
-    fn provision_render(&self) -> Result {
+    fn provision_render(&self) -> Result<Option<crate::g17::freelist::RenderClaim>> {
         // A render pool that pressure reclaim vacated is re-armed here, not at publication.
         self.provision_render_pool()
     }

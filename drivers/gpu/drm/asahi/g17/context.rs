@@ -8,7 +8,7 @@
 
 mod identity;
 use super::{
-    freelist::{RenderId, RenderIds, RenderPool, Window},
+    freelist::{RenderClaim, RenderId, RenderIds, RenderPool, Window},
     fw::{context as fw, queue::Policy},
     object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject, ReturnMark},
     status::VmStatus,
@@ -765,10 +765,9 @@ impl Context {
         let mut render = self.render.lock();
         if let Some(pool) = &*render {
             if pool.fits(plan.as_ref().map(|p| p.geometry)) {
-                // A pool vacated under memory pressure was re-armed by this context's SUBMIT
-                // ([`Self::rearm_render_pool`]), and the job's residency lease has kept it armed
-                // since: publication only takes it. M5 backing is installed by the pair that pins
-                // the pool.
+                // A pool vacated under pressure was re-armed by this command's SUBMIT, and its
+                // [`RenderClaim`] has kept it armed since: publication only takes it. M5 backing
+                // is installed by the pair that pins the pool.
                 if !alloc.uat.is_m5() && pool.vacant() {
                     kernel::pr_warn_once!("G17: render pool vacant at publication: not re-armed at SUBMIT\n");
                     return Err(EIO);
@@ -804,27 +803,10 @@ impl Context {
         drop(previous);
         Ok(pool)
     }
-    /// Re-arms this context's NEO render pool if pressure reclaim vacated it, for a SUBMIT of render
-    /// work: the caller runs this in the client's ioctl, under the client's memory cgroup, so a
-    /// refusal (ENOMEM at its limit, ENOSPC without lower kernel VA) is that SUBMIT's. It holds the
-    /// job's residency lease, which keeps the VM from being evicted, so
-    /// `vacate_evicted_render_pools` cannot vacate the pool again before the job is published.
-    /// A context without a pool yet gets one at its first publication ([`Self::render_pool`]); M5
-    /// backing is installed by the pair that pins the pool.
-    pub(crate) fn rearm_render_pool(&self, alloc: &Allocator<'_>, render_global: &Vm) -> Result {
-        if alloc.uat.is_m5() {
-            return Ok(());
-        }
-        let pool = self.render.lock().clone();
-        match pool {
-            Some(pool) if pool.vacant() => pool.ensure_backing(alloc, render_global, self.vm()),
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether this context has a render pool that pressure reclaim vacated.
-    pub(crate) fn render_pool_vacant(&self) -> bool {
-        self.render.lock().as_ref().is_some_and(|pool| pool.vacant())
+    /// Claims this context's render pool for a render command's SUBMIT ([`RenderClaim`]). None
+    /// before the first pool, which publication builds armed.
+    pub(crate) fn claim_render_pool(&self) -> Option<RenderClaim> {
+        self.render.lock().as_ref().map(|pool| pool.claim())
     }
 
     /// Drops the pool once its free-list release is consumed and the closed

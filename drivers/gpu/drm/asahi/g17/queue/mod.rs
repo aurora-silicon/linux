@@ -257,17 +257,19 @@ impl<B: Backend> Queue<B> {
         let engine = Engine::of(&command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = &command {
+        let render_claim = if let Validated::Render { ray_query, .. } = &command {
             let blocks = self
                 .backend
                 .render_scs_blocks(ray_query.map(|stage| stage.scratch.pages()))?;
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
-            // `guard` holds the VM's residency lease, so what this re-arms stays armed until
-            // the command is published, and a refusal comes back before anything is queued.
-            self.backend.provision_render()?;
-        }
+            // The packet holds the claim, so what this re-arms stays armed until the command is
+            // published, and a refusal comes back before anything is queued.
+            self.backend.provision_render()?
+        } else {
+            None
+        };
         self.prune_frontier(index);
         self.prune_frontier(other);
         // Claimed before the SUBMIT provisions this command's compute backing, so nothing it was
@@ -477,6 +479,7 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             producers,
             claim,
+            render_claim,
         )?;
         let scheduler = match engine {
             Engine::Render => &mut self.render,

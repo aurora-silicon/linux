@@ -2,20 +2,22 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """A render pool that pressure reclaim vacated is re-armed at SUBMIT, not at publication.
 
-`vacate_evicted_render_pools` gives back the backing of an idle evicted client's render pool. On
-NEO the pool used to be re-armed by the first publication that needed it, in the scheduler's
-worker, where the pages were charged to no memory cgroup. Now:
+`vacate_evicted_render_pools` and `reclaim_idle_render_pools` give back the backing of an idle
+client's render pool. On NEO the pool used to be re-armed by the first publication that needed it,
+in the scheduler's worker, where the pages were charged to no memory cgroup. Now:
 
 - `Queue::enqueue` calls `Backend::provision_render` for every render command, before it prunes or
-  queues anything, while the command's `VmJobGuard` holds the VM's residency lease;
-- the G17 backend re-arms the context's pool there (`provision_render_pool`), under
-  `client.charging(..)`, after checking its preparation lease;
-- `Context::rearm_render_pool` is the only NEO caller of `ensure_backing`: publication
-  (`Context::render_pool`, `build_render_pair`) only takes the pool, and a vacant one there is EIO;
+  queues anything, and hands the `RenderClaim` it returns to the command's `Packet`;
+- the G17 backend claims the context's pool there (`provision_render_pool`) and re-arms a vacant
+  one under `client.charging(..)`, after checking its preparation lease;
+- `RenderPool::claim` counts the claim under the backing lock and `RenderPool::vacate` keeps the
+  backing of a claimed pool, so no reclaim path empties it between SUBMIT and publication;
+- publication (`Context::render_pool`, `build_render_pair`) only takes the pool, and a vacant one
+  there is EIO;
 - the other `ensure_backing` callers are the M5 paths (`if alloc.uat.is_m5()` / `prepare_pool_backing`).
 
 --mutation no-submit-rearm / late-rearm / uncharged-rearm / no-lease-check / publication-rearms /
-pair-rearms inject each fault and must be caught.
+pair-rearms / unclaimed-vacate / claim-unlocked / claim-dropped inject each fault and must be caught.
 """
 import argparse
 import re
@@ -26,7 +28,7 @@ G17 = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi/g17'
 FILES = ['queue/mod.rs', 'job.rs', 'runtime/backend.rs', 'runtime/render/prepare.rs', 'context.rs',
          'queue/render.rs', 'queue/render/parked.rs', 'freelist.rs']
 MUTATIONS = ['no-submit-rearm', 'late-rearm', 'uncharged-rearm', 'no-lease-check', 'publication-rearms',
-             'pair-rearms']
+             'pair-rearms', 'unclaimed-vacate', 'claim-unlocked', 'claim-dropped']
 
 
 def sources(mutation):
@@ -36,13 +38,14 @@ def sources(mutation):
         assert old in files[name], (mutation, name, old)
         files[name] = files[name].replace(old, new, 1)
 
-    call = '            self.backend.provision_render()?;\n'
+    call = '            self.backend.provision_render()?\n'
     if mutation == 'no-submit-rearm':
-        sub('queue/mod.rs', call, '')
+        sub('queue/mod.rs', call, '            None\n')
     elif mutation == 'late-rearm':
-        sub('queue/mod.rs', call, '')
+        sub('queue/mod.rs', call, '            None\n')
         sub('queue/mod.rs', '        self.prune_frontier(other);\n',
-            '        self.prune_frontier(other);\n        self.backend.provision_render()?;\n')
+            '        self.prune_frontier(other);\n'
+            '        let render_claim = if render_claim.is_none() { self.backend.provision_render()? } else { None };\n')
     elif mutation == 'uncharged-rearm':
         sub('runtime/render/prepare.rs', 'Some(client) => client.charging(rearm),', 'Some(_) => rearm(),')
     elif mutation == 'no-lease-check':
@@ -56,6 +59,13 @@ def sources(mutation):
         sub('runtime/render/prepare.rs', '                            return Err(EIO);',
             '                            return pool.ensure_backing(&Allocator { dev: &dev, uat: &resources.uat, '
             'client: None }, &resources.global, self.context.vm());')
+    elif mutation == 'unclaimed-vacate':
+        sub('freelist.rs', '        if self.claims.load(Ordering::Acquire) != 0 {\n            return None;\n        }\n', '')
+    elif mutation == 'claim-unlocked':
+        sub('freelist.rs', '        let _backing = self.storage.backing.lock();\n        self.claims.fetch_add(',
+            '        self.claims.fetch_add(')
+    elif mutation == 'claim-dropped':
+        sub('queue/mod.rs', '            claim,\n            render_claim,\n        )?;', '            claim,\n            None,\n        )?;')
     return files
 
 
@@ -85,14 +95,20 @@ def check(files):
     elif prune < 0 or call > prune:
         failures.append('FAIL line 0: queue/mod.rs: enqueue re-arms render pools after it has started to queue')
 
-    if not re.search(r'fn provision_render\(&self\) -> Result \{ Ok\(\(\)\) \}', code['job.rs']):
+    new = enqueue.find('Packet::new(')
+    if new < 0 or not re.match(r'Packet::new\([^;]*\brender_claim,\s*\)\?;', enqueue[new:]):
+        failures.append('FAIL line 0: queue/mod.rs: the packet does not hold the SUBMIT render claim')
+    if not re.search(r'fn provision_render\(&self\) -> Result<Option<super::freelist::RenderClaim>> \{ Ok\(None\) \}',
+                     code['job.rs']):
         failures.append('FAIL line 0: job.rs: Backend::provision_render has no harmless default')
+    if '_render_claim: render_claim,' not in code['job.rs']:
+        failures.append('FAIL line 0: job.rs: Packet drops its render claim')
     backend = fn_body(code['runtime/backend.rs'], 'provision_render') or ''
     if 'self.provision_render_pool()' not in backend:
         failures.append('FAIL line 0: runtime/backend.rs: the G17 backend does not re-arm at SUBMIT')
 
     provision = fn_body(code['runtime/render/prepare.rs'], 'provision_render_pool') or ''
-    if 'client.charging(rearm)' not in provision or 'rearm_render_pool(' not in provision:
+    if 'client.charging(rearm)' not in provision or 'claim.pool().ensure_backing(' not in provision:
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT re-arm is not charged to the client')
     if 'enter_preparation(' not in provision or not re.search(r'if !lease\.is_current\(\) \{\s*return Err\(EAGAIN\);', provision):
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT re-arm does not check its preparation lease')
@@ -100,9 +116,19 @@ def check(files):
     pool = fn_body(code['context.rs'], 'render_pool') or ''
     if 'ensure_backing(' in pool or 'return Err(EIO);' not in pool:
         failures.append('FAIL line 0: context.rs: render_pool() re-arms at publication instead of failing a vacant pool')
-    rearm = fn_body(code['context.rs'], 'rearm_render_pool') or ''
-    if 'ensure_backing(' not in rearm:
-        failures.append('FAIL line 0: context.rs: rearm_render_pool() does not re-arm')
+    if 'claim_render_pool()' not in provision:
+        failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT does not claim the render pool')
+    if 'pool.claim()' not in (fn_body(code['context.rs'], 'claim_render_pool') or ''):
+        failures.append('FAIL line 0: context.rs: claim_render_pool() does not claim the pool')
+
+    vacate = fn_body(code['freelist.rs'], 'vacate') or ''
+    guard, take = vacate.find('self.claims.load('), vacate.find('backing.take()')
+    if guard < 0 or take < 0 or guard > take:
+        failures.append('FAIL line 0: freelist.rs: vacate() empties a claimed pool')
+    claim = fn_body(code['freelist.rs'], 'claim') or ''
+    lock, count = claim.find('self.storage.backing.lock()'), claim.find('self.claims.fetch_add(')
+    if lock < 0 or count < 0 or lock > count:
+        failures.append('FAIL line 0: freelist.rs: claim() is not counted under the backing lock')
 
     pair = fn_body(code['runtime/render/prepare.rs'], 'build_render_pair') or ''
     if 'ensure_backing(' in pair:
@@ -116,7 +142,7 @@ def check(files):
                 failures.append(f'FAIL line 0: {name}: ensure_backing outside an M5 path')
     prepare_callers = [m.start() for m in re.finditer(r'ensure_backing\(', code['runtime/render/prepare.rs'])]
     m5_helper = fn_body(code['runtime/render/prepare.rs'], 'prepare_pool_backing') or ''
-    if len(prepare_callers) != m5_helper.count('ensure_backing('):
+    if len(prepare_callers) != m5_helper.count('ensure_backing(') + provision.count('ensure_backing('):
         failures.append('FAIL line 0: runtime/render/prepare.rs: ensure_backing outside prepare_pool_backing')
     return failures
 
@@ -130,7 +156,7 @@ def main():
         print(f)
     if failures:
         sys.exit(1)
-    print('ok: vacated render pools are re-armed at SUBMIT under the client, publication only takes them')
+    print('ok: vacated render pools are re-armed at SUBMIT under the client and stay claimed until publication')
 
 
 if __name__ == '__main__':

@@ -11,7 +11,7 @@ use super::fw::freelist::*;
 use super::fw::initdata::{FreeListArgs, FreeListClass, FreeListControl, FREE_LIST_BLOCK_PAGES, FREE_LIST_BLOCK_SIZE};
 use super::object::{Allocator, CpuMap, KernelObject};
 use crate::mmu;
-use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kernel::{
     new_mutex,
     prelude::*,
@@ -702,6 +702,9 @@ pub(crate) struct RenderPool {
     client_residency: Option<Arc<mmu::ResidencyGate>>,
     /// The one VM (`mmu::Vm::id`) this pool's backing is aliased into.
     client_vm: u64,
+    /// Render commands between their SUBMIT and their drop ([`RenderClaim`]): while any, the
+    /// backing is not vacated.
+    claims: AtomicU32,
     control: KernelObject,
     state: KernelObject,
     served: AtomicBool,
@@ -711,6 +714,23 @@ pub(crate) struct RenderPool {
     /// The NEO pool's span of lower VA, reserved with its context: every backing, the first and
     /// each re-armed one, is placed there, so arming never competes for VA.
     window: Option<Arc<Window>>,
+}
+
+/// One render command of the pool's context, from its SUBMIT, which re-arms a vacated pool, until
+/// the command is dropped. While any is held, the pool's backing stays ([`RenderPool::vacate`]),
+/// so publication only takes it.
+pub(crate) struct RenderClaim(Arc<RenderPool>);
+
+impl RenderClaim {
+    pub(crate) fn pool(&self) -> &Arc<RenderPool> {
+        &self.0
+    }
+}
+
+impl Drop for RenderClaim {
+    fn drop(&mut self) {
+        self.0.claims.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Keeps both a physical identity and its logical pool alive during use.
@@ -770,7 +790,7 @@ impl RenderPool {
         let serial = RENDER_POOL_SERIAL.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
             |value| value.checked_add(1)).map_err(|_| EOVERFLOW)? + 1;
         Ok(Self { storage, epoch: AtomicU64::new(0), client_residency: client.residency_gate(),
-            client_vm: client.id(),
+            client_vm: client.id(), claims: AtomicU32::new(0),
             control, state, served: AtomicBool::new(true), serial, id,
             layout: PageLayout::M5(geometry), window: None })
     }
@@ -822,6 +842,7 @@ impl RenderPool {
             epoch: AtomicU64::new(0),
             client_residency: client.residency_gate(),
             client_vm: client.id(),
+            claims: AtomicU32::new(0),
             control,
             state,
             served: AtomicBool::new(false),
@@ -847,12 +868,25 @@ impl RenderPool {
     /// pool's free-list release consumed, so no firmware reference remains; the
     /// next staging requires a re-armed backing. The caller drops the result
     /// after releasing the device mutex.
+    /// A claimed pool keeps its backing ([`RenderClaim`]).
     pub(crate) fn vacate(&self) -> Option<RenderBacking> {
-        let backing = self.storage.backing.lock().take();
+        let mut backing = self.storage.backing.lock();
+        if self.claims.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let backing = backing.take();
         if backing.is_some() {
             self.storage.page_list.store(0, Ordering::Release);
         }
         backing
+    }
+    /// Claims the backing for a render command ([`RenderClaim`]). Taken under the backing lock,
+    /// so a [`Self::vacate`] either finished before it, leaving the pool vacant for the caller to
+    /// re-arm, or keeps the backing.
+    pub(crate) fn claim(self: &Arc<Self>) -> RenderClaim {
+        let _backing = self.storage.backing.lock();
+        self.claims.fetch_add(1, Ordering::AcqRel);
+        RenderClaim(self.clone())
     }
     /// Installs fresh backing into a vacant pool, unless another caller did.
     /// The next staging rewrites the control header and descriptor row for it

@@ -131,6 +131,8 @@ pub(crate) struct Packet {
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
     /// A compute command's hold on its owner's spare compute backing.
     _claim: Option<super::context::ComputeClaim>,
+    /// A render command's hold on its context's armed render pool.
+    _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVec<Fence>,
@@ -171,6 +173,7 @@ impl Packet {
         inputs: KVec<Fence>,
         producers: Option<Producers>,
         claim: Option<super::context::ComputeClaim>,
+        render_claim: Option<super::freelist::RenderClaim>,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
             Validated::Render { attachments, pass, .. } => {
@@ -189,6 +192,7 @@ impl Packet {
                 completion,
                 footprint,
                 _claim: claim,
+                _render_claim: render_claim,
                 batch_renders,
                 inputs,
                 producers,
@@ -427,7 +431,8 @@ pub(crate) trait Backend: Send + Sync {
     fn reserve_render_window(&self) -> Result { Ok(()) }
     /// Allocate what a render command's publication would need and its client's earlier
     /// publications gave back under memory pressure, so a refusal is this SUBMIT's.
-    fn provision_render(&self) -> Result { Ok(()) }
+    /// The claim keeps what it provisioned until the command is dropped.
+    fn provision_render(&self) -> Result<Option<super::freelist::RenderClaim>> { Ok(None) }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)
