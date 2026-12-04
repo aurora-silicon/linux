@@ -39,7 +39,7 @@ pub(crate) const RENDER_KICK_EVENT_MASK: [u64; 4] = [0; 4];
 /// from it rather than addresses.
 const USER_BASE: u64 = 0x10_0000_0000;
 /// The VDM control-stream register holds a 39-bit offset from [`USER_BASE`].
-pub(super) const VDM_OFFSET_LIMIT: u64 = 1 << 39;
+pub(crate) const VDM_OFFSET_LIMIT: u64 = 1 << 39;
 /// The deflake (context) buffer holds three sub-buffers: at its start and at two offsets
 /// that follow the control words of each cluster.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -166,7 +166,7 @@ const ZLS_COMPRESS_DEPTH: u64 = 1 << 6;
 const ZLS_COMPRESS_STENCIL: u64 = 1 << 8;
 /// Bits of the main word a partial render sets for itself.
 const ZLS_PARTIAL_CLEAR: u64 = ZLS_COMPRESS_DEPTH | ZLS_COMPRESS_STENCIL | 0xf << 56;
-pub(super) const STENCIL_CLEAR_BASE: u32 = 0x300;
+pub(crate) const STENCIL_CLEAR_BASE: u32 = 0x300;
 /// Value of the ZLS swizzle registers and descriptor field.
 const ZLS_SWIZZLE: u32 = 0x0404_0404;
 /// Value of register 0x15359 in the partial store and resume arrays; the
@@ -176,7 +176,7 @@ const UNK_15359_PARTIAL: u64 = 0x20;
 /// +0x1f50.
 const UNK_15049: u64 = 0x10_0000;
 /// USC program offsets carry tag bits that are not part of the address.
-pub(super) const USC_OFFSET_TAG_MASK: u32 = 7;
+pub(crate) const USC_OFFSET_TAG_MASK: u32 = 7;
 
 /// A depth or stencil surface.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -574,12 +574,12 @@ impl PassWords {
 }
 
 /// Offset of an address from the user window base.
-pub(super) fn user_offset(va: u64) -> Result<u64> {
+pub(crate) fn user_offset(va: u64) -> Result<u64> {
     va.checked_sub(USER_BASE).ok_or(EINVAL)
 }
 
 /// Offset of an address from the user window base that fits 32 bits.
-pub(super) fn user_offset32(va: u64) -> Result<u32> {
+pub(crate) fn user_offset32(va: u64) -> Result<u32> {
     u32::try_from(user_offset(va)?).map_err(|_| EINVAL)
 }
 

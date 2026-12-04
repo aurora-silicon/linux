@@ -113,13 +113,27 @@ fn single_layer_compressed_depth_zls(pass: &RenderPass) -> bool {
         && (pass.zls_control & (S_LOAD | S_STORE) == 0 || pass.stencil.va != 0)
 }
 
-pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::BlockGeometry> {
+fn total_ram_bytes() -> Result<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static TOTAL_RAM_BYTES: AtomicU64 = AtomicU64::new(0);
+    let cached = TOTAL_RAM_BYTES.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Ok(cached);
+    }
     let mut info = core::mem::MaybeUninit::<kernel::bindings::sysinfo>::zeroed();
     // SAFETY: The complete sysinfo is initialized and writable.
     unsafe { kernel::bindings::si_meminfo(info.as_mut_ptr()); }
     // SAFETY: The object was initialized before si_meminfo filled it.
     let info = unsafe { info.assume_init() };
     let ram = (info.totalram as u64).checked_mul(u64::from(info.mem_unit)).ok_or(EOVERFLOW)?;
+    if ram != 0 {
+        TOTAL_RAM_BYTES.store(ram, Ordering::Relaxed);
+    }
+    Ok(ram)
+}
+
+pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::BlockGeometry> {
+    let ram = total_ram_bytes()?;
     let initial = blocks.checked_mul(crate::g17::buffer::BlockGeometry::M5_BLOCK_BYTES)
         .ok_or(EOVERFLOW)?;
     crate::g17::buffer::BlockGeometry::m5(ram, initial as u64)
