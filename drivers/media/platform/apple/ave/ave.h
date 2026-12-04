@@ -457,6 +457,7 @@ struct ave_params {
 	u32 fps_int; /* the same, rounded */
 	/* The layout's encode settings, see struct ave_fw_layout. */
 	bool h264_inter;
+	bool rate_control;
 	u32 slots;
 	u32 refs; /* max_num_ref_frames + 1 */
 	bool bframes;
@@ -591,6 +592,8 @@ struct ave_ctx {
 	struct v4l2_pix_format_mplane src_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_fract timeperframe;
+	/* Frame rate from the last S_PARM, rounded, with rate_control. */
+	u32 fps_now;
 	struct work_struct run_work;
 	struct delayed_work poll_work;
 

@@ -21,6 +21,8 @@ struct ave_dev {
 struct ave_ctx {
 	struct ave_dev *ave;
 	struct ave_session *sess;
+	u32 fps_now;
+	u32 bitrate_peak;
 	int ready;
 };
 

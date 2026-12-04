@@ -2233,6 +2233,50 @@ static void ave_6070_h264_inter(struct kunit *test)
 }
 
 /*
+ * 6070.11.1 CBR and VBR rate control: Start selects firmware mode 1 (not
+ * mode 2, which is constant QP on 6070), Process writes the live bit rate
+ * scaled by S_PARM frame-rate changes, and VBR updates its data-rate limit.
+ */
+static void ave_6070_rate_control(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	u8 *start = kunit_kzalloc(test, 0x32dc8, GFP_KERNEL);
+	u8 *process = kunit_kzalloc(test, 0x6838, GFP_KERNEL);
+	const struct ave_start_layout *sl;
+	const struct ave_proc_layout *pl;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, start);
+	KUNIT_ASSERT_NOT_NULL(test, process);
+	KUNIT_EXPECT_TRUE(test, ave_layout_6070_11_1.rate_control);
+
+	ave_test_6070_session(test, ave, ctx, sess, AVE_CODEC_H264, 1280, 720);
+	sl = &ave->layout->start[AVE_CODEC_H264 - 1];
+	pl = &ave->layout->process[AVE_CODEC_H264 - 1];
+	sess->p.rate_control = true;
+	sess->p.rc_mode = AVE_RC_CBR;
+	sess->p.bitrate = 4000000;
+	sess->p.fps_int = 30;
+	ctx->fps_now = 60;
+	ave_test_6070_build(test, ctx, start, process, 4000000);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->rc_mode), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->bitrate), 4000000U);
+	/* 4 Mbit/s at 60 fps in a 30 fps session scales to 2 Mbit/s for fw. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate), 2000000U);
+
+	sess->p.rc_mode = AVE_RC_VBR;
+	ctx->bitrate_peak = 8000000;
+	ave_test_6070_build(test, ctx, start, process, 4000000);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->rc_mode), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate), 2000000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->limits), 1U);
+}
+
+/*
  * The M3 generation binds probe-only: no build is pinned, the coprocessor
  * is never started, and nothing is encoded, whatever layout a TEXT CRC
  * might select.
@@ -2289,6 +2333,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_6070_split_surfaces),
 	KUNIT_CASE(ave_6070_start_process_fields),
 	KUNIT_CASE(ave_6070_h264_inter),
+	KUNIT_CASE(ave_6070_rate_control),
 	KUNIT_CASE(ave_6070_reordered_pictures),
 	KUNIT_CASE(ave_6070_hevc_contract),
 	KUNIT_CASE(ave_6070_entropy_interleave),
