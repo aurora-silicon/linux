@@ -51,7 +51,7 @@ struct apple_atcphy {
     struct reset_controller_dev rcdev;
     void *dev;
     int lock, dp_link_rate;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, swap_lanes, ss_tunables, usb3_tunables, dp_tunables, usb2_need_reset;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables, usb2_need_reset;
     bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
@@ -143,7 +143,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
 static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
 /* Calibration writes are leaves; the profile test checks their dispatch. */
-static unsigned int dp_bank_writes;
+static unsigned int dp_bank_writes __attribute__((unused));
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; dp_bank_writes++; }
 static void atcphy_apply_tunables(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -1971,7 +1971,7 @@ struct apple_atcphy {
     struct { unsigned char *core, *pipehandler; } regs;
     void *dev;
     int lock;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, ss_tunables, usb3_tunables, dp_tunables, mode_dirty;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, ss_tunables, usb3_tunables, dp_tunables, mode_dirty;
     unsigned int dp_owned_pmas, dp_idle_pmas;
     unsigned int dp_usb_context_valid, dp_usb_context_dirty;
     u32 dp_usb_context[2][27];
@@ -2382,7 +2382,7 @@ struct apple_atcphy {
     struct { unsigned char *core, *lpdptx, *lioa, *pipehandler; } regs;
     void *dev;
     int lock, dp_link_rate;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
     bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;

@@ -307,7 +307,12 @@ impl Registry {
             buffers <- BufferIds::new(),
             metrics: Arc::new(MetricsIds::for_firmware(variant.m5_commands)?, GFP_KERNEL)?,
             qos_ids: QosIds::new()?,
-            admission: admission::Pool::with_waiters(kick::queue_limit(variant.qid_floor), queues, renders)?,
+            admission: admission::Pool::with_waiters_and_depth(
+                kick::queue_limit(variant.qid_floor),
+                super::pairs::render_depth_for_device(variant.m5_commands),
+                queues,
+                renders,
+            )?,
             render: render::RenderState::new(clusters, deflake, descriptor_flags)?,
             identities: queue::Identities::new(),
             compute: {
@@ -618,15 +623,18 @@ impl Registry {
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .filter(|queue| queue.owner() == Some(owner))
-            .min_by_key(|queue| {
-                (
+            // Compare keys, not guards: a kept guard would be held while the next cell is locked.
+            .map(|queue| {
+                let key = (
                     queue.configuring(),
                     queue.active_len(),
                     queue.last_published(),
                     queue.channel_index(),
-                )
+                );
+                (key, queue.qid())
             })
-            .map(|queue| queue.qid())
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, qid)| qid)
     }
 
     /// Appends covered active compute kicks from every compute channel of `owner` other than
@@ -1358,6 +1366,8 @@ pub(super) struct Backend {
     /// Render pairs this owner may hold, fixed at creation with its scheduler's
     /// credits and its render pool's sizing.
     pairs: u8,
+    /// Commands each physical render pair of this owner holds in flight.
+    render_depth: u8,
     /// Physical compute channels this owner may hold (up to three on M5 Pro, one elsewhere).
     compute_channels: u8,
     /// The publication batch of this owner's last publication, finished and kept for the
@@ -1441,8 +1451,9 @@ impl Backend {
             };
             // The new context may reuse a pooled scheduler page: clear released QoS rows first.
             firmware.queues.qos_ids.forget_released(|ids| firmware.port.qos_forget(ids));
-            // G17P queues of one VM join its live execution context (super::exec_share).
-            let joined = if firmware.uat.is_m5() { None } else { super::exec_share::join(vm) };
+            // Queues of one VM share its live execution context (super::exec_share)
+            // so caches tagged by context ID stay coherent across queues of a client.
+            let joined = super::exec_share::join(vm);
             let attempt = if let Some((execution, share)) = joined {
                 Ok((
                     execution,
@@ -1462,7 +1473,16 @@ impl Backend {
                     reclaimable,
                     installed,
                 )?;
-                firmware.uat.new_execution_context(vm, super::channel::control_witnessed()).map(|execution| (execution, slot, None))
+                match firmware.uat.new_execution_context(vm, super::channel::control_witnessed()) {
+                    Ok(execution) => match super::exec_share::offer(vm, &execution) {
+                        Ok(share) => Ok((execution, slot, Some(share))),
+                        Err(error) => {
+                            execution.release();
+                            Err(error)
+                        }
+                    },
+                    Err(error) => Err(error),
+                }
             } else {
                 Err(ENOSPC)
             };
@@ -1483,8 +1503,7 @@ impl Backend {
                     break result;
                 }
                 Err(error) if error == ENOSPC => {
-                    // Every open queue holds one context; this one holds no
-                    // slot or context any more.
+                    // This creator holds no slot or execution context any more.
                     let open = firmware.queues.admission.queues();
                     let closing = firmware.uat.execution_contexts_used().saturating_sub(open);
                     if closing == 0 || now_ns().saturating_sub(started) >= RETAINED_CONTEXT_WAIT_NS {
@@ -1514,11 +1533,6 @@ impl Backend {
         };
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
-        let share = match share {
-            Some(share) => Some(share),
-            None if !uat.is_m5() => Some(super::exec_share::offer(vm, &execution)?),
-            None => None,
-        };
         let context = Arc::new(
             Context::new(
                 &alloc,
@@ -1560,6 +1574,7 @@ impl Backend {
                     admission,
                     direct_slot: core::sync::atomic::AtomicU32::new(0),
                     pairs: super::pairs::per_owner(),
+                    render_depth: super::pairs::render_depth_for_device(shared.variant.m5_commands),
                     compute_channels: super::pairs::compute_channels_per_owner(),
                     spare_batch <- kernel::new_mutex!(None, "g17::Backend::spare_batch"),
                 }),
@@ -2272,10 +2287,10 @@ pub(super) struct DeferredBatch {
     tvb: KVVec<super::buffer::TvbRelease>,
 }
 impl DeferredBatch {
-    const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH as usize
+    const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
         > crate::hw::t8140::queues::COMPUTE_DEPTH
     {
-        crate::hw::t8140::queues::RENDER_DEPTH as usize
+        crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
     } else {
         crate::hw::t8140::queues::COMPUTE_DEPTH
     };
@@ -2308,7 +2323,7 @@ impl DeferredBatch {
         }
     }
     /// Holds nothing: finished, or never used.
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         !self.has_source_completions
             && self.values.is_empty()
             && self.bindings.is_empty()
@@ -2703,6 +2718,7 @@ impl super::Firmware {
                 &mut combined,
             )?;
         }
+        packet.check_firmware_producers()?;
         if packet.completion.sources().is_some() {
             self.publish_compute_inputs(owner, qid, packet, combined.as_slice(), deferred)
         } else {
@@ -3317,8 +3333,7 @@ impl Backend {
         let m5 = self.context.is_m5();
         let has_sources = packet.completion.sources().is_some();
         let bound_count = self.context.compute_binding_count() as usize;
-        if self.context.render_seen()
-            || bound_count == 0
+        if bound_count == 0
             || bound_count > super::pairs::COMPUTE_CHANNELS_MAX
             || (bound_count > 1 && packet.order.wait_through[1].is_some())
             || packet.cancel_requested()
@@ -3326,6 +3341,9 @@ impl Backend {
             || self.admission_open().is_err()
         {
             return None;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            return Some(Err(error));
         }
         let cells = self.direct.lock().clone();
         let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
@@ -3339,12 +3357,39 @@ impl Backend {
             return None;
         }
         let generation = port.generation();
-        let (direct_frontier, direct_native, direct_holds, cross_qid_mask) =
+        let (mut direct_frontier, direct_native, direct_holds, cross_qid_mask) =
             if let Some(sources) = packet.completion.sources() {
                 self.resolve_direct_sources(port, generation, target_qid, m5, sources)?
             } else {
                 (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
             };
+        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
+        // (and skip the mutex altogether when no render of this context is in flight), then keep
+        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
+        if self.context.render_seen()
+            && packet.order.wait_through[0].is_some()
+            && self.context.render_active() != 0
+        {
+            let render_frontier = {
+                let state = self.shared.state.lock();
+                let firmware = (*state).as_deref()?;
+                if !lease.is_current()
+                    || firmware.recovery.pending()
+                    || firmware.queues.render.replay_parked()
+                {
+                    return None;
+                }
+                match firmware.queues.render_prefix(self.owner, packet) {
+                    Ok(frontier) => frontier,
+                    Err(error) => return Some(Err(error)),
+                }
+            };
+            for dep in render_frontier.as_slice() {
+                if direct_frontier.insert(0, *dep).is_err() {
+                    return None;
+                }
+            }
+        }
         // Only an independent kick without input sources of an owner whose primary channel runs
         // sustained heavy work may leave the primary ring ([`Self::fans_out`]); the primary
         // cell's lock-free hint answers that without a lock.
@@ -3806,12 +3851,22 @@ impl Backend {
     /// its queue is already bound and nothing has to wait, as renders do. Any
     /// wait leaves the command, unpublished, to its scheduler.
     pub(super) fn try_compute_early(&self, packet: &Arc<super::job::Packet>) -> bool {
-        if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_dependencies() {
+        if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
         // A command the ray-traversal rule could hold now is left to its scheduler.
         if !self.traversal_inline(packet) {
             return false;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                packet.set_early_result(Err(ECANCELED));
+                return true;
+            }
+            packet.completion.fail_unpublished(error);
+            packet.set_early_result(Err(error));
+            return true;
         }
         if !packet.begin_publication() {
             packet.completion.fail_unpublished(ECANCELED);
@@ -4096,6 +4151,10 @@ impl Backend {
                     bound = false;
                     drop(state);
                     drop(lease);
+                    if !deferred.is_idle() {
+                        deferred.finish();
+                        packet.check_dependencies()?;
+                    }
                     continue;
                 }
                 if !sibling_tried
@@ -4125,6 +4184,10 @@ impl Backend {
                             Some(false) => {
                                 drop(state);
                                 drop(lease);
+                                if !deferred.is_idle() {
+                                    deferred.finish();
+                                    packet.check_dependencies()?;
+                                }
                                 if self.try_add_compute_sibling(required, &admission)? {
                                     self.sibling_backoff_until.store(0, Ordering::Relaxed);
                                 } else {
@@ -4156,6 +4219,10 @@ impl Backend {
                     // free it.
                     drop(state);
                     drop(lease);
+                    if !deferred.is_idle() {
+                        deferred.finish();
+                        packet.check_dependencies()?;
+                    }
                     self.shared.queue_events();
                     admission.timed(AdmissionWait::OuterRoom, || {
                         self.wait_release(domain, claimed, &admission)
@@ -4180,6 +4247,14 @@ impl Backend {
                     }
                     drop(state);
                     drop(lease);
+                    if !deferred.is_idle() {
+                        // Inline `replay_compute` above may have queued a failed
+                        // predecessor's fence signal in this batch; drain it off-lock
+                        // and revalidate dependencies before waiting or retrying.
+                        deferred.finish();
+                        packet.check_dependencies()?;
+                        continue;
+                    }
                     self.shared.queue_events();
                     let wait = if recovering { AdmissionWait::Recovery } else { AdmissionWait::Publication };
                     admission.timed(wait, || self.wait_release(progress, observed, &admission))?;

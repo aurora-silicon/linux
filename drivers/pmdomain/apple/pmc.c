@@ -841,7 +841,8 @@ static int apple_pmc_interfaces_restore(struct apple_pmc *pmc)
  * they had then. If the BWR enable does not take the change on the way off,
  * the boost enable gets its old value back; if that rollback fails too, keep
  * consumer_off set with the saved bits so callers must verify restoration
- * before resuming the pipe. Nothing is retried.
+ * before resuming the pipe. On the way on, a BWR failure puts the boost
+ * enable back to what it had before. Nothing is retried.
  */
 static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool on)
 {
@@ -854,11 +855,18 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
 	if (on != dom->consumer_off) {
 		ret = -EALREADY;
 	} else if (on) {
+		bool boost = apple_pmc_interface_read(pmc, hw->boost_enable) &
+			     BIT(dom->boost_bit);
+
 		ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit,
 						 dom->consumer_boost);
-		if (!ret)
+		if (!ret) {
 			ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit,
 							 dom->consumer_bwr);
+			if (ret)
+				apple_pmc_interface_update(pmc, hw->boost_enable,
+							   dom->boost_bit, boost);
+		}
 		if (!ret)
 			dom->consumer_off = false;
 	} else {
@@ -1143,17 +1151,36 @@ out:
 	return found;
 }
 
+static int apple_pmc_interface_consumer_state(struct apple_pmc_domain *dom)
+{
+	struct apple_pmc *pmc = dom->pmc;
+	const struct apple_pmc_hw *hw = pmc->hw;
+	unsigned long flags;
+	int ret;
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	if (dom->consumer_off) {
+		if ((apple_pmc_interface_read(pmc, hw->bwr_enable) & BIT(dom->bwr_bit)) ||
+		    (apple_pmc_interface_read(pmc, hw->boost_enable) & BIT(dom->boost_bit)))
+			ret = -EIO;
+		else
+			ret = -EALREADY;
+	} else {
+		ret = 0;
+	}
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+
+	return ret;
+}
+
 static int apple_pmc_interface_check_dom(struct apple_pmc_domain *dom,
 					 struct platform_device *pdev)
 {
-	unsigned long flags;
 	int ret;
 
 	if (IS_ERR(dom))
 		return PTR_ERR(dom);
-	raw_spin_lock_irqsave(&dom->pmc->lock, flags);
-	ret = dom->consumer_off ? -EALREADY : 0;
-	raw_spin_unlock_irqrestore(&dom->pmc->lock, flags);
+	ret = apple_pmc_interface_consumer_state(dom);
 	put_device(&pdev->dev);
 	return ret;
 }

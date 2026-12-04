@@ -1508,6 +1508,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x148 0x04>;
 				label = "atc0-usb-aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -1542,6 +1543,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x160 0x04>;
 				label = "atc1_usb_aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -1576,6 +1578,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x178 0x04>;
 				label = "atc2_usb_aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -1610,6 +1613,7 @@
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x190 0x04>;
 				label = "atc3_usb_aon";
+				apple,always-on; /* The ATC PHY loses its state without it */
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				status = "okay";
@@ -3012,6 +3016,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <0x00 0x00 0x3ba 0x04>, <0x00 0x00 0x3c7 0x04>;
 			iommus = <&ane_dart0 0x00>, <&ane_dart1 0x00>, <&ane_dart2 0x00>;
+			dma-coherent;
 			power-domains = <&ps_ane_sys>;
 			memory-region = <&ane_fw_text>, <&ane_fw_data>;
 			memory-region-names = "firmware-text", "firmware-data";
