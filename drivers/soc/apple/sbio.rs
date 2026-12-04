@@ -2373,6 +2373,14 @@ impl SepData {
                 e
             );
         }
+        if let Err(e) = self.register_pnon() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{}: {:?}\n",
+                crate::pnon_dev::DEVICE_NAME,
+                e
+            );
+        }
         if let Err(e) = self.register_key() {
             dev_err_ratelimited!(
                 self.dev,

@@ -461,6 +461,7 @@ struct brcmf_pciedev_info {
 	struct brcmf_otp_params otp;
 	bool fwseed;
 	bool fw_dead;
+	bool d3_suspended;
 	/* A firmware death asked for a reset that has not run yet. */
 	bool reset_wanted;
 	u32 recoveries;
@@ -1319,6 +1320,9 @@ static void brcmf_pcie_hostready(struct brcmf_pciedev_info *devinfo)
 static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+
+	if (READ_ONCE(devinfo->d3_suspended))
+		return IRQ_NONE;
 
 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint)) {
 		/* Mask the dongle only: irq_ready gates ring servicing while the
@@ -3665,6 +3669,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	}
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	WRITE_ONCE(devinfo->d3_suspended, true);
+	if (devinfo->irq_allocated)
+		synchronize_irq(devinfo->pdev->irq);
+	brcmf_pcie_intr_disable(devinfo);
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		brcmf_pcie_pm_leave_D3(dev);
@@ -3711,6 +3719,13 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		return 0;
 	}
 
+	if (!pci_device_is_present(devinfo->pdev)) {
+		brcmf_err(bus, "PCIe device absent on resume, skipping BAR access\n");
+		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+		return -ENODEV;
+	}
+
 	/* Check if device is still up and running, if so we are ready */
 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
@@ -3720,6 +3735,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 			goto cleanup;
 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
 		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+		WRITE_ONCE(devinfo->d3_suspended, false);
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);

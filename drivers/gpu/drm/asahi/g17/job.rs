@@ -28,7 +28,7 @@ const COMPUTE_CREDITS: u32 = crate::hw::t8140::queues::COMPUTE_DEPTH as u32;
 /// behind a long frontier (about 120 of them under Astro Bot) made every submit
 /// quadratic, about 1 ms of CPU. Past this many, the scheduler waits on one
 /// merged fence instead: the same wait, while status checks keep each fence.
-const MERGED_DEPENDENCIES: usize = 8;
+pub(crate) const MERGED_DEPENDENCIES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Engine {
@@ -132,6 +132,9 @@ pub(crate) struct Packet {
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVec<Fence>,
+    /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
+    /// take them over in firmware.
+    shared_inputs: Option<super::sync_input::CommandInputs>,
     /// The other engine's producers this packet waits for in firmware, checked for failure
     /// through that engine's failure log instead of one fence each.
     producers: Option<Producers>,
@@ -167,6 +170,7 @@ impl Packet {
         completion: Arc<Completion>,
         batch_renders: u16,
         inputs: KVec<Fence>,
+        shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
@@ -187,6 +191,7 @@ impl Packet {
                 footprint,
                 batch_renders,
                 inputs,
+                shared_inputs,
                 producers,
                 publication: AtomicU8::new(0),
                 cancelled: AtomicBool::new(false),
@@ -236,7 +241,7 @@ impl Packet {
     /// Replay holds the device mutex. Its original inputs were satisfied before
     /// first publication; never sleep on a fence that needs event service here.
     pub(crate) fn check_replay_dependencies(&self) -> Result {
-        for fence in &self.inputs {
+        for fence in self.inputs() {
             super::dependency::replay_status(fence_status(fence))?;
         }
         self.check_firmware_producers()?;
@@ -249,7 +254,7 @@ impl Packet {
     pub(crate) fn check_dependencies(&self) -> Result {
         let polls = if self.command.long_job() { 5 } else { 1 };
         let deadline = super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * polls * 1_000_000);
-        for fence in &self.inputs {
+        for fence in self.inputs() {
             loop {
                 if self.cancel_requested() || self.completion.status().get() != 0 {
                     return Err(ECANCELED);
@@ -292,7 +297,20 @@ impl Packet {
 
     /// Dependency-bearing packets remain on the scheduler publication path.
     pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || self.producers.is_some()
+        self.inputs().next().is_some() || self.producers.is_some()
+    }
+
+    /// The fences checked on the host before publication: the command's own, then its
+    /// submission's inputs.
+    fn inputs(&self) -> impl Iterator<Item = &Fence> {
+        let shared = self.shared_inputs.as_ref().map_or(&[][..], |inputs| inputs.fences());
+        Iterator::chain(self.inputs.iter(), shared)
+    }
+
+    /// Host-waited inputs keep a packet on the scheduler publication path;
+    /// already-published cross-engine firmware producers do not.
+    pub(crate) fn has_host_dependencies(&self) -> bool {
+        self.inputs().next().is_some()
     }
 
     pub(crate) fn begin_publication(&self) -> bool {
@@ -411,6 +429,8 @@ pub(crate) trait Backend: Send + Sync {
     /// Render pairs this logical queue may hold, fixed when it is created: its
     /// render scheduler's credits are fixed then too.
     fn render_pairs(&self) -> u32 { 1 }
+    /// Commands each physical render pair of this queue holds in flight.
+    fn render_depth(&self) -> u32 { RENDER_CREDITS }
     fn supports_engine(&self, _engine: Engine) -> bool { true }
     /// Device policy applied to a validated command before it is ordered (the M5 resource
     /// plan).
@@ -648,6 +668,10 @@ pub(crate) struct Fences {
     /// producers in firmware: what that engine's failure log must keep for it.
     pub(crate) producers: Option<(u64, Option<u64>)>,
     pub(crate) owner: Arc<Completion>,
+    /// True when `Scheduler::enqueue()` already published this command inline
+    /// before returning, so later cross-engine consumers can publish inline too
+    /// without waiting for `scheduled` to signal through `drm_sched`.
+    pub(crate) inline_published: bool,
 }
 
 impl super::dependency::Retention for Fences {
@@ -683,7 +707,7 @@ impl<B: Backend> Scheduler<B> {
     {
         let (credits, name) = match engine {
             Engine::Render => (
-                RENDER_CREDITS.checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
+                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
                 c_str!("aurora_g17_render"),
             ),
             Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
@@ -786,6 +810,7 @@ impl<B: Backend> Scheduler<B> {
             timestamp_waits: None,
             producers: None,
             owner: packet.completion.clone(),
+            inline_published: inline && packet.is_published(),
         })
     }
 }

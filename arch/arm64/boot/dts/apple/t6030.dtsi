@@ -462,6 +462,13 @@
 			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 
+	cpu_pmu: pmu {
+		compatible = "apple,t6030-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -1945,13 +1952,14 @@
 				<0x5 0x9e00c000 0x0 0x4000>,	/* phy-shared */
 				<0x5 0x9e040000 0x0 0x40000>,	/* phy-ip */
 				<0x5 0x9400c000 0x0 0x4000>,	/* intr2axi0 */
-				<0x5 0x9500c000 0x0 0x4000>;	/* intr2axi1 */
+				<0x5 0x9500c000 0x0 0x4000>,	/* intr2axi1 */
+				<0x5 0x9e004000 0x0 0xc000>;	/* phy-block */
 			reg-names = "config", "rc",
 				    "port0", "port1", "port2", "port3",
 				    "phy0", "phy1", "phy2", "phy3",
 				    "axi2af", "cio3pll", "clkgen",
 				    "phy-common", "phy-shared", "phy-ip",
-				    "intr2axi0", "intr2axi1";
+				    "intr2axi0", "intr2axi1", "phy-block";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1038 IRQ_TYPE_LEVEL_HIGH>,

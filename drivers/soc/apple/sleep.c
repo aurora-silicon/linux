@@ -903,6 +903,8 @@ struct apple_sleep {
 	bool fewer_cpus;
 	/* soc->untested, unless the node has apple,sleep-tested: the opt-ins below apply. */
 	bool untested;
+	/* A GP PCIe host whose wake tables the loader didn't publish: a deep sleep is refused */
+	bool gp_pcie_undescribed;
 	struct apple_sleep_region_state *region;
 	void __iomem *ps;
 	void __iomem *pwrgate;
@@ -1477,6 +1479,70 @@ void apple_sleep_apcie_ports_owned(bool owned)
 	WRITE_ONCE(apcie_ports_host_owned, owned);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
+
+/*
+ * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
+ * struct apple_sleep so that driver may probe before this one.
+ */
+struct apple_sleep_deep_veto {
+	struct list_head node;
+	struct device *dev;
+	bool (*vetoes)(struct device *dev);
+};
+
+static LIST_HEAD(sleep_deep_vetoes);
+static DEFINE_MUTEX(sleep_deep_veto_lock);
+
+static void apple_sleep_deep_veto_drop(void *data)
+{
+	struct apple_sleep_deep_veto *veto = data;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_del(&veto->node);
+}
+
+int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev))
+{
+	struct apple_sleep_deep_veto *veto;
+
+	veto = devm_kzalloc(dev, sizeof(*veto), GFP_KERNEL);
+	if (!veto)
+		return -ENOMEM;
+	veto->dev = dev;
+	veto->vetoes = vetoes;
+	scoped_guard(mutex, &sleep_deep_veto_lock)
+		list_add_tail(&veto->node, &sleep_deep_vetoes);
+
+	return devm_add_action_or_reset(dev, apple_sleep_deep_veto_drop, veto);
+}
+EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
+
+/*
+ * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
+ * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
+ * later, as a device's suspend or the checks at .enter, still refuses the deep sleep.
+ */
+static bool apple_sleep_deep_vetoed(void)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct apple_sleep_deep_veto *veto;
+
+	/* The same check as .begin's, which stays for a host that leaves after this one. */
+	if (sleep_apcie_ports_orphaned(s)) {
+		dev_info(s->dev, "deep sleep vetoed: no host sets the PCIe ports up again after one\n");
+		return true;
+	}
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
+		if (!veto->vetoes || veto->vetoes(veto->dev)) {
+			dev_info(s->dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
+			return true;
+		}
+	}
+
+	return false;
+}
 
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
 void apple_sleep_apcie_port_up(unsigned int idx)
@@ -2256,19 +2322,26 @@ static bool apple_sleep_wdt_same_block(const struct resource *sleep_wdt,
 	return sleep_wdt->start == wdt->start;
 }
 
-static bool apple_sleep_dt_owns_wdt(const struct resource *wdt)
+/*
+ * The sleep's safety net (WD1 with .wdt_wd1, else WD2) is the timer the watchdog drives: WD2
+ * where its node has a "reconfig" region, WD1 otherwise.
+ */
+static bool apple_sleep_dt_owns_wdt(struct device *dev, const struct resource *wdt)
 {
+	bool wd1 = of_property_match_string(dev->of_node, "reg-names", "reconfig") < 0;
+	const struct of_device_id *match;
 	struct device_node *np = NULL;
 	bool found = false;
 
 	if (!wdt)
 		return false;
 
-	for_each_matching_node(np, apple_sleep_of_match) {
+	for_each_matching_node_and_match(np, apple_sleep_of_match, &match) {
+		const struct apple_sleep_soc *soc = match->data;
 		struct resource res;
 		int idx;
 
-		if (!of_device_is_available(np))
+		if (!of_device_is_available(np) || soc->wdt_wd1 != wd1)
 			continue;
 		idx = of_property_match_string(np, "reg-names", "wdt");
 		if (idx < 0 || of_address_to_resource(np, idx, &res))
@@ -2312,7 +2385,7 @@ int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 	if (!dev || !wdt || !restore)
 		return -EINVAL;
 
-	return apple_sleep_wdt_register_matched(dev, apple_sleep_dt_owns_wdt(wdt),
+	return apple_sleep_wdt_register_matched(dev, apple_sleep_dt_owns_wdt(dev, wdt),
 						restore, data);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_wdt_register);
@@ -7410,7 +7483,7 @@ static int apple_sleep_begin(suspend_state_t state)
 		apple_sleep->smc_woke_alone = false;
 		sleep_pins_save(apple_sleep);
 	}
-	/* Before apple_wdt's suspend stops it: what user space had, for .end */
+	/* Before the sleep takes WD1 over: what user space had, for .end */
 	if (apple_sleep->soc->wdt_wd1 && !apple_sleep->wd1_saved) {
 		apple_sleep->wd1_saved_ctl = readl(apple_sleep->wdt + WDT_WD1_CTL);
 		apple_sleep->wd1_saved_bite = readl(apple_sleep->wdt + WDT_WD1_BITE);
@@ -7755,8 +7828,8 @@ static int apple_sleep_prepare(void)
 	/* Every device .suspend has run: no owner registers after this. */
 	sleep_ans_late_close();
 	/*
-	 * WD1 on its own (T8103): apple_wdt's .suspend stopped it, and nothing else would reset
-	 * a hang between here and the commit, which arms it again.
+	 * WD1 has run since .begin (apple_wdt leaves it to the sleep): the rest of the entry, up
+	 * to the commit, gets the whole timeout too.
 	 */
 	if (s && s->soc->wdt_wd1 && pm_suspend_via_firmware())
 		apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
@@ -7917,6 +7990,7 @@ static const struct platform_suspend_ops apple_sleep_ops = {
 	.enter = apple_sleep_enter,
 	.wake = apple_sleep_report,
 	.end = apple_sleep_end,
+	.deep_vetoed = apple_sleep_deep_vetoed,
 };
 
 /* For a SoC with early_context: the same, with the scopes its entry needs held */
@@ -7930,6 +8004,7 @@ static const struct platform_suspend_ops apple_sleep_early_ops = {
 	.enter = apple_sleep_enter,
 	.wake = apple_sleep_report,
 	.end = apple_sleep_end,
+	.deep_vetoed = apple_sleep_deep_vetoed,
 };
 
 static int apple_sleep_read_wake_sources(struct apple_sleep *s)
@@ -8556,6 +8631,9 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 		dev_warn(s->dev, "deep sleep: no PCIe tunables for ANS, its PCIe block can't come back\n");
 		missing++;
 	}
+	/* The provider has said so when it mapped its registers. */
+	if (s->gp_pcie_undescribed)
+		missing++;
 
 	/*
 	 * A host with the managed radio contract refuses a deep sleep unless it can recover the

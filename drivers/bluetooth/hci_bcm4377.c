@@ -3286,6 +3286,8 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_CODED);
 	if (bcm4377->hw->broken_le_ext_adv_report_phy)
 		hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
+	/* System sleep suspends and resumes HCI from bcm4377_suspend()/resume(). */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 
 	hci_set_brcm_capable(hdev);
 
@@ -3436,18 +3438,25 @@ static int bcm4377_suspend(struct device *dev)
 	return ret;
 }
 
+static bool bcm4377_mmio_ready(struct pci_dev *pdev)
+{
+	u16 cmd = 0;
+
+	if (!pci_device_is_present(pdev))
+		return false;
+	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX)
+		return false;
+	return !!(cmd & PCI_COMMAND_MEMORY);
+}
+
 static int bcm4377_read_rom_ready(struct bcm4377_data *bcm4377,
 				  const char *phase, bool *ready)
 {
 	void __iomem *regs = bcm4377->bar2 + bcm4377->hw->bar2_offset;
 	u32 stage, rti;
-	u16 command;
 	int ret;
 
-	ret = pci_read_config_word(bcm4377->pdev, PCI_COMMAND, &command);
-	if (ret)
-		return pcibios_err_to_errno(ret);
-	if (command == U16_MAX || !(command & PCI_COMMAND_MEMORY))
+	if (!bcm4377_mmio_ready(bcm4377->pdev))
 		return -EIO;
 
 	ret = bcm4377_init_cfg(bcm4377);
@@ -3538,6 +3547,15 @@ static int bcm4377_resume(struct device *dev)
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 		queue_work(system_freezable_wq, &bcm4377->power_lost_work);
 		return 0;
+	}
+
+	if (!bcm4377_mmio_ready(pdev)) {
+		bcm4377->quiesced = false;
+		bcm4377->resume_powered = false;
+		dev_err(dev,
+			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
+		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+		return -ENODEV;
 	}
 
 	if (bcm4377->quiesced) {

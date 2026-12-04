@@ -3437,6 +3437,8 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
 			}                                                                    \
 		} else {                                                                     \
 			subdev->pself = (void **)&device->ptr;                               \
+			if ((type) == NVKM_SUBDEV_MMU && device->func->dma_mask)             \
+				device->func->dma_mask(device);                              \
 		}                                                                            \
 	}
 #define NVKM_LAYOUT_INST(type,data,ptr,cnt)                                                  \
