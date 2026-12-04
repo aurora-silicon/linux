@@ -131,8 +131,7 @@ enum apple_clpc_rail {
  *	of @map (or @gpu where higher), or to @gpu_busy if enabled from the DT
  * @gpu_busy: state of each rail for reported GPU work below @gpu_busy_mid,
  *	@gpu_busy_high and @gpu_busy_top and at or above it, from the node's
- *	apple,gpu-busy-memory-states and apple,gpu-busy-permille properties
- *	where both are valid, or else from this table;
+ *	apple,gpu-busy-memory-states and apple,gpu-busy-permille properties;
  *	a non-zero top DCS state enables the busy-share ladder, otherwise
  *	reported GPU work falls back to the top of @map (or @gpu where higher)
  * @gpu_busy_mid: GPU busy share in permille (apple_clpc_gpu_set_busy())
@@ -3825,15 +3824,13 @@ static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.gpu_max[APPLE_CLPC_SOC], 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6050.ane[APPLE_CLPC_SOC], 2u);
 
-	/* Without a DT ladder, the built-in ladder gives saturated work fabric 3. */
+	/* Without a DT ladder, the fallback GPU floor stays at DCS 6 / fabric 2. */
 	apple_clpc_gpu_set_active(gpu, true);
 	apple_clpc_gpu_set_busy(gpu, 850);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&apple_clpc_hw_t6050,
 							    gpu, demand));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 6u);
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
-	/* Start the DT ladder from the lowest column, without the down hold. */
-	gpu->level = 0;
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
 
 	KUNIT_EXPECT_TRUE(test, apple_clpc_dt_apply(&dev, &apple_clpc_hw_t6050,
 						    &hw, ladder,
@@ -3913,15 +3910,12 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * three in a row (12 ms), as on T6040. macOS's CLPC votes from memory stalls instead, which
  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
- * 110 ns against 300 ns at state 0. Reported GPU work follows a busy-share
- * ladder: saturated GPU work (>= 800 permille), or a GPU that reports no
- * share, gets DCS 6 (macOS's PMP floor for compute: bandwidth-bound GPU work
- * runs about 11% slower at DCS 5) and fabric 3 (the top T6050 fabric state,
- * within @gpu_max), while lighter work stays at fabric 0. The table carries
- * the same ladder as t6050-die0.dtsi, so a DTB without the
- * apple,gpu-busy-* properties gets it too; a node that has them still
- * overrides it. @gpu (DCS 6, fabric 2) remains the streaming GPU floor and
- * the ANE debugfs bound.
+ * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
+ * fallback GPU floor holds DCS 6 and fabric 2 (matching macOS's PMP floor for
+ * compute: bandwidth-bound GPU work runs about 11% slower at DCS 5). With the
+ * DT ladder, saturated GPU work (>= 800 permille) lifts fabric to 3 (the top
+ * T6050 fabric state, validated against @gpu_max) while lighter work stays at
+ * fabric 0.
  *
  * Sampling stays on time with no vote held. From a deferrable timer, a CPU
  * that went busy after an idle spell waited for the timer's own CPU to wake,
@@ -3946,13 +3940,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 	},
 	.gpu = { [APPLE_CLPC_DCS] = 6, [APPLE_CLPC_SOC] = 2 },
 	.gpu_max = { [APPLE_CLPC_DCS] = 6, [APPLE_CLPC_SOC] = 3 },
-	.gpu_busy = {
-		[APPLE_CLPC_DCS] = { 1, 2, 4, 6 },
-		[APPLE_CLPC_SOC] = { 0, 0, 0, 3 },
-	},
-	.gpu_busy_mid = 160,
-	.gpu_busy_high = 500,
-	.gpu_busy_top = 800,
 	/*
 	 * ANE demand, measured on J775c (M5 Max, H17): DCS 6 and fabric 2, the
 	 * top states this table already uses. unet-320 (8 tasks, 200 runs)
