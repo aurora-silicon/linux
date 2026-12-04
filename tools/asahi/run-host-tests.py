@@ -610,10 +610,14 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('recovery-state-eio', 'drop-generation-check',
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
-    'g17-shared-pool-tests.py': [([], PASS)],
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-compute',
                        'charged-kit'], []),
+    'g17-lower-window-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['submit-unreserved', 'late-reserve', 'window-replaced', 'blocks-after-window', 'count-cap',
+                       'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools',
+                       'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
+                       'budget-replaced'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],

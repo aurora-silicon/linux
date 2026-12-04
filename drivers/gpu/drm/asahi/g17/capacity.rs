@@ -83,6 +83,11 @@ impl kernel::debugfs::Writer for View {
             "g17_render_template full={} patched={} verified={} mismatched={} unmapped={}",
             t_full, t_patched, t_verified, t_mismatched, t_unmapped
         )?;
+        if let Some((floor, spare, windows, fragmented)) = uat.lower_ledger() {
+            let range = uat.kernel_lower_dynamic_range();
+            writeln!(f, "lower_band bytes={} spare={} window_bytes={} refused_fragmented={}",
+                     range.end - floor, spare, windows, fragmented)?;
+        }
         let upper = uat.kernel_dynamic_range();
         for (name, vm, range) in [
             ("dynamic_lower_bytes", uat.kernel_lower_vm(), uat.kernel_lower_dynamic_range()),

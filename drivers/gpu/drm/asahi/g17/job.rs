@@ -423,6 +423,8 @@ pub(crate) trait Backend: Send + Sync {
     /// Validate compute sizing without reserving a physical channel. Queued
     /// commands may wait on a host signal submitted after this ioctl returns.
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
+    /// Reserve the render pool window of a context that has none, at its render SUBMIT.
+    fn reserve_render_window(&self) -> Result { Ok(()) }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)

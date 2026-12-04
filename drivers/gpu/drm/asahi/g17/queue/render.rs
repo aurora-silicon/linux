@@ -9,6 +9,9 @@ mod observation;
 pub(crate) use observation::Observed;
 mod dependencies;
 mod memory;
+
+/// Lower VA of one render graph's descriptor aliases ([`memory`]).
+pub(crate) const GRAPH_LOWER_BYTES: usize = memory::TA_BYTES + memory::FRAGMENT_BYTES;
 pub(crate) mod parked;
 pub(super) mod publication;
 pub(crate) mod retirement;

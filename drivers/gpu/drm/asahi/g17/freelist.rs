@@ -268,6 +268,89 @@ enum PageLayout {
     M5(super::fw::m5::pool::PoolGeometry),
 }
 
+/// A span of the lower pool region that one free-list backing is placed in
+/// ([`mmu::Uat::reserve_lower_window`]). Giving one back may let a refused
+/// placement fit ([`lower_pressure`]).
+pub(crate) struct Window(mmu::LowerWindow);
+
+impl Window {
+    /// The span for backing of `size` bytes and its guard page.
+    pub(crate) fn reserve(uat: &mmu::Uat, size: usize) -> Result<Self> {
+        let span = size.checked_add(mmu::UAT_PGSZ).ok_or(EOVERFLOW)? as u64;
+        uat.reserve_lower_window(span).map(Self).map_err(|error| {
+            if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
+        })
+    }
+    /// A render pool's window for `blocks`.
+    pub(crate) fn render(uat: &mmu::Uat, blocks: usize) -> Result<Self> {
+        Self::reserve(uat, Self::render_bytes(blocks)?)
+    }
+    fn render_bytes(blocks: usize) -> Result<usize> {
+        blocks.checked_mul(FREE_LIST_BLOCK_SIZE).and_then(|bytes| bytes.checked_add(TABLE_SIZE)).ok_or(EOVERFLOW)
+    }
+    pub(crate) fn range(&self) -> core::ops::Range<u64> {
+        self.0.range()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        LOWER_FREED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// How a NEO GPU's lower dynamic range is split at boot ([`mmu::Uat::split_lower_window`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LowerSplit {
+    /// The band at the end of the range for the small lower objects bound to queue identities.
+    pub(super) fixed_bytes: u64,
+    /// Base render pool windows the rest holds while no owner computes.
+    pub(super) windows: u64,
+}
+
+/// The small canonical lower objects that belong to hardware queue identities stay with them until
+/// the firmware stops, past the queue that made them, so their band is the bound of what the QIDs
+/// allow: the render pairs, each with two kick rings and a current and a prepared graph; the
+/// retired bindings; and the compute QIDs render leaves (`kick::render_reserve`) with their kits.
+/// Nothing in it depends on how many queues exist. The rest of `range` bytes is shared as it is
+/// used: render windows at a context's first render, compute windows, and computing owners'
+/// budgets ([`owner_lower_bytes`]). ENOSPC if not even one base render pool window (from the
+/// GPU's cores and clusters) fits beside the band.
+pub(super) fn split_lower(
+    range: u64,
+    qid_floor: usize,
+    active_cores: u32,
+    clusters: u32,
+    operand_bytes: usize,
+) -> Result<LowerSplit> {
+    use super::queue::compute::KIT_LOWER_BYTES;
+    let qids = super::kick::QID_COUNT.checked_sub(qid_floor).ok_or(EINVAL)?;
+    let pairs = qids / 2;
+    let compute_qids = qids.saturating_sub(super::kick::render_reserve(0));
+    let kit = KIT_LOWER_BYTES + operand_bytes + mmu::UAT_PGSZ;
+    // A written render kick ring stays with its published QID until the firmware stops, so the
+    // pairs bound those. shortcut: storage of a ring retired before it published is reused only by
+    // its VM or a closed one (`kick::RenderRings::take`), so each open VM may keep its own peak of
+    // it, which is not counted here; count it once that stock has a device-wide bound.
+    let fixed_bytes = (pairs * 2 * super::fw::kick::KICK_RING_SIZE
+        + (2 * pairs + super::runtime::RETIRED_BINDINGS) * super::queue::render::GRAPH_LOWER_BYTES
+        + compute_qids * kit) as u64;
+    let blocks = super::fw::render_rt::base_blocks(active_cores, clusters)?;
+    let window = (TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
+    let windows = range.checked_sub(fixed_bytes).ok_or(ENOSPC)? / window;
+    if windows == 0 {
+        return Err(ENOSPC);
+    }
+    Ok(LowerSplit { fixed_bytes, windows })
+}
+
+/// A computing owner's small lower objects at most: its descriptor ring and spares, and a spare
+/// kit. Taken from the band at its first compute SUBMIT and held until it closes.
+pub(super) fn owner_lower_bytes(operand_bytes: usize) -> u64 {
+    use super::queue::compute::{reserve::RINGS, DESCRIPTOR_RING_LOWER_BYTES, KIT_LOWER_BYTES};
+    ((1 + RINGS) * DESCRIPTOR_RING_LOWER_BYTES + KIT_LOWER_BYTES + operand_bytes + mmu::UAT_PGSZ) as u64
+}
+
 /// Free-list backing is by far the largest user of the shared lower GPU VA
 /// window, and placing it populates every page before the window is searched.
 /// After a refused placement, builders waiting for capacity would allocate and
@@ -328,11 +411,9 @@ pub(crate) struct Pages {
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
-}
-impl Drop for Pages {
-    fn drop(&mut self) {
-        LOWER_FREED.fetch_add(1, Ordering::AcqRel);
-    }
+    /// A NEO compute backing's own window, given back after the backing is unmapped. A render
+    /// backing is placed in its pool's window instead ([`RenderPool`]).
+    _window: Option<Window>,
 }
 impl super::queue::compute::reserve::Capacity for Pages {
     fn fits(&self, required: ComputeCapacity) -> bool {
@@ -349,25 +430,28 @@ impl super::queue::compute::reserve::Capacity for Pages {
 }
 
 impl Pages {
+    /// Compute backing in a window of its own, reserved before any page is allocated.
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
-        let backing = place_lower(size, || {
-            alloc.lower(
-                size,
-                mmu::UAT_PGSZ as u64,
-                mmu::PROT_GPU_SHARED_RW,
-                CpuMap::WriteCombined,
-            )
-        })?;
-        Self::from_backing(backing, blocks, runs)
+        let window = place_lower(size, || Window::reserve(alloc.uat, size))?;
+        let backing = alloc.lower_in(
+            window.range(),
+            size,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_SHARED_RW,
+            CpuMap::WriteCombined,
+        )?;
+        Self::from_backing(backing, blocks, runs, Some(window))
     }
-    fn from_backing(mut backing: KernelObject, blocks: usize, runs: RunLayout) -> Result<Self> {
+    fn from_backing(mut backing: KernelObject, blocks: usize, runs: RunLayout,
+        window: Option<Window>) -> Result<Self> {
         let base = backing.gpu_va();
         backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
         Ok(Self {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
+            _window: window,
         })
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
@@ -418,7 +502,7 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge };
+        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge, _window: None };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -525,16 +609,6 @@ impl Pages {
     }
 }
 
-/// What one render pool of the smallest size takes of the shared lower
-/// window, with its guard.
-pub(crate) const RENDER_POOL_SPAN: u64 =
-    (TABLE_SIZE + RENDER_BLOCKS * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
-
-// The A18 Pro's shared pool window holds the smallest render pool for every execution context.
-const _: () = assert!(
-    crate::hw::t8140::dynamic::WIDE_LOWER.end - crate::hw::t8140::dynamic::WIDE_LOWER.start
-        >= crate::mmu::MAX_EXECUTION_CONTEXTS as u64 * RENDER_POOL_SPAN
-);
 
 /// Pool-object identities are independent of recycled firmware IDs and VAs.
 static RENDER_POOL_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -545,40 +619,44 @@ pub(crate) struct RenderBacking {
     _client: mmu::KernelMapping,
     _global: Option<mmu::KernelMapping>,
     pages: Pages,
+    /// A NEO pool's window, kept until this backing, also a vacated one still to be dropped, is
+    /// unmapped from it.
+    _window: Option<Arc<Window>>,
 }
 
 impl RenderBacking {
     fn into_pages(self) -> Pages {
-        let Self { _client, _global, pages } = self;
+        let Self { _client, _global, pages, _window } = self;
         drop(_client);
         drop(_global);
         pages
     }
-    /// Fresh populated backing, built without the device mutex.
+    /// Fresh populated backing in the pool's `window`, built without the device mutex.
     pub(crate) fn new(
         alloc: &Allocator<'_>,
         render_global: &mmu::Vm,
         client: &mmu::Vm,
         blocks: usize,
+        window: &Arc<Window>,
     ) -> Result<Self> {
         if blocks < RENDER_BLOCKS || blocks > PAGE_LIST_SIZE / (FREE_LIST_BLOCK_PAGES as usize * 8) {
             return Err(EINVAL);
         }
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
-        let (backing, [global, client]) = place_lower(size, || {
-            alloc.lower_with_aliases(
-                size,
-                mmu::UAT_PGSZ as u64,
-                mmu::PROT_GPU_SHARED_RW,
-                CpuMap::WriteCombined,
-                [render_global, client],
-            )
-        })?;
-        let pages = Pages::from_backing(backing, blocks, RunLayout::Render)?;
+        let (backing, [global, client]) = alloc.lower_with_aliases(
+            window.range(),
+            size,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_SHARED_RW,
+            CpuMap::WriteCombined,
+            [render_global, client],
+        )?;
+        let pages = Pages::from_backing(backing, blocks, RunLayout::Render, None)?;
         Ok(Self {
             _client: client,
             _global: Some(global),
             pages,
+            _window: Some(window.clone()),
         })
     }
     /// Fresh M5 backing, aliased into the client VM only: M5 firmware uses
@@ -587,7 +665,7 @@ impl RenderBacking {
         geometry: super::fw::m5::pool::PoolGeometry) -> Result<Self> {
         let mut pages = Pages::m5(alloc, geometry, client.memory_client())?;
         let client = pages.map_client(client)?;
-        Ok(Self { _client: client, _global: None, pages })
+        Ok(Self { _client: client, _global: None, pages, _window: None })
     }
 }
 
@@ -630,6 +708,9 @@ pub(crate) struct RenderPool {
     serial: u64,
     id: RenderId,
     layout: PageLayout,
+    /// The NEO pool's span of lower VA, reserved with its context: every backing, the first and
+    /// each re-armed one, is placed there, so arming never competes for VA.
+    window: Option<Arc<Window>>,
 }
 
 /// Keeps both a physical identity and its logical pool alive during use.
@@ -660,17 +741,18 @@ impl RenderPool {
         client: &mmu::Vm,
         blocks: usize,
         reserved: Option<&Mutex<Option<RenderId>>>,
+        window: &Arc<Window>,
     ) -> Result<Self> {
         let fresh = match reserved {
             Some(reserved) if reserved.lock().is_some() => None,
             _ => Some(RenderId::new(ids)?),
         };
-        let backing = RenderBacking::new(alloc, render_global, client, blocks)?;
+        let backing = RenderBacking::new(alloc, render_global, client, blocks, window)?;
         let id = match fresh.or_else(|| reserved.and_then(|reserved| reserved.lock().take())) {
             Some(id) => id,
             None => RenderId::new(ids)?,
         };
-        Self::with_backing(alloc, id, client, backing)
+        Self::with_backing(alloc, id, client, backing, window.clone())
     }
 
     /// Explicit initial geometry; allocation policy remains with the caller.
@@ -690,11 +772,11 @@ impl RenderPool {
         Ok(Self { storage, epoch: AtomicU64::new(0), client_residency: client.residency_gate(),
             client_vm: client.id(),
             control, state, served: AtomicBool::new(true), serial, id,
-            layout: PageLayout::M5(geometry) })
+            layout: PageLayout::M5(geometry), window: None })
     }
 
     fn with_backing(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        backing: RenderBacking) -> Result<Self> {
+        backing: RenderBacking, window: Arc<Window>) -> Result<Self> {
         let layout = backing.pages.layout;
         let address = backing.pages.page_list_va();
         let run_list_va = backing.pages.run_list_va();
@@ -746,6 +828,7 @@ impl RenderPool {
             serial,
             id,
             layout,
+            window: Some(window),
         })
     }
 
@@ -821,7 +904,8 @@ impl RenderPool {
                 if !self.vacant() {
                     return Ok(());
                 }
-                return self.rearm(RenderBacking::new(alloc, render_global, client, blocks)?);
+                let window = self.window.as_ref().ok_or(EINVAL)?;
+                return self.rearm(RenderBacking::new(alloc, render_global, client, blocks, window)?);
             }
         };
         let mut backing = self.storage.backing.lock();
@@ -830,7 +914,7 @@ impl RenderPool {
         let fresh = if let Some(mut pages) = spare {
             pages.reset_for_client()?;
             let alias = pages.map_client(client)?;
-            RenderBacking { _client: alias, _global: None, pages }
+            RenderBacking { _client: alias, _global: None, pages, _window: None }
         } else {
             RenderBacking::m5(alloc, client, geometry)?
         };
@@ -1516,6 +1600,32 @@ impl RenderIds {
 #[kunit_tests(asahi_g17_render_id_capacity)]
 mod capacity_tests {
     use super::*;
+
+    /// Each split of the lower dynamic range keeps the band for the queue-identity objects and room
+    /// for base render pool windows beside it, for GPU shapes that use it.
+    #[test]
+    fn lower_split_keeps_room_for_windows() {
+        use crate::hw::t8140::dynamic::{LOWER, WIDE_LOWER};
+        // (range, QID floor, active cores, clusters, operand state bytes, band bytes, base windows)
+        for (range, floor, cores, clusters, operand, band, windows) in [
+            (LOWER, 32, 20, 2, 0x44000, 124_125_184, 40),
+            (LOWER, 0, 20, 2, 0x44000, 159_252_480, 39),
+            (WIDE_LOWER, 0, 6, 1, 0x14000, 143_917_056, 67),
+            (WIDE_LOWER, 32, 40, 4, 0x80000, 135_430_144, 25),
+        ] {
+            let bytes = range.end - range.start;
+            let split = split_lower(bytes, floor, cores, clusters, operand).unwrap();
+            assert_eq!(split, LowerSplit { fixed_bytes: band, windows });
+            let blocks = super::super::fw::render_rt::base_blocks(cores, clusters).unwrap();
+            let window = (TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
+            assert!(split.windows * window + split.fixed_bytes <= bytes);
+            assert!((split.windows + 1) * window + split.fixed_bytes > bytes);
+        }
+        // A range without room for one window beside the band refuses the probe.
+        assert_eq!(split_lower(64 << 20, 32, 20, 2, 0x44000), Err(ENOSPC));
+        // An M4 Pro owner: four descriptor rings and a kit.
+        assert_eq!(owner_lower_bytes(0x44000), 2_686_976);
+    }
 
     #[test]
     fn rejected_pool_construction_returns_all_render_ids() {

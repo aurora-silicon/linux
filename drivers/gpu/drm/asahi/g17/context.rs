@@ -8,7 +8,7 @@
 
 mod identity;
 use super::{
-    freelist::{RenderId, RenderIds, RenderPool},
+    freelist::{RenderId, RenderIds, RenderPool, Window},
     fw::{context as fw, queue::Policy},
     object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject, ReturnMark},
     status::VmStatus,
@@ -280,6 +280,13 @@ pub(crate) struct Context {
     /// ([`super::fw::Variant::render_id_at_create`]), until its render pool takes it over or
     /// the closed context is reclaimed.
     render_id: Arc<Mutex<Option<RenderId>>>,
+    /// The NEO render pool's span of lower VA for `render_blocks`, reserved by the context's first
+    /// render SUBMIT ([`Self::reserve_render_window`]) and kept until the context goes: the pool
+    /// places every backing there ([`RenderPool::new`]). `None` before that, and on M5.
+    render_window: Arc<Mutex<Option<Arc<Window>>>>,
+    /// The NEO owner's share of the lower band for its compute objects, taken at its first compute
+    /// SUBMIT ([`Self::reserve_compute_budget`]) and kept until it goes.
+    compute_budget: Arc<Mutex<Option<mmu::LowerBudget>>>,
     render_blocks: AtomicUsize,
     /// Timestamp pages of retired compute commands, mapped in this context's VM.
     compute_timestamps: Arc<super::completion::ComputeTimestampCache>,
@@ -388,6 +395,8 @@ impl Context {
             GFP_KERNEL,
         )?;
         let render = Arc::pin_init(new_mutex!(None, "G17 context private memory"), GFP_KERNEL)?;
+        let render_window = Arc::pin_init(new_mutex!(None, "G17 context render window"), GFP_KERNEL)?;
+        let compute_budget = Arc::pin_init(new_mutex!(None, "G17 context compute budget"), GFP_KERNEL)?;
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
@@ -427,6 +436,8 @@ impl Context {
             exposure,
             render,
             render_id,
+            render_window,
+            compute_budget,
             render_blocks: AtomicUsize::new(super::fw::freelist::RENDER_BLOCKS),
             compute_timestamps: super::completion::ComputeTimestampCache::new()?,
             policy,
@@ -703,9 +714,36 @@ impl Context {
         }
         Ok(result)
     }
+    /// Sizes the render pool before its window exists.
     pub(crate) fn reserve_render_blocks(&self, blocks: usize) -> Result {
-        if self.is_published() || self.render.lock().is_some() { return Err(EBUSY); }
+        if self.is_published() || self.render.lock().is_some() || self.render_window.lock().is_some() {
+            return Err(EBUSY);
+        }
         self.render_blocks.store(blocks, Ordering::Release);
+        Ok(())
+    }
+    /// Takes this NEO owner's lower band budget of `bytes` at its first compute SUBMIT; an owner
+    /// that holds one keeps it. A full range refuses this SUBMIT (ENOSPC).
+    pub(crate) fn reserve_compute_budget(&self, uat: &mmu::Uat, bytes: u64) -> Result {
+        let mut budget = self.compute_budget.lock();
+        if budget.is_none() {
+            *budget = Some(uat.reserve_lower_budget(bytes).map_err(|error| {
+                if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
+            })?);
+        }
+        Ok(())
+    }
+    pub(crate) fn has_render_window(&self) -> bool {
+        self.render_window.lock().is_some()
+    }
+    /// Reserves this NEO context's render pool window at its first render SUBMIT; a context that
+    /// holds one keeps it, so no later SUBMIT or re-arm needs lower VA. A full pool region refuses
+    /// this SUBMIT (ENOSPC).
+    pub(crate) fn reserve_render_window(&self, uat: &mmu::Uat) -> Result {
+        let mut window = self.render_window.lock();
+        if window.is_none() {
+            *window = Some(Arc::new(Window::render(uat, self.render_blocks())?, GFP_KERNEL)?);
+        }
         Ok(())
     }
     pub(crate) fn render_blocks(&self) -> usize {
@@ -737,6 +775,7 @@ impl Context {
             // M5: existing pairs retain the old pool through their rebind and
             // its release acknowledgement. Allocation failure leaves it installed.
         }
+        let window = if plan.is_none() { self.render_window.lock().clone() } else { None };
         let pool = Arc::new(
             match plan {
                 Some(plan) => RenderPool::m5(
@@ -752,6 +791,7 @@ impl Context {
                     self.vm(),
                     self.render_blocks(),
                     Some(&self.render_id),
+                    &window.ok_or(EINVAL)?,
                 )?,
             },
             GFP_KERNEL,
@@ -1211,7 +1251,13 @@ mod capacity_tests {
 
 impl Context {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>, scope: &str, index: usize) -> kernel::fmt::Result {
-        writeln!(f, "context scope={} index={} id={} work_used={} work_total={} render_used={} render_total=2",
-                 scope, index, self.id(), self.states.used(), STATE_COUNT, self.work.lock().render.used())
+        // The owner's pid names its cgroup (/proc/<pid>/cgroup) for whoever attributes lower VA.
+        let window = self.render_window.lock().as_ref().map_or(0, |window| {
+            let range = window.range();
+            range.end - range.start
+        });
+        writeln!(f, "context scope={} index={} id={} work_used={} work_total={} render_used={} render_total=2 pid={} lower_window={}",
+                 scope, index, self.id(), self.states.used(), STATE_COUNT, self.work.lock().render.used(),
+                 self.owner_pid, window)
     }
 }

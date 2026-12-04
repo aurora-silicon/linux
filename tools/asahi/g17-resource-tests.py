@@ -402,7 +402,7 @@ fn case(obstacles:&[(usize,u64,u64)],fault:Option<usize>,size:usize,expected:std
  let dev=Device {state:state.clone()};let uat=Uat {lower:Vm {id:0,state:state.clone()}};
  let first=Vm {id:1,state:state.clone()};let second=Vm {id:2,state:state.clone()};
  let alloc=Allocator {dev:&dev,uat:&uat};
- let result=alloc.lower_with_aliases(size,16,3,CpuMap::WriteCombined,[&first,&second]);
+ let result=alloc.lower_with_aliases(uat.kernel_lower_dynamic_range(),size,16,3,CpuMap::WriteCombined,[&first,&second]);
  match (expected,result) {
   (Ok(address),Ok((object,aliases)))=>{
    assert_eq!(object.mapping.as_ref().unwrap().iova(),address);
@@ -430,7 +430,7 @@ fn exhaustive_common_holes() {
   let dev=Device {state:state.clone()};let uat=Uat {lower:Vm {id:0,state:state.clone()}};
   let first=Vm {id:1,state:state.clone()};let second=Vm {id:2,state:state.clone()};
   let alloc=Allocator {dev:&dev,uat:&uat};
-  match alloc.lower_with_aliases(32,16,3,CpuMap::WriteCombined,[&first,&second]) {
+  match alloc.lower_with_aliases(uat.kernel_lower_dynamic_range(),32,16,3,CpuMap::WriteCombined,[&first,&second]) {
    Ok((object,aliases))=>{
     assert!(available,"allocator found a false common hole");
     let address=object.mapping.as_ref().unwrap().iova();assert_eq!(address%16,0);let page=address/16;assert!(page<4);

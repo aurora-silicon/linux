@@ -279,6 +279,15 @@ impl job::Backend for Backend {
         Ok(())
     }
 
+    fn reserve_render_window(&self) -> Result {
+        // Every render SUBMIT asks: only a context without its window takes the device mutex.
+        if self.context.is_m5() || self.context.has_render_window() {
+            return Ok(());
+        }
+        let uat = (*self.shared.state.lock()).as_deref().ok_or(ENODEV)?.uat.clone();
+        self.context.reserve_render_window(&uat)
+    }
+
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         crate::g17::fw::render_rt::required_blocks(
             self.shared.active_cores,

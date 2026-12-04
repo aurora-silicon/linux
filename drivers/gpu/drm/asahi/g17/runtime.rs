@@ -15,6 +15,7 @@ mod compute_exit;
 mod events;
 mod feed;
 mod render;
+pub(super) use render::RETIRED_BINDINGS;
 pub(super) mod teardown;
 pub(super) mod traversal;
 
@@ -259,10 +260,11 @@ impl Drop for ComputeSlot {
 /// charged to its client, and a kit of device memory for a fresh queue.
 pub(super) struct OwnerReserve {
     owner: u64,
-    context: Arc<Context>,
     spares: compute::reserve::Spares<super::freelist::Pages, compute::DescriptorRing, compute::Kit>,
     /// A sibling channel found no backing: the next SUBMIT provisions some, if it can.
     wants_sibling: bool,
+    /// Dropped after the spares: the context's lower band budget covers them until they are unmapped.
+    context: Arc<Context>,
 }
 
 impl OwnerReserve {
@@ -3326,6 +3328,11 @@ impl Backend {
         if !lacks.any() && reserved {
             return Ok(());
         }
+        // The owner's rings and kits come from its own share of the lower band, from its first
+        // compute SUBMIT on: refused here, never once it computes.
+        if !self.context.is_m5() {
+            self.context.reserve_compute_budget(&uat, super::freelist::owner_lower_bytes(self.shared.operand_state.size))?;
+        }
         let dev = self.shared.drm()?;
         let client = self.context.vm().memory_client();
         let charged = super::object::Allocator { dev: &dev, uat: &uat, client };
@@ -4762,35 +4769,11 @@ impl Backend {
         admission.check()
     }
 
-    /// The shared lower window refuses free-list backing, or has no room for one
-    /// more render pool: idle render pools are worth giving back. Never on M5,
-    /// which places and reclaims its pools by identity.
-    fn lower_window_short(&self) -> bool {
-        if self.context.is_m5() {
-            return false;
-        }
-        if super::freelist::lower_pressure() {
-            return true;
-        }
-        let uat = {
-            let state = self.shared.state.lock();
-            match (*state).as_deref() {
-                Some(firmware) => firmware.uat.clone(),
-                None => return false,
-            }
-        };
-        // Off the device mutex: this takes the address space's lock.
-        uat.kernel_lower_vm()
-            .capacity(uat.kernel_lower_dynamic_range())
-            .is_ok_and(|(_, largest)| largest < super::freelist::RENDER_POOL_SPAN)
-    }
-
     /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases and,
-    /// under backing pressure, give idle pools back.
+    /// under backing pressure, give idle compute pools back.
     fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
         admission.check()?;
         let mut deferred = DeferredBatch::reclaim()?;
-        let pools = reclaim_backing && self.lower_window_short();
         let result: Result = (|| {
             // A short reclaim transaction obeys the same session/epoch gate as
             // publication. Never keep this lease while sleeping for capacity.
@@ -4807,10 +4790,8 @@ impl Backend {
             firmware.queues.observe_pool_releases(&firmware.init, &mut deferred)?;
             // Pool eviction addresses backing allocation pressure, not channel
             // occupancy. Normal idle expiry and the retained-pool cap still run
-            // in the event worker for either kind of admission wait.
-            if pools {
-                firmware.queues.reclaim_idle_render_pools(&firmware.init, &mut deferred)?;
-            }
+            // in the event worker for either kind of admission wait. A render pool's
+            // backing is placed in its own window, so vacating one frees no VA for others.
             if reclaim_backing && !firmware.render_control_backpressured() {
                 let (published, _) = firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?;
                 if published != 0 { firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?; }

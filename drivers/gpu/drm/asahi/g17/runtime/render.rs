@@ -72,6 +72,9 @@ pub(super) struct UnusedRenderSpare {
     _binding: Option<crate::g17::queue::render::RetiredBinding>,
 }
 
+/// Displaced render bindings kept until their release; a rebind past them is refused.
+pub(in crate::g17) const RETIRED_BINDINGS: usize = 128;
+
 pub(super) struct RenderState {
     config: Config,
     entries: KVec<Option<Entry>>,
@@ -109,7 +112,7 @@ impl RenderState {
             entries,
             pools: pools::Pools::new()?,
             grow: grow::Grow::new()?,
-            retired: KVec::with_capacity(128, GFP_KERNEL)?,
+            retired: KVec::with_capacity(RETIRED_BINDINGS, GFP_KERNEL)?,
             kept_graphs: KVec::new(),
             kept_pairs: KVec::new(),
             next_pm_generation: 1,
@@ -1778,43 +1781,5 @@ impl Registry {
             let views = entry.parked.as_mut()?.take_closed_views();
             views.iter().any(Option::is_some).then_some(views)
         })
-    }
-
-    /// Give idle private backing to another ready client under capacity pressure.
-    /// Keep graph/QID/context ownership; the next use rearms the same pool after
-    /// its consumed release, exactly as eviction-driven reclaim does.
-    pub(super) fn reclaim_idle_render_pools(
-        &mut self, init: &crate::g17::initdata::InitData, deferred: &mut DeferredBatch,
-    ) -> Result {
-        let render = &mut self.render;
-        render.pools.observe(init)?;
-        for entry in render.entries.iter().flatten() {
-            if !deferred.render_backing_room() { break; }
-            let Some(pool) = entry.pool.as_ref() else { continue; };
-            // None means this pool never acquired a firmware registration;
-            // otherwise require its exact final release to have been consumed.
-            if pool.vacant() || !render.pools.released(u32::from(pool.id()), pool.control_va())
-                || self.admission.owner_active(entry.reservation.owner) { continue; }
-            // A sibling or replacement may be building off-lock before it has
-            // installed its pool reference. Its logical owner also excludes us.
-            let mut idle = true;
-            for other in render.entries.iter().flatten().filter(|other| {
-                other.reservation.owner == entry.reservation.owner
-                    || other.pool.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, pool))
-            }) {
-                if other.constructing || other.growing || other.preparing.is_some()
-                    || other.pending_error.is_some() || other.pending_timeout {
-                    idle = false;
-                    break;
-                }
-                if let Some(pair) = other.pair.as_ref() {
-                    if !pair.idle_for_context(pair.context())? { idle = false; break; }
-                }
-            }
-            if idle {
-                if let Some(backing) = pool.vacate() { deferred.defer_render_backing(backing); }
-            }
-        }
-        Ok(())
     }
 }

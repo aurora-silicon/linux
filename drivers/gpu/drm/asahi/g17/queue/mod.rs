@@ -670,6 +670,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
             }
+            // The context's lower VA from its first render on, reserved before any command of the
+            // submission is queued: a full range refuses the submission, not a publication.
+            if room[Engine::Render.index()] != 0 {
+                self.backend.reserve_render_window()?;
+            }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             let aggregate = if pending.len() > 1 {

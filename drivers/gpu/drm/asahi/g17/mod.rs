@@ -2773,6 +2773,24 @@ impl Gpu {
             )?,
             GFP_KERNEL,
         )?;
+        let lower = uat.kernel_lower_dynamic_range();
+        let split = freelist::split_lower(
+            lower.end - lower.start,
+            shared.variant.qid_floor,
+            shared.active_cores,
+            shared.clusters,
+            shared.operand_state.size,
+        )?;
+        uat.split_lower_window(split.fixed_bytes)?;
+        dev_info!(
+            dev.as_ref(),
+            "lower VA: {} MiB, {} MiB for queue-identity objects, room for {} base render pool windows \
+             ({} KiB less per computing owner)\n",
+            (lower.end - lower.start) >> 20,
+            split.fixed_bytes >> 20,
+            split.windows,
+            freelist::owner_lower_bytes(shared.operand_state.size) >> 10,
+        );
 
         // The firmware only samples the kernel lower root's top-level entries when it starts, so
         // everything it uses there must be mapped first.

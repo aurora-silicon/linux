@@ -59,7 +59,7 @@ impl Aliases {
         vm: &mmu::Vm,
         source: core::ops::Range<usize>,
     ) -> Result<Self> {
-        let mut range = alloc.uat.kernel_lower_dynamic_range();
+        let mut range = alloc.uat.kernel_lower_misc_range();
         let size = (source.end - source.start) as u64;
         loop {
             // Descriptor aliases are read-only to GPU consumers; the canonical

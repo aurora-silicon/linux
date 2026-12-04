@@ -714,7 +714,7 @@ impl Queue {
             mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
-        let mut range = alloc.uat.kernel_lower_dynamic_range();
+        let mut range = alloc.uat.kernel_lower_misc_range();
         let (low, client) = loop {
             let low = high.alias_in(
                 alloc.uat.kernel_lower_vm(),

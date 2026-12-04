@@ -36,6 +36,12 @@ const _: () =
     assert!(retirement::IN_FLIGHT <= DESCRIPTORS && retirement::IN_FLIGHT <= RECORD_SLOTS);
 const GRAPH_SIZE: usize = 0x8000;
 const CONTEXT_SIZE: usize = 0x20000;
+/// Lower VA of one compute queue's kit besides its operand state: the kick ring and the
+/// context's low copy, each with its guard page.
+pub(crate) const KIT_LOWER_BYTES: usize =
+    crate::g17::fw::kick::KICK_RING_SIZE + mmu::UAT_PGSZ + CONTEXT_SIZE + mmu::UAT_PGSZ;
+/// Lower VA of one descriptor ring's alias ([`DescriptorRing`]).
+pub(crate) const DESCRIPTOR_RING_LOWER_BYTES: usize = DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
 const RECORD_STRIDE: usize = 0x1000;
 const NATIVE_WAIT_OFFSET: usize = 0x900;
 const NATIVE_WAIT_STRIDE: usize = 0x60;
@@ -156,7 +162,7 @@ impl DescriptorRing {
         )?;
         let low = object.alias_in(
             alloc.uat.kernel_lower_vm(),
-            alloc.uat.kernel_lower_dynamic_range(),
+            alloc.uat.kernel_lower_misc_range(),
             mmu::UAT_PGSZ as u64,
             mmu::PROT_GPU_SHARED_RW,
         )?;

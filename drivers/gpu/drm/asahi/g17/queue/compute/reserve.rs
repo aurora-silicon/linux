@@ -16,7 +16,7 @@ use kernel::prelude::*;
 /// are ordered by size, and M5 has two block sizes), and the covered one is freed.
 const PAGES: usize = 4;
 /// Spare descriptor rings an owner keeps at most: one for each compute channel it may hold.
-const RINGS: usize = crate::g17::pairs::COMPUTE_CHANNELS_MAX;
+pub(crate) const RINGS: usize = crate::g17::pairs::COMPUTE_CHANNELS_MAX;
 
 /// Pool pages as a spare: what they can serve.
 pub(crate) trait Capacity {
