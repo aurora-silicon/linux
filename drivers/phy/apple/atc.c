@@ -5042,6 +5042,7 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 				return ret;
 			}
 			atcphy->pipe_pending = false;
+			atcphy->t8103_dummy_pending = false;
 			atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
 		}
 		dev_dbg(atcphy->dev,
@@ -5061,6 +5062,17 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 		 */
 		if (atcphy->fixed_usb2)
 			set32(atcphy->regs.usb2phy + USB2PHY_SIG, atcphy_usb2_sig_host(atcphy));
+	}
+
+	if (atcphy->usb_off_pending) {
+		/*
+		 * Domain loss and atcphy_power_off() above already brought the
+		 * PHY down to its reset baseline; discharge the pending OFF
+		 * rather than replaying the pre-OFF mode.
+		 */
+		atcphy->usb_off_pending = false;
+		atcphy->usb_off_drained = false;
+		mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
 	if (mode != APPLE_ATCPHY_MODE_OFF) {

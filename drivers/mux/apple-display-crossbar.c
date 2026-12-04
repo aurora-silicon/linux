@@ -843,6 +843,7 @@ static int apple_dpxbar_t8103_link_up(struct mux_control *mux)
 {
 	struct apple_dpxbar *dpxbar;
 	u32 dispext_bit, atc_bit;
+	u32 atc_en = 0, wr_stat = 0, rd_stat = 0, out_stat = 0;
 	unsigned long flags;
 	unsigned int index;
 	int ret;
@@ -869,16 +870,17 @@ static int apple_dpxbar_t8103_link_up(struct mux_control *mux)
 			udelay(10);
 			dpxbar_set32(dpxbar, FIFO_RD_PCLK1_EN, dispext_bit);
 		}
+		atc_en = readl(dpxbar->regs + CROSSBAR_ATC_EN);
+		wr_stat = readl(dpxbar->regs + FIFO_WR_DPTX_CLK_EN_STAT);
+		rd_stat = readl(dpxbar->regs + FIFO_RD_PCLK1_EN_STAT);
+		out_stat = readl(dpxbar->regs + OUT_PCLK1_EN_STAT);
 	}
 	spin_unlock_irqrestore(&dpxbar->lock, flags);
 	if (ret)
 		return ret;
 
 	dev_dbg(dpxbar->dev, "link up: ATC_EN=%08x STAT WR=%08x RD=%08x OUT=%08x\n",
-		readl(dpxbar->regs + CROSSBAR_ATC_EN),
-		readl(dpxbar->regs + FIFO_WR_DPTX_CLK_EN_STAT),
-		readl(dpxbar->regs + FIFO_RD_PCLK1_EN_STAT),
-		readl(dpxbar->regs + OUT_PCLK1_EN_STAT));
+		atc_en, wr_stat, rd_stat, out_stat);
 	return 0;
 }
 
@@ -1446,8 +1448,11 @@ static void apple_dpxbar_rpm_release(void *data)
 	spin_lock_irqsave(&xbar->lock, flags);
 	xbar->removed = true;
 	for (i = 0; i < xbar->hw->n_mux; i++) {
-		if (test_and_clear_bit(i, &xbar->rpm_held))
+		if (test_and_clear_bit(i, &xbar->rpm_held)) {
+			if (xbar->t6030_dpin && xbar->selected_dispext[i] >= 0)
+				apple_dpxbar_t6030_link(xbar, i, false);
 			rpm_puts++;
+		}
 		if (test_and_clear_bit(i, &xbar->rpm_preselect))
 			rpm_puts++;
 		xbar->selected_dispext[i] = MUX_IDLE_DISCONNECT;
