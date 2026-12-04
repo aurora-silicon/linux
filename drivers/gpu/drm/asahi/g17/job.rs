@@ -310,7 +310,7 @@ impl Packet {
     /// Host-waited inputs keep a packet on the scheduler publication path;
     /// already-published cross-engine firmware producers do not.
     pub(crate) fn has_host_dependencies(&self) -> bool {
-        !self.inputs.is_empty()
+        self.inputs().next().is_some()
     }
 
     pub(crate) fn begin_publication(&self) -> bool {
