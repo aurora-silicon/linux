@@ -24,11 +24,11 @@
 #include "ram.h"
 
 #include <linux/delay.h>
-#include <linux/moduleparam.h>
 
 #include <subdev/bios.h>
 #include <subdev/bios/bit.h>
 #include <subdev/bios/init.h>
+#include <subdev/bios/perf.h>
 #include <subdev/bios/pll.h>
 #include <subdev/bios/ramcfg.h>
 #include <subdev/bios/rammap.h>
@@ -53,11 +53,7 @@
 #define GP100_FBPA_MAX_PARTS		8
 #define GP100_FBPA_STRIDE		0x4000
 #define GP100_FBPA_TRAIN_CMD_GDDR5X	0x800a0000U
-
-static unsigned int gp100_mclk_boot;
-module_param(gp100_mclk_boot, uint, 0444);
-MODULE_PARM_DESC(gp100_mclk_boot,
-		 "Opt-in GP10x REFMPLL boot MCLK target in MHz (0 = disabled)");
+#define GP100_BIOS_MCLK_DOMAIN		0x02
 
 struct gp100_ram_vbios_cfg {
 	u32 tregs[10];
@@ -187,6 +183,7 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 	u32 rbase, tbase, te, script_off = 0, scripts_ptr = 0;
 	u16 t2c;
 	u8 t30;
+	bool bank_found = false;
 	int wl, cl, wr, i;
 
 	memset(cfg, 0, sizeof(*cfg));
@@ -229,9 +226,12 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 	for (i = 0; i < scripts_cnt; i++) {
 		if (nvbios_rd32(bios, scripts_ptr + i * 4) == script_off) {
 			cfg->bank = i;
+			bank_found = true;
 			break;
 		}
 	}
+	if (!bank_found || cfg->bank >= 16)
+		return -ENOENT;
 
 	if (bit_entry(bios, 'P', &bit_p) || bit_p.version != 2)
 		return -ENOENT;
@@ -368,6 +368,8 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, GP100_REFMPLL_REG, 0x20030001);
 	*pll_ok = gp100_ram_poll_mask(device, GP100_TRIM_MCLK_PLL_LOCK,
 				      0x00020000, 0x00020000, 50000);
+	if (!*pll_ok)
+		return false;
 	nvkm_wr32(device, GP100_REFMPLL_CFG3, 0x00000300);
 	nvkm_wr32(device, GP100_REFMPLL_CFG2, 0x10040010);
 	nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00010100);
@@ -425,7 +427,61 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	return train_ok;
 }
 
-static void
+static int
+gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
+			      const struct nvbios_pll *refmpll,
+			      u32 cur_mr0, u32 cur_mr8, u32 *target_mhz,
+			      struct gp100_refmpll_plan *plan,
+			      struct gp100_ram_vbios_cfg *cfg)
+{
+	struct nvkm_bios *bios = subdev->device->bios;
+	struct nvbios_perfE perfE;
+	struct nvbios_perfS perfS;
+	struct gp100_refmpll_plan cand_plan;
+	struct gp100_ram_vbios_cfg cand_cfg;
+	u32 best_mhz = 0;
+	int idx = 0;
+
+	while (true) {
+		u8 ver, hdr, cnt, len, sver, shdr;
+		u32 data, subd, mhz;
+
+		data = nvbios_perfEp(bios, idx++, &ver, &hdr, &cnt, &len,
+				     &perfE);
+		if (!data)
+			break;
+		if (ver < 0x50)
+			continue;
+
+		sver = ver;
+		shdr = hdr;
+		subd = nvbios_perfSp(bios, data, GP100_BIOS_MCLK_DOMAIN,
+				     &sver, &shdr, cnt, len, &perfS);
+		if (!subd || !perfS.v50.nom)
+			continue;
+
+		mhz = perfS.v50.nom / 1000;
+		if (mhz <= best_mhz)
+			continue;
+		if (gp100_ram_plan_refmpll(refmpll, mhz * 1000, &cand_plan))
+			continue;
+		if (gp100_ram_vbios_timing(subdev, mhz, cur_mr0, cur_mr8,
+					   &cand_cfg))
+			continue;
+
+		best_mhz = mhz;
+		*plan = cand_plan;
+		*cfg = cand_cfg;
+	}
+
+	if (!best_mhz)
+		return -ENOENT;
+
+	*target_mhz = best_mhz;
+	return 0;
+}
+
+static int
 gp100_ram_boot_mclk(struct nvkm_ram *ram)
 {
 	struct nvkm_subdev *subdev = &ram->fb->subdev;
@@ -436,53 +492,48 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	u32 fbpa_mask = 0;
 	u32 saved_200, saved_090, saved_coeff, saved_ssd0, saved_ssd1;
 	u32 saved_670, saved_830, base_824, cur_mr0, cur_mr8;
-	u32 mclk_before, mclk_after, target_coeff;
-	bool pll_ok = false, train_ok = false, rb_pll_ok = false;
+	u32 mclk_before, mclk_after, target_mhz, target_coeff;
+	bool pll_ok = false, train_ok = false;
+	bool rb_pll_ok = false, rb_train_ok = false;
 	int i, ret;
 
-	if (!gp100_mclk_boot)
-		return;
 	if (device->chipset < 0x132 || device->chipset > 0x138)
-		return;
+		return 0;
 	if (ram->type != NVKM_RAM_TYPE_GDDR5 &&
 	    ram->type != NVKM_RAM_TYPE_GDDR5X)
-		return;
+		return 0;
 
 	ret = nvbios_pll_parse(device->bios, GP100_REFMPLL_REG, &refmpll);
 	if (ret) {
 		nvkm_warn(subdev, "ram: REFMPLL VBIOS limits unavailable: %d\n",
 			  ret);
-		return;
-	}
-
-	ret = gp100_ram_plan_refmpll(&refmpll, gp100_mclk_boot * 1000, &plan);
-	if (ret) {
-		nvkm_warn(subdev,
-			  "ram: boot MCLK %u MHz outside REFMPLL VBIOS limits (%u..%u kHz): %d\n",
-			  gp100_mclk_boot, refmpll.vco1.min_freq,
-			  refmpll.vco1.max_freq, ret);
-		return;
+		return 0;
 	}
 
 	cur_mr0 = nvkm_rd32(device, 0x9a0300);
 	cur_mr8 = nvkm_rd32(device, 0x9a0354);
-	ret = gp100_ram_vbios_timing(subdev, gp100_mclk_boot,
-				     cur_mr0, cur_mr8, &cfg);
-	if (ret) {
-		nvkm_warn(subdev,
-			  "ram: boot MCLK %u MHz VBIOS timing lookup failed: %d\n",
-			  gp100_mclk_boot, ret);
-		return;
-	}
+	ret = gp100_ram_select_vbios_target(subdev, &refmpll, cur_mr0, cur_mr8,
+					    &target_mhz, &plan, &cfg);
+	if (ret)
+		return 0;
 
 	mclk_before = gp100_ram_measure_mclk_mhz(device);
-	if (mclk_before &&
-	    abs((int)mclk_before - (int)(plan.out_khz / 1000)) <= 25)
-		return;
-	if (!mclk_before ||
-	    gp100_ram_vbios_timing(subdev, mclk_before,
-				   cur_mr0, cur_mr8, &boot_cfg))
-		boot_cfg = cfg;
+	if (!mclk_before) {
+		nvkm_warn(subdev,
+			  "ram: unable to measure boot MCLK; keeping stock clocks\n");
+		return 0;
+	}
+	if (mclk_before + 25 >= plan.out_khz / 1000)
+		return 0;
+
+	ret = gp100_ram_vbios_timing(subdev, mclk_before,
+				     cur_mr0, cur_mr8, &boot_cfg);
+	if (ret) {
+		nvkm_warn(subdev,
+			  "ram: boot MCLK %u MHz VBIOS timing lookup failed (%d); keeping stock clocks\n",
+			  mclk_before, ret);
+		return 0;
+	}
 
 	for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
 		u32 v = nvkm_rd32(device, 0x900200 + i * GP100_FBPA_STRIDE);
@@ -491,7 +542,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 			fbpa_mask |= BIT(i);
 	}
 	if (!fbpa_mask)
-		return;
+		return 0;
 
 	saved_200 = nvkm_rd32(device, 0x9a0200);
 	saved_090 = nvkm_rd32(device, 0x9a0090);
@@ -510,7 +561,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 				 10000)) {
 		nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
 		nvkm_warn(subdev, "ram: FB_PAUSE ACK timeout; aborting\n");
-		return;
+		return 0;
 	}
 	udelay(50);
 
@@ -534,25 +585,38 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 					    cur_mr0, cur_mr8, &pll_ok);
 
 	if (!pll_ok || !train_ok) {
+		u32 rb_mr0 = nvkm_rd32(device, 0x9a0300);
+		u32 rb_mr8 = nvkm_rd32(device, 0x9a0354);
+
 		nvkm_warn(subdev,
 			  "ram: boot MCLK %u MHz failed (pll_ok=%d train_ok=%d); rolling back to %u MHz\n",
-			  gp100_mclk_boot, pll_ok, train_ok, mclk_before);
-		nvkm_wr32(device, 0x9a0210, 0x00000000);
-		udelay(2);
-		nvkm_wr32(device, 0x9a0310, 0x00000001);
-		udelay(2);
-		nvkm_wr32(device, 0x9a0200,
-			  (saved_200 & ~0x00000800U) | 0x80000000);
-		nvkm_wr32(device, 0x9a0314, 0x00000001);
-		nvkm_wr32(device, 0x9a0200, saved_200 & ~0x00000800U);
-		nvkm_wr32(device, 0x9a0090, 0x00000061);
-		nvkm_wr32(device, 0x9a0090, 0xc000007f);
-		udelay(5);
-		gp100_ram_switch_refmpll(device, fbpa_mask, &boot_cfg,
-					 saved_coeff, saved_ssd0, saved_ssd1,
-					 saved_200, saved_090, saved_670,
-					 saved_830, base_824, cfg.mr0, cfg.mr8,
-					 &rb_pll_ok);
+			  target_mhz, pll_ok, train_ok, mclk_before);
+		if (pll_ok) {
+			nvkm_wr32(device, 0x9a0210, 0x00000000);
+			udelay(2);
+			nvkm_wr32(device, 0x9a0310, 0x00000001);
+			udelay(2);
+			nvkm_wr32(device, 0x9a0200,
+				  (saved_200 & ~0x00000800U) | 0x80000000);
+			nvkm_wr32(device, 0x9a0314, 0x00000001);
+			nvkm_wr32(device, 0x9a0200, saved_200 & ~0x00000800U);
+			nvkm_wr32(device, 0x9a0090, 0x00000061);
+			nvkm_wr32(device, 0x9a0090, 0xc000007f);
+			udelay(5);
+		}
+		rb_train_ok = gp100_ram_switch_refmpll(device, fbpa_mask,
+						       &boot_cfg, saved_coeff,
+						       saved_ssd0, saved_ssd1,
+						       saved_200, saved_090,
+						       saved_670, saved_830,
+						       base_824, rb_mr0, rb_mr8,
+						       &rb_pll_ok);
+		if (!rb_pll_ok || !rb_train_ok) {
+			nvkm_error(subdev,
+				   "ram: rollback to %u MHz failed (pll_ok=%d train_ok=%d); keeping FB paused\n",
+				   mclk_before, rb_pll_ok, rb_train_ok);
+			return -EIO;
+		}
 	}
 
 	nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
@@ -563,9 +627,10 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
 	nvkm_info(subdev,
 		  "ram: boot MCLK %u -> %u MHz (target=%u MHz, REFMPLL M=%u N=%u P=%u, bank=%u, timing=%u, pll_ok=%d, train_ok=%d)\n",
-		  mclk_before, mclk_after, gp100_mclk_boot,
+		  mclk_before, mclk_after, target_mhz,
 		  plan.m, plan.n, plan.p, cfg.bank, cfg.tidx,
 		  pll_ok, train_ok);
+	return 0;
 }
 
 int
@@ -611,8 +676,7 @@ gp100_ram_init(struct nvkm_ram *ram)
 	nvkm_wr32(device, 0x10ecc0, 0xffffffff);
 	nvkm_mask(device, 0x9a0160, 0x00000010, 0x00000010);
 
-	gp100_ram_boot_mclk(ram);
-	return 0;
+	return gp100_ram_boot_mclk(ram);
 }
 
 static u32
