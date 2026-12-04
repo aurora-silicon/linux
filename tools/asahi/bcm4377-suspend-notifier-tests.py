@@ -143,7 +143,7 @@ def main():
             ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
             check=True,
         )
-        subprocess.run([str(exe)], check=True)
+        raise SystemExit(subprocess.run([str(exe)]).returncode)
 
 
 if __name__ == "__main__":
