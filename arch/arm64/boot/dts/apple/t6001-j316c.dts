@@ -32,6 +32,39 @@
 };
 
 /*
+ * SMC sleep keys and wake record (verified from J316c 27.2 ADT smc-pmu
+ * event_name-bitN).
+ */
+&smc {
+	apple,sleep-pmvc = <0x100>;
+	apple,wake-reasons = <0 8 9 10 11 12 14 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "sdconn", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/* Put port controllers into S3 across deep sleep and restore S0 on wake. */
+&hpm0 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+/*
  * The J314s/J316s lines, read from those machines' platform device trees
  * (/arm-io/spi2/mesa) and identical on the 14" and 16" M1 Pro: the power
  * line is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready
@@ -85,4 +118,10 @@
 /* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */
 &apciec3_piodma {
 	status = "disabled";
+};
+
+/* Through full sleeps and wakes: deep sleep by default on J316c. */
+&sleep {
+	apple,sleep-tested;
+	status = "okay";
 };
