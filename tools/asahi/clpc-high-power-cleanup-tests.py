@@ -80,6 +80,7 @@ struct apple_clpc {
     atomic_t idle_armed;
     bool has_pmc, stopped, high_power, high_power_sent, policy_nb_added, low_power, cpuhp_added;
     bool low_power_notice, low_power_sent;
+    bool cpg_keepalive_synced;
     /* the record counter: high_power_seq before the Low Power notice, zetm_seq after */
     u8 high_power_seq, zetm_seq;
     enum platform_profile_option profile;
@@ -95,6 +96,10 @@ static void __attribute__((unused)) *cpu_possible_mask;
 static bool __attribute__((unused)) cpumask_equal(void *a, void *b) { return a == b; }
 static void __attribute__((unused)) apple_clpc_find_clusters(struct apple_clpc *c) { (void)c; }
 static void __attribute__((unused)) apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
+static void __attribute__((unused)) apple_clpc_cpg_keepalive_set(struct apple_clpc *c,
+                                                                 bool active, bool force) {
+    (void)c; (void)active; (void)force;
+}
 static struct mutex apple_clpc_clients_lock;
 static unsigned long jiffies = 123;
 static int system_freezable_power_efficient_wq;
