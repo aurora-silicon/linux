@@ -3741,6 +3741,14 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
+		/*
+		 * The handler refused every interrupt since D3_INFORM, and in
+		 * MSI mode the dongle clears mailboxint itself: what it raised
+		 * in that time has no interrupt left. Run the thread once, as
+		 * brcmf_pcie_wowl_wake() does after the D0 sleeps.
+		 */
+		if (devinfo->irq_allocated)
+			irq_wake_thread(devinfo->pdev->irq, devinfo);
 		apple_radio_sleep_endpoint_resumed(dev, 0);
 		return 0;
 	}

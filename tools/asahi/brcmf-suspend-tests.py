@@ -183,7 +183,9 @@ static bool device_present, sleep_owned;
 static void disable_irq(int irq) {(void)irq;irq_depth++;}
 static void enable_irq(int irq) {(void)irq;assert(irq_depth>0);irq_depth--;}
 static void synchronize_irq(int irq) {(void)irq;assert(devinfo.d3_suspended);sync_irqs++;}
-static void irq_wake_thread(int irq,void *id) {(void)irq;(void)id;kicks++;}
+static void irq_wake_thread(int irq,void *id) {
+ (void)irq;(void)id;assert(!devinfo.d3_suspended && devinfo.intr && devinfo.unmasked);kicks++;
+}
 /* The function stayed in D0 with its link up: no handler may run during the restore. */
 static void pci_restore_state(struct pci_dev *p) {assert(irq_depth==1);p->state_saved=false;}
 static bool pci_device_is_present(struct pci_dev *p) {(void)p;return device_present;}
@@ -582,13 +584,16 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  }
  /* D3 suspend sets d3_suspended, drains in-flight IRQs, masks the dongle,
   * and short-circuits quick_check_isr without touching BAR0; hot resume
-  * clears d3_suspended before re-enabling interrupts. */
+  * clears d3_suspended before re-enabling interrupts, then runs the thread
+  * once for what the refused interrupts announced: in MSI mode the dongle
+  * clears mailboxint itself, so nothing raises them again. */
  reset();
  assert(!brcmf_pcie_pm_enter_D3(&device));
  assert(devinfo.d3_suspended && sync_irqs==1 && !devinfo.intr && !devinfo.unmasked);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==0);
  assert(!brcmf_pcie_pm_leave_D3(&device));
  assert(!devinfo.d3_suspended && devinfo.intr && devinfo.unmasked && bar_reads==1);
+ assert(kicks==1 && bus.state==BRCMF_BUS_UP && d0_informs==1);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_WAKE_THREAD && bar_reads==2);cases++;
  /* An absent PCIe endpoint on D3 resume returns -ENODEV without touching
   * BAR0, notifies radio sleep with -ENODEV, and keeps d3_suspended set so
@@ -625,7 +630,8 @@ def main():
                                               'resume-join', 'down-error-fence',
                                               'd0-quiesce', 'd0-restore-irq', 'd0-kick',
                                               's2idle-l1-prepare', 's2idle-l1-complete',
-                                              'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear'])
+                                              'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
+                                              'd3-kick'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -688,6 +694,11 @@ def main():
         body = body.replace('if (!pci_device_is_present(devinfo->pdev))', 'if (false)')
     elif args.mutation == 'd3-isr-guard':
         body = body.replace('if (READ_ONCE(devinfo->d3_suspended))', 'if (false)')
+    elif args.mutation == 'd3-kick':
+        body = body.replace('\t\tif (devinfo->irq_allocated)\n'
+                            '\t\t\tirq_wake_thread(devinfo->pdev->irq, devinfo);\n'
+                            '\t\tapple_radio_sleep_endpoint_resumed(dev, 0);',
+                            '\t\tapple_radio_sleep_endpoint_resumed(dev, 0);')
     elif args.mutation == 'd3-euclean-clear':
         body = body.replace('\t\tWRITE_ONCE(devinfo->d3_suspended, false);\n'
                             '\t\tbrcmf_pcie_intr_enable(devinfo);',
