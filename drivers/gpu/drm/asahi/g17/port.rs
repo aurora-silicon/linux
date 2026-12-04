@@ -184,8 +184,17 @@ impl RenderRoom {
     }
 }
 
-/// Room for two slots on M5's shared outer work ring of one priority, reserved under
-/// both the render publication lock and `m5_outer`.
+/// Room for one slot on M5's shared outer work ring of one priority, observed under
+/// `m5_outer` and consumed before releasing it.
+#[derive(Clone, Copy)]
+pub(super) struct M5ComputeRoom {
+    priority: u8,
+    producer: u32,
+    next: u32,
+}
+
+/// Room for two slots on M5's shared outer work ring of one priority, observed under
+/// both the render publication lock and `m5_outer` and consumed before releasing them.
 #[derive(Clone, Copy)]
 pub(super) struct M5RenderRoom {
     priority: u8,
@@ -438,14 +447,64 @@ impl Port {
         credits.reserve(priority, count, cursors)
     }
 
-    /// Reserves one slot on M5's shared outer ring for a direct compute publisher without
-    /// taking the device mutex. Returns EBUSY if a device-mutex OuterScope is active or full.
-    pub(super) fn reserve_m5_compute(&self, priority: u8) -> Result<super::initdata::OuterClaim> {
-        self.reserve_m5_outer(priority, 1)
+    /// Observes one free slot on M5's shared outer ring for a direct compute publisher while
+    /// `m5_outer` is held continuously through publication. Returns EBUSY if a device-mutex
+    /// OuterScope is active or the ring is full.
+    pub(super) fn observe_m5_compute_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        priority: u8,
+    ) -> Result<M5ComputeRoom> {
+        let views = self.views()?;
+        let credits = views.m5_credits.as_ref().ok_or(EINVAL)?;
+        let (_, ring) = self.ring(priority)?;
+        let cursors = ring.cursors()?;
+        let producer = cursors[2];
+        let next = (producer + 1) % WORK_RING_SLOTS;
+        if next == cursors[0] || next == cursors[1] {
+            return Err(EBUSY);
+        }
+        credits.check_direct_locked(priority, 1, cursors)?;
+        Ok(M5ComputeRoom {
+            priority,
+            producer,
+            next,
+        })
+    }
+
+    /// Publishes one compute slot on M5's shared outer ring into a room observed under the
+    /// same unbroken `m5_outer` lock hold.
+    pub(super) fn publish_m5_compute_room_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        priority: u8,
+        room: M5ComputeRoom,
+        record: &WorkSlot,
+    ) -> Result<u32> {
+        if record.data_master != DataMaster::Compute as u32 || priority != room.priority {
+            return Err(EINVAL);
+        }
+        let (_, ring) = self.ring(room.priority)?;
+        // SAFETY: The ring view spans WORK_RING_SLOTS records, checked when the session built
+        // it; `room.producer` was validated by `observe_m5_compute_locked` and `m5_outer` has
+        // been held continuously since then, excluding every other host writer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::from_ref(record).cast::<u8>(),
+                ring.slots
+                    .add(room.producer as usize * core::mem::size_of::<WorkSlot>()),
+                core::mem::size_of::<WorkSlot>(),
+            );
+        }
+        fence(Ordering::SeqCst);
+        // SAFETY: As for `RingView::cursors`.
+        unsafe { (*ring.producer).store(room.next, Ordering::Relaxed) };
+        fence(Ordering::SeqCst);
+        Ok(room.next)
     }
 
     /// Publishes one compute slot on M5's shared outer ring while the caller holds `m5_outer`,
-    /// consuming the caller's direct reservation.
+    /// consuming the caller's held reservation.
     pub(super) fn publish_m5_compute_locked(
         &self,
         _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
@@ -554,35 +613,29 @@ impl Port {
         Err(EBUSY)
     }
 
-    /// Reserves two slots on M5's shared outer ring for a direct render pair while
-    /// `m5_outer` is already held. Returns EBUSY if a device-mutex OuterScope is active
-    /// or fewer than two slots are free.
-    pub(super) fn reserve_m5_render_locked(
+    /// Observes two free slots on M5's shared outer ring for a direct render pair while
+    /// `m5_outer` is held continuously through exposure. Returns EBUSY if a device-mutex
+    /// OuterScope is active or fewer than two slots are free.
+    pub(super) fn observe_m5_render_locked(
         &self,
         _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         priority: u8,
-    ) -> Result<(M5RenderRoom, super::initdata::OuterClaim)> {
+    ) -> Result<M5RenderRoom> {
         let views = self.views()?;
         let credits = views.m5_credits.as_ref().ok_or(EINVAL)?;
         let (_, ring) = self.ring(priority)?;
-        if credits.is_scoped() {
-            return Err(EBUSY);
-        }
         let cursors = ring.cursors()?;
         let start = cursors[2];
         let next = [(start + 1) % WORK_RING_SLOTS, (start + 2) % WORK_RING_SLOTS];
         if next.iter().any(|&p| p == cursors[0] || p == cursors[1]) {
             return Err(EBUSY);
         }
-        let claim = credits.reserve(priority, 2, cursors)?;
-        Ok((
-            M5RenderRoom {
-                priority,
-                start,
-                next,
-            },
-            claim,
-        ))
+        credits.check_direct_locked(priority, 2, cursors)?;
+        Ok(M5RenderRoom {
+            priority,
+            start,
+            next,
+        })
     }
 
     /// Copies an M5 render pair's fragment, then tiling record into the two reserved slots
@@ -652,30 +705,25 @@ impl Port {
     }
 
     /// Exposes a retained M5 render pair written by `write_m5_render_pair` with one
-    /// producer update and consumes its two direct outer-ring credits.
+    /// producer update under the same unbroken `m5_outer` lock hold.
     pub(super) fn expose_m5_render_pair(
         &self,
         _render: &MutexGuard<'_, ()>,
         _m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         room: &M5RenderRoom,
-        claim: &mut super::initdata::OuterClaim,
         next: [u32; 2],
     ) -> Result {
         if next != room.next {
             return Err(EBUSY);
         }
-        let views = self.views()?;
-        let credits = views.m5_credits.as_ref().ok_or(EINVAL)?;
         let (_, ring) = self.ring(room.priority)?;
-        if ring.cursors()?[2] != room.start {
-            return Err(EBUSY);
-        }
         fence(Ordering::SeqCst);
         // SAFETY: As for `RingView::cursors`; `m5_outer` has been held continuously
-        // since `reserve_m5_render_locked` and `write_m5_render_pair`.
+        // since `observe_m5_render_locked` and `write_m5_render_pair`, so no other host
+        // writer could advance `ring.producer` in between.
         unsafe { (*ring.producer).store(room.next[1], Ordering::Relaxed) };
         fence(Ordering::SeqCst);
-        credits.consume_direct_count(claim, 2)
+        Ok(())
     }
 
     fn render_rings(&self, priority: u8) -> Result<(RingView, RingView)> {

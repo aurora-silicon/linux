@@ -2099,6 +2099,16 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip: on
+	 * BCM4388, triggering the ChipCommon watchdog reset while MSI is
+	 * enabled after suspend/resume has cycled PCI_MSI_FLAGS_ENABLE
+	 * hard-resets the host. Disabling MSI first also keeps
+	 * brcmf_pcie_reset_device()'s pci_restore_state() from re-enabling
+	 * MSI while the function is being torn down.
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away, as remove does:
 	 * firmware that is still running DMAs into the RX buffers that
 	 * brcmf_detach() unmaps.
@@ -2106,8 +2116,6 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_reset_device(devinfo);
 
 	brcmf_detach(dev);
-
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	kfree(bus_if->msgbuf->flowrings);
@@ -3436,6 +3444,12 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_bus_cancel_reset_work(bus);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip; see the
+	 * comment in brcmf_pcie_reset().
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away. Until the chip is
 	 * reset its firmware keeps running and DMAs received frames into the
 	 * RX buffers that brcmf_detach() unmaps, which the IOMMU reports as
@@ -3445,8 +3459,6 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
-
-	brcmf_pcie_release_irq(devinfo);
 
 	if (devinfo->s2idle_l1_suppressed) {
 		devinfo->s2idle_l1_suppressed = false;
@@ -3711,12 +3723,28 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	if (devinfo->s2idle_d0) {
+		u32 intmask;
+
 		devinfo->s2idle_d0 = false;
+		if (!pci_device_is_present(devinfo->pdev)) {
+			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
+			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+			WRITE_ONCE(devinfo->d3_suspended, true);
+			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+			return -ENODEV;
+		}
 		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
 		enable_irq(devinfo->pdev->irq);
-		brcmf_pcie_wowl_wake(bus, devinfo);
-		return 0;
+		intmask = brcmf_pcie_read_pcie32(devinfo,
+						 devinfo->reginfo->intmask);
+		if (intmask != 0 && intmask != 0xffffffff) {
+			brcmf_pcie_wowl_wake(bus, devinfo);
+			return 0;
+		}
+		/* Radio rail was cut during s2idle: run cold reprobe. */
+		WRITE_ONCE(devinfo->d3_suspended, true);
+		goto cleanup;
 	}
 
 	if (!pci_device_is_present(devinfo->pdev)) {
