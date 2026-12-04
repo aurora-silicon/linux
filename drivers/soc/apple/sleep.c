@@ -903,6 +903,8 @@ struct apple_sleep {
 	bool fewer_cpus;
 	/* soc->untested, unless the node has apple,sleep-tested: the opt-ins below apply. */
 	bool untested;
+	/* A GP PCIe host whose wake tables the loader didn't publish: a deep sleep is refused */
+	bool gp_pcie_undescribed;
 	struct apple_sleep_region_state *region;
 	void __iomem *ps;
 	void __iomem *pwrgate;
@@ -8556,6 +8558,9 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 		dev_warn(s->dev, "deep sleep: no PCIe tunables for ANS, its PCIe block can't come back\n");
 		missing++;
 	}
+	/* The provider has said so when it mapped its registers. */
+	if (s->gp_pcie_undescribed)
+		missing++;
 
 	/*
 	 * A host with the managed radio contract refuses a deep sleep unless it can recover the
