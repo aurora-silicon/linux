@@ -2659,6 +2659,7 @@ mod two_pair_tests {
                 .acquire_render(owner, 2, None, u64::MAX, || Ok(()))
                 .unwrap();
             first.note_publication(kick);
+            pool.set_render_sustained(first.slot(), true);
             let sibling = pool
                 .acquire_render(owner, 2, None, u64::MAX, || Ok(()))
                 .unwrap();
@@ -2735,6 +2736,7 @@ mod two_pair_tests {
         assert_eq!(pool.render_demand(0), 1);
         assert_eq!(pool.render_demand(1), 2);
         // Once owner 1 actually acquires its sibling, it is busy/used and cannot be reclaimed.
+        pool.set_render_sustained(l1.slot(), true);
         let l2 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_ne!(l1.slot(), l2.slot());
         assert_eq!(pool.render_demand(0), 2);
@@ -2764,6 +2766,7 @@ mod two_pair_tests {
         let q1 = pool.try_reserve_queue(3).unwrap();
         let l1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         // Owner 1 now holds a primary pair and an idle sibling; acquire the sibling so it is busy.
+        pool.set_render_sustained(l1.slot(), true);
         let l2 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_ne!(l1.slot(), l2.slot());
         // Simulate a third pair that was released but is still held for teardown.
@@ -2807,6 +2810,7 @@ mod two_pair_tests {
         let l1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         l1.note_publication(kick);
         // Taking a sibling lease advances its epoch and protects it while busy.
+        pool.set_render_sustained(l1.slot(), true);
         let l2 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         let sib = l2.slot();
         assert_ne!(l1.slot(), sib);
@@ -2886,6 +2890,7 @@ mod two_pair_tests {
         .unwrap();
         // One sibling can still be promoted up to the shrunk capacity of 4.
         let p1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
+        pool.set_render_sustained(p1.slot(), true);
         let s1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_ne!(p1.slot(), s1.slot());
         s1.note_publication(kick);
@@ -2899,6 +2904,7 @@ mod two_pair_tests {
             })
             .unwrap() as u8;
         assert!(pool.warmable_sibling(2, p2.slot()).is_none());
+        pool.set_render_sustained(p2.slot(), true);
         let p2_stacked = pool.acquire_render(2, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_eq!(p2_stacked.slot(), p2.slot());
         {
@@ -3008,6 +3014,7 @@ mod two_pair_tests {
             .unwrap();
         assert_eq!(p1_again.slot(), primary);
         p1_again.note_publication(kick);
+        pool.set_render_sustained(primary, true);
         let s1_again = pool
             .acquire_render(1, 2, None, u64::MAX, || Ok(()))
             .unwrap();
