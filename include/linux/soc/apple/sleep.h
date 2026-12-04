@@ -357,10 +357,13 @@ int apple_sleep_engine_reset(struct device *dev);
 
 /*
  * Watchdog handoff over a firmware-driven suspend. Between .begin and .end the
- * sleep driver owns WD2 as its suspend/resume safety net; at .end it clears WD2
- * and invokes @restore so a watchdog driver sharing that WD2 block can re-arm
- * its active timer. Registration matches @wdt against any available sleep node's
- * "wdt" region; watchdogs without a matching sleep node return 0 without registering.
+ * sleep driver owns its suspend/resume safety net, WD2, or WD1 on a SoC whose
+ * sleep uses WD1; while apple_sleep_wdt_active() the watchdog driver leaves that
+ * timer alone. At .end the sleep driver puts WD1 back as it was at .begin, or
+ * clears WD2 and invokes @restore so the watchdog driver can re-arm its active
+ * timer. Registration matches @wdt against any available sleep node's "wdt"
+ * region whose safety net is the timer the watchdog drives: WD2 if its node has
+ * a "reconfig" region, WD1 otherwise. Others return 0 without registering.
  */
 int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 			     void (*restore)(void *data), void *data);
