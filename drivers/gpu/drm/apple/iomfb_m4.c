@@ -129,6 +129,8 @@ struct iomfb_m4_ext_mode {
 	s64 score;
 	/* Its colour element is one the timing lists as needing DSC */
 	bool dsc;
+	/* Only an unsafe colour element exists, see dcp_m4_ext_pick_color() */
+	bool unsafe;
 };
 
 /* A scratch-only realtime bandwidth mailbox (D003) is this long */
@@ -3282,6 +3284,7 @@ static int dcp_m4_ext_pick_preferred(struct iomfb_m4 *dcp, u64 capacity, const c
 	unsigned int n = dcp->ext_mode_count;
 	u64 native = 0;
 	u32 width = 0, height = 0;
+	bool safe_pref = false;
 	int best = -1;
 
 	for (unsigned int k = 0; k < dcp->ext_pref_count; k++)
@@ -3297,11 +3300,18 @@ static int dcp_m4_ext_pick_preferred(struct iomfb_m4 *dcp, u64 capacity, const c
 			height = e[i].mode.vdisplay;
 			native = (u64)width * height;
 		}
+	for (unsigned int i = 0; native && i < n; i++)
+		if (dcp_m4_ext_same_size(&e[i].mode, width, height) && !e[i].dsc &&
+		    !e[i].unsafe && dcp_m4_ext_sink_preferred(dcp, &e[i]) &&
+		    dcp_m4_ext_fits(&e[i], capacity) &&
+		    dcp_m4_ext_mhz(&e[i].mode) >= DCP_M4_EXT_MIN_MHZ)
+			safe_pref = true;
 	for (unsigned int i = 0; native && i < n; i++) {
 		u64 mhz = dcp_m4_ext_mhz(&e[i].mode), best_mhz;
 		bool pref, best_pref;
 
 		if (!dcp_m4_ext_same_size(&e[i].mode, width, height) || e[i].dsc ||
+		    (e[i].unsafe && (safe_pref || !dcp_m4_ext_sink_preferred(dcp, &e[i]))) ||
 		    !dcp_m4_ext_fits(&e[i], capacity) || mhz < DCP_M4_EXT_MIN_MHZ)
 			continue;
 		if (best < 0) {
@@ -3367,8 +3377,8 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 			mode->type |= DRM_MODE_TYPE_PREFERRED;
 			preferred = mode;
 		}
-		/* A DSC mode is never the fallback either: the user picks one. */
-		if (!dcp->ext_modes[i].dsc &&
+		/* A DSC or unsafe-only mode is never the fallback either: the user picks one. */
+		if (!dcp->ext_modes[i].dsc && !dcp->ext_modes[i].unsafe &&
 		    (!fallback || (mode->hdisplay == 1920 && mode->vdisplay == 1080 &&
 				   drm_mode_vrefresh(mode) == 60)))
 			fallback = mode;
@@ -4160,6 +4170,7 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 		list[kept].fw_preferred = m->firmware_preferred;
 		list[kept].score = m->score;
 		list[kept].dsc = color.dsc_required;
+		list[kept].unsafe = color.unsafe;
 		if (color.dsc_required || color.unsafe)
 			dev_dbg(dcp->dev, "timing %u %ux%u@%d: %s%scolour %u\n",
 				m->timing_mode_id, m->mode.hdisplay, m->mode.vdisplay,
