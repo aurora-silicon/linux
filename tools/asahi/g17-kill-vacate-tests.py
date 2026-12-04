@@ -62,7 +62,8 @@ def fixture():
         'pub(crate) fn kill_acknowledged('])
     queue = '\n'.join(item(compute, name) for name in [
         'pub(crate) fn reusable(&self)', 'pub(crate) fn vacate_candidate(', 'pub(crate) fn recycled_pending(',
-        'pub(crate) fn needs_fresh_backing(', 'pub(crate) fn released_at(', 'pub(crate) fn vacate('])
+        'pub(crate) fn needs_fresh_backing(', 'pub(crate) fn released_at(', 'pub(crate) fn vacate(',
+        'fn kill_unfinished(&self)'])
     queue += '\n' + item(exit, 'pub(crate) fn acknowledge_context_kill(')
     vacate = item(runtime, 'pub(super) fn vacate_idle_pools(').replace('pub(super) ', '') \
         .replace('super::initdata::', 'initdata::')
@@ -238,6 +239,24 @@ fn main() {
     assert!(!other.context.kill_acknowledged(), "another kill's acknowledgement counts");
     assert!(Killed::new(true, true).context.kill_acknowledged(), "an acknowledged kill does not count");
     println!("PASS kill acknowledged: only the kill's own acknowledgement makes it acknowledged");
+    // A successor of the same VM takes a released, warm queue's pool without a release
+    // (`reusable`): never while the kill of the context its record names is unfinished, bound or
+    // detached.
+    let warm = |context: &Arc<Context>, detached: bool| {
+        let mut q = released_as(64, context, detached);
+        q.needs_fresh_backing = false;
+        q
+    };
+    for detached in [false, true] {
+        assert!(warm(&context(false, false), detached).reusable(), "an unkilled context's queue was not reusable");
+        assert!(!warm(&context(true, false), detached).reusable(),
+            "a queue was reusable while its context's kill was unacknowledged (detached {detached})");
+        assert!(!warm(&Killed::new(true, false).page_already_killed().context, detached).reusable(),
+            "a queue was reusable on the page's killed word before the kill's acknowledgement (detached {detached})");
+        assert!(warm(&context(true, true), detached).reusable(),
+            "a queue stayed unreusable after its context's kill was acknowledged (detached {detached})");
+    }
+    println!("PASS rebind: no successor takes a queue while its context's kill is unfinished, bound or detached");
 }
 '''
 
@@ -245,10 +264,13 @@ fn main() {
 # Each drops part of the gate; the run must then fail.
 MUTATIONS = {
     # Only a bound owner's kill holds the pool: a detached queue (its owner exited) is released.
-    'bound-only': ('            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n', ''),
+    'bound-only': ('            || self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n', ''),
     # No kill holds the pool.
-    'no-gate': ('            && !self.context().is_some_and(|context| context.kill_unfinished())\n'
-                '            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n', ''),
+    'no-gate': ('        self.context().is_some_and(|context| context.kill_unfinished())\n'
+                '            || self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())\n',
+                '        false\n'),
+    # Only the pool release is gated: a same-VM successor takes the queue during the kill.
+    'reuse-ungated': ("(see `vacate_candidate`).\n            && !self.kill_unfinished()\n", "(see `vacate_candidate`).\n"),
     # Any kill's acknowledgement finishes the context's kill.
     'any-cookie': ('if cookie != 0 && self.cookie.load(Ordering::Acquire) == cookie {', 'if cookie != 0 {'),
     # The acknowledgement reaches only a bound queue's context, not a detached queue's pages.

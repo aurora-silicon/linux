@@ -334,6 +334,8 @@ pub struct Queue {
 }
 impl Queue {
 @@QUEUE@@
+    // No context of these cases has a kill pending (`Queue::kill_unfinished`).
+    fn kill_unfinished(&self) -> bool { false }
     fn qid(&self) -> u8 { self.qid }
     fn sustained(&self) -> bool { self.sustained }
     /// The production entry check of bind_owner_channel(); the views of the new VM are not modelled.

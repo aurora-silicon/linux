@@ -2054,6 +2054,15 @@ impl Queue {
             // Borrow acquisition is serialized by the device mutex. Avoid
             // touching the separate loan counter for an otherwise busy queue.
             && !self.source_hint.has_readers(&self.source_readers)
+            // A successor of the same VM would take this pool without a release while the
+            // firmware still walks the killed context's queues (see `vacate_candidate`).
+            && !self.kill_unfinished()
+    }
+    /// The context this queue's record names has a kill published that the firmware has not
+    /// finished, whether its owner is still bound or exited and left only its pages.
+    fn kill_unfinished(&self) -> bool {
+        self.context().is_some_and(|context| context.kill_unfinished())
+            || self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())
     }
     pub(crate) fn bind_owner(&mut self, owner: u64, context: Arc<Context>) -> Result {
         self.bind_owner_channel(owner, context, 0)
@@ -2269,8 +2278,7 @@ impl Queue {
             && self.pool.populated()
             && (self.reusable() || self.recycled_pending())
             && !self.source_hint.has_readers(&self.source_readers)
-            && !self.context().is_some_and(|context| context.kill_unfinished())
-            && !self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())
+            && !self.kill_unfinished()
     }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {

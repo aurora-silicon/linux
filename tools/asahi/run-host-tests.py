@@ -449,7 +449,7 @@ ASAHI_TESTS = {
                                    'drain-local-on-eagain', 'finish-stops-at-error',
                                    'early-return-skips-finish', 'overwrite-full'), []),
     'g17-kill-vacate-tests.py': [([], PASS)]
-        + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only'), []),
+        + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
