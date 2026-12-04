@@ -464,6 +464,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
                                    'ignore-replay-parked', 'drop-active-dec',
                                    'drop-count-on-park'), []),
+    'g17-publication-lazy-tests.py': [([], PASS)]
+        + mutations('--mutation', ('eager-activate', 'cycle-target-some',
+                                   'skip-error-phase', 'defer-error-revoke',
+                                   'skip-fast-check', 'retry-failed-pred',
+                                   'keep-attached-successors', 'no-subscribe',
+                                   'bounded-subscribe'), []),
     'g17-m5-multiqueue-contention-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-claim-outer', 'raw-compute-scope',
                                    'raw-render-scope', 'unlocked-scope-drop',
