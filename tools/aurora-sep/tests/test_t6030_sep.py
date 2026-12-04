@@ -22,9 +22,12 @@ SEP = "/soc/sep@29e400000"
 BUS = "/soc/spi@289108000"
 SENSOR = BUS + "/fingerprint@0"
 PINCTRL_NUB = "/soc/pinctrl@3641f0000"
+PINCTRL_AP = "/soc/pinctrl@347100000"
 MBOX = "/soc/mailbox@29e408000"
 # AIC_IRQ cells: <type irq flags>, IRQ_TYPE_LEVEL_HIGH = 4.
 LEVEL_HIGH = 4
+# GPIO interrupt cells: <pin flags>, IRQ_TYPE_EDGE_RISING = 1.
+EDGE_RISING = 1
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("cpp", DTC, "fdtget")),
@@ -89,7 +92,10 @@ class T6030SepTest(unittest.TestCase):
         properties = self.props(dtb, SENSOR)
         self.assertIn("spi-cpha", properties)
         self.assertNotIn("spi-cpol", properties)
-        self.assertNotIn("interrupts", properties)
+        # Data-ready on AP GPIO 200, rising edge, as on J613/J615/J713.
+        ap = int(self.prop(dtb, PINCTRL_AP, "phandle")[0], 16)
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupt-parent"), [ap])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupts"), [200, EDGE_RISING])
         self.assertNotIn("cs-gpios", self.props(dtb, BUS))
 
     def test_addresses_and_interrupts_match_the_adt(self):

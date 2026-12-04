@@ -419,7 +419,7 @@ static int mock_try_select_ret;
 static int mock_split_disconnect_ret;
 static int mock_clock_rate_ret;
 static unsigned int source_select_calls, source_reset_calls;
-static unsigned int split_source_select_calls, split_source_reset_calls;
+static unsigned int split_source_reset_calls;
 static unsigned int preselect_calls, preselect_undo_calls;
 static unsigned int split_preselect_calls, split_preselect_undo_calls;
 static int last_preselect_state;
@@ -441,6 +441,8 @@ static u32 dcp_fabric_connector_mask(bool d, bool b, bool r, unsigned int i, u32
 { (void)d; (void)b; (void)r; (void)i; return c; }
 static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
+static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }
+static void dcp_ext_idle_kick(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 g, bool b)
 { (void)dcp; (void)g; (void)b; }
 static int dcp_dptx_disconnect(struct apple_dcp *dcp, unsigned int p)
@@ -474,7 +476,12 @@ static void dcp_tb_binding_retire(struct apple_dcp *dcp,
 		dcp->tb_dpin_ctx = NULL;
 	}
 }
+static int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp)
+{ (void)dcp; return 0; }
+static void iomfb_m4_ext_idle_release(struct apple_dcp *dcp)
+{ (void)dcp; }
 static void dcp_peer_release_26_6(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
 static void dcp_modes_begin_attachment(struct apple_dcp *dcp)
 { (void)dcp; record(EV_COMMIT_MODES); }
 static void apple_connector_edid_set_live(struct apple_connector *c, bool live)
@@ -529,7 +536,6 @@ static int dcp_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 			split_source_reset_calls++;
 			return 0;
 		}
-		split_source_select_calls++;
 		return mock_split_source_select_ret;
 	}
 	assert(!active_dcp->tb_lock.held);
@@ -739,7 +745,7 @@ static void setup(struct fixture *f, unsigned int mux_index, bool fixed_selected
 	mock_split_disconnect_ret = 0;
 	mock_clock_rate_ret = 0;
 	source_select_calls = source_reset_calls = 0;
-	split_source_select_calls = split_source_reset_calls = 0;
+	split_source_reset_calls = 0;
 	preselect_calls = preselect_undo_calls = 0;
 	split_preselect_calls = split_preselect_undo_calls = 0;
 	last_preselect_state = -99;

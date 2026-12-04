@@ -700,9 +700,34 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The address filter the loader programs from the ADT's dart-isp
+		 * dapf-instance-0. It admits the ISP firmware's MMIO (ISP PMU,
+		 * PMGR, AMCCs, clock/bandwidth scratch) and VM aperture. A deep
+		 * sleep clears it, after which ISP firmware boot times out on
+		 * OPCODE 0x001c (-62) until replayed. Entry 8's control word is
+		 * 0x33.
+		 */
 		isp_dart0: iommu@2a64a8000 {
 			compatible = "apple,t8122-dart", "apple,t8110-dart";
-			reg = <0x2 0xa64a8000 0x0 0x4000>;
+			reg = <0x2 0xa64a8000 0x0 0x4000>,
+			      <0x2 0xa64ac000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
+			apple,dapf-ranges = /bits/ 64 <0x2d07001e8 0x2d07001eb
+						     0x2d0704000 0x2d070405b
+						     0x2d0730000 0x2d0733fff
+						     0x2e42c80d4 0x2e42c80d7
+						     0x2d0c3c000 0x2d0c3c003
+						     0x2f442c000 0x2f442c003
+						     0x2f4448000 0x2f4448003
+						     0x311460000 0x311460003
+						     0x000000000 0x0a0000000
+						     0x2201c4000 0x2201d62fc
+						     0x2221c4000 0x2221d62fc
+						     0x2d03d0000 0x2d03d1000>;
+			apple,dapf-ctrl = <0x31 0x31 0x31 0x31 0x31 0x31
+					   0x31 0x31 0x33 0x31 0x31 0x31>;
+			apple,restore-on-power-up;
 			#iommu-cells = <5>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 316 IRQ_TYPE_LEVEL_HIGH>;
@@ -1812,6 +1837,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -1992,6 +2018,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 

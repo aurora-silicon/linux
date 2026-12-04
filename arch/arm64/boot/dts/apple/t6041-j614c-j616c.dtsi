@@ -1858,7 +1858,6 @@
 &t6041_sleep {
 	apple,apcie = <&pcie0>;
 	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
-	status = "okay";
 };
 
 &dcp {
