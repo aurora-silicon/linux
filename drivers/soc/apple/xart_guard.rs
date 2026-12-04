@@ -55,6 +55,14 @@
 //!
 //! Creating Linux's identity keybag also rewrites one existing kind-4
 //! record, so the create runs in the same window ([`keybag_create_window`]).
+//!
+//! Root's boot-policy requests through `/dev/sep-pnon` (an owner proof, a
+//! nonce transaction, creating or re-signing a volume group's policy) make
+//! the enclave rewrite its existing kind-4 records too, once per request.
+//! Each runs in its own window ([`boot_policy_window`]): kind-4 rewrites
+//! only, never a delete, each after its previous value is saved, and only
+//! while that request is in flight. It does not use up the boot's one
+//! window above.
 //! An unfinished create is sent again only if Linux's list shows it left no
 //! record behind ([`may_retry_create`]).
 
@@ -82,6 +90,8 @@ pub(crate) enum Rewrite {
     PolicyChange = 1,
     /// The creation of Linux's identity keybag.
     KeybagCreate = 2,
+    /// A boot-policy request from root through `/dev/sep-pnon`.
+    BootPolicy = 3,
 }
 
 impl Rewrite {
@@ -89,6 +99,7 @@ impl Rewrite {
         match raw {
             1 => Some(Rewrite::PolicyChange),
             2 => Some(Rewrite::KeybagCreate),
+            3 => Some(Rewrite::BootPolicy),
             _ => None,
         }
     }
@@ -98,6 +109,7 @@ impl Rewrite {
         match self {
             Rewrite::PolicyChange => "for a boot policy change",
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
+            Rewrite::BootPolicy => "for a boot-policy request from root",
         }
     }
 }
@@ -134,6 +146,23 @@ pub(crate) fn policy_window<T>(unlock: impl FnOnce() -> T) -> T {
 /// window open: the enclave rewrites one existing kind-4 record to create it.
 pub(crate) fn keybag_create_window<T>(create: impl FnOnce() -> T) -> T {
     with_window(Rewrite::KeybagCreate, create)
+}
+
+/// Whether a boot-policy request is in flight (see [`boot_policy_window`]).
+static BOOT_POLICY_OPEN: Atomic<bool> = Atomic::new(false);
+
+fn boot_policy_open() -> bool {
+    BOOT_POLICY_OPEN.load(Relaxed)
+}
+
+/// Runs `request`, one boot-policy request from root, with its own window
+/// open: every kind-4 rewrite it makes is let through after its previous
+/// value is saved. The caller runs one request at a time.
+pub(crate) fn boot_policy_window<T>(request: impl FnOnce() -> T) -> T {
+    BOOT_POLICY_OPEN.store(true, Relaxed);
+    let result = request();
+    BOOT_POLICY_OPEN.store(false, Relaxed);
+    result
 }
 
 /// Linux's list as an unfinished create's intent recorded it.
@@ -457,6 +486,8 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     save_previous: Option<Rewrite>,
     /// The window open now; the tests set their own.
     window: fn() -> Option<Rewrite>,
+    /// Whether a boot-policy request's window is open now; likewise.
+    boot_policy: fn() -> bool,
 }
 
 impl Guard {
@@ -490,6 +521,7 @@ impl<F: ListFile> Guard<F> {
             window_used: false,
             save_previous: None,
             window: open_window,
+            boot_policy: boot_policy_open,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -654,7 +686,13 @@ impl<F: ListFile> Guard<F> {
             self.allowance = None;
             return Some(Rewrite::PolicyChange);
         }
-        if key.kind != POLICY_KIND || self.window_used {
+        if key.kind != POLICY_KIND {
+            return None;
+        }
+        if (self.boot_policy)() {
+            return Some(Rewrite::BootPolicy);
+        }
+        if self.window_used {
             return None;
         }
         let why = (self.window)()?;
@@ -1216,6 +1254,34 @@ mod tests {
         assert_eq!(guard.check(&other, true), Err(EPERM));
         // Only the new record is Linux's.
         assert_eq!(listed(&bytes).as_slice(), &[Some(new)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_boot_policy_request_rewrites_kind_4_records_only() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (a, b) = (session(1), session(2));
+        let kind3 = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(1, keys(&[a, b, kind3])?, Ok(mem(&bytes)));
+        // Closed: refused as before.
+        assert_eq!(guard.check(&a, true), Err(EPERM));
+        guard.boot_policy = || true;
+        // Open: every kind-4 rewrite, each saving its previous value first.
+        assert_eq!(guard.check(&a, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::BootPolicy));
+        assert_eq!(guard.check(&a, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::BootPolicy));
+        assert_eq!(guard.check(&b, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::BootPolicy));
+        // Never another kind, never a delete, nothing listed as Linux's.
+        assert_eq!(guard.check(&kind3, true), Err(EPERM));
+        assert_eq!(guard.check(&a, false), Err(EPERM));
+        assert!(listed(&bytes).is_empty());
+        // It does not use up the boot's one window.
+        guard.boot_policy = || false;
+        guard.window = || Some(Rewrite::KeybagCreate);
+        assert_eq!(guard.check(&b, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
         Ok(())
     }
 
