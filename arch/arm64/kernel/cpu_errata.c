@@ -296,6 +296,8 @@ static const struct midr_range apple_cpus[] = {
  * in apple_cpus, which also turns on the vGIC SEIS workaround.
  */
 static const struct midr_range apple_impdef_pmuv3_cpus[] = {
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T8122_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T8122_P),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6030_E),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6030_P),
 	{},
