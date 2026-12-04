@@ -242,6 +242,25 @@ fn dedup(fences: &mut KVVec<Fence>) {
     fences.truncate(kept);
 }
 
+/// What one command of a submission waits on for the submission's `inputs` (the fences as
+/// userspace passed them): the list the commands share, or, when its compute sources take some
+/// of them over in firmware (`covered`), a list of its own with the rest. `None`: nothing to wait
+/// for.
+pub(crate) fn command_inputs<'a>(
+    shared: Option<&kernel::sync::Arc<Inputs>>,
+    inputs: impl Iterator<Item = &'a Fence> + Clone,
+    covered: impl Fn(&Fence) -> bool,
+) -> Result<Option<CommandInputs>> {
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    if !inputs.clone().any(|fence| covered(fence)) {
+        return Ok(Some(shared.for_command()?));
+    }
+    // Rare: the sources take over some inputs. Wait on the others only, in a list of its own.
+    Inputs::new(inputs.filter(|fence| !covered(fence)))?.map(|own| own.for_command()).transpose()
+}
+
 /// One command's share of its submission's [`Inputs`].
 pub(crate) struct CommandInputs(kernel::sync::Arc<Inputs>);
 
@@ -391,14 +410,6 @@ impl Sources {
     }
     pub(super) fn contains_input(&self, input: &Fence) -> bool {
         self.inputs.iter().any(|fence| fence.raw() == input.raw())
-    }
-    /// Whether these sources take over all of a submission's `inputs` (as userspace passed them),
-    /// an input that has signalled since needing no wait either. A command they cover waits on
-    /// none of its inputs on the host.
-    pub(super) fn cover<'a>(&self, inputs: impl IntoIterator<Item = &'a Fence>) -> bool {
-        inputs
-            .into_iter()
-            .all(|fence| self.contains_input(fence) || super::job::fence_status(fence) > 0)
     }
     pub(super) fn publication_waits(&self) -> &[Fence] { &self.publication_waits }
     pub(super) fn check(&self) -> Result {
@@ -626,9 +637,17 @@ mod inputs_tests {
         let inputs = Inputs::new(core::iter::once(&container)).unwrap().unwrap();
         assert!(inputs.fences().iter().all(|fence| !sources.contains_input(fence)));
         // Coverage is decided on the inputs as passed, so the command still waits on none.
-        assert!(sources.cover(core::iter::once(&container)));
+        let covered = |fence: &Fence| sources.contains_input(fence);
+        assert!(command_inputs(Some(&inputs), core::iter::once(&container), covered).unwrap().is_none());
+        // With an input the sources leave, the command waits on that one only, in its own list.
         let other = Fence::from_fence(&independent(&contexts).unwrap());
-        assert!(!sources.cover([&container, &other]));
+        let both = Inputs::new([&container, &other]).unwrap().unwrap();
+        let own = command_inputs(Some(&both), [&container, &other].into_iter(), covered)
+            .unwrap()
+            .unwrap();
+        assert!(!own.shares_with(&both.for_command().unwrap()));
+        assert_eq!(own.fences().len(), 1);
+        assert_eq!(own.fences()[0].raw(), other.raw());
     }
 
     #[test]
