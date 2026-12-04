@@ -829,14 +829,17 @@ found:
 		return 0;
 
 	/*
-	 * With pci=noiovbars the VF BARs are never sized and never become
-	 * resources, so a device that exposes huge SR-IOV BARs does not ask
-	 * for prefetchable window space the platform cannot give. SR-IOV
-	 * stays off for the device: is_physfn is never set, so
-	 * pci_enable_sriov() returns -ENOSYS and pci_sriov_get_totalvfs()
-	 * returns 0.
+	 * With pci=noiovbars the VF BARs of devices behind Thunderbolt/USB4
+	 * (external) bridges are never sized and never become resources, so
+	 * a device whose huge SR-IOV BARs would blow the bounded prefetchable
+	 * window of an eGPU tunnel does not ask for space the platform cannot
+	 * give. The skip is scoped to the constrained tunnel: unrelated
+	 * internal devices keep their VF BARs sized and full SR-IOV
+	 * enablement. For a skipped device SR-IOV stays off: is_physfn is
+	 * never set, so pci_enable_sriov() returns -ENOSYS and
+	 * pci_sriov_get_totalvfs() returns 0.
 	 */
-	if (pci_noiovbars)
+	if (pci_noiovbars && pci_is_thunderbolt_attached(dev))
 		return 0;
 
 	pci_read_config_dword(dev, pos + PCI_SRIOV_SUP_PGSIZE, &pgsz);
