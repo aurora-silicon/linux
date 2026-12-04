@@ -380,6 +380,18 @@ patternProperties:
           the SoC's table applies. Without the property, or while the
           low-power platform profile is active, the SoC's table applies.
 
+      apple,cpg-keepalive-regs:
+        $ref: /schemas/types.yaml#/definitions/uint64-array
+        minItems: 2
+        maxItems: 16
+        description: |
+          Optional pairs of 64-bit physical address and size identifying each
+          CPU cluster's CPM CPG keep-alive control register. While the CLPC
+          holds a non-zero DCS floor, bit 0 of each listed register is asserted
+          (preserving bits [63:1]) to avoid cluster-to-memory CPG latency
+          penalties under active load, and cleared again when the DCS floor
+          returns to 0 or across suspend.
+
     dependentRequired:
       apple,gpu-busy-memory-states:
         - apple,gpu-busy-permille
