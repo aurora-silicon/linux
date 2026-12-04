@@ -36,6 +36,7 @@
 #include <linux/of_platform.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
@@ -10583,6 +10584,60 @@ static void dcp_s2r_find_darts(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * A device in the external display island that may still touch its registers
+ * on its own: not bound yet (its probe and IOMMU link resume it), or not
+ * runtime-suspended (the DART saves its registers when it suspends).
+ */
+static bool dcp_island_dev_busy(struct device *dev)
+{
+	return !device_is_bound(dev) || !pm_runtime_status_suspended(dev);
+}
+
+/*
+ * The DP audio ADMAC and its DART sit in the external display island that the
+ * idle power-off below cuts with direct PMGR writes, in their own genpd
+ * domain. Cutting the island while either may still access its registers
+ * makes that access an SError. Find them through the DCP's graph link to its
+ * dpaudio node (dmas, iommus); a disabled node has no device and is skipped.
+ */
+static bool dcp_audio_dma_busy(struct apple_dcp *dcp)
+{
+	struct device_node *ep, *audio, *dma;
+	struct platform_device *pdev;
+	struct device *dart;
+	bool busy = false;
+
+	for_each_endpoint_of_node(dcp->dev->of_node, ep) {
+		audio = of_graph_get_remote_port_parent(ep);
+		if (!audio)
+			continue;
+		dma = of_device_is_compatible(audio, "apple,dpaudio") ?
+		      of_parse_phandle(audio, "dmas", 0) : NULL;
+		of_node_put(audio);
+		if (!dma)
+			continue;
+
+		pdev = of_find_device_by_node(dma);
+		if (pdev) {
+			busy |= dcp_island_dev_busy(&pdev->dev);
+			put_device(&pdev->dev);
+		}
+		dart = dcp_s2r_find_dart(dma);
+		of_node_put(dma);
+		if (dart) {
+			busy |= dcp_island_dev_busy(dart);
+			put_device(dart);
+		}
+		if (busy) {
+			of_node_put(ep);
+			break;
+		}
+	}
+
+	return busy;
+}
+
 static void dcp_s2r_dart_end(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp->s2r_dart_lock);
@@ -12575,6 +12630,18 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	    !dcp->ext_idle_armed ||
 	    !dcp_ext_idle_eligible(dcp))
 		return;
+
+	/*
+	 * Once bound and suspended, the audio DMA only starts again through
+	 * dcp_audio_dma_get(), which waits for this lock and wakes the DCP, or
+	 * on a connected link, which the checks below exclude.
+	 */
+	if (dcp_audio_dma_busy(dcp)) {
+		mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
+				 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
+		dev_dbg(dcp->dev, "dcpext idle: audio DMA not suspended yet, deferring\n");
+		return;
+	}
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (!dcp->typec_work_enabled ||

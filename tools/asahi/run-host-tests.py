@@ -324,6 +324,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
                                      'early-pm-register'), []),
+    # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
+    'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
