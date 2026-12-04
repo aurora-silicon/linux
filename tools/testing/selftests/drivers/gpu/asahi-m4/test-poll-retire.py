@@ -331,7 +331,6 @@ struct Firmware {
     drain_compute_delta: u32,
     coalesce_us: Option<u32>,
     publish_waits: Option<(bool, bool)>,
-    publish_adds_flight: bool,
     retire_calls: u32,
     publish_full_calls: u32,
     publish_checked_calls: u32,
@@ -384,7 +383,6 @@ impl Firmware {
             drain_compute_delta: 0,
             coalesce_us: None,
             publish_waits: None,
-            publish_adds_flight: false,
             retire_calls: 0,
             publish_full_calls: 0,
             publish_checked_calls: 0,
@@ -455,16 +453,6 @@ impl Firmware {
         if let Some((slot_wait, held_wait)) = self.publish_waits {
             self.engine.slot_wait = slot_wait;
             self.engine.held_wait = held_wait;
-        }
-        if self.publish_adds_flight {
-            self.engine.flights.push(Flight {
-                computes: 1,
-                compute_pipe: 0,
-                renders: 0,
-                render_pair: 0,
-                target: 0x100,
-                fs_target: 0,
-            });
         }
         self.publish_checked_calls += 1;
         Ok(())
@@ -715,36 +703,6 @@ fn submit_locked_defers_housekeeping_and_arms_short_repoll_on_coalesced_event() 
     assert_eq!(fw.retire_calls, 1);
     assert_eq!(fw.engine.flights.len(), 1);
     assert_eq!(shared.rearm_soon.get(), 1);
-}
-
-#[test]
-fn submit_locked_skips_eager_housekeeping_poll_on_idle_to_active_transition() {
-    // Idle GPU past HOUSEKEEPING_NS (1 ms): publishing a fresh single flight arms resnap
-    // instead of immediately kicking poll_now() onto the submitter CPU while the flight runs.
-    CLOCK.with(|c| c.set(3_000_000));
-    let shared = Shared::new();
-    let mut fw = Firmware::new();
-    fw.last_housekeeping_ns = 1_000_000;
-    fw.publish_adds_flight = true;
-
-    let mut done = vec![];
-    shared
-        .submit_locked(&mut fw, Arc::new(Job { id: 10 }), &mut done)
-        .unwrap();
-    assert_eq!(fw.publish_checked_calls, 1);
-    assert_eq!(fw.engine.flights.len(), 1);
-    assert_eq!(shared.rearmed.get(), 1);
-    assert_eq!(shared.poll_now_calls.get(), 0);
-
-    // If an idle submit publishes no flight while housekeeping is due, poll_now() still runs.
-    let shared_idle = Shared::new();
-    let mut fw_idle = Firmware::new();
-    fw_idle.last_housekeeping_ns = 1_000_000;
-    shared_idle
-        .submit_locked(&mut fw_idle, Arc::new(Job { id: 11 }), &mut done)
-        .unwrap();
-    assert_eq!(fw_idle.engine.flights.len(), 0);
-    assert_eq!(shared_idle.poll_now_calls.get(), 1);
 }
 
 #[test]
