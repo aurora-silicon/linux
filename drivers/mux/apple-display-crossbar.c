@@ -407,6 +407,56 @@ static int apple_dpxbar_rpm_set(struct mux_control *mux, int state)
 	return ret;
 }
 
+static void apple_dpxbar_t602x_disconnect_locked(struct apple_dpxbar *dpxbar,
+						 unsigned int index)
+{
+	u32 atc_bit = t602x_atc_bit(index);
+	u32 mux_mask = t602x_mux_mask(index);
+	/* J700 physical DP retains the original T602x clock-gate sequence. */
+	bool j700_physical = index == MUX_DPPHY && of_machine_is_compatible("apple,j700");
+	u32 prev_dispext_bit, prev_dispext_bit_en;
+
+	if (dpxbar->selected_dispext[index] < 0)
+		return;
+
+	prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
+	prev_dispext_bit_en = 1 << (2 * dpxbar->selected_dispext[index]);
+
+	dpxbar_clear32(dpxbar, T602X_FIFO_RD_UNK_EN, prev_dispext_bit);
+	dpxbar_clear32(dpxbar, T602X_FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
+	dpxbar_clear32(dpxbar,
+		      index == MUX_DPIN1 ? T602X_REG_010 : T602X_REG_00C,
+		      prev_dispext_bit);
+
+	dpxbar_clear32(dpxbar,
+		      index == MUX_DPIN1 ? FIFO_RD_PCLK1_EN : T602X_REG_01C,
+		      atc_bit);
+
+	dpxbar_clear32(dpxbar, T602X_FIFO_WR_UNK_EN, prev_dispext_bit);
+	dpxbar_clear32(dpxbar, T602X_REG_018,
+		      prev_dispext_bit_en *
+		      (index == MUX_DPIN1 ? 3 : 1));
+
+	dpxbar_clear32(dpxbar, T602X_FIFO_RD_N_CLK_EN,
+		      atc_bit * (index == MUX_DPIN1 ? 3 : 1));
+
+	dpxbar_set32(dpxbar, T602X_FIFO_WR_N_CLK_EN, prev_dispext_bit);
+	dpxbar_set32(dpxbar, T602X_REG_014, 0x4);
+
+	/* Native T602x DPIN0 teardown restores the read reset at +0x24. */
+	dpxbar_set32(dpxbar, j700_physical ? FIFO_RD_PCLK1_EN :
+		     T602X_FIFO_RD_PCLK2_EN, atc_bit);
+
+	dpxbar_clear32(dpxbar, T602X_REG_034, atc_bit);
+	if (!j700_physical) {
+		dpxbar_clear32(dpxbar, CROSSBAR_ATC_EN, atc_bit);
+		dpxbar_clear32(dpxbar, CROSSBAR_DISPEXT_EN, prev_dispext_bit);
+	}
+	dpxbar_mask32(dpxbar, T602X_REG_030, mux_mask, 0);
+
+	dpxbar->selected_dispext[index] = -1;
+}
+
 static int apple_dpxbar_t602x_select(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
@@ -451,44 +501,7 @@ static int apple_dpxbar_t602x_select(struct mux_control *mux, int state)
 		}
 	}
 
-	if (dpxbar->selected_dispext[index] >= 0) {
-		u32 prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
-		u32 prev_dispext_bit_en = 1 << (2 * dpxbar->selected_dispext[index]);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_RD_UNK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar,
-			      index == MUX_DPIN1 ? T602X_REG_010 : T602X_REG_00C,
-			      prev_dispext_bit);
-
-		dpxbar_clear32(dpxbar,
-			      index == MUX_DPIN1 ? FIFO_RD_PCLK1_EN : T602X_REG_01C,
-			      atc_bit);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_WR_UNK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_REG_018,
-			      prev_dispext_bit_en *
-			      (index == MUX_DPIN1 ? 3 : 1));
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_RD_N_CLK_EN,
-			      atc_bit * (index == MUX_DPIN1 ? 3 : 1));
-
-		dpxbar_set32(dpxbar, T602X_FIFO_WR_N_CLK_EN, prev_dispext_bit);
-		dpxbar_set32(dpxbar, T602X_REG_014, 0x4);
-
-		/* Native T602x DPIN0 teardown restores the read reset at +0x24. */
-		dpxbar_set32(dpxbar, j700_physical ? FIFO_RD_PCLK1_EN :
-			     T602X_FIFO_RD_PCLK2_EN, atc_bit);
-
-		dpxbar_clear32(dpxbar, T602X_REG_034, atc_bit);
-		if (!j700_physical) {
-			dpxbar_clear32(dpxbar, CROSSBAR_ATC_EN, atc_bit);
-			dpxbar_clear32(dpxbar, CROSSBAR_DISPEXT_EN, prev_dispext_bit);
-		}
-		dpxbar_mask32(dpxbar, T602X_REG_030, mux_mask, 0);
-
-		dpxbar->selected_dispext[index] = -1;
-	}
+	apple_dpxbar_t602x_disconnect_locked(dpxbar, index);
 
 	if (enable) {
 		dpxbar_mask32(dpxbar, T602X_REG_030, mux_mask, mux_val);
@@ -596,6 +609,54 @@ static bool apple_dpxbar_cycle_slip(struct apple_dpxbar *dpxbar, unsigned int in
 	return index == MUX_DPPHY || !dpxbar->hw->dpin_no_cycle_slip;
 }
 
+static void apple_dpxbar_t8103_disconnect_locked(struct apple_dpxbar *dpxbar,
+						 unsigned int index, u32 mux_set)
+{
+	u32 atc_bit, mux_mask;
+
+	switch (index) {
+	case MUX_DPPHY:
+		mux_mask = CROSSBAR_MUX_CTRL_DPPHY_SELECT0 |
+			   CROSSBAR_MUX_CTRL_DPPHY_SELECT1;
+		atc_bit = ATC_DPPHY;
+		break;
+	case MUX_DPIN0:
+		mux_mask = CROSSBAR_MUX_CTRL_DPIN0_SELECT0 |
+			   CROSSBAR_MUX_CTRL_DPIN0_SELECT1;
+		atc_bit = ATC_DPIN0;
+		break;
+	case MUX_DPIN1:
+		mux_mask = CROSSBAR_MUX_CTRL_DPIN1_SELECT0 |
+			   CROSSBAR_MUX_CTRL_DPIN1_SELECT1;
+		atc_bit = ATC_DPIN1;
+		break;
+	default:
+		return;
+	}
+
+	dpxbar_set32(dpxbar, OUT_N_CLK_EN, atc_bit);
+	dpxbar_clear32(dpxbar, OUT_UNK_EN, atc_bit);
+	dpxbar_clear32(dpxbar, OUT_PCLK1_EN, atc_bit);
+	dpxbar_clear32(dpxbar, CROSSBAR_ATC_EN, atc_bit);
+
+	if (dpxbar->selected_dispext[index] >= 0) {
+		u32 prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
+		u32 prev_dispext_bit_en = 1 << (2 * dpxbar->selected_dispext[index]);
+
+		dpxbar_set32(dpxbar, FIFO_WR_N_CLK_EN, prev_dispext_bit);
+		dpxbar_set32(dpxbar, FIFO_RD_N_CLK_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, FIFO_WR_UNK_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, FIFO_RD_UNK_EN, prev_dispext_bit_en);
+		dpxbar_clear32(dpxbar, FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, FIFO_RD_PCLK1_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, CROSSBAR_DISPEXT_EN, prev_dispext_bit);
+
+		dpxbar->selected_dispext[index] = -1;
+	}
+
+	dpxbar_mask32(dpxbar, CROSSBAR_MUX_CTRL, mux_mask, mux_set);
+}
+
 static int apple_dpxbar_set(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
@@ -607,7 +668,7 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 	unsigned int atc_bit;
 	bool enable;
 	int ret = 0;
-	u32 mux_mask, mux_set;
+	u32 mux_set;
 
 	if (state == MUX_IDLE_DISCONNECT) {
 		/*
@@ -628,24 +689,18 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 
 	switch (index) {
 	case MUX_DPPHY:
-		mux_mask = CROSSBAR_MUX_CTRL_DPPHY_SELECT0 |
-			   CROSSBAR_MUX_CTRL_DPPHY_SELECT1;
 		mux_set =
 			FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT0, mux_state) |
 			FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT1, mux_state);
 		atc_bit = ATC_DPPHY;
 		break;
 	case MUX_DPIN0:
-		mux_mask = CROSSBAR_MUX_CTRL_DPIN0_SELECT0 |
-			   CROSSBAR_MUX_CTRL_DPIN0_SELECT1;
 		mux_set =
 			FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN0_SELECT0, mux_state) |
 			FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN0_SELECT1, mux_state);
 		atc_bit = ATC_DPIN0;
 		break;
 	case MUX_DPIN1:
-		mux_mask = CROSSBAR_MUX_CTRL_DPIN1_SELECT0 |
-			   CROSSBAR_MUX_CTRL_DPIN1_SELECT1;
 		mux_set =
 			FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN1_SELECT0, mux_state) |
 			FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN1_SELECT1, mux_state);
@@ -698,27 +753,7 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 		}
 	}
 
-	dpxbar_set32(dpxbar, OUT_N_CLK_EN, atc_bit);
-	dpxbar_clear32(dpxbar, OUT_UNK_EN, atc_bit);
-	dpxbar_clear32(dpxbar, OUT_PCLK1_EN, atc_bit);
-	dpxbar_clear32(dpxbar, CROSSBAR_ATC_EN, atc_bit);
-
-	if (dpxbar->selected_dispext[index] >= 0) {
-		u32 prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
-		u32 prev_dispext_bit_en = 1 << (2 * dpxbar->selected_dispext[index]);
-
-		dpxbar_set32(dpxbar, FIFO_WR_N_CLK_EN, prev_dispext_bit);
-		dpxbar_set32(dpxbar, FIFO_RD_N_CLK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, FIFO_WR_UNK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, FIFO_RD_UNK_EN, prev_dispext_bit_en);
-		dpxbar_clear32(dpxbar, FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, FIFO_RD_PCLK1_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, CROSSBAR_DISPEXT_EN, prev_dispext_bit);
-
-		dpxbar->selected_dispext[index] = -1;
-	}
-
-	dpxbar_mask32(dpxbar, CROSSBAR_MUX_CTRL, mux_mask, mux_set);
+	apple_dpxbar_t8103_disconnect_locked(dpxbar, index, mux_set);
 
 	if (enable) {
 		dpxbar_clear32(dpxbar, FIFO_WR_N_CLK_EN, dispext_bit);
@@ -1448,12 +1483,22 @@ static void apple_dpxbar_rpm_release(void *data)
 	spin_lock_irqsave(&xbar->lock, flags);
 	xbar->removed = true;
 	for (i = 0; i < xbar->hw->n_mux; i++) {
-		if (test_and_clear_bit(i, &xbar->rpm_held)) {
-			if (xbar->t6030_dpin && xbar->selected_dispext[i] >= 0)
-				apple_dpxbar_t6030_link(xbar, i, false);
-			rpm_puts++;
+		bool held = test_and_clear_bit(i, &xbar->rpm_held);
+		bool preselected = test_and_clear_bit(i, &xbar->rpm_preselect);
+
+		if (held || preselected) {
+			if (xbar->t6030_dpin) {
+				if (held && xbar->selected_dispext[i] >= 0)
+					apple_dpxbar_t6030_link(xbar, i, false);
+			} else if (xbar->hw->ops->set == apple_dpxbar_set) {
+				apple_dpxbar_t8103_disconnect_locked(xbar, i, 0);
+			} else if (held && xbar->selected_dispext[i] >= 0) {
+				apple_dpxbar_t602x_disconnect_locked(xbar, i);
+			}
 		}
-		if (test_and_clear_bit(i, &xbar->rpm_preselect))
+		if (held)
+			rpm_puts++;
+		if (preselected)
 			rpm_puts++;
 		xbar->selected_dispext[i] = MUX_IDLE_DISCONNECT;
 	}

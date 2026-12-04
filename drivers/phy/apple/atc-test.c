@@ -1548,6 +1548,7 @@ static void atcphy_test_t6030_restore_dp_mode_fail(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, config.calls, 1U);
 	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
 	KUNIT_EXPECT_TRUE(test, atcphy->pd_was_off);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_state_forgotten);
 
 	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
 	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
@@ -1555,6 +1556,7 @@ static void atcphy_test_t6030_restore_dp_mode_fail(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, config.lane_requests, 1U);
 	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
 	KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_state_forgotten);
 }
 
 static void atcphy_test_t8103_usb3_machine_scope(struct kunit *test)

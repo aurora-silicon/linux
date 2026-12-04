@@ -943,6 +943,7 @@ struct atcphy_cio_sleep {
  * @pd_nb: Power domain notifier, registered with restore_after_pd_off
  * @pd_was_off: The power domain was switched off since the state was last
  *              brought back; set from the notifier, cleared under @lock
+ * @pd_state_forgotten: Cached state lost on @pd_was_off was already forgotten
  * @idle_rpm: An idle PHY runtime-suspends, see atcphy_rpm_get()
  * @rpm_held: A runtime PM reference is held while busy, see atcphy_rpm_busy();
  *            under @lock
@@ -1091,6 +1092,7 @@ struct apple_atcphy {
 
 	struct notifier_block pd_nb;
 	bool pd_was_off;
+	bool pd_state_forgotten;
 	bool idle_rpm;
 	bool rpm_held;
 	struct device *pd_hold;
@@ -3018,9 +3020,15 @@ static int atcphy_dp_stop(struct apple_atcphy *atcphy)
 	u32 reg;
 
 	guard(mutex)(&atcphy->lock);
-	if (atcphy->mode_dirty || atcphy->pipe_pending)
-		return -EBUSY;
 	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
+		return -EBUSY;
+	if (atcphy->mode == APPLE_ATCPHY_MODE_DP ||
+	    atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP) {
+		ret = atcphy_restore_after_pd_off(atcphy);
+		if (ret)
+			return ret;
+	}
+	if (atcphy->mode_dirty || atcphy->pipe_pending)
 		return -EBUSY;
 	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
 	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP) {
@@ -3029,10 +3037,6 @@ static int atcphy_dp_stop(struct apple_atcphy *atcphy)
 	}
 	if (atcphy->dp_link_rate < 0)
 		return 0;
-
-	ret = atcphy_restore_after_pd_off(atcphy);
-	if (ret)
-		return ret;
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
@@ -3065,15 +3069,15 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	u32 reg;
 
 	guard(mutex)(&atcphy->lock);
-	/* A failed transition may have asserted the PHY resets already. */
-	if (atcphy->mode_dirty || atcphy->pipe_pending)
-		return -EBUSY;
 	/* the AUSPLL is in use as the Thunderbolt DP tunnel pixel clock */
 	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
 		return -EBUSY;
 	ret = atcphy_restore_after_pd_off(atcphy);
 	if (ret)
 		return ret;
+	/* A failed transition may have asserted the PHY resets already. */
+	if (atcphy->mode_dirty || atcphy->pipe_pending)
+		return -EBUSY;
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	cfg = &dp_lr_config[lr];
 
@@ -5006,7 +5010,15 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 	if (!atcphy->hw->restore_after_pd_off || !READ_ONCE(atcphy->pd_was_off))
 		return 0;
 
-	atcphy_forget_common_state(atcphy);
+	/*
+	 * Forget cached register ownership once per actual domain loss; a retry
+	 * after an incomplete replay must keep state acquired during that replay
+	 * so atcphy_power_off() can unwind it before clamping the core.
+	 */
+	if (!READ_ONCE(atcphy->pd_state_forgotten)) {
+		atcphy_forget_common_state(atcphy);
+		WRITE_ONCE(atcphy->pd_state_forgotten, true);
+	}
 
 	if (!atcphy->dp_only) {
 		_atcphy_dwc3_reset_assert(atcphy);
@@ -5087,6 +5099,7 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 	}
 
 	WRITE_ONCE(atcphy->pd_was_off, false);
+	WRITE_ONCE(atcphy->pd_state_forgotten, false);
 	return 0;
 }
 
@@ -8524,8 +8537,10 @@ static int atcphy_pd_notify(struct notifier_block *nb, unsigned long action, voi
 {
 	struct apple_atcphy *atcphy = container_of(nb, struct apple_atcphy, pd_nb);
 
-	if (action == GENPD_NOTIFY_OFF)
+	if (action == GENPD_NOTIFY_OFF) {
+		WRITE_ONCE(atcphy->pd_state_forgotten, false);
 		WRITE_ONCE(atcphy->pd_was_off, true);
+	}
 	return NOTIFY_OK;
 }
 
@@ -9216,6 +9231,7 @@ static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy)
 	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
 	    !atcphy->hw->restore_after_pd_off || !pm_resume_via_firmware())
 		return;
+	WRITE_ONCE(atcphy->pd_state_forgotten, false);
 	WRITE_ONCE(atcphy->pd_was_off, true);
 	dev_dbg(atcphy->dev, "mode %d lost in the sleep: setting it up again\n", atcphy->mode);
 }
@@ -9229,8 +9245,10 @@ static int atcphy_resume_noirq(struct device *dev)
 	if (atcphy->cio_sleep.prepared)
 		return 0;
 	/* A real sleep took T8132's PHY state behind its power domain's back. */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && pm_resume_via_firmware())
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && pm_resume_via_firmware()) {
+		WRITE_ONCE(atcphy->pd_state_forgotten, false);
 		WRITE_ONCE(atcphy->pd_was_off, true);
+	}
 	if (!atcphy->hibernated) {
 		atcphy_sleep_lost_common(atcphy);
 		return 0;
@@ -9625,6 +9643,7 @@ int apple_atcphy_cio_on(struct phy *phy)
 	}
 	s->restored = true;
 	WRITE_ONCE(atcphy->pd_was_off, false);
+	WRITE_ONCE(atcphy->pd_state_forgotten, false);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_atcphy_cio_on);

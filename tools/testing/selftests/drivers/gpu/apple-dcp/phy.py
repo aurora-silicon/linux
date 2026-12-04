@@ -60,7 +60,7 @@ struct apple_atcphy {
     bool pipe_pending, usb_off_pending, usb_off_drained;
     bool usb3_port_off, park_owed;
     bool t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround;
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on;
     /* T8132 idle runtime PM; these PHYs never power down while idle. */
     bool idle_rpm, rpm_held;
     unsigned int tunnel_rate, tunnel_users;
@@ -1966,7 +1966,7 @@ struct apple_atcphy {
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on;
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
     const struct atcphy_hw *hw;
@@ -2377,7 +2377,7 @@ struct apple_atcphy {
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on;
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
     const struct atcphy_hw *hw;
@@ -2712,7 +2712,7 @@ struct apple_atcphy {
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on;
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122; struct { unsigned char *core; } regs; bool aux_power_requested; };
 struct event { u32 offset, mask, value; } events[32];
