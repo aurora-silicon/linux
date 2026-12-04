@@ -256,6 +256,10 @@ pub(crate) struct Config {
     /// The firmware's warm restart across a system sleep is known for this SoC. Otherwise the
     /// driver refuses a sleep that powers the SoC down.
     pub(crate) sleep_restart: bool,
+    /// A cold firmware boot on a restored hibernation image keeps the clients: their VMs carry
+    /// over, and each queue is built again on its VM before its next submission. Otherwise
+    /// every pre-image client sees a lost device.
+    pub(crate) hib_keep_clients: bool,
     /// The SoC's values of region C; `None` where the firmware graph has its own (M5).
     pub(crate) region_c: Option<&'static fw::initdata::RegionCConfig>,
     pub(crate) chip: Option<&'static fw::initdata::v25g83::Chip>,

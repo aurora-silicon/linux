@@ -747,8 +747,9 @@ impl Firmware {
     /// Boots the firmware cold on this session's objects, on a restored image. The boot that
     /// restored it handed the firmware's memory over afresh, so it gets everything a probe gives
     /// it: the host's translation memory as the image left it, new initialization data and a new
-    /// port. Pre-image queues and client VMs are not carried over; post-restore clients allocate
-    /// them fresh.
+    /// port. Pre-image queues are not carried over. Where the SoC keeps the clients
+    /// (`hib_keep_clients`), their VMs are, and each queue is built again on its VM before its
+    /// next submission; elsewhere post-restore clients allocate both fresh.
     fn hib_cold_boot(&mut self, cfg: &'static super::Config, tables: &mmu::ReservedCopy) -> Result {
         let shared = self.primary.state.shared.clone();
         let dev = shared.dev.clone();
@@ -793,9 +794,16 @@ impl Firmware {
         self.render_rings.release_for_cold_boot();
         let retire_ns = super::now_ns().saturating_sub(t0);
 
-        // As a firmware restart does, pre-image clients are not carried over:
-        // each sees a lost device and starts again, on new VMs.
-        self.uat.outlive_client_vms();
+        if cfg.hib_keep_clients {
+            // The clients' VMs are host memory the image held: they carry over. Their
+            // contexts and queues do not; each queue is built again on its VM before
+            // its next submission.
+            self.uat.outlive_client_contexts();
+        } else {
+            // As a firmware restart does, pre-image clients are not carried over:
+            // each sees a lost device and starts again, on new VMs.
+            self.uat.outlive_client_vms();
+        }
         // Physical render-ID claims from the pre-image session are not a
         // firmware release the new boot can honour. Wipe the namespace so a
         // new client can pin.

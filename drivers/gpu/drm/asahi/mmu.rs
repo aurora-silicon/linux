@@ -1396,7 +1396,7 @@ pub(crate) struct Vm {
     /// The UAT this VM was created on, the same one [`VmInner`] holds. Kept here so that
     /// [`Vm::mark_binding_published`] reaches it without the VM reservation.
     uat_inner: Arc<UatInner>,
-    /// [`UatInner::firmware_epoch`] when this VM was created.
+    /// [`UatInner::client_epoch`] when this VM was created.
     firmware_epoch: u32,
 }
 no_debug!(Vm);
@@ -1432,6 +1432,11 @@ struct ExecutionRoot {
 }
 
 impl ExecutionContext {
+    /// The firmware was booted afresh after this context was published: its slot was cleared
+    /// before that boot and may have a new owner.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        self.root.inner.firmware_epoch.load(Ordering::Acquire) != self.root.epoch
+    }
     pub(crate) fn id(&self) -> u32 {
         self.root.id.into()
     }
@@ -2337,6 +2342,10 @@ struct UatInner {
     /// Moves on when the firmware boots afresh knowing none of the clients' address spaces:
     /// the VMs created before then run nothing any more ([`Vm::outlived_firmware`]).
     firmware_epoch: AtomicU32,
+    /// Moves on when the clients' address spaces are lost to a firmware boot. A boot that keeps
+    /// them moves only [`Self::firmware_epoch`]: their VMs stay, their contexts are published
+    /// again ([`ExecutionContext::outlived_firmware`]).
+    client_epoch: AtomicU32,
     /// Clean page tables to the point of coherency for a walker that does not snoop the CPU
     /// caches: [`Uat::new_adopted`], and [`UatQuirks::clean_tables`] otherwise.
     clean_poc: bool,
@@ -2661,7 +2670,7 @@ impl Vm {
         let dummy_obj = gem::new_kernel_object(&dev, UAT_PGSZ)?;
         let is_kernel = ttb.is_some();
         let narrow_pool_window = uat_inner.quirks.narrow_pool_window;
-        let firmware_epoch = uat_inner.firmware_epoch.load(Ordering::Acquire);
+        let firmware_epoch = uat_inner.client_epoch.load(Ordering::Acquire);
 
         let page_table = if let Some(ttb) = ttb {
             UatPageTable::new_with_ttb(
@@ -3869,6 +3878,7 @@ impl Uat {
                 m4_adopted: !map_kernel_to_user,
                 failed: AtomicBool::new(false),
                 firmware_epoch: AtomicU32::new(0),
+                client_epoch: AtomicU32::new(0),
                 // The G15 UAT walker does not snoop the CPU caches.
                 clean_poc: true,
                 reserved: None,
@@ -4522,6 +4532,14 @@ impl Uat {
     /// The firmware boots afresh and keeps none of the clients' address spaces: every VM
     /// created until now is lost to its client ([`Vm::outlived_firmware`]).
     pub(crate) fn outlive_client_vms(&self) {
+        self.inner.client_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner.firmware_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The firmware boots afresh and keeps the clients' address spaces: their VMs stay, but
+    /// every context published until now names a slot the new boot does not know, and is
+    /// published again through a new queue ([`ExecutionContext::outlived_firmware`]).
+    pub(crate) fn outlive_client_contexts(&self) {
         self.inner.firmware_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -4726,6 +4744,7 @@ impl Uat {
                 m4_adopted: false,
                 failed: AtomicBool::new(false),
                 firmware_epoch: AtomicU32::new(0),
+                client_epoch: AtomicU32::new(0),
                 clean_poc: quirks.clean_tables,
                 quirks,
                 reserved,
@@ -4923,7 +4942,7 @@ impl Vm {
     /// The firmware this VM was created for is gone: firmware booted afresh knows none of the
     /// address spaces from before it, so nothing of this VM runs any more.
     pub(crate) fn outlived_firmware(&self) -> bool {
-        self.uat_inner.firmware_epoch.load(Ordering::Acquire) != self.firmware_epoch
+        self.uat_inner.client_epoch.load(Ordering::Acquire) != self.firmware_epoch
     }
 
     /// Diagnostic reservation occupancy (including guards), not a placement promise.
