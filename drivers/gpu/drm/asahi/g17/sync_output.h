@@ -21,4 +21,8 @@ int asahi_g17_signals_prepare(struct asahi_g17_signal_bundle *bundle,
 void asahi_g17_signals_commit(struct asahi_g17_signal_bundle *bundle);
 void asahi_g17_signals_fail(struct asahi_g17_signal_bundle *bundle,
 			    struct dma_fence *failure);
+#ifdef CONFIG_KUNIT
+void asahi_g17_kunit_raise_sigterm(void);
+void asahi_g17_kunit_clear_sigterm(void);
+#endif
 #endif

@@ -27,7 +27,12 @@ def main():
     p.add_argument('--mutations', action='store_true')
     p.add_argument('--output', required=True, type=Path)
     args = p.parse_args(); args.output.mkdir(parents=True, exist_ok=False)
-    source = subprocess.check_output(['git', '-C', str(ROOT), 'show', args.ref + ':' + extract.REPORT], text=True) if args.ref else (ROOT / extract.REPORT).read_text()
+    def read_source(path):
+        if args.ref:
+            return subprocess.check_output(['git', '-C', str(ROOT), 'show', args.ref + ':' + path], text=True)
+        return (ROOT / path).read_text()
+
+    source = read_source(extract.REPORT)
     overlay = (ROOT / 'drivers/soc/apple/t6030-pmp.dtso').read_text()
     entries = []
     for node in re.findall(r'report@[0-9a-f]+\s*\{(.*?)\n\s*\};', overlay, re.S):
@@ -49,6 +54,9 @@ def main():
              'static int apple_pmp_report_wait_t6030_14(', 'int apple_pmp_report_wait_supplier_ready(']
     if 'static bool apple_pmp_report_running(' in source:
         names.insert(0, 'static bool apple_pmp_report_running(')
+    # Deferred-request acknowledgement (T8112), where the source has it.
+    if 'static int apple_pmp_report_defer_ready(' in source:
+        names.insert(names.index('int apple_pmp_report_wait_ready('), 'static int apple_pmp_report_defer_ready(')
     if 'static int apple_pmp_report_wait_t6030_bound(' in source:
         names.insert(names.index('static struct device_node *apple_pmp_report_t6030_entry('), 'static int apple_pmp_report_wait_t6030_bound(')
     # System sleep (apple,release-for-sleep), where the source has it.
@@ -59,7 +67,14 @@ def main():
                         'static int apple_pmp_report_entry_suspend_noirq(',
                         'static int apple_pmp_report_entry_resume_noirq(']
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', source, re.S)[0]
-    functions = '\n'.join(extract.function(source, n) for n in names)
+    handoff = ''
+    handoff_fn = 'static bool apple_pmp_report_pmp_handed_over('
+    if handoff_fn in source:
+        names.insert(names.index('static int apple_pmp_report_probe('), handoff_fn)
+        header = read_source('drivers/pmdomain/apple/pmp-handoff.h')
+        handoff = ('#define HOST_HAS_PMP_HANDOFF 1\n' +
+                   extract.function(header, 'static inline bool apple_pmp_has_board_values('))
+    functions = handoff + '\n'.join(extract.function(source, n) for n in names)
     # The T8122 14.x wait (CONFIG_APPLE_T8122_GPU_PMP_LINK=0 here) precedes the dispatch; it is
     # added after the mutations are placed, so they target the T6030 path only.
     t8122 = extract.function(source, 'static int apple_pmp_report_wait_t8122_14(') + '\n'

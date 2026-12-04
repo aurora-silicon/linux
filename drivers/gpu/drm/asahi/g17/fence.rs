@@ -5,7 +5,7 @@
 //! These fences can complete out of order, so each has an independent timeline.
 //! Signalling belongs outside the device lock, after timestamp and VM-status writes.
 
-use super::context::{Context, WorkStateLease};
+use super::context::WorkStateLease;
 use crate::file::SyncItem;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel::{
@@ -233,6 +233,8 @@ pub(crate) struct PublishedSource {
     pub(crate) epoch: u64,
     pub(crate) published: u64,
     pub(crate) dependency: super::fw::kick::KickDependency,
+    pub(crate) stamp_va: u64,
+    pub(crate) execution_share: u64,
     pub(crate) readers: Arc<core::sync::atomic::AtomicU32>,
 }
 
@@ -265,18 +267,26 @@ pub(crate) struct Submission {
     /// Non-zero encoded recovery epoch (`epoch.wrapping_add(1)`) while `state.published` holds a
     /// live `PublishedSource` snapshot, or `0` when unpublished.
     published_epoch: AtomicU64,
+    /// Packed `(qid << 56) | published_seq` written before `published_epoch` (Release), so
+    /// `Backend::input_sources()` can collapse same-QID firmware wait barriers without locking
+    /// `state` while retaining earlier submissions for error checking in `Sources::check()`.
+    published_order: AtomicU64,
     /// Set atomically when a firmware kick depends on this source so replay/retirement
     /// observes consumers without scanning producer queues under the device mutex.
     firmware_consumer: AtomicBool,
 }
 
 impl Submission {
+    const PUBLISHED_SEQ_MASK: u64 = (1u64 << 56) - 1;
+
     fn encode_epoch(epoch: u64) -> u64 {
         epoch.wrapping_add(1)
     }
-    fn new(context: Arc<Context>, firmware_source: bool) -> Result<Arc<Self>> {
-        let work = Arc::new(WorkStateLease::deferred(context)?, GFP_KERNEL)?;
-        Self::with_work(Some(work), firmware_source)
+    fn encode_order(qid: u8, published: u64) -> u64 {
+        if published == 0 || published > Self::PUBLISHED_SEQ_MASK {
+            return 0;
+        }
+        (u64::from(qid) << 56) | published
     }
     fn with_work(work: Option<Arc<WorkStateLease>>, firmware_source: bool) -> Result<Arc<Self>> {
         let vm_status = work.as_ref().map(|work| work.status().clone());
@@ -300,6 +310,7 @@ impl Submission {
                 firmware_source,
                 retired: AtomicBool::new(false),
                 published_epoch: AtomicU64::new(0),
+                published_order: AtomicU64::new(0),
                 firmware_consumer: AtomicBool::new(false),
             }),
             GFP_KERNEL,
@@ -327,12 +338,14 @@ impl Submission {
             return;
         }
         let tag = Self::encode_epoch(source.epoch);
+        let order = Self::encode_order(source.dependency.qid(), source.published);
         let mut state = self.state.lock();
         if state.work.is_some()
             && self.error.load(Ordering::Acquire) == 0
             && !self.retired.load(Ordering::Acquire)
         {
             state.published = Some(source);
+            self.published_order.store(order, Ordering::Relaxed);
             self.published_epoch.store(tag, Ordering::Release);
         }
     }
@@ -357,6 +370,39 @@ impl Submission {
     pub(super) fn has_published_epoch(&self, epoch: u64) -> bool {
         let tag = Self::encode_epoch(epoch);
         self.firmware_source && tag != 0 && self.published_epoch.load(Ordering::Acquire) == tag
+    }
+    /// Lock-free `(coalesce_key, published_seq)` for a healthy, currently published compute source.
+    /// Returns `None` when unpublished, retired, errored, or out of packing range.
+    pub(super) fn published_order_key(&self) -> Option<(u64, u64)> {
+        if !self.firmware_source {
+            return None;
+        }
+        let epoch_tag = self.published_epoch.load(Ordering::Acquire);
+        if epoch_tag == 0 || epoch_tag > Self::PUBLISHED_SEQ_MASK {
+            return None;
+        }
+        if self.error.load(Ordering::Acquire) != 0 || self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        let order = self.published_order.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if self.published_epoch.load(Ordering::Relaxed) != epoch_tag {
+            return None;
+        }
+        let seq = order & Self::PUBLISHED_SEQ_MASK;
+        if seq == 0 {
+            return None;
+        }
+        let qid = order >> 56;
+        Some(((epoch_tag << 8) | qid, seq))
+    }
+    pub(super) fn published_order_key_for(&self, epoch: u64) -> Option<(u64, u64)> {
+        let tag = Self::encode_epoch(epoch);
+        if tag == 0 || tag > Self::PUBLISHED_SEQ_MASK {
+            return None;
+        }
+        let (key, seq) = self.published_order_key()?;
+        ((key >> 8) == tag).then_some((key, seq))
     }
     pub(super) fn note_firmware_consumer(&self) {
         self.firmware_consumer.store(true, Ordering::Release);
@@ -689,6 +735,294 @@ mod tests {
         }
         assert_eq!(source.owners.load(Ordering::Acquire), 0);
     }
+
+    #[test]
+    fn published_export_coalesce_key_tracks_epoch_qid_and_invalidation() {
+        use crate::g17::fw::kick::{KickDependency, KickTimestamp};
+        use crate::g17::sync_input::{coalesce_source, Coalesce, Source, Sources};
+
+        let contexts = contexts();
+        let a = aggregate(&contexts);
+        let b = aggregate(&contexts);
+        let c = aggregate(&contexts);
+        let readers = Arc::new(AtomicU32::new(0), GFP_KERNEL).unwrap();
+        let dep_q5_1 = KickDependency::new(5, KickTimestamp::new(10).unwrap()).unwrap();
+        let dep_q5_2 = KickDependency::new(5, KickTimestamp::new(11).unwrap()).unwrap();
+        let dep_q6_1 = KickDependency::new(6, KickTimestamp::new(12).unwrap()).unwrap();
+
+        // Unpublished submissions expose no coalesce key.
+        assert_eq!(a.source().published_order_key(), None);
+
+        // Simulate published snapshots (set_published requires state.work.is_some() in production;
+        // test the atomic publication contract directly here without a GPU Context).
+        let publish_direct = |sub: &Submission, epoch: u64, seq: u64, dep: KickDependency| {
+            let tag = Submission::encode_epoch(epoch);
+            let order = Submission::encode_order(dep.qid(), seq);
+            sub.state.lock().published = Some(PublishedSource {
+                epoch,
+                published: seq,
+                dependency: dep,
+                stamp_va: 0x1000,
+                execution_share: 1,
+                readers: readers.clone(),
+            });
+            sub.published_order.store(order, Ordering::Relaxed);
+            sub.published_epoch.store(tag, Ordering::Release);
+        };
+
+        publish_direct(a.source(), 7, 100, dep_q5_1);
+        publish_direct(b.source(), 7, 101, dep_q5_2);
+        publish_direct(c.source(), 7, 102, dep_q6_1);
+
+        let (ka, sa) = a.source().published_order_key().unwrap();
+        let (kb, sb) = b.source().published_order_key().unwrap();
+        let (kc, sc) = c.source().published_order_key().unwrap();
+        assert_eq!(ka, kb);
+        assert!(sb > sa);
+        assert_ne!(ka, kc);
+        assert_eq!(a.source().published_order_key_for(7), Some((ka, sa)));
+        assert_eq!(a.source().published_order_key_for(8), None);
+
+        // Distinct-context ExportFences are all preserved by collect_coalesced() so
+        // Backend::input_sources() retains error dependencies for every earlier export.
+        let merged = super::super::sync_input::merge(&[a.fence(), b.fence(), c.fence()]).unwrap();
+        let leaves = super::super::sync_input::collect_coalesced(&merged).unwrap();
+        assert_eq!(leaves.len(), 3);
+
+        // Coalescing two same-(epoch, qid) exports keeps only the newest wait source while
+        // retaining the earlier submission in coalesced_errors (both arrival orders).
+        let build_sources = |order: [&Aggregate; 3]| -> Arc<Sources> {
+            let mut wait_sources: KVec<Source> = KVec::new();
+            let mut keys: KVec<Option<(u64, u64)>> = KVec::new();
+            let mut coalesced_errors: KVec<Arc<Submission>> = KVec::new();
+            for agg in order {
+                let sub = agg.source().clone();
+                let key = sub.published_order_key_for(7);
+                let _ = coalesce_source(
+                    &mut wait_sources,
+                    &mut keys,
+                    &mut coalesced_errors,
+                    sub,
+                    key,
+                )
+                .unwrap();
+            }
+            assert_eq!(wait_sources.len(), 2);
+            assert!(wait_sources.iter().any(|s| Arc::ptr_eq(&s.submission, b.source())));
+            assert!(wait_sources.iter().any(|s| Arc::ptr_eq(&s.submission, c.source())));
+            assert_eq!(coalesced_errors.len(), 1);
+            assert!(Arc::ptr_eq(&coalesced_errors[0], a.source()));
+            Sources::new(KVec::new(), wait_sources, coalesced_errors, KVec::new()).unwrap()
+        };
+        let consumer_fwd = build_sources([&a, &b, &c]);
+        let consumer_rev = build_sources([&b, &a, &c]);
+        assert!(consumer_fwd.check().is_ok());
+        assert!(consumer_rev.check().is_ok());
+
+        // Duplicate leaf after coalescing is recognized cleanly without duplicating error entries.
+        {
+            let mut wait_sources: KVec<Source> = KVec::new();
+            let mut keys: KVec<Option<(u64, u64)>> = KVec::new();
+            let mut coalesced_errors: KVec<Arc<Submission>> = KVec::new();
+            assert!(matches!(
+                coalesce_source(
+                    &mut wait_sources,
+                    &mut keys,
+                    &mut coalesced_errors,
+                    b.source().clone(),
+                    Some((kb, sb)),
+                ),
+                Ok(Coalesce::Insert)
+            ));
+            assert!(matches!(
+                coalesce_source(
+                    &mut wait_sources,
+                    &mut keys,
+                    &mut coalesced_errors,
+                    a.source().clone(),
+                    Some((ka, sa)),
+                ),
+                Ok(Coalesce::Coalesced)
+            ));
+            assert!(matches!(
+                coalesce_source(
+                    &mut wait_sources,
+                    &mut keys,
+                    &mut coalesced_errors,
+                    a.source().clone(),
+                    Some((ka, sa)),
+                ),
+                Ok(Coalesce::Duplicate)
+            ));
+            assert_eq!(coalesced_errors.len(), 1);
+        }
+
+        // Late error after collection: retained later export `b` (and `c`) complete cleanly,
+        // while earlier coalesced export `a` fails later. Consumer check MUST observe the error.
+        b.finish_enqueue(Ok(()));
+        c.finish_enqueue(Ok(()));
+        assert_eq!(b.source().source_status(), Ok(true));
+        assert_eq!(c.source().source_status(), Ok(true));
+        assert!(consumer_fwd.check().is_ok());
+        assert!(consumer_rev.check().is_ok());
+
+        a.finish_enqueue(Err(EIO));
+        assert_eq!(a.source().published_order_key(), None);
+        assert_eq!(
+            consumer_fwd.check(),
+            Err(crate::g17::dependency::PRODUCER_FAILED)
+        );
+        assert_eq!(
+            consumer_rev.check(),
+            Err(crate::g17::dependency::PRODUCER_FAILED)
+        );
+
+        b.source().clear_published();
+        assert_eq!(b.source().published_order_key(), None);
+    }
+
+    #[test]
+    fn lockless_fence_status_tracks_unsignaled_success_and_error() {
+        let contexts = contexts();
+        let ok_fence = independent(&contexts).unwrap();
+        let ok_handle = Fence::from_fence(&ok_fence);
+        assert_eq!(super::super::job::fence_status(&ok_handle), 0);
+        ok_fence.signal();
+        assert_eq!(super::super::job::fence_status(&ok_handle), 1);
+
+        let err_fence = independent(&contexts).unwrap();
+        let err_handle = Fence::from_fence(&err_fence);
+        assert_eq!(super::super::job::fence_status(&err_handle), 0);
+        err_fence.set_error(EIO);
+        err_fence.signal();
+        assert_eq!(super::super::job::fence_status(&err_handle), EIO.to_errno());
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn timeline_item(syncobj: kernel::drm::syncobj::SyncObj, point: u64) -> Result<SyncItem> {
+        Ok(SyncItem {
+            syncobj,
+            fence: None,
+            chain_fence: Some(kernel::dma_fence::FenceChain::new()?),
+            timeline_value: point,
+            cumulative: None,
+            timeline: true,
+        })
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn cumulative_item(syncobj: kernel::drm::syncobj::SyncObj, point: u64) -> SyncItem {
+        SyncItem {
+            syncobj,
+            fence: None,
+            chain_fence: None,
+            timeline_value: point,
+            cumulative: None,
+            timeline: true,
+        }
+    }
+
+    #[test]
+    fn full_window_signal_leaves_timeline_untouched_for_restart() -> Result {
+        unsafe extern "C" {
+            fn asahi_g17_kunit_raise_sigterm();
+            fn asahi_g17_kunit_clear_sigterm();
+        }
+        let contexts = contexts();
+        let allocation_failure = allocation_failure(&contexts)?;
+        let syncobj = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let point1 = independent(&contexts)?;
+        syncobj.add_point(
+            kernel::dma_fence::FenceChain::new()?,
+            &Fence::from_fence(&point1),
+            1,
+        );
+        point1.signal();
+
+        let mut window = super::super::context::TestOrderWindow::new_full()?;
+        let mut syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
+        syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
+        let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+
+        // SAFETY: Test-only KUnit helper raises SIGTERM on the current test kthread
+        // and clears it immediately after `assign()` observes `-ERESTARTSYS`.
+        unsafe { asahi_g17_kunit_raise_sigterm() };
+        let wait_result = window.assign();
+        // SAFETY: Always flush and disallow SIGTERM before leaving the test thread.
+        unsafe { asahi_g17_kunit_clear_sigterm() };
+        assert_eq!(wait_result, Err(ERESTARTSYS));
+
+        outputs.set_result(Err(ERESTARTSYS));
+        assert!(outputs.output_fence().is_none());
+        drop(outputs);
+
+        // A timeline waiter for point 2 must not observe an error fence after -ERESTARTSYS.
+        let head = syncobj.fence_get().unwrap();
+        assert_eq!(head.chain_find_seqno(2).err(), Some(EINVAL));
+        let p1 = syncobj.fence_get().unwrap().chain_find_seqno(1)?.unwrap();
+        assert!(super::super::job::fence_status(&p1) > 0);
+
+        // Cumulative SignalBundle outputs must likewise stay untouched on -ERESTARTSYS.
+        let anchor = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let p1_anchor = independent(&contexts)?;
+        anchor.add_point(
+            kernel::dma_fence::FenceChain::new()?,
+            &Fence::from_fence(&p1_anchor),
+            1,
+        );
+        p1_anchor.signal();
+        let mut cum_syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+        cum_syncs.push(cumulative_item(anchor.clone(), 2), GFP_KERNEL)?;
+        cum_syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
+        let bundle = super::super::sync_output::SignalBundle::new(&cum_syncs, 0)?;
+        cum_syncs[0].cumulative = Some(bundle);
+        let mut cum_outputs = Outputs::new(&contexts, cum_syncs, 0, &allocation_failure)?;
+        cum_outputs.set_result(Err(ERESTARTSYS));
+        assert!(cum_outputs.output_fence().is_none());
+        drop(cum_outputs);
+        assert_eq!(anchor.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+        assert_eq!(syncobj.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+
+        // Simulate kernel ioctl restart once the oldest ordinal moves: point 2 is
+        // published exactly once and a timeline waiter sees it transition pending -> done.
+        assert!(window.leave_oldest());
+        let restarted_ordinal = window.assign()?;
+        assert_eq!(restarted_ordinal, super::super::context::ORDER_WINDOW);
+
+        let mut restart_syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
+        restart_syncs.push(timeline_item(syncobj.clone(), 2)?, GFP_KERNEL)?;
+        let mut restart_outputs = Outputs::new(&contexts, restart_syncs, 0, &allocation_failure)?;
+        let aggregate = restart_outputs.publish_with(None, false, false)?;
+        let member = aggregate.member();
+        // Queue::submit() installs the outputs once the first command is queued.
+        restart_outputs.install();
+        let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
+        assert_eq!(super::super::job::fence_status(&point2), 0);
+        // SAFETY: `point2` owns a live dma_fence reference for this zero-timeout poll.
+        assert_eq!(unsafe { bindings::dma_fence_wait_timeout(point2.raw(), false, 0) }, 0);
+
+        restart_outputs.set_result(Ok(()));
+        drop(restart_outputs);
+        assert_eq!(super::super::job::fence_status(&point2), 0);
+        member.complete(Ok(()));
+        assert!(super::super::job::fence_status(&point2) > 0);
+        // SAFETY: `point2` owns a live dma_fence reference for this zero-timeout poll.
+        assert!(unsafe { bindings::dma_fence_wait_timeout(point2.raw(), false, 0) } > 0);
+        drop(member);
+
+        // Non-ERESTARTSYS failures (e.g. full-window timeout -> -EBUSY) still publish
+        // an error fence.
+        let mut fail_syncs = KVVec::with_capacity(1, GFP_KERNEL)?;
+        fail_syncs.push(timeline_item(syncobj.clone(), 3)?, GFP_KERNEL)?;
+        let mut fail_outputs = Outputs::new(&contexts, fail_syncs, 0, &allocation_failure)?;
+        fail_outputs.set_result(Err(EBUSY));
+        let fail_fence = fail_outputs.output_fence().unwrap();
+        drop(fail_outputs);
+        let point3 = syncobj.fence_get().unwrap().chain_find_seqno(3)?.unwrap();
+        assert!(super::super::job::fence_status(&point3) > 0);
+        assert_eq!(super::super::job::fence_status(&fail_fence), EBUSY.to_errno());
+        Ok(())
+    }
 }
 impl Drop for Member {
     fn drop(&mut self) {
@@ -799,6 +1133,9 @@ impl Outputs {
     }
     /// The fence installed, or about to be installed on error, in every output sync.
     pub(crate) fn output_fence(&self) -> Option<Fence> {
+        if self.submission.is_none() && self.result == Err(ERESTARTSYS) {
+            return None;
+        }
         self.submission
             .as_ref()
             .map(Aggregate::fence)
@@ -806,12 +1143,11 @@ impl Outputs {
     }
     pub(crate) fn publish(
         &mut self,
-        context: Arc<Context>,
+        work: Arc<WorkStateLease>,
         firmware_source: bool,
         compute_only: bool,
     ) -> Result<Aggregate> {
-        let source = Submission::new(context, firmware_source)?;
-        self.publish_source(source, compute_only)
+        self.publish_with(Some(work), firmware_source, compute_only)
     }
     pub(crate) fn publish_with_status(
         &mut self,
@@ -821,6 +1157,15 @@ impl Outputs {
     ) -> Result<Aggregate> {
         self.chunks = chunks;
         let source = Submission::with_work_and_status(None, Some(vm_status), false)?;
+        self.publish_source(source, compute_only)
+    }
+    fn publish_with(
+        &mut self,
+        work: Option<Arc<WorkStateLease>>,
+        firmware_source: bool,
+        compute_only: bool,
+    ) -> Result<Aggregate> {
+        let source = Submission::with_work(work, firmware_source)?;
         self.publish_source(source, compute_only)
     }
     fn publish_source(&mut self, source: Arc<Submission>, compute_only: bool) -> Result<Aggregate> {
@@ -836,9 +1181,8 @@ impl Outputs {
         }
         Ok(submission)
     }
-    pub(crate) fn finish(mut self, result: Result) -> Result {
+    pub(crate) fn set_result(&mut self, result: Result) {
         self.result = result;
-        result
     }
 }
 impl Drop for Outputs {
@@ -864,6 +1208,11 @@ impl Drop for Outputs {
             return;
         }
         if let Some(fallback) = self.fallback.take() {
+            // No work was accepted and no fence was published; leave output
+            // syncobjs untouched so a restarted ioctl can publish them once.
+            if self.result == Err(ERESTARTSYS) {
+                return;
+            }
             if let Err(error) = self.result {
                 fallback.set_error(error);
             }

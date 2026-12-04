@@ -214,6 +214,7 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	if (ret)
 		return ret;
 	s->src = src;
+	s->bitrate = bitrate;
 	s->busy = true;
 	s->status = 0;
 	sess->progress = jiffies;
