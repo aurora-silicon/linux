@@ -18,7 +18,6 @@
 	chassis-type = "laptop";
 
 	aliases {
-		dcpext = &dcpext;
 		keyboard = &keyboard;
 		sep = &sep;
 	};
@@ -83,6 +82,10 @@
 	status = "okay";
 };
 
+&dart_mtp_companion1 {
+	status = "okay";
+};
+
 &mtp_dockchannel {
 	status = "okay";
 };
@@ -111,6 +114,15 @@
 
 #include "isp-imx558-cfg0.dtsi"
 
+/*
+ * The Wi-Fi/Bluetooth module's CLKREQ# is wired to the SoC (both J613 and J615
+ * ADTs give the Wi-Fi bridge a CLKREQ function), so the link may use Clock PM
+ * and the L1 PM Substates.
+ */
+&port00 {
+	supports-clkreq;
+};
+
 &isp {
 	apple,platform-id = <18>;
 	apple,temporal-filter = <1>;
@@ -132,76 +144,6 @@
 
 #include "hwmon-laptop.dtsi"
 
-/*
- * One external display on either USB-C port: dcpext is crossbar state 2 of
- * each ATC and its DPTX target is the ATC index. The display gate enables it
- * and the routes once the boot loader has readied its firmware.
- */
-&dcpext {
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1";
-	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>;
-	mux-control-names = "typec0", "typec1";
-	apple,typec-mux-indices = <2 2>;
-	apple,typec-dptx-phys = <0 1>;
-	/* RTKit quirks of AsahiLinux/linux#607 (syslog/ioreport acks, kdebug). */
-	apple,sync-syslog-ack;
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-			status = "disabled";
-
-			port {
-				dcpext_typec0: endpoint {
-					remote-endpoint = <&typec0_dcpext>;
-				};
-			};
-		};
-
-		route@1 {
-			reg = <1>;
-			mode-switch;
-			status = "disabled";
-
-			port {
-				dcpext_typec1: endpoint {
-					remote-endpoint = <&typec1_dcpext>;
-				};
-			};
-		};
-	};
-};
-
-&typec0 {
-	ports {
-		port@3 {
-			reg = <3>;
-
-			typec0_dcpext: endpoint {
-				remote-endpoint = <&dcpext_typec0>;
-			};
-		};
-	};
-};
-
-&typec1 {
-	ports {
-		port@3 {
-			reg = <3>;
-
-			typec1_dcpext: endpoint {
-				remote-endpoint = <&dcpext_typec1>;
-			};
-		};
-	};
-};
-
 / {
 	/*
 	 * Fanless, same die and the same six CPU die sensors on both: every
@@ -212,7 +154,7 @@
 	thermal-zones {
 		cpu-e0-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <2000>;
 			thermal-sensors = <&smc_hwmon 0>;	/* Te05 */
 			sustainable-power = <6000>;
 
@@ -261,7 +203,7 @@
 
 		cpu-e1-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <2000>;
 			thermal-sensors = <&smc_hwmon 1>;	/* Te0P */
 			sustainable-power = <6000>;
 
@@ -310,7 +252,7 @@
 
 		cpu-p0-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <2000>;
 			thermal-sensors = <&smc_hwmon 2>;	/* Tp05 */
 			sustainable-power = <6000>;
 
@@ -359,7 +301,7 @@
 
 		cpu-p1-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <2000>;
 			thermal-sensors = <&smc_hwmon 3>;	/* Tp0L */
 			sustainable-power = <6000>;
 
@@ -408,7 +350,7 @@
 
 		cpu-p2-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <2000>;
 			thermal-sensors = <&smc_hwmon 4>;	/* Tp0b */
 			sustainable-power = <6000>;
 
@@ -457,7 +399,7 @@
 
 		cpu-p3-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <500>;
+			polling-delay = <2000>;
 			thermal-sensors = <&smc_hwmon 5>;	/* Tp0r */
 			sustainable-power = <6000>;
 
@@ -509,6 +451,20 @@
 &mcc {
 	apple,boot-dma-devices = <&pmp>;
 	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Firmware 27.2's display sleep calls on J613/J615, matching the 27.2.0
+	 * internal DCP ABI (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
 };
 
 &sleep {

@@ -174,8 +174,11 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j615.bin";
-	/* The 27.x trackpad firmware answers only the two-stage power command. */
-	apple,power-method = <2>;
+	/*
+	 * No apple,power-method: the 14.7 trackpad firmware takes only
+	 * method 1 and the 27.x firmware only method 2. dockchannel-hid
+	 * starts with method 1 and moves to method 2 when it is rejected.
+	 */
 };
 
 /* The J615 MTP firmware cannot be restarted once quiesced: hand it over running. */
@@ -213,15 +216,6 @@
 };
 
 /*
- * The Wi-Fi/Bluetooth module's CLKREQ# is wired to the SoC (the J615 ADT gives
- * the Wi-Fi bridge a CLKREQ function), so the link may use Clock PM and the L1
- * PM Substates.
- */
-&port00 {
-	supports-clkreq;
-};
-
-/*
  * The dcpext wiring is shared with the J613 (t8122-j613-j615.dtsi). fbdma is
  * the display DART stream the dcpext scans framebuffers through, with the
  * display subsystem's DVA window: on the J615 the gate must not add
@@ -235,4 +229,9 @@
 		iommus = <&dispext0_dart 0>;
 		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
 	};
+};
+
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
 };

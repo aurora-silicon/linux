@@ -123,6 +123,8 @@ struct apple_epic_service_ops {
 	bool singleton;
 	/* AFKV2: the provider sends this service's OPEN itself, afk_service_open(). */
 	bool open_later;
+	/* Compact EPIC: do not send compact start (0x12) on announcement. */
+	bool defer_start;
 
 	/*
 	 * Optional admission, before OPEN/publication. Must not retain service
@@ -356,13 +358,17 @@ static inline void afk_service_discard(struct apple_epic_service *service)
 {
 	unsigned long flags;
 
-	if (service->ops->teardown)
+	if (service->ops && service->ops->teardown)
 		service->ops->teardown(service);
 	spin_lock_irqsave(&service->lock, flags);
 	service->enabled = false;
 	service->torndown = true;
-	service->cookie = NULL;
-	service->ops = NULL;
+	service->defer_start = false;
+	service->started = false;
+	if (!WARN_ON(service->users)) {
+		service->cookie = NULL;
+		service->ops = NULL;
+	}
 	spin_unlock_irqrestore(&service->lock, flags);
 }
 
@@ -549,6 +555,8 @@ struct afk_ringbuffer {
 };
 
 
+#define AFK_RX_RING_SIZE	128
+
 struct apple_dcp_afkep {
 	struct apple_dcp *dcp;
 
@@ -561,6 +569,7 @@ struct apple_dcp_afkep {
 	u8 *command_tags;
 	struct workqueue_struct *wq;
 	struct work_struct service_work;
+	struct work_struct rx_work;
 
 	struct completion started;
 	struct completion stopped;
@@ -584,8 +593,20 @@ struct apple_dcp_afkep {
 	void *rx_scratch;
 
 	spinlock_t lock;
+	/* Serializes TX ring writes and mailbox doorbells outside ep->lock. */
+	struct mutex tx_lock;
 	u16 qe_seq;
 	bool stopping; /* lock: no new receive work after shutdown. */
+	bool tx_paused; /* lock: no new host commands while stopping/stopped. */
+	bool rx_paused; /* lock: defer incoming RX words while stopping/stopped. */
+	bool late_rx; /* lock: RX message arrived while rx_paused. */
+	unsigned int tx_active; /* lock: host commands in flight. */
+	u64 rx_ring[AFK_RX_RING_SIZE]; /* lock: allocation-free early RX ring. */
+	u32 rx_head; /* lock */
+	u32 rx_count; /* lock */
+	u32 rx_admitted; /* lock: prefix of rx_ring admitted before rx_paused. */
+	bool rx_work_queued; /* lock */
+	bool rx_failed; /* lock: early RX ring overflowed; never reopen TX. */
 
 	/* Compact EPIC, detected from the first compact message (desktop 26.x). */
 	bool compact;
@@ -607,7 +628,6 @@ struct apple_dcp_afkep {
 	size_t compact_reply_bytes;
 	/* Accepted RX and queued replies, until each worker has returned. */
 	atomic_t sleep_jobs;
-	struct mutex compact_tx_lock;
 	struct afk_fragment_state compact_rx;
 	void *compact_rx_data;
 
@@ -627,6 +647,7 @@ struct apple_dcp_afkep {
 	bool match_epic_name;
 	/* Firmware 27: this endpoint's services end with the firmware's closed report. */
 	bool v27_closed_teardown;
+	bool j516s_panel_service;
 };
 
 /*
@@ -638,10 +659,10 @@ static inline void afk_ep_init_state(struct apple_dcp_afkep *ep)
 	u32 i;
 
 	spin_lock_init(&ep->lock);
+	mutex_init(&ep->tx_lock);
 	INIT_LIST_HEAD(&ep->compact_cmds);
 	init_waitqueue_head(&ep->compact_orphan_wq);
 	init_waitqueue_head(&ep->service_wq);
-	mutex_init(&ep->compact_tx_lock);
 	init_completion(&ep->started);
 	init_completion(&ep->stopped);
 	init_completion(&ep->sleep_done);
@@ -670,7 +691,17 @@ unsigned int afk_compact_orphans_drop(struct apple_dcp_afkep *ep);
 bool afk_compact_orphans_pending(struct apple_dcp_afkep *ep);
 void afk_shutdown(struct apple_dcp_afkep *ep);
 void afk_quiesce(struct apple_dcp_afkep *ep);
+int afk_pause_tx(struct apple_dcp_afkep *ep);
+int afk_pause_recheck(struct apple_dcp_afkep *ep);
+void afk_pause_rx(struct apple_dcp_afkep *ep);
+int afk_pause_rx_check(struct apple_dcp_afkep *ep);
+void afk_compact_rx_reset(struct apple_dcp_afkep *ep);
+void afk_resume_rx(struct apple_dcp_afkep *ep, bool replay);
+int afk_resume_tx(struct apple_dcp_afkep *ep);
+void afk_block_tx(struct apple_dcp_afkep *ep);
+void afk_flush_rx(struct apple_dcp_afkep *ep);
 int afk_receive_message(struct apple_dcp_afkep *ep, u64 message);
+int afk_receive_message_early(struct apple_dcp_afkep *ep, u64 message);
 int afk_send_epic(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 		  enum epic_type etype, enum epic_category ecat, u8 stype,
 		  const void *payload, size_t payload_len);

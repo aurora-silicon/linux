@@ -74,7 +74,6 @@ const SET_COMPUTE_ATTACHMENTS: u32 = uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMP
 
 const MAX_DIMENSION: u16 = 16384;
 const MAX_LAYERS: u16 = 2048;
-const MAX_TILE_BUFFER: u32 = 32768;
 const ZLS_METADATA_STRIDE: u64 = 0x80;
 /// Size of a queue's USC window.
 pub(crate) const USC_WINDOW: u64 = 1 << 32;
@@ -183,15 +182,6 @@ pub(crate) struct RenderCommand {
     /// Explicit hardware attachments in effect for each render engine.
     pub(crate) vertex_attachments: KVec<uapi::drm_asahi_attachment>,
     pub(crate) fragment_attachments: KVec<uapi::drm_asahi_attachment>,
-    /// Whether this pass exceeds the light-TA wave threshold (multi-layer or large tilemap).
-    pub(crate) heavy_ta: bool,
-}
-
-impl RenderCommand {
-    /// Whether this render pass requires the conservative `TA_WAVE_PASSES` wave window.
-    pub(crate) fn is_heavy_ta(&self) -> bool {
-        self.heavy_ta
-    }
 }
 
 /// A validated compute command.
@@ -373,6 +363,8 @@ pub(crate) struct Context<'a> {
     pub(crate) active_cores: u32,
     /// The queue's reserved render scratch pages per stage (`render_scs_layout`).
     pub(crate) render_scs: [u16; 2],
+    /// Largest tile buffer render commands may use, in bytes (`Config::max_tile_buffer`).
+    pub(crate) max_tile_buffer: u32,
 }
 
 /// A stream whose timestamps and ordinals are resolved ([`ParsedStream::prepare`]), before its
@@ -618,9 +610,9 @@ fn validate_render_entry(
 )> {
     let (packet, prefixes) = render_payload(entry.payload)?;
     let cmd = &packet;
-    // The ray-query stages after the historical prefixes (RENDER_RAY_QUERY, G16+ only).
+    // The ray-query stages after the historical prefixes (RENDER_RAY_QUERY, G15+).
     let ray_query = render_ray_query(entry.payload)?;
-    if gpu_generation < 16
+    if gpu_generation < 15
         && ray_query
             .iter()
             .any(|stage| stage.intersection.enabled() || stage.scratch.enabled())
@@ -680,7 +672,7 @@ fn validate_compute_entry(
     let Some(as_build) = super::rt::as_build(cmd.flags & !COMPUTE_NO_QUERY_ACCESS) else {
         return Err(EINVAL);
     };
-    if gpu_generation < 16 && as_build {
+    if gpu_generation < 15 && as_build {
         return Err(EINVAL);
     }
     if cmd.cdm_ctrl_stream_end <= cmd.cdm_ctrl_stream_base
@@ -699,9 +691,9 @@ fn validate_compute_entry(
     {
         return Err(EINVAL);
     }
-    // The G17P scratch layout and intersection tables (RENDER_RAY_QUERY, G16+ only).
+    // The G17P scratch layout and intersection tables (RENDER_RAY_QUERY, G15+).
     let ray = compute_ray(cmd)?;
-    if gpu_generation < 16 && (ray.intersection.enabled() || ray.scratch.enabled()) {
+    if gpu_generation < 15 && (ray.intersection.enabled() || ray.scratch.enabled()) {
         return Err(EINVAL);
     }
     Ok((packet, ray, as_build))
@@ -1277,7 +1269,7 @@ fn check_render_for(
         || !matches!(cmd.samples, 1 | 2 | 4)
         || !matches!(cmd.utile_width_px, 16 | 32)
         || !matches!(cmd.utile_height_px, 16 | 32)
-        || tile_buffer > MAX_TILE_BUFFER
+        || tile_buffer > context.max_tile_buffer
         || cmd.sampler_heap != 0
         || cmd.sampler_count != 0
         || cmd.ppp_ctrl & !0x203 != 0
@@ -1588,10 +1580,6 @@ pub(crate) fn parse_stream_for(
                 };
                 let vertex_attachments = take_render(&mut vertex, false)?;
                 let fragment_attachments = take_render(&mut fragment, true)?;
-                let heavy_ta = packet.layers > 1
-                    || super::encode::Geometry::new_for(&packet, 0, num_clusters, gpu_generation)
-                        .tilemap_bytes
-                        > hw::sizes::TA_LIGHT_TILEMAP_BYTES;
                 commands.push(Command::Render(KBox::new(
                     RenderCommand {
                         cmd: packet,
@@ -1600,7 +1588,6 @@ pub(crate) fn parse_stream_for(
                         timestamp_outputs: crate::timestamp::Destinations::empty(),
                         vertex_attachments,
                         fragment_attachments,
-                        heavy_ta,
                     },
                     GFP_KERNEL,
                 )?))?;

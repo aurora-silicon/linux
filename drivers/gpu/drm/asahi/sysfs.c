@@ -106,8 +106,8 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 	}
 	/*
 	 * unsupported comes from the firmware match data (g17::stats): builds
-	 * without a pstate telemetry protocol (such as T6040 25G83, left on
-	 * Protocol::NONE pending measurement) have no qualified pstate support,
+	 * without a pstate telemetry protocol (such as the unmeasured 25F84 and
+	 * 26B123 G17 builds, on Protocol::NONE) have no qualified pstate support,
 	 * so it is not a transient state.
 	 * unavailable keeps meaning "no qualified sample yet".
 	 */
@@ -156,9 +156,13 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 		n += sysfs_emit_at(buf, n, "hotspot_temperature_mc %d\n", snap.temp_mc);
 	else
 		n += sysfs_emit_at(buf, n, "hotspot_temperature_mc unsupported\n");
-	n += sysfs_emit_at(buf, n, "utilisation_source firmware-statistics-tag-0x13\n"
+	n += sysfs_emit_at(buf, n, "utilisation_source %s\n"
 			   "utilisation_samples %llu\n"
 			   "utilisation_host_ns %llu\n",
+			   snap.util_source == 0 ? "firmware-statistics-tag-0x13" :
+			   snap.util_source == 1 ? "firmware-statistics-tag-0x04" :
+			   snap.util_source == 2 ? "unsupported" :
+			   "unknown",
 			   (unsigned long long)snap.util_samples,
 			   (unsigned long long)snap.util_host_ns);
 	return n;
@@ -563,7 +567,7 @@ static u32 *asahi_idle_word;
 
 static ssize_t idle_off_delay_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%u\n", READ_ONCE(*asahi_idle_word));
+	return sysfs_emit(buf, "%u\n", READ_ONCE(*asahi_idle_word) & ASAHI_IDLE_MS_MASK);
 }
 
 static ssize_t idle_off_delay_ms_store(struct device *dev, struct device_attribute *attr,
@@ -573,7 +577,7 @@ static ssize_t idle_off_delay_ms_store(struct device *dev, struct device_attribu
 
 	if (kstrtou32(buf, 0, &ms) || ms < 2 || ms > 1000)
 		return -EINVAL;
-	WRITE_ONCE(*asahi_idle_word, ms);
+	WRITE_ONCE(*asahi_idle_word, ms | ASAHI_IDLE_USER_OVERRIDE_BIT);
 	return count;
 }
 
@@ -586,6 +590,7 @@ int asahi_sysfs_register_idle(struct device *dev, u32 *word)
 	if (!dev || !word)
 		return -ENODEV;
 	asahi_idle_word = word;
+	WRITE_ONCE(*word, READ_ONCE(*word) & ASAHI_IDLE_MS_MASK);
 	ret = device_create_file(dev, &dev_attr_idle_off_delay_ms);
 	if (ret)
 		asahi_idle_word = NULL;
@@ -616,6 +621,7 @@ void asahi_sysfs_unregister(struct device *dev, void *handle)
 	device_remove_file(dev, &stats->attr);
 	if (asahi_idle_word) {
 		device_remove_file(dev, &dev_attr_idle_off_delay_ms);
+		WRITE_ONCE(*asahi_idle_word, READ_ONCE(*asahi_idle_word) & ASAHI_IDLE_MS_MASK);
 		asahi_idle_word = NULL;
 	}
 	kfree(stats);

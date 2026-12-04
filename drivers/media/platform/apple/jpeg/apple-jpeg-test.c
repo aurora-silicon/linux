@@ -584,22 +584,42 @@ static void apple_jpeg_raw_layout_test(struct kunit *test)
 	}
 }
 
-/* A kept CAPTURE size survives OUTPUT changes, within the limit. */
 static void apple_jpeg_coded_size_test(struct kunit *test)
 {
-	u32 need720 = PAGE_ALIGN(1280 * 720 * 3 + SZ_16K);
-	u32 need1080 = PAGE_ALIGN(1920 * 1080 * 3 + SZ_16K);
+	static const struct {
+		u32 width, height;
+		enum apple_jpeg_subsampling subsampling;
+		u32 unaligned;
+	} cases[] = {
+		{ 3840, 2160, AJ_SUBSAMPLING_420, 25029184 },
+		{ 3840, 2160, AJ_SUBSAMPLING_422, 33453184 },
+		{ 3840, 2160, AJ_SUBSAMPLING_444, 50301184 },
+		{ 3840, 2160, AJ_SUBSAMPLING_GREY, 17123584 },
+		{ 638, 481, AJ_SUBSAMPLING_422, 1275424 },
+		{ 16384, 16384, AJ_SUBSAMPLING_444, 1627406336 },
+	};
+	u32 need720 = PAGE_ALIGN(2795584);
+	u32 need1080 = PAGE_ALIGN(6315904);
 
-	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, 0), need720);
-	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, 4096), need720);
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		u32 size = apple_jpeg_coded_size(cases[i].width, cases[i].height,
+						cases[i].subsampling, 0);
+
+		KUNIT_EXPECT_EQ(test, size, (u32)PAGE_ALIGN(cases[i].unaligned));
+	}
+
 	/* CAPTURE was sized at the 1080p default before OUTPUT moved to 720p. */
-	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, need1080), need1080);
-	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, need1080 - 1), need1080);
-	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, U32_MAX),
+	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, AJ_SUBSAMPLING_420, 4096),
+			need720);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, AJ_SUBSAMPLING_420, need1080),
+			need1080);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, AJ_SUBSAMPLING_420, need1080 - 1),
+			need1080);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1280, 720, AJ_SUBSAMPLING_420, U32_MAX),
 			(u32)APPLE_JPEG_CODED_LIMIT);
-	/* The worst case at the largest size is above the limit and wins. */
-	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(16384, 16384, U32_MAX),
-			(u32)PAGE_ALIGN(16384ULL * 16384 * 3 + SZ_16K));
+	/* A mode that needs more than the client limit still gets its minimum. */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(16384, 16384, AJ_SUBSAMPLING_444, U32_MAX),
+			(u32)PAGE_ALIGN(1627406336));
 }
 
 static struct kunit_case apple_jpeg_cases[] = {
