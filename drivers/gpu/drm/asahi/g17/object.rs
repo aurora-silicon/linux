@@ -674,8 +674,14 @@ struct Retained {
     /// Return order: reuse takes the object returned longest ago.
     order: u64,
     /// Firmware progress after which the previous owner's references are gone
-    /// (see [`super::channel::control_fence`]).
-    fence: u64,
+    /// (see [`super::channel::control_fence`]). None waits for firmware stop.
+    fence: Option<u64>,
+}
+
+impl Retained {
+    fn ready(&self, witnessed: u64) -> bool {
+        self.fence.is_some_and(|fence| fence <= witnessed)
+    }
 }
 
 struct PoolInner {
@@ -877,7 +883,7 @@ impl Pool {
                 }) else {
                     continue;
                 };
-                let ready = entry.fence <= witnessed;
+                let ready = entry.ready(witnessed);
                 if oldest.is_none_or(|(_, order, best_ready)| {
                     (ready && !best_ready) || (ready == best_ready && entry.order < order)
                 }) {
@@ -991,6 +997,9 @@ impl Pool {
         inner.returns += 1;
         let order = inner.returns;
         let fence = match lease.family {
+            // Consuming a scheduler release does not invalidate firmware-cached queue
+            // records. Keep their mapping and pool reservation until both processors stop.
+            Family::QueueState if lease.prefix != 0 => None,
             // On the A18 Pro a work state's owner records how far its address reached the
             // firmware: one never named needs no fence, and one whose owner's release was
             // consumed with an empty work list is reused at once. One a record or command may
@@ -998,15 +1007,15 @@ impl Pool {
             Family::WorkState if self.after_release => {
                 let (class, fence) = ReturnMark::fence(lease.mark.as_deref());
                 inner.work_returns[class] += 1;
-                fence
+                Some(fence)
             }
             // These families come back only after their owner's release was consumed, or
             // unseen by the firmware.
             Family::Descriptor | Family::QueueState | Family::QueueConfig if self.after_release => {
-                super::channel::control_published()
+                Some(super::channel::control_published())
             }
             // Scheduler pages, and every family on the other GPUs.
-            _ => super::channel::control_fence(),
+            _ => Some(super::channel::control_fence()),
         };
         for slot in &mut inner.returned[begin..begin + POOL_SLOTS] {
             if slot.is_none() {
@@ -1094,7 +1103,7 @@ impl Pool {
         loop {
             let mut inner = self.inner.lock();
             let Some(index) = inner.returned.iter().position(|slot| {
-                slot.as_ref().is_some_and(|entry| entry.object.charge.is_some() && entry.fence <= witnessed)
+                slot.as_ref().is_some_and(|entry| entry.object.charge.is_some() && entry.ready(witnessed))
             }) else { break };
             let entry = inner.returned[index].take().unwrap();
             inner.reserved[index / POOL_SLOTS] -= 1;
@@ -1206,12 +1215,12 @@ impl Pool {
                                 "waiting={} overruns={} uncached={}"),
                      family, inner.reserved[family], POOL_SLOTS, entries.iter().flatten().count(),
                      entries.iter().flatten().filter(|entry| entry.poisoned).count(),
-                     entries.iter().flatten().filter(|entry| entry.fence > witnessed).count(),
+                     entries.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
                      inner.fence_overruns[family], inner.uncached[family])?;
         }
         writeln!(f, "cached_object_bytes used={} total={}", inner.bytes, POOL_BYTES)?;
         writeln!(f, "cached_objects_fenced waiting={} overruns={}",
-                 inner.returned.iter().flatten().filter(|entry| entry.fence > witnessed).count(),
+                 inner.returned.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
                  inner.fence_overruns.iter().sum::<u64>())?;
         writeln!(f, "workstate_returns unseen={} released={} strict={}",
                  inner.work_returns[RETURN_UNSEEN], inner.work_returns[RETURN_RELEASED],

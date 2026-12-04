@@ -23,8 +23,8 @@ assert 'hrtimer_cancel' not in prep_fn, 'prepare() must stop polling via apple_p
 
 code = '\n'.join([
     extract_fn('static void apple_pmp_poll_ensure_fast('),
+    extract_fn('static void apple_pmp_poll_reschedule('),
     extract_fn('static void apple_pmp_poll_stop('),
-    extract_fn('static void apple_pmp_slow_poll_work('),
     extract_fn('static enum hrtimer_restart apple_pmp_poll_timer('),
     prep_fn,
     extract_fn('static void apple_pmp_thermal_complete('),
@@ -59,7 +59,8 @@ static struct workqueue_struct mock_dfl_wq, mock_poll_wq;
 static struct workqueue_struct *system_dfl_wq = &mock_dfl_wq;
 
 static bool timer_active;
-static bool slow_work_pending;
+static bool poll_work_pending;
+static unsigned long poll_work_delay;
 static bool power_work_pending;
 static unsigned int poll_work_queued;
 static unsigned int gpu_publishes;
@@ -95,19 +96,35 @@ struct apple_pmp_power_policy {
 	unsigned int level[3];
 };
 
+/* Gated hold and idle tracker: their resume behaviour is covered by KUnit. */
+struct apple_pmp_gated_hold { u64 valid_ns; };
+struct apple_pmp_idle_tracker { u64 window_ns; };
+static unsigned int hold_resumes;
+static void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h, u64 now)
+{
+	(void)h;
+	(void)now;
+	hold_resumes++;
+}
+static void apple_pmp_idle_tracker_reset(struct apple_pmp_idle_tracker *t)
+{
+	t->window_ns = 0;
+}
+
 static struct {
 	const void *sensors;
+	struct apple_pmp_gated_hold hold;
+	struct apple_pmp_idle_tracker idle;
 	struct mutex lock;
 	struct mutex lifecycle_lock;
 	spinlock_t poll_lock;
 	struct workqueue_struct *poll_wq;
 	struct apple_pmp_power_policy power;
 	struct delayed_work power_work;
-	struct delayed_work slow_poll_work;
 	u64 gpu_epoch;
 	bool power_polling;
 	struct hrtimer poll_timer;
-	struct work_struct poll_work;
+	struct delayed_work poll_work;
 	bool polling;
 	bool poll_armed;
 	bool fast_timer_armed;
@@ -117,31 +134,27 @@ static struct {
 	.poll_wq = &mock_poll_wq,
 };
 
-static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
-{
-	assert(wq == pmp_thermal.poll_wq);
-	if (w == &pmp_thermal.poll_work)
-		poll_work_queued++;
-	return true;
-}
-
 static bool queue_delayed_work(struct workqueue_struct *wq,
 			       struct delayed_work *dw, unsigned long delay)
 {
-	assert(wq == system_dfl_wq);
-	(void)delay;
-	if (dw == &pmp_thermal.slow_poll_work)
-		slow_work_pending = true;
-	else if (dw == &pmp_thermal.power_work)
+	if (dw == &pmp_thermal.poll_work) {
+		assert(wq == pmp_thermal.poll_wq);
+		poll_work_pending = true;
+		poll_work_delay = delay;
+		poll_work_queued++;
+	} else if (dw == &pmp_thermal.power_work) {
+		assert(wq == system_dfl_wq);
 		power_work_pending = true;
+	}
 	return true;
 }
 
 static bool cancel_delayed_work(struct delayed_work *dw)
 {
-	if (dw == &pmp_thermal.slow_poll_work) {
-		bool was = slow_work_pending;
-		slow_work_pending = false;
+	if (dw == &pmp_thermal.poll_work) {
+		bool was = poll_work_pending;
+		poll_work_pending = false;
+		poll_work_delay = 0;
 		return was;
 	}
 	if (dw == &pmp_thermal.power_work) {
@@ -154,14 +167,9 @@ static bool cancel_delayed_work(struct delayed_work *dw)
 
 static bool cancel_delayed_work_sync(struct delayed_work *dw)
 {
-	return cancel_delayed_work(dw);
-}
-
-static bool cancel_work_sync(struct work_struct *w)
-{
-	if (w == &pmp_thermal.poll_work)
+	if (dw == &pmp_thermal.poll_work)
 		poll_work_queued = 0;
-	return true;
+	return cancel_delayed_work(dw);
 }
 
 static void apple_pmp_gpu_publish(const void *s, u64 epoch, unsigned int level, u64 ns)
@@ -217,7 +225,8 @@ static void reset_live(bool fast)
 	pmp_thermal.power.level[2] = 3;
 	timer_active = fast;
 	pmp_thermal.fast_timer_armed = fast;
-	slow_work_pending = !fast;
+	poll_work_pending = !fast;
+	poll_work_delay = fast ? 0 : APPLE_PMP_SLOW_POLL_MS;
 	power_work_pending = true;
 	poll_work_queued = 0;
 	gpu_publishes = 0;
@@ -232,7 +241,7 @@ int main(void)
 	assert(apple_pmp_thermal_prepare(&dev) == 0);
 	assert(pmp_thermal.sleep_paused);
 	assert(!pmp_thermal.poll_armed && !pmp_thermal.fast_timer_armed);
-	assert(!timer_active && !slow_work_pending && !power_work_pending);
+	assert(!timer_active && !poll_work_pending && !power_work_pending);
 
 	mock_now_ns = 20000000000ULL;
 	apple_pmp_thermal_complete(&dev);
@@ -244,25 +253,28 @@ int main(void)
 	assert(apple_pmp_poll_timer(&pmp_thermal.poll_timer) == HRTIMER_RESTART);
 	assert(poll_work_queued == 1 && timer_active && pmp_thermal.fast_timer_armed);
 
-	/* 2. Cool s2idle: prepare stops slow_poll_work + power_work, complete re-arms and hands off. */
+	/* 2. Cool s2idle: prepare stops poll_work + power_work, complete re-arms and hands off. */
 	reset_live(false);
 	assert(apple_pmp_thermal_prepare(&dev) == 0);
-	assert(pmp_thermal.sleep_paused && !timer_active && !slow_work_pending && !power_work_pending);
+	assert(pmp_thermal.sleep_paused && !timer_active && !poll_work_pending && !power_work_pending);
 	apple_pmp_thermal_complete(&dev);
 	assert(!pmp_thermal.sleep_paused && timer_active && power_work_pending);
 	assert(apple_pmp_poll_timer(&pmp_thermal.poll_timer) == HRTIMER_NORESTART);
-	assert(!pmp_thermal.fast_timer_armed && slow_work_pending);
+	assert(!pmp_thermal.fast_timer_armed && poll_work_pending && poll_work_delay == 0);
+	poll_work_pending = false; /* worker runs and reschedules directly on poll_wq */
+	apple_pmp_poll_reschedule();
+	assert(!pmp_thermal.fast_timer_armed && poll_work_pending && poll_work_delay == APPLE_PMP_SLOW_POLL_MS);
 
-	/* 3. Race: slow_poll_work enters after ensure_fast() armed poll_timer and fast_poll flipped false. */
+	/* 3. Race: poll_reschedule enters after ensure_fast() armed poll_timer and fast_poll flipped false. */
 	reset_live(false);
-	slow_work_pending = false; /* timer fired and worker is entering callback */
+	poll_work_pending = false; /* timer fired and worker is finishing callback */
 	pmp_thermal.fast_poll = true;
 	apple_pmp_poll_ensure_fast();
 	assert(timer_active && pmp_thermal.fast_timer_armed);
 	pmp_thermal.fast_poll = false;
 	poll_work_queued = 0;
-	apple_pmp_slow_poll_work(&pmp_thermal.slow_poll_work.work);
-	assert(!slow_work_pending && poll_work_queued == 0 && timer_active && pmp_thermal.fast_timer_armed);
+	apple_pmp_poll_reschedule();
+	assert(!poll_work_pending && poll_work_queued == 0 && timer_active && pmp_thermal.fast_timer_armed);
 
 	puts("PASS pmp-thermal-poll: s2idle/sleep prepare+complete and fast/slow handoff invariants");
 	return 0;

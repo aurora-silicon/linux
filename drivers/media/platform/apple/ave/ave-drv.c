@@ -242,12 +242,41 @@ static const struct ave_variant ave_t8122 = {
 };
 
 /*
+ * The M4 (T8132) with the 26.6.2 (25G83) stub: the bootloader preloads TEXT
+ * 0x148000 and DATA 0x12c000, TEXT CRC 9308d2ab (encoder firmware 9003.78.0)
+ * with the per-boot word at 0x4224 zeroed. The MacBook Air (J713) has read
+ * that CRC with the word as loaded on every boot so far; on the Mac mini
+ * (J773g) the word differs per boot. The capability table in that TEXT has
+ * device 26, type 24 as its default target: with the M4 Pro's coprocessor
+ * and start it boots as device 26, takes handshake type 24 and speaks the
+ * 9003.78.0 command layout.
+ */
+static const struct ave_fw_build ave_t8132_25g83_builds[] = {
+	{ "25G83", 0x148000, 0x12c000, AVE_FW_TEXT_CRC_T8132_25G83, 0x4224 },
+};
+
+static const struct ave_variant ave_t8132_25g83 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t8132_25g83_builds,
+	.build_count = ARRAY_SIZE(ave_t8132_25g83_builds),
+	.boot_device_id = 26,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 24,
+	.lfs_ref_scale = 2,
+	.boot_qualified = true,
+};
+
+/*
  * The M4 (T8132) with the macOS 27.2 (26B123) stub: the bootloader preloads
  * TEXT 0x154000 and DATA 0x12c000, TEXT CRC 99fc929a with the per-boot word
  * at 0x4224 zeroed. Some loaders leave that word zero (the MacBook Air, J713),
  * others set it on every boot (the Mac mini, J773g, raw CRC f641c64b), so an
  * unknown CRC is retried with it zeroed. The coprocessor and its start are
  * the M4 Pro's; this build boots as device 23 and takes handshake type 23.
+ * The 26.6.2 stub's build, selected by its segment sizes, is ave_t8132_25g83.
  */
 static const struct ave_fw_build ave_t8132_builds[] = {
 	{ "26B123", 0x154000, 0x12c000, AVE_FW_TEXT_CRC_T8132_26B123, 0x4224 },
@@ -265,6 +294,7 @@ const struct ave_variant ave_t8132 = {
 	.device_type = 23,
 	.lfs_ref_scale = 2,
 	.boot_qualified = true,
+	.next_build = &ave_t8132_25g83,
 };
 
 static const struct ave_variant ave_t8140 = {
@@ -294,10 +324,11 @@ static const struct ave_variant ave_t8140 = {
 static const struct ave_fw_build ave_t6050_builds[] = {
 	{ "26A428", 0x154000, 0x134000, AVE_FW_TEXT_CRC_T6050_26A428, 0x4224 },
 	/*
-	 * macOS 27.3 beta 1 (iBoot 20457.60.65): TEXT is 0x4000 larger, DATA
-	 * keeps its size. It starts as 26A428 does and takes 26A428's command
-	 * layout (ave_layout_for_crc()).
+	 * 26B123 and 26C5035: TEXT is 0x4000 larger, DATA keeps its size.
+	 * Both start as 26A428 does and take 26A428's command layout
+	 * (ave_layout_for_crc()).
 	 */
+	{ "26B123", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B123 },
 	{ "26C5035", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26C5035 },
 	/* macOS 27.2: 26A428's command layout, as the 27.2 build of the M5 (T8142). */
 	{ "26B8125", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B8125 },
@@ -585,7 +616,10 @@ static int ave_map_dapf(struct ave_dev *ave, struct device_node *dart)
 	if (idx < 0)
 		return 0;
 	if (ave->dapf) {
-		dev_warn(ave->dev, "%pOF: a second DART filter; keeping the first\n", dart);
+		/* A DART that carries several of our streams comes up once per stream. */
+		if (of_address_to_resource(dart, idx, &res) || res.start != ave->dapf_phys)
+			dev_warn(ave->dev, "%pOF: a second DART filter; keeping the first\n",
+				 dart);
 		return 0;
 	}
 	if (of_address_to_resource(dart, idx, &res) ||

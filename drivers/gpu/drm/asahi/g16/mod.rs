@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 //! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123).
+//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -15,9 +15,10 @@
 //!
 //! # Plugging into the shared driver
 //!
-//! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030` and `apple,agx-t8122`. T6030 and
-//!   T8122 select this backend through the boot loader's handoff (marker, layout and, on
-//!   T8122, `apple,firmware-compat` 27.2; see [`adt::claims`]). Probe links a handed-over
+//! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030`, `apple,agx-t6031` and
+//!   `apple,agx-t8122`. T6030, T6031 and T8122 select this backend through the boot loader's
+//!   handoff (marker, layout and, on T6031 and T8122, `apple,firmware-compat` 27.2; see
+//!   [`adt::claims`]). Probe links a handed-over
 //!   native display and, on T8132, the PMP supplier before booting firmware. It calls
 //!   [`crate::driver::AsahiPlatformDriver::probe_g16`].
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
@@ -103,7 +104,7 @@ pub(crate) const DRIVER_NAME: &CStr = c_str!("aurora-g16");
 pub(crate) use hw::Config;
 
 /// OF match table of the G16 platform driver.
-const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
+const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 4> =
     kernel::device_id::IdArray::new([
         (
             of::DeviceId::new(c_str!("apple,agx-t8132")),
@@ -112,6 +113,10 @@ const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
         (
             of::DeviceId::new(c_str!("apple,agx-t6030")),
             &&hw::t6030::CONFIG,
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,agx-t6031")),
+            &&hw::t6031::CONFIG,
         ),
         (
             of::DeviceId::new(c_str!("apple,agx-t8122")),
@@ -127,6 +132,7 @@ kernel::of_device_table!(
     [
         of::DeviceId::new(c_str!("apple,agx-t8132")),
         of::DeviceId::new(c_str!("apple,agx-t6030")),
+        of::DeviceId::new(c_str!("apple,agx-t6031")),
         of::DeviceId::new(c_str!("apple,agx-t8122")),
     ]
 );
@@ -293,20 +299,22 @@ pub(crate) struct Shared {
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
     /// registers and nothing is published.
     pub(crate) sleeping: AtomicBool,
+    /// Kept stopped after a real dark wake while the system suspends again.
+    sleep_dark_held: AtomicBool,
     /// Firmware recovery is active under `Shared::state` (may sleep up to 1000 ms).
     pub(crate) recovering: AtomicBool,
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) has been quarantined.
     pub(crate) base_compute_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: AtomicU32,
+    pub(crate) quarantined_compute_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) quarantined_compute_uma_mask: AtomicU32,
     /// Round-robin cursor assigning each non-SCS compute VM a slot in `0..COMPUTE_UMA_SLOTS`.
     pub(crate) next_compute_uma_slot: AtomicU32,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: Arc<[AtomicU32; hw::sizes::COMPUTE_UMA_SLOTS]>,
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) has been quarantined.
-    pub(crate) base_render_quarantined: AtomicBool,
+    /// Bitmask of permanently quarantined device-wide render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) quarantined_render_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) quarantined_pb_mask: AtomicU32,
     /// Round-robin cursor assigning each rendering VM a `[home, alt]` pair in `0..WARM_PB_SLOTS`.
@@ -618,6 +626,8 @@ pub(crate) struct Firmware {
 /// A G16 GPU.
 pub(crate) struct Gpu {
     cfg: &'static Config,
+    /// The firmware interface of the running firmware.
+    abi: hw::FwAbi,
     /// Identification read at boot.
     pub(crate) id: regs::Identity,
     /// Highest firmware performance state, kHz.
@@ -643,8 +653,9 @@ impl Gpu {
         res: shared_regs::G16Resources,
     ) -> Result<Arc<Gpu>> {
         // Admission (probe-time checks), then the firmware start to READY.
-        let power = power::Power::new(dev.as_ref().as_ref())?;
+        let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -687,13 +698,14 @@ impl Gpu {
                 rtkit_buffer: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
+                sleep_dark_held: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
-                quarantined_compute_mask: AtomicU32::new(0),
+                quarantined_compute_mask: AtomicU64::new(0),
                 quarantined_compute_uma_mask: AtomicU32::new(0),
                 next_compute_uma_slot: AtomicU32::new(0),
                 compute_uma_slot_users,
-                base_render_quarantined: AtomicBool::new(false),
+                quarantined_render_mask: AtomicU64::new(0),
                 quarantined_pb_mask: AtomicU32::new(0),
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
@@ -720,10 +732,14 @@ impl Gpu {
         let booted = boot::start(admitted, dev, cfg, &shared)?;
         let uat = booted.session.uat();
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
+        let abi = booted.init.abi;
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
         let firmware = Firmware::start_backend(dev, cfg, booted, &shared, power)?;
         let vms = firmware.vms.clone();
         *shared.state.lock() = Some(firmware);
+        // The PMP's request for the GPU while its firmware runs, where the device tree names
+        // one: macOS holds it from its GPU's start (T6030 PTD request bit 4).
+        shared.pmp_request(true);
         // The engine's statistics file (a debugfs failure does not fail the probe).
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
@@ -731,6 +747,7 @@ impl Gpu {
         let gpu = Arc::new(
             Gpu {
                 cfg,
+                abi,
                 id,
                 max_frequency_khz,
                 ids: Default::default(),
@@ -741,6 +758,14 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if sample_at_startup {
+            gpu.shared.poll_now();
+        }
+        if cfg.deep_sleep {
+            if let Err(error) = sleep::register_pm_notify(&gpu.shared) {
+                dev_warn!(dev.as_ref(), "G16: no sleep PM notifier ({:?})\n", error);
+            }
+        }
         Ok(gpu)
     }
 
@@ -782,7 +807,14 @@ impl Firmware {
             let recovery = recovery::Recovery::new()?;
             let render_cmds = resources::RenderCmds::new()?;
             let compute_cmds = resources::ComputeCmds::new()?;
-            let private_factory = booted.objects.private_factory(render_cmds, compute_cmds);
+            let render_uma_pool = resources::RenderUmaPool::new()?;
+            let pb_record_pool = resources::PbRecordPool::new()?;
+            let private_factory = booted.objects.private_factory(
+                render_cmds,
+                compute_cmds,
+                render_uma_pool,
+                pb_record_pool,
+            );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
             Ok((graph, private_factory, slots, pools, vms, engine, recovery, slot))
@@ -841,6 +873,10 @@ impl Firmware {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         self.shared.syncobj_wait_hint()
     }
