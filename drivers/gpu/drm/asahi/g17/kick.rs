@@ -741,10 +741,7 @@ impl Queue {
                         Some(alias),
                     ));
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = error;
-                }
+                Ok(None) | Err(_) => {}
             }
         }
         let (vm, status) = (client.id(), client.status().cloned());
@@ -756,10 +753,7 @@ impl Queue {
             mmu::UAT_PGSZ as u64,
             mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
-        )
-        .map_err(|error| {
-            error
-        })?;
+        )?;
         let mut range = alloc.uat.kernel_lower_dynamic_range();
         let (low, client) = loop {
             let low = high
@@ -768,10 +762,7 @@ impl Queue {
                     range.clone(),
                     mmu::UAT_PGSZ as u64,
                     mmu::PROT_GPU_SHARED_RW,
-                )
-                .map_err(|error| {
-                    error
-                })?;
+                )?;
             let end = low
                 .iova()
                 .checked_add(KICK_RING_SIZE as u64)

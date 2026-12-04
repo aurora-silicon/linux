@@ -1283,9 +1283,7 @@ impl VmInner {
         // the reserved shared-L2; only final leaf stores below already linked L3s are live.
         self.page_table.prepare_driver_map(node.start()..end)?;
         let uat_inner = self.uat_inner.clone();
-        let handoff = uat_inner.lock_m4_upper(self.is_kernel).map_err(|error| {
-            error
-        })?;
+        let handoff = uat_inner.lock_m4_upper(self.is_kernel)?;
         // Refuse a range holding another mapping's leaves before writing anything: the
         // discard below clears the whole range.
         if let Err(error) = self.page_table.ensure_unmapped(node.start()..end) {
@@ -3171,18 +3169,12 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency().map_err(|error| {
-            error
-        })?;
+        let _residency = self.enter_residency()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
-            let binding = self.device_binding.enter().map_err(|error| {
-                error
-            })?;
+            let binding = self.device_binding.enter()?;
             let dev = binding.device();
-            let lease = crate::gem::held_sg_table(gem, dev).map_err(|error| {
-                error
-            })?.into_lease();
+            let lease = crate::gem::held_sg_table(gem, dev)?.into_lease();
             let bo = self.gpuvm.obtain(
                 gem,
                 pin_init!(VmBoData {
