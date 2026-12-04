@@ -2373,6 +2373,14 @@ impl SepData {
                 e
             );
         }
+        if let Err(e) = self.register_pnon() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{}: {:?}\n",
+                crate::pnon_dev::DEVICE_NAME,
+                e
+            );
+        }
         if let Err(e) = self.register_key() {
             dev_err_ratelimited!(
                 self.dev,
@@ -5910,7 +5918,16 @@ impl SepData {
         bio::require_admin()?;
         bio::validate_enrol_start_arg(arg)?;
         self.require_linux_bio_lane()?;
-        if !bio::idle_for_mutation(&self.bio_session.lock()) { return Err(EBUSY); }
+        {
+            // When fprintd checks for a duplicate before an enrolment, it
+            // identifies the finger first. A no-match is reported before the
+            // verify worker saves the lockout record and collects the
+            // background result, so wait it out as ENROL_START does instead
+            // of refusing the enrolment with EBUSY.
+            let mut session = self.bio_session.lock();
+            self.wait_for_worker_exit(&mut session, false)?;
+            if !bio::idle_for_mutation(&session) { return Err(EBUSY); }
+        }
         if !sensor::is_bound() { return Err(ENODEV); }
         if !self.xart_writable() { return Err(EROFS); }
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;
