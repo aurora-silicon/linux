@@ -308,7 +308,8 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	struct nvkm_iccsense *icc = device->iccsense;
 	ktime_t now = ktime_get();
 	s64 delta_ms;
-	u32 dt_ms, sustained, floor_khz;
+	u32 sustained, floor_khz;
+	bool use_sensor;
 
 	if (!clk->hw_max_khz)
 		return;
@@ -317,21 +318,30 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		clk->pwr_cap_khz = clk->hw_max_khz;
 
 	delta_ms = clk->pwr_last_tick ? ktime_ms_delta(now, clk->pwr_last_tick) : 0;
-	if (!force_poll && delta_ms < 500)
-		return;
+	use_sensor = clk->pwr_sensor_ok && icc && icc->data_valid &&
+		     !list_empty(&icc->rails) && icc->power_w_max;
 
-	dt_ms = (delta_ms > 0)
-		? (u32)min_t(s64, delta_ms, GP100_PWR_MAX_TICK_MS)
-		: 0;
-	clk->pwr_last_tick = now;
+	if (use_sensor) {
+		if (!force_poll && delta_ms < 500)
+			return;
+		clk->pwr_last_tick = now;
+	} else {
+		if (!clk->pwr_last_tick) {
+			clk->pwr_last_tick = now;
+			return;
+		}
+		if (delta_ms <= 0)
+			return;
+		clk->pwr_last_tick = ktime_add_ms(clk->pwr_last_tick,
+						  (u64)delta_ms);
+	}
 
 	sustained = gp100_clk_sustained_cap_khz(clk);
 	floor_khz = gp100_clk_lowest_opp_khz(clk->sppll0_khz);
 	if (!floor_khz)
 		floor_khz = GP100_GPC2CLK_MIN_KHZ;
 
-	if (clk->pwr_sensor_ok && icc && icc->data_valid &&
-	    !list_empty(&icc->rails) && icc->power_w_max) {
+	if (use_sensor) {
 		int uw = nvkm_iccsense_read_all(icc);
 
 		if (uw >= 0) {
@@ -385,21 +395,28 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 			nvkm_warn(subdev,
 				  "power sensor read failed (%d); switching to sensorless VBIOS base cap\n",
 				  uw);
+		return;
 	}
 
 	/*
 	 * Without a readable board power sensor (e.g., when firmware locks
 	 * the I2C power-sensor bus against Level-0 writes), allow short burst
 	 * boost above VBIOS base and cap sustained load back to the VBIOS
-	 * base point (lowering both frequency and Vcore). Recharge the burst
-	 * window only after load drops back to idle/low clocks (<= SPPLL0).
+	 * base point (lowering both frequency and Vcore). Charge full elapsed
+	 * boost time up to the remaining budget so delayed guard work cannot
+	 * undercount sustained boost; recharge only at idle/low clocks
+	 * (<= SPPLL0), bounded per tick.
 	 */
 	if (!sustained || clk->hw_max_khz <= sustained)
 		return;
 
 	if (clk->cur_khz > sustained) {
-		clk->boost_accum_ms = min(clk->boost_accum_ms + dt_ms,
-					  GP100_PWR_SENSORLESS_BOOST_MS);
+		u32 remain = GP100_PWR_SENSORLESS_BOOST_MS -
+			     min(clk->boost_accum_ms,
+				 GP100_PWR_SENSORLESS_BOOST_MS);
+		u32 charge_ms = (u32)min_t(s64, delta_ms, remain);
+
+		clk->boost_accum_ms += charge_ms;
 		if (clk->boost_accum_ms >= GP100_PWR_SENSORLESS_BOOST_MS &&
 		    !clk->pwr_sustained_capped) {
 			clk->pwr_sustained_capped = true;
@@ -410,8 +427,11 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 					  sustained / 2000);
 		}
 	} else if (clk->cur_khz <= clk->sppll0_khz) {
-		if (clk->boost_accum_ms > dt_ms) {
-			clk->boost_accum_ms -= dt_ms;
+		u32 recharge_ms = (u32)min_t(s64, delta_ms,
+					     GP100_PWR_MAX_TICK_MS);
+
+		if (clk->boost_accum_ms > recharge_ms) {
+			clk->boost_accum_ms -= recharge_ms;
 		} else {
 			clk->boost_accum_ms = 0;
 			if (clk->pwr_sustained_capped) {
@@ -1637,6 +1657,7 @@ gp100_clk_fini(struct nvkm_clk *base)
 	clk->boost_accum_ms = 0;
 	clk->pwr_sustained_capped = false;
 	clk->pwr_cap_khz = clk->hw_max_khz;
+	clk->pwr_last_tick = 0;
 	mutex_unlock(&clk->lock);
 	gp100_clk_restore_boot(clk);
 }
