@@ -236,6 +236,22 @@ static void surfaces(void)
     frame.backing_size=0x4000000;
     frame.width--; assert(dcp_m4_frame_check(&frame) == -EINVAL); frame.width++;
     assert(!dcp_m4_frame_check(&frame));
+    struct dcp_m4_frame ext = {
+        .dva=0x10000004000ULL, .backing_size=0x4000000,
+        .width=3840, .height=2160, .stride=15360, .format=DCP_M4_XRGB8888,
+    };
+    assert(!dcp_m4_frame_check_ext(&ext));
+    ext.width=5120; ext.height=2160; ext.stride=20480;
+    ext.backing_size=(u64)ext.stride*ext.height;
+    assert(!dcp_m4_frame_check_ext(&ext));
+    ext.height=2880; ext.backing_size=(u64)ext.stride*ext.height;
+    assert(!dcp_m4_frame_check_ext(&ext));
+    ext.backing_size--; assert(dcp_m4_frame_check_ext(&ext) == -EINVAL); ext.backing_size++;
+    ext.width=5121; ext.stride=20544; ext.backing_size=(u64)ext.stride*ext.height;
+    assert(dcp_m4_frame_check_ext(&ext) == -EINVAL);
+    ext.width=5120; ext.height=2881; ext.stride=20480; ext.backing_size=(u64)ext.stride*ext.height;
+    assert(dcp_m4_frame_check_ext(&ext) == -EINVAL);
+    ext.width=0; ext.height=2160; assert(dcp_m4_frame_check_ext(&ext) == -EINVAL);
     u64 start=0, length=0;
     assert(!dcp_m4_extent_add(&start, &length, DCP_M4_SCANOUT_BASE, 0x4000));
     assert(!dcp_m4_extent_add(&start, &length, DCP_M4_SCANOUT_BASE+0x4000, 0x4000));
@@ -277,6 +293,46 @@ static void deadline(void)
 }
 
 int main(void) { completion(); routes(); surfaces(); deadline(); return 0; }
+'''
+
+
+def notch(root):
+    # A notch-free frame (dcp-notch.h) on the J713 panel profile: 64 rows
+    # shorter, scanned out 64 rows down; the full frame stays at row 0.
+    return production(root) + r'''
+int main(void)
+{
+    static unsigned char swap[0x1bd8];
+    struct dcp_m4_frame f;
+    u64 dva = 0x10000100000ULL, size = 0x2000000;
+
+    assert(!dcp_m4_direct_frame_at(&f, dva, size, 2560, 1600, 10240, false, 64));
+    assert(f.dst_y == 64 && f.height == 1600);
+    assert(!dcp_m4_swap_encode_full(swap, sizeof(swap), 7, true, &f, NULL, 0, false, 0,
+                                    dcp_m4_frame_check));
+    /* Source w,h then destination x,y,w,h of surface 0. */
+    assert(get_unaligned_le32(swap + 0xb4) == 2560 && get_unaligned_le32(swap + 0xb8) == 1600);
+    assert(get_unaligned_le32(swap + 0x10c) == 0 && get_unaligned_le32(swap + 0x110) == 64);
+    assert(get_unaligned_le32(swap + 0x114) == 2560 && get_unaligned_le32(swap + 0x118) == 1600);
+
+    assert(!dcp_m4_direct_frame(&f, dva, size, 2560, 1664, 10240, false) && f.dst_y == 0);
+    assert(!dcp_m4_swap_encode_full(swap, sizeof(swap), 8, true, &f, NULL, 0, false, 0,
+                                    dcp_m4_frame_check));
+    assert(get_unaligned_le32(swap + 0x110) == 0 && get_unaligned_le32(swap + 0x118) == 1664);
+
+    /* Frame and offset must cover the panel exactly, within the notch bound. */
+    assert(dcp_m4_direct_frame(&f, dva, size, 2560, 1600, 10240, false) == -EINVAL);
+    assert(dcp_m4_direct_frame_at(&f, dva, size, 2560, 1600, 10240, false, 63) == -EINVAL);
+    assert(dcp_m4_direct_frame_at(&f, dva, size, 2560, 1664, 10240, false, 64) == -EINVAL);
+    assert(dcp_m4_direct_frame_at(&f, dva, size, 2560, 1500, 10240, false, 164) == -EINVAL);
+    /* An external frame has no notch. */
+    f = (struct dcp_m4_frame){ .dva = dva, .backing_size = size, .width = 1920, .height = 1080,
+                               .stride = 7680, .format = DCP_M4_XRGB8888 };
+    assert(!dcp_m4_frame_check_ext(&f));
+    f.dst_y = 1;
+    assert(dcp_m4_frame_check_ext(&f) == -EINVAL);
+    return 0;
+}
 '''
 
 
@@ -652,6 +708,127 @@ int main(void)
 '''
 
 
+def ext_wake(root):
+    """The stop and retained wake of an external DCP: the firmware keeps its
+    AFK session, so the DPTX ports stay and the wake waits for no announcement."""
+    backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    return PREFIX + r'''
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define dev_dbg(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_err(d,...) ((void)(d),(void)fprintf(stderr,__VA_ARGS__))
+#define spin_lock_irqsave(p,f) do { (void)(p); (f)=0; } while(0)
+#define spin_unlock_irqrestore(p,f) do { (void)(p); (void)(f); } while(0)
+#define lockdep_assert_held(l) ((void)(l))
+#define DCP_M4_EXT_AFK_SLOTS 33
+typedef u32 __le32;
+typedef int64_t s64;
+typedef s64 ktime_t;
+static ktime_t clock_ns;
+static ktime_t ktime_get(void) { return clock_ns += 1000; }
+static s64 ktime_us_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000; }
+struct device { int unused; };
+struct apple_rtkit { int unused; };
+struct apple_dart_cio { int unused; };
+struct apple_dcp_afkep { int unused; };
+struct dptx_port { bool enabled,connected; void *service; };
+struct apple_dcp { bool t8132_release_late; struct dptx_port dptxport[2]; struct apple_dcp_afkep *dptxep; };
+struct dcp_m4_runtime { unsigned count; bool ext_qn; };
+struct iomfb_m4 {
+    struct apple_dcp *owner;
+    struct device *dev;
+    struct apple_rtkit *rtkit;
+    struct dcp_m4_runtime *runtime;
+    struct apple_dcp_afkep *probe_ep[32];
+    struct apple_dart_cio *ext_darts[2];
+    void *ext_avserv;
+    int lock,state_lock,error;
+    struct { unsigned calls; } transaction;
+    bool gated,ext_stopped,ext_idle_stopped,ext_dart_down;
+    u64 gate_cycles;
+    s64 gate_off_us,gate_on_us;
+};
+static char steps[512];
+static void trace(const char *s) { strcat(steps,s); strcat(steps," "); }
+static bool tx_open=true,rx_open=true,wake_fails;
+static void dcp_m4_failed(struct iomfb_m4 *d,int error) { if(!d->error) d->error=error; }
+static int dcp_m4_runtime_live(struct dcp_m4_runtime *r) { (void)r; return 0; }
+static int dcp_m4_runtime_call(struct dcp_m4_runtime *r,unsigned method,bool remote,
+    const void *in,u32 in_size,void *out,u32 out_size)
+{ (void)r;(void)remote;(void)in;(void)in_size;(void)out;(void)out_size; assert(method==500); trace("A500"); return 0; }
+static int dcp_m4_runtime_drain(struct dcp_m4_runtime *r,unsigned n) { (void)r;(void)n; return 0; }
+static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r) { (void)r; }
+static struct apple_dcp_afkep *iomfb_m4_ext_afk_ep(struct iomfb_m4 *d,unsigned i) { return i==32?d->owner->dptxep:d->probe_ep[i]; }
+static int iomfb_m4_ext_afk_pause_tx(struct iomfb_m4 *d,unsigned *n) { (void)d; tx_open=false; *n=DCP_M4_EXT_AFK_SLOTS; return 0; }
+static int iomfb_m4_ext_afk_open_tx(struct iomfb_m4 *d,unsigned n,bool ungate) { (void)n; tx_open=true; if(ungate) d->gated=false; return 0; }
+static int iomfb_m4_ext_afk_recheck(struct iomfb_m4 *d) { (void)d; return 0; }
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *d) { (void)d; return 0; }
+static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *d) { (void)d; rx_open=false; }
+static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *d,bool replay) { (void)d; assert(replay); rx_open=true; }
+static void afk_compact_orphans_drop(struct apple_dcp_afkep *e) { (void)e; }
+static void afk_compact_rx_reset(struct apple_dcp_afkep *e) { (void)e; }
+static void afk_flush_rx(struct apple_dcp_afkep *e) { (void)e; }
+static int apple_rtkit_idle(struct apple_rtkit *r) { (void)r; trace("idle"); return 0; }
+static void apple_rtkit_hold_rx(struct apple_rtkit *r) { (void)r; }
+static void apple_rtkit_resume_rx(struct apple_rtkit *r) { (void)r; }
+static int apple_rtkit_poll(struct apple_rtkit *r) { (void)r; return 0; }
+static void apple_rtkit_flush_rx(struct apple_rtkit *r) { (void)r; }
+static int apple_rtkit_wake(struct apple_rtkit *r) { (void)r; return 0; }
+static int iomfb_m4_cpu_run(struct iomfb_m4 *d,bool run) { (void)d; trace(run?"run":"stop"); return 0; }
+static int iomfb_m4_cpu_start(void *d) { return iomfb_m4_cpu_run(d,true); }
+static int apple_rtkit_wake_retained(struct apple_rtkit *r,int (*start)(void *),void *ctx)
+{ (void)r; assert(!rx_open && !tx_open); trace("wake"); return wake_fails?-ETIMEDOUT:start(ctx); }
+static int apple_pmgr_ps_consumer_check(struct device *d) { (void)d; return 0; }
+static int apple_pmgr_ps_consumer_off(struct device *d) { (void)d; trace("cpu-off"); return 0; }
+static int apple_pmgr_ps_consumer_on(struct device *d) { (void)d; trace("cpu-on"); return 0; }
+static bool apple_pmgr_ps_consumer_is_off(struct device *d) { (void)d; return true; }
+static int apple_dart_cio_prepare(struct apple_dart_cio *d) { (void)d; return 0; }
+static int apple_dart_cio_prepare_runtime(struct apple_dart_cio *d) { (void)d; return 0; }
+static int iomfb_m4_ext_dart_off(struct apple_dart_cio *d) { (void)d; trace("dart-off"); return 0; }
+static int apple_dart_cio_on(struct apple_dart_cio *d) { (void)d; trace("dart-on"); return 0; }
+static int apple_dart_cio_finish(struct apple_dart_cio *d) { (void)d; return 0; }
+''' + '\n'.join(block(backend, name) for name in (
+        'static int iomfb_m4_ext_reset_finish(', 'static int iomfb_m4_ext_stop(',
+        'static int iomfb_m4_ext_start(')) + r'''
+int main(void)
+{
+    struct apple_dcp_afkep ep={0};
+    struct apple_dcp owner={.dptxep=&ep,.dptxport[0]={.enabled=true,.service=&ep}};
+    struct device dev={0};
+    struct apple_rtkit rtk={0};
+    struct apple_dart_cio darts[2]={{0}};
+    struct dcp_m4_runtime r={0};
+    struct iomfb_m4 dcp={.owner=&owner,.dev=&dev,.rtkit=&rtk,.runtime=&r,
+                         .ext_darts={&darts[0],&darts[1]},.ext_dart_down=true};
+
+    /* Idle, then a deep sleep: no service is announced during either wake. */
+    for(int runtime=1;runtime>=0;runtime--) {
+        steps[0]=0;
+        assert(!iomfb_m4_ext_stop(&dcp,runtime));
+        assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off "));
+        assert(dcp.ext_stopped && dcp.gated && dcp.ext_idle_stopped==runtime && !tx_open);
+        assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
+        steps[0]=0;
+        assert(!iomfb_m4_ext_start(&dcp,runtime));
+        assert(!strcmp(steps,"cpu-on dart-on dart-on wake run "));
+        assert(!dcp.ext_stopped && !dcp.gated && !dcp.ext_idle_stopped && !dcp.error);
+        assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
+        assert(tx_open && rx_open);
+    }
+    /* A wake that fails still ends the session. */
+    assert(!iomfb_m4_ext_stop(&dcp,true));
+    wake_fails=true;
+    assert(iomfb_m4_ext_start(&dcp,true)==-ETIMEDOUT);
+    assert(dcp.error==-ETIMEDOUT && dcp.gated && !tx_open && !rx_open);
+    puts("PASS an external DCP's DPTX ports stay across its stop and retained wake, idle or asleep");
+    return 0;
+}
+'''
+
+
 def blank(root):
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
     backlight = (root / APPLE / 'dcp_backlight.c').read_text()
@@ -664,6 +841,10 @@ def blank(root):
                      '{ (void)dcp; return false; }\n' +
                      block(backlight, 'static bool dcp_backlight_presents_nits(') +
                      '\n' + functions)
+    # The panel LED trigger (apple::logo) is not part of the blank path under test.
+    if 'static void dcp_panel_led_update(' in backlight:
+        functions = ('static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit) '
+                     '{ (void)dcp; (void)lit; }\n' + functions)
     return production(root) + r'''
 #define min(x,y) ((x)<(y)?(x):(y))
 static u64 div_u64(u64 x,u32 y) { return x/y; }
@@ -770,7 +951,8 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     return 0;
 }
 ''' + functions + '\n' + '\n'.join(block(backend, name) for name in (
-        'static int iomfb_m4_swap(', 'int iomfb_m4_present(', 'int iomfb_m4_blank(')) + r'''
+        'static int iomfb_m4_swap(', 'int iomfb_m4_present_at(', 'int iomfb_m4_present(',
+        'int iomfb_m4_blank(')) + r'''
 int main(void)
 {
     for(order=0;order<2;order++) {
