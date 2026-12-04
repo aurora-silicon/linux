@@ -223,8 +223,168 @@
 	status = "okay";
 };
 
-/* The boot NOR (NVRAM) and the PMGR block, as on J873. */
+/* The boot NOR (NVRAM), PMGR block, and ANS2 NVMe, as on J873. */
 #include "t8152-j873-qspi.dtsi"
+#include "t8152-j873-nvme.dtsi"
+
+&dwc3_0_dart {
+	reg = <0x4 0x03020000 0x0 0x20000>;
+	power-domains = <&ps_atc0_usb>;
+	status = "okay";
+};
+
+&dwc3_1_dart {
+	reg = <0x4 0x0b020000 0x0 0x20000>;
+	power-domains = <&ps_atc1_usb>;
+	status = "okay";
+};
+
+&dwc3_3_dart {
+	reg = <0x4 0x13020000 0x0 0x20000>;
+	power-domains = <&ps_atc3_usb>;
+	status = "okay";
+};
+
+&{/soc} {
+	/*
+	 * ATC USB power domains for the three exposed Type-C ports (usb-drd0,
+	 * usb-drd1, usb-drd3). Kept on to preserve the loader's USB2 host PHY
+	 * setup until T8152 Type-C/USB3 PHY bring-up is described for J804.
+	 */
+	pmgr_atc: power-management@308290000 {
+		compatible = "apple,t8152-pmgr", "apple,t8103-pmgr",
+			     "syscon", "simple-mfd";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		reg = <0x3 0x08290000 0x0 0x1000>;
+
+		ps_atc0_usb_aon: power-controller@100 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x100 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc0_usb_aon";
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc0_usb: power-controller@120 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x120 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc0_usb";
+			power-domains = <&ps_atc0_usb_aon>;
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc1_usb_aon: power-controller@140 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x140 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc1_usb_aon";
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc1_usb: power-controller@160 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x160 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc1_usb";
+			power-domains = <&ps_atc1_usb_aon>;
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc3_usb_aon: power-controller@1c0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x1c0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc3_usb_aon";
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc3_usb: power-controller@1e0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x1e0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc3_usb";
+			power-domains = <&ps_atc3_usb_aon>;
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+	};
+
+	dwc3_0_dart_1: iommu@403040000 {
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x4 0x03040000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1608 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+
+	usb0: usb@402430000 {
+		compatible = "apple,t8152-dwc3";
+		reg = <0x4 0x02430000 0x0 0xcd00>;
+		interrupts = <AIC_IRQ 1621 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		iommus = <&dwc3_0_dart 0>, <&dwc3_0_dart_1 1>;
+		power-domains = <&ps_atc0_usb>;
+		snps,dis_u2_susphy_quirk;
+		snps,dis_u3_susphy_quirk;
+	};
+
+	dwc3_1_dart_1: iommu@40b040000 {
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x4 0x0b040000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1679 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+	};
+
+	usb1: usb@40a430000 {
+		compatible = "apple,t8152-dwc3";
+		reg = <0x4 0x0a430000 0x0 0xcd00>;
+		interrupts = <AIC_IRQ 1692 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		iommus = <&dwc3_1_dart 0>, <&dwc3_1_dart_1 1>;
+		power-domains = <&ps_atc1_usb>;
+		snps,dis_u2_susphy_quirk;
+		snps,dis_u3_susphy_quirk;
+	};
+
+	dwc3_3_dart_1: iommu@413040000 {
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x4 0x13040000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1821 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc3_usb>;
+	};
+
+	usb3: usb@412430000 {
+		compatible = "apple,t8152-dwc3";
+		reg = <0x4 0x12430000 0x0 0xcd00>;
+		interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		iommus = <&dwc3_3_dart 0>, <&dwc3_3_dart_1 1>;
+		power-domains = <&ps_atc3_usb>;
+		snps,dis_u2_susphy_quirk;
+		snps,dis_u3_susphy_quirk;
+	};
+};
 
 &pmgr {
 	/* On at handoff; the I2C controllers below hang off it. */
