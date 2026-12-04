@@ -179,6 +179,7 @@ pub(super) struct InitData {
     /// The lowest effort that keeps work above the base performance state
     /// ([`active_effort`]); zero on M5, which has no such table.
     active_effort: u32,
+    coarse_base_opp: bool,
     /// The M5 firmware build's layout, where [`Self::m5`].
     graph: &'static super::fw::m5::initdata::Graph,
     /// Power-policy layout of the M5 firmware build.
@@ -424,6 +425,7 @@ impl InitData {
             m5: false,
             v26b123: false,
             active_effort: 0,
+            coarse_base_opp: false,
             graph: &super::fw::m5::initdata::M5_GRAPH,
             m5_policy: &crate::g17::fw::m5::initdata::M5_26A428_POLICY,
             m5_status_config: &crate::g17::fw::m5::initdata::M5_26A428_STATUS_CONFIG,
@@ -1492,7 +1494,8 @@ impl InitData {
         if variant.graph == super::fw::variant::InitGraph::V25G83 {
             return self.build_25g83(env, cfg, metrics, active_cores, variant);
         }
-        self.active_effort = active_effort(&Self::opps(dev, cfg.opps, clusters)?, cfg.perf()?)?;
+        (self.active_effort, self.coarse_base_opp) =
+            active_effort(&Self::opps(dev, cfg.opps, clusters)?, cfg.perf()?)?;
         self.map_register_windows(env, cfg.windows)?;
         let tables = self.build_descriptor_tables(env, abi::private::SIZE)?;
         self.build_render_free_lists(env)?;
@@ -1969,6 +1972,10 @@ impl InitData {
         self.m5
     }
 
+    pub(super) fn uses_base_for_light_work(&self) -> bool {
+        !self.m5 && self.coarse_base_opp
+    }
+
     /// The effort value the firmware is given for a requested `effort`. The firmware takes the
     /// effort as a floor for its performance state, as a fraction of the top state's frequency
     /// (16.16); without one, its own controller raises the state for work that queues up behind
@@ -1994,6 +2001,10 @@ impl InitData {
     /// render waiter doesn't tell paced work from a submit-and-wait loop, because paced work has
     /// one too (the compositor, or the next frame's fence); pure-compute waiters exclude paced
     /// render compositors.
+    ///
+    /// A large jump from the base OPP can hold the GPU at a much higher clock
+    /// for light compositing. Let firmware choose the frequency for this work
+    /// while keeping the requested effort for bound work and compute waiters.
     pub(super) fn submission_effort(
         &self,
         effort: u32,
@@ -2006,6 +2017,8 @@ impl InitData {
         }
         if bound || compute_waited {
             effort
+        } else if self.uses_base_for_light_work() {
+            0
         } else {
             effort.min(self.active_effort)
         }
@@ -2528,8 +2541,10 @@ impl InitData {
 /// table the firmware is given: the frequency of the first state above the base as a fraction
 /// of the top state's (16.16, rounded up). The base state is the one the table's B curve gives
 /// no relative performance (on T6040 the boot loader's `apple,perf-base-pstate`); the firmware
-/// powers the GPU up in it.
-pub(super) fn active_effort(opps: &[abi::Opp], perf: &abi::PerfConfig) -> Result<u32> {
+/// powers the GPU up in it. The second result reports a jump of at least 50%
+/// from the base to the next state, as on tables with no intermediate rung
+/// between 338 and 618 MHz.
+pub(super) fn active_effort(opps: &[abi::Opp], perf: &abi::PerfConfig) -> Result<(u32, bool)> {
     let base = perf.relative_b.iter().skip(1).take_while(|&&value| value == 0).count();
     let frequency = |state: usize| -> Result<u64> {
         let index = usize::from(*perf.states_a.get(state).ok_or(EINVAL)?);
@@ -2540,7 +2555,10 @@ pub(super) fn active_effort(opps: &[abi::Opp], perf: &abi::PerfConfig) -> Result
         return Err(EINVAL);
     }
     let effort = (active * u64::from(super::power::FULL_EFFORT)).div_ceil(top);
-    u32::try_from(effort).map_err(|_| EINVAL)
+    let base_frequency = frequency(base)?;
+    let coarse_base_opp = base_frequency != 0
+        && active.saturating_sub(base_frequency) >= base_frequency.div_ceil(2);
+    Ok((u32::try_from(effort).map_err(|_| EINVAL)?, coarse_base_opp))
 }
 
 #[kernel::macros::kunit_tests(asahi_g17_active_effort)]
@@ -2557,7 +2575,14 @@ mod active_effort_tests {
         let opps = [0, 338, 492, 618, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338,
             1326, 1470].map(opp);
         // State 2 (492 MHz) of 1470 MHz, rounded up: the firmware never picks state 1 for it.
-        assert_eq!(active_effort(&opps, &t8140::PERF), Ok(0x55af));
+        assert_eq!(active_effort(&opps, &t8140::PERF), Ok((0x55af, false)));
+    }
+
+    #[test]
+    fn a_large_base_to_active_gap_keeps_light_work_at_base() {
+        let opps = [0, 338, 618, 700, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338,
+            1326, 1470].map(opp);
+        assert!(active_effort(&opps, &t8140::PERF).unwrap().1);
     }
 
     #[test]
