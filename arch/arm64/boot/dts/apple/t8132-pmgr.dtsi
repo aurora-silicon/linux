@@ -898,6 +898,10 @@
 		label = "avd_sys";
 	};
 
+	/*
+	 * The enclave's own: only named, as the sleep's last refusal reads its
+	 * state to see the enclave gate. Linux never switches it.
+	 */
 	ps_sep: power-controller@c00 {
 		compatible = "apple,t8132-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xc00 4>;
@@ -905,6 +909,7 @@
 		#reset-cells = <0>;
 		label = "sep";
 		apple,always-on;
+		apple,firmware-owned;
 	};
 
 	/* The ISP's own power states, children of ISP_SYS */

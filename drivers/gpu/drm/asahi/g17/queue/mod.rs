@@ -165,7 +165,7 @@ impl<B: Backend> Queue<B> {
         frontend: Frontend,
         slot: admission::QueueSlot,
         usage: Arc<crate::usage::Client>,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         let Frontend {
             fences,
             allocation_failure,
@@ -180,29 +180,33 @@ impl<B: Backend> Queue<B> {
             super::timeout::DEFAULT_ALLOWANCE_MS,
         )?);
         let failures = context.status().failures().finished;
-        Ok(Self {
-            dev: dev.into(),
-            context,
-            usage: Arc::new(crate::usage::Lane::new(usage), GFP_KERNEL)?,
-            backend,
-            render,
-            compute: None,
-            compute_allowance_ms: super::timeout::DEFAULT_ALLOWANCE_MS,
-            fences,
-            allocation_failure,
-            range,
-            window,
-            variant,
-            proof: Proof::new(),
-            sequence: [0; 2],
-            frontiers: [Outstanding::new(failures), Outstanding::new(failures)],
-            publishers: [Outstanding::new(failures), Outstanding::new(failures)],
-            finished: KVVec::new(),
-            failures: [FailureRecord::new(), FailureRecord::new()],
-            failure_logs: [FailureLog::new()?, FailureLog::new()?],
-            scratch: Scratch::default(),
-            _slot: slot,
-        })
+        let usage = Arc::new(crate::usage::Lane::new(usage), GFP_KERNEL)?;
+        KBox::try_init(
+            kernel::try_init!(Self {
+                dev: dev.into(),
+                context,
+                usage,
+                backend,
+                render,
+                compute: None,
+                compute_allowance_ms: super::timeout::DEFAULT_ALLOWANCE_MS,
+                fences,
+                allocation_failure,
+                range,
+                window,
+                variant,
+                proof <- Proof::init(),
+                sequence: [0; 2],
+                frontiers: [Outstanding::new(failures), Outstanding::new(failures)],
+                publishers: [Outstanding::new(failures), Outstanding::new(failures)],
+                finished: KVVec::new(),
+                failures: [FailureRecord::new(), FailureRecord::new()],
+                failure_logs: [FailureLog::new()?, FailureLog::new()?],
+                scratch: Scratch::default(),
+                _slot: slot,
+            }),
+            GFP_KERNEL,
+        )
     }
 
     fn ensure_compute(&mut self, command: &Validated) -> Result {
@@ -333,6 +337,7 @@ impl<B: Backend> Queue<B> {
             publication,
             ordering_host_waits,
             ordering_firmware_waits,
+            ordering_firmware_published,
             inherited_timestamp_waits,
         ) = {
             let ordering = EnqueueOrdering::build(
@@ -380,6 +385,7 @@ impl<B: Backend> Queue<B> {
                 publication,
                 ordering.host_waits,
                 ordering.firmware_waits,
+                ordering.firmware_published,
                 inherited_timestamp_waits,
             )
         };
@@ -412,12 +418,17 @@ impl<B: Backend> Queue<B> {
             checked_inputs.push(fence, GFP_KERNEL)?;
         }
         // Firmware orders execution after each producer; the scheduler needs only the latest
-        // scheduled fence of them (dependency::ProducerWaits).
+        // scheduled fence of producers that have not already been published into firmware.
         let mut producer_waits = super::dependency::ProducerWaits::new();
-        for (scheduled, _) in &ordering_firmware_waits {
-            producer_waits.producer(scheduled, |fence| {
-                Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
-            })?;
+        for ((scheduled, _), published) in ordering_firmware_waits
+            .iter()
+            .zip(ordering_firmware_published.iter())
+        {
+            if !*published && job::fence_status(scheduled) <= 0 {
+                producer_waits.producer(scheduled, |fence| {
+                    Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
+                })?;
+            }
         }
         // Their failures are checked through the other engine's failure log: one reference
         // instead of a completed fence per producer.
@@ -838,6 +849,9 @@ trait FrontierEntry: outstanding::Status {
     }
     fn completed(&self) -> &Fence;
     fn scheduled(&self) -> &Fence;
+    fn inline_published(&self) -> bool {
+        false
+    }
 }
 
 impl FrontierEntry for Fences {
@@ -859,6 +873,10 @@ impl FrontierEntry for Fences {
 
     fn scheduled(&self) -> &Fence {
         &self.scheduled
+    }
+
+    fn inline_published(&self) -> bool {
+        self.inline_published
     }
 }
 
@@ -895,6 +913,7 @@ struct EnqueueOrdering<'a> {
     reach: [u64; 2],
     host_waits: KVec<Fence>,
     firmware_waits: KVec<(Fence, Fence)>,
+    firmware_published: KVec<bool>,
     inherited_timestamp_waits: KVec<Fence>,
 }
 
@@ -926,6 +945,7 @@ impl<'a> EnqueueOrdering<'a> {
         let mut predecessors = KVec::new();
         let mut host = KVec::new();
         let mut firmware = KVec::new();
+        let mut firmware_published = KVec::new();
         let mut inherited_timestamp_waits = KVec::new();
         // A covered publication some kept predecessor already has as an ancestor needs no link of
         // its own: it fires before that predecessor, which fires before this command, and its
@@ -949,7 +969,7 @@ impl<'a> EnqueueOrdering<'a> {
                     if let Some(publication) = entry.pending_publication() {
                         keep(sequence, index, publication)?;
                         collect_timestamp_waits(entry, &mut inherited_timestamp_waits)?;
-                    } else if status < 0 {
+                    } else if status < 0 || entry.status() < 0 {
                         // Failed after `prune_frontier()` without an active
                         // publication: keep its already-signalled error fence.
                         push_unique_fence(&mut host, entry.completed())?;
@@ -1024,12 +1044,14 @@ impl<'a> EnqueueOrdering<'a> {
                         (entry.scheduled().clone(), entry.completed().clone()),
                         GFP_KERNEL,
                     )?;
+                    firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
                 }
             } else {
                 firmware.push(
                     (entry.scheduled().clone(), entry.completed().clone()),
                     GFP_KERNEL,
                 )?;
+                firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
             }
         }
 
@@ -1038,6 +1060,7 @@ impl<'a> EnqueueOrdering<'a> {
             reach,
             host_waits: host,
             firmware_waits: firmware,
+            firmware_published,
             inherited_timestamp_waits,
         })
     }
@@ -1639,6 +1662,43 @@ mod tests {
         assert!(plan_c.predecessors.is_empty());
         assert_eq!(plan_c.host_waits.len(), 1);
         assert_eq!(plan_c.host_waits[0].raw(), rend_b_completed);
+
+        // Same sequence with ECANCELED and without an intervening `is_pending()`
+        // probe between Render A succeeding and Render B failing.
+        let (rend_a2, pub_a2) = test_entry(&contexts, &status, Some(true));
+        let pub_a2 = pub_a2.unwrap();
+        PreparedPublication::new(pub_a2.clone(), core::iter::empty())
+            .unwrap()
+            .activate();
+        let (rend_b2, pub_b2) = test_entry(&contexts, &status, Some(false));
+        let pub_b2 = pub_b2.unwrap();
+        let rend_b2_completed = rend_b2.completed.raw();
+        PreparedPublication::new(pub_b2.clone(), core::iter::once(&pub_a2))
+            .unwrap()
+            .activate();
+
+        pub_a2.finish(Ok([1, 2, 0, 0]));
+        pub_b2.finish(Err(ECANCELED));
+        assert!(rend_b2.status() < 0);
+        assert_eq!(rend_a2.status(), 1);
+
+        let render_frontier2 = frontier([(1, rend_b2)]);
+        let plan_c2 = EnqueueOrdering::build(
+            &render_frontier2,
+            &none,
+            Order {
+                sequence: 2,
+                wait_through: [Some(1), None],
+                tiling_wait_through: [None, None],
+            },
+            Engine::Render,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(plan_c2.predecessors.is_empty());
+        assert_eq!(plan_c2.host_waits.len(), 1);
+        assert_eq!(plan_c2.host_waits[0].raw(), rend_b2_completed);
     }
 
     #[test]

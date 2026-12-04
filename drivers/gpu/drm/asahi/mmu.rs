@@ -100,6 +100,11 @@ use crate::{
 // KernelMapping protection types
 pub(crate) use crate::pgtable::Prot;
 pub(crate) use pgtable::prot::*;
+
+#[cfg(any(CONFIG_DRM_ASAHI_UAT_ADOPTION, CONFIG_DRM_ASAHI_G16))]
+extern "C" {
+    fn asahi_copy_gpu_read_once(dst: *mut u8, src: *const u8, len: usize);
+}
 pub(crate) use pgtable::{
     UatPageTable,
     UAT_PGBIT,
@@ -537,6 +542,11 @@ impl VmReadGuard<'_> {
 
     pub(crate) fn read_user(&mut self, va: u64, buf: &mut [u8]) -> Result {
         Vm::read_user_locked(&mut self.0, va, buf)
+    }
+
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn read_user_u32_batch(&mut self, vas: &[u64], out: &mut [u32]) -> Result {
+        Vm::read_user_u32_batch_locked(&mut self.0, vas, out)
     }
 }
 
@@ -1246,7 +1256,7 @@ impl VmInner {
         let _mutation = self.mapping_mutation();
         // Allocate detached RAM tables before excluding the firmware. The shadow L2 is not
         // the reserved shared-L2; only final leaf stores below already linked L3s are live.
-        self.page_table.prepare_map(node.start()..end)?;
+        self.page_table.prepare_driver_map(node.start()..end)?;
         let uat_inner = self.uat_inner.clone();
         let handoff = uat_inner.lock_m4_upper(self.is_kernel)?;
         // Refuse a range holding another mapping's leaves before writing anything: the
@@ -2750,6 +2760,11 @@ impl Vm {
         self.id
     }
 
+    /// True when `self` and `other` refer to the same VM instance.
+    pub(crate) fn same_as(&self, other: &Vm) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding)
+    }
+
     /// Created by an M5 GPU's UAT ([`Uat::is_m5`]).
     pub(crate) fn is_m5(&self) -> bool {
         self.m5
@@ -2790,7 +2805,7 @@ impl Vm {
             if !Prot::from_pte(leaf).allows_gpu(true, false) {
                 return Err(EFAULT);
             }
-            let phys = inner.page_table.translate_iova(page).map_err(|_| EFAULT)?;
+            let phys = inner.page_table.leaf_phys(leaf);
             // SAFETY: `phys` is checked to be a RAM page; it stays mapped (and its backing pinned)
             // while the VM reservation lock is held, and is only read here.
             let ram = unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
@@ -2798,12 +2813,104 @@ impl Vm {
             ram.with_pointer_into_page(within, count, |p| {
                 pgtable::clean_invalidate_poc(p, count);
                 pgtable::poc_barrier();
-                // SAFETY: with_pointer_into_page() checked that `count` bytes at `p` are inside the
-                // page, and `target` holds exactly `count` bytes.
-                unsafe { core::ptr::copy_nonoverlapping(p, target.as_mut_ptr(), count) };
+                // SAFETY: The source is in the mapped page, and the private destination holds
+                // `count` bytes. The helper permits concurrent writes to the source.
+                unsafe { asahi_copy_gpu_read_once(target.as_mut_ptr(), p, count) };
                 Ok(())
             })?;
             done += count;
+        }
+        Ok(())
+    }
+
+    /// Reads one 4-byte little-endian word from each GPU VA in `vas` under the held VM
+    /// reservation lock, cleaning and invalidating only the minimal cache line(s) covering each
+    /// 4-byte word and coalescing to a single `poc_barrier()` per chunk of up to 64 words.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    fn read_user_u32_batch_locked(inner: &mut VmInner, vas: &[u64], out: &mut [u32]) -> Result {
+        const MAX_BATCH: usize = 64;
+        if vas.len() != out.len() {
+            return Err(EINVAL);
+        }
+        if vas.is_empty() {
+            return Ok(());
+        }
+        let line_mask = (pgtable::dcache_line_size() as u64).saturating_sub(1);
+        let page_mask = UAT_PGMSK as u64;
+        for (va_chunk, out_chunk) in vas.chunks(MAX_BATCH).zip(out.chunks_mut(MAX_BATCH)) {
+            let mut phys_addrs = [0u64; MAX_BATCH];
+            let mut cached_page: Option<(u64, PhysicalAddr)> = None;
+            // A later walk can fail. Complete any issued maintenance while the VM
+            // reservation is still held, including on those error paths.
+            let mut need_barrier = kernel::types::ScopeGuard::new_with_data(false, |issued| {
+                if issued {
+                    pgtable::poc_barrier();
+                }
+            });
+            for (i, &va) in va_chunk.iter().enumerate() {
+                let _ = va.checked_add(4).ok_or(EFAULT)?;
+                let page = va & !page_mask;
+                let within = (va - page) as usize;
+                if within + 4 > UAT_PGSZ {
+                    phys_addrs[i] = u64::MAX;
+                    continue;
+                }
+                let phys = match cached_page {
+                    Some((cached_va, cached_phys)) if cached_va == page => cached_phys,
+                    _ => {
+                        if page < inner.va_range.start || page >= inner.va_range.end {
+                            return Err(EFAULT);
+                        }
+                        let leaf = inner.page_table.leaf_entry(page).map_err(|_| EFAULT)?;
+                        if !Prot::from_pte(leaf).allows_gpu(true, false) {
+                            return Err(EFAULT);
+                        }
+                        let phys = inner.page_table.leaf_phys(leaf);
+                        // SAFETY: The VM reservation pins the backing through both passes.
+                        unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
+                        cached_page = Some((page, phys));
+                        phys
+                    }
+                };
+                let phys_byte = phys | (within as u64);
+                let line0 = phys_byte & !line_mask;
+                let line1 = (phys_byte + 3) & !line_mask;
+                let already_cleaned = line0 == line1
+                    && phys_addrs[..i].iter().any(|&prev| {
+                        prev != u64::MAX
+                            && ((prev & !line_mask) == line0 || ((prev + 3) & !line_mask) == line0)
+                    });
+                if !already_cleaned {
+                    // SAFETY: Both the cache hit and miss yield a checked, pinned RAM page.
+                    let ram = unsafe { kernel::page::Page::borrow_phys_unchecked(&phys) };
+                    ram.with_pointer_into_page(within, 4, |p| {
+                        pgtable::clean_invalidate_poc(p, 4);
+                        Ok(())
+                    })?;
+                    *need_barrier = true;
+                }
+                phys_addrs[i] = phys_byte;
+            }
+            drop(need_barrier);
+            for (i, &phys_byte) in phys_addrs[..va_chunk.len()].iter().enumerate() {
+                let mut bytes = [0u8; 4];
+                if phys_byte == u64::MAX {
+                    Self::read_user_locked(inner, va_chunk[i], &mut bytes)?;
+                } else {
+                    let phys = phys_byte & !page_mask;
+                    let within = (phys_byte & page_mask) as usize;
+                    // SAFETY: Each non-sentinel entry records a checked RAM page and offset.
+                    // The VM reservation still pins that page.
+                    let ram = unsafe { kernel::page::Page::borrow_phys_unchecked(&phys) };
+                    ram.with_pointer_into_page(within, 4, |p| {
+                        // SAFETY: Both pointers cover four bytes and the destination is private.
+                        // The helper permits concurrent writes to the mapped source.
+                        unsafe { asahi_copy_gpu_read_once(bytes.as_mut_ptr(), p, 4) };
+                        Ok(())
+                    })?;
+                }
+                out_chunk[i] = u32::from_le_bytes(bytes);
+            }
         }
         Ok(())
     }

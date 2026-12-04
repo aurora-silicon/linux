@@ -1080,7 +1080,7 @@ def cache_policy(context, compute, memory, render, prepare):
     if 'Family::QueueState' in compute:
         failures.append('compute graph not pooled')
     # Render queue records: uncached on M5, the record pages cached on G17P.
-    need(memory, r'Family::QueueState,\s*GRAPH_SIZE,\s*if m5 \{ 0 \} else \{ RECORD_BYTES \},\s*prot,',
+    need(memory, r'Family::QueueState,\s*graph_size,\s*if m5 \{ 0 \} else \{ RECORD_BYTES \},\s*prot,',
          'render queue records: M5 uncached, G17P cached')
     # A G17P record is never stored to after a kick named it. The work slot is stored only
     # while the graph has none, and a different one is refused.
