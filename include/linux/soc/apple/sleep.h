@@ -149,6 +149,13 @@ void apple_sleep_coproc_unregister(struct device *dev);
 bool apple_sleep_request_deep_once(void);
 
 /*
+ * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
+ * asked before each one starts (always when NULL). Such a sleep goes to s2idle instead.
+ * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
+ */
+int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+
+/*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
  * with interrupts off before any coprocessor's @last_stop. A negative return refuses, and the
  * coprocessor must still be able to carry on.
@@ -403,6 +410,12 @@ static inline int apple_sleep_coproc_register_first(struct device *dev,
 static inline bool apple_sleep_request_deep_once(void)
 {
 	return false;
+}
+
+static inline int devm_apple_sleep_deep_veto(struct device *dev,
+					     bool (*vetoes)(struct device *dev))
+{
+	return 0;
 }
 
 static inline void apple_sleep_coproc_unregister(struct device *dev)

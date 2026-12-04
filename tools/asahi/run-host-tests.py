@@ -529,10 +529,13 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
+    'g17-command-inputs-tests.py': [([], PASS)]
+        + mutations('--mutation', ('wait-on-covered', 'always-share'), []),
     'g17-inline-cross-engine-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-wait-scheduled', 'skip-unpublished-scheduled',
                                    'block-firmware-early', 'skip-compute-producer-check',
-                                   'skip-render-producer-check', 'copy-try-early-bool'), []),
+                                   'skip-render-producer-check', 'copy-try-early-bool',
+                                   'host-deps-skip-shared'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
@@ -710,6 +713,9 @@ ASAHI_TESTS = {
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
                                    'fallback-any-error', 'drop-precheck-priority'), []),
+    # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
+    'sleep-deep-veto-tests.py': [([], PASS)]
+        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
