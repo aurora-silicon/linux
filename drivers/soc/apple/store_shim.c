@@ -116,6 +116,14 @@ void *sep_store_open_block(const char *path, int writable)
 /* The platform driver of the SoC's embedded (ANS) NVMe controller. */
 #define SEP_STORE_ANS_DRIVER "nvme-apple"
 
+static int sep_store_bound_to_ans(struct device_driver *drv, void *data)
+{
+	const struct device *dev = data;
+
+	/* The bus iterator holds drv live. The device's binding may change. */
+	return !strcmp(drv->name, SEP_STORE_ANS_DRIVER) && READ_ONCE(dev->driver) == drv;
+}
+
 /*
  * Whether @dev, a disk's device, sits below the embedded NVMe controller. The
  * first platform-bus ancestor must be bound to the ANS driver: an NVMe
@@ -123,16 +131,12 @@ void *sep_store_open_block(const char *path, int writable)
  * device. A disk behind USB, PCIe/Thunderbolt or a loop device reaches a
  * different platform device, or none, and is refused.
  */
-static bool sep_store_dev_is_internal(const struct device *dev)
+static bool sep_store_dev_is_internal(struct device *dev)
 {
-	for (dev = dev->parent; dev; dev = dev->parent) {
-		const struct device_driver *drv;
-
-		if (!dev_is_platform(dev))
-			continue;
-		drv = READ_ONCE(dev->driver);
-		return drv && !strcmp(drv->name, SEP_STORE_ANS_DRIVER);
-	}
+	for (dev = dev->parent; dev; dev = dev->parent)
+		if (dev_is_platform(dev))
+			return bus_for_each_drv(&platform_bus_type, NULL, dev,
+						 sep_store_bound_to_ans) == 1;
 	return false;
 }
 

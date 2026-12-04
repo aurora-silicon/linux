@@ -262,6 +262,7 @@ static int unclosed(void)
            part_node.closes - other_node.closes - decoy_node.closes - plain_node.closes;
 }
 static void lose_label(void) { strcpy(ans.meta.volname, "Container"); }
+static void withdraw_ans_driver(void) { platform_drivers[1] = &usb_driver; }
 
 /* The open must fail with nothing left open or held. */
 #define REFUSED(writable, tried) do { \
@@ -310,6 +311,10 @@ int main(void)
 
     reset("partition relabelled during the open");
     during_open = lose_label;
+    REFUSED(1, 1);
+
+    reset("ANS driver withdrawn during the open");
+    during_open = withdraw_ans_driver;
     REFUSED(1, 1);
 
     reset("label only on USB");
