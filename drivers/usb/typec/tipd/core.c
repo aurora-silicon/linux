@@ -827,11 +827,22 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
+	u32 data_links = TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION |
+			 TPS_DATA_STATUS_DP_CONNECTION |
+			 TPS_DATA_STATUS_TBT_CONNECTION |
+			 CD321X_DATA_STATUS_USB4_CONNECTION;
 	int ret = 0;
 
 	*display_busy = false;
 	*held = false;
-	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION)) {
+	/*
+	 * A power-only charger can set DATA_CONNECTION with no USB, DP, TBT
+	 * or USB4 link bits. Keep the mux in SAFE so the PHY can power down
+	 * while the controller keeps power delivery and partner state.
+	 */
+	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION) ||
+	    !(st->data_status & data_links)) {
 		if (cd321x->state_valid && cd321x->state.mode == TYPEC_STATE_SAFE)
 			return 0;
 		cd321x->state.alt = NULL;
