@@ -68,6 +68,11 @@ ASAHI_TESTS = {
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
+    'nouveau-bar-16k-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
+                                   'drop-nonposted-fault-migrate',
+                                   'drop-vm-bind-page-check',
+                                   'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
