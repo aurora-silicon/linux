@@ -129,11 +129,15 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// Number of render passes in the submit ioctl that created this packet.
+    pub(crate) batch_renders: u16,
     inputs: KVec<Fence>,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
     shared_inputs: Option<super::sync_input::CommandInputs>,
-    firmware: KVec<Fence>,
+    /// The other engine's producers this packet waits for in firmware, checked for failure
+    /// through that engine's failure log instead of one fence each.
+    producers: Option<Producers>,
     publication: AtomicU8,
     cancelled: AtomicBool,
     early: AtomicI32,
@@ -141,6 +145,12 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// Another VM's watchdog took the rest of the allowance away
+    /// ([`super::timeout::Verdict::forfeits`]).
+    forfeited: AtomicBool,
+    /// The publication of the command this job was first excused behind
+    /// ([`super::timeout::Verdict::first_excuse`]); zero before that.
+    first_excuse: AtomicU64,
     /// The command's place in the order both engines publish in
     /// ([`super::port::Port::next_publication`]), zero until it is published. The watchdog
     /// compares it with the newest publication that retired ([`super::timeout::overtaken`]).
@@ -148,15 +158,20 @@ pub(crate) struct Packet {
 }
 
 impl Packet {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Packet captures the validated command, ordering, batch size, and fence inputs."
+    )]
     pub(crate) fn new(
         id: u64,
         context: Arc<Context>,
         command: Validated,
         order: Order,
         completion: Arc<Completion>,
+        batch_renders: u16,
         inputs: KVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
-        firmware: KVec<Fence>,
+        producers: Option<Producers>,
     ) -> Result<Arc<Self>> {
         let footprint = match &command {
             Validated::Render { attachments, pass, .. } => {
@@ -174,14 +189,17 @@ impl Packet {
                 order,
                 completion,
                 footprint,
+                batch_renders,
                 inputs,
                 shared_inputs,
-                firmware,
+                producers,
                 publication: AtomicU8::new(0),
                 cancelled: AtomicBool::new(false),
                 early: AtomicI32::new(0),
                 backlog: AtomicBool::new(false),
                 allowance_end: AtomicU64::new(0),
+                forfeited: AtomicBool::new(false),
+                first_excuse: AtomicU64::new(0),
                 ordinal: AtomicU64::new(0),
             }));
         Ok(packet.into())
@@ -190,7 +208,30 @@ impl Packet {
     /// Its own watchdog still renews the job for the allowance its queue asked for at `now`
     /// ([`super::timeout::Head::excused`]).
     pub(crate) fn within_allowance(&self, now: u64) -> bool {
-        now < self.allowance_end.load(Ordering::Relaxed)
+        !self.forfeited.load(Ordering::Relaxed) && now < self.allowance_end.load(Ordering::Relaxed)
+    }
+
+    /// Ends the job's allowance and every other renewal its own watchdog would grant it
+    /// ([`super::timeout::Verdict::forfeits`]): its next expiry goes straight to the
+    /// attribution. Returns whether the job had not lost them already.
+    pub(crate) fn forfeit_allowance(&self) -> bool {
+        !self.forfeited.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether another VM's watchdog took the job's allowance away.
+    pub(crate) fn allowance_forfeited(&self) -> bool {
+        self.forfeited.load(Ordering::Relaxed)
+    }
+
+    /// Records the command the job was first excused behind (`published`), once.
+    pub(crate) fn note_first_excuse(&self, published: u64) {
+        let _ = self.first_excuse.compare_exchange(0, published, Ordering::Relaxed,
+            Ordering::Relaxed);
+    }
+
+    /// The command the job was first excused behind; zero if none.
+    pub(crate) fn first_excuse(&self) -> u64 {
+        self.first_excuse.load(Ordering::Relaxed)
     }
 
     pub(crate) fn engine(&self) -> Engine {
@@ -203,7 +244,7 @@ impl Packet {
         for fence in self.inputs() {
             super::dependency::replay_status(fence_status(fence))?;
         }
-        for fence in &self.firmware { check_status(fence)?; }
+        self.check_firmware_producers()?;
         self.completion.check_source_inputs()?;
         Ok(())
     }
@@ -246,15 +287,17 @@ impl Packet {
     /// publication, and again at retirement: a producer that fails after this
     /// packet was published fails it too, although the firmware ran it.
     pub(crate) fn check_firmware_producers(&self) -> Result {
-        for fence in &self.firmware {
-            check_status(fence)?;
+        match &self.producers {
+            Some(producers) if producers.log.failed(producers.since, producers.prefix) => {
+                Err(super::dependency::PRODUCER_FAILED)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Dependency-bearing packets remain on the scheduler publication path.
     pub(crate) fn has_dependencies(&self) -> bool {
-        self.inputs().next().is_some() || !self.firmware.is_empty()
+        self.inputs().next().is_some() || self.producers.is_some()
     }
 
     /// The fences checked on the host before publication: the command's own, then its
@@ -291,9 +334,12 @@ impl Packet {
         self.publication.load(Ordering::Acquire) == 2
     }
     /// A published group retired by firmware without executing is published
-    /// again from the same packet. Publication state returns to "begun".
+    /// again from the same packet. Publication state returns to "begun", and
+    /// its admission hazard record drops the discarded fragment kick until it
+    /// republishes or retires.
     pub(crate) fn reset_publication_for_replay(&self) {
         self.publication.store(1, Ordering::Release);
+        self.completion.note_render_parked_for_replay();
     }
     pub(crate) fn cancel_requested(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
@@ -326,9 +372,17 @@ impl Packet {
     }
 }
 
+/// The other engine's producers a packet waits for in firmware: every command of that engine
+/// within `prefix` that had not finished when the packet was accepted. Any of them failing after
+/// `since` failures had been noted in `log` fails the packet, as checking each one's fence did.
+pub(crate) struct Producers {
+    pub(crate) log: Arc<super::dependency::FailureLog>,
+    pub(crate) since: u64,
+    pub(crate) prefix: Option<u64>,
+}
+
 pub(crate) fn fence_status(fence: &Fence) -> i32 {
-    // SAFETY: The owned fence keeps the raw DMA fence alive for this read.
-    unsafe { bindings::dma_fence_get_status(fence.raw()) }
+    super::sync_input::fence_status(fence)
 }
 
 fn check_status(fence: &Fence) -> Result {
@@ -449,6 +503,35 @@ impl PublishedExpiry {
     }
 }
 
+impl<B: Backend> Timeout<B> {
+    /// Attributes an expiry that no renewal of the job's own covered: deferred or excused
+    /// behind other work, or given up. `renews_shared` and `since_retired` are the sharing
+    /// inputs the renewals were decided on, for the log line.
+    fn settle(&mut self, renews_shared: bool, since_retired: Option<u64>) -> bool {
+        match self.backend.defer_timeout(&self.packet, self.victim_renewals, self.excused) {
+            super::timeout::Decision::Defer => {
+                self.victim_renewals = self.victim_renewals.saturating_add(1);
+                true
+            }
+            super::timeout::Decision::Excuse => {
+                self.excused = self.excused.saturating_add(1);
+                true
+            }
+            // The backend retired the job on its completion record: its fence has signalled.
+            super::timeout::Decision::Retire => true,
+            decision @ (super::timeout::Decision::Own | super::timeout::Decision::Spare) => {
+                // The sharing inputs are the ones the renewal above was decided on.
+                self.backend.gave_up(&self.packet, &super::timeout::GaveUp::new(
+                    &self.allowance, super::now_ns(), self.packet.command.long_job(),
+                    self.execution_renewals, renews_shared, self.shared_renewals, since_retired,
+                    self.victim_renewals, self.excused, decision,
+                ));
+                false
+            }
+        }
+    }
+}
+
 impl<B: Backend> Drop for Job<B> {
     fn drop(&mut self) {
         // Entity teardown can free a queued job without invoking cancel.
@@ -481,6 +564,12 @@ impl<B: Backend> sched::JobImpl for Job<B> {
     fn false_timeout(job: &mut Timeout<B>, finished: bool) -> bool {
         if finished || job.packet.completion.take_replay_timeout() {
             return true;
+        }
+        // A job whose allowance another VM's watchdog took away gets no renewal of its own
+        // left; only the attribution below decides between failing it and deferring it.
+        if job.packet.allowance_forfeited() {
+            let since_retired = super::recovery::since_retired(super::now_ns());
+            return job.settle(true, since_retired);
         }
         // Within the allowance its queue asked for. Past it, the deferrals below still apply;
         // the shared renewals run alongside an allowance rather than after it.
@@ -517,27 +606,7 @@ impl<B: Backend> sched::JobImpl for Job<B> {
         if super::timeout::renew_shared(job.packet.is_published(), shared, &mut job.shared_renewals) {
             return true;
         }
-        match job.backend.defer_timeout(&job.packet, job.victim_renewals, job.excused) {
-            super::timeout::Decision::Defer => {
-                job.victim_renewals = job.victim_renewals.saturating_add(1);
-                true
-            }
-            super::timeout::Decision::Excuse => {
-                job.excused = job.excused.saturating_add(1);
-                true
-            }
-            // The backend retired the job on its completion record: its fence has signalled.
-            super::timeout::Decision::Retire => true,
-            decision @ (super::timeout::Decision::Own | super::timeout::Decision::Spare) => {
-                // The sharing inputs are the ones the renewal above was decided on.
-                job.backend.gave_up(&job.packet, &super::timeout::GaveUp::new(
-                    &job.allowance, super::now_ns(), job.packet.command.long_job(),
-                    job.execution_renewals, true, job.shared_renewals, since_retired,
-                    job.victim_renewals, job.excused, decision,
-                ));
-                false
-            }
-        }
+        job.settle(true, since_retired)
     }
 
     fn prepare(job: &mut Self) -> Option<Fence> {
@@ -587,6 +656,9 @@ pub(crate) struct Fences {
     /// own timestamps (covered by `completed`) or have no pending timestamp
     /// ancestors.
     pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
+    /// `(since, prefix)` of [`Producers`] when the command waits for the other engine's
+    /// producers in firmware: what that engine's failure log must keep for it.
+    pub(crate) producers: Option<(u64, Option<u64>)>,
     pub(crate) owner: Arc<Completion>,
 }
 
@@ -724,6 +796,7 @@ impl<B: Backend> Scheduler<B> {
             completed,
             publication: host_publication,
             timestamp_waits: None,
+            producers: None,
             owner: packet.completion.clone(),
         })
     }

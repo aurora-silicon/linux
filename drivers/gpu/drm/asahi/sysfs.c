@@ -95,8 +95,8 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 	}
 	/*
 	 * unsupported comes from the firmware match data (g17::stats): builds
-	 * without a pstate telemetry protocol (such as T6040 25G83, left on
-	 * Protocol::NONE pending measurement) have no qualified pstate support,
+	 * without a pstate telemetry protocol (such as the unmeasured 25F84 and
+	 * 26B123 G17 builds, on Protocol::NONE) have no qualified pstate support,
 	 * so it is not a transient state.
 	 * unavailable keeps meaning "no qualified sample yet".
 	 */
@@ -138,9 +138,13 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 		n += sysfs_emit_at(buf, n, "busy_ns unsupported\n");
 	n += sysfs_emit_at(buf, n, "power_mw unsupported\n"
 			   "temperature_raw unsupported\n");
-	n += sysfs_emit_at(buf, n, "utilisation_source firmware-statistics-tag-0x13\n"
+	n += sysfs_emit_at(buf, n, "utilisation_source %s\n"
 			   "utilisation_samples %llu\n"
 			   "utilisation_host_ns %llu\n",
+			   snap.util_source == 0 ? "firmware-statistics-tag-0x13" :
+			   snap.util_source == 1 ? "firmware-statistics-tag-0x04" :
+			   snap.util_source == 2 ? "unsupported" :
+			   "unknown",
 			   (unsigned long long)snap.util_samples,
 			   (unsigned long long)snap.util_host_ns);
 	return n;
