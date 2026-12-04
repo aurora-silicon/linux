@@ -3033,6 +3033,18 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 	/* A timeout while still setting up would only loop probe failures. */
 	if (hci_dev_test_flag(hdev, HCI_SETUP))
 		return;
+	/*
+	 * After a sleep that cut the controller's power, power_lost_work boots
+	 * the firmware again, which takes about 2.5 s. A command sent in the
+	 * meantime (bluetoothd's class of device, for one) times out after 2 s,
+	 * before that boot is done. A rebind then races the boot, and its
+	 * reprobe can fail with -EBUSY and leave the device without a driver.
+	 * Let the boot finish: if it fails, it asks for the rebind itself.
+	 */
+	if (work_busy(&bcm4377->power_lost_work)) {
+		bt_dev_warn(hdev, "command timed out while the firmware boots after the sleep; not rebinding");
+		return;
+	}
 	bcm4377_queue_rebind(bcm4377, "controller not responding");
 }
 
@@ -3356,6 +3368,9 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 	hci_req_sync_unlock(hdev);
 	if (ret) {
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
+		/* A timeout during this boot did not rebind (bcm4377_hci_reset()). */
+		if (!pci_locked)
+			bcm4377_queue_rebind(bcm4377, "firmware not back after the sleep");
 		return ret;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");
