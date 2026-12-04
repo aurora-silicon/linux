@@ -10251,7 +10251,6 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
  */
 static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
-static int dcp_v27_sleep_known(struct apple_dcp *dcp);
 
 static int dcp_platform_prepare(struct device *dev)
 {
@@ -10266,17 +10265,6 @@ static int dcp_platform_prepare(struct device *dev)
 
 	if (READ_ONCE(dcp->sleep_cold_stopped))
 		return 0;
-
-	/*
-	 * A deep sleep whose display sleep this build's table does not carry is refused
-	 * here, before the DPMS prepare can power the pipe on for it: a failed prepare
-	 * gets no complete to undo that.
-	 */
-	ret = deep_v27 ? dcp_v27_sleep_known(dcp) : 0;
-	if (ret) {
-		dcp_v27_sleep_invalidate(dcp);
-		return ret;
-	}
 
 	if (dcp) {
 		ret = dcp_v27_dpms_prepare(dcp, deep_v27);
