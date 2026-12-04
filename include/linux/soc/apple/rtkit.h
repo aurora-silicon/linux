@@ -143,14 +143,6 @@ struct apple_rtkit *devm_apple_rtkit_init(struct device *dev, void *cookie,
 					  const char *mbox_name, int mbox_idx,
 					  const struct apple_rtkit_ops *ops);
 /*
- * Frees internal RTKit state allocated by devm_apple_rtkit_init().
- *
- * @dev:	Pointer to the device node this coprocessor is assocated with
- * @rtk:	Internal RTKit state initialized by devm_apple_rtkit_init()
- */
-void devm_apple_rtkit_free(struct device *dev, struct apple_rtkit *rtk);
-
-/*
  * Non-devm version of devm_apple_rtkit_init. Must be freed with
  * apple_rtkit_free.
  *
@@ -358,6 +350,7 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
  * goes. Safe with interrupts off, and apple_rtkit_warm_restart() sets it again.
  */
 void apple_rtkit_mailbox_recv_off(struct apple_rtkit *rtk);
+u32 apple_rtkit_mailbox_status(struct apple_rtkit *rtk);
 
 /*
  * Prepare for a firmware being restarted with its buffers kept.
@@ -435,6 +428,12 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
  * @cpu_control: the ASC's CPU control register.
  */
 int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+/*
+ * Same as apple_rtkit_sleep_return() for a coprocessor whose RX was held
+ * across the sleep (via apple_rtkit_hold_rx()): arms warm restart and I2A
+ * receive without writing CPU_CONTROL_RUN, then completes the handshake.
+ */
+int apple_rtkit_sleep_return_held(struct apple_rtkit *rtk);
 
 /*
  * A start as after a real sleep, for a co-processor its driver power-cycled without one:
@@ -542,6 +541,12 @@ int apple_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
  * @rtk:            RTKit reference
  */
 void apple_rtkit_flush_rx(struct apple_rtkit *rtk);
+
+/*
+ * Return the Linux IRQ number of the mailbox receive interrupt backing this
+ * RTKit instance, or 0 if unavailable.
+ */
+unsigned int apple_rtkit_rx_irq(struct apple_rtkit *rtk);
 
 /*
  * Checks if an endpoint with a given index exists

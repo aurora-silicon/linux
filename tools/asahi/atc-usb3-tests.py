@@ -9,7 +9,7 @@ The actual admission helper restricts the workaround to base M1 machines;
 T600x/T8112/T602x still match the T8103 PHY fallback but keep their previous
 single-poll/BIST/role behavior. OF compatible lookup is a modeled boundary.
 The DT-to-driver match contract is checked from the actual sources.
-CIO ownership during USB host shutdown is covered on T8103 and T8132; T8132 lane setup
+CIO ownership, PIPE parking and mux disconnect are covered on every modeled generation; T8132 lane setup
 and electrical behavior are not modeled. Hardware qualification remains necessary.
 Run --mutations for sensitivity checks.
 """
@@ -100,7 +100,7 @@ struct apple_atcphy {
     enum atcphy_pipehandler_state pipe_state;
     enum atcphy_mode typec_mode;
     bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, usb_off_pending;
-    bool host_active, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables, cio_only, usb3_tunables;
+    bool host_active, dwc3_running, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables, cio_only, usb3_tunables;
     /* T8132 ownership is tested without entering its lane-setup backend. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
     /* Device role on a PHY without SuperSpeed device mode (hw->no_ss_device). */
@@ -402,16 +402,16 @@ static void fixed_hub_host_dispatch(void) {
 static void reset_release_retries_before_writes(void) {
  setup_legacy_usb3();unlock_ret=-ETIMEDOUT;assert(atcphy_park_live_t8103_pipehandler(&p)==-ETIMEDOUT);
  u32 aon=BIT(14)|PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN;writel(aon,memory+PIPEHANDLER_AON_GEN);
- assert(atcphy_dwc3_reset_deassert(&p.rcdev,0)==-ETIMEDOUT);assert(readl(memory+PIPEHANDLER_AON_GEN)==aon);
- unlock_ret=0;assert(!atcphy_dwc3_reset_deassert(&p.rcdev,0));assert(!p.t8103_dummy_pending&&p.t8103_usb3_retry);
+ assert(atcphy_dwc3_reset_deassert(&p.rcdev,0)==-ETIMEDOUT);assert(readl(memory+PIPEHANDLER_AON_GEN)==aon&&!p.dwc3_running);
+ unlock_ret=0;assert(!atcphy_dwc3_reset_deassert(&p.rcdev,0));assert(!p.t8103_dummy_pending&&p.t8103_usb3_retry&&p.dwc3_running);
  assert(readl(memory+PIPEHANDLER_AON_GEN)==((aon&~PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN)|PIPEHANDLER_AON_GEN_DWC3_RESET_N));
  assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));assert(!p.t8103_usb3_retry&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3);
 }
 static void reset_assert_failure_and_stop(void) {
  setup_legacy_usb3();unlock_ret=-ETIMEDOUT;assert(atcphy_park_live_t8103_pipehandler(&p)==-ETIMEDOUT);
- u32 aon=BIT(14)|PIPEHANDLER_AON_GEN_DWC3_RESET_N;writel(aon,memory+PIPEHANDLER_AON_GEN);
- assert(atcphy_dwc3_reset_assert(&p.rcdev,0)==-ETIMEDOUT);assert(readl(memory+PIPEHANDLER_AON_GEN)==aon&&!usb2_power_off_calls);
- unlock_ret=0;assert(!atcphy_dwc3_reset_assert(&p.rcdev,0));assert(!p.t8103_dummy_pending&&!p.t8103_usb3_retry&&usb2_power_off_calls==1);
+ u32 aon=BIT(14)|PIPEHANDLER_AON_GEN_DWC3_RESET_N;writel(aon,memory+PIPEHANDLER_AON_GEN);p.dwc3_running=true;
+ assert(atcphy_dwc3_reset_assert(&p.rcdev,0)==-ETIMEDOUT);assert(readl(memory+PIPEHANDLER_AON_GEN)==aon&&!usb2_power_off_calls&&p.dwc3_running);
+ unlock_ret=0;assert(!atcphy_dwc3_reset_assert(&p.rcdev,0));assert(!p.t8103_dummy_pending&&!p.t8103_usb3_retry&&usb2_power_off_calls==1&&!p.dwc3_running);
 }
 static void power_off_preserves_dp_and_finishes_pending(void) {
  setup_legacy_usb3();unlock_ret=-ETIMEDOUT;assert(atcphy_park_live_t8103_pipehandler(&p)==-ETIMEDOUT);p.mode=APPLE_ATCPHY_MODE_USB3_DP;
@@ -421,17 +421,22 @@ static void power_off_preserves_dp_and_finishes_pending(void) {
 static void usb_stop_keeps_cio_until_mux_disconnect(void) {
  const enum atcphy_mode modes[] = { APPLE_ATCPHY_MODE_TBT, APPLE_ATCPHY_MODE_USB4 };
  /* Every generation: T8112 and T600x run the T8103 PHY sequence. */
- const enum atcphy_generation gens[] = { ATCPHY_GENERATION_T8103, ATCPHY_GENERATION_T8132 };
- for (unsigned g=0;g<2;g++) for (unsigned i=0;i<2;i++) {
+ const enum atcphy_generation gens[] = { ATCPHY_GENERATION_T8103, ATCPHY_GENERATION_T8122,
+  ATCPHY_GENERATION_T8132 };
+ for (unsigned g=0;g<sizeof(gens)/sizeof(gens[0]);g++) for (unsigned i=0;i<2;i++) {
   reset(gens[g],false);p.mode=modes[i];p.typec_mode=modes[i];p.host_active=true;
+  p.pipe_state=atcphy_pipe_state_for(&p,p.mode);
+  bool usb4_pipe=p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB4;
   assert(!atcphy_usb3_power_off(&phy));
   assert(!p.host_active&&p.mode==modes[i]&&!configure_calls&&atcphy_rpm_busy(&p));
+  assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!p.pipe_pending);
+  assert(dummy_muxes==(unsigned)usb4_pipe&&unlocks==(unsigned)usb4_pipe);
   assert(!atcphy_dwc3_reset_assert(&p.rcdev,0));
   assert(p.mode==modes[i]&&!configure_calls&&atcphy_rpm_busy(&p)&&usb2_power_off_calls==1);
-  if (gens[g]!=ATCPHY_GENERATION_T8132) continue; /* the OFF lane setup is modeled for T8132 only */
-  model_t8132_off=true;
+  model_t8132_off=gens[g]==ATCPHY_GENERATION_T8132;
   assert(!atcphy_mux_switch(&p,APPLE_ATCPHY_MODE_OFF));
   assert(p.mode==APPLE_ATCPHY_MODE_OFF&&configure_calls==1&&!atcphy_rpm_busy(&p));
+  assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!warnings&&!reports);
  }
  /* A CIO mode whose last transition failed is still taken down. */
  reset(ATCPHY_GENERATION_T8132,false);p.mode=APPLE_ATCPHY_MODE_USB4;p.typec_mode=APPLE_ATCPHY_MODE_USB4;p.host_active=true;p.mode_dirty=true;
@@ -838,6 +843,12 @@ MUTATIONS = {'usb-stop-keeps-dirty-cio': ('atcphy_usb3_power_off',
  'usb-stop-keeps-cio-t8132-only': ('atcphy_usb3_power_off',
  'atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty',
  'atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty'),
+ 'usb4-stop-skips-pipe-park': ('atcphy_usb3_power_off',
+ 'ret = atcphy_park_pipehandler(atcphy, true);',
+ 'ret = atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4 ? 0 : atcphy_park_pipehandler(atcphy, true);'),
+ 'cio-mux-disconnect-keeps-lanes': ('atcphy_mux_switch',
+ 'ret = atcphy_configure(atcphy, target_mode);\n\tif (ret)',
+ 'ret = target_mode == APPLE_ATCPHY_MODE_OFF && atcphy_mode_is_cio(atcphy->mode) ? 0 : atcphy_configure(atcphy, target_mode);\n\tif (ret)'),
 't8132-device-role-refused': ('atcphy_usb3_set_mode',
  'if (usb2_device) {',
  'if (usb2_device) {\n\t\t\treturn -EOPNOTSUPP;'),
@@ -989,6 +1000,12 @@ MUTATIONS = {'usb-stop-keeps-dirty-cio': ('atcphy_usb3_power_off',
                                 'clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, '
                                 'PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);\n'
                                 '\tif (atcphy->t8103_dummy_pending) {'),
+ 'reset-release-not-running': ('atcphy_dwc3_reset_deassert',
+                               'atcphy->dwc3_running = true;',
+                               '(void)0;'),
+ 'reset-assert-keeps-running': ('void _atcphy_dwc3_reset_assert',
+                                'atcphy->dwc3_running = false;',
+                                '(void)0;'),
  'reset-no-retry-clear': ('atcphy_dwc3_reset_assert',
                           'atcphy->t8103_usb3_retry = false;',
                           '(void)0;'),

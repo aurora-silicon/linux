@@ -64,6 +64,7 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(struct drm_atomic_
 #define for_each_oldnew_plane_in_state(s,p,o,n,i) for(i=0;i<(s)->count&&((p)=&(s)->plane[i],(o)=&(s)->old[i],(n)=&(s)->new[i],1);i++)
 static struct drm_atomic_commit *drm_atomic_commit_get(struct drm_atomic_commit *s){s->refs++;return s;}
 static void drm_atomic_commit_put(struct drm_atomic_commit *s){assert(s->refs>1);s->refs--;}
+static bool iomfb_commit_starts_direct(struct drm_atomic_commit *s){return false;}
 struct work_struct {int scheduled;};
 static void schedule_work(struct work_struct *w){w->scheduled++;}
 #define cancel_delayed_work(x) ((void)0)
@@ -96,11 +97,12 @@ static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_a
 names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',
          'iomfb_ext26_retain_epoch', 'iomfb_discard_pending',
-         'iomfb_queue_advance', 'iomfb_queue_work', 'iomfb_queue']
+         'iomfb_queue_advance', 'iomfb_start_next_locked', 'iomfb_queue_work',
+         'iomfb_queue_admit', 'iomfb_queue']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
-b = s.index('\nvoid dcp_flush(', a)
-code += '\n' + s[a:b]
+b = s.index('\n}', s.index('iomfb_atomic_release(')) + 2
+code += '\n' + s[a:b] + '\n' + function('iomfb_queue_atomic')
 code += r'''
 static void setup(struct apple_dcp *d){
  INIT_LIST_HEAD(&d->iomfb.pending);INIT_LIST_HEAD(&d->iomfb.dropped);INIT_LIST_HEAD(&d->ext26_retained);

@@ -20,6 +20,7 @@
 #include "connector.h"
 #include "dcp.h"
 #include "dcp-internal.h"
+#include "dcp-edr.h"
 #include "iomfb_v14_7.h"
 
 static bool v27_keep_level = true;
@@ -1213,6 +1214,36 @@ s32 dcp_ext_backlight_value(struct apple_dcp *dcp)
 		return -1;
 
 	return div_u64((u64)level * S32_MAX, DCP_EXT_BL_MAX);
+}
+
+/*
+ * Desktop 26.x swaps take the external display's level the way they take a
+ * panel's: in nits, in bl_nits.  The display reports its backlight range
+ * (BacklightLuminanceMin/Max); level 0..DCP_EXT_BL_MAX spreads linearly over
+ * it, as apple-panel-bl's levels are nits.  Without a reported range, or
+ * before userspace chooses a level, send nothing: the display keeps its own.
+ * @nits: the binary64 to send.
+ */
+bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits)
+{
+	struct apple_connector *connector = READ_ONCE(dcp->connector);
+	u32 min = READ_ONCE(dcp->ext_bl_min), max = READ_ONCE(dcp->ext_bl_max);
+	u64 num;
+	int level;
+
+	if (!connector || !READ_ONCE(dcp->ext_backlight) || max <= min)
+		return false;
+
+	level = READ_ONCE(connector->bl_level);
+	if (level < 0)
+		return false;
+
+	/* 16.16 nits x DCP_EXT_BL_MAX; level 0 is the dimmest, never off. */
+	num = (u64)min * DCP_EXT_BL_MAX + (u64)(max - min) * level;
+	if (!num)
+		num = max - min;
+	*nits = dcp_binary64_ratio(num, (u64)DCP_EXT_BL_MAX << 16);
+	return true;
 }
 
 static int dcp_ext_backlight_update_status(struct backlight_device *bd)

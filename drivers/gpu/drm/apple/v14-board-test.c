@@ -11,6 +11,7 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
+#include "dcp-internal.h"
 #include "iomfb_v14_7_board.h"
 #include "iomfb_v14_7_swap.h"
 
@@ -237,7 +238,7 @@ static void v14_swap_timestamps_encoding(struct kunit *test)
 	plain = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	stamped = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_TRUE(test, plain && stamped);
-	dcp_v14_encode_surface(surface, 3456 * 4, 3456, 2160, true);
+	dcp_v14_encode_surface(surface, DCP_V14_FORMAT_BGRA, 3456 * 4, 3456, 2160, true);
 
 	for (pass = 0; pass < 2; pass++) {
 		const u8 *s = pass ? surface : NULL;
@@ -311,7 +312,48 @@ static void v14_board_j504(struct kunit *test)
 						&known));
 }
 
+static void v14_encode_surface_l10r(struct kunit *test)
+{
+	u8 opaque[DCP_V14_SURFACE_SIZE], alpha[DCP_V14_SURFACE_SIZE];
+
+	dcp_v14_encode_surface(opaque, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(opaque + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, opaque[DCP_V14_SURF_OPAQUE], 1);
+
+	dcp_v14_encode_surface(alpha, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(alpha + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, alpha[DCP_V14_SURF_OPAQUE], 0);
+}
+
+/*
+ * The panel behind the boot framebuffer. The T6030 record has no panel
+ * size, so a kept notch (aura chosen.asahi,show-notch=1) is known only from
+ * the boot loader: a 14" J514S boots with 3024x1964 and 74 notch rows either
+ * as 1890 rows (hidden) or 1964 (kept), and is 1964 rows high both ways.
+ */
+static void v14_boot_panel_height(struct kunit *test)
+{
+	/* Unsized board (T6030 J514S): hidden, kept. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1890, 74, 0, false), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1964, 74, 0, true), 1964);
+	/* Unsized board (T6030 J516S), kept. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(2234, 74, 0, true), 2234);
+	/* Sized board (J504): known by height with or without the chosen flag. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1964, 74, 1964, false), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1964, 74, 1964, true), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1890, 74, 1964, false), 1964);
+	/* Sized board with a contradictory chosen flag still derives from fb_height. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1890, 74, 1964, true), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1800, 64, 1864, true), 1864);
+	/* No notch: the framebuffer is the panel whatever the flag says. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1664, 0, 1664, true), 1664);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1080, 0, 0, false), 1080);
+}
+
 static struct kunit_case v14_board_cases[] = {
+	KUNIT_CASE(v14_boot_panel_height),
 	KUNIT_CASE(v14_board_j504),
 	KUNIT_CASE(v14_board_j516c),
 	KUNIT_CASE(v14_board_j514c),
@@ -320,6 +362,7 @@ static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_board_unchanged),
 	KUNIT_CASE(v14_board_swap_timestamps),
 	KUNIT_CASE(v14_swap_timestamps_encoding),
+	KUNIT_CASE(v14_encode_surface_l10r),
 	{}
 };
 

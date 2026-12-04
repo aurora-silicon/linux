@@ -229,8 +229,10 @@ pub(crate) struct Context {
     /// Shared monotonic compute completion ordinal / submit sequence across an M5 multi-channel
     /// context's physical compute queues.
     compute_ordinal: AtomicU32,
-    /// Mixed-engine contexts keep the original inline publication path.
+    /// Whether this logical queue has submitted render work (so compute may have a render prefix).
     render_seen: AtomicBool,
+    /// Number of currently active (published and unretired) render entries for this context.
+    render_active: AtomicU32,
     qos: Arc<QosLease>,
     owner_pid: u32,
     states: WorkStates,
@@ -264,7 +266,7 @@ pub(crate) struct Context {
     /// profile in every record, ring, doorbell and registration.
     policy: Policy,
     /// This logical queue's use of the execution context its VM's queues share
-    /// (`super::exec_share`); `None` on M5.
+    /// (`super::exec_share`).
     share: Option<super::exec_share::Use>,
 }
 impl Context {
@@ -386,6 +388,7 @@ impl Context {
             compute_bindings: AtomicU32::new(0),
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
+            render_active: AtomicU32::new(0),
             qos,
             owner_pid,
             states: match &share {
@@ -427,6 +430,16 @@ impl Context {
         if !self.render_seen.load(Ordering::Relaxed) {
             self.render_seen.store(true, Ordering::Release);
         }
+    }
+    /// Active (published and unretired) render count for this context.
+    pub(crate) fn render_active(&self) -> u32 {
+        self.render_active.load(Ordering::Acquire)
+    }
+    pub(crate) fn inc_render_active(&self) {
+        self.render_active.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn dec_render_active(&self) {
+        self.render_active.fetch_sub(1, Ordering::AcqRel);
     }
     pub(crate) fn note_compute_binding(&self, owned: bool) {
         if owned {
@@ -937,10 +950,12 @@ impl WorkStateLease {
     /// The render channel of `pair` for a publication. When both channels are bound to other
     /// pairs, the least recently used one whose every publication `retired(qids, ordinal)`
     /// moves to `pair`; otherwise [`RENDER_CHANNEL_PENDING`]: the caller waits for retirement
-    /// instead of failing the client.
+    /// instead of failing the client. `required`: the channel the pair's queue records already
+    /// carry, the only one it may take.
     pub(crate) fn render_channel(
         &self,
         pair: u8,
+        required: Option<u32>,
         retired: impl Fn([u8; 2], u64) -> bool,
     ) -> Result<u32> {
         let (index, previous) = self
@@ -948,7 +963,7 @@ impl WorkStateLease {
             .work
             .lock()
             .render
-            .bind(pair, retired)
+            .bind(pair, required, retired)
             .ok_or(RENDER_CHANNEL_PENDING)?;
         if let Some(previous) = previous {
             static REBINDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
