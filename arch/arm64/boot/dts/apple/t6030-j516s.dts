@@ -65,6 +65,7 @@
 						   0x01 0x00 0x00 0x00>;
 	apple,panel-video-open-delay-us = <10000>;
 	apple,panel-hdcp-open-arg = <3>;
+	apple,camera-indicator-surface = <3>;
 
 	panel: panel {
 		compatible = "apple,panel-j516", "apple,panel-mini-led", "apple,panel";
@@ -111,6 +112,7 @@
 
 &isp {
 	apple,platform-id = <16>;
+	apple,camera-indicator = <&dcp>;
 };
 
 &hpm0 {
