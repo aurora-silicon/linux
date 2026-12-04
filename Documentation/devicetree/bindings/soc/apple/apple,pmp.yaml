@@ -48,9 +48,15 @@ properties:
       rather than claim every view as an exclusive resource.
 
   reg-names:
+    minItems: 2
     items:
       - const: pmp
       - const: asc
+      - const: iorvbar
+        description:
+          The coprocessor's reset vector, which iBoot points at the firmware SRAM
+          and locks. A sleep that cuts its power resets it; the OS puts it back
+          before the firmware starts again.
 
   mboxes:
     maxItems: 1
@@ -179,7 +185,7 @@ allOf:
       else:
         properties:
           reg:
-            maxItems: 2
+            maxItems: 3
           power-domains:
             maxItems: 1
           interrupts: false

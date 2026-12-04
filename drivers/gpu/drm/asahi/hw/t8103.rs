@@ -96,6 +96,7 @@ pub(crate) const HWCONFIG: super::HwConfig = HwConfig {
         writable: WRITABLE_V27_2,
         active_mccs: None,
     }),
+    fw_park_for_sleep: false,
 };
 
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]

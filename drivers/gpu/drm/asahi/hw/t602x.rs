@@ -147,6 +147,7 @@ pub(crate) const HWCONFIG_T6022: super::HwConfig = HwConfig {
     sram_size: Some(0x20000),
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     v27_2: None,
+    fw_park_for_sleep: false,
 };
 
 pub(crate) const HWCONFIG_T6021: super::HwConfig = HwConfig {

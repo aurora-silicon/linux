@@ -72,6 +72,7 @@
 #include <linux/platform_device.h>
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
+#include <linux/reboot.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
@@ -577,6 +578,12 @@ struct apple_sleep_extra_off {
 struct apple_sleep_ops {
 	/* What makes a core's last WFI end in a reset, after its timers are masked */
 	void (*deep_wfi_arm)(void);
+	/*
+	 * Optional: the boot core's last WFI, in place of deep_wfi_arm's, for a SoC whose commit
+	 * gives up when an interrupt already pending ends it. Returns only then, with the data
+	 * cache back on; .enter then restarts the machine.
+	 */
+	int (*boot_sleep)(void);
 	/* Once the other cores stop: the I/O domains the commit lowers itself, ANS's last */
 	void (*lower_io)(struct apple_sleep *s);
 	/*
@@ -591,6 +598,14 @@ struct apple_sleep_ops {
 	 * mailbox. No protocol/lifecycle duplication here.
 	 */
 	void (*commit_regs)(struct apple_sleep *s);
+	/*
+	 * Optional, right before commit_regs, for a SoC with commit_stops_cpus and early_context:
+	 * the SoC's quiesce, after which it can still give up, as macOS checks for a raised
+	 * interrupt once more there. Nonzero: it has put its quiesce back; the parked cores are
+	 * released and the entry returns the error, its peers already stopped, and .enter
+	 * restarts the machine.
+	 */
+	int (*commit_quiesce)(struct apple_sleep *s);
 	/* Where the wake enters the kernel with the MMU off: cpu_resume, or a stub ending there */
 	void (*resume)(void);
 	/* Optional, once the mailbox is armed: the last step before the commit word */
@@ -624,6 +639,22 @@ struct apple_sleep_ops {
 	void (*wfi_again)(struct apple_sleep *s);
 	/* Optional: power domain kept across sleep by the SoC provider */
 	bool (*domain_kept)(struct apple_sleep *s, int off);
+	/* Optional: at .prepare, every device suspended and the SMC told the sleep is coming */
+	void (*prepare)(struct apple_sleep *s);
+	/* Optional: right after the SMC's sleep warning (slpw), from the SMC's own .prepare */
+	void (*smc_warned)(struct apple_sleep *s);
+	/* Optional: at .end, last, once the watchdog is back as user space had it */
+	void (*end)(struct apple_sleep *s);
+	/*
+	 * Optional, for apple_sleep_refusal_cycled(): whether @pd's word was switched off and on
+	 * since a refused entry began, which the SoC may do on the asking driver's behalf.
+	 */
+	bool (*refusal_cycled)(struct apple_sleep *s, struct device_node *pd);
+	/*
+	 * Optional: a display coprocessor's driver parked its firmware for the sleep (@parked),
+	 * or started it again, as it tells apple_sleep_display_quiesced().
+	 */
+	void (*display_parked)(struct apple_sleep *s, struct device *dev, bool parked);
 
 	/* Pure bounded planning only; no register read/write or entry authorization. */
 	int (*plan_complex_request)(u32 observed, u32 *request);
@@ -634,6 +665,12 @@ struct apple_sleep_ops {
 	int (*display_stop)(struct apple_sleep *s);
 	/* After the always-on GPU stop, right before SEP's sleep request. */
 	void (*before_enclave)(struct apple_sleep *s);
+	/*
+	 * Optional, for a SoC with early_context and no display_stop: right after the first
+	 * pass of coprocessor stops, past the last refusal. A port that a coprocessor's own
+	 * stop leaves up goes down here. It can't refuse.
+	 */
+	void (*first_stopped)(struct apple_sleep *s);
 	/* After cpu_suspend saved context, before any stopped core loses power. */
 	void (*commit_begin)(struct apple_sleep *s);
 	int (*check)(struct apple_sleep *s);
@@ -887,6 +924,19 @@ struct apple_sleep_soc {
 	unsigned int smc_settle_ms;
 	/* SEP's word: DEV_DISABLE, and not an actual state of 0, says that it is down */
 	bool sep_dev_disable;
+	/* ... before the point of no return, where a failed write still refuses the sleep */
+	bool smc_keys_refuse;
+	/*
+	 * Gen 1: the SMC hears slpa after SEP's stop but before the other coprocessors', the PMP
+	 * among them, as macOS orders them, instead of after every one of them.
+	 */
+	bool smc_before_peers;
+	/*
+	 * A coprocessor stopped at .prepare comes back only through the power cut, so from there
+	 * on a wakeup event is held for after the sleep (pm_wakeup_hold()) and the wake is a full
+	 * one, instead of a refusal that would leave it stopped.
+	 */
+	bool wakeup_hold;
 	/* Live coprocessors with DRAM buffers require WAKE_SLP_DDR across sleep. */
 	bool coproc_slp_ddr;
 	/*
@@ -1125,6 +1175,10 @@ struct apple_sleep {
 	} smc;
 	/* This sleep's wake came from the SMC's sources alone. */
 	bool smc_woke_alone;
+	/* Wakeup events are held (wakeup_hold) from .prepare until the entry returns. */
+	bool wakeups_held;
+	/* The commit gave up after the SMC had slpa: only a restart leads back. */
+	bool no_return;
 	/* A power word the DRAM-kept wake polls stayed latched: this sleep went deep. */
 	bool deep_once;
 	/* Each latched word the commit cleared, as it found it */
@@ -1307,6 +1361,36 @@ void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb)
 	blocking_notifier_chain_unregister(&sleep_usb_asleep_chain, nb);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_usb_asleep_notifier_unregister);
+
+/* See apple_sleep_prepare() */
+static BLOCKING_NOTIFIER_HEAD(sleep_prepare_chain);
+
+int apple_sleep_prepare_notifier_register(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&sleep_prepare_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_prepare_notifier_register);
+
+void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&sleep_prepare_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_prepare_notifier_unregister);
+
+/* See apple_sleep_late_scope_finish() */
+static BLOCKING_NOTIFIER_HEAD(sleep_finish_chain);
+
+int apple_sleep_finish_notifier_register(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&sleep_finish_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_finish_notifier_register);
+
+void apple_sleep_finish_notifier_unregister(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&sleep_finish_chain, nb);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_finish_notifier_unregister);
 
 static unsigned long sleep_usb_wake_ports;
 
@@ -2059,7 +2143,7 @@ static int apple_sleep_enclave_stop(struct apple_sleep *s)
 		return 0;
 	ret = apple_sleep_enclave.stop(apple_sleep_enclave.data);
 	if (ret)
-		dev_err(s->dev, "refused before SEP SLEEP was sent: %d\n", ret);
+		dev_err(s->dev, "refused at SEP sleep step: %d\n", ret);
 
 	return ret;
 }
@@ -2288,6 +2372,9 @@ int apple_sleep_smc_register_saved(struct device *dev,
 	s->smc.saved_ops = ops;
 	s->smc.late_notice = ops->late_notice;
 	s->smc.data = data;
+	/* A gen-1 SMC registers right after slpw, unless a debug link holds slpw back. */
+	if (s->soc->ops->smc_warned && !apple_sleep_debug_link_up())
+		s->soc->ops->smc_warned(s);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_register_saved);
@@ -2437,7 +2524,11 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 	struct apple_sleep *s = apple_sleep;
 	unsigned int i;
 
-	if (!s || !s->soc->regions)
+	if (!s)
+		return;
+	if (s->soc->ops->display_parked)
+		s->soc->ops->display_parked(s, dev, quiesced);
+	if (!s->soc->regions)
 		return;
 	for (i = 0; i < s->soc->ndisp; i++)
 		if (s->display[i].np == dev->of_node)
@@ -3509,7 +3600,10 @@ static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *
 	return ours;
 }
 
-/* Map a PMGR power-state word directly when apple_sleep is not bound on this board. */
+/*
+ * Map a PMGR power-state word directly: when apple_sleep is not bound on this board, or
+ * the domain is in another PMGR block than the one mapped here as "ps".
+ */
 static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem **map)
 {
 	struct device_node *parent;
@@ -3574,11 +3668,10 @@ int apple_sleep_engine_reset(struct device *dev)
 		void __iomem *map = NULL;
 		void __iomem *reg;
 
-		if (s) {
-			if (!sleep_ps_domain(s, it.node, &val))
-				continue;
+		if (s && sleep_ps_domain(s, it.node, &val)) {
 			reg = sleep_power_reg(s, val);
 		} else {
+			/* No sleep engine here, or a domain outside its block (T6000 SIO: east) */
 			reg = sleep_map_pmgr_domain(it.node, &map);
 			if (!reg)
 				continue;
@@ -6308,6 +6401,23 @@ static void __noreturn sleep_boot_wfi(struct apple_sleep *s)
 	}
 }
 
+/*
+ * On a SoC with boot_sleep: the same, but an interrupt already pending that ends the WFI gives
+ * the sleep up, its peers told and stopped and the other cores down. The entry then returns as
+ * an uncommitted one.
+ */
+static int sleep_boot_sleep(struct apple_sleep *s)
+{
+	int ret;
+
+	/* As sleep_deep_wfi_arm(): a timer left running ends the WFI. */
+	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
+	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
+	ret = s->soc->ops->boot_sleep();
+	s->entry_committed = false;
+	return ret;
+}
+
 /* XNU polls these off just before its complex words. The sleep goes on whatever they read. */
 static void apple_sleep_wait_still_on(struct apple_sleep *s)
 {
@@ -6362,6 +6472,20 @@ static int apple_sleep_commit(unsigned long unused)
 	if (early)
 		udelay(SLEEP_EARLY_WFI_SETTLE_US);
 
+	if (s->soc->ops->commit_quiesce) {
+		int ret = s->soc->ops->commit_quiesce(s);
+
+		/*
+		 * Given up with its parked cores still held (the SoC stops them in commit_regs):
+		 * they go back as at a refusal, and the entry returns as an uncommitted one. Its
+		 * peers were told and stopped: .enter restarts the machine.
+		 */
+		if (ret) {
+			s->entry_committed = false;
+			spin_table_unhold_parked();
+			return ret;
+		}
+	}
 	if (s->soc->ops->commit_regs) {
 		/* A SoC whose irreversible steps share nothing with the ones below. */
 		s->soc->ops->commit_regs(s);
@@ -6405,6 +6529,8 @@ static int apple_sleep_commit(unsigned long unused)
 		mdelay(s->soc->boot_wfi_delay_ms);
 	if (s->soc->ops->last_mile == t8142_last_mile && READ_ONCE(sleep_post_commit_ms))
 		t8142_post_commit_probe(s, READ_ONCE(sleep_post_commit_ms));
+	if (s->soc->ops->boot_sleep)
+		return sleep_boot_sleep(s);
 	sleep_boot_wfi(s);
 }
 
@@ -6836,6 +6962,14 @@ static int apple_sleep_smc_pmvc(struct apple_sleep *s)
 	return s->smc.saved_ops->pmvc(s->smc.data);
 }
 
+/* Gen 1, where the SoC asks: the SMC's keys before slpa, while a failure still refuses. */
+static int apple_sleep_smc_keys(struct apple_sleep *s)
+{
+	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops || !s->smc.saved_ops->keys)
+		return -ENODEV;
+	return s->smc.saved_ops->keys(s->smc.data);
+}
+
 static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 {
 	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops ||
@@ -6978,11 +7112,15 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (ret)
 			panic("Apple SEP refused after the always-on GPU stop: %d", ret);
 	} else if (!ret) {
-		if (s->soc->ops->before_enclave) {
+		/* A failed key write is logged by the SMC's driver and refuses before SEP. */
+		if (s->soc->smc_keys_refuse && apple_sleep_smc_defer_notice())
+			ret = apple_sleep_smc_keys(s);
+		if (!ret && s->soc->ops->before_enclave) {
 			s->regs_staged = true;
 			s->soc->ops->before_enclave(s);
 		}
-		ret = apple_sleep_enclave_stop(s);
+		if (!ret)
+			ret = apple_sleep_enclave_stop(s);
 	}
 	if (ret) {
 		dev_dbg(s->dev, "refused before any commit coprocessor stop: %d\n", ret);
@@ -6993,8 +7131,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	/* SEP success belongs to irreversible commitment, never cancellation. */
 	s->entry_committed = true;
 	/* No returning error path below this point. */
-	if (!s->soc->ops->display_stop)
+	if (!s->soc->ops->display_stop) {
 		apple_sleep_coprocs_stop(s, true);
+		if (s->soc->ops->first_stopped)
+			s->soc->ops->first_stopped(s);
+	}
 	/* Its driver's stop ran just above; past the last refusal, a failure goes on. */
 	if (late_display) {
 		ret = s->soc->ops->display_off(s);
@@ -7008,12 +7149,18 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	}
 	s->soc->ops->prepare_regs(s);
 	s->regs_staged = true;
+	if (s->soc->smc_before_peers && !s->soc->ops->commit_notice &&
+	    apple_sleep_smc_defer_notice()) {
+		ret = apple_sleep_smc_late_notice(s);
+		if (ret)
+			panic("Apple SMC sleep notice failed before peer stop: %d", ret);
+	}
 	apple_sleep_coprocs_stop(s, false);
 	if (s->soc->ops->commit_notice) {
 		ret = s->soc->ops->commit_notice(s);
 		if (ret)
 			panic("Apple committed SMC notice failed after peer stop: %d", ret);
-	} else if (apple_sleep_smc_defer_notice()) {
+	} else if (apple_sleep_smc_defer_notice() && !s->soc->smc_before_peers) {
 		/* Gen 1: the SMC hears last, after SEP and the other coprocessors stopped. */
 		ret = apple_sleep_smc_late_notice(s);
 		if (ret)
@@ -7027,6 +7174,8 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	s->entry_prepared = true;
 	return 0;
 }
+
+static void apple_sleep_check_no_return(struct apple_sleep *s);
 
 static int apple_sleep_enter_saved(unsigned long unused)
 {
@@ -7047,17 +7196,49 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	if (ret)
 		return ret;
 	/* cpu_suspend has already saved boot context. Commit never returns. */
-	return apple_sleep_commit(0);
+	ret = apple_sleep_commit(0);
+	/* Unless it gave up, after slpa: see apple_sleep_check_no_return() */
+	s->no_return = true;
+	return ret;
+}
+
+/*
+ * Wakeup events count again. One that came meanwhile stays pending, and the PM core then
+ * makes the wake a full one (pm_consume_dark_wake()), whatever the SMC calls it.
+ */
+static void apple_sleep_wakeups_release(struct apple_sleep *s)
+{
+	if (!s || !s->wakeups_held)
+		return;
+
+	s->wakeups_held = false;
+	pm_wakeup_hold(false);
+	if (pm_wakeup_pending())
+		dev_info(s->dev, "full wake: a wakeup event on the way down\n");
 }
 
 /* A SoC with early_context: the whole entry runs inside cpu_suspend(), on the saved context. */
 static int apple_sleep_enter_early(struct apple_sleep *s)
 {
+	u64 resumes = READ_ONCE(s->mbox->resumes);
 	int ret;
 
 	s->entry_committed = false;
 	s->cntkctl = read_sysreg(cntkctl_el1);
 	ret = cpu_suspend(0, apple_sleep_enter_saved);
+	/* Back through aura's resume, or it counted one meanwhile: the SoC was down after all */
+	if (!ret) {
+		s->no_return = false;
+	} else if (s->no_return) {
+		dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
+		if (READ_ONCE(s->mbox->resumes) != resumes)
+			s->no_return = false;
+	}
+	/*
+	 * Otherwise restart here, still on this core alone with IRQs off: nothing may run on the
+	 * blocks the entry already stopped, as IRQ handlers and the other cores' start would.
+	 */
+	apple_sleep_check_no_return(s);
 	if (ret && s->entry_committed)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	if (!ret) {
@@ -7068,6 +7249,8 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 	if (s->entry_prepared)
 		apple_sleep_enter_cleanup(s);
 	s->soc->ops->cpu_restore(s->mbox->boot_mpidr);
+	/* Back up, or never down */
+	apple_sleep_wakeups_release(s);
 	return ret;
 }
 
@@ -7470,6 +7653,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	}
 
 	apple_sleep->dry_run = apple_sleep->untested && !READ_ONCE(sleep_untested_commit);
+	apple_sleep->no_return = false;
 
 	if (apple_sleep->soc->ops->begin) {
 		ret = apple_sleep->soc->ops->begin(apple_sleep);
@@ -7505,6 +7689,7 @@ static int apple_sleep_begin(suspend_state_t state)
 
 static void apple_sleep_end(void)
 {
+	apple_sleep_wakeups_release(apple_sleep);
 	WRITE_ONCE(sleep_deep_requested, false);
 	sleep_ans_late_release(true);
 	sleep_v27_scope_end();
@@ -7530,6 +7715,8 @@ static void apple_sleep_end(void)
 	} else if (pm_suspend_via_firmware() && !apple_sleep->soc->no_wd2) {
 		apple_sleep_wdt_end(apple_sleep->wdt);
 	}
+	if (pm_suspend_via_firmware() && apple_sleep->soc->ops->end)
+		apple_sleep->soc->ops->end(apple_sleep);
 }
 
 /*
@@ -7812,11 +7999,33 @@ static int apple_sleep_late_scope_begin(void)
 
 static void apple_sleep_late_scope_finish(void)
 {
+	struct apple_sleep *s = apple_sleep;
+
+	apple_sleep_wakeups_release(s);
 	/* .finish also runs when noirq suspend fails before platform .wake. */
 	apple_sleep_smc_scope_end();
 	sleep_v27_scope_end();
+	/*
+	 * What the .prepare chain stopped starts again here, after every early resume (the PMP's
+	 * restart and its requests among them) and before the SMC hears of the wake, on every path
+	 * that ran .prepare: a refused sleep and a dry run too.
+	 */
+	if (pm_suspend_via_firmware())
+		blocking_notifier_call_chain(&sleep_finish_chain, 0, NULL);
 	/* After device early resume, which consumed the ANS receipt. */
 	sleep_ans_late_release(false);
+	/* Registered until the SMC's .complete: its wake commands, the coprocessors back */
+	scoped_guard(mutex, &apple_sleep_smc_lock) {
+		if (s && s->smc.saved_ops && s->smc.saved_ops->finish) {
+			s->smc.saved_ops->finish(s->smc.data);
+			/*
+			 * The SMC named the wake only now, after the PM core's own pass right after
+			 * the noirq resume: consume its IRQ here, or the wake can never stay dark.
+			 * Anything else pending still makes it a full one.
+			 */
+			pm_consume_dark_wake();
+		}
+	}
 }
 
 static int apple_sleep_prepare(void)
@@ -7855,6 +8064,23 @@ static int apple_sleep_prepare(void)
 		}
 	}
 	apple_sleep_gate_prepare(s);
+	if (s->soc->ops->prepare && pm_suspend_via_firmware())
+		s->soc->ops->prepare(s);
+	/*
+	 * A coprocessor stopped from here on, by the chain below or in its late suspend, may not
+	 * start again without the power cut: a wakeup event from here on is kept for after the
+	 * sleep. Not in a dry run, which stops none of them.
+	 */
+	if (s->soc->wakeup_hold && pm_suspend_via_firmware() && !apple_sleep_dry(s)) {
+		s->wakeups_held = true;
+		pm_wakeup_hold(true);
+	}
+	/*
+	 * Last, after every device's suspend and before any late one: a coprocessor that stops
+	 * here, or registers its stop for the commit.
+	 */
+	if (pm_suspend_via_firmware())
+		blocking_notifier_call_chain(&sleep_prepare_chain, 0, NULL);
 
 	return 0;
 }
@@ -7890,12 +8116,35 @@ static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
 	return any;
 }
 
+/*
+ * A sleep given up in the commit leaves the SMC, which has slpa, and the stopped PMP waiting
+ * for a power cut that never comes. The NVMe, the PCIe ports and the other cores do not come
+ * back from that, so restart while the disk is still in order rather than run on without one.
+ */
+static void apple_sleep_check_no_return(struct apple_sleep *s)
+{
+	if (!s->no_return)
+		return;
+
+	dev_emerg(s->dev, "deep sleep was given up after the point of no return, restarting\n");
+	/* In case the restart needs the SMC */
+	if (s->wdt) {
+		writel(0, s->wdt + WDT_WD1_CTL);
+		writel(0, s->wdt + WDT_WD1_COUNT);
+		writel(5 * WDT_TICKS_PER_S, s->wdt + WDT_WD1_BITE);
+		writel(WDT_WD1_RESET_EN, s->wdt + WDT_WD1_CTL);
+	}
+	emergency_restart();
+}
+
 static void apple_sleep_report(void)
 {
 	struct apple_sleep *s = apple_sleep;
 	const struct apple_sleep_wake_name *names = s->soc->wake_names;
 	int i;
 
+	/* Given up in the commit: .enter restarts before this, which is only a second net */
+	apple_sleep_check_no_return(s);
 	/* Back in Linux, before any device resumes: a reset after this is in the resume. */
 	sleep_note(s, 0x7e);
 	if (s->soc->ops->finish)
@@ -8507,6 +8756,9 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 		return;
 	if (!of_device_is_available(np) || of_property_read_u32(np, "apple,npins", &npins) ||
 	    !npins || npins > 512)
+		goto out;
+	/* T6000's pin controller driver keeps its pins across the sleep itself. */
+	if (of_device_is_compatible(np, "apple,t6000-pinctrl"))
 		goto out;
 	/* Without the pins to leave alone none is saved: reading some of them faults. */
 	if (s->soc->regions && !of_property_present(s->dev->of_node, "apple,pinctrl-skip-pins"))
@@ -10908,6 +11160,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8112.h"
 #include "sleep-t6030.h"
 #include "sleep-t6020.h"
+#include "sleep-t6000.h"
 
 /*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a
@@ -10926,6 +11179,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
 	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
 	{ .compatible = "apple,t6020-sleep", .data = &t6020_sleep_soc },
+	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ }
 };
 

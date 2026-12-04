@@ -5715,6 +5715,22 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	}
 }
 
+/*
+ * hw.s2r_park: the HDMI display released for a deep sleep (dcp_hdmi_sleep_release()), or one
+ * whose release was refused. Its HPD stayed high, so no edge connects it. As main's
+ * dcp_s2r_restart_done() does for an s2r_ext DCP, but from a work, as the T6040 link work runs
+ * after its wake: the connect of a converter output waits out the link configuration this
+ * firmware does not send for it (dcp_dptx_connect_raw()), which the resume must not wait for.
+ * A display unplugged meanwhile is reported gone instead.
+ */
+static void dcp_s2r_hdmi_link_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, s2r_hdmi_link_work);
+
+	dev_dbg(dcp->dev, "HDMI: connecting the display released for the sleep\n");
+	dcp_fixed_hdmi_reconnect(dcp, false);
+}
+
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	if (dcp_is_typec_output(dcp)) {
@@ -9390,6 +9406,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_prewarm_work);
 	INIT_WORK(&dcp->t6040_link_work, dcp_t6040_link_work);
 	INIT_DELAYED_WORK(&dcp->t6040_plug_wq, dcp_t6040_plug_work);
+	INIT_WORK(&dcp->s2r_hdmi_link_work, dcp_s2r_hdmi_link_work);
 	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_prewarm_off_work);
 	mutex_init(&dcp->s2r_prewarm_lock);
 	INIT_WORK(&dcp->bl_register_wq, dcp_work_register_backlight);
@@ -9971,6 +9988,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
 	if (dcp) {
 		cancel_work_sync(&dcp->s2r_prewarm_work);
 		cancel_work_sync(&dcp->t6040_link_work);
+		cancel_work_sync(&dcp->s2r_hdmi_link_work);
 		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
@@ -10250,13 +10268,133 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
 	return NULL;
 }
 
+/*
+ * hw.s2r_park (T6000's DCPs, 13.5 firmware): a deep sleep cuts the display blocks' power, the
+ * external ones' too, and a firmware still running then does not start again. So it is parked
+ * after every device's suspend, as macOS does it: A500 puts the IOMFB link to sleep, the AP
+ * goes IDLE where it did, then the IOP, and the CPU stops with the RTKit buffers kept. Not in
+ * a dry run, which cuts no power.
+ */
+static bool dcp_s2r_park_selected(struct apple_dcp *dcp)
+{
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && dcp->hw.s2r_park && !dcp->external &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 && apple_sleep_commit_stops_coprocs() &&
+	       !apple_sleep_dry_run();
+}
+
+/* The IDLE acknowledgment comes through the mailbox that dcp_hold_for_sleep() held. */
+static void dcp_s2r_park_unhold(struct apple_dcp *dcp)
+{
+	if (!dcp->rx_held)
+		return;
+	apple_rtkit_resume_rx(dcp->rtk);
+	dcp->rx_held = false;
+	dcp->s2r_unheld = true;
+}
+
+/* 0 once parked, or with no running firmware to park; else why it is still running */
+static int dcp_s2r_park(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	u32 ctrl;
+	int ret;
+
+	if (dcp->hw.adopt_live_session || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg ||
+	    READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
+		return 0;
+
+	dcp_s2r_park_unhold(dcp);
+	ret = iomfb_s2r_link_sleep_v13_3(dcp);
+	dev_dbg(dcp->dev, "s2r: link sleep (A500): %d\n", ret);
+	if (!ret)
+		ret = apple_rtkit_ap_power_timeout(dcp->rtk, false, 2000);
+	dcp->s2r_ap_idle = !ret;
+	ret = apple_rtkit_idle_iop(dcp->rtk);
+	if (ret) {
+		dev_warn(dcp->dev, "s2r: IOP IDLE failed: %d, not parked\n", ret);
+		/*
+		 * Not parked, so dcp_s2r_unpark() does nothing: the AP goes back ON here, which
+		 * also makes A500's link active again. Before RX is held again: the answer comes
+		 * through the mailbox.
+		 */
+		if (dcp->s2r_ap_idle) {
+			int err = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
+
+			if (err)
+				dev_err(dcp->dev, "s2r: AP not back ON after a failed park: %d\n", err);
+			dcp->s2r_ap_idle = false;
+		}
+		if (dcp->s2r_unheld) {
+			apple_rtkit_hold_rx(dcp->rtk);
+			dcp->rx_held = true;
+			dcp->s2r_unheld = false;
+		}
+		return ret;
+	}
+	apple_rtkit_detach_keep(dcp->rtk);
+	ctrl = readl_relaxed(control);
+	writel_relaxed(ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	dcp->s2r_parked = true;
+	dcp->sleep_fw_runs = false;
+	apple_sleep_display_quiesced(dcp->dev, true);
+	dev_dbg(dcp->dev, "s2r: parked, cpu control %#x\n", ctrl);
+	return 0;
+}
+
+/*
+ * The parked firmware restarts warm, from what IDLE saved: the CPU runs again with the RTKit
+ * buffers kept, INIT and the endpoint map, the started endpoints started again and the AP ON
+ * if the park set it IDLE. That needs its display block to have lost its power: a deep sleep
+ * did that, and after one given up the sleep driver powers the block down and up first. The
+ * panel comes back with the display's resume (poweron).
+ */
+static void dcp_s2r_unpark(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	struct device_node *ps;
+	u32 ctrl;
+	int ret;
+
+	dcp->s2r_park_due = false;
+	if (!dcp->s2r_parked)
+		return;
+	dcp->s2r_parked = false;
+	apple_sleep_display_quiesced(dcp->dev, false);
+	if (!pm_resume_via_firmware()) {
+		ps = of_parse_phandle(dcp->dev->of_node, "resets", 0);
+		if (!apple_sleep_refusal_cycled(ps))
+			dev_warn(dcp->dev, "s2r: sleep given up and the display block not power-cycled: the restart may fail\n");
+		of_node_put(ps);
+	}
+
+	ctrl = readl_relaxed(control);
+	ret = apple_rtkit_reinit_keep(dcp->rtk);
+	if (!ret) {
+		writel_relaxed(ctrl | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		ret = apple_rtkit_wake_keep_ap(dcp->rtk);
+	}
+	if (!ret)
+		ret = apple_rtkit_restart_started_eps(dcp->rtk);
+	if (!ret && dcp->s2r_ap_idle)
+		ret = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
+	dcp->s2r_ap_idle = false;
+	if (ret)
+		dev_err(dcp->dev, "s2r: restart failed: %d (cpu control was %#x)\n", ret, ctrl);
+	else
+		dev_dbg(dcp->dev, "s2r: restarted (cpu control was %#x)\n", ctrl);
+	if (dcp->s2r_unheld) {
+		dcp->s2r_unheld = false;
+		iomfb_pause_presentation(dcp, false);
+	}
+}
+
+static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
+static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
+
 /* dpm_prepare completes for every device before any dpm_suspend callback.
  * Veto early so Thunderbolt cannot tear down a working tunnel first. The
  * same HPD lock serializes this gate against explicit firmware startup.
  */
-static bool dcp_v27_sleep_selected(struct apple_dcp *dcp);
-static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp);
-
 static int dcp_platform_prepare(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -10307,6 +10445,14 @@ static int dcp_platform_prepare(struct device *dev)
 		}
 		return 0;
 	}
+	/*
+	 * A firmware that did not power its display on is stuck: parked for a deep sleep it
+	 * would not answer, and the sleep resets the SoC. Refused here, where the sleep is known.
+	 */
+	if (dcp_s2r_park_selected(dcp) && READ_ONCE(dcp->poweron_timed_out)) {
+		dev_err(dev, "display firmware did not power on, refusing deep sleep\n");
+		return -EBUSY;
+	}
 	if (!dcp->external)
 		return 0;
 	mutex_lock(&dcp->hpd_mutex);
@@ -10330,6 +10476,12 @@ static void dcp_v27_dark_replug_owed(struct apple_dcp *dcp);
 static void dcp_platform_complete(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	/* The sleep failed before this device suspended (dcp_s2r_pm_notify()). */
+	if (dcp->s2r_typec_off) {
+		dcp->s2r_typec_off = false;
+		dcp_enable_typec_work(dcp);
+	}
 
 	/* The iBoot interface's display stays powered across system sleep. */
 	if (dcp_is_iboot(dcp) || READ_ONCE(dcp->sleep_cold_stopped))
@@ -12837,6 +12989,23 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 		dcp_v27_dark_replug_owed(dcp);
 		if (dcp_ext_idle_capable(dcp))
 			dcp_ext_idle_kick(dcp);
+		/* The sleep failed before this device suspended */
+		if (dcp->s2r_typec_off) {
+			dcp->s2r_typec_off = false;
+			dcp_enable_typec_work(dcp);
+		}
+	}
+	/*
+	 * hw.s2r_park, a Type-C output: for a deep sleep its Type-C work stops before the sleep
+	 * starts, so that it does not run while the USB controllers take the Type-C PHYs down in
+	 * their own suspend, which has no set order against this device's. PM_SUSPEND_PREPARE
+	 * has no target state yet: a deep sleep is "mem" when s2idle is not the default.
+	 */
+	if (action == PM_SUSPEND_PREPARE && dcp->hw.s2r_park && dcp_is_typec_output(dcp) &&
+	    !pm_suspend_default_s2idle() && !dcp_takeover_was_aborted(dcp) &&
+	    !dcp->s2r_typec_off) {
+		dcp_disable_typec_work(dcp, false);
+		dcp->s2r_typec_off = true;
 	}
 	/*
 	 * A J714s external display processor that has crashed cannot take its sleep calls, and
@@ -12865,7 +13034,7 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev))
+	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev) && !dcp->hw.s2r_park)
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -13331,6 +13500,7 @@ static int dcp_platform_suspend(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
 	dcp->sleep_fw_runs = false;
+	dcp->s2r_park_due = false;
 	/*
 	 * The display subsystem's suspend already stopped this DCP and lowered its power words:
 	 * its registers sit behind a powered-off block, and a read there stalls the CPU.
@@ -13538,7 +13708,11 @@ static int dcp_platform_suspend(struct device *dev)
 	 * connected, and resume powers the CRTC back up through dcp_poweron()
 	 * as after DPMS off.
 	 */
-	dcp_disable_typec_work(dcp, false);
+	/* Stopped already for a deep sleep, see dcp_s2r_pm_notify() */
+	if (dcp->s2r_typec_off)
+		dcp->s2r_typec_off = false;
+	else
+		dcp_disable_typec_work(dcp, false);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	if (dcp->external_native)
 		disable_work_sync(&dcp->external_audio_work);
@@ -13547,13 +13721,38 @@ static int dcp_platform_suspend(struct device *dev)
 		av_service_disconnect(dcp);
 
 	if (dcp->hdmi_hpd_irq) {
+		int ret = 0;
+
+		/* A display still being connected after the last wake first. */
+		flush_work(&dcp->s2r_hdmi_link_work);
 		disable_irq(dcp->hdmi_hpd_irq);
 		/*
-		 * The firmware runs through this sleep, so the HDMI output
-		 * keeps its link as through DPMS off (see dcp_poweroff()), and
-		 * resume lights it again through dcp_poweron(). Only a display
-		 * that is gone is reported and released here. Releasing one
-		 * that stays attached reports it unplugged, and nothing
+		 * hw.s2r_park: a firmware parked for a deep sleep drives no link,
+		 * so an attached display is released and its converter powered
+		 * down (dcp_hdmi_sleep_release()); resume connects it again. A
+		 * link that cannot be released refuses the sleep here, before
+		 * anything is parked or powered down. The firmware may have
+		 * dropped the display on the way (dcp_hdmi_link_release()): it is
+		 * connected again as after a wake, and kept as it is otherwise.
+		 */
+		if (dcp_s2r_park_selected(dcp))
+			ret = dcp_hdmi_sleep_release(dcp);
+		if (ret < 0) {
+			dev_err(dev, "HDMI link not released (%d), refusing deep sleep\n", ret);
+			enable_irq(dcp->hdmi_hpd_irq);
+			if (dcp->avep)
+				av_service_connect(dcp);
+			dcp_enable_typec_work(dcp);
+			queue_work(system_dfl_wq, &dcp->s2r_hdmi_link_work);
+			return -EBUSY;
+		}
+		dcp->s2r_hdmi_released = ret > 0;
+		/*
+		 * Otherwise the firmware runs through this sleep, so the HDMI
+		 * output keeps its link as through DPMS off (see dcp_poweroff()),
+		 * and resume lights it again through dcp_poweron(). Only a
+		 * display that is gone is reported and released here. Releasing
+		 * one that stays attached reports it unplugged, and nothing
 		 * connects it again after the wake: its HPD stays high, so no
 		 * edge comes, and a CRTC userspace turned off for the unplug
 		 * never runs dcp_poweron(). A T6030 native output's resume sets
@@ -13569,10 +13768,47 @@ static int dcp_platform_suspend(struct device *dev)
 	 */
 	dcp->sleep_fw_runs = true;
 	device_set_wakeup_path(dev);
-	dcp_sleep_hold_phys(dcp);
+	/*
+	 * A firmware parked for the sleep drives no PHY, so the PHY's power domain is left to
+	 * genpd: off before the commit, on again after its parents at the wake. Held on, it
+	 * would keep its state while the commit lowers those parents under it. The crossbar of
+	 * a Type-C display's route shares that domain and wakes with its output lost, while the
+	 * mux core still holds the selection: take the output down while it has power, and
+	 * resume selects it again before the link connects, as for an s2r_ext DCP.
+	 */
+	dcp->s2r_park_due = dcp_s2r_park_selected(dcp);
+	dcp->s2r_phys_unheld = dcp->s2r_park_due;
+	if (!dcp->s2r_park_due)
+		dcp_sleep_hold_phys(dcp);
+	else
+		dcp_typec_route_park(dcp);
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
-	dcp_commit_stop_arm(dcp);
+	/* hw.s2r_park: parked in the late suspend and restarted warm, never stopped cold. */
+	if (!dcp->hw.s2r_park)
+		dcp_commit_stop_arm(dcp);
+
+	return 0;
+}
+
+/*
+ * hw.s2r_park: a parked firmware only starts again once its block lost power. So it is parked
+ * after every device's suspend: when one of those refuses the sleep, nothing has stopped it.
+ * A firmware that could not be parked refuses the sleep: the sleep driver checks only the
+ * internal DCP's CPU before the commit, and the display blocks go down under a running one.
+ */
+static int dcp_platform_suspend_late(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (dcp->s2r_park_due)
+		ret = dcp_s2r_park(dcp);
+	dcp->s2r_park_due = false;
+	if (ret) {
+		dev_err(dev, "display firmware not parked (%d), refusing deep sleep\n", ret);
+		return -EBUSY;
+	}
 
 	return 0;
 }
@@ -13581,6 +13817,33 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp)
 {
 	disconnected_hpd_event(dcp->connector);
 	dcp_dptx_disconnect(dcp, 0);
+}
+
+/*
+ * As dcp_hdmi_disconnect(), but reported gone only once the firmware has released the link.
+ * In a release the firmware reports the display unplugged and sets the PHY rate to 0
+ * (SET_LINK_RATE) before it answers: a call that timed out after both has released the link,
+ * and only its answer is late (AFK frees it then). A release that timed out is still asked
+ * for and goes on in the firmware, so the port takes a connect again either way.
+ * Returns 0 once released.
+ */
+int dcp_hdmi_link_release(struct apple_dcp *dcp)
+{
+	struct dptx_port *port = &dcp->dptxport[0];
+	u32 unplugs = dcp_typec_fw_unplugs(dcp);
+	int ret = dcp_dptx_disconnect(dcp, 0);
+
+	if (ret == -ETIMEDOUT) {
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			port->connected = false;
+		if (dcp_typec_fw_unplugs(dcp) != unplugs && !READ_ONCE(port->link_rate)) {
+			dev_info(dcp->dev, "HDMI: link down before the release was answered\n");
+			ret = 0;
+		}
+	}
+	if (!ret)
+		disconnected_hpd_event(dcp->connector);
+	return ret;
 }
 
 static int dcp_platform_resume(struct device *dev)
@@ -13631,6 +13894,10 @@ static int dcp_platform_resume(struct device *dev)
 	if (READ_ONCE(dcp->ext_dead))
 		return 0;
 
+	/* A released display's converter first: it starts up while the firmware restarts. */
+	if (dcp->s2r_hdmi_released && dcp->dp2hdmi_pwren)
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+	dcp_s2r_unpark(dcp);
 	dcp->link_recovery_tries = 0;
 	if (dcp_is_ext26(dcp)) {
 		if (!(readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) & APPLE_DCP_COPROC_CPU_CONTROL_RUN) ||
@@ -13648,12 +13915,27 @@ static int dcp_platform_resume(struct device *dev)
 	dcp_release_after_sleep(dcp);
 	iomfb_v14_7_backlight_resume(dcp);
 	/* Its crossbar output, parked by the suspend, before the link connects again. */
-	if (dcp_is_external_h17p(dcp))
+	if (dcp_is_external_h17p(dcp) || dcp->s2r_phys_unheld)
 		dcp_typec_route_unpark(dcp);
 	dcp_enable_typec_work(dcp);
 	/* The HDMI output's PHY and crossbar may have lost their setup in sleep. */
 	if (dcp->external_native)
 		dcp_fabric_hdmi_reinit(dcp, "after system sleep");
+	/*
+	 * hw.s2r_park: the PHYs were not held, so a deep sleep took the fixed HDMI output's PHY
+	 * and crossbar down with their power domain, and the crossbar driver keeps no state
+	 * across it. Set them up again, a display attached or not, as main does after a deep
+	 * sleep for an s2r_ext DCP. Also after a sleep given up: there it only repeats the
+	 * setup.
+	 */
+	else if (dcp->s2r_phys_unheld)
+		dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
+	dcp->s2r_phys_unheld = false;
+	/* The display released for the sleep, on the output just set up; not in the resume. */
+	if (dcp->s2r_hdmi_released) {
+		dcp->s2r_hdmi_released = false;
+		queue_work(system_dfl_wq, &dcp->s2r_hdmi_link_work);
+	}
 	/* Before the HPD IRQ comes back: an edge from now on is replayed. */
 	if (dcp->hdmi_hpd_irq)
 		dcp_hdmi_unplugged_in_sleep(dcp);
@@ -13687,6 +13969,7 @@ static const struct dev_pm_ops dcp_platform_pm_ops = {
 	.prepare = pm_sleep_ptr(dcp_platform_prepare),
 	.complete = pm_sleep_ptr(dcp_platform_complete),
 	.suspend = pm_sleep_ptr(dcp_platform_suspend),
+	.suspend_late = pm_sleep_ptr(dcp_platform_suspend_late),
 	.resume = pm_sleep_ptr(dcp_platform_resume),
 	.freeze = pm_sleep_ptr(dcp_platform_freeze),
 	.thaw = pm_sleep_ptr(dcp_platform_resume),
@@ -13804,6 +14087,22 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8103_dcpext = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_dcp = {
 	.num_dptx_ports = 0,
+};
+
+/* T6000's internal DCP: parked for a deep sleep, see dcp_s2r_park() */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
+	.num_dptx_ports = 0,
+	.s2r_park = true,
+};
+
+/*
+ * T6000's external DCPs: the generic apple,dcpext entry they matched before, and a running
+ * firmware parked for a deep sleep as the internal one's
+ */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
+	.external_processor = true,
+	.num_dptx_ports = 2,
+	.s2r_park = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
@@ -13974,6 +14273,8 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6050-dcpext", .data = &apple_dcp_hw_t6050_dcpext },
 	{ .compatible = "apple,t6020-dcp", .data = &apple_dcp_hw_t6020,  },
 	{ .compatible = "apple,t6020-dcpext", .data = &apple_dcp_hw_t6020_dcpext, },
+	{ .compatible = "apple,t6000-dcp", .data = &apple_dcp_hw_t6000,  },
+	{ .compatible = "apple,t6000-dcpext", .data = &apple_dcp_hw_t6000_dcpext, },
 	{ .compatible = "apple,t8103-dcp", .data = &apple_dcp_hw_t8103,  },
 	{ .compatible = "apple,t8103-dcpext", .data = &apple_dcp_hw_t8103_dcpext, },
 	{ .compatible = "apple,t8112-dcp", .data = &apple_dcp_hw_t8112,  },

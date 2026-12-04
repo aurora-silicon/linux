@@ -26,8 +26,10 @@
 #include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/platform_device.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -140,6 +142,8 @@ struct spihid_apple {
 	atomic_t power;
 
 	bool irq_wake_enabled;
+	/* No wake source in a firmware-driven sleep: the T6000's, where the SMC wakes for it */
+	bool fw_sleep_off;
 };
 
 /**
@@ -1261,6 +1265,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		if (err)
 			dev_warn(dev, "cannot enable wakeup: %d\n", err);
 	}
+	spihid->fw_sleep_off = apple_t6000_sleep_described();
 
 	/* request device information */
 	dev_dbg(dev, "request device info");
@@ -1332,6 +1337,14 @@ static int spihid_apple_core_suspend(struct device *dev)
 {
 	int ret;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+	/*
+	 * The T6000 firmware-driven sleep cuts the SoC's power. Keys and the trackpad wake the
+	 * machine through the SMC there, and an armed interrupt would turn every other wake
+	 * into a full one. So the controller is powered off and booted again on resume, as
+	 * for a device that is no wakeup source.
+	 */
+	bool wake = device_may_wakeup(dev) &&
+		    !(spihid->fw_sleep_off && pm_suspend_via_firmware());
 
 	if (spihid->tp.hid) {
 		ret = hid_driver_suspend(spihid->tp.hid, PMSG_SUSPEND);
@@ -1365,7 +1378,7 @@ static int spihid_apple_core_suspend(struct device *dev)
 	 * system. Its state is kept, so resume does not reboot it.
 	 */
 	spihid->irq_wake_enabled = false;
-	if (device_may_wakeup(dev)) {
+	if (wake) {
 		ret = spihid->ops->enable_irq_wake(spihid->ops);
 		if (!ret) {
 			spihid->irq_wake_enabled = true;

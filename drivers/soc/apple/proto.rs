@@ -29,6 +29,10 @@ pub(crate) const MSG_SET_SHMEM: u64 = 0x18;
 pub(crate) const MSG_BOOT_TZ0_ACK1: u64 = 0x69;
 pub(crate) const MSG_BOOT_TZ0_ACK2: u64 = 0xd2;
 pub(crate) const MSG_BOOT_IMG4_ACK: u64 = 0x6a;
+// The enclave's boot without firmware: op 8 in place of the IMG4 tells the SEPROM to
+// resume the sepOS still in RAM; it answers 0x6c ("SEP resumed from RAM").
+pub(crate) const MSG_BOOT_RESUME: u64 = 0x8;
+pub(crate) const MSG_BOOT_RESUMED: u64 = 0x6c;
 
 // 4 KiB units even though CPU pages are 16 KiB
 pub(crate) const IOVA_SHIFT: u32 = 12;
@@ -87,6 +91,10 @@ pub(crate) fn shmem_registration(iova: u64, size: usize) -> Result<Message> {
 }
 
 pub(crate) const CONTROL_REPLY_TYPE: u8 = 0x01;
+/// Control messages (tag 0) with which a resumed enclave reports its OS running again.
+pub(crate) const CONTROL_OS_ACTIVE: u8 = 0x0d;
+/// The same report, in the other form the enclave sends it.
+pub(crate) const CONTROL_OS_ACTIVE_2: u8 = 0x15;
 
 pub(crate) const TAG_ENTROPY: u8 = 0xE7;
 

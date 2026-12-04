@@ -40,6 +40,13 @@ int apple_pmp_send_power_command(const void *data, u8 command,
 extern const struct dev_pm_ops apple_pmp_pm_ops;
 int apple_pmp_sleep(const void *data);
 int apple_pmp_wake(const void *data);
+/*
+ * After a power cycle, with the CPU stopped: its SRAM back, then RTKit afresh (its CPU is
+ * started between the two), then the boot and the PMP endpoint.
+ */
+int apple_pmp_sram_restore(const void *data);
+int apple_pmp_reinit(const void *data);
+int apple_pmp_boot(const void *data);
 
 /*
  * What the sleep's last step needs to idle and stop the PMP with interrupts off: its RTKit and
