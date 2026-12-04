@@ -1453,17 +1453,22 @@
 
 /*
  * Per-channel DCS_CTL registers for the four populated T8132 DRAM channels
- * (slots 0 and 2 on each AMCC). Here and not in t8132-memory.dtsi: the
- * legacy-loader adapter shares that file with two-entry MCC reg arrays.
+ * (slots 0 and 2 on each AMCC). Kept in a child node rather than &mcc's reg
+ * array so retained older kernels still see only the two cache apertures;
+ * here and not in t8132-memory.dtsi so the legacy-loader adapter is unchanged.
  */
 &mcc {
-	reg = <0x2 0x20000000 0x0 0x1c1c04>,
-	      <0x2 0x22000000 0x0 0x1c1c04>,
-	      <0x2 0x20400020 0x0 0x4>,
-	      <0x2 0x20800020 0x0 0x4>,
-	      <0x2 0x22400020 0x0 0x4>,
-	      <0x2 0x22800020 0x0 0x4>;
-	reg-names = "plane0", "plane1", "dcs0", "dcs2", "dcs4", "dcs6";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	ranges;
+
+	dcs@220400020 {
+		reg = <0x2 0x20400020 0x0 0x4>,
+		      <0x2 0x20800020 0x0 0x4>,
+		      <0x2 0x22400020 0x0 0x4>,
+		      <0x2 0x22800020 0x0 0x4>;
+		reg-names = "dcs0", "dcs2", "dcs4", "dcs6";
+	};
 };
 
 /*
