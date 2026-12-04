@@ -350,7 +350,7 @@ impl crate::g17::Firmware {
         match committed {
             Ok(()) if busy => manager.note_busy_growth(previous),
             // The prepared growth is dropped by the caller after the device mutex.
-            Err(_) if busy => manager.defer_busy_growth(crate::g17::now_ns()),
+            Err(_) if busy => manager.defer_growth(crate::g17::now_ns()),
             committed => committed?,
         }
         Ok(())
@@ -395,6 +395,8 @@ impl crate::g17::Shared {
                             .is_some_and(|pair| pair.published_in_flight());
                         entry.borrowed_dependencies =
                             entry.pair.as_ref().map(|pair| pair.dependency_snapshot());
+                        entry.borrowed_replay =
+                            entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
                             entry.pair.as_ref().and_then(|pair| pair.switch_in_flight());
                         entry.growing = true;
@@ -419,6 +421,7 @@ impl crate::g17::Shared {
                             &dev,
                             &vm,
                             manager.firmware_target(),
+                            0,
                             None,
                         )
                     }
@@ -438,6 +441,7 @@ impl crate::g17::Shared {
                 }
                 entry.pair = pair.take();
                 entry.borrowed_dependencies = None;
+                entry.borrowed_replay = None;
                 entry.borrowed_switch = None;
                 entry.growing = false;
                 // The grow work item requests an event pass when it finishes.
