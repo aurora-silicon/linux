@@ -3573,6 +3573,8 @@ bool apple_sleep_refusal_cycled(struct device_node *pd)
 	unsigned int i;
 	int word;
 
+	if (s && s->soc->ops->refusal_cycled)
+		return s->soc->ops->refusal_cycled(s, pd);
 	if (!r || !r->refusal_cycled || !pd)
 		return false;
 	word = sleep_region_domain_offset(s, pd);

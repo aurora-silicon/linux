@@ -155,6 +155,15 @@ struct apple_smc {
 	/* apple,sleep-pmvc: when set, the pmVC value written at the sleep commit. */
 	bool sleep_pmvc_set;
 	u32 sleep_pmvc;
+	/* Gen 1: pmVC and WKTP went out ahead of slpa, at the last step that can refuse. */
+	bool gen1_keys_sent;
+	/*
+	 * T6000 with its firmware-driven sleep described: a failed slpw refuses the sleep, slpa
+	 * and the AP idle notice follow each other without gaps, and AP ON is tried three times.
+	 */
+	bool sleep_t6000;
+	/* T6000: AP ON went out at the noirq resume, the wake record waits for .finish */
+	bool wake_at_finish;
 	/* To be told at the noirq suspend, after the debug link's cut. */
 	bool sleep_warn_late;
 	/* In a noirq phase: replies are polled for. */

@@ -610,6 +610,13 @@ pub(crate) trait GpuManager: Send + Sync {
     /// Release the queue structures of invalidated contexts after firmware reports that all data
     /// masters are powered off.
     fn fw_power_off(&self);
+    /// Have the firmware stopped at the commit of a sleep that cuts the SoC's power, from the
+    /// sleep's .prepare: see [`hw::HwConfig::fw_park_for_sleep`]. `dev` is the GPU's platform
+    /// device.
+    fn sleep_park(&self, dev: *mut kernel::bindings::device) -> Result;
+    /// Start the firmware stopped at the commit again, from the sleep's .finish;
+    /// the GPU's resume calls it again and finds nothing to do.
+    fn sleep_unpark(&self, dev: *mut kernel::bindings::device);
 }
 
 /// Private generic trait for functions that don't need to escape this module.
@@ -1681,6 +1688,10 @@ impl GpuManager::ver {
 
 extern "C" {
     fn asahi_min_cpu_capacity() -> u32;
+    fn asahi_sleep_fw_park(dev: *mut core::ffi::c_void, rtk: *mut core::ffi::c_void)
+        -> core::ffi::c_int;
+    fn asahi_sleep_fw_unpark(dev: *mut core::ffi::c_void, rtk: *mut core::ffi::c_void)
+        -> core::ffi::c_int;
 }
 
 #[versions(AGX)]
@@ -2218,6 +2229,24 @@ impl GpuManager for GpuManager::ver {
         }
         if let Err(err) = garbage.push_within_capacity(ctx) {
             core::mem::forget(err.0);
+        }
+    }
+
+    fn sleep_park(&self, dev: *mut kernel::bindings::device) -> Result {
+        let mut guard = self.rtkit.lock();
+        let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        // SAFETY: `dev` is the bound GPU platform device and `rtk` its live RTKit, set once at
+        // probe and kept for the binding, so it outlives the sleep's commit, which uses it with
+        // every other CPU stopped and interrupts off.
+        kernel::error::to_result(unsafe { asahi_sleep_fw_park(dev.cast(), rtk.as_raw().cast()) })
+    }
+
+    fn sleep_unpark(&self, dev: *mut kernel::bindings::device) {
+        let mut guard = self.rtkit.lock();
+        if let Some(rtk) = guard.as_mut().as_pin_mut() {
+            // SAFETY: As in `sleep_park`. The helper logs its own failure: the firmware then
+            // stays stopped until the next sleep that cuts the power.
+            unsafe { asahi_sleep_fw_unpark(dev.cast(), rtk.as_raw().cast()) };
         }
     }
 

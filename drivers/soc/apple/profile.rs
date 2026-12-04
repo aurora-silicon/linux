@@ -157,6 +157,66 @@ const DART_T8112: DartWindow = DartWindow {
     range: [0x0, 0x4000, 0x0, 0xffff_0000],
 };
 
+/// How the enclave goes to sleep for a deep sleep, and how it comes back.
+#[derive(Clone, Copy)]
+pub(crate) struct SleepProfile {
+    /// How long the enclave gets to answer its sleep request.
+    pub(crate) answer_ms: u32,
+    /// Only the answer ends the wait for it, and after it the domain is down once its actual
+    /// state reads 0; otherwise DEV_DISABLE ends either wait.
+    pub(crate) gate_actual: bool,
+    /// After the power cut the SEPROM resumes sepOS from RAM: the domain is powered on with
+    /// its minimum state raised, and the enclave is asked through its boot endpoint (TZ0,
+    /// then op 8, answered by 0x6c). Otherwise a doorbell wakes it.
+    pub(crate) seprom_resume: bool,
+    /// The answer's result says whether the enclave took the request: any but 0 refuses the
+    /// sleep at once, with the enclave still awake. Otherwise any answer is taken.
+    pub(crate) answer_result: bool,
+    /// The enclave's DART goes down with the enclave's own power island: saved before the
+    /// request, its commands gated from then on, and before the enclave
+    /// resumes, reset and its translations put back as a DART that lost its power. Otherwise
+    /// the DART's apple,sleep-restore list does it.
+    pub(crate) dart_island: bool,
+    /// The enclave comes back once the tasks run again (`PM_POST_SUSPEND`),
+    /// so that a SEPROM that doesn't answer holds up only the enclave's users, not the resume;
+    /// otherwise in the device's resume.
+    pub(crate) wake_after_thaw: bool,
+    /// On the commit-staged path, a post-send timeout or no-gate refuses the sleep and marks the
+    /// enclave lost (`EAGAIN`) instead of panicking.
+    pub(crate) commit_soft_fail: bool,
+    /// The commit reads the power-state word through a non-posted mapping where the PMGR's
+    /// bus asks for one; otherwise through a posted one.
+    pub(crate) ps_nonposted: bool,
+}
+
+/// Every SoC but T6000.
+const SLEEP_DEFAULT: SleepProfile = SleepProfile {
+    answer_ms: crate::proto::SLEEP_TIMEOUT_MS,
+    gate_actual: false,
+    seprom_resume: false,
+    answer_result: false,
+    dart_island: false,
+    wake_after_thaw: false,
+    commit_soft_fail: false,
+    ps_nonposted: false,
+};
+
+/// T6000 deep sleep: the request is staged at device suspend and sent in `.enter` at the
+/// commit boundary, after every returnable refusal, because a T6000 enclave that gated its
+/// own island will not power back on without a SoC power cut (`ps_sep` stays at actual 0).
+/// Waits 15 s for the answer and matches it by its tag, polls actual state to 0 after it,
+/// and resumes sepOS through the SEPROM after the wake.
+const SLEEP_T6000: SleepProfile = SleepProfile {
+    answer_ms: 15000,
+    gate_actual: true,
+    seprom_resume: true,
+    answer_result: true,
+    dart_island: true,
+    wake_after_thaw: true,
+    commit_soft_fail: true,
+    ps_nonposted: true,
+};
+
 pub(crate) struct PlatformProfile {
     pub(crate) name: &'static str,
     /// Capacity of the boot shared-memory window. The layout is still checked
@@ -188,6 +248,8 @@ pub(crate) struct PlatformProfile {
     /// The `xart_guard` level when the parameter is left at its default (see
     /// [`crate::xart_guard`]).
     pub(crate) xart_guard: u8,
+    /// The enclave's deep sleep (see [`SleepProfile`]).
+    pub(crate) sleep: SleepProfile,
 }
 
 pub(crate) const T8103: PlatformProfile = PlatformProfile {
@@ -226,6 +288,7 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
     // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
     // predates Linux, so the guard would only block it.
     xart_guard: 0,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// M1 Pro (J316s). The M1 family cold-boots its SEP like T8103, so the boot
@@ -267,6 +330,7 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     // As T8103. On J316s, creating the identity keybag also rewrites a
     // session record that predates Linux.
     xart_guard: 0,
+    sleep: SLEEP_T6000,
 };
 
 pub(crate) const T6020: PlatformProfile = PlatformProfile {
@@ -300,6 +364,7 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// M2 Pro/Max on system firmware before 26.3. Their enclave refuses the
@@ -356,6 +421,7 @@ pub(crate) const T8140: PlatformProfile = PlatformProfile {
     // Linux records from before the guard's list exist here, and Linux has
     // left the macOS records unchanged on this platform.
     xart_guard: 0,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// MacBook Air M2 (J413, J415). iBoot leaves the SEP running and the Mesa
@@ -401,6 +467,7 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // Guarded from its first Linux boot (2026-10-16): no record refused.
     xart_guard: 1,
+    sleep: SLEEP_DEFAULT,
 };
 
 /// MacBook Air M3 (J613, J615). The J613 and J615 ADTs (26.6.2, 25G83) are

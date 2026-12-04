@@ -282,6 +282,8 @@ struct aic_info {
 	bool fw_suspend;
 	/* If set, fw_suspend holds only where this says the sleep is described */
 	bool (*fw_suspend_described)(void);
+	/* The wake-armed lines stay unmasked from the syscore suspend to the last WFI */
+	bool fw_suspend_wake_open;
 };
 
 static const struct aic_info aic1_info __initconst = {
@@ -347,6 +349,22 @@ static const struct aic_info aic3_info __initconst = {
 
 	.fast_ipi	= true,
 	.local_fast_ipi = true,
+};
+
+/*
+ * T6000 (M1 Pro): its AICv2 loses its configuration in the firmware-driven sleep, which is
+ * set up where the device tree describes it; T6001 and T6002 share the compatible. Lines
+ * armed for wake stay unmasked to the end, so that a wake event that comes in during the
+ * entry still shows as pending.
+ */
+static const struct aic_info aic2_t6000_info __initconst = {
+	.version = 2,
+	.irq_cfg = AIC2_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
+	.fw_suspend = true,
+	.fw_suspend_described = apple_t6000_sleep_described,
+	.fw_suspend_wake_open = true,
 };
 
 /*
@@ -436,6 +454,10 @@ static const struct of_device_id aic_info_match[] = {
 	{
 		.compatible = "apple,t8015-aic",
 		.data = &aic1_fipi_info,
+	},
+	{
+		.compatible = "apple,t6000-aic",
+		.data = &aic2_t6000_info,
 	},
 	{
 		.compatible = "apple,aic",
@@ -535,6 +557,35 @@ void aic_sleep_mask_all(void)
 		ic->sleep_globals[i] = aic_ic_read(ic, AIC_CONFIG + i * 4);
 	for (i = 0; ic->sleep_targets && i < min(num_possible_cpus(), 32U); i++)
 		ic->sleep_cpu_ids[i] = aic_ic_read(ic, AIC_CPU_BLOCK(i));
+}
+
+/* Unmask the lines the IRQ core has armed for wake and not masked, from its books. */
+static void aic_sleep_open_wake_lines(struct aic_irq_chip *ic)
+{
+	u32 off = 0;
+	int die, i;
+
+	for (die = 0; die < ic->nr_die; die++, off += ic->info.die_stride) {
+		for (i = 0; i < ic->nr_irq; i++) {
+			unsigned int virq = irq_find_mapping(ic->hw_domain, AIC_IRQ_HWIRQ(die, i));
+			struct irq_data *d = virq ? irq_get_irq_data(virq) : NULL;
+
+			if (d && irqd_is_wakeup_set(d) && !irqd_irq_masked(d))
+				aic_ic_write(ic, ic->info.mask_clr + off + MASK_REG(i),
+					     MASK_BIT(i));
+		}
+	}
+}
+
+/*
+ * As aic_sleep_mask_all(), for a sleep that leaves the lines armed for wake open to the last
+ * WFI: a wake event during the entry then ends that WFI instead of waiting in a masked line.
+ * aic_sleep_restore() puts back the masks as they were before.
+ */
+void aic_sleep_mask_all_but_wake(void)
+{
+	aic_sleep_mask_all();
+	aic_sleep_open_wake_lines(aic_irqc);
 }
 
 void aic_sleep_restore(void)
@@ -1329,6 +1380,8 @@ static int aic_syscore_suspend(void *data)
 			aic_ic_write(ic, ic->info.mask_set + off + i * 4, U32_MAX);
 		off += ic->info.die_stride;
 	}
+	if (ic->info.fw_suspend_wake_open)
+		aic_sleep_open_wake_lines(ic);
 	aic_sleep.saved = true;
 
 	return 0;

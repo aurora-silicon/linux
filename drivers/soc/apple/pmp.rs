@@ -116,6 +116,9 @@ const OPTIONAL_BOOTARGS: [(&[u8; 4], &CStr); 5] = [
 struct PmpAllocation {
     addr: u64,
     alloc: Coherent<[u8]>,
+    /// Given before the firmware's last restart from its reset vector. It stays allocated and
+    /// mapped, as the firmware may still point there, but no longer counts in the budget.
+    held_over: bool,
 }
 
 struct IovaTableEntry {
@@ -147,6 +150,13 @@ struct PmpState {
     ioreg_ids: KVec<u32>,
     /// Held from a system sleep's start until its end.
     sram: Option<SramCopy>,
+    /// The firmware was started again after a system sleep took its power.
+    restarted: bool,
+    /// After such a restart it asked for its IOVA table again: it sets itself up from the
+    /// start, its buffer included.
+    setup_again: bool,
+    /// ... and its first REGISTER_IOREG from then on begins a new list.
+    ioreg_new_list: bool,
 }
 
 impl PmpState {
@@ -159,6 +169,9 @@ impl PmpState {
             ioreg_entries: KVec::with_capacity(340, GFP_KERNEL)?,
             ioreg_ids: KVec::with_capacity(340, GFP_KERNEL)?,
             sram: None,
+            restarted: false,
+            setup_again: false,
+            ioreg_new_list: false,
         })
     }
     fn find_alloc(&self, addr: u64) -> Option<usize> {
@@ -302,7 +315,15 @@ impl PmpData {
     }
     fn get_iova_table(&self) -> Result<u64> {
         let mut state = self.state.lock();
-        if state.iova_table.is_some() {
+        if let Some(table) = &state.iova_table {
+            // A firmware restarted from its kept SRAM can set itself up again: the PIO
+            // ranges are still mapped from the first time.
+            if state.restarted {
+                let msg = (OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address();
+                state.setup_again = true;
+                state.ioreg_new_list = true;
+                return Ok(msg);
+            }
             dev_err!(self.dev, "Asked for iova table with existing buffer");
             return Err(EIO);
         }
@@ -375,6 +396,7 @@ impl PmpData {
             PmpAllocation {
                 addr: addr,
                 alloc: iomem,
+                held_over: false,
             },
             GFP_KERNEL,
         ) {
@@ -387,7 +409,9 @@ impl PmpData {
         let mut state = self.state.lock();
         if let Some(idx) = state.find_alloc(addr) {
             let freed = state.allocs.swap_remove(idx);
-            state.alloc_budget.release(freed.alloc.size() as u64);
+            if !freed.held_over {
+                state.alloc_budget.release(freed.alloc.size() as u64);
+            }
         } else {
             dev_err!(
                 self.dev,
@@ -401,7 +425,7 @@ impl PmpData {
     }
     fn set_buf(&self, addr: u64) -> Result<u64> {
         let mut state = self.state.lock();
-        if state.value_buf.is_some() {
+        if state.value_buf.is_some() && !state.setup_again {
             dev_err!(self.dev, "Setting a buffer when one exists");
             return Err(EIO);
         }
@@ -422,6 +446,11 @@ impl PmpData {
     }
     fn register_ioreg(&self, addr: u64) -> Result<u64> {
         let mut state = self.state.lock();
+        if state.ioreg_new_list {
+            state.ioreg_new_list = false;
+            state.ioreg_entries.clear();
+            state.ioreg_ids.clear();
+        }
         if !pmp_alloc::ioreg_fits(state.ioreg_entries.len()) {
             dev_err!(
                 self.dev,
@@ -676,6 +705,44 @@ impl PmpData {
         // and `control` is inside the ASC mapping held by `self`.
         to_result(unsafe { bindings::apple_rtkit_sleep_return(rtk, control) })
     }
+    /// T6000, after a power cycle and with the CPU stopped: RTKit afresh, its buffers freed, as
+    /// for a firmware that boots from its reset vector. That firmware sets itself up again: its
+    /// IOVA table and buffer are asked for once more, and its registers make a new list. It
+    /// runs from the SRAM kept over the sleep and may still point into what it was given
+    /// before, so that stays allocated and mapped and is never handed out again; every new
+    /// request gets a new buffer. The budget counts from the restart, so the same setup fits
+    /// again after every sleep.
+    fn reinit(&self) -> Result {
+        let rtk = self.rtkit_handle()?;
+        // SAFETY: the handle stays valid until unbind, which can't run during a system sleep.
+        to_result(unsafe { bindings::apple_rtkit_reinit(rtk) })?;
+        let mut state = self.state.lock();
+        state.restarted = true;
+        state.setup_again = true;
+        state.ioreg_new_list = true;
+        for a in state.allocs.iter_mut() {
+            a.held_over = true;
+        }
+        state.alloc_budget = AllocBudget::new();
+        Ok(())
+    }
+    /// ... and once its CPU runs: the boot, then the PMP endpoint. A restarted firmware
+    /// acknowledges IOP power by itself; it is asked for it if it does not.
+    fn boot(&self) -> Result {
+        let rtk = self.rtkit_handle()?;
+        // SAFETY: as in reinit().
+        let ret = match to_result(unsafe { bindings::apple_rtkit_boot(rtk) }) {
+            Err(e) if e == ETIME => {
+                dev_warn!(self.dev, "no IOP power ack after restart, sending INIT\n");
+                // SAFETY: as above.
+                to_result(unsafe { bindings::apple_rtkit_wake(rtk) })
+            }
+            ret => ret,
+        };
+        ret?;
+        // SAFETY: as above.
+        to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, PMP_ENDPOINT) })
+    }
     /// CONFIRM_IOREG's value for an UPDATE_IOREG: the length of the entry the firmware names by
     /// its own index, as registered. macOS 27.2 answers so on the M4 Mac mini (J773g), 8 for each
     /// of the four entries that image updates. An index that names no registered entry, which
@@ -924,6 +991,55 @@ pub unsafe extern "C" fn apple_pmp_wake(data: *const core::ffi::c_void) -> i32 {
     // SAFETY: The C bridge serializes calls against unregister in Drop.
     let data = unsafe { &*data.cast::<PmpData>() };
     match data.wake() {
+        Ok(()) => 0,
+        Err(error) => {
+            data.fail_display(error);
+            error.to_errno()
+        }
+    }
+}
+
+/// Writes the SRAM kept over a sleep back, with the firmware stopped.
+///
+/// # Safety
+/// `data` must point to the live PmpData registered by PmpDriver.
+#[export]
+pub unsafe extern "C" fn apple_pmp_sram_restore(data: *const core::ffi::c_void) -> i32 {
+    // SAFETY: The C bridge serializes calls against unregister in Drop.
+    let data = unsafe { &*data.cast::<PmpData>() };
+    match data.sram_restore() {
+        Ok(()) => 0,
+        Err(error) => error.to_errno(),
+    }
+}
+
+/// RTKit afresh for a firmware that starts from its reset vector after a power cycle.
+///
+/// # Safety
+/// `data` must point to the live PmpData registered by PmpDriver.
+#[export]
+pub unsafe extern "C" fn apple_pmp_reinit(data: *const core::ffi::c_void) -> i32 {
+    // SAFETY: The C bridge serializes calls against unregister in Drop.
+    let data = unsafe { &*data.cast::<PmpData>() };
+    match data.reinit() {
+        Ok(()) => 0,
+        Err(error) => {
+            data.fail_display(error);
+            error.to_errno()
+        }
+    }
+}
+
+/// Boots that firmware once its CPU runs, and starts the PMP endpoint. A firmware that doesn't
+/// come back disables further power commands.
+///
+/// # Safety
+/// `data` must point to the live PmpData registered by PmpDriver.
+#[export]
+pub unsafe extern "C" fn apple_pmp_boot(data: *const core::ffi::c_void) -> i32 {
+    // SAFETY: The C bridge serializes calls against unregister in Drop.
+    let data = unsafe { &*data.cast::<PmpData>() };
+    match data.boot() {
         Ok(()) => 0,
         Err(error) => {
             data.fail_display(error);

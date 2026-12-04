@@ -18,6 +18,8 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8122-sleep",
 	"apple,t6030-sleep",
 	"apple,t6020-sleep",
+	"apple,t6000-sleep",
+	"apple,t6001-sleep",
 };
 
 /*

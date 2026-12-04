@@ -134,6 +134,7 @@ pub(crate) const HWCONFIG_T6002: super::HwConfig = HwConfig {
     sram_size: None,
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     v27_2: None,
+    fw_park_for_sleep: false,
 };
 
 pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
@@ -147,6 +148,7 @@ pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
     fast_sensor_mask_alt: [0x90909090, 0],
     fast_die0_sensor_present: 0x0f,
     io_mappings: &iomaps(8, false),
+    fw_park_for_sleep: true,
     ..HWCONFIG_T6002
 };
 
@@ -160,5 +162,6 @@ pub(crate) const HWCONFIG_T6000: super::HwConfig = HwConfig {
     fast_sensor_mask_alt: [0x9090, 0],
     fast_die0_sensor_present: 0x03,
     io_mappings: &iomaps(4, false),
+    fw_park_for_sleep: true,
     ..HWCONFIG_T6001
 };

@@ -44,12 +44,7 @@ properties:
 
   reg:
     minItems: 2
-    items:
-      - description: NVMe controller registers, including the NVMMU
-          registers on SoCs without a separate NVMMU region
-      - description: ANS2 co-processor control registers
-      - description: NVMMU registers, a separate region since T8132 (and
-          on T604x)
+    maxItems: 4
 
   reg-names:
     oneOf:
@@ -62,6 +57,14 @@ properties:
           - const: nvme
           - const: nvmmu
           - const: ans
+      - description: T6000. The NVMe controller and ANS2 co-processor
+          registers, then ANS's AXI2AF block and its storage-lane block
+          (ADT ans reg[4] and reg[5]).
+        items:
+          - const: nvme
+          - const: ans
+          - const: axi2af
+          - const: storage-lane
 
   resets:
     maxItems: 1
@@ -111,6 +114,29 @@ properties:
       with the NVMe controller disabled and its queues drained. The kernel
       adopts that RTKit session without renegotiating it. Shared firmware
       buffers must remain reserved and protected by the SART.
+
+  apple,tunable-axi2af:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      The ADT's afc-aiu-ans-dual-tunables for the axi2af block, as [offset,
+      mask, value] entries. A deep sleep resets the block; the driver puts
+      them back before ANS2 starts again.
+    items:
+      items:
+        - description: register offset
+        - description: mask of the bits to clear
+        - description: bits to set
+
+  apple,tunable-storage-lane:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      The ADT's storage-lane-common-tunables for the storage-lane block, as
+      [offset, mask, value] entries, put back as apple,tunable-axi2af is.
+    items:
+      items:
+        - description: register offset
+        - description: mask of the bits to clear
+        - description: bits to set
 
   apple,sleep-wake-delay-ms:
     description:
@@ -184,12 +210,34 @@ allOf:
           minItems: 3
         reg-names:
           minItems: 3
-    else:
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - apple,t6000-nvme-ans2
+                - apple,t6041-nvme-ans2
+                - apple,t6050-nvme-ans2
+                - apple,t8132-nvme-ans2
+                - apple,t8140-nvme-ans2
+    then:
       properties:
         reg:
           maxItems: 2
         reg-names:
           maxItems: 2
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6000-nvme-ans2
+    else:
+      properties:
+        apple,tunable-axi2af: false
+        apple,tunable-storage-lane: false
 
   - if:
       properties:
