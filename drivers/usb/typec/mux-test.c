@@ -22,9 +22,17 @@ static struct device_node *mux_test_node(struct kunit *test, const char *path)
 }
 
 static int mux_test_sets;
+static int mux_test_order[8];
+
+static int mux_test_prepare(struct typec_mux_dev *mux_dev, struct typec_mux_state *state)
+{
+	return 0;
+}
 
 static int mux_test_set(struct typec_mux_dev *mux_dev, struct typec_mux_state *state)
 {
+	if (mux_test_sets >= 0 && (size_t)mux_test_sets < ARRAY_SIZE(mux_test_order))
+		mux_test_order[mux_test_sets] = (long)typec_mux_get_drvdata(mux_dev);
 	mux_test_sets++;
 	return 0;
 }
@@ -102,11 +110,76 @@ static void typec_mux_beside_disabled_route_test(struct kunit *test)
 			    "/typec-mux-test/processor-on/typec-routes/route@1");
 }
 
+/*
+ * Five mode-switch providers on one connector (four transactional routes
+ * ahead of one non-transactional lane mux in DT): all five must be bound,
+ * and the non-transactional lane mux must run before the transactional ones.
+ */
+static void typec_mux_five_providers_lane_first_test(struct kunit *test)
+{
+	static const char * const routes[] = {
+		"/typec-mux-test/processor-on/typec-routes/route@2",
+		"/typec-mux-test/processor-on/typec-routes/route@3",
+		"/typec-mux-test/processor-on/typec-routes/route@4",
+		"/typec-mux-test/processor-on/typec-routes/route@5",
+	};
+	struct typec_mux_state state = {};
+	struct typec_mux_desc phy_desc = {
+		.set = mux_test_set,
+		.name = "typec-mux-phy",
+		.drvdata = (void *)99L,
+	};
+	struct typec_mux_dev *route_devs[ARRAY_SIZE(routes)];
+	struct typec_mux_dev *phy_dev;
+	struct typec_mux *mux;
+	struct device *dev;
+	size_t i;
+
+	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, typec_mux_test));
+	dev = kunit_device_register(test, "typec-mux-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dev->driver);
+
+	for (i = 0; i < ARRAY_SIZE(routes); i++) {
+		struct typec_mux_desc desc = {
+			.set = mux_test_set,
+			.prepare = mux_test_prepare,
+			.name = "typec-mux-route",
+			.drvdata = (void *)(long)(i + 1),
+			.fwnode = of_fwnode_handle(mux_test_node(test, routes[i])),
+		};
+
+		route_devs[i] = typec_mux_register(dev, &desc);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, route_devs[i]);
+	}
+
+	phy_desc.fwnode = of_fwnode_handle(mux_test_node(test, "/typec-mux-test/phy-five"));
+	phy_dev = typec_mux_register(dev, &phy_desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, phy_dev);
+
+	mux = fwnode_typec_mux_get(of_fwnode_handle(
+			mux_test_node(test, "/typec-mux-test/connector-five")));
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, mux);
+	if (!IS_ERR_OR_NULL(mux)) {
+		mux_test_sets = 0;
+		KUNIT_EXPECT_EQ(test, typec_mux_set(mux, &state), 0);
+		KUNIT_EXPECT_EQ(test, mux_test_sets, 5);
+		KUNIT_EXPECT_EQ(test, mux_test_order[0], 99);
+		typec_mux_put(mux);
+	}
+
+	typec_mux_unregister(phy_dev);
+	i = ARRAY_SIZE(routes);
+	while (i--)
+		typec_mux_unregister(route_devs[i]);
+}
+
 static struct kunit_case typec_mux_test_cases[] = {
 	KUNIT_CASE(typec_mux_in_disabled_node_skipped_test),
 	KUNIT_CASE(typec_mux_in_available_node_waited_for_test),
 	KUNIT_CASE(typec_mux_registered_in_disabled_node_used_test),
 	KUNIT_CASE(typec_mux_beside_disabled_route_test),
+	KUNIT_CASE(typec_mux_five_providers_lane_first_test),
 	{}
 };
 
