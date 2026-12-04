@@ -655,6 +655,11 @@ ASAHI_TESTS = {
                                    'usb-rpm', 'usb-epoch-syscore', 'vlp-client', 'six-band'), out('--output'))
         + [(out('--output') + ['--old-usb'], KILL), (out('--output') + ['--old-regulatory'], KILL)],
     'pcie-adopted-clkpm-tests.py': [([], PASS)],
+    'pcie-apple-pwren-link-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-boot-trained-gpios',
+                                   'wrong-reset-direction',
+                                   'drop-aux-phased-guard',
+                                   'drop-asis-enoent'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
