@@ -725,7 +725,7 @@ static void apple_pmp_test_cool_poll_interval(struct kunit *test)
 
 	/* Startup / hard recovery always runs at 5 ms. */
 	apple_pmp_cooling_init(&state);
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0),
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0, false),
 			APPLE_PMP_POLL_MS);
 
 	/* Settle startup and release envelope. */
@@ -736,55 +736,74 @@ static void apple_pmp_test_cool_poll_interval(struct kunit *test)
 					 40000, 0);
 	KUNIT_EXPECT_EQ(test, state.level, 0U);
 
-	/* Settled cool (< 90 C) runs at 200 ms, inside the 50-250 ms slope window. */
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0),
+	/* Settled fresh cool (< 90 C) runs at 200 ms, inside the 50-250 ms slope window. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0, false),
 			APPLE_PMP_COOL_POLL_MS);
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, APPLE_PMP_COOL_POLL_MC - 1, 0),
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_COOL_POLL_MC - 1, 0, false),
 			APPLE_PMP_COOL_POLL_MS);
 	KUNIT_EXPECT_LT(test, APPLE_PMP_COOL_POLL_MS, 250U);
 
-	/* Warm band (90..94.9 C) tightens to 100 ms approaching 95 C fast polling. */
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, APPLE_PMP_COOL_POLL_MC, 0),
+	/* Active all-dark hold keeps the 100 ms cadence even while cool. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0, true),
 			APPLE_PMP_SLOW_POLL_MS);
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, APPLE_PMP_FAST_POLL_MC - 1, 0),
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_COOL_POLL_MC - 1, 0, true),
+			APPLE_PMP_SLOW_POLL_MS);
+
+	/* Warm band (90..94.9 C) tightens to 100 ms approaching 95 C fast polling. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_COOL_POLL_MC, 0, false),
+			APPLE_PMP_SLOW_POLL_MS);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_COOL_POLL_MC, 0, true),
+			APPLE_PMP_SLOW_POLL_MS);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_FAST_POLL_MC - 1, 0, false),
 			APPLE_PMP_SLOW_POLL_MS);
 
 	/* Hot (>= 95 C), error, or active cooling immediately uses 5 ms. */
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, APPLE_PMP_FAST_POLL_MC, 0),
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_FAST_POLL_MC, 0, false),
 			APPLE_PMP_POLL_MS);
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, -ENODATA),
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_poll_interval_ms(&state, APPLE_PMP_FAST_POLL_MC, 0, true),
 			APPLE_PMP_POLL_MS);
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, -EIO),
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, -ENODATA, false),
+			APPLE_PMP_POLL_MS);
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, -ENODATA, true),
+			APPLE_PMP_POLL_MS);
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, -EIO, false),
 			APPLE_PMP_POLL_MS);
 	state.level = 1;
-	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0),
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0, false),
+			APPLE_PMP_POLL_MS);
+	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&state, 35000, 0, true),
 			APPLE_PMP_POLL_MS);
 }
 
 static void apple_pmp_test_cool_dark_idle_rate(struct kunit *test)
 {
 	const u64 start = 10ULL * NSEC_PER_SEC, dark = 14ULL * NSEC_PER_SEC;
-	unsigned int polls = 0, errors = 0, poll_ms = APPLE_PMP_POLL_MS;
+	unsigned int polls = 0, fresh = 0, held_polls = 0, errors = 0;
+	unsigned int poll_ms = APPLE_PMP_POLL_MS;
 	struct apple_pmp_cooling cooling;
 	struct apple_pmp_gated_hold hold;
 	u64 now = 0, real = 0;
 	long mc;
 
+	/* Ten cool minutes with fresh readings stay at 200 ms with zero errors. */
 	apple_pmp_gated_hold_reset(&hold);
 	apple_pmp_cooling_init(&cooling);
 	while (now < start + 600ULL * NSEC_PER_SEC) {
-		bool valid = now < start || now - real >= dark;
 		int ret;
 
-		mc = valid ? 46000 : 0;
+		mc = 46000;
 		now += (u64)poll_ms * NSEC_PER_MSEC;
-		if (valid)
-			real = now;
-		ret = apple_pmp_gated_hold_sample(&hold, now, &mc,
-						  valid ? 0 : -ENODATA,
+		ret = apple_pmp_gated_hold_sample(&hold, now, &mc, 0,
 						  apple_pmp_die_idle(true, 0, 0));
 		apple_pmp_cooling_sample(&cooling, now, mc, ret);
-		poll_ms = apple_pmp_poll_interval_ms(&cooling, mc, ret);
+		poll_ms = apple_pmp_poll_interval_ms(&cooling, mc, ret, false);
 		if (now > start) {
 			polls++;
 			errors += ret != 0;
@@ -792,6 +811,44 @@ static void apple_pmp_test_cool_dark_idle_rate(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, errors, 0U);
 	KUNIT_EXPECT_EQ(test, polls, 3000U);
+
+	/*
+	 * Ten idle minutes with 14 s dark stretches must keep 100 ms while
+	 * dark-held and return to 200 ms on each fresh reading, with 0 errors.
+	 */
+	apple_pmp_gated_hold_reset(&hold);
+	apple_pmp_cooling_init(&cooling);
+	now = 0;
+	real = 0;
+	poll_ms = APPLE_PMP_POLL_MS;
+	while (now < start + 600ULL * NSEC_PER_SEC) {
+		bool valid = now < start || now - real >= dark;
+		int raw_ret = valid ? 0 : -ENODATA;
+		int ret;
+
+		mc = valid ? 46000 : 0;
+		now += (u64)poll_ms * NSEC_PER_MSEC;
+		if (valid)
+			real = now;
+		ret = apple_pmp_gated_hold_sample(&hold, now, &mc, raw_ret,
+						  apple_pmp_die_idle(true, 0, 0));
+		apple_pmp_cooling_sample(&cooling, now, mc, ret);
+		poll_ms = apple_pmp_poll_interval_ms(&cooling, mc, ret,
+						     raw_ret && !ret);
+		if (now > start) {
+			errors += ret != 0;
+			if (raw_ret && !ret) {
+				KUNIT_EXPECT_EQ(test, poll_ms, APPLE_PMP_SLOW_POLL_MS);
+				held_polls++;
+			} else {
+				KUNIT_EXPECT_EQ(test, poll_ms, APPLE_PMP_COOL_POLL_MS);
+				fresh++;
+			}
+		}
+	}
+	KUNIT_EXPECT_EQ(test, errors, 0U);
+	KUNIT_EXPECT_GT(test, fresh, 0U);
+	KUNIT_EXPECT_GT(test, held_polls, 0U);
 
 	/*
 	 * Post-wake dark read replay (40 C, 2 s dark, sleep resume, 1 s later

@@ -341,22 +341,36 @@ static u64 hold_ms(bool cpus_idle, int power_error, unsigned int gpu_mw)
 	return (mock_now_ns - start) / 1000000;
 }
 
-/* Ten idle minutes with one reading every @dark_ms: no error, only 200 ms cool polls. */
+/*
+ * Ten idle minutes with one reading every @dark_ms: no error, 200 ms after a
+ * fresh cool reading, and 100 ms while an active all-dark hold is in force.
+ */
 static void idle_rate(unsigned int dark_ms, int power_error, unsigned int gpu_mw)
 {
-	unsigned int polls = 0;
+	unsigned int fresh = 0, held = 0;
 	u64 end, read_ns;
 
 	settle(power_error, gpu_mw);
 	read_ns = mock_now_ns;
 	end = mock_now_ns + 600000000000ULL;
-	for (; mock_now_ns < end; polls++) {
-		sensors_dark = mock_now_ns - read_ns < dark_ms * 1000000ULL;
+	while (mock_now_ns < end) {
+		sensors_dark = dark_ms &&
+			mock_now_ns - read_ns < dark_ms * 1000000ULL;
 		assert(sample(true) == 0);
-		if (!sensors_dark)
+		assert(!pmp_thermal.fast_poll);
+		if (sensors_dark) {
+			assert(pmp_thermal.slow_poll_ms == APPLE_PMP_SLOW_POLL_MS);
+			held++;
+		} else {
+			assert(pmp_thermal.slow_poll_ms == APPLE_PMP_COOL_POLL_MS);
 			read_ns = mock_now_ns;
+			fresh++;
+		}
 	}
-	assert(polls == 600000 / APPLE_PMP_COOL_POLL_MS);
+	if (!dark_ms)
+		assert(fresh == 600000 / APPLE_PMP_COOL_POLL_MS && held == 0);
+	else
+		assert(fresh > 0 && held > 0);
 }
 
 static void dark_sensor_tests(void)
@@ -372,6 +386,7 @@ static void dark_sensor_tests(void)
 	for (unsigned int i = 0; i < ARRAY_SIZE(idle_rails); i++) {
 		assert(hold_ms(true, idle_rails[i].error, idle_rails[i].mw) == 15000);
 		assert(hold_ms(false, idle_rails[i].error, idle_rails[i].mw) == 2000);
+		idle_rate(0, idle_rails[i].error, idle_rails[i].mw);
 		for (unsigned int s = 1; s < 15; s++)
 			idle_rate(s * 1000, idle_rails[i].error, idle_rails[i].mw);
 	}
@@ -387,7 +402,29 @@ static void warm_band_entry_test(void)
 	poll_work_pending = false;
 	poll_work_delay = 0;
 
-	/* Cool (< 90 C) schedules the next poll at 200 ms. */
+	/* Fresh cool (< 90 C) schedules the next poll at 200 ms. */
+	apple_pmp_poll_reschedule();
+	assert(!pmp_thermal.fast_timer_armed && poll_work_pending &&
+	       poll_work_delay == APPLE_PMP_COOL_POLL_MS);
+
+	/* Entering an all-dark hold immediately switches the next poll to 100 ms. */
+	poll_work_pending = false;
+	poll_work_delay = 0;
+	sensors_dark = true;
+	assert(sample(true) == 0);
+	assert(!pmp_thermal.fast_poll &&
+	       pmp_thermal.slow_poll_ms == APPLE_PMP_SLOW_POLL_MS);
+	apple_pmp_poll_reschedule();
+	assert(!pmp_thermal.fast_timer_armed && poll_work_pending &&
+	       poll_work_delay == APPLE_PMP_SLOW_POLL_MS);
+
+	/* A fresh cool reading resumes 200 ms polling. */
+	poll_work_pending = false;
+	poll_work_delay = 0;
+	sensors_dark = false;
+	assert(sample(true) == 0);
+	assert(!pmp_thermal.fast_poll &&
+	       pmp_thermal.slow_poll_ms == APPLE_PMP_COOL_POLL_MS);
 	apple_pmp_poll_reschedule();
 	assert(!pmp_thermal.fast_timer_armed && poll_work_pending &&
 	       poll_work_delay == APPLE_PMP_COOL_POLL_MS);
@@ -489,7 +526,10 @@ MUTATIONS = {
                             '#define APPLE_PMP_GATED_IDLE_CAP_NS\t7500000000ULL'),
     'a failed rail read counts as GPU work': ('(rail_error || gpu_mw <', '(!rail_error && gpu_mw <'),
     'GPU work does not end the hold': ('(rail_error || gpu_mw <', '(true || gpu_mw <'),
-    'warm band stays at 200 ms': ('if (mc < APPLE_PMP_COOL_POLL_MC)', 'if (mc < APPLE_PMP_FAST_POLL_MC)'),
+    'warm band stays at 200 ms': ('if (!held && mc < APPLE_PMP_COOL_POLL_MC)',
+                                  'if (!held && mc < APPLE_PMP_FAST_POLL_MC)'),
+    'dark hold slows to 200 ms': ('if (!held && mc < APPLE_PMP_COOL_POLL_MC)',
+                                  'if (mc < APPLE_PMP_COOL_POLL_MC)'),
 }
 for name, (old, new) in MUTATIONS.items():
     assert HEADERS.count(old) == 1, name

@@ -34,7 +34,10 @@
  */
 #define APPLE_PMP_FAST_POLL_MC 95000
 #define APPLE_PMP_POLL_MS 5U
-/* Inside the cooling slope window (50-250 ms); 100 ms at 90-95 C, 200 ms below 90 C. */
+/*
+ * Inside the cooling slope window (50-250 ms): 100 ms at 90-95 C or while
+ * dark-held, 200 ms on fresh readings below 90 C.
+ */
 #define APPLE_PMP_SLOW_POLL_MS 100U
 #define APPLE_PMP_COOL_POLL_MS 200U
 #define APPLE_PMP_COOL_POLL_MC 90000
@@ -82,16 +85,19 @@ static inline bool apple_pmp_cooling_fast(const struct apple_pmp_cooling *s,
  * Select the next poll cadence in milliseconds:
  * - 5 ms hrtimer on error, cooling/recovery, or >= 95 C.
  * - 100 ms workqueue poll while warm (90..94.9 C) for tighter ramp tracking
- *   approaching the 95 C fast-poll threshold.
- * - 200 ms workqueue poll while cool (< 90 C), staying inside the 50-250 ms
- *   cooling slope window and Level-0 timer wheel at HZ=250.
+ *   approaching the 95 C fast-poll threshold, or during an active all-dark
+ *   hold (@held) so slower polling does not extend dark spells past the 15 s
+ *   hold cap.
+ * - 200 ms workqueue poll on fresh cool readings (< 90 C), staying inside the
+ *   50-250 ms cooling slope window and Level-0 timer wheel at HZ=250.
  */
 static inline unsigned int apple_pmp_poll_interval_ms(const struct apple_pmp_cooling *s,
-						      long mc, int error)
+						      long mc, int error,
+						      bool held)
 {
 	if (apple_pmp_cooling_fast(s, mc, error))
 		return APPLE_PMP_POLL_MS;
-	if (mc < APPLE_PMP_COOL_POLL_MC)
+	if (!held && mc < APPLE_PMP_COOL_POLL_MC)
 		return APPLE_PMP_COOL_POLL_MS;
 	return APPLE_PMP_SLOW_POLL_MS;
 }

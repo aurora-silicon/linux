@@ -462,15 +462,15 @@ static int apple_pmp_sample(bool cpus_idle)
 	long value = 0;
 	bool was_confirmed;
 	unsigned int old_level, level, poll_ms, i;
-	int old_reason, channel = -1, ret, guard_ret;
+	int old_reason, channel = -1, raw_ret, ret, guard_ret;
 	const char *reason;
 
 	guard(mutex)(&pmp_thermal.lock);
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
-	ret = apple_pmp_sample_all(&snapshot, &value);
+	raw_ret = apple_pmp_sample_all(&snapshot, &value);
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
-					  snapshot.finished_ns, &value, ret,
+					  snapshot.finished_ns, &value, raw_ret,
 					  apple_pmp_die_idle(cpus_idle,
 							     pmp_thermal.power_error,
 							     pmp_thermal.rail_mw[2]));
@@ -497,7 +497,8 @@ static int apple_pmp_sample(bool cpus_idle)
 	guard_ret = apple_pmp_guard(level);
 	if (guard_ret)
 		apple_pmp_guard(8);
-	poll_ms = apple_pmp_poll_interval_ms(cooling, value, ret ?: guard_ret);
+	poll_ms = apple_pmp_poll_interval_ms(cooling, value, ret ?: guard_ret,
+					     raw_ret && !ret);
 	WRITE_ONCE(pmp_thermal.fast_poll, poll_ms == APPLE_PMP_POLL_MS);
 	WRITE_ONCE(pmp_thermal.slow_poll_ms,
 		   poll_ms == APPLE_PMP_POLL_MS ? APPLE_PMP_SLOW_POLL_MS : poll_ms);
@@ -1083,7 +1084,7 @@ static int apple_pmp_thermal_setup(void)
 				      HRTIMER_MODE_REL);
 		}
 	}
-	pr_info("apple-pmp-thermal: T8132 provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms at 90-95 C, 200 ms below 90 C), 100 ms governor, %s\n",
+	pr_info("apple-pmp-thermal: T8132 provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms at 90-95 C or dark-held, 200 ms below 90 C), 100 ms governor, %s\n",
 		pmp_thermal.power.unbudgeted ?
 		"no power budget (fan cooled; rail faults still restrict)" :
 		"shared measured-rail power budget");
