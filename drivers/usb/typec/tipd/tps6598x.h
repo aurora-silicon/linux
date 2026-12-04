@@ -410,8 +410,11 @@ struct tipd_data {
 };
 
 struct tps6598x {
-	/* Native H17 routes retain ENOSPC admission and their own HPD path. */
-	u8 h17_display:1;
+	/*
+	 * apple,no-hpd-synthesis: the display side gets only the HPD changes the
+	 * controller reports (the T8140 and T8142 ports).
+	 */
+	u8 no_hpd_synthesis:1;
 	/* On the list tipd_port_replug() looks a port up on, by its role switch; its replug. */
 	struct list_head port_node;
 	struct work_struct replug_work;
