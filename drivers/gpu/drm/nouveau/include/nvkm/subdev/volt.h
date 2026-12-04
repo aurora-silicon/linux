@@ -28,6 +28,7 @@ struct nvkm_volt {
 	u8 max2_id;
 
 	int speedo;
+	bool keep_on_fini;
 };
 
 int nvkm_volt_map(struct nvkm_volt *volt, u8 id, u8 temperature);

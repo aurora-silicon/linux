@@ -125,6 +125,7 @@ struct gp100_clk {
 	bool gpcpll_valid;
 	bool gpc_writable;
 	bool boot_saved;
+	bool ustate_initialized;
 	bool reclocked;
 
 	u32 boot_gpcpll_cfg;
@@ -375,6 +376,11 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 
 		clk->pwr_sensor_ok = false;
+		if (sustained && clk->cur_khz > sustained) {
+			clk->boost_accum_ms = GP100_PWR_SENSORLESS_BOOST_MS;
+			clk->pwr_sustained_capped = true;
+			clk->pwr_cap_khz = sustained;
+		}
 		if (__ratelimit(&sens_rs))
 			nvkm_warn(subdev,
 				  "power sensor read failed (%d); switching to sensorless VBIOS base cap\n",
@@ -708,17 +714,19 @@ gp100_clk_park_sppll0_locked(struct gp100_clk *clk, u32 ddiv)
 	return 0;
 }
 
-static void
+static int
 gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
 {
 	struct nvkm_device *device = clk->base.subdev.device;
+	int ret;
 
 	if (!clk->gpcpll_valid)
-		return;
+		return 0;
 
 	/* Restore GPC_NAFLL_MUX off GPCPLL before powering GPCPLL down. */
-	if (gp100_gpc_mux_switch(device, clk->boot_gpc_mux))
-		return;
+	ret = gp100_gpc_mux_switch(device, clk->boot_gpc_mux);
+	if (ret)
+		return ret;
 
 	nvkm_wr32(device, GP100_GPCPLL_CFG,
 		  clk->boot_gpcpll_cfg & ~GP100_PLL_CFG_ENABLE);
@@ -727,6 +735,7 @@ gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
 	nvkm_wr32(device, GP100_GPCPLL_CFG, clk->boot_gpcpll_cfg);
 	(void)nvkm_rd32(device, GP100_GPCPLL_CFG);
 	clk->cur_gpcpll_coeff = 0;
+	return 0;
 }
 
 static u32
@@ -774,19 +783,45 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 	 * down GPCPLL.
 	 */
 	if (clk->cur_src == GP100_SRC_GPCPLL) {
-		u32 park_ddiv = 2;
+		u32 park_ddiv = 2, park_khz;
+		int ret;
 
-		(void)gp100_clk_select_sppll0_khz(clk->sppll0_khz,
-						  clk->boot_gpc_khz
-						  ? clk->boot_gpc_khz
-						  : clk->sppll0_khz,
-						  1, &park_ddiv);
-		(void)gp100_clk_park_sppll0_locked(clk, park_ddiv);
-		gp100_gpcpll_powerdown_locked(clk);
+		park_khz = gp100_clk_select_sppll0_khz(clk->sppll0_khz,
+						       clk->boot_gpc_khz
+						       ? clk->boot_gpc_khz
+						       : clk->sppll0_khz,
+						       1, &park_ddiv);
+		ret = gp100_clk_park_sppll0_locked(clk, park_ddiv);
+		if (ret) {
+			nvkm_error(subdev,
+				   "failed to park GPC on SPPLL0 before boot restore (%d); keeping GPCPLL active\n",
+				   ret);
+			return ret;
+		}
+		clk->cur_src = GP100_SRC_SPPLL0;
+		clk->cur_ddiv = park_ddiv;
+		WRITE_ONCE(clk->cur_khz,
+			   park_khz ? park_khz
+				    : (clk->sppll0_khz * 2) / (2 + park_ddiv));
+
+		ret = gp100_gpcpll_powerdown_locked(clk);
+		if (ret) {
+			nvkm_error(subdev,
+				   "failed to switch GPC_NAFLL_MUX off GPCPLL (%d); keeping SPPLL0 park\n",
+				   ret);
+			return ret;
+		}
 	}
 
 	if (clk->boot_nafll_sel & GP100_TRIM_GPC_NAFLL_SEL_EN) {
-		(void)gp100_gpc_mux_switch(device, clk->boot_gpc_mux);
+		int ret = gp100_gpc_mux_switch(device, clk->boot_gpc_mux);
+
+		if (ret) {
+			nvkm_error(subdev,
+				   "failed to restore GPC_NAFLL_MUX (%d)\n",
+				   ret);
+			return ret;
+		}
 
 		nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 			  clk->boot_nafll_sel);
@@ -865,13 +900,33 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 static void
 gp100_clk_restore_boot(struct gp100_clk *clk)
 {
-	struct nvkm_device *device = clk->base.subdev.device;
+	struct nvkm_subdev *subdev = &clk->base.subdev;
+	struct nvkm_device *device = subdev->device;
+	int ret;
 
 	mutex_lock(&clk->lock);
-	gp100_clk_restore_boot_locked(clk);
-	/* Clocks are now safely back at boot idle; restore boot voltage. */
-	if (device->volt && nvkm_volt_can_set(device->volt) && clk->boot_uv)
-		(void)nvkm_volt_set_uv(device->volt, clk->boot_uv, -1);
+	ret = gp100_clk_restore_boot_locked(clk);
+	/*
+	 * Lower Vcore only after verifying that gpc2clk has safely left
+	 * boost (either back on boot NAFLL or parked on SPPLL0 at or below
+	 * boot_gpc_khz). If GPCPLL could not be parked, keep Vcore untouched
+	 * across clk_fini and volt_fini to avoid under-volting the active PLL.
+	 */
+	if (!ret || (clk->cur_src == GP100_SRC_SPPLL0 &&
+		     clk->boot_gpc_khz && clk->cur_khz <= clk->boot_gpc_khz)) {
+		if (device->volt) {
+			WRITE_ONCE(device->volt->keep_on_fini, false);
+			if (nvkm_volt_can_set(device->volt) && clk->boot_uv)
+				(void)nvkm_volt_set_uv(device->volt,
+						       clk->boot_uv, -1);
+		}
+	} else {
+		if (device->volt)
+			WRITE_ONCE(device->volt->keep_on_fini, true);
+		nvkm_error(subdev,
+			   "clock restore failed (%d); preserving Vcore for active clock (%u kHz)\n",
+			   ret, clk->cur_khz);
+	}
 	mutex_unlock(&clk->lock);
 }
 
@@ -1345,6 +1400,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			     ? max(clk->sppll0_khz, clk->gpcpll.vco1.max_freq)
 			     : clk->sppll0_khz;
 		if (!bios || cur_uv <= 0 ||
+		    (device->volt && nvkm_volt_can_set(device->volt) && !max_uv) ||
 		    (max_uv && (u32)cur_uv > max_uv) ||
 		    nvbios_vfe_gpc_max_khz(bios, cur_uv, temp, &ceiling_khz)) {
 			need_stepdown = true;
@@ -1552,6 +1608,12 @@ gp100_clk_init(struct nvkm_clk *base)
 	}
 
 	if (base->allow_reclock) {
+		if (!clk->ustate_initialized) {
+			nvkm_clk_ustate_init(base);
+			clk->ustate_initialized = true;
+		}
+		if (device->volt)
+			WRITE_ONCE(device->volt->keep_on_fini, false);
 		WRITE_ONCE(clk->guard_active, true);
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));

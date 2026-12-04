@@ -159,9 +159,14 @@ gp100_volt_max_uv_get(struct nvkm_volt *base, int temp_c)
 	if (!max_uv)
 		return 0;
 
-	if (bios && volt->psv.rel_vfe_idx != 0xff &&
-	    !nvbios_vfe_rel_max_uv(bios, volt->psv.rel_vfe_idx, temp_c, &rel_uv))
+	if (volt->psv.rel_vfe_idx != 0xff) {
+		if (!bios ||
+		    nvbios_vfe_rel_max_uv(bios, volt->psv.rel_vfe_idx,
+					  temp_c, &rel_uv) ||
+		    !rel_uv)
+			return 0;
 		max_uv = min(max_uv, rel_uv);
+	}
 
 	/*
 	 * Quantize down to the highest voltage actually representable by the
@@ -427,7 +432,20 @@ gp100_volt_set(struct nvkm_volt *base, u32 uv)
 	}
 
 	max_uv = gp100_volt_live_max_uv(volt);
-	if (!max_uv || base->min_uv > max_uv) {
+	if (!max_uv) {
+		/*
+		 * When the VBIOS reliability equation fails to evaluate,
+		 * refuse all voltage raises above boot_uv while still
+		 * permitting a safe return to boot_uv.
+		 */
+		if (!volt->boot_uv || uv > volt->boot_uv ||
+		    volt->boot_uv > base->max_uv) {
+			ret = -EINVAL;
+			goto out;
+		}
+		max_uv = volt->boot_uv;
+	}
+	if (base->min_uv > max_uv) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -642,6 +660,18 @@ gp100_volt_oneinit(struct nvkm_volt *base)
 	base->min_uv = min_uv;
 	base->max_uv = max_uv;
 
+	/*
+	 * If VBIOS specifies a reliability VFE equation index, require that
+	 * it evaluates cleanly before enabling voltage writes.
+	 */
+	if (bounds_ok && volt->psv.rel_vfe_idx != 0xff &&
+	    !gp100_volt_live_max_uv(volt)) {
+		nvkm_warn(&base->subdev,
+			  "VBIOS reliability VFE idx %u failed to evaluate; keeping volt ro\n",
+			  volt->psv.rel_vfe_idx);
+		bounds_ok = false;
+	}
+
 	plm = nvkm_rd32(device, GP100_THERM_VID0_PLM);
 	volt->mode = GP100_VOLT_MODE_RO;
 	volt->writable = false;
@@ -680,8 +710,14 @@ gp100_volt_fini(struct nvkm_volt *base, bool suspend)
 	int ret = 0;
 
 	mutex_lock(&volt->lock);
-	if (volt->mode == GP100_VOLT_MODE_SOR_PWM && volt->sor_active)
-		ret = gp100_volt_sor_restore_boot_locked(volt);
+	if (volt->mode == GP100_VOLT_MODE_SOR_PWM && volt->sor_active) {
+		if (READ_ONCE(base->keep_on_fini))
+			nvkm_warn(&base->subdev,
+				  "preserving SOR%u PWM Vcore on fini after clock restore failure\n",
+				  volt->sor_idx);
+		else
+			ret = gp100_volt_sor_restore_boot_locked(volt);
+	}
 	mutex_unlock(&volt->lock);
 
 	return ret;
