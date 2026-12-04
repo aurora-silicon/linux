@@ -106,6 +106,13 @@ struct ane_fw_platform {
 	bool firmware_preloaded;
 	bool safe_reset;
 	/*
+	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
+	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * handoff can populate preload reservations and IOVAs without cold-boot
+	 * ownership).
+	 */
+	bool require_cold_boot;
+	/*
 	 * System sleep first takes the firmware out of Exclave mode
 	 * (EXCLAVE_MODE_STOP on the control ring) so that SUSPEND can run.
 	 */

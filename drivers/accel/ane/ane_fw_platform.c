@@ -253,6 +253,7 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.boot_qualified = true,
 	.firmware_preloaded = true,
 	.safe_reset = false,
+	.require_cold_boot = true,
 };
 
 /*
@@ -821,6 +822,10 @@ int ane_fw_platform_preflight(struct platform_device *pdev,
 	if (of_property_read_bool(np, "apple,exclave-assigned")) {
 		dev_info(dev, "ANE: exclave-assigned device has no Linux ownership provider\n");
 		return -EOPNOTSUPP;
+	}
+	if (soc->require_cold_boot && !ane_fw_raw_boot()) {
+		dev_info(dev, "ANE: cold-boot ownership evidence missing; refusing preload boot\n");
+		return -ENODEV;
 	}
 
 	if (!of_property_read_bool(np, "apple,firmware-preloaded") ||

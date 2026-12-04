@@ -144,10 +144,11 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6030 27.2 26B123 J516s");
+	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
 							    p->preload_size,
 							    p->preload_dva));
-	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -ENODEV);
 	platform_device_put(pdev);
 }
 
