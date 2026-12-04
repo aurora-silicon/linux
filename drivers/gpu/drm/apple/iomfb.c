@@ -4675,7 +4675,7 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 		return dcp_mode->mode.type & DRM_MODE_TYPE_PREFERRED;
 
 	/*
-	 * The T6050 (M5 Max, K114s) and firmware-27 T6031 (M3 Max) internal
+	 * The T6050 (M5 Max, K114s) and firmware-27 T6030 (M3 Pro) internal
 	 * DCPs crash on a mode set away from the timing iBoot left the panel
 	 * at: 120 -> 60 Hz, and 60 -> 120 Hz when macOS left it at 60 Hz.
 	 * Offer only the rate the firmware reported at start
