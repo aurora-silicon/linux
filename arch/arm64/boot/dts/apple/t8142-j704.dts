@@ -397,7 +397,7 @@
 
 &gpu_opp {
 	/* J704 ADT advertises 14 GPU perf states (J813 has 13); filled by bootloader. */
-	opp13 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+	opp13 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; opp-microvolt-sram = <0>; };
 };
 
 &gpu {
