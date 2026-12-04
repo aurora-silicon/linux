@@ -218,7 +218,7 @@
 };
 
 &smc_gpio {
-	apple,output-templates = <19 0x00800000>;
+	apple,output-templates = <0xe 0x00800000>, <19 0x00800000>;
 };
 
 &ps_spi2 {
@@ -265,5 +265,20 @@
 &mtp_hid {
 	actuator {
 		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};
+
+&aop_spmi1 {
+	status = "okay";
+
+	stockholm: nfc@9 {
+		compatible = "apple,stockholm-nci";
+		reg = <9 SPMI_USID>;
+		interrupt-parent = <&aop_spmi1>;
+		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+			     <230 IRQ_TYPE_EDGE_RISING>,
+			     <227 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wake", "data-ready", "error";
+		enable-gpios = <&smc_gpio 0xe GPIO_ACTIVE_HIGH>;
 	};
 };
