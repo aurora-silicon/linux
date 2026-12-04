@@ -1348,6 +1348,14 @@
 			las {
 				compatible = "apple,t8122-aop-las", "apple,aop-las";
 			};
+
+			aop_accel: accel {
+				compatible = "apple,t8122-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8122-aop-gyro", "apple,aop-gyro";
+			};
 		};
 
 		pinctrl_aop: pinctrl@2f4824000 {
