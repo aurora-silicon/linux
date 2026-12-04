@@ -2196,6 +2196,8 @@ static void dcp_typec_hdmi_waits(struct apple_dcp *dcp)
 
 	if (owner && dcp_typec_hdmi_reclaim(dcp))
 		return;
+	/* The reclaim lets go of the fabric lock while it waits. */
+	owner = READ_ONCE(dcp->active_typec_route);
 	if (owner)
 		dev_info(dcp->dev, "HDMI display waits: its pipeline drives the %s on %pOF\n",
 			 owner->tunnel ? "Thunderbolt display" : "display",
@@ -6371,15 +6373,19 @@ static const struct dcp_fabric_reclaim_ops dcp_reclaim_ops = {
 
 static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 {
-	struct apple_dcp_typec_route *owner = dcp->active_typec_route;
+	struct apple_dcp_typec_route *owner;
 	struct dcp_typec_follow_slot slot = {};
-	struct apple_dcp_typec_route *route, *target = NULL;
+	struct apple_dcp_typec_route *route, *target;
 	struct apple_connector *connector;
 	struct apple_dcp_typec_port *port;
 	struct apple_dcp *to;
 	struct dcp_hdmi_reclaim_context ctx;
+	bool debounced = false;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+again:
+	owner = dcp->active_typec_route;
+	target = NULL;
 	if (!owner || dcp_typec_ordered_dual_stream())
 		return false;
 	port = owner->port;
@@ -6400,8 +6406,19 @@ static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 	if (!target)
 		return false;
 
-	/* not a blink */
-	msleep(500);
+	/*
+	 * Not a blink. Wait without the fabric lock, which Type-C events and
+	 * the other pipelines need meanwhile. The callers hold no other lock
+	 * and keep nothing they read across this call. Anything above may
+	 * have changed by the time the lock is back, so look it up again.
+	 */
+	if (!debounced) {
+		debounced = true;
+		mutex_unlock(&dcp_typec_fabric_lock);
+		msleep(500);
+		mutex_lock(&dcp_typec_fabric_lock);
+		goto again;
+	}
 	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0)
 		return false;
 
