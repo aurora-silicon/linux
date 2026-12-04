@@ -22,6 +22,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 
+#include <net/gro.h>
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
 
@@ -959,6 +960,31 @@ static void tbnet_rx_refill_work(struct work_struct *work)
 	napi_schedule(&net->napi);
 }
 
+static void tbnet_rx_deliver(struct tbnet *net, struct sk_buff *skb)
+{
+	/*
+	 * ThunderboltIP peers with TSO enabled already aggregate TCP into
+	 * ~64 KiB multi-frame superpackets on the wire. Passing those through
+	 * GRO cannot coalesce them further and forces software checksum
+	 * validation inside the NAPI poll loop instead of deferring it to
+	 * tcp_recvmsg() copy-and-csum. Bypass GRO for oversized or
+	 * non-coalesceable packets while preserving FIFO ordering with any
+	 * buffered GRO packets.
+	 */
+	if (skb->len > net->dev->mtu || skb->len > GRO_LEGACY_MAX_SIZE / 2) {
+		napi_gro_flush(&net->napi, false);
+		if (net->napi.gro.rx_count) {
+			netif_receive_skb_list(&net->napi.gro.rx_list);
+			INIT_LIST_HEAD(&net->napi.gro.rx_list);
+			net->napi.gro.rx_count = 0;
+		}
+		netif_receive_skb(skb);
+		return;
+	}
+
+	napi_gro_receive(&net->napi, skb);
+}
+
 static int tbnet_poll(struct napi_struct *napi, int budget)
 {
 	struct tbnet *net = container_of(napi, struct tbnet, napi);
@@ -1056,7 +1082,7 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 			net->stats.rx_bytes += skb->len;
 			skb->protocol = eth_type_trans(skb, net->dev);
 			trace_tbnet_rx_skb(skb);
-			napi_gro_receive(&net->napi, skb);
+			tbnet_rx_deliver(net, skb);
 			net->skb = NULL;
 		}
 	}
