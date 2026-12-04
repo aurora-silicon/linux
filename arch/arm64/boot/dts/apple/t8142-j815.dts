@@ -491,7 +491,8 @@
 		compatible = "apple,sn201202x";
 		reg = <0x8 SPMI_USID>;
 		apple,no-liquid-detection;
-		/* The same sleep rules as hpm0 and hpm1, as the J714s's hpm5 has them. */
+		/* Follow the system's sleep and its rules, as on hpm0/hpm1 and J714s's hpm5. */
+		apple,sleep-ssps;
 		apple,sleep-ssps-rules;
 	};
 };
