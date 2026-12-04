@@ -3938,20 +3938,26 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 }
 
 /*
- * A T6050 external engine's firmware sizes a DSC stream from its provider clock 0
- * ("using getClockFrequency(0)"). The J716s ADT gives the engines no clock-ids, so
- * the driver has no clock to answer with, the firmware gives up on its frequencies
- * and a DSC mode stays black (an uncompressed one runs). Until that clock is known,
- * such an engine offers only the modes a 4-lane HBR3 link carries uncompressed at
- * 10 bits per component: 25.92 Gb/s of payload.
+ * A T6050 external engine leaves a mode black when its firmware compresses it
+ * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
+ * firmware lists as DSC required for every color element, while the same
+ * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
+ * clock-ids, so the driver has no provider clock to answer the firmware with.
+ * Until that is solved, such an engine offers only the modes whose color
+ * element the firmware does not list in DSCRequiredColorElementIDs, the list
+ * it sends with each timing of the connected display, rather than assuming a
+ * link rate and lane count or a port type.
  */
-#define DCP_EXT_UNCOMPRESSED_PAYLOAD_BPS 25920000000ULL
-
-static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp, u32 clock_khz)
+static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
+					     const struct drm_display_mode *mode)
 {
-	return !dcp->num_firmware_clocks &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") &&
-	       (u64)clock_khz * 1000 * 30 > DCP_EXT_UNCOMPRESSED_PAYLOAD_BPS;
+	const struct dcp_display_mode *dcp_mode;
+
+	if (dcp->num_firmware_clocks || !dcp->hw.external_processor ||
+	    !of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext"))
+		return false;
+	dcp_mode = dcp_find_mode(dcp, mode);
+	return dcp_mode && dcp_mode->color_needs_dsc;
 }
 
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
@@ -3983,7 +3989,7 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
 		return MODE_CLOCK_HIGH;
 	if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
-	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode->clock))
+	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
 		return MODE_CLOCK_HIGH;
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
