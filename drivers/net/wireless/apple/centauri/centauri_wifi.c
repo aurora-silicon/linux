@@ -3619,15 +3619,17 @@ static const struct wiphy_wowlan_support centauri_wowlan_support = {
 static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
 {
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
+	bool armed;
 
 	mutex_lock(&wifi->lock);
-	wifi->wowlan_armed = wowlan && wowlan->any && pm_suspend_via_firmware() &&
-			     wifi->connected && !wifi->connecting &&
-			     !wifi->scan_request && !wifi->transport_paused &&
-			     !READ_ONCE(wifi->stopping) &&
-			     readl(wifi->a.bar + 8) == 2;
+	armed = wowlan && wowlan->any && pm_suspend_via_firmware() &&
+		wifi->connected && !wifi->connecting &&
+		!wifi->scan_request && !wifi->transport_paused &&
+		!READ_ONCE(wifi->stopping) &&
+		readl(wifi->a.bar + 8) == 2;
+	wifi->wowlan_armed = armed;
 	mutex_unlock(&wifi->lock);
-	return wowlan && !wifi->wowlan_armed ? 1 : 0;
+	return wowlan && !armed ? 1 : 0;
 }
 
 static int wifi_resume(struct wiphy *wiphy)
@@ -4997,6 +4999,7 @@ int centauri_wifi_resume(struct centauri *c)
 			 "Wi-Fi slept associated (WoWLAN): resume rc=%d, %s\n", ret,
 			 wifi->connected && !wifi->disconnect_event ?
 				 "association kept" : "disconnected");
+	wifi->wowlan_armed = false;
 	wifi->wowlan_sleep = false;
 	mutex_unlock(&wifi->lock);
 	return ret;
@@ -5019,6 +5022,7 @@ int centauri_wifi_suspend(struct centauri *c)
 	/* Associated only when cfg80211 armed WoWLAN for this sleep (wifi_suspend()). */
 	if (wifi->transport_paused || (wifi->connected && !wifi->wowlan_armed) ||
 	    wifi->connecting || wifi->scan_request || READ_ONCE(wifi->stopping)) {
+		wifi->wowlan_armed = false;
 		mutex_unlock(&wifi->lock);
 		return -EBUSY;
 	}
@@ -5040,6 +5044,7 @@ int centauri_wifi_suspend(struct centauri *c)
 		ret = alpha_transport_state(wifi, true);
 	}
 	if (ret) {
+		wifi->wowlan_armed = false;
 		wifi->wowlan_sleep = false;
 		restore = alpha_resume_locked(wifi);
 		if (restore)
