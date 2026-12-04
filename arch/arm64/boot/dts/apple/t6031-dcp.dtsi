@@ -76,10 +76,9 @@
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3",
-			    "disp-4", "disp-5", "iop-vbar";
+			    "disp-4", "iop-vbar";
 		reg = <0x3 0x86c00000 0x0 0x4000>,
-		      <0x3 0x84000000 0x0 0x690000>,
-		      <0x3 0x84800000 0x0 0x690000>,
+		      <0x3 0x84000000 0x0 0x4000000>,
 		      <0x3 0x85320000 0x0 0x4000>,
 		      <0x3 0x85344000 0x0 0x4000>,
 		      <0x3 0x86800000 0x0 0x800000>,
@@ -87,8 +86,8 @@
 		      <0x3 0x86850000 0x0 0x4000>;
 		power-domains = <&ps_disp_fe>;
 		clocks = <&clk_disp0>;
-		/* PTD bandwidth request entry 577 in the disp-5 update window. */
-		apple,bw-scratch = <&pmgr_dcp 0 5 0x1208>;
+		/* PTD bandwidth request entry 577 in the disp-4 update window. */
+		apple,bw-scratch = <&pmgr_dcp 0 4 0x1208>;
 		/* The 14.x/27.2 firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
 		#address-cells = <2>;
