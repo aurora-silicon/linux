@@ -3711,12 +3711,28 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	if (devinfo->s2idle_d0) {
+		u32 intmask;
+
 		devinfo->s2idle_d0 = false;
+		if (!pci_device_is_present(devinfo->pdev)) {
+			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
+			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+			WRITE_ONCE(devinfo->d3_suspended, true);
+			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+			return -ENODEV;
+		}
 		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
 		enable_irq(devinfo->pdev->irq);
-		brcmf_pcie_wowl_wake(bus, devinfo);
-		return 0;
+		intmask = brcmf_pcie_read_pcie32(devinfo,
+						 devinfo->reginfo->intmask);
+		if (intmask != 0 && intmask != 0xffffffff) {
+			brcmf_pcie_wowl_wake(bus, devinfo);
+			return 0;
+		}
+		/* Radio rail was cut during s2idle: run cold reprobe. */
+		WRITE_ONCE(devinfo->d3_suspended, true);
+		goto cleanup;
 	}
 
 	if (!pci_device_is_present(devinfo->pdev)) {
