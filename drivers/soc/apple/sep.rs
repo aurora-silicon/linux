@@ -929,6 +929,8 @@ struct SepData {
     pnon_dev: Mutex<Option<shim::BioChardev>>,
     pnon_open: Atomic<bool>,
     pnon_txn: Atomic<bool>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
     #[pin]
     pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
@@ -1366,6 +1368,7 @@ impl SepData {
                 pnon_dev <- new_mutex!(None),
                 pnon_open: Atomic::new(false),
                 pnon_txn: Atomic::new(false),
+                pnon_signed: Atomic::new(false),
                 pnon_owner <- new_mutex!(None),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
@@ -3601,6 +3604,10 @@ impl SepData {
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();
@@ -3627,8 +3634,6 @@ impl SepData {
         let dev = self.rearm_dev.lock().take();
         drop(dev);
         let dev = self.key_dev.lock().take();
-        drop(dev);
-        let dev = self.pnon_dev.lock().take();
         drop(dev);
 
         self.rng_shutdown.store(true, Relaxed);

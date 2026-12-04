@@ -59,10 +59,16 @@
 //! Root's boot-policy requests through `/dev/sep-pnon` (an owner proof, a
 //! nonce transaction, creating or re-signing a volume group's policy) make
 //! the enclave rewrite its existing kind-4 records too, once per request.
-//! Each runs in its own window ([`boot_policy_window`]): kind-4 rewrites
-//! only, never a delete, each after its previous value is saved, and only
-//! while that request is in flight. It does not use up the boot's one
-//! window above.
+//! Each runs in its own window ([`BootPolicyWindow`]): kind-4 rewrites
+//! only, never a delete, each after its previous value is saved, at most
+//! [`MAX_BOOT_POLICY_REWRITES`] per boot, and only while that request is in
+//! flight. The window has a deadline, so it closes even if its owner never
+//! does. It does not use up the boot's one window above. The window is not
+//! tied to the request that opened it: a kind-4 rewrite from anything else
+//! the enclave does meanwhile passes too. The keystore's exchange lock is
+//! held across each window, so no keystore request (an unlock, a Touch ID
+//! designate) can run in it; one the keystore abandoned earlier and that is
+//! still writing could.
 //! An unfinished create is sent again only if Linux's list shows it left no
 //! record behind ([`may_retry_create`]).
 
@@ -148,21 +154,38 @@ pub(crate) fn keybag_create_window<T>(create: impl FnOnce() -> T) -> T {
     with_window(Rewrite::KeybagCreate, create)
 }
 
-/// Whether a boot-policy request is in flight (see [`boot_policy_window`]).
-static BOOT_POLICY_OPEN: Atomic<bool> = Atomic::new(false);
+/// Until when (boot time, ns) a boot-policy request's window is open; 0
+/// when closed.
+static BOOT_POLICY_UNTIL: Atomic<u64> = Atomic::new(0);
+
+/// The most rewrites boot-policy windows let through in one boot: each saves
+/// a previous value in [`PREVIOUS_PATH`]. Creating one stub's policy takes
+/// about two per existing volume group plus a few.
+pub(crate) const MAX_BOOT_POLICY_REWRITES: u32 = 64;
 
 fn boot_policy_open() -> bool {
-    BOOT_POLICY_OPEN.load(Relaxed)
+    crate::shim::boottime_ns() < BOOT_POLICY_UNTIL.load(Relaxed)
 }
 
-/// Runs `request`, one boot-policy request from root, with its own window
-/// open: every kind-4 rewrite it makes is let through after its previous
-/// value is saved. The caller runs one request at a time.
-pub(crate) fn boot_policy_window<T>(request: impl FnOnce() -> T) -> T {
-    BOOT_POLICY_OPEN.store(true, Relaxed);
-    let result = request();
-    BOOT_POLICY_OPEN.store(false, Relaxed);
-    result
+/// The window of one boot-policy request from root: while it is open, every
+/// kind-4 rewrite is let through after its previous value is saved. It
+/// closes when dropped, or at its deadline, whichever comes first.
+pub(crate) struct BootPolicyWindow(());
+
+impl BootPolicyWindow {
+    /// Opens the window for at most `ms`. The caller opens one at a time.
+    pub(crate) fn open(ms: u32) -> BootPolicyWindow {
+        let until = crate::shim::boottime_ns().saturating_add(u64::from(ms) * 1_000_000);
+        BOOT_POLICY_UNTIL.store(until, Relaxed);
+        BootPolicyWindow(())
+    }
+
+}
+
+impl Drop for BootPolicyWindow {
+    fn drop(&mut self) {
+        BOOT_POLICY_UNTIL.store(0, Relaxed);
+    }
 }
 
 /// Linux's list as an unfinished create's intent recorded it.
@@ -488,6 +511,8 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     window: fn() -> Option<Rewrite>,
     /// Whether a boot-policy request's window is open now; likewise.
     boot_policy: fn() -> bool,
+    /// Rewrites boot-policy windows let through so far.
+    boot_policy_rewrites: u32,
 }
 
 impl Guard {
@@ -522,6 +547,7 @@ impl<F: ListFile> Guard<F> {
             save_previous: None,
             window: open_window,
             boot_policy: boot_policy_open,
+            boot_policy_rewrites: 0,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -689,7 +715,8 @@ impl<F: ListFile> Guard<F> {
         if key.kind != POLICY_KIND {
             return None;
         }
-        if (self.boot_policy)() {
+        if (self.boot_policy)() && self.boot_policy_rewrites < MAX_BOOT_POLICY_REWRITES {
+            self.boot_policy_rewrites += 1;
             return Some(Rewrite::BootPolicy);
         }
         if self.window_used {
@@ -1279,9 +1306,25 @@ mod tests {
         assert!(listed(&bytes).is_empty());
         // It does not use up the boot's one window.
         guard.boot_policy = || false;
+        let used = guard.boot_policy_rewrites;
+        assert_eq!(used, 3);
         guard.window = || Some(Rewrite::KeybagCreate);
         assert_eq!(guard.check(&b, true), Ok(()));
         assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+        Ok(())
+    }
+
+    #[test]
+    fn boot_policy_rewrites_are_capped_per_boot() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let a = session(1);
+        let mut guard = Guard::with_file(1, keys(&[a])?, Ok(mem(&bytes)));
+        guard.boot_policy = || true;
+        for _ in 0..MAX_BOOT_POLICY_REWRITES {
+            assert_eq!(guard.check(&a, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::BootPolicy));
+        }
+        assert_eq!(guard.check(&a, true), Err(EPERM));
         Ok(())
     }
 

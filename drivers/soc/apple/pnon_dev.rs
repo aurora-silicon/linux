@@ -18,18 +18,20 @@
 //!   out; requests that need it carry [`OWNER_MARKER`] in its place.
 //! - [`XFER_CMD`]: one request in [`pnon::USER_OPS`], and its whole reply.
 //!
-//! Fail-closed: any other operation, a malformed request or a request
-//! needing the owner context without one is refused before anything reaches
-//! the enclave. The nonce commit is sent only as the exact transaction frame
-//! and only while a transaction this file opened is open. The device opens
-//! once at a time; closing it resets a transaction left open and deletes the
-//! owner context. Every request that makes the enclave rewrite its policy
-//! record runs in the xART guard's boot-policy window.
+//! Fail-closed: any other operation, a malformed request, or a request that
+//! needs the owner context while the file holds none is refused before
+//! anything reaches the enclave. Opening a nonce transaction needs the owner
+//! context too. The nonce commit, the one irreversible request, is sent only
+//! as the bare transaction frame, only while a transaction this file opened
+//! is open and only once a policy create or re-sign in it got result 0. The
+//! device opens once at a time; closing it (or unbinding the driver) resets a
+//! transaction left open and deletes the owner context. The xART guard's
+//! boot-policy window and the request timeouts are `pnon::pnon_call`'s.
 
 use super::*;
 use crate::pnon::{
-    commit_frame_ok, rewrites_policy_record, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL,
-    OP_COMMIT_LOCAL, OP_RESET_LOCAL, REQUEST_SIGNATURE, TXN_REQUEST_LEN,
+    commit_frame_ok, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL, OP_COMMIT_LOCAL, OP_RESET_LOCAL,
+    REQUEST_SIGNATURE, TXN_REQUEST_LEN,
 };
 use crate::scrd::SCRD_ACM_HANDLE_LEN;
 use kernel::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
@@ -41,8 +43,9 @@ pub(crate) const DEVICE_NAME: &CStr = c"sep-pnon";
 const DEVICE_MODE: u16 = 0o600;
 
 /// `_IOWR('P', 1, 32)`: u64 request pointer, u64 reply pointer, u32 request
-/// length, u32 reply capacity; out: u32 [`Kind`], u32 reply length (or the
-/// enclave's status when refused).
+/// length, u32 reply capacity (at least the endpoint's receive buffer, so no
+/// answer is lost after the enclave acted); out: u32 [`Kind`], u32 reply
+/// length (or the enclave's status when refused).
 pub(crate) const XFER_CMD: u32 = 0xC020_5001;
 const XFER_ARG_LEN: usize = 32;
 /// `_IOWR('P', 2, 48)`: u64 password, keybag unlock record and volume
@@ -57,9 +60,56 @@ const RECORD_MAX: usize = 0x1000;
 /// the driver swaps in the context it holds.
 pub(crate) const OWNER_MARKER: [u8; SCRD_ACM_HANDLE_LEN] = *b"aurora-owner-ctx";
 
+const OP_CREATE_PAIRED: u32 = 0x52;
+const OP_RESIGN: u32 = 0x13;
+const OP_CHECK: u32 = 0x50;
+
 /// The operations that carry the owner context.
 const fn needs_owner(op: u32) -> bool {
-    matches!(op, 0x52 | 0x13 | 0x50)
+    matches!(op, OP_CREATE_PAIRED | OP_RESIGN | OP_CHECK)
+}
+
+/// In a re-sign, the context's 16-bit length and the context follow the
+/// policy slot.
+const RESIGN_CONTEXT_AT: usize = HEADER_LEN + 8 + 0x4000;
+
+/// Where `op` carries the owner context in `req`: the one place the marker
+/// may sit. A create or check ends with the context as its last field (tag
+/// 5, 16 bytes); a re-sign has it at a fixed offset with its length.
+fn context_at(op: u32, req: &[u8]) -> Option<usize> {
+    let n = SCRD_ACM_HANDLE_LEN;
+    match op {
+        OP_CREATE_PAIRED | OP_CHECK if req.len() >= HEADER_LEN + 4 + 2 + n => {
+            let at = req.len() - n;
+            (req[at - 2..at] == [0x85, n as u8]).then_some(at)
+        }
+        OP_RESIGN if req.len() >= RESIGN_CONTEXT_AT + 2 + n => {
+            let len = u16::from_le_bytes([req[RESIGN_CONTEXT_AT], req[RESIGN_CONTEXT_AT + 1]]);
+            (usize::from(len) == n).then_some(RESIGN_CONTEXT_AT + 2)
+        }
+        _ => None,
+    }
+}
+
+/// Checks that the marker is where `op` carries the context and nowhere
+/// else, and returns that place.
+fn marker_place(op: u32, req: &[u8]) -> Result<usize> {
+    let at = context_at(op, req).ok_or(EINVAL)?;
+    if req[at..at + SCRD_ACM_HANDLE_LEN] != OWNER_MARKER {
+        return Err(EINVAL);
+    }
+    let elsewhere = req
+        .windows(SCRD_ACM_HANDLE_LEN)
+        .enumerate()
+        .any(|(i, w)| i != at && w == OWNER_MARKER);
+    if elsewhere {
+        return Err(EINVAL);
+    }
+    Ok(at)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// What became of a request, in the reply's first word.
@@ -74,20 +124,6 @@ pub(crate) enum Kind {
     NoReply = 2,
     /// An answer that did not check out.
     Malformed = 3,
-}
-
-/// The single place the owner marker sits in `req`, if it does.
-fn marker_at(req: &[u8]) -> Result<Option<usize>> {
-    let mut found = None;
-    for (i, w) in req.windows(OWNER_MARKER.len()).enumerate() {
-        if w == OWNER_MARKER {
-            if found.is_some() {
-                return Err(EINVAL);
-            }
-            found = Some(i);
-        }
-    }
-    Ok(found)
 }
 
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -107,41 +143,55 @@ const SCRD_CMD_OWNER_SETTLE: u8 = 0x25;
 impl SepData {
     /// Checks and sends one request from userspace.
     fn pnon_user_call(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
-        let op = user_op(req).ok_or(EPERM)?;
-        match marker_at(req)? {
-            Some(at) if needs_owner(op) => {
-                let handle = (*self.pnon_owner.lock()).ok_or(ENOKEY)?;
-                if !matches!(
-                    self.scrd_command(&crate::scrd::scrd_context_externalize(&handle)),
-                    Some((0, _))
-                ) {
-                    return Err(EIO);
-                }
-                req[at..at + SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
-            }
-            Some(_) => return Err(EINVAL),
-            None if needs_owner(op) => return Err(ENOKEY),
-            None => {}
-        }
-        match op {
-            OP_BEGIN_LOCAL if self.pnon_txn.load(Relaxed) => return Err(EBUSY),
-            OP_COMMIT_LOCAL if !commit_frame_ok(req) => return Err(EINVAL),
-            OP_COMMIT_LOCAL if !self.pnon_txn.load(Relaxed) => return Err(EPERM),
-            OP_BEGIN_LOCAL | OP_RESET_LOCAL if req.len() != TXN_REQUEST_LEN => return Err(EINVAL),
-            _ => {}
-        }
-        let outcome = if rewrites_policy_record(op) {
-            crate::xart_guard::boot_policy_window(|| self.pnon_call(req, true))
-        } else {
-            self.pnon_call(req, true)
-        };
-        let reply = self.pnon_rx.lock().take_reply();
+        let r = self.pnon_user_call_inner(req);
         // The context went to the enclave in the clear for this request.
         req.fill(0);
-        let r = match outcome? {
+        r
+    }
+
+    fn pnon_user_call_inner(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
+        let op = user_op(req).ok_or(EPERM)?;
+        let owner = *self.pnon_owner.lock();
+        if needs_owner(op) {
+            let at = marker_place(op, req)?;
+            let handle = owner.ok_or(ENOKEY)?;
+            if !matches!(
+                self.scrd_command(&crate::scrd::scrd_context_externalize(&handle)),
+                Some((0, _))
+            ) {
+                return Err(EIO);
+            }
+            req[at..at + SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
+        } else if contains(req, &OWNER_MARKER) {
+            return Err(EINVAL);
+        }
+        match op {
+            OP_BEGIN_LOCAL | OP_RESET_LOCAL if req.len() != TXN_REQUEST_LEN => return Err(EINVAL),
+            OP_BEGIN_LOCAL if owner.is_none() => return Err(ENOKEY),
+            OP_BEGIN_LOCAL if self.pnon_txn.load(Relaxed) => return Err(EBUSY),
+            OP_COMMIT_LOCAL if !commit_frame_ok(req) => return Err(EINVAL),
+            OP_COMMIT_LOCAL if owner.is_none() => return Err(ENOKEY),
+            OP_COMMIT_LOCAL if !self.pnon_txn.load(Relaxed) => return Err(EPERM),
+            OP_COMMIT_LOCAL if !self.pnon_signed.load(Relaxed) => return Err(EPERM),
+            _ => {}
+        }
+        let (outcome, reply) = self.pnon_call(req, true)?;
+        if let Some(handle) = owner {
+            if contains(&reply, &handle) {
+                dev_warn_ratelimited!(self.dev, "pnon: a reply held the owner context; withheld\n");
+                return Err(EIO);
+            }
+        }
+        let r = match outcome {
             Outcome::Reply { result } => {
                 match op {
-                    OP_BEGIN_LOCAL if result == 0 => self.pnon_txn.store(true, Relaxed),
+                    OP_BEGIN_LOCAL if result == 0 => {
+                        self.pnon_signed.store(false, Relaxed);
+                        self.pnon_txn.store(true, Relaxed);
+                    }
+                    OP_CREATE_PAIRED | OP_RESIGN if result == 0 && self.pnon_txn.load(Relaxed) => {
+                        self.pnon_signed.store(true, Relaxed)
+                    }
                     OP_RESET_LOCAL => self.pnon_txn.store(false, Relaxed),
                     OP_COMMIT_LOCAL if result == 0 => self.pnon_txn.store(false, Relaxed),
                     _ => {}
@@ -156,6 +206,7 @@ impl SepData {
         Ok(r)
     }
 
+    /// Resets the transaction this file left open, and forgets it.
     fn pnon_reset_if_open(&self) {
         if !self.pnon_txn.load(Relaxed) {
             return;
@@ -163,25 +214,39 @@ impl SepData {
         let mut req = [0u8; TXN_REQUEST_LEN];
         req[0..4].copy_from_slice(&REQUEST_SIGNATURE.to_le_bytes());
         req[4..8].copy_from_slice(&OP_RESET_LOCAL.to_le_bytes());
-        match self.pnon_user_call(&mut req) {
-            Ok((Kind::Reply, _, _)) => {}
+        match self.pnon_call(&req, true) {
+            Ok((Outcome::Reply { result: 0 }, _)) => {}
             r => dev_err_ratelimited!(
                 self.dev,
                 "pnon: could not reset the nonce transaction left open ({:?}); reset it before anything else\n",
-                r.map(|(k, s, _)| (k, s))
+                r.map(|(o, _)| o)
             ),
         }
         // Whatever the answer, this file no longer holds a transaction.
         self.pnon_txn.store(false, Relaxed);
+        self.pnon_signed.store(false, Relaxed);
     }
 
+    /// Deletes the owner context. A failure is only logged: this context
+    /// authorizes no key, so unlike a key operation's it does not stop
+    /// /dev/sep-key.
     fn pnon_drop_owner(&self) {
         if let Some(handle) = self.pnon_owner.lock().take() {
-            use crate::key::ContextDelete;
-            if self.delete_context(&handle).is_err() {
+            if self.delete_unlock_evaluation(&handle).is_err() {
                 dev_warn_ratelimited!(self.dev, "pnon: could not delete the owner context\n");
             }
         }
+    }
+
+    /// Ends what an open file left behind when the driver goes away while it
+    /// is open: the device is detached first, so no request is in flight and
+    /// release will not run, then the transaction is reset and the owner
+    /// context deleted while the mailbox still works.
+    pub(crate) fn pnon_unbind(&self) {
+        let dev = self.pnon_dev.lock().take();
+        drop(dev);
+        self.pnon_reset_if_open();
+        self.pnon_drop_owner();
     }
 
     fn pnon_owner_ioctl(&self, arg: usize) -> Result<()> {
@@ -209,11 +274,7 @@ impl SepData {
             .and_then(|()| UserSlice::new(ptr(8), kl).reader().read_slice(&mut unlock))
             .and_then(|()| UserSlice::new(ptr(16), vl).reader().read_slice(&mut volume))
             .and_then(|()| self.pnon_owner_proof(uid, &password, &unlock, &volume));
-        for b in password.iter_mut() {
-            // SAFETY: a valid, uniquely borrowed byte; volatile so the wipe
-            // is not dropped as a dead store.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        image::wipe(&mut password);
         let status = status?;
         UserSlice::new(UserPtr::from_addr(arg + 40), 4)
             .writer()
@@ -231,13 +292,27 @@ impl SepData {
         unlock: &[u8],
         volume: &[u8],
     ) -> Result<i32> {
+        if self.pnon_txn.load(Relaxed) {
+            // The transaction belongs to the context it was opened under.
+            return Err(EBUSY);
+        }
         self.pnon_drop_owner();
         if !self.scrd_ready() {
             return Err(ENODEV);
         }
         let (ctx, _) = self.key_context_for(uid, None)?;
         let built = (|| -> Result<SksRequest> {
-            let mut body = image::Body::new();
+            // Sized up front, so the buffer holding the password is never
+            // reallocated and left behind unwiped.
+            let blobs = [
+                crate::fv::FV_PARAMS_DER.len(),
+                password.len(),
+                unlock.len(),
+                volume.len(),
+                ctx.len(),
+            ];
+            let size = 4 + 8 + 4 + blobs.iter().map(|n| 4 + n + 3).sum::<usize>();
+            let mut body = image::Body::with_capacity(size)?;
             body.put_u32(0)?;
             body.put_u64(1)?;
             body.put_blob(&crate::fv::FV_PARAMS_DER)?;
@@ -255,31 +330,33 @@ impl SepData {
                 img,
             })
         })();
-        let answer = crate::xart_guard::boot_policy_window(|| self.sks_send(built));
-        let status = answer.map(|out| out.reply.status as i32);
-        if status != Some(0) {
-            use crate::key::ContextDelete;
-            let _ = self.delete_context(&ctx);
-            // No answer is an error; a refusal (a wrong password) is the
-            // enclave's status for the caller.
-            return status.ok_or(EIO);
-        }
-        let settled = matches!(
-            self.scrd_command(&crate::scrd::scrd_verify_boot_policy(&ctx)),
-            Some((0, _))
-        ) && (0..2).all(|_| {
-            matches!(
-                self.scrd_command(&crate::scrd::scrd_context_command(
-                    SCRD_CMD_OWNER_SETTLE,
-                    &ctx
-                )),
+        let status = self
+            .sks_send_boot_policy(built)
+            .map(|out| out.reply.status as i32);
+        let settled = status == Some(0)
+            && matches!(
+                self.scrd_command(&crate::scrd::scrd_verify_boot_policy(&ctx)),
                 Some((0, _))
             )
-        });
+            && (0..2).all(|_| {
+                matches!(
+                    self.scrd_command(&crate::scrd::scrd_context_command(
+                        SCRD_CMD_OWNER_SETTLE,
+                        &ctx
+                    )),
+                    Some((0, _))
+                )
+            });
         if !settled {
-            use crate::key::ContextDelete;
-            let _ = self.delete_context(&ctx);
-            return Err(EIO);
+            if self.delete_unlock_evaluation(&ctx).is_err() {
+                dev_warn_ratelimited!(self.dev, "pnon: could not delete a refused owner context\n");
+            }
+            // No answer, or a step after an accepted password failed, is an
+            // error; a refusal (a wrong password) is the enclave's status.
+            return match status {
+                Some(s) if s != 0 => Ok(s),
+                _ => Err(EIO),
+            };
         }
         *self.pnon_owner.lock() = Some(ctx);
         Ok(0)
@@ -295,14 +372,20 @@ impl SepData {
         if !(HEADER_LEN..=crate::pnon::OOL_SIZE_PNON).contains(&req_len) {
             return Err(EINVAL);
         }
+        // Checked before sending: once the enclave has acted, its answer must
+        // reach the caller.
+        let receive = self.pnon_receive_len();
+        if receive == 0 {
+            return Err(ENODEV);
+        }
+        if reply_cap < receive {
+            return Err(ENOBUFS);
+        }
         let mut req = KVec::from_elem(0u8, req_len, GFP_KERNEL)?;
         UserSlice::new(UserPtr::from_addr(req_at), req_len)
             .reader()
             .read_slice(&mut req)?;
         let (kind, word, reply) = self.pnon_user_call(&mut req)?;
-        if reply.len() > reply_cap {
-            return Err(EOVERFLOW);
-        }
         if !reply.is_empty() {
             UserSlice::new(UserPtr::from_addr(reply_at), reply.len())
                 .writer()
@@ -357,6 +440,10 @@ unsafe extern "C" fn pnon_open_trampoline(ctx: *mut c_void) -> c_int {
     if this.shutting_down.load(Relaxed) {
         return ENODEV.to_errno();
     }
+    // Only a holder with CAP_SYS_ADMIN may keep the device busy.
+    if !crate::shim::capable_admin() {
+        return EPERM.to_errno();
+    }
     // One open file at a time, so the transaction and the owner context
     // belong to it. The shim's device lock serialises this with release.
     if this.pnon_open.xchg(true, Relaxed) {
@@ -396,7 +483,7 @@ unsafe extern "C" fn pnon_ready_trampoline(_ctx: *mut c_void) -> c_int {
 #[::kernel::macros::kunit_tests(apple_sep_pnon_dev)]
 mod tests {
     use super::*;
-    use crate::pnon::USER_OPS;
+    use crate::pnon::{rewrites_policy_record, USER_OPS};
 
     fn request(op: u32, len: usize) -> KVec<u8> {
         let mut r = KVec::from_elem(0u8, len, GFP_KERNEL).unwrap();
@@ -438,13 +525,30 @@ mod tests {
     }
 
     #[test]
-    fn the_marker_must_be_unique() {
-        let mut r = request(0x52, 0x100);
-        assert_eq!(marker_at(&r), Ok(None));
+    fn the_marker_is_taken_only_where_the_context_goes() {
+        // A create ends with tag 5 and the 16-byte context.
+        let mut r = request(OP_CREATE_PAIRED, 0x100);
+        let at = r.len() - 16;
+        r[at - 2] = 0x85;
+        r[at - 1] = 16;
+        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Err(EINVAL));
+        r[at..].copy_from_slice(&OWNER_MARKER);
+        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Ok(at));
+        // Anywhere else too (where the enclave might echo it): refused.
         r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
-        assert_eq!(marker_at(&r), Ok(Some(0x40)));
-        r[0x80..0x90].copy_from_slice(&OWNER_MARKER);
-        assert_eq!(marker_at(&r), Err(EINVAL));
+        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Err(EINVAL));
+        // Not as the last field: refused.
+        let mut r = request(OP_CHECK, 0x100);
+        r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
+        assert_eq!(marker_place(OP_CHECK, &r), Err(EINVAL));
+        // A re-sign has it after its length, after the policy slot.
+        let mut r = request(OP_RESIGN, RESIGN_CONTEXT_AT + 2 + 0x100 + 6);
+        r[RESIGN_CONTEXT_AT] = 16;
+        r[RESIGN_CONTEXT_AT + 2..RESIGN_CONTEXT_AT + 18].copy_from_slice(&OWNER_MARKER);
+        assert_eq!(marker_place(OP_RESIGN, &r), Ok(RESIGN_CONTEXT_AT + 2));
+        r[RESIGN_CONTEXT_AT] = 15;
+        assert_eq!(marker_place(OP_RESIGN, &r), Err(EINVAL));
+        assert!(contains(&r, &OWNER_MARKER));
     }
 
     #[test]
