@@ -342,6 +342,7 @@ struct apple_clpc {
 
 /* Protect publication/removal of provider drvdata, never a submission path. */
 static DEFINE_MUTEX(apple_clpc_clients_lock);
+static bool apple_clpc_driver_probed;
 
 static void apple_clpc_gpu_free(struct kref *ref)
 {
@@ -462,6 +463,7 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	struct apple_clpc *clpc;
 	struct device_link *link;
 	bool fallback = false;
+	bool standalone;
 	int ret = -EPROBE_DEFER;
 
 	*out = NULL;
@@ -479,6 +481,7 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	if (!np)
 		return of_find_property(dev->of_node, "apple,clpc", NULL) ? -EINVAL : 0;
+	standalone = of_device_is_compatible(np, "apple,clpc");
 	if (!of_device_is_compatible(np, "apple,t6041-max-clpc") &&
 	    !of_device_is_compatible(np, "apple,t6041-clpc") &&
 	    !of_device_is_compatible(np, "apple,t6050-clpc") &&
@@ -486,7 +489,7 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	    !of_device_is_compatible(np, "apple,t8140-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8142-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8152-clpc") &&
-	    !of_device_is_compatible(np, "apple,clpc")) {
+	    !standalone) {
 		of_node_put(np);
 		return -EINVAL;
 	}
@@ -496,12 +499,13 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 		return 0;
 	}
 	/*
-	 * A standalone CLPC node ("apple,clpc") only exposes a GPU handle when
-	 * it has both apple,low-power-gpu-cap and a low-power platform profile
-	 * (populated by the boot loader via apple,low-power-frequency-max-mhz).
-	 * Without those, run without a cap rather than deferring GPU probe.
+	 * A standalone CLPC node ("apple,clpc") only provides an optional
+	 * low-power GPU cap when apple,low-power-gpu-cap and a low-power
+	 * platform profile (populated via apple,low-power-frequency-max-mhz)
+	 * are available and the provider binds. Never turn an unavailable
+	 * standalone profile into a GPU probe dependency.
 	 */
-	if (of_device_is_compatible(np, "apple,clpc")) {
+	if (standalone) {
 		u32 mhz = 0;
 
 		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE) ||
@@ -515,10 +519,33 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	provider = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!provider)
-		return ret;
+		return standalone ? 0 : ret;
 	if (fallback && !device_is_bound(&provider->dev)) {
 		put_device(&provider->dev);
 		return 0;
+	}
+	if (standalone) {
+		bool available;
+
+		if (!device_is_bound(&provider->dev)) {
+			put_device(&provider->dev);
+			return READ_ONCE(apple_clpc_driver_probed) ? 0 : -EPROBE_DEFER;
+		}
+		/*
+		 * Verify a bound standalone provider carries a usable GPU
+		 * handle before creating a managed device link; the driver
+		 * core owns teardown of DL_FLAG_AUTOREMOVE_CONSUMER links.
+		 */
+		mutex_lock(&apple_clpc_clients_lock);
+		clpc = dev_get_drvdata(&provider->dev);
+		available = clpc && clpc->gpu &&
+			    refcount_read(&clpc->gpu->ref.refcount) == 1;
+		mutex_unlock(&apple_clpc_clients_lock);
+		if (!available) {
+			put_device(&provider->dev);
+			return 0;
+		}
+		ret = 0;
 	}
 	link = device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
 	if (!link) {
@@ -527,18 +554,12 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	mutex_lock(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
-	if (clpc) {
-		if (clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
-			kref_get(&clpc->gpu->ref);
-			*out = clpc->gpu;
-			ret = 0;
-		} else if (!clpc->gpu) {
-			ret = 0;
-		}
+	if (clpc && clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
+		kref_get(&clpc->gpu->ref);
+		*out = clpc->gpu;
+		ret = 0;
 	}
 	mutex_unlock(&apple_clpc_clients_lock);
-	if (!*out && !ret)
-		device_link_del(link);
 	put_device(&provider->dev);
 	return ret;
 }
@@ -4099,6 +4120,7 @@ static int __init apple_clpc_driver_init(void)
 	apple_clpc_cpuhp_state = ret;
 
 	ret = platform_driver_register(&apple_clpc_driver);
+	WRITE_ONCE(apple_clpc_driver_probed, true);
 	if (ret) {
 		cpuhp_remove_multi_state(apple_clpc_cpuhp_state);
 		apple_clpc_cpuhp_state = 0;
@@ -4109,6 +4131,7 @@ module_init(apple_clpc_driver_init);
 
 static void __exit apple_clpc_driver_exit(void)
 {
+	WRITE_ONCE(apple_clpc_driver_probed, false);
 	platform_driver_unregister(&apple_clpc_driver);
 	if (apple_clpc_cpuhp_state > 0) {
 		cpuhp_remove_multi_state(apple_clpc_cpuhp_state);
