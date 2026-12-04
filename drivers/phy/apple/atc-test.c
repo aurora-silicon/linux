@@ -1551,6 +1551,8 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
+	/* T8122 uses the same DT opt-in as T8103. */
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np));
 	/* Variants without state restoration never idle-power-off even if DT asks. */
 	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8152, np));
 
@@ -1559,6 +1561,7 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103-aon");
 	KUNIT_ASSERT_NOT_NULL(test, np);

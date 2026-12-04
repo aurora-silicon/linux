@@ -111,6 +111,37 @@ const BUILDS: [crate::g17::fw::variant::Build; 2] = [
     },
 ];
 
+/// The J704 (MacBook Pro 14-inch, M5): the same GPU with the J704 board, on either build.
+pub(crate) const CONFIG_J704: Config = Config {
+    m5: Some(&crate::g17::fw::m5::initdata::J704),
+    firmware: crate::g17::fw::variant::Firmware::Identified(&BUILDS_J704),
+    ..BASE
+};
+
+/// The J704 on the 27.2 firmware.
+pub(crate) const CONFIG_J704_26B123: Config = Config {
+    m5: Some(&crate::g17::fw::m5::initdata::J704_26B123),
+    firmware: crate::g17::fw::variant::Firmware::Identified(&[BUILD_26B123]),
+    ..BASE
+};
+
+const BUILDS_J704: [crate::g17::fw::variant::Build; 2] = [
+    BUILD_26A428,
+    crate::g17::fw::variant::Build {
+        config: Some(&CONFIG_J704_26B123),
+        ..BUILD_26B123
+    },
+];
+
+/// The configuration of this Mac's T8142 board: the J704's on a machine whose root node is
+/// compatible with `apple,j704`, the J813's (also run by the J815) otherwise.
+pub(crate) fn config() -> &'static Config {
+    let j704 = kernel::of::root()
+        .and_then(|root| root.get_property::<kernel::prelude::KVec<u8>>(kernel::c_str!("compatible")).ok())
+        .is_some_and(|list| list.split(|b| *b == 0).any(|s| s == b"apple,j704"));
+    if j704 { &CONFIG_J704 } else { &CONFIG }
+}
+
 const BUILD_26A428: crate::g17::fw::variant::Build = crate::g17::fw::variant::Build {
     os_version: [27, 0, 0],
     name: "27.0 (26A428), G17G",

@@ -20,6 +20,101 @@ const RESTORE_BACKOFF_FACTOR: u64 = 16;
 /// would restore whatever reclaim released, synchronously in its next job.
 const RECLAIM_QUIET_NS: u64 = 2000000000;
 
+kernel::sync::global_lock! {
+    // SAFETY: Module initialization initializes this lock before registering adapters.
+    unsafe(uninit) static IDLE_VMS: Mutex<KVec<usize>> = KVec::new();
+}
+
+/// Initializes the list of VMs whose idle backing [`evict_idle`] may release.
+///
+/// # Safety
+///
+/// Called exactly once per module instance, before any VM is created.
+pub(crate) unsafe fn init() {
+    // SAFETY: The module initializer establishes the single-call ordering above.
+    unsafe { IDLE_VMS.init() };
+}
+
+/// When [`evict_idle`] looks for idle backing again (monotonic nanoseconds).
+static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// When to look again after a look at `now` that left `missing` of the pages it was asked for.
+///
+/// A look visits every mapping of every user VM and holds a VM's reservation meanwhile. While
+/// everything held is in use, the binds of a client past the ceiling would each repeat it for
+/// nothing. A VM in use is not idle before [`RECLAIM_QUIET_NS`] after its last job, so binds that
+/// follow within that time populate right away.
+fn next_look(now: u64, missing: usize) -> u64 {
+    match missing {
+        0 => 0,
+        _ => now.saturating_add(RECLAIM_QUIET_NS),
+    }
+}
+
+/// Releases up to `bytes` of the idle backing of every user VM, as the first of a VM's
+/// shrinkers would under memory pressure: for population past the ceiling on held memory
+/// (`memacct::Ledger::populate`). Objects userspace asked to keep resident stay: the ceiling
+/// only starts eviction, and only reclaim that nothing else relieves releases those.
+pub(crate) fn evict_idle(bytes: u64) {
+    if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut target =
+        usize::try_from(bytes.div_ceil(kernel::page::PAGE_SIZE as u64)).unwrap_or(usize::MAX);
+    let Some(owners) = IDLE_VMS.try_lock() else { return };
+    // The check above keeps a bind within the quiet time off the lock. It can be stale by now:
+    // another bind may have looked, come up short and set the time under the lock meanwhile.
+    if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    for &owner in owners.iter() {
+        if target == 0 {
+            break;
+        }
+        // SAFETY: A shrinker owner leaves the list, under this lock, before it is freed.
+        let owner = unsafe { &*(owner as *const VmShrinker) };
+        target = target.saturating_sub(owner.vm.reclaim_idle_pages(target, false));
+    }
+    NEXT_LOOK.store(next_look(now_ns(), target), Ordering::Relaxed);
+}
+
+/// `DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM` for a backend whose user VMs have idle reclaim (a
+/// residency gate and shrinkers): a user VM bind that populates past the ceiling on held memory
+/// evicts idle backing first ([`evict_idle`]). Without a ceiling (`held_limit` 0) it never does.
+pub(crate) fn idle_vm_reclaim_feature() -> u64 {
+    idle_vm_reclaim_feature_for(
+        crate::memacct::LEDGER
+            .held_limit
+            .load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn idle_vm_reclaim_feature_for(held_limit: u64) -> u64 {
+    if held_limit != 0 {
+        kernel::uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64
+    } else {
+        0
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_idle_vm_reclaim_feature)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn a_look_that_came_up_short_is_not_repeated_at_once() {
+        assert_eq!(next_look(5, 0), 0);
+        assert_eq!(next_look(5, 1), 5 + RECLAIM_QUIET_NS);
+        assert_eq!(next_look(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn reported_only_with_a_ceiling() {
+        assert_eq!(idle_vm_reclaim_feature_for(1 << 30), 1 << 49);
+        assert_eq!(idle_vm_reclaim_feature_for(0), 0);
+    }
+}
+
 fn now_ns() -> u64 {
     <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
 }
@@ -386,6 +481,9 @@ impl VmShrinker {
             kernel::bindings::shrinker_register(raw);
             kernel::bindings::shrinker_register(kept);
         }
+        IDLE_VMS
+            .lock()
+            .push(core::ptr::from_ref(&*owner) as usize, GFP_KERNEL)?;
         Ok(owner)
     }
 
@@ -455,6 +553,8 @@ impl VmShrinker {
 
 impl Drop for VmShrinker {
     fn drop(&mut self) {
+        let this = core::ptr::from_ref(&*self) as usize;
+        IDLE_VMS.lock().retain(|owner| *owner != this);
         for raw in [self.kept, self.raw] {
             if !raw.is_null() {
                 // SAFETY: This owns the sole registration; free drains callbacks

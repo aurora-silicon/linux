@@ -37,6 +37,8 @@ pub(in crate::g17::runtime) struct Loan {
     fragment_compute:
         [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     fragment_compute_count: usize,
+    /// `Registry::sibling_render_in_flight` when the pair was lent.
+    sibling_in_flight: bool,
 }
 
 enum DirectTarget {
@@ -227,6 +229,14 @@ impl crate::g17::Firmware {
         if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
             return Ok(None);
         }
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            usize::from(slot),
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
+            return Ok(None);
+        }
         let Ok(entry) = self.queues.render.entry_mut(slot) else {
             return Ok(None);
         };
@@ -366,6 +376,7 @@ impl crate::g17::Firmware {
             compute_count,
             fragment_compute,
             fragment_compute_count,
+            sibling_in_flight: self.queues.sibling_render_in_flight(slot, owner),
         }))
     }
 
@@ -503,10 +514,12 @@ impl Backend {
             dependencies.fragment_compute[..loan.fragment_compute_count]
                 .copy_from_slice(&loan.fragment_compute[..loan.fragment_compute_count]);
             dependencies.fragment_compute_count = loan.fragment_compute_count;
+            dependencies.sibling_in_flight = loan.sibling_in_flight;
             if let Some(footprint) = packet.footprint.as_ref() {
                 dependencies.hazard_count = self.admission.publication_barriers(
                     self.owner,
                     slot,
+                    packet.order.sequence,
                     footprint,
                     packet.order.wait_through[0],
                     &mut dependencies.hazards,

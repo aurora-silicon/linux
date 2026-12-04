@@ -1859,7 +1859,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
 		if (apple_sleep_smc_gen1_keys())
 			apple_smc_saved_drain(smc);
-		mdelay(SMC_SLEEP_IDLE_MS);
+		mdelay(apple_sleep_smc_settle_ms() ?: SMC_SLEEP_IDLE_MS);
 	}
 out:
 	smc->saved_notice_error = ret;
