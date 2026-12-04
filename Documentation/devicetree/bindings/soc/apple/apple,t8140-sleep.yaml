@@ -20,6 +20,7 @@ properties:
   compatible:
     enum:
       - apple,t6000-sleep
+      - apple,t6001-sleep
       - apple,t8103-sleep
       - apple,t8112-sleep
       - apple,t8122-sleep
@@ -174,6 +175,30 @@ properties:
       The setup of the second external display block's fabric port, applied in this order before its
       power goes for a deep sleep, each word written as listed.
 
+  apple,tunable-dispext2-fabric:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Offset in the dispext2-fabric reg.
+        - description: Bits to replace, always the whole word.
+          const: 0xffffffff
+        - description: Their value.
+    description:
+      The setup of the third external display block's (South) fabric port on T6001, applied in this
+      order before its power goes for a deep sleep, each word written as listed.
+
+  apple,tunable-dispext3-fabric:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Offset in the dispext3-fabric reg.
+        - description: Bits to replace, always the whole word.
+          const: 0xffffffff
+        - description: Their value.
+    description:
+      The setup of the fourth external display block's (South) fabric port on T6001, applied in this
+      order before its power goes for a deep sleep, each word written as listed.
+
   apple,nco:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
@@ -233,12 +258,63 @@ allOf:
             - const: disp0-fabric
             - const: dispext0-fabric
             - const: dispext1-fabric
-    else:
+        apple,tunable-dispext2-fabric: false
+        apple,tunable-dispext3-fabric: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6001-sleep
+    then:
+      required:
+        - apple,wake-enable
+        - apple,pmgr-misc
+        - apple,sio
+        - apple,sleep-late-domains
+        - apple,nco
+        - apple,tunable-gfx-fabric
+        - apple,tunable-disp0-fabric
+        - apple,tunable-dispext0-fabric
+        - apple,tunable-dispext1-fabric
+        - apple,tunable-dispext2-fabric
+        - apple,tunable-dispext3-fabric
+      properties:
+        reg:
+          minItems: 16
+          maxItems: 16
+        reg-names:
+          items:
+            - const: wake
+            - const: ps
+            - const: ps-east
+            - const: ps-south
+            - const: cpu-start
+            - const: wdt
+            - const: commit
+            - const: spmi-irq
+            - const: ptd
+            - const: clk-gen
+            - const: gfx-fabric
+            - const: disp0-fabric
+            - const: dispext0-fabric
+            - const: dispext1-fabric
+            - const: dispext2-fabric
+            - const: dispext3-fabric
+  - if:
+      not:
+        properties:
+          compatible:
+            enum:
+              - apple,t6000-sleep
+              - apple,t6001-sleep
+    then:
       properties:
         apple,tunable-gfx-fabric: false
         apple,tunable-disp0-fabric: false
         apple,tunable-dispext0-fabric: false
         apple,tunable-dispext1-fabric: false
+        apple,tunable-dispext2-fabric: false
+        apple,tunable-dispext3-fabric: false
   - if:
       properties:
         compatible:
