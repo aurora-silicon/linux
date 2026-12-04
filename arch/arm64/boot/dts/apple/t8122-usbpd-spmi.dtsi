@@ -22,6 +22,7 @@
 			<17 IRQ_TYPE_EDGE_RISING>,
 			<19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
+		apple,event-irq-in-sleep;
 		apple,sleep-ssps;
 
 		typec0: connector {
@@ -63,6 +64,7 @@
 			<43 IRQ_TYPE_EDGE_RISING>,
 			<45 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
+		apple,event-irq-in-sleep;
 		apple,sleep-ssps;
 
 		typec1: connector {
@@ -104,6 +106,7 @@
 			<69 IRQ_TYPE_EDGE_RISING>,
 			<71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
+		apple,event-irq-in-sleep;
 		apple,no-liquid-detection;
 		apple,sleep-ssps;
 	};
