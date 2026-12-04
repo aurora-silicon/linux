@@ -2488,7 +2488,7 @@ enum PublicationBatchStorage<'a> {
 
 /// A [`DeferredBatch::publication`] lent by a [`Backend`]: borrows the cached batch in place
 /// under `spare` when uncontended (one lock, no moves), or owns a fresh batch that returns to
-/// `spare` on drop when idle.
+/// `spare` on drop when idle and uncontended.
 pub(super) struct PublicationBatch<'a> {
     storage: PublicationBatchStorage<'a>,
     spare: &'a kernel::sync::Mutex<Option<DeferredBatch>>,
@@ -2526,9 +2526,10 @@ impl Drop for PublicationBatch<'_> {
             PublicationBatchStorage::Owned(owned) => {
                 let batch = core::mem::replace(owned, DeferredBatch::empty());
                 if batch.is_idle() {
-                    let mut spare = self.spare.lock();
-                    if spare.is_none() {
-                        *spare = Some(batch);
+                    if let Some(mut spare) = self.spare.try_lock() {
+                        if spare.is_none() {
+                            *spare = Some(batch);
+                        }
                     }
                 }
             }
@@ -4753,13 +4754,15 @@ mod shared_capacity_tests {
         let first = DeferredBatch::publication().unwrap();
         let kept = first.values.as_ptr();
         drop(lend(first));
-        // Uncontended borrow reuses the cached batch in place.
+        // Uncontended borrow reuses the cached batch in place, and an idle owned
+        // fallback dropped while the borrow is held drops without blocking on `spare`.
         {
             let borrowed = PublicationBatch {
                 storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
                 spare: &spare,
             };
             assert_eq!(borrowed.values.as_ptr(), kept);
+            drop(lend(DeferredBatch::publication().unwrap()));
         }
         assert_eq!(spare.lock().as_ref().unwrap().values.as_ptr(), kept);
         // Holding work on a borrowed batch drops it instead of keeping it.
