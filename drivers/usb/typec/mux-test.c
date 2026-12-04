@@ -6,7 +6,9 @@
  */
 #include <kunit/device.h>
 #include <kunit/of.h>
+#include <kunit/resource.h>
 #include <kunit/test.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/usb/typec_mux.h>
@@ -20,6 +22,9 @@ static struct device_node *mux_test_node(struct kunit *test, const char *path)
 	of_node_put_kunit(test, np);
 	return np;
 }
+
+KUNIT_DEFINE_ACTION_WRAPPER(mux_test_unregister, typec_mux_unregister,
+			    struct typec_mux_dev *);
 
 static int mux_test_sets;
 static int mux_test_order[8];
@@ -129,8 +134,7 @@ static void typec_mux_five_providers_lane_first_test(struct kunit *test)
 		.name = "typec-mux-phy",
 		.drvdata = (void *)99L,
 	};
-	struct typec_mux_dev *route_devs[ARRAY_SIZE(routes)];
-	struct typec_mux_dev *phy_dev;
+	struct typec_mux_dev *mux_dev;
 	struct typec_mux *mux;
 	struct device *dev;
 	size_t i;
@@ -141,21 +145,26 @@ static void typec_mux_five_providers_lane_first_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dev->driver);
 
 	for (i = 0; i < ARRAY_SIZE(routes); i++) {
+		char name[32];
 		struct typec_mux_desc desc = {
 			.set = mux_test_set,
 			.prepare = mux_test_prepare,
-			.name = "typec-mux-route",
+			.name = name,
 			.drvdata = (void *)(long)(i + 1),
 			.fwnode = of_fwnode_handle(mux_test_node(test, routes[i])),
 		};
 
-		route_devs[i] = typec_mux_register(dev, &desc);
-		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, route_devs[i]);
+		snprintf(name, sizeof(name), "typec-mux-route-%zu", i);
+		mux_dev = typec_mux_register(dev, &desc);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mux_dev);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mux_test_unregister,
+							       mux_dev), 0);
 	}
 
 	phy_desc.fwnode = of_fwnode_handle(mux_test_node(test, "/typec-mux-test/phy-five"));
-	phy_dev = typec_mux_register(dev, &phy_desc);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, phy_dev);
+	mux_dev = typec_mux_register(dev, &phy_desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mux_dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mux_test_unregister, mux_dev), 0);
 
 	mux = fwnode_typec_mux_get(of_fwnode_handle(
 			mux_test_node(test, "/typec-mux-test/connector-five")));
@@ -165,13 +174,10 @@ static void typec_mux_five_providers_lane_first_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, typec_mux_set(mux, &state), 0);
 		KUNIT_EXPECT_EQ(test, mux_test_sets, 5);
 		KUNIT_EXPECT_EQ(test, mux_test_order[0], 99);
+		for (i = 0; i < ARRAY_SIZE(routes); i++)
+			KUNIT_EXPECT_EQ(test, mux_test_order[i + 1], (int)i + 1);
 		typec_mux_put(mux);
 	}
-
-	typec_mux_unregister(phy_dev);
-	i = ARRAY_SIZE(routes);
-	while (i--)
-		typec_mux_unregister(route_devs[i]);
 }
 
 static struct kunit_case typec_mux_test_cases[] = {
