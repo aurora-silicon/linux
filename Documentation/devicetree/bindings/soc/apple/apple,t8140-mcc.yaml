@@ -99,9 +99,20 @@ allOf:
         reg:
           description:
             Per-plane blocks or multicast memory-controller apertures. A two-die
-            T6050 lists both dies' planes.
+            T6050 lists both dies' planes. On T8132, optional per-channel
+            DCS_CTL register windows may follow the two multicast apertures
+            when named via reg-names.
           minItems: 1
           maxItems: 64
+
+        reg-names:
+          description:
+            Optional register window names for T8132 when per-channel DCS_CTL
+            registers follow the two multicast cache apertures.
+          minItems: 2
+          maxItems: 10
+          items:
+            pattern: '^(plane[0-1]|dcs[0-7])$'
 
         nonposted-mmio: true
 
