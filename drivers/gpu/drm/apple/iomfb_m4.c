@@ -9,9 +9,11 @@
  */
 #include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/io.h>
+#include <linux/limits.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -3729,23 +3731,75 @@ static ssize_t panel_adaptation_show(struct device *dev,
 			  (long long)m[6], (long long)m[7], (long long)m[8]);
 }
 
+static int iomfb_m4_parse_adaptation(const char *buf, size_t count, s64 out[9])
+{
+	const char *p = buf;
+	const char *end = buf + count;
+	unsigned int i;
+
+	if (memchr(buf, '\0', count))
+		return -EINVAL;
+
+	for (i = 0; i < 9; i++) {
+		const char *digits;
+		bool neg = false;
+		u64 mag = 0;
+		u64 limit;
+
+		if (i == 0) {
+			while (p < end && isspace((unsigned char)*p))
+				p++;
+		} else {
+			if (p >= end || !isspace((unsigned char)*p))
+				return -EINVAL;
+			while (p < end && isspace((unsigned char)*p))
+				p++;
+		}
+		if (p >= end)
+			return -EINVAL;
+		if (*p == '-') {
+			neg = true;
+			p++;
+		} else if (*p == '+') {
+			p++;
+		}
+		digits = p;
+		limit = neg ? (u64)S64_MAX + 1ULL : (u64)S64_MAX;
+		while (p < end && isdigit((unsigned char)*p)) {
+			u64 d = *p - '0';
+
+			if (mag > (limit - d) / 10ULL)
+				return -EINVAL;
+			mag = mag * 10ULL + d;
+			p++;
+		}
+		if (p == digits)
+			return -EINVAL;
+		out[i] = neg ? (s64)(0ULL - mag) : (s64)mag;
+	}
+
+	while (p < end && isspace((unsigned char)*p))
+		p++;
+	if (p != end)
+		return -EINVAL;
+
+	return 0;
+}
+
 static ssize_t panel_adaptation_store(struct device *dev,
 				      struct device_attribute *attr,
 				      const char *buf, size_t count)
 {
 	struct apple_dcp *owner = dev_get_drvdata(dev);
 	struct iomfb_m4 *dcp = owner ? owner->v26_6 : NULL;
-	long long raw[9];
+	s64 raw[9];
 	s64 m[9];
-	char trail;
 	unsigned int i;
 	bool active = false;
 
 	if (!dcp || dcp->external)
 		return -ENODEV;
-	if (sscanf(buf, "%lld %lld %lld %lld %lld %lld %lld %lld %lld %c",
-		   &raw[0], &raw[1], &raw[2], &raw[3], &raw[4], &raw[5],
-		   &raw[6], &raw[7], &raw[8], &trail) != 9)
+	if (iomfb_m4_parse_adaptation(buf, count, raw))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(m); i++) {
 		m[i] = iomfb_m4_adapt_clamp(raw[i]);

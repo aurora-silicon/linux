@@ -848,7 +848,9 @@ def backend(root):
         functions = ('static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit) '
                      '{ (void)dcp; (void)lit; }\n' + functions)
     return production(root) + r'''
+#include <ctype.h>
 #include <stdarg.h>
+#define S64_MAX INT64_MAX
 #define min(x,y) ((x)<(y)?(x):(y))
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define clamp_t(t,v,lo,hi) ((t)(v) < (t)(lo) ? (t)(lo) : (t)(v) > (t)(hi) ? (t)(hi) : (t)(v))
@@ -1013,7 +1015,8 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
 ''' + functions + '\n' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_swap(', 'static s64 iomfb_m4_adapt_clamp(',
         'static int iomfb_m4_send_adaptation(', 'static void iomfb_m4_adapt_work(',
-        'static ssize_t panel_adaptation_show(', 'static ssize_t panel_adaptation_store(',
+        'static ssize_t panel_adaptation_show(', 'static int iomfb_m4_parse_adaptation(',
+        'static ssize_t panel_adaptation_store(',
         'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank('))
 
 
@@ -1145,12 +1148,29 @@ int main(void)
     assert(!dcp.adapt_active && !dcp.adapt_pending && !adapt_queued && !matrix_calls);
 
     /* Malformed inputs are rejected without touching stored state. */
+    assert(panel_adaptation_store(&dev,&attr,"",0)==-EINVAL);
     assert(panel_adaptation_store(&dev,&attr,"1 2 3\n",6)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"1-2 0 0 4294967296 0 0 0 4294967296\n",36)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"1+2 0 0 4294967296 0 0 0 4294967296\n",36)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"4294967296 0 0 0 4294967296 0 0 0 1-2\n",38)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"0x10 0 0 0 4294967296 0 0 0 4294967296\n",39)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"- 0 0 0 4294967296 0 0 0 4294967296\n",36)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"9223372036854775808 0 0 0 4294967296 0 0 0 4294967296\n",54)==-EINVAL);
+    assert(panel_adaptation_store(&dev,&attr,"-9223372036854775809 0 0 0 4294967296 0 0 0 4294967296\n",55)==-EINVAL);
     assert(panel_adaptation_store(&dev,&attr,"4294967296 0 0 0 4294967296 0 0 0 4294967296 extra\n",51)==-EINVAL);
-    assert(!dcp.adapt_active && !dcp.adapt_pending && !matrix_calls);
+    static const char nul_trail[]="4294967296 0 0 0 4294967296 0 0 0 4294967296\0junk";
+    assert(panel_adaptation_store(&dev,&attr,nul_trail,sizeof(nul_trail)-1)==-EINVAL);
+    static const char nul_end[]="4294967296 0 0 0 4294967296 0 0 0 4294967296\0";
+    assert(panel_adaptation_store(&dev,&attr,nul_end,sizeof(nul_end)-1)==-EINVAL);
+    assert(!dcp.adapt_active && !dcp.adapt_pending && !adapt_queued && !matrix_calls);
 
-    /* Out-of-range coefficients are clamped to [-4.0, +4.0]. */
-    const char *huge="999999999999999 -999999999999999 0 0 4294967296 0 0 0 4294967296\n";
+    /* Valid whitespace variations (no trailing newline, leading/tab spaces) work. */
+    const char *id_ws="  4294967296\t0 0 0 4294967296 0 0 0 4294967296 ";
+    assert(panel_adaptation_store(&dev,&attr,id_ws,strlen(id_ws))==(ssize_t)strlen(id_ws));
+    assert(!dcp.adapt_active && !dcp.adapt_pending && !adapt_queued && !matrix_calls);
+
+    /* Out-of-range S64 boundary coefficients are clamped to [-4.0, +4.0]. */
+    const char *huge="9223372036854775807 -9223372036854775808 0 0 4294967296 0 0 0 4294967296\n";
     assert(panel_adaptation_store(&dev,&attr,huge,strlen(huge))==(ssize_t)strlen(huge));
     assert(dcp.adapt[0]==(4LL<<32) && dcp.adapt[1]==-(4LL<<32));
     assert(dcp.adapt_active && dcp.adapt_pending && adapt_queued==1);
