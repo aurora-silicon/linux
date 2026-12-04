@@ -143,6 +143,95 @@ pub(crate) fn collect_coalesced(input: &Fence) -> Option<Leaves> {
     collect_with(input, asahi_g17_collect_fences_coalesced)
 }
 
+/// A submission's input fences that had not signalled without error when it was accepted. Every
+/// command of the submission waits on all of them and consumes their status, so the commands
+/// share one list: a copy each made a 64-command submission hold every input 64 times, for as
+/// long as its commands stayed queued.
+pub(crate) struct Inputs {
+    fences: KVVec<Fence>,
+    /// One fence for all of them, past [`super::job::MERGED_DEPENDENCIES`]: what each command's
+    /// scheduler job waits on instead of every input.
+    merged: Option<Fence>,
+}
+
+impl Inputs {
+    /// `None` when there is nothing to wait for. Userspace sets the count, so the list is charged
+    /// to the caller and needs no contiguous pages.
+    pub(crate) fn new<'a>(inputs: impl IntoIterator<Item = &'a Fence>)
+        -> Result<Option<kernel::sync::Arc<Self>>>
+    {
+        let mut fences = KVVec::new();
+        for fence in inputs {
+            // An input that already signalled without error orders nothing and has no status left
+            // to consume. Keeping it would send a render through the scheduler thread instead of
+            // inline publication: most compositor and client renders carry such buffer fences.
+            if super::job::fence_status(fence) > 0 {
+                continue;
+            }
+            fences.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+        }
+        if fences.is_empty() {
+            return Ok(None);
+        }
+        let merged = if fences.len() > super::job::MERGED_DEPENDENCIES {
+            Some(merge(&fences)?)
+        } else {
+            None
+        };
+        Ok(Some(kernel::sync::Arc::new(Self { fences, merged }, GFP_KERNEL_ACCOUNT)?))
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn fences(&self) -> &[Fence] {
+        &self.fences
+    }
+
+    /// The inputs as one command holds them.
+    pub(crate) fn for_command(self: &kernel::sync::Arc<Self>) -> Result<CommandInputs> {
+        Ok(CommandInputs(self.clone()))
+    }
+}
+
+/// What one command of a submission waits on for the submission's `inputs` (the fences as
+/// userspace passed them): the list the commands share, or, when its compute sources take some
+/// of them over in firmware (`covered`), a list of its own with the rest. `None`: nothing to wait
+/// for.
+pub(crate) fn command_inputs<'a>(
+    shared: Option<&kernel::sync::Arc<Inputs>>,
+    inputs: impl Iterator<Item = &'a Fence> + Clone,
+    covered: impl Fn(&Fence) -> bool,
+) -> Result<Option<CommandInputs>> {
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    if !inputs.clone().any(|fence| covered(fence)) {
+        return Ok(Some(shared.for_command()?));
+    }
+    // Rare: the sources take over some inputs. Wait on the others only, in a list of its own.
+    Inputs::new(inputs.filter(|fence| !covered(fence)))?.map(|own| own.for_command()).transpose()
+}
+
+/// One command's share of its submission's [`Inputs`].
+pub(crate) struct CommandInputs(kernel::sync::Arc<Inputs>);
+
+impl CommandInputs {
+    /// Every input, for the status checks before publication.
+    pub(crate) fn fences(&self) -> &[Fence] {
+        &self.0.fences
+    }
+
+    /// What the command's scheduler job waits on for its inputs: each of a few, or one fence
+    /// merged from many.
+    pub(crate) fn dependencies(&self) -> &[Fence] {
+        self.0.merged.as_ref().map_or(&self.0.fences[..], core::slice::from_ref)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        kernel::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 
 use super::fence::Submission;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -399,5 +488,71 @@ mod tests {
         assert!(hint.has_readers(&readers));
         drop(next);
         assert!(!hint.has_readers(&readers));
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_inputs)]
+mod inputs_tests {
+    use super::*;
+    use crate::g17::{fence::independent, job::MERGED_DEPENDENCIES};
+    use kernel::{c_str, dma_fence::FenceContexts, sync::LockClassKey};
+
+    static KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+
+    fn contexts() -> FenceContexts {
+        FenceContexts::new(1, c_str!("asahi_inputs_test"), KEY).unwrap()
+    }
+
+    fn unsignalled(contexts: &FenceContexts, count: usize) -> KVec<Fence> {
+        let mut fences = KVec::new();
+        for _ in 0..count {
+            let fence = Fence::from_fence(&independent(contexts).unwrap());
+            fences.push(fence, GFP_KERNEL).unwrap();
+        }
+        fences
+    }
+
+    #[test]
+    fn commands_of_one_submission_share_its_inputs() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 64);
+        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let first = inputs.for_command().unwrap();
+        let second = inputs.for_command().unwrap();
+        // Every command still checks every input before publication.
+        assert_eq!(first.fences().len(), 64);
+        assert_eq!(second.fences().len(), 64);
+        // But holds no copy of its own, and its scheduler job waits on one merged fence.
+        assert!(first.shares_with(&second));
+        assert!(first.dependencies().len() <= MERGED_DEPENDENCIES);
+    }
+
+    #[test]
+    fn a_few_inputs_stay_separate_dependencies() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, MERGED_DEPENDENCIES);
+        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let command = inputs.for_command().unwrap();
+        assert_eq!(command.dependencies().len(), MERGED_DEPENDENCIES);
+        for (dependency, fence) in command.dependencies().iter().zip(fences.iter()) {
+            assert_eq!(dependency.raw(), fence.raw());
+        }
+    }
+
+    #[test]
+    fn signalled_inputs_are_left_out() {
+        let contexts = contexts();
+        let done = independent(&contexts).unwrap();
+        done.signal();
+        let done = Fence::from_fence(&done);
+        assert!(Inputs::new(core::iter::once(&done)).unwrap().is_none());
+        let failed = independent(&contexts).unwrap();
+        failed.set_error(EIO);
+        failed.signal();
+        let failed = Fence::from_fence(&failed);
+        // A failed input keeps its status for the command to consume.
+        let inputs = Inputs::new([&done, &failed]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 1);
+        assert_eq!(inputs.fences()[0].raw(), failed.raw());
     }
 }

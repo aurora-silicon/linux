@@ -36,6 +36,7 @@ MUTATIONS = [
     'skip-compute-producer-check',
     'skip-render-producer-check',
     'copy-try-early-bool',
+    'host-deps-skip-shared',
 ]
 
 
@@ -58,6 +59,7 @@ def build_harness(mutation=None):
 
     has_host_fn = item(job_src, 'pub(crate) fn has_host_dependencies(')
     has_deps_fn = item(job_src, 'pub(crate) fn has_dependencies(')
+    inputs_fn = item(job_src, 'fn inputs(&self)')
     comp_early_fn = item(runtime_src, 'pub(super) fn try_compute_early(')
     rend_early_fn = item(submit_src, 'pub(in crate::g17) fn try_render_early(')
 
@@ -97,6 +99,10 @@ def build_harness(mutation=None):
         old = 'if let Err(error) = packet.check_firmware_producers() {'
         assert old in rend_early_fn
         rend_early_fn = rend_early_fn.replace(old, 'if let Err::<(), i32>(error) = Ok(()) {', 1)
+    elif mutation == 'host-deps-skip-shared':
+        old = 'self.inputs().next().is_some()'
+        assert old in has_host_fn
+        has_host_fn = has_host_fn.replace(old, '!self.inputs.is_empty()', 1)
     elif mutation == 'copy-try-early-bool':
         assert inline_pub_expr == 'inline && packet.is_published()', inline_pub_expr
         inline_pub_expr = 'inline'
@@ -172,8 +178,18 @@ impl Completion {{
     }}
 }}
 
+/// A command's share of its submission's input fences.
+struct CommandInputs(Vec<Fence>);
+
+impl CommandInputs {{
+    fn fences(&self) -> &[Fence] {{
+        &self.0
+    }}
+}}
+
 struct Packet {{
     inputs: Vec<Fence>,
+    shared_inputs: Option<CommandInputs>,
     producers: Option<Result>,
     began: Cell<bool>,
     published: Cell<bool>,
@@ -184,6 +200,7 @@ struct Packet {{
 impl Packet {{
     {has_deps_fn.replace('pub(crate) ', '')}
     {has_host_fn.replace('pub(crate) ', '')}
+    {inputs_fn}
     fn check_firmware_producers(&self) -> Result {{
         self.producers.unwrap_or(Ok(()))
     }}
@@ -242,8 +259,13 @@ fn filter_producers(
 }}
 
 fn pkt(inputs: Vec<Fence>, producers: Option<Result>) -> Packet {{
+    pkt_shared(inputs, None, producers)
+}}
+
+fn pkt_shared(inputs: Vec<Fence>, shared: Option<Vec<Fence>>, producers: Option<Result>) -> Packet {{
     Packet {{
         inputs,
+        shared_inputs: shared.map(CommandInputs),
         producers,
         began: Cell::new(false),
         published: Cell::new(false),
@@ -296,6 +318,11 @@ fn main() {{
     let p_host = pkt(vec![sched_pending], Some(Ok(())));
     assert!(!b.run_compute_early_guard(&p_host), "compute with host dep must stay on drm_sched");
     assert!(!b.run_render_early_guard(&p_host), "render with host dep must stay on drm_sched");
+
+    // A submission's own inputs, shared by its commands, are host waits too.
+    let p_shared = pkt_shared(vec![], Some(vec![sched_pending]), Some(Ok(())));
+    assert!(!b.run_compute_early_guard(&p_shared), "compute with a shared input must stay on drm_sched");
+    assert!(!b.run_render_early_guard(&p_shared), "render with a shared input must stay on drm_sched");
 
     // 5. Failed firmware producer fails consumer unpublished in both compute and render.
     let p_err_c = pkt(vec![], Some(Err(ECANCELED)));
