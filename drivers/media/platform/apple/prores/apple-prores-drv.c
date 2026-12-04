@@ -3542,6 +3542,7 @@ static void apr_remove(struct platform_device *pdev)
 
 static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t6000-prores", .data = &apr_t6000 },
+	{ .compatible = "apple,t6030-prores", .data = &apr_t8122 },
 	{ .compatible = "apple,t6041-prores", .data = &apr_t6041 },
 	{ .compatible = "apple,t6050-prores", .data = &apr_t6050 },
 	{ .compatible = "apple,t8112-prores", .data = &apr_t8112 },
