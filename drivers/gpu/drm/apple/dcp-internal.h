@@ -1146,6 +1146,8 @@ struct apple_dcp {
 	bool s2r_parked;
 	/* hw.s2r_park: the park set the AP to IDLE, the restart sets it ON again */
 	bool s2r_ap_idle;
+	/* hw.s2r_park: the park powered a firmware-27 internal display off, restart powers it on */
+	bool s2r_park_power_off;
 	/* The park released the mailbox hold: resume unpauses the presentation */
 	bool s2r_unheld;
 	/* The last poweron timed out ("connector will be broken"): no firmware sleep */

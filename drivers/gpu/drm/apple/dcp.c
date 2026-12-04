@@ -10264,16 +10264,21 @@ static const char *dcp_external_sleep_vetoed(struct apple_dcp *dcp)
 }
 
 /*
- * hw.s2r_park (T6000's DCPs, 13.5 firmware): a deep sleep cuts the display blocks' power, the
- * external ones' too, and a firmware still running then does not start again. So it is parked
- * after every device's suspend, as macOS does it: A500 puts the IOMFB link to sleep, the AP
- * goes IDLE where it did, then the IOP, and the CPU stops with the RTKit buffers kept. Not in
- * a dry run, which cuts no power.
+ * hw.s2r_park (T6000/T6001's DCPs, 13.5 or 27.x firmware): a deep sleep cuts the display blocks'
+ * power, the external ones' too, and a firmware still running then does not start again. So it is
+ * parked after every device's suspend, as macOS does it: A500 (A550 on 27.2) puts the IOMFB link
+ * to sleep, the AP goes IDLE where it did, then the IOP, and the CPU stops with the RTKit buffers
+ * kept. Not in a dry run, which cuts no power.
  */
 static bool dcp_s2r_park_selected(struct apple_dcp *dcp)
 {
+	bool fw_ok = dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+		     (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		      dcp->v27_methods &&
+		      dcp->v27_methods[dcpep_unnamed_500].tag[0]);
+
 	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && dcp->hw.s2r_park && !dcp->external &&
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 && apple_sleep_commit_stops_coprocs() &&
+	       fw_ok && apple_sleep_commit_stops_coprocs() &&
 	       !apple_sleep_dry_run();
 }
 
@@ -10287,6 +10292,10 @@ static void dcp_s2r_park_unhold(struct apple_dcp *dcp)
 	dcp->s2r_unheld = true;
 }
 
+#define DCP_S2R_D572_TIMEOUT_MS	1000	/* macOS: about 170 ms after A473(0) */
+
+static void dcp_s2r_dart_end(struct apple_dcp *dcp);
+
 /* 0 once parked, or with no running firmware to park; else why it is still running */
 static int dcp_s2r_park(struct apple_dcp *dcp)
 {
@@ -10299,14 +10308,54 @@ static int dcp_s2r_park(struct apple_dcp *dcp)
 		return 0;
 
 	dcp_s2r_park_unhold(dcp);
-	ret = iomfb_s2r_link_sleep_v13_3(dcp);
-	dev_dbg(dcp->dev, "s2r: link sleep (A500): %d\n", ret);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		if (dcp_uses_soft_dpms(dcp) && !READ_ONCE(dcp->v27_dpms_soft_off)) {
+			WRITE_ONCE(dcp->s2r_dart_err, 0);
+			reinit_completion(&dcp->s2r_dart_done);
+			WRITE_ONCE(dcp->s2r_active, true);
+			ret = iomfb_s2r_power_v27(dcp, false, true, false);
+			if (!ret && !wait_for_completion_timeout(&dcp->s2r_dart_done,
+								 msecs_to_jiffies(DCP_S2R_D572_TIMEOUT_MS))) {
+				dev_warn(dcp->dev, "s2r: no D572 after set_power_state(0)\n");
+				ret = -ETIMEDOUT;
+			}
+			dcp_s2r_dart_end(dcp);
+			dev_dbg(dcp->dev, "s2r: v27 display off: %d\n", ret);
+			if (!ret) {
+				dcp->s2r_park_power_off = true;
+				usleep_range(5000, 6000);
+				if (iomfb_wait_channels_idle(dcp, 200))
+					dev_warn(dcp->dev, "s2r: firmware calls still in flight before A500\n");
+			}
+		} else {
+			ret = 0;
+		}
+		if (!ret) {
+			ret = iomfb_s2r_500_v27(dcp);
+			dev_dbg(dcp->dev, "s2r: link sleep (v27 A500): %d\n", ret);
+		}
+		if (!ret) {
+			/*
+			 * Firmware callbacks and log counters after A500/A550 must be answered
+			 * before RTKit IDLE.
+			 */
+			usleep_range(5000, 6000);
+			if (iomfb_wait_channels_idle(dcp, 100))
+				dev_warn(dcp->dev, "s2r: firmware calls still in flight before idle\n");
+			apple_rtkit_poll(dcp->rtk);
+			apple_rtkit_flush_rx(dcp->rtk);
+		}
+	} else {
+		ret = iomfb_s2r_link_sleep_v13_3(dcp);
+		dev_dbg(dcp->dev, "s2r: link sleep (A500): %d\n", ret);
+	}
 	if (!ret)
 		ret = apple_rtkit_ap_power_timeout(dcp->rtk, false, 2000);
 	dcp->s2r_ap_idle = !ret;
-	ret = apple_rtkit_idle_iop(dcp->rtk);
+	if (!ret)
+		ret = apple_rtkit_idle_iop(dcp->rtk);
 	if (ret) {
-		dev_warn(dcp->dev, "s2r: IOP IDLE failed: %d, not parked\n", ret);
+		dev_warn(dcp->dev, "s2r: park failed: %d, not parked\n", ret);
 		/*
 		 * Not parked, so dcp_s2r_unpark() does nothing: the AP goes back ON here, which
 		 * also makes A500's link active again. Before RX is held again: the answer comes
@@ -10318,6 +10367,16 @@ static int dcp_s2r_park(struct apple_dcp *dcp)
 			if (err)
 				dev_err(dcp->dev, "s2r: AP not back ON after a failed park: %d\n", err);
 			dcp->s2r_ap_idle = false;
+		}
+		if (dcp->s2r_park_power_off) {
+			dcp->s2r_park_power_off = false;
+			WRITE_ONCE(dcp->s2r_dart_err, 0);
+			reinit_completion(&dcp->s2r_dart_done);
+			WRITE_ONCE(dcp->s2r_active, true);
+			if (!iomfb_s2r_power_v27(dcp, true, true, true))
+				wait_for_completion_timeout(&dcp->s2r_dart_done,
+							    msecs_to_jiffies(DCP_S2R_D572_TIMEOUT_MS));
+			dcp_s2r_dart_end(dcp);
 		}
 		if (dcp->s2r_unheld) {
 			apple_rtkit_hold_rx(dcp->rtk);
@@ -10346,11 +10405,13 @@ static int dcp_s2r_park(struct apple_dcp *dcp)
 static void dcp_s2r_unpark(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	bool park_power_off = dcp->s2r_park_power_off;
 	struct device_node *ps;
 	u32 ctrl;
 	int ret;
 
 	dcp->s2r_park_due = false;
+	dcp->s2r_park_power_off = false;
 	if (!dcp->s2r_parked)
 		return;
 	dcp->s2r_parked = false;
@@ -10362,6 +10423,7 @@ static void dcp_s2r_unpark(struct apple_dcp *dcp)
 		of_node_put(ps);
 	}
 
+	iomfb_v27_idle_cache_reset(dcp);
 	ctrl = readl_relaxed(control);
 	ret = apple_rtkit_reinit_keep(dcp->rtk);
 	if (!ret) {
@@ -10373,6 +10435,18 @@ static void dcp_s2r_unpark(struct apple_dcp *dcp)
 	if (!ret && dcp->s2r_ap_idle)
 		ret = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
 	dcp->s2r_ap_idle = false;
+	if (!ret && park_power_off) {
+		WRITE_ONCE(dcp->s2r_dart_err, 0);
+		reinit_completion(&dcp->s2r_dart_done);
+		WRITE_ONCE(dcp->s2r_active, true);
+		ret = iomfb_s2r_power_v27(dcp, true, true, true);
+		if (!ret && !wait_for_completion_timeout(&dcp->s2r_dart_done,
+							 msecs_to_jiffies(DCP_S2R_D572_TIMEOUT_MS)))
+			dev_warn(dcp->dev, "s2r: no D572 after set_power_state(1)\n");
+		dcp_s2r_dart_end(dcp);
+		if (!ret && iomfb_wait_channels_idle(dcp, 200))
+			dev_warn(dcp->dev, "s2r: firmware calls still in flight after power-on\n");
+	}
 	if (ret)
 		dev_err(dcp->dev, "s2r: restart failed: %d (cpu control was %#x)\n", ret, ctrl);
 	else
@@ -10527,7 +10601,6 @@ static void dcp_platform_complete(struct device *dev)
  * The firmware takes IOP idle only with its secure mailbox answered, see
  * dcp_s2r_answer_secure_port().
  */
-#define DCP_S2R_D572_TIMEOUT_MS	1000	/* macOS: about 170 ms after A473(0) */
 
 /* T8140's, measured. Its DCPEXT uses the same DCP streams. */
 static const struct dcp_s2r_layout dcp_s2r_t8140 = {
@@ -13606,7 +13679,8 @@ static int dcp_platform_suspend(struct device *dev)
 	 * on a dead firmware. Refuse the deep sleep instead; suspend-to-idle keeps it running.
 	 */
 	if (pm_suspend_via_firmware() && dcp->hw.external_processor &&
-	    dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_s2r_park_selected(dcp) &&
+	    !(dcp->hw.s2r_park && apple_sleep_dry_run())) {
 		dev_warn(dev, "no firmware stop for a deep sleep: refusing it\n");
 		return -EBUSY;
 	}
