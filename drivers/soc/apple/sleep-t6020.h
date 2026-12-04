@@ -605,11 +605,22 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 	if (IS_ERR(t6020.spmi1))
 		t6020.spmi1 = NULL;
 
-	/* T6021's fifth power-word block, and with it the Max's other blocks */
-	t6020.bank[T6020_PS_SOUTH] = t6020_map(s, "ps-south", T6021_PSS_DISPEXT3_CPU0 + 4, NULL);
-	t6020.max = !IS_ERR(t6020.bank[T6020_PS_SOUTH]);
-	if (!t6020.max)
-		t6020.bank[T6020_PS_SOUTH] = NULL;
+	/*
+	 * T6021's fifth power-word block, and with it the Max's other blocks. A node that
+	 * doesn't name it is a T6020. One that names it, or is a T6021's, and can't have it
+	 * mapped doesn't get T6020's sequence instead: the probe fails.
+	 */
+	t6020.bank[T6020_PS_SOUTH] = NULL;
+	t6020.max = of_property_match_string(s->dev->of_node, "reg-names", "ps-south") >= 0;
+	if (!t6020.max && of_device_is_compatible(s->dev->of_node, "apple,t6021-sleep"))
+		return dev_err_probe(s->dev, -EINVAL, "a T6021 node without ps-south\n");
+	if (t6020.max) {
+		t6020.bank[T6020_PS_SOUTH] = t6020_map(s, "ps-south",
+						       T6021_PSS_DISPEXT3_CPU0 + 4, NULL);
+		if (IS_ERR(t6020.bank[T6020_PS_SOUTH]))
+			return dev_err_probe(s->dev, PTR_ERR(t6020.bank[T6020_PS_SOUTH]),
+					     "no ps-south registers\n");
+	}
 	t6020.amcc_planes = t6020.max ? T6021_AMCC_PLANES : T6020_AMCC_PLANES;
 	t6020.nclusters = T6020_NCLUSTER_OFF + t6020.max;
 
