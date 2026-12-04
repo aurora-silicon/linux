@@ -389,6 +389,13 @@ properties:
       because kernels that share the display DART unconditionally accept 1
       and nothing else.
 
+  apple,t6031-dcpext-firmware-ready:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [1, 2]
+    description:
+      Set by the boot loader on a T6031 external coprocessor whose firmware
+      it has reserved for the kernel's display gate.
+
   apple,pmp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Native PMP supplier, independent of the report request entry.
