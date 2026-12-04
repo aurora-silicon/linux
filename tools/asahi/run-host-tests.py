@@ -235,6 +235,8 @@ ASAHI_TESTS = {
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
                                    'rom-present-guard'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
+    'bcm4377-suspend-notifier-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-quirk',), []),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
     'brcmf-bss-tests.py': [(out(), PASS)],
