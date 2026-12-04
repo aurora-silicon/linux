@@ -365,7 +365,7 @@ static int apple_dpxbar_t6030_dpin_set(struct mux_control *mux, int state)
 
 /*
  * A crossbar in an ATC power domain that switches off at runtime (T8122,
- * T8132, T6041): the domain is held on while an output is selected, and only
+ * T8132, T6030, T6041): the domain is held on while an output is selected, and only
  * then are its registers touched. The mux core serialises the calls for one
  * output.
  */
@@ -1643,6 +1643,20 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t8122 = {
 };
 
 /*
+ * T6030 (M3 Pro): one crossbar per ATC, using the T602X register map and
+ * T6030 clock-on-link flow, while letting the ATC USB power domain switch
+ * off at runtime when no output is selected; probe touches no register.
+ */
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t6030 = {
+	.n_mux = MUX_MAX,
+	.n_ufp = 9,
+	.ops = &apple_dpxbar_t602x_ops,
+	.t6030_flow = true,
+	.no_tunable = true,
+	.runtime_pm = true,
+};
+
+/*
  * T6040/T6041 (M4 Pro/Max): one crossbar per ATC (ADT atcN-dpxbar,
  * "atc-dpxbar,t604x"), 0x4000 bytes, no tunable. The block uses the T6030
  * compact register map and flow: the status mirrors at 0x804/0x810/0x81c
@@ -1710,6 +1724,10 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 	{
 		.compatible = "apple,t8122-display-crossbar",
 		.data = &apple_dpxbar_hw_t8122,
+	},
+	{
+		.compatible = "apple,t6030-display-crossbar",
+		.data = &apple_dpxbar_hw_t6030,
 	},
 	{
 		.compatible = "apple,t6020-display-crossbar",
