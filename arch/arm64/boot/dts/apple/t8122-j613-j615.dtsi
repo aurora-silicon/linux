@@ -55,6 +55,11 @@
 	apple,machine-kind = "MacBook Air";
 };
 
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
+};
+
 &i2c3 {
 	jack_codec: codec@4b {
 		compatible = "cirrus,cs42l84";

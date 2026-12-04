@@ -5282,6 +5282,16 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * A USB2-only device role runs off the USB2 PHY (DEV_FORCE_20_CLK_FOR_30_CLK)
+	 * and never uses the SuperSpeed PIPE, even when USB4/TBT owns the high-speed
+	 * lanes. Keep the PIPE parked on the dummy backend.
+	 */
+	if (!host && atcphy->hw->no_ss_device) {
+		if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+			return atcphy_park_pipehandler(atcphy, false);
+		return 0;
+	}
 	if (atcphy->pipe_state == atcphy_pipe_state_for(atcphy, atcphy->mode) &&
 	    !atcphy->pipe_pending)
 		return 0;
@@ -9750,6 +9760,7 @@ static const struct atcphy_hw atcphy_hw_t8103 = {
 
 static const struct atcphy_hw atcphy_hw_t8122 = {
 	.gen = ATCPHY_GENERATION_T8122,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
