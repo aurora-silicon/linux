@@ -1262,8 +1262,6 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 
 	out->timing_mode_id = id;
 	out->color_mode_id = best_color_mode;
-	out->color_needs_dsc = limits_known &&
-			       timing_color_contains(&limits.dsc_required, best_color_mode);
 	out->preferred = is_preferred;
 	out->firmware_preferred = external_sdr ? preferred : is_preferred;
 

@@ -3730,6 +3730,25 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	afk_service_put(service);
 }
 
+/*
+ * A T6050 external engine leaves a mode black when its firmware compresses it
+ * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
+ * firmware lists as DSC required for every color element, while the same
+ * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
+ * clock-ids, so the driver has no provider clock to answer the firmware with.
+ * Until that is solved, such an engine never selects a color element the
+ * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
+ * timing of the connected display (dcp_color_request.no_dsc), and offers a
+ * timing only when one of its SDR elements is not on it. Over HDMI at
+ * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
+ * DSC; no link rate, lane count or port type is assumed.
+ */
+static bool dcp_ext_unclocked(struct apple_dcp *dcp)
+{
+	return !dcp->num_firmware_clocks && dcp->hw.external_processor &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+}
+
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				   struct drm_atomic_commit *commit,
 				   struct dcp_color_request *req)
@@ -3751,6 +3770,7 @@ static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		.allow_unsafe_sdr = dcp->hw.iomfb_method_profile !=
 				    DCP_IOMFB_METHODS_H17P_EXTERNAL,
 		.default_rgb = dcp_sdr_default_rgb(dcp),
+		.no_dsc = dcp_ext_unclocked(dcp),
 	};
 }
 
@@ -3937,27 +3957,16 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 					 READ_ONCE(dcp->pmp_display_acked));
 }
 
-/*
- * A T6050 external engine leaves a mode black when its firmware compresses it
- * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
- * firmware lists as DSC required for every color element, while the same
- * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
- * clock-ids, so the driver has no provider clock to answer the firmware with.
- * Until that is solved, such an engine offers only the modes whose color
- * element the firmware does not list in DSCRequiredColorElementIDs, the list
- * it sends with each timing of the connected display, rather than assuming a
- * link rate and lane count or a port type.
- */
 static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
 					     const struct drm_display_mode *mode)
 {
 	const struct dcp_display_mode *dcp_mode;
 
-	if (dcp->num_firmware_clocks || !dcp->hw.external_processor ||
-	    !of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext"))
+	if (!dcp_ext_unclocked(dcp))
 		return false;
+	/* A timing with an uncompressed SDR element stays: the mode set picks it (no_dsc). */
 	dcp_mode = dcp_find_mode(dcp, mode);
-	return dcp_mode && dcp_mode->color_needs_dsc;
+	return dcp_mode && !dcp_mode_has_dsc_free_sdr(dcp_mode);
 }
 
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,

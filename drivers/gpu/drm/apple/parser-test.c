@@ -8,6 +8,7 @@
 #include <drm/drm_atomic_state_helper.h>
 
 #include "dcp.h"
+#include "dcp-color.h"
 #include <drm/drm_edid.h>
 #include <linux/unaligned.h>
 
@@ -253,37 +254,55 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 	kfree(modes);
 }
 
-/* The mode records whether the color element it uses is DSC required. */
-static void parser_color_needs_dsc(struct kunit *test)
+/*
+ * A clockless T6050 external engine (dcp_color_request.no_dsc) runs a timing
+ * on an SDR element the firmware does not list as DSC required, even when the
+ * timing's own pick is on the list, and refuses the timing when all are.
+ */
+static void color_no_dsc_picks_uncompressed(struct kunit *test)
 {
-	struct parser_record record = valid_record(7, 10);
-	struct dcp_display_mode *modes;
-	struct parser_blob *blob;
-	unsigned int count;
+	struct dcp_display_mode mode = {
+		.color_mode_id = 88,
+		.sdr_rgb = { .id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .score = -1 },
+		.nr_colors = 2,
+		.colors = {
+			{ .id = 88, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .flags = DCP_COLOR_FLAG_DSC },
+			{ .id = 83, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
 
-	blob = make_blob(test, &record, 1);
-	KUNIT_ASSERT_NOT_NULL(test, blob);
-	modes = parse_blob(blob, &count, 0, false);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
-	KUNIT_ASSERT_EQ(test, count, 1U);
-	KUNIT_EXPECT_FALSE(test, modes[0].color_needs_dsc);
-	kfree(modes);
+	/* Engines that compress keep the timing's own pick. */
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 88);
 
-	record.dsc_required = true;
-	blob = make_blob(test, &record, 1);
-	KUNIT_ASSERT_NOT_NULL(test, blob);
-	modes = parse_blob(blob, &count, 0, false);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
-	KUNIT_ASSERT_EQ(test, count, 1U);
-	KUNIT_EXPECT_TRUE(test, modes[0].color_needs_dsc);
-	kfree(modes);
+	req.no_dsc = true;
+	KUNIT_EXPECT_TRUE(test, dcp_mode_has_dsc_free_sdr(&mode));
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 83);
+	KUNIT_EXPECT_EQ(test, out.depth, 8);
+	/* A compositor's 10 bpc cap changes nothing. */
+	req.max_bpc = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 83);
 
-	/* A tiled half drops the list, and with it the flag. */
-	modes = parse_blob_tiled(blob, &count, 1920, 1080);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
-	KUNIT_ASSERT_EQ(test, count, 1U);
-	KUNIT_EXPECT_FALSE(test, modes[0].color_needs_dsc);
-	kfree(modes);
+	/* 2560x1600@240: every element needs DSC. */
+	mode.colors[1].flags = DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_FALSE(test, dcp_mode_has_dsc_free_sdr(&mode));
+	req.max_bpc = 0;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
 }
 
 static void parser_score_presence(struct kunit *test)
@@ -2461,7 +2480,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_color_target),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
-	KUNIT_CASE(parser_color_needs_dsc),
+	KUNIT_CASE(color_no_dsc_picks_uncompressed),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
