@@ -299,6 +299,30 @@ impl Backend {
         self.wait_domain(&self.shared.renders, sample, deadline, packet)
     }
 
+    /// A compute command this render waits for has no kick to name: it is parked for replay, or
+    /// failed and its fence is not signalled yet (`compute::Queue::dependency_checked`). Only an
+    /// event pass, which needs the device mutex, republishes or fails it, and then signals
+    /// `progress`. A compute publication behind the same command waits there too, and as long.
+    fn wait_compute_dependency(
+        &self,
+        clock: &mut WaitClock,
+        observed: &mut Option<u64>,
+        sleep: bool,
+        packet: &Packet,
+    ) -> Result {
+        if !sleep {
+            return Err(FALLBACK);
+        }
+        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;
+        // Sample, then retry once: only a refusal after the sample waits.
+        let Some(sample) = observed.take() else {
+            *observed = Some(self.shared.progress.observe());
+            return Ok(());
+        };
+        self.shared.queue_events();
+        self.wait_domain(&self.shared.progress, sample, deadline, packet)
+    }
+
     /// Render capacity is short: return what idle owners hold, then block until
     /// a pair, lease or owner returns. No packet is firmware-visible here, and
     /// neither the device mutex nor a preparation lease is held while waiting.
@@ -454,6 +478,8 @@ impl Backend {
         let mut states = None;
         let mut outer_wait = None;
         let mut channel = WaitClock::default();
+        let mut parked = WaitClock::default();
+        let mut progress = None;
         loop {
             if packet.cancel_requested() {
                 return Err(ECANCELED);
@@ -536,6 +562,14 @@ impl Backend {
                     continue;
                 }
                 Err(error) if !packet.is_published() && [EAGAIN, EBUSY].contains(&error) => {
+                    if !deferred.is_idle() {
+                        deferred.finish();
+                        if sleep {
+                            packet.check_dependencies()?;
+                        } else {
+                            packet.check_firmware_producers()?;
+                        }
+                    }
                     let (recovering, gate) = {
                         let state = self.shared.state.lock();
                         let firmware = (*state).as_deref().ok_or(ENODEV)?;
@@ -568,8 +602,8 @@ impl Backend {
                         self.wait_domain(&domain, observed, deadline, packet)?;
                     } else if error == EBUSY {
                         self.wait_render_busy(&mut busy, &mut seen, sleep, packet)?;
-                    } else if !sleep {
-                        return Err(FALLBACK);
+                    } else {
+                        self.wait_compute_dependency(&mut parked, &mut progress, sleep, packet)?;
                     }
                 }
                 result => return result,
@@ -594,7 +628,7 @@ impl Backend {
             packet.set_early_result(Err(ECANCELED));
             return true;
         }
-        let mut deferred = match DeferredBatch::publication() {
+        let mut deferred = match self.publication_batch() {
             Ok(deferred) => deferred,
             Err(error) => {
                 if packet.completion.status().get() != 0 {
@@ -783,7 +817,16 @@ impl crate::g17::Firmware {
         if packet.completion.status().get() != 0 {
             return Err(EIO);
         }
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            usize::from(slot),
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
+            return Err(EBUSY);
+        }
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
+        packet.check_firmware_producers()?;
         // Every render publication, with or without the device mutex, holds the
         // port's render lock: the render work rings have one host producer at a
         // time and attachment overlaps are ordered by publication order.
@@ -812,6 +855,7 @@ impl crate::g17::Firmware {
             dependencies.hazard_count = self.queues.admission.publication_barriers(
                 owner,
                 slot,
+                packet.order.sequence,
                 footprint,
                 packet.order.wait_through[0],
                 &mut dependencies.hazards,

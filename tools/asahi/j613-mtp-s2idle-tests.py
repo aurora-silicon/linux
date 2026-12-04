@@ -14,20 +14,21 @@ pre=r'''
 #include <stdint.h>
 #include <errno.h>
 #include <string.h>
-#define READ_ONCE(x) (x)
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define DART_TCR(d,s) (s)
 #define APPLE_ASC_CPU_CONTROL 0x44
 #define APPLE_ASC_CPU_CONTROL_RUN 16
 #define PM_SUSPEND_TO_IDLE 1
+#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
 static int pm_suspend_target_state=1;
 struct device {void *data;bool awake;const char *name;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static const char *dev_name(struct device *d){return d->name;}
+static bool of_machine_is_compatible(const char *c){return true;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
 static void device_set_awake_path(struct device *d){d->awake=true;}
 static unsigned forced_suspend,forced_resume;
@@ -58,6 +59,11 @@ int main(void){
  a.tcr=0;assert(apple_dart_system_suspend(&d)==-EIO);a.tcr=3;
  assert(!apple_dart_system_suspend(&d));a.tcr=0;assert(apple_dart_system_resume(&d)==-EIO&&a.tcr==0);
  a.live_mtp=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
+ // A PMP DART left off by a failed wake keeps its runtime PM state; any other DART, or this one after a good wake, does not.
+ a.pmp_sleep_managed=a.pmp_wake_gated=true;assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&forced_suspend==1&&forced_resume==1);
+ a.pmp_wake_gated=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
+ a.pmp_sleep_managed=false;a.pmp_wake_gated=true;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
+ a.pmp_wake_gated=false;
  // t6050_keep_live: a listed DART (first, last) is left alone; a longer name, a prefix or a suffix of a listed one is not.
  {const char *listed[]={"2a2f00000.iommu","382f80000.iommu"},*other[]={"2a2f00000.iommux","2a2f00000.iomm","f00000.iommu","x2a2f00000.iommu"};
   forced_suspend=forced_resume=0;
