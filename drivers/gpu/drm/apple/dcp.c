@@ -13168,6 +13168,7 @@ static void dcp_dpms_power_on(struct apple_dcp *dcp)
 				ret);
 			return;
 		}
+		dcp->dpms_powered_off = false;
 		dev_dbg(dcp->dev, "DPMS: T6041 display powered on in %lld ms\n",
 			ktime_ms_delta(ktime_get(), start));
 		return;
@@ -14982,6 +14983,7 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp)
 	u32 v, cur, to = 0;
 	int ret, ps_ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_start_internal_hw, dcp);
 	if (!dcp || IS_ERR_OR_NULL(dcp->rtk) || !dcp->sleep_host_stop)
 		return 0;
 	pwr = &dcp->t6041_power;
@@ -15100,12 +15102,19 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp)
 
 static int dcp_t6041_internal_start_locked(struct apple_dcp *host)
 {
+	int ret;
+
 	lockdep_assert_held(&host->s2r_prewarm_lock);
 	dcp_t6041_s2idle_down = false;
-	if (!READ_ONCE(dcp_t6041_internal_down))
+	if (!READ_ONCE(dcp_t6041_internal_down)) {
+		host->dpms_powered_off = false;
 		return 0;
+	}
 
-	return dcp_t6041_start_internal_hw(host);
+	ret = dcp_t6041_start_internal_hw(host);
+	if (!ret || !READ_ONCE(dcp_t6041_internal_down))
+		host->dpms_powered_off = false;
+	return ret;
 }
 
 static bool dcp_t6041_internal_capable(struct apple_dcp *dcp)
@@ -15182,7 +15191,7 @@ static int dcp_t6041_start_one(struct device *dev, void *data)
 		return 0;
 
 	scoped_guard(mutex, &dcp->s2r_prewarm_lock) {
-		if (dcp->dpms_powered_off) {
+		if (dcp->dpms_powered_off && !READ_ONCE(dcp->crashed)) {
 			dcp_t6041_s2idle_down = false;
 			dev_info(dev,
 				 "T6041 S2R: panel off by DPMS before sleep, staying off\n");
@@ -15569,8 +15578,11 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 	{
 		bool internal_down;
 
-		scoped_guard(mutex, &host->s2r_prewarm_lock)
+		scoped_guard(mutex, &host->s2r_prewarm_lock) {
 			internal_down = READ_ONCE(dcp_t6041_internal_down);
+			if (!internal_down)
+				host->dpms_powered_off = false;
+		}
 		if (!internal_down) {
 			external = false;
 			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
@@ -15637,19 +15649,26 @@ int dcp_t6041_s2idle(bool start)
 
 	guard(mutex)(&host->s2r_prewarm_lock);
 	if (start) {
-		if (!dcp_t6041_s2idle_down || host->dpms_powered_off) {
+		if (!dcp_t6041_s2idle_down ||
+		    (host->dpms_powered_off && !READ_ONCE(host->crashed))) {
 			dcp_t6041_s2idle_down = false;
 			return 0;
 		}
 		dcp_t6041_s2idle_down = false;
 		return dcp_t6041_internal_start_locked(host);
 	}
-	if (!dcp_t6041_internal_capable(host) || READ_ONCE(dcp_t6041_down) ||
-	    (READ_ONCE(dcp_t6041_internal_down) && dcp_t6041_internal_words))
+	if (!dcp_t6041_internal_capable(host) || READ_ONCE(dcp_t6041_down))
 		return 0;
+	if (READ_ONCE(dcp_t6041_internal_down) && dcp_t6041_internal_words) {
+		if (READ_ONCE(host->crashed))
+			dcp_t6041_s2idle_down = true;
+		return 0;
+	}
 	ret = dcp_t6041_internal_stop_locked(host, false);
-	if (!ret)
+	if (!ret) {
+		host->dpms_powered_off = false;
 		dcp_t6041_s2idle_down = true;
+	}
 	return ret;
 }
 
