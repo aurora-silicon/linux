@@ -1480,6 +1480,70 @@ void apple_sleep_apcie_ports_owned(bool owned)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
 
+/*
+ * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
+ * struct apple_sleep so that driver may probe before this one.
+ */
+struct apple_sleep_deep_veto {
+	struct list_head node;
+	struct device *dev;
+	bool (*vetoes)(struct device *dev);
+};
+
+static LIST_HEAD(sleep_deep_vetoes);
+static DEFINE_MUTEX(sleep_deep_veto_lock);
+
+static void apple_sleep_deep_veto_drop(void *data)
+{
+	struct apple_sleep_deep_veto *veto = data;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_del(&veto->node);
+}
+
+int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev))
+{
+	struct apple_sleep_deep_veto *veto;
+
+	veto = devm_kzalloc(dev, sizeof(*veto), GFP_KERNEL);
+	if (!veto)
+		return -ENOMEM;
+	veto->dev = dev;
+	veto->vetoes = vetoes;
+	scoped_guard(mutex, &sleep_deep_veto_lock)
+		list_add_tail(&veto->node, &sleep_deep_vetoes);
+
+	return devm_add_action_or_reset(dev, apple_sleep_deep_veto_drop, veto);
+}
+EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
+
+/*
+ * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
+ * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
+ * later, as a device's suspend or the checks at .enter, still refuses the deep sleep.
+ */
+static bool apple_sleep_deep_vetoed(void)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct apple_sleep_deep_veto *veto;
+
+	/* The same check as .begin's, which stays for a host that leaves after this one. */
+	if (sleep_apcie_ports_orphaned(s)) {
+		dev_info(s->dev, "deep sleep vetoed: no host sets the PCIe ports up again after one\n");
+		return true;
+	}
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
+		if (!veto->vetoes || veto->vetoes(veto->dev)) {
+			dev_info(s->dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
 void apple_sleep_apcie_port_up(unsigned int idx)
 {
@@ -7926,6 +7990,7 @@ static const struct platform_suspend_ops apple_sleep_ops = {
 	.enter = apple_sleep_enter,
 	.wake = apple_sleep_report,
 	.end = apple_sleep_end,
+	.deep_vetoed = apple_sleep_deep_vetoed,
 };
 
 /* For a SoC with early_context: the same, with the scopes its entry needs held */
@@ -7939,6 +8004,7 @@ static const struct platform_suspend_ops apple_sleep_early_ops = {
 	.enter = apple_sleep_enter,
 	.wake = apple_sleep_report,
 	.end = apple_sleep_end,
+	.deep_vetoed = apple_sleep_deep_vetoed,
 };
 
 static int apple_sleep_read_wake_sources(struct apple_sleep *s)

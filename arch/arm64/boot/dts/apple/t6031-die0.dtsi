@@ -476,6 +476,14 @@
 		las {
 			compatible = "apple,t6031-aop-las", "apple,aop-las";
 		};
+
+		aop_accel: accel {
+			compatible = "apple,t6031-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6031-aop-gyro", "apple,aop-gyro";
+		};
 	};
 
 	mtp: mtp@2ac400000 {

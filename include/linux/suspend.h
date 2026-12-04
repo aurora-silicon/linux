@@ -117,6 +117,15 @@ typedef int __bitwise suspend_state_t;
  *	Called by the PM core if the suspending of devices fails.
  *	This callback is optional and should only be implemented by platforms
  *	which require special recovery actions in that situation.
+ *
+ * @deep_vetoed: Whether the platform already knows it would refuse the
+ *	%PM_SUSPEND_MEM transition about to start, for example because a driver
+ *	that cannot take part in it has said so.
+ *	Called by pm_suspend() before tasks are frozen and before @begin().  If
+ *	it returns true, the system suspends to idle instead, which needs nothing
+ *	from the platform.  A refusal found only once the transition has started
+ *	still fails it.
+ *	This callback is optional.
  */
 struct platform_suspend_ops {
 	int (*valid)(suspend_state_t state);
@@ -129,6 +138,7 @@ struct platform_suspend_ops {
 	bool (*suspend_again)(void);
 	void (*end)(void);
 	void (*recover)(void);
+	bool (*deep_vetoed)(void);
 };
 
 struct platform_s2idle_ops {

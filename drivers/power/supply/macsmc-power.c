@@ -13,6 +13,8 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/mutex.h>
@@ -678,6 +680,33 @@ static u16 macsmc_b0rm_to_mah(struct macsmc_power *power, u16 b0rm)
 	return power->b0rm_native ? b0rm : swab16(b0rm);
 }
 
+/*
+ * BAAC is an accumulated battery current counter in mA*s (millicoulombs),
+ * while POWER_SUPPLY_PROP_CHARGE_COUNTER is in uAh (1 mA*s = 5/18 uAh).
+ */
+static int macsmc_baac_to_uah(s64 baac)
+{
+	s32 rem;
+	s64 q = div_s64_rem(baac, 18, &rem);
+	s64 uah = q * 5 + (rem * 5) / 18;
+
+	return clamp_t(s64, uah, INT_MIN, INT_MAX);
+}
+
+static int macsmc_battery_read_charge_counter(struct macsmc_power *power,
+					      int *uah)
+{
+	s64 vs64;
+	int ret;
+
+	ret = apple_smc_read_s64(power->smc, SMC_KEY(BAAC), &vs64);
+	if (ret < 0)
+		return ret;
+
+	*uah = macsmc_baac_to_uah(vs64);
+	return 0;
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -688,7 +717,6 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	u16 vu16;
 	s16 vs16;
 	s32 vs32;
-	s64 vs64;
 	bool flag;
 
 	switch (psp) {
@@ -799,8 +827,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		val->intval = vu16 - 2732; /* Kelvin x10 to Celsius x10 */
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		ret = apple_smc_read_s64(power->smc, SMC_KEY(BAAC), &vs64);
-		val->intval = vs64;
+		ret = macsmc_battery_read_charge_counter(power, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0CT), &vu16);

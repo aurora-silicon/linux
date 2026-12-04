@@ -199,6 +199,56 @@ pub(crate) struct FirmwarePages {
     /// The queue record still names the context's execution identity and QoS ID.
     _hold: Arc<mmu::ContextHold>,
     _qos: Arc<QosLease>,
+    /// The context's [`Kill`], so that a queue it was detached from still sees a kill of it that
+    /// the firmware has not finished ([`Self::kill_unfinished`]).
+    kill: Arc<Kill>,
+}
+
+impl FirmwarePages {
+    /// As [`Context::kill_unfinished`], for the context these pages belong to.
+    pub(crate) fn kill_unfinished(&self) -> bool {
+        self.kill.unfinished()
+    }
+    /// As [`Context::acknowledge_kill`].
+    pub(crate) fn acknowledge_kill(&self, cookie: u64) {
+        self.kill.acknowledge(cookie)
+    }
+}
+
+/// A context's kill: the cookie of its published ContextKill (0 before; cookies start at 1), and
+/// whether the firmware acknowledged that cookie (`Event::ContextKilled`). A context is killed
+/// at most once.
+pub(crate) struct Kill {
+    cookie: AtomicU64,
+    acknowledged: AtomicBool,
+}
+
+impl Kill {
+    fn new() -> Self {
+        Self { cookie: AtomicU64::new(0), acknowledged: AtomicBool::new(false) }
+    }
+    fn publish(&self, cookie: u64) {
+        self.cookie.store(cookie, Ordering::Release);
+    }
+    fn published(&self) -> bool {
+        self.cookie.load(Ordering::Acquire) != 0
+    }
+    /// The firmware acknowledged ContextKill `cookie`: this kill is finished if it is this one.
+    fn acknowledge(&self, cookie: u64) {
+        if cookie != 0 && self.cookie.load(Ordering::Acquire) == cookie {
+            self.acknowledged.store(true, Ordering::Release);
+        }
+    }
+    /// Published, and the firmware has not acknowledged it. The scheduler page's killed word is
+    /// no witness of this kill: on the M4 Pro (25G83) it read set 4 us after a kill was
+    /// published, in the same host pass, before the host could have seen its acknowledgement.
+    fn unfinished(&self) -> bool {
+        self.published() && !self.acknowledged.load(Ordering::Acquire)
+    }
+    /// Published, and the firmware acknowledged it.
+    fn finished(&self) -> bool {
+        self.published() && self.acknowledged.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct Context {
@@ -211,9 +261,9 @@ pub(crate) struct Context {
     scheduler: Arc<SchedulerStorage>,
     scheduler_generation: u32,
     published: AtomicBool,
-    /// A kill of this context was published, through a compute queue or on its render pairs'
-    /// behalf. A context is killed at most once.
-    kill_published: AtomicBool,
+    /// The kill of this context, through a compute queue or on its render pairs' behalf. Shared
+    /// with the [`FirmwarePages`] a queue keeps after its owner exited.
+    kill: Arc<Kill>,
     /// The host's recovery generation when it first saw the kill of this context done (its
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
@@ -371,6 +421,7 @@ impl Context {
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
             Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+        let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
         Ok(Self {
@@ -381,7 +432,7 @@ impl Context {
             scheduler,
             scheduler_generation,
             published: AtomicBool::new(false),
-            kill_published: AtomicBool::new(false),
+            kill,
             kill_seen: AtomicU64::new(u64::MAX),
             closed_generation: AtomicU64::new(u64::MAX),
             closed_for_open_client: AtomicBool::new(false),
@@ -551,6 +602,7 @@ impl Context {
             _work: self.work.clone(),
             _hold: self.hold.clone(),
             _qos: self.qos.clone(),
+            kill: self.kill.clone(),
         }
     }
     /// Called once the firmware consumed this context's scheduler release. If its work list
@@ -610,14 +662,35 @@ impl Context {
         Ok(head)
     }
 
-    /// Record that a kill of this context was published (see `kill_published`).
-    pub(crate) fn note_kill_published(&self) {
-        self.kill_published.store(true, Ordering::Release);
+    /// Record that the kill of this context, ContextKill `cookie`, was published.
+    pub(crate) fn note_kill_published(&self, cookie: u64) {
+        self.kill.publish(cookie);
     }
 
     /// A kill of this context was published.
     pub(crate) fn kill_published(&self) -> bool {
-        self.kill_published.load(Ordering::Acquire)
+        self.kill.published()
+    }
+
+    /// The firmware acknowledged ContextKill `cookie` (`Event::ContextKilled`); a no-op unless it
+    /// is this context's kill.
+    pub(crate) fn acknowledge_kill(&self, cookie: u64) {
+        self.kill.acknowledge(cookie)
+    }
+
+    /// A kill of this context was published and the firmware has not acknowledged it yet. The
+    /// firmware handles a kill after its publication and walks the context's queues meanwhile,
+    /// so none of them may have its pool released before then (`compute::Queue::vacate_candidate`).
+    pub(crate) fn kill_unfinished(&self) -> bool {
+        self.kill.unfinished()
+    }
+
+    /// A kill of this context was published and the firmware acknowledged it (its own
+    /// ContextKilled event). The scheduler page's killed word does not prove this kill finished.
+    // No caller yet: for ending a closed context's pending kill on its acknowledgement.
+    #[allow(dead_code)]
+    pub(crate) fn kill_acknowledged(&self) -> bool {
+        self.kill.finished()
     }
 
     /// This context's queue closed at the host's recovery `generation`, under the device mutex:

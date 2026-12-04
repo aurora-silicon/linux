@@ -1134,6 +1134,7 @@ struct macsmc_ac_test {
 	struct apple_smc smc;
 	struct macsmc_power power;
 	u32 pdtr;
+	s64 baac;
 	int err;
 };
 
@@ -1141,12 +1142,17 @@ static int ac_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t si
 {
 	struct macsmc_ac_test *t = container_of(smc, struct macsmc_ac_test, smc);
 
-	if (key != SMC_KEY(PDTR) || size != sizeof(u32))
-		return -EINVAL;
 	if (t->err)
 		return t->err;
-	memcpy(buf, &t->pdtr, size);
-	return size;
+	if (key == SMC_KEY(PDTR) && size == sizeof(u32)) {
+		memcpy(buf, &t->pdtr, size);
+		return size;
+	}
+	if (key == SMC_KEY(BAAC) && size == sizeof(s64)) {
+		memcpy(buf, &t->baac, size);
+		return size;
+	}
+	return -EINVAL;
 }
 
 static int macsmc_ac_test_init(struct kunit *test)
@@ -1183,8 +1189,52 @@ static void macsmc_ac_power_now_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_ac_read_power_now(&t->power, &uw), -EIO);
 }
 
+static void macsmc_battery_charge_counter_test(struct kunit *test)
+{
+	struct macsmc_ac_test *t = test->priv;
+	int uah = 12345;
+
+	/* Exact mAh boundaries: 3600 mA*s == 1000 uAh */
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(0), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(3600), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-3600), -1000);
+
+	/* Remainder symmetry around 18 mA*s == 5 uAh */
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(17), 4);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-17), -4);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(18), 5);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-18), -5);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(19), 5);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-19), -5);
+
+	/* Clamping without signed 64-bit multiplication overflow */
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(S64_MAX), INT_MAX);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(S64_MIN), INT_MIN);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(7730941129LL), INT_MAX - 1);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(7730941130LL), INT_MAX);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(7730941133LL), INT_MAX);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-7730941130LL), INT_MIN + 1);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-7730941133LL), INT_MIN);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-7730941137LL), INT_MIN);
+
+	/* End-to-end SMC BAAC read and error handling */
+	t->baac = -53721;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_read_charge_counter(&t->power, &uah), 0);
+	KUNIT_EXPECT_EQ(test, uah, -14922);
+
+	t->baac = 8490;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_read_charge_counter(&t->power, &uah), 0);
+	KUNIT_EXPECT_EQ(test, uah, 2358);
+
+	t->err = -EIO;
+	uah = 777;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_read_charge_counter(&t->power, &uah), -EIO);
+	KUNIT_EXPECT_EQ(test, uah, 777);
+}
+
 static struct kunit_case macsmc_ac_test_cases[] = {
 	KUNIT_CASE(macsmc_ac_power_now_test),
+	KUNIT_CASE(macsmc_battery_charge_counter_test),
 	{}
 };
 

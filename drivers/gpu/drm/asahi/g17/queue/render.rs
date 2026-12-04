@@ -60,6 +60,10 @@ pub(crate) struct RenderDependencies {
     /// Fragment kicks of other pairs' overlapping same-VM renders.
     pub(crate) hazards: [KickDependency; crate::g17::hazard::PUBLICATION_BARRIERS],
     pub(crate) hazard_count: usize,
+    /// Another pair of the owner may hold a render that has not retired, which a compute wait
+    /// or an attachment overlap can stand for (`render_barriers`). Publication clears it when
+    /// the owner's other pairs are idle.
+    pub(crate) sibling_in_flight: bool,
 }
 
 impl RenderDependencies {
@@ -76,6 +80,7 @@ impl RenderDependencies {
         fragment_compute_count: 0,
         hazards: [KickDependency::ZERO; crate::g17::hazard::PUBLICATION_BARRIERS],
         hazard_count: 0,
+        sibling_in_flight: true,
     };
     pub(crate) fn render(&self) -> &[KickDependency] {
         &self.render[..self.render_count]
@@ -399,6 +404,9 @@ impl Pair {
         let storage = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let (tiling, ta_alias) = kick::Queue::render(alloc, ids[0], context.vm(), rings)?;
         let (fragment, fragment_alias) = kick::Queue::render(alloc, ids[1], context.vm(), rings)?;
+        let depth = usize::from(crate::g17::pairs::render_depth_for_device(alloc.uat.is_m5()));
+        let active = Tracker::with_capacity(depth)?;
+        let replay = Tracker::with_capacity(depth)?;
         let (memory, aliases) = memory::Memory::new(
             alloc,
             pool,
@@ -412,6 +420,7 @@ impl Pair {
             word,
             variant,
             board,
+            depth,
         )?;
         storage.write_init(kernel::try_init!(Self {
             pool_pin,
@@ -422,7 +431,7 @@ impl Pair {
             free_list,
             pending_aliases: Some(aliases),
             prepared: None,
-            active: Tracker::new(),
+            active,
             slot,
             owner: Some(owner),
             ordinal: 0,
@@ -445,7 +454,7 @@ impl Pair {
             terminal: None,
             previous: None,
             displaced: None,
-            replay: Tracker::new(),
+            replay,
             executed_generation: None,
             replay_since: None,
             context_update: true,
@@ -592,10 +601,7 @@ impl Pair {
             m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
                 self.board)?;
         let deflake_layout = self.deflake;
-        let owners = self.memory.owners();
-        self.memory
-            .target
-            .ensure_capacity(alloc.dev, packet.context.vm(), &layout, &owners)?;
+        self.memory.ensure_target(alloc, packet.context.vm(), &layout)?;
         let target = self.memory.target.prepare(ordinal, &layout)?;
         let scene = self.memory.manager.prepare_scene(ordinal)?;
         self.memory
@@ -791,15 +797,15 @@ fn render_barriers(
     render_pairs: u8,
     dependencies: &RenderDependencies,
     own_tiling: KickDependency,
-    own_fragment_qid: u8,
     compute_class: u8,
 ) -> RenderBarriers {
     let fragment_stage = fragment_stage || stage_prefixes;
-    // Ordered partial rendering covers this pair's earlier fragment work, which `fragment_busy`
-    // drains, and the renders the fragment barriers name. Only a queue of several pairs can reach
-    // such a render on another pair through a compute wait; with one pair per queue the tiling
-    // kick keeps overlapping compute waits and other queues' attachments.
-    let ordered_indirect = ordered_partial && render_pairs > 1;
+    // Ordered partial rendering covers the renders the fragment barriers name, behind which the
+    // tiling kick waits too. Only a queue of several pairs can reach such a render on another
+    // pair through a compute wait, and only while one of its other pairs holds a render that has
+    // not retired; with one pair per queue, or with the other pairs idle, the tiling kick keeps
+    // overlapping compute waits and other queues' attachments.
+    let ordered_indirect = ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;
     let mut tiling_barriers = [KickDependency::ZERO;
         7 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut tiling_count = 0;
@@ -820,11 +826,14 @@ fn render_barriers(
         if fragment_stage {
             fragment_barriers[fragment_count] = *dependency;
             fragment_count += 1;
-            // `fragment_busy` drains only this physical pair's fragment ring before a partial
-            // render. When a fragment-stage render dependency lives on another physical pair,
-            // order this pair's tiling kick behind that fragment completion too so a tiler-heap
-            // overflow partial render cannot execute ahead of it.
-            if ordered_partial && dependency.qid() != own_fragment_qid {
+            // The fragment kick's own wait does not keep this render's fragment work behind
+            // the dependency's. On another physical pair `fragment_busy` does not drain the
+            // dependency before a tiler-heap overflow partial render. On this pair the fragment
+            // ring is pipelined: a fragment kick starts while its ring predecessor's last tiles
+            // still run (up to 96 us before the predecessor's end stamp on the J716c), so a
+            // render that loads the tiles its predecessor stores read some of them too early.
+            // Order the tiling kick behind the dependency's fragment completion wherever it runs.
+            if ordered_partial {
                 tiling_barriers[tiling_count] = *dependency;
                 tiling_types[tiling_count] = 2;
                 tiling_count += 1;
@@ -859,7 +868,7 @@ fn render_barriers(
         fragment_count += 1;
         // A fragment-only compute wait may transitively order an earlier render on another
         // pair (or write attachments read by a partial render), so promote it to tiling when
-        // ordered partial rendering is advertised on a queue of several pairs.
+        // ordered partial rendering is advertised and another pair of the queue is busy.
         if ordered_indirect {
             tiling_barriers[tiling_count] = *compute;
             tiling_types[tiling_count] = compute_class;
@@ -867,8 +876,9 @@ fn render_barriers(
         }
     }
     // Only tile stores overlap: the tiling kick stays concurrent unless ordered partial
-    // rendering is advertised on a queue of several pairs, where a tiler-heap overflow partial
-    // render can touch the overlapping attachment before another pair's fragment pass completes.
+    // rendering is advertised and another pair of the queue is busy, where a tiler-heap overflow
+    // partial render can touch the overlapping attachment before that pair's fragment pass
+    // completes.
     for hazard in &dependencies.hazards[..dependencies.hazard_count] {
         fragment_barriers[fragment_count] = *hazard;
         fragment_count += 1;
@@ -1134,7 +1144,6 @@ impl Pair {
             crate::g17::pairs::per_owner(),
             dependencies,
             own_tiling,
-            qids[1],
             self.board.map_or(2, crate::g17::fw::m5::compute::explicit_dependency),
         );
         // On the J813 a tiling kick also waits for the last fragment kick published, on any
@@ -3650,6 +3659,7 @@ impl Pair {
                 first.completion.work_state()?.word(),
                 self.variant,
                 self.board,
+                self.memory.depth(),
             )?;
             (Some(memory), Some(persistent), Some(aliases))
         };
@@ -3895,41 +3905,47 @@ mod ordered_partial_tests {
     }
 
     #[test]
-    fn same_pair_fragment_dep_stays_off_tiling_while_cross_pair_promotes() {
+    fn tiling_waits_for_fragment_deps_on_either_pair() {
         let own_tiling = dep(4);
-        let own_fragment_qid = 5;
         let same_pair_frag = dep(5);
         let other_pair_frag = dep(7);
 
         let mut deps = RenderDependencies::EMPTY;
         deps.render[0] = same_pair_frag;
         deps.render_count = 1;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, own_fragment_qid, 2);
-        assert_eq!(b.tiling_count, 0);
-        assert_eq!(b.fragment_count, 2);
-        assert_eq!(b.fragment[1].word(), same_pair_frag.word());
+        // The pair's own fragment ring is pipelined: the tiling kick waits for a dependency
+        // on it too, on a queue of one pair as of two.
+        for pairs in [1, 2] {
+            let b = render_barriers(false, true, true, pairs, &deps, own_tiling, 2);
+            assert_eq!(b.tiling_count, 1);
+            assert_eq!(b.tiling[0].word(), same_pair_frag.word());
+            assert_eq!(b.tiling_types[0], 2);
+            assert_eq!(b.tiling_types[1], 1);
+            assert_eq!(b.fragment_count, 2);
+            assert_eq!(b.fragment[1].word(), same_pair_frag.word());
+        }
 
         deps.render[1] = other_pair_frag;
         deps.render_count = 2;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, own_fragment_qid, 2);
-        assert_eq!(b.tiling_count, 1);
-        assert_eq!(b.tiling[0].word(), other_pair_frag.word());
-        assert_eq!(b.tiling_types[0], 2);
-        assert_eq!(b.tiling_types[1], 1);
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 2);
+        assert_eq!(b.tiling_count, 2);
+        assert_eq!(b.tiling[0].word(), same_pair_frag.word());
+        assert_eq!(b.tiling[1].word(), other_pair_frag.word());
+        assert_eq!(b.tiling_types[..3], [2, 2, 1]);
         assert_eq!(b.fragment_count, 3);
 
         // When render_tiling already carries the cross-pair fragment dependency, dedup keeps one.
         deps.render_tiling[0] = other_pair_frag;
         deps.render_tiling_count = 1;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, own_fragment_qid, 2);
-        assert_eq!(b.tiling_count, 1);
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 2);
+        assert_eq!(b.tiling_count, 2);
         assert_eq!(b.tiling[0].word(), other_pair_frag.word());
-        assert_eq!(b.tiling_types[0], 2);
-        assert_eq!(b.tiling_types[1], 1);
+        assert_eq!(b.tiling[1].word(), same_pair_frag.word());
+        assert_eq!(b.tiling_types[..3], [2, 2, 1]);
 
-        // Without ordered_partial (no fragment_busy), cross-pair fragment-only deps stay off TA.
+        // Without ordered_partial (no fragment_busy), fragment-only deps stay off TA.
         deps.render_tiling_count = 0;
-        let b = render_barriers(false, true, false, 2, &deps, own_tiling, own_fragment_qid, 2);
+        let b = render_barriers(false, true, false, 2, &deps, own_tiling, 2);
         assert_eq!(b.tiling_count, 0);
 
         // Hazards and fragment_compute waits also promote to tiling under ordered_partial,
@@ -3941,24 +3957,21 @@ mod ordered_partial_tests {
         deps.hazard_count = 2;
         deps.fragment_compute[0] = fcomp;
         deps.fragment_compute_count = 1;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, own_fragment_qid, 3);
-        assert_eq!(b.tiling_count, 3);
-        assert_eq!(b.tiling[0].word(), other_pair_frag.word());
-        assert_eq!(b.tiling_types[0], 2);
-        assert_eq!(b.tiling[1].word(), fcomp.word());
-        assert_eq!(b.tiling_types[1], 3);
-        assert_eq!(b.tiling[2].word(), haz.word());
-        assert_eq!(b.tiling_types[2], 2);
-        assert_eq!(b.tiling_types[3], 1);
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(b.tiling_count, 4);
+        assert_eq!(b.tiling[0].word(), same_pair_frag.word());
+        assert_eq!(b.tiling[1].word(), other_pair_frag.word());
+        assert_eq!(b.tiling[2].word(), fcomp.word());
+        assert_eq!(b.tiling[3].word(), haz.word());
+        assert_eq!(b.tiling_types[..5], [2, 2, 3, 2, 1]);
 
-        let b_off = render_barriers(false, true, false, 2, &deps, own_tiling, own_fragment_qid, 3);
+        let b_off = render_barriers(false, true, false, 2, &deps, own_tiling, 3);
         assert_eq!(b_off.tiling_count, 0);
     }
 
     #[test]
     fn a_one_pair_queue_tiles_beside_its_compute_waits_and_hazards() {
         let own_tiling = dep(4);
-        let own_fragment_qid = 5;
         let mut deps = RenderDependencies::EMPTY;
         deps.render[0] = dep(5);
         deps.render_count = 1;
@@ -3966,26 +3979,60 @@ mod ordered_partial_tests {
         deps.fragment_compute_count = 1;
         deps.hazards[0] = dep(9);
         deps.hazard_count = 1;
-        let one = render_barriers(false, true, true, 1, &deps, own_tiling, own_fragment_qid, 3);
-        assert_eq!(one.tiling_count, 0);
-        assert_eq!(one.tiling_types[0], 1);
-        // The fragment kick keeps every wait, and a queue of two pairs tiles behind both.
+        // It tiles behind the render it names alone.
+        let one = render_barriers(false, true, true, 1, &deps, own_tiling, 3);
+        assert_eq!(one.tiling_count, 1);
+        assert_eq!(one.tiling[0].word(), dep(5).word());
+        assert_eq!(one.tiling_types[..2], [2, 1]);
+        // The fragment kick keeps every wait, and a queue of two pairs tiles behind all three.
         assert_eq!(one.fragment_count, 4);
-        let two = render_barriers(false, true, true, 2, &deps, own_tiling, own_fragment_qid, 3);
-        assert_eq!(two.tiling_count, 2);
+        let two = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(two.tiling_count, 3);
         assert_eq!(two.fragment_count, 4);
         // A named render on another pair is ordered whatever the count.
         deps.render[0] = dep(7);
-        let one = render_barriers(false, true, true, 1, &deps, own_tiling, own_fragment_qid, 3);
+        let one = render_barriers(false, true, true, 1, &deps, own_tiling, 3);
         assert_eq!(one.tiling_count, 1);
         assert_eq!(one.tiling[0].word(), dep(7).word());
         assert_eq!(one.tiling_types[0], 2);
     }
 
     #[test]
+    fn a_two_pair_queue_with_idle_siblings_tiles_beside_its_compute_waits_and_hazards() {
+        let own_tiling = dep(4);
+        let mut deps = RenderDependencies::EMPTY;
+        deps.render[0] = dep(5);
+        deps.render_count = 1;
+        deps.fragment_compute[0] = dep(12);
+        deps.fragment_compute_count = 1;
+        deps.hazards[0] = dep(9);
+        deps.hazard_count = 1;
+        deps.sibling_in_flight = false;
+        // It tiles behind the render it names alone.
+        let idle = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(idle.tiling_count, 1);
+        assert_eq!(idle.tiling[0].word(), dep(5).word());
+        assert_eq!(idle.tiling_types[..2], [2, 1]);
+        assert_eq!(idle.fragment_count, 4);
+        // A render in flight on another pair of the queue holds tiling behind the other two too.
+        deps.sibling_in_flight = true;
+        let busy = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(busy.tiling_count, 3);
+        assert_eq!(busy.tiling[0].word(), dep(5).word());
+        assert_eq!(busy.tiling[1].word(), dep(12).word());
+        assert_eq!(busy.tiling[2].word(), dep(9).word());
+        // A named render on another pair is ordered either way.
+        deps.sibling_in_flight = false;
+        deps.render[0] = dep(7);
+        let named = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(named.tiling_count, 1);
+        assert_eq!(named.tiling[0].word(), dep(7).word());
+        assert_eq!(named.tiling_types[0], 2);
+    }
+
+    #[test]
     fn max_sized_barriers_fit_kick_entry_with_and_without_ancestor() {
         let own_tiling = dep(4);
-        let own_fragment_qid = 5;
         let mut deps = RenderDependencies::EMPTY;
         let mut qid = 10u8;
         let mut next = || {
@@ -4018,7 +4065,7 @@ mod ordered_partial_tests {
         }
         deps.hazard_count = deps.hazards.len();
 
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, own_fragment_qid, 3);
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
         // Reserve one slot for CrossPairOrder and one for the implicit self-parent.
         assert!(b.tiling_count < b.tiling.len());
         assert!(b.tiling_count + 2 <= 32);
