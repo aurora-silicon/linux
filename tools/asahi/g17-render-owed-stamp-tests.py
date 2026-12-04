@@ -446,6 +446,8 @@ impl Context {
     fn inc_render_active(&self) {}
     fn dec_render_active(&self) {}
     fn vm(&self) -> &Vm { &self.vm }
+    // No closed failed context awaits its kill in these cases (`Context::kill_pending`).
+    fn kill_pending(&self) -> bool { false }
     fn id(&self) -> u32 { self.id }
 }
 
@@ -993,7 +995,7 @@ mod tests {
             "executed-unstamped quarantined pair must not leak blocker_failed=1");
 
         // Cross-VM timeout attribution sees no blocker behind an executed-unstamped pair.
-        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false };
+        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false, kill_pending: false };
         let excuse = Excuse { used: 0, limit: 15 };
         let verdict = attribute(own, 0, excuse, pair.timeout_head().into_iter());
         assert_eq!(verdict.blocker, None);
@@ -1483,7 +1485,7 @@ mod tests {
         // Add an older live blocker of another VM (vm=99, published=150) between tp0 (100) and tp1 (200).
         fw.queues.compute.push(Some(ComputeEntry {
             queue: Some(Box::new(ComputeQueueStub {
-                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false }),
+                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false, kill_pending: false }),
             })),
         }));
 
