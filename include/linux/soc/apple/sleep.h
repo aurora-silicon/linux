@@ -90,8 +90,10 @@ struct apple_sleep_smc_saved_ops {
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void);
-/* J813 experiment: send the final SMC notice after the peer idle handshakes. */
+/* Send the final SMC notice after the peer idle handshakes (the SoC's sleep profile). */
 bool apple_sleep_smc_defer_notice(void);
+/* The same, from the device tree alone: usable before the sleep controller binds. */
+bool apple_sleep_smc_defer_notice_hw(void);
 /* Gen 1 (T8103): the SMC gets WKTP between slpw and slpa */
 bool apple_sleep_smc_gen1_keys(void);
 /* How long the SMC works on slpa after its answer, or 0 for the driver's own wait */
@@ -379,6 +381,7 @@ bool apple_sleep_wdt_active(struct device *dev);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
+static inline bool apple_sleep_smc_defer_notice_hw(void) { return false; }
 static inline bool apple_sleep_smc_gen1_keys(void) { return false; }
 static inline unsigned int apple_sleep_smc_settle_ms(void) { return 0; }
 static inline bool apple_sleep_sep_dev_disable(void) { return false; }
