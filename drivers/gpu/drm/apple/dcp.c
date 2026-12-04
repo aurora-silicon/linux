@@ -7265,6 +7265,14 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
+	if (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") &&
+	    dcp_firmware_27(dev, &version)) {
+		if (apple_t6031_dcpext_v27_2(dev->of_node))
+			return version;
+		dev_err(dev, "T6031 external display not started: unpinned 27.x DCP firmware\n");
+		return DCP_FIRMWARE_UNKNOWN;
+	}
+
 	/*
 	 * TEST: the T6030 external processors on firmware 27 run only the idle-only session of
 	 * the 27.2 image, never the generic firmware-27 pipe (they have no such lifecycle).
@@ -7329,6 +7337,14 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		if (!strcmp(compat_str, "14.7.0"))
 			return DCP_FIRMWARE_V_14_7_TEMPLATE;
 		dev_err(dev, "T8122 external display not started: DCP firmware-compat %s is neither 14.7.0 nor the 27.2 image\n",
+			compat_str);
+		return DCP_FIRMWARE_UNKNOWN;
+	}
+
+	if (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
+		if (apple_t6031_dcpext_v27_2(dev->of_node))
+			return dcp_v27_method_table(dev, compat_str);
+		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is not the 27.2 image\n",
 			compat_str);
 		return DCP_FIRMWARE_UNKNOWN;
 	}
@@ -7581,9 +7597,10 @@ static int dcp_firmware_clocks_v27(struct apple_dcp *dcp)
 		dcp->num_firmware_clocks = 2;
 		return 0;
 	}
-	/* External processors without a provider clock table (T6041, T8122). */
+	/* External processors without a provider clock table (T6031, T6041, T8122). */
 	if (!of_property_present(dev->of_node, "apple,clock-ids") &&
-	    (of_device_is_compatible(dev->of_node, "apple,t6041-dcpext") ||
+	    (of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") ||
+	     of_device_is_compatible(dev->of_node, "apple,t6041-dcpext") ||
 	     of_device_is_compatible(dev->of_node, "apple,t8122-dcpext")))
 		return 0;
 	clocks = of_property_count_u32_elems(dev->of_node, "apple,clock-ids");
@@ -8195,6 +8212,7 @@ static void dcp_ext_give_up(struct apple_dcp *dcp, int err, const char *when);
 static bool dcp_ext_is_failsafe(struct device_node *np)
 {
 	return of_device_is_compatible(np, "apple,t8122-dcpext") ||
+	       of_device_is_compatible(np, "apple,t6031-dcpext") ||
 	       of_device_is_compatible(np, "apple,t6041-dcpext") ||
 	       of_device_is_compatible(np, "apple,t6050-dcpext") ||
 	       of_device_is_compatible(np, "apple,t8142-dcpext") ||
@@ -9264,6 +9282,14 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		/* Its stop and start are this firmware's, not 14.7's or 26.6's. */
 		dcp->hw.s2r_ext = true;
 		dcp->hw.s2r_dart_save_restore = true;
+	}
+	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
+		if (!dcp->hw.firmware_dma_bits)
+			dcp->hw.firmware_dma_bits = 41;
+		dcp->hw.num_dptx_ports = 2;
+		dcp->hw.fw_14_7_endpoints = false;
+		dcp->hw.adopt_live_session = false;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
@@ -13842,6 +13868,13 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
 	.num_dptx_ports = 1,
 };
 
+static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
+	.external_processor = true,
+	.num_dptx_ports = 2,
+	.afk_name_fallback = true,
+	.no_ext_idle = true,
+};
+
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
@@ -13993,6 +14026,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6030-dcpext", .data = &apple_dcp_hw_t6030_dcpext, },
 	{ .compatible = "apple,t8122-dcp", .data = &apple_dcp_hw_t8122, },
 	{ .compatible = "apple,t6031-dcp", .data = &apple_dcp_hw_t6031, },
+	{ .compatible = "apple,t6031-dcpext", .data = &apple_dcp_hw_t6031_dcpext, },
 	{ .compatible = "apple,t8122-dcpext", .data = &apple_dcp_hw_t8122_dcpext, },
 	{ .compatible = "apple,dcp",       .data = &apple_dcp_hw_dcp,    },
 	{ .compatible = "apple,dcpext",    .data = &apple_dcp_hw_dcpext, },

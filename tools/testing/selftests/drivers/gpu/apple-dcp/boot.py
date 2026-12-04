@@ -223,15 +223,19 @@ def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
     uuid_defines = [line for line in display_h.splitlines()
-                    if line.startswith(('#define APPLE_T6041_DCP_26B123_UUID ',
+                    if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
+                                        '#define APPLE_T6041_DCP_26B123_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
                                         '#define APPLE_T8132_DCP_26B123_UUID '))]
-    assert len(uuid_defines) == 3
+    assert len(uuid_defines) == 4
     helpers = ('static inline bool apple_dcp_image_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
                'static inline bool apple_t6041_dcpext_v27_2(',
+               'static inline bool apple_t6031_dcp_v27_2(',
+               'static inline bool\napple_t6031_dcpext_v27_2_for_internal(',
+               'static inline bool apple_t6031_dcpext_v27_2(',
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
                'static inline bool apple_t8122_dcpext_v27_2(')
