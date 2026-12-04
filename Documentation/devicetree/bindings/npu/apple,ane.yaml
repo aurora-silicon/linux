@@ -584,8 +584,6 @@ allOf:
         power-domains:
           minItems: 5
           maxItems: 5
-        memory-region: false
-        memory-region-names: false
         apple,exclave-assigned: false
       required:
         - mboxes
@@ -615,6 +613,8 @@ allOf:
           minItems: 5
         apple,ane-type:
           const: 0xe0
+        memory-region: false
+        memory-region-names: false
         apple,firmware-iovas: false
         apple,dapf-ranges: false
 
