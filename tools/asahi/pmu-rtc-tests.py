@@ -29,6 +29,8 @@ MUTATIONS = {
     'baku-limit': ('.max_delay = U32_MAX,', '.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'set-no-round': ('(counter + BIT(APPLE_PMU_RTC_HZ_SHIFT - 1))', '(counter)'),
     'set-negative': ('if (offset < 0 || offset', 'if (offset'),
+    'validate-no-carry': ('now = ((s64)counter + epoch) >> APPLE_PMU_RTC_HZ_SHIFT;',
+                          'now = (s64)(counter >> APPLE_PMU_RTC_HZ_SHIFT) + (epoch >> APPLE_PMU_RTC_HZ_SHIFT);'),
 }
 
 PRELUDE = r'''
@@ -238,20 +240,41 @@ static void run_variant(int v) {
     assert(apple_pmu_rtc_interrupt(7, &dev) == IRQ_HANDLED);
     assert(clock_model.events == 2 && dev.wake_events == 1);
     assert(!apple_pmu_rtc_alarm_enable(&dev, 0));
-    assert(!apple_pmu_rtc_validate_alarm(&rtc, 101));
-    assert(apple_pmu_rtc_validate_alarm(&rtc, 100) == -ETIME);
-    assert(!apple_pmu_rtc_validate_alarm(&rtc, 3700));
+    assert(!apple_pmu_rtc_offset(&rtc, &ticks));
+    assert(!apple_pmu_rtc_validate_alarm(&rtc, 101, ticks));
+    assert(apple_pmu_rtc_validate_alarm(&rtc, 100, ticks) == -ETIME);
+    assert(!apple_pmu_rtc_validate_alarm(&rtc, 3700, ticks));
     alarm.time.seconds = 1100;
     assert(apple_pmu_rtc_set_alarm(&dev, &alarm) == -ETIME);
     alarm.time.seconds = 4701;
     if (a) {
-        /* One hour, where the alarm only ends a suspend-to-idle. */
-        assert(apple_pmu_rtc_validate_alarm(&rtc, 3701) == -ERANGE);
+        /*
+         * With counter=100.75 s and offset=1000.5 s, read_time() reports 1101 s,
+         * so 4701 s is exactly max_delay (3600 s) ahead and must succeed (and
+         * remain valid across re-enable / init), while 4702 s exceeds max_delay.
+         */
+        assert(!apple_pmu_rtc_validate_alarm(&rtc, 3701, ticks));
+        assert(!apple_pmu_rtc_set_alarm(&dev, &alarm) && comparator() == 3701);
+        assert(!apple_pmu_rtc_alarm_enable(&dev, 1));
+        assert(!apple_pmu_rtc_init_alarm(&rtc) && (map.bytes[map.ctrl] & 0x40));
+        assert(!apple_pmu_rtc_alarm_enable(&dev, 0));
+        assert(apple_pmu_rtc_validate_alarm(&rtc, 3702, ticks) == -ERANGE);
+        alarm.time.seconds = 4702;
         assert(apple_pmu_rtc_set_alarm(&dev, &alarm) == -ERANGE);
+        /* Without fractional carry (read_time() == 1100 s), 4701 s exceeds 3600 s. */
+        set_counter(100ULL << 16);
+        assert(!apple_pmu_rtc_read_time(&dev, &time) && time.seconds == 1100);
+        assert(apple_pmu_rtc_validate_alarm(&rtc, 3701, ticks) == -ERANGE);
+        alarm.time.seconds = 4701;
+        assert(apple_pmu_rtc_set_alarm(&dev, &alarm) == -ERANGE);
+        alarm.time.seconds = 4700;
+        assert(!apple_pmu_rtc_set_alarm(&dev, &alarm) && comparator() == 3700);
+        assert(!apple_pmu_rtc_alarm_enable(&dev, 0));
+        set_counter((100ULL << 16) + 49152);
     } else {
         /* Baku: as far as the 32-bit comparator reaches. */
-        assert(!apple_pmu_rtc_validate_alarm(&rtc, 3701));
-        assert(!apple_pmu_rtc_validate_alarm(&rtc, U32_MAX));
+        assert(!apple_pmu_rtc_validate_alarm(&rtc, 3701, ticks));
+        assert(!apple_pmu_rtc_validate_alarm(&rtc, U32_MAX, ticks));
         assert(!apple_pmu_rtc_set_alarm(&dev, &alarm) && comparator() == 3701);
         alarm.time.seconds = 86400 * 7 + 1000;
         assert(!apple_pmu_rtc_set_alarm(&dev, &alarm) && comparator() == 86400 * 7);

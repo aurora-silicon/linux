@@ -268,18 +268,24 @@ static int apple_pmu_rtc_start_alarm(struct apple_pmu_rtc *rtc)
 	return error;
 }
 
-static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator)
+static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator, s64 epoch)
 {
 	u64 counter;
+	s64 now, alarm_sec;
 	int error;
 
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
-	counter >>= APPLE_PMU_RTC_HZ_SHIFT;
-	if (comparator <= counter)
+	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
-	if (comparator - counter > rtc->hw->max_delay)
+	/*
+	 * Compare against the wall-clock second reported by read_time() so
+	 * fractional counter+epoch carry does not reject an alarm at max_delay.
+	 */
+	now = ((s64)counter + epoch) >> APPLE_PMU_RTC_HZ_SHIFT;
+	alarm_sec = (s64)comparator + (epoch >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (alarm_sec - now > rtc->hw->max_delay)
 		return -ERANGE;
 	return 0;
 }
@@ -330,7 +336,7 @@ static int apple_pmu_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	deadline = rtc_tm_to_time64(&alarm->time) - (epoch >> APPLE_PMU_RTC_HZ_SHIFT);
 	if (deadline < 0 || deadline > U32_MAX)
 		return -ERANGE;
-	error = apple_pmu_rtc_validate_alarm(rtc, deadline);
+	error = apple_pmu_rtc_validate_alarm(rtc, deadline, epoch);
 	if (error)
 		return error;
 	error = apple_pmu_rtc_stop_alarm(rtc);
@@ -356,6 +362,7 @@ static int apple_pmu_rtc_alarm_enable(struct device *dev, unsigned int enable)
 {
 	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
 	__le32 comparator;
+	s64 epoch;
 	int error;
 
 	guard(mutex)(&rtc->transaction);
@@ -363,11 +370,14 @@ static int apple_pmu_rtc_alarm_enable(struct device *dev, unsigned int enable)
 		return apple_pmu_rtc_stop_alarm(rtc);
 	if (rtc->io_failed)
 		return -EIO;
+	error = apple_pmu_rtc_offset(rtc, &epoch);
+	if (error)
+		return error;
 	error = regmap_bulk_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->compare),
 				 &comparator, sizeof(comparator));
 	if (error)
 		return error;
-	error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator));
+	error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), epoch);
 	return error ?: apple_pmu_rtc_start_alarm(rtc);
 }
 
@@ -410,6 +420,7 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 {
 	unsigned int control, mask;
 	__le32 comparator;
+	s64 epoch;
 	int error;
 
 	error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->control), &control);
@@ -421,7 +432,8 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 	if (error)
 		return error;
 	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM) &&
-	    !apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator)))
+	    !apple_pmu_rtc_offset(rtc, &epoch) &&
+	    !apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), epoch))
 		return 0;
 	return apple_pmu_rtc_stop_alarm(rtc);
 }
