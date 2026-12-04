@@ -16,102 +16,26 @@ unsafe impl crate::util::AnyBitPattern for uapi::drm_asahi_render_program {}
 // SAFETY: The versioned record contains only unsigned integer storage.
 unsafe impl crate::util::AnyBitPattern for uapi::drm_asahi_render_program_v2 {}
 
-/// Up to two program records inline (covering single-dispatch compute and typical
-/// vertex+fragment renders without a second heap allocation inside `Arc`), spilling
-/// to `KVVec` for larger tables.
-const INLINE_PROGRAMS: usize = 2;
-
-enum EntryStorage<T: Copy> {
-    Inline { entries: [T; INLINE_PROGRAMS], len: u8 },
-    Heap(KVVec<T>),
-}
-
-impl<T: Copy> EntryStorage<T> {
-    fn with_capacity(count: usize, zero: T) -> Result<Self> {
-        if count <= INLINE_PROGRAMS {
-            Ok(Self::Inline {
-                entries: [zero; INLINE_PROGRAMS],
-                len: 0,
-            })
-        } else {
-            Ok(Self::Heap(KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?))
-        }
-    }
-
-    fn push(&mut self, value: T) -> Result {
-        match self {
-            Self::Inline { entries, len } => {
-                let idx = usize::from(*len);
-                if idx < entries.len() {
-                    entries[idx] = value;
-                    *len += 1;
-                    Ok(())
-                } else {
-                    Err(EINVAL)
-                }
-            }
-            Self::Heap(entries) => {
-                entries.push(value, GFP_KERNEL_ACCOUNT)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Inline { entries, len } => &entries[..usize::from(*len)],
-            Self::Heap(entries) => entries.as_slice(),
-        }
-    }
-}
-
 pub(crate) struct Programs {
-    /// As many as userspace sends in one command: inline for up to two records,
-    /// spilled to an accounted `KVVec` for larger tables.
-    entries: EntryStorage<uapi::drm_asahi_render_program_v2>,
+    /// As many as userspace sends in one command: charged to it, no contiguous pages.
+    entries: KVVec<uapi::drm_asahi_render_program_v2>,
     /// True if any linked program requests SCS / intersection tables.
     has_scs: bool,
     /// 0 ordinary, 1 hardware mesh, 2 API task (object) -> mesh.
     mesh_class: u8,
 }
 impl Programs {
-    const ZERO_V2: uapi::drm_asahi_render_program_v2 = uapi::drm_asahi_render_program_v2 {
-        legacy: uapi::drm_asahi_render_program {
-            stage: 0,
-            flags: 0,
-            primary_bytes: 0,
-            secondary_bytes: 0,
-            linked_bytes: 0,
-            minimum_primary_bytes: 0,
-            threadgroup_bytes: 0,
-            imageblock_bytes: 0,
-            multisample_bytes: 0,
-            auxiliary_count: 0,
-        },
-        threads: 0,
-        usage_flags: 0,
-        scs_layout: 0,
-        auxiliary_allocation: 0,
-        reserved: 0,
-        intersection_pool: 0,
-        intersection_pool_bytes: 0,
-        intersection_first: 0,
-        intersection_count: 0,
-        intersection_default_program: 0,
-        intersection_default_control: 0,
-    };
-
     #[inline(never)]
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         let stride = size_of::<uapi::drm_asahi_render_program>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
         let count = bytes.len() / stride;
-        let mut entries = EntryStorage::with_capacity(count, Self::ZERO_V2)?;
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
         let mut reader = Reader::new(bytes);
         for _ in 0..count {
             let entry: uapi::drm_asahi_render_program = reader.read()?;
             Self::validate(&entry)?;
-            entries.push(Self::wrap(entry))?;
+            entries.push(Self::wrap(entry), GFP_KERNEL_ACCOUNT)?;
         }
         Ok(Self { entries, has_scs: false, mesh_class: 0 })
     }
@@ -119,10 +43,10 @@ impl Programs {
     #[inline(never)]
     pub(crate) fn from_entries(values: &[uapi::drm_asahi_render_program]) -> Result<Self> {
         if values.is_empty() { return Err(EINVAL); }
-        let mut entries = EntryStorage::with_capacity(values.len(), Self::ZERO_V2)?;
+        let mut entries = KVVec::with_capacity(values.len(), GFP_KERNEL_ACCOUNT)?;
         for entry in values {
             Self::validate(entry)?;
-            entries.push(Self::wrap(*entry))?;
+            entries.push(Self::wrap(*entry), GFP_KERNEL_ACCOUNT)?;
         }
         Ok(Self { entries, has_scs: false, mesh_class: 0 })
     }
@@ -140,7 +64,7 @@ impl Programs {
         let stride = size_of::<uapi::drm_asahi_render_program_v2>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
         let count = bytes.len() / stride;
-        let mut entries = EntryStorage::with_capacity(count, Self::ZERO_V2)?;
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
         let mut stage_scs = [StageScratch::NONE; 2];
         let mut has_scs = false;
         let mut uses_mesh = false;
@@ -181,7 +105,7 @@ impl Programs {
             }
             uses_mesh |= mesh;
             uses_task |= task;
-            entries.push(entry)?;
+            entries.push(entry, GFP_KERNEL_ACCOUNT)?;
         }
         let mesh_class = if uses_task { 2 } else if uses_mesh { 1 } else { 0 };
         Ok(Self { entries, has_scs, mesh_class })
@@ -222,7 +146,7 @@ impl Programs {
     #[inline(never)]
     fn compute_stage_scs(&self) -> Result<[StageScratch; 2]> {
         let mut stages = [StageScratch::NONE; 2];
-        for e in self.entries.as_slice() {
+        for e in &self.entries {
             if e.scs_layout == 0 { continue; }
             let next = StageScratch {
                 scratch: ScratchRequest::new(e.scs_layout)?,
@@ -249,7 +173,7 @@ impl Programs {
         mut demand: RenderDemand,
         mut stages: [RenderDemand; 2],
     ) -> Result<(RenderDemand, [RenderDemand; 2])> {
-        for e in self.entries.as_slice() {
+        for e in &self.entries {
             let entry = &e.legacy;
             if entry.stage == 0 {
                 let storage = VertexStorage {
@@ -484,10 +408,10 @@ mod tests {
         let stride = size_of::<uapi::drm_asahi_render_program>();
         let bytes = largest(stride);
         let programs = Programs::parse(&bytes).unwrap();
-        assert_eq!(programs.entries.as_slice().len(), bytes.len() / stride);
+        assert_eq!(programs.entries.len(), bytes.len() / stride);
         // Widened to the v2 records: larger than the command that carried them.
         assert!(
-            programs.entries.as_slice().len() * size_of::<uapi::drm_asahi_render_program_v2>()
+            programs.entries.len() * size_of::<uapi::drm_asahi_render_program_v2>()
                 > u16::MAX as usize
         );
         assert_eq!(Programs::parse(&bytes[..stride + 1]).err(), Some(EINVAL));
@@ -498,10 +422,7 @@ mod tests {
     fn the_largest_v2_render_table_parses() {
         let stride = size_of::<uapi::drm_asahi_render_program_v2>();
         let bytes = largest(stride);
-        assert_eq!(
-            Programs::parse_v2(&bytes).unwrap().entries.as_slice().len(),
-            bytes.len() / stride
-        );
+        assert_eq!(Programs::parse_v2(&bytes).unwrap().entries.len(), bytes.len() / stride);
         assert_eq!(Programs::parse_v2(&bytes[..stride - 1]).err(), Some(EINVAL));
     }
 
@@ -522,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn small_tables_stay_inline_and_spill_above_two() {
+    fn single_compute_stays_inline_and_render_metadata_tracks_tables() {
         let c_stride = size_of::<uapi::drm_asahi_compute_program>();
         let threads = core::mem::offset_of!(uapi::drm_asahi_compute_program, threads);
         let mut c_bytes = KVVec::new();
@@ -544,14 +465,11 @@ mod tests {
         let mut r_bytes = KVVec::new();
         r_bytes.extend_with(r_stride * 3, 0, GFP_KERNEL).unwrap();
         let r1 = Programs::parse_v2(&r_bytes[..r_stride]).unwrap();
-        assert!(matches!(r1.entries, EntryStorage::Inline { len: 1, .. }));
+        assert_eq!(r1.entries.len(), 1);
         assert_eq!(r1.mesh_class(), 0);
         assert!(!r1.uses_mesh());
         assert!(!r1.uses_task());
-        let r2 = Programs::parse_v2(&r_bytes[..r_stride * 2]).unwrap();
-        assert!(matches!(r2.entries, EntryStorage::Inline { len: 2, .. }));
         let r3 = Programs::parse_v2(&r_bytes).unwrap();
-        assert!(matches!(r3.entries, EntryStorage::Heap(_)));
-        assert_eq!(r3.entries.as_slice().len(), 3);
+        assert_eq!(r3.entries.len(), 3);
     }
 }
