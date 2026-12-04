@@ -427,6 +427,7 @@ struct apple_dcp_hw_data {
     u8 firmware_dma_bits;
     /* Set in the T6030/T6031/T8122 profiles, not read by dcp_apply_dt_profile(). */
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
+    bool no_fw27_panel_pq;
     const struct dcp_s2r_layout *s2r_layout;
 };
 struct apple_dcp {
