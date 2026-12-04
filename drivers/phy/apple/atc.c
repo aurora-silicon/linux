@@ -5728,13 +5728,13 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 		return -EOPNOTSUPP;
 	guard(mutex)(&atcphy->lock);
 	/*
-	 * The T8132 ATC domain goes off at runtime unless the PHY is in a CIO
-	 * mode, and leaving one stops the tunnel clock (atcphy_configure_t8132()):
-	 * outside one there is nothing to stop and no register to touch.
+	 * An idle-power-off ATC domain goes off at runtime unless the PHY is in
+	 * a CIO mode, and leaving one stops the tunnel clock: outside one there
+	 * is nothing to stop and no register to touch.
 	 */
 	if (atcphy->cio_sleep.changed && !atcphy->cio_sleep.restored)
 		return -EBUSY;
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
+	if ((atcphy->hw->gen == ATCPHY_GENERATION_T8132 || atcphy->idle_rpm) &&
 	    atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
 	    atcphy->mode != APPLE_ATCPHY_MODE_TBT) {
 		if (rate)
@@ -8587,8 +8587,11 @@ static int atcphy_probe_power_domains(struct apple_atcphy *atcphy)
  * neither the domain itself nor all of its parent domains carry
  * apple,always-on (where ps_atcN_usb has ps_atcN_usb_aon plus ps_atcN_common,
  * idle power-off drops ps_atcN_common while ps_atcN_usb_aon stays on for DWC3).
+ * A DP-only PHY attaches directly to ps_atcN_common, whose parent is an
+ * always-on SoC fabric bus, so the domain itself lacking apple,always-on
+ * suffices.
  */
-static bool atcphy_pd_can_power_off(const struct device_node *np)
+static bool atcphy_pd_can_power_off(const struct device_node *np, bool dp_only)
 {
 	struct device_node *pd_np __free(device_node) = of_parse_phandle(np, "power-domains", 0);
 	struct of_phandle_iterator it;
@@ -8597,6 +8600,8 @@ static bool atcphy_pd_can_power_off(const struct device_node *np)
 
 	if (!pd_np || of_property_read_bool(pd_np, "apple,always-on"))
 		return false;
+	if (dp_only)
+		return true;
 	of_for_each_phandle(&it, err, pd_np, "power-domains", "#power-domain-cells", -1) {
 		has_parents = true;
 		if (!of_property_read_bool(it.node, "apple,always-on")) {
@@ -8616,14 +8621,15 @@ static bool atcphy_pd_can_power_off(const struct device_node *np)
  * hierarchy allows power-off.
  */
 static bool atcphy_can_idle_power_off(const struct atcphy_hw *hw,
-				      const struct device_node *np)
+				      const struct device_node *np,
+				      bool dp_only)
 {
 	if (!hw->restore_after_pd_off)
 		return false;
 	if (!hw->idle_power_off &&
 	    !of_property_read_bool(np, "apple,idle-power-off"))
 		return false;
-	return atcphy_pd_can_power_off(np);
+	return atcphy_pd_can_power_off(np, dp_only);
 }
 
 static void atcphy_sleep_finish_work(struct work_struct *work);
@@ -8698,7 +8704,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	 * hierarchy may let it drop. Before the PHYs are created, so that they
 	 * follow runtime PM too.
 	 */
-	if (followed && atcphy_can_idle_power_off(atcphy->hw, dev->of_node)) {
+	if (followed && atcphy_can_idle_power_off(atcphy->hw, dev->of_node, atcphy->dp_only)) {
 		pm_runtime_set_autosuspend_delay(dev, ATCPHY_AUTOSUSPEND_MS);
 		pm_runtime_use_autosuspend(dev);
 		ret = devm_pm_runtime_set_active_enabled(dev);

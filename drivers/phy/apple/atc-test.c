@@ -1539,45 +1539,63 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8103);
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy1-t8112-capable");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
-	/* T8122 uses the same DT opt-in as T8103. */
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
+	/* T8122 and T6030 use the same DT opt-in as T8103. */
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np, false));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, np, false));
 	/* Variants without state restoration never idle-power-off even if DT asks. */
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8152, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8152, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103-legacy");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np, false));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103-aon");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8132");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8132);
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
 
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8103, NULL));
+	/* T6030 DP-only PHY attaches directly to ps_atc3_common under always-on ps_lw30. */
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t6030);
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, true));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
+
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp-aon");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, true));
+
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8103, NULL, false));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, NULL, true));
 }
 
 static struct kunit_case atcphy_mux_test_cases[] = {
