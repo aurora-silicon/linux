@@ -532,7 +532,7 @@ impl HoldCause {
 }
 
 /// Engine statistics, printed by `aurora-g16/stats`.
-#[derive(Default, Zeroable)]
+#[derive(Zeroable)]
 pub(crate) struct Stats {
     pub(crate) pub_ns: u64,
     pub(crate) idle_from_ns: u64,
@@ -605,7 +605,7 @@ pub(crate) struct Stats {
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
 /// (`Debug1`); printed as the `prof:` line of `aurora-g16/stats`. A measurement aid: nothing is
 /// timed while the flag is off.
-#[derive(Default, Zeroable)]
+#[derive(Zeroable)]
 pub(crate) struct Prof {
     /// Published prefixes timed.
     pub(crate) prefixes: u64,
@@ -993,7 +993,7 @@ impl Firmware {
             stage[sizes::render_stage(pair, 1)] = render.user_stamp[1].r32(0)?;
         }
         for (p, compute) in self.graph.compute.iter().enumerate() {
-            stage[2 + p] = compute.fw_stamp.r32(0)?;
+            stage[2 + p] = compute.user_stamp.r32(0)?;
         }
         Ok(stage)
     }
@@ -1322,28 +1322,44 @@ impl Firmware {
                 complete(done, &job, Err(ECANCELED));
                 continue;
             }
-            // A VM whose render pass slots were all quarantined, or that cannot acquire a
-            // physical PB allocator slot because the alternate slot is quarantined and the
-            // active slot belongs to another VM, cannot render again: cancel its queue
-            // immediately instead of spinning on EAGAIN and stalling unrelated compute.
+            // A VM whose render pass slots were all quarantined cannot render again: cancel its
+            // queue immediately instead of spinning on EAGAIN and stalling unrelated compute.
+            // One left without a physical PB allocator slot it can take (its alternate slot
+            // quarantined, its active slot not yet displaced) first gets a recovery slot, also
+            // for a render accepted before the quarantine; it is cancelled if none can be added.
             if class_error.is_none()
                 && matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
-                && (job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
-                    self.pools.exhausted_for_mask_mode(
-                        &job.vm,
-                        mask,
-                        home,
-                        job.resources.render_scs(),
-                    )
-                }) || job
+            {
+                let passes_gone = job
                     .resources
                     .render_passes()
-                    .is_ok_and(|n| self.slots.render_exhausted_within(n)))
-            {
-                self.engine.unpend(&job);
-                let _ = job.mark_terminal_retired();
-                complete(done, &job, Err(ECANCELED));
-                continue;
+                    .is_ok_and(|n| self.slots.render_exhausted_within(n));
+                let pb_stranded = !passes_gone
+                    && job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
+                        self.pools.exhausted_for_mask_mode(
+                            &job.vm,
+                            mask,
+                            home,
+                            job.resources.render_scs(),
+                        )
+                    });
+                if pb_stranded {
+                    match job.resources.pb_stranded(&job.vm) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            self.engine.handoff_avoid_pipes = 0;
+                            self.engine.handoff_avoid_pairs = 0;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if passes_gone || pb_stranded {
+                    self.engine.unpend(&job);
+                    let _ = job.mark_terminal_retired();
+                    complete(done, &job, Err(ECANCELED));
+                    continue;
+                }
             }
             if let Some((class, error)) = class_error {
                 self.mark_class_unavailable(class, error);
@@ -2270,19 +2286,20 @@ impl Firmware {
         Ok(waits)
     }
 
-    /// Once per publication pass, before anything is posted. A compute UMA manager left bound
-    /// under the in-flight hold keeps its allocator cursors only in the hardware
-    /// (`Slots::bind_compute_uma`), so a GPU power-off drops them.
+    /// Once per publication pass, before anything is posted. The firmware saves a compute UMA
+    /// manager's allocator cursors into its record when it drains (`Slots::bind_compute_uma`).
+    /// A GPU power-off between its jobs still makes the host rebuild the record rather than rely
+    /// on that save.
     ///
-    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false),
-    /// the GPU cannot lose a bound manager while idle: nothing is invalidated here, and only a
-    /// system sleep or a recovery invalidates. When the firmware may power the GPU off on its
-    /// own, there is no qualified witness of a power loss yet (such as a firmware power-loss
-    /// generation, or a power hold spanning this check through the firmware's consumption of
-    /// the next kick). So every pass that finds nothing in flight, after retiring what it can,
-    /// with a shared manager held, invalidates them all, and their next commands rebuild their
-    /// records. A flight in flight keeps the GPU busy, so a pass with work in flight
-    /// invalidates nothing, nor does one while no shared manager is held (render-only work).
+    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false)
+    /// nothing is invalidated here, and only a system sleep or a recovery invalidates. When the
+    /// firmware may power the GPU off on its own, there is no qualified witness of a power loss
+    /// yet (such as a firmware power-loss generation, or a power hold spanning this check through
+    /// the firmware's consumption of the next kick). So every pass that finds nothing in flight,
+    /// after retiring what it can, with a shared manager used since the last invalidation,
+    /// invalidates them all, and their next commands rebuild their records. A flight in flight
+    /// keeps the GPU busy, so a pass with work in flight invalidates nothing, nor does one
+    /// without shared compute (render-only work).
     fn note_gpu_idle_if_any(&mut self) {
         if !self.session.idle_power_off()
             || !self.engine.flights.is_empty()
@@ -2362,7 +2379,7 @@ impl Firmware {
             let allowed = if p == 0 {
                 slot_mask
             } else {
-                slot_mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+                slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
             };
             if allowed == 0 || self.slots.compute_exhausted_in_mask(allowed) {
                 continue;
@@ -2380,7 +2397,7 @@ impl Firmware {
     fn has_compute_pipe_for_vm(
         &self,
         vm: &Arc<super::vm::VmState>,
-        slot_mask: u32,
+        slot_mask: u64,
         rt_compute: bool,
     ) -> bool {
         let avoid = self.engine.handoff_avoid_pipes;
@@ -2424,7 +2441,7 @@ impl Firmware {
         &self,
         vm: &Arc<super::vm::VmState>,
         pipe: usize,
-        slot_mask: u32,
+        slot_mask: u64,
     ) -> Option<usize> {
         let mut active_same = [0usize; sizes::COMPUTE_PIPES];
         let mut active_other = [false; sizes::COMPUTE_PIPES];
@@ -2477,7 +2494,7 @@ impl Firmware {
         queue: &Arc<super::queue::QueueState>,
         vm: &Arc<super::vm::VmState>,
         waits: [Option<WaitTarget>; sizes::COMPUTE_PIPES],
-        slot_mask: u32,
+        slot_mask: u64,
         rt_compute: bool,
         heavy_compute: bool,
     ) -> Option<usize> {
@@ -2604,7 +2621,7 @@ impl Firmware {
             }
             None
         };
-        let has_secondary = (slot_mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
+        let has_secondary = (slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
         let prefer_secondary = has_secondary && active_other.iter().any(|&a| a);
         if vm_active_pipes < sizes::MAX_VM_COMPUTE_PIPES {
             if let Some(p) = pick_idle(prefer_secondary) {
@@ -3559,15 +3576,15 @@ impl Firmware {
                     if f.claims.slot_count != 0 {
                         let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
                         shared.submitted.store(tail_sub, Ordering::Release);
-                        // The in-flight hold keeps the manager bound between its jobs: *counter
-                        // stays one past the submissions, so the firmware does not save and
-                        // unbind the manager when this command finishes, and its next job finds
-                        // the cursors still in the hardware (`Slots::bind_compute_uma`).
-                        // `retire_oldest` writes the counter back once the manager drained, so
-                        // an idle manager's counter equals COMPLETED, as in the macOS 26B123
-                        // procs-d8 snapshot (all eight managers). `prefix_compute` reserved the
-                        // count.
-                        shared.counter.w64(0, tail_sub.saturating_add(1))?;
+                        // *counter is the submission count. A later queued command keeps the
+                        // manager bound; its last command completes with COMPLETED equal to
+                        // *counter, so the firmware saves and unbinds it. Never hold the counter
+                        // past the submissions: that leaves a drained manager bound after its VM
+                        // is idle or gone, and the slot's next user (a private SCS unit, or
+                        // another VM) then displaces it without a save (linux#3707). An idle
+                        // manager's counter equals COMPLETED on macOS 26B123 too (procs-d8
+                        // snapshot, all eight managers).
+                        shared.counter.w64(0, tail_sub)?;
                     }
                 } else {
                     for m in 0..f.claims.slot_count as usize {
@@ -3803,8 +3820,6 @@ impl Firmware {
             let base = shared.submitted.load(Ordering::Acquire);
             pf.uma_delta = pf.uma_delta.checked_add(1).ok_or(EOVERFLOW)?;
             let submitted = base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?;
-            // Room for the in-flight hold on top of this submission (publication below).
-            submitted.checked_add(1).ok_or(EOVERFLOW)?;
             (
                 base,
                 submitted,

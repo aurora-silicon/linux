@@ -8,6 +8,7 @@
 
 #include "dcp-fabric-core.h"
 #include "dcp-fabric-effects.h"
+#include "dcp-hdmi.h"
 #include "dcp-fabric-session.h"
 #include "dcp-relink.h"
 
@@ -2115,6 +2116,28 @@ static void fabric_per_dpin_slot_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_slot(&port, 3, true), -EBUSY);
 }
 
+/* A pipeline whose services are gone never takes a direct DP-alt stream. */
+static void fabric_direct_services_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+
+	/* Pipeline 1 would win, also as the port's last one. */
+	fabric_init(&f, false);
+	f.port[0].preferred = &f.route[0][1];
+	f.pipeline[1].services_ready = false;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    &f.route[0][0]);
+	/* Its peer drives another display: the stream waits. */
+	f.pipeline[0].owned = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    NULL);
+	/* A modeset does not move the stream there either. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][0], &f.route[0][1],
+					  NULL, NULL, false, &f.policy),
+			DCP_FABRIC_FOLLOW_REFUSE);
+}
+
 /* A tunnel-only route never takes a direct DP-alt stream. */
 static void fabric_tunnel_only_test(struct kunit *test)
 {
@@ -2558,6 +2581,194 @@ static void relink_stamp_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_relink_unplug(&s, 1, 3));
 }
 
+/* Stand-ins for the HDMI and Type-C connectors; only their identity counts. */
+static char hdmi_sink_obj, typec_sink_obj;
+#define HDMI_SINK ((struct apple_connector *)&hdmi_sink_obj)
+#define TYPEC_SINK ((struct apple_connector *)&typec_sink_obj)
+
+/* The DCP drives its HDMI display, attachment generation 4. */
+static const struct dcp_hdmi_attachment hdmi_on = { .sink = HDMI_SINK, .generation = 4 };
+
+/*
+ * J473 after DPMS on, in ms from dcp_poweron(): the converter's HPD falls at
+ * 590 and is back at 2205 (2706 debounced); DCP reports the display unplugged
+ * at 10730 and plugged again at 11236.
+ */
+static void hdmi_blink_open(struct dcp_hdmi_blink *b, unsigned long t)
+{
+	dcp_hdmi_blink_reset(b);
+	dcp_hdmi_blink_poweron(b, t);
+	dcp_hdmi_blink_hpd(b, false, relink_ms(t, 590));
+	dcp_hdmi_blink_hpd(b, true, relink_ms(t, 2706));
+}
+
+/* A blink shorter than the hold after power-on: no unplug is reported. */
+static void hdmi_blink_replug_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	/* HPD high one debounce later: keep holding. */
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11230), &hdmi_on),
+			DCP_HDMI_BLINK_WAIT);
+	/* DCP's second unplug of the same bounce is the same hold. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 11235), &hdmi_on));
+	/* Its replug ends it, once: the connector stayed connected. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11736), &hdmi_on),
+			DCP_HDMI_BLINK_NONE);
+	/* The window was used up: a later unplug is reported at once. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 11800), &hdmi_on));
+}
+
+/* HPD that is low after the debounce interval: the unplug is reported. */
+static void hdmi_blink_unplug_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	/* HPD never came back after the power-on: nothing is held. */
+	dcp_hdmi_blink_reset(&b);
+	dcp_hdmi_blink_poweron(&b, t);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, 590));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+
+	/* Held, then unplugged for real: reported one debounce later. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0,
+						   relink_ms(t, 10730 + DCP_HDMI_HPD_DEBOUNCE_MS),
+						   &hdmi_on),
+			DCP_HDMI_BLINK_REPORT);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+
+	/* A failed HPD read cannot show the display is there. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, -EIO, relink_ms(t, 11230), &hdmi_on),
+			DCP_HDMI_BLINK_REPORT);
+
+	/* HPD high but DCP never plugs the display again: bounded by the hold. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1,
+						   relink_ms(t, 10730 + DCP_HDMI_HOLD_MS - 100),
+						   &hdmi_on),
+			DCP_HDMI_BLINK_WAIT);
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1,
+						   relink_ms(t, 10730 + DCP_HDMI_HOLD_MS),
+						   &hdmi_on),
+			DCP_HDMI_BLINK_REPORT);
+}
+
+/* Outside the window after a power-on, DCP's unplugs are reported as before. */
+static void hdmi_blink_window_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	/* No power-on seen. */
+	dcp_hdmi_blink_reset(&b);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, 590));
+	dcp_hdmi_blink_hpd(&b, true, relink_ms(t, 2706));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+
+	/* A blink that starts the hold interval after the power-on or later. */
+	dcp_hdmi_blink_reset(&b);
+	dcp_hdmi_blink_poweron(&b, t);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, DCP_HDMI_HOLD_MS));
+	dcp_hdmi_blink_hpd(&b, true, relink_ms(t, DCP_HDMI_HOLD_MS + 2000));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b,
+						       relink_ms(t, DCP_HDMI_HOLD_MS + 4000),
+						       &hdmi_on));
+
+	/* An unplug the hold interval after the blink ended. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b,
+						       relink_ms(t, 2706 + DCP_HDMI_HOLD_MS),
+						       &hdmi_on));
+
+	/* HPD fell again after the window opened: that one is real. */
+	hdmi_blink_open(&b, t);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, 12000));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 12100), &hdmi_on));
+
+	/* A later power-on keeps the window of the earlier blink open. */
+	hdmi_blink_open(&b, t);
+	dcp_hdmi_blink_poweron(&b, relink_ms(t, 5000));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+
+	/* Jiffies 0 still opens a window. */
+	hdmi_blink_open(&b, 0);
+	KUNIT_EXPECT_NE(test, b.poweron, 0UL);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(0, 10730), &hdmi_on));
+}
+
+/*
+ * A held unplug across a route handover: the HDMI display yields, a Type-C
+ * display takes the DCP. Neither the deferred check nor a later replug may
+ * touch the Type-C sink or end anything for it.
+ */
+static void hdmi_blink_handover_test(struct kunit *test)
+{
+	static const struct dcp_hdmi_attachment yielded = { };
+	static const struct dcp_hdmi_attachment typec = { .sink = TYPEC_SINK,
+							  .generation = 5 };
+	static const struct dcp_hdmi_attachment hdmi_again = { .sink = HDMI_SINK,
+							       .generation = 6 };
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	/* Held, then the HDMI display yields (no sink) and Type-C binds. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11230), &yielded),
+			DCP_HDMI_BLINK_NONE);
+	KUNIT_EXPECT_EQ(test, b.held, 0UL);
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0, relink_ms(t, 11730), &typec),
+			DCP_HDMI_BLINK_NONE);
+	/* The Type-C display's plug is its own, not the end of the hold. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &typec));
+	/* Its unplug is reported at once: the window was the HDMI display's. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 12000), &typec));
+
+	/* Type-C binds straight away: the deferred check reports nothing. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0, relink_ms(t, 11230), &typec),
+			DCP_HDMI_BLINK_NONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &typec));
+
+	/* The firmware's replug arrives after the handover: nothing retires. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &typec));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11230), &typec),
+			DCP_HDMI_BLINK_NONE);
+
+	/* HDMI back on a new attachment: the old hold does not carry over. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_again));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 11000), &hdmi_again));
+
+	/* The explicit drop on yield or rebind. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_drop(&b));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_drop(&b));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0, relink_ms(t, 11230), &hdmi_on),
+			DCP_HDMI_BLINK_NONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+
+	/* No HDMI sink driven: nothing is held in the first place. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &yielded));
+}
+
 /*
  * T6050's limit on merged modes, on its four external engines (one of them an
  * unrouted peer): a display that needs a pair gets it alone and with one other
@@ -2661,12 +2872,17 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(relink_budget_test),
 	KUNIT_CASE(relink_disabled_test),
 	KUNIT_CASE(relink_stamp_test),
+	KUNIT_CASE(hdmi_blink_replug_test),
+	KUNIT_CASE(hdmi_blink_unplug_test),
+	KUNIT_CASE(hdmi_blink_window_test),
+	KUNIT_CASE(hdmi_blink_handover_test),
 	KUNIT_CASE(fabric_t6030_dual_policy_test),
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),
 	KUNIT_CASE(fabric_t6030_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),
+	KUNIT_CASE(fabric_direct_services_test),
 	KUNIT_CASE(fabric_tunnel_only_test),
 	KUNIT_CASE(fabric_tunnel_only_first_test),
 	KUNIT_CASE(fabric_reclaim_transaction_test),

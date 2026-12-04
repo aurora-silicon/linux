@@ -9751,6 +9751,21 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.restore_after_pd_off = true,
 };
 
+static const struct atcphy_hw atcphy_hw_t6030 = {
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8103,
+	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
+	.has_usb4 = true,
+	.dp_t8122 = true,
+	.park_pipe_unlocked = true,
+	.park_dummy_phy = true,
+	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
+};
+
 static const struct atcphy_hw atcphy_hw_t8132 = {
 	.gen = ATCPHY_GENERATION_T8132,
 	.usb2_only = true,
@@ -9832,6 +9847,7 @@ static const struct atcphy_hw atcphy_hw_t8152 = {
 
 static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
+	{ .compatible = "apple,t6030-atcphy", .data = &atcphy_hw_t6030 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
 	{ .compatible = "apple,t8132-atcphy", .data = &atcphy_hw_t8132 },
 	{ .compatible = "apple,t8142-atcphy", .data = &atcphy_hw_t8142 },

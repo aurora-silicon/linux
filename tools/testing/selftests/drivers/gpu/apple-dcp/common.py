@@ -102,7 +102,7 @@ def classic_unit(unit):
             unit = 'struct apple_dcp_afkep { void *wq; };\n' + unit
         for name, expression in (('afk_host_idle', '1'), ('iomfb_ext26_retain_epoch', '0'),
                 ('apple_rtkit_flush_rx', '((void)0)'), ('flush_workqueue', '((void)0)'),
-                ('flush_work', '((void)0)'), ('queue_work', '0'),
+                ('flush_work', '((void)0)'), ('queue_work', '((void)0)'),
                 ('dcp_modes_begin_attachment', '((void)0)')):
             if name + '(' in unit and not re.search(r'^(?:static )?[^\n;]+\b' + name + r'\([^;]*\)\s*\{', unit, re.M):
                 unit = '#define ' + name + '(...) ' + expression + '\n' + unit

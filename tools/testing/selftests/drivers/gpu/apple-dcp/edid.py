@@ -1148,7 +1148,10 @@ static void schedule_work(struct work_struct *w) { queue_work(w->fn==hotplug_fn?
 static struct mutex *guard_lock(struct mutex *m) { mutex_lock(m); return m; }
 static void guard_unlock(struct mutex **m) { if(*m) mutex_unlock(*m); }
 #define guard(kind) struct mutex * __attribute__((cleanup(guard_unlock))) _guard = guard_lock
-#define scoped_guard(kind,l) for(struct mutex *_scoped __attribute__((cleanup(guard_unlock)))=guard_lock(l);_scoped;mutex_unlock(_scoped),_scoped=NULL)
+#define scoped_guard(kind, l) \
+    for (bool once = true; once; once = false) \
+        for (struct mutex *_scoped __attribute__((cleanup(guard_unlock))) = guard_lock(l); \
+             once; once = false)
 #define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
 #define DCP_FIRMWARE_V_14_7_TEMPLATE (DCP_FIRMWARE_H17P + 2)
 static bool dcp_has_panel(struct apple_dcp *d) { (void)d; return false; }
