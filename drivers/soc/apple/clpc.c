@@ -2011,7 +2011,9 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 	struct apple_clpc *clpc = dev_get_drvdata(dev);
 	bool high = clpc->high_power && profile == PLATFORM_PROFILE_PERFORMANCE;
 	bool low = clpc->low_power_notice && profile == PLATFORM_PROFILE_LOW_POWER;
+	bool low_profile = profile == PLATFORM_PROFILE_LOW_POWER;
 	bool need_work;
+	unsigned int i;
 
 	mutex_lock(&clpc->sample_lock);
 	/*
@@ -2029,7 +2031,12 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		}
 	}
 	WRITE_ONCE(clpc->profile, profile);
-	WRITE_ONCE(clpc->low_power, profile == PLATFORM_PROFILE_LOW_POWER);
+	if (low_profile != clpc->low_power) {
+		WRITE_ONCE(clpc->low_power, low_profile);
+		for (i = 0; i < clpc->nr_clusters; i++)
+			clpc->clusters[i].max_khz = 0;
+		clpc->power_mw = -1;
+	}
 	/* Apply profile ceilings right away so userspace sees the change immediately. */
 	clpc->power_next = jiffies;
 	if (!READ_ONCE(clpc->stopped) && clpc->low_power_khz) {
@@ -3794,6 +3801,56 @@ static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 	kref_put(&gpu->ref, apple_clpc_gpu_free);
 }
 
+static void apple_clpc_profile_reset_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
+	clpc->nr_clusters = 2;
+	clpc->stopped = true;
+	dev_set_drvdata(&dev, clpc);
+
+	/* Entering low-power resets stale ceilings and cached power reading. */
+	clpc->clusters[0].max_khz = 3936000;
+	clpc->clusters[1].max_khz = 2808000;
+	clpc->power_mw = 15800;
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
+	KUNIT_EXPECT_TRUE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+
+	/* Redundant low-power set preserves active stepped ceiling and power reading. */
+	clpc->clusters[0].max_khz = 1800000;
+	clpc->power_mw = 15500;
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
+	KUNIT_EXPECT_TRUE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 1800000u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, 15500);
+
+	/* Leaving low-power clears ceilings and cached power reading. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+
+	/* Switching between non-low-power profiles leaves state untouched. */
+	clpc->clusters[0].max_khz = 3936000;
+	clpc->power_mw = 14000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 3936000u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, 14000);
+
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3802,6 +3859,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
 	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),
+	KUNIT_CASE(apple_clpc_profile_reset_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {
