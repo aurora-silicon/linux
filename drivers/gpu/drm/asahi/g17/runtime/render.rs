@@ -1619,6 +1619,26 @@ impl Registry {
             )
         })
     }
+    /// A pair of `owner` other than `slot` holds a render that has not retired, or one parked
+    /// for replay, resident or lent out: a render published on `slot` can then wait for it
+    /// through a compute command or an attachment overlap.
+    pub(in crate::g17) fn sibling_render_in_flight(&self, slot: u8, owner: u64) -> bool {
+        self.render
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| {
+                entry.as_ref().is_some_and(|entry| {
+                    index != usize::from(slot)
+                        && entry.reservation.owner == owner
+                        && entry.pair.as_ref().map_or(
+                            (entry.preparing.is_some() || entry.growing)
+                                && (entry.borrowed_active || entry.borrowed_replay.is_some()),
+                            |pair| pair.in_flight(),
+                        )
+                })
+            })
+    }
     pub(in crate::g17) fn retain_render_completions(&mut self, masks: [u64; 2]) -> [u64; 2] {
         let mut matched = [0u64; 2];
         for entry in self.render.entries.iter_mut().flatten() {
