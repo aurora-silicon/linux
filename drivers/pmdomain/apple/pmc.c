@@ -155,6 +155,7 @@ struct apple_pmc {
 	u32 dvmr_bits;
 	u32 dvmr_mask;
 	bool dvmr_active;
+	bool dvmr_dirty;
 	struct list_head domains;
 	struct dentry *debugfs;
 	/* Cooling state of the DCS limit: 0 is none, dcs_max holds DCS at 0. */
@@ -838,10 +839,23 @@ static u32 apple_pmc_dvmr_compute_mask_locked(struct apple_pmc *pmc)
 	return mask;
 }
 
+static u32 apple_pmc_dvmr_status_read(struct apple_pmc *pmc)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmc_dvmr_status_read, pmc);
+#endif
+	return readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+}
+
 /*
- * Caller holds pmc->lock. Exact T8132 writeDVMRReg sequence: write the new
- * active display bitmask, poll status BIT(0) until clear, re-read the mask,
- * and write its population count.
+ * Caller holds pmc->lock. Exact T8132 writeDVMRReg sequence: wait for any
+ * prior busy transition to clear, write the new active display bitmask, poll
+ * status BIT(0) until clear, re-read the mask, and write its population count.
+ *
+ * Once DVMR_CTL has been written, hardware may latch the new mask even if the
+ * subsequent busy poll times out; mark DVMR active and dirty before writing so
+ * later transitions, resume, and release always reconcile both registers rather
+ * than relying on a stale shadow.
  */
 static int apple_pmc_dvmr_write_locked(struct apple_pmc *pmc, u32 mask)
 {
@@ -851,11 +865,24 @@ static int apple_pmc_dvmr_write_locked(struct apple_pmc *pmc, u32 mask)
 	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
 		return 0;
 
+	ret = read_poll_timeout_atomic(apple_pmc_dvmr_status_read, val,
+				       !(val & APPLE_PMC_DVMR_BUSY),
+				       APPLE_PMC_DVMR_POLL_US,
+				       APPLE_PMC_DVMR_TIMEOUT_US, false, pmc);
+	if (ret) {
+		dev_warn_ratelimited(pmc->dev,
+				     "DVMR busy before mask %#x write (status %#x)\n",
+				     mask, val);
+		return ret;
+	}
+
+	pmc->dvmr_active = true;
+	pmc->dvmr_dirty = true;
 	writel(mask, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
-	ret = readl_poll_timeout_atomic(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS,
-					val, !(val & APPLE_PMC_DVMR_BUSY),
-					APPLE_PMC_DVMR_POLL_US,
-					APPLE_PMC_DVMR_TIMEOUT_US);
+	ret = read_poll_timeout_atomic(apple_pmc_dvmr_status_read, val,
+				       !(val & APPLE_PMC_DVMR_BUSY),
+				       APPLE_PMC_DVMR_POLL_US,
+				       APPLE_PMC_DVMR_TIMEOUT_US, false, pmc);
 	if (ret) {
 		dev_warn_ratelimited(pmc->dev,
 				     "DVMR mask %#x busy timeout (status %#x)\n",
@@ -864,6 +891,8 @@ static int apple_pmc_dvmr_write_locked(struct apple_pmc *pmc, u32 mask)
 	}
 	cur = readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
 	writel(hweight32(cur), pmc->dvmr_pop);
+	pmc->dvmr_mask = cur;
+	pmc->dvmr_dirty = false;
 
 	return 0;
 }
@@ -877,11 +906,21 @@ static int apple_pmc_dvmr_restore_locked(struct apple_pmc *pmc)
 	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
 		return 0;
 
+	ret = read_poll_timeout_atomic(apple_pmc_dvmr_status_read, val,
+				       !(val & APPLE_PMC_DVMR_BUSY),
+				       APPLE_PMC_DVMR_POLL_US,
+				       APPLE_PMC_DVMR_TIMEOUT_US, false, pmc);
+	if (ret) {
+		dev_warn_ratelimited(pmc->dev,
+				     "DVMR busy before restore %#x (status %#x)\n",
+				     pmc->saved_dvmr_ctl, val);
+		return ret;
+	}
 	writel(pmc->saved_dvmr_ctl, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
-	ret = readl_poll_timeout_atomic(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS,
-					val, !(val & APPLE_PMC_DVMR_BUSY),
-					APPLE_PMC_DVMR_POLL_US,
-					APPLE_PMC_DVMR_TIMEOUT_US);
+	ret = read_poll_timeout_atomic(apple_pmc_dvmr_status_read, val,
+				       !(val & APPLE_PMC_DVMR_BUSY),
+				       APPLE_PMC_DVMR_POLL_US,
+				       APPLE_PMC_DVMR_TIMEOUT_US, false, pmc);
 	if (ret) {
 		dev_warn_ratelimited(pmc->dev,
 				     "DVMR restore %#x busy timeout (status %#x)\n",
@@ -897,24 +936,18 @@ static int apple_pmc_dvmr_restore_locked(struct apple_pmc *pmc)
 static int apple_pmc_dvmr_apply_locked(struct apple_pmc *pmc, bool force)
 {
 	u32 mask;
-	int ret;
 
 	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
 		return 0;
 
 	mask = apple_pmc_dvmr_compute_mask_locked(pmc);
-	if (!force && !pmc->dvmr_active && !mask)
+	if (!force && !pmc->dvmr_active && !pmc->dvmr_dirty && !mask)
 		return 0;
-	if (!force && pmc->dvmr_active && mask == pmc->dvmr_mask)
+	if (!force && pmc->dvmr_active && !pmc->dvmr_dirty &&
+	    mask == pmc->dvmr_mask)
 		return 0;
 
-	ret = apple_pmc_dvmr_write_locked(pmc, mask);
-	if (!ret) {
-		pmc->dvmr_mask = mask;
-		pmc->dvmr_active = true;
-	}
-
-	return ret;
+	return apple_pmc_dvmr_write_locked(pmc, mask);
 }
 
 /*
@@ -1867,9 +1900,10 @@ static void apple_pmc_release(void *data)
 		writel((readl(boost) & ~pmc->boost_bits) |
 		       (pmc->saved_boost & pmc->boost_bits), boost);
 	}
-	if (pmc->dvmr_active) {
+	if (pmc->dvmr_active || pmc->dvmr_dirty) {
 		apple_pmc_dvmr_restore_locked(pmc);
 		pmc->dvmr_active = false;
+		pmc->dvmr_dirty = false;
 		pmc->dvmr_mask = 0;
 	}
 	pmc->dcs_state = 0;
@@ -2179,10 +2213,11 @@ static const struct apple_pmc_hw apple_pmc_hw_t6050 = {
 /* Caller holds pmc->lock. Re-apply DVMR after deep sleep. */
 static int apple_pmc_dvmr_resume_locked(struct apple_pmc *pmc)
 {
-	if (!pmc->dvmr_ctl || !pmc->dvmr_pop || !pmc->dvmr_active)
+	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
 		return 0;
 
-	return apple_pmc_dvmr_apply_locked(pmc, true);
+	return apple_pmc_dvmr_apply_locked(pmc,
+					   pmc->dvmr_active || pmc->dvmr_dirty);
 }
 
 /*

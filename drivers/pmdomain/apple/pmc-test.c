@@ -959,9 +959,26 @@ static void apple_pmc_test_dvmr_resume_early(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
 }
 
+struct apple_pmc_test_dvmr_busy {
+	bool active;
+	u32 busy_on_ctl;
+};
+
+static u32 apple_pmc_test_dvmr_status_stub(struct apple_pmc *pmc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_pmc_test_dvmr_busy *st = test->priv;
+
+	if (st->active &&
+	    readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL) == st->busy_on_ctl)
+		return APPLE_PMC_DVMR_BUSY;
+
+	return readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+}
+
 /*
- * Busy-stuck DVMR status BIT(0) returns -ETIMEDOUT cleanly without writing
- * popcount and without failing DPMS, then recovers once status clears.
+ * Busy-stuck DVMR status BIT(0) before write returns -ETIMEDOUT without
+ * modifying ctl or popcount and without failing DPMS, then recovers once clear.
  */
 static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
 {
@@ -975,24 +992,29 @@ static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
 	disp0 = apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
 
 	writel(APPLE_PMC_DVMR_BUSY, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+	writel(0xaa, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
 	writel(0x55, pmc->dvmr_pop);
 	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(pmc), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0xaaU);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0x55U);
 
 	/* Clearing busy allows init to complete cleanly. */
 	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
 	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
 	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
 
-	/* DPMS off succeeds even if DVMR times out, and recovers once clear. */
+	/* DPMS off succeeds even if DVMR is busy, and recovers once clear. */
 	writel(APPLE_PMC_DVMR_BUSY, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
 	KUNIT_EXPECT_TRUE(test, disp0->consumer_off);
 	KUNIT_EXPECT_FALSE(test, disp0->dvmr_on);
 	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
 
 	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
@@ -1000,8 +1022,96 @@ static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
 	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0U);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
+}
+
+/*
+ * Post-write busy timeout leaves the new mask latched in DVMR_CTL with the old
+ * popcount. Verify that a subsequent detach back to the old shadow mask still
+ * reconciles both registers instead of skipping on shadow equality.
+ */
+static void apple_pmc_test_dvmr_post_write_timeout(struct kunit *test)
+{
+	struct apple_pmc_test_dvmr_busy st = {};
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *ext0;
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_pmc_dvmr_status_read,
+				   apple_pmc_test_dvmr_status_stub);
+
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/*
+	 * Attach ext0: pre-write poll sees idle, ctl is written to 0x3, then
+	 * post-write busy poll times out leaving ctl=0x3, pop=1, shadow=0x1.
+	 */
+	st.active = true;
+	st.busy_on_ctl = 0x3U;
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_dirty);
+
+	/*
+	 * Once busy clears, detaching ext0 wants mask 0x1 (matching the old
+	 * shadow), but must still rewrite ctl and popcount because dvmr_dirty
+	 * is set.
+	 */
+	st.active = false;
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(ext0, false), 0);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+}
+
+/*
+ * Post-write busy timeout on the very first DVMR write still marks DVMR active
+ * and dirty so driver release restores the saved boot mask and popcount.
+ */
+static void apple_pmc_test_dvmr_first_write_timeout_release(struct kunit *test)
+{
+	struct apple_pmc_test_dvmr_busy st = {};
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_pmc_dvmr_status_read,
+				   apple_pmc_test_dvmr_status_stub);
+
+	pmc->saved_boost = BIT(0);
+	pmc->saved_dvmr_ctl = 0x6U;
+	pmc->saved_dvmr_pop = 2U;
+	writel(0x6U, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
+	writel(2U, pmc->dvmr_pop);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+
+	st.active = true;
+	st.busy_on_ctl = 0x1U;
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(pmc), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_dirty);
+
+	st.active = false;
+	INIT_LIST_HEAD(&pmc->domains);
+	apple_pmc_release(pmc);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x6U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
 }
 
 /* Non-T8132 PMC without DVMR registers is a clean no-op. */
@@ -1096,6 +1206,8 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_dvmr_dpms_off_on),
 	KUNIT_CASE(apple_pmc_test_dvmr_resume_early),
 	KUNIT_CASE(apple_pmc_test_dvmr_busy_timeout),
+	KUNIT_CASE(apple_pmc_test_dvmr_post_write_timeout),
+	KUNIT_CASE(apple_pmc_test_dvmr_first_write_timeout_release),
 	KUNIT_CASE(apple_pmc_test_dvmr_non_t8132),
 	KUNIT_CASE(apple_pmc_test_dvmr_headless),
 	{}
