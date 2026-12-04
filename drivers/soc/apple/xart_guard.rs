@@ -715,7 +715,11 @@ impl<F: ListFile> Guard<F> {
         if key.kind != POLICY_KIND {
             return None;
         }
-        if (self.boot_policy)() && self.boot_policy_rewrites < MAX_BOOT_POLICY_REWRITES {
+        if (self.boot_policy)() {
+            // Never the boot's one window: past the cap it is refused.
+            if self.boot_policy_rewrites >= MAX_BOOT_POLICY_REWRITES {
+                return None;
+            }
             self.boot_policy_rewrites += 1;
             return Some(Rewrite::BootPolicy);
         }
@@ -1325,6 +1329,13 @@ mod tests {
             assert_eq!(guard.take_save_previous(), Some(Rewrite::BootPolicy));
         }
         assert_eq!(guard.check(&a, true), Err(EPERM));
+        // Past the cap, a rewrite in a boot-policy window does not fall
+        // through to the boot's one window either.
+        guard.window = || Some(Rewrite::PolicyChange);
+        assert_eq!(guard.check(&a, true), Err(EPERM));
+        guard.boot_policy = || false;
+        assert_eq!(guard.check(&a, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::PolicyChange));
         Ok(())
     }
 

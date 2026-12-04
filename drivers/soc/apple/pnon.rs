@@ -120,14 +120,11 @@ static_assert!(HEADER_LEN <= 2 * SEP_PAGE && DIGEST_REPLY_LEN <= 2 * SEP_PAGE);
 pub(crate) const PNON_TIMEOUT_MS: u32 = 2000;
 
 /// How long a request that rewrites the policy record gets: each rewrite is
-/// a saved previous value plus a flushed xART write on the host, as for the
-/// keystore's 6 s floor.
-pub(crate) const PNON_REWRITE_TIMEOUT_MS: u32 = 6000;
-
-/// After a request goes unanswered, how long the endpoint takes no other:
-/// the reply header carries no operation, so a late answer would otherwise
-/// be taken as the next request's.
-pub(crate) const PNON_STRAY_DRAIN_MS: u64 = 30_000;
+/// a saved previous value plus a flushed xART write on the host. The
+/// keystore's 6 s floor, plus 30 s for a host stall: an answer within that
+/// is the request's own, and a slow commit simply finishes inside its
+/// window.
+pub(crate) const PNON_REWRITE_TIMEOUT_MS: u32 = 36_000;
 
 /// The request word for `len` out-of-line bytes.
 pub(crate) const fn request_message(len: u32) -> Message {
@@ -300,9 +297,10 @@ pub(crate) struct Exchange {
     /// The caller wants the whole reply, kept in `reply`.
     full: bool,
     reply: KVec<u8>,
-    /// An unanswered request may still be answered until then (boot time,
-    /// ns); 0 when none is.
-    stray_until: u64,
+    /// A request went unanswered and may still be answered. The reply
+    /// header carries no operation, so until its answer comes no other
+    /// request is sent: a late answer would be taken as that one's.
+    stray: bool,
 }
 
 impl Exchange {
@@ -313,32 +311,27 @@ impl Exchange {
             outcome: None,
             full: false,
             reply: KVec::new(),
-            stray_until: 0,
+            stray: false,
         }
     }
 
-    /// Gives up waiting on the exchange; its answer may still come until
-    /// `until`, and no other exchange starts before it does or then.
-    pub(crate) fn abandon(&mut self, until: u64) {
+    /// Gives up waiting on the exchange. Its answer may still come, and no
+    /// other exchange starts until it does: if the enclave never answers,
+    /// the endpoint stays closed until the driver is bound again.
+    pub(crate) fn abandon(&mut self) {
         self.end();
-        self.stray_until = until;
+        self.stray = true;
     }
 
-    /// Whether an abandoned exchange may still be answered at `now`. Once
-    /// its time is up it is forgotten.
-    pub(crate) fn stray_pending(&mut self, now: u64) -> bool {
-        if self.stray_until != 0 && now >= self.stray_until {
-            self.stray_until = 0;
-        }
-        self.stray_until != 0
+    /// Whether an abandoned exchange may still be answered.
+    pub(crate) fn stray_pending(&self) -> bool {
+        self.stray
     }
 
     /// Takes a late answer to the abandoned exchange: `true` if one was
     /// pending, and it no longer is.
-    pub(crate) fn drain_stray(&mut self, now: u64) -> bool {
-        let pending = self.stray_pending(now);
-        self.stray_until = 0;
-        pending
+    pub(crate) fn drain_stray(&mut self) -> bool {
+        core::mem::replace(&mut self.stray, false)
     }
 
     /// Starts an exchange; returns its number. With `full`, the answer's
@@ -507,14 +500,13 @@ impl SepData {
     ///
     /// One request at a time: the endpoint has one reply buffer. After a
     /// request goes unanswered, none is sent (EBUSY) until its late answer
-    /// has arrived or [`PNON_STRAY_DRAIN_MS`] has passed.
+    /// has arrived; if it never does, until the driver is bound again.
     ///
     /// A request that makes the enclave rewrite its policy record (see
-    /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`], holds
-    /// the keystore's exchange lock and runs in the xART guard's boot-policy
-    /// window. The window closes when the wait ends, answered or not: a late
-    /// rewrite is refused, so the request fails in the enclave rather than
-    /// write outside a window the driver controls.
+    /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`] and, for
+    /// all of it, holds the keystore's exchange lock and the xART guard's
+    /// boot-policy window, so a slow request finishes inside its own window
+    /// and no keystore request runs in it.
     pub(crate) fn pnon_call(&self, req: &[u8], full: bool) -> Result<(Outcome, KVec<u8>)> {
         if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
             return Err(EINVAL);
@@ -525,11 +517,7 @@ impl SepData {
         if !self.ool_registered(&self.ool_pnon) {
             return Err(ENODEV);
         }
-        if self
-            .pnon_rx
-            .lock()
-            .stray_pending(crate::shim::boottime_ns())
-        {
+        if self.pnon_rx.lock().stray_pending() {
             return Err(EBUSY);
         }
         let timeout_ms = if rewrites {
@@ -561,9 +549,7 @@ impl SepData {
                 return Ok((outcome, guard.take_reply()));
             }
             if remaining == 0 {
-                let until =
-                    crate::shim::boottime_ns().saturating_add(PNON_STRAY_DRAIN_MS * 1_000_000);
-                guard.abandon(until);
+                guard.abandon();
                 return Ok((Outcome::NoReply, KVec::new()));
             }
             // Uninterruptible, as the other reply waits.
@@ -587,7 +573,7 @@ impl SepData {
             let Some(generation) = rx.current() else {
                 // The late answer to a request given up on: nothing waits
                 // for it, and the endpoint may take requests again.
-                let late = rx.drain_stray(crate::shim::boottime_ns());
+                let late = rx.drain_stray();
                 drop(rx);
                 if late {
                     self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
@@ -865,20 +851,18 @@ mod tests {
     }
 
     #[test]
-    fn an_abandoned_exchange_holds_the_endpoint_until_drained() {
+    fn an_abandoned_exchange_holds_the_endpoint_until_answered() {
         let mut x = Exchange::new();
         let _ = x.begin(true);
-        x.abandon(100);
+        x.abandon();
         // Nothing is waiting, so a late answer cannot complete anything...
         assert_eq!(x.current(), None);
-        // ...and the endpoint is held until it comes or its time is up.
-        assert!(x.stray_pending(99));
-        assert!(x.drain_stray(50));
-        assert!(!x.stray_pending(51));
-        // Time up: forgotten.
-        x.abandon(100);
-        assert!(!x.stray_pending(100));
-        assert!(!x.drain_stray(101));
+        // ...and the endpoint is held until it comes, however long that is.
+        assert!(x.stray_pending());
+        assert!(x.stray_pending());
+        assert!(x.drain_stray());
+        assert!(!x.stray_pending());
+        assert!(!x.drain_stray());
     }
 
     #[test]

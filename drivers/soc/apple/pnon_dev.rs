@@ -112,6 +112,37 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// What the file holds when a request comes in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct State {
+    /// The owner proof succeeded and its context is held.
+    owner: bool,
+    /// A nonce transaction this file opened may be open in the enclave.
+    txn: bool,
+    /// A policy create or re-sign got result 0 in that transaction.
+    signed: bool,
+    /// An earlier request is still unanswered.
+    stray: bool,
+}
+
+/// Whether `op` (already on [`pnon::USER_OPS`]) may be sent now. A request
+/// that changes the enclave's nonce state needs the owner context; the
+/// commit also needs an open transaction this file signed something in.
+fn gate(op: u32, req: &[u8], st: State) -> Result<()> {
+    if st.stray {
+        return Err(EBUSY);
+    }
+    match op {
+        OP_BEGIN_LOCAL | OP_RESET_LOCAL if req.len() != TXN_REQUEST_LEN => Err(EINVAL),
+        OP_COMMIT_LOCAL if !commit_frame_ok(req) => Err(EINVAL),
+        OP_BEGIN_LOCAL | OP_RESET_LOCAL | OP_COMMIT_LOCAL if !st.owner => Err(ENOKEY),
+        _ if needs_owner(op) && !st.owner => Err(ENOKEY),
+        OP_BEGIN_LOCAL if st.txn => Err(EBUSY),
+        OP_COMMIT_LOCAL if !st.txn || !st.signed => Err(EPERM),
+        _ => Ok(()),
+    }
+}
+
 /// What became of a request, in the reply's first word.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +183,7 @@ impl SepData {
     fn pnon_user_call_inner(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
         let op = user_op(req).ok_or(EPERM)?;
         let owner = *self.pnon_owner.lock();
+        gate(op, req, self.pnon_state(owner.is_some()))?;
         if needs_owner(op) {
             let at = marker_place(op, req)?;
             let handle = owner.ok_or(ENOKEY)?;
@@ -164,16 +196,6 @@ impl SepData {
             req[at..at + SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
         } else if contains(req, &OWNER_MARKER) {
             return Err(EINVAL);
-        }
-        match op {
-            OP_BEGIN_LOCAL | OP_RESET_LOCAL if req.len() != TXN_REQUEST_LEN => return Err(EINVAL),
-            OP_BEGIN_LOCAL if owner.is_none() => return Err(ENOKEY),
-            OP_BEGIN_LOCAL if self.pnon_txn.load(Relaxed) => return Err(EBUSY),
-            OP_COMMIT_LOCAL if !commit_frame_ok(req) => return Err(EINVAL),
-            OP_COMMIT_LOCAL if owner.is_none() => return Err(ENOKEY),
-            OP_COMMIT_LOCAL if !self.pnon_txn.load(Relaxed) => return Err(EPERM),
-            OP_COMMIT_LOCAL if !self.pnon_signed.load(Relaxed) => return Err(EPERM),
-            _ => {}
         }
         let (outcome, reply) = self.pnon_call(req, true)?;
         if let Some(handle) = owner {
@@ -199,11 +221,27 @@ impl SepData {
                 (Kind::Reply, reply.len() as u32, reply)
             }
             Outcome::Refused(s) => (Kind::Refused, s, KVec::new()),
-            Outcome::NoReply => (Kind::NoReply, 0, KVec::new()),
+            Outcome::NoReply => {
+                // The enclave may have opened it: release resets it.
+                if op == OP_BEGIN_LOCAL {
+                    self.pnon_signed.store(false, Relaxed);
+                    self.pnon_txn.store(true, Relaxed);
+                }
+                (Kind::NoReply, 0, KVec::new())
+            }
             _ => (Kind::Malformed, 0, KVec::new()),
         };
         dev_dbg!(self.dev, "pnon: op {:#04x}: {:?} ({})\n", op, r.0, r.1);
         Ok(r)
+    }
+
+    fn pnon_state(&self, owner: bool) -> State {
+        State {
+            owner,
+            txn: self.pnon_txn.load(Relaxed),
+            signed: self.pnon_signed.load(Relaxed),
+            stray: self.pnon_rx.lock().stray_pending(),
+        }
     }
 
     /// Resets the transaction this file left open, and forgets it.
@@ -216,6 +254,10 @@ impl SepData {
         req[4..8].copy_from_slice(&OP_RESET_LOCAL.to_le_bytes());
         match self.pnon_call(&req, true) {
             Ok((Outcome::Reply { result: 0 }, _)) => {}
+            Err(e) if e == EBUSY => dev_err_ratelimited!(
+                self.dev,
+                "pnon: a request is still unanswered, so the nonce transaction left open cannot be reset; it stays open until the answer comes or a reboot\n"
+            ),
             r => dev_err_ratelimited!(
                 self.dev,
                 "pnon: could not reset the nonce transaction left open ({:?}); reset it before anything else\n",
@@ -292,8 +334,9 @@ impl SepData {
         unlock: &[u8],
         volume: &[u8],
     ) -> Result<i32> {
-        if self.pnon_txn.load(Relaxed) {
-            // The transaction belongs to the context it was opened under.
+        // The transaction belongs to the context it was opened under, and an
+        // unanswered request may still rewrite records in this proof's window.
+        if self.pnon_txn.load(Relaxed) || self.pnon_rx.lock().stray_pending() {
             return Err(EBUSY);
         }
         self.pnon_drop_owner();
@@ -549,6 +592,55 @@ mod tests {
         r[RESIGN_CONTEXT_AT] = 15;
         assert_eq!(marker_place(OP_RESIGN, &r), Err(EINVAL));
         assert!(contains(&r, &OWNER_MARKER));
+    }
+
+    #[test]
+    fn the_gate_keeps_the_nonce_to_the_owner() {
+        let txn = request(OP_BEGIN_LOCAL, TXN_REQUEST_LEN);
+        let reset = request(OP_RESET_LOCAL, TXN_REQUEST_LEN);
+        let commit = request(OP_COMMIT_LOCAL, TXN_REQUEST_LEN);
+        let read = request(0x0e, HEADER_LEN);
+        let create = request(OP_CREATE_PAIRED, 0x100);
+        let none = State::default();
+        let owner = State {
+            owner: true,
+            ..none
+        };
+        let open = State { txn: true, ..owner };
+        let signed = State {
+            signed: true,
+            ..open
+        };
+        // Reads need nothing; nothing passes while a request is unanswered.
+        assert_eq!(gate(0x0e, &read, none), Ok(()));
+        for st in [none, owner, open, signed] {
+            let stray = State { stray: true, ..st };
+            for (op, r) in [
+                (0x0e, &read),
+                (OP_BEGIN_LOCAL, &txn),
+                (OP_COMMIT_LOCAL, &commit),
+            ] {
+                assert_eq!(gate(op, r, stray), Err(EBUSY));
+            }
+        }
+        // Without the owner: no begin, reset, commit or owner operation.
+        assert_eq!(gate(OP_BEGIN_LOCAL, &txn, none), Err(ENOKEY));
+        assert_eq!(gate(OP_RESET_LOCAL, &reset, none), Err(ENOKEY));
+        assert_eq!(gate(OP_COMMIT_LOCAL, &commit, none), Err(ENOKEY));
+        assert_eq!(gate(OP_CREATE_PAIRED, &create, none), Err(ENOKEY));
+        // With it: one transaction at a time.
+        assert_eq!(gate(OP_BEGIN_LOCAL, &txn, owner), Ok(()));
+        assert_eq!(gate(OP_BEGIN_LOCAL, &txn, open), Err(EBUSY));
+        // The commit needs the transaction and a signed policy in it.
+        assert_eq!(gate(OP_COMMIT_LOCAL, &commit, owner), Err(EPERM));
+        assert_eq!(gate(OP_COMMIT_LOCAL, &commit, open), Err(EPERM));
+        assert_eq!(gate(OP_COMMIT_LOCAL, &commit, signed), Ok(()));
+        // Frames are checked first.
+        assert_eq!(
+            gate(OP_COMMIT_LOCAL, &request(OP_COMMIT_LOCAL, 0x125), signed),
+            Err(EINVAL)
+        );
+        assert_eq!(gate(OP_BEGIN_LOCAL, &read, owner), Err(EINVAL));
     }
 
     #[test]
