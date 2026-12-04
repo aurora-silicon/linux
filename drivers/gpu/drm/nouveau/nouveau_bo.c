@@ -911,12 +911,12 @@ nouveau_bo_move_prep(struct nouveau_drm *drm, struct ttm_buffer_object *bo,
 	struct nvif_vmm *vmm = &drm->client.vmm.vmm;
 	int ret;
 
-	ret = nvif_vmm_get(vmm, LAZY, false, old_mem->mem.page, 0,
+	ret = nvif_vmm_get(vmm, LAZY, false, nouveau_mem_vmm_page(old_mem, vmm), 0,
 			   old_mem->mem.size, &old_mem->vma[0]);
 	if (ret)
 		return ret;
 
-	ret = nvif_vmm_get(vmm, LAZY, false, new_mem->mem.page, 0,
+	ret = nvif_vmm_get(vmm, LAZY, false, nouveau_mem_vmm_page(new_mem, vmm), 0,
 			   new_mem->mem.size, &old_mem->vma[1]);
 	if (ret)
 		goto done;
@@ -1069,6 +1069,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
 				 struct ttm_resource *new_reg)
 {
 	struct nouveau_mem *mem = new_reg ? nouveau_mem(new_reg) : NULL;
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
 	struct nouveau_bo *nvbo = nouveau_bo(bo);
 	struct nouveau_vma *vma;
 	long ret;
@@ -1080,7 +1081,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
 	nouveau_bo_del_io_reserve_lru(bo);
 
 	if (mem && new_reg->mem_type != TTM_PL_SYSTEM &&
-	    mem->mem.page == nvbo->page) {
+	    nouveau_mem_vmm_page(mem, &drm->client.vmm.vmm) == nvbo->page) {
 		list_for_each_entry(vma, &nvbo->vma_list, head) {
 			nouveau_vma_map(vma, mem);
 		}
