@@ -20,18 +20,21 @@
  * the commit for what dispext0's fabric handshake sets (0x2922c0044 bit 2, hv trace).
  */
 
-/* Power state words, in the PMGR blocks at 0x28e080000 and 0x28e580000 (east) */
+/* Power state words, in the PMGR blocks at 0x28e080000, 0x28e580000 (east), 0x28e680000 (south) */
 #define T6000_DISP_PS_PMGR		0x28e080000ULL
 #define T6000_DISP_PS_EAST		0x28e580000ULL
+#define T6001_DISP_PS_SOUTH		0x28e680000ULL
 #define T6000_DISP_PS_LEN		0x1000
 #define T6000_GFX_PS			0x3c0	/* east */
 #define T6000_AFR_PS			0x28e0801e8ULL
 /* The AFR cluster's word (cluster 5) of the PMGR cluster power states */
 #define T6000_AFR_CLUSTER_PS		(0x28e098000ULL + 4 * 5)
+#define T6001_DISP2_CLUSTER_PS		(0x28e098000ULL + 4 * 7)
 #define T6000_AFR_CLUSTER_TARGET	GENMASK(3, 0)
 #define T6000_AFR_CLUSTER_UP		BIT(5)
 #define T6000_AFR_CLUSTER_BUSY		BIT(4)
 #define T6000_AFR_GATE			0x28e5e4000ULL
+#define T6001_DISP2_GATE		0x28e0c8800ULL
 #define T6000_AFR_GATE_EN		BIT(0)
 #define T6000_FABRIC_HS_8014		0x8014
 #define T6000_FABRIC_HS_82BC		0x82bc
@@ -56,10 +59,20 @@
 
 /*
  * The display blocks, numbered as the stuck bits count them: block b's CPU word is bit 2 * b,
- * its front end's bit 2 * b + 1, its PMP request bit 8 + b.
+ * its front end's bit 2 * b + 1, its PMP request bit 16 + b.
+ * T6000 has the first 3 blocks (disp0, dispext0, dispext1); T6001 adds South dispext2/dispext3.
  */
-enum { T6000_DISPEXT0, T6000_DISP0, T6000_DISPEXT1, T6000_DISP_BLOCKS };
-#define T6000_DISP_ALL			GENMASK(T6000_DISP_BLOCKS - 1, 0)
+enum {
+	T6000_DISPEXT0,
+	T6000_DISP0,
+	T6000_DISPEXT1,
+	T6001_DISPEXT2,
+	T6001_DISPEXT3,
+	T6000_DISP_BLOCKS
+};
+#define T6000_DISP_NBLOCKS		3
+#define T6001_DISP_NBLOCKS		5
+#define T6000_DISP_STUCK_PMP(b)		BIT(16 + (b))
 
 static const struct t6000_disp_block {
 	const char *name;
@@ -68,14 +81,20 @@ static const struct t6000_disp_block {
 	const char *fabric;
 	/* Its PMP device request */
 	unsigned int pmp_id;
+	/* North fabric blocks have bridge counters and take the 0x8014/0x82bc handshake */
+	bool has_hs;
 } t6000_disp_blocks[T6000_DISP_BLOCKS] = {
-	[T6000_DISPEXT0] = { "dispext0", 0x28e080280, 0x28e080258, "dispext0-fabric", 13 },
-	[T6000_DISP0] = { "disp0", 0x28e580350, 0x28e580328, "disp0-fabric", 12 },
-	[T6000_DISPEXT1] = { "dispext1", 0x28e0802a8, 0x28e080260, "dispext1-fabric", 14 },
+	[T6000_DISPEXT0] = { "dispext0", 0x28e080280, 0x28e080258, "dispext0-fabric", 13, true },
+	[T6000_DISP0] = { "disp0", 0x28e580350, 0x28e580328, "disp0-fabric", 12, true },
+	[T6000_DISPEXT1] = { "dispext1", 0x28e0802a8, 0x28e080260, "dispext1-fabric", 14, true },
+	[T6001_DISPEXT2] = { "dispext2", 0x28e6801e8, 0x28e6801d0, "dispext2-fabric", 29, false },
+	[T6001_DISPEXT3] = { "dispext3", 0x28e680228, 0x28e680210, "dispext3-fabric", 30, false },
 };
 
-/* macOS's order, disp0, dispext0, dispext1: its requests step 0x7000, 0x6000, 0x4000, 0 */
-static const u8 t6000_disp_order[] = { T6000_DISP0, T6000_DISPEXT0, T6000_DISPEXT1 };
+/* macOS's order, disp0, dispext0, dispext1 (and South dispext2, dispext3 on T6001) */
+static const u8 t6000_disp_order[] = {
+	T6000_DISP0, T6000_DISPEXT0, T6000_DISPEXT1, T6001_DISPEXT2, T6001_DISPEXT3
+};
 
 /* macOS's AFR power state writes after GFX goes down, in order */
 static const u32 t6000_gfx_afr_down[] = {
@@ -90,11 +109,15 @@ static const u32 t6000_gfx_afr_down[] = {
 static struct t6000_display {
 	void __iomem *pmgr_ps;
 	void __iomem *east_ps;
+	void __iomem *south_ps;
 	void __iomem *afr_ps;
 	void __iomem *afr_cluster;
 	void __iomem *afr_gate;
+	void __iomem *disp2_cluster;
+	void __iomem *disp2_gate;
 	void __iomem *gfx_blk;
 	void __iomem *disp_blk[T6000_DISP_BLOCKS];
+	unsigned int nblocks;
 	/* Their setups, from the device tree */
 	struct apple_tunable *gfx_setup;
 	struct apple_tunable *disp_setup[T6000_DISP_BLOCKS];
@@ -191,22 +214,28 @@ static int t6000_display_map(struct apple_sleep *s)
 	unsigned int b;
 	u32 id;
 
-	/* Inside the sleep node's "ps" and "ps-east", mapped by the profile already */
+	/* Inside the sleep node's "ps", "ps-east", and (on T6001) "ps-south" */
 	d->pmgr_ps = s->ps + (T6000_DISP_PS_PMGR - T6000_PS_BASE);
 	d->east_ps = t6000_sleep.ps_east + (T6000_DISP_PS_EAST - T6000_PS_EAST_BASE);
+	d->south_ps = t6000_sleep.is_t6001 ? t6000_sleep.ps_south : NULL;
+	d->nblocks = t6000_sleep.is_t6001 ? T6001_DISP_NBLOCKS : T6000_DISP_NBLOCKS;
 	d->afr_ps = s->ps + (T6000_AFR_PS - T6000_PS_BASE);
 	d->afr_cluster = s->ps + (T6000_AFR_CLUSTER_PS - T6000_PS_BASE);
 	d->afr_gate = t6000_display_ioremap(s, T6000_AFR_GATE, 4);
+	d->disp2_cluster = t6000_sleep.is_t6001 ?
+			   (s->ps + (T6001_DISP2_CLUSTER_PS - T6000_PS_BASE)) : NULL;
+	d->disp2_gate = t6000_sleep.is_t6001 ?
+			t6000_display_ioremap(s, T6001_DISP2_GATE, 4) : NULL;
 	d->gfx_blk = t6000_fabric_map(s, "gfx-fabric", &d->gfx_setup);
 	if (!d->gfx_blk)
 		return -ENODEV;
-	for (b = 0; b < T6000_DISP_BLOCKS; b++) {
+	for (b = 0; b < d->nblocks; b++) {
 		d->disp_blk[b] = t6000_fabric_map(s, t6000_disp_blocks[b].fabric,
 						  &d->disp_setup[b]);
 		if (!d->disp_blk[b])
 			return -ENODEV;
 	}
-	if (!d->pmgr_ps || !d->east_ps)
+	if (!d->pmgr_ps || !d->east_ps || (t6000_sleep.is_t6001 && !d->south_ps))
 		return -ENOMEM;
 
 	/* Kept for good, as the report is */
@@ -214,11 +243,11 @@ static int t6000_display_map(struct apple_sleep *s)
 	for_each_child_of_node(d->pmp_report, np) {
 		if (of_property_read_u32(np, "reg", &id))
 			continue;
-		for (b = 0; b < T6000_DISP_BLOCKS; b++)
+		for (b = 0; b < d->nblocks; b++)
 			if (id == t6000_disp_blocks[b].pmp_id && !d->pmp_entry[b])
 				d->pmp_entry[b] = of_node_get(np);
 	}
-	for (b = 0; b < T6000_DISP_BLOCKS; b++)
+	for (b = 0; b < d->nblocks; b++)
 		if (!d->pmp_entry[b])
 			dev_warn(s->dev,
 				 "T6000: no PMP report entry for %s, not held for the commit\n",
@@ -234,6 +263,8 @@ static void __iomem *t6000_disp_ps(struct t6000_display *d, u64 pa)
 		return d->pmgr_ps ? d->pmgr_ps + (pa - T6000_DISP_PS_PMGR) : NULL;
 	if (pa >= T6000_DISP_PS_EAST && pa < T6000_DISP_PS_EAST + T6000_DISP_PS_LEN)
 		return d->east_ps ? d->east_ps + (pa - T6000_DISP_PS_EAST) : NULL;
+	if (pa >= T6001_DISP_PS_SOUTH && pa < T6001_DISP_PS_SOUTH + T6000_DISP_PS_LEN)
+		return d->south_ps ? d->south_ps + (pa - T6001_DISP_PS_SOUTH) : NULL;
 	return NULL;
 }
 
@@ -248,7 +279,7 @@ static int t6000_disp_block_of(struct device_node *pd)
 
 	if (parent && !of_address_to_resource(parent, 0, &res) &&
 	    !of_property_read_u32(pd, "reg", &off))
-		for (b = 0; b < T6000_DISP_BLOCKS; b++)
+		for (b = 0; b < t6000_display.nblocks; b++)
 			if (res.start + off == t6000_disp_blocks[b].cpu0)
 				found = b;
 	of_node_put(parent);
@@ -364,7 +395,7 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks)
 		void __iomem *cpu0, *fe, *blk;
 
 		b = t6000_disp_order[k];
-		if (!(blocks & BIT(b)))
+		if (b >= d->nblocks || !(blocks & BIT(b)))
 			continue;
 		db = &t6000_disp_blocks[b];
 		cpu0 = t6000_disp_ps(d, db->cpu0);
@@ -382,7 +413,7 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks)
 
 			if (apple_pmp_report_sleep_request(d->pmp_report, db->pmp_id, false,
 							   T6000_PMP_ACK_US, &was))
-				d->disp_stuck |= BIT(8 + b);
+				d->disp_stuck |= T6000_DISP_STUCK_PMP(b);
 			if (was)
 				d->ptd_dropped |= BIT_ULL(db->pmp_id);
 		}
@@ -395,7 +426,7 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks)
 			d->disp_stuck |= BIT(2 * b);
 		d->disp_read[2 * b] = readl(cpu0);
 
-		blk = d->disp_blk[b];
+		blk = db->has_hs ? d->disp_blk[b] : NULL;
 		if (blk && !FIELD_GET(PS_ACTUAL, readl(fe)))
 			blk = NULL;
 		if (blk) {
@@ -410,9 +441,10 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks)
 			d->disp_stuck |= BIT(2 * b + 1);
 		d->disp_read[2 * b + 1] = readl(fe);
 	}
-	dev_dbg(s->dev, "T6000: displays down: stuck %#x, ps %#x %#x %#x %#x %#x %#x\n",
-		d->disp_stuck, d->disp_read[0], d->disp_read[1], d->disp_read[2], d->disp_read[3],
-		d->disp_read[4], d->disp_read[5]);
+	dev_dbg(s->dev, "T6000: displays down (%u): stuck %#x, ps %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
+		d->nblocks, d->disp_stuck, d->disp_read[0], d->disp_read[1], d->disp_read[2],
+		d->disp_read[3], d->disp_read[4], d->disp_read[5], d->disp_read[6],
+		d->disp_read[7], d->disp_read[8], d->disp_read[9]);
 }
 
 /*
@@ -420,6 +452,180 @@ static void t6000_sleep_disp_down(struct apple_sleep *s, unsigned long blocks)
  * the SoC must never go down around it. The GPU's port is not among them: it goes down only
  * past the last refusal, see t6000_sleep_gpu_port_off().
  */
+/*
+ * T6001 South display blocks (dispext2, dispext3) and DISPLAY2 cluster (cl[7]):
+ * on Linux they stay uninitialized/off at boot while cl[7] stays at 0x2f, so
+ * quiesce leaves cl[7] stuck BUSY (0x10). Match macOS 27.2 (Capture 1
+ * idx=16735..16768): raise cl[7], disp2-tvm, dispext2 and dispext3 with PMP
+ * requests 29/30, apply both South AXI2AF setups and 0x8014/0x82bc handshakes
+ * while their front ends have power, lower dispext3 then dispext2, clear
+ * disp2-tvm, and drop cl[7] to 0.
+ */
+static void t6001_sleep_disp2_down(struct apple_sleep *s)
+{
+	struct t6000_display *d = &t6000_display;
+	const struct t6000_disp_block *db2 = &t6000_disp_blocks[T6001_DISPEXT2];
+	const struct t6000_disp_block *db3 = &t6000_disp_blocks[T6001_DISPEXT3];
+	void __iomem *fe2, *cpu2, *fe3, *cpu3;
+	u32 v, cl7_post = 0, s2_stuck = 0;
+
+	if (!t6000_sleep.is_t6001 || !d->south_ps || !d->disp2_cluster || !d->pmp_report)
+		return;
+	fe2 = t6000_disp_ps(d, db2->fe);
+	cpu2 = t6000_disp_ps(d, db2->cpu0);
+	fe3 = t6000_disp_ps(d, db3->fe);
+	cpu3 = t6000_disp_ps(d, db3->cpu0);
+	if (!fe2 || !cpu2 || !fe3 || !cpu3)
+		return;
+
+	t6000_sleep.disp2_cl_pre = readl(d->disp2_cluster);
+	t6000_sleep.disp2_cl_valid = true;
+	writel(FIELD_PREP(T6000_AFR_CLUSTER_TARGET, T6000_PS_ON), d->disp2_cluster);
+	if (readl_poll_timeout_atomic(d->disp2_cluster, v, v & T6000_AFR_CLUSTER_UP, 1, 50000))
+		s2_stuck |= BIT(0);
+	writel(T6000_AFR_CLUSTER_UP | FIELD_PREP(T6000_AFR_CLUSTER_TARGET, T6000_PS_ON),
+	       d->disp2_cluster);
+	if (d->disp2_gate)
+		writel(T6000_AFR_GATE_EN, d->disp2_gate);
+
+	/* Raise dispext2 */
+	writel(T6000_PSW(0, 0, 0, 0, 0, T6000_PS_ON), fe2);
+	if (readl_poll_timeout_atomic(fe2, v, FIELD_GET(PS_ACTUAL, v) == T6000_PS_ON, 1, 50000))
+		s2_stuck |= BIT(1);
+	writel(T6000_PSW(1, 0, 0, 0, 0, T6000_PS_ON), fe2);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_OFF), cpu2);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_ON), cpu2);
+	writel(T6000_PSW(1, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_ON), cpu2);
+	if (apple_pmp_report_sleep_request(d->pmp_report, db2->pmp_id, true,
+					   T6000_PMP_ACK_US, NULL))
+		s2_stuck |= BIT(2);
+	if (readl_poll_timeout_atomic(cpu2, v, FIELD_GET(PS_ACTUAL, v) == T6000_PS_ON, 1, 50000))
+		s2_stuck |= BIT(3);
+	if (d->disp_blk[T6001_DISPEXT2] && FIELD_GET(PS_ACTUAL, readl(fe2)))
+		t6000_fabric_setup(d->disp_blk[T6001_DISPEXT2], d->disp_setup[T6001_DISPEXT2]);
+
+	/* Raise dispext3 */
+	writel(T6000_PSW(0, 0, 0, 0, 0, T6000_PS_ON), fe3);
+	if (readl_poll_timeout_atomic(fe3, v, FIELD_GET(PS_ACTUAL, v) == T6000_PS_ON, 1, 50000))
+		s2_stuck |= BIT(4);
+	writel(T6000_PSW(1, 0, 0, 0, 0, T6000_PS_ON), fe3);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_OFF), cpu3);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_ON), cpu3);
+	writel(T6000_PSW(1, T6000_PS_ON, T6000_PS_CLKGATE, 0, 0, T6000_PS_ON), cpu3);
+	if (apple_pmp_report_sleep_request(d->pmp_report, db3->pmp_id, true,
+					   T6000_PMP_ACK_US, NULL))
+		s2_stuck |= BIT(5);
+	if (readl_poll_timeout_atomic(cpu3, v, FIELD_GET(PS_ACTUAL, v) == T6000_PS_ON, 1, 50000))
+		s2_stuck |= BIT(6);
+	if (d->disp_blk[T6001_DISPEXT3] && FIELD_GET(PS_ACTUAL, readl(fe3)))
+		t6000_fabric_setup(d->disp_blk[T6001_DISPEXT3], d->disp_setup[T6001_DISPEXT3]);
+
+	/*
+	 * South dispext2/dispext3 have no Linux DCP driver yet, so their
+	 * firmware-owned sub-domains (BE, DP, GP0, GP1, PPP, DSC) remain
+	 * powered on (0x3ff / 0x1f0003ff) and keep DISPLAY2 (cl[7]) BUSY.
+	 * Power them down (children before BE, before FE) before lowering FE.
+	 */
+	{
+		static const struct {
+			u32 off;
+			u32 val;
+		} e3_subs[] = {
+			{ 0x248, T6000_PSW(0, 0, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x220, T6000_PSW(0, 0, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x230, T6000_PSW(0, T6000_PS_ON, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x238, T6000_PSW(0, T6000_PS_ON, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x240, T6000_PSW(0, T6000_PS_ON, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x218, T6000_PSW(0, 0, 0, 3, 0, T6000_PS_OFF) },
+		};
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(e3_subs); i++) {
+			void __iomem *r = d->south_ps + e3_subs[i].off;
+
+			writel(e3_subs[i].val, r);
+			if (readl_poll_timeout_atomic(r, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+				s2_stuck |= BIT(8 + i);
+		}
+	}
+
+	/* Lower dispext3 first, with fabric handshake while fe3 is powered */
+	if (apple_pmp_report_sleep_request(d->pmp_report, db3->pmp_id, false,
+					   T6000_PMP_ACK_US, NULL))
+		d->disp_stuck |= T6000_DISP_STUCK_PMP(T6001_DISPEXT3);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, T6000_PS_ON, T6000_PS_ON), cpu3);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 3, T6000_PS_ON, T6000_PS_OFF), cpu3);
+	if (readl_poll_timeout_atomic(cpu3, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+		d->disp_stuck |= BIT(2 * T6001_DISPEXT3);
+	d->disp_read[2 * T6001_DISPEXT3] = readl(cpu3);
+	if (d->disp_blk[T6001_DISPEXT3] && FIELD_GET(PS_ACTUAL, readl(fe3))) {
+		writel(1, d->disp_blk[T6001_DISPEXT3] + T6000_FABRIC_HS_8014);
+		writel(1, d->disp_blk[T6001_DISPEXT3] + T6000_FABRIC_HS_82BC);
+		writel(2, d->disp_blk[T6001_DISPEXT3] + T6000_FABRIC_HS_82BC);
+		writel(4, d->disp_blk[T6001_DISPEXT3] + T6000_FABRIC_HS_82BC);
+	}
+	writel(T6000_PSW(0, 0, 0, 3, T6000_PS_ON, T6000_PS_OFF), fe3);
+	if (readl_poll_timeout_atomic(fe3, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+		d->disp_stuck |= BIT(2 * T6001_DISPEXT3 + 1);
+	d->disp_read[2 * T6001_DISPEXT3 + 1] = readl(fe3);
+
+	/* Power down dispext2 sub-domains (children before BE, before FE) */
+	{
+		static const struct {
+			u32 off;
+			u32 val;
+		} e2_subs[] = {
+			{ 0x208, T6000_PSW(0, 0, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x1e0, T6000_PSW(0, 0, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x1f0, T6000_PSW(0, T6000_PS_ON, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x1f8, T6000_PSW(0, T6000_PS_ON, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x200, T6000_PSW(0, T6000_PS_ON, 0, 3, 0, T6000_PS_OFF) },
+			{ 0x1d8, T6000_PSW(0, 0, 0, 3, 0, T6000_PS_OFF) },
+		};
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(e2_subs); i++) {
+			void __iomem *r = d->south_ps + e2_subs[i].off;
+
+			writel(e2_subs[i].val, r);
+			if (readl_poll_timeout_atomic(r, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+				s2_stuck |= BIT(16 + i);
+		}
+	}
+
+	/* Lower dispext2 second, with fabric handshake while fe2 is powered */
+	if (apple_pmp_report_sleep_request(d->pmp_report, db2->pmp_id, false,
+					   T6000_PMP_ACK_US, NULL))
+		d->disp_stuck |= T6000_DISP_STUCK_PMP(T6001_DISPEXT2);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 0, T6000_PS_ON, T6000_PS_ON), cpu2);
+	writel(T6000_PSW(0, T6000_PS_ON, T6000_PS_CLKGATE, 3, T6000_PS_ON, T6000_PS_OFF), cpu2);
+	if (readl_poll_timeout_atomic(cpu2, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+		d->disp_stuck |= BIT(2 * T6001_DISPEXT2);
+	d->disp_read[2 * T6001_DISPEXT2] = readl(cpu2);
+	if (d->disp_blk[T6001_DISPEXT2] && FIELD_GET(PS_ACTUAL, readl(fe2))) {
+		writel(1, d->disp_blk[T6001_DISPEXT2] + T6000_FABRIC_HS_8014);
+		writel(1, d->disp_blk[T6001_DISPEXT2] + T6000_FABRIC_HS_82BC);
+		writel(2, d->disp_blk[T6001_DISPEXT2] + T6000_FABRIC_HS_82BC);
+		writel(4, d->disp_blk[T6001_DISPEXT2] + T6000_FABRIC_HS_82BC);
+	}
+	writel(T6000_PSW(0, 0, 0, 3, T6000_PS_ON, T6000_PS_OFF), fe2);
+	if (readl_poll_timeout_atomic(fe2, v, !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+		d->disp_stuck |= BIT(2 * T6001_DISPEXT2 + 1);
+	d->disp_read[2 * T6001_DISPEXT2 + 1] = readl(fe2);
+
+	if (d->disp2_gate) {
+		writel(0, d->disp2_gate);
+		readl(d->disp2_gate);
+	}
+	writel(FIELD_PREP(T6000_AFR_CLUSTER_TARGET, T6000_PS_OFF), d->disp2_cluster);
+	readl_poll_timeout_atomic(d->disp2_cluster, cl7_post, !(cl7_post & T6000_AFR_CLUSTER_BUSY),
+				  1, 10000);
+	dev_dbg(s->dev, "T6001: disp2 down: cl7 %#x -> %#x, stuck %#x, e2 %#x/%#x, e3 %#x/%#x\n",
+		t6000_sleep.disp2_cl_pre, cl7_post, s2_stuck,
+		d->disp_read[2 * T6001_DISPEXT2 + 1], d->disp_read[2 * T6001_DISPEXT2],
+		d->disp_read[2 * T6001_DISPEXT3 + 1], d->disp_read[2 * T6001_DISPEXT3]);
+}
+
 static int t6000_sleep_display_off(struct apple_sleep *s)
 {
 	struct t6000_display *d = &t6000_display;
@@ -428,10 +634,13 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 	if (!d->pmgr_ps || !d->east_ps)
 		return -ENODEV;
 	d->undo_due = true;
-	t6000_sleep_disp_down(s, T6000_DISP_ALL);
+	t6000_sleep_disp_down(s, GENMASK(T6000_DISP_NBLOCKS - 1, 0));
+	if (t6000_sleep.is_t6001)
+		t6001_sleep_disp2_down(s);
 	if (d->disp_stuck) {
-		for (b = 0; b < T6000_DISP_BLOCKS - 1; b++)
-			if (d->disp_stuck & (BIT(2 * b) | BIT(2 * b + 1) | BIT(8 + b)))
+		for (b = 0; b < d->nblocks - 1; b++)
+			if (d->disp_stuck &
+			    (BIT(2 * b) | BIT(2 * b + 1) | T6000_DISP_STUCK_PMP(b)))
 				break;
 		dev_err(s->dev, "%s did not power down (%#x), not sleeping\n",
 			t6000_disp_blocks[b].name, d->disp_stuck);
@@ -516,6 +725,13 @@ static void t6000_sleep_display_undo(struct apple_sleep *s)
 					  10000);
 		t6000_sleep.afr_cl_valid = false;
 	}
+	if (d->disp2_cluster && t6000_sleep.disp2_cl_valid) {
+		if ((readl(d->disp2_cluster) ^ t6000_sleep.disp2_cl_pre) & T6000_AFR_CLUSTER_TARGET)
+			writel(t6000_sleep.disp2_cl_pre, d->disp2_cluster);
+		readl_poll_timeout_atomic(d->disp2_cluster, v, !(v & T6000_AFR_CLUSTER_BUSY), 1,
+					  10000);
+		t6000_sleep.disp2_cl_valid = false;
+	}
 	dev_info(s->dev, "sleep given up, powering the displays back up\n");
 }
 
@@ -530,7 +746,7 @@ static int t6000_display_own(struct apple_sleep *s, bool own)
 	unsigned int b;
 	int ret;
 
-	for (b = 0; b < T6000_DISP_BLOCKS; b++) {
+	for (b = 0; b < d->nblocks; b++) {
 		if (!d->pmp_entry[b] || test_bit(b, &d->owned) == own)
 			continue;
 		ret = apple_pmp_report_entry_commit_owned(d->pmp_entry[b], own);

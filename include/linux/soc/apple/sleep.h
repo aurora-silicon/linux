@@ -56,18 +56,26 @@ static inline bool apple_sleep_smc_policy_described(void)
 }
 
 /*
- * A machine whose device tree describes the T6000 firmware-driven sleep: its sleep node is
- * enabled. T6001 and T6002 share T6000's block compatibles, and their trees have no such node.
+ * A machine whose device tree describes the T6000/T6001 firmware-driven sleep: its sleep node is
+ * enabled. T6002 shares T6000's block compatibles and has no such node yet.
  */
 static inline bool apple_t6000_sleep_described(void)
 {
-	struct device_node *np;
-	bool ret;
+	static const char *const compats[] = {
+		"apple,t6000-sleep",
+		"apple,t6001-sleep",
+	};
+	unsigned int i;
 
-	np = of_find_compatible_node(NULL, NULL, "apple,t6000-sleep");
-	ret = np && of_device_is_available(np);
-	of_node_put(np);
-	return ret;
+	for (i = 0; i < ARRAY_SIZE(compats); i++) {
+		struct device_node *np = of_find_compatible_node(NULL, NULL, compats[i]);
+		bool ret = np && of_device_is_available(np);
+
+		of_node_put(np);
+		if (ret)
+			return true;
+	}
+	return false;
 }
 
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */

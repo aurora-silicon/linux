@@ -22,6 +22,7 @@
 
 #define T6000_PS_BASE			0x28e080000ULL
 #define T6000_PS_EAST_BASE		0x28e580000ULL
+#define T6001_PS_SOUTH_BASE		0x28e680000ULL
 #define T6000_PS_SIZE			0x1000
 
 /*
@@ -33,14 +34,18 @@
 #define T6000_CLUSTER_PACC0		1
 #define T6000_CLUSTER_PACC1		2
 #define T6000_CLUSTER_ANE0		3
+#define T6000_CLUSTER_ANE1		4
 #define T6000_CLUSTER_AFR		5
 #define T6000_CLUSTER_DISPLAY		6
+#define T6000_CLUSTER_DISPLAY2		7
 #define T6000_CLUSTER_AVEMSR		8
 #define T6000_CLUSTERS_CPU		(BIT(T6000_CLUSTER_EACC) | BIT(T6000_CLUSTER_PACC0) | \
 					 BIT(T6000_CLUSTER_PACC1))
 #define T6000_CLUSTERS_VALID		(T6000_CLUSTERS_CPU | BIT(T6000_CLUSTER_ANE0) | \
 					 BIT(T6000_CLUSTER_AFR) | BIT(T6000_CLUSTER_DISPLAY) | \
 					 BIT(T6000_CLUSTER_AVEMSR))
+#define T6001_CLUSTERS_VALID		(T6000_CLUSTERS_VALID | BIT(T6000_CLUSTER_ANE1) | \
+					 BIT(T6000_CLUSTER_DISPLAY2))
 #define T6000_CLUSTER_TARGET		GENMASK(3, 0)
 #define T6000_CLUSTER_BUSY		BIT(4)
 
@@ -106,6 +111,8 @@ static const u8 t6000_clkgen_mux_off[T6000_CLKGEN_MUXES] = { 0x08, 0x10, 0x0c, 0
  * polled to 0), and each DCS's +0x10 with bit 12 on as XNU sets it at boot.
  */
 #define T6000_AMCCS			4
+#define T6001_AMCCS			8
+#define T6000_AMCCS_MAX			T6001_AMCCS
 #define T6000_AMCC_BASE			0x200000000ULL
 #define T6000_AMCC_STRIDE		0x1000000ULL
 #define T6000_AMCC_MAP			0x160000
@@ -154,7 +161,7 @@ static const u8 t6000_clkgen_mux_off[T6000_CLKGEN_MUXES] = { 0x08, 0x10, 0x0c, 0
 
 /* The wake's power-domain walk: passes, 10 ms apart, while some are still off */
 #define T6000_PSALL_PASSES		30
-#define T6000_PSALL_MAX			256
+#define T6000_PSALL_MAX			384
 #define T6000_PSALL_BASES		8
 
 /* SIQ_CFG (SYS_APL_SIQ_CFG_EL1): whether the AIC delivers IRQs to this core */
@@ -186,6 +193,20 @@ static const u64 t6000_zero_pa[] = {
 	0x28e0fd000, 0x28e070000, 0x28e5d8000,
 	0x28e5e0000, 0x28e5e4000, 0x28e0c8200, 0x28e0c8400, 0x28e0c8600, 0x28e0c8000,
 };
+
+/*
+ * T6001 adds the two South PIO error handlers (ADT /arm-io/pmgr reg[202..203]), the two South
+ * perf-reg blocks (perf-reg[10..11]: 0x28e6d0000, 0x28e670000), and disp2-tvm (0x28e0c8800,
+ * AppleT6001PMGR::enableTVM case 10).
+ */
+static const u64 t6001_zero_pa[] = {
+	0x282000a00, 0x304000a00, 0x383000a00, 0x402000a00, 0x482000a00, 0x502000a00,
+	0x28e0ad000, 0x28e0f8000, 0x28e0f9000, 0x28e0fa000, 0x28e0fb000, 0x28e0fc000,
+	0x28e0fd000, 0x28e070000, 0x28e5d8000, 0x28e6d0000, 0x28e670000,
+	0x28e5e0000, 0x28e5e4000, 0x28e0c8200, 0x28e0c8400, 0x28e0c8600, 0x28e0c8800,
+	0x28e0c8000,
+};
+#define T6000_ZERO_MAX			ARRAY_SIZE(t6001_zero_pa)
 
 /*
  * The late steps, right before the S2R timer, exactly as macOS takes them (our hv traces of
@@ -249,12 +270,16 @@ static const struct {
 #define T6000_DART_STREAMS_ENABLE	0xfc
 
 static struct t6000_sleep {
-	void __iomem *ps_east, *spmi_irq, *nco, *ptd;
+	bool is_t6001;
+	unsigned int amccs;
+	unsigned int zero_n;
+	u32 clusters_valid;
+	void __iomem *ps_east, *ps_south, *spmi_irq, *nco, *ptd;
 	void __iomem *cluster_ps, *afr_ps, *pmp_ps;
 	void __iomem *dcs, *fabric_ps, *pll, *clkgen_blk, *clkgen, *apcie_8014, *apcie_82bc;
 	void __iomem *acc[T6000_ACCS];
-	void __iomem *amcc[T6000_AMCCS], *dcs_blk[T6000_AMCCS][T6000_DCS_PER_AMCC];
-	void __iomem *zero[ARRAY_SIZE(t6000_zero_pa)];
+	void __iomem *amcc[T6000_AMCCS_MAX], *dcs_blk[T6000_AMCCS_MAX][T6000_DCS_PER_AMCC];
+	void __iomem *zero[T6000_ZERO_MAX];
 	/* SIO's CPU, mailbox and DARTs, and its CPU's power word */
 	void __iomem *sio_asc, *sio_mbox, *sio_dart[2], *sio_cpu_ps;
 	/* The late steps' NUB word */
@@ -277,12 +302,14 @@ static struct t6000_sleep {
 	 */
 	u32 afr_cl_pre;
 	bool afr_cl_valid;
+	u32 disp2_cl_pre;
+	bool disp2_cl_valid;
 
 	u64 acc_saved[T6000_ACCS][T6000_ACCR_N];
 	u64 relock_saved[2];
 	u32 mux_saved[T6000_CLKGEN_MUXES], mux_n;
 	u32 pll_saved, dcs_saved, afr_saved;
-	u32 zero_saved[ARRAY_SIZE(t6000_zero_pa)];
+	u32 zero_saved[T6000_ZERO_MAX];
 	u32 apcie_saved[2];
 	u32 mcc_done;
 
@@ -367,6 +394,9 @@ static void __iomem *t6000_ps(u64 pa)
 		return s->ps + (pa - T6000_PS_BASE);
 	if (pa >= T6000_PS_EAST_BASE && pa < T6000_PS_EAST_BASE + T6000_PS_SIZE)
 		return t6000_sleep.ps_east + (pa - T6000_PS_EAST_BASE);
+	if (t6000_sleep.ps_south && pa >= T6001_PS_SOUTH_BASE &&
+	    pa < T6001_PS_SOUTH_BASE + T6000_PS_SIZE)
+		return t6000_sleep.ps_south + (pa - T6001_PS_SOUTH_BASE);
 	return NULL;
 }
 
@@ -846,6 +876,8 @@ static int t6000_late_init(struct apple_sleep *s, struct t6000_sleep *t)
 
 		switch (op) {
 		case T6000_LATE_PS:
+			if (t->is_t6001 && arg == 42)
+				arg = 45;
 			ret = t6000_late_add_ps(s, t, &it, arg);
 			break;
 		case T6000_LATE_WAIT:
@@ -894,11 +926,19 @@ static void __iomem *t6000_map_nco(struct apple_sleep *s)
 static int t6000_sleep_map_regs(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
+	const u64 *zero_pa;
 	unsigned int i, a;
 	int ret;
 
+	t->is_t6001 = of_device_is_compatible(s->dev->of_node, "apple,t6001-sleep");
+	t->amccs = t->is_t6001 ? T6001_AMCCS : T6000_AMCCS;
+	t->clusters_valid = t->is_t6001 ? T6001_CLUSTERS_VALID : T6000_CLUSTERS_VALID;
+	zero_pa = t->is_t6001 ? t6001_zero_pa : t6000_zero_pa;
+	t->zero_n = t->is_t6001 ? ARRAY_SIZE(t6001_zero_pa) : ARRAY_SIZE(t6000_zero_pa);
+
 	s->ps = apple_sleep_map(s->dev, "ps");
 	t->ps_east = apple_sleep_map(s->dev, "ps-east");
+	t->ps_south = t->is_t6001 ? apple_sleep_map(s->dev, "ps-south") : NULL;
 	s->cpu_start = apple_sleep_map(s->dev, "cpu-start");
 	s->wake = apple_sleep_map(s->dev, "wake");
 	s->wdt = apple_sleep_map(s->dev, "wdt");
@@ -906,9 +946,9 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	t->spmi_irq = apple_sleep_map(s->dev, "spmi-irq");
 	t->nco = t6000_map_nco(s);
 	t->ptd = apple_sleep_map(s->dev, "ptd");
-	if (IS_ERR(s->ps) || IS_ERR(t->ps_east) || IS_ERR(s->cpu_start) || IS_ERR(s->wake) ||
-	    IS_ERR(s->wdt) || IS_ERR(s->commit) || IS_ERR(t->spmi_irq) || IS_ERR(t->nco) ||
-	    IS_ERR(t->ptd))
+	if (IS_ERR(s->ps) || IS_ERR(t->ps_east) || (t->is_t6001 && IS_ERR(t->ps_south)) ||
+	    IS_ERR(s->cpu_start) || IS_ERR(s->wake) || IS_ERR(s->wdt) || IS_ERR(s->commit) ||
+	    IS_ERR(t->spmi_irq) || IS_ERR(t->nco) || IS_ERR(t->ptd))
 		return dev_err_probe(s->dev, -EINVAL,
 				     "ps, ps-east, cpu-start, wake, wdt, commit, spmi-irq, ptd and apple,nco must all be mapped\n");
 	t->cluster_ps = s->ps + T6000_CLUSTER_PS;
@@ -923,7 +963,7 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 		if (!t->acc[i])
 			return dev_err_probe(s->dev, -ENOMEM, "ACC blocks not mapped\n");
 	}
-	for (a = 0; a < T6000_AMCCS; a++) {
+	for (a = 0; a < t->amccs; a++) {
 		t->amcc[a] = t6000_ioremap(s, T6000_AMCC_BASE + a * T6000_AMCC_STRIDE,
 					   T6000_AMCC_MAP);
 		for (i = 0; i < T6000_DCS_PER_AMCC; i++)
@@ -931,8 +971,8 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 							 a * T6000_AMCC_STRIDE +
 							 T6000_DCS_OFF(i), 0x1000);
 	}
-	for (i = 0; i < ARRAY_SIZE(t6000_zero_pa); i++)
-		t->zero[i] = t6000_ioremap(s, t6000_zero_pa[i], 4);
+	for (i = 0; i < t->zero_n; i++)
+		t->zero[i] = t6000_ioremap(s, zero_pa[i], 4);
 	t->clkgen_blk = apple_sleep_map(s->dev, "clk-gen");
 	if (IS_ERR(t->clkgen_blk))
 		return dev_err_probe(s->dev, PTR_ERR(t->clkgen_blk), "clk-gen must be mapped\n");
@@ -1050,6 +1090,7 @@ static int t6000_sleep_begin(struct apple_sleep *s)
 	t->cluster_written = 0;
 	t->disp_undo_due = false;
 	t->afr_cl_valid = false;
+	t->disp2_cl_valid = false;
 	t6000_display.cycled = 0;
 	t6000_display.gpu_port_down = false;
 	t6000_late_save(t);
@@ -1191,23 +1232,23 @@ static void t6000_quiesce_mcc(struct t6000_sleep *t)
 	unsigned int a, i;
 	u32 val;
 
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		if (!t->amcc[a])
 			return;
 
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		for (i = 0; i < T6000_DCS_PER_AMCC; i++)
 			if (t->dcs_blk[a][i])
 				writel(T6000_DCS_CTL_MACOS, t->dcs_blk[a][i] + T6000_DCS_CTL);
 	t->mcc_done |= T6000_MCC_DCS_LP;
 
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		writel(1, t->amcc[a] + T6000_AMCC_LOCK);
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		writel(0, t->amcc[a] + T6000_AMCC_DRAIN_CTL);
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		writel(0, t->amcc[a] + T6000_AMCC_LOCK);
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		readl_poll_timeout_atomic(t->amcc[a] + T6000_AMCC_DRAIN_CNT, val, !val, 1, 20000);
 	t->socq_done |= T6000_SOCQ_MCC;
 }
@@ -1306,9 +1347,16 @@ static bool t6000_cluster_gate(unsigned int cluster)
 	static const u64 ane0[] = { 0x28e080268, 0x28e0802c8, 0 };
 	static const u64 afr[] = { 0x28e0801e8, 0x28e5803c0, 0x28e080268, 0x28e080270,
 				   0x28e580390, 0x28e580398, 0x28e5803b0, 0 };
+	static const u64 afr_t6001[] = { 0x28e0801e8, 0x28e5803c0, 0x28e080268, 0x28e080270,
+					 0x28e580390, 0x28e580398, 0x28e5803b0,
+					 0x28e680250, 0x28e680260, 0 };
 	/* disp0, dispext0 and dispext1 */
 	static const u64 display[] = { 0x28e580350, 0x28e080280, 0x28e0802a8, 0 };
+	/* South dispext2 and dispext3 (T6001) */
+	static const u64 display2[] = { 0x28e6801e8, 0x28e680228, 0 };
 	static const u64 avemsr[] = { 0x28e080270, 0x28e580398, 0x28e5803b0, 0 };
+	static const u64 avemsr_t6001[] = { 0x28e080270, 0x28e580398, 0x28e5803b0,
+					    0x28e680250, 0x28e680260, 0 };
 	const u64 *ps;
 
 	switch (cluster) {
@@ -1316,13 +1364,16 @@ static bool t6000_cluster_gate(unsigned int cluster)
 		ps = ane0;
 		break;
 	case T6000_CLUSTER_AFR:
-		ps = afr;
+		ps = t6000_sleep.is_t6001 ? afr_t6001 : afr;
 		break;
 	case T6000_CLUSTER_DISPLAY:
 		ps = display;
 		break;
+	case T6000_CLUSTER_DISPLAY2:
+		ps = display2;
+		break;
 	case T6000_CLUSTER_AVEMSR:
-		ps = avemsr;
+		ps = t6000_sleep.is_t6001 ? avemsr_t6001 : avemsr;
 		break;
 	default:
 		return true;
@@ -1374,7 +1425,7 @@ static void t6000_quiesce(struct t6000_sleep *t)
 	t->quiesce = true;
 	t6000_quiesce_mcc(t);
 
-	for (i = 0; i < ARRAY_SIZE(t6000_zero_pa); i++) {
+	for (i = 0; i < t->zero_n; i++) {
 		if (!t->zero[i])
 			continue;
 		t->zero_saved[i] = readl(t->zero[i]);
@@ -1398,7 +1449,7 @@ static void t6000_quiesce(struct t6000_sleep *t)
 	t6000_quiesce_dcs_afr(t);
 
 	for (i = 0; i < T6000_CLUSTERS; i++) {
-		if (!(T6000_CLUSTERS_VALID & BIT(i)) || !t6000_cluster_gate(i))
+		if (!(t->clusters_valid & BIT(i)) || !t6000_cluster_gate(i))
 			continue;
 		t6000_cluster_write(t, i);
 	}
@@ -1654,7 +1705,7 @@ static void t6000_quiesce_restore(struct t6000_sleep *t)
 	u32 val, now;
 
 	if (t->mcc_done & T6000_MCC_DCS_LP)
-		for (a = 0; a < T6000_AMCCS; a++)
+		for (a = 0; a < t->amccs; a++)
 			for (i = 0; i < T6000_DCS_PER_AMCC; i++)
 				if (t->dcs_blk[a][i])
 					writel(T6000_DCS_CTL_IBOOT,
@@ -1672,6 +1723,10 @@ static void t6000_quiesce_restore(struct t6000_sleep *t)
 			/* The GPU's lowering took it to 0 first: back to what it was before that */
 			if ((now ^ t->afr_cl_pre) & T6000_CLUSTER_TARGET)
 				writel(t->afr_cl_pre, reg);
+		} else if (i == T6000_CLUSTER_DISPLAY2 && t->disp2_cl_valid &&
+			   !(t->cluster_saved[i] & T6000_CLUSTER_TARGET)) {
+			if ((now ^ t->disp2_cl_pre) & T6000_CLUSTER_TARGET)
+				writel(t->disp2_cl_pre, reg);
 		} else {
 			writel(t->cluster_saved[i], reg);
 		}
@@ -1695,7 +1750,7 @@ static void t6000_quiesce_restore(struct t6000_sleep *t)
 	}
 
 	/* The voltage monitors first, then the counters, then the error handlers */
-	for (i = ARRAY_SIZE(t6000_zero_pa); (done & T6000_SOCQ_ZEROS) && i-- > 0;)
+	for (i = t->zero_n; (done & T6000_SOCQ_ZEROS) && i-- > 0;)
 		if (t->zero[i])
 			writel(t->zero_saved[i], t->zero[i]);
 	t->socq_done = 0;
@@ -1703,6 +1758,7 @@ static void t6000_quiesce_restore(struct t6000_sleep *t)
 	t->mux_n = 0;
 	t->cluster_written = 0;
 	t->afr_cl_valid = false;
+	t->disp2_cl_valid = false;
 }
 
 /*
@@ -1784,6 +1840,9 @@ static void t6000_late_put_back(struct apple_sleep *s, struct t6000_sleep *t)
 			continue;
 		/* The was-gated bits are write-one-to-clear, the actual state read only */
 		writel(v & ~(PS_FLAGS | PS_ACTUAL), w->reg);
+		/* Auto-gated domains that were idle (ACTUAL == 0) stay hardware-managed. */
+		if (v & PS_AUTO_ENABLE)
+			continue;
 		if (readl_poll_timeout_atomic(w->reg, now, FIELD_GET(PS_ACTUAL, now) ==
 					      FIELD_GET(PS_TARGET, v), 10, 100000))
 			dev_warn(s->dev, "T6000: late-step word %u not back at %lu: %#x\n", i,
@@ -1913,7 +1972,7 @@ static void t6000_sleep_display_cycle(struct apple_sleep *s, unsigned long block
 	t6000_sleep_display_undo(s);
 	t->psall_pass = 0;
 	bitmap_zero(seen, T6000_PSALL_MAX);
-	for_each_set_bit(b, &blocks, T6000_DISP_BLOCKS) {
+	for_each_set_bit(b, &blocks, d->nblocks) {
 		const struct t6000_disp_block *db = &t6000_disp_blocks[b];
 
 		for (i = 0; i < t->psall_n; i++)
@@ -2104,6 +2163,39 @@ static const struct apple_sleep_soc t6000_sleep_soc = {
 	.gate_coprocs = t6000_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t6000_gate_coprocs),
 	/* The PMGR's AP wake block: 7 mask words, then 7 status words */
+	.wake_mask = 0x08,
+	.wake_status = 0x24,
+	.wake_words = 7,
+	.wake_last_word = 0x00001fff,
+	.wake_names = t6000_wake_names,
+	.nwake_names = ARRAY_SIZE(t6000_wake_names),
+};
+
+static const struct apple_sleep_soc t6001_sleep_soc = {
+	.ops = &t6000_sleep_ops,
+	.untested = true,
+	.no_pmu_notes = true,
+	.early_context = true,
+	.commit_stops_cpus = true,
+	.display_no_restart = true,
+	.wdt_wd1 = true,
+	.smc_gen1_keys = true,
+	.smc_keys_refuse = true,
+	.smc_before_peers = true,
+	.wakeup_hold = true,
+	.boot_mpidr = 0x0,
+	.cpu_count = 10,
+	.cpu_cluster_affinity = 1,
+	.cpu_clusters = 3,
+	.cpu_cores_per_cluster = 4,
+	.cpu_start_stride = 4,
+	.cpu_valid = t6000_sleep_cpu_valid,
+	.cluster_cpu = { T6000_CLUSTER_EACC * 4, T6000_CLUSTER_PACC0 * 4,
+			 T6000_CLUSTER_PACC1 * 4 },
+	.ncluster_cpu = 3,
+	.ndisp = 1,
+	.gate_coprocs = t6000_gate_coprocs,
+	.ngate_coprocs = ARRAY_SIZE(t6000_gate_coprocs),
 	.wake_mask = 0x08,
 	.wake_status = 0x24,
 	.wake_words = 7,
