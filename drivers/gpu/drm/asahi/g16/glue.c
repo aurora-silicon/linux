@@ -97,6 +97,7 @@ int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
 void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
 void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
+unsigned int asahi_g16_clpc_gpu_power_share(struct apple_clpc_gpu *gpu);
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 
 static int asahi_g16_cooling_max(struct thermal_cooling_device *cdev,
@@ -658,6 +659,12 @@ void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permil
 void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_clear_busy(gpu);
+}
+
+/* The low-power profile's GPU power cap, in permille of its target; 0 for none. */
+unsigned int asahi_g16_clpc_gpu_power_share(struct apple_clpc_gpu *gpu)
+{
+	return apple_clpc_gpu_power_share(gpu);
 }
 
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)

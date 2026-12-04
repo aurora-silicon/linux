@@ -40,6 +40,7 @@ extern "C" {
     fn asahi_g16_clpc_gpu_set_active(gpu: *mut c_void, active: bool);
     fn asahi_g16_clpc_gpu_set_busy(gpu: *mut c_void, permille: core::ffi::c_uint);
     fn asahi_g16_clpc_gpu_clear_busy(gpu: *mut c_void);
+    fn asahi_g16_clpc_gpu_power_share(gpu: *mut c_void) -> core::ffi::c_uint;
     fn asahi_g16_clpc_gpu_put(gpu: *mut c_void);
     fn asahi_g16_cooling_arm_startup(cooling: *mut core::ffi::c_void) -> bool;
     fn asahi_g16_cooling_startup_poll_ms(cooling: *const core::ffi::c_void) -> u32;
@@ -185,6 +186,12 @@ impl Demand {
         // SAFETY: the retained reference is live; NULL denotes no provider.
         unsafe { asahi_g16_clpc_gpu_clear_busy(self.0) };
     }
+
+    /// The low-power profile's GPU power cap in permille of its target, 0 for none.
+    fn power_share(&self) -> u32 {
+        // SAFETY: the retained reference is live; NULL denotes no provider.
+        unsafe { asahi_g16_clpc_gpu_power_share(self.0) }
+    }
 }
 
 impl Drop for Demand {
@@ -216,11 +223,17 @@ pub(crate) struct Power {
     pub(crate) temperature_mc: i64,
     pub(crate) governor: u32,
     pub(crate) budget: u32,
+    /// Relative dynamic power of each state of the board's table, for the CLPC power cap.
+    dynamic: [u64; policy::PSTATE_MAX as usize + 1],
+    /// The CLPC low-power GPU power cap in permille of its target (0 for none), and the
+    /// ceiling it maps to.
+    pub(crate) clpc_share: u32,
+    pub(crate) clpc_ceiling: u32,
     sensor_error: Option<Error>,
     pub(crate) updates: u64,
     pub(crate) sensor_errors: u64,
     pub(crate) decisions: u64,
-    last_decision: Option<(u32, u32, u32, u32, Option<Error>)>,
+    last_decision: Option<(u32, u32, u32, u32, u32, Option<Error>)>,
     pub(crate) utilization: policy::Governor,
 }
 
@@ -255,6 +268,9 @@ impl Power {
             temperature_mc: 0,
             governor: pmp_initial,
             budget: pmp_initial,
+            dynamic: [0; policy::PSTATE_MAX as usize + 1],
+            clpc_share: 0,
+            clpc_ceiling: TOP_DEFAULT,
             sensor_error: None,
             updates: 0,
             sensor_errors: 0,
@@ -266,13 +282,16 @@ impl Power {
 
     /// Adopts the board's firmware table, `rows` rows including off, before the first
     /// governed publication: its top row is the governor's top state and configured
-    /// ceiling. The J773g table has eleven rows, so its top state is S10.
-    pub(crate) fn set_table(&mut self, rows: u32) {
+    /// ceiling. The J773g table has eleven rows, so its top state is S10. `dynamic` is the
+    /// relative dynamic power of each row, which maps the CLPC's GPU power cap onto states.
+    pub(crate) fn set_table(&mut self, rows: u32, dynamic: [u64; policy::PSTATE_MAX as usize + 1]) {
         let top = policy::top_of(rows);
         self.top = top;
         self.configured = top;
         self.user = top;
         self.utilization.top = top;
+        self.dynamic = dynamic;
+        self.clpc_ceiling = top;
     }
 
     fn apply_clpc_busy(&self, action: policy::ClpcBusyAction) {
@@ -353,7 +372,7 @@ impl Power {
     /// Whether an active burst below the current ceiling can ramp early.
     pub(crate) fn needs_ramp(&self, now: u64) -> bool {
         let level = self.governor.max(self.budget).max(self.sample.backstop);
-        let ceiling = policy::cooling_ceiling(self.top, level);
+        let ceiling = policy::cooling_ceiling(self.top, level).min(self.clpc_ceiling);
         let limit = policy::limit(self.configured, ceiling, self.user);
         self.utilization.ramp_due(now, limit)
     }
@@ -381,10 +400,14 @@ impl Power {
             self.budget = self.sample.budget;
         }
         let level = self.governor.max(self.budget).max(self.sample.backstop);
-        let ceiling = policy::cooling_ceiling(self.top, level);
+        // The low-power profile's GPU power cap (CLPC), as a ceiling by relative power.
+        self.clpc_share = self.clpc.power_share();
+        self.clpc_ceiling = policy::power_share_ceiling(&self.dynamic, self.top, self.clpc_share);
+        let ceiling = policy::cooling_ceiling(self.top, level).min(self.clpc_ceiling);
         let limit = policy::limit(self.configured, ceiling, self.user);
         let decision = (
             limit,
+            self.clpc_ceiling,
             self.governor,
             self.budget,
             self.sample.backstop,
@@ -426,13 +449,15 @@ impl Firmware {
         if decision {
             dev_info!(
                 self.dev(),
-                "M4 cooling: sample_ns={:?} mc={} sensor={:?} governor={} power={} backstop={} limit=S{}\n",
+                "M4 cooling: sample_ns={:?} mc={} sensor={:?} governor={} power={} backstop={} clpc_share={} clpc_ceiling=S{} limit=S{}\n",
                 self.power.last_sample_ns,
                 self.power.temperature_mc,
                 self.power.sensor_error,
                 self.power.governor,
                 self.power.budget,
                 self.power.sample.backstop,
+                self.power.clpc_share,
+                self.power.clpc_ceiling,
                 limit
             );
         }

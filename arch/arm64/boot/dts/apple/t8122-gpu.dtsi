@@ -42,6 +42,8 @@
 		/* Do not hold back ps_gfx sync_state() if the GPU never probes. */
 		post-init-providers = <&ps_gfx>;
 		mboxes = <&agx_mbox>;
+		/* The low-power profile's GPU power cap (Power Saver). */
+		apple,clpc = <&clpc>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>,
 				<&uat_handoff>, <&uat_pagetables_l2>;
 		memory-region-names = "ttbs", "pagetables", "handoff",

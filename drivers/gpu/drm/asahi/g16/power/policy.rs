@@ -57,6 +57,38 @@ pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
     }
 }
 
+/// Relative dynamic power of each state of the board's firmware table: frequency (MHz) times
+/// core voltage (mV) squared, from the rows the boot loader's ADT gives. Row 0 (off) and rows
+/// past the table are 0.
+pub(crate) fn dynamic_power(frequency: &[u32], voltage: &[u32]) -> [u64; PSTATE_MAX as usize + 1] {
+    let mut power = [0u64; PSTATE_MAX as usize + 1];
+    for (i, (f, v)) in frequency.iter().zip(voltage).enumerate().skip(1) {
+        if i < power.len() {
+            power[i] = u64::from(*f) * u64::from(*v) * u64::from(*v);
+        }
+    }
+    power
+}
+
+/// The ceiling for the CLPC low-power GPU power cap on a GPU without a power reading of its
+/// own: the highest state up to `top` whose relative dynamic power (see [`dynamic_power`]) is
+/// at most `share` permille of the top state's, S1 at the least. A `share` of 0 (no cap) or
+/// 1000 and more (the cap at its target), or a table without powers, leaves `top`.
+pub(crate) fn power_share_ceiling(power: &[u64; PSTATE_MAX as usize + 1], top: u32, share: u32) -> u32 {
+    let top = top.clamp(1, PSTATE_MAX);
+    let top_power = power[top as usize];
+    if share == 0 || share >= 1000 || top_power == 0 {
+        return top;
+    }
+    let mut state = top;
+    while state > 1
+        && power[state as usize].saturating_mul(1000) > top_power.saturating_mul(u64::from(share))
+    {
+        state -= 1;
+    }
+    state
+}
+
 /// Percentage of `window` ns the GPU was busy for.
 pub(crate) fn utilization(busy: u64, window: u64) -> u32 {
     if window == 0 {
@@ -666,6 +698,39 @@ mod tests {
 
     /// The ten-row tables' top state; the J773g cases name theirs.
     const TOP: u32 = TOP_DEFAULT;
+
+    /// The J615 (T8122) table as its ADT gives it: S0 off, S1..=S8 (MHz, core mV).
+    const J615_MHZ: [u32; 9] = [0, 338, 618, 796, 928, 1056, 1170, 1278, 1338];
+    const J615_MV: [u32; 9] = [125, 635, 675, 720, 760, 795, 850, 890, 915];
+
+    #[test]
+    fn clpc_power_share_maps_to_states_by_relative_dynamic_power() {
+        let power = dynamic_power(&J615_MHZ, &J615_MV);
+        assert_eq!(power[0], 0);
+        assert_eq!(power[9], 0);
+        assert!(power[1..=8].windows(2).all(|w| w[0] < w[1]));
+        // No cap, or the cap at its target: the whole table.
+        assert_eq!(power_share_ceiling(&power, 8, 0), 8);
+        assert_eq!(power_share_ceiling(&power, 8, 1000), 8);
+        assert_eq!(power_share_ceiling(&power, 8, 1200), 8);
+        // Each CLPC step (an eighth of the target) down to its floor (a quarter).
+        let steps: [(u32, u32); 7] =
+            [(875, 6), (750, 5), (625, 5), (500, 4), (375, 3), (300, 2), (250, 1)];
+        for (share, state) in steps {
+            assert_eq!(power_share_ceiling(&power, 8, share), state, "share {share}");
+        }
+        // Lower shares only lower the ceiling, never below S1.
+        let mut last = 8;
+        for share in (1..=1000).rev() {
+            let state = power_share_ceiling(&power, 8, share);
+            assert!(state <= last && state >= 1);
+            last = state;
+        }
+        // A table without powers, and a top out of range, stay bounded.
+        assert_eq!(power_share_ceiling(&[0; PSTATE_MAX as usize + 1], 8, 500), 8);
+        assert_eq!(power_share_ceiling(&power, 0, 500), 1);
+        assert!(power_share_ceiling(&power, u32::MAX, 500) <= PSTATE_MAX);
+    }
 
     #[test]
     fn provider_sampling_is_independent_of_completion_polling() {

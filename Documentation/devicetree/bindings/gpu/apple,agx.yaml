@@ -106,6 +106,8 @@ properties:
       Host performance controller receiving GPU submission and idle demand.
       GFX supplier power cannot represent GPU work on firmware that keeps
       its coprocessor domain powered while the cores are idle.
+      Where the controller has apple,low-power-gpu-cap, the GPU also takes
+      the low-power profile's power cap from it.
 
   apple,pmp-report-entry:
     $ref: /schemas/types.yaml#/definitions/phandle

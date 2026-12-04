@@ -884,7 +884,7 @@ impl Firmware {
             dev.as_ref(),
             "G16: firmware at READY, starting the backend\n"
         );
-        power.set_table(booted.init.rows);
+        power.set_table(booted.init.rows, booted.init.dynamic);
         let backend = (|| -> Result<_> {
             let graph_session = graph::Graphs::prepare(&mut booted.objects)?;
             let slots = slots::Slots::new()?;

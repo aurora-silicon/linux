@@ -44,6 +44,8 @@ pub(crate) struct InitData {
     root: Arc<FwObject>,
     /// Rows of the board's firmware performance table, including off.
     pub(crate) rows: u32,
+    /// Relative dynamic power of each row (see [`super::power::policy::dynamic_power`]).
+    pub(crate) dynamic: [u64; super::power::policy::PSTATE_MAX as usize + 1],
     /// The register-map records, slot 0 through the highest filled one.
     loader: KVec<u8>,
     /// The complete inventory, including firmware-only log and retention data.
@@ -113,6 +115,10 @@ pub(crate) fn build(
     // The top row of the qualified table, excluding the off state.
     let ceiling = performance.count as u32 - 1;
     let rows = performance.count as u32;
+    let dynamic = super::power::policy::dynamic_power(
+        &performance.frequency[..performance.count],
+        &performance.voltage[..performance.count],
+    );
     let max_khz = performance.frequency[ceiling as usize] * 1000;
     let mut graph = KVec::with_capacity(wire::OBJECT_COUNT, GFP_KERNEL)?;
     for (i, size) in layout.object_size.iter().copied().enumerate() {
@@ -346,6 +352,7 @@ pub(crate) fn build(
             parameter: graph[id::PARAMETER].clone(),
             root: graph[id::ROOT].clone(),
             rows,
+            dynamic,
             loader,
             _graph: graph,
         },

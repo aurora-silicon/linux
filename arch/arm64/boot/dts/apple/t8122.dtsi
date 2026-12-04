@@ -28,6 +28,18 @@
 		rtc1 = &pmu_rtc;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target). The target also caps the GPU's power first.
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t8122-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
