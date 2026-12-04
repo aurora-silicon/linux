@@ -1227,7 +1227,6 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.coproc_slp_ddr = true,
 	.early_cpu_wfi = true,
 	.boot_wfi_delay_ms = 2,
-	.no_pmu_notes = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
 	.boot_mpidr = 0x0,

@@ -245,3 +245,8 @@
 &ps_gfx {
 	apple,sleep-retained;
 };
+
+/* LAB ONLY (M1M2-DEEP #4226): deep by default on the J473 for the PMU-notes row. */
+&sleep {
+	apple,sleep-tested;
+};
