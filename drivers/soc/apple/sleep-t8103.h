@@ -1717,6 +1717,16 @@ static const struct apple_sleep_wake_name t8103_wake_names[] = {
 	{ 133, "ATC0.USBWakeup" }, { 134, "ATC1.USBWakeup" },
 };
 
+/*
+ * SEP and AOP must both be bound (and SEP must have registered its sleep stop)
+ * for T8103 S2R entry; committing with either missing stalls until the 60 s WD1
+ * watchdog resets the SoC.
+ */
+static const struct apple_sleep_gate_coproc t8103_gate_coprocs[] = {
+	{ .compatible = "apple,sep", .strict_unbound = true },
+	{ .compatible = "apple,t8103-aop", .strict_unbound = true },
+};
+
 static const struct apple_sleep_ops t8103_sleep_ops = {
 	.deep_wfi_arm = t8103_deep_wfi_arm,
 	.resume = t8103_resume_stub,
@@ -1747,6 +1757,9 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.own_wake = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	.strict_gate_inventory = true,
+	.gate_coprocs = t8103_gate_coprocs,
+	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	/* MPIDR affinity 2 is the cluster: E 0.0.n, P 1.1.n; start bits 4 * cluster + core */

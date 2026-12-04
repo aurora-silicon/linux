@@ -9,6 +9,7 @@
 struct pmgr_ps_test_reg {
 	u32 val;
 	bool stuck;		/* the actual state no longer follows the target */
+	bool write_error;	/* regmap_write returns -EIO */
 	unsigned int active_reads;	/* reads before a delayed power-on ACK */
 	unsigned int parent_reads;	/* reads before the parent becomes available */
 	bool parent_stuck;
@@ -19,6 +20,7 @@ struct pmgr_ps_test_reg {
 	bool latch_sticky;	/* not even a PS reset clears it */
 	unsigned int reset_writes;	/* writes with the PS reset bit */
 	unsigned int flag_writes;	/* writes that would clear a WAS_*GATED flag */
+	bool auto_gated;	/* actual stays lowered while AUTO_ENABLE is set */
 	unsigned int nwrites;	/* every write; the first of them are in @writes */
 	u32 writes[8];
 };
@@ -28,6 +30,8 @@ static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
 	struct pmgr_ps_test_reg *r = ctx;
 
 	if (FIELD_GET(APPLE_PMGR_PS_TARGET, r->val) != APPLE_PMGR_PS_ACTIVE)
+		goto out;
+	if (r->auto_gated && (r->val & APPLE_PMGR_AUTO_ENABLE))
 		goto out;
 	if (r->parent_read_error)
 		return -EIO;
@@ -49,9 +53,14 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 	u32 parent = r->val & APPLE_PMGR_BUSY;
 	u32 actual;
 
+	if (r->write_error)
+		return -EIO;
+
 	if (r->nwrites < ARRAY_SIZE(r->writes))
 		r->writes[r->nwrites] = val;
 	r->nwrites++;
+	if (!(val & APPLE_PMGR_AUTO_ENABLE))
+		r->auto_gated = false;
 	if (val & APPLE_PMGR_PS_RESET) {
 		r->reset_writes++;
 		if (r->latched && !r->latch_sticky) {
@@ -373,6 +382,26 @@ static void pmgr_ps_power_on_no_reset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
 }
 
+/* Reaching off with BUSY set pulses PS reset only on T8140 (macos_lower). */
+static void pmgr_ps_power_off_busy_macos_lower_only_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, false, &r);
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_BUSY);
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, true, &r);
+	ps->macos_lower = true;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
+	KUNIT_EXPECT_FALSE(test, r->val & (APPLE_PMGR_BUSY | APPLE_PMGR_PS_RESET));
+}
+
 /*
  * Consumer-switched states: a state word at offset 0 whose actual state
  * follows the target (the history bits are set by a power-gate and cleared
@@ -381,6 +410,7 @@ static void pmgr_ps_power_on_no_reset_test(struct kunit *test)
 struct pmgr_ps_test_bank {
 	u32 word[0x30000 / 4];
 	bool stuck;		/* the actual state no longer follows the target */
+	bool write_error;	/* regmap_write returns -EIO */
 	bool ignore_retention;	/* retention writes are dropped */
 	unsigned int nr_log;
 	struct { u32 reg, val; } log[16];
@@ -1073,6 +1103,332 @@ static void pmgr_ps_auto_enable_fail_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 }
 
+static void pmgr_ps_set_auto_pm_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto",
+				       APPLE_PMGR_PS_ACTIVE, true, &r);
+	ps->genpd.status = GENPD_STATE_ON;
+	r->val |= APPLE_PMGR_WAS_PWRGATED;
+
+	/* Enabling auto-PM sets AUTO_ENABLE without clearing W1C flags. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), 0);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, r->flag_writes, 0U);
+
+	/* Simulate hardware power-gating while idle, then disabling auto-PM raises ACTIVE. */
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), 0);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+
+	/* Firmware-owned, inherited, auto-managed, and no-auto-enable domains are rejected. */
+	ps->firmware_owned = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EPERM);
+	ps->firmware_owned = false;
+	ps->no_auto_enable = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EPERM);
+	ps->no_auto_enable = false;
+
+	/* NULL consumer returns -EINVAL; missing or non-PMGR provider returns -EOPNOTSUPP. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(NULL, true), -EINVAL);
+	{
+		struct dev_pm_domain non_pmgr = {};
+		struct device *other_dev = kunit_device_register(test, "apple-pmgr-ps-non-pmgr");
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, other_dev);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(other_dev, false), -EOPNOTSUPP);
+		other_dev->pm_domain = &non_pmgr;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm(other_dev, false), -EOPNOTSUPP);
+		other_dev->pm_domain = NULL;
+	}
+}
+
+/* Write failures, ACTIVE timeouts, and OFF domains leave no_auto_pm unchanged and fail. */
+static void pmgr_ps_set_auto_pm_fail_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	/* Clearing or enabling auto-PM while genpd is OFF must fail without touching hardware. */
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-off",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-fail",
+				       APPLE_PMGR_PS_ACTIVE, true, &r);
+	ps->genpd.status = GENPD_STATE_ON;
+
+	/* Register write failure on enable must not clear no_auto_pm. */
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/* Enabling succeeds once writes work again. */
+	r->write_error = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), 0);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/*
+	 * Register write failure on disable must fail and keep no_auto_pm false
+	 * even when ACTUAL already reads ACTIVE.
+	 */
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -EIO);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/*
+	 * ACTIVE transition timeout while auto-gated must fail and keep
+	 * no_auto_pm false even though the write cleared AUTO_ENABLE.
+	 */
+	r->write_error = false;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	r->stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/*
+	 * Simulate unbind after failed teardown: genpd powers off and back on,
+	 * re-arming AUTO_ENABLE because no_auto_pm stayed false. Next probe
+	 * must still refuse if PMGR cannot clear auto-PM and reach ACTIVE, then
+	 * succeed once PMGR recovers.
+	 */
+	r->stuck = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	ps->genpd.status = GENPD_STATE_OFF;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -EIO);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/* Once the domain can reach ACTIVE again, reprobe succeeds and updates no_auto_pm. */
+	r->write_error = false;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), 0);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+}
+
+/*
+ * Clearing auto-PM under live firmware must require ACTIVE without BUSY and
+ * propagate timeout without power-gating or PS-resetting the domain.
+ */
+static void pmgr_ps_set_auto_pm_latch_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-set-auto-latch",
+				       APPLE_PMGR_PS_ACTIVE, false, &r);
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, true), 0);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+
+	/* Bit 11 latched: clear must time out without power-gating or PS reset. */
+	r->nwrites = 0;
+	r->reset_writes = 0;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]),
+			APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_CLKGATE);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_BUSY);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+
+	/* BUSY still set even when ACTUAL reads ACTIVE must also time out without reset. */
+	r->latched = false;
+	r->nwrites = 0;
+	r->reset_writes = 0;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+		 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE) |
+		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_BUSY;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+
+	/* Externally clocked domains still require ACTIVE (not CLKGATE) when clearing auto-PM. */
+	ps->externally_clocked = true;
+	r->nwrites = 0;
+	r->reset_writes = 0;
+	r->stuck = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+		 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE) |
+		 APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set_auto_pm_locked(ps, false), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_pm);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+}
+
+static struct apple_pmgr_ps *pmgr_ps_test_unique_domain(struct kunit *test, u32 val,
+							const char *label,
+							struct pmgr_ps_test_reg **reg)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct device *dev;
+	char devname[32];
+
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->val = val;
+	snprintf(devname, sizeof(devname), "apple-pmgr-u-%d", atomic_inc_return(&instance));
+	dev = kunit_device_register(test, devname);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ps = kunit_kzalloc(test, sizeof(*ps), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	ps->dev = dev;
+	ps->genpd.name = label;
+	ps->regmap = devm_regmap_init(dev, NULL, r, &pmgr_ps_test_regmap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->regmap);
+	*reg = r;
+	return ps;
+}
+
+/*
+ * Probe auto-PM arming for DT-opted-in (apple,auto-pm) domains: enables
+ * AUTO_ENABLE only when hardware advertises PS_AUTO != 0, latches
+ * no_auto_enable when PS_AUTO == 0 or register read fails, and skips
+ * non-opted-in or guarded domains.
+ */
+static void pmgr_ps_auto_pm_opt_in_probe_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	/* Opt-in domain with PS_AUTO != 0: sets AUTO_ENABLE cleanly. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_PS_ALL_ON,
+					"apcie_sys_st", &r);
+	ps->auto_pm_opt_in = true;
+	apple_pmgr_ps_probe_auto_enable(ps);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_enable);
+	KUNIT_EXPECT_TRUE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+
+	/* Opt-in domain with PS_AUTO == 0: refuses AUTO_ENABLE and latches no_auto_enable. */
+	ps = pmgr_ps_test_unique_domain(test, APPLE_PMGR_PS_ALL_ON, "apcie_sys_st", &r);
+	ps->auto_pm_opt_in = true;
+	apple_pmgr_ps_probe_auto_enable(ps);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
+	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Register read error: refuses AUTO_ENABLE and latches no_auto_enable. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_PS_ALL_ON,
+					"apcie_phy_sw", &r);
+	r->parent_read_error = true;
+	ps->auto_pm_opt_in = true;
+	apple_pmgr_ps_probe_auto_enable(ps);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Non-opted-in T8132 domain (no_auto_enable set): zero writes. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_PS_ALL_ON,
+					"other", &r);
+	ps->no_auto_enable = true;
+	apple_pmgr_ps_probe_auto_enable(ps);
+	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
+/*
+ * Powering on an apple,auto-pm domain verifies hardware PS_AUTO before
+ * setting AUTO_ENABLE and latches no_auto_enable when PS_AUTO == 0.
+ */
+static void pmgr_ps_auto_pm_opt_in_power_on_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_unique_domain(test, FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf),
+					"apcie_sys_st", &r);
+	ps->auto_pm_opt_in = true;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_FALSE(test, ps->no_auto_enable);
+	KUNIT_EXPECT_TRUE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
+
+	ps = pmgr_ps_test_unique_domain(test, 0, "apcie_phy_sw", &r);
+	ps->auto_pm_opt_in = true;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
+	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+}
+
+/*
+ * Lowering an apple,auto-pm domain with AUTO_ENABLE set clears AUTO_ENABLE
+ * first (waking ACTUAL to ACTIVE) before requesting PWRGATE. Domains without
+ * macos_lower or auto_pm_opt_in keep their existing single-step power-off.
+ */
+static void pmgr_ps_power_off_auto_two_step_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_AUTO_ENABLE |
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
+					"apcie_sys_st", &r);
+	r->auto_gated = true;
+	ps->auto_pm_opt_in = true;
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_FALSE(test, !!(r->writes[0] & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_FALSE(test, !!(r->writes[1] & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[1]), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
+
+	/* Negative control: non-opted-in, non-macos_lower domain stays single-step. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_AUTO_ENABLE |
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
+					"plain", &r);
+	r->auto_gated = true;
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]), APPLE_PMGR_PS_PWRGATE);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -1088,6 +1444,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_latch_sleep_test),
 	KUNIT_CASE(pmgr_ps_power_on_latch_sticky_test),
 	KUNIT_CASE(pmgr_ps_power_on_no_reset_test),
+	KUNIT_CASE(pmgr_ps_power_off_busy_macos_lower_only_test),
 	KUNIT_CASE(pmgr_ps_consumer_native_test),
 	KUNIT_CASE(pmgr_ps_consumer_retention_mask_test),
 	KUNIT_CASE(pmgr_ps_consumer_plain_test),
@@ -1106,6 +1463,12 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
+	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
+	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
+	KUNIT_CASE(pmgr_ps_set_auto_pm_latch_test),
+	KUNIT_CASE(pmgr_ps_auto_pm_opt_in_probe_test),
+	KUNIT_CASE(pmgr_ps_auto_pm_opt_in_power_on_test),
+	KUNIT_CASE(pmgr_ps_power_off_auto_two_step_test),
 	{}
 };
 

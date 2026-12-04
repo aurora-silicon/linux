@@ -720,3 +720,11 @@
 &pinctrl_aop {
 	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+};
+
+/* The GPU and the internal panel, for the boot loader's handoff */
+#include "t6050-j716s-gpu-panel.dtsi"
