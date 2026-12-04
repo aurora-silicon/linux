@@ -2796,6 +2796,9 @@ static void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp,
 			return;
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	}
+	/* Each request owns its budget; retries re-arm the work directly. */
+	dcp->typec_reconnect_generation++;
+	dcp->typec_reconnect_tries = 0;
 	mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq, delay);
 }
 
@@ -3621,7 +3624,6 @@ void dcp_external_ready(struct apple_dcp *dcp)
 {
 	if (READ_ONCE(dcp->typec_cable_connected)) {
 		guard(mutex)(&dcp->hpd_mutex);
-		dcp->typec_reconnect_tries = 0;
 		dcp_queue_typec_reconnect_locked(dcp, 0);
 	} else if (dcp->hdmi_hpd && dcp->active &&
 		   gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
@@ -3752,7 +3754,6 @@ void dcp_external_retry_work(struct work_struct *work)
 			if (ret)
 				return;
 		}
-		dcp->typec_reconnect_tries = 0;
 	}
 	guard(mutex)(&dcp->hpd_mutex);
 	dcp_queue_typec_reconnect_locked(dcp, 0);
@@ -4388,6 +4389,8 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct apple_dcp,
 			     typec_reconnect_wq);
 	struct dcp_fabric_session session;
+	u32 generation;
+	unsigned int tries, limit;
 	bool recovery;
 	int ret;
 
@@ -4405,13 +4408,20 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	    READ_ONCE(dcp->typec_follow_retiring))
 		return;
 
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		/* A newer request is queued; leave its deadline and budget alone. */
+		if (delayed_work_pending(&dcp->typec_reconnect_wq))
+			return;
+		generation = dcp->typec_reconnect_generation;
+		session = dcp->typec_reconnect_session;
+		recovery = dcp->typec_reconnect_recovery;
+	}
+
 	if (dcp_typec_sessionless(dcp)) {
 		ret = dcp_dptx_connect(dcp, 0);
 	} else {
 		/* Only the session this work was queued for may connect. */
 		scoped_guard(mutex, &dcp->hpd_mutex) {
-			session = dcp->typec_reconnect_session;
-			recovery = dcp->typec_reconnect_recovery;
 			if (!dcp_session_valid_locked(dcp, session, true))
 				return;
 		}
@@ -4425,10 +4435,8 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 				return;
 		}
 	}
-	if (!ret) {
-		dcp->typec_reconnect_tries = 0;
+	if (!ret)
 		return;
-	}
 	/* A display held for this link will not get ready. */
 	if (READ_ONCE(dcp->external_error))
 		dcp_announce_kick(dcp);
@@ -4441,16 +4449,21 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * the event that ends what kept it (dcp_typec_resume_locked())
 	 * connects again.
 	 */
-	if (++dcp->typec_reconnect_tries <
-	    (dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?
-	     1 : DPTX_RECONNECT_RETRIES)) {
-		mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq,
-				 DPTX_RECONNECT_DELAY);
-		return;
+	limit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?
+		1 : DPTX_RECONNECT_RETRIES;
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (generation != dcp->typec_reconnect_generation)
+			return;
+		tries = ++dcp->typec_reconnect_tries;
+		if (tries < limit) {
+			mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq,
+					 DPTX_RECONNECT_DELAY);
+			return;
+		}
 	}
 
-	dev_err(dcp->dev, "Type-C DPTX reconnect failed after %u retries: %d\n",
-		dcp->typec_reconnect_tries, ret);
+	dev_err(dcp->dev, "Type-C DPTX reconnect failed after %u attempts: %d\n",
+		tries, ret);
 }
 
 /**
@@ -4497,7 +4510,6 @@ static void dcp_typec_attach_locked(struct apple_dcp *dcp)
 	dcp->typec_generation++;
 	WRITE_ONCE(dcp->typec_cable_connected, true);
 	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
-	dcp->typec_reconnect_tries = 0;
 	dcp->typec_reconnect_recovery = false;
 	dcp->placeholder_retried = false;
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
@@ -4937,7 +4949,6 @@ static void dcp_typec_resume_locked(struct apple_dcp *dcp)
 	    dcp->dptxport[0].connected ||
 	    delayed_work_pending(&dcp->typec_reconnect_wq))
 		return;
-	dcp->typec_reconnect_tries = 0;
 	dcp->typec_reconnect_recovery = true;
 	dcp_queue_typec_reconnect_locked(dcp, 0);
 }
@@ -6391,7 +6402,6 @@ void dcp_poweron(struct platform_device *pdev)
 		 */
 		if (READ_ONCE(dcp->typec_cable_connected)) {
 			cancel_delayed_work(&dcp->typec_reconnect_wq);
-			dcp->typec_reconnect_tries = 0;
 			/* the modeset of this commit follows, see dcpep_cb_hotplug() */
 			WRITE_ONCE(dcp->typec_poweron_hpd, true);
 			ret = dcp_dptx_connect(dcp, 0);
@@ -13291,7 +13301,8 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * brought back. The processor stays as it is until a reboot.
 	 */
 	if (action == PM_SUSPEND_PREPARE && dcp_j714s_ext(dcp->dev) &&
-	    !pm_suspend_default_s2idle() && READ_ONCE(dcp->crashed)) {
+	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
+	    READ_ONCE(dcp->crashed)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}

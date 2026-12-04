@@ -687,6 +687,9 @@ ASAHI_TESTS = {
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
+    'sleep-s2idle-fallback-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
+                                   'fallback-any-error', 'drop-precheck-priority'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't8132-v27-tunnel-tests.py': [([], PASS)],
     't8132-v27-connect-tests.py': [([], PASS)],

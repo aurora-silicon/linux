@@ -123,8 +123,8 @@ MUTATIONS = {
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
     # Blind retries of a failed firmware-27 connect.
-    'blind-retries': ('dcp', '(dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?',
-                      '(dcp_uses_t6020_tunnel_flow(dcp) || dcp_is_t8132_ext(dcp) ?'),
+    'blind-retries': ('dcp', '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?',
+                      '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_is_t8132_ext(dcp) ?'),
     # Any release error on firmware 27 taken as done, as before.
     'any-error-released': ('dcp', '} else if (ret == -ETIMEDOUT &&\n\t\t\t   ((ticket && owed) || dcp_t8132_tunnel_gone(dcp, port))) {',
                            '} else if (ret && dcp_t8132_ext_hw(dcp)) {'),
@@ -410,7 +410,7 @@ struct apple_dcp {
 	bool sleep_v27_torn;
 	u64 typec_generation, tb_generation, typec_unplugs;
 	u32 dptx_die, dptx_phy, dptx_dfp_port;
-	unsigned int typec_reconnect_tries;
+	unsigned int typec_reconnect_tries, typec_reconnect_generation;
 	bool typec_reconnect_recovery;
 	struct dcp_fabric_session typec_reconnect_session;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq;

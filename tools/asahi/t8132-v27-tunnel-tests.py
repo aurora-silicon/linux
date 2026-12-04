@@ -187,7 +187,8 @@ int main(void)
             /* Not reached in production (connects inline); with a connector, the work too. */
             assert(attaches == 1 && queues == 0);
         } else {
-            assert(attaches == 0 && queues == 1 && dcp.typec_reconnect_tries == 0);
+            /* The request's budget is reset by the enqueue helper, under hpd_mutex. */
+            assert(attaches == 0 && queues == 1 && dcp.typec_reconnect_tries == 3);
         }
         /* Without a connector, a pipeline of the DRM device connects nothing. */
         if (p == J713_27_2) {
