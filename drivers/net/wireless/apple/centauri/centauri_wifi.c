@@ -3025,6 +3025,7 @@ void centauri_wifi_kick(struct centauri *c)
 
 static int wait_disconnect(struct centauri_wifi *wifi)
 {
+	/* Matches T6050's wait, with headroom over the 500 ms payload budget. */
 	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
 
 	while (wifi->disconnect_pending) {
@@ -3084,6 +3085,12 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 r
 	dev_dbg(&wifi->control->pdev->dev,
 		"Wi-Fi disconnect: rc=%d status=%u reply_cmd=%#x pending=%d\n",
 		ret, reply_status, wifi->reply_command, wifi->disconnect_pending);
+	/*
+	 * Clear disconnect_pending before releasing the lock: nothing drains
+	 * the control ring while disconnected, so leaving it set after a
+	 * timeout or fault would wedge scan, connect, and suspend until rebind.
+	 */
+	wifi->disconnect_pending = false;
 	connected = wifi->connected;
 	wifi->connected = false;
 	wifi->station_signal_valid = false;
