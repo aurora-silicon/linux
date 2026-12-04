@@ -662,6 +662,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	u32 val;
 
 	apple_sleep_set_wd2(s, T8103_WDT_COMMIT_SECS);
+	sleep_note(s, 0x70); /* LAB M1M2-DEEP */
 
 	sleep_ps_save(s);
 
@@ -673,6 +674,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 					  !FIELD_GET(PS_ACTUAL, val), 10,
 					  T8103_SEP_GATE_US);
 	}
+	sleep_note(s, 0x71);
 
 	/* Check committed GPU stop, save AGX fabric tunables, and lower GFX before PMP stop. */
 	t8112.commit_lowered = 0;
@@ -699,7 +701,9 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 		if (sleep_ps_wait_off(s, t8112_commit_off[0]) && gpu_bound)
 			panic("T8112 committed GFX power-off timed out");
 	}
+	sleep_note(s, 0x72);
 	t8103_asc_stop(t8112.pmp_asc, t8112.pmp_mbox);
+	sleep_note(s, 0x73);
 
 	/* Lower pmgr_mini (ps_aon) domains left on by USB/debug/msg. */
 	t8112.aon_lowered = 0;
@@ -717,16 +721,19 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	}
 
 	/* Lower remaining leftover ps domains children-before-parents. */
+	sleep_note(s, 0x74);
 	for (i = 1; i < ARRAY_SIZE(t8112_commit_off); i++) {
 		if (!sleep_ps_on(s, t8112_commit_off[i]))
 			continue;
 		t8112.commit_saved_ps[i] = readl(s->ps + t8112_commit_off[i]);
+		sleep_note_at(s, 2, i);
 		t8112.commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8112_commit_off[i]);
 		sleep_ps_wait_off(s, t8112_commit_off[i]);
 	}
 
 	/* Enable disabled NCO channels so externally-clocked ps_mca0..5 don't hang BUSY. */
+	sleep_note(s, 0x75);
 	t8112.nco_forced = 0;
 	if (t8112.nco) {
 		for (i = 0; i < T8103_NCO_CHANS; i++) {
@@ -741,6 +748,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	}
 
 	writel(0, s->wdt + WDT_WD0_CTL);
+	sleep_note(s, 0x76);
 
 	/*
 	 * Snapshot all wake-restore state AND mask AIC BEFORE cleaning RAM past SLC
@@ -761,6 +769,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 
 	aic_sleep_mask_all();
 	aic_sleep_ack();
+	sleep_note(s, 0x77);
 
 	if (s->mbox) {
 		s->resumes_before = READ_ONCE(s->mbox->resumes);
@@ -790,8 +799,10 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	t8112_dcache_clean_all_levels();
 	dsb(sy);
 	t8112_write_hid4(pcore, hid4_orig);
+	sleep_note(s, 0x78);
 
 	t8112_mcc_channel_stop();
+	sleep_note(s, 0x79);
 
 	for (i = 0; i < ARRAY_SIZE(t8112_mux_park); i++)
 		writel(T8112_MUX_PARK_VAL, t8112.clk_mux + t8112_mux_park[i]);
@@ -805,6 +816,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 
 	t8112.dcs_down_ok = t8103_dcs_step_to(t8112.clk_mux + T8112_DCS_PERF_OFF,
 					      T8112_DCS_SLEEP, &t8112.dcs_down_val);
+	sleep_note(s, 0x7a);
 
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_E);
 	writel(PWRGATE_ON, s->pwrgate + T8112_PWRGATE_P);
@@ -824,6 +836,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	writel(t8112.spmi_vec_saved | T8103_SPMI_VEC_RTC, s->spmi + T8103_SPMI_VEC_ENABLE);
 	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid,
 			      s->soc->pmu_sleep_reg, s->soc->pmu_sleep_val);
+	sleep_note(s, 0x7c);
 
 	t8112.spmi_vec_commit = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
 	t8112.spmi_ack_commit = readl(s->spmi + T8103_SPMI_VEC_ACK);
@@ -871,6 +884,7 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 	u32 val;
 	int i, pmp_ret = 0;
 
+	sleep_note(s, 0x7b);
 	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x51);
 
 	writel(CLUSTER_ON, s->cluster + T8112_CLUSTER_E);
