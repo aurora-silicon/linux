@@ -358,8 +358,7 @@ static int apple_gfx_tvm_suspend(struct device *dev)
 	mutex_lock(&tvm->lock);
 	ret = apple_tvm_restore_all_locked(tvm, true);
 	if (ret) {
-		if (apple_tvm_enable_all_locked(tvm))
-			tvm->sleep_restored = true;
+		tvm->sleep_restored = !!apple_tvm_enable_all_locked(tvm);
 		mutex_unlock(&tvm->lock);
 		return ret;
 	}
@@ -382,9 +381,23 @@ static int apple_gfx_tvm_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_gfx_tvm_pm_ops,
-				apple_gfx_tvm_suspend,
-				apple_gfx_tvm_resume);
+static void apple_gfx_tvm_complete(struct device *dev)
+{
+	struct apple_gfx_tvm *tvm = dev_get_drvdata(dev);
+
+	if (!tvm || !tvm->nr_doms)
+		return;
+
+	mutex_lock(&tvm->lock);
+	if (tvm->sleep_restored)
+		tvm->sleep_restored = !!apple_tvm_enable_all_locked(tvm);
+	mutex_unlock(&tvm->lock);
+}
+
+static const struct dev_pm_ops apple_gfx_tvm_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_gfx_tvm_suspend, apple_gfx_tvm_resume)
+	.complete = pm_sleep_ptr(apple_gfx_tvm_complete),
+};
 
 static const struct of_device_id apple_gfx_tvm_match[] = {
 	{ .compatible = "apple,t8122-gfx-tvm" },
@@ -529,13 +542,14 @@ static void apple_gfx_tvm_suspend_resume_test(struct kunit *test)
 	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
 	unsigned int reads_before, writes_before;
 
-	/* s2idle (not firmware sleep): zero MMIO on suspend and resume. */
+	/* s2idle (not firmware sleep): zero MMIO on suspend, resume, and complete. */
 	st->fw_suspend = false;
 	st->fw_resume = false;
 	reads_before = st->reads;
 	writes_before = st->writes;
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), 0);
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
+	apple_gfx_tvm_complete(tvm->dev);
 	KUNIT_EXPECT_EQ(test, st->reads, reads_before);
 	KUNIT_EXPECT_EQ(test, st->writes, writes_before);
 
@@ -558,6 +572,12 @@ static void apple_gfx_tvm_suspend_resume_test(struct kunit *test)
 			(u32)GFX_TVM_ENABLE);
 	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
 
+	reads_before = st->reads;
+	writes_before = st->writes;
+	apple_gfx_tvm_complete(tvm->dev);
+	KUNIT_EXPECT_EQ(test, st->reads, reads_before);
+	KUNIT_EXPECT_EQ(test, st->writes, writes_before);
+
 	apple_tvm_test_ctx = NULL;
 }
 
@@ -565,6 +585,7 @@ static void apple_gfx_tvm_suspend_partial_timeout_test(struct kunit *test)
 {
 	struct apple_tvm_test_state *st;
 	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
+	unsigned int reads_before, writes_before;
 
 	/*
 	 * DCS disables cleanly; DISP clears ctrl but times out waiting for
@@ -583,6 +604,65 @@ static void apple_gfx_tvm_suspend_partial_timeout_test(struct kunit *test)
 			(u32)GFX_TVM_ENABLE);
 	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
 
+	reads_before = st->reads;
+	writes_before = st->writes;
+	apple_gfx_tvm_complete(tvm->dev);
+	KUNIT_EXPECT_EQ(test, st->reads, reads_before);
+	KUNIT_EXPECT_EQ(test, st->writes, writes_before);
+
+	apple_tvm_test_ctx = NULL;
+}
+
+static void apple_gfx_tvm_suspend_abort_complete_test(struct kunit *test)
+{
+	struct apple_tvm_test_state *st;
+	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
+	unsigned int reads_before, writes_before;
+
+	/*
+	 * When suspend() returns an error, the PM core does not mark
+	 * is_suspended and skips resume(), but dpm_complete() always runs
+	 * complete() for every prepared device. Verify that a failed rollback
+	 * during an aborted suspend is recovered in complete() without calling
+	 * resume().
+	 */
+	KUNIT_EXPECT_PTR_EQ(test, apple_gfx_tvm_pm_ops.complete,
+			    pm_sleep_ptr(apple_gfx_tvm_complete));
+
+	st->fw_suspend = true;
+	st->fw_resume = false;
+	st->status_stuck[APPLE_TVM_DOM_DCS] = true;
+	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = true;
+
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE, 0U);
+	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_TRUE(test, tvm->sleep_restored);
+
+	/* Register accepts writes again before dpm_complete() runs. */
+	st->status_stuck[APPLE_TVM_DOM_DCS] = false;
+	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = false;
+	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+
+	apple_gfx_tvm_complete(tvm->dev);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
+
+	/* Once recovered, subsequent complete() is a zero-MMIO no-op. */
+	reads_before = st->reads;
+	writes_before = st->writes;
+	apple_gfx_tvm_complete(tvm->dev);
+	KUNIT_EXPECT_EQ(test, st->reads, reads_before);
+	KUNIT_EXPECT_EQ(test, st->writes, writes_before);
+
 	apple_tvm_test_ctx = NULL;
 }
 
@@ -592,10 +672,9 @@ static void apple_gfx_tvm_suspend_failed_rollback_resume_test(struct kunit *test
 	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
 
 	/*
-	 * DCS clears ctrl, times out waiting for status clear, and rejects the
-	 * rollback re-enable write. Suspend must fail with dcs.active=false and
-	 * sleep_restored=true while leaving DISP enabled. Once hardware clears,
-	 * resume must reconcile DCS back to enabled.
+	 * If hardware still rejects enable writes through complete() on the
+	 * failing cycle, sleep_restored stays true so a subsequent resume
+	 * reconciles DCS back to enabled once hardware recovers.
 	 */
 	st->fw_suspend = true;
 	st->fw_resume = false;
@@ -603,6 +682,7 @@ static void apple_gfx_tvm_suspend_failed_rollback_resume_test(struct kunit *test
 	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = true;
 
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), -ETIMEDOUT);
+	apple_gfx_tvm_complete(tvm->dev);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE, 0U);
 	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
@@ -640,6 +720,7 @@ static void apple_gfx_tvm_suspend_failed_rollback_resume_test(struct kunit *test
 static struct kunit_case apple_gfx_tvm_cases[] = {
 	KUNIT_CASE(apple_gfx_tvm_suspend_resume_test),
 	KUNIT_CASE(apple_gfx_tvm_suspend_partial_timeout_test),
+	KUNIT_CASE(apple_gfx_tvm_suspend_abort_complete_test),
 	KUNIT_CASE(apple_gfx_tvm_suspend_failed_rollback_resume_test),
 	{}
 };
