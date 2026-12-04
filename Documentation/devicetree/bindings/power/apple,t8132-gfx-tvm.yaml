@@ -19,6 +19,41 @@ description: |
 
 allOf:
   - $ref: power-domain.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8122-gfx-tvm
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names:
+          maxItems: 1
+  - oneOf:
+      - properties:
+          reg:
+            maxItems: 1
+          reg-names:
+            maxItems: 1
+      - properties:
+          reg:
+            minItems: 2
+            maxItems: 2
+          reg-names:
+            minItems: 2
+            maxItems: 2
+        required:
+          - reg-names
+      - properties:
+          reg:
+            minItems: 3
+            maxItems: 3
+          reg-names:
+            minItems: 3
+            maxItems: 3
+        required:
+          - reg-names
 
 properties:
   compatible:
