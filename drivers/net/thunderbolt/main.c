@@ -9,7 +9,10 @@
  *          Mika Westerberg <mika.westerberg@linux.intel.com>
  */
 
+#include <linux/arch_topology.h>
 #include <linux/atomic.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/ethtool.h>
 #include <linux/highmem.h>
 #include <linux/if_vlan.h>
@@ -17,6 +20,8 @@
 #include <linux/module.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
+#include <linux/sched.h>
+#include <linux/sched/topology.h>
 #include <linux/sizes.h>
 #include <linux/thunderbolt.h>
 #include <linux/uuid.h>
@@ -712,6 +717,56 @@ static void tbnet_connect_failed_locked(struct tbnet *net)
 	}
 }
 
+static bool tbnet_fill_max_cap_cpus(struct cpumask *mask)
+{
+	unsigned long min_cap = ULONG_MAX;
+	unsigned long max_cap = 0;
+	unsigned int cpu;
+
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+
+	if (min_cap >= max_cap) {
+		cpus_read_unlock();
+		return false;
+	}
+
+	if (mask) {
+		cpumask_clear(mask);
+		for_each_online_cpu(cpu) {
+			if (arch_scale_cpu_capacity(cpu) == max_cap)
+				cpumask_set_cpu(cpu, mask);
+		}
+	}
+	cpus_read_unlock();
+
+	return !mask || !cpumask_empty(mask);
+}
+
+static void tbnet_set_napi_affinity(struct tbnet *net)
+{
+	cpumask_var_t max_cpus;
+
+	if (!alloc_cpumask_var(&max_cpus, GFP_KERNEL))
+		return;
+
+	if (tbnet_fill_max_cap_cpus(max_cpus)) {
+		netdev_lock(net->dev);
+		if (net->napi.thread)
+			set_cpus_allowed_ptr(net->napi.thread, max_cpus);
+		netdev_unlock(net->dev);
+	}
+
+	free_cpumask_var(max_cpus);
+}
+
 static void tbnet_connected_work(struct work_struct *work)
 {
 	struct tbnet *net = container_of(work, typeof(*net), connected_work);
@@ -774,7 +829,9 @@ static void tbnet_connected_work(struct work_struct *work)
 	netif_start_queue(net->dev);
 
 	netdev_dbg(net->dev, "network traffic started\n");
-	goto out_unlock;
+	mutex_unlock(&net->connection_lock);
+	tbnet_set_napi_affinity(net);
+	return;
 
 err_stop_rings:
 	tbnet_disable_napi(net);
@@ -1643,6 +1700,9 @@ static int tbnet_probe(struct tb_service *svc)
 		free_netdev(dev);
 		return ret;
 	}
+
+	if (tbnet_fill_max_cap_cpus(NULL))
+		dev_set_threaded(dev, NETDEV_NAPI_THREADED_ENABLED);
 
 	return 0;
 }
