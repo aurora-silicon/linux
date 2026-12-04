@@ -237,7 +237,9 @@ impl sched::JobImpl for Job {
             Sink::G14V27_2(runtime)=>runtime.submit(job.packet.clone()),
         };
         if let Err(e)=submitted {
-            pr_err!("M3 scheduler: submission failed {:?}\n",e);
+            if e != EAGAIN {
+                pr_err!("M3 scheduler: submission failed {:?}\n",e);
+            }
             // submit() failed before this packet could be published.
             job.packet.release_guard();job.packet.fail_packet(e);
         }
@@ -452,7 +454,13 @@ impl queue::Queue for Queue {
             vm_job:KBox::pin_init(new_mutex!(Some(vm_job)),GFP_KERNEL)?},GFP_KERNEL)?;
         let mut job=self.entity.new_job(1,Job{shared:self.shared.clone(),packet})?;
         for sync in syncs.drain(0..in_sync_count) {if let Some(f)=sync.fence {job.add_dependency(f)?;}}
-        let mut job=job.arm();let finished=job.fences().finished();job.push();
+        let mut job=job.arm();
+        let finished={
+            let mut fences=job.fences();
+            fences.set_dont_pipeline();
+            fences.finished()
+        };
+        job.push();
         for mut sync in syncs {if let Some(chain)=sync.chain_fence.take() {
             sync.syncobj.add_point(chain,&finished,sync.timeline_value);
         } else {sync.syncobj.replace_fence(Some(&finished));}}

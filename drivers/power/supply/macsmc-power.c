@@ -69,6 +69,8 @@
 #define CHLS_MAX_HOLD_LIMIT		99
 /* CH0J: 1 cuts external power inflow, the system runs from the battery */
 #define CH0J_INFLOW_OFF			1
+/* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
+#define CHIE_INFLOW_OFF			BIT(3)
 #define CHWA_FIXED_END_THRESHOLD	80
 #define CHWA_PROP_WRITE_THRESHOLD	95
 
@@ -102,6 +104,7 @@ struct macsmc_power {
 	bool has_ch0c; /* Inhibit charge (Older firmware) */
 	bool has_chte; /* Inhibit charge (Modern firmware) */
 	bool has_ch0j; /* Inflow off: force discharge where CH0I is absent */
+	bool has_chie; /* External inflow enable/disable key (0x08 cuts inflow) */
 	/*
 	 * Where neither CHTE nor CH0C exists, inhibit-charge holds the charge
 	 * at the current level with CHLS_HOLD; the user's own CHLS limit is
@@ -375,9 +378,10 @@ static unsigned int macsmc_battery_charge_behaviours(struct macsmc_power *power)
 {
 	unsigned int behaviours = 0;
 
-	if (power->has_ch0i || power->has_ch0c || power->has_chte || power->has_chls)
+	if (power->has_ch0i || power->has_ch0c || power->has_chte ||
+	    power->has_chls || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
-	if (power->has_ch0i || power->has_ch0j)
+	if (power->has_ch0i || power->has_ch0j || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
 	if (power->has_chte || power->has_ch0c || power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
@@ -395,6 +399,14 @@ static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
 	u16 vu16;
 
 	guard(mutex)(&power->charge_lock);
+
+	if (power->has_chie) {
+		ret = apple_smc_read_u8(power->smc, SMC_KEY(CHIE), &val8);
+		if (ret)
+			return ret;
+		if (val8 & CHIE_INFLOW_OFF)
+			return POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+	}
 
 	if (power->has_ch0i) {
 		ret = apple_smc_read_u8(power->smc, SMC_KEY(CH0I), &val8);
@@ -447,6 +459,40 @@ static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
 }
 
 /*
+ * Let external power in again: clear every key that can cut it. Try them all,
+ * so that a fault on one does not leave another set, and report the first error.
+ */
+static int macsmc_battery_inflow_on(struct macsmc_power *power)
+{
+	int ret, err = 0;
+
+	lockdep_assert_held(&power->charge_lock);
+
+	if (power->has_chie) {
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(CHIE), 0);
+		if (ret < 0)
+			err = ret;
+	}
+	if (power->has_ch0i) {
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
+		if (ret < 0 && !err)
+			err = ret;
+	} else if (power->has_ch0j) {
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
+		if (ret < 0 && !err)
+			err = ret;
+	}
+	return err;
+}
+
+static bool macsmc_chie_key_usable(const struct apple_smc_key_info *info)
+{
+	return info->size == sizeof(u8) &&
+	       (info->flags & (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE)) ==
+	       (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE);
+}
+
+/*
  * Stop charging where the SMC has no plain inhibit key: hold the charge at
  * its current level (CHLS limit = the reported charge, CHLS_HOLD set, no
  * drain). The user's own limit is kept and restored when the hold ends.
@@ -465,11 +511,9 @@ static int macsmc_battery_hold_charge(struct macsmc_power *power)
 	ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &level);
 	if (ret)
 		return ret;
-	if (power->has_ch0j) {
-		ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
-		if (ret < 0)
-			return ret;
-	}
+	ret = macsmc_battery_inflow_on(power);
+	if (ret < 0)
+		return ret;
 	if (!(chls & CHLS_HOLD))
 		power->chls_user_limit = chls & CHLS_LIMIT_MASK;
 	level = clamp_t(u8, level, CHLS_MIN_END_THRESHOLD, CHLS_MAX_HOLD_LIMIT);
@@ -511,15 +555,9 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 		 * reply carries the SMC's response size, which may echo the
 		 * request length: only a negative value is a failure.
 		 */
-		if (power->has_ch0i) {
-			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
-			if (ret < 0)
-				return ret;
-		} else if (power->has_ch0j) {
-			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
-			if (ret < 0)
-				return ret;
-		}
+		ret = macsmc_battery_inflow_on(power);
+		if (ret < 0)
+			return ret;
 
 		if (power->has_chte) {
 			ret = apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 0);
@@ -542,6 +580,11 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 		return 0;
 
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		if (power->has_chte || power->has_ch0c) {
+			ret = macsmc_battery_inflow_on(power);
+			if (ret < 0)
+				return ret;
+		}
 		if (power->has_chte)
 			return apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 1);
 		else if (power->has_ch0c)
@@ -552,6 +595,19 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 			return -EOPNOTSUPP;
 
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
+		if (power->has_chie) {
+			if (power->has_ch0i) {
+				ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
+				if (ret < 0)
+					return ret;
+			} else if (power->has_ch0j) {
+				ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
+				if (ret < 0)
+					return ret;
+			}
+			return apple_smc_write_u8(power->smc, SMC_KEY(CHIE),
+						  CHIE_INFLOW_OFF);
+		}
 		if (power->has_ch0i)
 			return apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 1);
 		if (power->has_ch0j)
@@ -1221,6 +1277,10 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			power->has_ch0i = true;
 		else if (apple_smc_key_exists(smc, SMC_KEY(CH0J)))
 			power->has_ch0j = true;
+		if (!power->has_ch0i &&
+		    apple_smc_get_key_info(smc, SMC_KEY(CHIE), &info) >= 0 &&
+		    macsmc_chie_key_usable(&info))
+			power->has_chie = true;
 
 		ret = apple_smc_get_key_info(power->smc, SMC_KEY(BCF0), &info);
 		if (ret) {
