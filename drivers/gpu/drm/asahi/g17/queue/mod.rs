@@ -333,6 +333,7 @@ impl<B: Backend> Queue<B> {
             publication,
             ordering_host_waits,
             ordering_firmware_waits,
+            ordering_firmware_published,
             inherited_timestamp_waits,
         ) = {
             let ordering = EnqueueOrdering::build(
@@ -380,6 +381,7 @@ impl<B: Backend> Queue<B> {
                 publication,
                 ordering.host_waits,
                 ordering.firmware_waits,
+                ordering.firmware_published,
                 inherited_timestamp_waits,
             )
         };
@@ -412,12 +414,17 @@ impl<B: Backend> Queue<B> {
             checked_inputs.push(fence, GFP_KERNEL)?;
         }
         // Firmware orders execution after each producer; the scheduler needs only the latest
-        // scheduled fence of them (dependency::ProducerWaits).
+        // scheduled fence of producers that have not already been published into firmware.
         let mut producer_waits = super::dependency::ProducerWaits::new();
-        for (scheduled, _) in &ordering_firmware_waits {
-            producer_waits.producer(scheduled, |fence| {
-                Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
-            })?;
+        for ((scheduled, _), published) in ordering_firmware_waits
+            .iter()
+            .zip(ordering_firmware_published.iter())
+        {
+            if !*published && job::fence_status(scheduled) <= 0 {
+                producer_waits.producer(scheduled, |fence| {
+                    Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
+                })?;
+            }
         }
         // Their failures are checked through the other engine's failure log: one reference
         // instead of a completed fence per producer.
@@ -838,6 +845,9 @@ trait FrontierEntry: outstanding::Status {
     }
     fn completed(&self) -> &Fence;
     fn scheduled(&self) -> &Fence;
+    fn inline_published(&self) -> bool {
+        false
+    }
 }
 
 impl FrontierEntry for Fences {
@@ -859,6 +869,10 @@ impl FrontierEntry for Fences {
 
     fn scheduled(&self) -> &Fence {
         &self.scheduled
+    }
+
+    fn inline_published(&self) -> bool {
+        self.inline_published
     }
 }
 
@@ -895,6 +909,7 @@ struct EnqueueOrdering<'a> {
     reach: [u64; 2],
     host_waits: KVec<Fence>,
     firmware_waits: KVec<(Fence, Fence)>,
+    firmware_published: KVec<bool>,
     inherited_timestamp_waits: KVec<Fence>,
 }
 
@@ -926,6 +941,7 @@ impl<'a> EnqueueOrdering<'a> {
         let mut predecessors = KVec::new();
         let mut host = KVec::new();
         let mut firmware = KVec::new();
+        let mut firmware_published = KVec::new();
         let mut inherited_timestamp_waits = KVec::new();
         // A covered publication some kept predecessor already has as an ancestor needs no link of
         // its own: it fires before that predecessor, which fires before this command, and its
@@ -1024,12 +1040,14 @@ impl<'a> EnqueueOrdering<'a> {
                         (entry.scheduled().clone(), entry.completed().clone()),
                         GFP_KERNEL,
                     )?;
+                    firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
                 }
             } else {
                 firmware.push(
                     (entry.scheduled().clone(), entry.completed().clone()),
                     GFP_KERNEL,
                 )?;
+                firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
             }
         }
 
@@ -1038,6 +1056,7 @@ impl<'a> EnqueueOrdering<'a> {
             reach,
             host_waits: host,
             firmware_waits: firmware,
+            firmware_published,
             inherited_timestamp_waits,
         })
     }

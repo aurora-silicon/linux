@@ -295,6 +295,12 @@ impl Packet {
         !self.inputs.is_empty() || self.producers.is_some()
     }
 
+    /// Host-waited inputs keep a packet on the scheduler publication path;
+    /// already-published cross-engine firmware producers do not.
+    pub(crate) fn has_host_dependencies(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+
     pub(crate) fn begin_publication(&self) -> bool {
         self.publication
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -648,6 +654,10 @@ pub(crate) struct Fences {
     /// producers in firmware: what that engine's failure log must keep for it.
     pub(crate) producers: Option<(u64, Option<u64>)>,
     pub(crate) owner: Arc<Completion>,
+    /// True when `Scheduler::enqueue()` already published this command inline
+    /// before returning, so later cross-engine consumers can publish inline too
+    /// without waiting for `scheduled` to signal through `drm_sched`.
+    pub(crate) inline_published: bool,
 }
 
 impl super::dependency::Retention for Fences {
@@ -786,6 +796,7 @@ impl<B: Backend> Scheduler<B> {
             timestamp_waits: None,
             producers: None,
             owner: packet.completion.clone(),
+            inline_published: inline && packet.is_published(),
         })
     }
 }
