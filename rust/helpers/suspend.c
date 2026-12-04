@@ -11,3 +11,8 @@ __rust_helper bool rust_helper_pm_resume_via_firmware(void)
 {
 	return pm_resume_via_firmware();
 }
+
+__rust_helper bool rust_helper_pm_dark_wake(void)
+{
+	return pm_dark_wake();
+}
