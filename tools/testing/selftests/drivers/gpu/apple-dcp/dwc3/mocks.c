@@ -266,7 +266,7 @@ static inline bool apple_t8132_usb_host_first(void)
 #define WRITE_ONCE(p, v) ((p) = (v))
 static void _atcphy_dwc3_reset_assert(struct apple_atcphy *p);
 static void atcphy_usb2_power_off(struct apple_atcphy *p);
-static void atcphy_restore_after_pd_off(struct apple_atcphy *p);
+static int atcphy_restore_after_pd_off(struct apple_atcphy *p);
 static int atcphy_power_off(struct apple_atcphy *p);
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
 

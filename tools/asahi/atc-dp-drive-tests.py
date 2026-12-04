@@ -86,7 +86,7 @@ static int calls_rate, calls_stop, calls_other, last_rate = -1;
 static bool atcphy_t8132_dp_on(struct apple_atcphy *a) { return dp_on; }
 static int j700_dp_configure(struct apple_atcphy *a, struct phy_configure_opts_dp *o) { calls_other++; return 0; }
 static int atcphy_dpphy_configure_t8122(struct apple_atcphy *a, struct phy_configure_opts_dp *o) { calls_other++; return 0; }
-static void atcphy_restore_after_pd_off(struct apple_atcphy *a) { }
+static int atcphy_restore_after_pd_off(struct apple_atcphy *a) { return 0; }
 static int atcphy_dp_set_rate_t8122(struct apple_atcphy *a, u32 r) { calls_other++; return 0; }
 static int atcphy_rpm_get(struct apple_atcphy *a) { return 0; }
 static void atcphy_rpm_put(struct apple_atcphy *a) { }

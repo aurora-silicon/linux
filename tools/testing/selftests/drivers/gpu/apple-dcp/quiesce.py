@@ -180,7 +180,7 @@ static struct { enum atcphy_pipehandler_state pipehandler_state; bool enable_dp_
 static struct apple_atcphy ordinary_phy;
 static struct phy usb_phy={.data=&ordinary_phy};
 static unsigned phy_warns,configure_calls,lane_requests;
-static void atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); }
+static int atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); return 0; }
 static int atcphy_park_pipehandler(struct apple_atcphy *p, bool keep_dp) { (void)keep_dp;p->pipe_state=ATCPHY_PIPEHANDLER_STATE_DUMMY;return 0; }
 static int atcphy_configure_pipehandler(struct apple_atcphy *p,bool on) { (void)p;(void)on;assert(false);return -EINVAL; }
 /* Role exit parks the ordinary PIPE first; a live legacy park is never owed here. */

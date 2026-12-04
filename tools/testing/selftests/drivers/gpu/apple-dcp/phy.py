@@ -163,7 +163,7 @@ static bool of_machine_is_compatible(const char *name) { (void)name; return fals
 #ifndef WRITE_ONCE
 #define WRITE_ONCE(v, x) ((v) = (x))
 #endif
-static void atcphy_restore_after_pd_off(struct apple_atcphy *);
+static int atcphy_restore_after_pd_off(struct apple_atcphy *);
 static int atcphy_power_off(struct apple_atcphy *);
 static int atcphy_configure(struct apple_atcphy *, enum atcphy_mode);
 
@@ -2015,7 +2015,7 @@ static void core_clear32(struct apple_atcphy *p, u32 o, u32 v) { core_mask32(p, 
        polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; })
 /* Lane configuration is outside this test: count calls and commit its result. */
 /* Observation is read-only and separately tested; retain production caller control flow. */
-static void __attribute__((unused)) atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); }
+static int __attribute__((unused)) atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); return 0; }
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */

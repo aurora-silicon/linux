@@ -3009,7 +3009,7 @@ static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
 	return ret;
 }
 
-static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
+static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
 
 static int atcphy_dp_stop(struct apple_atcphy *atcphy)
 {
@@ -3030,7 +3030,9 @@ static int atcphy_dp_stop(struct apple_atcphy *atcphy)
 	if (atcphy->dp_link_rate < 0)
 		return 0;
 
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
@@ -3069,7 +3071,9 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	/* the AUSPLL is in use as the Thunderbolt DP tunnel pixel clock */
 	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
 		return -EBUSY;
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	cfg = &dp_lr_config[lr];
 
@@ -4989,7 +4993,7 @@ static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
  * On T8132 the domain also switches off at runtime, once an idle PHY and its
  * USB controller have both suspended, see atcphy_rpm_get().
  */
-static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
+static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 {
 	enum atcphy_mode mode = atcphy->mode;
 	int ret;
@@ -4998,10 +5002,9 @@ static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 
 	/* The CIO host restores this epoch before restarting its controller. */
 	if (atcphy->cio_sleep.prepared)
-		return;
+		return 0;
 	if (!atcphy->hw->restore_after_pd_off || !READ_ONCE(atcphy->pd_was_off))
-		return;
-	WRITE_ONCE(atcphy->pd_was_off, false);
+		return 0;
 
 	atcphy_forget_common_state(atcphy);
 
@@ -5013,9 +5016,12 @@ static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 	/* As at probe, M4 acquires its common bank only on USB3 admission. */
 	if (!atcphy->hw->usb2_only) {
 		ret = atcphy_power_off(atcphy);
-		if (ret)
+		if (ret) {
 			dev_warn(atcphy->dev,
 				 "PHY did not power down after its domain was off: %d\n", ret);
+			atcphy->mode = mode;
+			return ret;
+		}
 	}
 	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
 
@@ -5027,10 +5033,15 @@ static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 			atcphy_setup_pipehandler(atcphy);
 		} else {
 			ret = atcphy_configure_pipehandler_dummy(atcphy, false);
-			if (ret)
+			if (ret) {
 				dev_warn(atcphy->dev,
 					 "Failed to park the PIPE after its domain was off: %d\n",
 					 ret);
+				atcphy->pipe_pending = true;
+				atcphy->mode = mode;
+				return ret;
+			}
+			atcphy->pipe_pending = false;
 			atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
 		}
 		dev_dbg(atcphy->dev,
@@ -5052,20 +5063,30 @@ static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 			set32(atcphy->regs.usb2phy + USB2PHY_SIG, atcphy_usb2_sig_host(atcphy));
 	}
 
-	if (mode == APPLE_ATCPHY_MODE_OFF)
-		return;
-	ret = atcphy_configure(atcphy, mode);
-	if (ret)
-		dev_warn(atcphy->dev, "Failed to restore mode %d after its domain was off: %d\n",
-			 mode, ret);
+	if (mode != APPLE_ATCPHY_MODE_OFF) {
+		ret = atcphy_configure(atcphy, mode);
+		if (ret) {
+			dev_warn(atcphy->dev,
+				 "Failed to restore mode %d after its domain was off: %d\n",
+				 mode, ret);
+			atcphy->mode = mode;
+			return ret;
+		}
+	}
+
+	WRITE_ONCE(atcphy->pd_was_off, false);
+	return 0;
 }
 
 static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 
 	if (mode != PHY_MODE_USB_HOST && mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
@@ -5094,9 +5115,12 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 static int atcphy_usb2_init(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 	if (atcphy->usb_off_pending)
 		return -EBUSY;
 	if (atcphy->pipe_pending &&
@@ -5194,7 +5218,9 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 
 	/*
 	 * dwc3 has left its role: nothing drives the PIPE any more, and the
@@ -5306,7 +5332,9 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 
 	if (atcphy->usb_off_pending)
 		return -EBUSY;
@@ -5574,7 +5602,9 @@ static int atcphy_dpphy_configure_t8122(struct apple_atcphy *atcphy,
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 
 	if (opts->set_lanes)
 		return -EINVAL;
@@ -5615,7 +5645,9 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 			if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
 			    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP)
 				return -EOPNOTSUPP;
-			atcphy_restore_after_pd_off(atcphy);
+			ret = atcphy_restore_after_pd_off(atcphy);
+			if (ret)
+				return ret;
 			ret = atcphy_dp_set_rate_t8122(atcphy, opts->link_rate);
 			if (ret)
 				dev_err(atcphy->dev, "DP link rate %u failed: %d\n",
@@ -5746,7 +5778,9 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 		atcphy->tunnel_dpin_rate[dpin] = 0;
 		return 0;
 	}
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 	/* A stale source must not retune or stop another source's clock. */
 	if ((atcphy->tunnel_users & BIT(dpin)) &&
 	    atcphy->tunnel_source[dpin] != source)
@@ -6266,7 +6300,9 @@ static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 
 	/* The controller is only reset once it has stopped. */
 	atcphy->host_active = false;
@@ -6287,9 +6323,12 @@ static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned
 static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	atcphy_restore_after_pd_off(atcphy);
+	ret = atcphy_restore_after_pd_off(atcphy);
+	if (ret)
+		return ret;
 	if (atcphy->t8103_dummy_pending) {
 		int ret = atcphy_park_live_t8103_pipehandler(atcphy);
 
@@ -7133,7 +7172,9 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 	scoped_guard(mutex, &atcphy->lock) {
 		if (atcphy->cio_sleep.prepared)
 			return atcphy_mux_is_noop(atcphy, target_mode) ? 0 : -EBUSY;
-		atcphy_restore_after_pd_off(atcphy);
+		ret = atcphy_restore_after_pd_off(atcphy);
+		if (ret)
+			return ret;
 		/*
 		 * Only a lane or PIPE change, or a SuperSpeed port still owed
 		 * its power, needs the USB3 root hub below. Taking it means
@@ -9227,8 +9268,8 @@ static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 			return;
 		atcphy->sleep_ss_down = false;
 		mode = atcphy->typec_mode;
-		atcphy_restore_after_pd_off(atcphy);
-		if (atcphy_mux_is_noop(atcphy, mode)) {
+		ret = atcphy_restore_after_pd_off(atcphy);
+		if (!ret && atcphy_mux_is_noop(atcphy, mode)) {
 			dev_dbg(atcphy->dev, "SuperSpeed side already in mode %d after the sleep\n",
 				mode);
 			return;
@@ -9662,9 +9703,7 @@ static int atcphy_resume(struct device *dev)
 	 */
 	if (atcphy->idle_rpm && pm_runtime_status_suspended(dev))
 		return 0;
-	atcphy_restore_after_pd_off(atcphy);
-
-	return 0;
+	return atcphy_restore_after_pd_off(atcphy);
 }
 
 /* Consumer device links shut DWC3 down before this supplier is visited. */

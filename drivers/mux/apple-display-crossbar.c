@@ -9,7 +9,9 @@
 
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/mod_devicetable.h>
@@ -132,6 +134,8 @@ struct apple_dpxbar {
 	bool uhbr[T8142_MUX_MAX];
 	bool enabled[T8142_MUX_MAX];
 	bool faulted;
+	bool removed;
+	struct mutex rpm_lock;
 	spinlock_t lock;
 };
 
@@ -379,6 +383,10 @@ static int apple_dpxbar_rpm_set(struct mux_control *mux, int state)
 
 	if (state != MUX_IDLE_DISCONNECT && (state < 0 || state >= 9))
 		return -EINVAL;
+
+	guard(mutex)(&xbar->rpm_lock);
+	if (xbar->removed)
+		return state == MUX_IDLE_DISCONNECT ? 0 : -ENODEV;
 	if (state == MUX_IDLE_DISCONNECT && !test_bit(index, &xbar->rpm_held)) {
 		xbar->selected_dispext[index] = MUX_IDLE_DISCONNECT;
 		return 0;
@@ -650,6 +658,10 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 	bool rpm_temp = false;
 	unsigned int rpm_puts = 0;
 
+	guard(mutex)(&dpxbar->rpm_lock);
+	if (dpxbar->removed)
+		return enable ? -ENODEV : 0;
+
 	if (dpxbar->hw->runtime_pm) {
 		if (!enable && dpxbar->probed) {
 			bool need_mmio;
@@ -909,6 +921,10 @@ int apple_dpxbar_preselect(struct mux_control *mux, int state)
 	unsigned int rpm_puts = 0;
 	bool rpm_temp = false;
 
+	guard(mutex)(&dpxbar->rpm_lock);
+	if (dpxbar->removed)
+		return state == MUX_IDLE_DISCONNECT ? 0 : -ENODEV;
+
 	if (dpxbar->hw->runtime_pm) {
 		if (state == MUX_IDLE_DISCONNECT) {
 			bool active;
@@ -987,7 +1003,9 @@ int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 
 	xbar = mux_chip_priv(mux->chip);
 	spin_lock_irqsave(&xbar->lock, flags);
-	if (xbar->selected_dispext[index] >= 0 &&
+	if (xbar->removed) {
+		ret = -ENODEV;
+	} else if (xbar->selected_dispext[index] >= 0 &&
 	    xbar->selected_dispext[index] != state) {
 		ret = -EBUSY;
 	} else if (xbar->hw->runtime_pm && xbar->selected_dispext[index] < 0) {
@@ -1412,6 +1430,34 @@ static void apple_dpxbar_domain_release(void *data)
 	dev_pm_domain_detach(pd, true);
 }
 
+/*
+ * Release any runtime-PM references still held for selected or preselected
+ * outputs when the provider unbinds, before devm_pm_runtime_enable() disables
+ * runtime PM. Any consumer handle still alive sees xbar->removed and becomes
+ * a no-op on deselect instead of touching unmapped registers or PM state.
+ */
+static void apple_dpxbar_rpm_release(void *data)
+{
+	struct apple_dpxbar *xbar = data;
+	unsigned long flags;
+	unsigned int i, rpm_puts = 0;
+
+	guard(mutex)(&xbar->rpm_lock);
+	spin_lock_irqsave(&xbar->lock, flags);
+	xbar->removed = true;
+	for (i = 0; i < xbar->hw->n_mux; i++) {
+		if (test_and_clear_bit(i, &xbar->rpm_held))
+			rpm_puts++;
+		if (test_and_clear_bit(i, &xbar->rpm_preselect))
+			rpm_puts++;
+		xbar->selected_dispext[i] = MUX_IDLE_DISCONNECT;
+	}
+	spin_unlock_irqrestore(&xbar->lock, flags);
+
+	while (rpm_puts--)
+		pm_runtime_put_sync_suspend(xbar->dev);
+}
+
 static void apple_dpxbar_common_domain_release(void *data)
 {
 	struct apple_dpxbar *xbar = data;
@@ -1479,6 +1525,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	dpxbar = mux_chip_priv(mux_chip);
 	dpxbar->hw = hw;
 	mux_chip->ops = hw->ops;
+	mutex_init(&dpxbar->rpm_lock);
 	spin_lock_init(&dpxbar->lock);
 
 	dpxbar->dev = dev;
@@ -1494,6 +1541,9 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, dpxbar);
 	if (hw->runtime_pm) {
 		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, apple_dpxbar_rpm_release, dpxbar);
 		if (ret)
 			return ret;
 	}

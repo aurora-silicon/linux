@@ -177,7 +177,7 @@ static void atcphy_pipehandler_set_mux(struct apple_atcphy *a, u32 data, u32 clk
 }
 static struct apple_atcphy *phy_get_drvdata(struct phy *f) { return f->data; }
 static struct apple_atcphy *typec_mux_get_drvdata(struct typec_mux_dev *m) { return m->data; }
-static void atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; restore_calls++; }
+static int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; restore_calls++; return 0; }
 static int atcphy_usb2_power_off(struct apple_atcphy *a) {
     (void)a; usb2_power_off_calls++; return 0;
 }
