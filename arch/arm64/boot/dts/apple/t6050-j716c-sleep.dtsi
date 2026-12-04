@@ -82,6 +82,8 @@
 				   <&aop_spmi0>;
 		/* SEP's, PMP0's, SIO's and the DCP's DART, stopped in the sleep's last steps */
 		apple,sleep-darts = <&sep_dart>, <&pmp0_dart>, <&sio_dart>, <&dcp_dart>;
+		/* The encoders' system domains: lowered at the entry when left on with no user */
+		apple,entry-off-domains = <&ps_venc0_sys>, <&ps_venc1_sys>;
 		/* The N1's host: its link is shut down for the sleep and brought back after it */
 		apple,radio-pcie = <&pcie0>;
 		apple,pinctrl = <&pinctrl_ap>;
