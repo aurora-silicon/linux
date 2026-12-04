@@ -5715,6 +5715,23 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	}
 }
 
+/*
+ * An HDMI unplug held while the CRTC was off (dcpep_cb_hotplug()): HPD is still low, so the
+ * display is gone. Report it as the firmware's unplug would have been.
+ */
+static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_off_unplug_wq);
+
+	if (!READ_ONCE(dcp->hdmi_crtc_off) || !dcp->hdmi_hpd ||
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
+		return;
+	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
+	disconnected_hpd_event(dcp->connector);
+}
+
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	if (dcp_is_typec_output(dcp)) {
@@ -5853,6 +5870,10 @@ void dcp_poweron(struct platform_device *pdev)
 	/* T6040 S2R: powered once the link is back (dcp_t6040_ext_link_down()). */
 	if (READ_ONCE(dcp->t6040_relinking))
 		return;
+
+	/* The link comes back below: an HDMI unplug held meanwhile is over. */
+	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
 
 	/* The takeover trial powered it on before the eviction. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
@@ -6288,6 +6309,12 @@ void dcp_poweroff(struct platform_device *pdev)
 		/* dcp_poweron() reconnects the link on DPMS wake. */
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 	}
+	/*
+	 * The fixed HDMI output: a display left without a signal goes to standby, and some
+	 * drop HPD for about a second as they do. Hold that unplug (see dcpep_cb_hotplug()).
+	 */
+	if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route))
+		WRITE_ONCE(dcp->hdmi_crtc_off, true);
 
 	_dcp_poweroff(dcp, false);
 
@@ -9370,6 +9397,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	init_completion(&dcp->typec_iomfb_hpd_ready);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq,
 			  dcp_typec_reconnect_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_hdmi_off_unplug_work);
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, dcp_link_recovery_work);
 	mutex_init(&dcp->tb_event_lock);
 	INIT_WORK(&dcp->tb_event_work, dcp_tb_event_work);
@@ -9968,6 +9996,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_work_sync(&dcp->t6040_link_work);
 		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
+		cancel_delayed_work_sync(&dcp->hdmi_off_unplug_wq);
 		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
 		    dcp->dpms_powered_off)
 			dcp_dpms_power_on(dcp);

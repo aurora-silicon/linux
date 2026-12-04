@@ -3358,6 +3358,21 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		return;
 	}
 	/*
+	 * The fixed HDMI output with its CRTC off: the display goes to standby, and some drop
+	 * HPD for about a second as they do. Reported, that unplug and the replug after it make
+	 * the desktop light the returning display, which then turns it off again, over and over.
+	 * Keep the connector as it is; dcp_poweron() connects the link again, and HPD still low
+	 * after DCP_HDMI_OFF_UNPLUG_MS is reported as the unplug (dcp_hdmi_off_unplug_work()).
+	 */
+	if (!(*connected) && READ_ONCE(dcp->hdmi_crtc_off)) {
+		dev_dbg(dcp->dev, "cb_hotplug() holding unplug of powered-off HDMI output\n");
+		dcp_mode_invalidate(&dcp->mode_state);
+		schedule_work(&dcp->vblank_wq);
+		mod_delayed_work(system_wq, &dcp->hdmi_off_unplug_wq,
+				 msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+		return;
+	}
+	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
 	 * back (see dcp_t6040_ext_link_down()).
