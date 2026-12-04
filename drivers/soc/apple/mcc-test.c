@@ -10,7 +10,29 @@ struct apple_mcc_test {
 	unsigned long attempted;
 	unsigned long disabled;
 	unsigned long flushed;
+	u32 dcs_ctl_val[MCC_MAX_DCS_CH];
+	unsigned int dcs_ctl_reads[MCC_MAX_DCS_CH];
+	unsigned int dcs_ctl_writes[MCC_MAX_DCS_CH];
 };
+
+static u32 apple_mcc_test_dcs_ctl_read(struct apple_mcc *mcc, unsigned int ch)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->dcs_ctl_reads[ch]++;
+	return ctx->dcs_ctl_val[ch];
+}
+
+static void apple_mcc_test_dcs_ctl_write(struct apple_mcc *mcc, unsigned int ch,
+					 u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->dcs_ctl_writes[ch]++;
+	ctx->dcs_ctl_val[ch] = val;
+}
 
 static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
 				 u32 val, u32 offset)
@@ -152,11 +174,83 @@ static void apple_mcc_test_t8103_dcs_lp(struct kunit *test)
 				0x070a0100U + ch);
 }
 
+static void apple_mcc_test_t8132_dcs_pg(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	/* Absent DCS windows (legacy two-reg DTB or T8122): zero MMIO. */
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 0U);
+	}
+
+	/* Four populated T8132 channels; ch 2 already has BIT(12) set at boot. */
+	mcc->nr_dcs_ctl = 4;
+	ctx->dcs_ctl_val[0] = 0x07070100U;
+	ctx->dcs_ctl_val[1] = 0x07070100U;
+	ctx->dcs_ctl_val[2] = 0x07071100U;
+	ctx->dcs_ctl_val[3] = 0x07070100U;
+
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 4; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 1U);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[1], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[2], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[3], 1U);
+
+	/* Restore clears only BIT(12) on channels where boot had it clear. */
+	ctx->dcs_ctl_val[0] |= BIT(4);
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070110U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[1], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[3], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[2], 0U);
+
+	/* Redundant restore while inactive does zero MMIO. */
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 2U);
+
+	/* Deep-sleep resume reapplies BIT(12) while keeping saved boot bits. */
+	for (ch = 0; ch < 4; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	apple_mcc_dcs_pg_enable(mcc, false);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 4; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
+
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[1], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[3], 0x07070100U);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
 	KUNIT_CASE(apple_mcc_test_not_ready),
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
+	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
 	{}
 };
 
