@@ -181,8 +181,12 @@ config APPLE_SOC_SLEEP
 	  /chosen/aurora,s2r-mailbox.
 
 	  Only SoCs whose sleep has been measured and tested are supported,
-	  each by its match data: today T8140, T8132, T6050 and T8103. On every other
+	  each by its match data: today T8140, T8132, T6030, T6050 and T8103. On every other
 	  SoC the driver doesn't bind, and s2idle stays the only system sleep.
+
+	  T8112 (M2) and T6020 (M2 Pro) have untested profiles: deep sleep is
+	  offered there only with apple_sleep.deep=1, and a sleep is a dry run
+	  that refuses before the commit unless apple_sleep.untested_commit=1.
 
 	  T6041 (M4 Max) has a driver of its own, t6041-sleep, which binds
 	  to an "apple,t6041-sleep" node and uses this driver's coprocessor

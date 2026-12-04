@@ -240,10 +240,36 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_suspend(&dev));
 		assert(reset_count == 1 && hci_resumes == 1 && !warnings && quiesces == 2);
 		break;
+	case 55:
+		/* Absent PCIe endpoint on s2idle/normal resume: skip BAR0 UNQUIESCE. */
+		assert(!bcm4377_suspend(&dev));
+		assert(b.quiesced && quiesces == 1);
+		pci_present = false;
+		assert(bcm4377_resume(&dev) == -ENODEV);
+		assert(!b.quiesced && !b.resume_powered && !unquiesces && !hci_resumes);
+		break;
+	case 56:
+		/* Memory decoding off on s2idle/normal resume: skip BAR0 UNQUIESCE. */
+		assert(!bcm4377_suspend(&dev));
+		assert(b.quiesced && quiesces == 1);
+		pci_command = 0;
+		assert(bcm4377_resume(&dev) == -ENODEV);
+		assert(!b.quiesced && !b.resume_powered && !unquiesces && !hci_resumes);
+		break;
+	case 57:
+		/* Absent PCIe endpoint on firmware resume: ROM registers are never read. */
+		firmware_resume = true;
+		pci_present = false;
+		assert(!bcm4377_suspend(&dev));
+		assert(bcm4377_resume(&dev) == -EIO);
+		assert(b.irq_blocked && !b.rom_ready && !b.power_lost_work.queued);
+		assert(!hci_resumes && !flr_count && !rom_cfg_calls && !rom_reads);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
-	    (control >= 48 && control <= 50))
+	    (control >= 48 && control <= 50) || control == 57)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

@@ -23,6 +23,7 @@
 #include "dptx-service.h"
 #include "parser.h"
 #include "trace.h"
+#include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
 #include "dptx-j700-training.h"
@@ -1039,6 +1040,10 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 		if (dptxport_dual_pipe_alloc(service, data, data_size, reply,
 					     reply_size))
 			return 0;
+		if (dcp_is_t8132_ext(service->ep->dcp) &&
+		    iomfb_m4_peer_hints(service->ep->dcp, dptx->unit, data,
+					data_size, reply, reply_size) == 0)
+			return 0;
 		if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 			return dcp_peer_hints_v27(service->ep->dcp, dptx, data,
 						  data_size, reply, reply_size);
@@ -1120,19 +1125,12 @@ static int dptxport_prepare(struct apple_epic_service *service, const char *name
 	 * without a class.  Unit 0 is opened last, see dptxep_init_desktop().
 	 */
 	if (READ_ONCE(service->ep->compact)) {
-		bool rebind;
-
 		/* Bind by name: another service on this endpoint is not a port. */
 		if ((unit != 0 && unit != 1) || !name || strcmp(name, "dcpdptx-port-epic"))
 			return -EINVAL;
-		rebind = READ_ONCE(dcp->dptxport[unit].rebind_allowed);
-		if (!unit && !rebind)
+		if (!unit)
 			service->defer_start = true;
 		trace_dptxport_init(dcp, unit);
-		if (rebind) {
-			WRITE_ONCE(dcp->dptxport[unit].rebind_allowed, false);
-			return dptx_service_rebind(service, &dcp->dptxport[unit], unit);
-		}
 		return dptx_service_bind(service, &dcp->dptxport[unit], unit);
 	}
 
