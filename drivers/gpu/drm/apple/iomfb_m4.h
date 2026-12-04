@@ -82,6 +82,7 @@ void iomfb_m4_ext_relink_wait(struct apple_dcp *dcp, unsigned long deadline);
 int iomfb_m4_ext_relink_end(struct apple_dcp *dcp);
 bool iomfb_m4_ext_stopped(struct apple_dcp *dcp);
 bool iomfb_m4_sleep_stopped(struct apple_dcp *dcp);
+bool iomfb_m4_ext_failed(struct apple_dcp *dcp);
 bool iomfb_m4_ext_route_ready(struct apple_dcp *dcp);
 void iomfb_m4_ext_idle_kick(struct apple_dcp *dcp);
 int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp);
@@ -173,6 +174,7 @@ static inline void iomfb_m4_ext_relink_wait(struct apple_dcp *dcp, unsigned long
 static inline int iomfb_m4_ext_relink_end(struct apple_dcp *dcp) { return 0; }
 static inline bool iomfb_m4_ext_stopped(struct apple_dcp *dcp) { return false; }
 static inline bool iomfb_m4_sleep_stopped(struct apple_dcp *dcp) { return false; }
+static inline bool iomfb_m4_ext_failed(struct apple_dcp *dcp) { return false; }
 static inline bool iomfb_m4_ext_route_ready(struct apple_dcp *dcp) { return false; }
 static inline void iomfb_m4_ext_idle_kick(struct apple_dcp *dcp) { }
 static inline int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp) { return 0; }

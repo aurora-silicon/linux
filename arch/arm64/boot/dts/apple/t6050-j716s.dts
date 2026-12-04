@@ -725,3 +725,6 @@
 &clpc {
 	apple,high-power-mode;
 };
+
+/* The GPU and the internal panel, for the boot loader's handoff */
+#include "t6050-j716s-gpu-panel.dtsi"

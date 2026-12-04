@@ -187,10 +187,20 @@ static const char gate_t8122_pmp_uuid[] __initconst = "3B18C886-4C70-349B-B1C4-7
 static const char gate_t8122_pmp_uuid_27_2[] __initconst = "C6CCB960-AC83-34A2-9493-C3131BD5AE4B";
 
 /*
- * The T6031 PMP image, as the J516C ADT names it (iop-pmp-nub, passed on by
- * the boot loader in /chosen/asahi,t6031-pmp). It is not the T6030 image.
+ * The T6031 PMP image of the 14.x system firmware, as the J516C ADT names it
+ * (iop-pmp-nub, passed on by the boot loader in /chosen/asahi,t6031-pmp). It
+ * is not the T6030 image.
  */
 static const char gate_t6031_pmp_uuid[] __initconst = "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB";
+
+/*
+ * The T6031 PMP image of the 27.2 (26B123) system firmware, as the J516C ADT
+ * names it (iop-pmp0-nub). Its PTD map keeps SOC-DEV-PS-REQ (0x200), PS-ACK
+ * (0x208) and PMP-STATUS (0x1) at the 14.7 offsets and its 35 soc-device
+ * records stay in ID order (DISPINT at 0x10, ANS at 0x21), so the same PMP
+ * support takes either image.
+ */
+static const char gate_t6031_pmp_uuid_27_2[] __initconst = "5135AF78-00F4-3217-9DA3-B33A2B9CCA70";
 
 /* One SoC's internal display handoff, as the gate checks and completes it */
 struct gate_soc {
@@ -290,8 +300,8 @@ static const struct gate_soc gate_t8122 __initconst = {
  * T6031 (M3 Max): the T6030 handoff at the T6031 addresses, on every board
  * whose boot loader marks it, with no command-line switch. The PMP values
  * must come from the boot
- * loader: there is no built-in fallback. The PMP image is T6031's own;
- * any other, the T6030 image included, is refused. The report driver checks
+ * loader: there is no built-in fallback. The PMP image is T6031's own
+ * (14.x or 27.2); any other, the T6030 image included, is refused. The report driver checks
  * the image's SRAM layout before it starts the PMP. The internal display's
  * PMP request is bit 0x10.
  */
@@ -306,6 +316,7 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.dcp_full_name = "dcp@386c00000",
 	.pmp_values = "/chosen/asahi,t6031-pmp",
 	.pmp_uuid = gate_t6031_pmp_uuid,
+	.pmp_uuid_alt = gate_t6031_pmp_uuid_27_2,
 	.report_compat = "apple,t6031-pmp-v2-report",
 	.disp_entry = "report@10",
 	.reuse_pmp = true,
@@ -922,6 +933,21 @@ static int __init gate_gpu_pmp_link(struct of_changeset *cs, struct device_node 
 		ret = -EINVAL;
 	else if (!linked)
 		ret = of_changeset_add_prop_u32(cs, gpu, "apple,pmp", pmp->phandle);
+
+	/*
+	 * The G16 boot handoff removes the PMP link and forces GFX on for
+	 * cold start. When this changeset supplies the link, let PMGR
+	 * follow the running firmware's idle requests. Keep the policy of
+	 * a tree that already provided its own GPU supplier.
+	 */
+	if (!ret && !linked && of_property_present(gpu, "apple,g16-handoff-version")) {
+		struct device_node *domain = of_parse_phandle(gpu, "power-domains", 0);
+		struct property *hold = of_find_property(domain, "apple,no-auto-pm", NULL);
+
+		if (hold)
+			ret = of_changeset_remove_property(cs, domain, hold);
+		of_node_put(domain);
+	}
 	of_node_put(linked);
 out:
 	of_node_put(gpu);
@@ -938,8 +964,13 @@ static int __init gate_gpu_auto_pm(struct of_changeset *cs, struct device_node *
 {
 	struct device_node *domain = of_parse_phandle(gpu, "power-domains", 0);
 	struct property *prop = domain ? of_find_property(domain, "apple,no-auto-pm", NULL) : NULL;
+	struct of_changeset_entry *ce;
 	int ret = 0;
 
+	/* gate_gpu_pmp_link() may have dropped it with the link: a second removal would fail. */
+	list_for_each_entry(ce, &cs->entries, node)
+		if (ce->action == OF_RECONFIG_REMOVE_PROPERTY && ce->prop == prop)
+			prop = NULL;
 	if (prop)
 		ret = of_changeset_remove_property(cs, domain, prop);
 	of_node_put(domain);
@@ -1900,6 +1931,28 @@ static bool __init gate_node_in(struct device_node *const *nodes, int n,
 	return false;
 }
 
+/* Give @np the DMA window @window, in @cs. */
+static int __init gate_set_window(struct of_changeset *cs, struct device_node *np,
+				  const struct property *window)
+{
+	/* Kept for good: the live tree refers to it once applied. */
+	struct property *prop = kzalloc_obj(*prop);
+	void *value = kmemdup(window->value, window->length, GFP_KERNEL);
+	int ret = -ENOMEM;
+
+	if (prop && value) {
+		prop->name = "apple,dma-range";
+		prop->length = window->length;
+		prop->value = value;
+		ret = of_changeset_update_property(cs, np, prop);
+	}
+	if (ret) {
+		kfree(prop);
+		kfree(value);
+	}
+	return ret;
+}
+
 /*
  * On the 27.2 image the T8122 external processor and its scanout use the
  * panel's DMA window (the 1 TiB alias): the display subsystem takes the
@@ -1926,27 +1979,34 @@ static int __init gate_t8122_dcpext_alias(struct of_changeset *cs,
 		return -ENODEV;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(targets) && !ret; i++) {
-		/* Kept for good: the live tree refers to it once applied. */
-		struct property *prop = kzalloc_obj(*prop);
-		void *value = kmemdup(window->value, window->length, GFP_KERNEL);
-
-		if (!prop || !value) {
-			kfree(prop);
-			kfree(value);
-			ret = -ENOMEM;
-			break;
-		}
-		prop->name = "apple,dma-range";
-		prop->length = window->length;
-		prop->value = value;
-		ret = of_changeset_update_property(cs, targets[i], prop);
-		if (ret) {
-			kfree(prop);
-			kfree(value);
-		}
-	}
+	for (i = 0; i < ARRAY_SIZE(targets) && !ret; i++)
+		ret = gate_set_window(cs, targets[i], window);
 	of_node_put(panel_dart);
+	return ret;
+}
+
+/*
+ * On 14.7 the device tree's window of @disp_dart (from 0) is the one its
+ * PIODMA stream uses. Scanout reads framebuffers through another stream of
+ * that DART, at the panel's window (the 1 TiB alias). The DART translates 42
+ * bits, so the two windows are disjoint, and the DART driver refuses a
+ * consumer whose window its DART's excludes: the display subsystem, or fbdma
+ * on a board that keeps the DART out of it, would get no IOMMU domain. Move
+ * the window to @piodma, so that it binds that stream alone.
+ */
+static int __init gate_t8122_dcpext_piodma_window(struct of_changeset *cs,
+						  struct device_node *piodma,
+						  struct device_node *disp_dart)
+{
+	struct property *window = of_find_property(disp_dart, "apple,dma-range", NULL);
+	int ret = 0;
+
+	if (!window)
+		return 0;
+	if (!of_property_present(piodma, "apple,dma-range"))
+		ret = gate_set_window(cs, piodma, window);
+	if (!ret)
+		ret = of_changeset_remove_property(cs, disp_dart, window);
 	return ret;
 }
 
@@ -2077,6 +2137,8 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 		ret = gate_add_bool(cs, entry, "apple,defer-startup-ack");
 	if (!ret && apple_t8122_dcpext_v27_2(np))
 		ret = gate_t8122_dcpext_alias(cs, dart, disp_dart);
+	else if (!ret)
+		ret = gate_t8122_dcpext_piodma_window(cs, piodma, disp_dart);
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, dart, "status", "okay");
 	if (!ret)
