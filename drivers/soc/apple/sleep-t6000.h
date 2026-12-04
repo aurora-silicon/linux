@@ -2004,7 +2004,6 @@ static const struct apple_sleep_soc t6000_sleep_soc = {
 	.early_context = true,
 	/* The safety net is WD1, armed by the operations themselves. */
 	.no_wd2 = true,
-	.no_pmu_notes = true,
 	.smc_gen1_keys = true,
 	.enclave_first = true,
 	.commit_stops_cpus = true,

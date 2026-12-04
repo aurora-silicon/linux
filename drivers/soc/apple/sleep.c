@@ -5748,7 +5748,7 @@ static void sleep_spmi_sources_report(struct apple_sleep *s)
 
 static bool sleep_notes_on(struct apple_sleep *s)
 {
-	return s && s->spmi && s->soc->derived && !s->soc->no_pmu_notes &&
+	return s && s->spmi && !s->soc->no_pmu_notes &&
 	       READ_ONCE(sleep_pmu_notes);
 }
 
