@@ -49,6 +49,9 @@ struct Entry {
     pending_owner_closed: bool,
     borrowed_active: bool,
     borrowed_dependencies: Option<crate::g17::queue::render::Dependencies>,
+    dependencies_scratch: Option<crate::g17::queue::render::Dependencies>,
+    /// Owner and oldest parked sequence of a borrowed pair, if any.
+    borrowed_replay: Option<(u64, u64)>,
     /// `Pair::switch_in_flight` of a borrowed pair. A borrowed pair publishes
     /// nothing, so the snapshot can only be stale towards an older switch.
     borrowed_switch: Option<u64>,
@@ -62,6 +65,30 @@ struct Entry {
     constructing: bool,
     growing: bool,
     published: bool,
+}
+
+impl Entry {
+    fn snapshot_dependencies(&mut self) {
+        let Some(pair) = self.pair.as_ref() else {
+            return;
+        };
+        let Some(mut deps) = self
+            .dependencies_scratch
+            .take()
+            .or_else(|| self.borrowed_dependencies.take())
+        else {
+            return;
+        };
+        pair.snapshot_dependencies_into(&mut deps);
+        self.borrowed_dependencies = Some(deps);
+    }
+
+    fn clear_dependencies(&mut self) {
+        if let Some(mut deps) = self.borrowed_dependencies.take() {
+            deps.clear();
+            self.dependencies_scratch = Some(deps);
+        }
+    }
 }
 
 /// Unpublished objects removed together, then destroyed outside the device lock.
@@ -191,10 +218,16 @@ impl RenderState {
         if !pair.matches(owner, &packet.context)? {
             return Err(EIO);
         }
+        // Refuse to loan a pair with parked replay work so its parked frontier
+        // stays resident and ordered ahead of any new preparation on it.
+        if pair.replay_front().is_some() {
+            return Err(EBUSY);
+        }
         entry.borrowed_active = pair.published_in_flight();
-        entry.borrowed_dependencies = Some(pair.dependency_snapshot());
+        entry.borrowed_replay = pair.replay_frontier();
         entry.borrowed_switch = pair.switch_in_flight();
         entry.preparing = Some(packet.clone());
+        entry.snapshot_dependencies();
         entry.pair.take().ok_or(EIO)
     }
 
@@ -212,7 +245,8 @@ impl RenderState {
             return Err(EIO);
         }
         entry.pair = pair.take();
-        entry.borrowed_dependencies = None;
+        entry.clear_dependencies();
+        entry.borrowed_replay = None;
         entry.borrowed_switch = None;
         entry.preparing = None;
         Ok(())
@@ -638,6 +672,7 @@ impl Registry {
 
     fn build_render_ids(&mut self, slot: u8, owner: u64) -> Result {
         {
+            let dependencies_scratch = crate::g17::queue::render::Dependencies::new()?;
             let identity = self.identities.reserve(2)?.start;
             let tiling = self.qids.reserve(identity, DataMaster::Tiling, None)?;
             let fragment = match self.qids.reserve(identity + 1, DataMaster::Fragment, None) {
@@ -663,6 +698,8 @@ impl Registry {
                 pending_owner_closed: false,
                 borrowed_active: false,
                 borrowed_dependencies: None,
+                dependencies_scratch: Some(dependencies_scratch),
+                borrowed_replay: None,
                 borrowed_switch: None,
                 event_masks: [0; 2],
                 missed_event: false,
@@ -906,6 +943,10 @@ fn render_doorbell_message(m5: bool, priority: u8) -> u64 {
 impl crate::g17::queue::render::Host for Host<'_> {
     fn generation(&self) -> u64 {
         self.firmware.recovery.generation()
+    }
+    fn with_render_lock(&self, f: impl FnOnce()) {
+        let _render = self.firmware.port.render_lock();
+        f();
     }
     fn epoch(&self) -> Result<(u64, u32)> {
         Ok((
@@ -1578,6 +1619,26 @@ impl Registry {
             )
         })
     }
+    /// A pair of `owner` other than `slot` holds a render that has not retired, or one parked
+    /// for replay, resident or lent out: a render published on `slot` can then wait for it
+    /// through a compute command or an attachment overlap.
+    pub(in crate::g17) fn sibling_render_in_flight(&self, slot: u8, owner: u64) -> bool {
+        self.render
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| {
+                entry.as_ref().is_some_and(|entry| {
+                    index != usize::from(slot)
+                        && entry.reservation.owner == owner
+                        && entry.pair.as_ref().map_or(
+                            (entry.preparing.is_some() || entry.growing)
+                                && (entry.borrowed_active || entry.borrowed_replay.is_some()),
+                            |pair| pair.in_flight(),
+                        )
+                })
+            })
+    }
     pub(in crate::g17) fn retain_render_completions(&mut self, masks: [u64; 2]) -> [u64; 2] {
         let mut matched = [0u64; 2];
         for entry in self.render.entries.iter_mut().flatten() {
@@ -1681,7 +1742,7 @@ impl Registry {
             .iter()
             .flatten()
             .filter_map(|entry| entry.pair.as_ref())
-            .find(|pair| pair.contains_packet(packet))
+            .find(|pair| pair.contains_packet(packet) && !pair.retired_held(packet))
             .and_then(|pair| pair.timeout_head());
         let computes = self
             .compute
@@ -1698,6 +1759,32 @@ impl Registry {
                 Iterator::chain(self.render_timeout_heads(), computes),
             )
         })
+    }
+
+    /// Takes the rest of its allowance from the compute command a waiting job's `verdict`
+    /// charges ([`crate::g17::timeout::Verdict::forfeits`]; only compute commands have one),
+    /// given the job's excuse and the command it was first excused behind. Returns that
+    /// command if it lost its allowance here.
+    pub(in crate::g17) fn forfeit_blocker(
+        &self,
+        verdict: &crate::g17::timeout::Verdict,
+        excuse: crate::g17::timeout::Excuse,
+        first: u64,
+    ) -> Option<crate::g17::timeout::Head> {
+        let computes = self
+            .compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .filter_map(|queue| queue.timeout_head());
+        let blocker = verdict.forfeits(excuse, first,
+            Iterator::chain(self.render_timeout_heads(), computes))?;
+        self.compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.forfeit_head(blocker))
+            .then_some(blocker)
     }
 }
 

@@ -3,7 +3,9 @@
 #define of_device_is_compatible(...) false
 struct apple_atcphy {
 	/* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
-	bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt, t8132_device;
+	bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+	/* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
+	bool usb2_device;
 	/* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
 	struct {
 		bool prepared;
@@ -14,7 +16,7 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	struct {
-		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy;
+		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt;
 	} regs;
 	struct reset_controller_dev rcdev;
 	void *dev;
@@ -25,8 +27,8 @@ struct apple_atcphy {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
-	bool fixed_usb2, fixed_usb3, cio_only, host_active, mode_dirty, ss_tunables, dp_tunables,
-		aux_power_requested;
+	bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, mode_dirty, ss_tunables,
+		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
 	unsigned int dp_usb_context_valid, dp_usb_context_dirty;
 	u32 dp_usb_context[2][27];
@@ -76,16 +78,31 @@ static void regulator_disable(int p)
 {
 	assert(!p);
 }
+/* include/uapi/linux/usb/ch9.h: UNKNOWN is 0, so zeroed fixtures save no speed. */
+enum usb_device_speed {
+	USB_SPEED_UNKNOWN, USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH,
+	USB_SPEED_WIRELESS, USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS,
+};
 struct dwc3 {
 	struct phy *usb2_generic_phy[3], *usb3_generic_phy[3];
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
 	bool dis_u3_susphy_quirk;
+	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
+
+/* What the match data sets apart; not a T8132 controller, so none of it is set. */
+struct dwc3_apple_hw {
+	bool host_first, usb2_host_latch;
+};
+
+static const struct dwc3_apple_hw dwc3_apple_fixture_hw;
+
 struct dwc3_apple {
 	struct dwc3 dwc;
+	const struct dwc3_apple_hw *hw;
 	enum dwc3_apple_state state;
 	struct reset_controller_dev *reset;
 	int lock;
@@ -117,6 +134,8 @@ struct dwc3_apple {
 	 */
 	bool sleep_tunnel;
 	enum usb_role sleep_tunnel_role;
+	/* The controller maximum saved by a high-speed gadget clamp; UNKNOWN here. */
+	enum usb_device_speed maximum_speed;
 };
 /* The epoch spinlock: taken only when free, released only when held. */
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 0; } while (0)
@@ -127,9 +146,8 @@ static void __attribute__((unused)) apple_sleep_usb_slp_ddr(bool on)
 }
 static unsigned int polls, fail_poll, reset_calls, reset_writes, core_writes;
 static unsigned int host_exits, clocks_disabled, callback_calls;
-static unsigned int gadget_exits, event_cleanups, legacy_suspends,
-	core_mode_exits, free_buffers;
-static unsigned int starts, deasserts, setup_cio, root_refs;
+static unsigned int gadget_exits, event_cleanups, core_mode_exits, free_buffers;
+static unsigned int starts, deasserts, root_refs;
 static int host_init_error, gadget_init_error, core_init_error, reset_error,
 	other_off_error;
 static bool init_cleanup_fault;
@@ -263,6 +281,10 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
 { (void)p; assert(false); }
 
 
+static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p)
+{
+	(void)p;
+}
 /* Model the USB2 power-on boundary's running state. */
 static unsigned int usb2_starts;
 static void atcphy_usb2_power_on(struct apple_atcphy *p)
@@ -314,7 +336,6 @@ static void usb_phy_set_suspend(int p, int s)
 {
 	(void)p;
 	(void)s;
-	legacy_suspends++;
 }
 static void usb_phy_shutdown(int p)
 {
@@ -375,7 +396,6 @@ static int dwc3_core_init(struct dwc3 *d);
 static void dwc3_apple_setup_cio(struct dwc3_apple *a)
 {
 	(void)a;
-	setup_cio++;
 }
 /* The check after a sleep is only for a fixed hub or a J714s SuperSpeed device; neither here. */
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a)

@@ -10,7 +10,7 @@
 mod attribution;
 mod slot;
 mod safety;
-pub(crate) use safety::{note_retired, since_retired};
+pub(crate) use safety::{newest_retired, note_retired, since_retired};
 pub(crate) use attribution::{fault_qids, Record, Sources};
 pub(crate) use attribution::Attribution;
 
@@ -132,6 +132,12 @@ pub(super) enum Class {
     Spared,
     /// This VM owns guilty work.
     Guilty,
+    /// The watchdog failed this compute work because another VM's waiting work took the rest
+    /// of its allowance ([`super::timeout::Verdict::forfeits`]), not because a recovery dropped
+    /// it. Unlike spared work it fails as a command past its allowance does: its VM fails, and
+    /// its queue's quarantine is not a spared one, so the queue never returns to service and on
+    /// M5 its context is killed ([`super::queue::compute::Queue::timed_out`]).
+    Forfeited,
 }
 
 /// Queue operations under the device mutex. Completion signalling belongs to the caller after
@@ -234,11 +240,14 @@ pub(super) struct ServiceResult {
 
 impl State {
     pub(super) const fn new() -> Self {
+        Self::with_forgive_limit(crate::hw::t8140::queues::RENDER_DEPTH)
+    }
+    pub(super) const fn with_forgive_limit(forgive_limit: u8) -> Self {
         Self {
             accepted: 0,
             pending: None,
             timeouts: safety::Storm::new(),
-            restarts: safety::Storm::new(),
+            restarts: safety::Storm::with_forgive_limit(forgive_limit),
         }
     }
     pub(super) fn timeout_limit(&mut self, now: u64) -> bool {

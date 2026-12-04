@@ -213,6 +213,22 @@ fn garbage_action(
     }
 }
 
+/// Maximum number of invalidated contexts whose queue structures wait for a firmware PowerOff.
+///
+/// Under sustained load the firmware may report every PowerOff in the same statistics batch as the
+/// following PowerOn, so the release boundary can be minutes away. The contexts invalidated
+/// longest ago are released once more than this many wait. Each one costs roughly 60 KiB.
+const MAX_POWERED_CONTEXTS: usize = 1024;
+
+/// Releases the contexts invalidated longest ago while more than [`MAX_POWERED_CONTEXTS`] wait
+/// for a firmware PowerOff. `powered` is in invalidation order, oldest first.
+fn release_oldest_powered<T>(powered: &mut KVec<T>) {
+    let excess = powered.len().saturating_sub(MAX_POWERED_CONTEXTS);
+    if excess != 0 {
+        core::mem::drop(powered.drain(..excess));
+    }
+}
+
 /// Global allocators used for kernel-half structures.
 pub(crate) struct KernelAllocators {
     pub(crate) private: alloc::DefaultAllocator,
@@ -508,13 +524,23 @@ pub(crate) trait Gpu: Send + Sync {
     }
     /// Create a new `Vm` with the given range reserved for kernel-managed objects.
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm>;
-    /// Create a VM charged to a DRM file when the backend bounds retained bindings.
-    fn new_vm_for_file(&self, kernel_range: Range<u64>, _file_id: u64) -> Result<mmu::Vm> {
+    /// Create a VM charged to a DRM file when the backend bounds retained bindings; kernel
+    /// memory the backend sizes by the VM's client is charged to `_memory`.
+    fn new_vm_for_file(
+        &self,
+        kernel_range: Range<u64>,
+        _file_id: u64,
+        _memory: &Arc<crate::memacct::Client>,
+    ) -> Result<mmu::Vm> {
         self.new_vm(kernel_range)
     }
     /// Release the backend's handle owner after closing user mapping admission.
     /// Accepted jobs and firmware resource leases retain their own references.
     fn vm_closed(&self, _vm: &mmu::Vm) {}
+    /// Whether this GPU backend schedules `DRM_ASAHI_PRIORITY_HIGH` queues.
+    fn supports_high_priority(&self) -> bool {
+        false
+    }
     /// Create a new user command queue.
     fn new_queue(
         &self,
@@ -1378,8 +1404,15 @@ impl GpuManager::ver {
 
     /// Mark work associated with currently in-progress event slots as failed, after a fault or
     /// timeout.
-    fn mark_pending_events(&self, culprit_slot: Option<u32>, error: workqueue::WorkError) {
-        dev_err!(self.dev.as_ref(), "  Pending events:\n");
+    fn mark_pending_events(
+        &self,
+        culprit_slot: Option<u32>,
+        error: workqueue::WorkError,
+        log: bool,
+    ) {
+        if log {
+            dev_err!(self.dev.as_ref(), "  Pending events:\n");
+        }
 
         self.initdata.globals.with(|raw, _inner| {
             for (index, i) in raw.pending_stamps.iter().enumerate() {
@@ -1395,14 +1428,16 @@ impl GpuManager::ver {
                     let flags = info & 0xf;
                     #[ver(V < V13_5)]
                     let flags = info & 0x7;
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "    [{}:{}] flags={} value={:#x}\n",
-                        index,
-                        slot,
-                        flags,
-                        wait_value
-                    );
+                    if log {
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "    [{}:{}] flags={} value={:#x}\n",
+                            index,
+                            slot,
+                            flags,
+                            wait_value
+                        );
+                    }
                     let error = if culprit_slot.is_some() && culprit_slot != Some(slot) {
                         workqueue::WorkError::Killed
                     } else {
@@ -1422,7 +1457,7 @@ impl GpuManager::ver {
     /// full report, and `suppressed` is the number of reports dropped since the
     /// last emitted one (so the coalesced count can be surfaced). The fault is
     /// always handled and recovered regardless of whether it is logged.
-    fn fault_log_ratelimit(&self) -> (bool, u32) {
+    pub(crate) fn fault_log_ratelimit(&self) -> (bool, u32) {
         // Anyone debugging the GPU sets VerboseFaults and wants every report, so
         // never throttle in that case; just drain any coalesced count.
         if debug_enabled(DebugFlags::VerboseFaults) {
@@ -1882,6 +1917,9 @@ impl GpuManager for GpuManager::ver {
             if let Err(err) = powered.push_within_capacity(retained) {
                 core::mem::forget(err.0);
             }
+
+            // Bound the memory held when no PowerOff boundary arrives, oldest first.
+            release_oldest_powered(&mut powered);
         }
 
         let mut guard = self.alloc.lock();
@@ -2002,7 +2040,7 @@ impl GpuManager for GpuManager::ver {
             Some(info) => workqueue::WorkError::Fault(info),
             None => workqueue::WorkError::Timeout,
         };
-        self.mark_pending_events(event_slot.try_into().ok(), error);
+        self.mark_pending_events(event_slot.try_into().ok(), error, log);
         self.recover(log);
     }
 
@@ -2028,7 +2066,7 @@ impl GpuManager for GpuManager::ver {
             Some(info) => workqueue::WorkError::Fault(info),
             None => workqueue::WorkError::Unknown,
         };
-        self.mark_pending_events(None, error);
+        self.mark_pending_events(None, error, log);
         self.recover(log);
     }
 
@@ -2212,6 +2250,35 @@ impl GpuManagerPriv for GpuManager::ver {
 #[kunit_tests(asahi_gpu_garbage)]
 mod tests {
     use super::*;
+
+    /// Invalidated contexts in invalidation order, numbered from 0.
+    fn invalidated(count: usize) -> KVec<usize> {
+        let mut powered = KVec::with_capacity(count, GFP_KERNEL).unwrap();
+        for context in 0..count {
+            powered.push(context, GFP_KERNEL).unwrap();
+            release_oldest_powered(&mut powered);
+        }
+        powered
+    }
+
+    #[test]
+    fn contexts_up_to_the_bound_all_wait_for_poweroff() {
+        let powered = invalidated(MAX_POWERED_CONTEXTS);
+        assert_eq!(powered.len(), MAX_POWERED_CONTEXTS);
+        assert_eq!(powered[0], 0);
+    }
+
+    #[test]
+    fn churn_without_poweroff_holds_only_the_newest_contexts() {
+        // Four times the bound without a PowerOff: without the bound all would be held.
+        let churned = 4 * MAX_POWERED_CONTEXTS;
+        let powered = invalidated(churned);
+        assert_eq!(powered.len(), MAX_POWERED_CONTEXTS);
+        // The ones invalidated longest ago went first, and the order is kept.
+        assert_eq!(powered[0], churned - MAX_POWERED_CONTEXTS);
+        assert!(powered.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        assert_eq!(powered[MAX_POWERED_CONTEXTS - 1], churned - 1);
+    }
 
     const UNDER: (usize, usize) = (MAX_FW_ALLOC_GARBAGE_OBJECTS, MAX_FW_ALLOC_GARBAGE_BYTES);
     const OVER_COUNT: (usize, usize) = (MAX_FW_ALLOC_GARBAGE_OBJECTS + 1, 0);

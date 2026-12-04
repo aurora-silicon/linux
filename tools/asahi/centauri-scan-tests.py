@@ -70,6 +70,7 @@ typedef uint64_t u64;
 #define NL80211_STA_INFO_SIGNAL 5
 #define lockdep_assert_held(l) assert(*(l))
 #define dev_warn(...) ((void)0)
+#define dev_err(...) ((void)0)
 
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
@@ -101,7 +102,7 @@ struct centauri_t6050_wifi {
 	u32 scans_done;
 	u16 reply_status, scan_status;
 	u8 scan_sequence;
-	bool stopping, command_failed, host_sleep_sent, scan_abort;
+	bool stopping, command_failed, stage_fault_logged, host_sleep_sent, pm_prepared, scan_abort;
 	s8 station_signal;
 	bool station_signal_valid;
 	unsigned long station_signal_at, connected_at;
@@ -112,7 +113,7 @@ static unsigned long jiffies;
 static unsigned int bar_reads, sleep_calls, link_queries, stop_commands;
 static unsigned int stop_event_delay, complete_after_drains, drains_seen;
 static unsigned int sleep_step_ms, sleep_sets_host_sleep_at;
-static unsigned int sleep_completes_on_drain_at;
+static unsigned int sleep_completes_on_drain_at, fault_reports;
 static bool stop_refuse_342, stop_refuse_other, sleep_sets_abort;
 static bool sleep_sets_host_sleep, sleep_checks_station, station_ran_in_sleep;
 static u32 bar_state;
@@ -134,6 +135,11 @@ static int ieee80211_frequency_to_channel(u32 freq)
 static void command_refused(struct centauri_t6050_wifi *w, const char *s, int r)
 {
 	(void)w; (void)s; (void)r;
+}
+static void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
+{
+	(void)c; (void)why;
+	fault_reports++;
 }
 static int query_link_status(struct centauri_t6050_wifi *wifi)
 {
@@ -240,7 +246,7 @@ static void reset_wifi(void)
 	bar_reads = sleep_calls = link_queries = stop_commands = 0;
 	stop_event_delay = complete_after_drains = drains_seen = 0;
 	sleep_step_ms = sleep_sets_host_sleep_at = 0;
-	sleep_completes_on_drain_at = 0;
+	sleep_completes_on_drain_at = fault_reports = 0;
 	stop_refuse_342 = stop_refuse_other = false;
 	sleep_sets_abort = sleep_sets_host_sleep = false;
 	sleep_checks_station = station_ran_in_sleep = false;
@@ -327,6 +333,22 @@ int main(void)
 	assert(scan_profile27(&wifi) == 0);
 	mutex_unlock(&wifi.lock);
 	assert(sleep_calls == 1 && stop_commands == 0 && wifi.scans_done == 1);
+
+	/* 9. Alpha stage != 2 during scan reports recovery outside PM without poisoning command_failed. */
+	reset_wifi();
+	bar_state = 3;
+	mutex_lock(&wifi.lock);
+	assert(scan_transport_stopped(&wifi));
+	mutex_unlock(&wifi.lock);
+	assert(!wifi.command_failed && wifi.stage_fault_logged && fault_reports == 1);
+
+	reset_wifi();
+	bar_state = 3;
+	wifi.pm_prepared = true;
+	mutex_lock(&wifi.lock);
+	assert(scan_transport_stopped(&wifi));
+	mutex_unlock(&wifi.lock);
+	assert(!wifi.command_failed && wifi.stage_fault_logged && fault_reports == 0);
 
 	puts("PASS: Centauri T6050 Wi-Fi scan lock-release and stop synchronization");
 	return 0;
@@ -560,22 +582,31 @@ typedef uint32_t u32;
 #define HCI_EVENT_PKT 4
 #define HCI_EV_CMD_STATUS 0x0f
 #define HCI_EV_CONN_COMPLETE 0x03
+#define HCI_EV_CONN_REQUEST 0x04
+#define HCI_EV_SYNC_CONN_COMPLETE 0x2c
 #define HCI_OP_CREATE_CONN 0x0405
 #define CEN_OP_CREATE_CONN 0xff7b
 #define ACL_LINK 1
+#define ESCO_LINK 2
 #define dma_rmb() ((void)0)
 #define dev_err(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
 
 struct hci_ev_conn_complete { u8 dummy[11]; };
+struct hci_ev_conn_request { u8 dummy[10]; };
+struct hci_ev_sync_conn_complete { u8 dummy[17]; };
 struct cen_aux_spec { u16 id, slots, footer; bool receive; };
 static const struct cen_aux_spec cen_aux_specs[] = {
-	{ 2, 9, 2592, false }, { 8, 9, 2592, true },
+	{ 2, 9, 2592, false }, { 3, 9, 724, false }, { 5, 9, 260, false },
+	{ 8, 9, 2592, true },  { 9, 9, 724, true },  { 11, 9, 268, true },
 };
 struct cen_aux_state { u32 offset; u16 head, post; bool opened; };
 struct work_struct { int dummy; };
 struct sk_buff_head { unsigned int len; };
+#define HCI_EV_DISCONN_COMPLETE 0x05
+struct hci_ev_disconn_complete { u8 raw[4]; };
 struct sk_buff { u8 data[64]; u32 len; u8 pkt_type; };
 struct pci_dev { int dev; };
 struct hci_dev { struct { u32 byte_rx, err_rx; } stat; };
@@ -586,13 +617,14 @@ struct cen_bt {
 	u8 *arena;
 	int lock;
 	struct work_struct io_work;
-	struct sk_buff_head txq, acl_txq, le_txq;
-	u16 acl_tx_head, le_tx_head;
+	struct sk_buff_head txq, acl_txq, le_txq, sco_txq, iso_txq;
+	u16 acl_tx_head, le_tx_head, sco_tx_head, iso_tx_head;
 	u16 tx_head, rx_head, rx_post;
 	u16 le_rx_head, le_rx_post;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
 	bool running, transport_paused;
 	bool connection_command_supported, connection_status_pending;
+	u16 sync_pending_wire, sync_pending_orig;
 };
 
 static u16 mock_tail[16];
@@ -614,6 +646,18 @@ static int cen_receive_acl(struct cen_bt *bt, const u8 *d, u32 l) { (void)bt; (v
 static void cen_le_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_fixup_scan_response(u8 *e, size_t l) { (void)e; (void)l; }
+static void cen_hrb_track_add(struct cen_bt *bt, u16 h, const u8 a[6]) { (void)bt; (void)h; (void)a; }
+static void cen_hrb_track_del(struct cen_bt *bt, u16 h) { (void)bt; (void)h; }
+static u8 cen_hrb_normalize_link_type(u8 ev_code, u8 link_type)
+{
+	if (link_type < 0xf0)
+		return link_type;
+	if (ev_code == HCI_EV_SYNC_CONN_COMPLETE)
+		return ESCO_LINK;
+	if (ev_code == HCI_EV_CONN_REQUEST && (link_type & 0xfe) != 0xf0)
+		return ESCO_LINK;
+	return ACL_LINK;
+}
 static struct sk_buff *bt_skb_alloc(u32 len, int flags)
 {
 	(void)flags;
@@ -755,7 +799,8 @@ def main():
     )
     bt_prod = "\n\n".join(
         extract_fn(bt_src, name)
-        for name in ("cen_rx_pending", "cen_tx_ready", "cen_io_work")
+        for name in ("cen_rx_pending", "cen_tx_ready", "cen_rx_consume",
+                     "cen_io_work")
     )
 
     wifi_variants = [("wifi-production", WIFI_PRELUDE + wifi_prod + WIFI_TESTS, 0, None)]
