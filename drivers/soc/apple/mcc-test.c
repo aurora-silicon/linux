@@ -189,7 +189,7 @@ static void apple_mcc_test_t8132_dcs_pg(struct kunit *test)
 	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
 				   apple_mcc_test_dcs_ctl_write);
 
-	/* Absent DCS windows (legacy two-reg DTB or T8122): zero MMIO. */
+	/* Absent DCS child node (older DTB or T8122): zero MMIO. */
 	apple_mcc_dcs_pg_enable(mcc, true);
 	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
 	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++) {

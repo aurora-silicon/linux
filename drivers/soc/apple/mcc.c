@@ -15,12 +15,12 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/soc/apple/mcc.h>
-#include <linux/string.h>
 #include <linux/suspend.h>
 
 #if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
@@ -549,13 +549,46 @@ static int apple_mcc_probe_t8103(struct platform_device *pdev,
 	return 0;
 }
 
+static int apple_mcc_map_dcs_ctl(struct device *dev,
+				 const struct apple_mcc_hw *hw,
+				 struct apple_mcc *mcc)
+{
+	for_each_available_child_of_node_scoped(dev->of_node, child) {
+		struct resource res;
+		unsigned int idx;
+
+		if (!of_node_name_eq(child, "dcs"))
+			continue;
+		if (!hw->dcs_pg)
+			return dev_err_probe(dev, -EINVAL,
+					     "unexpected DCS child node %pOFn\n", child);
+
+		for (idx = 0; !of_address_to_resource(child, idx, &res); idx++) {
+			if (mcc->nr_dcs_ctl == MCC_MAX_DCS_CH)
+				return dev_err_probe(dev, -EINVAL,
+						     "too many DCS channels\n");
+			if (resource_size(&res) < sizeof(u32))
+				return dev_err_probe(dev, -EINVAL,
+						     "DCS register aperture too small\n");
+			mcc->dcs_ctl[mcc->nr_dcs_ctl] =
+				devm_ioremap_resource(dev, &res);
+			if (IS_ERR(mcc->dcs_ctl[mcc->nr_dcs_ctl]))
+				return PTR_ERR(mcc->dcs_ctl[mcc->nr_dcs_ctl]);
+			mcc->nr_dcs_ctl++;
+		}
+		if (!idx)
+			return dev_err_probe(dev, -EINVAL,
+					     "no DCS register apertures in %pOFn\n", child);
+	}
+
+	return 0;
+}
+
 static int apple_mcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	const struct apple_mcc_hw *hw;
 	struct apple_mcc *mcc;
-	bool has_reg_names;
-	unsigned int idx;
 	int ret;
 
 	mcc = devm_kzalloc(dev, sizeof(*mcc), GFP_KERNEL);
@@ -575,41 +608,24 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	mcc->boot_dma.lost = apple_mcc_boot_dma_lost;
 	mcc->retained = hw->retained;
 	mcc->ways_off = hw->ways_off;
-	has_reg_names = of_property_present(dev->of_node, "reg-names");
-	for (idx = 0; platform_get_resource(pdev, IORESOURCE_MEM, idx); idx++) {
-		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, idx);
-		const char *name = NULL;
-
-		if (has_reg_names &&
-		    !of_property_read_string_index(dev->of_node, "reg-names", idx, &name) &&
-		    !strncmp(name, "dcs", 3)) {
-			if (!hw->dcs_pg)
-				return dev_err_probe(dev, -EINVAL,
-						     "unexpected DCS register %s\n", name);
-			if (mcc->nr_dcs_ctl == MCC_MAX_DCS_CH)
-				return dev_err_probe(dev, -EINVAL, "too many DCS channels\n");
-			if (resource_size(res) < sizeof(u32))
-				return dev_err_probe(dev, -EINVAL,
-						     "DCS register aperture too small\n");
-			mcc->dcs_ctl[mcc->nr_dcs_ctl] =
-				devm_platform_ioremap_resource(pdev, idx);
-			if (IS_ERR(mcc->dcs_ctl[mcc->nr_dcs_ctl]))
-				return PTR_ERR(mcc->dcs_ctl[mcc->nr_dcs_ctl]);
-			mcc->nr_dcs_ctl++;
-			continue;
-		}
+	while (platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes)) {
+		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes);
 
 		if (mcc->nr_planes == MCC_MAX_PLANES)
 			return dev_err_probe(dev, -EINVAL, "too many planes\n");
 		if (resource_size(res) < (mcc->retained ? 0x1c1c04 : 0x4000))
 			return dev_err_probe(dev, -EINVAL, "cache register aperture too small\n");
-		mcc->planes[mcc->nr_planes] = devm_platform_ioremap_resource(pdev, idx);
+		mcc->planes[mcc->nr_planes] = devm_platform_ioremap_resource(pdev, mcc->nr_planes);
 		if (IS_ERR(mcc->planes[mcc->nr_planes]))
 			return PTR_ERR(mcc->planes[mcc->nr_planes]);
 		mcc->nr_planes++;
 	}
 	if (!mcc->nr_planes)
 		return dev_err_probe(dev, -EINVAL, "no planes\n");
+
+	ret = apple_mcc_map_dcs_ctl(dev, hw, mcc);
+	if (ret)
+		return ret;
 
 	ret = apple_mcc_wait_boot_dma(dev);
 	if (ret)
