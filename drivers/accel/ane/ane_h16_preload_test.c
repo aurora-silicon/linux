@@ -62,7 +62,7 @@ static size_t preload_frame(struct preload_fixture *f, size_t base, bool write)
 	return pos;
 }
 
-#define PRELOAD_TEST_TEXT_MAX ANE_H16_PRELOAD_TEXT_SIZE
+#define PRELOAD_TEST_TEXT_MAX 0xc8000
 #define PRELOAD_TEST_DATA_MAX 0x2b0000
 
 static size_t preload_rule_text(const struct ane_h16_preload_rule *r)
@@ -87,7 +87,7 @@ static int preload_fixture_init(struct kunit *test)
 	if (!f)
 		return -ENOMEM;
 	test->priv = f;
-	/* Big enough for every rule's sizes; the 27.2 T8132 DATA is larger. */
+	/* Big enough for every rule's sizes; 27.2 T6031 TEXT and T8132 DATA are larger. */
 	f->text = kvmalloc(PRELOAD_TEST_TEXT_MAX, GFP_KERNEL);
 	if (!f->text)
 		return -ENOMEM;
