@@ -696,21 +696,22 @@ static struct dcp_rect drm_to_dcp_rect_fp(const struct drm_rect *fp_rect)
 /*
  * One axis of a visible cursor: [@d1, @d2) is its part of [0, @size) on
  * screen. DCP takes no surface with less than APPLE_CURSOR_MIN pixels on
- * screen. A paired-engine mode gives each engine @split pixels
- * (dcp_peer_split_swap_v27()), [0, @split) and [@split, 2 * @split); an odd
- * last column is on neither, and is left out. One engine (@split 0) takes
- * all of [0, @size). Where the image has less than
+ * screen. An engine pair gives each engine @split pixels
+ * (dcp_peer_split_swap_v27()), [0, @split) and [@split, 2 * @split), with
+ * APPLE_CURSOR_MIN <= @split <= @size - APPLE_CURSOR_MIN; columns past
+ * both, such as an odd last one, are on neither, and are left out. One
+ * engine (@split 0) takes all of [0, @size). Where the image has less than
  * the minimum on an engine, take in pixels around it: a cursor across
  * @split grows to the minimum on both sides, any other grows within its own
  * side, leaving the other engine nothing. Those pixels are the transparent
  * border of a shadow copy, no more than APPLE_CURSOR_PAD - 1 of them on a
- * side, or up to @split from a cursor that reaches past it. *@padded: the
- * rect takes in such pixels. False: nothing to show.
+ * side, whatever the split. *@padded: the rect takes in such pixels.
+ * False: nothing to show.
  */
 static bool apple_cursor_axis(int d1, int d2, int size, int split,
 			      u32 *dst, u32 *len, bool *padded)
 {
-	int lo = 0, hi = split ? 2 * split : size, grow, before, c1, c2;
+	int lo = 0, hi = split ? min(2 * split, size) : size, grow, before, c1, c2;
 
 	d2 = min(d2, hi);
 	if (d1 >= d2)
@@ -743,18 +744,17 @@ static bool apple_cursor_axis(int d1, int d2, int size, int split,
  * that is at least 32x32 on each engine and wholly on screen. *@fits: the
  * image alone gives that, so DCP can scan out the fb itself; otherwise the
  * rect takes in the transparent border of a shadow copy. @direct: give
- * @src in the fb, not in the shadow. Only a mode the engine pair scans out
- * (@paired) is split in half; one engine takes the whole width, an odd last
- * column too. False: nothing to show, on an output under 32x32 too.
+ * @src in the fb, not in the shadow. An engine pair splits the screen at
+ * @split (dcp_peer_split_width_v27()); one engine (@split 0) takes the
+ * whole width. False: nothing to show, on an output under 32x32, or with a
+ * split that leaves an engine less than 32 columns.
  */
 static bool apple_cursor_rects(const struct drm_plane_state *base,
-			       const struct drm_display_mode *mode, bool paired,
+			       const struct drm_display_mode *mode, u32 split,
 			       bool direct, bool *fits, struct dcp_rect *src,
 			       struct dcp_rect *dst)
 {
 	const struct drm_rect *d = &base->dst;
-	int split = paired && mode->hdisplay / 2 >= APPLE_CURSOR_MIN ?
-		    mode->hdisplay / 2 : 0;
 	/* Where the image's first pixel is: the fb's source origin, or past the border. */
 	int ox = direct ? base->src_x >> 16 : APPLE_CURSOR_PAD;
 	int oy = direct ? base->src_y >> 16 : APPLE_CURSOR_PAD;
@@ -762,6 +762,8 @@ static bool apple_cursor_rects(const struct drm_plane_state *base,
 	u32 dx, dy, w, h;
 
 	if (mode->hdisplay < APPLE_CURSOR_MIN || mode->vdisplay < APPLE_CURSOR_MIN ||
+	    (split && (split < APPLE_CURSOR_MIN ||
+		       split > mode->hdisplay - APPLE_CURSOR_MIN)) ||
 	    !apple_cursor_axis(d->x1, d->x2, mode->hdisplay, split, &dx, &w, &padx) ||
 	    !apple_cursor_axis(d->y1, d->y2, mode->vdisplay, 0, &dy, &h, &pady))
 		return false;
@@ -777,13 +779,35 @@ static bool apple_cursor_rects(const struct drm_plane_state *base,
 	return true;
 }
 
-/* Whether the engine pair scans out @mode on @crtc (dcp_peer_needs_pair_v27()). */
-static bool apple_cursor_paired(struct drm_crtc *crtc,
-				const struct drm_display_mode *mode)
+static struct apple_dcp *apple_cursor_dcp(struct drm_crtc *crtc)
 {
-	struct apple_dcp *dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+	return platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+}
 
-	return dcp_peer_needs_pair_v27(dcp, mode->clock);
+/*
+ * The cursor's rects for the engines that scan out its CRTC now: the
+ * commit's mode set, which sets an engine pair up or tears it down as the
+ * firmware decides, ran before its planes are updated, and the present
+ * goes out split as the pair is then. The check took that split, or both
+ * a mode set may give, into account (apple_cursor_atomic_check()). False,
+ * for a split it could not foresee: no safe rect, the cursor is hidden for
+ * this commit.
+ */
+static bool apple_cursor_update_rects(struct apple_plane_state *as,
+				      const struct drm_display_mode *mode)
+{
+	struct drm_plane_state *base = &as->base;
+	u32 split = dcp_peer_split_width_v27(apple_cursor_dcp(base->crtc));
+	bool fits;
+
+	if (apple_cursor_rects(base, mode, split, as->direct, &fits, &as->src_rect,
+			       &as->dst_rect) && (fits || !as->direct))
+		return true;
+	if (as->direct)
+		as->unready = true;
+	else
+		as->shadow_live = false;
+	return false;
 }
 
 static u32 drm_format_to_dcp(u32 drm, enum drm_color_range range)
@@ -918,13 +942,11 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 	new_state->dst_rect = new_state->has_scaled_dst ?
 			      new_state->scaled_dst :
 			      drm_to_dcp_rect(&base->dst);
-	if (to_apple_plane(plane)->cursor && base->visible) {
-		const struct drm_display_mode *mode =
-			&drm_atomic_get_new_crtc_state(commit, base->crtc)->mode;
-
-		apple_cursor_rects(base, mode, apple_cursor_paired(base->crtc, mode),
-				   new_state->direct, NULL, &new_state->src_rect,
-				   &new_state->dst_rect);
+	if (to_apple_plane(plane)->cursor && base->visible &&
+	    !apple_cursor_update_rects(new_state,
+				       &drm_atomic_get_new_crtc_state(commit, base->crtc)->mode)) {
+		memset(&new_state->surf, 0, sizeof(new_state->surf));
+		return;
 	}
 
 	new_state->surf = (struct dcp_surface){
@@ -2080,18 +2102,28 @@ static bool apple_cursor_fb_direct(struct drm_plane_state *state)
  * each engine, and a cursor wholly off screen is not visible. DCP scans out
  * the cursor's fb itself when the image alone has 32x32 on each engine,
  * and a padded shadow copy only near an edge or the engines' split.
+ *
+ * The split is not known here: the firmware sets an engine pair up at a
+ * mode set (dcp_peer_modeset_v27()), for timings one engine drives too, and
+ * a mode set of an earlier commit may not have run yet. So the image goes
+ * direct only if it fits one engine, the pair installed now, and, on a
+ * display a pair may scan out (dcp_peer_may_pair_v27()), a pair split at
+ * half the width as a mode set installs it. The update takes the split as
+ * it is then (apple_cursor_update_rects()).
  */
 static int apple_cursor_atomic_check(struct drm_plane *plane,
 				     struct drm_atomic_commit *commit)
 {
 	struct drm_plane_state *state = drm_atomic_get_new_plane_state(commit, plane);
 	struct apple_plane_state *as = to_apple_plane_state(state);
+	const struct drm_display_mode *mode;
 	struct drm_crtc_state *crtc_state;
 	struct platform_device *pdev;
 	struct apple_dcp *target;
 	struct dcp_rect src, dst;
+	struct apple_dcp *dcp;
 	struct iosys_map map;
-	bool fits;
+	bool fits, f;
 	int ret;
 
 	as->direct = false;
@@ -2144,13 +2176,22 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 	if (!apple_cursor_src_map(state->fb, &map))
 		return -EINVAL;
 
-	/* Nothing on screen that DCP can take: on no engine, or too small an output. */
-	if (state->visible &&
-	    !apple_cursor_rects(state, &crtc_state->mode,
-				apple_cursor_paired(state->crtc, &crtc_state->mode),
-				false, &fits, &src, &dst))
+	if (!state->visible)
+		return 0;
+	/* Nothing on screen that DCP can take: too small an output. */
+	mode = &crtc_state->mode;
+	if (!apple_cursor_rects(state, mode, 0, false, &fits, &src, &dst)) {
 		state->visible = false;
-	else if (state->visible && fits)
+		return 0;
+	}
+	dcp = apple_cursor_dcp(state->crtc);
+	if (fits && dcp_peer_may_pair_v27(dcp))
+		fits = apple_cursor_rects(state, mode, mode->hdisplay / 2, false, &f,
+					  &src, &dst) && f;
+	if (fits)
+		fits = apple_cursor_rects(state, mode, dcp_peer_split_width_v27(dcp),
+					  false, &f, &src, &dst) && f;
+	if (fits)
 		as->direct = apple_cursor_fb_direct(state);
 
 	return 0;
