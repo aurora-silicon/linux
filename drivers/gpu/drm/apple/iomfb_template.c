@@ -3368,7 +3368,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dev_dbg(dcp->dev, "cb_hotplug() holding unplug of powered-off HDMI output\n");
 		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
-		mod_delayed_work(system_wq, &dcp->hdmi_off_unplug_wq,
+		mod_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
 				 msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
 		return;
 	}
