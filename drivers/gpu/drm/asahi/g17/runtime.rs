@@ -307,7 +307,12 @@ impl Registry {
             buffers <- BufferIds::new(),
             metrics: Arc::new(MetricsIds::for_firmware(variant.m5_commands)?, GFP_KERNEL)?,
             qos_ids: QosIds::new()?,
-            admission: admission::Pool::with_waiters(kick::queue_limit(variant.qid_floor), queues, renders)?,
+            admission: admission::Pool::with_waiters_and_depth(
+                kick::queue_limit(variant.qid_floor),
+                super::pairs::render_depth_for_device(variant.m5_commands),
+                queues,
+                renders,
+            )?,
             render: render::RenderState::new(clusters, deflake, descriptor_flags)?,
             identities: queue::Identities::new(),
             compute: {
@@ -1361,6 +1366,8 @@ pub(super) struct Backend {
     /// Render pairs this owner may hold, fixed at creation with its scheduler's
     /// credits and its render pool's sizing.
     pairs: u8,
+    /// Commands each physical render pair of this owner holds in flight.
+    render_depth: u8,
     /// Physical compute channels this owner may hold (up to three on M5 Pro, one elsewhere).
     compute_channels: u8,
     /// The publication batch of this owner's last publication, finished and kept for the
@@ -1567,6 +1574,7 @@ impl Backend {
                     admission,
                     direct_slot: core::sync::atomic::AtomicU32::new(0),
                     pairs: super::pairs::per_owner(),
+                    render_depth: super::pairs::render_depth_for_device(shared.variant.m5_commands),
                     compute_channels: super::pairs::compute_channels_per_owner(),
                     spare_batch <- kernel::new_mutex!(None, "g17::Backend::spare_batch"),
                 }),
@@ -2279,10 +2287,10 @@ pub(super) struct DeferredBatch {
     tvb: KVVec<super::buffer::TvbRelease>,
 }
 impl DeferredBatch {
-    const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH as usize
+    const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
         > crate::hw::t8140::queues::COMPUTE_DEPTH
     {
-        crate::hw::t8140::queues::RENDER_DEPTH as usize
+        crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
     } else {
         crate::hw::t8140::queues::COMPUTE_DEPTH
     };
@@ -3843,12 +3851,22 @@ impl Backend {
     /// its queue is already bound and nothing has to wait, as renders do. Any
     /// wait leaves the command, unpublished, to its scheduler.
     pub(super) fn try_compute_early(&self, packet: &Arc<super::job::Packet>) -> bool {
-        if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_dependencies() {
+        if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
         // A command the ray-traversal rule could hold now is left to its scheduler.
         if !self.traversal_inline(packet) {
             return false;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                packet.set_early_result(Err(ECANCELED));
+                return true;
+            }
+            packet.completion.fail_unpublished(error);
+            packet.set_early_result(Err(error));
+            return true;
         }
         if !packet.begin_publication() {
             packet.completion.fail_unpublished(ECANCELED);
