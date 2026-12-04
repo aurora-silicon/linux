@@ -341,15 +341,25 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 
 	/*
 	 * Register evenly spaced GPCPLL OPPs above SPPLL0 up to the VBIOS
-	 * maximum, always keeping the top VBIOS boost rung distinct (>2% gap).
+	 * maximum, always keeping the VBIOS base point and top VBIOS boost
+	 * rung distinct (>2% gap).
 	 */
 	if (max_khz > sppll0_khz) {
 		u32 top_khz = gp100_clk_snap_gpcpll_khz(base, max_khz);
+		u32 base_khz = gp100_clk_base_gpc_khz(base);
+		u32 base_snap = 0;
 		u32 start_khz = sppll0_khz + GP100_DEVFREQ_PLL_STEP_KHZ;
 		u32 khz;
 
 		if (!top_khz)
 			top_khz = max_khz;
+
+		if (base_khz > sppll0_khz && base_khz <= top_khz) {
+			base_snap = gp100_clk_snap_gpcpll_khz(base, base_khz);
+			if (base_snap > sppll0_khz && base_snap <= top_khz)
+				gp100_devfreq_add_opp_khz(df, device->dev,
+							  base_snap, max_khz);
+		}
 
 		for (khz = start_khz; khz < top_khz;
 		     khz += GP100_DEVFREQ_PLL_STEP_KHZ) {
