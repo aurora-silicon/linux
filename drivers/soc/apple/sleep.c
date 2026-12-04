@@ -11180,13 +11180,32 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
 	{ .compatible = "apple,t6020-sleep", .data = &t6020_sleep_soc },
 	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
+	{ .compatible = "apple,t6001-sleep", .data = &t6001_sleep_soc },
 	{ }
 };
+
+static ssize_t resumes_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct apple_sleep *s = apple_sleep;
+
+	if (!s || !s->mbox)
+		return -ENODEV;
+	return sysfs_emit(buf, "%llu\n", READ_ONCE(s->mbox->resumes));
+}
+static DEVICE_ATTR_RO(resumes);
+
+static struct attribute *apple_sleep_attrs[] = {
+	&dev_attr_resumes.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(apple_sleep);
 
 static struct platform_driver apple_sleep_driver = {
 	.driver = {
 		.name = "apple-sleep",
 		.of_match_table = apple_sleep_of_match,
+		.dev_groups = apple_sleep_groups,
 		.suppress_bind_attrs = true,
 	},
 	.probe = apple_sleep_probe,
