@@ -171,6 +171,7 @@ extern unsigned int pm_dark_wake_irq;
 #define PM_SUSPEND_FLAG_FW_RESUME	BIT(1)
 #define PM_SUSPEND_FLAG_NO_PLATFORM	BIT(2)
 #define PM_SUSPEND_FLAG_DARK_WAKE	BIT(3)
+#define PM_SUSPEND_FLAG_FALLBACK_S2IDLE	BIT(4)
 
 static inline void pm_suspend_clear_flags(void)
 {
@@ -203,6 +204,11 @@ static inline void pm_set_dark_wake_irq(unsigned int irq)
 static inline void pm_set_dark_wake(void)
 {
 	pm_set_dark_wake_irq(0);
+}
+
+static inline void pm_set_suspend_fallback_s2idle(void)
+{
+	pm_suspend_global_flags |= PM_SUSPEND_FLAG_FALLBACK_S2IDLE;
 }
 
 void pm_consume_dark_wake(void);
@@ -285,6 +291,18 @@ static inline bool pm_dark_wake(void)
 	return !!(pm_suspend_global_flags & PM_SUSPEND_FLAG_DARK_WAKE);
 }
 
+/**
+ * pm_suspend_fallback_s2idle - Check if a refused deep sleep asked for s2idle.
+ *
+ * Return 'true' if a PM_SUSPEND_PREPARE notifier refused a platform sleep
+ * (PM_SUSPEND_MEM) because a device must stay powered across sleep and
+ * requested that enter_state() retry the suspend as PM_SUSPEND_TO_IDLE.
+ */
+static inline bool pm_suspend_fallback_s2idle(void)
+{
+	return !!(pm_suspend_global_flags & PM_SUSPEND_FLAG_FALLBACK_S2IDLE);
+}
+
 /* Suspend-to-idle state machnine. */
 enum s2idle_states {
 	S2IDLE_STATE_NONE,      /* Not suspended/suspending. */
@@ -339,6 +357,8 @@ static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
 static inline void pm_consume_dark_wake(void) {}
 static inline bool pm_dark_wake(void) { return false; }
+static inline void pm_set_suspend_fallback_s2idle(void) {}
+static inline bool pm_suspend_fallback_s2idle(void) { return false; }
 static inline bool pm_suspend_default_s2idle(void) { return false; }
 
 static inline void suspend_set_ops(const struct platform_suspend_ops *ops) {}

@@ -641,6 +641,20 @@ static int enter_state(suspend_state_t state)
 	if (state == PM_SUSPEND_TO_IDLE)
 		pm_set_suspend_no_platform();
 	error = suspend_prepare(state);
+	if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {
+#ifdef CONFIG_PM_DEBUG
+		if (pm_test_level != TEST_NONE && pm_test_level <= TEST_CPUS) {
+			pr_warn("Unsupported test mode for suspend to idle fallback, please choose none/freezer/devices/platform.\n");
+			goto Unlock;
+		}
+#endif
+		pr_info("deep sleep refused (%d), falling back to s2idle\n", error);
+		state = PM_SUSPEND_TO_IDLE;
+		s2idle_begin();
+		pm_suspend_clear_flags();
+		pm_set_suspend_no_platform();
+		error = suspend_prepare(state);
+	}
 	if (error)
 		goto Unlock;
 
