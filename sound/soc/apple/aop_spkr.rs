@@ -134,6 +134,8 @@ struct ServiceState {
     running: bool,
     /// The serializer ran when the system suspended: resume brings it back.
     resume_run: bool,
+    /// The last `pwrd` -> `pw1 ` stop timed out; skip redundant `idle` RPCs.
+    stop_timed_out: bool,
     sequence: u32,
 }
 
@@ -178,6 +180,7 @@ impl Service {
                     users: 0,
                     running: false,
                     resume_run: false,
+                    stop_timed_out: false,
                     sequence: 0,
                 }),
             }),
@@ -330,7 +333,9 @@ impl Service {
                             now
                         )
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(e) if e == ETIMEDOUT || e == EIO => return Err(e),
+                    Err(_) => {}
                 }
             }
             if !st.attached {
@@ -349,6 +354,7 @@ impl Service {
                 st.attached = true;
             }
             self.set_power(&mut st, STATE_PW1, 0)?;
+            st.stop_timed_out = false;
         }
         st.users += 1;
         Ok(())
@@ -366,13 +372,17 @@ impl Service {
             return;
         }
         if st.running {
-            if let Err(e) = self.set_power(&mut st, STATE_PW1, 0) {
-                dev_err!(
-                    self.aop.dev,
-                    "{} pw1 at shutdown failed: {:?}\n",
-                    self.tag,
-                    e
-                );
+            match self.set_power(&mut st, STATE_PW1, 0) {
+                Ok(()) => st.stop_timed_out = false,
+                Err(e) => {
+                    st.stop_timed_out = e == ETIMEDOUT;
+                    dev_err!(
+                        self.aop.dev,
+                        "{} pw1 at shutdown failed: {:?}\n",
+                        self.tag,
+                        e
+                    );
+                }
             }
             st.running = false;
         }
@@ -382,8 +392,10 @@ impl Service {
         if let Some(ring) = &self.ring {
             ring.release();
         }
-        if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
-            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+        if !st.stop_timed_out {
+            if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+            }
         }
     }
 
@@ -441,8 +453,12 @@ impl Service {
 
     fn stop_locked(&self, st: &mut ServiceState) {
         if st.running {
-            if let Err(e) = self.set_power(st, STATE_PW1, 0) {
-                dev_err!(self.aop.dev, "{} pw1 failed: {:?}\n", self.tag, e);
+            match self.set_power(st, STATE_PW1, 0) {
+                Ok(()) => st.stop_timed_out = false,
+                Err(e) => {
+                    st.stop_timed_out = e == ETIMEDOUT;
+                    dev_err!(self.aop.dev, "{} pw1 failed: {:?}\n", self.tag, e);
+                }
             }
             st.running = false;
         }
