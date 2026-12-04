@@ -848,9 +848,10 @@ static u32 apple_pmc_dvmr_status_read(struct apple_pmc *pmc)
 }
 
 /*
- * Caller holds pmc->lock. Exact T8132 writeDVMRReg sequence: wait for any
- * prior busy transition to clear, write the new active display bitmask, poll
- * status BIT(0) until clear, re-read the mask, and write its population count.
+ * Caller holds pmc->lock. Update the T8132 DVMR registers: wait for
+ * APPLE_PMC_DVMR_STATUS to report idle, write the active display mask to
+ * APPLE_PMC_DVMR_CTL, wait for busy BIT(0) to clear, read back the latched
+ * mask, and write its population count to dvmr_pop.
  *
  * Once DVMR_CTL has been written, hardware may latch the new mask even if the
  * subsequent busy poll times out; mark DVMR active and dirty before writing so
