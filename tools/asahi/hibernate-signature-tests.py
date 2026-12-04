@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Run the hibernation image signature and swap release paths against I/O faults.
 
 swap_writer_finish(), swsusp_invalidate_sig() and swsusp_free_image_swap() are
