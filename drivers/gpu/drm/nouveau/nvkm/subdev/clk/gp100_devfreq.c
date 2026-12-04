@@ -35,7 +35,7 @@
 #define GP100_PMU_IDLE_CTRL_ALWAYS	0x3U
 #define GP100_PMU_IDLE_MASK_GR_CE2	(BIT(0) | BIT(21))
 
-#define GP100_DEVFREQ_MAX_OPPS		12U
+#define GP100_DEVFREQ_MAX_OPPS		20U
 
 struct gp100_devfreq {
 	struct devfreq *devfreq;
@@ -334,6 +334,18 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			gp100_devfreq_add_opp_khz(df, device->dev, rate_khz,
 						  max_khz);
 		}
+	}
+	if (max_khz > sppll0_khz) {
+		u32 step;
+
+		for (step = sppll0_khz + 100000; step < max_khz; step += 100000) {
+			u32 rate_khz = gp100_clk_round_gpc_khz(base, step);
+
+			if (rate_khz > sppll0_khz)
+				gp100_devfreq_add_opp_khz(df, device->dev,
+							  rate_khz, max_khz);
+		}
+		gp100_devfreq_add_opp_khz(df, device->dev, max_khz, max_khz);
 	}
 	if (boot_khz >= GP100_GPC2CLK_MIN_KHZ && boot_khz <= max_khz)
 		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
