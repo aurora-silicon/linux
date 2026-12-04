@@ -44,6 +44,7 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/tunable.h>
 #include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/time64.h>
@@ -225,6 +226,17 @@ struct apple_nvme_iod {
 	unsigned int tcb_stale_stops;
 };
 
+/*
+ * Blocks outside ANS that a firmware sleep resets and whose ADT tunables its
+ * firmware needs: DT reg name and tunable property of each.
+ */
+static const char * const apple_nvme_sleep_blocks[][2] = {
+	{ "axi2af", "apple,tunable-axi2af" },
+	{ "storage-lane", "apple,tunable-storage-lane" },
+};
+
+#define APPLE_NVME_TUNABLE_BLOCKS ARRAY_SIZE(apple_nvme_sleep_blocks)
+
 struct apple_nvme_hw {
 	const struct apple_nvme_m5_policy *m5_sleep;
 	bool has_lsq_nvmmu;
@@ -293,6 +305,13 @@ struct apple_nvme {
 	bool fw_sleep_idled;
 	/* The SART power word as it was before that sleep */
 	u32 sart_power;
+	/* The blocks of apple_nvme_sleep_blocks, where the DT describes all of them */
+	bool sleep_restore;
+	void __iomem *sleep_tunable_regs[APPLE_NVME_TUNABLE_BLOCKS];
+	struct apple_tunable *sleep_tunables[APPLE_NVME_TUNABLE_BLOCKS];
+	/* ... and the SART power word of the first good start, read at its end */
+	u32 sart_power_boot;
+	bool sleep_boot_saved;
 	bool sleep_failed;
 	/* Run bit set after a sleep, and not yet reported on. */
 	bool sleep_restarting;
@@ -2163,6 +2182,51 @@ static void apple_nvme_stop_crashed_session(struct apple_nvme *anv)
 	anv->ctrl.ctrl_config = 0;
 }
 
+/* Only the fields that differ: a block the sleep did not reset is left as it is. */
+static void apple_nvme_sleep_tunables(struct apple_nvme *anv)
+{
+	unsigned int i;
+
+	for (i = 0; i < APPLE_NVME_TUNABLE_BLOCKS; i++)
+		apple_tunable_apply(anv->sleep_tunable_regs[i], anv->sleep_tunables[i]);
+}
+
+/*
+ * ANS's AXI2AF and storage-lane blocks (ADT ans reg[4] and reg[5]) are set up with
+ * the ADT's tunables at cold boot. A firmware sleep resets them, and ANS's firmware
+ * crashes after its endpoint discovery without them. A controller whose DT gives
+ * both blocks with their tunables has them put back after such a sleep; one without
+ * them is left as before.
+ */
+static int apple_nvme_map_sleep_tunables(struct apple_nvme *anv,
+					 struct platform_device *pdev)
+{
+	struct device_node *np = anv->dev->of_node;
+	unsigned int i;
+
+	for (i = 0; i < APPLE_NVME_TUNABLE_BLOCKS; i++)
+		if (!of_property_present(np, apple_nvme_sleep_blocks[i][1]))
+			return 0;
+
+	for (i = 0; i < APPLE_NVME_TUNABLE_BLOCKS; i++) {
+		struct resource *res;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						   apple_nvme_sleep_blocks[i][0]);
+		if (!res)
+			return -EINVAL;
+		anv->sleep_tunables[i] =
+			devm_apple_tunable_parse(anv->dev, np, apple_nvme_sleep_blocks[i][1], res);
+		if (IS_ERR(anv->sleep_tunables[i]))
+			return PTR_ERR(anv->sleep_tunables[i]);
+		anv->sleep_tunable_regs[i] = devm_ioremap_resource(anv->dev, res);
+		if (IS_ERR(anv->sleep_tunable_regs[i]))
+			return PTR_ERR(anv->sleep_tunable_regs[i]);
+	}
+	anv->sleep_restore = true;
+	return 0;
+}
+
 static bool apple_nvme_sleep_wait_on(struct apple_nvme *anv);
 
 static void apple_nvme_reset_work_impl(struct work_struct *work)
@@ -2362,8 +2426,19 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		 * entries before starting ANS (no-op on cold boot when replay_valid is false).
 		 */
 		if (fw_sleep) {
-			if (readl(anv->mmio_nvme + APPLE_ANS_SART_POWER) != anv->sart_power)
-				writel(anv->sart_power, anv->mmio_nvme + APPLE_ANS_SART_POWER);
+			/*
+			 * Where the DT gives them: the power cut also reset ANS's AXI2AF and
+			 * storage-lane blocks, and its firmware crashes right after its endpoint
+			 * discovery without their tunables. Put them back with the SART's power
+			 * word as the first good start had it.
+			 */
+			u32 sart_power = anv->sleep_boot_saved ?
+					 anv->sart_power_boot : anv->sart_power;
+
+			if (readl(anv->mmio_nvme + APPLE_ANS_SART_POWER) != sart_power)
+				writel(sart_power, anv->mmio_nvme + APPLE_ANS_SART_POWER);
+			if (anv->sleep_boot_saved)
+				apple_nvme_sleep_tunables(anv);
 			/* Only after a sleep that didn't happen: the wake wrote them already. */
 			if (anv->sart)
 				apple_sart_restore_early(anv->sart);
@@ -2655,6 +2730,11 @@ rtkit_ready:
 	nvme_start_ctrl(&anv->ctrl);
 
 	dev_dbg(anv->dev, "ANS boot and NVMe init completed.");
+	/* What a deep sleep takes from ANS is what its first good start had. */
+	if (anv->sleep_restore && !anv->sleep_boot_saved) {
+		anv->sart_power_boot = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+		anv->sleep_boot_saved = true;
+	}
 	return;
 
 out_remove_sq:
@@ -3121,6 +3201,12 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		}
 	} else {
 		anv->mmio_nvmmu = anv->mmio_nvme;
+	}
+
+	ret = apple_nvme_map_sleep_tunables(anv, pdev);
+	if (ret) {
+		dev_err_probe(dev, ret, "bad sleep tunables\n");
+		goto out_detach_genpd;
 	}
 
 	ret = apple_nvme_read_handoff(anv);

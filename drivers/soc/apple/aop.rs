@@ -82,6 +82,7 @@ use kernel::{
     },
     types::{
         ForeignOwnable,
+        Opaque,
         ScopeGuard, //
     },
     workqueue::{
@@ -1372,6 +1373,15 @@ struct AopData {
     sleep_stopped: Atomic<u32>,
     /// The firmware was told the AP is going to sleep.
     ap_idle: Atomic<bool>,
+    /// [`AOP_S2R_UNANSWERED`]: the sleep's stops go out at the platform's .prepare, through
+    /// this notifier, instead of in suspend_late.
+    #[cfg_attr(not(CONFIG_APPLE_SOC_SLEEP), allow(dead_code))]
+    prepare_nb: SleepNotifier,
+    /// And are undone at the platform's .finish, through this one, instead of at resume.
+    #[cfg_attr(not(CONFIG_APPLE_SOC_SLEEP), allow(dead_code))]
+    finish_nb: SleepNotifier,
+    /// [`Self::prepare_nb`] and [`Self::finish_nb`] are registered.
+    stop_at_prepare: Atomic<bool>,
     #[pin]
     hid_listeners: Mutex<KVec<ListenerEntry>>,
     #[pin]
@@ -1572,6 +1582,9 @@ impl AopData {
                     crashed: Atomic::new(false),
                     sleep_stopped: Atomic::new(0),
                     ap_idle: Atomic::new(false),
+                    prepare_nb: SleepNotifier(Opaque::zeroed()),
+                    finish_nb: SleepNotifier(Opaque::zeroed()),
+                    stop_at_prepare: Atomic::new(false),
                     hid_listeners <- new_mutex!(KVec::new()),
                     report_listeners <- new_mutex!(KVec::new()),
                     source_ring <- new_mutex!(None),
@@ -1818,6 +1831,138 @@ impl AopData {
             .ok_or(ETIMEDOUT)
     }
 
+    /// Sends `msg` to the first [`AOP_S2R_UNANSWERED_EPS`] endpoints in `eps` (by index),
+    /// without waiting for answers. Returns those it went out to, and of those the started
+    /// ones, whose answers [`Self::sleep_wait_answers`] can wait for.
+    fn sleep_send_unanswered(&self, eps: u32, msg: u64) -> (u32, u32) {
+        let mut running = 0u32;
+        for index in 0..AOP_S2R_UNANSWERED_EPS {
+            if eps & (1 << index) != 0 && self.endpoints[index as usize].lock().started {
+                running |= 1 << index;
+            }
+        }
+        let mut guard = self.rtkit.lock();
+        let Some(mut rtk) = guard.as_mut().as_pin_mut() else {
+            return (0, 0);
+        };
+        let mut sent = 0;
+        for index in 0..AOP_S2R_UNANSWERED_EPS {
+            if eps & (1 << index) == 0 {
+                continue;
+            }
+            let endpoint = AFK_ENDPOINT_START + index;
+            // An answer left from an earlier message must not count for this one.
+            self.ep_sleep[index as usize].reset();
+            match rtk.as_mut().send_message(endpoint, msg) {
+                Ok(()) => sent |= 1 << index,
+                Err(e) => dev_dbg!(
+                    self.dev,
+                    "Endpoint {:#04x}: {:#x} not sent ({:?})\n",
+                    endpoint,
+                    msg,
+                    e
+                ),
+            }
+        }
+        (sent, sent & running)
+    }
+
+    /// Waits for the answers of the endpoints in `eps` (by index), with one deadline for
+    /// them all, as the shutdown does, so a firmware that stopped answering costs one
+    /// [`AFK_SLEEP_TIMEOUT_MS`]. Returns those that did not answer.
+    fn sleep_wait_answers(&self, eps: u32) -> u32 {
+        let mut left = msecs_to_jiffies(AFK_SLEEP_TIMEOUT_MS);
+        let mut missing = 0u32;
+        for index in 0..AOP_S2R_UNANSWERED_EPS {
+            if eps & (1 << index) == 0 {
+                continue;
+            }
+            let (answer, rest) = self.ep_sleep[index as usize].wait_jiffies(left);
+            left = rest;
+            if answer.is_none() {
+                missing |= 1 << index;
+            }
+        }
+        missing
+    }
+
+    /// [`AOP_S2R_UNANSWERED`]: the stops, the started endpoints' answers and the idle notice;
+    /// nothing refuses.
+    fn sleep_enter_unanswered(&self) {
+        let all = (1u32 << AOP_S2R_UNANSWERED_EPS) - 1;
+        let (sent, started) = self.sleep_send_unanswered(all, AFK_MSG_SLEEP);
+        self.sleep_stopped.store(sent, Relaxed);
+        let missing = self.sleep_wait_answers(started);
+        if missing != 0 {
+            dev_warn!(
+                self.dev,
+                "Endpoints did not answer their stop within {} ms (mask {:#x}, bit 0 = endpoint {:#04x}), sleeping anyway\n",
+                AFK_SLEEP_TIMEOUT_MS,
+                missing,
+                AFK_ENDPOINT_START
+            );
+        }
+        match self.ap_power(false) {
+            Ok(()) => self.ap_idle.store(true, Relaxed),
+            Err(e) => dev_warn!(
+                self.dev,
+                "Sleep notice not answered ({:?}), sleeping anyway\n",
+                e
+            ),
+        }
+    }
+
+    /// [`AOP_S2R_UNANSWERED`]: the stops and the idle notice go out at the sleep's .prepare,
+    /// right after the GPU firmware's stop, as the T6000's sleep has them: from there on
+    /// nothing gives the sleep up for a wakeup event. The wake notice and the starts go out at
+    /// the sleep's .finish, which follows every .prepare, given up or not: after the PMP's
+    /// restart, right before the GPU firmware's, and before the SMC is told of the wake.
+    /// Without the sleep core they stay in suspend_late and resume.
+    fn stop_at_prepare_register(&self) {
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        {
+            let finish = self.finish_nb.0.get();
+            let prepare = self.prepare_nb.0.get();
+            // SAFETY: `finish` and `prepare` live as long as `self`, whose removal unregisters
+            // them first; they aren't registered yet, so nothing else reads them.
+            let ret = unsafe {
+                (*finish).notifier_call = Some(aop_finish_notify);
+                // Before the GPU's, which has the default priority 0.
+                (*finish).priority = 1;
+                (*prepare).notifier_call = Some(aop_prepare_notify);
+                // After the GPU's, which has the default priority 0.
+                (*prepare).priority = -1;
+                let ret = apple_sleep_finish_notifier_register(finish);
+                if ret != 0 {
+                    ret
+                } else {
+                    let ret = apple_sleep_prepare_notifier_register(prepare);
+                    if ret != 0 {
+                        apple_sleep_finish_notifier_unregister(finish);
+                    }
+                    ret
+                }
+            };
+            if ret == 0 {
+                self.stop_at_prepare.store(true, Release);
+            } else {
+                dev_warn!(self.dev, "Sleep stops stay in suspend_late ({})\n", ret);
+            }
+        }
+    }
+
+    fn stop_at_prepare_unregister(&self) {
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        if self.stop_at_prepare.xchg(false, Acquire) {
+            // SAFETY: registered by `stop_at_prepare_register()`; each returns once no call of
+            // it runs.
+            unsafe {
+                apple_sleep_prepare_notifier_unregister(self.prepare_nb.0.get());
+                apple_sleep_finish_notifier_unregister(self.finish_nb.0.get());
+            }
+        }
+    }
+
     /// Tells the firmware about the AP's power state. Waits with the RTKit lock
     /// dropped, as the answer shares a worker with messages that take it.
     fn ap_power(&self, on: bool) -> Result<()> {
@@ -1850,6 +1995,11 @@ impl AopData {
             if let Err(e) = self.ap_power(true) {
                 dev_err!(self.dev, "Wake notice not answered ({:?})", e);
             }
+        }
+        if self.s2r_notice & AOP_S2R_UNANSWERED != 0 {
+            let _ = self.sleep_send_unanswered(stopped, AFK_MSG_START);
+            self.sleeping.store(false, Release);
+            return;
         }
         let order = AfkOrder::new(&self.wake_endpoints);
         for endpoint in order {
@@ -1887,8 +2037,12 @@ impl AopData {
             drop(turn.lock());
         }
 
-        let mut result = Ok(());
         let notice = self.s2r_notice;
+        if notice & AOP_S2R_UNANSWERED != 0 {
+            self.sleep_enter_unanswered();
+            return Ok(());
+        }
+        let mut result = Ok(());
         // An empty order is every endpoint: without the stops, the loop doesn't run.
         let stops = AfkOrder::new(&self.sleep_endpoints)
             .take_while(|_| notice & AOP_S2R_ENDPOINTS != 0);
@@ -2506,6 +2660,7 @@ impl AOP for AopData {
                 return;
             }
         }
+        self.stop_at_prepare_unregister();
         // No registration is queued after this point, so once the queue is
         // empty the list of children is complete.
         self.registration_queue.drain();
@@ -3094,6 +3249,15 @@ struct AopHwConfig {
 const AOP_S2R_ENDPOINTS: u8 = 1 << 0;
 /// [`AopHwConfig::s2r_notice`]: the AP's idle and on notices around a sleep.
 const AOP_S2R_AP_IDLE: u8 = 1 << 1;
+/// [`AopHwConfig::s2r_notice`], with both of the above, as macOS does on T6000: every AFK
+/// endpoint from 0x20 to 0x2b is stopped, started or not, all at once. The AP's idle notice
+/// follows once the started ones have answered their stop, or [`AFK_SLEEP_TIMEOUT_MS`] after
+/// the stops for all of them together; the others are not waited for. Neither can refuse the
+/// sleep. The on notice only follows an answered idle notice; the endpoints that took the stop
+/// start again either way.
+const AOP_S2R_UNANSWERED: u8 = 1 << 2;
+/// The endpoints [`AOP_S2R_UNANSWERED`] stops, from [`AFK_ENDPOINT_START`].
+const AOP_S2R_UNANSWERED_EPS: u8 = 12;
 
 impl AopHwConfig {
     /// The configuration to start the block with, given whether the
@@ -3178,7 +3342,7 @@ const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     bootargs_word_access: false,
     halt_on_failed_start: false,
     without_fw_regions: None,
-    s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
+    s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE | AOP_S2R_UNANSWERED,
 };
 const HW_CFG_T6020: AopHwConfig = AopHwConfig {
     ec0p: 0x0100_00000000,
@@ -3360,16 +3524,76 @@ unsafe extern "C" fn aop_suspend_late(dev: *mut bindings::device) -> c_int {
         return 0;
     }
     // SAFETY: by this function's contract.
-    match unsafe { aop_from_dev(dev) }.sleep_enter() {
+    let data = unsafe { aop_from_dev(dev) };
+    // Stopped at the sleep's .prepare already.
+    if data.stop_at_prepare.load(Acquire) {
+        return 0;
+    }
+    match data.sleep_enter() {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
+}
+
+/// A notifier block of [`AopData::stop_at_prepare_register()`].
+#[repr(transparent)]
+struct SleepNotifier(Opaque<bindings::notifier_block>);
+
+// SAFETY: written only before its registration; then only the notifier chain uses it, under the
+// chain's own lock.
+unsafe impl Send for SleepNotifier {}
+// SAFETY: as above.
+unsafe impl Sync for SleepNotifier {}
+
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+extern "C" {
+    fn apple_sleep_prepare_notifier_register(nb: *mut bindings::notifier_block) -> c_int;
+    fn apple_sleep_prepare_notifier_unregister(nb: *mut bindings::notifier_block);
+    fn apple_sleep_finish_notifier_register(nb: *mut bindings::notifier_block) -> c_int;
+    fn apple_sleep_finish_notifier_unregister(nb: *mut bindings::notifier_block);
+}
+
+/// # Safety
+///
+/// Called by the sleep's .prepare chain with the `prepare_nb` of a registered [`AopData`].
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn aop_prepare_notify(
+    nb: *mut bindings::notifier_block,
+    _action: c_ulong,
+    _data: *mut c_void,
+) -> c_int {
+    // SAFETY: `nb` is the `prepare_nb` of a live `AopData`: its removal unregisters it before
+    // anything of it goes.
+    let data = unsafe { &*kernel::container_of!(nb.cast::<SleepNotifier>(), AopData, prepare_nb) };
+    // As at suspend_late: for this firmware nothing refuses.
+    if let Err(e) = data.sleep_enter() {
+        dev_warn!(data.dev, "Sleep stops failed ({:?})\n", e);
+    }
+    bindings::NOTIFY_OK as c_int
+}
+
+/// # Safety
+///
+/// Called by the sleep's .finish chain with the `finish_nb` of a registered [`AopData`].
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn aop_finish_notify(
+    nb: *mut bindings::notifier_block,
+    _action: c_ulong,
+    _data: *mut c_void,
+) -> c_int {
+    // SAFETY: `nb` is the `finish_nb` of a live `AopData`: its removal unregisters it before
+    // anything of it goes.
+    let data = unsafe { &*kernel::container_of!(nb.cast::<SleepNotifier>(), AopData, finish_nb) };
+    // What the .prepare chain stopped; the resume after it then finds nothing to undo.
+    data.sleep_undo();
+    bindings::NOTIFY_OK as c_int
 }
 
 /// # Safety
 ///
 /// Called by the PM core with a bound AOP device.
 unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
+    // Nothing left to undo where the sleep's .finish chain already did it.
     // SAFETY: by this function's contract.
     unsafe { aop_from_dev(dev) }.sleep_undo();
     0
@@ -3516,6 +3740,9 @@ impl platform::Driver for AopDriver {
                 );
             }
             return Err(e);
+        }
+        if cfg.s2r_notice & AOP_S2R_UNANSWERED != 0 {
+            data.stop_at_prepare_register();
         }
         probe_guard.dismiss();
         let data = data as Arc<dyn AOP>;

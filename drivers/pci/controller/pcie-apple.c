@@ -323,6 +323,16 @@ struct hw_info {
 	 */
 	bool s2r_noirq;
 	bool host_resumes_dart;
+	/*
+	 * ... and waits 100 ms after PERST# there too, as probe does, before the
+	 * PHY's ready bit is polled.
+	 */
+	bool s2r_perst_wait;
+	/*
+	 * ... and a port that cannot be set up again there takes the host's functions with
+	 * it: they are marked disconnected and the DARTs behind the host quiesced.
+	 */
+	bool s2r_lost_gone;
 };
 
 static const struct hw_info t8103_hw = {
@@ -334,6 +344,25 @@ static const struct hw_info t8103_hw = {
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= 0,
 	.max_rid2sid		= 64,
+};
+
+/*
+ * T6000 (M1 Pro): the T8103 layout. After a deep sleep the internal ports (Wi-Fi and
+ * Bluetooth, SD reader) come back in the noirq resume, before anything below them is
+ * touched, with probe's wait after PERST#.
+ */
+static const struct hw_info t6000_hw = {
+	.phy_lane_ctl		= PHY_LANE_CTL,
+	.port_msiaddr		= PORT_MSIADDR,
+	.port_msiaddr_hi	= 0,
+	.port_refclk		= PORT_REFCLK,
+	.port_perst		= PORT_PERST,
+	.port_rid2sid		= PORT_RID2SID,
+	.port_msimap		= 0,
+	.max_rid2sid		= 64,
+	.s2r_noirq		= true,
+	.s2r_perst_wait		= true,
+	.s2r_lost_gone		= true,
 };
 
 static const struct hw_info t602x_hw = {
@@ -734,6 +763,8 @@ struct apple_pcie {
 	atomic_t		hib_l1ss_pending_cnt;
 	bool			hib_l1ss_closing;
 	bool			hib_saved;
+	/* A cold port's set-up failed in this noirq bring-up (hw->s2r_lost_gone) */
+	bool			hib_lost;
 	struct completion	event;
 	struct irq_fwspec	fwspec;
 	struct irq_domain	*msi_domain;
@@ -6744,6 +6775,12 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	hw = of_device_get_match_data(dev);
 	if (!hw)
 		return -ENODEV;
+	/*
+	 * The T6000 data is the T8103 data plus the deep sleep's steps. Where that sleep is
+	 * not described (T6001 and T6002 share the compatible), keep the T8103 path.
+	 */
+	if (hw == &t6000_hw && !apple_t6000_sleep_described())
+		hw = &t8103_hw;
 
 	/*
 	 * A tunneled PCIe-C port has no host GPIO for PERST#: the tunnel
@@ -10097,8 +10134,10 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 	int ret;
 
 	ret = apple_pcie_setup_link(pcie, port, port->np);
-	if (ret)
+	if (ret) {
+		pcie->hib_lost = true;
 		return ret;
+	}
 	ret = apple_pcie_hib_port_start(pcie, port);
 	if (ret)
 		return ret;
@@ -10119,6 +10158,42 @@ static void apple_pcie_hib_port_failed(struct apple_pcie *pcie, struct apple_pci
 	apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
 	port->hib_cold = false;
+}
+
+/* ... because its set-up failed, rather than its link not training in time. */
+static void apple_pcie_hib_port_lost(struct apple_pcie *pcie, struct apple_pcie_port *port,
+				     int ret)
+{
+	apple_pcie_hib_port_failed(pcie, port, ret);
+	pcie->hib_lost = true;
+}
+
+/* Stop every DART the iommu-map of this host points at from touching hardware. */
+static void apple_pcie_quiesce_mapped_darts(struct apple_pcie *pcie)
+{
+	struct device_node *np = pcie->dev->of_node;
+	int n, i;
+
+	n = of_property_count_u32_elems(np, "iommu-map");
+	for (i = 0; n > 0 && i + 3 < n;) {
+		struct platform_device *pdev;
+		struct device_node *dart;
+		u32 phandle, cells = 1;
+
+		if (of_property_read_u32_index(np, "iommu-map", i + 1, &phandle))
+			break;
+		dart = of_find_node_by_phandle(phandle);
+		if (!dart)
+			break;
+		of_property_read_u32(dart, "#iommu-cells", &cells);
+		pdev = of_find_device_by_node(dart);
+		if (pdev) {
+			apple_dart_quiesce_commands(&pdev->dev);
+			put_device(&pdev->dev);
+		}
+		of_node_put(dart);
+		i += 3 + cells;
+	}
 }
 
 /*
@@ -10146,7 +10221,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		if (!ret)
 			ret = apple_pcie_setup_refclk(pcie, port);
 		if (ret < 0)
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_lost(pcie, port, ret);
 	}
 	/* Tpvperl of at least 100 ms when powering up, Tperst-clk of 100 us otherwise */
 	if (powered)
@@ -10155,9 +10230,9 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		usleep_range(100, 200);
 
 	/*
-	 * No wait after PERST#: these root ports go beyond 5 GT/s, so configuration requests
-	 * wait for 100 ms after training instead (PCIe r5.0, 6.6.1), below. The PHY's ready bit
-	 * has no interrupt.
+	 * No wait after PERST# unless s2r_perst_wait: these root ports go beyond 5 GT/s, so
+	 * configuration requests wait for 100 ms after training instead (PCIe r5.0, 6.6.1),
+	 * below. The PHY's ready bit has no interrupt.
 	 */
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->hib_cold)
@@ -10165,8 +10240,11 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		rmw_set(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
 		ret = gpiod_set_value_cansleep(port->perst_gpio, 0);
 		if (ret)
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_lost(pcie, port, ret);
 	}
+	/* 100 ms after PERST# (PCIe r5.0, 6.6.1), once for all of them */
+	if (pcie->hw->s2r_perst_wait)
+		msleep(100);
 
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->hib_cold)
@@ -10174,7 +10252,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		ret = readl_relaxed_poll_timeout(port->base + PORT_STATUS, stat,
 						 stat & PORT_STATUS_READY, 100, 250000);
 		if (ret < 0) {
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_lost(pcie, port, ret);
 			continue;
 		}
 		reinit_completion(&port->hib_link);
@@ -10232,6 +10310,7 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 	struct apple_pcie_port *port;
 	int ret;
 
+	pcie->hib_lost = false;
 	if (apple_pcie_hib_phased_ok(pcie)) {
 		apple_pcie_hib_ports_phased(pcie);
 	} else {
@@ -10252,6 +10331,17 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 		port->hib_cold = false;
 	}
 	apple_pcie_hib_free_fns(pcie);
+	/*
+	 * Nothing below this host may touch it then: its functions are cut off as after
+	 * a surprise removal and its DARTs stop taking commands, rather than Wi-Fi or
+	 * the SD reader resuming against a dead link.
+	 */
+	if (pcie->hw->s2r_lost_gone && pcie->hib_lost) {
+		dev_warn(pcie->dev,
+			 "S2R: a port did not come back, the host's functions stay down\n");
+		apple_pcie_tunnel_hierarchy_gone(pcie->dev);
+		apple_pcie_quiesce_mapped_darts(pcie);
+	}
 }
 
 /* The normal phase, after the SMC (the PWREN GPIOs are its) and before the functions. */
@@ -10586,6 +10676,7 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
+	{ .compatible = "apple,t6000-pcie",	.data = &t6000_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
 	{ }
 };

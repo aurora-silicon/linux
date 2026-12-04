@@ -55,6 +55,21 @@ static inline bool apple_sleep_smc_policy_described(void)
 	return false;
 }
 
+/*
+ * A machine whose device tree describes the T6000 firmware-driven sleep: its sleep node is
+ * enabled. T6001 and T6002 share T6000's block compatibles, and their trees have no such node.
+ */
+static inline bool apple_t6000_sleep_described(void)
+{
+	struct device_node *np;
+	bool ret;
+
+	np = of_find_compatible_node(NULL, NULL, "apple,t6000-sleep");
+	ret = np && of_device_is_available(np);
+	of_node_put(np);
+	return ret;
+}
+
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
 struct apple_sleep_smc_policy {
 	u32 pmvc;
@@ -78,6 +93,11 @@ struct apple_sleep_smc_saved_ops {
 	 * the SMC's first wake commands (its wake record, waka).
 	 */
 	void (*woken)(void *data);
+	/*
+	 * Optional, at the platform .finish, after every device's early resume (the coprocessors
+	 * back): the SMC's wake commands a SoC sends there rather than at the noirq resume.
+	 */
+	void (*finish)(void *data);
 	/* Optional, after the irreversible stops: pmVC alone, before late_notice (which then skips it). */
 	int (*pmvc)(void *data);
 	/*
@@ -86,6 +106,12 @@ struct apple_sleep_smc_saved_ops {
 	 * be taken there too.
 	 */
 	void (*until_before_slpa)(void *data, u32 us);
+	/*
+	 * Optional, gen 1, for a SoC that asks: the keys macOS writes between slpw and slpa
+	 * (pmVC, WKTP), as the entry's last step that can still refuse. late_notice then
+	 * skips them.
+	 */
+	int (*keys)(void *data);
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -219,6 +245,23 @@ void apple_sleep_usb_set_asleep(bool asleep);
 struct notifier_block;
 int apple_sleep_usb_asleep_notifier_register(struct notifier_block *nb);
 void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb);
+
+/*
+ * Called at .prepare of a sleep that cuts the SoC's power, once every device's suspend has run and
+ * before any late suspend: for a coprocessor whose firmware must be stopped before the noirq phase,
+ * which powers its domain off with its mailbox, and as late as that allows.
+ */
+int apple_sleep_prepare_notifier_register(struct notifier_block *nb);
+void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb);
+
+/*
+ * Called at .finish of every sleep whose .prepare called the chain above, given up or not, after
+ * every device's early resume and before the SMC is told of the wake: for such a coprocessor to
+ * start again. Only on a SoC whose entry runs inside cpu_suspend(); elsewhere it is not called,
+ * and the coprocessor's own resume has to start it.
+ */
+int apple_sleep_finish_notifier_register(struct notifier_block *nb);
+void apple_sleep_finish_notifier_unregister(struct notifier_block *nb);
 
 /*
  * The USB host is up, as macOS's USB_SLP_DDR vote has it: from the host's start to its stop,
@@ -523,6 +566,24 @@ static inline int apple_sleep_usb_asleep_notifier_register(struct notifier_block
 }
 
 static inline void apple_sleep_usb_asleep_notifier_unregister(struct notifier_block *nb)
+{
+}
+
+static inline int apple_sleep_prepare_notifier_register(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline void apple_sleep_prepare_notifier_unregister(struct notifier_block *nb)
+{
+}
+
+static inline int apple_sleep_finish_notifier_register(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline void apple_sleep_finish_notifier_unregister(struct notifier_block *nb)
 {
 }
 

@@ -623,7 +623,13 @@ Description:
 		while Touch ID captures and entropy requests are held, and
 		"awake" otherwise. sleeps counts completed prepare/post
 		pairs since probe, aborted suspends included. The enclave's
-		power domains stay on across sleep, so every other attribute
+		power domains stay on across sleep, except in a T6000 deep
+		sleep: there the enclave is asked to sleep at the sleep's
+		commit, gates its own power island and is resumed through
+		its SEPROM once the tasks run again. If it does not answer
+		that request, does not gate its island or does not come
+		back after the wake, the driver stops using it and refuses
+		every later deep sleep until a reboot. Every other attribute
 		keeps its value over a suspend; a reader checking that the
 		enclave still answers after a resume reads the hwrng.
 

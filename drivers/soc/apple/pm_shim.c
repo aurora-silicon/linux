@@ -36,6 +36,8 @@
 /* The state word of a PMGR power domain, as pmgr-pwrstate has it. */
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
+#define SEP_PS_FLAGS		(BIT(8) | BIT(9))
+#define SEP_PS_MIN		GENMASK(19, 16)
 
 /*
  * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
@@ -47,6 +49,25 @@ static bool sep_ps_down(u32 state)
 	return (state & SEP_PS_DEV_DISABLE) ||
 	       (!apple_sleep_sep_dev_disable() && !FIELD_GET(SEP_PS_ACTUAL, state));
 }
+
+/*
+ * Only the answer ends the wait for it, and after it the domain counts as down only once its
+ * actual state reads 0: what macOS waits for on T6000. Without the flag, DEV_DISABLE ends
+ * either wait.
+ */
+#define SEP_PM_GATE_ACTUAL	BIT(0)
+/*
+ * A nonzero reply result means the enclave refused and stayed awake: refuse the sleep
+ * cleanly, without panicking.
+ */
+#define SEP_PM_ANSWER_RESULT	BIT(1)
+/*
+ * A post-send timeout or no-gate refuses the sleep instead of panicking, leaving the
+ * enclave's receive disabled and held so resume marks it lost (EAGAIN).
+ */
+#define SEP_PM_SOFT_FAIL	BIT(2)
+/* The power-state word is mapped non-posted where the bus says so. */
+#define SEP_PM_PS_NONPOSTED	BIT(3)
 
 /* One-shot precommit test: no SLEEP request or commit coprocessor stop. */
 static bool sleep_refuse_before_send;
@@ -225,9 +246,11 @@ static struct sep_pm_commit {
 	void __iomem *ps;
 	struct apple_mbox_msg request;
 	u64 reply, reply_mask;
+	unsigned int answer_max_us;
+	u32 flags;
 	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
 	void *cookie;
-	bool registered, sent, answered, gate_valid;
+	bool registered, sent, failed, answered, gate_valid;
 	u8 reply_result;
 	unsigned int answer_us;
 	int gate_ret;
@@ -275,6 +298,7 @@ static int sep_pm_commit_stop(void *data)
 	int ret = 0;
 
 	c->sent = false;
+	c->failed = false;
 	c->answered = false;
 	c->answer_us = 0;
 	c->reply_result = 0xff;
@@ -313,8 +337,9 @@ static int sep_pm_commit_stop(void *data)
 	if (ret)
 		goto out;
 	c->sent = true;
-	while (!c->answered && !((c->state = readl(c->ps)) & SEP_PS_DEV_DISABLE) &&
-	       c->answer_us < SEP_PM_TIMEOUT_US) {
+	while (!c->answered && c->answer_us < c->answer_max_us &&
+	       ((c->flags & SEP_PM_GATE_ACTUAL) ||
+		!((c->state = readl(c->ps)) & SEP_PS_DEV_DISABLE))) {
 		ret = apple_mbox_poll_one(c->mbox);
 		if (ret < 0)
 			break;
@@ -333,24 +358,57 @@ out:
 	}
 	/* Preserve the failure reason without another hardware query. */
 	if (ret >= 0 && !c->answered)
-		ret = c->state & SEP_PS_DEV_DISABLE ? -EHOSTDOWN : -ETIMEDOUT;
-	if (c->answered && c->reply_result)
+		ret = !(c->flags & SEP_PM_GATE_ACTUAL) && (c->state & SEP_PS_DEV_DISABLE) ?
+		      -EHOSTDOWN : -ETIMEDOUT;
+	if (c->answered && c->reply_result) {
+		if (c->flags & SEP_PM_ANSWER_RESULT) {
+			dev_err(c->dev,
+				"sleep refused: the enclave refused its sleep request (result %#04x)\n",
+				c->reply_result);
+			c->sent = false;
+			if (prepared)
+				apple_dart_sleep_restore(c->dart);
+			return -EIO;
+		}
 		ret = -EREMOTEIO;
-	/* Native cmsgSLEEP errors/abort/timeout are fatal, never cancellation. */
-	if (ret < 0)
+	}
+	/* Native cmsgSLEEP errors/abort/timeout are fatal unless the profile allows soft fail. */
+	if (ret < 0) {
+		if (c->flags & SEP_PM_SOFT_FAIL) {
+			apple_mbox_set_recv_enabled(c->mbox, false);
+			c->failed = true;
+			dev_err(c->dev,
+				"sleep refused: SEP SLEEP failed after send (ret %d reply_valid %d result %#x state %#x)\n",
+				ret, c->answered, c->reply_result, c->state);
+			return ret;
+		}
 		panic("SEP SLEEP failed after send: ret %d reply_valid %d result %#x state %#x",
 		      ret, c->answered, c->reply_result, c->state);
+	}
 	/*
 	 * Native success-only receive close. No mailbox access follows it. The
 	 * held RX IRQ adapts native workloop exclusion; access-until-close is
 	 * the native contract, not proved atomic by the preceding PMGR sample.
 	 */
 	apple_mbox_set_recv_enabled(c->mbox, false);
-	c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state, sep_ps_down(c->state),
-						SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
+	if (c->flags & SEP_PM_GATE_ACTUAL)
+		c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state,
+							!FIELD_GET(SEP_PS_ACTUAL, c->state),
+							SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
+	else
+		c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state, sep_ps_down(c->state),
+							SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
 	c->gate_valid = true;
-	if (c->gate_ret)
+	if (c->gate_ret) {
+		if (c->flags & SEP_PM_SOFT_FAIL) {
+			c->failed = true;
+			dev_err(c->dev,
+				"sleep refused: SEP did not power-gate after send (%d, state %#x)\n",
+				c->gate_ret, c->state);
+			return c->gate_ret;
+		}
 		panic("SEP SLEEP did not gate after send: %d state %#x", c->gate_ret, c->state);
+	}
 
 	return 0;
 }
@@ -358,9 +416,11 @@ out:
 /*
  * From .suspend, with the enclave drained and its receive interrupt held: leaves the
  * request in @msg0 and @msg1 to the irreversible commit. Its answer is the message
- * whose @mask bits read @reply. Unsupported paths must refuse without sending.
+ * whose @mask bits read @reply, waited for up to @answer_ms; @flags are SEP_PM_*.
+ * Unsupported paths must refuse without sending.
  */
-int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask)
+int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask,
+			  unsigned int answer_ms, u32 flags)
 {
 	struct sep_pm_commit *c = &sep_pm_commit;
 	struct device *dev = ptr;
@@ -395,7 +455,14 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 		ret = -ENODEV;
 		goto err;
 	}
-	c->ps = ioremap(res.start + offset, 4);
+	/*
+	 * Where the profile asks for it and the bus is non-posted (T6000, where a posted read
+	 * of the PMGR was seen to end in an SError); every other SoC keeps the posted mapping.
+	 */
+	if ((flags & SEP_PM_PS_NONPOSTED) && (res.flags & IORESOURCE_MEM_NONPOSTED))
+		c->ps = ioremap_np(res.start + offset, 4);
+	else
+		c->ps = ioremap(res.start + offset, 4);
 	if (!c->ps) {
 		ret = -ENOMEM;
 		goto err;
@@ -406,7 +473,10 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 	c->request.msg1 = msg1;
 	c->reply = reply;
 	c->reply_mask = mask;
+	c->answer_max_us = answer_ms * USEC_PER_MSEC;
+	c->flags = flags;
 	c->sent = false;
+	c->failed = false;
 	/* Resume may follow a pre-tell abort: observations belong to this attempt. */
 	c->answered = false;
 	c->answer_us = 0;
@@ -431,27 +501,31 @@ err:
 	return ret;
 }
 
-/* After the sleep, refused or not: 1 if the request went out, 0 if not, <0 if none was left. */
+/*
+ * After the sleep, refused or not: 1 if the request went out and gated, 0 if unsent or
+ * cleanly refused by the enclave, -EIO if a post-send soft failure left the enclave lost,
+ * -ENOENT if none was left.
+ */
 int sep_pm_commit_finish(void *ptr)
 {
 	struct sep_pm_commit *c = &sep_pm_commit;
 
 	if (!c->registered || c->dev != ptr)
 		return -ENOENT;
-	if (c->sent && !pm_resume_via_firmware())
+	if (c->sent && !c->failed && !pm_resume_via_firmware())
 		panic("SEP SLEEP was sent without a physical sleep/wake");
 	apple_sleep_enclave_unregister(c->dev);
 	c->registered = false;
 	dev_dbg(c->dev,
-		"sleep commit finished: sent=%d reply_valid=%d result=%#x answer_us=%u gate_valid=%d gate_ret=%d state=%#x\n",
-		c->sent, c->answered, c->reply_result, c->answer_us,
+		"sleep commit finished: sent=%d failed=%d reply_valid=%d result=%#x answer_us=%u gate_valid=%d gate_ret=%d state=%#x\n",
+		c->sent, c->failed, c->answered, c->reply_result, c->answer_us,
 		c->gate_valid, c->gate_ret, c->state);
 	iounmap(c->ps);
 	c->ps = NULL;
 	put_device(c->dart);
 	c->dart = NULL;
 
-	return c->sent;
+	return c->failed ? -EIO : c->sent;
 }
 
 /*
@@ -518,6 +592,144 @@ const struct dev_pm_ops sep_pm_ops = {
 	.resume = pm_sleep_ptr(sep_pm_resume),
 	.suspend_noirq = pm_sleep_ptr(sep_pm_suspend_noirq),
 };
+
+/*
+ * macOS's wake raises the minimum state of the enclave's power state to on and
+ * waits up to 8 ms for the domain; the target is left as it is. A deep sleep also leaves
+ * DEV_DISABLE set, which is cleared as a reset deassert does, before anything reads the
+ * mailbox or the DART. The status bits 8 and 9 are written as 0, which leaves them as they
+ * are. The minimum stays raised until sep_pm_power_release().
+ */
+int sep_pm_power_on(void *ptr)
+{
+	struct device *dev = ptr;
+	struct regmap *map;
+	u32 off, val = 0, raised;
+	int ret;
+
+	ret = sep_pm_domain(dev, &map, &off);
+	if (ret)
+		return ret;
+
+	regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_MIN, SEP_PS_MIN);
+	ret = regmap_read_poll_timeout(map, off, val,
+				       FIELD_GET(SEP_PS_ACTUAL, val) == 0xf, 100, 20000);
+	raised = val;
+	if (ret && (val & SEP_PS_DEV_DISABLE)) {
+		regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_DEV_DISABLE, 0);
+		ret = regmap_read_poll_timeout(map, off, val,
+					       FIELD_GET(SEP_PS_ACTUAL, val) == 0xf, 100, 20000);
+	}
+	if (!ret && (val & SEP_PS_DEV_DISABLE)) {
+		regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_DEV_DISABLE, 0);
+		regmap_read(map, off, &val);
+	}
+	if (!ret && (FIELD_GET(SEP_PS_ACTUAL, val) != 0xf || (val & SEP_PS_DEV_DISABLE)))
+		ret = -EIO;
+	if (ret) {
+		/* The word with the minimum raised, and the last one read: which bits stayed */
+		dev_warn(dev, "the enclave's domain did not come on: state %#x, then %#x (%d)\n",
+			 raised, val, ret);
+		sep_pm_power_release(ptr);
+	}
+
+	return ret;
+}
+
+void sep_pm_power_release(void *ptr)
+{
+	struct device *dev = ptr;
+	struct regmap *map;
+	u32 off;
+
+	if (sep_pm_domain(dev, &map, &off))
+		return;
+	regmap_update_bits(map, off, SEP_PS_FLAGS | SEP_PS_MIN, 0);
+}
+
+/* The enclave's inbox after a deep sleep, enabled as macOS does if it reads off. */
+void sep_pm_inbox_on(void *mbox)
+{
+	apple_mbox_set_send_enabled(mbox, true);
+}
+
+/*
+ * Keeps the DART driver off a DART whose domain the enclave left off, as macOS takes the
+ * mapper inactive: after a wake that failed to start the enclave again.
+ */
+int sep_pm_dart_gate(void *ptr)
+{
+	struct device *dart = sep_pm_dart(ptr);
+	int ret;
+
+	if (!dart)
+		return -ENODEV;
+	ret = apple_dart_quiesce_commands(dart);
+	put_device(dart);
+
+	return ret;
+}
+
+/*
+ * Allows DART commands again without resetting the block, when a staged sleep was refused
+ * before the enclave was told and its island kept its power.
+ */
+int sep_pm_dart_ungate(void *ptr)
+{
+	struct device *dart = sep_pm_dart(ptr);
+	int ret;
+
+	if (!dart)
+		return -ENODEV;
+	ret = apple_dart_resume_commands(dart);
+	put_device(dart);
+
+	return ret;
+}
+
+/*
+ * T6000: the enclave's DART is in the enclave's own power island and loses its registers with
+ * it. They are saved before the request, and the DART's commands
+ * are gated once the enclave has answered (sep_pm_dart_gate()), as macOS takes the mapper
+ * inactive: then no TLB command reaches a block without power, and the DART's own callbacks
+ * leave it alone. Before the enclave resumes, the commands are allowed again and the DART is
+ * reset and its translations put back, as after a sleep that cut its power.
+ */
+static bool sep_pm_island_saved;
+
+int sep_pm_dart_island_save(void *ptr)
+{
+	struct device *dart = sep_pm_dart(ptr);
+	int ret;
+
+	/* Only this sleep's save may be written back: an earlier one's translations are stale. */
+	WRITE_ONCE(sep_pm_island_saved, false);
+	if (!dart)
+		return -ENODEV;
+	ret = apple_dart_state_save(dart);
+	if (!ret)
+		WRITE_ONCE(sep_pm_island_saved, true);
+	put_device(dart);
+
+	return ret;
+}
+
+int sep_pm_dart_island_restore(void *ptr)
+{
+	struct device *dart = sep_pm_dart(ptr);
+	int ret = -EINVAL;
+
+	if (!dart)
+		return -ENODEV;
+	if (READ_ONCE(sep_pm_island_saved)) {
+		ret = apple_dart_resume_commands(dart);
+		if (!ret)
+			ret = apple_dart_state_restore(dart);
+	}
+	put_device(dart);
+
+	return ret;
+}
 
 int sep_pm_register(void *ptr, void (*event)(bool entering), int (*sleep)(void),
 		    void (*wake)(void), bool (*told)(void))
