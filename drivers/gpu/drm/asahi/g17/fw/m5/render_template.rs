@@ -135,12 +135,209 @@ impl Key {
             && self.ray_query == ray_query
             && self.extra == extra
             && self.dispatch == dispatch
-            && self.ta == Self::masked_stage(ta)
-            && self.fragment == Self::masked_stage(fragment)
-            && self.controls == Self::masked_controls(controls)
-            && self.pass == Self::masked_pass(pass)
-            && self.resources == Self::masked_resources(resources)
+            && Self::stage_equal(&self.ta, &ta)
+            && Self::stage_equal(&self.fragment, &fragment)
+            && Self::controls_equal(&self.controls, controls)
+            && Self::pass_equal(&self.pass, pass)
+            && Self::resources_equal(&self.resources, resources)
             && Self::inputs_equal(&self.inputs, inputs)
+    }
+
+    fn usc_program_equal(stored: UscProgram, live: UscProgram) -> bool {
+        let UscProgram {
+            offset: _,
+            rsrc_spec,
+        } = live;
+        stored.rsrc_spec == rsrc_spec
+    }
+
+    /// Compares a stored masked `RenderPass` against a live one in place without
+    /// materializing a temporary masked copy on the stack.
+    fn pass_equal(stored: &RenderPass, live: &RenderPass) -> bool {
+        let RenderPass {
+            width,
+            height,
+            layers,
+            utile_width,
+            utile_height,
+            samples_log2,
+            sample_size,
+            process_empty_tiles,
+            msaa_control,
+            ppp_control,
+            vdm_va: _,
+            scissor_va: _,
+            depth_bias_va: _,
+            depth_bias_is_int,
+            few_primitives,
+            mesh_output,
+            fragment_barriers,
+            stage_prefixes,
+            whole_attachments,
+            shader_writes_memory,
+            occlusion_query_va: _,
+            sampler_heap_va: _,
+            sampler_count: _,
+            zls_control,
+            depth_dimensions,
+            depth,
+            stencil,
+            depth_clear: _,
+            stencil_clear: _,
+            merge_upper_x,
+            merge_upper_y,
+            usc_base,
+            bg,
+            partial_bg,
+            eot_offset: _,
+            eot_rsrc_spec,
+            partial_eot_offset: _,
+            partial_eot_rsrc_spec,
+            rsrc_spec_hi,
+        } = *live;
+        stored.width == width
+            && stored.height == height
+            && stored.layers == layers
+            && stored.utile_width == utile_width
+            && stored.utile_height == utile_height
+            && stored.samples_log2 == samples_log2
+            && stored.sample_size == sample_size
+            && stored.process_empty_tiles == process_empty_tiles
+            && stored.msaa_control == msaa_control
+            && stored.ppp_control == ppp_control
+            && stored.depth_bias_is_int == depth_bias_is_int
+            && stored.few_primitives == few_primitives
+            && stored.mesh_output == mesh_output
+            && stored.fragment_barriers == fragment_barriers
+            && stored.stage_prefixes == stage_prefixes
+            && stored.whole_attachments == whole_attachments
+            && stored.shader_writes_memory == shader_writes_memory
+            && stored.zls_control == zls_control
+            && stored.depth_dimensions == depth_dimensions
+            && stored.depth == depth
+            && stored.stencil == stencil
+            && stored.merge_upper_x == merge_upper_x
+            && stored.merge_upper_y == merge_upper_y
+            && stored.usc_base == usc_base
+            && Self::usc_program_equal(stored.bg, bg)
+            && Self::usc_program_equal(stored.partial_bg, partial_bg)
+            && stored.eot_rsrc_spec == eot_rsrc_spec
+            && stored.partial_eot_rsrc_spec == partial_eot_rsrc_spec
+            && stored.rsrc_spec_hi == rsrc_spec_hi
+    }
+
+    /// Compares a stored masked `RenderResources` against a live one in place without
+    /// materializing a temporary masked copy on the stack.
+    fn resources_equal(stored: &RenderResources, live: &RenderResources) -> bool {
+        let RenderResources {
+            context_id,
+            context_generation,
+            pb_slot,
+            free_list_slot,
+            free_list_control_va,
+            kick_record_va: _,
+            pb_va,
+            scene_va: _,
+            scene_end_va,
+            pm_scratch: _,
+            pm_metric: _,
+            tilemap_va: _,
+            layermeta_va: _,
+            heapmeta_va: _,
+            tpc_va,
+            tpc_size,
+            gtp_va,
+            deflake_va: _,
+            ta_status_va: _,
+            mesh_storage,
+            fragment_status_va: _,
+            fragment_status_fw_va: _,
+            aux_fb_va: _,
+            timestamp_va: _,
+            timestamp_window: _,
+            ta_ids: _,
+            fragment_ids: _,
+            unk_2104,
+            unk_210c,
+        } = *live;
+        stored.context_id == context_id
+            && stored.context_generation == context_generation
+            && stored.pb_slot == pb_slot
+            && stored.free_list_slot == free_list_slot
+            && stored.free_list_control_va == free_list_control_va
+            && stored.pb_va == pb_va
+            && stored.scene_end_va == scene_end_va
+            && stored.tpc_va == tpc_va
+            && stored.tpc_size == tpc_size
+            && stored.gtp_va == gtp_va
+            && stored.mesh_storage == mesh_storage
+            && stored.unk_2104 == unk_2104
+            && stored.unk_210c == unk_210c
+    }
+
+    fn stage_equal(stored: &RenderStage, live: &RenderStage) -> bool {
+        let RenderStage {
+            qid,
+            descriptor_va: _,
+            state_word: _,
+            stamp_va,
+            aux_stamp_va,
+        } = *live;
+        stored.qid == qid
+            && stored.stamp_va == stamp_va
+            && stored.aux_stamp_va == aux_stamp_va
+    }
+
+    fn stage_controls_equal(
+        stored: &M5RenderStageControls,
+        live: &M5RenderStageControls,
+    ) -> bool {
+        let M5RenderStageControls {
+            scs,
+            resource_flags,
+            resource_control,
+            ptc_max,
+            work_key: _,
+        } = *live;
+        stored.scs == scs
+            && stored.resource_flags == resource_flags
+            && stored.resource_control == resource_control
+            && stored.ptc_max == ptc_max
+    }
+
+    /// Compares a stored masked `M5RenderControls` against a live one in place without
+    /// materializing a temporary masked copy on the stack.
+    fn controls_equal(stored: &M5RenderControls, live: &M5RenderControls) -> bool {
+        let M5RenderControls {
+            board,
+            fragment_event_control,
+            ref ta,
+            ref fragment,
+            ta_tile_control,
+            ta_dispatch_control,
+            fragment_raster_control,
+            fragment_tile_flags,
+            store_pipeline_2_bind,
+            store_pipeline_2: _,
+            partial_store_pipeline_2_bind,
+            partial_store_pipeline_2: _,
+            partial_tile_flags,
+            aux_fb_flags,
+            aux_fb_control,
+        } = *live;
+        core::ptr::eq(stored.board, board)
+            && stored.fragment_event_control == fragment_event_control
+            && Self::stage_controls_equal(&stored.ta, ta)
+            && Self::stage_controls_equal(&stored.fragment, fragment)
+            && stored.ta_tile_control == ta_tile_control
+            && stored.ta_dispatch_control == ta_dispatch_control
+            && stored.fragment_raster_control == fragment_raster_control
+            && stored.fragment_tile_flags == fragment_tile_flags
+            && stored.store_pipeline_2_bind == store_pipeline_2_bind
+            && stored.partial_store_pipeline_2_bind == partial_store_pipeline_2_bind
+            && stored.partial_tile_flags == partial_tile_flags
+            && stored.aux_fb_flags == aux_fb_flags
+            && stored.aux_fb_control == aux_fb_control
     }
 
     #[inline(never)]
