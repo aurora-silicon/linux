@@ -90,6 +90,7 @@ struct ane_fw_platform {
 	 */
 	const char *pwgate_window;
 	u32 pwgate_offset;
+	u8 pwgate_domain;
 	/*
 	 * The ANE DARTs lose SID0's translation registers when the engine
 	 * powers off, and their own runtime resume runs before the ANE domains
