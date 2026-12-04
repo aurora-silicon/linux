@@ -17,6 +17,7 @@
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/limits.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -55,6 +56,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };
 
 static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
@@ -79,13 +81,36 @@ static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
 	return kstrtou32(str, 16, crc);
 }
 
+/*
+ * The iommu-addresses tuple <&dev iova-hi iova-lo size-hi size-lo> for
+ * @phandle. A reservation shared by several encoders has one tuple each;
+ * none, or two for the same device, is an error.
+ */
+static const __be32 *ave_fw_iommu_tuple(const __be32 *prop, int len,
+					u32 phandle)
+{
+	const unsigned int cells = 5;
+	const __be32 *match = NULL;
+
+	if (!prop || len <= 0 || len % (cells * sizeof(u32)))
+		return NULL;
+	for (unsigned int i = 0; i < len / sizeof(u32); i += cells) {
+		if (be32_to_cpup(prop + i) != phandle)
+			continue;
+		if (match)
+			return NULL;
+		match = prop + i;
+	}
+	return match;
+}
+
 static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 			  struct ave_fw_segment *seg)
 {
 	struct device_node *np;
 	struct resource res;
 	const __be32 *prop;
-	int len, ret;
+	int len = 0, ret;
 
 	np = of_parse_phandle(ave->dev->of_node, "memory-region", index);
 	if (!np)
@@ -100,10 +125,13 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 	if (ret)
 		goto out;
 
-	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo> */
+	/*
+	 * iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo>, one tuple
+	 * per encoder that shares the reservation.
+	 */
 	prop = of_get_property(np, "iommu-addresses", &len);
-	if (!prop || len != 5 * sizeof(u32) ||
-	    be32_to_cpup(prop) != ave->dev->of_node->phandle) {
+	prop = ave_fw_iommu_tuple(prop, len, ave->dev->of_node->phandle);
+	if (!prop) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -529,6 +557,7 @@ void ave_fw_release_boot(struct ave_dev *ave)
 				   ave->extra0_map_size, DMA_BIDIRECTIONAL, 0);
 		ave->extra0_mapped = false;
 	}
+	ave_free(ave, &ave->config_shared);
 	ave_free(ave, &ave->heap);
 	ave_free(ave, &ave->log);
 	ave_free(ave, &ave->boot_cfg);
@@ -549,13 +578,17 @@ static int ave_fw_map_extra0(struct ave_dev *ave)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "extra0");
 	if (!res)
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
-	if (!res || resource_size(res) < ave->variant->extra0_size ||
-	    !IS_ALIGNED(res->start, SZ_16K))
+	/*
+	 * The window need not be 16 KiB aligned: dma_map_resource maps the
+	 * pages that contain it and returns the IOVA of its base.
+	 */
+	if (!res || resource_size(res) < ave->variant->extra0_size)
 		return dev_err_probe(
 			ave->dev, -EINVAL,
 			"missing or invalid extra0 register resource\n");
 	/* The platform resource supplies the translated physical address. */
-	ave->extra0_map_size = ALIGN(ave->variant->extra0_size, SZ_16K);
+	ave->extra0_map_size = max_t(size_t, resource_size(res),
+				     ALIGN(ave->variant->extra0_size, SZ_16K));
 	ave->extra0_dma = dma_map_resource(ave->dev, res->start,
 					   ave->extra0_map_size,
 					   DMA_BIDIRECTIONAL, 0);
@@ -926,6 +959,9 @@ static int ave_fw_boot(struct ave_dev *ave)
 		ret = ave_alloc(ave, &ave->log, AVE_LOG_BYTES, 0);
 	if (!ret)
 		ret = ave_fw_map_extra0(ave);
+	/* Config's shared area is allocated once and kept until release. */
+	if (!ret && ave->variant->config_shared)
+		ret = ave_alloc(ave, &ave->config_shared, SZ_64K, 0);
 	if (ret)
 		return ret;
 

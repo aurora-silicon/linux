@@ -226,6 +226,11 @@ enum ave_opcode {
  * AppleAVE2FW 9013.55.1: TEXT 0x154000, DATA 0x12c000, as 26A428's.
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
+/*
+ * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
+ * DATA link cell at TEXT 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6022_6070 0xc74f7bcc
 
 struct ave_ctx;
 
@@ -305,6 +310,8 @@ struct ave_variant {
 	size_t extra0_size;
 	/* Register sequence and boot/hello configuration have been qualified. */
 	bool boot_qualified;
+	/* 6070 Config carries a 64 KiB shared area (T6022). */
+	bool config_shared;
 };
 
 /* Start surfaces of an MCTF session, aliases included */
@@ -362,6 +369,8 @@ struct ave_dev {
 	dma_addr_t extra0_dma;
 	size_t extra0_map_size;
 	bool extra0_mapped;
+	/* Config's shared area, for a variant with config_shared */
+	struct ave_buf config_shared;
 	bool module_pinned;
 	/* A 6070 lifecycle command is serialized per logical operation. */
 	struct ave_reply expected[AVE_OP_COUNT];
@@ -632,8 +641,8 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6030, ave_t6041, ave_t6050,
-	ave_t8103, ave_t8112, ave_t8132, ave_m3;
+extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
+	ave_t6050, ave_t8103, ave_t8112, ave_t8132, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
