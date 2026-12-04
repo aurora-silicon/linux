@@ -828,6 +828,7 @@ pub mod now {
         pub mod mmu { pub struct ContextHold; }
         pub struct QosLease;
         pub struct WorkStorage { pub object: PooledObject }
+        pub struct Kill;
 @PAGES@
         pub struct Context {
             work: Arc<Mutex<WorkStorage>>,
@@ -837,6 +838,7 @@ pub mod now {
             scheduler: Arc<SchedulerStorage>,
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
+            kill: Arc<Kill>,
             /// The work-list head the firmware left.
             head: Cell<[u64; 2]>,
         }
@@ -857,7 +859,7 @@ pub mod now {
             let (id, work_base, work_mark) = (object.id, object.gpu_va(), object.return_mark());
             let context = Arc::new(Context {
                 work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
-                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease),
+                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease), kill: Arc::new(Kill),
                 head: Cell::new([0, work_base + (UAT_PGSZ + 0x400) as u64]),
             });
             (context, id)
