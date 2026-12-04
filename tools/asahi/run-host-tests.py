@@ -710,6 +710,9 @@ ASAHI_TESTS = {
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
                                    'fallback-any-error', 'drop-precheck-priority'), []),
+    # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
+    'sleep-deep-veto-tests.py': [([], PASS)]
+        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
