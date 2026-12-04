@@ -1439,6 +1439,14 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	}
 }
 
+static int apple_clpc_floor_update(struct apple_clpc *clpc, u32 floor)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_floor_update, clpc, floor);
+#endif
+	return apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask, floor);
+}
+
 static u64 apple_clpc_cpg_readq(void __iomem *reg)
 {
 #if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
@@ -1608,10 +1616,10 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		clpc->last_floor = floor;
 		clpc->last_reason = reason;
 		clpc->last_vote_ns = ktime_get_mono_fast_ns();
-		if (apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask, floor))
+		if (apple_clpc_floor_update(clpc, floor))
 			clpc->update_errors++;
-
-		apple_clpc_cpg_keepalive_sync(clpc, state[APPLE_CLPC_DCS]);
+		else
+			apple_clpc_cpg_keepalive_sync(clpc, state[APPLE_CLPC_DCS]);
 	}
 
 	apple_clpc_profile_limit(clpc);
@@ -1622,8 +1630,8 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	 * ceiling is applied synchronously on profile change and a High Power
 	 * only profile has nothing to poll at idle, so both stay deferrable.
 	 */
-	apple_clpc_queue(clpc, !floor && !clpc->gpu_on &&
-			 !clpc->ane_qos_khz &&
+	apple_clpc_queue(clpc, !floor && !clpc->cpg_keepalive_active &&
+			 !clpc->gpu_on && !clpc->ane_qos_khz &&
 			 !apple_clpc_power_limited(clpc));
 }
 
@@ -3586,9 +3594,21 @@ struct apple_clpc_cpg_test_state {
 	u64 regs[2];
 	unsigned int reads;
 	unsigned int writes;
+	int floor_ret;
+	u32 last_floor;
+	unsigned int floor_calls;
 };
 
 static struct apple_clpc_cpg_test_state *apple_clpc_cpg_test_ctx;
+
+static int apple_clpc_cpg_fake_floor_update(struct apple_clpc *clpc, u32 floor)
+{
+	struct apple_clpc_cpg_test_state *st = apple_clpc_cpg_test_ctx;
+
+	st->floor_calls++;
+	st->last_floor = floor;
+	return st->floor_ret;
+}
 
 static u64 apple_clpc_cpg_fake_readq(void __iomem *reg)
 {
@@ -3756,11 +3776,88 @@ static void apple_clpc_cpg_keepalive_absent_test(struct kunit *test)
 	apple_clpc_cpg_test_ctx = NULL;
 }
 
+static void apple_clpc_cpg_keepalive_floor_reject_test(struct kunit *test)
+{
+	struct apple_clpc_cpg_test_state st = {
+		.regs = { 0x056000fcULL, 0x056000fcULL },
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_ane ane = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_TRUE(test, alloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	spin_lock_init(&ane.lock);
+
+	clpc->hw = &apple_clpc_hw_t8132;
+	clpc->has_pmc = true;
+	clpc->stopped = true;
+	clpc->ane = &ane;
+	clpc->ane_states[APPLE_CLPC_DCS] = 1;
+	clpc->nr_cpg_regs = 2;
+	clpc->cpg_regs[0] = (__force void __iomem *)&st.regs[0];
+	clpc->cpg_regs[1] = (__force void __iomem *)&st.regs[1];
+
+	apple_clpc_cpg_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_clpc_cpg_readq,
+				   apple_clpc_cpg_fake_readq);
+	kunit_activate_static_stub(test, apple_clpc_cpg_writeq,
+				   apple_clpc_cpg_fake_writeq);
+	kunit_activate_static_stub(test, apple_clpc_floor_update,
+				   apple_clpc_cpg_fake_floor_update);
+
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+
+	/* Rejected 0 -> 1 floor write leaves keep-alive bits clear. */
+	apple_clpc_ane_set_active(&ane, true);
+	st.floor_ret = -EIO;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 1U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+
+	/* Subsequent accepted 0 -> 1 floor write asserts both bits. */
+	st.floor_ret = 0;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 2U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+
+	/* Rejected 1 -> 0 floor write keeps both bits asserted. */
+	apple_clpc_ane_set_active(&ane, false);
+	clpc->vote[APPLE_CLPC_DCS].last_demand =
+		jiffies - msecs_to_jiffies(APPLE_CLPC_HOLD_MS) - 1;
+	st.floor_ret = -EIO;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 3U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+
+	/* Subsequent accepted 1 -> 0 floor write clears both bits. */
+	st.floor_ret = 0;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 4U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+
+	apple_clpc_cpg_test_ctx = NULL;
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_cpu_busy_floor_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_transitions_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_suspend_resume_test),
 	KUNIT_CASE(apple_clpc_cpg_keepalive_absent_test),
+	KUNIT_CASE(apple_clpc_cpg_keepalive_floor_reject_test),
 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
 	KUNIT_CASE(apple_clpc_ane_states_test),
 	KUNIT_CASE(apple_clpc_ane_cluster_test),
