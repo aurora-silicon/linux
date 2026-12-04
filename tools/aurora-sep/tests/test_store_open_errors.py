@@ -106,7 +106,7 @@ struct device {
     const struct class *class;
     const struct device_driver *driver;
     const char *name;
-    bool platform;
+    const struct bus_type *bus;
     int refs;
 };
 struct gendisk { struct block_device *part0; };
@@ -131,7 +131,6 @@ static struct block_device *dev_to_bdev(struct device *dev)
 static struct device *disk_to_dev(struct gendisk *disk) { return &disk->part0->bd_device; }
 static bool bdev_is_partition(struct block_device *bdev) { return bdev->is_partition; }
 static bool bdev_read_only(struct block_device *bdev) { return bdev->read_only; }
-static bool dev_is_platform(const struct device *dev) { return dev->platform; }
 static const char *dev_name(const struct device *dev) { return dev->name; }
 static struct inode *file_inode(struct file *f) { return &f->ino; }
 static struct block_device *file_bdev(struct file *f) { return f->bdev; }
@@ -164,7 +163,7 @@ static int driver_for_each_device(struct device_driver *drv, struct device *star
             ret = fn(dev, data);
     return ret;
 }
-static int bus_for_each_drv(struct bus_type *bus, struct device_driver *start, void *data,
+static int bus_for_each_drv(const struct bus_type *bus, struct device_driver *start, void *data,
                             int (*fn)(struct device_driver *, void *))
 {
     int ret = 0;
@@ -217,7 +216,7 @@ static void chain(struct chain *c, const struct device_driver *drv, const char *
                   const char *other, const char *part)
 {
     memset(c, 0, sizeof(*c));
-    c->host = (struct device){ .children = &c->ctrl, .driver = drv, .platform = true };
+    c->host = (struct device){ .children = &c->ctrl, .driver = drv, .bus = &platform_bus_type };
     c->ctrl = (struct device){ .parent = &c->host, .children = &c->disk.bd_device };
     c->gd.part0 = &c->disk;
     c->disk.bd_disk = c->other.bd_disk = c->part.bd_disk = &c->gd;
@@ -338,7 +337,8 @@ BLOCK_MUTATIONS = {
     'opens another partition': (r'dev_name\(part\.dev\)', '"nvme0n1p1"', 1),
     'any block device': (r'file_bdev\(f\) != dev_to_bdev\(part\.dev\)', 'false', 1),
     'any file type': (r'!S_ISBLK\(file_inode\(f\)->i_mode\)', 'false', 1),
-    'stale label': (r'!sep_store_matches_partition\(part\.dev, label\)', 'false', 1),
+    'stale label': (
+        r'!sep_store_matches_partition\(part\.dev, label, &platform_bus_type\)', 'false', 1),
     'any disk': (r'strcmp\(drv->name, SEP_STORE_ANS_DRIVER\)', '0', 2),
     'any partition': (r'!strcmp\(bdev->bd_meta_info->volname, label\)', 'true', 1),
     'writes a read-only partition': (

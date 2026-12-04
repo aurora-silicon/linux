@@ -131,16 +131,17 @@ static int sep_store_bound_to_ans(struct device_driver *drv, void *data)
  * device. A disk behind USB, PCIe/Thunderbolt or a loop device reaches a
  * different platform device, or none, and is refused.
  */
-static bool sep_store_dev_is_internal(struct device *dev)
+static bool sep_store_dev_is_internal(struct device *dev, const struct bus_type *bus)
 {
 	for (dev = dev->parent; dev; dev = dev->parent)
-		if (dev_is_platform(dev))
-			return bus_for_each_drv(&platform_bus_type, NULL, dev,
+		if (dev->bus == bus)
+			return bus_for_each_drv(bus, NULL, dev,
 						 sep_store_bound_to_ans) == 1;
 	return false;
 }
 
-static bool sep_store_matches_partition(struct device *dev, const char *label)
+static bool sep_store_matches_partition(struct device *dev, const char *label,
+					const struct bus_type *bus)
 {
 	struct block_device *bdev;
 
@@ -149,7 +150,7 @@ static bool sep_store_matches_partition(struct device *dev, const char *label)
 	bdev = dev_to_bdev(dev);
 	return bdev_is_partition(bdev) && bdev->bd_meta_info &&
 	       !strcmp(bdev->bd_meta_info->volname, label) &&
-	       sep_store_dev_is_internal(disk_to_dev(bdev->bd_disk));
+	       sep_store_dev_is_internal(disk_to_dev(bdev->bd_disk), bus);
 }
 
 struct sep_store_partition {
@@ -161,7 +162,7 @@ static int sep_store_find_partition(struct device *dev, void *data)
 {
 	struct sep_store_partition *part = data;
 
-	if (sep_store_matches_partition(dev, part->label)) {
+	if (sep_store_matches_partition(dev, part->label, &platform_bus_type)) {
 		part->dev = get_device(dev);
 		return 1;
 	}
@@ -198,7 +199,7 @@ void *sep_store_open_internal_block(const char *label, int writable)
 	f = sep_store_open_block(node, writable);
 	/* The node is only a name: what it opened must be the partition found. */
 	if (f && (file_bdev(f) != dev_to_bdev(part.dev) ||
-		  !sep_store_matches_partition(part.dev, label))) {
+		  !sep_store_matches_partition(part.dev, label, &platform_bus_type))) {
 		filp_close(f, NULL);
 		f = NULL;
 	}
