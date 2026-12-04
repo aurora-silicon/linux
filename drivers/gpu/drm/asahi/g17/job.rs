@@ -307,6 +307,12 @@ impl Packet {
         Iterator::chain(self.inputs.iter(), shared)
     }
 
+    /// Host-waited inputs keep a packet on the scheduler publication path;
+    /// already-published cross-engine firmware producers do not.
+    pub(crate) fn has_host_dependencies(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+
     pub(crate) fn begin_publication(&self) -> bool {
         self.publication
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -423,6 +429,8 @@ pub(crate) trait Backend: Send + Sync {
     /// Render pairs this logical queue may hold, fixed when it is created: its
     /// render scheduler's credits are fixed then too.
     fn render_pairs(&self) -> u32 { 1 }
+    /// Commands each physical render pair of this queue holds in flight.
+    fn render_depth(&self) -> u32 { RENDER_CREDITS }
     fn supports_engine(&self, _engine: Engine) -> bool { true }
     /// Device policy applied to a validated command before it is ordered (the M5 resource
     /// plan).
@@ -660,6 +668,10 @@ pub(crate) struct Fences {
     /// producers in firmware: what that engine's failure log must keep for it.
     pub(crate) producers: Option<(u64, Option<u64>)>,
     pub(crate) owner: Arc<Completion>,
+    /// True when `Scheduler::enqueue()` already published this command inline
+    /// before returning, so later cross-engine consumers can publish inline too
+    /// without waiting for `scheduled` to signal through `drm_sched`.
+    pub(crate) inline_published: bool,
 }
 
 impl super::dependency::Retention for Fences {
@@ -695,7 +707,7 @@ impl<B: Backend> Scheduler<B> {
     {
         let (credits, name) = match engine {
             Engine::Render => (
-                RENDER_CREDITS.checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
+                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
                 c_str!("aurora_g17_render"),
             ),
             Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
@@ -798,6 +810,7 @@ impl<B: Backend> Scheduler<B> {
             timestamp_waits: None,
             producers: None,
             owner: packet.completion.clone(),
+            inline_published: inline && packet.is_published(),
         })
     }
 }
