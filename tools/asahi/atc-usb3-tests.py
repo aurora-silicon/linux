@@ -520,6 +520,25 @@ static void usb2_device_role_runs_usb2(void) {
  reset(ATCPHY_GENERATION_T8132,false);p.t8132_ss=true;p.mode=APPLE_ATCPHY_MODE_USB3;
  assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
  assert(!p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB3&&!configure_calls);
+ /* T8122 with no_ss_device: USB3 drops to USB2 and restores on host swap with BIST. */
+ reset(ATCPHY_GENERATION_T8122,false);hw.no_ss_device=true;hw.has_usb4=true;
+ p.mode=APPLE_ATCPHY_MODE_USB3;p.typec_mode=APPLE_ATCPHY_MODE_USB3;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
+ assert(p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB2&&p.typec_mode==APPLE_ATCPHY_MODE_USB3);
+ assert(configure_calls==1&&!p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!muxes);
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB3&&p.typec_mode==APPLE_ATCPHY_MODE_USB3);
+ assert(configure_calls==2&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3&&bist_new==1);
+ /* T8122 USB4 host-to-host link: device role keeps USB4 lanes untouched and PIPE on DUMMY. */
+ reset(ATCPHY_GENERATION_T8122,false);hw.no_ss_device=true;hw.has_usb4=true;
+ p.mode=APPLE_ATCPHY_MODE_USB4;p.typec_mode=APPLE_ATCPHY_MODE_USB4;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
+ assert(p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB4&&p.typec_mode==APPLE_ATCPHY_MODE_USB4);
+ assert(!configure_calls&&!p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!muxes);
+ /* Direct device -> host swap on USB4 lifts usb2_device and routes PIPE to USB4. */
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB4&&!configure_calls);
+ assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB4&&muxes==1);
 }
 static void target_mode_table_and_dirty(void) {
  reset(ATCPHY_GENERATION_T8103,false);struct typec_mux_state state={.mode=TYPEC_DP_STATE_D};struct typec_altmode alt={.svid=USB_TYPEC_DP_SID};state.alt=&alt;
@@ -872,6 +891,9 @@ MUTATIONS = {'usb-stop-keeps-dirty-cio': ('atcphy_usb3_power_off',
  't8132-pin-d-keeps-dp': ('enum atcphy_mode atcphy_usb2_device_mode',
  'mode == APPLE_ATCPHY_MODE_USB3 || mode == APPLE_ATCPHY_MODE_USB3_DP',
  'mode == APPLE_ATCPHY_MODE_USB3'),
+ 'usb2-device-routes-usb4-pipe': ('atcphy_usb3_route',
+ 'if (!host && atcphy->hw->no_ss_device) {',
+ 'if (false) {'),
  'no-live-retry': ('atcphy_pipehandler_lock_live', '? 10 : 1;', '? 1 : 1;'),
  'retry-later-generations': ('atcphy_pipehandler_lock_live', '? 10 : 1;', '? 10 : 10;'),
  'sleep-after-last': ('atcphy_pipehandler_lock_live', 'if (attempt + 1 < attempts)', 'if (true)'),
