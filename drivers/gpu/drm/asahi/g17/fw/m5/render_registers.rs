@@ -567,36 +567,38 @@ impl Workspace {
         self.fragment_count = if j813 { 90 } else { 92 } + usize::from(c.fragment.scs.scratch.enabled()) * 2;
         fragment_main_forms_into(p, &self.base, dispatch, inputs.fragment.empty_tile_flags[3],
             c.fragment.scs.scratch.enabled(), j813, &mut self.fragment[..self.fragment_count])?;
-        for reg in &mut self.fragment {
+        for reg in &mut self.fragment[..self.fragment_count] {
             if matches!(reg.reg, 0x160e0 | 0x1499 | 0xa341) {
                 reg.value = (u64::from(inputs.fragment.predecessor_id) << 32) | u64::from(inputs.fragment.completion.key as u32);
             }
         }
-        partial(&self.common.store, 0x15381, &c, false, &mut self.store)?;
-        // The ordinary SPM store takes its own empty-tile flag, independent
-        // of main empty-tile processing and of the SPM load's flag. Stored
-        // ZLS surfaces still force empty-tile processing in the store.
-        for register in &mut self.store {
-            if register.reg == 0x10039 {
-                let empty = inputs.fragment.empty_tile_flags[1] & 1 != 0
-                    || p.depth.va != 0 || p.stencil.va != 0;
-                register.value = (register.value & !(1 << 16))
-                    | (u64::from(empty) << 16);
+        if inputs.fragment.short_partial_programs & 1 == 0 {
+            partial(&self.common.store, 0x15381, &c, false, &mut self.store)?;
+            // The ordinary SPM store takes its own empty-tile flag, independent
+            // of main empty-tile processing and of the SPM load's flag. Stored
+            // ZLS surfaces still force empty-tile processing in the store.
+            for register in &mut self.store {
+                if register.reg == 0x10039 {
+                    let empty = inputs.fragment.empty_tile_flags[1] & 1 != 0
+                        || p.depth.va != 0 || p.stencil.va != 0;
+                    register.value = (register.value & !(1 << 16))
+                        | (u64::from(empty) << 16);
+                }
             }
-        }
-        partial(&self.common.resume, 0x15381, &c, false, &mut self.resume)?;
-        // The load phase uses the primary normal store binding.
-        // Normal EOT values are in the main array, before any adaptation.
-        c.store_pipeline_2_bind = self.common.fragment[2].value << 32;
-        c.store_pipeline_2 = self.common.fragment[3].value;
-        partial(&self.common.load, 0x15309, &c, true, &mut self.load)?;
-        // The SPM load phase takes its empty-tile policy from its own flag,
-        // which the fragment command also carries. It differs from the main
-        // and partial-store policy for multisample resolve passes.
-        for register in &mut self.load {
-            if register.reg == 0x10039 {
-                register.value = (register.value & !(1 << 16))
-                    | (u64::from(inputs.fragment.empty_tile_flags[2] & 1) << 16);
+            partial(&self.common.resume, 0x15381, &c, false, &mut self.resume)?;
+            // The load phase uses the primary normal store binding.
+            // Normal EOT values are in the main array, before any adaptation.
+            c.store_pipeline_2_bind = self.common.fragment[2].value << 32;
+            c.store_pipeline_2 = self.common.fragment[3].value;
+            partial(&self.common.load, 0x15309, &c, true, &mut self.load)?;
+            // The SPM load phase takes its empty-tile policy from its own flag,
+            // which the fragment command also carries. It differs from the main
+            // and partial-store policy for multisample resolve passes.
+            for register in &mut self.load {
+                if register.reg == 0x10039 {
+                    register.value = (register.value & !(1 << 16))
+                        | (u64::from(inputs.fragment.empty_tile_flags[2] & 1) << 16);
+                }
             }
         }
         Ok(())
