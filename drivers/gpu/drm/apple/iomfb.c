@@ -513,7 +513,7 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		return;
 	}
 	if (!list_empty(&dcp->iomfb.pending))
-		schedule_work(&dcp->iomfb.work);
+		queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 }
 
 /* Start the first pending transaction if nothing holds the queue; true if one started. */
@@ -933,8 +933,9 @@ static int iomfb_queue_admit(struct apple_dcp *dcp, struct iomfb_transaction *tr
 			dcp->iomfb.backlight_queued = true;
 		dcp->iomfb.queued++;
 		list_add_tail(&transaction->link, &dcp->iomfb.pending);
+		/* The worker of the commit tail's priority (apple_iomfb_wq()). */
 		if (!direct || !iomfb_start_next_locked(dcp))
-			schedule_work(&dcp->iomfb.work);
+			queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 	}
 	mutex_unlock(&dcp->iomfb.lock);
 	return ret;
