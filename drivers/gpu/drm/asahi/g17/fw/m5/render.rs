@@ -108,7 +108,7 @@ pub(crate) fn m5_render_completion(
     Ok(m5_hardware_stamp(p)? | u64::from(pass) << 40)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5TaLinked3d {
 
     pub queue_index: u32,
@@ -120,14 +120,14 @@ pub(crate) struct M5TaLinked3d {
     pub completion: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5TaPolicy {
     pub policy_a: u32,
     pub policy_b: u8,
     pub policy_c: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5ExtraAddresses {
 
     pub count: u32,
@@ -136,7 +136,7 @@ pub(crate) struct M5ExtraAddresses {
     pub policy: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5TaCommandFields {
 
     pub sequence: u64,
@@ -188,7 +188,7 @@ pub(crate) struct M5TaCommandFields {
     pub extra: M5ExtraAddresses,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M53dCommandFields {
     pub sequence: u64,
     pub completion: M5StageCompletion,
@@ -272,7 +272,7 @@ pub(crate) struct M53dCommandFields {
     pub extra: M5ExtraAddresses,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct M5RenderCommandInputs {
 
     pub context_id: u32,

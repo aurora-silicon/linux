@@ -46,7 +46,7 @@ fn utile_config(p: &RenderPass) -> u64 {
     (u64::from(p.utile_width / 16) << 12) | (u64::from(p.utile_height / 16) << 14)
         | u64::from(p.samples_log2)
 }
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct M5RenderStageControls {
     pub(crate) scs: crate::g17::render_resources::StageScratch,
 
@@ -81,6 +81,44 @@ pub(crate) struct M5RenderControls {
     pub(crate) aux_fb_flags: u64,
     pub(crate) aux_fb_control: u64,
 }
+
+impl PartialEq for M5RenderControls {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            board,
+            fragment_event_control,
+            ta,
+            fragment,
+            ta_tile_control,
+            ta_dispatch_control,
+            fragment_raster_control,
+            fragment_tile_flags,
+            store_pipeline_2_bind,
+            store_pipeline_2,
+            partial_store_pipeline_2_bind,
+            partial_store_pipeline_2,
+            partial_tile_flags,
+            aux_fb_flags,
+            aux_fb_control,
+        } = *self;
+        core::ptr::eq(board, other.board)
+            && fragment_event_control == other.fragment_event_control
+            && ta == other.ta
+            && fragment == other.fragment
+            && ta_tile_control == other.ta_tile_control
+            && ta_dispatch_control == other.ta_dispatch_control
+            && fragment_raster_control == other.fragment_raster_control
+            && fragment_tile_flags == other.fragment_tile_flags
+            && store_pipeline_2_bind == other.store_pipeline_2_bind
+            && store_pipeline_2 == other.store_pipeline_2
+            && partial_store_pipeline_2_bind == other.partial_store_pipeline_2_bind
+            && partial_store_pipeline_2 == other.partial_store_pipeline_2
+            && partial_tile_flags == other.partial_tile_flags
+            && aux_fb_flags == other.aux_fb_flags
+            && aux_fb_control == other.aux_fb_control
+    }
+}
+impl Eq for M5RenderControls {}
 
 struct RegisterWriter<'a> {
     values: &'a mut [RegisterWrite],
@@ -303,7 +341,7 @@ pub(crate) fn build_fragment_registers_into(
     out.finish()
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct FragmentDispatch {
     pub(crate) words: [u64; 2],
 }
@@ -318,7 +356,7 @@ impl FragmentDispatch {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct TaExtra {
     pub(crate) gtp1: u64,
     pub(crate) gtp2: u64,
