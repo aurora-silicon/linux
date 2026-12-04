@@ -10,7 +10,7 @@
 //! Calibration data for the VD6286 and CT720 is loaded at probe and sent once
 //! per AOP boot (and conservatively again after firmware sleep, hibernation,
 //! or restore). If the root filesystem is not mounted yet when the sensor
-//! probes, the load is retried whenever a direct read starts the reports. The
+//! probes, direct reads retry the load at most once per idle window. The
 //! CT817 arms through its full configuration sequence on every start.
 
 use core::{
@@ -182,6 +182,9 @@ struct Stream<T> {
     failed_until: Option<(T, Error)>,
     /// Set across system sleep and after unbind: no reports.
     parked: bool,
+    /// A missing calibration blob is not looked up again before this
+    /// deadline.
+    cal_retry_after: Option<T>,
     /// Current knowledge of whether firmware reports are running.
     run_state: RunState,
 }
@@ -194,6 +197,7 @@ impl<T> Stream<T> {
             direct_until: None,
             failed_until: None,
             parked: false,
+            cal_retry_after: None,
             run_state: RunState::Stopped,
         }
     }
@@ -435,10 +439,13 @@ impl Control {
         Ok(owned)
     }
 
-    /// Retries a calibration load that failed at probe. Called with the
-    /// stream locked, from a direct read that is about to start the reports,
-    /// so wake and resume paths never touch the filesystem. A blob found here
-    /// is sent by the start that follows.
+    /// Retries a calibration load that failed at probe, at most once per
+    /// idle window. Called with the stream locked from direct reads only, so
+    /// wake and resume paths never touch the filesystem. Reads that keep the
+    /// reports running also retry, so a reader polling faster than the idle
+    /// window cannot pin an uncalibrated stream. A blob found here is sent
+    /// by the start that follows; running reports are stopped first so the
+    /// blob goes out before the interval, as at probe.
     fn retry_calibration(&self, stream: &mut Stream<Instant<Monotonic>>) {
         if self.ct817 {
             return;
@@ -447,10 +454,26 @@ impl Control {
         if cal.is_some() {
             return;
         }
-        if let Ok(blob) = Self::load_calibration(&self.dev) {
-            dev_info!(self.dev, "loaded apple/aop-als-cal.bin after probe\n");
-            *cal = Some(blob);
-            stream.calibrated = false;
+        let now = Instant::<Monotonic>::now();
+        if stream
+            .cal_retry_after
+            .is_some_and(|after| (after - now).as_millis_ceil() > 0)
+        {
+            return;
+        }
+        stream.cal_retry_after = Some(now + Delta::from_millis(DIRECT_IDLE_MS));
+        let Ok(blob) = Self::load_calibration(&self.dev) else {
+            return;
+        };
+        dev_info!(self.dev, "loaded apple/aop-als-cal.bin after probe\n");
+        *cal = Some(blob);
+        drop(cal);
+        stream.calibrated = false;
+        if stream.run_state == RunState::Running {
+            stream.run_state = match self.stop_reports() {
+                Ok(()) => RunState::Stopped,
+                Err(_) => RunState::Unknown,
+            };
         }
     }
 
@@ -1006,11 +1029,9 @@ impl State {
                     return Err(e);
                 }
             }
-            let was_running = s.run_state == RunState::Running;
             s.direct_readers += 1;
-            if !was_running {
-                self.control.retry_calibration(&mut s);
-            }
+            self.control.retry_calibration(&mut s);
+            let was_running = s.run_state == RunState::Running;
             if let Err(e) = s.sync_with(self.control.as_ref(), || self.invalidate_samples()) {
                 s.direct_readers = s.direct_readers.saturating_sub(1);
                 let until = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
