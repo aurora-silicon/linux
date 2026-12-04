@@ -661,9 +661,7 @@ impl Backend {
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
-        let result = self
-            .finish_publication(packet, result, &mut deferred)
-            .map(|_| ());
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
     }
