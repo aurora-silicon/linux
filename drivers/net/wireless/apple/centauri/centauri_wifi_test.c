@@ -39,8 +39,45 @@ static void centauri_station_stats_len_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->station_stats_len, 888);
 }
 
+static void centauri_connect_state_guards_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	struct wiphy *wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(wifi), GFP_KERNEL);
+	struct cfg80211_connect_params params = {
+		.ssid = "test",
+		.ssid_len = 4,
+		.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	mutex_init(&wifi->lock);
+	*(struct centauri_wifi **)wiphy_priv(wiphy) = wifi;
+
+	wifi->configured = true;
+	wifi->connected = true;
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -EALREADY);
+
+	wifi->connected = false;
+	wifi->disconnect_pending = true;
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -EBUSY);
+	KUNIT_EXPECT_EQ(test, wifi_scan(wiphy, NULL), -EBUSY);
+
+	wifi->disconnect_pending = false;
+	wifi->connecting = true;
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -EBUSY);
+
+	wifi->connecting = false;
+	wifi->configured = false;
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -EBUSY);
+
+	wifi->stopping = true;
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -ENODEV);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
+	KUNIT_CASE(centauri_connect_state_guards_test),
 	{}
 };
 
