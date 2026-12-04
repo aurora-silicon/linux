@@ -95,6 +95,7 @@ struct gp100_clk {
 	bool gpcpll_valid;
 	bool gpc_writable;
 	bool boot_saved;
+	bool ustate_initialized;
 	bool reclocked;
 	u32 boot_nafll_sel;
 	u32 boot_alt_src;
@@ -800,6 +801,12 @@ gp100_clk_init(struct nvkm_clk *base)
 	}
 
 	if (base->allow_reclock) {
+		/* Apply boot options once the clock registers are safe to read. */
+		if (!clk->ustate_initialized) {
+			nvkm_clk_ustate_init(base);
+			clk->ustate_initialized = true;
+		}
+
 		WRITE_ONCE(clk->guard_active, true);
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
