@@ -3622,6 +3622,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			goto err_free;
 		}
 		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
+	} else {
+		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 	}
 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
 	if (of_property_present(node, "apple,dvfs")) {
