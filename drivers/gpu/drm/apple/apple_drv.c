@@ -38,6 +38,7 @@
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_file.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_print.h>
@@ -59,6 +60,7 @@
 #include "dcp-ddc.h"
 #include "plane.h"
 #include "iomfb_m4.h"
+#include "iomfb_v27.h"
 #include "t8132_ext_drm.h"
 
 #define DRIVER_NAME     "apple"
@@ -1143,14 +1145,24 @@ static int apple_atomic_check(struct drm_device *dev,
 }
 
 /*
+ * Distinct funcs for in-kernel client framebuffers (such as unshadowed
+ * fbdev / fbcon) that have no dirty callback and draw directly in place
+ * without KMS commits.
+ */
+const struct drm_framebuffer_funcs apple_drm_client_fb_funcs = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+};
+
+/*
  * A firmware interface that caches scanout (dcp_caches_scanout(): the M4 idle
- * cache) keeps presenting a copy of a frame that has stopped flipping, so a
- * client that draws into the scanout buffer without a flip (fbcon, a DIRTYFB
- * caller) is not seen. Give such devices framebuffers with the dirty hook:
- * the damage becomes a commit, and the fbdev emulation takes its shadowed,
- * deferred-I/O path. Interfaces that scan the buffer out already show that
- * drawing; they keep the plain framebuffers, with no shadow copy and no
- * commit per console update.
+ * cache or firmware 27 static-frame idle caching) keeps presenting a copy of a
+ * frame that has stopped flipping, so a client that draws into the scanout
+ * buffer without a flip (fbcon, a DIRTYFB caller) is not seen. Give such
+ * devices framebuffers with the dirty hook: the damage becomes a commit, and
+ * the fbdev emulation takes its shadowed, deferred-I/O path. Interfaces that
+ * scan the buffer out already show that drawing; they keep the plain
+ * framebuffers, with no shadow copy and no commit per console update.
  */
 static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 					       struct drm_file *file,
@@ -1166,8 +1178,28 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 			return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
 	}
 
+	/*
+	 * In-kernel DRM clients allocate a headless drm_file (file->filp == NULL),
+	 * whereas userspace KMS opens always attach a struct file. Tag headless
+	 * client framebuffers with immutable framebuffer funcs so idle-cache
+	 * eligibility never dereferences dev->fb_helper during DRM unplug.
+	 */
+	if (!file || !file->filp)
+		return drm_gem_fb_create_with_funcs(dev, file, info, mode_cmd,
+						    &apple_drm_client_fb_funcs);
+
 	return drm_gem_fb_create(dev, file, info, mode_cmd);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+struct drm_framebuffer *
+apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
+		     const struct drm_format_info *info,
+		     const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	return apple_fb_create(dev, file, info, mode_cmd);
+}
+#endif
 
 static const struct drm_mode_config_funcs apple_mode_config_funcs = {
 	.atomic_state_alloc	= apple_atomic_state_alloc,
@@ -1857,7 +1889,8 @@ static int apple_probe_per_dcp(struct device *dev,
 
 	if (dcp_fw_compat_is_14_7(dcp)) {
 		planes[0] = apple_plane_init_v14_7(drm, 1U << num, 0,
-						    DRM_PLANE_TYPE_PRIMARY);
+						    DRM_PLANE_TYPE_PRIMARY,
+						    dcp_v14_7_is_internal(dcp));
 		if (IS_ERR(planes[0]))
 			return PTR_ERR(planes[0]);
 		ret = drm_plane_create_zpos_immutable_property(planes[0], 0);
@@ -2890,13 +2923,18 @@ static bool apple_drm_firmware_stopped(struct apple_drm_private *apple)
 	return stopped;
 }
 
+static void apple_drm_resume_outputs(struct apple_drm_private *apple);
+
 static int apple_platform_suspend(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	/* Still suspended from before a dark wake. */
-	if (apple && apple->dark_held)
+	if (apple && apple->dark_held) {
+		if (pm_suspend_via_firmware())
+			return dcp_t6041_s2r_all(false);
 		return 0;
+	}
 
 	if (pm_suspend_via_firmware()) {
 		int ret = dcp_t6041_s2r_all(false);
@@ -2914,6 +2952,16 @@ static int apple_platform_suspend(struct device *dev)
 				dcp_t6041_s2r_all(true);
 				return ret;
 			}
+		}
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		int ret = dcp_t6041_s2idle(false);
+
+		if (ret) {
+			if (apple && !apple->aborted && !apple->s2r_skipped)
+				apple_drm_resume_outputs(apple);
+			return ret;
 		}
 	}
 
@@ -2942,6 +2990,9 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	struct drm_crtc *crtc;
 	u32 dropped = 0;
 
+	if (dcp_t6041_s2idle(true))
+		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
+
 	apple->dark_held = false;
 	if (apple->drm.mode_config.suspend_state)
 		dropped = apple_drm_drop_stale_crtcs(apple->drm.mode_config.suspend_state);
@@ -2966,8 +3017,11 @@ static int apple_platform_resume(struct device *dev)
 	if (dcp_t6041_s2r_all(true))
 		dev_err(dev, "T6041 S2R display resume failed\n");
 
-	if (!apple || apple->aborted || apple->s2r_skipped)
+	if (!apple || apple->aborted || apple->s2r_skipped) {
+		if (dcp_t6041_s2idle(true))
+			dev_err(dev, "T6041 s2idle display resume failed\n");
 		return 0;
+	}
 
 	/* A dark wake goes back to sleep with user space frozen: nothing is lit for it. */
 	if (pm_dark_wake()) {

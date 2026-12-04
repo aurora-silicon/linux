@@ -1027,6 +1027,11 @@ impl Port {
         self.effort_full.store(true, Ordering::SeqCst);
     }
 
+    /// The power in mW the low-power profile allows the GPU's power budget, 0 for no limit.
+    pub(super) fn power_cap_mw(&self) -> u32 {
+        self.demand.power_cap_mw()
+    }
+
     fn resume_busy_if_inactive(&self, now_ns: u64) {
         if self.busy_inactive_since.load(Ordering::Acquire) == 0 {
             return;

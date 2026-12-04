@@ -123,6 +123,7 @@ struct apple_smc {
 	bool sleep_warned;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
+	u64 sleep_pmvc_at;
 	bool sleep_pmvc_info;
 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
 	bool has_wktp;

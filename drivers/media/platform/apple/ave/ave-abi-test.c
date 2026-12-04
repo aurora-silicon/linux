@@ -1545,7 +1545,7 @@ static void ave_26b123_layout(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, b->bytes[0][AVE_IMAGE_PROCESS], 0x6e08);
 	KUNIT_EXPECT_EQ(test, b->bytes[1][AVE_IMAGE_PROCESS], 0x78c8);
-	/* Apart from the two words only the M5 26A428 sessions were run with. */
+	/* Apart from the words only one of the two layouts has qualified. */
 	KUNIT_ASSERT_NOT_NULL(test, start);
 	KUNIT_ASSERT_NOT_NULL(test, process);
 	memcpy(start, a->start, sizeof(a->start));
@@ -1553,6 +1553,24 @@ static void ave_26b123_layout(struct kunit *test)
 	for (unsigned int c = 0; c < 2; c++) {
 		KUNIT_EXPECT_EQ(test, b->start[c].fps_int_copy, 0U);
 		start[c].fps_int_copy = 0;
+		KUNIT_EXPECT_EQ(test, b->process[c].bitrate,
+				b->process[c].fps_int + 0x10U);
+		KUNIT_EXPECT_EQ(test, b->process[c].limits,
+				b->process[c].fps_int + 0x18U);
+		KUNIT_EXPECT_EQ(test, b->process[c].limit_bytes,
+				b->process[c].fps_int + 0x20U);
+		KUNIT_EXPECT_EQ(test, b->process[c].limit_secs,
+				b->process[c].fps_int + 0x28U);
+		KUNIT_EXPECT_EQ(test, b->process[c].force_key,
+				b->process[c].fps_int + 0x48U);
+		KUNIT_EXPECT_EQ(test, b->process[c].force_type,
+				c == 0 ? 0x29d8U : 0x3180U);
+		process[c].bitrate = b->process[c].bitrate;
+		process[c].limits = b->process[c].limits;
+		process[c].limit_bytes = b->process[c].limit_bytes;
+		process[c].limit_secs = b->process[c].limit_secs;
+		process[c].force_key = b->process[c].force_key;
+		process[c].force_type = b->process[c].force_type;
 	}
 	KUNIT_EXPECT_EQ(test, b->process[1].low_delay, 0U);
 	process[1].low_delay = 0;
@@ -1567,6 +1585,73 @@ static void ave_26b123_layout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, a->any_gop);
 	KUNIT_EXPECT_TRUE(test, b->any_gop);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T8122_26B123), b);
+}
+
+/*
+ * 26B123 mid-stream forced keyframes and bit-rate updates: verify both codecs
+ * write the per-frame rate-control fields (with VBR limits scaled to bits/s for
+ * counted layouts and rescaled when the target bit rate changes) and the
+ * forced-keyframe pair without disturbing the 0xffffffff sentinel right after
+ * force_type.
+ */
+static void ave_26b123_process_dyn_rc(struct kunit *test)
+{
+	const enum ave_codec codecs[] = { AVE_CODEC_H264, AVE_CODEC_HEVC };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(codecs); i++) {
+		enum ave_codec codec = codecs[i];
+		const struct ave_fw_layout *fw = &ave_layout_26b123;
+		const struct ave_proc_layout *pl = &fw->process[codec - 1];
+		struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+		struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+		struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+		size_t len = fw->bytes[codec - 1][AVE_IMAGE_PROCESS];
+		u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, ave);
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		KUNIT_ASSERT_NOT_NULL(test, sess);
+		KUNIT_ASSERT_NOT_NULL(test, cmd);
+
+		ave->layout = fw;
+		ctx->ave = ave;
+		ctx->sess = sess;
+		ave_test_session(sess, codec, 1280, 720, false);
+		sess->frames = 5;
+
+		/* Unchanged bit rate, forced keyframe. */
+		KUNIT_ASSERT_EQ(test,
+				ave_build_process(ctx, cmd, len, 0, 0x8f0000000ULL,
+						  sess->p.bitrate, true, false),
+				0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->bitrate), 8000000U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->limits), 1U);
+		/* 2,000,000 bytes/s * 8 = 16,000,000 bits/s -> IEEE-754 0x416e848000000000. */
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(cmd + pl->limit_bytes),
+				0x416e848000000000ULL);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(cmd + pl->limit_secs),
+				0x3ff0000000000000ULL);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_key), 1U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_type), 2U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_type + 4),
+				0xffffffffU);
+
+		/* Mid-stream bit-rate drop to 2 Mbit/s: VBR peak rescales to 4 Mbit/s. */
+		memset(cmd, 0, len);
+		KUNIT_ASSERT_EQ(test,
+				ave_build_process(ctx, cmd, len, 0, 0x8f0000000ULL,
+						  2000000U, false, false),
+				0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->bitrate), 2000000U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->limits), 1U);
+		/* 4,000,000 bits/s -> IEEE-754 0x414e848000000000. */
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(cmd + pl->limit_bytes),
+				0x414e848000000000ULL);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_key), 0U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_type), 0U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_type + 4),
+				0xffffffffU);
+	}
 }
 
 /*
@@ -2068,6 +2153,84 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_text_boot_crc(text, size, size - 2, &a), -EINVAL);
 }
 
+/* The process timescale the qualified 6070 image writes. */
+#define AVE_TEST_PROC_TIMESCALE 14400000ULL
+
+/* Build the Start image and the first Process image of @sess. */
+static void ave_test_6070_build(struct kunit *test, struct ave_ctx *ctx,
+				u8 *start, u8 *process, u32 bitrate)
+{
+	const struct ave_fw_layout *fw = ctx->ave->layout;
+	enum ave_codec codec = ctx->sess->p.codec;
+	size_t start_len = fw->bytes[codec - 1][AVE_IMAGE_START];
+	size_t process_len = fw->bytes[codec - 1][AVE_IMAGE_PROCESS];
+
+	memset(start, 0, start_len);
+	memset(process, 0, process_len);
+	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, start, start_len), 0);
+	KUNIT_ASSERT_EQ(test,
+			ave_build_process(ctx, process, process_len, 0,
+					  0x8f0000000ULL, bitrate, false, false),
+			0);
+}
+
+/* h264_inter: P pictures stay references, inter decisions are weighted. */
+static void ave_6070_h264_inter(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	u8 *start = kunit_kzalloc(test, 0x32dc8, GFP_KERNEL);
+	u8 *process = kunit_kzalloc(test, 0x6838, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, start);
+	KUNIT_ASSERT_NOT_NULL(test, process);
+	KUNIT_EXPECT_TRUE(test, ave_layout_6070_11_1.h264_inter);
+
+	for (unsigned int codec = AVE_CODEC_H264; codec <= AVE_CODEC_HEVC;
+	     codec++) {
+		const struct ave_start_layout *sl;
+		const struct ave_proc_layout *pl;
+		bool h264 = codec == AVE_CODEC_H264;
+
+		ave_test_6070_session(test, ave, ctx, sess, codec, 1280, 720);
+		sl = &ave->layout->start[codec - 1];
+		pl = &ave->layout->process[codec - 1];
+		for (unsigned int on = 0; on < 2; on++) {
+			sess->p.h264_inter = on;
+			ave_test_6070_build(test, ctx, start, process, 4000000);
+			KUNIT_EXPECT_EQ(test,
+					get_unaligned_le64(process + pl->timescale),
+					on && h264 ? 0 : AVE_TEST_PROC_TIMESCALE);
+			if (!h264)
+				continue;
+			KUNIT_EXPECT_EQ(test,
+					get_unaligned_le32(start +
+							   sl->h264_me_fullpel_lambda),
+					on ? 64U : 0U);
+			KUNIT_EXPECT_EQ(test,
+					get_unaligned_le32(start +
+							   sl->h264_md_inter_lambda),
+					on ? 256U : 0U);
+			KUNIT_EXPECT_EQ(test,
+					get_unaligned_le32(start +
+							   sl->h264_md_intra_lambda),
+					on ? 64U : 0U);
+			/* The other H.264 inter words are not touched. */
+			KUNIT_EXPECT_EQ(test,
+					get_unaligned_le16(start + sl->h264_skip_mode),
+					(u16)AVE_AVC_RECON_SKIP_MODE);
+			KUNIT_EXPECT_EQ(test,
+					get_unaligned_le32(process +
+							   pl->static_area_mask),
+					(u32)AVE_AVC_STATIC_AREA_MASK_ALL);
+		}
+	}
+}
+
 /*
  * The M3 generation binds probe-only: no build is pinned, the coprocessor
  * is never started, and nothing is encoded, whatever layout a TEXT CRC
@@ -2101,6 +2264,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_6070_replies),	    KUNIT_CASE(ave_6070_frame_result),
 	KUNIT_CASE(ave_6070_split_surfaces),
 	KUNIT_CASE(ave_6070_start_process_fields),
+	KUNIT_CASE(ave_6070_h264_inter),
 	KUNIT_CASE(ave_6070_reordered_pictures),
 	KUNIT_CASE(ave_6070_hevc_contract),
 	KUNIT_CASE(ave_6070_entropy_interleave),
@@ -2110,6 +2274,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_6070_smalloc),
 	KUNIT_CASE(ave_m3_probe_only),
 	KUNIT_CASE(ave_26b123_layout),
+	KUNIT_CASE(ave_26b123_process_dyn_rc),
 	KUNIT_CASE(ave_t8112_26b123_build),
 	KUNIT_CASE(ave_t8132_25g83_build),
 	KUNIT_CASE(ave_t6041_26b123_build),
