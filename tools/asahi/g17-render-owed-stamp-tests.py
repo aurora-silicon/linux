@@ -93,9 +93,12 @@ def fixture():
     timeout_src = (G17 / 'timeout.rs').read_text()
     depth = re.search(r'pub\(crate\) const RENDER_DEPTH: u8 = (\d+);',
                       (ROOT / 'hw/t8140.rs').read_text()).group(1)
+    depth_max = re.search(r'pub\(crate\) const RENDER_DEPTH_MAX: u8 = (\d+);',
+                          (ROOT / 'hw/t8140.rs').read_text()).group(1)
 
     retired = '\n'.join([
-        f'const DEPTH: usize = {depth};',
+        f'pub(crate) const DEPTH: usize = {depth};',
+        f'const DEPTH_MAX: usize = {depth_max};',
         line(retirement_src, 'const MAX_GROUP_ITEMS:'),
         item(retirement_src, 'pub(crate) struct Cursors {', True),
         item(retirement_src, 'impl Cursors {'),
@@ -216,6 +219,16 @@ pub const ETIMEDOUT: Error = Error(-110);
 pub const ECANCELED: Error = Error(-125);
 pub const ENODATA: Error = Error(-61);
 
+pub struct Flags;
+pub const GFP_KERNEL: Flags = Flags;
+pub struct KVec<T>(Vec<T>);
+impl<T> KVec<T> {
+    pub fn with_capacity(capacity: usize, _: Flags) -> Result<Self> { Ok(KVec(Vec::with_capacity(capacity))) }
+    pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
+}
+impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
+
 thread_local! {
     static NOW: Cell<u64> = Cell::new(1_000_000_000);
     static WARNS: RefCell<Vec<String>> = RefCell::new(Vec::new());
@@ -282,7 +295,7 @@ mod qos {
 
 mod retirement {
     use core::sync::atomic::{fence, Ordering};
-    use crate::{Result, EIO, EINVAL, EOVERFLOW};
+    use crate::{Result, EIO, EINVAL, EOVERFLOW, KVec, GFP_KERNEL};
 ''' + retired + r'''
 }
 
@@ -816,8 +829,8 @@ mod tests {
             guilty_released: false,
             collateral_at: None,
             prepared: None,
-            active: Tracker::new(),
-            replay: Tracker::new(),
+            active: Tracker::with_capacity(retirement::DEPTH).unwrap(),
+            replay: Tracker::with_capacity(retirement::DEPTH).unwrap(),
             replay_since: None,
             published_completions: None,
             memory: RenderMemory {

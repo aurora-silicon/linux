@@ -232,7 +232,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
                                    'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
                                    'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
-                                   'unlocked-recovery-reset'), out(), PASS),
+                                   'unlocked-recovery-reset', 'resume-mmio-guard',
+                                   'rom-present-guard'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
@@ -272,7 +273,8 @@ ASAHI_TESTS = {
                                    'resume-order', 'tx-drain', 'lpas-resume',
                                    'wowl-s2idle-only', 'restore-pm', 'resume-join',
                                    'down-error-fence', 'd0-quiesce', 'd0-restore-irq',
-                                   'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete'), out()),
+                                   'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete',
+                                   'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -521,6 +523,10 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
+    'g17-inline-cross-engine-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-wait-scheduled', 'skip-unpublished-scheduled',
+                                   'block-firmware-early', 'skip-compute-producer-check',
+                                   'skip-render-producer-check', 'copy-try-early-bool'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
@@ -590,6 +596,8 @@ ASAHI_TESTS = {
                                    'count-ignored', 'no-count', 'compute-dropped', 'hazard-dropped',
                                    'render-dropped', 'render-several-only', 'own-pair-promoted',
                                    'undrained-promoted'), []),
+    'g17-render-depth-tests.py': [([], PASS)]
+        + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
