@@ -12,6 +12,9 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 
 #define GFX_TVM_ENABLE			BIT(0)
 
@@ -65,6 +68,38 @@ struct apple_gfx_tvm {
 	bool sleep_restored;
 };
 
+static u32 apple_tvm_readl(void __iomem *reg)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_tvm_readl, reg);
+#endif
+	return readl(reg);
+}
+
+static void apple_tvm_writel(u32 val, void __iomem *reg)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_tvm_writel, val, reg);
+#endif
+	writel(val, reg);
+}
+
+static bool apple_tvm_suspend_via_firmware(void)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_tvm_suspend_via_firmware);
+#endif
+	return pm_suspend_via_firmware();
+}
+
+static bool apple_tvm_resume_via_firmware(void)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_tvm_resume_via_firmware);
+#endif
+	return pm_resume_via_firmware();
+}
+
 static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 				      enum apple_tvm_dom_id id, bool enable)
 {
@@ -75,13 +110,13 @@ static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 	u32 cur, next, val, status;
 	int ret;
 
-	cur = readl(ctrl_reg);
+	cur = apple_tvm_readl(ctrl_reg);
 	next = (cur & ~GFX_TVM_ENABLE) | (enable ? GFX_TVM_ENABLE : 0);
-	writel(next, ctrl_reg);
+	apple_tvm_writel(next, ctrl_reg);
 
-	ret = readl_poll_timeout(ctrl_reg, val,
-				 !!(val & GFX_TVM_ENABLE) == enable,
-				 1, 1000);
+	ret = read_poll_timeout(apple_tvm_readl, val,
+				!!(val & GFX_TVM_ENABLE) == enable,
+				1, 1000, false, ctrl_reg);
 	if (ret) {
 		dev_warn(tvm->dev,
 			 "%s ctrl poll timeout (%#010x -> %#010x)\n",
@@ -90,10 +125,11 @@ static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 	}
 
 	if (!enable) {
-		ret = readl_poll_timeout(status_reg, status,
-					 !(status & APPLE_TVM_STATUS_ACTIVE),
-					 APPLE_TVM_POLL_US,
-					 APPLE_TVM_TIMEOUT_US);
+		ret = read_poll_timeout(apple_tvm_readl, status,
+					!(status & APPLE_TVM_STATUS_ACTIVE),
+					APPLE_TVM_POLL_US,
+					APPLE_TVM_TIMEOUT_US, false,
+					status_reg);
 		if (ret) {
 			dev_warn(tvm->dev,
 				 "%s disable status timeout (%#010x)\n",
@@ -101,7 +137,7 @@ static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 			return ret;
 		}
 	} else {
-		status = readl(status_reg);
+		status = apple_tvm_readl(status_reg);
 	}
 
 	dev_dbg(tvm->dev, "%s ctrl %#010x -> %#010x status %#010x\n",
@@ -109,32 +145,60 @@ static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 	return 0;
 }
 
-static void apple_tvm_enable_all_locked(struct apple_gfx_tvm *tvm)
+static int apple_tvm_enable_all_locked(struct apple_gfx_tvm *tvm)
 {
 	unsigned int i;
+	int ret = 0;
 
 	for (i = 0; i < APPLE_TVM_DOM_MAX; i++) {
 		struct apple_tvm_dom *dom = &tvm->doms[i];
+		int err;
 
-		if (!dom->base || dom->active)
+		if (!dom->base)
 			continue;
-		if (!apple_tvm_dom_write_locked(tvm, i, true))
-			dom->active = true;
+		if (dom->active &&
+		    (apple_tvm_readl(dom->base) & GFX_TVM_ENABLE))
+			continue;
+		err = apple_tvm_dom_write_locked(tvm, i, true);
+		if (err) {
+			dom->active = !!(apple_tvm_readl(dom->base) &
+					 GFX_TVM_ENABLE);
+			if (!ret)
+				ret = err;
+			continue;
+		}
+		dom->active = true;
 	}
+
+	return ret;
 }
 
-static void apple_tvm_restore_all_locked(struct apple_gfx_tvm *tvm)
+static int apple_tvm_restore_all_locked(struct apple_gfx_tvm *tvm,
+					bool stop_on_err)
 {
 	unsigned int i;
+	int ret = 0;
 
 	for (i = 0; i < APPLE_TVM_DOM_MAX; i++) {
 		struct apple_tvm_dom *dom = &tvm->doms[i];
+		int err;
 
 		if (!dom->base || !dom->active)
 			continue;
-		if (!apple_tvm_dom_write_locked(tvm, i, dom->boot_enabled))
-			dom->active = false;
+		err = apple_tvm_dom_write_locked(tvm, i, dom->boot_enabled);
+		if (err) {
+			dom->active = !!(apple_tvm_readl(dom->base) &
+					 GFX_TVM_ENABLE);
+			if (!ret)
+				ret = err;
+			if (stop_on_err)
+				break;
+			continue;
+		}
+		dom->active = false;
 	}
+
+	return ret;
 }
 
 static void apple_tvm_aux_init(struct platform_device *pdev,
@@ -279,19 +343,26 @@ static void apple_gfx_tvm_shutdown(struct platform_device *pdev)
 	tvm->debugfs = NULL;
 
 	mutex_lock(&tvm->lock);
-	apple_tvm_restore_all_locked(tvm);
+	apple_tvm_restore_all_locked(tvm, false);
 	mutex_unlock(&tvm->lock);
 }
 
 static int apple_gfx_tvm_suspend(struct device *dev)
 {
 	struct apple_gfx_tvm *tvm = dev_get_drvdata(dev);
+	int ret;
 
-	if (!tvm || !tvm->nr_doms || !pm_suspend_via_firmware())
+	if (!tvm || !tvm->nr_doms || !apple_tvm_suspend_via_firmware())
 		return 0;
 
 	mutex_lock(&tvm->lock);
-	apple_tvm_restore_all_locked(tvm);
+	ret = apple_tvm_restore_all_locked(tvm, true);
+	if (ret) {
+		if (apple_tvm_enable_all_locked(tvm))
+			tvm->sleep_restored = true;
+		mutex_unlock(&tvm->lock);
+		return ret;
+	}
 	tvm->sleep_restored = true;
 	mutex_unlock(&tvm->lock);
 	return 0;
@@ -305,10 +376,8 @@ static int apple_gfx_tvm_resume(struct device *dev)
 		return 0;
 
 	mutex_lock(&tvm->lock);
-	if (tvm->sleep_restored || pm_resume_via_firmware()) {
-		tvm->sleep_restored = false;
-		apple_tvm_enable_all_locked(tvm);
-	}
+	if (tvm->sleep_restored || apple_tvm_resume_via_firmware())
+		tvm->sleep_restored = !!apple_tvm_enable_all_locked(tvm);
 	mutex_unlock(&tvm->lock);
 	return 0;
 }
@@ -335,3 +404,250 @@ static struct platform_driver apple_gfx_tvm_driver = {
 	},
 };
 builtin_platform_driver(apple_gfx_tvm_driver);
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+#define APPLE_TVM_TEST_WIN_WORDS	(0x400 / sizeof(u32))
+
+struct apple_tvm_test_state {
+	u32 mem[APPLE_TVM_DOM_MAX][APPLE_TVM_TEST_WIN_WORDS];
+	bool ctrl_stuck[APPLE_TVM_DOM_MAX];
+	bool ctrl_reject_enable[APPLE_TVM_DOM_MAX];
+	bool status_stuck[APPLE_TVM_DOM_MAX];
+	bool fw_suspend;
+	bool fw_resume;
+	unsigned int reads;
+	unsigned int writes;
+};
+
+static struct apple_tvm_test_state *apple_tvm_test_ctx;
+
+static int apple_tvm_test_dom_idx(const void __iomem *reg, unsigned int *off)
+{
+	struct apple_tvm_test_state *st = apple_tvm_test_ctx;
+	uintptr_t addr = (uintptr_t)(__force const void *)reg;
+	unsigned int i;
+
+	for (i = 0; i < APPLE_TVM_DOM_MAX; i++) {
+		uintptr_t base = (uintptr_t)&st->mem[i][0];
+
+		if (addr >= base && addr < base + sizeof(st->mem[i])) {
+			*off = addr - base;
+			return i;
+		}
+	}
+	return -1;
+}
+
+static u32 apple_tvm_test_readl(void __iomem *reg)
+{
+	struct apple_tvm_test_state *st = apple_tvm_test_ctx;
+
+	st->reads++;
+	return *(u32 *)(__force void *)reg;
+}
+
+static void apple_tvm_test_writel(u32 val, void __iomem *reg)
+{
+	struct apple_tvm_test_state *st = apple_tvm_test_ctx;
+	unsigned int off = 0;
+	int idx = apple_tvm_test_dom_idx(reg, &off);
+
+	st->writes++;
+	if (idx >= 0 && off == 0) {
+		if (st->ctrl_stuck[idx] ||
+		    (st->ctrl_reject_enable[idx] && (val & GFX_TVM_ENABLE)))
+			return;
+		st->mem[idx][0] = val;
+		if (!st->status_stuck[idx]) {
+			u32 status = (val & GFX_TVM_ENABLE) ?
+				     APPLE_TVM_STATUS_ACTIVE : 0;
+
+			st->mem[idx][APPLE_TVM_STATUS_OFF / sizeof(u32)] = status;
+		}
+		return;
+	}
+	*(u32 *)(__force void *)reg = val;
+}
+
+static bool apple_tvm_test_suspend_via_firmware(void)
+{
+	return apple_tvm_test_ctx->fw_suspend;
+}
+
+static bool apple_tvm_test_resume_via_firmware(void)
+{
+	return apple_tvm_test_ctx->fw_resume;
+}
+
+static struct apple_gfx_tvm *apple_tvm_test_setup(struct kunit *test,
+						  struct apple_tvm_test_state **out_st)
+{
+	struct apple_tvm_test_state *st;
+	struct apple_gfx_tvm *tvm;
+	struct device *dev;
+	unsigned int i;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	dev = kunit_device_register(test, "apple-gfx-tvm-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	tvm = kunit_kzalloc(test, sizeof(*tvm), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tvm);
+
+	tvm->dev = dev;
+	mutex_init(&tvm->lock);
+	dev_set_drvdata(dev, tvm);
+
+	for (i = 0; i < APPLE_TVM_DOM_MAX; i++) {
+		tvm->doms[i].base = (__force void __iomem *)&st->mem[i][0];
+		tvm->doms[i].boot_enabled = false;
+	}
+	tvm->nr_doms = APPLE_TVM_DOM_MAX;
+
+	apple_tvm_test_ctx = st;
+	kunit_activate_static_stub(test, apple_tvm_readl, apple_tvm_test_readl);
+	kunit_activate_static_stub(test, apple_tvm_writel, apple_tvm_test_writel);
+	kunit_activate_static_stub(test, apple_tvm_suspend_via_firmware,
+				   apple_tvm_test_suspend_via_firmware);
+	kunit_activate_static_stub(test, apple_tvm_resume_via_firmware,
+				   apple_tvm_test_resume_via_firmware);
+
+	mutex_lock(&tvm->lock);
+	KUNIT_ASSERT_EQ(test, apple_tvm_enable_all_locked(tvm), 0);
+	mutex_unlock(&tvm->lock);
+
+	*out_st = st;
+	return tvm;
+}
+
+static void apple_gfx_tvm_suspend_resume_test(struct kunit *test)
+{
+	struct apple_tvm_test_state *st;
+	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
+	unsigned int reads_before, writes_before;
+
+	/* s2idle (not firmware sleep): zero MMIO on suspend and resume. */
+	st->fw_suspend = false;
+	st->fw_resume = false;
+	reads_before = st->reads;
+	writes_before = st->writes;
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
+	KUNIT_EXPECT_EQ(test, st->reads, reads_before);
+	KUNIT_EXPECT_EQ(test, st->writes, writes_before);
+
+	/* Firmware deep sleep: both domains disable cleanly and re-enable on resume. */
+	st->fw_suspend = true;
+	st->fw_resume = true;
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), 0);
+	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE, 0U);
+	KUNIT_EXPECT_TRUE(test, tvm->sleep_restored);
+
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
+
+	apple_tvm_test_ctx = NULL;
+}
+
+static void apple_gfx_tvm_suspend_partial_timeout_test(struct kunit *test)
+{
+	struct apple_tvm_test_state *st;
+	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
+
+	/*
+	 * DCS disables cleanly; DISP clears ctrl but times out waiting for
+	 * status clear. Suspend must fail and roll back both domains so the
+	 * aborted suspend does not leave DCS or DISP disabled.
+	 */
+	st->fw_suspend = true;
+	st->status_stuck[APPLE_TVM_DOM_DISP] = true;
+
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
+
+	apple_tvm_test_ctx = NULL;
+}
+
+static void apple_gfx_tvm_suspend_failed_rollback_resume_test(struct kunit *test)
+{
+	struct apple_tvm_test_state *st;
+	struct apple_gfx_tvm *tvm = apple_tvm_test_setup(test, &st);
+
+	/*
+	 * DCS clears ctrl, times out waiting for status clear, and rejects the
+	 * rollback re-enable write. Suspend must fail with dcs.active=false and
+	 * sleep_restored=true while leaving DISP enabled. Once hardware clears,
+	 * resume must reconcile DCS back to enabled.
+	 */
+	st->fw_suspend = true;
+	st->fw_resume = false;
+	st->status_stuck[APPLE_TVM_DOM_DCS] = true;
+	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = true;
+
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE, 0U);
+	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_TRUE(test, tvm->sleep_restored);
+
+	st->status_stuck[APPLE_TVM_DOM_DCS] = false;
+	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = false;
+	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
+
+	/*
+	 * Even if software still tracks active=true while hardware ctrl is 0,
+	 * resume reconciles the hardware register back to enabled.
+	 */
+	st->mem[APPLE_TVM_DOM_DCS][0] = 0;
+	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+	tvm->doms[APPLE_TVM_DOM_DCS].active = true;
+	st->fw_resume = true;
+
+	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+
+	apple_tvm_test_ctx = NULL;
+}
+
+static struct kunit_case apple_gfx_tvm_cases[] = {
+	KUNIT_CASE(apple_gfx_tvm_suspend_resume_test),
+	KUNIT_CASE(apple_gfx_tvm_suspend_partial_timeout_test),
+	KUNIT_CASE(apple_gfx_tvm_suspend_failed_rollback_resume_test),
+	{}
+};
+
+static struct kunit_suite apple_gfx_tvm_suite = {
+	.name = "apple-gfx-tvm",
+	.test_cases = apple_gfx_tvm_cases,
+};
+
+kunit_test_suite(apple_gfx_tvm_suite);
+#endif
