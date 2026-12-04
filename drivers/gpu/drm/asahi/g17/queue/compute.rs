@@ -114,8 +114,8 @@ impl DescriptorRing {
     /// does render descriptors: the host rewrites a slot only after the kick
     /// that last used it retired (at most `DESCRIPTORS` kicks are in flight),
     /// by when that kick's accounting store is in memory. The hardware reads
-    /// the same pages through an uncached canonical low alias; on M5 the
-    /// kernel mapping, in the upper half every execution context includes, is
+    /// the same pages through an uncached canonical low alias; the kernel
+    /// mapping, in the upper half every execution context includes, is
     /// firmware-only.
     pub(crate) fn new(alloc: &Allocator<'_>, objects: &Arc<Pool>) -> Result<Self> {
         let size = DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
@@ -124,7 +124,7 @@ impl DescriptorRing {
             Family::Descriptor,
             size,
             if alloc.uat.is_m5() { 0 } else { size },
-            if alloc.uat.is_m5() { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW },
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         let low = object.alias_in(
@@ -181,14 +181,19 @@ impl Graph {
         mcache: bool,
     ) -> Result<Self> {
         let page = mmu::UAT_PGSZ as u64;
-        let prot = mmu::PROT_GPU_FW_SHARED_RW;
+        // The kernel's mappings of the queue's records sit in the upper half, which every
+        // execution context includes: only the firmware reaches them there. The GPU reaches the
+        // preemption buffer and usage page through the aliases a binding maps into its VM.
+        let prot = mmu::PROT_FW_SHARED_RW;
+        // The kernel lower VM is context 0's alone.
+        let lower = mmu::PROT_GPU_FW_SHARED_RW;
         let cpu = CpuMap::WriteCombined;
         let ring = DescriptorRing::new(alloc, objects)?;
         let preempt = alloc.kernel(0x4000, page, prot, cpu)?;
         let usage = alloc.kernel(mmu::UAT_PGSZ, page, prot, cpu)?;
-        let operand = alloc.lower(operand_state.size, page, prot, cpu)?;
+        let operand = alloc.lower(operand_state.size, page, lower, cpu)?;
         // The M5 support page is firmware-only; the GPU has no access to it.
-        let support_prot = if m5 { mmu::PROT_FW_SHARED_RW } else { prot };
+        let support_prot = if m5 { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
         let mut support = alloc.kernel(if m5 { mmu::UAT_PGSZ } else { 0xc000 }, page, support_prot, cpu)?;
         if !m5 {
             let support_va = support.gpu_va();
@@ -231,12 +236,13 @@ impl Graph {
             graph.write(0, QueueRecord::new(&record))?;
         }
         let (context_low, context_high) = if m5 { (None, None) } else {
-            (Some(alloc.lower(CONTEXT_SIZE, page, prot, cpu)?),
+            (Some(alloc.lower(CONTEXT_SIZE, page, lower, cpu)?),
              Some(alloc.kernel(CONTEXT_SIZE, page, prot, cpu)?))
         };
         let records = alloc.kernel(RECORD_SLOTS * RECORD_STRIDE, page, prot, cpu)?;
         let m5_timestamps = if m5 {
-            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, prot, cpu)?, GFP_KERNEL)?)
+            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, mmu::PROT_GPU_FW_SHARED_RW, cpu)?,
+                GFP_KERNEL)?)
         } else { None };
         let cached_records = objects.allocate(
             alloc,
@@ -280,7 +286,6 @@ impl Graph {
             return Err(EFAULT);
         }
         let vm = context.vm();
-        if !self.m5 { vm.install_job_context_aliases()?; }
         let descriptors = self.descriptor_alias(vm)?;
         let prot = if self.m5 { mmu::PROT_GPU_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
         let page = mmu::UAT_PGSZ as u64;
@@ -694,6 +699,11 @@ pub(crate) struct Queue {
     graph: Graph,
     active: Fifo<Active>,
     replays: Fifo<Arc<Packet>>,
+    /// Sequence and completion fence of failed commands whose
+    /// `Deferred::Retired(_, Err(_))` fence signal has not yet run outside the
+    /// device mutex; keeps consumers from bypassing them in the same event pass
+    /// without pinning `Packet`/`Context`/VM memory.
+    pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
     replay_retirement: bool,
     replay_error: Option<Error>,
     replay_prepared: bool,
@@ -796,6 +806,7 @@ impl Queue {
     ) -> Result<Self> {
         let Backing { mut pool, mut kick } = backing;
         let (active, replays) = (Fifo::new()?, Fifo::new()?);
+        let pending_failed = KVec::with_capacity(IN_FLIGHT, GFP_KERNEL)?;
         let mut graph =
             Graph::new(alloc, objects, &context, pointers, operand_state, board, program, m5, mcache)?;
         let kick_alias = kick.map_client(context.vm())?;
@@ -826,6 +837,7 @@ impl Queue {
             graph,
             active,
             replays,
+            pending_failed,
             replay_retirement: false,
             replay_error: None,
             replay_prepared: false,
@@ -963,6 +975,7 @@ impl Queue {
         self.owner = None;
         self.channel_index = 0;
         self.heavy_run = 0;
+        self.pending_failed.clear();
         if stamp_released_at {
             self.released_at = now_ns();
         }
@@ -1429,17 +1442,23 @@ impl Queue {
                         );
                     }
                     self.retire_pending = true;
-                    let completion = front.packet.completion.clone();
-                    let producers = front.packet.check_firmware_producers();
+                    let packet = front.packet.clone();
+                    let completion = packet.completion.clone();
+                    let observed = front.observed.map(|record| record.timestamps);
+                    let producers = packet.check_firmware_producers();
+                    let failed = producers.is_err();
                     defer(match producers {
                         Ok(()) if self.graph.m5 => Deferred::RetiredCompute(
                             completion,
                             [timestamps[0], timestamps[1], 0, 0],
-                            front.observed.map(|record| record.timestamps),
+                            observed,
                         ),
                         Ok(()) => Deferred::Retired(completion, Ok([timestamps[0], timestamps[1], 0, 0])),
                         Err(error) => Deferred::Retired(completion, Err(error)),
                     })?;
+                    if failed {
+                        self.note_pending_failed(&packet);
+                    }
                     self.retire_pending = false;
                     if let Some([start, end]) = execution {
                         self.heavy_run = crate::g17::pairs::heavy_run(self.heavy_run, start, end);
@@ -1614,10 +1633,12 @@ impl Queue {
                 self.active.iter_mut().next().ok_or(EIO)?.qos_pending = false;
             }
             let front = self.active.front().ok_or(EIO)?;
-            let completion = front.packet.completion.clone();
+            let packet = front.packet.clone();
+            let completion = packet.completion.clone();
             if self.replay_retirement {
-                self.replays.push(front.packet.clone()).map_err(|_| EIO)?;
+                self.replays.push(packet).map_err(|_| EIO)?;
             } else if self.spared_deferred {
+                self.note_pending_failed(&packet);
                 defer(Deferred::Retired(completion, Err(ENODATA)))?;
             } else {
                 defer(Deferred::Release(completion))?;
@@ -1661,6 +1682,32 @@ impl Queue {
 
     pub(crate) fn replay_front(&self) -> Option<Arc<Packet>> {
         self.replays.front().cloned()
+    }
+
+    /// The oldest parked compute command precedes a consumer waiting through `through`.
+    pub(crate) fn replay_through(&self, through: Option<u64>) -> bool {
+        self.replays
+            .front()
+            .is_some_and(|packet| crate::g17::job::Order::contains(through, packet.order.sequence))
+    }
+
+    /// Record a failed compute command's sequence and completion fence while its
+    /// `Deferred::Retired` signal is still queued, so same-pass consumers defer
+    /// until the error status is visible on its fence without retaining `Packet`
+    /// or `Context`.
+    pub(crate) fn note_pending_failed(&mut self, packet: &Packet) {
+        let mut i = 0;
+        while i < self.pending_failed.len() {
+            if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {
+                self.pending_failed.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let _ = self.pending_failed.push(
+            (packet.order.sequence, packet.completion.fence()),
+            GFP_KERNEL,
+        );
     }
 
     /// Drop the witnessed owner only after either publication retained it or
@@ -1711,6 +1758,7 @@ impl Queue {
     /// Caller already stopped both processors. No firmware owner can access retained mappings.
     pub(crate) fn stopped(&mut self, defer: &mut impl FnMut(Deferred) -> Result) -> Result {
         if let Some(configuration) = self.configuration.take() { configuration.release(); }
+        self.pending_failed.clear();
         while let Some(packet) = self.replays.front() {
             defer(Deferred::Retired(packet.completion.clone(), Err(EIO)))?;
             drop(self.replays.pop());
@@ -2691,6 +2739,18 @@ impl Queue {
         if through.is_none() || self.owner != Some(owner) {
             return Ok(None);
         }
+        // A covered compute command parked for replay (or failed with its
+        // deferred fence signal still pending in this pass) has left `active`
+        // without a replacement kick; ask the consumer to retry once it
+        // republishes or its terminal fence status is visible.
+        if self.replay_through(through)
+            || self.pending_failed.iter().any(|(sequence, fence)| {
+                crate::g17::job::Order::contains(through, *sequence)
+                    && crate::g17::job::fence_status(fence) == 0
+            })
+        {
+            return Err(EAGAIN);
+        }
         let mut newest = None;
         for active in self
             .active
@@ -3392,6 +3452,8 @@ impl Queue {
                             epoch,
                             published,
                             dependency,
+                            stamp_va: self.graph.support.gpu_va() + STAMP as u64,
+                            execution_share: packet.context.execution_share_id(),
                             readers: self.source_readers.clone(),
                         },
                     );
