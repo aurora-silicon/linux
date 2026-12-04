@@ -240,6 +240,8 @@ ASAHI_TESTS = {
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
                                    'rom-present-guard'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
+    'bcm4377-suspend-notifier-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-quirk',), []),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
     'brcmf-bss-tests.py': [(out(), PASS)],
@@ -455,6 +457,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('queue-under-lock', 'binding-under-lock', 'drain-under-lock',
                                    'drain-local-on-eagain', 'finish-stops-at-error',
                                    'early-return-skips-finish', 'overwrite-full'), []),
+    'g17-kill-vacate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
@@ -631,6 +635,11 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
+    'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
+    'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['skip-populate', 'no-unregister', 'late-unregister', 'every-bind-looks',
+                       'unlocked-look-check', 'refuse', 'mem-pct-refuses'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],

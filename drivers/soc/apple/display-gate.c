@@ -2145,11 +2145,16 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 		ret = of_changeset_update_prop_string(cs, disp_dart, "status", "okay");
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, mbox, "status", "okay");
-	/* DP alt mode keeps the ATC's common power state on, as on M1/M2. */
+	/*
+	 * Enable each display crossbar. T8122 crossbars hold ps_atcN_usb (and
+	 * its parent ps_atcN_common) via runtime PM while an output is
+	 * selected; older crossbars without runtime PM keep ps_atcN_common on.
+	 */
 	for (i = 0; i < nxbar && !ret; i++) {
 		if (!gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
+		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
 		    !of_property_read_bool(common[i], "apple,always-on"))
 			ret = of_changeset_add_prop_bool(cs, common[i], "apple,always-on");
 	}
@@ -2178,7 +2183,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 		goto put;
 	}
 	gate_t8122_dcpext_cs = cs;
-	gate_info("enabled %pOF with its Type-C routes, DARTs, mailbox, %d display crossbar(s) with ATC common power kept on, display DART %pOF %s the display subsystem, CPU power floor and PMP DISPEXT request; started by the display driver\n",
+	gate_info("enabled %pOF with its Type-C routes, DARTs, mailbox, %d display crossbar(s), display DART %pOF %s the display subsystem, CPU power floor and PMP DISPEXT request; started by the display driver\n",
 		  np, nxbar, disp_dart, share_dart ? "in" : "kept out of");
 put:
 	for (i = 0; i < GATE_T8122_XBARS; i++) {

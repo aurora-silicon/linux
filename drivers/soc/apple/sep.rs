@@ -30,6 +30,7 @@ mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod pnon_dev;
 mod profile;
 mod proto;
 mod ready;
@@ -924,6 +925,19 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    /// One request at a time on the endpoint (see `pnon::pnon_call`).
+    #[pin]
+    pnon_serial: Mutex<()>,
+    // /dev/sep-pnon (see `pnon_dev`): the registration, whether it is open,
+    // whether that file holds a nonce transaction and its owner context.
+    #[pin]
+    pnon_dev: Mutex<Option<shim::BioChardev>>,
+    pnon_open: Atomic<bool>,
+    pnon_txn: Atomic<bool>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
+    #[pin]
+    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
     #[pin]
     hibe_rx: Mutex<hibe::Exchange>,
     #[pin]
@@ -1369,6 +1383,12 @@ impl SepData {
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(false),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
                 hibe_rx <- new_mutex!(hibe::Exchange::new()),
                 hibe_wq <- new_condvar!("SepData::hibe_wq"),
                 hibernating: Atomic::new(false),
@@ -3692,6 +3712,10 @@ impl SepData {
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();
