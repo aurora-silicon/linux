@@ -13,6 +13,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
+	"apple,t6000-sleep",
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
