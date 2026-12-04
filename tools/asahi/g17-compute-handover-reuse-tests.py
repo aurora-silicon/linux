@@ -315,6 +315,8 @@ pub struct Queue {
 impl Queue {
 @@QUEUE@@
     fn clear_owner(&mut self, stamp: bool) { self.owner = None; if stamp { self.released_at = now_ns(); } }
+    // The pool-reuse fixture does not publish a firmware kill.
+    fn kill_unfinished(&self) -> bool { false }
 }
 
 /// G17P-sized storage at `va`, filled with what its last client left there.
