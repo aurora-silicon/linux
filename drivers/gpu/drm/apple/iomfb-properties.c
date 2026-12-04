@@ -105,6 +105,7 @@ iomfb_property_store(struct iomfb_properties *props,
 	kvfree(p->data);
 	p->data = buf;
 	p->size = size;
+	p->generation = 0;
 	props->bytes = bytes;
 	return p;
 }
@@ -224,6 +225,14 @@ iomfb_property_scalar(struct iomfb_properties *props, u32 service,
 	p->service = service;
 	strscpy(p->key, key);
 	return p;
+}
+
+struct iomfb_scalar_property *iomfb_property_find_scalar(struct iomfb_properties *props,
+							 u32 service, const char *key)
+{
+	struct iomfb_scalar_property *p = iomfb_property_scalar(props, service, key, false);
+
+	return IS_ERR(p) ? NULL : p;
 }
 
 int iomfb_property_read_scalar(struct iomfb_properties *props, const u8 *in, u8 *out)
