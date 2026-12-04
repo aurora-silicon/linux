@@ -275,7 +275,8 @@ int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metada
 int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 				 struct dcp_display_metadata *out);
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control);
+			     int *height_mm, bool *backlight_control,
+			     u32 *bl_min, u32 *bl_max);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			    const char **class, s64 *unit, bool h17p_keys,
 			    bool epic_unit_first);

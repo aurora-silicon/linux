@@ -110,6 +110,29 @@ pub(crate) fn alloc_work(
     })
 }
 
+/// A 32-bit stamp cell the firmware stores into: an object and a byte offset in it.
+#[derive(Clone, Copy)]
+pub(crate) struct StampCell<'a> {
+    obj: &'a FwObject,
+    off: usize,
+}
+
+impl<'a> StampCell<'a> {
+    fn new(obj: &'a FwObject, off: usize) -> Self {
+        Self { obj, off }
+    }
+
+    /// The cell's firmware VA, as work items and barriers name it.
+    pub(crate) fn va(&self) -> u64 {
+        self.obj.va + self.off as u64
+    }
+
+    /// Reads the cell.
+    pub(crate) fn read(&self) -> Result<u32> {
+        self.obj.r32(self.off)
+    }
+}
+
 pub(crate) struct ComputeGraph {
     pub(crate) sched_ctx: Arc<FwObject>,
     /// Whole 0x1000 page, ASC-cached; compute's record is +0x400. The firmware reads and
@@ -233,7 +256,7 @@ impl ComputeGraphSession {
             notifier: alloc(o, 0x1000, Class::FwCached, None, 0, false)?,
             threshold: alloc(o, 24, Class::Fw, None, 0, false)?,
             job_list: alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
-            q: QueueSession::new(o)?,
+            q: QueueSession::new_with(o, None)?,
         })
     }
     fn finish(self, rings: &mut Objects, sched_ctx: Arc<FwObject>) -> Result<ComputeGraph> {
@@ -276,6 +299,17 @@ impl ComputeGraph {
         )?;
         self.threshold.w64(0, 1)
     }
+
+    /// The pipe's terminal service-stamp cell. Each compute work item names this cell as the one
+    /// the firmware stores its stamp into after it has finished servicing the item's record, later
+    /// than [`Self::fw_stamp`], which it stores at FINALIZE. Retirement reads its completion from
+    /// this cell, and work on another firmware queue that reads what this pipe wrote waits on it:
+    /// at FINALIZE those writes are not yet visible there (linux#3349). All three go through this
+    /// accessor so that they can never name different cells. The cell is the queue's own
+    /// uncached [`Self::user_stamp`], not the ASC-cached notifier page.
+    pub(crate) fn service_stamp(&self) -> StampCell<'_> {
+        StampCell::new(&self.user_stamp, 0)
+    }
 }
 
 pub(crate) struct RenderGraph {
@@ -312,26 +346,38 @@ struct RenderGraphSession {
     registration_barrier: Arc<FwObject>,
 }
 impl RenderGraphSession {
-    fn new(o: &mut Objects) -> Result<Self> {
+    /// Pairs after the first share `first`'s `legacy_empty` and `registration_barrier`: the
+    /// shared scheduling context registers once, through pair 0.
+    fn new(o: &mut Objects, first: Option<&RenderGraphSession>) -> Result<Self> {
+        // Pair 0 keeps the allocation order of the single render graph.
+        let ta = QueueSession::new(o)?;
+        let fs = QueueSession::new_with(o, None)?;
+        let notifier = alloc(o, 0x1000, Class::Fw, None, 0, false)?;
+        let fs_notifier = alloc(o, 0x1000, Class::FwCached, None, 0, false)?;
+        let threshold = alloc(o, 24, Class::Fw, None, 0, false)?;
+        let job_list = [
+            alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
+            alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
+        ];
+        let (legacy_empty, registration_barrier) = match first {
+            Some(first) => (
+                first.legacy_empty.clone(),
+                first.registration_barrier.clone(),
+            ),
+            None => (
+                alloc(o, 0x40, Class::Shared, None, 0, false)?,
+                alloc(o, super::fw::work::barrier::SIZE, cmd_fw(), None, 0, false)?,
+            ),
+        };
         Ok(Self {
-            ta: QueueSession::new(o)?,
-            fs: QueueSession::new_with(o, None)?,
-            notifier: alloc(o, 0x1000, Class::Fw, None, 0, false)?,
-            fs_notifier: alloc(o, 0x1000, Class::FwCached, None, 0, false)?,
-            threshold: alloc(o, 24, Class::Fw, None, 0, false)?,
-            job_list: [
-                alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
-                alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
-            ],
-            legacy_empty: alloc(o, 0x40, Class::Shared, None, 0, false)?,
-            registration_barrier: alloc(
-                o,
-                super::fw::work::barrier::SIZE,
-                cmd_fw(),
-                None,
-                0,
-                false,
-            )?,
+            ta,
+            fs,
+            notifier,
+            fs_notifier,
+            threshold,
+            job_list,
+            legacy_empty,
+            registration_barrier,
         })
     }
     fn finish(self, rings: &mut Objects, sched_ctx: Arc<FwObject>) -> Result<RenderGraph> {
@@ -357,7 +403,7 @@ impl RenderGraphSession {
 impl RenderGraph {
     #[allow(dead_code)]
     fn new(o: &mut Objects, rings: &mut Objects, context: Arc<FwObject>) -> Result<Self> {
-        RenderGraphSession::new(o)?.finish(rings, context)
+        RenderGraphSession::new(o, None)?.finish(rings, context)
     }
     fn init(&self, abi: FwAbi) -> Result {
         init_notifier(&self.notifier, &self.threshold)?;
@@ -376,6 +422,21 @@ impl RenderGraph {
         }
         Ok(())
     }
+
+    /// The TA queue's terminal service-stamp cell, as named by every render's TA work item and
+    /// read by retirement: the uncached `user_stamp[0]`.
+    pub(crate) fn ta_service_stamp(&self) -> StampCell<'_> {
+        StampCell::new(&self.user_stamp[0], 0)
+    }
+
+    /// The FS queue's terminal service-stamp cell, stored after the firmware has serviced a
+    /// pass's FS record, later than `fw_stamp[1]` (`FINALIZE`). Every render's FS work item names
+    /// it, retirement reads it, and work on another firmware queue that reads what a render wrote
+    /// waits on it, as for compute ([`ComputeGraph::service_stamp`]). It is the uncached
+    /// `user_stamp[1]`, not the ASC-cached FS notifier page.
+    pub(crate) fn fs_service_stamp(&self) -> StampCell<'_> {
+        StampCell::new(&self.user_stamp[1], 0)
+    }
 }
 
 /// Session-side queue graph allocations before sealing the session allocator and attaching
@@ -383,13 +444,14 @@ impl RenderGraph {
 /// [`Factory::persistent_objects_probe`] pool.
 pub(crate) struct GraphSession {
     compute: KVec<ComputeGraphSession>,
-    render: RenderGraphSession,
+    render: KVec<RenderGraphSession>,
 }
 
 pub(crate) struct Graphs {
     pub(crate) dev: ARef<device::Device>,
     pub(crate) compute: KVec<ComputeGraph>,
-    pub(crate) render: RenderGraph,
+    /// TA/FS render queue pairs `0..RENDER_PAIRS`.
+    pub(crate) render: KVec<RenderGraph>,
     /// Owns the firmware-cached work rings and shared scheduling context for the device lifetime
     /// (never dropped).
     _ring_objects: core::mem::ManuallyDrop<Objects>,
@@ -401,7 +463,12 @@ impl Graphs {
         for _ in 0..sizes::COMPUTE_PIPES {
             compute.push(ComputeGraphSession::new(o)?, GFP_KERNEL)?;
         }
-        let render = RenderGraphSession::new(o)?;
+        let mut render: KVec<RenderGraphSession> =
+            KVec::with_capacity(sizes::RENDER_PAIRS, GFP_KERNEL)?;
+        for _ in 0..sizes::RENDER_PAIRS {
+            let pair = RenderGraphSession::new(o, render.first())?;
+            render.push(pair, GFP_KERNEL)?;
+        }
         Ok(GraphSession { compute, render })
     }
 
@@ -429,7 +496,10 @@ impl Graphs {
         for c in session.compute {
             compute.push(c.finish(&mut ring_objects, sched_ctx.clone())?, GFP_KERNEL)?;
         }
-        let render = session.render.finish(&mut ring_objects, sched_ctx)?;
+        let mut render = KVec::with_capacity(sizes::RENDER_PAIRS, GFP_KERNEL)?;
+        for r in session.render {
+            render.push(r.finish(&mut ring_objects, sched_ctx.clone())?, GFP_KERNEL)?;
+        }
         ring_objects.finish_private()?;
         Ok(Self {
             dev: dev.as_ref().as_ref().into(),
@@ -450,7 +520,9 @@ impl Firmware {
         for (pipe, compute) in self.graph.compute.iter().enumerate() {
             compute.init(self.init.abi, pipe == 0)?;
         }
-        self.graph.render.init(self.init.abi)?;
+        for render in self.graph.render.iter() {
+            render.init(self.init.abi)?;
+        }
         self.slots.init()?;
         self.init_render_pools(false)?;
         super::engine::wmb();

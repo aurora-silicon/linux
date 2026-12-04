@@ -244,6 +244,18 @@
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
 			/*
+			 * The low-power profile holds PPSM, the SoC power the
+			 * SMC measures, at the boot loader's apple,low-power-mw.
+			 * PPSM updates once a second and stays live under Linux;
+			 * the SMC's package power keys (PZC0, PZC1) read 0 here.
+			 * A GPU load takes the limit on the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PPSM";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
+			/*
 			 * T8142 GPU busy-share memory-state ladder (shared by
 			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric
 			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
@@ -358,7 +370,6 @@
 	};
 };
 
-#include "t8142-j813-psci-idle.dtsi"
 #include "t8142-j813-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 
@@ -405,19 +416,6 @@
 &cpu9 { capacity-dmips-mhz = <1024>; };
 
 &{/soc} {
-	/*
-	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
-	 * +0x0 and P at +0x60, the offsets T8132 has and the two words
-	 * AppleT8142PMGR's restoreHW sets. iBoot leaves P's clear, and the
-	 * boot core (P core 0) then never powers down in WFI. The PMGR is the
-	 * SoC's, so J815 has the same words.
-	 */
-	cluster_pwrgate: power-gate@380724000 {
-		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
-		reg = <0x3 0x80724000 0x0 0x4>,
-		      <0x3 0x80724060 0x0 0x4>;
-	};
-
 	/*
 	 * The internal display's power words for a DCP firmware stop (DPMS off):
 	 * /arm-io/pmgr reg[34] (pwrgate: DISP_CPU's retention words 0x11cc and
