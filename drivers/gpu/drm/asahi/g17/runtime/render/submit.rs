@@ -826,6 +826,7 @@ impl crate::g17::Firmware {
             return Err(EBUSY);
         }
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
+        dependencies.sibling_in_flight = self.queues.sibling_render_in_flight(slot, owner);
         packet.check_firmware_producers()?;
         // Every render publication, with or without the device mutex, holds the
         // port's render lock: the render work rings have one host producer at a

@@ -8,9 +8,10 @@ Runs the production `render_barriers()` through the arguments `Pair::publish()` 
 
 `fragment_busy` drains only the fragment work of the pair a partial render runs on. A fragment
 wait for a render of another pair therefore also holds the tiling kick. With several pairs per
-queue a compute wait or a same-VM attachment overlap can stand for such a render, and they hold it
-as well. With one pair per queue (A18 Pro, one- and two-cluster M5) they stay on the fragment kick,
-so that tiling overlaps them, and without `fragment_busy` nothing is promoted.
+queue a compute wait or a same-VM attachment overlap can stand for such a render while one of the
+queue's other pairs holds a render that has not retired, and they hold it as well. With one pair
+per queue (A18 Pro, one- and two-cluster M5), or while the other pairs are idle, they stay on the
+fragment kick, so that tiling overlaps them, and without `fragment_busy` nothing is promoted.
 
 Each `--mutation` widens or drops one of these promotions and must fail.
 """
@@ -157,6 +158,12 @@ fn main() {
             if several { expected.push((OTHER_OWNER, 2)); }
             assert_eq!(tiling, expected, "attachment overlap, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
+            // The queue's other pairs are idle: neither wait can stand for a render there.
+            dependencies.sibling_in_flight = false;
+            let (tiling, fragment) = waits(&pair, pass, &dependencies);
+            assert_eq!(fragment, [TILING, FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
+            assert_eq!(tiling, [(COMPUTE, class)], "idle other pairs, {clusters:?} clusters");
+            dependencies.sibling_in_flight = true;
             // A fragment wait that names a render of another pair: every count promotes it.
             dependencies.render[1] = kick(OTHER_FRAGMENT);
             dependencies.render_count = 2;
@@ -165,9 +172,13 @@ fn main() {
             expected.insert(0, (OTHER_FRAGMENT, 2));
             assert_eq!(tiling, expected, "another pair's render, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
+            // And whatever the other pairs hold.
+            dependencies.sibling_in_flight = false;
+            assert_eq!(waits(&pair, pass, &dependencies).0, [(OTHER_FRAGMENT, 2), (COMPUTE, class)],
+                "another pair's render beside idle other pairs, {clusters:?} clusters");
         }
     }
-    println!("PASS g17-render-partial-order: one pair per queue tiles beside compute waits and attachment overlaps");
+    println!("PASS g17-render-partial-order: one pair per queue, or idle other pairs, tile beside compute waits and attachment overlaps");
 }
 '''
 
@@ -175,14 +186,18 @@ fn main() {
 # name -> [(old, new)], each applied exactly once.
 MUTATIONS = {
     # One-pair queues are promoted as well, for both kinds of wait or for one.
-    'every-count': [('ordered_partial && render_pairs > 1;', 'ordered_partial;')],
-    'compute-every-count': [('several pairs.\n        if ordered_indirect {', 'several pairs.\n        if ordered_partial {')],
+    'every-count': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;', 'ordered_partial;')],
+    'sibling-only': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;',
+                      'ordered_partial && dependencies.sibling_in_flight;')],
+    'compute-every-count': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if ordered_partial {')],
     'hazard-every-count': [('        fragment_count += 1;\n        if ordered_indirect {',
                             '        fragment_count += 1;\n        if ordered_partial {')],
     'count-ignored': [('crate::g17::pairs::per_owner(),', '2,')],
+    # Two-pair queues are promoted while their other pairs are idle.
+    'idle-siblings-promoted': [('render_pairs > 1 && dependencies.sibling_in_flight;', 'render_pairs > 1;')],
     # A promotion two-pair queues need is gone.
-    'no-count': [('ordered_partial && render_pairs > 1;', 'false;')],
-    'compute-dropped': [('several pairs.\n        if ordered_indirect {', 'several pairs.\n        if false {')],
+    'no-count': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;', 'false;')],
+    'compute-dropped': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if false {')],
     'hazard-dropped': [('        fragment_count += 1;\n        if ordered_indirect {',
                         '        fragment_count += 1;\n        if false {')],
     'render-dropped': [('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if false {')],
