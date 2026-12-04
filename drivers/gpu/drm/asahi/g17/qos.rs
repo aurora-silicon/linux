@@ -438,7 +438,7 @@ mod tests {
                 &view,
                 owner,
                 0x1000,
-                Policy::Normal,
+                Policy::new(1, 0, 20, 8192),
                 || {
                     clock_calls += 1;
                     (24, 24)
@@ -459,7 +459,7 @@ mod tests {
                 &view,
                 owner,
                 0x1000,
-                Policy::Normal,
+                Policy::new(1, 0, 20, 8192),
                 || {
                     clock_calls += 1;
                     (48, 24)
@@ -510,7 +510,7 @@ mod tests {
             &view,
             owners,
             0x2000,
-            Policy::Normal,
+            Policy::new(1, 0, 20, 8192),
             || (24, 24),
             || {
                 now_calls += 1;
@@ -524,7 +524,7 @@ mod tests {
             &view,
             owners,
             0x2000,
-            Policy::Normal,
+            Policy::new(1, 0, 20, 8192),
             || (48, 24),
             || {
                 now_calls += 1;
