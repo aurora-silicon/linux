@@ -6,8 +6,9 @@
 client's render pool. On NEO the pool used to be re-armed by the first publication that needed it,
 in the scheduler's worker, where the pages were charged to no memory cgroup. Now:
 
-- `Queue::enqueue` calls `Backend::provision_render` for every render command, before it prunes or
-  queues anything, and hands the `RenderClaim` it returns to the command's `Packet`;
+- `Queue::submit` calls `Backend::provision_render` once for a submission with render commands, before
+  any of its commands is queued, and holds the returned `RenderClaim` until all are; `Queue::enqueue`
+  hands each render command's own claim (`Backend::claim_render`) to its `Packet`;
 - the G17 backend claims the context's pool there (`provision_render_pool`) and re-arms a vacant
   one under `client.charging(..)`, after checking its preparation lease;
 - `RenderPool::claim` counts the claim under the backing lock and `RenderPool::vacate` keeps the
@@ -27,7 +28,7 @@ from pathlib import Path
 G17 = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi/g17'
 FILES = ['queue/mod.rs', 'job.rs', 'runtime/backend.rs', 'runtime/render/prepare.rs', 'context.rs',
          'queue/render.rs', 'queue/render/parked.rs', 'freelist.rs']
-MUTATIONS = ['no-submit-rearm', 'late-rearm', 'uncharged-rearm', 'no-lease-check', 'publication-rearms',
+MUTATIONS = ['no-submit-rearm', 'late-rearm', 'unclaimed-command', 'uncharged-rearm', 'no-lease-check', 'publication-rearms',
              'pair-rearms', 'unclaimed-vacate', 'claim-unlocked', 'claim-dropped']
 
 
@@ -38,14 +39,14 @@ def sources(mutation):
         assert old in files[name], (mutation, name, old)
         files[name] = files[name].replace(old, new, 1)
 
-    call = '            self.backend.provision_render()?\n'
+    call = '                self.backend.provision_render()?\n'
     if mutation == 'no-submit-rearm':
-        sub('queue/mod.rs', call, '            None\n')
+        sub('queue/mod.rs', call, '                None\n')
     elif mutation == 'late-rearm':
-        sub('queue/mod.rs', call, '            None\n')
-        sub('queue/mod.rs', '        self.prune_frontier(other);\n',
-            '        self.prune_frontier(other);\n'
-            '        let render_claim = if render_claim.is_none() { self.backend.provision_render()? } else { None };\n')
+        sub('queue/mod.rs', call, '                None\n')
+        sub('queue/mod.rs', '            self.backend.claim_render()\n', '            self.backend.provision_render()?\n')
+    elif mutation == 'unclaimed-command':
+        sub('queue/mod.rs', '            self.backend.claim_render()\n', '            None\n')
     elif mutation == 'uncharged-rearm':
         sub('runtime/render/prepare.rs', 'Some(client) => client.charging(rearm),', 'Some(_) => rearm(),')
     elif mutation == 'no-lease-check':
@@ -87,13 +88,17 @@ def check(files):
     code = {name: strip(text) for name, text in files.items()}
 
     enqueue = fn_body(code['queue/mod.rs'], 'enqueue') or ''
-    render = enqueue.find('if let Validated::Render')
-    call = enqueue.find('self.backend.provision_render()?')
-    prune = enqueue.find('self.prune_frontier(index)')
-    if call < 0 or render < 0 or not render < call:
-        failures.append('FAIL line 0: queue/mod.rs: enqueue does not re-arm render pools for render commands')
-    elif prune < 0 or call > prune:
-        failures.append('FAIL line 0: queue/mod.rs: enqueue re-arms render pools after it has started to queue')
+    submit = fn_body(code['queue/mod.rs'], 'submit') or ''
+    call, first = submit.find('self.backend.provision_render()?'), submit.find('self.enqueue(')
+    if call < 0 or 'let _armed = if room[Engine::Render.index()] != 0' not in submit:
+        failures.append('FAIL line 0: queue/mod.rs: a submission does not re-arm render pools for its render commands')
+    elif first < 0 or call > first:
+        failures.append('FAIL line 0: queue/mod.rs: the re-arm comes after the submission started to queue')
+    if 'provision_render(' in enqueue:
+        failures.append('FAIL line 0: queue/mod.rs: the re-arm runs per command, after earlier ones were queued')
+    render, claim = enqueue.find('if let Validated::Render'), enqueue.find('self.backend.claim_render()')
+    if claim < 0 or render < 0 or render > claim:
+        failures.append('FAIL line 0: queue/mod.rs: a render command takes no claim on its pool')
 
     new = enqueue.find('Packet::new(')
     if new < 0 or not re.match(r'Packet::new\([^;]*\brender_claim,\s*\)\?;', enqueue[new:]):

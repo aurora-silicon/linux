@@ -611,7 +611,7 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-render-rearm-submit-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['no-submit-rearm', 'late-rearm', 'uncharged-rearm', 'no-lease-check',
+        '--mutation', ['no-submit-rearm', 'late-rearm', 'unclaimed-command', 'uncharged-rearm', 'no-lease-check',
                        'publication-rearms', 'pair-rearms', 'unclaimed-vacate', 'claim-unlocked',
                        'claim-dropped'], []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(

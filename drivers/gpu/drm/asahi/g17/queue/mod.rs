@@ -264,9 +264,9 @@ impl<B: Backend> Queue<B> {
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
-            // The packet holds the claim, so what this re-arms stays armed until the command is
-            // published, and a refusal comes back before anything is queued.
-            self.backend.provision_render()?
+            // The submission re-armed the pool before queueing any command; the packet's own
+            // claim keeps it armed until this command is published.
+            self.backend.claim_render()
         } else {
             None
         };
@@ -676,11 +676,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
             }
-            // The context's lower VA from its first render on, reserved before any command of the
-            // submission is queued: a full range refuses the submission, not a publication.
-            if room[Engine::Render.index()] != 0 {
+            // The context's lower VA from its first render on, and its pool re-armed if pressure
+            // vacated it, before any command of the submission is queued: a full range or the
+            // client's cgroup limit refuses the submission, not a publication. The claim is held
+            // until every command is queued with its own.
+            let _armed = if room[Engine::Render.index()] != 0 {
                 self.backend.reserve_render_window()?;
-            }
+                self.backend.provision_render()?
+            } else {
+                None
+            };
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             let aggregate = if pending.len() > 1 {
