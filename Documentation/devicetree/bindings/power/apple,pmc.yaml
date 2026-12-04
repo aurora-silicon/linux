@@ -381,9 +381,16 @@ patternProperties:
           low-power platform profile is active, the SoC's table applies.
 
       apple,cpg-keepalive-regs:
-        $ref: /schemas/types.yaml#/definitions/uint64-array
-        minItems: 2
-        maxItems: 16
+        $ref: /schemas/types.yaml#/definitions/uint64-matrix
+        minItems: 1
+        maxItems: 8
+        items:
+          items:
+            - description: 64-bit aligned non-zero physical address of the register
+              minimum: 8
+              multipleOf: 8
+            - description: register window size in bytes (at least 8)
+              minimum: 8
         description: |
           Optional pairs of 64-bit physical address and size identifying each
           CPU cluster's CPM CPG keep-alive control register. While the CLPC
