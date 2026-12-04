@@ -958,7 +958,6 @@ gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 	      struct nvkm_clk **pclk)
 {
 	struct gp100_clk *clk;
-	bool allow_reclock;
 
 	clk = kzalloc_obj(*clk);
 	if (!clk)
@@ -968,10 +967,10 @@ gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 	INIT_DELAYED_WORK(&clk->guard_work, gp100_clk_guard_work);
 	*pclk = &clk->base;
 
-	allow_reclock = !!(nvkm_rd32(device, GP100_TRIM_GPC_BCAST_PLM) &
-			   GP100_TRIM_PLM_W_L0) &&
-			gp100_clk_read_sppll0(device) != 0;
-
-	return nvkm_clk_ctor(&gp100_clk, device, type, inst, allow_reclock,
-			     &clk->base);
+	/*
+	 * Defer TRIM PLM and SPPLL0 MMIO reads until gp100_clk_init(), after
+	 * privring initialization; gp100_clk_init() enables allow_reclock only
+	 * once PLM, SPPLL0, and VFE checks succeed.
+	 */
+	return nvkm_clk_ctor(&gp100_clk, device, type, inst, false, &clk->base);
 }
