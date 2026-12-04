@@ -398,16 +398,12 @@ impl<B: Backend> Queue<B> {
             });
         }
         let failure_count = failures.iter().flatten().count();
-        // Each command waits on every input, unless its compute sources take them all over in
-        // firmware.
-        let command_inputs = shared_inputs
-            .filter(|_| {
-                !sources.as_ref().is_some_and(|sources| {
-                    sources.cover(inputs.iter().filter_map(|sync| sync.fence.as_ref()))
-                })
-            })
-            .map(|shared| shared.for_command())
-            .transpose()?;
+        // Each command waits on every input its compute sources do not take over in firmware.
+        let command_inputs = super::sync_input::command_inputs(
+            shared_inputs,
+            inputs.iter().filter_map(|sync| sync.fence.as_ref()),
+            |fence| sources.as_ref().is_some_and(|sources| sources.contains_input(fence)),
+        )?;
         let input_dependencies =
             command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
         let mut dependencies = KVec::with_capacity(

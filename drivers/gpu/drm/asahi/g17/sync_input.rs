@@ -192,6 +192,25 @@ impl Inputs {
     }
 }
 
+/// What one command of a submission waits on for the submission's `inputs` (the fences as
+/// userspace passed them): the list the commands share, or, when its compute sources take some
+/// of them over in firmware (`covered`), a list of its own with the rest. `None`: nothing to wait
+/// for.
+pub(crate) fn command_inputs<'a>(
+    shared: Option<&kernel::sync::Arc<Inputs>>,
+    inputs: impl Iterator<Item = &'a Fence> + Clone,
+    covered: impl Fn(&Fence) -> bool,
+) -> Result<Option<CommandInputs>> {
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    if !inputs.clone().any(|fence| covered(fence)) {
+        return Ok(Some(shared.for_command()?));
+    }
+    // Rare: the sources take over some inputs. Wait on the others only, in a list of its own.
+    Inputs::new(inputs.filter(|fence| !covered(fence)))?.map(|own| own.for_command()).transpose()
+}
+
 /// One command's share of its submission's [`Inputs`].
 pub(crate) struct CommandInputs(kernel::sync::Arc<Inputs>);
 
@@ -341,14 +360,6 @@ impl Sources {
     }
     pub(super) fn contains_input(&self, input: &Fence) -> bool {
         self.inputs.iter().any(|fence| fence.raw() == input.raw())
-    }
-    /// Whether these sources take over all of a submission's `inputs` (as userspace passed them),
-    /// an input that has signalled since needing no wait either. A command they cover waits on
-    /// none of its inputs on the host.
-    pub(super) fn cover<'a>(&self, inputs: impl IntoIterator<Item = &'a Fence>) -> bool {
-        inputs
-            .into_iter()
-            .all(|fence| self.contains_input(fence) || super::job::fence_status(fence) > 0)
     }
     pub(super) fn publication_waits(&self) -> &[Fence] { &self.publication_waits }
     pub(super) fn check(&self) -> Result {
