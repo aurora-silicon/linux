@@ -98,6 +98,7 @@ def main():
         ('m4', 'm4-ext-wake', m4.ext_wake, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-dart-consumer', m4.dart, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-panel-timing', m4.timing, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
+        ('m4', 'm4-abi-panel-split', m4.abi_panel_split, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('boot', 'oslog-events', boot.oslog, ((),), ()),
         ('boot', 'syslog-policy', boot.syslog, ((),), ()),
         ('boot', 'v27-panel-handoff', boot.v27_panel_handoff, ((),), ()),
