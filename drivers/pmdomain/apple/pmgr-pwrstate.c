@@ -839,7 +839,7 @@ static int apple_pmgr_ps_restore_noirq(struct device *dev)
 	 * Leaves only: a parent left on (isp_sys) may carry its firmware's own children,
 	 * which no Linux node describes; the normal sleep goes ahead with it on.
 	 */
-	if (pm_hibernate_restored_cold() != 1 || ps->inherited_on || ps->auto_managed ||
+	if (!pm_hibernate_restored_cold() || ps->inherited_on || ps->auto_managed ||
 	    ps->sleep_driver_owned || !list_empty(&ps->genpd.parent_links) ||
 	    apple_pmgr_ps_in_aon(dev->of_node))
 		return 0;
