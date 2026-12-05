@@ -1841,17 +1841,22 @@ int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_end
 		}
 		s->gate_held = true;
 	}
-	ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
-	if (!ret)
-		ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
-	if (!ret)
-		*mcache_size = get_unaligned_le32(reply + 8);
-	if (!ret)
-		s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
-	if (!ret && e->spill_dsid)
-		ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0, e->spill_dsid);
-	if (!ret && e->spill_dsid)
-		ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
+	if (!e->mcache_ready) {
+		ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
+		if (!ret)
+			ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
+		if (!ret)
+			*mcache_size = get_unaligned_le32(reply + 8);
+		if (!ret)
+			s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
+		if (!ret && e->spill_dsid)
+			ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0,
+						      e->spill_dsid);
+		if (!ret && e->spill_dsid)
+			ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
+	} else {
+		ret = 0;
+	}
 	/* The networks go first: the firmware takes none once the endpoint is set. */
 	if (!ret && e->afpp_size)
 		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, true, e->afpp_dva,
