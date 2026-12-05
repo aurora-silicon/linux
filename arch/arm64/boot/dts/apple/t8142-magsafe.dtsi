@@ -7,7 +7,8 @@
  * and hpm1 it has no interrupts. Its ADT features-supported is <3>, "Power In" only: no
  * liquid detection.
  *
- * Included at the end of the board's USB file, after nub_spmi_a0.
+ * Included at the end of the board's USB file, after nub_spmi_a0. Whether it follows the
+ * system's sleep (apple,sleep-ssps, apple,sleep-ssps-rules) is the board's, as for hpm0/hpm1.
  */
 
 #include <dt-bindings/spmi/spmi.h>
