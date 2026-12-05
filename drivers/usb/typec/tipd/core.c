@@ -1859,7 +1859,8 @@ static void cd321x_resume_work(struct work_struct *work)
 	fault = atomic_xchg(&cd321x->link_event, 0);
 	ready = atomic_xchg(&cd321x->ready_event, 0);
 	restore = atomic_xchg(&cd321x->restore_event, 0);
-	notes = cd321x_pm_notifications(&cd321x->pm, fault, ready, restore);
+	notes = cd321x_pm_notifications(&cd321x->pm, fault, ready, restore,
+					jiffies_to_msecs(jiffies));
 	if (notes & CD321X_PM_FAULT_ACCEPTED)
 		dev_dbg(tps->dev, "revalidating cable after tunnel state change\n");
 	if (notes & CD321X_PM_FAULT_REFUSED)

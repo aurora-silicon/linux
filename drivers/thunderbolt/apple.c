@@ -405,6 +405,12 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
  * within about 0.5 s and restarts the port anyway.
  */
 #define APPLE_CIO_LINK_LOST_MS 3000
+/*
+ * Wait longer than normal host-to-host discovery (~7 s) after a link-lost
+ * restart before checking whether another cycle in the 3-cycle budget is
+ * needed.
+ */
+#define APPLE_CIO_LINK_RECHECK_MS 10000
 #define APPLE_CIO_LINK_LOST_CYCLES 3
 /*
  * Recovery policy: three automatic port cycles per one-minute window, even
@@ -576,6 +582,7 @@ struct apple_dpin_binding;
  * @nhi_boot_completion: Signals completion of the NHI bringup
  * @nhi_boot_status: Status returned by the NHI bringup
  * @tbt_switch: USB4/Thunderbolt switch triggered by the Type-C PD driver
+ * @link_lost_recheck: Re-check for a peer after a link-lost port restart
  */
 struct apple_cio {
 	struct device *dev;
@@ -633,6 +640,7 @@ struct apple_cio {
 	struct ratelimit_state link_lost_limit; /* survives domain rebuilds */
 	u64 link_lost_cycle_activity; /* remote activity of this domain at the last cycle */
 	bool link_lost_restart; /* protected by lock: cycle requested */
+	bool link_lost_recheck; /* protected by lock: re-check after a restart */
 	struct notifier_block pm_notifier;
 	struct notifier_block pm_notifier_check;
 	struct notifier_block reboot_notifier;
@@ -3839,6 +3847,7 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 
 	acio->current_cable_info = 0;
 	acio->resume_link_failed = false;
+	acio->link_lost_recheck = acio->link_lost_restart;
 	acio->link_lost_restart = false;
 	return 0;
 }
@@ -4348,6 +4357,8 @@ static int apple_cio_prepare(struct device *dev)
 	scoped_guard(mutex, &acio->lock) {
 		WRITE_ONCE(acio->resume_link_pending, false);
 		acio->resume_link_failed = false;
+		acio->link_lost_restart = false;
+		acio->link_lost_recheck = false;
 		/* A cycle CD321x did not take up is not carried into this sleep. */
 		acio->resume_recovery_active = false;
 	}
@@ -4525,8 +4536,10 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 	 * current_cable_info will be updated in the start/stop functions
 	 */
 	if (acio->target_cable_info) {
+		bool recheck = acio->link_lost_recheck;
 		int ret;
 
+		acio->link_lost_recheck = false;
 		/* -EHOSTDOWN: CD321x stops retrying a port disabled for good. */
 		if (acio->resume_recovery_failed)
 			return -EHOSTDOWN;
@@ -4541,6 +4554,10 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 			WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
 			mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 					 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
+		} else if (!ret && recheck && !acio->hw->strict_power_cycle) {
+			WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
+			mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+					 msecs_to_jiffies(APPLE_CIO_LINK_RECHECK_MS));
 		}
 		if (ret && apple_cio_recovering(acio)) {
 			acio->resume_recovery_failed = true;

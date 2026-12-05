@@ -2666,7 +2666,7 @@ struct apple_cio {
     unsigned int dpin_count;
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
-    bool resume_link_failed, link_lost_restart;
+    bool resume_link_failed, link_lost_restart, link_lost_recheck;
     void *rtk;
     char *rc_base;
 };
@@ -2734,6 +2734,17 @@ int main(void)
     assert(stop(&sleeps_first, -EIO, APPLE_CIO_AWAKE_FORCE, &acio) == 0);
     assert(!reopens && destroyed == 1 && released == 1 && freed == 1 && errs);
 
+    /* Link-lost restart records a post-start re-check; normal stop clears it. */
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev, .nhi_pdev = &nhi,
+                               .current_cable_info = 0x51, .rtk = &rtk,
+                               .link_lost_restart = true };
+    assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+    assert(!acio.link_lost_restart && acio.link_lost_recheck);
+    acio.current_cable_info = 0x51;
+    acio.rtk = &rtk;
+    assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+    assert(!acio.link_lost_restart && !acio.link_lost_recheck);
+
     puts("PASS: ACIO stop keeps the port or its domains up for a router that does not sleep");
     return 0;
 }
@@ -2762,6 +2773,9 @@ def test_cio_stop(out, acio):
             '\t\tdev_err(acio->dev, "the port stays up',
             'if (false) {\n'
             '\t\tdev_err(acio->dev, "the port stays up'),
+        'cio-stop-drop-link-lost-recheck': (
+            'acio->link_lost_recheck = acio->link_lost_restart;',
+            'acio->link_lost_recheck = false;'),
     }
     cases = {'cio-stop-production': code}
     for name, (old, new) in muts.items():
