@@ -63,7 +63,10 @@ const WQ_SIZE: u32 = 0x500;
 
 mod common;
 mod compute;
+mod preempt_pool;
 mod render;
+
+pub(crate) use compute::PreemptBuf;
 
 fn can_submit_inline(dependencies_ready: bool, previous_status: Option<i32>) -> bool {
     dependencies_ready && previous_status.is_none_or(|status| status != 0)
@@ -311,6 +314,7 @@ pub(crate) struct Queue {
 pub(crate) struct QueueInner {
     dev: AsahiDevRef,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+    preempt_pool: Arc<compute::PreemptPool>,
     buffer: buffer::Buffer::ver,
     gpu_context: Arc<workqueue::GpuContext>,
     notifier_list: Arc<GpuObject<fw::event::NotifierList>>,
@@ -848,6 +852,7 @@ impl Queue::ver {
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
+                preempt_pool: compute::PreemptPool::new()?,
                 gpu_context,
                 buffer,
                 notifier_list: Arc::new(notifier_list, GFP_KERNEL)?,
@@ -1741,6 +1746,7 @@ impl Drop for Queue::ver {
         // dropping one unmaps the user range at once, and the firmware then faults on the
         // next access of the running job and times out. Let the submitted work finish first.
         self.wait_submitted();
+        self.inner.preempt_pool.close();
     }
 }
 
