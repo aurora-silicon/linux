@@ -425,6 +425,35 @@ const struct ave_variant ave_t6050 = {
 };
 
 /*
+ * The M5 (T8142) with the 26.6.2 (25G83) stub: the bootloader preloads TEXT
+ * 0x14c000 and DATA 0x12c000, the sizes of the M4 Pro's 25G83 build. Its
+ * TEXT CRC, boot device, handshake type and command layout have not been
+ * read from the image, so the build binds probe only. The other 25G83 builds
+ * speak the 9003.78.0 command layout; with unqualified_fw set the driver
+ * tries that layout and starts the coprocessor as for the M5's own builds
+ * (device 27, type 27). The loader's per-boot word is assumed at TEXT 0x4224
+ * as in the other 25G83 builds; it only affects the CRC that is reported.
+ */
+static const struct ave_fw_build ave_t8142_25g83_builds[] = {
+	{ "25G83", 0x14c000, 0x12c000, 0, 0x4224 },
+};
+
+static const struct ave_variant ave_t8142_25g83 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t8142_25g83_builds,
+	.build_count = ARRAY_SIZE(ave_t8142_25g83_builds),
+	.boot_device_id = 27,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 27,
+	.lfs_ref_scale = 2,
+	.mbox_idle = 0x118,
+	.unqualified_layout = &ave_layout_9003_78_0,
+};
+
+/*
  * The M5 (T8142) with the macOS 27.0 stub runs the 26A428 build of the
  * firmware compiled for its chip (9013.45.1, the version T6050 runs):
  * TEXT 0x154000 and DATA 0x12c000, TEXT CRC 8a3784bd. The 27.2 stub's build
@@ -458,6 +487,7 @@ static const struct ave_variant ave_t8142 = {
 	.lfs_ref_scale = 2,
 	.text_crc = AVE_FW_TEXT_CRC_T8142_26A428,
 	.mbox_idle = 0x118,
+	.next_build = &ave_t8142_25g83,
 	.boot_qualified = true,
 };
 
