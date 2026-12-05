@@ -37,6 +37,8 @@ enum fw_mode {
 	FW_REPORT_LATE,
 	/* Reports and the clock are driven by the test under the session mutex. */
 	FW_REPORT_PIPELINE,
+	/* IPC_ENDPOINT_SET2 answered with a nonzero status. */
+	FW_ENDPOINT_NAK,
 };
 
 /* A synchronous fake firmware that answers on each doorbell. */
@@ -305,6 +307,13 @@ static void fw_command(struct prog_fw *f, unsigned int ch)
 	case ANE_H16_EXECUTE:
 		f->exec_length = min_t(size_t, length, sizeof(f->exec));
 		memcpy(f->exec, cmd, f->exec_length);
+		break;
+	case ANE_H16_MCACHE_SIZE_GET:
+		put_unaligned_le32(0x300000, cmd + 8);
+		break;
+	case ANE_H16_IPC_ENDPOINT_SET2:
+		if (f->mode == FW_ENDPOINT_NAK)
+			put_unaligned_le16(1, cmd + 6);
 		break;
 	}
 	put_unaligned_le64(length, slot + 8);
@@ -1407,6 +1416,266 @@ static void program_replies_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(request + 8), 0x61);
 	KUNIT_EXPECT_EQ(test, ane_h16_unload_encode(request, 0x10, 0x61), -EINVAL);
 	KUNIT_EXPECT_EQ(test, ane_h16_gate_encode(request, 0xc, 2), -EINVAL);
+}
+
+/*
+ * The ISP peer endpoint on the J616s: SET2 and UNSET2 share the packed body
+ * with u64s at the 4-byte aligned +0x0c and +0x24.
+ */
+static void program_endpoint_encode_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.index = 0,
+		.tx_dva = 0x100002000000,
+		.tx_size = 0x4000,
+		.rx_dva = 0x100002004000,
+		.rx_size = 0x4000,
+		.doorbell = 0x581668000,
+		.doorbell_value = 0x10,
+	};
+	u8 command[ANE_H16_ENDPOINT_SIZE];
+
+	memset(command, 0xa5, sizeof(command));
+	KUNIT_ASSERT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), true, &e), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2a);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 6), (u16)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 0U);
+	/* The ring the engine reads first, then the one it writes. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x0c), 0x100002004000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x14), 0x4000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x18), 0x100002000000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x20), 0x4000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x24), 0x581668000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x2c), 0x10U);
+	KUNIT_ASSERT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), false, &e), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2b);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x24), 0x581668000ULL);
+	KUNIT_EXPECT_EQ(test, ane_h16_endpoint_encode(command, 0x2c, true, &e), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), true, NULL),
+			-EINVAL);
+
+	memset(command, 0xa5, ANE_H16_MCACHE_SIZE);
+	KUNIT_ASSERT_EQ(test, ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x26);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 8), 0U);
+	KUNIT_EXPECT_EQ(test, ane_h16_mcache_encode(command, 0x10), -EINVAL);
+}
+
+/*
+ * The ISP peer endpoint: gating goes off, then MCACHE_SIZE_GET and SET2; it
+ * stays off while the endpoint is set, and goes back on after UNSET2.
+ */
+static void program_peer_endpoint_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_ASSERT_EQ(test, f->count, 3U);
+	KUNIT_EXPECT_EQ(test, f->ids[0], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->values[0], 0U);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_EXPECT_TRUE(test, f->s.peer);
+	KUNIT_EXPECT_TRUE(test, f->s.gate_held);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EBUSY);
+	/* No idle expiry closes the gate under the peer. */
+	KUNIT_EXPECT_EQ(test, ane_h16_session_gate_expire(&f->s), 0);
+	KUNIT_EXPECT_TRUE(test, f->s.gate_held);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_EXPECT_EQ(test, f->ids[3], (u16)ANE_H16_IPC_ENDPOINT_UNSET2);
+	KUNIT_EXPECT_EQ(test, f->ids[4], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->values[4], 1U);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	/* A second unset sends nothing. */
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_EQ(test, f->count, 5U);
+}
+
+/*
+ * With the peer's networks, LOAD_AFPP goes between MCACHE_SIZE_GET and SET2,
+ * and UNLOAD_AFPP after UNSET2, both naming the same buffer.
+ */
+static void program_peer_afpp_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
+		.spill_dsid = 0xe,
+	};
+	struct prog_fw *f = fw_create(test);
+	u8 command[ANE_H16_AFPP_SIZE];
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_MCACHE_DSID_SET);
+	/* The pair count, as the first word after the header. */
+	KUNIT_EXPECT_EQ(test, f->values[2], 2U);
+	KUNIT_EXPECT_EQ(test, f->ids[3], (u16)ANE_H16_LOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[4], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 8U);
+	KUNIT_EXPECT_EQ(test, f->ids[5], (u16)ANE_H16_IPC_ENDPOINT_UNSET2);
+	KUNIT_EXPECT_EQ(test, f->ids[6], (u16)ANE_H16_UNLOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[7], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+
+	memset(command, 0xa5, sizeof(command));
+	KUNIT_ASSERT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), true,
+						  0x100016fc000, 0x90a980), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x205);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x0c), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x10), 0ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x18), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x20), 0x100016fc000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x28), 0x90a980ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x30), 0ULL);
+	KUNIT_ASSERT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), false,
+						  0x100016fc000, 0x90a980), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x206);
+	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), true, 0, 1), -EINVAL);
+
+	/* MCACHE_DSID_SET as the J616s camera start sends it: prefetch 0, spill 0xe. */
+	memset(command, 0xa5, sizeof(command));
+	KUNIT_ASSERT_EQ(test, ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0, 0xe), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2e);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 6), (u16)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x0c), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x10), 3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x14), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x18), 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x1c), 0xeU);
+	KUNIT_EXPECT_EQ(test, ane_h16_dsid_set_encode(command, 0x1c, 0, 0xe), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, 0x30, true, 1, 1), -EINVAL);
+}
+
+/*
+ * With a peer endpoint set and no request waiting, the firmware's reports
+ * are still taken: each unread one holds a firmware command slot.
+ */
+static void program_peer_service_reports_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	for (i = 0; i < 3; i++)
+		fw_report(f, 0x1234 + i, 0x11, 0, 3);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 3ULL);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	/* Taken and acknowledged: nothing is left to serve. */
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 3ULL);
+}
+
+/*
+ * With a peer endpoint set the firmware runs the peer's programs in between:
+ * every request installs its own BAR context (queued), and after the unset the
+ * first one does again.
+ */
+static void program_peer_execute_queued_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), 0);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
+ * A firmware booted again (a recovery) knows no endpoint: unsetting it sends
+ * nothing to the new firmware, which would assert on it.
+ */
+static void program_peer_restart_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+	unsigned int count;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	ane_h16_session_restart(&f->s);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	count = f->count;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_EQ(test, f->count, count);
+}
+
+/* A refused SET2 fails the transport like any refused command: quarantine. */
+static void program_peer_endpoint_refused_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->mode = FW_ENDPOINT_NAK;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EREMOTEIO);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+	/* Nothing more goes to a quarantined firmware, the closing gate neither. */
+	KUNIT_EXPECT_EQ(test, f->count, 3U);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_EQ(test, f->count, 3U);
 }
 
 static void program_deny_list_test(struct kunit *test)
@@ -4952,6 +5221,13 @@ static void program_rpm_s2r_while_parked_test(struct kunit *test)
 }
 
 static struct kunit_case program_cases[] = {
+	KUNIT_CASE(program_endpoint_encode_test),
+	KUNIT_CASE(program_peer_endpoint_test),
+	KUNIT_CASE(program_peer_endpoint_refused_test),
+	KUNIT_CASE(program_peer_afpp_test),
+	KUNIT_CASE(program_peer_service_reports_test),
+	KUNIT_CASE(program_peer_execute_queued_test),
+	KUNIT_CASE(program_peer_restart_test),
 	KUNIT_CASE_SLOW(program_pool_rewind_test),
 	KUNIT_CASE_SLOW(program_pool_resident_test),
 	KUNIT_CASE_SLOW(program_pool_records_reuse_test),
