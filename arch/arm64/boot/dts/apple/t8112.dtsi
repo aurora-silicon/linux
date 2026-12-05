@@ -1601,6 +1601,7 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				apple,output-templates = <0xf 0x00800000>;
 			};
 
 			smc_reboot: reboot {

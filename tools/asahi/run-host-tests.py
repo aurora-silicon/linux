@@ -209,6 +209,9 @@ ASAHI_TESTS = {
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
+    'asahi-residency-accounting-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
+                                   'allow-underflow'), out()),
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.
     'apple-dart-tlb-stall-tests.py': [(['--dtc', '{dtc}'], PASS),
@@ -224,6 +227,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('admit-driver-map', 'map-node-admits', 'commit-prepared-bind',
                                    'commit-bind', 'uncharged-driver-map'), out()),
     'asahi-stats-raw-tests.py': [([], PASS)],
+    'user-subpage-rmap-gfp-tests.py': [([], PASS)]
+        + mutations('--mutation', ('force-nowait', 'prepare-nowait',
+                                   'add-blocking', 'move-blocking'), []),
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
     'pcie-apple-msi-slice-tests.py': [([], PASS)],
@@ -342,6 +348,8 @@ ASAHI_TESTS = {
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
+    'dcp-hdmi-standby-hold-tests.py': [([], PASS)]
+        + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high'), []),
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
                                      'suspend-ignore-borrowed', 'no-fabric',
@@ -488,10 +496,13 @@ ASAHI_TESTS = {
                                    'early-return-skips-finish', 'overwrite-full'), []),
     'g17-kill-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
+    'g17-failed-owner-kill-tests.py': [([], PASS)]
+        + mutations('--mutation', ('guilty-only', 'close-guilty-only'), []),
+    'g17-kill-pending-tests.py': [([], PASS)] + mutations('--mutation', ('page-word',), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
-                                   'open-owed-skipped', 'post-latch-swallowed', 'reserve-fails-pass'), []),
+                                   'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
                                    'class', 'line-end', 'inline-bound', 'kick-bit'), []),
@@ -650,6 +661,12 @@ ASAHI_TESTS = {
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
+    'g17-render-submit-fastpath-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-occupied-set', 'drop-occupied-clear',
+                                   'try-acquire-skips-quarantine',
+                                   'dep-status-uses-fence-clone',
+                                   'status-ignores-terminal',
+                                   'programs-always-heap'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
@@ -763,6 +780,9 @@ ASAHI_TESTS = {
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
