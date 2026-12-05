@@ -111,6 +111,12 @@ struct apple_pmp_report_offsets {
 struct apple_pmp_start;
 struct pmp_floor;
 
+/* A CPU's deferrable sampler while nothing is raised, see pmp_floor_queue(). */
+struct pmp_floor_idle {
+	struct delayed_work work;
+	struct pmp_floor *f;
+};
+
 struct apple_pmp_report {
 	struct device *dev;
 	struct apple_pmp_dram dram;
@@ -1778,7 +1784,10 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_wait_ready);
  * DT's levels, and after a hold time with no demand it writes level 0 with the
  * valid bit. Every exit path (disable, fault, suspend, remove,
  * reboot/shutdown) writes that level 0. While nothing is raised, sampling is
- * deferrable, so an idle system is not woken for it.
+ * deferrable, so an idle system is not woken for it: every online CPU holds a
+ * deferrable sampler, and whichever CPU is running samples. A single
+ * deferrable sampler only runs when its own CPU wakes, so a one-thread burst
+ * on another CPU could run for seconds with the floor down.
  *
  * On T600x the same word goes to every CPU client's entry (the E cluster's
  * and both P clusters'), and no request entry is ever read; the global DVFS
@@ -1816,7 +1825,8 @@ struct pmp_floor {
 	void __iomem *state;	/* DVFS-STATE word 0; words 1-3 follow at 16 bytes */
 	/* Serializes every request write and all state below. */
 	struct mutex lock;
-	struct delayed_work start_work, work, idle_work;
+	struct delayed_work start_work, work;
+	struct pmp_floor_idle __percpu *idle;
 	struct notifier_block reboot_nb;
 	struct ratelimit_state rs;
 	struct pmp_floor_gov gov;
@@ -1854,23 +1864,41 @@ static struct {
 	struct pmp_floor *wake;
 } pmp_floor_gpu = { .lock = __SPIN_LOCK_UNLOCKED(pmp_floor_gpu.lock) };
 
+/* Cancel every CPU's deferrable sampler; true if one was pending. Atomic-safe. */
+static bool pmp_floor_cancel_idle(struct pmp_floor *f)
+{
+	unsigned int cpu;
+	bool pending = false;
+
+	for_each_possible_cpu(cpu)
+		pending |= cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);
+	return pending;
+}
+
 static void pmp_floor_queue(struct pmp_floor *f)
 {
 	unsigned long delay = msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS);
+	unsigned int cpu;
 
 	if (f->stopped || f->suspended || f->faulted || !f->enabled)
 		return;
 	/*
 	 * While the floor is held, sample on time so that it drops on time.
 	 * With nothing held, sampling is deferrable and waits for a CPU that
-	 * wakes anyway; CPU demand needs a running CPU, and a GPU busy edge
-	 * moves it back.
+	 * wakes anyway. A deferrable timer fires only when its own CPU runs,
+	 * so each online CPU holds one: CPU demand is a running CPU, which
+	 * then samples within a period. A GPU busy edge moves it back.
+	 * Already pending samplers stay as they are.
 	 */
 	if (!f->gov.raised) {
 		cancel_delayed_work(&f->work);
-		queue_delayed_work(system_freezable_power_efficient_wq, &f->idle_work, delay);
+		cpus_read_lock();
+		for_each_online_cpu(cpu)
+			queue_delayed_work_on(cpu, system_freezable_power_efficient_wq,
+					      &per_cpu_ptr(f->idle, cpu)->work, delay);
+		cpus_read_unlock();
 	} else {
-		cancel_delayed_work(&f->idle_work);
+		pmp_floor_cancel_idle(f);
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->work, delay);
 	}
 }
@@ -1899,7 +1927,7 @@ void apple_pmp_floor_gpu_activity(bool busy)
 		pmp_floor_gpu.edges++;
 		f = pmp_floor_gpu.wake;
 		/* Not cancel_delayed_work_sync: this may run in atomic context. */
-		if (busy && f && cancel_delayed_work(&f->idle_work))
+		if (busy && f && pmp_floor_cancel_idle(f))
 			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
 					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
 	}
@@ -2139,12 +2167,20 @@ static void pmp_floor_sample(struct pmp_floor *f)
 	}
 }
 
-static void pmp_floor_run(struct pmp_floor *f)
+static void pmp_floor_run(struct pmp_floor *f, bool idle)
 {
+	u64 half = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC / 2;
+
 	mutex_lock(&f->lock);
 	if (!f->stopped && !f->suspended && !f->faulted && f->enabled &&
 	    apple_sleep_pmp_sram_ok()) {
-		pmp_floor_sample(f);
+		/*
+		 * Several running CPUs' samplers expire together; the first
+		 * samples and the others only re-arm, keeping one period.
+		 */
+		if (!idle || f->gov.raised || !f->primed ||
+		    ktime_get_ns() - f->last_ns >= half)
+			pmp_floor_sample(f);
 		pmp_floor_queue(f);
 	}
 	mutex_unlock(&f->lock);
@@ -2152,12 +2188,14 @@ static void pmp_floor_run(struct pmp_floor *f)
 
 static void pmp_floor_work(struct work_struct *work)
 {
-	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, work));
+	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, work), false);
 }
 
 static void pmp_floor_idle_work(struct work_struct *work)
 {
-	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, idle_work));
+	struct pmp_floor_idle *i = container_of(to_delayed_work(work), struct pmp_floor_idle, work);
+
+	pmp_floor_run(i->f, true);
 }
 
 /*
@@ -2262,9 +2300,12 @@ out:
 
 static void pmp_floor_cancel(struct pmp_floor *f)
 {
+	unsigned int cpu;
+
 	cancel_delayed_work_sync(&f->start_work);
 	cancel_delayed_work_sync(&f->work);
-	cancel_delayed_work_sync(&f->idle_work);
+	for_each_possible_cpu(cpu)
+		cancel_delayed_work_sync(&per_cpu_ptr(f->idle, cpu)->work);
 }
 
 /* Stop for good (remove, reboot, shutdown): floor 0, no further sampling. */
@@ -2428,6 +2469,7 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 	struct device_node *pmp;
 	u32 cells[PMP_FLOOR_CELLS_MAX];
 	unsigned long flags;
+	unsigned int cpu;
 	int n, ret;
 	u64 on;
 
@@ -2465,7 +2507,15 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 	ratelimit_set_flags(&f->rs, RATELIMIT_MSG_ON_RELEASE);
 	INIT_DELAYED_WORK(&f->start_work, pmp_floor_start_work);
 	INIT_DELAYED_WORK(&f->work, pmp_floor_work);
-	INIT_DEFERRABLE_WORK(&f->idle_work, pmp_floor_idle_work);
+	f->idle = devm_alloc_percpu(dev, struct pmp_floor_idle);
+	if (!f->idle)
+		return -ENOMEM;
+	for_each_possible_cpu(cpu) {
+		struct pmp_floor_idle *i = per_cpu_ptr(f->idle, cpu);
+
+		INIT_DEFERRABLE_WORK(&i->work, pmp_floor_idle_work);
+		i->f = f;
+	}
 	f->on = on;
 	f->all = rep->offsets->floor_all_clients;
 	f->confirm = rep->offsets->floor_confirm;
