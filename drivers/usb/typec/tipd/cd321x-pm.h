@@ -10,6 +10,13 @@
 
 #define CD321X_RESUME_ATTEMPTS 3
 #define CD321X_LINK_EVENTS 3
+/*
+ * Refill the link-fault revalidation budget after a 30 s window. This keeps
+ * rapid reprobe storms bounded to CD321X_LINK_EVENTS while letting the host
+ * router's 60 s deferred recovery window (APPLE_CIO_LINK_LOST_INTERVAL) run
+ * again without requiring a physical cable replug or racing worker jitter.
+ */
+#define CD321X_LINK_WINDOW_MS 30000
 #define CD321X_ACK_RETRY_MS 500
 #define CD321X_ACK_RETRY_MAX_MS 30000
 #define CD321X_MUX_RETRY_MS 500
@@ -39,6 +46,8 @@ struct cd321x_pm_state {
 	enum cd321x_pm_phase phase;
 	unsigned int attempts_left;
 	unsigned int link_events_left;
+	/* When the current link-event rate window opened, in milliseconds. */
+	unsigned int link_window_ms;
 	/* Non-zero while events may be left unacknowledged: the retry delay. */
 	unsigned int ack_retry_ms;
 	/* Non-zero while a mux that held a change up is retried: the retry delay. */
@@ -56,6 +65,7 @@ struct cd321x_pm_state {
 static inline void cd321x_pm_new_connection(struct cd321x_pm_state *pm)
 {
 	pm->link_events_left = CD321X_LINK_EVENTS;
+	pm->link_window_ms = 0;
 	pm->provider_busy = false;
 }
 
@@ -119,12 +129,22 @@ static inline bool cd321x_pm_resume(struct cd321x_pm_state *pm)
 	return true;
 }
 
-static inline bool cd321x_pm_link_event(struct cd321x_pm_state *pm)
+static inline bool cd321x_pm_link_event(struct cd321x_pm_state *pm,
+					unsigned int now_ms)
 {
 	if (pm->phase == CD321X_PM_INITIALIZING ||
-	    pm->phase == CD321X_PM_PREPARED || pm->phase == CD321X_PM_REMOVED ||
-	    !pm->link_events_left)
+	    pm->phase == CD321X_PM_PREPARED || pm->phase == CD321X_PM_REMOVED)
 		return false;
+
+	if (pm->link_events_left < CD321X_LINK_EVENTS &&
+	    now_ms - pm->link_window_ms >= CD321X_LINK_WINDOW_MS)
+		pm->link_events_left = CD321X_LINK_EVENTS;
+
+	if (!pm->link_events_left)
+		return false;
+
+	if (pm->link_events_left == CD321X_LINK_EVENTS)
+		pm->link_window_ms = now_ms;
 
 	/* Host reprobes must not create an unlimited series of recovery runs. */
 	pm->link_events_left--;
@@ -177,15 +197,16 @@ static inline bool cd321x_pm_restore(struct cd321x_pm_state *pm)
  */
 static inline unsigned int cd321x_pm_notifications(struct cd321x_pm_state *pm,
 						   bool fault, bool ready,
-						   bool restore)
+						   bool restore,
+						   unsigned int now_ms)
 {
 	unsigned int res = 0;
 
 	if (restore && cd321x_pm_restore(pm))
 		res |= CD321X_PM_RESTORE_ACCEPTED;
 	if (fault)
-		res |= cd321x_pm_link_event(pm) ? CD321X_PM_FAULT_ACCEPTED :
-						  CD321X_PM_FAULT_REFUSED;
+		res |= cd321x_pm_link_event(pm, now_ms) ?
+			CD321X_PM_FAULT_ACCEPTED : CD321X_PM_FAULT_REFUSED;
 	if (ready && cd321x_pm_activation_ready(pm))
 		res |= CD321X_PM_READY_ACCEPTED;
 	return res;
