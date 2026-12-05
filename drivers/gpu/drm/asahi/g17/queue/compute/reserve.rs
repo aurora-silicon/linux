@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+
+//! The spare compute backing of one logical queue (owner).
+//!
+//! An owner's compute sets (pool pages and a descriptor ring) are allocated in its SUBMIT ioctl,
+//! charged to its client, and are its own until it closes: a physical queue holds one while the
+//! owner is bound to it, and gives it back here when the queue is taken from the owner. A
+//! publication takes from here and never allocates. A fresh queue also takes a [`Kit`] from here.
+//!
+//! [`Kit`]: super::Kit
+
+use crate::g17::freelist::ComputeCapacity;
+use kernel::prelude::*;
+
+/// Spare pages an owner keeps at most: with more, one is covered by another (pages of one family
+/// are ordered by size, and M5 has two block sizes), and the covered one is freed.
+const PAGES: usize = 4;
+/// Spare descriptor rings an owner keeps at most: one for each compute channel it may hold.
+pub(crate) const RINGS: usize = crate::g17::pairs::COMPUTE_CHANNELS_MAX;
+
+/// Pool pages as a spare: what they can serve.
+pub(crate) trait Capacity {
+    /// Whether these pages serve `required`.
+    fn fits(&self, required: ComputeCapacity) -> bool;
+    /// Whether these pages serve everything `other` serves.
+    fn covers(&self, other: &Self) -> bool;
+}
+
+/// The spares of one owner: pages, descriptor rings and at most one kit.
+pub(crate) struct Spares<P, R, K> {
+    pages: [Option<P>; PAGES],
+    rings: [Option<R>; RINGS],
+    kit: Option<K>,
+}
+
+impl<P: Capacity, R, K> Spares<P, R, K> {
+    pub(crate) fn new() -> Self {
+        Self { pages: Default::default(), rings: Default::default(), kit: None }
+    }
+
+    /// Whether spare pages serve `required`.
+    pub(crate) fn fits(&self, required: ComputeCapacity) -> bool {
+        self.pages.iter().flatten().any(|pages| pages.fits(required))
+    }
+
+    pub(crate) fn has_ring(&self) -> bool {
+        self.rings.iter().any(Option::is_some)
+    }
+
+    pub(crate) fn has_kit(&self) -> bool {
+        self.kit.is_some()
+    }
+
+    /// Whether nothing is spare.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pages.iter().all(Option::is_none) && !self.has_ring() && self.kit.is_none()
+    }
+
+    /// The smallest spare pages that serve `required`: larger ones stay for larger needs.
+    pub(crate) fn take_pages(&mut self, required: ComputeCapacity) -> Option<P> {
+        let pages = &self.pages;
+        let index = (0..PAGES)
+            .filter(|&i| pages[i].as_ref().is_some_and(|p| p.fits(required)))
+            .min_by(|&a, &b| {
+                let (a, b) = (pages[a].as_ref(), pages[b].as_ref());
+                match (a, b) {
+                    (Some(a), Some(b)) if b.covers(a) && !a.covers(b) => core::cmp::Ordering::Less,
+                    (Some(a), Some(b)) if a.covers(b) && !b.covers(a) => core::cmp::Ordering::Greater,
+                    _ => core::cmp::Ordering::Equal,
+                }
+            })?;
+        self.pages[index].take()
+    }
+
+    pub(crate) fn take_ring(&mut self) -> Option<R> {
+        self.rings.iter_mut().find_map(Option::take)
+    }
+
+    pub(crate) fn take_kit(&mut self) -> Option<K> {
+        self.kit.take()
+    }
+
+    /// Keeps `pages`; returns what to free instead: nothing while a slot is free, else spare
+    /// pages another spare (or `pages`) covers, else `pages` itself.
+    pub(crate) fn put_pages(&mut self, pages: P) -> Option<P> {
+        if let Some(slot) = self.pages.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(pages);
+            return None;
+        }
+        let covered = |i: usize| {
+            let Some(candidate) = self.pages[i].as_ref() else { return false };
+            pages.covers(candidate)
+                || (0..PAGES).any(|j| j != i && self.pages[j].as_ref().is_some_and(|p| p.covers(candidate)))
+        };
+        match (0..PAGES).find(|&i| covered(i)) {
+            Some(i) => self.pages[i].replace(pages),
+            None => Some(pages),
+        }
+    }
+
+    /// Keeps `ring`; returns it if every slot is taken.
+    pub(crate) fn put_ring(&mut self, ring: R) -> Option<R> {
+        match self.rings.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => {
+                *slot = Some(ring);
+                None
+            }
+            None => Some(ring),
+        }
+    }
+
+    /// Keeps `kit`; returns it if one is kept already.
+    pub(crate) fn put_kit(&mut self, kit: K) -> Option<K> {
+        if self.kit.is_some() {
+            return Some(kit);
+        }
+        self.kit = Some(kit);
+        None
+    }
+
+    /// Takes some spares out, for freeing: one each of pages, ring and kit at most. None once
+    /// nothing is spare.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn take_any(&mut self) -> Option<(Option<P>, Option<R>, Option<K>)> {
+        let item = (self.pages.iter_mut().find_map(Option::take), self.take_ring(), self.kit.take());
+        (item.0.is_some() || item.1.is_some() || item.2.is_some()).then_some(item)
+    }
+
+    /// Takes everything out, for freeing.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn take_all(&mut self) -> Self {
+        core::mem::replace(self, Self::new())
+    }
+}
+
+#[kunit_tests(asahi_g17_compute_reserve)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Test items freed so far. KUnit runs a suite's cases one after another.
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Pages of `0` blocks; `1` tells sizes that do not compare apart (M5's two block sizes).
+    struct Pages(usize, u8);
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl Capacity for Pages {
+        fn fits(&self, required: ComputeCapacity) -> bool {
+            matches!(required, ComputeCapacity::Blocks(blocks) if self.1 == 0 && self.0 >= blocks)
+        }
+        fn covers(&self, other: &Self) -> bool {
+            self.1 == other.1 && self.0 >= other.0
+        }
+    }
+    struct Ring;
+    impl Drop for Ring {
+        fn drop(&mut self) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    struct Kit;
+    impl Drop for Kit {
+        fn drop(&mut self) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    type Test = Spares<Pages, Ring, Kit>;
+
+    fn freed() -> usize {
+        FREED.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn moving_spares_frees_nothing() {
+        let before = freed();
+        let mut spares = Test::new();
+        assert!(spares.is_empty());
+        assert!(spares.put_pages(Pages(21, 0)).is_none());
+        assert!(spares.put_ring(Ring).is_none());
+        assert!(spares.put_kit(Kit).is_none());
+        assert!(spares.fits(ComputeCapacity::Blocks(21)) && spares.has_ring() && spares.has_kit());
+        assert!(!spares.fits(ComputeCapacity::Blocks(22)));
+        let (pages, ring, kit) = (spares.take_pages(ComputeCapacity::Blocks(21)), spares.take_ring(),
+            spares.take_kit());
+        assert!(pages.is_some() && ring.is_some() && kit.is_some());
+        assert!(spares.is_empty());
+        // Back again, as a queue taken from its owner gives them back: still nothing freed.
+        assert!(spares.put_pages(pages.unwrap()).is_none());
+        assert!(spares.put_ring(ring.unwrap()).is_none());
+        assert!(spares.put_kit(kit.unwrap()).is_none());
+        assert_eq!(freed(), before);
+        drop(spares);
+        // Each spare is freed once.
+        assert_eq!(freed(), before + 3);
+    }
+
+    #[test]
+    fn the_smallest_fitting_pages_are_taken() {
+        let mut spares = Test::new();
+        for blocks in [30, 21, 24] {
+            assert!(spares.put_pages(Pages(blocks, 0)).is_none());
+        }
+        assert_eq!(spares.take_pages(ComputeCapacity::Blocks(22)).map(|p| p.0), Some(24));
+        assert_eq!(spares.take_pages(ComputeCapacity::Blocks(31)).map(|p| p.0), None);
+        assert_eq!(spares.take_pages(ComputeCapacity::Blocks(21)).map(|p| p.0), Some(21));
+        assert_eq!(spares.take_pages(ComputeCapacity::Blocks(21)).map(|p| p.0), Some(30));
+        assert!(spares.is_empty());
+    }
+
+    #[test]
+    fn a_full_owner_frees_only_covered_pages() {
+        let mut spares = Test::new();
+        // Two sizes that do not compare apart, two of each.
+        for pages in [Pages(21, 0), Pages(21, 1), Pages(24, 1), Pages(30, 0)] {
+            assert!(spares.put_pages(pages).is_none());
+        }
+        // Full: a covered spare goes, never one that serves a need nothing else serves.
+        let freed = spares.put_pages(Pages(40, 0)).unwrap();
+        // Never one that serves a need nothing else serves.
+        assert!(freed.1 == 0 || freed.0 == 21);
+        assert!(spares.fits(ComputeCapacity::Blocks(40)));
+        // Pages a spare covers are themselves what goes.
+        let freed = spares.put_pages(Pages(21, 1)).unwrap();
+        assert_eq!((freed.0, freed.1), (21, 1));
+        assert!(spares.put_ring(Ring).is_none() && spares.put_ring(Ring).is_none()
+            && spares.put_ring(Ring).is_none());
+        // Rings beyond the channels are freed.
+        assert!(spares.put_ring(Ring).is_some());
+        assert!(spares.put_kit(Kit).is_none() && spares.put_kit(Kit).is_some());
+    }
+
+    #[test]
+    fn taking_all_frees_each_spare_once() {
+        let mut spares = Test::new();
+        assert!(spares.put_pages(Pages(21, 0)).is_none());
+        assert!(spares.put_ring(Ring).is_none());
+        let before = freed();
+        let all = spares.take_all();
+        assert!(spares.is_empty());
+        assert_eq!(freed(), before);
+        drop(all);
+        assert_eq!(freed(), before + 2);
+        drop(spares);
+        assert_eq!(freed(), before + 2);
+    }
+}

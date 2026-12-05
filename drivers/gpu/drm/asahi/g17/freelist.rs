@@ -11,7 +11,7 @@ use super::fw::freelist::*;
 use super::fw::initdata::{FreeListArgs, FreeListClass, FreeListControl, FREE_LIST_BLOCK_PAGES, FREE_LIST_BLOCK_SIZE};
 use super::object::{Allocator, CpuMap, KernelObject};
 use crate::mmu;
-use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kernel::{
     new_mutex,
     prelude::*,
@@ -268,6 +268,89 @@ enum PageLayout {
     M5(super::fw::m5::pool::PoolGeometry),
 }
 
+/// A span of the lower pool region that one free-list backing is placed in
+/// ([`mmu::Uat::reserve_lower_window`]). Giving one back may let a refused
+/// placement fit ([`lower_pressure`]).
+pub(crate) struct Window(mmu::LowerWindow);
+
+impl Window {
+    /// The span for backing of `size` bytes and its guard page.
+    pub(crate) fn reserve(uat: &mmu::Uat, size: usize) -> Result<Self> {
+        let span = size.checked_add(mmu::UAT_PGSZ).ok_or(EOVERFLOW)? as u64;
+        uat.reserve_lower_window(span).map(Self).map_err(|error| {
+            if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
+        })
+    }
+    /// A render pool's window for `blocks`.
+    pub(crate) fn render(uat: &mmu::Uat, blocks: usize) -> Result<Self> {
+        Self::reserve(uat, Self::render_bytes(blocks)?)
+    }
+    fn render_bytes(blocks: usize) -> Result<usize> {
+        blocks.checked_mul(FREE_LIST_BLOCK_SIZE).and_then(|bytes| bytes.checked_add(TABLE_SIZE)).ok_or(EOVERFLOW)
+    }
+    pub(crate) fn range(&self) -> core::ops::Range<u64> {
+        self.0.range()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        LOWER_FREED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// How a NEO GPU's lower dynamic range is split at boot ([`mmu::Uat::split_lower_window`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LowerSplit {
+    /// The band at the end of the range for the small lower objects bound to queue identities.
+    pub(super) fixed_bytes: u64,
+    /// Base render pool windows the rest holds while no owner computes.
+    pub(super) windows: u64,
+}
+
+/// The small canonical lower objects that belong to hardware queue identities stay with them until
+/// the firmware stops, past the queue that made them, so their band is the bound of what the QIDs
+/// allow: the render pairs, each with two kick rings and a current and a prepared graph; the
+/// retired bindings; and the compute QIDs render leaves (`kick::render_reserve`) with their kits.
+/// Nothing in it depends on how many queues exist. The rest of `range` bytes is shared as it is
+/// used: render windows at a context's first render, compute windows, and computing owners'
+/// budgets ([`owner_lower_bytes`]). ENOSPC if not even one base render pool window (from the
+/// GPU's cores and clusters) fits beside the band.
+pub(super) fn split_lower(
+    range: u64,
+    qid_floor: usize,
+    active_cores: u32,
+    clusters: u32,
+    operand_bytes: usize,
+) -> Result<LowerSplit> {
+    use super::queue::compute::KIT_LOWER_BYTES;
+    let qids = super::kick::QID_COUNT.checked_sub(qid_floor).ok_or(EINVAL)?;
+    let pairs = qids / 2;
+    let compute_qids = qids.saturating_sub(super::kick::render_reserve(0));
+    let kit = KIT_LOWER_BYTES + operand_bytes + mmu::UAT_PGSZ;
+    // A written render kick ring stays with its published QID until the firmware stops, so the
+    // pairs bound those. shortcut: storage of a ring retired before it published is reused only by
+    // its VM or a closed one (`kick::RenderRings::take`), so each open VM may keep its own peak of
+    // it, which is not counted here; count it once that stock has a device-wide bound.
+    let fixed_bytes = (pairs * 2 * super::fw::kick::KICK_RING_SIZE
+        + (2 * pairs + super::runtime::RETIRED_BINDINGS) * super::queue::render::GRAPH_LOWER_BYTES
+        + compute_qids * kit) as u64;
+    let blocks = super::fw::render_rt::base_blocks(active_cores, clusters)?;
+    let window = (TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
+    let windows = range.checked_sub(fixed_bytes).ok_or(ENOSPC)? / window;
+    if windows == 0 {
+        return Err(ENOSPC);
+    }
+    Ok(LowerSplit { fixed_bytes, windows })
+}
+
+/// A computing owner's small lower objects at most: its descriptor ring and spares, and a spare
+/// kit. Taken from the band at its first compute SUBMIT and held until it closes.
+pub(super) fn owner_lower_bytes(operand_bytes: usize) -> u64 {
+    use super::queue::compute::{reserve::RINGS, DESCRIPTOR_RING_LOWER_BYTES, KIT_LOWER_BYTES};
+    ((1 + RINGS) * DESCRIPTOR_RING_LOWER_BYTES + KIT_LOWER_BYTES + operand_bytes + mmu::UAT_PGSZ) as u64
+}
+
 /// Free-list backing is by far the largest user of the shared lower GPU VA
 /// window, and placing it populates every page before the window is searched.
 /// After a refused placement, builders waiting for capacity would allocate and
@@ -328,32 +411,47 @@ pub(crate) struct Pages {
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
+    /// A NEO compute backing's own window, given back after the backing is unmapped. A render
+    /// backing is placed in its pool's window instead ([`RenderPool`]).
+    _window: Option<Window>,
 }
-impl Drop for Pages {
-    fn drop(&mut self) {
-        LOWER_FREED.fetch_add(1, Ordering::AcqRel);
+impl super::queue::compute::reserve::Capacity for Pages {
+    fn fits(&self, required: ComputeCapacity) -> bool {
+        self.fits_capacity(required)
+    }
+    fn covers(&self, other: &Self) -> bool {
+        match (self.layout, other.layout) {
+            (PageLayout::Neo { blocks, .. }, PageLayout::Neo { blocks: other, .. }) => blocks >= other,
+            (PageLayout::M5(geometry), PageLayout::M5(other)) =>
+                geometry.block_bytes() == other.block_bytes() && geometry.blocks >= other.blocks,
+            _ => false,
+        }
     }
 }
+
 impl Pages {
+    /// Compute backing in a window of its own, reserved before any page is allocated.
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
-        let backing = place_lower(size, || {
-            alloc.lower(
-                size,
-                mmu::UAT_PGSZ as u64,
-                mmu::PROT_GPU_SHARED_RW,
-                CpuMap::WriteCombined,
-            )
-        })?;
-        Self::from_backing(backing, blocks, runs)
+        let window = place_lower(size, || Window::reserve(alloc.uat, size))?;
+        let backing = alloc.lower_in(
+            window.range(),
+            size,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_SHARED_RW,
+            CpuMap::WriteCombined,
+        )?;
+        Self::from_backing(backing, blocks, runs, Some(window))
     }
-    fn from_backing(mut backing: KernelObject, blocks: usize, runs: RunLayout) -> Result<Self> {
+    fn from_backing(mut backing: KernelObject, blocks: usize, runs: RunLayout,
+        window: Option<Window>) -> Result<Self> {
         let base = backing.gpu_va();
         backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
         Ok(Self {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
+            _window: window,
         })
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
@@ -394,8 +492,9 @@ impl Pages {
         let (backing, charge) = match client {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size as u64)?;
-                let backing = alloc.lower_user_charged(size, mmu::UAT_PGSZ as u64,
-                    mmu::PROT_GPU_SHARED_RW)?;
+                let backing = client.charging(|| alloc.lower_user_charged(
+                    size, mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW,
+                ))?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (backing, Some(charge))
@@ -403,7 +502,7 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge };
+        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge, _window: None };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -455,6 +554,19 @@ impl Pages {
             _ => false,
         }
     }
+    /// Writes the tables of fresh backing again, for reuse by the owner that gave this backing
+    /// back. The caller has seen the firmware consume the pool's release.
+    pub(crate) fn reset(&mut self) -> Result {
+        match self.layout {
+            PageLayout::Neo { blocks, runs } => {
+                let base = self.backing.gpu_va();
+                self.backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
+            }
+            PageLayout::M5(_) => self.populate_m5()?,
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
     fn is_m5(&self) -> bool { matches!(self.layout, PageLayout::M5(_)) }
     pub(crate) fn page_list_va(&self) -> u64 { self.backing.gpu_va() }
     fn run_list_va(&self) -> u64 {
@@ -497,16 +609,6 @@ impl Pages {
     }
 }
 
-/// What one render pool of the smallest size takes of the shared lower
-/// window, with its guard.
-pub(crate) const RENDER_POOL_SPAN: u64 =
-    (TABLE_SIZE + RENDER_BLOCKS * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
-
-// The A18 Pro's shared pool window holds the smallest render pool for every execution context.
-const _: () = assert!(
-    crate::hw::t8140::dynamic::WIDE_LOWER.end - crate::hw::t8140::dynamic::WIDE_LOWER.start
-        >= crate::mmu::MAX_EXECUTION_CONTEXTS as u64 * RENDER_POOL_SPAN
-);
 
 /// Pool-object identities are independent of recycled firmware IDs and VAs.
 static RENDER_POOL_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -517,40 +619,44 @@ pub(crate) struct RenderBacking {
     _client: mmu::KernelMapping,
     _global: Option<mmu::KernelMapping>,
     pages: Pages,
+    /// A NEO pool's window, kept until this backing, also a vacated one still to be dropped, is
+    /// unmapped from it.
+    _window: Option<Arc<Window>>,
 }
 
 impl RenderBacking {
     fn into_pages(self) -> Pages {
-        let Self { _client, _global, pages } = self;
+        let Self { _client, _global, pages, _window } = self;
         drop(_client);
         drop(_global);
         pages
     }
-    /// Fresh populated backing, built without the device mutex.
+    /// Fresh populated backing in the pool's `window`, built without the device mutex.
     pub(crate) fn new(
         alloc: &Allocator<'_>,
         render_global: &mmu::Vm,
         client: &mmu::Vm,
         blocks: usize,
+        window: &Arc<Window>,
     ) -> Result<Self> {
         if blocks < RENDER_BLOCKS || blocks > PAGE_LIST_SIZE / (FREE_LIST_BLOCK_PAGES as usize * 8) {
             return Err(EINVAL);
         }
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
-        let (backing, [global, client]) = place_lower(size, || {
-            alloc.lower_with_aliases(
-                size,
-                mmu::UAT_PGSZ as u64,
-                mmu::PROT_GPU_SHARED_RW,
-                CpuMap::WriteCombined,
-                [render_global, client],
-            )
-        })?;
-        let pages = Pages::from_backing(backing, blocks, RunLayout::Render)?;
+        let (backing, [global, client]) = alloc.lower_with_aliases(
+            window.range(),
+            size,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_SHARED_RW,
+            CpuMap::WriteCombined,
+            [render_global, client],
+        )?;
+        let pages = Pages::from_backing(backing, blocks, RunLayout::Render, None)?;
         Ok(Self {
             _client: client,
             _global: Some(global),
             pages,
+            _window: Some(window.clone()),
         })
     }
     /// Fresh M5 backing, aliased into the client VM only: M5 firmware uses
@@ -559,7 +665,7 @@ impl RenderBacking {
         geometry: super::fw::m5::pool::PoolGeometry) -> Result<Self> {
         let mut pages = Pages::m5(alloc, geometry, client.memory_client())?;
         let client = pages.map_client(client)?;
-        Ok(Self { _client: client, _global: None, pages })
+        Ok(Self { _client: client, _global: None, pages, _window: None })
     }
 }
 
@@ -596,12 +702,35 @@ pub(crate) struct RenderPool {
     client_residency: Option<Arc<mmu::ResidencyGate>>,
     /// The one VM (`mmu::Vm::id`) this pool's backing is aliased into.
     client_vm: u64,
+    /// Render commands between their SUBMIT and their drop ([`RenderClaim`]): while any, the
+    /// backing is not vacated.
+    claims: AtomicU32,
     control: KernelObject,
     state: KernelObject,
     served: AtomicBool,
     serial: u64,
     id: RenderId,
     layout: PageLayout,
+    /// The NEO pool's span of lower VA, reserved with its context: every backing, the first and
+    /// each re-armed one, is placed there, so arming never competes for VA.
+    window: Option<Arc<Window>>,
+}
+
+/// One render command of the pool's context, from its SUBMIT, which re-arms a vacated pool, until
+/// the command is dropped. While any is held, the pool's backing stays ([`RenderPool::vacate`]),
+/// so publication only takes it.
+pub(crate) struct RenderClaim(Arc<RenderPool>);
+
+impl RenderClaim {
+    pub(crate) fn pool(&self) -> &Arc<RenderPool> {
+        &self.0
+    }
+}
+
+impl Drop for RenderClaim {
+    fn drop(&mut self) {
+        self.0.claims.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Keeps both a physical identity and its logical pool alive during use.
@@ -632,17 +761,18 @@ impl RenderPool {
         client: &mmu::Vm,
         blocks: usize,
         reserved: Option<&Mutex<Option<RenderId>>>,
+        window: &Arc<Window>,
     ) -> Result<Self> {
         let fresh = match reserved {
             Some(reserved) if reserved.lock().is_some() => None,
             _ => Some(RenderId::new(ids)?),
         };
-        let backing = RenderBacking::new(alloc, render_global, client, blocks)?;
+        let backing = RenderBacking::new(alloc, render_global, client, blocks, window)?;
         let id = match fresh.or_else(|| reserved.and_then(|reserved| reserved.lock().take())) {
             Some(id) => id,
             None => RenderId::new(ids)?,
         };
-        Self::with_backing(alloc, id, client, backing)
+        Self::with_backing(alloc, id, client, backing, window.clone())
     }
 
     /// Explicit initial geometry; allocation policy remains with the caller.
@@ -660,13 +790,13 @@ impl RenderPool {
         let serial = RENDER_POOL_SERIAL.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
             |value| value.checked_add(1)).map_err(|_| EOVERFLOW)? + 1;
         Ok(Self { storage, epoch: AtomicU64::new(0), client_residency: client.residency_gate(),
-            client_vm: client.id(),
+            client_vm: client.id(), claims: AtomicU32::new(0),
             control, state, served: AtomicBool::new(true), serial, id,
-            layout: PageLayout::M5(geometry) })
+            layout: PageLayout::M5(geometry), window: None })
     }
 
     fn with_backing(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        backing: RenderBacking) -> Result<Self> {
+        backing: RenderBacking, window: Arc<Window>) -> Result<Self> {
         let layout = backing.pages.layout;
         let address = backing.pages.page_list_va();
         let run_list_va = backing.pages.run_list_va();
@@ -712,12 +842,14 @@ impl RenderPool {
             epoch: AtomicU64::new(0),
             client_residency: client.residency_gate(),
             client_vm: client.id(),
+            claims: AtomicU32::new(0),
             control,
             state,
             served: AtomicBool::new(false),
             serial,
             id,
             layout,
+            window: Some(window),
         })
     }
 
@@ -736,12 +868,25 @@ impl RenderPool {
     /// pool's free-list release consumed, so no firmware reference remains; the
     /// next staging requires a re-armed backing. The caller drops the result
     /// after releasing the device mutex.
+    /// A claimed pool keeps its backing ([`RenderClaim`]).
     pub(crate) fn vacate(&self) -> Option<RenderBacking> {
-        let backing = self.storage.backing.lock().take();
+        let mut backing = self.storage.backing.lock();
+        if self.claims.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let backing = backing.take();
         if backing.is_some() {
             self.storage.page_list.store(0, Ordering::Release);
         }
         backing
+    }
+    /// Claims the backing for a render command ([`RenderClaim`]). Taken under the backing lock,
+    /// so a [`Self::vacate`] either finished before it, leaving the pool vacant for the caller to
+    /// re-arm, or keeps the backing.
+    pub(crate) fn claim(self: &Arc<Self>) -> RenderClaim {
+        let _backing = self.storage.backing.lock();
+        self.claims.fetch_add(1, Ordering::AcqRel);
+        RenderClaim(self.clone())
     }
     /// Installs fresh backing into a vacant pool, unless another caller did.
     /// The next staging rewrites the control header and descriptor row for it
@@ -793,7 +938,8 @@ impl RenderPool {
                 if !self.vacant() {
                     return Ok(());
                 }
-                return self.rearm(RenderBacking::new(alloc, render_global, client, blocks)?);
+                let window = self.window.as_ref().ok_or(EINVAL)?;
+                return self.rearm(RenderBacking::new(alloc, render_global, client, blocks, window)?);
             }
         };
         let mut backing = self.storage.backing.lock();
@@ -802,7 +948,7 @@ impl RenderPool {
         let fresh = if let Some(mut pages) = spare {
             pages.reset_for_client()?;
             let alias = pages.map_client(client)?;
-            RenderBacking { _client: alias, _global: None, pages }
+            RenderBacking { _client: alias, _global: None, pages, _window: None }
         } else {
             RenderBacking::m5(alloc, client, geometry)?
         };
@@ -1043,6 +1189,23 @@ impl Submitted<'_> {
 /// that VM's work, so a view of it in another VM is refused
 /// ([`Self::map_client`]). Another VM gets the queue only after the backing
 /// was given back and fresh, zeroed backing installed ([`Self::rearm`]).
+/// The control and state objects of a compute pool, allocated before a QID is reserved for it.
+pub(crate) struct PoolObjects {
+    control: KernelObject,
+    state: KernelObject,
+}
+impl PoolObjects {
+    pub(crate) fn new(alloc: &Allocator<'_>) -> Result<Self> {
+        let object = || alloc.kernel(
+            CONTROL_SIZE,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_FW_SHARED_RW,
+            CpuMap::WriteCombined,
+        );
+        Ok(Self { control: object()?, state: object()? })
+    }
+}
+
 pub(crate) struct ComputePool {
     pages: Option<Pages>,
     /// The VM (`mmu::Vm::id`) the backing serves, from its first client view
@@ -1059,33 +1222,22 @@ impl ComputePool {
         self.pages.as_ref().is_some_and(|pages| pages.fits_capacity(required))
     }
 
-    /// A pool at the admitted capacity, in the capacity's family format.
-    pub(crate) fn new(alloc: &Allocator<'_>, qid: u8, required: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
-        if qid > super::fw::kick::QID_MAX {
-            return Err(EINVAL);
-        }
-        let pages = Pages::for_compute(alloc, required, client)?;
-        let m5 = pages.is_m5();
-        Self::with_pages(alloc, qid, m5, pages)
-    }
-    fn with_pages(alloc: &Allocator<'_>, qid: u8, m5: bool, pages: Pages) -> Result<Self> {
-        let id = u16::from(qid) + 1;
-        let mut control = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        let state = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        Self::initialize_control(&mut control, &pages, id, state.gpu_va(), [0; 8])?;
+    /// Binds `objects` and `pages` to the pool slot of `qid`: stores only.
+    pub(crate) fn prepare(objects: &mut PoolObjects, qid: u8, pages: &Pages) -> Result {
+        if qid > super::fw::kick::QID_MAX { return Err(EINVAL); }
+        Self::initialize_control(&mut objects.control, pages, Self::slot(qid), objects.state.gpu_va(), [0; 8])?;
         fence(Ordering::SeqCst);
-        Ok(Self { pages: Some(pages), client_vm: 0, control, state, id, m5 })
+        Ok(())
+    }
+
+    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages, client_vm: u64) -> Self {
+        let PoolObjects { control, state } = objects;
+        let m5 = pages.is_m5();
+        Self { pages: Some(pages), client_vm, control, state, id: Self::slot(qid), m5 }
+    }
+    /// The pool slot (buffer slot) of `qid`'s pool.
+    pub(crate) fn slot(qid: u8) -> u16 {
+        u16::from(qid) + 1
     }
     fn initialize_control(control: &mut KernelObject, pages: &Pages, id: u16,
         submitted: u64, completed: [u8; 8]) -> Result {
@@ -1482,6 +1634,32 @@ impl RenderIds {
 #[kunit_tests(asahi_g17_render_id_capacity)]
 mod capacity_tests {
     use super::*;
+
+    /// Each split of the lower dynamic range keeps the band for the queue-identity objects and room
+    /// for base render pool windows beside it, for GPU shapes that use it.
+    #[test]
+    fn lower_split_keeps_room_for_windows() {
+        use crate::hw::t8140::dynamic::{LOWER, WIDE_LOWER};
+        // (range, QID floor, active cores, clusters, operand state bytes, band bytes, base windows)
+        for (range, floor, cores, clusters, operand, band, windows) in [
+            (LOWER, 32, 20, 2, 0x44000, 124_125_184, 40),
+            (LOWER, 0, 20, 2, 0x44000, 159_252_480, 39),
+            (WIDE_LOWER, 0, 6, 1, 0x14000, 143_917_056, 67),
+            (WIDE_LOWER, 32, 40, 4, 0x80000, 135_430_144, 25),
+        ] {
+            let bytes = range.end - range.start;
+            let split = split_lower(bytes, floor, cores, clusters, operand).unwrap();
+            assert_eq!(split, LowerSplit { fixed_bytes: band, windows });
+            let blocks = super::super::fw::render_rt::base_blocks(cores, clusters).unwrap();
+            let window = (TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
+            assert!(split.windows * window + split.fixed_bytes <= bytes);
+            assert!((split.windows + 1) * window + split.fixed_bytes > bytes);
+        }
+        // A range without room for one window beside the band refuses the probe.
+        assert_eq!(split_lower(64 << 20, 32, 20, 2, 0x44000), Err(ENOSPC));
+        // An M4 Pro owner: four descriptor rings and a kit.
+        assert_eq!(owner_lower_bytes(0x44000), 2_686_976);
+    }
 
     #[test]
     fn rejected_pool_construction_returns_all_render_ids() {

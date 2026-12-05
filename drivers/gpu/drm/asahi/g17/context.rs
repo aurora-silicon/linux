@@ -8,7 +8,7 @@
 
 mod identity;
 use super::{
-    freelist::{RenderId, RenderIds, RenderPool},
+    freelist::{RenderClaim, RenderId, RenderIds, RenderPool, Window},
     fw::{context as fw, queue::Policy},
     object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject, ReturnMark},
     status::VmStatus,
@@ -251,6 +251,24 @@ impl Kill {
     }
 }
 
+/// One compute command of an owner, from before its SUBMIT provisions the owner's compute backing
+/// until the command is dropped. While any is held, what the owner was given back for its
+/// publications is kept for them ([`Context::compute_claimed`]).
+pub(crate) struct ComputeClaim(Arc<Context>);
+
+impl ComputeClaim {
+    pub(crate) fn new(context: &Arc<Context>) -> Self {
+        context.compute_claims.fetch_add(1, Ordering::AcqRel);
+        Self(context.clone())
+    }
+}
+
+impl Drop for ComputeClaim {
+    fn drop(&mut self) {
+        self.0.compute_claims.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct Context {
     /// The GPU runs the M5 firmware's protocol.
     m5: bool,
@@ -276,6 +294,9 @@ pub(crate) struct Context {
     /// Advisory count of bound compute channels: publication still checks the physical binding
     /// under the device mutex. Zero skips an inline attempt known to need admission.
     compute_bindings: AtomicU32,
+    /// This owner's compute commands from before their SUBMIT provisioned them until they are
+    /// dropped ([`ComputeClaim`]): while there are any, the owner's spare compute backing stays.
+    compute_claims: AtomicU32,
     /// Shared monotonic compute completion ordinal / submit sequence across an M5 multi-channel
     /// context's physical compute queues.
     compute_ordinal: AtomicU32,
@@ -309,6 +330,13 @@ pub(crate) struct Context {
     /// ([`super::fw::Variant::render_id_at_create`]), until its render pool takes it over or
     /// the closed context is reclaimed.
     render_id: Arc<Mutex<Option<RenderId>>>,
+    /// The NEO render pool's span of lower VA for `render_blocks`, reserved by the context's first
+    /// render SUBMIT ([`Self::reserve_render_window`]) and kept until the context goes: the pool
+    /// places every backing there ([`RenderPool::new`]). `None` before that, and on M5.
+    render_window: Arc<Mutex<Option<Arc<Window>>>>,
+    /// The NEO owner's share of the lower band for its compute objects, taken at its first compute
+    /// SUBMIT ([`Self::reserve_compute_budget`]) and kept until it goes.
+    compute_budget: Arc<Mutex<Option<mmu::LowerBudget>>>,
     render_blocks: AtomicUsize,
     /// Timestamp pages of retired compute commands, mapped in this context's VM.
     compute_timestamps: Arc<super::completion::ComputeTimestampCache>,
@@ -411,6 +439,8 @@ impl Context {
             GFP_KERNEL,
         )?;
         let render = Arc::pin_init(new_mutex!(None, "G17 context private memory"), GFP_KERNEL)?;
+        let render_window = Arc::pin_init(new_mutex!(None, "G17 context render window"), GFP_KERNEL)?;
+        let compute_budget = Arc::pin_init(new_mutex!(None, "G17 context compute budget"), GFP_KERNEL)?;
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
@@ -431,6 +461,7 @@ impl Context {
             closed_generation: AtomicU64::new(u64::MAX),
             closed_for_open_client: AtomicBool::new(false),
             compute_bindings: AtomicU32::new(0),
+            compute_claims: AtomicU32::new(0),
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
             render_active: AtomicU32::new(0),
@@ -450,6 +481,8 @@ impl Context {
             exposure,
             render,
             render_id,
+            render_window,
+            compute_budget,
             render_blocks: AtomicUsize::new(super::fw::freelist::RENDER_BLOCKS),
             compute_timestamps: super::completion::ComputeTimestampCache::new()?,
             policy,
@@ -475,6 +508,10 @@ impl Context {
         if !self.render_seen.load(Ordering::Relaxed) {
             self.render_seen.store(true, Ordering::Release);
         }
+    }
+    /// Whether a compute command of this owner holds a [`ComputeClaim`].
+    pub(crate) fn compute_claimed(&self) -> bool {
+        self.compute_claims.load(Ordering::Acquire) != 0
     }
     /// Active (published and unretired) render count for this context.
     pub(crate) fn render_active(&self) -> u32 {
@@ -744,9 +781,36 @@ impl Context {
         }
         Ok(result)
     }
+    /// Sizes the render pool before its window exists.
     pub(crate) fn reserve_render_blocks(&self, blocks: usize) -> Result {
-        if self.is_published() || self.render.lock().is_some() { return Err(EBUSY); }
+        if self.is_published() || self.render.lock().is_some() || self.render_window.lock().is_some() {
+            return Err(EBUSY);
+        }
         self.render_blocks.store(blocks, Ordering::Release);
+        Ok(())
+    }
+    /// Takes this NEO owner's lower band budget of `bytes` at its first compute SUBMIT; an owner
+    /// that holds one keeps it. A full range refuses this SUBMIT (ENOSPC).
+    pub(crate) fn reserve_compute_budget(&self, uat: &mmu::Uat, bytes: u64) -> Result {
+        let mut budget = self.compute_budget.lock();
+        if budget.is_none() {
+            *budget = Some(uat.reserve_lower_budget(bytes).map_err(|error| {
+                if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
+            })?);
+        }
+        Ok(())
+    }
+    pub(crate) fn has_render_window(&self) -> bool {
+        self.render_window.lock().is_some()
+    }
+    /// Reserves this NEO context's render pool window at its first render SUBMIT; a context that
+    /// holds one keeps it, so no later SUBMIT or re-arm needs lower VA. A full pool region refuses
+    /// this SUBMIT (ENOSPC).
+    pub(crate) fn reserve_render_window(&self, uat: &mmu::Uat) -> Result {
+        let mut window = self.render_window.lock();
+        if window.is_none() {
+            *window = Some(Arc::new(Window::render(uat, self.render_blocks())?, GFP_KERNEL)?);
+        }
         Ok(())
     }
     pub(crate) fn render_blocks(&self) -> usize {
@@ -768,16 +832,19 @@ impl Context {
         let mut render = self.render.lock();
         if let Some(pool) = &*render {
             if pool.fits(plan.as_ref().map(|p| p.geometry)) {
-                // A pool vacated under memory pressure is re-armed before reuse.
-                // M5 backing is installed by the pair that pins the pool.
-                if !alloc.uat.is_m5() {
-                    pool.ensure_backing(alloc, render_global, self.vm())?;
+                // A pool vacated under pressure was re-armed by this command's SUBMIT, and its
+                // [`RenderClaim`] has kept it armed since: publication only takes it. M5 backing
+                // is installed by the pair that pins the pool.
+                if !alloc.uat.is_m5() && pool.vacant() {
+                    kernel::pr_warn_once!("G17: render pool vacant at publication: not re-armed at SUBMIT\n");
+                    return Err(EIO);
                 }
                 return Ok(pool.clone());
             }
             // M5: existing pairs retain the old pool through their rebind and
             // its release acknowledgement. Allocation failure leaves it installed.
         }
+        let window = if plan.is_none() { self.render_window.lock().clone() } else { None };
         let pool = Arc::new(
             match plan {
                 Some(plan) => RenderPool::m5(
@@ -793,6 +860,7 @@ impl Context {
                     self.vm(),
                     self.render_blocks(),
                     Some(&self.render_id),
+                    &window.ok_or(EINVAL)?,
                 )?,
             },
             GFP_KERNEL,
@@ -802,6 +870,12 @@ impl Context {
         drop(previous);
         Ok(pool)
     }
+    /// Claims this context's render pool for a render command's SUBMIT ([`RenderClaim`]). None
+    /// before the first pool, which publication builds armed.
+    pub(crate) fn claim_render_pool(&self) -> Option<RenderClaim> {
+        self.render.lock().as_ref().map(|pool| pool.claim())
+    }
+
     /// Drops the pool once its free-list release is consumed and the closed
     /// scheduler is detached. Installed compute bindings may retain the
     /// context itself until replacement; they never use the render pool.
@@ -1252,7 +1326,13 @@ mod capacity_tests {
 
 impl Context {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>, scope: &str, index: usize) -> kernel::fmt::Result {
-        writeln!(f, "context scope={} index={} id={} work_used={} work_total={} render_used={} render_total=2",
-                 scope, index, self.id(), self.states.used(), STATE_COUNT, self.work.lock().render.used())
+        // The owner's pid names its cgroup (/proc/<pid>/cgroup) for whoever attributes lower VA.
+        let window = self.render_window.lock().as_ref().map_or(0, |window| {
+            let range = window.range();
+            range.end - range.start
+        });
+        writeln!(f, "context scope={} index={} id={} work_used={} work_total={} render_used={} render_total=2 pid={} lower_window={}",
+                 scope, index, self.id(), self.states.used(), STATE_COUNT, self.work.lock().render.used(),
+                 self.owner_pid, window)
     }
 }

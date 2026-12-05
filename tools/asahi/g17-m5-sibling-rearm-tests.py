@@ -179,7 +179,7 @@ def build(mutation=None):
         'pub(crate) fn observe_vacancy(', 'pub(crate) fn shareable(', 'pub(crate) fn owner(&self)',
         'pub(crate) fn channel_index(&self)', 'pub(crate) fn is_primary(&self)', 'pub(crate) fn active_len(&self)',
         'pub(crate) fn has_replays(&self)', 'pub(crate) fn configuring(&self)', 'pub(crate) fn context(&self)',
-        'pub(crate) fn bind_sibling(', 'pub(crate) fn bind_owner(&mut self',
+        'pub(crate) fn bind_sibling(', 'pub(crate) fn bind_owner(&mut self', 'pub(crate) fn backing_free_for(',
     ]).replace('pub(crate) ', 'pub ').replace('mmu::Vm', 'Vm') \
         .replace('crate::g17::freelist::Pages', 'Pages').replace('crate::g17::initdata::InitData', 'InitData') \
         .replace('crate::g17::now_ns()', 'now_ns()').replace('crate::g17::freelist::control_consumed', 'control_consumed')
@@ -218,18 +218,19 @@ def build(mutation=None):
             'Some(SiblingSource::Fresh) =>', 'reserve_compute_channel(self.owner, self.compute_channels)',
             'Err(qid) => {', 'self.rearm_vacant(\n                    qid,\n                    channel_index,\n                    required,',
             'if !bound {', 'firmware.queues.release_rearm(qid, self.owner);', 'admission.check()?;',
-            'return Ok(bound);', 'compute::PoolBacking::new('),
+            'return Ok(bound);', 'let _ = self.finish_uninstalled_compute(retired);'),
         'a re-arm binds the channel it was reserved for, through the primary path': ordered_ok(
-            rearm_vacant, 'crate::g17::freelist::Pages::for_compute(', 'compute::DescriptorRing::new(',
+            rearm_vacant,
             'let mut state = self.shared.state.lock();', 'if !lease.is_current()', 'self.admission_open()',
             'queue.qid() == qid && queue.can_rearm() && queue.rearm_open(self.owner)',
             '&& (channel_index == 0\n                || firmware.queues.next_sibling_index(self.owner, self.compute_channels)\n'
             '                    == Some(channel_index));',
-            'firmware.queues.rearm_compute(qid, pages, ring)', 'firmware.init.install_compute_pool(descriptor)?;',
+            'firmware.queues.take_set(self.owner, required)',
+            'firmware.queues.rearm_compute(qid, self.owner, pages, ring)', 'firmware.init.install_compute_pool(descriptor)?;',
             'firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index)?;'),
         'the primary re-arms channel 0': 'self.rearm_vacant(qid, 0, required,' in build_compute,
         'the primary gives back other VMs\' queues through the same helper': ordered_ok(
-            rebind, '.filter(|queue| queue.reusable() && !queue.pool_vacant() && !queue.pool_serves(vm))',
+            rebind, '.filter(|queue| queue.reusable() && !queue.pool_vacant()\n                && (!queue.pool_serves(vm) || !queue.backing_free_for(owner)))',
             'if let Some(qid) = foreign {', 'self.give_back_foreign(qid)?;', 'return Err(ENOSPC);'),
     }
     checks = '\n'.join(f'    assert!({str(ok).lower()}, "structure: {name}");' for name, ok in structure.items())
@@ -288,7 +289,7 @@ pub struct DescriptorRing;
 pub struct PoolDescriptor(u32);
 pub struct InitData { control_cursor: std::cell::Cell<u32> }
 pub struct KernelMapping;
-pub struct Vacated { _alias: Option<KernelMapping>, _pages: Option<Pages>, _descriptors: Option<KernelMapping>, _ring: Option<DescriptorRing> }
+pub struct Vacated { _alias: Option<KernelMapping>, pages: Option<Pages>, _descriptors: Option<KernelMapping>, ring: Option<DescriptorRing>, _kit: Option<()>, owner: Option<u64> }
 pub struct FreeListRelease;
 enum ControlRecord { FreeListRelease(FreeListRelease) }
 struct Rings;
@@ -330,7 +331,7 @@ pub struct Queue {
     previous: Option<()>, source_hint: SourceHint, source_readers: AtomicU32, rearm_for: Option<u64>,
     pool: Pool, graph: Graph, binding: Option<Binding>, release_sent_ns: Option<u64>,
     free_list_generation: u64, released_at: u64, claims: u32, awaiting_witness: bool,
-    channel_index: u8, sustained: bool, retained_owner: Option<FirmwarePages>,
+    channel_index: u8, sustained: bool, retained_owner: Option<FirmwarePages>, backing_owner: Option<u64>,
 }
 impl Queue {
 @@QUEUE@@
@@ -411,13 +412,15 @@ fn bound(qid: u8, owner: u64, context: &Arc<Context>, active: usize) -> Queue {
         graph: Graph { ring: Some(DescriptorRing), m5: true },
         binding: Some(Binding { context: context.clone(), pool_alias: None, descriptors: None }),
         release_sent_ns: None, free_list_generation: 1, released_at: 0, claims: 0, awaiting_witness: false,
-        channel_index: 0, sustained: true, retained_owner: None,
+        channel_index: 0, sustained: true, retained_owner: None, backing_owner: Some(owner),
     }
 }
 /// An idle queue whose owner released it at `released_at`; its pool still serves `vm`.
 fn released(qid: u8, vm: u32, released_at: u64) -> Queue {
     let mut queue = bound(qid, 0, &Context::new(1000 + u32::from(qid), vm), 0);
     queue.owner = None;
+    // Its owner closed: the backing is no longer kept for it.
+    queue.backing_owner = None;
     queue.released = true;
     queue.released_at = released_at;
     queue.sustained = false;
@@ -448,8 +451,7 @@ fn add_sibling(reg: &mut Registry, init: &InitData, owner: u64, context: &Arc<Co
         Some(SiblingSource::Fresh) => Ok(false),
         Some(SiblingSource::Vacant(qid)) => {
             reg.reserve_rearm(qid, owner)?;
-            // Off the device mutex: fresh pages and a descriptor ring; then, locked again, the
-            // production rearm_vacant() checks and steps.
+            // The production rearm_vacant() checks and steps, with the owner's spare pages and ring.
             let ready = {
                 let queue = reg.queue(qid);
                 queue.can_rearm() && queue.rearm_open(owner)
@@ -458,7 +460,7 @@ fn add_sibling(reg: &mut Registry, init: &InitData, owner: u64, context: &Arc<Co
                 reg.release_rearm(qid, owner);
                 return Ok(false);
             }
-            let (descriptor, _vacated) = reg.rearm_compute(qid, Pages(2), DescriptorRing)?;
+            let (descriptor, _vacated) = reg.rearm_compute(qid, owner, Pages(2), DescriptorRing)?;
             assert_eq!(descriptor, PoolDescriptor(u32::from(qid)), "the re-armed queue's row is written");
             reg.bind_rearmed(qid, owner, context, channel_index)?;
             Ok(true)
@@ -616,9 +618,12 @@ fn main() {
     reg.push(bound(10, B, &b, 2));
     reg.push(released(12, 999, 6));
     assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Fresh));
-    // A warm same-VM queue comes before a vacant one.
+    // A closed owner's charge cannot follow the ring to another queue, even in the same VM.
     reg.push(vacant(11, 1));
     reg.push(released(18, 200, 9));
+    assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Vacant(11)));
+    // A warm same-VM queue retaining B's own backing comes before a vacant one.
+    reg.compute_queue_mut(18).unwrap().backing_owner = Some(B);
     assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Warm(18)));
     assert_eq!(reg.bind_reusable_sibling(B, &b, 3, req), Ok(Some(true)));
     assert_eq!(reg.queue(18).channel_index, 1);

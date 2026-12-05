@@ -6,7 +6,7 @@
 use super::{Config, Reservation};
 use crate::g17::{
     buffer::MetricsLease,
-    freelist::{PoolPin, RenderPool},
+    freelist::{PoolPin, RenderClaim, RenderPool},
     preparation::Lease,
     job::Packet,
     object::{Allocator, KernelObject, Pool},
@@ -134,6 +134,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let pool = match existing {
             Some(pool) => pool,
@@ -204,6 +205,45 @@ impl super::super::Backend {
         }
     }
 
+    /// Claims this context's NEO render pool for a SUBMIT of render work and re-arms it if
+    /// pressure reclaim vacated it: in the client's ioctl and under its memory cgroup, so the
+    /// backing's pages are charged to the client and a refusal is this SUBMIT's (ENOMEM at the
+    /// cgroup's limit), before the command is queued. The command holds the claim until it is
+    /// dropped, so no vacate empties the pool before publication. A context without a pool yet
+    /// gets one at its first publication; M5 backing is installed by the pair that pins the pool.
+    pub(in crate::g17::runtime) fn provision_render_pool(&self) -> Result<Option<RenderClaim>> {
+        if self.context.is_m5() {
+            return Ok(None);
+        }
+        let Some(claim) = self.context.claim_render_pool() else {
+            return Ok(None);
+        };
+        if !claim.pool().vacant() {
+            return Ok(Some(claim));
+        }
+        // Recovery joins this lease before it replaces the firmware whose VMs the backing maps into.
+        let lease = self.enter_preparation(true)?;
+        let resources = {
+            let state = self.shared.state.lock();
+            let firmware = (*state).as_deref().ok_or(ENODEV)?;
+            if !lease.is_current() {
+                return Err(EAGAIN);
+            }
+            BuildResources::new(firmware)?
+        };
+        let dev = self.shared.drm()?;
+        let alloc = Allocator { dev: &dev, uat: &resources.uat, client: None };
+        let rearm = || claim.pool().ensure_backing(&alloc, &resources.global, self.context.vm());
+        // The backing goes in the context's own window: it is full only while the vacated
+        // backing is still being unmapped from it, so that ENOSPC is a retry.
+        match self.context.vm().memory_client() {
+            Some(client) => client.charging(rearm),
+            None => rearm(),
+        }
+        .map_err(|error| if error == ENOSPC { EAGAIN } else { error })?;
+        Ok(Some(claim))
+    }
+
     /// Arms an M5 pool's backing for the pair build. A pool without storage
     /// takes the physical storage of a released identity first, without
     /// evicting a metadata-only owner. The caller holds the pool's pin.
@@ -239,6 +279,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         pool.ensure_backing(&alloc, &resources.global, client)
     }
@@ -312,10 +353,6 @@ impl super::super::Backend {
                             }
                             let pool = pair.pool().clone();
                             drop(state);
-                            let alloc = Allocator {
-                                dev: &dev,
-                                uat: &resources.uat,
-                            };
                             if resources.uat.is_m5() {
                                 return self.prepare_pool_backing(
                                     &pool,
@@ -324,7 +361,12 @@ impl super::super::Backend {
                                     self.context.vm(),
                                 );
                             }
-                            return pool.ensure_backing(&alloc, &resources.global, self.context.vm());
+                            // The pool of a matching pair is this context's, which its SUBMIT
+                            // re-armed (provision_render_pool) and the job's residency lease has
+                            // kept armed: publication allocates no backing in the worker.
+                            kernel::pr_warn_once!(
+                                "G17: render pool vacant at publication: not re-armed at SUBMIT\n");
+                            return Err(EIO);
                         }
                         if !pair.bindable(self.owner, &self.context)? {
                             return Err(EBUSY);
@@ -394,6 +436,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let fresh_graph = match &build {
             Build::Fresh(..) | Build::Parked { .. } => true,
@@ -934,6 +977,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &uat,
+            client: None,
         };
         let mut growth = None;
         let busy = matches!(growth_target, Some((_, _, None)));
