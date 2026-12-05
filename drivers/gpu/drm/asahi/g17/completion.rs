@@ -216,14 +216,26 @@ impl Destinations {
 
 /// Public outputs do not own physical command resources or a scheduler job.
 struct Output {
+    failure_log: (Arc<super::dependency::FailureLog>, u64),
+    // A raw failure may signal the scheduler fence before public output is ready.
+    open_failure: AtomicU64,
     fence: UserFence<CompletionFence>,
     member: Member,
     destinations: Destinations,
 }
 
 impl Output {
+    fn begin_failure(&self) {
+        let count = self.failure_log.0.begin(self.failure_log.1);
+        self.open_failure.store(count, Ordering::Release);
+    }
+
     /// `status` is the command's VM status.
     fn publish(&self, result: Result<[u64; 4]>, status: &VmStatus) {
+        let entry = result.is_err().then(|| {
+            let open = self.open_failure.swap(0, Ordering::AcqRel);
+            if open == 0 { self.failure_log.0.begin(self.failure_log.1) } else { open }
+        });
         match result {
             Ok(ticks) => {
                 self.destinations.write(ticks);
@@ -235,6 +247,18 @@ impl Output {
             }),
         }
         self.member.complete(result.map(|_| ()));
+        if let Some(entry) = entry {
+            self.failure_log.0.end(entry);
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let entry = *self.open_failure.get_mut();
+        if entry != 0 {
+            self.failure_log.0.end(entry);
+        }
     }
 }
 
@@ -300,6 +324,8 @@ impl HostOutput {
         let handle = Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (super::dependency::FailureLog::new()?, 1),
+            open_failure: AtomicU64::new(0),
             member: fence::Aggregate::test_member(contexts)?,
             destinations: Destinations::empty(),
         };
@@ -500,6 +526,7 @@ impl Completion {
         feed: Option<Arc<super::feed::Feed>>,
         sources: Option<Arc<super::sync_input::Sources>>,
         usage: Arc<crate::usage::Lane<Arc<crate::usage::Client>>>,
+        failure_log: (Arc<super::dependency::FailureLog>, u64),
     ) -> Result<Arc<Self>> {
         let fence = fence::independent(contexts)?;
         let has_outputs = destinations.has_outputs();
@@ -515,6 +542,8 @@ impl Completion {
             fence,
             member,
             destinations,
+            failure_log,
+            open_failure: AtomicU64::new(0),
         };
         let output = HostOutput::new(
             output,
@@ -576,6 +605,16 @@ impl Completion {
             }
             fence.signal();
         }
+    }
+    /// Signals the result: the terminal fence, then the public output. A failure is entered in
+    /// its engine's failure log before either signals and done after both, so a consumer finds
+    /// it either through this command's fence status or through the log (`FailureLog`).
+    fn signal_result(&self, result: Result<[u64; 4]>) {
+        if result.is_err() {
+            self.output.output().begin_failure();
+        }
+        self.signal_terminal(result);
+        self.output.finish(result, &self.status);
     }
     /// All fallible scheduler setup has succeeded. Failures from this point
     /// must be visible through VM_STATUS before the accepted job's fence.
@@ -876,6 +915,20 @@ impl Completion {
         }
     }
 
+    /// Called under the device mutex and render lock when recovery parks the render for replay.
+    pub(crate) fn note_render_parked_for_replay(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_parked_for_replay();
+        }
+    }
+
+    /// Called under the device mutex and render lock when an executed render retires normally.
+    pub(crate) fn note_render_executed(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_executed();
+        }
+    }
+
     /// Called under the device mutex before deferring the error signal.
     pub(crate) fn quarantine_render(&self) {
         if let Some(lease) = self.render.lock().as_ref() {
@@ -961,8 +1014,7 @@ impl Completion {
             self.report(error);
         }
         self.release_healthy();
-        self.signal_terminal(result);
-        self.output.finish(result, &self.status);
+        self.signal_result(result);
         // Feed detector and busy-run tracking are internal host heuristics: update them
         // after signalling the fence so their spinlocks stay off the wakeup critical path.
         if let (Some(feed), Ok(ticks)) = (&self.feed, &result) {
@@ -970,11 +1022,11 @@ impl Completion {
             // render its fragment pass in the second.
             if self.is_compute {
                 if let Some([start, end]) = compute {
-                    feed.note_pass(start, end);
+                    feed.note_pass(self.context_id, start, end);
                     feed.note_work(self.context_id, start, end);
                 }
             } else {
-                feed.note_pass(ticks[2], ticks[3]);
+                feed.note_pass(self.context_id, ticks[2], ticks[3]);
                 // The whole render, from the first of its two halves that ran to the last.
                 let start = [ticks[0], ticks[2]].into_iter().filter(|&tick| tick != 0).min();
                 feed.note_work(self.context_id, start.unwrap_or(0), ticks[1].max(ticks[3]));
@@ -996,8 +1048,7 @@ impl Completion {
             self.status.report_failure(error);
         }
         self.release_healthy();
-        self.signal_terminal(Err(error));
-        self.output.finish(Err(error), &self.status);
+        self.signal_result(Err(error));
     }
 
     /// The physical queue must already be quarantined. Keep mappings pinned while
@@ -1017,8 +1068,7 @@ impl Completion {
         } else {
             self.report(error);
         }
-        self.signal_terminal(Err(error));
-        self.output.finish(Err(error), &self.status);
+        self.signal_result(Err(error));
     }
 }
 

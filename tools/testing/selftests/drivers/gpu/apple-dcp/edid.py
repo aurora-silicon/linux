@@ -87,10 +87,11 @@ struct apple_dcp;struct apple_dcp_afkep;struct apple_epic_service;
 void afk_service_retry(struct apple_dcp_afkep *ep);
 /* open_later: a firmware 27 panel service that sends its own OPEN; none is here. */
 struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,singleton;void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);void (*teardown)(struct apple_epic_service *); };
-struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u32 retcode;bool done,free_on_ack;int *completion; };
+struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u64 tx_end;u32 retcode;bool done,free_on_ack;int *completion; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;
     bool lock,enabled,torndown,defer_start,started;unsigned int users;u32 channel;u8 cmd_tag;
+    u8 last_slot;
     unsigned long cmd_map[1];struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     struct { u64 generation,epoch; } admission;void *cookie;
     bool pending_open;const char *pending_name,*pending_class;s64 pending_unit;
@@ -1138,7 +1139,7 @@ int main(void)
             'struct apple_connector { struct drm_connector base; struct work_struct hotplug_wq,bl_sync_wq; };',1)
         prefix=prefix.replace('    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;',
             '    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;\n'
-            '    struct mutex modes_lock; u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq; bool ext_backlight;',1)
+            '    struct mutex modes_lock; u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq; bool ext_backlight; u32 ext_bl_min,ext_bl_max;',1)
         prefix=prefix.replace('struct { size_t length; void *data;','struct { size_t length; void *data; u64 modes_generation;',1)
         prefix=prefix.replace('static void schedule_work(struct work_struct *w) { queue_work(&dimensions_queue,w); }','''
 static struct workqueue_struct hotplug_queue={.ready=PTHREAD_COND_INITIALIZER,.lock=PTHREAD_MUTEX_INITIALIZER};
@@ -1148,14 +1149,17 @@ static void schedule_work(struct work_struct *w) { queue_work(w->fn==hotplug_fn?
 static struct mutex *guard_lock(struct mutex *m) { mutex_lock(m); return m; }
 static void guard_unlock(struct mutex **m) { if(*m) mutex_unlock(*m); }
 #define guard(kind) struct mutex * __attribute__((cleanup(guard_unlock))) _guard = guard_lock
-#define scoped_guard(kind,l) for(struct mutex *_scoped __attribute__((cleanup(guard_unlock)))=guard_lock(l);_scoped;mutex_unlock(_scoped),_scoped=NULL)
+#define scoped_guard(kind, l) \
+    for (bool once = true; once; once = false) \
+        for (struct mutex *_scoped __attribute__((cleanup(guard_unlock))) = guard_lock(l); \
+             once; once = false)
 #define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
 #define DCP_FIRMWARE_V_14_7_TEMPLATE (DCP_FIRMWARE_H17P + 2)
 static bool dcp_has_panel(struct apple_dcp *d) { (void)d; return false; }
 /* The parser is a leaf here: the attributes report the display's 60x34 cm. */
 struct dcp_parse_ctx { int unused; };
-static int parse_display_attributes(struct dcp_parse_ctx *h,int *w,int *ht,bool *backlight)
-{ (void)h; *w=600; *ht=340; *backlight=false; return 0; }
+static int parse_display_attributes(struct dcp_parse_ctx *h,int *w,int *ht,bool *backlight,u32 *bl_min,u32 *bl_max)
+{ (void)h; *w=600; *ht=340; *backlight=false; *bl_min=*bl_max=0; return 0; }
 static int dcp_attributes_replace(struct apple_dcp *d,struct dcp_parse_ctx *h,u64 generation);
 static u64 dcp_modes_transfer_begin(struct apple_dcp *d);''',1)
         old_rx='''    assert(message==1 && held(&d->iomfb.lock)); dcp_set_dimensions(d);'''

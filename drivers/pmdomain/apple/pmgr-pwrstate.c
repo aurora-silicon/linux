@@ -81,6 +81,8 @@ struct apple_pmgr_ps {
 	bool sleep_wakeup_path;
 	/* Never enable automatic power management (apple,no-auto-pm). */
 	bool no_auto_pm;
+	/* Opt-in automatic power management (apple,auto-pm): check PS_AUTO, two-step lower. */
+	bool auto_pm_opt_in;
 	/* Hardware auto-managed domain armed early at boot (apple,auto-managed). */
 	bool auto_managed;
 	bool inherited_on;
@@ -238,7 +240,8 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 * power, and only then the target. Taking both at once from an auto-gated state
 	 * can leave BUSY latched, and a latch stalls the sleep engine's wake.
 	 */
-	if (ps->macos_lower && pstate != APPLE_PMGR_PS_ACTIVE && (reg & APPLE_PMGR_AUTO_ENABLE)) {
+	if ((ps->macos_lower || ps->auto_pm_opt_in) && pstate != APPLE_PMGR_PS_ACTIVE &&
+	    (reg & APPLE_PMGR_AUTO_ENABLE)) {
 		regmap_write(ps->regmap, ps->offset,
 			     reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY));
 		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
@@ -362,11 +365,16 @@ report:
 				    genpd->name, pstate, reg, cur);
 
 	if (auto_enable) {
-		/* Not all devices implement this; this is a no-op where not implemented. */
-		reg |= APPLE_PMGR_AUTO_ENABLE;
-		if (ps->strict_state)
-			return regmap_write(ps->regmap, ps->offset, reg);
-		regmap_write(ps->regmap, ps->offset, reg);
+		if (ps->auto_pm_opt_in && (ret < 0 || !FIELD_GET(APPLE_PMGR_PS_AUTO, cur))) {
+			if (!ret)
+				ps->no_auto_enable = true;
+		} else {
+			/* Not all devices implement this; this is a no-op where not implemented. */
+			reg |= APPLE_PMGR_AUTO_ENABLE;
+			if (ps->strict_state)
+				return regmap_write(ps->regmap, ps->offset, reg);
+			regmap_write(ps->regmap, ps->offset, reg);
+		}
 	}
 
 	return ret;
@@ -461,7 +469,9 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	 * Its driver took it down for the sleep and raises it in its own order. Gating it
 	 * here would take its parents too, and genpd would raise them all first at the wake.
 	 */
-	if (ps->system_sleep && apple_sleep_domain_is_down(ps->dev->of_node))
+	if (ps->system_sleep &&
+	    (apple_sleep_domain_is_down(ps->dev->of_node) ||
+	     apple_sleep_domain_kept(ps->dev->of_node)))
 		return -EBUSY;
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
@@ -990,6 +1000,26 @@ static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pm
 	return 0;
 }
 
+static void apple_pmgr_ps_probe_auto_enable(struct apple_pmgr_ps *ps)
+{
+	u32 reg;
+
+	if (ps->firmware_owned || ps->inherited_on ||
+	    ps->no_auto_enable || ps->auto_managed)
+		return;
+
+	if (ps->auto_pm_opt_in &&
+	    (regmap_read(ps->regmap, ps->offset, &reg) ||
+	     !FIELD_GET(APPLE_PMGR_PS_AUTO, reg))) {
+		ps->no_auto_enable = true;
+		return;
+	}
+
+	regmap_update_bits(ps->regmap, ps->offset,
+			   APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
+			   ps->no_auto_pm ? 0 : APPLE_PMGR_AUTO_ENABLE);
+}
+
 static int apple_pmgr_ps_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1036,7 +1066,6 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->reset_time_us = t8132 ? APPLE_PMGR_T8132_RESET_TIME : APPLE_PMGR_RESET_TIME;
 	ps->needs_reset_idle_wait = t8132;
 	ps->macos_lower = of_device_is_compatible(node, "apple,t8140-pmgr-pwrstate");
-	ps->no_auto_enable = t8132 && !strict_state;
 	ps->strict_state = strict_state;
 
 	ret = of_property_read_string(node, "label", &name);
@@ -1079,7 +1108,9 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->sleep_wakeup_path = of_property_read_bool(node, "apple,sleep-wakeup-path");
 	/* A cold-started coprocessor CPU must not be gated behind its firmware. */
 	ps->no_auto_pm = of_property_read_bool(node, "apple,no-auto-pm");
+	ps->auto_pm_opt_in = of_property_read_bool(node, "apple,auto-pm");
 	ps->auto_managed = of_property_read_bool(node, "apple,auto-managed");
+	ps->no_auto_enable = t8132 && !strict_state && !ps->auto_pm_opt_in;
 	/*
 	 * Only T8132 hands over inherited-on domains with this contract. Older
 	 * M3 device trees carry the property with another meaning; keep them
@@ -1088,12 +1119,17 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->inherited_on = t8132 && of_property_read_bool(node, "apple,inherited-on");
 	if (ps->inherited_on &&
 	    (ps->firmware_owned || ps->sleep_retained || ps->auto_managed ||
+	     ps->auto_pm_opt_in ||
 	     of_property_present(node, "apple,min-state") ||
 	     of_property_present(node, "apple,always-on") ||
 	     of_property_present(node, "apple,force-disable") ||
 	     of_property_present(node, "apple,force-reset") ||
 	     of_property_present(node, "apple,externally-clocked")))
 		return dev_err_probe(dev, -EINVAL, "conflicting inherited power policy\n");
+
+	if (ps->auto_pm_opt_in &&
+	    (ps->firmware_owned || ps->no_auto_pm || ps->auto_managed))
+		return dev_err_probe(dev, -EINVAL, "conflicting auto-pm power policy\n");
 
 	if (ps->auto_managed &&
 	    (ps->firmware_owned || ps->no_auto_pm || ps->no_auto_enable || t8132))
@@ -1176,10 +1212,8 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	}
 
 	/* Turn on auto-PM if the domain is already on, unless it must stay off */
-	if (active && !ps->firmware_owned && !ps->inherited_on &&
-	    !ps->no_auto_enable && !ps->auto_managed)
-		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
-				   ps->no_auto_pm ? 0 : APPLE_PMGR_AUTO_ENABLE);
+	if (active)
+		apple_pmgr_ps_probe_auto_enable(ps);
 
 	ret = pm_genpd_init(&ps->genpd, NULL, !active);
 	if (ret < 0) {

@@ -854,8 +854,11 @@
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -876,6 +879,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -993,6 +997,7 @@
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
+#ifndef NO_T600X_HWMON
 /*
  * GPU temperatures. The SMC publishes them only while the GPU is powered:
  * with the GPU off, Tg04/Tg0C read 0 C and Tg05/Tg0D read 9.2 C (they
@@ -1613,6 +1618,7 @@
 		};
 	};
 };
+#endif
 
 #include "isp-imx558.dtsi"
 
