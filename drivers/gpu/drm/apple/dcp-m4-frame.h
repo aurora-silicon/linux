@@ -15,10 +15,10 @@
 #include "dcp-m4-profile.h"
 
 /* Qualified firmware-26.6.2 swap and physical panel dimensions. */
-#define DCP_M4_SWAP_SIZE		(dcp_m4_pf->swap_size)
+#define DCP_M4_SWAP_SIZE		(dcp_m4_abi->swap_size)
 #define DCP_M4_SURFACE_SIZE	0x22cU
-#define DCP_M4_PANEL_WIDTH	(dcp_m4_pf->panel_width)
-#define DCP_M4_PANEL_HEIGHT	(dcp_m4_pf->panel_height)
+#define DCP_M4_PANEL_WIDTH	(dcp_m4_panel->panel_width)
+#define DCP_M4_PANEL_HEIGHT	(dcp_m4_panel->panel_height)
 
 /* Used only after matching firmware-advertised preferred physical timing. */
 enum dcp_m4_frame_format {
@@ -163,6 +163,8 @@ static inline int dcp_m4_frame_check_on(const struct dcp_m4_frame *frame,
 
 static inline int dcp_m4_frame_check(const struct dcp_m4_frame *frame)
 {
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	return dcp_m4_frame_check_on(frame, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
 }
 
@@ -228,6 +230,8 @@ static inline int dcp_m4_direct_frame_at_mod(struct dcp_m4_frame *frame, u64 dva
 					     u32 width, u32 height, u32 pitch, bool alpha,
 					     u64 modifier, u32 dst_y)
 {
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	return dcp_m4_direct_frame_on(frame, dva, mapped, width, height, pitch, alpha,
 				      modifier, dst_y, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
 }
@@ -378,6 +382,8 @@ static inline int dcp_m4_upper_check_on(const struct dcp_m4_upper *u, u32 width,
 
 static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
 {
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	return dcp_m4_upper_check_on(u, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
 }
 
@@ -399,6 +405,8 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	u8 *data = output;
 	u32 mask = 0;
 
+	if (!dcp_m4_abi)
+		return -ENODEV;
 	if (length != DCP_M4_SWAP_SIZE || !swap_id || (brightness_change && nits > 500) ||
 	    (!primary && !upper) || (keep & ~0xeU))
 		return -EINVAL;
@@ -414,14 +422,14 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	put_unaligned_le32(swap_id, data + 0x98);
 	put_unaligned_le32(mask, data + 0x14c);
 	put_unaligned_le32(mask, data + 0x150);
-	put_unaligned_le32(primary && !frame ? dcp_m4_pf->disabled_color : 0xff000000,
+	put_unaligned_le32(primary && !frame ? dcp_m4_abi->disabled_color : 0xff000000,
 			   data + 0x154);
-	memset(data + dcp_m4_pf->swap_nullable, 1, 10);
-	data[dcp_m4_pf->swap_tail] = 1;
-	data[dcp_m4_pf->swap_tail + 1] = 1;
+	memset(data + dcp_m4_abi->swap_nullable, 1, 10);
+	data[dcp_m4_abi->swap_tail] = 1;
+	data[dcp_m4_abi->swap_tail + 1] = 1;
 	if (brightness_change) {
 		data[0x354] = 1;
-		put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_pf->swap_nits);
+		put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_abi->swap_nits);
 	}
 	if (primary && frame) {
 		put_unaligned_le32(1, data + 0x9c);
@@ -431,9 +439,9 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 		put_unaligned_le32(frame->dst_y, data + 0x110);
 		put_unaligned_le32(frame->width, data + 0x114);
 		put_unaligned_le32(frame->height, data + 0x118);
-		dcp_m4_surface_encode(data + dcp_m4_pf->swap_surface, frame);
-		put_unaligned_le64(frame->dva, data + dcp_m4_pf->swap_dva);
-		data[dcp_m4_pf->swap_nullable] = 0;
+		dcp_m4_surface_encode(data + dcp_m4_abi->swap_surface, frame);
+		put_unaligned_le64(frame->dva, data + dcp_m4_abi->swap_dva);
+		data[dcp_m4_abi->swap_nullable] = 0;
 	}
 	if (upper && upper->frame) {
 		const struct dcp_m4_frame *f = upper->frame;
@@ -448,9 +456,9 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 		put_unaligned_le32(upper->y, data + 0x10c + 16 * i + 4);
 		put_unaligned_le32(f->width, data + 0x10c + 16 * i + 8);
 		put_unaligned_le32(f->height, data + 0x10c + 16 * i + 12);
-		dcp_m4_surface_encode(data + dcp_m4_pf->swap_surface + DCP_M4_SURFACE_SIZE * i, f);
-		put_unaligned_le64(f->dva, data + dcp_m4_pf->swap_dva + 8 * i);
-		data[dcp_m4_pf->swap_nullable + i] = 0;
+		dcp_m4_surface_encode(data + dcp_m4_abi->swap_surface + DCP_M4_SURFACE_SIZE * i, f);
+		put_unaligned_le64(f->dva, data + dcp_m4_abi->swap_dva + 8 * i);
+		data[dcp_m4_abi->swap_nullable + i] = 0;
 	}
 	return 0;
 }
@@ -462,6 +470,8 @@ static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_
 					  bool brightness_change, u32 nits,
 					  int (*check)(const struct dcp_m4_frame *frame))
 {
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	return dcp_m4_swap_encode_on(output, length, swap_id, primary, frame, upper, keep,
 				     brightness_change, nits, check, DCP_M4_PANEL_WIDTH,
 				     DCP_M4_PANEL_HEIGHT);
@@ -479,7 +489,7 @@ static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_
 {
 	u8 *data = output;
 
-	put_unaligned_le32(intent, data + dcp_m4_pf->swap_intent);
+	put_unaligned_le32(intent, data + dcp_m4_abi->swap_intent);
 	put_unaligned_le32(surface_id, data + 0x9c);
 }
 
@@ -565,7 +575,7 @@ static inline int dcp_m4_swap_submit_reply(const void *input, size_t size)
 
 static inline int dcp_m4_swap_complete(const void *input, size_t size, u32 pending_id)
 {
-	if (size != dcp_m4_pf->done_size)
+	if (!dcp_m4_abi || size != dcp_m4_abi->done_size)
 		return -EMSGSIZE;
 	return pending_id && get_unaligned_le32(input) == pending_id ? 0 : -EPROTO;
 }

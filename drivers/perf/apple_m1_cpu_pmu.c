@@ -720,13 +720,6 @@ static void m1_pmu_configure_counter(unsigned int index, unsigned long config_ba
 /* arm_pmu backend */
 static void m1_pmu_enable_event(struct perf_event *event)
 {
-	bool user, kernel;
-	u8 evt;
-
-	evt = event->hw.config_base & M1_PMU_CFG_EVENT;
-	user = event->hw.config_base & M1_PMU_CFG_COUNT_USER;
-	kernel = event->hw.config_base & M1_PMU_CFG_COUNT_KERNEL;
-
 	m1_pmu_configure_counter(event->hw.idx, event->hw.config_base);
 	m1_pmu_enable_counter(event->hw.idx);
 	m1_pmu_enable_counter_interrupt(event->hw.idx);
@@ -1179,6 +1172,12 @@ static int t8142_pmu_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+static int m4_pmu_t8132_init(struct arm_pmu *cpu_pmu)
+{
+	cpu_pmu->name = "apple_t8132_pmu";
+	return m4_pmu_init(cpu_pmu);
+}
+
 static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 {
 	cpu_pmu->name = "apple_t8140_pmu";
@@ -1188,6 +1187,7 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
 	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
+	{ .compatible = "apple,t8132-pmu",	.data = m4_pmu_t8132_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },
 	{ .compatible = "apple,t6040-pmu",	.data = m4_pmu_t6040_init, },
 	{ .compatible = "apple,t6050-pmu",	.data = t6050_pmu_init, },

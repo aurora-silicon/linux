@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Host tests for apple-pmp-thermal polling state machine and sleep pause/resume."""
+"""Host tests for apple-pmp-thermal polling: cadence, dark-sensor holds and sleep pause/resume."""
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -21,7 +22,16 @@ prep_fn = extract_fn('static int apple_pmp_thermal_prepare(')
 assert 'pm_suspend_via_firmware' not in prep_fn, 'prepare() must pause samplers across s2idle too'
 assert 'hrtimer_cancel' not in prep_fn, 'prepare() must stop polling via apple_pmp_poll_stop()'
 
+# The policy headers the driver uses, with their includes resolved by the harness.
+HEADERS = '\n'.join(re.sub(r'^#include .*\n', '', (ROOT / path).read_text(), flags=re.M) for path in (
+    'include/linux/soc/apple/pmp-cooling.h',
+    'include/linux/soc/apple/pmp-emergency-policy.h',
+    'drivers/thermal/apple-pmp-confirm.h',
+    'drivers/thermal/apple-pmp-hold.h',
+))
+
 code = '\n'.join([
+    extract_fn('static int apple_pmp_sample('),
     extract_fn('static void apple_pmp_poll_ensure_fast('),
     extract_fn('static void apple_pmp_poll_reschedule('),
     extract_fn('static void apple_pmp_poll_stop('),
@@ -32,6 +42,8 @@ code = '\n'.join([
 
 HARNESS = r'''
 #include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,8 +64,35 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define APPLE_PMP_POLL_MS 5
 #define APPLE_PMP_SLOW_POLL_MS 100
 #define APPLE_PMP_POWER_POLL_MS 500
+#define PMP_TEMP_CHANNELS 6
+#define U64_MAX UINT64_MAX
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define pr_info_ratelimited(...) discard(__VA_ARGS__)
+#define pr_warn_ratelimited(...) discard(__VA_ARGS__)
+
+static void discard(const char *fmt, ...) { (void)fmt; }
+static u64 div64_u64(u64 a, u64 b) { return a / b; }
+
+@HEADERS@
+
+struct apple_pmp_snapshot {
+	u64 started_ns;
+	u64 finished_ns;
+	long values[PMP_TEMP_CHANNELS];
+	int errors[PMP_TEMP_CHANNELS];
+};
+struct thermal_cooling_device;
+struct thermal_cooling_device_ops {
+	int (*get_cur_state)(struct thermal_cooling_device *cdev, unsigned long *state);
+};
+struct thermal_cooling_device {
+	unsigned long max_state;
+	const struct thermal_cooling_device_ops *ops;
+};
+struct apple_pmp_cluster { struct thermal_cooling_device *cdev; };
 
 static struct workqueue_struct mock_dfl_wq, mock_poll_wq;
 static struct workqueue_struct *system_dfl_wq = &mock_dfl_wq;
@@ -96,25 +135,20 @@ struct apple_pmp_power_policy {
 	unsigned int level[3];
 };
 
-/* Gated hold and idle tracker: their resume behaviour is covered by KUnit. */
-struct apple_pmp_gated_hold { u64 valid_ns; };
-struct apple_pmp_idle_tracker { u64 window_ns; };
-static unsigned int hold_resumes;
-static void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h, u64 now)
-{
-	(void)h;
-	(void)now;
-	hold_resumes++;
-}
-static void apple_pmp_idle_tracker_reset(struct apple_pmp_idle_tracker *t)
-{
-	t->window_ns = 0;
-}
-
 static struct {
 	const void *sensors;
+	struct apple_pmp_cluster clusters[2];
+	struct apple_pmp_cooling cooling;
+	struct apple_pmp_confirmation critical;
 	struct apple_pmp_gated_hold hold;
 	struct apple_pmp_idle_tracker idle;
+	unsigned int rail_mw[3];
+	int power_error;
+	unsigned int guard_level;
+	bool enabled;
+	bool critical_dumped;
+	long cached_mc;
+	int cached_error;
 	struct mutex lock;
 	struct mutex lifecycle_lock;
 	spinlock_t poll_lock;
@@ -172,6 +206,33 @@ static bool cancel_delayed_work_sync(struct delayed_work *dw)
 	return cancel_delayed_work(dw);
 }
 
+static bool sensors_dark;
+
+static int apple_pmp_sample_all(struct apple_pmp_snapshot *snapshot, long *value)
+{
+	memset(snapshot, 0, sizeof(*snapshot));
+	snapshot->finished_ns = mock_now_ns;
+	for (unsigned int i = 0; i < PMP_TEMP_CHANNELS; i++)
+		snapshot->errors[i] = sensors_dark ? -ENODATA : 0;
+	if (sensors_dark)
+		return -ENODATA;
+	*value = 46000;
+	return 0;
+}
+
+static int apple_pmp_guard(unsigned int level)
+{
+	pmp_thermal.guard_level = level;
+	return 0;
+}
+
+static void apple_pmp_critical_dump(const struct apple_pmp_snapshot *snapshot,
+				    const char *reason, long value, int error)
+{
+	(void)snapshot; (void)reason; (void)value; (void)error;
+	assert(0);
+}
+
 static void apple_pmp_gpu_publish(const void *s, u64 epoch, unsigned int level, u64 ns)
 {
 	(void)s; (void)epoch; (void)level; (void)ns;
@@ -210,7 +271,7 @@ static inline void guard_spin_exit(spinlock_t **s)
 #define scoped_guard_spinlock_irqsave(s) for (spinlock_t *_sgs __attribute__((cleanup(guard_spin_exit))) = guard_spin_enter(s), *_once = (spinlock_t *)1; _once; _once = NULL)
 #define scoped_guard(type, arg) scoped_guard_##type(arg)
 
-''' + code + r'''
+@CODE@
 
 static void reset_live(bool fast)
 {
@@ -232,9 +293,86 @@ static void reset_live(bool fast)
 	gpu_publishes = 0;
 }
 
+/* One sample at the cadence the last one chose. */
+static int sample(bool cpus_idle)
+{
+	mock_now_ns += (pmp_thermal.fast_poll ? APPLE_PMP_POLL_MS :
+			APPLE_PMP_SLOW_POLL_MS) * 1000000ULL;
+	return apple_pmp_sample(cpus_idle);
+}
+
+/* A cool die that has read long enough to poll slowly and unrestricted. */
+static void settle(int power_error, unsigned int gpu_mw)
+{
+	memset(&pmp_thermal, 0, sizeof(pmp_thermal));
+	apple_pmp_cooling_init(&pmp_thermal.cooling);
+	pmp_thermal.enabled = true;
+	pmp_thermal.fast_poll = true;
+	pmp_thermal.power_error = power_error;
+	pmp_thermal.rail_mw[2] = gpu_mw;
+	sensors_dark = false;
+	while (pmp_thermal.fast_poll)
+		assert(sample(true) == 0);
+	assert(!pmp_thermal.guard_level);
+}
+
+/* How long a dark die is held before the first sensor error. */
+static u64 hold_ms(bool cpus_idle, int power_error, unsigned int gpu_mw)
+{
+	u64 start;
+
+	settle(power_error, gpu_mw);
+	start = mock_now_ns;
+	sensors_dark = true;
+	while (sample(cpus_idle) == 0)
+		;
+	assert(pmp_thermal.fast_poll && pmp_thermal.guard_level == 8);
+	return (mock_now_ns - start) / 1000000;
+}
+
+/* Ten idle minutes with one reading every @dark_ms: no error, only slow polls. */
+static void idle_rate(unsigned int dark_ms, int power_error, unsigned int gpu_mw)
+{
+	unsigned int polls = 0;
+	u64 end, read_ns;
+
+	settle(power_error, gpu_mw);
+	read_ns = mock_now_ns;
+	end = mock_now_ns + 600000000000ULL;
+	for (; mock_now_ns < end; polls++) {
+		sensors_dark = mock_now_ns - read_ns < dark_ms * 1000000ULL;
+		assert(sample(true) == 0);
+		if (!sensors_dark)
+			read_ns = mock_now_ns;
+	}
+	assert(polls == 600000 / APPLE_PMP_SLOW_POLL_MS);
+}
+
+static void dark_sensor_tests(void)
+{
+	/*
+	 * A rail that reads idle, reads nothing yet, or failed after reading busy
+	 * (as when both CPU rails read zero) must not shorten an idle hold.
+	 */
+	static const struct { int error; unsigned int mw; } idle_rails[] = {
+		{ 0, 0 }, { 0, 43 }, { -EAGAIN, 0 }, { -ENODATA, 1630 },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(idle_rails); i++) {
+		assert(hold_ms(true, idle_rails[i].error, idle_rails[i].mw) == 15000);
+		assert(hold_ms(false, idle_rails[i].error, idle_rails[i].mw) == 2000);
+		for (unsigned int s = 1; s < 15; s++)
+			idle_rate(s * 1000, idle_rails[i].error, idle_rails[i].mw);
+	}
+	/* GPU work ends the hold as CPU work does. */
+	assert(hold_ms(true, 0, 1630) == 2000);
+}
+
 int main(void)
 {
 	struct device dev = {};
+
+	dark_sensor_tests();
 
 	/* 1. Hot s2idle: prepare stops fast timer + power_work, complete re-arms both. */
 	reset_live(true);
@@ -281,12 +419,30 @@ int main(void)
 }
 '''
 
-with tempfile.TemporaryDirectory() as td:
-    c = Path(td) / 'pmp-thermal-poll.c'
-    b = Path(td) / 'pmp-thermal-poll'
-    c.write_text(HARNESS)
-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-Wno-unused-function', '-Wno-unused-parameter',
-                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
-                    str(c), '-o', str(b)], check=True)
-    subprocess.run([str(b)], check=True)
+
+def run(headers):
+    with tempfile.TemporaryDirectory() as td:
+        c = Path(td) / 'pmp-thermal-poll.c'
+        b = Path(td) / 'pmp-thermal-poll'
+        c.write_text(HARNESS.replace('@HEADERS@', headers).replace('@CODE@', code))
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-function', '-Wno-unused-parameter',
+                        '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                        str(c), '-o', str(b)], check=True)
+        return subprocess.run([str(b)], stderr=subprocess.PIPE, text=True)
+
+
+result = run(HEADERS)
+assert result.returncode == 0, result.stderr
+
+MUTATIONS = {
+    'a hold cap of 7.5 s': ('#define APPLE_PMP_GATED_IDLE_CAP_NS\t15000000000ULL',
+                            '#define APPLE_PMP_GATED_IDLE_CAP_NS\t7500000000ULL'),
+    'a failed rail read counts as GPU work': ('(rail_error || gpu_mw <', '(!rail_error && gpu_mw <'),
+    'GPU work does not end the hold': ('(rail_error || gpu_mw <', '(true || gpu_mw <'),
+}
+for name, (old, new) in MUTATIONS.items():
+    assert HEADERS.count(old) == 1, name
+    result = run(HEADERS.replace(old, new))
+    assert 'Assertion' in result.stderr, f'survived: {name}'
+    print(f'PASS mutation caught: {name}')

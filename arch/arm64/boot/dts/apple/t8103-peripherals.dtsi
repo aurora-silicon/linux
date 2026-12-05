@@ -206,6 +206,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
+		status = "disabled";
 	};
 
 	spi4: spi@235110000 {
@@ -783,7 +784,19 @@
 	};
 };
 
+/*
+ * NFC controller (Stockholm): identified once, then kept off. VEN is SMC
+ * GPIO gP0f with output template 0x00800000, from the function-enable
+ * property of /arm-io/aop-spmi1/stockholm-spmi/stockholm across all
+ * T8103 boards, matching T600x and T8112-J413.
+ */
+&smc_gpio {
+	apple,output-templates = <0xf 0x00800000>;
+};
+
 &aop_spmi1 {
+	status = "okay";
+
 	stockholm: nfc@c {
 		compatible = "apple,t8103-stockholm-spmi", "apple,stockholm-spmi";
 		reg = <0xc SPMI_USID>;
@@ -795,7 +808,10 @@
 			     <164 IRQ_TYPE_NONE>,
 			     <165 IRQ_TYPE_NONE>,
 			     <166 IRQ_TYPE_NONE>;
-		status = "disabled";
+		interrupt-names = "event0", "event1", "event2", "error",
+				  "event4", "host-wake", "data-ready";
+		enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+		status = "okay";
 	};
 };
 

@@ -44,7 +44,11 @@
 #define APPLE_PMGR_PS_CLKGATE   0x4
 #define APPLE_PMGR_PS_PWRGATE   0x0
 
-#define APPLE_PMGR_PS_SET_TIMEOUT 100
+/*
+ * Match the 5 ms power-state wait used by system sleep: some domains
+ * (e.g. T8112 ps_ane_base after deep sleep) take 1-2 ms to ramp on.
+ */
+#define APPLE_PMGR_PS_SET_TIMEOUT 5000
 /* How long a lowered domain may report BUSY while its switch finishes */
 #define APPLE_PMGR_BUSY_SETTLE_US 1000
 #define APPLE_PMGR_PS_CONSUMER_TIMEOUT 1000
@@ -269,8 +273,9 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 		/*
 		 * GFX can remain clock-gated with bit 11 set on noirq resume,
 		 * even after genpd has powered its AFR parent on. Wait for that
-		 * hardware dependency separately, then allow the usual 100 us
-		 * for the actual state. A missing parent must still fail.
+		 * hardware dependency separately, then allow the usual
+		 * transition timeout for the actual state. A missing parent
+		 * must still fail.
 		 * Use delay-based polling so the wait is bounded even while
 		 * timekeeping is suspended.
 		 */
@@ -364,10 +369,9 @@ report:
 				    "PS %s: Failed to reach power state 0x%x (requested 0x%x, now: 0x%x)\n",
 				    genpd->name, pstate, reg, cur);
 
-	if (auto_enable) {
-		if (ps->auto_pm_opt_in && (ret < 0 || !FIELD_GET(APPLE_PMGR_PS_AUTO, cur))) {
-			if (!ret)
-				ps->no_auto_enable = true;
+	if (!ret && auto_enable) {
+		if (ps->auto_pm_opt_in && !FIELD_GET(APPLE_PMGR_PS_AUTO, cur)) {
+			ps->no_auto_enable = true;
 		} else {
 			/* Not all devices implement this; this is a no-op where not implemented. */
 			reg |= APPLE_PMGR_AUTO_ENABLE;

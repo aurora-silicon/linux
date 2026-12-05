@@ -1247,6 +1247,28 @@ const _: () = assert!(
 /// Single-submission render command count that expands Tier 0 extension slots immediately:
 /// `BASE_RENDER_SLOTS` holds only one active render once displacement occupies a slot.
 const RENDER_BURST_COMMANDS: usize = BASE_RENDER_SLOTS;
+/// Minimum unreclaimable admission reserve (bytes) kept clear of best-effort render and PB heap
+/// extensions so concurrent VMs and user buffer allocations are not crowded into `ENOMEM`.
+const OPTIONAL_EXT_MEM_RESERVE_MIN: u64 = 512 * 1024 * 1024;
+/// Minimum private `FW_ALLOC` VA headroom (bytes) kept clear of best-effort render and PB heap
+/// extensions so new VMs and recovery PB slots do not exhaust the firmware aperture.
+const OPTIONAL_EXT_FW_VA_RESERVE: u64 = 512 * 1024 * 1024;
+/// Mapped backing bytes of one extension [`PassSlot`] (`k >= BASE_RENDER_SLOTS`): 2 MiB TPC,
+/// 1 MiB tilemap, and 448 KiB of page-aligned metadata and scratch objects.
+const EXT_PASS_SLOT_BYTES: u64 = super::hw::client::TPC_SLOT_SIZE
+    + super::hw::client::TILEMAP_SLOT_SIZE
+    + 0x20000
+    + 3 * super::hw::PAGE
+    + super::hw::PAGE
+    + 0x10000
+    + ((super::fw::buffer::SCENE_LIST_SIZE as u64 + super::hw::PAGE - 1) & !(super::hw::PAGE - 1))
+    + 0x10000
+    + 0x10000
+    + ((super::fw::work::scene::SIZE as u64 + super::hw::PAGE - 1) & !(super::hw::PAGE - 1))
+    + 2 * super::hw::PAGE;
+/// `FW_ALLOC` VA span of one extension [`PassSlot`]: its 14 mapped objects plus a guard page each.
+const EXT_PASS_SLOT_FW_VA_BYTES: u64 = EXT_PASS_SLOT_BYTES + 14 * super::hw::PAGE;
+const _: () = assert!(EXT_PASS_SLOT_BYTES == 3_604_480);
 
 /// Device-wide hints read locklessly in `SUBMIT` to size per-VM extension backing.
 #[derive(Copy, Clone)]
@@ -1501,6 +1523,16 @@ fn skip_quarantined_render_slots(backed: usize, want: usize, quarantined: u64) -
     target
 }
 
+/// Minimum render pass slot backing needed to keep [`BASE_RENDER_SLOTS`] healthy
+/// (non-quarantined) pass slots for forward progress under memory or `FW_ALLOC` VA pressure.
+///
+/// Only extension tiers strictly below this ceiling bypass [`optional_ext_admitted`];
+/// quarantining slots that do not reduce the healthy base slot count never exempts normal
+/// overlapping or multi-pass render growth from the admission reserves.
+fn quarantine_required_render_slots(quarantined: u64) -> usize {
+    skip_quarantined_render_slots(BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, quarantined)
+}
+
 /// Like [`target_render_slots`], returning `(effective_target, single_vm_target)`.
 ///
 /// When `active_render_vms` reaches Tier 0's pass-slot ceiling (`EXT_RENDER_TIERS[0].1 == 8`)
@@ -1557,6 +1589,82 @@ fn target_render_slots_for(
         quarantined,
     );
     (target, single)
+}
+
+/// Unreclaimable admission reserve kept free for mandatory base arenas and user allocations under
+/// an active memory `limit`: 25% of `limit`, floored at [`OPTIONAL_EXT_MEM_RESERVE_MIN`] and
+/// capped at half of `limit`.
+const fn optional_ext_mem_reserve(limit: u64) -> u64 {
+    let quarter = limit / 4;
+    let floor = if quarter < OPTIONAL_EXT_MEM_RESERVE_MIN {
+        OPTIONAL_EXT_MEM_RESERVE_MIN
+    } else {
+        quarter
+    };
+    let half = limit / 2;
+    if floor > half {
+        half
+    } else {
+        floor
+    }
+}
+
+/// Mapped backing bytes and `FW_ALLOC` VA span for a `slots`-wide [`RenderExtArena`] tier.
+const fn render_ext_tier_bytes(slots: usize) -> (u64, u64) {
+    (
+        slots as u64 * EXT_PASS_SLOT_BYTES,
+        slots as u64 * EXT_PASS_SLOT_FW_VA_BYTES,
+    )
+}
+
+/// Mapped backing bytes and `FW_ALLOC` VA span for a `blocks`-wide [`PbHeapExtArena`] chunk.
+const fn pb_heap_ext_tier_bytes(blocks: u32) -> (u64, u64) {
+    let bytes = blocks as u64 * super::fw::buffer::BLOCK_BYTES;
+    (bytes, bytes + super::hw::PAGE)
+}
+
+/// Whether a best-effort render or PB heap extension of `(mem_bytes, fw_va_bytes)` fits within
+/// the remaining unreclaimable admission headroom and private `FW_ALLOC` VA reserve.
+fn optional_ext_admitted(
+    mem_headroom: crate::memacct::Headroom,
+    fw_va_remaining: u64,
+    mem_bytes: u64,
+    fw_va_bytes: u64,
+) -> bool {
+    if fw_va_remaining < fw_va_bytes.saturating_add(OPTIONAL_EXT_FW_VA_RESERVE) {
+        return false;
+    }
+    for (remaining, limit) in [mem_headroom.device, mem_headroom.client]
+        .into_iter()
+        .flatten()
+    {
+        if remaining < mem_bytes.saturating_add(optional_ext_mem_reserve(limit)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a VM should expand `PB_HEAP_EXT_TIERS[tier_idx]`.
+///
+/// Low-concurrency workloads keep the tier pairing (`single_slots >= EXT_RENDER_TIERS[tier_idx].1`)
+/// so heavy 3D scenes and single-pass TVB workloads expand to 128 MiB / 256 MiB without partial
+/// render spills. Once `active_render_vms` reaches Tier 0's pass-slot ceiling (`8`), single-pass
+/// light renders stay on their 64 MiB base PB heap unless the VM has submitted overlapping or
+/// multi-pass renders.
+fn pb_heap_ext_eligible(
+    single_slots: usize,
+    tier_idx: usize,
+    active_render_vms: u32,
+    has_multipass_demand: bool,
+) -> bool {
+    if single_slots < EXT_RENDER_TIERS[tier_idx].1 {
+        return false;
+    }
+    if (active_render_vms as usize) >= EXT_RENDER_TIERS[0].1 && !has_multipass_demand {
+        return false;
+    }
+    true
 }
 
 pub(crate) struct RenderArena(crate::cleanup::Deferred<RenderInner>);
@@ -1947,6 +2055,9 @@ struct Ready {
     /// Single-VM render pass slot target (excluding multi-VM Tier 1 expansion), gating
     /// `PB_HEAP_EXT_TIERS` so concurrent light-render VMs do not allocate 256 MiB PB heaps.
     single_vm_render_slots: usize,
+    /// True once this VM has submitted overlapping or multi-pass renders, used to gate optional
+    /// PB heap expansion under high multi-VM concurrency.
+    has_multipass_demand: bool,
     /// Device-wide count of open rendering VMs; decremented once on `Cache::close()` or drop.
     render_vm_counter: Option<Arc<AtomicU32>>,
     /// Last compute submission and the back-to-back run it continues.
@@ -2583,6 +2694,13 @@ impl Cache {
                 if let Some(base) = ready.render.as_ref() {
                     self.grow_pb_ext(base, &vm.vm, hints.quarantined_pb_mask);
                 }
+                let active_passes = self.active_render_passes.load(Ordering::Acquire);
+                let active_vms = hints.active_render_vms.load(Ordering::Acquire);
+                if active_passes != 0 || (render_count as usize) >= RENDER_BURST_COMMANDS {
+                    ready.has_multipass_demand = true;
+                }
+                let quarantine_min_slots =
+                    quarantine_required_render_slots(hints.quarantined_render_mask);
                 let current_slots = BASE_RENDER_SLOTS
                     + ready
                         .render_ext
@@ -2595,8 +2713,6 @@ impl Cache {
                     // SAFETY: ktime_get has no preconditions.
                     let now = unsafe { kernel::bindings::ktime_get() } as u64;
                     let state = &mut *ready;
-                    let active_passes = self.active_render_passes.load(Ordering::Acquire);
-                    let active_vms = hints.active_render_vms.load(Ordering::Acquire);
                     let (target, single_target) = target_render_slots_for(
                         &mut state.last_render_ns,
                         &mut state.render_burst,
@@ -2614,6 +2730,20 @@ impl Cache {
                             break;
                         }
                         if state.render_ext[idx].is_none() {
+                            let required_for_quarantine = start < quarantine_min_slots;
+                            let (mem_bytes, fw_va_bytes) = render_ext_tier_bytes(end - start);
+                            let admitted = required_for_quarantine
+                                || optional_ext_admitted(
+                                    crate::memacct::LEDGER.unreclaimable_headroom(
+                                        vm.vm.memory_client().map(core::ops::Deref::deref),
+                                    ),
+                                    self.factory.fw_va_remaining(),
+                                    mem_bytes,
+                                    fw_va_bytes,
+                                );
+                            if !admitted {
+                                break;
+                            }
                             // Best effort: stop on allocation failure, keeping lower tiers.
                             state.render_ext[idx] = RenderExtArena::new(
                                 &self.factory,
@@ -2632,8 +2762,9 @@ impl Cache {
                 if let Some(base) = ready.render.as_ref() {
                     let base_blocks = base.pools.heap_blocks();
                     let single_slots = ready.single_vm_render_slots;
+                    let has_multipass = ready.has_multipass_demand;
                     for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
-                        if single_slots < EXT_RENDER_TIERS[idx].1
+                        if !pb_heap_ext_eligible(single_slots, idx, active_vms, has_multipass)
                             || ready.render_ext[idx].is_none()
                         {
                             break;
@@ -2643,6 +2774,18 @@ impl Cache {
                         }
                         if ready.pb_heap_ext[idx].is_none() {
                             let chunk_start = start.max(base_blocks);
+                            let chunk_blocks = end - chunk_start;
+                            let (mem_bytes, fw_va_bytes) = pb_heap_ext_tier_bytes(chunk_blocks);
+                            if !optional_ext_admitted(
+                                crate::memacct::LEDGER.unreclaimable_headroom(
+                                    vm.vm.memory_client().map(core::ops::Deref::deref),
+                                ),
+                                self.factory.fw_va_remaining(),
+                                mem_bytes,
+                                fw_va_bytes,
+                            ) {
+                                break;
+                            }
                             // Best effort: stop on failure so the backed PB VA stays contiguous.
                             ready.pb_heap_ext[idx] = PbHeapExtArena::new(
                                 &self.factory,
@@ -2650,7 +2793,7 @@ impl Cache {
                                 &vm.vm,
                                 &self.live,
                                 chunk_start,
-                                end - chunk_start,
+                                chunk_blocks,
                             )
                             .ok();
                             if ready.pb_heap_ext[idx].is_none() {

@@ -48,26 +48,9 @@
 			status = "disabled";
 		};
 	};
-
-	/* Keyboard backlight: ADT pwm0/kbd-backlight, channel 0 at 25 kHz */
-	led-controller {
-		compatible = "pwm-leds";
-
-		led-0 {
-			pwms = <&fpwm0 0 40000>;
-			label = "kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
-			default-state = "keep";
-		};
-	};
 };
 
-/* The keyboard backlight PWM (ADT pwm0) */
-&fpwm0 {
-	status = "okay";
-};
+#include "t6050-kbd-backlight.dtsi"
 
 /* A block t6050-die0.dtsi does not describe yet: the third HPM bus */
 &die0 {
@@ -181,14 +164,23 @@
 };
 
 /*
- * Nothing here drives the SMC pcIO outputs (apple,smc-pcio-gpio), and the AFE
- * reset above uses gp1c, so the node goes. This board's templates,
- * pKW8('pcIO', lo, hi) as (hi << 32) | lo, are the J716c's:
- *   0 dp2hdmi_pwr_en (0x0, 0x1a0000)
- *   1 hdmi_pwr_en    (0x800000, 0xf0000)
- *   2 afe-reset      (0x10000, 0x11c0000)
+ * The SoC's pcIO node is named "gpio", which this board's gP bank (below) takes, so it goes and
+ * the pcIO outputs come back as "gpio-pcio" under the same label. Its templates,
+ * pKW8('pcIO', lo, hi) as (hi << 32) | lo, are the J716c's and the K114/K116's:
+ *   0 dp2hdmi_pwr_en (0x0, 0x1a0000)     the HDMI converter's power enables
+ *   1 hdmi_pwr_en    (0x800000, 0xf0000)  (t6050-atc3-hdmi.dtsi)
+ *   2 afe-reset      (0x10000, 0x11c0000) left out: the AFE reset above uses gp1c
  */
 /delete-node/ &smc_pcio;
+
+&smc {
+	smc_pcio: gpio-pcio {
+		compatible = "apple,smc-pcio-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000>;
+	};
+};
 
 /*
  * The SMC's first GPIO bank, the gP keys: the N1's power line is gP13.
@@ -282,7 +274,7 @@
  *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the debug port; t6050-atc0-enable.dtsi, end of file)
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c
- *   MagSafe                  hpm5 nub-spmi-a0 0x08 (not a USB-C connector)
+ *   MagSafe                  hpm5 nub-spmi-a0 0x08 (t6050-magsafe.dtsi, no connector node)
  * There is no usb-drd3 and no nub-spmi-a2, so ATC3's USB chain and that bus
  * stay off.
  */
@@ -347,6 +339,8 @@
 		};
 	};
 };
+
+#include "t6050-magsafe.dtsi"
 
 &usb_drd1 {
 	port {
@@ -485,6 +479,22 @@
 
 &smc_hwmon {
 	/delete-property/ apple,soc-die-keys;
+	/* Fan guard keys: see the fan nodes below. */
+	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
+	apple,fan-guard-millicelsius = <90000>;
+	/*
+	 * At the guard every fan runs at its maximum (the SMC holds them at
+	 * their minimum under Linux) until the hottest guard key is 10 C
+	 * below the limit. Hand-chosen, like the limit: the SMC and the ADT
+	 * carry no thermal margin the driver can read. 10 C: with both fans
+	 * near their maximum the combined CPU+GPU load held TCMb at or below
+	 * 82 C, so a release at 80 C ends the hold once the load eases; at
+	 * the SMC's minimum speeds the same load took 41 s from a cool start
+	 * to 100 C, so a hold and release cycle lasts tens of seconds, not a
+	 * 2 s watch tick.
+	 */
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
 	/delete-node/ temperature-TH0x;
 	/delete-node/ temperature-TB0T;
 	/delete-node/ temperature-TCHP;
@@ -492,9 +502,13 @@
 
 	/*
 	 * The T6050 SMC spells the fan mode keys F0md/F1md, as on the J775D. The
-	 * SMC drives the fans; as on the J714s, it also accepts a manual speed for
-	 * either from userspace, within the fan's own minimum and maximum, and
-	 * takes the fan back when the target is set to 0.
+	 * SMC drives the fans; userspace may set a target speed for either, as
+	 * on the J714s, and writing 0 hands the fan back. A manual fan is not
+	 * under the SMC's thermal loop, so the driver ends a target after
+	 * fan_lease_s seconds without a rewrite, and runs both fans at their
+	 * maximum whenever the hottest of the guard keys reaches
+	 * apple,fan-guard-millicelsius: the CPU cluster maximum (TCMb) and the
+	 * TVD* die sensors. Keys this SMC lacks are skipped.
 	 */
 	fan-F0Ac {
 		apple,fan-mode = "F0md";
@@ -939,9 +953,83 @@
 	apple,pcie-tunnel = <&acio2_pcie_tunnel>;
 };
 
-/* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
+/*
+ * The AOP GPIO pins in use: the HDMI converter's hotplug (14) and the LSTX pins of the three
+ * routers, 77 (acio0), 79 (acio1) and 81 (acio2). Pin 15, the converter's force-dpfu, stays
+ * reserved.
+ */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
+};
+
+/*
+ * The HDMI port (ATC3). The J716s ADT gives it to dcpext1 (dp-switch-ufp-endpoint 1, port 0:
+ * crossbar state 2), where the J714s and the K boards have dcpext0. Its converter's power enables
+ * are pcIO outputs 1 (hdmi_pwr_en) and 0 (dp2hdmi_pwr_en), as on the K114.
+ */
+#define T6050_HDMI_DCPEXT		dcpext1
+#define T6050_HDMI_MUX_INDEX		2
+#define T6050_HDMI_PWREN_LINE		1
+#define T6050_DP2HDMI_PWREN_LINE	0
+#include "t6050-atc3-hdmi.dtsi"
+
+/*
+ * HDMI audio: macOS plays the HDMI port's sound through dp-audio2, dcpext1's (the J716s ADT:
+ * dp-audio2 -> dart-dispext1-isoc / admac-dispext1, power gate DISPEXT1_ADMA), fed by the
+ * engine's own ADMAC as in t6050-j714s-dpaudio.dtsi. The DCP side starts unless
+ * appledrm.hdmi_audio=0. The boot loader finds the ADMAC's control block by its alias and copies
+ * the block's ADT tunables into it.
+ */
+/ {
+	aliases {
+		admac-dispext1-control = &admac_dispext1_ced_ssw;
+	};
+
+	dpaudio2: audio-controller-2 {
+		compatible = "apple,t6050-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext1 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext1_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio2_dcpext1: endpoint {
+					remote-endpoint = <&dcpext1_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext1 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext1_audio: endpoint {
+				remote-endpoint = <&dpaudio2_dcpext1>;
+			};
+		};
+	};
+};
+
+&ps_dispext1_adma {
+	status = "okay";
+};
+
+&dispext1_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext1 {
+	status = "okay";
 };
 
 /* macOS offers High Power mode on this machine */
@@ -951,3 +1039,7 @@
 
 /* The GPU and the internal panel, for the boot loader's handoff */
 #include "t6050-j716s-gpu-panel.dtsi"
+
+&aop_accel {
+	label = "accel-base";
+};
