@@ -2055,12 +2055,12 @@ impl Gpu for GpuManager::ver {
     }
 
     fn sleep_complete(&self, start_cpu: &dyn Fn()) {
-        self.sleep_sealed.store(false, Ordering::Release);
         #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
         let _ = start_cpu;
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
         {
             let Some(stop) = self.sleep_stop.lock().take() else {
+                self.sleep_sealed.store(false, Ordering::Release);
                 return;
             };
             let dev = self.raw_device();
@@ -2074,55 +2074,72 @@ impl Gpu for GpuManager::ver {
             // SAFETY: Reads a global PM flag word.
             let real = unsafe { kernel::bindings::pm_resume_via_firmware() };
             if !stopped {
+                self.sleep_sealed.store(false, Ordering::Release);
                 dev_info!(
                     self.dev.as_ref(),
                     "s2r: sleep refused before the commit; GPU firmware kept running\n"
                 );
                 return;
             }
-            if stop.idle_ret != 0 || wake_err != 0 {
-                self.crashed.store(true, Ordering::Relaxed);
-                dev_err!(
-                    self.dev.as_ref(),
-                    "s2r: GPU firmware stop failed at the commit (idle {} wake {})\n",
-                    stop.idle_ret,
-                    wake_err
-                );
+            // From here on the firmware is stopped. `sleep_sealed` stays set until it runs
+            // again, so nothing is sent to a halted mailbox; on failure it stays set for good.
+            if !real {
+                // Refused after the commit: the GPU block was not power-cycled, so the idled
+                // ASC cannot be restarted warm.
+                self.sleep_failed(format_args!(
+                    "s2r: sleep refused after the commit; GPU firmware stays stopped until reboot\n"
+                ));
                 return;
             }
-            // The firmware was stopped at the commit: restart it, whether the sleep reached the
-            // hardware or was refused after the commit.
-            let res = {
-                let mut guard = self.rtkit.lock();
-                match guard.as_mut().as_pin_mut() {
-                    None => Err(ENODEV),
-                    Some(mut rtk) => rtk.as_mut().warm_restart().and_then(|()| {
-                        start_cpu();
-                        rtk.as_mut().boot()
-                    }),
-                }
-            };
-            match res {
-                Ok(()) => {
-                    let kick = self.kick_firmware();
-                    dev_info!(
-                        self.dev.as_ref(),
-                        "s2r: GPU firmware restarted warm (real {}, idle {} us, kick {:?})\n",
-                        real,
-                        stop.idle_us,
-                        kick
-                    );
-                }
-                Err(e) => {
-                    self.crashed.store(true, Ordering::Relaxed);
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "s2r: GPU firmware warm restart failed: {:?}\n",
-                        e
-                    );
-                }
+            if stop.idle_ret != 0 || wake_err != 0 {
+                self.sleep_failed(format_args!(
+                    "s2r: GPU firmware stop failed at the commit (idle {} wake {})\n",
+                    stop.idle_ret, wake_err
+                ));
+                return;
             }
+            // Restart without `self.rtkit` held: `apple_rtkit_warm_restart()` flushes the RTKit
+            // workqueue and `apple_rtkit_boot()` waits on messages handled there, and the receive
+            // callbacks take that lock to send. While `sleep_sealed` is set they fail fast.
+            // SAFETY: `stop.rtk` is the RTKit instance installed at probe; it lives as long as the
+            // bound device, and the PM core keeps the device bound across this callback.
+            let res = kernel::error::to_result(unsafe {
+                kernel::bindings::apple_rtkit_warm_restart(stop.rtk)
+            })
+            .and_then(|()| {
+                start_cpu();
+                // SAFETY: As above.
+                kernel::error::to_result(unsafe { kernel::bindings::apple_rtkit_boot(stop.rtk) })
+            });
+            if let Err(e) = res {
+                self.sleep_failed(format_args!(
+                    "s2r: GPU firmware warm restart failed: {:?}\n",
+                    e
+                ));
+                return;
+            }
+            self.sleep_sealed.store(false, Ordering::Release);
+            let kick = self.kick_firmware();
+            dev_info!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware restarted warm (real {}, idle {} us, kick {:?})\n",
+                real,
+                stop.idle_us,
+                kick
+            );
         }
+    }
+}
+
+#[versions(AGX)]
+impl GpuManager::ver {
+    /// The firmware was stopped at the sleep commit and will not run again: keep the sleep gate
+    /// closed, mark the GPU crashed and fail all pending work.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn sleep_failed(&self, msg: core::fmt::Arguments<'_>) {
+        self.crashed.store(true, Ordering::Relaxed);
+        dev_err!(self.dev.as_ref(), "{}", msg);
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
     }
 }
 
