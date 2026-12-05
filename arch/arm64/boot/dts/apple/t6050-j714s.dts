@@ -517,6 +517,8 @@
 /* The 14-inch M5 Pro has High Power mode */
 &clpc {
 	apple,high-power-mode;
+	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
+	apple,cpu-busy-floor = <6 2>;
 };
 
 &sgx {

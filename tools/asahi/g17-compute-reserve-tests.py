@@ -80,8 +80,10 @@ def sources(mutation):
     elif mutation == 'claim-after-provision':
         files['queue/mod.rs'] = files['queue/mod.rs'].replace(
             '            .then(|| super::context::ComputeClaim::new(&self.context));\n'
-            '        if engine == Engine::Compute {\n            self.ensure_compute(&command)?;\n        }',
-            '            .then(|| ());\n        if engine == Engine::Compute {\n            self.ensure_compute(&command)?;\n'
+            '        if engine == Engine::Compute {\n            let command = entry.command.as_ref().ok_or(EIO)?;\n'
+            '            self.ensure_compute(command)?;\n        }',
+            '            .then(|| ());\n        if engine == Engine::Compute {\n'
+            '            let command = entry.command.as_ref().ok_or(EIO)?;\n            self.ensure_compute(command)?;\n'
             '        }\n        let claim = claim.map(|()| super::context::ComputeClaim::new(&self.context));', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
@@ -156,7 +158,7 @@ def structure(files):
             'crate::memacct::device_memory(|| compute::Kit::new(', 'firmware.queues.stock('),
         'the claim precedes the SUBMIT provision, and the command is queued after it': ordered(
             item(files['queue/mod.rs'], '    fn enqueue('), 'super::context::ComputeClaim::new(&self.context)',
-            'self.ensure_compute(&command)?;', 'Packet::new(', 'claim,', '.enqueue(packet'),
+            'self.ensure_compute(command)?;', 'Packet::new(', 'claim,', '.enqueue(packet'),
         'given-back pools go to their owner': 'keep_backing(&mut self.reserves, &mut vacated);' in item(runtime, 'pub(super) fn observe_pool_releases('),
         'recycled rings go to their owner': 'keep_backing(&mut self.queues.reserves, &mut vacated);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
         'the pool pass frees idle owners\' spares': 'self.queues.trim_reserves(deferred);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),

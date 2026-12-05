@@ -119,8 +119,8 @@ MUTATIONS = {
     'borrowed-frontier-ignored': [('replay', 'borrowed_owner == owner && crate::g17::job::Order::contains(through, sequence)', 'false')],
     'borrowed-frontier-any-owner': [('replay', 'borrowed_owner == owner && ', '')],
     'borrowed-not-parked': [('replay', '                || entry.borrowed_replay.is_some()\n', '')],
-    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.borrowed_dependencies = None;\n        entry.borrowed_replay = None;\n',
-                               '        entry.pair = pair.take();\n        entry.borrowed_dependencies = None;\n')],
+    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
+                               '        entry.pair = pair.take();\n        entry.clear_dependencies();\n')],
     'own-slot-is-sibling': [('replay', '            .filter(|(index, _)| *index != slot)\n', '')],
     'tiling-frontier-ignored': [('replay', '                    || Self::entry_parked_through(entry, owner, tiling_through)\n', '')],
     'owed-slow-path': [('events', 'if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {',
@@ -284,7 +284,7 @@ impl Pair {
     fn published_in_flight(&self) -> bool { !self.quarantined && !self.active.is_empty() }
     fn in_flight(&self) -> bool { !self.active.is_empty() }
     fn stamp_waiting(&self) -> bool { false }
-    fn dependency_snapshot(&self) -> Dependencies { Dependencies }
+    fn snapshot_dependencies_into(&self, _out: &mut Dependencies) {}
     fn switch_in_flight(&self) -> Option<u64> { None }
     /// The front is done once both stamps cover it.
     fn observation_packet(&self, _masks: [u64; 2], stamps: [u32; 2], state: u32) -> Result<Option<u64>> {
@@ -317,6 +317,10 @@ struct Entry {
     borrowed_replay: Option<(u64, u64)>,
     event_masks: [u64; 2], missed_event: bool, closed: bool,
     pending_error: Option<(Arc<VmStatus>, i32)>, pending_timeout: bool, growing: bool,
+}
+impl Entry {
+    fn snapshot_dependencies(&mut self) { self.borrowed_dependencies = Some(Dependencies); }
+    fn clear_dependencies(&mut self) { self.borrowed_dependencies = None; }
 }
 pub struct RenderState { entries: Vec<Option<Entry>> }
 impl RenderState {

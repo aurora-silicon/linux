@@ -2894,7 +2894,9 @@ mod compute_horizon_scope {
         assert!(!fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
 
-        // Two co-resident cross-VM renders: VM 1 faults on FS 0x100 while VM 2 has live render 0x200.
+        // Two co-resident cross-VM renders: VM 1 faults on FS 0x100 while VM 2 has live render
+        // 0x200 on the same queue pair. The firmware may complete VM 2's unfinished render
+        // without running it, so that render fails as well.
         let mut r2_ta = [0u32; 16];
         let mut r2_fs = [0u32; 16];
         r2_ta[0] = 0x200; r2_fs[0] = 0x200;
@@ -2920,6 +2922,37 @@ mod compute_horizon_scope {
         };
         fw.engine.ta_target[0] = 0x200;
         fw.engine.fs_target[0] = 0x200;
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect);
+        let reset = |fw: &mut RecFirmware| for f in fw.engine.flights.iter_mut() {
+            f.doomed = false;
+            f.recovery_suspect = false;
+        };
+        // The same with no fault latched (a hang): the snapshot names VM 1's render.
+        reset(&mut fw);
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, None), Ok(()));
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].doomed);
+        // A render of another VM that finished before the halt is neither suspect nor failed.
+        reset(&mut fw);
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0x200, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(!fw.engine.flights[0].recovery_suspect);
+        assert!(!fw.engine.flights[1].recovery_suspect);
+        assert!(!fw.engine.flights[1].doomed);
+        // No render failed: an unfinished render stays suspect until its receipt.
+        reset(&mut fw);
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 15, None), Ok(()));
+        assert!(fw.engine.flights[0].recovery_suspect && !fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect && !fw.engine.flights[1].doomed);
+        // An unfinished render on another queue pair stays suspect too.
+        reset(&mut fw);
+        fw.engine.flights[1].render_pair = 1;
+        fw.engine.ta_target[1] = 0x200;
+        fw.engine.fs_target[1] = 0x200;
         assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
         assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
         assert!(fw.engine.flights[0].doomed);

@@ -370,7 +370,12 @@ impl Registry {
             buffers <- BufferIds::new(),
             metrics: Arc::new(MetricsIds::for_firmware(variant.m5_commands)?, GFP_KERNEL)?,
             qos_ids: QosIds::new()?,
-            admission: admission::Pool::with_waiters(kick::queue_limit(variant.qid_floor), queues, renders)?,
+            admission: admission::Pool::with_waiters_and_depth(
+                kick::queue_limit(variant.qid_floor),
+                super::pairs::render_depth_for_device(variant.m5_commands),
+                queues,
+                renders,
+            )?,
             render: render::RenderState::new(clusters, deflake, descriptor_flags)?,
             identities: queue::Identities::new(),
             compute: {
@@ -1565,8 +1570,10 @@ pub(super) struct Backend {
     /// ([`Backend::claim_outer`], [`Backend::publish_claimed`]).
     #[pin]
     outer_compute: kernel::sync::Mutex<Option<super::initdata::OuterClaim>>,
+    outer_compute_held: core::sync::atomic::AtomicBool,
     #[pin]
     outer_render: kernel::sync::Mutex<Option<super::initdata::OuterClaim>>,
+    outer_render_held: core::sync::atomic::AtomicBool,
     /// Render pair admission, shared by every logical queue of the session.
     admission: Arc<admission::Pool>,
     /// The render pair this owner last published to without the device mutex
@@ -1575,6 +1582,8 @@ pub(super) struct Backend {
     /// Render pairs this owner may hold, fixed at creation with its scheduler's
     /// credits and its render pool's sizing.
     pairs: u8,
+    /// Commands each physical render pair of this owner holds in flight.
+    render_depth: u8,
     /// Physical compute channels this owner may hold (up to three on M5 Pro, one elsewhere).
     compute_channels: u8,
     /// The publication batch of this owner's last publication, finished and kept for the
@@ -1780,10 +1789,13 @@ impl Backend {
                     sibling_backoff_until: core::sync::atomic::AtomicU64::new(0),
                     claimed <- kernel::new_mutex!(None, "g17::Backend::claimed"),
                     outer_compute <- kernel::new_mutex!(None, "g17::Backend::outer_compute"),
+                    outer_compute_held: core::sync::atomic::AtomicBool::new(false),
                     outer_render <- kernel::new_mutex!(None, "g17::Backend::outer_render"),
+                    outer_render_held: core::sync::atomic::AtomicBool::new(false),
                     admission,
                     direct_slot: core::sync::atomic::AtomicU32::new(0),
                     pairs: super::pairs::per_owner(),
+                    render_depth: super::pairs::render_depth_for_device(shared.variant.m5_commands),
                     compute_channels: super::pairs::compute_channels_per_owner(),
                     spare_batch <- kernel::new_mutex!(None, "g17::Backend::spare_batch"),
                 }),
@@ -1793,15 +1805,22 @@ impl Backend {
         ))
     }
 
-    /// A publication batch: the one the last publication left, else a new one.
+    /// A publication batch: borrows the cached spare in place when uncontended, else allocates
+    /// a new one without blocking on the spare mutex.
     pub(super) fn publication_batch(&self) -> Result<PublicationBatch<'_>> {
-        // Take the spare first: a new batch is allocated without the lock held.
-        let spare = self.spare_batch.lock().take();
-        let batch = match spare {
-            Some(batch) => batch,
-            None => DeferredBatch::publication()?,
-        };
-        Ok(PublicationBatch { batch, spare: &self.spare_batch })
+        if let Some(guard) = self.spare_batch.try_lock() {
+            if guard.is_some() {
+                return Ok(PublicationBatch {
+                    storage: PublicationBatchStorage::Borrowed(guard),
+                    spare: &self.spare_batch,
+                });
+            }
+            drop(guard);
+        }
+        Ok(PublicationBatch {
+            storage: PublicationBatchStorage::Owned(DeferredBatch::publication()?),
+            spare: &self.spare_batch,
+        })
     }
 
     /// Installs the shared aperture this owner's SUBMIT prepared, if no publication did yet, and
@@ -2355,10 +2374,10 @@ pub(super) struct DeferredBatch {
     tvb: KVVec<super::buffer::TvbRelease>,
 }
 impl DeferredBatch {
-    const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH as usize
+    const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
         > crate::hw::t8140::queues::COMPUTE_DEPTH
     {
-        crate::hw::t8140::queues::RENDER_DEPTH as usize
+        crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
     } else {
         crate::hw::t8140::queues::COMPUTE_DEPTH
     };
@@ -2502,6 +2521,9 @@ impl DeferredBatch {
     }
     /// Called only after releasing the device mutex.
     pub(super) fn finish(&mut self) {
+        if self.is_idle() {
+            return;
+        }
         use super::completion::Deferred;
         if self.has_source_completions {
             for _ in 0..self.values.len() {
@@ -2541,31 +2563,57 @@ impl DeferredBatch {
     }
 }
 
-/// A [`DeferredBatch::publication`] lent by a [`Backend`]: an idle batch goes back to it when
-/// the publication ends, so a steady stream of publications allocates none.
+enum PublicationBatchStorage<'a> {
+    Borrowed(kernel::sync::MutexGuard<'a, Option<DeferredBatch>>),
+    Owned(DeferredBatch),
+}
+
+/// A [`DeferredBatch::publication`] lent by a [`Backend`]: borrows the cached batch in place
+/// under `spare` when uncontended (one lock, no moves), or owns a fresh batch that returns to
+/// `spare` on drop when idle and uncontended.
 pub(super) struct PublicationBatch<'a> {
-    batch: DeferredBatch,
+    storage: PublicationBatchStorage<'a>,
     spare: &'a kernel::sync::Mutex<Option<DeferredBatch>>,
 }
 impl core::ops::Deref for PublicationBatch<'_> {
     type Target = DeferredBatch;
     fn deref(&self) -> &DeferredBatch {
-        &self.batch
+        match &self.storage {
+            PublicationBatchStorage::Borrowed(guard) => {
+                (**guard).as_ref().expect("borrowed PublicationBatch always holds Some")
+            }
+            PublicationBatchStorage::Owned(batch) => batch,
+        }
     }
 }
 impl core::ops::DerefMut for PublicationBatch<'_> {
     fn deref_mut(&mut self) -> &mut DeferredBatch {
-        &mut self.batch
+        match &mut self.storage {
+            PublicationBatchStorage::Borrowed(guard) => {
+                (**guard).as_mut().expect("borrowed PublicationBatch always holds Some")
+            }
+            PublicationBatchStorage::Owned(batch) => batch,
+        }
     }
 }
 impl Drop for PublicationBatch<'_> {
     fn drop(&mut self) {
-        // A batch still holding work drops it here, as an unlent batch would.
-        let batch = core::mem::replace(&mut self.batch, DeferredBatch::empty());
-        if batch.is_idle() {
-            let mut spare = self.spare.lock();
-            if spare.is_none() {
-                *spare = Some(batch);
+        match &mut self.storage {
+            PublicationBatchStorage::Borrowed(guard) => {
+                // A batch still holding work drops it here, as an unlent batch would.
+                if !(**guard).as_ref().is_some_and(DeferredBatch::is_idle) {
+                    let _ = (**guard).take();
+                }
+            }
+            PublicationBatchStorage::Owned(owned) => {
+                let batch = core::mem::replace(owned, DeferredBatch::empty());
+                if batch.is_idle() {
+                    if let Some(mut spare) = self.spare.try_lock() {
+                        if spare.is_none() {
+                            *spare = Some(batch);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2678,6 +2726,7 @@ struct DirectHost<'a> {
     port: &'a super::port::Port,
     outer: Option<super::port::OuterClaim<'a>>,
     m5_outer: Option<&'a mut super::initdata::OuterClaim>,
+    m5_compute_room: Option<super::port::M5ComputeRoom>,
     m5_outer_guard: Option<kernel::sync::MutexGuard<'a, Option<(u32, u64, u64)>>>,
     m5: bool,
     generation: u64,
@@ -2712,10 +2761,16 @@ impl compute::Host for DirectHost<'_> {
     }
     fn publish_outer(&mut self, priority: u8, slot: &super::fw::channels::WorkSlot) -> Result {
         if self.m5 {
-            let claim = self.m5_outer.as_deref_mut().ok_or(EIO)?;
             let guard = self
                 .m5_outer_guard
                 .get_or_insert_with(|| self.port.m5_outer_lock());
+            if let Some(room) = self.m5_compute_room.take() {
+                return self
+                    .port
+                    .publish_m5_compute_room_locked(guard, priority, room, slot)
+                    .map(|_| ());
+            }
+            let claim = self.m5_outer.as_deref_mut().ok_or(EIO)?;
             return self
                 .port
                 .publish_m5_compute_locked(guard, priority, claim, slot)
@@ -3648,22 +3703,21 @@ impl Backend {
         }
         let priority = packet.context.policy().priority();
         // Reuse the M5 outer claim already reserved during prepare_compute() when present and
-        // matching priority, avoiding a redundant Port::m5_outer lock trip and unused-claim drop
-        // notification; otherwise reserve before locking the compute cell.
-        let (mut m5_outer, from_held) = if m5 {
-            let claimed = {
-                let mut held = self.outer_compute.lock();
-                if held.as_ref().is_some_and(|claim| {
-                    claim.remaining() != 0 && claim.priority() == usize::from(priority)
-                }) {
-                    held.take()
-                } else {
-                    None
+        // matching priority; otherwise observe one outer slot under a single unbroken
+        // `Port::m5_outer` lock inside the compute cell lock (no `OuterClaim` or second lock).
+        let (mut m5_outer, from_held) = if m5 && self.outer_compute_held.load(Ordering::Acquire) {
+            let mut held = self.outer_compute.lock();
+            if held.as_ref().is_some_and(|claim| {
+                claim.remaining() != 0 && claim.priority() == usize::from(priority)
+            }) {
+                let claim = held.take();
+                self.outer_compute_held.store(false, Ordering::Release);
+                (claim, true)
+            } else {
+                if held.is_none() {
+                    self.outer_compute_held.store(false, Ordering::Release);
                 }
-            };
-            match claimed {
-                Some(claim) => (Some(claim), true),
-                None => (Some(port.reserve_m5_compute(priority).ok()?), false),
+                (None, false)
             }
         } else {
             (None, false)
@@ -3685,16 +3739,23 @@ impl Backend {
             {
                 return None;
             }
-            let outer = if m5 {
-                None
+            let (outer, m5_compute_room, m5_outer_guard) = if m5 {
+                if m5_outer.is_some() {
+                    (None, None, None)
+                } else {
+                    let guard = port.m5_outer_lock();
+                    let room = port.observe_m5_compute_locked(&guard, priority).ok()?;
+                    (None, Some(room), Some(guard))
+                }
             } else {
-                Some(port.reserve_compute(priority).ok()?)
+                (Some(port.reserve_compute(priority).ok()?), None, None)
             };
             let mut host = DirectHost {
                 port,
                 outer,
                 m5_outer: m5_outer.as_mut(),
-                m5_outer_guard: None,
+                m5_compute_room,
+                m5_outer_guard,
                 m5,
                 generation,
             };
@@ -3747,6 +3808,7 @@ impl Backend {
                 if !held.as_ref().is_some_and(|existing| existing.remaining() != 0) {
                     // Replace None or an already-spent claim (whose drop notifies nobody).
                     *held = Some(claim);
+                    self.outer_compute_held.store(true, Ordering::Release);
                 } else {
                     drop(held);
                     drop(claim);
@@ -3819,6 +3881,7 @@ impl Backend {
         match port.reserve_m5_outer(self.context.policy().priority(), count) {
             Ok(claim) => {
                 *held = Some(claim);
+                self.outer_compute_held.store(true, Ordering::Release);
                 Ok(true)
             }
             Err(error) if error == EBUSY => Ok(false),
@@ -3834,7 +3897,7 @@ impl Backend {
         if !firmware.init.is_m5() {
             return Ok(true);
         }
-        let (held, count) = match engine {
+        let (held, held_flag, count) = match engine {
             crate::g17::job::Engine::Compute => {
                 let slots = firmware
                     .queues
@@ -3846,10 +3909,10 @@ impl Backend {
                     .map(|queue| queue.outer_slots())
                     .max()
                     .unwrap_or(2);
-                (&self.outer_compute, slots)
+                (&self.outer_compute, &self.outer_compute_held, slots)
             }
             // Tiling and fragment: one slot each.
-            crate::g17::job::Engine::Render => (&self.outer_render, 2),
+            crate::g17::job::Engine::Render => (&self.outer_render, &self.outer_render_held, 2),
         };
         let mut held = held.lock();
         if held.as_ref().is_some_and(|claim| claim.remaining() != 0) {
@@ -3860,6 +3923,7 @@ impl Backend {
             Ok(claim) => {
                 // Replaces only a spent claim, whose drop notifies nobody.
                 *held = Some(claim);
+                held_flag.store(true, Ordering::Release);
                 Ok(true)
             }
             Err(error) if error == EBUSY => Ok(false),
@@ -3893,11 +3957,19 @@ impl Backend {
         if !self.context.is_m5() {
             return;
         }
-        let held = match engine {
-            crate::g17::job::Engine::Compute => &self.outer_compute,
-            crate::g17::job::Engine::Render => &self.outer_render,
+        let (held, held_flag) = match engine {
+            crate::g17::job::Engine::Compute => (&self.outer_compute, &self.outer_compute_held),
+            crate::g17::job::Engine::Render => (&self.outer_render, &self.outer_render_held),
         };
-        let claim = held.lock().take();
+        if !held_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let claim = {
+            let mut held = held.lock();
+            let claim = held.take();
+            held_flag.store(false, Ordering::Release);
+            claim
+        };
         drop(claim);
     }
 
@@ -4045,12 +4117,22 @@ impl Backend {
     /// its queue is already bound and nothing has to wait, as renders do. Any
     /// wait leaves the command, unpublished, to its scheduler.
     pub(super) fn try_compute_early(&self, packet: &Arc<super::job::Packet>) -> bool {
-        if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_dependencies() {
+        if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
         // A command the ray-traversal rule could hold now is left to its scheduler.
         if !self.traversal_inline(packet) {
             return false;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                packet.set_early_result(Err(ECANCELED));
+                return true;
+            }
+            packet.completion.fail_unpublished(error);
+            packet.set_early_result(Err(error));
+            return true;
         }
         if !packet.begin_publication() {
             packet.completion.fail_unpublished(ECANCELED);
@@ -4077,9 +4159,7 @@ impl Backend {
             packet.abandon_publication();
             return false;
         }
-        let result = self
-            .finish_publication(packet, result, &mut deferred)
-            .map(|_| ());
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
     }
@@ -4846,18 +4926,39 @@ mod shared_capacity_tests {
     #[test]
     fn a_publication_batch_comes_back_only_when_idle() {
         let spare = KBox::pin_init(kernel::new_mutex!(None::<DeferredBatch>), GFP_KERNEL).unwrap();
-        let lend = |batch| PublicationBatch { batch, spare: &spare };
+        let lend = |batch| PublicationBatch {
+            storage: PublicationBatchStorage::Owned(batch),
+            spare: &spare,
+        };
         let first = DeferredBatch::publication().unwrap();
         let kept = first.values.as_ptr();
         drop(lend(first));
-        let second = spare.lock().take().unwrap();
-        assert_eq!(second.values.as_ptr(), kept);
-        // Holding work: dropped with it, not kept.
-        let mut busy = lend(second);
+        // Uncontended borrow reuses the cached batch in place, and an idle owned
+        // fallback dropped while the borrow is held drops without blocking on `spare`.
+        {
+            let borrowed = PublicationBatch {
+                storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
+                spare: &spare,
+            };
+            assert_eq!(borrowed.values.as_ptr(), kept);
+            drop(lend(DeferredBatch::publication().unwrap()));
+        }
+        assert_eq!(spare.lock().as_ref().unwrap().values.as_ptr(), kept);
+        // Holding work on a borrowed batch drops it instead of keeping it.
+        {
+            let mut busy = PublicationBatch {
+                storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
+                spare: &spare,
+            };
+            busy.has_source_completions = true;
+        }
+        assert!(spare.lock().is_none());
+        // Holding work on an owned batch drops it instead of keeping it.
+        let mut busy = lend(DeferredBatch::publication().unwrap());
         busy.has_source_completions = true;
         drop(busy);
         assert!(spare.lock().is_none());
-        // Two lent at once: the first one back stays.
+        // Two owned batches lent at once: the first one back stays.
         let (a, b) = (DeferredBatch::publication().unwrap(), DeferredBatch::publication().unwrap());
         let kept = a.values.as_ptr();
         drop(lend(a));
