@@ -554,7 +554,7 @@ static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending;
 static void cpuhp_state_remove_instance_nocalls(int state, struct hlist_node *n)
 { assert(state == 7 && registered); (void)n; registered = false; removes++; }
 static void cpuhp_remove_multi_state(int state) { assert(state == 7 && !registered); }
-""" 
+"""
 
 
 def hotplug_checks():
