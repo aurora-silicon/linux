@@ -2965,9 +2965,8 @@ impl Queue {
             matrix_ops: requested_matrix_ops,
             cdm_auxiliary_allocation,
             plan,
-            m5_intersection,
+            intersections,
             m5_scratch,
-            intersection,
             scratch,
             usc_base,
             cdm_va,
@@ -2979,6 +2978,13 @@ impl Queue {
         } = &packet.command
         else {
             return Err(EINVAL);
+        };
+        let (intersection, m5_intersection) = match intersections.as_deref() {
+            Some(tables) => (&tables.g17p, &tables.m5),
+            None => (
+                &crate::g17::fw::compute::IntersectionTables::NONE,
+                &crate::g17::fw::m5::compute::IntersectionTables::NONE,
+            ),
         };
         let m5_scratch = *m5_scratch;
         if !self.graph.m5 && (*requested_matrix_ops || *cdm_auxiliary_allocation != 0) { return Err(EINVAL); }

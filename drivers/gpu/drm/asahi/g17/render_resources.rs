@@ -232,6 +232,11 @@ impl Programs {
         self.mesh_class
     }
 
+    pub(crate) fn stage_scs_ref(&self) -> Option<&[StageScratch; 2]> {
+        self.stage_scs.as_deref()
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn stage_scs(&self) -> Result<[StageScratch; 2]> {
         Ok(self.stage_scs.as_deref().copied().unwrap_or([StageScratch::NONE; 2]))
     }
@@ -312,7 +317,6 @@ pub(crate) struct Plan {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StagePlan {
-    pub(crate) scs: StageScratch,
     pub(crate) resource_flags: u64,
     pub(crate) ptc_max: u32,
 }
@@ -400,23 +404,28 @@ impl M5Policy {
         let (budget, active_kicks) = match priority { 0 => (&self.budgets[0], 3), 1..=3 => (&self.budgets[1], 4),
             _ => return Err(EINVAL) };
         let (demand, stage_demands) = programs.demands(self.render_demand, self.render_stages)?;
-        let scs = programs.stage_scs()?;
-        let stage = |d: RenderDemand, scs| -> Result<StagePlan> { Ok(StagePlan {
-            scs,
+        let stage = |d: RenderDemand| -> Result<StagePlan> { Ok(StagePlan {
             resource_flags: d.resource_flags().map_err(|_| EINVAL)?,
             ptc_max: (d.pressure() / active_kicks).clamp(96, 512),
         }) };
+        let (scs_pages, scs_aux) = match programs.stage_scs_ref() {
+            Some(scs) => (
+                scs[0].scratch.pages().max(scs[1].scratch.pages()),
+                scs[0].auxiliary_allocation.max(scs[1].auxiliary_allocation),
+            ),
+            None => (0, 0),
+        };
         let request = budget.render_scs_requirements(
             demand.requirements().map_err(|_| EINVAL)?,
-            scs[0].scratch.pages().max(scs[1].scratch.pages()),
-            scs[0].auxiliary_allocation.max(scs[1].auxiliary_allocation)).map_err(|_| EINVAL)?;
+            scs_pages,
+            scs_aux).map_err(|_| EINVAL)?;
         let sizes = budget.sizes(request, History::default())
             .map_err(|_| EINVAL)?;
         Ok(Plan {
             geometry: sizes.geometry().map_err(|_| EINVAL)?, sizes,
             resource_flags: demand.resource_flags().map_err(|_| EINVAL)?,
             pressure: demand.pressure(),
-            stages: Some([stage(stage_demands[0], scs[0])?, stage(stage_demands[1], scs[1])?]),
+            stages: Some([stage(stage_demands[0])?, stage(stage_demands[1])?]),
         })
     }
 }

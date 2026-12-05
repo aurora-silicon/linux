@@ -110,11 +110,18 @@ static int macsmc_rtc_get_time(struct device *dev, struct rtc_time *tm)
 	memcpy(&off, p_off, RTC_BYTES);
 	kfree(p_off);
 
+	/*
+	 * Nothing has been stored yet: the counter alone is the time since
+	 * the PMU first powered up, not the wall-clock time.
+	 */
+	if (!off)
+		return -EINVAL;
+
 	/* Sign extend from 48 to 64 bits, then arithmetic shift right 15 bits to get seconds */
 	now = sign_extend64(ctr + off, RTC_BITS - 1) >> RTC_SEC_SHIFT;
 	rtc_time64_to_tm(now, tm);
 
-	return ret;
+	return 0;
 }
 
 static int macsmc_rtc_set_time(struct device *dev, struct rtc_time *tm)

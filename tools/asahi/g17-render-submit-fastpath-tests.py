@@ -254,6 +254,7 @@ impl Pool {
         Arc::new(Self { state: Lock(Mutex::new(State::new())), queues: AtomicU32::new(1) })
     }
     fn returned(&self) {}
+    fn notify_queue_waiters(&self) {}
 ''' + try_acquire + '\n' + release_owner + r'''
 }
 

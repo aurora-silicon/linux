@@ -666,7 +666,10 @@ impl Pair {
             let qids = self.qids();
             let args = abi::RenderArgs {
                 pass,
-                ray_query: *ray_query,
+                ray_query: ray_query
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(crate::g17::fw::render_rt::RayQueryStage::NONE_PAIR),
                 resources: &resources,
                 ordinal,
                 ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
@@ -696,6 +699,7 @@ impl Pair {
                         &args,
                         &layout,
                         programs.as_ref().and(*plan),
+                        programs.as_ref().and_then(|p| p.stage_scs_ref()),
                         programs.as_ref().map_or(0, |p| p.mesh_class()),
                     )
                     .map(|(arrays, flags)| (Some(arrays), Some(flags)))
@@ -1191,6 +1195,9 @@ impl Pair {
         else {
             return Err(EINVAL);
         };
+        let ray_query = ray_query
+            .as_deref()
+            .unwrap_or(&crate::g17::fw::render_rt::RayQueryStage::NONE_PAIR);
         let task = resources.as_ref().is_some_and(|programs| programs.uses_task());
         let own_tiling = KickDependency::new(qids[0], kicks[0]).ok_or(EINVAL)?;
         let mut barriers = render_barriers(
@@ -1926,10 +1933,12 @@ impl Pair {
     }
 
     /// Evidence for a group whose watchdog expired: whether the firmware consumed its ring
-    /// entries (the cursors) and whether its halves ran (the pass record, which the tiler and
-    /// fragment processing write). It separates work the firmware never picked up from work it
-    /// started and never finished, which the error alone does not say. The first few groups of a
-    /// boot report; the rest would repeat them.
+    /// entries (the cursors), whether its halves ran (the pass record, which the tiler and
+    /// fragment processing write), and whether its ioctl's work-state node drained, its outer
+    /// work-ring entry was published, and its free-list completed. It separates work the
+    /// firmware never picked up, work held behind another kick on the same work-state node,
+    /// and work it started or finished without stamping, which the error alone does not say.
+    /// The first few groups of a boot report; the rest would repeat them.
     pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
         /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
         const REPORTS: u32 = 8;
@@ -1957,8 +1966,18 @@ impl Pair {
             );
             return;
         };
+        let work_state = match front
+            .packet
+            .completion
+            .work_state()
+            .and_then(|work| work.drained())
+        {
+            Ok(true) => "drained",
+            Ok(false) => "pending",
+            Err(_) => "unreadable",
+        };
         pr_warn!(
-            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
+            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}, work state {}, outer {}, flist {}\n",
             self.slot,
             ordinal,
             self.qids(),
@@ -1973,7 +1992,10 @@ impl Pair {
             stages[3],
             snapshot.cursors[0],
             snapshot.cursors[1],
-            if snapshot.job_list_empty { "empty" } else { "not empty" }
+            if snapshot.job_list_empty { "empty" } else { "not empty" },
+            work_state,
+            if front.outer_published { "published" } else { "unpublished" },
+            if front.flist_completed { "done" } else { "pending" }
         );
     }
 
@@ -2040,6 +2062,22 @@ impl Pair {
         self.active
             .iter()
             .find(|active| !active.stamps_owed)
+            .map(|active| active.packet.clone())
+    }
+
+    /// Oldest active group that has not already been marked blamed by an earlier recovery, falling
+    /// back to the oldest active group when every retained group was already blamed.
+    pub(crate) fn oldest_unblamed_packet(&self) -> Option<Arc<Packet>> {
+        let index = oldest_unblamed_index(
+            self.active
+                .iter()
+                .filter(|active| !active.stamps_owed)
+                .map(|active| active.packet.completion.blamed()),
+        )?;
+        self.active
+            .iter()
+            .filter(|active| !active.stamps_owed)
+            .nth(index)
             .map(|active| active.packet.clone())
     }
     /// Sample PM feedback only after this pair's exact retirement. A busy pair
@@ -2269,14 +2307,29 @@ impl Pair {
         Some(observation::snapshot(&self.memory, ordinal).ok()?.pass[0] != 0)
     }
 
-    /// The oldest published unretired group has neither its tiler start nor its fragment end
-    /// written.
+    /// Whether the oldest published unretired group that was not already discarded or blamed by an
+    /// earlier recovery has neither its tiler start nor its fragment end written (or all such
+    /// fresh groups have already completed both stages).
+    ///
+    /// Groups an earlier recovery interrupted or blamed are skipped, matching [`Self::running`]: a
+    /// restart drops started groups so their pass records stay half-written without anything
+    /// running. When no fresh group exists at all, returns `None` so single-group repeat hangs keep
+    /// their existing repeat-blame protection.
     pub(crate) fn front_untouched(&self) -> Option<bool> {
-        let front = self
-            .active
-            .iter()
-            .find(|active| active.outer_published && !active.stamps_owed)?;
-        Some(observation::snapshot(&self.memory, front.ticket.ordinal).ok()?.untouched())
+        front_untouched_from(
+            self.active
+                .iter()
+                .filter(|active| active.outer_published && !active.stamps_owed)
+                .map(|active| {
+                    let prior = active.packet.completion.interrupted()
+                        || active.packet.completion.blamed();
+                    let pass = (!prior)
+                        .then(|| observation::snapshot(&self.memory, active.ticket.ordinal).ok())
+                        .flatten()
+                        .map(|snapshot| snapshot.pass);
+                    (prior, pass)
+                }),
+        )
     }
 
     /// A published unretired group whose tiler started and whose fragment end is unwritten, with
@@ -4473,5 +4526,94 @@ mod ta_notify_tests {
         assert!(!ta_notify_for_depth(4, 1, 32, 32, 1));
         assert!(ta_notify_for_depth(u64::MAX - 3, usize::MAX, 64, usize::MAX, 32));
         assert!(!ta_notify_for_depth(u64::MAX, 1, 1, usize::MAX, 32));
+    }
+}
+
+/// Shared decision for [`Pair::front_untouched`]: skips groups already interrupted or blamed in an
+/// earlier recovery, skips fresh groups that completed both tiler and fragment stages, and returns
+/// whether the oldest remaining fresh group is untouched (`[0, 0]`). Returns `None` when no fresh
+/// group exists or an observation snapshot is unavailable.
+fn front_untouched_from(
+    entries: impl IntoIterator<Item = (bool, Option<[u64; 2]>)>,
+) -> Option<bool> {
+    let mut saw_fresh = false;
+    for (prior, pass) in entries {
+        if prior {
+            continue;
+        }
+        let pass = pass?;
+        saw_fresh = true;
+        if pass[0] != 0 && pass[1] != 0 {
+            continue;
+        }
+        return Some(pass == [0, 0]);
+    }
+    saw_fresh.then_some(true)
+}
+
+/// Shared index selector for [`Pair::oldest_unblamed_packet`].
+fn oldest_unblamed_index(blamed: impl IntoIterator<Item = bool>) -> Option<usize> {
+    let mut first = None;
+    for (index, is_blamed) in blamed.into_iter().enumerate() {
+        first.get_or_insert(index);
+        if !is_blamed {
+            return Some(index);
+        }
+    }
+    first
+}
+
+#[kunit_tests(asahi_g17_render_front_untouched)]
+mod front_untouched_tests {
+    use super::*;
+
+    #[test]
+    fn skipped_prior_group_with_untouched_or_finished_successors_is_untouched() {
+        // Bystander whose head group was discarded/blamed with a half-written pass record while
+        // its queued successors never started.
+        assert_eq!(
+            front_untouched_from([(true, Some([100, 0])), (false, Some([0, 0]))]),
+            Some(true),
+        );
+        // Successor already finished both tiler and fragment stages.
+        assert_eq!(
+            front_untouched_from([(true, Some([100, 0])), (false, Some([200, 201]))]),
+            Some(true),
+        );
+        // Finished fresh group followed by an untouched successor.
+        assert_eq!(
+            front_untouched_from([
+                (true, Some([100, 0])),
+                (false, Some([200, 201])),
+                (false, Some([0, 0])),
+            ]),
+            Some(true),
+        );
+    }
+
+    #[test]
+    fn started_fresh_successor_or_only_prior_group_is_not_untouched() {
+        // Genuine multi-group hanger: group 0 was blamed, group 1 started and hung.
+        assert_eq!(
+            front_untouched_from([(true, Some([100, 0])), (false, Some([200, 0]))]),
+            Some(false),
+        );
+        // Single-group hanger: only group is already interrupted/blamed -> preserve repeat blame.
+        assert_eq!(front_untouched_from([(true, Some([100, 0]))]), None);
+        // Missing observation snapshot on a fresh group yields None.
+        assert_eq!(front_untouched_from([(true, Some([100, 0])), (false, None)]), None);
+        // Fresh queue without prior blame behaves identically to before.
+        assert_eq!(front_untouched_from([(false, Some([0, 0]))]), Some(true));
+        assert_eq!(front_untouched_from([(false, Some([100, 0]))]), Some(false));
+        assert_eq!(front_untouched_from([(false, Some([100, 101]))]), Some(true));
+        assert_eq!(front_untouched_from([]), None);
+    }
+
+    #[test]
+    fn oldest_unblamed_advances_past_already_blamed_head() {
+        assert_eq!(oldest_unblamed_index([]), None);
+        assert_eq!(oldest_unblamed_index([false, false]), Some(0));
+        assert_eq!(oldest_unblamed_index([true, false, false]), Some(1));
+        assert_eq!(oldest_unblamed_index([true, true]), Some(0));
     }
 }

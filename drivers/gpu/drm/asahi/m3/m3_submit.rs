@@ -352,6 +352,7 @@ pub(crate) struct Queue {
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     render_queue: Option<Arc<crate::g14_v27_2_render::QueueRender>>,
     early_tiling:bool,
+    fragment_barriers: bool,
     wide_visibility:bool,
     /// Whether this queue's render command builder encodes depth and stencil compression
     /// for every sample count and layer count. Otherwise only the single-sample,
@@ -374,7 +375,7 @@ impl Queue {
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
             shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_m3_queue"),kernel::static_lock_class!())?,
-            early_tiling,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
+            early_tiling,fragment_barriers:false,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             render_queue: None})
     }
@@ -389,7 +390,7 @@ impl Queue {
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
             shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_g14_queue"),kernel::static_lock_class!())?,
-            early_tiling:false,wide_visibility:false,
+            early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial
             // compression words in every layout (g14_v27_2_render.rs).
             zls_compression_all_layouts:true,
@@ -421,7 +422,7 @@ impl queue::Queue for Queue {
                 // Resolve timestamps and allocate packet storage after dropping the VM lock.
                 let space = AddressSpace::locked(&self.vm)?;
                 if let Err(e)=validate_render(payload,self.usc,&space,self.early_tiling,
-                    self.zls_compression_all_layouts,self.samplers_and_helpers) {
+                    self.fragment_barriers,self.zls_compression_all_layouts,self.samplers_and_helpers) {
                     pr_err!("M3 render rejected {:?}: flags={:#x} size={}x{} layers={} samples={} utile={}x{} sample_size={} depth={:#x} stencil={:#x} zls={:#x} samplers={} heap={:#x}\n",e,payload.flags,payload.width,payload.height,payload.layers,payload.samples,payload.utile_width,payload.utile_height,payload.sample_size,payload.depth.base,payload.stencil.base,payload.zls_control,payload.sampler_count,payload.sampler_heap);
                     return Err(e);
                 }
@@ -535,7 +536,8 @@ fn encode_attachments(space: &AddressSpace<'_>, list: &agx_uapi::UapiAttachmentL
 }
 
 fn validate_render(r: agx_uapi::UapiRenderCommand, usc: u64, space: &AddressSpace<'_>,
-    early_tiling: bool, zls_compression_all_layouts: bool, samplers_and_helpers: bool) -> Result {
+    early_tiling: bool, fragment_barriers: bool, zls_compression_all_layouts: bool,
+    samplers_and_helpers: bool) -> Result {
     use agx_uapi::{GpuAddressSpace, GpuAccess};
     if r.sample_size % 8 != 0 {return Err(ENOTSUPP);}
     let empty = agx_uapi::UapiHelperProgram { binary:0, config:0, data:0 };
@@ -545,7 +547,11 @@ fn validate_render(r: agx_uapi::UapiRenderCommand, usc: u64, space: &AddressSpac
     #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
     let stage_scope = { let _ = early_tiling; 0 };
     let vertex_scratch = if samplers_and_helpers { 1 } else { 0 };
-    if r.flags & !(vertex_scratch | 2 | 16 | (1 << 18) | stage_scope) != 0 || !matches!(r.samples, 1 | 2 | 4)
+    let fragment_scope = if fragment_barriers {
+        kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+    } else { 0 };
+    if r.flags & !(vertex_scratch | 2 | 16 | (1 << 18) | stage_scope | fragment_scope) != 0
+        || !matches!(r.samples, 1 | 2 | 4)
         || (!samplers_and_helpers && (r.sampler_count != 0 || r.sampler_heap != 0
             || r.vertex_helper != empty || r.fragment_helper != empty))
         || (!zls_compression_all_layouts

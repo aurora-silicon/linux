@@ -16,6 +16,9 @@ The device compatible selects immutable register-layout and identity data:
 Compatible           Layout     Masked HWREV
 ===================  =========  ========================
 apple,t6000-jpeg      legacy32   0x0d0013
+apple,t6020-jpeg      wide64     0x0e0008
+apple,t6021-jpeg      wide64     0x0e0008
+apple,t6022-jpeg      wide64     0x0e0008
 apple,t6030-jpeg      wide64     0x0f0008
 apple,t6031-jpeg      wide64     0x0f0008
 apple,t6032-jpeg      wide64     0x0f0008
@@ -53,7 +56,7 @@ The engine's resource must not include the DART window. Both T8112 engines
 and their DARTs are enabled in ``t8112.dtsi`` (qualified on the J413), and
 both T6000 engines in ``t6000.dtsi`` (qualified on the J316s). The T6001 and
 T6002 engines use the qualified T6000 data and are enabled with them. The
-T8122/T6030/T6031/T6032 and T8132 engines are enabled but
+T6020/T6021/T6022, T8122/T6030/T6031/T6032 and T8132 engines are enabled but
 not yet qualified on hardware; a wrong identity is refused at probe, so an
 unexpected revision leaves the engine unused rather than misprogrammed.
 

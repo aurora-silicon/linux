@@ -264,6 +264,8 @@ pub(super) struct Registry {
     render: render::RenderState,
     identities: queue::Identities,
     compute: KVec<Option<ComputeEntry>>,
+    /// Bit `slot` is set while `compute[slot]` is `Some(_)`.
+    compute_occupied_mask: u128,
     pub(super) compute_building: bool,
     compute_scheduler_building: bool,
     replay_outer_wait: Option<u64>,
@@ -322,6 +324,7 @@ impl Registry {
                 }
                 compute
             },
+            compute_occupied_mask: 0,
             compute_building: false,
             compute_scheduler_building: false,
             replay_outer_wait: None,
@@ -1148,6 +1151,7 @@ impl Registry {
             reservation,
             queue: ComputeSlot::new()?,
         });
+        self.compute_occupied_mask |= 1u128 << slot;
         Ok(reservation)
     }
 
@@ -1200,6 +1204,7 @@ impl Registry {
         self.reserved(reservation)?;
         self.qids.cancel_unpublished(reservation.id)?;
         self.compute[reservation.slot] = None;
+        self.compute_occupied_mask &= !(1u128 << reservation.slot);
         self.note_build_room();
         Ok(())
     }
@@ -1303,6 +1308,7 @@ impl Registry {
                 if unpublished {
                     self.qids.cancel_unpublished(entry.reservation.id)?;
                     self.compute[slot] = None;
+                    self.compute_occupied_mask &= !(1u128 << slot);
                     self.note_build_room();
                 }
             }
@@ -1576,9 +1582,12 @@ impl Backend {
             }
         };
         let dev = shared.drm()?;
+        // QUEUE_CREATE builds the context here, in the client's ioctl: a failure comes back from
+        // it, so the context's objects are charged to the client.
         let alloc = super::object::Allocator {
             dev: &dev,
             uat: &uat,
+            client: vm.memory_client(),
         };
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
@@ -1832,7 +1841,7 @@ impl Backend {
         let lease = self.shared.preparations.enter_until(admission)?;
         let dev = self.shared.drm()?;
         let uat = self.shared.state.lock().as_ref().ok_or(ENODEV)?.uat.clone();
-        let alloc = super::object::Allocator { dev: &dev, uat: &uat };
+        let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
         let mut pages = Some(super::freelist::Pages::for_compute(&alloc, required,
             self.context.vm().memory_client())?);
         let mut alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
@@ -2055,6 +2064,7 @@ impl Backend {
             let alloc = super::object::Allocator {
                 dev: &dev,
                 uat: &uat,
+                client: None,
             };
             let reservation = match reservation {
                 Ok(reservation) => reservation,
@@ -2234,6 +2244,7 @@ impl Backend {
         let alloc = super::object::Allocator {
             dev: &dev,
             uat: &uat,
+            client: None,
         };
         let reservation = match source {
             Ok(reservation) => reservation,
@@ -2328,6 +2339,7 @@ impl Backend {
 /// The physical namespace bounds the batch independently of open logical queues.
 /// Collection failure leaves the engine's Active owner intact for a stopped retry.
 pub(super) struct DeferredBatch {
+    object_pool: Option<Arc<super::object::Pool>>,
     has_source_completions: bool,
     values: KVVec<super::completion::Deferred>,
     /// Exited owners detached from idle retained compute queues and the backing
@@ -2369,6 +2381,7 @@ impl DeferredBatch {
     /// No room at all: allocates nothing.
     fn empty() -> Self {
         Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::new(),
             bindings: KVVec::new(),
@@ -2379,7 +2392,8 @@ impl DeferredBatch {
     }
     /// Holds nothing: finished, or never used.
     pub(super) fn is_idle(&self) -> bool {
-        !self.has_source_completions
+        self.object_pool.is_none()
+            && !self.has_source_completions
             && self.values.is_empty()
             && self.bindings.is_empty()
             && self.vacated.is_empty()
@@ -2393,6 +2407,7 @@ impl DeferredBatch {
             0
         };
         Ok(Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::with_capacity(capacity, GFP_KERNEL)?,
             bindings: KVVec::with_capacity(detached, GFP_KERNEL)?,
@@ -2521,6 +2536,9 @@ impl DeferredBatch {
         }
         for release in self.tvb.drain_all() {
             drop(release);
+        }
+        if let Some(pool) = self.object_pool.take() {
+            pool.reap_deferred(super::channel::control_witnessed());
         }
     }
 }
@@ -2658,8 +2676,8 @@ impl compute::Host for ComputeHost<'_> {
     fn note_submission(&mut self) -> Result {
         let now = super::now_ns();
         self.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, super::fence::waiters());
         self.effort.note_compute_waiters(now, super::fence::compute_waiters());
@@ -3085,6 +3103,10 @@ impl super::Firmware {
         masks: Option<[u64; 2]>,
         deferred: &mut DeferredBatch,
     ) -> Result<ComputeScan> {
+        let mut occupied = self.queues.compute_occupied_mask;
+        if occupied == 0 {
+            return Ok(ComputeScan::default());
+        }
         let state = super::recovery::Memory::recovery_state(&self.init)?;
         let generation = self.recovery.generation();
         let registry = &mut self.queues;
@@ -3099,11 +3121,16 @@ impl super::Firmware {
         // Every queue's pending identities are staged, not only the ones this batch
         // retires: the scan passes each new record once, and a queue retired by a later
         // batch finds its observation already latched.
-        for (index, entry) in registry.compute.iter().enumerate() {
-            let Some(queue) = entry.as_ref().and_then(|entry| entry.queue.as_deref()) else {
+        while occupied != 0 {
+            let index = occupied.trailing_zeros() as usize;
+            let bit = 1u128 << index;
+            occupied &= !bit;
+            let Some(queue) = registry.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+            else {
                 continue;
             };
-            let bit = 1u128.checked_shl(index as u32).unwrap_or(0);
             let slot_requested = queue.request_observations(&mut registry.observations)?;
             requested |= slot_requested;
             if slot_requested || queue.needs_scan_retire(masks) {
@@ -3539,7 +3566,7 @@ impl Backend {
         // Full effort is applied by the device-mutex path when it is not already.
         let direct = port.begin_direct_submission()?;
         self.shared.note_submitter();
-        self.shared.note_gpu_activity();
+        self.shared.note_gpu_activity_at(direct.started_ns());
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Compute) {
             Ok(_) => {}
             Err(error) if error == EBUSY => return None,
@@ -4585,6 +4612,7 @@ impl super::Firmware {
             freed |= busy && queue.channel_free();
             releasing |= queue.pool_release_pending();
         }
+        deferred.object_pool = Some(self.pool.clone());
         freed |= self.queues.observe_pool_releases(&self.init, deferred)? != 0;
         let shared = &self.primary.state.shared;
         // Edge notifications cover the transitions this driver makes; every
