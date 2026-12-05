@@ -136,6 +136,8 @@ struct gp100_ram_saved {
 	u32 r200;
 	u32 r090;
 	u32 r250;
+	u32 r390;
+	u32 r394;
 	u32 r508;
 	u32 r594;
 	u32 r604;
@@ -913,6 +915,8 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 		nvkm_wr32(device, 0x9a0060, s->r060);
 		nvkm_wr32(device, 0x9a0594, s->r594);
 		nvkm_wr32(device, 0x9a0508, s->r508);
+		nvkm_wr32(device, 0x9a0390, s->r390);
+		nvkm_wr32(device, 0x9a0394, s->r394);
 		nvkm_wr32(device, 0x9a082c, s->r82c);
 		nvkm_wr32(device, 0x9a0614, s->r614);
 		nvkm_wr32(device, 0x9a0610, s->r610);
@@ -1096,12 +1100,26 @@ gp100_ram_switch_drampll(struct nvkm_subdev *subdev, u32 fbpa_mask,
 	nvkm_mask(device, 0x9a0250, 0x00000001, 0x00000000);
 
 	/* Exit self-refresh and program VBIOS GDDR5/GDDR5X mode registers. */
+	if (cfg->is_qdr) {
+		nvkm_wr32(device, 0x9a0390, 0x00000000);
+		nvkm_wr32(device, 0x9a0394, 0x00000000);
+	}
 	nvkm_wr32(device, 0x9a0090, s->r090);
 	udelay(5);
 	nvkm_wr32(device, 0x9a0314, 0x00000001);
 	nvkm_wr32(device, 0x9a0310, 0x00000001);
 	nvkm_wr32(device, 0x9a0210, 0x80000000);
 	udelay(2);
+
+	if (cfg->is_qdr) {
+		bool pre_wck_ok;
+
+		nvkm_wr32(device, 0x9a0390, 0x00000000);
+		pre_wck_ok = gp100_ram_qdr_wck_tail(device, fbpa_mask, 5000,
+						    NULL, true);
+		gp100_ram_log_train(subdev, fbpa_mask, "Q38_PRE_MRS_WCK",
+				    pre_wck_ok);
+	}
 
 	nvkm_wr32(device, 0x9a0300, cfg->mr0);
 	nvkm_wr32(device, 0x9a0354, cfg->mr8);
@@ -1131,157 +1149,23 @@ gp100_ram_switch_drampll(struct nvkm_subdev *subdev, u32 fbpa_mask,
 	udelay(500);
 
 	if (cfg->is_qdr) {
-		gp100_ram_log_train(subdev, fbpa_mask, "GENERIC_81_202",
+		gp100_ram_log_train(subdev, fbpa_mask, "Q38_POST_MRS_GEN",
 				    train_ok);
-		/* Step A: post-training QDR WCK phase tail (+0x294 bracketed). */
-		train_ok = gp100_ram_qdr_wck_tail(device, fbpa_mask, 50000,
-						  NULL, true);
-		gp100_ram_log_train(subdev, fbpa_mask, "A_WCK_TAIL_EXACT",
-				    train_ok);
-
-		/* Step B: generic re-train right after WCK tail. */
 		if (!train_ok) {
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_QUSE_RW,
-						      2000);
-			udelay(200);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_RD,
-						      2000);
-			udelay(200);
+			train_ok = gp100_ram_qdr_wck_tail(device, fbpa_mask,
+							  5000, NULL, true);
+			gp100_ram_log_train(subdev, fbpa_mask,
+					    "Q38_POST_GEN_WCK", train_ok);
+		}
+		if (!train_ok) {
+			/* Also test single 0xa40e0000 after post-gen WCK. */
 			train_ok = gp100_ram_train_partitions_to(device,
 								 fbpa_mask,
-								 GP100_FBPA_TRAIN_CMD_WR,
-								 2000);
+								 GP100_FBPA_TRAIN_CMD_QUSE_RW,
+								 5000);
 			udelay(500);
-			gp100_ram_log_train(subdev, fbpa_mask, "B_POST_WCK_GEN",
-					    train_ok);
-		}
-
-		/* Step C: pure boot 0x9a0060/0x9a0594 + generic + WCK tail + generic. */
-		if (!train_ok) {
-			nvkm_wr32(device, 0x9a0060, s->r060);
-			nvkm_wr32(device, 0x9a0594, s->r594);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_QUSE_RW,
-						      2000);
-			udelay(200);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_RD,
-						      2000);
-			udelay(200);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_WR,
-						      2000);
-			udelay(500);
-			train_ok = gp100_ram_qdr_wck_tail(device, fbpa_mask,
-							  2000, NULL, true);
-			gp100_ram_log_train(subdev, fbpa_mask, "C1_BOOT060_WCK",
-					    train_ok);
-			if (!train_ok) {
-				gp100_ram_train_partitions_to(device, fbpa_mask,
-							      GP100_FBPA_TRAIN_CMD_QUSE_RW,
-							      2000);
-				udelay(200);
-				gp100_ram_train_partitions_to(device, fbpa_mask,
-							      GP100_FBPA_TRAIN_CMD_RD,
-							      2000);
-				udelay(200);
-				train_ok = gp100_ram_train_partitions_to(device,
-									 fbpa_mask,
-									 GP100_FBPA_TRAIN_CMD_WR,
-									 2000);
-				udelay(500);
-				gp100_ram_log_train(subdev, fbpa_mask,
-						    "C2_BOOT060_GEN", train_ok);
-			}
-			if (!train_ok) {
-				nvkm_wr32(device, 0x9a0060,
-					  s->r060 & ~0x00000010U);
-				nvkm_wr32(device, 0x9a0594, 0x00000202U);
-			}
-		}
-
-		/* Step D: 0x81+0x202 with MR1[7]=0 + MRS commit + generic + WCK tail + generic. */
-		if (!train_ok) {
-			nvkm_wr32(device, 0x9a0330, cfg->mr1 & ~0x00000080U);
-			nvkm_wr32(device, 0x9a0200, v200_post | 0x80000000U);
-			nvkm_wr32(device, 0x9a0318, 0x00000001);
-			nvkm_wr32(device, 0x9a0200, v200_post);
-			udelay(2);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_QUSE_RW,
-						      2000);
-			udelay(200);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_RD,
-						      2000);
-			udelay(200);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_WR,
-						      2000);
-			udelay(500);
-			train_ok = gp100_ram_qdr_wck_tail(device, fbpa_mask,
-							  2000, NULL, true);
-			gp100_ram_log_train(subdev, fbpa_mask, "D1_MR1B70_WCK",
-					    train_ok);
-			if (!train_ok) {
-				gp100_ram_train_partitions_to(device, fbpa_mask,
-							      GP100_FBPA_TRAIN_CMD_QUSE_RW,
-							      2000);
-				udelay(200);
-				gp100_ram_train_partitions_to(device, fbpa_mask,
-							      GP100_FBPA_TRAIN_CMD_RD,
-							      2000);
-				udelay(200);
-				train_ok = gp100_ram_train_partitions_to(device,
-									 fbpa_mask,
-									 GP100_FBPA_TRAIN_CMD_WR,
-									 2000);
-				udelay(500);
-				gp100_ram_log_train(subdev, fbpa_mask,
-						    "D2_MR1B70_GEN", train_ok);
-			}
-			if (!train_ok) {
-				nvkm_wr32(device, 0x9a0330, cfg->mr1);
-				nvkm_wr32(device, 0x9a0200,
-					  v200_post | 0x80000000U);
-				nvkm_wr32(device, 0x9a0318, 0x00000001);
-				nvkm_wr32(device, 0x9a0200, v200_post);
-				udelay(2);
-			}
-		}
-
-		/* Step E: hold +0x294=0x24...... across WCK + QUSE_RW + RD + WR, then restore. */
-		if (!train_ok) {
-			u32 saved_294[GP100_FBPA_MAX_PARTS] = {};
-
-			gp100_ram_qdr_wck_tail(device, fbpa_mask, 2000,
-					       saved_294, false);
-			gp100_ram_log_train(subdev, fbpa_mask, "E1_HOLD294_WCK",
-					    false);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_QUSE_RW,
-						      2000);
-			udelay(200);
-			gp100_ram_train_partitions_to(device, fbpa_mask,
-						      GP100_FBPA_TRAIN_CMD_RD,
-						      2000);
-			udelay(200);
-			train_ok = gp100_ram_train_partitions_to(device,
-								 fbpa_mask,
-								 GP100_FBPA_TRAIN_CMD_WR,
-								 2000);
-			udelay(500);
-			for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
-				if (!(fbpa_mask & BIT(i)))
-					continue;
-				nvkm_wr32(device,
-					  0x900294 + i * GP100_FBPA_STRIDE,
-					  saved_294[i]);
-			}
-			gp100_ram_log_train(subdev, fbpa_mask, "E2_HOLD294_GEN",
-					    train_ok);
+			gp100_ram_log_train(subdev, fbpa_mask,
+					    "Q38_POST_WCK_A40E", train_ok);
 		}
 	}
 
@@ -1514,8 +1398,34 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	s.r200 = nvkm_rd32(device, 0x9a0200);
 	s.r090 = nvkm_rd32(device, 0x9a0090);
 	s.r250 = nvkm_rd32(device, 0x9a0250);
+	s.r390 = nvkm_rd32(device, 0x9a0390);
+	s.r394 = nvkm_rd32(device, 0x9a0394);
 	s.r508 = nvkm_rd32(device, 0x9a0508);
 	s.r594 = nvkm_rd32(device, 0x9a0594);
+
+	if (cfg.is_qdr) {
+		u32 reg;
+
+		for (reg = 0x9a0000; reg < 0x9a1000; reg += 4) {
+			u32 v = nvkm_rd32(device, reg);
+			bool hit_t34 = ((v & 0xfff) == 0x92a) ||
+				       ((v & 0xffff) == 0x092a) ||
+				       ((v & 0xff) == 0x2a && reg >= 0x9a0200 && reg < 0x9a0600);
+			bool hit_t38 = ((v & 0xffff) == 0x3041) ||
+				       (v == 0x00003041U);
+			bool in_ext = (reg >= 0x9a02b0 && reg < 0x9a0300) ||
+				      (reg >= 0x9a0500 && reg < 0x9a0600);
+
+			if (!v || (v & 0xfff00000U) == 0xbad00000U)
+				continue;
+			if (hit_t34 || hit_t38 || in_ext)
+				nvkm_info(subdev,
+					  "ram: Q38-BOOT 0x%06x = 0x%08x%s%s\n",
+					  reg, v,
+					  hit_t34 ? " [T34?]" : "",
+					  hit_t38 ? " [T38?]" : "");
+		}
+	}
 	s.r604 = nvkm_rd32(device, 0x9a0604);
 	s.r60c = nvkm_rd32(device, 0x9a060c);
 	s.r610 = nvkm_rd32(device, 0x9a0610);
