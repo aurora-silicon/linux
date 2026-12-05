@@ -447,8 +447,14 @@ struct apple_dcp_hw_data {
 	bool v27_early_stop;
 	/* Required with @s2r */
 	const struct dcp_s2r_layout *s2r_layout;
-	/* @s2r with derived power words: firmware 27.0 only, off with appledrm.s2r_untested=0 */
-	bool s2r_untested;
+	/* @s2r / @s2r_ext static layout requires firmware 27.0 (not 26.x / H17P) */
+	bool s2r_v27_only;
+	/*
+	 * If non-NULL, the static @s2r / @s2r_ext layout is enabled only when
+	 * an available sleep-controller node matching this compatible carries
+	 * apple,sleep-tested (matching sleep.c's per-board gate for .untested SoCs).
+	 */
+	const char *s2r_sleep_tested_compat;
 	/*
 	 * @s2r without a secure mailbox: the SoC's ADT has no dcp-exclave-mailbox (T8142, on
 	 * firmware 27.0 and 27.2.1), so there is no secure port to idle before the IOP.

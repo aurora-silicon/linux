@@ -309,12 +309,96 @@ static void dcp_s2r_t8140_retained_ext_stop_unchanged(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->typec_crtc_off);
 }
 
+static bool dcp_s2r_test_sleep_tested_false(const char *compat)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_EXPECT_STREQ(test, compat, "apple,t6020-sleep");
+	return false;
+}
+
+static bool dcp_s2r_test_sleep_tested_true(const char *compat)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_EXPECT_STREQ(test, compat, "apple,t6020-sleep");
+	return true;
+}
+
+/*
+ * T6020 internal and external DCP S2R layouts stay off on boards whose
+ * apple,t6020-sleep node lacks apple,sleep-tested (e.g. J416s, J474s, T6021,
+ * T6022) and on non-v27 firmware; they enable automatically on firmware 27.x
+ * once the board marks apple,t6020-sleep with apple,sleep-tested (J414s).
+ */
+static void dcp_s2r_t6020_gated_by_sleep_tested(struct kunit *test)
+{
+	static const char compat[] = "apple,t6020-dcpext";
+	struct property props[] = {
+		{ .name = "apple,display-power", .next = &props[1] },
+		{ .name = "compatible", .length = sizeof(compat),
+		  .value = (void *)compat },
+	};
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = props,
+	};
+	struct device dev = {
+		.init_name = "dcp-s2r-t6020-gate-test",
+		.of_node = &node,
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t6020_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+
+	/* Untested T6020 board on fw 27.2: internal, external S2R and ext-idle stay off. */
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_false);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t6020,
+							       DCP_FIRMWARE_V_27_0));
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t6020_dcpext,
+							       DCP_FIRMWARE_V_27_0));
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+
+	/* Board with apple,sleep-tested on apple,t6020-sleep (J414s): enabled on fw 27.x. */
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_true);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t6020,
+							      DCP_FIRMWARE_V_27_0));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t6020_dcpext,
+							      DCP_FIRMWARE_V_27_0));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(dcp));
+
+	/* Even on a sleep-tested board, v27-only layouts stay off on 26.x / 13.5 firmware. */
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t6020,
+							       DCP_FIRMWARE_H17P));
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t6020,
+							       DCP_FIRMWARE_V_13_5));
+
+	/* T8142 (already sleep-tested on J813/J815) stays v27-only without the T6020 DT gate. */
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_false);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t8142,
+							      DCP_FIRMWARE_V_27_0));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t8142_dcpext,
+							      DCP_FIRMWARE_V_27_0));
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_static_layout_allowed(&apple_dcp_hw_t8142,
+							       DCP_FIRMWARE_H17P));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
 	KUNIT_CASE(dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready),
 	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
+	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	{}
 };
 

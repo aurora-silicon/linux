@@ -509,7 +509,6 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
-	dcp->hw.s2r_untested = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->v27_methods = iomfb_v27_methods("27.2.0");
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
