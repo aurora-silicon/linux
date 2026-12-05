@@ -49,6 +49,7 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
+#include "av.h"
 #include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
@@ -101,6 +102,8 @@ struct t8132_ext_out {
 	bool first_frame;
 	/* A frame was not shown, so the next one goes whole */
 	bool frame_lost;
+	/* Cached copy of connector.eld for DCP audio lookup (t8132_ext_lock) */
+	u8 eld[MAX_ELD_BYTES];
 	/* The last framebuffers copied instead of scanned out, and why */
 	struct drm_framebuffer *refused_fb[8];
 	const char *refused_why[8];
@@ -654,6 +657,17 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 	}
 	drm_edid_connector_update(connector, edid);
 	drm_edid_free(edid);
+	{
+		u8 eld[MAX_ELD_BYTES];
+		unsigned long flags;
+
+		scoped_guard(mutex, &connector->eld_mutex)
+			memcpy(eld, connector->eld, sizeof(eld));
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		memcpy(out->eld, eld, sizeof(out->eld));
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	}
+	av_audio_sink_changed(owner);
 	return count;
 }
 
@@ -675,6 +689,32 @@ static int t8132_ext_late_register(struct drm_connector *connector)
 	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
 		if (!t8132_ext_live[i]) {
 			t8132_ext_live[i] = out;
+			ret = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	if (!ret) {
+		struct apple_dcp *owner = t8132_ext_owner(out);
+
+		if (owner)
+			av_audio_sink_changed(owner);
+	}
+	return ret;
+}
+
+int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t size)
+{
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	memset(eld, 0, size);
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
+		struct t8132_ext_out *out = t8132_ext_live[i];
+
+		if (out && !out->dying && &out->pdev->dev == dcpext) {
+			memcpy(eld, out->eld, min(size, sizeof(out->eld)));
 			ret = 0;
 			break;
 		}
@@ -1232,3 +1272,85 @@ int t8132_ext_drm_init(struct drm_device *drm)
 		drm_info(drm, "%u T8132 external output(s): %d\n", count, ret);
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
+#include <drm/drm_eld.h>
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+#include "audio.h"
+#include "dcp-internal.h"
+
+static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	struct t8132_ext_out *out;
+	unsigned long flags;
+	u8 eld[MAX_ELD_BYTES];
+	int slot = -1;
+
+	pdev = kunit_platform_device_alloc(test, "t8132-ext-eld-test",
+					   PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	out = kunit_kzalloc(test, sizeof(*out), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	platform_set_drvdata(pdev, dcp);
+	out->pdev = pdev;
+	out->eld[DRM_ELD_VER] = DRM_ELD_VER_CEA861D;
+	out->eld[DRM_ELD_CEA_EDID_VER_MNL] =
+		DRM_ELD_CEA_EDID_VER_CEA861BCD | 12;
+	memcpy(out->eld + DRM_ELD_MONITOR_NAME_STRING, "MPG 325CQRXF", 12);
+
+	/* Unregistered output: dcp_audio_sink_eld() fails closed. */
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, eld[DRM_ELD_VER], 0);
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
+		if (!t8132_ext_live[i]) {
+			t8132_ext_live[i] = out;
+			slot = i;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_ASSERT_GE(test, slot, 0);
+
+	/* Live adopted output with dcp->connector == NULL returns monitor ELD. */
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+			0);
+	KUNIT_EXPECT_EQ(test, eld[DRM_ELD_VER], DRM_ELD_VER_CEA861D);
+	KUNIT_EXPECT_MEMEQ(test, eld + DRM_ELD_MONITOR_NAME_STRING,
+			   "MPG 325CQRXF", 12);
+
+	/* Dying output fails closed and zeroes caller buffer. */
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	out->dying = true;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, eld[DRM_ELD_VER], 0);
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	if (t8132_ext_live[slot] == out)
+		t8132_ext_live[slot] = NULL;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+}
+
+static struct kunit_case t8132_ext_eld_cases[] = {
+	KUNIT_CASE(t8132_ext_eld_sink_lookup_test),
+	{}
+};
+
+static struct kunit_suite t8132_ext_eld_suite = {
+	.name = "apple-t8132-ext-eld",
+	.test_cases = t8132_ext_eld_cases,
+};
+
+kunit_test_suite(t8132_ext_eld_suite);
+#endif
