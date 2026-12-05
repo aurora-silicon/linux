@@ -374,6 +374,18 @@ static void piodma_aperture_validation_test(struct kunit *test)
 			apple_piodma_validate_aperture(true, 0, APPLE_PIODMA_ARENA_SIZE - 2,
 						       APPLE_PIODMA_PACKET_MASK),
 			-EOPNOTSUPP);
+	/* Unaligned 16 KiB window starting at 4 KiB holds no 16 KiB-aligned arena. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(true, SZ_4K,
+						       SZ_4K + APPLE_PIODMA_ARENA_SIZE - 1,
+						       APPLE_PIODMA_PACKET_MASK),
+			-EOPNOTSUPP);
+	/* Unaligned start with a full 16 KiB-aligned arena inside passes. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(true, SZ_4K,
+						       2 * APPLE_PIODMA_ARENA_SIZE - 1,
+						       APPLE_PIODMA_PACKET_MASK),
+			0);
 	/* Aperture starting at the top edge of 36-bit reach overflows the mask. */
 	KUNIT_EXPECT_EQ(test,
 			apple_piodma_validate_aperture(true,
@@ -436,9 +448,45 @@ static void piodma_pcie_link_hold_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mock->holds, 0);
 	mock->fail_ret = 0;
 
-	/* Re-init for clean exit teardown. */
+	/*
+	 * Forced suspend with an active request stops the engine before
+	 * releasing the L1SS hold, refuses suspend (-EBUSY) while keeping the
+	 * hold if the engine does not become idle, and replays the cut-off
+	 * chunk on resume once stopped.
+	 */
 	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
-	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+	{
+		struct apple_piodma_desc desc = {
+			.src = SZ_64K,
+			.dst = SZ_128K,
+			.len = SZ_4K,
+		};
+
+		piodma->active = &desc;
+		piodma_test_set_stuck(t, true);
+		KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), -EBUSY);
+		KUNIT_EXPECT_TRUE(test, piodma->link_held);
+		KUNIT_EXPECT_EQ(test, mock->holds, 1);
+
+		piodma_test_set_stuck(t, false);
+		cancel_delayed_work_sync(&piodma->reset_work);
+		KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+		KUNIT_EXPECT_FALSE(test, piodma->link_held);
+		KUNIT_EXPECT_EQ(test, mock->holds, 0);
+		KUNIT_EXPECT_PTR_EQ(test, piodma->active, &desc);
+
+		KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+		KUNIT_EXPECT_TRUE(test, piodma->link_held);
+		KUNIT_EXPECT_EQ(test, mock->holds, 1);
+		KUNIT_EXPECT_EQ(test,
+				readl(piodma->engine + APPLE_PIODMA_REG_COMMAND) &
+				APPLE_PIODMA_COMMAND_RUN,
+				APPLE_PIODMA_COMMAND_RUN);
+
+		piodma->active = NULL;
+		writel(0, piodma->engine + APPLE_PIODMA_REG_COMMAND);
+		KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+	}
 }
 
 static struct kunit_case apple_piodma_stop_test_cases[] = {

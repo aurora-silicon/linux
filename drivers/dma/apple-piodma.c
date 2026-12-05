@@ -157,15 +157,21 @@ static int apple_piodma_validate_aperture(bool force_aperture,
 					  dma_addr_t aperture_end,
 					  u64 dma_mask)
 {
-	u64 effective_end;
+	u64 aligned_start, effective_end;
 
 	if (!force_aperture)
 		return 0;
 	if (aperture_start > aperture_end || aperture_start > dma_mask)
 		return -EOPNOTSUPP;
+	if (check_add_overflow((u64)aperture_start,
+			       (u64)(APPLE_PIODMA_ARENA_SIZE - 1),
+			       &aligned_start))
+		return -EOPNOTSUPP;
+	aligned_start &= ~(u64)(APPLE_PIODMA_ARENA_SIZE - 1);
 
 	effective_end = min_t(u64, aperture_end, dma_mask);
-	if (effective_end - aperture_start < APPLE_PIODMA_ARENA_SIZE - 1)
+	if (aligned_start > effective_end ||
+	    effective_end - aligned_start < APPLE_PIODMA_ARENA_SIZE - 1)
 		return -EOPNOTSUPP;
 
 	return 0;
@@ -710,6 +716,32 @@ static int apple_piodma_runtime_resume(struct device *dev)
 static int apple_piodma_runtime_suspend(struct device *dev)
 {
 	struct apple_piodma *piodma = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool in_flight;
+	int ret;
+
+	/*
+	 * Stop any in-flight request before releasing the PCIe L1SS hold so a
+	 * forced system suspend never lets the link drop into L1 substates
+	 * while the engine is still running. Keep piodma->active intact so
+	 * resume replays a cut-off chunk from the start.
+	 */
+	spin_lock_irqsave(&piodma->vc.lock, flags);
+	in_flight = piodma->active || piodma->stopping;
+	piodma->halted = true;
+	writel(0, piodma->engine + APPLE_PIODMA_REG_COMMAND);
+	spin_unlock_irqrestore(&piodma->vc.lock, flags);
+
+	ret = apple_piodma_wait_idle(piodma);
+	if (ret) {
+		if (in_flight) {
+			spin_lock_irqsave(&piodma->vc.lock, flags);
+			piodma->stopping = true;
+			spin_unlock_irqrestore(&piodma->vc.lock, flags);
+		}
+		mod_delayed_work(system_dfl_wq, &piodma->reset_work, 0);
+		return -EBUSY;
+	}
 
 	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 	apple_piodma_ack_irqs(piodma);
