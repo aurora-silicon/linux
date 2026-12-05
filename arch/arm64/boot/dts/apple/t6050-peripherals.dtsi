@@ -621,6 +621,7 @@
 		power-domains = <&ps_aphy_gp_aus5_a>;
 		status = "disabled";
 	};
+	/* Parent of SEP and ANE fabrics: firmware-owned, never switched off by Linux. */
 	ps_fab8_soc: power-controller@288 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x288 4>;
@@ -628,8 +629,10 @@
 		#reset-cells = <0>;
 		label = "fab8-soc";
 		power-domains = <&ps_fab0_piogw>;
+		apple,firmware-owned;
 		status = "okay";
 	};
+	/* Active SIO peripherals (fpwm0, i2c1/2, spi_p/qspi) omit power-domains = <&ps_sio>. */
 	ps_sio: power-controller@290 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x290 4>;
@@ -637,6 +640,7 @@
 		#reset-cells = <0>;
 		label = "sio";
 		power-domains = <&ps_fab8_soc>;
+		apple,always-on;
 		status = "okay";
 	};
 	/* The enclave runs from iBoot and gates its own domain: never Linux's to change. */

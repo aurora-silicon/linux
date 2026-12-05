@@ -2796,6 +2796,7 @@
 				#reset-cells = <0x00>;
 				label = "fab8-soc";
 				power-domains = <&{/soc/power-management@280600000/power-controller@1d8}>;
+				apple,firmware-owned;
 				status = "okay";
 			};
 
@@ -2807,6 +2808,7 @@
 				#reset-cells = <0x00>;
 				label = "sio";
 				power-domains = <&{/soc/power-management@280900000/power-controller@288}>;
+				apple,always-on;
 				status = "okay";
 			};
 
