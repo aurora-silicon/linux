@@ -15,7 +15,10 @@
 #include <linux/device.h>
 #include <linux/hid.h>
 #include <linux/input/mt.h>
+#include <linux/ktime.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -25,6 +28,7 @@
 
 #include "hid-haptic.h"
 #include "hid-ids.h"
+#include "hid-magicmouse-haptic.h"
 
 static bool emulate_3button = true;
 module_param(emulate_3button, bool, 0644);
@@ -73,7 +77,7 @@ MODULE_PARM_DESC(haptic_softness, "softness of the press and release waveforms, 
 
 static u8 haptic_deep_softness;
 module_param(haptic_deep_softness, byte, 0644);
-MODULE_PARM_DESC(haptic_deep_softness, "softness of the deep-click waveform, 1-255 (0: 0xd0 on SPI, 0x90 on MTP)");
+MODULE_PARM_DESC(haptic_deep_softness, "softness of the deep-click waveform, 1-255 (0: 0xd0 on SPI, the firmware press click's on MTP)");
 
 static u8 haptic_strength;
 module_param(haptic_strength, byte, 0644);
@@ -81,7 +85,47 @@ MODULE_PARM_DESC(haptic_strength, "strength at 100% intensity for press and rele
 
 static u8 haptic_deep_strength;
 module_param(haptic_deep_strength, byte, 0644);
-MODULE_PARM_DESC(haptic_deep_strength, "strength at 100% intensity for a deep click, 1-255 (0: 0xff on SPI, 0xff on MTP)");
+MODULE_PARM_DESC(haptic_deep_strength, "strength at 100% intensity for a deep click, 1-255 (0: scaled from press strength on SPI and MTP)");
+
+/*
+ * Click strength preset matching macOS Trackpad settings: light, medium
+ * (default), or firm. Scales press, release, and deep-click strengths
+ * proportionally from each trackpad's own baseline (firmware 0x22/0x23 on MTP
+ * or calibrated baseline on SPI), adjusts tone amplitude, and scales default
+ * click thresholds unless explicitly overridden.
+ */
+static enum magicmouse_click_level haptic_click_level = MAGICMOUSE_CLICK_MEDIUM;
+
+static int param_set_haptic_click_level(const char *val,
+					const struct kernel_param *kp)
+{
+	enum magicmouse_click_level level;
+	int ret;
+
+	ret = magicmouse_parse_click_level(val, &level);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(haptic_click_level, level);
+	return 0;
+}
+
+static int param_get_haptic_click_level(char *buf,
+					const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n",
+			  magicmouse_click_level_name(READ_ONCE(haptic_click_level)));
+}
+
+static const struct kernel_param_ops param_ops_haptic_click_level = {
+	.set = param_set_haptic_click_level,
+	.get = param_get_haptic_click_level,
+};
+
+module_param_cb(haptic_click_level, &param_ops_haptic_click_level,
+		&haptic_click_level, 0644);
+MODULE_PARM_DESC(haptic_click_level,
+		 "click strength preset: light, medium (default), or firm");
 
 /*
  * Host-driven click feedback: hold the actuator in host-controlled mode and
@@ -89,7 +133,14 @@ MODULE_PARM_DESC(haptic_deep_strength, "strength at 100% intensity for a deep cl
  * feels. With this off, the firmware provides the feedback itself.
  */
 static bool haptic_press;
-module_param(haptic_press, bool, 0644);
+static int param_set_haptic_press(const char *val,
+				  const struct kernel_param *kp);
+static const struct kernel_param_ops param_ops_haptic_press = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = param_set_haptic_press,
+	.get = param_get_bool,
+};
+module_param_cb(haptic_press, &param_ops_haptic_press, &haptic_press, 0644);
 MODULE_PARM_DESC(haptic_press, "play click feedback from the host on physical press (default off: the actuator's firmware does it)");
 
 static u8 haptic_press_pulses = 1;
@@ -106,12 +157,57 @@ MODULE_PARM_DESC(haptic_release_pulses, "release waveforms played on release, mi
  * 130 and 243 and releases between 26 and 73; these sit just inside that, with
  * enough hysteresis that a click cannot chatter.
  */
-static u16 haptic_press_threshold = 120;
-module_param(haptic_press_threshold, ushort, 0644);
+struct haptic_threshold_param {
+	u16 *val;
+	bool *explicit;
+};
+
+static int param_set_haptic_threshold(const char *val,
+				      const struct kernel_param *kp)
+{
+	const struct haptic_threshold_param *tp = kp->arg;
+	u16 v;
+	int ret;
+
+	ret = kstrtou16(val, 0, &v);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(*tp->val, v);
+	WRITE_ONCE(*tp->explicit, true);
+	return 0;
+}
+
+static int param_get_haptic_threshold(char *buf, const struct kernel_param *kp)
+{
+	const struct haptic_threshold_param *tp = kp->arg;
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(*tp->val));
+}
+
+static const struct kernel_param_ops param_ops_haptic_threshold = {
+	.set = param_set_haptic_threshold,
+	.get = param_get_haptic_threshold,
+};
+
+static u16 haptic_press_threshold = MAGICMOUSE_PRESS_THRESHOLD_DEFAULT;
+static bool haptic_press_threshold_set;
+static const struct haptic_threshold_param haptic_press_threshold_param = {
+	.val = &haptic_press_threshold,
+	.explicit = &haptic_press_threshold_set,
+};
+module_param_cb(haptic_press_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_press_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_press_threshold, "summed finger pressure at which a click starts (default 120)");
 
-static u16 haptic_release_threshold = 75;
-module_param(haptic_release_threshold, ushort, 0644);
+static u16 haptic_release_threshold = MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT;
+static bool haptic_release_threshold_set;
+static const struct haptic_threshold_param haptic_release_threshold_param = {
+	.val = &haptic_release_threshold,
+	.explicit = &haptic_release_threshold_set,
+};
+module_param_cb(haptic_release_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_release_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_release_threshold, "summed finger pressure at which a click ends (default 75)");
 
 /*
@@ -119,8 +215,14 @@ MODULE_PARM_DESC(haptic_release_threshold, "summed finger pressure at which a cl
  * behaves. On a J313 an ordinary click peaks around 250 and a firm press
  * reaches past 1000, so the threshold sits well clear of the first one.
  */
-static u16 haptic_deep_threshold = 500;
-module_param(haptic_deep_threshold, ushort, 0644);
+static u16 haptic_deep_threshold = MAGICMOUSE_DEEP_THRESHOLD_DEFAULT;
+static bool haptic_deep_threshold_set;
+static const struct haptic_threshold_param haptic_deep_threshold_param = {
+	.val = &haptic_deep_threshold,
+	.explicit = &haptic_deep_threshold_set,
+};
+module_param_cb(haptic_deep_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_deep_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_deep_threshold, "summed finger pressure for a deep click, 0 disables (default 500)");
 
 /*
@@ -131,8 +233,14 @@ MODULE_PARM_DESC(haptic_deep_threshold, "summed finger pressure for a deep click
  * finger held near the threshold must not chatter. J613 ordinary clicks peak
  * at 150-270 and firm presses at 700-910, so this sits above the former.
  */
-static u16 haptic_deep_release_threshold = 350;
-module_param(haptic_deep_release_threshold, ushort, 0644);
+static u16 haptic_deep_release_threshold = MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT;
+static bool haptic_deep_release_threshold_set;
+static const struct haptic_threshold_param haptic_deep_release_threshold_param = {
+	.val = &haptic_deep_release_threshold,
+	.explicit = &haptic_deep_release_threshold_set,
+};
+module_param_cb(haptic_deep_release_threshold, &param_ops_haptic_threshold,
+		(void *)&haptic_deep_release_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_deep_release_threshold, "summed finger pressure at which a deep click ends, below haptic_deep_threshold (default 350)");
 
 static bool haptic_deep_waveform = true;
@@ -303,11 +411,15 @@ struct effect_job {
  * @haptic_release_work: Plays the release waveform, or hands the actuator back.
  * @haptic_deep_work: Plays the waveform of a deep click.
  * @haptic_deep_release_work: Plays the release waveform on leaving a deep click.
+ * @haptic_mode_work: Synchronizes actuator mode when haptic_press changes.
+ * @haptic_list: Node on the list of bound haptic trackpads.
  * @force_input: Input device for the deep-click key, NULL if none.
  * @haptic_lock: Serializes input queueing with system-sleep state changes.
  * @haptic_button_down: The host-derived button is pressed.
  * @haptic_deep_down: The host-derived click is in its deep stage.
  * @haptic_suspended: The transport is suspending or suspended; send nothing.
+ * @haptic_motion: Finger motion state used to raise the press threshold during
+ *                 gliding and multi-finger gestures.
  * @fw_click: The MTP actuator firmware's own press and release waveforms
  *            (apple_taptic_get_waveform()), read on first use and again after
  *            resume; @len 0 when the firmware has none.
@@ -356,12 +468,15 @@ struct magicmouse_sc {
 	struct work_struct haptic_release_work;
 	struct work_struct haptic_deep_work;
 	struct work_struct haptic_deep_release_work;
+	struct work_struct haptic_mode_work;
+	struct list_head haptic_list;
 	struct input_dev *force_input;
 	/* PM state and input queueing; auto_trigger_mutex nests outside this. */
 	spinlock_t haptic_lock;
 	bool haptic_button_down;
 	bool haptic_deep_down;
 	bool haptic_suspended;
+	struct magicmouse_haptic_motion haptic_motion;
 	struct {
 		bool read;
 		u8 len;
@@ -486,10 +601,17 @@ err_close:
 	return ret;
 }
 
+static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
+					  const struct magicmouse_haptic_contact *contacts,
+					  unsigned int count);
+static void magicmouse_haptic_reset_motion(struct magicmouse_sc *msc);
+
 static void magicmouse_close(struct input_dev *dev)
 {
 	struct hid_device *hdev = input_get_drvdata(dev);
+	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 
+	magicmouse_haptic_reset_motion(msc);
 	hid_hw_close(hdev);
 }
 
@@ -1311,31 +1433,50 @@ static bool magicmouse_tp26_touching(const struct tp26_contact *c)
 	       c->state <= MAGICMOUSE_TP26_STATE_LIFTING;
 }
 
+static void magicmouse_haptic_push_contact(struct magicmouse_haptic_contact *contacts,
+					   unsigned int *n_contacts, int slot,
+					   s32 x, s32 y, u32 pressure)
+{
+	if (slot < 0 || slot >= MAGICMOUSE_HAPTIC_MAX_SLOTS ||
+	    *n_contacts >= MAX_CONTACTS)
+		return;
+
+	contacts[*n_contacts].slot = slot;
+	contacts[*n_contacts].x = x;
+	contacts[*n_contacts].y = y;
+	contacts[*n_contacts].pressure = pressure;
+	(*n_contacts)++;
+}
+
 static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
-					   const struct tp26_contact *c)
+					   const struct tp26_contact *c,
+					   struct magicmouse_haptic_contact *contacts,
+					   unsigned int *n_contacts)
 {
 	struct input_dev *input = msc->input;
 	int slot, orientation;
-	s32 x, y;
+	s32 x, y, force;
 
 	slot = input_mt_get_slot_by_key(input, c->id);
 	if (slot < 0)
 		return;
 
-	x = magicmouse_tp26_float(c->x, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
-	y = magicmouse_tp26_float(c->y, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
+	x = clamp(magicmouse_tp26_float(c->x, 1) / MAGICMOUSE_TP26_UM_PER_UNIT,
+		  -MAGICMOUSE_TP26_MAX_X, MAGICMOUSE_TP26_MAX_X);
+	/* y grows towards the top edge; the Y axis is inverted as above. */
+	y = clamp(-(magicmouse_tp26_float(c->y, 1) / MAGICMOUSE_TP26_UM_PER_UNIT),
+		  -MAGICMOUSE_TP26_MAX_Y, 0);
 	/* Radians to degrees, with 0 along y. */
 	orientation = (magicmouse_tp26_float(c->orientation, 1000) - 1571) * 180 / 3142;
+	force = clamp(magicmouse_tp26_float(c->force, 1), 0,
+		      MAGICMOUSE_TP26_MAX_FORCE);
 
 	input_mt_slot(input, slot);
 	input_mt_report_slot_state(input,
 				   c->class == MAGICMOUSE_TP26_CLASS_PALM ?
 				   MT_TOOL_PALM : MT_TOOL_FINGER, true);
-	input_report_abs(input, ABS_MT_POSITION_X,
-			 clamp(x, -MAGICMOUSE_TP26_MAX_X, MAGICMOUSE_TP26_MAX_X));
-	/* y grows towards the top edge; the Y axis is inverted as above. */
-	input_report_abs(input, ABS_MT_POSITION_Y,
-			 clamp(-y, -MAGICMOUSE_TP26_MAX_Y, 0));
+	input_report_abs(input, ABS_MT_POSITION_X, x);
+	input_report_abs(input, ABS_MT_POSITION_Y, y);
 	input_report_abs(input, ABS_MT_TOUCH_MAJOR,
 			 magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
 	input_report_abs(input, ABS_MT_TOUCH_MINOR,
@@ -1347,17 +1488,21 @@ static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 	input_report_abs(input, ABS_MT_ORIENTATION,
 			 clamp(orientation, -MAGICMOUSE_TP26_MAX_ORIENTATION,
 			       MAGICMOUSE_TP26_MAX_ORIENTATION));
-	input_report_abs(input, ABS_MT_PRESSURE,
-			 clamp(magicmouse_tp26_float(c->force, 1), 0,
-			       MAGICMOUSE_TP26_MAX_FORCE));
+	input_report_abs(input, ABS_MT_PRESSURE, force);
+
+	if (c->class != MAGICMOUSE_TP26_CLASS_PALM)
+		magicmouse_haptic_push_contact(contacts, n_contacts, slot,
+					       x, y, force);
 }
 
 static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size)
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
+	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	const u8 *contacts = NULL;
 	u32 ncontacts = 0, pressure = 0;
+	unsigned int n_haptic = 0;
 	bool button = msc->tp26_button;
 	int pos, i;
 
@@ -1408,11 +1553,13 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
 
 		if (!magicmouse_tp26_touching(c))
 			continue;
-		magicmouse_tp26_report_contact(msc, c);
+		magicmouse_tp26_report_contact(msc, c, haptic_contacts,
+					       &n_haptic);
 		pressure += max(magicmouse_tp26_float(c->force, 1), 0);
 	}
 
 	input_mt_sync_frame(input);
+	magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
 	msc->tp26_button = button;
 	input_report_key(input, BTN_MOUSE,
 			 magicmouse_haptic_click(msc, pressure, button));
@@ -1429,9 +1576,11 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
+	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	struct tp_header *tp_hdr;
 	struct tp_finger *f;
 	u32 pressure = 0;
+	unsigned int n_haptic = 0;
 	int i, n;
 	u32 npoints;
 	size_t hdr_sz = sizeof(struct tp_header);
@@ -1519,12 +1668,24 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			 * finger of the other hand still does: the hand's own
 			 * force never counts.
 			 */
-			if (!(msc->mtp_palm_large && magicmouse_mtp_hand(msc, f)))
-				pressure += le16_to_int(f->pressure);
+			if (!(msc->mtp_palm_large && magicmouse_mtp_hand(msc, f))) {
+				int f_pressure = max(le16_to_int(f->pressure), 0);
+
+				pressure += f_pressure;
+				if (tool != MT_TOOL_PALM)
+					magicmouse_haptic_push_contact(haptic_contacts,
+								       &n_haptic,
+								       msc->tracking_ids[i],
+								       msc->pos[i].x,
+								       msc->pos[i].y,
+								       f_pressure);
+			}
 		}
 	}
 
 	input_mt_sync_frame(input);
+	if (!msc->mtp_c1fe)
+		magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
 	/* The C1FE report carries no pressure to derive a click from. */
 	input_report_key(input, BTN_MOUSE,
 			 msc->mtp_c1fe ? tp_hdr->buttons & 1 :
@@ -1583,7 +1744,9 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
+	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	int count, i, n = 0;
+	unsigned int n_haptic = 0;
 	int major[MAX_CONTACTS], minor[MAX_CONTACTS], force[MAX_CONTACTS];
 	u32 pressure = 0;
 
@@ -1618,6 +1781,8 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 	input_mt_assign_slots(input, msc->tracking_ids, msc->pos, n, 0);
 
 	for (i = 0; i < n; i++) {
+		int f_pressure = max(force[i], 0);
+
 		input_mt_slot(input, msc->tracking_ids[i]);
 		input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
 		input_report_abs(input, ABS_MT_TOUCH_MAJOR, major[i]);
@@ -1625,10 +1790,15 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 		input_report_abs(input, ABS_MT_PRESSURE, force[i]);
 		input_report_abs(input, ABS_MT_POSITION_X, msc->pos[i].x);
 		input_report_abs(input, ABS_MT_POSITION_Y, msc->pos[i].y);
-		pressure += force[i];
+		pressure += f_pressure;
+		magicmouse_haptic_push_contact(haptic_contacts, &n_haptic,
+					       msc->tracking_ids[i],
+					       msc->pos[i].x, msc->pos[i].y,
+					       f_pressure);
 	}
 
 	input_mt_sync_frame(input);
+	magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
 	input_report_key(input, BTN_MOUSE,
 			 magicmouse_haptic_click(msc, pressure,
 						 data[MTP_V2_BUTTONS] & MTP_V2_BUTTON_MASK));
@@ -2116,6 +2286,9 @@ static int magicmouse_switch_mode(struct input_dev *trackpad_idev, int mode)
 	return apple_taptic_switch_modes(actuator, mode);
 }
 
+static LIST_HEAD(magicmouse_haptic_devs);
+static DEFINE_MUTEX(magicmouse_haptic_list_lock);
+
 static void magicmouse_haptic_waveform(struct magicmouse_sc *msc,
 				       struct hid_device *actuator, u16 usage,
 				       u8 *strength, u8 *softness);
@@ -2124,6 +2297,69 @@ static int magicmouse_taptic_play(struct magicmouse_sc *msc,
 				  u8 strength, u8 softness);
 static void magicmouse_haptic_release_mode(struct magicmouse_sc *msc);
 static void magicmouse_haptic_release_mode_locked(struct magicmouse_sc *msc);
+static bool magicmouse_haptic_effects_loaded(struct magicmouse_sc *msc);
+
+/*
+ * Synchronize the actuator's mode with haptic_press immediately when the
+ * module parameter changes (e.g., from udev rules at boot) rather than
+ * waiting for the first physical press, which would otherwise trigger both
+ * the firmware click and a host click on the first press.
+ */
+static void magicmouse_mode_worker(struct work_struct *ws)
+{
+	struct magicmouse_sc *msc =
+		container_of(ws, struct magicmouse_sc, haptic_mode_work);
+	struct hid_device *actuator;
+	u32 mode;
+	int ret;
+
+	guard(mutex)(&msc->haptics->auto_trigger_mutex);
+	if (msc->haptic_suspended)
+		return;
+
+	if (READ_ONCE(haptic_press) || magicmouse_haptic_effects_loaded(msc))
+		mode = HID_HAPTIC_MODE_HOST;
+	else
+		mode = HID_HAPTIC_MODE_DEVICE;
+
+	if (READ_ONCE(msc->haptics->mode) == mode)
+		return;
+
+	actuator = magicmouse_get_actuator(msc);
+	if (!actuator)
+		return;
+
+	ret = apple_taptic_switch_modes(actuator, mode);
+	if (ret) {
+		if (ret != -EOPNOTSUPP)
+			hid_warn(msc->hdev, "cannot switch haptic mode %u (%d)\n",
+				 mode, ret);
+		return;
+	}
+
+	WRITE_ONCE(msc->haptics->mode, mode);
+	if (mode == HID_HAPTIC_MODE_HOST && READ_ONCE(haptic_press))
+		hid_info(msc->hdev, "host-driven click feedback active\n");
+}
+
+static int param_set_haptic_press(const char *val,
+				  const struct kernel_param *kp)
+{
+	struct magicmouse_sc *msc;
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&magicmouse_haptic_list_lock);
+	list_for_each_entry(msc, &magicmouse_haptic_devs, haptic_list) {
+		if (msc->haptics && msc->haptics->wq)
+			queue_work(msc->haptics->wq, &msc->haptic_mode_work);
+	}
+
+	return 0;
+}
 
 /*
  * Play the waveform @pulses times, @haptic_pulse_gap_ms apart. A failure here
@@ -2298,6 +2534,38 @@ static void magicmouse_release_worker(struct work_struct *ws)
 				 max_t(u8, haptic_release_pulses, 1));
 }
 
+static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
+					  const struct magicmouse_haptic_contact *contacts,
+					  unsigned int count)
+{
+	unsigned int res_x, res_y;
+
+	if (!msc->haptics || !msc->input)
+		return;
+	if (!READ_ONCE(haptic_press) &&
+	    READ_ONCE(msc->haptics->mode) != HID_HAPTIC_MODE_HOST)
+		return;
+
+	res_x = input_abs_get_res(msc->input, ABS_MT_POSITION_X);
+	res_y = input_abs_get_res(msc->input, ABS_MT_POSITION_Y);
+
+	guard(spinlock_irqsave)(&msc->haptic_lock);
+	if (msc->haptic_suspended)
+		return;
+
+	magicmouse_haptic_update_motion(&msc->haptic_motion, contacts, count,
+					res_x, res_y, ktime_get_ns());
+}
+
+static void magicmouse_haptic_reset_motion(struct magicmouse_sc *msc)
+{
+	if (!msc->haptics)
+		return;
+
+	guard(spinlock_irqsave)(&msc->haptic_lock);
+	magicmouse_haptic_motion_reset(&msc->haptic_motion);
+}
+
 /*
  * Decide whether the pad is clicked from the summed finger pressure, and
  * queue the feedback for it: in host-controlled mode the firmware no longer
@@ -2310,6 +2578,19 @@ static void magicmouse_release_worker(struct work_struct *ws)
 static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 				    bool firmware_button)
 {
+	enum magicmouse_click_level level = READ_ONCE(haptic_click_level);
+	u16 press_thr = magicmouse_haptic_threshold(
+		READ_ONCE(haptic_press_threshold),
+		READ_ONCE(haptic_press_threshold_set), level);
+	u16 release_thr = magicmouse_haptic_threshold(
+		READ_ONCE(haptic_release_threshold),
+		READ_ONCE(haptic_release_threshold_set), level);
+	u16 deep_thr = magicmouse_haptic_threshold(
+		READ_ONCE(haptic_deep_threshold),
+		READ_ONCE(haptic_deep_threshold_set), level);
+	u16 deep_release_thr = magicmouse_haptic_threshold(
+		READ_ONCE(haptic_deep_release_threshold),
+		READ_ONCE(haptic_deep_release_threshold_set), level);
 	bool host_mode;
 
 	if (!msc->haptics || !msc->haptics->wq)
@@ -2329,6 +2610,7 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 			msc->haptic_deep_down = false;
 			magicmouse_force_key(msc, false);
 		}
+		magicmouse_haptic_motion_reset(&msc->haptic_motion);
 		return firmware_button;
 	}
 
@@ -2350,12 +2632,16 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 	 * apart.
 	 */
 	if (!msc->haptic_button_down) {
-		if (pressure >= haptic_press_threshold) {
+		if (magicmouse_haptic_should_press(pressure, press_thr,
+						   &msc->haptic_motion)) {
 			msc->haptic_button_down = true;
-			hid_dbg(msc->hdev, "click at pressure %u\n", pressure);
+			hid_dbg(msc->hdev, "click at pressure %u (threshold %u)\n",
+				pressure,
+				magicmouse_haptic_effective_press_threshold(press_thr,
+									    &msc->haptic_motion));
 			queue_work(msc->haptics->wq, &msc->haptic_press_work);
 		}
-	} else if (pressure <= haptic_release_threshold) {
+	} else if (pressure <= release_thr) {
 		msc->haptic_button_down = false;
 		if (msc->haptic_deep_down) {
 			msc->haptic_deep_down = false;
@@ -2364,14 +2650,13 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 		hid_dbg(msc->hdev, "release at pressure %u\n", pressure);
 		queue_work(msc->haptics->wq, &msc->haptic_release_work);
 	} else if (!msc->haptic_deep_down) {
-		if (haptic_deep_threshold && pressure >= haptic_deep_threshold) {
+		if (deep_thr && pressure >= deep_thr) {
 			msc->haptic_deep_down = true;
 			hid_dbg(msc->hdev, "deep click at pressure %u\n", pressure);
 			queue_work(msc->haptics->wq, &msc->haptic_deep_work);
 			magicmouse_force_key(msc, true);
 		}
-	} else if (pressure <= min(haptic_deep_release_threshold,
-				   haptic_deep_threshold)) {
+	} else if (pressure <= min(deep_release_thr, deep_thr)) {
 		msc->haptic_deep_down = false;
 		hid_dbg(msc->hdev, "deep release at pressure %u\n", pressure);
 		queue_work(msc->haptics->wq, &msc->haptic_deep_release_work);
@@ -2398,6 +2683,7 @@ static void magicmouse_haptic_suspend(struct magicmouse_sc *msc)
 			msc->haptic_suspended = true;
 
 	/* Producers cannot queue after this flag; drain without their locks. */
+	cancel_work_sync(&msc->haptic_mode_work);
 	cancel_work_sync(&msc->haptic_press_work);
 	cancel_work_sync(&msc->haptic_release_work);
 	cancel_work_sync(&msc->haptic_deep_work);
@@ -2434,6 +2720,7 @@ static void magicmouse_haptic_resume(struct magicmouse_sc *msc)
 			msc->haptic_deep_down = false;
 			magicmouse_force_key(msc, false);
 		}
+		magicmouse_haptic_motion_reset(&msc->haptic_motion);
 		msc->haptic_suspended = false;
 	}
 	/* The firmware may have been restarted with other strengths. */
@@ -2462,6 +2749,22 @@ static void magicmouse_haptic_resume(struct magicmouse_sc *msc)
 	WRITE_ONCE(msc->haptics->mode, mode);
 }
 #else
+static int param_set_haptic_press(const char *val,
+				  const struct kernel_param *kp)
+{
+	return param_set_bool(val, kp);
+}
+
+static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
+					  const struct magicmouse_haptic_contact *contacts,
+					  unsigned int count)
+{
+}
+
+static void magicmouse_haptic_reset_motion(struct magicmouse_sc *msc)
+{
+}
+
 static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 				    bool firmware_button)
 {
@@ -2673,12 +2976,12 @@ static const u8 *magicmouse_fw_click(struct magicmouse_sc *msc,
 
 /*
  * The strength and softness a host-played waveform uses. A module parameter
- * wins; otherwise an MTP press or release takes the firmware click's own
- * values (magicmouse_fw_click()). A full-scale host click felt firmer than
- * macOS on every MTP Mac. The deep click has no firmware waveform and stays
- * at full scale, as does a press or release the firmware does not report.
- * The SPI actuator in a J313 needs a much softer, weaker waveform; its
- * numbers were judged by feel there.
+ * override wins; otherwise MTP press and release take the actuator firmware's
+ * own click (magicmouse_fw_click()), and MTP deep click scales proportionally
+ * from the firmware's press waveform while keeping its duration and shape.
+ * The SPI actuator in a J313 uses its softer baseline, scaled the same way.
+ * haptic_click_level (light / medium / firm) then scales the baseline
+ * generically across every Force Touch trackpad.
  */
 static void magicmouse_haptic_waveform(struct magicmouse_sc *msc,
 				       struct hid_device *actuator, u16 usage,
@@ -2688,25 +2991,27 @@ static void magicmouse_haptic_waveform(struct magicmouse_sc *msc,
 	u8 set_strength = deep ? haptic_deep_strength : haptic_strength;
 	u8 set_softness = deep ? haptic_deep_softness : haptic_softness;
 	bool spi = msc->hdev->bus == BUS_SPI;
-	const u8 *fw;
+	const u8 *fw_usage = NULL;
+	const u8 *fw_press = NULL;
 	u8 len;
 
-	*strength = spi && !deep ? 0x28 : 0xff;
-	*softness = spi ? (deep ? 0xd0 : 0xf0) : 0x90;
+	fw_usage = magicmouse_fw_click(msc, actuator, usage, &len);
+	if (deep)
+		fw_press = magicmouse_fw_click(msc, actuator,
+					       HID_HP_WAVEFORMPRESS & HID_USAGE,
+					       &len);
 
-	fw = magicmouse_fw_click(msc, actuator, usage, &len);
-	if (fw) {
-		*strength = fw[1];
-		*softness = fw[2];
-	}
-
-	if (set_strength)
-		*strength = set_strength;
-	if (set_softness)
-		*softness = set_softness;
+	magicmouse_haptic_resolve_waveform(spi, usage, fw_usage, fw_press,
+					   READ_ONCE(haptic_click_level),
+					   set_strength, set_softness,
+					   strength, softness);
 }
 
-/* Play @usage: the firmware's own waveform where it has one, else ours. */
+/*
+ * Play @usage: on MTP reuse the actuator firmware's own waveform (and for a
+ * deep click, the firmware press waveform shaped to the deep-click strength)
+ * where available, otherwise fall back to apple_taptic_send().
+ */
 static int magicmouse_taptic_play(struct magicmouse_sc *msc,
 				  struct hid_device *actuator, u16 usage,
 				  u8 strength, u8 softness)
@@ -2716,12 +3021,16 @@ static int magicmouse_taptic_play(struct magicmouse_sc *msc,
 	u8 len;
 
 	fw = magicmouse_fw_click(msc, actuator, usage, &len);
+	if (!fw && usage == (APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE))
+		fw = magicmouse_fw_click(msc, actuator,
+					 HID_HP_WAVEFORMPRESS & HID_USAGE,
+					 &len);
 	if (!fw)
 		return apple_taptic_send(actuator, usage, strength, softness);
 
 	memcpy(body, fw, len);
-	body[1] = strength;
-	body[2] = softness;
+	magicmouse_haptic_shape_body(body, len, usage, strength, softness,
+				     READ_ONCE(haptic_click_level));
 	return apple_taptic_send_waveform(actuator, body, len);
 }
 
@@ -2843,8 +3152,9 @@ static int apple_taptic_erase(struct input_dev *trackpad_idev, int effect_id)
 	guard(mutex)(&msc->haptics->auto_trigger_mutex);
 	if (msc->haptic_suspended)
 		return 0;
-	/* Return to device-controlled mode if there are no effects left */
-	if (READ_ONCE(msc->haptics->mode) == HID_HAPTIC_MODE_HOST) {
+	/* Return to device-controlled mode unless host clicks are enabled. */
+	if (!READ_ONCE(haptic_press) &&
+	    READ_ONCE(msc->haptics->mode) == HID_HAPTIC_MODE_HOST) {
 		ret = magicmouse_switch_mode(trackpad_idev, HID_HAPTIC_MODE_DEVICE);
 
 		if (ret) {
@@ -2968,6 +3278,8 @@ static int apple_taptic_init_mtp(struct magicmouse_sc *msc,
 	INIT_WORK(&msc->haptic_deep_work, magicmouse_deep_worker);
 	INIT_WORK(&msc->haptic_deep_release_work,
 		  magicmouse_deep_release_worker);
+	INIT_WORK(&msc->haptic_mode_work, magicmouse_mode_worker);
+	INIT_LIST_HEAD(&msc->haptic_list);
 
 	/* FF_HAPTIC has to be in ffbit before the FF device is created. */
 	input_set_capability(msc->input, EV_FF, FF_HAPTIC);
@@ -3051,6 +3363,12 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc, struct hid_device 
 	}
 
 	msc->haptics = haptics;
+
+	scoped_guard(mutex, &magicmouse_haptic_list_lock)
+		list_add_tail(&msc->haptic_list, &magicmouse_haptic_devs);
+	if (READ_ONCE(haptic_press))
+		queue_work(haptics->wq, &msc->haptic_mode_work);
+
 	return 0;
 }
 
@@ -3059,6 +3377,10 @@ static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 	if (!msc->haptics)
 		return;
 
+	scoped_guard(mutex, &magicmouse_haptic_list_lock)
+		list_del_init(&msc->haptic_list);
+
+	cancel_work_sync(&msc->haptic_mode_work);
 	cancel_work_sync(&msc->haptic_press_work);
 	cancel_work_sync(&msc->haptic_release_work);
 	cancel_work_sync(&msc->haptic_deep_work);

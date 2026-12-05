@@ -2,3 +2,4 @@
 /* J493 with macOS 27 system firmware (27.2 stub). */
 #include "t8112-j493.dts"
 #include "t8112-mtp-fw27.dtsi"
+#include "t8112-ane-fw27.dtsi"

@@ -15,16 +15,16 @@ use super::{
 };
 use crate::mmu::{self, ExecutionContext, Vm, UAT_PGSZ};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use identity::{Order, RenderSlots, WorkStates, FREE, NODE_STRIDE, STATE_COUNT};
+use identity::{Order, OrderWake, RenderSlots, WorkStates, FREE, NODE_STRIDE, STATE_COUNT};
 
 /// Both of a context's render channels are bound to other pairs whose publications have not
 /// all retired: the publisher waits for that retirement.
 pub(crate) const RENDER_CHANNEL_PENDING: Error = ERECALLCONFLICT;
 use super::job::Engine;
 use kernel::{
-    new_mutex,
+    new_condvar, new_mutex,
     prelude::*,
-    sync::{Arc, Mutex},
+    sync::{Arc, CondVar, CondVarTimeoutResult, Mutex},
 };
 
 const QOS_IDS: usize = 128;
@@ -199,6 +199,56 @@ pub(crate) struct FirmwarePages {
     /// The queue record still names the context's execution identity and QoS ID.
     _hold: Arc<mmu::ContextHold>,
     _qos: Arc<QosLease>,
+    /// The context's [`Kill`], so that a queue it was detached from still sees a kill of it that
+    /// the firmware has not finished ([`Self::kill_unfinished`]).
+    kill: Arc<Kill>,
+}
+
+impl FirmwarePages {
+    /// As [`Context::kill_unfinished`], for the context these pages belong to.
+    pub(crate) fn kill_unfinished(&self) -> bool {
+        self.kill.unfinished()
+    }
+    /// As [`Context::acknowledge_kill`].
+    pub(crate) fn acknowledge_kill(&self, cookie: u64) {
+        self.kill.acknowledge(cookie)
+    }
+}
+
+/// A context's kill: the cookie of its published ContextKill (0 before; cookies start at 1), and
+/// whether the firmware acknowledged that cookie (`Event::ContextKilled`). A context is killed
+/// at most once.
+pub(crate) struct Kill {
+    cookie: AtomicU64,
+    acknowledged: AtomicBool,
+}
+
+impl Kill {
+    fn new() -> Self {
+        Self { cookie: AtomicU64::new(0), acknowledged: AtomicBool::new(false) }
+    }
+    fn publish(&self, cookie: u64) {
+        self.cookie.store(cookie, Ordering::Release);
+    }
+    fn published(&self) -> bool {
+        self.cookie.load(Ordering::Acquire) != 0
+    }
+    /// The firmware acknowledged ContextKill `cookie`: this kill is finished if it is this one.
+    fn acknowledge(&self, cookie: u64) {
+        if cookie != 0 && self.cookie.load(Ordering::Acquire) == cookie {
+            self.acknowledged.store(true, Ordering::Release);
+        }
+    }
+    /// Published, and the firmware has not acknowledged it. The scheduler page's killed word is
+    /// no witness of this kill: on the M4 Pro (25G83) it read set 4 us after a kill was
+    /// published, in the same host pass, before the host could have seen its acknowledgement.
+    fn unfinished(&self) -> bool {
+        self.published() && !self.acknowledged.load(Ordering::Acquire)
+    }
+    /// Published, and the firmware acknowledged it.
+    fn finished(&self) -> bool {
+        self.published() && self.acknowledged.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct Context {
@@ -211,9 +261,9 @@ pub(crate) struct Context {
     scheduler: Arc<SchedulerStorage>,
     scheduler_generation: u32,
     published: AtomicBool,
-    /// A kill of this context was published, through a compute queue or on its render pairs'
-    /// behalf. A context is killed at most once.
-    kill_published: AtomicBool,
+    /// The kill of this context, through a compute queue or on its render pairs' behalf. Shared
+    /// with the [`FirmwarePages`] a queue keeps after its owner exited.
+    kill: Arc<Kill>,
     /// The host's recovery generation when it first saw the kill of this context done (its
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
@@ -229,8 +279,10 @@ pub(crate) struct Context {
     /// Shared monotonic compute completion ordinal / submit sequence across an M5 multi-channel
     /// context's physical compute queues.
     compute_ordinal: AtomicU32,
-    /// Mixed-engine contexts keep the original inline publication path.
+    /// Whether this logical queue has submitted render work (so compute may have a render prefix).
     render_seen: AtomicBool,
+    /// Number of currently active (published and unretired) render entries for this context.
+    render_active: AtomicU32,
     qos: Arc<QosLease>,
     owner_pid: u32,
     states: WorkStates,
@@ -241,6 +293,8 @@ pub(crate) struct Context {
     compute_returns: Arc<super::availability::Availability>,
     /// The order in which this context's ioctls take work-state nodes.
     order: Arc<Mutex<Order>>,
+    /// Woken when `order`'s turn moves after a submitter waited on a full order window.
+    order_wait: Arc<CondVar>,
     work: Arc<Mutex<WorkStorage>>,
     work_base: u64,
     /// How far the work storage's address reached the firmware, kept up to date by every
@@ -262,7 +316,7 @@ pub(crate) struct Context {
     /// profile in every record, ring, doorbell and registration.
     policy: Policy,
     /// This logical queue's use of the execution context its VM's queues share
-    /// (`super::exec_share`); `None` on M5.
+    /// (`super::exec_share`).
     share: Option<super::exec_share::Use>,
 }
 impl Context {
@@ -293,13 +347,15 @@ impl Context {
             mmu::PROT_GPU_FW_SHARED_RW
         };
         let exposure = Arc::new(Exposure::new(), GFP_KERNEL)?;
+        // The scheduler page sits in the upper half, which every execution context includes,
+        // and only the firmware reads and writes it: it is firmware-only.
         let mut scheduler = if alloc.uat.is_m5() {
             let mut object = pool.allocate(
                 alloc,
                 Family::Scheduler,
                 UAT_PGSZ,
                 0,
-                kernel_prot,
+                mmu::PROT_FW_SHARED_RW,
                 CpuMap::WriteCombined,
             )?;
             object.defer_once_exposed(&exposure);
@@ -308,7 +364,7 @@ impl Context {
             SchedulerStorage::Ordinary(alloc.kernel(
                 UAT_PGSZ,
                 UAT_PGSZ as u64,
-                mmu::PROT_GPU_FW_SHARED_RW,
+                mmu::PROT_FW_SHARED_RW,
                 CpuMap::WriteCombined,
             )?)
         };
@@ -365,6 +421,9 @@ impl Context {
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
             Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+        let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
+        let order_wait =
+            Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,
@@ -373,13 +432,14 @@ impl Context {
             scheduler,
             scheduler_generation,
             published: AtomicBool::new(false),
-            kill_published: AtomicBool::new(false),
+            kill,
             kill_seen: AtomicU64::new(u64::MAX),
             closed_generation: AtomicU64::new(u64::MAX),
             closed_for_open_client: AtomicBool::new(false),
             compute_bindings: AtomicU32::new(0),
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
+            render_active: AtomicU32::new(0),
             qos,
             owner_pid,
             states: match &share {
@@ -389,6 +449,7 @@ impl Context {
             state_returns,
             compute_returns,
             order,
+            order_wait,
             work,
             work_base,
             work_mark,
@@ -420,6 +481,16 @@ impl Context {
         if !self.render_seen.load(Ordering::Relaxed) {
             self.render_seen.store(true, Ordering::Release);
         }
+    }
+    /// Active (published and unretired) render count for this context.
+    pub(crate) fn render_active(&self) -> u32 {
+        self.render_active.load(Ordering::Acquire)
+    }
+    pub(crate) fn inc_render_active(&self) {
+        self.render_active.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn dec_render_active(&self) {
+        self.render_active.fetch_sub(1, Ordering::AcqRel);
     }
     pub(crate) fn note_compute_binding(&self, owned: bool) {
         if owned {
@@ -506,6 +577,10 @@ impl Context {
             None => self.execution.release(),
         }
     }
+    /// Non-zero identity shared by contexts in the same `exec_share`, or `0` when unshared.
+    pub(crate) fn execution_share_id(&self) -> u64 {
+        self.share.as_ref().map_or(0, |share| share.id())
+    }
     /// `other` runs in this context's shared execution context.
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
         self.share.is_some() && core::ptr::eq(&*self.execution, &*other.execution)
@@ -527,6 +602,7 @@ impl Context {
             _work: self.work.clone(),
             _hold: self.hold.clone(),
             _qos: self.qos.clone(),
+            kill: self.kill.clone(),
         }
     }
     /// Called once the firmware consumed this context's scheduler release. If its work list
@@ -586,14 +662,35 @@ impl Context {
         Ok(head)
     }
 
-    /// Record that a kill of this context was published (see `kill_published`).
-    pub(crate) fn note_kill_published(&self) {
-        self.kill_published.store(true, Ordering::Release);
+    /// Record that the kill of this context, ContextKill `cookie`, was published.
+    pub(crate) fn note_kill_published(&self, cookie: u64) {
+        self.kill.publish(cookie);
     }
 
     /// A kill of this context was published.
     pub(crate) fn kill_published(&self) -> bool {
-        self.kill_published.load(Ordering::Acquire)
+        self.kill.published()
+    }
+
+    /// The firmware acknowledged ContextKill `cookie` (`Event::ContextKilled`); a no-op unless it
+    /// is this context's kill.
+    pub(crate) fn acknowledge_kill(&self, cookie: u64) {
+        self.kill.acknowledge(cookie)
+    }
+
+    /// A kill of this context was published and the firmware has not acknowledged it yet. The
+    /// firmware handles a kill after its publication and walks the context's queues meanwhile,
+    /// so none of them may have its pool released before then (`compute::Queue::vacate_candidate`).
+    pub(crate) fn kill_unfinished(&self) -> bool {
+        self.kill.unfinished()
+    }
+
+    /// A kill of this context was published and the firmware acknowledged it (its own
+    /// ContextKilled event). The scheduler page's killed word does not prove this kill finished.
+    // No caller yet: for ending a closed context's pending kill on its acknowledgement.
+    #[allow(dead_code)]
+    pub(crate) fn kill_acknowledged(&self) -> bool {
+        self.kill.finished()
     }
 
     /// This context's queue closed at the host's recovery `generation`, under the device mutex:
@@ -730,6 +827,83 @@ impl Context {
     }
 }
 
+/// Waits interruptibly for an admission ordinal while `ORDER_WINDOW` ioctls are
+/// queued ahead of the oldest waiting one, returning `EBUSY` if the turn does
+/// not move within 1 s, `EIO` on VM loss, or `ERESTARTSYS` on signals.
+fn assign_order(order: &Mutex<Order>, order_wait: &CondVar, status: &VmStatus) -> Result<u64> {
+    let mut guard = order.lock();
+    if let Some(ordinal) = guard.assign() {
+        return Ok(ordinal);
+    }
+    const ORDER_WAIT_NS: u64 = 1_000_000_000;
+    let deadline = super::now_ns().saturating_add(ORDER_WAIT_NS);
+    loop {
+        if status.get() != 0 {
+            return Err(EIO);
+        }
+        if let Some(ordinal) = guard.assign() {
+            return Ok(ordinal);
+        }
+        let remaining = deadline.saturating_sub(super::now_ns());
+        if remaining == 0 {
+            return Err(EBUSY);
+        }
+        let slice_ms = (remaining.div_ceil(1_000_000) as u32).clamp(1, 50);
+        let jiffies = kernel::time::msecs_to_jiffies(slice_ms);
+        if matches!(
+            order_wait.wait_interruptible_timeout(&mut guard, jiffies),
+            CondVarTimeoutResult::Signal { .. }
+        ) {
+            return Err(ERESTARTSYS);
+        }
+    }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(super) const ORDER_WINDOW: u64 = identity::ORDER_WINDOW;
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(super) struct TestOrderWindow {
+    order: core::pin::Pin<KBox<Mutex<Order>>>,
+    wait: core::pin::Pin<KBox<CondVar>>,
+    status: Arc<VmStatus>,
+    first: Option<u64>,
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+impl TestOrderWindow {
+    pub(super) fn new_full() -> Result<Self> {
+        let order = KBox::pin_init(new_mutex!(Order::new(), "G17 test order"), GFP_KERNEL)?;
+        let wait = KBox::pin_init(new_condvar!("G17 test order wait"), GFP_KERNEL)?;
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL)?;
+        let first = {
+            let mut guard = order.lock();
+            let first = guard.assign().ok_or(EBUSY)?;
+            for _ in 1..identity::ORDER_WINDOW {
+                let _ = guard.assign().ok_or(EBUSY)?;
+            }
+            first
+        };
+        Ok(Self {
+            order,
+            wait,
+            status,
+            first: Some(first),
+        })
+    }
+
+    pub(super) fn assign(&self) -> Result<u64> {
+        assign_order(&self.order, &self.wait, &self.status)
+    }
+
+    pub(super) fn leave_oldest(&mut self) -> bool {
+        let Some(first) = self.first.take() else {
+            return false;
+        };
+        self.order.lock().leave(first).submitters
+    }
+}
+
 /// Shared by all engines of one ioctl. Queued work initially consumes no node.
 pub(crate) struct WorkStateLease {
     context: Arc<Context>,
@@ -741,11 +915,12 @@ pub(crate) struct WorkStateLease {
 }
 impl WorkStateLease {
     pub(super) fn status(&self) -> &Arc<VmStatus> { self.context.status() }
-    /// The lease of a new ioctl, ordered after every earlier one of its context. EBUSY while
-    /// too many of the context's ioctls are queued behind its oldest waiting one
-    /// (see `identity::Order`).
+    /// The lease of a new ioctl, ordered after every earlier one of its context. Waits
+    /// interruptibly while too many of the context's ioctls are queued behind its oldest
+    /// waiting one (see `identity::Order`), returning EBUSY only if the turn does not move
+    /// within the backpressure window.
     pub(crate) fn deferred(context: Arc<Context>) -> Result<Self> {
-        let ordinal = context.order.lock().assign().ok_or(EBUSY)?;
+        let ordinal = assign_order(&context.order, &context.order_wait, context.status())?;
         Ok(Self {
             context,
             word: AtomicU32::new(FREE),
@@ -794,9 +969,7 @@ impl WorkStateLease {
         let wake = order.admit(self.ordinal);
         drop(order);
         drop(work);
-        if wake {
-            self.context.pass_turn();
-        }
+        self.context.notify_turn(wake);
         Ok(candidate)
     }
     /// The domain a publisher samples before acquire() and waits on after EBUSY.
@@ -850,10 +1023,12 @@ impl WorkStateLease {
     /// The render channel of `pair` for a publication. When both channels are bound to other
     /// pairs, the least recently used one whose every publication `retired(qids, ordinal)`
     /// moves to `pair`; otherwise [`RENDER_CHANNEL_PENDING`]: the caller waits for retirement
-    /// instead of failing the client.
+    /// instead of failing the client. `required`: the channel the pair's queue records already
+    /// carry, the only one it may take.
     pub(crate) fn render_channel(
         &self,
         pair: u8,
+        required: Option<u32>,
         retired: impl Fn([u8; 2], u64) -> bool,
     ) -> Result<u32> {
         let (index, previous) = self
@@ -861,7 +1036,7 @@ impl WorkStateLease {
             .work
             .lock()
             .render
-            .bind(pair, retired)
+            .bind(pair, required, retired)
             .ok_or(RENDER_CHANNEL_PENDING)?;
         if let Some(previous) = previous {
             static REBINDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -891,8 +1066,9 @@ impl Drop for WorkStateLease {
         let word = self.word();
         if word != FREE {
             self.context.release_state(word, usize::from(self.engine.load(Ordering::Relaxed)));
-        } else if self.context.order.lock().leave(self.ordinal) {
-            self.context.pass_turn();
+        } else {
+            let wake = self.context.order.lock().leave(self.ordinal);
+            self.context.notify_turn(wake);
         }
     }
 }
@@ -910,6 +1086,14 @@ impl Context {
     fn pass_turn(&self) {
         self.state_returns.notify();
         self.compute_returns.notify();
+    }
+    fn notify_turn(&self, wake: OrderWake) {
+        if wake.publishers {
+            self.pass_turn();
+        }
+        if wake.submitters {
+            self.order_wait.notify_all();
+        }
     }
 }
 

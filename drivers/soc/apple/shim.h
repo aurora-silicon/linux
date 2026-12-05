@@ -179,6 +179,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_RESTORE_RESTORED	1
 #define SEP_DIAG_RESTORE_EMPTY		2
 #define SEP_DIAG_RESTORE_UNPROVEN	3
+#define SEP_DIAG_RESTORE_REFUSED	4
 
 /* Mirrored by xart_guard.rs (Matching). */
 #define SEP_DIAG_MATCHING_UNKNOWN	0
@@ -241,6 +242,7 @@ unsigned int sep_diag_sensor_bind(void);
 void sep_diag_set_sensor_result(unsigned int bind, bool online);
 void sep_diag_set_bio_published(void);
 void sep_diag_set_touchid(bool started);
+void sep_diag_set_touchid_absent(void);
 void sep_diag_set_sensor_attach(int state);
 void sep_diag_set_restore(int state);
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,

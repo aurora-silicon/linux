@@ -12,6 +12,7 @@
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -227,6 +228,7 @@ static int centauri_recover(struct centauri *c)
 	if (!c->link_ready || PCI_FUNC(c->pdev->devfn))
 		return -EBUSY;
 	dev_info(dev, "recovery: stage %#x, releasing the firmware's buffers\n", stage);
+	centauri_save_crash(c);
 	beta = pci_get_slot(c->pdev->bus, PCI_DEVFN(PCI_SLOT(c->pdev->devfn), 2));
 	if (beta)
 		device_release_driver(&beta->dev);
@@ -421,7 +423,8 @@ static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
 		}
 	}
 	mutex_unlock(&c->boot_lock);
-	if (value == 3 && !ret) {
+	/* A restart (4) ends with the IPC started (3): Bluetooth comes back the same way */
+	if ((value == 3 || value == 4) && !ret) {
 		int attached = centauri_attach_beta(c);
 
 		if (attached == 1)
@@ -501,6 +504,8 @@ static void centauri_remove(struct pci_dev *pdev)
 	centauri_wifi_unregister(c);
 	debugfs_remove_recursive(c->debug);
 	centauri_free_boot(c);
+	kvfree(c->crash_saved);
+	kvfree(c->log_saved);
 }
 
 /*
