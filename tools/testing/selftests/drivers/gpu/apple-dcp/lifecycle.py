@@ -1021,6 +1021,10 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, t6040_relinking;
+ /* The fixed-HDMI standby hold; these Type-C cases never take it. */
+ bool hdmi_off_ready, hdmi_crtc_off;
+ int hdmi_off_lock;
+ void *active_typec_route;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };

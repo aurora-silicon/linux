@@ -431,6 +431,8 @@ void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
 	struct dcp_hdmi *hdmi = dcp->hdmi;
 	bool held;
 
+	/* The unplug held for a powered-off HDMI output (dcpep_cb_hotplug()) ends too. */
+	dcp_hdmi_off_hold_end(dcp);
 	if (!hdmi)
 		return;
 
