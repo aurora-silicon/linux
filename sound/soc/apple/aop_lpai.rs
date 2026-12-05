@@ -454,10 +454,22 @@ pub(crate) fn ring_geometry(format: &StreamFormat, frames: u64, quantum: u64) ->
     Some(bytes)
 }
 
-pub(crate) fn ring_step(copied: Option<u64>, absolute: u64, ring_bytes: usize) -> RingStep {
+/// A step of a full ALSA buffer or more is lost too: copying it would wrap
+/// the buffer over what was just copied, and the pointer would advance by
+/// less than the producer did.
+pub(crate) fn ring_step(
+    copied: Option<u64>,
+    absolute: u64,
+    ring_bytes: usize,
+    buffer_bytes: usize,
+) -> RingStep {
     match copied {
         None => RingStep::Start,
-        Some(c) if absolute >= c && ((absolute - c) as usize) < ring_bytes => {
+        Some(c)
+            if absolute >= c
+                && absolute - c < ring_bytes as u64
+                && absolute - c < buffer_bytes as u64 =>
+        {
             RingStep::Copy((absolute - c) as usize)
         }
         Some(_) => RingStep::Lost,
@@ -868,7 +880,7 @@ impl LpaiCapture {
         if !self.running.load(Relaxed) || st.substream.is_null() || st.buffer_bytes == 0 {
             return Ok(());
         }
-        let len = match ring_step(st.copied, absolute, ring_bytes) {
+        let len = match ring_step(st.copied, absolute, ring_bytes, st.buffer_bytes) {
             RingStep::Start => {
                 st.copied = Some(absolute);
                 return Ok(());
@@ -879,10 +891,11 @@ impl LpaiCapture {
                 if self.warn_once(class) {
                     dev_warn!(
                         self.dev,
-                        "lpai ring producer at {} with {} copied (ring {} bytes): overrun\n",
+                        "lpai ring producer at {} with {} copied (ring {}, buffer {} bytes): overrun\n",
                         absolute,
                         c,
-                        ring_bytes
+                        ring_bytes,
+                        st.buffer_bytes
                     );
                 }
                 Self::overrun(&st);
@@ -1314,11 +1327,20 @@ mod tests {
 
     #[test]
     fn the_ring_consumer_starts_at_the_producer_and_reports_loss() {
-        assert_eq!(ring_step(None, 38400, 768000), RingStep::Start);
-        assert_eq!(ring_step(Some(38400), 76800, 768000), RingStep::Copy(38400));
-        assert_eq!(ring_step(Some(76800), 38400, 768000), RingStep::Lost);
-        assert_eq!(ring_step(Some(0), 768000, 768000), RingStep::Lost);
-        assert_eq!(ring_step(Some(0), 767988, 768000), RingStep::Copy(767988));
+        const BUF: usize = 1 << 20;
+        assert_eq!(ring_step(None, 38400, 768000, BUF), RingStep::Start);
+        assert_eq!(ring_step(Some(38400), 76800, 768000, BUF), RingStep::Copy(38400));
+        assert_eq!(ring_step(Some(76800), 38400, 768000, BUF), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 768000, 768000, BUF), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 767988, 768000, BUF), RingStep::Copy(767988));
+    }
+
+    #[test]
+    fn a_step_of_a_full_alsa_buffer_is_lost() {
+        // A 20 ms buffer at 16 kHz mono S16 is 640 bytes.
+        assert_eq!(ring_step(Some(0), 639, 768000, 640), RingStep::Copy(639));
+        assert_eq!(ring_step(Some(0), 640, 768000, 640), RingStep::Lost);
+        assert_eq!(ring_step(Some(1000), 38400, 768000, 640), RingStep::Lost);
     }
 
     #[test]
