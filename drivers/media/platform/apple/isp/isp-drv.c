@@ -1143,6 +1143,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 halt_firmware:
 	apple_isp_firmware_halt(isp);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 disable_rpm:
 	pm_runtime_disable(dev);
 	pm_runtime_set_suspended(dev);
@@ -1175,6 +1177,8 @@ static void apple_isp_remove(struct platform_device *pdev)
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
 	apple_isp_firmware_halt(isp);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	isp_ane_put(isp);
 	apple_isp_free_video(isp);
 	pm_runtime_disable(isp->dev);
@@ -1905,6 +1909,8 @@ static void apple_isp_shutdown(struct platform_device *pdev)
 	mutex_lock(&isp->video_lock);
 	apple_isp_firmware_halt(isp);
 	mutex_unlock(&isp->video_lock);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 }
 
 static ssize_t sensor_show(struct device *dev, struct device_attribute *attr,
