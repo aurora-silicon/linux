@@ -1712,12 +1712,16 @@ MUTATIONS = {
          '        self.active.front().map(|active| active.packet.clone())'),
     ],
     'untouched-includes-owed': [
-        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published && !active.stamps_owed)?;',
-         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published)?;'),
+        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published && !active.stamps_owed)',
+         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published)'),
     ],
     'oldest-spared-includes-owed': [
         ('pub(crate) fn oldest_spared(&self) -> Option<bool> {\n        self.active\n'
