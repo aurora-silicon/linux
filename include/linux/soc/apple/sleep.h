@@ -149,6 +149,13 @@ void apple_sleep_coproc_unregister(struct device *dev);
 bool apple_sleep_request_deep_once(void);
 
 /*
+ * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
+ * asked before each one starts (always when NULL). Such a sleep goes to s2idle instead.
+ * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
+ */
+int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+
+/*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
  * with interrupts off before any coprocessor's @last_stop. A negative return refuses, and the
  * coprocessor must still be able to carry on.
@@ -369,6 +376,17 @@ int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 			     void (*restore)(void *data), void *data);
 void apple_sleep_wdt_unregister(struct device *dev);
 bool apple_sleep_wdt_active(struct device *dev);
+
+/*
+ * T8132 s2idle ANS + APCIe power-off coordination between nvme-apple,
+ * pcie-apple, apple-dart, and apple-sleep.
+ */
+bool apple_sleep_s2idle_can_power_off_ans(void);
+void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed);
+bool apple_sleep_s2idle_ans_armed(void);
+void apple_sleep_s2idle_pcie_ready(bool ready);
+bool apple_sleep_s2idle_apcie_lowered(void);
+bool apple_sleep_s2idle_ans_failed(void);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -403,6 +421,12 @@ static inline int apple_sleep_coproc_register_first(struct device *dev,
 static inline bool apple_sleep_request_deep_once(void)
 {
 	return false;
+}
+
+static inline int devm_apple_sleep_deep_veto(struct device *dev,
+					     bool (*vetoes)(struct device *dev))
+{
+	return 0;
 }
 
 static inline void apple_sleep_coproc_unregister(struct device *dev)
@@ -670,6 +694,34 @@ static inline void apple_sleep_wdt_unregister(struct device *dev)
 }
 
 static inline bool apple_sleep_wdt_active(struct device *dev)
+{
+	return false;
+}
+
+static inline bool apple_sleep_s2idle_can_power_off_ans(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed)
+{
+}
+
+static inline bool apple_sleep_s2idle_ans_armed(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_s2idle_pcie_ready(bool ready)
+{
+}
+
+static inline bool apple_sleep_s2idle_apcie_lowered(void)
+{
+	return false;
+}
+
+static inline bool apple_sleep_s2idle_ans_failed(void)
 {
 	return false;
 }

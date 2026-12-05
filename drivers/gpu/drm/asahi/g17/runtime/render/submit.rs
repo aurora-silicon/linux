@@ -75,9 +75,16 @@ impl Backend {
         // a refusal after that sample waits, so no release can be missed.
         let mut observed = None;
         let mut capacity = WaitClock::default();
+        let mut first = true;
         loop {
             self.admission_open()?;
-            if super::super::now_ns() >= deadline_ns {
+            let now = if first {
+                first = false;
+                started
+            } else {
+                super::super::now_ns()
+            };
+            if now >= deadline_ns {
                 if deadline_ns < recovery_deadline_ns && self.waiting_for_recovery()? {
                     deadline_ns = recovery_deadline_ns;
                 } else {
@@ -378,7 +385,7 @@ impl Backend {
     fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
-        let pools = self.lower_window_short();
+        let pools = self.lower_window_short(self.render_lower_span());
         let result: Result<bool> = (|| {
             let lease = self.shared.preparations.try_enter()?;
             let mut state = self.shared.state.lock();
@@ -412,7 +419,13 @@ impl Backend {
                 || !deferred.vacated.is_empty()
                 || !deferred.bindings.is_empty())
         })();
+        let freed = !deferred.render.is_empty()
+            || !deferred.vacated.is_empty()
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed {
+            self.shared.channels.notify();
+        }
         match result {
             Err(error) if error == EAGAIN => Ok(false),
             result => result,
@@ -612,12 +625,22 @@ impl Backend {
     }
 
     pub(in crate::g17) fn try_render_early(&self, packet: &Arc<Packet>) -> bool {
-        if self.backlog.load(Ordering::Acquire) != 0 || packet.has_dependencies() {
+        if self.backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
         // As for compute: a render that traces rays is admitted by its scheduler.
         if !self.traversal_inline(packet) {
             return false;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                packet.set_early_result(Err(ECANCELED));
+                return true;
+            }
+            packet.completion.fail_unpublished(error);
+            packet.set_early_result(Err(error));
+            return true;
         }
         let admission = match self.admission.try_acquire_render(self.owner, self.render_pairs(packet).into(), Request::of(packet)) {
             Ok(Some(lease)) => lease,
@@ -651,9 +674,7 @@ impl Backend {
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
-        let result = self
-            .finish_publication(packet, result, &mut deferred)
-            .map(|_| ());
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
     }
@@ -776,7 +797,7 @@ impl crate::g17::Firmware {
         if !pending_timeout {
             return Ok(());
         }
-        for _ in 0..crate::hw::t8140::queues::RENDER_DEPTH {
+        for _ in 0..crate::hw::t8140::queues::RENDER_DEPTH_MAX {
             if self.recovery.pending() || self.primary.state.shared.crashed.load(Ordering::Acquire)
             {
                 return Ok(());
@@ -826,6 +847,7 @@ impl crate::g17::Firmware {
             return Err(EBUSY);
         }
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
+        dependencies.sibling_in_flight = self.queues.sibling_render_in_flight(slot, owner);
         packet.check_firmware_producers()?;
         // Every render publication, with or without the device mutex, holds the
         // port's render lock: the render work rings have one host producer at a

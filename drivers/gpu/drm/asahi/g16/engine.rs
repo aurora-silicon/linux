@@ -24,7 +24,7 @@ use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt}
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
 use super::fw::graph::{notifier_page, qstate, sched_ctx};
 use super::fw::work::{self, BarrierType};
-use super::hw::{engine as engine_ids, sizes};
+use super::hw::sizes;
 use super::job::{Completions, Job};
 use super::slots::Claims;
 use super::{params, Firmware, Shared};
@@ -233,7 +233,6 @@ struct RenderBarrierPlan {
 fn plan_render_barriers(
     flags: u32,
     class_behind: bool,
-    early_tiling: bool,
     prev_fs: u32,
     fs_wait_render: Option<u32>,
     ta_wait_fs: Option<u32>,
@@ -245,7 +244,6 @@ fn plan_render_barriers(
         flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS != 0;
     let no_render_barrier = fs_wait_render.is_none();
     let early = class_behind
-        && early_tiling
         && if staged {
             ta_wait_fs != Some(prev_fs)
         } else {
@@ -254,9 +252,7 @@ fn plan_render_barriers(
     let ta_fs_wait = if !class_behind {
         None
     } else if !early {
-        if !early_tiling {
-            Some(prev_fs)
-        } else if staged {
+        if staged {
             ta_wait_fs.or(Some(prev_fs))
         } else {
             fs_wait_render.or(Some(prev_fs))
@@ -532,7 +528,7 @@ impl HoldCause {
 }
 
 /// Engine statistics, printed by `aurora-g16/stats`.
-#[derive(Zeroable)]
+#[derive(Copy, Clone, Zeroable)]
 pub(crate) struct Stats {
     pub(crate) pub_ns: u64,
     pub(crate) idle_from_ns: u64,
@@ -605,7 +601,7 @@ pub(crate) struct Stats {
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
 /// (`Debug1`); printed as the `prof:` line of `aurora-g16/stats`. A measurement aid: nothing is
 /// timed while the flag is off.
-#[derive(Zeroable)]
+#[derive(Copy, Clone, Zeroable)]
 pub(crate) struct Prof {
     /// Published prefixes timed.
     pub(crate) prefixes: u64,
@@ -1078,6 +1074,11 @@ impl Firmware {
 
     /// A command unfinished when recovery started may have been aborted without appearing
     /// in the snapshot. Keep it until either its full receipt or its passed-abort proof.
+    ///
+    /// A render unfinished at the halt on a failed render's queue pair fails as well,
+    /// whatever its VM. While it recovers, the firmware completes the notifier records of the
+    /// render work it aborts as if that work had finished, and moves the service stamps to its
+    /// targets, so no later receipt proves that the render ran.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
         stage: [u32; sizes::STAGES],
@@ -1090,21 +1091,21 @@ impl Firmware {
             self.engine.ta_target,
             self.engine.fs_target,
         );
+        let render_unfinished = |renders: u32, ta: u32, fs: u32, pair: usize| {
+            renders != 0
+                && (!reached(stage[sizes::render_stage(pair, 0)], ta, ta_target[pair])
+                    || !reached(stage[sizes::render_stage(pair, 1)], fs, fs_target[pair]))
+        };
+        // The queue pairs of the renders this recovery fails.
+        let mut failed_pairs = 0u32;
         // Every unfinished flight, including compute queued behind the oldest on either pipe.
         for f in self.engine.flights.iter_mut() {
             let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            // `recovery_prepare` failed the flights the snapshot names.
+            let mut failed = f.doomed && f.recovery_suspect;
             let unfinished = (f.computes != 0 && !reached(stage[2 + pipe], f.target, target[pipe]))
-                || (f.renders != 0
-                    && (!reached(
-                        stage[sizes::render_stage(pair, 0)],
-                        f.ta_target,
-                        ta_target[pair],
-                    ) || !reached(
-                        stage[sizes::render_stage(pair, 1)],
-                        f.fs_target,
-                        fs_target[pair],
-                    )));
+                || render_unfinished(f.renders, f.ta_target, f.fs_target, pair);
             if unfinished {
                 f.recovery_suspect = true;
                 f.recovery_started_ns = now_ns();
@@ -1112,7 +1113,19 @@ impl Firmware {
                 f.unsettled_polls = 0;
                 if fault_asid.is_some_and(|asid| asid >= 1 && asid == f.job.vm.slot) {
                     f.doomed = true;
+                    failed = true;
                 }
+            }
+            if failed && f.renders != 0 {
+                failed_pairs |= 1 << pair;
+            }
+        }
+        for f in self.engine.flights.iter_mut() {
+            let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            if failed_pairs & (1 << pair) != 0
+                && render_unfinished(f.renders, f.ta_target, f.fs_target, pair)
+            {
+                f.doomed = true;
             }
         }
         Ok(())
@@ -1384,6 +1397,7 @@ impl Firmware {
                     continue;
                 }
             }
+            self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;
             self.engine.handoff_avoid_pairs = 0;
@@ -3322,7 +3336,6 @@ impl Firmware {
                                 )
                                 .is_err()
                             || (staged2
-                                && params::early_tiling()
                                 && self
                                     .wait_stamp_for_with(
                                         job,
@@ -3467,7 +3480,6 @@ impl Firmware {
                                         .is_err()
                                     || !render_wait_ok(o2.wait_through[super::command::RENDER])
                                     || (staged2
-                                        && params::early_tiling()
                                         && !render_wait_ok(
                                             o2.ta_wait_through[super::command::RENDER],
                                         ))
@@ -4101,7 +4113,7 @@ impl Firmware {
         } else {
             None
         };
-        let ta_wait_fs = if has_prior_render && staged && params::early_tiling() {
+        let ta_wait_fs = if has_prior_render && staged {
             self.wait_stamp_for_with(
                 job,
                 super::command::RENDER,
@@ -4132,7 +4144,6 @@ impl Firmware {
         let plan = plan_render_barriers(
             plan_flags,
             has_prior_render,
-            params::early_tiling(),
             prev_fs,
             fs_wait_render.map(|w| w.stamp),
             ta_wait_fs.map(|w| w.stamp),

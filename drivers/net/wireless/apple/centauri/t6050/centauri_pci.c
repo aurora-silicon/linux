@@ -1631,8 +1631,17 @@ static int centauri_t6050_resume(struct device *dev)
 		return 0;
 	}
 
-	if (!c->firmware_sleep)
+	if (!c->firmware_sleep) {
+		/*
+		 * Across s2idle Alpha stays running while suspend_device_irqs()
+		 * disables its MSI vectors. Kick NAPI and the link worker on
+		 * wake so completions whose interrupts fired while masked are
+		 * drained promptly.
+		 */
+		if (READ_ONCE(c->boot_phase) == CEN_BOOT_READY && c->wifi)
+			centauri_t6050_wifi_s2idle_resume(c);
 		return 0;
+	}
 	ret = centauri_t6050_smc_writes(pdev->bus->self, "apple,endpoint-wake-smc-writes");
 	if (ret)
 		dev_warn(dev, "N1 after the sleep: SMC writes: %d\n", ret);
