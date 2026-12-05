@@ -13985,6 +13985,13 @@ static int dcp_platform_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The longest an external display's link work waits for the firmware to report the display
+ * plugged after the restart. On the J616s that came 1.0 s after the link request for a Type-C
+ * display and 6.1 s after it for a TV behind the HDMI port's converter (6.9 s at boot).
+ */
+#define DCP_S2R_PLUG_MS		10000
+
 #ifdef CONFIG_HIBERNATION
 /*
  * Hibernation.
@@ -14638,13 +14645,6 @@ static bool dcp_hib_ext_has_display(struct apple_dcp *dcp)
  * above.  The HPD interrupt that dcp_enable_dp2hdmi_hpd() enables was
  * disabled at freeze, or at restore.
  */
-/*
- * The longest an external display's link work waits for the firmware to report the display
- * plugged after the restart. On the J616s that came 1.0 s after the link request for a Type-C
- * display and 6.1 s after it for a TV behind the HDMI port's converter (6.9 s at boot).
- */
-#define DCP_S2R_PLUG_MS		10000
-
 static void dcp_fixed_phy_up(struct apple_dcp *dcp);
 static bool dcp_fixed_hdmi(struct apple_dcp *dcp);
 

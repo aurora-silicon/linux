@@ -397,6 +397,7 @@ unsafe fn for_each_backend(dev: *mut bindings::device, mut f: impl FnMut(&dyn Hi
     if let Some(backend) = data.g14_v27_2.as_ref() {
         f(&**backend);
     }
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
     if let Some(gpu) = data.g16.as_ref() {
         f(&**gpu);
     }

@@ -753,17 +753,15 @@ impl InitData {
         if self.compute_shared.is_some() {
             return Ok(());
         }
-        self.publish_compute_shared(&mut shared)?;
+        self.publish_compute_shared()?;
         self.compute_shared = Some(shared);
         Ok(())
     }
 
     /// After a rebuild: the compute backing and scheduler kept from before, published again.
     fn republish_compute(&mut self) -> Result {
-        if let Some(mut shared) = self.compute_shared.take() {
-            let result = self.publish_compute_shared(&mut shared);
-            self.compute_shared = Some(shared);
-            result?;
+        if self.compute_shared.is_some() {
+            self.publish_compute_shared()?;
         }
         if let Some(scheduler) = self.compute_scheduler.as_mut() {
             scheduler.object.bytes_mut().fill(0);
@@ -776,7 +774,7 @@ impl InitData {
         Ok(())
     }
 
-    fn publish_compute_shared(&mut self, shared: &mut ComputeShared) -> Result {
+    fn publish_compute_shared(&mut self) -> Result {
         let boot_control = self.boot_control.ok_or(ENODEV)?;
         let boot_state = self.boot_state.ok_or(ENODEV)?;
         let state_va = self.object(boot_state)?.gpu_va();

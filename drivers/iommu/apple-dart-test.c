@@ -386,7 +386,7 @@ static void apple_dart_test_locked_handoff(struct kunit *test)
 	cfg.apple_dart_cfg.ttbr[0] = ours;
 
 	/* Legacy firmware mappings are rebuilt by the IOMMU core at handoff. */
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false, false), 0);
 	KUNIT_EXPECT_MEMEQ(test, live, ours, sizeof(live));
 	KUNIT_EXPECT_MEMEQ(test, owned, ours, sizeof(owned));
 	apple_dart_retire_root(live, owned, ARRAY_SIZE(live));
@@ -397,7 +397,7 @@ static void apple_dart_test_locked_handoff(struct kunit *test)
 	dart->hw = &apple_dart_hw_t8110;
 	dart->version = 0x0200;
 	live[0] = 0x1001;
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false, false), 0);
 	KUNIT_EXPECT_MEMEQ(test, live, ours, sizeof(live));
 }
 
@@ -424,11 +424,11 @@ static void apple_dart_test_sync_unknown_roots(struct kunit *test)
 	cfg.apple_dart_cfg.ttbr[0] = ours;
 
 	/* An early TLB sync skips the stream and leaves the root alone... */
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, true, false), 0);
 	KUNIT_EXPECT_EQ(test, live[0], 0x1001ULL);
 	KUNIT_EXPECT_EQ(test, live[1], 0ULL);
 	/* ...but publishing at attach still requires both. */
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false, false), -EIO);
 	KUNIT_EXPECT_EQ(test, live[1], 0ULL);
 }
 
@@ -455,13 +455,13 @@ static void apple_dart_test_firmware_roots(struct kunit *test)
 	cfg.apple_dart_cfg.n_ttbrs = 1;
 	cfg.apple_dart_cfg.ttbr[0] = ours;
 
-	KUNIT_ASSERT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false, false), 0);
 	KUNIT_EXPECT_EQ(test, live[0], 0x1001ULL);
 	KUNIT_EXPECT_EQ(test, live[1], 0x2001ULL);
 	ours[0] = 0x3001;
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false, false), -EBUSY);
 	dart->version = 0x0203;
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(&cfg, &stream, false, false), -EBUSY);
 	KUNIT_EXPECT_EQ(test, live[0], 0x1001ULL);
 	/* Teardown must preserve a root which firmware has since replaced. */
 	live[1] = 0x4001;
@@ -526,7 +526,7 @@ static void apple_dart_test_unmap_flush_after_publish_failure(struct kunit *test
 	writel(sentinel, other->regs + DART_T8110_TLB_CMD);
 	stream.dart = locked;
 	__set_bit(0, stream.sidmap);
-	KUNIT_ASSERT_EQ(test, apple_dart_hw_sync_locked(&iop->cfg, &stream, true),
+	KUNIT_ASSERT_EQ(test, apple_dart_hw_sync_locked(&iop->cfg, &stream, true, false),
 			-EBUSY);
 
 	/* The pages are freed after this: both DARTs must drop them. */
@@ -2167,7 +2167,7 @@ static void apple_dart_test_four_level_live_import(struct kunit *test)
 	/* The attach publishes nothing into the slot firmware holds. */
 	stream.dart = four.dart;
 	__set_bit(23, stream.sidmap);
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false, false), 0);
 	KUNIT_EXPECT_EQ(test, four.root[16], slot);
 
 	/* A Linux copy of the same page in that slot is refused, the slot kept. */
@@ -2175,7 +2175,7 @@ static void apple_dart_test_four_level_live_import(struct kunit *test)
 					   apple_dart_test_four_pa, SZ_16K, 1,
 					   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_sync_locked(cfg, &stream, false, false), -EBUSY);
 	KUNIT_EXPECT_EQ(test, four.root[16], slot);
 
 	apple_dart_test_four_teardown(&four, domain);

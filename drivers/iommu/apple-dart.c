@@ -1151,6 +1151,7 @@ static bool apple_dart_display_scanout(struct device_node *np)
 	return false;
 }
 
+#ifdef CONFIG_HIBERNATION
 /*
  * Locked DARTs whose consumer is a coprocessor the boot loader restarts
  * (the display pipe, or the PMP): reimport at that consumer's power-up,
@@ -1179,6 +1180,7 @@ static bool apple_dart_hib_defer_reimport(struct device_node *np)
 	}
 	return false;
 }
+#endif
 
 /* A 16K table page, aligned and inside the output address space. */
 static bool apple_dart_fw_table_page(const struct apple_dart *dart,
