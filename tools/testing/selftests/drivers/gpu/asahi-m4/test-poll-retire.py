@@ -162,6 +162,7 @@ struct Engine {
     chan_wait: bool,
     slot_wait: bool,
     short_repoll: bool,
+    non_terminal_drained: bool,
     housekeeping_owed: bool,
     held_wait: bool,
     coalesce_deadline_ns: u64,
@@ -178,6 +179,7 @@ impl Engine {
 #[derive(Default)]
 struct Events {
     stage_events: u32,
+    stats_events: u32,
     fs_events: u32,
     compute_events: u32,
 }
@@ -327,6 +329,7 @@ struct Firmware {
     retire_on_call: bool,
     unfreeze_on_hang_check: bool,
     drain_stage_delta: u32,
+    drain_stats_delta: u32,
     drain_fs_delta: u32,
     drain_compute_delta: u32,
     coalesce_us: Option<u32>,
@@ -362,6 +365,7 @@ impl Firmware {
                 chan_wait: false,
                 slot_wait: false,
                 short_repoll: false,
+                non_terminal_drained: false,
                 housekeeping_owed: false,
                 held_wait: false,
                 coalesce_deadline_ns: 0,
@@ -379,6 +383,7 @@ impl Firmware {
             retire_on_call: false,
             unfreeze_on_hang_check: false,
             drain_stage_delta: 0,
+            drain_stats_delta: 0,
             drain_fs_delta: 0,
             drain_compute_delta: 0,
             coalesce_us: None,
@@ -435,6 +440,7 @@ impl Firmware {
     fn retire_once(&mut self, done: &mut Completions) -> Result<bool> {
         self.retire_calls += 1;
         self.events.stage_events += self.drain_stage_delta;
+        self.events.stats_events += self.drain_stats_delta;
         self.events.fs_events += self.drain_fs_delta;
         self.events.compute_events += self.drain_compute_delta;
         if self.retire_on_call && !self.engine.flights.is_empty() {
@@ -1136,6 +1142,207 @@ fn ta_only_irq_stays_non_terminal_without_a_held_job() {
 }
 
 #[test]
+fn non_recovery_stats_event_does_not_spin_or_arm_short_repoll() {
+    // Non-recovery statistics records on EP 0x20 carry no terminal completion and must not
+    // trigger the 45 us receipt-tail spin or 8 us short_repoll on either render or compute
+    // flights, nor restore `evented` / kick `poll_now()` from `submit_locked()`.
+    CLOCK.with(|c| c.set(100_000));
+    for (computes, renders) in [(0, 1), (1, 0)] {
+        let mut fw = Firmware::new();
+        fw.engine.flights.push(Flight {
+            computes,
+            compute_pipe: 0,
+            renders,
+            target: if computes != 0 { 0x100 } else { 0 },
+            fs_target: if renders != 0 { 0x100 } else { 0 },
+            render_pair: 0,
+        });
+        fw.engine.target[0] = if computes != 0 { 0x100 } else { 0 };
+        fw.engine.fs_target[0] = if renders != 0 { 0x100 } else { 0 };
+        fw.drain_stats_delta = 1;
+
+        let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+        assert!(fw
+            .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+            .unwrap());
+        assert!(!retry_tail);
+        assert!(!fw.engine.short_repoll);
+
+        // Recovery pending still disables non-terminal suppression.
+        fw.recovery.pending = true;
+        assert!(fw
+            .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+            .unwrap());
+        assert!(retry_tail);
+    }
+
+    let shared = Shared::new();
+    shared.evented.store(true, Ordering::Release);
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+    fw.drain_stats_delta = 1;
+    let mut done = vec![];
+    shared
+        .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
+        .unwrap();
+    assert!(!shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.rearm_soon.get(), 0);
+    assert_eq!(shared.poll_now_calls.get(), 0);
+}
+
+#[test]
+fn non_evented_non_terminal_drain_suppresses_matching_empty_ring_irq_once() {
+    // If a non-evented hrtimer poll drains a TA or non-recovery stats record just before the
+    // matching EP 0x20 mailbox kick runs, the immediately following empty-ring evented pass
+    // consumes the hint once without spinning; a second empty-ring kick or a subsequent empty
+    // timer pass clears the hint so genuine IRQ-before-receipt events still spin.
+    CLOCK.with(|c| c.set(100_000));
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+
+    // Pass 1: hrtimer (!evented) drains TA (0x70) before the mailbox IRQ sets `evented`.
+    fw.drain_stage_delta = 1;
+    let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(fw.engine.non_terminal_drained);
+
+    // Pass 2: matching EP 0x20 kick sees an already-empty ring -> consumed once, no spin.
+    fw.drain_stage_delta = 0;
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!fw.engine.non_terminal_drained);
+    assert!(!retry_tail);
+    assert!(!fw.engine.short_repoll);
+
+    // Pass 3: a second unmatched empty-ring EP 0x20 kick still spins conservatively.
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    // An intervening empty non-evented timer pass expires the hint so it never goes stale.
+    retry_tail = false;
+    fw.drain_stats_delta = 1;
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(fw.engine.non_terminal_drained);
+    fw.drain_stats_delta = 0;
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!fw.engine.non_terminal_drained);
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    // A terminal FS event arriving on the next evented pass overrides the hint and spins.
+    retry_tail = false;
+    fw.drain_stage_delta = 1;
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(fw.engine.non_terminal_drained);
+    fw.drain_fs_delta = 1;
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!fw.engine.non_terminal_drained);
+    assert!(retry_tail);
+
+    // submit_locked() also consumes the hint when the matching EP 0x20 lands with empty rings.
+    retry_tail = false;
+    fw.drain_fs_delta = 0;
+    fw.drain_stage_delta = 1;
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(fw.engine.non_terminal_drained);
+    fw.drain_stage_delta = 0;
+    let shared = Shared::new();
+    shared.evented.store(true, Ordering::Release);
+    shared
+        .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
+        .unwrap();
+    assert!(!fw.engine.non_terminal_drained);
+    assert!(!shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.rearm_soon.get(), 0);
+    assert_eq!(shared.poll_now_calls.get(), 0);
+}
+
+#[test]
+fn in_progress_terminal_tail_spin_is_not_aborted_by_concurrent_ta_or_stats() {
+    // Once step 0 commits to a terminal receipt-tail spin (`tail < EVENT_RETIRE_POLLS`), a
+    // pipelined flight's TA or non-recovery stats record arriving during the tail must neither
+    // cancel the remaining tail retries nor suppress `short_repoll` when the tail exhausts.
+    CLOCK.with(|c| c.set(100_000));
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+
+    // Step 0: FS event drained, receipt still settling -> enter tail spin.
+    fw.drain_stage_delta = 1;
+    fw.drain_fs_delta = 1;
+    let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    // Step 1 (tail < EVENT_RETIRE_POLLS): concurrent TA event arrives -> keep spinning.
+    retry_tail = false;
+    fw.drain_stage_delta = 1;
+    fw.drain_fs_delta = 0;
+    assert!(fw
+        .poll_step(
+            true,
+            EVENT_RETIRE_POLLS - 1,
+            &mut retry_tail,
+            &mut deferred,
+            &mut done,
+        )
+        .unwrap());
+    assert!(retry_tail);
+
+    // Final step (tail == 0): concurrent non-recovery stats arrives -> still arm short_repoll.
+    retry_tail = false;
+    fw.drain_stage_delta = 0;
+    fw.drain_stats_delta = 1;
+    assert!(fw
+        .poll_step(true, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!retry_tail);
+    assert!(fw.engine.short_repoll);
+}
+
+#[test]
 fn submit_locked_repolls_soon_when_its_publication_leaves_a_paced_job() {
     // publish_checked() leaves a ready job on slot headroom or behind its own VM's flights:
     // SUBMIT arms the same short repoll poll_step() arms for it, unless the engine is frozen.
@@ -1343,6 +1550,7 @@ mod event_drain_test {
     #[derive(Default)]
     struct Events {
         stage_events: u32,
+        stats_events: u32,
         ta_events: u32,
         fs_events: u32,
         compute_events: u32,
@@ -1488,6 +1696,7 @@ mod event_drain_test {
         let mut ev = Events::default();
         ev.drain_statistics(&device::Device, &ring).unwrap();
         assert_eq!(ev.recovery_statistics, 1);
+        assert_eq!(ev.stats_events, 2);
         assert!(ev.last_statistics.is_some());
         assert_eq!(ring.read_idx(), 3);
         assert_eq!(ring.state.writes.get(), 1);

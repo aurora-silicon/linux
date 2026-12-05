@@ -743,6 +743,10 @@ pub(crate) struct Engine {
     pub(crate) slot_wait: bool,
     /// An EP 0x20 event arrived with a flight still settling its final receipt: repoll sooner.
     pub(crate) short_repoll: bool,
+    /// A non-evented drain just consumed a non-terminal stage or statistics record while flights
+    /// remained active without retiring anything: consume once if the matching EP 0x20 kick lands
+    /// immediately after with an already-empty ring, avoiding a spurious receipt-tail spin.
+    pub(crate) non_terminal_drained: bool,
     /// An idle poll pass inside the housekeeping cadence skipped housekeeping: queue a backup
     /// poll so it runs once the cadence elapses.
     pub(crate) housekeeping_owed: bool,
@@ -804,6 +808,7 @@ impl Engine {
             chan_wait: false,
             slot_wait: false,
             short_repoll: false,
+            non_terminal_drained: false,
             housekeeping_owed: false,
             held_wait: false,
             coalesce_deadline_ns: 0,

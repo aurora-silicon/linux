@@ -326,10 +326,11 @@ impl Shared {
             let mut retired_any = false;
             let mut restored_event = false;
             let mut pub_res = Ok(());
-            if had_flights
-                && (was_evented || recovery_pending || firmware.oldest_stamp_reached())
-            {
+            if !had_flights {
+                firmware.engine.non_terminal_drained = false;
+            } else if was_evented || recovery_pending || firmware.oldest_stamp_reached() {
                 let stage_before = firmware.events.stage_events;
+                let stats_before = firmware.events.stats_events;
                 let term_before = firmware.oldest_terminal_events();
                 pub_res = firmware.session.transport().and_then(|()| {
                     retired_any = firmware.retire_once(done)?;
@@ -337,17 +338,28 @@ impl Shared {
                     if firmware.recovery.receipt_fault || recovery_pending {
                         firmware.check_hangs(done)?;
                     }
-                    if was_evented && !retired_any && !firmware.engine.flights.is_empty() {
-                        let non_terminal_only = term_before.is_some()
-                            && firmware.events.stage_events != stage_before
-                            && firmware.oldest_terminal_events() == term_before
-                            && !firmware.oldest_stamp_reached()
-                            && !firmware.recovery.receipt_fault
-                            && !recovery_pending;
-                        if !non_terminal_only {
-                            self.evented.store(true, Ordering::Release);
-                            restored_event = true;
+                    let drained_any = firmware.events.stage_events != stage_before
+                        || firmware.events.stats_events != stats_before;
+                    let clean_non_terminal = !retired_any
+                        && !firmware.engine.flights.is_empty()
+                        && term_before.is_some()
+                        && firmware.oldest_terminal_events() == term_before
+                        && !firmware.oldest_stamp_reached()
+                        && !firmware.recovery.receipt_fault
+                        && !recovery_pending;
+                    if was_evented {
+                        let prior_non_terminal =
+                            core::mem::take(&mut firmware.engine.non_terminal_drained);
+                        if !retired_any && !firmware.engine.flights.is_empty() {
+                            let non_terminal_only =
+                                clean_non_terminal && (drained_any || prior_non_terminal);
+                            if !non_terminal_only {
+                                self.evented.store(true, Ordering::Release);
+                                restored_event = true;
+                            }
                         }
+                    } else {
+                        firmware.engine.non_terminal_drained = clean_non_terminal && drained_any;
                     }
                     Ok(())
                 });
@@ -764,6 +776,7 @@ impl Firmware {
             }
             self.reclaim_closed_vm_slots();
             if self.recovery_idle()? && self.engine.pending.is_empty() {
+                self.engine.non_terminal_drained = false;
                 let _ = self.slots.take_scrub_woke();
                 if let Some(shared) = self.engine.shared.as_ref() {
                     shared.publish_wake.store(false, Ordering::Release);
@@ -773,6 +786,7 @@ impl Firmware {
         }
         let was_frozen = self.engine.frozen;
         let stage_before = self.events.stage_events;
+        let stats_before = self.events.stats_events;
         let term_before = self.oldest_terminal_events();
         let mut lap = Lap::start();
         let start = lap.on().then(now_ns);
@@ -828,17 +842,36 @@ impl Firmware {
             self.engine.prof.poll_ns += now_ns().wrapping_sub(start);
         }
         published?;
-        // A TA-only (0x70) EP 0x20 interrupt while FS is still running does not signal flight
-        // retirement: avoid burning the receipt-tail spin or arming a short repoll storm for it,
-        // unless a ready job waits behind its own VM's flights (`held_wait`).
-        let non_terminal_only = !retired_any
+        // A TA-only (0x70) or non-recovery statistics EP 0x20 interrupt while flights are still
+        // running does not signal flight retirement: avoid burning the receipt-tail spin or arming
+        // a short repoll storm for it, unless a ready job waits behind its own VM's flights
+        // (`held_wait`). Consume at most one non-terminal drain performed by an immediately
+        // preceding non-evented pass whose matching EP 0x20 kick landed after the ring was already
+        // emptied, and never cancel an in-progress terminal receipt-tail spin
+        // (`tail < EVENT_RETIRE_POLLS`).
+        let drained_any = self.events.stage_events != stage_before
+            || self.events.stats_events != stats_before;
+        let clean_non_terminal = !retired_any
+            && !self.engine.flights.is_empty()
             && term_before.is_some()
-            && self.events.stage_events != stage_before
             && self.oldest_terminal_events() == term_before
             && !self.oldest_stamp_reached()
             && !self.recovery.receipt_fault
-            && !recovery_pending
-            && !self.engine.held_wait;
+            && !recovery_pending;
+        let non_terminal_only = if evented {
+            if tail == EVENT_RETIRE_POLLS {
+                let prior_non_terminal = core::mem::take(&mut self.engine.non_terminal_drained);
+                clean_non_terminal
+                    && !self.engine.held_wait
+                    && (drained_any || prior_non_terminal)
+            } else {
+                self.engine.non_terminal_drained = false;
+                false
+            }
+        } else {
+            self.engine.non_terminal_drained = had_flights && clean_non_terminal && drained_any;
+            false
+        };
         // After an EP 0x20 event, retry up to `EVENT_RETIRE_POLLS` times (outside the device
         // lock) only while no flight has retired yet and flights remain in flight. Once any
         // flight retires, stop spinning so deeper queues do not burn tail waits per interrupt.
