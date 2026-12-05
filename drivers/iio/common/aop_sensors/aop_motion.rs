@@ -1206,6 +1206,14 @@ kernel::of_device_table!(
     &'static Kind,
     [
         (
+            of::DeviceId::new(c_str!("apple,t6050-aop-accel")),
+            &ACCEL_T8142
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,t6050-aop-gyro")),
+            &GYRO_T8142
+        ),
+        (
             of::DeviceId::new(c_str!("apple,t8142-aop-accel")),
             &ACCEL_T8142
         ),
