@@ -624,6 +624,22 @@ static int sio_resume(struct device *dev);
 
 static void apple_sleep_coproc_unregister(struct device *dev) { (void)dev; }
 
+static void apple_sleep_coproc_set_quiesced(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+
+	assert(sio->rpm_stopped);
+}
+
+static void apple_sleep_coproc_set_ready(struct device *dev, bool ready)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+
+	assert(!ready);
+	assert(!sio->rpm_stopped);
+	assert(!sio->rtk_unavailable);
+}
+
 static void of_dma_controller_free(struct device_node *np) { (void)np; }
 
 static void dma_async_device_unregister(struct dma_device *dma)
@@ -1058,6 +1074,7 @@ int main(void)
 
 	/* 2b. Issue during apple_rtkit_sleep_stop(): suspend completes, worker wakes. */
 	reset_env(&sio, &dev, &hw);
+	sio.commit_registered = true;
 	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
 	dev.autosuspend_pending = false;
 	dev.rpm_status = RPM_SUSPENDING;
