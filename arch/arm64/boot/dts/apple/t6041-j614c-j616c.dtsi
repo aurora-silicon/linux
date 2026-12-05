@@ -1028,11 +1028,15 @@
 		 * 90 C), and they shut down at 118 C after three samples. Each
 		 * zone reads one of the GPU's hotter sensors; which cluster each
 		 * sits on is not known, and under load they read within 1 C.
+		 * sustainable-power matches cpu-die-thermal's 48 W CPU budget,
+		 * as in t6040-gpu-thermal.dtsi, because these zones throttle
+		 * the three CPU clusters.
 		 */
 		gpu0-thermal {
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 23>;	/* Tg05 */
 
 			trips {
@@ -1093,6 +1097,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 39>;	/* Tg1V */
 
 			trips {
@@ -1153,6 +1158,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 46>;	/* Tg2Q */
 
 			trips {
@@ -1213,6 +1219,7 @@
 			polling-delay-passive = <1000>;
 			polling-delay = <5000>;
 			critical-samples = <3>;
+			sustainable-power = <48000>;
 			thermal-sensors = <&smc_hwmon 54>;	/* Tg3q */
 
 			trips {
