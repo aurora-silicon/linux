@@ -636,6 +636,8 @@ struct bcm4377_data {
 	struct work_struct resume_work;
 	/* Boots the firmware again after a sleep that took the function's power */
 	struct work_struct power_lost_work;
+	/* power_lost_work is booting the firmware, before the HCI core resumes */
+	bool power_lost_booting;
 	bdaddr_t bdaddr;
 
 	wait_queue_head_t event;
@@ -3039,9 +3041,12 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 	 * meantime (bluetoothd's class of device, for one) times out after 2 s,
 	 * before that boot is done. A rebind then races the boot, and its
 	 * reprobe can fail with -EBUSY and leave the device without a driver.
-	 * Let the boot finish: if it fails, it asks for the rebind itself.
+	 * Let the boot finish: if it fails, it asks for the rebind itself. A
+	 * timeout once the firmware is back (the HCI core's resume, say) still
+	 * rebinds.
 	 */
-	if (work_busy(&bcm4377->power_lost_work)) {
+	if (work_pending(&bcm4377->power_lost_work) ||
+	    READ_ONCE(bcm4377->power_lost_booting)) {
 		bt_dev_warn(hdev, "command timed out while the firmware boots after the sleep; not rebinding");
 		return;
 	}
@@ -3359,6 +3364,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 	struct hci_dev *hdev = bcm4377->hdev;
 	int ret = 0;
 
+	WRITE_ONCE(bcm4377->power_lost_booting, true);
 	hci_req_sync_lock(hdev);
 	/* A PM callback already holds the device lock that a PCI reset takes. */
 	bcm4377->reset_with_pci_lock = pci_locked;
@@ -3366,6 +3372,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 		ret = hci_reset_dev_sync(hdev);
 	bcm4377->reset_with_pci_lock = false;
 	hci_req_sync_unlock(hdev);
+	WRITE_ONCE(bcm4377->power_lost_booting, false);
 	if (ret) {
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
 		/* A timeout during this boot did not rebind (bcm4377_hci_reset()). */
