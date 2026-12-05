@@ -126,11 +126,6 @@ pub(super) fn power_for_probe(dev: &device::Device) -> Result {
     Ok(())
 }
 
-/// Set once the firmware was booted again after a hibernation: every render timeout after it is
-/// reported, so a run names the stage the new firmware stopped at.
-pub(in crate::g17) static HIB_COLD_BOOTED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 impl Shared {
     /// After an unbind stopped the firmware and dropped its session: the domain goes off, so
     /// the next boot of the firmware starts from reset.
@@ -1091,7 +1086,6 @@ impl Firmware {
                 first_stray
             );
         }
-        HIB_COLD_BOOTED.store(true, Ordering::Relaxed);
         self.init.reencode_m5_for_cold_boot().inspect_err(at("graph"))?;
         self.init.reseed_stamps().inspect_err(at("stamps"))?;
 
