@@ -127,3 +127,4 @@ static struct kunit_suite ave_dma_irq_test_suite = {
 };
 
 kunit_test_suite(ave_dma_irq_test_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

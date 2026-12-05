@@ -2,6 +2,7 @@
 /* KUnit tests for propagating auxiliary DMA faults into AVE encoding sessions. */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/module.h>
 #include <linux/of.h>
 
 #include "ave.h"
@@ -225,3 +226,4 @@ static struct kunit_suite ave_dma_test_suite = {
 };
 
 kunit_test_suite(ave_dma_test_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
