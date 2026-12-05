@@ -486,6 +486,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
     'g17-failed-owner-kill-tests.py': [([], PASS)]
         + mutations('--mutation', ('guilty-only', 'close-guilty-only'), []),
+    # Red until a closed context's kill stays pending until it is acknowledged: then PASS.
+    'g17-kill-pending-tests.py': [([], KILL)],
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
