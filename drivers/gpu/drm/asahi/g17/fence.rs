@@ -1073,7 +1073,8 @@ mod tests {
         let s1 = independent(&contexts)?;
         let items1 = [cumulative_item(anchor.clone(), 1), binary_item(out.clone())];
         let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
-        b1.publish(&Fence::from_fence(&s1), true)?;
+        b1.prepare(&Fence::from_fence(&s1), true)?;
+        b1.commit();
         let scope1 = out.fence_get().unwrap();
         // SAFETY: `scope1` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope1.raw()) });
@@ -1087,7 +1088,8 @@ mod tests {
         let s2 = independent(&contexts)?;
         let items2 = [cumulative_item(anchor.clone(), 2), binary_item(out.clone())];
         let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
-        b2.publish(&Fence::from_fence(&s2), true)?;
+        b2.prepare(&Fence::from_fence(&s2), true)?;
+        b2.commit();
         let scope2 = out.fence_get().unwrap();
         // SAFETY: `scope2` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope2.raw()) });
@@ -1111,7 +1113,8 @@ mod tests {
         let s3 = independent(&contexts)?;
         let items3 = [cumulative_item(anchor.clone(), 3), binary_item(out.clone())];
         let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
-        b3.publish(&Fence::from_fence(&s3), true)?;
+        b3.prepare(&Fence::from_fence(&s3), true)?;
+        b3.commit();
         let scope3 = out.fence_get().unwrap();
         // SAFETY: `scope3` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope3.raw()) });
