@@ -138,7 +138,7 @@ struct apple_pcie_port {
 
 static u32 regs[PORTS][0x4000 / 4], phys[PORTS][1];
 static u32 ecam[3 * 0x8000 / 4];
-static unsigned int writes[PORTS], dbi_writes[PORTS], ups[PORTS];
+static unsigned int reads[PORTS], writes[PORTS], dbi_writes[PORTS], ups[PORTS];
 /* The first poll of this number (from 1) that times out, on this port */
 static int fail_port, fail_poll, polls;
 static bool via_firmware;
@@ -178,6 +178,12 @@ static int phy_of(const char *p)
 
 static u32 readl(const void *p)
 {
+	int i = port_of(p);
+
+	if (i >= 0)
+		reads[i]++;
+	else if (phy_of(p) >= 0)
+		reads[phy_of(p)]++;
 	return *(const u32 *)p;
 }
 
@@ -471,6 +477,7 @@ static void lose_power(void)
 		*ecam_reg(i, NEO_DBI_CAP_LNKCAP) = 0x44;
 	}
 	polls = 0;
+	memset(reads, 0, sizeof(reads));
 	memset(writes, 0, sizeof(writes));
 	memset(dbi_writes, 0, sizeof(dbi_writes));
 	via_firmware = true;
@@ -618,6 +625,7 @@ int main(void)
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);
+		assert(perst[i].asserted && !reads[i] && !writes[i] && !dbi_writes[i]);
 		assert(!ups[i] && !darts[i].resumed);
 	}
 	s2idle_apcie_lowered = false;

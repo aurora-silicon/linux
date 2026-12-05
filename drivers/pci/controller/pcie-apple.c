@@ -5883,15 +5883,17 @@ static int apple_pcie_t8132_port_restore(struct apple_pcie_port *port)
 /*
  * The endpoint goes back into reset, and nothing reads the port or what's behind it any more:
  * their state didn't survive, and a port without its clocks doesn't answer. It stays so, with
- * its interrupt off, until a restart. The other ports are not affected.
+ * its interrupt off, until a restart. The other ports are not affected. Skip port MMIO when
+ * @touch_mmio is false (shared APCIe domain/clock raise failed).
  */
-static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
+static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, bool touch_mmio)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
 	struct pci_dev *rp;
 
 	gpiod_direction_output(port->sleep_perst, 1);
-	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	if (touch_mmio)
+		apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	WRITE_ONCE(port->link_failed, true);
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
 	if (rp) {
@@ -5901,8 +5903,8 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
 		pci_dev_put(rp);
 	}
 	dev_err(port->pcie->dev,
-		"port %d: not back after deep sleep: %d; its functions are out of reach until a restart\n",
-		port->idx, err);
+		"port %d: not back after %s: %d; its functions are out of reach until a restart\n",
+		port->idx, touch_mmio ? "sleep" : "s2idle APCIe raise failure", err);
 }
 
 static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
@@ -5917,7 +5919,7 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 	if (s2idle_lowered && apple_sleep_s2idle_ans_failed()) {
 		list_for_each_entry(port, &pcie->ports, entry)
 			if (!READ_ONCE(port->link_failed))
-				apple_pcie_t8132_port_failed(port, -EIO);
+				apple_pcie_t8132_port_failed(port, -EIO, false);
 		return 0;
 	}
 
@@ -5931,7 +5933,7 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 		}
 		ret = apple_pcie_t8132_port_restore(port);
 		if (ret) {
-			apple_pcie_t8132_port_failed(port, ret);
+			apple_pcie_t8132_port_failed(port, ret, true);
 			continue;
 		}
 		/* Only a port that's up is apple-sleep's to stop in the next sleep. */
